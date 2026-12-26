@@ -162,12 +162,14 @@ fn check_steps(trace: &Envelope, cfg: FixedClock) {
         for i in 0..a.state.len() {
             let start_slope = a.next[i] - a.state[i];
             let end_slope = b.next[i] - b.state[i];
-            let slope = if b.kind == StepKind::BackwardEuler {
-                end_slope
+            let increment = if b.kind == StepKind::BackwardEuler {
+                m as f64 * end_slope
             } else {
-                (start_slope + end_slope) / 2.
+                // Sum the m outgoing cycles independently of the endpoint weights.
+                let change = (end_slope - start_slope) / m as f64;
+                (0..m).map(|j| start_slope + j as f64 * change).sum()
             };
-            let residual = b.state[i] - a.state[i] - m as f64 * slope;
+            let residual = b.state[i] - a.state[i] - increment;
             let scale = cfg.atol + cfg.rtol * a.state[i].abs().max(b.state[i].abs());
             assert!(
                 residual.abs() < 0.005 * scale,
@@ -232,7 +234,15 @@ fn benchmark(factory: fn(usize) -> (Simulator, Node)) -> (Envelope, Reference, N
     );
     check_steps(&trace, cfg);
     assert!(voltage < 0.01 && ripple < 0.01);
-    assert!(speedup >= 10., "{speedup:.2}x over {N} cycles");
+    // Count every cycle map, including rejected trials, even on shared CI hosts.
+    assert!(
+        trace.cycle_maps * 10 <= N,
+        "{} maps over {N} cycles",
+        trace.cycle_maps
+    );
+    if !cfg!(debug_assertions) && std::env::var_os("CI").is_none() {
+        assert!(speedup >= 10., "{speedup:.2}x over {N} cycles");
+    }
     (trace, full, out)
 }
 
@@ -316,6 +326,68 @@ fn rejects_bad_controls_and_bad_states() {
         run_fixed_clock(&sim, cfg),
         Err(EnvelopeError::NonFinite)
     ));
+}
+
+#[test]
+fn rejects_delayed_history() {
+    let mut b = CircuitBuilder::new();
+    let tap = b.delay_tap(T / 2.).unwrap();
+    b.current(GROUND, tap.a, pwm(0., 1., 0.125, 0.5));
+    let sim = simulator(b, 1);
+    assert!(sim.circuit.has_delay_history());
+    assert!(matches!(
+        run_fixed_clock(&sim, plan()),
+        Err(EnvelopeError::UnsupportedHistory)
+    ));
+}
+
+#[test]
+fn nonconvergent_seed_replays_from_the_last_exact_cycle() {
+    use zams_solve::{DeviceEval, EvalFlags, EvalPoint, LocalStamp};
+
+    // At 10 mV per cycle the first five-cycle extrapolation reaches 75 mV.
+    // The clamp settles at 60 mV and cannot converge beyond 70 mV.
+    struct Clamp([Node; 1]);
+    impl DeviceEval for Clamp {
+        fn nodes(&self) -> &[Node] {
+            &self.0
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn is_time_invariant(&self) -> bool {
+            true
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+            s.f[0] = (p.x[0] - 0.05).max(0.);
+            s.jf[0] = f64::from(p.x[0] > 0.05);
+            EvalFlags {
+                limited: p.x[0] > 0.07,
+                ..EvalFlags::default()
+            }
+        }
+    }
+    let mut b = CircuitBuilder::new();
+    let x = b.node("x");
+    b.current(GROUND, x, Source::Pwl(vec![(0., 0.), (T, 0.01)]));
+    b.resistor(x, GROUND, 1e9);
+    b.capacitor(x, GROUND, T);
+    b.device(Box::new(Clamp([x])));
+    let mut sim = simulator(b, 1);
+    sim.advance(T).unwrap();
+    let trace = run_fixed_clock(&sim, FixedClock::new(T, 8)).unwrap();
+    assert_eq!(trace.rejected, 1);
+    assert_eq!(trace.cycle_maps, 9);
+    assert_eq!(trace.strobes.len(), 8);
+    for s in &trace.strobes {
+        assert_eq!(s.kind, StepKind::Exact);
+        assert_eq!(s.state, sim.x);
+        sim.advance((s.cycle + 2) as f64 * T).unwrap();
+        assert_eq!(s.next, sim.x);
+    }
 }
 
 #[test]

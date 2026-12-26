@@ -116,7 +116,7 @@ impl Envelope {
         Some(pp + u * (b.range[i].1 - b.range[i].0 - pp))
     }
 
-    /// Clock-phase sample, with cubic Hermite interpolation inside skips.
+    /// Clock-phase sample, with cubic interpolation through both measured cycles.
     pub fn sample(&self, cycle: usize, Node(i): Node) -> Option<f64> {
         let k = self.strobes.partition_point(|s| s.cycle <= cycle);
         let a = self.strobes.get(k.checked_sub(1)?)?;
@@ -129,11 +129,13 @@ impl Envelope {
         }
         let b = self.strobes.get(k)?;
         let h = (b.cycle - a.cycle) as f64;
-        let u = (cycle - a.cycle) as f64 / h;
-        Some(
-            x + u * u * (3. - 2. * u) * (b.state[i] - x)
-                + h * u * (1. - u) * ((1. - u) * a.slope(i) - u * b.slope(i)),
-        )
+        let j = (cycle - a.cycle) as f64;
+        // Newton differences at 0, 1, h, h+1 keep the outgoing increments
+        // aligned with their cycles, including for a linear ramp in slope.
+        let middle = (b.state[i] - a.next[i]) / (h - 1.);
+        let second = (middle - a.slope(i)) / h;
+        let third = ((b.slope(i) - middle) / h - second) / (h + 1.);
+        Some(x + j * (a.slope(i) + (j - 1.) * (second + (j - h) * third)))
     }
 }
 
@@ -190,6 +192,15 @@ fn peak(values: &[f64]) -> f64 {
     values.iter().fold(0., |p, v| p.max(v.abs()))
 }
 
+fn difference_step(state: &[f64], direction: &[f64]) -> Option<f64> {
+    let size = peak(direction);
+    if size == 0. || direction.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let eps = 1e-5 * peak(state).max(1.) / size;
+    (eps.is_finite() && eps > 0.).then_some(eps)
+}
+
 impl FixedClock {
     fn scale(self, a: f64, b: f64) -> Result<f64> {
         finite(self.atol + self.rtol * a.abs().max(b.abs()))
@@ -202,12 +213,12 @@ impl FixedClock {
         a: &Strobe,
         prev: &Strobe,
         m: usize,
-        mut map: impl FnMut(&[f64]) -> Result<Strobe>,
+        mut map: impl FnMut(&[f64]) -> Result<Option<Strobe>>,
         gmres: &mut GmresWorkspace,
     ) -> Result<Option<Strobe>> {
         let h = m as f64;
         // Estimate the dominant slope derivative from two measured cycles.
-        // Beyond |h lambda| = 2 a decaying real mode alternates under TR.
+        // A decaying real mode alternates when 1 + (h+1) lambda / 2 < 0.
         let (mut xx, mut xg, mut gg) = (0., 0., 0.);
         for i in 0..a.state.len() {
             let dx = a.state[i] - prev.state[i];
@@ -216,9 +227,12 @@ impl FixedClock {
             xg += dx * dg;
             gg += dg * dg;
         }
-        let stiff = finite(h * gg.sqrt())? > 2. * finite(xx)?.sqrt();
+        let stiff = finite((h + 1.) * gg.sqrt())? > 2. * finite(xx)?.sqrt();
         let be = a.kind == StepKind::Exact || stiff;
-        let w = if be { h } else { h / 2. };
+        // Petzold's trapezoid sums the cycles leaving k through k+h-1.
+        // Linear interpolation gives g[k+j] = g[k] + j (g[k+h]-g[k]) / h.
+        let w = if be { h } else { (h - 1.) / 2. };
+        let base_w = if be { 0. } else { (h + 1.) / 2. };
         // A scalar secant seed can already solve a single slow pole. It
         // never replaces either the independent predictor or the residual.
         let gain = if xg < 0. && xx > 0. {
@@ -226,27 +240,30 @@ impl FixedClock {
         } else {
             h
         };
-        // Forward Euler for BE, variable-step Adams–Bashforth for TR.
-        let ratio = (h - w) / (a.cycle - prev.cycle) as f64;
+        // Sum the extrapolated increments over the same integer cycles.
+        let delta = (a.cycle - prev.cycle) as f64;
+        let predictor_w = if be { 0. } else { h * (h - 1.) / (2. * delta) };
         let n = a.state.len();
         let mut predicted = Vec::with_capacity(n);
         let mut scale = Vec::with_capacity(n);
         for i in 0..n {
             let g = a.slope(i);
-            let p = finite(a.state[i] + h * (g + ratio * (g - prev.slope(i))))?;
+            let p = finite(a.state[i] + h * g + predictor_w * (g - prev.slope(i)))?;
             predicted.push(p);
             scale.push(self.scale(a.state[i], p)?);
         }
         let residual = |b: &Strobe| -> Result<Vec<f64>> {
             (0..n)
                 .map(|i| {
-                    let rhs = (a.state[i] - b.state[i]) + (h - w) * a.slope(i) + w * b.slope(i);
+                    let rhs = (a.state[i] - b.state[i]) + base_w * a.slope(i) + w * b.slope(i);
                     finite(rhs / scale[i])
                 })
                 .collect()
         };
         let seed: Vec<_> = (0..n).map(|i| a.state[i] + gain * a.slope(i)).collect();
-        let mut b = map(&seed)?;
+        let Some(mut b) = map(&seed)? else {
+            return Ok(None);
+        };
         let mut rhs = residual(&b)?;
         for _ in 0..8 {
             if !b.closed || b.switches != a.switches {
@@ -267,28 +284,32 @@ impl FixedClock {
             }
             // Directional Fréchet difference of Phi. Normalize both Arnoldi
             // vectors and the final GMRES residual check to the same displacement.
-            let mut failure = None;
+            let mut first_error = None;
             let dx = gmres.solve(&rhs, 0., 1e-3, 32, |v, out| {
                 let direction: Vec<_> = v.iter().zip(&scale).map(|(d, s)| d * s).collect();
-                let eps = 1e-5 * peak(&b.state).max(1.) / peak(&direction);
+                let Some(eps) = difference_step(&b.state, &direction) else {
+                    out.fill(f64::NAN);
+                    return;
+                };
                 let x: Vec<_> = direction
                     .iter()
                     .zip(&b.state[..])
                     .map(|(d, x)| x + eps * d)
                     .collect();
                 match map(&x) {
-                    Ok(p) if p.closed && p.switches == a.switches => {
+                    Ok(Some(p)) if p.closed && p.switches == a.switches => {
                         for i in 0..n {
                             out[i] = v[i] + w * (v[i] - (p.next[i] - b.next[i]) / eps / scale[i]);
                         }
                     }
-                    err => {
-                        failure = err.err();
+                    Ok(_) => out.fill(f64::NAN),
+                    Err(e) => {
+                        first_error.get_or_insert(e);
                         out.fill(f64::NAN);
                     }
                 }
             });
-            if let Some(e) = failure {
+            if let Some(e) = first_error {
                 return Err(e);
             }
             let Ok(dx) = dx else { return Ok(None) };
@@ -301,7 +322,9 @@ impl FixedClock {
                     .zip(&scale)
                     .map(|((x, d), s)| x + damping * d * s)
                     .collect();
-                let trial = map(&x)?;
+                let Some(trial) = map(&x)? else {
+                    return Ok(None);
+                };
                 let r = residual(&trial)?;
                 if trial.closed
                     && trial.switches == a.switches
@@ -373,7 +396,13 @@ impl FixedClock {
                     sim.restore(&mark)?;
                     sim.time = time(k + m);
                     sim.x = x.into();
-                    measure(sim, k + m, time(k + m + 1), &mut run.cycle_maps)
+                    // A failed transient from an extrapolated state rejects
+                    // only this skip. Exact cycles still report the failure.
+                    match measure(sim, k + m, time(k + m + 1), &mut run.cycle_maps) {
+                        Ok(b) => Ok(Some(b)),
+                        Err(EnvelopeError::Transient(_)) => Ok(None),
+                        Err(e) => Err(e),
+                    }
                 };
                 if let Some(b) = self.correct(a, prev, m, &mut map, &mut gmres)? {
                     let order = if b.kind == StepKind::BackwardEuler {
@@ -461,4 +490,72 @@ pub fn run_fixed_clock(sim: &Simulator, cfg: FixedClock) -> Result<Envelope> {
         return Err(EnvelopeError::UnsupportedHistory);
     }
     sim.with_isolated_replay(sim.snapshot()?.as_ref(), &mut None, |s| Ok(cfg.follow(s)))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_degenerate_difference_directions() {
+        for direction in [[0., 0.], [f64::NAN; 2], [1., f64::NAN], [1., f64::INFINITY]] {
+            assert_eq!(difference_step(&[1., 1.], &direction), None);
+        }
+    }
+
+    #[test]
+    fn trapezoid_and_predictor_sum_outgoing_cycles() {
+        // Relative to cycle 2 the increments are c*j and c*(8+j). The
+        // second component keeps the secant nonstiff even where g[0] = 0.
+        let c = 1e-6;
+        let ramp = |cycle: usize, x: &[f64]| {
+            let j = cycle as f64 - 2.;
+            Strobe {
+                cycle,
+                kind: StepKind::Trapezoidal,
+                state: x.into(),
+                next: [x[0] + c * j, x[1] + c * (8. + j)].into(),
+                range: vec![],
+                scaled_lte: 0.,
+                switches: vec![],
+                closed: true,
+            }
+        };
+        let cfg = FixedClock {
+            atol: c,
+            rtol: 0.,
+            ..FixedClock::new(1., 8)
+        };
+        for prev in [ramp(1, &[c, -7. * c]), ramp(0, &[3. * c, -13. * c])] {
+            let a = ramp(2, &[0., 0.]);
+            let step = |m| {
+                cfg.correct(
+                    &a,
+                    &prev,
+                    m,
+                    |x| Ok(Some(ramp(2 + m, x))),
+                    &mut GmresWorkspace::default(),
+                )
+                .unwrap()
+                .unwrap()
+            };
+            let one = step(1);
+            assert_eq!(one.kind, StepKind::Trapezoidal);
+            assert_eq!(one.state, a.next);
+            assert_eq!(one.scaled_lte, 0.);
+
+            let five = step(5);
+            assert_eq!(five.kind, StepKind::Trapezoidal);
+            assert!((five.state[0] - 10. * c).abs() < 1e-12 * c);
+            assert!(five.scaled_lte < 1e-12);
+            let trace = Envelope {
+                strobes: vec![a, five],
+                ..Envelope::default()
+            };
+            for j in 0..=5 {
+                let sum: f64 = (0..j).map(|i| c * i as f64).sum();
+                assert!((trace.sample(2 + j, Node(0)).unwrap() - sum).abs() < 1e-12 * c);
+            }
+        }
+    }
 }
