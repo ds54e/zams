@@ -15248,12 +15248,38 @@ impl Circuit {
         Ok(())
     }
 
-    fn forcing_repeats(&self, start: f64, period: f64) -> bool {
-        let independent = self.core.sources.iter().all(|(_, _, s)| s.repeats(start, period));
-        let devices = self.core.devices.iter().all(|d| {
+    fn device_forcing_repeats(&self, period: f64) -> bool {
+        self.core.devices.iter().all(|d| {
             let (tones, complete) = d.0.forcing_tones();
             complete && tones.iter().all(|hz| whole_cycles(hz * period))
-        });
+        })
+    }
+
+    // A flat load permits clock skips only up to its next knot. Comparing
+    // endpoint values alone would miss a pulse wholly inside a macro-step.
+    pub(crate) fn periodic_until(&self, start: f64, period: f64) -> f64 {
+        if !self.core.smooth.is_empty() || !self.device_forcing_repeats(period) {
+            return start;
+        }
+        let mut limit = f64::INFINITY;
+        for (_, _, src) in &self.core.sources {
+            let next = match src {
+                Source::Pwl(p) => p.get(p.partition_point(|&(t, _)| t <= start)).map(|k| k.0),
+                _ if src.repeats(start, period) => continue,
+                Source::Analytic(_) => return start,
+                _ => src.next_periodic_break(start),
+            };
+            if src.slope(start) != 0. {
+                return start;
+            }
+            limit = limit.min(next.unwrap_or(f64::INFINITY));
+        }
+        limit
+    }
+
+    fn forcing_repeats(&self, start: f64, period: f64) -> bool {
+        let independent = self.core.sources.iter().all(|(_, _, s)| s.repeats(start, period));
+        let devices = self.device_forcing_repeats(period);
         // Smooth callback sources expose values and slopes, but no symbolic
         // waveform. Compare both across the requested strobe at several phases.
         independent

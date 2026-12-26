@@ -1,3 +1,4 @@
-//! Measurements on aligned complex envelopes. The caller supplies x = I+jQ
-//! and y = 2 X₁ after settling and applying any declared reference delay.
+//! Fixed-clock transient envelopes and measurements on aligned complex waveforms.
+pub mod fixed_clock;
 pub mod metrics;
+pub use fixed_clock::{run_fixed_clock, Envelope, EnvelopeError, FixedClock, StepKind, Strobe};
