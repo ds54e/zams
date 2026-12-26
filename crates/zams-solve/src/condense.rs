@@ -110,6 +110,10 @@ struct Block {
 }
 
 impl Block {
+    fn is_leaf(&self) -> bool {
+        self.kind == Kind::Mesh && self.interior.len() == 1 && self.boundary.len() == 1
+    }
+
     // Pack D by row, E by column and F by row once. Each restamp can
     // load a complete vector directly, including any missing entries.
     fn dense_slots(
@@ -184,26 +188,40 @@ impl Block {
         &mut self.branches[i]
     }
 
+    // Naturally ordered meshes share a single immutable pivot list.
+    const NATURAL: [usize; MAX_INTERIOR] = [0, 1, 2, 3, 4, 5, 6, 7];
+
+    fn pivots(&self) -> &[usize] {
+        if self.order.is_empty() {
+            &Self::NATURAL[..self.interior.len()]
+        } else {
+            &self.order
+        }
+    }
+
     fn order(&mut self) {
+        self.order.clear();
+        let mut order = [0; MAX_INTERIOR];
         let mut adj = [0u32; LOCAL];
         for e in &self.branches {
             adj[e.a] |= 1 << e.b;
             adj[e.b] |= 1 << e.a;
         }
         let mut remaining = (1u32 << self.interior.len()) - 1;
-        while remaining != 0 {
-            let k = (0..self.interior.len())
-                .filter(|i| remaining & (1 << i) != 0)
+        for pivot in &mut order[..self.interior.len()] {
+            let k = Output::neighbors(remaining)
                 .min_by_key(|&i| (adj[i].count_ones(), i))
                 .unwrap();
-            self.order.push(k);
+            *pivot = k;
             remaining &= !(1 << k);
             let neighbors = adj[k];
-            for (j, edges) in adj.iter_mut().enumerate() {
-                if neighbors & (1 << j) != 0 {
-                    *edges = (*edges | neighbors) & !(1 << j) & !(1 << k);
-                }
+            for j in Output::neighbors(neighbors) {
+                adj[j] = (adj[j] | neighbors) & !(1 << j) & !(1 << k);
             }
+        }
+        let order = &order[..self.interior.len()];
+        if order != &Self::NATURAL[..order.len()] {
+            self.order.extend_from_slice(order);
         }
     }
 }
@@ -213,15 +231,17 @@ impl Block {
 // ties by global row. Freeze the entire frontier before choosing another
 // seed so no edge can join interiors owned by different blocks.
 fn grow_block(
-    neighbors: &[Vec<usize>],
+    neighbors: &[impl AsRef<[usize]>],
     eligible: &mut [bool],
     seed: usize,
     limit: usize,
 ) -> (Vec<usize>, Vec<usize>) {
-    debug_assert!(neighbors[seed].len() <= limit);
-    let mut group = vec![seed];
+    let adjacent = |i: usize| neighbors[i].as_ref();
+    debug_assert!(adjacent(seed).len() <= limit);
+    let mut group = Vec::with_capacity(MAX_INTERIOR);
+    group.push(seed);
     eligible[seed] = false;
-    let mut front = neighbors[seed].clone();
+    let mut front = adjacent(seed).to_vec();
     while group.len() < MAX_INTERIOR {
         let next = front
             .iter()
@@ -229,7 +249,7 @@ fn grow_block(
             .filter(|&j| eligible[j])
             .map(|j| {
                 let mut size = front.len() - 1;
-                for i in &neighbors[j] {
+                for i in adjacent(j) {
                     if !front.contains(i) && !group.contains(i) {
                         size += 1;
                     }
@@ -247,15 +267,15 @@ fn grow_block(
             if limit != 1 || group.len() + size > MAX_INTERIOR {
                 break;
             }
-            let leaves = neighbors[j]
+            let leaves = adjacent(j)
                 .iter()
-                .filter(|&&i| eligible[i] && neighbors[i].len() == 1)
+                .filter(|&&i| eligible[i] && adjacent(i).len() == 1)
                 .count();
             if leaves + 1 != size {
                 break;
             }
-            for &i in &neighbors[j] {
-                if eligible[i] && neighbors[i].len() == 1 {
+            for &i in adjacent(j) {
+                if eligible[i] && adjacent(i).len() == 1 {
                     eligible[i] = false;
                     group.push(i);
                 }
@@ -264,7 +284,7 @@ fn grow_block(
         eligible[j] = false;
         group.push(j);
         front.retain(|&i| i != j);
-        for &i in &neighbors[j] {
+        for &i in adjacent(j) {
             if !group.contains(&i) && !front.contains(&i) {
                 front.push(i);
             }
@@ -520,6 +540,10 @@ struct StampRun {
 struct Scatter {
     kept: std::ops::Range<usize>,
     blocks: Vec<usize>,
+    // (chunk row, compact boundary row, output) for one-link loads.
+    leaves: Vec<(usize, usize, usize)>,
+    // (chunk row, flattened index in the split-block solutions).
+    split: Vec<(usize, usize)>,
 }
 
 #[derive(Debug)]
@@ -527,10 +551,12 @@ pub(super) struct Plan {
     full: NewtonPlan,
     blocks: Vec<Block>,
     repeat_mesh: Vec<bool>,
+    repeat_boundary: Vec<bool>,
     kept: Vec<usize>,
     index: Vec<usize>,
-    // Global solution chunks own their kept rows and intersecting interiors.
+    // Global solution chunks own their kept rows and contained interiors.
     scatter: Vec<Scatter>,
+    split_blocks: Vec<usize>,
     matrix: Matrix,
     symbolic: ReducedPlan,
     values: Vec<Gather>,
@@ -549,6 +575,16 @@ pub(super) struct Plan {
 
 impl Plan {
     fn blocks(circuit: &Circuit, a: &Matrix, full: &NewtonPlan) -> Vec<Block> {
+        let mut blocks = Self::mesh_blocks(circuit, a, full);
+        if !circuit.core.layouts.is_empty() {
+            Self::device_blocks(circuit, a, full, &mut blocks);
+        }
+        // Gather in global row order regardless of seed degree or block kind.
+        blocks.sort_unstable_by_key(|b| b.interior[0]);
+        blocks
+    }
+
+    fn mesh_blocks(circuit: &Circuit, a: &Matrix, full: &NewtonPlan) -> Vec<Block> {
         let core = &circuit.core;
         let n = a.dim();
         let mut candidate = vec![false; n];
@@ -624,7 +660,12 @@ impl Plan {
                 exclude(q);
             }
         }
-        let mut neighbors = vec![Vec::new(); n];
+        // The CSC already supplies sorted, unique neighbors. Mark the
+        // positions covered by passive branches (parallel elements share
+        // a bit). A missing edge disqualifies the row in either direction.
+        let (pattern, _) = full.slots();
+        let column = |i: usize| &pattern.row_idx[pattern.col_ptr[i]..pattern.col_ptr[i + 1]];
+        let mut covered = vec![0u32; n];
         let mut grounded = vec![false; n];
         let mut connect = |p: Node, q: Node| {
             if p != q {
@@ -632,8 +673,13 @@ impl Plan {
                     if i != GROUND {
                         if j == GROUND {
                             grounded[i.0] = true;
-                        } else {
-                            neighbors[i.0].push(j.0);
+                        } else if column(i.0).len() < LOCAL {
+                            let mask = &mut covered[i.0];
+                            if let Some(k) = column(i.0).iter().position(|&r| r == j.0) {
+                                *mask |= 1 << k;
+                            } else {
+                                *mask = u32::MAX;
+                            }
                         }
                     }
                 }
@@ -649,19 +695,32 @@ impl Plan {
         for &(p, q, _) in &core.capacitors {
             connect(p, q);
         }
-        let (pattern, _) = full.slots();
-        for (i, adj) in neighbors.iter_mut().enumerate() {
-            adj.sort_unstable();
-            adj.dedup();
-            let col = &pattern.row_idx[pattern.col_ptr[i]..pattern.col_ptr[i + 1]];
-            let expected = |j: usize| i == j || adj.contains(&j);
-            // A row can touch all other interiors plus the boundary.
-            candidate[i] &= (grounded[i] || !adj.is_empty())
-                && adj.len() < MAX_INTERIOR + MAX_BOUNDARY
-                && a.row(i).len() == adj.len() + 1
-                && a.row(i).iter().all(|&(j, _)| expected(j))
-                && col.len() == adj.len() + 1
-                && col.iter().copied().all(expected);
+        let candidates = candidate.iter().filter(|&&active| active).count();
+        if candidates == 0 {
+            return Vec::new();
+        }
+        let mut edges = vec![0; a.nnz().min(candidates.saturating_mul(LOCAL - 2))];
+        let mut tail = edges.as_mut_slice();
+        let mut neighbors: Vec<&[usize]> = vec![&[]; n];
+        for (i, active) in candidate.iter_mut().enumerate() {
+            let col = column(i);
+            if !*active
+                || col.len() >= LOCAL
+                || (!grounded[i] && col.len() <= 1)
+                || covered[i].count_ones() as usize + 1 != col.len()
+                || !a.row(i).iter().map(|e| e.0).eq(col.iter().copied())
+            {
+                *active = false;
+                continue;
+            }
+            let Some(diag) = col.iter().position(|&r| r == i) else {
+                *active = false;
+                continue;
+            };
+            let adj = take_prefix(&mut tail, col.len() - 1);
+            adj[..diag].copy_from_slice(&col[..diag]);
+            adj[diag..].copy_from_slice(&col[diag + 1..]);
+            neighbors[i] = adj;
         }
 
         let mut blocks = Vec::new();
@@ -676,11 +735,13 @@ impl Plan {
             }
             interior.sort_unstable();
             boundary.sort_unstable();
+            // Reserve for a run with one shunt per node and both terminals.
+            let branches = Vec::with_capacity(2 * interior.len() + boundary.len());
             blocks.push(Block {
                 kind: Kind::Mesh,
                 interior,
                 boundary,
-                branches: vec![],
+                branches,
                 order: vec![],
                 entries: vec![],
             });
@@ -704,7 +765,7 @@ impl Plan {
                 if interior.len() <= MAX_INTERIOR {
                     interior.push(row);
                 }
-                for &j in &neighbors[row] {
+                for &j in neighbors[row] {
                     if !candidate[j] {
                         if interior.len() <= MAX_INTERIOR
                             && boundary.len() <= MAX_BOUNDARY
@@ -769,11 +830,6 @@ impl Plan {
         for block in &mut blocks {
             block.order();
         }
-        if !core.layouts.is_empty() {
-            Self::device_blocks(circuit, a, full, &mut blocks);
-        }
-        // Gather in global row order regardless of seed degree or block kind.
-        blocks.sort_unstable_by_key(|b| b.interior[0]);
         blocks
     }
 
@@ -846,6 +902,9 @@ impl Plan {
     }
 
     fn build(circuit: &Circuit, a: &Matrix, minimum: usize) -> Option<Arc<Self>> {
+        if a.dim() < minimum {
+            return None;
+        }
         let full = circuit.core.plans.newton_plan.get()?.as_ref().ok()?;
         let blocks = Self::blocks(circuit, a, full);
         let mut plan = Self::from_blocks(a, full, blocks, minimum)?;
@@ -860,7 +919,9 @@ impl Plan {
         minimum: usize,
     ) -> Option<Self> {
         let eliminated: usize = blocks.iter().map(|b| b.interior.len()).sum();
-        if eliminated < minimum {
+        // A separator-only plan may have no blocks. An individual block
+        // must have an interior, even when it has no boundary.
+        if eliminated < minimum || blocks.iter().any(|b| b.interior.is_empty()) {
             return None;
         }
         let mut index = vec![0; a.dim()];
@@ -956,7 +1017,10 @@ impl Plan {
         } else {
             Vec::new()
         };
-        inputs.sort_unstable_by_key(|&(s, _)| s);
+        // Kept rows and columns retain their original CSC order.
+        if dense_count != 0 {
+            inputs.sort_unstable_by_key(|&(s, _)| s);
+        }
         let stamp_runs = inputs
             .chunk_by(|a, b| a.0 + 1 == b.0)
             .flat_map(|run| run.chunks(64))
@@ -975,15 +1039,32 @@ impl Plan {
                 Scatter {
                     kept: rows,
                     blocks: Vec::new(),
+                    leaves: Vec::new(),
+                    split: Vec::new(),
                 }
             })
             .collect();
+        let mut split_blocks = Vec::new();
         for (id, block) in blocks.iter().enumerate() {
-            for &i in &block.interior {
-                let chunk = &mut scatter[i / PAR_MIN_ROWS].blocks;
-                if chunk.last() != Some(&id) {
-                    chunk.push(id);
-                }
+            let chunk = block.interior[0] / PAR_MIN_ROWS;
+            if block.is_leaf() {
+                scatter[chunk].leaves.push((
+                    block.interior[0] % PAR_MIN_ROWS,
+                    index[block.boundary[0]],
+                    id,
+                ));
+                continue;
+            }
+            if block.interior.iter().all(|i| i / PAR_MIN_ROWS == chunk) {
+                scatter[chunk].blocks.push(id);
+                continue;
+            }
+            let offset = split_blocks.len() * MAX_INTERIOR;
+            split_blocks.push(id);
+            for (j, &i) in block.interior.iter().enumerate() {
+                scatter[i / PAR_MIN_ROWS]
+                    .split
+                    .push((i % PAR_MIN_ROWS, offset + j));
             }
         }
         let batches = blocks.len().div_ceil(FACTOR_BLOCKS);
@@ -1002,14 +1083,19 @@ impl Plan {
             .sum();
         // Uniform RC runs often repeat the same local solve many times.
         // Each chunk computes its own first pivot sequence independently.
-        let repeat_mesh = (0..blocks.len())
+        let repeat_mesh: Vec<_> = (0..blocks.len())
             .map(|i| !i.is_multiple_of(BLOCKS_PER_CHUNK) && blocks[i].same_mesh(&blocks[i - 1]))
+            .collect();
+        let repeat_boundary = (0..blocks.len())
+            .map(|i| repeat_mesh[i] && blocks[i].boundary == blocks[i - 1].boundary)
             .collect();
         Some(Self {
             full: full.clone(),
             repeat_mesh,
+            repeat_boundary,
             index,
             scatter,
+            split_blocks,
             stamp_runs,
             dense_blocks,
             dense_sample,
@@ -1314,6 +1400,7 @@ impl Output {
         })
     }
 
+    #[cfg(test)]
     fn weight(&self, k: usize, j: usize, block: &Block) -> f64 {
         let m = block.boundary.len();
         self.data[m * m + k * (block.interior.len() + m) + j]
@@ -1345,7 +1432,7 @@ impl Output {
             u[b * m + b] = 0.;
         }
         let mut remaining = [true; LOCAL];
-        for &k in &block.order {
+        for &k in block.pivots() {
             remaining[k] = false;
             let mut total = 0.;
             let mut live = 0;
@@ -1404,14 +1491,18 @@ impl Output {
             self.rhs_moves += 1;
         }
         let n = block.interior.len();
+        let m = block.boundary.len();
         for (j, &i) in block.interior.iter().enumerate() {
             self.r[j] = rhs[i];
             self.mesh_inputs[j] = rhs[i].to_bits();
         }
-        self.transfer[..block.boundary.len()].fill(None);
-        for &k in &block.order {
+        self.transfer[..m].fill(None);
+        let weights = &self.data[m * m..];
+        for &k in block.pivots() {
+            let row = &weights[k * (n + m)..];
+            let b = self.r[k];
             for j in Self::neighbors(self.incident[k]) {
-                let term = self.weight(k, j, block) * self.r[k];
+                let term = row[j] * b;
                 if j < n {
                     self.r[j] += term;
                 } else {
@@ -1421,19 +1512,54 @@ impl Output {
             }
             // No later pivot writes here. Cache the quotient only after
             // the transfers, leaving expansion's boundary sum unchanged.
-            self.r[k] /= self.total[k];
+            self.r[k] = b / self.total[k];
         }
     }
 
-    fn mesh_rhs(&mut self, block: &Block, rhs: &[f64], reuse: bool) {
-        if reuse
-            && block
+    // One pivot and one port pack [Schur term, diagonal, port weight].
+    // Opening the link must remove the transfer, even for a zero RHS.
+    fn leaf_weight(&self) -> Option<f64> {
+        (self.incident[0] != 0).then(|| self.data[2])
+    }
+
+    #[inline(always)]
+    fn mesh_rhs(&mut self, block: &Block, rhs: &[f64], reuse: bool, previous: Option<&Self>) {
+        if block.is_leaf() {
+            let b = rhs[block.interior[0]];
+            if !reuse || self.mesh_inputs[0] != b.to_bits() {
+                #[cfg(test)]
+                {
+                    self.rhs_moves += 1;
+                }
+                self.mesh_inputs[0] = b.to_bits();
+                self.transfer[0] = self.leaf_weight().map(|w| w * b);
+                self.r[0] = b / self.total[0];
+            }
+        } else {
+            self.replay_mesh(block, rhs, reuse, previous);
+        }
+    }
+
+    fn replay_mesh(&mut self, block: &Block, rhs: &[f64], reuse: bool, previous: Option<&Self>) {
+        let matches = |out: &Self| {
+            block
                 .interior
                 .iter()
-                .zip(&self.mesh_inputs)
+                .zip(&out.mesh_inputs)
                 .all(|(&i, &bits)| rhs[i].to_bits() == bits)
-        {
+        };
+        if reuse && matches(self) {
             return;
+        }
+        // A repeated mesh has the same pivots at this coefficient. Only
+        // copy the fixed-size result when it saves several substitutions.
+        if block.interior.len() >= 4 {
+            if let Some(src) = previous.filter(|out| matches(out)) {
+                self.mesh_inputs = src.mesh_inputs;
+                self.r = src.r;
+                self.transfer = src.transfer;
+                return;
+            }
         }
         self.move_rhs(block, rhs);
     }
@@ -1443,9 +1569,10 @@ impl Output {
         block: &Block,
         rhs: &[f64],
         reuse_mesh: bool,
+        previous: Option<&Self>,
     ) -> Result<&[Option<f64>]> {
         match block.kind {
-            Kind::Mesh => self.mesh_rhs(block, rhs, reuse_mesh),
+            Kind::Mesh => self.mesh_rhs(block, rhs, reuse_mesh, previous),
             Kind::Dense => self.dense(block, &[], rhs, None)?,
         }
         Ok(&self.transfer[..block.boundary.len()])
@@ -1661,28 +1788,30 @@ impl Output {
             }
             return interior;
         }
+        // Resolve compact boundary coordinates once. The incident mask
+        // still selects only live links, in ascending local column order.
+        let mut local = [0.; MAX_INTERIOR + MAX_BOUNDARY];
+        for (v, &i) in local[n..].iter_mut().zip(&block.boundary) {
+            *v = value_at(i);
+        }
         let weights = &self.data[m * m..];
-        for &k in block.order.iter().rev() {
+        for &k in block.pivots().iter().rev() {
             // The additive identity must also preserve an all-negative-zero
             // sum, including a pivot with no remaining neighbors.
             let mut sum = -0.;
             let row = &weights[k * (n + m)..];
             for j in Self::neighbors(self.incident[k]) {
-                let value = if j < n {
-                    interior[j]
-                } else {
-                    value_at(block.boundary[j - n])
-                };
-                sum += row[j] * value;
+                sum += row[j] * local[j];
             }
-            interior[k] = sum + self.r[k];
+            local[k] = sum + self.r[k];
         }
+        interior[..n].copy_from_slice(&local[..n]);
         interior
     }
 }
 
 fn finite_solution(y: &[f64]) -> Result<()> {
-    if y.iter().all(|v| v.is_finite()) {
+    if crate::linear::all_finite(y) {
         Ok(())
     } else {
         Err(error("nonfinite condensed solution"))
@@ -1871,6 +2000,7 @@ pub(super) struct State {
     pub(super) phase_stats: ReducePhaseStats,
     plan: Arc<Plan>,
     outputs: Vec<Output>,
+    split_solution: Vec<Interior>,
     mesh_cache: MeshCache,
     // Distinct full stamps can reduce to identical Schur complements.
     full_values: Vec<f64>,
@@ -1919,6 +2049,7 @@ impl State {
             #[cfg(any(test, feature = "profiling-counters"))]
             phase_stats: ReducePhaseStats::default(),
             outputs: plan.blocks.iter().map(Output::new).collect(),
+            split_solution: vec![[0.; MAX_INTERIOR]; plan.split_blocks.len()],
             mesh_cache: MeshCache {
                 batches: plan
                     .blocks
@@ -2129,16 +2260,19 @@ impl State {
             }
             #[cfg(any(test, feature = "profiling-counters"))]
             phase.record(&mut self.phase_stats.gather_b_ns);
-            for (out, block) in self.outputs.iter_mut().zip(&plan.blocks) {
+            let mut previous = None;
+            for (id, (out, block)) in self.outputs.iter_mut().zip(&plan.blocks).enumerate() {
+                let src = if plan.repeat_mesh[id] { previous } else { None };
                 for (&i, &term) in block
                     .boundary
                     .iter()
-                    .zip(out.replay_rhs(block, rhs, reuse_mesh)?)
+                    .zip(out.replay_rhs(block, rhs, reuse_mesh, src)?)
                 {
                     if let Some(term) = term {
                         self.rhs_red[plan.index[i]] += term;
                     }
                 }
+                previous = Some(&*out);
             }
             if policy == RankPolicy::InteriorNewton {
                 finite_solution(&self.rhs_red)?;
@@ -2255,9 +2389,15 @@ impl State {
                         if load_mesh {
                             if repeat {
                                 let src = previous.unwrap();
-                                out.data.copy_from_slice(&src.data);
-                                out.total = src.total;
-                                out.incident = src.incident;
+                                if block.is_leaf() {
+                                    out.data[..3].copy_from_slice(&src.data[..3]);
+                                    out.total[0] = src.total[0];
+                                    out.incident[0] = src.incident[0];
+                                } else {
+                                    out.data.copy_from_slice(&src.data);
+                                    out.total = src.total;
+                                    out.incident = src.incident;
+                                }
                             } else if hit.is_some() {
                                 let end = start + out.data.len();
                                 out.data.copy_from_slice(&saved.data[start..end]);
@@ -2270,7 +2410,8 @@ impl State {
                                 saved.pivots.push((out.total, out.incident));
                             }
                         }
-                        out.mesh_rhs(block, rhs, reuse_mesh && !load_mesh);
+                        let src = if repeat { previous } else { None };
+                        out.mesh_rhs(block, rhs, reuse_mesh && !load_mesh, src);
                     }
                 }
                 previous = Some(out);
@@ -2481,30 +2622,67 @@ impl State {
             Some(s) => s.value(plan.second.as_ref().unwrap(), row),
             None => self.solution[row],
         };
+        // Expansion also depends on the global boundary. Reuse only an
+        // adjacent result from this job, with identical RHS bits and ports.
+        let outputs = &self.outputs;
+        let expander = || {
+            let mut next = 0;
+            let mut x = [0.; MAX_INTERIOR];
+            move |id: usize| {
+                if id != next
+                    || !plan.repeat_boundary[id]
+                    || outputs[id].mesh_inputs != outputs[id - 1].mesh_inputs
+                {
+                    x = outputs[id].expand_with(&blocks[id], |i| value(plan.index[i]));
+                }
+                next = id + 1;
+                x
+            }
+        };
+        // Interleaved interiors may span eight chunks. Solve each once,
+        // before any of the disjoint output slices read its components.
+        if !plan.split_blocks.is_empty() {
+            let jobs = self
+                .split_solution
+                .chunks_mut(BLOCKS_PER_CHUNK)
+                .zip(plan.split_blocks.chunks(BLOCKS_PER_CHUNK));
+            let lanes = workers_for(workers, plan.split_blocks.len(), RHS_BLOCKS);
+            parallel_jobs(jobs, lanes, |(dst, ids)| {
+                let mut expand = expander();
+                for (x, &id) in dst.iter_mut().zip(ids) {
+                    *x = expand(id);
+                }
+                Ok(())
+            })?;
+        }
+        let split = self.split_solution.as_flattened();
         let jobs = y.chunks_mut(PAR_MIN_ROWS).zip(&plan.scatter).enumerate();
         // A scatter row is much cheaper than a residual check.
         let lanes = workers_for(workers, rhs.len(), 2 * PAR_MIN_ROWS);
-        // Read only the compact solution. Even interleaved interiors can
-        // scatter straight into disjoint slices of the full solution.
         parallel_jobs(jobs, lanes, |(chunk, (part, scatter))| {
             let start = chunk * PAR_MIN_ROWS;
-            let end = start + part.len();
             for row in scatter.kept.clone() {
                 part[plan.kept[row] - start] = value(row);
             }
-            for &id in &scatter.blocks {
-                let block = &blocks[id];
-                let local = self.outputs[id].expand_with(block, |i| value(plan.index[i]));
-                for (&i, v) in block.interior.iter().zip(local) {
-                    if (start..end).contains(&i) {
-                        // Both reduced solves checked the kept values.
-                        // Only newly expanded interiors need a finite check.
-                        if policy != RankPolicy::Strict && !v.is_finite() {
-                            return Err(error("nonfinite condensed solution"));
-                        }
-                        part[i - start] = v;
-                    }
+            for &(row, col, id) in &scatter.leaves {
+                let out = &self.outputs[id];
+                let mut sum = -0.;
+                if let Some(weight) = out.leaf_weight() {
+                    sum += weight * value(col);
                 }
+                part[row] = sum + out.r[0];
+            }
+            let mut expand = expander();
+            for &id in &scatter.blocks {
+                for (&i, v) in blocks[id].interior.iter().zip(expand(id)) {
+                    part[i - start] = v;
+                }
+            }
+            for &(row, source) in &scatter.split {
+                part[row] = split[source];
+            }
+            if policy != RankPolicy::Strict {
+                finite_solution(part)?;
             }
             Ok(())
         })?;
@@ -4157,6 +4335,21 @@ pub(super) mod tests {
             Arc::new(Plan::from_blocks(a, &full, blocks, n).unwrap()),
             values,
         ))
+    }
+
+    #[test]
+    fn empty_interior_declines_without_disabling_separator_only_plans() -> Result<()> {
+        let mut a = Matrix::new(1);
+        a.add(0, 0, 1.);
+        a.freeze();
+        let (plan, _) = dense_plan(&a, 1, 0)?;
+        let Plan {
+            full, mut blocks, ..
+        } = Arc::try_unwrap(plan).unwrap();
+        blocks[0].boundary = std::mem::take(&mut blocks[0].interior);
+        assert!(Plan::from_blocks(&a, &full, blocks, 0).is_none());
+        assert!(Plan::from_blocks(&a, &full, vec![], 0).is_some());
+        Ok(())
     }
 
     fn check_dense_warning<const N: usize>(
