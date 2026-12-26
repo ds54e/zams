@@ -11,11 +11,12 @@ pub(crate) use hb::continue_from;
 pub(crate) use hb::fft;
 pub use hb::{
     qp_zero_drive_iip3, AutoHb, AutoHbDiagnostic, CertifiedQp, EnvelopeOptions, EnvelopeTrace,
-    EnvelopeWork, HarmonicBalance, HbAdjoint, HbCrossNoisePoint, HbFrequencyNoise,
-    HbInputDiagnostic, HbMismatch, HbMismatchParameter, HbMismatchPoint, HbNewtonDiagnostic,
-    HbNewtonFailure, HbNoisePart, HbNoisePoint, HbPacPlan, HbPacStats, HbPhaseNoisePoint,
-    HbSpBand, HbSpFullPoint, HbSpPlan, HbSpPoint, HotPortPoint, LoadPullPoint, QpHarmonicBalance,
-    QpLattice, QpOptions, ResonatorPoint, ResonatorReport,
+    EnvelopeWork, GcroDr, GcroError, HarmonicBalance, HbAdjoint, HbCrossNoisePoint,
+    HbFrequencyNoise, HbInputDiagnostic, HbKrylov, HbMismatch, HbMismatchParameter,
+    HbMismatchPoint, HbNewtonDiagnostic, HbNewtonFailure, HbNoisePart, HbNoisePoint, HbPacPlan,
+    HbPacStats, HbPhaseNoisePoint, HbSpBand, HbSpFullPoint, HbSpPlan, HbSpPoint, HotPortPoint,
+    KrylovWork, LoadPullPoint, QpHarmonicBalance, QpLattice, QpOptions, ResonatorPoint,
+    ResonatorReport,
 };
 #[path = "lti.rs"]
 mod lti;

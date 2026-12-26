@@ -74,9 +74,35 @@ impl HbGmresScratch {
 
     pub(super) fn solve_newton(
         &mut self,
-        blocks: &Blocks,
+        blocks: &mut Blocks,
+        solver: Option<&mut GcroDr>,
+        residual: &[Vec<Z>],
+        jacobians: &[Jacobian],
         mut multiply: impl FnMut(&mut Spectrum, &mut PhaseGrid, &mut Spectrum),
     ) -> Result<()> {
+        if let (Some(solver), Some((HbKrylov::GcroDr { bandwidth, .. }, omega))) =
+            (solver, blocks.krylov)
+        {
+            let mut inverse = coupled_precond::Coupled::new(blocks, jacobians, omega, bandwidth)?;
+            let HbMatvec {
+                input,
+                work,
+                product,
+                grid,
+            } = &mut self.matvec;
+            // Right preconditioning keeps the stopping test in physical
+            // residual coordinates. The line search retains its block norm.
+            let dx = solver.solve_hb(&pack(residual), |v, out| {
+                inverse.apply(blocks, v, input, work);
+                multiply(input, grid, product);
+                pack_into(product, out);
+            });
+            blocks.history.push(solver.work());
+            let dx = dx.map_err(|e| error(format!("HB GCRO-DR {e:?}")))?;
+            inverse.apply(blocks, &dx, input, work);
+            return Ok(());
+        }
+        let mut matvecs = 0;
         // Even a stalled direction must remove four orders of magnitude
         // of the linear defect. Backtracking and the full HB residual
         // still decide acceptance and convergence, respectively.
@@ -86,10 +112,23 @@ impl HbGmresScratch {
             1e-10,
             NEWTON_RESTART,
             1e-4,
-            |v, out| self.matvec.apply_into(v, out, blocks, &mut multiply),
-        )?;
-        unpack_into(dx, blocks.pattern.n, &mut self.matvec.input);
-        Ok(())
+            |v, out| {
+                matvecs += 1;
+                self.matvec.apply_into(v, out, blocks, &mut multiply)
+            },
+        );
+        let status = dx.map(|v| unpack_into(v, blocks.pattern.n, &mut self.matvec.input));
+        if blocks.krylov.is_some() {
+            let iterations = self.krylov.iterations;
+            blocks.history.push(KrylovWork {
+                iterations,
+                matvecs,
+                restarts: matvecs.saturating_sub(iterations + 1),
+                recycled: 0,
+                fallback: false,
+            });
+        }
+        status
     }
 
     pub(super) fn backtrack(
