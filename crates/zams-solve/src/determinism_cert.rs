@@ -105,7 +105,7 @@ fn ulp_span(values: impl Iterator<Item = f64>) -> u64 {
     let (lo, hi) = values
         .map(ordered)
         .fold((u64::MAX, 0), |(lo, hi), v| (lo.min(v), hi.max(v)));
-    hi - lo
+    hi.saturating_sub(lo)
 }
 
 /// Require exactly one run at each of 1, 4 and 8 threads and independent cx
@@ -250,6 +250,11 @@ mod tests {
             waveform: &[-1., 0.],
             spec_seconds: 0.,
         }
+    }
+
+    #[test]
+    fn empty_ulp_span_is_zero() {
+        assert_eq!(ulp_span(std::iter::empty()), 0);
     }
 
     #[test]

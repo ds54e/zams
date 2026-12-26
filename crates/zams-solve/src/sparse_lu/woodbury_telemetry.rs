@@ -72,6 +72,8 @@ impl WoodburyMeasurements {
 pub struct WoodburyEpoch {
     pub m: usize,
     pub r_union: usize,
+    /// Mean fraction of the row union that differs from the frozen base per
+    /// stamp, including the initial stamp. Zero for an empty union.
     pub beta: f64,
     pub measurements: Option<WoodburyMeasurements>,
 }
@@ -110,8 +112,10 @@ pub struct WoodburyObservation {
     pub epoch: WoodburyEpoch,
     /// Changes from the preceding sample within the epoch.
     pub changed_rows: Vec<usize>,
-    /// R relative to the frozen factor. Rank, beta, rho and S use this set.
+    /// R relative to the frozen factor. Rank, rho and S use this set.
     pub rows: Vec<usize>,
+    /// Fraction of the epoch's row union touched by this stamp alone.
+    pub step_beta: f64,
     /// Numeric density of L⁻¹ E_R for every nonempty R.
     pub rho: Option<f64>,
     /// Absent for an empty or direct-refactor update.
@@ -127,6 +131,7 @@ struct Frozen {
     base: Vec<f64>,
     previous: Vec<f64>,
     union: BTreeSet<usize>,
+    sum_r: usize,
     m: usize,
 }
 
@@ -138,6 +143,22 @@ pub struct WoodburyShadowTelemetry {
 }
 
 impl WoodburyShadowTelemetry {
+    /// Pair the retained epoch summaries with this circuit's ladder counts.
+    pub fn circuit_telemetry<'a>(
+        &self,
+        id: &'a str,
+        epochs: &'a [WoodburyEpoch],
+        max_regression: f64,
+    ) -> CircuitTelemetry<'a> {
+        CircuitTelemetry {
+            id,
+            epochs,
+            constant_k_transitions: self.constant_k,
+            total_transitions: self.transitions,
+            max_regression,
+        }
+    }
+
     /// Use one recorder per circuit. Submit one fixed-pattern CSC stamp per
     /// accepted ladder step. A new key starts at M=1 with no changed rows.
     /// The ladder fraction counts consecutive equal k bits across epochs.
@@ -149,11 +170,15 @@ impl WoodburyShadowTelemetry {
         corners: &[&[usize]],
         measurements: Option<WoodburyMeasurements>,
     ) -> Result<WoodburyObservation> {
+        let previous_key = self.frozen.as_ref().map(|f| f.key);
+        if previous_key != Some(key) {
+            // A failed new stamp must also end the previous epoch.
+            self.frozen = None;
+        }
         if a.n == 0 || values.len() != a.row_idx.len() || !linear::all_finite(values) {
             return Err(error("invalid shadow stamp"));
         }
-        let previous_key = self.frozen.as_ref().map(|f| f.key);
-        if previous_key != Some(key) {
+        if self.frozen.is_none() {
             let mut lu = GpLu::analyze(a)?;
             lu.factor(values)?;
             self.frozen = Some(Frozen {
@@ -163,6 +188,7 @@ impl WoodburyShadowTelemetry {
                 base: values.to_vec(),
                 previous: values.to_vec(),
                 union: BTreeSet::new(),
+                sum_r: 0,
                 m: 0,
             });
         }
@@ -179,7 +205,9 @@ impl WoodburyShadowTelemetry {
             .then(|| f.spectrum(values, &rows));
         f.previous.copy_from_slice(values);
         f.union.extend(&rows);
+        f.sum_r += r;
         f.m += 1;
+        let union_size = f.union.len().max(1) as f64;
         if let Some(old) = previous_key {
             self.transitions += 1;
             self.constant_k += usize::from(key.k_bits == old.k_bits);
@@ -189,11 +217,12 @@ impl WoodburyShadowTelemetry {
             epoch: WoodburyEpoch {
                 m: f.m,
                 r_union: f.union.len(),
-                beta: r as f64 / f.union.len().max(1) as f64,
+                beta: f.sum_r as f64 / (f.m as f64 * union_size),
                 measurements,
             },
             changed_rows: changes,
             rows,
+            step_beta: r as f64 / union_size,
             rho,
             spectrum,
             eta: corner_occupancy(corners),
@@ -299,6 +328,8 @@ fn condition_1(s: &[f64], r: usize) -> Option<f64> {
 pub struct CircuitTelemetry<'a> {
     pub id: &'a str,
     pub epochs: &'a [WoodburyEpoch],
+    pub constant_k_transitions: usize,
+    pub total_transitions: usize,
     /// Fractional slowdown from the baseline. A speedup is negative.
     pub max_regression: f64,
 }
@@ -364,17 +395,22 @@ pub fn bootstrap_p10(circuits: &[CircuitTelemetry<'_>], workers: usize) -> Optio
     )
 }
 
-pub fn woodbury_gate(
-    circuits: &[CircuitTelemetry<'_>],
-    constant_k_fraction: Option<f64>,
-    workers: usize,
-) -> WoodburyGateDecision {
-    if constant_k_fraction.is_some_and(|x| x > 0.80 && x <= 1.)
-        && circuits
-            .iter()
-            .all(|c| (-1.0..=0.02).contains(&c.max_regression))
-        && bootstrap_p10(circuits, workers).is_some_and(|g| g > 1.3)
-    {
+/// Pool ladder transitions across circuits. Each measured circuit must supply
+/// counts. Compare the pooled fraction to 80% exactly, before bootstrapping.
+pub fn woodbury_gate(circuits: &[CircuitTelemetry<'_>], workers: usize) -> WoodburyGateDecision {
+    let mut constant_k = 0_u128;
+    let mut total = 0_u128;
+    for c in circuits {
+        if c.total_transitions == 0
+            || c.constant_k_transitions > c.total_transitions
+            || !(-1.0..=0.02).contains(&c.max_regression)
+        {
+            return WoodburyGateDecision::KeepL2KFirst;
+        }
+        constant_k += c.constant_k_transitions as u128;
+        total += c.total_transitions as u128;
+    }
+    if 5 * constant_k > 4 * total && bootstrap_p10(circuits, workers).is_some_and(|g| g > 1.3) {
         WoodburyGateDecision::PromoteL2WFirst
     } else {
         WoodburyGateDecision::KeepL2KFirst
@@ -391,7 +427,7 @@ pub enum WoodburyTier {
 
 pub fn select_tier(n: usize, r: usize, rho: f64, l3_bytes: usize, lu_bytes: usize) -> WoodburyTier {
     use WoodburyTier::*;
-    if r > MAX_RANK || r > n || !(0.0..=1.0).contains(&rho) {
+    if !(1..=MAX_RANK).contains(&r) || r > n || !(0.0..=1.0).contains(&rho) {
         return DirectRefactor;
     }
     let budget = l3_bytes.min(lu_bytes) / 2;

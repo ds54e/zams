@@ -346,12 +346,14 @@ fn actual_2d_and_3d_pex_epochs_and_solve_error() -> Result<()> {
         assert!(componentwise_backward_error(base, &solution, &b) < 1e-13);
 
         let mut union = std::collections::BTreeSet::new();
+        let mut sum_r = 0;
         let mut start = 0;
         let mut repeats = 0;
         for (i, (key, a)) in stamps.iter().enumerate() {
             if *key != stamps[start].0 {
                 start = i;
                 union.clear();
+                sum_r = 0;
             } else if i > 0 {
                 repeats += 1;
             }
@@ -361,11 +363,16 @@ fn actual_2d_and_3d_pex_epochs_and_solve_error() -> Result<()> {
             let rows = diff(&stamps[start].1, a);
             let changed = diff(&stamps[i.saturating_sub(1).max(start)].1, a);
             union.extend(rows.iter().copied());
+            sum_r += rows.len();
             let obs = shadow.observe(*key, &pattern, &csc.values, &[&rows, &changed], None)?;
             assert_eq!(obs.changed_rows, changed);
             assert_eq!(obs.rows, rows);
             assert_eq!(obs.epoch.m, i - start + 1);
             assert_eq!(obs.epoch.r_union, union.len());
+            assert_eq!(
+                obs.epoch.beta,
+                sum_r as f64 / ((i - start + 1) * union.len().max(1)) as f64
+            );
             assert_eq!(obs.epoch.flip_ratio(), None);
             assert_eq!(
                 obs.constant_k_fraction,
@@ -377,7 +384,7 @@ fn actual_2d_and_3d_pex_epochs_and_solve_error() -> Result<()> {
             }
             let r = rows.len();
             assert!((1..=4).contains(&r));
-            assert_eq!(obs.epoch.beta, r as f64 / union.len() as f64);
+            assert_eq!(obs.step_beta, r as f64 / union.len() as f64);
             assert!((0.5..=1.).contains(&obs.eta.unwrap()));
             let rho = obs.rho.unwrap();
             assert!((1. / n as f64..=1.).contains(&rho));
@@ -539,6 +546,48 @@ fn certificates_reject_mismatched_provenance_missing_runs_and_bad_samples() {
 }
 
 #[test]
+fn epoch_beta_survives_empty_and_full_final_updates() -> Result<()> {
+    let a = CscPattern {
+        n: 2,
+        col_ptr: vec![0, 1, 2],
+        row_idx: vec![0, 1],
+    };
+    let key = epoch_key(1.);
+    let base = [1., 1.];
+    let full = [2., 2.];
+    let replay = |third, last: [f64; 2]| -> Result<_> {
+        let mut observer = WoodburyShadowTelemetry::default();
+        for values in [base, [2., 1.], third] {
+            observer.observe(key, &a, &values, &[], None)?;
+        }
+        observer.observe(key, &a, &last, &[], epoch(2.).measurements)
+    };
+    let idle = replay(full, base)?;
+    let busy = replay(base, full)?;
+    assert!(idle.rows.is_empty());
+    assert_eq!(idle.step_beta, 0.);
+    assert_eq!(busy.rows, [0, 1]);
+    assert_eq!(busy.step_beta, 1.);
+
+    // Both orders touch three rows in total over four stamps and two distinct rows.
+    let beta = 3. / (4. * 2.);
+    let ratio = 8. / (2. / beta + 1.);
+    for e in [idle.epoch, busy.epoch] {
+        assert_eq!((e.m, e.r_union), (4, 2));
+        assert_eq!(e.beta, beta);
+        assert_eq!(e.flip_ratio(), Some(ratio));
+    }
+    assert_eq!(
+        bootstrap_p10(
+            &[circuit("a", &[idle.epoch]), circuit("b", &[busy.epoch])],
+            1
+        ),
+        Some(ratio)
+    );
+    Ok(())
+}
+
+#[test]
 fn frozen_union_occupancy_spectrum_and_every_epoch_boundary() -> Result<()> {
     let a = CscPattern {
         n: 2,
@@ -575,10 +624,20 @@ fn frozen_union_occupancy_spectrum_and_every_epoch_boundary() -> Result<()> {
     let mut moved = a.clone();
     moved.row_idx.swap(0, 1);
     assert!(observer.observe(key, &moved, &base, &[], None).is_err());
-    assert!(observer
-        .observe(epoch_key(2.), &a, &[0.; 4], &[], None)
-        .is_err());
     assert_eq!(observer.observe(key, &a, &base, &[], None)?.epoch.m, 5);
+    let mut invalid = a.clone();
+    invalid.row_idx[0] = a.n;
+    for (pattern, values) in [(&invalid, base), (&a, [0.; 4]), (&a, [f64::NAN; 4])] {
+        assert!(observer
+            .observe(epoch_key(2.), pattern, &values, &[], None)
+            .is_err());
+        let fresh = observer.observe(key, &a, &base, &[], None)?;
+        assert_eq!(
+            (fresh.epoch.m, fresh.epoch.r_union, fresh.epoch.beta),
+            (1, 0, 0.)
+        );
+        assert!(fresh.changed_rows.is_empty());
+    }
     for changed in [
         WoodburyEpochKey {
             lu_instance_id: 2,
@@ -610,12 +669,16 @@ fn frozen_union_occupancy_spectrum_and_every_epoch_boundary() -> Result<()> {
     }
     let obs = observer.observe(key, &a, &base, &[], None)?;
     assert_eq!(obs.constant_k_fraction, Some(17. / 19.));
+    let summary = observer.circuit_telemetry("ladder", &[], 0.);
+    assert_eq!(summary.constant_k_transitions, 17);
+    assert_eq!(summary.total_transitions, 19);
     Ok(())
 }
 
 #[test]
 fn selector_rank_and_cache_boundaries_and_componentwise_error() {
     let full = 8 * 70 * 32;
+    assert_eq!(select_tier(70, 0, 0., 2 * full, 2 * full), DirectRefactor);
     assert_eq!(select_tier(70, 32, 1., 2 * full, 2 * full), TierCFullY);
     assert_eq!(
         select_tier(70, 33, 0.01, usize::MAX, usize::MAX),
@@ -673,6 +736,8 @@ fn circuit<'a>(id: &'a str, epochs: &'a [WoodburyEpoch]) -> CircuitTelemetry<'a>
     CircuitTelemetry {
         id,
         epochs,
+        constant_k_transitions: 9 * epochs.len(),
+        total_transitions: 10 * epochs.len(),
         max_regression: 0.02,
     }
 }
@@ -709,12 +774,38 @@ fn flip_ratio_and_bootstrap_resample_whole_circuits_reproducibly() {
     // is 7/4. Flattening the epochs would instead give nearly 4.
     for workers in THREADS {
         assert_eq!(bootstrap_p10(&group, workers), Some(1.75));
-        assert_eq!(woodbury_gate(&group, Some(0.9), workers), PromoteL2WFirst);
+        assert_eq!(woodbury_gate(&group, workers), PromoteL2WFirst);
         group.reverse();
     }
     let pair = [circuit("a", &slow), circuit("d", &much_more_frequent)];
     assert_eq!(bootstrap_p10(&pair, 4), Some(1.));
-    assert_eq!(woodbury_gate(&pair, Some(1.), 4), KeepL2KFirst);
+    assert_eq!(woodbury_gate(&pair, 4), KeepL2KFirst);
+}
+
+#[test]
+fn gate_pools_valid_transition_counts_across_all_circuits() {
+    let epochs = [epoch(2.)];
+    let a = circuit("a", &epochs); // 9 of 10 transitions have constant k.
+    let b = |constant_k_transitions, total_transitions| CircuitTelemetry {
+        constant_k_transitions,
+        total_transitions,
+        ..circuit("b", &epochs)
+    };
+    // At 80 of 100 the unweighted mean of the two fractions exceeds 80%.
+    for (counts, expected) in [
+        (b(70, 90), KeepL2KFirst),
+        (b(71, 90), KeepL2KFirst),
+        (b(72, 90), PromoteL2WFirst),
+        // The extra constant transition in a must count even at this scale.
+        (b(usize::MAX / 5 * 4 - 1, usize::MAX), KeepL2KFirst),
+        (b(usize::MAX / 5 * 4, usize::MAX), PromoteL2WFirst),
+        (b(0, 0), KeepL2KFirst),
+        (b(1, 0), KeepL2KFirst),
+        (b(2, 1), KeepL2KFirst),
+    ] {
+        assert_eq!(woodbury_gate(&[a, counts], 1), expected);
+        assert_eq!(woodbury_gate(&[counts, a], 1), expected);
+    }
 }
 
 #[test]
@@ -724,7 +815,7 @@ fn promotion_requires_all_three_gates_and_complete_telemetry() {
         let epochs = [epoch(g)];
         let pair = [circuit("a", &epochs), circuit("b", &epochs)];
         assert_eq!(bootstrap_p10(&pair, 1), Some(g));
-        let decision = woodbury_gate(&pair, Some(0.8_f64.next_up()), 1);
+        let decision = woodbury_gate(&pair, 1);
         assert_eq!(
             decision,
             if g > 1.3 {
@@ -738,9 +829,6 @@ fn promotion_requires_all_three_gates_and_complete_telemetry() {
     let data = [good];
     let a = circuit("a", &data);
     let b = circuit("b", &data);
-    for fraction in [None, Some(0.8), Some(0.79), Some(f64::NAN), Some(1.01)] {
-        assert_eq!(woodbury_gate(&[a, b], fraction, 1), KeepL2KFirst);
-    }
     for max_regression in [0.02_f64.next_up(), 0.05, f64::NAN, f64::INFINITY] {
         assert_eq!(
             woodbury_gate(
@@ -751,7 +839,6 @@ fn promotion_requires_all_three_gates_and_complete_telemetry() {
                         ..b
                     }
                 ],
-                Some(1.),
                 1
             ),
             KeepL2KFirst
@@ -764,9 +851,9 @@ fn promotion_requires_all_three_gates_and_complete_telemetry() {
         &[a, circuit("b", &[])],
         &[a, circuit("", &data)],
     ] {
-        assert_eq!(woodbury_gate(circuits, Some(1.), 1), KeepL2KFirst);
+        assert_eq!(woodbury_gate(circuits, 1), KeepL2KFirst);
     }
-    assert_eq!(woodbury_gate(&[a, b], Some(1.), 0), KeepL2KFirst);
+    assert_eq!(woodbury_gate(&[a, b], 0), KeepL2KFirst);
     let p = good.measurements.unwrap();
     for invalid in [
         WoodburyEpoch { m: 0, ..good },
@@ -791,7 +878,7 @@ fn promotion_requires_all_three_gates_and_complete_telemetry() {
     ] {
         assert_eq!(invalid.flip_ratio(), None);
         assert_eq!(
-            woodbury_gate(&[a, circuit("b", &[good, invalid])], Some(1.), 1),
+            woodbury_gate(&[a, circuit("b", &[good, invalid])], 1),
             KeepL2KFirst
         );
     }
@@ -815,7 +902,8 @@ fn pivoted_numeric_reach_and_large_rank_density() -> Result<()> {
     assert!((obs.spectrum.unwrap().condition_1 - 1.).abs() < 1e-14);
     assert!((obs.spectrum.unwrap().cluster_radius - 1.).abs() < 1e-14);
     assert_eq!(obs.epoch.measurements.unwrap().cost_ratio(), Some(0.5));
-    assert_eq!(obs.epoch.flip_ratio(), Some(4. / 3.));
+    assert_eq!(obs.epoch.beta, 0.5);
+    assert_eq!(obs.epoch.flip_ratio(), Some(4. / 5.));
 
     let a = CscPattern {
         n: 33,
@@ -831,6 +919,7 @@ fn pivoted_numeric_reach_and_large_rank_density() -> Result<()> {
     values[32] = 1.;
     let obs = observer.observe(key, &a, &values, &[], None)?;
     assert_eq!(obs.spectrum.unwrap().condition_1, 1.);
-    assert_eq!(obs.epoch.beta, 32. / 33.);
+    assert_eq!(obs.step_beta, 32. / 33.);
+    assert_eq!(obs.epoch.beta, (33. + 32.) / (3. * 33.));
     Ok(())
 }
