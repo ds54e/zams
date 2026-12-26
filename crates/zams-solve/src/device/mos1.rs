@@ -222,11 +222,33 @@ impl Mos1 {
         (channel * modulation, gm, gds)
     }
     fn noise_bias(&self, x: &[f64]) -> (f64, f64, f64) {
-        let sign = self.sign();
-        let vds = sign * (x[0] - x[2]);
-        let source = if vds < 0. { x[0] } else { x[2] };
-        let (von, _) = self.threshold(sign * (x[3] - source));
-        self.channel(sign * (x[1] - source) - von, vds.abs())
+        let b = self.bias(x);
+        self.channel(b.u, b.vds)
+    }
+
+    fn white_power(&self, gm: f64) -> f64 {
+        self.multiplier * (8. / 3.) * super::BOLTZMANN * self.kelvin() * gm.abs()
+    }
+
+    fn flicker_law(&self, id: f64, gm: f64) -> super::PowerLaw {
+        // Use the MOS1 noise fallback oxide thickness (100 nm) without
+        // enabling intrinsic gate charge on cards that omit TOX.
+        let cox = if self.meyer_cox > 0. {
+            self.meyer_cox
+        } else if self.cox > 0. {
+            self.cox
+        } else {
+            3.9 * 8.854214871e-12 / 1e-7
+        };
+        // NLEV=0 uses Leff². NLEV=1 uses channel area. NLEV=2
+        // refers gate noise through gm and applies AF to frequency.
+        let (strength, width, exp) = match self.nlev {
+            0 => (id.abs().powf(self.af), self.l, 1.),
+            1 => (id.abs().powf(self.af), self.w, 1.),
+            _ => (gm * gm, self.w, self.af),
+        };
+        let pwr = self.multiplier * self.kf * strength / (cox * width * self.l);
+        super::PowerLaw { pwr, exp }
     }
 
     fn saturation_currents(&self) -> [f64; 2] {
@@ -304,6 +326,7 @@ impl Mos1 {
 
     /// Gate fractions and partials with respect to overdrive and active Vds,
     /// in active drain, source, bulk order. The saturation floor is capacitive only.
+    #[inline]
     fn meyer_partition(&self, u: f64, vds: f64) -> [(f64, f64, f64); 3] {
         let gb = (-u / self.phi).clamp(0., 1.);
         let dgb = if gb > 0. && gb < 1. {
@@ -318,15 +341,16 @@ impl Mos1 {
             return [(0., 0., 0.), (channel, slope, 0.), (gb, dgb, 0.)];
         }
         let denom = 2. * sat - vds;
+        let denom2 = denom.powi(2);
         let dr = if u > MEYER_MIN_VDSAT {
-            -vds / denom.powi(2)
+            -vds / denom2
         } else {
             0.
         };
         let split = |r: f64, sign: f64| {
             let f = 1. - r * r;
             let df = -2. * channel * r * sign;
-            (channel * f, slope * f + df * dr, df * sat / denom.powi(2))
+            (channel * f, slope * f + df * dr, df * sat / denom2)
         };
         [
             split(sat / denom, 1.),
@@ -345,21 +369,26 @@ impl Mos1 {
     fn gate_charge<const JAC: bool>(
         &self,
         x: &[f64],
-        (drain, source): (usize, usize),
-        von_s: f64,
-        body_s: f64,
-        out: &mut LocalStamp,
+        b: Bias,
+        charges: &mut [f64; 4],
+        jq: &mut [f64; 16],
     ) {
+        let Bias {
+            d: drain,
+            s: source,
+            body: body_s,
+            u,
+            ..
+        } = b;
         let sign = self.sign();
         let c = self.cox * self.w * self.l;
         let (von_d, body_d) = self.threshold(sign * (x[3] - x[drain]));
-        let u = sign * (x[1] - x[source]) - von_s;
         let v = sign * (x[1] - x[drain]) - von_d;
 
         // Smooth the change of active source, with no offset at Vds = 0.
         // The weights are the partials of the smooth maximum w.r.t. u and v.
         let (u_dep, ws, wd) = if self.gamma == 0. {
-            (sign * (x[1] - x[3]) - von_s, 0., 0.)
+            (sign * (x[1] - x[3]) - b.von, 0., 0.)
         } else if self.phi > 0. {
             let span = (u - v).hypot(MEYER_MIN_VDSAT);
             let skew = (u - v) / span;
@@ -398,11 +427,11 @@ impl Mos1 {
         let qgb = depletion * depth
             + 0.5 * self.phi * depth * depth
             + (2. / 3.) * (weak - 0.25 * self.phi - mobile);
-        out.q[1] += sign * c * qgb;
+        charges[1] += sign * c * qgb;
         if JAC {
             let cap = c * (depth + (2. / 3.) * (dw - dm));
             if self.gamma == 0. {
-                pair(&mut out.jq, 1, 3, cap);
+                pair(jq, 1, 3, cap);
             } else {
                 for (col, value) in [
                     (1, cap),
@@ -410,8 +439,8 @@ impl Mos1 {
                     (source, -cap * ws * (1. + body_s)),
                     (3, cap * (ws * body_s + wd * body_d)),
                 ] {
-                    out.jq[4 + col] += value;
-                    out.jq[12 + col] -= value;
+                    jq[4 + col] += value;
+                    jq[12 + col] -= value;
                 }
             }
         }
@@ -448,8 +477,8 @@ impl Mos1 {
                 )
             });
         for (i, (q, ci, cj)) in [drain, source].into_iter().zip(channel) {
-            out.q[1] += sign * q;
-            out.q[i] -= sign * q;
+            charges[1] += sign * q;
+            charges[i] -= sign * q;
             if !JAC {
                 continue;
             }
@@ -460,8 +489,8 @@ impl Mos1 {
                 (1, -ci - cj),
                 (3, -(ci * body_d + cj * body_s)),
             ] {
-                out.jq[4 * i + col] += value;
-                out.jq[4 + col] -= value;
+                jq[4 * i + col] += value;
+                jq[4 + col] -= value;
             }
         }
     }
@@ -756,6 +785,13 @@ impl DeviceEval for Mos1 {
         if !self.kf.is_finite() || self.kf < 0. || !self.af.is_finite() {
             return Err(crate::error("invalid MOS1 flicker parameters"));
         }
+        // A cutoff initial sample can hide a non-finite channel coefficient.
+        if [self.vth, self.kp, self.lambda, self.gamma, self.phi]
+            .iter()
+            .any(|v| !v.is_finite())
+        {
+            return Err(crate::error("non-finite MOS1 channel parameter"));
+        }
         super::positive_parameter("MOS1", "m", self.multiplier)?;
         super::positive_parameter("MOS1", "w", self.w)?;
         super::positive_parameter("MOS1", "l", self.l)
@@ -770,11 +806,7 @@ impl DeviceEval for Mos1 {
     fn white_noise_sources(&self, bias: &[f64]) -> crate::Result<Vec<(Node, Node, f64)>> {
         let [d, _, s, _] = self.terminals;
         let (_, gm, _) = self.noise_bias(bias);
-        Ok(vec![(
-            d,
-            s,
-            self.multiplier * (8. / 3.) * super::BOLTZMANN * self.kelvin() * gm.abs(),
-        )])
+        Ok(vec![(d, s, self.white_power(gm))])
     }
     fn model_flicker(&self) -> bool {
         true
@@ -788,24 +820,7 @@ impl DeviceEval for Mos1 {
         }
         let [d, _, s, _] = self.terminals;
         let (id, gm, _) = self.noise_bias(bias);
-        // Use the MOS1 noise fallback oxide thickness (100 nm) without
-        // enabling intrinsic gate charge on cards that omit TOX.
-        let cox = if self.meyer_cox > 0. {
-            self.meyer_cox
-        } else if self.cox > 0. {
-            self.cox
-        } else {
-            3.9 * 8.854214871e-12 / 1e-7
-        };
-        // NLEV=0 uses Leff². NLEV=1 uses channel area. NLEV=2
-        // refers gate noise through gm and applies AF to frequency.
-        let (strength, width, exp) = match self.nlev {
-            0 => (id.abs().powf(self.af), self.l, 1.),
-            1 => (id.abs().powf(self.af), self.w, 1.),
-            _ => (gm * gm, self.w, self.af),
-        };
-        let pwr = self.multiplier * self.kf * strength / (cox * width * self.l);
-        Ok(vec![(d, s, super::PowerLaw { pwr, exp })])
+        Ok(vec![(d, s, self.flicker_law(id, gm))])
     }
     fn checkpoint_fingerprint(&self) -> Option<u64> {
         let mut h = crate::fingerprint::Digest::new();
@@ -941,6 +956,7 @@ impl Mos1 {
         let b = self.bias(x);
         (b.d, b.von + b.u, b.u, b.vds)
     }
+    #[inline]
     fn bias(&self, x: &[f64]) -> Bias {
         let sign = self.sign();
         let vds = sign * (x[0] - x[2]);
@@ -1054,35 +1070,17 @@ impl Mos1 {
         channel: (f64, f64, f64),
         out: &mut LocalStamp,
     ) {
-        out.dq_dt.clear();
-        out.q.resize(4, 0.);
-        out.q.fill(0.);
-        if JAC {
-            out.jq.resize(16, 0.);
-            out.jq.fill(0.);
-        }
         let sign = self.sign();
-        let Bias {
-            d,
-            s,
-            vds,
-            von,
-            body,
-            u,
-        } = b;
+        let Bias { d, s, u, vds, .. } = b;
         let (f, jf) = self.resist::<JAC>(x, b, channel);
-        out.f.clear();
-        out.f.extend_from_slice(&f);
-        if JAC {
-            out.jf.clear();
-            out.jf.extend_from_slice(&jf);
-        }
+        let mut charges = [0.; 4];
+        let mut jq = [0.; 16];
         if self.cox != 0. {
             if tran || self.ac_charge_integrable() {
-                self.gate_charge::<JAC>(x, (d, s), von, body, out);
+                self.gate_charge::<JAC>(x, b, &mut charges, &mut jq);
             } else if JAC {
                 for (i, cap) in [d, s, 3].into_iter().zip(self.meyer(u, vds)) {
-                    pair(&mut out.jq, 1, i, cap);
+                    pair(&mut jq, 1, i, cap);
                 }
             }
         }
@@ -1092,10 +1090,10 @@ impl Mos1 {
             (3, self.cgbo * self.l),
         ] {
             let q = cap * (x[1] - x[i]);
-            out.q[1] += q;
-            out.q[i] -= q;
+            charges[1] += q;
+            charges[i] -= q;
             if JAC {
-                pair(&mut out.jq, 1, i, cap);
+                pair(&mut jq, 1, i, cap);
             }
         }
 
@@ -1103,30 +1101,37 @@ impl Mos1 {
             for i in [0, 2] {
                 let v = sign * (x[3] - x[i]);
                 let (q, cap) = depletion(v, self.cj, self.mj, self.pb, 0.5);
-                out.q[i] -= sign * q;
+                charges[i] -= sign * q;
                 if JAC {
-                    pair(&mut out.jq, i, 3, cap);
+                    pair(&mut jq, i, 3, cap);
                 }
             }
         }
-        out.q[3] = -(out.q[0] + out.q[1] + out.q[2]);
-        if !JAC {
-            if self.multiplier != 1. {
-                for value in out.f.iter_mut().chain(&mut out.q) {
-                    *value *= self.multiplier;
-                }
-            }
-            return;
+        charges[3] = -(charges[0] + charges[1] + charges[2]);
+        out.dq_dt.clear();
+        self.store::<JAC, _>(&mut out.f, f);
+        self.store::<JAC, _>(&mut out.q, charges);
+        if JAC {
+            self.store::<JAC, _>(&mut out.jf, jf);
+            self.store::<JAC, _>(&mut out.jq, jq);
         }
-        out.scale(self.multiplier);
-        // Invalid operations may choose different NaN signs and payloads
-        // in packed and scalar arithmetic. Canonicalize at the stamp boundary.
-        for values in [&mut out.f, &mut out.q, &mut out.jf, &mut out.jq] {
-            for v in values {
-                if v.is_nan() {
-                    *v = f64::NAN;
-                }
-            }
+    }
+
+    // Scale fixed-size rows before publishing them. Packed and scalar invalid
+    // operations may choose different NaN payloads. Canonicalize after scaling,
+    // leaving signed zeros and the physical flow path untouched.
+    #[inline]
+    fn store<const CANONICAL: bool, const N: usize>(&self, dst: &mut Vec<f64>, values: [f64; N]) {
+        let values = if self.multiplier == 1. {
+            values
+        } else {
+            values.map(|v| v * self.multiplier)
+        };
+        dst.clear();
+        if CANONICAL {
+            dst.extend_from_slice(&values.map(|v| if v.is_nan() { f64::NAN } else { v }));
+        } else {
+            dst.extend_from_slice(&values);
         }
     }
 }
