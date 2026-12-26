@@ -125,12 +125,28 @@ fn active(sim: &mut Simulator, end: f64, seam: Seam) -> Result<ClockWindow> {
         let (step, events) = sim.step(end)?;
         sim.recycle_step(step);
         window.samples.push((sim.time, sim.x.clone()));
-        window.crossings.extend(events);
+        if window.crossings.is_empty() {
+            window.crossings = events;
+        } else {
+            window.crossings.extend(events);
+        }
     }
     if sim.time != end || window.samples.is_empty() {
         return Err(error("clock window missed its endpoint"));
     }
     Ok(window)
+}
+
+// Predictors need all guard updates, but no history of emitted crossings.
+fn advance_private(sim: &mut Simulator, end: f64) -> Result<()> {
+    if !end.is_finite() || end < sim.time {
+        return Err(error("invalid transient horizon"));
+    }
+    while sim.time < end {
+        let (step, _) = sim.step(end)?;
+        sim.recycle_step(step);
+    }
+    Ok(())
 }
 
 struct Tolerances {
@@ -233,13 +249,14 @@ fn verify(
     probe: &PortableCheckpoint,
     tolerances: &Tolerances,
     spent: &[[Budget; 3]],
-) -> std::result::Result<Ledger, Rejection> {
+    next: &mut Ledger,
+) -> Trial<()> {
     if !accepted.same_window_history(probe) {
         return Err(Rejection::History);
     }
     // Stage the whole debit. Neither a later row failure nor a failed
     // limiter replay may spend any of the successor's budget.
-    let mut next = spent.to_vec();
+    next.resize(spent.len(), [Budget::EMPTY; 3]);
     let reference = accepted.window_state();
     let trial = probe.window_state();
     for field in 0..3 {
@@ -248,13 +265,15 @@ fn verify(
         }
         for (i, row) in next.iter_mut().enumerate() {
             let x = reference[field][i];
-            row[field].charge(i, trial[field][i] - x, tolerances.scale(i, field, x))?;
+            let mut budget = spent[i][field];
+            budget.charge(i, trial[field][i] - x, tolerances.scale(i, field, x))?;
+            row[field] = budget;
         }
     }
     if !same_boundary(accepted, nominal) {
         return Err(Rejection::Nominal);
     }
-    Ok(next)
+    Ok(())
 }
 
 struct Candidate {
@@ -341,8 +360,10 @@ impl Plan<'_> {
     // the fine mesh even when the nominal guess can take larger steps.
     fn probe(&self, sim: &mut Simulator, i: usize) -> Trial<Probe> {
         let failed = |_| Rejection::Speculation;
-        let x = sim.x.clone();
-        let q = sim.jump_seed().map_err(failed)?.q_minus;
+        let JumpSeed {
+            x_minus: x,
+            q_minus: q,
+        } = sim.jump_seed().map_err(failed)?;
         let rows = &self.tolerances.storage;
         let seed = if i == 1 {
             self.first_seed.clone()
@@ -364,7 +385,7 @@ impl Plan<'_> {
             }
             kicks.push(dx);
         }
-        sim.advance(self.edges[i]).map_err(failed)?;
+        advance_private(sim, self.edges[i]).map_err(failed)?;
         Ok(Probe {
             end: sim.window_checkpoint().map_err(failed)?,
             kicks,
@@ -388,7 +409,7 @@ impl Plan<'_> {
             } else {
                 sim.set_replay_step(16. * h);
             }
-            let coarse = sim.advance(tail);
+            let coarse = advance_private(sim, tail);
             if sim.config.adaptive {
                 sim.config.max_step = h;
             } else {
@@ -400,8 +421,7 @@ impl Plan<'_> {
             sim.circuit.reset_replay_caches();
             sim.circuit.set_dense_promoted(promoted);
         }
-        sim.advance(start)?;
-        Ok(())
+        advance_private(sim, start)
     }
 
     fn fine(&self, sim: &mut Simulator, i: usize, predicted_steps: u64) -> Trial<Candidate> {
@@ -568,7 +588,7 @@ impl Candidate {
         sim: &mut Simulator,
         prefix: PortableCheckpoint,
         restart: &mut Option<PortableCheckpoint>,
-    ) -> std::result::Result<ClockWindow, Rejection> {
+    ) -> Trial<(ClockWindow, PortableCheckpoint)> {
         let prior = sim.stats.clone();
         let hash = sim.trajectory_hash;
         sim.install_window(&self.end)
@@ -578,7 +598,7 @@ impl Candidate {
         if sim.config.observe_trajectory_hash {
             sim.trajectory_hash = self.window.extend_hash(hash);
         }
-        Ok(self.window)
+        Ok((self.window, self.end))
     }
 }
 
@@ -602,6 +622,8 @@ struct Prefix<'a> {
     sim: &'a mut Simulator,
     windows: Vec<ClockWindow>,
     spent: Ledger,
+    debit: Ledger,
+    installed: Option<PortableCheckpoint>,
     restart: Option<PortableCheckpoint>,
 }
 
@@ -611,27 +633,37 @@ impl Prefix<'_> {
             let (Some(probe), Some(candidate)) = (&slot.probe, &slot.candidate) else {
                 break;
             };
-            let prefix = self
-                .sim
-                .window_checkpoint()
-                .map_err(|_| Rejection::Unsupported)?;
+            let prefix = match self.installed.take() {
+                Some(cp) => cp,
+                None => self
+                    .sim
+                    .window_checkpoint()
+                    .map_err(|_| Rejection::Unsupported)?,
+            };
             let probe = probe.as_ref().map_err(|&e| e)?;
             probe.check(&prefix, tolerances)?;
             let candidate = candidate.as_ref().map_err(|&e| e)?;
-            let debit = verify(
+            verify(
                 &prefix,
                 &candidate.nominal,
                 &probe.end,
                 tolerances,
                 &self.spent,
+                &mut self.debit,
             )?;
             if !self.sim.config.adaptive && self.sim.stats.accepted != candidate.predicted_steps {
                 return Err(Rejection::Nominal);
             }
             let candidate = slot.candidate.take().unwrap()?;
-            let window = candidate.commit(self.sim, prefix, &mut self.restart)?;
+            let (window, end) = candidate.commit(self.sim, prefix, &mut self.restart)?;
+            // Installation already checked this endpoint. Only stats and the
+            // digest changed, neither enters seam comparison. A live replay
+            // needs those merged fields, and native limiters need recapture.
+            if self.restart.is_none() && !self.sim.circuit.stateful() {
+                self.installed = Some(end);
+            }
             slot.probe = None;
-            self.spent = debit;
+            std::mem::swap(&mut self.spent, &mut self.debit);
             self.windows.push(window);
         }
         Ok(())
@@ -794,16 +826,16 @@ fn corrections(
         let Some(Ok(old)) = &slot.candidate else {
             break;
         };
-        let end = old.end.clone();
         let count = old.window.samples.len() as u64;
         if (!sim.config.adaptive && old.predicted_steps != steps)
             || !same_boundary(&seed, &old.nominal)
         {
             indices.push(first + offset);
             jobs.push(Job::Correct(first + offset, Box::new(seed), steps));
-            slot.candidate = None;
+            seed = slot.candidate.take().unwrap().unwrap().end;
+        } else {
+            seed = old.end.clone();
         }
-        seed = end;
         let Some(next) = steps.checked_add(count) else {
             break;
         };
@@ -824,6 +856,15 @@ fn clock_edges(sim: &Simulator, period: f64, periods: usize, workers: usize) -> 
         || !sim.x.iter().all(|v| v.is_finite())
     {
         return Err(error("invalid clock window configuration"));
+    }
+    // Beyond 2^53 two consecutive indices project to the same f64. Check
+    // the outer bounds before reserving space or advancing the live prefix.
+    if periods as u128 > 1 << 53
+        || !period.recip().is_finite()
+        || sim.time + period <= sim.time
+        || !(periods as f64).mul_add(period, sim.time).is_finite()
+    {
+        return Err(error("unrepresentable clock window endpoint"));
     }
     let mut edges = vec![sim.time];
     edges
@@ -893,6 +934,8 @@ pub fn run_parareal_windows(sim: &mut Simulator, config: WindowConfig) -> Result
     let mut slots: Vec<_> = (1..config.periods).map(|_| Slot::default()).collect();
     let mut prefix = Prefix {
         spent: vec![[Budget::EMPTY; 3]; sim.x.len()],
+        debit: Vec::new(),
+        installed: None,
         sim,
         windows,
         restart: None,
@@ -923,6 +966,7 @@ pub fn run_parareal_windows(sim: &mut Simulator, config: WindowConfig) -> Result
                 continue;
             }
         }
+        prefix.installed = None;
         resume_live(prefix.sim, &mut prefix.restart)?;
         // Discrete memory and a cold chord can disagree at just one seam.
         // On failed contraction, exhausted budget or stalled correction,
@@ -1081,7 +1125,7 @@ impl Boundary {
             return Err(Rejection::History);
         }
         let cfg = plan.config;
-        let h = plan.template.config.max_step;
+        let rate_atol = cfg.charge_abstol / plan.template.config.max_step;
         let mut failure = None;
         for (i, &current) in plan.current.iter().enumerate() {
             let dx = (x[i] - x0[i]).abs();
@@ -1090,7 +1134,7 @@ impl Boundary {
             let abs = if current {
                 // Branch currents and the companion rate are in amperes.
                 // Express their absolute defects as charge over one fine step.
-                cfg.charge_abstol / h
+                rate_atol
             } else {
                 report.max_voltage_error = report.max_voltage_error.max(dx);
                 cfg.voltage_abstol
@@ -1099,7 +1143,7 @@ impl Boundary {
             for (diff, floor, reference) in [
                 (dx, abs, x[i]),
                 (dq, cfg.charge_abstol, q[i]),
-                (rate, cfg.charge_abstol / h, qdot[i]),
+                (rate, rate_atol, qdot[i]),
             ] {
                 let tolerance = floor + cfg.reltol * reference.abs();
                 if !(tolerance.is_finite() && diff <= tolerance) {
@@ -1215,7 +1259,7 @@ impl<'a> CoarsePlan<'a> {
                 } else {
                     sim.set_replay_step(coarse);
                 }
-                sim.advance(tail)?;
+                advance_private(&mut sim, tail)?;
                 if !fine.adaptive {
                     sim.set_replay_step(fine.initial_step.min(h));
                 }
@@ -1224,7 +1268,7 @@ impl<'a> CoarsePlan<'a> {
             // Rebuild the outgoing companion stencil with the actual fine
             // method. No predicted step or hash is published as fine work.
             sim.config.osdi_workers = self.budget;
-            sim.advance(end)?;
+            advance_private(&mut sim, end)?;
             sim.config.osdi_workers = fine.osdi_workers;
             seeds.push(Arc::new(Boundary::capture(&sim)?));
         }
@@ -1273,23 +1317,26 @@ impl<'a> CoarsePlan<'a> {
                     .spawn_scoped(scope, move || {
                         (first + lane..seeds.len())
                             .step_by(lanes)
-                            .map(|i| self.fine(&seeds[i], i, inner, steps[i]).map(|w| (i, w)))
+                            .map(|i| self.fine(&seeds[i], i, inner, steps[i]))
                             .collect::<Result<Vec<_>>>()
                     })
                     .map_err(|_| Rejection::Speculation)?;
                 handles.push(handle);
             }
-            let mut results = Vec::with_capacity(seeds.len() - first);
+            let mut batches = Vec::with_capacity(lanes);
             for handle in handles {
-                results.extend(
+                batches.push(
                     handle
                         .join()
                         .map_err(|_| Rejection::Speculation)?
-                        .map_err(|_| Rejection::Speculation)?,
+                        .map_err(|_| Rejection::Speculation)?
+                        .into_iter(),
                 );
             }
-            results.sort_unstable_by_key(|(i, _)| *i);
-            Ok(results.into_iter().map(|(_, w)| w).collect())
+            // Invert the round-robin assignment without sorting full windows.
+            Ok((0..seeds.len() - first)
+                .map(|i| batches[i % lanes].next().unwrap())
+                .collect())
         })
     }
 
@@ -1302,6 +1349,7 @@ impl<'a> CoarsePlan<'a> {
         // grids also check their snap budget against measured fine counts.
         let mut steps: Vec<_> = seeds.iter().map(|seed| seed.accepted).collect();
         let mut windows = Vec::with_capacity(seeds.len());
+        let mut prefix_max = (0., 0.);
         loop {
             let first = windows.len();
             report.run.fine_sweeps.push((first..seeds.len()).collect());
@@ -1309,11 +1357,13 @@ impl<'a> CoarsePlan<'a> {
             let sweep = self.sweep(&seeds, &steps, first);
             report.fine_time += timer.elapsed();
             windows.extend(sweep?);
-            report.max_voltage_error = 0.;
-            report.max_charge_error = 0.;
-            let mut count = self.template.stats.accepted;
+            // The frozen interfaces have identical operands across sweeps.
+            // Carry their maxima, then recheck the first changed seed.
+            (report.max_voltage_error, report.max_charge_error) = prefix_max;
+            let start = first.max(1);
+            let mut count = steps[start - 1];
             let mut blocked = None;
-            for i in 1..seeds.len() {
+            for i in start..seeds.len() {
                 let prev = &windows[i - 1];
                 count = count
                     .checked_add(prev.window.samples.len() as u64)
@@ -1324,6 +1374,9 @@ impl<'a> CoarsePlan<'a> {
                 }
                 if !self.template.config.adaptive && count != steps[i] {
                     blocked.get_or_insert((i, Rejection::Nominal));
+                }
+                if blocked.is_none() {
+                    prefix_max = (report.max_voltage_error, report.max_charge_error);
                 }
                 steps[i] = count;
             }
@@ -1900,14 +1953,14 @@ mod tests {
         Arc::make_mut(&mut perturbed.x)[x.0] = sim.x[x.0].next_up();
         let adjacent = perturbed.checkpoint(&[])?;
         assert_eq!(
-            verify(&saved, &adjacent, &saved, &tol, &spent).unwrap_err(),
+            verify(&saved, &adjacent, &saved, &tol, &spent, &mut vec![]).unwrap_err(),
             Rejection::Nominal
         );
         sim.guards[0].initialize(&vec![1.; sim.x.len()]);
         let changed = sim.window_checkpoint()?;
         assert!(same_stamp(saved.x(), changed.x()));
         assert_eq!(
-            verify(&saved, &saved, &changed, &tol, &spent).unwrap_err(),
+            verify(&saved, &saved, &changed, &tol, &spent, &mut vec![]).unwrap_err(),
             Rejection::History
         );
         Ok(())
