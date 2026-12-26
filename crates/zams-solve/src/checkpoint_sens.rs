@@ -59,7 +59,12 @@ fn split(n: usize, s: usize) -> usize {
     if n <= s.saturating_add(1) {
         return 1;
     }
-    let (mut lo, mut hi) = (1, n - 1);
+    // Most trees need only the second level. Avoid a horizon-wide
+    // search (and repeated saturated binomial products) in that case.
+    if n <= beta(s, 2) {
+        return (s + 1).min(n - s);
+    }
+    let (mut lo, mut hi) = (2, n - 1);
     while hi - lo > 1 {
         let mid = lo + (hi - lo) / 2;
         if beta(s, mid) < n {
@@ -158,7 +163,7 @@ impl CheckpointSchedule {
                 });
                 peak = peak.max(marks.len());
                 if index >= budget && !self.single_pass {
-                    next = next_mark(index, hint, width, budget + 1 - marks.len());
+                    next = next_mark(index, hint, width, budget - marks.len() + 1);
                 }
             }
             // Retire the previous window before constructing any new frame.
@@ -328,7 +333,7 @@ impl CheckpointSensitivity {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Pullback {
     rhs: Vec<f64>,
     weights: Vec<(f64, f64)>,
@@ -343,6 +348,8 @@ struct StageSolver {
     pool: PencilLu,
     constant: Option<Arc<Jacobians>>,
     last_alpha: Option<f64>,
+    // Adjacent frames in a window share the very same accepted endpoint.
+    left: Option<(f64, Arc<[f64]>, Arc<Jacobians>)>,
     work: Vec<f64>,
 }
 impl StageSolver {
@@ -357,6 +364,7 @@ impl StageSolver {
                 .transpose()?
                 .map(Arc::new),
             last_alpha: None,
+            left: None,
             work: vec![0.; sim.x.len()],
         })
     }
@@ -368,7 +376,11 @@ impl StageSolver {
         x: &[f64],
         alpha: f64,
         rhs: &mut [f64],
+        assembled: Option<&Jacobians>,
     ) -> Result<()> {
+        if !alpha.is_finite() || rhs.iter().any(|v| !v.is_finite()) {
+            return Err(error("non-finite checkpointed adjoint RHS or coefficient"));
+        }
         let lu = if let Some((f, q)) = self.constant.as_deref() {
             if self.last_alpha == Some(alpha) {
                 self.pool
@@ -379,6 +391,8 @@ impl StageSolver {
                 self.last_alpha = Some(alpha);
                 lu
             }
+        } else if let Some((f, q)) = assembled {
+            self.pool.factor(f, q, alpha)?
         } else {
             let (f, q) = circuit.transient_jacobians(t, x)?;
             self.pool.factor(&f, &q, alpha)?
@@ -404,22 +418,33 @@ impl Pullback {
         t: f64,
         x: &[f64],
         alpha: f64,
+        assembled: Option<&Jacobians>,
     ) -> Result<()> {
-        solver.solve(circuit, t, x, alpha, &mut self.rhs)?;
+        debug_assert_eq!(self.rhs.len(), self.weights.len());
+        solver.solve(circuit, t, x, alpha, &mut self.rhs, assembled)?;
         for (&l, w) in self.rhs.iter().zip(&mut self.weights) {
-            if !l.is_finite() {
-                return Err(error("non-finite checkpointed adjoint"));
-            }
             w.0 -= l;
             w.1 -= alpha * l;
+            if !l.is_finite() || !w.0.is_finite() || !w.1.is_finite() {
+                return Err(error("non-finite checkpointed adjoint"));
+            }
         }
         Ok(())
     }
 
     fn history(&mut self, (f, q): &Jacobians, lambda: &[f64], charge: f64, flow: f64) {
+        // A fresh history overwrites every row. Keep the explicit zero
+        // operands for the same signed-zero behavior as the accumulated case.
+        if self.weights.is_empty() {
+            self.weights
+                .extend(lambda.iter().map(|&l| (0. - flow * l, 0. + charge * l)));
+        } else {
+            for (w, &l) in self.weights.iter_mut().zip(lambda) {
+                w.0 -= flow * l;
+                w.1 += charge * l;
+            }
+        }
         for (i, &l) in lambda.iter().enumerate() {
-            self.weights[i].0 -= flow * l;
-            self.weights[i].1 += charge * l;
             for &(j, v) in q.row(i) {
                 self.rhs[j] += charge * v * l;
             }
@@ -433,21 +458,79 @@ impl Pullback {
 }
 
 // Gear can send a contribution past the left endpoint of a replay window.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Boundary {
     current: Pullback,
     older: Pullback,
 }
 
+// Keep only the two live RHS workspaces and the weight vectors needed
+// by one contraction. No frame or state survives retirement of the window.
+#[derive(Default)]
+struct Tape {
+    samples: Vec<Sample>,
+    weights: Vec<Vec<(f64, f64)>>,
+    end_rhs: Vec<f64>,
+    mid_rhs: Vec<f64>,
+}
+
+impl Tape {
+    fn blank(&mut self, n: usize, middle: bool) -> Pullback {
+        let mut rhs = std::mem::take(if middle {
+            &mut self.mid_rhs
+        } else {
+            &mut self.end_rhs
+        });
+        rhs.clear();
+        rhs.resize(n, 0.);
+        Pullback {
+            rhs,
+            weights: self.weights.pop().unwrap_or_default(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.weights.extend(self.samples.drain(..).map(|mut s| {
+            s.weights.clear();
+            s.weights
+        }));
+    }
+}
+
+// Move the dense stage directly out of its frame. Converting its Vec
+// to an Arc would allocate and copy the state at every TR-BDF2 midpoint.
+enum SampleState {
+    Dc(Arc<[f64]>),
+    Endpoint(Arc<[f64]>),
+    Stage(Vec<f64>),
+}
+
+impl std::ops::Deref for SampleState {
+    type Target = [f64];
+
+    fn deref(&self) -> &[f64] {
+        match self {
+            Self::Dc(x) | Self::Endpoint(x) => x,
+            Self::Stage(x) => x,
+        }
+    }
+}
+
 struct Sample {
     t: f64,
-    x: Arc<[f64]>,
-    flags: u32,
+    x: SampleState,
     ramp_start: Option<f64>,
     weights: Vec<(f64, f64)>,
 }
 
 impl Sample {
+    fn flags(&self) -> u32 {
+        match self.x {
+            SampleState::Dc(_) => ANALYSIS_DC | ANALYSIS_STATIC,
+            _ => ANALYSIS_TRAN,
+        }
+    }
+
     fn weight(&self, row: Node) -> (f64, f64) {
         if row == GROUND {
             (0., 0.)
@@ -469,6 +552,7 @@ impl Sample {
 // reduced to a subtotal before being added to the preceding window.
 type Contraction = dyn FnMut(&Sample, &mut f64) -> Result<()> + Send;
 struct Column {
+    single_stamp: bool,
     value: DcMismatchDerivative,
     add: Box<Contraction>,
 }
@@ -528,12 +612,18 @@ impl Column {
         add: impl FnMut(&Sample, &mut f64) -> Result<()> + Send + 'static,
     ) -> Self {
         Self {
+            single_stamp: false,
             value: DcMismatchDerivative {
                 nominal,
                 derivative: 0.,
             },
             add: Box::new(add),
         }
+    }
+
+    fn single_stamp(mut self, single: bool) -> Self {
+        self.single_stamp = single;
+        self
     }
 
     fn mos1(
@@ -600,7 +690,7 @@ impl Column {
             }
         }
         Ok(Self::new(partial.nominal, move |s, sum| {
-            partial.evaluate(s.t, &s.x, s.flags, &mut stamp);
+            partial.evaluate(s.t, &s.x, s.flags(), &mut stamp);
             for (i, &row) in rows.iter().enumerate() {
                 let (wf, wq) = s.weight(row);
                 *sum += wf * stamp.f[i] + wq * stamp.q[i];
@@ -622,7 +712,7 @@ impl Column {
                         time: s.t,
                         init_lim: false,
                         enable_lim: false,
-                        tran: s.flags & ANALYSIS_TRAN != 0,
+                        tran: s.flags() & ANALYSIS_TRAN != 0,
                     },
                     &mut stamp,
                 );
@@ -662,9 +752,9 @@ impl Column {
                     for (v, &i) in local.iter_mut().zip(&rows) {
                         *v = s.x[i as usize];
                     }
-                    for (&row, (df, dq)) in dest
-                        .iter()
-                        .zip(stencil.checked_partial(&local, s.t, s.flags)?)
+                    for (&row, (df, dq)) in
+                        dest.iter()
+                            .zip(stencil.checked_partial(&local, s.t, s.flags())?)
                     {
                         let (wf, wq) = s.weight(row);
                         *sum += wf * df + wq * dq;
@@ -717,7 +807,8 @@ impl Column {
             return Ok(Self::new(nominal, move |s, sum| {
                 *sum += s.pair(rows, -1., 0.);
                 Ok(())
-            }));
+            })
+            .single_stamp(true));
         }
 
         if let Some(entry) = catalog.nonlinear.get(base).filter(|_| axis != "rs") {
@@ -756,6 +847,7 @@ impl Column {
             .ok_or_else(unknown)?
             .as_ref()
             .ok_or_else(ambiguous)?;
+        let single = stamps.len() == 1;
         let stamps = stamps.clone();
         Ok(Self::new(nominal, move |s, sum| {
             for stamp in stamps.iter() {
@@ -763,7 +855,8 @@ impl Column {
                 *sum += s.pair(stamp.rows, stamp.g * v, stamp.c * v);
             }
             Ok(())
-        }))
+        })
+        .single_stamp(single))
     }
 }
 
@@ -911,6 +1004,10 @@ impl Frame {
     ) -> Result<(Self, AcceptedStep)> {
         let previous = sim.previous_charge_sample().map(|s| (s.time, s.x.clone()));
         let (step, events) = sim.step(stop)?;
+        let dt = step.end - step.start;
+        if !dt.is_finite() || dt <= 0. {
+            return Err(error("invalid step in checkpointed transient"));
+        }
         if !Arc::ptr_eq(&sim.x, &step.last) && sim.x != step.last {
             return Err(error(
                 "non-differentiable event projection inside transient adjoint",
@@ -919,7 +1016,7 @@ impl Frame {
         let record = AcceptedStep {
             start: step.start,
             end: step.end,
-            dt: step.end - step.start,
+            dt,
             method: step.method,
             order: if step.method == Method::BackwardEuler {
                 1
@@ -955,10 +1052,10 @@ impl Boundary {
         circuit: &Circuit,
         frame: Frame,
         index: usize,
-        samples: &mut Vec<Sample>,
+        tape: &mut Tape,
         objective: &Measurement,
     ) -> Result<()> {
-        let step = frame.step;
+        let mut step = frame.step;
         let h = step.end - step.start;
         let previous_h = frame.previous.as_ref().map(|(t, _)| step.start - t);
         let (alpha, back) = match step.method {
@@ -970,17 +1067,28 @@ impl Boundary {
                 previous_h.ok_or_else(|| error("missing Gear history"))?,
             ),
         };
-        let blank = || Pullback::zero(step.first.len());
-        let left = std::mem::replace(&mut self.older, blank());
+        let n = step.first.len();
+        let left = std::mem::replace(&mut self.older, tape.blank(n, false));
         let mut end = std::mem::replace(&mut self.current, left);
         if let Some(t) = frame.prior[0] {
             objective.seed(frame.prior[1], t, Some(step.start), &mut self.older.rhs);
         }
-        end.solve(solver, circuit, step.end, &step.last, alpha)?;
-        samples.push(Sample {
+        let cached = solver
+            .left
+            .take()
+            .filter(|(t, x, _)| t.to_bits() == step.end.to_bits() && Arc::ptr_eq(x, &step.last));
+        end.solve(
+            solver,
+            circuit,
+            step.end,
+            &step.last,
+            alpha,
+            cached.as_ref().map(|(_, _, m)| m.as_ref()),
+        )?;
+        drop(cached);
+        tape.samples.push(Sample {
             t: step.end,
-            x: step.last,
-            flags: ANALYSIS_TRAN,
+            x: SampleState::Endpoint(step.last),
             ramp_start: frame.ramp.then_some(step.start),
             weights: end.weights,
         });
@@ -993,14 +1101,15 @@ impl Boundary {
         // endpoint. Only the crossing step needs this extra transpose solve.
         if let Some((node, weight, Midpoint::Half { alpha, flow })) = seed {
             let t = step.start + 0.5 * h;
-            let mut half = blank();
+            let mut half = tape.blank(n, true);
+            half.weights.resize(n, (0., 0.));
             half.rhs[node.0] = weight;
-            half.solve(solver, circuit, t, &step.stage, alpha)?;
+            half.solve(solver, circuit, t, &step.stage, alpha, None)?;
             self.current.history(&left, &half.rhs, alpha, flow);
-            samples.push(Sample {
+            tape.mid_rhs = half.rhs;
+            tape.samples.push(Sample {
                 t,
-                x: step.stage.clone().into(),
-                flags: ANALYSIS_TRAN,
+                x: SampleState::Stage(std::mem::take(&mut step.stage)),
                 ramp_start: frame.ramp.then_some(step.start),
                 weights: half.weights,
             });
@@ -1011,24 +1120,23 @@ impl Boundary {
                 self.current
                     .history(&left, &end.rhs, alpha * (1. - weight), 0.);
                 let t = step.start + GAMMA * h;
-                let mut middle = blank();
+                let mut middle = tape.blank(n, true);
                 if let Some((node, weight, _)) = seed {
                     middle.rhs[node.0] = weight;
                 }
-                let mid;
-                let matrices = if let Some(m) = solver.constant.as_deref() {
-                    m
-                } else {
-                    mid = circuit.transient_jacobians(t, &step.stage)?;
-                    &mid
-                };
+                let mid = solver
+                    .constant
+                    .is_none()
+                    .then(|| circuit.transient_jacobians(t, &step.stage))
+                    .transpose()?;
+                let matrices = solver.constant.as_deref().or(mid.as_ref()).unwrap();
                 middle.history(matrices, &end.rhs, alpha * weight, 0.);
-                middle.solve(solver, circuit, t, &step.stage, alpha)?;
+                middle.solve(solver, circuit, t, &step.stage, alpha, mid.as_ref())?;
                 self.current.history(&left, &middle.rhs, alpha, 1.);
-                samples.push(Sample {
+                tape.mid_rhs = middle.rhs;
+                tape.samples.push(Sample {
                     t,
-                    x: step.stage.into(),
-                    flags: ANALYSIS_TRAN,
+                    x: SampleState::Stage(step.stage),
                     ramp_start: None,
                     weights: middle.weights,
                 });
@@ -1055,6 +1163,10 @@ impl Boundary {
                 self.current.history(&left, &end.rhs, alpha, 1.)
             }
         }
+        tape.end_rhs = end.rhs;
+        if solver.constant.is_none() && circuit.core.recipes.is_empty() {
+            solver.left = Some((step.start, step.first, left));
+        }
         Ok(())
     }
 }
@@ -1066,6 +1178,7 @@ struct Sweep<'a> {
     stop: f64,
     budget: usize,
     objective: Measurement,
+    single_stamps: bool,
     columns: Vec<Column>,
     result: CheckpointSensitivity,
 }
@@ -1073,7 +1186,14 @@ struct Sweep<'a> {
 impl Sweep<'_> {
     fn contract(&mut self, samples: &[Sample]) -> Result<()> {
         let workers = self.sim.config.osdi_workers;
-        crate::linear::parallel(&mut self.columns, workers, 1, |_, column| {
+        // A single linear stamp is just a few scalar operations. Budget
+        // lanes by sample visits, keeping expensive device columns independent.
+        let grain = if self.single_stamps {
+            128usize.div_ceil(samples.len().max(1))
+        } else {
+            1
+        };
+        crate::linear::parallel(&mut self.columns, workers, grain, |_, column| {
             for sample in samples {
                 (column.add)(sample, &mut column.value.derivative)?;
             }
@@ -1086,33 +1206,50 @@ impl Sweep<'_> {
     }
 
     fn initial(&mut self, t: f64, x: Arc<[f64]>, mut initial: Pullback, dc: bool) -> Result<()> {
+        if initial.rhs.iter().any(|v| !v.is_finite())
+            || initial
+                .weights
+                .iter()
+                .any(|(f, q)| !f.is_finite() || !q.is_finite())
+        {
+            return Err(error("non-finite checkpointed adjoint at entry"));
+        }
         if dc {
             let circuit = &self.sim.circuit;
             let (f, q) = circuit.jacobians(t, &x)?;
             step_linearize(&f, &q, 0., &[])?
-                .solve_transpose(&mut initial.rhs, &mut vec![0.; x.len()]);
+                .solve_transpose(&mut initial.rhs, &mut self.solver.work);
+            if initial.rhs.iter().any(|v| !v.is_finite()) {
+                return Err(error("non-finite initial DC adjoint"));
+            }
             self.contract(&[Sample {
                 t,
-                x: x.clone(),
-                flags: ANALYSIS_DC | ANALYSIS_STATIC,
+                x: SampleState::Dc(x.clone()),
                 ramp_start: None,
                 weights: initial.rhs.into_iter().map(|l| (-l, 0.)).collect(),
             }])?;
         }
         self.contract(&[Sample {
             t,
-            x,
-            flags: ANALYSIS_TRAN,
+            x: SampleState::Endpoint(x),
             ramp_start: None,
             weights: initial.weights,
         }])
     }
 
-    fn replay(&mut self, range: Range<usize>, prior: &mut [Option<f64>; 2]) -> Result<Vec<Frame>> {
-        debug_assert!(range.len() <= self.budget);
+    fn replay(
+        &mut self,
+        range: Range<usize>,
+        prior: &mut [Option<f64>; 2],
+        frames: &mut Vec<Frame>,
+    ) -> Result<()> {
+        debug_assert!(frames.is_empty() && range.len() <= self.budget);
         self.result.peak_replay_window = self.result.peak_replay_window.max(range.len());
         self.result.replayed_steps += range.len();
-        range.map(|i| self.recompute(i, prior)).collect()
+        for i in range {
+            frames.push(self.recompute(i, prior)?);
+        }
+        Ok(())
     }
 
     fn recompute(&mut self, i: usize, prior: &mut [Option<f64>; 2]) -> Result<Frame> {
@@ -1144,7 +1281,7 @@ impl Sweep<'_> {
     // 2B windows, subdivide again on demand, reusing all B snapshot slots.
     fn reverse(
         &mut self,
-        mut pass: Pass,
+        pass: &mut Pass,
         mut seed: Boundary,
         pending: &mut Vec<(usize, Boundary)>,
     ) -> Result<Boundary> {
@@ -1161,14 +1298,25 @@ impl Sweep<'_> {
         } else {
             windows.div_ceil(self.budget.min(available - 1))
         };
-        let mut samples = Vec::new();
+        let tape = &mut pass.tape;
+        let batch = if self.sim.config.osdi_workers == 1 {
+            1
+        } else {
+            32
+        };
         for i in (0..windows).rev() {
             if !self.single_pass && (windows - 1 - i).is_multiple_of(group) {
-                pending.push((end, seed.clone()));
+                // A subdivision ends here. Transfer the last seed instead of
+                // copying four vectors immediately before dropping them.
+                let done = i < group && pass.subdivide;
+                let saved = if done {
+                    std::mem::take(&mut seed)
+                } else {
+                    seed.clone()
+                };
+                pending.push((end, saved));
                 self.result.peak_boundaries = self.result.peak_boundaries.max(pending.len());
-                // On subdivision we already have the initial adjoint.
-                // Stop at the right boundary of the first group.
-                if i < group && pass.subdivide {
+                if done {
                     break;
                 }
             }
@@ -1186,7 +1334,7 @@ impl Sweep<'_> {
                 let mut cursor = mark.index;
                 while cursor < left {
                     let next =
-                        next_mark(cursor, end, width, self.budget + 1 - pass.marks.len()).min(left);
+                        next_mark(cursor, end, width, self.budget - pass.marks.len() + 1).min(left);
                     self.result.replayed_steps += next - cursor;
                     for k in cursor..next {
                         self.recompute(k, &mut prior)?;
@@ -1202,7 +1350,7 @@ impl Sweep<'_> {
                     }
                     cursor = next;
                 }
-                pass.frames = self.replay(left..end, &mut prior)?;
+                self.replay(left..end, &mut prior, &mut pass.frames)?;
                 if let Some((t, x, hash)) = expected {
                     self.check_replay(t, &x, hash)?;
                 }
@@ -1214,18 +1362,24 @@ impl Sweep<'_> {
                     &self.sim.circuit,
                     frame,
                     k,
-                    &mut samples,
+                    tape,
                     &self.objective,
                 )?;
-                self.result.reverse_stages += samples.len();
-                if self.single_pass {
-                    self.contract(&samples)?;
+                // Amortize dispatch across a bounded run of consecutive
+                // samples. Each column still sees the exact reverse order.
+                if !self.single_pass || k == left || tape.samples.len() >= batch {
+                    self.result.reverse_stages += tape.samples.len();
+                    if self.single_pass {
+                        self.contract(&tape.samples)?;
+                    }
+                    tape.clear();
                 }
-                samples.clear();
             }
+            self.solver.left = None;
             end = left;
         }
         self.sim.restore(&pass.marks[0].state)?;
+        pass.marks.clear();
         Ok(seed)
     }
 
@@ -1234,53 +1388,50 @@ impl Sweep<'_> {
         &mut self,
         seed: &mut Boundary,
         start: usize,
-        frames: Vec<Frame>,
-    ) -> Result<Vec<Sample>> {
-        let mut samples = Vec::new();
-        for (i, frame) in frames.into_iter().enumerate().rev() {
+        frames: &mut Vec<Frame>,
+        tape: &mut Tape,
+    ) -> Result<()> {
+        for (i, frame) in frames.drain(..).enumerate().rev() {
             seed.reverse_step(
                 &mut self.solver,
                 &self.sim.circuit,
                 frame,
                 start + i,
-                &mut samples,
+                tape,
                 &self.objective,
             )?;
         }
-        self.result.reverse_stages += samples.len();
-        samples.reverse();
-        Ok(samples)
+        self.solver.left = None;
+        self.result.reverse_stages += tape.samples.len();
+        tape.samples.reverse();
+        Ok(())
     }
 
-    fn segmented(&mut self, pass: Pass, boundary: Boundary, dc: bool) -> Result<()> {
+    fn segmented(&mut self, mut pass: Pass, boundary: Boundary, dc: bool) -> Result<()> {
         let terminal = self.sim.x.clone();
         let digest = self.sim.trajectory_hash;
         let width = pass.width;
         let mut pending = Vec::new();
-        let initial = self.reverse(pass, boundary, &mut pending)?;
+        let initial = self.reverse(&mut pass, boundary, &mut pending)?;
         self.initial(self.sim.time, self.sim.x.clone(), initial.current, dc)?;
         let mut start = 0;
         let mut prior = [None; 2];
         while let Some((end, mut seed)) = pending.pop() {
             if end - start > width {
-                let mark = Mark {
+                pass.marks.push(Mark {
                     index: start,
                     state: self.sim.snapshot()?,
                     prior,
-                };
-                let pass = Pass {
-                    marks: vec![mark],
-                    end,
-                    width,
-                    frames: Vec::new(),
-                    subdivide: true,
-                };
-                self.reverse(pass, seed, &mut pending)?;
+                });
+                pass.end = end;
+                pass.subdivide = true;
+                self.reverse(&mut pass, seed, &mut pending)?;
                 continue;
             }
-            let frames = self.replay(start..end, &mut prior)?;
-            let samples = self.window_samples(&mut seed, start, frames)?;
-            self.contract(&samples)?;
+            self.replay(start..end, &mut prior, &mut pass.frames)?;
+            self.window_samples(&mut seed, start, &mut pass.frames, &mut pass.tape)?;
+            self.contract(&pass.tape.samples)?;
+            pass.tape.clear();
             start = end;
         }
         self.check_replay(self.stop, &terminal, digest)
@@ -1292,6 +1443,7 @@ struct Pass {
     end: usize,
     width: usize,
     frames: Vec<Frame>,
+    tape: Tape,
     subdivide: bool,
 }
 
@@ -1408,7 +1560,7 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
     let columns = params
         .iter()
         .map(|p| Column::prepare(&sim.circuit, &catalog, p, mos1))
-        .collect::<Result<_>>()?;
+        .collect::<Result<Vec<_>>>()?;
     drop(catalog);
     sim.prepare_adjoint_replay()?;
     let schedule = CheckpointSchedule {
@@ -1420,7 +1572,7 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
         peak,
         marks,
         prior,
-        frames,
+        mut frames,
     } = schedule.forward(sim, stop, &mut objective)?;
     let steps = grid.len();
     if marks.is_empty() {
@@ -1469,6 +1621,7 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
         stop,
         budget,
         objective,
+        single_stamps: columns.iter().all(|c| c.single_stamp),
         columns,
         result,
     };
@@ -1488,11 +1641,12 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
         // Contract immediately in reverse order, independent of the window
         // width, including when every step fits in the first window.
         let initial = sweep.reverse(
-            Pass {
+            &mut Pass {
                 marks,
                 end: steps,
                 width: budget.min(steps),
                 frames,
+                tape: Tape::default(),
                 subdivide: false,
             },
             boundary,
@@ -1507,20 +1661,22 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
                 end: steps,
                 width,
                 frames,
+                tape: Tape::default(),
                 subdivide: false,
             },
             boundary,
             dc,
         )?;
     } else {
-        let samples = sweep.window_samples(&mut boundary, 0, frames)?;
+        let mut tape = Tape::default();
+        sweep.window_samples(&mut boundary, 0, &mut frames, &mut tape)?;
         sweep.initial(
             marks[0].state.time,
             marks[0].state.x.clone(),
             boundary.current,
             dc,
         )?;
-        sweep.contract(&samples)?;
+        sweep.contract(&tape.samples)?;
     }
     sweep.result.boundary_bytes = sweep.result.peak_boundaries * 6 * state_bytes;
     sweep.result.gradients = sweep
@@ -1660,6 +1816,23 @@ impl MosPartial {
 #[cfg(test)]
 mod tests {
     use super::{beta, split};
+
+    #[test]
+    fn rejects_nonfinite_rhs_before_factorization() -> crate::Result<()> {
+        let c = crate::parse_netlist("R1 out 0 1k\nC1 out 0 1p")?;
+        let sim = crate::Simulator::new(c, crate::Config::default(), vec![], true)?;
+        let mut solver = super::StageSolver::new(&sim)?;
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut seed = super::Pullback::zero(sim.x.len());
+            seed.rhs[0] = v;
+            let err = seed
+                .solve(&mut solver, &sim.circuit, 0., &sim.x, 1., None)
+                .unwrap_err();
+            assert!(err.to_string().contains("RHS"));
+            assert!(solver.pool.last().is_none());
+        }
+        Ok(())
+    }
 
     #[test]
     fn binomial_split_attains_minimum_for_partial_trees() {
