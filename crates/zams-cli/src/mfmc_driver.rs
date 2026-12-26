@@ -3,8 +3,8 @@
 //! parameter means and standard deviations for the solver's Philox draws.
 //!
 //! `zams mc --analysis tran --runs N --mfmc-budget B` uses N pilot pairs
-//! per corner. B includes all pilot and estimation work in units of sparse
-//! LU factorizations and refactorizations. The pilot fixes sample counts,
+//! per corner. B includes all pilot and estimation work in units of numeric
+//! factorizations and refactorizations. The pilot fixes sample counts,
 //! so realized work can differ from B.
 
 use zams_api::AmsError::ProtocolViolation;
@@ -21,36 +21,36 @@ pub enum Fidelity {
 }
 
 impl Fidelity {
-    /// Set Newton tolerances before assembly. Keep transient acceptance
-    /// consistent with them in `configure_steps`.
+    // Relax by up to a decade. Never tighten an already looser setting.
+    fn relax(value: f64, limit: f64) -> f64 {
+        value.max((10. * value).min(limit))
+    }
+
+    /// Reference keeps the sampled deck's Newton policy intact.
     pub fn configure_builder(self, builder: &mut CircuitBuilder) -> Result<()> {
-        match self {
-            Self::Reference => builder.set_newton_tolerances(1e-7, 1e-14, 1e-9),
-            Self::Coarse => builder.set_newton_tolerances(1e-3, 1e-12, 1e-6),
+        if self == Self::Coarse {
+            let [rel, abs, volt] = builder.newton_tolerances();
+            builder.set_newton_tolerances(
+                Self::relax(rel, 1e-3),
+                Self::relax(abs, 1e-12),
+                Self::relax(volt, 1e-6),
+            )?;
         }
+        Ok(())
     }
 
     pub fn configure_steps(self, config: &mut Config) {
-        config.backend = Backend::Sparse;
-        config.osdi_workers = 1;
-        config.spd_ldlt = false;
-        config.tral = None;
-        match self {
-            Self::Reference => {
-                config.rtol = config.rtol.min(1e-7);
-                config.atol = config.atol.min(1e-9);
-                config.errpreset = ErrPreset::Conservative;
-            }
-            Self::Coarse => {
-                // Implicit Euler still solves the entire nonlinear deck and
-                // honors source breakpoints and the original stop time.
-                config.method = Method::BackwardEuler;
-                config.adaptive = false;
-                config.max_step *= 32.;
-                config.initial_step = config.max_step;
-                config.rtol = 1e-3;
-                config.atol = 1e-6;
-            }
+        if self == Self::Coarse {
+            // Implicit Euler still solves the entire nonlinear deck and
+            // honors source breakpoints and the original stop time.
+            config.method = Method::BackwardEuler;
+            config.adaptive = false;
+            config.tral = None;
+            config.max_step *= 32.;
+            config.initial_step = config.max_step;
+            config.rtol = Self::relax(config.rtol, 1e-3);
+            config.atol = Self::relax(config.atol, 1e-6);
+            config.errpreset = ErrPreset::Liberal;
         }
     }
 }
@@ -67,10 +67,9 @@ impl CompletedSample {
         let value = value
             .filter(|v| v.is_finite())
             .ok_or_else(|| ProtocolViolation("unresolved MFMC measurement".into()))?;
-        let (factors, refactors) = sim.circuit.sparse_calls();
         Ok(Self(Evaluation {
             value,
-            cost: (factors + refactors) as f64,
+            cost: sim.circuit.factorization_calls() as f64,
         }))
     }
 }
@@ -167,6 +166,10 @@ fn transient(
     let mut settings = None;
     circuit.apply_parameters_with(template, 0, values, &Default::default(), |deck, builder| {
         let mut config = deck.transient_config()?;
+        // Standalone SPICE runs use one sparse worker. CLI trials retain
+        // ordinary MC's automatic backend and measurement configuration.
+        config.backend = Backend::Sparse;
+        config.osdi_workers = 1;
         fidelity.configure_steps(&mut config);
         settings = deck
             .tran
@@ -212,7 +215,7 @@ Mp out in vdd vdd pch W=4u L=1u
 .model nch nmos level=1 vto={vtn} kp=100u lambda=0.02
 .model pch pmos level=1 vto={vtp} kp=50u lambda=0.02
 Cload out 0 40f
-.options method=trbdf2
+.options method=trbdf2 reltol=1e-7 abstol=1e-14 vntol=1e-9 errpreset=conservative
 .tran 2p 450p
 .end";
 
@@ -246,6 +249,66 @@ Cload out 0 40f
         let mean = rows.iter().map(|r| r.value).sum::<f64>() / n;
         let variance = rows.iter().map(|r| (r.value - mean).powi(2)).sum::<f64>() / (n - 1.) / n;
         (mean, variance, rows.iter().map(|r| r.cost).sum())
+    }
+
+    #[test]
+    fn reference_preserves_solver_settings_and_control_only_relaxes() -> Result<()> {
+        for (base, coarse) in [
+            ([2e-6, 3e-15, 4e-9], [10. * 2e-6, 10. * 3e-15, 10. * 4e-9]),
+            ([2e-3, 3e-11, 4e-5], [2e-3, 3e-11, 4e-5]),
+        ] {
+            let mut builder = CircuitBuilder::new();
+            builder.set_newton_tolerances(base[0], base[1], base[2])?;
+            let mut config = Config {
+                rtol: base[0],
+                atol: base[2],
+                errpreset: ErrPreset::Moderate,
+                method: Method::Gear2,
+                max_step: 2e-11,
+                spd_ldlt: true,
+                tral: Some(Default::default()),
+                ..Default::default()
+            };
+            Fidelity::Reference.configure_builder(&mut builder)?;
+            Fidelity::Reference.configure_steps(&mut config);
+            assert_eq!(builder.newton_tolerances(), base);
+            assert_eq!((config.rtol, config.atol), (base[0], base[2]));
+            assert_eq!(config.errpreset, ErrPreset::Moderate);
+            assert_eq!(config.method, Method::Gear2);
+            assert_eq!(config.backend, Backend::Auto);
+            assert!(config.adaptive && config.spd_ldlt && config.tral.is_some());
+            assert_eq!(config.max_step, 2e-11);
+            Fidelity::Coarse.configure_builder(&mut builder)?;
+            Fidelity::Coarse.configure_steps(&mut config);
+            assert_eq!(builder.newton_tolerances(), coarse);
+            assert_eq!((config.rtol, config.atol), (coarse[0], coarse[2]));
+            assert_eq!(config.method, Method::BackwardEuler);
+            assert_eq!(config.max_step, 32. * 2e-11);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_backend_charges_builds_once_across_cached_solves() -> Result<()> {
+        for spd_ldlt in [false, true] {
+            let circuit = zams_solve::parse_netlist("R1 a 0 1\nC1 a 0 1")?;
+            let config = Config {
+                spd_ldlt,
+                method: Method::BackwardEuler,
+                adaptive: false,
+                initial_step: 0.125,
+                max_step: 0.125,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(circuit, config, vec![], true)?;
+            let before = sim.circuit.factorization_calls();
+            sim.advance(0.5)?;
+            assert_eq!(sim.circuit.linear_lu_hits(), 3);
+            assert_eq!(sim.circuit.ldlt_stats().0, if spd_ldlt { 4 } else { 0 });
+            let sample = CompletedSample::new(&sim, 0.5, Some(0.))?;
+            assert_eq!(sample.0.cost, (before + 1) as f64);
+        }
+        Ok(())
     }
 
     #[test]

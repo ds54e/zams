@@ -203,7 +203,7 @@ impl<'a> ScalarRequest<'a> {
         measures: &mut [Reading],
         run: u64,
         counters: &mut Option<PhaseCounters>,
-        fidelity: Option<Fidelity>,
+        fidelity: Fidelity,
     ) -> Result<zams_solve::Simulator> {
         let resistances = deck.resistances(&c)?;
         let (_, stop) = deck.tran.ok_or("missing .tran")?;
@@ -213,9 +213,7 @@ impl<'a> ScalarRequest<'a> {
         config.white_noise_seed = config
             .white_noise_seed
             .map(|base| crate::sim::noise::trial_seed(base, run));
-        if let Some(tier) = fidelity {
-            tier.configure_steps(&mut config);
-        }
+        fidelity.configure_steps(&mut config);
         let mut sim = crate::sim::start_transient(deck, c, config, &resistances)?;
         crate::measure::sample_state(measures, sim.time, &sim.x);
         let jumps = crate::sim::prepare_transient(&mut sim, deck, &resistances)?;
@@ -328,7 +326,7 @@ impl<'a> ScalarRequest<'a> {
             return Ok(probes);
         }
         if self.analysis == "tran" {
-            let sim = self.transient(deck, c, &mut measures, run, counters, None)?;
+            let sim = self.transient(deck, c, &mut measures, run, counters, Fidelity::Reference)?;
             for (v, &n) in probes.iter_mut().zip(&nodes) {
                 *v = Some(sim.voltage(n));
             }

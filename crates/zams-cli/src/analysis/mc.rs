@@ -1,4 +1,6 @@
 pub(super) mod cosim;
+#[cfg(test)]
+mod mfmc_tests;
 pub(super) mod scalar;
 pub(super) mod summary;
 use super::*;
@@ -8,7 +10,8 @@ use zams_cli::mfmc_driver::{
 };
 use zams_solve::mfmc::{FallbackReason, MfmcConfig};
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::{fs::File, io::BufWriter, path::PathBuf};
 
 pub(super) fn min_yield(flags: &Flags) -> Result<Option<f64>> {
@@ -94,6 +97,25 @@ impl std::fmt::Display for TrialInputError {
 }
 
 impl std::error::Error for TrialInputError {}
+
+fn source_error(
+    die: &LoadedDeck,
+    name: &str,
+    value: f64,
+    error: Box<dyn std::error::Error>,
+) -> Box<dyn std::error::Error> {
+    // A finite draw can overflow after applying M. Keep numerical failures
+    // distinct from a sampled branch losing its independent source.
+    if !value.is_finite()
+        || die
+            .current_multiplier(name)
+            .is_some_and(|m| !(m * value).is_finite())
+    {
+        error
+    } else {
+        Box::new(TrialInputError(error))
+    }
+}
 
 enum Report {
     Rows(BufWriter<File>),
@@ -522,8 +544,32 @@ fn mc_columns(table: &mut Table, mut columns: Vec<String>) -> Result<()> {
     table.columns(columns)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct Baseline {
+    tolerances: [f64; 3],
+    preset: zams_solve::ErrPreset,
+    method: zams_solve::Method,
+}
+
+fn trial_exit(error: &(dyn std::error::Error + 'static)) -> crate::Exit {
+    use crate::{outcome, Exit};
+    if error.is::<TrialInputError>() {
+        return Exit::Input;
+    }
+    // Untyped numerical errors must not inherit the deck loader's phase.
+    // Keep explicit assertion, noise and other coded verdicts.
+    match outcome::classify(error) {
+        Exit::Input | Exit::Usage
+            if !error.is::<outcome::CliError>() && !error.is::<outcome::CodedError>() =>
+        {
+            Exit::Exec
+        }
+        code => code,
+    }
+}
+
 // zams mc --analysis tran --runs N --mfmc-budget B uses N paired
-// pilot draws and a budget of B sparse LU calls per corner. Only the solver
+// pilot draws and a budget of B numeric factorizations per corner. Only the solver
 // decides which fresh draws to use, including on a plain MC fallback.
 fn run_mfmc(
     plan: &DeckPlan,
@@ -559,25 +605,49 @@ fn run_mfmc(
             ..MfmcConfig::new(pilot, budget)
         },
     };
-    let totals = table.counters.take().map(std::sync::Mutex::new);
+    // Publish counters only with a complete row, even on a late failure.
+    let totals = table
+        .counters
+        .as_ref()
+        .map(|_| Mutex::new(PhaseCounters::default()));
+    let baseline = OnceLock::new();
+    let varies = AtomicBool::new(false);
     let solve = |tier: Fidelity, id| -> Result<_> {
         // Use the ordinary MC counters for deck, source and transient noise.
         // Each tier gets an independent solver workspace, even for paired IDs.
-        let mut die = plan.point_for_run(point, id, &plan.models)?;
+        let mut die = plan
+            .point_for_run(point, id, &plan.models)
+            .map_err(TrialInputError)?;
         if let Some(((name, _, _), value)) = distribution.source.as_ref().zip(distribution.draw(id))
         {
-            die.set_dc_source(name, value)?;
+            die.set_dc_source(name, value)
+                .map_err(|e| source_error(&die, name, value, e))?;
         }
         if request.labels(&die) != labels {
-            return Err("MFMC draw changed the measurement".into());
+            return Err(TrialInputError("MFMC draw changed the measurement".into()).into());
         }
+        let (_, stop) = die
+            .tran
+            .ok_or_else(|| TrialInputError("missing .tran".into()))?;
         crate::soa::check_assertions(&die, crate::soa::Scope::Trial(id as usize))?;
         let mut builder = die.builder()?;
         tier.configure_builder(&mut builder)?;
         let circuit = die.finish_circuit(builder)?;
-        let (nodes, mut readings) = request.bind(&die, &circuit)?;
+        let (nodes, mut readings) = request.bind(&die, &circuit).map_err(TrialInputError)?;
         let mut counters = totals.as_ref().map(|_| PhaseCounters::default());
-        let sim = request.transient(&die, circuit, &mut readings, id, &mut counters, Some(tier))?;
+        let sim = request.transient(&die, circuit, &mut readings, id, &mut counters, tier)?;
+        if tier == Fidelity::Reference {
+            let actual = Baseline {
+                tolerances: sim.circuit.newton_tolerances(),
+                preset: sim.config.errpreset,
+                method: sim.config.method,
+            };
+            // Conditional options can change across draws. Never present one
+            // worker's settings as the baseline for the entire corner.
+            if baseline.get_or_init(|| actual) != &actual {
+                varies.store(true, Ordering::Relaxed);
+            }
+        }
         if let (Some(totals), Some(counts)) = (&totals, counters) {
             totals.lock().unwrap().merge(counts);
         }
@@ -586,19 +656,52 @@ fn run_mfmc(
             ([], [reading]) => reading.value(),
             _ => return Err("unexpected MFMC scalar count".into()),
         };
-        let (_, stop) = die.tran.ok_or("missing .tran")?;
         Ok(CompletedSample::new(&sim, stop, value)?)
     };
+    // The solver adds tier/sample context through its AmsError interface.
+    // Save the CLI verdict before crossing it. BranchPool reports the lowest
+    // failing absolute ID in the failing batch, regardless of worker order.
+    let failure = Mutex::new(None);
     let outcome = driver
         .estimate(&[], |tier, id, _| {
-            solve(tier, id).map_err(|e| zams_api::AmsError::ProtocolViolation(e.to_string()))
+            solve(tier, id).map_err(|e| {
+                let mut first = failure.lock().unwrap();
+                if first.is_none_or(|(previous, _)| id < previous) {
+                    *first = Some((id, trial_exit(e.as_ref())));
+                }
+                match e.downcast::<zams_api::AmsError>() {
+                    Ok(solver) => *solver,
+                    Err(other) => zams_api::AmsError::ProtocolViolation(other.to_string()),
+                }
+            })
         })
-        .map_err(crate::outcome::execution)?;
-    table.counters = totals.map(|counts| counts.into_inner().unwrap());
-    write_mfmc(table, label, pilot, &outcome)
+        .map_err(|e| {
+            let exit = failure
+                .into_inner()
+                .unwrap()
+                .map_or(crate::Exit::Exec, |(_, exit)| exit);
+            exit.error(e)
+        })?;
+    write_mfmc(
+        table,
+        label,
+        pilot,
+        &outcome,
+        baseline.into_inner().filter(|_| !varies.into_inner()),
+    )?;
+    if let (Some(counts), Some(totals)) = (&mut table.counters, totals) {
+        counts.merge(totals.into_inner().unwrap());
+    }
+    Ok(())
 }
 
-fn write_mfmc(table: &mut Table, label: &str, pilot: usize, outcome: &MfmcOutcome) -> Result<()> {
+fn write_mfmc(
+    table: &mut Table,
+    label: &str,
+    pilot: usize,
+    outcome: &MfmcOutcome,
+    baseline: Option<Baseline>,
+) -> Result<()> {
     let json = table.json;
     let missing = table.missing();
     let (mode, reason) = match outcome {
@@ -623,6 +726,11 @@ fn write_mfmc(table: &mut Table, label: &str, pilot: usize, outcome: &MfmcOutcom
     };
     let r = outcome.report();
     let control = r.allocation.get(1);
+    let rho = r
+        .pilot
+        .get(1)
+        .filter(|p| r.pilot[0].variance > 0. && p.variance > 0. && p.rho.is_finite())
+        .map(|p| p.rho);
     table.columns(
         [
             "metric",
@@ -640,6 +748,12 @@ fn write_mfmc(table: &mut Table, label: &str, pilot: usize, outcome: &MfmcOutcom
             "pilot_lu",
             "total_lu",
             "estimated_speedup",
+            "baseline_fidelity",
+            "baseline_reltol",
+            "baseline_abstol",
+            "baseline_vntol",
+            "baseline_errpreset",
+            "baseline_method",
         ]
         .map(String::from),
     )?;
@@ -656,7 +770,7 @@ fn write_mfmc(table: &mut Table, label: &str, pilot: usize, outcome: &MfmcOutcom
         write_numbers(
             out,
             [
-                Some(r.pilot[1].rho),
+                rho,
                 control.map(|a| a.alpha),
                 Some(r.mean),
                 Some(r.standard_error),
@@ -668,6 +782,24 @@ fn write_mfmc(table: &mut Table, label: &str, pilot: usize, outcome: &MfmcOutcom
             ],
             missing,
         );
+        if let Some(base) = baseline {
+            write!(out, ",{},", hb::quoted("ordinary_mc", json)).unwrap();
+            write_numbers(out, base.tolerances.map(Some), missing);
+            write!(
+                out,
+                ",{},{}",
+                hb::quoted(&format!("{:?}", base.preset).to_ascii_lowercase(), json),
+                hb::quoted(&format!("{:?}", base.method), json)
+            )
+            .unwrap();
+        } else {
+            write!(
+                out,
+                ",{},{missing},{missing},{missing},{missing},{missing}",
+                hb::quoted("ordinary_mc_per_draw", json)
+            )
+            .unwrap();
+        }
     });
     Ok(())
 }
@@ -691,15 +823,11 @@ pub(super) fn run(
         return Err("MC --raw-out requires a single deck point".into());
     }
     let analysis = flags.get("--analysis").map_or("op", String::as_str);
-    let distribution = Distribution::new(flags)?;
-    let source = distribution
-        .source
-        .as_ref()
-        .map(|(s, _, _)| deck.element_name(s).map(str::to_owned))
-        .transpose()?;
+    let mut distribution = Distribution::new(flags)?;
     // A device row is already bound before the trial, even for probe-only
     // MC. Compare resolved source identities, not synthesized column names.
-    if let Some(name) = &source {
+    if let Some((name, _, _)) = &mut distribution.source {
+        *name = deck.element_name(name)?.to_owned();
         // The DC setter also accepts the temperature sweep pseudo-source.
         // MC requires a real independent source on the schema deck.
         if !deck.has_dc_source(name)? {
@@ -722,13 +850,17 @@ pub(super) fn run(
         run_mfmc(plan, point, &deck, flags, table, spool, &distribution)?;
         return Ok(Vec::new());
     }
+    let source = distribution
+        .source
+        .as_ref()
+        .map(|(name, _, _)| name.as_str());
     let axes = plan.template.scalar_axes();
     let runs = count(flags, "--runs")?;
     let mut columns = vec!["run".into()];
     if source.is_some() {
         columns.push("source_value".into());
     }
-    let sampled = |i| source.as_deref().zip(distribution.draw(i));
+    let sampled = |i| source.zip(distribution.draw(i));
     let mut request = ScalarRequest::new(analysis, &deck, flags)?;
     if analysis == "dc" {
         request.dc_grid(plan, point, &[])?;
@@ -765,7 +897,7 @@ pub(super) fn run(
         }
         die.set_dc_source(name, value)
     };
-    if let Some(name) = &source {
+    if let Some(name) = source {
         set_sample(&mut deck, name, 0.)?;
     }
     let unswept = |d: &LoadedDeck| {
@@ -832,17 +964,8 @@ pub(super) fn run(
                     batch.trial_prefix =
                         Some(batch.table.coordinate_prefix(&axes, &die.coordinates));
                     if let Some((name, value)) = draw {
-                        if let Err(e) = set_sample(&mut die, name, value) {
-                            // A finite draw can overflow after applying M. Count
-                            // this just as the fixed-deck bias override does.
-                            if die
-                                .current_multiplier(name)
-                                .is_some_and(|m| !(m * value).is_finite())
-                            {
-                                return Err(e);
-                            }
-                            return Err(TrialInputError(e).into());
-                        }
+                        set_sample(&mut die, name, value)
+                            .map_err(|e| source_error(&die, name, value, e))?;
                     }
                     crate::soa::check_assertions(&die, scope)?;
                     if analysis == "dc" {

@@ -7,7 +7,7 @@ use std::{
 
 // The invocation report and solver settings are process-wide. Re-run just this
 // test in a scratch directory so parallel tests never share either one.
-fn isolated(vars: &[(&str, &str)], test: impl FnOnce() -> Result<()>) -> Result<()> {
+pub(crate) fn isolated(vars: &[(&str, &str)], test: impl FnOnce() -> Result<()>) -> Result<()> {
     let thread = std::thread::current();
     let name = thread.name().unwrap();
     if env::var("CLI_TEST_CHILD").as_deref() == Ok(name) {

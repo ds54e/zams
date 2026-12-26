@@ -1475,6 +1475,11 @@ impl CircuitBuilder {
         Ok(())
     }
 
+    /// Effective Newton tolerances before assembly, in RELTOL, ABSTOL, VNTOL order.
+    pub fn newton_tolerances(&self) -> [f64; 3] {
+        self.tolerances.unwrap_or(Self::DEFAULT_NEWTON_TOLERANCES)
+    }
+
     pub fn set_newton_tolerances(&mut self, reltol: f64, abstol: f64, vntol: f64) -> Result<()> {
         if ![reltol, abstol, vntol]
             .iter()
@@ -10490,6 +10495,7 @@ struct Workspace {
     floating_groups: Vec<Vec<usize>>,
     sparse: FactorCaches,
     lu_calls: (u64, u64),
+    other_factorizations: u64,
     #[cfg(test)]
     full_newton: bool,
     #[cfg(test)]
@@ -11046,6 +11052,7 @@ impl Workspace {
             floating_groups: Vec::new(),
             sparse: FactorCaches::default(),
             lu_calls: (0, 0),
+            other_factorizations: 0,
             #[cfg(test)]
             full_newton: false,
             #[cfg(test)]
@@ -12591,6 +12598,11 @@ impl Workspace {
         let _stage = crate::profiling::Stage::Solve.enter();
         let fact = factors.as_mut().unwrap();
         let dense = fact.is_dense();
+        // Dense nonlinear DC reuses the storage but refactors the tangent.
+        // A shared linear stage with an existing factor only solves a new RHS.
+        if dense && (fresh || (nonlinear && matches!(eq, Equation::Dc(_)))) {
+            self.other_factorizations += 1;
+        }
         // For non-native digital bridges the drive/rollback schedule must
         // not change the arithmetic of a later dense solve. Reuse the exact
         // numeric retry only when the same driven stamp fails its check.
@@ -16743,6 +16755,13 @@ impl Circuit {
         self.workspace.lock().unwrap().lu_calls
     }
 
+    /// Numeric work for MC budgets under automatic backend selection. Include
+    /// dense LU and RC LDLᵀ builds without changing the sparse phase counters.
+    pub fn factorization_calls(&self) -> u64 {
+        let w = self.workspace.lock().unwrap();
+        w.lu_calls.0 + w.lu_calls.1 + w.other_factorizations
+    }
+
     // Transfer trial work once per step, independently of profile collection.
     pub(crate) fn collect_limited_nr(&self, total: &mut LimitedNrTelemetry) {
         let mut w = self.workspace.lock().unwrap();
@@ -17690,6 +17709,8 @@ impl Circuit {
             let Some(mut metrics) = w.matrix.dominant_step(&w.rhs, &mut y) else {
                 break;
             };
+            // This small MOS path factors and eliminates the RHS together.
+            w.other_factorizations += 1;
             metrics.assembly = factor.duration_since(start);
             w.timing.lu_factor_time += factor.elapsed().saturating_sub(metrics.rail_solve);
             w.timing.lu_solve_time += metrics.rail_solve;
