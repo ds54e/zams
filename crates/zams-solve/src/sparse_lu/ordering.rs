@@ -90,7 +90,7 @@ struct AmdScratch {
     external: Vec<usize>,
     priority: Vec<Priority>,
     marked: Vec<usize>,
-    queue: BinaryHeap<Reverse<(Priority, usize)>>,
+    minima: Vec<Key>,
 }
 
 fn rows(storage: &mut Vec<Vec<usize>>, n: usize) -> &mut [Vec<usize>] {
@@ -103,17 +103,71 @@ fn rows(storage: &mut Vec<Vec<usize>>, n: usize) -> &mut [Vec<usize>] {
     &mut storage[..n]
 }
 
+// Each leaf is one live priority. Propagate a changed minimum only as
+// far as it wins. Internal nodes cache the exact (degree, depth, ID) tie.
+type Key = (Priority, usize);
+const ABSENT: Key = ((NONE, NONE), NONE);
+
+fn build_minima(tree: &mut Vec<Key>, priority: &[Priority], dense: &[usize]) {
+    let n = priority.len();
+    tree.clear();
+    tree.reserve(2 * n);
+    tree.resize(n, ABSENT);
+    tree.extend(priority.iter().enumerate().map(|(v, &p)| (p, v)));
+    for &v in dense {
+        tree[n + v] = ABSENT;
+    }
+    for i in (1..n).rev() {
+        tree[i] = tree[2 * i].min(tree[2 * i + 1]);
+    }
+}
+
+fn update_min(tree: &mut [Key], v: usize, mut key: Key) {
+    let mut i = tree.len() / 2 + v;
+    while tree[i] != key {
+        tree[i] = key;
+        if i == 1 {
+            break;
+        }
+        key = key.min(tree[i ^ 1]);
+        i /= 2;
+    }
+}
+
 impl AmdScratch {
     /// Symmetrize in local column coordinates, ignoring rows outside the block.
     fn order(
         &mut self,
         a: &CscPattern,
-        columns: impl ExactSizeIterator<Item = usize>,
+        columns: impl ExactSizeIterator<Item = usize> + Clone,
         matched: &[usize],
         local_row: &[usize],
         order: &mut Vec<usize>,
     ) {
         let n = columns.len();
+        // A full path in local coordinates peels both ends at every
+        // depth. Require every link, even when columns have repeats.
+        if n >= 2048
+            && columns.clone().enumerate().all(|(k, j)| {
+                let mut linked = k == 0;
+                for &row in &a.row_idx[a.column(j)] {
+                    let i = local_row[row];
+                    if i != NONE && i.abs_diff(k) > 1 {
+                        return false;
+                    }
+                    linked |= i < k;
+                }
+                linked
+            })
+        {
+            for i in 0..n / 2 {
+                order.extend([i, n - 1 - i]);
+            }
+            if !n.is_multiple_of(2) {
+                order.push(n / 2);
+            }
+            return;
+        }
         let graph = rows(&mut self.graph, n);
         let mut off_diagonal = false;
         for (k, j) in columns.enumerate() {
@@ -150,7 +204,7 @@ impl AmdScratch {
 
     // Preserve the historical sum-of-clique-degrees pivot sequence (and
     // solution bits) for small device blocks. One word per neighborhood
-    // avoids allocating incident lists or maintaining a heap here.
+    // avoids allocating incident lists or maintaining a priority tree here.
     fn small_block(graph: &mut [Vec<usize>], order: &mut Vec<usize>) {
         let n = graph.len();
         let mut direct = [0u64; 64];
@@ -202,7 +256,7 @@ impl AmdScratch {
             priority,
             next: visited,
             marked,
-            queue,
+            minima,
             spare,
             ..
         } = self;
@@ -223,17 +277,14 @@ impl AmdScratch {
             visited.resize(n, NONE);
         }
         let mut stamp = 0;
-        debug_assert!(queue.is_empty());
-        queue.reserve(n);
-        for (j, edges) in graph.iter().enumerate() {
+        for edges in graph.iter() {
             degree.push(edges.len());
             priority.push((edges.len(), 0));
-            queue.push(Reverse((priority[j], j)));
         }
-        while let Some(Reverse((d, j))) = queue.pop() {
-            if degree[j] == NONE || priority[j] != d {
-                continue;
-            }
+        build_minima(minima, priority, &[]);
+        for _ in 0..n {
+            let (d, j) = minima[1];
+            update_min(minima, j, ABSENT);
             degree[j] = NONE;
             order.push(j);
             let mut peers = spare.pop().unwrap_or_default();
@@ -288,21 +339,12 @@ impl AmdScratch {
                 }
                 let depth = if wide { priority[v].1.max(d.1 + 1) } else { 0 };
                 priority[v] = (rank, depth);
-                queue.push(Reverse((priority[v], v)));
+                update_min(minima, v, (priority[v], v));
             }
             // Singletons have no incident links and will never be absorbed.
             if elements[j].len() <= 1 {
                 elements[j].clear();
                 spare.push(std::mem::take(&mut elements[j]));
-            }
-            // Lazy degree updates can otherwise retain O(fill) stale heap keys.
-            if queue.len() > 3 * n {
-                queue.clear();
-                queue.extend(
-                    (0..n)
-                        .filter(|&v| degree[v] != NONE)
-                        .map(|v| Reverse((priority[v], v))),
-                );
             }
         }
     }
@@ -310,7 +352,7 @@ impl AmdScratch {
     // On a tree, AMD always has a leaf available. No pivot introduces a
     // clique, and newly exposed leaves have the next dependency depth.
     // Use the output suffix as the queue, preserving the (depth, ID) ties
-    // of wide blocks without allocating the quotient graph or heap.
+    // of wide blocks without allocating the quotient graph or priority tree.
     fn peel_tree(graph: &[Vec<usize>], degree: &mut [usize], order: &mut Vec<usize>) -> bool {
         let start = order.len();
         for (j, edges) in graph.iter().enumerate() {
@@ -365,7 +407,7 @@ impl AmdScratch {
             external,
             priority,
             marked,
-            queue,
+            minima,
             spare,
         } = self;
         let graph = &mut graph[..n];
@@ -374,7 +416,6 @@ impl AmdScratch {
         // On large blocks prefer independent pivots at equal degree. Otherwise
         // sequential node IDs can put an entire RC run on one dependency path.
         let wide = n >= 2048;
-        debug_assert!(queue.is_empty());
 
         // Remove dense rows from BOTH sides of the graph. Merely assigning
         // a high priority would still rescan a supply rail at every tap.
@@ -407,11 +448,10 @@ impl AmdScratch {
         priority.reserve(n);
         marked.clear();
         marked.resize(n, NONE);
-        queue.reserve(n);
         let mut remaining = n - dense.len();
         dense_links.clear();
         dense_ids.clear();
-        for (j, edges) in graph.iter_mut().enumerate() {
+        for edges in graph.iter_mut() {
             if !dense.is_empty() {
                 let start = dense_ids.len();
                 let mut dense_hash = 0u64;
@@ -430,10 +470,8 @@ impl AmdScratch {
                 });
             }
             priority.push((edges.len(), 0));
-            if weight[j] != 0 {
-                queue.push(Reverse((priority[j], j)));
-            }
         }
+        build_minima(minima, priority, dense);
 
         // Deferred rails remain neighbors for the entire elimination. Use
         // their sorted IDs to resolve hash collisions before merging twins.
@@ -447,10 +485,9 @@ impl AmdScratch {
                 )
             })
         };
-        while let Some(Reverse((d, j))) = queue.pop() {
-            if weight[j] == 0 || priority[j] != d {
-                continue;
-            }
+        while remaining != 0 {
+            let (d, j) = minima[1];
+            update_min(minima, j, ABSENT);
             let pivot = std::mem::take(&mut weight[j]);
             remaining -= pivot;
             let start = order.len();
@@ -540,6 +577,7 @@ impl AmdScratch {
                 }
                 // Every surviving element containing v already contains u.
                 // Leave a zero-weight alias in those lists until absorption.
+                update_min(minima, v, ABSENT);
                 weight[u] += std::mem::take(&mut weight[v]);
                 next.swap(u, v);
                 priority[u].0 = priority[u].0.min(priority[v].0);
@@ -550,7 +588,7 @@ impl AmdScratch {
             });
             for &v in &peers {
                 priority[v].0 = priority[v].0.min(remaining - size) + size - weight[v];
-                queue.push(Reverse((priority[v], v)));
+                update_min(minima, v, (priority[v], v));
                 if peers.len() > 1 {
                     incident[v].push(j);
                 }
@@ -561,15 +599,6 @@ impl AmdScratch {
             } else {
                 peers.clear();
                 spare.push(peers);
-            }
-            // Lazy degree updates can otherwise retain O(fill) stale heap keys.
-            if queue.len() > 3 * n {
-                queue.clear();
-                queue.extend(
-                    (0..n)
-                        .filter(|&v| weight[v] != 0)
-                        .map(|v| Reverse((priority[v], v))),
-                );
             }
         }
         order.extend_from_slice(dense);
@@ -683,6 +712,39 @@ pub(super) fn weighted_into(
         queue,
         scanned,
     } = scratch;
+    if values.len() != a.row_idx.len() {
+        return None;
+    }
+    // If every diagonal attains its column maximum, every row minimum
+    // cost is zero and the diagonal wins all greedy ties. Keep the same
+    // log/exp scaling (including clamping) without building a cost matrix.
+    u.clear();
+    u.reserve(n);
+    if (0..n).all(|j| {
+        let mut max = 0_f64;
+        let mut diag = 0.;
+        for s in a.column(j) {
+            let x = values[s].abs();
+            if !x.is_finite() {
+                return false;
+            }
+            max = max.max(x);
+            if a.row_idx[s] == j {
+                diag = x;
+            }
+        }
+        if diag == 0. || diag != max {
+            return false;
+        }
+        u.push(dual_scale(0. - max.ln()));
+        true
+    }) {
+        rows.clear();
+        rows.extend(0..n);
+        v.clear();
+        v.resize(n, 1.);
+        return Some(());
+    }
     maxima.clear();
     maxima.reserve(n);
     costs.clear();
@@ -702,6 +764,9 @@ pub(super) fn weighted_into(
         let log = max.ln();
         maxima.push(log);
         for s in a.column(j) {
+            if !values[s].is_finite() {
+                return None;
+            }
             let cost = log - values[s].abs().ln();
             v[a.row_idx[s]] = v[a.row_idx[s]].min(cost);
             costs.push(cost);
@@ -799,6 +864,25 @@ pub(super) fn weighted_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn priority_tree_tracks_ties_and_removals_on_uneven_levels() {
+        let mut tree = Vec::new();
+        for n in [65, 1024, 117, 2049] {
+            build_minima(&mut tree, &vec![(2, 0); n], &[0]);
+            for i in 1..n {
+                let v = n - i;
+                update_min(&mut tree, v, ((i % 5, i % 3), v));
+                assert_eq!(tree[1], *tree[n..].iter().min().unwrap());
+            }
+            for _ in 1..n {
+                let (_, v) = tree[1];
+                update_min(&mut tree, v, ABSENT);
+                assert_eq!(tree[1], *tree[n..].iter().min().unwrap());
+            }
+            assert_eq!(tree[1], ABSENT);
+        }
+    }
 
     #[test]
     fn passive_grid_order_switches_from_clique_to_quotient_at_1024() {
@@ -1110,6 +1194,12 @@ mod tests {
             )
         };
         let original = buffers(&scratch);
+        let diagonal = [1., 1., 0., 0., -3., 0., 0., 0., 1.];
+        weighted_into(&a, &diagonal, &mut scratch).unwrap();
+        assert_eq!(scratch.assignment.rows, [0, 1, 2]);
+        let mut invalid = diagonal;
+        invalid[1] = f64::NAN;
+        assert!(weighted_into(&a, &invalid, &mut scratch).is_none());
         // All rows remain live but the first two columns now compete for
         // one row. Retrying must discard the unfinished alternating path.
         let singular = [1., 0., 0., 1., 0., 0., 0., 1., 1.];

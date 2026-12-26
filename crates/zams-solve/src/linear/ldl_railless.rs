@@ -53,9 +53,8 @@ enum Pattern {
     Sparse {
         a: CscPattern,
         sources: Vec<usize>,
-        // Numeric updates use elimination order for locality.
-        inverse: Vec<usize>,
-        col_ptr: Vec<usize>,
+        // Column starts and update targets indexed in caller order.
+        col_start: Vec<usize>,
         row_idx: Vec<u32>,
     },
 }
@@ -130,6 +129,23 @@ impl Plan {
                 .iter()
                 .all(|&i| i.abs_diff(j) <= 1)
         });
+        // A complete ladder has exactly one predecessor per noninitial
+        // row. Validate those slots before allocating the general tree.
+        if tridiagonal && n > 1 {
+            let l_col_idx: Vec<_> = (0..n as u32 - 1).collect();
+            let l_row_ptr: Vec<_> = std::iter::once(0).chain(0..n).collect();
+            if let Some(pattern) = Pattern::forest(&a, &[], &l_row_ptr, &l_col_idx) {
+                return Ok(Arc::new(Plan {
+                    n,
+                    input_col_ptr,
+                    ladder: true,
+                    pattern,
+                    order,
+                    l_col_idx,
+                    l_row_ptr,
+                }));
+            }
+        }
         let mut inverse: Vec<_> = (0..n).collect();
         if !tridiagonal {
             let perm = ordering::amd(&a, &inverse);
@@ -139,26 +155,37 @@ impl Plan {
             }
             // Only the original upper triangle is authoritative. An edge
             // may cross the diagonal under symmetric permutation.
-            let mut entries = Vec::new();
+            // Count into column starts, then advance each to its end.
+            // Sorting within a column retains source-slot order on ties.
+            a.col_ptr.fill(0);
+            for j in 0..n {
+                for &i in &row_idx[col_ptr[j]..col_ptr[j + 1]] {
+                    if i <= j {
+                        a.col_ptr[inverse[i].max(inverse[j]) + 1] += 1;
+                    }
+                }
+            }
+            let mut count = 0;
+            for k in &mut a.col_ptr[1..] {
+                let size = std::mem::replace(k, count);
+                count += size;
+            }
+            sources.resize(count, 0);
             for j in 0..n {
                 for p in col_ptr[j]..col_ptr[j + 1] {
                     if row_idx[p] <= j {
                         let (r, c) = (inverse[row_idx[p]], inverse[j]);
-                        entries.push((r.max(c), r.min(c), p));
+                        let slot = &mut a.col_ptr[r.max(c) + 1];
+                        a.row_idx[p] = r.min(c);
+                        sources[*slot] = p;
+                        *slot += 1;
                     }
                 }
             }
-            entries.sort_unstable();
-            a.col_ptr.fill(0);
-            a.row_idx.clear();
-            for (c, r, p) in entries {
-                a.col_ptr[c + 1] += 1;
-                a.row_idx.push(r);
-                sources.push(p);
+            for bounds in a.col_ptr.windows(2) {
+                sources[bounds[0]..bounds[1]].sort_unstable_by_key(|&p| (a.row_idx[p], p));
             }
-            for j in 0..n {
-                a.col_ptr[j + 1] += a.col_ptr[j];
-            }
+            a.row_idx = sources.iter().map(|&p| a.row_idx[p]).collect();
         }
         let (col_ptr, row_idx) = (&a.col_ptr, &a.row_idx);
 
@@ -181,9 +208,10 @@ impl Plan {
 
         // Record each reach once, in exactly the up-looking order. The
         // paths are visited in reverse discovery order, child before parent.
-        let mut flag = vec![UNMARKED; n];
+        let mut flag = ancestor;
+        flag.fill(UNMARKED);
         let mut l_row_ptr = vec![0; n + 1];
-        let mut l_col_idx = Vec::new();
+        let mut l_col_idx = Vec::with_capacity(row_idx.len());
         let mut l_col_ptr = vec![0; n + 1];
         for k in 0..n {
             flag[k] = k;
@@ -216,19 +244,24 @@ impl Plan {
                 l_col_ptr[j + 1] += l_col_ptr[j];
             }
             let mut row_idx = vec![0; l_col_idx.len()];
-            let mut next = l_col_ptr[..n].to_vec();
+            let mut next = parent;
+            next.copy_from_slice(&l_col_ptr[..n]);
             for k in 0..n {
                 for &i in &l_col_idx[l_row_ptr[k]..l_row_ptr[k + 1]] {
                     let slot = &mut next[i as usize];
-                    row_idx[*slot] = k as u32;
+                    row_idx[*slot] = order[k];
                     *slot += 1;
                 }
+            }
+            // Use caller coordinates on both sides of the scatter. The
+            // column cursor then needs no inverse permutation per entry.
+            for (k, &j) in order.iter().enumerate() {
+                inverse[j as usize] = l_col_ptr[k];
             }
             Pattern::Sparse {
                 a,
                 sources,
-                inverse,
-                col_ptr: l_col_ptr,
+                col_start: inverse,
                 row_idx,
             }
         });
@@ -488,9 +521,9 @@ impl Plan {
         values: &[f64],
         ws: &mut LdlWorkspace,
     ) -> Result<(), FactorError> {
-        if let Pattern::Sparse { col_ptr, .. } = &self.pattern {
+        if let Pattern::Sparse { col_start, .. } = &self.pattern {
             ws.y.fill(0.);
-            ws.next.copy_from_slice(&col_ptr[..self.n]);
+            ws.next.copy_from_slice(col_start);
         }
         let mut d_max: f64 = 0.0;
         let mut previous_inv = 0.;
@@ -541,8 +574,7 @@ impl Plan {
                 Pattern::Sparse {
                     a,
                     sources,
-                    inverse,
-                    col_ptr,
+                    col_start,
                     row_idx,
                 } => {
                     for p in a.col_ptr[k]..a.col_ptr[k + 1] {
@@ -553,21 +585,30 @@ impl Plan {
                             d = sum;
                             tail += low;
                         } else if i < k {
-                            ws.y[i] += v;
+                            ws.y[self.order[i] as usize] += v;
                         }
                     }
                     diag = d;
                     for s in row {
-                        let prev = self.l_col_idx[s] as usize;
-                        let i = inverse[prev];
+                        let i = self.l_col_idx[s] as usize;
                         let yi = std::mem::take(&mut ws.y[i]);
                         let slot = ws.next[i];
-                        let start = col_ptr[i];
-                        for (&r, &v) in row_idx[start..slot].iter().zip(&ws.col_val[start..slot]) {
+                        let start = col_start[i];
+                        let mut idx = &row_idx[start..slot];
+                        let mut vals = &ws.col_val[start..slot];
+                        while let Some((r, rest)) = idx.split_first_chunk::<8>() {
+                            let (v, tail_vals) = vals.split_first_chunk::<8>().unwrap();
+                            for lane in 0..8 {
+                                ws.y[r[lane] as usize] -= v[lane] * yi;
+                            }
+                            idx = rest;
+                            vals = tail_vals;
+                        }
+                        for (&r, &v) in idx.iter().zip(vals) {
                             ws.y[r as usize] -= v * yi;
                         }
-                        let l = ws.eliminate::<COMPENSATE>(prev, yi, &mut d, &mut tail, long);
-                        debug_assert_eq!(row_idx[slot] as usize, k);
+                        let l = ws.eliminate::<COMPENSATE>(i, yi, &mut d, &mut tail, long);
+                        debug_assert_eq!(row_idx[slot] as usize, col);
                         ws.col_val[slot] = l;
                         ws.l_val[s] = l;
                         ws.next[i] = slot + 1;
@@ -592,6 +633,15 @@ impl Plan {
         Ok(())
     }
 
+    // Reject a bad RHS before touching any lane, including in a batch.
+    fn check_rhs(rhs: &[f64], lanes: usize) -> Result<(), FactorError> {
+        if !all_finite(rhs) {
+            let index = rhs.iter().position(|v| !v.is_finite()).unwrap();
+            return Err(FactorError::NonFinite { col: index / lanes });
+        }
+        Ok(())
+    }
+
     /// Solve `A x = rhs` in place using the stored factorisation.
     pub fn apply_into(&self, ws: &LdlWorkspace, rhs: &mut [f64]) -> Result<(), FactorError> {
         if rhs.len() != self.n {
@@ -600,6 +650,7 @@ impl Plan {
         if !ws.factored || ws.d_inv.len() != self.n || ws.l_val.len() != self.factor_nnz() {
             return Err(FactorError::SymbolicMismatch);
         }
+        Self::check_rhs(rhs, 1)?;
         solve_single(self, &ws.l_val, &ws.d_inv, rhs);
         Ok(())
     }
@@ -614,6 +665,7 @@ impl Plan {
         if !ws.factored || ws.l_val.len() != self.factor_nnz() {
             return Err(FactorError::SymbolicMismatch);
         }
+        Self::check_rhs(ws.rhs4.as_flattened(), 4)?;
         solve_rhs(self, &ws.l_val, &ws.d_inv, &mut ws.rhs4);
         Ok(())
     }
@@ -632,6 +684,7 @@ impl Plan {
             if r.len() != self.n {
                 return Err(FactorError::DimMismatch);
             }
+            Self::check_rhs(r, 1)?;
         }
         for r in rhss {
             solve_single(self, &ws.l_val, &ws.d_inv, r);
@@ -697,9 +750,9 @@ fn solve_rhs<const LANES: usize>(
         let mut xi = rhs[i as usize];
         let mut tail = [0.; LANES];
         let long = ptr[1] - ptr[0] > LONG_ROW;
-        for p in ptr[0]..ptr[1] {
-            let l = l_val[p];
-            let row = rhs[plan.l_col_idx[p] as usize];
+        let range = ptr[0]..ptr[1];
+        for (&j, &l) in plan.l_col_idx[range.clone()].iter().zip(&l_val[range]) {
+            let row = rhs[j as usize];
             for lane in 0..LANES {
                 if long {
                     let (sum, low) = two_sum(xi[lane], -l * row[lane]);
@@ -721,9 +774,9 @@ fn solve_rhs<const LANES: usize>(
     scale(rhs, d_inv);
     for (&i, ptr) in rows.rev() {
         let xi = rhs[i as usize];
-        for p in ptr[0]..ptr[1] {
-            let l = l_val[p];
-            let row = &mut rhs[plan.l_col_idx[p] as usize];
+        let range = ptr[0]..ptr[1];
+        for (&j, &l) in plan.l_col_idx[range.clone()].iter().zip(&l_val[range]) {
+            let row = &mut rhs[j as usize];
             for lane in 0..LANES {
                 row[lane] -= l * xi[lane];
             }
