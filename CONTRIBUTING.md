@@ -26,9 +26,13 @@ cargo +1.100.0 clippy --offline --locked -p zams-cli --all-targets -- -D warning
 cargo +1.100.0 test --offline --locked -p zams-cli --test workflow
 ```
 
-The docs gate uses Python 3 and Git. Stage new pages so the link checker sees them.
-Set `ZAMS_BIN` to the matching release executable to compare the full [help transcript](docs/cli-help.txt)
-and run the examples in a temporary directory. Icarus or Xezim enables the Norton divider check.
+The [docs gate](docs/verification.md#static-checks) uses Bash, Git and
+Python 3.11 or newer for TOML support. Stage new guides and link them under
+the same heading in [README.md](README.md#guides) and [llms.txt](llms.txt).
+Check flags with `zams <cmd> --help` and the relevant mode's help. Set
+`ZAMS_BIN` to the matching release executable to compare the full
+[help transcript](docs/cli-help.txt) and run the examples in a temporary
+directory. Icarus or Xezim enables the Norton divider check.
 
 For scheduler or solver bridge changes, run
 `KT5B_TARGET_DIR="$PWD/target" ./tests_icarus_vpi/run_kt5b.sh` with the

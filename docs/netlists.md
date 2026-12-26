@@ -11,9 +11,10 @@ zams sim --netlist divider.sp --probe 'v(out)' --wave-out divider.zwf --json-out
 zams wave find divider.zwf --probe 'v(out)' --cross 0.25
 ```
 
-<a id="standalone-rc-example"></a>
+## Standalone RC example
 
-Standalone RC deck (`τ = 1 µs`, `0.63 V` at `1 µs`, `0.5 V` crossing at `~0.70 µs`):
+The capacitor has a 1 µs time constant. Expect about 0.63 V after 1 µs
+and a rising 0.5 V crossing near 0.70 µs.
 
 ```sh
 cat > rc.sp <<'SPICE'
@@ -239,7 +240,7 @@ Use `RISE`, `FALL` or `CROSS` to disambiguate repeated crossings. Direct `--json
 
 ### Initial conditions
 
-`.tran TPRINT TSTOP [TSTART [TMAX]]` defaults to DC startup with optional clamps like `.ic V(out)=0`. Trailing `UIC`, `sim --uic` or Spectre `skipdc=yes` uses `.ic` and capacitor/inductor `ic=` values, defaulting to zero. Parallel inductors preserve their initial flux difference under UIC. DC sets it to zero. See [OSDI startup limits](limits.md#osdi-transient-and-thermal-limits-in-v0160) and the [ring startup pulse](limits.md#transient-ic-and-uic-on-foundry-osdi-mos-circuits).
+`.tran TPRINT TSTOP [TSTART [TMAX]]` defaults to DC startup with optional clamps like `.ic V(out)=0`. Trailing `UIC`, `sim --uic` or Spectre `skipdc=yes` uses `.ic` and capacitor/inductor `ic=` values, defaulting to zero. Parallel inductors preserve their initial flux difference under UIC. DC sets it to zero. See [OSDI startup limits](limits.md#transient-startup-and-thermal-limits) and the [ring startup pulse](limits.md#transient-ic-and-uic-on-foundry-osdi-mos-circuits).
 
 ### Transient verification with ngspice
 

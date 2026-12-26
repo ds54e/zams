@@ -360,7 +360,8 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     let Some(mut flags) = parse_flags(args, &allowed)? else {
         writeln!(
             crate::outcome::stdout(),
-            "Usage: zams {cmd} --netlist FILE [OPTIONS]\n\n{HELP}"
+            "Usage: zams {} --netlist FILE [OPTIONS]\n\n{HELP}",
+            crate::help::invocation(cmd)
         )?;
         return Ok(());
     };

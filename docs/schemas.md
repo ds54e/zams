@@ -1,6 +1,6 @@
 # Agent CLI JSON contracts
 
-Use [zams.result/2](contract-v1.md) with `--json`. Command-specific fields below
+Use [zams.result/2](contract.md) with `--json`. Command-specific fields below
 are under `summary`. Read the top-level status and exit code first.
 
 ## Deck compatibility

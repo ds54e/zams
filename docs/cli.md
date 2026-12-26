@@ -41,7 +41,7 @@ zams my_circuit.sp -o out.zwf   # .tran deck, no --probe needed
 zams sim --help
 ```
 
-Expect `zams 0.42.0` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check [CLI help](cli-help.txt) and nested help (`zams mismatch dc --help`).
+Expect `zams 0.42.0` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check the command and mode first, for example `zams mismatch dc --help`. Offline, look up the matching section of the [help transcript](cli-help.txt).
 
 `zams <deck>` and `zams sim` default to `--threads 1`. A bare deck accepts 1–20 workers. `sim` accepts 1–256 or `auto` (up to 8 CPUs). Use `--profile` to see `sim threads=N`. Sweep and analysis commands such as `dc`, `ac` and `noise` default to 20 workers. Check each command’s help for limits.
 
@@ -67,9 +67,9 @@ Single-analysis commands accept a positive integer in an ngspice `.control` line
 
 Select one slash-separated mode. Most analyses accept `--netlist FILE`. Quote probes such as `'v(out),i(Vin)'` to protect parentheses. Direct `zams circuit.sp` runs the deck analyses in order. Use `zams -b -r plots.raw circuit.sp` for batch output.
 
-See the [current CLI and JSON reference](contract-v1.md) and [agent JSON contracts](schemas.md) for `zams wave summary FILE.zwf --json` and `zams why DECK --live --json`.
+See the [current CLI and JSON reference](contract.md) and [agent JSON contracts](schemas.md) for `zams wave summary FILE.zwf --json` and `zams why DECK --live --json`.
 
-For [AC design gradients](design-sensitivity.md), `sens --design` accepts `--analysis ac --source Vin`. The deck's AC phasors still determine the excitation. For waveform comparisons across corners, `zams study --help` lists the required `equiv --pvt` tolerances.
+For [AC design gradients](sensitivity.md#design-sensitivities), `sens --design` accepts `--analysis ac --source Vin`. The deck's AC phasors still determine the excitation. For waveform comparisons across corners, `zams study --help` lists the required `equiv --pvt` tolerances.
 
 ## Presets and accuracy
 
@@ -112,7 +112,7 @@ This example records the accepted steps of eight periods. Dense print samples, o
 
 ## Output schemas and exits
 
-Use `--json` for [zams.result/2 and the exit table](contract-v1.md#exit-codes).
+Use `--json` for [zams.result/2 and the exit table](contract.md#exit-codes).
 The document includes structured diagnostics on failure. Read the ordered
 columns and rows under `runs[].table`. Repeat `-o` on a deck for complete
 files, for example `-o out.zwf -o out.json`. Stdout tables show up to 20 rows.
@@ -286,13 +286,4 @@ Query and find default to run 0. Diff and CSV/RAW export default to all runs. Sp
 
 `wave fft` checks each selected timestamp interval against the supplied positive sample rate in Hz. It rejects nonuniform spacing and mismatched rates before emitting bins. For adaptive traces, use `wave four` or record on a uniform print grid. Select a power of two between 2 and 2²⁴ samples. A flat trace or a nonfinite sample produces a diagnostic. The JSON `bins` array runs from signed DC through Nyquist with peak amplitudes and cosine-reference phases in degrees.
 
-See [eye measurements and clock recovery](eye.md) for phase, jitter, lock intervals and BER estimates.
-
-## Legacy alias migration
-
-| Old spelling | Use |
-| --- | --- |
-| `zams four`, `zams fft` | `zams wave four`, `zams wave fft` |
-| `zams soa` | `zams sim --soa` for a deck or `zams wave soa` for a recording |
-| `zams compile`, `zams rc`, `zams check-bin` | `zams pdk compile`, `zams pdk rc`, `zams pdk check-bin` |
-| `zams dcmatch`, `zams gm-id` | `zams mismatch dc`, `zams dc --gm-id` |
+See [eye measurements and clock recovery](analyses.md#eye-measurements-and-clock-recovery) for phase, jitter, lock intervals and BER estimates.

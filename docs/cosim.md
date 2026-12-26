@@ -70,7 +70,7 @@ See [fields](cosim-checks.md#map-migration) and [AC and stability](cosim-checks.
 | --- | --- |
 | `schema_version` | Integer 3 or [4](cosim-checks.md#map-v4). Older maps exit 3 with JSON Pointer moves |
 | `sample_ps`, `probes` | Positive integer ps, default 1. List nodes or `V(node,ref)`. Uniform grid limit 10,000,000 rows |
-| `islands`, `instance` | [Map decks and extraction files](contract-v1.md#independent-analog-islands). Use `island.node`, one stop time and local probe pairs. Instance overrides top scope |
+| `islands`, `instance` | [Map decks and extraction files](contract.md#independent-analog-islands). Use `island.node`, one stop time and local probe pairs. Instance overrides top scope |
 | `d2a`, `a2d` | Arrays of objects with `port` and `node` or LSB-first `nodes` (SV right bound first). Probes use declared indices. DUT outputs drive analog, DUT inputs sense analog |
 | `acmi`, `io`, `inout` | Infer crossings from HDL with `acmi`. Split pads use `out`, `oe`, `in` and `node`. A scalar raw inout wire uses `port` and `node` |
 | `d2a_real`, `a2d_real` | Drive a node using `port` with `r_ohm` or `r_port`, or `g_port` with `j_port`. Sense with `port` and `node`, optionally `ref_node` and `delta_abs` or `delta_rel` |
@@ -137,9 +137,9 @@ Veryl, Celox and `--digital-backend cmd` use V4 at all ticks regardless of
 Veryl also accepts a directory or `Veryl.toml`.
 See [controller limits](limits.md#external-digital-controllers).
 
-`--digital-backend verilator` aliases `--sv-backend verilator`.
+Select Verilator with `--digital-backend verilator`.
 DPI builds require Verilator, Make and a C++ compiler. Use `--sv` or `-f`
-with `--sync sv`. The alias rejects `--veryl` and `--sync vpi`.
+with `--sync sv`. This backend rejects `--veryl` and `--sync vpi`.
 Select the compiler with `--digital-bin PATH`.
 
 Verilator DPI uses two-state pins. A literal `1'bz` or `1'bx` can become
@@ -158,7 +158,7 @@ assignments in the preprocessed top. The design supplies the mask values.
 
 ## Runner protocol and backend parity
 
-All peers use [ZAMS_COSIM_RUNNER_V4](contract-v1.md#runner_v4-wire-protocol).
+All peers use [ZAMS_COSIM_RUNNER_V4](contract.md#runner_v4-wire-protocol).
 Both peers verify the layout digest before Sense. Multiple decks require a
 v0.24-compatible runner with capability `0x10`.
 
@@ -298,7 +298,7 @@ to the filelist that contains them. Zams expands nested lists in place,
 then appends the explicit `--sv` file. For a custom mixed runner use
 `--digital-backend cmd --digital-bin PATH` with a source-only filelist. It
 receives `--lang mixed`, one `--sv-source PATH` per SV file, then the Veryl
-path. Mixed mode rejects legacy runner flags such as `--veryl-runner`.
+path. Mixed mode rejects legacy runner flags.
 
 ## Preprocess SystemVerilog with Celox
 
@@ -411,8 +411,10 @@ digests, both runner protocols and `zams-xezim -V` when bundled on Linux.
 Use `sha256` to pin the CLI archive. For tags without companions, build
 the runners from source.
 
-The [release workflow](../.github/workflows/release.yml) builds the Veryl runner with
-Rust 1.100.0 and `zams-celox-cosim` with Celox `0.19.0` and Rust 1.100.1.
+The [release workflow](../.github/workflows/release.yml) builds the Zams workspace
+and Veryl `0.23.0` runner with Rust 1.100.0. The standalone Celox `0.19.0`
+runner uses Rust 1.100.1. See the [dependency notices](../THIRD_PARTY_NOTICES.md#optional-co-simulation-runners)
+for the pinned crates.
 
 ## Build from source
 
@@ -435,7 +437,7 @@ cargo +1.100.1 build --offline --locked --manifest-path tools/zams-cosim-celox/C
 
 Celox pins Rust 1.100.1. When building from the repository root, specify
 `+1.100.1` because rustup selects the toolchain before Cargo reads
-`--manifest-path`. If you install the binaries separately, put the runners
+the manifest path. If you install the binaries separately, put the runners
 on `PATH` or select one with `--digital-bin PATH`.
 
 ## Check a closed-loop SAR conversion

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Documentation gate v2. Only the optional ZAMS_BIN checks run a simulator.
+# Documentation gate v3. Only the optional ZAMS_BIN checks run a simulator.
 set -euo pipefail
 unset CDPATH
 export PYTHONUTF8=1
@@ -7,6 +7,7 @@ export PYTHONUTF8=1
 cd "$(dirname "$0")/.."
 
 python3 - <<'PY'
+import ast
 import csv
 import hashlib
 import json
@@ -23,6 +24,10 @@ import tempfile
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+if sys.version_info < (3, 11):
+    sys.exit("check_docs needs Python 3.11 or newer for tomllib")
+import tomllib
+
 def read(path):
     return Path(path).read_text(encoding="utf-8")
 
@@ -31,7 +36,6 @@ def fail(msg: str) -> None:
     sys.exit(1)
 
 # Generate the map reference from the shared parser's section table.
-import ast
 schema = Path("crates/zams-cli/src/cosim/map/schema.rs").read_text()
 sections = ast.literal_eval("[" + schema.split(" = &[", 1)[1].split("];", 1)[0].replace("&[", "[") + "]")
 table = ["| Section | Fields |", "| --- | --- |"]
@@ -42,18 +46,11 @@ if reference not in Path("docs/cosim-checks.md").read_text():
     fail("Update the connection map reference in docs/cosim-checks.md to match\n" + reference)
 
 # G7. Release parity and the existing dependency, workflow and source checks.
-ver = None
-for manifest in ("crates/zams-cli/Cargo.toml", "Cargo.toml"):
-    if os.path.exists(manifest):
-        txt = open(manifest, encoding="utf-8").read()
-        m = re.search(r'^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"', txt, re.M)
-        if m:
-            ver = m.group(1)
-            break
-if not ver:
-    fail("Could not find package/workspace version in Cargo.toml")
-# Package versions stay in sync with their locked Cargo workspaces.
-package_version = ver
+workspace = tomllib.loads(read("Cargo.toml"))["workspace"]
+cli = tomllib.loads(read("crates/zams-cli/Cargo.toml"))["package"]
+package_version = cli["version"]
+if package_version == {"workspace": True}:
+    package_version = workspace["package"]["version"]
 ver = read("VERSION")
 if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", ver):
     fail("VERSION must contain exactly the release number")
@@ -62,11 +59,10 @@ if package_version != ver:
 ver_tuple = tuple(int(x) for x in ver.split("."))
 
 # Keep the root dependency budget independent of the optional runner workspaces.
-lock = open("Cargo.lock", encoding="utf-8").read()
-packages = lock.split("[[package]]")[1:]
-external = sorted(re.search(r'^name = "([^"]+)"', pkg, re.M)[1]
-                  for pkg in packages if re.search(r'^source = ', pkg, re.M))
-if len(lock.splitlines()) != 65 or not lock.endswith("\n") or external != ["cfg-if", "libloading", "windows-link"]:
+lock = read("Cargo.lock")
+external = sorted((p["name"], p["version"]) for p in tomllib.loads(lock)["package"] if "source" in p)
+if (len(lock.splitlines()) != 65 or not lock.endswith("\n")
+        or [n for n, _ in external] != ["cfg-if", "libloading", "windows-link"]):
     fail(f"Cargo.lock must have 65 lines and only cfg-if, libloading, windows-link (got {external})")
 
 # Check Zams package pins without changing independent bridge or dependency versions.
@@ -83,8 +79,6 @@ if f"Zams v{ver} is pre-1.0." not in readme:
     fail(f"README.md missing v{ver} parity")
 if f"zams {ver}" not in open("docs/cli.md", encoding="utf-8").read():
     fail(f"docs/cli.md missing 'zams {ver}' parity")
-if "## Release scope" not in readme and 'id="release-scope"' not in readme:
-    fail("README.md missing '#release-scope' anchor ('## Release scope' or id=\"release-scope\")")
 if "developed in the open" in readme.lower():
     fail("README.md contains banned phrase 'developed in the open'")
 if "1.100+" in readme:
@@ -115,11 +109,80 @@ pins = {
     "docs/cli.md": (r"(?:tag=|zams-|releases/tag/|version: )(v\d+\.\d+\.\d+)", [f"v{ver}"] * 4),
     "docs/cosim.md": (r"(?:setup-zams@|^ +version: )(\S+)", [f"v{ver}"] * 2),
 }
-for runner in ("celox", "runner-core", "veryl"):
-    pins[f"tools/zams-cosim-{runner}/Cargo.toml"] = (r'^version\s*=\s*"([^"]+)"', [package_version])
 for path, (pattern, expected) in pins.items():
     if re.findall(pattern, read(path), re.M) != expected:
         fail(f"{path}: expected release pins {expected}")
+
+# Match names to versions, so a version mentioned for a different crate
+# cannot satisfy a notice. The runners have independent manifests and locks.
+notices = read("THIRD_PARTY_NOTICES.md")
+cosim = read("docs/cosim.md")
+listed = re.findall(r"^- \*\*`([^`]+)` \(`([^`]+)`\)\*\*", notices, re.M)
+if sorted(listed) != external:
+    fail(f"THIRD_PARTY_NOTICES.md: expected Cargo.lock dependencies {external}, found {listed}")
+
+# The workspace has no explicit rust-version yet. CI and release builds
+# pin its toolchain. Celox also declares the minimum in its own package.
+defaults = set(re.findall(r'\brustup default ([\d.]+)', read(public_ci_path)))
+if len(defaults) != 1:
+    fail(f"{public_ci_path}: expected a single workspace Rust pin, got {defaults}")
+rust = defaults.pop()
+if workspace["package"].get("rust-version", rust) != rust:
+    fail("workspace rust-version differs from public CI")
+for member in workspace["members"]:
+    msrv = tomllib.loads(read(f"{member}/Cargo.toml"))["package"].get("rust-version", rust)
+    if msrv not in (rust, {"workspace": True}):
+        fail(f"{member}: rust-version differs from public CI")
+
+runner_pins = {}
+celox_rust = None
+for manifest in sorted(Path("tools").glob("*/Cargo.toml")):
+    tool = tomllib.loads(read(manifest))
+    pkg = tool["package"]
+    if pkg["version"] != ver:
+        fail(f"{manifest}: expected package version {ver}")
+    toolchain = manifest.with_name("rust-toolchain.toml")
+    tool_rust = pkg.get("rust-version", rust)
+    if toolchain.exists() and tomllib.loads(read(toolchain))["toolchain"]["channel"] != tool_rust:
+        fail(f"{toolchain}: expected Rust {tool_rust} from {manifest}")
+    if pkg["name"] == "zams-cosim-celox":
+        if not toolchain.exists() or "rust-version" not in pkg:
+            fail(f"{manifest}: missing Celox toolchain pin")
+        celox_rust = tool_rust
+    elif tool_rust != rust:
+        fail(f"{manifest}: expected Rust {rust}")
+    locked = tomllib.loads(read(manifest.with_name("Cargo.lock")))["package"]
+    for crate, dep in tool.get("dependencies", {}).items():
+        if isinstance(dep, dict) and "path" in dep:
+            continue
+        req = dep["version"] if isinstance(dep, dict) else dep
+        family = crate.split("-")[0]
+        versions = [p["version"] for p in locked if p["name"] == crate and "source" in p]
+        if len(versions) != 1:
+            fail(f"{manifest}: expected one locked version of {crate}")
+        version = versions[0]
+        expected = version.split(".")[0] if crate == "blake3" else "=" + version
+        if req != expected or runner_pins.setdefault(family, version) != version:
+            fail(f"{manifest}: {crate} {req} disagrees with lock or {family} family pin ({expected})")
+
+if not celox_rust or set(runner_pins) != {"celox", "veryl", "blake3"}:
+    fail(f"Update runner dependency notices for {runner_pins}")
+celox, veryl = runner_pins["celox"], runner_pins["veryl"]
+for name, version in (("Veryl", veryl), ("Celox", f"`={celox}`"), ("BLAKE3", runner_pins["blake3"])):
+    if not re.search(rf"\[{name}\]\([^)]+\) {re.escape(version)}(?![\d.])", notices):
+        fail(f"THIRD_PARTY_NOTICES.md: expected {name} {version}")
+for phrase in (f"Celox companion uses Rust {celox_rust}.", f"Zams workspace uses Rust {rust}."):
+    if phrase not in " ".join(notices.split()):
+        fail(f"THIRD_PARTY_NOTICES.md: missing {phrase}")
+for phrase in (f"Veryl `{veryl}` runner with Rust {rust}.",
+               f"Celox `{celox}` runner uses Rust {celox_rust}.",
+               f"rustup toolchain install {rust} {celox_rust}", f"Celox pins Rust {celox_rust}."):
+    if phrase not in " ".join(cosim.split()):
+        fail(f"docs/cosim.md: missing {phrase}")
+for path in ("docs/cosim.md", ".github/workflows/release.yml", "scripts/build_linux_release.sh"):
+    for version, args in re.findall(r"cargo \+(\S+) (.+)", read(path)):
+        if version != (celox_rust if "zams-cosim-celox/" in args else rust):
+            fail(f"{path}: wrong toolchain for cargo +{version} {args}")
 
 # Changelog parity, descending order and stale draft markers
 changelog = open("CHANGELOG.md", encoding="utf-8").read()
@@ -144,13 +207,12 @@ for banned_cl in ("v0.3.0 (draft)", "in preparation", "still report 0.2.0"):
     if banned_cl in changelog or banned_cl in readme:
         fail(f"Stale draft phrase found in README/CHANGELOG: {banned_cl!r}")
 
-# Roadmap targets must be future releases.
+# The changelog owns history. Only future versions belong on the roadmap.
 roadmap = open("docs/roadmap.md", encoding="utf-8").read()
-if f"## Release v{ver}" not in roadmap.splitlines():
-    fail(f"docs/roadmap.md missing release v{ver}")
-rm_vers = [tuple(int(x) for x in v.split(".")) for v in re.findall(r'## v([0-9]+\.[0-9]+\.[0-9]+)', roadmap)]
+rm_vers = [tuple(map(int, v.split("."))) for v in
+           re.findall(r'^#{2,6}[ \t]+.*?\bv?(\d+\.\d+\.\d+)\b', roadmap, re.M)]
 if not rm_vers or any(v <= ver_tuple for v in rm_vers):
-    fail(f"docs/roadmap.md must contain at least one target version > v{ver}")
+    fail(f"docs/roadmap.md must contain only future targets after v{ver}")
 
 # G1. Check the public tree, including newly staged guides. The development
 # checkout also tracks private audits. Public exports omit the allowlist.
@@ -168,18 +230,37 @@ if {f for f in tracked if posixpath.basename(f) == "cli-help.txt"} != {"docs/cli
 docs = {f: read(f) for f in sorted(tracked) if f.endswith(".md") or f == "llms.txt"}
 if not docs[notes].startswith(f"# Zams v{ver}\n"):
     fail(f"{notes}: expected heading for Zams v{ver}")
-sealed = {"docs/status.md", "docs/subsystems.md"}
-pages = {f"docs/{name}.md" for name in
-         "cli netlists analyses pdk cosim integrations limits benchmarks roadmap".split()}
+provenance = "docs/provenance.md"
+reports = {"docs/status.md", "docs/subsystems.md"}
+sealed = reports | {provenance}
+history_page = "docs/benchmarks-history.md"
+pages = {f for f in docs if f.startswith("docs/")} - sealed
 roots = {"README.md", "llms.txt", "AGENTS.md"}
-active = roots | ({f for f in docs if f.startswith("docs/")} - sealed)
+active = roots | pages
 examples = "crates/zams-cli/examples/"
-checked_docs = set(docs) - sealed
-missing = (roots | pages | {"CHANGELOG.md", "CONTRIBUTING.md", examples + "README.md"}) - checked_docs
+checked_docs = set(docs) - reports
+missing = (roots | sealed | {"CHANGELOG.md", "CONTRIBUTING.md", examples + "README.md"}) - docs.keys()
 if missing:
     fail(f"missing tracked documents: {sorted(missing)}")
-for rel in checked_docs:
+retired_tokens = re.compile(r"--plot-out\b|-in-v\d+|ZAMS_OSDI_BATCH\b|ZAMS_MX_\w*", re.I)
+old_map = re.compile(
+    r"\bmaps?\s+(?:schema\s+)?(?:versions?\s*|v)[12]\b|\bv[12]\s+(?:connection |pin )?maps?\b"
+    r"|\bmaps?\s+(?:accepts?|supports?|allows?)\s+(?:schema\s+)?(?:versions?\s*|v)?[12]\b"
+    r"|\b(?:maps?|pins\.json)\b[^.\n]{0,80}\bschema_version[`\" :=]+[12]\b", re.I
+)
+for rel in sorted(checked_docs):
     txt = docs[rel]
+    stale = retired_tokens.search(txt)
+    if stale:
+        fail(f"{rel}: retired token {stale[0]!r}")
+    for section in re.split(r"(?m)(?=^#{1,6} )", txt):
+        if re.search(r"\bscope\s+remains\s+open\b", section, re.I):
+            targets = re.findall(r"\bv?(\d+\.\d+\.\d+)\b", section)
+            if not targets or any(tuple(map(int, v.split("."))) <= ver_tuple for v in targets):
+                fail(f"{rel}: open scope must refer to a future release")
+    if old_map.search(txt) or (rel in ("docs/cosim.md", "docs/cosim-checks.md")
+                              and re.search(r'"schema_version"\s*:\s*[12]\b', txt)):
+        fail(f"{rel}: co-simulation accepts MAP v3 and v4 only")
     for bad in (
         "XEZIM" + "WF2", "89d6" + "170c9d33", "12a4" + "8cd2",
         "dot-worker-", "P2-01", "/" + "home/", "." + "farm/",
@@ -263,6 +344,8 @@ if allow - tracked or allow & sealed or (active | {"CONTRIBUTING.md", "CHANGELOG
     fail("docs_only_paths.txt contains missing/sealed paths or omits a guide")
 include = re.compile(r'\binclude(?:_str|_bytes)?!\s*\(\s*"([^"]+)"')
 sources = []
+schema_id = re.compile(r"\bzams\.[\w.-]+/\d+\b")
+known_schemas = set()
 for rel in sorted(f for f in tracked if f.startswith("crates/")):
     check_mx(rel)
     if rel != "crates/zams-cli/src/cosim/ports/legacy.rs" and rel not in checked_docs:
@@ -271,10 +354,20 @@ for rel in sorted(f for f in tracked if f.startswith("crates/")):
         src = read(rel)
         if "/src/" in rel:
             sources.append(src)
+            # Protocol constants also occur inside raw JSON and #... file headers.
+            if rel.endswith(".rs") and "zams." in src:
+                code = re.sub(r"(?m)^\s*//.*$", "", test_item.sub("", src))
+                known_schemas.update(re.findall(r'"#?(' + schema_id.pattern + r')(?=["\s\\])', code))
         for target in include.findall(src):
             resolved = posixpath.normpath(posixpath.join(posixpath.dirname(rel), target))
             if resolved in allow:
                 fail(f"Rust source {rel} includes docs-only file {resolved}")
+
+help_text = read("docs/cli-help.txt")
+for rel, body in {**docs, "docs/cli-help.txt": help_text}.items():
+    unknown = set(schema_id.findall(body)) - known_schemas
+    if unknown:
+        fail(f"{rel}: schema IDs absent from crate source literals: {sorted(unknown)}")
 
 for seal, base, files in [
     ("docs/status.sha256", "docs", {"status.md", "status.json", "timings.json"}),
@@ -305,15 +398,21 @@ def anchors(body):
     return result | used
 
 fences = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\n]*)\n(.*?)^ {0,3}\1[ \t]*$", re.M | re.S)
-prose = {f: fences.sub("", body) for f, body in docs.items()}
+inline = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.S)
+prose = {f: re.sub(r"<!--.*?-->", "", fences.sub("", body), flags=re.S) for f, body in docs.items()}
 ids = {f: anchors(body) for f, body in prose.items()}
 directories = {p.as_posix() for f in tracked for p in Path(f).parents}
-for rel, body in prose.items():
+
+def links_in(body):
     # Inline links (including nested badge images), reference definitions and HTML.
+    body = inline.sub("CODE", body)
     links = re.findall(r'\]\(\s*(<[^>]+>|(?:[^\s()]|\([^()\n]*\))+)', body)
     links += re.findall(r'^ {0,3}\[[^\]]+\]:\s*(<[^>]+>|\S+)', body, re.M)
     links += re.findall(r"""<(?:a|img)\b[^>]*\b(?:href|src)=["']([^"']+)["']""", body, re.I)
-    for link in links:
+    return links
+
+for rel, body in prose.items():
+    for link in links_in(body):
         url = urlsplit(link.strip("<>"))
         if url.scheme or url.netloc:
             continue
@@ -323,8 +422,11 @@ for rel, body in prose.items():
             fail(f"{rel}: broken link {link} -> {dest}")
         if dest in directories:
             dest = posixpath.normpath(dest + "/README.md")
-        if fragment and dest in ids and fragment not in ids[dest]:
-            fail(f"{rel}: missing #{fragment} in {dest}")
+        if fragment and fragment not in ids.get(dest, set()):
+            lines = re.fullmatch(r"L(\d+)(?:-L(\d+))?", fragment)
+            if not (lines and dest in tracked and 1 <= int(lines[1]) <= int(lines[2] or lines[1])
+                    <= len(Path(dest).read_bytes().splitlines())):
+                fail(f"{rel}: missing #{fragment} in {dest}")
     for wf in re.findall(r'actions/workflows/([^/]+\.ya?ml)/badge\.svg', body):
         name = ".github/workflows/" + wf
         if name not in tracked or not Path(name).is_file():
@@ -343,37 +445,43 @@ for src, link in required_badges.items():
     if badges.get(src) != link:
         fail(f"missing or misdirected badge {src}")
 
-# G2 and G3. The sealed status report links to the permanent provenance stub.
-provenance = "docs/provenance.md"
-required = {
-    provenance: "published-evidence base-toolchain",
-    "README.md": "install cli-reference benchmarks release-scope",
-    "docs/limits.md": ("transient-ic-and-uic-on-foundry-osdi-mos-circuits "
-                       "transient-charge-tolerance experimental-previews-in-v0110"),
-    "docs/roadmap.md": "v0150-b01-profiler-decision",
-    "docs/cosim.md": ("install-prebuilt-companion-runners runner-protocol-and-backend-parity "
-                      "optional-auto-connect preprocess-systemverilog-with-celox choose-an-execution-engine "
-                      "combine-spice-veryl-and-systemverilog derived-clocks-and-restore"),
+# G2. Preserve both sides of the permanent links from the sealed evidence.
+for fragment, target in (("published-evidence", "benchmarks.md#published-evidence"),
+                         ("base-toolchain", "pdk.md#base-toolchain")):
+    anchor = f'<a id="{fragment}"></a>'
+    rows = [line for line in prose[provenance].splitlines() if anchor in inline.sub("", line)]
+    if len(rows) != 1 or links_in(rows[0]) != [target]:
+        fail(f"{provenance}#{fragment} must link to {target}")
+
+# Each index must link directly to the same pages in the same order.
+groups = {
+    "Guides": "cli netlists analyses sensitivity oscillators pmic emir sta-paths reliability pdk cosim cosim-checks integrations",
+    "Reference": "contract schemas limits",
+    "Project & Evidence": "benchmarks benchmarks-history verification roadmap",
 }
-for rel, fragments in required.items():
-    for fragment in fragments.split():
-        if fragment not in ids.get(rel, set()):
-            fail(f"missing {rel}#{fragment}")
-        if rel == provenance and f'<a id="{fragment}">' not in prose[rel]:
-            fail(f"{rel}: expected explicit legacy anchor {fragment}")
-    if rel == provenance:
-        targets = re.findall(r"\]\(([^)#]+)", prose[rel])
-        if not any(posixpath.normpath(posixpath.join(posixpath.dirname(rel), t)) in pages for t in targets):
-            fail(f"{rel}: missing canonical link")
-for rel, cap in {"README.md": 130, "AGENTS.md": 30, provenance: 15}.items():
+indexed = set()
+for title, names in groups.items():
+    expected = [f"docs/{name}.md" for name in names.split()]
+    indexed.update(expected)
+    for rel in ("llms.txt", "README.md"):
+        section = prose[rel].partition(f"\n## {title}\n")[2].split("\n## ", 1)[0]
+        linked = [unquote(urlsplit(link.strip("<>")).path) for link in links_in(section)]
+        if linked != expected:
+            fail(f"{rel}: {title} should link directly to {expected}, found {linked}")
+if indexed != pages:
+    fail(f"llms.txt: active page inventory mismatch: {sorted(pages ^ indexed)}")
+
+# G3. Keep the agent index small. The generated transcript has no size cap.
+for rel, cap in {"README.md": 130, "AGENTS.md": 30, "llms.txt": 80, provenance: 15}.items():
     if len(docs[rel].splitlines()) > cap:
         fail(f"{rel}: exceeds {cap} lines")
-for rel in active:
-    cap = 8192 if rel == "llms.txt" else 24576
-    if rel.startswith("docs/") and f"]({rel}" not in prose["llms.txt"]:
-        fail(f"llms.txt: missing guide {rel}")
-    if (rel.startswith("docs/") or rel == "llms.txt") and Path(rel).stat().st_size > cap:
-        fail(f"{rel}: exceeds {cap} bytes")
+for rel in sorted(pages | {"llms.txt"}):
+    size = Path(rel).stat().st_size
+    cap = {"llms.txt": 8192, history_page: 64 * 1024}.get(rel, 48 * 1024)
+    if size > cap:
+        fail(f"{rel}: {size} bytes exceeds {cap} bytes")
+    if rel != history_page and size > 32 * 1024:
+        print(f"check_docs WARN: {rel}: {size} bytes exceeds 32 KiB", file=sys.stderr)
 raw_root = "https://raw.githubusercontent.com/ds54e/zams/"
 for page in ("README.md", "llms.txt", "docs/cli.md"):
     urls = re.findall(re.escape(raw_root) + r"[^\s)]*", docs[page])
@@ -381,7 +489,6 @@ for page in ("README.md", "llms.txt", "docs/cli.md"):
         fail(f"{page} must pin raw links to the package release tag")
 
 # G4. Parse the frozen transcript, including separate help topics.
-help_text = read("docs/cli-help.txt")
 topics = dict(re.findall(r"^=== zams (.*?) \(exit=0\) ===\n(.*?)(?=\n=== |\Z)", help_text, re.M | re.S))
 # Compare command names, descriptions and ordering without building the CLI
 # in the docs-only job. The CLI help test also compares the complete output.
@@ -402,49 +509,128 @@ if (not help_text.startswith(help_header) or topics["--version"] != f"zams {ver}
         or not docs["llms.txt"].startswith(f"# Zams {ver}\n")):
     fail("CLI transcript or llms.txt version mismatch")
 
+# Freeze the topic inventory even in the docs-only job. A flag belonging to
+# another command (or a mention in a different mode) is not sufficient.
+nested = {
+    "ac": "--xf --pz", "dc": "--gm-id --tf", "pss": "--pac --pnoise", "sim": "--soa",
+    "mismatch": "dc ac tran stb hb", "pdk": "install compile doctor rc check-bin inspect",
+    "study": "sim mc pss corner rfic equiv branches trim sram faults", "wave": "fft four zoom",
+}
+expected = {"--version", "--help", "cosim --help map", *(cmd + " --help" for cmd in primary)}
+expected.update(f"{cmd} {mode} --help" for cmd, names in nested.items() for mode in names.split())
+if topics.keys() != expected or len(topics) != help_text.count("=== zams "):
+    fail(f"unexpected or duplicate help topics: {sorted(topics.keys() ^ expected)}")
+
+# Commands advertise positional modes in usage alternatives, or in the
+# indented wave command table. Do not infer modes from arbitrary prose.
+modes = {}
+for cmd in primary:
+    section = topics[cmd + " --help"]
+    alternatives = re.findall(rf"^(?:Usage: | *)zams {cmd} ([a-z][a-z0-9|-]*)(?=\s|$)", section, re.M)
+    modes[cmd] = {m for word in alternatives for m in word.split("|")}
+modes["wave"] = set(re.findall(r"^  ([a-z][\w-]*) +(?:FILE|--)", topics["wave --help"], re.M))
+for cmd, names in nested.items():
+    for name in names.split():
+        if not name.startswith("-") and name not in modes[cmd]:
+            fail(f"{cmd} --help does not advertise {name}")
+
+long_flag = re.compile(r"(?<![\w-])--[A-Za-z0-9][\w-]*")
+flags = {name: set(long_flag.findall(body)) for name, body in topics.items()}
+all_flags = set.union(*flags.values())
+global_flags = flags["--help"] & {"--json", "--out", "--help"}
+short_flags = set(re.findall(r"(?<![\w-])-[A-Za-z](?![\w-])", help_text))
 retired = re.compile(r"\bzams\s+(?:four|fft|compile|dcmatch|gm-id|soa|rc|check-bin|tf|xf|pz|pac|pnoise|zoom|acmatch|stbmatch|hbmatch|tranmatch|pvt|wave\s+slice)(?![\w.-])")
+if retired.search(help_text):
+    fail("docs/cli-help.txt advertises a retired invocation")
+
+# Only external invocations can use another program's options. A few pages
+# also describe standalone options belonging to a companion tool.
+cli_docs = active | {"CONTRIBUTING.md", notes} | {f for f in docs if f.startswith(examples)}
+external_tool = re.compile(
+    r"(?:^|[\s/|])(?:ngspice|cargo|rustup|git|tar|sha256sum|celox-cosim|zams-bench(?:\.sh)?|"
+    r"flight_diff\.py|pdk_diff\.py|setup_osdi_toolchain\.sh|check_char\.sh|stage\.py|prepare_bsim4_ecl\.py)(?=\s)"
+)
+peer_flags = {
+    "docs/cosim.md": {"--split", "--standalone", "--lang", "--sv-source"},
+    "docs/contract.md": {"--protocol", "--stdio", "--quantum-fs", "--multi-island"},
+    examples + "characterization.md": {"--sky130", "--sg13g2"},
+}
+deck = re.compile(r".+\.(?:sp|spice|cir|ckt|scs|net)$", re.I)
+invocation_re = re.compile(r"(?:^|[|;&(])\s*(?:\$ )?(?:(?:time|env|\w+=\S+)\s+)*"
+                           r"(?:\S*/)?zams(?:\.exe)?[ \t]+([^\s|;&][^|;&]*)")
+prose_invocation = re.compile(r"(?<!\S)zams[ \t]+([a-z][^|;&]*)")
+
+def check_invocation(rel, line, args):
+    if re.fullmatch(r"\d+\.\d+\.\d+", args):  # literal --version output
+        return
+    words = args.split()
+    cmd = words[0]
+    options = set(long_flag.findall(args))
+    allowed = flags["--help"]
+    if cmd in primary:
+        mode = words[1] if len(words) > 1 else ""
+        positional = cmd not in ("wave", "pdk", "study", "mismatch") and (
+            deck.fullmatch(mode) or mode in ("DECK", "FILE", "<deck>"))
+        if mode and not mode.startswith("-") and not positional and mode not in modes[cmd]:
+            fail(f"{rel}: unknown {cmd} mode {mode!r} in {line}")
+        allowed = flags[cmd + " --help"] | global_flags
+        topic = f"{cmd} {mode} --help"
+        if topic in flags:
+            # Wave modes accept recordings as well as decks. The parent
+            # table documents the recording flags even for a nested topic.
+            if cmd == "wave":
+                allowed |= flags[topic]
+            else:
+                allowed = flags[topic] | global_flags | {mode}
+    elif cmd in ("COMMAND", "<cmd>"):
+        allowed = all_flags
+    elif not (deck.fullmatch(cmd) or cmd in ("DECK", "<deck>", "--version", "--help", "-V", "-h", "-b", "--batch")):
+        fail(f"{rel}: unknown command {cmd!r} in {line}")
+    unknown = options - allowed
+    unknown.update(set(re.findall(r"(?:^|\s)(-[A-Za-z])(?=\s|$)", args)) - short_flags)
+    if unknown:
+        fail(f"{rel}: unknown {cmd} flag {sorted(unknown)} in {line}")
+
 def shell_blocks(rel):
     for _, language, body in fences.findall(docs[rel]):
         if language.strip().lower() in ("bash", "sh", "shell", "console", "zsh"):
             yield body.replace("\\\n", " ")
 
+def check_example(rel, line):
+    # Check shell commands even in pipelines with external tools. In prose,
+    # avoid mistaking tool arguments (e.g. cargo --bin zams) for commands.
+    code = line.partition(" #")[0]
+    calls = invocation_re.findall(code)
+    for args in calls:
+        check_invocation(rel, line, args)
+    if rel not in cli_docs or external_tool.search(code):
+        return
+    if not calls:
+        for args in prose_invocation.findall(code):
+            check_invocation(rel, line, args)
+    unknown = set(long_flag.findall(line)) - all_flags - peer_flags.get(rel, set())
+    if unknown:
+        fail(f"{rel}: unknown flag {sorted(unknown)} in {line}")
+
 for rel in sorted(checked_docs):
     body = docs[rel]
-    if rel == "docs/cli.md":
-        body = re.sub(r"^## Legacy alias migration\n\n(?:\|[^\n]*\n)+", "", body, flags=re.M)
     match = retired.search(body.split("## [", 1)[0] if rel == "CHANGELOG.md" else body)
     if match:
         fail(f"{rel}: retired invocation {match[0]!r}")
-    for block in shell_blocks(rel):
+    # Keep checking shell examples throughout the tree. In the active guides
+    # include code spans, unlabelled fences, JSON and other literal formats.
+    if rel in cli_docs:
+        for _, code in inline.findall(prose[rel]):
+            check_example(rel, code.replace("\n", " ").strip())
+        for line in inline.sub("", prose[rel]).splitlines():
+            if "--" in line or "zams " in line:
+                check_example(rel, line.strip())
+        blocks = (block.replace("\\\n", " ") for _, _, block in fences.findall(body))
+    else:
+        blocks = shell_blocks(rel)
+    for block in blocks:
         for line in block.splitlines():
-            if line.lstrip().startswith("#"):
-                continue
-            # Match commands at the start of a shell pipeline or after env assignments.
-            for call in re.finditer(r"(?:^|[|;&(])\s*(?:\$ )?(?:(?:time|env|\w+=\S+)\s+)*"
-                                    r"(?:\S*/)?zams[ \t]+([^|;&]+)", line):
-                args = shlex.split(call[1], comments=True)
-                if not args:
-                    continue
-                cmd = args[0]
-                direct = re.search(r"\.(sp|spice|cir|scs)$", cmd, re.I)
-                if cmd not in primary and not direct and cmd not in ("--version", "--help", "-V", "-h", "-b", "--batch"):
-                    fail(f"{rel}: unknown command {cmd}")
-                if cmd in ("wave", "pdk", "mismatch", "study") and len(args) > 1 and not args[1].startswith("-"):
-                    mode = args[1]
-                    if cmd == "wave":
-                        modes = re.findall(r"^  ([a-z]+) +FILE", topics["wave --help"], re.M) + ["zoom"]
-                    elif cmd == "study":
-                        modes = re.findall(r"zams study ([a-z]+) ", topics["study --help"])
-                        modes += ["sim", "pss", "mc"]
-                    else:
-                        modes = topics[cmd + " --help"].splitlines()[0].split()[3].split("|")
-                    if mode not in modes:
-                        fail(f"{rel}: unknown {cmd} mode {mode}")
-                for arg in args:
-                    flag = arg.split("=")[0]
-                    if re.match(r"^--?[A-Za-z]", flag) and not re.search(
-                            r"(?<![\w-])" + re.escape(flag) + r"(?![\w-])", help_text):
-                        fail(f"{rel}: unknown flag {flag} in {line}")
+            check_example(rel, line.strip())
 
 # G5. Match the diagnostic column, never the commands in the fix column.
 table = docs["docs/limits.md"].split("\n\n")[1].splitlines()
@@ -461,15 +647,15 @@ for row in table[2:]:
 
 # G6. Check each baseline separately. Missing measurements must stay null.
 data = json.loads(read("docs/benchmarks.json"))
-bench = docs["docs/benchmarks.md"]
+history = docs[history_page]
 b01 = data["b01"]
 ng = b01["ngspice_47_klu_s"]
 # The release comparison series and its baseline stay fixed until it is rerun.
 measured, baseline = data["version"], data["baseline"]
 if (measured, baseline) != ("0.15.2", "0.15.1") or set(ng) != {"1", "6", "12"}:
     fail("benchmark baseline/version mismatch")
-if (f"| Workload | v{baseline} | v{measured} | vs v{baseline} | Runs old/new | ngspice time and speedup |" not in bench.splitlines()
-        or f"Zams v{measured}," not in bench):
+if (f"| Workload | v{baseline} | v{measured} | vs v{baseline} | Runs old/new | ngspice time and speedup |" not in history.splitlines()
+        or f"Zams v{measured}," not in history):
     fail("benchmark labels disagree with benchmarks.json")
 
 def ratio(value, baseline, elapsed):
@@ -484,9 +670,11 @@ def ratio(value, baseline, elapsed):
 def duration(t):
     return f"{t:.3f} s" if t >= 1 else f"{t*1000:.2f} ms"
 
-def require_row(cells, section=bench, page="docs/benchmarks.md"):
+def require_row(cells, section=history, page=None):
     row = "| " + " | ".join(cells) + " |"
     if row not in section.splitlines():
+        if page is None:
+            page = history_page if section in history else "docs/benchmarks.md"
         fail(f"{page} expected {row}")
 
 def benchmark_section(page, heading):
@@ -690,12 +878,10 @@ def check_aws(aws, version, previous=None):
             or aws["reltol"] != "1e-4"):
         fail("AWS SAR ADC release, host or timing method mismatch")
     full, cap = aws["full_rc"], aws["c_only"]
-    page = "docs/benchmarks.md"
+    page = "docs/benchmarks.md" if current else history_page
     if not current:
-        archive = "034-037" if int(version.split(".")[1]) <= 37 else "038-041"
-        page = f"docs/benchmarks-{archive}.md"
         slug = f"v{version.replace('.', '')}-sky130-11-bit-sar-adc"
-        link = f'<a id="{slug}"></a>[v{version}]({Path(page).name}#{slug})'
+        link = f"[v{version}](#{slug})"
         require_row([link, str(len(full["ngspice"]["codes"])),
                      *(f"{r['wall_median_s']:.3f} s" for deck in (full, cap) for r in deck["runs"])])
     evidence = benchmark_section(page, f"## v{version} {aws['circuit']}")
@@ -886,7 +1072,7 @@ check_aws(data["aws_sar_adc"], ver, data["aws_sar_adc_v0410"])
 
 # Preserve the historical B01 and release comparison tables in the guide.
 for count, wall in ng.items():
-    if f"{count}T {wall} s" not in bench:
+    if f"{count}T {wall} s" not in history:
         fail(f"ngspice {count}T reference mismatch")
 runs = {(r["preset"], r["threads"]): r for r in b01["runs"]}
 if len(b01["runs"]) != 8 or set(runs) != {(p, n) for p in ("ax", "mx") for n in (1, 6, 12, 20)}:
@@ -930,24 +1116,24 @@ for r in adc["runs"]:
                           ratio(r["wall_speedup"], r["ngspice_s"], r["wall_s"]),
                           ratio(r["tran_speedup"], r["ngspice_s"], r["tran_s"])])
 edge = f"{adc['edge_error_ps']:.2f} ps".replace("-", "−")
-section = benchmark_section("docs/benchmarks.md", f"### v{post['version']} post-layout transients")
+section = benchmark_section(history_page, f"### v{post['version']} post-layout transients")
 if [row for row in table_rows(section) if "×" in "".join(row)] != expected_rows:
-    fail("docs/benchmarks.md post-layout rows disagree with benchmarks.json")
+    fail(f"{history_page} post-layout rows disagree with benchmarks.json")
 for value in (f"Zams v{post['version']}", post["cpu"], str(adc["code"]), edge, f"{adc['rmse_mv']} mV"):
     if value not in section:
-        fail(f"docs/benchmarks.md missing post-layout value {value}")
+        fail(f"{history_page} missing post-layout value {value}")
 
 q = data["qualification"]
 if (q["primitive"], q["design"], q["passed"], q["total"], q["skips"], q["ulp"]) != (450, 270, 720, 720, 0, 0):
     fail("qualification totals changed")
 for value in (b01["deck"], b01["cpu"], str(b01["codes"]), f"{b01['max_code_error_lsb']} LSB",
               f"{b01['within_preset_ulp']} ULP", f"v{q['version']}", f"{q['passed']}/{q['total']}"):
-    if value not in bench:
-        fail(f"docs/benchmarks.md missing benchmark value {value}")
+    if value not in history:
+        fail(f"{history_page} missing benchmark value {value}")
 if data["sealed"] != {"0.6.0": "docs/status.md", "0.5.2": "docs/subsystems.md"}:
     fail("historical report version mismatch")
 for version, path in data["sealed"].items():
-    if path not in sealed or f"v{version}" not in bench:
+    if path not in reports or f"v{version}" not in docs["docs/benchmarks.md"]:
         fail(f"unexpected sealed report {path}")
 
 # G7. Style checks apply only to the active user documentation.
@@ -955,7 +1141,7 @@ for rel in active | {notes}:
     bad = re.search(r"\b(?:compliant|EX44|Lane\s+A|D2-B5|Qiita|KT-5b)\b|\bin\s+`?v\d+\.\d+", docs[rel], re.I)
     if bad:
         fail(f"{rel}: forbidden prose {bad[0]!r}")
-print(f"check_docs v2 G1-G7 PASS (v{ver}, {len(headings)} versions, {len(docs)} documents)")
+print(f"check_docs v3 G1-G7 PASS (v{ver}, {len(headings)} versions, {len(pages)} active pages, {len(docs)} documents)")
 
 # G8. Never run a Markdown block through a shell. Extract literal input files
 # and pass the selected example arguments directly to the specified binary.
@@ -989,12 +1175,6 @@ def near(actual, target, tolerance, label):
 
 with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
     work = Path(tmp)
-    extra = ["cosim --help map", "pdk install --help", "pdk compile --help", "pdk doctor --help",
-             "pdk rc --help", "study sim --help", "study mc --help", "study pss --help",
-             "study corner --help", "study rfic --help", "dc --gm-id --help", "ac --xf --help", "ac --pz --help"]
-    expected = {"--version", "--help", *extra, *(cmd + " --help" for cmd in primary)}
-    if set(topics) != expected:
-        fail("unexpected CLI help topics")
     transcript = help_header
     for topic, saved in topics.items():
         output = run(*topic.split())
@@ -1004,23 +1184,11 @@ with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
     if transcript != help_text:
         fail("unexpected transcript framing")
 
-    summary = run("demo")
+    summary = invocation(next(shell_blocks("README.md")), "demo")
     if "divider_v = 1.00000000e0" not in summary or "rc_at_1us_v" not in summary:
         fail("unexpected demo result")
-    rc = (
-        "cat > rc.sp <<'SPICE'\n"
-        "RC low-pass filter\n"
-        "Vin in 0 PULSE(0 1 0 10n 10n 5u 10u)\n"
-        "R1 in out 1k\n"
-        "C1 out 0 1n\n"
-        ".tran 100n 5u\n"
-        ".print tran v(out)\n"
-        ".end\n"
-        "SPICE\n"
-        "zams sim --netlist rc.sp --wave-out out.zwf\n"
-        "zams wave query out.zwf --probe 'v(out)' --start 1u --end 1u\n"
-        "zams wave find out.zwf --probe 'v(out)' --cross 0.5\n"
-    )
+    near(re.search(r"rc_at_1us_v = (\S+)", summary)[1], 0.63, 0.01, "demo RC voltage")
+    rc = next(b for b in shell_blocks("docs/netlists.md") if "cat > rc.sp " in b)
     literal_files(rc)
     invocation(rc, "sim ")
     voltage = next(csv.DictReader(invocation(rc, "wave query ").splitlines()))
@@ -1183,6 +1351,6 @@ with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
         if model.is_file():
             run("pdk", "inspect", "--osdi", model)
             print("PSP103 inspection PASS")
-print(f"check_docs v2 G8 PASS ({len(topics)} help topics, RC {voltage['v(out)']} V, "
+print(f"check_docs v3 G8 PASS ({len(topics)} help topics, RC {voltage['v(out)']} V, "
       f"crossing {float(crossing['time_s'])*1e6:.6f} us, STB, RFIC, centering, check exits 0/1/3/5, maps, smoke and RAW)")
 PY

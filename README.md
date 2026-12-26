@@ -6,6 +6,16 @@
 
 **Zams** is a fast, open-source circuit simulator for analog and mixed-signal design. Run SPICE and Spectre netlists, use [built-in BSIM4](docs/pdk.md#built-in-bsim4) or open-PDK models via OSDI, and co-simulate with SystemVerilog and Veryl.
 
+## Quickstart
+
+[Install Zams](docs/cli.md#install), then run the built-in circuit. It needs no files or model downloads.
+
+```sh
+zams demo
+```
+
+Look for a 1 V divider output and about 0.63 V on the capacitor after 1 µs. Next, [simulate an RC deck and find its first crossing](docs/netlists.md#standalone-rc-example).
+
 ## Why Zams
 
 - **Built for heavy netlists.** Run post-layout circuits and designs with thousands of transistors on multiple cores.
@@ -17,7 +27,7 @@
 
 Zams v0.42.0 is pre-1.0. CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
-The [v0.42.0 release notes](.github/release-notes/v0.42.0.md) cover 99 hardening and speedup lanes, including modal AC and Twiss noise, AMG DC and compiled OSDI scatter. [AC design sensitivity](docs/design-sensitivity.md) accepts `--source`, and `sim` accepts ngspice `.control` thread hints. Co-simulation separates startup from simulation deadlines and supports Celox 0.19.0.
+See the [release notes](.github/release-notes/v0.42.0.md) for solver changes, [AC design sensitivity](docs/sensitivity.md#design-sensitivities) and co-simulation updates. The [changelog](CHANGELOG.md) covers earlier releases.
 
 ## Benchmarks
 
@@ -32,18 +42,38 @@ The [v0.42.0 release notes](.github/release-notes/v0.42.0.md) cover 99 hardening
 
 Both presets match 5/5 ngspice ADC codes on each extraction. Full-RC maximum edge error is 6.52 ps with `ax` and 247.72 ps with `mx`. See the [three-run medians, cached baselines and waveform errors](docs/benchmarks.md#v0420-sky130-11-bit-sar-adc).
 
-<a id="install"></a>
+## Guides
 
-## Get Started
+- [CLI](docs/cli.md) — Install Zams, run a deck, check results and query waveforms.
+- [Netlists](docs/netlists.md) — Write SPICE or Spectre, measure signals, extract RC and restart a transient.
+- [Analyses](docs/analyses.md) — Choose DC, AC, RF or yield analyses, characterize cells and measure eyes.
+- [Sensitivity](docs/sensitivity.md) — Differentiate shared parameters, rank wires and replay transient adjoints.
+- [Oscillators](docs/oscillators.md) — Check startup, trim frequency and measure phase noise or jitter.
+- [Power converters](docs/pmic.md) — Measure switching stability, loop gain and PMIC limits.
+- [EM and IR drop](docs/emir.md) — Check wire current, supply drop and self-heating.
+- [Timing paths](docs/sta-paths.md) — Verify frozen OpenSTA paths and write SDF.
+- [Reliability](docs/reliability.md) — Estimate rare failures, check assertions and model aging.
+- [Models and PDKs](docs/pdk.md) — Use built-in BSIM4, export passive RC or stage and qualify a kit.
+- [Co-simulation](docs/cosim.md) — Connect HDL, map pins, choose a runner and restore a run.
+- [Co-simulation checks](docs/cosim-checks.md) — Set timing limits, observe RTL, inspect supply rails and sample AC or loop gain.
+- [Integrations](docs/integrations.md) — Use Xschem, CACE, GTKWave or Surfer.
 
-Follow the [installation guide](docs/cli.md#install) and run `zams --version`. Expect `zams 0.42.0`. To have an agent run your circuit, paste the following request.
+## Reference
 
-> Read https://raw.githubusercontent.com/ds54e/zams/v0.42.0/llms.txt and its CLI guide, then install Zams and run it on my circuit.
+- [CLI and data contract](docs/contract.md) — Look up exit codes, JSON versions, waveforms and the runner protocol.
+- [Schemas](docs/schemas.md) — Build study plans, grade corners and interpret JSON reports.
+- [Limits](docs/limits.md) — Diagnose errors and check model, solver or platform restrictions.
 
-<a id="cli-reference"></a>
+## Project & Evidence
 
-## Documentation
+- [Benchmarks](docs/benchmarks.md) — Cite current measurements, methodology and sealed reports.
+- [Benchmark history](docs/benchmarks-history.md) — Compare earlier SAR ADC runs, profiles and waveform errors.
+- [Verification](docs/verification.md) — Compare solver traces and verify Linux releases and OSDI archives.
+- [Roadmap](docs/roadmap.md) — Review planned work and promotion criteria.
 
-[CLI](docs/cli.md) · [Netlists](docs/netlists.md) · [Analyses](docs/analyses.md) · [Open PDKs](docs/pdk.md) · [Co-simulation](docs/cosim.md) · [Integrations](docs/integrations.md) · [Limits](docs/limits.md) · [Contract](docs/contract-v1.md) · [Schemas](docs/schemas.md) · [Roadmap](docs/roadmap.md) · [Changelog](CHANGELOG.md)
+## Working with Zams
+
+For an agent, start with [llms.txt](llms.txt) or its [release copy](https://raw.githubusercontent.com/ds54e/zams/v0.42.0/llms.txt).
+See [Contributing](CONTRIBUTING.md) to report a problem or run the checks.
 
 Licensed under [Apache-2.0](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
