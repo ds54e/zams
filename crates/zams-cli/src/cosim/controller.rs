@@ -4,8 +4,8 @@
 //! override the grouping in wire order. Logic consumes mapped bits low
 //! first, so three consecutive 64, 64 and 1 bit entries can bind data.
 use super::{
-    io::{Binding, RunnerV4},
-    Flags, Mode, PreparedSv, Result, Scratch, Session,
+    io::{Binding, RunnerV4, PROTOCOL_V4},
+    pipe, Flags, Mode, PreparedSv, Result, Scratch, Session,
 };
 use crate::{
     digital::{self, PeerOutput, Reply},
@@ -22,6 +22,8 @@ use std::{
     rc::Rc,
 };
 use zams_vams::VerylProject;
+
+const LEGACY: &str = "ZAMS_COSIM_RUNNER_V3";
 
 pub(super) struct Controller {
     pub(super) backend: String,
@@ -75,7 +77,9 @@ pub(super) fn validate_frame(frame: &str, width: usize, split: bool, adc: bool) 
             validate_vector(remaining.pop().unwrap_or_default(), 1)?;
         }
         for field in remaining {
-            super::rnm::hex64(field)?;
+            if !f64::from_bits(super::rnm::hex64(field)?).is_finite() {
+                return Err("nonfinite controller drive word".into());
+            }
         }
     }
     Ok(())
@@ -311,11 +315,10 @@ impl Controller {
             }
         }
         let mut command = Command::new(&self.program);
-        let output = command
+        command
             .args(["--emit-ports", "--top", &self.top])
-            .args(&self.source_args)
-            .output()
-            .map_err(|e| digital::start_error(&self.program, e))?;
+            .args(&self.source_args);
+        let output = pipe::capture(&mut command, crate::source_text::MAX_DATA_BYTES)?;
         if !output.status.success() {
             let diagnostic = String::from_utf8_lossy(&output.stderr);
             if diagnostic.contains("is a process, which Simulator does not run") {
@@ -324,7 +327,7 @@ impl Controller {
             return Err(format!("controller interface: {diagnostic}").into());
         }
         let declaration = String::from_utf8(output.stdout)?;
-        if declaration.contains("// ZAMS_COSIM_RUNNER_V3") {
+        if declaration.contains(&format!("// {LEGACY}")) {
             return Err(digital::upgrade(&self.program.display().to_string()));
         }
         if declaration
@@ -346,7 +349,19 @@ impl Controller {
         if self.check_processes {
             self.interface()?;
         }
-        digital::runner_probe(&self.program)?;
+        let out = pipe::capture(Command::new(&self.program).arg("--protocol"), 256)?;
+        if out.stdout.starts_with(LEGACY.as_bytes()) {
+            return Err(digital::upgrade(&self.program.display().to_string()));
+        }
+        if !out.status.success() || out.stdout != format!("{PROTOCOL_V4}\n").as_bytes() {
+            return Err(format!(
+                "runner protocol mismatch: {} --protocol expected {PROTOCOL_V4}, got {:?} ({})",
+                self.program.display(),
+                String::from_utf8_lossy(&out.stdout),
+                out.status
+            )
+            .into());
+        }
         self.prepare_v4(session)
     }
 }
@@ -370,10 +385,11 @@ impl digital::HostProtocol for RunnerV4 {
     // before returning the next public grant. Only Sense/Drive cross the pipe.
     fn exchange(
         &self,
-        mut input: std::io::BufReader<ChildStdout>,
-        mut output: ChildStdin,
+        input: std::io::BufReader<ChildStdout>,
+        output: ChildStdin,
         handle: &mut digital::Dispatch<'_>,
     ) -> Result<()> {
+        let (mut input, mut output) = pipe::connect(input, output)?;
         // Peek without consuming. Only EOF after the final Drive is normal.
         fn expect(input: &mut impl BufRead, phase: &'static str) -> Result<()> {
             if input.fill_buf()?.is_empty() {
@@ -388,6 +404,7 @@ impl digital::HostProtocol for RunnerV4 {
         }
         self.negotiate(&mut input, &mut output)
             .map_err(crate::outcome::input)?;
+        input.get_mut().arm("V4 Resolve");
         let resolved = self.resolve(&mut input).map_err(crate::outcome::input)?;
         let capture = Capture::default();
         let mut reply: Reply = Some(Box::new(capture.clone()));
@@ -410,7 +427,9 @@ impl digital::HostProtocol for RunnerV4 {
         let mut tick = 0;
         loop {
             let senses = dispatch(&format!("ZAMS_COSIM {tick}\n"))?;
-            self.sense(&mut output, tick, &senses)?;
+            self.sense(&mut output, tick, &senses)
+                .map_err(|e| format!("V4 Sense at tick {tick}: {e}"))?;
+            input.get_mut().arm("V4 Drive");
             expect(&mut input, "Drive")?;
             let frame = self.drive_frame(&mut input, tick, &resolved)?;
             let grant = dispatch(&frame)?;
@@ -427,6 +446,7 @@ impl digital::HostProtocol for RunnerV4 {
             tick = next;
         }
         drop(output);
+        input.get_mut().arm("EOF after final Drive");
         if !input.fill_buf()?.is_empty() {
             return Err("unexpected V4 runner output after final Drive".into());
         }

@@ -66,8 +66,9 @@ struct Simulator(Child);
 
 impl Drop for Simulator {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            crate::cosim::pipe::stop(&mut self.0);
+        }
     }
 }
 
@@ -131,27 +132,28 @@ fn mute_stdout(command: &mut Command) -> io::Result<()> {
     Ok(())
 }
 
-struct Writer(File);
+struct Writer(File, Option<Instant>);
 
 impl Write for Writer {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let start = Instant::now();
+        let start = *self.1.get_or_insert_with(Instant::now);
         loop {
-            match self.0.write(buf) {
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => (),
-                result => return result,
-            }
             if start.elapsed() >= IDLE {
                 return Err(io::Error::new(
                     ErrorKind::TimedOut,
                     "timed out waiting for VPI progress",
                 ));
             }
+            match self.0.write(buf) {
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => (),
+                result => return result,
+            }
             super::backoff(start);
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        self.1 = None;
         self.0.flush()
     }
 }
@@ -213,6 +215,7 @@ impl Peer {
         }
         let mut child = Simulator(
             command
+                .process_group(0)
                 .spawn()
                 .map_err(|e| format!("starting VPI peer: {e}"))?,
         );
@@ -233,7 +236,7 @@ impl Peer {
         limit: usize,
         mut handle: impl FnMut(PeerOutput<'_>, &mut Reply) -> Result<()>,
     ) -> Result<()> {
-        let mut reply: Reply = Some(Box::new(Writer(self.reader.try_clone()?)));
+        let mut reply: Reply = Some(Box::new(Writer(self.reader.try_clone()?, None)));
         let reader = BufReader::new(FrameReader {
             frames,
             source: self.reader,
