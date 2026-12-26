@@ -10,7 +10,9 @@
 //! Galerkin orthogonality for J A gives transfer error Rᵀ J A R, hence
 //! 2q matched coefficients in exact arithmetic without numerical deflation.
 //! Use [`Rlc::new`], [`Rlc::reduce`] and [`SprimModel::certify`] in order.
-//! All port matrices are row-major. Frequencies are angular (rad/s).
+//! Sweeps return row-major open-circuit impedance matrices in ohms for
+//! current-injection ports. Frequencies are in rad/s for sweeps and Hz for
+//! [Touchstone export](crate::wide_touchstone::export_sprim_touchstone).
 
 use crate::linear::{all_finite, parallel, symmetric_jacobi, Matrix};
 use crate::sparse_lu::{ComplexGpLu, CscPattern, HelixLu, SparseLuBackend};
@@ -42,8 +44,8 @@ impl std::fmt::Display for SprimError {
 impl std::error::Error for SprimError {}
 
 /// Validated sparse RLC blocks in the pencil [G + sC, Eᵀ; -E, sL].
-/// E has one row per branch, indexed by node. Each dense column of Bv
-/// is one port, with one entry per node. The transfer is Bᵀ A(s)⁻¹ B.
+/// E has one row per branch, indexed by node. Each column of Bv injects
+/// a unit port current. Reading out Bvᵀv gives Z(s) = Bᵀ A(s)⁻¹ B in ohms.
 #[derive(Clone, Debug)]
 pub struct Rlc {
     g: Matrix,
@@ -454,7 +456,7 @@ impl Rlc {
         Ok(k)
     }
 
-    /// Direct complex MNA solve including DC, with one symbolic analysis.
+    /// Compute Z(jω) by direct complex MNA including DC, with one symbolic analysis.
     pub fn sweep(&self, omega: &[f64]) -> Result<Vec<Vec<Z>>> {
         finite(omega)?;
         let (mut pattern, stamps) = self.pencil(omega.iter().all(|&w| w == 0.));
@@ -497,7 +499,7 @@ impl Rlc {
                 z.im = w * s.im;
             }
             lu.factor_frequency(&a).map_err(|_| SingularFrequency(w))?;
-            let mut y = vec![Z::default(); p * p];
+            let mut impedance = vec![Z::default(); p * p];
             for (k, b) in ports.iter().enumerate() {
                 rhs.fill(Z::default());
                 for &(i, x) in b {
@@ -508,13 +510,13 @@ impl Rlc {
                     return Err(NonFinite);
                 }
                 for (i, u) in ports.iter().enumerate() {
-                    y[i * p + k] = u.iter().fold(Z::default(), |s, &(j, v)| s + rhs[j] * v);
+                    impedance[i * p + k] = u.iter().fold(Z::default(), |s, &(j, v)| s + rhs[j] * v);
                 }
             }
-            if y.iter().any(|x| !x.is_finite()) {
+            if impedance.iter().any(|x| !x.is_finite()) {
                 return Err(NonFinite);
             }
-            out.push(y);
+            out.push(impedance);
         }
         Ok(out)
     }
@@ -541,13 +543,17 @@ impl SprimModel {
         &self.reduced
     }
 
-    /// Eliminate the inductors away from DC. Near zero the 1/ω term can
+    pub fn ports(&self) -> usize {
+        self.reduced.b_v.len()
+    }
+
+    /// Compute Z(jω) in ohms. Near DC the 1/ω term can
     /// overwhelm the conductive part, so solve the coupled equations there.
     pub fn sweep(&self, omega: &[f64]) -> Result<Vec<Vec<Z>>> {
         finite(omega)?;
         let a = &self.reduced;
         let n = a.g.dim();
-        let p = a.b_v.len();
+        let p = self.ports();
         let mut rows = vec![vec![Z::default(); n + p]; n];
         let k = (0..n).map(|i| self.stiffness[i][i]).fold(0., f64::max);
         let g = (0..n).map(|i| a.g.get(i, i)).fold(0., f64::max);
@@ -597,7 +603,7 @@ impl SprimModel {
                     }
                 }
             }
-            let mut y = vec![Z::default(); p * p];
+            let mut impedance = vec![Z::default(); p * p];
             for i in (0..n).rev() {
                 let (head, tail) = rows.split_at_mut(i + 1);
                 let (u, x) = head[i].split_at_mut(n);
@@ -606,16 +612,16 @@ impl SprimModel {
                         *z -= f * v;
                     }
                 }
-                for (row, b) in y.chunks_exact_mut(p).zip(&a.b_v) {
+                for (row, b) in impedance.chunks_exact_mut(p).zip(&a.b_v) {
                     for (z, &v) in row.iter_mut().zip(x.iter()) {
                         *z += v * b[i];
                     }
                 }
             }
-            if y.iter().any(|x| !x.is_finite()) {
+            if impedance.iter().any(|x| !x.is_finite()) {
                 return Err(NonFinite);
             }
-            out.push(y);
+            out.push(impedance);
         }
         Ok(out)
     }
@@ -624,14 +630,14 @@ impl SprimModel {
     /// roundoff `eps` relative to the largest eigenvalue of G. C must be
     /// nonnegative and L positive definite (+∞ minimum for no currents).
     /// At each frequency the Hermitian margin may be negative by at most
-    /// `eps * ‖Y‖_F` and the raw transpose defect at most `eps * max(1, ‖Y‖_F)`.
-    /// Y is the reduced transfer. Relative error uses the full transfer.
+    /// `eps * ‖Z‖_F` and the raw transpose defect at most `eps * max(1, ‖Z‖_F)`.
+    /// Z is the reduced impedance. Relative error uses the full impedance.
     pub fn certify(&self, full: &Rlc, omega: &[f64], eps: f64) -> Result<SprimCertificate> {
         if omega.is_empty() || !eps.is_finite() || eps < 0. {
             return Err(InvalidOptions);
         }
         let a = &self.reduced;
-        let p = a.b_v.len();
+        let p = self.ports();
         if p != full.b_v.len() {
             return Err(Dimensions);
         }
@@ -652,26 +658,26 @@ impl SprimModel {
         if min_eig_g < -eps * max_eig_g || cert.min_eig_c < 0. || cert.min_eig_l <= 0. {
             return Err(NotPassive("projection"));
         }
-        for (y, r) in self.sweep(omega)?.into_iter().zip(full.sweep(omega)?) {
-            let (margin, _) = eigen_bounds(p, |i, j| (y[i * p + j] + y[j * p + i].conj()) * 0.5)?;
+        for (z, r) in self.sweep(omega)?.into_iter().zip(full.sweep(omega)?) {
+            let (margin, _) = eigen_bounds(p, |i, j| (z[i * p + j] + z[j * p + i].conj()) * 0.5)?;
             cert.min_passivity_margin = cert.min_passivity_margin.min(margin);
             let mut defect = 0_f64;
-            let mut y_norm = 0_f64;
+            let mut z_norm = 0_f64;
             let mut delta = 0_f64;
             let mut norm = 0_f64;
-            for (k, (&x, &target)) in y.iter().zip(&r).enumerate() {
-                defect = defect.hypot((x - y[k % p * p + k / p]).abs());
-                y_norm = y_norm.hypot(x.abs());
+            for (k, (&x, &target)) in z.iter().zip(&r).enumerate() {
+                defect = defect.hypot((x - z[k % p * p + k / p]).abs());
+                z_norm = z_norm.hypot(x.abs());
                 delta = delta.hypot((x - target).abs());
                 norm = norm.hypot(target.abs());
             }
-            if !y_norm.is_finite() || !norm.is_finite() || !defect.is_finite() {
+            if !z_norm.is_finite() || !norm.is_finite() || !defect.is_finite() {
                 return Err(Numerical);
             }
-            if margin < -eps * y_norm {
+            if margin < -eps * z_norm {
                 return Err(NotPassive("port transfer"));
             }
-            if defect > eps * y_norm.max(1.) || (delta != 0. && !(delta / norm).is_finite()) {
+            if defect > eps * z_norm.max(1.) || (delta != 0. && !(delta / norm).is_finite()) {
                 return Err(Numerical);
             }
             cert.max_reciprocity_defect = cert.max_reciprocity_defect.max(defect);
@@ -686,6 +692,9 @@ impl SprimModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wide_touchstone::*;
+    use crate::{linear::Backend, Circuit, CircuitBuilder, GROUND};
+    use std::{f64::consts::TAU, fmt::Write};
 
     fn diagonal(values: &[f64]) -> Matrix {
         let mut a = Matrix::new(values.len());
@@ -693,6 +702,211 @@ mod tests {
             a.add(i, i, x);
         }
         a
+    }
+
+    // Ten coupled sections with unit current injections at the near ends
+    // and unequal resistive loads at the far ends.
+    fn coupled_bus(ports: usize) -> Result<Rlc> {
+        let m = 10 * ports;
+        let n = m + ports;
+        let mut g = Matrix::new(n);
+        let mut c = diagonal(&vec![7e-15; n]);
+        let mut l = diagonal(&vec![18e-12; m]);
+        let mut e = Matrix::new(m);
+        let mut b = vec![vec![0.; n]; ports];
+        for (i, port) in b.iter_mut().enumerate() {
+            port[i] = 1.;
+            g.add(m + i, m + i, 1. / (38. + 2. * i as f64));
+        }
+        for i in 0..m {
+            e.add(i, i, 1.);
+            e.add(i, i + ports, -1.);
+            if i % ports != 0 {
+                for (u, v) in [(i, i - 1), (i - 1, i)] {
+                    l.add(u, v, 3e-12);
+                    c.add(u, v, -1e-15);
+                }
+            }
+        }
+        Rlc::new(g, c, l, e, b)
+    }
+
+    #[test]
+    fn export_matches_touchstone_2_z_and_s_ri() -> Result<()> {
+        let hz = [0., 2.5e6, 3.125e9, 20e9];
+        for n in [1, 2, 4] {
+            let model = coupled_bus(n)?.reduce(&[(0., 3)], 1e-11, 1)?;
+            let direct = export_sprim_touchstone(&model, &hz, 37.25).unwrap();
+            let sweep = model.sweep(&hz.map(|f| f * TAU))?;
+            for kind in [Parameter::Z, Parameter::S] {
+                let mut text =
+                    format!("[Version] 2.0\n# Hz {kind:?} RI R 37.25\n[Number of Ports] {n}\n");
+                if n == 2 {
+                    text.push_str("[Two-Port Data Order] 12_21\n");
+                }
+                writeln!(text, "[Number of Frequencies] {}\n[Network Data]", hz.len()).unwrap();
+                for (f, z) in hz.into_iter().zip(&sweep) {
+                    write!(text, "{f}").unwrap();
+                    for x in convert(z, Parameter::Z, kind, direct.references()).unwrap() {
+                        write!(text, " {:.17e} {:.17e}", x.re, x.im).unwrap();
+                    }
+                    text.push('\n');
+                }
+                text.push_str("[End]\n");
+                let parsed = parse_touchstone(&text, Some(n)).unwrap();
+                assert_eq!(direct, parsed);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn touchstone_coupled_buses_match_full_mna_through_20_ghz() -> Result<()> {
+        let hz: [_; 41] = std::array::from_fn(|i| i as f64 * 0.5e9);
+        let omega = hz.map(|f| TAU * f);
+        let relative = |a: &[Z], b: &[Z]| {
+            let diff = a.iter().zip(b).map(|(&x, &y)| (x - y).norm2()).sum::<f64>();
+            (diff / b.iter().map(|z| z.norm2()).sum::<f64>()).sqrt()
+        };
+        for n in [8, 16] {
+            let full = coupled_bus(n)?;
+            let model = full.reduce(&[(0., 4), (TAU * 12e9, 2)], 1e-11, 1)?;
+            assert!(model.reduced().states() < full.states());
+            let net = export_sprim_touchstone(&model, &hz, 50.).unwrap();
+            assert_eq!(net.references(), vec![50.; n]);
+            assert_eq!(net.samples().len(), hz.len());
+            for i in 0..n {
+                let load = 38. + 2. * i as f64;
+                let dc = Z::new((load - 50.) / (load + 50.), 0.);
+                assert!((net.samples()[0].s[i * n + i] - dc).abs() < 1e-11);
+            }
+            assert!(net.samples().last().unwrap().s[1].abs() > 1e-4);
+            let cert = certify_sprim_touchstone(&net, 1e-12).unwrap();
+            assert!(cert.max_sigma < 1. && cert.max_reciprocity_defect < 1e-12);
+            for (sample, z) in net.samples().iter().zip(full.sweep(&omega)?) {
+                let s = convert(&z, Parameter::Z, Parameter::S, net.references()).unwrap();
+                let back =
+                    convert(&sample.s, Parameter::S, Parameter::Z, net.references()).unwrap();
+                assert!(relative(&back, &z) < 1e-8);
+                assert!(relative(&sample.s, &s) < 1e-8);
+            }
+        }
+        Ok(())
+    }
+
+    fn repeated_ports(n: usize) -> Result<SprimModel> {
+        let g = diagonal(&[1.]);
+        let c = diagonal(&[1e-9]);
+        let rc = Rlc::new(g, c, Matrix::new(0), Matrix::new(0), vec![vec![1.]; n])?;
+        rc.reduce(&[(0., 1)], 1e-12, 1)
+    }
+
+    fn check_export<const N: usize>(
+        model: &SprimModel,
+        dut: Circuit,
+        z0: f64,
+        analytic: impl Fn(f64) -> [Z; N],
+    ) -> crate::Result<()> {
+        let hz = [1e6, 1e8, 1e9, 20e9];
+        let net = export_sprim_touchstone(model, &hz, z0)?;
+        let ac = dut.port_sweep_with_workers(&hz, 1, &Backend::Auto)?;
+        for (i, f) in hz.into_iter().enumerate() {
+            let s = &net.samples()[i].s;
+            assert_eq!(s.len(), N);
+            for (k, exact) in analytic(TAU * f).into_iter().enumerate() {
+                let rf = ac[i].s[k / net.ports()][k % net.ports()];
+                assert!((s[k] - exact).abs() < 1e-11, "{f} Hz, S[{k}] vs exact");
+                assert!((s[k] - rf).abs() < 1e-11, "{f} Hz, S[{k}] vs Circuit");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn touchstone_parallel_rc_matches_analytic_and_circuit() -> crate::Result<()> {
+        let model = repeated_ports(1).unwrap();
+        for z0 in [0.125, 1., 37.25, 1e6] {
+            let mut b = CircuitBuilder::new();
+            let p = b.node("p");
+            b.rf_port(p, GROUND, z0, 0.)?;
+            b.resistor(p, GROUND, 1.);
+            b.capacitor(p, GROUND, 1e-9);
+            check_export(&model, b.build()?, z0, |w| {
+                let x = w * 1e-9 * z0;
+                [Z::new(1. - z0, -x) / Z::new(1. + z0, x)]
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn touchstone_asymmetric_rlc_matches_analytic_and_circuit() -> crate::Result<()> {
+        let (r1, r2, l, c, z0) = (31., 83., 3.3e-9, 1.2e-12, 50.);
+        let mut dut = CircuitBuilder::new();
+        let (p, q) = (dut.node("p"), dut.node("q"));
+        dut.rf_port(p, GROUND, z0, 0.)?;
+        dut.rf_port(q, GROUND, z0, 0.)?;
+        dut.resistor(p, GROUND, r1);
+        dut.inductor(p, q, l);
+        dut.resistor(q, GROUND, r2);
+        dut.capacitor(q, GROUND, c);
+
+        let mut e = diagonal(&[1.]);
+        e.add(0, 1, -1.);
+        let ports = vec![vec![1., 0.], vec![0., 1.]];
+        let g = diagonal(&[1. / r1, 1. / r2]);
+        let full = Rlc::new(g, diagonal(&[0., c]), diagonal(&[l]), e, ports).unwrap();
+        let model = full.reduce(&[(0., 2)], 1e-12, 1).unwrap();
+        check_export(&model, dut.build()?, z0, |w| {
+            // Cascade shunt R1, series L and shunt R2 || C in normalized ABCD form.
+            let one = Z::new(1., 0.);
+            let b = Z::new(0., w * l / z0);
+            let y2 = Z::new(z0 / r2, w * c * z0);
+            let a = one + b * y2;
+            let c = a * (z0 / r1) + y2;
+            let d = one + b * (z0 / r1);
+            let sum = a + b + c + d;
+            let t = one * 2. / sum;
+            let s11 = (a + b - c - d) / sum;
+            let s22 = (d + b - c - a) / sum;
+            assert!((s11 - s22).abs() > 1e-5);
+            [s11, t, t, s22]
+        })
+    }
+
+    #[test]
+    fn touchstone_port_limits_and_common_mode_match() -> Result<()> {
+        // Z is all ones. Z₀ = n matches the uniform mode and S = Z/n - I.
+        let model = repeated_ports(256)?;
+        let net = export_sprim_touchstone(&model, &[0.], 256.).unwrap();
+        assert_eq!(net.ports(), 256);
+        for (k, &s) in net.samples()[0].s.iter().enumerate() {
+            let expected = 1. / 256. - f64::from(k / 256 == k % 256);
+            assert!((s - Z::new(expected, 0.)).abs() < 1e-12);
+        }
+        certify_sprim_touchstone(&net, 1e-12).unwrap();
+        assert!(export_sprim_touchstone(&repeated_ports(257)?, &[0.], 50.).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn touchstone_rejects_bad_grids_references_and_singular_solve() -> Result<()> {
+        let mut model = repeated_ports(1)?;
+        for grid in [&[][..], &[-0.], &[-1.], &[0., 0.], &[2., 1.]] {
+            assert!(export_sprim_touchstone(&model, grid, 50.).is_err());
+        }
+        for f in [f64::NAN, f64::INFINITY, f64::MAX] {
+            assert!(export_sprim_touchstone(&model, &[0., f], 50.).is_err());
+        }
+        for z0 in [0., -0., -1., f64::NAN, f64::INFINITY] {
+            assert!(export_sprim_touchstone(&model, &[0.], z0).is_err());
+        }
+        // A negative conductance makes Z + Z₀I singular only for Z₀ = 50 Ω.
+        model.reduced.g = diagonal(&[-0.02]);
+        assert_eq!(model.sweep(&[0.])?[0], [Z::new(-50., 0.)]);
+        assert!(export_sprim_touchstone(&model, &[0.], 50.).is_err());
+        assert!(export_sprim_touchstone(&model, &[0.], 0.02).is_ok());
+        Ok(())
     }
 
     #[test]

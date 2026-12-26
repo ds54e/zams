@@ -9,6 +9,91 @@ use std::collections::BinaryHeap;
 mod nested_dissection;
 pub use nested_dissection::{NdBlock, NdEliminationSummary};
 
+/// Opt-in ordering for a fixed matched structure.
+/// `NestedDissection` and `AutoPex` evaluate the same PEX candidate with
+/// smaller leaves and coarse graphs than [`CscPattern::nested_dissection`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OrderingPolicy {
+    #[default]
+    AmdDefault,
+    NestedDissection,
+    AutoPex,
+}
+
+impl OrderingPolicy {
+    // A matched tree or ring has at most two off-diagonal entries per vertex
+    // on average. Bypass even the private HELIX request on this path.
+    fn bypass(self, a: &CscPattern) -> bool {
+        self == Self::AmdDefault
+            || a.n == 0
+            || (self == Self::AutoPex && (a.n < 256 || a.row_idx.len() <= a.n.saturating_mul(3)))
+    }
+}
+
+/// Structural L+U slots, counting the diagonal once and including BTF couplings.
+/// Both counts are absent when no comparison was made.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OrderingSelection {
+    pub chosen: OrderingPolicy,
+    pub amd_nnz: Option<usize>,
+    pub nd_nnz: Option<usize>,
+    /// (AMD - ND) / AMD. Zero without a comparison, negative if ND lost.
+    pub fill_reduction: f64,
+}
+
+impl CscPattern {
+    pub const AMD_DEFAULT: OrderingPolicy = OrderingPolicy::AmdDefault;
+    pub const NESTED_DISSECTION: OrderingPolicy = OrderingPolicy::NestedDissection;
+    /// Try ND for one block with at least 256 pivots and more than 3n slots.
+    /// Keep AMD unless ND saves strictly more than 10% of symbolic fill.
+    pub const AUTO_PEX: OrderingPolicy = OrderingPolicy::AutoPex;
+
+    /// Use HELIX's structural matching. Invalid or singular CSC falls back to AMD.
+    pub fn select_ordering_for_pattern(&self, policy: OrderingPolicy) -> OrderingSelection {
+        select_ordering_for_pattern(self, policy)
+    }
+}
+
+pub fn select_ordering_for_pattern(a: &CscPattern, policy: OrderingPolicy) -> OrderingSelection {
+    if policy.bypass(a) || super::check_offsets(a.n, &a.col_ptr, a.row_idx.len()).is_err() {
+        return OrderingSelection::default();
+    }
+    let mut sorted = a.clone();
+    for j in 0..a.n {
+        let rows = &mut sorted.row_idx[a.column(j)];
+        rows.sort_unstable();
+        if rows.last().is_some_and(|&i| i >= a.n) || rows.windows(2).any(|p| p[0] == p[1]) {
+            return OrderingSelection::default();
+        }
+    }
+    let Ok(matched) = super::match_columns(&sorted) else {
+        return OrderingSelection::default();
+    };
+    nested_dissection::select_matched(a, &matched, policy).0
+}
+
+// Each connected reciprocal block has one elimination tree. Each earlier
+// pivot reached on the path to the root supplies one U and one L entry.
+fn symmetric_fill(a: &CscPattern, perm: &[usize], row: &[usize]) -> usize {
+    let mut parent = vec![NONE; a.n];
+    let mut seen = vec![NONE; a.n];
+    let mut count = a.n;
+    for (k, &j) in perm.iter().enumerate() {
+        for &i in &a.row_idx[a.column(j)] {
+            let mut p = row[i];
+            while p < k && seen[p] != k {
+                seen[p] = k;
+                count += 2;
+                if parent[p] == NONE {
+                    parent[p] = k;
+                }
+                p = parent[p];
+            }
+        }
+    }
+    count
+}
+
 pub(super) fn btf(a: &CscPattern, matched: &[usize]) -> Vec<Vec<usize>> {
     let mut blocks = Vec::new();
     visit_blocks(a, matched, |block| blocks.push(std::mem::take(block)));

@@ -5,7 +5,7 @@
 //! sides of a checkpoint with [`L2kSolver::on_checkpoint`].
 
 use super::{CscPattern, HelixLu, LuStats, RefactorStatus};
-use crate::linear::{all_finite, two_sum};
+use crate::linear::{all_finite, two_sum, SparseFactor};
 use crate::{error, Result};
 
 /// Identity and generation of the caller's LU epoch, plus the exact
@@ -71,7 +71,6 @@ pub struct L2kSolver<'a> {
     lu: HelixLu,
     config: L2kConfig,
     frozen: Option<L2kEpochKey>,
-    stats: L2kStats,
     scratch: Krylov,
 }
 
@@ -99,17 +98,16 @@ impl<'a> L2kSolver<'a> {
             lu,
             config,
             frozen: None,
-            stats: L2kStats::default(),
             scratch: Krylov::new(pattern.n, config.restart.min(config.max_iters)),
         })
     }
 
     pub fn stats(&self) -> L2kStats {
-        self.stats
+        self.scratch.stats
     }
 
     pub fn lu_stats(&self) -> LuStats {
-        self.lu.stats()
+        self.scratch.lu_stats(self.lu.stats())
     }
 
     pub fn frozen_key(&self) -> Option<L2kEpochKey> {
@@ -160,9 +158,10 @@ impl<'a> L2kSolver<'a> {
         let w = &mut self.scratch;
         w.iterations = 0;
         let (outcome, repivoted) = if self.frozen.is_some() {
-            if let Some(omega) = w.gmres(&self.lu, &live, self.config) {
+            let trial = w.gmres(|x, work| self.lu.solve(x, work), &live, self.config);
+            w.record(trial.is_some());
+            if let Some(omega) = trial {
                 x.copy_from_slice(&w.x);
-                self.stats.hits += 1;
                 return Ok(L2kReport {
                     outcome: L2kOutcome::CertifiedHit,
                     omega,
@@ -172,7 +171,6 @@ impl<'a> L2kSolver<'a> {
             // Retire the key before any fallible mutation. Helix needs the
             // old numeric data for its fixed-pivot refactor.
             self.frozen = None;
-            self.stats.fallbacks += 1;
             let status = self.lu.refactor(values)?;
             (
                 L2kOutcome::DirectRefactorFallback,
@@ -214,6 +212,29 @@ struct Live<'a> {
 }
 
 impl Live<'_> {
+    // A compatible RHS can conceal a lost equation or an undetermined
+    // variable. Check active entries, not just the frozen slot counts.
+    fn supported(&self, rows: &mut [f64]) -> bool {
+        rows.fill(0.);
+        for j in 0..self.pattern.n {
+            let mut active = false;
+            for s in self.pattern.column(j) {
+                let a = self.values[s];
+                if !a.is_finite() {
+                    return false;
+                }
+                if a != 0. {
+                    rows[self.pattern.row_idx[s]] = 1.;
+                    active = true;
+                }
+            }
+            if !active {
+                return false;
+            }
+        }
+        !rows.contains(&0.)
+    }
+
     fn multiply(&self, x: &[f64], out: &mut [f64]) {
         out.fill(0.);
         for (j, &v) in x.iter().enumerate() {
@@ -297,7 +318,8 @@ fn axpy(y: &mut [f64], a: f64, x: &[f64]) {
     }
 }
 
-struct Krylov {
+#[derive(Debug)]
+pub(crate) struct Krylov {
     x: Vec<f64>,
     r: Vec<f64>,
     rows: Vec<[f64; 2]>,
@@ -308,9 +330,68 @@ struct Krylov {
     rotations: Vec<(f64, f64)>,
     g: Vec<f64>,
     iterations: usize,
+    total_iterations: u64,
+    stats: L2kStats,
 }
 
 impl Krylov {
+    const NEWTON: L2kConfig = L2kConfig {
+        restart: 16,
+        max_iters: 16,
+        omega_tol: 1e-11,
+    };
+
+    pub(crate) fn for_newton(n: usize) -> Self {
+        Self::new(n, Self::NEWTON.restart)
+    }
+
+    pub(crate) fn lu_stats(&self, mut lu: LuStats) -> LuStats {
+        lu.gmres_hits = self.stats.hits;
+        lu.gmres_iters = self.total_iterations;
+        lu.gmres_fallbacks = self.stats.fallbacks;
+        lu
+    }
+
+    // The circuit owns the factor and its frozen slot map. Never publish a
+    // trial vector or apply refinement using a factor of a different stamp.
+    pub(crate) fn try_newton(
+        &mut self,
+        lu: &SparseFactor,
+        seed_k: f64,
+        pattern: &CscPattern,
+        values: &[f64],
+        b: &[f64],
+    ) -> Option<&[f64]> {
+        // A workspace can inherit scratch from a different circuit. Even the
+        // support check below indexes it by the live pattern's row numbers.
+        if self.x.len() != pattern.n {
+            *self = Self::for_newton(pattern.n);
+        }
+        let live = Live { pattern, values, b };
+        self.iterations = 0;
+        // Check the compensated b - A*x, independent of the QR estimate.
+        // A homogeneous RHS alone cannot establish rank on a changed A.
+        let hit = all_finite(b)
+            && (b.iter().any(|&v| v != 0.) || lu.matches_chord(seed_k, values))
+            && live.supported(&mut self.r)
+            && !pattern.weak_reference_warning(values, &mut self.x, &mut self.work)
+            && self
+                .gmres(|x, w| lu.solve(x, w), &live, Self::NEWTON)
+                .is_some()
+            && norm(&self.r) <= 1e-11 * norm(b);
+        self.record(hit);
+        hit.then_some(&self.x)
+    }
+
+    fn record(&mut self, hit: bool) {
+        self.total_iterations += self.iterations as u64;
+        if hit {
+            self.stats.hits += 1;
+        } else {
+            self.stats.fallbacks += 1;
+        }
+    }
+
     fn new(n: usize, restart: usize) -> Self {
         let m = restart.min(n);
         Self {
@@ -324,17 +405,28 @@ impl Krylov {
             rotations: vec![(0., 0.); m],
             g: vec![0.; m + 1],
             iterations: 0,
+            total_iterations: 0,
+            stats: L2kStats::default(),
         }
     }
 
     // One Arnoldi column of A M^-1. Store z = M^-1 v so forming the
     // correction costs no additional triangular solves.
-    fn step(&mut self, j: usize, divisor: f64, lu: &HelixLu, live: &Live<'_>) -> Option<f64> {
+    fn step(
+        &mut self,
+        j: usize,
+        divisor: f64,
+        solve: &impl Fn(&mut [f64], &mut [f64]),
+        live: &Live<'_>,
+    ) -> Option<f64> {
         for (v, &a) in self.v[j].iter_mut().zip(&self.r) {
             *v = a / divisor;
         }
         self.z[j].copy_from_slice(&self.v[j]);
-        lu.solve(&mut self.z[j], &mut self.work);
+        solve(&mut self.z[j], &mut self.work);
+        if !all_finite(&self.z[j]) {
+            return None;
+        }
         live.multiply(&self.z[j], &mut self.r);
         let h = &mut self.h[j][..=j];
         h.fill(0.);
@@ -361,7 +453,12 @@ impl Krylov {
         Some(next)
     }
 
-    fn gmres(&mut self, lu: &HelixLu, live: &Live<'_>, config: L2kConfig) -> Option<f64> {
+    fn gmres(
+        &mut self,
+        solve: impl Fn(&mut [f64], &mut [f64]),
+        live: &Live<'_>,
+        config: L2kConfig,
+    ) -> Option<f64> {
         self.x.fill(0.);
         self.r.copy_from_slice(live.b);
         let mut beta = norm(&self.r);
@@ -378,7 +475,7 @@ impl Krylov {
             let m = self.v.len().min(config.max_iters - self.iterations);
             while used < m && divisor > 0. && self.g[used].abs() > target {
                 self.iterations += 1;
-                divisor = self.step(used, divisor, lu, live)?;
+                divisor = self.step(used, divisor, &solve, live)?;
                 used += 1;
             }
             // Back substitute the rotated Hessenberg system in place.

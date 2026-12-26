@@ -7,7 +7,7 @@ use super::{
     Backend, Circuit, Core, Equation, Factorization, Instant, Matrix, Metrics, RankPolicy, Result,
     Workspace, DENSE_MAX,
 };
-use crate::sparse_lu::ldl;
+use crate::sparse_lu::{ldl, stale_lu_gmres::Krylov, LuStats, SparseLuMode};
 use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
 
@@ -23,6 +23,7 @@ pub(super) struct FactorCaches {
     pub(super) mutual_key: Option<LinearKey>,
     linear: LinearSlots,
     spd_work: Vec<f64>,
+    stale: Option<Box<StaleLu>>,
     // Promotion survives numeric cache invalidation, separately for jump
     // projection and ordinary Newton matrices.
     pub(super) dense_promoted: [bool; 2],
@@ -33,6 +34,15 @@ pub(super) struct FactorCaches {
     pub(super) full_direct_solved: bool,
     // Updates drained from every cached factor of this workspace.
     pub(super) lu_updates: LuUpdates,
+}
+
+// The only numeric LU is sparse[0]. Its committed coefficient is cleared
+// whenever the factor is invalidated, even if its symbolic plan survives.
+#[derive(Debug)]
+struct StaleLu {
+    seed_k: Option<f64>,
+    krylov: Krylov,
+    values: Vec<f64>,
 }
 
 impl FactorCaches {
@@ -52,17 +62,48 @@ impl FactorCaches {
         self.full_direct_solved = false;
     }
 
+    fn clear_stale_seed(&mut self) {
+        if let Some(stale) = &mut self.stale {
+            stale.seed_k = None;
+        }
+    }
+
+    fn invalidate_stale_lu(&mut self) {
+        if let Some(mut old) = self.sparse[0].take() {
+            old.flush_updates(&mut self.lu_updates);
+        }
+        self.clear_stale_seed();
+        self.invalidate_direct_solve();
+    }
+
+    // Both slot maps are live and immutable. A different circuit or a
+    // value-dependent dispatch can leave a different map or no sparse LU.
+    fn check_stale_pattern(&mut self, core: &Core) {
+        let Some(old) = &mut self.sparse[0] else {
+            return;
+        };
+        if !matches!(
+            (core.plans.newton_plan.get(), old.factorization.sparse_numeric()),
+            (Some(Ok(plan)), Some(lu)) if std::ptr::eq(&**lu.csr_to_csc(), plan.slots().1)
+        ) {
+            self.invalidate_stale_lu();
+        }
+    }
+
     // Replay preserves both promotion flags but discards the jump pattern.
     pub(super) fn reset_replay_caches(&mut self) {
         self.flush_lu_updates();
-        if let Some(cached) = &mut self.sparse[0] {
-            let factor = cached.factorization.sparse_numeric().unwrap();
-            if cached.frozen_pattern && factor.is_compact() {
-                factor.invalidate_numeric();
-            } else {
-                self.sparse[0] = None;
-            }
+        let compact = self.sparse[0]
+            .as_mut()
+            .filter(|cached| cached.frozen_pattern)
+            .and_then(|cached| cached.factorization.sparse_numeric())
+            .filter(|factor| factor.is_compact());
+        if let Some(factor) = compact {
+            factor.invalidate_numeric();
+        } else {
+            self.sparse[0] = None;
         }
+        self.clear_stale_seed();
         self.partition_lu = None;
         self.sparse[1] = None;
     }
@@ -86,6 +127,7 @@ impl FactorCaches {
     }
 
     pub(super) fn reject_linear_stage(&mut self) {
+        self.clear_stale_seed();
         for slot in self.linear.slots_mut() {
             if std::mem::take(&mut slot.touched) {
                 // Keep the symbolic schedule, but never certify a rejected RHS.
@@ -557,6 +599,22 @@ impl LinearSlots {
 }
 
 impl Circuit {
+    /// Workspace totals for sparse calls and GMRES trials. The other fields
+    /// describe the currently cached normal Newton factor, if present.
+    pub fn sparse_lu_stats(&self) -> LuStats {
+        let mut w = self.workspace.lock().unwrap();
+        let mut stats = w.sparse.sparse[0]
+            .as_mut()
+            .and_then(|lu| lu.factorization.sparse_numeric())
+            .map(|lu| lu.stats())
+            .unwrap_or_default();
+        (stats.factor_calls, stats.refactor_calls) = w.lu_calls;
+        if let Some(stale) = &w.sparse.stale {
+            stats = stale.krylov.lu_stats(stats);
+        }
+        stats
+    }
+
     pub(crate) fn begin_linear_trial(&mut self, landing: bool) {
         self.linear_landing = landing;
         if self.is_purely_linear_for_lu_reuse() {
@@ -568,12 +626,26 @@ impl Circuit {
 }
 
 impl Workspace {
+    // Both optional solvers dispatch here after assembly and before
+    // solve_iteration would overwrite the cached numeric LU.
     pub(super) fn try_spd(
         &mut self,
         circuit: &Circuit,
         eq: Equation,
         backend: &Backend,
     ) -> Option<Result<(Vec<f64>, Metrics)>> {
+        if let (SparseLuMode::StaleLuGmres, Equation::Transient(k, _)) =
+            (circuit.sparse_lu_mode, eq)
+        {
+            if self.sparse.dense_promoted[0] {
+                self.sparse.invalidate_stale_lu();
+                return None;
+            }
+            let a = eq.matrix(&self.matrix, &self.projection, self.floating.as_ref());
+            if k > 0. && k.is_finite() && (self.direct_csc || sparse_plan(backend, a)) {
+                return self.solve_stale_lu(circuit, eq, backend, k).transpose();
+            }
+        }
         if self.sparse.has_linear_stamp() {
             return None;
         }
@@ -630,6 +702,92 @@ impl Workspace {
         }
     }
 
+    fn solve_stale_lu(
+        &mut self,
+        circuit: &Circuit,
+        eq: Equation,
+        backend: &Backend,
+        k: f64,
+    ) -> Result<Option<(Vec<f64>, Metrics)>> {
+        self.sparse.check_stale_pattern(&circuit.core);
+        let a = eq.matrix(&self.matrix, &self.projection, self.floating.as_ref());
+        let shared = &circuit.core.plans.newton_plan;
+        let (pattern, slots) = shared
+            .get_or_init(|| crate::linear::NewtonPlan::analyze(a))
+            .as_ref()
+            .map_err(Clone::clone)?
+            .slots();
+        let cache = &mut self.sparse.sparse[0];
+        CachedNewtonLu::prepare(cache, a, backend, self.workers, shared)?;
+        let cached = cache.as_mut().unwrap();
+        let lu = cached.factorization.sparse_numeric().unwrap();
+        lu.set_workers(self.workers);
+        let stale = self.sparse.stale.get_or_insert_with(|| {
+            Box::new(StaleLu {
+                seed_k: None,
+                krylov: Krylov::for_newton(pattern.n),
+                values: Vec::new(),
+            })
+        });
+        let values = if self.direct_csc {
+            Self::direct_csc_values(self.native.as_ref(), self.fused.as_ref())
+        } else {
+            stale.values.resize(slots.len(), 0.);
+            for (s, &(_, v)) in (0..a.dim()).flat_map(|i| a.row(i)).enumerate() {
+                stale.values[slots[s]] = v;
+            }
+            &stale.values
+        };
+        let mut y = self.newton_scratch.take_iterate();
+        self.sparse.full_direct_solved = false;
+        if let Some(seed) = stale.seed_k.filter(|&seed| lu.same_coefficient(seed)) {
+            let start = Instant::now();
+            let _solve = crate::profiling::Stage::Solve.enter();
+            let trial = stale
+                .krylov
+                .try_newton(lu, seed, pattern, values, &self.rhs);
+            let elapsed = start.elapsed();
+            self.timing.lu_solve_time += elapsed;
+            if let Some(x) = trial {
+                lu.discard_pending();
+                y.clear();
+                y.extend_from_slice(x);
+                return Ok(Some((
+                    y,
+                    Metrics {
+                        reused_factor: true,
+                        rail_solve: elapsed,
+                        ..cached.factorization.metrics
+                    },
+                )));
+            }
+        }
+        stale.seed_k = None;
+        let before = lu.stats();
+        let start = Instant::now();
+        let result = lu.factor_csc(values);
+        self.timing.lu_factor_time += start.elapsed();
+        if result.is_err() {
+            // Let solve_iteration retry the original stamp with normal dispatch.
+            self.newton_scratch.recycle(y);
+            self.sparse.invalidate_stale_lu();
+            return Ok(None);
+        }
+        cached.record_update(before, &mut self.lu_calls, a.dim());
+        let _solve = crate::profiling::Stage::Solve.enter();
+        let policy = eq.rank_policy(circuit.traits().nonlinear(), false, None);
+        let metrics = cached.solve_csc(a, values, &self.rhs, self.workers, &mut y, policy)?;
+        self.timing.lu_solve_time += metrics.rail_solve;
+        cached
+            .factorization
+            .sparse_numeric()
+            .unwrap()
+            .record_stage(k, values);
+        stale.seed_k = Some(k);
+        self.sparse.full_direct_solved = self.direct_csc;
+        Ok(Some((y, metrics)))
+    }
+
     pub(super) fn prepare_linear_stage(
         &mut self,
         circuit: &Circuit,
@@ -637,6 +795,16 @@ impl Workspace {
         plan: &Backend,
     ) -> Option<LinearKey> {
         let cache = &mut self.sparse;
+        if circuit.sparse_lu_mode == SparseLuMode::StaleLuGmres
+            && matches!(eq, Equation::Transient(..))
+        {
+            // Direct CSC assembly binds the slot map before try_spd runs.
+            if circuit.traits().nonlinear() {
+                cache.check_stale_pattern(&circuit.core);
+            }
+        } else {
+            cache.clear_stale_seed();
+        }
         let key = match eq {
             Equation::Transient(k, _) => LinearKey::new(circuit, k, self.workers, plan),
             _ => None,
@@ -828,6 +996,261 @@ fn sparse_plan(plan: &Backend, a: &Matrix) -> bool {
 mod tests {
     use super::*;
     use crate::{CircuitBuilder, GROUND};
+
+    #[test]
+    fn stale_lu_mos_pex_transient() -> Result<()> {
+        use crate::{Config, Method, Mos1, MosType, Simulator, Source};
+        const W: usize = 48;
+        const H: f64 = 1. / (1_u64 << 33) as f64;
+        let mut b = CircuitBuilder::new();
+        let mesh: Vec<_> = (0..W * W).map(|i| b.node(&format!("bus:{i}"))).collect();
+        let vdd = b.node("vdd");
+        let gate = b.node("gate");
+        b.voltage(vdd, GROUND, Source::Dc(0.9));
+        b.voltage(
+            gate,
+            GROUND,
+            Source::Pwl(vec![(0., 0.6), (12. * H, 1.15), (24. * H, 0.5)]),
+        );
+        for (i, &p) in mesh.iter().enumerate() {
+            b.capacitor(p, GROUND, (1 + i % 4) as f64 * 1e-15);
+            if i % W != 0 {
+                b.resistor(p, mesh[i - 1], 23.);
+            }
+            if i >= W {
+                b.resistor(p, mesh[i - W], 37.);
+                b.capacitor(p, mesh[i - W], 0.8e-15);
+            }
+            if i % (2 * W) == 0 {
+                b.resistor(vdd, p, 4000.);
+                b.mos1(Mos1::new(MosType::Nmos, p, gate, GROUND, GROUND));
+            }
+        }
+        let circuit = b.build()?;
+        let run = |sparse_lu_mode, osdi_workers| -> Result<_> {
+            let config = Config {
+                backend: Backend::Sparse,
+                method: Method::BackwardEuler,
+                sparse_lu_mode,
+                osdi_workers,
+                adaptive: false,
+                initial_step: H,
+                max_step: H,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(circuit.worker_clone()?, config, vec![], true)?;
+            assert_eq!(sim.circuit.workspace.lock().unwrap().workers, osdi_workers);
+            let dc = sim.circuit.sparse_calls();
+            let far = mesh.len() - 1;
+            let initial = sim.x[far];
+            let mut trace = Vec::new();
+            for step in 1..=24 {
+                sim.advance(step as f64 * H)?;
+                assert_eq!(sim.stats.accepted, step);
+                if step == 12 {
+                    assert!(initial - sim.x[far] > 0.1);
+                }
+                assert!(sim.x.iter().all(|v| v.is_finite()));
+                trace.extend(sim.x.iter().map(|v| v.to_bits()));
+            }
+            let mut stats = sim.circuit.sparse_lu_stats();
+            stats.factor_calls -= dc.0;
+            stats.refactor_calls -= dc.1;
+            Ok((trace, stats, sim.trajectory_hash))
+        };
+        let (reference, full, _) = run(SparseLuMode::FullFactorPerStage, 1)?;
+        let serial = run(SparseLuMode::StaleLuGmres, 1)?;
+        let (trace, stats, _) = &serial;
+        let error = reference
+            .iter()
+            .zip(trace)
+            .map(|(&a, &b)| (f64::from_bits(a) - f64::from_bits(b)).abs())
+            .fold(0., f64::max);
+        eprintln!("full LU calls={}, L2-K calls={}, hits={}, iterations={}, fallbacks={}, max error={error:e}",
+            full.factor_calls, stats.factor_calls, stats.gmres_hits, stats.gmres_iters, stats.gmres_fallbacks);
+        assert!(error < 1e-9);
+        assert!(stats.factor_calls * 5 <= full.factor_calls * 3);
+        assert!(stats.gmres_hits > 0 && stats.gmres_iters >= stats.gmres_hits);
+        assert_eq!(stats.refactor_calls, 0);
+        assert_eq!(stats.factor_calls, 1 + stats.gmres_fallbacks);
+        for workers in [4, 8] {
+            assert_eq!(serial, run(SparseLuMode::StaleLuGmres, workers)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_lu_budget_refresh_and_failed_seed() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        for i in 0..32 {
+            let p = b.node(&format!("p{i}"));
+            b.resistor(p, GROUND, 1.);
+            b.capacitor(p, GROUND, (1_u64 << i) as f64);
+        }
+        let mut c = b.build()?;
+        c.sparse_lu_mode = SparseLuMode::StaleLuGmres;
+        let solve = |k| c.stage(1., &[0.; 32], k, &[1.; 32], &Backend::Sparse);
+        solve(1e-14)?;
+        assert_eq!(c.sparse_calls(), (1, 0));
+        // The shifted diagonal has 32 distinct scales. The seed can no
+        // longer resolve every component in the 16-direction budget.
+        let (x, _) = solve(1.)?;
+        for (i, v) in x.iter().enumerate() {
+            assert!((v * (1. + (1_u64 << i) as f64) - 1.).abs() < 1e-14);
+        }
+        let stats = c.sparse_lu_stats();
+        assert_eq!((stats.gmres_fallbacks, stats.gmres_iters), (1, 16));
+        assert_eq!(c.sparse_calls(), (2, 0));
+        solve(1.)?;
+        assert_eq!(c.sparse_calls(), (2, 0));
+        assert_eq!(c.sparse_lu_stats().gmres_hits, 1);
+        // Keep the pattern but remove a pivot. Neither a rejected trial
+        // nor a failed direct factor may become the next preconditioner.
+        {
+            let mut w = c.workspace.lock().unwrap();
+            let pivot = std::mem::replace(&mut w.matrix.entries_mut()[0].1, 0.);
+            w.rhs.fill(1.);
+            let eq = Equation::Transient(1., &[1.; 32]);
+            assert!(w.try_spd(&c, eq, &Backend::Sparse).is_none());
+            assert!(w.sparse.sparse[0].is_none());
+            assert!(w.sparse.stale.as_ref().unwrap().seed_k.is_none());
+            // Ordinary dispatch owns the singularity diagnostic.
+            let mut failure = |mode| {
+                w.solve_iteration(eq, &Backend::Sparse, 0, false, mode, &mut None)
+                    .unwrap_err()
+                    .to_string()
+            };
+            assert_eq!(
+                failure(c.sparse_lu_mode),
+                failure(SparseLuMode::FullFactorPerStage)
+            );
+            w.matrix.entries_mut()[0].1 = pivot;
+        }
+        assert_eq!(c.sparse_lu_stats().gmres_fallbacks, 2);
+        solve(1.)?;
+        assert_eq!(c.sparse_calls(), (3, 0));
+        c.reset_replay_caches();
+        solve(1.)?;
+        assert_eq!(c.sparse_calls(), (4, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn stale_lu_replaces_non_sparse_factor() -> Result<()> {
+        for replay in [false, true] {
+            let mut c = crate::parse_netlist("R1 a 0 1\nC1 a 0 1")?;
+            c.sparse_lu_mode = SparseLuMode::StaleLuGmres;
+            let solve = |rhs| c.stage(1., &[0.], 1., &[rhs], &Backend::Sparse);
+            solve(2.)?;
+            {
+                let mut w = c.workspace.lock().unwrap();
+                // Keep the backend tag and seed from the previous sparse solve.
+                let dense = Factorization::new(&w.matrix, &Backend::Auto)?;
+                assert!(dense.is_dense());
+                w.sparse.sparse[0].as_mut().unwrap().factorization = dense;
+            }
+            if replay {
+                c.reset_replay_caches();
+            }
+            assert_eq!(solve(4.)?.0, [2.]);
+            assert_eq!(c.sparse_calls(), (2, 0));
+            assert_eq!(solve(6.)?.0, [3.]);
+            assert_eq!(c.sparse_lu_stats().gmres_hits, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_lu_resizes_across_circuits() -> Result<()> {
+        let mut small = crate::parse_netlist("R1 a 0 1")?;
+        small.sparse_lu_mode = SparseLuMode::StaleLuGmres;
+        // The diode enables direct CSC assembly. Keep it at zero bias so
+        // both systems have the same exact response at b.
+        for diode in ["", "\nD1 a 0 1p 25m"] {
+            let mut large = crate::parse_netlist(&format!("R1 a 0 1\nR2 b 0 2{diode}"))?;
+            large.sparse_lu_mode = SparseLuMode::StaleLuGmres;
+            small.stage(1., &[0.], 1., &[1.], &Backend::Sparse)?;
+            large.workspace.lock().unwrap().sparse =
+                std::mem::take(&mut small.workspace.lock().unwrap().sparse);
+            let solve = |rhs| large.stage(1., &[0.; 2], 1., &[0., rhs], &Backend::Sparse);
+            assert_eq!(solve(1.)?.0, [0., 2.]);
+            assert_eq!(solve(2.)?.0, [0., 4.]);
+            assert_eq!(large.sparse_calls(), (1, 0));
+            assert!(large.sparse_lu_stats().gmres_hits > 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_lu_failed_factor_recovers_with_numeric_scaling() -> Result<()> {
+        let mut c = crate::parse_netlist("R1 a 0 1\nR2 b 0 1")?;
+        c.sparse_lu_mode = SparseLuMode::StaleLuGmres;
+        let mut w = c.workspace.lock().unwrap();
+        // The second pivot has magnitude 2*m in either row order. The
+        // unscaled Newton factor overflows, but numeric matching scales it.
+        let m = 2_f64.powi(1023);
+        w.matrix = Matrix::new(2);
+        w.matrix.add(0, 0, m);
+        w.matrix.add(0, 1, m);
+        w.matrix.add(1, 0, m);
+        w.matrix.add(1, 1, -m);
+        w.rhs.fill(m / 4.);
+        let eq = Equation::Transient(1., &[m / 4.; 2]);
+        assert!(w.try_spd(&c, eq, &Backend::Sparse).is_none());
+        assert!(w.sparse.sparse[0].is_none());
+        let (x, _) =
+            w.solve_iteration(eq, &Backend::Sparse, 0, false, c.sparse_lu_mode, &mut None)?;
+        assert_eq!(x, [0.25, 0.]);
+        assert_eq!(w.lu_calls, (1, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn stale_lu_defers_promoted_pattern_to_newton() -> Result<()> {
+        let mut c = crate::parse_netlist("R1 a 0 1\nR2 b 0 2\nD1 a 0 1p 25m")?;
+        c.sparse_lu_mode = SparseLuMode::StaleLuGmres;
+        c.stage(1., &[0.; 2], 1., &[0., 1.], &Backend::Sparse)?;
+        let before = c.sparse_lu_stats();
+        {
+            let mut w = c.workspace.lock().unwrap();
+            w.sparse.set_dense_promoted([true, false]);
+            let eq = Equation::Transient(1., &[0., 2.]);
+            assert!(w.try_spd(&c, eq, &Backend::Sparse).is_none());
+            assert!(w.sparse.sparse[0].is_none());
+            assert!(w.sparse.stale.as_ref().unwrap().seed_k.is_none());
+            assert!(!w.sparse.full_direct_solved);
+        }
+        let (x, _) = c.stage(1., &[0.; 2], 1., &[0., 2.], &Backend::Auto)?;
+        assert_eq!(x, [0., 4.]);
+        assert_eq!(c.dense_promoted(), [true, false]);
+        let after = c.sparse_lu_stats();
+        assert_eq!(after.gmres_hits, before.gmres_hits);
+        assert!(after.factor_calls > before.factor_calls);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_lu_changed_pattern_reseeds() -> Result<()> {
+        let network = |link: &str| -> Result<_> {
+            let mut c =
+                crate::parse_netlist(&format!("R1 a 0 1\nR2 b 0 1\nR3 c 0 1\nR4 {link} 1"))?;
+            c.sparse_lu_mode = SparseLuMode::StaleLuGmres;
+            Ok(c)
+        };
+        let old = network("a b")?;
+        let new = network("b c")?;
+        let solve = |c: &Circuit| c.stage(1., &[0.; 3], 1., &[1., 0., 0.], &Backend::Sparse);
+        solve(&old)?;
+        // Same dimension and nnz. Only the CSC coordinates changed.
+        new.workspace.lock().unwrap().sparse =
+            std::mem::take(&mut old.workspace.lock().unwrap().sparse);
+        assert_eq!(solve(&new)?.0, [1., 0., 0.]);
+        assert_eq!(new.sparse_calls(), (1, 0));
+        assert_eq!(new.sparse_lu_stats().gmres_hits, 0);
+        solve(&new)?;
+        assert_eq!(new.sparse_lu_stats().gmres_hits, 1);
+        Ok(())
+    }
 
     #[test]
     fn full_and_half_steps_survive_alternating_rhs() -> Result<()> {

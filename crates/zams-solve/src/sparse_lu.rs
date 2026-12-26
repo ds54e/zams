@@ -175,6 +175,9 @@ pub enum SparseLuMode {
     /// Linear stages can also reuse the entire factor for an identical stamp.
     #[default]
     CrossStageRefactor,
+    /// Use a frozen sparse LU as a right preconditioner for transient Newton.
+    /// Rebuild it on a pattern change or an uncertified live-matrix solve.
+    StaleLuGmres,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,6 +207,12 @@ pub struct LuStats {
     pub refactor_repivot: u64,
     /// Columns numerically updated by successful partial refactors.
     pub updated_columns: u64,
+    /// Certified live solves that skipped numeric LU.
+    pub gmres_hits: u64,
+    /// Arnoldi steps, including those discarded on fallback.
+    pub gmres_iters: u64,
+    /// Failed trials, including those whose fresh factorization failed.
+    pub gmres_fallbacks: u64,
 }
 
 impl LuStats {
@@ -2432,6 +2441,54 @@ fn small_btf_sweeps_match_general_dfs_after_pivoting() -> Result<()> {
     let mut expected = rhs;
     lu.solve(&mut expected, &mut [0.; 10]);
     assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn stale_lu_newton_resizes_krylov_in_both_directions() -> Result<()> {
+    let mut scratch = stale_lu_gmres::Krylov::for_newton(1);
+    for n in [32, 2] {
+        let mut a = Matrix::new(n);
+        for i in 0..n {
+            a.add(i, i, 1.);
+        }
+        let pattern = CscPattern::from_matrix(&a)?.pattern;
+        let mut lu = crate::linear::SparseFactor::analyze(&a)?;
+        lu.factor(&a)?;
+        let mut b = vec![0.; n];
+        b[n - 1] = 1.;
+        assert_eq!(
+            scratch.try_newton(&lu, 1., &pattern, &vec![1.; n], &b),
+            Some(b.as_slice())
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn stale_lu_newton_checks_live_residual_and_support() -> Result<()> {
+    let mut a = Matrix::new(2);
+    a.add(0, 0, 3.);
+    a.add(0, 1, 1e12);
+    a.add(1, 1, 1.);
+    let p = CscPattern::from_matrix(&a)?.pattern;
+    let mut lu = crate::linear::SparseFactor::analyze(&a)?;
+    lu.factor(&a)?;
+    let mut w = stale_lu_gmres::Krylov::for_newton(2);
+    // The rounded product 3 * (-1e12 / 3) cancels 1e12. Its exact
+    // residual exceeds 1e-5 despite a tiny componentwise backward error.
+    let trial =
+        |w: &mut stale_lu_gmres::Krylov, values, b| w.try_newton(&lu, 1., &p, values, b).is_none();
+    assert!(trial(&mut w, &[3., 1e12, 1.], &[0., 1.]));
+    assert!(trial(&mut w, &[3., 0., 0.], &[1., 0.]));
+    assert!(trial(&mut w, &[3., f64::NAN, 1.], &[1., 0.]));
+    assert!(trial(&mut w, &[3., 0., 1.], &[f64::INFINITY, 0.]));
+    let x = w.try_newton(&lu, 1., &p, &[6., 0., 1.], &[1., 0.]).unwrap();
+    assert_eq!(x, [1. / 6., 0.]);
+    let stats = w.lu_stats(lu.stats());
+    assert_eq!((stats.gmres_hits, stats.gmres_fallbacks), (1, 4));
     Ok(())
 }
 

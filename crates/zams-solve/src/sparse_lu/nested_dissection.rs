@@ -2,6 +2,7 @@
 //! Local numbering always follows the least original column in each aggregate.
 use super::super::{check_offsets, HelixLu};
 use super::{inverse, AmdScratch, CscPattern, NONE};
+use super::{symmetric_fill, OrderingPolicy, OrderingSelection};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::ops::Range;
@@ -12,6 +13,26 @@ const LEAF: usize = 64;
 const COARSE: usize = 128;
 const HUB: usize = 96;
 const SEP: usize = 2;
+
+#[derive(Clone, Copy)]
+struct Thresholds {
+    leaf: usize,
+    coarse: usize,
+}
+
+impl Thresholds {
+    const fn new(leaf: usize, coarse: usize) -> Self {
+        // A graph just too large for a leaf must admit a direct split
+        // before coarsening. Leaf scratch is sized for the original limit.
+        assert!(leaf > 0 && leaf <= LEAF && coarse > leaf);
+        Self { leaf, coarse }
+    }
+}
+
+const STANDARD: Thresholds = Thresholds::new(LEAF, COARSE);
+// Only the policy selector uses smaller interiors to leave more of the
+// leaf's 128 bits for pinned neighbors. Allow a direct split at 33.
+const PEX: Thresholds = Thresholds::new(32, 33);
 
 /// A subtree in pivot coordinates. The separator is the suffix of `range`.
 /// The prefix is either a local AMD leaf or two independent child ranges.
@@ -79,6 +100,19 @@ impl Graph {
 
     fn row(&self, v: usize) -> &[(usize, usize)] {
         &self.edges[self.ptr[v]..self.ptr[v + 1]]
+    }
+
+    // The graph is the union of the matched pattern and its transpose.
+    // Each column must contain every neighbor in that union. Repeated
+    // slots mark the same row and cannot mask a missing reverse edge.
+    fn is_reciprocal(&self, a: &CscPattern, matched: &[usize]) -> bool {
+        let mut seen = vec![NONE; a.n];
+        (0..a.n).all(|j| {
+            for &i in &a.row_idx[a.column(j)] {
+                seen[i] = j;
+            }
+            self.row(j).iter().all(|&(v, _)| seen[matched[v]] == j)
+        })
     }
 
     fn induced(&self, vertices: &[usize]) -> Self {
@@ -271,10 +305,10 @@ impl Graph {
         Cut::new(self, side)
     }
 
-    fn bisect(&self, finest: bool) -> Cut {
-        let mut cut = if self.mass.len() > COARSE {
+    fn bisect(&self, finest: bool, coarse_limit: usize) -> Cut {
+        let mut cut = if self.mass.len() > coarse_limit {
             let (g, owner) = self.coarsen();
-            let coarse = g.bisect(false);
+            let coarse = g.bisect(false, coarse_limit);
             Cut::new(self, owner.iter().map(|&i| coarse.side[i]).collect())
         } else {
             self.initial()
@@ -282,7 +316,7 @@ impl Graph {
         cut.refine(self);
         // Aggregation can hide a thin diagonal cut. Compare the projected
         // separator with a fresh peripheral sweep on the original graph.
-        if finest && self.mass.len() > COARSE {
+        if finest && self.mass.len() > coarse_limit {
             let mut fine = self.initial();
             fine.refine(self);
             if fine.score() <= cut.score() {
@@ -292,8 +326,8 @@ impl Graph {
         cut
     }
 
-    fn split(&self) -> [Vec<usize>; 3] {
-        let mut cut = self.bisect(true);
+    fn split(&self, coarse: usize) -> [Vec<usize>; 3] {
+        let mut cut = self.bisect(true, coarse);
         // Large aggregates and wide covers can leave one interior too
         // light. At unit weight, expand the separator into the heavier
         // side, preferring adjacent vertices. A clique is all separator.
@@ -456,7 +490,10 @@ impl NdEliminationSummary {
     }
 
     fn build(a: &CscPattern, row: &[usize]) -> Self {
-        let graph = Graph::symmetric(a, row);
+        Self::from_graph(a, Graph::symmetric(a, row), STANDARD)
+    }
+
+    fn from_graph(a: &CscPattern, graph: Graph, limits: Thresholds) -> Self {
         let (hubs, vertices): (Vec<_>, Vec<_>) = (0..a.n).partition(|&v| graph.row(v).len() > HUB);
         let mut result = Self {
             perm: Vec::with_capacity(a.n),
@@ -470,7 +507,7 @@ impl NdEliminationSummary {
             graph.induced(&vertices)
         };
         let ids: Vec<_> = (0..vertices.len()).collect();
-        let root = result.dissect(&g, &ids, &g);
+        let root = result.dissect(&g, &ids, &g, limits);
         for id in &mut result.perm {
             *id = vertices[*id];
         }
@@ -535,19 +572,19 @@ impl NdEliminationSummary {
         }
     }
 
-    fn dissect(&mut self, g: &Graph, ids: &[usize], full: &Graph) -> usize {
+    fn dissect(&mut self, g: &Graph, ids: &[usize], full: &Graph, limits: Thresholds) -> usize {
         let start = self.perm.len();
         let mut children = None;
         let split;
-        if ids.len() <= LEAF {
+        if ids.len() <= limits.leaf {
             self.leaf(g, ids, full);
             split = self.perm.len();
         } else {
-            let [a, b, s] = g.split();
+            let [a, b, s] = g.split(limits.coarse);
             if !a.is_empty() {
                 children = Some([a, b].map(|vs| {
                     let local: Vec<_> = vs.iter().map(|&v| ids[v]).collect();
-                    self.dissect(&g.induced(&vs), &local, full)
+                    self.dissect(&g.induced(&vs), &local, full, limits)
                 }));
             }
             split = self.perm.len();
@@ -578,6 +615,64 @@ impl CscPattern {
     }
 }
 
+pub(super) fn select_matched(
+    a: &CscPattern,
+    matched: &[usize],
+    policy: OrderingPolicy,
+) -> (OrderingSelection, Option<Vec<usize>>) {
+    use OrderingPolicy::*;
+    let (amd, ends) = super::btf_amd(a, matched);
+    if policy == AutoPex && ends.len() != 1 {
+        return (OrderingSelection::default(), None);
+    }
+    let graph = Graph::symmetric(a, &inverse(matched));
+    let reciprocal = graph.is_reciprocal(a, matched);
+    let nd = NdEliminationSummary::from_graph(a, graph, PEX).perm;
+    let fill = |perm: &[usize], blocks: &[usize]| {
+        let row = inverse(&perm.iter().map(|&j| matched[j]).collect::<Vec<_>>());
+        if reciprocal {
+            return symmetric_fill(a, perm, &row);
+        }
+        // For asymmetric stamps follow actual lower-column reach instead
+        // of counting a symmetric envelope. Off-block entries do not propagate.
+        let mut lower = vec![Vec::new(); a.n];
+        let mut seen = vec![NONE; a.n];
+        let mut stack = Vec::new();
+        let mut count = 0;
+        let mut first = 0;
+        for &end in blocks {
+            for k in first..end {
+                stack.extend(a.column(perm[k]).map(|s| row[a.row_idx[s]]));
+                while let Some(i) = stack.pop() {
+                    if seen[i] == k {
+                        continue;
+                    }
+                    seen[i] = k;
+                    count += 1;
+                    if i > k {
+                        lower[k].push(i);
+                    } else if i >= first && i < k {
+                        stack.extend_from_slice(&lower[i]);
+                    }
+                }
+            }
+            first = end;
+        }
+        count
+    };
+    let amd_nnz = fill(&amd, &ends);
+    let nd_nnz = fill(&nd, &[a.n]);
+    // Strictly more than ten percent, independent of floating-point rounding.
+    let use_nd = policy == NestedDissection || 10 * (nd_nnz as u128) < 9 * (amd_nnz as u128);
+    let report = OrderingSelection {
+        chosen: if use_nd { NestedDissection } else { AmdDefault },
+        amd_nnz: Some(amd_nnz),
+        nd_nnz: Some(nd_nnz),
+        fill_reduction: (amd_nnz as f64 - nd_nnz as f64) / amd_nnz as f64,
+    };
+    (report, Some(if use_nd { nd } else { amd }))
+}
+
 // HELIX calls btf_amd after matching. Neither that hook nor the plan
 // cache has an ordering argument. Give each opt-in analysis a private CSC
 // object and a private symbolic slot. Only this exact object can request
@@ -586,6 +681,8 @@ impl CscPattern {
 struct Request {
     pattern: CscPattern,
     summary: OnceLock<NdEliminationSummary>,
+    policy: Option<OrderingPolicy>,
+    selection: OnceLock<OrderingSelection>,
 }
 
 static PENDING: Mutex<Vec<Arc<Request>>> = Mutex::new(Vec::new());
@@ -614,6 +711,12 @@ pub(super) fn requested_order(a: &CscPattern, matched: &[usize]) -> Option<Vec<u
         ACTIVE.store(!pending.is_empty(), Ordering::Relaxed);
         request
     };
+    if let Some(policy) = request.policy {
+        // The request has been consumed, so the baseline sees ordinary BTF AMD.
+        let (report, order) = select_matched(a, matched, policy);
+        request.selection.get_or_init(|| report);
+        return order;
+    }
     let summary = request
         .summary
         .get_or_init(|| NdEliminationSummary::build(a, &inverse(matched)));
@@ -621,6 +724,26 @@ pub(super) fn requested_order(a: &CscPattern, matched: &[usize]) -> Option<Vec<u
 }
 
 impl HelixLu {
+    /// Select on the actual matched structure and use the winning permutation
+    /// directly. The ordinary HELIX plan cache remains private to default AMD.
+    pub fn analyze_with_ordering(
+        a: &CscPattern,
+        values: &[f64],
+        workers: usize,
+        policy: OrderingPolicy,
+    ) -> crate::Result<(Self, OrderingSelection)> {
+        if policy.bypass(a) {
+            let lu = Self::analyze(a, values, workers)?;
+            return Ok((lu, OrderingSelection::default()));
+        }
+        let (lu, request) = Self::analyze_requested(a, values, workers, Some(policy))?;
+        let report = request
+            .selection
+            .into_inner()
+            .ok_or_else(|| crate::error("missing HELIX ordering selection"))?;
+        Ok((lu, report))
+    }
+
     /// Analyze one matched block with nested dissection. The returned tree is
     /// in column coordinates after row matching. Use original CSC slots for
     /// factorization and original coordinates for solves, as with `analyze`.
@@ -629,19 +752,203 @@ impl HelixLu {
         values: &[f64],
         workers: usize,
     ) -> crate::Result<(Self, NdEliminationSummary)> {
+        let (lu, request) = Self::analyze_requested(a, values, workers, None)?;
+        let summary = request
+            .summary
+            .into_inner()
+            .filter(|s| s.perm == lu.symbolic.perm)
+            .ok_or_else(|| crate::error("missing HELIX nested dissection order"))?;
+        Ok((lu, summary))
+    }
+
+    fn analyze_requested(
+        a: &CscPattern,
+        values: &[f64],
+        workers: usize,
+        policy: Option<OrderingPolicy>,
+    ) -> crate::Result<(Self, Request)> {
         let request = Arc::new(Request {
             pattern: a.clone(),
             summary: OnceLock::new(),
+            policy,
+            selection: OnceLock::new(),
         });
         let registration = Registration(&request);
         PENDING.lock().unwrap().push(Arc::clone(&request));
         ACTIVE.store(true, Ordering::Relaxed);
         let lu = Self::analyze_with(&request.pattern, Some(values), workers, Some(&mut None))?;
         drop(registration);
-        let summary = Arc::into_inner(request)
-            .and_then(|r| r.summary.into_inner())
-            .ok_or_else(|| crate::error("missing HELIX nested dissection order"))?;
-        debug_assert_eq!(lu.symbolic.perm, summary.perm);
-        Ok((lu, summary))
+        let request = Arc::into_inner(request)
+            .ok_or_else(|| crate::error("missing HELIX ordering request"))?;
+        Ok((lu, request))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linear::{Csc, Matrix};
+    use OrderingPolicy::*;
+
+    fn stamp(m: &Matrix) -> (CscPattern, Vec<f64>) {
+        let a = CscPattern::from_matrix(m).unwrap().pattern;
+        (a, Csc::from(m).values)
+    }
+
+    fn fill(lu: &HelixLu) -> Option<usize> {
+        let s = lu.stats();
+        Some(s.nnz_l + s.nnz_u + s.nnz_off_block - lu.symbolic.perm.len())
+    }
+
+    // Grounded traces with lateral, fringe and interlayer coupling.
+    fn mesh(w: usize, layers: usize, coupled: bool) -> Matrix {
+        let plane = w * w;
+        let mut m = Matrix::new(plane * layers);
+        for j in 0..m.dim() {
+            let (x, y) = (j % w, j / w % w);
+            m.add(j, j, 0.5);
+            let below = j >= plane;
+            for (present, stride, g) in [
+                (x > 0, 1, 1.),
+                (y > 0, w, 0.25),
+                (coupled && y > 0 && x > 0, w + 1, 0.0625),
+                (coupled && y > 0 && x + 1 < w, w - 1, 0.0625),
+                (coupled && layers == 1 && y > 1, 2 * w, 0.03125),
+                (below, plane, 0.25),
+                (below && x > 0, plane + 1, 0.0625),
+                (below && x + 1 < w, plane - 1, 0.0625),
+                (below && y > 0, plane + w, 0.0625),
+                (below && y + 1 < w, plane - w, 0.0625),
+            ] {
+                if present {
+                    let i = j - stride;
+                    m.add(j, j, g);
+                    m.add(i, i, g);
+                    m.add(i, j, -g);
+                    m.add(j, i, -g);
+                }
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn duplicate_slot_cannot_hide_a_missing_reciprocal() {
+        // In matched coordinates column 0 repeats neighbor 1 and column 2
+        // lacks neighbor 0. Six off-diagonal slots cover only five edges.
+        let matched = [2, 0, 1];
+        let a = CscPattern {
+            n: 3,
+            col_ptr: vec![0, 4, 7, 9],
+            row_idx: vec![0, 1, 2, 0, 0, 1, 2, 0, 1],
+        };
+        let (report, _) = select_matched(&a, &matched, NestedDissection);
+        assert_eq!(report.amd_nnz, Some(8));
+        assert_eq!(report.nd_nnz, Some(8));
+    }
+
+    #[test]
+    fn explicit_nd_preserves_original_mesh_fill() {
+        for (w, layers, nnz) in [(64, 1, 320_368), (14, 14, 563_380)] {
+            let (a, v) = stamp(&mesh(w, layers, true));
+            let (mut lu, schedule) = HelixLu::analyze_nested_dissection(&a, &v, 1).unwrap();
+            assert_eq!(schedule, a.nested_dissection().unwrap());
+            lu.factor(&v).unwrap();
+            assert_eq!(fill(&lu), Some(nnz));
+        }
+    }
+
+    #[test]
+    fn auto_pex_counts_match_helix_and_solves_match_across_workers() {
+        for (w, layers, gain) in [(64, 1, 0.20), (14, 14, 0.40)] {
+            let m = mesh(w, layers, true);
+            let (a, v) = stamp(&m);
+            let report = a.select_ordering_for_pattern(AutoPex);
+            eprintln!("{w}x{w}x{layers} {report:?}");
+            assert_eq!(report.chosen, NestedDissection);
+            assert!(report.fill_reduction >= gain, "{report:?}");
+            let mut amd = HelixLu::analyze(&a, &v, 1).unwrap();
+            amd.factor(&v).unwrap();
+            assert_eq!(report.amd_nnz, fill(&amd));
+            let exact: Vec<_> = (0..a.n)
+                .map(|i| (i * 37 % 4093) as f64 / 2048. - 1.)
+                .collect();
+            let solve = |workers| {
+                let (mut lu, choice) =
+                    HelixLu::analyze_with_ordering(&a, &v, workers, AutoPex).unwrap();
+                assert_eq!(choice, report);
+                lu.factor(&v).unwrap();
+                assert_eq!(lu.stats().repivots, 0);
+                assert_eq!(choice.nd_nnz, fill(&lu));
+                let mut x = m.product(&exact);
+                lu.solve(&mut x, &mut vec![0.; a.n]);
+                assert!(x.iter().zip(&exact).all(|(x, y)| (x - y).abs() < 1e-13));
+                (
+                    lu.symbolic.perm.clone(),
+                    choice.fill_reduction.to_bits(),
+                    x.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+                )
+            };
+            let serial = solve(1);
+            assert_eq!(serial, solve(4));
+            assert_eq!(serial, solve(8));
+        }
+    }
+
+    #[test]
+    fn auto_pex_rejects_marginal_gain_and_skips_small_trees_and_islands() {
+        let mut grid = mesh(16, 1, false);
+        grid.add(0, 2, 0.125); // one asymmetric control stamp
+        let (a, v) = stamp(&grid);
+        let choice = a.select_ordering_for_pattern(AutoPex);
+        assert_eq!(choice.chosen, AmdDefault);
+        assert!(choice.fill_reduction > 0. && choice.fill_reduction < 0.1);
+        let (mut nd, forced) = HelixLu::analyze_with_ordering(&a, &v, 1, NestedDissection).unwrap();
+        nd.factor(&v).unwrap();
+        assert_eq!(forced.chosen, NestedDissection);
+        assert_eq!(choice.nd_nnz, fill(&nd));
+        let mut tree = Matrix::new(2049);
+        for i in 1..tree.dim() {
+            tree.add(i, i / 2, -1.);
+            tree.add(i / 2, i, -1.);
+        }
+        let mut islands = Matrix::new(512);
+        for j in 0..512 {
+            for k in 0..4 {
+                islands.add(j, j / 4 * 4 + k, 1.);
+            }
+        }
+        let small = mesh(15, 1, true);
+        let empty = Matrix::new(0);
+        for mut m in [empty, Matrix::new(1), small, grid, tree, islands] {
+            for j in 0..m.dim() {
+                m.add(j, j, 5.);
+            }
+            let (a, v) = stamp(&m);
+            let auto = a.select_ordering_for_pattern(AutoPex);
+            assert_eq!(auto.chosen, AmdDefault);
+            assert_eq!(auto.nd_nnz.is_some(), a.n == 256);
+            let (lu, report) = HelixLu::analyze_with_ordering(&a, &v, 1, AutoPex).unwrap();
+            let mut amd = HelixLu::analyze(&a, &v, 1).unwrap();
+            assert_eq!(report, auto);
+            assert_eq!(lu.symbolic.perm, amd.symbolic.perm);
+            if auto.amd_nnz.is_some() {
+                amd.factor(&v).unwrap();
+                assert_eq!(auto.amd_nnz, fill(&amd));
+            }
+        }
+    }
+
+    #[test]
+    fn empty_or_malformed_csc_fails_closed() {
+        for n in [0, 1, 512] {
+            let (a, _) = stamp(&Matrix::new(n));
+            assert_eq!(a.select_ordering_for_pattern(AutoPex), Default::default());
+        }
+        let (mut a, _) = stamp(&mesh(16, 1, true));
+        a.row_idx[0] = a.n;
+        assert_eq!(a.select_ordering_for_pattern(AutoPex).chosen, AmdDefault);
+        a.col_ptr.pop();
+        assert_eq!(a.select_ordering_for_pattern(AutoPex).chosen, AmdDefault);
     }
 }

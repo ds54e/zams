@@ -27,6 +27,50 @@ pub struct Touchstone {
     samples: Vec<Sample>,
 }
 
+/// The same in-memory network used by the Touchstone 2.0 reader.
+pub type WideTouchstoneNetwork = Touchstone;
+
+/// Convert open-circuit SPRIM impedances Z (ohms) to S = (Z − Z₀I)(Z + Z₀I)⁻¹.
+/// Use current-injection ports and leave reference terminations out of the model.
+/// The grid in Hz must be nonempty, nonnegative and strictly increasing.
+/// All 1 to 256 ports share one finite positive reference impedance.
+/// Use [`certify_sprim_touchstone`] to check the resulting samples.
+pub fn export_sprim_touchstone(
+    model: &crate::sprim_rlc::SprimModel,
+    freqs_hz: &[f64],
+    z0_ohm: f64,
+) -> Result<WideTouchstoneNetwork> {
+    let n = model.ports();
+    if !(1..=MAX_WIDE_PORTS).contains(&n) {
+        return Err(error("invalid SPRIM Touchstone port count"));
+    }
+    if !z0_ohm.is_finite() || z0_ohm <= 0. {
+        return Err(error("expected a finite positive reference impedance"));
+    }
+    if freqs_hz.is_empty() {
+        return Err(error("empty SPRIM frequency grid"));
+    }
+    let mut omega = Vec::with_capacity(freqs_hz.len());
+    let mut samples = Vec::with_capacity(freqs_hz.len());
+    for &freq_hz in freqs_hz {
+        check_frequency(freq_hz, &samples)?;
+        samples.push(Sample { freq_hz, s: vec![] });
+        omega.push(std::f64::consts::TAU * freq_hz);
+    }
+    let sweep = model.sweep(&omega).map_err(|e| error(e.to_string()))?;
+    if sweep.len() != freqs_hz.len() {
+        return Err(error("inconsistent SPRIM sample count"));
+    }
+    let references = vec![z0_ohm; n];
+    for (sample, z) in samples.iter_mut().zip(sweep) {
+        sample.s = convert(&z, Parameter::Z, Parameter::S, &references)?;
+    }
+    Ok(Touchstone {
+        references,
+        samples,
+    })
+}
+
 impl Touchstone {
     pub fn ports(&self) -> usize {
         self.references.len()
@@ -283,10 +327,7 @@ fn symmetrize(a: &mut [C], n: usize) {
     }
 }
 
-/// Convert a square matrix between S, Y (siemens) and Z (ohms) using one
-/// partial-pivoted complex LU solve. No intermediate Y or Z must exist.
-pub fn convert(a: &[C], from: Parameter, to: Parameter, references: &[f64]) -> Result<Vec<C>> {
-    use Parameter::*;
+fn check_matrix(a: &[C], references: &[f64]) -> Result<()> {
     let n = references.len();
     if !(1..=MAX_WIDE_PORTS).contains(&n)
         || a.len() != n * n
@@ -295,11 +336,21 @@ pub fn convert(a: &[C], from: Parameter, to: Parameter, references: &[f64]) -> R
     {
         return Err(error("invalid matrix dimensions, entries or references"));
     }
+    Ok(())
+}
+
+/// Convert a square matrix between S, Y (siemens) and Z (ohms) using one
+/// partial-pivoted complex LU solve. No intermediate Y or Z must exist.
+pub fn convert(a: &[C], from: Parameter, to: Parameter, references: &[f64]) -> Result<Vec<C>> {
+    use Parameter::*;
+    check_matrix(a, references)?;
+    let n = references.len();
     if from == to {
         return Ok(a.to_vec());
     }
+    // Keep a common Z₀ exact even on off-diagonal entries.
     let factor = |i: usize, j: usize| {
-        if i == j {
+        if references[i] == references[j] {
             references[i]
         } else {
             references[i].sqrt() * references[j].sqrt()
@@ -513,6 +564,54 @@ fn max_sigma(modes: &[Mode]) -> f64 {
     modes.iter().fold(0_f64, |m, x| m.max(x.sigma))
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct SprimTouchstoneCertificate {
+    /// Largest absolute entry of S - Sᵀ over all samples.
+    pub max_reciprocity_defect: f64,
+    pub max_sigma: f64,
+}
+
+/// Require |Sᵢⱼ - Sⱼᵢ| ≤ tol and σ_max(S) ≤ 1 + tol on the sampled grid.
+/// Measure the exported S matrices directly, without projecting them.
+pub fn certify_sprim_touchstone(
+    data: &WideTouchstoneNetwork,
+    tol: f64,
+) -> Result<SprimTouchstoneCertificate> {
+    if !tol.is_finite() || tol < 0. || data.samples.is_empty() {
+        return Err(error("invalid certificate tolerance or empty network"));
+    }
+    let n = data.ports();
+    let mut cert = SprimTouchstoneCertificate {
+        max_reciprocity_defect: 0.,
+        max_sigma: 0.,
+    };
+    for (index, sample) in data.samples.iter().enumerate() {
+        check_frequency(sample.freq_hz, &data.samples[..index])?;
+        let s = &sample.s;
+        check_matrix(s, &data.references)?;
+        for i in 1..n {
+            for j in 0..i {
+                let skew = (s[i * n + j] - s[j * n + i]).abs();
+                cert.max_reciprocity_defect = cert.max_reciprocity_defect.max(skew);
+            }
+        }
+        if cert.max_reciprocity_defect > tol {
+            return Err(error(format!(
+                "reciprocity defect {} exceeds {tol} at {} Hz",
+                cert.max_reciprocity_defect, sample.freq_hz
+            )));
+        }
+        cert.max_sigma = cert.max_sigma.max(max_sigma(&svd(s, n)?));
+        if cert.max_sigma > 1. + tol {
+            return Err(error(format!(
+                "singular value {} exceeds 1 + {tol} at {} Hz",
+                cert.max_sigma, sample.freq_hz
+            )));
+        }
+    }
+    Ok(cert)
+}
+
 fn defect(a: &[C], n: usize) -> f64 {
     let scale = peak_component(a);
     if scale == 0. {
@@ -665,6 +764,50 @@ pub fn enforce_passivity(
 #[cfg(test)]
 mod tests {
     use super::{Parameter::*, *};
+
+    fn two_port(s: [C; 4]) -> Result<Touchstone> {
+        use std::fmt::Write;
+        let mut text = String::from(
+            "[Version] 2.0\n# Hz S RI R 50\n[Number of Ports] 2\n\
+            [Two-Port Data Order] 12_21\n[Number of Frequencies] 2\n[Network Data]\n\
+            0 0 0 0 0 0 0 0 0\n1e9",
+        );
+        for x in s {
+            write!(text, " {} {}", x.re, x.im).unwrap();
+        }
+        text.push_str("\n[End]\n");
+        parse_touchstone(&text, Some(2))
+    }
+
+    #[test]
+    fn nonreciprocal_two_port_round_trip_12_21() -> Result<()> {
+        let s = [0.1, -0.2, 0.3, -0.4].map(|x| C::new(x, x / 2.));
+        assert_eq!(two_port(s)?.samples[1].s, s);
+        Ok(())
+    }
+
+    #[test]
+    fn sprim_certificate_checks_absolute_skew_and_coherent_gain() -> Result<()> {
+        let mut net = two_port([C::new(0.6, 0.); 4])?;
+        // Every entry is below unity but the common mode has gain 1.2.
+        assert!(certify_sprim_touchstone(&net, 1e-12).is_err());
+        assert!((certify_sprim_touchstone(&net, 0.21)?.max_sigma - 1.2).abs() < 1e-14);
+        net.samples[1].s.fill(C::default());
+        net.samples[1].s[1] = C::new(3e-8, -4e-8);
+        assert!(certify_sprim_touchstone(&net, 4.9e-8).is_err());
+        let cert = certify_sprim_touchstone(&net, 5.1e-8)?;
+        assert!((cert.max_reciprocity_defect - 5e-8).abs() < 1e-22);
+        assert!((cert.max_sigma - 5e-8).abs() < 1e-22);
+        net.samples[1].s[1] = C::default();
+        net.samples[0].s[0].re = 1. + 5e-13;
+        certify_sprim_touchstone(&net, 1e-12)?;
+        for tol in [0., -1., f64::NAN, f64::INFINITY] {
+            assert!(certify_sprim_touchstone(&net, tol).is_err());
+        }
+        net.samples[1].s.pop();
+        assert!(certify_sprim_touchstone(&net, 1e-12).is_err());
+        Ok(())
+    }
 
     #[test]
     fn mixed_references_and_nonreciprocal_phase() -> Result<()> {

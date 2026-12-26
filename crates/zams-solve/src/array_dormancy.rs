@@ -834,6 +834,167 @@ impl ArrayStep {
     }
 }
 
+/// One access across the columns sharing the step drives. Times are in seconds.
+#[derive(Clone, Copy, Debug)]
+pub struct SramSignoffConfig {
+    pub selected_row: usize,
+    /// None reads the initial bit. A write must establish this Q polarity by
+    /// the strobe and keep it through the last step. Supply the drives in ArrayStep.
+    pub write_q_high: Option<bool>,
+    pub t_strobe: f64,
+    pub min_sense_margin_v: f64,
+    pub min_retention_margin_v: f64,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct SramColumnMargin {
+    pub column: usize,
+    /// (BL, BLB) and selected (Q, QB) at the strobe.
+    pub bitlines: Pair,
+    pub storage: Pair,
+    pub sense_margin_v: f64,
+    pub peak_sense_margin_v: f64,
+    /// Minimum absolute storage differential at positive WL endpoints,
+    /// including half selects and any intentional write transition.
+    pub read_disturb_min_diff_v: f64,
+    /// Worst signed separation of all other rows from their initial bit
+    /// boundary, including the initial rail. A negative value means a flip.
+    pub retention_min_diff_v: f64,
+    /// Least signed headroom over the sense and protected storage limits.
+    pub slack_v: f64,
+    pub passed: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct SramArraySignoffReport {
+    /// Weakest slack first, then ascending physical column index.
+    pub columns: Vec<SramColumnMargin>,
+    pub passed: bool,
+    /// Accepted samples and KCL audit in the solver's original column order.
+    pub trace: ArrayTrace,
+}
+
+/// Run the dormant transient once. Interpolate voltages between accepted
+/// endpoints before taking differences. Both limits must be strictly positive.
+/// A wrong sense polarity fails even when the absolute differential is large.
+pub fn analyze_sram_array_signoff(
+    array: &DormancyArrayFx,
+    steps: &[ArrayStep],
+    dormancy: DormancyConfig,
+    cfg: SramSignoffConfig,
+    workers: usize,
+) -> Result<SramArraySignoffReport> {
+    let row = cfg.selected_row;
+    if array.columns.is_empty()
+        || array.columns.iter().any(|c| row >= c.len())
+        || !positive(cfg.t_strobe)
+        || !positive(cfg.min_sense_margin_v)
+        || !positive(cfg.min_retention_margin_v)
+    {
+        return Err(error("invalid SRAM signoff configuration"));
+    }
+    let mut time = 0.;
+    let mut strobe = None;
+    for (i, s) in steps.iter().enumerate() {
+        let end = time + s.dt;
+        if !end.is_finite()
+            || end <= time
+            || s.precharge_n < 0.
+            || s.wordlines.values().any(|&v| v < 0.)
+        {
+            return Err(error("invalid SRAM time grid or drive voltage"));
+        }
+        if time < cfg.t_strobe && cfg.t_strobe <= end {
+            strobe = Some((i, (cfg.t_strobe - time) / (end - time)));
+        }
+        time = end;
+    }
+    let (at, weight) = strobe.ok_or_else(|| error("SRAM strobe outside transient"))?;
+    let start = steps[..=at]
+        .iter()
+        .position(|s| s.wl(row) > 0.)
+        .ok_or_else(|| error("no selected wordline assertion by SRAM strobe"))?;
+    let interpolate = |a: Pair, b: Pair| SIDES.map(|j| (1. - weight) * a[j] + weight * b[j]);
+    let diff = |[a, b]: Pair| {
+        if a.is_finite() && b.is_finite() && a >= 0. && b >= 0. {
+            Ok(a - b)
+        } else {
+            Err(error("invalid SRAM node voltage"))
+        }
+    };
+    let signed = |d: f64, high: bool| if high { d } else { -d };
+    let trace = array.run(steps, dormancy, workers)?;
+    let mut columns = Vec::with_capacity(trace.columns.len());
+    for (column, wave) in trace.columns.iter().enumerate() {
+        let cells = &array.columns[column];
+        let initial = cells[row].1;
+        let expected = cfg.write_q_high.unwrap_or(initial);
+        let mut storage = [0.; 2];
+        storage[usize::from(!initial)] = array.vdd;
+        let mut bitlines = [array.vdd; 2];
+        let mut peak = 0_f64;
+        let mut disturb = f64::INFINITY;
+        let mut retained = array.vdd;
+        let mut selected = array.vdd;
+        for (i, (s, sample)) in steps.iter().zip(wave).enumerate() {
+            peak = peak.max(diff(sample.bitlines)?.abs());
+            let before = storage;
+            // Frozen rows hold their last accepted bias exactly. Every WL
+            // edge wakes its row, so unchanged samples cannot lower a minimum.
+            for &(r, x) in &sample.active {
+                let d = diff(x)?;
+                if s.wl(r) > 0. {
+                    disturb = disturb.min(d.abs());
+                }
+                if r != row {
+                    retained = retained.min(signed(d, cells[r].1));
+                } else {
+                    if i <= at {
+                        storage = x;
+                    }
+                    if i < start || cfg.write_q_high.is_none() {
+                        selected = selected.min(signed(d, initial));
+                    } else if i >= at {
+                        selected = selected.min(signed(d, expected));
+                    }
+                }
+            }
+            if i == at {
+                storage = interpolate(before, storage);
+                bitlines = interpolate(bitlines, sample.bitlines);
+            } else if i < at {
+                bitlines = sample.bitlines;
+            }
+        }
+        let sense = diff(bitlines)?;
+        selected = selected.min(signed(diff(storage)?, expected));
+        let slack_v = (signed(sense, expected) - cfg.min_sense_margin_v)
+            .min(selected.min(retained) - cfg.min_retention_margin_v);
+        finite(&[disturb, slack_v])?;
+        columns.push(SramColumnMargin {
+            column,
+            bitlines,
+            storage,
+            sense_margin_v: sense.abs(),
+            peak_sense_margin_v: peak,
+            read_disturb_min_diff_v: disturb,
+            retention_min_diff_v: retained,
+            slack_v,
+            passed: slack_v >= 0.,
+        });
+    }
+    columns.sort_by(|a, b| {
+        a.slack_v
+            .total_cmp(&b.slack_v)
+            .then(a.column.cmp(&b.column))
+    });
+    Ok(SramArraySignoffReport {
+        passed: columns.iter().all(|c| c.passed),
+        columns,
+        trace,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -907,6 +1068,194 @@ mod tests {
         eliminate(&mut rows, 0)?;
         assert_eq!([rows[0][4], rows[1][4]], [3., -2.]);
         assert!(eliminate(&mut [rows[1]; 2], 0).is_err());
+        Ok(())
+    }
+
+    const DT: f64 = 1. / (1_u64 << 38) as f64;
+
+    fn access() -> Result<(DormancyArrayFx, Vec<ArrayStep>, SramSignoffConfig)> {
+        let mut latch = cell();
+        for (i, m) in latch.mos.iter_mut().enumerate() {
+            m.vth = 0.3;
+            m.kp = [1e-3, 5e-5, 4e-4][i % 3];
+            // Finite leakage to force wake with a tight current tolerance,
+            // small enough to isolate the solver comparison from leakage drift.
+            m.gmin = 1e-18;
+            m.isat = 0.;
+        }
+        let mut columns = Vec::new();
+        for c in 0..8 {
+            let mut rows: Vec<_> = (0..16).map(|r| (latch.clone(), (r + c) % 2 == 1)).collect();
+            if c == 1 || c == 5 {
+                rows[0].0.mos[3].kp *= 0.01;
+            }
+            columns.push(rows);
+        }
+        let fx = DormancyArrayFx::new(1., 1e-14, latch.mos[1].clone(), columns)?;
+        let step = ArrayStep {
+            dt: DT,
+            precharge_n: 1.,
+            wordlines: [(0, 1.)].into(),
+            ..Default::default()
+        };
+        let cfg = SramSignoffConfig {
+            selected_row: 0,
+            write_q_high: None,
+            t_strobe: 4.5 * DT,
+            min_sense_margin_v: 0.025,
+            min_retention_margin_v: 0.82,
+        };
+        Ok((fx, vec![step; 8], cfg))
+    }
+
+    #[test]
+    fn signoff_matches_all_awake_and_ranks_weak_cells() -> Result<()> {
+        let (fx, steps, cfg) = access()?;
+        let sleep = DormancyConfig {
+            v_bl_wake: 0.3,
+            ..Default::default()
+        };
+        let run = |n| analyze_sram_array_signoff(&fx, &steps, sleep, cfg, n);
+        let report = run(1)?;
+        assert!(report.trace.audit.dormant_fraction > 0.9);
+        assert!(!report.passed);
+        let ids: Vec<_> = report.columns.iter().map(|m| m.column).collect();
+        assert_eq!(ids, [1, 5, 0, 2, 3, 4, 6, 7]);
+        let awake = DormancyConfig {
+            i_dormant_tol: 1e-30,
+            ..sleep
+        };
+        let full = fx.run(&steps, awake, 1)?;
+        assert_eq!(full.audit.dormant_fraction, 0.);
+        let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-12, "{a} vs {b}");
+        for m in &report.columns {
+            let c = m.column;
+            assert_eq!(m.passed, c != 1 && c != 5);
+            assert!(m.sense_margin_v > cfg.min_sense_margin_v);
+            assert_eq!(
+                m.passed,
+                m.read_disturb_min_diff_v >= cfg.min_retention_margin_v
+            );
+            assert_eq!(m.retention_min_diff_v, 1.);
+            let wave = &full.columns[c];
+            let mut peak = 0_f64;
+            let mut worst = 1_f64;
+            for (s, a) in report.trace.columns[c].iter().zip(wave) {
+                let [q, qb] = a.active[0].1;
+                worst = worst.min((q - qb).abs());
+                peak = peak.max((a.bitlines[0] - a.bitlines[1]).abs());
+                assert_eq!(s.active.len(), 1);
+                for j in SIDES {
+                    close(s.bitlines[j], a.bitlines[j]);
+                    for &(r, x) in &a.active {
+                        let rail = f64::from(fx.columns[c][r].1 == (j == 0));
+                        close(if r == 0 { s.active[0].1[j] } else { rail }, x[j]);
+                    }
+                }
+            }
+            let bl = SIDES.map(|j| (wave[3].bitlines[j] + wave[4].bitlines[j]) / 2.);
+            for j in SIDES {
+                close(m.bitlines[j], bl[j]);
+                close(
+                    m.storage[j],
+                    (wave[3].active[0].1[j] + wave[4].active[0].1[j]) / 2.,
+                );
+            }
+            close(m.sense_margin_v, (bl[0] - bl[1]).abs());
+            close(m.peak_sense_margin_v, peak);
+            close(m.read_disturb_min_diff_v, worst);
+        }
+        let mut strict = cfg;
+        strict.min_sense_margin_v = 0.15;
+        strict.min_retention_margin_v = 0.4;
+        let low = analyze_sram_array_signoff(&fx, &steps, sleep, strict, 1)?;
+        assert!(low.columns.iter().all(|m| !m.passed));
+        for n in [4, 8] {
+            let other = run(n)?;
+            assert_eq!(report, other);
+            for (a, b) in report.columns.iter().zip(&other.columns) {
+                let bits = |m: &SramColumnMargin| {
+                    let nodes = [m.bitlines, m.storage].map(|p| p.map(f64::to_bits));
+                    let margins = [
+                        m.sense_margin_v,
+                        m.peak_sense_margin_v,
+                        m.read_disturb_min_diff_v,
+                        m.retention_min_diff_v,
+                        m.slack_v,
+                    ];
+                    (nodes, margins.map(f64::to_bits))
+                };
+                assert_eq!(bits(a), bits(b));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn write_requires_correct_polarity_and_protects_other_rows() -> Result<()> {
+        let (fx, mut steps, mut cfg) = access()?;
+        steps.resize(40, steps[0].clone());
+        steps[0].wordlines.clear();
+        steps[0].sink[1] = 0.95 * fx.cap / DT;
+        cfg.t_strobe = 40. * DT;
+        cfg.write_q_high = Some(true);
+        let run = |s: &[_], c| analyze_sram_array_signoff(&fx, s, Default::default(), c, 1);
+        let report = run(&steps, cfg)?;
+        assert!(report.passed, "{:?}", report.columns);
+        let mut read = cfg;
+        read.write_q_high = None;
+        assert!(!run(&steps, read)?.passed);
+        for s in &mut steps[1..] {
+            s.wordlines.insert(2, 0.9);
+        }
+        let half = run(&steps, cfg)?;
+        let flipped = |m: &SramColumnMargin| !m.passed && m.retention_min_diff_v < 0.;
+        assert!(half.columns.iter().any(flipped));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_signoff_returns_errors() -> Result<()> {
+        let (fx, steps, cfg) = access()?;
+        let bad =
+            |s: &[_], c| analyze_sram_array_signoff(&fx, s, Default::default(), c, 1).is_err();
+        for v in [0., -1., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut c = cfg;
+            c.t_strobe = v;
+            assert!(bad(&steps, c));
+            c = cfg;
+            c.min_sense_margin_v = v;
+            assert!(bad(&steps, c));
+            c = cfg;
+            c.min_retention_margin_v = v;
+            assert!(bad(&steps, c));
+            let mut s = steps.clone();
+            s[7].dt = v;
+            assert!(bad(&s, cfg));
+            if v != 0. {
+                s[7] = steps[7].clone();
+                s[7].precharge_n = v;
+                assert!(bad(&s, cfg));
+                s[7].precharge_n = 1.;
+                s[7].wordlines.insert(1, v);
+                assert!(bad(&s, cfg));
+            }
+        }
+        let mut c = cfg;
+        c.t_strobe = (8. * DT).next_up();
+        assert!(bad(&steps, c));
+        assert!(bad(&[], cfg));
+        let mut stalled = steps.clone();
+        stalled[7].dt = f64::MIN_POSITIVE;
+        assert!(bad(&stalled, cfg));
+        for selected_row in [1, 16, usize::MAX] {
+            let mut c = cfg;
+            c.selected_row = selected_row;
+            assert!(bad(&steps, c));
+        }
+        for cols in [vec![], vec![vec![]]] {
+            assert!(DormancyArrayFx::new(1., fx.cap, cell().mos[1].clone(), cols).is_err());
+        }
         Ok(())
     }
 }

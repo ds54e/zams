@@ -1,12 +1,17 @@
 //! Original-segment EM limits and one-way Joule heating.
-use crate::{json_number as num, quoted, Result};
+use crate::{deck::LoadedDeck, json_number as num, quoted, Result};
 use std::io::Write as _;
+use std::sync::Arc;
 use std::{collections::BTreeMap, fmt::Write, path::Path, process::ExitCode};
 use zams_cli::json_envelope::Status;
-use zams_solve::{linear::Backend, GROUND};
+use zams_solve::{emir::amg, linear::Backend, Circuit, Config, DenseStep, Method, GAMMA, GROUND};
 
 type Flags = BTreeMap<String, String>;
 type Limits = BTreeMap<String, [Option<f64>; 3]>;
+
+fn finite_positive(x: f64) -> bool {
+    x.is_finite() && x > 0.
+}
 
 pub(super) fn parse_limits(src: &str) -> Result<Limits> {
     let mut limits = Limits::new();
@@ -54,7 +59,7 @@ pub(super) fn parse_limits(src: &str) -> Result<Limits> {
             _ => return Err(bad().into()),
         };
         let limit = number * scale;
-        if slot.is_some() || !limit.is_finite() || limit <= 0. || words.next().is_some() {
+        if slot.is_some() || !finite_positive(limit) || words.next().is_some() {
             return Err(bad().into());
         }
         *slot = Some(limit);
@@ -86,7 +91,7 @@ fn verdict(currents: [Option<f64>; 3], limits: [Option<f64>; 3], resolved: bool)
     interval_verdict(currents, limits, resolved, [0.; 3])
 }
 fn current_verdict(i: f64, limit: f64, delta: f64) -> Status {
-    if !i.is_finite() || !limit.is_finite() || limit <= 0. {
+    if !i.is_finite() || !finite_positive(limit) {
         Status::Unknown
     } else if i.abs() - delta > limit {
         Status::Fail
@@ -141,6 +146,304 @@ fn audit(c: &zams_solve::Circuit) -> Result<(Status, String)> {
     Ok((status, format!(r#""thermal":[{}]"#, rows.join(","))))
 }
 
+fn amg_finite(value: f64, field: &str) -> Result<f64> {
+    if !value.is_finite() {
+        return Err(crate::Exit::Exec.error(format!("--solver amg: non-finite {field}")));
+    }
+    Ok(value)
+}
+
+fn amg_norm(values: &[f64]) -> Result<f64> {
+    let mut norm = 0_f64;
+    for &v in values {
+        norm = norm.max(amg_finite(v, "norm input")?.abs());
+    }
+    Ok(norm)
+}
+
+fn check_amg_solution(x: &amg::Solution, options: amg::Options) -> Result<()> {
+    if x.voltage.iter().any(|v| !v.is_finite()) {
+        return Err(crate::Exit::Exec.error("--solver amg: non-finite voltage"));
+    }
+    let residual = amg_finite(x.relative_residual, "relative residual")?;
+    let kcl = amg_finite(x.relative_kcl, "relative KCL error")?;
+    if !(0.0..=options.tol_r).contains(&residual) || !(0.0..=options.tol_i).contains(&kcl) {
+        return Err(crate::Exit::Exec.error("--solver amg: unconverged grid solution"));
+    }
+    Ok(())
+}
+
+fn amg_step_error(config: &Config, first: &[f64], stage: &[f64], last: &[f64]) -> Result<f64> {
+    // All three voltages passed check_amg_solution. The arithmetic can
+    // still overflow even with finite operands.
+    let mut error = 0_f64;
+    for ((&a, &m), &b) in first.iter().zip(stage).zip(last) {
+        let tol = amg_finite(
+            config.atol + config.rtol * a.abs().max(b.abs()),
+            "step tolerance",
+        )?;
+        let defect = ((m - a) - GAMMA * (b - a)).abs() / tol;
+        error = error.max(amg_finite(defect, "step error")?);
+    }
+    Ok(error)
+}
+
+fn waveform(args: &[String]) -> Option<(&str, &[String])> {
+    let i = args
+        .iter()
+        .position(|s| matches!(s.as_str(), "pwl" | "pulse" | "sin" | "exp" | "am" | "sffm"))?;
+    Some((&args[i], &args[i + 1..]))
+}
+
+// Transient elaboration can select the waveform and discard a literal DC
+// clause. Bind the same cards in OP mode to recover the declared source
+// biases, sharing the extraction and avoiding a second circuit or solve.
+fn amg_deck(path: &Path, flags: &Flags) -> Result<(LoadedDeck, BTreeMap<String, f64>)> {
+    let (mut cards, rc) = crate::deck::load_inputs(path, flags, false, None)?;
+    let bind = |cards: &crate::cards::Cards| {
+        let plan = crate::deck::DeckPlan::new(cards, flags, rc.clone())?;
+        if plan.template.point_count() != 1 {
+            return Err("this command requires a single deck point".into());
+        }
+        plan.point(0, &plan.models)
+    };
+    let deck = bind(&cards)?;
+    let mut biases = BTreeMap::new();
+    if deck
+        .source_cards()
+        .any(|(_, args, _)| waveform(args).is_some())
+    {
+        cards.analysis = Some("op".into());
+        let dc = bind(&cards)?;
+        if deck.tran.is_none() {
+            return Ok((dc, biases));
+        }
+        for (name, args, _) in dc.source_cards() {
+            if waveform(args).is_none() {
+                let value = crate::deck::dc_source_value(args)
+                    .ok_or_else(|| format!("invalid DC current on {name}"))?;
+                biases.insert(name.into_owned(), value);
+            }
+        }
+    }
+    Ok((deck, biases))
+}
+
+fn check_amg_source(
+    e: &zams_solve::SpiceElement,
+    c: &Circuit,
+    transient: bool,
+    dc: Option<f64>,
+    rate: &mut f64,
+) -> Result<()> {
+    let name = &e.name;
+    let invalid = || format!("AMG needs finite positive current levels on {name}");
+    let bias = c
+        .source_bias(name, 0., false)
+        .filter(|&v| finite_positive(v))
+        .ok_or_else(invalid)?;
+    if !transient {
+        return Ok(());
+    }
+    // A vertical edge needs a separate fixed-charge projection.
+    let unsupported = || format!("unsupported AMG waveform on {name}. Use --solver direct");
+    match waveform(&e.args) {
+        Some(("pwl", _)) => {
+            let Some(zams_solve::Source::Pwl(points)) = e.pwl()? else {
+                return Err(unsupported().into());
+            };
+            if points.windows(2).any(|w| w[0].0 >= w[1].0) {
+                return Err(unsupported().into());
+            }
+            if points.iter().any(|&(_, v)| !finite_positive(v)) {
+                return Err(invalid().into());
+            }
+        }
+        Some((kind @ ("pulse" | "sin"), [lo, hi, timing @ ..])) => {
+            for level in [lo, hi] {
+                if !finite_positive(crate::expr::scalar(level)?) {
+                    return Err(invalid().into());
+                }
+            }
+            if kind == "sin" {
+                if let Some(damping) = timing.get(2) {
+                    *rate = rate.max(crate::expr::scalar(damping)?.abs());
+                }
+            }
+        }
+        Some(_) => return Err(unsupported().into()),
+        None => (),
+    }
+    // Opposing jumps can cancel in the assembled injection.
+    if c.source_bias(name, 0., true) != Some(bias) || dc.is_some_and(|v| v != bias) {
+        return Err(
+            format!("AMG needs a continuous start from DC on {name}. Use --solver direct").into(),
+        );
+    }
+    Ok(())
+}
+
+struct Grid {
+    solver: amg::SaAmg<'static>,
+    source_rate: f64,
+    cycles: usize,
+    residual: f64,
+}
+
+impl Grid {
+    fn new(
+        deck: &LoadedDeck,
+        c: &Circuit,
+        workers: usize,
+        biases: BTreeMap<String, f64>,
+    ) -> Result<Self> {
+        // Certify every component at alpha=0, even for transient runs.
+        let solver = c.emir_amg(0., workers).map_err(|e| {
+            format!("--solver amg requires a grounded linear RC grid with independent current sources. Connect pads through resistors to 0 in rail-relative coordinates or use --solver direct ({e})")
+        })?;
+        if !deck.extra.is_empty() {
+            return Err("--solver amg requires a grounded linear RC grid with independent current sources. Use --solver direct".into());
+        }
+        if c.fixed_capacitors()
+            .iter()
+            .any(|&(_, _, v)| !finite_positive(v))
+        {
+            return Err("AMG needs finite positive capacitances".into());
+        }
+        let mut source_rate = amg_finite(c.max_source_frequency(), "source frequency")?;
+        for e in deck.elements() {
+            match (e.kind, e.args.as_slice()) {
+                // Zero capacitors can disappear during stamping.
+                ('r' | 'c', [v]) if !deck.models.contains_key(v) => {
+                    if !finite_positive(crate::expr::scalar(v)?) {
+                        return Err(
+                            format!("AMG needs a finite positive value for {}", e.name).into()
+                        );
+                    }
+                }
+                ('i', _) => check_amg_source(
+                    e,
+                    c,
+                    deck.tran.is_some(),
+                    biases.get(&e.name).copied(),
+                    &mut source_rate,
+                )?,
+                _ => (),
+            }
+        }
+        Ok(Self {
+            solver,
+            source_rate,
+            cycles: 0,
+            residual: 0.,
+        })
+    }
+
+    fn solve(&mut self, alpha: f64, b: &[f64], history: &[f64], tol_r: f64) -> Result<Vec<f64>> {
+        let options = amg::Options {
+            tol_r,
+            ..Default::default()
+        };
+        let x = self
+            .solver
+            .update_alpha(alpha)
+            .and_then(|_| self.solver.solve(b, history, options))
+            .map_err(|e| {
+                crate::Exit::Exec.error(format!(
+                    "--solver amg: {e}. Check grounding and conditioning or use --solver direct"
+                ))
+            })?;
+        check_amg_solution(&x, options)?;
+        self.cycles += x.iterations;
+        self.residual = self.residual.max(x.relative_residual);
+        Ok(x.voltage)
+    }
+
+    fn dc(&mut self, c: &Circuit, transient: bool) -> Result<Vec<f64>> {
+        // The DC bias can differ from the outgoing waveform at t=0.
+        let mut zero = c.initial();
+        zero.fill(0.);
+        let mut b = c.dc_residual(0., &zero)?;
+        b.iter_mut().for_each(|i| *i = -*i);
+        if transient && b != c.emir_injection(0.)? {
+            return Err("AMG needs a continuous start from DC. Use --solver direct".into());
+        }
+        self.solve(0., &b, &zero, 1e-12)
+    }
+
+    fn step(
+        &mut self,
+        c: &Circuit,
+        config: &Config,
+        start: f64,
+        stop: f64,
+        first: &Arc<[f64]>,
+        dt: &mut f64,
+    ) -> Result<DenseStep> {
+        let limit = c.next_break(start).unwrap_or(stop).min(stop);
+        let charge = amg_norm(&c.charges(first)?)?;
+        let flow = c.flow(start, first)?;
+        loop {
+            let mut end = (start + *dt).min(limit);
+            if limit - end <= 8. * f64::EPSILON * limit {
+                end = limit;
+            } else if limit - end < 0.5 * *dt {
+                // Split the remainder evenly. A tiny tail at a source
+                // corner would lose the capacitor current to cancellation.
+                end = start + 0.5 * (limit - start);
+            }
+            let h = end - start;
+            let tm = start + GAMMA * h;
+            if !(start < tm && tm < end) {
+                return Err("unresolvable AMG time step. Check source breakpoints".into());
+            }
+            // Both TR-BDF2 stages use G + alpha C. Keep absolute
+            // voltages so AMG certifies KCL on the physical branches.
+            let alpha = amg_finite(2. / (GAMMA * h), "stage coefficient")?;
+            let mut history: Vec<_> = first.iter().map(|v| -alpha * v).collect();
+            let mut rhs = c.emir_injection(tm)?;
+            for (i, f) in rhs.iter_mut().zip(&flow) {
+                *i -= f; // C v'(start) = injection - G v(start)
+            }
+            // Tighten the residual when capacitor history dominates the RHS.
+            let forcing = amg_norm(&rhs)?;
+            let scale = amg_finite(alpha * charge, "history norm")?;
+            let tol = if forcing < scale {
+                (1e-12 * (forcing / scale)).max(1e-14)
+            } else {
+                1e-12
+            };
+            let stage = self.solve(alpha, &rhs, &history, tol)?;
+            let weight = 1. / (GAMMA * (2. - GAMMA));
+            for ((q, &v), &m) in history.iter_mut().zip(first.iter()).zip(&stage) {
+                *q = -alpha * (v + weight * (m - v));
+            }
+            let last = self.solve(alpha, &c.emir_injection(end)?, &history, tol)?;
+            // Resolve curvature before using the dense polynomial for EM.
+            let error = amg_step_error(config, first, &stage, &last)?;
+            if error > 1. {
+                *dt = 0.5 * h;
+                if *dt < config.min_step {
+                    return Err("AMG step below minimum. Check RC and source times".into());
+                }
+                continue;
+            }
+            if error < 0.125 {
+                *dt = (2. * h).min(config.max_step);
+            }
+            return Ok(DenseStep {
+                start,
+                end,
+                first: first.clone(),
+                middle: GAMMA,
+                stage,
+                last: last.into(),
+                method: Method::TrBdf2,
+            });
+        }
+    }
+}
+
 fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Status, String)> {
     let path = Path::new(
         flags
@@ -169,7 +472,15 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
     if flags.get("--reduction").is_some_and(|s| s != "none") {
         return Err(crate::Exit::Usage.error("EM requires --reduction none"));
     }
-    let deck = crate::deck::load_deck(path, flags)?;
+    let use_amg = flags.get("--solver").is_some_and(|s| s == "amg");
+    if use_amg && flags.contains_key("--thermal-audit") {
+        return Err(crate::Exit::Usage.error("--thermal-audit requires auto or direct"));
+    }
+    let (deck, biases) = if use_amg {
+        amg_deck(path, flags)?
+    } else {
+        (crate::deck::load_deck(path, flags)?, BTreeMap::new())
+    };
     let input = |key: &str| flags.get(key).map(|s| crate::number(key, s)).transpose();
     let rth = input("--rth-wire")?;
     let tile = input("--tile-k")?.unwrap_or(0.);
@@ -185,6 +496,9 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
     builder.wire_tc1(tc)?;
     let mut c = deck.finish_circuit(builder)?;
     c.set_osdi_workers(workers);
+    let mut grid = use_amg
+        .then(|| Grid::new(&deck, &c, workers, biases))
+        .transpose()?;
     let resistances = deck.resistances(&c)?;
     resistances.check_implicit_dc(&c)?;
     let mut status = Status::Pass;
@@ -203,6 +517,14 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
     let map = rc.wires.as_ref().ok_or("missing extraction provenance")?;
     if map.archived_eliminations() != 0 {
         return Err("EM requires unreduced extraction".into());
+    }
+    if use_amg
+        && map
+            .records
+            .iter()
+            .any(|r| r.kind != "R" && !finite_positive(r.nominal_value))
+    {
+        return Err("AMG needs finite positive capacitances. Check --parasitics".into());
     }
     let records: Vec<_> = map
         .records
@@ -224,6 +546,15 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
         .iter()
         .map(|(r, (p, n))| (*p, *n, r.nominal_value))
         .collect();
+    if use_amg
+        && edges
+            .iter()
+            .any(|(p, n, r)| p == n || !(r.is_finite() && *r > 0.))
+    {
+        return Err(
+            "AMG needs finite positive resistors with distinct ends. Check --parasitics".into(),
+        );
+    }
     let mut traces = c.wire_traces(&edges);
     drop(edges);
     let limits = match flags.get("--limits") {
@@ -246,7 +577,7 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
                 .copied()
                 .unwrap_or_default()
                 .map(|l| l.zip(width).map(|(l, w)| l * w));
-            if amps.iter().flatten().any(|&a| !a.is_finite() || a <= 0.) {
+            if amps.iter().flatten().any(|&a| !finite_positive(a)) {
                 return Err(format!(
                     "unrepresentable EM limit for layer {layer} at segment {} (line {})",
                     seg.segment_id, seg.line
@@ -268,6 +599,41 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
         let mut config = deck.transient_config()?;
         config.osdi_workers = workers;
         config.backend = Backend::Auto;
+        enum Engine<'a> {
+            Direct(&'a mut zams_solve::Simulator),
+            Amg(&'a mut Grid, Arc<[f64]>, f64),
+        }
+        let mut initial = None;
+        if let Some(g) = &mut grid {
+            if deck.uic
+                || !deck.ic.is_empty()
+                || !c.capacitor_ics().is_empty()
+                || deck.options.contains_key("method") && config.method != Method::TrBdf2
+            {
+                return Err("--solver amg uses TR-BDF2 from DC. Use --solver direct for other methods or initial conditions".into());
+            }
+            if ![
+                config.atol,
+                config.rtol,
+                config.min_step,
+                config.initial_step,
+                config.max_step,
+                stop,
+            ]
+            .into_iter()
+            .all(finite_positive)
+            {
+                return Err("AMG needs finite positive step controls and tolerances".into());
+            }
+            config.max_step = config.max_step.min((64. * g.source_rate).recip());
+            if c.next_pulse_reset(0.).is_some_and(|t| t <= stop)
+                || config.max_step < config.min_step
+            {
+                return Err("--solver amg requires continuous, time-resolvable current sources starting at DC. Use --solver direct".into());
+            }
+            let x = g.dc(&c, true)?;
+            initial = Some((g, Arc::<[f64]>::from(x)));
+        }
         let refinement = c.peak_refinement();
         // Halve the *observed* maximum step, since a source bandwidth
         // cap can be much smaller than the deck's requested print step.
@@ -278,12 +644,17 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
         // condition across all meshes, including discontinuity limits.
         let mut constant = c.max_source_frequency() == 0.;
         for level in 0..=7 {
-            let mut sim =
-                crate::sim::start_transient(&deck, c.clone(), config.clone(), &resistances)?;
+            let mut sim;
+            let mut engine = if let Some((g, x)) = &mut initial {
+                Engine::Amg(g, x.clone(), config.initial_step.min(config.max_step))
+            } else {
+                sim = crate::sim::start_transient(&deck, c.clone(), config.clone(), &resistances)?;
+                Engine::Direct(&mut sim)
+            };
             traces.clone_from(&empty);
             bounce = 0.;
             let mut replay = None;
-            if let Some(method) = refinement {
+            if let (Some(method), Engine::Direct(sim)) = (refinement, &engine) {
                 let mut fine = traces.clone();
                 let result = sim.replay_peaks(stop, |step, right| {
                     for trace in &mut fine {
@@ -308,24 +679,44 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
             let mut steps = 0;
             resolved = stop > 0.;
             let mut widest = 0_f64;
-            while sim.time < stop {
+            let mut time = 0.;
+            while time < stop {
                 steps += 1;
-                resolved &= sim.emir_time_resolved();
-                let (step, _) = sim.step(sim.emir_step_limit(stop))?;
+                let (step, right) = match &mut engine {
+                    Engine::Direct(sim) => {
+                        resolved &= sim.emir_time_resolved();
+                        let (step, _) = sim.step(sim.emir_step_limit(stop))?;
+                        resistances.check_endpoint(sim, &step)?;
+                        gamma = gamma.max(sim.stats.last_linear.gamma_dim);
+                        time = sim.time;
+                        (step, &sim.x)
+                    }
+                    Engine::Amg(g, x, dt) => {
+                        let step = g.step(&c, &config, time, stop, x, dt)?;
+                        // Both stages and the curvature test passed. A forced
+                        // corner can still leave less than a resolvable step.
+                        let h = step.end - step.start;
+                        resolved &= h >= config.min_step
+                            && step.end <= time + config.max_step + 8. * f64::EPSILON * step.end;
+                        time = step.end;
+                        *x = step.last.clone();
+                        (step, &*x)
+                    }
+                };
                 widest = widest.max(step.end - step.start);
-                resistances.check_endpoint(&sim, &step)?;
                 if constant {
                     constant = step.first == step.last
-                        && step.first == sim.x
+                        && step.first == *right
                         && (step.stage.is_empty() || step.first.as_ref() == step.stage.as_slice());
                 }
-                gamma = gamma.max(sim.stats.last_linear.gamma_dim);
                 for trace in &mut traces {
-                    trace.observe(&step, &sim.x, pad);
+                    trace.observe(&step, right, pad);
                 }
-                bounce = bounce.max(zams_solve::emir::peak_voltage(
-                    &step, &sim.x, ground, GROUND,
-                ));
+                let peak = zams_solve::emir::peak_voltage(&step, right, ground, GROUND);
+                if use_amg {
+                    amg_finite(peak, "ground bounce voltage")?;
+                }
+                bounce = bounce.max(peak);
             }
             if let Some((result, fine)) = replay {
                 for (coarse, refined) in traces.iter_mut().zip(fine) {
@@ -336,11 +727,20 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
             for (i, t) in traces.iter().enumerate() {
                 // Refinement cannot recover a voltage drop lost to roundoff,
                 // even when the trajectory is constant across all meshes.
+                if use_amg {
+                    amg_finite(t.cancellation_a, "current uncertainty")?;
+                    amg_finite(t.peak, "peak current")?;
+                    amg_finite(t.drop_v, "voltage drop")?;
+                }
                 uncertainty[i] = [t.cancellation_a; 3];
                 if !resolved {
                     continue;
                 }
                 let (avg, rms) = t.moments(stop);
+                if use_amg {
+                    amg_finite(avg, "average current")?;
+                    amg_finite(rms, "RMS current")?;
+                }
                 let now = [avg, rms, t.peak];
                 // Bound the signed difference before taking the magnitude.
                 // A safety factor covers first-order convergence and motion
@@ -350,6 +750,11 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
                         4. * (now[j] - previous[i][j]).abs()
                             + (64. * f64::EPSILON * t.peak).max(t.cancellation_a)
                     });
+                    if use_amg {
+                        for delta in uncertainty[i] {
+                            amg_finite(delta, "refinement error")?;
+                        }
+                    }
                 }
                 straddles[i] = interval_verdict(now.map(Some), thresholds[i], true, uncertainty[i])
                     == Status::Inconclusive;
@@ -373,8 +778,11 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
         // interval straddles the limit. Other wires keep their own bounds.
         time_resolved = resolved && !straddles.contains(&true);
     } else {
-        let x = c.operating_point(None, None, &Backend::Auto)?;
-        if x.len() >= 100_000 {
+        let x = match &mut grid {
+            Some(g) => g.dc(&c, false)?,
+            None => c.operating_point(None, None, &Backend::Auto)?,
+        };
+        if grid.is_none() && x.len() >= 100_000 {
             gamma = zams_solve::linear::LinearLu::factor(
                 &c.jacobians(0., &x)?.0,
                 &Backend::Auto,
@@ -386,6 +794,17 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
         bounce = zams_solve::voltage(&x, ground).abs();
         dc = Some(x);
     }
+    let gamma = if let Some(g) = grid {
+        write!(
+            out,
+            r#""solver":"amg","amg_stats":{{"v_cycles":{},"max_relative_residual":{}}},"#,
+            g.cycles, g.residual
+        )?;
+        // gamma_dim measures a direct LU partition border.
+        "null".to_owned()
+    } else {
+        gamma.to_string()
+    };
     write!(
         out,
         r#""file":{},"gamma_dim":{gamma},"time_resolved":{time_resolved},"ground_bounce_v":{},"segments":["#,
@@ -394,7 +813,7 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
     )?;
     for (idx, ((seg, (p, n)), trace)) in records.into_iter().zip(traces).enumerate() {
         let r = seg.nominal_value;
-        let (avg, rms, peak, drop) = if r <= 0. || p == n {
+        let (avg, rms, peak, drop) = if !finite_positive(r) || p == n {
             (None, None, None, None)
         } else if let Some(x) = &dc {
             let (i, v) = trace.dc(x, pad);
@@ -408,6 +827,11 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
         let dt = rms
             .zip(rth)
             .map(|(i, k)| tile + i * i * r * (1. + tc * tile) * k);
+        if use_amg {
+            for value in [avg, rms, peak, drop, dt].into_iter().flatten() {
+                amg_finite(value, "segment result")?;
+            }
+        }
         let valid = (resolved || grade_refined)
             && drop.is_some_and(f64::is_finite)
             && bounce.is_finite()
@@ -504,6 +928,7 @@ pub(super) fn run(args: Vec<String>) -> Result<ExitCode> {
             "--tile-k",
             "--tc1",
             "--threads",
+            "--solver",
             "--osdi",
             "--thermal-audit",
             "--json",
@@ -527,12 +952,19 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
   --thermal-audit  Polish DC and check native device power balance
   --osdi FILE      Load a trusted model library
   --threads N      Solver workers (default 20)
+  --solver auto|direct|amg  Default auto. AMG uses grounded nodal RC, current sources and TR-BDF2
   --reduction none Preserve original segments (only supported mode)
   --peak-basis refined  Grade observed nonlinear peaks without certifying time resolution
   --json           Emit zams.result/2 with located segment checks"
         )?;
         return Ok(ExitCode::SUCCESS);
     };
+    if let Some(s) = flags.get("--solver") {
+        if !matches!(s.as_str(), "auto" | "direct" | "amg") {
+            return Err(crate::Exit::Usage
+                .error(format!("--solver requires auto, direct or amg, got {s:?}")));
+        }
+    }
     if flags.get("--peak-basis").is_some_and(|v| v != "refined") {
         return Err("--peak-basis requires refined".into());
     }
@@ -567,8 +999,327 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../zams-solve/tests/support/json.rs"]
+mod json;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    fn grid(side: usize) -> Result<(crate::Scratch, Flags)> {
+        let dir = crate::Scratch::new()?;
+        let path = |name| dir.0.join(name).display().to_string();
+        let mut wires = String::new();
+        for i in 0..side * side {
+            if i % side != 0 {
+                writeln!(wires, "Rh{i} n{i} n{} 0.1 W=1u layer=M1", i - 1)?;
+            }
+            if i >= side {
+                writeln!(wires, "Rv{i} n{i} n{} 0.2 W=1u layer=M1", i - side)?;
+            }
+        }
+        fs::write(path("grid.dspf"), wires)?;
+        let flags = Flags::from([
+            ("--netlist".into(), path("grid.sp")),
+            ("--parasitics".into(), path("grid.dspf")),
+            ("--spef".into(), String::new()),
+            ("--limits".into(), path("rules.toml")),
+            ("--pad".into(), "n0".into()),
+            ("--ground".into(), "ret".into()),
+        ]);
+        Ok((dir, flags))
+    }
+
+    fn loaded_grid(analysis: &str) -> Result<(crate::Scratch, Flags)> {
+        // Exceed the 256-row coarse solve so both comparisons exercise V-cycles.
+        let (dir, flags) = grid(17)?;
+        let mut deck = String::from("Grid\nRpad n0 0 0.4\nRret ret 0 1\nCret ret 0 100p\n");
+        for i in 0..289 {
+            writeln!(
+                deck,
+                "I{i} n{i} ret pwl(0 2u 5p 5u 10p 1u)\nC{i} n{i} 0 10p"
+            )?;
+        }
+        fs::write(&flags["--netlist"], format!("{deck}{analysis}\n.end\n"))?;
+        Ok((dir, flags))
+    }
+
+    fn compare(flags: &Flags, expected: Status) -> Result<(json::Json, json::Json)> {
+        let solve = |solver: &str| {
+            let mut f = flags.clone();
+            f.insert("--solver".into(), solver.into());
+            analyze(&f, 1, &mut 0)
+        };
+        let direct = solve("direct")?;
+        assert_eq!(direct, analyze(flags, 1, &mut 0)?);
+        assert_eq!(direct, solve("auto")?);
+        assert!(!direct.1.contains(r#""solver":"#));
+        let amg = solve("amg")?;
+        assert_eq!((direct.0, amg.0), (expected, expected));
+        let (a, b) = (json::parse(&direct.1), json::parse(&amg.1));
+        assert_eq!(b["solver"].string(), "amg");
+        assert!(matches!(b["gamma_dim"], json::Json::Null));
+        assert!(b["amg_stats"]["v_cycles"].number() > 1.);
+        assert!(b["amg_stats"]["max_relative_residual"].number() <= 1e-12);
+        assert_eq!(a["segments"].array().len(), 544);
+        assert_eq!(b["segments"].array().len(), 544);
+        Ok((a, b))
+    }
+
+    fn close(a: f64, b: f64, rtol: f64) {
+        assert!(
+            a.is_finite() && b.is_finite() && (a == b || (a - b).abs() < rtol * a.abs()),
+            "{a} vs {b} at relative tolerance {rtol}"
+        );
+    }
+
+    #[test]
+    fn amg_grid_matches_direct() -> Result<()> {
+        let (_dir, flags) = loaded_grid(".tran 0.05p 10p")?;
+        for (limit, expected) in [(1., Status::Pass), (0.1, Status::Fail)] {
+            let l = format!("\"{limit} mA/um\"");
+            let rule = format!("[M1]\navg={l}\nrms={l}\npeak={l}\n");
+            fs::write(&flags["--limits"], rule)?;
+            let (a, b) = compare(&flags, expected)?;
+            assert!(matches!(b["time_resolved"], json::Json::True));
+            close(
+                a["ground_bounce_v"].number(),
+                b["ground_bounce_v"].number(),
+                1e-8,
+            );
+            let (left, right) = (a["segments"].array(), b["segments"].array());
+            for (p, q) in left.iter().zip(right) {
+                assert_eq!(p["segment_id"].string(), q["segment_id"].string());
+                assert_eq!(p["status"].string(), q["status"].string());
+                for key in ["i_avg_a", "i_rms_a", "i_peak_a", "v_drop_v"] {
+                    close(p[key].number(), q[key].number(), 1e-8);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn amg_dc_matches_direct() -> Result<()> {
+        let (_dir, flags) = loaded_grid("")?;
+        fs::write(&flags["--limits"], "[M1]\navg=\"0.1 mA/um\"\n")?;
+        let (a, b) = compare(&flags, Status::Fail)?;
+        assert!(matches!(b["time_resolved"], json::Json::False));
+        close(289. * 2e-6, a["ground_bounce_v"].number(), 1e-9);
+        close(
+            a["ground_bounce_v"].number(),
+            b["ground_bounce_v"].number(),
+            1e-9,
+        );
+        for (p, q) in a["segments"].array().iter().zip(b["segments"].array()) {
+            assert_eq!(p["segment_id"].string(), q["segment_id"].string());
+            assert_eq!(p["status"].string(), q["status"].string());
+            close(p["i_avg_a"].number(), q["i_avg_a"].number(), 1e-9);
+            close(p["v_drop_v"].number(), q["v_drop_v"].number(), 1e-9);
+            assert!(matches!(q["i_rms_a"], json::Json::Null));
+            assert!(matches!(q["i_peak_a"], json::Json::Null));
+        }
+        Ok(())
+    }
+
+    fn small_grid() -> Result<(crate::Scratch, Flags)> {
+        let (dir, mut flags) = grid(2)?;
+        flags.insert("--solver".into(), "amg".into());
+        fs::write(
+            &flags["--limits"],
+            "[M1]\navg=\"5 mA/um\"\nrms=\"5 mA/um\"\npeak=\"5 mA/um\"\n",
+        )?;
+        Ok((dir, flags))
+    }
+
+    fn small_run(flags: &Flags, cards: &str) -> Result<(Status, String)> {
+        fs::write(
+            &flags["--netlist"],
+            format!("Grid\nRpad n0 0 1\nRret ret 0 2\nI1 n2 ret {cards}\n.end\n"),
+        )?;
+        analyze(flags, 1, &mut 0)
+    }
+
+    fn reject(flags: &Flags, cards: &str, reason: &str) {
+        let err = small_run(flags, cards).unwrap_err();
+        assert!(err.to_string().contains(reason), "{cards}: {err}");
+    }
+
+    #[test]
+    fn amg_rejects_bad_solver_and_unsupported_grids() -> Result<()> {
+        let err = run(vec!["--solver".into(), "bogus".into()]).unwrap_err();
+        assert_eq!(crate::outcome::classify(err.as_ref()), crate::Exit::Usage);
+        assert!(err.to_string().contains("bogus"));
+        let (_dir, mut flags) = small_grid()?;
+        for device in [
+            "D1 n1 0 dd\n.model dd d",
+            "M1 n1 n2 0 0 nm\n.model nm nmos(level=1)",
+            "L1 n1 0 1n",
+            "R1 f g 1\nC1 f 0 1p",
+            "V1 n1 0 1",
+            "E1 n1 0 n2 0 1",
+            "G1 n1 0 n2 0 1m",
+            "Vctrl sense 0 0\nF1 n1 0 Vctrl 1",
+            "Vctrl sense 0 0\nH1 n1 0 Vctrl 1",
+            "B1 n1 0 I=V(n2)*1m",
+        ] {
+            for analysis in ["", ".tran 1p 10p"] {
+                reject(
+                    &flags,
+                    &format!("1m\n{device}\n{analysis}"),
+                    "grounded linear RC",
+                );
+            }
+        }
+        flags.insert("--thermal-audit".into(), String::new());
+        let err = small_run(&flags, "1m").unwrap_err();
+        assert_eq!(crate::outcome::classify(err.as_ref()), crate::Exit::Usage);
+        assert!(err
+            .to_string()
+            .contains("--thermal-audit requires auto or direct"));
+        Ok(())
+    }
+
+    #[test]
+    fn amg_rejects_invalid_components_and_levels() -> Result<()> {
+        let (_dir, flags) = small_grid()?;
+        for (cards, reason) in [
+            ("1m\nR1 n1 0 0", "grounded linear RC"),
+            ("1m\nR1 n1 0 NaN", "non-finite"),
+            ("1m\nC1 n1 0 0", "finite positive"),
+            ("1m\nC1 n1 0 NaN", "non-finite"),
+            ("0", "finite positive"),
+            ("-1m", "finite positive"),
+            ("NaN", "non-finite"),
+            ("pwl(0 1m 1p NaN)\n.tran 1p 10p", "non-finite"),
+            ("pulse(1m NaN 0 1p 1p 2p 5p)\n.tran 1p 10p", "non-finite"),
+            ("pwl(0 1m 1p 0)\n.tran 1p 10p", "finite positive"),
+            (
+                "pulse(1m -1m 0 1p 1p 2p 5p)\n.tran 1p 10p",
+                "finite positive",
+            ),
+        ] {
+            reject(&flags, cards, reason);
+        }
+        let wires = fs::read_to_string(&flags["--parasitics"])?;
+        for (card, reason) in [
+            ("Rbad n1 n3 0", "invalid parasitic RC"),
+            ("Rbad n1 n3 NaN", "non-finite"),
+            ("Rbad n1 n1 1", "distinct ends"),
+            ("Cbad n1 0 0", "finite positive capacitances"),
+            ("Cbad n1 n3 0", "finite positive capacitances"),
+            ("Cbad n1 0 NaN", "non-finite"),
+        ] {
+            fs::write(&flags["--parasitics"], format!("{wires}{card}\n"))?;
+            reject(&flags, "1m", reason);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn amg_rejects_unsupported_transient_options() -> Result<()> {
+        let (_dir, flags) = small_grid()?;
+        reject(&flags, "1m\n.tran 1p 10p uic", ".tran UIC");
+        for analysis in [
+            ".ic V(n1)=1m\n.tran 1p 10p",
+            "C1 n1 0 1p ic=1m\n.tran 1p 10p",
+            ".option method=gear\n.tran 1p 10p",
+        ] {
+            reject(&flags, &format!("1m\n{analysis}"), "TR-BDF2 from DC");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn amg_rejects_nonfinite_and_unconverged_results() -> Result<()> {
+        let options = amg::Options::default();
+        let solution = |v, relative_residual, relative_kcl| amg::Solution {
+            voltage: vec![1., v, 0.],
+            currents: vec![],
+            iterations: 1,
+            relative_residual,
+            relative_kcl,
+        };
+        check_amg_solution(&solution(0., options.tol_r, options.tol_i), options)?;
+        assert!(check_amg_solution(&solution(0., options.tol_r.next_up(), 0.), options).is_err());
+        assert!(check_amg_solution(&solution(0., 0., options.tol_i.next_up()), options).is_err());
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for x in [
+                solution(bad, 0., 0.),
+                solution(0., bad, 0.),
+                solution(0., 0., bad),
+            ] {
+                let err = check_amg_solution(&x, options).unwrap_err();
+                assert_eq!(crate::outcome::classify(err.as_ref()), crate::Exit::Exec);
+            }
+            assert!(amg_norm(&[1., bad, 2.]).is_err());
+            assert!(amg_step_error(&Config::default(), &[0.], &[bad], &[0.]).is_err());
+        }
+        // The two subtractions overflow before the defect is normalized.
+        let huge = f64::MAX;
+        let err = amg_step_error(&Config::default(), &[huge], &[-huge], &[-huge]).unwrap_err();
+        assert!(err.to_string().contains("non-finite step error"));
+        Ok(())
+    }
+
+    #[test]
+    fn amg_rejects_discontinuities_and_mismatched_dc() -> Result<()> {
+        let (_dir, flags) = small_grid()?;
+        for (wave, reason) in [
+            ("pulse(1m 2m 0 1p 1p 8p 5p)", "time-resolvable"),
+            ("pulse(1m 2m 0 1p 1p 10p 10p)", "time-resolvable"),
+            ("sin(1m 0.1m 1e22)", "time-resolvable"),
+            ("pwl(0 1m 0 2m 5p 3m)", "unsupported AMG waveform"),
+            ("pwl(0 1m 5p 2m 5p 1m)", "unsupported AMG waveform"),
+            ("pwl(0 1m 5p 2m) r=0", "unsupported AMG waveform"),
+            ("exp(1m 2m 1p 1p 5p 1p)", "unsupported AMG waveform"),
+            (
+                "dc 2m pulse(1m 2m 0 1p 1p 2p 5p)",
+                "continuous start from DC",
+            ),
+            ("pwl(0 1m 5p 2m) dc 2m", "continuous start from DC"),
+            // The aggregate injection is unchanged, but both sources jump.
+            (
+                "dc 2m pwl(0 1m 5p 2m)\nI2 ret n2 dc 2m pwl(0 1m 5p 2m)",
+                "continuous start from DC",
+            ),
+        ] {
+            reject(&flags, &format!("{wave}\n.tran 1p 10p"), reason);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn amg_resolution_tracks_accepted_steps() -> Result<()> {
+        let (_dir, flags) = small_grid()?;
+        for source in ["dc 1m pulse(1m 2m 0 1p 1p 2p 5p)", "dc 1m pwl(0 1m 5p 2m)"] {
+            let (status, report) = small_run(&flags, &format!("{source}\n.tran 1p 10p"))?;
+            assert_eq!(status, Status::Pass);
+            let report = json::parse(&report);
+            assert!(matches!(report["time_resolved"], json::Json::True));
+            close(0.004, report["ground_bounce_v"].number(), 1e-9);
+        }
+        let (status, report) = small_run(&flags, "pwl(0 1m 1e-22 2m 1p 3m)\n.tran 1p 10p")?;
+        assert_eq!(status, Status::Unknown);
+        assert!(matches!(
+            json::parse(&report)["time_resolved"],
+            json::Json::False
+        ));
+
+        // Equal opposing loads need no V-cycles and yield exactly zero.
+        let (status, report) = small_run(&flags, "1m\nI2 ret n2 1m\n.tran 1p 10p")?;
+        assert_eq!(status, Status::Pass);
+        let report = json::parse(&report);
+        close(0., report["ground_bounce_v"].number(), 1e-9);
+        assert_eq!(report["amg_stats"]["v_cycles"].number(), 0.);
+        for segment in report["segments"].array() {
+            close(0., segment["i_avg_a"].number(), 1e-9);
+        }
+        Ok(())
+    }
+
     #[test]
     fn strict_em_limits() {
         for value in [
