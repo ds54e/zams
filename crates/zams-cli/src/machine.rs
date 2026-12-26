@@ -2,6 +2,7 @@
 //! validated document. Keep numeric tokens verbatim (in particular u64 hashes).
 use crate::wave::raw::Destination;
 use crate::{
+    cli_support::regular_output_path,
     outcome::{self, Outcome},
     quoted, Exit, Result,
 };
@@ -9,7 +10,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
 use zams_cli::cosim_config::reader::Json;
-use zams_cli::publish::regular_output_path;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FileKind {
@@ -77,6 +77,72 @@ fn power_fsm_input(args: &[String]) -> Option<usize> {
     (command == "study" && sub == "power-fsm").then_some(i + 1)
 }
 
+// Early error reports and the normal parser must protect the same operands.
+// Canonicalize existing inputs (including links), and reserve missing file
+// operands by their resolved parent without treating every flag value as a path.
+fn conflicts(args: &[String], skip: Option<usize>, reserved: impl Fn(&Path) -> bool) -> bool {
+    let matches = |name: &str, file: bool| {
+        let path = Path::new(name);
+        match path.canonicalize() {
+            Ok(key) => reserved(&key),
+            Err(e) if file && e.kind() == std::io::ErrorKind::NotFound => {
+                regular_output_path(path).is_ok_and(|key| reserved(&key))
+            }
+            Err(_) => false,
+        }
+    };
+    let mut words = args.iter().enumerate().filter(|(_, s)| *s != "--json");
+    let command = words.next().map_or("", |(_, s)| s.as_str());
+    let first = words.next();
+    let subcommand = first.map_or("", |(_, s)| s.as_str());
+    let wave_file = words
+        .next()
+        .filter(|_| command == "wave" && subcommand == "query")
+        .map(|(i, _)| i);
+    args.iter().enumerate().any(|(i, arg)| {
+        if Some(i) == skip {
+            return false;
+        }
+        let flag = i.checked_sub(1).map_or("", |j| args[j].as_str());
+        if flag == "--osdi" {
+            return crate::osdi_paths(arg).any(|p| matches(p, true));
+        }
+        let deck = |name: &str| matches(&crate::cards::deck_name(Path::new("."), name), true);
+        if flag == "--corner" && command == "study" && matches!(subcommand, "sim" | "pss") {
+            if let Ok((_, path)) = crate::pvt::parse_corner(arg, &mut BTreeSet::new()) {
+                return deck(&path);
+            }
+        }
+        if matches!(flag, "--netlist" | "--parasitics" | "--dspf")
+            || first.is_some_and(|(index, _)| index == i)
+                && crate::DECK_GRAMMAR.positional(command, arg).is_some()
+        {
+            return deck(arg);
+        }
+        matches(
+            arg,
+            wave_file == Some(i)
+                || flag.ends_with("-out")
+                || matches!(
+                    flag,
+                    "-o" | "--out"
+                        | "-r"
+                        | "--save-state"
+                        | "--touchstone"
+                        | "--wave-in"
+                        | "--restart"
+                        | "--restore"
+                        | "--config"
+                        | "--manifest"
+                        | "--typed-vams"
+                        | "--vams"
+                        | "--events"
+                        | "--observe"
+                ),
+        )
+    })
+}
+
 // Discover destinations before parsing so even early usage errors replace
 // stale reports. Never publish over another argument naming the same input.
 pub fn capture_files(args: &[String]) -> (bool, Vec<std::path::PathBuf>) {
@@ -123,12 +189,17 @@ pub fn capture_files(args: &[String]) -> (bool, Vec<std::path::PathBuf>) {
         if kind != FileKind::Json || value.starts_with('-') || value.trim().is_empty() {
             continue;
         }
+        // main inspects lossy argv before the real parser rejects non-UTF-8.
+        // Never write to a different file containing a replacement character.
+        if value.contains(char::REPLACEMENT_CHARACTER)
+            && std::env::args_os()
+                .nth(position + 1)
+                .is_some_and(|s| s.to_str().is_none())
+        {
+            continue;
+        }
         if let Ok(key) = regular_output_path(path) {
-            if !args
-                .iter()
-                .enumerate()
-                .any(|(j, a)| j != position && Path::new(a).canonicalize().is_ok_and(|v| v == key))
-            {
+            if !conflicts(args, Some(position), |p| p == key) {
                 reports.push(key);
             }
         }
@@ -257,13 +328,7 @@ pub fn prepare(args: &mut Vec<String>) -> Result<()> {
             result.push(arg)
         }
     }
-    if !files.is_empty()
-        && result.iter().any(|a| {
-            Path::new(a)
-                .canonicalize()
-                .is_ok_and(|p| files.contains(&p))
-        })
-    {
+    if !files.is_empty() && conflicts(&result, None, |p| files.contains(p)) {
         outcome::report().json_files.clear();
         return Err("output would overwrite input".into());
     }
@@ -335,6 +400,18 @@ fn entries<'a>(fields: impl IntoIterator<Item = (&'a String, &'a str)>) -> Strin
         .map(|(k, v)| format!("{}:{v}", quoted(k)))
         .collect::<Vec<_>>()
         .join(",")
+}
+
+// Supplemental fields bypass the command body reader. Admit exactly one
+// embedded value, preserving valid bytes (including large integers). A BOM
+// accepted at the start of a standalone document is invalid after a colon.
+fn report_value(value: &str) -> &str {
+    let mut j = Json::new(value, "report field");
+    if !value.starts_with('\u{feff}') && j.skip_value(80).is_ok() && j.rest().is_empty() {
+        value
+    } else {
+        "null"
+    }
 }
 fn unit(label: &str) -> String {
     let name = label.to_ascii_lowercase();
@@ -495,7 +572,12 @@ pub fn render(command: &str, body: &str, r: &Outcome, bounded: bool) -> Result<S
     let mut runs = Vec::new();
     let mut corner_checks = Vec::new();
     let mut failed = BTreeSet::new();
-    let mut summary = r.fields.clone();
+    let mut summary: Fields<'_> = r
+        .fields
+        .iter()
+        .map(|(k, v)| (k.clone(), report_value(v)))
+        .collect();
+    let plain;
     if text.starts_with('{') {
         let mut fields = object(text)?;
         if let Some(payload) = fields.get("payload").filter(|p| p.starts_with('{')) {
@@ -517,7 +599,10 @@ pub fn render(command: &str, body: &str, r: &Outcome, bounded: bool) -> Result<S
                             let mut check = object(check)?;
                             let index;
                             if let Some(local) = check.get("point").filter(|p| **p != "null") {
-                                let point = runs.len() + local.parse::<usize>()?;
+                                let point = runs
+                                    .len()
+                                    .checked_add(local.parse::<usize>()?)
+                                    .ok_or("corner point index overflow")?;
                                 if check.get("status") == Some(&r#""FAIL""#) {
                                     failed.insert(point);
                                 }
@@ -548,13 +633,12 @@ pub fn render(command: &str, body: &str, r: &Outcome, bounded: bool) -> Result<S
         {
             runs.push(run(command, 0, std::mem::take(&mut fields), bounded, r)?)
         }
-        for (k, v) in fields {
-            summary.insert(k, v.into());
-        }
+        summary.extend(fields);
     } else if text.starts_with('[') && array(text).is_ok() {
-        summary.insert("items".into(), text.into());
+        summary.insert("items".into(), text);
     } else if !text.is_empty() {
-        summary.insert("text".into(), quoted(text));
+        plain = quoted(text);
+        summary.insert("text".into(), &plain);
     }
     let total_rows = runs.len();
     let truncated = bounded && total_rows > 20;
@@ -578,9 +662,9 @@ pub fn render(command: &str, body: &str, r: &Outcome, bounded: bool) -> Result<S
         .chain(corner_checks)
         .collect::<Vec<_>>()
         .join(",");
-    let extra = entries(r.provenance.iter().map(|(k, v)| (k, v.as_str())));
+    let extra = entries(r.provenance.iter().map(|(k, v)| (k, report_value(v))));
     let sep = if extra.is_empty() { "" } else { "," };
-    let summary = entries(summary.iter().map(|(k, v)| (k, v.as_str())));
+    let summary = entries(summary.iter().map(|(k, v)| (k, *v)));
     Ok(format!(
         r#"{{"schema":"zams.result/2","command":{},"status":"{}","exit_code":{},"provenance":{{"zams_version":"{}","threads":{}{sep}{extra}}},"summary":{{{summary}}},"runs":[{}],"total_rows":{total_rows},"truncated":{truncated},"checks":[{checks}],"diagnostics":[{}],"artifacts":[{}]}}"#,
         quoted(command),
@@ -630,6 +714,12 @@ fn csv(text: &str) -> Result<String> {
 }
 
 fn publish(command: &str, text: &str) -> Result<()> {
+    fn recheck(path: &Path) -> Result<()> {
+        if regular_output_path(path)? != path {
+            return Err("output path changed".into());
+        }
+        Ok(())
+    }
     let (csv_files, json_files) = {
         let mut r = outcome::report();
         (
@@ -646,7 +736,7 @@ fn publish(command: &str, text: &str) -> Result<()> {
     {
         let data = csv(text)?;
         for path in csv_files {
-            let path = regular_output_path(&path)?;
+            recheck(&path)?;
             let mut dest = Destination::new(path.clone())?;
             dest.file.write_all(data.as_bytes())?;
             dest.file.flush()?;
@@ -657,18 +747,13 @@ fn publish(command: &str, text: &str) -> Result<()> {
     if !json_files.is_empty() {
         let doc = render(command, text, &outcome::report(), false)?;
         for path in json_files {
-            let path = regular_output_path(&path)?;
+            recheck(&path)?;
             let mut dest = Destination::new(path.clone())?;
             writeln!(dest.file, "{doc}")?;
             staged.push((path, dest));
         }
     }
-    crate::batch_plan::publish_staged(staged, |p| {
-        if regular_output_path(p)? != p {
-            return Err("output path changed".into());
-        }
-        Ok(())
-    })
+    crate::batch_plan::publish_staged(staged, recheck)
 }
 
 pub fn finish(command: &str) -> String {
@@ -690,6 +775,39 @@ pub fn finish(command: &str) -> String {
         r.record(Exit::Exec, &e.to_string());
         render(command, "", &r, true).expect("empty report")
     })
+}
+
+#[test]
+fn supplemental_values_and_check_uncertainty_are_safe_to_embed() {
+    let mut r = Outcome::default();
+    for (i, value) in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY]
+        .into_iter()
+        .enumerate()
+    {
+        let mut check = outcome::Check::new(i.to_string(), "timing", Exit::Inconclusive);
+        check.uncertainty = Some(value);
+        r.checks.push(check);
+        r.fields.insert(i.to_string(), value.to_string());
+    }
+    r.fields.insert("nested".into(), "[1,NaN]".into());
+    r.fields.insert("bom".into(), "\u{feff}2".into());
+    r.provenance
+        .insert("bad".into(), r#"1,"injected":2"#.into());
+    let valid = r#"["NaN",18446744073709551615,-0.00e+2]"#;
+    r.fields.insert("valid".into(), valid.into());
+    let text = render("sim", "", &r, false).unwrap();
+    let result = object(&text).unwrap();
+    let summary = object(result["summary"]).unwrap();
+    assert_eq!(summary["valid"], valid);
+    for key in ["0", "1", "2", "nested", "bom"] {
+        assert_eq!(summary[key], "null");
+    }
+    let provenance = object(result["provenance"]).unwrap();
+    assert_eq!(provenance["bad"], "null");
+    assert!(!provenance.contains_key("injected"));
+    for check in array(result["checks"]).unwrap() {
+        assert_eq!(object(check).unwrap()["uncertainty_s"], "null");
+    }
 }
 
 #[test]

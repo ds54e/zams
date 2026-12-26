@@ -161,9 +161,9 @@ impl Check {
     }
     pub fn json(&self) -> String {
         use crate::json_number as n;
-        let uncertainty = self
-            .uncertainty
-            .map_or(String::new(), |u| format!(",\"uncertainty_s\":{u}"));
+        let uncertainty = self.uncertainty.map_or_else(String::new, |u| {
+            format!(",\"uncertainty_s\":{}", n(Some(u)))
+        });
         format!(
             r#"{{"name":{},"kind":{},"status":"{}","binding":{},"value":{},"unit":{},"min":{},"max":{},"margin":{},"point":{},"t_s":{},"object":{},"reason":{}{uncertainty}{}}}"#,
             quoted(&self.name),
@@ -230,6 +230,16 @@ impl Outcome {
         self.diagnostic("INTERNAL", "error", "internal command panic");
     }
     pub fn diagnostic(&mut self, code: &str, severity: &str, message: &str) {
+        // The entry point also looks for orbit markers in the displayed
+        // error. A rejected operand cannot establish an orbit verdict.
+        if matches!(self.exit, Exit::Usage | Exit::Input | Exit::Output)
+            && crate::orbit_diagnostic(message).is_some_and(|(_, reason)| reason == code)
+        {
+            self.fields.remove("stability");
+            self.fields.remove("reason_code");
+            self.record(self.exit, message);
+            return;
+        }
         self.diagnostic_at(code, severity, Located::default(), message);
     }
     pub fn diagnostic_at(&mut self, code: &str, severity: &str, loc: Located<'_>, message: &str) {
@@ -300,24 +310,40 @@ pub fn phase(e: Exit) {
         *s.phase.lock().unwrap_or_else(|e| e.into_inner()) = e;
     }
 }
+fn diagnostic_exit(message: &str) -> Option<Exit> {
+    if message.contains("UNSUPPORTED_VAMS ") {
+        return Some(Exit::Input);
+    }
+    let (stability, _) = crate::orbit_diagnostic(message)?;
+    Some(if stability == "UNSTABLE" {
+        Exit::Exec
+    } else {
+        Exit::Inconclusive
+    })
+}
+
 pub fn classify(e: &(dyn std::error::Error + 'static)) -> Exit {
-    if e.to_string().contains("UNSUPPORTED_VAMS ") {
-        return Exit::Input;
-    }
-    // A measured Floquet violation is a failed check even when its
-    // diagnostic also carries the generic unstable-orbit reason code.
-    if matches!(e.downcast_ref::<CliError>(), Some(CliError(Exit::Fail, ..))) {
-        return Exit::Fail;
-    }
-    if let Some((stability, _)) = crate::orbit_diagnostic(&e.to_string()) {
-        return if stability == "UNSTABLE" {
-            Exit::Exec
-        } else {
-            Exit::Inconclusive
-        };
-    }
+    // Filenames and other operands can contain diagnostic keywords. Only
+    // generic execution errors need refinement (e.g. unresolved HB stability).
     if let Some(e) = e.downcast_ref::<CodedError>() {
         return e.exit;
+    }
+    if let Some(e) = e.downcast_ref::<CliError>() {
+        if e.0 != Exit::Exec {
+            return e.0;
+        }
+    }
+    let message = e.to_string();
+    if let Some(exit) = diagnostic_exit(&message) {
+        // Untyped path errors retain the current phase when the apparent
+        // solver diagnostic was supplied verbatim by the caller.
+        let echoed = std::env::args_os().skip(1).any(|arg| {
+            arg.to_str()
+                .is_some_and(|s| diagnostic_exit(s).is_some() && message.contains(s))
+        });
+        if !echoed {
+            return exit;
+        }
     }
     let mut cause = Some(e);
     while let Some(err) = cause {
@@ -430,7 +456,9 @@ fn exit_rank_all_pairs() {
 }
 
 pub fn limit(name: &str, kind: &'static str, value: Option<f64>, bound: f64, minimum: bool) {
-    let margin = value.map(|v| if minimum { v - bound } else { bound - v });
+    let margin = value
+        .filter(|v| v.is_finite() && bound.is_finite())
+        .map(|v| if minimum { v - bound } else { bound - v });
     let status = match margin {
         None => Exit::Inconclusive,
         Some(m) if m < 0. => Exit::Fail,
