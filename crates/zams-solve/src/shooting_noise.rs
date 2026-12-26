@@ -34,6 +34,8 @@ impl Circuit {
     ) -> Result<()> {
         let n = x.len();
         let mut injections = Vec::new();
+        // The strobe may be sampled only here. Validate even silent
+        // sources before deciding whether their transfer matters.
         for source in sources {
             if let Some(pair) = source.pair(n)? {
                 // In the high-frequency limit drain and induced gate are in
@@ -47,8 +49,7 @@ impl Circuit {
                         injections.push(vec![(self.noise_tape_row(row), 1.), (common, -1.)]);
                     }
                 }
-            } else if matches!(source.spectrum, NoiseSpectrum::White(p) if p > 0.) {
-                source.validate_rows(n)?;
+            } else if source.power_law(n)?.is_none() && source.white_density(n)? > 0. {
                 injections.push(
                     source
                         .rows
@@ -286,15 +287,16 @@ struct Trace {
     nodes: Vec<Node>,
     exp: f64,
     gains: Vec<Complex64>,
+    mean: ComplexSum,
 }
 
 impl Trace {
     // The discrete adjoint already includes the quadrature weights.
-    fn project(&self, phases: &[Complex64]) -> Complex64 {
+    fn project(&self, phases: impl IntoIterator<Item = Complex64>) -> Complex64 {
         self.gains
             .iter()
             .zip(phases)
-            .fold(Complex64::default(), |sum, (&g, &z)| sum + g * z)
+            .fold(Complex64::default(), |sum, (&g, z)| sum + g * z)
     }
 }
 
@@ -303,8 +305,9 @@ impl Trace {
 const CACHE_BYTES: usize = 16 << 20;
 
 // A forced average sweeps the carrier, but its harmonic grid and weighted
-// means depend only on the accepted mesh. Store the centered basis for the
-// first window. Frequencies outside that window use the same scalar kernel.
+// means depend only on the accepted mesh. Each mesh always uses either
+// the weighted harmonic basis or the centered stage basis for time averages.
+// Frequencies outside the cached window use the same scalar kernel.
 pub(super) struct FourierBasis {
     first: i64,
     values: Vec<Complex64>,
@@ -427,6 +430,7 @@ impl<'a> Projection<'a> {
                             nodes: source.rows.iter().map(|r| r.0).collect(),
                             exp: law.exp,
                             gains: Vec::new(),
+                            mean: ComplexSum::default(),
                         });
                     }
                     let trace = self
@@ -442,9 +446,12 @@ impl<'a> Projection<'a> {
                         })
                         .ok_or_else(|| error("inconsistent shooting 1/f sources"))?;
                     if let Some(drive) = drive {
-                        trace.gains.push(
-                            drive.gain(self.circuit, &source, weights).value() * law.pwr.sqrt(),
-                        );
+                        let gain =
+                            drive.gain(self.circuit, &source, weights).value() * law.pwr.sqrt();
+                        trace.gains.push(gain);
+                        if let Drive::Harmonic(_, fraction) = drive {
+                            trace.mean.add_product(gain, Complex64::new(fraction, 0.));
+                        }
                     }
                     index += 1;
                 } else {
@@ -599,7 +606,11 @@ impl<'a> Projection<'a> {
         let workers = crate::linear::workers_for(workers, values.len(), 4096);
         crate::linear::parallel_chunks(&mut values, n, workers, |start, row| {
             let k = first + (start / n) as i64;
-            if k != 0 {
+            if self.harmonic.is_some() {
+                for (z, &(t, w)) in row.iter_mut().zip(&self.times) {
+                    *z = phase(k as f64 * f0, t) * w;
+                }
+            } else if k != 0 {
                 self.centered(k as f64 * f0, row);
             }
         })?;
@@ -609,7 +620,7 @@ impl<'a> Projection<'a> {
     fn phase_bands(&self, workers: usize) -> Result<Option<PhaseBands>> {
         // Drain/gate correlation depends on the signed offset at every
         // sample, so it must still be evaluated inside the frequency loop.
-        if !self.pairs.is_empty() {
+        if !self.pairs.is_empty() || (self.times.is_empty() && !self.traces.is_empty()) {
             return Ok(None);
         }
         let count = self.traces.len();
@@ -649,12 +660,17 @@ impl<'a> Projection<'a> {
             bands.powers.chunks_mut(chunk * count),
             lanes,
             |i, rows| {
-                let mut phases = Vec::with_capacity(n);
+                let mut phases = Vec::new();
                 for (row, &shift) in rows.chunks_mut(count).zip(&bands.shifts[i * chunk..]) {
+                    let samples = self.times.iter().map(|&(t, _)| phase(0. + shift, t));
+                    if let [trace] = self.traces.as_slice() {
+                        row[0] = trace.project(samples).power();
+                        continue;
+                    }
                     phases.clear();
-                    phases.extend(self.times.iter().map(|&(t, _)| phase(0. + shift, t)));
+                    phases.extend(samples);
                     for (p, trace) in row.iter_mut().zip(&self.traces) {
-                        *p = trace.project(&phases).power();
+                        *p = trace.project(phases.iter().copied()).power();
                     }
                 }
                 Ok(())
@@ -677,16 +693,12 @@ impl<'a> Projection<'a> {
             return Err(error("unresolved shooting 1/f frequency at mesh Nyquist"));
         }
         let f0 = self.period.recip();
-        // Trace gains are fixed, while drain/gate gains depend on signed frequency.
-        let trace_means = self.harmonic.as_ref().map(|_| {
-            self.traces
-                .iter()
-                .map(|trace| self.period_mean(&|j| trace.gains[j]))
-                .collect::<Vec<_>>()
-        });
-        let average =
-            forced.filter(|(r, _)| self.harmonic.is_none() && *r == NoiseReadout::TimeAverage);
-        let carrier = average.map(|_| {
+        let n = self.times.len();
+        if n == 0 || !f0.is_finite() || !(self.max_step > 0. && self.max_step.is_finite()) {
+            return Err(error("invalid shooting noise grid"));
+        }
+        let average = forced.filter(|(r, _)| *r == NoiseReadout::TimeAverage);
+        let carrier = average.filter(|_| self.harmonic.is_none()).map(|_| {
             self.times
                 .iter()
                 .map(|&(t, _)| phase(hz, t))
@@ -701,39 +713,50 @@ impl<'a> Projection<'a> {
         } else {
             None
         };
-        let mut power = 0.;
-        let mut phases = Vec::with_capacity(self.times.len());
-        for k in self.window(demod_hz) {
+        let band = |k: i64, scratch: &mut Vec<_>, add: &mut dyn FnMut(bool, f64)| -> Result<()> {
             let shift = k as f64 * f0;
             let drive = demod_hz + shift;
             if drive.abs() * self.max_step >= 0.5 {
-                continue;
+                return Ok(());
             }
-            // The period mean integrates to zero at nonzero harmonics.
-            // Subtract it first to prevent leakage on a clipped mesh.
-            let remove_dc = self.harmonic.is_some() && k != 0;
-            phases.clear();
-            if self.harmonic.is_some() {
-                phases.extend(self.times.iter().map(|&(t, w)| phase(shift, t) * w));
+            // Borrow weighted harmonic rows and the unshifted carrier directly.
+            // Allocate scratch only for rows that actually need synthesis.
+            let cached = basis.and_then(|b| b.row(k, n));
+            let phases: &[Complex64] = if self.harmonic.is_some() {
+                cached.unwrap_or_else(|| {
+                    scratch.clear();
+                    scratch.extend(self.times.iter().map(|&(t, w)| phase(shift, t) * w));
+                    scratch
+                })
             } else if let Some(carrier) = &carrier {
-                // Stage gains already contain the widths and demodulation.
-                // Center the Fourier basis instead of the envelope. This
-                // removes the same DC leakage even for a stationary path
-                // embedded in a time-varying circuit.
                 if k == 0 {
-                    phases.extend_from_slice(carrier);
-                } else if let Some(row) = basis.and_then(|b| b.row(k, carrier.len())) {
-                    phases.extend(carrier.iter().zip(row).map(|(&base, &z)| base * z));
+                    carrier
+                } else if let Some(row) = cached {
+                    let samples = carrier.iter().zip(row).map(|(&base, &z)| base * z);
+                    // A single trace can consume the products in sample order.
+                    if let ([trace], []) = (self.traces.as_slice(), self.pairs.as_slice()) {
+                        let gain = trace.project(samples);
+                        add(false, gain.power().density(drive.abs(), trace.exp)?);
+                        return Ok(());
+                    }
+                    scratch.clear();
+                    scratch.extend(samples);
+                    scratch
                 } else {
-                    phases.resize(carrier.len(), Complex64::default());
-                    self.centered(shift, &mut phases);
-                    for (z, &base) in phases.iter_mut().zip(carrier) {
+                    scratch.resize(n, Complex64::default());
+                    self.centered(shift, scratch);
+                    for (z, &base) in scratch.iter_mut().zip(carrier) {
                         *z = base * *z;
                     }
+                    scratch
                 }
             } else {
-                phases.extend(self.times.iter().map(|&(t, _)| phase(drive, t)));
-            }
+                scratch.clear();
+                scratch.extend(self.times.iter().map(|&(t, _)| phase(drive, t)));
+                scratch
+            };
+            // Remove the weighted mean only at nonzero harmonics.
+            let remove_dc = self.harmonic.is_some() && k != 0;
             let project = |sample: &dyn Fn(usize) -> Complex64, mean: Option<Complex64>| {
                 let dc = if remove_dc {
                     mean.unwrap_or_else(|| self.period_mean(sample))
@@ -748,15 +771,69 @@ impl<'a> Projection<'a> {
             };
             let f = (hz + shift).abs();
             for pair in &self.pairs {
-                thermal += project(&|j| pair[j].at(hz + shift), None).norm2();
+                add(true, project(&|j| pair[j].at(hz + shift), None).norm2());
             }
-            for (i, trace) in self.traces.iter().enumerate() {
-                let gain = if let Some(means) = &trace_means {
-                    project(&|j| trace.gains[j], Some(means[i]))
+            for trace in &self.traces {
+                let gain = if self.harmonic.is_some() {
+                    project(&|j| trace.gains[j], Some(trace.mean.value()))
                 } else {
-                    trace.project(&phases)
+                    trace.project(phases.iter().copied())
                 };
-                power += gain.power().density(f, trace.exp)?;
+                add(false, gain.power().density(f, trace.exp)?);
+            }
+            Ok(())
+        };
+
+        // Time-varying meshes already parallelize offsets. For a constant
+        // pencil split the independent harmonics instead. Keep additions in
+        // band-major, source-minor order even with several correlated pairs.
+        let window = self.window(demod_hz);
+        let count = self.traces.len() + self.pairs.len();
+        let workers = average
+            .filter(|_| self.harmonic.is_some())
+            .map_or(1, |(_, m)| {
+                crate::linear::workers_for(m.workers, n.saturating_mul(window.size_hint().0), 4096)
+                    .min((CACHE_BYTES / size_of::<Complex64>() / n).max(1))
+            });
+        let mut power = 0.;
+        let mut accumulate = |white, value| {
+            if white {
+                thermal += value
+            } else {
+                power += value
+            }
+        };
+        const TILE: usize = 1024;
+        if workers == 1 || count > TILE {
+            let mut scratch = Vec::new();
+            for k in window {
+                band(k, &mut scratch, &mut accumulate)?;
+            }
+        } else {
+            for first in window.clone().step_by(TILE / count) {
+                let rows = (TILE / count).min(window.end().abs_diff(first) as usize + 1);
+                let mut values = [0.; TILE];
+                let values = &mut values[..rows * count];
+                let chunk = rows.div_ceil(workers);
+                crate::linear::parallel_indexed_jobs(
+                    values.chunks_mut(chunk * count),
+                    workers,
+                    |i, part| {
+                        let mut scratch = Vec::new();
+                        for (j, row) in part.chunks_mut(count).enumerate() {
+                            let mut out = row.iter_mut();
+                            band(first + (i * chunk + j) as i64, &mut scratch, &mut |_, v| {
+                                *out.next().unwrap() = v
+                            })?;
+                        }
+                        Ok(())
+                    },
+                )?;
+                for row in values.chunks(count) {
+                    for (i, &v) in row.iter().enumerate() {
+                        accumulate(i < self.pairs.len(), v);
+                    }
+                }
             }
         }
         Ok((thermal, power))

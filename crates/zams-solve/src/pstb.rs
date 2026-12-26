@@ -1,9 +1,9 @@
 //! Probe-based periodic stability on the accepted shooting mesh.
-use super::{ForcedOrbit, PacPoint, ShootingMesh};
+use super::{ForcedOrbit, ShootingMesh};
 use crate::{
     complex::{product_tail, ComplexSum},
     error,
-    linear::{parallel, Matrix},
+    linear::{parallel_jobs, Matrix},
     sparse_lu::{ComplexGpLu, CscPattern, NoiseAdjointScratch, SparseLuBackend},
     Complex64 as Z, Node, Result, Source, StabilityPoint,
 };
@@ -38,6 +38,16 @@ struct PencilWorkspace {
     values: Vec<Z>,
     work: Vec<Z>,
     noise: Option<Box<(Vec<Z>, NoiseAdjointScratch)>>,
+}
+
+impl PencilWorkspace {
+    fn solve(&mut self, rhs: &mut [Z]) -> Result<()> {
+        self.lu.solve(rhs, &mut self.work);
+        if rhs.iter().any(|z| !z.is_finite()) {
+            return Err(error("non-finite constant-pencil PAC response"));
+        }
+        Ok(())
+    }
 }
 
 impl PencilPool {
@@ -96,6 +106,17 @@ impl PencilPool {
         hz: f64,
         solve: impl FnOnce(&mut PencilWorkspace) -> Result<T>,
     ) -> Result<T> {
+        self.with_workspace(|ws| {
+            self.stamp(hz, &mut ws.values);
+            ws.lu.factor(&ws.values)?;
+            solve(ws)
+        })
+    }
+
+    fn with_workspace<T>(
+        &self,
+        solve: impl FnOnce(&mut PencilWorkspace) -> Result<T>,
+    ) -> Result<T> {
         // Only checkout and return run under the lock. Concurrent solves
         // share the symbolic analysis but own all numeric state.
         let idle = self.idle.lock().unwrap().pop();
@@ -108,9 +129,7 @@ impl PencilPool {
                 noise: None,
             },
         };
-        self.stamp(hz, &mut ws.values);
-        // Search for fresh pivots regardless of which frequency last used ws.
-        let result = ws.lu.factor(&ws.values).and_then(|()| solve(&mut ws));
+        let result = solve(&mut ws);
         let mut idle = self.idle.lock().unwrap();
         if idle.len() < 20 {
             idle.push(ws);
@@ -139,17 +158,17 @@ impl ConstantPencil {
     // current injected at this terminal, the sum gives the complementary
     // branch response directly. Use it when summing the physical currents
     // is at least as well conditioned as the subtraction from one.
-    fn port_current(&self, hz: f64, port: Node, branch: Node, x: &[PacPoint], from_branch: Z) -> Z {
+    fn port_current(&self, hz: f64, port: Node, branch: Node, x: &[Z], from_branch: Z) -> Z {
         let mut total = Z::default();
         let mut magnitude = 0.;
         for &(j, g) in self.g.row(port.0) {
             if j != branch.0 {
-                let term = Z::new(g, self.c.get(port.0, j) * hz * TAU) * x[j].sideband;
+                let term = Z::new(g, self.c.get(port.0, j) * hz * TAU) * x[j];
                 total += term;
                 magnitude += term.abs();
             }
         }
-        if magnitude <= 1. + x[branch.0].sideband.abs() {
+        if magnitude <= 1. + x[branch.0].abs() {
             total
         } else {
             from_branch
@@ -206,14 +225,7 @@ impl ConstantPencil {
         if self.baseline {
             return tests::baseline_solve(self, hz, rhs);
         }
-        self.pool()?.with_factor(hz, |ws| {
-            ws.lu.solve(rhs, &mut ws.work);
-            Ok(())
-        })?;
-        if rhs.iter().any(|z| !z.is_finite()) {
-            return Err(error("non-finite constant-pencil PAC response"));
-        }
-        Ok(())
+        self.pool()?.with_factor(hz, |ws| ws.solve(rhs))
     }
 }
 
@@ -296,6 +308,9 @@ impl ShootingMesh {
                 !pinned[v.0] && (v == clamps[2] || !self.circuit.voltage_driven(v, clamps[2]))
             })
             .collect();
+        let terminal = grounded
+            .first()
+            .ok_or_else(|| error("no free PSTB probe row"))?;
         let mut parent: Vec<_> = (0..dim).collect();
         fn root(p: &mut [usize], mut i: usize) -> usize {
             while p[i] != i {
@@ -337,7 +352,7 @@ impl ShootingMesh {
             steps.push(step);
             first = &s.state;
         }
-        let component = root(&mut parent, grounded[0].0);
+        let component = root(&mut parent, terminal.0);
         let rows: Vec<_> = (0..dim)
             .filter(|&i| {
                 !grounded.contains(&Node(i)) && !pinned[i] && root(&mut parent, i) == component
@@ -400,11 +415,26 @@ impl ShootingMesh {
         if !matches!(waveform, Source::Dc(v) if *v == 0.) {
             return Err(error("PSTB requires an independent DC zero-volt probe"));
         }
-        self.check_remainder([p, n, branch], workers)?;
-        let mut voltage = vec![Z::default(); dim];
-        let one = Z::new(1., 0.);
-        voltage[branch.0] = one;
-        let unknowns: Vec<_> = (0..dim).map(Node).collect();
+        let max_h = self
+            .steps
+            .iter()
+            .map(|s| s.end - s.start)
+            .fold(0., f64::max);
+        let max_hz = frequencies.iter().copied().fold(0., f64::max);
+        if self.steps.is_empty() || !(max_hz * self.period).is_finite() {
+            return Err(error("invalid PSTB mesh or frequency"));
+        }
+        if max_hz * max_h >= 0.5 {
+            return Err(error("PAC sideband exceeds the orbit mesh Nyquist limit"));
+        }
+        let ports = [p, n, branch];
+        if ports.iter().any(|v| v.0 >= dim) {
+            return Err(error("invalid PSTB probe row"));
+        }
+        self.check_remainder(ports, workers)?;
+        let pencil = self.pac_pencil();
+        #[cfg(test)]
+        let pencil = pencil.filter(|p| !p.baseline);
         let mut points: Vec<_> = frequencies
             .iter()
             .map(|&hz| StabilityPoint {
@@ -412,42 +442,22 @@ impl ShootingMesh {
                 return_ratio: Z::default(),
             })
             .collect();
-        parallel(&mut points, workers, 1, |_, point| {
-            let hz = point.frequency_hz;
-            let v = self.pac_readouts(hz, &voltage, &[p, n, branch], 0)?;
-            let [vp, vn, iv] = [0, 1, 2].map(|i| v[i].sideband);
-            // Moving the 1 A injection from n to p changes only the current
-            // through the series short, by +1 A (also at sideband zero).
-            // Measure directly the branch current with the larger voltage
-            // weight in Tian's denominator. Subtracting nearly equal currents
-            // there would lose precision at high loop gain.
-            let at_p = vp.abs() >= vn.abs();
-            let node = if at_p { p } else { n };
-            let mut current = vec![Z::default(); dim];
-            current[node.0] = one;
-            let pair = [node, branch];
-            let (readouts, v_index, i_index) = if self.pac_pencil().is_some() {
-                (unknowns.as_slice(), node.0, branch.0)
+        // Contiguous jobs preserve input order, including the first error.
+        // Keep a numeric workspace checked out across both drives and the
+        // entire chunk. Mesh PAC can have variable Krylov iteration counts.
+        let jobs = if pencil.is_some() {
+            workers
+        } else {
+            4 * workers
+        };
+        let chunk = points.len().div_ceil(jobs).max(1);
+        parallel_jobs(points.chunks_mut(chunk), workers, |part| {
+            if let Some(pencil) = pencil {
+                let pool = pencil.pool()?;
+                pool.with_workspace(|ws| self.pstb_chunk(part, ports, Some((pool, ws))))
             } else {
-                (pair.as_slice(), 0, 1)
-            };
-            let x = self.pac_readouts(hz, &current, readouts, 0)?;
-            let vshort = x[v_index].sideband;
-            let ib = x[i_index].sideband;
-            let mut port_current = if at_p { one - ib } else { one + ib };
-            if let Some(pencil) = self.pac_pencil() {
-                port_current = pencil.port_current(hz, node, branch, &x, port_current);
+                self.pstb_chunk(part, ports, None)
             }
-            let (ib_p, ib_n) = if at_p {
-                (ib, port_current * -1.)
-            } else {
-                (port_current, ib)
-            };
-            point.return_ratio = StabilityPoint::tian_ratio([vp, vn, iv], [ib_p, ib_n, vshort]);
-            if !point.return_ratio.is_finite() {
-                return Err(error(format!("undefined PSTB return ratio at {hz} Hz")));
-            }
-            Ok(())
         })?;
 
         let crate::floquet::Spectrum {
@@ -459,12 +469,6 @@ impl ShootingMesh {
         if multipliers.iter().any(|mu| !mu.abs().is_finite()) {
             return Err(error("non-finite PSTB Floquet multiplier"));
         }
-        let max_h = self
-            .steps
-            .iter()
-            .map(|s| s.end - s.start)
-            .fold(0., f64::max);
-        let max_hz = frequencies.iter().copied().fold(0., f64::max);
         Ok(PstbReport {
             complete,
             residuals,
@@ -479,13 +483,75 @@ impl ShootingMesh {
             multipliers,
         })
     }
+
+    fn pstb_chunk(
+        &self,
+        points: &mut [StabilityPoint],
+        [p, n, branch]: [Node; 3],
+        mut workspace: Option<(&PencilPool, &mut PencilWorkspace)>,
+    ) -> Result<()> {
+        let one = Z::new(1., 0.);
+        let pencil = self.pac_pencil();
+        let mut x = vec![Z::default(); self.initial.len()];
+        for point in points {
+            let hz = point.frequency_hz;
+            if let Some((pool, ws)) = &mut workspace {
+                // Repivot at every frequency. Only the RHS changes between
+                // the voltage and current experiments at the same frequency.
+                pool.stamp(hz, &mut ws.values);
+                ws.lu.factor(&ws.values)?;
+            }
+            let mut solve = |pin: Node, probes: &[Node], x: &mut [Z]| -> Result<()> {
+                x.fill(Z::default());
+                if let Some(pencil) = pencil {
+                    // Match PAC's residual mapping, including shorted nodes.
+                    super::seed_readout(x, (self.residual_rows[pin.0], crate::GROUND), one);
+                    if let Some((_, ws)) = &mut workspace {
+                        return ws.solve(x);
+                    }
+                    return pencil.solve(hz, x);
+                }
+                x[pin.0] = one;
+                let values = self.pac_readouts(hz, x, probes, 0)?;
+                for (&node, value) in probes.iter().zip(values) {
+                    x[node.0] = value.sideband;
+                }
+                Ok(())
+            };
+            solve(branch, &[p, n, branch], &mut x)?;
+            let [vp, vn, iv] = [p, n, branch].map(|i| x[i.0]);
+            // Moving the 1 A injection from n to p changes only the current
+            // through the series short, by +1 A (also at sideband zero).
+            // Measure directly the branch current with the larger voltage
+            // weight in Tian's denominator. Subtracting nearly equal currents
+            // there would lose precision at high loop gain.
+            let at_p = vp.abs() >= vn.abs();
+            let node = if at_p { p } else { n };
+            solve(node, &[node, branch], &mut x)?;
+            let (vshort, ib) = (x[node.0], x[branch.0]);
+            let mut port_current = if at_p { one - ib } else { one + ib };
+            if let Some(pencil) = pencil {
+                port_current = pencil.port_current(hz, node, branch, &x, port_current);
+            }
+            let (ib_p, ib_n) = if at_p {
+                (ib, port_current * -1.)
+            } else {
+                (port_current, ib)
+            };
+            point.return_ratio = StabilityPoint::tian_ratio([vp, vn, iv], [ib_p, ib_n, vshort]);
+            if !point.return_ratio.is_finite() {
+                return Err(error(format!("undefined PSTB return ratio at {hz} Hz")));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::{ForcedSolution, NoiseReadout, Shooting};
     use super::*;
-    use crate::{CircuitBuilder, Config, Method, Simulator, GROUND};
+    use crate::{linear::parallel, CircuitBuilder, Config, Method, Simulator, GROUND};
 
     // Independent, per-call CSC assembly and analysis from the original solver.
     fn baseline_stamp(
