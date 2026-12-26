@@ -98,7 +98,7 @@ if (len(lock.splitlines()) != 65 or not lock.endswith("\n")
 # Check Zams package pins without changing independent bridge or dependency versions.
 for path in ("Cargo.lock", "tests_icarus_vpi/solver_bridge/Cargo.lock",
              "tools/zams-cosim-celox/Cargo.lock", "tools/zams-cosim-runner-core/Cargo.lock",
-             "tools/zams-cosim-veryl/Cargo.lock"):
+             "tools/zams-cosim-veryl/Cargo.lock", "tools/zams-fair-bench/Cargo.lock"):
     versions = re.findall(r'^name = "zams-[^"]+"\nversion = "([^"]+)"', read(path), re.M)
     if set(versions) != {ver}:
         fail(f"{path}: expected Zams package versions {ver}, got {versions}")
@@ -384,14 +384,16 @@ include = re.compile(r'\binclude(?:_str|_bytes)?!\s*\(\s*"([^"]+)"')
 sources = []
 schema_id = re.compile(r"\bzams\.[\w.-]+/\d+\b")
 known_schemas = set()
-for rel in sorted(f for f in tracked if f.startswith("crates/")):
+for rel in sorted(f for f in tracked if f.startswith(("crates/", "tools/"))):
     check_mx(rel)
     if rel != "crates/zams-cli/src/cosim/ports/legacy.rs" and rel not in checked_docs:
         check_udn(rel)
     if rel.endswith((".rs", ".c")):
         src = read(rel)
         if "/src/" in rel:
-            sources.append(src)
+            # Standalone tools publish schemas but cannot supply CLI diagnostics.
+            if rel.startswith("crates/"):
+                sources.append(src)
             # Protocol constants also occur inside raw JSON and #... file headers.
             if rel.endswith(".rs") and "zams." in src:
                 code = re.sub(r"(?m)^\s*//.*$", "", test_item.sub("", src))
