@@ -1,6 +1,8 @@
 use crate::{
     deck::{load_inputs, LoadedDeck, ModelCache},
-    number, parse_flags_with_inputs, Result,
+    number, parse_flags_with_inputs,
+    source_text::{read_input_text, SourceText, MAX_CONFIG_BYTES},
+    Result,
 };
 use std::io::Write as _;
 use std::path::Path;
@@ -154,7 +156,8 @@ fn evaluate(
     let time = flags
         .get("--time")
         .map(|s| number("--time", s))
-        .transpose()?;
+        .transpose()
+        .map_err(crate::usage_error)?;
     // Spectre templates and deferred SPICE cards need elaboration to
     // determine whether a transient analysis is active.
     let auto = requested.is_none();
@@ -200,7 +203,9 @@ fn evaluate(
         Some("initial-dc") => ConstraintAnalysis::InitialDc,
         Some("tran" | "transient") => ConstraintAnalysis::Transient,
         Some("jump") => ConstraintAnalysis::Jump,
-        _ => return Err("--analysis requires dc, initial-dc, tran or jump".into()),
+        _ => {
+            return Err(crate::Exit::Usage.error("--analysis requires dc, initial-dc, tran or jump"))
+        }
     };
     inspect(&mut deck, flags, Solve::Selected(analysis), time, report)?;
     if live && !report.enabled {
@@ -366,6 +371,14 @@ fn inspect(
     report: &mut report::Report,
 ) -> Result<()> {
     report.behaviors.clear();
+    // The convergence inventory indexes primitive families by ASCII kind,
+    // even when building the circuit failed. Names and nodes can be Unicode.
+    if let Some(e) = deck.elements().iter().find(|e| !e.kind.is_ascii()) {
+        return Err(crate::outcome::input(crate::front::located_at(
+            e.location.as_ref(),
+            format!("unsupported element {}", e.name),
+        )));
+    }
     let result = inspect_deck(deck, flags, solve, time, report);
     if report.doctor {
         let c = report.circuit.take();
@@ -404,7 +417,9 @@ fn inspect_deck(
         }
     });
     if t < 0. || (analysis == ConstraintAnalysis::InitialDc && t != 0.) {
-        return Err("time must be nonnegative and initial DC requires time zero".into());
+        return Err(
+            crate::Exit::Usage.error("time must be nonnegative and initial DC requires time zero")
+        );
     }
     let sweep_dc =
         live && matches!(solve, Solve::Selected(ConstraintAnalysis::Dc)) && time.is_none();
@@ -431,15 +446,27 @@ fn inspect_deck(
         (None, None) => (builder, vec![]),
         (Some(file), Some(module)) => {
             let path = Path::new(file);
+            let text = read_input_text(path, MAX_CONFIG_BYTES).map_err(|e| {
+                let site = zams_solve::SourceLine {
+                    file: path.into(),
+                    line: 0,
+                };
+                report.add(Some(&site), "--driver-vams", 100);
+                crate::outcome::input(format!("--driver-vams {e}"))
+            })?;
             zams_cli::vams::bind_module_at(
                 builder,
-                &std::fs::read_to_string(path)?,
+                &SourceText::decode(text.into_bytes()),
                 path,
                 module,
                 0,
             )?
         }
-        _ => return Err("--driver-vams and --module must be supplied together".into()),
+        _ => {
+            return Err(
+                crate::Exit::Usage.error("--driver-vams and --module must be supplied together")
+            )
+        }
     };
     deck.stamp_typed(&mut builder, false, false)?;
     crate::sim::stamp_cmin(&mut builder, flags.get("--cmin"))?;
@@ -553,6 +580,10 @@ fn inspect_deck(
             }
         }
         return Ok(());
+    }
+
+    if deck.elements().is_empty() && c.initial().is_empty() {
+        return Err(crate::outcome::input("deck contains no circuit elements"));
     }
 
     // The charge-only projection omits currents recovered by differentiated
