@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+
+[package]
+name = "zams-fair-bench"
+version = "0.41.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Paired end-to-end transient benchmarks with waveform accuracy gates"
+
+[lints.rust]
+unsafe_code = "forbid"
