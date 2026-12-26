@@ -65,6 +65,7 @@ pub mod profiling;
 pub mod prove;
 pub mod rosenbrock_w;
 pub mod sar_zoom;
+pub mod snap_fork;
 mod soa;
 mod solve_env;
 pub use soa::{SoaPeak, SoaReading, SoaStress};
