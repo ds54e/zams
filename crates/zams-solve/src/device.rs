@@ -17,6 +17,7 @@ pub use mos1::{Mos1, MosType};
 pub mod partial_eval;
 mod smooth_switch;
 pub(crate) use smooth_switch::SmoothSwitch;
+pub mod soa_residual_split;
 mod tabulated;
 pub use tabulated::TabulatedPassive;
 
