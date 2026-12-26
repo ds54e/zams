@@ -353,7 +353,7 @@ enum WaveRule {
     Trapezoidal { energy_step: f64 },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Trial {
     end: f64,
     rule: WaveRule,
@@ -361,6 +361,84 @@ struct Trial {
     subcells: Vec<(f64, Affine)>,
     states: Vec<C>,
     slopes: Vec<C>,
+}
+
+// Private scratch for WaveState::advance without delay planes. Only the
+// inverse, slopes and dense gain survive a change of accepted state at fixed h.
+#[derive(Clone, Debug)]
+struct HeldStep {
+    h: f64,
+    factors: Vec<(C, C)>,
+    trial: Trial,
+    next: Vec<C>,
+}
+
+impl HeldStep {
+    fn new(model: &PassiveModel) -> Self {
+        let n = model.ports();
+        let count = n * model.modes.len();
+        Self {
+            h: 0.,
+            factors: vec![(C::default(), C::default()); model.modes.len()],
+            trial: Trial {
+                end: 0.,
+                rule: WaveRule::Held,
+                output: Affine::zero(n),
+                subcells: vec![],
+                states: vec![C::default(); count],
+                slopes: vec![C::default(); count],
+            },
+            next: Vec::with_capacity(count),
+        }
+    }
+
+    fn prepare(&mut self, state: &WaveState, end: f64) {
+        let model = &state.model;
+        let n = model.ports();
+        let h = end - state.time;
+        let trial = &mut self.trial;
+        trial.end = end;
+        let law = &mut trial.output;
+        // One subcell, unit overlap. Keep the two affine parts separate
+        // through the residue sums, even though the incident wave is known.
+        if self.h == 0. || (!model.modes.is_empty() && self.h.to_bits() != h.to_bits()) {
+            self.h = h;
+            law.gain.copy_from_slice(&model.direct);
+            for (k, m) in model.modes.iter().enumerate() {
+                let inv = C::new(1., 0.) / (C::new(1., 0.) - m.pole * (0.5 * h));
+                let force = inv * (-m.pole.re * 0.5 * h);
+                self.factors[k] = (inv, force * 0.);
+                let slope = C::default() * inv + force;
+                trial.slopes[k * n..][..n].fill(slope * 2.);
+                let mult = if m.pole.im == 0. { 1. } else { 2. };
+                for (g, &r) in law.gain.iter_mut().zip(&m.residue) {
+                    *g += mult * (r * slope).re;
+                }
+            }
+            // The held output accumulates onto a zero matrix (+0 + -0).
+            for g in &mut law.gain {
+                *g += 0.;
+            }
+        }
+        law.bias.fill(0.);
+        for (k, m) in model.modes.iter().enumerate() {
+            let (inv, offset) = self.factors[k];
+            let old = &state.states[k * n..][..n];
+            let base = &mut trial.states[k * n..][..n];
+            for (b, &x) in base.iter_mut().zip(old) {
+                *b = x * inv + offset;
+            }
+            let mult = if m.pole.im == 0. { 1. } else { 2. };
+            for (b, row) in law.bias.iter_mut().zip(m.residue.chunks_exact(n)) {
+                for (&r, &x) in row.iter().zip(base.iter()) {
+                    *b += mult * (r * x).re;
+                }
+            }
+            for (b, &x) in base.iter_mut().zip(old) {
+                *b = *b * 2. - x;
+            }
+        }
+    }
 }
 
 impl Through {
@@ -443,6 +521,9 @@ pub struct WaveState {
     initial_output: Arc<[f64]>,
     last_output: Arc<[f64]>,
     last_input: Arc<[f64]>,
+    held: Option<Arc<HeldStep>>,
+    // Newton may stamp the same model many times before initialization.
+    dc: std::sync::OnceLock<Arc<Affine>>,
 }
 impl WaveState {
     pub fn new(model: Arc<PassiveModel>) -> Self {
@@ -475,6 +556,8 @@ impl WaveState {
             initial_output: y.clone(),
             last_output: y,
             last_input: u.into(),
+            held: None,
+            dc: Default::default(),
         }
     }
     pub fn time(&self) -> f64 {
@@ -496,9 +579,22 @@ impl WaveState {
             return Err(error("invalid wave step"));
         }
         self.model.require_transient()?;
+        if self.model.rlgc.is_none()
+            && self.model.through.is_none()
+            && self.model.delays.iter().all(|&d| d == 0.)
+        {
+            let mut work = self
+                .held
+                .take()
+                .unwrap_or_else(|| Arc::new(HeldStep::new(&self.model)));
+            let step = Arc::make_mut(&mut work);
+            step.prepare(self, end);
+            let result = self.commit_into(&step.trial, incident, &mut step.next);
+            self.held = result.is_ok().then_some(work);
+            return result;
+        }
         let trial = self.trial(end, false);
-        self.commit(&trial, incident)?;
-        Ok(self.last_output.to_vec())
+        self.commit(&trial, incident)
     }
 
     fn transport_trial(
@@ -742,15 +838,21 @@ impl WaveState {
             let propagate = inv * 2. - one;
             let force = inv * -z.re;
             let mult = if m.pole.im == 0. { 1. } else { 2. };
+            let start = states.len();
             for (j, &state) in x.iter().enumerate() {
                 let base = propagate * state + force * self.last_input[j];
                 states.push(base);
                 slopes.push(force);
-                for i in 0..n {
-                    let k = i * n + j;
-                    output.bias[i] += mult * (m.residue[k] * base).re;
-                    output.gain[k] += mult * (m.residue[k] * force).re;
+            }
+            // Read contiguous residue rows without reordering the sum over inputs.
+            for (i, row) in m.residue.chunks_exact(n).enumerate() {
+                let gain = &mut output.gain[i * n..][..n];
+                let mut bias = output.bias[i];
+                for ((&r, &base), g) in row.iter().zip(&states[start..]).zip(gain) {
+                    bias += mult * (r * base).re;
+                    *g += mult * (r * force).re;
                 }
+                output.bias[i] = bias;
             }
         }
         Trial {
@@ -796,12 +898,17 @@ impl WaveState {
         let k = input.arrival_cell(end, delay, end == self.time);
         let knot = self.static_knot(&input, &jumps, k);
         let (gain, received) = input.linear_flight(self.time, end, delay, k, knot);
-        for (j, bias) in received.enumerate() {
-            for i in 0..n {
-                let k = i * n + j;
-                output.bias[i] += self.model.direct[k] * bias;
-                output.gain[k] = self.model.direct[k] * gain;
+        let mut wave = [0.; MAX_PORTS];
+        for (slot, v) in wave.iter_mut().zip(received) {
+            *slot = v;
+        }
+        for (i, row) in self.model.direct.chunks_exact(n).enumerate() {
+            let mut bias = 0.;
+            for ((g, &d), &v) in output.gain[i * n..][..n].iter_mut().zip(row).zip(&wave) {
+                bias += d * v;
+                *g = d * gain;
             }
+            output.bias[i] = bias;
         }
         Trial {
             end,
@@ -869,13 +976,15 @@ impl WaveState {
             }
             // The input is constant on each subcell, so a clipped one keeps it.
             let dt = right.min(until) - left;
+            let mut wave = [0.; MAX_PORTS];
             for j in 0..n {
                 let (bias, gain) = self.core_input(&input, left, right, j);
-                let u = bias + gain * held[j];
-                for (k, m) in self.model.modes.iter().enumerate() {
-                    let inv = C::new(1., 0.) / (C::new(1., 0.) - m.pole * (0.5 * dt));
-                    let force = inv * (-m.pole.re * 0.5 * dt);
-                    let x = &mut states[k * n + j];
+                wave[j] = bias + gain * held[j];
+            }
+            for (m, row) in self.model.modes.iter().zip(states.chunks_exact_mut(n)) {
+                let inv = C::new(1., 0.) / (C::new(1., 0.) - m.pole * (0.5 * dt));
+                let force = inv * (-m.pole.re * 0.5 * dt);
+                for (x, &u) in row.iter_mut().zip(&wave) {
                     *x = (*x * inv + force * u) * 2. - *x;
                 }
             }
@@ -892,15 +1001,11 @@ impl WaveState {
     // each path is resolved once the step fits its own launch mesh.
     fn crossed_levels(&self, end: f64) -> Vec<bool> {
         let input = self.input.read();
-        // Launch k ends at edges[k + 1]. The first edge follows prehistory.
-        let mut edges = Vec::with_capacity(input.ends().len() + 1);
-        edges.push(0.);
-        edges.extend_from_slice(input.ends());
         (0..self.model.ports())
-            .map(|i| self.crosses_levels(&input, &edges, end, i))
+            .map(|i| self.crosses_levels(&input, end, i))
             .collect()
     }
-    fn crosses_levels(&self, input: &Window<'_>, edges: &[f64], end: f64, i: usize) -> bool {
+    fn crosses_levels(&self, input: &Window<'_>, end: f64, i: usize) -> bool {
         let model = &self.model;
         let n = model.ports();
         let (lo, hi) = (self.time - model.delays[i], end - model.delays[i]);
@@ -915,9 +1020,15 @@ impl WaveState {
         let slack = arrival_roundoff(end).min(0.125 * (hi - lo));
         let (lo, hi) = (lo - slack, hi - slack);
         let several = |tau: f64, changed: &dyn Fn(usize) -> bool| {
-            let first = edges.partition_point(|&t| t + tau < lo);
-            (first..edges.len())
-                .take_while(|&k| edges[k] + tau < hi)
+            // Edge zero ends prehistory. Search the remaining edges in place.
+            let ends = input.ends();
+            let first = if tau < lo {
+                1 + ends.partition_point(|&t| t + tau < lo)
+            } else {
+                0
+            };
+            (first..=ends.len())
+                .take_while(|&k| k.checked_sub(1).map_or(0., |j| ends[j]) + tau < hi)
                 .filter(|&k| changed(k))
                 .nth(1)
                 .is_some()
@@ -1007,21 +1118,24 @@ impl WaveState {
         cuts.dedup();
         let mut states = self.states.to_vec();
         let mut slopes = vec![C::default(); states.len()];
-        let mut subcells = vec![];
+        let mut subcells = Vec::with_capacity(cuts.len());
         let mut left = self.time;
+        let mut bias = [0.; MAX_PORTS];
+        let mut gain = [0.; MAX_PORTS];
+        let mut mid = [(C::default(), C::default()); MAX_PORTS];
         for right in cuts {
             let dt = right - left;
-            let mut bias = vec![0.; n];
-            let mut gain = vec![0.; n];
             for j in 0..n {
                 (bias[j], gain[j]) = self.core_input(&input, left, right, j);
             }
             let mut cell = Affine::zero(n);
             for (i, row) in model.direct.chunks_exact(n).enumerate() {
+                let mut sum = 0.;
                 for (j, &d) in row.iter().enumerate() {
-                    cell.bias[i] += d * bias[j];
+                    sum += d * bias[j];
                     cell.gain[i * n + j] = d * gain[j];
                 }
+                cell.bias[i] = sum;
             }
             // x_mid = (x_left + h B u/2)/(1-h p/2);
             // x_right = 2 x_mid - x_left, y = C x_mid + D u.
@@ -1036,11 +1150,16 @@ impl WaveState {
                     let slope = slopes[idx] * inv + force * gain[j];
                     states[idx] = base * 2. - states[idx];
                     slopes[idx] = slope * 2. - slopes[idx];
-                    for i in 0..n {
-                        let r = m.residue[i * n + j];
-                        cell.bias[i] += mult * (r * base).re;
-                        cell.gain[i * n + j] += mult * (r * slope).re;
+                    mid[j] = (base, slope);
+                }
+                for (i, row) in m.residue.chunks_exact(n).enumerate() {
+                    let g = &mut cell.gain[i * n..][..n];
+                    let mut sum = cell.bias[i];
+                    for ((&r, &(base, slope)), v) in row.iter().zip(&mid).zip(g) {
+                        sum += mult * (r * base).re;
+                        *v += mult * (r * slope).re;
                     }
+                    cell.bias[i] = sum;
                 }
             }
             for (i, &tau) in model.delays.iter().enumerate() {
@@ -1052,8 +1171,9 @@ impl WaveState {
                 }
                 let fraction = (hi.min(right) - lo.max(left)).max(0.) / (hi - lo);
                 output.bias[i] += fraction * cell.bias[i];
-                for j in 0..n {
-                    output.gain[i * n + j] += fraction * cell.gain[i * n + j];
+                let row = i * n..(i + 1) * n;
+                for (g, &v) in output.gain[row.clone()].iter_mut().zip(&cell.gain[row]) {
+                    *g += fraction * v;
                 }
             }
             subcells.push((right, cell));
@@ -1068,29 +1188,40 @@ impl WaveState {
             slopes,
         }
     }
-    fn commit(&mut self, trial: &Trial, u: &[f64]) -> Result<()> {
+    fn commit(&mut self, trial: &Trial, u: &[f64]) -> Result<Vec<f64>> {
+        self.commit_into(trial, u, &mut Vec::new())
+    }
+
+    fn commit_into(&mut self, trial: &Trial, u: &[f64], states: &mut Vec<C>) -> Result<Vec<f64>> {
         let n = self.model.ports();
         if !(1..=MAX_PORTS).contains(&n) || u.len() != n {
             return Err(error("invalid passive channel width"));
         }
         let y = trial.output.eval(u);
         let native = self.model.through.map(|line| line.incident(u, &y));
-        let projected = matches!(trial.rule, WaveRule::Projected).then(|| {
-            u.iter()
-                .zip(self.last_input.iter())
-                .map(|(v, old)| (old + 2. * v) / 3.)
-                .collect::<Vec<_>>()
-        });
-        let incident = native
-            .as_ref()
-            .map_or(projected.as_deref().unwrap_or(u), |a| a);
-        let states: Vec<_> = trial
+        let mut projected = [0.; MAX_PORTS];
+        let incident = if matches!(trial.rule, WaveRule::Projected) {
+            for i in 0..n {
+                projected[i] = (self.last_input[i] + 2. * u[i]) / 3.;
+            }
+            &projected[..n]
+        } else {
+            native.as_ref().map_or(u, |a| a)
+        };
+        states.clear();
+        states.reserve(trial.states.len());
+        for (base, slope) in trial
             .states
-            .iter()
-            .zip(&trial.slopes)
-            .zip(incident.iter().cycle())
-            .map(|((&b, &m), &v)| b + m * v)
-            .collect();
+            .chunks_exact(n)
+            .zip(trial.slopes.chunks_exact(n))
+        {
+            states.extend(
+                base.iter()
+                    .zip(slope)
+                    .zip(incident)
+                    .map(|((&b, &m), &v)| b + m * v),
+            );
+        }
         // Validate every subcell before publishing any history. The usual
         // single row fits on the stack, even at the maximum port count.
         let words = n
@@ -1176,7 +1307,7 @@ impl WaveState {
             self.input.push(self.time, trial.end, u)?;
             self.input.prune_launches(delay, trial.end);
             self.core.prune_launches(delay, trial.end);
-        } else if !matches!(trial.rule, WaveRule::Trapezoidal { .. }) {
+        } else if !trial.subcells.is_empty() {
             self.input.push(self.time, trial.end, incident)?;
             let max_delay = self.model.delays.iter().copied().fold(0., f64::max);
             let cutoff = trial.end - max_delay;
@@ -1189,12 +1320,23 @@ impl WaveState {
             self.input.prune(launched);
             self.core.prune(cutoff);
         }
-        self.last_input = u.into();
-        self.last_output = y.into();
-        self.states = states.into();
+        // A snapshot may still own the old arrays. Reuse unique storage
+        // only after validating the entire step and its history rows.
+        fn publish<T: Copy>(dest: &mut Arc<[T]>, src: &[T]) {
+            if let Some(unique) = Arc::get_mut(dest).filter(|v| v.len() == src.len()) {
+                unique.copy_from_slice(src);
+            } else {
+                *dest = src.into();
+            }
+        }
+        publish(&mut self.last_input, u);
+        publish(&mut self.last_output, &y);
+        if !states.is_empty() || !self.states.is_empty() {
+            publish(&mut self.states, states);
+        }
         self.time = trial.end;
         self.supplied_energy = energy;
-        Ok(())
+        Ok(y)
     }
 }
 
@@ -1262,10 +1404,12 @@ impl Channel {
     pub fn stamp(&self, time: f64, dc: bool, mut f: impl FnMut(&Affine)) {
         let n = self.waves.len();
         if dc || self.steady {
-            f(&Affine {
-                bias: vec![0.; n],
-                gain: self.dc_gain(),
-            });
+            f(self.state.dc.get_or_init(|| {
+                Arc::new(Affine {
+                    bias: vec![0.; n],
+                    gain: self.dc_gain(),
+                })
+            }));
         } else if time > self.state.time
             || self.state.model.through.is_some()
             || self.state.model.transport_taps().is_some()
@@ -1333,8 +1477,8 @@ impl Channel {
         let h = end - state.time;
         let fraction = (mid - state.time) / h;
         // Hold the incident waves to isolate the prescribed part.
-        let right = full.output.eval(&state.last_input);
-        let sample = half.output.eval(&state.last_input);
+        let right = full.output.values(&state.last_input);
+        let sample = half.output.values(&state.last_input);
         // Modes in this step still relax on a curve: h^2 y'' from the change
         // in their rate. It vanishes with h, so keep it in the LTE sample.
         let bend = |i: usize, change: &[C]| {
@@ -1354,13 +1498,14 @@ impl Channel {
         let crossed = state.crossed_levels(end);
         let mut corrected = false;
         let mut cached: Option<(f64, Vec<C>)> = None;
-        for (i, &delay) in state.model.delays.iter().enumerate() {
+        for (i, (right, sample)) in right.zip(sample).enumerate() {
+            let delay = state.model.delays[i];
             let hi = end - delay;
             if hi <= 0. || crossed[i] {
                 continue;
             }
             let left = state.last_output[i];
-            let mut target = left + fraction * (right[i] - left);
+            let mut target = left + fraction * (right - left);
             if hi > state.time && !state.model.modes.is_empty() {
                 // The output delay hides the core after end - delay.
                 let change = match cached.take() {
@@ -1370,7 +1515,7 @@ impl Channel {
                 target -= 0.5 * fraction * (1. - fraction) * bend(i, &change);
                 cached = Some((hi, change));
             }
-            let shift = sample[i] - target;
+            let shift = sample - target;
             rhs[self.waves[i].0] += shift;
             corrected |= shift != 0.;
         }
@@ -1586,30 +1731,22 @@ impl Channel {
         tolerances: [f64; 3],
     ) -> Result<()> {
         let time = step.end;
+        let prior = self.state.time;
+        if !time.is_finite() || time <= prior {
+            return Err(error("invalid passive channel step"));
+        }
+        let mut incident = [0.; MAX_PORTS];
+        let u = incident
+            .get_mut(..self.waves.len())
+            .ok_or_else(|| error("invalid passive channel width"))?;
+        for (v, p) in u.iter_mut().zip(self.waves.iter()) {
+            *v = step.last[p.0];
+            if !v.is_finite() {
+                return Err(error("nonfinite passive channel input"));
+            }
+        }
         let t = self.at(time);
-        let u: Vec<_> = self.waves.iter().map(|p| step.last[p.0]).collect();
-        if let Some(&tail) = self.arrivals.last() {
-            // Launch source corners along every active Sij path. Keep
-            // later reflections resolved by the external mesh bound,
-            // avoiding combinatorial sums of unequal flight times.
-            if source_corner {
-                self.launch_corner(time, self.arrivals[0]);
-            }
-            // Keep a front that this endpoint may have absorbed.
-            let expired = time - arrival_roundoff(time);
-            while self.corners.front().is_some_and(|&t| t + tail < expired) {
-                Arc::make_mut(&mut self.corners).pop_front();
-            }
-        } else if let Some(line) = self.state.model.through {
-            // Secant changes in a smooth modal response on a nonuniform
-            // mesh are not evidence of new launch discontinuities.
-            if source_corner {
-                self.launch_corner(time, line.td);
-            }
-            while self.corners.front().is_some_and(|&t| t + line.td < time) {
-                Arc::make_mut(&mut self.corners).pop_front();
-            }
-        } else if let Some((td, taps)) = self.state.model.transport_taps() {
+        let transport = if let Some((td, taps)) = self.state.model.transport_taps() {
             let max_delay = taps.last().unwrap().0;
             // Detect changes in the accepted incident wave, including the
             // start of a ramp received from a previous channel. The flight
@@ -1647,9 +1784,37 @@ impl Channel {
                     ((new - old).abs() - curvature) * h.min(span) > tol + 64. * f64::EPSILON * scale
                 })
             });
-            drop(input);
+            Some((td, max_delay, changed))
+        } else {
+            None
+        };
+        // Corner detection needs the old mesh. Publish queue edits only if
+        // all waves, states and the supplied energy passed validation.
+        self.state.commit(&t, u)?;
+        if let Some(&tail) = self.arrivals.last() {
+            // Launch source corners along every active Sij path. Keep
+            // later reflections resolved by the external mesh bound,
+            // avoiding combinatorial sums of unequal flight times.
+            if source_corner {
+                self.launch_corner(time, self.arrivals[0]);
+            }
+            // Keep a front that this endpoint may have absorbed.
+            let expired = time - arrival_roundoff(time);
+            while self.corners.front().is_some_and(|&t| t + tail < expired) {
+                Arc::make_mut(&mut self.corners).pop_front();
+            }
+        } else if let Some(line) = self.state.model.through {
+            // Secant changes in a smooth modal response on a nonuniform
+            // mesh are not evidence of new launch discontinuities.
+            if source_corner {
+                self.launch_corner(time, line.td);
+            }
+            while self.corners.front().is_some_and(|&t| t + line.td < time) {
+                Arc::make_mut(&mut self.corners).pop_front();
+            }
+        } else if let Some((td, max_delay, changed)) = transport {
             if changed {
-                self.launch_corner(self.state.time, td);
+                self.launch_corner(prior, td);
             }
             if source_corner {
                 self.launch_corner(time, td);
@@ -1661,7 +1826,6 @@ impl Channel {
                 Arc::make_mut(&mut self.jumps).pop_front();
             }
         }
-        self.state.commit(&t, &u)?;
         self.clear_cache();
         Ok(())
     }
@@ -1948,6 +2112,37 @@ mod tests {
             method: crate::Method::Trapezoidal,
         };
         channel.accept(&step, false, false, [0.; 3])
+    }
+
+    #[test]
+    fn failed_accept_keeps_in_flight_corners_and_accepted_state() -> Result<()> {
+        let mut c = delayed_channel(vec![0., 0.5], vec![0.1; 4], vec![])?;
+        accept_waves(&mut c, 0.25, &[0.5, 1.])?;
+        let mut clean = c.clone();
+        let saved = |channel: &Channel| {
+            let mut w = crate::disk_io::Encoder(Vec::new());
+            channel.encode(&mut w);
+            w.0
+        };
+        let before = saved(&c);
+        for (end, v) in [
+            (0.25, 1.),
+            (0.125, 1.),
+            (f64::NAN, 1.),
+            (2., f64::INFINITY),
+            (2., f64::NAN),
+            (2., f64::MAX),
+        ] {
+            assert!(accept_waves(&mut c, end, &[1., v]).is_err());
+            assert_eq!(saved(&c), before);
+        }
+        for end in [0.5, 1., 2.] {
+            for channel in [&mut c, &mut clean] {
+                accept_waves(channel, end, &[0.125, -1.])?;
+            }
+            assert_eq!(saved(&c), saved(&clean));
+        }
+        Ok(())
     }
 
     #[test]
