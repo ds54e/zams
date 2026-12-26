@@ -194,7 +194,7 @@ impl Gate {
             return None;
         }
         let mut switches = Vec::with_capacity(devices.len());
-        let mut polarities = vec![0u8; self.inputs.len()];
+        let polarities = &mut [0u8; 12][..self.inputs.len()];
         for &i in devices {
             let Pins::Mos([d, g, s, b, GROUND, GROUND]) = pins[i as usize] else {
                 return None;
@@ -220,6 +220,11 @@ impl Gate {
         }
         if polarities.iter().any(|&p| p != 3) {
             return None;
+        }
+        // With one signal row, distinct local endpoints can only be
+        // that row and the appropriate rail. Both polarities are present.
+        if self.rows.len() == 1 && self.inputs.len() == 1 {
+            return Some(vdd);
         }
         let stack = self.series_output(&switches);
         let n = self.rows.len() + 1;
@@ -320,38 +325,27 @@ impl Topology {
             rails[rail.rail.0] = Some(rail.voltage);
         }
         let signal = |node: Node| node != GROUND && rails[node.0].is_none();
-        let mut pins = Vec::new();
-        let mut kinds = Vec::new();
-        // Account for exactly the known MOS stamps when walking the full
-        // assembled connectivity. An extra stamp, even on identical rows,
-        // is an external load. Unknown models keep all pins analog.
-        let mut known = BTreeMap::<Vec<Node>, usize>::new();
-        for ((recipe, _), layout) in core.recipes.iter().zip(core.layouts.iter()) {
+        let devices = core.recipes.len() + core.mos1_group.len();
+        let mut pins = Vec::with_capacity(devices);
+        let mut kinds = Vec::with_capacity(devices);
+        for (recipe, _) in core.recipes.iter() {
             let terminals = recipe.ccc_pins();
             let kind = if recipe.terminals.len() == 4 {
                 planar_kind(&recipe.model, &recipe.inputs.numeric, &recipe.instance)
             } else {
                 None
             };
-            if kind.is_some() && matches!(terminals, Pins::Mos(_)) {
-                *known
-                    .entry(layout.rows().iter().copied().map(Node).collect())
-                    .or_default() += 1;
-            }
             pins.push(terminals);
             kinds.push(kind);
         }
-        for &(id, ref m) in &core.mos1_group {
+        for (_, m) in &core.mos1_group {
             let [d, g, s, b] = m.terminals;
             pins.push(Pins::Mos([d, g, s, b, GROUND, GROUND]));
             kinds.push((m.vth > 0. && m.kp > 0.).then_some(m.kind));
-            *known
-                .entry(core.devices[id].0.nodes().to_vec())
-                .or_default() += 1;
         }
         let cut: Vec<_> = rails.iter().map(Option::is_some).collect();
         let plan = Channels::connect(&cut, &pins, 0..pins.len()).pack(&pins, &core.capacitors)?;
-        let mut gates = Vec::new();
+        let mut gates = Vec::with_capacity(plan.partitions().len());
         let mut owner = vec![None; n];
         let mut upstream = vec![vec![]; n];
         let mut tapped = vec![false; n];
@@ -475,13 +469,11 @@ impl Topology {
                 dc.join(dc_row(p), dc_row(q));
             }
         }
-        let mut caps = BTreeMap::new();
         let mut load = vec![0.; n];
         let mut shunt_load = vec![0.; n];
         let mut pairs = BTreeMap::new();
         let mut coupled_load = vec![true; n];
         for &(a, b, value) in &core.capacitors {
-            *caps.entry([a, b]).or_insert(0usize) += 1;
             for (r, other) in [(a, b), (b, a)] {
                 if !signal(r) {
                     continue;
@@ -506,10 +498,26 @@ impl Topology {
         }
         let mut external = vec![false; n];
         let mut hazard = vec![false; n];
+        // visit_connections emits capacitors, devices, then layouts in
+        // assembly order. Match their known subsequence once, consuming
+        // one occurrence per stamp. Extra identical loads stay external.
+        let mut caps = core.capacitors.iter().peekable();
+        let mut mos = core
+            .mos1_group
+            .iter()
+            .map(|(i, _)| core.devices[*i].0.nodes())
+            .peekable();
+        let mut native = core
+            .layouts
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| kinds[i].is_some() && matches!(pins[i], Pins::Mos(_)))
+            .map(|(_, layout)| layout.rows())
+            .peekable();
         c.visit_connections(|stamp, rows| {
             use super::super::Stamp;
             let capacitor = matches!((stamp,rows), (Stamp::Other,[a,b])
-                if caps.get_mut(&[*a,*b]).is_some_and(take_one));
+                if caps.next_if(|&&(p,q,_)| (p,q) == (*a,*b)).is_some());
             // Defer both directions until every other stamp has been
             // checked. In particular a parallel resistor must win even
             // when it follows the plate in the input.
@@ -525,7 +533,15 @@ impl Topology {
             }
             let supported_cut = match (stamp, rows) {
                 _ if capacitor => true,
-                (Stamp::Other, _) if known.get_mut(rows).is_some_and(take_one) => return,
+                (Stamp::Other, _) if mos.next_if_eq(&rows).is_some() => return,
+                (Stamp::Other, _)
+                    if mos.peek().is_none()
+                        && native
+                            .next_if(|pins| pins.iter().copied().eq(rows.iter().map(|r| r.0)))
+                            .is_some() =>
+                {
+                    return
+                }
                 (Stamp::Linear(i), [a, b, p, q]) => {
                     if core.numerical_shunts.contains(&i) {
                         return;
@@ -568,7 +584,7 @@ impl Topology {
                 }
             }
         });
-        if known.values().any(|&n| n != 0) {
+        if caps.next().is_some() || mos.next().is_some() || native.next().is_some() {
             return Err(error("incomplete CCC device connectivity"));
         }
         for &node in &core.ic_nodes {
@@ -705,14 +721,6 @@ impl Topology {
             upstream,
         })
     }
-}
-
-fn take_one(n: &mut usize) -> bool {
-    if *n == 0 {
-        return false;
-    }
-    *n -= 1;
-    true
 }
 
 /// Device ordinals are native arenas followed by MOS1 channels in insertion order.
@@ -884,6 +892,16 @@ pub struct Monitor<'a> {
     last_time: Option<f64>,
     strobes: Vec<Strobe>,
     counts: Demotions,
+    scratch: WindowScratch,
+}
+
+#[derive(Default)]
+struct WindowScratch {
+    active: Vec<PartitionId>,
+    demoted: Vec<bool>,
+    samples: Vec<(f64, f64)>,
+    volts: Vec<f64>,
+    evaluation: Evaluation,
 }
 
 /// Piecewise linear voltages, including both endpoints and all internal
@@ -891,7 +909,9 @@ pub struct Monitor<'a> {
 pub struct Trace<'a> {
     inputs: &'a [Node],
     vdd: Node,
-    samples: Vec<(f64, Vec<f64>, f64)>,
+    samples: &'a mut Vec<(f64, f64)>,
+    volts: &'a mut Vec<f64>,
+    invalid: bool,
     charge_passed: Option<bool>,
 }
 
@@ -900,15 +920,21 @@ impl Trace<'_> {
         if !time.is_finite() || self.samples.last().is_some_and(|s| time <= s.0) {
             return Err(error("invalid VX sample time"));
         }
-        let voltage = |node: &Node| {
+        let mut voltage = |node: &Node| {
             volts
                 .get(node.0)
                 .copied()
                 .filter(|v| v.is_finite())
-                .ok_or_else(|| error("invalid VX voltage"))
+                .ok_or_else(|| {
+                    self.invalid = true;
+                    error("invalid VX voltage")
+                })
         };
-        let row = self.inputs.iter().map(voltage).collect::<Result<_>>()?;
-        self.samples.push((time, row, voltage(&self.vdd)?));
+        let rail = voltage(&self.vdd)?;
+        for node in self.inputs {
+            self.volts.push(voltage(node)?);
+        }
+        self.samples.push((time, rail));
         Ok(())
     }
 
@@ -961,10 +987,12 @@ impl Islands {
             last_time: None,
             strobes: vec![],
             counts: Demotions::default(),
+            scratch: WindowScratch::default(),
         })
     }
 }
 
+#[derive(Default)]
 struct Evaluation {
     reasons: Vec<u8>,
     busy: Vec<bool>,
@@ -979,12 +1007,15 @@ impl Monitor<'_> {
     }
 
     pub fn active(&self) -> Vec<PartitionId> {
+        self.active_ids().collect()
+    }
+
+    fn active_ids(&self) -> impl Iterator<Item = PartitionId> + '_ {
         self.islands
             .digital
             .iter()
             .zip(&self.remaining)
             .filter_map(|(&id, &n)| (n == 0).then_some(id))
-            .collect()
     }
 
     /// The guard interval may start at the last committed time, never earlier.
@@ -1021,8 +1052,9 @@ impl Monitor<'_> {
         Ok(())
     }
 
-    fn evaluate(&self, start: f64, end: f64, trace: Trace<'_>) -> Result<Evaluation> {
-        if trace.samples.first().map(|s| s.0) != Some(start)
+    fn evaluate(&self, start: f64, end: f64, trace: Trace<'_>, out: &mut Evaluation) -> Result<()> {
+        if trace.invalid
+            || trace.samples.first().map(|s| s.0) != Some(start)
             || trace.samples.last().map(|s| s.0) != Some(end)
             || trace.charge_passed.is_none()
         {
@@ -1035,12 +1067,19 @@ impl Monitor<'_> {
         if trace
             .samples
             .iter()
-            .any(|s| (s.2 - self.islands.nominal).abs() > self.delta)
+            .any(|s| (s.1 - self.islands.nominal).abs() > self.delta)
         {
             global |= RAIL;
         }
-        let mut reasons = vec![global; self.remaining.len()];
-        let mut busy = vec![false; reasons.len()];
+        let Evaluation {
+            reasons,
+            busy,
+            dwell,
+        } = out;
+        reasons.clear();
+        reasons.resize(self.remaining.len(), global);
+        busy.clear();
+        busy.resize(reasons.len(), false);
         for strobe in &self.strobes {
             if start <= strobe.end && end >= strobe.start {
                 for &i in &strobe.cone {
@@ -1050,11 +1089,13 @@ impl Monitor<'_> {
         }
         let [lo, hi] = self.thresholds;
         let inside = |x| lo < x && x < hi;
-        let mut dwell = self.dwell.clone();
-        for pair in trace.samples.windows(2) {
+        dwell.clone_from(&self.dwell);
+        let width = dwell.len();
+        for (k, pair) in trace.samples.windows(2).enumerate() {
             let dt = pair[1].0 - pair[0].0;
             for (j, duration) in dwell.iter_mut().enumerate() {
-                let (a, b) = (pair[0].1[j], pair[1].1[j]);
+                let i = k * width + j;
+                let (a, b) = (trace.volts[i], trace.volts[i + width]);
                 if !inside(a) {
                     *duration = 0.;
                 }
@@ -1084,11 +1125,7 @@ impl Monitor<'_> {
                 }
             }
         }
-        Ok(Evaluation {
-            reasons,
-            busy,
-            dwell,
-        })
+        Ok(())
     }
 
     /// Solve with the indicated digital IDs. An empty list requires a full
@@ -1110,26 +1147,38 @@ impl Monitor<'_> {
             return Err(error("noncontiguous VX window"));
         }
         let mark = state.save()?;
-        let active = self.active();
-        let mut run = |monitor: &Self, state: &mut S, ids: &[PartitionId]| {
+        // Reuse storage only. Both attempts start with an empty trace
+        // and evaluate against the same committed dwell clocks.
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.active.clear();
+        scratch.active.extend(self.active_ids());
+        let mut run = |monitor: &Self, state: &mut S, ids: &[PartitionId], eval: &mut _| {
+            scratch.samples.clear();
+            scratch.volts.clear();
             let mut trace = Trace {
                 inputs: &monitor.inputs,
                 vdd: monitor.islands.vdd,
-                samples: vec![],
+                samples: &mut scratch.samples,
+                volts: &mut scratch.volts,
+                invalid: false,
                 charge_passed: None,
             };
             solve(state, ids, &mut trace)?;
             if ids.is_empty() && trace.charge_passed == Some(false) {
                 return Err(error("monolithic VX charge imbalance"));
             }
-            monitor.evaluate(start, end, trace)
+            monitor.evaluate(start, end, trace, eval)
         };
-        let mut trial = run(self, state, &active);
-        let mut demoted = vec![false; self.remaining.len()];
+        let mut trial = run(self, state, &scratch.active, &mut scratch.evaluation);
+        let demoted = &mut scratch.demoted;
+        demoted.clear();
+        demoted.resize(self.remaining.len(), false);
         let mut causes = 0;
-        if !active.is_empty() {
+        if !scratch.active.is_empty() {
             for (i, flag) in demoted.iter_mut().enumerate() {
-                let bits = trial.as_ref().map_or(INVALID, |v| v.reasons[i]);
+                let bits = trial
+                    .as_ref()
+                    .map_or(INVALID, |_| scratch.evaluation.reasons[i]);
                 if self.remaining[i] == 0 && bits != 0 {
                     *flag = true;
                     causes |= bits;
@@ -1140,16 +1189,16 @@ impl Monitor<'_> {
             self.counts.record(causes);
             // A failed monolithic solve must not silently re-promote the
             // partition on the caller's next attempt at the same time.
-            for (left, &flag) in self.remaining.iter_mut().zip(&demoted) {
+            for (left, &flag) in self.remaining.iter_mut().zip(demoted.iter()) {
                 if flag {
                     *left = self.quiet_steps;
                 }
             }
             state.rewind(&mark)?;
-            trial = run(self, state, &[]);
+            trial = run(self, state, &[], &mut scratch.evaluation);
         }
         let accepted = match trial {
-            Ok(v) => v,
+            Ok(()) => &mut scratch.evaluation,
             Err(e) => {
                 state.rewind(&mark)?;
                 return Err(e);
@@ -1166,7 +1215,8 @@ impl Monitor<'_> {
                 }
             }
         }
-        self.dwell = accepted.dwell;
+        std::mem::swap(&mut self.dwell, &mut accepted.dwell);
+        self.scratch = scratch;
         self.last_time = Some(end);
         Ok(causes != 0)
     }
