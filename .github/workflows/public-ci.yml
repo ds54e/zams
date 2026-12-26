@@ -141,15 +141,7 @@ jobs:
             --test cosim --test workflow --test v012_cosim_fst_vectors --test v0270_fst_surfer \
             --test v013_cross_backend_parity --test v013_runner_v2_host --test v0380_cosim_power \
             --test v0420_cosim_isolation --test v0430_cosim_stb \
-            --test v0490_acmi_bench_report --test v0490_analysis_hardening \
-            --test v0490_analysis_hb_probe_core --test v0490_batch_plan_hardening \
-            --test v0490_cards_disk_views --test v0490_cards_hardening \
-            --test v0490_check_hardening --test v0490_cli_periodic_compat \
-            --test v0490_compat_pvt_soa_hardening --test v0490_control_vm_study_hardening \
-            --test v0490_cosim_failclosed --test v0490_cosim_ie_checkpoint \
-            --test v0490_cosim_map_ports --test v0490_dcmatch_mc_hardening \
-            --test v0490_deck_hardening --test v0490_devices_hardening \
-            --test v0490_expr_hardening --test v0490_front_subckt_bins
+            --test v0490_acmi_bench_report --test v0490_hardening_a
           cargo test --offline --locked -p zams-cli --doc
       - name: Test zams-cli (cli-1)
         if: matrix.leg == 'cli-1'
@@ -164,15 +156,7 @@ jobs:
             --test v0390_rfic --test v0400_frozen_stb --test v0400_tral_pdk_general \
             --test v0430_deck_center --test v0440_rom_export \
             --test v0440_shared_tape_mc --test v0440_sim_windows --test v0460_cli_native_bsim4 \
-            --test v0490_inventory_doctor_hardening --test v0490_liberty_touchstone_parse \
-            --test v0490_machine_outcome_support --test v0490_measure_hardening \
-            --test v0490_pdk_hardening --test v0490_probe_digital_hardening \
-            --test v0490_rc_pins_initial --test v0490_rc_rom_hardening \
-            --test v0490_rf_emir_errorbars_hardening --test v0490_sim_hardening \
-            --test v0490_spectre_compat --test v0490_spectre_front_hardening \
-            --test v0490_spectre_input_struct --test v0490_spectre_stats_alter \
-            --test v0490_touchstone_xwf_hardening --test v0490_vams_fst_four_hardening \
-            --test v0490_wave_raw_vcd_hardening --test v0490_why_source_text_hardening
+            --test v0490_hardening_b --test v0490_pdk_hardening
 
   cosim-runners:
     if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
@@ -382,15 +366,7 @@ jobs:
             --test cosim --test workflow --test v012_cosim_fst_vectors --test v0270_fst_surfer `
             --test v013_cross_backend_parity --test v013_runner_v2_host --test v0380_cosim_power `
             --test v0420_cosim_isolation --test v0430_cosim_stb `
-            --test v0490_acmi_bench_report --test v0490_analysis_hardening `
-            --test v0490_analysis_hb_probe_core --test v0490_batch_plan_hardening `
-            --test v0490_cards_disk_views --test v0490_cards_hardening `
-            --test v0490_check_hardening --test v0490_cli_periodic_compat `
-            --test v0490_compat_pvt_soa_hardening --test v0490_control_vm_study_hardening `
-            --test v0490_cosim_failclosed --test v0490_cosim_ie_checkpoint `
-            --test v0490_cosim_map_ports --test v0490_dcmatch_mc_hardening `
-            --test v0490_deck_hardening --test v0490_devices_hardening `
-            --test v0490_expr_hardening --test v0490_front_subckt_bins `
+            --test v0490_acmi_bench_report --test v0490_hardening_a `
             -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --offline --locked -p zams-cli --doc -- --test-threads=4
@@ -403,15 +379,7 @@ jobs:
           cargo test --offline --locked -p zams-cli `
             --test suite_l10_dogfood --test suite_l12_v023_v027 `
             --test v012_gui_op_dc_raw --test v0400_frozen_stb `
-            --test v0490_inventory_doctor_hardening --test v0490_liberty_touchstone_parse `
-            --test v0490_machine_outcome_support --test v0490_measure_hardening `
-            --test v0490_pdk_hardening --test v0490_probe_digital_hardening `
-            --test v0490_rc_pins_initial --test v0490_rc_rom_hardening `
-            --test v0490_rf_emir_errorbars_hardening --test v0490_sim_hardening `
-            --test v0490_spectre_compat --test v0490_spectre_front_hardening `
-            --test v0490_spectre_input_struct --test v0490_spectre_stats_alter `
-            --test v0490_touchstone_xwf_hardening --test v0490_vams_fst_four_hardening `
-            --test v0490_why_source_text_hardening `
+            --test v0490_hardening_b --test v0490_pdk_hardening `
             -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test zams-cli (cli-2) on Windows x64
@@ -426,7 +394,7 @@ jobs:
             --test v0240_runner_v4 --test v025_complexity --test v032_finfet_gan_osdi `
             --test v0390_rfic --test v0400_tral_pdk_general --test v0430_deck_center `
             --test v0440_rom_export --test v0440_shared_tape_mc --test v0440_sim_windows `
-            --test v0460_cli_native_bsim4 --test v0490_wave_raw_vcd_hardening `
+            --test v0460_cli_native_bsim4 `
             -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test remaining workspace crates on Windows x64
