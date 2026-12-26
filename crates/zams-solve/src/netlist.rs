@@ -1863,6 +1863,7 @@ pub(crate) fn located(
 
 mod expr;
 mod hierarchy;
+mod models;
 mod mos1;
 mod spectre;
 pub use hierarchy::SpiceTemplate;
@@ -2167,7 +2168,8 @@ pub struct SpiceDeck {
     /// Effective top-level parameters at this sweep point.
     pub parameters: BTreeMap<String, f64>,
     pub options: BTreeMap<String, String>,
-    pub models: BTreeMap<String, ModelCard>,
+    /// Qualified names in lexical key order. Mutable access detaches just that name.
+    pub models: models::ModelTable,
     pub model_origins: BTreeMap<String, SourceLine>,
     pub option_origins: BTreeMap<String, SourceLine>,
     // Local simulator TNOM in Celsius, keyed by qualified OSDI model name.
@@ -3146,7 +3148,7 @@ impl SpiceDeck {
                         add_line(
                             b,
                             element.nodes,
-                            self.models.get(*model),
+                            self.models.get(model),
                             element.multiplier,
                             name,
                             loc,
@@ -3162,7 +3164,7 @@ impl SpiceDeck {
                         add_tline(b, [p, n, q, m], params, element.multiplier, name, loc)
                             .map_err(|e| located(loc, e))?;
                     }
-                    ('r', [r]) if !self.models.contains_key(*r) => {
+                    ('r', [r]) if !self.models.contains_key(r) => {
                         let value = match element.literal {
                             Some(v) => v,
                             None => stamp_number(r)?,
@@ -3184,7 +3186,7 @@ impl SpiceDeck {
                         )
                         .map_err(|e| located(loc, e));
                     }
-                    ('c', [model, args @ ..]) if self.models.contains_key(*model) => {
+                    ('c', [model, args @ ..]) if self.models.contains_key(model) => {
                         let (c, inline_ic) = semiconductor_cap(
                             &self.models[*model],
                             args,
@@ -3246,7 +3248,7 @@ impl SpiceDeck {
                     ('j', [model, params @ ..]) => {
                         let card = self
                             .models
-                            .get(*model)
+                            .get(model)
                             .ok_or_else(|| error(format!("unknown JFET model {model}")))?;
                         b.netlist_jfet(
                             [p, n, element.nodes[2]],
@@ -3260,7 +3262,7 @@ impl SpiceDeck {
                     ('q', [model, args @ ..]) if args.len() <= 1 => {
                         let card = self
                             .models
-                            .get(*model)
+                            .get(model)
                             .ok_or_else(|| error(format!("unknown BJT model {model}")))?;
                         let e = element.nodes[2];
                         let sub = element.nodes[3];
@@ -3291,7 +3293,7 @@ impl SpiceDeck {
                     ('w', [model, control, state @ ..]) => {
                         let switch = current_switch(
                             b,
-                            self.models.get(*model),
+                            self.models.get(model),
                             p,
                             n,
                             state,
@@ -3328,7 +3330,7 @@ impl SpiceDeck {
                     ('n' | 'm', [model, params @ ..]) => {
                         let (key, card) = self
                             .models
-                            .get_key_value(*model)
+                            .get_key_value(model)
                             .ok_or_else(|| error(format!("missing model {model} in {name}")))?;
                         if element.kind == 'm' && card.is_mos1() {
                             return card

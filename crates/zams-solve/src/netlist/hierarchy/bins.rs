@@ -30,27 +30,40 @@ impl Bin {
         }
     }
 
+    const KEYS: [&str; 4] = ["lmin", "lmax", "wmin", "wmax"];
+
+    pub(super) fn take_bounds(params: &mut Vec<(String, String)>) -> Vec<(String, String)> {
+        let mut bounds = Vec::new();
+        params.retain_mut(|param| {
+            if Self::KEYS.contains(&param.0.as_str()) {
+                bounds.push(std::mem::take(param));
+                false
+            } else {
+                true
+            }
+        });
+        bounds
+    }
+
     /// An exact dotted name without bin attributes remains an ordinary model.
-    pub(super) fn take_bounds(
+    pub(super) fn evaluate_bounds(
         name: &str,
-        params: &mut Vec<(String, String)>,
-        scope: &Scope,
+        params: &[(String, String)],
+        mut number: impl FnMut(&str) -> Result<f64>,
     ) -> Result<Option<BinBounds>> {
-        if base_name(name).is_none() {
+        if params.is_empty() {
             return Ok(None);
         }
 
-        const KEYS: [&str; 4] = ["lmin", "lmax", "wmin", "wmax"];
         let mut bounds = [None; 4];
-        for (key, expr) in params.iter() {
-            if let Some(i) = KEYS.iter().position(|&k| k == key) {
-                if bounds[i].replace(scope.num(expr)?).is_some() {
-                    return Err(error(format!("duplicate {key} on model {name}")));
-                }
+        for (key, expr) in params {
+            let i = Self::KEYS
+                .iter()
+                .position(|&k| k == key)
+                .ok_or_else(|| error(format!("unknown bin bound {key} on model {name}")))?;
+            if bounds[i].replace(number(expr)?).is_some() {
+                return Err(error(format!("duplicate {key} on model {name}")));
             }
-        }
-        if bounds.iter().all(Option::is_none) {
-            return Ok(None);
         }
         let [Some(lmin), Some(lmax), Some(wmin), Some(wmax)] = bounds else {
             return Err(error(format!(
@@ -59,7 +72,6 @@ impl Bin {
         };
         let bounds = BinBounds::new(lmin, lmax, wmin, wmax)
             .map_err(|e| error(format!("{e} on model {name}")))?;
-        params.retain(|(key, _)| !KEYS.contains(&key.as_str()));
         Ok(Some(bounds))
     }
 }
@@ -148,6 +160,15 @@ impl BinFamily {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_bound_returns_a_model_error() {
+        let params = [("length".into(), "1".into())];
+        let err = Bin::evaluate_bounds("n.1", &params, |_| unreachable!()).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("unknown bin bound length on model n.1"));
+    }
 
     #[test]
     fn evaluated_bounds_select_shared_corner_and_outer_edges() -> Result<()> {

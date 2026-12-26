@@ -1002,6 +1002,36 @@ mod tests {
     }
 
     #[test]
+    fn tainted_and_literal_specializations_keep_card_order() -> Result<()> {
+        let t = template(
+            ".param mc_r=1k
+            .subckt pair p r=1k
+            R1 p mid {r}
+            I1 mid 0 1u ac 1 30
+            .ends
+            Xa a pair r=1k
+            Xb b pair r={mc_r}
+            Rsep a b 10
+            Xc c pair r={mc_r}
+            Xd d pair r=1k",
+        )?;
+        let compiled = t.point(0)?;
+        let flat = t.point_flat(0)?;
+        // Two distinct frame keys, each used twice, with a flat card between runs.
+        assert_eq!(compiled.expansion.parameters.len(), 2);
+        assert_eq!(compiled.expansion.runs.len(), 4);
+        assert_eq!(compiled.ac_sources, flat.ac_sources);
+        assert_eq!(compiled.elements().len(), flat.elements().len());
+        for (a, b) in compiled.elements().iter().zip(flat.elements()) {
+            assert_eq!(
+                (&a.name, &a.nodes, &a.args, a.ac),
+                (&b.name, &b.nodes, &b.args, b.ac)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn sibling_overrides_keep_their_order_and_caller_scope() -> Result<()> {
         let deck = template(
             ".subckt load p a=1 b=1\nR1 p 0 {b}\n.ends

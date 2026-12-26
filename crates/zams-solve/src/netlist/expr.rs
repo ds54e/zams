@@ -38,14 +38,15 @@ impl Definitions {
         caller: &ScopedValues,
         child: &ScopedValues,
     ) -> Result<f64> {
-        evaluate(rhs, |key| {
+        // Implicit M scales elements only. It never binds a parameter in the child.
+        evaluate(rhs, &mut false, |key, tainted| {
             if !self.precedes(key, "m") {
-                if let Some(value) = caller.get(key) {
+                if let Some(value) = caller.lookup(key, tainted) {
                     return Ok(value);
                 }
             }
             self.get(key)
-                .and_then(|_| child.get(key))
+                .and_then(|_| child.lookup(key, tainted))
                 .ok_or_else(|| error(format!("undefined parameter {key}")))
         })
     }
@@ -94,11 +95,12 @@ pub(super) struct ScopedValues(Option<Arc<Frame>>);
 struct Frame {
     parent: ScopedValues,
     local: Values,
+    tainted: BTreeSet<String>,
     hash: u64,
 }
 
 impl ScopedValues {
-    fn child(&self, local: Values) -> Self {
+    fn child(&self, local: Values, tainted: BTreeSet<String>) -> Self {
         if local.is_empty() {
             return self.clone();
         }
@@ -108,17 +110,27 @@ impl ScopedValues {
         for (name, value) in &local {
             (name, value.to_bits()).hash(&mut hasher);
         }
+        tainted.hash(&mut hasher);
         Self(Some(Arc::new(Frame {
             parent: self.clone(),
             local,
+            tainted,
             hash: hasher.finish(),
         })))
     }
 
-    fn get(&self, name: &str) -> Option<f64> {
+    pub(super) fn has_tainted_locals(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|frame| !frame.tainted.is_empty())
+    }
+
+    // Follow the same shadowing rules for provenance as for the value.
+    fn lookup(&self, name: &str, tainted: &mut bool) -> Option<f64> {
         let mut next = self.0.as_deref();
         while let Some(frame) = next {
             if let Some(&value) = frame.local.get(name) {
+                *tainted |= frame.tainted.contains(name);
                 return Some(value);
             }
             next = frame.parent.0.as_deref();
@@ -147,6 +159,7 @@ impl PartialEq for Frame {
     fn eq(&self, other: &Self) -> bool {
         self.hash == other.hash
             && self.parent == other.parent
+            && self.tainted == other.tainted
             && self.local.len() == other.local.len()
             && self
                 .local
@@ -191,12 +204,13 @@ fn binary(a: Operand, b: Operand, op: impl FnOnce(f64, f64) -> f64) -> Result<Op
 struct Parser<'a, F> {
     rest: &'a str,
     lookup: F,
+    tainted: &'a mut bool,
     // Inactive branches are parsed for syntax only. In particular, they
     // must not enqueue dependencies on the resolver's active path.
     active: bool,
 }
 
-impl<F: FnMut(&str) -> Result<Operand>> Parser<'_, F> {
+impl<F: FnMut(&str, &mut bool) -> Result<Operand>> Parser<'_, F> {
     fn parse(&mut self, min: u8, depth: usize) -> Result<Operand> {
         if depth > MAX_EXPRESSION_DEPTH {
             return Err(error(format!(
@@ -282,7 +296,7 @@ impl<F: FnMut(&str) -> Result<Operand>> Parser<'_, F> {
                     }
                 } else if self.active {
                     // Nominal GF180 wrappers validate all arguments without sampling.
-                    match (self.lookup)("sw_stat_mismatch")? {
+                    match (self.lookup)("sw_stat_mismatch", self.tainted)? {
                         Some(0.) => b.and(c).and(first),
                         None => None,
                         _ => {
@@ -336,8 +350,20 @@ impl<F: FnMut(&str) -> Result<Operand>> Parser<'_, F> {
         if s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
             let n = core::identifier_len(s);
             self.rest = &s[n..];
+            let lower;
+            let mut key = &s[..n];
+            if key.bytes().any(|b| b.is_ascii_uppercase()) {
+                lower = key.to_ascii_lowercase();
+                key = &lower;
+            }
+            // Even nominal draws and deferred operands can coincide bitwise
+            // with a constant. Mark the token before evaluating its arguments.
+            *self.tainted |= matches!(
+                key,
+                "agauss" | "gauss" | "aunif" | "unif" | "temper" | "hertz"
+            ) || key.starts_with("mc");
             if core::take(&mut self.rest, "(") {
-                return self.function(&s[..n].to_ascii_lowercase(), depth + 1);
+                return self.function(key, depth + 1);
             }
             if !self.active {
                 return Ok(None);
@@ -345,12 +371,7 @@ impl<F: FnMut(&str) -> Result<Operand>> Parser<'_, F> {
             if s[..n].parse::<f64>().is_ok_and(|v| !v.is_finite()) {
                 return Err(error("non-finite parameter expression"));
             }
-            let key = &s[..n];
-            return if key.bytes().any(|b| b.is_ascii_uppercase()) {
-                (self.lookup)(&key.to_ascii_lowercase())
-            } else {
-                (self.lookup)(key)
-            };
+            return (self.lookup)(key, self.tainted);
         }
         let n = core::numeric_token_len(s);
         if n == 0 {
@@ -364,7 +385,11 @@ impl<F: FnMut(&str) -> Result<Operand>> Parser<'_, F> {
         self.active.then(|| finite(v)).transpose()
     }
 }
-fn evaluate_partial(s: &str, lookup: impl FnMut(&str) -> Result<Operand>) -> Result<Operand> {
+fn evaluate_partial(
+    s: &str,
+    tainted: &mut bool,
+    lookup: impl FnMut(&str, &mut bool) -> Result<Operand>,
+) -> Result<Operand> {
     // Decimal overrides and model constants need no operator scan. Keep
     // signs, engineering units and diagnostics in the expression parser.
     if matches!(s.as_bytes().first(), Some(b'0'..=b'9' | b'.')) {
@@ -375,6 +400,7 @@ fn evaluate_partial(s: &str, lookup: impl FnMut(&str) -> Result<Operand>) -> Res
     let mut parser = Parser {
         rest: s,
         lookup,
+        tainted,
         active: true,
     };
     let v = parser.parse(0, 0)?;
@@ -383,16 +409,24 @@ fn evaluate_partial(s: &str, lookup: impl FnMut(&str) -> Result<Operand>) -> Res
     }
     Ok(v)
 }
-fn evaluate(s: &str, mut lookup: impl FnMut(&str) -> Result<f64>) -> Result<f64> {
+fn evaluate(
+    s: &str,
+    tainted: &mut bool,
+    mut lookup: impl FnMut(&str, &mut bool) -> Result<f64>,
+) -> Result<f64> {
     // Only the dependency walk can return a deferred operand.
-    evaluate_partial(s, |name| lookup(name).map(Some))?
+    evaluate_partial(s, tainted, |name, flag| lookup(name, flag).map(Some))?
         .ok_or_else(|| error("unresolved parameter expression"))
 }
 
 pub(super) fn value(s: &str, values: &ScopedValues) -> Result<f64> {
-    evaluate(s, |name| {
+    model_value(s, values, &mut false)
+}
+
+pub(super) fn model_value(s: &str, values: &ScopedValues, tainted: &mut bool) -> Result<f64> {
+    evaluate(s, tainted, |name, tainted| {
         values
-            .get(name)
+            .lookup(name, tainted)
             .ok_or_else(|| error(format!("undefined parameter {name}")))
     })
 }
@@ -401,6 +435,7 @@ struct Resolver<'a> {
     defaults: &'a Definitions,
     overrides: &'a Definitions,
     values: Values,
+    tainted: BTreeSet<String>,
     origins: Option<&'a BTreeMap<String, super::SourceLine>>,
 }
 impl Resolver<'_> {
@@ -432,15 +467,17 @@ impl Resolver<'_> {
                 .or_else(|| self.defaults.get(name))
                 .ok_or_else(|| error(format!("undefined parameter {name}")))?;
             let start = work.len();
-            let value = evaluate_partial(expr, |key| {
+            let mut tainted = false;
+            let value = evaluate_partial(expr, &mut tainted, |key, tainted| {
                 if (override_expr.is_some() && !self.overrides.precedes(key, name))
                     || (key == name && self.defaults.positions.contains_key(name))
                 {
-                    if let Some(v) = self.caller.get(key) {
+                    if let Some(v) = self.caller.lookup(key, tainted) {
                         return Ok(Some(v));
                     }
                 }
                 if let Some(&v) = self.values.get(key) {
+                    *tainted |= self.tainted.contains(key);
                     return Ok(Some(v));
                 }
                 // Unresolved locals shadow inherited bindings. Only an edge
@@ -457,7 +494,7 @@ impl Resolver<'_> {
                     return Ok(None);
                 }
                 self.caller
-                    .get(key)
+                    .lookup(key, tainted)
                     .map(Some)
                     .ok_or_else(|| error(format!("undefined parameter {key}")))
             })
@@ -489,6 +526,9 @@ impl Resolver<'_> {
             })?;
             if let Some(v) = value {
                 active.remove(name);
+                if tainted {
+                    self.tainted.insert(name.into());
+                }
                 self.values.insert(name.into(), v);
             } else {
                 // Finish after all missing operands, in left-to-right order.
@@ -499,7 +539,7 @@ impl Resolver<'_> {
         Ok(())
     }
 }
-pub(super) fn definition_value(s: &str, defaults: &Definitions) -> Result<f64> {
+pub(super) fn definition_value(s: &str, defaults: &Definitions, tainted: &mut bool) -> Result<f64> {
     let empty = ScopedValues::default();
     let overrides = Definitions::new();
     let mut resolver = Resolver {
@@ -507,10 +547,12 @@ pub(super) fn definition_value(s: &str, defaults: &Definitions) -> Result<f64> {
         defaults,
         overrides: &overrides,
         values: Values::new(),
+        tainted: BTreeSet::new(),
         origins: None,
     };
-    evaluate(s, |name| {
+    evaluate(s, tainted, |name, tainted| {
         resolver.visit(std::iter::once(name))?;
+        *tainted |= resolver.tainted.contains(name);
         Ok(resolver.values[name])
     })
 }
@@ -523,15 +565,26 @@ pub(super) fn resolve(
     overrides: &Definitions,
     origins: &BTreeMap<String, super::SourceLine>,
 ) -> Result<ScopedValues> {
+    resolve_with_taint(caller, defaults, overrides, origins, BTreeSet::new())
+}
+
+pub(super) fn resolve_with_taint(
+    caller: &ScopedValues,
+    defaults: &Definitions,
+    overrides: &Definitions,
+    origins: &BTreeMap<String, super::SourceLine>,
+    tainted: BTreeSet<String>,
+) -> Result<ScopedValues> {
     let mut resolver = Resolver {
         caller,
         defaults,
         overrides,
         values: Values::new(),
+        tainted,
         origins: Some(origins),
     };
     resolver.visit(defaults.keys().chain(overrides.keys()).map(String::as_str))?;
-    Ok(caller.child(resolver.values))
+    Ok(caller.child(resolver.values, resolver.tainted))
 }
 
 #[cfg(test)]
@@ -540,7 +593,7 @@ mod tests {
 
     #[test]
     fn mil_literals_preserve_netlist_rounding() -> Result<()> {
-        let bits = |s: &str| evaluate(s, |_| unreachable!()).map(f64::to_bits);
+        let bits = |s: &str| value(s, &ScopedValues::default()).map(f64::to_bits);
         assert_eq!(bits("3.0mil")?, ((3.0_f64 * 1e-5) * 2.54).to_bits());
         for i in 1..=1000 {
             let text = format!("{}.{}mil", i / 10, i % 10);
@@ -552,7 +605,7 @@ mod tests {
 
     #[test]
     fn power_precedence_and_spice_functions() -> Result<()> {
-        let values = ScopedValues::default().child([("x".into(), 2.)].into());
+        let values = ScopedValues::default().child([("x".into(), 2.)].into(), BTreeSet::new());
         for (expr, expected) in [
             ("-x**2", -4.),
             ("(-x)^2", 4.),
@@ -637,8 +690,27 @@ mod tests {
             defs.insert(format!("p{i}"), format!("1 ? p{} : 0", i + 1));
         }
         defs.insert("p10000".into(), "p0".into());
-        let err = definition_value("p0", &defs).unwrap_err();
+        let err = definition_value("p0", &defs, &mut false).unwrap_err();
         assert!(err.to_string().contains("circular .param dependency at p0"));
+    }
+
+    #[test]
+    fn unsupported_draws_keep_their_parser_errors_and_taint() {
+        for (name, args) in [("gauss", "1,2,3"), ("aunif", "1,2"), ("unif", "1,2")] {
+            for switch in ["", "sw_stat_mismatch=0 ", "sw_stat_mismatch=1 "] {
+                let text = format!("draw\n.param {switch}x={name}({args})");
+                let err = crate::parse_spice_str(&text, None).unwrap_err();
+                assert!(
+                    err.to_string()
+                        .ends_with(&format!("unknown binary function {name}")),
+                    "{err}"
+                );
+            }
+            let mut tainted = false;
+            let expr = format!("{name}({args})");
+            assert!(model_value(&expr, &ScopedValues::default(), &mut tainted).is_err());
+            assert!(tainted, "{expr}");
+        }
     }
 
     #[test]
@@ -707,10 +779,10 @@ mod tests {
         defs.insert("c".into(), "3".into());
         let empty = ScopedValues::default();
         let values = resolve(&empty, &defs, &Definitions::new(), &BTreeMap::new())?;
-        assert_eq!(values.get("a"), Some(1.));
-        assert_eq!(values.get("p0").unwrap().to_bits(), (-0.0f64).to_bits());
+        assert_eq!(value("a", &values)?, 1.);
+        assert_eq!(value("p0", &values)?.to_bits(), (-0.0f64).to_bits());
         assert_eq!(
-            definition_value("p0", &defs)?.to_bits(),
+            definition_value("p0", &defs, &mut false)?.to_bits(),
             (-0.0f64).to_bits()
         );
         Ok(())
@@ -729,7 +801,10 @@ mod tests {
     #[test]
     fn retained_instance_scopes_share_the_parent_table() -> Result<()> {
         let empty = ScopedValues::default();
-        let parent = empty.child((0..1000).map(|i| (format!("p{i}"), i as f64)).collect());
+        let parent = empty.child(
+            (0..1000).map(|i| (format!("p{i}"), i as f64)).collect(),
+            BTreeSet::new(),
+        );
         let root = parent.0.as_ref().unwrap();
         let weak = Arc::downgrade(root);
         let mut keys = std::collections::HashSet::new();
@@ -739,8 +814,8 @@ mod tests {
             let frame = child.0.as_ref().unwrap();
             assert!(Arc::ptr_eq(frame.parent.0.as_ref().unwrap(), root));
             assert_eq!(frame.local.len(), 1);
-            assert_eq!(child.get("p0"), Some(i as f64));
-            assert_eq!(child.get("p999"), Some(999.));
+            assert_eq!(value("p0", &child)?, i as f64);
+            assert_eq!(value("p999", &child)?, 999.);
             assert!(keys.insert(child));
         }
         // One shared table and one local binding per distinct cache key.

@@ -11,9 +11,11 @@ use std::sync::Arc;
 mod bins;
 pub(super) use bins::base_name as bin_base;
 mod expansion;
+mod model_pool;
 use bins::{Bin, BinFamily};
 use expansion::{Compiler, Paths};
 pub(super) use expansion::{ElementView, Expansion};
+use model_pool::ModelPool;
 
 // Reading and dropping nested definitions uses the worker stack. Instance
 // expansion uses a heap stack and can accommodate longer chains of flat cells.
@@ -546,7 +548,7 @@ fn block(
 }
 
 struct Declarations<'a> {
-    local_tnom: Option<f64>,
+    local_tnom: Option<(f64, bool)>,
     geometry_scale: f64,
     wnflag: bool,
     prefix: u32,
@@ -827,8 +829,8 @@ impl SpiceTemplate {
         for card in root.cards {
             let at = |e| super::located(card.source.as_ref(), e);
             if grid
-                .take_card(&card.cmd, &card.args, |s| {
-                    super::expr::definition_value(s, &root.params)
+                .take_card_with_taint(&card.cmd, &card.args, |s, tainted| {
+                    super::expr::definition_value(s, &root.params, tainted)
                 })
                 .map_err(at)?
             {
@@ -869,23 +871,29 @@ impl SpiceTemplate {
 
     /// Elaborate fresh elements, options and initial conditions for a Cartesian grid point.
     pub fn point(&self, index: usize) -> Result<SpiceDeck> {
-        self.elaborate(index, true, &[])
+        self.elaborate(index, true, &[], Some(ModelPool::default()))
     }
 
     /// Eager flat elaboration in the same primitive and unknown order as `point`.
     pub fn point_flat(&self, index: usize) -> Result<SpiceDeck> {
-        self.elaborate(index, false, &[])
+        self.elaborate(index, false, &[], Some(ModelPool::default()))
     }
 
     /// Override root parameters or temperature (degrees Celsius) before
     /// resolving dependent expressions, local models and device geometry.
     /// Each point starts at the template defaults and grid coordinates.
     pub fn point_with_parameters(&self, index: usize, values: &[(&str, f64)]) -> Result<SpiceDeck> {
-        self.elaborate(index, true, values)
+        self.elaborate(index, true, values, Some(ModelPool::default()))
     }
 
-    fn elaborate(&self, index: usize, compact: bool, values: &[(&str, f64)]) -> Result<SpiceDeck> {
-        let mut coordinates = self.grid.coordinates(index)?;
+    fn elaborate(
+        &self,
+        index: usize,
+        compact: bool,
+        values: &[(&str, f64)],
+        models: Option<ModelPool>,
+    ) -> Result<SpiceDeck> {
+        let (mut coordinates, mut tainted) = self.grid.coordinates_with_taint(index)?;
         for &(name, value) in values {
             let name = name.to_ascii_lowercase();
             if !value.is_finite() || (name == "temp" && value <= -273.15) {
@@ -897,10 +905,14 @@ impl SpiceTemplate {
             {
                 return Err(error(format!("unknown sweep parameter {name}")));
             }
+            tainted.remove(&name);
             coordinates.insert(name, value);
         }
         let (source_steps, overrides) =
             super::expr::sweep_bindings(&coordinates, &self.grid.source_steps);
+        // Sweep values become decimal literals here. Preserve provenance for
+        // parameter bindings only, since a source step cannot shadow a parameter.
+        tainted.retain(|name| overrides.contains_key(name));
         let scope = Scope {
             source_steps,
             ports: self
@@ -915,11 +927,12 @@ impl SpiceTemplate {
                 })
                 .collect(),
             multiplier: 1.,
-            values: resolve(
+            values: super::expr::resolve_with_taint(
                 &ScopedValues::default(),
                 &self.root.params,
                 &overrides,
                 &self.root.origins,
+                tainted,
             )?,
             ..Default::default()
         };
@@ -934,6 +947,7 @@ impl SpiceTemplate {
             compact,
             globals: &self.globals,
             compiler: Compiler::default(),
+            models,
             calls: 0,
             elements: 0,
         };
@@ -952,6 +966,7 @@ struct Elaborator<'a> {
     compact: bool,
     globals: &'a BTreeSet<String>,
     compiler: Compiler,
+    models: Option<ModelPool>,
     calls: usize,
     elements: usize,
 }
@@ -977,7 +992,7 @@ impl<'a> Elaborator<'a> {
     }
 
     fn enter(
-        &self,
+        &mut self,
         deck: &mut SpiceDeck,
         body: &'a Block,
         mut scope: Scope<'a>,
@@ -985,11 +1000,12 @@ impl<'a> Elaborator<'a> {
         // A library subcircuit inherits the nominal temperature where it
         // was declared. A caller's local option applies only in its own scope.
         let local_tnom = match &body.local_tnom {
-            Some((expr, source)) => Some(
-                scope
-                    .num(expr)
-                    .map_err(|e| super::located(source.as_ref(), e))?,
-            ),
+            Some((expr, source)) => {
+                let mut tainted = false;
+                let tnom = super::expr::model_value(expr, &scope.values, &mut tainted)
+                    .map_err(|e| super::located(source.as_ref(), e))?;
+                Some((tnom, tainted))
+            }
             None => scope.lexical.last().and_then(|frame| frame.local_tnom),
         };
         let geometry_scale = match &body.geometry_scale {
@@ -1008,108 +1024,13 @@ impl<'a> Elaborator<'a> {
                 .map_err(|e| super::located(source.as_ref(), e))?,
             None => scope.wnflag(),
         };
-        let mut declarations = BTreeMap::new();
-        for Card {
-            cmd, args, source, ..
-        } in &body.cards
-        {
-            if cmd == ".model" {
-                let w = fields(args)?;
-                let [name, ty, rest @ ..] = &w[..] else {
-                    return Err(error("malformed .model"));
-                };
-                // A child scope can shadow an inherited model. Within this
-                // scope only geometry bins support replacement.
-                let key = name.to_ascii_lowercase();
-                if matches!(declarations.get(&key), Some((_, None))) {
-                    continue;
-                }
-                let mut card = ModelCard {
-                    model_type: ty.to_ascii_lowercase(),
-                    numeric: vec![],
-                    strings: vec![],
-                };
-                let qualified = scope.qualify(name, &deck.expansion.paths);
-                let mut params = model_params(rest)?;
-                let native = !matches!(
-                    card.model_type.as_str(),
-                    "d" | "c"
-                        | "r"
-                        | "res"
-                        | "sw"
-                        | "csw"
-                        | "npn"
-                        | "pnp"
-                        | "njf"
-                        | "pjf"
-                        | "ltra"
-                        | "mtl"
-                );
-                let bounds = if native {
-                    Bin::take_bounds(name, &mut params, &scope)
-                        .map_err(|e| super::located(source.as_ref(), e))?
-                } else {
-                    None
-                };
-                for (k, v) in super::model_assignments(ty, params) {
-                    let k = card
-                        .numeric_parameter(&k)
-                        .map_err(|e| super::located(source.as_ref(), e))?
-                        .to_owned();
-                    match scope.num(&v) {
-                        Ok(n) => card.numeric.push((k, n)),
-                        Err(_)
-                            if native
-                                && (model_string(&v) || (k == "version" && dotted_release(&v))) =>
-                        {
-                            card.strings.push((k, v.trim_matches(['"', '\'']).into()))
-                        }
-                        Err(e) => {
-                            let e = super::parameter_error(&k, &v, e);
-                            return Err(super::located(source.as_ref(), e));
-                        }
-                    }
-                }
-                // Bind the default where the model is declared, even if a
-                // descendant uses it under a different nominal temperature.
-                if let Some(tnom) = local_tnom {
-                    if native && !card.is_mos1() {
-                        // A native descriptor need not expose a TNOM parameter.
-                        // Pass the simulator option separately from card inputs.
-                        deck.osdi_tnom.insert(qualified.clone(), tnom);
-                    } else if (card.is_mos1()
-                        || matches!(
-                            card.model_type.as_str(),
-                            "d" | "npn" | "pnp" | "njf" | "pjf" | "c" | "r" | "res"
-                        ))
-                        && card.value("tnom").is_none()
-                    {
-                        card.numeric.push(("tnom".into(), tnom));
-                    }
-                }
-                // Validate the declaration itself, even without an instance.
-                if card.is_mos1() {
-                    card.mos1_model([crate::GROUND; 4], crate::CircuitBuilder::DEFAULT_GMIN)
-                        .map_err(|e| super::located(source.as_ref(), e))?;
-                }
-                card.validate_jfet()
-                    .map_err(|e| super::located(source.as_ref(), e))?;
-                if super::BjtType::from_model(&card.model_type).is_some() {
-                    card.bjt_model()
-                        .map_err(|e| super::located(source.as_ref(), e))?;
-                }
-                let binding = ModelBinding {
-                    name: qualified.clone(),
-                    scaled: card.scaled_mos() || card.is_mos1(),
-                };
-                let bin = bounds.map(|bounds| Bin::new(&binding, bounds, &card));
-                declarations.insert(key, (binding, bin));
-                if let Some(origin) = source {
-                    deck.model_origins.insert(qualified.clone(), origin.clone());
-                }
-                deck.models.insert(qualified, card);
-            }
-        }
+        let declarations = model_pool::declare(
+            self.models.as_mut().filter(|_| scope.prefix != 0),
+            deck,
+            &body.cards,
+            &scope,
+            local_tnom,
+        )?;
         // Index the effective declarations so a replaced card leaves no stale bin.
         let mut families = BTreeMap::<String, BinFamily>::new();
         let mut models = BTreeMap::new();
@@ -1288,7 +1209,9 @@ impl<'a> Elaborator<'a> {
                 // determine whether an override can see a sibling argument.
                 let values = match &current.previous {
                     Some((block, args, values))
-                        if std::ptr::eq(*block, inner) && *args == params =>
+                        if std::ptr::eq(*block, inner)
+                            && *args == params
+                            && !values.has_tainted_locals() =>
                     {
                         values.clone()
                     }

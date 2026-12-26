@@ -1,6 +1,7 @@
 //! Cartesian deck sweeps. Only the one-dimensional axes are materialized.
 use super::{hierarchy::fields, AcScale, AcSweep, BTreeMap, DcSweep};
 use crate::{error, Result};
+use std::collections::BTreeSet;
 
 // Match the CLI's sweep budget for each materialized axis. The Cartesian
 // product stays lazy and need only fit a point index.
@@ -15,6 +16,9 @@ fn check_axis(len: usize) -> Result<()> {
 
 pub struct SweepGrid {
     axes: Vec<(String, Vec<f64>)>,
+    // Equal list entries can have different origins. Allocate flags only
+    // for axes with a stochastic or deferred dependency.
+    tainted: BTreeMap<String, Vec<bool>>,
     pub(super) source_steps: Vec<String>,
     points: usize,
     scalar_temperature: Option<String>,
@@ -23,6 +27,7 @@ impl Default for SweepGrid {
     fn default() -> Self {
         Self {
             axes: Vec::new(),
+            tainted: BTreeMap::new(),
             source_steps: Vec::new(),
             points: 1,
             scalar_temperature: None,
@@ -44,6 +49,15 @@ impl SweepGrid {
         cmd: &str,
         args: &str,
         mut number: impl FnMut(&str) -> Result<f64>,
+    ) -> Result<bool> {
+        self.take_card_with_taint(cmd, args, |s, _| number(s))
+    }
+
+    pub(super) fn take_card_with_taint(
+        &mut self,
+        cmd: &str,
+        args: &str,
+        mut number: impl FnMut(&str, &mut bool) -> Result<f64>,
     ) -> Result<bool> {
         let temp = cmd.eq_ignore_ascii_case(".temp");
         if !temp && !cmd.eq_ignore_ascii_case(".step") {
@@ -68,14 +82,21 @@ impl SweepGrid {
             self.scalar_temperature = Some(args.to_owned());
             return Ok(false);
         }
+        let mut flags = Vec::new();
+        let mut range_tainted = false;
         let mut list = |items: &[&str]| -> Result<Vec<f64>> {
             check_axis(items.len())?;
             let mut values = Vec::new();
             values
                 .try_reserve_exact(items.len())
                 .map_err(|_| error("sweep exceeds available storage"))?;
-            for item in items {
-                values.push(number(item)?);
+            for (i, item) in items.iter().enumerate() {
+                let mut tainted = false;
+                values.push(number(item, &mut tainted)?);
+                if tainted {
+                    flags.resize(items.len(), false);
+                    flags[i] = true;
+                }
             }
             Ok(values)
         };
@@ -94,7 +115,7 @@ impl SweepGrid {
             let values = match grid {
                 ["list", values @ ..] if scale.is_empty() && !values.is_empty() => list(values)?,
                 [start, stop, count] if matches!(scale, "dec" | "oct") => {
-                    let count = number(count)?;
+                    let count = number(count, &mut range_tainted)?;
                     if count < 1. || count.fract() != 0. || count >= usize::MAX as f64 {
                         return Err(error(
                             "expected positive integral steps per decade or octave",
@@ -106,8 +127,8 @@ impl SweepGrid {
                         } else {
                             AcScale::Oct
                         },
-                        start: number(start)?,
-                        stop: number(stop)?,
+                        start: number(start, &mut range_tainted)?,
+                        stop: number(stop, &mut range_tainted)?,
                         points: count as usize,
                     };
                     // Use the same log span as AcSweep, including subnormal
@@ -130,9 +151,9 @@ impl SweepGrid {
                 [start, stop, step] => {
                     let sweep = DcSweep {
                         source: String::new(),
-                        start: number(start)?,
-                        stop: number(stop)?,
-                        step: number(step)?,
+                        start: number(start, &mut range_tainted)?,
+                        stop: number(stop, &mut range_tainted)?,
+                        step: number(step, &mut range_tainted)?,
                     };
                     check_axis(sweep.intervals()?.0.saturating_add(1))?;
                     sweep.values()?
@@ -166,6 +187,12 @@ impl SweepGrid {
         if bare && name.starts_with(['v', 'i']) {
             self.source_steps.push(name.into());
         }
+        if range_tainted {
+            flags = vec![true; values.len()];
+        }
+        if !flags.is_empty() {
+            self.tainted.insert(name.into(), flags);
+        }
         self.axes.push((name.into(), values));
         Ok(true)
     }
@@ -181,16 +208,28 @@ impl SweepGrid {
     }
 
     /// The last declared axis varies fastest. Repeated values remain separate runs.
-    pub fn coordinates(&self, mut index: usize) -> Result<BTreeMap<String, f64>> {
+    pub fn coordinates(&self, index: usize) -> Result<BTreeMap<String, f64>> {
+        self.coordinates_with_taint(index).map(|(values, _)| values)
+    }
+
+    pub(super) fn coordinates_with_taint(
+        &self,
+        mut index: usize,
+    ) -> Result<(BTreeMap<String, f64>, BTreeSet<String>)> {
         if index >= self.points {
             return Err(error("sweep index out of range"));
         }
         let mut coordinates = BTreeMap::new();
+        let mut tainted = BTreeSet::new();
         for (name, values) in self.axes.iter().rev() {
-            coordinates.insert(name.clone(), values[index % values.len()]);
+            let i = index % values.len();
+            coordinates.insert(name.clone(), values[i]);
+            if self.tainted.get(name).is_some_and(|flags| flags[i]) {
+                tainted.insert(name.clone());
+            }
             index /= values.len();
         }
-        Ok(coordinates)
+        Ok((coordinates, tainted))
     }
 }
 

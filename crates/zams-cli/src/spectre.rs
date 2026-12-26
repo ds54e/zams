@@ -1920,22 +1920,27 @@ impl Template {
         // These are per-copy phasors. The periodic drive applies the full
         // current multiplier after hierarchy and file-source binding.
         if !self.pac_sources.is_empty() {
-            for (key, record) in deck.models.extract_if(.., |key, _| {
-                self.pac_sources
-                    .contains_key(key.rsplit('.').next().unwrap())
-            }) {
+            let mut pac_models = Vec::new();
+            for (key, record) in &deck.models {
                 let (scope, tag) = key.split_at(key.rfind('.').map_or(0, |i| i + 1));
+                let Some(source) = self.pac_sources.get(tag) else {
+                    continue;
+                };
                 let param = |key: &str| {
-                    crate::deck::first_numeric(&record, key)
+                    crate::deck::first_numeric(record, key)
                         .ok_or_else(|| error(format!("PAC source requires numeric {key}")))
                 };
                 let magnitude = param("mag")?;
                 let (sin, cos) = (param("phase")? % 360.).to_radians().sin_cos();
-                let source = zams_solve::escape_spice_name(&self.pac_sources[tag]);
+                let source = zams_solve::escape_spice_name(source);
                 rf.pac_sources.insert(
                     format!("{scope}{source}"),
                     zams_solve::Complex64::new(magnitude * cos, magnitude * sin),
                 );
+                pac_models.push(key.clone());
+            }
+            for key in pac_models {
+                deck.models.remove(&key);
             }
         }
         for tag in &self.envlp_tags {
