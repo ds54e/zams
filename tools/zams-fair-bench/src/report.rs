@@ -2,11 +2,16 @@ mod baseline;
 mod delta;
 mod json;
 mod markdown;
+mod provenance;
+mod regime;
+
+pub(crate) use provenance::check_commit;
+pub use provenance::{MeasurementOrigin, PatchProvenance, Provenance};
 
 use super::{
-    adapter::STAGES,
+    adapter::{Binary, STAGES},
     plan::{Adapter, Case, Signals},
-    schedule, Plan, Row,
+    schedule, Plan, Row, Workload,
 };
 pub(crate) use baseline::Baseline;
 use delta::Delta;
@@ -16,7 +21,7 @@ pub struct Report<'a> {
     pub(crate) plan: &'a Plan,
     pub(crate) boards: Vec<(Signals, Vec<Row>)>,
     pub(crate) deltas: Vec<Delta<'a>>,
-    pub(crate) hashes: BTreeMap<&'a str, String>,
+    pub(crate) binaries: BTreeMap<&'a str, Binary>,
     pub(crate) host: Vec<(&'static str, String)>,
 }
 
@@ -50,7 +55,7 @@ pub(crate) fn host() -> Vec<(&'static str, String)> {
 }
 
 const SCHEMA: &str = "zams.fair-bench/1";
-const SCOPE: &str = "End-to-end wall time includes setup, parsing, model load, solve and output.";
+const SCOPE: &str = "End-to-end wall time includes setup, parsing, model load, elaboration, solve, output and teardown.";
 
 #[derive(Debug, PartialEq)]
 struct Stats {
@@ -107,6 +112,10 @@ fn optional(value: Option<String>) -> String {
     value.unwrap_or_else(|| "null".into())
 }
 
+fn seconds(value: Option<f64>) -> String {
+    optional(value.map(|s| s.to_string()))
+}
+
 fn array(entries: impl Iterator<Item = String>) -> String {
     format!("[{}]", entries.collect::<Vec<_>>().join(","))
 }
@@ -120,6 +129,17 @@ fn object(entries: &[(&str, String)]) -> String {
 }
 
 impl Row {
+    fn e2e_s(&self) -> Option<f64> {
+        Stats::of(self.wall_ns.iter().map(|&n| n as f64)).map(|stats| stats.median / 1e9)
+    }
+
+    fn solve_only_s(&self) -> Option<f64> {
+        if self.wall_ns.len() != self.solve_only_s.len() || self.solve_only_s.contains(&None) {
+            return None;
+        }
+        Stats::of(self.solve_only_s.iter().flatten().copied()).map(|stats| stats.median)
+    }
+
     fn wall(&self) -> Option<Stats> {
         Stats::of(self.wall_ns.iter().map(|&n| n as f64 * 1e-6))
     }
@@ -130,17 +150,6 @@ impl Row {
 
     fn codes(&self) -> Option<String> {
         self.accuracy.codes.map(|n| format!("{n}/{n}"))
-    }
-}
-
-impl Adapter {
-    fn description(&self) -> (&'static str, Option<&str>) {
-        match self {
-            Self::Zams(preset) => ("zams", Some(preset)),
-            Self::Ngspice(mode) => ("ngspice", Some(mode)),
-            Self::Command => ("command", None),
-            Self::Import => ("import", None),
-        }
     }
 }
 
@@ -166,7 +175,13 @@ impl Report<'_> {
     fn case_json(&self, case: &Case, row: &Row, signals: &Signals) -> String {
         let (adapter, mode) = case.adapter.description();
         let a = row.accuracy;
-        let hash = self.hashes.get(case.name.as_str()).map(|s| quote(s));
+        let binary = self.binaries.get(case.name.as_str());
+        let solve_source = match case.adapter {
+            Adapter::Zams(_) => "startup_timings.solve_ns",
+            Adapter::Ngspice(..) => "rusage trantime",
+            Adapter::Command => "wrapper solve_only_s",
+            Adapter::Import => "",
+        };
         let accuracy = object(&[
             ("max_abs_mv", a.peak_mv.to_string()),
             ("rms_mv", a.rms_mv.to_string()),
@@ -200,14 +215,51 @@ impl Report<'_> {
             ("probe", quote(&signals.probe)),
             ("threshold_v", signals.threshold.to_string()),
             ("accuracy_gate", quote(a.gate(&self.plan.limits))),
-            ("binary_sha256", optional(hash)),
+            ("binary_sha256", optional(binary.map(|b| quote(&b.sha256)))),
+            ("provenance", optional(binary.map(|b| b.provenance.json()))),
+            ("solve_only_s", seconds(row.solve_only_s())),
+            ("e2e_s", seconds(row.e2e_s())),
+            (
+                "solve_only_source",
+                optional(
+                    row.solve_only_s
+                        .iter()
+                        .any(Option::is_some)
+                        .then(|| quote(solve_source)),
+                ),
+            ),
+            (
+                "solve_only_samples_s",
+                array(row.solve_only_s.iter().copied().map(seconds)),
+            ),
             (
                 "bit_parity",
                 optional(self.parity(case).as_deref().map(quote)),
             ),
         ];
-        if let Some(hash) = signals.workload.deck_sha256() {
+        if let Some(hash) = &signals.deck_sha256 {
             fields.push(("deck_sha256", quote(hash)));
+        }
+        if let Workload::PexMesh(mesh) = signals.workload {
+            let tight = mesh.tight();
+            fields.extend([
+                ("seed", mesh.seed.to_string()),
+                ("reltol", mesh.reltol.to_string()),
+                ("abstol", mesh.abstol.to_string()),
+                (
+                    "accuracy_reference",
+                    object(&[
+                        ("preset", quote("cx")),
+                        ("threads", "1".into()),
+                        ("reltol", tight.reltol.to_string()),
+                        ("abstol", tight.abstol.to_string()),
+                        (
+                            "deck_sha256",
+                            optional(signals.reference_sha256.as_deref().map(quote)),
+                        ),
+                    ]),
+                ),
+            ]);
         }
         if let Some(grid) = a.grid {
             fields.push(("ir_drop_mv", grid.drop_mv.to_string()));
@@ -265,6 +317,26 @@ impl Report<'_> {
         ];
         if let Some(mode) = &p.zams_sparse_lu_mode {
             fields.push(("zams_sparse_lu_mode", quote(mode)));
+        }
+        if !p.published.is_empty() {
+            fields.push((
+                "published_quotes",
+                array(p.published.iter().map(|q| {
+                    object(&[
+                        ("name", quote(&q.name)),
+                        ("workload", quote(&q.workload)),
+                        ("solve_only_s", seconds(q.solve_only_s)),
+                        ("e2e_s", seconds(q.e2e_s)),
+                        ("provenance", q.provenance.json()),
+                    ])
+                })),
+            ));
+        }
+        if !p.meshes.is_empty() {
+            fields.push((
+                "cpu_regime_gates",
+                array(self.regimes().iter().map(regime::Comparison::json)),
+            ));
         }
         fields.push(("results", array(results)));
         if let Some(path) = &p.baseline_json {

@@ -1,3 +1,4 @@
+use crate::pex_mesh;
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -9,6 +10,7 @@ pub(crate) enum Workload {
     Mixer,
     Bus,
     Pex,
+    PexMesh(pex_mesh::Mesh),
     Grid,
     RfBus,
 }
@@ -29,6 +31,7 @@ impl Workload {
             Mixer => ("rf_mixer_twotone", 0.45, 1e-6),
             Bus => ("coupled_bus_rlc", 0.5, 6e-9),
             Pex => ("pex_rc_mesh_3d", 0.5, 2e-9),
+            PexMesh(mesh) => (mesh.tier.id(), 0.5, 2e-9),
             Grid => ("power_grid_emir_mesh", 0.98, 4e-9),
             RfBus => ("rf_coupled_rlc_bus", 0.5, 3e-9),
         }
@@ -48,6 +51,7 @@ impl Workload {
         let mut s = format!("{name}\n");
         let step = match self {
             Core => unreachable!(),
+            PexMesh(mesh) => return mesh.deck(),
             Mesh => {
                 s.push_str("Vdd src 0 1\nRfeed src n0 0.1\n");
                 for i in 0..1024 {

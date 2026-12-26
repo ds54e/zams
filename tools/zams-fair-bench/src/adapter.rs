@@ -1,7 +1,7 @@
 use crate::{
     plan::{Adapter, Case, Plan},
     wave::Wave,
-    Result,
+    Result, Workload,
 };
 use std::{
     env, fs,
@@ -79,7 +79,22 @@ impl Drop for Scratch {
 pub(crate) struct Measurement {
     pub wave: Wave,
     pub wall_ns: u64,
+    pub solve_only_s: Option<f64>,
     pub profile: Option<Profile>,
+}
+
+// Only an explicit phase is usable. In particular ngspice's "Total analysis
+// time" includes circuit setup, and "Transient solve time" is just linear solves.
+fn phase_seconds<'a>(lines: impl Iterator<Item = &'a str>, key: &str) -> Result<Option<f64>> {
+    let mut values = lines.filter_map(|line| line.trim().strip_prefix(key));
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let seconds: f64 = value.trim().parse()?;
+    if !seconds.is_finite() || seconds < 0. || values.next().is_some() {
+        return Err(format!("invalid or ambiguous {key} timing").into());
+    }
+    Ok((seconds > 0.).then_some(seconds))
 }
 
 fn ngspice(
@@ -122,7 +137,7 @@ fn ngspice(
     fs::write(
         &input,
         format!(
-            "{title}\n{solver}.save {save}\n.control\nset num_threads={threads}\n.endc\n{body}"
+            "{title}\n{solver}.save {save}\n.control\nset num_threads={threads}\nrun\nrusage trantime\nwrite $rawfile\nquit\n.endc\n{body}"
         ),
     )?;
     // Keep relative .include and .lib paths anchored at the original deck.
@@ -134,7 +149,7 @@ fn ngspice(
 }
 
 mod executable;
-pub(crate) use executable::executable;
+pub(crate) use executable::{executable, Binary};
 
 pub(crate) fn measure(plan: &Plan, case: &Case) -> Result<Measurement> {
     let scratch = Scratch::new()?;
@@ -149,7 +164,7 @@ pub(crate) fn measure(plan: &Plan, case: &Case) -> Result<Measurement> {
         "wave.raw"
     });
 
-    // No persistent simulator, priming pass, solver-only timer or setup subtraction.
+    // No persistent simulator, priming pass or setup subtraction.
     // Include ngspice's deck adaptation and the entire child through output and exit.
     let start = Instant::now();
     match &case.adapter {
@@ -168,6 +183,10 @@ pub(crate) fn measure(plan: &Plan, case: &Case) -> Result<Measurement> {
                     "--raw-out",
                 ])
                 .arg(&output);
+            if let Workload::PexMesh(mesh) = plan.signals.workload {
+                // Prevent mx's preset floor from overriding the shared deck.
+                cmd.arg("--reltol").arg(format!("{:e}", mesh.reltol));
+            }
             if let Some(mode) = &plan.zams_sparse_lu_mode {
                 cmd.args(["--sparse-lu-mode", mode]);
             }
@@ -178,7 +197,7 @@ pub(crate) fn measure(plan: &Plan, case: &Case) -> Result<Measurement> {
                 cmd.arg("--profile");
             }
         }
-        Adapter::Ngspice(mode) => ngspice(
+        Adapter::Ngspice(_, mode) => ngspice(
             &mut cmd,
             &deck,
             &scratch.0,
@@ -210,7 +229,7 @@ pub(crate) fn measure(plan: &Plan, case: &Case) -> Result<Measurement> {
         )
         .into());
     }
-    let mut log = stderr.lines().chain(stdout.lines());
+    let log = stderr.lines().chain(stdout.lines());
     if let Some(failure) = log.clone().find(|line| {
         let s = line.trim_start().to_ascii_lowercase();
         s.starts_with("error:")
@@ -221,12 +240,18 @@ pub(crate) fn measure(plan: &Plan, case: &Case) -> Result<Measurement> {
     }) {
         return Err(failure.to_owned().into());
     }
-    if let Adapter::Ngspice(mode) = &case.adapter {
-        if mode == "klu" && !log.any(|line| line.contains("Using KLU as Direct Linear Solver")) {
+    if let Adapter::Ngspice(_, mode) = &case.adapter {
+        if mode == "klu"
+            && !log
+                .clone()
+                .any(|line| line.contains("Using KLU as Direct Linear Solver"))
+        {
             return Err("ngspice did not confirm KLU".into());
         }
     }
-    let profile = if plan.profile && matches!(case.adapter, Adapter::Zams(_)) {
+    let profile = if matches!(case.adapter, Adapter::Zams(_))
+        && (plan.profile || stderr.lines().any(|s| s.starts_with("startup_timings=")))
+    {
         for line in stderr
             .lines()
             .filter_map(|s| s.strip_prefix("sim threads="))
@@ -235,9 +260,29 @@ pub(crate) fn measure(plan: &Plan, case: &Case) -> Result<Measurement> {
                 return Err(format!("Zams reported a different thread count: {line}").into());
             }
         }
+        if let Workload::PexMesh(mesh) = plan.signals.workload {
+            for value in stderr
+                .lines()
+                .filter(|s| s.starts_with("profile dt_min="))
+                .flat_map(str::split_whitespace)
+                .filter_map(|s| s.strip_prefix("reltol="))
+            {
+                if value.parse::<f64>()? != mesh.reltol {
+                    return Err(format!("Zams reported a different reltol: {value}").into());
+                }
+            }
+        }
         Some(profile(&stderr)?)
     } else {
         None
+    };
+    let solve_only_s = match case.adapter {
+        Adapter::Zams(_) => profile
+            .map(|[_, _, _, _, solve_ns]| solve_ns as f64 / 1e9)
+            .filter(|s| *s > 0.),
+        Adapter::Ngspice(..) => phase_seconds(log, "Transient analysis time =")?,
+        Adapter::Command => phase_seconds(stderr.lines(), "solve_only_s=")?,
+        Adapter::Import => unreachable!(),
     };
     let data = fs::read(output).map_err(|e| format!("reading fresh waveform: {e}"))?;
     let wave = Wave::parse(&data, &plan.signals)?;
@@ -252,6 +297,7 @@ pub(crate) fn measure(plan: &Plan, case: &Case) -> Result<Measurement> {
     Ok(Measurement {
         wave,
         wall_ns,
+        solve_only_s,
         profile,
     })
 }

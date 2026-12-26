@@ -63,6 +63,71 @@ reference waveform, parity checks, alternating pairs and statistics. Voltage
 and timing **error limits** apply to every deck. Set them explicitly for
 comparisons between solvers.
 
+### Seeded PEX meshes and pre-master-48
+
+`--suite pex_mesh` runs an independent size sweep. Select a subset with
+`--mesh-tiers schematic,medium,large` (the default) or use `--mesh-tiers smoke`
+for a quick check. For example, with a KLU-capable ngspice-47 on PATH, run
+
+```sh
+"$bench" --suite pex_mesh --mesh-tiers smoke --runs 2 \
+  --zams zams --presets cx --threads 1 --profile \
+  --ngspice-47 ngspice --ngspice-modes klu
+```
+
+For a 16-thread comparison, set `NG47` and `PRE48` to the executables and
+`PRE48_COMMIT` to the full 40-hex source commit used to build pre-master-48.
+Use the actual patch files in application order. Omit the patch flags for
+an unpatched build.
+
+```sh
+"$bench" --suite pex_mesh --mesh-tiers large --seed 44 \
+  --zams zams --presets cx,ax --threads 16 --profile --runs 4 \
+  --ngspice-47 "$NG47" --ngspice-pre48 "$PRE48" --ngspice-modes klu \
+  --ngspice-pre48-commit "$PRE48_COMMIT" \
+  --ngspice-pre48-patch 01-load.patch --ngspice-pre48-patch 02-solve.patch \
+  --reltol 1e-5 --abstol 1e-13 --json mesh.json --markdown mesh.md
+```
+
+| Tier | Workload | Grid | RC nodes |
+|---|---|---:|---:|
+| smoke | `pex_mesh_smoke` | 4 × 4 | 16 |
+| schematic | `pex_mesh_schematic` | 12 × 12 | 144 |
+| medium | `pex_mesh_medium` | 32 × 32 | 1,024 |
+| large | `pex_mesh_large` | 128 × 128 | 16,384 |
+
+The grids require no PDK. A 5 Ω driver feeds one corner. Each horizontal
+and vertical link is resistive. Each node has a grounded capacitor and each
+cell has one diagonal coupling capacitor. The unsigned 64-bit seed (default
+44) controls link values, node loads and diagonal orientation in row-major
+order. Use `pex_mesh::generate(tier, seed)` to reproduce the default deck.
+The tests pin SHA-256 for all four tiers. Baselines check both the timed
+and tight reference deck digests, including seed and tolerance cards.
+
+Timed cases share `.options reltol=1e-5 abstol=1e-13 vntol=1e-9` by default.
+The harness also passes the requested `--reltol` to Zams to override the
+`mx` preset floor. The deck requests a 1 ps maximum step. Presets can apply
+different step policies. Every mesh requires `--zams`. One separate, untimed
+1T `cx` run uses the same components, a 0.5 ps step and the tighter of the
+requested tolerances and `reltol=1e-7 abstol=1e-15`. Every waveform, including
+the case selected by `--reference` for timing, is graded against this trace.
+JSON records the accuracy settings under `accuracy_reference` on each row.
+The far-corner voltage must start near ground, cross 0.5 V once between
+400 ps and 1.5 ns, and finish above 0.99 V at 2 ns. The maximum sample gap
+is 20 ps. Mesh error limits default to 1 mV peak, 0.017 mV RMS and 1 ps.
+
+For `large` only, `cpu_regime_gates` compares each native 16T Zams case to
+each native 16T ngspice case. Each available timing basis gets its own
+ratio of medians, Zams divided by ngspice. At most 5× is `COMPETITIVE`,
+above 5× through 20× is `SOLVER_TRACK_RESPONSE`, and above 20× is
+`DOCUMENTED_NON_GOAL_QUOTED_BASIS`. Both cases must have worst-run RMS
+at most 17 µV against tight `cx`. Even if `--rms-mv` allows higher error,
+the verdict stays null above 17 µV. An absent timing basis has no comparison.
+The library helper `CpuRegimeGate::evaluate(gap_x, worst_rms_uv)` uses
+unrounded inputs in these units.
+
+### Existing generated workloads
+
 | Workload | Crossing level | What the harness checks on every trace, including the reference |
 |---|---:|---|
 | `emir_rc_mesh_1k` | 0.97 V | A 32 × 32 grid with 64 pulsed sinks. Two crossings, minimum in [0.940, 0.965) V, peak below 1.005 V and recovery within 2 mV of 1 V from 6 ns. |
@@ -87,7 +152,7 @@ errors each take the worse of the two rails. Crossings use `v(out)`.
 All generated decks measure `v(out)`. Each trace must cover zero through the
 specified stop time and stay between −0.1 V and 3.5 V throughout the run.
 The maximum sample gap is 8 ns for the mixer, 100 ns for
-the buck, 20 ps for 3D RC, 30 ps for the power grid, 5 ps for the RF bus
+the buck, 20 ps for 3D RC and PEX meshes, 30 ps for the power grid, 5 ps for the RF bus
 and one sixteenth of the duration for the other decks. The mixer
 uses linear interpolation at 256 equally spaced points on [0, 1 µs) and
 evaluates the selected DFT bins with single-sided energy `2 |X[k] / 256|²`.
@@ -110,7 +175,15 @@ overrides. The schedule in `order` repeats for each workload. Both formats
 show PASS only after every run passes. A failed gate stops the suite with a
 nonzero exit and a diagnostic before either report is written.
 
-The harness resolves and hashes each timed executable before timing. A
+The harness resolves and hashes each timed executable before timing. Native
+version probes also run outside the timer. The named ngspice adapters check
+the version banner and keep parity groups separate for each build. Local
+results include `provenance` with `engine_version` when available,
+`engine_commit` (optional `--zams-commit`, required for pre48), ordered
+`applied_patches` with filename and SHA-256, and `origin.kind=measured_local`.
+The harness hashes supplied C patch files verbatim. It cannot infer or verify
+which patches or commit produced the executable. Retain the build log.
+Imported waveforms have null provenance and timings. A
 command's digest covers the wrapper itself. Record any downstream binaries
 and libraries separately. Imports have a null digest. Host data includes OS,
 architecture, available parallelism and the CPU model from `/proc/cpuinfo`
@@ -118,6 +191,20 @@ when available. Optional AWS labels come from `AWS_REGION` (fallback
 `AWS_DEFAULT_REGION`), `AWS_AVAILABILITY_ZONE` and `AWS_INSTANCE_TYPE`.
 On Amazon EC2, the DMI product name supplies a missing instance type when
 readable. The harness never queries the instance metadata service.
+
+### Citing external GPU results
+
+Append `--published NAME WORKLOAD SOLVE_S E2E_S SOURCE NOTE` once per
+citation. Supply seconds for the phases actually published and `-` for
+an unavailable value. At least one time, a source and a note are required.
+Identify the GPU, workload differences and timing scope in the note. For
+example, a solve-only citation can use
+`--published GPU large "$QUOTED_SECONDS" - "$PAPER" "$HARDWARE_AND_SCOPE"`.
+Each entry appears in `published_quotes` and a separate Markdown table
+labelled **published, not measured**. Citations are excluded from cases,
+scheduling, speedups, waveform checks, CPU decisions and A/B regressions.
+They cannot supply a reference or count toward the two-case minimum.
+Use `--command` for a GPU simulator executed locally with a fresh waveform.
 
 ### Comparing two reports
 
@@ -159,6 +246,17 @@ Executable hashes and source paths may differ between builds.
 
 ## What the times mean
 
+* `e2e_s` is the median full process wall time in seconds, including
+  elaboration and teardown. `wall_ns` and `wall_ms` retain the raw samples
+  and legacy statistics. `solve_only_s` is the median engine-reported phase
+  in seconds. JSON preserves `solve_only_samples_s` in invocation order.
+  If any phase is missing or zero, the median is null (a dash in Markdown).
+  Setup is never estimated or subtracted from elapsed time.
+* Zams reports `startup_timings.solve_ns` with `--profile`, including solver
+  initialization. ngspice reports transient stepping via `rusage trantime`
+  after initialization and before RAW export. Total analysis time includes
+  setup and is ineligible. Phase boundaries differ across engines. Use the
+  E2E values for whole-process comparisons.
 * Each candidate gets a fresh, adjacent reference execution in each round.
   With reference A and candidates B and C, two rounds run `AB AC CA BA`.
   Use an even `--runs` for balance. The default is four. The reference row pools
@@ -192,8 +290,9 @@ binaries and model libraries.
   fields appear in JSON, with medians in Markdown. Profile time stays in the
   wall measurement.
 * `--ngspice EXE` runs `ngspice -n -b -r` on a temporary deck with the original
-  title and body, requested `.save` signals and `set num_threads=N`. The working
-  directory is the input deck's parent. Both `default` and `klu` run unless
+  title and body, requested `.save` signals and `set num_threads=N`. The
+  control block runs the analysis, reads `trantime` and writes the RAW file.
+  The working directory is the input deck's parent. Both `default` and `klu` run unless
   `--ngspice-modes` selects one. KLU adds `.option klu` and requires confirmation
   from the simulator. Use a single transient without `.control` or solver and
   thread overrides. Native output must contain only time and the requested
@@ -202,6 +301,8 @@ binaries and model libraries.
   The two paths are absolute. The wrapper must launch a full simulation, wait
   for completion, write a fresh CSV or RAW file to OUTPUT and propagate failure.
   Include initialization, model load, transfers and export in the wrapper.
+  If the engine reports a solve phase excluding setup, the wrapper can emit
+  one `solve_only_s=SECONDS` line on stderr. Otherwise omit the line.
   The harness cannot verify work performed inside a proprietary executable.
 * `--csv commercial 4 run.csv` imports an existing CSV or RAW with a declared
   thread count for accuracy only. Imports have no timing or speedup. With an
@@ -232,7 +333,7 @@ A tiny endpoint gap uses the nearest endpoint value.
   voltage bits, MSB first, at each waveform's rising probe crossings. Interpolate
   each bit at that instant and use the same threshold. At least one conversion
   and all N/N matches are required.
-* All three error budgets default to zero and are inclusive. Every repetition
+* Error budgets are inclusive and default to zero outside `pex_mesh`. Every repetition
   must pass. Reports show the worst value of each metric. The first reference
   waveform stays fixed. Within each native preset or solver mode every thread
   count and repeat must reproduce the exact binary64 bits of time and every

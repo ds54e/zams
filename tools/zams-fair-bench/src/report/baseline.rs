@@ -1,4 +1,7 @@
-use super::{delta::Delta, json::Json, Adapter, Case, Plan, Row, Signals, SCHEMA};
+use super::{
+    delta::Delta, json::Json, Adapter, Case, MeasurementOrigin, Plan, Provenance, Row, Signals,
+    SCHEMA,
+};
 use crate::Result;
 use std::{collections::BTreeMap, fs};
 
@@ -107,6 +110,28 @@ fn nullable(s: Option<&str>) -> Json {
 
 impl Sample {
     fn read(row: &Json, signals: &Signals, case: &Case) -> Result<Self> {
+        // Legacy reports have no provenance. A labelled quote is never a
+        // measured baseline, even if copied into results with a PASS field.
+        let provenance = match row.get("provenance") {
+            Ok(Json::Null) | Err(_) => None,
+            Ok(value) => Some(Provenance::read(value)?),
+        };
+        if provenance
+            .as_ref()
+            .is_some_and(|p| p.origin != MeasurementOrigin::MeasuredLocal)
+        {
+            return Err("published quotes cannot be baseline results".into());
+        }
+        if matches!(
+            case.adapter,
+            Adapter::Ngspice(crate::plan::Ngspice::Pre48, _)
+        ) && provenance
+            .as_ref()
+            .and_then(|p| p.engine_commit.as_ref())
+            .is_none()
+        {
+            return Err("missing pre48 baseline commit".into());
+        }
         let (adapter, mode) = case.adapter.description();
         if row.string("adapter")? != adapter
             || row.get("mode")? != &nullable(mode)
@@ -118,9 +143,14 @@ impl Sample {
         {
             return Err("probe or threshold mismatch".into());
         }
-        if let Some(hash) = signals.workload.deck_sha256() {
+        if let Some(hash) = &signals.deck_sha256 {
             if row.string("deck_sha256")? != hash {
                 return Err("deck SHA-256 mismatch".into());
+            }
+        }
+        if let Some(hash) = &signals.reference_sha256 {
+            if row.get("accuracy_reference")?.string("deck_sha256")? != hash {
+                return Err("tight cx deck SHA-256 mismatch".into());
             }
         }
         if row.string("accuracy_gate")? != "PASS" {
@@ -178,7 +208,7 @@ mod tests {
             let report = Report {
                 plan,
                 boards: vec![(plan.signals.clone(), rows(4_000_000).into())],
-                hashes: Default::default(),
+                binaries: Default::default(),
                 host: vec![],
                 deltas: vec![],
             };

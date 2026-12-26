@@ -1,8 +1,93 @@
-use crate::Result;
-use std::{
-    env,
-    path::{Path, PathBuf},
+use crate::{
+    plan::{Adapter, Ngspice, Plan},
+    sha256, MeasurementOrigin, PatchProvenance, Provenance, Result,
 };
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+#[derive(Clone)]
+pub(crate) struct Binary {
+    pub sha256: String,
+    pub provenance: Provenance,
+}
+
+impl Binary {
+    pub fn inspect(path: &Path, adapter: &Adapter, plan: &Plan) -> Result<Self> {
+        let bytes = fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+        let (engine_commit, applied_patches) = match adapter {
+            Adapter::Zams(_) => (plan.zams_commit.clone(), Vec::new()),
+            Adapter::Ngspice(Ngspice::Pre48, _) => (
+                plan.pre48_commit.clone(),
+                plan.pre48_patches
+                    .iter()
+                    .map(|path| PatchProvenance::from_file(Path::new(path)))
+                    .collect::<Result<Vec<_>>>()?,
+            ),
+            _ => (None, Vec::new()),
+        };
+        let provenance = Provenance {
+            engine_version: version(path, adapter)?,
+            engine_commit,
+            applied_patches,
+            origin: MeasurementOrigin::MeasuredLocal,
+        };
+        provenance.validate()?;
+        Ok(Self {
+            sha256: sha256::digest(&bytes),
+            provenance,
+        })
+    }
+}
+
+// Query each native executable once, outside the timed interval. A wrapper
+// has no version protocol. Never pass it extra invocations.
+fn version(path: &Path, adapter: &Adapter) -> Result<Option<String>> {
+    if !adapter.native() {
+        return Ok(None);
+    }
+    let mut cmd = Command::new(path);
+    if matches!(adapter, Adapter::Ngspice(..)) {
+        cmd.arg("-n");
+    }
+    let output = cmd.env("LC_ALL", "C").arg("--version").output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let name = if matches!(adapter, Adapter::Zams(_)) {
+        "zams "
+    } else {
+        "ngspice"
+    };
+    let version = stdout
+        .lines()
+        .chain(stderr.lines())
+        .map(|s| {
+            s.trim_start_matches(['*', ' '])
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .trim()
+        })
+        .find(|s| output.status.success() && s.starts_with(name));
+    let pre48 = version.is_some_and(|s| s.contains("pre-master-48"));
+    match adapter {
+        Adapter::Ngspice(Ngspice::Generic, _) if pre48 => {
+            return Err("use --ngspice-pre48 and --ngspice-pre48-commit for pre-master-48".into())
+        }
+        Adapter::Ngspice(Ngspice::Legacy47, _)
+            if !version.is_some_and(|s| s == "ngspice-47" || s.starts_with("ngspice-47.")) =>
+        {
+            return Err(format!("expected ngspice-47 version, got {version:?}").into())
+        }
+        Adapter::Ngspice(Ngspice::Pre48, _) if !pre48 => {
+            return Err(format!("expected ngspice pre-master-48 version, got {version:?}").into())
+        }
+        _ => {}
+    }
+    Ok(version.map(str::to_owned))
+}
 
 // Resolve once, so the hash and all invocations (including ngspice after chdir)
 // refer to the same executable.

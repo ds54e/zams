@@ -1,21 +1,51 @@
-use crate::{workload::Workload, Result};
+use crate::{
+    pex_mesh::{Mesh, Tier},
+    workload::Workload,
+    Provenance, Result,
+};
 use std::collections::BTreeSet;
 
 mod options;
 pub use options::HELP;
 use options::{count, number, selection};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Ngspice {
+    Generic,
+    Legacy47,
+    Pre48,
+}
+
+impl Ngspice {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Generic => "ngspice",
+            Self::Legacy47 => "ngspice-47",
+            Self::Pre48 => "ngspice-pre48",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Adapter {
     Zams(String),
-    Ngspice(String),
+    Ngspice(Ngspice, String),
     Command,
     Import,
 }
 
 impl Adapter {
     pub fn native(&self) -> bool {
-        matches!(self, Self::Zams(_) | Self::Ngspice(_))
+        matches!(self, Self::Zams(_) | Self::Ngspice(..))
+    }
+
+    pub fn description(&self) -> (&'static str, Option<&str>) {
+        match self {
+            Self::Zams(preset) => ("zams", Some(preset)),
+            Self::Ngspice(engine, mode) => (engine.label(), Some(mode)),
+            Self::Command => ("command", None),
+            Self::Import => ("import", None),
+        }
     }
 }
 
@@ -27,9 +57,22 @@ pub(crate) struct Case {
     pub adapter: Adapter,
 }
 
+// Kept outside cases so a citation can never be scheduled, selected as a
+// reference, paired with a timing or included in an accuracy or regression gate.
+#[derive(Clone, Debug)]
+pub(crate) struct Published {
+    pub name: String,
+    pub workload: String,
+    pub solve_only_s: Option<f64>,
+    pub e2e_s: Option<f64>,
+    pub provenance: Provenance,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Signals {
     pub workload: Workload,
+    pub deck_sha256: Option<String>,
+    pub reference_sha256: Option<String>,
     pub probe: String,
     pub threshold: f64,
     pub code: Option<String>,
@@ -38,8 +81,17 @@ pub(crate) struct Signals {
 
 impl Signals {
     pub fn new(workload: Workload) -> Self {
+        let (deck_sha256, reference_sha256) = match workload {
+            Workload::PexMesh(mesh) => (
+                Some(crate::sha256::digest(mesh.deck().as_bytes())),
+                Some(crate::sha256::digest(mesh.tight().deck().as_bytes())),
+            ),
+            _ => (workload.deck_sha256().map(String::from), None),
+        };
         Self {
             workload,
+            deck_sha256,
+            reference_sha256,
             probe: "v(out)".into(),
             threshold: workload.spec().1,
             code: None,
@@ -66,7 +118,12 @@ pub(crate) struct Limits {
 #[derive(Clone, Debug)]
 pub struct Plan {
     pub(crate) suite: String,
+    pub(crate) meshes: Vec<Mesh>,
     pub(crate) cases: Vec<Case>,
+    pub(crate) published: Vec<Published>,
+    pub(crate) zams_commit: Option<String>,
+    pub(crate) pre48_commit: Option<String>,
+    pub(crate) pre48_patches: Vec<String>,
     pub(crate) reference: usize,
     pub(crate) netlist: Option<String>,
     pub(crate) zams_sparse_lu_mode: Option<String>,
@@ -89,7 +146,12 @@ impl Plan {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self> {
         let mut plan = Plan {
             suite: "core".into(),
+            meshes: Vec::new(),
             cases: Vec::new(),
+            published: Vec::new(),
+            zams_commit: None,
+            pre48_commit: None,
+            pre48_patches: Vec::new(),
             reference: 0,
             netlist: None,
             zams_sparse_lu_mode: None,
@@ -105,7 +167,9 @@ impl Plan {
         };
         let mut reference = None;
         let mut zams = None;
-        let mut ngspice = None;
+        let mut ngspice = Vec::new();
+        let mut mesh = Mesh::default();
+        let mut tiers = vec![Tier::Schematic, Tier::Medium, Tier::Large];
         let mut threads = vec![1, 4, 8];
         let mut ng_threads = None;
         let mut presets = vec!["cx".to_owned(), "ax".to_owned(), "mx".to_owned()];
@@ -117,7 +181,11 @@ impl Plan {
             if flag == "--markdown-out" {
                 flag = "--markdown".into();
             }
-            if !matches!(flag.as_str(), "--csv" | "--command") && !seen.insert(flag.clone()) {
+            if !matches!(
+                flag.as_str(),
+                "--csv" | "--command" | "--published" | "--ngspice-pre48-patch"
+            ) && !seen.insert(flag.clone())
+            {
                 return Err(format!("duplicate {flag}").into());
             }
             let mut next = || {
@@ -127,10 +195,15 @@ impl Plan {
             };
             match flag.as_str() {
                 "--suite" => plan.suite = next()?,
+                "--mesh-tiers" => tiers = options::tiers(&next()?)?,
+                "--seed" => mesh.seed = next()?.parse()?,
+                "--reltol" => mesh.reltol = options::positive(&next()?, &flag)?,
+                "--abstol" => mesh.abstol = options::positive(&next()?, &flag)?,
                 "--netlist" => plan.netlist = Some(next()?),
                 "--reference" => reference = Some(next()?),
                 "--runs" => plan.runs = count(&next()?)?,
                 "--zams" => zams = Some(next()?),
+                "--zams-commit" => plan.zams_commit = Some(next()?),
                 "--zams-sparse-lu-mode" => {
                     let mode = next()?;
                     if !matches!(mode.as_str(), "cross-stage" | "full" | "stale-lu-gmres") {
@@ -143,14 +216,19 @@ impl Plan {
                 }
                 "--presets" => presets = selection(&next()?, &["cx", "ax", "mx"])?,
                 "--threads" => {
-                    threads = selection(&next()?, &["1", "4", "8"])?
+                    threads = selection(&next()?, &["1", "4", "8", "16"])?
                         .iter()
                         .map(|s| count(s))
                         .collect::<Result<_>>()?;
                 }
                 "--osdi-override" => plan.osdi = Some(next()?),
                 "--profile" => plan.profile = true,
-                "--ngspice" => ngspice = Some(next()?),
+                "--ngspice" => ngspice.push((Ngspice::Generic, next()?)),
+                "--ngspice-47" => ngspice.push((Ngspice::Legacy47, next()?)),
+                "--ngspice-pre48" => ngspice.push((Ngspice::Pre48, next()?)),
+                "--ngspice-pre48-commit" => plan.pre48_commit = Some(next()?),
+                "--ngspice-pre48-patch" => plan.pre48_patches.push(next()?),
+                "--published" => plan.published.push(options::published(next)?),
                 "--ngspice-threads" => ng_threads = Some(vec![count(&next()?)?]),
                 "--ngspice-modes" => modes = selection(&next()?, &["default", "klu"])?,
                 "--csv" | "--command" => external.push(Case {
@@ -183,9 +261,30 @@ impl Plan {
         }
         if !matches!(
             plan.suite.as_str(),
-            "core" | "commercial" | "v0430-engines" | "all"
+            "core" | "commercial" | "v0430-engines" | "all" | "pex_mesh"
         ) {
-            return Err("expected --suite core, commercial, v0430-engines or all".into());
+            return Err("expected --suite core, commercial, v0430-engines, all or pex_mesh".into());
+        }
+        if plan.suite == "pex_mesh" {
+            if zams.is_none() {
+                return Err("pex_mesh requires --zams for the tight cx reference".into());
+            }
+            plan.meshes = tiers
+                .into_iter()
+                .map(|tier| Mesh { tier, ..mesh })
+                .collect();
+            if !seen.contains("--rms-mv") {
+                plan.limits.rms_mv = crate::CpuRegimeGate::MAX_RMS_UV / 1000.;
+            }
+            if !seen.contains("--max-mv") {
+                plan.limits.peak_mv = 1.;
+            }
+            plan.limits.crossing_ps.get_or_insert(1.);
+        } else if ["--mesh-tiers", "--seed", "--reltol", "--abstol"]
+            .iter()
+            .any(|f| seen.contains(*f))
+        {
+            return Err("mesh options require --suite pex_mesh".into());
         }
         let core_flags = ["--netlist", "--code", "--bits", "--threshold-v"];
         if !plan.has_core()
@@ -203,15 +302,26 @@ impl Plan {
         if zams.is_none()
             && (plan.profile
                 || plan.osdi.is_some()
+                || plan.zams_commit.is_some()
                 || plan.zams_sparse_lu_mode.is_some()
                 || seen.contains("--presets"))
         {
             return Err("Zams options require --zams".into());
         }
-        if ngspice.is_none() && (ng_threads.is_some() || seen.contains("--ngspice-modes")) {
+        if seen.contains("--ngspice-pre48") {
+            if plan.pre48_commit.is_none() {
+                return Err("--ngspice-pre48 requires --ngspice-pre48-commit".into());
+            }
+        } else if plan.pre48_commit.is_some() || !plan.pre48_patches.is_empty() {
+            return Err("pre48 provenance requires --ngspice-pre48".into());
+        }
+        for sha in plan.pre48_commit.iter().chain(&plan.zams_commit) {
+            crate::report::check_commit(sha)?;
+        }
+        if ngspice.is_empty() && (ng_threads.is_some() || seen.contains("--ngspice-modes")) {
             return Err("ngspice options require --ngspice".into());
         }
-        let native = zams.is_some() || ngspice.is_some();
+        let native = zams.is_some() || !ngspice.is_empty();
         if !native && seen.contains("--threads") {
             return Err("--threads requires --zams or --ngspice".into());
         }
@@ -255,14 +365,14 @@ impl Plan {
                 }
             }
         }
-        if let Some(path) = ngspice {
-            for mode in modes {
+        for (engine, path) in ngspice {
+            for mode in &modes {
                 for &n in ng_threads.as_ref().unwrap_or(&threads) {
                     plan.cases.push(Case {
-                        name: format!("ngspice-{mode}-{n}t"),
+                        name: format!("{}-{mode}-{n}t", engine.label()),
                         threads: n,
                         path: path.clone(),
-                        adapter: Adapter::Ngspice(mode.clone()),
+                        adapter: Adapter::Ngspice(engine, mode.clone()),
                     });
                 }
             }

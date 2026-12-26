@@ -1,20 +1,28 @@
 //! Paired transient benchmarks. A report exists only after every run passes.
 
 mod adapter;
+mod cpu_regime;
 mod metrics;
+pub mod pex_mesh;
 mod plan;
 mod report;
 mod sha256;
 mod wave;
 mod workload;
 
+pub use cpu_regime::CpuRegimeGate;
 pub use plan::{Plan, HELP};
-pub use report::Report;
+pub use report::{MeasurementOrigin, PatchProvenance, Provenance, Report};
 
 use adapter::Profile;
 use metrics::{compare, Accuracy};
 use plan::{Adapter, Signals};
-use std::{collections::BTreeMap, fs, path::Path, rc::Rc};
+use std::{
+    collections::{btree_map::Entry, BTreeMap},
+    fs,
+    path::Path,
+    rc::Rc,
+};
 use wave::Wave;
 use workload::Workload;
 
@@ -23,6 +31,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Default)]
 struct Row {
     wall_ns: Vec<u64>,
+    solve_only_s: Vec<Option<f64>>,
     profiles: Vec<Profile>,
     ratios: Vec<f64>,
     accuracy: Accuracy,
@@ -57,6 +66,9 @@ fn schedule(
 #[derive(Default)]
 struct Gate<'a> {
     golden: Option<Rc<Wave>>,
+    // On the mesh suite, the adjacent timing partner is independent of the
+    // tighter, untimed accuracy reference.
+    tight_cx: Option<Wave>,
     // Compare threads and repeats only within a single native preset/solver.
     by_mode: BTreeMap<&'a Adapter, (&'a str, Rc<Wave>)>,
 }
@@ -91,7 +103,12 @@ impl<'a> Gate<'a> {
             }
         }
         let golden = self.golden.as_ref().ok_or("missing golden waveform")?;
-        compare(golden, &wave, &plan.signals, &plan.limits)
+        compare(
+            self.tight_cx.as_ref().unwrap_or(golden),
+            &wave,
+            &plan.signals,
+            &plan.limits,
+        )
     }
 }
 
@@ -107,6 +124,11 @@ impl Plan {
         if matches!(self.suite.as_str(), "v0430-engines" | "all") {
             jobs.extend(workload::ENGINES.map(Signals::new));
         }
+        jobs.extend(
+            self.meshes
+                .iter()
+                .map(|&mesh| Signals::new(Workload::PexMesh(mesh))),
+        );
         jobs
     }
 
@@ -122,16 +144,17 @@ impl Plan {
         let workloads = self.workloads();
         let baseline = report::Baseline::load(self, &workloads)?;
         let mut plan = self.clone();
+        let mut inspected = BTreeMap::new();
         let mut binaries = BTreeMap::new();
-        let mut hashes = BTreeMap::new();
         for i in self.timed() {
             let case = &self.cases[i];
             let path = adapter::executable(&case.path)?;
-            if !binaries.contains_key(&path) {
-                let bytes = fs::read(&path).map_err(|e| format!("reading {}: {e}", case.path))?;
-                binaries.insert(path.clone(), sha256::digest(&bytes));
-            }
-            hashes.insert(case.name.as_str(), binaries[&path].clone());
+            let key = (path.clone(), case.adapter.description().0);
+            let binary = match inspected.entry(key) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => e.insert(adapter::Binary::inspect(&path, &case.adapter, self)?),
+            };
+            binaries.insert(case.name.as_str(), binary.clone());
             plan.cases[i].path = path.to_str().ok_or("invalid executable path")?.into();
         }
         let mut boards = Vec::new();
@@ -155,7 +178,7 @@ impl Plan {
             plan: self,
             boards,
             deltas,
-            hashes,
+            binaries,
             host: report::host(),
         })
     }
@@ -163,22 +186,48 @@ impl Plan {
     fn run_workload(&mut self) -> Result<Vec<Row>> {
         let workload = self.signals.workload;
         if workload == Workload::Core {
-            return self.run_deck();
+            return self.run_deck(None);
         }
         let scratch = adapter::Scratch::new()?;
         let path = scratch.0.join(format!("{}.sp", workload.spec().0));
         let deck = workload.deck();
-        if let Some(expected) = workload.deck_sha256() {
-            if sha256::digest(deck.as_bytes()) != expected {
+        if let Some(expected) = &self.signals.deck_sha256 {
+            if &sha256::digest(deck.as_bytes()) != expected {
                 return Err("generated deck SHA-256 mismatch".into());
             }
         }
         fs::write(&path, deck)?;
+        let tight_cx = if let Workload::PexMesh(mesh) = workload {
+            let mut reference = self.clone();
+            let path = scratch.0.join("tight-cx.sp");
+            fs::write(&path, mesh.tight().deck())?;
+            reference.netlist = Some(path.to_str().ok_or("invalid scratch path")?.into());
+            reference.signals.workload = Workload::PexMesh(mesh.tight());
+            let zams = self
+                .cases
+                .iter()
+                .find(|c| matches!(c.adapter, Adapter::Zams(_)))
+                .ok_or("pex_mesh requires --zams for the tight cx reference")?;
+            let case = plan::Case {
+                name: "tight-cx".into(),
+                path: zams.path.clone(),
+                adapter: Adapter::Zams("cx".into()),
+                threads: 1,
+            };
+            let wave = adapter::measure(&reference, &case)
+                .map_err(|e| format!("tight cx: {e}"))?
+                .wave;
+            compare(&wave, &wave, &self.signals, &self.limits)
+                .map_err(|e| format!("tight cx: {e}"))?;
+            Some(wave)
+        } else {
+            None
+        };
         self.netlist = Some(path.to_str().ok_or("invalid scratch path")?.into());
-        self.run_deck()
+        self.run_deck(tight_cx)
     }
 
-    fn run_deck(&self) -> Result<Vec<Row>> {
+    fn run_deck(&self, tight_cx: Option<Wave>) -> Result<Vec<Row>> {
         let timed = self.timed();
         if !timed.is_empty()
             && !self
@@ -189,7 +238,10 @@ impl Plan {
             return Err("expected a regular netlist file".into());
         }
         let mut rows: Vec<_> = self.cases.iter().map(|_| Row::default()).collect();
-        let mut gate = Gate::default();
+        let mut gate = Gate {
+            tight_cx,
+            ..Gate::default()
+        };
         if !timed.contains(&self.reference) {
             rows[self.reference].accuracy = gate
                 .import(self, self.reference)
@@ -205,6 +257,7 @@ impl Plan {
                 let accuracy = gate.check(self, i, measurement.wave).map_err(context)?;
                 row.accuracy.include(accuracy);
                 row.wall_ns.push(measurement.wall_ns);
+                row.solve_only_s.push(measurement.solve_only_s);
                 row.profiles.extend(measurement.profile);
             }
             if let [a, b] = group[..] {

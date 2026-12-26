@@ -194,7 +194,7 @@ fn domain(kind: Workload, wave: &Wave, edges: &[Edge]) -> Result<Option<GridPeak
     let max_gap = match kind {
         Mixer => 8e-9,
         Buck => 1e-7,
-        Pex => 20e-12,
+        Pex | PexMesh(_) => 20e-12,
         Grid => 30e-12,
         RfBus => 5e-12,
         _ => stop / 16.,
@@ -254,6 +254,14 @@ fn domain(kind: Workload, wave: &Wave, edges: &[Edge]) -> Result<Option<GridPeak
             let (a, b) = window(0., 2e-9);
             let xtalk = (0.12..0.25).contains(&a.abs().max(b.abs()));
             n == 1 && xtalk && (80e-12..150e-12).contains(&(edge - 2.05e-9))
+        }
+        PexMesh(_) => {
+            n == 1
+                && (400e-12..1.5e-9).contains(&edge)
+                && lo > -0.001
+                && hi < 1.001
+                && window(0., 200e-12).1 < 0.001
+                && last[1] > 0.99
         }
         Pex => {
             n == 1

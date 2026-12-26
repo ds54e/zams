@@ -230,7 +230,7 @@ mod tests {
         let report = Report {
             plan: &plan,
             boards: vec![(plan.signals.clone(), rows)],
-            hashes: Default::default(),
+            binaries: Default::default(),
             host: vec![],
             deltas,
         };

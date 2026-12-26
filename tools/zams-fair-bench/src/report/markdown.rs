@@ -21,15 +21,70 @@ impl Report<'_> {
             let value = value.replace(['\n', '\r', '`'], " ");
             writeln!(out, "- {key} `{value}`").unwrap();
         }
-        for (case, hash) in &self.hashes {
-            writeln!(out, "- {case} SHA-256 `{hash}`").unwrap();
+        for (case, binary) in &self.binaries {
+            let p = &binary.provenance;
+            write!(
+                out,
+                "- {case} SHA-256 `{}` (measured locally)",
+                binary.sha256
+            )
+            .unwrap();
+            if let Some(version) = &p.engine_version {
+                write!(out, " `{}`", cell(version)).unwrap();
+            }
+            if let Some(sha) = &p.engine_commit {
+                write!(out, " commit `{sha}`").unwrap();
+            }
+            out.push('\n');
+            for patch in &p.applied_patches {
+                writeln!(
+                    out,
+                    "  - Patch `{}` SHA-256 `{}`",
+                    cell(&patch.name),
+                    patch.sha256
+                )
+                .unwrap();
+            }
+        }
+        out.push_str("\nMeasured solve_only_s and e2e_s are medians in seconds. A dash means unavailable. Paired ratios and wall statistics use end-to-end times.\n");
+        if p.cases
+            .iter()
+            .any(|c| matches!(c.adapter, Adapter::Ngspice(..)))
+        {
+            out.push_str("\nngspice trantime covers transient stepping after initialization. Zams solve_ns includes solver initialization when profiled.\n");
         }
         for (signals, rows) in &self.boards {
             writeln!(out, "\n## {}\n", signals.workload.spec().0).unwrap();
-            if let Some(hash) = signals.workload.deck_sha256() {
+            if let Some(hash) = &signals.deck_sha256 {
                 writeln!(out, "Deck SHA-256 `{hash}`\n").unwrap();
             }
+            if let Workload::PexMesh(mesh) = signals.workload {
+                let tight = mesh.tight();
+                writeln!(out, "Seed {}. Timed deck `reltol={:e} abstol={:e}`. Errors use a separate tight cx (1T) run at `reltol={:e} abstol={:e}`, deck SHA-256 `{}`.\n",
+                    mesh.seed, mesh.reltol, mesh.abstol, tight.reltol, tight.abstol,
+                    signals.reference_sha256.as_deref().unwrap()).unwrap();
+            }
             self.table(&mut out, signals, rows);
+        }
+        self.regime_table(&mut out);
+        if !p.published.is_empty() {
+            out.push_str("\n## Published comparisons\n\nExcluded from all measurements, ratios and gates.\n\n| Name | Workload | solve_only_s | e2e_s | Origin | Source | Note |\n|---|---|---:|---:|---|---|---|\n");
+            for q in &p.published {
+                if let MeasurementOrigin::PublishedQuoted { source, note } = &q.provenance.origin {
+                    writeln!(
+                        out,
+                        "| {} | {} | {} | {} | {} | {} | {} |",
+                        cell(&q.name),
+                        cell(&q.workload),
+                        display_seconds(q.solve_only_s),
+                        display_seconds(q.e2e_s),
+                        provenance::QUOTED,
+                        cell(source),
+                        cell(note)
+                    )
+                    .unwrap();
+                }
+            }
         }
         if p.baseline_json.is_some() {
             self.delta_table(&mut out);
@@ -85,8 +140,8 @@ impl Report<'_> {
             p.limits.crossing_ps.unwrap_or_default()
         )
         .unwrap();
-        out.push_str("| Case | Threads | Runs | Median ms | IQR ms | Paired × | Max mV | RMS mV | Max Δ ps | Codes | Bit parity | Gate |\n\
-                      |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|\n");
+        out.push_str("| Case | Threads | Runs | Median ms | IQR ms | Paired × | Max mV | RMS mV | Max Δ ps | Codes | Bit parity | Gate | solve_only_s | e2e_s |\n\
+                      |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---:|\n");
         for (case, row) in p.cases.iter().zip(rows) {
             let wall = row.wall().map_or_else(
                 || "— | —".into(),
@@ -104,13 +159,15 @@ impl Report<'_> {
             };
             writeln!(
                 out,
-                "| {name} | {} | {} | {wall} | {ratio} | {} | {} | {ps} | {} | {} | {gate} |",
+                "| {name} | {} | {} | {wall} | {ratio} | {} | {} | {ps} | {} | {} | {gate} | {} | {} |",
                 case.threads,
                 row.wall_ns.len(),
                 display_error(a.peak_mv),
                 display_error(a.rms_mv),
                 row.codes().as_deref().unwrap_or("—"),
-                self.parity(case).as_deref().unwrap_or("—")
+                self.parity(case).as_deref().unwrap_or("—"),
+                display_seconds(row.solve_only_s()),
+                display_seconds(row.e2e_s())
             )
             .unwrap();
         }
@@ -144,6 +201,14 @@ impl Report<'_> {
             }
         }
     }
+}
+
+fn cell(value: &str) -> String {
+    value.replace(['\n', '\r', '`'], " ").replace('|', "\\|")
+}
+
+fn display_seconds(value: Option<f64>) -> String {
+    value.map_or_else(|| "—".into(), |v| v.to_string())
 }
 
 fn display_error(value: f64) -> String {
