@@ -110,7 +110,7 @@ impl Model {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Field {
     Number(u64),
     Text(String),
@@ -126,48 +126,49 @@ struct Stamp {
 }
 
 impl Stamp {
-    fn new(
-        e: &SpiceElement,
-        models: &BTreeMap<String, Arc<Model>>,
-        ac: Option<(f64, f64)>,
-    ) -> Self {
+    fn new(deck: &SpiceDeck, ordinal: usize, models: &BTreeMap<String, Arc<Model>>) -> Self {
+        let e = &deck.elements()[ordinal];
+        let args = e.args.as_slice();
+        let table = matches!(args, [key, _, _, _] if key == "table");
+        let cap_ic = e.kind == 'c'
+            && (deck.capacitor_ic.contains_key(&e.name)
+                || args.iter().skip(1).step_by(2).any(|key| key == "ic"));
         let mut pins = e.nodes.clone();
-        if matches!(e.kind, 'r' | 'c') {
+        // TABLE laws and capacitor initial voltages depend on V(p) - V(n).
+        if matches!(e.kind, 'r' | 'c') && !table && !cap_ic {
             pins.sort();
         }
-        let model = match e.kind {
-            'r' | 'c' | 'd' | 'm' | 'n' | 'j' | 'q' | 's' | 'w' | 'o' => {
-                e.args.first().and_then(|k| models.get(k)).cloned()
-            }
+        let model = match (e.kind, args) {
+            // Hierarchy expansion rewrites W control/model to model/control.
+            ('w', [model, _, ..]) | ('s', [model] | [model, _]) => models.get(model),
+            ('r', [model, ..]) if args.len() % 2 == 1 => models.get(model),
+            ('c' | 'd' | 'm' | 'n' | 'j' | 'q' | 'o', [model, ..]) if !table => models.get(model),
             _ => None,
-        };
-        let mut args: Vec<_> = e.args.iter().map(String::as_str).collect();
-        // These are bound key/value pairs. Source knots always stay in order.
-        if (model.is_some() && matches!(e.kind, 'c' | 'd' | 'm' | 'n' | 'j'))
-            || (e.kind == 'r' && args.first() != Some(&"table"))
-        {
-            let start = args.len() % 2;
-            args[start..]
-                .as_chunks_mut::<2>()
-                .0
-                .sort_by_key(|pair| pair[0]);
         }
+        .cloned();
         let mut fields = vec![Field::Number(e.multiplier.to_bits())];
-        if let Some((mag, phase)) = ac {
+        if let Some((mag, phase)) = deck.ac_polar(ordinal) {
             fields.extend([Field::Number(mag.to_bits()), Field::Number(phase.to_bits())]);
         }
-        // Literal R/C stamps and PWL knots use the solver's historical
-        // coefficient rounding. Expressions have already been bound.
-        let mut literal = matches!(e.kind, 'r' | 'c') && args.len() == 1;
-        for (i, arg) in args.into_iter().enumerate() {
-            if arg == "pwl" && matches!(e.kind, 'i' | 'v') {
-                literal = true;
-            }
+        // Only these bound suffixes contain assignments. Keep positional
+        // values, model names, table axes and waveform knots in place.
+        let params = fields.len()
+            + match e.kind {
+                'r' if !table => args.len() % 2,
+                'c' | 'd' | 'm' | 'n' | 'j' if model.is_some() => 1,
+                't' => 0,
+                _ => args.len(),
+            };
+        let mut pwl = false;
+        for (i, arg) in args.iter().enumerate() {
+            pwl |= arg == "pwl" && matches!(e.kind, 'i' | 'v');
             let symbolic = i == 0 && (model.is_some() || matches!(e.kind, 'f' | 'h'))
                 || (i == 1 && e.kind == 'w');
+            // Raw linear stamps and PWL knots use historical coefficient rounding.
+            let literal = i == 0 && matches!(e.kind, 'r' | 'c' | 'l');
             let value = if symbolic {
                 None
-            } else if literal {
+            } else if literal || pwl {
                 stamp_number(arg).ok()
             } else {
                 number(arg).ok()
@@ -176,6 +177,14 @@ impl Stamp {
                 Some(x) => Field::Number(x.to_bits()),
                 None => Field::Text(arg.to_owned()),
             });
+        }
+        let (pairs, tail) = fields[params..].as_chunks_mut::<2>();
+        if tail.is_empty()
+            && pairs
+                .iter()
+                .all(|pair| matches!(pair, [Field::Text(_), Field::Number(_)]))
+        {
+            pairs.sort_by(|a, b| a[0].cmp(&b[0]));
         }
         let mut h = Digest::new();
         h.word(e.kind as u64);
@@ -364,7 +373,7 @@ impl Graph {
             .collect();
         for (i, e) in elements.iter().enumerate() {
             let id = &ids[i];
-            let stamp = Stamp::new(e, &models, deck.ac_polar(i));
+            let stamp = Stamp::new(deck, i, &models);
             if g.owner.insert(e.name.clone(), id.clone()).is_some() {
                 return Err(error(format!("duplicate primitive {}", e.name)));
             }
@@ -708,16 +717,22 @@ fn transient(
 }
 
 impl Input {
-    fn cold(&self) -> Result<NetlistTrajectory> {
-        let (cfg, times) = self.grid()?;
+    fn certifiable(&self, cfg: &Config, layout: &Layout) -> bool {
         let deck = &self.design.analysis;
-        let layout = Layout::new(&self.circuit, deck);
-        let mut frozen = cfg.method == Method::BackwardEuler
+        cfg.method == Method::BackwardEuler
             && !cfg.uic
             && deck.ic.is_empty()
             && deck.capacitor_ic.is_empty()
+            // Model capacitors can carry inline ICs outside the deck override map.
+            && self.circuit.capacitor_ics().is_empty()
             && self.design.graph.compatible
-            && layout.complete(&self.circuit);
+            && layout.complete(&self.circuit)
+    }
+
+    fn cold(&self) -> Result<NetlistTrajectory> {
+        let (cfg, times) = self.grid()?;
+        let layout = Layout::new(&self.circuit, &self.design.analysis);
+        let mut frozen = self.certifiable(&cfg, &layout);
         let solve = |fixed| {
             transient(
                 self.circuit.worker_clone()?,
@@ -906,7 +921,7 @@ impl Input {
             .collect();
         for (i, e) in local.elements().iter().enumerate() {
             if !selected.remove(&e.name)
-                || Stamp::new(e, &models, local.ac_polar(i))
+                || Stamp::new(&local, i, &models)
                     != graph.blocks[&graph.owner[&e.name]].stamps[&e.name]
             {
                 return Err(error(format!("inconsistent restricted stamp {}", e.name)));
@@ -924,13 +939,11 @@ impl Input {
         &self,
         cone: &Names,
         base: &NetlistTrajectory,
+        config: Config,
+        layout: Layout,
         work: &mut usize,
     ) -> Result<Candidate> {
         let graph = &self.design.graph;
-        let layout = Layout::new(&self.circuit, &self.design.analysis);
-        if !layout.complete(&self.circuit) {
-            return Err(error("unowned edited MNA row"));
-        }
         let mut cuts = Names::new();
         for id in cone {
             for stamp in graph.blocks[id].stamps.values() {
@@ -953,12 +966,8 @@ impl Input {
             (layout, waves)
         } else {
             let (c, local) = self.restricted(cone, &cuts, base)?;
-            let (config, times) = self.grid()?;
-            if times != base.times.as_ref() {
-                return Err(error("changed delta grid"));
-            }
             let mut steps = 0;
-            let solved = transient(c, config, &times, true, &mut steps);
+            let solved = transient(c, config, &base.times, true, &mut steps);
             *work = steps * cone.len();
             (local, solved?)
         };
@@ -1000,7 +1009,7 @@ impl Input {
             layout,
             times: base.times.clone(),
             rows,
-            frozen: true,
+            frozen: false,
         };
         Ok(Candidate {
             trajectory,
@@ -1016,9 +1025,17 @@ struct Chunk {
 }
 
 impl Candidate {
-    fn verify_chunk(&self, c: &Circuit, start: usize, end: usize) -> Result<Chunk> {
+    fn verify_chunk(
+        &self,
+        c: &Circuit,
+        start: usize,
+        end: usize,
+        cfg: DeltaConfig,
+    ) -> Result<Chunk> {
         let trace = &self.trajectory;
         let times = &trace.times;
+        let kvl_tol_v = cfg.boundary_tol.min(1e-12);
+        let kcl_tol_a = cfg.wf_tol.min(1e-12);
         let mut cert = Certificate::default();
         let mut currents = vec![Vec::new(); self.rails.len()];
         let mut x = c.initial();
@@ -1029,21 +1046,30 @@ impl Candidate {
                     return Err(error("non-finite composite"));
                 }
             }
+            for rail in &self.rails {
+                x[rail.current] = 0.;
+            }
             Ok(())
         };
-        // One sample of left overlap supplies the *edited* charge history
-        // at every static split, including the DC-to-first-step transition.
-        let mut previous = if start == 0 {
+        // Reconstruct the preceding rail currents before taking the chunk's
+        // initial charge. Only the extra seed uses zero ideal-source currents,
+        // which carry no storage. Inductor currents always come from the trace.
+        let first = start.saturating_sub(usize::from(!self.rails.is_empty()));
+        let mut previous = if first == 0 {
             vec![]
         } else {
-            load(&mut x, start - 1)?;
-            c.charges_at(times[start - 1], &x)?
+            load(&mut x, first - 1)?;
+            c.charges_at(times[first - 1], &x)?
         };
-        for k in start..end {
+        for k in first..end {
             load(&mut x, k)?;
             for (row, wave) in &self.drives {
+                let error_v = (x[*row] - wave[k]).abs();
+                cert.max_port_error_v = cert.max_port_error_v.max(error_v);
                 if x[*row].to_bits() != wave[k].to_bits() {
-                    return Err(error(format!("stale cut at sample {k}, row {row}")));
+                    return Err(error(format!(
+                        "stale cut at sample {k}, row {row} (error {error_v:e} V)"
+                    )));
                 }
             }
             let residual = |x: &[f64]| -> Result<(Vec<f64>, Vec<f64>)> {
@@ -1063,9 +1089,6 @@ impl Candidate {
                 Ok((r, q))
             };
             if !self.rails.is_empty() {
-                for rail in &self.rails {
-                    x[rail.current] = 0.;
-                }
                 let (r, _) = residual(&x)?;
                 for (rail, out) in self.rails.iter().zip(&mut currents) {
                     let current = if rail.positive {
@@ -1074,16 +1097,22 @@ impl Candidate {
                         r[rail.voltage]
                     };
                     x[rail.current] = current;
-                    out.push(current);
+                    if k >= start {
+                        out.push(current);
+                    }
+                }
+                if k < start {
+                    previous = c.charges_at(times[k], &x)?;
+                    continue;
                 }
             }
             let (r, q) = residual(&x)?;
             previous = q;
             for (row, v) in r.into_iter().enumerate() {
                 let (max, tol) = if c.source_branch(row) {
-                    (&mut cert.max_kvl_v, 1e-12)
+                    (&mut cert.max_kvl_v, kvl_tol_v)
                 } else {
-                    (&mut cert.max_kcl_a, 1e-12)
+                    (&mut cert.max_kcl_a, kcl_tol_a)
                 };
                 if !v.is_finite() || v.abs() > tol {
                     return Err(error(format!(
@@ -1096,9 +1125,9 @@ impl Candidate {
         Ok(Chunk { cert, currents })
     }
 
-    fn verify(mut self, c: &Circuit, workers: usize) -> Result<(NetlistTrajectory, Certificate)> {
+    fn verify(mut self, c: &Circuit, cfg: DeltaConfig) -> Result<(NetlistTrajectory, Certificate)> {
         let n = self.trajectory.times.len();
-        let lanes = workers.min(n);
+        let lanes = cfg.workers.min(n);
         let split = |i: usize| (n / lanes) * i + i.min(n % lanes);
         // Exactly one indexed chunk per lane. Private workspaces keep device
         // evaluation parallel, and the reduction follows increasing time.
@@ -1106,12 +1135,13 @@ impl Candidate {
             lanes,
             lanes,
             || c.worker_clone(),
-            |worker, i| self.verify_chunk(worker, split(i), split(i + 1)),
+            |worker, i| self.verify_chunk(worker, split(i), split(i + 1), cfg),
         )?;
         let mut cert = Certificate::default();
         for chunk in &chunks {
             cert.max_kcl_a = cert.max_kcl_a.max(chunk.cert.max_kcl_a);
             cert.max_kvl_v = cert.max_kvl_v.max(chunk.cert.max_kvl_v);
+            cert.max_port_error_v = cert.max_port_error_v.max(chunk.cert.max_port_error_v);
         }
         for (i, rail) in self.rails.iter().enumerate() {
             self.trajectory.rows[rail.current] = chunks
@@ -1119,6 +1149,7 @@ impl Candidate {
                 .flat_map(|ch| ch.currents[i].iter().copied())
                 .collect();
         }
+        self.trajectory.frozen = true;
         Ok((self.trajectory, cert))
     }
 }
@@ -1149,6 +1180,9 @@ impl Input {
 /// a cold base solve, or None to build it here. A missing or malformed edited
 /// analysis is an error since there is no valid edited waveform to return.
 /// A malformed base invalidates every block of the edited deck.
+///
+/// For netlist certification, `boundary_tol` (V) and `wf_tol` (A) can tighten
+/// the 1e-12 KVL and KCL limits respectively. Cut voltages must match bitwise.
 pub fn run_netlist_delta<'a>(
     base_sp: &str,
     edited_sp: &str,
@@ -1227,6 +1261,11 @@ pub fn run_netlist_delta<'a>(
     if cone.len() == new.blocks.len() || (cfg.max_wf_sweeps == 0 && !cone.is_empty()) {
         return edited.fallback(diff, TopologyIncompatible, "no isolated reuse possible", 0);
     }
+    let (config, times) = edited.grid()?;
+    let layout = Layout::new(&edited.circuit, &edited.design.analysis);
+    if !edited.certifiable(&config, &layout) {
+        return edited.fallback(diff, AnalysisChanged, "edited deck cannot be certified", 0);
+    }
     let cold;
     let cache = match baseline_cache.into() {
         Some(cache) => cache,
@@ -1241,6 +1280,9 @@ pub fn run_netlist_delta<'a>(
     if cache.design.graph != base.design.graph || !cache.design.same_analysis(&base.design) {
         return edited.fallback(diff, CacheMismatch, "cache belongs to another base", 0);
     }
+    if times != cache.times.as_ref() {
+        return edited.fallback(diff, CacheMismatch, "changed delta grid", 0);
+    }
     if !cache.frozen {
         return edited.fallback(
             diff,
@@ -1250,11 +1292,11 @@ pub fn run_netlist_delta<'a>(
         );
     }
     let mut work = 0;
-    let candidate = match edited.compose(&cone, cache, &mut work) {
+    let candidate = match edited.compose(&cone, cache, config, layout, &mut work) {
         Ok(candidate) => candidate,
         Err(e) => return edited.fallback(diff, BlockSolve, e.to_string(), work),
     };
-    let (trajectory, certificate) = match candidate.verify(&edited.circuit, cfg.workers) {
+    let (trajectory, certificate) = match candidate.verify(&edited.circuit, cfg) {
         Ok(result) => result,
         Err(e) => return edited.fallback(diff, Verification, e.to_string(), work),
     };
@@ -1372,7 +1414,7 @@ Vin n0 0 pulse(0 0.7 100p 80p 80p 1.5n 3n)
         edited: &str,
         cache: &NetlistTrajectory,
         reason: DeltaFallbackReason,
-    ) -> Result<()> {
+    ) -> Result<NetlistDeltaRun> {
         let run = run_netlist_delta(base, edited, cache, DeltaConfig::default())?;
         let cold = cold_spice_netlist(edited)?;
         assert_eq!(run.regime, DeltaRegime::ChaoticFallback1x);
@@ -1383,10 +1425,46 @@ Vin n0 0 pulse(0 0.7 100p 80p 80p 1.5n 3n)
             run.fallback_detail
         );
         assert!(run.reused_blocks.is_empty() && run.certificate.is_none());
+        if matches!(
+            reason,
+            DeltaFallbackReason::AnalysisChanged | DeltaFallbackReason::CacheMismatch
+        ) {
+            assert_eq!(run.block_steps, cold.cold_block_steps());
+        }
+        assert_eq!(run.trajectory.frozen, cold.frozen);
         assert_eq!(run.trajectory.trajectory_sha256(), cold.trajectory_sha256());
         assert_eq!(run.trajectory.rows.len(), cold.rows.len());
         for (actual, expected) in run.trajectory.rows.iter().zip(&cold.rows) {
             same_bits(actual, expected);
+        }
+        Ok(run)
+    }
+
+    #[test]
+    fn cone_capacitor_ic_requires_ordinary_stepping() -> Result<()> {
+        let sp = "capacitor startup
+.model plate c(cap=1p)
+Vdd supply 0 1
+Rload supply out 1k
+Cload 0 out plate
+.tran 1n 8n";
+        let edited = sp.replace("out plate", "out plate ic=0.25");
+        let base = cold_spice_netlist(sp)?;
+        assert!(base.frozen);
+        let run = check_fallback(sp, &edited, &base, DeltaFallbackReason::AnalysisChanged)?;
+        assert_eq!(run.diff.affected_cone, ["cload"]);
+        assert!(!run.diff.analysis_changed && !run.diff.topology_changed);
+        assert!(!run.trajectory.frozen);
+        Ok(())
+    }
+
+    #[test]
+    fn changed_cache_grid_rejects_empty_and_primitive_cones() -> Result<()> {
+        let sp = "flat RC\nVdd supply 0 1\nRload supply out 1k\nCload out 0 1p\n.tran 1n 8n";
+        let mut cache = cold_spice_netlist(sp)?;
+        Arc::make_mut(&mut cache.times)[3] = cache.times[3].next_up();
+        for edited in [sp, &sp.replace("1k", "2k")] {
+            check_fallback(sp, edited, &cache, DeltaFallbackReason::CacheMismatch)?;
         }
         Ok(())
     }
@@ -1481,6 +1559,37 @@ Rbias c 0 1k
     }
 
     #[test]
+    fn pin_polarity_and_switch_model_are_part_of_the_diff() -> Result<()> {
+        let sp = "oriented passives
+.model plate c(cap=1p)
+C1 a 0 plate ic=0.5 m=2
+R1 a 0 TABLE (-1 0 1) (300) (100 200 400)
+.tran 1n 8n";
+        for name in ["C1", "R1"] {
+            let edit = sp.replace(&format!("{name} a 0"), &format!("{name} 0 a"));
+            let diff = diff_spice_netlists(sp, &edit)?;
+            assert_eq!(diff.changed_blocks, ["c1"]);
+            assert!(diff.topology_changed);
+        }
+        let reordered = sp.replace("ic=0.5 m=2", "m=2 ic=0.5");
+        assert!(diff_spice_netlists(sp, &reordered)?
+            .changed_blocks
+            .is_empty());
+
+        let sp = "current switch
+.model contact csw(ron=8 roff=4k it=1m)
+.model vsense csw(ron=6 roff=4k it=1m)
+Vsense sense 0 0
+W1 out 0 Vsense contact
+.tran 1n 8n";
+        let used = diff_spice_netlists(sp, &sp.replace("ron=8", "ron=9"))?;
+        assert_eq!(used.changed_blocks, ["w1"]);
+        let unused = diff_spice_netlists(sp, &sp.replace("ron=6", "ron=7"))?;
+        assert!(unused.changed_blocks.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn analysis_topology_parse_and_cache_mismatch_are_closed() -> Result<()> {
         let sp = "flat\nV1 a 0 1\nG1 0 b a 0 1m\nR1 b 0 1k\nC1 b 0 1p\n.tran 1n 7n\n.end";
         let cache = cold_spice_netlist(sp)?;
@@ -1531,35 +1640,28 @@ C1 y 0 50f
 Xhead a b rail inv
 Xtail b y rail inv w=3u
 .tran 20p 3n";
-        let edited = sp.replace("w=3u", "w=6u");
-        let old = cold_spice_netlist(sp)?;
-        let cold = cold_spice_netlist(&edited)?;
-        let run = run_netlist_delta(
-            sp,
-            &edited,
-            &old,
-            DeltaConfig {
-                workers: 4,
-                ..Default::default()
-            },
-        )?;
-        assert_eq!(run.diff.changed_blocks, ["xtail"]);
-        assert_eq!(run.diff.affected_cone, ["xtail"]);
-        assert_eq!(
-            run.regime,
-            DeltaRegime::SynchronousReuse,
-            "{:?}",
-            run.fallback_detail
-        );
-        let i = run.trajectory.branch_current("vdd").unwrap();
-        assert!(max_error(i, old.branch_current("vdd").unwrap()) > 1e-6);
-        assert!(max_error(i, cold.branch_current("vdd").unwrap()) <= 1e-12);
-        assert!(
-            max_error(
-                run.trajectory.voltage("y").unwrap(),
-                cold.voltage("y").unwrap()
-            ) <= 1e-12
-        );
+        // Also exercise the opposite branch orientation with displacement
+        // current flowing into the supply at chunk boundaries.
+        let reversed = sp
+            .replace("Vdd rail 0 1", "Vdd 0 rail -1")
+            .replace("C1 y 0", "C1 y p");
+        for sp in [sp, &reversed] {
+            let edited = sp.replace("w=3u", "w=6u");
+            let old = cold_spice_netlist(sp)?;
+            let cold = cold_spice_netlist(&edited)?;
+            let run = parallel_reuse(sp, &edited, &old)?;
+            assert_eq!(run.diff.changed_blocks, ["xtail"]);
+            assert_eq!(run.diff.affected_cone, ["xtail"]);
+            let i = run.trajectory.branch_current("vdd").unwrap();
+            assert!(max_error(i, old.branch_current("vdd").unwrap()) > 1e-6);
+            assert!(max_error(i, cold.branch_current("vdd").unwrap()) <= 1e-12);
+            assert!(
+                max_error(
+                    run.trajectory.voltage("y").unwrap(),
+                    cold.voltage("y").unwrap()
+                ) <= 1e-12
+            );
+        }
         let coupled = sp.replace("kp=150u", "kp=150u cgdo=1n");
         let edited = coupled.replace("w=3u", "w=6u");
         check_fallback(
@@ -1568,6 +1670,61 @@ Xtail b y rail inv w=3u
             &cold_spice_netlist(&coupled)?,
             DeltaFallbackReason::Feedback,
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn inductor_flux_and_controlled_voltage_survive_chunk_splits() -> Result<()> {
+        let sp = "driven RL load
+Vin in 0 pulse(0 1 50p 80p 80p 800p 1.6n)
+Ebuf drive 0 in 0 0.75
+Lfeed drive out 80n
+Rload out 0 240
+Iload out 0 200u
+.tran 20p 3n";
+        let old = cold_spice_netlist(sp)?;
+        let check = |edited: &str| -> Result<NetlistDeltaRun> {
+            let cold = cold_spice_netlist(edited)?;
+            let run = parallel_reuse(sp, edited, &old)?;
+            assert_eq!(run.diff.affected_cone, ["ebuf"]);
+            assert_eq!(run.reused_blocks, ["vin"]);
+            let current = run.trajectory.branch_current("lfeed").unwrap();
+            assert!(max_error(current, old.branch_current("lfeed").unwrap()) > 1e-4);
+            assert!(current.windows(2).any(|w| (w[1] - w[0]).abs() > 1e-6));
+            for (row, reference) in run.trajectory.rows.iter().zip(&cold.rows) {
+                assert!(max_error(row, reference) <= 1e-12);
+            }
+            Ok(run)
+        };
+        check(&sp.replace("0.75", "0.5"))?;
+        check(&sp.replace("200u", "400u"))?;
+        let edited = sp.replace("80n", "120n");
+        let run = check(&edited)?;
+        let cert = run.certificate.unwrap();
+        assert!(cert.max_kvl_v > 0. && cert.max_kcl_a > 0.);
+        // Tighten each class independently just below its measured peak.
+        for (boundary_tol, wf_tol) in [
+            (cert.max_kvl_v.next_down(), cert.max_kcl_a),
+            (cert.max_kvl_v, cert.max_kcl_a.next_down()),
+        ] {
+            let cfg = DeltaConfig {
+                boundary_tol,
+                wf_tol,
+                ..Default::default()
+            };
+            let rejected = run_netlist_delta(sp, &edited, &old, cfg)?;
+            assert_eq!(
+                rejected.fallback_reason,
+                Some(DeltaFallbackReason::Verification)
+            );
+            if boundary_tol < cert.max_kvl_v {
+                let row = run.trajectory.layout.branches["lfeed"];
+                assert!(rejected
+                    .fallback_detail
+                    .unwrap()
+                    .ends_with(&format!("row {row}")));
+            }
+        }
         Ok(())
     }
 
@@ -1583,10 +1740,15 @@ Xtail b y rail inv w=3u
             .affected_cone
             .into_iter()
             .collect();
-        let mut candidate = new.compose(&cone, &old, &mut 0)?;
+        let layout = Layout::new(&new.circuit, &new.design.analysis);
+        let mut candidate = new.compose(&cone, &old, new.grid()?.0, layout, &mut 0)?;
         let drive = Arc::make_mut(&mut candidate.drives[0].1);
         drive[13] = drive[13].next_up();
-        let err = candidate.verify(&new.circuit, 4).unwrap_err();
+        let cfg = DeltaConfig {
+            workers: 4,
+            ..Default::default()
+        };
+        let err = candidate.verify(&new.circuit, cfg).unwrap_err();
         assert!(err.to_string().contains("stale cut"), "{err}");
         for (row, k) in [
             (old.layout.nodes["n2"], 0),
@@ -1600,17 +1762,16 @@ Xtail b y rail inv w=3u
         Ok(())
     }
 
-    #[test]
-    fn parallel_full_residual_is_bit_exact() -> Result<()> {
-        let sp = chain();
-        let edited = edit(&sp);
-        let baseline = cold_spice_netlist(&sp)?;
-        let mut first = None;
-        for workers in [1, 4, 8] {
+    fn parallel_reuse(
+        sp: &str,
+        edited: &str,
+        baseline: &NetlistTrajectory,
+    ) -> Result<NetlistDeltaRun> {
+        let solve = |workers| -> Result<NetlistDeltaRun> {
             let run = run_netlist_delta(
-                &sp,
-                &edited,
-                &baseline,
+                sp,
+                edited,
+                baseline,
                 DeltaConfig {
                     workers,
                     ..Default::default()
@@ -1622,23 +1783,34 @@ Xtail b y rail inv w=3u
                 "{:?}",
                 run.fallback_detail
             );
-            let cert = run.certificate.unwrap();
-            let hash = run.trajectory.trajectory_sha256();
-            println!("{workers}T {cert:?} SHA-256 {hash}");
-            let result = (
-                run.diff,
-                run.regime,
-                cert.max_kcl_a.to_bits(),
-                cert.max_kvl_v.to_bits(),
-                cert.max_port_error_v.to_bits(),
-                hash,
-            );
-            if let Some(expected) = &first {
-                assert_eq!(expected, &result);
-            } else {
-                first = Some(result);
+            Ok(run)
+        };
+        let bits =
+            |c: Certificate| [c.max_kcl_a, c.max_kvl_v, c.max_port_error_v].map(f64::to_bits);
+        let serial = solve(1)?;
+        let cert = serial.certificate.unwrap();
+        assert_eq!(cert.max_port_error_v, 0.);
+        let hash = serial.trajectory.trajectory_sha256();
+        for workers in [4, 8] {
+            let run = solve(workers)?;
+            assert_eq!(run.diff, serial.diff);
+            assert_eq!(bits(run.certificate.unwrap()), bits(cert));
+            assert_eq!(run.trajectory.trajectory_sha256(), hash);
+            for (row, reference) in run.trajectory.rows.iter().zip(&serial.trajectory.rows) {
+                same_bits(row, reference);
             }
         }
+        println!(
+            "{} 1/4/8T {cert:?} SHA-256 {hash}",
+            sp.lines().next().unwrap()
+        );
+        Ok(serial)
+    }
+
+    #[test]
+    fn parallel_full_residual_is_bit_exact() -> Result<()> {
+        let sp = chain();
+        parallel_reuse(&sp, &edit(&sp), &cold_spice_netlist(&sp)?)?;
         Ok(())
     }
 }
