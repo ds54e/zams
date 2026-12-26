@@ -8,6 +8,13 @@ enum Quantity {
     Resistance,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Knot {
+    voltage: f64,
+    value: f64,
+    slope: f64,
+}
+
 /// A bilinearly interpolated two-terminal passive element. Rows are temperatures
 /// in kelvin and columns are branch voltages V(p)-V(n), both in ascending order.
 /// Tables hold charge in coulombs or resistance in ohms. Temperature is clamped
@@ -17,9 +24,10 @@ pub struct TabulatedPassive {
     nodes: [Node; 2],
     quantity: Quantity,
     temperature: f64,
-    voltage: Vec<f64>,
-    values: Vec<f64>,
-    slopes: Vec<f64>,
+    knots: Box<[Knot]>,
+    min: f64,
+    max: f64,
+    index_scale: f64,
 }
 
 impl TabulatedPassive {
@@ -102,53 +110,78 @@ impl TabulatedPassive {
         }
         let t = temperature.clamp(temperatures[0], temperatures[temperatures.len() - 1]);
         let lo = temperatures.partition_point(|&k| k <= t) - 1;
-        let mut values = table[lo * n..(lo + 1) * n].to_vec();
+        let mut knots: Box<[_]> = voltages
+            .iter()
+            .zip(&table[lo * n..])
+            .map(|(&voltage, &value)| Knot {
+                voltage,
+                value,
+                slope: 0.,
+            })
+            .collect();
         if t > temperatures[lo] {
             let fraction = (t - temperatures[lo]) / (temperatures[lo + 1] - temperatures[lo]);
-            for (value, &high) in values.iter_mut().zip(&table[(lo + 1) * n..]) {
-                let interpolated = (1. - fraction) * *value + fraction * high;
-                *value = interpolated.clamp(value.min(high), value.max(high));
+            for (k, &high) in knots.iter_mut().zip(&table[(lo + 1) * n..]) {
+                let interpolated = (1. - fraction) * k.value + fraction * high;
+                k.value = interpolated.clamp(k.value.min(high), k.value.max(high));
             }
         }
-        let slopes: Vec<_> = values
-            .windows(2)
-            .zip(voltages.windows(2))
-            .map(|(y, x)| (y[1] - y[0]) / (x[1] - x[0]))
-            .collect();
-        if slopes.iter().any(|s| !s.is_finite()) {
-            return Err(error("nonfinite slope in passive table"));
+        for i in 0..n - 1 {
+            let (a, b) = (knots[i], knots[i + 1]);
+            let slope = (b.value - a.value) / (b.voltage - a.voltage);
+            if !slope.is_finite() {
+                return Err(error("nonfinite slope in passive table"));
+            }
+            knots[i].slope = slope;
         }
+        // The last knot uses the left derivative, including for Q extrapolation.
+        knots[n - 1].slope = knots[n - 2].slope;
+        let (min, max) = (voltages[0], voltages[n - 1]);
         Ok(Self {
             nodes,
             quantity,
             temperature,
-            voltage: voltages.to_vec(),
-            values,
-            slopes,
+            knots,
+            min,
+            max,
+            index_scale: ((n - 1) as f64 / (max - min)).min(f64::MAX),
         })
     }
-    pub(crate) fn interpolate(&self, v: f64) -> (f64, f64) {
-        let last = self.voltage.len() - 1;
-        let i = self
-            .voltage
-            .partition_point(|&x| x <= v)
+
+    fn anchor(&self, v: f64) -> usize {
+        let last = self.knots.len() - 1;
+        if v >= self.max {
+            return last;
+        }
+        match self.knots.as_ref() {
+            [_, _] => return 0,
+            [_, a, _] => return usize::from(v >= a.voltage),
+            [_, a, b, _] => return usize::from(v >= a.voltage) + usize::from(v >= b.voltage),
+            _ => {}
+        }
+        if v <= self.min {
+            return 0;
+        }
+        // A uniform-grid estimate is only a hint. Check both endpoints even
+        // for regular axes: rounding can move a bias across an exact knot.
+        let i = ((v - self.min) * self.index_scale) as usize;
+        if i < last && self.knots[i].voltage <= v && v < self.knots[i + 1].voltage {
+            return i;
+        }
+        self.knots
+            .partition_point(|k| k.voltage <= v)
             .saturating_sub(1)
-            .min(last - 1);
-        let slope = self.slopes[i];
-        // Anchor at the nearest endpoint when extrapolating; all knots reproduce
-        // the tabulated value exactly. At interior knots use the right derivative.
-        let anchor = if v >= self.voltage[last] { last } else { i };
-        if self.quantity == Quantity::Resistance && (v < self.voltage[0] || v > self.voltage[last])
-        {
-            (self.values[anchor], 0.)
-        } else if v == self.voltage[anchor] {
+    }
+
+    pub(crate) fn interpolate(&self, v: f64) -> (f64, f64) {
+        let k = self.knots[self.anchor(v)];
+        if self.quantity == Quantity::Resistance && (v < self.min || v > self.max) {
+            (k.value, 0.)
+        } else if v == k.voltage {
             // Adding a zero interpolation offset can erase a stored -0.0.
-            (self.values[anchor], slope)
+            (k.value, k.slope)
         } else {
-            (
-                slope.mul_add(v - self.voltage[anchor], self.values[anchor]),
-                slope,
-            )
+            (k.slope.mul_add(v - k.voltage, k.value), k.slope)
         }
     }
 }
@@ -158,34 +191,28 @@ impl DeviceEval for TabulatedPassive {
         // Within each linear R segment, d(V/R)/dV = (R - V R') / R².
         // Its numerator is constant. The extrapolated R is constant too.
         self.quantity == Quantity::Charge
-            || self
-                .slopes
+            || self.knots[..self.knots.len() - 1]
                 .iter()
-                .enumerate()
-                .all(|(i, slope)| (-slope).mul_add(self.voltage[i], self.values[i]) >= 0.)
+                .all(|k| (-k.slope).mul_add(k.voltage, k.value) >= 0.)
     }
     fn charge_corners(&self, corners: &mut Vec<(Node, Node, f64)>) {
         let [p, n] = self.nodes;
         // Extrapolation continues the end slopes, so only interior knots matter.
-        for (i, slopes) in self.slopes.windows(2).enumerate() {
-            if slopes[0] != slopes[1] {
-                corners.push((p, n, self.voltage[i + 1]));
+        for pair in self.knots.windows(2) {
+            if pair[0].slope != pair[1].slope {
+                corners.push((p, n, pair[1].voltage));
             }
         }
     }
     fn outgoing_capacitance(&self, knee: f64, rising: bool) -> Option<f64> {
-        let i = self.voltage.partition_point(|&v| v < knee);
-        if self.quantity != Quantity::Charge
-            || i == 0
-            || i >= self.slopes.len()
-            || self.voltage[i] != knee
-        {
+        if self.quantity != Quantity::Charge || !(self.min < knee && knee < self.max) {
             return None;
         }
-        Some(self.slopes[if rising { i } else { i - 1 }])
+        let i = self.anchor(knee);
+        (self.knots[i].voltage == knee).then(|| self.knots[if rising { i } else { i - 1 }].slope)
     }
     fn hb_voltage_regions(&self, knots: &mut Vec<f64>) -> Option<[Node; 2]> {
-        knots.extend_from_slice(&self.voltage);
+        knots.extend(self.knots.iter().map(|k| k.voltage));
         Some(self.nodes)
     }
     fn noise_capability(&self) -> crate::NoiseCapability {
@@ -198,8 +225,15 @@ impl DeviceEval for TabulatedPassive {
             Quantity::Resistance => b"TabulatedR",
         });
         digest.numbers(&[self.temperature]);
-        digest.numbers(&self.voltage);
-        digest.numbers(&self.values);
+        // Preserve the two length-prefixed arrays in existing checkpoints.
+        digest.word(self.knots.len() as u64);
+        for k in &self.knots {
+            digest.word(k.voltage.to_bits());
+        }
+        digest.word(self.knots.len() as u64);
+        for k in &self.knots {
+            digest.word(k.value.to_bits());
+        }
         Some(digest.0)
     }
     fn is_time_invariant(&self) -> bool {
@@ -225,6 +259,7 @@ impl DeviceEval for TabulatedPassive {
     fn resist_entry(&self, _: usize, _: usize) -> bool {
         self.has_nonlinear_resist()
     }
+    #[inline]
     fn evaluate(&self, point: &EvalPoint<'_>, out: &mut LocalStamp) -> EvalFlags {
         let v = point.x[0] - point.x[1];
         let (y, dy) = self.interpolate(v);
