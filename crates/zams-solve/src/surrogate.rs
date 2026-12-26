@@ -5,7 +5,7 @@
 //! convergence tests. Neither a rejected stamp nor an inner iterate commits
 //! state to the caller.
 #![forbid(unsafe_code)]
-// The solver integration is a separate change. Keep this crate-private.
+// The solver integration is a separate change. Keep the driver and tables crate-private.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use crate::dormancy::{ChargeStep, Curvature, DormancyManager};
@@ -33,10 +33,11 @@ pub(crate) struct DevicePoint {
 
 impl DevicePoint {
     fn finite(&self) -> bool {
-        [&self.id, &self.ib]
-            .into_iter()
-            .chain(&self.q)
-            .all(|f| f.value.is_finite() && f.gradient.iter().all(|v| v.is_finite()))
+        let valid = |f: &Field| {
+            let [g, d, b] = f.gradient;
+            f.value.is_finite() & g.is_finite() & d.is_finite() & b.is_finite()
+        };
+        valid(&self.id) && valid(&self.ib) && self.q.iter().all(valid)
     }
 }
 
@@ -61,21 +62,43 @@ impl Geometry {
 }
 
 /// One bank per grid policy. Build before sharing the immutable tables with workers.
-pub(crate) struct SurrogateBank<T = DeviceSurrogate3D>(BTreeMap<Geometry, Option<T>>);
+pub(crate) struct SurrogateBank<T = DeviceSurrogate3D> {
+    bins: BTreeMap<Geometry, usize>,
+    tables: Vec<Option<T>>,
+    last: Option<(Geometry, usize)>,
+}
 
 impl<T> Default for SurrogateBank<T> {
     fn default() -> Self {
-        Self(BTreeMap::new())
+        Self {
+            bins: BTreeMap::new(),
+            tables: Vec::new(),
+            last: None,
+        }
     }
 }
 
 impl<T> SurrogateBank<T> {
+    #[inline]
     pub(crate) fn get_or_build(
         &mut self,
         key: Geometry,
         build: impl FnOnce() -> Option<T>,
     ) -> Option<&T> {
-        self.0.entry(key).or_insert_with(build).as_ref()
+        // Adjacent instances often share a bin, including a failed fit.
+        // Keep only a slot number across insertions into the dense store.
+        if let Some((previous, slot)) = &self.last {
+            if previous == &key {
+                return self.tables[*slot].as_ref();
+            }
+        }
+        let slot = *self.bins.entry(key).or_insert_with(|| {
+            let slot = self.tables.len();
+            self.tables.push(build());
+            slot
+        });
+        self.last = Some((key, slot));
+        self.tables[slot].as_ref()
     }
 }
 
@@ -161,13 +184,31 @@ impl Basis {
 }
 
 #[inline]
-fn blend(w: Weights, a: Lanes, da: Lanes, b: Lanes, db: Lanes) -> Lanes {
-    std::array::from_fn(|i| (w[0] * a[i] + w[1] * da[i]) + (w[2] * b[i] + w[3] * db[i]))
+fn dot(w: Weights, [a, da, b, db]: Weights) -> f64 {
+    (w[0] * a + w[1] * da) + (w[2] * b + w[3] * db)
 }
 
 #[inline]
-fn contract(w: Weights, row: [Lanes; 4]) -> Lanes {
-    blend(w, row[0], row[1], row[2], row[3])
+fn contract(w: Weights, [a, da, b, db]: [Lanes; 4]) -> Lanes {
+    std::array::from_fn(|i| dot(w, [a[i], da[i], b[i], db[i]]))
+}
+
+// Clamp the *cell index* at the last knot. Ordered comparisons against
+// finite endpoints exclude NaN, infinities and out-of-domain coordinates.
+#[inline]
+fn interval(axis: &[f64], x: f64) -> Option<usize> {
+    let &[lo, ref inner @ .., hi] = axis else {
+        return None;
+    };
+    if !(lo <= x && x <= hi) {
+        return None;
+    }
+    Some(match inner {
+        [] => 0,
+        [a] => usize::from(*a <= x),
+        [a, b] => usize::from(*a <= x) + usize::from(*b <= x),
+        _ => inner.partition_point(|&v| v <= x),
+    })
 }
 
 // Reference G and B to the lower terminal, smoothing min(Vs,Vd) just in
@@ -285,7 +326,9 @@ impl DeviceSurrogate3D {
                 let mut next = vec![table.axes[i][0]];
                 for (w, &bad) in table.axes[i].windows(2).zip(&split[i]) {
                     let mid = w[0].midpoint(w[1]);
-                    if bad && w[0] < mid && mid < w[1] {
+                    // A valid narrow interval can have unrepresentable
+                    // reciprocal half-widths. Keep it screened in that case.
+                    if bad && (mid - w[0]).recip().is_finite() && (w[1] - mid).recip().is_finite() {
                         next.push(mid);
                     }
                     next.push(w[1]);
@@ -352,7 +395,8 @@ impl DeviceSurrogate3D {
                                 neighbor = Some(self.cell(next));
                             }
                         }
-                        let offset = shift(x[1], &self.axes[1]).0;
+                        let (offset, slope) = shift(x[1], &self.axes[1]);
+                        let fit = self.hermite(index, x);
                         for reverse in [false, true] {
                             let [g, d, b] = x;
                             let bias = if reverse {
@@ -360,8 +404,10 @@ impl DeviceSurrogate3D {
                             } else {
                                 [g + offset, d, b + offset]
                             };
-                            let fit = self.interpolate(index, x, reverse);
-                            let error = exact(bias)
+                            let fit = Self::orient(fit, slope, reverse);
+                            let error = linear::all_finite(&bias)
+                                .then(|| exact(bias))
+                                .flatten()
                                 .filter(DevicePoint::finite)
                                 .filter(|_| fit.finite())
                                 .map_or(f64::INFINITY, |p| limits.max_error(fit, p));
@@ -399,38 +445,53 @@ impl DeviceSurrogate3D {
     /// No clamping, extrapolation or use of a failed cell.
     #[inline]
     pub(crate) fn eval(&self, bias: Bias) -> Option<DevicePoint> {
-        let (index, x, reverse) = self.locate(bias)?;
-        let point = self.interpolate(index, x, reverse);
+        let (index, x, reverse, slope) = self.locate(bias)?;
+        let point = Self::orient(self.hermite(index, x), slope, reverse);
         point.finite().then_some(point)
     }
 
-    #[inline]
-    fn locate(&self, [g, d, b]: Bias) -> Option<([usize; 3], Bias, bool)> {
+    // Keep the cell coordinates and seam slope in the caller.
+    #[inline(always)]
+    fn locate(&self, [g, d, b]: Bias) -> Option<([usize; 3], Bias, bool, f64)> {
         let reverse = d < 0.;
-        let offset = d.min(0.) + shift(d.abs(), &self.axes[1]).0;
+        let (delta, slope) = shift(d.abs(), &self.axes[1]);
+        let offset = d.min(0.) + delta;
         let x = [g - offset, d.abs(), b - offset];
         let mut index = [0; 3];
         for (i, a) in self.axes.iter().enumerate() {
-            if !(a[0] <= x[i] && x[i] <= a[a.len() - 1]) {
-                return None;
-            }
-            index[i] = a[1..a.len() - 1].partition_point(|&v| v <= x[i]);
+            index[i] = interval(a, x[i])?;
         }
         if !self.usable[self.cell(index)][usize::from(reverse)] {
             return None;
         }
-        Some((index, x, reverse))
+        Some((index, x, reverse, slope))
+    }
+
+    #[cfg(test)]
+    fn interpolate(&self, index: [usize; 3], x: Bias, reverse: bool) -> DevicePoint {
+        Self::orient(
+            self.hermite(index, x),
+            shift(x[1], &self.axes[1]).1,
+            reverse,
+        )
     }
 
     #[inline]
-    fn interpolate(&self, index: [usize; 3], x: Bias, reverse: bool) -> DevicePoint {
+    fn hermite(&self, index: [usize; 3], x: Bias) -> [Lanes; 4] {
         let [g, d, b] = std::array::from_fn(|i| {
-            let j = index[i];
-            Basis::new(self.axes[i][j], self.axes[i][j + 1], x[i])
+            let &[lo, hi] = self.axes[i][index[i]..].first_chunk().unwrap();
+            Basis::new(lo, hi, x[i])
         });
         let ng = self.axes[0].len();
         let plane = ng * self.axes[1].len();
         let start = index[0] + ng * index[1] + plane * index[2];
+        // Check each contiguous pair once. Values and all mixed partials
+        // share the same four pairs, even on the last face of the grid.
+        let pair = |i: usize| self.vertices[i..].first_chunk::<2>().unwrap();
+        let planes = [
+            [pair(start), pair(start + ng)],
+            [pair(start + plane), pair(start + plane + ng)],
+        ];
         let mut values = [[0.; 5]; 4];
         let mut dg = values;
         let mut dd = values;
@@ -438,11 +499,11 @@ impl DeviceSurrogate3D {
             let mut row = [[0.; 5]; 4];
             let mut gradient = row;
             for j in 0..4 {
-                let i = start + (k / 2) * plane + (j / 2) * ng;
-                let [a, z] = self.vertices[i..i + 2].first_chunk::<2>().unwrap();
+                let [a, z] = planes[k / 2][j / 2];
                 let m = (k % 2) * B + (j % 2) * D;
-                row[j] = blend(g.value, a[m], a[m | G], z[m], z[m | G]);
-                gradient[j] = blend(g.derivative, a[m], a[m | G], z[m], z[m | G]);
+                let input = [a[m], a[m | G], z[m], z[m | G]];
+                row[j] = contract(g.value, input);
+                gradient[j] = contract(g.derivative, input);
             }
             values[k] = contract(d.value, row);
             dg[k] = contract(d.value, gradient);
@@ -452,8 +513,12 @@ impl DeviceSurrogate3D {
         let gate = contract(b.value, dg);
         let drain = contract(b.value, dd);
         let bulk = contract(b.derivative, values);
+        [value, gate, drain, bulk]
+    }
+
+    #[inline]
+    fn orient([value, gate, drain, bulk]: [Lanes; 4], slope: f64, reverse: bool) -> DevicePoint {
         let sign = if reverse { -1. } else { 1. };
-        let slope = shift(x[1], &self.axes[1]).1;
         let reference = if reverse { 1. - slope } else { slope };
         let field = |i: usize, factor: f64| Field {
             value: factor * value[i],
@@ -713,12 +778,13 @@ impl JunctionPoint {
     }
 
     fn interpolate(self, right: Self, basis: Basis) -> Self {
-        let apply = |w: Weights, a, da, b, db| (w[0] * a + w[1] * da) + (w[2] * b + w[3] * db);
+        let current = [self.i, self.g, right.i, right.g];
+        let charge = [self.q, self.c, right.q, right.c];
         Self {
-            i: apply(basis.value, self.i, self.g, right.i, right.g),
-            g: apply(basis.derivative, self.i, self.g, right.i, right.g),
-            q: apply(basis.value, self.q, self.c, right.q, right.c),
-            c: apply(basis.derivative, self.q, self.c, right.q, right.c),
+            i: dot(basis.value, current),
+            g: dot(basis.derivative, current),
+            q: dot(basis.value, charge),
+            c: dot(basis.derivative, charge),
         }
     }
 }
@@ -799,10 +865,7 @@ impl JunctionTable {
 
     fn eval(&self, v: f64) -> Option<(JunctionPoint, Bounds, f64)> {
         let axis = &self.axis;
-        if !(axis[0] <= v && v <= *axis.last()?) {
-            return None;
-        }
-        let k = axis[1..axis.len() - 1].partition_point(|&x| x <= v);
+        let k = interval(axis, v)?;
         let mut bound = self.bounds[k]?;
         let mut left = axis[k];
         if k > 0 && v == left {
@@ -848,6 +911,15 @@ pub(crate) struct IntrinsicBridge {
     pub channel: DeviceSurrogate3D,
     pub junctions: [JunctionTable; 2], // source, drain
     pub pmos: bool,
+}
+
+// Assemble on the stack, including during certification. Complete the
+// dependent rows before exposing any of a prediction to the caller.
+struct Rows<const N: usize> {
+    f: [f64; N],
+    q: [f64; N],
+    jf: [[f64; N]; N],
+    jq: [[f64; N]; N],
 }
 
 impl IntrinsicBridge {
@@ -933,8 +1005,8 @@ impl IntrinsicBridge {
         if !channel.usable.iter().flatten().any(|&ok| ok) {
             return None;
         }
-        let mut junction = |row: usize, diffusion: usize| {
-            JunctionTable::build(junction_axis.clone(), limits, |v| {
+        let mut junction = |row: usize, diffusion: usize, axis| {
+            JunctionTable::build(axis, limits, |v| {
                 // Short all five body resistors. The off-diagonal gives
                 // the junction slope without the two body conductances.
                 let s = sample([0., 0., 0., v, 0., 0., v, v, v])?;
@@ -946,7 +1018,10 @@ impl IntrinsicBridge {
                 })
             })
         };
-        let junctions = [junction(7, 5)?, junction(8, 4)?];
+        let junctions = [
+            junction(7, 5, junction_axis.clone())?,
+            junction(8, 4, junction_axis)?,
+        ];
         Some((
             Self {
                 channel,
@@ -978,6 +1053,20 @@ impl IntrinsicBridge {
         network: Option<BodyNetwork>,
         out: &mut LocalStamp,
     ) -> Option<Curvature> {
+        let (rows, curvature) = self.assemble(x, network)?;
+        rows.f.as_slice().clone_into(&mut out.f);
+        rows.q.as_slice().clone_into(&mut out.q);
+        rows.jf.as_flattened().clone_into(&mut out.jf);
+        rows.jq.as_flattened().clone_into(&mut out.jq);
+        out.dq_dt.clear();
+        Some(curvature)
+    }
+
+    fn assemble<const N: usize>(
+        &self,
+        x: [f64; N],
+        network: Option<BodyNetwork>,
+    ) -> Option<(Rows<N>, Curvature)> {
         let (d, s, b, sb, db) = match (N, network) {
             (4, None) => (0, 2, 3, 3, 3),
             (9, Some(_)) => (4, 5, 6, 7, 8),
@@ -988,20 +1077,28 @@ impl IntrinsicBridge {
         }
         let sign = if self.pmos { -1. } else { 1. };
         let bias = [1, d, b].map(|j| sign * (x[j] - x[s]));
-        let (index, u, reverse) = self.channel.locate(bias)?;
-        let channel = self.channel.interpolate(index, u, reverse);
+        let (index, u, reverse, slope) = self.channel.locate(bias)?;
+        let channel = DeviceSurrogate3D::orient(self.channel.hermite(index, u), slope, reverse);
+        if !channel.finite() {
+            return None;
+        }
         let (mut bounds, mut margin) = self.channel.neighborhood(index, u, reverse);
-        out.clear(N);
+        let mut out = Rows {
+            f: [0.; N],
+            q: [0.; N],
+            jf: [[0.; N]; N],
+            jq: [[0.; N]; N],
+        };
         // All channel rows share a source reference. The two polarity
         // signs cancel in the terminal Jacobians.
-        let branch = |row: usize, field: Field, y: &mut [f64], jac: &mut [f64]| {
+        let branch = |row: usize, field: Field, y: &mut [f64; N], jac: &mut [[f64; N]; N]| {
             y[row] += sign * field.value;
             y[s] -= sign * field.value;
             for (col, slope) in [1, d, b].into_iter().zip(field.gradient) {
-                jac[N * row + col] += slope;
-                jac[N * row + s] -= slope;
-                jac[N * s + col] -= slope;
-                jac[N * s + s] += slope;
+                jac[row][col] += slope;
+                jac[row][s] -= slope;
+                jac[s][col] -= slope;
+                jac[s][s] += slope;
             }
         };
         branch(d, channel.id, &mut out.f, &mut out.jf);
@@ -1016,10 +1113,10 @@ impl IntrinsicBridge {
             for (row, factor) in [(a, 1.), (z, -1.)] {
                 out.f[row] += factor * i;
                 out.q[row] += factor * q;
-                out.jf[N * row + a] += factor * g;
-                out.jf[N * row + z] -= factor * g;
-                out.jq[N * row + a] += factor * c;
-                out.jq[N * row + z] -= factor * c;
+                out.jf[row][a] += factor * g;
+                out.jf[row][z] -= factor * g;
+                out.jq[row][a] += factor * c;
+                out.jq[row][z] -= factor * c;
             }
         };
         for (table, (a, z)) in self.junctions.iter().zip([(sb, s), (db, d)]) {
@@ -1036,14 +1133,18 @@ impl IntrinsicBridge {
                 two_pin(a, z, g * (x[a] - x[z]), g, 0., 0.);
             }
         }
-        // Match the exact dependent-row summation order used by dormancy.
+        // The last row is the negative prefix sum in the same order as
+        // LocalStamp::validate. Thus every finite column sums to exact zero.
         for (values, jac) in [(&mut out.f, &mut out.jf), (&mut out.q, &mut out.jq)] {
             values[N - 1] = -values[..N - 1].iter().sum::<f64>();
-            for j in 0..N {
-                jac[(N - 1) * N + j] = -(0..N - 1).map(|k| jac[k * N + j]).sum::<f64>();
+            jac[N - 1] = std::array::from_fn(|j| -jac[..N - 1].iter().map(|r| r[j]).sum::<f64>());
+            if !linear::all_finite(values) || !linear::all_finite(jac.as_flattened()) {
+                return None;
             }
         }
-        out.validate(N, true).ok()?;
+        if !bounds.finite() {
+            return None;
+        }
         // Bias infinity norm grows by at most 7/3 (including reversal).
         // Leave headroom for forming the bias differences. A domain
         // boundary may predict, but cannot seed a local sleep cube.
@@ -1051,11 +1152,14 @@ impl IntrinsicBridge {
         let radius_v = (margin * 0.25 - 32. * f64::EPSILON * scale)
             .next_down()
             .max(0.);
-        Some(Curvature {
-            l_i: bounds.i,
-            l_q: bounds.q,
-            radius_v,
-        })
+        Some((
+            out,
+            Curvature {
+                l_i: bounds.i,
+                l_q: bounds.q,
+                radius_v,
+            },
+        ))
     }
 }
 
@@ -1104,26 +1208,42 @@ impl<const N: usize> BridgeTrial<'_, N> {
         {
             return None;
         }
-        let mut table = LocalStamp::default();
-        self.bridge.stamp(self.x, self.network, &mut table)?;
+        let limit = (0.1 * tol).next_down();
+        if dormancy > limit {
+            return None;
+        }
+        let (table, _) = self.bridge.assemble(self.x, self.network)?;
         let discrepancy = |stamp: &LocalStamp| {
-            stamp.validate(N, false).ok()?;
-            if !stamp.dq_dt.is_empty() {
+            if stamp.f.len() != N
+                || stamp.q.len() != N
+                || stamp.jf.len() != N * N
+                || stamp.jq.len() != N * N
+                || !stamp.dq_dt.is_empty()
+                || !linear::all_finite(&stamp.f)
+                || !linear::all_finite(&stamp.q)
+                || !linear::all_finite(&stamp.jf)
+                || !linear::all_finite(&stamp.jq)
+            {
                 return None;
             }
+            // Both inputs are finite. A difference can overflow but cannot
+            // be NaN, so monotone outward rounding commutes with max.
             let delta = |a: &[f64], b: &[f64]| {
-                a.iter()
+                up(a.iter()
                     .zip(b)
-                    .map(|(x, y)| up((x - y).abs()))
-                    .fold(0., f64::max)
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0., f64::max))
             };
             Some(up(
                 delta(&stamp.f, &table.f) + up(self.step.0[0] * delta(&stamp.q, &table.q))
             ))
         };
-        let measured = discrepancy(predicted)?;
-        let total = up(dormancy.max(measured) + discrepancy(exact)?);
-        (total <= (0.1 * tol).next_down()).then_some(total)
+        let oracle = discrepancy(exact)?;
+        if oracle > limit {
+            return None;
+        }
+        let total = up(dormancy.max(discrepancy(predicted)?) + oracle);
+        (total <= limit).then_some(total)
     }
 }
 
@@ -1327,18 +1447,21 @@ impl SurrogateNewtonDriver {
     }
 
     fn predict(&mut self, system: &mut impl NewtonSystem, seed: &[f64]) -> Option<Vec<f64>> {
-        let mut x = seed.to_vec();
+        let mut prediction = None;
         for _ in 0..self.steps {
-            let stamp = system
-                .surrogate(&x)
-                .filter(|stamp| stamp.valid(system.order(x.len())))?;
-            x = system.advance(&x, &stamp).ok()?;
-            if x.len() != seed.len() || !linear::all_finite(&x) {
+            let x = prediction.as_deref().unwrap_or(seed);
+            let stamp = system.surrogate(x)?;
+            if !stamp.valid(system.order(x.len())) {
                 return None;
             }
+            let next = system.advance(x, &stamp).ok()?;
+            if next.len() != seed.len() || !linear::all_finite(&next) {
+                return None;
+            }
+            prediction = Some(next);
             self.counters.surrogate_steps += 1;
         }
-        Some(x)
+        prediction
     }
 
     fn solve_exact<S: NewtonSystem>(
@@ -1354,14 +1477,18 @@ impl SurrogateNewtonDriver {
             if !exact.valid(system.order(x.len())) {
                 return Err(error("invalid exact Newton stamp"));
             }
-            let next = if (predicted && pass == 0) || system.check_correction() {
-                // A sub-abstol residual can still move a weak node by volts.
-                // Test the exact correction, keeping the sampled endpoint on
-                // success and reusing the solve for continuation on a miss.
+            let advance = || {
                 let next = system.advance(&x, &exact)?;
                 if next.len() != x.len() || !linear::all_finite(&next) {
                     return Err(error("invalid expanded Newton update"));
                 }
+                Ok(next)
+            };
+            let next = if (predicted && pass == 0) || system.check_correction() {
+                // A sub-abstol residual can still move a weak node by volts.
+                // Test the exact correction, keeping the sampled endpoint on
+                // success and reusing the solve for continuation on a miss.
+                let next = advance()?;
                 if system.accepts(&next, Some(&x), &exact, &state) {
                     if predicted && pass == 0 {
                         self.counters.one_pass_accepts += 1;
@@ -1381,11 +1508,78 @@ impl SurrogateNewtonDriver {
                 if pass + 1 == self.exact_budget {
                     break;
                 }
-                system.advance(&x, &exact)?
+                advance()?
             };
             previous = Some(std::mem::replace(&mut x, next));
         }
         Err(error("exact Newton iteration budget exhausted"))
+    }
+}
+
+// Narrow adapter for integration benchmarks. Keep the model bin, fitting
+// policy, solver state and speculative driver out of the public solver API.
+#[doc(hidden)]
+pub struct SurrogateProbe(IntrinsicBridge, BodyNetwork);
+
+impl LocalStamp {
+    #[doc(hidden)]
+    pub fn surrogate_probe(
+        axes: [Vec<f64>; 3],
+        junction: Vec<f64>,
+        [current, conductance, charge, capacitance]: [f64; 4],
+        max_vertices: usize,
+        oracle: impl FnMut([f64; 9]) -> Option<Self>,
+    ) -> Option<SurrogateProbe> {
+        let limits = ErrorLimits {
+            current,
+            conductance,
+            charge,
+            capacitance,
+        };
+        let (bridge, network) =
+            IntrinsicBridge::build(false, axes, junction, limits, max_vertices, oracle)?;
+        Some(SurrogateProbe(bridge, network))
+    }
+}
+
+impl SurrogateProbe {
+    pub fn grid(&self) -> (&[Vec<f64>; 3], &[Vertex], &[[bool; 2]]) {
+        let t = &self.0.channel;
+        (&t.axes, &t.vertices, &t.usable)
+    }
+
+    pub fn eval(&self, x: Bias) -> Option<[[f64; 4]; 6]> {
+        let DevicePoint {
+            id,
+            ib,
+            q: [g, d, s, b],
+        } = self.0.channel.eval(x)?;
+        Some([id, ib, g, d, s, b].map(|f| {
+            let [g, d, b] = f.gradient;
+            [f.value, g, d, b]
+        }))
+    }
+
+    pub fn stamp(&self, x: [f64; 9], out: &mut LocalStamp) -> Option<f64> {
+        Some(self.0.stamp(x, Some(self.1), out)?.radius_v)
+    }
+
+    pub fn certify(
+        &self,
+        x: [f64; 9],
+        h: f64,
+        exact: &LocalStamp,
+        predicted: &LocalStamp,
+        dormancy: f64,
+        tol: f64,
+    ) -> Option<f64> {
+        BridgeTrial {
+            bridge: &self.0,
+            network: Some(self.1),
+            x,
+            step: ChargeStep::euler(h),
+        }
+        .certify(exact, predicted, dormancy, tol)
     }
 }
 
@@ -1581,6 +1775,10 @@ mod tests {
         let mut bank = SurrogateBank::default();
         assert!(bank.get_or_build(key, || Some(table())).is_some());
         assert!(bank.get_or_build(other, || None).is_none());
+        assert!(bank
+            .get_or_build(other, || panic!("duplicate failed fit"))
+            .is_none());
+        assert!(bank.get_or_build(key, || panic!("lost bin")).is_some());
         let t = bank.get_or_build(key, || panic!("duplicate fit")).unwrap();
         for x in [
             [f64::NAN, 0., 0.],
@@ -2270,7 +2468,7 @@ mod sky130 {
 #undef main
 int main(int argc, char **argv) {
     assert(argc==3);
-    Model m=load(argv[1],argv[2]);
+    Model m=load(argv[1],argv[2],false);
     // Also time the unmodified foundry bins with the stock 16-lane AX fixture.
     int cpu=-1;
     double runs[7];
@@ -2280,7 +2478,7 @@ int main(int argc, char **argv) {
     OsdiSimParas params={0};
     // Keep an unmodified card for the real nine-row geometry. The flat
     // comparison has the same unequal junction areas but no series nodes.
-    Model stock=load(argv[1],argv[2]);
+    Model stock=load(argv[1],argv[2],false);
     unsigned char *dev[2], *body[2], *flat[2];
     for (int p=0;p<2;p++) {
         body[p]=device(&stock,p,300.15,3);
