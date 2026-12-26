@@ -1,5 +1,5 @@
 //! Matrix-free shooting and small-signal analyses for forced and autonomous periodic orbits.
-use crate::circuit::{continue_from, is_fatal_osdi_error};
+use crate::circuit::{continue_from, is_fatal_osdi_error, FlowScratch};
 use crate::{
     adjoint::LuTemplatePool,
     error,
@@ -65,15 +65,17 @@ struct ShootingMesh {
     closure_error: f64,
 }
 
+#[derive(Clone)]
 struct Stage {
-    lu: StoredLu,
-    left: History,
+    lu: Arc<StoredLu>,
+    left: Arc<History>,
 }
 
+#[derive(Clone)]
 struct Middle {
     stage: Stage,
     time: f64,
-    to_end: History,
+    to_end: Arc<History>,
 }
 
 // Transpose weights for the independent RHS evaluations in Step::forward.
@@ -109,11 +111,30 @@ struct Step {
 struct History {
     lengths: Vec<usize>,
     entries: Vec<(usize, f64)>,
+    diagonal: Vec<f64>,
 }
 
 impl History {
     fn new(charge: &Matrix, scale: f64, flow: Option<&Matrix>, clamps: &[Node]) -> Self {
         let n = charge.dim();
+        // Grounded capacitors and uncoupled inductors need no row lengths
+        // or column indices. An exact zero (including underflow) is absent.
+        if flow.is_none()
+            && charge.nnz() <= n
+            && (0..n).all(|i| charge.row(i).iter().all(|&(j, _)| i == j))
+        {
+            let mut diagonal: Vec<_> = (0..n)
+                .map(|i| charge.row(i).first().map_or(0., |&(_, q)| scale * q))
+                .collect();
+            for node in clamps {
+                diagonal[node.0] = 0.;
+            }
+            return Self {
+                lengths: vec![],
+                entries: vec![],
+                diagonal,
+            };
+        }
         let mut lengths = Vec::with_capacity(n);
         let mut entries = Vec::with_capacity(charge.nnz() + flow.map_or(0, Matrix::nnz));
         for i in 0..n {
@@ -146,7 +167,11 @@ impl History {
             lengths.push(entries.len() - start);
         }
         entries.shrink_to_fit();
-        Self { lengths, entries }
+        Self {
+            lengths,
+            entries,
+            diagonal: vec![],
+        }
     }
 
     fn rows(&self) -> impl Iterator<Item = &[(usize, f64)]> {
@@ -158,12 +183,30 @@ impl History {
         })
     }
 
-    fn product_rows<'a>(&'a self, x: &'a [f64]) -> impl Iterator<Item = f64> + 'a {
-        self.rows()
-            .map(move |row| row.iter().map(|&(j, a)| a * x[j]).sum())
+    #[inline]
+    fn product<const ADD: bool>(&self, x: &[f64], out: &mut [f64]) {
+        let store = |y: &mut f64, v| *y = if ADD { *y + v } else { v };
+        if self.diagonal.is_empty() {
+            for (row, y) in self.rows().zip(out) {
+                store(y, row.iter().map(|&(j, a)| a * x[j]).sum());
+            }
+        } else {
+            for ((y, &a), &v) in out.iter_mut().zip(&self.diagonal).zip(x) {
+                // Preserve the negative zero identity of an empty sum.
+                store(y, if a == 0. { -0. } else { a * v });
+            }
+        }
     }
 
     fn transpose_add(&self, x: &[f64], out: &mut [f64]) {
+        if !self.diagonal.is_empty() {
+            for ((y, &a), &v) in out.iter_mut().zip(&self.diagonal).zip(x) {
+                if a != 0. {
+                    *y += a * v;
+                }
+            }
+            return;
+        }
         for (row, &v) in self.rows().zip(x) {
             for &(j, a) in row {
                 out[j] += a * v;
@@ -177,6 +220,9 @@ impl History {
 struct StepRecorder {
     pool: LuTemplatePool,
     endpoint: Option<(f64, Arc<[f64]>, Matrix, Matrix)>,
+    // One circuit and clamp set per recording. A nonlinear conductance
+    // with linear storage can share just the charge-only histories.
+    templates: Vec<(u64, Stage, Option<Middle>)>,
 }
 
 impl StepRecorder {
@@ -184,6 +230,7 @@ impl StepRecorder {
         Self {
             pool: LuTemplatePool::new(),
             endpoint: None,
+            templates: Vec::new(),
         }
     }
 }
@@ -196,9 +243,7 @@ impl Step {
     fn storage(&self) -> u128 {
         let n = self.state.len() as u128;
         let stage = |s: &Stage| {
-            8 * n
-                + 40 * n
-                + 16 * (s.left.entries.len() + s.lu.nnz() - 2 * s.left.lengths.len()) as u128
+            8 * n + 40 * n + 16 * (s.left.entries.len() + s.lu.nnz() - 2 * self.state.len()) as u128
         };
         2048 + 16 * n
             + stage(&self.last)
@@ -215,6 +260,37 @@ impl Step {
         mut observe: impl FnMut(&Matrix, &Matrix),
     ) -> Result<Self> {
         let h = s.end - s.start;
+        let tr = s.method == Method::TrBdf2;
+        let alpha = if tr { 2. / (GAMMA * h) } else { 1. / h };
+        if !(h > 0. && alpha.is_finite() && alpha > 0.) {
+            return Err(error("unresolved shooting step"));
+        }
+        // With linear storage, transient charge uses the fixed capacitor
+        // matrix. Sharing the LU also requires proof that only the RHS can
+        // change. Both observers (pencil and connectivity) need each stamp once.
+        let fixed_charge = c.evolution.is_none() && !c.traits().nl_charge;
+        let fixed = fixed_charge && c.is_purely_linear_for_lu_reuse();
+        let cached = if fixed_charge {
+            recorder
+                .templates
+                .iter()
+                .find(|(key, _, m)| *key == alpha.to_bits() && m.is_some() == tr)
+        } else {
+            None
+        };
+        if let Some((_, last, middle)) = cached.filter(|_| fixed) {
+            return Ok(Self {
+                start: s.start,
+                end: s.end,
+                middle: middle.as_ref().map(|m| Middle {
+                    time: s.time_at(GAMMA),
+                    ..m.clone()
+                }),
+                last: last.clone(),
+                bias: s.stage,
+                state: s.last,
+            });
+        }
         let (fl, ql) = match recorder.endpoint.take() {
             Some((time, state, f, q))
                 if time.to_bits() == s.start.to_bits() && Arc::ptr_eq(&state, &s.first) =>
@@ -227,28 +303,46 @@ impl Step {
         observe(&fl, &ql);
         observe(&fe, &qe);
         let pool = &mut recorder.pool;
-        let (alpha, left, middle) = if s.method == Method::TrBdf2 {
-            let k = 2. / (GAMMA * h);
+        let left = |scale| {
+            cached.map_or_else(
+                || Arc::new(History::new(&ql, scale, None, clamps)),
+                |(_, last, _)| last.left.clone(),
+            )
+        };
+        let (left, middle) = if tr {
+            let k = alpha;
             let w = 1. / (GAMMA * (2. - GAMMA));
             let time = s.time_at(GAMMA);
             let (fm, qm) = c.transient_jacobians(time, &s.stage)?;
             observe(&fm, &qm);
             (
-                k,
-                History::new(&ql, k * (1. - w), None, clamps),
+                left(k * (1. - w)),
                 Some(Middle {
                     stage: Stage {
-                        lu: pool.linearize(&fm, &qm, k, clamps)?.into_stored(),
-                        left: History::new(&ql, k, Some(&fl), clamps),
+                        lu: Arc::new(pool.linearize(&fm, &qm, k, clamps)?.into_stored()),
+                        left: Arc::new(History::new(&ql, k, Some(&fl), clamps)),
                     },
                     time,
-                    to_end: History::new(&qm, k * w, None, clamps),
+                    to_end: cached.and_then(|(_, _, m)| m.as_ref()).map_or_else(
+                        || Arc::new(History::new(&qm, k * w, None, clamps)),
+                        |m| m.to_end.clone(),
+                    ),
                 }),
             )
         } else {
-            (1. / h, History::new(&ql, 1. / h, None, clamps), None)
+            (left(alpha), None)
         };
-        let lu = pool.linearize(&fe, &qe, alpha, clamps)?.into_stored();
+        let lu = match &middle {
+            Some(m) if fixed => m.stage.lu.clone(),
+            _ => Arc::new(pool.linearize(&fe, &qe, alpha, clamps)?.into_stored()),
+        };
+        let last = Stage { lu, left };
+        // Bound lookup cost on irregular meshes with many distinct landings.
+        if fixed_charge && cached.is_none() && recorder.templates.len() < 8 {
+            recorder
+                .templates
+                .push((alpha.to_bits(), last.clone(), middle.clone()));
+        }
         // Keep the native model evaluation sequence intact.
         if !c.traits().osdi {
             recorder.endpoint = Some((s.end, s.last.clone(), fe, qe));
@@ -257,7 +351,7 @@ impl Step {
             start: s.start,
             end: s.end,
             middle,
-            last: Stage { lu, left },
+            last,
             bias: s.stage,
             state: s.last,
         })
@@ -266,40 +360,36 @@ impl Step {
     // Drive adds an independent source to the residual RHS at the indicated time.
     fn forward(
         &self,
-        x: &mut [f64],
+        x: &mut Vec<f64>,
         scratch: &mut StepWorkspace,
-        mut drive: impl FnMut(f64, &mut [f64]),
+        drive: impl FnMut(f64, &mut [f64]),
     ) {
         let StepWorkspace { work, next, tr } = scratch;
         work.resize(x.len(), 0.);
         next.resize(x.len(), 0.);
-        for (v, value) in next.iter_mut().zip(self.last.left.product_rows(x)) {
-            *v = value;
-        }
+        self.forward_into(x, next, work, tr, drive);
+        std::mem::swap(x, next);
+    }
+
+    fn forward_into(
+        &self,
+        x: &[f64],
+        next: &mut [f64],
+        work: &mut [f64],
+        tr: &mut Vec<f64>,
+        mut drive: impl FnMut(f64, &mut [f64]),
+    ) {
+        self.last.left.product::<false>(x, next);
         if let Some(m) = &self.middle {
             tr.resize(x.len(), 0.);
-            for (v, value) in tr.iter_mut().zip(m.stage.left.product_rows(x)) {
-                *v = value;
-            }
+            m.stage.left.product::<false>(x, tr);
             drive(self.start, tr);
             drive(m.time, tr);
             m.stage.lu.solve(tr, work);
-            for (v, delta) in next.iter_mut().zip(m.to_end.product_rows(tr)) {
-                *v += delta;
-            }
+            m.to_end.product::<true>(tr, next);
         }
         drive(self.end, next);
         self.last.lu.solve(next, work);
-        x.copy_from_slice(next);
-    }
-
-    // When only the transpose product is needed the drive weights can be
-    // overwritten immediately, without materializing an output per step.
-    fn reverse(&self, bar: &mut [f64], scratch: &mut StepWorkspace) {
-        let StepWorkspace { work, next, tr } = scratch;
-        work.resize(bar.len(), 0.);
-        self.reverse_into(bar, work, None, next, tr);
-        bar.copy_from_slice(next);
     }
 
     fn reverse_stages(
@@ -308,7 +398,7 @@ impl Step {
         work: &mut [f64],
         middle_readout: Option<((Node, Node), f64)>,
     ) -> (Vec<f64>, DriveWeights) {
-        let mut left = Vec::new();
+        let mut left = vec![0.; bar.len()];
         let mut tr = Vec::new();
         self.reverse_into(&mut bar, work, middle_readout, &mut left, &mut tr);
         (left, DriveWeights { end: bar, tr })
@@ -319,12 +409,11 @@ impl Step {
         bar: &mut [f64],
         work: &mut [f64],
         middle_readout: Option<((Node, Node), f64)>,
-        left: &mut Vec<f64>,
+        left: &mut [f64],
         tr: &mut Vec<f64>,
     ) {
         self.last.lu.solve_transpose(bar, work);
-        left.clear();
-        left.resize(bar.len(), 0.);
+        left.fill(0.);
         self.last.left.transpose_add(bar, left);
         tr.clear();
         if let Some(m) = &self.middle {
@@ -380,21 +469,21 @@ fn krylov_hypot(a: f64, b: f64) -> f64 {
 }
 
 // Fixed reduction boundaries preserve the accumulation order across pools.
-fn fixed_dot(x: &[f64], y: &[f64], workers: usize) -> f64 {
+fn fixed_dot(x: &[f64], y: &[f64], workers: usize, parts: &mut Vec<f64>) -> f64 {
     const CHUNK: usize = 8192;
     let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(v, q)| v * q).sum::<f64>();
     if x.len() <= CHUNK {
         return dot(x, y);
     }
-    let mut parts = vec![0.; x.len().div_ceil(CHUNK)];
-    crate::linear::parallel(&mut parts, workers.max(1), 1, |i, p| {
+    parts.resize(x.len().div_ceil(CHUNK), 0.);
+    crate::linear::parallel(parts, workers.max(1), 1, |i, p| {
         let start = i * CHUNK;
         let end = (start + CHUNK).min(x.len());
         *p = dot(&x[start..end], &y[start..end]);
         Ok(())
     })
     .expect("infallible GMRES dot");
-    parts.into_iter().sum()
+    parts.iter().copied().sum()
 }
 
 fn norm(x: &[f64]) -> f64 {
@@ -408,6 +497,7 @@ pub(crate) struct GmresWorkspace {
     x: Vec<f64>,
     residual: Vec<f64>,
     product: Vec<f64>,
+    dot_parts: Vec<f64>,
     basis: Vec<f64>,
     columns: Vec<f64>,
     pub(crate) iterations: usize,
@@ -568,6 +658,7 @@ impl GmresWorkspace {
             x,
             residual,
             product,
+            dot_parts,
             basis,
             columns,
             rotations,
@@ -579,10 +670,12 @@ impl GmresWorkspace {
         residual.extend_from_slice(b);
         let rhs_norm = norm(b);
         let target = rtol * rhs_norm;
+        // The first residual is b. Each restart already has a freshly
+        // computed true residual norm from the preceding cycle.
+        let mut beta = rhs_norm;
         for cycle in 0..16 {
             let m = b.len().min(if cycle == 0 { 32 } else { max_restart });
-            let beta = norm(residual);
-            if !beta.is_finite() {
+            if !beta.is_finite() || !target.is_finite() {
                 return Err(error("non-finite GMRES residual"));
             }
             if beta <= target {
@@ -609,7 +702,7 @@ impl GmresWorkspace {
                 h.fill(0.);
                 for _ in 0..2 {
                     for (i, q) in basis.chunks_exact(b.len()).enumerate() {
-                        let a = fixed_dot(product, q, *workers);
+                        let a = fixed_dot(product, q, *workers, dot_parts);
                         h[i] += a;
                         axpy(product, -a, q);
                     }
@@ -641,6 +734,11 @@ impl GmresWorkspace {
             if !tolerance.is_finite() || !defect.is_finite() {
                 return Err(error("non-finite periodic GMRES correction or residual"));
             }
+            // A nearly singular I-Phi can amplify a correction until the
+            // roundoff allowance alone covers the entire right-hand side.
+            if tolerance >= rhs_norm && defect > target {
+                return Err(error("unresolved near-singular periodic GMRES system"));
+            }
             // Cancellation across a stiff link can stall the explicitly
             // recomputed product even when QR predicts convergence. Require
             // a full restart without improvement and a small true residual.
@@ -649,6 +747,7 @@ impl GmresWorkspace {
             {
                 return Ok(x);
             }
+            beta = defect;
         }
         Err(error("periodic GMRES failed to converge"))
     }
@@ -689,15 +788,20 @@ impl ForcedOrbit {
         let end = sim.time + config.period;
         if !end.is_finite()
             || end <= sim.time
+            || !config.period.recip().is_finite()
             || !config.atol.is_finite()
             || config.atol <= 0.
             || !config.rtol.is_finite()
             || config.rtol < 0.
             || sim.x.is_empty()
+            || sim.x.len() != sim.circuit.initial().len()
         {
             return Err(error(
                 "invalid shooting period, dimension or closure tolerance",
             ));
+        }
+        if sim.x.iter().any(|v| !v.is_finite()) {
+            return Err(error("non-finite forced shooting initial state"));
         }
         if !sim.circuit.channels.is_empty() {
             // A strobe state alone cannot carry a channel's delay history.
@@ -841,6 +945,9 @@ impl ShootingMesh {
         // component. Its full excursion sets a scale even at a zero crossing.
         // Freeze these floors across Newton corrections and backtracking.
         let record = |initial: Arc<[f64]>, iterations, floors: &mut Vec<f64>| -> Result<Self> {
+            if initial.iter().any(|x| !x.is_finite()) {
+                return Err(error("non-finite forced shooting trial state"));
+            }
             let mut trial = sim.replay(&mark)?;
             trial.circuit.tighten_shooting_stages();
             trial.prepare_forced_shooting(end);
@@ -856,6 +963,9 @@ impl ShootingMesh {
             let mut bytes = 0u128;
             while trial.time < end {
                 let (s, _) = trial.step(end)?;
+                if s.stage.iter().chain(s.last.iter()).any(|x| !x.is_finite()) {
+                    return Err(error("non-finite forced shooting stage state"));
+                }
                 steps.push(Step::factor(
                     &trial.circuit,
                     s,
@@ -869,11 +979,11 @@ impl ShootingMesh {
                     },
                 )?);
                 let step = steps.last().unwrap();
-                bytes += step.storage();
+                let storage = step.storage();
+                bytes += storage;
                 let remaining = ((end - trial.time) / trial.config.max_step).ceil();
                 if bytes > MESH_BUDGET
-                    || (constant
-                        && bytes as f64 + remaining * step.storage() as f64 > MESH_BUDGET as f64)
+                    || (constant && bytes as f64 + remaining * storage as f64 > MESH_BUDGET as f64)
                 {
                     return Err(error("shooting mesh exceeds memory budget"));
                 }
@@ -934,21 +1044,19 @@ impl ShootingMesh {
         };
         let mut floors = Vec::new();
         let mut orbit = record(seed, 0, &mut floors)?;
-        let mut krylov = GmresWorkspace::default();
+        let mut krylov = GmresWorkspace {
+            workers: orbit.workers,
+            ..Default::default()
+        };
         let mut sweep = StepWorkspace::default();
+        let mut scale = vec![0.; floors.len()];
+        let mut rhs = vec![0.; floors.len()];
         loop {
             let endpoint = &orbit.steps.last().unwrap().state;
-            let scale: Vec<_> = endpoint
-                .iter()
-                .zip(orbit.initial.iter())
-                .zip(&floors)
-                .map(|((&b, &a), &floor)| floor + rtol * a.abs().max(b.abs()))
-                .collect();
-            let mut rhs: Vec<_> = endpoint
-                .iter()
-                .zip(orbit.initial.iter())
-                .map(|(b, a)| b - a)
-                .collect();
+            for (i, (&b, &a)) in endpoint.iter().zip(orbit.initial.iter()).enumerate() {
+                scale[i] = floors[i] + rtol * a.abs().max(b.abs());
+                rhs[i] = b - a;
+            }
             if orbit.closure_error <= 1. {
                 orbit.refine_drift(&sim.circuit, &mut rhs)?;
             }
@@ -977,11 +1085,12 @@ impl ShootingMesh {
                 // inductor current can become the entire voltage swing a
                 // quarter cycle later. Test the propagated correction at
                 // each output sample in that sample's own units.
-                let mut delta: Vec<_> = dx.iter().zip(&scale).map(|(d, s)| d * s).collect();
+                for ((v, d), s) in rhs.iter_mut().zip(dx.iter()).zip(&scale) {
+                    *v = d * s;
+                }
                 if orbit.steps.iter().all(|step| {
-                    step.forward(&mut delta, &mut sweep, |_, _| {});
-                    delta
-                        .iter()
+                    step.forward(&mut rhs, &mut sweep, |_, _| {});
+                    rhs.iter()
                         .zip(step.state.iter())
                         .zip(&floors)
                         .all(|((d, x), floor)| d.abs() <= floor + rtol * x.abs())
@@ -1064,19 +1173,22 @@ impl ShootingMesh {
             return Ok(());
         }
         let mut dq = vec![0.; drift.len()];
-        let mut left = c.flow(self.start, &self.initial)?;
+        let mut left = FlowScratch::default();
+        let mut right = FlowScratch::default();
+        c.flow_into(self.start, &self.initial, &mut left)?;
         for s in &self.steps {
             let h = s.end - s.start;
-            let right = c.flow(s.end, &s.state)?;
+            c.flow_into(s.end, &s.state, &mut right)?;
             if let Some(m) = &s.middle {
                 let w = 0.5 / (2. - GAMMA);
-                axpy(&mut dq, -h * w, &left);
-                axpy(&mut dq, -h * w, &c.flow(m.time, &s.bias)?);
-                axpy(&mut dq, -h * (1. - 2. * w), &right);
+                axpy(&mut dq, -h * w, &left.r);
+                c.flow_into(m.time, &s.bias, &mut left)?;
+                axpy(&mut dq, -h * w, &left.r);
+                axpy(&mut dq, -h * (1. - 2. * w), &right.r);
             } else {
-                axpy(&mut dq, -h, &right);
+                axpy(&mut dq, -h, &right.r);
             }
-            left = right;
+            std::mem::swap(&mut left, &mut right);
         }
         let last = self.steps.last().unwrap();
         let alpha = if last.middle.is_some() {
@@ -1095,26 +1207,9 @@ impl ShootingMesh {
         }
         // The last stage maps the charge defect to a consistent state update,
         // including the algebraic voltages and currents dependent on that charge.
-        last.last.lu.solve(&mut dq, &mut vec![0.; drift.len()]);
+        last.last.lu.solve(&mut dq, &mut left.r);
         axpy(drift, 1., &dq);
         Ok(())
-    }
-
-    // Use each stage's factors for both quadratures while hot. They
-    // retain independent states and the real stage arithmetic throughout.
-    fn complex_product(&self, x: &mut [f64], transpose: bool, scratch: &mut StepWorkspace) {
-        let (real, imag) = x.split_at_mut(self.initial.len());
-        if transpose {
-            for step in self.steps.iter().rev() {
-                step.reverse(real, scratch);
-                step.reverse(imag, scratch);
-            }
-        } else {
-            for step in &self.steps {
-                step.forward(real, scratch, |_, _| {});
-                step.forward(imag, scratch, |_, _| {});
-            }
-        }
     }
 
     fn product_into(&self, x: &mut [f64], transpose: bool, scratch: &mut StepWorkspace) {
@@ -1136,14 +1231,33 @@ impl ShootingMesh {
 }
 
 fn apply_steps(steps: &[Step], x: &mut [f64], transpose: bool, scratch: &mut StepWorkspace) {
+    let Some(first) = steps.first() else {
+        return;
+    };
+    // Alternate the caller's slice and scratch. A complex product carries
+    // both quadratures through each hot factor before moving to the next.
+    let n = first.state.len();
+    let StepWorkspace { work, next, tr } = scratch;
+    work.resize(n, 0.);
+    next.resize(x.len(), 0.);
+    let (mut src, mut dst) = (&mut *x, next.as_mut_slice());
     if transpose {
         for step in steps.iter().rev() {
-            step.reverse(x, scratch);
+            for (bar, left) in src.chunks_mut(n).zip(dst.chunks_mut(n)) {
+                step.reverse_into(bar, work, None, left, tr);
+            }
+            std::mem::swap(&mut src, &mut dst);
         }
     } else {
         for step in steps {
-            step.forward(x, scratch, |_, _| {});
+            for (v, out) in src.chunks(n).zip(dst.chunks_mut(n)) {
+                step.forward_into(v, out, work, tr, |_, _| {});
+            }
+            std::mem::swap(&mut src, &mut dst);
         }
+    }
+    if steps.len() % 2 == 1 {
+        dst.copy_from_slice(src);
     }
 }
 
@@ -1152,6 +1266,9 @@ impl ShootingMesh {
     // The transposed variant uses a bilinear complex output functional.
     fn boundary(&self, hz: f64, rhs: &[f64], transpose: bool) -> Result<Vec<f64>> {
         let z = phase(hz, self.period);
+        if !z.is_finite() || rhs.len() != 2 * self.initial.len() {
+            return Err(error("invalid forced shooting boundary phase or dimension"));
+        }
         // A slow mode loses digits in z*x - Phi*x, as in shooting Newton.
         let roundoff = if transpose {
             0.
@@ -1183,7 +1300,7 @@ impl ShootingMesh {
             for ((x, &v), d) in out.iter_mut().zip(v).zip(diagonal()) {
                 *x = v * d;
             }
-            self.complex_product(out, transpose, &mut sweep);
+            self.product_into(out, transpose, &mut sweep);
             let (real, imag) = out.split_at_mut(r.len());
             for k in 0..r.len() {
                 real[k] = z.re * r[k] - z.im * i[k] - real[k] / scales[k];
@@ -1192,6 +1309,9 @@ impl ShootingMesh {
         })?;
         for (x, d) in krylov.x.iter_mut().zip(diagonal()) {
             *x *= d;
+            if !x.is_finite() {
+                return Err(error("non-finite forced shooting boundary correction"));
+            }
         }
         Ok(krylov.x)
     }
@@ -1357,7 +1477,8 @@ impl Shot {
         let n = initial.len();
         let mut work = StepWorkspace::default();
         let mut column = vec![0.; n];
-        let mut steps = Vec::new();
+        let mut steps = Vec::with_capacity(cfg.intervals.min(4096));
+        let mut bytes = 0;
         let mut q0 = sim.circuit.charges_at(sim.time, &initial)?;
         let mut recorder = StepRecorder::new();
         march(sim, initial.clone(), period, cfg.intervals, |sim, dense| {
@@ -1365,6 +1486,10 @@ impl Shot {
             let qm = sim.circuit.charges_at(tm, &dense.stage)?;
             let qe = sim.circuit.charges_at(dense.end, &dense.last)?;
             let step = Step::factor(&sim.circuit, dense, &mut recorder, &[], |_, _| {})?;
+            bytes += step.storage();
+            if bytes > MESH_BUDGET {
+                return Err(error("autonomous shooting mesh exceeds memory budget"));
+            }
             // k = 2/(gamma*h), so T*dk/dT = -k. Differentiating the
             // two implicit residuals adds k*(qm-q0) and k*(qe-qhist)
             // to the respective tangent RHS, including nonlinear storage.
@@ -1509,9 +1634,7 @@ impl Shot {
                 for ((t, s), x) in tangent.iter_mut().zip(&self.scale).zip(v) {
                     *t = s * x;
                 }
-                for step in &self.steps {
-                    step.forward(tangent, sweep, |_, _| {});
-                }
+                apply_steps(&self.steps, tangent, false, sweep);
                 for i in 0..n {
                     tangent[i] = v[i]
                         - (tangent[i] + self.period_column[i] * (v[n] / sensitivity))
@@ -1555,9 +1678,7 @@ impl Shot {
             column[..p].copy_from_slice(&v[..p]);
             column[p] = 0.;
             column[p + 1..].copy_from_slice(&v[p..]);
-            for step in &self.steps {
-                step.forward(&mut column, &mut work, |_, _| {});
-            }
+            apply_steps(&self.steps, &mut column, false, &mut work);
             let dt = column[p] / speed;
             Ok((0..n)
                 .filter(|&i| i != p)
@@ -1600,9 +1721,7 @@ impl Shot {
                     .zip(bar.iter())
                     .map(|(col, x)| (col / a) * x)
                     .sum::<f64>();
-                for step in self.steps.iter().rev() {
-                    step.reverse(bar, &mut sweep);
-                }
+                apply_steps(&self.steps, bar, true, &mut sweep);
                 for i in 0..n {
                     bar[i] = v[i] - self.scale[i] * bar[i];
                 }
@@ -1719,6 +1838,9 @@ impl AutonomousOrbit {
             ..cfg
         };
         refined.check_period(sim.time, tol.period)?;
+        if refined.intervals as u128 * (2048 + 120 * sim.x.len() as u128) > MESH_BUDGET {
+            return Err(error("autonomous shooting mesh exceeds memory budget"));
+        }
         check_finite(&sim.x, "initial state", tol.period)?;
         if sim.config.method != Method::TrBdf2
             || !sim.circuit.periodic_memoryless()
@@ -2061,7 +2183,7 @@ impl ForcedOrbit {
         let mesh = self.mesh()?;
         let n = mesh.initial.len();
         let probe = probe.into();
-        if !valid_probe(probe, n) || !hz.is_finite() {
+        if !valid_probe(probe, n) || !(hz * mesh.period).is_finite() {
             return Err(error("invalid PXF readout"));
         }
         let (sources, drives) = mesh.circuit.xf_drives();
@@ -2258,7 +2380,7 @@ impl ShootingMesh {
             (*r, *i) = (direct.re, direct.im);
         }
         let mut carried = forcing.clone();
-        self.complex_product(&mut carried, false, &mut StepWorkspace::default());
+        self.product_into(&mut carried, false, &mut StepWorkspace::default());
         let mut x0 = self.boundary(hz, &carried, false)?;
         axpy(&mut x0, 1., &forcing);
         let mut points: Vec<_> = probes
@@ -2617,6 +2739,7 @@ impl ShootingMesh {
                 let component = |z: Complex64| [z.re, z.im][k];
                 seed_readout(b, probe, component(right));
                 std::mem::swap(b, &mut w.end);
+                b.resize(n, 0.);
                 s.reverse_into(
                     &mut w.end,
                     &mut work,
@@ -3182,6 +3305,35 @@ mod tests {
         assert!(gmres(&[1.], 1e-14, 1e-10, |x, out| out[0] = 1e-310 * x[0]).is_err());
     }
 
+    #[test]
+    fn near_neutral_mode_requires_a_resolved_boundary_residual() {
+        let solve = |b| {
+            gmres(&[b], 8. * f64::EPSILON, 1e-10, |x, out| {
+                out[0] = x[0] - (1. - f64::EPSILON) * x[0];
+            })
+        };
+        // At x = 3/eps the fresh subtraction rounds to 4, although
+        // Arnoldi predicts zero residual. The even RHS remains resolvable.
+        assert!(solve(3.).unwrap_err().to_string().contains("near-singular"));
+        assert_eq!(solve(2.).unwrap(), vec![2. / f64::EPSILON]);
+    }
+
+    #[test]
+    fn krylov_dot_reuses_partial_sums_in_fixed_order() {
+        let x: Vec<_> = (0..65539).map(|i| (i as f64 - 30000.) / 17.).collect();
+        let mut parts = Vec::new();
+        for n in [x.len(), 8193, 8192, x.len()] {
+            let expected: f64 = x[..n]
+                .chunks(8192)
+                .map(|row| row.iter().map(|v| v * v).sum::<f64>())
+                .sum();
+            for workers in [1, 4, 8] {
+                let dot = fixed_dot(&x[..n], &x[..n], workers, &mut parts);
+                assert_eq!(dot.to_bits(), expected.to_bits());
+            }
+        }
+    }
+
     // Unit-radius attracting cycle with angular frequency 1 rad/s. Capacitors
     // supply storage; this device stamps the two autonomous current equations.
     struct Hopf([Node; 2], f64, fn(&[f64]) -> crate::PowerLaw);
@@ -3557,7 +3709,7 @@ mod tests {
             .map(|(p, c)| p * c / shot.period)
             .sum();
         assert!((normalization - 1.).abs() < 1e-9);
-        // Test against forward products independently of Step::reverse.
+        // Test against forward products independently of Step::reverse_into.
         let mut tangent = vec![1., 0.];
         let mut work = StepWorkspace::default();
         for step in &shot.steps {
