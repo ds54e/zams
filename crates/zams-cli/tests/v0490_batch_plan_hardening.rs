@@ -673,11 +673,22 @@ fn altered_only_analyses_survive_lowering_and_keep_the_original_ordinal() {
     }
     c.deck(".alter rf\n.pss fund=1e6 harms=2");
     c.reject(&["test.sp"], 3, "nonzero forcing");
+
+    // A leading .alter shares index zero with the implicit OP. It must
+    // reach empty-deck validation instead of filtering out the base case.
     c.write("test.sp", "* implicit op\n.alter empty\n.end\n");
-    assert_eq!(
-        json::parse(&c.run(&["test.sp"], 0))["runs"].array().len(),
-        2
-    );
+    c.reject(&["test.sp"], 3, "no circuit elements");
+
+    c.deck(".alter empty");
+    let text = c.run(&["test.sp"], 0);
+    let doc = json::parse(&text);
+    let runs = doc["runs"].array();
+    assert_eq!(runs.len(), 2);
+    for (i, run) in runs.iter().enumerate() {
+        assert_eq!(run["analysis"].string(), "op");
+        assert_eq!(run["coordinates"]["alter"].number(), i as f64);
+        assert_eq!(run["table"]["rows"].array()[0].at(0), 0.5);
+    }
 }
 
 #[test]
