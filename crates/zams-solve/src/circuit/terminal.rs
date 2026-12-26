@@ -37,6 +37,9 @@ impl TerminalCaps {
     /// Largest absolute row/column sum and its relative error budget in F.
     pub fn conservation(&self) -> (f64, f64) {
         let n = self.pins.len();
+        if n.checked_mul(n) != Some(self.c.len()) || self.c.iter().any(|v| !v.is_finite()) {
+            return (f64::INFINITY, 0.);
+        }
         let mut worst = 0_f64;
         for i in 0..n {
             for sum in [
@@ -82,17 +85,34 @@ impl TerminalCaps {
     }
 }
 
+// Built-in devices need at most five private rows and four external pins.
+// Larger behavioral or native stamps can spill to a contiguous heap buffer.
+fn workspace<'a, T: Default + Copy>(
+    len: usize,
+    stack: &'a mut [T],
+    heap: &'a mut Vec<T>,
+) -> &'a mut [T] {
+    stack.get_mut(..len).unwrap_or_else(|| {
+        heap.resize(len, T::default());
+        heap
+    })
+}
+
 // Factor Gii once. Apply the same pivots in reverse for the left response,
 // so both solves use the original infinity norm and the same rank decision.
-fn responses(mut a: Vec<f64>, r: &mut [f64], lt: &mut [f64], p: usize) -> Result<()> {
+fn responses(a: &mut [f64], r: &mut [f64], lt: &mut [f64], p: usize) -> Result<()> {
     let n = a.len().isqrt();
+    if n == 0 {
+        return Ok(());
+    }
     let norm = a
         .chunks_exact(n)
         .map(|row| row.iter().map(|x| x.abs()).sum::<f64>())
         .fold(0., f64::max);
     let tol = n as f64 * f64::EPSILON * norm;
-    let mut pivots = Vec::with_capacity(n);
-    for k in 0..n {
+    let (mut stack, mut heap) = ([0; 8], Vec::new());
+    let pivots = workspace(n, &mut stack, &mut heap);
+    for (k, slot) in pivots.iter_mut().enumerate() {
         let pivot = (k..n)
             .max_by(|&i, &j| a[i * n + k].abs().total_cmp(&a[j * n + k].abs()))
             .unwrap();
@@ -100,12 +120,14 @@ fn responses(mut a: Vec<f64>, r: &mut [f64], lt: &mut [f64], p: usize) -> Result
         if !d.is_finite() || d.abs() <= tol {
             return Err(error("singular internal conductance in Schur1 reduction"));
         }
-        pivots.push(pivot);
-        for j in 0..n {
-            a.swap(k * n + j, pivot * n + j);
-        }
-        for j in 0..p {
-            r.swap(k * p + j, pivot * p + j);
+        *slot = pivot;
+        if pivot != k {
+            for j in 0..n {
+                a.swap(k * n + j, pivot * n + j);
+            }
+            for j in 0..p {
+                r.swap(k * p + j, pivot * p + j);
+            }
         }
         for i in k + 1..n {
             a[i * n + k] /= d;
@@ -114,49 +136,82 @@ fn responses(mut a: Vec<f64>, r: &mut [f64], lt: &mut [f64], p: usize) -> Result
             }
         }
     }
+    // Work across RHS columns, retaining the k order of each dot product.
     for i in 0..n {
-        for j in 0..p {
-            for k in 0..i {
+        for k in 0..i {
+            for j in 0..p {
                 r[i * p + j] -= a[i * n + k] * r[k * p + j];
                 lt[i * p + j] -= a[k * n + i] * lt[k * p + j];
             }
+        }
+        for j in 0..p {
             lt[i * p + j] /= a[i * n + i];
         }
     }
     for i in (0..n).rev() {
-        for j in 0..p {
-            for k in i + 1..n {
+        for k in i + 1..n {
+            for j in 0..p {
                 r[i * p + j] -= a[i * n + k] * r[k * p + j];
                 lt[i * p + j] -= a[k * n + i] * lt[k * p + j];
             }
+        }
+        for j in 0..p {
             r[i * p + j] /= a[i * n + i];
         }
     }
-    for (i, pivot) in pivots.into_iter().enumerate().rev() {
-        for j in 0..p {
-            lt.swap(i * p + j, pivot * p + j);
+    for (i, &pivot) in pivots.iter().enumerate().rev() {
+        if i != pivot {
+            for j in 0..p {
+                lt.swap(i * p + j, pivot * p + j);
+            }
         }
     }
     Ok(())
 }
 
-fn reduce(g: &[f64], c: Vec<f64>, ext: &[usize]) -> Result<Vec<f64>> {
+fn reduce(g: &[f64], mut c: Vec<f64>, ext: &[usize]) -> Result<Vec<f64>> {
     let n = g.len().isqrt();
     let p = ext.len();
-    if n == p {
+    if n * n != g.len() || g.len() != c.len() || p > n {
+        return Err(error("invalid terminal stamp dimensions"));
+    }
+    if g.iter().any(|v| !v.is_finite()) {
+        return Err(error("non-finite terminal conductance"));
+    }
+    if n == p && ext.iter().copied().eq(0..n) {
         return Ok(c);
     }
-    let internal: Vec<_> = (0..n).filter(|i| !ext.contains(i)).collect();
-    // R = -Gii^-1 Gie, L^T = -Gii^-T Gei^T. G need not be symmetric.
-    let (mut a, mut r, mut lt) = (vec![], vec![], vec![]);
-    for &i in &internal {
-        a.extend(internal.iter().map(|&j| g[i * n + j]));
-        r.extend(ext.iter().map(|&j| -g[i * n + j]));
-        lt.extend(ext.iter().map(|&j| -g[j * n + i]));
+    // Distinct local positions can still refer to the same circuit node.
+    if ext
+        .iter()
+        .enumerate()
+        .any(|(i, &v)| v >= n || ext[..i].contains(&v))
+    {
+        return Err(error("invalid terminal indices"));
     }
-    responses(a, &mut r, &mut lt, p)?;
+    let m = n - p;
+    let (mut indices, mut extra) = ([0; 8], Vec::new());
+    let internal = workspace(m, &mut indices, &mut extra);
+    for (dst, i) in internal.iter_mut().zip((0..n).filter(|i| !ext.contains(i))) {
+        *dst = i;
+    }
+    // R = -Gii^-1 Gie, L^T = -Gii^-T Gei^T. G need not be symmetric.
+    let (mut stack, mut heap) = ([0.; 128], Vec::new());
+    let work = workspace(m * m + 2 * m * p + n * p, &mut stack, &mut heap);
+    let (a, work) = work.split_at_mut(m * m);
+    let (r, work) = work.split_at_mut(m * p);
+    let (lt, cr) = work.split_at_mut(m * p);
+    for (row, &i) in internal.iter().enumerate() {
+        for (col, &j) in internal.iter().enumerate() {
+            a[row * m + col] = g[i * n + j];
+        }
+        for (col, &j) in ext.iter().enumerate() {
+            r[row * p + col] = -g[i * n + j];
+            lt[row * p + col] = -g[j * n + i];
+        }
+    }
+    responses(a, r, lt, p)?;
     // Contract [I L] C [I; R], including the private/private storage.
-    let mut cr = vec![0.; n * p];
     for i in 0..n {
         for (j, &col) in ext.iter().enumerate() {
             cr[i * p + j] = c[i * n + col];
@@ -165,16 +220,19 @@ fn reduce(g: &[f64], c: Vec<f64>, ext: &[usize]) -> Result<Vec<f64>> {
             }
         }
     }
-    let mut out = vec![0.; p * p];
+    c.truncate(p * p);
+    if g.len() > 128 && c.capacity() / 4 > c.len() {
+        c.shrink_to_fit();
+    }
     for (i, &row) in ext.iter().enumerate() {
         for j in 0..p {
-            out[i * p + j] = cr[row * p + j];
+            c[i * p + j] = cr[row * p + j];
             for (k, &v) in internal.iter().enumerate() {
-                out[i * p + j] += lt[k * p + i] * cr[v * p + j];
+                c[i * p + j] += lt[k * p + i] * cr[v * p + j];
             }
         }
     }
-    Ok(out)
+    Ok(c)
 }
 
 #[derive(Debug)]
@@ -189,23 +247,39 @@ pub struct DevicePoint {
 }
 
 pub(super) fn stamp(dev: &dyn DeviceEval, x: &[f64]) -> LocalStamp {
-    stamp_at(dev, x, 0.)
+    let mut scratch = AcScratch::default();
+    scratch.sample(dev, x, 0.);
+    scratch.out
 }
 
-fn stamp_at(dev: &dyn DeviceEval, x: &[f64], time: f64) -> LocalStamp {
-    let mut out = LocalStamp::default();
-    evaluate(
-        dev,
-        time,
-        x,
-        EvalMode {
-            analysis: Analysis::Ac,
-            ..EvalMode::SAMPLE
-        },
-        &mut vec![],
-        &mut out,
-    );
-    out
+// Iterator-local storage. Only the returned capacitance matrix escapes.
+#[derive(Default)]
+struct AcScratch {
+    local: Vec<f64>,
+    out: LocalStamp,
+}
+
+impl AcScratch {
+    fn sample(&mut self, dev: &dyn DeviceEval, x: &[f64], time: f64) {
+        evaluate(
+            dev,
+            time,
+            x,
+            EvalMode {
+                analysis: Analysis::Ac,
+                ..EvalMode::SAMPLE
+            },
+            &mut self.local,
+            &mut self.out,
+        );
+    }
+}
+
+fn check_bias(x: &[f64], nodes: &[Node]) -> Result<()> {
+    if nodes.iter().any(|&node| !voltage(x, node).is_finite()) {
+        return Err(error("non-finite terminal bias"));
+    }
+    Ok(())
 }
 
 impl CircuitBuilder {
@@ -230,7 +304,9 @@ impl Circuit {
         x: &'a [f64],
         time: f64,
     ) -> impl Iterator<Item = (&'a str, Result<TerminalCaps>)> + 'a {
-        let caps = move |index: usize, ports: usize| {
+        let mut scratch = AcScratch::default();
+        let mut ext = Vec::new();
+        let mut caps = move |index: usize, ports: usize| {
             let dev = self
                 .core
                 .devices
@@ -243,14 +319,22 @@ impl Circuit {
             if !dev.has_nonlinear_charge() {
                 return Err(error("prescribed derivative has no charge stamp"));
             }
-            let s = stamp_at(dev, x, time);
-            let ext: Vec<_> = (0..ports).collect();
+            if !time.is_finite() {
+                return Err(error("non-finite charge sample time"));
+            }
+            check_bias(x, dev.nodes())?;
+            scratch.sample(dev, x, time);
+            let s = &mut scratch.out;
+            if ext.len() != ports {
+                ext.clear();
+                ext.extend(0..ports);
+            }
             TerminalCaps::new(
                 ext.iter().map(|i| i.to_string()).collect(),
                 dev.nodes()[..ports].to_vec(),
                 CapLaw::Charge,
                 &s.jf,
-                s.jq,
+                std::mem::take(&mut s.jq),
                 &ext,
             )
         };
@@ -282,6 +366,7 @@ impl Circuit {
         let (nodes, cap) = match diode {
             DiodeInstance::Standard(i) => {
                 let d = &self.core.diodes[*i];
+                check_bias(x, &[d.p, d.n])?;
                 let c = d
                     .charge_device
                     .map_or(0., |j| stamp(self.core.devices[j].0.as_ref(), x).jq[0]);
@@ -296,9 +381,12 @@ impl Circuit {
             } => {
                 // Sum intrinsic stamps before eliminating a shared junction.
                 let mut paths = BTreeMap::new();
+                let mut scratch = AcScratch::default();
                 for (j, &gmin_cap) in junctions.clone().zip(gmin_caps) {
                     let dev = self.core.devices[j].0.as_ref();
-                    let s = stamp(dev, x);
+                    check_bias(x, dev.nodes())?;
+                    scratch.sample(dev, x, 0.);
+                    let s = &scratch.out;
                     let key = (dev.nodes()[0], dev.nodes()[1]);
                     let (g, c) = paths.entry(key).or_insert((0., 0.));
                     *g += s.jf[0];
@@ -315,6 +403,7 @@ impl Circuit {
                 (nodes, total)
             }
         };
+        check_bias(x, &nodes)?;
         TerminalCaps::pair(nodes, cap)
     }
 
@@ -329,6 +418,7 @@ impl Circuit {
             .get(index)
             .ok_or_else(|| error("missing JFET"))?;
         let ext = jf.external_pins();
+        check_bias(x, jf.nodes())?;
         let s = stamp(jf.as_ref(), x);
         TerminalCaps::new(
             ["d", "g", "s"].map(String::from).into(),
@@ -346,6 +436,7 @@ impl Circuit {
         &'a self,
         x: &'a [f64],
     ) -> impl Iterator<Item = Result<DevicePoint>> + 'a {
+        let mut scratch = AcScratch::default();
         self.core
             .sens_devices
             .ordinary()
@@ -354,7 +445,7 @@ impl Circuit {
                 let sens::Device::Mos1(m, gate, parts) = device else {
                     return None;
                 };
-                Some(self.mos1_point(m, gate.as_deref(), parts, x))
+                Some(self.mos1_point(m, gate.as_deref(), parts, x, &mut scratch))
             })
     }
 
@@ -364,22 +455,27 @@ impl Circuit {
         gate: Option<&MeyerGate>,
         parts: &sens::Mos1Stamps,
         x: &[f64],
+        scratch: &mut AcScratch,
     ) -> Result<DevicePoint> {
         if x.len() != self.core.init.len() {
             return Err(error("MOS1 bias dimension"));
         }
-        let bias = m.terminals.map(|node| voltage(x, node));
-        let (d, drive, u, vds) = m.op_bias(&bias);
-        let channel = stamp(m, x);
+        check_bias(x, &m.terminals)?;
+        scratch.sample(m, x, 0.);
+        let (d, drive, u, vds) = m.op_bias(&scratch.local);
+        let channel = &mut scratch.out;
         let gm = channel.jf[4 * d + 1];
         let gds = channel.jf[4 * d + d];
         let n = 4 + parts.series.len() + if gate.is_some() { 3 } else { 0 };
-        let mut g = vec![0.; n * n];
-        let mut c = vec![0.; n * n];
+        let mut g = Vec::new();
+        if n != 4 {
+            g.resize(n * n, 0.);
+        }
         let mut ext = [0, 1, 2, 3];
         let mut nodes = m.terminals;
         for (offset, index) in parts.series.clone().enumerate() {
             let (outer, inner, res) = self.core.resistors[index];
+            check_bias(x, &[outer])?;
             let i = if inner == nodes[0] { 0 } else { 2 };
             let j = n - 1 - offset;
             ext[i] = j;
@@ -388,13 +484,20 @@ impl Circuit {
                 g[r * n + k] += s / res;
             }
         }
-        // Copy the raw stamp, preserving even signed zero in the no-reduction path.
-        for i in 0..4 {
-            c[i * n..i * n + 4].copy_from_slice(&channel.jq[i * 4..i * 4 + 4]);
-            for j in 0..4 {
-                g[i * n + j] += channel.jf[i * 4 + j];
+        // Without private nodes the raw Jq is already in physical pin order.
+        // Preserve signed zeros, and keep Jf for the next channel.
+        let (g, mut c) = if n == 4 {
+            (&mut channel.jf, std::mem::take(&mut channel.jq))
+        } else {
+            let mut c = vec![0.; n * n];
+            for i in 0..4 {
+                c[i * n..i * n + 4].copy_from_slice(&channel.jq[i * 4..i * 4 + 4]);
+                for j in 0..4 {
+                    g[i * n + j] += channel.jf[i * 4 + j];
+                }
             }
-        }
+            (&mut g, c)
+        };
         let mut add = |stamp: LocalStamp, indices: &[usize]| {
             for (i, &row) in indices.iter().enumerate() {
                 for (j, &col) in indices.iter().enumerate() {
@@ -406,6 +509,7 @@ impl Circuit {
 
         if let Some(gate) = gate {
             // The three unit-G rate rows carry the gate fractions in Gei.
+            check_bias(x, gate.nodes())?;
             add(stamp(gate, x), &[0, 1, 2, 3, 4, 5, 6]);
         }
         for i in 0..parts.junctions {
@@ -427,7 +531,7 @@ impl Circuit {
             ["d", "g", "s", "b"].map(String::from).into(),
             nodes.into(),
             law,
-            &g,
+            g,
             c,
             &ext,
         )?;
@@ -451,8 +555,10 @@ impl Circuit {
             .bjts
             .get(index)
             .ok_or_else(|| error("missing BJT"))?;
-        let local = terminal_bias(b.as_ref(), x);
-        let mut s = stamp(b.as_ref(), x);
+        check_bias(x, b.nodes())?;
+        let mut scratch = AcScratch::default();
+        scratch.sample(b.as_ref(), x, 0.);
+        let AcScratch { local, out: mut s } = scratch;
         let gm = s.jf[1];
         let ext = b.external_pins();
         // An external collector resistor contributes to the diagonal.
@@ -506,6 +612,9 @@ impl Circuit {
             .iter()
             .map(|&i| x[i as usize])
             .collect();
+        if local.iter().any(|v| !v.is_finite()) {
+            return Err(error("non-finite OSDI bias"));
+        }
         let s = a.pin_stamp(&local).map_err(native_error)?;
         let nodes = s
             .nodes
@@ -527,6 +636,25 @@ impl Circuit {
 mod tests {
     use super::*;
     #[test]
+    fn terminal_indices_and_large_private_block() -> Result<()> {
+        assert!(reduce(&[], vec![], &[])?.is_empty());
+        assert!(reduce(&[0.; 4], vec![0.; 4], &[0]).is_err());
+        assert!(reduce(&[0.; 4], vec![0.; 4], &[0, 0]).is_err());
+        assert!(reduce(&[0.; 4], vec![0.; 4], &[2]).is_err());
+        assert!(reduce(&[f64::NAN], vec![0.], &[0]).is_err());
+        let mut g = [0.; 144];
+        for i in 2..12 {
+            g[i * 12 + i] = 1.;
+        }
+        g[2] = -1.;
+        g[25] = -2.;
+        let mut c = vec![0.; 144];
+        c[26] = 3.;
+        assert_eq!(reduce(&g, c, &[0, 1])?, [0., 6., 0., 0.]);
+        Ok(())
+    }
+
+    #[test]
     fn pivot_and_first_order_cross_terms() -> Result<()> {
         // Gii=[[0,1],[2,3]], R=[1,2], L=[4,5].
         let g = [0., -10., -19., -2., 0., 1., -8., 2., 3.];
@@ -536,7 +664,7 @@ mod tests {
             [1. + 2. + 6. + 4. * (4. + 5. + 12.) + 5. * (7. + 8. + 18.)]
         );
         assert!(responses(
-            vec![1., 0., 0., 2. * f64::EPSILON],
+            &mut [1., 0., 0., 2. * f64::EPSILON],
             &mut [0.; 2],
             &mut [0.; 2],
             1

@@ -8,6 +8,7 @@ use super::{
     Workspace, DENSE_MAX,
 };
 use crate::sparse_lu::ldl;
+use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
 
 #[derive(Debug, Default)]
@@ -46,7 +47,6 @@ impl FactorCaches {
         }
     }
 
-
     // The caller resets device and condensation state between these steps.
     pub(super) fn invalidate_direct_solve(&mut self) {
         self.full_direct_solved = false;
@@ -76,10 +76,10 @@ impl FactorCaches {
     }
 
     pub(super) fn reset_failed_linear_trial(&mut self) {
-        self.flush_lu_updates();
         if self.linear.current().touched {
             self.reset_replay_caches();
         } else {
+            self.flush_lu_updates();
             self.sparse[1] = None;
         }
         self.reject_linear_stage();
@@ -89,10 +89,8 @@ impl FactorCaches {
         for slot in self.linear.slots_mut() {
             if std::mem::take(&mut slot.touched) {
                 // Keep the symbolic schedule, but never certify a rejected RHS.
-                slot.stamp = None;
-                slot.spd = None;
+                slot.invalidate();
                 slot.linear = None;
-                slot.refresh = true;
             }
         }
         self.clear_shared_factors();
@@ -239,7 +237,6 @@ impl CachedNewtonLu {
     pub(super) fn flush_updates(&mut self, total: &mut LuUpdates) {
         total.add(std::mem::take(&mut self.updates));
     }
-
 
     // Stage entry certifies the fresh pivot choices, including
     // after a cutback. DC keeps the locked order thereafter
@@ -428,13 +425,25 @@ struct LinearSlot {
 
 #[derive(Debug, Default)]
 struct LinearSlots {
-    // LRU first. Scratch also serves the non-sparse paths.
-    protected: Vec<LinearSlot>,
+    // LRU first. A full deque rotates the full/half pair without moving LUs.
+    protected: VecDeque<LinearSlot>,
     scratch: LinearSlot,
     in_scratch: bool,
 }
 
 impl LinearSlot {
+    fn invalidate(&mut self) {
+        if let Some(stamp) = self.stamp.take() {
+            self.spare = Some(stamp);
+        }
+        if let Some(old) = self.spd.take() {
+            self.spd_storage = old.into_data();
+        }
+        // A different k can round to the same G + kC. Still require
+        // a numeric update before it can become a certified slot.
+        self.refresh = true;
+    }
+
     fn matches(&self, key: &LinearKey) -> bool {
         self.stamp.as_ref().is_some_and(|s| s.key.matches(key))
     }
@@ -459,7 +468,7 @@ impl LinearSlots {
         if self.in_scratch {
             &self.scratch
         } else {
-            self.protected.last().unwrap_or(&self.scratch)
+            self.protected.back().unwrap_or(&self.scratch)
         }
     }
 
@@ -467,7 +476,7 @@ impl LinearSlots {
         if self.in_scratch {
             &mut self.scratch
         } else {
-            self.protected.last_mut().unwrap_or(&mut self.scratch)
+            self.protected.back_mut().unwrap_or(&mut self.scratch)
         }
     }
 
@@ -503,19 +512,28 @@ impl LinearSlots {
     ) {
         if !landing && !self.in_scratch && self.protected.is_empty() {
             // The first stage can inherit a compact symbolic plan on replay.
-            self.protected.push(LinearSlot::default());
+            self.protected.reserve_exact(capacity);
+            self.protected.push_back(LinearSlot::default());
+            return;
         }
-        if landing == self.in_scratch && self.current().matches(key) {
+        if landing == self.in_scratch && (landing || capacity == 1 || self.current().matches(key)) {
             return;
         }
         *factor(self.current_mut()) = active.take();
         self.in_scratch = landing;
         if !landing {
             let count = self.protected.len();
-            if let Some(i) = self.protected.iter().position(|slot| slot.matches(key)) {
-                self.protected[i..].rotate_left(1);
-            } else if let Some(i) = self.protected.iter().position(|s| s.stamp.is_none()) {
-                self.protected[i..].rotate_left(1);
+            let slot = self
+                .protected
+                .iter()
+                .position(|slot| slot.matches(key))
+                .or_else(|| self.protected.iter().position(|s| s.stamp.is_none()));
+            if let Some(i) = slot {
+                if i == 0 {
+                    self.protected.rotate_left(1);
+                } else {
+                    self.protected.make_contiguous()[i..].rotate_left(1);
+                }
             } else {
                 // Reserve one slot for landings. Never evict a protected
                 // entry to make room for a one-off breakpoint coefficient.
@@ -528,7 +546,7 @@ impl LinearSlots {
                 if count < capacity
                     && (capacity <= 2 || bytes.saturating_mul(count + 2) <= Self::BUDGET)
                 {
-                    self.protected.push(LinearSlot::default());
+                    self.protected.push_back(LinearSlot::default());
                 } else {
                     self.protected.rotate_left(1);
                 }
@@ -646,12 +664,20 @@ impl Workspace {
         {
             cache.drop_linear_factors();
         }
-        if partition {
-            cache
-                .linear
-                .select(&key, capacity, false, &mut cache.linear_lu, |s| {
-                    &mut s.linear
-                });
+        // Dense Auto uses the same checked factor cache as partitioned Auto.
+        // Keep both trapezoidal coefficients, with one-off landings separate.
+        let dense = matches!(plan, Backend::Auto)
+            && self.matrix.dim() <= DENSE_MAX
+            && self.floating.is_none()
+            && !circuit.traits().nonlinear();
+        if partition || dense {
+            cache.linear.select(
+                &key,
+                capacity,
+                dense && circuit.linear_landing,
+                &mut cache.linear_lu,
+                |s| &mut s.linear,
+            );
         } else if sparse_plan(plan, &self.matrix) && !circuit.traits().nonlinear() {
             cache.linear.select(
                 &key,
@@ -664,13 +690,7 @@ impl Workspace {
         let slot = cache.linear.current_mut();
         slot.touched = true;
         if !slot.matches(&key) {
-            slot.spare = slot.stamp.take();
-            if let Some(old) = slot.spd.take() {
-                slot.spd_storage = old.into_data();
-            }
-            // A different k can round to the same G + kC. Still require
-            // a numeric update before it can become a certified slot.
-            slot.refresh = true;
+            slot.invalidate();
         }
         Some(key)
     }
@@ -740,11 +760,12 @@ impl Workspace {
         }
         let assembly = start.elapsed();
         let cache = &mut self.sparse;
-        let stamp = cache.linear.current().stamp.as_ref()?;
+        let slot = cache.linear.current();
+        let stamp = slot.stamp.as_ref()?;
         let a = &stamp.matrix;
         let start = Instant::now();
         let _stage = crate::profiling::Stage::Solve.enter();
-        if let Some(f) = &cache.linear.current().spd {
+        if let Some(f) = &slot.spd {
             let result = f.solve(
                 a,
                 &self.rhs,
@@ -807,6 +828,24 @@ fn sparse_plan(plan: &Backend, a: &Matrix) -> bool {
 mod tests {
     use super::*;
     use crate::{CircuitBuilder, GROUND};
+
+    #[test]
+    fn full_and_half_steps_survive_alternating_rhs() -> Result<()> {
+        for plan in [Backend::Auto, Backend::Sparse] {
+            let mut c = crate::parse_netlist("R1 a 0 1\nC1 a 0 1")?;
+            c.linear_capacity = 2;
+            for (k, rhs, hits) in [(1., 1., 0), (2., 3., 0), (1., -2., 1), (2., 6., 2)] {
+                c.begin_linear_trial(false);
+                let (x, _) = c.stage(1., &[0.], k, &[rhs], &plan)?;
+                assert_eq!(x[0].to_bits(), (rhs / (1. + k)).to_bits());
+                assert_eq!(c.linear_lu_hits(), hits);
+            }
+            assert!(c.stage(1., &[0.], 2., &[f64::NAN], &plan).is_err());
+            assert_eq!(c.stage(1., &[0.], 2., &[3.], &plan)?.0, [1.]);
+            assert_eq!(c.linear_lu_hits(), 2);
+        }
+        Ok(())
+    }
 
     #[test]
     fn linear_budget_only_limits_multi_slot_reuse() {
