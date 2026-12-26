@@ -4,7 +4,7 @@ use super::{
     HbDevices, HbInputDiagnostic, Jacobian, NewtonSample, PhaseGrid, SampleMode, Simulator,
     Spectrum, TransformBuffers, WaveTerm, Z,
 };
-use crate::circuit::{finite_sample, EvalMode, FlowRequest};
+use crate::circuit::{finite_sample, Equation, EvalMode, FlowRequest};
 #[cfg(test)]
 use crate::sparse_lu::SparseLuBackend;
 use crate::{error, Node, Result};
@@ -198,19 +198,35 @@ impl Torus {
     // The second phase is contiguous. Transform complete rows followed by
     // complete columns in a fixed order for both synthesis and analysis.
     pub(super) fn transform(&self, bins: &mut [Z], synthesis: bool) {
-        self.transform_into(bins, synthesis, &mut Vec::new());
+        self.transform_into(bins, synthesis, &mut Vec::new(), &mut self.plans(synthesis));
     }
 
-    fn transform_into(&self, bins: &mut [Z], synthesis: bool, col: &mut Vec<Z>) {
-        let [n1, n2] = self.size;
-        let odd = |n: usize| {
+    fn plans(&self, synthesis: bool) -> [Option<mixed::OddFft>; 2] {
+        self.size.map(|n| {
             (self.refined && !n.is_power_of_two()).then(|| mixed::OddFft::new(n, synthesis))
-        };
-        let mut rows = odd(n2);
-        let mut cols = odd(n1);
+        })
+    }
+
+    fn transform_into(
+        &self,
+        bins: &mut [Z],
+        synthesis: bool,
+        col: &mut Vec<Z>,
+        [cols, rows]: &mut [Option<mixed::OddFft>; 2],
+    ) {
+        let [n1, n2] = self.size;
+        // The direct odd DFT starts every sum at +0, even for signed zero
+        // input. Radix-two and mixed-radix butterflies must still run.
+        let direct = !self.refined && !n2.is_power_of_two();
+        if direct && bins.iter().all(|&v| v == Z::default()) {
+            bins.fill(Z::default());
+            return;
+        }
         for row in bins.chunks_exact_mut(n2) {
-            if let Some(plan) = &mut rows {
+            if let Some(plan) = rows {
                 plan.apply(row);
+            } else if direct && synthesis && row.iter().all(|&v| v == Z::default()) {
+                row.fill(Z::default());
             } else {
                 fft(row, synthesis);
             }
@@ -223,7 +239,7 @@ impl Torus {
             for (v, row) in col.iter_mut().zip(bins.chunks_exact(n2)) {
                 *v = row[j];
             }
-            if let Some(plan) = &mut cols {
+            if let Some(plan) = cols {
                 plan.apply(col);
             } else {
                 fft(col, synthesis);
@@ -262,10 +278,13 @@ impl Torus {
     fn synthesize_ac_into(&self, x: &[Vec<Z>], grid: &mut PhaseGrid) {
         let count = self.size.iter().product();
         resize_rows(&mut grid.states, count, x[0].len());
-        let tile = grid
-            .bins
-            .tile
-            .get_or_insert_with(|| super::pac::GridTransform::new(self.workers));
+        let tile = grid.bins.tile.get_or_insert_with(|| {
+            if self.workers == 1 {
+                super::pac::GridTransform::single()
+            } else {
+                super::pac::GridTransform::new(self.workers)
+            }
+        });
         tile.run(
             x[0].len(),
             count,
@@ -325,34 +344,49 @@ impl Torus {
         flow: &[Vec<f64>],
         charge: &[Vec<f64>],
         bins: &mut TransformBuffers,
+        plans: &mut [Option<mixed::OddFft>; 2],
     ) {
         bins.f.clear();
         bins.f.extend(flow.iter().map(|s| Z::new(s[row], 0.)));
         bins.q.clear();
         bins.q
             .extend(charge.iter().map(|s| Z::new(s[row] - charge[0][row], 0.)));
-        self.transform_into(&mut bins.f, false, &mut bins.column);
-        self.transform_into(&mut bins.q, false, &mut bins.column);
+        self.transform_into(&mut bins.f, false, &mut bins.column, plans);
+        self.transform_into(&mut bins.q, false, &mut bins.column, plans);
+    }
+
+    // Linear AC rows are overwritten by the exact frequency-domain stamp.
+    // Follow only the DC path of the bit-reversed FFT, including its -0
+    // twiddle and the separate scaling at the end of each axis.
+    fn dc_only(&self, bins: &mut [Z]) {
+        fn dc(values: &mut [Z]) -> Z {
+            debug_assert!(values.len().is_power_of_two());
+            let mut half = values.len() / 2;
+            while half != 0 {
+                let (lo, hi) = values.split_at_mut(half);
+                for (a, &b) in lo.iter_mut().zip(hi.iter()) {
+                    *a += Z::new(1., -0.) * b;
+                }
+                half /= 2;
+            }
+            values[0] * (1. / values.len() as f64)
+        }
+        let [n1, n2] = self.size;
+        for i in 0..n1 {
+            bins[i] = dc(&mut bins[i * n2..][..n2]);
+        }
+        bins[0] = dc(&mut bins[..n1]);
     }
 
     fn balance_into(
         &self,
         flow: &[Vec<f64>],
         charge: &[Vec<f64>],
+        linear: &[bool],
         bins: &mut TransformBuffers,
         r: &mut Spectrum,
     ) {
         resize_rows(r, self.indices.len(), flow[0].len());
-        if self.workers == 1 {
-            for row in 0..flow[0].len() {
-                self.row_spectra(row, flow, charge, bins);
-                for ((block, &(a, b)), &w) in r.iter_mut().zip(&self.indices).zip(&self.omega) {
-                    let slot = self.slot(a, b);
-                    block[row] = bins.f[slot] + Z::new(0., w) * bins.q[slot];
-                }
-            }
-            return;
-        }
         let count = flow.len();
         let tile = bins
             .tile
@@ -368,12 +402,21 @@ impl Torus {
                 for (z, s) in q.iter_mut().zip(charge) {
                     *z = Z::new(s[row] - charge[0][row], 0.);
                 }
-                self.transform(f, false);
-                self.transform(q, false);
+                for field in [f, q] {
+                    if linear[row] {
+                        self.dc_only(field);
+                    } else {
+                        self.transform(field, false);
+                    }
+                }
                 Ok(())
             },
             |row, storage, ()| {
                 let (f, q) = storage.split_at(count);
+                if linear[row] {
+                    r[0][row] = f[0] + Z::new(0., self.omega[0]) * q[0];
+                    return;
+                }
                 for ((block, &(a, b)), &w) in r.iter_mut().zip(&self.indices).zip(&self.omega) {
                     let slot = self.slot(a, b);
                     block[row] = f[slot] + Z::new(0., w) * q[slot];
@@ -464,8 +507,8 @@ impl Samples {
         signal: &[f64],
         mode: SampleMode,
         ac: Option<&[(f64, f64)]>,
-        f: &mut Vec<f64>,
-        q: &mut Vec<f64>,
+        dc: &Jacobian,
+        (f, q): (&mut Vec<f64>, &mut Vec<f64>),
     ) -> Result<()> {
         if signal.iter().any(|x| !x.is_finite()) {
             return Err(error("non-finite HB phase state"));
@@ -481,9 +524,9 @@ impl Samples {
         }
         q.clear();
         q.extend(circuit.core.q.lin.product_rows(signal));
+        let mut workspace = circuit.workspace.lock().unwrap();
+        let w = &mut *workspace;
         {
-            let mut workspace = circuit.workspace.lock().unwrap();
-            let w = &mut *workspace;
             if let Some(native) = &mut w.native {
                 native.eval(0., s, EvalMode::SAMPLE, circuit.core.gmin, false)?;
             }
@@ -518,7 +561,32 @@ impl Samples {
             }
         }
         if mode != SampleMode::LineSearch {
-            let (g, c) = circuit.transient_jacobians(0., s)?;
+            // Same raw transient stamp as transient_jacobians. Consume G
+            // under the worker lock and borrow C when charge is linear.
+            let charge;
+            let (g, c) = if circuit.traits().nonlinear() {
+                w.mode = EvalMode::SAMPLE;
+                w.stamp(circuit, 0., s, Equation::Dc(DcTerms::CLEAN));
+                if let Some(e) = w.native_error.take() {
+                    return Err(e);
+                }
+                let c = if w.native.is_none() && !circuit.traits().nl_charge {
+                    &circuit.transient_charge().lin
+                } else {
+                    charge = circuit.total_capacitance(
+                        0.,
+                        s,
+                        w.native.as_ref(),
+                        Some(&w.prepared),
+                        &[],
+                        &mut w.newton_scratch.flow,
+                    );
+                    &charge
+                };
+                (&w.matrix, c)
+            } else {
+                (&dc.0, &dc.1)
+            };
             // Bound sample roundoff using the same split. In particular
             // |C_lin * dc| must not set the Newton floor for mixing products.
             let magnitude = |i, entries: &[(usize, f64)], linear: &super::Matrix| {
@@ -540,7 +608,7 @@ impl Samples {
                 }
             }
             if mode == SampleMode::Newton {
-                self.jacobians.push(&g, &c)?;
+                self.jacobians.push(g, c)?;
             }
         }
         Ok(())
@@ -580,7 +648,9 @@ impl QpSystem {
         grid.visit(
             &self.workers,
             batches.iter_mut(),
-            |worker, batch, state, f, q| batch.push(worker, state, mode, ac, f, q),
+            |worker, batch, state, f, q| {
+                batch.push(worker, state, mode, ac, &self.dc_jacobian, (f, q))
+            },
         )?;
         let (samples, rest) = batches.split_first_mut().unwrap();
         for other in rest {
@@ -718,10 +788,29 @@ impl QpSystem {
         };
         let mut peak = 0_f64;
         let mut worst = (0, 0, 0);
-        let mut bins = TransformBuffers::default();
+        // Reuse the released synthesis tile's allowance (one spectrum per
+        // unknown, capped at 256) plus the original pair of streaming buffers
+        // for independent F/Q pairs and a shared real frequency table.
+        let lanes = fine.workers.min(ac.len().clamp(1, 256).div_ceil(2));
+        let omega: Vec<_> = (0..n1 * n2)
+            .map(|slot| {
+                let (a, b) = (signed(slot / n2, n1), signed(slot % n2, n2));
+                TAU * f64::from(a).mul_add(hz[0], f64::from(b) * hz[1])
+            })
+            .collect();
+        let mut spectra: Vec<_> = (0..lanes)
+            .map(|_| (TransformBuffers::default(), fine.plans(false)))
+            .collect();
         let mut expected = vec![Z::default(); n1 * n2];
         for row in 0..ac.len() {
-            fine.row_spectra(row, &grid.flow, &grid.charge, &mut bins);
+            if row % lanes == 0 {
+                let batch = &mut spectra[..lanes.min(ac.len() - row)];
+                crate::linear::parallel(batch, lanes, 1, |i, (bins, plans)| {
+                    fine.row_spectra(row + i, &grid.flow, &grid.charge, bins, plans);
+                    Ok(())
+                })?;
+            }
+            let bins = &spectra[row % lanes].0;
             let (f, q) = (&bins.f, &bins.q);
             for (i, &(a, b)) in fine.indices.iter().enumerate() {
                 let slot = fine.slot(a, b);
@@ -747,9 +836,7 @@ impl QpSystem {
                     worst = (a, b, row);
                 }
             }
-            for (slot, &rhs) in expected.iter().enumerate() {
-                let (a, b) = (signed(slot / n2, n1), signed(slot % n2, n2));
-                let w = TAU * f64::from(a).mul_add(hz[0], f64::from(b) * hz[1]);
+            for (slot, (&rhs, &w)) in expected.iter().zip(&omega).enumerate() {
                 let residual = (f[slot] + Z::new(0., w) * q[slot] - rhs).abs();
                 // The AC normalization is independent of DC bias and of the
                 // omitted bin's frequency. Only the arithmetic floor grows
@@ -772,7 +859,7 @@ impl QpSystem {
                 let defect = (residual - floor).max(0.) / scale.max(f64::MIN_POSITIVE);
                 if defect > peak {
                     peak = defect;
-                    worst = (a, b, row);
+                    worst = (signed(slot / n2, n1), signed(slot % n2, n2), row);
                 }
             }
         }
@@ -810,8 +897,13 @@ impl QpSystem {
         self.grid.synthesize_ac_into(x, grid);
         let samples = self.sample(grid, &x[0], mode, None, &mut scratch.batches)?;
         let mut residual = std::mem::take(&mut scratch.residual);
-        self.grid
-            .balance_into(&grid.flow, &grid.charge, &mut grid.bins, &mut residual);
+        self.grid.balance_into(
+            &grid.flow,
+            &grid.charge,
+            &self.devices.linear_rows,
+            &mut grid.bins,
+            &mut residual,
+        );
         let mut converged = true;
         for (i, block) in residual.iter_mut().enumerate() {
             let gain = match self.grid.indices[i] {
@@ -869,8 +961,13 @@ impl QpSystem {
         self.grid.synthesize_ac_into(x, grid);
         Torus::add_bias(&mut grid.states, &x[0]);
         jacobians.multiply(grid, self.workers.len());
-        self.grid
-            .balance_into(&grid.flow, &grid.charge, &mut grid.bins, r);
+        self.grid.balance_into(
+            &grid.flow,
+            &grid.charge,
+            &self.devices.linear_rows,
+            &mut grid.bins,
+            r,
+        );
         for (i, block) in r.iter_mut().enumerate().skip(1) {
             for (row, value) in block.iter_mut().enumerate() {
                 if self.devices.linear_rows[row] {
@@ -1098,6 +1195,25 @@ impl Simulator {
         }
         Ok(())
     }
+}
+
+#[test]
+fn pruned_dc_matches_full_fft_bits() -> Result<()> {
+    let mut grid = Torus::new(1., 1.1, QpLattice::Diamond { order: 1 })?;
+    for size in [[8, 32], [32, 8], [16, 16], [32, 32]] {
+        grid.size = size;
+        for scale in [0., f64::MIN_POSITIVE, 1.] {
+            let mut bins: Vec<_> = (0..size[0] * size[1])
+                .map(|i| Z::new(scale * (i as f64).cos(), 0.))
+                .collect();
+            let mut full = bins.clone();
+            grid.transform(&mut full, false);
+            grid.dc_only(&mut bins);
+            assert_eq!(bins[0].re.to_bits(), full[0].re.to_bits());
+            assert_eq!(bins[0].im.to_bits(), full[0].im.to_bits());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
