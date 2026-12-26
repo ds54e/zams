@@ -221,10 +221,19 @@ fn non_affine() -> Result<()> {
 
 fn local_retry() -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    // A differentiating drive amplifies interior roundoff at a single
-    // high frequency. The generic AC sweep has no output-gain screen.
-    let drive = "G1 out 0 mid 0 1e5\nCdiff in mid 1p\nRbias mid 0 1024";
-    let mut c = parse_netlist(&mesh(8, drive, ""))?;
+    // The weakly coupled ladder has a tiny last-row current. At 100 MHz
+    // its lifted KCL error is large relative to that current. Drive it
+    // only in the primal solve, with no return path to the output.
+    let mut ladder = String::from("R0 t0 0 1k\nC0 t0 0 1f\n");
+    for i in 1..=6 {
+        let j = i - 1;
+        writeln!(
+            ladder,
+            "Rs{i} t{j} t{i} 100k\nCs{i} t{j} t{i} 1f\nR{i} t{i} 0 1k"
+        )
+        .unwrap();
+    }
+    let mut c = parse_netlist(&mesh(8, GM, &format!("Gtap t0 0 in 0 1m\n{ladder}")))?;
     let out = c.node("out").unwrap();
     let grid = [10., 1., 1e8, 100., 1.];
     let direct = ac(&c, &grid, 1, out)?;
@@ -237,7 +246,7 @@ fn local_retry() -> Result<()> {
             p.x[out.0]
         })?;
         assert_eq!(calls.into_inner(), grid.len());
-        assert_eq!((a.interior_rows, a.fallback_count), (256, 1));
+        assert_eq!((a.interior_rows, a.fallback_count), (262, 1));
         assert!(a.worst_primal_residual > 0. && a.worst_primal_residual <= 1e-9);
         let bits = ac_bits(&a.points);
         assert_eq!(bits[2], ac_bits(&direct)[2]);
@@ -248,19 +257,30 @@ fn local_retry() -> Result<()> {
         }
     }
 
-    // A floating capacitor makes the adjoint output and supply nearly
-    // identical. The port column norm grows while interior scales stay put.
-    let mut c = parse_netlist(&mesh(8, GM, "Cpair out dd 1m"))?;
+    // Now only the output adjoint drives the ladder. Selected AC checks
+    // the same transpose residual as noise, without the PSD checks.
+    let mut c = parse_netlist(&mesh(8, GM, &format!("Gtap out 0 t0 0 1m\n{ladder}")))?;
     let out = c.node("out").unwrap();
     let direct = noise(&c, &grid, 1, out)?;
     c.set_reduced_preset(MX);
-    let a = c.map_ac_with_report(&grid, Some("vin"), 4, &Backend::Auto, |p| p.x[out.0])?;
-    assert_eq!((a.interior_rows, a.fallback_count), (256, 0));
-    let n = c.noise_sweep_with_report(&grid, (out, GROUND), "vin", 4, &Backend::Auto)?;
-    assert_eq!((n.interior_rows, n.fallback_count), (256, 1));
-    assert!(n.worst_adjoint_residual > 0. && n.worst_adjoint_residual <= 1e-9);
-    assert_eq!(noise_bits(&n.points)[2], noise_bits(&direct)[2]);
-    compare(&[], &[], &direct, &n.points);
+    let mut previous = None;
+    for workers in [1, 4, 8] {
+        let a =
+            c.map_ac_with_report(&grid, Some("vin"), workers, &Backend::Auto, |p| p.x[out.0])?;
+        assert_eq!((a.interior_rows, a.fallback_count), (262, 0));
+        let selected =
+            c.modal_ac_sweep(&grid, (out, GROUND), Some("vin"), workers, &Backend::Auto)?;
+        assert_eq!((selected.interior_rows, selected.fallback_count), (262, 1));
+        let n = c.noise_sweep_with_report(&grid, (out, GROUND), "vin", workers, &Backend::Auto)?;
+        assert_eq!((n.interior_rows, n.fallback_count), (262, 1));
+        assert!(n.worst_adjoint_residual > 0. && n.worst_adjoint_residual <= 1e-9);
+        let bits = noise_bits(&n.points);
+        assert_eq!(bits[2], noise_bits(&direct)[2]);
+        compare(&[], &[], &direct, &n.points);
+        if let Some(first) = previous.replace(bits.clone()) {
+            assert_eq!(bits, first);
+        }
+    }
     Ok(())
 }
 
@@ -290,18 +310,19 @@ fn reciprocal_star() -> Result<()> {
     assert_eq!((a.interior_rows, n.interior_rows), (96, 96));
     assert_eq!((a.fallback_count, n.fallback_count), (0, 0));
     let g = 1. / 1024.;
-    let source_weight = 1. / (97. * g);
     for ((x, psd), hz) in a.points.iter().zip(n.points).zip(grid) {
         let v = x[port.0];
         let mut current = v * g;
+        let mut denom = 1. + 97. * g * v.abs();
         let mut worst = 0_f64;
         for &(leaf, cap) in &leaves {
             let y = Z::new(g, std::f64::consts::TAU * hz * cap);
             current += (v - x[leaf.0]) * g;
+            denom += g * x[leaf.0].abs();
             let defect = y * x[leaf.0] - v * g;
-            worst = worst.max(defect.abs() / y.abs());
+            worst = worst.max(defect.abs() / (y.abs() * x[leaf.0].abs() + g * v.abs()));
         }
-        let residual = (worst / source_weight).max((current - one).abs());
+        let residual = worst.max((current - one).abs() / denom);
         assert!(residual <= 1e-9, "{hz} Hz, residual {residual:e}");
         let expected = 4. * 1.380649e-23 * 300.15 * v.re;
         assert!((psd.output_psd / expected - 1.).abs() < 1e-8);

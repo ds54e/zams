@@ -2109,8 +2109,8 @@ impl ModalResponse {
     }
 }
 
-// W[j,j] = 1 / max_i |M[i,j]| for M = A or A^T. Work entirely in
-// original MNA order, including branch currents and every interior row.
+// Componentwise backward error for M = A or A^T. Normalize each MNA
+// equation by its own (|M||x| + |b|) entry, in that equation's units.
 fn certified_residual(
     pattern: &CscPattern,
     stamp: &[Z],
@@ -2119,29 +2119,29 @@ fn certified_residual(
     transpose: bool,
 ) -> Result<f64> {
     let mut sums = vec![ComplexSum::default(); b.len()];
-    let mut scales = vec![0_f64; b.len()];
+    let mut mag = vec![0.; b.len()];
     for (j, col) in pattern.col_ptr.windows(2).enumerate() {
         for k in col[0]..col[1] {
             let i = pattern.row_idx[k];
             let (r, c) = if transpose { (j, i) } else { (i, j) };
             sums[r].add_product(stamp[k], x[c]);
-            scales[c] = scales[c].max(stamp[k].abs());
+            mag[r] += stamp[k].abs() * x[c].abs();
         }
     }
-    let (mut defect, mut drive) = (0_f64, 1e-30_f64);
-    for ((mut sum, scale), &rhs) in sums.into_iter().zip(scales).zip(b) {
+    let mut worst = 0_f64;
+    for ((mut sum, magnitude), &rhs) in sums.into_iter().zip(mag).zip(b) {
         sum.add(rhs * -1.);
-        let r = sum.value().abs() / scale;
-        let d = rhs.abs() / scale;
-        if !(r.is_finite() && d.is_finite() && scale.is_finite()) {
+        let r_mag = sum.value().abs();
+        let denom = magnitude + rhs.abs();
+        if !denom.is_finite() || !r_mag.is_finite() || (denom == 0. && r_mag != 0.) {
             return Err(error("invalid full modal residual"));
         }
-        defect = defect.max(r);
-        drive = drive.max(d);
+        if denom != 0. {
+            worst = worst.max(r_mag / denom);
+        }
     }
-    let relative = defect / drive;
-    if relative <= 1e-9 {
-        Ok(relative)
+    if worst <= 1e-9 {
+        Ok(worst)
     } else {
         Err(error("uncertified full modal residual"))
     }
