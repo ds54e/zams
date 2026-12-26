@@ -19,6 +19,7 @@ mod solve_plan;
 mod triplets;
 pub use helix::HelixLu;
 pub(crate) use helix::{storage_slots, FactorShape, JacobianChanges, PackedPlan, Symbolic};
+pub use ordering::{NdBlock, NdEliminationSummary};
 pub(crate) use solve_plan::Reach;
 use std::fmt::Write;
 use std::ops::Range;
