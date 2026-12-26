@@ -165,7 +165,7 @@ This hybrid release bundles the v0.25.0 work into v0.26.0. There is no separate 
 | Earlier interface | Current interface |
 | --- | --- |
 | Write error 5, unresolved measurements 1 | Output errors 6, inconclusive 5, failed checks 1, usage 2, input 3, execution 4 |
-| Version 1 of `zams.result` and command-specific JSON | `--json` emits `zams.result/2` with `summary`, `runs[].table`, `checks`, structured diagnostics and artifacts |
+| `zams.result/1` and command-specific JSON | `--json` emits `zams.result/2` with `summary`, `runs[].table`, `checks`, structured diagnostics and artifacts |
 | `pvt`, top-level `pac` and `pnoise` | `study sim/pss/mc`, `pss --pac` and `pss --pnoise` |
 | Top-level analysis aliases and `wave slice` | Grouped commands and `wave query` or `wave export`. The `tran` alias remains |
 | Informational map limits | Declared timing checks bind by default. Editing a map to add `report_only` invalidates its checkpoints |
@@ -329,7 +329,7 @@ Exploratory `--accuracy fast` runs on `v0.15.2` vs `v0.15.1` `cx`: IHP PSP103 PE
 
 ### Clean-slate CLI and UX
 
-- Run `zams circuit.sp` directly. `BatchPlan` runs analyses in declaration order and infers the output format from the `-o` filename. The zero-dependency `zams demo` and direct deck runs share version 1 of the `zams.result` envelope for `--json`.
+- Run `zams circuit.sp` directly. `BatchPlan` runs analyses in declaration order and infers the output format from the `-o` filename. The zero-dependency `zams demo` and direct deck runs share the `zams.result/1` result envelope for `--json`.
 - We removed 11 legacy experimental commands, leaving 17 commands. See the [current command list](docs/cli.md#23-primary-commands). Quieter progress output and summary cards make results easier to scan.
 - `zams op` supports multiple threads. `zams pvt` rejects conflicting output paths before running any corner. `zams mc --spec` reports yield and exits nonzero on solver failures.
 - `zams check` v2 unifies waveform comparisons and measurement bounds. Waveform files (`.zwf`) and checkpoints now start with 8-byte headers `ZAMSWF2\0` and `ZAMSCKP\0`, respectively.
@@ -337,7 +337,7 @@ Exploratory `--accuracy fast` runs on `v0.15.2` vs `v0.15.1` `cx`: IHP PSP103 PE
 ### Xezim-first mixed-signal co-simulation
 
 - For SystemVerilog, `zams cosim` looks for Xezim first. Linux companion archives bundle `zams-xezim`. Compilation and simulation errors stop the run and report the cause.
-- Connect SPICE loads to the Norton user-defined net type (`norton_net`) with the [Norton examples](examples/cosim-norton/). The second connection map format introduced [automatic connections](docs/cosim.md#optional-auto-connect) by name, with explicit bindings taking priority.
+- Connect SPICE loads to the Norton user-defined net type (`norton_net`) with the [Norton examples](examples/cosim-norton/). [Connection map v2](docs/cosim.md#optional-auto-connect) can auto-connect matching names while giving explicit bindings priority.
 - FST and VCD exports now group signals by scope and preserve buses as vectors by default.
 
 ### Xschem and open-source EDA integration
@@ -463,7 +463,7 @@ The `mx` preset treats MOS channels as connected when selecting small coupling c
 - **Four-backend co-simulation** — Continued checkpoint and replay coverage across Icarus Verilog, Xezim, Verilator DPI and the standalone Veryl runner. Windows replay now normalizes CRLF transcript endings.
 
 ### Performance
-- **Opt-in large-PEX speedup** — Improved reuse of intermediate solver results during transient analysis. RC condensation (`--condense on`) and batched device evaluation on supported models were both opt-in.
+- **Opt-in large-PEX speedup** — Improved reuse of intermediate solver results during transient analysis. Enable RC condensation with `--condense on` and batched device evaluation with `ZAMS_OSDI_BATCH=1` on supported models. Both remain off by default.
 
 ### Benchmark tooling
 - Tier-3 reports record the Zams version and explicit condensation setting, separating historical speedups from paired run timings.
@@ -474,7 +474,7 @@ The `mx` preset treats MOS channels as connected when selecting small coupling c
 - **SV-as-Top Mixed-Signal Orchestration & Verilator DPI Backend**: Added SystemVerilog-as-top mixed-signal co-simulation (`--sv-top` / `view="veryl"` / `view="rtl"`), live Verilator `5.020+` DPI backend (`--sv-backend verilator`, gated by `ZAMS_REQUIRE_VERILATOR=1` in verification), and raw single-pin `inout wire` port bridging with deterministic contention handling.
 - **First-Class Veryl Integration & Standalone Pure-Rust `zams-veryl-runner`**: Added native `Veryl.toml` / `view="veryl"` co-simulation binding and an optional SV-free pure-Rust zero-delay evaluator binary (`zams-veryl-runner` in `crates/zams-vams`) supporting bit-exact (`0 ULP`) event-log, trajectory, and bidirectional `--save-at`/`--restore` checkpoint parity across all four digital backends (`Icarus ↔ Xezim ↔ Verilator ↔ Veryl`).
 - **User-Authored Verilog-AMS `connectmodule`s & Portable Neumaier `EEnet` Lowering**: Added user-authored Verilog-AMS `connectmodule` parsing, strict floating-return comparator guards, and portable Neumaier compensated `EEnet` resistance/current lowering with deterministic `{1, 20}`-thread parity.
-- **Opt-In Large-PEX Transient Acceleration Primitives (Default-OFF)**: Landed experimental, default-OFF opt-in large-PEX transient solver paths (`--condense`, `--chord-depth`, `--step-ladder`, `ZAMS_FAST_SOLVE=1`, batched OSDI evaluation, `ZAMS_OSDI_BYPASS=1`) and `--profile` condensation stage timings (`profile condense`) ahead of `v0.6.2` qualification and default promotion, leaving all default `v0.6.1` solver paths bit-identical (`0 ULP`) to `v0.6.0`.
+- **Opt-In Large-PEX Transient Acceleration Primitives (Default-OFF)**: Landed experimental, default-OFF opt-in large-PEX transient solver paths (`--condense`, `--chord-depth`, `--step-ladder`, `ZAMS_FAST_SOLVE=1`, `ZAMS_OSDI_BATCH=1`, `ZAMS_OSDI_BYPASS=1`) and `--profile` condensation stage timings (`profile condense`) ahead of `v0.6.2` qualification and default promotion, leaving all default `v0.6.1` solver paths bit-identical (`0 ULP`) to `v0.6.0`.
 
 ### Changed
 - **Consolidated Integration Test Architecture**: Consolidated top-level Rust integration test binaries from `150` to `44` lane-disjoint suites (`suite_l1_core`, `suite_l2_devices`, `suite_l2_rf_adjoint`, `suite_l3_frontend`, `suite_l4_cli`) while preserving all standalone allocator/memory/release targets and exact test coverage.

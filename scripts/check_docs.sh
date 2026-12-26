@@ -24,9 +24,39 @@ import tempfile
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-if sys.version_info < (3, 11):
-    sys.exit("check_docs needs Python 3.11 or newer for tomllib")
-import tomllib
+if sys.version_info < (3, 9):
+    sys.exit("check_docs needs Python 3.9 or newer")
+try:
+    from tomllib import loads as parse_toml
+except ModuleNotFoundError:
+    # Python 3.9/3.10 need only the TOML subset in our Cargo and toolchain files.
+    def parse_toml(text):
+        root = table = {}
+        # Strip comments outside quoted strings.
+        lines = map(str.strip, re.sub(r'("(?:[^"\\]|\\.)*")|#.*', r'\1', text).splitlines())
+        for line in lines:
+            if not line:
+                continue
+            if line.startswith("[["):
+                table = {}
+                root.setdefault(line[2:-2], []).append(table)
+            elif line.startswith("["):
+                table = root
+                for key in line[1:-1].split("."):
+                    table = table.setdefault(key, {})
+            else:
+                key, value = map(str.strip, line.split("=", 1))
+                while value.startswith("[") and not value.endswith("]"):
+                    value += next(lines)
+                *parents, key = key.split(".")
+                dest = table
+                for name in parents:
+                    dest = dest.setdefault(name, {})
+                # Inline tables use bare keys. Arrays allow a trailing comma.
+                if value.startswith("{"):
+                    value = re.sub(r'([{,]\s*)([\w-]+)\s*=', r'\1"\2":', value)
+                dest[key] = json.loads(re.sub(r",\s*]$", "]", value))
+        return root
 
 def read(path):
     return Path(path).read_text(encoding="utf-8")
@@ -46,8 +76,8 @@ if reference not in Path("docs/cosim-checks.md").read_text():
     fail("Update the connection map reference in docs/cosim-checks.md to match\n" + reference)
 
 # G7. Release parity and the existing dependency, workflow and source checks.
-workspace = tomllib.loads(read("Cargo.toml"))["workspace"]
-cli = tomllib.loads(read("crates/zams-cli/Cargo.toml"))["package"]
+workspace = parse_toml(read("Cargo.toml"))["workspace"]
+cli = parse_toml(read("crates/zams-cli/Cargo.toml"))["package"]
 package_version = cli["version"]
 if package_version == {"workspace": True}:
     package_version = workspace["package"]["version"]
@@ -60,7 +90,7 @@ ver_tuple = tuple(int(x) for x in ver.split("."))
 
 # Keep the root dependency budget independent of the optional runner workspaces.
 lock = read("Cargo.lock")
-external = sorted((p["name"], p["version"]) for p in tomllib.loads(lock)["package"] if "source" in p)
+external = sorted((p["name"], p["version"]) for p in parse_toml(lock)["package"] if "source" in p)
 if (len(lock.splitlines()) != 65 or not lock.endswith("\n")
         or [n for n, _ in external] != ["cfg-if", "libloading", "windows-link"]):
     fail(f"Cargo.lock must have 65 lines and only cfg-if, libloading, windows-link (got {external})")
@@ -116,7 +146,6 @@ for path, (pattern, expected) in pins.items():
 # Match names to versions, so a version mentioned for a different crate
 # cannot satisfy a notice. The runners have independent manifests and locks.
 notices = read("THIRD_PARTY_NOTICES.md")
-cosim = read("docs/cosim.md")
 listed = re.findall(r"^- \*\*`([^`]+)` \(`([^`]+)`\)\*\*", notices, re.M)
 if sorted(listed) != external:
     fail(f"THIRD_PARTY_NOTICES.md: expected Cargo.lock dependencies {external}, found {listed}")
@@ -130,20 +159,20 @@ rust = defaults.pop()
 if workspace["package"].get("rust-version", rust) != rust:
     fail("workspace rust-version differs from public CI")
 for member in workspace["members"]:
-    msrv = tomllib.loads(read(f"{member}/Cargo.toml"))["package"].get("rust-version", rust)
+    msrv = parse_toml(read(f"{member}/Cargo.toml"))["package"].get("rust-version", rust)
     if msrv not in (rust, {"workspace": True}):
         fail(f"{member}: rust-version differs from public CI")
 
 runner_pins = {}
 celox_rust = None
 for manifest in sorted(Path("tools").glob("*/Cargo.toml")):
-    tool = tomllib.loads(read(manifest))
+    tool = parse_toml(read(manifest))
     pkg = tool["package"]
     if pkg["version"] != ver:
         fail(f"{manifest}: expected package version {ver}")
     toolchain = manifest.with_name("rust-toolchain.toml")
     tool_rust = pkg.get("rust-version", rust)
-    if toolchain.exists() and tomllib.loads(read(toolchain))["toolchain"]["channel"] != tool_rust:
+    if toolchain.exists() and parse_toml(read(toolchain))["toolchain"]["channel"] != tool_rust:
         fail(f"{toolchain}: expected Rust {tool_rust} from {manifest}")
     if pkg["name"] == "zams-cosim-celox":
         if not toolchain.exists() or "rust-version" not in pkg:
@@ -151,7 +180,7 @@ for manifest in sorted(Path("tools").glob("*/Cargo.toml")):
         celox_rust = tool_rust
     elif tool_rust != rust:
         fail(f"{manifest}: expected Rust {rust}")
-    locked = tomllib.loads(read(manifest.with_name("Cargo.lock")))["package"]
+    locked = parse_toml(read(manifest.with_name("Cargo.lock")))["package"]
     for crate, dep in tool.get("dependencies", {}).items():
         if isinstance(dep, dict) and "path" in dep:
             continue
@@ -169,19 +198,22 @@ if not celox_rust or set(runner_pins) != {"celox", "veryl", "blake3"}:
     fail(f"Update runner dependency notices for {runner_pins}")
 celox, veryl = runner_pins["celox"], runner_pins["veryl"]
 for name, version in (("Veryl", veryl), ("Celox", f"`={celox}`"), ("BLAKE3", runner_pins["blake3"])):
-    if not re.search(rf"\[{name}\]\([^)]+\) {re.escape(version)}(?![\d.])", notices):
+    if not re.search(rf"\[{name}\]\([^)]+\) {re.escape(version)}(?!\.?\d)", notices):
         fail(f"THIRD_PARTY_NOTICES.md: expected {name} {version}")
-for phrase in (f"Celox companion uses Rust {celox_rust}.", f"Zams workspace uses Rust {rust}."):
-    if phrase not in " ".join(notices.split()):
-        fail(f"THIRD_PARTY_NOTICES.md: missing {phrase}")
-for phrase in (f"Veryl `{veryl}` runner with Rust {rust}.",
-               f"Celox `{celox}` runner uses Rust {celox_rust}.",
-               f"rustup toolchain install {rust} {celox_rust}", f"Celox pins Rust {celox_rust}."):
-    if phrase not in " ".join(cosim.split()):
-        fail(f"docs/cosim.md: missing {phrase}")
+for path, phrases in {
+    "THIRD_PARTY_NOTICES.md": (f"Celox companion uses Rust {celox_rust}", f"Zams workspace uses Rust {rust}"),
+    "docs/cosim.md": (f"Veryl `{veryl}` runner with Rust {rust}",
+                      f"Celox `{celox}` runner uses Rust {celox_rust}",
+                      f"rustup toolchain install {rust} {celox_rust}", f"Celox pins Rust {celox_rust}"),
+    "llms.txt": (f"Celox {celox} companion uses Rust {celox_rust}",),
+}.items():
+    body = " ".join(read(path).split())
+    for phrase in phrases:
+        if not re.search(rf"\b{re.escape(phrase)}(?!\.?\d)\b", body):
+            fail(f"{path}: missing {phrase}")
 for path in ("docs/cosim.md", ".github/workflows/release.yml", "scripts/build_linux_release.sh"):
     for version, args in re.findall(r"cargo \+(\S+) (.+)", read(path)):
-        if version != (celox_rust if "zams-cosim-celox/" in args else rust):
+        if version != (celox_rust if re.search(r"\bzams-cosim-celox\b", args) else rust):
             fail(f"{path}: wrong toolchain for cargo +{version} {args}")
 
 # Changelog parity, descending order and stale draft markers
@@ -239,6 +271,10 @@ roots = {"README.md", "llms.txt", "AGENTS.md"}
 active = roots | pages
 examples = "crates/zams-cli/examples/"
 checked_docs = set(docs) - reports
+# History and sealed evidence may name retired interfaces. Keep the full
+# document set for link and fragment checks.
+current_docs = {rel: body for rel, body in docs.items()
+                if rel not in sealed and rel != "CHANGELOG.md" and not rel.startswith(".github/release-notes/")}
 missing = (roots | sealed | {"CHANGELOG.md", "CONTRIBUTING.md", examples + "README.md"}) - docs.keys()
 if missing:
     fail(f"missing tracked documents: {sorted(missing)}")
@@ -248,19 +284,21 @@ old_map = re.compile(
     r"|\bmaps?\s+(?:accepts?|supports?|allows?)\s+(?:schema\s+)?(?:versions?\s*|v)?[12]\b"
     r"|\b(?:maps?|pins\.json)\b[^.\n]{0,80}\bschema_version[`\" :=]+[12]\b", re.I
 )
-for rel in sorted(checked_docs):
-    txt = docs[rel]
+for rel, txt in current_docs.items():
     stale = retired_tokens.search(txt)
     if stale:
         fail(f"{rel}: retired token {stale[0]!r}")
+    if old_map.search(txt) or (rel in ("docs/cosim.md", "docs/cosim-checks.md")
+                              and re.search(r'"schema_version"\s*:\s*[12]\b', txt)):
+        fail(f"{rel}: co-simulation accepts MAP v3 and v4 only")
+
+for rel in sorted(checked_docs):
+    txt = docs[rel]
     for section in re.split(r"(?m)(?=^#{1,6} )", txt):
         if re.search(r"\bscope\s+remains\s+open\b", section, re.I):
             targets = re.findall(r"\bv?(\d+\.\d+\.\d+)\b", section)
             if not targets or any(tuple(map(int, v.split("."))) <= ver_tuple for v in targets):
                 fail(f"{rel}: open scope must refer to a future release")
-    if old_map.search(txt) or (rel in ("docs/cosim.md", "docs/cosim-checks.md")
-                              and re.search(r'"schema_version"\s*:\s*[12]\b', txt)):
-        fail(f"{rel}: co-simulation accepts MAP v3 and v4 only")
     for bad in (
         "XEZIM" + "WF2", "89d6" + "170c9d33", "12a4" + "8cd2",
         "dot-worker-", "P2-01", "/" + "home/", "." + "farm/",
@@ -364,7 +402,7 @@ for rel in sorted(f for f in tracked if f.startswith("crates/")):
                 fail(f"Rust source {rel} includes docs-only file {resolved}")
 
 help_text = read("docs/cli-help.txt")
-for rel, body in {**docs, "docs/cli-help.txt": help_text}.items():
+for rel, body in {**current_docs, "docs/cli-help.txt": help_text}.items():
     unknown = set(schema_id.findall(body)) - known_schemas
     if unknown:
         fail(f"{rel}: schema IDs absent from crate source literals: {sorted(unknown)}")
@@ -609,6 +647,10 @@ def check_example(rel, line):
         for args in prose_invocation.findall(code):
             check_invocation(rel, line, args)
     unknown = set(long_flag.findall(line)) - all_flags - peer_flags.get(rel, set())
+    # The latest release notes can name removed flags in prose. Actual
+    # invocations still pass through check_invocation above.
+    if rel == notes:
+        unknown = {flag for flag in unknown if not retired_tokens.search(flag)}
     if unknown:
         fail(f"{rel}: unknown flag {sorted(unknown)} in {line}")
 

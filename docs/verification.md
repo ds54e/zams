@@ -57,11 +57,14 @@ The `Exit::code()` method in `zams-cli` maps each variant to its
 
 ## Static checks
 
-Run `./scripts/check_docs.sh` with Bash, Git and Python 3.11 or newer.
+Run `./scripts/check_docs.sh` with Bash, Git and Python 3.9 or newer.
 It checks the two indexes, local links and fragments, sealed report hashes,
 CLI flags and modes, schema identifiers, dependency versions and benchmark
-tables. Stage new pages before checking. Keep `llms.txt` within 80 lines
-and 8,192 bytes. Guides warn above 32 KiB and fail above 48 KiB. The
+tables. The changelog, release notes and sealed reports may mention retired
+schemas, map versions and options. Their links and fragments are still checked.
+
+Stage new pages before checking. Keep `llms.txt` within 80 lines and 8,192
+bytes. Guides warn above 32 KiB and fail above 48 KiB. The
 [benchmark archive](benchmarks-history.md) has a separate 64 KiB limit.
 
 Set `ZAMS_BIN` to the matching release executable to compare every section

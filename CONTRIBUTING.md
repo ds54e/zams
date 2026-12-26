@@ -27,8 +27,8 @@ cargo +1.100.0 test --offline --locked -p zams-cli --test workflow
 ```
 
 The [docs gate](docs/verification.md#static-checks) uses Bash, Git and
-Python 3.11 or newer for TOML support. Stage new guides and link them under
-the same heading in [README.md](README.md#guides) and [llms.txt](llms.txt).
+Python 3.9 or newer. Stage new guides and link them under the same heading
+in [README.md](README.md#guides) and [llms.txt](llms.txt).
 Check flags with `zams <cmd> --help` and the relevant mode's help. Set
 `ZAMS_BIN` to the matching release executable to compare the full
 [help transcript](docs/cli-help.txt) and run the examples in a temporary

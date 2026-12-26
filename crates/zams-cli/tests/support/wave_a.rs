@@ -109,7 +109,7 @@ impl Fixture {
                 doc["provenance"]["threads"].number(),
                 n.parse::<f64>().unwrap()
             );
-            // contract-v1 excludes provenance. Compare every byte except the worker count.
+            // Compare every byte except the worker count in provenance (see docs/contract.md).
             let text = text.replacen(&format!("\"threads\":{n}"), "\"threads\":1", 1);
             if let Some(first) = &baseline {
                 assert_eq!(first, &text, "{argv:?}");
