@@ -37,8 +37,10 @@ pub struct PortableCheckpoint {
     guards: Arc<[GuardMemory]>,
     norton: Arc<[NortonObservation]>,
     norton_drives: Arc<[crate::NortonRamp]>,
-    reports: Arc<[((u32, u32), PortReport)]>,
-    probes: Arc<[CurrentProbe]>,
+    // Analog images have no reports. Share the live copy-on-write probe
+    // table instead of copying it on both capture and installation.
+    reports: Vec<((u32, u32), PortReport)>,
+    probes: Arc<Vec<CurrentProbe>>,
     stats: Stats,
     conservation: crate::Conservation,
 }
@@ -118,10 +120,26 @@ impl PortableCheckpoint {
         }
         // Compare the actual memory bytes, including pending guard deadlines,
         // interrupted ramps and signed zero. A digest collision cannot certify a seam.
-        fn boundary(cp: &PortableCheckpoint) -> Result<Vec<u8>> {
-            let mut w = crate::disk_io::Encoder(Vec::new());
-            cp.encode_boundary(&mut w, &[])?;
-            Ok(w.0)
+        fn same_boundary(a: &PortableCheckpoint, b: &PortableCheckpoint) -> bool {
+            // After the length checks, an empty boundary encodes only the
+            // zero report count and these five conservation words.
+            if a.guards.is_empty()
+                && a.drivers.is_empty()
+                && a.transitions.is_empty()
+                && a.reports.is_empty()
+                && b.reports.is_empty()
+            {
+                let words = |c: crate::Conservation| {
+                    (c.intervals, [c.r_v, c.r_i, c.r_q, c.r_e].map(f64::to_bits))
+                };
+                return words(a.conservation) == words(b.conservation);
+            }
+            let mut left = crate::disk_io::Encoder(Vec::with_capacity(48));
+            if a.encode_boundary(&mut left, &[]).is_err() {
+                return false;
+            }
+            let mut right = crate::disk_io::Encoder(Vec::with_capacity(left.0.len()));
+            b.encode_boundary(&mut right, &[]).is_ok() && left.0 == right.0
         }
         self.layout_hash == other.layout_hash
             && self.static_params_hash == other.static_params_hash
@@ -154,7 +172,7 @@ impl PortableCheckpoint {
             && self.guards.len() == other.guards.len()
             && self.drivers.len() == other.drivers.len()
             && self.transitions.len() == other.transitions.len()
-            && matches!((boundary(self), boundary(other)), (Ok(a), Ok(b)) if a == b)
+            && same_boundary(self, other)
     }
 
     /// Conservative retained bytes including backing allocations, Arc headers and
@@ -170,6 +188,7 @@ impl PortableCheckpoint {
             + slice(&self.path_word)
             + slice(&self.q)
             + slice(&self.qdot)
+            + self.limiter_states.as_deref().map_or(0, slice)
             + self.truncation.as_deref().map_or(0, slice)
             + self.tral.as_deref().map_or(0, slice)
             + c.noise_cell.as_ref().map_or(0, |cell| {
@@ -195,8 +214,10 @@ impl PortableCheckpoint {
             + slice(&self.guards)
             + slice(&self.norton)
             + slice(&self.norton_drives)
-            + slice(&self.reports)
-            + slice(&self.probes)
+            + self.reports.capacity() * size_of::<((u32, u32), PortReport)>()
+            + 2 * size_of::<usize>()
+            + size_of_val(&*self.probes)
+            + self.probes.capacity() * size_of::<CurrentProbe>()
     }
 
     pub(crate) fn validate(
@@ -230,6 +251,18 @@ impl PortableCheckpoint {
         let mut controller = self.controller.clone();
         let evolution =
             circuit.restore_modal_rows(&mut controller.alternating, guards, &self.probes)?;
+        // After consuming modal markers, Trap can only have zero or one
+        // turn. Reject exhausted counters before the next step adds one.
+        if controller.alternating.iter().any(|&v| v > 1)
+            || [
+                self.stats.accepted,
+                self.stats.rejected,
+                self.stats.damping_steps,
+            ]
+            .contains(&u64::MAX)
+        {
+            return Err(crate::disk_io::invalid());
+        }
         Ok(CheckedState {
             controller,
             evolution,
@@ -250,9 +283,11 @@ impl PortableCheckpoint {
         circuit.set_dense_promoted(self.dense_promoted);
         circuit.set_reduced_fallbacks(self.reduced_fallbacks);
         circuit.transitions = self.transitions.clone();
-        // The portable image stores driver values. Rebuild their derived index on attach.
+        // A shared driver array already has a matching breakpoint index.
         circuit.finish_input_edit();
-        circuit.drivers = crate::driver_breaks::Drivers::new(self.drivers.clone());
+        if !Arc::ptr_eq(circuit.drivers.storage(), &self.drivers) {
+            circuit.drivers = crate::driver_breaks::Drivers::new(self.drivers.clone());
+        }
         circuit.switches = self.switches.clone();
         circuit.norton_drives = self.norton_drives.clone();
         let accepted = Accepted {
@@ -268,8 +303,10 @@ impl PortableCheckpoint {
             q: self.q.clone(),
             qdot: self.qdot.clone(),
         };
-        for (guard, &memory) in guards.iter_mut().zip(self.guards.iter()) {
-            guard.restore(memory);
+        if !self.guards.is_empty() {
+            for (guard, &memory) in guards.iter_mut().zip(self.guards.iter()) {
+                guard.restore(memory);
+            }
         }
         Simulator {
             event_shooting: false,
@@ -288,7 +325,7 @@ impl PortableCheckpoint {
             stats: self.stats.clone(),
             norton: self.norton.to_vec().into(),
             reports: self.reports.iter().copied().collect::<PortReports>().into(),
-            current_probes: self.probes.to_vec().into(),
+            current_probes: SnapshotData(self.probes.clone()),
             conservation_stats: self.conservation,
             flight_record: crate::flight::FlightRecord::disabled(),
         }
@@ -521,7 +558,7 @@ impl Simulator {
             || cp
                 .window_state()
                 .iter()
-                .any(|v| v.len() != self.x.len() || v.iter().any(|x| !x.is_finite()))
+                .any(|v| v.len() != self.x.len() || !crate::linear::all_finite(v))
         {
             return Err(error("unsupported clock window restart state"));
         }
@@ -565,13 +602,22 @@ impl Simulator {
 
     /// Capture an accepted branch point, including the adaptive step history.
     pub fn checkpoint(&self, path_word: &[u8]) -> Result<PortableCheckpoint> {
+        const LIMIT: usize = 100 * 1024;
         portable_history(&self.circuit)?;
-        if path_word.len() >= 100 * 1024 {
+        if path_word.len() >= LIMIT {
             return Err(error("path word exceeds portable checkpoint limit"));
         }
         let (mut cp, tral) = self.capture_checkpoint(path_word)?;
         cp.tral = tral.as_ref().map(crate::TralImage::pack);
-        if cp.size_bytes() >= 100 * 1024 {
+        let bytes = cp.size_bytes();
+        if bytes >= LIMIT {
+            // A live Vec can have substantial spare capacity. Copy just
+            // the active probes if that makes this branch fit.
+            let spare = (cp.probes.capacity() - cp.probes.len()) * size_of::<CurrentProbe>();
+            if bytes - spare < LIMIT {
+                cp.probes = Arc::new(cp.probes.to_vec());
+                return Ok(cp);
+            }
             return Err(error(
                 "portable checkpoint exceeds the sub-100 KiB size limit",
             ));
@@ -612,7 +658,11 @@ impl Simulator {
             static_params_hash,
             time: self.time,
             x: self.x.clone(),
-            path_word: path_word.into(),
+            path_word: if path_word.is_empty() {
+                Arc::default()
+            } else {
+                path_word.into()
+            },
             trajectory_hash: self.trajectory_hash,
             initial_dc: a.initial_dc,
             uic_start: self.time == 0. && self.config.uic,
@@ -634,11 +684,19 @@ impl Simulator {
             transitions: self.circuit.transitions.clone(),
             drivers: self.circuit.drivers.storage().clone(),
             switches: self.circuit.switches.clone(),
-            guards: self.guards.iter().map(SsE2l::memory).collect(),
-            norton: self.norton.as_slice().into(),
+            guards: if self.guards.is_empty() {
+                Arc::default()
+            } else {
+                self.guards.iter().map(SsE2l::memory).collect()
+            },
+            norton: if self.norton.is_empty() {
+                Arc::default()
+            } else {
+                self.norton.as_slice().into()
+            },
             norton_drives: self.circuit.norton_drives.clone(),
             reports: self.reports.iter().map(|(id, r)| (*id, *r)).collect(),
-            probes: self.current_probes.as_slice().into(),
+            probes: self.current_probes.0.clone(),
             stats: self.stats.clone(),
             conservation: self.conservation_stats,
         }
@@ -664,14 +722,29 @@ impl Simulator {
             &mut self.flight_record,
             crate::flight::FlightRecord::disabled(),
         );
-        *self = cp.attach(
+        let mut next = cp.attach(
             circuit,
             self.config.clone(),
             self.guards.clone(),
             self.lineage.clone(),
             state,
         );
-        self.flight_record = flight_record;
+        // Retain capacity only. Clear the logical lengths so even a
+        // changed modal layout sees freshly initialized padding. Derived
+        // plans, history rings and native state must start cold.
+        fn recycle<T>(v: &mut Vec<T>) -> Vec<T> {
+            v.clear();
+            std::mem::take(v)
+        }
+        let old = &mut self.scratch;
+        next.scratch.history = recycle(&mut old.history);
+        next.scratch.noise = recycle(&mut old.noise);
+        next.scratch.bias = recycle(&mut old.bias);
+        next.scratch.chord = recycle(&mut old.chord);
+        next.scratch.charge_defects = recycle(&mut old.charge_defects);
+        next.scratch.mid_charge = recycle(&mut old.mid_charge);
+        next.flight_record = flight_record;
+        *self = next;
     }
 
     /// The pool validates the root once per worker before dispatch.
@@ -894,6 +967,33 @@ fn transient_checkpoint_replays_a_falling_ramp_across_worker_counts() -> Result<
     }
     assert!(landed);
     assert!(live.voltage(out) > 0. && live.voltage(out) < 0.5);
+    Ok(())
+}
+
+#[test]
+fn invalid_turns_and_exhausted_counters_never_install() -> Result<()> {
+    let mut sim = Simulator::new(
+        crate::parse_netlist("R1 x 0 1\nC1 x 0 1u")?,
+        Config::default(),
+        vec![],
+        true,
+    )?;
+    let mut before = Vec::new();
+    sim.save_analog(&mut before)?;
+    let mut source = sim.worker_clone(&sim.checkpoint(&[])?)?;
+    for turns in [2, usize::MAX, 0] {
+        Arc::make_mut(&mut source.controller.alternating)[0] = turns;
+        if turns == 0 {
+            source.stats.accepted = u64::MAX;
+            source.stats.min_accepted = 0.;
+        }
+        let mut bad = Vec::new();
+        source.save_analog(&mut bad)?;
+        assert!(sim.restart_analog(&bad[..]).is_err());
+        let mut after = Vec::new();
+        sim.save_analog(&mut after)?;
+        assert_eq!(before, after);
+    }
     Ok(())
 }
 
