@@ -1,7 +1,7 @@
 //! Phase-sensitive power-wave scattering about a driven orbit.
 use super::super::RfPort;
 use super::pac::{Conversion, HbPacStats, PreparedConversion, SidebandAnalysis};
-use super::{phase, tangent::Tangent, Circuit, HarmonicBalance, Z};
+use super::{parallel, phase, tangent::Tangent, Circuit, HarmonicBalance, Z};
 use crate::{error, Node, Result, GROUND};
 
 /// Scattering from harmonic `k` to harmonic `h`. All matrices use registered
@@ -139,6 +139,16 @@ fn check_rectangular<T>(
 }
 
 impl Circuit {
+    // Keep parallelism at one level. Even a dense pattern here fits one
+    // 1024-entry BandSolves grain. Larger solves own the pool themselves.
+    fn hb_port_workers(&self, bands: usize) -> usize {
+        if self.core.init.len().saturating_pow(2) <= 1024 / bands {
+            self.workspace.lock().unwrap().workers.clamp(1, bands)
+        } else {
+            1
+        }
+    }
+
     /// Finite-offset HBSP at matched RF ports for `0 < offset_hz < f0/2`.
     /// The PAC grid is centered at the offset. Its +1 and -1 blocks carry
     /// the signal and conjugated image in the orbit's time coordinates.
@@ -233,13 +243,20 @@ impl Circuit {
         let dim = self.core.init.len();
         let mut stats = HbPacStats::default();
         let mut s = vec![vec![Z::default(); size]; size];
-        for (input_side, &input_band) in bands.iter().enumerate() {
-            for (q, port) in ports.iter().enumerate() {
-                let col = input_side * ports.len() + q;
-                let x = system.forward_at(input_band, &mut stats, |rhs| {
-                    port.hb_excite(self, rhs, Z::new(1., 0.));
+        let workers = self.hb_port_workers(system.frequencies().count()).min(size);
+        let mut batch = vec![(Vec::new(), HbPacStats::default()); workers];
+        for start in (0..size).step_by(workers) {
+            let columns = &mut batch[..workers.min(size - start)];
+            parallel(columns, workers, 1, |i, (x, work)| {
+                let col = start + i;
+                *x = system.forward_at(bands[col / ports.len()], work, |rhs| {
+                    ports[col % ports.len()].hb_excite(self, rhs, Z::new(1., 0.));
                 })?;
-                system.check_tail(&x, f0)?;
+                system.check_tail(x, f0)
+            })?;
+            for (i, (x, _)) in columns.iter_mut().enumerate() {
+                let x = std::mem::take(x);
+                let col = start + i;
                 for (output_side, &band) in bands.iter().enumerate() {
                     let block = &x[band * dim..(band + 1) * dim];
                     for (p, out) in ports.iter().enumerate() {
@@ -254,7 +271,12 @@ impl Circuit {
                 }
             }
         }
-        let frequencies: Vec<_> = system.frequencies().collect();
+        for (_, work) in batch {
+            stats.products += work.products;
+            stats.iterations += work.iterations;
+            stats.factor_nnz = work.factor_nnz;
+        }
+        let frequencies = band_frequencies(system);
         Ok(HbSpFullPoint {
             stats,
             bands: sidebands
@@ -307,32 +329,51 @@ impl Circuit {
             })
             .collect();
         let j = Z::new(0., 1.);
-        for (q, port) in ports.iter().enumerate() {
-            // Match port_sweep's half-unit incident wave. The differential
-            // Norton column is 1/sqrt(Zq) and readout doubles V/sqrt(Zp).
-            let excite = |incident: Z| {
-                let mut rhs = vec![vec![Z::default(); self.core.init.len()]; orbit.harmonics.len()];
+        let phases: Vec<_> = (1..orbit.harmonics.len())
+            .map(|h| {
+                (
+                    phase((input_harmonic as f64 - h as f64) * angle),
+                    phase(-((h + input_harmonic) as f64) * angle),
+                )
+            })
+            .collect();
+        // A quadrature pair shares the tangent, but each solve owns its RHS.
+        let workers = self
+            .hb_port_workers(orbit.harmonics.len())
+            .min(2 * ports.len());
+        let width = workers.div_ceil(2);
+        let mut solutions = vec![super::Spectrum::new(); 2 * width];
+        for start in (0..ports.len()).step_by(width) {
+            let batch = &mut solutions[..2 * width.min(ports.len() - start)];
+            parallel(batch, workers, 1, |i, result| {
+                let port = ports[start + i / 2];
+                let incident = if i % 2 == 0 { Z::new(1., 0.) } else { j };
+                let mut rhs = std::mem::take(result);
+                for band in &mut rhs {
+                    band.fill(Z::default());
+                }
+                super::resize_rows(&mut rhs, orbit.harmonics.len(), self.core.init.len());
                 port.hb_excite(self, &mut rhs[input_harmonic], incident);
-                tangent.solve(rhs)
-            };
-            let u = excite(Z::new(1., 0.))?;
-            let v = excite(j)?;
-            for point in &mut points {
-                let h = point.output_harmonic;
-                let direct_phase = phase((input_harmonic as f64 - h as f64) * angle);
-                let conjugate_phase = phase(-((h + input_harmonic) as f64) * angle);
-                for (p, out) in ports.iter().enumerate() {
-                    let incident = f64::from(p == q && h == input_harmonic);
-                    let u = out.hb_wave_sum(&u[h]) - Z::new(incident, 0.);
-                    let v = out.hb_wave_sum(&v[h]) - j * incident;
-                    let s = (u - j * v) * 0.5;
-                    let t = (u + j * v) * 0.5;
-                    point.s[p][q] = s;
-                    point.t[p][q] = t;
-                    point.s0[p][q] = s * direct_phase;
-                    point.t0[p][q] = t * conjugate_phase;
-                    if !point.s0[p][q].is_finite() || !point.t0[p][q].is_finite() {
-                        return Err(error("non-finite HB hot port response"));
+                *result = tangent.solve(rhs)?;
+                Ok(())
+            })?;
+            for (i, [u, v]) in batch.as_chunks::<2>().0.iter().enumerate() {
+                let q = start + i;
+                for (point, &(direct_phase, conjugate_phase)) in points.iter_mut().zip(&phases) {
+                    let h = point.output_harmonic;
+                    for (p, out) in ports.iter().enumerate() {
+                        let incident = f64::from(p == q && h == input_harmonic);
+                        let u = out.hb_wave_sum(&u[h]) - Z::new(incident, 0.);
+                        let v = out.hb_wave_sum(&v[h]) - j * incident;
+                        let s = (u - j * v) * 0.5;
+                        let t = (u + j * v) * 0.5;
+                        point.s[p][q] = s;
+                        point.t[p][q] = t;
+                        point.s0[p][q] = s * direct_phase;
+                        point.t0[p][q] = t * conjugate_phase;
+                        if !point.s0[p][q].is_finite() || !point.t0[p][q].is_finite() {
+                            return Err(error("non-finite HB hot port response"));
+                        }
                     }
                 }
             }
@@ -342,10 +383,37 @@ impl Circuit {
 }
 
 fn check_offset(f0: f64, hz: f64) -> Result<()> {
-    if !(hz > 0. && hz < f0 * 0.5) {
+    if !(f0.is_finite() && hz > 0. && hz < f0 * 0.5) {
         return Err(error("HBSP requires 0 < offset_hz < f0/2"));
     }
     Ok(())
+}
+
+fn band_frequencies(system: &Conversion) -> [f64; 2 * super::MAX_HARMONICS + 1] {
+    let mut frequencies = [0.; 2 * super::MAX_HARMONICS + 1];
+    for (out, hz) in frequencies.iter_mut().zip(system.frequencies()) {
+        *out = hz;
+    }
+    frequencies
+}
+
+// Keep only indices into the already budgeted output. Repeated frequencies
+// need owned rows but no new factors, Krylov solves or tail checks.
+fn sweep_offsets<T: Clone>(offsets: &[f64], solve: impl Fn(f64) -> Result<T>) -> Result<Vec<T>> {
+    if offsets.windows(2).all(|w| w[0] < w[1]) {
+        return offsets.iter().copied().map(solve).collect();
+    }
+    let mut seen = std::collections::BTreeMap::new();
+    let mut points: Vec<T> = Vec::with_capacity(offsets.len());
+    for &hz in offsets {
+        let i = *seen.entry(hz.to_bits()).or_insert(points.len());
+        points.push(if i == points.len() {
+            solve(hz)?
+        } else {
+            points[i].clone()
+        });
+    }
+    Ok(points)
 }
 
 impl HbSpPlan<'_> {
@@ -385,11 +453,9 @@ impl HbSpPlan<'_> {
             for p in &mut points {
                 p.s = rows.iter().map(|&r| std::mem::take(&mut p.s[r])).collect();
             }
-            return Ok(points);
-        }
-        offsets
-            .iter()
-            .map(|&hz| {
+            Ok(points)
+        } else {
+            sweep_offsets(offsets, |hz| {
                 check_offset(self.f0, hz)?;
                 SidebandAnalysis::Scattering.check_center(self.f0, hz, self.k)?;
                 let system = self.prepared.at_center(self.circuit, self.f0, self.k, hz)?;
@@ -421,7 +487,7 @@ impl HbSpPlan<'_> {
                         }
                     }
                 }
-                let frequencies: Vec<_> = system.frequencies().collect();
+                let frequencies = band_frequencies(&system);
                 Ok(HbSpFullPoint {
                     stats,
                     s,
@@ -435,10 +501,10 @@ impl HbSpPlan<'_> {
                         .collect(),
                 })
             })
-            .collect()
+        }
     }
 
-    fn sweep_points<T>(
+    fn sweep_points<T: Clone>(
         &self,
         offsets: &[f64],
         sidebands: &[i32],
@@ -451,15 +517,12 @@ impl HbSpPlan<'_> {
             check_offset(self.f0, hz)?;
             SidebandAnalysis::Scattering.check_center(self.f0, hz, self.k)?;
         }
-        offsets
-            .iter()
-            .map(|&hz| {
-                let system = self.prepared.at_center(self.circuit, self.f0, self.k, hz)?;
-                self.circuit
-                    .hb_sp_readout(&system, self.f0, sidebands, &bands)
-                    .map(&point)
-            })
-            .collect()
+        sweep_offsets(offsets, |hz| {
+            let system = self.prepared.at_center(self.circuit, self.f0, self.k, hz)?;
+            self.circuit
+                .hb_sp_readout(&system, self.f0, sidebands, &bands)
+                .map(&point)
+        })
     }
 }
 

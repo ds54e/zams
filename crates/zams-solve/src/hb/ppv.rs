@@ -1,7 +1,7 @@
 //! The periodic timing adjoint of an autonomous, lumped HB solution.
 use super::*;
 use crate::floquet::PhaseDiffusion;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Residual-row perturbation projection vector (PPV), normalized in time units.
 /// An injected current advances the oscillator clock by v1(t)^T i(t) dt.
@@ -79,40 +79,48 @@ fn bordered_order(k: usize, dim: usize) -> Result<usize> {
 // Assemble the transpose in real, independent Fourier coordinates. For l>0
 // both +l and -l change when Re(X_l) or Im(X_l) changes. Each output bin h
 // differentiates charge at its own frequency, including for time-varying C.
-fn bordered_transpose(jacs: &[Jacobian], b: &[Vec<Z>], x: &[Vec<Z>], omega: f64) -> Result<Matrix> {
-    let k = x.len() - 1;
-    let dim = x[0].len();
-    let order = bordered_order(k, dim)?;
-    let size = order - 1;
-    let mut matrix = harmonic_transpose(jacs, k, omega, false);
-    let (slot, tangent) = phase_border(x)?;
+fn bordered_transpose(jacs: &[Jacobian], b: &[Vec<Z>], border: (usize, f64), omega: f64) -> Matrix {
+    let mut matrix = harmonic_transpose(jacs, b.len() - 1, omega, false);
+    let size = matrix.dim() - 1;
+    let (slot, tangent) = border;
     matrix.add(slot, size, tangent.recip());
     for (i, v) in pack(b).into_iter().enumerate() {
         matrix.add(size, i, v);
     }
-    Ok(matrix)
+    matrix
 }
 
 fn harmonic_transpose(jacs: &[Jacobian], k: usize, omega: f64, charge: bool) -> Matrix {
     let dim = jacs[0].0.dim();
     let mut matrix = Matrix::new((2 * k + 1) * dim + 1);
     let re = |h: usize| (2 * h).saturating_sub(1) * dim;
+    let mut seen = vec![usize::MAX; dim];
+    let mut cols = Vec::new();
+    let mut g = vec![Z::default(); jacs.len()];
+    let mut c = g.clone();
     for row in 0..dim {
-        let cols: BTreeSet<_> = jacs
-            .iter()
-            .flat_map(|(g, c)| g.row(row).iter().chain(c.row(row)).map(|&(col, _)| col))
-            .collect();
-        for col in cols {
-            let coefficients = |charge| {
-                let mut a: Vec<_> = jacs
-                    .iter()
-                    .map(|(g, c)| Z::new(if charge { c } else { g }.get(row, col), 0.))
-                    .collect();
-                fft(&mut a, false);
-                a
-            };
-            let g = coefficients(false);
-            let c = coefficients(true);
+        // Stamps can move between phases. Form the union once per row.
+        cols.clear();
+        for (flow, cap) in jacs {
+            for &(col, _) in flow.row(row).iter().chain(cap.row(row)) {
+                if seen[col] != row {
+                    seen[col] = row;
+                    cols.push(col);
+                }
+            }
+        }
+        cols.sort_unstable();
+        for &col in &cols {
+            for (i, (flow, cap)) in jacs.iter().enumerate() {
+                if !charge {
+                    g[i] = Z::new(flow.get(row, col), 0.);
+                }
+                c[i] = Z::new(cap.get(row, col), 0.);
+            }
+            if !charge {
+                fft(&mut g, false);
+            }
+            fft(&mut c, false);
             for h in 0..=k {
                 let coeff = |index: usize| {
                     if charge {
@@ -160,7 +168,7 @@ fn phase_border(x: &[Vec<Z>]) -> Result<(usize, f64)> {
     } else {
         (dim + i, -z.im)
     };
-    if !tangent.recip().is_finite() {
+    if !tangent.is_finite() || !tangent.recip().is_finite() {
         return Err(error("autonomous HB requires a nonzero fundamental"));
     }
     Ok((slot, tangent))
@@ -174,10 +182,10 @@ fn iterative_adjoint(
     system: &System,
     mut jacs: Vec<Jacobian>,
     b: &[Vec<Z>],
-    x: &[Vec<Z>],
+    (slot, tangent): (usize, f64),
 ) -> Result<(Spectrum, f64)> {
-    let dim = x[0].len();
-    let mut blocks = Blocks::new(&jacs[0].0, x.len())?;
+    let dim = b[0].len();
+    let mut blocks = Blocks::new(&jacs[0].0, b.len())?;
     system.factor(&mut blocks, &jacs)?;
     // Form I + P*(J - mean J) so large constant LC terms cancel
     // before transforms instead of after an ill-conditioned band solve.
@@ -201,18 +209,17 @@ fn iterative_adjoint(
     }
     let norm = |v: &[f64]| v.iter().fold(0_f64, |r, a| r.hypot(*a));
     let r = norm(&row);
-    let (slot, tangent) = phase_border(x)?;
     let mut g = vec![0.; n];
     g[slot] = 0.5 / tangent;
-    let mut col = unpack(&g, dim);
-    precondition(&mut col);
-    let col = pack(&col);
+    let mut result = unpack(&g, dim);
+    precondition(&mut result);
+    pack_into(&result, &mut g);
+    let col = g;
     let c = norm(&col);
     if !(r > 0. && c > 0. && r.is_finite() && c.is_finite()) {
         return Err(error("singular HB adjoint border"));
     }
     let mut input = Spectrum::new();
-    let mut result = vec![vec![Z::default(); dim]; x.len()];
     let mut grid = PhaseGrid::default();
     let mut rhs = vec![0.; n + 1];
     rhs[n] = 1.;
@@ -234,11 +241,30 @@ fn iterative_adjoint(
         }
         out[n] = row.iter().zip(v).map(|(a, w)| (a / r) * w).sum();
     })?;
-    let mut ppv = unpack(&solution[..n], dim);
-    for a in ppv.iter_mut().flatten() {
+    unpack_into(&solution[..n], dim, &mut input);
+    for a in input.iter_mut().flatten() {
         *a = *a * r.recip();
     }
-    Ok((ppv, solution[n] / r / c))
+    Ok((input, solution[n] / r / c))
+}
+
+// Real part of fft's odd-grid inverse, in increasing input-bin order.
+// The gap between +K and -K is padding. Adding its zero terms cannot
+// change a sum started at +0, even when the terms have a negative sign.
+fn synthesize_odd(x: &[Vec<Z>], samples: &mut [Vec<f64>], roots: &[Z]) {
+    let n = roots.len();
+    let k = x.len() - 1;
+    for (i, state) in samples.iter_mut().enumerate() {
+        state.fill(0.);
+        for h in (0..=k).chain(n - k..n) {
+            let w = roots[h * i % n];
+            let band = &x[h.min(n - h)];
+            for (s, &z) in state.iter_mut().zip(band) {
+                let z = if h > k { z.conj() } else { z };
+                *s += (z * w).re;
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -326,29 +352,76 @@ impl Circuit {
         {
             return Err(error("invalid autonomous HB orbit"));
         }
-        bordered_order(k, dim)?;
+        let order = bordered_order(k, dim)?;
+        let border = phase_border(x)?;
         let n = 2 * pac::conversion_grid(k);
         let system = self.autonomous_system(bias, omega, k, n)?;
         let mut b = vec![vec![Z::default(); dim]; n / 2 + 1];
-        let mut e = system.evaluate_grid(x, 0., SampleMode::Newton, n, n / 2, Some(&mut b))?;
+        let mut grid = PhaseGrid::default();
+        let samples = system.phase_samples(x, 0., SampleMode::Newton, n, &mut grid)?;
+        let mut e = system.balance_samples(x, 0., n / 2, Some(&mut b), samples, &mut grid)?;
         if scaled_peak(&e.residual, &e.scale, &e.roundoff, omega, 1e-6) > 1. {
             return Err(error("unresolved autonomous HB orbit residual"));
         }
         let ncheck = 2 * n + 1;
-        let check = system.evaluate_grid(x, 0., SampleMode::Verify, ncheck, ncheck / 2, None)?;
+        grid.residual = e.residual;
+        grid.spare.scale = e.scale;
+        grid.spare.roundoff = e.roundoff;
+        // Newton and Verify compute identical scales. Retain the coprime
+        // stamps for C*x_dot only on small nonlinear problems. Larger ones
+        // keep streaming, and linear storage needs just one base stamp.
+        let constant = self.traits().can_prove_clear();
+        let retain = !constant && dim.saturating_pow(2) <= (1 << 19) / ncheck;
+        let mode = if retain {
+            SampleMode::Newton
+        } else {
+            SampleMode::Verify
+        };
+        let samples = system.phase_samples(x, 0., mode, ncheck, &mut grid)?;
+        let check = system.balance_samples(x, 0., ncheck / 2, None, samples, &mut grid)?;
         if scaled_peak(&check.residual, &check.scale, &check.roundoff, omega, 1e-6) > 1. {
             return Err(error(
                 "unresolved autonomous HB orbit residual on coprime grid",
             ));
         }
+        let roots: Vec<_> = (0..ncheck)
+            .map(|i| phase(TAU * i as f64 / ncheck as f64))
+            .collect();
+        synthesize_odd(&time_derivative(x, omega), &mut grid.flow, &roots);
+        for (i, rate) in grid.flow.iter().enumerate() {
+            let stamp;
+            let c = if constant {
+                &e.jacobians[0].1
+            } else if retain {
+                &check.jacobians[i].1
+            } else {
+                stamp = system.workers[0].transient_jacobians(0., &grid.states[i])?;
+                &stamp.1
+            };
+            grid.states[i].clear();
+            grid.states[i].extend(c.product_rows(rate));
+        }
+        drop(check.jacobians);
+        let scratch = std::cell::RefCell::new(grid.flow.into_iter().next().unwrap());
+        let last = x
+            .iter()
+            .rposition(|v| v.iter().any(|&z| z != Z::default()))
+            .unwrap();
         let mesh = stability::check_autonomous(
             &e.jacobians,
             &self.capacitor_shunts(),
             orbit.frequency_hz,
             refine_margin,
             |theta| {
-                let mut state: Vec<_> = x[0].iter().map(|z| z.re).collect();
+                let mut state = scratch.borrow_mut();
+                for (s, z) in state.iter_mut().zip(&x[0]) {
+                    *s = z.re;
+                }
                 for (h, band) in x.iter().enumerate().skip(1) {
+                    // A zero term could change -0 to +0 at a device input.
+                    if h > last && !state.iter().any(|v| v.to_bits() == (-0_f64).to_bits()) {
+                        break;
+                    }
                     let rotation = phase(h as f64 * theta);
                     for (value, z) in state.iter_mut().zip(band) {
                         *value += 2. * (rotation * *z).re;
@@ -360,13 +433,13 @@ impl Circuit {
         // Preserve the established rounding of small high-Q reference
         // problems. Unresolved pairs also need the assembled pencil.
         let deflate = matches!(mesh, stability::AutonomousMesh::UnresolvedPair);
-        if deflate && bordered_order(k, dim)? > 2048 {
+        if deflate && order > 2048 {
             return Err(error(
                 "autonomous transverse Floquet deflation exceeds order limit",
             ));
         }
-        let (v1, mu) = if bordered_order(k, dim)? <= 128 || deflate {
-            let matrix = bordered_transpose(&e.jacobians, &b[..=k], x, omega)?;
+        let (v1, mu) = if order <= 128 || deflate {
+            let matrix = bordered_transpose(&e.jacobians, &b[..=k], border, omega);
             let mut rhs = vec![0.; matrix.dim()];
             *rhs.last_mut().unwrap() = 1.;
             let (mut w, _) =
@@ -386,26 +459,17 @@ impl Circuit {
             }
             (v1, mu)
         } else {
-            iterative_adjoint(&system, std::mem::take(&mut e.jacobians), &b[..=k], x)?
+            iterative_adjoint(&system, std::mem::take(&mut e.jacobians), &b[..=k], border)?
         };
         if !mu.is_finite() || mu.abs() > 1e-9 {
             return Err(error(format!(
                 "unresolved autonomous HB phase multiplier {mu:e}"
             )));
         }
-        let xdot = time_derivative(x, omega);
-        let states = synthesize(x, ncheck);
-        let rates = synthesize(&xdot, ncheck);
-        let weights = synthesize(&v1, ncheck);
+        synthesize_odd(&v1, &mut grid.charge, &roots);
         let mut normalization_error = 0_f64;
-        for ((state, rate), weight) in states.iter().zip(rates).zip(weights) {
-            let (_, c) = system.workers[0].transient_jacobians(0., state)?;
-            let norm: f64 = c
-                .product(&rate)
-                .iter()
-                .zip(weight)
-                .map(|(q, w)| q * w)
-                .sum();
+        for (rate, weight) in grid.states.iter().zip(&grid.charge) {
+            let norm: f64 = rate.iter().zip(weight).map(|(q, w)| q * w).sum();
             if !norm.is_finite() || (norm - 1.).abs() > 1e-6 {
                 return Err(error(format!(
                     "unresolved autonomous HB PPV normalization {norm:e}"
@@ -420,6 +484,9 @@ impl Circuit {
                     .map_err(|e| error(format!("autonomous transverse Floquet deflation: {e}")))?
             }
         };
+        if !(transverse_margin > 0. && transverse_margin <= 1. && transverse_radius.is_finite()) {
+            return Err(error("unresolved autonomous transverse Floquet margin"));
+        }
         let mut source_sensitivities = BTreeMap::new();
         for (name, source) in &self.core.named_sources {
             let (p, n) = self.source_rows(source.index);
@@ -466,9 +533,11 @@ impl Circuit {
             let states = synthesize(&shifted_harmonics(&orbit.harmonics, shift), n);
             let weights = synthesize(&shifted_harmonics(&ppv.harmonics, shift), n);
             let mut power = 0.;
+            let mut local = Vec::new();
             for (i, (x, w)) in states.iter().zip(weights).enumerate() {
                 for device in &self.core.devices {
-                    let local = super::super::terminal_bias(device.0.as_ref(), x);
+                    local.clear();
+                    local.extend(device.0.nodes().iter().map(|&n| crate::voltage(x, n)));
                     if !device.flicker_sources(&local, x.len())?.is_empty() {
                         return Err(error(
                             "autonomous HB PNoise does not support declared 1/f flicker noise",
@@ -505,6 +574,32 @@ impl Circuit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn coprime_synthesis_matches_full_dft_words() {
+        for k in [1, 4, 8, 16, 31] {
+            let n = 4 * pac::conversion_grid(k) + 1;
+            let roots: Vec<_> = (0..n).map(|i| phase(TAU * i as f64 / n as f64)).collect();
+            let x: Spectrum = (0..=k)
+                .map(|h| {
+                    vec![
+                        phase(h as f64 * 0.73),
+                        Z::new(-0., 0.),
+                        Z::new(f64::from_bits(h as u64), -0.),
+                    ]
+                })
+                .collect();
+            let mut actual = vec![vec![1.; 3]; n];
+            synthesize_odd(&x, &mut actual, &roots);
+            for (a, b) in actual
+                .iter()
+                .flatten()
+                .zip(synthesize(&x, n).iter().flatten())
+            {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+
     #[test]
     fn limits_coupled_order_including_border() {
         assert_eq!(bordered_order(31, 32).unwrap(), 2017);
