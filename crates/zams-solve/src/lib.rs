@@ -2,6 +2,7 @@
 //! potentials volts and terminal currents positive into the device.
 pub mod adjoint;
 pub mod aging;
+pub mod array_dormancy;
 #[doc(hidden)]
 pub mod benchmarks;
 mod branch_pool;
