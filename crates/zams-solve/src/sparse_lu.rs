@@ -27,6 +27,21 @@ use std::fmt::Write;
 use std::ops::Range;
 use std::sync::Arc;
 
+impl HelixLu {
+    pub(crate) fn newton_plan_with_ordering(
+        a: &CscPattern,
+        policy: ordering::OrderingPolicy,
+    ) -> Result<Arc<Symbolic>> {
+        if policy == ordering::OrderingPolicy::AmdDefault {
+            return Self::newton_plan(a);
+        }
+        // A zero stamp declines weighted matching. Keep only the immutable
+        // schedule, independent of the worker and its first Newton bias.
+        let (lu, _) = Self::analyze_with_ordering(a, &vec![0.; a.row_idx.len()], 1, policy)?;
+        Ok(lu.symbolic)
+    }
+}
+
 const NONE: usize = usize::MAX;
 use crate::policy::LU_PIVOT_TOL as PIVOT_TOL;
 pub(crate) use crate::policy::LU_REPIVOT_ITER as REPIVOT_ITER;

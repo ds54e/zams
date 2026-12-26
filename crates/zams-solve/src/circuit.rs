@@ -3853,6 +3853,7 @@ impl CircuitBuilder {
             trapped_flux: Vec::new(),
             floating_jump: None,
             sparse_lu_mode: Default::default(),
+            ordering_policy: Default::default(),
             linear_capacity: 1,
             linear_landing: false,
             spd_ldlt: false,
@@ -3992,6 +3993,7 @@ struct NumericalPlans {
     series_gmin: std::sync::OnceLock<Option<Arc<[Node]>>>,
     dc_blocks: std::sync::OnceLock<Result<Arc<dc::Blocks>>>,
     newton_plan: std::sync::OnceLock<Result<crate::linear::NewtonPlan>>,
+    ordered_plans: [std::sync::OnceLock<Arc<factors::NewtonSlot>>; 2],
     condense_plan: std::sync::OnceLock<Option<Arc<condense::Plan>>>,
     tral_condense_plan: std::sync::OnceLock<Option<Arc<condense::Plan>>>,
     tral_chord_columns: std::sync::OnceLock<bool>,
@@ -4375,6 +4377,7 @@ pub struct Circuit {
     pub(crate) floating_jump: Option<f64>,
     pub(crate) hb_transient_control: Option<&'static str>,
     pub(crate) sparse_lu_mode: crate::SparseLuMode,
+    pub(crate) ordering_policy: crate::OrderingPolicy,
     pub(crate) linear_capacity: usize,
     linear_landing: bool,
     pub(crate) spd_ldlt: bool,
@@ -12288,23 +12291,35 @@ impl Workspace {
         // Positive transient coefficients always use the same frozen
         // pattern (including the floating-row projection). Keep linear
         // numeric matching separate from nonlinear symbolic matching.
+        let ordered = self.sparse.ordered.is_some() && eq.positive_transient();
         let linear_sparse = !nonlinear
+            && !ordered
             && matches!(eq, Equation::Transient(k, _) if k > 0.)
             && lu_mode == crate::SparseLuMode::CrossStageRefactor
             && (a.dim() > DENSE_MAX || matches!(plan, Backend::Sparse))
             && !requires_numeric_dispatch(plan, a);
-        let sparse = self.use_cached_sparse(a, plan, nonlinear, jump);
+        let sparse = self.use_cached_sparse(a, plan, nonlinear || ordered, jump);
         let refresh_linear = linear_sparse && self.sparse.take_linear_refresh();
         let cache = &mut self.sparse.sparse[usize::from(jump)];
+        let auxiliary = self.sparse.ordered.is_some() && !ordered;
+        let (cache, linear_lu, order) = match &mut self.sparse.ordered {
+            Some(o) if auxiliary => (if jump { cache } else { &mut o.dc }, &mut o.linear_lu, None),
+            order => (cache, &mut self.sparse.linear_lu, order.as_deref()),
+        };
         // On the first iteration re-run dispatch for patterns where the star
         // or Schur decision depends on numerical values. A speculative solve
         // may previously have selected a sparse fallback for the same pattern.
         let dispatch_again = sparse && iter == 0 && requires_numeric_dispatch(plan, a);
         // A dense retry can promote the normal pattern mid-stage. Like a
         // new jump pattern, it needs symbolic analysis and fresh pivots.
-        let new_pattern = cache.is_none();
+        let new_pattern = cache.is_none()
+            || (ordered && cache.as_ref().is_some_and(|c| &c.backend != plan));
         if sparse && (jump || new_pattern) && !requires_numeric_dispatch(plan, a) {
-            CachedNewtonLu::prepare(cache, a, plan, self.workers, &Default::default())?;
+            if let Some(order) = order {
+                CachedNewtonLu::prepare(cache, a, plan, self.workers, order.plan(a))?;
+            } else {
+                CachedNewtonLu::prepare(cache, a, plan, self.workers, &Default::default())?;
+            }
         }
         if linear_sparse {
             // Keep the schedule through failed trials. Loading a failed stamp
@@ -12433,7 +12448,9 @@ impl Workspace {
                         .solve_checked_with_policy(a, &self.rhs, y, policy)
                 };
                 self.timing.lu_solve_time += start.elapsed();
-                self.sparse.full_direct_solved = csc.is_some() && result.is_ok();
+                if !auxiliary {
+                    self.sparse.full_direct_solved = csc.is_some() && result.is_ok();
+                }
                 return result;
             }
         }
@@ -12449,7 +12466,7 @@ impl Workspace {
             && self.drivers.is_empty()
             && (cached_tran
                 || matches!(eq, Equation::Dc(terms) if terms.swept.is_some() && terms.clean()));
-        if let Some(mut previous) = self.sparse.linear_lu.take() {
+        if let Some(mut previous) = linear_lu.take() {
             if cache_linear && previous.matches(a, plan, self.workers) {
                 let start = Instant::now();
                 let _stage = crate::profiling::Stage::Solve.enter();
@@ -12461,7 +12478,7 @@ impl Workspace {
                 self.timing.lu_solve_time += start.elapsed();
                 if let Ok((x, mut metrics)) = result {
                     metrics.reused_factor = true;
-                    self.sparse.linear_lu = Some(previous);
+                    *linear_lu = Some(previous);
                     return Ok((x, metrics));
                 }
                 // Repeat ordinary dispatch, including its sparse retry.
@@ -12598,7 +12615,7 @@ impl Workspace {
                 updates: LuUpdates::default(),
             }));
         } else if cache_linear && !solution.1.sparse_fallback {
-            self.sparse.linear_lu = Some(Box::new(CachedLinearLu {
+            *linear_lu = Some(Box::new(CachedLinearLu {
                 values: fact
                     .sparse_numeric()
                     .is_none()
@@ -17772,6 +17789,12 @@ impl Circuit {
         stop: &AtomicBool,
     ) -> std::result::Result<(Vec<f64>, StageReport), StageFailure> {
         let mut w = self.workspace.lock().unwrap();
+        let ordered = self.ordering_policy != crate::OrderingPolicy::AmdDefault;
+        if (ordered || w.sparse.ordered.is_some()) && w.sparse.select_ordering(self) {
+            w.stage_tangent = None;
+            *factors = None;
+        }
+        let auxiliary = ordered && !eq.positive_transient();
         w.floating_groups.clear();
         w.interior_full_newton = self.interior_full_newton(w.fast_solve);
         // A failed stage can leave a correction that was never accepted.
@@ -17802,7 +17825,7 @@ impl Circuit {
         );
         let mut gate = w.stage_tangent.as_ref().map(|c| c.gate).unwrap_or_default();
         let mut entry_outcome = None;
-        let carried = w.stage_tangent.take().filter(|c| c.armed);
+        let carried = if auxiliary { None } else { w.stage_tangent.take().filter(|c| c.armed) };
         if carried.is_some() {
             // A pivoted full solve certifies chords only within its own stage.
             // Require reuse_stage on the full CSC across the stage boundary.
@@ -17816,8 +17839,11 @@ impl Circuit {
             _ => backend,
         };
         let nonlinear = self.traits().nonlinear();
-        let linear_key = w.prepare_linear_stage(self, eq, plan);
-        let mutual_key = w.sparse.mutual_key.take();
+        let (linear_key, mutual_key) = if auxiliary {
+            (None, None)
+        } else {
+            (w.prepare_linear_stage(self, eq, plan), w.sparse.mutual_key.take())
+        };
         // UIC source impulses replace nodal charge constraints with KVL
         // and any floating supernode totals. Recover finite branch currents
         // from differentiated KCL in the same solve.
@@ -17828,20 +17854,27 @@ impl Circuit {
             _ => (eq, None),
         };
         let fixed_sparse = w.use_cached_sparse(&w.matrix, plan, nonlinear, false)
-            && !requires_numeric_dispatch(plan, &w.matrix);
+            && !requires_numeric_dispatch(plan, &w.matrix)
+            && !(auxiliary && matches!(eq, Equation::Transient(..)));
         if fixed_sparse && !matches!(eq, Equation::Jump(..)) {
             let Workspace {
                 matrix,
-                sparse: FactorCaches { sparse, .. },
+                sparse: FactorCaches { sparse, ordered, .. },
                 workers,
                 ..
             } = &mut *w;
+            let amd = &self.core.plans.newton_plan;
+            let (cache, shared) = match ordered {
+                Some(o) if auxiliary => (&mut o.dc, amd),
+                Some(o) => (&mut sparse[0], o.plan(matrix)),
+                None => (&mut sparse[0], amd),
+            };
             CachedNewtonLu::prepare(
-                &mut sparse[0],
+                cache,
                 matrix,
                 plan,
                 *workers,
-                &self.core.plans.newton_plan,
+                shared,
             )?;
         }
         let direct = fixed_sparse && matches!(eq, Equation::Transient(..)) && w.shorts.is_empty();
@@ -17960,7 +17993,7 @@ impl Circuit {
                     analysis: Analysis::from_tran(!matches!(eq, Equation::Dc(_))),
                 };
                 let start = Instant::now();
-                if w.sparse.has_linear_stamp() {
+                if !auxiliary && w.sparse.has_linear_stamp() {
                     if let Some(solution) = w.solve_linear_stage(self, t, eq) {
                         return Ok(Break(solution));
                     }
@@ -20169,6 +20202,10 @@ impl DcTerms {
     }
 }
 impl<'a> Equation<'a> {
+    fn positive_transient(self) -> bool {
+        matches!(self, Self::Transient(k, _) if k > 0.)
+    }
+
     // Only nonlinear DC and transient Newton have an independent KCL
     // test. Fast transient chords also require an unlimited endpoint check.
     fn rank_policy(self, nonlinear: bool, fast: bool, iteration: Option<usize>) -> RankPolicy {

@@ -8,11 +8,33 @@ use super::{
     Workspace, DENSE_MAX,
 };
 use crate::sparse_lu::{ldl, stale_lu_gmres::Krylov, LuStats, SparseLuMode};
+use crate::OrderingPolicy;
 use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
 
+pub(super) type NewtonSlot = std::sync::OnceLock<Result<crate::linear::NewtonPlan>>;
+
+// Only opt-in workspaces need a separate normal AMD factor for DC. The
+// positive transient factor always lives in sparse[0], Jump in sparse[1].
+#[derive(Debug)]
+pub(super) struct OrderedFactors {
+    policy: OrderingPolicy,
+    shared: Arc<NewtonSlot>,
+    pub(super) dc: Option<CachedNewtonLu>,
+    pub(super) linear_lu: Option<Box<CachedLinearLu>>,
+}
+
+impl OrderedFactors {
+    pub(super) fn plan(&self, a: &Matrix) -> &NewtonSlot {
+        self.shared
+            .get_or_init(|| crate::linear::NewtonPlan::analyze_with_ordering(a, self.policy));
+        &self.shared
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct FactorCaches {
+    pub(super) ordered: Option<Box<OrderedFactors>>,
     pub(super) max_spd_error: f64,
     pub(super) spd_hits: u64,
     pub(super) spd_retries: u64,
@@ -46,9 +68,42 @@ struct StaleLu {
 }
 
 impl FactorCaches {
+    pub(super) fn select_ordering(&mut self, circuit: &Circuit) -> bool {
+        use OrderingPolicy::*;
+        let policy = circuit.ordering_policy;
+        let shared = match policy {
+            AmdDefault => None,
+            NestedDissection => Some(0),
+            AutoPex => Some(1),
+        }
+        .map(|i| circuit.core.plans.ordered_plans[i].get_or_init(Arc::default));
+        match (&self.ordered, shared) {
+            (None, None) => return false,
+            (Some(o), Some(slot)) if Arc::ptr_eq(&o.shared, slot) => return false,
+            _ => {}
+        }
+        self.drop_linear_factors(); // Drain LU updates before retiring the active factor.
+        self.sparse[0] = None;
+        self.clear_stale_seed();
+        self.invalidate_direct_solve();
+        self.partition_lu = None;
+        self.ordered = shared.map(|slot| {
+            Box::new(OrderedFactors {
+                policy,
+                shared: slot.clone(),
+                dc: None,
+                linear_lu: None,
+            })
+        });
+        true
+    }
+
     /// Collect the counters of every live Newton factor. Call this before
     /// anything that can drop one. It never touches numeric state.
     pub(super) fn flush_lu_updates(&mut self) {
+        if let Some(dc) = self.ordered.as_mut().and_then(|o| o.dc.as_mut()) {
+            dc.flush_updates(&mut self.lu_updates);
+        }
         let slots = self.linear.protected.iter_mut();
         let slots = slots.chain(std::iter::once(&mut self.linear.scratch));
         let live = self.sparse.iter_mut().chain(slots.map(|s| &mut s.lu));
@@ -79,11 +134,13 @@ impl FactorCaches {
     // Both slot maps are live and immutable. A different circuit or a
     // value-dependent dispatch can leave a different map or no sparse LU.
     fn check_stale_pattern(&mut self, core: &Core) {
+        let amd = &core.plans.newton_plan;
+        let shared = self.ordered.as_ref().map_or(amd, |o| &o.shared);
         let Some(old) = &mut self.sparse[0] else {
             return;
         };
         if !matches!(
-            (core.plans.newton_plan.get(), old.factorization.sparse_numeric()),
+            (shared.get(), old.factorization.sparse_numeric()),
             (Some(Ok(plan)), Some(lu)) if std::ptr::eq(&**lu.csr_to_csc(), plan.slots().1)
         ) {
             self.invalidate_stale_lu();
@@ -106,6 +163,10 @@ impl FactorCaches {
         self.clear_stale_seed();
         self.partition_lu = None;
         self.sparse[1] = None;
+        if let Some(o) = &mut self.ordered {
+            o.dc = None;
+            o.linear_lu = None;
+        }
     }
 
     pub(super) fn has_linear_stamp(&self) -> bool {
@@ -711,7 +772,8 @@ impl Workspace {
     ) -> Result<Option<(Vec<f64>, Metrics)>> {
         self.sparse.check_stale_pattern(&circuit.core);
         let a = eq.matrix(&self.matrix, &self.projection, self.floating.as_ref());
-        let shared = &circuit.core.plans.newton_plan;
+        let amd = &circuit.core.plans.newton_plan;
+        let shared = self.sparse.ordered.as_ref().map_or(amd, |o| o.plan(a));
         let (pattern, slots) = shared
             .get_or_init(|| crate::linear::NewtonPlan::analyze(a))
             .as_ref()
@@ -995,13 +1057,12 @@ fn sparse_plan(plan: &Backend, a: &Matrix) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CircuitBuilder, GROUND};
+    use crate::{CircuitBuilder, Config, Method, Mos1, MosType, Simulator, Source, GROUND};
 
-    #[test]
-    fn stale_lu_mos_pex_transient() -> Result<()> {
-        use crate::{Config, Method, Mos1, MosType, Simulator, Source};
+    const H: f64 = 1. / (1_u64 << 33) as f64;
+
+    fn stale_lu_mesh() -> Result<(Circuit, usize)> {
         const W: usize = 48;
-        const H: f64 = 1. / (1_u64 << 33) as f64;
         let mut b = CircuitBuilder::new();
         let mesh: Vec<_> = (0..W * W).map(|i| b.node(&format!("bus:{i}"))).collect();
         let vdd = b.node("vdd");
@@ -1026,11 +1087,18 @@ mod tests {
                 b.mos1(Mos1::new(MosType::Nmos, p, gate, GROUND, GROUND));
             }
         }
-        let circuit = b.build()?;
-        let run = |sparse_lu_mode, osdi_workers| -> Result<_> {
+        Ok((b.build()?, mesh.len() - 1))
+    }
+
+    fn mos_transient(
+        circuit: &Circuit,
+        far: usize,
+    ) -> impl Fn(OrderingPolicy, SparseLuMode, usize) -> Result<(Vec<u64>, LuStats, u64)> + '_ {
+        move |ordering_policy, sparse_lu_mode, osdi_workers| {
             let config = Config {
                 backend: Backend::Sparse,
                 method: Method::BackwardEuler,
+                ordering_policy,
                 sparse_lu_mode,
                 osdi_workers,
                 adaptive: false,
@@ -1041,11 +1109,14 @@ mod tests {
             let mut sim = Simulator::new(circuit.worker_clone()?, config, vec![], true)?;
             assert_eq!(sim.circuit.workspace.lock().unwrap().workers, osdi_workers);
             let dc = sim.circuit.sparse_calls();
-            let far = mesh.len() - 1;
             let initial = sim.x[far];
             let mut trace = Vec::new();
+            let mut fill = None;
             for step in 1..=24 {
                 sim.advance(step as f64 * H)?;
+                let lu = sim.circuit.sparse_lu_stats();
+                let nnz = lu.nnz_l + lu.nnz_u;
+                assert_eq!(*fill.get_or_insert(nnz), nnz);
                 assert_eq!(sim.stats.accepted, step);
                 if step == 12 {
                     assert!(initial - sim.x[far] > 0.1);
@@ -1057,7 +1128,14 @@ mod tests {
             stats.factor_calls -= dc.0;
             stats.refactor_calls -= dc.1;
             Ok((trace, stats, sim.trajectory_hash))
-        };
+        }
+    }
+
+    #[test]
+    fn stale_lu_mos_pex_transient() -> Result<()> {
+        let (circuit, far) = stale_lu_mesh()?;
+        let simulate = mos_transient(&circuit, far);
+        let run = |mode, workers| simulate(OrderingPolicy::AmdDefault, mode, workers);
         let (reference, full, _) = run(SparseLuMode::FullFactorPerStage, 1)?;
         let serial = run(SparseLuMode::StaleLuGmres, 1)?;
         let (trace, stats, _) = &serial;
@@ -1076,6 +1154,131 @@ mod tests {
         for workers in [4, 8] {
             assert_eq!(serial, run(SparseLuMode::StaleLuGmres, workers)?);
         }
+        Ok(())
+    }
+
+    fn pex_mesh() -> Result<Circuit> {
+        const W: usize = 32;
+        const N: usize = W * W;
+        let mut b = CircuitBuilder::new();
+        // One horizontal and one vertical tap per crossing, joined by a via.
+        let mesh: Vec<_> = (0..2 * N).map(|_| b.private_node()).collect();
+        let gate = b.node("gate");
+        b.resistor(gate, GROUND, 100.);
+        let pulse = vec![(0., 0.006), (12. * H, 0.0115), (24. * H, 0.005)];
+        b.current(GROUND, gate, Source::Pwl(pulse));
+        for i in 0..N {
+            let (p, q) = (mesh[i], mesh[i + N]);
+            b.capacitor(p, GROUND, 1e-15);
+            b.capacitor(q, GROUND, 1e-15);
+            b.resistor(p, q, 4.);
+            if i % W != 0 {
+                b.resistor(p, mesh[i - 1], 23.);
+                b.capacitor(p, mesh[i - 1 + N], 0.4e-15);
+                b.capacitor(q, mesh[i - 1], 0.4e-15);
+            }
+            if i >= W {
+                b.resistor(q, mesh[i - W + N], 37.);
+                b.capacitor(p, mesh[i - W + N], 0.4e-15);
+                b.capacitor(q, mesh[i - W], 0.4e-15);
+            }
+            if i % (2 * W) == 0 {
+                b.resistor(p, GROUND, 4000.);
+                b.current(GROUND, p, Source::Dc(0.9 / 4000.));
+                b.mos1(Mos1::new(MosType::Nmos, p, gate, GROUND, GROUND));
+            }
+        }
+        b.build()
+    }
+
+    #[test]
+    fn auto_pex_mos_transient() -> Result<()> {
+        use OrderingPolicy::*;
+        use SparseLuMode::*;
+        let circuit = pex_mesh()?;
+        let run = mos_transient(&circuit, circuit.core.init.len() - 2);
+        let (reference, amd, _) = run(AmdDefault, CrossStageRefactor, 1)?;
+        let full = run(AmdDefault, FullFactorPerStage, 1)?.1;
+        let nnz = |s: LuStats| s.nnz_l + s.nnz_u;
+        for mode in [CrossStageRefactor, StaleLuGmres] {
+            let serial = run(AutoPex, mode, 1)?;
+            let (ref trace, stats, _) = serial;
+            assert!(5 * nnz(stats) <= 4 * nnz(amd));
+            let error = reference
+                .iter()
+                .zip(trace)
+                .map(|(&a, &b)| (f64::from_bits(a) - f64::from_bits(b)).abs())
+                .fold(0., f64::max);
+            assert!(error < 1e-11, "{mode:?} max error {error:e}");
+            if mode == StaleLuGmres {
+                assert!(stats.gmres_hits > 0 && stats.factor_calls * 20 <= full.factor_calls);
+            }
+            assert_eq!(serial, run(NestedDissection, mode, 1)?);
+            for workers in [4, 8] {
+                assert_eq!(serial, run(AutoPex, mode, workers)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn mesh_stage(c: &Circuit) -> Result<usize> {
+        c.stage(H, &c.core.init, 1. / H, &c.core.init, &Backend::Sparse)?;
+        let s = c.sparse_lu_stats();
+        Ok(s.nnz_l + s.nnz_u)
+    }
+
+    #[test]
+    fn switching_order_reseeds_stale_lu() -> Result<()> {
+        use OrderingPolicy::*;
+        let mut c = pex_mesh()?;
+        c.sparse_lu_mode = SparseLuMode::StaleLuGmres;
+        let mut fill = [0; 3];
+        for (nnz, policy) in fill.iter_mut().zip([AmdDefault, AutoPex, AmdDefault]) {
+            c.ordering_policy = policy;
+            c.solve_consistent_ic_at_jump(0., &c.core.init, &Backend::Sparse)?;
+            {
+                let w = c.workspace.lock().unwrap();
+                assert!(w.sparse[0].is_none());
+                assert!(w.sparse.stale.as_ref().is_none_or(|s| s.seed_k.is_none()));
+            }
+            let before = c.sparse_lu_stats();
+            *nnz = mesh_stage(&c)?;
+            assert_eq!(c.sparse_calls().0, before.factor_calls + 1);
+            if policy == AutoPex {
+                let x = c.dc_op(H, &c.core.init, &Backend::Sparse)?;
+                c.solve_consistent_ic_at_jump(H, &x, &Backend::Sparse)?;
+            }
+            let seeded = c.sparse_lu_stats();
+            assert_eq!(mesh_stage(&c)?, *nnz);
+            assert_eq!(c.sparse_calls().0, seeded.factor_calls);
+            assert!(c.sparse_lu_stats().gmres_hits > seeded.gmres_hits);
+        }
+        eprintln!("numeric fill {fill:?}");
+        assert!(fill[1] < fill[0]);
+        assert_eq!(fill[0], fill[2]);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_newton_orderings() -> Result<()> {
+        use OrderingPolicy::*;
+        let c = pex_mesh()?;
+        let mut worker = c.worker_clone()?;
+        assert!(Arc::ptr_eq(&c.core, &worker.core));
+        worker.ordering_policy = AutoPex;
+        let a =
+            crate::sparse_lu::CscPattern::from_matrix(&c.workspace.lock().unwrap().matrix)?.pattern;
+        let choice = a.select_ordering_for_pattern(AutoPex);
+        assert_eq!(choice.chosen, NestedDissection);
+        let start = std::sync::Barrier::new(2);
+        let run = |c: &Circuit, nnz: Option<usize>| {
+            start.wait();
+            assert_eq!(mesh_stage(c).unwrap(), nnz.unwrap() + a.n);
+        };
+        std::thread::scope(|s| {
+            s.spawn(|| run(&c, choice.amd_nnz));
+            s.spawn(|| run(&worker, choice.nd_nnz));
+        });
         Ok(())
     }
 

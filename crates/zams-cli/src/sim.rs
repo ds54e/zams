@@ -25,7 +25,7 @@ use zams_cli::publish;
 use zams_solve::incremental_cache::{
     verify_cold_equivalence, PrefixCacheKey, PrefixCacheStore, PrefixInputs,
 };
-use zams_solve::{ReducedMode, Simulator, SparseLuMode, TralConfig};
+use zams_solve::{OrderingPolicy, ReducedMode, Simulator, SparseLuMode, TralConfig};
 use zams_vams::typed::Capabilities;
 
 const HELP: &str = "Usage: zams sim --netlist FILE.sp [--probe 'v(NODE[,REF])|i(BRANCH)'] [OPTIONS]
@@ -162,6 +162,12 @@ Transient solver options (omit on|off to enable a switch)
                            Dense and reduced solves can bypass GMRES. In this mode
                            JSON includes transient LU and GMRES counts and uses
                            serial stepping with --clock-period.
+  --ordering-policy amd|auto-pex|nd
+                           Select the sparse LU ordering (default amd).
+                           nd requests nested dissection. On eligible patterns,
+                           auto-pex uses it only if it reduces symbolic fill
+                           by more than 10% compared with AMD. JSON reports
+                           the requested policy for auto-pex and nd.
   --rc-fmax HZ             Apply TICER at a positive band edge (off unless mx)
   --condense [on|off]      Condense linear RC chains and eligible device rows (default off)
   --reduced-newton [on|off|auto] Reduce passive and private rows and reuse factors on residual-only passes
@@ -300,6 +306,7 @@ fn parse_sim_flags(
             "--errpreset",
             "--preset",
             "--sparse-lu-mode",
+            "--ordering-policy",
             "--accuracy",
             "--rc-fmax",
             "--condense",
@@ -1473,7 +1480,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
 
 fn run_with_output(
     mut args: Vec<String>,
-    open_output: fn() -> io::Result<Box<dyn Write>>,
+    open_output: impl FnOnce() -> io::Result<Box<dyn Write>>,
 ) -> Result<()> {
     let clock_period = windows::take_period(&mut args)?;
     let Some(mut flags) = parse_sim_flags(args)? else {
@@ -1521,6 +1528,16 @@ fn run_with_output(
         Some(value) => {
             return Err(crate::Exit::Usage.error(format!(
                 "--sparse-lu-mode requires cross-stage, full or stale-lu-gmres, got {value:?}"
+            )))
+        }
+    };
+    let ordering_policy = match flags.remove("--ordering-policy").as_deref() {
+        None | Some("amd") => OrderingPolicy::AmdDefault,
+        Some("auto-pex") => OrderingPolicy::AutoPex,
+        Some("nd") => OrderingPolicy::NestedDissection,
+        Some(value) => {
+            return Err(crate::Exit::Usage.error(format!(
+                "--ordering-policy requires amd, auto-pex or nd, got {value:?}"
             )))
         }
     };
@@ -2064,6 +2081,7 @@ fn run_with_output(
             config.reduced_newton = reduced_mode.resolve(&circuit);
             circuit.set_reduced_preset(preset.configure_steps(&mut config, solver_env));
             config.sparse_lu_mode = sparse_lu_mode;
+            config.ordering_policy = ordering_policy;
             let mut four = configure_measurements(&deck, &circuit, stop, &mut config)?;
             let flicker = deck.flicker_enabled(&flags)?;
             if let (Some(seed), Some(fmax)) = (config.white_noise_seed, config.noise_fmax) {
@@ -3009,6 +3027,11 @@ fn run_with_output(
                     } else {
                         format!(",\"step\":{point},\"parameters\":{{{coordinate_json}}}")
                     };
+                    metadata.push_str(match sim.config.ordering_policy {
+                        OrderingPolicy::AmdDefault => "",
+                        OrderingPolicy::AutoPex => r#","ordering_policy":"auto-pex""#,
+                        OrderingPolicy::NestedDissection => r#","ordering_policy":"nd""#,
+                    });
                     if let Some((resolved, soa)) = &assertion {
                         write!(
                             metadata,
@@ -3858,6 +3881,181 @@ pub(crate) fn stamp_cmin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_ordering_policy_is_usage_before_deck_load() -> Result<()> {
+        let flag = "--ordering-policy";
+        for (args, reason) in [
+            (vec![flag, "unknown"], "requires amd, auto-pex or nd"),
+            (vec![flag, "AMD"], "requires amd, auto-pex or nd"),
+            (vec![flag], "missing value"),
+            (vec![flag, ""], "missing value"),
+            (vec![flag, "nd", flag, "amd"], "repeated option"),
+            (vec![flag, "amd", flag, "amd"], "repeated option"),
+        ] {
+            let err = run(args.into_iter().map(str::to_owned).collect())
+                .err()
+                .ok_or("accepted invalid ordering policy")?;
+            assert_eq!(crate::outcome::classify(&*err), crate::Exit::Usage);
+            let message = err.to_string();
+            assert!(
+                message.contains(flag) && message.contains(reason),
+                "{message}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn omitted_ordering_preserves_amd_csv_and_json() -> Result<()> {
+        let dir = Scratch::new()?;
+        let netlist = dir.0.join("rc.sp");
+        fs::write(
+            &netlist,
+            "RC\nVin in 0 1\nR1 in out 1k\nC1 out 0 1p\n.tran 100p 1n uic\n.end\n",
+        )?;
+        let simulate = |options: &str| -> Result<_> {
+            let csv = dir.0.join("run.csv");
+            let json = dir.0.join("run.json");
+            let mut args = vec![
+                "--netlist".into(),
+                netlist.display().to_string(),
+                "--probe".into(),
+                "v(out)".into(),
+                "--json-out".into(),
+                json.display().to_string(),
+            ];
+            args.extend(options.split_whitespace().map(str::to_owned));
+            run_with_output(args, || Ok(Box::new(fs::File::create(&csv)?)))?;
+            Ok((fs::read(csv)?, fs::read_to_string(json)?))
+        };
+        for mode in ["", "--sparse-lu-mode stale-lu-gmres"] {
+            let default = simulate(mode)?;
+            assert!(default.0.starts_with(b"time_s,v(out)\n"));
+            assert!(!crate::machine::object(&default.1)?.contains_key("ordering_policy"));
+            assert_eq!(default, simulate(&format!("{mode} --ordering-policy amd"))?);
+        }
+        Ok(())
+    }
+
+    fn mos_pex_mesh() -> Result<(String, String)> {
+        const W: usize = 16;
+        let mut deck = String::from(
+            "MOS drivers on a coupled RC mesh\n\
+             Rg gate 0 100\nIg 0 gate PWL(0 6m 1.2n 11.5m 2.4n 5m)\n\
+             .model nch nmos level=1 vto=0.45 kp=100u lambda=0.02 cgdo=1e-10\n",
+        );
+        let mut probes = String::from("v(gate)");
+        // Each crossing connects horizontal and vertical wires through a via.
+        for i in 0..W * W {
+            write!(probes, ",v(x{i}),v(y{i})")?;
+            writeln!(deck, "Cx{i} x{i} 0 1f\nCy{i} y{i} 0 1f\nRv{i} x{i} y{i} 4")?;
+            if i % W != 0 {
+                let j = i - 1;
+                writeln!(
+                    deck,
+                    "Rx{i} x{i} x{j} 23\nCxa{i} x{i} y{j} 0.4f\nCxb{i} y{i} x{j} 0.4f"
+                )?;
+            }
+            if i >= W {
+                let j = i - W;
+                writeln!(
+                    deck,
+                    "Ry{i} y{i} y{j} 37\nCya{i} x{i} y{j} 0.4f\nCyb{i} y{i} x{j} 0.4f"
+                )?;
+            }
+            if i % (2 * W) == 0 {
+                writeln!(
+                    deck,
+                    "Rl{i} x{i} 0 4k\nIl{i} 0 x{i} 225u\nM{i} x{i} gate 0 0 nch w=10u l=1u"
+                )?;
+            }
+        }
+        Ok((deck + ".tran 100p 2.4n 0 20p\n.end\n", probes))
+    }
+
+    #[test]
+    fn auto_pex_mos_mesh_matches_amd_and_is_bit_exact_across_threads() -> Result<()> {
+        use crate::machine::object;
+        use zams_cli::xwf2::Reader;
+
+        let (deck, probes) = mos_pex_mesh()?;
+        let simulate = |options: &str, threads: usize| -> Result<_> {
+            let dir = Scratch::new()?;
+            let netlist = dir.0.join("mesh.sp");
+            let json = dir.0.join("run.json");
+            let wave = dir.0.join("mesh.zwf");
+            fs::write(&netlist, &deck)?;
+            let mut args = vec![
+                "--netlist".into(),
+                netlist.display().to_string(),
+                "--probe".into(),
+                probes.clone(),
+                "--phase-counters".into(),
+                "--threads".into(),
+                threads.to_string(),
+                "--wave-out".into(),
+                wave.display().to_string(),
+                "--json-out".into(),
+                json.display().to_string(),
+            ];
+            args.extend(options.split_whitespace().map(str::to_owned));
+            run_with_output(args, || Ok(Box::new(io::sink())))?;
+            Ok((fs::read_to_string(json)?, fs::read(wave)?))
+        };
+        let amd = simulate("", 1)?;
+        for threads in [1, 4, 8] {
+            assert!(
+                amd == simulate("--ordering-policy amd", threads)?,
+                "amd {threads}T"
+            );
+        }
+        let counts = object(object(&amd.0)?["phase_counters"])?;
+        let fill = counts["fill_in"].parse::<usize>()?;
+        let calls = counts["lu_factorizations"].parse::<u64>()?
+            + counts["lu_refactorizations"].parse::<u64>()?;
+        let mut reference = Reader::open(io::Cursor::new(&amd.1))?;
+        let rows = reference.rows();
+        let last = probes.split(',').count();
+        assert_eq!(rows, 25);
+        assert_eq!(reference.labels().len(), last + 1);
+        let far = reference.samples(last, 0..rows)?;
+        assert!(far[0] - far[12] > 0.1);
+        for mode in ["", "--sparse-lu-mode stale-lu-gmres"] {
+            let options = format!("--ordering-policy auto-pex {mode}");
+            let serial = simulate(&options, 1)?;
+            let report = object(&serial.0)?;
+            assert_eq!(report["ordering_policy"], r#""auto-pex""#);
+            let ordered = object(report["phase_counters"])?;
+            assert!(ordered["fill_in"].parse::<usize>()? < fill);
+            if !mode.is_empty() {
+                assert_eq!(report["sparse_lu_mode"], r#""stale-lu-gmres""#);
+                assert!(report["gmres_hits"].parse::<u64>()? > 0);
+                let factors = report["factor_calls"].parse::<u64>()?;
+                assert!(factors > 0 && factors < calls);
+            }
+            let mut wave = Reader::open(io::Cursor::new(&serial.1))?;
+            assert_eq!(wave.labels(), reference.labels());
+            assert_eq!(wave.rows(), rows);
+            assert_eq!(wave.samples(0, 0..rows)?, reference.samples(0, 0..rows)?);
+            for col in 1..wave.labels().len() {
+                let expected = reference.samples(col, 0..rows)?;
+                for (x, y) in wave.samples(col, 0..rows)?.iter().zip(expected) {
+                    assert!((x - y).abs() < 1e-11, "{mode} column {col}: {x} vs {y}");
+                }
+            }
+            let nd = simulate(&format!("{mode} --ordering-policy nd"), 1)?;
+            assert_eq!(object(&nd.0)?["ordering_policy"], r#""nd""#);
+            assert!(serial.1 == nd.1);
+            for threads in [4, 8] {
+                assert!(
+                    serial == simulate(&options, threads)?,
+                    "{options} {threads}T"
+                );
+            }
+        }
+        Ok(())
+    }
 
     fn rc_cards(dir: &Scratch, text: &str) -> Result<crate::cards::Cards> {
         let path = dir.0.join("rc.sp");

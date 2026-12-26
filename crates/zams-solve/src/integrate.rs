@@ -193,6 +193,8 @@ pub struct Config {
     pub spd_ldlt: bool,
     /// Pivot selection and numeric column reuse in sparse transient Newton solves.
     pub sparse_lu_mode: crate::SparseLuMode,
+    /// Symbolic ordering for sparse transient Newton factors, including GMRES seeds.
+    pub ordering_policy: crate::OrderingPolicy,
     /// Maximum chord updates per tangent (1–4). Above one, TR-BDF2 may
     /// reuse its first stage's tangent. SpiceTrap, Gear2 and ladder TR-BDF2
     /// may probe the preceding step's tangent at a matching coefficient.
@@ -257,6 +259,7 @@ impl Default for Config {
             backend: Backend::Auto,
             spd_ldlt: false,
             sparse_lu_mode: Default::default(),
+            ordering_policy: crate::OrderingPolicy::AmdDefault,
             chord_depth: 1,
             condense: false,
             reduced_newton: false,
@@ -6441,6 +6444,7 @@ impl Simulator {
         let _guard = transaction.as_ref().map(|m| m.lock().unwrap());
         self.circuit.spd_ldlt = self.config.spd_ldlt;
         self.circuit.sparse_lu_mode = self.config.sparse_lu_mode;
+        self.circuit.ordering_policy = self.config.ordering_policy;
         self.circuit.linear_capacity = if self.config.sqrt2_ladder() && self.config.adaptive {
             4
         } else if self.config.method == Method::Trapezoidal

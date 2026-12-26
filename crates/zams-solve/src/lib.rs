@@ -96,6 +96,7 @@ pub use device::*;
 pub use guard::*;
 pub use integrate::*;
 pub use interface::*;
+pub use linear::OrderingPolicy;
 pub use netlist::{
     escape_spice_name, parse_netlist, parse_spice_file, parse_spice_lines,
     parse_spice_lines_with_ports, parse_spice_str, scale_decimal, spice_terminal_instance, DcSweep,

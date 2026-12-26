@@ -2632,8 +2632,12 @@ impl NewtonPlan {
     }
 
     pub(crate) fn analyze(a: &Matrix) -> Result<Self> {
+        Self::analyze_with_ordering(a, OrderingPolicy::AmdDefault)
+    }
+
+    pub(crate) fn analyze_with_ordering(a: &Matrix, policy: OrderingPolicy) -> Result<Self> {
         let slots = SparseSlots::analyze(a, false)?;
-        let symbolic = HelixLu::newton_plan(&slots.pattern)?;
+        let symbolic = HelixLu::newton_plan_with_ordering(&slots.pattern, policy)?;
         Ok(Self { slots, symbolic })
     }
 }

@@ -11,6 +11,7 @@ pub(super) mod summary;
 use super::{Flags, LoadedDeck, RawOutput, Result, Table};
 use crate::wave::raw::{self, Encoding::Binary, Sample};
 use crate::{expr::scalar, four::Spectrum, probe_core::Signal};
+use crate::{outcome::input_source, Exit::Usage};
 pub(crate) use autonomous::period_estimate;
 use conversion::Orbit;
 use std::io::Write as _;
@@ -19,8 +20,11 @@ use zams_solve::{Circuit, Complex64, HarmonicBalance, HbKrylov, Node, XfSource, 
 
 pub(super) const FLAGS: &[&str] = &[
     "-o",
+    "--drive-amplitudes",
+    "--drive-source",
     "--hb-precond",
     "--sp",
+    "--load-pull",
     "--offsets",
     "--sidebands",
     "--touchstone",
@@ -60,6 +64,15 @@ pub(super) const FLAGS: &[&str] = &[
 ];
 
 pub(super) const HELP: &str = "Solve harmonic balance for --probe V(p[,n]) or I(branch), or use --sp with RF ports.
+  --drive-amplitudes LIST  Sweep strictly increasing positive peak volts, e.g. 0.005,0.01,0.02,0.05,0.1.
+                  Uses recycled single-tone HB with --probe V(out) and 3 to 31 harmonics.
+  --drive-source NAME  Select the SIN voltage source at FUND (required if several).
+                  All other SIN sources must have zero amplitude. A zero output
+                  fundamental leaves gain, distortion and P1dB empty.
+                  Report gain (dB), HD2/HD3 (dBc), THD (dB), total matvecs and
+                  p1db_input_v at the first 1 dB drop from initial gain, interpolated
+                  in peak volts. Missing crossings and zero distortion give empty
+                  fields (null in JSON). With --json, see also summary.hb_power_sweep.
   --hb-precond standard|coupled-gcrodr  Select the Newton linear solver for driven single-tone HB.
                   Standard is the default. Coupled GCRO-DR uses two neighboring bands
                   on each side, restart 32 and one recycled vector. With this flag,
@@ -206,6 +219,9 @@ pub(super) fn prepare(deck: &LoadedDeck, flags: &Flags) -> Result<(f64, usize)> 
                 .hb
                 .map_or(crate::four::DEFAULT_HARMONICS, |(_, k)| k)
         });
+    if flags.contains_key("--drive-amplitudes") && !(3..=31).contains(&k) {
+        return Err(Usage.error("--drive-amplitudes requires 3 through 31 harmonics"));
+    }
     if !(1..=31).contains(&k) {
         return Err("HB requires a positive --fund and 1 through 31 harmonics".into());
     }
@@ -286,12 +302,183 @@ pub(super) fn preconditioner(flags: &Flags) -> Result<Option<HbKrylov>> {
     }
 }
 
+fn drive_amplitudes(flags: &Flags) -> Result<Option<Vec<f64>>> {
+    let Some(list) = flags.get("--drive-amplitudes") else {
+        if flags.contains_key("--drive-source") {
+            return Err(crate::Exit::Usage.error("--drive-source requires --drive-amplitudes"));
+        }
+        if flags.contains_key("--load-pull") {
+            return Err(Usage.error("--load-pull requires zams rf"));
+        }
+        return Ok(None);
+    };
+    // The sweep owns both the readout and the recycled linear solver.
+    for key in FLAGS.iter().copied().chain(["--raw-out", "--raw-ascii"]) {
+        if flags.contains_key(key)
+            && !matches!(
+                key,
+                "--drive-amplitudes" | "--drive-source" | "--probe" | "--fund" | "--harmonics"
+            )
+        {
+            return Err(
+                crate::Exit::Usage.error(format!("--drive-amplitudes is incompatible with {key}"))
+            );
+        }
+    }
+    let mut values = Vec::new();
+    for field in list.split(',') {
+        let value =
+            crate::sample_number("--drive-amplitudes", field.trim()).map_err(crate::usage_error)?;
+        if !value.is_finite() || value <= values.last().copied().unwrap_or(0.) {
+            return Err(crate::Exit::Usage
+                .error("--drive-amplitudes requires strictly increasing positive peak volts"));
+        }
+        values.push(value);
+    }
+    Ok(Some(values))
+}
+
+fn power_sweep(
+    deck: &LoadedDeck,
+    circuit: &Circuit,
+    selected: Option<&str>,
+    amplitudes: &[f64],
+    (fund, k): (f64, usize),
+    output: Node,
+    table: &mut Table,
+) -> Result<()> {
+    let name = selected.map(|s| deck.element_name(s)).transpose()?;
+    let mut drives = deck.elements().iter().filter(|e| {
+        e.kind == 'v'
+            && name.is_none_or(|s| s.eq_ignore_ascii_case(&e.name))
+            && e.args.iter().any(|a| a.eq_ignore_ascii_case("sin"))
+    });
+    let drive = drives.next().ok_or_else(|| match selected {
+        Some(s) => format!("unknown --drive-source {s:?}, expected a SIN voltage source"),
+        None => "--drive-amplitudes requires a SIN voltage source".into(),
+    })?;
+    if drives.next().is_some() {
+        return Err("multiple SIN voltage sources, select one with --drive-source".into());
+    }
+    let elements = deck.elements().iter();
+    for e in elements.filter(|e| matches!(e.kind, 'v' | 'i')) {
+        let mut sin = e.args.iter().skip_while(|a| !a.eq_ignore_ascii_case("sin"));
+        let Some(peak) = sin.nth(2) else { continue };
+        if scalar(peak)? == 0. {
+            if e.name == drive.name {
+                return Err(Usage.error("--drive-source requires nonzero SIN amplitude"));
+            }
+            continue;
+        }
+        if e.name != drive.name {
+            return Err(Usage.error("--drive-amplitudes forbids another active SIN source"));
+        }
+        let hz = match sin.next().map_or(Ok(0.), |s| scalar(s))? {
+            0. => deck.tran.map_or(1., |(_, stop)| stop.recip()),
+            hz => hz,
+        };
+        #[expect(clippy::neg_cmp_op_on_partial_ord, reason = "reject NaN frequencies")]
+        if !((hz - fund).abs() <= 1e-12 * fund) {
+            return Err(Usage.error("--drive-source SIN frequency must match FUND"));
+        }
+        if sin.take(2).any(|s| !matches!(scalar(s), Ok(0.))) {
+            return Err(Usage.error("--drive-source requires an undamped SIN with zero delay"));
+        }
+    }
+    let source = circuit
+        .branch(&drive.name)
+        .ok_or("missing HB voltage source branch")?;
+    let mut config = Circuit::hb_power_sweep_config(fund, k, source, output);
+    // The solver refuses undefined ratios. Retry with a drive terminal to obtain
+    // the same orbits, then measure the requested probe without dividing by zero.
+    let mut nodes = drive.nodes.iter().filter_map(|s| circuit.node(s));
+    let mut report = loop {
+        match circuit.run_hb_power_sweep_recycled(amplitudes, config) {
+            Err(e) if e.to_string() == "invalid HB output fundamental or distortion" => {
+                let next = nodes.find(|&n| n != GROUND && n != output);
+                config.output = next.ok_or_else(|| driven_error(e))?;
+            }
+            result => break result.map_err(driven_error)?,
+        }
+    };
+    let resistances = deck.resistances(circuit).map_err(input_source)?;
+    // Each recycled point passed verify and checked_orbit (driven stability).
+    for point in &report.points {
+        resistances.check_hb(&point.orbit).map_err(input_source)?;
+        let v = point.orbit.harmonics[1][output.0].abs();
+        if config.output != output || v == 0. || !point.gain_db.is_finite() {
+            report.p1db_input_v = None;
+        }
+    }
+    table.columns(
+        [
+            "amplitude_v",
+            "gain_db",
+            "hd2_dbc",
+            "hd3_dbc",
+            "thd_db",
+            "p1db_input_v",
+            "matvecs",
+        ]
+        .map(String::from),
+    )?;
+    for point in report.points {
+        let h = &point.orbit.harmonics;
+        let mag = |b: &Vec<Complex64>| b[output.0].abs();
+        let carrier = mag(&h[1]);
+        let gain = (carrier > 0.).then(|| 20. * (2. * carrier / point.input_v).log10());
+        table.numeric_row([
+            Some(point.input_v),
+            gain.filter(|g| g.is_finite() && point.gain_db.is_finite()),
+            hd_dbc(mag(&h[2]), carrier),
+            hd_dbc(mag(&h[3]), carrier),
+            hd_dbc(h[2..].iter().map(mag).fold(0., f64::hypot), carrier),
+            report.p1db_input_v,
+            Some(report.matvecs as f64),
+        ]);
+    }
+    if table.json {
+        table.summaries.push((
+            "hb_power_sweep",
+            format!(
+                r#"{{"point":{},"drive_source":{},"p1db_input_v":{},"matvecs":{}}}"#,
+                table.run,
+                crate::quoted(deck.display_name(&drive.name)),
+                crate::json_number(report.p1db_input_v),
+                report.matvecs
+            ),
+        ));
+    }
+    driven_stable();
+    Ok(())
+}
+
+fn driven_stable() {
+    // The solver has certified each orbit before publication.
+    crate::outcome::field("stability", crate::quoted("STABLE"));
+    crate::outcome::check(crate::outcome::Check::new(
+        "driven HB",
+        "stability",
+        crate::Exit::Ok,
+    ));
+}
+
 pub(super) fn run(
     deck: &LoadedDeck,
     flags: &Flags,
     table: &mut Table,
     workers: usize,
 ) -> Result<()> {
+    let result = analyze(deck, flags, table, workers);
+    if flags.contains_key("--drive-amplitudes") {
+        // usage_error preserves the typed Input and Exec errors from driven_error.
+        return result.map_err(crate::usage_error);
+    }
+    result
+}
+
+fn analyze(deck: &LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) -> Result<()> {
+    let amplitudes = drive_amplitudes(flags)?;
     let mut modes = ["--spectrum", "--pac", "--pxf", "--pnoise", "--sp"]
         .into_iter()
         .filter(|m| flags.contains_key(*m));
@@ -359,6 +546,11 @@ pub(super) fn run(
         return Err("use a qpac or qpxf readout with two-tone HB".into());
     }
     let auto = flags.contains_key("--autonomous") || deck.rf.hb_autonomous;
+    if amplitudes.is_some() && (auto || qp || mode != "--spectrum") {
+        return Err(
+            "--drive-amplitudes requires driven single-tone HB without other readouts".into(),
+        );
+    }
     let method = preconditioner(flags)?;
     if method.is_some() && (auto || qp) {
         return Err(crate::Exit::Usage.error("--hb-precond requires driven single-tone HB"));
@@ -501,8 +693,9 @@ pub(super) fn run(
             "HB probe frequency, source and sideband options require PAC or PXF output".into(),
         );
     }
-    let circuit = deck.circuit()?;
-    let (p, n) = parse_signal(deck, &label)?.nodes(&circuit)?;
+    let circuit = deck.circuit().map_err(input_source)?;
+    let signal = parse_signal(deck, &label)?;
+    let (p, n) = signal.nodes(&circuit)?;
     circuit.set_osdi_workers(workers);
     let orbit = if qp {
         let (first, second) = tones(deck, flags)?;
@@ -516,6 +709,20 @@ pub(super) fn run(
         Orbit::Two(quasiperiodic)
     } else {
         let (fund, k) = prepare(deck, flags)?;
+        if let Some(amplitudes) = amplitudes {
+            if p == GROUND || n != GROUND || !matches!(signal.probe, super::Probe::Voltage(_)) {
+                return Err("--drive-amplitudes requires a single-ended voltage --probe".into());
+            }
+            return power_sweep(
+                deck,
+                &circuit,
+                flags.get("--drive-source").map(String::as_str),
+                &amplitudes,
+                (fund, k),
+                p,
+                table,
+            );
+        }
         let harmonics = (mode == "--sens")
             .then(|| {
                 let key = "--sens-harmonics";
@@ -531,13 +738,7 @@ pub(super) fn run(
         })?;
         deck.resistances(&circuit)?.check_hb(&periodic)?;
         if mode == "--spectrum" {
-            // DrivenSystem::checked_orbit has certified this orbit before publication.
-            crate::outcome::field("stability", crate::quoted("STABLE"));
-            crate::outcome::check(crate::outcome::Check::new(
-                "driven HB",
-                "stability",
-                crate::Exit::Ok,
-            ));
+            driven_stable();
         }
         if let Some(harmonics) = harmonics {
             // Use normalized coefficients even for positive harmonics, as in Y_h.
@@ -1116,6 +1317,214 @@ pub(super) fn rf_noise(
     let [p, n] = &deck.rf.ports[1].pins;
     let label = format!("v({p},{n})");
     noise::run(deck, flags, table, workers, &label, true)
+}
+
+#[test]
+fn recycled_power_sweep_matches_single_point_spectra() -> Result<()> {
+    use crate::machine::{array, object, render};
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("amp.sp");
+    let load = |peak: &str| -> Result<_> {
+        std::fs::write(
+            &path,
+            format!(
+                "RF diode amplifier
+Vin in 0 sin(0.1125 {peak} 1g 0 0 37)
+Gm 0 out in 0 0.08
+RL out 0 50
+D1 out 0 1p 25m
+.hb 1g 31
+.end"
+            ),
+        )?;
+        crate::deck::load_deck(&path, &Flags::new())
+    };
+    let list = "0.005,0.01,0.02,0.05,0.1";
+    let args = ["--probe", "v(out)", "--drive-amplitudes", list];
+    let mut flags = crate::parse_flags(args.map(String::from), FLAGS)?.ok_or("unexpected help")?;
+    let mut table = Table::batch(true);
+    run(&load("1")?, &flags, &mut table, 1)?;
+    assert_eq!(
+        table.columns.join(","),
+        "amplitude_v,gain_db,hd2_dbc,hd3_dbc,thd_db,p1db_input_v,matvecs"
+    );
+    assert_eq!(table.summaries[0].0, "hb_power_sweep");
+    let summary = object(&table.summaries[0].1)?;
+    let p1 = summary["p1db_input_v"].parse::<f64>()?;
+    let work = summary["matvecs"].parse::<usize>()?;
+    assert!(work > 0);
+    let mut body = Vec::new();
+    table.write(&mut body)?;
+    let json = render("hb", std::str::from_utf8(&body)?, &Default::default(), true)?;
+    let result = object(array(object(&json)?["runs"])?[0])?;
+    let rows = array(object(result["table"])?["rows"])?;
+    assert_eq!(rows.len(), 5);
+    flags.remove("--drive-amplitudes");
+    let mut gains = Vec::new();
+    for (peak, row) in list.split(',').zip(rows) {
+        let fields = array(row)?;
+        let input = peak.parse::<f64>()?;
+        assert_eq!(fields[0].parse::<f64>()?, input);
+        assert_eq!(fields[5].parse::<f64>()?, p1);
+        assert_eq!(fields[6].parse::<usize>()?, work);
+        // Independently solve the ordinary HB spectrum and use every retained bin for THD.
+        let mut single = Table::default();
+        run(&load(peak)?, &flags, &mut single, 1)?;
+        let a = single
+            .rows
+            .lines()
+            .map(|r| crate::sample_number("amplitude", r.split(',').nth(4).ok_or("missing bin")?))
+            .collect::<Result<Vec<_>>>()?;
+        let thd = a[2..].iter().map(|x| x * x).sum::<f64>().sqrt() / a[1];
+        let db = [a[1] / input, a[2] / a[1], a[3] / a[1], thd].map(|x| 20. * x.log10());
+        for (field, expected) in fields[1..5].iter().zip(db) {
+            assert!(
+                (field.parse::<f64>()? - expected).abs() < 1e-10,
+                "{peak}: {field} vs {expected}"
+            );
+        }
+        gains.push(db[0]);
+    }
+    let target = gains[0] - 1.;
+    assert!(gains[2] > target && gains[3] < target);
+    let crossing = 0.02 + 0.03 * (gains[2] - target) / (gains[2] - gains[3]);
+    assert!((p1 - crossing).abs() < 1e-10);
+
+    // A late Newton failure must not publish the successful prefix.
+    flags.insert("--drive-amplitudes".into(), "0.01,1e5".into());
+    let mut failed = Table::batch(true);
+    let err = run(&load("1")?, &flags, &mut failed, 1).unwrap_err();
+    assert!(err.to_string().contains("[hb_newton reason=LineSearch"));
+    assert_eq!(crate::outcome::classify(&*err), crate::Exit::Exec);
+    assert!(failed.rows.is_empty() && failed.summaries.is_empty());
+    Ok(())
+}
+
+#[test]
+fn power_sweep_suppresses_ratios_at_a_doubler_output() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("doubler.sp");
+    let netlist = "Doubler\nVin in 0 sin(0 1 1k)\nBout out 0 V=v(in)*v(in)\n.hb 1k 3\n.end";
+    std::fs::write(&path, netlist)?;
+    let deck = crate::deck::load_deck(&path, &Flags::new())?;
+    let c = deck.circuit()?;
+    // Measure the drive to inspect the orbit even when the output has no H1.
+    let vin = c.branch("vin").unwrap();
+    let cfg = Circuit::hb_power_sweep_config(1e3, 3, vin, c.node("in").unwrap());
+    let report = c.run_hb_power_sweep_recycled(&[0.5], cfg)?;
+    let h = &report.points[0].orbit.harmonics;
+    let out = c.node("out").unwrap().0;
+    assert_eq!(h[1][out].abs(), 0.);
+    // Squaring a 0.5 V sine gives 0.125 V peak at 2f, split between the two bins.
+    assert!((h[2][out].abs() - 0.0625).abs() < 1e-14);
+    let args = ["--probe", "v(out)", "--drive-amplitudes", "0.5"];
+    let flags = crate::parse_flags(args.map(String::from), FLAGS)?.unwrap();
+    let mut table = Table::batch(true);
+    run(&deck, &flags, &mut table, 1)?;
+    assert!(table.rows.starts_with("[0.5,null,null,null,null,null,"));
+    assert!(table.summaries[0].1.contains(r#""p1db_input_v":null"#));
+    Ok(())
+}
+
+#[test]
+fn power_sweep_rejects_bad_lists_modes_and_terminals() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("two.sp");
+    std::fs::write(
+        &path,
+        "Two drives
+V1 in 0 sin(0 1 1k)
+V2 aux 0 sin(0 2 1k)
+Vdd supply 0 3
+R1 in 0 1k
+.hb 1k 3
+.end",
+    )?;
+    let mut deck = crate::deck::load_deck(&path, &Flags::new())?;
+    let reject = |deck: &LoadedDeck, args: &[&str], expected: &str| {
+        let mut table = Table::batch(true);
+        let err = crate::parse_flags(args.iter().copied().map(String::from), FLAGS)
+            .and_then(|flags| run(deck, &flags.unwrap(), &mut table, 1))
+            .unwrap_err();
+        assert_eq!(crate::outcome::classify(&*err), Usage, "{args:?}");
+        assert!(err.to_string().contains(expected), "{args:?}: {err}");
+        assert!(table.rows.is_empty() && table.summaries.is_empty());
+    };
+    let (list, source, probe) = ("--drive-amplitudes", "--drive-source", "--probe");
+    let valid = [list, "0.1", source, "V2", probe, "v(aux)"];
+    reject(&deck, &[list, "1", probe, "v(in)"], "multiple SIN voltage");
+    reject(&deck, &valid, "another active SIN source");
+    deck.hold_voltage("v1", 0.)?;
+    let reject = |args: &[&str], expected: &str| reject(&deck, args, expected);
+    let bad_list = |bad: &str, msg: &str| reject(&[list, bad, probe, "v(aux)"], msg);
+    bad_list("", "missing value for --drive-amplitudes");
+    for bad in [
+        " ", ",1", "1,", "1,,2", "1,NaN", "nan", "inf", "-inf", "0.1,nan", "0.1,inf", "1e999",
+        "1,x",
+    ] {
+        bad_list(bad, "--drive-amplitudes requires a finite number");
+    }
+    for bad in ["0", "-1", "-0.1", "1,1", "2,1", "0.2,0.1"] {
+        bad_list(bad, "strictly increasing positive peak volts");
+    }
+    for mode in [
+        "--autonomous",
+        "--sp",
+        "--pac",
+        "--pxf",
+        "--pnoise",
+        "--load-pull",
+        "--spectrum",
+    ] {
+        let values: &[&str] = match mode {
+            "--load-pull" => &["0"],
+            "--sp" | "--autonomous" | "--spectrum" => &[],
+            _ => &["10"],
+        };
+        let args = [&valid[..], &[mode], values].concat();
+        reject(&args, &format!("{list} is incompatible with {mode}"));
+    }
+    for extra in [
+        ["--tones", "1k,2k"],
+        ["--hb-precond", "standard"],
+        ["--source", "V1"],
+        ["-o", "sweep.raw"],
+        ["--sens", "v(in)"],
+    ] {
+        let args = [&valid[..], &extra].concat();
+        reject(&args, &format!("{list} is incompatible with {}", extra[0]));
+    }
+    for k in ["2", "32"] {
+        let args = [&valid[..], &["--harmonics", k]].concat();
+        reject(&args, "requires 3 through 31 harmonics");
+    }
+    reject(&valid[..4], "missing --probe");
+    reject(&valid[2..], "--drive-source requires --drive-amplitudes");
+    for name in ["unknown", "Vdd"] {
+        let args = [list, "1", source, name, probe, "v(aux)"];
+        reject(&args, "unknown --drive-source");
+    }
+    for label in ["i(v1)", "v(in,aux)", "v(0)"] {
+        reject(&[list, "1", probe, label], "single-ended voltage --probe");
+    }
+    reject(&[list, "1", probe, "v(x)"], "unknown probe v(x)");
+    let mismatch = [&valid[..], &["--fund", "2k"]].concat();
+    reject(&mismatch, "SIN frequency must match FUND");
+    let mut flags = crate::parse_flags(valid.map(String::from), FLAGS)?.unwrap();
+    for (json, expected) in [
+        (true, "[0.1,0,null,null,null,null,0]\n"),
+        (false, "0.1,0,,,,,0\n"),
+    ] {
+        let mut table = Table::batch(json);
+        run(&deck, &flags, &mut table, 1)?;
+        assert_eq!(table.rows, expected);
+    }
+    flags.insert(probe.into(), "v(supply)".into());
+    let mut dc = Table::batch(true);
+    run(&deck, &flags, &mut dc, 1)?;
+    assert_eq!(dc.rows, "[0.1,null,null,null,null,null,0]\n");
+    assert!(dc.summaries[0].1.contains(r#""p1db_input_v":null"#));
+    Ok(())
 }
 
 #[test]

@@ -194,6 +194,12 @@ Transient solver options (omit on|off to enable a switch)
                            Dense and reduced solves can bypass GMRES. In this mode
                            JSON includes transient LU and GMRES counts and uses
                            serial stepping with --clock-period.
+  --ordering-policy amd|auto-pex|nd
+                           Select the sparse LU ordering (default amd).
+                           nd requests nested dissection. On eligible patterns,
+                           auto-pex uses it only if it reduces symbolic fill
+                           by more than 10% compared with AMD. JSON reports
+                           the requested policy for auto-pex and nd.
   --rc-fmax HZ             Apply TICER at a positive band edge (off unless mx)
   --condense [on|off]      Condense linear RC chains and eligible device rows (default off)
   --reduced-newton [on|off|auto] Reduce passive and private rows and reuse factors on residual-only passes
@@ -693,6 +699,15 @@ The HB card sets the order (default 9). --top-k ranks device/sideband pairs.
 === zams hb --help (exit=0) ===
 Usage: zams hb --netlist FILE [OPTIONS]
 Solve harmonic balance for --probe V(p[,n]) or I(branch), or use --sp with RF ports.
+  --drive-amplitudes LIST  Sweep strictly increasing positive peak volts, e.g. 0.005,0.01,0.02,0.05,0.1.
+                  Uses recycled single-tone HB with --probe V(out) and 3 to 31 harmonics.
+  --drive-source NAME  Select the SIN voltage source at FUND (required if several).
+                  All other SIN sources must have zero amplitude. A zero output
+                  fundamental leaves gain, distortion and P1dB empty.
+                  Report gain (dB), HD2/HD3 (dBc), THD (dB), total matvecs and
+                  p1db_input_v at the first 1 dB drop from initial gain, interpolated
+                  in peak volts. Missing crossings and zero distortion give empty
+                  fields (null in JSON). With --json, see also summary.hb_power_sweep.
   --hb-precond standard|coupled-gcrodr  Select the Newton linear solver for driven single-tone HB.
                   Standard is the default. Coupled GCRO-DR uses two neighboring bands
                   on each side, restart 32 and one recycled vector. With this flag,
