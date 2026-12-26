@@ -144,7 +144,9 @@ pub(super) fn skip_string(chars: &mut std::str::CharIndices<'_>, quote: char) ->
             chars.next();
         }
     }
-    Err(error("unterminated Spectre string"))
+    Err(error(format!(
+        "unterminated Spectre string (unclosed {quote})"
+    )))
 }
 
 fn check_strings(text: &str) -> Result<()> {
@@ -790,9 +792,7 @@ pub(super) fn read_bound(
         inventory: inventory.then(Vec::new),
         ..Default::default()
     };
-    let mut flat = select(src, path, dir, inputs, conditions, campaign)?;
-    super::sampling::prepare_widths(&mut flat.lines)?;
-    Ok(flat)
+    select(src, path, dir, inputs, conditions, campaign)
 }
 
 pub(super) fn select(

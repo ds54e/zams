@@ -58,8 +58,9 @@ fn statistics_words(lines: &[Line]) -> Vec<(usize, &str)> {
 }
 
 // Check the declared spread before percent or multiplicity scaling. A positive
-// percentage of a zero nominal is legitimate.
-pub(super) fn prepare_widths(lines: &mut [Line]) -> Result<()> {
+// percentage of a zero nominal is legitimate. DC mismatch also needs a
+// zero-width site in the draw ledger to report its zero variance.
+pub(super) fn prepare_widths(lines: &mut [Line], allow_zero: bool) -> Result<()> {
     let words = statistics_words(lines);
     let mut edits = Vec::new();
     for (i, &(line, key)) in words.iter().enumerate() {
@@ -96,14 +97,22 @@ pub(super) fn prepare_widths(lines: &mut [Line]) -> Result<()> {
             continue;
         };
         if expr.independent(false) {
-            if !expr.constant_value().is_ok_and(|v| v > 0.) {
+            if !expr
+                .constant_value()
+                .is_ok_and(|v| v > 0. || (allow_zero && v == 0.))
+            {
+                let limit = if allow_zero {
+                    "nonnegative"
+                } else {
+                    "positive"
+                };
                 return Err(format!(
-                    "{}: vary {key} must be finite and positive",
+                    "{}: vary {key} must be finite and {limit}",
                     lines[line].origin
                 )
                 .into());
             }
-        } else {
+        } else if !allow_zero {
             // Width expressions bind in the sampled instance, possibly after
             // a sweep or another draw. Route zero to the sampler's negative
             // width check and return every nonzero value unchanged.

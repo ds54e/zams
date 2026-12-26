@@ -226,7 +226,7 @@ pub(super) fn top_masters(lines: &[Line]) -> Result<BTreeSet<String>> {
         let (cmd, tail) = split(&line.text);
         // Batch selection sees the original options before advisory keys and
         // save selectors are consumed and the remaining pairs are reprinted.
-        if let (false, ("options", args)) = (line.spice, split(tail)) {
+        if let (false, Some(args)) = (line.spice, super::option_args(cmd, tail)) {
             check_assignments(args).map_err(|e| super::located(Some(&line.origin), e))?;
         }
         if (!line.spice && matches!(cmd, "subckt" | "model"))
@@ -957,7 +957,7 @@ impl Declarations {
                 continue;
             }
             if !line.spice {
-                if let ("options", params) = split(args) {
+                if let Some(params) = super::option_args(cmd, args) {
                     check_options(params).map_err(at)?;
                 } else if super::is_parameters(&line.text) && line.text.contains(',') {
                     check_assignments(&line.text["parameters".len()..]).map_err(at)?;

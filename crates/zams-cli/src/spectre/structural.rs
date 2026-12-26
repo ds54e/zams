@@ -58,6 +58,7 @@ pub(super) struct Replay {
     wanted: Option<String>,
     plot: Option<usize>,
     plot_count: usize,
+    allow_zero_width: bool,
     meter_native_lines: bool,
     periodic_stb: bool,
     check_ie_invariance: bool,
@@ -122,7 +123,7 @@ impl Replay {
         }
         // A zero width in the new arm can contradict the predicate that
         // selected it. Preserve that diagnostic before rejecting the width.
-        let widths = super::sampling::prepare_widths(&mut flat.lines);
+        let widths = super::sampling::prepare_widths(&mut flat.lines, self.allow_zero_width);
         let mut branch = Cards {
             analysis: self.wanted.clone(),
             cosim_config: super::merge_config(self.external.as_deref().cloned(), flat.amsd)?,
@@ -281,6 +282,7 @@ impl Source<'_> {
         let (dir, wanted) = (self.dir, self.wanted);
         let defaults = sweep::top_defaults(overrides)?;
         let campaign = cards.preloaded.campaign.clone();
+        let allow_zero_width = cards.analysis.as_deref() == Some("dcmatch");
         let select = |bindings, inputs: &mut _| -> Result<_> {
             let mut flat = input::read_bound(
                 self.src,
@@ -291,6 +293,7 @@ impl Source<'_> {
                 campaign.as_deref(),
                 false,
             )?;
+            super::sampling::prepare_widths(&mut flat.lines, allow_zero_width)?;
             let runs = flat.control_runs(wanted);
             if runs.len() <= 1 {
                 flat.select_control(&runs, 0)?;
@@ -346,6 +349,7 @@ impl Source<'_> {
                         wanted: wanted.map(str::to_owned),
                         plot,
                         plot_count,
+                        allow_zero_width,
                         meter_native_lines: cards.meter_native_lines,
                         periodic_stb: cards.periodic_stb,
                         check_ie_invariance: cards.check_ie_invariance,

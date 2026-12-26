@@ -284,7 +284,7 @@ fn validate_cells(lines: &[input::Line]) -> Result<()> {
                 args == name
             };
             if !args.is_empty() && !matches {
-                return Err(format!("{at}: expected {cmd} {name} (opened at {opening})").into());
+                return Err(format!("{at}: expected ends {name} (opened at {opening})").into());
             }
         } else if !line.spice && cmd == "ahdl_include" && !args.starts_with('(') {
             return Err(format!("{at}: unsupported Spectre ahdl_include {args}").into());
@@ -382,6 +382,15 @@ fn lower_spice(lines: &mut Vec<input::Line>, inputs: &mut BTreeSet<PathBuf>) -> 
 
 fn is_parameters(text: &str) -> bool {
     text.split(|c: char| c.is_whitespace() || c == '(').next() == Some("parameters")
+}
+
+// Validation and lowering must agree when "options" is a name on another card.
+fn option_args<'a>(cmd: &str, args: &'a str) -> Option<&'a str> {
+    let ("options", tail) = split(args) else {
+        return None;
+    };
+    (!tail.starts_with('=') && !matches!(cmd, "subckt" | "ends" | "model" | "save" | "global"))
+        .then_some(tail)
 }
 
 fn temperature_option(args: &str, key: &str) -> Result<Option<String>> {
@@ -726,6 +735,10 @@ impl Template {
             cards.preloaded.campaign.as_deref(),
             cards.invocation.sequential || cards.invocation.command == Some("compat"),
         )?;
+        sampling::prepare_widths(
+            &mut flat.lines,
+            cards.analysis.as_deref() == Some("dcmatch"),
+        )?;
         let offsets = expand_models(&mut flat.lines)?;
         if !offsets.is_empty() {
             flat.translated = true;
@@ -919,12 +932,7 @@ impl Template {
         for line in &mut lines {
             let top = depth.top_level(line);
             let (cmd, args) = split(&line.text);
-            let (keyword, tail) = split(args);
-            if !line.spice
-                && keyword == "options"
-                && !tail.starts_with('=')
-                && !matches!(cmd, "subckt" | "ends" | "model" | "save" | "global")
-            {
+            if let (false, Some(tail)) = (line.spice, option_args(cmd, args)) {
                 let mut opts = fields(tail)
                     .and_then(|w| front::Params::read(&w))
                     .map_err(|e| located(Some(&line.origin), e))?

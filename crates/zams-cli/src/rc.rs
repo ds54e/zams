@@ -692,8 +692,9 @@ impl Network {
             let ground = name == "0"
                 || (name.eq_ignore_ascii_case("gnd") && net.dspf_ground.as_deref() != Some("gnd"));
             if !seen.insert((!ground).then_some(id)) {
+                let name = literal(net.names.name(id), net.divider.unwrap_or('/'));
                 return Err(format!(
-                    "{}:{line}: duplicate DSPF formal port {name}",
+                    "{}:{line}: duplicate DSPF formal pin {name}",
                     path.display()
                 )
                 .into());
