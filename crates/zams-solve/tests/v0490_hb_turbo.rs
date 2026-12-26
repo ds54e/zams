@@ -108,6 +108,21 @@ fn circuit(case: Case, workers: usize) -> Result<(Circuit, Node)> {
 // Construct a fresh circuit to include cold stability checks. Time only the public solve.
 fn solve(case: Case, workers: usize) -> Result<(u128, Vec<u64>)> {
     let (c, out) = circuit(case, workers)?;
+    // Output baselines from 106c1645. Allow libm variation across platforms
+    // (1 ppm in voltage, 1e-6 dB in level ratios). AC coefficients are half peak.
+    let check_v = |name: &str, actual: f64, expected: f64| {
+        assert!(
+            (actual - expected).abs() <= 1e-6 * expected.abs(),
+            "{case:?} {workers}T {name}: {actual} V, expected {expected} V"
+        );
+    };
+    let check_db = |name: &str, ratio: f64, expected: f64| {
+        let actual = 20. * ratio.log10();
+        assert!(
+            (actual - expected).abs() <= 1e-6,
+            "{case:?} {workers}T {name}: {actual} dB, expected {expected} dB"
+        );
+    };
     let mut bits = Vec::new();
     let (ns, bands) = match case {
         Case::Mixer => {
@@ -116,7 +131,12 @@ fn solve(case: Case, workers: usize) -> Result<(u128, Vec<u64>)> {
             let ns = start.elapsed().as_nanos();
             assert_eq!(hb.fft_size, [64, 16]);
             assert_eq!(hb.harmonics.len(), 109);
-            assert!(hb.coefficient(1, -1, out).unwrap().abs() > 1e-6);
+            let peak = |a, b| 2. * hb.coefficient(a, b, out).unwrap().abs();
+            let if_peak = peak(1, -1);
+            check_v("DC", hb.harmonics[0][out.0].re, 0.0353601564);
+            check_v("IF peak", if_peak, 9.67477082e-5);
+            check_db("sum/IF", peak(1, 1) / if_peak, -4.57787814);
+            check_db("2LO/IF", peak(2, 0) / if_peak, 27.98116168);
             assert!(hb.truncation_defect <= 1e-6);
             bits.extend(hb.frequencies_hz.map(f64::to_bits));
             bits.extend(hb.fft_size.map(|n| n as u64));
@@ -127,12 +147,22 @@ fn solve(case: Case, workers: usize) -> Result<(u128, Vec<u64>)> {
             (ns, hb.harmonics)
         }
         Case::Pa31 | Case::Lna15 => {
-            let k = if matches!(case, Case::Pa31) { 31 } else { 15 };
+            let (k, dc_v, peak_v, hd2_db, hd3_db) = if matches!(case, Case::Pa31) {
+                (31, 2.18922463, 0.392055960, -11.71450084, -30.20461982)
+            } else {
+                (15, 2.05508237, 0.0263694450, -40.22406167, -96.41013805)
+            };
             let start = Instant::now();
             let (hb, steps) = c.harmonic_balance_counted(LO, k)?;
             let ns = start.elapsed().as_nanos();
             assert_eq!(hb.harmonics.len(), k + 1);
-            assert!(hb.harmonics[2][out.0].abs() > 1e-7 && steps > 1);
+            assert!(steps > 1);
+            let peak = |h: usize| 2. * hb.harmonics[h][out.0].abs();
+            let fundamental = peak(1);
+            check_v("DC", hb.harmonics[0][out.0].re, dc_v);
+            check_v("fundamental peak", fundamental, peak_v);
+            check_db("HD2", peak(2) / fundamental, hd2_db);
+            check_db("HD3", peak(3) / fundamental, hd3_db);
             bits.extend([hb.frequency_hz.to_bits(), hb.fft_size as u64, steps as u64]);
             (ns, hb.harmonics)
         }
@@ -244,25 +274,7 @@ fn edge_cases(workers: usize) -> Result<()> {
 fn hb_zero_ulp_and_edges() -> Result<()> {
     for case in CASES {
         let (_, reference) = solve(case, 1)?;
-        // 106c1645, Rust 1.100.0 release. Device and trigonometric libm
-        // results can vary by platform. Check every worker word everywhere.
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_os = "linux",
-            target_env = "gnu",
-            not(debug_assertions)
-        ))]
-        {
-            let golden = match case {
-                Case::Pa31 => 0xb6d1_9f27_edfb_c55a,
-                Case::Lna15 => 0x2f00_cefa_aafb_4d9e,
-                Case::Mixer => 0xfda8_e8c5_89d9_f161,
-            };
-            let digest = reference.iter().fold(zams_solve::FNV_OFFSET, |hash, word| {
-                zams_solve::fnv1a(hash, &word.to_le_bytes())
-            });
-            assert_eq!(digest, golden, "{case:?} baseline");
-        }
+        // On the same build every output word must match the 1T solve exactly.
         for workers in [4, 8] {
             let (_, actual) = solve(case, workers)?;
             assert_eq!(actual.len(), reference.len());
