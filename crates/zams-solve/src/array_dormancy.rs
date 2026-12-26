@@ -3,8 +3,8 @@
 //! border (BL, BLB) and one private two-node block per active latch.
 //!
 //! The accepted voltages specify *all* MOS and capacitor charges. Frozen
-//! cells use a tangent only for charge differences. Audits and retries
-//! reconstruct physical Q at the accepted bias, never at a rejected iterate.
+//! cells use a tangent only for charge differences. Each template keeps
+//! physical Q at the last accepted bias for the next audit or wake.
 //! Voltages, currents, capacitances and time are in SI units.
 
 use crate::{
@@ -55,7 +55,9 @@ pub struct DormancyConfig {
     pub v_dormant_tol: f64,
     pub i_dormant_tol: f64,
     pub wake_i_tol: f64,
-    /// Recompute exact template KCL every N steps and at the final step.
+    /// Number of steps per rollback interval (positive, default 1). Every
+    /// step checks exact template KCL and pass-gate cutoff. A failure replays
+    /// the entire interval with the affected column awake.
     pub audit_interval: usize,
     pub max_newton: usize,
 }
@@ -68,7 +70,7 @@ impl Default for DormancyConfig {
             v_dormant_tol: 1e-6,
             i_dormant_tol: 1e-10,
             wake_i_tol: 1e-8,
-            audit_interval: 8,
+            audit_interval: 1,
             max_newton: 24,
         }
     }
@@ -90,13 +92,14 @@ pub struct DormancyAudit {
     /// Fraction of accepted cell-steps solved with a frozen load.
     pub dormant_fraction: f64,
     pub wake_events: usize,
-    /// Rejected column steps, including retries caused by Newton excursions.
+    /// Discarded column steps, including the failed trial and any rolled-back prefix.
     pub rollback_steps: usize,
-    /// Worst exact residual sampled, including trials that caused a retry.
+    /// Worst exact residual checked, including trials that caused a retry.
     pub max_audit_kcl_defect: f64,
-    /// Includes the active equations at every step and the frozen equations
-    /// at each audit, excluding rejected trials.
+    /// Worst active and frozen KCL defect across all returned steps.
     pub max_accepted_kcl_defect: f64,
+    /// Active 6T cell stamps across all Newton iterations, including retries.
+    pub active_cell_evaluations: usize,
     /// Number of template loads used on accepted column steps.
     pub template_convolutions: usize,
 }
@@ -131,14 +134,45 @@ fn positive(v: f64) -> bool {
 // validated slot fixes the device kind and pins, so no digest is needed.
 fn parameters(m: &mut Mos1, key: &mut Vec<u64>) -> Result<()> {
     m.validate_parameters()?;
-    let t = m.tnom.unwrap_or(27.);
-    m.apply_temperature(t)?;
-    let channel = [m.vth, m.kp, t, m.phi, m.gamma, m.lambda];
-    let geometry = [m.w, m.l, m.multiplier];
-    let junction = [m.isat, m.js, m.ad, m.asrc, m.cj, m.mj, m.pb, m.gmin];
-    let caps = [m.cox, m.xqc, m.cgso, m.cgdo, m.cgbo, m.meyer_cox];
-    let noise = [m.kf, m.af, m.nlev as f64];
-    if t <= -273.15 || m.phi <= 0. || m.kp <= 0. || junction.iter().chain(&caps).any(|&v| v < 0.) {
+    m.apply_temperature(m.tnom.unwrap_or(27.))?;
+    // Keep this pattern exhaustive so a new MOS1 field requires a key decision.
+    let Mos1 {
+        terminals: _,
+        kind: _,
+        vth,
+        kp,
+        tnom,
+        phi,
+        gamma,
+        isat,
+        js,
+        ad,
+        asrc,
+        w,
+        l,
+        lambda,
+        cox,
+        kf,
+        af,
+        nlev,
+        xqc,
+        cgso,
+        cgdo,
+        cgbo,
+        cj,
+        mj,
+        pb,
+        gmin,
+        multiplier,
+        meyer_cox,
+    } = *m;
+    let t = tnom.unwrap_or(27.);
+    let channel = [vth, kp, t, phi, gamma, lambda];
+    let geometry = [w, l, multiplier];
+    let junction = [isat, js, ad, asrc, cj, mj, pb, gmin];
+    let caps = [cox, xqc, cgso, cgdo, cgbo, meyer_cox];
+    let noise = [kf, af, f64::from(nlev)];
+    if t <= -273.15 || phi <= 0. || kp <= 0. || junction.iter().chain(&caps).any(|&v| v < 0.) {
         return Err(error("invalid array MOS1 parameters"));
     }
     for values in [&channel[..], &geometry, &junction, &caps, &noise] {
@@ -270,6 +304,7 @@ impl DormancyArrayFx {
                     columns.push(samples);
                     audit.wake_events += a.wake_events;
                     audit.rollback_steps += a.rollback_steps;
+                    audit.active_cell_evaluations += a.active_cell_evaluations;
                     audit.template_convolutions += a.template_convolutions;
                     audit.max_audit_kcl_defect =
                         audit.max_audit_kcl_defect.max(a.max_audit_kcl_defect);
@@ -315,7 +350,13 @@ impl Bias {
         )
     }
 
-    fn stamp(self, mos: &[Mos1], cap: f64, vdd: f64, tmp: &mut LocalStamp) -> Result<Stamp> {
+    fn stamp<const FULL_JACOBIAN: bool>(
+        self,
+        mos: &[Mos1],
+        cap: f64,
+        vdd: f64,
+        tmp: &mut LocalStamp,
+    ) -> Result<Stamp> {
         let v = [self.x[0], self.x[1], self.bl[0], self.bl[1], self.wl, vdd];
         if !v.iter().all(|x| x.is_finite()) {
             return Err(error("nonfinite array trial"));
@@ -330,21 +371,33 @@ impl Bias {
         }
         for m in mos {
             let x = m.terminals.map(|n| voltage(&v, n));
-            let point = EvalPoint {
-                x: &x,
-                time: 0.,
-                init_lim: false,
-                enable_lim: false,
-                tran: true,
-            };
-            m.evaluate(&point, tmp);
-            tmp.validate(4, true)?;
+            // An audit needs physical I and Q on all six devices, but only
+            // the two pass gates contribute to the next bitline tangent.
+            let linearize = FULL_JACOBIAN || m.terminals[1] == WL;
+            if linearize {
+                let point = EvalPoint {
+                    x: &x,
+                    time: 0.,
+                    init_lim: false,
+                    enable_lim: false,
+                    tran: true,
+                };
+                m.evaluate(&point, tmp);
+                tmp.validate(4, true)?;
+            } else {
+                m.flow(&x, tmp);
+                finite(&tmp.f)?;
+                finite(&tmp.q)?;
+            }
             if m.terminals[1] == WL && m.op_bias(&x).2 >= 0. {
                 s.off = false;
             }
             for (p, Node(i)) in m.terminals.into_iter().enumerate().filter(|(_, n)| n.0 < 4) {
                 s.i[i] += tmp.f[p];
                 s.q[i] += tmp.q[p];
+                if !linearize {
+                    continue;
+                }
                 for (k, Node(j)) in m.terminals.into_iter().enumerate().filter(|(_, n)| n.0 < 4) {
                     s.g[i][j] += tmp.jf[4 * p + k];
                     s.c[i][j] += tmp.jq[4 * p + k];
@@ -356,13 +409,18 @@ impl Bias {
 }
 
 impl Stamp {
+    fn kcl(&self, old: [f64; 4], rate: f64) -> [f64; 4] {
+        std::array::from_fn(|i| self.i[i] + rate * (self.q[i] - old[i]))
+    }
+
     fn equations(&self, old: [f64; 4], rate: f64) -> Result<[Row; 4]> {
         let mut a = [[0.; 5]; 4];
+        let kcl = self.kcl(old, rate);
         for i in 0..4 {
             for j in 0..4 {
                 a[i][j] = self.g[i][j] + rate * self.c[i][j];
             }
-            a[i][4] = self.i[i] + rate * (self.q[i] - old[i]);
+            a[i][4] = kcl[i];
         }
         finite(a.as_flattened())?;
         Ok(a)
@@ -405,20 +463,40 @@ fn eliminate(a: &mut [Row], first: usize) -> Result<()> {
     finite(a.as_flattened())
 }
 
-struct Frozen {
-    bias: Bias,
-    rows: BTreeSet<usize>,
+// The physical charge and bitline tangent belong to the same endpoint.
+// The wake radius remains relative to the original frozen bias.
+#[derive(Clone, Copy)]
+struct Template {
+    q: [f64; 4],
     leak: Pair,
     g: Pair,
     c: Pair,
 }
 
-impl Frozen {
+impl Template {
+    fn new(s: &Stamp) -> Self {
+        Self {
+            q: s.q,
+            leak: [s.i[2], s.i[3]],
+            g: [s.g[2][2], s.g[3][3]],
+            c: [s.c[2][2], s.c[3][3]],
+        }
+    }
+
     fn load(&self, j: usize, bl: Pair, prev: Pair, rate: f64) -> f64 {
-        self.leak[j] + self.g[j] * (bl[j] - self.bias.bl[j]) + rate * self.c[j] * (bl[j] - prev[j])
+        self.leak[j] + (self.g[j] + rate * self.c[j]) * (bl[j] - prev[j])
     }
 }
 
+#[derive(Clone)]
+struct Frozen {
+    bias: Bias,
+    rows: BTreeSet<usize>,
+    accepted: Template,
+    trial: Template,
+}
+
+#[derive(Clone)]
 struct Active {
     id: usize,
     x: Pair,
@@ -431,11 +509,13 @@ struct Trial {
     back: [Row; 2],
 }
 
+#[derive(Clone)]
 struct Column<'a> {
     array: &'a DormancyArrayFx,
     cfg: DormancyConfig,
     audit: DormancyAudit,
     bl: Pair,
+    precharge_q: [f64; 4],
     active: BTreeMap<usize, Active>,
     frozen: BTreeMap<Key, Frozen>,
     tmp: LocalStamp,
@@ -452,11 +532,13 @@ impl<'a> Column<'a> {
             array,
             cfg,
             bl,
+            precharge_q: [0.; 4],
             audit: DormancyAudit::default(),
             active: BTreeMap::new(),
             frozen: BTreeMap::new(),
             tmp: LocalStamp::default(),
         };
+        col.precharge_q = col.precharge(bl, &ArrayStep::default())?.q;
         let mut groups = BTreeMap::<_, BTreeSet<_>>::new();
         for (r, &cell) in cells.iter().enumerate() {
             groups.entry(cell).or_default().insert(r);
@@ -474,7 +556,7 @@ impl<'a> Column<'a> {
 
     fn cell(&mut self, id: usize, bias: Bias) -> Result<Stamp> {
         let m = &self.array.models[id];
-        bias.stamp(&m.mos, m.storage_cap, self.array.vdd, &mut self.tmp)
+        bias.stamp::<true>(&m.mos, m.storage_cap, self.array.vdd, &mut self.tmp)
     }
 
     fn classify(
@@ -495,9 +577,8 @@ impl<'a> Column<'a> {
             let group = self.frozen.entry(bias.key(id)).or_insert_with(|| Frozen {
                 bias,
                 rows: BTreeSet::new(),
-                leak: [s.i[2], s.i[3]],
-                g: [s.g[2][2], s.g[3][3]],
-                c: [s.c[2][2], s.c[3][3]],
+                accepted: Template::new(s),
+                trial: Template::new(s),
             });
             group.rows.extend(rows);
         } else {
@@ -514,14 +595,11 @@ impl<'a> Column<'a> {
         }
     }
 
-    fn wake(&mut self, key: Key, row: Option<usize>) -> Result<()> {
+    fn wake(&mut self, key: Key, row: Option<usize>) {
         let mut group = self.frozen.remove(&key).unwrap();
         let id = key.0;
-        let bias = Bias {
-            bl: self.bl,
-            ..group.bias
-        };
-        let q = self.cell(id, bias)?.q;
+        let x = group.bias.x;
+        let q = group.accepted.q;
         let rows = if let Some(r) = row {
             group.rows.remove(&r);
             if !group.rows.is_empty() {
@@ -533,15 +611,49 @@ impl<'a> Column<'a> {
         };
         self.audit.wake_events += rows.len();
         for r in rows {
-            self.active.insert(r, Active { id, x: bias.x, q });
+            self.active.insert(r, Active { id, x, q });
         }
-        Ok(())
     }
 
     fn transient(mut self, steps: &[ArrayStep]) -> Result<(Vec<ArraySample>, DormancyAudit)> {
         let mut samples = Vec::with_capacity(steps.len());
         let initial = ArrayStep::default();
         let mut prev = &initial;
+        for interval in steps.chunks(self.cfg.audit_interval) {
+            let start = samples.len();
+            // A single trial leaves accepted voltages and charges intact on
+            // failure. Only longer intervals need a copy of the column.
+            let snapshot = (interval.len() > 1).then(|| self.clone());
+            if !self.solve_interval(interval, prev, &mut samples, false)? {
+                if let Some(mut saved) = snapshot {
+                    // Retain work and rejected peaks, discard provisional results.
+                    saved.audit.max_audit_kcl_defect = self.audit.max_audit_kcl_defect;
+                    saved.audit.active_cell_evaluations = self.audit.active_cell_evaluations;
+                    self = saved;
+                }
+                self.audit.rollback_steps += samples.len() - start + 1;
+                samples.truncate(start);
+                // BL and BLB are shared. Replay the whole column from the
+                // same preceding drives, keeping all rows awake to the end.
+                while let Some(&key) = self.frozen.keys().next() {
+                    self.wake(key, None);
+                }
+                if !self.solve_interval(interval, prev, &mut samples, true)? {
+                    return Err(error("unrecovered array KCL defect"));
+                }
+            }
+            prev = interval.last().unwrap();
+        }
+        Ok((samples, self.audit))
+    }
+
+    fn solve_interval<'s>(
+        &mut self,
+        steps: &'s [ArrayStep],
+        mut prev: &'s ArrayStep,
+        samples: &mut Vec<ArraySample>,
+        replay: bool,
+    ) -> Result<bool> {
         for (i, step) in steps.iter().enumerate() {
             // Check both edges. Even a sub-threshold gate change injects
             // overlap charge, so wake conservatively on *any* WL motion.
@@ -552,29 +664,17 @@ impl<'a> Column<'a> {
                     .iter()
                     .find(|(_, f)| f.rows.contains(&r) && (v >= self.cfg.v_wake || v != f.bias.wl))
                 {
-                    self.wake(key, Some(r))?;
+                    self.wake(key, Some(r));
                 }
             }
-            let check = (i + 1).is_multiple_of(self.cfg.audit_interval) || i + 1 == steps.len();
-            let old = self.precharge(self.bl, prev)?.q;
-            loop {
-                if let Some(sample) = self.attempt(step, old, check)? {
-                    samples.push(sample);
-                    break;
-                }
-                // BL and BLB are shared. Retry from the unmodified accepted
-                // image with the entire affected column active.
-                if self.frozen.is_empty() {
-                    return Err(error("unrecovered array KCL defect"));
-                }
-                self.audit.rollback_steps += 1;
-                while let Some(&key) = self.frozen.keys().next() {
-                    self.wake(key, None)?;
-                }
-            }
+            let allow_sleep = !replay || i + 1 == steps.len();
+            let Some(sample) = self.attempt(step, allow_sleep)? else {
+                return Ok(false);
+            };
+            samples.push(sample);
             prev = step;
         }
-        Ok((samples, self.audit))
+        Ok(true)
     }
 
     fn precharge(&mut self, bl: Pair, step: &ArrayStep) -> Result<Stamp> {
@@ -583,15 +683,10 @@ impl<'a> Column<'a> {
             bl,
             wl: step.precharge_n,
         }
-        .stamp(&self.array.precharge, 0., self.array.vdd, &mut self.tmp)
+        .stamp::<true>(&self.array.precharge, 0., self.array.vdd, &mut self.tmp)
     }
 
-    fn attempt(
-        &mut self,
-        step: &ArrayStep,
-        old: [f64; 4],
-        check: bool,
-    ) -> Result<Option<ArraySample>> {
+    fn attempt(&mut self, step: &ArrayStep, allow_sleep: bool) -> Result<Option<ArraySample>> {
         let mut bl = self.bl;
         let rate = step.dt.recip();
         let mut trials: Vec<_> = self
@@ -611,7 +706,8 @@ impl<'a> Column<'a> {
             }) {
                 return Ok(None);
             }
-            let [_, _, l, r] = self.precharge(bl, step)?.equations(old, rate)?;
+            let precharge = self.precharge(bl, step)?;
+            let [_, _, l, r] = precharge.equations(self.precharge_q, rate)?;
             let mut border = [l, r];
             for j in SIDES {
                 let g = rate * self.array.cap;
@@ -619,12 +715,13 @@ impl<'a> Column<'a> {
                 border[j][4] += step.sink[j] + g * (bl[j] - self.bl[j]);
                 for f in self.frozen.values() {
                     let n = f.rows.len() as f64;
-                    border[j][2 + j] += n * (f.g[j] + rate * f.c[j]);
-                    border[j][4] += n * f.load(j, bl, self.bl, rate);
+                    border[j][2 + j] += n * (f.accepted.g[j] + rate * f.accepted.c[j]);
+                    border[j][4] += n * f.accepted.load(j, bl, self.bl, rate);
                 }
             }
             let mut residual = [border[0][4], border[1][4]];
             let mut defect = 0_f64;
+            self.audit.active_cell_evaluations += self.active.len();
             for ((&row, a), t) in self.active.iter().zip(&mut trials) {
                 let bias = Bias {
                     x: t.x,
@@ -632,7 +729,8 @@ impl<'a> Column<'a> {
                     wl: step.wl(row),
                 };
                 let m = &self.array.models[a.id];
-                t.stamp = bias.stamp(&m.mos, m.storage_cap, self.array.vdd, &mut self.tmp)?;
+                t.stamp =
+                    bias.stamp::<true>(&m.mos, m.storage_cap, self.array.vdd, &mut self.tmp)?;
                 let mut mat = t.stamp.equations(a.q, rate)?;
                 // Check *uneliminated* KCL, including every BL contribution.
                 for j in SIDES {
@@ -651,12 +749,12 @@ impl<'a> Column<'a> {
             finite(border.as_flattened())?;
             defect = defect.max(residual[0].abs()).max(residual[1].abs());
             if defect <= self.cfg.wake_i_tol.min(1e-12) {
-                if check {
-                    let valid;
-                    (defect, valid) = self.verify(bl, rate, residual, defect)?;
-                    if !valid || defect > self.cfg.wake_i_tol {
-                        return Ok(None);
-                    }
+                let (defect, valid) = self.verify(bl, rate, residual, defect)?;
+                if !valid || defect > self.cfg.wake_i_tol {
+                    return Ok(None);
+                }
+                for f in self.frozen.values_mut() {
+                    f.accepted = f.trial;
                 }
                 self.audit.max_accepted_kcl_defect = self.audit.max_accepted_kcl_defect.max(defect);
                 self.audit.template_convolutions += self.frozen.len();
@@ -673,9 +771,10 @@ impl<'a> Column<'a> {
                             && (t.stamp.i[j] + rate * (t.stamp.q[j] - a.q[j])).abs()
                                 < self.cfg.i_dormant_tol
                     });
-                    self.classify(a.id, bias, [row], &t.stamp, quiet);
+                    self.classify(a.id, bias, [row], &t.stamp, allow_sleep && quiet);
                 }
                 self.bl = bl;
+                self.precharge_q = precharge.q;
                 return Ok(Some(ArraySample {
                     bitlines: bl,
                     active,
@@ -703,27 +802,23 @@ impl<'a> Column<'a> {
         mut defect: f64,
     ) -> Result<(f64, bool)> {
         let mut valid = true;
-        for (&(id, _), f) in &self.frozen {
+        for (&(id, _), f) in &mut self.frozen {
             let model = &self.array.models[id];
-            let mut exact = |bl| {
-                Bias { bl, ..f.bias }.stamp(
-                    &model.mos,
-                    model.storage_cap,
-                    self.array.vdd,
-                    &mut self.tmp,
-                )
-            };
-            let prev = exact(self.bl)?.q;
-            let s = exact(bl)?;
-            let a = s.equations(prev, rate)?;
-            valid &= s.off
-                && SIDES
-                    .iter()
-                    .all(|&j| a[j][4].abs() < self.cfg.i_dormant_tol);
+            let s = Bias { bl, ..f.bias }.stamp::<false>(
+                &model.mos,
+                model.storage_cap,
+                self.array.vdd,
+                &mut self.tmp,
+            )?;
+            let kcl = s.kcl(f.accepted.q, rate);
+            finite(&kcl)?;
+            f.trial = Template::new(&s);
+            valid &= s.off && SIDES.iter().all(|&j| kcl[j].abs() < self.cfg.i_dormant_tol);
             for j in SIDES {
-                let err = f.rows.len() as f64 * (a[j + 2][4] - f.load(j, bl, self.bl, rate));
+                let err =
+                    f.rows.len() as f64 * (kcl[j + 2] - f.accepted.load(j, bl, self.bl, rate));
                 residual[j] += err;
-                defect = defect.max(a[j][4].abs()).max(err.abs());
+                defect = defect.max(kcl[j].abs()).max(err.abs());
             }
         }
         finite(&residual)?;
@@ -776,6 +871,33 @@ mod tests {
         let mut bad = a.clone();
         bad.mos[2].terminals[2] = BLB;
         assert!(make(vec![(bad, false)]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn template_audit_matches_full_stamp() -> Result<()> {
+        let mut latch = cell();
+        for m in &mut latch.mos {
+            let [d, g, s, b] = m.terminals;
+            *m = Mos1::new(m.kind, d, g, s, b);
+            m.gamma = 0.3;
+        }
+        latch.mos[2].terminals.swap(0, 2);
+        let mut tmp = LocalStamp::default();
+        for wl in [0., 1.] {
+            let bias = Bias {
+                x: [0.01, 0.99],
+                bl: [0.91, 0.93],
+                wl,
+            };
+            let full = bias.stamp::<true>(&latch.mos, latch.storage_cap, 1., &mut tmp)?;
+            let audit = bias.stamp::<false>(&latch.mos, latch.storage_cap, 1., &mut tmp)?;
+            assert_eq!(audit.i, full.i);
+            assert_eq!(audit.q, full.q);
+            assert_eq!(audit.off, full.off);
+            assert_eq!(audit.g[2..], full.g[2..]);
+            assert_eq!(audit.c[2..], full.c[2..]);
+        }
         Ok(())
     }
 

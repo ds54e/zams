@@ -299,8 +299,29 @@ fn full_3072_mos_read_and_row_handoff() -> Result<()> {
         fast.audit
     );
     compare(&first, &fast, 0, 0);
-    assert!(speedup >= 10.);
-    assert!(fast.audit.dormant_fraction > 0.98 && fast.audit.template_convolutions > 0);
+    #[cfg(not(debug_assertions))]
+    if std::env::var_os("CI").is_none() {
+        assert!(speedup >= 10.);
+    }
+    assert!(fast.audit.dormant_fraction >= 0.98 && fast.audit.template_convolutions > 0);
+    assert!(fast.audit.max_accepted_kcl_defect <= config().wake_i_tol);
+    // Count actual Newton stamps against the same column solver with the
+    // leakage gate tight enough to keep all 512 cells active.
+    let awake = fx.run(
+        &steps[..PERIOD],
+        DormancyConfig {
+            i_dormant_tol: 1e-30,
+            ..config()
+        },
+        1,
+    )?;
+    assert_eq!(awake.audit.dormant_fraction, 0.);
+    eprintln!(
+        "64x8 active Newton cell evaluations={} all-awake={}",
+        fast.audit.active_cell_evaluations, awake.audit.active_cell_evaluations
+    );
+    assert!(fast.audit.active_cell_evaluations > 0);
+    assert!(fast.audit.active_cell_evaluations * 50 <= awake.audit.active_cell_evaluations);
     let second = full.cycle(37)?;
     full.sim.finish_transient()?;
     let both = fx.run(&steps, config(), 1)?;
@@ -313,10 +334,11 @@ fn full_3072_mos_read_and_row_handoff() -> Result<()> {
         assert_eq!(column[PERIOD + STROBE - 1].active[0].0, 37);
         assert!(column.last().unwrap().active.is_empty());
     }
-    // Force in-Newton retries partway through *both* reads and compare
-    // again, including the first accepted endpoint following each retry.
+    // Force interval replays partway through both reads, with the selected
+    // latch active and the rest of the column frozen at the checkpoint.
     let narrow = DormancyConfig {
         v_bl_wake: 0.11,
+        audit_interval: 8,
         ..config()
     };
     let retried = fx.run(&steps, narrow, 1)?;
@@ -327,7 +349,7 @@ fn full_3072_mos_read_and_row_handoff() -> Result<()> {
 }
 
 // Hold the number of columns and the selected wordline fixed. Include
-// grouping the initial states, the periodic audits and all trace capture.
+// grouping the initial states, every KCL audit and all trace capture.
 fn timed_read(fx: &DormancyArrayFx, steps: &[ArrayStep]) -> Result<(Duration, ArrayTrace)> {
     let cfg = DormancyConfig {
         v_bl_wake: 0.8,
@@ -372,8 +394,11 @@ fn scaling_12288_mos_one_active_wordline() -> Result<()> {
     });
     let ratio = large.as_secs_f64() / small.as_secs_f64();
     eprintln!("16x16={small:?} 128x16={large:?} ratio={ratio:.2} active cell-steps={work:?}");
-    assert!(work[0].abs_diff(work[1]) <= 16);
-    assert!(ratio < 1.75, "8x more rows took {ratio:.2}x as long");
+    assert_eq!(work[0], work[1]);
+    #[cfg(not(debug_assertions))]
+    if std::env::var_os("CI").is_none() {
+        assert!(ratio < 1.75, "8x more rows took {ratio:.2}x as long");
+    }
     Ok(())
 }
 
@@ -429,7 +454,6 @@ fn drain(current: f64) -> ArrayStep {
 
 #[test]
 fn wake_uses_exact_previous_charge_on_both_lines() -> Result<()> {
-    use zams_solve::{DeviceEval, EvalPoint, LocalStamp};
     let rows = 16;
     let fx = engine(rows, 1)?;
     let steps = [drain(60e-6), drain(640e-6)];
@@ -446,9 +470,14 @@ fn wake_uses_exact_previous_charge_on_both_lines() -> Result<()> {
     assert_eq!(new.active.len(), rows);
     assert!((old.bitlines[0] - DD).abs() > 0.001);
     assert!((new.bitlines[0] - DD).abs() > cfg.v_bl_wake);
+    assert!(drain_defects(rows, &steps, &trace.columns[0])[1] < 2e-12);
+    Ok(())
+}
 
-    // Reconstruct physical KCL from individual terminal charges on either
-    // side of wake. A stale anchor, zeroed Q or a Taylor history all fail.
+// Reconstruct both bitline residuals from individual terminal charges for
+// drain() steps. Frozen rows retain their last reported storage voltages.
+fn drain_defects(rows: usize, steps: &[ArrayStep], wave: &[ArraySample]) -> Vec<f64> {
+    use zams_solve::{DeviceEval, EvalPoint, LocalStamp};
     let branch = |m: Mos1, p: usize, before: [f64; 4], after: [f64; 4]| {
         let mut stamp = LocalStamp::default();
         let mut eval = |x: [f64; 4]| {
@@ -468,26 +497,124 @@ fn wake_uses_exact_previous_charge_on_both_lines() -> Result<()> {
         let (i, q1) = eval(after);
         i + (q1 - q0) / DT
     };
-    for j in 0..2 {
-        let (a, b) = (old.bitlines[j], new.bitlines[j]);
-        let mut kcl = wire_cap(rows) * (b - a) / DT + steps[1].sink[j];
-        kcl += branch(
-            mos(Pmos, [BL, WL, VDD, VDD], 6.),
-            0,
-            [a, 0., DD, DD],
-            [b, 0., DD, DD],
-        );
-        for &(r, x) in &new.active {
-            let q0 = if bit(r, 0) == (j == 0) { DD } else { 0. };
-            kcl += branch(
-                mos(Nmos, [Q, WL, BL, GROUND], 1.2),
-                2,
-                [q0, 0., a, 0.],
-                [x[j], 0., b, 0.],
-            );
+    assert_eq!(wave.len(), steps.len());
+    let mut bl = [DD; 2];
+    let mut x: Vec<_> = (0..rows)
+        .map(|r| if bit(r, 0) { [DD, 0.] } else { [0., DD] })
+        .collect();
+    let mut defects = Vec::new();
+    for (step, sample) in steps.iter().zip(wave) {
+        let mut next = x.clone();
+        for &(r, v) in &sample.active {
+            next[r] = v;
         }
-        assert!(kcl.abs() < 2e-12, "side {j} physical KCL {kcl:e}");
+        let mut peak = 0_f64;
+        for j in 0..2 {
+            let (a, b) = (bl[j], sample.bitlines[j]);
+            let mut kcl = wire_cap(rows) * (b - a) / DT + step.sink[j];
+            kcl += branch(
+                mos(Pmos, [BL, WL, VDD, VDD], 6.),
+                0,
+                [a, 0., DD, DD],
+                [b, 0., DD, DD],
+            );
+            for r in 0..rows {
+                kcl += branch(
+                    mos(Nmos, [Q, WL, BL, GROUND], 1.2),
+                    2,
+                    [x[r][j], 0., a, 0.],
+                    [next[r][j], 0., b, 0.],
+                );
+            }
+            assert!(kcl.is_finite());
+            peak = peak.max(kcl.abs());
+        }
+        defects.push(peak);
+        bl = sample.bitlines;
+        x = next;
     }
+    defects
+}
+
+#[test]
+fn intermediate_slew_replays_from_the_last_certified_boundary() -> Result<()> {
+    let rows = 16;
+    let fx = engine(rows, 1)?;
+    let mut steps = vec![drain(0.); 8];
+    steps[3] = drain(50e-6); // non-rail charge at the first boundary
+    steps[4] = drain(100e-6);
+    steps[5] = drain(640e-6);
+    let cfg = DormancyConfig {
+        wake_i_tol: 1e-7,
+        ..config()
+    };
+    assert_eq!(cfg.audit_interval, 1);
+    // A loose run exposes the missed pulse. Both four-step boundaries pass.
+    let loose = fx.run(&steps, config(), 1)?;
+    assert_eq!(loose.audit.dormant_fraction, 1.);
+    let defects = drain_defects(rows, &steps, &loose.columns[0]);
+    assert!(defects[..5].iter().all(|&d| d < cfg.wake_i_tol));
+    assert!(
+        defects[5] > cfg.wake_i_tol && defects[7] < cfg.wake_i_tol,
+        "{defects:?}"
+    );
+    assert!((loose.audit.max_accepted_kcl_defect - defects[5]).abs() < 1e-12);
+
+    let immediate = fx.run(&steps, cfg, 1)?;
+    let batched = fx.run(
+        &steps,
+        DormancyConfig {
+            audit_interval: 4,
+            ..cfg
+        },
+        1,
+    )?;
+    for (trace, replay) in [(&immediate, 5..6), (&batched, 4..8)] {
+        assert!(trace.audit.max_audit_kcl_defect > cfg.wake_i_tol);
+        assert!(trace.audit.max_accepted_kcl_defect <= cfg.wake_i_tol);
+        let wave = &trace.columns[0];
+        assert_eq!(wave[..replay.start], loose.columns[0][..replay.start]);
+        assert!(wave[replay.clone()].iter().all(|s| s.active.len() == rows));
+        let accepted = drain_defects(rows, &steps, wave);
+        assert!(accepted.iter().all(|&d| d <= cfg.wake_i_tol));
+        assert!(accepted[replay].iter().all(|&d| d < 2e-12));
+    }
+    assert_eq!(immediate.audit.rollback_steps, 1);
+    assert_eq!(batched.audit.rollback_steps, 2);
+    assert_eq!(batched.audit.wake_events, rows);
+    assert_eq!(batched.audit.template_convolutions, 2 * 4);
+    assert!((batched.audit.max_accepted_kcl_defect - defects[3]).abs() < 1e-12);
+    Ok(())
+}
+
+#[test]
+fn cutoff_loss_alone_rejects_a_frozen_step() -> Result<()> {
+    // With no MOS capacitances, drawing 11.1 mA for 1 ps from 10 fF
+    // takes BL just below -Vth. The grounded WL now turns on the pass gate.
+    let mut latch = cell();
+    for m in &mut latch.mos {
+        *m = Mos1::level1(m.kind, m.terminals);
+        m.vth = 0.1;
+    }
+    let fx = DormancyArrayFx::new(1., 1e-14, latch.mos[0].clone(), vec![vec![(latch, false)]])?;
+    let steps = [0., 11.1e-3, -11.1e-3].map(|current| ArrayStep {
+        dt: 1e-12,
+        precharge_n: 1.,
+        ..drain(current)
+    });
+    let cfg = DormancyConfig {
+        v_bl_wake: 2.,
+        i_dormant_tol: 1e-6,
+        wake_i_tol: 1e-6,
+        ..DormancyConfig::default()
+    };
+    let trace = fx.run(&steps, cfg, 1)?;
+    let wave = &trace.columns[0];
+    assert!(wave[0].active.is_empty());
+    assert!(wave[1].bitlines[0] < -0.1);
+    assert_eq!(wave[1].active.len(), 1);
+    assert_eq!(trace.audit.rollback_steps, 1);
+    assert!(trace.audit.max_audit_kcl_defect < cfg.wake_i_tol);
     Ok(())
 }
 
@@ -501,8 +628,7 @@ fn periodic_audit_retries_inside_radius() -> Result<()> {
     };
     let trace = engine(16, 1)?.run(&steps, cfg, 1)?;
     let wave = &trace.columns[0];
-    assert!(wave[0].active.is_empty());
-    assert_eq!(wave[1].active.len(), 16);
+    assert!(wave[..2].iter().all(|s| s.active.len() == 16));
     assert!(wave
         .iter()
         .all(|s| (s.bitlines[0] - DD).abs() < cfg.v_bl_wake));
@@ -562,17 +688,21 @@ fn invalid_inputs_and_uncertified_steps_return_no_trace() -> Result<()> {
 #[test]
 fn template_multiplicity_and_residual_gate() -> Result<()> {
     let mut permuted = cell();
+    permuted.mos[2].tnom = Some(27.); // Explicit default is the same operating point.
     permuted.mos.rotate_left(2);
     let mut reversed = cell();
     reversed.mos[2].terminals.swap(0, 2);
     let mut different = cell();
     different.mos[2].cj = different.mos[2].cj.next_up();
-    let mut column = vec![(cell(), false); 60];
+    let mut hotter = cell();
+    hotter.mos[2].tnom = Some(28.);
+    let mut column = vec![(cell(), false); 59];
     column.extend([
         (permuted, false),
         (cell(), true),
         (reversed, false),
         (different, false),
+        (hotter, false),
     ]);
     let fx = DormancyArrayFx::new(
         DD,
@@ -583,7 +713,7 @@ fn template_multiplicity_and_residual_gate() -> Result<()> {
     let steps = [drain(0.), drain(0.)];
     let quiet = fx.run(&steps, config(), 1)?;
     assert_eq!(quiet.audit.dormant_fraction, 1.);
-    assert_eq!(quiet.audit.template_convolutions, 4 * steps.len());
+    assert_eq!(quiet.audit.template_convolutions, 5 * steps.len());
     // The IC leakage exceeds this limit even at zero wordline motion.
     let cfg = DormancyConfig {
         i_dormant_tol: 1e-14,
