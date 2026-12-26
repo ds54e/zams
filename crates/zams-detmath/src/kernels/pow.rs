@@ -81,7 +81,6 @@ const P5: f64 = 4.13813679705723846039e-08; /* 0x3e663769_72bea4d0 */
 const LG2: f64 = 6.93147180559945286227e-01; /* 0x3fe62e42_fefa39ef */
 const LG2_H: f64 = 6.93147182464599609375e-01; /* 0x3fe62e43_00000000 */
 const LG2_L: f64 = -1.90465429995776804525e-09; /* 0xbe205c61_0ca86c39 */
-const OVT: f64 = 8.0085662595372944372e-017; /* -(1024-log2(ovfl+.5ulp)) */
 const CP: f64 = 9.61796693925975554329e-01; /* 0x3feec709_dc3a03fd =2/(3ln2) */
 const CP_H: f64 = 9.61796700954437255859e-01; /* 0x3feec709_e0000000 =(float)cp */
 const CP_L: f64 = -7.02846165095275826516e-09; /* 0xbe3e2fe0_145b01f5 =tail of cp_h*/
@@ -214,6 +213,8 @@ pub fn pow(x: f64, y: f64) -> f64 {
         }
     }
 
+    // Keep |x| = ax * 2^n for the range check, including the near-one path.
+    let mut n: i32 = 0;
     /* |y| is HUGE */
     if iy > 0x41e00000 {
         /* if |y| > 2**31 */
@@ -246,16 +247,15 @@ pub fn pow(x: f64, y: f64) -> f64 {
 
         /* now |1-x| is TINY <= 2**-20, suffice to compute
         log(x) by x-x^2/2+x^3/3-x^4/4 */
-        let t: f64 = ax - 1.0; /* t has 20 trailing zeros */
+        let t: f64 = ax - 1.0;
         let w: f64 = (t * t) * (0.5 - t * (0.3333333333333333333333 - t * 0.25));
-        let u: f64 = IVLN2_H * t; /* ivln2_h has 21 sig. bits */
-        let v: f64 = t * IVLN2_L - w * IVLN2;
+        // t can have 32 significant bits and IVLN2_H has 24. Losing the
+        // low bits of this product costs hundreds of ulps after scaling by y.
+        let u: f64 = IVLN2_H * t;
+        let v: f64 = t * IVLN2_L - w * IVLN2 + product_tail(IVLN2_H, t, u);
         t1 = with_set_low_word(u + v, 0);
         t2 = v - (t1 - u);
     } else {
-        // double ss,s2,s_h,s_l,t_h,t_l;
-        let mut n: i32 = 0;
-
         if ix < 0x00100000 {
             /* take care subnormal number */
             ax *= TWO53;
@@ -325,35 +325,28 @@ pub fn pow(x: f64, y: f64) -> f64 {
     let p_l: f64 = (y - y1) * t1 + y * t2;
     let mut p_h: f64 = y1 * t1;
     let z: f64 = p_l + p_h;
-    let mut j: i32 = (z.to_bits() >> 32) as i32;
-    let i: i32 = z.to_bits() as i32;
-    // let (j, i): (i32, i32) = ((z.to_bits() >> 32) as i32, z.to_bits() as i32);
 
-    if j >= 0x40900000 {
-        /* z >= 1024 */
-        if (j - 0x40900000) | i != 0 {
-            /* if z > 1024 */
-            return s * HUGE * HUGE; /* overflow */
+    if z > 1024.0 {
+        return s * f64::INFINITY;
+    }
+    if z < -1075.0 {
+        return s * 0.0;
+    }
+    if z == -1075.0 || z == 1024.0 {
+        let residual = range_residual(ax, n, y, z);
+        if z == -1075.0 {
+            return if residual > 0.0 {
+                s * f64::from_bits(1)
+            } else {
+                s * 0.0
+            };
         }
-
-        if p_l + OVT > z - p_h {
-            return s * HUGE * HUGE; /* overflow */
-        }
-    } else if (j & 0x7fffffff) >= 0x4090cc00 {
-        /* z <= -1075 */
-        // FIXME: instead of abs(j) use unsigned j
-
-        if (((j as u32) - 0xc090cc00) | (i as u32)) != 0 {
-            /* z < -1075 */
-            return s * TINY * TINY; /* underflow */
-        }
-
-        if p_l <= z - p_h {
-            return s * TINY * TINY; /* underflow */
-        }
+        // Here |residual| < 2^-43. Keep the quadratic term before scaling.
+        return s * scalbn(1.0 + (residual + 0.5 * residual * residual), 1024);
     }
 
     /* compute 2**(p_h+p_l) */
+    let mut j: i32 = (z.to_bits() >> 32) as i32;
     let i: i32 = j & 0x7fffffff_i32;
     k = (i >> 20) - 0x3ff;
     let mut n: i32 = 0;
@@ -373,12 +366,28 @@ pub fn pow(x: f64, y: f64) -> f64 {
     let t: f64 = with_set_low_word(p_l + p_h, 0);
     let u: f64 = t * LG2_H;
     let v: f64 = (p_l - (t - p_h)) * LG2 + t * LG2_L;
-    let mut z: f64 = u + v;
-    let w: f64 = v - (z - u);
-    let t: f64 = z * z;
-    let t1: f64 = z - t * (P1 + t * (P2 + t * (P3 + t * (P4 + t * P5))));
-    let r: f64 = (z * t1) / (t1 - 2.0) - (w + z * w);
-    z = 1.0 - (r - z);
+    let hi = u + v;
+    let lo = v - (hi - u);
+    let increment = reduced_expm1(hi, lo);
+    let mut z = 1.0 + increment;
+    // Half an ulp of hi is at most 2^-55. For |y| <= 1/4 the change
+    // y * dx/x between adjacent bases can be this small. A tie in the
+    // final addition can then step backwards at a change of hi. Only
+    // correct ties where the neighboring reduction reverses the order.
+    if y.abs() <= 0.25 {
+        let lost = increment - (z - 1.0);
+        if lost.abs() == (z.next_up() - z) * 0.5 {
+            let neighbor = if lost > 0. {
+                hi.next_down()
+            } else {
+                hi.next_up()
+            };
+            let edge = 1.0 + reduced_expm1(neighbor, 0.5 * (hi - neighbor));
+            if edge == z + 2.0 * lost {
+                z = edge;
+            }
+        }
+    }
     j = get_high_word(z) as i32;
     j += n << 20;
 
@@ -390,4 +399,63 @@ pub fn pow(x: f64, y: f64) -> f64 {
     }
 
     s * z
+}
+
+fn reduced_expm1(z: f64, w: f64) -> f64 {
+    let t: f64 = z * z;
+    let t1: f64 = z - t * (P1 + t * (P2 + t * (P3 + t * (P4 + t * P5))));
+    let r: f64 = (z * t1) / (t1 - 2.0) - (w + z * w);
+    z - r
+}
+
+// Error-free product tail for the limited exponents in the logarithm reduction.
+// Dekker's split avoids requiring a hardware or library fused multiply-add.
+fn product_tail(a: f64, b: f64, product: f64) -> f64 {
+    fn high(x: f64) -> f64 {
+        let c = 134217729.0 * x; // 2^27 + 1
+        c - (c - x)
+    }
+    let (ah, bh) = (high(a), high(b));
+    let (al, bl) = (a - ah, b - bh);
+    ((ah * bh - product) + al * bh + ah * bl) + al * bl
+}
+
+// When the rounded product is on a range limit, the residual decides
+// between zero and the least subnormal or between finite and infinite.
+// Compute y*log(m*2^k) - limit*log(2) with compensated products and division.
+fn range_residual(m: f64, k: i32, y: f64, limit: f64) -> f64 {
+    const LN2_TAIL: f64 = 2.3190468138462996e-17; // ln(2) - LG2
+    let k = f64::from(k);
+    let ky = k * y;
+    let delta = ky - limit;
+    let mut sum = delta * LG2;
+    let mut tail =
+        product_tail(delta, LG2, sum) + (delta * LN2_TAIL + product_tail(k, y, ky) * LG2);
+
+    // log(m) = 2 * (s + s^3/3 + ...), |s| = |(m-1)/(m+1)| < 0.269.
+    // Successive terms cancel the leading residual. After degree 51 the
+    // relative truncation error in log(m) is below 1e-30.
+    let a = m - 1.0;
+    let b = m + 1.0;
+    let b_lo = m - (b - 1.0);
+    let (mut h, mut l) = (2.0 * y, 0.0);
+    for i in 1..=51 {
+        // Advance h + l to 2*y*s^i, retaining the division remainder.
+        let p = h * a;
+        let q = p / b;
+        let r = q * b;
+        l = ((p - r) + (product_tail(h, a, p) - product_tail(q, b, r)) + (l * a - q * b_lo)) / b;
+        h = q;
+        if h.abs() < 1e-28 {
+            break;
+        }
+        if i % 2 == 1 {
+            let d = f64::from(i);
+            let term = h / d;
+            let back = term * d;
+            sum += term;
+            tail += ((h - back) - product_tail(term, d, back) + l) / d;
+        }
+    }
+    sum + tail
 }

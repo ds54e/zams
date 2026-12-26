@@ -39,9 +39,25 @@ The crate has no Cargo dependencies.
 `cargo test --offline -p zams-detmath` checks high-precision reference
 values and compares the kernels with host math across binary64 exponent fields,
 exponential range-reduction boundaries, and all 256 `exp2` table midpoints.
-The differential sweeps allow one ULP for finite nonzero results of the same
-sign. Tests check `floor`, signed zeros, infinities, and canonical NaN payloads
-bit for bit. On Linux with glibc the suite also compiles a small C consumer with
+The unit sweeps allow one ULP for finite nonzero results of the same sign.
+Tests check `floor`, signed zeros, infinities, and canonical NaN payloads bit
+for bit.
+
+Run `cargo test --offline -p zams-detmath --test v0490_detmath_edge_cases -- --nocapture`
+to see the maximum ULP distance on each dense grid. These comparisons allow
+two ULP for variation in host math. For example, at the negative `log1p`
+reduction boundary a host result can differ from MPFR by two ULP. Fixed
+256-bit MPFR vectors independently check accuracy within one ULP and the
+exact transitions to zero and infinity. No MPFR installation is required.
+
+The `pow` regressions cover three rounding defects. A lost product tail near
+one was amplified by large exponents. At the output limits, rounding the
+exponent could erase the distinction between zero and the least subnormal
+or between the largest finite result and infinity. For small fractional
+exponents, double rounding could reverse the order of adjacent bases.
+The tests also pin ordinary results from the `106c1645` preload library.
+
+On Linux with glibc the suite also compiles a small C consumer with
 the same unresolved imports as PSP103. The test loads the cdylib and system libm
 in order, checks the consumer's calls against system libm, and compares output
 hashes from fresh processes with 1 and 20 threads. A C compiler is required.
