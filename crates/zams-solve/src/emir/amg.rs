@@ -636,6 +636,124 @@ fn current_defect(
     Ok(worst)
 }
 
+/// A precharged grid. Node `decap_f.len()` is the ideal supply. Wires
+/// include pad resistors to that node, with positive G and zero C.
+pub struct DynamicPdnSpec<'a> {
+    pub vdd_v: f64,
+    pub wires: &'a [Edge],
+    /// Shunt capacitance in farads per free node, zero permitted.
+    pub decap_f: &'a [f64],
+}
+
+#[derive(Debug)]
+pub struct DynamicPdnReport {
+    /// Absolute voltages and signed wire currents at each step end.
+    /// Residuals are measured in droop coordinates, KCL includes decap.
+    pub samples: Vec<Solution>,
+    /// Magnitudes in original wire order, excluding decap currents.
+    pub i_peak_a: Vec<f64>,
+    pub i_rms_a: Vec<f64>,
+    pub peak_droop_mv: f64,
+    /// First node to attain the peak, including the initial zero drop.
+    pub worst_node: usize,
+}
+
+impl DynamicPdnSpec<'_> {
+    fn grid(&self, workers: usize) -> Result<SaAmg<'static>> {
+        let n = self.decap_f.len();
+        let invalid = |&(i, j, b): &Edge| i == j || b.g <= 0. || b.c != 0.;
+        if !self.vdd_v.is_finite()
+            || self.vdd_v <= 0.
+            || n.saturating_add(self.wires.len()) >= crate::ticer::MAX_RECORDS
+            || self.wires.iter().any(invalid)
+        {
+            return Err(InvalidInput);
+        }
+        let mut edges = self.wires.to_vec();
+        for (i, &c) in self.decap_f.iter().enumerate() {
+            if !c.is_finite() || c < 0. {
+                return Err(InvalidInput);
+            }
+            if c > 0. {
+                edges.push((i as u32, n as u32, Branch { g: 0., c }));
+            }
+        }
+        // Certify G alone so decap cannot mask a floating component.
+        SaAmg::build(n, edges, 0., workers)
+    }
+
+    /// Backward Euler from VDD. Each (dt in seconds, load in amperes per
+    /// node) gives the load at the right endpoint, positive for a sink.
+    /// RMS uses the same hold: sqrt(sum(dt * I_end²) / sum(dt)).
+    pub fn solve(&self, steps: &[(f64, Vec<f64>)], workers: usize) -> Result<DynamicPdnReport> {
+        let n = self.decap_f.len();
+        let mut duration = 0.;
+        for (dt, load) in steps {
+            if !dt.is_finite() || *dt <= 0. || load.len() != n {
+                return Err(InvalidInput);
+            }
+            if !all_finite(load) {
+                return Err(NonFinite);
+            }
+            duration += dt;
+        }
+        if duration == 0. || !duration.is_finite() {
+            return Err(InvalidInput);
+        }
+        let mut grid = self.grid(workers)?;
+        let mut prev = vec![0.; n];
+        let mut report = DynamicPdnReport {
+            samples: Vec::with_capacity(steps.len()),
+            i_peak_a: vec![0.; self.wires.len()],
+            i_rms_a: vec![0.; self.wires.len()],
+            peak_droop_mv: 0.,
+            worst_node: 0,
+        };
+        let options = Options {
+            tol_r: 1e-13,
+            tol_i: 1e-8,
+            ..Options::default()
+        };
+        for (dt, load) in steps {
+            let alpha = dt.recip();
+            grid.update_alpha(alpha)?;
+            // d = VDD - v cancels G_pad VDD and avoids subtracting
+            // nearly equal rail voltages when recovering wire currents.
+            let rhs = (0..n)
+                .map(|i| load[i] + self.decap_f[i] * alpha * prev[i])
+                .collect();
+            let mut s = grid.solve_rhs(load, rhs, options, |i, d| alpha * (d - prev[i]))?;
+            for (i, v) in s.voltage.iter_mut().enumerate() {
+                prev[i] = *v;
+                let mv = 1e3 * *v;
+                *v = self.vdd_v - *v;
+                if !mv.is_finite() || !v.is_finite() {
+                    return Err(NonFinite);
+                }
+                if mv > report.peak_droop_mv {
+                    report.peak_droop_mv = mv;
+                    report.worst_node = i;
+                }
+            }
+            s.currents.truncate(self.wires.len());
+            let weight = positive(dt / duration)?.sqrt();
+            for (j, current) in s.currents.iter_mut().enumerate() {
+                *current = -*current;
+                report.i_peak_a[j] = report.i_peak_a[j].max(current.abs());
+                report.i_rms_a[j] = report.i_rms_a[j].hypot(weight * *current);
+            }
+            report.samples.push(s);
+        }
+        for (rms, &peak) in report.i_rms_a.iter_mut().zip(&report.i_peak_a) {
+            if !rms.is_finite() || (peak > 0. && *rms == 0.) {
+                return Err(NonFinite);
+            }
+            *rms = rms.min(peak);
+        }
+        Ok(report)
+    }
+}
+
 /// One resistive wire. ID indexes [Solution::currents] in the original extraction.
 /// Supply positive density limits in A/m², including any length-dependent Blech derating.
 #[derive(Clone, Copy, Debug)]
@@ -876,6 +994,207 @@ pub fn analyze_emir_self_heating(
         branches,
         violators,
     })
+}
+
+#[cfg(test)]
+mod dynamic {
+    use super::*;
+
+    fn mesh(side: u32, layers: u32) -> Vec<Edge> {
+        let plane = side * side;
+        let n = plane * layers;
+        let mut wires = Vec::new();
+        let mut add = |i, j, g| wires.push((i, j, Branch { g, c: 0. }));
+        for i in 0..n {
+            let (x, y) = (i % side, i / side % side);
+            if x > 0 {
+                add(i, i - 1, if i < plane { 2. } else { 1. });
+            }
+            if y > 0 {
+                add(i - side, i, if i < plane { 1. } else { 2. });
+            }
+            if i >= plane {
+                add(i, i - plane, 3.);
+            }
+            if i + plane >= n && x % 8 == 2 && y % 8 == 2 {
+                add(n, i, 10.);
+            }
+        }
+        add(0, 1, 1.5); // parallel, reversed
+        wires
+    }
+
+    fn pulse(n: usize, phase: usize) -> Vec<f64> {
+        (0..n)
+            .map(|i| {
+                let active = phase != 0 && (i / 7 + phase) % 4 < 2;
+                let idle = 0.001 + 0.0001 * ((13 * i + i / 11) % 19) as f64;
+                idle + if active { 0.02 } else { 0. }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn multilayer_pulses_match_dense_backward_euler() -> Result<()> {
+        let n = 12 * 12 * 2;
+        let wires = mesh(12, 2);
+        let caps: Vec<_> = (0..n).map(|i| (8 + i % 7) as f64 * 1e-13).collect();
+        let spec = DynamicPdnSpec {
+            vdd_v: 0.9,
+            wires: &wires,
+            decap_f: &caps,
+        };
+        let steps =
+            [(1., 1), (1., 2), (3., 0), (2., 3), (1., 0)].map(|(h, p)| (h * 1e-12, pulse(n, p)));
+        let r = spec.solve(&steps, 1)?;
+        assert_eq!(r.samples.len(), steps.len());
+        let mut v = vec![spec.vdd_v; n + 1];
+        let mut peak = vec![0_f64; wires.len()];
+        let mut i2_dt = peak.clone();
+        let (mut drop, mut node) = (0., 0);
+        let (mut dv, mut di) = (0_f64, 0_f64);
+        for ((dt, load), s) in steps.iter().zip(&r.samples) {
+            // Solve directly for the voltage increment. Stamp each old
+            // branch flux (including pads at v[n]) before summation to
+            // avoid cancellation of rail-sized terms in the dense RHS.
+            let mut a = Matrix::new(n);
+            let mut b: Vec<_> = load.iter().map(|x| -x).collect();
+            for (i, c) in caps.iter().enumerate() {
+                a.add(i, i, c / dt);
+            }
+            for &(u, w, t) in &wires {
+                for (i, j) in [(u as usize, w as usize), (w as usize, u as usize)] {
+                    if i < n {
+                        a.add(i, i, t.g);
+                        b[i] += t.g * (v[j] - v[i]);
+                        if j < n {
+                            a.add(i, j, -t.g);
+                        }
+                    }
+                }
+            }
+            let mut delta = vec![0.; n];
+            Cholesky::factor(&a)?.solve(&b, &mut delta);
+            for (i, change) in delta.into_iter().enumerate() {
+                v[i] += change;
+                let x = v[i];
+                dv = dv.max(((s.voltage[i] - x) / x).abs());
+                if spec.vdd_v - x > drop {
+                    (drop, node) = (spec.vdd_v - x, i);
+                }
+            }
+            assert_eq!(s.currents.len(), wires.len());
+            for (j, &(u, w, t)) in wires.iter().enumerate() {
+                let i = t.g * (v[u as usize] - v[w as usize]);
+                di = di.max(((s.currents[j] - i) / i).abs());
+                peak[j] = peak[j].max(i.abs());
+                i2_dt[j] += dt * i * i;
+            }
+        }
+        let duration = steps.iter().map(|s| s.0).sum::<f64>();
+        for j in 0..wires.len() {
+            let rms = (i2_dt[j] / duration).sqrt();
+            assert!((r.i_rms_a[j] / rms - 1.).abs() < 1e-8);
+            assert!((r.i_peak_a[j] / peak[j] - 1.).abs() < 1e-8);
+        }
+        let mv = r.peak_droop_mv;
+        eprintln!("max relative V={dv:e} I={di:e}, {mv} mV at {node}");
+        assert!(dv < 1e-10 && di < 1e-8);
+        assert_eq!(r.worst_node, node);
+        assert!((mv / (1e3 * drop) - 1.).abs() < 1e-10);
+        Ok(())
+    }
+
+    fn same_bits(a: &[f64], b: &[f64]) {
+        let bits = |x: &f64| x.to_bits();
+        assert!(a.iter().map(bits).eq(b.iter().map(bits)));
+    }
+
+    #[test]
+    fn linear_mesh_work_and_worker_bits() -> Result<()> {
+        // 8192 rows exercise all eight 1024-row worker chunks.
+        for (side, layers) in [(32, 1), (64, 1), (64, 2)] {
+            let n = (side * side * layers) as usize;
+            let spec = DynamicPdnSpec {
+                vdd_v: 1.,
+                wires: &mesh(side, layers),
+                decap_f: &vec![1e-12; n],
+            };
+            let grid = spec.grid(1)?;
+            let nnz: usize = grid
+                .operators()
+                .enumerate()
+                .map(|(l, a)| a.nnz() + grid.prolongator(l).map_or(0, Matrix::nnz))
+                .sum();
+            assert!(!grid.levels.is_empty() && nnz <= 24 * n);
+            let steps = [1, 2, 0, 3, 0].map(|p| (1e-12, pulse(n, p)));
+            let r = spec.solve(&steps, 1)?;
+            let it: Vec<_> = r.samples.iter().map(|s| s.iterations).collect();
+            eprintln!("{n} nodes, {nnz} hierarchy entries, PCG iterations {it:?}");
+            assert!(it.iter().all(|i| (1..=12).contains(i)));
+            for workers in [4, 8] {
+                let other = spec.solve(&steps, workers)?;
+                assert_eq!(r.worst_node, other.worst_node);
+                assert_eq!(r.peak_droop_mv.to_bits(), other.peak_droop_mv.to_bits());
+                same_bits(&r.i_peak_a, &other.i_peak_a);
+                same_bits(&r.i_rms_a, &other.i_rms_a);
+                assert_eq!(other.samples.len(), steps.len());
+                for (x, y) in r.samples.iter().zip(other.samples) {
+                    assert_eq!(x.iterations, y.iterations);
+                    assert_eq!(x.relative_residual.to_bits(), y.relative_residual.to_bits());
+                    assert_eq!(x.relative_kcl.to_bits(), y.relative_kcl.to_bits());
+                    same_bits(&x.voltage, &y.voltage);
+                    same_bits(&x.currents, &y.currents);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    const G: Branch = Branch { g: 1., c: 0. };
+    const PAD: DynamicPdnSpec = DynamicPdnSpec {
+        vdd_v: 1.,
+        wires: &[(1, 0, G)],
+        decap_f: &[0.],
+    };
+
+    #[test]
+    fn idle_and_reversed_current_without_decap() -> Result<()> {
+        let steps = [(1., vec![0.]), (1., vec![0.25]), (2., vec![-0.5])];
+        let r = PAD.solve(&steps, 1)?;
+        assert_eq!(r.samples[2].currents, [-0.5]);
+        assert_eq!(r.peak_droop_mv, 250.);
+        assert_eq!(r.i_peak_a, [0.5]);
+        assert!((r.i_rms_a[0] - 0.375).abs() < 1e-15);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_bad_steps_and_floating_grids_even_with_decap() {
+        let tiny = f64::from_bits(1);
+        for bad in [0., -1., f64::NAN, f64::INFINITY, f64::NEG_INFINITY, tiny] {
+            assert!(PAD.solve(&[(1., vec![1.]), (bad, vec![1.])], 1).is_err());
+        }
+        for bad in [-1., f64::NAN, f64::INFINITY] {
+            let invalid = DynamicPdnSpec {
+                decap_f: &[bad],
+                ..PAD
+            };
+            assert!(invalid.solve(&[(1., vec![1.])], 1).is_err());
+        }
+        assert!(PAD.solve(&[], 1).is_err());
+        assert!(PAD.solve(&[(1., vec![])], 1).is_err());
+        assert!(PAD.solve(&[(1., vec![f64::NAN])], 1).is_err());
+        let island = DynamicPdnSpec {
+            wires: &[(0, 3, G), (1, 2, G)],
+            decap_f: &[1.; 3],
+            ..PAD
+        };
+        assert!(matches!(
+            island.solve(&[(1., vec![0.; 3])], 1),
+            Err(Disconnected)
+        ));
+    }
 }
 
 #[cfg(test)]
