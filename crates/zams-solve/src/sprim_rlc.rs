@@ -559,6 +559,7 @@ impl SprimModel {
         let g = (0..n).map(|i| a.g.get(i, i)).fold(0., f64::max);
         let c = (0..n).map(|i| a.c.get(i, i)).fold(0., f64::max);
         let mut out = Vec::with_capacity(omega.len());
+        let mut coupled = Vec::new();
         for &w in omega {
             if w == 0. || k * f64::EPSILON.sqrt() > w.abs() * (g + w.abs() * c) {
                 out.extend(a.sweep(&[w])?);
@@ -604,6 +605,7 @@ impl SprimModel {
                 }
             }
             let mut impedance = vec![Z::default(); p * p];
+            let mut inductive_scale = 0.;
             for i in (0..n).rev() {
                 let (head, tail) = rows.split_at_mut(i + 1);
                 let (u, x) = head[i].split_at_mut(n);
@@ -611,6 +613,13 @@ impl SprimModel {
                     for (z, &v) in x.iter_mut().zip(&row[n..]) {
                         *z -= f * v;
                     }
+                }
+                // For symmetric A and X = A⁻¹B, dZ = -Xᵀ(dA)X. Near the
+                // nullspace of K, large K/ω terms cancel. Estimate the
+                // sensitivity to diagonal roundoff in port impedance units.
+                let weight = (self.stiffness[i][i] / w.abs()).sqrt();
+                if weight > 0. {
+                    inductive_scale += x.iter().map(|&z| (z * weight).norm2()).sum::<f64>();
                 }
                 for (row, b) in impedance.chunks_exact_mut(p).zip(&a.b_v) {
                     for (z, &v) in row.iter_mut().zip(x.iter()) {
@@ -621,7 +630,23 @@ impl SprimModel {
             if impedance.iter().any(|x| !x.is_finite()) {
                 return Err(NonFinite);
             }
+            if inductive_scale > 0. {
+                let norm = impedance.iter().fold(0_f64, |s, z| s.hypot(z.abs()));
+                if f64::EPSILON * inductive_scale > 1e-12 * norm {
+                    coupled.push(out.len());
+                    out.push(Vec::new());
+                    continue;
+                }
+            }
             out.push(impedance);
+        }
+        // Keep the branch currents at sensitive frequencies. Share one
+        // symbolic analysis and restore the caller's sample order.
+        if !coupled.is_empty() {
+            let frequencies: Vec<_> = coupled.iter().map(|&i| omega[i]).collect();
+            for (i, z) in coupled.into_iter().zip(a.sweep(&frequencies)?) {
+                out[i] = z;
+            }
         }
         Ok(out)
     }
@@ -1008,6 +1033,24 @@ mod tests {
             Z::new(1., 0.),
         ];
         assert!((eigen_bounds(2, |i, j| h[2 * i + j]).unwrap().0 + 1.).abs() < 1e-14);
+    }
+
+    #[test]
+    fn near_dc_cancellation_can_affect_both_transmission_directions_equally() -> Result<()> {
+        let mut e = diagonal(&[1.]);
+        e.add(0, 1, -1.);
+        let full = Rlc::new(
+            diagonal(&[1., 1.]),
+            diagonal(&[0., 1.]),
+            diagonal(&[1.]),
+            e,
+            vec![vec![1., 0.], vec![0., 1.]],
+        )?;
+        let rom = full.reduce(&[(0., 1)], 1e-11, 1)?;
+        let grid = [1e-7, 1., -1e-7, 0., 0.1];
+        let cert = rom.certify(&full, &grid, 1e-13)?;
+        assert!(cert.max_relative_error < 1e-13);
+        Ok(())
     }
 
     #[test]

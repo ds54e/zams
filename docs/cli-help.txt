@@ -187,6 +187,13 @@ Transient solver options (omit on|off to enable a switch)
                            banks disables it. Chord depth is 2 with bsim4_ecl
                            devices and 1 otherwise.
                            Explicit command-line flags take precedence.
+  --sparse-lu-mode cross-stage|full|stale-lu-gmres
+                           Select the sparse Newton policy after --preset.
+                           cross-stage reuses pivots (default). full factors each stage.
+                           stale-lu-gmres uses the last LU to precondition GMRES.
+                           Dense and reduced solves can bypass GMRES. In this mode
+                           JSON includes transient LU and GMRES counts and uses
+                           serial stepping with --clock-period.
   --rc-fmax HZ             Apply TICER at a positive band edge (off unless mx)
   --condense [on|off]      Condense linear RC chains and eligible device rows (default off)
   --reduced-newton [on|off|auto] Reduce passive and private rows and reuse factors on residual-only passes

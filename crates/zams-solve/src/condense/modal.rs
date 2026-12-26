@@ -771,6 +771,185 @@ pub struct ModalRc {
     cert: Certificate,
 }
 
+/// Sample grid and absolute limits for a modal port audit. Times in seconds,
+/// impedance in ohms, step errors in amperes for independent one-volt steps.
+#[derive(Clone, Copy, Debug)]
+pub struct ModalRomCertSpec<'a> {
+    pub frequencies_hz: &'a [f64],
+    pub z0: f64,
+    pub passivity_tol: f64,
+    pub dt: f64,
+    pub steps: usize,
+    pub peak_tol: f64,
+    pub rmse_tol: f64,
+    /// Frequency workers. The full reference always uses a fixed serial order.
+    pub workers: usize,
+}
+
+impl PassiveSchur {
+    /// Configure an opt-in certificate for the model returned by `modal_rc`.
+    pub fn modal_rom_cert_spec(hz: &[f64], dt: f64, steps: usize) -> ModalRomCertSpec<'_> {
+        ModalRomCertSpec {
+            frequencies_hz: hz,
+            z0: 50.,
+            passivity_tol: 1e-12,
+            dt,
+            steps,
+            peak_tol: 1e-6,
+            rmse_tol: 1e-6,
+            workers: 1,
+        }
+    }
+}
+
+/// Extrema over all poles and grid points. Step statistics include every
+/// ordered input/output pair at samples dt through steps * dt.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModalRomCertReport {
+    pub min_dc_eigenvalue: f64,
+    pub rightmost_pole: f64,
+    pub min_hermitian_eigenvalue: f64,
+    pub max_sigma: f64,
+    pub peak_error: f64,
+    pub rmse: f64,
+}
+
+pub(super) fn min_eigenvalue(mut a: Columns) -> Result<f64> {
+    let mut least = f64::INFINITY;
+    if a.iter().any(|row| !all_finite(row)) || symmetric_jacobi(&mut a).is_none() {
+        return Err(error("unresolved modal port spectrum"));
+    }
+    for (i, row) in a.iter().enumerate() {
+        finite_solution(row)?;
+        least = least.min(row[i]);
+    }
+    Ok(least)
+}
+
+impl ModalRc {
+    /// Audit the physical admittance, including s = 0 outside the shift band.
+    /// Compare zero-history backward Euler currents against a fresh full RC
+    /// solve on the same grid. The bounds apply to these discrete samples.
+    pub fn certify_modal_rom_passivity_and_step(
+        &self,
+        g: &Matrix,
+        c: &Matrix,
+        spec: &ModalRomCertSpec<'_>,
+    ) -> Result<ModalRomCertReport> {
+        let p = self.p.x.len();
+        let k = spec.dt.recip();
+        let samples = spec.steps as f64 * p as f64 * p as f64;
+        let limits = [spec.passivity_tol, spec.peak_tol, spec.rmse_tol];
+        let symmetric = |a: &Columns| {
+            a.len() == p
+                && a.iter().all(|r| r.len() == p && all_finite(r))
+                && (0..p).all(|i| (0..i).all(|j| a[i][j] == a[j][i]))
+        };
+        if !(1..=crate::passive::MAX_PORTS).contains(&p)
+            || g.dim() != c.dim()
+            || g.dim() != p + self.a.m.dim()
+            || !(1..=MAX_ORDER).contains(&self.modes.len())
+            || !symmetric(&self.p.s0)
+            || !symmetric(&self.cinf)
+            || !(self.k0 > 0. && self.k0.is_finite() && k > 0. && k.is_finite())
+            || !(1. ..=2_f64.powi(53)).contains(&samples)
+            || !(spec.dt * spec.steps as f64).is_finite()
+            || spec.workers == 0
+            || spec.frequencies_hz.is_empty()
+            || !(spec.z0.is_finite() && spec.z0 > 0.)
+            || limits.iter().any(|&v| !v.is_finite() || v < 0.)
+        {
+            return Err(error("invalid modal ROM or certificate request"));
+        }
+        topology(g, c, p)?;
+        // Undo the shift d = s - k0. For a = 1 - k0 tau, r = a/tau,
+        // u = y/(tau sqrt(a)), Y(s) = Gdc + s Cinf + sum uuᵀ s/(s+r).
+        let mut dc = self.p.s0.clone();
+        for (row, cap) in dc.iter_mut().zip(&self.cinf) {
+            axpy(row, -self.k0, cap);
+        }
+        let mut modes = Vec::new();
+        let mut rightmost_pole = f64::NEG_INFINITY;
+        for m in &self.modes {
+            let a = (-self.k0).mul_add(m.tau, 1.);
+            let rate = a / m.tau;
+            if !(rate > 0. && rate.is_finite() && m.tau.recip() > self.k0)
+                || !(spec.dt * rate).is_finite()
+                || !all_finite(&m.v)
+                || !all_finite(&m.y)
+                || !all_finite(&[m.y_norm, m.residual])
+                || m.y.len() != p
+                || m.y_over_tau.len() != p
+                || m.y.iter().zip(&m.y_over_tau).any(|(&y, &v)| y / m.tau != v)
+            {
+                return Err(error("unstable or invalid modal ROM pole or residue"));
+            }
+            rightmost_pole = rightmost_pole.max(-rate);
+            let u: Vec<_> = m.y_over_tau.iter().map(|v| v / a.sqrt()).collect();
+            for i in 0..p {
+                for j in 0..p {
+                    dc[i][j] -= (self.k0 * m.tau) * (u[i] * u[j]);
+                }
+            }
+            modes.push((rate, u));
+        }
+        let min_dc_eigenvalue = min_eigenvalue(dc.clone())?;
+        if min_dc_eigenvalue < 0. || min_eigenvalue(self.cinf.clone())? < 0. {
+            return Err(error("indefinite modal DC or capacitance matrix"));
+        }
+        let (min_hermitian_eigenvalue, max_sigma) =
+            super::rom_export::modal_sweep(&dc, &self.cinf, &modes, spec)?;
+
+        let mut full = PassiveSchur::new(g.clone(), c.clone(), p, 1)?;
+        let (mut peak_error, mut l2) = (0_f64, 0_f64);
+        for drive in 0..p {
+            let mut x = vec![0.; g.dim()];
+            x[drive] = 1.;
+            let mut history = vec![0.; g.dim()];
+            let mut state = vec![1.; modes.len()];
+            for step in 0..spec.steps {
+                let (xb, xi) = x.split_at_mut(p);
+                full.expand_passive_internal_into(k, xb, &history[p..], xi)?;
+                let mut next = c.product(&x);
+                for q in &mut next {
+                    *q *= k;
+                }
+                finite_solution(&next)?;
+                // BE maps each exponential to (1 + dt r)^-n. The direct
+                // capacitance contributes only on the first voltage edge.
+                let mut current = dc[drive].clone();
+                if step == 0 {
+                    axpy(&mut current, k, &self.cinf[drive]);
+                }
+                for ((rate, u), weight) in modes.iter().zip(&mut state) {
+                    *weight /= 1. + spec.dt * rate;
+                    axpy(&mut current, *weight * u[drive], u);
+                }
+                for i in 0..p {
+                    let reference = g.boundary_product(i, &x) + (next[i] - history[i]);
+                    let delta = current[i] - reference;
+                    finite_solution(&[delta])?;
+                    peak_error = peak_error.max(delta.abs());
+                    l2 = l2.hypot(delta);
+                }
+                history = next;
+            }
+        }
+        let rmse = l2 / samples.sqrt();
+        if !(peak_error <= spec.peak_tol && rmse <= spec.rmse_tol) {
+            return Err(error("modal ROM step response exceeds tolerance"));
+        }
+        Ok(ModalRomCertReport {
+            min_dc_eigenvalue,
+            rightmost_pole,
+            min_hermitian_eigenvalue,
+            max_sigma,
+            peak_error,
+            rmse,
+        })
+    }
+}
+
 impl PassiveSchur {
     /// Build a macro explicitly. The default transient plans use exact Schur.
     /// The order is the number of Zolotarev shifts, each with a block of
@@ -1153,6 +1332,102 @@ mod tests {
         a.add(j, j, value);
         a.add(i, j, -value);
         a.add(j, i, -value);
+    }
+
+    #[test]
+    fn modal_rom_cert_mesh_is_bit_exact() -> Result<()> {
+        // Two strip contacts on an 8x8 mesh excite only longitudinal modes.
+        let mut g = Matrix::new(66);
+        let mut c = Matrix::new(66);
+        for j in 0..64 {
+            let i = j + 2;
+            g.add(i, i, 0.0625);
+            c.add(i, i, 0.125);
+            for (stride, live) in [(1, j % 8 != 0), (8, j >= 8)] {
+                if live {
+                    branch(&mut g, i, i - stride, 1.);
+                    branch(&mut c, i, i - stride, 0.03125);
+                }
+            }
+            if matches!(j % 8, 0 | 7) {
+                branch(&mut g, i, j % 8 / 7, 0.5);
+                branch(&mut c, i, j % 8 / 7, 0.0625);
+            }
+        }
+        let rom = PassiveSchur::modal_rc(&g, &c, 2, 0.25, 0.25..=16., 4)?;
+        assert_eq!(rom.mode_count(), 8);
+        let hz = [0., 0.001, 0.01, 0.1, 0.5, 1., 5., 10., 50., 100.];
+        let mut spec = PassiveSchur::modal_rom_cert_spec(&hz, 0.125, 64);
+        let mut first = None;
+        for workers in [1, 4, 8] {
+            spec.workers = workers;
+            let r = rom.certify_modal_rom_passivity_and_step(&g, &c, &spec)?;
+            eprintln!("{workers}T {r:?}");
+            assert!(r.min_dc_eigenvalue > 0. && r.rightmost_pole < 0.);
+            assert!(r.min_hermitian_eigenvalue > 0. && r.max_sigma <= 1.);
+            assert!(r.peak_error < 1e-6 && r.rmse <= r.peak_error);
+            let bits = [
+                r.min_dc_eigenvalue,
+                r.rightmost_pole,
+                r.min_hermitian_eigenvalue,
+                r.max_sigma,
+                r.peak_error,
+                r.rmse,
+            ]
+            .map(f64::to_bits);
+            assert_eq!(bits, *first.get_or_insert(bits));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn modal_rom_cert_rejects_bad_pencils_and_checks_both_limits() -> Result<()> {
+        let (g, c) = pair();
+        let build = || PassiveSchur::modal_rc(&g, &c, 2, 0.125, 0.125..=1250., 2);
+        let mut spec = PassiveSchur::modal_rom_cert_spec(&[0., 1.], 0.25, 12);
+        let run =
+            |m: &ModalRc, s: &ModalRomCertSpec| m.certify_modal_rom_passivity_and_step(&g, &c, s);
+        let mut rom = build()?;
+        run(&rom, &spec)?;
+        for z0 in [0., -50., f64::NAN, f64::INFINITY] {
+            let err = run(&rom, &ModalRomCertSpec { z0, ..spec }).unwrap_err();
+            assert_eq!(err, error("invalid modal ROM or certificate request"));
+        }
+        // One out of four port pairs has the same offset at every sample.
+        rom.p.s0[0][0] += 0.125;
+        spec.peak_tol = 0.13;
+        assert!(run(&rom, &spec).is_err());
+        spec.rmse_tol = 0.07;
+        let r = run(&rom, &spec)?;
+        assert!((r.peak_error - 0.125).abs() < 1e-12 && (r.rmse - 0.0625).abs() < 1e-12);
+        spec.peak_tol = 0.1;
+        assert!(run(&rom, &spec).is_err());
+        spec.peak_tol = 100.;
+        spec.rmse_tol = 100.;
+        rom.p.s0[0][1] = rom.p.s0[0][1].next_up();
+        assert!(run(&rom, &spec).is_err());
+        rom.p.s0[0][1] = 2.;
+        rom.p.s0[1][0] = 2.;
+        assert!(run(&rom, &spec).is_err());
+        for tau in [-1., 0., 8., 16., f64::NAN, f64::INFINITY, f64::from_bits(1)] {
+            let mut rom = build()?;
+            let m = &mut rom.modes[0];
+            m.tau = tau;
+            m.y_over_tau = m.y.iter().map(|y| y / tau).collect();
+            assert!(run(&rom, &spec).is_err());
+        }
+        let mut rom = build()?;
+        for grid in [&[][..], &[f64::NAN], &[-1.], &[f64::MAX]] {
+            spec.frequencies_hz = grid;
+            assert!(run(&rom, &spec).is_err());
+        }
+        spec.frequencies_hz = &[1.];
+        rom.cinf[0][0] = f64::NAN;
+        assert!(run(&rom, &spec).is_err());
+        let mut rom = build()?;
+        rom.modes.clear();
+        assert!(run(&rom, &spec).is_err());
+        Ok(())
     }
 
     fn max_error(x: &[f64], y: &[f64]) -> f64 {

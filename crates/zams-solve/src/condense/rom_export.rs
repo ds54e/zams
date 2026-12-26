@@ -777,7 +777,7 @@ fn scattering_in(y: &[C], p: usize, z0: f64, work: &mut Solve<'_>) -> Result<(Ve
         }
     }
     let sigma = scattering_sigma_max(p, &s)?;
-    if sigma > 1. + 1e-12 {
+    if !(sigma.is_finite() && sigma <= 1. + 1e-12) {
         return Err(error("non-passive RC scattering response"));
     }
     Ok((s, sigma))
@@ -786,6 +786,60 @@ fn scattering_in(y: &[C], p: usize, z0: f64, work: &mut Solve<'_>) -> Result<(Ve
 #[cfg(test)]
 fn scattering(y: &[C], p: usize, z0: f64) -> Result<(Vec<C>, f64)> {
     scattering_in(y, p, z0, &mut Solve::new(&dense_plan(p)?, p))
+}
+
+// Each lane owns its numeric factors. Only extrema cross frequency jobs.
+pub(super) fn modal_sweep(
+    dc: &[Vec<f64>],
+    cinf: &[Vec<f64>],
+    modes: &[(f64, Vec<f64>)],
+    spec: &super::modal::ModalRomCertSpec<'_>,
+) -> Result<(f64, f64)> {
+    if spec.frequencies_hz.is_empty() || spec.workers == 0 {
+        return Err(error("modal sweep requires frequencies and workers"));
+    }
+    let p = dc.len();
+    let plan = dense_plan(p)?;
+    let lanes = spec.workers.min(spec.frequencies_hz.len()).min(MAX_PORTS);
+    let initial = (f64::INFINITY, 0_f64);
+    let mut extrema = vec![initial; lanes];
+    parallel_indexed_jobs(extrema.iter_mut(), lanes, |lane, bounds| {
+        let mut work = Solve::new(&plan, p);
+        let mut y = vec![C::default(); p * p];
+        for &hz in spec.frequencies_hz[lane..].iter().step_by(lanes) {
+            let w = TAU * hz;
+            if !(w.is_finite() && w >= 0.) {
+                return Err(error("invalid modal frequency"));
+            }
+            for i in 0..p {
+                for j in 0..p {
+                    y[i * p + j] = C::new(dc[i][j], w * cinf[i][j]);
+                }
+            }
+            for (rate, u) in modes {
+                let gain = C::new(0., w) / C::new(*rate, w);
+                for i in 0..p {
+                    for j in 0..p {
+                        y[i * p + j] += gain * (u[i] * u[j]);
+                    }
+                }
+            }
+            // Reciprocity makes Y + Yᴴ real symmetric.
+            let h = square(p, |i, j| 2. * y[i * p + j].re)?;
+            let least = super::modal::min_eigenvalue(h)?;
+            let (_, sigma) = scattering_in(&y, p, spec.z0, &mut work)?;
+            finite_solution(&[least, sigma])?;
+            if !(least >= -spec.passivity_tol && sigma <= 1. + spec.passivity_tol) {
+                return Err(error("non-passive modal frequency response"));
+            }
+            bounds.0 = bounds.0.min(least);
+            bounds.1 = bounds.1.max(sigma);
+        }
+        Ok(())
+    })?;
+    Ok(extrema
+        .into_iter()
+        .fold(initial, |(a, b), (x, y)| (a.min(x), b.max(y))))
 }
 
 impl RcRom {
@@ -904,6 +958,46 @@ mod tests {
 
     const HIGH: f64 = 20e9;
     const N: usize = 4 * 8 * 64;
+
+    #[test]
+    fn modal_sweep_rejects_empty_grid_or_zero_workers() {
+        let zero = [vec![0.]];
+        let mut s = PassiveSchur::modal_rom_cert_spec(&[], 1., 1);
+        assert!(modal_sweep(&zero, &zero, &[], &s).is_err());
+        s.frequencies_hz = &[0.];
+        s.workers = 0;
+        assert!(modal_sweep(&zero, &zero, &[], &s).is_err());
+    }
+
+    #[test]
+    fn modal_rom_cert_frequency_limits_are_independent() {
+        let mut s = PassiveSchur::modal_rom_cert_spec(&[0.], 1., 1);
+        s.passivity_tol = 1e-14;
+        let zero = vec![vec![0.]];
+        assert!(modal_sweep(&[vec![-1e-15]], &zero, &[], &s).is_err()); // S alone
+        s.z0 = 1e-20;
+        assert!(modal_sweep(&[vec![-1.]], &zero, &[], &s).is_err()); // Y alone
+        s.passivity_tol = f64::NAN;
+        assert!(modal_sweep(&zero, &zero, &[], &s).is_err());
+    }
+
+    #[test]
+    fn modal_rom_cert_one_pole_at_corner() -> Result<()> {
+        // Y(s) = 1 + 0.5 s/(1+s), so Y(j) = 1.25 + 0.25j.
+        let circuit = parse_netlist("R1 p 0 1\nR2 p x 2\nC1 x 0 0.5\n")?;
+        let (g, c) = circuit.jacobians(0., &circuit.initial())?;
+        let rom = PassiveSchur::modal_rc(&g, &c, 1, 1., 1. ..=1., 1)?;
+        let hz = [1. / TAU];
+        let mut spec = PassiveSchur::modal_rom_cert_spec(&hz, 1., 16);
+        spec.z0 = 1.;
+        let r = rom.certify_modal_rom_passivity_and_step(&g, &c, &spec)?;
+        assert_eq!(r.rightmost_pole, -1.);
+        assert_eq!(r.min_dc_eigenvalue, 1.);
+        assert_eq!(r.min_hermitian_eigenvalue, 2.5);
+        assert!((r.max_sigma - 1. / 41_f64.sqrt()).abs() < 1e-14);
+        assert!(r.peak_error < 1e-14);
+        Ok(())
+    }
 
     // Four layers of a 64 by 8 interposer. All three axes carry R and
     // coupling C, with asymmetric face contacts and capacitive cross-taps.

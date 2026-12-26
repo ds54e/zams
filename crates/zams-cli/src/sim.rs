@@ -3,6 +3,8 @@ mod checkpoint;
 pub(crate) mod control;
 mod fixed_clock;
 pub(crate) mod noise;
+#[cfg(test)]
+mod sparse_lu_tests;
 pub(crate) mod summary;
 mod windows;
 use crate::deck::{DeckPlan, LoadedDeck, Probe};
@@ -23,7 +25,7 @@ use zams_cli::publish;
 use zams_solve::incremental_cache::{
     verify_cold_equivalence, PrefixCacheKey, PrefixCacheStore, PrefixInputs,
 };
-use zams_solve::{ReducedMode, Simulator, TralConfig};
+use zams_solve::{ReducedMode, Simulator, SparseLuMode, TralConfig};
 use zams_vams::typed::Capabilities;
 
 const HELP: &str = "Usage: zams sim --netlist FILE.sp [--probe 'v(NODE[,REF])|i(BRANCH)'] [OPTIONS]
@@ -153,6 +155,13 @@ Transient solver options (omit on|off to enable a switch)
                            banks disables it. Chord depth is 2 with bsim4_ecl
                            devices and 1 otherwise.
                            Explicit command-line flags take precedence.
+  --sparse-lu-mode cross-stage|full|stale-lu-gmres
+                           Select the sparse Newton policy after --preset.
+                           cross-stage reuses pivots (default). full factors each stage.
+                           stale-lu-gmres uses the last LU to precondition GMRES.
+                           Dense and reduced solves can bypass GMRES. In this mode
+                           JSON includes transient LU and GMRES counts and uses
+                           serial stepping with --clock-period.
   --rc-fmax HZ             Apply TICER at a positive band edge (off unless mx)
   --condense [on|off]      Condense linear RC chains and eligible device rows (default off)
   --reduced-newton [on|off|auto] Reduce passive and private rows and reuse factors on residual-only passes
@@ -290,6 +299,7 @@ fn parse_sim_flags(
             "--reltol",
             "--errpreset",
             "--preset",
+            "--sparse-lu-mode",
             "--accuracy",
             "--rc-fmax",
             "--condense",
@@ -1457,7 +1467,14 @@ mod rc_startup {
     }
 }
 
-pub(super) fn run(mut args: Vec<String>) -> Result<()> {
+pub(super) fn run(args: Vec<String>) -> Result<()> {
+    run_with_output(args, crate::result_output)
+}
+
+fn run_with_output(
+    mut args: Vec<String>,
+    open_output: fn() -> io::Result<Box<dyn Write>>,
+) -> Result<()> {
     let clock_period = windows::take_period(&mut args)?;
     let Some(mut flags) = parse_sim_flags(args)? else {
         writeln!(io::stdout(), "{HELP}\n\n{}", crate::help::RAW_HELP)?;
@@ -1497,6 +1514,16 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
     flags.insert("info command".into(), "sim".into());
     let explicit_preset = flags.contains_key("--preset");
     let (preset, fmax, tral_defaults) = apply_preset(&mut flags)?;
+    let sparse_lu_mode = match flags.remove("--sparse-lu-mode").as_deref() {
+        None | Some("cross-stage") => SparseLuMode::CrossStageRefactor,
+        Some("full") => SparseLuMode::FullFactorPerStage,
+        Some("stale-lu-gmres") => SparseLuMode::StaleLuGmres,
+        Some(value) => {
+            return Err(crate::Exit::Usage.error(format!(
+                "--sparse-lu-mode requires cross-stage, full or stale-lu-gmres, got {value:?}"
+            )))
+        }
+    };
     let error_bars = ErrorBars::take(&mut flags, preset)?;
     let fast = match flags.remove("--accuracy").as_deref() {
         None => false,
@@ -1585,7 +1612,7 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
     let writer: Box<dyn Write> = if sim_csv {
         Box::new(crate::reserve_stdout()?)
     } else {
-        crate::result_output()?
+        open_output()?
     };
     let mut result = io::BufWriter::with_capacity(crate::wave::WRITE_BUFFER_BYTES, writer);
     let profile = flags.contains_key("--profile");
@@ -2036,6 +2063,7 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
             })?;
             config.reduced_newton = reduced_mode.resolve(&circuit);
             circuit.set_reduced_preset(preset.configure_steps(&mut config, solver_env));
+            config.sparse_lu_mode = sparse_lu_mode;
             let mut four = configure_measurements(&deck, &circuit, stop, &mut config)?;
             let flicker = deck.flicker_enabled(&flags)?;
             if let (Some(seed), Some(fmax)) = (config.white_noise_seed, config.noise_fmax) {
@@ -2619,6 +2647,9 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
                     Ok(())
                 };
                 let export_counters = flags.contains_key("--phase-counters");
+                let initial_lu = (json.is_some()
+                    && sim.config.sparse_lu_mode == SparseLuMode::StaleLuGmres)
+                    .then(|| sim.circuit.sparse_lu_stats());
                 let initial_counts = (profile || export_counters).then(|| {
                     (
                         TransientStart::capture(&sim),
@@ -2639,6 +2670,7 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
                             probes: !nodes.is_empty(),
                             live: profile
                                 || export_counters
+                                || initial_lu.is_some()
                                 || !four.is_empty()
                                 || !jumps.is_empty()
                                 || !resistances.is_empty()
@@ -2791,6 +2823,17 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
                     }
                 }
                 let mut diagnostics = String::new();
+                if let Some(start) = initial_lu {
+                    let end = sim.circuit.sparse_lu_stats();
+                    write!(
+                        diagnostics,
+                        r#","sparse_lu_mode":"stale-lu-gmres","gmres_hits":{},"gmres_iters":{},"gmres_fallbacks":{},"factor_calls":{}"#,
+                        end.gmres_hits.saturating_sub(start.gmres_hits),
+                        end.gmres_iters.saturating_sub(start.gmres_iters),
+                        end.gmres_fallbacks.saturating_sub(start.gmres_fallbacks),
+                        end.factor_calls.saturating_sub(start.factor_calls),
+                    )?;
+                }
                 if let Some(cache) = cache {
                     if cache.saved > 0 {
                         cache.candidates()?;

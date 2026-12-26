@@ -96,7 +96,7 @@ fn sprim_reduces_the_ladder_and_preserves_complex_waves_and_port_order() {
     assert!((1.0..61.0).contains(&summary["order"].number()));
     assert_eq!(summary["blocks_per_shift"].number(), 3.);
     assert_eq!(summary["samples"].number(), 101.);
-    assert!(summary["max_relative_error"].number() < 1e-8);
+    assert!(summary["max_relative_error"].number() < 1e-10);
     assert!(summary["max_sigma"].number() <= 1. + 1e-12);
     assert!(matches!(summary["passive"], Json::True));
     assert!(matches!(summary["reciprocal"], Json::True));
@@ -105,14 +105,26 @@ fn sprim_reduces_the_ladder_and_preserves_complex_waves_and_port_order() {
     let hash = zams_cli::pdk_install::sha256_file(&path).unwrap();
     assert_eq!(summary["touchstone_sha256"].string(), hash);
     assert_eq!(doc["artifacts"].array()[0]["sha256"].string(), hash);
+    check_ladder(&path, 1e7);
+}
+
+#[test]
+fn sprim_preserves_the_ladder_when_inductors_are_nearly_shorted() {
+    let f = ladder();
+    let flags = ["--sprim-order", "3", "--fmax", "1meg", "--rtol", "1e-10"];
+    f.run(&[RC, LINE, &flags].concat(), 0);
+    check_ladder(&f.0.join("line.s2p"), 1e4);
+}
+
+fn check_ladder(path: &std::path::Path, step_hz: f64) {
     let data = touchstone64::parse_touchstone(&fs::read_to_string(path).unwrap(), Some(2)).unwrap();
     assert_eq!(data.references(), [75., 75.]);
     assert_eq!(data.samples().len(), 101);
     for (i, sample) in data.samples().iter().enumerate() {
-        assert!((sample.freq_hz - i as f64 * 1e7).abs() < 1e-6);
+        assert!((sample.freq_hz - i as f64 * step_hz).abs() < 1e-6);
         for (&actual, expected) in sample.s.iter().zip(reference(sample.freq_hz, 75.)) {
             assert!(
-                (actual - expected).abs() < 1e-8,
+                (actual - expected).abs() < 1e-10,
                 "{sample:?} vs {expected:?}"
             );
         }

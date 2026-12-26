@@ -31,12 +31,14 @@ use crate::{
 mod audit;
 mod directional;
 mod importance;
+mod mixture;
 mod subset;
 pub use audit::{
     AuditConfig, AuditEstimate, AuditReport, AuditStatus, EvalOutcome, UnverifiedReason,
 };
 pub use directional::chi_survival;
 pub use importance::{Classification, ImportanceReport, Surrogate};
+pub use mixture::{estimate_multi_spec_union_failure, MixtureIsConfig, MixtureIsReport};
 pub use subset::{SubsetLevel, SubsetReport};
 
 /// Fixed nominal mass of every shifted proposal. This also fixes the density

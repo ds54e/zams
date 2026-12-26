@@ -35,6 +35,9 @@ impl FixedClock {
 pub enum EnvelopeError {
     InvalidClock,
     InvalidTolerance,
+    NodeOutOfRange(usize),
+    MissingCycle(usize),
+    IncompleteFinalCycle,
     UnsupportedHistory,
     NonFinite,
     Transient(AmsError),
@@ -45,6 +48,14 @@ impl std::fmt::Display for EnvelopeError {
         f.write_str(match self {
             Self::InvalidClock => "invalid or unrepresentable envelope clock or cycle count",
             Self::InvalidTolerance => "invalid envelope or transient tolerance",
+            Self::NodeOutOfRange(i) => return write!(f, "envelope node index {i} is out of range"),
+            Self::MissingCycle(k) => {
+                return write!(
+                    f,
+                    "PMIC load-step window is missing cycle {k}. Use max_skip_cycles = 1 for full coverage"
+                )
+            }
+            Self::IncompleteFinalCycle => "PMIC DC requires dense output over the entire final cycle",
             Self::UnsupportedHistory => "envelope replay requires deterministic one-step BE or TR-BDF2 without hidden history",
             Self::NonFinite => "invalid envelope state or non-finite arithmetic",
             Self::Transient(e) => return write!(f, "envelope transient failed ({e})"),
@@ -143,7 +154,13 @@ fn finite(x: f64) -> Result<f64> {
     x.is_finite().then_some(x).ok_or(EnvelopeError::NonFinite)
 }
 
-fn measure(sim: &mut Simulator, cycle: usize, end: f64, maps: &mut usize) -> Result<Strobe> {
+fn measure_cycle(
+    sim: &mut Simulator,
+    cycle: usize,
+    end: f64,
+    maps: &mut usize,
+    observe: &mut impl FnMut(usize, &crate::DenseStep, &[f64]),
+) -> Result<Strobe> {
     if end <= sim.time {
         return Err(EnvelopeError::InvalidClock);
     }
@@ -170,6 +187,7 @@ fn measure(sim: &mut Simulator, cycle: usize, end: f64, maps: &mut usize) -> Res
                 switches.push((i, b.on));
             }
         }
+        observe(cycle, &step, &sim.x);
         sim.recycle_step(step);
     }
     let closed = initial
@@ -342,7 +360,11 @@ impl FixedClock {
         Ok(None)
     }
 
-    fn follow(self, sim: &mut Simulator) -> Result<Envelope> {
+    fn follow(
+        self,
+        sim: &mut Simulator,
+        mut measure: impl FnMut(&mut Simulator, usize, f64, &mut usize) -> Result<Strobe>,
+    ) -> Result<Envelope> {
         let start = sim.time;
         let time = |k: usize| (k as f64).mul_add(self.period, start);
         let mut run = Envelope::default();
@@ -442,6 +464,14 @@ impl FixedClock {
 /// Follow a deterministic BE or TR-BDF2 transient from the current strobe.
 /// The caller retains its state. Nonperiodic source ramps run cycle by cycle.
 pub fn run_fixed_clock(sim: &Simulator, cfg: FixedClock) -> Result<Envelope> {
+    run_observed(sim, cfg, |_, _, _| {})
+}
+
+pub(super) fn run_observed(
+    sim: &Simulator,
+    cfg: FixedClock,
+    mut observe: impl FnMut(usize, &crate::DenseStep, &[f64]),
+) -> Result<Envelope> {
     let end = (cfg.cycles as f64).mul_add(cfg.period, sim.time);
     if cfg.cycles == 0
         || cfg.max_skip_cycles == 0
@@ -489,7 +519,11 @@ pub fn run_fixed_clock(sim: &Simulator, cfg: FixedClock) -> Result<Envelope> {
     {
         return Err(EnvelopeError::UnsupportedHistory);
     }
-    sim.with_isolated_replay(sim.snapshot()?.as_ref(), &mut None, |s| Ok(cfg.follow(s)))?
+    sim.with_isolated_replay(sim.snapshot()?.as_ref(), &mut None, |s| {
+        Ok(cfg.follow(s, |sim, k, end, maps| {
+            measure_cycle(sim, k, end, maps, &mut observe)
+        }))
+    })?
 }
 
 #[cfg(test)]
