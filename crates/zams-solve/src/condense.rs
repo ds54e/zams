@@ -4954,6 +4954,9 @@ pub(super) mod tests {
             let c = circuit.worker_clone()?;
             c.set_osdi_workers(workers);
             let w = &mut *c.workspace.lock().unwrap();
+            // Worker clones preserve the pattern and clear the numeric stamp.
+            // Load the resistor conductances before building the test blocks.
+            w.rc.restore_base(w.matrix.entries_mut(), false);
             let (plan, mut values) = dense_plan(&w.matrix, 1, 2)?;
             let diag = |node: Node| plan.full.slots().1[w.matrix.slot(node.0, node.0)];
             let (xx, aa) = (diag(x), diag(a));

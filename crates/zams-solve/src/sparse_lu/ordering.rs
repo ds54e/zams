@@ -686,7 +686,7 @@ pub(super) fn dual_scale(log: f64) -> f64 {
 /// structural slots but cannot be part of a numeric matching.
 pub(super) fn weighted(a: &CscPattern, values: &[f64]) -> Option<Assignment> {
     let mut scratch = MatchingScratch::default();
-    weighted_into(a, values, &mut scratch)?;
+    assign(a, values, &mut scratch, true)?;
     Some(scratch.assignment)
 }
 
@@ -694,6 +694,19 @@ pub(super) fn weighted_into(
     a: &CscPattern,
     values: &[f64],
     scratch: &mut MatchingScratch,
+) -> Option<()> {
+    // A later bias can lose diagonal dominance. Warm the general matching
+    // buffers on the first solve so switching paths does not allocate.
+    // The parent array is sized last among the per-row buffers.
+    let ready = scratch.parent.len() >= a.n && scratch.costs.capacity() >= values.len();
+    assign(a, values, scratch, ready)
+}
+
+fn assign(
+    a: &CscPattern,
+    values: &[f64],
+    scratch: &mut MatchingScratch,
+    allow_diagonal: bool,
 ) -> Option<()> {
     let n = a.n;
     let MatchingScratch {
@@ -720,7 +733,7 @@ pub(super) fn weighted_into(
     // log/exp scaling (including clamping) without building a cost matrix.
     u.clear();
     u.reserve(n);
-    if (0..n).all(|j| {
+    let diagonal_max = |j| {
         let mut max = 0_f64;
         let mut diag = 0.;
         for s in a.column(j) {
@@ -738,7 +751,8 @@ pub(super) fn weighted_into(
         }
         u.push(dual_scale(0. - max.ln()));
         true
-    }) {
+    };
+    if allow_diagonal && (0..n).all(diagonal_max) {
         rows.clear();
         rows.extend(0..n);
         v.clear();
