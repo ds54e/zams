@@ -154,10 +154,11 @@ struct Prediction<const N: usize> {
     q: Voltages<N>,
     local: f64,
     bound: f64,
-    charge_error: f64,
+    point: ChargePoint,
     drift: f64,
 }
 
+#[derive(Debug)]
 enum Wake {
     Voltage,
     Drift,
@@ -192,8 +193,9 @@ impl<const N: usize> Anchor<N> {
         // Do not turn a nonconserving stamp into a conserving one. The
         // bridge constructs the last row as the dependent row in this order.
         let validate = |v: &Voltages<N>, j: &[[f64; N]; N]| {
-            if !v.iter().chain(j.as_flattened()).all(|x| x.is_finite())
-                || v.iter().sum::<f64>() != 0.
+            // Every entry participates in a conservation sum. NaN or
+            // infinity anywhere makes its sum unequal to zero.
+            if v.iter().sum::<f64>() != 0.
                 || (0..N).any(|k| j.iter().map(|row| row[k]).sum::<f64>() != 0.)
             {
                 return None;
@@ -273,7 +275,15 @@ impl<const N: usize> Anchor<N> {
             if d == 0. {
                 return 0.;
             }
-            let nonlinear = ((k * d).next_up() * d).next_up();
+            // Affine laws have k = 0 or the least subnormal. At d <= 1/2
+            // both products round to zero (including the tie to even).
+            // Keep the final upward rounding without subnormal multiplies.
+            const TINY: f64 = f64::from_bits(1);
+            let nonlinear = if k <= TINY && d <= 0.5 {
+                TINY
+            } else {
+                ((k * d).next_up() * d).next_up()
+            };
             (nonlinear + rounding).next_up()
         };
         let local = remainder(cert.quadratic, cert.roundoff);
@@ -308,7 +318,7 @@ impl<const N: usize> Anchor<N> {
         };
         let i = affine(self.i, &self.g);
         let q = affine(self.q, &self.c);
-        if !i.iter().chain(&q).all(|v| v.is_finite()) {
+        if d != 0. && !i.iter().chain(&q).all(|v| v.is_finite()) {
             return Err(Wake::Certificate);
         }
         Ok(Prediction {
@@ -316,26 +326,40 @@ impl<const N: usize> Anchor<N> {
             q,
             local,
             bound,
-            charge_error,
+            point: ChargePoint {
+                distance: d,
+                error: charge_error,
+            },
             drift,
         })
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct ChargePoint<const N: usize> {
-    x: Voltages<N>,
+// The anchor stays fixed throughout sleep. Cache the outward-rounded norm,
+// never the radius test or the history cost, which depend on the new step.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ChargePoint {
+    distance: f64,
     error: f64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct DeviceDormancyState<const N: usize = 4> {
-    accepted: [Option<ChargePoint<N>>; 2],
-    pending: Option<ChargePoint<N>>,
+    previous_exact: Option<Voltages<N>>,
+    accepted: [ChargePoint; 2],
+    pending: Option<ChargePoint>,
     pending_bound: f64,
     quiet_steps: u32,
     sleep_steps: u32,
     drift_accum: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Membership {
+    // Both pending and accepted anchors need processing, even if a device
+    // was omitted from the latest trial. Asleep is always a subset.
+    anchored: u64,
+    asleep: u64,
 }
 
 /// Dense device ordinals within a solver partition. Keep membership, small
@@ -344,7 +368,7 @@ pub(crate) struct DeviceDormancyState<const N: usize = 4> {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DormancyManager<const N: usize = 4> {
     config: DormancyConfig,
-    asleep: Vec<u64>,
+    membership: Vec<Membership>,
     state: Vec<DeviceDormancyState<N>>,
     anchors: Vec<Option<Anchor<N>>>,
     stats: Vec<DormancyShadowStats>,
@@ -367,7 +391,7 @@ impl<const N: usize> DormancyManager<N> {
         }
         Ok(Self {
             config,
-            asleep: vec![0; devices.div_ceil(64)],
+            membership: vec![Membership::default(); devices.div_ceil(64)],
             state: vec![DeviceDormancyState::default(); devices],
             anchors: vec![None; devices],
             stats: vec![DormancyShadowStats::default(); devices],
@@ -383,11 +407,17 @@ impl<const N: usize> DormancyManager<N> {
     }
 
     pub fn is_dormant(&self, device: usize) -> bool {
-        self.asleep[device / 64] & (1 << (device % 64)) != 0
+        self.membership[device / 64].asleep & (1 << (device % 64)) != 0
     }
 
     fn wake(&mut self, device: usize, reason: Wake) {
-        if self.is_dormant(device) {
+        let word = &mut self.membership[device / 64];
+        let bit = 1 << (device % 64);
+        if word.anchored & bit == 0 {
+            return;
+        }
+        word.anchored &= !bit;
+        if word.asleep & bit != 0 {
             let stats = &mut self.stats[device];
             match reason {
                 Wake::Voltage => stats.wakeups_by_voltage += 1,
@@ -397,7 +427,7 @@ impl<const N: usize> DormancyManager<N> {
                 Wake::Force => stats.wakeups_by_force += 1,
                 Wake::Certificate => stats.wakeups_by_certificate += 1,
             }
-            self.asleep[device / 64] &= !(1 << (device % 64));
+            word.asleep &= !bit;
         }
         self.state[device] = DeviceDormancyState::default();
         self.anchors[device] = None;
@@ -428,8 +458,7 @@ impl<const N: usize> DormancyManager<N> {
             if weight == 0. {
                 continue;
             }
-            let point = point.ok_or(Wake::Certificate)?;
-            if anchor.displacement(point.x)?.1 >= cert.radius {
+            if point.distance >= cert.radius {
                 return Err(Wake::Certificate);
             }
             if point.error > 0. {
@@ -462,6 +491,9 @@ impl<const N: usize> DormancyManager<N> {
         out: &mut LocalStamp,
         exact: impl FnOnce(&mut LocalStamp) -> Result<Option<Curvature>>,
     ) -> Result<()> {
+        if device >= self.state.len() {
+            return Err(error("device outside dormancy partition"));
+        }
         let mut shadow = None;
         if self.is_dormant(device) {
             match self.predict(device, x, step, kcl_tol) {
@@ -470,18 +502,21 @@ impl<const N: usize> DormancyManager<N> {
                     stats.eligible_evals += 1;
                     stats.max_certified_residual = stats.max_certified_residual.max(p.bound);
                     self.state[device].drift_accum = p.drift;
-                    self.state[device].pending = Some(ChargePoint {
-                        x,
-                        error: p.charge_error,
-                    });
+                    self.state[device].pending = Some(p.point);
                     self.state[device].pending_bound = p.bound;
                     if self.config.mode == DormancyMode::Enabled {
                         let anchor = self.anchors[device].as_ref().unwrap();
-                        out.clear(N);
-                        out.f.copy_from_slice(&p.i);
-                        out.q.copy_from_slice(&p.q);
-                        out.jf.copy_from_slice(anchor.g.as_flattened());
-                        out.jq.copy_from_slice(anchor.c.as_flattened());
+                        out.dq_dt.clear();
+                        // Fully overwrite the stamp without zeroing either
+                        // Jacobian first, including after a change of width.
+                        fn overwrite(dst: &mut Vec<f64>, src: &[f64]) {
+                            dst.clear();
+                            dst.extend_from_slice(src);
+                        }
+                        overwrite(&mut out.f, &p.i);
+                        overwrite(&mut out.q, &p.q);
+                        overwrite(&mut out.jf, anchor.g.as_flattened());
+                        overwrite(&mut out.jq, anchor.c.as_flattened());
                         stats.skipped_evals += 1;
                         return Ok(());
                     }
@@ -509,12 +544,25 @@ impl<const N: usize> DormancyManager<N> {
             })
         {
             self.anchors[device] = Some(anchor);
-            self.state[device].pending = Some(ChargePoint { x, error: 0. });
+            self.membership[device / 64].anchored |= 1 << (device % 64);
+            self.state[device].pending = Some(ChargePoint::default());
             self.state[device].pending_bound = 0.;
         } else {
             self.wake(device, Wake::Certificate);
         }
         Ok(())
+    }
+
+    // Visit each anchor once in ordinal order. The callback may wake the
+    // current device, so consume a copy of each word.
+    fn for_each_anchor(&mut self, mut visit: impl FnMut(&mut Self, usize)) {
+        for i in 0..self.membership.len() {
+            let mut bits = self.membership[i].anchored;
+            while bits != 0 {
+                visit(self, 64 * i + bits.trailing_zeros() as usize);
+                bits &= bits - 1;
+            }
+        }
     }
 
     /// Only accepted transitions count toward dwell and periodic refresh.
@@ -523,28 +571,39 @@ impl<const N: usize> DormancyManager<N> {
         if self.config.mode == DormancyMode::Off {
             return;
         }
-        for device in 0..self.state.len() {
-            let Some(point) = self.state[device].pending.take() else {
-                self.force_wake(device);
-                continue;
+        self.for_each_anchor(|m, device| {
+            let Some(point) = m.state[device].pending.take() else {
+                m.force_wake(device);
+                return;
             };
-            let dormant = self.is_dormant(device);
-            let state = &mut self.state[device];
-            let previous = state.accepted[0];
-            state.accepted = [Some(point), previous];
+            let dormant = m.is_dormant(device);
+            let state = &mut m.state[device];
             if dormant {
+                state.accepted = [point, state.accepted[0]];
                 state.sleep_steps += 1;
-                continue;
+                return;
             }
-            if previous.is_some_and(|old| self.config.quiet(old.x, point.x)) {
-                state.quiet_steps += 1;
-                if state.quiet_steps >= self.config.min_quiet_steps {
-                    self.asleep[device / 64] |= 1 << (device % 64);
-                }
-            } else {
+            let anchor = m.anchors[device].as_ref().unwrap();
+            let previous = state.previous_exact.replace(anchor.x);
+            let Some(old) = previous.filter(|&old| m.config.quiet(old, anchor.x)) else {
                 state.quiet_steps = 0;
+                return;
+            };
+            state.quiet_steps += 1;
+            if state.quiet_steps >= m.config.min_quiet_steps {
+                // Both points are exact. Only the older one is displaced
+                // from the final anchor. Quiet implies finite differences.
+                let distance = anchor.displacement(old).expect("quiet transition").1;
+                state.accepted = [
+                    point,
+                    ChargePoint {
+                        distance,
+                        error: 0.,
+                    },
+                ];
+                m.membership[device / 64].asleep |= 1 << (device % 64);
             }
-        }
+        });
     }
 
     pub fn force_wake(&mut self, device: usize) {
@@ -553,9 +612,7 @@ impl<const N: usize> DormancyManager<N> {
 
     /// Invalidate trial anchors and require a new exact dwell on retry.
     pub fn on_step_reject(&mut self) {
-        for device in 0..self.state.len() {
-            self.wake(device, Wake::Reject);
-        }
+        self.for_each_anchor(|m, device| m.wake(device, Wake::Reject));
     }
 
     /// Pure in-memory rollback image, including pending trials and telemetry.
@@ -564,7 +621,11 @@ impl<const N: usize> DormancyManager<N> {
     }
 
     pub fn restore(&mut self, snapshot: &Self) {
-        self.clone_from(snapshot);
+        self.config = snapshot.config;
+        self.membership.clone_from(&snapshot.membership);
+        self.state.clone_from(&snapshot.state);
+        self.anchors.clone_from(&snapshot.anchors);
+        self.stats.clone_from(&snapshot.stats);
     }
 
     /// An exact copy, including pending trials, accepted history and counters.
@@ -653,6 +714,50 @@ mod tests {
     }
 
     #[test]
+    fn empty_partition_rejects_trials_without_mutating_the_image() {
+        let cfg = config(DormancyMode::Enabled);
+        assert!(DormancyManager::<0>::new(0, cfg).is_err());
+        let mut m = DormancyManager::<9>::new(0, cfg).unwrap();
+        let image = m.checkpoint();
+        m.on_step_accepted();
+        m.on_step_reject();
+        let mut out = LocalStamp::default();
+        assert!(m
+            .evaluate(0, [0.; 9], 1., 1., &mut out, |_| unreachable!())
+            .is_err());
+        assert_eq!(m, image);
+    }
+
+    #[test]
+    fn first_bdf_trial_checks_the_pre_sleep_point_even_after_restore() {
+        let mut m = DormancyManager::new(1, config(DormancyMode::Enabled)).unwrap();
+        for v in [9e-4, 9e-4] {
+            trial(&mut m, [v; 4], 1., 1e-3);
+            m.on_step_accepted();
+        }
+        trial(&mut m, [0.; 4], 1., 1e-3);
+        let pending = m.snapshot();
+        for _ in 0..2 {
+            m.on_step_accepted();
+            assert!(m.is_dormant(0));
+            let mut out = LocalStamp::default();
+            m.evaluate_step(
+                0,
+                [0.; 4],
+                ChargeStep([192., -256., 64.]),
+                1e-3,
+                &mut out,
+                |s| Ok(Some(quadratic([0.; 4], s))),
+            )
+            .unwrap();
+            assert_eq!(m.stats(0).wakeups_by_certificate, 1);
+            m.on_step_reject();
+            m.restore(&pending);
+            assert_eq!(m, pending);
+        }
+    }
+
+    #[test]
     fn affine_conserves_current_and_charge_without_recentering() {
         let x = [0.6, 0.3, 0.15, -0.05];
         let mut m = sleeping(config(DormancyMode::Enabled), x);
@@ -733,6 +838,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(linear.certificate(1., 1., 0.25).unwrap().radius, 0.1);
+        let mut wide = linear;
+        wide.curvature.radius_v = 2.;
+        let tiny = f64::from_bits(1);
+        for d in [
+            f64::MIN_POSITIVE,
+            0.5_f64.next_down(),
+            0.5,
+            0.5_f64.next_up(),
+            1.,
+        ] {
+            let cert = wide.certificate(1., 1., 0.25).unwrap();
+            let original =
+                |k: f64, r: f64| (((k * d).next_up() * d).next_up() + r).next_up().to_bits();
+            let local = original(0., cert.roundoff);
+            let q = original(tiny, wide.roundoff_q);
+            let p = wide.predict([d.next_down(); 4], cert, 0., 1.).unwrap();
+            assert_eq!((p.local.to_bits(), p.point.error.to_bits()), (local, q));
+        }
         for (h, tol) in [(1e-4, 1e-3), (1., 1e-7)] {
             let mut m = sleeping(config(DormancyMode::Enabled), [0.; 4]);
             let x = [1e-4, 0., 0., 0.];
@@ -819,7 +942,7 @@ mod tests {
             }
             assert_eq!(live.state, shadow.state);
             assert_eq!(live.anchors, shadow.anchors);
-            assert_eq!(live.asleep, shadow.asleep);
+            assert_eq!(live.membership, shadow.membership);
             assert_eq!(live.stats(0).skipped_evals, shadow.stats(0).eligible_evals);
         }
         assert_eq!(shadow.stats(0).eligible_evals, 12);
