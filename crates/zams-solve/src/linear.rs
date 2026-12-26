@@ -210,6 +210,15 @@ impl Matrix {
     fn rows(&self) -> impl Iterator<Item = &[(usize, f64)]> {
         (0..self.dim()).map(|i| self.row(i))
     }
+
+    // Public stamps can name a column beyond the square solve domain.
+    // Rows are sorted, so only their final coordinates need checking.
+    fn columns_in_bounds(&self) -> bool {
+        let n = self.dim();
+        self.rows()
+            .all(|row| row.last().is_none_or(|&(j, _)| j < n))
+    }
+
     // Keep both slice bounds in the caller's short-row loop.
     #[inline(always)]
     fn packed_row<'a>(&self, i: usize, values: &mut &'a [f64]) -> (&[(usize, f64)], &'a [f64]) {
@@ -246,6 +255,10 @@ impl Matrix {
         debug_assert!(self.same_pattern(other));
         if let Some(flat) = &mut self.flat {
             flat.rank_stamp.take();
+            if let Some(src) = &other.flat {
+                flat.entries.copy_from_slice(&src.entries);
+                return;
+            }
             for (dst, src) in flat.entries.iter_mut().zip(other.rows().flatten()) {
                 dst.1 = src.1;
             }
@@ -378,15 +391,21 @@ impl Matrix {
             self.unpack();
         }
         let r = &mut self.rows[i];
+        // Ordered stamps and transpose assembly append whole runs. Keep
+        // duplicate contributions in insertion order, including cancellation.
+        if r.last().is_none_or(|&(col, _)| col < j) {
+            r.push((j, v));
+            return;
+        }
         match r.binary_search_by_key(&j, |p| p.0) {
             Ok(k) => r[k].1 += v,
             Err(k) => r.insert(k, (j, v)),
         }
     }
     pub fn get(&self, i: usize, j: usize) -> f64 {
-        self.row(i)
-            .binary_search_by_key(&j, |p| p.0)
-            .map_or(0., |k| self.row(i)[k].1)
+        let row = self.row(i);
+        row.binary_search_by_key(&j, |p| p.0)
+            .map_or(0., |k| row[k].1)
     }
     pub fn product(&self, x: &[f64]) -> Vec<f64> {
         self.product_rows(x).collect()
@@ -448,6 +467,9 @@ impl Matrix {
     pub(crate) fn gather_block_row(&mut self, i: usize, row: &[(usize, f64)], local: &[usize]) {
         let dst = &mut self.rows[i];
         debug_assert!(dst.is_empty());
+        // Most mesh stencils survive the restriction intact. Bound the
+        // reservation for a long rail with few entries in this block.
+        dst.reserve(row.len().min(8));
         dst.extend(
             row.iter()
                 .filter_map(|&(j, v)| (local[j] != usize::MAX && v != 0.).then_some((local[j], v))),
@@ -471,7 +493,15 @@ impl Matrix {
         let c = self.residual_check(x, b, None, |_, v| v, workers);
         (c.eta, c.relative())
     }
+    /// Invalid dimensions or non-finite solutions have unbounded error.
     pub fn backward_error(&self, x: &[f64], b: &[f64]) -> f64 {
+        if x.len() != self.dim()
+            || b.len() != self.dim()
+            || !all_finite(x)
+            || !self.columns_in_bounds()
+        {
+            return f64::INFINITY;
+        }
         self.residual_check(x, b, None, |_, v| v, 1).eta
     }
 
@@ -847,7 +877,14 @@ impl Matrix {
         // Keep small transient systems on the caller. Large live DC
         // checks can partition complete rows without changing any dot product.
         const PARTS: usize = 64;
-        let workers = workers_for(workers.min(PARTS), n, 1024);
+        // A screening pass or plain dot costs much less per row than a
+        // compensated correction. Amortize wakeups over larger ranges.
+        let grain = if residual.is_none() {
+            2 * CHUNK_ROWS
+        } else {
+            1024
+        };
+        let workers = workers_for(workers.min(PARTS), n, grain);
         if workers == 1 {
             return measure(0, n, 0, residual);
         }
@@ -2003,6 +2040,7 @@ impl DenseScratch {
 struct Dense {
     rcond: f64,
     repivoted: bool,
+    weak_reference: Option<bool>,
     n: usize,
     lu: Vec<f64>,
     piv: Vec<usize>,
@@ -2032,6 +2070,7 @@ impl Dense {
         let n = a.dim();
         self.n = n;
         self.repivoted = false;
+        self.weak_reference = None;
         let (lu, piv, row_divisors) = (&mut self.lu, &mut self.piv, &mut self.row_divisors);
         lu.clear();
         lu.resize(n * n, 0.);
@@ -2042,7 +2081,9 @@ impl Dense {
         let mut column_max = [0_f64; DENSE_MAX];
         let mut column_sum = [0_f64; DENSE_MAX];
         for (i, r) in a.rows().enumerate() {
-            let max = r.iter().fold(0_f64, |m, &(_, v)| m.max(v.abs()));
+            // Unsigned magnitudes sort every NaN above infinity. A floating
+            // max would silently discard a NaN next to a finite coefficient.
+            let max = f64::from_bits(r.iter().map(|&(_, v)| v.abs().to_bits()).max().unwrap_or(0));
             pivot(max)?;
             let divisor = row_divisor(max);
             row_divisors.push(divisor);
@@ -2113,15 +2154,18 @@ impl Dense {
             }
             if p != k {
                 piv.swap(k, p);
-                for j in 0..n {
-                    lu.swap(k * n + j, p * n + j)
-                }
+                let (top, bottom) = lu.split_at_mut(p * n);
+                top[k * n..(k + 1) * n].swap_with_slice(&mut bottom[..n]);
             }
-            for i in k + 1..n {
-                let m = lu[i * n + k] / lu[k * n + k];
-                lu[i * n + k] = m;
-                for j in k + 1..n {
-                    lu[i * n + j] -= m * lu[k * n + j]
+            // The pivot row is disjoint from every trailing row. Only
+            // independent columns can run together, never successive pivots.
+            let (top, below) = lu.split_at_mut((k + 1) * n);
+            let upper = &top[k * n + k + 1..];
+            for row in below.chunks_exact_mut(n) {
+                let m = row[k] / diagonal;
+                row[k] = m;
+                for (v, &a) in row[k + 1..].iter_mut().zip(upper) {
+                    *v -= m * a;
                 }
             }
         }
@@ -2182,10 +2226,12 @@ impl Dense {
                 work[i] = v / lu[i * n + i];
             }
             for i in (0..n).rev() {
+                let mut v = work[i];
                 for j in i + 1..n {
-                    work[i] -= lu[j * n + i] * work[j];
+                    v -= lu[j * n + i] * work[j];
                 }
-                x[self.piv[i]] = work[i];
+                work[i] = v;
+                x[self.piv[i]] = v;
             }
         } else {
             work.copy_from_slice(x);
@@ -2199,15 +2245,18 @@ impl Dense {
     #[inline(always)]
     fn triangular_solve(n: usize, lu: &[f64], x: &mut [f64]) {
         for i in 0..n {
-            for j in 0..i {
-                x[i] -= lu[i * n + j] * x[j]
+            let mut v = x[i];
+            for (&a, &y) in lu[i * n..i * n + i].iter().zip(&x[..i]) {
+                v -= a * y;
             }
+            x[i] = v;
         }
         for i in (0..n).rev() {
-            for j in i + 1..n {
-                x[i] -= lu[i * n + j] * x[j]
+            let mut v = x[i];
+            for (&a, &y) in lu[i * n + i + 1..(i + 1) * n].iter().zip(&x[i + 1..]) {
+                v -= a * y;
             }
-            x[i] /= lu[i * n + i]
+            x[i] = v / lu[i * n + i];
         }
     }
 }
@@ -2229,17 +2278,20 @@ pub struct Csc {
 impl From<&Matrix> for Csc {
     fn from(a: &Matrix) -> Self {
         let mut offsets = vec![0; a.dim() + 1];
+        // Store each column's cursor one slot to the right. Advancing
+        // it during scatter leaves exactly the final exclusive end.
+        let next = &mut offsets[1..];
         for row in a.rows() {
             for &(j, _) in row {
-                offsets[j + 1] += 1
+                next[j] += 1;
             }
         }
-        for j in 0..a.dim() {
-            offsets[j + 1] += offsets[j]
+        let mut nnz = 0;
+        for count in &mut *next {
+            nnz += std::mem::replace(count, nnz);
         }
-        let mut next = offsets.clone();
-        let mut row_indices = vec![0; a.nnz()];
-        let mut values = vec![0.; a.nnz()];
+        let mut row_indices = vec![0; nnz];
+        let mut values = vec![0.; nnz];
         for (i, row) in a.rows().enumerate() {
             for &(j, v) in row {
                 let k = next[j];
@@ -2566,7 +2618,7 @@ impl SparseFactor {
 
     fn analyze_limited(a: &Matrix, limit: usize) -> Result<Self> {
         let slots = SparseSlots::analyze(a, false)?;
-        let mut values = vec![0.; a.nnz()];
+        let mut values = vec![0.; slots.csr_to_csc.len()];
         for ((_, v), &dst) in a.rows().flatten().zip(&slots.csr_to_csc) {
             values[dst] = *v;
         }
@@ -3352,6 +3404,7 @@ impl SparseFactor {
 // and its division-before-multiplication rounding for direct star solves.
 struct DirectStar {
     rail: usize,
+    weak_reference: Option<bool>,
     pivot: f64,
     rail_scale: f64,
     leaves: Vec<(f64, f64, f64)>, // diagonal, L[rail,i], U[i,rail]
@@ -3364,7 +3417,8 @@ impl DirectStar {
             return None;
         }
         let rail = a.rows().position(|row| row.len() == n)?;
-        let mut pivot = a.get(rail, rail);
+        let rail_row = a.row(rail);
+        let mut pivot = rail_row[rail].1;
         let mut rail_scale = pivot.abs();
         let mut leaves = Vec::with_capacity(n);
         for (i, row) in a.rows().enumerate() {
@@ -3372,12 +3426,16 @@ impl DirectStar {
                 leaves.push((0., 0., 0.));
                 continue;
             }
-            if row.len() != 2 || a.row(rail)[i].0 != i {
+            let &[first, last] = row else { return None };
+            let ((j, diag), (k, upper)) = if i < rail {
+                (first, last)
+            } else {
+                (last, first)
+            };
+            if j != i || k != rail || rail_row[i].0 != i {
                 return None;
             }
-            let diag = a.get(i, i);
-            let upper = a.get(i, rail);
-            let lower = a.row(rail)[i].1;
+            let lower = rail_row[i].1;
             if diag == 0.
                 || upper == 0.
                 || lower == 0.
@@ -3395,6 +3453,7 @@ impl DirectStar {
         }
         (pivot != 0. && pivot.is_finite()).then_some(Self {
             rail,
+            weak_reference: None,
             pivot,
             rail_scale,
             leaves,
@@ -3744,6 +3803,11 @@ impl Dispatch {
             } else if let Some(index) = first.take() {
                 index
             } else {
+                // Late lanes need no exclusive access to an exhausted
+                // counter. The atomic claim still arbitrates the last job.
+                if self.next.load(Ordering::Relaxed) >= n {
+                    break;
+                }
                 let job_id = self.next.fetch_add(1, Ordering::Relaxed);
                 if job_id >= n {
                     break;
@@ -4148,6 +4212,7 @@ struct PortRow {
     edges: usize,
 }
 struct Star {
+    weak_reference: Option<bool>,
     aggregates: Vec<PortRow>,
     sparse_lower_bound: usize,
     rail: usize,
@@ -4189,6 +4254,13 @@ impl Factorization {
         Self::with_workers(a, backend, 1)
     }
     pub(crate) fn with_workers(a: &Matrix, backend: &Backend, workers: usize) -> Result<Self> {
+        if !a.columns_in_bounds() {
+            return Err(error("matrix column out of bounds"));
+        }
+        if matches!(backend, Backend::Schur { .. }) && a.rows().flatten().any(|e| !e.1.is_finite())
+        {
+            return Err(error("non-finite Schur matrix"));
+        }
         Self::with_pivoting(a, backend, workers, true)
     }
     pub(crate) fn with_pivoting(
@@ -4440,12 +4512,13 @@ impl Factorization {
                     local[port.index].1 = port.value;
                 }
                 let edges: usize = aggregates.iter().map(|p| p.edges).sum();
-                let coupling: Vec<_> = a
-                    .row(rail)
-                    .iter()
-                    .copied()
-                    .filter(|&(i, v)| i != rail && v != 0.)
-                    .collect();
+                let mut coupling = Vec::with_capacity(a.row(rail).len());
+                coupling.extend(
+                    a.row(rail)
+                        .iter()
+                        .copied()
+                        .filter(|&(i, v)| i != rail && v != 0.),
+                );
                 let mut d = a.get(rail, rail);
                 let mut rail_scale = d.abs();
                 for &(i, c) in &coupling {
@@ -4466,15 +4539,21 @@ impl Factorization {
                     a.dim() + local.iter().filter(|v| v.1 != 0.).count() + coupling.len() + edges;
                 // For each vertex linked directly to the rail the connected
                 // LU graph needs an edge in addition to its diagonal pivot.
-                let connected = (0..a.dim())
-                    .filter(|&i| i != rail && a.get(i, rail) != 0.)
-                    .count()
-                    + coupling
-                        .iter()
-                        .filter(|&&(i, _)| a.get(i, rail) == 0.)
-                        .count();
+                let connected = if coupling.len() == a.dim() - 1 {
+                    // The rail row already accounts for every other vertex.
+                    coupling.len()
+                } else {
+                    (0..a.dim())
+                        .filter(|&i| i != rail && a.get(i, rail) != 0.)
+                        .count()
+                        + coupling
+                            .iter()
+                            .filter(|&&(i, _)| a.get(i, rail) == 0.)
+                            .count()
+                };
                 return Ok(Factors::Star(Star {
                     rail,
+                    weak_reference: None,
                     aggregates,
                     local,
                     coupling,
@@ -4587,13 +4666,12 @@ impl Factorization {
                 offsets: flat.offsets.clone(),
                 interface: Vec::new(),
             });
-        let mut blocks: Vec<_> = (0..groups.len()).map(|_| None).collect();
+        let mut blocks: Vec<_> = groups.into_iter().map(|ids| (ids, None)).collect();
         m.worker_wait += parallel(
             &mut blocks,
             workers,
             if automatic { 1 } else { 4 },
-            |p, out| {
-                let ids = &groups[p];
+            |_, (ids, out)| {
                 let mut reload = partition::Reload::default();
                 let mut local = Matrix::new(ids.len());
                 let mut response = BTreeMap::new();
@@ -4634,7 +4712,7 @@ impl Factorization {
                 }
                 *out = Some(Block {
                     reload,
-                    ids: ids.clone(),
+                    ids: std::mem::take(ids),
                     rank_warning: lu.schur_warning(a.dim()),
                     solution: Vec::new(),
                     lu,
@@ -4644,7 +4722,10 @@ impl Factorization {
                 Ok(())
             },
         )?;
-        let mut blocks: Vec<_> = blocks.into_iter().flatten().collect();
+        let mut blocks: Vec<_> = blocks
+            .into_iter()
+            .map(|(_, block)| block.unwrap())
+            .collect();
         let mut interface = Matrix::new(border.len());
         // Accumulate absolute contributions before cancellation, in the same
         // order as the Schur updates. An intact column can hide a lost row
@@ -4975,16 +5056,23 @@ impl Factorization {
         } else {
             let row = |i| a.row(i).iter().copied();
             let rank = self.rank_warning(n);
+            // This screen depends only on the numeric stamp. Star factors
+            // are immutable, dense and bordered refactors reset their flags.
+            let weak = match &mut self.factors {
+                Factors::Direct(Lu::Dense(f)) => &mut f.weak_reference,
+                Factors::Direct(Lu::Star(f)) => &mut f.weak_reference,
+                Factors::Star(f) => &mut f.weak_reference,
+                Factors::Bordered(f) => &mut f.weak_reference,
+                _ => unreachable!("sparse and interior factors handled separately"),
+            };
             let weak = !rank
-                && if let Factors::Bordered(f) = &mut self.factors {
-                    *f.weak_reference.get_or_insert_with(|| {
+                && *weak.get_or_insert_with(|| {
+                    if n <= DENSE_MAX {
+                        weak_reference_warning(row, &mut scratch[..n], &mut [0.; DENSE_MAX])
+                    } else {
                         weak_reference_warning(row, &mut vec![0.; n], &mut vec![0.; n])
-                    })
-                } else if n <= DENSE_MAX {
-                    weak_reference_warning(row, &mut scratch[..n], &mut [0.; DENSE_MAX])
-                } else {
-                    weak_reference_warning(row, &mut vec![0.; n], &mut vec![0.; n])
-                };
+                    }
+                });
             (rank, weak)
         };
         let dense = self.is_dense();
@@ -4992,12 +5080,7 @@ impl Factorization {
         let workers = self.workers;
         let healthy = (dense || sparse) && !warning && !weak_reference;
         let trial = policy == RankPolicy::NonlinearNewton && a.gmin_trial(b, &x, healthy);
-        if trial
-            || (PRESCREEN
-                && healthy
-                && x.iter().all(|v| v.is_finite())
-                && a.residual_passes(&x, b, workers))
-        {
+        if trial || (PRESCREEN && healthy && all_finite(&x) && a.residual_passes(&x, b, workers)) {
             let mut m = self.metrics;
             m.rail_solve = start.elapsed();
             return Ok((x, m));
@@ -5079,6 +5162,9 @@ impl Factorization {
 pub fn solve(a: &Matrix, b: &[f64], backend: &Backend) -> Result<(Vec<f64>, Metrics)> {
     if a.dim() != b.len() {
         return Err(error("matrix/rhs dimension mismatch"));
+    }
+    if !all_finite(b) {
+        return Err(error("non-finite linear right hand side"));
     }
     Factorization::new(a, backend)?.solve(a, b)
 }
