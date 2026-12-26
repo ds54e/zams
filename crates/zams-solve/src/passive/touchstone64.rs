@@ -166,8 +166,15 @@ pub fn parse_touchstone(text: &str, expected_ports: Option<usize>) -> Result<Tou
     for (index, raw) in text.lines().enumerate() {
         line = index + 1;
         let err = |code| TouchstoneError { code, line };
-        let upper = raw.split('!').next().unwrap().trim().to_ascii_uppercase();
-        let data = upper.as_str();
+        let data = raw.split('!').next().unwrap().trim();
+        // Numeric rows, including exponent notation, need no case conversion.
+        let upper;
+        let data = if data.starts_with(['#', '[']) {
+            upper = data.to_ascii_uppercase();
+            &upper
+        } else {
+            data
+        };
         if data.is_empty() {
             continue;
         }
@@ -256,12 +263,12 @@ pub fn parse_touchstone(text: &str, expected_ports: Option<usize>) -> Result<Tou
             }
             continue;
         }
-        if headers.contains("VERSION") && !network {
+        if !network && headers.contains("VERSION") {
             return Err(err("MISSING_NETWORK_DATA"));
         }
         network = true;
         let n = ports.ok_or(err("MISSING_PORT_COUNT"))?;
-        if n != 2 && headers.contains("TWO-PORT DATA ORDER") {
+        if n != 2 && samples.is_empty() && headers.contains("TWO-PORT DATA ORDER") {
             return Err(err("PORT_COUNT_MISMATCH"));
         }
         let size = if matrix == "FULL" {
@@ -278,6 +285,7 @@ pub fn parse_touchstone(text: &str, expected_ports: Option<usize>) -> Result<Tou
             if freq < 0. || samples.last().is_some_and(|s: &Sample| freq <= s.freq_hz) {
                 return Err(err("INVALID_FREQUENCY"));
             }
+            pairs.reserve_exact(size);
         }
         while let Some(a) = words.next() {
             let a = number(a, line)?;
@@ -291,23 +299,24 @@ pub fn parse_touchstone(text: &str, expected_ports: Option<usize>) -> Result<Tou
             return Err(err("TRUNCATED_DATA"));
         }
         if pairs.len() == size {
-            let mut s = vec![C::default(); n * n];
-            let mut entries = pairs.drain(..);
-            for i in 0..n {
-                for j in 0..n {
-                    if (matrix == "LOWER" && j > i) || (matrix == "UPPER" && j < i) {
-                        continue;
-                    }
-                    let z = entries.next().unwrap();
-                    s[i * n + j] = z;
-                    if matrix != "FULL" {
+            let s = if matrix == "FULL" {
+                if n == 2 && transpose {
+                    pairs.swap(1, 2);
+                }
+                std::mem::take(&mut pairs)
+            } else {
+                let mut s = vec![C::default(); n * n];
+                let mut entries = pairs.drain(..);
+                for i in 0..n {
+                    let columns = if matrix == "LOWER" { 0..i + 1 } else { i..n };
+                    for j in columns {
+                        let z = entries.next().unwrap();
+                        s[i * n + j] = z;
                         s[j * n + i] = z;
                     }
                 }
-            }
-            if n == 2 && transpose && matrix == "FULL" {
-                s.swap(1, 2);
-            }
+                s
+            };
             samples.push(Sample { freq_hz: freq, s });
         }
     }
@@ -350,7 +359,7 @@ pub struct PassivityReport {
     pub violations: Vec<Violation>,
 }
 
-fn peak_gain(s: &[C], n: usize) -> f64 {
+fn peak_gain(s: &[C], n: usize, h: &mut Vec<C>) -> f64 {
     // Normalize before forming the Gram matrix to protect extreme finite inputs.
     let scale = s
         .iter()
@@ -358,56 +367,67 @@ fn peak_gain(s: &[C], n: usize) -> f64 {
     if scale == 0. {
         return 0.;
     }
-    let a: Vec<_> = s
-        .iter()
-        .map(|z| C::new(z.re / scale, z.im / scale))
-        .collect();
-    let mut h = vec![C::default(); n * n];
+    // Store the upper triangle by columns. An odd stride avoids cache conflicts at
+    // 64 ports. Each inner product still accumulates in input row order.
+    let stride = n | 1;
+    h.clear();
+    h.resize(n * stride, C::default());
+    let mut a = [C::default(); MAX_PORTS];
+    for row in s.chunks_exact(n) {
+        for (out, z) in a.iter_mut().zip(row) {
+            *out = C::new(z.re / scale, z.im / scale);
+        }
+        for (q, col) in h.chunks_exact_mut(stride).enumerate() {
+            if a[q] == C::default() {
+                continue;
+            }
+            for (sum, &x) in col[..=q].iter_mut().zip(&a) {
+                *sum += x.conj() * a[q];
+            }
+        }
+    }
     let mut peak = 0f64;
     for p in 0..n {
-        for q in p..n {
-            let mut sum = C::default();
-            for row in a.chunks_exact(n) {
-                sum += row[p].conj() * row[q];
-            }
-            h[p * n + q] = sum;
-            h[q * n + p] = sum.conj();
-        }
-        peak = peak.max(h[p * n + p].re);
+        peak = peak.max(h[p * stride + p].re);
     }
     let threshold = f64::EPSILON * peak;
     for _ in 0..64 {
         let mut changed = false;
         for p in 0..n {
             for q in p + 1..n {
-                let b = h[p * n + q];
+                let b = h[q * stride + p];
                 let r = b.abs();
                 if r <= threshold {
                     continue;
                 }
                 changed = true;
                 // Unitary Jacobi rotation with phase b/|b| and |tan(theta)| <= 1.
-                let d = (h[q * n + q].re - h[p * n + p].re) * 0.5;
+                let d = (h[q * stride + q].re - h[p * stride + p].re) * 0.5;
                 let t = r.copysign(d) / (d.abs() + d.hypot(r));
                 let c = 1. / (1. + t * t).sqrt();
                 let u = b * (c * t / r);
-                for k in 0..n {
-                    if k == p || k == q {
-                        continue;
-                    }
-                    let x = h[k * n + p];
-                    let y = h[k * n + q];
-                    let xp = x * c - y * u.conj();
-                    let yq = y * c + x * u;
-                    h[k * n + p] = xp;
-                    h[p * n + k] = xp.conj();
-                    h[k * n + q] = yq;
-                    h[q * n + k] = yq.conj();
+                // Rotate H[k,p] and H[k,q] in order. Below the diagonal,
+                // read and write through the conjugate in the stored half.
+                let (left, right) = h.split_at_mut(q * stride);
+                let (hp, middle) = left[p * stride..].split_at_mut(stride);
+                let (hq, after) = right.split_at_mut(stride);
+                let rotate = |x: C, y: C| (x * c - y * u.conj(), y * c + x * u);
+                for (x, y) in hp[..p].iter_mut().zip(&mut hq[..p]) {
+                    (*x, *y) = rotate(*x, *y);
                 }
-                h[p * n + p].re -= t * r;
-                h[q * n + q].re += t * r;
-                h[p * n + q] = C::default();
-                h[q * n + p] = C::default();
+                for (col, y) in middle.chunks_exact_mut(stride).zip(&mut hq[p + 1..q]) {
+                    let (xp, yq) = rotate(col[p].conj(), *y);
+                    col[p] = xp.conj();
+                    *y = yq;
+                }
+                for col in after.chunks_exact_mut(stride) {
+                    let (xp, yq) = rotate(col[p].conj(), col[q].conj());
+                    col[p] = xp.conj();
+                    col[q] = yq.conj();
+                }
+                hp[p].re -= t * r;
+                hq[q].re += t * r;
+                hq[p] = C::default();
             }
         }
         if !changed {
@@ -417,15 +437,15 @@ fn peak_gain(s: &[C], n: usize) -> f64 {
     let mut off_diag_sq = 0f64;
     for p in 0..n {
         for q in p + 1..n {
-            off_diag_sq += h[p * n + q].abs().powi(2);
+            off_diag_sq += h[q * stride + p].abs().powi(2);
         }
     }
-    let diag_sq = (0..n).fold(0f64, |s, i| s + h[i * n + i].re.powi(2));
+    let diag_sq = (0..n).fold(0f64, |s, i| s + h[i * stride + i].re.powi(2));
     let rel_tol = (n as f64) * f64::EPSILON;
     if off_diag_sq > rel_tol * rel_tol * diag_sq.max(1e-300) {
         return scale * peak.sqrt();
     }
-    let lambda = (0..n).fold(0f64, |m, i| m.max(h[i * n + i].re));
+    let lambda = (0..n).fold(0f64, |m, i| m.max(h[i * stride + i].re));
     scale * lambda.sqrt()
 }
 
@@ -444,8 +464,9 @@ pub fn check_passivity(data: &Touchstone, tol: f64) -> PassivityReport {
         passive: true,
         violations: Vec::new(),
     };
+    let mut h = Vec::new();
     for point in &data.samples {
-        let sigma = peak_gain(&point.s, data.ports());
+        let sigma = peak_gain(&point.s, data.ports(), &mut h);
         if sigma > report.max_sigma {
             report.max_sigma = sigma;
             report.worst_freq_hz = point.freq_hz;
@@ -516,25 +537,28 @@ pub fn check_causality_delay(data: &Touchstone) -> CausalityReport {
         }
         let magnitude = |z: C| (z.re / scale).hypot(z.im / scale);
         let peak = trace().map(magnitude).fold(0f64, f64::max);
-        let mut previous: Option<(f64, f64)> = None;
+        let mut last_magnitude = magnitude(data.samples[0].s[index]) / peak;
+        let mut previous: Option<(f64, f64, f64)> = None;
         for pair in data.samples.windows(2) {
             let a = pair[0].s[index];
             let b = pair[1].s[index];
-            let (x, y) = (magnitude(a) / peak, magnitude(b) / peak);
+            let (x, y) = (last_magnitude, magnitude(b) / peak);
+            last_magnitude = y;
             step = step.max((x - y).abs());
             if x.min(y) < 1e-10 {
                 previous = None;
                 continue;
             }
-            let angle = b.im.atan2(b.re) - a.im.atan2(a.re);
+            let end = b.im.atan2(b.re);
+            let angle = end - previous.map_or_else(|| a.im.atan2(a.re), |(_, _, start)| start);
             let phase = angle.sin().atan2(angle.cos());
             advance = advance.max(phase);
             let df = pair[1].freq_hz - pair[0].freq_hz;
-            if let Some((last, width)) = previous {
+            if let Some((last, width, _)) = previous {
                 let span = df.min(width);
                 residual = residual.max((last * (span / width) - phase * (span / df)).abs());
             }
-            previous = Some((phase, df));
+            previous = Some((phase, df, end));
         }
     }
     CausalityReport {
@@ -542,5 +566,22 @@ pub fn check_causality_delay(data: &Touchstone) -> CausalityReport {
         max_phase_residual_rad: residual,
         max_magnitude_step: step,
         causal: data.samples.len() >= 2 && advance <= 0.05 && residual <= 0.5 && step <= 0.5,
+    }
+}
+
+#[test]
+fn wrapped_triangles_at_port_limit_preserve_signs_and_reset_scratch() {
+    let n = MAX_PORTS;
+    let padding = " 0 -0".repeat(n * (n + 1) / 2 - 1);
+    for order in ["Lower", "Upper"] {
+        let header = format!("[Version] 2.0\n# Hz S RI\n[Number of Ports] {n}\n[Matrix Format] {order}\n[Network Data]");
+        let text =
+            format!("{header}\n0 2 0\n{padding}\n1 0 0\n{padding}\n2 1e-2 0\n{padding}\n[End]");
+        let d = parse_touchstone(&text, None).unwrap();
+        assert_eq!(d.samples()[0].s[n].im.to_bits(), (-0_f64).to_bits());
+        let report = check_passivity(&d, 0.);
+        assert_eq!(report.max_sigma.to_bits(), 2_f64.to_bits());
+        assert_eq!(report.violations.len(), 1);
+        assert_eq!(report.worst_freq_hz.to_bits(), 0_f64.to_bits());
     }
 }
