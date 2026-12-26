@@ -67,10 +67,11 @@ impl LadderConfig {
         if !(MIN_DEPTH..=MAX_DEPTH).contains(&self.depth) {
             return Err(LadderConfigError::DepthOutOfRange);
         }
-        if !self.reltol0.is_finite() || self.reltol0 <= 0.0 {
+        // A positive starting tolerance can round to zero on a finer rung.
+        if !self.reltol0.is_finite() || self.reltol_at(self.depth - 1) <= 0.0 {
             return Err(LadderConfigError::NonFiniteReltol);
         }
-        if !self.max_step0.is_finite() || self.max_step0 <= 0.0 {
+        if !self.max_step0.is_finite() || self.max_step_at(self.depth - 1) <= 0.0 {
             return Err(LadderConfigError::NonFiniteMaxStep);
         }
         if !self.abstol.is_finite() || self.abstol < 0.0 {
@@ -79,12 +80,17 @@ impl LadderConfig {
         Ok(())
     }
 
+    // These public accessors can also be called while reporting invalid ladders.
+    fn scale(rung: usize) -> f64 {
+        0.5_f64.powi(i32::try_from(rung).unwrap_or(i32::MAX))
+    }
+
     pub fn reltol_at(&self, rung: usize) -> f64 {
-        self.reltol0 / (1u64 << rung) as f64
+        self.reltol0 * Self::scale(rung)
     }
 
     pub fn max_step_at(&self, rung: usize) -> f64 {
-        self.max_step0 / (1u64 << rung) as f64
+        self.max_step0 * Self::scale(rung)
     }
 
     pub fn reltol_floor_reached(&self, rung: usize, v: f64) -> bool {
@@ -265,9 +271,7 @@ pub fn grade_bilateral(
         };
     }
     let depth = rung_values.len();
-    // Tolerances exist only for configured rungs. `reltol_at` shifts by the
-    // rung index, so a longer ladder must not reach it.
-    if depth > config.depth || depth > u64::BITS as usize {
+    if depth > config.depth {
         return GradeOutcome {
             exit_code: 3,
             reason_code: "LADDER_DEPTH_EXCEEDED",
@@ -276,20 +280,14 @@ pub fn grade_bilateral(
         };
     }
 
+    let diverged = GradeOutcome {
+        exit_code: 4,
+        reason_code: "LADDER_DIVERGED",
+        status: None,
+        spread: None,
+    };
     if depth == 0 || rung_values.iter().any(|v| !v.is_finite()) {
-        return GradeOutcome {
-            exit_code: 4,
-            reason_code: "LADDER_DIVERGED",
-            status: None,
-            spread: Some(NumericalSpread {
-                lo: f64::NAN,
-                hi: f64::NAN,
-                floor: 0.0,
-                converged: false,
-                depth,
-                richardson_used: false,
-            }),
-        };
+        return diverged;
     }
 
     let v_last = rung_values[depth - 1];
@@ -309,6 +307,10 @@ pub fn grade_bilateral(
 
     let lo = lo - floor;
     let hi = hi + floor;
+    // An overflow at either edge can otherwise pass a one-sided limit.
+    if !lo.is_finite() || !hi.is_finite() {
+        return diverged;
+    }
     let spread = NumericalSpread {
         lo,
         hi,
@@ -410,14 +412,16 @@ impl GradeOutcome {
                 r#""bracket""#
             }
         });
+        let valid_config = config.validate().is_ok();
         let values = rungs
             .iter()
             .enumerate()
             .map(|(k, &v)| {
+                let configured = valid_config && k < config.depth;
                 format!(
-                    r#"{{"reltol":{:e},"max_step":{:e},"value":{}}}"#,
-                    config.reltol_at(k),
-                    config.max_step_at(k),
+                    r#"{{"reltol":{},"max_step":{},"value":{}}}"#,
+                    number(configured.then(|| config.reltol_at(k))),
+                    number(configured.then(|| config.max_step_at(k))),
                     number(Some(v))
                 )
             })
