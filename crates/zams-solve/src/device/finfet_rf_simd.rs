@@ -8,6 +8,7 @@
 //! failed surface solve rejects the whole pack or bank. No bias clipping.
 
 use super::MosType;
+use crate::Complex64 as Z;
 use crate::{error, Result};
 use std::array::from_fn;
 use std::ops::{Add, Div, Mul, Sub};
@@ -506,6 +507,107 @@ fn positive(values: &[f64]) -> Result<()> {
     }
 }
 
+/// Eight devices in lane order. Each [D,G,S,B] tuple uses zero-based MNA
+/// indices and None for ground. Ground all four pins to pad a short pack.
+#[derive(Default)]
+pub struct MosBank<P> {
+    pub params: P,
+    pub nodes: [[Option<usize>; 4]; 8],
+}
+pub type FinFetCmgBank = MosBank<FinFetCmgParams>;
+pub type Psp103RfBank = MosBank<PspRfParams>;
+
+/// Frozen bias for Newton or a frequency sweep. Callbacks add contributions
+/// in lane, row, column order, including repeated coordinates for tied pins.
+pub struct OperatingPoint<'a> {
+    nodes: &'a [[Option<usize>; 4]; 8],
+    v: [Lane8; 4],
+    e: Evaluation<Lane8>,
+}
+
+type Stamped = std::result::Result<(), &'static str>;
+
+impl OperatingPoint<'_> {
+    /// Save only at accepted time points for backward Euler history.
+    pub fn charge(&self) -> &[Lane8; 4] {
+        &self.e.charge
+    }
+
+    fn scatter(
+        &self,
+        mut add: impl FnMut(usize, usize, f64, f64),
+        mut rhs: impl FnMut(usize, usize, usize),
+    ) {
+        for (k, pins) in self.nodes.iter().enumerate() {
+            for (i, &row) in pins.iter().enumerate() {
+                let Some(r) = row else { continue };
+                rhs(r, i, k);
+                for (j, &col) in pins.iter().enumerate() {
+                    if let Some(c) = col {
+                        add(r, c, self.e.g[i][j][k], self.e.c[i][j][k]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Complex Y = G + jωC. For gate/drain ports take the corresponding
+    /// submatrix with source and bulk at AC ground.
+    pub fn stamp_ac_small_signal(&self, hz: f64, mut add: impl FnMut(usize, usize, Z)) -> Stamped {
+        let w = std::f64::consts::TAU * hz;
+        if hz < 0. || !self.e.c.iter().flatten().all(|&c| (Pack(c) * w).finite()) {
+            return Err("invalid compact model AC stamp");
+        }
+        let entry = |r, c, g, cap| add(r, c, Z::new(g, w * cap));
+        self.scatter(entry, |_, _, _| {});
+        Ok(())
+    }
+
+    /// G x_new = G v - I(v).
+    pub fn stamp_dc(&self, a: impl FnMut(usize, usize, f64), b: impl FnMut(usize, f64)) -> Stamped {
+        self.companion(0., self.charge(), a, b)
+    }
+
+    /// A = G + C/dt, A x_new = A v - I(v) - (Q(v) - Q_old)/dt.
+    pub fn stamp_transient_be(
+        &self,
+        dt: f64,
+        previous: &[Lane8; 4],
+        add: impl FnMut(usize, usize, f64),
+        rhs: impl FnMut(usize, f64),
+    ) -> Stamped {
+        if dt <= 0. || !dt.is_finite() {
+            return Err("invalid backward Euler step");
+        }
+        self.companion(dt.recip(), previous, add, rhs)
+    }
+
+    fn companion(
+        &self,
+        alpha: f64,
+        previous: &[Lane8; 4],
+        mut add: impl FnMut(usize, usize, f64),
+        mut rhs: impl FnMut(usize, f64),
+    ) -> Stamped {
+        // Check the whole pack before emitting anything, including grounded rows.
+        let e = &self.e;
+        let mut b = [Pack::ZERO; 4];
+        for (i, y) in b.iter_mut().enumerate() {
+            *y = (Pack(previous[i]) - Pack(e.charge[i])) * alpha - Pack(e.current[i]);
+            for j in 0..4 {
+                let a = Pack(e.g[i][j]) + Pack(e.c[i][j]) * alpha;
+                *y = *y + a * Pack(self.v[j]);
+            }
+            if !y.finite() {
+                return Err("nonfinite compact model companion");
+            }
+        }
+        let entry = |r, c, g, cap| add(r, c, if alpha == 0. { g } else { g + alpha * cap });
+        self.scatter(entry, |r, i, k| rhs(r, b[i].0[k]));
+        Ok(())
+    }
+}
+
 macro_rules! evaluators {
     ($params:ident, $scalar:ident, $lane8:ident, $bank:ident) => {
         impl $params {
@@ -544,6 +646,16 @@ macro_rules! evaluators {
                 };
                 positive(&[model.t, model.beta, model.oxide, model.inv_sat])?;
                 Ok(model)
+            }
+        }
+
+        impl MosBank<$params> {
+            pub fn linearize(&self, x: &[f64]) -> Result<OperatingPoint<'_>> {
+                let nodes = &self.nodes;
+                let get = |i| x.get(i).copied().unwrap_or(f64::NAN);
+                let v = from_fn(|j| nodes.map(|p| p[j].map_or(0., get)));
+                let e = $lane8(&self.params, v)?;
+                Ok(OperatingPoint { nodes, v, e })
             }
         }
 
@@ -711,5 +823,213 @@ fn packed_elementary_functions_track_binary64() {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod stamps {
+    use super::*;
+    use crate::linear;
+
+    type V = [f64; 4];
+    fn check(op: OperatingPoint, x: &[V], eval: impl Fn(V) -> Result<Evaluation>) -> Result<()> {
+        let mut y = [[Z::default(); 32]; 32];
+        let mut rhs = [0.; 32];
+        op.stamp_ac_small_signal(1. / std::f64::consts::TAU, |r, c, z| y[r][c] = z)
+            .map_err(error)?;
+        let dc = |r: usize, c: usize, g: f64| assert_eq!(g.to_bits(), y[r][c].re.to_bits());
+        op.stamp_dc(dc, |r, b| rhs[r] = b).map_err(error)?;
+        let mut tran = [0.; 32];
+        let add = |r: usize, c: usize, g: f64| {
+            let z = y[r][c];
+            assert_eq!(g.to_bits(), (z.re + 1e12 * z.im).to_bits());
+        };
+        op.stamp_transient_be(1e-12, &[[0.; 8]; 4], add, |r, b| tran[r] = b)
+            .map_err(error)?;
+        for (k, &v) in x.iter().enumerate() {
+            let e = eval(v)?;
+            let mut b = e.current.map(|i| 0. - i);
+            let mut t: V = from_fn(|i| b[i] - 1e12 * e.charge[i]);
+            for j in 0..4 {
+                // Eighth-order centered differences of scalar I and Q.
+                let mut fd = [Z::default(); 4];
+                for (m, w) in [(1., 0.8), (2., -0.2), (3., 4. / 105.), (4., -1. / 280.)] {
+                    let at = |h| eval(from_fn(|i| if i == j { v[i] + h / 1024. } else { v[i] }));
+                    let (p, n) = (at(m)?, at(-m)?);
+                    for (i, d) in fd.iter_mut().enumerate() {
+                        *d += Z::new(p.current[i] - n.current[i], p.charge[i] - n.charge[i])
+                            * (1024. * w);
+                    }
+                }
+                for (i, d) in fd.into_iter().enumerate() {
+                    let z = y[4 * k + i][4 * k + j];
+                    b[i] += z.re * v[j];
+                    t[i] += (z.re + 1e12 * z.im) * v[j];
+                    for (a, f, exact) in [(z.re, d.re, e.g[i][j]), (z.im, d.im, e.c[i][j])] {
+                        assert_eq!(a.to_bits(), exact.to_bits());
+                        let ok = a == f || (a - f).abs() < 1e-8 * a.abs();
+                        assert!(ok, "{v:?} {i},{j} {a:e} vs {f:e}");
+                    }
+                }
+            }
+            for i in 0..4 {
+                assert_eq!(b[i].to_bits(), rhs[4 * k + i].to_bits());
+                assert_eq!(t[i].to_bits(), tran[4 * k + i].to_bits());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn full_jacobians_match_scalar_on_one_four_eight_workers() -> Result<()> {
+        for threads in [1, 4, 8] {
+            linear::parallel_jobs(0..8, threads, |task| {
+                let mut f = FinFetCmgBank::default();
+                let mut p = Psp103RfBank::default();
+                let (sign, kind) = [(1., MosType::Nmos), (-1., MosType::Pmos)][task % 2];
+                f.params.polarity = kind;
+                p.params.polarity = kind;
+                let mut x = [
+                    [0.27, 0.17, 0.01, -0.04],
+                    [0.09, 0.72, 0.03, -0.03],
+                    [0.70, 0.74, 0.01, -0.06],
+                    [-0.06, 0.64, 0.45, -0.12],
+                    [0.20, 0.21, 0.03, -0.08],
+                    [0.11, 0.83, 0.05, 0.],
+                    [0.66, 0.59, 0.02, -0.03],
+                    [0.03, 0.74, 0.35, -0.04],
+                ]
+                .map(|v| v.map(|u| u * sign));
+                x.rotate_left(task);
+                f.nodes = from_fn(|k| from_fn(|i| Some(4 * k + i)));
+                p.nodes = f.nodes;
+                let v = x.as_flattened();
+                check(f.linearize(v)?, &x, |u| eval_finfet_scalar(&f.params, u))?;
+                check(p.linearize(v)?, &x, |u| eval_psp_rf_scalar(&p.params, u))
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reject_before_scatter() -> Result<()> {
+        let mut bank = Psp103RfBank::default();
+        bank.nodes[0][0] = Some(0);
+        bank.nodes[7][3] = Some(1);
+        assert!(bank.linearize(&[0.]).is_err());
+        let op = bank.linearize(&[0., 0.])?;
+        let hit = std::cell::Cell::new(false);
+        let add = |_, _, _| hit.set(true);
+        let rhs = |_, _| hit.set(true);
+        let ac = |_, _, _| hit.set(true);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
+            assert!(bank.linearize(&[0., bad]).is_err());
+            assert!(op.stamp_ac_small_signal(bad, ac).is_err());
+        }
+        let mut old = *op.charge();
+        old[3][7] = f64::INFINITY;
+        for (dt, q) in [(0., op.charge()), (f64::NAN, op.charge()), (1., &old)] {
+            assert!(op.stamp_transient_be(dt, q, add, rhs).is_err());
+        }
+        assert!(!hit.get());
+        Ok(())
+    }
+
+    #[test]
+    fn five_stage_ring() -> Result<()> {
+        const DT: f64 = 2.5e-13;
+        let banks = [None, Some(5)].map(|rail| {
+            let mut bank = FinFetCmgBank::default();
+            for (i, pins) in bank.nodes[..5].iter_mut().enumerate() {
+                *pins = [Some(i), Some((i + 4) % 5), rail, rail];
+            }
+            bank.params.polarity = rail.map_or(MosType::Nmos, |_| MosType::Pmos);
+            bank
+        });
+        let step = |old: [f64; 7], packed: bool| -> Result<[f64; 7]> {
+            let mut x = old;
+            for _ in 0..12 {
+                let mut a = linear::Matrix::new(7);
+                let mut b = [0.; 7];
+                a.add(5, 6, 1.);
+                a.add(6, 5, 1.);
+                b[6] = 0.7;
+                for bank in &banks {
+                    if packed {
+                        let prev = bank.linearize(&old)?;
+                        let add = |r, c, g| a.add(r, c, g);
+                        let rhs = |r, y| b[r] += y;
+                        bank.linearize(&x)?
+                            .stamp_transient_be(DT, prev.charge(), add, rhs)
+                            .map_err(error)?;
+                    } else {
+                        for pins in &bank.nodes[..5] {
+                            let bias = |v: [f64; 7]| pins.map(|p| p.map_or(0., |i| v[i]));
+                            let q = eval_finfet_scalar(&bank.params, bias(old))?.charge;
+                            let e = eval_finfet_scalar(&bank.params, bias(x))?;
+                            for (i, &row) in pins.iter().enumerate() {
+                                let Some(r) = row else { continue };
+                                let mut y = (q[i] - e.charge[i]) * DT.recip() - e.current[i];
+                                for (j, &col) in pins.iter().enumerate() {
+                                    if let Some(c) = col {
+                                        let g = e.g[i][j] + e.c[i][j] * DT.recip();
+                                        a.add(r, c, g);
+                                        y += g * x[c];
+                                    }
+                                }
+                                b[r] += y;
+                            }
+                        }
+                    }
+                }
+                let (next, _) = linear::solve(&a, &b, &linear::Backend::Auto)?;
+                let done = next.iter().zip(x).all(|(a, b)| (a - b).abs() < 1e-14);
+                x.copy_from_slice(&next);
+                if done {
+                    return Ok(x);
+                }
+            }
+            Err(error("ring Newton failed"))
+        };
+        let mut x = [0., 0.7, 0., 0.7, 0., 0.7, 0.];
+        let mut reference = x;
+        let mut crossings = 0;
+        for _ in 0..400 {
+            let prev = x[0];
+            x = step(x, true)?;
+            reference = step(reference, false)?;
+            assert!(x.iter().zip(reference).all(|(a, b)| (a - b).abs() < 1e-13));
+            crossings += usize::from(prev < 0.35 && x[0] >= 0.35);
+        }
+        assert!(crossings >= 2, "{crossings}");
+        Ok(())
+    }
+
+    #[test]
+    fn psp_two_ports_to_28ghz() -> Result<()> {
+        let one = Z::new(1., 0.);
+        // Symmetric D/S ports at zero Vds, then a biased G/D amplifier.
+        for (active, pins, x) in [
+            (false, [Some(0), Some(2), Some(1), None], [0., 0., 0.85]),
+            (true, [Some(1), Some(0), None, None], [0.85, 0.65, 0.]),
+        ] {
+            let mut bank = Psp103RfBank::default();
+            bank.nodes[0] = pins;
+            let op = bank.linearize(&x)?;
+            for ghz in 0..=28 {
+                let mut y = [[Z::default(); 3]; 3];
+                op.stamp_ac_small_signal(ghz as f64 * 1e9, |r, c, z| y[r][c] += z * 50.)
+                    .map_err(error)?;
+                let [[a, b, _], [c, d, _], _] = y;
+                assert_eq!((b - c).abs() > 1e-12, active);
+                let (a, d) = (a + one, d + one);
+                let t = one * 2. / (a * d - b * c);
+                let s = [t * d - one, t * b * (-1.), t * c * (-1.), t * a - one];
+                assert_eq!((s[1] - s[2]).abs() > 1e-12, active);
+                let gain = crate::passive::scattering_sigma_max(2, &s)?;
+                assert_eq!(gain > 1. + 1e-12, active);
+            }
+        }
+        Ok(())
     }
 }
