@@ -256,18 +256,24 @@ impl Pencil {
     }
 
     fn factor(&self, d: f64, ws: &mut LdlWorkspace) -> Result<()> {
-        let values: Vec<_> = (0..self.m.dim())
-            .flat_map(|i| self.m.row(i))
-            .zip(&self.capacitance)
-            .map(|(&(_, m), c)| m + d * c)
-            .collect();
+        self.factor_into(d, ws, &mut vec![0.; self.capacitance.len()])
+    }
+
+    fn factor_into(&self, d: f64, ws: &mut LdlWorkspace, values: &mut [f64]) -> Result<()> {
+        let entries = (0..self.m.dim()).flat_map(|i| self.m.row(i));
+        for ((dst, &(_, m)), &c) in values.iter_mut().zip(entries).zip(&self.capacitance) {
+            *dst = m + d * c;
+        }
         self.plan
-            .factor_into(&values, ws)
+            .factor_into(values, ws)
             .map_err(|_| error("unresolved modal RC interior pivot"))
     }
 
     fn solve(&self, ws: &LdlWorkspace, rhs: &[f64]) -> Result<Vec<f64>> {
-        let mut x = rhs.to_vec();
+        self.solve_owned(ws, rhs.to_vec())
+    }
+
+    fn solve_owned(&self, ws: &LdlWorkspace, mut x: Vec<f64>) -> Result<Vec<f64>> {
         apply_ldl(&self.plan, ws, &mut x)?;
         finite_solution(&x)?;
         Ok(x)
@@ -315,6 +321,11 @@ impl Basis {
         if energy <= (128. * f64::EPSILON).powi(2) * scale {
             return Ok(());
         }
+        // Even a numerically unresolved deflation cannot grow the Ritz
+        // problem past the budget or the fixed endpoint scratch space.
+        if self.q.len() == MAX_ORDER {
+            return Err(error("modal RC basis exceeds budget"));
+        }
         let inv = energy.sqrt().recip();
         for v in x.iter_mut().chain(&mut mx) {
             *v *= inv;
@@ -327,9 +338,10 @@ impl Basis {
     fn krylov(a: &Pencil, k0: f64, shifts: &[f64], f: &[Vec<f64>]) -> Result<Self> {
         let mut basis = Self::default();
         let mut ws = LdlWorkspace::new(&a.plan);
+        let mut values = vec![0.; a.capacitance.len()];
         let mut start = 0;
         for &sigma in shifts {
-            a.factor(sigma - k0, &mut ws)?;
+            a.factor_into(sigma - k0, &mut ws, &mut values)?;
             let end = basis.q.len();
             // Block rational Arnoldi for the span of A(sigma_j)^-1 F.
             // After the first block use divided differences:
@@ -343,7 +355,7 @@ impl Basis {
             } else {
                 for j in start..end {
                     let rhs = a.c.product(&basis.q[j]);
-                    basis.push(&a.m, a.solve(&ws, &rhs)?)?;
+                    basis.push(&a.m, a.solve_owned(&ws, rhs)?)?;
                 }
             }
             if basis.q.len() == end || basis.q.len() == a.m.dim() {
@@ -385,6 +397,14 @@ impl Basis {
 // Real symmetric cyclic Jacobi. Accumulate eigenvectors by columns.
 // M-orthogonalization has already whitened the reduced mass matrix.
 fn jacobi(h: &mut [Vec<f64>]) -> Result<Columns> {
+    // Each lane rotates the same pair of entries in the original order.
+    fn rotate(rows: &mut [Vec<f64>], p: usize, r: usize, c: f64, s: f64) {
+        let (head, tail) = rows.split_at_mut(r);
+        for (u, v) in head[p].iter_mut().zip(&mut tail[0]) {
+            (*u, *v) = (c * *u - s * *v, s * *u + c * *v);
+        }
+    }
+
     let n = h.len();
     let mut vectors = vec![vec![0.; n]; n];
     for (i, v) in vectors.iter_mut().enumerate() {
@@ -402,23 +422,24 @@ fn jacobi(h: &mut [Vec<f64>]) -> Result<Columns> {
                 let t = x / (half + half.hypot(x).copysign(half));
                 let c = 1. / t.hypot(1.);
                 let s = t * c;
-                h[p][p] -= t * x;
-                h[r][r] += t * x;
+                let pp = h[p][p] - t * x;
+                let rr = h[r][r] + t * x;
+                rotate(&mut vectors, p, r, c, s);
+                rotate(h, p, r, c, s);
+                h[p][p] = pp;
+                h[r][r] = rr;
                 h[p][r] = 0.;
-                h[r][p] = 0.;
-                for j in 0..n {
-                    if j != p && j != r {
-                        let (u, v) = (h[p][j], h[r][j]);
-                        h[p][j] = c * u - s * v;
-                        h[r][j] = s * u + c * v;
-                        h[j][p] = h[p][j];
-                        h[j][r] = h[r][j];
-                    }
-                    let (u, v) = (vectors[p][j], vectors[r][j]);
-                    vectors[p][j] = c * u - s * v;
-                    vectors[r][j] = s * u + c * v;
+                // Only future pivots need column r. Row p is authoritative
+                // until this inner sweep ends, including the zero at r.
+                for j in p + 1..n {
+                    h[j][r] = h[r][j];
                 }
                 changed = true;
+            }
+            // Publish the completed pivot row, including the entries below
+            // the diagonal for the next sweep. This includes p = n-1.
+            for j in 0..n {
+                h[j][p] = h[p][j];
             }
         }
         if !changed {
@@ -432,12 +453,17 @@ struct Mode {
     v: Vec<f64>,
     tau: f64,
     y: Vec<f64>,
+    y_norm: f64,
+    y_over_tau: Vec<f64>,
     residual: f64,
 }
 
 impl Mode {
     fn measure(a: &Pencil, ws: &LdlWorkspace, f: &[Vec<f64>], mut v: Vec<f64>) -> Result<Self> {
         let scale = dot(&v, &a.m.product(&v)).sqrt();
+        if !(scale > 0. && scale.is_finite()) {
+            return Err(error("invalid modal RC Ritz scale"));
+        }
         for x in &mut v {
             *x /= scale;
         }
@@ -447,13 +473,63 @@ impl Mode {
         axpy(&mut r, -tau, &mv);
         let residual = a.dual_norm(ws, &r)?
             + a.inverse_bound.sqrt() * norm(&v) * (a.c_error + tau.abs() * a.m_error);
-        let y = f.iter().map(|col| dot(&v, col)).collect();
+        let y: Vec<_> = f.iter().map(|col| dot(&v, col)).collect();
         Ok(Self {
             v,
             tau,
+            y_norm: norm(&y),
+            // A null direction is discarded before any use of y/tau.
+            y_over_tau: if tau > 0. {
+                y.iter().map(|v| v / tau).collect()
+            } else {
+                Vec::new()
+            },
             y,
             residual,
         })
+    }
+}
+
+// Four independent dot products share one pass over the source. Preserve
+// sum::<f64>()'s -0 identity and the serial order within every column.
+fn projections<'a>(modes: &'a [Mode], rhs: &'a [f64]) -> impl Iterator<Item = (&'a Mode, f64)> {
+    let (blocks, tail) = modes.as_chunks::<4>();
+    let wide = blocks.iter().flat_map(move |block| {
+        let [a, b, c, d] = block.each_ref().map(|m| &m.v[..rhs.len()]);
+        let mut sums = [-0.; 4];
+        for (i, &v) in rhs.iter().enumerate() {
+            sums[0] += a[i] * v;
+            sums[1] += b[i] * v;
+            sums[2] += c[i] * v;
+            sums[3] += d[i] * v;
+        }
+        block.iter().zip(sums)
+    });
+    wide.chain(tail.iter().map(move |m| (m, dot(&m.v, rhs))))
+}
+
+// Stream the output once per four columns. Each entry sees the original
+// sequence of rounded multiplies and adds, including in the scalar tail.
+fn add_modes(
+    dst: &mut [f64],
+    modes: &[Mode],
+    column: impl Fn(&Mode) -> &[f64],
+    weight: impl Fn(usize, &Mode) -> f64,
+) {
+    let (blocks, tail) = modes.as_chunks::<4>();
+    for (j, block) in blocks.iter().enumerate() {
+        let [a, b, c, d] = block.each_ref().map(|m| &column(m)[..dst.len()]);
+        let [u, v, w, t]: [f64; 4] = std::array::from_fn(|i| weight(4 * j + i, &block[i]));
+        for (i, x) in dst.iter_mut().enumerate() {
+            *x += u * a[i];
+            *x += v * b[i];
+            *x += w * c[i];
+            *x += t * d[i];
+        }
+    }
+    for (i, m) in tail.iter().enumerate() {
+        let w = weight(4 * blocks.len() + i, m);
+        axpy(dst, w, &column(m)[..dst.len()]);
     }
 }
 
@@ -507,7 +583,7 @@ impl Expansion {
             let rhs: Vec<_> = (b..g.dim())
                 .map(|i| g.get(i, j) + k0 * c.get(i, j))
                 .collect();
-            let xj = a.solve(ws, &rhs)?;
+            let xj = a.solve_owned(ws, rhs)?;
             let mut p = vec![0.; g.dim()];
             p[j] = 1.;
             axpy(&mut p[b..], -1., &xj);
@@ -560,7 +636,7 @@ impl Expansion {
         let mut expected = self.ce.clone();
         for m in modes {
             for j in 0..b {
-                let t = m.y[j] / m.tau;
+                let t = m.y_over_tau[j];
                 axpy(&mut u[j], t, &m.v);
                 axpy(&mut expected[j], -t, &m.y);
             }
@@ -640,13 +716,13 @@ impl Certificate {
         for (i, mode) in modes.iter().enumerate() {
             let mv = a.m.product(&mode.v);
             let vn = norm(&mode.v);
-            h_error += (a.m_error * vn + gamma * norm(&mv)) * norm(&mode.y);
+            h_error += (a.m_error * vn + gamma * norm(&mv)) * mode.y_norm;
             // Verify whitening independently of the Ritz residual. An
             // upper bound on ||Vᵀ M V||_2 also bounds ||Z||_M.
             let mut defect = 0.;
-            for (j, other) in modes.iter().enumerate() {
+            for (j, (_, product)) in projections(modes, &mv).enumerate() {
                 let expected = f64::from(i == j);
-                defect += (dot(&other.v, &mv) - expected).abs();
+                defect += (product - expected).abs();
             }
             if !(defect.is_finite() && defect <= 1e-8) {
                 return Err(error("lost modal RC metric orthogonality"));
@@ -705,14 +781,14 @@ impl Certificate {
     // inequalities in the M and inverse-M norms. Squaring the *sum* keeps
     // the cross term between omitted mass and finite Ritz residuals.
     // For E != 0 use E+dQ instead of dQ and include the extra Eᵀ(dZ).
-    fn bound(&self, d: f64, modes: &[Mode]) -> f64 {
+    fn bound(&self, d: f64, modes: &[Mode], gains: &[f64]) -> f64 {
         let mut z2 = 0.;
         let mut r = 0.;
         let mut cross = 0.;
         let mut arithmetic = self.s0_error + d * self.ce_error;
-        for (mode, &leak) in modes.iter().zip(&self.leakage) {
-            let yn = norm(&mode.y);
-            let weight = mode.gain(d) * yn;
+        for ((mode, &leak), &gain) in modes.iter().zip(&self.leakage).zip(gains) {
+            let yn = mode.y_norm;
+            let weight = gain * yn;
             z2 += weight * weight;
             r += weight * mode.residual;
             cross += weight * leak;
@@ -802,6 +878,7 @@ pub struct ModalStep<'a> {
     pub theta: f64,
     model: &'a ModalRc,
     d: f64,
+    gains: Vec<f64>,
     exact: Option<LdlWorkspace>,
 }
 
@@ -819,6 +896,8 @@ pub(in crate::circuit) struct ModalPassiveBlock {
     model: ModalRc,
     tolerance: f64,
     active_k: Option<u64>,
+    cached: Option<(u64, Matrix)>,
+    gains: Vec<f64>,
     projections: Vec<f64>,
     audits: u64,
     worst_eta: f64,
@@ -845,6 +924,8 @@ impl ModalPassiveBlock {
             model,
             tolerance,
             active_k: None,
+            cached: None,
+            gains: Vec::new(),
             audits: 0,
             worst_eta: 0.,
             worst_theta: 0.,
@@ -859,29 +940,46 @@ impl ModalPassiveBlock {
     // Reproject the actual integrator history even on a stage cache hit.
     // A declined certificate leaves the original sources intact for Schur.
     pub(super) fn reduce(&mut self, k: f64, bb: &mut [f64], bi: &[f64]) -> Result<Option<Matrix>> {
-        let Ok(step) = self.model.step(k, self.tolerance) else {
-            self.active_k = None;
-            self.declined += 1;
-            return Ok(None);
+        // Never expose a previous or partial projection after a failed retry.
+        let key = k.to_bits();
+        let repeat = self.active_k.take() == Some(key);
+        let h = if let Some((_, h)) = self.cached.as_ref().filter(|(last, _)| *last == key) {
+            h.clone()
+        } else {
+            self.cached = None;
+            let Ok((mut h, theta)) = self.model.stamp(k, self.tolerance, &mut self.gains) else {
+                self.declined += 1;
+                return Ok(None);
+            };
+            self.worst_theta = self.worst_theta.max(theta);
+            // One group of modes costs less to restamp than to pack and
+            // clone. Cache these small blocks only on repeated chords.
+            if self.model.mode_count() > 4 || repeat {
+                h.freeze();
+                self.cached = Some((key, h.clone()));
+            }
+            h
         };
-        self.active_k = Some(k.to_bits());
-        self.worst_theta = self.worst_theta.max(step.theta);
         self.projections.clear();
-        step.reduce_into(bb, bi, |v| self.projections.push(v))?;
-        Ok(Some(step.admittance))
+        let d = k - self.model.k0;
+        self.model.project_rhs(bb, bi, &self.gains, |mode, v| {
+            self.projections.push(v / (1. + d * mode.tau));
+        })?;
+        self.active_k = Some(key);
+        Ok(Some(h))
     }
 
-    // Reuse Vᵀ b_i from this stage, including on a second endpoint probe.
+    // Reuse (I+dΛ)^-1 Vᵀ b_i, including on a second endpoint probe.
     pub(super) fn expand(&self, k: f64, xb: &[f64], xi: &mut [f64]) -> Result<()> {
-        if self.active_k != Some(k.to_bits()) || xb.len() != self.model.p.x.len() {
+        if self.active_k != Some(k.to_bits()) {
             return Err(error("stale modal RC stage"));
         }
-        let d = k - self.model.k0;
-        xi.fill(0.);
-        for (mode, &projection) in self.model.modes.iter().zip(&self.projections) {
-            let weight = projection / (1. + d * mode.tau) - mode.gain(d) * dot(&mode.y, xb);
-            axpy(xi, weight, &mode.v);
+        if xb.len() != self.model.p.x.len() || xi.len() != self.model.a.m.dim() || !all_finite(xb) {
+            return Err(error("invalid modal RC vectors"));
         }
+        xi.fill(0.);
+        let weight = |i: usize, m: &Mode| self.projections[i] - self.gains[i] * dot(&m.y, xb);
+        add_modes(xi, &self.model.modes, |m| &m.v, weight);
         for (&v, x) in xb.iter().zip(&self.model.p.x) {
             axpy(xi, -v, x);
         }
@@ -925,9 +1023,7 @@ impl ModalRc {
         self.modes.len()
     }
 
-    /// Enforce a spectral-norm relative error limit against the *unknown*
-    /// full Schur complement. A failed gate requires a full solve.
-    pub fn step(&self, k: f64, tolerance: f64) -> Result<ModalStep<'_>> {
+    fn stamp(&self, k: f64, tolerance: f64, gains: &mut Vec<f64>) -> Result<(Matrix, f64)> {
         if !(k.is_finite() && k >= self.k0 && tolerance.is_finite() && tolerance >= 0.) {
             return Err(error("invalid modal RC coefficient or tolerance"));
         }
@@ -935,20 +1031,21 @@ impl ModalRc {
         let d = k - self.k0;
         // S0 + d Ce - d² Yᵀ (I+dΛ)^-1 Y in the positive decomposition
         // checked at build time. Form each lower triangle entry only once.
-        let mut values = self.p.s0.clone();
-        for (i, row) in values.iter_mut().enumerate() {
-            axpy(&mut row[..=i], d, &self.cinf[i][..=i]);
-        }
-        for mode in &self.modes {
-            let gain = mode.gain(d);
-            for (i, row) in values.iter_mut().enumerate() {
-                axpy(&mut row[..=i], gain * (mode.y[i] / mode.tau), &mode.y[..=i]);
-            }
+        // Use the spare end of the gain buffer for a single port row.
+        gains.resize(self.mode_count() + b, 0.);
+        let (weights, values) = gains.split_at_mut(self.mode_count());
+        for (v, m) in weights.iter_mut().zip(&self.modes) {
+            *v = m.gain(d);
         }
         let mut h = Matrix::new(b);
         let mut scale = 0_f64;
-        for (i, row) in values.iter().enumerate() {
-            for (j, &value) in row[..=i].iter().enumerate() {
+        for (i, base) in self.p.s0.iter().enumerate() {
+            let row = &mut values[..=i];
+            row.copy_from_slice(&base[..=i]);
+            axpy(row, d, &self.cinf[i][..=i]);
+            let weight = |j: usize, m: &Mode| weights[j] * m.y_over_tau[i];
+            add_modes(row, &self.modes, |m| &m.y, weight);
+            for (j, &value) in row.iter().enumerate() {
                 if !value.is_finite() {
                     return Err(error("nonfinite modal RC admittance"));
                 }
@@ -960,7 +1057,8 @@ impl ModalRc {
             }
         }
         // max |S_J[i,j]| <= ||S_J||_2 <= ||S||_2 + bound.
-        let bound = self.cert.bound(d, &self.modes);
+        let bound = self.cert.bound(d, &self.modes, weights);
+        gains.truncate(self.mode_count());
         let theta = if bound == 0. {
             0.
         } else {
@@ -969,13 +1067,61 @@ impl ModalRc {
         if !(theta.is_finite() && theta >= 0. && theta <= tolerance) {
             return Err(error("modal RC admittance certificate failed"));
         }
+        Ok((h, theta))
+    }
+
+    /// Enforce a spectral-norm relative error limit against the *unknown*
+    /// full Schur complement. A failed gate requires a full solve.
+    pub fn step(&self, k: f64, tolerance: f64) -> Result<ModalStep<'_>> {
+        let mut gains = Vec::new();
+        let (h, theta) = self.stamp(k, tolerance, &mut gains)?;
         Ok(ModalStep {
             admittance: h,
             theta,
             model: self,
-            d,
+            d: k - self.k0,
+            gains,
             exact: None,
         })
+    }
+
+    fn check(&self, boundary: &[f64], bi: &[f64]) -> Result<()> {
+        if boundary.len() != self.p.x.len()
+            || bi.len() != self.a.m.dim()
+            || !all_finite(boundary)
+            || !all_finite(bi)
+        {
+            return Err(error("invalid modal RC vectors"));
+        }
+        for island in &self.a.topology.islands {
+            if island.iter().map(|&i| bi[i]).sum::<f64>() != 0. {
+                return Err(error("unbalanced floating island source"));
+            }
+        }
+        Ok(())
+    }
+
+    fn reduce_ports(&self, br: &mut [f64], bi: &[f64]) -> Result<()> {
+        self.check(br, bi)?;
+        for (v, x) in br.iter_mut().zip(&self.p.x) {
+            *v -= dot(x, bi);
+        }
+        Ok(())
+    }
+
+    fn project_rhs(
+        &self,
+        br: &mut [f64],
+        bi: &[f64],
+        gains: &[f64],
+        mut save: impl FnMut(&Mode, f64),
+    ) -> Result<()> {
+        self.reduce_ports(br, bi)?;
+        for ((mode, projection), &gain) in projections(&self.modes, bi).zip(gains) {
+            save(mode, projection);
+            axpy(br, -gain * projection, &mode.y);
+        }
+        finite_solution(br)
     }
 }
 
@@ -990,22 +1136,6 @@ impl ModalStep<'_> {
         Ok(self)
     }
 
-    fn check(&self, boundary: &[f64], bi: &[f64]) -> Result<()> {
-        if boundary.len() != self.model.p.x.len()
-            || bi.len() != self.model.a.m.dim()
-            || !all_finite(boundary)
-            || !all_finite(bi)
-        {
-            return Err(error("invalid modal RC vectors"));
-        }
-        for island in &self.model.a.topology.islands {
-            if island.iter().map(|&i| bi[i]).sum::<f64>() != 0. {
-                return Err(error("unbalanced floating island source"));
-            }
-        }
-        Ok(())
-    }
-
     // Apply the projected inverse V(I+dΛ)^-1 Vᵀ or the exact inverse on
     // the same gauge-fixed coordinates used by the expansion.
     fn inverse(&self, mut rhs: Vec<f64>) -> Result<Vec<f64>> {
@@ -1013,50 +1143,40 @@ impl ModalStep<'_> {
             for island in &self.model.a.topology.islands {
                 rhs[island[0]] = 0.;
             }
-            return self.model.a.solve(ws, &rhs);
+            return self.model.a.solve_owned(ws, rhs);
         }
-        let mut x = vec![0.; rhs.len()];
-        for mode in &self.model.modes {
-            axpy(
-                &mut x,
-                dot(&mode.v, &rhs) / (1. + self.d * mode.tau),
-                &mode.v,
-            );
+        // Finish reading the source before reusing its storage for x.
+        let mut weights = [0.; MAX_ORDER];
+        for (w, (mode, projection)) in weights.iter_mut().zip(projections(&self.model.modes, &rhs))
+        {
+            *w = projection / (1. + self.d * mode.tau);
         }
-        Ok(x)
+        rhs.fill(0.);
+        add_modes(&mut rhs, &self.model.modes, |m| &m.v, |j, _| weights[j]);
+        Ok(rhs)
     }
 
     /// b_r = b_b - Xᵀ b_i - d Yᵀ (I+dΛ)^-1 Vᵀ b_i.
     pub fn reduce_rhs(&self, bb: &[f64], bi: &[f64]) -> Result<Vec<f64>> {
         let mut br = bb.to_vec();
-        self.reduce_into(&mut br, bi, |_| {})?;
-        Ok(br)
-    }
-
-    fn reduce_into(&self, br: &mut [f64], bi: &[f64], mut save: impl FnMut(f64)) -> Result<()> {
-        self.check(br, bi)?;
-        let p = &self.model.p;
-        for (v, x) in br.iter_mut().zip(&p.x) {
-            *v -= dot(x, bi);
-        }
         if self.exact.is_some() {
+            self.model.reduce_ports(&mut br, bi)?;
+            let p = &self.model.p;
             let u = self.inverse(bi.to_vec())?;
             for (j, v) in br.iter_mut().enumerate() {
                 *v -= self.d * dot(&p.f[j], &u) + dot(&p.e[j], &u);
             }
+            finite_solution(&br)?;
         } else {
-            for mode in &self.model.modes {
-                let projection = dot(&mode.v, bi);
-                save(projection);
-                axpy(br, -mode.gain(self.d) * projection, &mode.y);
-            }
+            self.model
+                .project_rhs(&mut br, bi, &self.gains, |_, _| {})?;
         }
-        finite_solution(br)
+        Ok(br)
     }
 
     /// x_i = -X x_b + V (I+dΛ)^-1 (Vᵀ b_i - d Y x_b).
     pub fn expand(&self, xb: &[f64], bi: &[f64]) -> Result<Vec<f64>> {
-        self.check(xb, bi)?;
+        self.model.check(xb, bi)?;
         let p = &self.model.p;
         let mut rhs = bi.to_vec();
         for (j, &v) in xb.iter().enumerate() {
@@ -1213,6 +1333,52 @@ mod tests {
     }
 
     #[test]
+    fn modal_chord_reprojects_after_a_failed_trial() -> Result<()> {
+        let (g, c) = pair();
+        let options = ModalOptions {
+            k0: 0.125,
+            high: 1250.,
+            order: 2,
+            tolerance: 1e-6,
+        };
+        let mut block = ModalPassiveBlock::new(&g, &c, 2, options)?;
+        let k = 4.;
+        let xb = [-0.5, 0.375];
+        let mut xi = [1.; 4];
+        assert!(block.reduce(k, &mut [0.; 2], &[0.; 4])?.is_some());
+        assert!(block.expand(k, &[0., f64::INFINITY], &mut xi).is_err());
+        assert_eq!(xi, [1.; 4]);
+        let mut bb = [1., -0.125];
+        assert!(block.reduce(k, &mut bb, &[f64::NAN; 4]).is_err());
+        assert!(block.expand(k, &xb, &mut xi).is_err());
+        assert!(block.reduce(0., &mut bb, &[0.; 4])?.is_none());
+        assert_eq!(bb, [1., -0.125]);
+
+        let bi = [-0.25, 1.5, 0.125, 0.625];
+        for _ in 0..2 {
+            assert!(block.reduce(k, &mut [0.; 2], &[0.; 4])?.is_some());
+        }
+        assert!(block.cached.is_some());
+        assert!(block.reduce(k, &mut bb, &bi)?.is_some());
+        assert!(block.expand(k.next_up(), &xb, &mut xi).is_err());
+        for _ in 0..2 {
+            block.expand(k, &xb, &mut xi)?;
+            // Scalar Newton formula, which rounds differently from ModalStep::expand.
+            let mut reference = [0.; 4];
+            let d = k - options.k0;
+            for m in &block.model.modes {
+                let w = dot(&m.v, &bi) / (1. + d * m.tau) - m.gain(d) * dot(&m.y, &xb);
+                axpy(&mut reference, w, &m.v);
+            }
+            for (&v, x) in xb.iter().zip(&block.model.p.x) {
+                axpy(&mut reference, -v, x);
+            }
+            assert_eq!(xi.map(f64::to_bits), reference.map(f64::to_bits));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn congruence_is_passive_for_the_entire_positive_ray_and_histories_match() -> Result<()> {
         let (g, c) = pair();
         let k0 = 0.125;
@@ -1351,7 +1517,7 @@ mod tests {
         eprintln!("port seed: mass only={mass_only:e}, actual error={error:e}");
         assert!(mass_only < 1e-6 && error > 1e-6);
         assert!(low.step(hi, 1e-6).is_err());
-        assert!(low.cert.bound(d, &low.modes) >= (naive - exact).abs());
+        assert!(low.cert.bound(d, &low.modes, &[low.modes[0].gain(d)]) >= (naive - exact).abs());
         Ok(())
     }
 
