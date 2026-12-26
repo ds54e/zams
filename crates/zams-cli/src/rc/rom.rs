@@ -1,16 +1,17 @@
-//! Standalone, certified common-ground RC export. Port order is explicit and
+//! Standalone, certified common-ground RC and RLC export. Port order is explicit and
 //! independent of both extraction order and the set of annotated PEX pins.
+mod sprim;
+
 use super::{Import, Network};
-use crate::{batch_plan, outcome, quoted, quoted_list, wave::raw::Destination, Result};
+use crate::{
+    batch_plan, outcome, quoted, quoted_list, regular_output_path, wave::raw::Destination, Result,
+};
 use std::{
     collections::BTreeMap,
     io::Write,
     path::{Path, PathBuf},
 };
-use zams_cli::{
-    pdk_install::{hex, sha256_bytes},
-    publish::regular_output_path,
-};
+use zams_cli::pdk_install::{hex, sha256_bytes};
 use zams_solve::{
     linear::Matrix,
     passive::{touchstone64, MAX_PORTS},
@@ -42,7 +43,21 @@ a port or ground. Ports may be open at DC. Use 0 or gnd as the common reference.
 
 For example, export a two-port interconnect and instantiate Xbus near far rc_rom.
   zams pdk rc --netlist bus.dspf --ports near,far --fmax 20G --order 6 \\
-    --subckt-out bus.subckt --touchstone-out bus.s2p --json";
+    --subckt-out bus.subckt --touchstone-out bus.s2p --json
+
+Passive RLC reduction and sampled verification
+  zams pdk rc --netlist FILE --ports A,B,... --sprim-order K
+              [--touchstone-out FILE.sNp] [--fmax HZ] [--rtol VALUE] [--z0 OHMS] [--json]
+
+  --sprim-order K      Use K Krylov blocks at each real shift, 0 and 0.65 times
+                       2*pi*fmax. K must be positive with (4*K+1)*ports <= 512.
+Use the RC inputs above or include uncoupled Lname p n henrys cards in SPICE
+or DSPF. The network must be nonsingular at DC with the ports terminated in z0.
+Use this mode without --reduce, --subckt-out, --name or --order.
+Report full and reduced state counts, passivity and peak S gain. Check 101
+equally spaced frequencies from DC to fmax and optionally save their S matrices.
+The relative Frobenius error of the terminated port impedance must be at most
+--rtol (default 1e-4) at each sample. This is a sampled check only.";
 
 const SIGMA_TOL: f64 = 1e-12;
 
@@ -114,8 +129,14 @@ fn shunts_survive_distinct_ground_ids() -> Result<()> {
     Ok(())
 }
 
-fn matrices(path: &Path, ports: &[&str]) -> Result<(Matrix, Matrix)> {
-    let mut net = Network::read(path, Import::Rom)?;
+fn matrices(path: &Path, ports: &[&str], sprim: bool) -> Result<(Matrix, Matrix, Matrix, Matrix)> {
+    let mut inductors = Vec::new();
+    let import = if sprim {
+        Import::Sprim(&mut inductors)
+    } else {
+        Import::Rom
+    };
+    let mut net = Network::read(path, import)?;
     // SPEF aliases have already been applied to every branch. Only a host
     // circuit needs the extra zero-volt sources for old external spellings.
     let canonical = Network::canonical_node(&net.aliases);
@@ -141,18 +162,37 @@ fn matrices(path: &Path, ports: &[&str]) -> Result<(Matrix, Matrix)> {
         }
     }
     net.stamp(&mut builder);
+    // Keep inductor currents separate from the nodal G and C Jacobians.
+    let mut l = Matrix::new(inductors.len());
+    let mut e = Matrix::new(inductors.len());
+    let mut linked = vec![false; ports.len()];
+    for (i, (a, b, value)) in inductors.into_iter().enumerate() {
+        if canonical(a) == canonical(b) {
+            return Err("shorted SPRIM inductor".into());
+        }
+        l.add(i, i, value);
+        for (id, sign) in [(a, 1.), (b, -1.)] {
+            let node = builder.node(net.names.name(canonical(id)));
+            if node != GROUND {
+                e.add(i, node.0, sign);
+                if let Some(port) = linked.get_mut(node.0) {
+                    *port = true;
+                }
+            }
+        }
+    }
     let circuit = builder.build()?;
     let (mut g, mut c) = circuit.jacobians(0., &circuit.initial())?;
     stamp_diagonals(&net, &circuit, &mut g, &mut c)?;
     for (i, &name) in ports.iter().enumerate() {
-        if g.get(i, i) == 0. && c.get(i, i) == 0. {
+        if !linked[i] && g.get(i, i) == 0. && c.get(i, i) == 0. {
             return Err(format!("--ports: unconnected port {name}").into());
         }
     }
-    if g.dim() <= ports.len() {
+    if !sprim && g.dim() <= ports.len() {
         return Err("RC export requires at least one internal node".into());
     }
-    Ok((g, c))
+    Ok((g, c, l, e))
 }
 
 pub(super) fn destination(value: &str) -> Result<PathBuf> {
@@ -204,7 +244,13 @@ pub(super) fn run(
     if !(1..=MAX_PORTS).contains(&p) {
         return Err(format!("--ports requires 1 through {MAX_PORTS} nodes").into());
     }
-    let blocks = match flags.get("--order") {
+    let sprim = flags.contains_key("--sprim-order");
+    let blocks = match flags.get("--sprim-order").or_else(|| flags.get("--order")) {
+        Some(s) if sprim => s
+            .parse::<usize>()
+            .ok()
+            .filter(|&k| (1..=(512 / p - 1) / 4).contains(&k))
+            .ok_or("--sprim-order requires a positive integer with (4*K+1)*ports <= 512")?,
         Some(s) => crate::integer::<usize>(s)
             .ok()
             .filter(|v| (1..512).contains(v))
@@ -220,13 +266,16 @@ pub(super) fn run(
         return Err("--z0 requires a positive finite reference impedance".into());
     }
     let name = flags.get("--name").map_or("rc_rom", String::as_str);
-    let spice_path = destination(&flags["--subckt-out"])?;
+    let spice_path = flags
+        .get("--subckt-out")
+        .map(|s| destination(s))
+        .transpose()?;
     let touchstone_path = flags
         .get("--touchstone-out")
         .map(|s| destination(s))
         .transpose()?;
     if let Some(file) = &touchstone_path {
-        if file == &spice_path {
+        if Some(file) == spice_path.as_ref() {
             return Err("duplicate RC output path".into());
         }
         if crate::touchstone::extension_ports(file) != Some(p) {
@@ -234,19 +283,35 @@ pub(super) fn run(
         }
     }
 
-    // One point at DC, then eleven intervals per decade. The last sample
-    // lands exactly on fmax without rounding up outside the certified band.
+    // Use the SPRIM package sweep's linear grid for RLC resonances. The RC
+    // export keeps eleven intervals per decade and the exact band endpoint.
     let mut hz = vec![0.];
-    hz.extend((0..100).map(|i| fmax * 10_f64.powf((i as f64 - 99.) / 11.)));
+    if sprim {
+        hz.extend((1..=100).map(|i| fmax * (i as f64 / 100.)));
+    } else {
+        hz.extend((0..100).map(|i| fmax * 10_f64.powf((i as f64 - 99.) / 11.)));
+    }
     if !hz[1].is_normal() {
         return Err("--fmax is too small for the RC frequency grid".into());
     }
     let input = crate::source_text::canonicalize_input(path)
         .map_err(|e| outcome::input(format!("{}: {e}", path.display())))?;
-    if spice_path == input || touchstone_path.as_ref() == Some(&input) {
+    if spice_path.as_ref() == Some(&input) || touchstone_path.as_ref() == Some(&input) {
         return Err(outcome::input("RC export would overwrite the input"));
     }
-    let (g, c) = matrices(path, &ports).map_err(outcome::input)?;
+    let matrices = matrices(path, &ports, sprim).map_err(outcome::input)?;
+    let Some(spice_path) = spice_path else {
+        return sprim::Export {
+            ports: &ports,
+            blocks,
+            hz: &hz,
+            z0,
+            rtol,
+            threads,
+        }
+        .run(matrices, touchstone_path, report);
+    };
+    let (g, c, _, _) = matrices;
     let nodes = g.dim();
     let rom = PassiveSchur::export_rc(&g, &c, p, fmax, rtol, blocks, threads)
         .map_err(|e| outcome::input(format!("cannot certify RC export: {e}")))?;

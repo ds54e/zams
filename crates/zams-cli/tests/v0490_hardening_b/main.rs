@@ -14,6 +14,7 @@ mod wave_a;
 use wave_a::json;
 
 mod v0430_cli_wave1_engines;
+mod v0430_cli_wave2_engines;
 mod v0490_inventory_doctor_hardening;
 mod v0490_liberty_touchstone_parse;
 mod v0490_machine_outcome_support;

@@ -611,9 +611,36 @@ pub(super) fn run(
                 }
                 return Ok(());
             }
-            let rows = c
-                .noise_sweep_with_workers(&freqs, output, source, workers, &Backend::Auto)
-                .map_err(noise_error)?
+            let points = if flags.contains_key("--modal-cert") {
+                let sweep = c
+                    .modal_noise_sweep(&freqs, output, source, workers, &Backend::Auto)
+                    .map_err(noise_error)?;
+                let primal = sweep.worst_primal_residual;
+                let adjoint = sweep.worst_adjoint_residual;
+                if !primal.is_finite() || !adjoint.is_finite() {
+                    return Err(crate::outcome::execution("non-finite modal residual"));
+                }
+                if table.json {
+                    // A bypass has no failed trials and no certified points.
+                    let certified = if sweep.interior_rows == 0 {
+                        0
+                    } else {
+                        sweep.points.len() - sweep.fallback_count
+                    };
+                    table.summaries.push((
+                        "modal_cert",
+                        format!(
+                            r#"{{"point":{},"interior_rows":{},"modes":{},"certified_points":{certified},"fallback_count":{},"worst_primal_residual":{primal},"worst_adjoint_residual":{adjoint}}}"#,
+                            table.run, sweep.interior_rows, sweep.modes, sweep.fallback_count,
+                        ),
+                    ));
+                }
+                sweep.points
+            } else {
+                c.noise_sweep_with_workers(&freqs, output, source, workers, &Backend::Auto)
+                    .map_err(noise_error)?
+            };
+            let rows = points
                 .into_iter()
                 .map(|s| [s.frequency_hz, s.output_psd, s.input_psd])
                 .collect::<Vec<_>>();

@@ -12,7 +12,7 @@ use zams_solve::ticer::{reduce, Branch, Edge, Verification};
 const INLINE_REDUCTION_RTOL: f64 = 1e-4;
 
 const HELP: &str = "Usage: zams pdk rc --netlist FILE.dspf|FILE.spef [--reduce OUT.dspf [OPTIONS]]
-Without --reduce or --subckt-out, report node, resistor and capacitor counts.
+Without --reduce, --subckt-out or --sprim-order, report node, resistor and capacitor counts.
 
   --reduce FILE.dspf  Write a port-preserving reduced extraction
   --ports A,B,...     Additional terminals to preserve (required for unannotated RC)
@@ -502,7 +502,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
 fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
     // Each TICER block, ROM column or frequency job uses one solver worker.
     // Report that count independently of the parallel job budget.
-    let rom = args.iter().any(|a| a == "--subckt-out");
     if crate::outcome::json() {
         crate::outcome::report().threads = Some(1);
     }
@@ -517,6 +516,7 @@ fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
             "--threads",
             "--subckt-out",
             "--touchstone-out",
+            "--sprim-order",
             "--order",
             "--name",
             "--z0",
@@ -527,6 +527,15 @@ fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
         return Ok(());
     };
     let path = Path::new(flags.get("--netlist").ok_or("missing --netlist")?);
+    let sprim = flags.contains_key("--sprim-order");
+    if sprim {
+        for flag in ["--reduce", "--subckt-out", "--order", "--name"] {
+            if flags.contains_key(flag) {
+                return Err(format!("--sprim-order conflicts with {flag}").into());
+            }
+        }
+    }
+    let rom = sprim || flags.contains_key("--subckt-out");
     if rom && flags.contains_key("--reduce") {
         return Err("--subckt-out and --reduce are mutually exclusive".into());
     }

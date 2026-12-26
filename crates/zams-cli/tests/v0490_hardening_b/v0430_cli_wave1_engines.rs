@@ -15,7 +15,7 @@ C1 out 0 10p
 .end
 ";
 
-fn reject(f: &Fixture, args: &[&str], code: i32, message: &str) {
+pub(super) fn reject(f: &Fixture, args: &[&str], code: i32, message: &str) {
     let text = f.run(&[args, &["--json"]].concat(), code);
     let doc = parse(&text);
     assert_eq!(doc["schema"].string(), "zams.result/2");

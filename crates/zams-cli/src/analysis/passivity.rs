@@ -67,6 +67,10 @@ fn publish(dest: &Path, network: &Touchstone) -> Result<()> {
     outcome::artifact(dest, dest, true)
 }
 
+#[expect(
+    clippy::neg_cmp_op_on_partial_ord,
+    reason = "NaN must fail the gain limit"
+)]
 fn audit(network: &Touchstone, workers: usize, cap: f64) -> Result<PassivityReport> {
     let mut report = audit_passivity(network, workers)?;
     // The engine counts strictly above unity. Grade both audits and projections
@@ -76,7 +80,7 @@ fn audit(network: &Touchstone, workers: usize, cap: f64) -> Result<PassivityRepo
     report.violation_count = report
         .samples
         .iter()
-        .filter(|s| s.max_sigma > limit)
+        .filter(|s| !(s.max_sigma <= limit))
         .count();
     Ok(report)
 }

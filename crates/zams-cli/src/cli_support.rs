@@ -307,6 +307,7 @@ pub(crate) fn parse_flags_with_inputs(
                     | "--all-op"
                     | "--loops"
                     | "--tian"
+                    | "--modal-cert"
                     | "--fra"
                     | "--flicker"
                     | "--noise-flicker"

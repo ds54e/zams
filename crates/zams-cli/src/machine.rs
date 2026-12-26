@@ -237,16 +237,20 @@ pub fn prepare(args: &mut Vec<String>) -> Result<()> {
     let has = |key: &str| args.iter().any(|a| a == key);
     let alias = aliases(&command, &sub);
     // Diagnose a shared destination before sp or hb rejects the --json-out alias.
-    if matches!(command.as_str(), "sp" | "hb") && has("--json-out") && has("--touchstone") {
-        let destination = |flag: &str| {
-            let pair = args.windows(2).find(|p| p[0] == flag)?;
-            let path = Path::new(&pair[1]);
-            Some(regular_output_path(path).unwrap_or_else(|_| path.to_owned()))
+    if matches!(command.as_str(), "sp" | "hb") {
+        let value = |flag: &str| {
+            args.iter().enumerate().find_map(|(i, arg)| {
+                if arg == flag {
+                    args.get(i + 1).map(String::as_str)
+                } else {
+                    arg.strip_prefix(flag)?.strip_prefix('=')
+                }
+            })
         };
-        if let (Some(network), Some(report)) =
-            (destination("--touchstone"), destination("--json-out"))
-        {
-            if network == report {
+        if let (Some(network), Some(report)) = (value("--touchstone"), value("--json-out")) {
+            let destination =
+                |s: &str| regular_output_path(Path::new(s)).unwrap_or_else(|_| s.into());
+            if destination(network) == destination(report) {
                 return Err("duplicate output path for --touchstone and --json-out. Use -o FILE.json for a separate report".into());
             }
         }

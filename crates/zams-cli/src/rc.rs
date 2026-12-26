@@ -54,6 +54,7 @@ enum Import<'a> {
     Wire,
     Inspect,
     Rom,
+    Sprim(&'a mut Vec<(u32, u32, f64)>),
     Reduce(Option<&'a str>),
 }
 
@@ -393,9 +394,9 @@ impl Network {
     fn read(path: &Path, import: Import<'_>) -> Result<Self> {
         Self::read_with_return(path, import, None)
     }
-    fn read_with_return(path: &Path, import: Import<'_>, driven: Option<&str>) -> Result<Self> {
+    fn read_with_return(path: &Path, mut import: Import<'_>, driven: Option<&str>) -> Result<Self> {
         let reduction = matches!(import, Import::Reduce(_));
-        let rom = matches!(import, Import::Rom);
+        let rom = matches!(import, Import::Rom | Import::Sprim(_));
         let export = reduction || rom;
         let method = if rom { "ROM" } else { "TICER" };
         if export && path.metadata()?.len() > 1 << 30 {
@@ -453,6 +454,10 @@ impl Network {
                         + net.boundary_shorts.len()
                         + net.resistors.len()
                         + net.capacitors.len()
+                        + match &import {
+                            Import::Sprim(branches) => branches.len(),
+                            _ => 0,
+                        }
                         + net.pins.len()
                         + net.dspf.as_ref().map_or(0, |d| d.records)
                         + net.hierarchical_owners.len()
@@ -481,6 +486,7 @@ impl Network {
             // cards, directives and DSPF annotations on the first line.
             if count == 1
                 && (export || matches!(import, Import::Inspect))
+                && !(matches!(import, Import::Sprim(_)) && s.starts_with(['L', 'l']))
                 && path.extension().is_some_and(|ext| {
                     ["sp", "spi", "spice", "cir", "ckt"]
                         .iter()
@@ -629,6 +635,28 @@ impl Network {
             if !s.is_empty() && !s.starts_with('*') {
                 port_continuation = false;
             }
+            if let Import::Sprim(branches) = &mut import {
+                if cmd.starts_with(['L', 'l']) {
+                    let mut fields = s.split_whitespace().skip(1);
+                    let [Some(a), Some(b), Some(value), None] =
+                        std::array::from_fn(|_| fields.next())
+                    else {
+                        return Err(format!(
+                            "{}:{count}: expected Lname p n henrys",
+                            path.display()
+                        )
+                        .into());
+                    };
+                    let henrys = scalar(value)
+                        .ok()
+                        .filter(|&v| v > 0. && v.is_normal())
+                        .ok_or_else(|| {
+                            format!("{}:{count}: invalid inductance {value}", path.display())
+                        })?;
+                    branches.push((net.intern(a)?, net.intern(b)?, henrys));
+                    continue;
+                }
+            }
             dspf(s, &mut dspf_state, &mut net, count)
                 .map_err(|e| format!("{}:{count}: {e}", path.display()))?;
         }
@@ -674,6 +702,7 @@ impl Network {
         }
         if net.capacitors.is_empty()
             && net.resistors.is_empty()
+            && !matches!(&import, Import::Sprim(branches) if !branches.is_empty())
             && net.boundary_shorts.is_empty()
             && spef_state.shorts.is_empty()
             // A host deck can still bind the formals of a fully reduced subcircuit.
