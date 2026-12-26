@@ -814,6 +814,248 @@ pub struct ModalRomCertReport {
     pub rmse: f64,
 }
 
+/// One (driver node, receiver node, Thevenin ohms) per DC-isolated wire.
+/// Independent 1 V steps at t=0, all other sources held at zero.
+#[derive(Clone, Copy, Debug)]
+pub struct CoupledPexPencilSpec<'a> {
+    pub ports: &'a [(usize, usize, f64)],
+    pub dt: f64,
+    pub steps: usize,
+    pub blocks: usize,
+    pub workers: usize,
+}
+
+/// G_r includes the source terminations. Columns of V lift reduced
+/// voltages to physical nodes and Vᵀ projects injected currents.
+/// Tables are `[drive][receiver]`, with interpolated t50 (seconds) on the
+/// diagonal and signed samples of largest magnitude (volts) off the diagonal.
+#[derive(Debug)]
+pub struct CoupledPexCertReport {
+    pub g_r: Matrix,
+    pub c_r: Matrix,
+    pub basis: Columns,
+    pub reference: Columns,
+    pub reduced: Columns,
+    pub reduction_ratio: f64,
+    pub max_delay_error: f64,
+    pub max_peak_error: f64,
+}
+
+impl PassiveSchur {
+    /// Configure a zero-history backward Euler comparison on a common grid.
+    pub fn coupled_pex_pencil_spec(
+        ports: &[(usize, usize, f64)],
+        dt: f64,
+        steps: usize,
+        blocks: usize,
+    ) -> CoupledPexPencilSpec<'_> {
+        CoupledPexPencilSpec {
+            ports,
+            dt,
+            steps,
+            blocks,
+            workers: 1,
+        }
+    }
+}
+
+impl CoupledPexPencilSpec<'_> {
+    fn measure(
+        &self,
+        drive: usize,
+        mut step: impl FnMut(&mut [f64]) -> Result<()>,
+    ) -> Result<Vec<f64>> {
+        let mut v = vec![0.; self.ports.len()];
+        let mut metrics = v.clone();
+        for t in 0..self.steps {
+            let prev = v[drive];
+            step(&mut v)?;
+            finite_solution(&v)?;
+            for (i, &x) in v.iter().enumerate() {
+                if i == drive {
+                    if metrics[i] == 0. && x >= 0.5 {
+                        metrics[i] = self.dt * (t as f64 + (0.5 - prev) / (x - prev));
+                    }
+                } else if x.abs() >= metrics[i].abs() {
+                    if t + 1 == self.steps {
+                        return Err(error("unresolved PEX victim peak"));
+                    }
+                    metrics[i] = x;
+                }
+            }
+        }
+        if !metrics[drive].is_normal() {
+            return Err(error("missing PEX half-rail crossing"));
+        }
+        Ok(metrics)
+    }
+
+    /// Branches are (i,j,ohms) and (i,j,farads), nodes 0..n, j=n for ground
+    /// capacitors. Require SPD terminated G and C and at least 10× reduction.
+    /// Relative limits apply per grid measurement (0.5% delay, 1% peak).
+    pub fn certify(
+        &self,
+        n: usize,
+        resistors: &[(usize, usize, f64)],
+        capacitors: &[(usize, usize, f64)],
+    ) -> Result<CoupledPexCertReport> {
+        use crate::circuit::{contact, Node, GROUND};
+        use crate::linear::{amg_pcg::Cholesky, parallel_indexed_jobs};
+        let p = self.ports.len();
+        let k = self.dt.recip();
+        let rank = p.saturating_mul(self.blocks);
+        let dense_bytes = n.checked_mul(n).and_then(|v| v.checked_mul(8));
+        if !(2..=crate::passive::MAX_PORTS / 2).contains(&p)
+            || n < 256
+            || self.workers == 0
+            || !(2..=1_000_000).contains(&self.steps)
+            || !(k > 0. && k.is_normal() && (self.dt * self.steps as f64).is_finite())
+            || !(1..=MAX_ORDER).contains(&rank)
+            || dense_bytes.is_none_or(|bytes| bytes > CACHE_BYTES)
+            || n.saturating_mul(8 * rank * size_of::<f64>()) > CACHE_BYTES
+        {
+            return Err(error("invalid coupled PEX dimensions or grid"));
+        }
+        let mut dc = Components::new(n);
+        let (mut g, mut c) = (Matrix::new(n), Matrix::new(n));
+        let valid_r = |r: f64| r > 0. && r.is_finite() && r.recip().is_finite();
+        for &(i, j, ohms) in resistors {
+            if i >= n || j >= n || i == j || !valid_r(ohms) {
+                return Err(error("invalid PEX resistor"));
+            }
+            dc.join(i, j);
+            contact(&mut g, Node(i), Node(j), ohms.recip(), true);
+        }
+        for &(i, j, cap) in capacitors {
+            if i >= n || j > n || i == j || !(cap >= 0. && (cap * k).is_finite()) {
+                return Err(error("invalid PEX capacitor"));
+            }
+            let other = if j == n { GROUND } else { Node(j) };
+            contact(&mut c, Node(i), other, cap, true);
+        }
+        let mut sources = vec![vec![0.; n]; p];
+        let mut driven = vec![false; n];
+        for (&(tx, rx, r), b) in self.ports.iter().zip(&mut sources) {
+            let valid = tx < n && rx < n && tx != rx && valid_r(r);
+            if !valid || dc.root(tx) != dc.root(rx) || driven[dc.root(tx)] {
+                return Err(error("invalid coupled PEX port"));
+            }
+            driven[dc.root(tx)] = true;
+            b[tx] = r.recip();
+            g.add(tx, tx, b[tx]);
+        }
+        if (0..n).any(|i| !driven[dc.root(i)]) {
+            return Err(error("floating PEX wire"));
+        }
+        if (0..n).any(|i| !(g.get(i, i) + k * c.get(i, i)).is_finite()) {
+            return Err(error("overflowing PEX diagonal"));
+        }
+        // Keep every node in the full BE solve. Reuse its union sparsity
+        // to require positive LDLᵀ pivots separately for G and C.
+        let (a, ws) = Pencil::new(&g, &c, 0, k)?;
+        if !a.topology.islands.is_empty() {
+            return Err(error("unresolved PEX ground"));
+        }
+        let mut gv = Vec::with_capacity(a.m.nnz());
+        for i in 0..n {
+            gv.extend(a.m.row(i).iter().map(|&(j, _)| g.get(i, j)));
+        }
+        let mut check = LdlWorkspace::new(&a.plan);
+        for values in [&gv, &a.capacitance] {
+            a.plan
+                .factor_into(values, &mut check)
+                .map_err(|_| error("non-SPD PEX pencil"))?;
+        }
+        let mut shifts = zolotarev(k / self.steps as f64..=k, self.blocks)?;
+        // Match DC before covering the transient band.
+        *shifts
+            .first_mut()
+            .ok_or_else(|| error("missing PEX shift"))? = 0.;
+        let v = Basis::krylov(&a, k, &shifts, &sources)?.q;
+        let r = v.len();
+        if r == 0 || 10 * r > n {
+            return Err(error("insufficient PEX reduction"));
+        }
+        let chol =
+            |h: &Matrix| Cholesky::factor(h).map_err(|_| error("non-SPD reduced PEX pencil"));
+        let project = |h: &Matrix| -> Result<Matrix> {
+            let mut hr = Matrix::new(r);
+            for (i, q) in v.iter().enumerate() {
+                let hq = h.product(q);
+                for (j, u) in v[..=i].iter().enumerate() {
+                    let value = dot(u, &hq);
+                    hr.add(i, j, value);
+                    if j != i {
+                        hr.add(j, i, value);
+                    }
+                }
+            }
+            chol(&hr)?;
+            Ok(hr)
+        };
+        let g_r = project(&g)?;
+        let c_r = project(&c)?;
+        let mut be = g_r.clone();
+        be.add_scaled(&c_r, k);
+        let factor = chol(&be)?;
+        let mut reference = vec![Vec::new(); p];
+        let mut reduced = reference.clone();
+        let jobs = reference.iter_mut().zip(&mut reduced);
+        parallel_indexed_jobs(jobs, self.workers, |d, (full, rom)| {
+            let mut x = vec![0.; n];
+            *full = self.measure(d, |out| {
+                let mut rhs = sources[d].clone();
+                axpy(&mut rhs, k, &c.product(&x));
+                x = a.solve_owned(&ws, rhs)?;
+                for (y, &(_, rx, _)) in out.iter_mut().zip(self.ports) {
+                    *y = x[rx];
+                }
+                Ok(())
+            })?;
+            let b: Vec<_> = v.iter().map(|q| dot(q, &sources[d])).collect();
+            let mut u = vec![0.; r];
+            *rom = self.measure(d, |out| {
+                let mut rhs = b.clone();
+                axpy(&mut rhs, k, &c_r.product(&u));
+                factor.solve(&rhs, &mut u);
+                finite_solution(&u)?;
+                for (y, &(_, rx, _)) in out.iter_mut().zip(self.ports) {
+                    *y = v.iter().zip(&u).map(|(q, w)| q[rx] * w).sum();
+                }
+                Ok(())
+            })?;
+            Ok(())
+        })?;
+        let (mut delay, mut peak) = (0_f64, 0_f64);
+        for (d, (full, rom)) in reference.iter().zip(&reduced).enumerate() {
+            for (i, (x, y)) in full.iter().zip(rom).enumerate() {
+                let err = ((y - x) / x).abs();
+                finite_solution(&[err])?;
+                if d == i {
+                    delay = delay.max(err);
+                } else {
+                    peak = peak.max(err);
+                }
+            }
+        }
+        if delay > 0.005 || peak > 0.01 {
+            return Err(error(format!(
+                "PEX delay error {delay:e}, peak error {peak:e}"
+            )));
+        }
+        Ok(CoupledPexCertReport {
+            g_r,
+            c_r,
+            basis: v,
+            reference,
+            reduced,
+            reduction_ratio: n as f64 / r as f64,
+            max_delay_error: delay,
+            max_peak_error: peak,
+        })
+    }
+}
+
 pub(super) fn min_eigenvalue(mut a: Columns) -> Result<f64> {
     let mut least = f64::INFINITY;
     if a.iter().any(|row| !all_finite(row)) || symmetric_jacobi(&mut a).is_none() {
@@ -1332,6 +1574,123 @@ mod tests {
         a.add(j, j, value);
         a.add(i, j, -value);
         a.add(j, i, -value);
+    }
+
+    const N: usize = 8 * 82;
+    type Parts = Vec<(usize, usize, f64)>;
+
+    fn coupled_bus() -> (Parts, Parts, Parts) {
+        let (mut ports, mut rs, mut cs) = (vec![], vec![], vec![]);
+        for i in 0..N {
+            if i % 82 == 0 {
+                ports.push((i, i + 81, 35. + (i / 82) as f64));
+            } else {
+                rs.push((i - 1, i, 2.));
+            }
+            cs.push((i, N, 1e-15));
+            if i >= 82 {
+                cs.push((i - 82, i, 0.6e-15));
+            }
+        }
+        (ports, rs, cs)
+    }
+
+    #[test]
+    fn coupled_pex_congruence_delay_peaks_and_worker_bits() -> Result<()> {
+        let (ports, rs, cs) = coupled_bus();
+        let mut spec = PassiveSchur::coupled_pex_pencil_spec(&ports, 0.25e-12, 512, 8);
+        let mut first = None;
+        for workers in [1, 4, 8] {
+            spec.workers = workers;
+            let m = spec.certify(N, &rs, &cs)?;
+            let (delay, peak) = (m.max_delay_error, m.max_peak_error);
+            let r = m.basis.len();
+            assert!(N - 2 * ports.len() >= 256 && 10 * r <= N);
+            assert!(m.reduction_ratio >= 10. && delay < 0.005 && peak < 0.01);
+            // Independent segment-major banded Cholesky reference.
+            assert!((m.reference[0][0] / 1.0753639730651455e-11 - 1.).abs() < 1e-10);
+            assert!((m.reference[0][1] - 0.1484300436948878).abs() < 1e-10);
+            // Compare both projected forms with individual branch energies.
+            let u: Vec<_> = (1..=r).map(|j| j as f64).collect();
+            let mut x = vec![0.; N + 1];
+            for (q, &w) in m.basis.iter().zip(&u) {
+                axpy(&mut x[..N], w, q);
+            }
+            let mut g: f64 = ports.iter().map(|&(i, _, r)| x[i].powi(2) / r).sum();
+            g += rs
+                .iter()
+                .map(|&(i, j, r)| (x[i] - x[j]).powi(2) / r)
+                .sum::<f64>();
+            let c: f64 = cs.iter().map(|&(i, j, c)| c * (x[i] - x[j]).powi(2)).sum();
+            assert!((dot(&u, &m.g_r.product(&u)) / g - 1.).abs() < 1e-12);
+            assert!((dot(&u, &m.c_r.product(&u)) / c - 1.).abs() < 1e-12);
+            let mut bits = vec![delay.to_bits(), peak.to_bits(), m.reduction_ratio.to_bits()];
+            for h in [&m.g_r, &m.c_r] {
+                assert!(crate::linear::amg_pcg::Cholesky::factor(h).is_ok());
+                for i in 0..h.dim() {
+                    bits.extend((0..h.dim()).map(|j| h.get(i, j).to_bits()));
+                }
+            }
+            for cols in [&m.basis, &m.reference, &m.reduced] {
+                bits.extend(cols.iter().flatten().map(|x| x.to_bits()));
+            }
+            assert!(bits == *first.get_or_insert_with(|| bits.clone()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn coupled_pex_keeps_victim_peak_polarity() -> Result<()> {
+        let spec = PassiveSchur::coupled_pex_pencil_spec(&[(0, 1, 1.), (2, 3, 1.)], 1., 3, 1);
+        let mut bump = -0.25;
+        let metrics = spec.measure(0, |v| {
+            v.copy_from_slice(&[1., bump]);
+            bump *= -0.5;
+            Ok(())
+        })?;
+        assert_eq!(metrics[1], -0.25);
+        Ok(())
+    }
+
+    #[test]
+    fn coupled_pex_rejects_bad_parts_ports_and_pencils() {
+        let (mut ports, mut rs, mut cs) = coupled_bus();
+        let mut spec = PassiveSchur::coupled_pex_pencil_spec(&ports, 0.25e-12, 512, 8);
+        let reject =
+            |r: Result<CoupledPexCertReport>, msg: &str| assert_eq!(r.unwrap_err(), error(msg));
+        let grid = "invalid coupled PEX dimensions or grid";
+        for n in [(CACHE_BYTES / 8).isqrt() + 1, usize::MAX] {
+            reject(spec.certify(n, &[], &[]), grid);
+        }
+        let tiny_dt = CoupledPexPencilSpec { dt: 1e-320, ..spec };
+        reject(tiny_dt.certify(N, &rs, &cs), grid);
+        reject(spec.certify(N, &rs, &[]), "non-SPD PEX pencil");
+        reject(
+            spec.certify(N, &rs, &[(0, N, 3e295); 2]),
+            "overflowing PEX diagonal",
+        );
+        for x in [-1e-18, f64::NAN, f64::INFINITY, f64::MAX] {
+            cs.push((0, 82, x));
+            reject(spec.certify(N, &rs, &cs), "invalid PEX capacitor");
+            cs.pop();
+        }
+        for x in [-1e-18, f64::NAN, f64::INFINITY, 1e-320] {
+            rs.push((0, 1, x));
+            reject(spec.certify(N, &rs, &cs), "invalid PEX resistor");
+            rs.pop();
+        }
+        spec.blocks = 1;
+        let err = spec.certify(N, &rs, &cs).unwrap_err();
+        assert!(err.to_string().starts_with("PEX delay error "), "{err}");
+        spec.blocks = 9;
+        reject(spec.certify(N, &rs, &cs), "insufficient PEX reduction");
+        spec.blocks = usize::MAX;
+        reject(spec.certify(N, &rs, &cs), grid);
+        for bad in [(0, N, 35.), (0, 81, 1e-320)] {
+            ports[0] = bad;
+            let invalid = PassiveSchur::coupled_pex_pencil_spec(&ports, 0.25e-12, 512, 8);
+            reject(invalid.certify(N, &rs, &cs), "invalid coupled PEX port");
+        }
     }
 
     #[test]
