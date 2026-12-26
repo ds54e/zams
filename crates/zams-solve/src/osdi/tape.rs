@@ -22,6 +22,7 @@ pub(super) struct Op {
     private_tail: bool,
     fixed: bool,
     dest: [u8; BSIM_ENTRIES],
+    grounded: u64,
 }
 
 const _: () = assert!(std::mem::size_of::<Op>() == 128);
@@ -32,6 +33,7 @@ impl Op {
         debug_assert!((7..=10).contains(&width));
         let mut op = Self {
             dest: std::array::from_fn(|i| 128 | (96 + (i as u8 & 31))),
+            grounded: (1 << BSIM_ENTRIES) - 1,
             rows: [0; 9],
             gather: [0; 9],
             width: width as u8,
@@ -45,6 +47,7 @@ impl Op {
         if op.fixed {
             for &entry in &layout.active_entries {
                 let (r, c, _) = layout.entries[entry];
+                op.grounded &= !(1 << entry);
                 op.dest[entry] = (rows[r as usize] * width + rows[c as usize]) as u8;
             }
         }
@@ -60,65 +63,74 @@ impl Op {
         &self.gather[..self.width as usize - 1]
     }
 
+    // Refresh the physical slopes once, before choosing replay or refactor.
+    // The old factors are usable only at the same passive revision and k.
     #[inline]
-    fn unchanged(
+    fn prepare_jacobian(
         &self,
         block: &PrivateMatrix<'_>,
         k: f64,
         out: &ReducedValues<'_>,
         slot: &ReducedOutput,
-        slopes: &DeviceSlopes,
+        slopes: &mut DeviceSlopes,
+        bits: u32,
     ) -> bool {
+        if block.unchanged_jacobian(bits, k, slot) {
+            slopes.prepare(out, false);
+            return true;
+        }
+        let cached = slot
+            .cache
+            .as_ref()
+            .is_some_and(|c| c.reuse == Reuse::Matrix);
         let ReducedValues::Active(a) = out else {
-            return false;
+            return cached;
         };
-        if !self.fixed {
-            return block.matches_active(k, out, slot, slopes);
+        // A separate tangent cache can request replay even on a mismatch.
+        // Leave its physical stamp intact, just as on the general path.
+        if !self.fixed || cached {
+            let same = block.matches_active(k, out, slot, slopes);
+            if same {
+                slopes.prepare(out, false);
+            }
+            return same || cached;
         }
-        if !block.current(k, slot) || slopes.combined.len() != BSIM_ENTRIES {
-            return false;
-        }
-        let jr = &a.jr[..BSIM_ENTRIES];
-        let jq = &a.jq[..BSIM_ENTRIES];
-        let mut diff = 0;
-        for i in 0..BSIM_ENTRIES {
-            let v = jr[i] + k * jq[i];
-            let active = u64::from(self.dest[i] >> 7).wrapping_sub(1);
-            diff |= (v.to_bits() ^ slopes.combined[i].to_bits()) & active;
-        }
-        diff == 0
+        let compare = block.current(k, slot) && slopes.combined.len() == BSIM_ENTRIES;
+        slopes.prepare(out, false);
+        self.refresh(k, a, &mut slopes.combined, compare)
     }
 
-    #[inline]
-    fn derivatives(
+    fn refresh(
         &self,
-        block: &PrivateMatrix<'_>,
-        rows: &[usize],
         k: f64,
-        out: &ReducedValues<'_>,
-        slopes: &mut DeviceSlopes,
-        local: &mut [f64; 128],
-    ) {
-        if let ReducedValues::Active(a) = out {
-            if self.fixed {
-                slopes.prepare(out, false);
-                let jr = &a.jr[..BSIM_ENTRIES];
-                let jq = &a.jq[..BSIM_ENTRIES];
-                let combined = &mut slopes.combined[..BSIM_ENTRIES];
-                // Form the independent slopes in parallel. Only the adds may
-                // alias, so visit those in descriptor order, including ties.
-                for i in 0..BSIM_ENTRIES {
-                    let v = jr[i] + k * jq[i];
-                    let active = u64::from(self.dest[i] >> 7).wrapping_sub(1);
-                    combined[i] = f64::from_bits(v.to_bits() & active);
-                }
-                for (&dst, &v) in self.dest.iter().zip(combined.iter()) {
-                    local[(dst & 127) as usize] += v;
-                }
-                return;
+        a: &zams_osdi::InstanceEvalOutput<'_>,
+        dst: &mut [f64],
+        compare: bool,
+    ) -> bool {
+        let jr = &a.jr[..BSIM_ENTRIES];
+        let jq = &a.jq[..BSIM_ENTRIES];
+        let dst = &mut dst[..BSIM_ENTRIES];
+        if compare {
+            let mut diff = 0;
+            for i in 0..BSIM_ENTRIES {
+                let v = (jr[i] + k * jq[i]).to_bits();
+                let active = u64::from(self.dest[i] >> 7).wrapping_sub(1);
+                diff |= (v ^ dst[i].to_bits()) & active;
+                dst[i] = f64::from_bits(v & active);
             }
+            return diff == 0;
         }
-        block.add_jacobian(rows, k, out, local, slopes);
+        // On a new weight the previous vector is dead. Keep the two input
+        // streams contiguous and clear only the grounded entries afterwards.
+        for i in 0..BSIM_ENTRIES {
+            dst[i] = jr[i] + k * jq[i];
+        }
+        let mut mask = self.grounded;
+        while mask != 0 {
+            dst[mask.trailing_zeros() as usize] = 0.;
+            mask &= mask - 1;
+        }
+        false
     }
 
     #[inline]
@@ -183,11 +195,12 @@ impl Op {
 
 // A residual revisits only the lower columns and the two short RHS vectors.
 #[derive(Default)]
-#[repr(align(64))]
+#[repr(C, align(64))]
 struct Forward {
-    columns: [f64; 30],
-    pivots: [u8; 5],
+    // Read the replay guard with the first multipliers.
     width: u8,
+    pivots: [u8; 5],
+    columns: [f64; 30],
 }
 
 // All four widths have the same column starts. The last column holds
@@ -321,27 +334,14 @@ pub(super) fn expand(
 }
 
 // A diagonal that wins both searches is exactly the scalar rook pivot,
-// including ties. Its multipliers and |upper / pivot| are at most one.
-// Thus each bound grows by at most 3x plus rounding per column. A 4x
-// envelope over four updates suffices to prove every rank check. Keep
-// extreme exponents and any uncertain pivot on the original checked path.
+// including ties. Certify the rank checks from those five pivots below
+// instead of scanning the entire private block before the first division.
 #[inline(always)]
 fn diagonal<const W: usize>(a: &mut [f64; 128]) -> bool {
-    let mut columns = [1e-200_f64; 5];
-    for i in 0..5 {
-        for j in 0..5 {
-            columns[j] = columns[j].max(a[W * i + j].abs());
-        }
-    }
-    let scale = columns.into_iter().fold(0., f64::max);
-    if scale > 1e200 {
-        return false;
-    }
-    let floor = 256. * crate::linear::rank_threshold(5) * scale;
     #[inline(always)]
-    fn step<const W: usize>(a: &mut [f64; 128], p: usize, floor: f64) -> bool {
+    fn step<const W: usize>(a: &mut [f64; 128], p: usize) -> bool {
         let d = a[p * W + p];
-        let mut ok = d.abs() > floor;
+        let mut ok = d.abs() > 0.;
         for j in p + 1..5 {
             ok &= (a[j * W + p].abs() <= d.abs()) & (a[p * W + j].abs() <= d.abs());
         }
@@ -357,11 +357,29 @@ fn diagonal<const W: usize>(a: &mut [f64; 128]) -> bool {
         }
         true
     }
-    step::<W>(a, 0, floor)
-        && step::<W>(a, 1, floor)
-        && step::<W>(a, 2, floor)
-        && step::<W>(a, 3, floor)
-        && step::<W>(a, 4, floor)
+    if !(step::<W>(a, 0)
+        && step::<W>(a, 1)
+        && step::<W>(a, 2)
+        && step::<W>(a, 3)
+        && step::<W>(a, 4))
+    {
+        return false;
+    }
+
+    // Each private multiplier has magnitude <= 1. Undoing one update
+    // adds at most the magnitude of its pivot, plus rounding. Thus an
+    // original entry is bounded by five pivot magnitudes plus rounding.
+    // Allow 8x the largest (with a normal floor), then the same 4x per
+    // update for the rook cancellation bounds. Extreme scales and close
+    // calls always rebuild the original matrix for checked elimination.
+    let mut largest = 1e-200_f64;
+    let mut smallest = f64::INFINITY;
+    for i in 0..5 {
+        let pivot = a[i * W + i].abs();
+        largest = largest.max(pivot);
+        smallest = smallest.min(pivot);
+    }
+    largest <= 1e199 && smallest > (8. * 256. * crate::linear::rank_threshold(5)) * largest
 }
 
 #[cold]
@@ -410,18 +428,8 @@ impl Worker<'_> {
         bits: u32,
         jacobian: bool,
     ) -> Result<bool> {
-        let frozen = jacobian
-            && (block.unchanged_jacobian(bits, k, slot)
-                || self.ops[j].unchanged(block, k, out, slot, slopes));
-        if frozen {
-            slopes.prepare(out, false);
-        }
-        let replay = !jacobian
-            || frozen
-            || slot
-                .cache
-                .as_ref()
-                .is_some_and(|c| c.reuse == Reuse::Matrix);
+        let op = &self.ops[j];
+        let replay = !jacobian || op.prepare_jacobian(block, k, out, slot, slopes, bits);
         if jacobian && bits & abi::RET_DORMANT_EXACT != 0 {
             if block.active_reuse(k, out, slot, replay) == Reuse::MatrixAndRhs {
                 return Ok(true);
@@ -431,7 +439,7 @@ impl Worker<'_> {
         }
         let tile = &mut self.batch.tiles[j / MICRO];
         let lane = Lane {
-            op: &self.ops[j],
+            op,
             back: &mut tile.back[j % MICRO],
             upper: &mut tile.upper,
             lane: j % MICRO,
@@ -492,7 +500,7 @@ impl Lane<'_> {
                 }
             }
         }
-        if !all_finite(&rhs[..n]) {
+        if !all_finite(&rhs[..9]) && !all_finite(&rhs[..n]) {
             return Err(error("nonfinite private OSDI Schur update"));
         }
         self.back.rhs.copy_from_slice(&rhs[..5]);
@@ -521,7 +529,16 @@ impl Lane<'_> {
             for i in 0..n {
                 a[i * W + n] = rhs[i];
             }
-            self.op.derivatives(block, rows, k, out, slopes, a);
+            if self.op.fixed && matches!(out, ReducedValues::Active(_)) {
+                // Both the diagonal attempt and a rook retry consume the
+                // same rounded slopes. Tied entries must add in loader order.
+                let combined = &slopes.combined[..BSIM_ENTRIES];
+                for (&dst, &v) in self.op.dest.iter().zip(combined) {
+                    a[(dst & 127) as usize] += v;
+                }
+            } else {
+                block.add_jacobian(rows, k, out, a, slopes);
+            }
         };
         let mut a = [0.; 128];
         seed(&mut a, slopes);
@@ -1146,6 +1163,118 @@ mod tests {
         Ok(())
     }
 
+    fn test_layout(map: &zams_osdi::ScatterMap) -> Layout {
+        Layout {
+            entries: map.jacobian.iter().map(|&(i, j)| (i, j, true)).collect(),
+            active_entries: map.active_jacobian_indices().collect(),
+            active_columns: vec![],
+            node_mapping: vec![],
+            internal: vec![],
+            flow_slots: vec![],
+            non_electrical_slots: vec![],
+            thermal_slots: vec![],
+            absolute_storage: vec![],
+            names: vec![],
+        }
+    }
+
+    #[test]
+    fn refresh_compares_active_bits_and_keeps_cached_tangent() {
+        let mut map = zams_osdi::ScatterMap::default();
+        map.jacobian = vec![(0, 0); BSIM_ENTRIES];
+        map.jacobian[0] = (abi::GROUND, 0);
+        map.jacobian[61] = (0, abi::GROUND);
+        let op = Op::compile(&test_layout(&map), &[0, 1, 2, 3, 4, 5], &[0; 6]);
+        let block = PrivateMatrix {
+            x: &[0.; 5],
+            sources: &[0.; 5],
+            rc: &[0.; 25],
+            zero_rc: true,
+            stamps: &[],
+            revision: 1,
+        };
+        let mut slot = ReducedOutput {
+            active_revision: 1,
+            last_k_bits: 2_f64.to_bits(),
+            ..Default::default()
+        };
+        let mut slopes = DeviceSlopes::default();
+        let mut jq = [0.; BSIM_ENTRIES];
+        jq[1] = -0.;
+        jq[60] = 0.5;
+        let mut refresh = |slot: &ReducedOutput, jr: &[f64], bits| {
+            let out = ReducedValues::Active(zams_osdi::InstanceEvalOutput {
+                scatter: &map,
+                f: &[0.; 6],
+                q: &[0.; 6],
+                jr,
+                jq: &jq,
+                lim_rhs_resist: &[0.; 6],
+                lim_rhs_react: &[0.; 6],
+                limited: false,
+                bound_step: None,
+            });
+            let replay = op.prepare_jacobian(&block, 2., &out, slot, &mut slopes, bits);
+            assert_eq!(slopes.combined[0].to_bits(), 0);
+            assert_eq!(slopes.combined[61].to_bits(), 0);
+            (
+                replay,
+                slopes.combined[1].to_bits(),
+                slopes.combined[60].to_bits(),
+            )
+        };
+        let mut jr = [0.; BSIM_ENTRIES];
+        jr[0] = f64::NAN;
+        jr[61] = f64::INFINITY;
+        let one = 1_f64.to_bits();
+        assert_eq!(refresh(&slot, &jr, 0), (false, 0, one));
+        jr[61] = -1.;
+        assert_eq!(refresh(&slot, &jr, 0), (true, 0, one));
+        jr[1] = -0.;
+        let sign = (-0_f64).to_bits();
+        assert_eq!(refresh(&slot, &jr, 0), (false, sign, one));
+        jr[60] = f64::EPSILON;
+        assert_eq!(refresh(&slot, &jr, 0), (false, sign, one + 1));
+        assert_eq!(refresh(&slot, &jr, 0), (true, sign, one + 1));
+
+        slot.active_revision = 0;
+        assert!(!refresh(&slot, &jr, abi::RET_UNCHANGED_JAC).0);
+        block.prepare_tangent(&mut slot.cache, None, 0, &[], 2., std::iter::empty(), false);
+        slot.cache.as_mut().unwrap().reuse = Reuse::Matrix;
+        jr[60] = 4.;
+        assert_eq!(refresh(&slot, &jr, 0), (true, sign, one + 1));
+    }
+
+    #[test]
+    fn replay_validates_real_rows_only() {
+        let op = Op::compile(
+            &test_layout(&Default::default()),
+            &[0, 1, 2, 3, 4, 5],
+            &[0; 6],
+        );
+        let replay = |i: usize| {
+            let mut forward = Forward {
+                pivots: IDENTITY,
+                width: op.width,
+                ..Default::default()
+            };
+            forward.columns[i] = f64::NAN;
+            Lane {
+                op: &op,
+                forward: &mut forward,
+                lane: 0,
+                back: &mut Recovery::default(),
+                upper: &mut [[0.; MICRO]; 15],
+                terminal: &mut [0.; 4],
+                matrix: &mut [0.; 16],
+            }
+            .replay(&mut [1.; 16])
+        };
+        // The sixth row is the only real terminal of this short lane.
+        assert!(replay(4).is_err());
+        assert!(replay(5).is_ok());
+    }
+
     fn check_tile(nb: usize, tail: bool, descriptors: usize) -> Result<()> {
         let n = 5 + nb;
         let rows: Vec<_> = if tail {
@@ -1167,18 +1296,7 @@ mod tests {
                 *pair = (r, r);
             }
         }
-        let layout = Layout {
-            entries: map.jacobian.iter().map(|&(i, j)| (i, j, true)).collect(),
-            active_entries: map.active_jacobian_indices().collect(),
-            active_columns: vec![],
-            node_mapping: vec![],
-            internal: vec![],
-            flow_slots: vec![],
-            non_electrical_slots: vec![],
-            thermal_slots: vec![],
-            absolute_storage: vec![],
-            names: vec![],
-        };
+        let layout = test_layout(&map);
         let ops: Vec<_> = (0..REDUCED_CHUNK)
             .map(|_| Op::compile(&layout, &rows, &gather))
             .collect();
@@ -1330,6 +1448,18 @@ mod tests {
         a[11] = 1. + f64::EPSILON;
         assert!(!diagonal::<10>(&mut a.clone()));
         assert!(rook(&mut a[..90], 10).is_err());
+    }
+
+    #[test]
+    fn late_pivot_screen_rejects_extreme_scales_and_nonfinite_pivots() {
+        for v in [0., f64::NAN, f64::INFINITY, 1e-14, 1e201] {
+            let mut a = [0.; 128];
+            for i in 0..5 {
+                a[10 * i] = 1.;
+            }
+            a[40] = v;
+            assert!(!diagonal::<9>(&mut a));
+        }
     }
 
     #[test]
