@@ -10,6 +10,7 @@ pub mod campaign_fork;
 pub mod d1_speculative;
 pub mod dbeta;
 pub mod delta_eco;
+pub mod delta_netlist;
 pub use branch_pool::BranchPool;
 mod bridge;
 pub mod flight;
