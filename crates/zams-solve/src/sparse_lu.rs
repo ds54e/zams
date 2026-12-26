@@ -18,6 +18,7 @@ pub(crate) mod ordering;
 mod panel;
 mod solve_plan;
 pub mod stale_lu_gmres;
+pub mod supernodal;
 mod triplets;
 pub mod woodbury;
 pub mod woodbury_telemetry;
