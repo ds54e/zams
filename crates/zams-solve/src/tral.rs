@@ -165,15 +165,22 @@ pub struct TralArenaStats {
 }
 
 /// Projection direction for a floating electrical network within one descriptor.
+// The release benchmark drives these two opaque types with in-memory stamps
+// so it can exercise the solver kernels without loading foreign models.
+#[doc(hidden)]
 #[derive(Debug)]
-pub(crate) struct Gauge {
+pub struct Gauge {
     potential: Vec<bool>,
     reference: usize,
 }
 
 impl Gauge {
-    pub(crate) fn new(slots: &[usize], names: &[String]) -> Option<Arc<Self>> {
+    pub fn new(slots: &[usize], names: &[String]) -> Option<Arc<Self>> {
         let &first = slots.first()?;
+        let mut potential = vec![false; names.len()];
+        for &slot in slots {
+            *potential.get_mut(slot)? = true;
+        }
         let reference = slots
             .iter()
             .copied()
@@ -184,7 +191,7 @@ impl Gauge {
             })
             .unwrap_or(first);
         Some(Arc::new(Self {
-            potential: (0..names.len()).map(|i| slots.contains(&i)).collect(),
+            potential,
             reference,
         }))
     }
@@ -192,7 +199,16 @@ impl Gauge {
     // The incremental Newton stamp uses the original sparse Jacobians. Both
     // must annihilate this translation at the actual anchor bias.
     fn is_null_direction(&self, terms: &[Term]) -> bool {
-        let mut sums = vec![[0.; 4]; self.potential.len()];
+        // Most devices fit in 512 bytes of scratch. Keep the same descriptor
+        // order and row test for models with more internal nodes.
+        let n = self.potential.len();
+        let mut large;
+        let sums = if n <= 16 {
+            &mut [[0.; 4]; 16][..n]
+        } else {
+            large = vec![[0.; 4]; n];
+            &mut large[..]
+        };
         for t in terms.iter().filter(|t| self.potential[t.col]) {
             let row = &mut sums[t.row];
             row[0] += t.jr;
@@ -208,8 +224,9 @@ impl Gauge {
 
 /// An anchor is immutable once a trial accepts it. Checkpoints share the
 /// linearizations of devices which stayed dormant.
+#[doc(hidden)]
 #[derive(Debug)]
-pub(crate) struct Anchor {
+pub struct Anchor {
     pub(crate) step: u64,
     pub(crate) gmin: f64,
     pub(crate) bound: Option<f64>,
@@ -230,13 +247,21 @@ pub(crate) struct Term {
 }
 
 impl Anchor {
-    pub(crate) fn matches_stamp(
+    // Both signs of zero are absent. Test the magnitude bits together so
+    // capture and stamp comparison also agree on subnormals and NaNs.
+    fn nonzero(jr: f64, jq: f64) -> bool {
+        (jr.to_bits() | jq.to_bits()) << 1 != 0
+    }
+
+    pub fn matches_stamp(
         &self,
         static_slots: &[(usize, usize)],
         out: &zams_osdi::InstanceEvalOutput<'_>,
     ) -> bool {
         !out.limited
             && self.bound == out.bound_step
+            && self.rows.len() == out.f.len()
+            && self.rows.len() == out.q.len()
             && self.rows.iter().zip(out.f).zip(out.q)
                 .all(|((row, &f), &q)| row[1].to_bits() == f.to_bits() && row[2].to_bits() == q.to_bits())
             // Capture omits zero terms. Compare in descriptor order so a
@@ -244,7 +269,7 @@ impl Anchor {
             && self.terms.iter().map(|t| (t.static_slot, t.jr.to_bits(), t.jq.to_bits())).eq(
                 static_slots.iter().filter_map(|&(k, slot)| {
                     let (g, c) = (out.jr[k], out.jq[k]);
-                    (g != 0. || c != 0.).then_some((slot, g.to_bits(), c.to_bits()))
+                    Self::nonzero(g, c).then_some((slot, g.to_bits(), c.to_bits()))
                 })
             )
     }
@@ -253,17 +278,24 @@ impl Anchor {
     // quadratic component. Use that as a curvature estimate, scaling
     // current and charge independently. This is a wake heuristic only.
     // Recompute from immutable checkpoint data so a retry cannot train it.
-    pub(crate) fn calibrated_radius(&self, ceiling: f64, tolerances: [f64; 3], k: f64) -> f64 {
+    pub fn calibrated_radius(&self, ceiling: f64, tolerances: [f64; 3], k: f64) -> f64 {
         let [reltol, abstol, vntol] = tolerances;
         let mut scale = 0.0_f64;
         let mut magnitude = [0.0_f64; 2];
         let mut offset = [0.0_f64; 2];
         let mut stage_ratio = 1.0_f64;
+        // All running peaks start at +0, so an unordered comparison retains
+        // the prior peak exactly as max(abs(value)) does.
+        let peak = |old: f64, v: f64| if v.abs() > old { v.abs() } else { old };
+        let reference = self
+            .gauge
+            .as_ref()
+            .map_or(0., |g| self.rows[g.reference][0]);
         for (i, (&[mut v, f, q], intercept)) in self.rows.iter().zip(&self.intercept).enumerate() {
-            if let Some(g) = self.gauge.as_ref().filter(|g| g.potential[i]) {
-                v -= self.rows[g.reference][0];
+            if self.gauge.as_ref().is_some_and(|g| g.potential[i]) {
+                v -= reference;
             }
-            scale = scale.max(v.abs());
+            scale = peak(scale, v);
             if ceiling == MX_RADIUS {
                 // Form the signed stage defect on each row before reducing.
                 // A large current elsewhere must not hide a weak KCL row.
@@ -274,8 +306,8 @@ impl Anchor {
                 }
             }
             for (j, value) in [f, q].into_iter().enumerate() {
-                magnitude[j] = magnitude[j].max(value.abs());
-                offset[j] = offset[j].max(intercept[j].abs());
+                magnitude[j] = peak(magnitude[j], value);
+                offset[j] = peak(offset[j], intercept[j]);
             }
         }
         // Below one trust radius the anchor cannot resolve curvature
@@ -307,7 +339,7 @@ impl Anchor {
         radius
     }
 
-    pub(crate) fn in_region(
+    pub fn in_region(
         &self,
         x: &[f64],
         rows: &[usize],
@@ -332,8 +364,12 @@ impl Anchor {
                 return false;
             }
             if !is_flow[i] {
-                lo = lo.min(dv);
-                hi = hi.max(dv);
+                if dv < lo {
+                    lo = dv;
+                }
+                if dv > hi {
+                    hi = dv;
+                }
             }
             if store_delta {
                 delta[i] = dv;
@@ -342,7 +378,7 @@ impl Anchor {
         hi - lo <= radius
     }
 
-    pub(crate) fn affine(&self, delta: &[f64], values: &mut Vec<[f64; 2]>) {
+    pub fn affine(&self, delta: &[f64], values: &mut Vec<[f64; 2]>) {
         values.clear();
         values.extend(self.rows.iter().map(|&[_, f, q]| [f, q]));
         if delta.iter().any(|&dv| dv != 0.) {
@@ -355,7 +391,7 @@ impl Anchor {
         }
     }
 
-    pub(crate) fn capture(
+    pub fn capture(
         local: &[f64],
         gauge: Option<&Arc<Gauge>>,
         static_slots: &[(usize, usize)],
@@ -370,23 +406,31 @@ impl Anchor {
             .zip(out.q)
             .map(|((&v, &f), &q)| [v, f, q])
             .collect();
-        let mut charges = charge_slots.iter().peekable();
+        let mut charges = charge_slots;
         let mut terms = Vec::with_capacity(static_slots.len());
         let mut intercept: Vec<_> = out.f.iter().zip(out.q).map(|(&f, &q)| [-f, -q]).collect();
         for &(k, static_slot) in static_slots {
-            let charge_slot = charges.next_if(|&&(j, _)| j == k).map(|&(_, slot)| slot);
-            let (row, col) = out.scatter.jacobian[k];
-            if out.jr[k] != 0. || out.jq[k] != 0. {
+            let charge_slot = match charges {
+                [(j, slot), tail @ ..] if *j == k => {
+                    charges = tail;
+                    Some(*slot)
+                }
+                _ => None,
+            };
+            let (jr, jq) = (out.jr[k], out.jq[k]);
+            if Self::nonzero(jr, jq) {
+                let (row, col) = out.scatter.jacobian[k];
                 let offset = &mut intercept[row as usize];
-                offset[0] += out.jr[k] * local[col as usize];
+                let v = local[col as usize];
+                offset[0] += jr * v;
                 if charge_slot.is_some() {
-                    offset[1] += out.jq[k] * local[col as usize];
+                    offset[1] += jq * v;
                 }
                 terms.push(Term {
                     row: row as usize,
                     col: col as usize,
-                    jr: out.jr[k],
-                    jq: out.jq[k],
+                    jr,
+                    jq,
                     static_slot,
                     charge_slot,
                 });
@@ -422,8 +466,8 @@ impl Baseline {
             (&mut self.rhs_r, nodes),
             (&mut self.rhs_q, nodes),
         ] {
+            values.clear();
             values.resize(len, 0.);
-            values.fill(0.);
         }
     }
 
@@ -455,6 +499,52 @@ pub(crate) struct TralImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tral_analytic_transient_matches_across_worker_counts() -> crate::Result<()> {
+        use crate::{AnalyticWaveform, CircuitBuilder, Config, Simulator, Source};
+        let mut b = CircuitBuilder::with_mock_resistor()?;
+        let h = 2f64.powi(-30);
+        let stop = 64. * h;
+        let input = b.node("input");
+        let drive = Source::Analytic(AnalyticWaveform::parse(
+            "sin",
+            &[0.1, 0.003, 1. / stop, 4. * h, 0., 30.],
+            h,
+            stop,
+        )?);
+        b.voltage(input, GROUND, drive.clone());
+        for _ in 0..256 {
+            b.add_osdi_instance("resistor", &[], &[], &[], &[input, GROUND], 25.)?;
+        }
+        let c = b.build()?;
+        let run = |osdi_workers| -> crate::Result<_> {
+            let config = Config {
+                osdi_workers,
+                tral: Some(TralConfig::default()),
+                adaptive: false,
+                initial_step: h,
+                max_step: h,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
+            let mut trace = Vec::new();
+            while sim.time < stop {
+                let (s, _) = sim.step(stop)?;
+                assert!((s.last[input.0] - drive.value(s.end)).abs() < 1e-11);
+                trace.extend([s.middle.to_bits(), s.end.to_bits()]);
+                trace.extend(s.stage.iter().chain(s.last.iter()).map(|v| v.to_bits()));
+            }
+            let stats = sim.tral_stats();
+            assert!(stats.latent_hits > 0 && stats.wake_events > 0);
+            Ok((trace, stats, sim.tral_arena_stats()))
+        };
+        let one = run(1)?;
+        for workers in [4, 8] {
+            assert_eq!(one, run(workers)?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn mx_stage_radius_combines_signed_defects_on_the_same_row() {
