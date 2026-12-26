@@ -1834,7 +1834,92 @@ fn certify_spd(
     certify_interior(matrix, ii, x, b, log, solve)
 }
 
+// Each short LDL row is a sequence of x[dst] -= L[slot] * x[src].
+// Pair the two endpoints once, in packed factor order. Both triangular
+// solves then stream the same indices and coefficients without a nested
+// variable-length row loop, including for disconnected rows.
+struct TriangularUpdates(Vec<[u16; 2]>);
+
+impl TriangularUpdates {
+    fn bind(a: &CscPattern, plan: &ldl_railless::Plan) -> Option<Self> {
+        let n = plan.dim();
+        let nnz = plan.factor_nnz();
+        // This schedule consumes the packed up-looking LDL layout. Leave
+        // ladders, wide indices and compensated hubs to the general solve.
+        if ldl_railless::FINGERPRINT != 0x4c44_4c03
+            || !(PAR_MIN_INTERIOR_ROWS..=u16::MAX as usize).contains(&n)
+            || nnz > u16::MAX as usize
+            || (0..n).all(|j| {
+                a.row_idx[a.col_ptr[j]..a.col_ptr[j + 1]]
+                    .iter()
+                    .all(|i| i.abs_diff(j) <= 1)
+            })
+        {
+            return None;
+        }
+        let mut inverse: Vec<_> = (0..n).collect();
+        let order = crate::sparse_lu::ordering::amd(a, &inverse);
+        for (k, &i) in order.iter().enumerate() {
+            inverse[i] = k;
+        }
+
+        // Walk each filled row's reach in the factor's slot order. The
+        // first reach of an unparented node supplies its tree parent.
+        // Symmetry was checked when binding the SPD plan.
+        let mut parent = vec![n; n];
+        let mut seen = vec![n; n];
+        let mut starts = Vec::new();
+        let mut edges = Vec::with_capacity(nnz);
+        for (k, &row) in order.iter().enumerate() {
+            starts.clear();
+            starts.extend(
+                a.row_idx[a.col_ptr[row]..a.col_ptr[row + 1]]
+                    .iter()
+                    .map(|&j| inverse[j])
+                    .filter(|&j| j < k),
+            );
+            starts.sort_unstable();
+            let begin = edges.len();
+            for &j in &starts {
+                let mut i = j;
+                let path = edges.len();
+                while i < k && seen[i] != k {
+                    seen[i] = k;
+                    edges.push([row as u16, order[i] as u16]);
+                    if parent[i] == n {
+                        parent[i] = k;
+                    }
+                    i = parent[i];
+                }
+                edges[path..].reverse();
+            }
+            if edges.len() - begin > 256 {
+                return None;
+            }
+            edges[begin..].reverse();
+        }
+        (edges.len() == nnz).then_some(Self(edges))
+    }
+
+    fn solve(&self, packed: &[f64], x: &mut [f64]) {
+        let (l, d) = packed.split_at(self.0.len());
+        let terms = self.0.iter().zip(l);
+        for (&[i, j], &v) in terms.clone() {
+            x[i as usize] -= v * x[j as usize];
+        }
+        for (v, &scale) in x.iter_mut().zip(d) {
+            *v *= scale;
+        }
+        // Each earlier row appears at most once in a reach. Reversing
+        // the edges therefore preserves the order of every L^T sum.
+        for (&[i, j], &v) in terms.rev() {
+            x[j as usize] -= v * x[i as usize];
+        }
+    }
+}
+
 struct CompiledInterior {
+    updates: Option<TriangularUpdates>,
     short_rows: Option<ShortRows>,
     origins: Option<NetOrigins>,
     // A block belongs exclusively to one worker during a build. Only
@@ -2011,6 +2096,7 @@ impl Block {
             matrix.freeze();
             // For symmetric G and C, the sorted CSR stamps are also CSC
             // in exactly the same numeric order, even at cancellation.
+            let mut updates = None;
             let spd = CscPattern::from_matrix(&matrix).ok().and_then(|map| {
                 if !self.ii.iter().zip(&map.csr_to_csc).all(|(s, &p)| {
                     let t = &self.ii[p];
@@ -2020,6 +2106,7 @@ impl Block {
                 }
                 let a = map.pattern;
                 let plan = ldl_railless::Plan::build_interior(n, &a.col_ptr, &a.row_idx).ok()?;
+                updates = TriangularUpdates::bind(&a, &plan);
                 let ws = LdlWorkspace::new(&plan);
                 Some((plan, ws))
             });
@@ -2034,6 +2121,7 @@ impl Block {
                 (matrix, slots)
             });
             self.sparse = Some(Box::new(CompiledInterior {
+                updates,
                 short_rows: spd.as_ref().and_then(|_| ShortRows::bind(&matrix)),
                 origins: None,
                 transpose,
@@ -2547,9 +2635,13 @@ impl InteriorFactor {
                 let compiled = block.sparse.as_ref().unwrap();
                 let ii = &values[..block.ii.len()];
                 let (lu, sums) = lu.split_at(plan.factor_nnz() + x.len());
+                let solve = |x: &mut [f64]| match &compiled.updates {
+                    Some(updates) => updates.solve(lu, x),
+                    None => plan.solve_packed(lu, x),
+                };
                 if let (Some(origins), Some(xb)) = (&compiled.origins, boundary) {
                     origins.center(ii, sums, xb, b, x, work);
-                    plan.solve_packed(lu, x);
+                    solve(x);
                     for (v, &origin) in x.iter_mut().zip(&*work) {
                         *v += origin;
                     }
@@ -2557,11 +2649,11 @@ impl InteriorFactor {
                     // Give the original system its ordinary solve in that case.
                     if !all_finite(x) {
                         x.copy_from_slice(b);
-                        plan.solve_packed(lu, x);
+                        solve(x);
                     }
                 } else {
                     x.copy_from_slice(b);
-                    plan.solve_packed(lu, x);
+                    solve(x);
                 }
                 return certify_spd(
                     &compiled.matrix,
@@ -2597,6 +2689,41 @@ mod tests {
         a.add(j, j, v);
         a.add(i, j, -v);
         a.add(j, i, -v);
+    }
+
+    #[test]
+    fn scheduled_updates_preserve_packed_ldl_order() -> Result<()> {
+        let n = 2_113;
+        let mut a = Matrix::new(n);
+        for i in 1..n {
+            branch(&mut a, i - 1, i, 1.);
+            if i >= 19 && i % 3 != 0 {
+                branch(&mut a, i - 19, i, 0.125);
+            }
+            a.add(i, i, 0.25);
+        }
+        a.freeze();
+        let pattern = CscPattern::from_matrix(&a)?.pattern;
+        let plan =
+            ldl_railless::Plan::build_interior(n, &pattern.col_ptr, &pattern.row_idx).unwrap();
+        let updates = TriangularUpdates::bind(&pattern, &plan).unwrap();
+        let mut workspace = LdlWorkspace::new(&plan);
+        let values: Vec<_> = (0..n)
+            .flat_map(|i| a.row(i).iter().map(|&(_, v)| v))
+            .collect();
+        plan.factor_into(&values, &mut workspace).unwrap();
+        let mut packed = Vec::new();
+        workspace.pack(&mut packed);
+        for mut rhs in [
+            vec![-0.; n],
+            (0..n).map(|i| ((i * 199) % 317) as f64 - 157.).collect(),
+        ] {
+            let mut reference = rhs.clone();
+            plan.solve_packed(&packed, &mut reference);
+            updates.solve(&packed, &mut rhs);
+            assert!(crate::sparse_lu::same_stamp(&rhs, &reference));
+        }
+        Ok(())
     }
 
     #[test]

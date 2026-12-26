@@ -1087,6 +1087,85 @@ struct HistoryTolerances {
     // index with its tolerance instead of rereading the optional value.
     rows: Vec<(usize, HistoryTolerance)>,
     caps: Vec<HistoryTolerance>,
+    electrical: Option<ElectricalStencil>,
+}
+
+// In a purely electrical stencil the current floor is shared by all
+// slots. Store only the per-slot charge scales and addresses in the hot
+// stream. Keep the general tolerances for cold and repaired histories.
+#[derive(Debug)]
+struct ElectricalStencil {
+    flow: f64,
+    rows: Vec<(usize, f64, Option<f64>)>,
+    caps: Vec<(Node, Node, f64, f64)>,
+}
+
+impl ElectricalStencil {
+    fn bind(
+        c: &Circuit,
+        plan: &crate::circuit::HistoryLte,
+        rows: &[(usize, HistoryTolerance)],
+        caps: &[HistoryTolerance],
+    ) -> Option<Self> {
+        if rows.len() + caps.len() < 4 * CHUNK_ROWS {
+            return None;
+        }
+        let flow = c.current_tolerance();
+        let common = |tol: &HistoryTolerance| match *tol {
+            HistoryTolerance::Storage {
+                absolute: 0.,
+                flow: f,
+                reference,
+                electrical: true,
+            } if f == flow => Some((reference, None)),
+            HistoryTolerance::Capacitor {
+                absolute: 0.,
+                flow: f,
+                reference,
+                electrical: true,
+                resolution,
+            } if f == flow => Some((reference, Some(resolution))),
+            _ => None,
+        };
+        let rows = rows
+            .iter()
+            .map(|(i, tol)| {
+                let (reference, resolution) = common(tol)?;
+                Some((*i, reference, resolution))
+            })
+            .collect::<Option<_>>()?;
+        let caps = plan
+            .caps
+            .iter()
+            .zip(caps)
+            .map(|(&(p, n, cap, _), tol)| {
+                let (reference, resolution) = common(tol)?;
+                resolution?;
+                Some((p, n, cap, reference))
+            })
+            .collect::<Option<_>>()?;
+        Some(Self { flow, rows, caps })
+    }
+
+    #[inline]
+    fn tolerance(&self, reference: f64, resolution: Option<f64>) -> HistoryTolerance {
+        let flow = self.flow;
+        match resolution {
+            Some(resolution) => HistoryTolerance::Capacitor {
+                absolute: 0.,
+                flow,
+                reference,
+                electrical: true,
+                resolution,
+            },
+            None => HistoryTolerance::Storage {
+                absolute: 0.,
+                flow,
+                reference,
+                electrical: true,
+            },
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1760,7 +1839,9 @@ fn measure_stencil<const DD3: bool, I: Iterator<Item = (LteScore, Differences)>>
                         out[slot] = diff;
                         if score > peak {
                             winner = i;
+                            return Continue(score);
                         }
+                        return Continue(peak);
                     }
                     Continue(peak.max(score))
                 });
@@ -4496,6 +4577,11 @@ impl Simulator {
         (mid, mut screen, workers): (&mut [f64], Option<&mut RingingRows>, usize),
     ) -> Result<()> {
         let c = &self.circuit;
+        let grain = if workers > 1 && mid.len() >= 4 * CHUNK_ROWS && c.active_spans().is_none() {
+            CHUNK_ROWS / 2
+        } else {
+            CHUNK_ROWS
+        };
         let prev_h = self.time - old.time;
         // Reduced Gear skips the ringing check. With a full stencil there
         // are no restart currents and damping always limits curvature.
@@ -4505,7 +4591,7 @@ impl Simulator {
             && self.reduced_step_control()
             && self.controller.charge_history.len() == 2
         {
-            return crate::linear::parallel_chunks(mid, CHUNK_ROWS, workers, |base, rows| {
+            return crate::linear::parallel_chunks(mid, grain, workers, |base, rows| {
                 let fill = |base: usize, rows: &mut [f64]| {
                     for (offset, out) in rows.iter_mut().enumerate() {
                         let i = base + offset;
@@ -4539,7 +4625,7 @@ impl Simulator {
             // Only physical rows have turn candidates. Give each chunk
             // exactly its own portion, including a possible empty tail.
             let mut candidates = plan.candidates.as_mut_slice();
-            let jobs = mid.chunks_mut(CHUNK_ROWS).map(|rows| {
+            let jobs = mid.chunks_mut(grain).map(|rows| {
                 let n = rows.len().min(candidates.len());
                 let (flags, rest) = std::mem::take(&mut candidates).split_at_mut(n);
                 candidates = rest;
@@ -4547,7 +4633,7 @@ impl Simulator {
             });
             let meta = (&plan.floors[..], &plan.plate[..], &plan.kinds[..]);
             return crate::linear::parallel_indexed_jobs(jobs, workers, |chunk, (rows, flags)| {
-                let start = chunk * CHUNK_ROWS;
+                let start = chunk * grain;
                 let fill = |start, rows: &mut [f64], flags: &mut [u8]| {
                     let n = rows.len() / 4 * 4;
                     let (head, tail) = flags.split_at_mut(n.min(flags.len()));
@@ -5845,24 +5931,30 @@ impl Simulator {
                     }
                     let tolerances = match cache {
                         Some(t) if Arc::ptr_eq(&t.topology, &c.topology) && t.atol == atol => t,
-                        _ => cache.insert(HistoryTolerances {
-                            topology: c.topology.clone(),
-                            atol,
-                            rows: plan
+                        _ => {
+                            let rows: Vec<_> = plan
                                 .rows
                                 .iter()
                                 .map(|&(i, cap)| {
                                     (i, HistoryTolerance::new(c, i, cap, &self.config))
                                 })
-                                .collect(),
-                            caps: plan
+                                .collect();
+                            let caps: Vec<_> = plan
                                 .caps
                                 .iter()
                                 .map(|&(_, _, cap, i)| {
                                     HistoryTolerance::new(c, i, Some(cap), &self.config)
                                 })
-                                .collect(),
-                        }),
+                                .collect();
+                            let electrical = ElectricalStencil::bind(c, plan, &rows, &caps);
+                            cache.insert(HistoryTolerances {
+                                topology: c.topology.clone(),
+                                atol,
+                                rows,
+                                caps,
+                                electrical,
+                            })
+                        }
                     };
                     // TRAL can repair the start charge alone, without
                     // returning a replacement for the two older samples.
@@ -5887,7 +5979,47 @@ impl Simulator {
                     scratch.lte.history_mult = smooth_mx.then_some(MX_CHARGE_TRTOL_MULT);
                     // Select once per trial. Even a chunk straddling the split
                     // can stream both lag slices without per-slot indexing.
-                    if cached {
+                    if let Some(packed) = tolerances.electrical.as_ref().filter(|_| cached) {
+                        let storage = |range: Range<usize>| {
+                            let lag = &scratch.accepted_dd3[range.clone()];
+                            let rows = &packed.rows[range.start.min(split)..range.end.min(split)];
+                            let caps = &packed.caps[range.start.saturating_sub(split)
+                                ..range.end.saturating_sub(split)];
+                            let (row_lag, cap_lag) = lag.split_at(rows.len());
+                            rows.iter()
+                                .zip(row_lag)
+                                .map(|(&(i, reference, resolution), &d)| {
+                                    score(
+                                        i,
+                                        [qe[i], q[i]],
+                                        &packed.tolerance(reference, resolution),
+                                        d,
+                                    )
+                                })
+                                .chain(caps.iter().zip(cap_lag).map(
+                                    |(&(p, n, cap, reference), &d)| {
+                                        let row = if p == crate::GROUND { n.0 } else { p.0 };
+                                        let pair =
+                                            [charge(&last, p, n, cap), charge(&first, p, n, cap)];
+                                        score(
+                                            row,
+                                            pair,
+                                            &packed.tolerance(reference, Some(cap.abs() * atol)),
+                                            d,
+                                        )
+                                    },
+                                ))
+                        };
+                        measure_stencil::<true, _>(
+                            &mut scratch.lte,
+                            entries,
+                            workers,
+                            storage,
+                            ports,
+                            boundary,
+                            self.reduced_step_control(),
+                        )?
+                    } else if cached {
                         let storage = |range: Range<usize>| {
                             let lag = &scratch.accepted_dd3[range.clone()];
                             let (rows, caps) = slots(range);
@@ -8358,6 +8490,63 @@ mod charge_ledger_tests {
 mod ax_tests {
     use super::*;
     use crate::{CircuitBuilder, ReducedPreset, Source, GROUND};
+
+    #[test]
+    fn electrical_stencil_keeps_individual_capacitor_floors() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let p = b.node("p");
+        b.resistor(p, GROUND, 1.);
+        b.capacitor(p, GROUND, 1e-14);
+        let c = b.build()?;
+        let config = Config::default();
+        let plan = crate::circuit::HistoryLte {
+            rows: Box::default(),
+            caps: vec![(GROUND, p, 1e-14, p.0), (p, GROUND, 3e-15, p.0)].into(),
+        };
+        let mut rows: Vec<_> = (0..4 * CHUNK_ROWS)
+            .map(|j| {
+                (
+                    p.0,
+                    HistoryTolerance::new(&c, p.0, (j % 2 == 0).then_some(1e-14), &config),
+                )
+            })
+            .collect();
+        let caps: Vec<_> = plan
+            .caps
+            .iter()
+            .map(|&(_, _, cap, i)| HistoryTolerance::new(&c, i, Some(cap), &config))
+            .collect();
+        let packed = ElectricalStencil::bind(&c, &plan, &rows, &caps).unwrap();
+        for switching in [true, false] {
+            let rates = HistoryRates {
+                h: 3.125e-12,
+                rtol: 1e-4,
+                switching,
+                limit_bias: switching,
+                floor: Some(1e-20),
+            };
+            let check = |a: &HistoryTolerance, b: HistoryTolerance| {
+                for q in [0., 1e-19, 1e-14] {
+                    assert_eq!(
+                        a.rate(rates, q, 1e-13).to_bits(),
+                        b.rate(rates, q, 1e-13).to_bits()
+                    );
+                }
+            };
+            for ((_, tol), &(_, reference, resolution)) in rows.iter().zip(&packed.rows) {
+                check(tol, packed.tolerance(reference, resolution));
+            }
+            for (tol, &(_, _, cap, reference)) in caps.iter().zip(&packed.caps) {
+                check(
+                    tol,
+                    packed.tolerance(reference, Some(cap.abs() * config.atol)),
+                );
+            }
+        }
+        rows[0].1 = HistoryTolerance::Integrator(1e-18);
+        assert!(ElectricalStencil::bind(&c, &plan, &rows, &caps).is_none());
+        Ok(())
+    }
 
     #[test]
     fn wide_dd3_keeps_peak_ties_and_all_tral_failures_in_stencil_order() -> Result<()> {

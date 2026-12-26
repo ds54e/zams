@@ -5884,9 +5884,14 @@ impl StageSeed {
     ) -> Result<()> {
         use crate::linear::{parallel_chunks, CHUNK_ROWS};
         // A Schur complement can have few rows but many entries per row.
-        // Target 8192 entries or 2048 short rows per job. Never split a sum.
-        let chunks = (self.values.len() / (4 * CHUNK_ROWS)).max(1);
-        let grain = (rhs.len() / chunks).clamp(128, CHUNK_ROWS);
+        // Dispatch short, wide operators by work rather than dimension.
+        // Each job owns whole dot products, even on a dense border.
+        let chunks = if self.values.len() >= 4 * CHUNK_ROWS {
+            self.values.len() / CHUNK_ROWS
+        } else {
+            1
+        };
+        let grain = (rhs.len() / chunks).clamp(64, CHUNK_ROWS);
         parallel_chunks(rhs, grain, workers, |start, rows| {
             let end = start + rows.len();
             let diagonal = (!self.diag.is_empty()).then(|| &self.diag[start..end]);
@@ -6076,6 +6081,7 @@ struct ReducedNewton {
     // Consecutive row-major G_ii, C_ii pairs in device order. A zero
     // width in private_offsets denotes a device without private equations.
     private_matrices: Vec<f64>,
+    five_private_rows: bool,
     scratch: osdi::ReducedScratch,
     // A second set of private factors lets stationary TRAL anchors
     // survive a step cutback. The live scratch always belongs to the live rung.
@@ -6834,6 +6840,7 @@ impl ReducedNewton {
             correction_rows,
             correction_atol,
             residual_scales,
+            five_private_rows: private_offsets.windows(2).all(|p| p[1] - p[0] == 5),
             private_offsets,
             expansion,
             private_matrices,
@@ -7759,24 +7766,44 @@ impl ReducedNewton {
                     });
                 // Reborrow the two changing vectors without following a
                 // separate heap allocation for each device's fixed stamp.
-                let mut matrices = self.private_matrices.as_slice();
-                inputs.extend(self.private_offsets.windows(2).map(|pair| {
-                    let rows = pair[0]..pair[1];
-                    let n = rows.len();
-                    if n == 0 {
-                        return None;
-                    }
-                    let (stamp, rest) = matrices.split_at(2 * n * n);
-                    matrices = rest;
-                    let (g_ii, c_ii) = stamp.split_at(n * n);
-                    Some(osdi::PrivateStep {
-                        x: &self.private_x[rows.clone()],
-                        sources: &sources[rows],
-                        g_ii,
-                        c_ii,
-                    })
-                }));
-                debug_assert!(matrices.is_empty());
+                if self.five_private_rows {
+                    // The five-row tape consumes two 5x5 stamps per device.
+                    // Walk all three streams in lockstep without loading
+                    // offsets or computing variable strides in each pass.
+                    let biases = self.private_x.as_chunks::<5>().0;
+                    let rhs = sources.as_chunks::<5>().0;
+                    let blocks = self.private_matrices.as_chunks::<50>().0;
+                    inputs.extend(biases.iter().zip(rhs).zip(blocks).map(
+                        |((x, sources), stamp)| {
+                            let (g_ii, c_ii) = stamp.split_at(25);
+                            Some(osdi::PrivateStep {
+                                x,
+                                sources,
+                                g_ii,
+                                c_ii,
+                            })
+                        },
+                    ));
+                } else {
+                    let mut matrices = self.private_matrices.as_slice();
+                    inputs.extend(self.private_offsets.windows(2).map(|pair| {
+                        let rows = pair[0]..pair[1];
+                        let n = rows.len();
+                        if n == 0 {
+                            return None;
+                        }
+                        let (stamp, rest) = matrices.split_at(2 * n * n);
+                        matrices = rest;
+                        let (g_ii, c_ii) = stamp.split_at(n * n);
+                        Some(osdi::PrivateStep {
+                            x: &self.private_x[rows.clone()],
+                            sources: &sources[rows],
+                            g_ii,
+                            c_ii,
+                        })
+                    }));
+                    debug_assert!(matrices.is_empty());
+                }
                 let (limited, _) = self
                     .native
                     .evaluate_and_stamp_reduced(
@@ -9311,11 +9338,27 @@ impl FlowRows {
             .zip(scale)
             .zip(self.offsets[start..].windows(2))
         {
-            let (mut current, mut magnitude) = (0., 0.);
-            for &(c, d, g) in &self.terms[pair[0]..pair[1]] {
+            let mut current = 0.;
+            let mut magnitude = 0.;
+            let mut add = |&(c, d, g): &(Node, Node, f64)| {
                 let v = g * (voltage(x, c) - voltage(x, d));
                 current += v;
                 magnitude += v.abs();
+            };
+            // Taps and junctions in extracted nets usually have one to
+            // three pins. Preserve the initial +0 and the card order.
+            match &self.terms[pair[0]..pair[1]] {
+                [a] => add(a),
+                [a, b] => {
+                    add(a);
+                    add(b);
+                }
+                [a, b, c] => {
+                    add(a);
+                    add(b);
+                    add(c);
+                }
+                terms => terms.iter().for_each(add),
             }
             *f = current;
             *s = magnitude;
@@ -9538,25 +9581,26 @@ fn flow_chunks(
     scale: &mut [f64],
     tails: &mut InjectionTails,
     workers: usize,
+    grain: usize,
     (builtin, total): (&mut [f64], &mut [f64]),
     visit: impl Fn(usize, &mut [f64], &mut [f64], &mut [f64], &mut [f64], &mut [f64]) + Sync,
 ) {
-    use crate::linear::{parallel_jobs, workers_for, CHUNK_ROWS};
-    let lanes = workers_for(workers, r.len(), CHUNK_ROWS);
+    use crate::linear::{parallel_jobs, workers_for};
+    let lanes = workers_for(workers, r.len(), grain);
     if lanes == 1 {
         visit(0, r, scale, &mut tails.0, builtin, total);
         return;
     }
-    let mut low = tails.0.chunks_mut(CHUNK_ROWS);
-    let mut charges = builtin.chunks_mut(CHUNK_ROWS);
-    let mut totals = total.chunks_mut(CHUNK_ROWS);
+    let mut low = tails.0.chunks_mut(grain);
+    let mut charges = builtin.chunks_mut(grain);
+    let mut totals = total.chunks_mut(grain);
     let jobs = r
-        .chunks_mut(CHUNK_ROWS)
-        .zip(scale.chunks_mut(CHUNK_ROWS))
+        .chunks_mut(grain)
+        .zip(scale.chunks_mut(grain))
         .enumerate()
         .map(|(chunk, (r, scale))| {
             (
-                chunk * CHUNK_ROWS,
+                chunk * grain,
                 r,
                 scale,
                 low.next().unwrap_or_default(),
@@ -16800,12 +16844,20 @@ impl Circuit {
                 }
             }
         };
+        // A dense screen streams flow, scale, charge and history together.
+        // Keep the output tile small and distribute the expensive coupled
+        // plates across lanes. Each tile still owns complete KCL mask words.
+        let grain = if screened.is_some() && n >= 4 * CHUNK_ROWS {
+            CHUNK_ROWS / 4
+        } else {
+            CHUNK_ROWS
+        };
         // A reduced KCL screen has neither shorted pins nor floating
         // groups. Defer the branch pass to the worker that also adds the
         // native sample and checks this row, avoiding a second dispatch.
         if fused {
             let injections = &mut screen.as_mut().unwrap().0.injections;
-            injections.resize_with(n.div_ceil(CHUNK_ROWS), Vec::new);
+            injections.resize_with(n.div_ceil(grain), Vec::new);
             for chunk in injections.iter_mut() {
                 chunk.clear();
             }
@@ -16815,6 +16867,7 @@ impl Circuit {
                 scale,
                 tails,
                 workers,
+                grain,
                 (&mut [], &mut []),
                 |start, r, scale, low, _, _| initialize(start, r, scale, low),
             );
@@ -16825,7 +16878,7 @@ impl Circuit {
             if fused {
                 if row != GROUND {
                     let injections = &mut screen.as_mut().unwrap().0.injections;
-                    injections[row.0 / CHUNK_ROWS].push((row.0 % CHUNK_ROWS, v));
+                    injections[row.0 / grain].push((row.0 % grain, v));
                 }
                 return;
             }
@@ -17058,6 +17111,7 @@ impl Circuit {
                 scale,
                 tails,
                 workers,
+                grain,
                 (q, total),
                 |start, r, scale, low, q, total| {
                     if let (Some(native), Some(check)) = (native, screen.as_ref()) {
@@ -17077,7 +17131,7 @@ impl Circuit {
                                         &mut scale[span],
                                     );
                                 }
-                                for &(i, value) in &check.injections[start / CHUNK_ROWS] {
+                                for &(i, value) in &check.injections[start / grain] {
                                     r[i] += value;
                                     scale[i] += value.abs();
                                 }
@@ -17128,7 +17182,7 @@ impl Circuit {
                         }
                         if let Some(rows) = screened {
                             rows.initialize(start, x, r, scale);
-                            for &(i, value) in &check.injections[start / CHUNK_ROWS] {
+                            for &(i, value) in &check.injections[start / grain] {
                                 r[i] += value;
                                 scale[i] += value.abs();
                             }
@@ -20708,6 +20762,45 @@ mod reduced_stage_tests {
         let drive = 1. / 16384.;
         assert!(run(ax, 3, drive)?.1 < run(None, 3, drive)?.1);
         Ok(())
+    }
+
+    #[test]
+    fn short_flow_rows_keep_card_order_at_tile_boundaries() {
+        let n = 4 * crate::linear::CHUNK_ROWS + 3;
+        let x: Vec<_> = (0..n).map(|i| [-0., 1., -1., 0.125][i % 4]).collect();
+        let mut branches = Vec::new();
+        for i in 0..n {
+            for &g in &[1e25, -1e25, 1., 0.25][..i % 5] {
+                branches.push((Node(i), GROUND, Node(1), Node(2), g));
+            }
+        }
+        branches.push((Node(511), Node(512), Node(0), GROUND, -1.));
+        branches.push((Node(514), Node(514), Node(1), GROUND, 0.25));
+        let mut flow = vec![0.; n];
+        let mut scale = vec![0.; n];
+        for &(p, neg, a, b, g) in &branches {
+            let v = g * (voltage(&x, a) - voltage(&x, b));
+            inject(&mut flow, p, v);
+            inject(&mut flow, neg, -v);
+            inject(&mut scale, p, v.abs());
+            inject(&mut scale, neg, v.abs());
+        }
+        let rows = FlowRows::bind(n, &branches);
+        for workers in [1, 4, 8, 20] {
+            let mut r = vec![f64::NAN; n];
+            let mut s = r.clone();
+            flow_chunks(
+                &mut r,
+                &mut s,
+                &mut InjectionTails::default(),
+                workers,
+                crate::linear::CHUNK_ROWS / 4,
+                (&mut [], &mut []),
+                |start, r, s, _, _, _| rows.initialize(start, &x, r, s),
+            );
+            assert!(crate::sparse_lu::same_stamp(&flow, &r));
+            assert!(crate::sparse_lu::same_stamp(&scale, &s));
+        }
     }
 
     #[test]
