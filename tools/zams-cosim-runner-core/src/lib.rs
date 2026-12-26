@@ -20,6 +20,7 @@ mod standalone;
 mod typed;
 mod wire;
 pub mod wire_v4;
+pub mod wire_v4_batch;
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
