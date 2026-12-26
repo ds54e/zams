@@ -75,10 +75,16 @@ impl Parser<'_> {
                     cc = Some(match expr.parse::<f64>() {
                         Ok(value) => Coefficient::Constant(value),
                         Err(_) => {
-                            crate::expr::Expr::parse(&expr).map_err(|e| {
+                            let parsed = crate::expr::Expr::parse(&expr).map_err(|e| {
                                 error(format!("{origin}: invalid correlate cc: {e}"))
                             })?;
-                            Coefficient::Expression(expr)
+                            if parsed.independent(false) {
+                                Coefficient::Constant(parsed.constant_value().map_err(|_| {
+                                    error(format!("{origin}: non-finite correlate cc"))
+                                })?)
+                            } else {
+                                Coefficient::Expression(expr)
+                            }
                         }
                     });
                 }
@@ -116,7 +122,21 @@ impl Parser<'_> {
 // The empty path represents a parameter vector (shared process, or per-instance
 // mismatch). Explicit paths identify coordinates in cross-instance vectors.
 type Member = (String, String);
-type Graph<'a> = BTreeMap<Member, BTreeMap<Member, (f64, &'a SourceLine)>>;
+type Edges<'a> = BTreeMap<Member, (f64, &'a SourceLine)>;
+
+#[derive(Default)]
+struct Graph<'a> {
+    edges: BTreeMap<Member, Edges<'a>>,
+    unbound: BTreeSet<Member>,
+}
+
+fn member_name((path, name): &Member) -> String {
+    if path.is_empty() {
+        name.clone()
+    } else {
+        format!("{path}.{name}")
+    }
+}
 
 fn member_key<'a>(base: DrawKey<'a>, path: Option<&str>, (p, n): &Member) -> DrawKey<'a> {
     let base = base.named("correlate");
@@ -127,18 +147,36 @@ fn member_key<'a>(base: DrawKey<'a>, path: Option<&str>, (p, n): &Member) -> Dra
 }
 
 impl Correlation {
-    fn connect<'a>(&'a self, graph: &mut Graph<'a>, members: &[Member], cc: f64) -> Result<()> {
+    fn connect<'a>(
+        &'a self,
+        graph: &mut Graph<'a>,
+        members: &[Member],
+        cc: Option<f64>,
+    ) -> Result<()> {
+        let Some(cc) = cc else {
+            graph.unbound.extend(members.iter().cloned());
+            return Ok(());
+        };
+        // The variance of the sum of an equicorrelated list cannot be negative.
+        if members.len() > 2 && cc < -1. / (members.len() - 1) as f64 {
+            return Err(error(format!(
+                "{}: non-PSD correlation matrix: cc={cc} for {} members",
+                self.origin,
+                members.len()
+            )));
+        }
         for (i, a) in members.iter().enumerate() {
             for b in &members[..i] {
                 for (from, to) in [(a, b), (b, a)] {
-                    let edges = graph.entry(from.clone()).or_default();
-                    if let Some((old, _)) = edges.insert(to.clone(), (cc, &self.origin)) {
-                        if old != cc {
-                            return Err(error(format!(
-                                "{}: conflicting correlate cc for {a:?} and {b:?}",
-                                self.origin
-                            )));
-                        }
+                    let edges = graph.edges.entry(from.clone()).or_default();
+                    let (old, first) = edges.entry(to.clone()).or_insert((cc, &self.origin));
+                    if *old != cc {
+                        return Err(error(format!(
+                            "{}: conflicting correlate cc for [{}, {}] (first at {first})",
+                            self.origin,
+                            member_name(b),
+                            member_name(a)
+                        )));
                     }
                 }
             }
@@ -179,17 +217,16 @@ impl Default for Plan {
 
 impl Plan {
     fn compile(laws: &BTreeMap<String, Laws>, declarations: Vec<Correlation>) -> Result<Self> {
+        // Validate selectors, literal pairs and complete components even on
+        // nominal reads where no trial will ever bind an expression.
+        let compiled = Compiled::compile(laws, &declarations, |_| Ok(None))?;
         if declarations
             .iter()
             .any(|d| matches!(d.cc, Coefficient::Expression(_)))
         {
             Ok(Self::Parameterized(declarations))
         } else {
-            Ok(Self::Fixed(Arc::new(Compiled::compile(
-                laws,
-                &declarations,
-                |_| unreachable!(),
-            )?)))
+            Ok(Self::Fixed(Arc::new(compiled)))
         }
     }
 
@@ -197,11 +234,11 @@ impl Plan {
         &self,
         laws: &BTreeMap<String, Laws>,
         bound: &RefCell<Option<Arc<Compiled>>>,
-        eval: impl FnMut(&str) -> Result<f64>,
+        mut eval: impl FnMut(&str) -> Result<f64>,
     ) -> Result<()> {
         if let Self::Parameterized(declarations) = self {
             if bound.borrow().is_none() {
-                let compiled = Compiled::compile(laws, declarations, eval)?;
+                let compiled = Compiled::compile(laws, declarations, |s| eval(s).map(Some))?;
                 *bound.borrow_mut() = Some(Arc::new(compiled));
             }
         }
@@ -229,10 +266,10 @@ impl Compiled {
     fn compile(
         laws: &BTreeMap<String, Laws>,
         declarations: &[Correlation],
-        mut eval: impl FnMut(&str) -> Result<f64>,
+        mut eval: impl FnMut(&str) -> Result<Option<f64>>,
     ) -> Result<Self> {
         let mut required = Required::new();
-        let mut graph = Graph::new();
+        let mut graph = Graph::default();
         let paths: BTreeSet<_> = declarations
             .iter()
             .filter_map(|c| c.devices.as_ref())
@@ -240,12 +277,12 @@ impl Compiled {
             .collect();
         for c in declarations {
             let cc = match &c.cc {
-                Coefficient::Constant(cc) => *cc,
+                Coefficient::Constant(cc) => Some(*cc),
                 Coefficient::Expression(expr) => {
                     eval(expr).map_err(|e| error(format!("{}: correlate cc: {e}", c.origin)))?
                 }
             };
-            if !(-1.0..=1.0).contains(&cc) {
+            if let Some(cc) = cc.filter(|v| !(-1.0..=1.0).contains(v)) {
                 return Err(error(format!(
                     "{}: non-PSD correlation matrix: cc={cc} outside [-1, 1]",
                     c.origin
@@ -293,7 +330,8 @@ impl Compiled {
                             required
                                 .entry(path.clone())
                                 .or_default()
-                                .insert(name.clone(), c.origin.clone());
+                                .entry(name.clone())
+                                .or_insert_with(|| c.origin.clone());
                             (path.clone(), name.clone())
                         })
                         .collect::<Vec<_>>();
@@ -331,26 +369,34 @@ struct Vector {
 
 impl Groups {
     fn compile(graph: Graph<'_>) -> Result<Self> {
+        let Graph { edges, unbound } = graph;
         let mut result = Self::default();
-        let mut remaining: BTreeSet<_> = graph.keys().collect();
+        let mut remaining: BTreeSet<_> = edges.keys().collect();
         while let Some(first) = remaining.pop_first() {
             let mut pending = vec![first];
             let mut members = Vec::new();
             while let Some(node) = pending.pop() {
                 members.push(node.clone());
-                pending.extend(graph[node].keys().filter(|n| remaining.remove(*n)));
+                pending.extend(edges[node].keys().filter(|n| remaining.remove(*n)));
+            }
+            // A missing symbolic edge is not a zero covariance. Only test
+            // these components after all their coefficients are known.
+            if members.iter().any(|m| unbound.contains(m)) {
+                continue;
             }
             members.sort();
-            let origin = graph[first].values().next().unwrap().1;
-            let lower = cholesky(members.len(), |i, j| {
-                graph[&members[i]].get(&members[j]).map_or(0., |e| e.0)
-            }).ok_or_else(|| {
-                let names = members.iter().map(|(path, name)| if path.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{path}.{name}")
-                }).collect::<Vec<_>>().join(", ");
-                error(format!("{origin}: non-PSD correlation matrix for [{names}] (not positive semidefinite)"))
+            let origin = edges[first]
+                .values()
+                .next()
+                .ok_or("empty correlation component")?
+                .1;
+            let lower = factor(members.len(), |i, j| {
+                edges[&members[i]].get(&members[j]).map_or(0., |e| e.0)
+            })
+            .map_err(|row| {
+                let names = members.iter().map(member_name).collect::<Vec<_>>().join(", ");
+                let failed = member_name(&members[row]);
+                error(format!("{origin}: non-PSD correlation matrix for [{names}] (not positive semidefinite at {failed})"))
             })?;
             for (i, (path, param)) in members.iter().enumerate() {
                 result
@@ -362,7 +408,7 @@ impl Groups {
             let correlations = members
                 .iter()
                 .map(|m| {
-                    graph[m]
+                    edges[m]
                         .iter()
                         .map(|(other, &(cc, _))| (other.clone(), cc))
                         .collect()
@@ -425,19 +471,44 @@ pub(crate) fn cholesky(
     n: usize,
     off_diagonal: impl Fn(usize, usize) -> f64,
 ) -> Option<Vec<Vec<f64>>> {
-    let corr = |i, j| if i == j { 1. } else { off_diagonal(i, j) };
+    factor(n, off_diagonal).ok()
+}
+
+// Report the failing row in canonical member order. The diagonal is
+// implicit and even the perfect-correlation path reads only the lower half.
+fn factor(
+    n: usize,
+    off_diagonal: impl Fn(usize, usize) -> f64,
+) -> std::result::Result<Vec<Vec<f64>>, usize> {
+    let corr = |i: usize, j: usize| {
+        if i == j {
+            1.
+        } else {
+            off_diagonal(i.max(j), i.min(j))
+        }
+    };
     let tol = 8. * f64::EPSILON * n as f64;
     let mut lower: Vec<Vec<f64>> = Vec::with_capacity(n);
     for i in 0..n {
         // Perfectly correlated coordinates must share the same draw exactly.
         // Factoring the second row independently can leave a spurious pivot
         // of order sqrt(epsilon), even for identical correlation rows.
-        if let Some((j, sign)) = (0..i).find_map(|j| {
+        let mut perfect = None;
+        for j in 0..i {
             let cc = corr(i, j);
-            (cc.abs() == 1.).then_some((j, cc))
-        }) {
-            if (0..n).any(|k| (corr(i, k) - sign * corr(j, k)).abs() > 1e-14) {
-                return None;
+            if !(-1.0..=1.0).contains(&cc) {
+                return Err(i);
+            }
+            if cc.abs() == 1. {
+                perfect = Some((j, cc));
+                break;
+            }
+        }
+        if let Some((j, sign)) = perfect {
+            // This compares input coefficients, before any factorization
+            // roundoff. Copying a row must not erase a distinct covariance.
+            if (0..n).any(|k| corr(i, k) != sign * corr(j, k)) {
+                return Err(i);
             }
             let mut row: Vec<_> = lower[j].iter().map(|v| sign * v).collect();
             row.resize(i + 1, 0.);
@@ -454,7 +525,7 @@ pub(crate) fn cholesky(
             // covariance. Do not divide a rounding residual by it.
             let value = if other[j] <= tol {
                 if residual.abs() > tol {
-                    return None;
+                    return Err(i);
                 }
                 0.
             } else {
@@ -467,12 +538,12 @@ pub(crate) fn cholesky(
             pivot = residual_variance(&lower, &row, &corr, tol);
         }
         if !pivot.is_finite() || pivot < -tol {
-            return None;
+            return Err(i);
         }
         row.push(pivot.max(0.).sqrt());
         lower.push(row);
     }
-    Some(lower)
+    Ok(lower)
 }
 
 #[derive(Default)]
@@ -1012,6 +1083,27 @@ mod tests {
         }
         assert!(retried);
         Ok(())
+    }
+
+    #[test]
+    fn factor_checks_coefficients_before_rounding_or_copying_a_row() {
+        for cc in [
+            1_f64.next_up(),
+            (-1_f64).next_down(),
+            f64::INFINITY,
+            f64::NAN,
+        ] {
+            assert!(cholesky(2, |_, _| cc).is_none());
+            assert!(cholesky(3, |i, j| {
+                assert!(i > j);
+                if (i, j) == (2, 1) {
+                    cc
+                } else {
+                    1.
+                }
+            })
+            .is_none());
+        }
     }
 
     #[test]
