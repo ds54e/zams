@@ -359,6 +359,36 @@ fn binary_input_is_rejected_without_breaking_legacy_comments() {
 }
 
 #[test]
+fn legacy_comments_do_not_relax_utf8_for_spice_node_names() {
+    let b = Bench::new();
+    for (name, site) in [("case.sp", "case.sp:3:"), ("part.inc", "part.inc:1:")] {
+        let header = if name == "case.sp" {
+            &b"caf\xe9\r\n* 25\xb0C\r"[..]
+        } else {
+            b.deck(".include part.inc\n.op");
+            b"\xef\xbb\xbf"
+        };
+        for &marker in b"#!$" {
+            let write = |suffix: &[u8]| {
+                let mut data = header.to_vec();
+                data.extend_from_slice(b"V1 ");
+                data.push(marker);
+                data.extend_from_slice(suffix);
+                data.extend_from_slice(b" 0 1 ; 25\xb0C\r");
+                if name == "case.sp" {
+                    data.extend_from_slice(b".op\n");
+                }
+                fs::write(b.0.join(name), data).unwrap();
+            };
+            write(b"bad\xff");
+            reject(&b, &[site, "UTF-8"]);
+            write("okÿ".as_bytes());
+            assert!(report(&b, LOADERS[0], 0).contains("okÿ"));
+        }
+    }
+}
+
+#[test]
 fn malformed_names_are_rejected_after_eager_and_deferred_selection() {
     let b = Bench::new();
     let part = b.0.join("devices.inc");

@@ -2172,7 +2172,7 @@ impl Cards {
 
     fn read_root(&mut self, path: &Path, cache: &mut CardCache) -> Result<()> {
         self.inputs.insert(path.to_owned());
-        let header = crate::spectre::spice_alter_header(cache.source(path)?)
+        let header = crate::spectre::spice_alter_header(cache.read_source(path, true)?)
             .or_else(|| spice_function_header(self.invocation, path, cache));
         let src = cache.source(path)?;
         let batch = if header.is_none() {
@@ -2450,6 +2450,10 @@ impl CardCache {
     }
 
     fn source(&mut self, path: &Path) -> Result<&Arc<String>> {
+        self.read_source(path, false)
+    }
+
+    fn read_source(&mut self, path: &Path, root: bool) -> Result<&Arc<String>> {
         Ok(match self.sources.entry(path.to_owned()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
@@ -2457,7 +2461,20 @@ impl CardCache {
                     Some(sources) => sources.load(path),
                     None => Self::snapshot(path, |_| {}),
                 }
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+                .map_err(|e| {
+                    if let Some(bad) = e.get_ref().and_then(|cause| {
+                        cause.downcast_ref::<crate::source_text::InvalidSourceLine>()
+                    }) {
+                        let context = if root && bad.line == 1 {
+                            "SPICE title: "
+                        } else {
+                            ""
+                        };
+                        format!("{}:{}: {context}{}", path.display(), bad.line, bad.error)
+                    } else {
+                        format!("{}: {e}", path.display())
+                    }
+                })?;
                 self.disk.hashes.insert(path.to_owned(), hash);
                 entry.insert(src)
             }

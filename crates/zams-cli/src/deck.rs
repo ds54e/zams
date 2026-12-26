@@ -1450,10 +1450,11 @@ fn ambiguous_encoding(text: &str) -> bool {
 
 // SourceText also accepts single-byte text in titles and comments. Once
 // decoded, e.g. byte FF and UTF-8 C3 BF have identical spelling. Check the
-// original encoding only for ambiguous cards, once per source in this pass.
+// original encoding only for ambiguous cards. A source may be used both
+// as a root with a title and as an include starting on line one.
 #[derive(Default)]
 struct SpiceText {
-    verified: BTreeSet<Arc<Path>>,
+    verified: BTreeSet<(Arc<Path>, bool)>,
 }
 
 impl SpiceText {
@@ -1464,16 +1465,36 @@ impl SpiceText {
             );
         }
         let Some(at) = at else { return Ok(()) };
-        if ambiguous_encoding(text) && self.verified.insert(at.file.clone()) {
-            use std::io::{BufRead, BufReader};
-            let mut reader = BufReader::new(source_text::open_input_file(&at.file)?);
-            let mut buf = String::new();
-            while reader
-                .read_line(&mut buf)
-                .map_err(|e| format!("{at}: expected UTF-8 SPICE cards: {e}"))?
-                != 0
-            {
-                buf.clear();
+        let first_card = at.line == 1;
+        if ambiguous_encoding(text) && self.verified.insert((at.file.clone(), first_card)) {
+            let mut reader = source_text::SourceText::load(&at.file)?;
+            let (mut raw, mut previous) = (String::new(), String::new());
+            for line in 1.. {
+                let (len, utf8) = reader
+                    .read_line_with_utf8_prefix(&mut raw, u64::MAX)
+                    .map_err(|e| format!("{}:{line}: {e}", at.file.display()))?;
+                if len == 0 {
+                    break;
+                }
+                if line == 1 && !first_card {
+                    continue;
+                }
+                let card = crate::cards::physical_card(&raw, Some(&previous));
+                if card.is_empty() || card.starts_with('*') {
+                    continue;
+                }
+                // A waveform comment marker such as '#' can be part of a SPICE node.
+                let card_end = raw.len() - raw.trim_start().len() + card.len();
+                if utf8 < card_end {
+                    return Err(format!(
+                        "{}:{line}: expected UTF-8 SPICE cards",
+                        at.file.display()
+                    )
+                    .into());
+                }
+                if !card.starts_with('+') {
+                    std::mem::swap(&mut raw, &mut previous);
+                }
             }
         }
         Ok(())

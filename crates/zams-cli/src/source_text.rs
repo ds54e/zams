@@ -203,37 +203,70 @@ pub struct SourceText<R = BufReader<File>> {
     first: bool,
 }
 
+/// Snapshot validation can fail before the parser has any source locations.
+#[derive(Debug)]
+pub struct InvalidSourceLine {
+    pub line: usize,
+    pub error: io::Error,
+}
+
+impl std::fmt::Display for InvalidSourceLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "line {}: {}", self.line, self.error)
+    }
+}
+
+impl std::error::Error for InvalidSourceLine {}
+
+fn check_snapshot(bytes: &[u8], first: bool) -> io::Result<()> {
+    if check_text(bytes).is_ok() && std::str::from_utf8(bytes).is_ok() {
+        return Ok(());
+    }
+    // Locate legacy bytes and errors in the original snapshot. Match the
+    // stream reader's CR, LF and CRLF boundaries without copying records.
+    let mut line = 0;
+    let mut after_cr = false;
+    for record in bytes.split_inclusive(|b| matches!(b, b'\r' | b'\n')) {
+        let crlf = after_cr && record == b"\n";
+        after_cr = record.ends_with(b"\r");
+        if crlf {
+            continue;
+        }
+        line += 1;
+        check_record(record, first && line == 1)
+            .map_err(|error| io::Error::new(error.kind(), InvalidSourceLine { line, error }))?;
+    }
+    Ok(())
+}
+
 // Legacy decks, PWL, Touchstone and PEX files can contain printable Latin-1
 // in titles and comments, even after a UTF-8 signature. Don't reinterpret
 // malformed device cards or binary signatures as Latin-1 identifiers.
-fn check_source(bytes: &[u8], first: bool) -> io::Result<()> {
+fn check_record(bytes: &[u8], first: bool) -> io::Result<()> {
     check_text(bytes)?;
-    if std::str::from_utf8(bytes).is_ok() {
+    let line = bytes
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(bytes)
+        .trim_ascii_start();
+    let Err(error) = std::str::from_utf8(line) else {
         return Ok(());
-    }
-    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    for (i, line) in bytes.split(|b| matches!(b, b'\r' | b'\n')).enumerate() {
-        let line = line.trim_ascii_start();
-        let Err(error) = std::str::from_utf8(line) else {
-            continue;
-        };
-        let prefix = &line[..error.valid_up_to()];
-        let title = first && i == 0 && prefix.first().is_some_and(u8::is_ascii_alphabetic);
-        let comment = prefix.starts_with(b"*")
-            || prefix
-                .split(u8::is_ascii_whitespace)
-                .any(|word| matches!(word, [b'!' | b'#' | b';' | b'$', ..] | [b'/', b'/', ..]));
-        // A single incomplete UTF-8 sequence can span several Latin-1 bytes.
-        if !(title || comment)
-            || line
-                .utf8_chunks()
-                .any(|chunk| chunk.invalid().iter().any(|&b| b < 0xa0))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "stream did not contain valid UTF-8",
-            ));
-        }
+    };
+    let prefix = &line[..error.valid_up_to()];
+    let title = first && prefix.first().is_some_and(u8::is_ascii_alphabetic);
+    let comment = prefix.starts_with(b"*")
+        || prefix
+            .split(u8::is_ascii_whitespace)
+            .any(|word| matches!(word, [b'!' | b'#' | b';' | b'$', ..] | [b'/', b'/', ..]));
+    // A single incomplete UTF-8 sequence can span several Latin-1 bytes.
+    if !(title || comment)
+        || line
+            .utf8_chunks()
+            .any(|chunk| chunk.invalid().iter().any(|&b| b < 0xa0))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        ));
     }
     Ok(())
 }
@@ -277,7 +310,7 @@ impl SourceText {
         if !self.reader.fill_buf()?.is_empty() {
             return Err(too_large());
         }
-        check_source(&bytes, self.first)?;
+        check_snapshot(&bytes, self.first)?;
         Ok(bytes)
     }
 
@@ -295,14 +328,16 @@ impl SourceText {
                 }
             }
         }
-        Self::decode_record(bytes, true)
+        Self::decode_record(bytes, true).0
     }
 
-    fn decode_record(mut bytes: Vec<u8>, first: bool) -> String {
+    fn decode_record(mut bytes: Vec<u8>, first: bool) -> (String, usize) {
         if first && bytes.starts_with(b"\xef\xbb\xbf") {
             bytes.drain(..3);
         }
-        String::from_utf8(bytes).unwrap_or_else(|e| {
+        let mut utf8 = bytes.len();
+        let text = String::from_utf8(bytes).unwrap_or_else(|e| {
+            utf8 = e.utf8_error().valid_up_to();
             // A legacy symbol in a comment must not corrupt UTF-8 names
             // elsewhere in the snapshot or change their source locations.
             let mut text = String::with_capacity(e.as_bytes().len());
@@ -311,7 +346,8 @@ impl SourceText {
                 text.extend(chunk.invalid().iter().copied().map(char::from));
             }
             text
-        })
+        });
+        (text, utf8)
     }
 
     pub fn from_bytes(bytes: &[u8]) -> SourceText<&[u8]> {
@@ -326,6 +362,17 @@ impl<R: BufRead> SourceText<R> {
     /// Read one physical line. The limit and returned length include the
     /// original terminator and any leading signature, even across buffers.
     pub fn read_line(&mut self, line: &mut String, limit: u64) -> io::Result<usize> {
+        self.read_line_with_utf8_prefix(line, limit)
+            .map(|(len, _)| len)
+    }
+
+    /// Also return the length of the valid UTF-8 prefix after BOM removal.
+    /// A dialect can then apply its own comment syntax to legacy bytes.
+    pub fn read_line_with_utf8_prefix(
+        &mut self,
+        line: &mut String,
+        limit: u64,
+    ) -> io::Result<(usize, usize)> {
         // Reuse the caller's allocation, including for multi-million-line PEX.
         let mut bytes = std::mem::take(line).into_bytes();
         bytes.clear();
@@ -366,10 +413,11 @@ impl<R: BufRead> SourceText<R> {
             bytes.push(b'\n');
         }
         let len = bytes.len();
-        check_source(&bytes, self.first)?;
-        *line = SourceText::decode_record(bytes, self.first);
+        check_record(&bytes, self.first)?;
+        let (text, utf8) = SourceText::decode_record(bytes, self.first);
+        *line = text;
         self.first = false;
-        Ok(len)
+        Ok((len, utf8))
     }
 }
 
