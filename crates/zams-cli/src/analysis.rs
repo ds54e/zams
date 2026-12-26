@@ -646,7 +646,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
             &[]
         },
         if command == "mc" && !mc_cosim {
-            &["-o"][..]
+            &["-o", zams_cli::mfmc_driver::BUDGET_FLAG][..]
         } else {
             &[]
         },

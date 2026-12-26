@@ -196,6 +196,48 @@ impl<'a> ScalarRequest<'a> {
         ))
     }
 
+    pub(super) fn transient(
+        &self,
+        deck: &LoadedDeck,
+        c: Circuit,
+        measures: &mut [Reading],
+        run: u64,
+        counters: &mut Option<PhaseCounters>,
+        fidelity: Option<Fidelity>,
+    ) -> Result<zams_solve::Simulator> {
+        let resistances = deck.resistances(&c)?;
+        let (_, stop) = deck.tran.ok_or("missing .tran")?;
+        let (mut config, _) =
+            crate::sim::measurement_config(deck, &c, self.flags, stop).map_err(TrialInputError)?;
+        config.osdi_workers = 1;
+        config.white_noise_seed = config
+            .white_noise_seed
+            .map(|base| crate::sim::noise::trial_seed(base, run));
+        if let Some(tier) = fidelity {
+            tier.configure_steps(&mut config);
+        }
+        let mut sim = crate::sim::start_transient(deck, c, config, &resistances)?;
+        crate::measure::sample_state(measures, sim.time, &sim.x);
+        let jumps = crate::sim::prepare_transient(&mut sim, deck, &resistances)?;
+        let start = counters
+            .as_ref()
+            .map(|_| crate::sim::TransientStart::capture(&sim));
+        let result = crate::sim::advance(
+            &mut sim,
+            deck,
+            stop,
+            &jumps,
+            &resistances,
+            measures,
+            |_, _, _, _| Ok(()),
+        );
+        if let (Some(counts), Some(start)) = (counters, start) {
+            counts.merge(start.counts(&sim));
+        }
+        result?;
+        Ok(sim)
+    }
+
     pub(in crate::analysis) fn solve(
         &self,
         deck: &LoadedDeck,
@@ -285,39 +327,16 @@ impl<'a> ScalarRequest<'a> {
             probes.extend(measures.iter().map(Reading::value));
             return Ok(probes);
         }
+        if self.analysis == "tran" {
+            let sim = self.transient(deck, c, &mut measures, run, counters, None)?;
+            for (v, &n) in probes.iter_mut().zip(&nodes) {
+                *v = Some(sim.voltage(n));
+            }
+            probes.extend(measures.iter().map(Reading::value));
+            return Ok(probes);
+        }
         let resistances = deck.resistances(&c)?;
         match self.analysis {
-            "tran" => {
-                let (_, stop) = deck.tran.ok_or("missing .tran")?;
-                let (mut config, _) = crate::sim::measurement_config(deck, &c, self.flags, stop)
-                    .map_err(TrialInputError)?;
-                config.osdi_workers = 1;
-                config.white_noise_seed = config
-                    .white_noise_seed
-                    .map(|base| crate::sim::noise::trial_seed(base, run));
-                let mut sim = crate::sim::start_transient(deck, c, config, &resistances)?;
-                crate::measure::sample_state(&mut measures, sim.time, &sim.x);
-                let jumps = crate::sim::prepare_transient(&mut sim, deck, &resistances)?;
-                let start = counters
-                    .as_ref()
-                    .map(|_| crate::sim::TransientStart::capture(&sim));
-                let result = crate::sim::advance(
-                    &mut sim,
-                    deck,
-                    stop,
-                    &jumps,
-                    &resistances,
-                    &mut measures,
-                    |_, _, _, _| Ok(()),
-                );
-                if let (Some(counts), Some(start)) = (counters, start) {
-                    counts.merge(start.counts(&sim));
-                }
-                result?;
-                for (v, &n) in probes.iter_mut().zip(&nodes) {
-                    *v = Some(sim.voltage(n));
-                }
-            }
             "dc" | "op" => {
                 // Linear networks without switches have no DC history. Avoid
                 // replaying a growing prefix for those source lists.

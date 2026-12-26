@@ -3,6 +3,10 @@ pub(super) mod scalar;
 pub(super) mod summary;
 use super::*;
 use scalar::ScalarRequest;
+use zams_cli::mfmc_driver::{
+    CompletedSample, Fidelity, MfmcCircuitDriver, MfmcOutcome, BUDGET_FLAG,
+};
+use zams_solve::mfmc::{FallbackReason, MfmcConfig};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{fs::File, io::BufWriter, path::PathBuf};
@@ -518,6 +522,156 @@ fn mc_columns(table: &mut Table, mut columns: Vec<String>) -> Result<()> {
     table.columns(columns)
 }
 
+// zams mc --analysis tran --runs N --mfmc-budget B uses N paired
+// pilot draws and a budget of B sparse LU calls per corner. Only the solver
+// decides which fresh draws to use, including on a plain MC fallback.
+fn run_mfmc(
+    plan: &DeckPlan,
+    point: usize,
+    deck: &LoadedDeck,
+    flags: &Flags,
+    table: &mut Table,
+    spool: &Spool,
+    distribution: &Distribution,
+) -> Result<()> {
+    if required(flags, "--analysis")? != "tran" {
+        return Err("--mfmc-budget requires --analysis tran".into());
+    }
+    if spool.raw || !spool.specs.is_empty() || flags.get("--report").is_some_and(|v| v == "full") {
+        return Err(
+            "MFMC estimates one mean and cannot supply RAW, spec or full trial rows".into(),
+        );
+    }
+    let request = ScalarRequest::new("tran", deck, flags)?;
+    let labels = request.labels(deck);
+    let [label] = labels.as_slice() else {
+        return Err("MFMC requires exactly one probe or .meas tran".into());
+    };
+    let pilot = usize::try_from(count(flags, "--runs")?)?;
+    if pilot < 2 {
+        return Err("MFMC requires --runs of at least 2 for the paired pilot".into());
+    }
+    let budget = count(flags, BUDGET_FLAG)? as f64;
+    let driver = MfmcCircuitDriver {
+        config: MfmcConfig {
+            workers: spool.workers,
+            seed: distribution.seed,
+            ..MfmcConfig::new(pilot, budget)
+        },
+    };
+    let totals = table.counters.take().map(std::sync::Mutex::new);
+    let solve = |tier: Fidelity, id| -> Result<_> {
+        // Use the ordinary MC counters for deck, source and transient noise.
+        // Each tier gets an independent solver workspace, even for paired IDs.
+        let mut die = plan.point_for_run(point, id, &plan.models)?;
+        if let Some(((name, _, _), value)) = distribution.source.as_ref().zip(distribution.draw(id))
+        {
+            die.set_dc_source(name, value)?;
+        }
+        if request.labels(&die) != labels {
+            return Err("MFMC draw changed the measurement".into());
+        }
+        crate::soa::check_assertions(&die, crate::soa::Scope::Trial(id as usize))?;
+        let mut builder = die.builder()?;
+        tier.configure_builder(&mut builder)?;
+        let circuit = die.finish_circuit(builder)?;
+        let (nodes, mut readings) = request.bind(&die, &circuit)?;
+        let mut counters = totals.as_ref().map(|_| PhaseCounters::default());
+        let sim = request.transient(&die, circuit, &mut readings, id, &mut counters, Some(tier))?;
+        if let (Some(totals), Some(counts)) = (&totals, counters) {
+            totals.lock().unwrap().merge(counts);
+        }
+        let value = match (nodes.as_slice(), readings.as_slice()) {
+            ([node], []) => Some(sim.voltage(*node)),
+            ([], [reading]) => reading.value(),
+            _ => return Err("unexpected MFMC scalar count".into()),
+        };
+        let (_, stop) = die.tran.ok_or("missing .tran")?;
+        Ok(CompletedSample::new(&sim, stop, value)?)
+    };
+    let outcome = driver
+        .estimate(&[], |tier, id, _| {
+            solve(tier, id).map_err(|e| zams_api::AmsError::ProtocolViolation(e.to_string()))
+        })
+        .map_err(crate::outcome::execution)?;
+    table.counters = totals.map(|counts| counts.into_inner().unwrap());
+    write_mfmc(table, label, pilot, &outcome)
+}
+
+fn write_mfmc(table: &mut Table, label: &str, pilot: usize, outcome: &MfmcOutcome) -> Result<()> {
+    let json = table.json;
+    let missing = table.missing();
+    let (mode, reason) = match outcome {
+        MfmcOutcome::MultiFidelity(_) => ("mfmc", missing.to_owned()),
+        MfmcOutcome::StandardMcFallback { reason, .. } => {
+            let diagnostic = match reason {
+                FallbackReason::LowCorrelation {
+                    best_abs_rho,
+                    rho_min,
+                } => format!("pilot |rho| {best_abs_rho} below {rho_min}"),
+                FallbackReason::ConstantOracle => "constant reference in pilot".into(),
+                FallbackReason::ConstantControls => "constant control in pilot".into(),
+                FallbackReason::NoControl => "no control model".into(),
+                FallbackReason::NoFeasibleHierarchy => "no feasible control allocation".into(),
+                FallbackReason::InsufficientBudget => "insufficient control budget".into(),
+                FallbackReason::InsufficientGain { expected_speedup } => {
+                    format!("insufficient expected gain of {expected_speedup}x")
+                }
+            };
+            ("standard_mc_fallback", hb::quoted(&diagnostic, json))
+        }
+    };
+    let r = outcome.report();
+    let control = r.allocation.get(1);
+    table.columns(
+        [
+            "metric",
+            "mode",
+            "fallback_reason",
+            "pilot_pairs",
+            "high_samples",
+            "low_samples",
+            "pilot_rho",
+            "alpha",
+            "mean",
+            "standard_error",
+            "ci95_low",
+            "ci95_high",
+            "pilot_lu",
+            "total_lu",
+            "estimated_speedup",
+        ]
+        .map(String::from),
+    )?;
+    table.row_with(|out| {
+        write!(
+            out,
+            "{},{},{reason},{pilot},{},{},",
+            hb::quoted(label, json),
+            hb::quoted(mode, json),
+            r.allocation[0].samples,
+            control.map_or(0, |a| a.samples)
+        )
+        .unwrap();
+        write_numbers(
+            out,
+            [
+                Some(r.pilot[1].rho),
+                control.map(|a| a.alpha),
+                Some(r.mean),
+                Some(r.standard_error),
+                Some(r.ci95[0]),
+                Some(r.ci95[1]),
+                Some(r.pilot_cost),
+                Some(r.total_cost),
+                r.speedup,
+            ],
+            missing,
+        );
+    });
+    Ok(())
+}
+
 pub(super) fn run(
     plan: &DeckPlan,
     point: usize,
@@ -563,6 +717,10 @@ pub(super) fn run(
         {
             return Err(format!("MC --source {name} is also the .dc sweep axis").into());
         }
+    }
+    if flags.contains_key(BUDGET_FLAG) {
+        run_mfmc(plan, point, &deck, flags, table, spool, &distribution)?;
+        return Ok(Vec::new());
     }
     let axes = plan.template.scalar_axes();
     let runs = count(flags, "--runs")?;
@@ -788,6 +946,74 @@ pub(super) fn trial_batches<T: Send>(
 mod tests {
     use super::*;
     use crate::deck::load_deck;
+
+    #[test]
+    fn mfmc_driver_uses_keyed_deck_draws_and_requires_resolved_measurements() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("fall.sp");
+        let discharge = "NMOS discharge
+.param vt=agauss(0.4,0.02,1)
+Vin in 0 PWL(0 0 80p 1.2)
+Vdd vdd 0 1.2
+Rload vdd out 100k
+Mn out in 0 0 nch W=2u L=1u
+.model nch nmos level=1 vto={vt} kp=100u lambda=0.02
+Cload out 0 40f
+.tran 2p 800p
+.meas tran fall when v(out)=0.6 fall=1
+.end";
+        let run_case = |workers, text: &str| -> Result<_> {
+            std::fs::write(&path, text)?;
+            let flags = Flags::from([
+                ("--analysis".into(), "tran".into()),
+                ("--param-seed".into(), "44".into()),
+                ("--runs".into(), "8".into()),
+                (BUDGET_FLAG.into(), "50000".into()),
+            ]);
+            let (cards, rc) = crate::deck::load_inputs(&path, &flags, false, Some("tran"))?;
+            let plan = DeckPlan::new(&cards, &flags, rc)?;
+            let spool = Spool::new(workers, &flags)?;
+            let mut table = Table {
+                json: true,
+                ..Default::default()
+            };
+            run(
+                &plan,
+                0,
+                plan.nominal_point(0, &plan.models)?,
+                &flags,
+                &mut table,
+                &spool,
+            )?;
+            Ok(table.rows)
+        };
+        let row = run_case(1, discharge)?;
+        assert!(row.starts_with(r#"["fall","mfmc",null,8,"#), "{row}");
+        assert_eq!(row, run_case(4, discharge)?);
+        let error = run_case(4, &discharge.replace("=0.6", "=2"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unresolved MFMC measurement"));
+
+        // A single coarse Euler step sees only the end of the ramp. The
+        // fine trace is dominated by variation at its independent start.
+        let ramp = "NMOS ramp
+.param vfirst=agauss(1.0,0.07,1) vlast=agauss(1.0,0.005,1)
+Vin in 0 PWL(0 {vfirst} 40p {vlast})
+Vdd vdd 0 1.2
+Rload vdd out 100k
+Mn out in 0 0 nch W=2u L=1u
+.model nch nmos level=1 vto=0.4 kp=100u lambda=0.02
+Cload out 0 40f
+.ic v(out)=1.2
+.tran 2p 40p uic
+.meas tran final_out find v(out) at=40p
+.end";
+        let fallback = run_case(4, ramp)?;
+        assert!(fallback.starts_with(r#"["final_out","standard_mc_fallback","pilot |rho|"#));
+        assert!(fallback.contains("below 0.9"));
+        Ok(())
+    }
 
     #[test]
     fn raw_trials_follow_inverter_draws_across_worker_ranges() -> Result<()> {

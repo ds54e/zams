@@ -11,6 +11,7 @@ pub mod fst;
 pub mod json_envelope;
 #[path = "cosim/map_v4.rs"]
 pub mod map_v4;
+pub mod mfmc_driver;
 pub mod numeric;
 mod paths;
 pub mod pdk_cards;
