@@ -4,10 +4,48 @@ use super::{
 };
 use crate::{error, Result};
 
+impl Matrix {
+    /// Transpose sorted sparse rows into packed CSR, preserving explicit zeros.
+    pub fn transpose(&self) -> Result<Self> {
+        let n = self.dim();
+        let mut offsets = vec![0; n + 1];
+        for &(j, v) in self.rows().flatten() {
+            if j >= n || !v.is_finite() {
+                return Err(error("invalid transpose entry"));
+            }
+            offsets[j + 1] += 1;
+        }
+        // Start each cursor one slot to the right. After the stable scatter
+        // the cursors themselves are the final row ends.
+        let mut count = 0;
+        for offset in &mut offsets[1..] {
+            count += std::mem::replace(offset, count);
+        }
+        let mut entries = vec![(0, 0.); count];
+        for (i, row) in self.rows().enumerate() {
+            for &(j, v) in row {
+                let dst = &mut offsets[j + 1];
+                entries[*dst] = (i, v);
+                *dst += 1;
+            }
+        }
+        Ok(Self {
+            rows: Vec::new(),
+            flat: Some(super::FlatRows {
+                rank_stamp: Default::default(),
+                offsets: offsets.into(),
+                entries,
+            }),
+        })
+    }
+}
+
 /// An LU bound to the exact stamp used to factor it. Only the RHS may change.
 pub struct LinearLu<'a> {
     matrix: &'a Matrix,
     lu: Factorization,
+    rank_checked: bool,
+    residual: Vec<f64>,
 }
 
 impl<'a> LinearLu<'a> {
@@ -16,9 +54,18 @@ impl<'a> LinearLu<'a> {
         if workers == 0 {
             return Err(error("empty LU worker set"));
         }
+        if matrix
+            .rows()
+            .flatten()
+            .any(|&(j, v)| j >= matrix.dim() || !v.is_finite())
+        {
+            return Err(error("invalid LU matrix entry"));
+        }
         Ok(Self {
             matrix,
             lu: Factorization::with_workers(matrix, backend, workers)?,
+            rank_checked: false,
+            residual: Vec::new(),
         })
     }
 
@@ -28,7 +75,14 @@ impl<'a> LinearLu<'a> {
 
     pub fn solve(&mut self, b: &[f64]) -> Result<Vec<f64>> {
         self.check(b)?;
-        self.lu.solve(self.matrix, b).map(|(x, _)| x)
+        // A failed forward check can install sparse pivots even if the
+        // retry also fails. Recheck their warning on the next adjoint.
+        let sparse = self.lu.sparse_numeric().is_some();
+        let result = self.lu.solve(self.matrix, b);
+        if !sparse && self.lu.sparse_numeric().is_some() {
+            self.rank_checked = false;
+        }
+        result.map(|(x, _)| x)
     }
 
     fn check(&self, b: &[f64]) -> Result<()> {
@@ -44,19 +98,26 @@ impl<'a> LinearLu<'a> {
         // A consistent RHS can have zero residual on a floating island.
         // Confirm suspect pivots and weak references in original units.
         let n = b.len();
-        if self.lu.rank_warning(n)
-            || super::weak_reference_warning(
-                |i| self.matrix.row(i).iter().copied(),
-                &mut vec![0.; n],
-                &mut vec![0.; n],
-            )
-        {
-            super::check_live_rank(&super::live_matrix(self.matrix, |_, v| v))?;
+        let residual = &mut self.residual;
+        if !self.rank_checked {
+            residual.resize(n, 0.);
+            if self.lu.rank_warning(n)
+                || super::weak_reference_warning(
+                    |i| self.matrix.row(i).iter().copied(),
+                    residual,
+                    &mut vec![0.; n],
+                )
+            {
+                super::check_live_rank(&super::live_matrix(self.matrix, |_, v| v))?;
+            }
+            // Only a forward fallback can change pivots for this stamp.
+            self.rank_checked = true;
         }
         let mut x = self.lu.apply_transpose(self.matrix, b)?;
         // Correct cancellation on long supply columns in original units.
-        let mut residual = vec![0.; b.len()];
-        let norm = |v: &[f64]| v.iter().fold(0_f64, |m, x| m.max(x.abs()));
+        // Finite magnitudes have the same ordering as their unsigned bits.
+        let norm =
+            |v: &[f64]| f64::from_bits(v.iter().map(|x| x.abs().to_bits()).max().unwrap_or(0));
         let target = 1e-12 * norm(b);
         // Long rail columns can lose more than the tolerance just summing Aᵀx.
         // Keep ordinary solutions unchanged. On failure, recheck and refine
@@ -86,14 +147,14 @@ impl<'a> LinearLu<'a> {
                         *r = v - *r;
                     }
                 }
-                if !all_finite(&residual) || !all_finite(&x) {
+                if !all_finite(residual) || !all_finite(&x) {
                     return Err(error("nonfinite transpose solution"));
                 }
-                if norm(&residual) <= target {
+                if norm(residual) <= target {
                     return Ok(x);
                 }
                 if attempt < corrections {
-                    let correction = self.lu.apply_transpose(self.matrix, &residual)?;
+                    let correction = self.lu.apply_transpose(self.matrix, residual)?;
                     for (v, d) in x.iter_mut().zip(correction) {
                         *v += d;
                     }

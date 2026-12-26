@@ -2,6 +2,26 @@ use super::CscPattern;
 use crate::linear::two_sum;
 
 impl CscPattern {
+    /// Assemble finite COO stamps, rejecting bad coordinates and overflowing sums.
+    /// Equal coordinates accumulate in input order, including structural zeros.
+    pub fn try_from_triplets<const COMPENSATED: bool>(
+        n: usize,
+        entries: &[(usize, usize, f64)],
+    ) -> crate::Result<(Self, Vec<f64>)> {
+        if n >= isize::MAX as usize / size_of::<usize>()
+            || entries
+                .iter()
+                .any(|&(i, j, v)| i >= n || j >= n || !v.is_finite())
+        {
+            return Err(crate::error("invalid sparse triplet"));
+        }
+        let assembled = Self::from_triplets::<COMPENSATED>(n, entries);
+        if !crate::linear::all_finite(&assembled.1) {
+            return Err(crate::error("nonfinite triplet sum"));
+        }
+        Ok(assembled)
+    }
+
     /// Assemble validated (row, column, value) entries in O(n + entries).
     /// Stable scatters keep duplicate stamps in their input order.
     pub(crate) fn from_triplets<const COMPENSATED: bool>(
@@ -14,35 +34,57 @@ impl CscPattern {
             return Self::dense_triplets::<COMPENSATED>(n, entries);
         }
 
-        let mut row_ptr = vec![0; n + 1];
         let mut col_ptr = vec![0; n + 1];
-        for &(i, j, _) in entries {
-            row_ptr[i + 1] += 1;
+        for &(_, j, _) in entries {
             col_ptr[j + 1] += 1;
         }
+        let short = col_ptr.iter().all(|&count| count <= 32);
         for k in 0..n {
-            row_ptr[k + 1] += row_ptr[k];
             col_ptr[k + 1] += col_ptr[k];
         }
 
         // Advancing each start leaves the bucket ends in slots 0..n.
         let nnz = col_ptr[n];
-        let mut rows = vec![(0, 0.); nnz];
-        for &(i, j, v) in entries {
-            rows[row_ptr[i]] = (j, v);
-            row_ptr[i] += 1;
-        }
         let mut row_idx = vec![0; nnz];
         let mut values = vec![0.; nnz];
-        let mut start = 0;
-        for (i, &end) in row_ptr[..n].iter().enumerate() {
-            for &(j, v) in &rows[start..end] {
-                let dst = col_ptr[j];
+        if short || entries.windows(2).all(|pair| pair[0].0 <= pair[1].0) {
+            // Most RC columns have just a handful of stamps. Insert stably
+            // into the output itself. Bound shifts per stamp for long rails.
+            let starts = col_ptr[..n].to_vec();
+            for &(i, j, v) in entries {
+                let mut dst = col_ptr[j];
+                col_ptr[j] += 1;
+                while dst > starts[j] && row_idx[dst - 1] > i {
+                    row_idx[dst] = row_idx[dst - 1];
+                    values[dst] = values[dst - 1];
+                    dst -= 1;
+                }
                 row_idx[dst] = i;
                 values[dst] = v;
-                col_ptr[j] += 1;
             }
-            start = end;
+        } else {
+            let mut row_ptr = vec![0; n + 1];
+            for &(i, _, _) in entries {
+                row_ptr[i + 1] += 1;
+            }
+            for k in 0..n {
+                row_ptr[k + 1] += row_ptr[k];
+            }
+            let mut rows = vec![(0, 0.); nnz];
+            for &(i, j, v) in entries {
+                rows[row_ptr[i]] = (j, v);
+                row_ptr[i] += 1;
+            }
+            let mut start = 0;
+            for (i, &end) in row_ptr[..n].iter().enumerate() {
+                for &(j, v) in &rows[start..end] {
+                    let dst = col_ptr[j];
+                    row_idx[dst] = i;
+                    values[dst] = v;
+                    col_ptr[j] += 1;
+                }
+                start = end;
+            }
         }
 
         // Rows now increase within each column. Compact equal runs in place,
