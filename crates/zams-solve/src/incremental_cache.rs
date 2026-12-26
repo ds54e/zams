@@ -15,9 +15,12 @@ use crate::{
     Circuit, Config, Node, ReducedPreset, Result, Simulator, Source, FNV_OFFSET, GROUND,
 };
 use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{self, BufRead, Read, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, SystemTime},
 };
 use zams_api::{PhysTime, SvTick};
@@ -86,8 +89,8 @@ pub struct RunnerIdentity<'a> {
 // Preserve event order (including ties), binary64 time and arbitrary payloads.
 const EVENT_DOMAIN: &[u8] = b"zams/digital-events/v1";
 
-fn event_digest(time: f64, events: &[(f64, &[u8])]) -> Result<String> {
-    let mut w = Encoder(EVENT_DOMAIN.to_vec());
+fn event_digest(time: f64, events: &[(f64, &[u8])]) -> Result<Cow<'static, str>> {
+    let mut w = Encoder(Vec::new());
     let mut previous = 0.;
     for &(at, event) in events {
         if !at.is_finite() || at < previous {
@@ -95,10 +98,21 @@ fn event_digest(time: f64, events: &[(f64, &[u8])]) -> Result<String> {
         }
         previous = at;
         if at <= time {
+            if w.0.is_empty() {
+                w.0.extend_from_slice(EVENT_DOMAIN);
+            }
             w.digital_event(at, event);
         }
     }
-    sha256::digest(w.0.as_slice()).map_err(cache_error)
+    if w.0.is_empty() {
+        static EMPTY: OnceLock<String> = OnceLock::new();
+        return Ok(Cow::Borrowed(EMPTY.get_or_init(|| {
+            sha256::digest(EVENT_DOMAIN).expect("fixed event domain")
+        })));
+    }
+    sha256::digest(w.0.as_slice())
+        .map(Cow::Owned)
+        .map_err(cache_error)
 }
 
 fn build_identity() -> Result<&'static str> {
@@ -107,7 +121,7 @@ fn build_identity() -> Result<&'static str> {
     }
     // Same-version development builds must not share prefixes. Hash once
     // per process and fail closed if the image cannot be read.
-    static IMAGE: std::sync::OnceLock<io::Result<String>> = std::sync::OnceLock::new();
+    static IMAGE: OnceLock<io::Result<String>> = OnceLock::new();
     IMAGE
         .get_or_init(|| {
             #[cfg(target_os = "linux")]
@@ -130,6 +144,8 @@ struct DigitalBinding {
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct PrefixCacheKey {
     hex: String,
+    time_bits: u64,
+    workers: u64,
     digital: Option<DigitalBinding>,
 }
 
@@ -148,7 +164,7 @@ impl PrefixCacheKey {
     ) -> Result<Self> {
         if !time.is_finite()
             || time < 0.
-            || inputs.solver_version.is_empty()
+            || inputs.solver_version.trim().is_empty()
             || inputs.build_fingerprint.trim().is_empty()
             || inputs.solver_mode.trim().is_empty()
             || !inputs.temperature.is_finite()
@@ -156,8 +172,8 @@ impl PrefixCacheKey {
         {
             return Err(error("invalid prefix cache inputs"));
         }
-        let mut w = Encoder(Vec::new());
-        w.blob(b"zams/prefix/v5");
+        let mut w = Encoder(Vec::with_capacity(1024));
+        w.blob(b"zams/prefix/v6");
         w.blob(env!("CARGO_PKG_VERSION").as_bytes());
         w.blob(inputs.solver_version.as_bytes());
         w.blob(inputs.build_fingerprint.as_bytes());
@@ -167,6 +183,8 @@ impl PrefixCacheKey {
         w.flag(inputs.dc);
         w.flag(sim.circuit.implicit_ptc);
         w.flag(sim.circuit.latch_scc);
+        w.flag(sim.circuit.dc_block_local);
+        w.flag(sim.circuit.tight_initial_dc);
         w.float(inputs.temperature);
         w.float(inputs.tnom);
         w.blob(inputs.extra);
@@ -201,13 +219,15 @@ impl PrefixCacheKey {
             w.blob(runner.design_id);
             Some(DigitalBinding {
                 protocol_version: runner.protocol_version,
-                events_sha256,
+                events_sha256: events_sha256.into_owned(),
             })
         } else {
             None
         };
         Ok(Self {
             hex: sha256::digest(w.0.as_slice()).map_err(cache_error)?,
+            time_bits: time.to_bits(),
+            workers: sim.config.osdi_workers as u64,
             digital,
         })
     }
@@ -218,6 +238,7 @@ impl PrefixCacheKey {
 }
 
 fn encode_config(c: &Config, w: &mut Encoder) {
+    w.flag(c.spd_ldlt);
     if c.spd_ldlt {
         w.word(crate::sparse_lu::ldl::FINGERPRINT);
     }
@@ -227,6 +248,7 @@ fn encode_config(c: &Config, w: &mut Encoder) {
         c.sparse_lu_mode as u64,
         c.chord_depth.into(),
         c.osdi_workers as u64,
+        c.step_ladder_policy as u64,
     ]);
     for flag in [
         c.uic,
@@ -259,11 +281,16 @@ fn encode_config(c: &Config, w: &mut Encoder) {
         c.chgtol.map(f64::to_bits),
         c.white_noise_seed,
         c.noise_fmax.map(f64::to_bits),
+        c.noise_stop.map(f64::to_bits),
     ] {
         w.flag(option.is_some());
         if let Some(value) = option {
             w.word(value);
         }
+    }
+    w.word(c.noise_names.len() as u64);
+    for name in c.noise_names.iter() {
+        w.blob(name.as_bytes());
     }
     w.flag(c.tral.is_some());
     if let Some(tral) = c.tral {
@@ -334,12 +361,28 @@ fn encode_policy(sim: &Simulator, policy: &zams_api::SolverPolicy, w: &mut Encod
     // Channel models, switches, drivers and transitions use the checkpoint
     // encoding, starting *after* the core that includes future source edges.
     let (mut layout, mut params) = circuit.checkpoint_key_from((FNV_OFFSET, FNV_OFFSET), true);
+    circuit.hash_evolution(&mut layout);
     layout.word(sim.guards.len() as u64);
     for guard in sim.guards.iter() {
         guard.hash_definition(&mut layout, &mut params)?;
     }
     circuit.hash_probe_eligibility(&mut params);
     w.words(&[layout.0, params.0]);
+    // Disk restart replaces the destination's probes, including accumulated
+    // charge and minima. Bind the ordered definitions, never their live state.
+    w.word(sim.current_probes.len() as u64);
+    for probe in sim.current_probes.iter() {
+        w.nodes(&[probe.p, probe.n]);
+        w.float(probe.conductance);
+    }
+    {
+        let observations = circuit.observations.bindings.lock().unwrap();
+        w.flag(observations.full);
+        w.word(observations.rows.len() as u64);
+        for &row in &observations.rows {
+            w.word(row as u64);
+        }
+    }
     w.flag(circuit.fast_solve());
     w.flag(circuit.checkpoint_osdi_bypass());
     w.flag(zams_osdi::MappedStamp::fast_residual_enabled(
@@ -362,12 +405,85 @@ fn encode_policy(sim: &Simulator, policy: &zams_api::SolverPolicy, w: &mut Encod
     Ok(())
 }
 
+// A weak identity is valid only for this immutable assembly. Restamping
+// through Arc::make_mut detaches it, even with no other strong owners.
+// Slot collisions can displace work but never select another circuit's key.
+struct CoreFingerprint {
+    owner: Weak<super::Core>,
+    digest: String,
+    blocks: Mutex<BTreeMap<(usize, usize), String>>,
+}
+
+impl CoreFingerprint {
+    fn get(core: &Arc<super::Core>) -> Result<Arc<Self>> {
+        static SLOTS: [Mutex<Option<Arc<CoreFingerprint>>>; 127] =
+            [const { Mutex::new(None) }; 127];
+        let ptr = Arc::as_ptr(core);
+        let slot = &SLOTS[ptr.addr() % SLOTS.len()];
+        if let Some(hit) = slot.lock().unwrap().as_ref() {
+            if hit.owner.as_ptr() == ptr {
+                return Ok(Arc::clone(hit));
+            }
+        }
+        // No slot lock during serialization or hashing. The address above
+        // selects a slot only and never enters a portable digest.
+        let mut w = Encoder(Vec::with_capacity(1024));
+        w.blob(b"zams/prefix/core/v1");
+        encode_core(core, &mut w)?;
+        let fingerprint = Arc::new(Self {
+            owner: Arc::downgrade(core),
+            digest: sha256::digest(w.0.as_slice()).map_err(cache_error)?,
+            blocks: Mutex::default(),
+        });
+        *slot.lock().unwrap() = Some(Arc::clone(&fingerprint));
+        Ok(fingerprint)
+    }
+}
+
 fn encode_circuit(circuit: &Circuit, time: f64, w: &mut Encoder) -> Result<()> {
     let core = &circuit.core;
     // The existing layout digest contains no source values or times. Also
     // require the disk validator to accept every model's portable identity.
     let (layout, _) = circuit.checkpoint_key(true)?;
     w.word(layout.0);
+    let fingerprint = CoreFingerprint::get(core)?;
+    w.blob(fingerprint.digest.as_bytes());
+    w.word(circuit.switches.len() as u64);
+    for (i, s) in circuit.switches.iter().enumerate() {
+        w.nodes(&[s.p, s.n]);
+        // The builder's initial bit can be superseded by switch_mut before
+        // launch. Settling the switch during a run must not change this key.
+        let initial = match &circuit.run_inputs {
+            Some(inputs) if !matches!(inputs.editing, Some(super::InputEdit::Switch(j)) if j == i) => {
+                inputs.switches[i].on
+            }
+            _ => s.on,
+        };
+        w.flag(initial);
+        w.flag(s.control.is_some());
+        if let Some((a, b)) = s.control {
+            w.nodes(&[a, b]);
+        }
+        w.floats(&[s.ron, s.roff, s.threshold, s.hysteresis]);
+    }
+    w.word(core.devices.len() as u64);
+    for d in &core.devices {
+        w.nodes(d.0.nodes());
+        w.word(
+            d.0.checkpoint_fingerprint()
+                .ok_or_else(|| error("device has no portable fingerprint"))?,
+        );
+    }
+    w.blob(b"sources");
+    w.word(core.sources.len() as u64);
+    for (i, (a, b, source)) in core.sources.iter().enumerate() {
+        w.nodes(&[*a, *b]);
+        source_prefix(source, time, w, &fingerprint, i)?;
+    }
+    Ok(())
+}
+
+fn encode_core(core: &super::Core, w: &mut Encoder) -> Result<()> {
     w.word(core.physical_unknowns as u64);
     {
         w.word(core.names.iter().len() as u64);
@@ -396,19 +512,18 @@ fn encode_circuit(circuit: &Circuit, time: f64, w: &mut Encoder) -> Result<()> {
         w.nodes(&[ic.p, ic.n]);
         w.float(ic.volts);
     }
-    let junctions = circuit.jfet_ics();
-    w.word(junctions.len() as u64);
-    for (device, nodes, volts) in junctions {
-        w.word(device as u64);
-        w.nodes(&nodes);
-        w.float(volts);
+    w.word(core.jfet_ic.len() as u64);
+    for ic in &core.jfet_ic {
+        w.word(ic.device as u64);
+        w.nodes(&ic.nodes());
+        w.float(ic.volts);
     }
     w.floats(&core.q.atol);
     // Newton reltol, abstol, vntol are distinct from Config's LTE budget.
     w.floats(&core.tolerances);
     w.floats(&[core.temperature, core.flux_rate_atol, core.gmin]);
     w.flag(core.dc_prediction);
-    w.flag(circuit.tight_initial_dc);
+    w.word(core.itl1 as u64);
     w.flag(core.passive_rlc);
     w.blob(b"mna");
     for m in [&core.g, &core.q.lin, &core.q.pat] {
@@ -434,6 +549,12 @@ fn encode_circuit(circuit: &Circuit, time: f64, w: &mut Encoder) -> Result<()> {
     for (&index, &kelvin) in &core.resistor_temperatures {
         w.word(index as u64);
         w.float(kelvin);
+    }
+    w.word(core.resistor_models.len() as u64);
+    for (&index, model) in &core.resistor_models {
+        w.word(index as u64);
+        w.flag(model.enabled);
+        w.floats(&[model.kf, model.af, model.ef, model.copies]);
     }
     w.word(core.inductors.len() as u64);
     for &(p, n, branch, value) in &core.inductors {
@@ -467,17 +588,8 @@ fn encode_circuit(circuit: &Circuit, time: f64, w: &mut Encoder) -> Result<()> {
         w.floats(&p.levels);
         w.word(p.direction as u64);
         w.optional_float(p.slope);
+        w.optional_float(p.fixed_cap);
         w.floats(&[p.g_pub, p.delta_abs, p.delta_rel, p.transition]);
-    }
-    w.word(circuit.switches.len() as u64);
-    for (s, &initial) in circuit.switches.iter().zip(&core.switch_initial_on) {
-        w.nodes(&[s.p, s.n]);
-        w.flag(initial);
-        w.flag(s.control.is_some());
-        if let Some((a, b)) = s.control {
-            w.nodes(&[a, b]);
-        }
-        w.floats(&[s.ron, s.roff, s.threshold, s.hysteresis]);
     }
     w.word(core.diodes.len() as u64);
     for d in &core.diodes {
@@ -485,6 +597,9 @@ fn encode_circuit(circuit: &Circuit, time: f64, w: &mut Encoder) -> Result<()> {
         w.flag(d.level_one);
         w.floats(&[
             d.isat,
+            d.unit_isat,
+            d.copies,
+            d.gmin_cap,
             d.vt,
             d.kf,
             d.af,
@@ -496,24 +611,7 @@ fn encode_circuit(circuit: &Circuit, time: f64, w: &mut Encoder) -> Result<()> {
         w.flag(d.breakdown.is_some());
         if let Some(b) = d.breakdown {
             w.floats(&[b.bv, b.ibv]);
-            if d.copies != 1. {
-                w.floats(&[d.copies]);
-            }
         }
-    }
-    w.word(core.devices.len() as u64);
-    for d in &core.devices {
-        w.nodes(d.0.nodes());
-        w.word(
-            d.0.checkpoint_fingerprint()
-                .ok_or_else(|| error("device has no portable fingerprint"))?,
-        );
-    }
-    w.blob(b"sources");
-    w.word(core.sources.len() as u64);
-    for (a, b, source) in &core.sources {
-        w.nodes(&[*a, *b]);
-        source_prefix(source, time, w);
     }
     w.word(core.source_bias.len() as u64);
     for &bias in &core.source_bias {
@@ -567,17 +665,27 @@ fn encode_circuit(circuit: &Circuit, time: f64, w: &mut Encoder) -> Result<()> {
     Ok(())
 }
 
-fn source_prefix(source: &Source, time: f64, w: &mut Encoder) {
+fn source_prefix(
+    source: &Source,
+    time: f64,
+    w: &mut Encoder,
+    fingerprint: &CoreFingerprint,
+    index: usize,
+) -> Result<()> {
     match source {
         Source::Dc(value) => {
             w.blob(b"dc");
             w.word(value.to_bits());
         }
-        Source::Pwl(points) => pwl_prefix(points, time, w),
+        Source::Pwl(points) => {
+            pwl_prefix(points, time, w, fingerprint, index)?;
+            w.flag(false);
+        }
         Source::RepeatingPwl(p) => {
-            pwl_prefix(&p.points, time, w);
-            if p.points.last().is_some_and(|point| point.0 <= time) {
-                w.blob(b"repeat");
+            pwl_prefix(&p.points, time, w, fingerprint, index)?;
+            let repeating = p.points.last().is_some_and(|point| point.0 <= time);
+            w.flag(repeating);
+            if repeating {
                 w.words(&[p.repeat as u64, p.period.to_bits()]);
             }
         }
@@ -586,14 +694,16 @@ fn source_prefix(source: &Source, time: f64, w: &mut Encoder) {
             w.word(p.lo.to_bits());
             // Once an edge starts its slope depends on the entire ramp.
             // After the first cycle all periodic parameters are bound.
-            let [_, (high, _), (falling, _), (low, _), (next, _)] = p.points(p.delay);
+            // A short period can clip a ramp. Bind both coordinates of the
+            // actual interpolation endpoint, including the clipped level.
+            let [_, (high, peak), (falling, _), (low, last), (next, _)] = p.points(p.delay);
             w.word((p.delay <= time) as u64);
             if p.delay <= time {
-                w.floats(&[p.delay, p.hi, p.rise, high]);
+                w.floats(&[p.delay, p.hi, p.rise, high, peak]);
             }
             w.word((falling <= time) as u64);
             if falling <= time {
-                w.floats(&[p.width, p.fall, low]);
+                w.floats(&[p.width, p.fall, falling, low, last]);
             }
             w.word((next <= time) as u64);
             if next <= time {
@@ -636,19 +746,33 @@ fn source_prefix(source: &Source, time: f64, w: &mut Encoder) {
             }
         }
     }
+    Ok(())
 }
 
-fn pwl_prefix(points: &[(f64, f64)], time: f64, w: &mut Encoder) {
+fn pwl_prefix(
+    points: &[(f64, f64)],
+    time: f64,
+    w: &mut Encoder,
+    fingerprint: &CoreFingerprint,
+    index: usize,
+) -> Result<()> {
     w.blob(b"pwl");
     let n = points.partition_point(|p| p.0 <= time);
     w.word(n as u64);
     if n == 0 {
         // The solver holds the first level to the left of the first knot.
         w.word(points[0].1.to_bits());
-        return;
+        return Ok(());
     }
-    for &(t, value) in &points[..n] {
-        w.floats(&[t, value]);
+    // Chain complete blocks of knots, then encode the tail verbatim. Block
+    // boundaries never depend on the length or content of the future suffix.
+    let (blocks, tail) = points[..n].as_chunks::<PWL_BLOCK>();
+    if !blocks.is_empty() {
+        fingerprint.encode_blocks(index, blocks, w)?;
+    }
+    for &(t, value) in tail {
+        w.float(t);
+        w.float(value);
     }
     // Even a one-bit endpoint edit can affect an interior sample while
     // rounding to the same value at the cut. Hash both operands, not a sample.
@@ -658,6 +782,45 @@ fn pwl_prefix(points: &[(f64, f64)], time: f64, w: &mut Encoder) {
     w.word(ramp.is_some() as u64);
     if let Some(&(t, value)) = ramp {
         w.floats(&[t, value]);
+    }
+    Ok(())
+}
+
+const PWL_BLOCK: usize = 256;
+
+impl CoreFingerprint {
+    fn encode_blocks(
+        &self,
+        index: usize,
+        blocks: &[[(f64, f64); PWL_BLOCK]],
+        w: &mut Encoder,
+    ) -> Result<()> {
+        let mut saved = self.blocks.lock().unwrap();
+        let previous = saved.range((index, 0)..=(index, blocks.len())).next_back();
+        let (start, mut digest) = match previous {
+            Some((&(_, k), hash)) if k == blocks.len() => {
+                w.blob(hash.as_bytes());
+                return Ok(());
+            }
+            Some((&(_, k), hash)) => (k, hash.clone()),
+            None => (0, String::new()),
+        };
+        let mut block = Encoder(Vec::with_capacity(8 + SHA_HEX + PWL_BLOCK * 16));
+        for (i, chunk) in blocks.iter().enumerate().skip(start) {
+            block.0.clear();
+            block.blob(digest.as_bytes());
+            for &(t, value) in chunk {
+                block.float(t);
+                block.float(value);
+            }
+            digest = sha256::digest(block.0.as_slice()).map_err(cache_error)?;
+            // Bound retained history across all sources in this assembly.
+            if saved.len() < 1024 {
+                saved.insert((index, i + 1), digest.clone());
+            }
+        }
+        w.blob(digest.as_bytes());
+        Ok(())
     }
 }
 
@@ -738,15 +901,18 @@ impl DigitalCheckpointEnvelope {
         Self::header(&binding, b"zams/cosim-wire/v3", state)
     }
 
-    fn encode(&self, key: &PrefixCacheKey, w: &mut Encoder) -> Result<()> {
-        if self.runner_state.len() as u64 > MAX_FILE {
+    fn encode(
+        binding: &DigitalBinding,
+        state: &[u8],
+        key: &PrefixCacheKey,
+        w: &mut Encoder,
+    ) -> Result<()> {
+        if (w.0.len() + Self::HEADER_LEN + SHA_HEX) as u64 + state.len() as u64 > MAX_FILE {
             return Err(error("invalid digital checkpoint size"));
         }
-        w.0.extend(
-            Self::header(&self.binding, key.as_hex().as_bytes(), self.runner_state())
-                .map_err(cache_error)?,
-        );
-        w.0.extend(self.runner_state());
+        w.0.reserve(Self::HEADER_LEN + state.len() + SHA_HEX);
+        w.0.extend(Self::header(binding, key.as_hex().as_bytes(), state).map_err(cache_error)?);
+        w.0.extend_from_slice(state);
         Ok(())
     }
 
@@ -946,11 +1112,8 @@ pub struct PrefixCacheEntry {
 }
 
 impl PrefixCacheEntry {
-    fn decode(key: &PrefixCacheKey, bytes: &[u8]) -> Option<Self> {
+    fn decode(key: &PrefixCacheKey, mut bytes: Vec<u8>) -> Option<Self> {
         let (body, checksum) = bytes.split_last_chunk::<SHA_HEX>()?;
-        if sha256::digest(body).ok()?.as_bytes() != checksum {
-            return None;
-        }
         let mut r = Decoder(
             body.strip_prefix(MAGIC)?
                 .strip_prefix(key.as_hex().as_bytes())?,
@@ -958,7 +1121,23 @@ impl PrefixCacheEntry {
         let time = r.nonnegative().ok()?;
         let golden_output_hash = r.word().ok()?;
         let image = r.blob().ok()?;
-        if r.flag().ok()? != key.digital.is_some() {
+        if time.to_bits() != key.time_bits
+            || golden_output_hash == 0
+            || r.flag().ok()? != key.digital.is_some()
+            || (key.digital.is_none() && !r.0.is_empty())
+        {
+            return None;
+        }
+        // Reject foreign addresses and malformed headers before hashing large
+        // images. Neither half is exposed until both checksums are verified.
+        let (payload, tail) = image.split_last_chunk::<8>()?;
+        if !payload.starts_with(Simulator::ANALOG_CHECKPOINT_MAGIC)
+            || payload.get(24..32)? != key.workers.to_le_bytes()
+            || payload.get(32..40)? != golden_output_hash.to_le_bytes()
+            || payload.get(40..48)? != key.time_bits.to_le_bytes()
+            || sha256::digest(body).ok()?.as_bytes() != checksum
+            || fnv1a(FNV_OFFSET, payload).to_le_bytes() != *tail
+        {
             return None;
         }
         let digital = if key.digital.is_some() {
@@ -966,22 +1145,20 @@ impl PrefixCacheEntry {
         } else {
             None
         };
-        if !r.0.is_empty() || golden_output_hash == 0 {
-            return None;
-        }
-        // ZAMSCKP: magic, layout, full params, workers, trajectory, time.
-        let (payload, tail) = image.split_last_chunk::<8>()?;
-        if fnv1a(FNV_OFFSET, payload).to_le_bytes() != *tail
-            || !payload.starts_with(Simulator::ANALOG_CHECKPOINT_MAGIC)
-            || payload.get(32..40)? != golden_output_hash.to_le_bytes()
-            || payload.get(40..48)? != time.to_le_bytes()
-        {
-            return None;
-        }
+        // Reuse the read allocation unless doing so would retain a large
+        // runner state in the analog buffer.
+        let range = body.subslice_range(image)?;
+        let checkpoint = if image.len() < bytes.len() / 2 {
+            image.to_vec()
+        } else {
+            bytes.truncate(range.end);
+            bytes.drain(..range.start);
+            bytes
+        };
         Some(Self {
             time,
             golden_output_hash,
-            checkpoint: image.to_vec(),
+            checkpoint,
             digital,
         })
     }
@@ -992,7 +1169,48 @@ impl PrefixCacheEntry {
 #[derive(Clone, Debug)]
 pub struct PrefixCacheStore {
     root: PathBuf,
+    lock_path: PathBuf,
     capacity: usize,
+    recency: Arc<Mutex<Recency>>,
+}
+
+// An acceleration index only. The lock mtime changes on every hit and
+// publication, including those by other processes. Directory changes also
+// invalidate the index. File data is always read and verified from disk.
+#[derive(Debug, Default)]
+struct Recency {
+    version: Option<(SystemTime, SystemTime)>,
+    entries: BTreeSet<(SystemTime, PathBuf)>,
+}
+
+impl Recency {
+    fn record(&mut self, path: PathBuf, old: Option<SystemTime>, stamp: SystemTime) -> bool {
+        let mut entry = (old.unwrap_or(stamp), path);
+        if old.is_some() && !self.entries.remove(&entry) {
+            return false;
+        }
+        entry.0 = stamp;
+        self.entries.insert(entry)
+    }
+
+    // Directory mtimes can coalesce. A peer can shrink the store on open
+    // without publishing anything. Never unlink a stale index's victim.
+    fn victim_is_current(&self, capacity: usize) -> bool {
+        if self.entries.len() <= capacity {
+            return true;
+        }
+        let (stamp, path) = self.entries.first().unwrap();
+        path.symlink_metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.modified().ok() == Some(*stamp))
+    }
+
+    fn trim(&mut self, capacity: usize) -> io::Result<()> {
+        if self.entries.len() > capacity {
+            let (_, path) = self.entries.pop_first().unwrap();
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
 }
 
 impl PrefixCacheStore {
@@ -1003,15 +1221,23 @@ impl PrefixCacheStore {
         fs::create_dir_all(root.as_ref()).map_err(cache_error)?;
         let store = Self {
             root: root.as_ref().to_owned(),
+            lock_path: root.as_ref().join(".zprefix.lock"),
             capacity,
+            recency: Arc::default(),
         };
-        let _guard = store.lock().map_err(cache_error)?;
-        store.evict().map_err(cache_error)?;
+        let guard = store.lock().map_err(cache_error)?;
+        store
+            .rebuild(&guard, &mut store.recency.lock().unwrap())
+            .map_err(cache_error)?;
         Ok(store)
     }
 
     pub fn entry_path(&self, key: &PrefixCacheKey) -> PathBuf {
-        self.root.join(format!("{}.zprefix", key.as_hex()))
+        let mut path = PathBuf::with_capacity(self.root.as_os_str().len() + SHA_HEX + 9);
+        path.push(&self.root);
+        path.push(key.as_hex());
+        path.set_extension("zprefix");
+        path
     }
 
     fn lock(&self) -> io::Result<File> {
@@ -1020,26 +1246,33 @@ impl PrefixCacheStore {
             .truncate(false)
             .read(true)
             .write(true)
-            .open(self.root.join(".zprefix.lock"))?;
+            .open(&self.lock_path)?;
         lock.lock()?;
         Ok(lock)
     }
 
     // Avoid equal mtimes on rapid hits or wall-clock rollback. The lock's
     // mtime is the last assigned timestamp and survives closing the store.
-    fn touch(lock: &File, file: &File) -> io::Result<()> {
+    fn touch(lock: &File, file: &File, previous: SystemTime) -> io::Result<SystemTime> {
         let now = SystemTime::now();
-        let stamp = lock
-            .metadata()?
-            .modified()?
+        let stamp = previous
             .checked_add(Duration::from_millis(1))
             .map_or(now, |t| t.max(now));
         lock.set_modified(stamp)?;
-        file.set_modified(stamp)
+        file.set_modified(stamp)?;
+        Ok(stamp)
     }
 
-    fn evict(&self) -> io::Result<()> {
-        let mut entries = Vec::new();
+    fn version(&self, lock: &File) -> io::Result<(SystemTime, SystemTime)> {
+        Ok((
+            lock.metadata()?.modified()?,
+            self.root.metadata()?.modified()?,
+        ))
+    }
+
+    fn rebuild(&self, lock: &File, recency: &mut Recency) -> io::Result<()> {
+        recency.version = None;
+        recency.entries.clear();
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -1052,13 +1285,21 @@ impl PrefixCacheStore {
                     .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
                 && entry.file_type()?.is_file()
             {
-                entries.push((entry.metadata()?.modified()?, entry.path()));
+                recency
+                    .entries
+                    .insert((entry.metadata()?.modified()?, entry.path()));
+                recency.trim(self.capacity)?;
             }
         }
-        entries.sort_unstable();
-        for (_, path) in entries.iter().rev().skip(self.capacity) {
-            fs::remove_file(path)?;
+        let (mut previous, directory) = self.version(lock)?;
+        // A recreated lock must not put a new checkpoint behind older hits.
+        if let Some(&(last, _)) = recency.entries.last() {
+            if last > previous {
+                lock.set_modified(last)?;
+                previous = last;
+            }
         }
+        recency.version = Some((previous, directory));
         Ok(())
     }
 
@@ -1085,31 +1326,27 @@ impl PrefixCacheStore {
         runner_state: Option<Vec<u8>>,
     ) -> Result<PrefixCacheKey> {
         let key = PrefixCacheKey::compute(sim, sim.time, inputs)?;
-        let digital = match (&key.digital, runner_state) {
-            (Some(binding), Some(runner_state)) => Some(DigitalCheckpointEnvelope {
-                binding: binding.clone(),
-                runner_state,
-            }),
-            (None, None) => None,
-            _ => {
-                return Err(error(
-                    "runner identity and checkpoint must be supplied together",
-                ))
-            }
-        };
+        if key.digital.is_some() != runner_state.is_some() {
+            return Err(error(
+                "runner identity and checkpoint must be supplied together",
+            ));
+        }
         let golden = sim
             .trajectory_digest()
             .ok_or_else(|| error("incomplete prefix trajectory"))?;
-        let mut image = Vec::new();
-        sim.save_analog(&mut image)?;
-        let mut w = Encoder(MAGIC.to_vec());
+        let mut w = Encoder(Vec::with_capacity(1024));
+        w.0.extend_from_slice(MAGIC);
         w.0.extend(key.as_hex().as_bytes());
         w.float(sim.time);
         w.word(golden);
-        w.blob(&image);
-        w.flag(digital.is_some());
-        if let Some(envelope) = digital {
-            envelope.encode(&key, &mut w)?;
+        let length = w.0.len();
+        w.word(0);
+        sim.save_analog(&mut w.0)?;
+        let size = (w.0.len() - length - 8) as u64;
+        w.0[length..length + 8].copy_from_slice(&size.to_le_bytes());
+        w.flag(key.digital.is_some());
+        if let (Some(binding), Some(state)) = (&key.digital, runner_state) {
+            DigitalCheckpointEnvelope::encode(binding, &state, &key, &mut w)?;
         }
         if w.0.len() as u64 + SHA_HEX as u64 > MAX_FILE {
             return Err(error("prefix cache entry too large"));
@@ -1122,6 +1359,14 @@ impl PrefixCacheStore {
 
     fn publish(&self, key: &PrefixCacheKey, bytes: &[u8]) -> io::Result<()> {
         let guard = self.lock()?;
+        let version = self.version(&guard)?;
+        let path = self.entry_path(key);
+        let old = match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => Some(meta.modified()?),
+            Ok(_) => None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
         // All publishers share this lock. Never open an abandoned file
         // for writing, even if it has the expected temporary filename.
         let tmp = self.root.join(".zprefix.tmp");
@@ -1131,18 +1376,27 @@ impl PrefixCacheStore {
             Err(e) => return Err(e),
         }
         let mut f = File::create_new(&tmp)?;
-        let result = (|| {
+        let result: io::Result<SystemTime> = (|| {
             f.write_all(bytes)?;
-            Self::touch(&guard, &f)?;
+            let stamp = Self::touch(&guard, &f, version.0)?;
             f.sync_all()?;
             drop(f);
-            fs::rename(&tmp, self.entry_path(key))
+            fs::rename(&tmp, &path)?;
+            Ok(stamp)
         })();
-        if let Err(e) = result {
+        let stamp = result.inspect_err(|_| {
             let _ = fs::remove_file(tmp);
-            return Err(e);
+        })?;
+        let mut recency = self.recency.lock().unwrap();
+        if recency.version.take() == Some(version)
+            && recency.record(path, old, stamp)
+            && recency.victim_is_current(self.capacity)
+        {
+            recency.trim(self.capacity)?;
+            recency.version = Some((stamp, self.root.metadata()?.modified()?));
+        } else {
+            self.rebuild(&guard, &mut recency)?;
         }
-        self.evict()?;
         #[cfg(unix)]
         File::open(&self.root)?.sync_all()?;
         Ok(())
@@ -1150,20 +1404,31 @@ impl PrefixCacheStore {
 
     /// Invalid, truncated, oversized or unreadable files are misses.
     pub fn get(&self, key: &PrefixCacheKey) -> Option<PrefixCacheEntry> {
-        let guard = self.lock().ok()?;
         let path = self.entry_path(key);
+        // Edited suffixes often miss at several consecutive cuts. A missing
+        // name is already a miss at this instant. Recheck hits under the lock.
+        path.symlink_metadata().ok()?;
+        let guard = self.lock().ok()?;
         let meta = path.symlink_metadata().ok()?;
         if !meta.is_file() || meta.len() > MAX_FILE {
             return None;
         }
-        let file = OpenOptions::new().read(true).write(true).open(path).ok()?;
+        let file = OpenOptions::new().read(true).write(true).open(&path).ok()?;
         let mut bytes = Vec::new();
-        (&file).take(MAX_FILE + 1).read_to_end(&mut bytes).ok()?;
+        bytes.try_reserve_exact(meta.len() as usize + 1).ok()?;
+        (&file).take(meta.len() + 1).read_to_end(&mut bytes).ok()?;
         if bytes.len() as u64 != meta.len() {
             return None;
         }
-        let entry = PrefixCacheEntry::decode(key, &bytes)?;
-        Self::touch(&guard, &file).ok()?;
+        let entry = PrefixCacheEntry::decode(key, bytes)?;
+        let previous = guard.metadata().ok()?.modified().ok()?;
+        let stamp = Self::touch(&guard, &file, previous).ok()?;
+        let mut recency = self.recency.lock().unwrap();
+        if let (Some((last, directory)), Ok(old)) = (recency.version.take(), meta.modified()) {
+            if last == previous && recency.record(path, Some(old), stamp) {
+                recency.version = Some((stamp, directory));
+            }
+        }
         Some(entry)
     }
 
@@ -1215,9 +1480,16 @@ impl PrefixCacheStore {
 }
 
 /// Check every accepted time/state via the solver's cumulative trajectory
-/// digest, then compare the endpoint state and charge arrays bit for bit.
+/// digest, then compare endpoint state, charge and current probes bit for bit.
 /// An unobserved history can never establish equivalence.
 pub fn verify_cold_equivalence(cold: &Simulator, cached: &Simulator) -> Result<()> {
+    let probe = |p: &crate::CurrentProbe| {
+        (
+            p.p,
+            p.n,
+            [p.conductance, p.charge, p.min_n].map(f64::to_bits),
+        )
+    };
     let same = |a: &[f64], b: &[f64]| {
         a.iter()
             .map(|x| x.to_bits())
@@ -1230,10 +1502,81 @@ pub fn verify_cold_equivalence(cold: &Simulator, cached: &Simulator) -> Result<(
         || !same(&cold.x, &cached.x)
         || !same(cold.accepted_charge(), cached.accepted_charge())
         || !same(cold.accepted_qdot(), cached.accepted_qdot())
+        || cold
+            .current_probes
+            .iter()
+            .map(probe)
+            .ne(cached.current_probes.iter().map(probe))
     {
         return Err(error(
             "prefix replay differs from cold trajectory or history is incomplete",
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CircuitBuilder, Switch};
+
+    #[test]
+    fn pwl_blocks_preserve_exact_cuts_in_either_search_order() -> Result<()> {
+        fn source(change: usize, count: usize) -> Result<Simulator> {
+            let mut b = CircuitBuilder::new();
+            for (name, scale) in [("a", 1.), ("b", 2.)] {
+                let input = b.node(name);
+                let samples = (0..count)
+                    .map(|i| {
+                        let value = scale * i as f64;
+                        let edited = i == change && name == "b";
+                        (i as f64, if edited { value.next_up() } else { value })
+                    })
+                    .collect();
+                b.voltage(input, GROUND, Source::Pwl(samples));
+            }
+            Simulator::new(b.build()?, Config::default(), vec![], true)
+        }
+
+        let original = source(1024, 1024)?;
+        let edited = source(512, 1200)?;
+        let inputs = PrefixInputs::default();
+        for cut in [900., 255., 511., 511.5, 256., 512., 255.5, 511.] {
+            let a = PrefixCacheKey::compute(&original, cut, &inputs)?;
+            let b = PrefixCacheKey::compute(&edited, cut, &inputs)?;
+            assert_eq!(a == b, cut <= 511., "cut {cut}");
+            // An independently assembled, shorter schedule has no later
+            // blocks. Its active ramp operands must still agree.
+            let short = source(1024, cut.ceil() as usize + 1)?;
+            assert_eq!(a, PrefixCacheKey::compute(&short, cut, &inputs)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn edited_switch_initial_state_is_independent_of_the_shared_core() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let out = b.node("out");
+        b.current(GROUND, out, Source::Dc(1e-3));
+        b.resistor(out, GROUND, 1e3);
+        b.switch(Switch {
+            p: out,
+            n: GROUND,
+            control: None,
+            on: false,
+            ron: 1.,
+            roff: 1e9,
+            threshold: 0.5,
+            hysteresis: 0.,
+        });
+        let mut c = b.build()?;
+        let inputs = PrefixInputs::default();
+        let open = Simulator::new(c.clone(), Config::default(), vec![], true)?;
+        let key = PrefixCacheKey::compute(&open, 0., &inputs)?;
+        c.switch_mut(0).on = true;
+        let closed = Simulator::new(c, Config::default(), vec![], true)?;
+        assert_ne!(open.voltage(out).to_bits(), closed.voltage(out).to_bits());
+        assert_ne!(key, PrefixCacheKey::compute(&closed, 0., &inputs)?);
+        Ok(())
+    }
 }
