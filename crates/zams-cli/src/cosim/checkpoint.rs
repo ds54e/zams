@@ -9,7 +9,7 @@ use crate::{
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{self, BufReader, Read, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     ops::Range,
     path::{Path, PathBuf},
 };
@@ -20,6 +20,7 @@ use zams_solve::{
 };
 
 pub(super) const MAX_IMAGE_BYTES: u64 = 1 << 30;
+const MAX_BRANCH_BYTES: u64 = 16 << 20;
 const VPI_SYNC: &[u8; 9] = b"sync=vpi\n";
 const MAGIC: &[u8] = b"ZAMSCOSIMCKP4";
 
@@ -67,24 +68,49 @@ impl std::error::Error for RestoreError {
 }
 
 // Both automatic sync detection and full restore use the same guarded open.
-fn open_image(path: &Path) -> RestoreResult<(File, u64)> {
-    let file = open_input_file(path).map_err(RestoreError::Open)?;
-    let size = file
-        .metadata()
-        .map_err(|e| RestoreError::io(path, e))?
-        .len();
-    Ok((file, size))
-}
-
-pub(super) fn uses_vpi(path: &str) -> RestoreResult<bool> {
-    let (mut file, _) = open_image(Path::new(path))?;
+fn open_image(path: &Path) -> RestoreResult<(File, u64, bool)> {
+    let io_error = |e| RestoreError::io(path, e);
+    // Only the leaf is restricted. Keep the shared nonblocking FIFO guard
+    // and check the opened handle against the directory entry before reading.
+    let leaf = path.symlink_metadata().map_err(io_error)?;
+    if !leaf.is_file() {
+        return Err(RestoreError::io(
+            path,
+            "expected a regular file, no symlinks",
+        ));
+    }
+    let mut file = open_input_file(path).map_err(RestoreError::Open)?;
+    let meta = file.metadata().map_err(io_error)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (leaf.dev(), leaf.ino()) != (meta.dev(), meta.ino()) {
+            return Err(RestoreError::io(path, "checkpoint changed during open"));
+        }
+    }
+    let size = meta.len();
+    if size > MAX_IMAGE_BYTES {
+        return Err(RestoreError::Diverged(
+            "cosim checkpoint exceeds 1 GiB".into(),
+        ));
+    }
     let mut header = [0; MAGIC.len() + VPI_SYNC.len()];
     file.read_exact(&mut header)
         .map_err(|source| match source.kind() {
             io::ErrorKind::UnexpectedEof => RestoreError::Diverged("truncated checkpoint".into()),
-            _ => RestoreError::io(Path::new(path), source),
+            _ => io_error(source),
         })?;
-    Ok(header.starts_with(MAGIC) && header.ends_with(VPI_SYNC))
+    if !header.starts_with(MAGIC) {
+        return Err(RestoreError::Diverged(
+            "checkpoint format or configuration mismatch; regenerate a CKP4 image".into(),
+        ));
+    }
+    file.rewind().map_err(io_error)?;
+    Ok((file, size, header.ends_with(VPI_SYNC)))
+}
+
+pub(super) fn uses_vpi(path: &str) -> RestoreResult<bool> {
+    Ok(open_image(Path::new(path))?.2)
 }
 
 pub(super) struct Save {
@@ -175,6 +201,19 @@ pub(super) fn word(input: &mut impl Read) -> Result<u64> {
     Ok(u64::from_le_bytes(read_bytes(input)?))
 }
 
+// Allocate once, only after checking the containing section's remaining bytes.
+fn read_blob(input: &mut io::Take<impl Read>, size: u64) -> Result<Vec<u8>> {
+    if size > input.limit() {
+        return Err("invalid nested checkpoint length".into());
+    }
+    let size = usize::try_from(size)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size)?;
+    bytes.resize(size, 0);
+    input.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
 pub(super) fn logic(input: &mut impl Read) -> Result<Logic> {
     Ok(match read_bytes(input)? {
         [b'0'] => Logic::Low,
@@ -252,7 +291,7 @@ impl Circuit<'_> {
 
     fn load_host(
         &mut self,
-        mut input: impl Read,
+        mut input: io::Take<impl Read>,
         tick: u64,
         generation: u64,
         frame: &str,
@@ -334,11 +373,7 @@ impl Circuit<'_> {
         self.rnm.restore_latches(&mut input, fields)?;
         for group in self.scalars.groups.iter_mut().filter(|g| !g.is_empty()) {
             let size = word(&mut input)?;
-            let mut bytes = Vec::new();
-            (&mut input).take(size).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 != size {
-                return Err("truncated checkpoint measurements".into());
-            }
+            let bytes = read_blob(&mut input, size)?;
             crate::measure::checkpoint::restore(group, &bytes)?;
         }
         if let Some(meter) = &mut self.scalars.jitter {
@@ -419,17 +454,41 @@ fn save_state(out: &mut File, events: impl io::BufRead, wire: &Wire) -> Result<(
     Ok(())
 }
 
-fn load_state(mut bytes: Vec<u8>, events: impl io::BufRead) -> Result<Wire> {
-    if let Some(envelope) = bytes.strip_prefix(DIGITAL) {
-        let (header, state) = envelope
-            .split_at_checked(DigitalCheckpointEnvelope::HEADER_LEN)
-            .ok_or("truncated digital checkpoint")?;
-        if header != DigitalCheckpointEnvelope::replay_header(WIRE_PROTOCOL, events, state)? {
-            return Err("inconsistent digital checkpoint or event journal".into());
+// A single damaged record must not turn into a GiB-sized read_until or
+// transcript word. Allow the peer's full 64 MiB line budget.
+fn check_records(image: &mut File, range: Range<u64>) -> Result<()> {
+    let mut input = BufReader::new(part(image, range)?);
+    while !input.fill_buf()?.is_empty() {
+        if input.skip_until(b'\n')? > 64 << 20 {
+            return Err("oversized checkpoint journal record".into());
         }
-        bytes.drain(..OVERHEAD);
-    } else {
+    }
+    Ok(())
+}
+
+fn load_state(image: &mut File, journal: Range<u64>, events: Range<u64>) -> Result<Wire> {
+    let mut input = part(image, journal.clone())?;
+    if read_bytes::<{ DIGITAL.len() }>(&mut input)? != DIGITAL {
         return Err("unsupported pre-V4 digital checkpoint".into());
+    }
+    // Check framing before materializing the state. The full header, including
+    // both digests, is still recomputed from the sealed bytes below.
+    let header = read_bytes::<{ DigitalCheckpointEnvelope::HEADER_LEN }>(&mut input)?;
+    let size = input.limit();
+    if size == 0
+        || header[..4] != DigitalCheckpointEnvelope::SCHEMA_VERSION.to_le_bytes()
+        || header[4..8] != WIRE_PROTOCOL.to_le_bytes()
+        || !header.ends_with(&size.to_le_bytes())
+    {
+        return Err("invalid digital checkpoint header".into());
+    }
+    let state = journal.end - size..journal.end;
+    check_records(image, state.clone())?;
+    check_records(image, events.clone())?;
+    let bytes = read_blob(&mut part(image, state)?, size)?;
+    let events = BufReader::new(part(image, events)?);
+    if header != DigitalCheckpointEnvelope::replay_header(WIRE_PROTOCOL, events, &bytes)?[..] {
+        return Err("inconsistent digital checkpoint or event journal".into());
     }
     Ok(Wire::from_checkpoint(bytes))
 }
@@ -452,7 +511,7 @@ impl Staged {
         event_hash: u64,
     ) -> Result<Self> {
         let dir = Scratch::in_dir(path.parent().ok_or("missing checkpoint directory")?)?;
-        let mut out = File::create(dir.0.join("image"))?;
+        let mut out = File::create_new(dir.0.join("image"))?;
         out.write_all(MAGIC)?;
         if vpi {
             out.write_all(VPI_SYNC)?;
@@ -478,6 +537,9 @@ impl Staged {
         files: Recordings<'_>,
         branch: &[u8],
     ) -> Result<()> {
+        if branch.len() as u64 > MAX_BRANCH_BYTES {
+            return Err("checkpoint branch exceeds 16 MiB".into());
+        }
         files.log.out.as_mut().ok_or("missing event log")?.flush()?;
         let mut events = File::open(files.event_path)?;
         let wave_len = files.wave.snapshot_len();
@@ -509,11 +571,16 @@ impl Staged {
         blob(&mut self.out, branch)?;
         // Keep the solver state and journal independent of the recording layout.
         self.out.write_all(self.observe_sha256.as_bytes())?;
-        let hash = file_digest(&image)?;
-        self.out.write_all(hash.as_bytes())?;
-        super::publish::create_no_clobber(&image, &save.path)?;
+        seal_and_publish(self.out, &image, &save.path)?;
         Ok(())
     }
+}
+
+fn seal_and_publish(mut out: File, image: &Path, dest: &Path) -> io::Result<()> {
+    let hash = file_digest(image)?;
+    out.write_all(hash.as_bytes())?;
+    out.sync_all()?;
+    super::publish::create_no_clobber(image, dest)
 }
 
 // Header budget includes the framed branch. Three other length-prefixed sections and both ASCII digests follow the solver image.
@@ -564,12 +631,7 @@ impl Replay {
     pub fn load(path: &Path, vpi: bool) -> RestoreResult<Self> {
         // Replay can take arbitrarily long. Keep the exact file whose digest
         // was verified, even if the caller edits the original in place.
-        let (source, size) = open_image(path)?;
-        if size > MAX_IMAGE_BYTES {
-            return Err(RestoreError::Diverged(
-                "cosim checkpoint exceeds 1 GiB".into(),
-            ));
-        }
+        let (source, size, _) = open_image(path)?;
         let temp = Scratch::new().map_err(|e| RestoreError::io(&std::env::temp_dir(), e))?;
         let copy = temp.0.join("image");
         let mut image = File::options()
@@ -617,19 +679,28 @@ impl Replay {
         let events = section(&mut image, end)?;
         let journal = section(&mut image, end)?;
         let branch = section(&mut image, end)?;
-        if journal.is_empty()
+        // Match BridgeCheckpoint::read_from's limit before its streaming
+        // reader accumulates a section already known to be too large.
+        if host.end - host.start < 1 + 3 * 8
+            || bridge.end - bridge.start > 512 << 20
+            || journal.end - journal.start <= OVERHEAD as u64
             || end - branch.end != 64
-            || branch.end - branch.start > 16 * 1024 * 1024
+            || branch.end - branch.start > MAX_BRANCH_BYTES
         {
             return Err("invalid checkpoint transcript".into());
         }
-        let observe_sha256 = read_bytes(&mut image)?;
-        let mut metadata = Vec::new();
-        part(&mut image, branch)?.read_to_end(&mut metadata)?;
+        let observe_sha256 = read_bytes::<64>(&mut image)?;
+        if !key.iter().chain(&observe_sha256).all(u8::is_ascii_hexdigit) {
+            return Err("invalid checkpoint identity digest".into());
+        }
+        let mut input = part(&mut image, branch)?;
+        let size = input.limit();
+        let metadata = read_blob(&mut input, size)?;
         let cut = super::branch::Cut::decode(&metadata)?;
-        let mut bytes = vec![];
-        part(&mut image, journal)?.read_to_end(&mut bytes)?;
-        let wire = load_state(bytes, BufReader::new(part(&mut image, events.clone())?))?;
+        if !(1..=256).contains(&cut.workers) {
+            return Err("invalid checkpoint worker count".into());
+        }
+        let wire = load_state(&mut image, journal, events.clone())?;
         // Old named-deck images used the unmodified seed and solver config.
         // Select their configuration before constructing the destination bridge.
         let named_islands = read_bytes::<1>(&mut part(&mut image, host.clone())?)?[0] & 4 != 0;
@@ -688,6 +759,7 @@ impl Replay {
             word(&mut header)?,
             self.wire.last_drives(),
         )?;
+        drop(bridge);
         self.cut.validate(circuit, tick)?;
         let mut meters = self.cut.drift.as_slice();
         for m in &mut circuit.rnm.meters {
@@ -699,12 +771,24 @@ impl Replay {
         let path = self.temp.0.join("prefix.xwf2");
         io::copy(
             &mut part(&mut self.image, self.wave.clone())?,
-            &mut File::create(&path)?,
+            &mut File::create_new(&path)?,
         )?;
         let mut reader = xwf2::Reader::open(File::open(path)?)?;
-        if (circuit.recording && reader.labels() != circuit.schema())
+        // --no-wave permits a different voltage probe list. Time and the
+        // digital/RNM columns still describe the same sealed circuit.
+        let schema = circuit.schema();
+        let pins = &schema[1 + circuit.voltages.len()..];
+        let Some([time, probes @ ..]) = reader.labels().strip_suffix(pins) else {
+            return Err("checkpoint wave schema mismatch".into());
+        };
+        let logic = 1 + probes.len()..1 + probes.len() + circuit.labels.len();
+        if time != "time_s"
+            || probes
+                .iter()
+                .any(|s| !s.starts_with("v(") || !s.ends_with(')'))
+            || (circuit.recording && reader.labels() != schema)
             || reader.run_count() != 1
-            || reader.labels().is_empty()
+            || reader.run_rows(0)? != (0..reader.rows())
         {
             return Err("checkpoint wave schema mismatch".into());
         }
@@ -721,14 +805,24 @@ impl Replay {
         let mut previous = -1.;
         let mut start = 0;
         let mut row = vec![0.; reader.labels().len()];
+        // Legacy XWF2 bounds each dimension independently. Decode at most
+        // the current writer's one million samples at a time, even on replay.
+        let batch = ((1 << 20) / row.len()).max(1) as u64;
         while start < reader.rows() {
-            let end = reader.block_end(start);
+            let end = reader.block_end(start).min(start + batch);
             let columns = (0..row.len())
                 .map(|i| reader.samples(i, start..end))
                 .collect::<io::Result<Vec<_>>>()?;
             for i in 0..(end - start) as usize {
                 for (value, col) in row.iter_mut().zip(&columns) {
                     *value = col[i];
+                }
+                if row.iter().any(|v| !v.is_finite())
+                    || row[logic.clone()]
+                        .iter()
+                        .any(|v| !matches!(v, 0. | 1. | 2. | 3.))
+                {
+                    return Err("invalid checkpoint wave sample".into());
                 }
                 let index = start + i as u64;
                 let expected_tick = match uniform {
@@ -748,6 +842,26 @@ impl Replay {
                 }
             }
             start = end;
+        }
+        // The last uniform sample may precede an off-grid cut. Otherwise
+        // record() and host_state() captured the very same latches.
+        if uniform.is_none_or(|(period, stop)| tick == stop.0 || tick.is_multiple_of(period)) {
+            let bits = circuit
+                .drives
+                .iter()
+                .copied()
+                .chain(circuit.inputs().map(Some));
+            if bits
+                .map(|b| b.map(super::logic_number))
+                .ne(row[logic.clone()].iter().copied().map(Some))
+            {
+                return Err("checkpoint logic latches differ from wave".into());
+            }
+            for (value, sample) in circuit.rnm.values().zip(&row[logic.end..]) {
+                if value?.to_bits() != sample.to_bits() {
+                    return Err("checkpoint RNM latches differ from wave".into());
+                }
+            }
         }
         let mut events = part(&mut self.image, self.events.clone())?;
         let mut buf = [0; 8192];
@@ -773,6 +887,41 @@ impl Replay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn checkpoint_copy_fallback_preserves_bytes_and_refuses_existing_leaves() -> Result<()> {
+        use std::{fs, os::fd::AsRawFd, os::unix::fs::symlink};
+
+        let dir = Scratch::new()?;
+        let image = dir.0.join("image");
+        let dest = dir.0.join("checkpoint");
+        let publish = |bytes: &[u8]| -> io::Result<()> {
+            let mut out = File::create(&image)?;
+            out.write_all(bytes)?;
+            // Opening the procfs entry reads the image, but linking it into
+            // the scratch directory fails with EXDEV even on a single disk.
+            let fd = PathBuf::from(format!("/proc/self/fd/{}", out.as_raw_fd()));
+            seal_and_publish(out, &fd, &dest)
+        };
+        publish(MAGIC)?;
+        let saved = fs::read(&image)?;
+        assert_eq!(fs::read(&dest)?, saved);
+        let refuse = || {
+            assert_eq!(
+                publish(b"other").unwrap_err().kind(),
+                io::ErrorKind::AlreadyExists
+            );
+        };
+        refuse();
+        assert_eq!(fs::read(&dest)?, saved);
+        fs::remove_file(&dest)?;
+        symlink("missing", &dest)?;
+        refuse();
+        assert!(dest.is_symlink());
+        assert!(!dir.0.join("missing").exists());
+        Ok(())
+    }
 
     #[test]
     fn combined_prefixes_must_fit_with_journal_and_digest() {
