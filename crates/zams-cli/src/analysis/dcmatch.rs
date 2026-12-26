@@ -475,6 +475,18 @@ fn combined_sine(args: &[String]) -> bool {
     matches!(args, [dc, _, wave, ..] if dc == "dc" && wave == "sin")
 }
 
+// Preserve the usual division and its rounding whenever both spans fit.
+// Either subtraction or doubling a finite half-step can overflow.
+fn centered_slope(hi: f64, lo: f64, h: f64) -> f64 {
+    let delta = hi - lo;
+    let span = 2. * h;
+    if delta.is_finite() && span.is_finite() {
+        delta / span
+    } else {
+        hi.midpoint(-lo) / h
+    }
+}
+
 // A combined source is lowered to just its bias or just its waveform by
 // the front end. Bind the complementary view with the same frozen draws
 // so both operands are available, including inside parameterized cells.
@@ -665,7 +677,15 @@ pub(super) fn run(
             );
             return Ok(());
         }
-        Some(c)
+        Some(Ok(c))
+    } else if command == "dcmatch" && !ledger.is_empty() {
+        // A draw can change model bins even when the nominal model cannot
+        // be loaded. Preserve that diagnostic ahead of construction errors.
+        let circuit = deck.circuit();
+        if let Ok(c) = &circuit {
+            deck.resolve_pair(readout.probe, c)?;
+        }
+        Some(circuit)
     } else {
         None
     };
@@ -843,7 +863,15 @@ pub(super) fn run(
         let difference = |hi: Vec<Complex64>, lo: Vec<Complex64>| {
             hi.into_iter()
                 .zip(lo)
-                .map(|(a, b)| (a - b) * (0.5 / h))
+                .map(|(a, b)| {
+                    let slope = (a - b) * (0.5 / h);
+                    // A tiny step can overflow the reciprocal even for a flat response.
+                    if command == "dcmatch" && !slope.re.is_finite() {
+                        Complex64::new(centered_slope(a.re, b.re, h), 0.)
+                    } else {
+                        slope
+                    }
+                })
                 .collect()
         };
         let diff = PairedValues {
@@ -917,7 +945,7 @@ pub(super) fn run(
         }
         Ok::<_, String>(rows)
     })?;
-    let c = nominal.map_or_else(|| deck.circuit(), Ok)?;
+    let c = nominal.unwrap_or_else(|| deck.circuit())?;
     let mut rows: Vec<_> = batches.into_iter().flatten().collect();
     rows.sort_unstable_by_key(|r| r.0);
     let (mut sides, paired): (Vec<_>, Vec<_>) = rows.into_iter().map(|r| r.1).unzip();
@@ -937,7 +965,10 @@ pub(super) fn run(
         let mut column = Vec::new();
         // Keep the union; a one-sided dependency can be absent on either side.
         let mut load = |axis: Axis, nominal: f64, lo, hi| -> Result<()> {
-            let weight: f64 = (hi - lo) / (2. * h);
+            let weight = centered_slope(hi, lo, h);
+            if !weight.is_finite() {
+                return Err(crate::outcome::execution("non-finite mismatch loading"));
+            }
             if weight != 0. {
                 if let std::collections::btree_map::Entry::Vacant(entry) =
                     indices.entry(axis.clone())
@@ -1237,6 +1268,10 @@ fn scalar_report(
             .map_err(crate::outcome::execution)?;
         (result.output, Some(result))
     };
+    // Empty and fully paired projections bypass the solver's output check.
+    if !output.is_finite() {
+        return Err(crate::outcome::execution("non-finite mismatch output"));
+    }
     if draws.paired.is_empty() {
         if let Some(r) = result {
             return scalar_rows(
@@ -1258,20 +1293,32 @@ fn scalar_report(
         }
     }
     for (i, values) in &draws.paired {
-        sensitivities[*i] = values.output[point].re;
+        sensitivities[*i] = values
+            .output
+            .get(point)
+            .ok_or("missing paired mismatch point")?
+            .re;
     }
-    let factors = sensitivities
-        .iter()
-        .enumerate()
-        .map(|(i, &s)| (s, acmatch::contribution(&sensitivities, correlation, i)));
     let variance: f64 = components(&sensitivities, draws.lower.as_deref())
         .into_iter()
         .map(|s| s * s)
         .sum();
     if !variance.is_finite() {
-        return Err("non-finite mismatch variance".into());
+        return Err(crate::outcome::execution("non-finite mismatch variance"));
     }
-    scalar_rows(table, draws, output, variance, factors)
+    // Correlated signed terms can individually exceed their finite sum.
+    // Check every term before ranking or truncating the report.
+    let mut factors = Vec::with_capacity(sensitivities.len());
+    for (i, &s) in sensitivities.iter().enumerate() {
+        let term = acmatch::contribution(&sensitivities, correlation, i);
+        if !term.is_finite() {
+            return Err(crate::outcome::execution(
+                "non-finite mismatch contribution",
+            ));
+        }
+        factors.push((s, term));
+    }
+    scalar_rows(table, draws, output, variance, factors.into_iter())
 }
 
 fn scalar_rows(

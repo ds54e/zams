@@ -179,6 +179,9 @@ impl Writer<'_> {
         hashes: Option<[u64; 2]>,
     ) -> std::result::Result<(), String> {
         let missing = self.table.missing();
+        // A finite mean and sigma can still overflow on a particular trial.
+        // Keep the source diagnostic even if a card setter caught it first.
+        let overflow = draw.is_some_and(|x| !x.is_finite());
         let result = result.and_then(|mut values| {
             let width = self.positions.as_ref().map_or(self.metrics.len(), Vec::len);
             if values.len() != width {
@@ -191,7 +194,7 @@ impl Writer<'_> {
                 }
                 values = aligned;
             }
-            if values.iter().flatten().all(|v| v.is_finite()) {
+            if !overflow && values.iter().flatten().all(|v| v.is_finite()) {
                 Ok(values)
             } else {
                 Err("non-finite scalar result".into())
@@ -224,7 +227,10 @@ impl Writer<'_> {
                     crate::Exit::Fail | crate::Exit::Inconclusive
                 );
                 if !assertion {
-                    if matches!(self.report, Report::Summary(_)) || !e.is::<TrialInputError>() {
+                    if overflow
+                        || matches!(self.report, Report::Summary(_))
+                        || !e.is::<TrialInputError>()
+                    {
                         self.failures += 1;
                     } else if !status_column {
                         // Compact OP rows have no status field to report an invalid draw.
@@ -540,6 +546,11 @@ pub(super) fn run(
     // A device row is already bound before the trial, even for probe-only
     // MC. Compare resolved source identities, not synthesized column names.
     if let Some(name) = &source {
+        // The DC setter also accepts the temperature sweep pseudo-source.
+        // MC requires a real independent source on the schema deck.
+        if !deck.has_dc_source(name)? {
+            return Err(format!("MC --source: unknown independent source '{name}'").into());
+        }
         let swept = plan
             .template
             .spectre_at(point)?
@@ -663,7 +674,17 @@ pub(super) fn run(
                     batch.trial_prefix =
                         Some(batch.table.coordinate_prefix(&axes, &die.coordinates));
                     if let Some((name, value)) = draw {
-                        set_sample(&mut die, name, value).map_err(TrialInputError)?;
+                        if let Err(e) = set_sample(&mut die, name, value) {
+                            // A finite draw can overflow after applying M. Count
+                            // this just as the fixed-deck bias override does.
+                            if die
+                                .current_multiplier(name)
+                                .is_some_and(|m| !(m * value).is_finite())
+                            {
+                                return Err(e);
+                            }
+                            return Err(TrialInputError(e).into());
+                        }
                     }
                     crate::soa::check_assertions(&die, scope)?;
                     if analysis == "dc" {
