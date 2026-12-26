@@ -38,6 +38,11 @@ path = "crates/zams-osdi/pdk/bsim4_ecl.sha256"
 SPDX-FileCopyrightText = "2025 University of California"
 SPDX-License-Identifier = "ECL-2.0"
 
+[[annotations]]
+path = "crates/zams-solve/src/osdi/bsim4_soa.rs"
+SPDX-FileCopyrightText = ["2025 University of California", "zams contributors"]
+SPDX-License-Identifier = "Apache-2.0 AND ECL-2.0"
+
 # The individual kernels retain additional upstream notices in their headers.
 [[annotations]]
 path = ["crates/zams-detmath/src/kernels/**", "crates/zams-detmath/LICENSE-libm.txt"]

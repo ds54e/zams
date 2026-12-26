@@ -46,10 +46,14 @@ const HELP: &str = "Usage: zams study run STUDY.json --out DIR [--resume] [--thr
        zams study trim PLAN.json [--json]
        zams study sram PLAN.json [--json]
        zams study faults PLAN.json [--json]
+       zams study equiv --pvt MANIFEST.json --epsilon-v V --delta-t T
+                        --glitch-min-width T --glitch-min-amp V
        zams study report DIR [--specs FILE]
        zams study replay DIR --test T --point P --run R
 Run a zams.study/1 manifest with shared process and mismatch draws.
 Faults compares op or final DC probe values. See zams study faults --help.
+Equiv compares waveform pairs across corners. See zams study equiv --help for
+single-pair input (--a FILE.zwf --b FILE.zwf) and comparison modes.
 Report reads locked captures without solving. Supply a spec array or revised manifest.
 Replay compares one zero-based trial, including its status and binary64 words.
 Center optimizes a zams.center/1 linearized WCD surrogate or a deck within the plan's
