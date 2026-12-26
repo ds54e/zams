@@ -15,8 +15,8 @@ path = "src/main.rs"
 
 [dependencies]
 zams-cosim-runner-core = { path = "../zams-cosim-runner-core" }
-celox = "=0.17.0"
-celox-sv-syntax = "=0.17.0"
+celox = { version = "=0.19.0", default-features = false, features = ["host-runtime"] }
+celox-sv-syntax = "=0.19.0"
 veryl-metadata = "=0.23.0"
 blake3 = "1"
 

@@ -118,27 +118,38 @@ impl<B: SimBackend> Celox<B> {
         if top.iter().all(|&driven| driven) {
             return Ok(Vec::new());
         }
-        // Match the plans used by sim.edges(). Celox closes state-derived
-        // dependencies transitively. Only count domains in a top input's plan.
+        // Match the domains dispatched by sim.edges() for each top input.
         let topology = &sim.program().design.events;
         let backend = sim.backend_ref();
         let plans = sim.derived_tick_plans();
         let mut reachable = vec![false; top.len()];
-        for (id, plan) in plans.iter().enumerate() {
-            if !top[id] || plan.is_none() {
+        let mut mark_reachable = |addr| {
+            if let Some(event) = backend.resolve_event_opt(&addr) {
+                reachable[event.id()] = true;
+            }
+        };
+        for (id, &driven) in top.iter().enumerate() {
+            if !driven {
                 continue;
             }
             let addr = topology.canonical(backend.id_to_addr_slice()[id]);
+            // Both edges of a pin are reachable through the pin itself,
+            // regardless of whether it has a derived-clock plan.
+            for sibling in topology.same_signal_siblings(addr) {
+                mark_reachable(sibling);
+            }
+            let Some(Some(_)) = plans.get(id) else {
+                continue;
+            };
+            // Celox closes state-derived dependencies transitively.
             let derived = topology.derived_events.get(&addr).into_iter().flatten();
             let gated = topology
                 .combinational_derived
                 .get(&addr)
                 .into_iter()
                 .flatten();
-            for target in derived.chain(gated.map(|gate| &gate.clock)) {
-                if let Some(event) = backend.resolve_event_opt(target) {
-                    reachable[event.id()] = true;
-                }
+            for target in derived.copied().chain(gated.map(|gate| gate.clock)) {
+                mark_reachable(target);
             }
         }
 
