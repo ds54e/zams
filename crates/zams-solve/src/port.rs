@@ -1,8 +1,8 @@
 //! Real-reference power waves at differential RF ports.
 use super::{
     noise_weight, schedule_chunks, value, wave_transfer, AdjointWork, Circuit, ComplexSum, Factors,
-    FixedLuPlan, FrozenMatrix, Node, PlannedLane, PlannedSweep, Result, GROUND, ONE, SWEEP_CHUNKS,
-    Z,
+    FixedFactors, FixedLuPlan, FrozenMatrix, Node, PlannedLane, PlannedSweep, Result, GROUND, ONE,
+    SWEEP_CHUNKS, Z,
 };
 use crate::error;
 use crate::linear::Backend;
@@ -27,6 +27,62 @@ pub struct PortPoint {
     pub c_y: Option<Vec<Vec<Z>>>,
 }
 
+impl PortPoint {
+    fn valid_sample(&self, tol: f64) -> bool {
+        tol.is_finite()
+            && tol >= 0.
+            && !self.s.is_empty()
+            && self
+                .s
+                .iter()
+                .all(|r| r.len() == self.s.len() && r.iter().all(|v| v.is_finite()))
+    }
+
+    /// Check |Sij - Sji| at this frequency without exporting a network file.
+    pub fn is_reciprocal(&self, tol: f64) -> bool {
+        self.valid_sample(tol)
+            && self.s.iter().enumerate().all(|(i, row)| {
+                row[..i].iter().enumerate().all(|(j, &s)| {
+                    let d = s - self.s[j][i];
+                    d.re.abs() + d.im.abs() < 0.5 * tol || d.abs() <= tol
+                })
+            })
+    }
+
+    /// Check sampled power-wave gain against 1 + tol. This does not certify
+    /// passivity between frequency samples.
+    pub fn is_passive(&self, tol: f64) -> bool {
+        if !self.valid_sample(tol) {
+            return false;
+        }
+        let n = self.s.len();
+        if n <= crate::passive::MAX_PORTS {
+            // Gershgorin on S S^H. Each dot has n complex terms, and each
+            // radius has n magnitudes. Leave room for both rounding errors
+            // and defer near-lossless or inconclusive cases to the SVD.
+            let mut bounds = [0.; crate::passive::MAX_PORTS];
+            for (i, row) in self.s.iter().enumerate() {
+                for (j, other) in self.s[..=i].iter().enumerate() {
+                    let g = row
+                        .iter()
+                        .zip(other)
+                        .fold(Z::default(), |a, (&x, &y)| a + x * y.conj());
+                    let m = g.abs();
+                    bounds[i] += m;
+                    if i != j {
+                        bounds[j] += m;
+                    }
+                }
+            }
+            let guard = 32. * f64::EPSILON * (n * n) as f64;
+            if bounds[..n].iter().all(|&b| b < 1. - guard) {
+                return true;
+            }
+        }
+        crate::passive::scattering_gain(&self.s.concat(), n).is_some_and(|s| s <= 1. + tol)
+    }
+}
+
 fn zeros(n: usize) -> Matrix {
     vec![vec![Z::default(); n]; n]
 }
@@ -37,6 +93,7 @@ struct PortScratch {
     roots: Vec<f64>,
     inv_roots: Vec<f64>,
     rhs: Vec<Z>,
+    panel: Vec<PanelRow>,
     noise: AdjointWork,
     adjoints: Vec<Vec<ComplexSum>>,
     v: Matrix,
@@ -55,6 +112,7 @@ impl PortScratch {
             roots: ports.iter().map(|p| p.z0.sqrt()).collect(),
             inv_roots: ports.iter().map(|p| p.inv_root()).collect(),
             rhs: vec![Z::default(); dim],
+            panel: Vec::new(),
             noise: AdjointWork::default(),
             adjoints: vec![vec![ComplexSum::default(); dim]; n],
             v: zeros(n),
@@ -303,10 +361,136 @@ fn port_columns(lu: &FixedLuPlan, terminals: &[bool]) -> Vec<usize> {
     columns
 }
 
+// Four independent right hand sides per factor traversal. Keep each
+// quadrature contiguous so the inner loops need no horizontal reductions.
+const WIDTH: usize = 4;
+
+#[derive(Clone, Copy, Default)]
+struct PanelRow {
+    re: [f64; WIDTH],
+    im: [f64; WIDTH],
+}
+
+impl PanelRow {
+    fn get(self, j: usize) -> Z {
+        Z::new(self.re[j], self.im[j])
+    }
+
+    #[inline]
+    fn subtract(&mut self, a: Z, b: Self) {
+        for j in 0..WIDTH {
+            self.re[j] -= a.re * b.re[j] - a.im * b.im[j];
+            self.im[j] -= a.re * b.im[j] + a.im * b.re[j];
+        }
+    }
+
+    // Hoist the denominator of Complex64::div out of the lane loop.
+    // Its overflow recovery halves the numerator before scaling.
+    #[inline(always)]
+    fn divide(self, pivot: Z) -> Self {
+        let scale = pivot.re.abs().max(pivot.im.abs());
+        let (c, d) = (pivot.re / scale, pivot.im / scale);
+        let norm = c * c + d * d;
+        let (c, d) = (c / norm, d / norm);
+        let mut out = Self::default();
+        let mut overflow = false;
+        for j in 0..WIDTH {
+            let (a, b) = (self.re[j] / scale, self.im[j] / scale);
+            overflow |= !a.is_finite() | !b.is_finite();
+            out.re[j] = a * c + b * d;
+            out.im[j] = b * c - a * d;
+        }
+        if overflow {
+            for j in 0..WIDTH {
+                let z = self.get(j) / pivot;
+                out.re[j] = z.re;
+                out.im[j] = z.im;
+            }
+        }
+        out
+    }
+}
+
+struct PortSlots {
+    drive: [usize; 2],
+    voltage: [usize; 2],
+}
+
+impl PortScratch {
+    // Only the unrefined, uncompressed plan can use both traversals.
+    // Leave the tail and any point requiring correction to the scalar solver.
+    fn solve_panels(
+        &mut self,
+        plan: &FixedLuPlan,
+        f: &FixedFactors,
+        columns: &[usize],
+        slots: &[PortSlots],
+    ) -> usize {
+        let x = &mut self.panel;
+        let dim = plan.columns.len();
+        x.resize(dim + 1, PanelRow::default());
+        let inject = |x: &mut [PanelRow], j: usize, [p, n]: [usize; 2], gain| {
+            x[p].re[j] += gain;
+            x[n].re[j] -= gain;
+        };
+        let (groups, _) = slots.as_chunks::<WIDTH>();
+        for (group, ports) in groups.iter().enumerate() {
+            let start = group * WIDTH;
+            x.fill(PanelRow::default());
+            for (j, port) in ports.iter().enumerate() {
+                inject(x, j, port.drive, self.inv_roots[start + j]);
+            }
+            x[dim] = PanelRow::default(); // ground
+            for &k in columns {
+                let v = x[k];
+                for t in plan.columns[k].lower.clone() {
+                    x[plan.lower[t]].subtract(f.l[t], v);
+                }
+            }
+            for &k in columns.iter().rev() {
+                let v = x[k].divide(f.d[k]);
+                x[k] = v;
+                for t in plan.columns[k].upper.clone() {
+                    x[plan.upper[t]].subtract(f.u[t], v);
+                }
+            }
+            for (i, port) in slots.iter().enumerate() {
+                let [p, n] = port.voltage;
+                for j in 0..WIDTH {
+                    self.v[i][start + j] = (x[p].get(j) - x[n].get(j)) * self.inv_roots[i];
+                }
+            }
+            x.fill(PanelRow::default());
+            for (j, port) in ports.iter().enumerate() {
+                inject(x, j, port.voltage, self.inv_roots[start + j]);
+            }
+            for (k, col) in plan.columns.iter().enumerate() {
+                let mut v = x[k];
+                for t in col.upper.clone() {
+                    v.subtract(f.u[t], x[plan.upper[t]]);
+                }
+                x[k] = v.divide(f.d[k]);
+            }
+            for (k, col) in plan.columns.iter().enumerate().rev() {
+                let mut v = x[k];
+                for t in col.lower.clone() {
+                    v.subtract(f.l[t], x[plan.lower[t]]);
+                }
+                x[k] = v;
+                for j in 0..WIDTH {
+                    self.adjoints[start + j][col.pivot] = ComplexSum::from(v.get(j));
+                }
+            }
+        }
+        groups.len() * WIDTH
+    }
+}
+
 struct PortFactors<'a> {
     matrix: &'a FrozenMatrix,
     factors: Factors<'a>,
     columns: &'a [usize],
+    slots: &'a [PortSlots],
     adjoint: Option<&'a PortAdjoint>,
 }
 
@@ -316,6 +500,7 @@ struct PortSweep<'a> {
     sweep: PlannedSweep<'a>,
     lanes: Vec<(PlannedLane, PortScratch)>,
     columns: Vec<usize>,
+    slots: Vec<PortSlots>,
     adjoint: Option<PortAdjoint>,
 }
 
@@ -331,6 +516,7 @@ impl<'a> PortSweep<'a> {
         }
         let mut sweep = PlannedSweep::new(matrix, frequencies);
         let mut columns = Vec::new();
+        let mut slots = Vec::new();
         let mut adjoint = None;
         if let Some(plan) = &mut sweep.plan {
             let mut terminals = vec![false; matrix.pattern.n];
@@ -349,6 +535,21 @@ impl<'a> PortSweep<'a> {
             columns = port_columns(plan, &terminals);
             if share_branches(plan, &terminals) {
                 adjoint = Some(PortAdjoint::new(plan));
+            } else if c.core.rf_ports.len() >= WIDTH {
+                let dim = plan.columns.len();
+                let mut rows = vec![0; dim];
+                let mut inputs = vec![0; dim];
+                for (k, col) in plan.columns.iter().enumerate() {
+                    rows[col.pivot] = k;
+                    inputs[col.input] = k;
+                }
+                for port in &c.core.rf_ports {
+                    let nodes = [port.p, port.n];
+                    slots.push(PortSlots {
+                        drive: nodes.map(|v| rows.get(c.residual_row(v).0).copied().unwrap_or(dim)),
+                        voltage: nodes.map(|v| inputs.get(v.0).copied().unwrap_or(dim)),
+                    });
+                }
             }
         }
         let lanes = (0..workers.min(frequencies.len()))
@@ -358,6 +559,7 @@ impl<'a> PortSweep<'a> {
             sweep,
             lanes,
             columns,
+            slots,
             adjoint,
         })
     }
@@ -385,6 +587,7 @@ impl<'a> PortSweep<'a> {
                             matrix: sweep.matrix,
                             factors,
                             columns: &self.columns,
+                            slots: &self.slots,
                             adjoint: self.adjoint.as_ref(),
                         },
                     )?);
@@ -405,39 +608,57 @@ fn dot(row: &[Z], column: &[Z]) -> Z {
 // For I - V, account for roundoff from subtracting the incident wave.
 fn inverse(a: &mut Matrix, inv: &mut Matrix, roundoff_scale: f64) -> bool {
     let n = a.len();
-    let scale = a
-        .iter()
-        .flatten()
-        .map(|v| v.abs())
-        .fold(roundoff_scale, f64::max);
+    // A strict factor-of-two gap skips hypot only for clear losers.
+    // Retain the rounded magnitudes and the last row on exact pivot ties.
+    let smaller = |z: Z, best: f64| z.re.abs() + z.im.abs() < 0.5 * best;
+    let scale = a.iter().flatten().fold(roundoff_scale, |m, &v| {
+        if smaller(v, m) {
+            m
+        } else {
+            m.max(v.abs())
+        }
+    });
     let tol = 64. * f64::EPSILON * n as f64 * scale;
     for (i, row) in inv.iter_mut().enumerate() {
         row.fill(Z::default());
         row[i] = ONE;
     }
     for k in 0..n {
-        let p = (k..n)
-            .max_by(|&i, &j| a[i][k].abs().total_cmp(&a[j][k].abs()))
-            .unwrap();
+        let (mut p, mut best) = (k, a[k][k].abs());
+        for (i, row) in a.iter().enumerate().skip(k + 1) {
+            if !smaller(row[k], best) {
+                let mag = row[k].abs();
+                if !mag.total_cmp(&best).is_lt() {
+                    (p, best) = (i, mag);
+                }
+            }
+        }
         let pivot = a[p][k];
-        if pivot.abs() <= tol {
+        if best <= tol {
             return false;
         }
         a.swap(k, p);
         inv.swap(k, p);
-        for v in a[k][k + 1..].iter_mut().chain(&mut inv[k]) {
+        let (above, rest) = a.split_at_mut(k);
+        let (row, below) = rest.split_first_mut().unwrap();
+        let (left, rest) = inv.split_at_mut(k);
+        let (identity, right) = rest.split_first_mut().unwrap();
+        let tail = &mut row[k + 1..];
+        for v in tail.iter_mut().chain(identity.iter_mut()) {
             *v = *v / pivot;
         }
         // The pivot column and earlier columns are no longer needed.
-        for i in (0..n).filter(|&i| i != k) {
-            let factor = a[i][k];
-            for j in k + 1..n {
-                let term = factor * a[k][j];
-                a[i][j] -= term;
+        for (r, s) in above
+            .iter_mut()
+            .chain(below)
+            .zip(left.iter_mut().chain(right))
+        {
+            let factor = r[k];
+            for (dst, &v) in r[k + 1..].iter_mut().zip(tail.iter()) {
+                *dst -= factor * v;
             }
-            for j in 0..n {
-                let term = factor * inv[k][j];
-                inv[i][j] -= term;
+            for (dst, &v) in s.iter_mut().zip(identity.iter()) {
+                *dst -= factor * v;
             }
         }
     }
@@ -446,20 +667,19 @@ fn inverse(a: &mut Matrix, inv: &mut Matrix, roundoff_scale: f64) -> bool {
 
 // L * R with a diagonal physical-unit scale applied on both sides.
 fn parameter(left: &Matrix, right: &Matrix, scale: &[f64]) -> Matrix {
-    left.iter()
-        .enumerate()
-        .map(|(i, row)| {
-            (0..row.len())
-                .map(|j| {
-                    row.iter()
-                        .zip(right)
-                        .fold(Z::default(), |s, (&v, r)| s + v * r[j])
-                        * scale[i]
-                        * scale[j]
-                })
-                .collect()
-        })
-        .collect()
+    let mut result = zeros(left.len());
+    for ((dst, row), &gain) in result.iter_mut().zip(left).zip(scale) {
+        // Stream contiguous rows of R without changing the order of a dot.
+        for (&v, r) in row.iter().zip(right) {
+            for (sum, &x) in dst.iter_mut().zip(r) {
+                *sum += v * x;
+            }
+        }
+        for (v, &s) in dst.iter_mut().zip(scale) {
+            *v = *v * gain * s;
+        }
+    }
+    result
 }
 
 fn inject(rhs: &mut [Z], p: Node, n: Node, gain: f64) {
@@ -606,8 +826,8 @@ impl Circuit {
         self.validate_noise_sweep(frequencies, workers)?;
         self.with_lti(backend, |c, bias, matrix| {
             let sources = c.bias_sources(bias, None, flicker)?;
-            let mut points = Vec::with_capacity(frequencies.len());
             let chunk_len = c.noise_chunk_len();
+            let mut points = Vec::new();
             let mut sweep = PortSweep::new(c, &matrix, frequencies, workers.min(chunk_len))?;
             for chunk in frequencies.chunks(chunk_len) {
                 // Only native noise tapes require a strictly increasing grid.
@@ -633,7 +853,7 @@ impl Circuit {
                         })
                     })
                     .collect();
-                points.extend(sweep.run(chunk, |scratch, index, hz, factors| {
+                let batch = sweep.run(chunk, |scratch, index, hz, factors| {
                     let builtin = sources.iter().map(|s| Ok((s.p, s.n, s.density(hz)?)));
                     let tape_index = sorted.as_ref().map_or(index, |grid| {
                         grid.partition_point(|&frequency| frequency < hz)
@@ -654,7 +874,14 @@ impl Circuit {
                         tapes.iter().filter_map(|t| t.drain_gate),
                     )?;
                     Ok(project(point, margins))
-                })?);
+                })?;
+                if chunk.len() == frequencies.len() {
+                    return Ok(batch);
+                }
+                if points.is_empty() {
+                    points.reserve_exact(frequencies.len());
+                }
+                points.extend(batch);
             }
             Ok(points)
         })
@@ -707,11 +934,36 @@ impl Circuit {
             matrix,
             mut factors,
             columns,
+            slots,
             adjoint,
         } = point;
         let mut margins = [0.; 2];
         let ports = &self.core.rf_ports;
         let n = ports.len();
+        // Check growth once for the whole point. Two-port margins can
+        // still force refinement of an individual nearly reflecting port.
+        scratch.noise.residuals.clear();
+        let mut refine_all = false;
+        let mut batched = 0;
+        if NOISE {
+            match &factors {
+                Factors::Planned(plan, f, _) => {
+                    let plan = adjoint.map_or(*plan, |a| &a.plan);
+                    plan.prepare_adjoint(f, hz, false, &mut scratch.noise);
+                    refine_all = !scratch.noise.residuals.is_empty();
+                    if !MARGINS && !refine_all && !slots.is_empty() {
+                        batched = scratch.solve_panels(plan, f, columns, slots);
+                    }
+                }
+                Factors::Pivoted(lane) if n >= WIDTH => {
+                    refine_all = lane
+                        .lu
+                        .noise_factor(matrix.noise_tails(hz))
+                        .needs_refinement();
+                }
+                _ => {}
+            }
+        }
         let PortScratch {
             roots,
             inv_roots,
@@ -724,20 +976,9 @@ impl Circuit {
             inv_v,
             b,
             isc,
+            ..
         } = scratch;
-        // The growth test is common to the point. Cancellation at a
-        // nearly reflecting terminal can force an extra refinement for
-        // just that port, without changing its neighbors' rounding.
-        noise.residuals.clear();
-        let mut regular = false;
-        if NOISE {
-            if let Factors::Planned(plan, f, _) = &factors {
-                let plan = adjoint.map_or(*plan, |a| &a.plan);
-                plan.prepare_adjoint(f, hz, false, noise);
-                regular = !noise.residuals.is_empty();
-            }
-        }
-        for (j, port) in ports.iter().enumerate() {
+        for (j, port) in ports.iter().enumerate().skip(batched) {
             // Preserve the AC unit-current drive and normalization order
             // for noise-disabled sweeps, including selected port subsets.
             // Noise sweeps drive a normalized incident wave of 1/2.
@@ -779,6 +1020,13 @@ impl Circuit {
                 Factors::Pivoted(lane) => {
                     rhs.fill(Z::default());
                     inject(rhs, port.p, port.n, inv_roots[j]);
+                    if n >= WIDTH && !refine_all && !refine {
+                        lane.lu.solve_transpose(rhs, &mut lane.work);
+                        for (x, &v) in out.iter_mut().zip(rhs.iter()) {
+                            *x = ComplexSum::from(v);
+                        }
+                        continue;
+                    }
                     let general = noise
                         .general
                         .get_or_insert_with(|| NoiseAdjointScratch::new(rhs.len()));
@@ -787,7 +1035,7 @@ impl Circuit {
                         matrix.noise_tails(hz),
                         rhs,
                         &mut lane.work,
-                        refine,
+                        refine_all || refine,
                     )?;
                     out.copy_from_slice(h);
                 }
@@ -803,7 +1051,8 @@ impl Circuit {
                     if refine && noise.residuals.is_empty() {
                         plan.prepare_adjoint(f, hz, true, noise);
                     }
-                    let h = plan.solve_adjoint::<true>(f, rhs, work, noise, regular || refine)?;
+                    let h =
+                        plan.solve_adjoint::<true>(f, rhs, work, noise, refine_all || refine)?;
                     if let Some(a) = adjoint {
                         for (x, &i) in out.iter_mut().zip(&a.output) {
                             *x = h[i];
@@ -854,6 +1103,10 @@ impl Circuit {
             match n {
                 2 => small_covariance::<2>(&mut sources, adjoints, inv_v, inv_roots, &mut c_b, c)?,
                 4 => small_covariance::<4>(&mut sources, adjoints, inv_v, inv_roots, &mut c_b, c)?,
+                8 => small_covariance::<8>(&mut sources, adjoints, inv_v, inv_roots, &mut c_b, c)?,
+                16 => {
+                    small_covariance::<16>(&mut sources, adjoints, inv_v, inv_roots, &mut c_b, c)?
+                }
                 _ => {}
             }
         }
@@ -928,6 +1181,24 @@ mod tests {
     use super::*;
     use crate::sparse_lu::SparseLuBackend;
     use crate::{mock_fixture, CircuitBuilder};
+
+    #[test]
+    fn port_diagnostics_detect_coherent_gain_and_asymmetry() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        for _ in 0..8 {
+            let p = b.private_node();
+            b.rf_port(p, GROUND, 50., 0.)?;
+            b.resistor(p, GROUND, 75.);
+        }
+        let mut p = b.build()?.port_sweep(&[1e6], &Backend::Auto)?.remove(0);
+        assert!(p.is_reciprocal(0.) && p.is_passive(0.));
+        // Every column has norm below one, yet the common mode gains 1.6.
+        p.s = vec![vec![ONE * 0.2; 8]; 8];
+        assert!(p.is_reciprocal(0.) && !p.is_passive(1e-10));
+        p.s[1][0].im = 0.25;
+        assert!(!p.is_reciprocal(0.24) && p.is_reciprocal(0.25));
+        Ok(())
+    }
 
     fn point_bits(p: &PortPoint) -> Vec<u64> {
         let mut words = vec![p.frequency_hz.to_bits()];
