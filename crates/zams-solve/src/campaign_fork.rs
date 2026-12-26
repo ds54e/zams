@@ -60,15 +60,32 @@ impl Default for Scenario<'_> {
 #[derive(Clone, Copy, Debug)]
 pub enum Watch<'a> {
     Disabled,
-    /// Keep a full waveform on success.
+    /// Stop only on failure. Waveforms are available if every scenario completes.
     OnFailure(&'a WatchSpec),
     /// Stop on either irreversible verdict.
     OnDecision(&'a WatchSpec),
 }
 
+impl Watch<'_> {
+    fn indicator(self, watch: &CompiledWatch, time: f64, steps: u64) -> Option<IndicatorOutcome> {
+        let passed = match watch.verdict() {
+            IrreversiblyFailed => false,
+            IrreversiblyPassed if matches!(self, Self::OnDecision(_)) => true,
+            _ => return None,
+        };
+        Some(IndicatorOutcome {
+            passed,
+            abort_time: time,
+            accepted_steps: steps,
+            violated_clause: watch.violated_clause(),
+        })
+    }
+}
+
 type Sample = (f64, Arc<[f64]>);
 
-/// Only a run that reached the requested horizon can supply a measurement.
+/// Available through [CampaignReport::full_trajectories] only when every
+/// scenario reached the requested horizon.
 ///
 /// ```compile_fail,E0308
 /// use zams_solve::campaign_fork::{FullTrajectoryOutcome, IndicatorOutcome};
@@ -108,25 +125,14 @@ impl FullTrajectoryOutcome {
 }
 
 #[derive(Debug)]
-pub enum Outcome {
+enum Outcome {
     Aborted(IndicatorOutcome),
     Full(FullTrajectoryOutcome),
 }
 
-impl Outcome {
-    /// A disabled watch has no verdict, including on a complete trajectory.
-    pub fn verdict(&self) -> Option<WatchVerdict> {
-        match self {
-            Self::Aborted(early) if early.passed => Some(IrreversiblyPassed),
-            Self::Aborted(_) => Some(IrreversiblyFailed),
-            Self::Full(full) => full.verdict,
-        }
-    }
-}
-
 #[derive(Debug)]
 pub struct ScenarioRun {
-    pub outcome: Outcome,
+    outcome: Outcome,
     /// Accepted steps after the shared snapshot.
     pub suffix_steps: u64,
     /// Rejected trials after the shared snapshot.
@@ -136,16 +142,62 @@ pub struct ScenarioRun {
     pub waveform_sha256: String,
 }
 
+impl ScenarioRun {
+    /// A disabled watch has no verdict, including on a complete trajectory.
+    pub fn verdict(&self) -> Option<WatchVerdict> {
+        match &self.outcome {
+            Outcome::Aborted(early) if early.passed => Some(IrreversiblyPassed),
+            Outcome::Aborted(_) => Some(IrreversiblyFailed),
+            Outcome::Full(full) => full.verdict,
+        }
+    }
+
+    pub fn violated_clause(&self) -> Option<usize> {
+        match &self.outcome {
+            Outcome::Aborted(early) => early.violated_clause,
+            Outcome::Full(full) => full.violated_clause,
+        }
+    }
+
+    /// Accepted steps through the early decision or the requested horizon.
+    pub fn accepted_steps(&self) -> u64 {
+        match &self.outcome {
+            Outcome::Aborted(early) => early.accepted_steps,
+            Outcome::Full(full) => full.accepted_steps,
+        }
+    }
+
+    /// Present only on early exit, including a decision during shared startup.
+    pub fn indicator(&self) -> Option<IndicatorOutcome> {
+        match self.outcome {
+            Outcome::Aborted(early) => Some(early),
+            Outcome::Full(_) => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct CampaignReport {
     pub canonical_state_hash: u64,
     pub prefix_steps: u64,
     pub prefix_rejected: u64,
-    /// In scenario declaration order.
-    pub scenarios: Vec<ScenarioRun>,
+    scenarios: Vec<ScenarioRun>,
 }
 
 impl CampaignReport {
+    /// Read-only results in declaration order. The population cannot be
+    /// shortened to remove aborted corners before requesting trajectories.
+    ///
+    /// ```compile_fail,E0616
+    /// use zams_solve::campaign_fork::CampaignReport;
+    /// fn filter(report: &mut CampaignReport) {
+    ///     report.scenarios.retain(|run| run.indicator().is_none());
+    /// }
+    /// ```
+    pub fn scenarios(&self) -> &[ScenarioRun] {
+        &self.scenarios
+    }
+
     /// Actual accepted work. No extrapolation of an aborted adaptive mesh.
     pub fn total_steps(&self) -> u128 {
         u128::from(self.prefix_steps)
@@ -158,6 +210,13 @@ impl CampaignReport {
 
     /// Require the entire population before computing a continuous estimator.
     /// Dropping just the aborted corners would bias the sample.
+    ///
+    /// ```compile_fail,E0616
+    /// use zams_solve::campaign_fork::CampaignReport;
+    /// fn select_one(report: &CampaignReport) {
+    ///     let outcome = &report.scenarios()[0].outcome;
+    /// }
+    /// ```
     pub fn full_trajectories(&self) -> Result<Vec<&FullTrajectoryOutcome>> {
         self.scenarios
             .iter()
@@ -233,6 +292,9 @@ impl Netlist {
             |deck, b| {
                 if !self.deck.same_sweep_topology(deck)
                     || self.deck.tran != deck.tran
+                    || self.deck.tran_start != deck.tran_start
+                    // Compare the resolved .tran cap before source limits apply.
+                    || self.deck.transient_config()?.max_step != deck.transient_config()?.max_step
                     || self.deck.tran_uic != deck.tran_uic
                     || self.deck.options != deck.options
                     || self.deck.ic != deck.ic
@@ -368,20 +430,43 @@ impl ForkWatchCampaign {
         if scenarios.is_empty() {
             return Err(error("fork campaign requires at least one scenario"));
         }
-        let observer = match watch {
+        let mut observer = match watch {
             Watch::Disabled => None,
-            Watch::OnFailure(spec) | Watch::OnDecision(spec) => {
-                let mut observer = Observer::compile(spec, self.stop)?;
-                observer.feed(&self.prefix)?;
-                Some(observer)
-            }
+            Watch::OnFailure(spec) | Watch::OnDecision(spec) => Some(spec.compile(self.stop)?),
         };
-        let early_pass = matches!(watch, Watch::OnDecision(_));
+        // A fork at the horizon can still add limits. Leave those records
+        // for the lane that knows which one closes the watch.
+        let (shared, horizon) = self
+            .prefix
+            .split_at(self.prefix.partition_point(|(t, _)| *t < self.stop));
+        let mut prefix_abort = None;
+        if let Some(w) = &mut observer {
+            let mut steps = 0;
+            let mut previous = 0.;
+            for (i, (time, state)) in shared.iter().enumerate() {
+                // A step advances time once, even when it records both limits.
+                steps += u64::from(*time > previous);
+                previous = *time;
+                w.record(*time, state, false)?;
+                if let Some(early) = watch.indicator(w, *time, steps) {
+                    prefix_abort = Some((early, waveform_hash(shared[..=i].iter())?));
+                    break;
+                }
+            }
+        }
         let scenarios = BranchPool::map_sweep(
             scenarios.len(),
             workers,
             || Ok(()),
-            |_, i| self.run_one(scenarios[i], observer.clone(), early_pass),
+            |_, i| {
+                self.run_one(
+                    scenarios[i],
+                    watch,
+                    observer.as_ref(),
+                    horizon,
+                    prefix_abort.as_ref(),
+                )
+            },
         )?;
         Ok(CampaignReport {
             canonical_state_hash: self.snapshot.canonical_state_hash(),
@@ -394,8 +479,10 @@ impl ForkWatchCampaign {
     fn run_one(
         &self,
         scenario: Scenario<'_>,
-        mut observer: Option<Observer<'_>>,
-        early_pass: bool,
+        watch: Watch<'_>,
+        observer: Option<&CompiledWatch>,
+        horizon: &[Sample],
+        prefix_abort: Option<&(IndicatorOutcome, String)>,
     ) -> Result<ScenarioRun> {
         let mut sim = self.snapshot.fork()?;
         let mut suffix = Vec::new();
@@ -421,8 +508,18 @@ impl ForkWatchCampaign {
             }
             drive(&mut sim, port, conductance, current, &mut suffix)?;
         }
+        // Even a startup failure must not mask an invalid edit or drive.
+        if let Some((early, hash)) = prefix_abort {
+            return Ok(ScenarioRun {
+                outcome: Outcome::Aborted(*early),
+                suffix_steps: 0,
+                suffix_rejected: 0,
+                waveform_sha256: hash.clone(),
+            });
+        }
+        let mut observer = observer.cloned();
         let mut cursor = 0;
-        loop {
+        let abort = loop {
             if let Some((end, port)) = release {
                 if sim.time == end {
                     drive(&mut sim, port, 0., 0., &mut suffix)?;
@@ -437,39 +534,35 @@ impl ForkWatchCampaign {
                 }
             }
             if let Some(w) = &mut observer {
-                w.feed(&suffix[cursor..])?;
+                let mut records = horizon.iter().chain(&suffix[cursor..]).peekable();
+                while let Some((time, state)) = records.next() {
+                    w.record(*time, state, *time == self.stop && records.peek().is_none())?;
+                }
                 cursor = suffix.len();
-                if w.verdict == IrreversiblyFailed
-                    || (early_pass && w.verdict == IrreversiblyPassed)
-                {
-                    break;
+                if sim.time < self.stop {
+                    if let Some(early) = watch.indicator(w, sim.time, sim.stats.accepted) {
+                        break Some(early);
+                    }
                 }
             }
             if sim.time == self.stop {
-                break;
+                break None;
             }
             let limit = release.map_or(self.stop, |(t, _)| t);
             let step = advance(&mut sim, limit, &mut suffix)?;
             sim.recycle_step(step);
-        }
+        };
         let waveform_sha256 = waveform_hash(self.prefix.iter().chain(&suffix))?;
-        let verdict = observer.as_ref().map(|w| w.verdict);
-        let violated_clause = observer.as_ref().and_then(|w| w.violated_clause);
         let accepted_steps = sim.stats.accepted;
-        let outcome = if sim.time == self.stop {
+        let outcome = if let Some(early) = abort {
+            Outcome::Aborted(early)
+        } else {
             Outcome::Full(FullTrajectoryOutcome {
-                verdict,
-                violated_clause,
+                verdict: observer.as_ref().map(CompiledWatch::verdict),
+                violated_clause: observer.as_ref().and_then(CompiledWatch::violated_clause),
                 accepted_steps,
                 prefix: self.prefix.clone(),
                 suffix,
-            })
-        } else {
-            Outcome::Aborted(IndicatorOutcome {
-                passed: verdict == Some(IrreversiblyPassed),
-                abort_time: sim.time,
-                accepted_steps,
-                violated_clause,
             })
         };
         Ok(ScenarioRun {
@@ -533,177 +626,10 @@ fn waveform_hash<'a>(samples: impl Iterator<Item = &'a Sample>) -> Result<String
     Ok(portable_sha::hex(&digest))
 }
 
-// CompiledWatch::observe accepts strictly increasing times. Split at boolean
-// gates so that a jump on one probe never discards another probe's history.
-// Each predicate still sees the original absolute times and PWL chords.
-#[derive(Clone)]
-struct Observer<'a> {
-    spec: &'a WatchSpec,
-    stop: f64,
-    tests: Vec<Test<'a>>,
-    last: Option<Sample>,
-    sequence: usize,
-    verdict: WatchVerdict,
-    violated_clause: Option<usize>,
-}
-
-#[derive(Clone)]
-struct Test<'a> {
-    spec: &'a WatchSpec,
-    probe: Node,
-    watch: CompiledWatch,
-    verdict: WatchVerdict,
-    failed_at: usize,
-}
-
-impl<'a> Observer<'a> {
-    fn compile(spec: &'a WatchSpec, stop: f64) -> Result<Self> {
-        fn emit<'a>(spec: &'a WatchSpec, stop: f64, tests: &mut Vec<Test<'a>>) -> Result<()> {
-            let probe = match spec {
-                WatchSpec::And(a, b) | WatchSpec::Or(a, b) => {
-                    emit(a, stop, tests)?;
-                    return emit(b, stop, tests);
-                }
-                WatchSpec::MustStayWithin { probe, .. }
-                | WatchSpec::NoRailCollapse { probe, .. }
-                | WatchSpec::MustCrossBy { probe, .. }
-                | WatchSpec::SettleWithinBy { probe, .. } => *probe,
-            };
-            tests.push(Test {
-                spec,
-                probe,
-                watch: spec.compile(stop)?,
-                verdict: StillPossible,
-                failed_at: 0,
-            });
-            Ok(())
-        }
-        let mut tests = Vec::new();
-        emit(spec, stop, &mut tests)?;
-        Ok(Self {
-            spec,
-            stop,
-            tests,
-            last: None,
-            sequence: 0,
-            verdict: StillPossible,
-            violated_clause: None,
-        })
-    }
-
-    fn feed(&mut self, samples: &[Sample]) -> Result<()> {
-        for (t, x) in samples {
-            self.sequence += 1;
-            let jump = self.last.as_ref().filter(|(time, _)| time == t);
-            for test in &mut self.tests {
-                let v = if let Some((_, before)) = jump {
-                    test.jump(*t, before, x, self.stop)?
-                } else if test.verdict == StillPossible {
-                    test.watch.observe(*t, x)?
-                } else {
-                    test.verdict
-                };
-                if v == IrreversiblyFailed && test.verdict != v {
-                    test.failed_at = self.sequence;
-                }
-                test.verdict = v;
-            }
-            self.last = Some((*t, x.clone()));
-        }
-        let (verdict, clause) = combine(self.spec, &mut self.tests.iter().enumerate());
-        self.verdict = verdict;
-        self.violated_clause = clause.map(|(_, i)| i);
-        Ok(())
-    }
-}
-
-impl Test<'_> {
-    fn jump(&mut self, t: f64, before: &[f64], after: &[f64], stop: f64) -> Result<WatchVerdict> {
-        // The bias record validated the probe, and row layout is invariant.
-        let x = crate::voltage(before, self.probe);
-        let y = crate::voltage(after, self.probe);
-        if !y.is_finite() {
-            return Err(error("non-finite campaign probe"));
-        }
-        if x == y || (self.verdict != StillPossible && t < stop) {
-            return Ok(self.verdict);
-        }
-        match *self.spec {
-            WatchSpec::MustCrossBy {
-                threshold,
-                rising,
-                deadline,
-                ..
-            } => {
-                if t > deadline || self.verdict == IrreversiblyPassed {
-                    return Ok(self.verdict);
-                }
-                if (rising && x < threshold && y >= threshold)
-                    || (!rising && x > threshold && y <= threshold)
-                {
-                    return Ok(IrreversiblyPassed);
-                }
-            }
-            WatchSpec::MustStayWithin {
-                window: [_, end], ..
-            } if t > end => return Ok(self.verdict),
-            WatchSpec::SettleWithinBy { .. } => {
-                if self.verdict != StillPossible {
-                    return Ok(self.verdict);
-                }
-                return Err(error(
-                    "a pending hold requires a continuous probe at a jump",
-                ));
-            }
-            _ if self.verdict == IrreversiblyFailed => return Ok(self.verdict),
-            _ => {}
-        }
-        // An unresolved bound or crossing needs only the new outgoing
-        // value. A constant history cannot add a crossing, and the window
-        // either includes this instant or has not yet started. At the final
-        // time a later limit can still breach a bound or meet a deadline.
-        self.watch = self.spec.compile(stop)?;
-        let initial = self.watch.observe(0., after)?;
-        if t == 0. {
-            Ok(initial)
-        } else {
-            self.watch.observe(t, after)
-        }
-    }
-}
-
-// Report the first failing conjunct or last failing alternative, breaking
-// equal-record ties by declaration order as in CompiledWatch.
-fn combine<'a>(
-    spec: &WatchSpec,
-    tests: &mut impl Iterator<Item = (usize, &'a Test<'a>)>,
-) -> (WatchVerdict, Option<(usize, usize)>) {
-    match spec {
-        WatchSpec::And(a, b) | WatchSpec::Or(a, b) => {
-            let (left, l) = combine(a, tests);
-            let (right, r) = combine(b, tests);
-            if matches!(spec, WatchSpec::And(..)) {
-                (left.and(right), l.into_iter().chain(r).min())
-            } else {
-                (
-                    left.or(right),
-                    l.zip(r).map(|(x, y)| if x.0 >= y.0 { x } else { y }),
-                )
-            }
-        }
-        _ => {
-            let (index, test) = tests.next().unwrap();
-            (
-                test.verdict,
-                (test.verdict == IrreversiblyFailed).then_some((test.failed_at, index)),
-            )
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::watch_abort::{run_transient_with_watch, WatchRunOutcome};
     use std::collections::BTreeSet;
 
     const SNAP: f64 = 60e-9;
@@ -904,9 +830,7 @@ Dclamp out vdd clamp
     }
 
     fn check_indicator(run: &ScenarioRun, cold: &Cold) {
-        let Outcome::Aborted(early) = run.outcome else {
-            panic!("expected early decision")
-        };
+        let early = run.indicator().expect("expected early decision");
         assert_eq!(early.passed, cold.pass);
         assert_eq!(early.violated_clause, (!cold.pass).then_some(1));
         assert_eq!(
@@ -1125,6 +1049,145 @@ C1 out 0 2p
             assert_eq!(limits.len(), 2);
             assert!(limits[0] > 0.9 && limits[1] < 0.1);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fork_rejects_changes_to_tran_max_step_and_start() -> Result<()> {
+        for (parameter, window, edit) in [
+            ("tmax=1n", "0 {tmax}", ("tmax", 2e-9)),
+            ("start=0", "{start} 1n", ("start", 1e-9)),
+        ] {
+            let deck = format!(
+                "Transient limits\n.param {parameter}\nR1 out 0 1k\n.tran 250p 105n {window}"
+            );
+            let campaign = ForkWatchCampaign::from_spice(&deck, 1e-9, &[])?;
+            let changed = Scenario {
+                parameters: &[edit],
+                ..Scenario::default()
+            };
+            let err = campaign.run(&[changed], Watch::Disabled, 1).unwrap_err();
+            assert!(err.to_string().contains("fork edit changed"), "{err}");
+        }
+        Ok(())
+    }
+
+    fn standalone(campaign: &ForkWatchCampaign, spec: &WatchSpec) -> Result<WatchRunOutcome> {
+        run_transient_with_watch(
+            campaign.circuit.clone(),
+            campaign.netlist.deck.transient_config()?,
+            spec.compile(campaign.stop)?,
+            true,
+        )
+    }
+
+    #[test]
+    fn horizon_jump_ties_the_rail_and_crossing_on_the_outgoing_limit() -> Result<()> {
+        let deck = "Rail drop\nV1 out 0 PWL(0 1 4n 1 4n 0)\nR1 out 0 1k\n.tran 250p 4n";
+        for at in [1e-9, 4e-9] {
+            let campaign = ForkWatchCampaign::from_spice(deck, at, &[])?;
+            let probe = campaign.node("out")?;
+            let spec = WatchSpec::NoRailCollapse {
+                probe,
+                min_voltage: 0.5,
+                after_t: 0.,
+            }
+            .and(WatchSpec::MustCrossBy {
+                probe,
+                threshold: 1.5,
+                rising: true,
+                deadline: campaign.stop,
+            });
+            let WatchRunOutcome::Complete(reference) = standalone(&campaign, &spec)? else {
+                panic!("unexpected early decision")
+            };
+            assert_eq!(reference.violated_clause, Some(0));
+            let report = campaign.run(&[Scenario::default()], Watch::OnFailure(&spec), 1)?;
+            let run = &report.scenarios()[0];
+            assert_eq!(run.indicator(), None);
+            assert_eq!(run.verdict(), Some(reference.verdict));
+            assert_eq!(run.violated_clause(), reference.violated_clause);
+            assert_eq!(run.accepted_steps(), report.prefix_steps + run.suffix_steps);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn settle_hold_survives_an_in_band_jump_at_the_fork() -> Result<()> {
+        let deck = "Step\n.param v=0\nV1 out 0 {v}\nR1 out 0 1k\n.tran 250p 4n";
+        let campaign = ForkWatchCampaign::from_spice(deck, 1e-9, &[])?;
+        let probe = campaign.node("out")?;
+        let spec = WatchSpec::SettleWithinBy {
+            probe,
+            target: 0.5,
+            band: 0.6,
+            hold_duration: 2e-9,
+            deadline: 2.5e-9,
+        };
+        let step = Scenario {
+            parameters: &[("v", 1.)],
+            ..Scenario::default()
+        };
+        let report = campaign.run(&[step], Watch::OnFailure(&spec), 1)?;
+        let full = report.full_trajectories()?[0];
+        assert_eq!(full.verdict, Some(IrreversiblyPassed));
+        let limits: Vec<_> = full
+            .samples()
+            .filter(|(t, _)| *t == campaign.snapshot().time())
+            .map(|(_, x)| x[probe.0])
+            .collect();
+        assert_eq!(limits, [0., 1.]);
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_decisions_keep_their_time_step_and_waveform() -> Result<()> {
+        let deck = "Startup\nV1 out 0 PWL(0 0 1n 0 1n 1)\nR1 out 0 1k\n.tran 250p 5n";
+        let campaign = ForkWatchCampaign::from_spice(deck, 3e-9, &[])?;
+        let probe = campaign.node("out")?;
+        let rise = WatchSpec::MustCrossBy {
+            probe,
+            threshold: 0.5,
+            rising: true,
+            deadline: 1e-9,
+        };
+        let rail = WatchSpec::NoRailCollapse {
+            probe,
+            min_voltage: 0.5,
+            after_t: 0.,
+        };
+        for (spec, mode) in [
+            (&rise, Watch::OnDecision(&rise)),
+            (&rail, Watch::OnFailure(&rail)),
+        ] {
+            let WatchRunOutcome::AbortedIndicator(reference) = standalone(&campaign, spec)? else {
+                panic!("expected startup decision")
+            };
+            assert!(reference.abort_time < campaign.snapshot().time());
+            let end = campaign
+                .prefix
+                .partition_point(|(t, _)| *t <= reference.abort_time);
+            let report = campaign.run(&[Scenario::default(); 2], mode, 2)?;
+            for run in report.scenarios() {
+                assert_eq!(run.indicator(), Some(reference));
+                assert_eq!(run.accepted_steps(), reference.accepted_steps);
+                assert_eq!(run.suffix_steps, 0);
+                assert_eq!(run.waveform_sha256, cold_hash(&campaign.prefix[..end]));
+            }
+            assert_eq!(report.total_steps(), u128::from(report.prefix_steps));
+        }
+        let invalid = Scenario {
+            parameters: &[("unknown", 1.)],
+            ..Scenario::default()
+        };
+        assert!(campaign
+            .run(&[invalid], Watch::OnFailure(&rail), 1)
+            .is_err());
+        let report = campaign.run(&[Scenario::default()], Watch::OnFailure(&rise), 1)?;
+        assert_eq!(
+            report.full_trajectories()?[0].verdict,
+            Some(IrreversiblyPassed)
+        );
         Ok(())
     }
 
