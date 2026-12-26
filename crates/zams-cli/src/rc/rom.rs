@@ -155,7 +155,7 @@ fn matrices(path: &Path, ports: &[&str]) -> Result<(Matrix, Matrix)> {
     Ok((g, c))
 }
 
-fn destination(value: &str) -> Result<PathBuf> {
+pub(super) fn destination(value: &str) -> Result<PathBuf> {
     if value == "-" || value.trim().is_empty() {
         return Err("expected a regular RC output file".into());
     }

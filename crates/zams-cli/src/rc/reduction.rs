@@ -1,9 +1,9 @@
 use super::{underflowed, BranchId, Import, Network, LITERAL_DIVIDER, LITERAL_SLASH};
-use crate::{expr::scalar, output_path, parse_flags, Result, Scratch};
+use crate::{expr::scalar, parse_flags, Result, Scratch};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
-    fs::{self, File},
+    fs,
     io::{BufWriter, Write},
     path::Path,
 };
@@ -259,9 +259,15 @@ impl Network {
     pub(super) fn add_reduction_ports(&mut self, ports: &str) -> Result<()> {
         let mut exported: std::collections::BTreeSet<_> =
             self.formal_ports.iter().flatten().copied().collect();
+        // An existing formal may be requested once. Distinct SPEF terminals
+        // joined by an ideal short still need separate external spellings.
+        let mut requested = HashSet::new();
         for name in ports.split(',') {
             let name = name.trim();
             let id = self.reduction_port(name)?;
+            if !requested.insert(id) {
+                return Err(format!("--ports: duplicate reduction port {name}").into());
+            }
             self.ports.insert(id);
             if let Some(formals) = &mut self.formal_ports {
                 if exported.insert(id) {
@@ -494,10 +500,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
 }
 
 fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
-    // Independent ROM columns and frequency points each use one solver
-    // worker. As in study rfic, record that count even on input errors.
+    // Each TICER block, ROM column or frequency job uses one solver worker.
+    // Report that count independently of the parallel job budget.
     let rom = args.iter().any(|a| a == "--subckt-out");
-    if rom && crate::outcome::json() {
+    if crate::outcome::json() {
         crate::outcome::report().threads = Some(1);
     }
     let Some(flags) = parse_flags(
@@ -595,12 +601,10 @@ fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
     if rom {
         return super::rom::run(&flags, path, fmax, rtol, threads, report);
     }
-    let dest = output_path(Path::new(&flags["--reduce"]))?;
-    if dest
-        == path
-            .canonicalize()
-            .map_err(|e| format!("{}: {e}", path.display()))?
-    {
+    let dest = super::rom::destination(&flags["--reduce"])?;
+    let input = crate::source_text::canonicalize_input(path)
+        .map_err(|e| crate::outcome::input(format!("{}: {e}", path.display())))?;
+    if dest == input {
         return Err("reduction would overwrite the input".into());
     }
     if dest
@@ -609,7 +613,7 @@ fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
     {
         return Err("reduced output is DSPF, use a .dspf path".into());
     }
-    let mut n = Network::read(path, Import::Reduce(ports))?;
+    let mut n = Network::read(path, Import::Reduce(ports)).map_err(crate::outcome::input)?;
     let mut layout = n.dspf.take().unwrap();
     // SPEF pins and private hierarchical owners also need one DSPF group
     // per owner. They have no DSPF annotation payload to reproduce.
@@ -674,7 +678,7 @@ fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
     n.install_reduction(reduced.edges, &original_r)?;
     let scratch = Scratch::in_dir(dest.parent().ok_or("missing output parent")?)?;
     let stage = scratch.0.join("reduced.dspf");
-    let mut out = BufWriter::new(File::create(&stage)?);
+    let mut out = BufWriter::new(fs::File::create(&stage)?);
     let names: Vec<_> = n
         .ordered_names()
         .into_iter()
@@ -719,7 +723,7 @@ fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
     writeln!(out, ".ends")?;
     out.flush()?;
     drop(out);
-    fs::rename(stage, dest)?;
+    zams_cli::publish::replace_regular(&stage, &dest).map_err(crate::outcome::output)?;
     if reduced.eliminated == 0 {
         let _ = writeln!(
             std::io::stderr(),

@@ -266,7 +266,7 @@ fn parse_cell(path: &Path) -> Result<Cell> {
         devices: vec![],
         rc: Network::default(),
     };
-    let mut owner = None;
+    let mut state = super::DspfState::default();
     let mut instances = false;
     let mut ended = false;
     let mut lines: Vec<(usize, String)> = Vec::new();
@@ -322,11 +322,11 @@ fn parse_cell(path: &Path) -> Result<Cell> {
                 ended = true
             }
             ".end" if ended => (),
-            "*|ground_net" => super::dspf(&text, &mut owner, &mut cell.rc, line as u64)
+            "*|ground_net" => super::dspf(&text, &mut state, &mut cell.rc, line as u64)
                 .map_err(|e| bad(&e.to_string()))?,
-            "*|s" if owner.is_some() && !instances && !ended => (),
+            "*|s" if state.owner.is_some() && !instances && !ended => (),
             "*|net" | "*|p" | "*|i" if !instances && !ended && !cell.name.is_empty() => {
-                super::dspf(&text, &mut owner, &mut cell.rc, line as u64)
+                super::dspf(&text, &mut state, &mut cell.rc, line as u64)
                     .map_err(|e| error(path, line, if tag == "*|i" { 6 } else { 7 }, cmd, e))?;
             }
             _ if ended || cell.name.is_empty() => return Err(bad("record outside DSPF cell")),
@@ -339,9 +339,9 @@ fn parse_cell(path: &Path) -> Result<Cell> {
                     }),
                 });
             }
-            _ if !instances && tag.starts_with(['r', 'c']) && owner.is_some() => {
+            _ if !instances && tag.starts_with(['r', 'c']) && state.owner.is_some() => {
                 let record = text.split(['$', ';']).next().unwrap();
-                super::dspf(record, &mut owner, &mut cell.rc, line as u64)
+                super::dspf(record, &mut state, &mut cell.rc, line as u64)
                     .map_err(|e| bad(&e.to_string()))?;
             }
             _ => return Err(bad("unsupported DSPF record or delimiter")),

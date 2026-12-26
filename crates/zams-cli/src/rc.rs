@@ -421,7 +421,7 @@ impl Network {
         let mut record = SpefRecord::default();
         let mut line = String::new();
         let mut count = 0u64;
-        let mut dspf_net = None;
+        let mut dspf_state = DspfState::default();
         let mut instances = false;
         let mut formals = Vec::new();
         let mut possible_title = None;
@@ -518,6 +518,21 @@ impl Network {
                     .split(|c: char| c.is_whitespace() || c == '/')
                     .next()
                     .is_some_and(|word| word.eq_ignore_ascii_case("*SPEF"));
+                // SPEF short folding can remove branches. Never apply it to
+                // an existing DSPF layout that references the original indices.
+                if spef
+                    && (subckt_seen
+                        || !net.names.is_empty()
+                        || dspf_state.owner.is_some()
+                        || net.dspf_ground.is_some()
+                        || net.divider.is_some())
+                {
+                    return Err(format!(
+                        "{}:{count}: unexpected *SPEF after DSPF records",
+                        path.display()
+                    )
+                    .into());
+                }
             }
             if s.contains([LITERAL_SLASH, LITERAL_DIVIDER]) {
                 let reason = if spef && s.contains(LITERAL_SLASH) {
@@ -604,17 +619,17 @@ impl Network {
                     )
                     .into());
                 }
-                formals.extend(fields.map(str::to_owned));
+                formals.extend(fields.map(|name| (name.to_owned(), count)));
                 continue;
             }
             if let Some(rest) = s.strip_prefix('+').filter(|_| port_continuation) {
-                formals.extend(rest.split_whitespace().map(str::to_owned));
+                formals.extend(rest.split_whitespace().map(|name| (name.to_owned(), count)));
                 continue;
             }
             if !s.is_empty() && !s.starts_with('*') {
                 port_continuation = false;
             }
-            dspf(s, &mut dspf_net, &mut net, count)
+            dspf(s, &mut dspf_state, &mut net, count)
                 .map_err(|e| format!("{}:{count}: {e}", path.display()))?;
         }
         // A bare parameter can resemble prose. If neither terminal occurs
@@ -630,7 +645,7 @@ impl Network {
                 || connected
                 || (!saw_end && fields.next().is_some_and(|value| scalar(value).is_ok()))
         }) {
-            dspf(&card, &mut dspf_net, &mut net, 1)
+            dspf(&card, &mut dspf_state, &mut net, 1)
                 .map_err(|e| format!("{}:1: {e}", path.display()))?;
         }
         if let Some(start) = lexer.block {
@@ -667,8 +682,22 @@ impl Network {
             return Err(format!("{}:{}: no RC records", path.display(), count.max(1)).into());
         }
         let mut ordered = Vec::with_capacity(formals.len());
-        for name in formals {
+        // A formal may also have a *|P annotation. Check uniqueness within
+        // the positional list independently, including continuation lines.
+        let mut seen = BTreeSet::new();
+        for (name, line) in formals {
             let id = net.intern(&name)?;
+            // Recognize the common reference without changing allocation
+            // order. A *|GROUND_NET formal can still be a local return.
+            let ground = name == "0"
+                || (name.eq_ignore_ascii_case("gnd") && net.dspf_ground.as_deref() != Some("gnd"));
+            if !seen.insert((!ground).then_some(id)) {
+                return Err(format!(
+                    "{}:{line}: duplicate DSPF formal port {name}",
+                    path.display()
+                )
+                .into());
+            }
             net.ports.insert(id);
             ordered.push(id);
         }
@@ -983,6 +1012,13 @@ fn spice_first_line(line: &str, rom: bool) -> FirstLine {
                 .is_some_and(|suffix| suffix.parse::<usize>().is_ok())
         {
             FirstLine::Card
+        } else if rom
+            && name.starts_with(['r', 'R', 'c', 'C'])
+            && line.split_whitespace().count() == 3
+        {
+            // A three-word title such as "RC bus model" can also be a
+            // named device missing its value. Check the terminals below.
+            FirstLine::Ambiguous
         } else {
             FirstLine::Title
         };
@@ -1152,7 +1188,13 @@ fn dspf_record<'a>(
     }
 }
 
-fn dspf(s: &str, owner: &mut Option<String>, net: &mut Network, line: u64) -> Result<()> {
+#[derive(Default)]
+struct DspfState {
+    owner: Option<String>,
+    ports: BTreeSet<u32>,
+}
+
+fn dspf(s: &str, state: &mut DspfState, net: &mut Network, line: u64) -> Result<()> {
     let mut w = s.split_whitespace();
     let Some(cmd) = w.next() else { return Ok(()) };
     if cmd.eq_ignore_ascii_case("*|DIVIDER") {
@@ -1177,14 +1219,18 @@ fn dspf(s: &str, owner: &mut Option<String>, net: &mut Network, line: u64) -> Re
         if let Some(divider) = net.divider {
             net.record_owner(&name, divider);
         }
+        let cap = w.next().unwrap_or("0");
+        let value = scalar(cap)?;
+        if value < 0. || underflowed(cap, value) {
+            return Err(format!("invalid parasitic RC value {cap:?}").into());
+        }
         if let Some(layout) = &mut net.dspf {
-            let cap = w.next().unwrap_or("0");
             net.name_bytes = net.name_bytes.saturating_add(name.len() + cap.len());
             layout.begin(&name, cap);
         }
         net.resistor_owners
             .push((net.resistors.len(), name.clone()));
-        *owner = Some(name);
+        state.owner = Some(name);
         return Ok(());
     }
     let tag = cmd.split('(').next().unwrap_or(cmd);
@@ -1225,8 +1271,13 @@ fn dspf(s: &str, owner: &mut Option<String>, net: &mut Network, line: u64) -> Re
                     .next()
                     .ok_or("missing DSPF terminal")?
                     .to_ascii_lowercase(),
-                net: owner.clone().ok_or("DSPF instance pin outside *|NET")?,
+                net: state
+                    .owner
+                    .clone()
+                    .ok_or("DSPF instance pin outside *|NET")?,
             });
+        } else if !state.ports.insert(id) {
+            return Err(format!("duplicate DSPF port {name}").into());
         }
         if let Some(layout) = &mut net.dspf {
             let fields = fields.collect::<Vec<_>>().join(" ");
@@ -1311,7 +1362,10 @@ fn dspf_rc<'a>(
     let geometry = geometry(w)?;
     let p = net.intern(p)?;
     let n = net.intern(n)?;
-    let short = raw == "0" && name.starts_with(BOUNDARY_SHORT);
+    let short = raw == "0"
+        && name
+            .strip_prefix(BOUNDARY_SHORT)
+            .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()));
     if let Some(layout) = &mut net.dspf {
         layout.branch(if short {
             BranchId::Short(net.boundary_shorts.len())
@@ -1456,6 +1510,27 @@ struct SpefRecord {
 }
 
 impl SpefRecord {
+    // Keep an invalid numeric value (including NaN) in the ambiguous
+    // layout search. Treating it unconditionally as a node can consume
+    // the next capacitor's index as the value of a fictitious coupling.
+    fn ambiguous_cap(&self) -> bool {
+        let third = &self.fields[2].0;
+        self.fields[3].0.parse::<u64>().is_ok()
+            && (third.parse::<f64>().is_ok()
+                || (third.contains(':') && spef_value(third, 1., false).is_ok()))
+    }
+
+    // A lone integer can start a truncated record if the preceding
+    // three fields already account for the whole net. Otherwise allow
+    // wrapped couplings even when the declared total was rounded.
+    fn possible_truncation(&self, spef: &Spef) -> bool {
+        self.fields[2].1 != self.fields[3].1
+            && self.ambiguous_cap()
+            && spef_value(&self.fields[2].0, spef.c.unwrap_or(1.), false)
+                .ok()
+                .is_none_or(|c| (spef.cap_sum + c - spef.cap_total).abs() <= 1e-12 * spef.cap_total)
+    }
+
     // A keyword starts a card, except for the optional *D_NET routing
     // attribute. Within a section use its field counts, not line breaks.
     fn complete_len(&self, spef: &Spef, next: &str) -> usize {
@@ -1483,9 +1558,7 @@ impl SpefRecord {
                 // Stream unambiguous caps. When both widths are possible,
                 // defer the suffix until the next section keyword.
                 Section::Cap if self.len == 4 => {
-                    if self.fields[3].0.parse::<u64>().is_err()
-                        || spef_value(&self.fields[2].0, 1., false).is_err()
-                    {
+                    if !self.ambiguous_cap() {
                         4
                     } else if next.parse::<u64>().is_err() {
                         3
@@ -1670,7 +1743,10 @@ impl SpefRecord {
         net: &mut Network,
         path: &Path,
     ) -> Result<()> {
-        if spef.section == Section::Cap && count > 4 && !spef_keyword(&self.fields[0].0) {
+        if spef.section == Section::Cap
+            && !spef_keyword(&self.fields[0].0)
+            && (count > 4 || (count == 4 && self.possible_truncation(spef)))
+        {
             let widths = self.cap_widths(spef);
             if widths.is_empty() {
                 return Err(format!(
@@ -1741,6 +1817,7 @@ struct Spef {
     // A map entry can contain a complete pin, including escaped delimiters.
     names: HashMap<String, (String, Option<usize>)>,
     instance_pins: BTreeSet<u32>,
+    port_connections: BTreeSet<u32>,
     r: Option<f64>,
     c: Option<f64>,
 }
@@ -2036,8 +2113,33 @@ impl Spef {
             "*DEFINE" | "*POWER_NETS" | "*GROUND_NETS" => {
                 self.section = Section::Metadata;
             }
-            // Optional connection attributes do not change the RC graph.
-            "*C" | "*L" | "*S" | "*D" if matches!(self.section, Section::Conn | Section::Ports) => {
+            // These attributes are metadata, but a truncated card must not
+            // swallow malformed records before the next section keyword.
+            "*C" if matches!(self.section, Section::Conn | Section::Ports) => {
+                if w.len() != 2 || !w.all(|s| s.parse::<f64>().is_ok_and(f64::is_finite)) {
+                    return Err("expected two finite SPEF coordinates".into());
+                }
+            }
+            "*L" if matches!(self.section, Section::Conn | Section::Ports) => {
+                let load = w.next().ok_or("missing SPEF load capacitance")?;
+                spef_value(load, self.c.unwrap_or(1.), false)?;
+                if w.next().is_some() {
+                    return Err("unexpected SPEF load fields".into());
+                }
+            }
+            "*D" if matches!(self.section, Section::Conn | Section::Ports) => {
+                self.name(w.next().ok_or("missing SPEF driver")?, scratch)?;
+                if w.next().is_some() {
+                    return Err("unexpected SPEF driver fields".into());
+                }
+            }
+            "*S" if matches!(self.section, Section::Conn | Section::Ports) => {
+                if !matches!(w.len(), 2 | 4) {
+                    return Err("invalid SPEF slew attribute".into());
+                }
+                for value in w {
+                    spef_value(value, 1., false)?;
+                }
             }
             "*I" | "*P" if self.section == Section::Conn => {
                 let raw_pin = w.next().ok_or("missing SPEF pin")?;
@@ -2062,17 +2164,27 @@ impl Spef {
                     if !self.instance_pins.insert(node) {
                         return Err(format!("duplicate SPEF instance pin {raw_pin}").into());
                     }
+                } else if !self.port_connections.insert(node) {
+                    return Err(format!("duplicate SPEF port connection {raw_pin}").into());
                 }
                 spef_direction(w.next())?;
+                if w.next().is_some() {
+                    return Err(format!("unexpected SPEF {cmd} fields").into());
+                }
             }
             "*I" | "*P" => return Err(format!("{cmd} outside SPEF *CONN").into()),
             "*N" if self.section == Section::Conn => {
                 self.name(w.next().ok_or("missing SPEF coordinate node")?, scratch)?;
+                if w.next().is_some() {
+                    return Err("unexpected SPEF coordinate node fields".into());
+                }
             }
             _ if self.section == Section::Ports && !spef_keyword(cmd) => {
                 let id = net.id(self.name(cmd, scratch)?)?;
                 spef_direction(w.next())?;
-                net.ports.insert(id);
+                if !net.ports.insert(id) {
+                    return Err(format!("duplicate SPEF port {cmd}").into());
+                }
             }
             _ if self.section == Section::Names
                 && cmd
@@ -2801,8 +2913,9 @@ with /* markers */" /* ignore " and // */
         }
         assert_eq!(spef_value("0:0.00e-999:1", 1e-15, false)?, 0.);
         let mut net = Network::default();
-        assert!(dspf("C1 a b 1e-999", &mut None, &mut net, 1).is_err());
-        dspf("C2 a b 0e-999", &mut None, &mut net, 1)?;
+        let mut state = DspfState::default();
+        assert!(dspf("C1 a b 1e-999", &mut state, &mut net, 1).is_err());
+        dspf("C2 a b 0e-999", &mut state, &mut net, 1)?;
         assert_eq!(net.capacitors.len(), 1);
         Ok(())
     }
@@ -2838,7 +2951,7 @@ with /* markers */" /* ignore " and // */
         assert_eq!(spef_value("0:0.0e-20:1", 1., true)?, 0.);
         assert_eq!(spef_value("0:1:2", 1., true)?, 1.);
         let mut net = Network::default();
-        assert!(dspf("R1 a b 0", &mut None, &mut net, 1).is_err());
+        assert!(dspf("R1 a b 0", &mut DspfState::default(), &mut net, 1).is_err());
         Ok(())
     }
 
@@ -2967,13 +3080,13 @@ tap%2ev O
     #[test]
     fn compact_pin_records_end_before_trailing_comments() -> Result<()> {
         let mut net = Network::default();
-        let mut owner = None;
+        let mut state = DspfState::default();
         for record in [
             "*|NET n 0",
             "*|P(n(2)) // external",
             "*|i(tap R1 P) // device (output)",
         ] {
-            dspf(record, &mut owner, &mut net, 1)?;
+            dspf(record, &mut state, &mut net, 1)?;
         }
         assert_eq!(
             net.ports,
