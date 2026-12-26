@@ -18,6 +18,7 @@ mod panel;
 mod solve_plan;
 pub mod stale_lu_gmres;
 mod triplets;
+pub mod woodbury;
 pub mod woodbury_telemetry;
 pub use helix::HelixLu;
 pub(crate) use helix::{storage_slots, FactorShape, JacobianChanges, PackedPlan, Symbolic};
