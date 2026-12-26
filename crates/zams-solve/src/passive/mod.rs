@@ -22,6 +22,7 @@
 //! the longest reference-plane delay behind its accepted time.
 mod fit;
 mod lumped;
+pub mod sampled_clique_schur;
 pub mod step;
 pub mod touchstone64;
 pub const MAX_PORTS: usize = 64;
