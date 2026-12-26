@@ -4,6 +4,7 @@
 //! Jacobians sampled in the corresponding analysis (e.g. MOS1 and quasi-static PSP103).
 //! Positive charge flows from ground **into** the selected KCL node.
 
+use crate::checkpoint_sens::{AnchorAdjoints, TralStage, TralTrace};
 use crate::linear::{Csc, Matrix};
 use crate::sparse_lu::{CscPattern, GpLu, SparseLuBackend};
 use crate::DcMismatchDerivative;
@@ -670,6 +671,8 @@ fn stage_history(
 }
 
 struct Stage {
+    step: usize,
+    tral: TralStage,
     alpha: f64,
     lu: Arc<GpLu>,
     history: Vec<History>,
@@ -773,6 +776,8 @@ impl StartupSample {
 // The independent Euler or trapezoidal half-step contributes a direct
 // residual sample and a history term at the left endpoint.
 struct HalfStep<'a> {
+    step: usize,
+    tral: &'a TralStage,
     history: History,
     time: f64,
     x: &'a [f64],
@@ -789,7 +794,7 @@ pub struct AdjointTape {
     steps: Vec<AdjointStep>,
     // TR-BDF2 already stores the stage in biases. Keep other dense samples
     // separate so they do not change the public stage or heatmap indexing.
-    dense: Vec<(Midpoint, Vec<f64>)>,
+    dense: Vec<(Midpoint, Vec<f64>, TralStage)>,
     injectable: Vec<bool>,
 }
 
@@ -816,6 +821,9 @@ impl AdjointTape {
     /// Advance from the simulator's current time to an exact strobe endpoint.
     /// Fixed linear stages share factors for identical integration coefficients.
     /// A switch jump ends the smooth interval and yields an error.
+    /// TRAL differentiates the accepted grid and sequence of affine anchors.
+    /// Recording fails on a grazing radius, an ambiguous wake within a
+    /// step, or a latent device whose anchor predates the recording.
     pub fn record(sim: &mut Simulator, strobe: f64) -> Result<Self> {
         check_jump(&sim.circuit, sim.time)?;
         check_adjoint_start(sim)?;
@@ -825,15 +833,20 @@ impl AdjointTape {
         if sim.config.white_noise_seed.is_some() {
             return Err(error("adjoint requires deterministic stages"));
         }
-        if sim.config.tral.is_some() || sim.circuit.tral.is_some() {
-            return Err(error("adjoint recording does not support TRAL=on"));
-        }
         if !strobe.is_finite() || strobe <= sim.time || !sim.circuit.periodic_memoryless() {
             return Err(error(
                 "adjoint requires a forward interval and devices without hidden state",
             ));
         }
-        let start = Bias::sample(&sim.circuit, sim.time, sim.x.clone(), None)?;
+        let mut trace = TralTrace::new(sim)?;
+        // Unlimited probes must not evict an accepted native image or train
+        // the forward worker's caches between two latent steps.
+        let circuit = if sim.circuit.tral_enabled() {
+            sim.circuit.worker_clone()?
+        } else {
+            sim.circuit.clone()
+        };
+        let start = Bias::sample(&circuit, sim.time, sim.x.clone(), None)?;
         // Only the RHS may change. In particular, nonlinear flags alone do
         // not exclude time-dependent device Jacobians. Never reuse the DC LU.
         let fixed = sim.circuit.is_purely_linear_for_lu_reuse();
@@ -864,7 +877,7 @@ impl AdjointTape {
             let projected = !sim.at_initial_dc();
             // Keep the accepted startup bias, including the selected DC branch.
             let x = x.clone();
-            let (f, q) = sim.circuit.jacobians(start.t, &x)?;
+            let (f, q) = circuit.jacobians(start.t, &x)?;
             Some(InitialDc {
                 x,
                 lu: pool.linearize(&f, &q, 0., sim.circuit.dc_clamps())?,
@@ -875,7 +888,7 @@ impl AdjointTape {
         };
         let mut tape = Self {
             initial_dc,
-            circuit: sim.circuit.clone(),
+            circuit,
             atol: sim.config.atol,
             biases: vec![start],
             stages: vec![],
@@ -887,7 +900,7 @@ impl AdjointTape {
             let circuit = sim.circuit.clone();
             let prior = sim.previous_charge_sample().map(|s| s.time);
             let previous_h = prior.map(|t| sim.time - t);
-            let (step, _) = sim.step(strobe)?;
+            let (step, _, tral) = trace.advance(sim, strobe)?;
             check_jump(&sim.circuit, step.start)?;
             if !sim.circuit.same_devices(&circuit) {
                 return Err(error("switch jump inside adjoint interval"));
@@ -896,15 +909,15 @@ impl AdjointTape {
             let h = step.end - step.start;
             let kind = Midpoint::new(sim, &step, prior)?;
             let middle = if step.method == Method::TrBdf2 {
-                tape.dense.push((kind, Vec::new()));
-                Some((step.start + GAMMA * h, step.stage.into()))
+                tape.dense.push((kind, Vec::new(), TralStage::default()));
+                Some((step.start + GAMMA * h, step.stage.into(), tral.middle))
             } else {
-                tape.dense.push((kind, step.stage));
+                tape.dense.push((kind, step.stage, tral.middle));
                 None
             };
-            for (i, (t, x)) in middle
+            for (i, (t, x, tral)) in middle
                 .into_iter()
-                .chain([(step.end, step.last)])
+                .chain([(step.end, step.last, tral.end)])
                 .enumerate()
             {
                 let (alpha, mut history) = stage_history(step.method, h, i + 1, previous_h);
@@ -922,19 +935,37 @@ impl AdjointTape {
                         term.parent += parent;
                     }
                 }
-                let bias = Bias::sample(&circuit, t, x, fixed.then_some(&tape.biases[0]))?;
+                let probe = if circuit.tral_enabled() {
+                    &tape.circuit
+                } else {
+                    &circuit
+                };
+                let bias = Bias::sample(probe, t, x, fixed.then_some(&tape.biases[0]))?;
                 let key = alpha.to_bits();
                 let lu = match factors.get(&key) {
                     Some(lu) => Arc::clone(lu),
                     None => {
-                        let lu = Arc::new(pool.linearize(&bias.f, &bias.q, alpha, &[])?);
+                        let lu = if tral.is_empty() {
+                            pool.linearize(&bias.f, &bias.q, alpha, &[])?
+                        } else {
+                            let mut matrices = ((*bias.f).clone(), (*bias.q).clone());
+                            tral.patch(&mut matrices);
+                            pool.linearize(&matrices.0, &matrices.1, alpha, &[])?
+                        };
+                        let lu = Arc::new(lu);
                         if fixed {
                             factors.insert(key, lu.clone());
                         }
                         lu
                     }
                 };
-                tape.stages.push(Stage { alpha, lu, history });
+                tape.stages.push(Stage {
+                    step: tape.steps.len() + 1,
+                    tral,
+                    alpha,
+                    lu,
+                    history,
+                });
                 tape.biases.push(bias);
             }
             tape.steps.push(AdjointStep {
@@ -968,7 +999,7 @@ impl AdjointTape {
             n,
         )?;
         let mut left = &self.biases[0];
-        for (step, (kind, stage)) in self.steps.iter().zip(&self.dense) {
+        for (step, (kind, stage, _)) in self.steps.iter().zip(&self.dense) {
             let right = &self.biases[step.endpoint];
             let mid: &[f64] = if step.method == Method::TrBdf2 {
                 &self.biases[step.endpoint - 1].x
@@ -999,7 +1030,10 @@ impl AdjointTape {
                     Midpoint::Half { alpha, flow } => {
                         let time = t + 0.5 * self.steps[i].h;
                         let x = self.dense[i].1.as_slice();
-                        let (f, q) = self.circuit.transient_jacobians(time, x)?;
+                        let tral = &self.dense[i].2;
+                        let mut matrices = self.circuit.transient_jacobians(time, x)?;
+                        tral.patch(&mut matrices);
+                        let (f, q) = matrices;
                         let mut lambda = vec![0.; n];
                         lambda[node.0] = weight;
                         step_linearize(&f, &q, alpha, &[])?
@@ -1014,6 +1048,8 @@ impl AdjointTape {
                         };
                         history.pullback(&self.biases[k], &lambda, rhs[k]);
                         half = Some(HalfStep {
+                            step: i + 1,
+                            tral,
                             history,
                             time,
                             x,
@@ -1043,16 +1079,64 @@ impl AdjointTape {
 
     fn reverse<R: AsMut<[f64]>>(
         &self,
+        rhs: Vec<R>,
+        visit: impl FnMut(usize, &Stage, &[f64]),
+    ) -> Result<R> {
+        // Heatmaps and noise also need the history weights on dormant stages.
+        let mut storage = self
+            .circuit
+            .tral_enabled()
+            .then(|| vec![(0., 0.); self.injectable.len() * self.biases.len()]);
+        let mut weights = storage.as_mut().map(|s| {
+            s.chunks_exact_mut(self.injectable.len().max(1))
+                .collect::<Vec<_>>()
+        });
+        self.reverse_weighted(
+            rhs,
+            visit,
+            weights.as_deref_mut(),
+            AnchorAdjoints::default(),
+        )
+    }
+
+    fn reverse_weighted<R: AsMut<[f64]>>(
+        &self,
         mut rhs: Vec<R>,
         mut visit: impl FnMut(usize, &Stage, &[f64]),
+        mut weights: Option<&mut [&mut [(f64, f64)]]>,
+        mut pending: AnchorAdjoints,
     ) -> Result<R> {
         let mut work = vec![0.; self.injectable.len()];
         for (k, stage) in self.stages.iter().enumerate().rev() {
             let (parents, tail) = rhs.split_at_mut(k + 1);
             let lambda = tail[0].as_mut();
+            if self.steps[stage.step - 1].endpoint == k + 1 {
+                pending.apply(stage.step, lambda);
+            }
+            if let Some(w) = &weights {
+                stage.tral.history(w[k + 1], lambda);
+            }
             stage.lu.solve_transpose(lambda, &mut work);
             if !crate::linear::all_finite(lambda) {
                 return Err(error(format!("non-finite adjoint at stage {}", k + 1)));
+            }
+            if let Some(w) = &mut weights {
+                for (v, &l) in w[k + 1].iter_mut().zip(lambda.iter()) {
+                    v.0 -= l;
+                    v.1 -= stage.alpha * l;
+                }
+                let affine = stage.tral.solve_weights(lambda, stage.alpha);
+                stage.tral.propagate(
+                    stage.step,
+                    affine.as_deref().unwrap_or(w[k + 1]),
+                    &mut pending,
+                );
+                for h in &stage.history {
+                    for (v, &l) in w[h.parent].iter_mut().zip(lambda.iter()) {
+                        v.0 -= h.flow * l;
+                        v.1 += h.charge * l;
+                    }
+                }
             }
             visit(k + 1, stage, lambda);
             for hist in &stage.history {
@@ -1325,18 +1409,26 @@ impl AdjointTape {
                 .map(|&l| (-l, -s.history.charge * l))
                 .collect::<Vec<_>>()
         });
-        let mut initial = self.reverse(objective, |k, stage, lambda| {
-            for (w, &l) in weights[k].iter_mut().zip(lambda) {
-                w.0 -= l;
-                w.1 -= stage.alpha * l;
-            }
-            for h in &stage.history {
-                for (w, &l) in weights[h.parent].iter_mut().zip(lambda) {
-                    w.0 -= h.flow * l;
-                    w.1 += h.charge * l;
+        let mut pending = AnchorAdjoints::default();
+        if let Some((s, a)) = half.as_ref().zip(auxiliary.as_ref()) {
+            s.tral.propagate(s.step, a, &mut pending);
+        }
+        let mut affine = std::collections::BTreeMap::new();
+        let native_params = params
+            .iter()
+            .any(|p| matches!(p, TransientParameter::Osdi(_)));
+        let mut initial = self.reverse_weighted(
+            objective,
+            |i, stage, lambda| {
+                if native_params {
+                    if let Some(own) = stage.tral.solve_weights(lambda, stage.alpha) {
+                        affine.insert(i, own);
+                    }
                 }
-            }
-        })?;
+            },
+            Some(&mut weights),
+            pending,
+        )?;
         let initial = initial.as_mut();
         let inductive = |p: &TransientParameter| matches!(p, TransientParameter::Primitive(name) if self.circuit.inductive_parameter(name));
         let startup = self
@@ -1378,16 +1470,22 @@ impl AdjointTape {
         // Materialize the chronological view once. Every parameter sees
         // the same half-step immediately after its parent, in the same order.
         let mut samples = Vec::with_capacity(self.biases.len() + 3);
-        samples.extend(dc);
-        samples.extend(pre);
+        samples.extend(dc.map(|s| (s, None)));
+        samples.extend(pre.map(|s| (s, None)));
         for (i, ((t, x), w)) in self.samples().zip(weights).enumerate() {
-            samples.push((t, x, ANALYSIS_TRAN, &*w));
+            let tral = i
+                .checked_sub(1)
+                .map(|k| (&self.stages[k].tral, affine.get(&i).map(Vec::as_slice)));
+            samples.push(((t, x, ANALYSIS_TRAN, &*w), tral));
             if let Some((s, a)) = half
                 .as_ref()
                 .zip(auxiliary.as_ref())
                 .filter(|(s, _)| s.history.parent == i)
             {
-                samples.push((s.time, s.x, ANALYSIS_TRAN, a.as_slice()));
+                samples.push((
+                    (s.time, s.x, ANALYSIS_TRAN, a.as_slice()),
+                    Some((s.tral, None)),
+                ));
             }
         }
         let mut result = vec![DcMismatchDerivative::default(); params.len()];
@@ -1406,9 +1504,21 @@ impl AdjointTape {
             let slopes = probes
                 .iter()
                 .map(|s| (t, s.x.as_slice(), ANALYSIS_TRAN, s.weights.as_slice()));
+            let samples = slopes.map(|s| (s, None)).chain(samples.iter().copied());
+            if let TransientParameter::Osdi(spec) = param {
+                if self.circuit.tral_enabled() {
+                    let mut column =
+                        crate::checkpoint_sens::NativeColumn::new(&self.circuit, spec)?;
+                    for ((time, x, flags, w), stage) in samples {
+                        column.add(x, time, flags, w, stage, &mut value.derivative)?;
+                    }
+                    value.nominal = column.nominal();
+                    return Ok(());
+                }
+            }
             *value = self
                 .circuit
-                .transient_derivative(param, slopes.chain(samples.iter().copied()))?;
+                .transient_derivative(param, samples.map(|(s, _)| s))?;
             Ok(())
         })?;
         Ok(result)

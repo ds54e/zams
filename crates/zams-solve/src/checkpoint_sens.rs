@@ -116,6 +116,7 @@ impl CheckpointSchedule {
         sim: &mut Simulator,
         stop: f64,
         objective: &mut Measurement,
+        trace: &mut TralTrace,
     ) -> Result<Forward> {
         let circuit = sim.circuit.clone();
         let budget = self.max_checkpoints;
@@ -155,9 +156,12 @@ impl CheckpointSchedule {
             } else {
                 index == next && index < hint
             };
-            if index < budget || (periodic && marks.len() < budget) {
+            if (!trace.from_entry || index == 0)
+                && (index < budget || (periodic && marks.len() < budget))
+            {
                 marks.push(Mark {
                     index,
+                    origins: trace.origins.clone(),
                     state: sim.snapshot()?,
                     prior,
                 });
@@ -170,7 +174,7 @@ impl CheckpointSchedule {
             if index.is_multiple_of(budget) {
                 frames.clear();
             }
-            let (frame, record) = Frame::advance(sim, stop, &mut prior)?;
+            let (frame, record) = Frame::advance(sim, stop, &mut prior, trace)?;
             grid.push(record);
             objective.observe_step(sim, &frame.step, frame.previous.as_ref().map(|p| p.0))?;
             // Keep the final window for a binomial sweep, even if a
@@ -216,6 +220,7 @@ struct Forward {
 }
 
 struct Mark {
+    origins: Origins,
     index: usize,
     state: Arc<SimSnapshot>,
     // The two previous accepted times seed even Gear's older parent
@@ -234,6 +239,7 @@ pub struct AcceptedStep {
     pub breakpoint: bool,
     pub events: Vec<crate::Crossing>,
     digest: u64,
+    tral_path: u64,
 }
 
 impl AcceptedStep {
@@ -243,6 +249,7 @@ impl AcceptedStep {
             || self.method != other.method
             || self.breakpoint != other.breakpoint
             || self.digest != other.digest
+            || self.tral_path != other.tral_path
             || self.events.len() != other.events.len()
             || self.events.iter().zip(&other.events).any(|(a, b)| {
                 (a.time.to_bits(), a.part, a.slot, a.driver, a.value)
@@ -267,6 +274,7 @@ pub struct CheckpointSensitivity {
     pub gradients: Vec<DcMismatchDerivative>,
     pub forward_steps: usize,
     configured_method: Method,
+    tral: Option<crate::TralConfig>,
     adaptive: bool,
     /// Chronological schedule, including any method changes on retries.
     pub grid: Vec<AcceptedStep>,
@@ -288,14 +296,15 @@ pub struct CheckpointSensitivity {
     /// Maximum number of stored adjoint boundaries, including nested splits.
     /// Each stores two right-hand sides and two pairs of F/Q weights per row.
     pub peak_boundaries: usize,
-    /// Peak logical payload of the saved adjoint boundary vectors in bytes.
+    /// Upper bound on the logical payload of saved boundary vectors and
+    /// outstanding TRAL anchor contributions, excluding allocator overhead.
     pub boundary_bytes: usize,
 }
 
 impl CheckpointSensitivity {
-    /// Evaluate a perturbed circuit on the recorded mesh without adaptive
-    /// decisions. Consumes the simulator because this is an objective-only
-    /// replay, without controller, probe or guard updates.
+    /// Evaluate a perturbed circuit on the recorded mesh. TRAL replay
+    /// requests the recorded steps through the ordinary controller and
+    /// rejects changes to the mesh, stencil or affine device path.
     pub fn replay_objective(
         &self,
         mut sim: Simulator,
@@ -307,11 +316,18 @@ impl CheckpointSensitivity {
             .ok_or_else(|| error("empty frozen grid"))?
             .end;
         let mut measurement = Measurement::new(objective, sim.time, stop, sim.x.len())?;
-        if sim.config.method != self.configured_method || sim.config.adaptive != self.adaptive {
+        if sim.config.method != self.configured_method
+            || sim.config.adaptive != self.adaptive
+            || sim.circuit.tral != self.tral
+            || sim.config.white_noise_seed.is_some()
+        {
             return Err(error("incompatible frozen-grid integration configuration"));
         }
         sim.circuit.check_checkpointed_adjoint()?;
-        sim.prepare_adjoint_replay()?;
+        let mut trace = TralTrace::new(&sim)?;
+        if self.tral.is_none() && sim.config.tral.is_none() {
+            sim.prepare_adjoint_replay()?;
+        }
         for record in &self.grid {
             if sim.time != record.start
                 || record.end <= record.start
@@ -321,7 +337,25 @@ impl CheckpointSensitivity {
                 return Err(error("incompatible frozen grid or source breakpoint"));
             }
             let prior = sim.previous_charge_sample().map(|s| s.time);
-            let step = sim.frozen_adjoint_step(record.end, record.method)?;
+            let step = if self.tral.is_some() || sim.config.tral.is_some() {
+                // A step limit at each individual endpoint synchronizes
+                // TRAL every time. Keep the original stop for all steps.
+                sim.set_replay_step(record.dt);
+                let (step, events, tral) = trace.advance(&mut sim, stop)?;
+                if step.end != record.end
+                    || step.method != record.method
+                    || record.tral_path != tral.path
+                    || !events.is_empty()
+                {
+                    return Err(error(format!(
+                        "TRAL replay changed the accepted path at t={}",
+                        record.end
+                    )));
+                }
+                step
+            } else {
+                sim.frozen_adjoint_step(record.end, record.method)?
+            };
             measurement.observe_step(&sim, &step, prior)?;
         }
         measurement.value()
@@ -340,6 +374,411 @@ struct Pullback {
 }
 
 type Jacobians = (crate::linear::Matrix, crate::linear::Matrix);
+// A dormant device uses L(x,a) = g(a) + J(a)(x-a), for g = (F,Q).
+// Its current-state Jacobian is J(a). The two J(a) da terms cancel,
+// leaving D J(a)[x-a] da by symmetry of each residual's Hessian.
+// This last edge can cross arbitrarily many replay windows.
+struct AffineTerm {
+    row: usize,
+    col: usize,
+    delta: [f64; 2],
+    anchor: [f64; 2],
+}
+
+struct Latent {
+    instance: usize,
+    age: usize,
+    bias: Vec<f64>,
+    displacement: Vec<f64>,
+    gmin: f64,
+    terms: Vec<AffineTerm>,
+}
+
+#[derive(Default)]
+pub(crate) struct TralStage {
+    lanes: Vec<Latent>,
+    native_history: bool,
+}
+
+// Certified residual checks store native F and Q even when the candidate
+// was solved with the affine law. Only that solve uses the anchor in this
+// case. Separate its weights from the subsequent native history terms.
+pub(crate) type NativeSample<'a> = (&'a TralStage, Option<&'a [(f64, f64)]>);
+
+// Only outstanding anchor adjoints cross a checkpoint boundary. Each
+// instance has at most one live anchor, even on a long dormant run.
+#[derive(Clone, Default)]
+pub(crate) struct AnchorAdjoints(BTreeMap<usize, BTreeMap<usize, f64>>);
+
+impl AnchorAdjoints {
+    pub(crate) fn apply(&mut self, step: usize, rhs: &mut [f64]) {
+        if let Some(updates) = self.0.remove(&step) {
+            for (col, value) in updates {
+                rhs[col] += value;
+            }
+        }
+    }
+}
+
+impl TralStage {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.lanes.is_empty()
+    }
+
+    pub(crate) fn solve_weights(&self, lambda: &[f64], alpha: f64) -> Option<Vec<(f64, f64)>> {
+        (self.native_history && !self.is_empty())
+            .then(|| lambda.iter().map(|&l| (-l, -alpha * l)).collect())
+    }
+
+    pub(crate) fn patch(&self, (f, q): &mut Jacobians) {
+        for lane in &self.lanes {
+            for term in &lane.terms {
+                f.add(term.row, term.col, term.delta[0]);
+                q.add(term.row, term.col, term.delta[1]);
+            }
+        }
+    }
+
+    // Ordinary history has already multiplied the unlimited F/Q matrices.
+    // Correct it once, after all children (including Gear's grandchild)
+    // have contributed, before adding the stage's own residual weights.
+    pub(crate) fn history(&self, weights: &[(f64, f64)], rhs: &mut [f64]) {
+        if self.native_history {
+            return;
+        }
+        for lane in &self.lanes {
+            for term in &lane.terms {
+                let (wf, wq) = weights[term.row];
+                rhs[term.col] += wf * term.delta[0] + wq * term.delta[1];
+            }
+        }
+    }
+
+    pub(crate) fn propagate(
+        &self,
+        step: usize,
+        weights: &[(f64, f64)],
+        pending: &mut AnchorAdjoints,
+    ) {
+        for lane in &self.lanes {
+            // An anchor from before the recording interval is fixed.
+            if lane.age >= step {
+                continue;
+            }
+            let target = pending.0.entry(step - lane.age).or_default();
+            for term in &lane.terms {
+                let (wf, wq) = weights[term.row];
+                *target.entry(term.col).or_default() += wf * term.anchor[0] + wq * term.anchor[1];
+            }
+        }
+    }
+}
+
+// Probe only the small device Jacobian, never a perturbed circuit solve.
+// The Jacobian at the anchor alone can miss entries that are zero there
+// but have nonzero slope, so visit the entire descriptor sparsity pattern.
+fn local_jacobian(
+    arena: &mut zams_osdi::OsdiArena,
+    x: &[f64],
+    t: f64,
+    gmin: f64,
+) -> Result<Vec<[f64; 2]>> {
+    let stamp = arena
+        .eval_dae_with_gmin(x, t, ANALYSIS_TRAN, gmin, true)
+        .map_err(crate::native_error)?;
+    if stamp.limited || stamp.jr.iter().chain(stamp.jq).any(|v| !v.is_finite()) {
+        return Err(error("invalid unlimited TRAL adjoint stamp"));
+    }
+    Ok(stamp
+        .jr
+        .iter()
+        .zip(stamp.jq)
+        .map(|(&f, &q)| [f, q])
+        .collect())
+}
+
+impl Latent {
+    fn linearize(
+        c: &Circuit,
+        instance: usize,
+        age: usize,
+        a: &crate::tral::Anchor,
+        t: f64,
+        x: &[f64],
+        arena: &mut zams_osdi::OsdiArena,
+    ) -> Result<Self> {
+        let layout = &c.core.layouts[instance];
+        let rows = layout.rows();
+        let gmin = a.gmin;
+        let bias: Vec<_> = a.rows.iter().map(|r| r[0]).collect();
+        let local: Vec<_> = rows.iter().map(|&i| x[i]).collect();
+        let mut displacement = vec![0.; rows.len()];
+        // Use the same common-mode projection as Anchor::affine.
+        if !a.in_region(
+            x,
+            rows,
+            &arena.scatter().local_is_flow,
+            &mut displacement,
+            true,
+            f64::INFINITY,
+        ) {
+            return Err(error("non-finite TRAL displacement"));
+        }
+        let norm = |v: &[f64]| v.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+        let mut terms = Vec::new();
+        let distance = norm(&displacement);
+        if distance != 0. {
+            let at = local_jacobian(arena, &bias, t, gmin)?;
+            let native = local_jacobian(arena, &local, t, gmin)?;
+            let h = f64::EPSILON.cbrt() * norm(&bias).max(0.01);
+            let mut probe = |sign: f64| {
+                let point: Vec<_> = bias
+                    .iter()
+                    .zip(&displacement)
+                    .map(|(v, d)| v + sign * h * (d / distance))
+                    .collect();
+                local_jacobian(arena, &point, t, gmin)
+            };
+            let plus = probe(1.)?;
+            let minus = probe(-1.)?;
+            for (k, (row, col, reactive)) in layout.entries().enumerate() {
+                let row = c.residual_row(row);
+                if row == GROUND || col == GROUND {
+                    continue;
+                }
+                let mut delta = [0.; 2];
+                let mut anchor = [0.; 2];
+                for j in 0..=usize::from(reactive) {
+                    delta[j] = at[k][j] - native[k][j];
+                    let (p, m) = (plus[k][j] - at[k][j], at[k][j] - minus[k][j]);
+                    if (p - m).abs()
+                        > 0.05 * (p.abs() + m.abs()) + 256. * f64::EPSILON * at[k][j].abs()
+                    {
+                        return Err(error(format!(
+                            "non-smooth TRAL anchor for osdi[{instance}] at t={t}"
+                        )));
+                    }
+                    anchor[j] = (p + m) * (0.5 * distance / h);
+                }
+                if delta != [0.; 2] || anchor != [0.; 2] {
+                    terms.push(AffineTerm {
+                        row: row.0,
+                        col: col.0,
+                        delta,
+                        anchor,
+                    });
+                }
+            }
+        }
+        Ok(Self {
+            instance,
+            age,
+            bias,
+            displacement,
+            gmin,
+            terms,
+        })
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TralStep {
+    pub(crate) middle: TralStage,
+    pub(crate) end: TralStage,
+    path: u64,
+}
+
+// Save only the local anchor coordinates, never a full state per device.
+// A mark restores these alongside the simulator's immutable TRAL image.
+#[derive(Clone, Default)]
+struct Origins(Vec<Option<(usize, Arc<[f64]>)>>);
+
+pub(crate) struct TralTrace {
+    origins: Origins,
+    arenas: Vec<zams_osdi::OsdiArena>,
+    exclusive_row: Vec<bool>,
+    // Saving a snapshot clears cross-step chords and reduced retry factors.
+    // For these configurations preserve the live controller and reconstruct
+    // each reverse window from the entry checkpoint.
+    from_entry: bool,
+}
+
+impl TralTrace {
+    pub(crate) fn new(sim: &Simulator) -> Result<Self> {
+        let c = &sim.circuit;
+        let mut arenas = Vec::new();
+        let mut exclusive_row = Vec::new();
+        if c.tral_enabled() {
+            for (recipe, _) in c.core.recipes.iter() {
+                arenas.push(recipe.build()?);
+            }
+            // An unshared representative identifies a wake even on a
+            // shared supply. Count after wire elimination, as active_tral_rows
+            // does, and ignore ground and repeated pins of the same device.
+            let mut owners = vec![None; sim.x.len()];
+            for (i, layout) in c.core.layouts.iter().enumerate() {
+                for &pin in layout.rows() {
+                    let row = c.residual_row(Node(pin));
+                    if row != GROUND {
+                        let owner = owners[row.0].get_or_insert(i);
+                        if *owner != i {
+                            *owner = usize::MAX;
+                        }
+                    }
+                }
+            }
+            exclusive_row.resize(arenas.len(), false);
+            for i in owners.into_iter().flatten().filter(|&i| i != usize::MAX) {
+                exclusive_row[i] = true;
+            }
+        }
+        Ok(Self {
+            origins: Origins(vec![None; arenas.len()]),
+            arenas,
+            exclusive_row,
+            from_entry: (c.tral_enabled() || sim.config.tral.is_some())
+                && sim.needs_window_replay(),
+        })
+    }
+
+    pub(crate) fn advance(
+        &mut self,
+        sim: &mut Simulator,
+        stop: f64,
+    ) -> Result<(DenseStep, Vec<crate::Crossing>, TralStep)> {
+        let before = sim.circuit.tral_enabled().then(|| sim.tral_arena_stats());
+        let rejected = sim.stats.rejected;
+        let (step, events) = sim.step(stop)?;
+        let mut tral = TralStep::default();
+        let c = &sim.circuit;
+        let Some((before, config)) = before.zip(c.tral) else {
+            return Ok((step, events, tral));
+        };
+        tral.middle.native_history = config.certify;
+        tral.end.native_history = config.certify;
+        let active = sim.active_tral_rows();
+        let radius = if c.reduced_newton {
+            config.rho_v
+        } else {
+            config.full_radius(sim.config.rtol.min(c.newton_tolerances()[0]))
+        };
+        let mid = step.method == Method::TrBdf2
+            || step.method == Method::Trapezoidal
+            || (step.method == Method::BackwardEuler && !sim.linear_midpoint(&step));
+        let tm = step.start + step.middle * (step.end - step.start);
+        let mut path = crate::FNV_OFFSET;
+        for (i, (old, new)) in before.iter().zip(sim.tral_arena_stats()).enumerate() {
+            let layout = &c.core.layouts[i];
+            let rows = layout.rows();
+            let origin = &mut self.origins.0[i];
+            let hit = new.latent_hits > old.latent_hits;
+            let native = new.active_evals > old.active_evals;
+            let mut age = 0;
+            // Landing on the requested stop forces a native trial even
+            // when earlier, rejected attempts used affine stamps.
+            if hit && step.end != stop {
+                let (prior, bias) = origin.as_ref().ok_or_else(|| {
+                    error(format!("missing pre-interval TRAL anchor for osdi[{i}]"))
+                })?;
+                let arena = &mut self.arenas[i];
+                let gauge = crate::tral::Gauge::new(
+                    &arena.purity_report().gauge_slots,
+                    layout.local_names(),
+                );
+                let slots: Vec<_> = arena
+                    .scatter()
+                    .active_jacobian_indices()
+                    .map(|k| (k, k))
+                    .collect();
+                let stamp = arena
+                    .eval_dae_with_gmin(bias, step.start, ANALYSIS_TRAN, c.core.gmin, true)
+                    .map_err(crate::native_error)?;
+                let anchor = crate::tral::Anchor::capture(
+                    bias,
+                    gauge.as_ref(),
+                    &slots,
+                    &[],
+                    &stamp,
+                    0,
+                    c.core.gmin,
+                );
+                let inside = |x: &[f64], r| {
+                    anchor.in_region(x, rows, &arena.scatter().local_is_flow, &mut [], false, r)
+                };
+                let check = |x: &[f64]| -> Result<bool> {
+                    let slack = 64. * f64::EPSILON * radius.max(1.);
+                    let near = inside(x, radius + slack);
+                    if near && (radius <= slack || !inside(x, radius - slack)) {
+                        return Err(error(format!(
+                            "grazing TRAL trust radius at t={} for osdi[{i}]",
+                            step.end
+                        )));
+                    }
+                    Ok(near)
+                };
+                let middle_inside = mid && check(&step.stage)?;
+                let end_inside = check(&step.last)?;
+                // Native work also counts time probes, retries, and certified
+                // residuals. Every non-ground row of an active instance must
+                // appear in the accepted active set. A shared rail alone
+                // cannot identify which of its incident devices woke.
+                let possibly_active = rows
+                    .iter()
+                    .map(|&r| c.residual_row(Node(r)))
+                    .filter(|&r| r != GROUND)
+                    .all(|r| active.binary_search(&r).is_ok());
+                if native
+                    && ((sim.stats.rejected != rejected && active.is_empty())
+                        || (c.reduced_newton && !config.certify && end_inside))
+                {
+                    return Err(error(format!(
+                        "ambiguous TRAL residual after retry or reduced refresh at t={} for osdi[{i}]",
+                        step.end
+                    )));
+                }
+                if !native || !possibly_active {
+                    if !end_inside
+                        || (mid && !middle_inside)
+                        || *prior >= config.max_latent_steps as usize
+                    {
+                        return Err(error(format!(
+                            "inconsistent TRAL path at t={} for osdi[{i}]",
+                            step.end
+                        )));
+                    }
+                    age = prior + 1;
+                    if mid {
+                        tral.middle.lanes.push(Latent::linearize(
+                            c,
+                            i,
+                            age,
+                            &anchor,
+                            tm,
+                            &step.stage,
+                            arena,
+                        )?);
+                    }
+                    tral.end.lanes.push(Latent::linearize(
+                        c, i, age, &anchor, step.end, &step.last, arena,
+                    )?);
+                } else if middle_inside || (end_inside && !self.exclusive_row[i]) {
+                    return Err(error(format!(
+                        "ambiguous TRAL wake within a step at t={} for osdi[{i}]",
+                        step.end
+                    )));
+                }
+            }
+            if age == 0 {
+                *origin = Some((0, rows.iter().map(|&r| step.last[r]).collect()));
+            } else if let Some((prior, _)) = origin {
+                *prior = age;
+            }
+            path = crate::fnv1a(path, &(age as u64).to_le_bytes());
+        }
+        tral.path = path;
+        Ok((step, events, tral))
+    }
+}
 
 // Reuse symbolic analysis for every topology. Numeric reuse is valid only
 // when both Jacobians are constant and the integration coefficient matches
@@ -460,6 +899,7 @@ impl Pullback {
 // Gear can send a contribution past the left endpoint of a replay window.
 #[derive(Clone, Default)]
 struct Boundary {
+    pending: AnchorAdjoints,
     current: Pullback,
     older: Pullback,
 }
@@ -517,6 +957,8 @@ impl std::ops::Deref for SampleState {
 }
 
 struct Sample {
+    tral: TralStage,
+    affine: Option<Vec<(f64, f64)>>,
     t: f64,
     x: SampleState,
     ramp_start: Option<f64>,
@@ -603,6 +1045,119 @@ impl<'a> Catalog<'a> {
                 .or_insert(Some((value, stamps.into())));
         }
         Ok(Self { linear, nonlinear })
+    }
+}
+
+// Both reverse passes must differentiate the *same* local residual. For an
+// OSDI card parameter the affine stamp also has a (dJ/dp) (x-a) term.
+pub(crate) struct NativeColumn {
+    instance: usize,
+    stencil: super::sens::ParameterStencil<false>,
+    dest: Vec<Node>,
+    local: Vec<f64>,
+}
+
+impl NativeColumn {
+    pub(crate) fn new(c: &Circuit, spec: &ScopedParam) -> Result<Self> {
+        let stencil = c.transient_stencil(spec)?;
+        let rows = stencil.rows();
+        if rows.iter().any(|&i| i as usize >= c.core.init.len()) {
+            return Err(error(format!(
+                "invalid transient scatter mapping for osdi[{}].{}",
+                spec.instance, spec.name
+            )));
+        }
+        let dest = rows
+            .iter()
+            .map(|&i| c.residual_row(Node(i as usize)))
+            .collect();
+        let local = vec![0.; rows.len()];
+        Ok(Self {
+            instance: spec.instance,
+            stencil,
+            dest,
+            local,
+        })
+    }
+
+    pub(crate) fn nominal(&self) -> f64 {
+        self.stencil.value
+    }
+
+    pub(crate) fn add(
+        &mut self,
+        x: &[f64],
+        t: f64,
+        flags: u32,
+        weights: &[(f64, f64)],
+        stage: Option<NativeSample<'_>>,
+        sum: &mut f64,
+    ) -> Result<()> {
+        let lane = stage.and_then(|(s, own)| {
+            let i = s
+                .lanes
+                .binary_search_by_key(&self.instance, |l| l.instance)
+                .ok()?;
+            Some((&s.lanes[i], own))
+        });
+        let stencil = &mut self.stencil;
+        if let Some((lane, own)) = lane {
+            stencil.check_center(&lane.bias, t, flags)?;
+            let pair = &mut stencil.fine;
+            let eval = |arena: &mut zams_osdi::OsdiArena| -> Result<_> {
+                let stamp = arena
+                    .eval_dae_with_gmin(&lane.bias, t, flags, lane.gmin, true)
+                    .map_err(crate::native_error)?;
+                if stamp.limited {
+                    return Err(error("limited TRAL parameter stamp"));
+                }
+                let mut values: Vec<_> = stamp
+                    .f
+                    .iter()
+                    .copied()
+                    .zip(stamp.q.iter().copied())
+                    .collect();
+                for (k, &(r, col)) in stamp.scatter.jacobian.iter().enumerate() {
+                    if r != zams_osdi::abi::GROUND && col != zams_osdi::abi::GROUND {
+                        let d = lane.displacement[col as usize];
+                        values[r as usize].0 += stamp.jr[k] * d;
+                        values[r as usize].1 += stamp.jq[k] * d;
+                    }
+                }
+                Ok(values)
+            };
+            let plus = eval(&mut pair.plus)?;
+            let minus = eval(&mut pair.minus)?;
+            for ((&row, p), m) in self.dest.iter().zip(plus).zip(minus) {
+                if row != GROUND {
+                    let (wf, wq) = own.unwrap_or(weights)[row.0];
+                    *sum += wf * ((p.0 - m.0) / pair.span) + wq * ((p.1 - m.1) / pair.span);
+                }
+            }
+        }
+        if !matches!(lane, Some((_, None))) {
+            for (v, &i) in self.local.iter_mut().zip(stencil.rows()) {
+                *v = x[i as usize];
+            }
+            for (&row, (df, dq)) in
+                self.dest
+                    .iter()
+                    .zip(stencil.checked_partial(&self.local, t, flags)?)
+            {
+                if row != GROUND {
+                    let (mut wf, mut wq) = weights[row.0];
+                    if let Some((_, Some(own))) = lane {
+                        wf -= own[row.0].0;
+                        wq -= own[row.0].1;
+                    }
+                    *sum += wf * df + wq * dq;
+                }
+            }
+        }
+        if !sum.is_finite() {
+            return Err(error("non-finite transient parameter gradient"));
+        }
+        Ok(())
     }
 }
 
@@ -735,31 +1290,16 @@ impl Column {
         let name = match param {
             TransientParameter::Primitive(name) => name,
             TransientParameter::Osdi(spec) => {
-                let mut stencil = c.transient_stencil(spec)?;
-                let rows = stencil.rows().to_vec();
-                if rows.iter().any(|&i| i as usize >= c.core.init.len()) {
-                    return Err(error(format!(
-                        "invalid transient scatter mapping for osdi[{}].{}",
-                        spec.instance, spec.name
-                    )));
-                }
-                let dest: Vec<_> = rows
-                    .iter()
-                    .map(|&i| c.residual_row(Node(i as usize)))
-                    .collect();
-                let mut local = vec![0.; rows.len()];
-                return Ok(Self::new(stencil.value, move |s, sum| {
-                    for (v, &i) in local.iter_mut().zip(&rows) {
-                        *v = s.x[i as usize];
-                    }
-                    for (&row, (df, dq)) in
-                        dest.iter()
-                            .zip(stencil.checked_partial(&local, s.t, s.flags())?)
-                    {
-                        let (wf, wq) = s.weight(row);
-                        *sum += wf * df + wq * dq;
-                    }
-                    Ok(())
+                let mut column = NativeColumn::new(c, spec)?;
+                return Ok(Self::new(column.nominal(), move |s, sum| {
+                    column.add(
+                        &s.x,
+                        s.t,
+                        s.flags(),
+                        &s.weights,
+                        Some((&s.tral, s.affine.as_deref())),
+                        sum,
+                    )
                 }));
             }
         };
@@ -982,14 +1522,12 @@ impl Circuit {
                 recipe.model
             )));
         }
-        if self.tral.is_some() {
-            return Err(error("checkpointed adjoint does not support TRAL"));
-        }
         Ok(())
     }
 }
 
 struct Frame {
+    tral: TralStep,
     prior: [Option<f64>; 2],
     step: DenseStep,
     previous: Option<(f64, Arc<[f64]>)>,
@@ -1001,9 +1539,10 @@ impl Frame {
         sim: &mut Simulator,
         stop: f64,
         times: &mut [Option<f64>; 2],
+        trace: &mut TralTrace,
     ) -> Result<(Self, AcceptedStep)> {
         let previous = sim.previous_charge_sample().map(|s| (s.time, s.x.clone()));
-        let (step, events) = sim.step(stop)?;
+        let (step, events, tral) = trace.advance(sim, stop)?;
         let dt = step.end - step.start;
         if !dt.is_finite() || dt <= 0. {
             return Err(error("invalid step in checkpointed transient"));
@@ -1025,9 +1564,17 @@ impl Frame {
             },
             breakpoint: sim.circuit.is_corner(step.end),
             events,
-            digest: sim.trajectory_digest().unwrap_or_else(|| {
-                crate::integrate::hash_state(crate::FNV_OFFSET, step.end, &step.last)
-            }),
+            tral_path: tral.path,
+            digest: {
+                let digest = sim.trajectory_digest().unwrap_or_else(|| {
+                    crate::integrate::hash_state(crate::FNV_OFFSET, step.end, &step.last)
+                });
+                if sim.circuit.tral_enabled() {
+                    crate::hash_state(digest, step.middle, &step.stage)
+                } else {
+                    digest
+                }
+            },
         };
         let prior = *times;
         *times = [Some(step.start), prior[0]];
@@ -1037,6 +1584,7 @@ impl Frame {
                     && sim.config.adaptive
                     && sim.circuit.drivers.is_empty(),
                 step,
+                tral,
                 previous,
                 prior,
             },
@@ -1077,16 +1625,27 @@ impl Boundary {
             .left
             .take()
             .filter(|(t, x, _)| t.to_bits() == step.end.to_bits() && Arc::ptr_eq(x, &step.last));
-        end.solve(
-            solver,
-            circuit,
-            step.end,
-            &step.last,
-            alpha,
-            cached.as_ref().map(|(_, _, m)| m.as_ref()),
-        )?;
+        let mut tral = frame.tral;
+        self.pending.apply(index + 1, &mut end.rhs);
+        let mut assembled = cached.as_ref().map(|(_, _, m)| m.as_ref());
+        let mut matrices;
+        if !tral.end.is_empty() {
+            matrices = circuit.transient_jacobians(step.end, &step.last)?;
+            tral.end.patch(&mut matrices);
+            assembled = Some(&matrices);
+            tral.end.history(&end.weights, &mut end.rhs);
+        }
+        end.solve(solver, circuit, step.end, &step.last, alpha, assembled)?;
+        let affine = tral.end.solve_weights(&end.rhs, alpha);
+        tral.end.propagate(
+            index + 1,
+            affine.as_deref().unwrap_or(&end.weights),
+            &mut self.pending,
+        );
         drop(cached);
         tape.samples.push(Sample {
+            tral: tral.end,
+            affine,
             t: step.end,
             x: SampleState::Endpoint(step.last),
             ramp_start: frame.ramp.then_some(step.start),
@@ -1104,11 +1663,23 @@ impl Boundary {
             let mut half = tape.blank(n, true);
             half.weights.resize(n, (0., 0.));
             half.rhs[node.0] = weight;
-            half.solve(solver, circuit, t, &step.stage, alpha, None)?;
+            let mut matrices;
+            let assembled = if tral.middle.is_empty() {
+                None
+            } else {
+                matrices = circuit.transient_jacobians(t, &step.stage)?;
+                tral.middle.patch(&mut matrices);
+                Some(&matrices)
+            };
+            half.solve(solver, circuit, t, &step.stage, alpha, assembled)?;
+            tral.middle
+                .propagate(index + 1, &half.weights, &mut self.pending);
             self.current.history(&left, &half.rhs, alpha, flow);
             tape.mid_rhs = half.rhs;
             tape.samples.push(Sample {
                 t,
+                tral: std::mem::take(&mut tral.middle),
+                affine: None,
                 x: SampleState::Stage(std::mem::take(&mut step.stage)),
                 ramp_start: frame.ramp.then_some(step.start),
                 weights: half.weights,
@@ -1124,18 +1695,30 @@ impl Boundary {
                 if let Some((node, weight, _)) = seed {
                     middle.rhs[node.0] = weight;
                 }
-                let mid = solver
+                let mut mid = solver
                     .constant
                     .is_none()
                     .then(|| circuit.transient_jacobians(t, &step.stage))
                     .transpose()?;
                 let matrices = solver.constant.as_deref().or(mid.as_ref()).unwrap();
                 middle.history(matrices, &end.rhs, alpha * weight, 0.);
+                if let Some(m) = &mut mid {
+                    tral.middle.patch(m);
+                    tral.middle.history(&middle.weights, &mut middle.rhs);
+                }
                 middle.solve(solver, circuit, t, &step.stage, alpha, mid.as_ref())?;
+                let affine = tral.middle.solve_weights(&middle.rhs, alpha);
+                tral.middle.propagate(
+                    index + 1,
+                    affine.as_deref().unwrap_or(&middle.weights),
+                    &mut self.pending,
+                );
                 self.current.history(&left, &middle.rhs, alpha, 1.);
                 tape.mid_rhs = middle.rhs;
                 tape.samples.push(Sample {
                     t,
+                    tral: tral.middle,
+                    affine,
                     x: SampleState::Stage(step.stage),
                     ramp_start: None,
                     weights: middle.weights,
@@ -1172,6 +1755,8 @@ impl Boundary {
 }
 
 struct Sweep<'a> {
+    trace: TralTrace,
+    probe: Option<Circuit>,
     solver: StageSolver,
     single_pass: bool,
     sim: &'a mut Simulator,
@@ -1215,7 +1800,7 @@ impl Sweep<'_> {
             return Err(error("non-finite checkpointed adjoint at entry"));
         }
         if dc {
-            let circuit = &self.sim.circuit;
+            let circuit = self.probe.as_ref().unwrap_or(&self.sim.circuit);
             let (f, q) = circuit.jacobians(t, &x)?;
             step_linearize(&f, &q, 0., &[])?
                 .solve_transpose(&mut initial.rhs, &mut self.solver.work);
@@ -1224,6 +1809,8 @@ impl Sweep<'_> {
             }
             self.contract(&[Sample {
                 t,
+                tral: TralStage::default(),
+                affine: None,
                 x: SampleState::Dc(x.clone()),
                 ramp_start: None,
                 weights: initial.rhs.into_iter().map(|l| (-l, 0.)).collect(),
@@ -1231,6 +1818,8 @@ impl Sweep<'_> {
         }
         self.contract(&[Sample {
             t,
+            tral: TralStage::default(),
+            affine: None,
             x: SampleState::Endpoint(x),
             ramp_start: None,
             weights: initial.weights,
@@ -1255,7 +1844,7 @@ impl Sweep<'_> {
     fn recompute(&mut self, i: usize, prior: &mut [Option<f64>; 2]) -> Result<Frame> {
         // Restore the entire controller to reproduce Newton seeds and retries.
         // Never allow a newly selected grid or event path into the sweep.
-        let (frame, record) = Frame::advance(self.sim, self.stop, prior)?;
+        let (frame, record) = Frame::advance(self.sim, self.stop, prior, &mut self.trace)?;
         self.result.grid[i].verify(&record)?;
         Ok(frame)
     }
@@ -1287,6 +1876,11 @@ impl Sweep<'_> {
     ) -> Result<Boundary> {
         let start = pass.marks[0].index;
         let width = pass.width;
+        let slots = if self.trace.from_entry {
+            1
+        } else {
+            self.budget
+        };
         let mut end = pass.end;
         let windows = (end - start).div_ceil(width);
         let available = self.budget.saturating_mul(2) - pending.len();
@@ -1330,18 +1924,20 @@ impl Sweep<'_> {
                     .map(|m| (m.state.time, m.state.x.clone(), m.state.trajectory_hash));
                 let mark = pass.marks.last().unwrap();
                 self.sim.restore(&mark.state)?;
+                self.trace.origins.clone_from(&mark.origins);
                 let mut prior = mark.prior;
                 let mut cursor = mark.index;
                 while cursor < left {
                     let next =
-                        next_mark(cursor, end, width, self.budget - pass.marks.len() + 1).min(left);
+                        next_mark(cursor, end, width, slots - pass.marks.len() + 1).min(left);
                     self.result.replayed_steps += next - cursor;
                     for k in cursor..next {
                         self.recompute(k, &mut prior)?;
                     }
-                    if pass.marks.len() < self.budget {
+                    if pass.marks.len() < slots {
                         pass.marks.push(Mark {
                             index: next,
+                            origins: self.trace.origins.clone(),
                             state: self.sim.snapshot()?,
                             prior,
                         });
@@ -1359,7 +1955,7 @@ impl Sweep<'_> {
             for (k, frame) in (left..end).rev().zip(pass.frames.drain(..).rev()) {
                 seed.reverse_step(
                     &mut self.solver,
-                    &self.sim.circuit,
+                    self.probe.as_ref().unwrap_or(&self.sim.circuit),
                     frame,
                     k,
                     tape,
@@ -1379,6 +1975,7 @@ impl Sweep<'_> {
             end = left;
         }
         self.sim.restore(&pass.marks[0].state)?;
+        self.trace.origins.clone_from(&pass.marks[0].origins);
         pass.marks.clear();
         Ok(seed)
     }
@@ -1394,7 +1991,7 @@ impl Sweep<'_> {
         for (i, frame) in frames.drain(..).enumerate().rev() {
             seed.reverse_step(
                 &mut self.solver,
-                &self.sim.circuit,
+                self.probe.as_ref().unwrap_or(&self.sim.circuit),
                 frame,
                 start + i,
                 tape,
@@ -1420,6 +2017,7 @@ impl Sweep<'_> {
             if end - start > width {
                 pass.marks.push(Mark {
                     index: start,
+                    origins: self.trace.origins.clone(),
                     state: self.sim.snapshot()?,
                     prior,
                 });
@@ -1449,10 +2047,13 @@ struct Pass {
 
 /// Advance `sim` to `stop` and differentiate the terminal voltage on the
 /// accepted grid. Uses `sim.config.osdi_workers` for independent parameter
-/// columns. The entry DC solve is differentiated. Taping disables native
+/// columns. The entry DC solve is differentiated. TRAL keeps the forward
+/// policy and records the affine anchor path. Other runs disable native
 /// bypass and Newton chord reuse. Adaptive runs freeze the accepted path. DC
 /// startup with active `.ic` clamps is rejected before advancing. A
 /// mid-trajectory entry holds its state and pre-interval history fixed.
+/// TRAL keeps the accepted grid and anchor path fixed. A grazing trust
+/// radius, unresolved wake or missing pre-interval anchor returns an error.
 ///
 /// Parameters follow [TransientParameter], including named R, C, V.dc, I.dc,
 /// SIN .offset, PULSE .lo and .hi, diode axes, scoped memoryless OSDI
@@ -1547,8 +2148,8 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
         ));
     }
     sim.circuit.check_checkpointed_adjoint()?;
-    if sim.config.white_noise_seed.is_some() || sim.config.tral.is_some() {
-        return Err(error("checkpointed adjoint does not support noise or TRAL"));
+    if sim.config.white_noise_seed.is_some() {
+        return Err(error("checkpointed adjoint does not support noise"));
     }
     if !dc && sim.adjoint_dc_bias().is_some() {
         return Err(error(
@@ -1562,9 +2163,12 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
         .map(|p| Column::prepare(&sim.circuit, &catalog, p, mos1))
         .collect::<Result<Vec<_>>>()?;
     drop(catalog);
-    sim.prepare_adjoint_replay()?;
+    let mut trace = TralTrace::new(sim)?;
+    if !sim.circuit.tral_enabled() && sim.config.tral.is_none() {
+        sim.prepare_adjoint_replay()?;
+    }
     let schedule = CheckpointSchedule {
-        single_pass: schedule.single_pass || sim.config.adaptive,
+        single_pass: schedule.single_pass || sim.config.adaptive || trace.from_entry,
         ..schedule
     };
     let Forward {
@@ -1573,30 +2177,48 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
         marks,
         prior,
         mut frames,
-    } = schedule.forward(sim, stop, &mut objective)?;
+    } = schedule.forward(sim, stop, &mut objective, &mut trace)?;
     let steps = grid.len();
     if marks.is_empty() {
         return Err(error("missing initial checkpoint for transient adjoint"));
     }
     let state_bytes = size_of_val(sim.x.as_ref());
+    // At most two implicit samples per step and one outstanding anchor
+    // per device per saved boundary. A certified sample also retains the
+    // stage's two solve weights separately from native history.
+    let mut stage_bytes = 0;
+    let mut anchor_bytes = 0;
+    if let Some(config) = sim.circuit.tral {
+        for layout in sim.circuit.core.layouts.iter() {
+            let rows = layout.rows().len();
+            stage_bytes += size_of::<Latent>()
+                + 2 * rows * size_of::<f64>()
+                + layout.entries().count() * size_of::<AffineTerm>();
+            anchor_bytes += size_of::<usize>() + rows * size_of::<(usize, f64)>();
+        }
+        if config.certify {
+            stage_bytes += 2 * state_bytes;
+        }
+    }
     let budget = schedule.max_checkpoints;
     let result = CheckpointSensitivity {
         voltage: objective.value()?,
         gradients: Vec::new(),
         forward_steps: steps,
         configured_method: sim.config.method,
+        tral: sim.circuit.tral,
         adaptive: sim.config.adaptive,
         grid,
         reverse_stages: 0,
         replayed_steps: 0,
         peak_checkpoints: peak,
-        // The first window fills in lockstep with the initial snapshot grid.
-        // Later windows never exceed that high-water mark. A frame holds up
+        // Later windows never exceed the first window. A frame holds up
         // to four states (older, left, stage, end). Each of two samples can
         // hold its state plus two weights per unknown.
-        peak_buffered_steps: peak,
+        peak_buffered_steps: steps.min(budget),
         peak_replay_window: 0,
-        window_bytes: peak * (size_of::<Frame>() + 2 * size_of::<Sample>() + 10 * state_bytes),
+        window_bytes: steps.min(budget)
+            * (size_of::<Frame>() + 2 * (size_of::<Sample>() + stage_bytes) + 10 * state_bytes),
         checkpoint_bytes: peak
             * (size_of::<SimSnapshot>()
                 + state_bytes
@@ -1615,6 +2237,12 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
         sim
     };
     let mut sweep = Sweep {
+        trace,
+        probe: sim
+            .circuit
+            .tral_enabled()
+            .then(|| sim.circuit.worker_clone())
+            .transpose()?,
         single_pass: schedule.single_pass,
         solver: StageSolver::new(sim)?,
         sim,
@@ -1626,6 +2254,7 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
         result,
     };
     let mut boundary = Boundary {
+        pending: AnchorAdjoints::default(),
         current: Pullback::zero(n),
         older: Pullback::zero(n),
     };
@@ -1678,7 +2307,7 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
         )?;
         sweep.contract(&tape.samples)?;
     }
-    sweep.result.boundary_bytes = sweep.result.peak_boundaries * 6 * state_bytes;
+    sweep.result.boundary_bytes = sweep.result.peak_boundaries * (6 * state_bytes + anchor_bytes);
     sweep.result.gradients = sweep
         .columns
         .into_iter()
@@ -1853,5 +2482,341 @@ mod tests {
         }
         assert_eq!(beta(0, usize::MAX), 1);
         assert_eq!(beta(usize::MAX, usize::MAX), usize::MAX);
+    }
+}
+
+#[cfg(test)]
+mod tral_adjoint {
+    use super::*;
+    use crate::{adjoint::AdjointTape, CircuitBuilder, Config, TralConfig, FNV_OFFSET};
+
+    const H: f64 = 1. / 131072.;
+    const STOP: f64 = 24. * H;
+    const VALUES: [f64; 5] = [470., 4e-7, 10e-6, 1e-6, 1e-12];
+    const NAMES: [&str; 5] = ["r1", "c1", "m1.w", "m1.l", "d1.is"];
+
+    fn circuit(
+        [r, c, w, l, is]: [f64; 5],
+        tral: bool,
+        osdi_workers: usize,
+    ) -> Result<(Simulator, Node)> {
+        let mut b = CircuitBuilder::with_mock_model("quadratic")?;
+        b.set_newton_tolerances(1e-10, 1e-16, 1e-13)?;
+        let [vdd, gate, out] = ["vdd", "gate", "out"].map(|s| b.node(s));
+        b.voltage(vdd, GROUND, Source::Dc(0.65));
+        b.voltage(gate, GROUND, Source::Pwl(vec![(0., 0.78), (STOP, 1.07)]));
+        b.resistor(vdd, out, r);
+        b.record_sens_primitive("r1", 'r', None);
+        b.capacitor(out, GROUND, c);
+        b.record_sens_primitive("c1", 'c', None);
+        b.named_mos1(
+            "m1",
+            Mos1 {
+                w,
+                l,
+                ..Mos1::new(MosType::Nmos, out, gate, GROUND, GROUND)
+            },
+        );
+        b.diode(out, GROUND, is, 0.026);
+        b.record_sens_diode("d1", Default::default());
+        // This nonlinear OSDI charge shares the measured node with all four devices.
+        b.add_osdi_instance("quadratic", &[], &[], &[], &[out, GROUND], 27.)?;
+        let config = Config {
+            osdi_workers,
+            adaptive: false,
+            initial_step: H,
+            max_step: H,
+            tral: tral.then_some(TralConfig {
+                rho_v: 5., // 5 mV after full-Newton tolerance scaling.
+                max_latent_steps: 5,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        Ok((Simulator::new(b.build()?, config, vec![], true)?, out))
+    }
+
+    fn forward(values: [f64; 5], method: Method) -> Result<(f64, u64)> {
+        let (mut sim, out) = circuit(values, true, 1)?;
+        sim.config.method = method;
+        let mut hash = crate::hash_state(FNV_OFFSET, 0., &sim.x);
+        let mut steps = 0;
+        while sim.time < STOP {
+            let (step, _) = sim.step(STOP)?;
+            steps += 1;
+            assert_eq!(step.end, steps as f64 * H);
+            hash = crate::hash_state(
+                hash,
+                step.start + step.middle * (step.end - step.start),
+                &step.stage,
+            );
+            hash = crate::hash_state(hash, step.end, &step.last);
+        }
+        let stats = sim.tral_stats();
+        assert!(stats.latent_hits > 0 && stats.wake_events > 0);
+        Ok((sim.x[out.0], hash))
+    }
+
+    fn gradient_hash(g: &[DcMismatchDerivative]) -> u64 {
+        g.iter().fold(FNV_OFFSET, |hash, v| {
+            crate::fnv1a(hash, &v.derivative.to_le_bytes())
+        })
+    }
+
+    #[test]
+    fn pre_change_bits() -> Result<()> {
+        // Recorded on 03f21441, including the DC point and both implicit
+        // samples per step, then the five signed terminal derivatives.
+        let (value, waveform) = forward(VALUES, Method::TrBdf2)?;
+        assert_eq!(waveform, 0x53b774eba20c15f4);
+        let (mut sim, _) = circuit(VALUES, true, 1)?;
+        let tape = AdjointTape::record(&mut sim, STOP)?;
+        assert_eq!(
+            tape.samples()
+                .fold(FNV_OFFSET, |hash, (t, x)| crate::hash_state(hash, t, x)),
+            waveform
+        );
+        let (mut sim, out) = circuit(VALUES, false, 1)?;
+        let params = NAMES.map(|s| TransientParameter::Primitive(s.into()));
+        let tape = AdjointTape::record(&mut sim, STOP)?;
+        let (off, g) = tape.objective_gradient(TransientObjective::Terminal(out), &params, 1)?;
+        assert!((off - value).abs() > 1e-7);
+        assert_eq!(gradient_hash(&g), 0x6b21cefc25d730d1);
+        let (mut sim, _) = circuit(VALUES, false, 1)?;
+        let result = checkpointed_transient_sensitivity(
+            &mut sim,
+            STOP,
+            out,
+            &params,
+            CheckpointSchedule::new(3)?,
+        )?;
+        assert_eq!(gradient_hash(&result.gradients), gradient_hash(&g));
+        Ok(())
+    }
+
+    fn checkpoint(method: Method, workers: usize) -> Result<CheckpointSensitivity> {
+        let (mut sim, out) = circuit(VALUES, true, workers)?;
+        sim.config.method = method;
+        let params = NAMES.map(|s| TransientParameter::Primitive(s.into()));
+        let result = checkpointed_transient_sensitivity(
+            &mut sim,
+            STOP,
+            out,
+            &params,
+            CheckpointSchedule::new(3)?,
+        )?;
+        assert!(sim.tral_stats().latent_hits > 0);
+        assert_eq!(result.forward_steps, 24);
+        assert!(result.peak_checkpoints <= 3 && result.peak_buffered_steps <= 3);
+        assert!(result.replayed_steps > result.forward_steps);
+        assert_eq!(sim.time, STOP);
+        assert_eq!(sim.x[out.0].to_bits(), result.voltage.to_bits());
+        Ok(result)
+    }
+
+    #[test]
+    fn checkpoint_workers_are_bit_exact() -> Result<()> {
+        let a = checkpoint(Method::TrBdf2, 1)?;
+        let b = checkpoint(Method::TrBdf2, 4)?;
+        assert_eq!(a.voltage.to_bits(), b.voltage.to_bits());
+        for (x, y) in a.gradients.iter().zip(b.gradients) {
+            assert_eq!(x.derivative.to_bits(), y.derivative.to_bits());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_replay_preserves_anchor_history() -> Result<()> {
+        compare_windows(true)
+    }
+
+    #[test]
+    fn gear_chord_survives_window_boundaries() -> Result<()> {
+        compare_windows(false)
+    }
+
+    fn compare_windows(adaptive: bool) -> Result<()> {
+        let run = || -> Result<_> {
+            let (mut sim, out) = circuit(VALUES, true, 1)?;
+            if adaptive {
+                sim.config.adaptive = true;
+                sim.set_replay_step(0.5 * H);
+                sim.config.max_step = H;
+            } else {
+                sim.config.method = Method::Gear2;
+                sim.config.chord_depth = 3;
+            }
+            Ok((sim, out))
+        };
+        let (mut sim, out) = run()?;
+        let params = NAMES.map(|s| TransientParameter::Primitive(s.into()));
+        let tape = AdjointTape::record(&mut sim, STOP)?;
+        let (value, g) = tape.objective_gradient(TransientObjective::Terminal(out), &params, 1)?;
+        let (mut sim, _) = run()?;
+        let replay = checkpointed_transient_sensitivity(
+            &mut sim,
+            STOP,
+            out,
+            &params,
+            CheckpointSchedule::new(3)?,
+        )?;
+        assert!(sim.tral_stats().latent_hits > 0 && replay.replayed_steps > 0);
+        if adaptive {
+            assert!(replay.grid.windows(2).any(|s| s[0].dt != s[1].dt));
+        } else {
+            assert_eq!(replay.peak_checkpoints, 1);
+        }
+        assert_eq!(value.to_bits(), replay.voltage.to_bits());
+        for (a, b) in g.iter().zip(replay.gradients) {
+            // Single-sweep contraction visits samples in reverse order.
+            assert!((a.derivative / b.derivative - 1.).abs() <= 1e-13);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nonlinear_richardson() -> Result<()> {
+        for method in [
+            Method::TrBdf2,
+            Method::Gear2,
+            Method::BackwardEuler,
+            Method::Trapezoidal,
+            Method::SpiceTrap,
+        ] {
+            let (mut sim, out) = circuit(VALUES, true, 1)?;
+            sim.config.method = method;
+            let params = NAMES.map(|s| TransientParameter::Primitive(s.into()));
+            let tape = AdjointTape::record(&mut sim, STOP)?;
+            let (value, g) =
+                tape.objective_gradient(TransientObjective::Terminal(out), &params, 1)?;
+            let replay = checkpoint(method, 1)?;
+            assert_eq!(value.to_bits(), replay.voltage.to_bits());
+            assert_eq!(value.to_bits(), forward(VALUES, method)?.0.to_bits());
+            assert_eq!(g.len(), VALUES.len());
+            assert_eq!(replay.gradients.len(), VALUES.len());
+            for (i, p) in VALUES.iter().enumerate() {
+                // Independent reassembly, DC solve and ordinary sim.step for
+                // all four perturbations. No adjoint or frozen-grid replay.
+                let difference = |h: f64| -> Result<f64> {
+                    let evaluate = |d: f64| {
+                        let mut perturbed = VALUES;
+                        perturbed[i] += d;
+                        forward(perturbed, method).map(|p| p.0)
+                    };
+                    Ok((evaluate(h)? - evaluate(-h)?) / (2. * h))
+                };
+                let h = p * 2e-4;
+                let (coarse, fine) = (difference(h)?, difference(0.5 * h)?);
+                let oracle = fine + (fine - coarse) / 3.;
+                let direct = g[i].derivative;
+                let segmented = replay.gradients[i].derivative;
+                let rel = |x: f64| ((x - oracle) / oracle).abs();
+                eprintln!("{method:?} {} h={coarse:.12e} h/2={fine:.12e} oracle={oracle:.12e} direct={direct:.12e} checkpoint={segmented:.12e} rel={:.3e}",NAMES[i],rel(direct));
+                assert!(oracle.is_finite() && oracle != 0.);
+                assert!(((fine - coarse) / oracle).abs() <= 1e-5);
+                assert_eq!(direct.to_bits(), segmented.to_bits());
+                assert!(rel(direct) <= 1e-5 && rel(segmented) <= 1e-5);
+            }
+        }
+        Ok(())
+    }
+
+    fn driven_native(delta: f64, certify: bool) -> Result<(Simulator, Node)> {
+        let mut b = CircuitBuilder::with_mock_resistor()?;
+        let p = b.node("p");
+        let branch = b.voltage(
+            p,
+            GROUND,
+            Source::Pwl(vec![(0., 0.), (H, 0.), (4. * H, 3. * delta)]),
+        );
+        b.add_osdi_instance(
+            "resistor",
+            &[("tnom".into(), 25.)],
+            &[],
+            &[],
+            &[p, GROUND],
+            25.,
+        )?;
+        let config = Config {
+            method: Method::BackwardEuler,
+            initial_step: H,
+            max_step: H,
+            adaptive: false,
+            tral: Some(TralConfig {
+                rho_v: 1. / 1024.,
+                certify,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        Ok((Simulator::new(b.build()?, config, vec![], true)?, branch))
+    }
+
+    #[test]
+    fn rejects_grazing_trust_radius() -> Result<()> {
+        let (mut sim, _) = driven_native(1. / 1024., false)?;
+        let err = AdjointTape::record(&mut sim, 4. * H).err().unwrap();
+        assert!(err.to_string().contains("grazing TRAL"), "{err}");
+        let (mut sim, branch) = driven_native(1. / 1024., false)?;
+        let err = checkpointed_transient_sensitivity(
+            &mut sim,
+            4. * H,
+            branch,
+            &[],
+            CheckpointSchedule::new(1)?,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("grazing TRAL"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn native_parameter_differentiates_anchor_tangent() -> Result<()> {
+        native_tangent(false)?;
+        native_tangent(true)
+    }
+
+    fn native_tangent(certify: bool) -> Result<()> {
+        // Zero anchor voltage makes the entire derivative come from dJ/dp.
+        let delta = 1. / 4096.;
+        let (mut sim, branch) = driven_native(delta, certify)?;
+        let params = [TransientParameter::Osdi(ScopedParam {
+            instance: 0,
+            name: "tnom".into(),
+            scope: ParamScope::Model,
+            step: 1e-3,
+        })];
+        let objective = TransientObjective::Sample {
+            node: branch,
+            time: 2. * H,
+        };
+        let tape = AdjointTape::record(&mut sim, 4. * H)?;
+        let (_, g) = tape.objective_gradient(objective, &params, 1)?;
+        let (mut sim, _) = driven_native(delta, certify)?;
+        let r = checkpointed_objective_sensitivity(
+            &mut sim,
+            4. * H,
+            objective,
+            &params,
+            CheckpointSchedule::single_sweep(1)?,
+        )?;
+        assert!(sim.tral_stats().latent_hits > 0);
+        if certify {
+            assert!(sim.tral_stats().certify_evals > 0);
+        }
+        let expected = -0.004 * delta / 1000.;
+        for v in [g[0].derivative, r.gradients[0].derivative] {
+            assert!((v / expected - 1.).abs() < 1e-8, "{v} v {expected}");
+        }
+        let (sim, _) = driven_native(delta, certify)?;
+        assert_eq!(
+            r.replay_objective(sim, objective)?.to_bits(),
+            r.voltage.to_bits()
+        );
+        if !certify {
+            let (sim, _) = driven_native(0.0015, false)?;
+            assert!(r.replay_objective(sim, objective).is_err());
+        }
+        Ok(())
     }
 }
