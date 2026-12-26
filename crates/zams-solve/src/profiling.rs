@@ -6,7 +6,7 @@
 //! Like stage times these cover the driving thread, including waits for parallel
 //! work, without summing concurrent worker times.
 use std::cell::RefCell;
-use std::io::Write as _;
+use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -107,17 +107,23 @@ thread_local! {
 // increment, and no timing data is shared between threads.
 static ACTIVE_SESSIONS: AtomicUsize = AtomicUsize::new(0);
 
+#[inline]
+fn accumulate(sum: &mut Duration, elapsed: Duration) {
+    *sum = sum.saturating_add(elapsed);
+}
+
 impl Active {
     fn switch(&mut self, next: Span) -> Span {
         let now = Instant::now();
-        let elapsed = now - self.since;
-        self.timings.elapsed[self.span.stage as usize] += elapsed;
+        let elapsed = now.saturating_duration_since(self.since);
+        let t = &mut self.timings;
+        accumulate(&mut t.elapsed[self.span.stage as usize], elapsed);
         if matches!(self.span.stage, Stage::Other) {
-            self.timings.other[self.span.other as usize] += elapsed;
+            accumulate(&mut t.other[self.span.other as usize], elapsed);
             if matches!(self.span.other, Other::IntegrateMisc) {
-                self.timings.integrate[self.span.integrate as usize] += elapsed;
+                accumulate(&mut t.integrate[self.span.integrate as usize], elapsed);
                 if matches!(self.span.integrate, Integrate::Newton) {
-                    self.timings.newton[self.span.newton as usize] += elapsed;
+                    accumulate(&mut t.newton[self.span.newton as usize], elapsed);
                 }
             }
         }
@@ -150,42 +156,44 @@ impl StageTimings {
         self.newton[part as usize]
     }
 
-    fn report_newton(&self) {
-        if !self.integrate_elapsed(Integrate::Newton).is_zero() {
-            let [conv, balance, rank, copy, other] = self.newton.map(|d| d.as_secs_f64());
-            let _ = writeln!(std::io::stderr(), "profile stage=NewtonMisc conv_check_s={conv:.9} balance_s={balance:.9} rank_s={rank:.9} sample_copy_s={copy:.9} other_s={other:.9}");
-        }
+    fn report_newton(&self, mut out: impl Write) {
+        let [conv, balance, rank, copy, other] = self.newton.map(|d| d.as_secs_f64());
+        let _ = writeln!(out, "profile stage=NewtonMisc conv_check_s={conv:.9} balance_s={balance:.9} rank_s={rank:.9} sample_copy_s={copy:.9} other_s={other:.9}");
     }
 
-    fn merge(&mut self, session: Self) {
+    fn merge(&mut self, session: &Self) {
+        // Public seconds fields may also contain caller-supplied values.
+        // Ignore NaN and negative times, and saturate positive overflow.
+        fn seconds(sum: &mut f64, elapsed: f64) {
+            *sum = (sum.max(0.) + elapsed.max(0.)).min(f64::MAX);
+        }
         #[cfg(any(test, feature = "profiling-counters"))]
         self.counters.merge(session.counters);
-        self.reduce_gather_s += session.reduce_gather_s;
-        self.reduce_rhs_s += session.reduce_rhs_s;
-        self.reduce_schur_s += session.reduce_schur_s;
-        self.reduce_assemble_s += session.reduce_assemble_s;
-        self.reduce_expand_s += session.reduce_expand_s;
+        seconds(&mut self.reduce_gather_s, session.reduce_gather_s);
+        seconds(&mut self.reduce_rhs_s, session.reduce_rhs_s);
+        seconds(&mut self.reduce_schur_s, session.reduce_schur_s);
+        seconds(&mut self.reduce_assemble_s, session.reduce_assemble_s);
+        seconds(&mut self.reduce_expand_s, session.reduce_expand_s);
         self.tral_active_blocks = self
             .tral_active_blocks
             .saturating_add(session.tral_active_blocks);
         self.tral_latent_blocks = self
             .tral_latent_blocks
             .saturating_add(session.tral_latent_blocks);
-        for (sum, elapsed) in self.newton.iter_mut().zip(session.newton) {
-            *sum += elapsed;
+        fn durations(sums: &mut [Duration], times: &[Duration]) {
+            for (sum, &elapsed) in sums.iter_mut().zip(times) {
+                if !elapsed.is_zero() {
+                    accumulate(sum, elapsed);
+                }
+            }
         }
-        for (sum, elapsed) in self.integrate.iter_mut().zip(session.integrate) {
-            *sum += elapsed;
-        }
-        for (sum, elapsed) in self.other.iter_mut().zip(session.other) {
-            *sum += elapsed;
-        }
+        durations(&mut self.newton, &session.newton);
+        durations(&mut self.integrate, &session.integrate);
+        durations(&mut self.other, &session.other);
+        durations(&mut self.elapsed, &session.elapsed);
         #[cfg(test)]
         for (sum, count) in self.other_entries.iter_mut().zip(session.other_entries) {
             *sum = sum.saturating_add(count);
-        }
-        for (sum, elapsed) in self.elapsed.iter_mut().zip(session.elapsed) {
-            *sum += elapsed;
         }
     }
 
@@ -212,18 +220,23 @@ impl StageTimings {
             fn drop(&mut self) {
                 ACTIVE_SESSIONS.fetch_sub(1, Ordering::Relaxed);
                 let stopped = ACTIVE.with_borrow_mut(|slot| {
-                    let mut active = slot.take().unwrap();
+                    let active = slot.as_mut().unwrap();
                     active.switch(Stage::Other.span());
-                    active.timings.report_newton();
-                    self.0.merge(active.timings);
-                    active.since
+                    let timings = &active.timings;
+                    if !timings.integrate_elapsed(Integrate::Newton).is_zero() {
+                        timings.report_newton(std::io::stderr().lock());
+                    }
+                    self.0.merge(timings);
+                    let stopped = active.since;
+                    *slot = None;
+                    stopped
                 });
                 // Account for publishing the counters in the same wall
                 // interval, without attributing it to the last solver scope.
                 let publish = stopped.elapsed();
-                self.0.elapsed[Stage::Other as usize] += publish;
-                self.0.other[Other::IntegrateMisc as usize] += publish;
-                self.0.integrate[Integrate::Unscoped as usize] += publish;
+                accumulate(&mut self.0.elapsed[Stage::Other as usize], publish);
+                accumulate(&mut self.0.other[Other::IntegrateMisc as usize], publish);
+                accumulate(&mut self.0.integrate[Integrate::Unscoped as usize], publish);
             }
         }
         ACTIVE_SESSIONS.fetch_add(1, Ordering::Relaxed);
@@ -404,6 +417,9 @@ mod counters {
 
         // Split out a DC solve without nesting sessions or losing earlier work.
         pub(crate) fn take() -> Option<Self> {
+            if ACTIVE_SESSIONS.load(Ordering::Relaxed) == 0 {
+                return None;
+            }
             ACTIVE.with_borrow_mut(|slot| {
                 let active = slot.as_mut()?;
                 active.switch(active.span);
@@ -424,6 +440,9 @@ mod counters {
 
     #[inline]
     pub(crate) fn count(field: impl FnOnce(&mut Counters) -> &mut u64) {
+        if ACTIVE_SESSIONS.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         ACTIVE.with_borrow_mut(|slot| {
             if let Some(active) = slot {
                 let value = field(&mut active.timings.counters);
@@ -436,6 +455,39 @@ mod counters {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profiling_saturation_and_newton_report() {
+        let mut totals = StageTimings {
+            elapsed: [Duration::MAX; 8],
+            reduce_gather_s: f64::MAX,
+            reduce_rhs_s: f64::NAN,
+            tral_active_blocks: u64::MAX,
+            ..Default::default()
+        };
+        let mut session = StageTimings {
+            elapsed: [Duration::from_nanos(1); 8],
+            reduce_gather_s: f64::MAX,
+            reduce_rhs_s: 0.25,
+            reduce_schur_s: f64::INFINITY,
+            reduce_expand_s: f64::NEG_INFINITY,
+            tral_active_blocks: 1,
+            ..Default::default()
+        };
+        session.counters.record(Phase::Eval, Duration::MAX);
+        totals.merge(&session);
+        assert_eq!(totals.elapsed, [Duration::MAX; 8]);
+        assert_eq!(totals.counters.eval_ns, u64::MAX);
+        assert_eq!(totals.tral_active_blocks, u64::MAX);
+        assert_eq!(totals.reduce_gather_s, f64::MAX);
+        assert_eq!(totals.reduce_rhs_s, 0.25);
+        assert_eq!(totals.reduce_schur_s, f64::MAX);
+        assert_eq!(totals.reduce_expand_s, 0.);
+        session.newton = [1, 23, 456, 7890, 1_000_000_001].map(Duration::from_nanos);
+        let mut text = Vec::new();
+        session.report_newton(&mut text);
+        assert_eq!(text, b"profile stage=NewtonMisc conv_check_s=0.000000001 balance_s=0.000000023 rank_s=0.000000456 sample_copy_s=0.000007890 other_s=1.000000001\n");
+    }
 
     #[test]
     fn reduced_newton_telemetry_starts_at_zero_and_accumulates_per_session() {
@@ -451,7 +503,7 @@ mod tests {
         };
         check(&timings, 0);
         for n in 1..=2 {
-            timings.merge(StageTimings {
+            timings.merge(&StageTimings {
                 reduce_gather_s: 1.,
                 reduce_rhs_s: 2.,
                 reduce_schur_s: 3.,
