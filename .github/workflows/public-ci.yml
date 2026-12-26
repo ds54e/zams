@@ -306,7 +306,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: [cli-0, cli-1, remaining-workspace, static-release-smoke]
+        leg: [cli-0, cli-1, cli-2, remaining-workspace, static-release-smoke]
     steps:
       - name: Exclude workspace from Windows Defender
         shell: pwsh
@@ -395,20 +395,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --offline --locked -p zams-cli --doc -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # Balance both MSVC link counts and test runtime across cli-1 and cli-2.
       - name: Test zams-cli (cli-1) on Windows x64
         if: matrix.leg == 'cli-1'
         shell: pwsh
         run: |
           cargo test --offline --locked -p zams-cli `
-            --test suite_l9_v015_v016 --test suite_l10_dogfood --test suite_l11_v017_v022 `
-            --test suite_l12_v023_v027 --test suite_l13_v028_v034 `
-            --test v012_gui_observable_raw --test v012_gui_op_dc_raw `
-            --test v014_pdk_install --test v014_raw_all_analyses --test v014_real_corpus_osdi `
-            --test v015_b01_multirate_profile --test v020_cross_os_paths --test v020_pdk_install_doctor `
-            --test v0240_runner_v4 --test v025_complexity --test v032_finfet_gan_osdi `
-            --test v0390_rfic --test v0400_frozen_stb --test v0400_tral_pdk_general `
-            --test v0430_deck_center --test v0440_rom_export `
-            --test v0440_shared_tape_mc --test v0440_sim_windows --test v0460_cli_native_bsim4 `
+            --test suite_l10_dogfood --test suite_l12_v023_v027 `
+            --test v012_gui_op_dc_raw --test v0400_frozen_stb `
             --test v0490_inventory_doctor_hardening --test v0490_liberty_touchstone_parse `
             --test v0490_machine_outcome_support --test v0490_measure_hardening `
             --test v0490_pdk_hardening --test v0490_probe_digital_hardening `
@@ -417,7 +411,22 @@ jobs:
             --test v0490_spectre_compat --test v0490_spectre_front_hardening `
             --test v0490_spectre_input_struct --test v0490_spectre_stats_alter `
             --test v0490_touchstone_xwf_hardening --test v0490_vams_fst_four_hardening `
-            --test v0490_wave_raw_vcd_hardening --test v0490_why_source_text_hardening `
+            --test v0490_why_source_text_hardening `
+            -- --test-threads=4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test zams-cli (cli-2) on Windows x64
+        if: matrix.leg == 'cli-2'
+        shell: pwsh
+        run: |
+          cargo test --offline --locked -p zams-cli `
+            --test suite_l9_v015_v016 --test suite_l11_v017_v022 --test suite_l13_v028_v034 `
+            --test v012_gui_observable_raw --test v014_pdk_install `
+            --test v014_raw_all_analyses --test v014_real_corpus_osdi `
+            --test v015_b01_multirate_profile --test v020_cross_os_paths --test v020_pdk_install_doctor `
+            --test v0240_runner_v4 --test v025_complexity --test v032_finfet_gan_osdi `
+            --test v0390_rfic --test v0400_tral_pdk_general --test v0430_deck_center `
+            --test v0440_rom_export --test v0440_shared_tape_mc --test v0440_sim_windows `
+            --test v0460_cli_native_bsim4 --test v0490_wave_raw_vcd_hardening `
             -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test remaining workspace crates on Windows x64
