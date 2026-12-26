@@ -17,6 +17,7 @@ pub use checkpoint_sens::{
 #[path = ""]
 mod circuit {
     include!("circuit.rs");
+    pub mod batched_mc;
     pub mod checkpoint_sens;
     #[path = "circuit/dcop.rs"]
     mod dcop;
