@@ -3276,8 +3276,8 @@ fn exchange(
         let (time, drives) = frame
             .split_once(' ')
             .map_or((frame, None), |(t, b)| (t, Some(b)));
-        if !time.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("invalid SV protocol tick".into());
+        if time.is_empty() || !time.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid SV protocol tick (expected unsigned decimal SV tick)".into());
         }
         let tick: u64 = time.parse()?;
         let renewal = drives == Some("RENEW");
