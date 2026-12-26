@@ -483,16 +483,19 @@ impl Network {
                 }
             }
             // A SPICE file may have a free-text title. Keep headerless
-            // cards, directives and DSPF annotations on the first line.
+            // RC cards, directives and DSPF annotations on the first line.
             if count == 1
                 && (export || matches!(import, Import::Inspect))
-                && !(matches!(import, Import::Sprim(_)) && s.starts_with(['L', 'l']))
                 && path.extension().is_some_and(|ext| {
                     ["sp", "spi", "spice", "cir", "ckt"]
                         .iter()
                         .any(|x| ext.eq_ignore_ascii_case(x))
                 })
             {
+                // In SPRIM a SPICE title can look exactly like an L card.
+                if matches!(import, Import::Sprim(_)) && s.starts_with(['L', 'l']) {
+                    continue;
+                }
                 match spice_first_line(s, rom) {
                     FirstLine::Title => continue,
                     FirstLine::Ambiguous => {

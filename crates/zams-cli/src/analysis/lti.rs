@@ -625,7 +625,7 @@ pub(super) fn run(
                     let certified = if sweep.interior_rows == 0 {
                         0
                     } else {
-                        sweep.points.len() - sweep.fallback_count
+                        sweep.points.len().saturating_sub(sweep.fallback_count)
                     };
                     table.summaries.push((
                         "modal_cert",

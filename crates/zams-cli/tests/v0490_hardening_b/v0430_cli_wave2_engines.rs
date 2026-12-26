@@ -120,6 +120,33 @@ fn sprim_reduces_the_ladder_and_preserves_complex_waves_and_port_order() {
 }
 
 #[test]
+fn sprim_skips_an_l_card_title_and_matches_sp_with_more_nodes_than_inductors() {
+    let deck = "Lowpass a 0 10n\nR1 a m 12\nL1 m n 10n\nR2 n b 20\nC1 n 0 2p\n";
+    let f = Fixture::new(deck);
+    let ports = ["--ports", "a,b", "--sprim-order", "2"];
+    let args = [RC, &ports, &["--touchstone-out", "rlc.s2p", "--json"]].concat();
+    let doc = parse(&f.run(&args, 0));
+    assert_eq!(doc["summary"]["nodes"].number(), 4.);
+    assert_eq!(doc["summary"]["inductors"].number(), 1.);
+    let text = fs::read_to_string(f.0.join("rlc.s2p")).unwrap();
+    let data = touchstone64::parse_touchstone(&text, Some(2)).unwrap();
+
+    // Both L terminals are internal nodes. SP accepts only positive frequencies.
+    let sp = format!("{deck}P1 a 0\nP2 b 0\n.sp lin 100 10meg 1g 0\n.end\n");
+    fs::write(f.0.join("direct.sp"), sp).unwrap();
+    let direct = parse(&f.run(&["sp", "direct.sp", "--format", "json"], 0));
+    let rows = direct["rows"].array();
+    assert_eq!((data.samples().len(), rows.len()), (101, 100));
+    for (sample, row) in data.samples()[1..].iter().zip(rows) {
+        assert!((sample.freq_hz - row.at(0)).abs() < 1e-6);
+        for (i, &s) in sample.s.iter().enumerate() {
+            let expected = Z::new(row.at(2 * i + 1), row.at(2 * i + 2));
+            assert!((s - expected).abs() < 1e-10, "{sample:?} vs {expected:?}");
+        }
+    }
+}
+
+#[test]
 fn sprim_accepts_rc_and_leaves_existing_modes_isolated() {
     let f = Fixture::new("* RC line\nR1 a m 50\nR2 m b 100\nC1 m 0 2p\n.end\n");
     let before = f.run(RC, 0);
@@ -223,7 +250,7 @@ fn sprim_checks_the_inductor_cards_and_resolves_ground_aliases() {
     let put = |card: &str| {
         fs::write(
             f.0.join("test.sp"),
-            format!("{card}\nR1 a 0 50\n*|GROUND_NET vss\n"),
+            format!("Lowpass filter\n{card}\nR1 a 0 50\n*|GROUND_NET vss\n"),
         )
         .unwrap()
     };
@@ -309,20 +336,17 @@ fn modal_bypass_is_explicit_and_never_claims_a_certificate() {
     ] {
         assert_eq!(report[key].number(), 0.);
     }
-    for flags in [
-        &["--modal-cert"][..],
-        &["--group-by", "net"],
-        &["--top-k", "0"],
-        &["--tdnoise"],
-        &["--comparator"],
-        &["--sample-phase", "10n"],
+    let missing = ["noise", "missing.sp", "--modal-cert"];
+    let transient = "--modal-cert requires frequency-domain noise";
+    for (flags, reason) in [
+        (&["--modal-cert"][..], "repeated option --modal-cert"),
+        (&["--group-by", "net"], "--modal-cert requires total noise"),
+        (&["--top-k", "0"], "--modal-cert requires total noise"),
+        (&["--tdnoise"], transient),
+        (&["--comparator"], transient),
+        (&["--sample-phase", "10n"], transient),
     ] {
-        reject(
-            &f,
-            &[&["noise", "missing.sp", "--modal-cert"][..], flags].concat(),
-            2,
-            "--modal-cert",
-        );
+        reject(&f, &[&missing[..], flags].concat(), 2, reason);
     }
     for value in ["0", "NaN", "on"] {
         let flag = format!("--modal-cert={value}");

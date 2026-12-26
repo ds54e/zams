@@ -422,6 +422,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
             NOISE_HELP,
             &[
                 "--comparator",
+                "--modal-cert",
                 "--source",
                 "--probe",
                 "--strobe",
@@ -441,6 +442,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
             NOISE_HELP,
             &[
                 "--tdnoise",
+                "--modal-cert",
                 "--sample-phase",
                 "--probe",
                 "--threshold",
@@ -888,6 +890,9 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         && ["--comparator", "--sample-phase", "--tdnoise"]
             .iter()
             .any(|k| flags.contains_key(*k));
+    if transient_noise && flags.contains_key("--modal-cert") {
+        return Err("--modal-cert requires frequency-domain noise".into());
+    }
     let budget = threads(&flags)?;
     if crate::outcome::json() {
         // MC parallelizes trials, each with a single solver worker.

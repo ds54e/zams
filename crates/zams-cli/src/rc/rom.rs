@@ -249,7 +249,7 @@ pub(super) fn run(
         Some(s) if sprim => s
             .parse::<usize>()
             .ok()
-            .filter(|&k| (1..=(512 / p - 1) / 4).contains(&k))
+            .filter(|&k| (1..=(512 / p).saturating_sub(1) / 4).contains(&k))
             .ok_or("--sprim-order requires a positive integer with (4*K+1)*ports <= 512")?,
         Some(s) => crate::integer::<usize>(s)
             .ok()
