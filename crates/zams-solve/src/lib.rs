@@ -76,6 +76,7 @@ pub(crate) mod surrogate;
 pub mod ticer;
 pub mod tral;
 pub mod vams;
+pub mod watch_abort;
 pub mod wide_touchstone;
 pub mod window;
 
