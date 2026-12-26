@@ -1,4 +1,6 @@
 //! Single-pass current moments on the accepted dense trajectory.
+pub mod amg;
+
 use crate::{voltage, Circuit, DenseStep, Node, Quadratic, Simulator, GROUND};
 
 #[derive(Debug, Clone, Copy)]

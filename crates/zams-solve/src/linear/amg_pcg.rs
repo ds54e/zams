@@ -17,7 +17,7 @@ const DIRECT: usize = 64;
 const UNASSIGNED: usize = usize::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AmgError {
+pub enum AmgError {
     InvalidInput,
     NonFinite,
     NotPositiveDefinite,
@@ -30,6 +30,22 @@ pub(crate) enum AmgError {
 use AmgError::*;
 type Result<T> = std::result::Result<T, AmgError>;
 
+impl std::fmt::Display for AmgError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            InvalidInput => "invalid AMG grid, stage or solver options",
+            NonFinite => "non-finite AMG input or arithmetic",
+            NotPositiveDefinite => "AMG could not establish positive definiteness",
+            Disconnected => "AMG found an unreachable grid component",
+            Stagnation => "AMG stagnated before certification",
+            IterationLimit => "AMG iteration limit reached before certification",
+            Worker => "AMG worker failed",
+        })
+    }
+}
+
+impl std::error::Error for AmgError {}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Report {
     pub(crate) iterations: usize,
@@ -38,7 +54,7 @@ pub(crate) struct Report {
     pub(crate) kcl_inf: f64,
 }
 
-fn positive(v: f64) -> Result<f64> {
+pub(crate) fn positive(v: f64) -> Result<f64> {
     if !v.is_finite() {
         Err(NonFinite)
     } else if v <= 0. {
@@ -51,19 +67,21 @@ fn positive(v: f64) -> Result<f64> {
 /// Certify the form x'Ax = Σ g_ij (x_i-x_j)² + Σ s_i x_i². Merely
 /// testing p'Ap cannot detect an unexcited nullspace or negative mode.
 pub(crate) fn validate(a: &Matrix) -> Result<()> {
-    certified_graph(a).map(drop)
+    certified_graph(a, None).map(drop)
 }
 
-// Return the queue and distances for use as aggregate and SpMV storage.
-fn certified_graph(a: &Matrix) -> Result<(Vec<usize>, Vec<f64>)> {
+// A single DC block must be connected. With explicit reference connections,
+// allow several components, requiring a certified shunt in each one.
+pub(crate) fn certified_graph(a: &Matrix, pads: Option<&[bool]>) -> Result<(Vec<usize>, Vec<f64>)> {
     let n = a.dim();
-    if n == 0 || u32::try_from(n).is_err() {
+    if n == 0 || u32::try_from(n).is_err() || pads.is_some_and(|p| p.len() != n) {
         return Err(InvalidInput);
     }
     // Upper entries arrive in increasing source order in every target
     // row. Consume the matching lower entries once, skipping structural
     // zeros. Reuse these cursors as the connectivity queue.
     let mut queue = vec![0; n];
+    let mut distance = vec![0.; n];
     let mut ground = 0.;
     let mut root = 0;
     let mut deficit = 0.;
@@ -110,9 +128,14 @@ fn certified_graph(a: &Matrix) -> Result<(Vec<usize>, Vec<f64>)> {
         if !shunt.is_finite() {
             return Err(NonFinite);
         }
-        if shunt > ground && shunt > 32. * f64::EPSILON * diag {
-            ground = shunt;
-            root = i;
+        if shunt > 32. * f64::EPSILON * diag && pads.is_none_or(|p| p[i]) {
+            if pads.is_some() {
+                distance[i] = shunt.recip().next_up();
+            }
+            if shunt > ground {
+                ground = shunt;
+                root = i;
+            }
         }
         if shunt < 0. {
             deficit = (deficit - shunt).next_up();
@@ -122,11 +145,14 @@ fn certified_graph(a: &Matrix) -> Result<(Vec<usize>, Vec<f64>)> {
 
     // Tiny negative row sums can occur even for a correctly stamped RC
     // mesh. Bound |x_i|² by the grounded tree energy times the resistance
-    // on the path from ground to i (Cauchy-Schwarz). Ignore other shunts.
-    let mut distance = vec![0.; n];
+    // on the path from ground to i (Cauchy-Schwarz).
     queue.clear();
-    distance[root] = ground.recip().next_up();
-    queue.push(root);
+    if pads.is_some() {
+        queue.extend((0..n).filter(|&i| distance[i] != 0.));
+    } else {
+        distance[root] = ground.recip().next_up();
+        queue.push(root);
+    }
     let mut k = 0;
     while k < queue.len() {
         let i = queue[k];
@@ -244,12 +270,12 @@ fn galerkin(a: &Matrix, group: &[usize], n: usize) -> Result<Matrix> {
     })
 }
 
-struct Cholesky {
+pub(crate) struct Cholesky {
     lower: Vec<f64>,
 }
 
 impl Cholesky {
-    fn factor(a: &Matrix) -> Result<Self> {
+    pub(crate) fn factor(a: &Matrix) -> Result<Self> {
         let n = a.dim();
         let mut lower = vec![0.; n * n];
         for i in 0..n {
@@ -268,7 +294,7 @@ impl Cholesky {
         Ok(Self { lower })
     }
 
-    fn solve(&self, b: &[f64], x: &mut [f64]) {
+    pub(crate) fn solve(&self, b: &[f64], x: &mut [f64]) {
         let n = b.len();
         for (i, row) in self.lower.chunks_exact(n).enumerate() {
             let mut s = b[i];
@@ -401,7 +427,7 @@ fn cycle(levels: &mut [Level], last: &Cholesky, b: &[f64], x: &mut [f64]) {
 
 // Leaves and joins depend only on the vector length, never on a worker ID.
 // Eight independent accumulators allow SIMD without reassociation.
-fn dot(x: &[f64], y: &[f64]) -> f64 {
+pub(crate) fn dot(x: &[f64], y: &[f64]) -> f64 {
     if x.len() > 256 {
         let mid = x.len() / 2;
         return dot(&x[..mid], &y[..mid]) + dot(&x[mid..], &y[mid..]);
@@ -452,7 +478,7 @@ fn peak(x: &[f64]) -> f64 {
     x.iter().fold(0_f64, |m, v| m.max(v.abs()))
 }
 
-fn norms(x: &[f64]) -> Result<(f64, f64)> {
+pub(crate) fn norms(x: &[f64]) -> Result<(f64, f64)> {
     if !all_finite(x) {
         return Err(NonFinite);
     }
@@ -494,7 +520,7 @@ impl<'a> AmgPcg<'a> {
         if !(0.0..=1.0).contains(&theta) || !(1..=MAX_WORKERS).contains(&workers) {
             return Err(InvalidInput);
         }
-        let (mut group, mut ap) = certified_graph(a)?;
+        let (mut group, mut ap) = certified_graph(a, None)?;
         let n = a.dim();
         let mut levels = Vec::new();
         let mut coarse = None;

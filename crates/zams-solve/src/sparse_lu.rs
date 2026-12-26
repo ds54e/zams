@@ -16,6 +16,7 @@ pub(crate) mod ldl;
 pub(crate) mod ordering;
 mod panel;
 mod solve_plan;
+pub mod stale_lu_gmres;
 mod triplets;
 pub mod woodbury_telemetry;
 pub use helix::HelixLu;

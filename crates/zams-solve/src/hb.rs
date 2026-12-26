@@ -7,8 +7,14 @@ use crate::{error, Complex64 as Z, Config, Result, Simulator};
 use std::io::Write as _;
 use std::{f64::consts::TAU, sync::Arc};
 
+#[path = "hb/coupled_precond.rs"]
+mod coupled_precond;
 #[path = "hb/drive.rs"]
 mod drive;
+pub use coupled_precond::HbKrylov;
+#[path = "hb/gcro_dr.rs"]
+mod gcro_dr;
+pub use gcro_dr::{GcroDr, GcroError, KrylovWork};
 #[path = "hb/preconditioner.rs"]
 mod preconditioner;
 use preconditioner::{BandSolves, MeanRows, Operator};
@@ -897,9 +903,18 @@ impl DrivenSystem {
         Ok(orbit)
     }
 
-    fn stationary_counted(&self, mut x: Spectrum) -> Result<(Spectrum, usize)> {
+    fn stationary_counted(&self, x: Spectrum) -> Result<(Spectrum, usize)> {
+        self.stationary(x, None).map(|(x, n, _)| (x, n))
+    }
+
+    fn stationary(
+        &self,
+        mut x: Spectrum,
+        method: Option<HbKrylov>,
+    ) -> Result<(Spectrum, usize, Vec<KrylovWork>)> {
         let nonlinear = self.system.workers[0].traits().nonlinear();
         let mut blocks = Blocks::new(&self.jacobian.0, 2)?;
+        blocks.krylov = method.map(|m| (m, self.system.omega));
         let bin = self.system.drive_bin;
         if nonlinear || bin > 1 {
             let k = x.len() - 1;
@@ -923,7 +938,7 @@ impl DrivenSystem {
                 Ok(y)
             })();
             match staged {
-                Ok(y) => return Ok((y, blocks.linear_solves)),
+                Ok(y) => return Ok((y, blocks.linear_solves, blocks.history)),
                 Err(e) if k == 1 || is_fatal_osdi_error(&e) => return Err(e),
                 // A low-order projection can miss a branch. Restart full-order
                 // drive stepping from DC, never from a rejected iterate.
@@ -938,9 +953,10 @@ impl DrivenSystem {
             self.linear_drives(&mut blocks, &mut x)?;
         }
         let solves = blocks.linear_solves;
+        let history = std::mem::take(&mut blocks.history);
         drop(blocks);
         self.verify(&x)?;
-        Ok((x, solves))
+        Ok((x, solves, history))
     }
 
     fn linear_drives(&self, blocks: &mut Blocks, x: &mut [Vec<Z>]) -> Result<()> {
@@ -1716,6 +1732,15 @@ trait HbNewton {
         scratch: &mut HbGmresScratch,
     ) -> Result<Spectrum> {
         let mut guard = NewtonGuard::default();
+        let mut solver = match blocks.krylov {
+            Some((
+                HbKrylov::GcroDr {
+                    restart, recycle, ..
+                },
+                _,
+            )) => Some(GcroDr::new(restart, recycle)),
+            _ => None,
+        };
         loop {
             let e =
                 self.newton_sample(&x, amplitude, SampleMode::Newton, &mut scratch.matvec.grid)?;
@@ -1724,7 +1749,8 @@ trait HbNewton {
                 scratch.matvec.grid.spare.jacobians = e.jacobians;
                 return Ok(x);
             }
-            let next = guard.fixed_frequency_step(&e.residual, |guard, residual, reuse| {
+            let fresh = solver.is_some();
+            let mut step = |guard: &mut NewtonGuard, residual: &Spectrum, reuse: bool| {
                 if !reuse {
                     self.factor(blocks, &e.jacobians)?;
                 }
@@ -1732,16 +1758,28 @@ trait HbNewton {
                 guard.begin(&scratch.rhs)?;
                 blocks.linear_solves += 1;
                 scratch
-                    .solve_newton(blocks, |direction, grid, result| {
-                        self.product_into(direction, &e.jacobians, grid, result);
-                    })
+                    .solve_newton(
+                        blocks,
+                        solver.as_mut(),
+                        residual,
+                        &e.jacobians,
+                        |direction, grid, result| {
+                            self.product_into(direction, &e.jacobians, grid, result);
+                        },
+                    )
                     .map_err(|e| guard.linear_failure(e))?;
                 scratch.backtrack(guard, blocks, &x, |trial, grid| {
                     Ok(self
                         .newton_sample(trial, amplitude, SampleMode::LineSearch, grid)?
                         .residual)
                 })
-            })?;
+            };
+            // All bands of the Schur system must come from the same sample.
+            let next = if fresh {
+                step(&mut guard, &e.residual, false)?
+            } else {
+                guard.fixed_frequency_step(&e.residual, step)?
+            };
             scratch.matvec.grid.residual = e.residual;
             scratch.matvec.grid.spare.jacobians = e.jacobians;
             scratch.trial = std::mem::replace(&mut x, next);
@@ -1928,6 +1966,8 @@ fn wave_slot(pattern: &CscPattern, row: usize, col: usize) -> Result<usize> {
 }
 
 struct Blocks {
+    krylov: Option<(HbKrylov, f64)>,
+    history: Vec<KrylovWork>,
     linear_solves: usize,
     rows: MeanRows,
     pattern: CscPattern,
@@ -1957,6 +1997,8 @@ impl Blocks {
             factors: Vec::with_capacity(count),
             mean: Vec::new(),
             linear_solves: 0,
+            krylov: None,
+            history: Vec::new(),
         };
         if count > 0 {
             blocks.extend(count - 1)?;
@@ -2006,6 +2048,10 @@ impl Blocks {
         stamp: impl Fn(&CscPattern, usize, &mut [Z]) -> Result<()> + Sync,
     ) -> Result<()> {
         let pattern = &self.pattern;
+        // A singular mean need not imply singular coupled equations. Do
+        // not regularize direct linear orbits or the default solver.
+        let regularize =
+            jacobians.len() > 1 && matches!(self.krylov, Some((HbKrylov::GcroDr { .. }, _)));
         self.rows
             .compute(workers, pattern, jacobians, &mut self.mean)?;
         parallel(&mut self.factors, workers, 1, |h, block| {
@@ -2020,10 +2066,21 @@ impl Blocks {
             } else {
                 &block.values
             };
-            block
-                .lu
-                .factor_if_changed(values)
-                .map_err(|e| error(format!("harmonic {h} preconditioner: {e}")))
+            let mut result = block.lu.factor_if_changed(values);
+            if regularize
+                && (result.is_err() || block.lu.stats().min_pivot_ratio < f64::EPSILON.sqrt())
+            {
+                let mut shifted = values.clone();
+                let scale = values.iter().map(|z| z.abs()).fold(0., f64::max);
+                let shift = (f64::EPSILON.sqrt() * scale).max(f64::MIN_POSITIVE);
+                for j in 0..pattern.n {
+                    if let Ok(slot) = wave_slot(pattern, j, j) {
+                        shifted[slot].re += shift;
+                    }
+                }
+                result = block.lu.factor_if_changed(&shifted);
+            }
+            result.map_err(|e| error(format!("harmonic {h} preconditioner: {e}")))
         })?;
         self.solves = BandSolves::new(workers, pattern, self.factors.len());
         Ok(())

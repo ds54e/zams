@@ -11,11 +11,12 @@ pub(crate) use hb::continue_from;
 pub(crate) use hb::fft;
 pub use hb::{
     qp_zero_drive_iip3, AutoHb, AutoHbDiagnostic, CertifiedQp, EnvelopeOptions, EnvelopeTrace,
-    EnvelopeWork, HarmonicBalance, HbAdjoint, HbCrossNoisePoint, HbFrequencyNoise,
-    HbInputDiagnostic, HbMismatch, HbMismatchParameter, HbMismatchPoint, HbNewtonDiagnostic,
-    HbNewtonFailure, HbNoisePart, HbNoisePoint, HbPacPlan, HbPacStats, HbPhaseNoisePoint,
-    HbSpBand, HbSpFullPoint, HbSpPlan, HbSpPoint, HotPortPoint, LoadPullPoint, QpHarmonicBalance,
-    QpLattice, QpOptions, ResonatorPoint, ResonatorReport,
+    EnvelopeWork, GcroDr, GcroError, HarmonicBalance, HbAdjoint, HbCrossNoisePoint,
+    HbFrequencyNoise, HbInputDiagnostic, HbKrylov, HbMismatch, HbMismatchParameter,
+    HbMismatchPoint, HbNewtonDiagnostic, HbNewtonFailure, HbNoisePart, HbNoisePoint, HbPacPlan,
+    HbPacStats, HbPhaseNoisePoint, HbSpBand, HbSpFullPoint, HbSpPlan, HbSpPoint, HotPortPoint,
+    KrylovWork, LoadPullPoint, QpHarmonicBalance, QpLattice, QpOptions, ResonatorPoint,
+    ResonatorReport,
 };
 #[path = "lti.rs"]
 mod lti;
@@ -14270,6 +14271,55 @@ impl Circuit {
             && self.is_purely_linear_for_lu_reuse()
     }
 
+    fn emir_nodal_rc(&self) -> bool {
+        self.linear_rc() && self.core.kvl.is_empty() && self.core.numerical_shunts.is_empty()
+    }
+
+    /// Build an opt-in transient EMIR solver for a nodal RC grid with
+    /// independent current sources. Supply pads terminate at ground in
+    /// rail-relative coordinates. Reject KVL rows and artificial RSHUNT
+    /// paths. Currents follow resistor registration order, then capacitors.
+    /// The returned voltage uses the original rows for [Self::wire_traces].
+    pub fn emir_amg(
+        &self,
+        alpha: f64,
+        workers: usize,
+    ) -> crate::emir::amg::Result<crate::emir::amg::SaAmg<'static>> {
+        use crate::emir::amg::{AmgError, SaAmg};
+        use crate::ticer::Branch;
+        let n = self.core.init.len();
+        if !self.emir_nodal_rc() || n >= u32::MAX as usize {
+            return Err(AmgError::InvalidInput);
+        }
+        let id = |v: Node| if v == GROUND { n as u32 } else { v.0 as u32 };
+        let mut edges = Vec::with_capacity(self.core.resistors.len() + self.core.capacitors.len());
+        for &(p, m, r) in &self.core.resistors {
+            edges.push((id(p), id(m), Branch { g: r.recip(), c: 0. }));
+        }
+        for &(p, m, c) in &self.core.capacitors {
+            edges.push((id(p), id(m), Branch { g: 0., c }));
+        }
+        SaAmg::build(n, edges, alpha, workers)
+    }
+
+    /// Sample the external injection for [Self::emir_amg] using the
+    /// transient source limits at the requested stage time.
+    pub fn emir_injection(&self, t: f64) -> crate::emir::amg::Result<Vec<f64>> {
+        use crate::emir::amg::AmgError;
+        if !self.emir_nodal_rc() || !t.is_finite() {
+            return Err(AmgError::InvalidInput);
+        }
+        let mut b = vec![0.; self.core.init.len()];
+        let mut tails = InjectionTails::new(&self.core);
+        for (i, &(p, n, _)) in self.core.sources.iter().enumerate() {
+            let value = self.source_value(DcTerms::CLEAN, i, t, true);
+            tails.add(&mut b, p, value);
+            tails.add(&mut b, n, -value);
+        }
+        tails.finish(&mut b);
+        crate::linear::all_finite(&b).then_some(b).ok_or(AmgError::NonFinite)
+    }
+
     /// Sparse RC candidate for automatic transient configuration. The stage
     /// still checks rail constraints, matrix symmetry, pivots and residuals.
     pub fn sparse_rc_candidate(&self) -> bool {
@@ -15198,12 +15248,38 @@ impl Circuit {
         Ok(())
     }
 
-    fn forcing_repeats(&self, start: f64, period: f64) -> bool {
-        let independent = self.core.sources.iter().all(|(_, _, s)| s.repeats(start, period));
-        let devices = self.core.devices.iter().all(|d| {
+    fn device_forcing_repeats(&self, period: f64) -> bool {
+        self.core.devices.iter().all(|d| {
             let (tones, complete) = d.0.forcing_tones();
             complete && tones.iter().all(|hz| whole_cycles(hz * period))
-        });
+        })
+    }
+
+    // A flat load permits clock skips only up to its next knot. Comparing
+    // endpoint values alone would miss a pulse wholly inside a macro-step.
+    pub(crate) fn periodic_until(&self, start: f64, period: f64) -> f64 {
+        if !self.core.smooth.is_empty() || !self.device_forcing_repeats(period) {
+            return start;
+        }
+        let mut limit = f64::INFINITY;
+        for (_, _, src) in &self.core.sources {
+            let next = match src {
+                Source::Pwl(p) => p.get(p.partition_point(|&(t, _)| t <= start)).map(|k| k.0),
+                _ if src.repeats(start, period) => continue,
+                Source::Analytic(_) => return start,
+                _ => src.next_periodic_break(start),
+            };
+            if src.slope(start) != 0. {
+                return start;
+            }
+            limit = limit.min(next.unwrap_or(f64::INFINITY));
+        }
+        limit
+    }
+
+    fn forcing_repeats(&self, start: f64, period: f64) -> bool {
+        let independent = self.core.sources.iter().all(|(_, _, s)| s.repeats(start, period));
+        let devices = self.device_forcing_repeats(period);
         // Smooth callback sources expose values and slopes, but no symbolic
         // waveform. Compare both across the requested strobe at several phases.
         independent
