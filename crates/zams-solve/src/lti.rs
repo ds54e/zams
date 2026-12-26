@@ -1,4 +1,5 @@
 //! Small-signal analyses share the same frozen complex MNA matrix.
+use super::condense::reduced::rom_export::RcRom;
 use super::{terminal_bias, AcPoint, Circuit, Node, GROUND};
 use crate::complex::ComplexSum;
 use crate::linear::complex_ldl::{ComplexLdlWorkspace, ComplexSymPlan};
@@ -1494,6 +1495,552 @@ fn wave_transfer(h: &[ComplexSum], rows: &[Node], mode: &[Z]) -> Z {
     gain.value()
 }
 
+/// A projection in input frequency order. Zero interior rows means the
+/// complete sweep ran on the ordinary full system.
+#[derive(Debug)]
+pub struct ModalSweep<T> {
+    pub points: Vec<T>,
+    pub interior_rows: usize,
+    pub modes: usize,
+}
+
+impl<T> ModalSweep<T> {
+    fn direct(points: Vec<T>) -> Self {
+        Self {
+            points,
+            interior_rows: 0,
+            modes: 0,
+        }
+    }
+}
+
+// Order retained rows as [RC ports, other active MNA rows]. The port
+// model uses [RC ports, interior]. Probe bindings never change the cut.
+struct ModalCut {
+    index: Vec<usize>,
+    kept: Vec<usize>,
+    ports: usize,
+}
+
+impl ModalCut {
+    fn new(circuit: &Circuit, output: (Node, Node)) -> Option<Self> {
+        let c = &circuit.core;
+        // Allow only known, affine small-signal laws. In particular an
+        // opaque model (including NQS), a delayed BJT or a quiet resistor
+        // cannot be identified by inspecting its tangent at one frequency.
+        if c.traits.osdi
+            || c.devices.len() != c.mos1_group.len() + c.bjts.len() + c.diode_charge_count
+            || c.bjts.iter().any(|b| b.excess_delay() != 0.)
+            || !c.temperature_rows.is_empty()
+            || c.resistor_temperatures
+                .values()
+                .any(|&t| t != c.temperature)
+            || c.resistor_models.values().any(|m| !m.enabled || m.kf != 0.)
+            || !c.resistor_branches.is_empty()
+            || !c.numerical_shunts.is_empty()
+            || c.has_negative_capacitance
+            || !c.inductors.is_empty()
+            || !c.shorts.is_empty()
+            || !c.groups.is_empty()
+            || !c.smooth.is_empty()
+            || !c.norton_ports.is_empty()
+            || !circuit.switches.is_empty()
+            || !circuit.drivers.is_empty()
+            || !circuit.norton_drives.is_empty()
+            || !circuit.transitions.is_empty()
+            || circuit.has_delay_history()
+            || circuit.evolution.is_some()
+            || circuit.run_inputs.is_some()
+        {
+            return None;
+        }
+        let mut active = c.current_rows.clone();
+        let mut keep = |v: Node| {
+            if v != GROUND {
+                active[v.0] = true;
+            }
+        };
+        for &(a, b, x, y, g) in &c.linear_branches {
+            if a != x || b != y || g <= 0. {
+                [a, b, x, y].into_iter().for_each(&mut keep);
+            }
+        }
+        for &(a, b, _) in &c.sources {
+            keep(a);
+            keep(b);
+        }
+        for d in &c.diodes {
+            keep(d.p);
+            keep(d.n);
+        }
+        for d in &c.devices {
+            d.0.nodes().iter().copied().for_each(&mut keep);
+        }
+        let n = active.len();
+        let inside = |v: Node| v != GROUND && !active[v.0];
+        if inside(output.0) || inside(output.1) {
+            return None;
+        }
+        let mut port = vec![false; n];
+        for &(a, b, v) in c.resistors.iter().chain(&c.capacitors) {
+            if !(v > 0. && v.is_finite()) || a == b {
+                return None;
+            }
+            if a != GROUND && b != GROUND && active[a.0] != active[b.0] {
+                port[if active[a.0] { a.0 } else { b.0 }] = true;
+            }
+        }
+        let mut kept: Vec<_> = (0..n).filter(|&i| port[i]).collect();
+        let ports = kept.len();
+        kept.extend((0..n).filter(|&i| active[i] && !port[i]));
+        // Bound the dense inverse audit below and amortize the projection.
+        if ports == 0 || kept.len() > 128 || n - kept.len() < 4 * kept.len().max(16) {
+            return None;
+        }
+        let mut index = vec![0; n];
+        for (j, i) in kept
+            .iter()
+            .copied()
+            .chain((0..n).filter(|&i| !active[i]))
+            .enumerate()
+        {
+            index[i] = j;
+        }
+        let cut = Self { index, kept, ports };
+        cut.unobserved(circuit).then_some(cut)
+    }
+
+    fn unobserved(&self, circuit: &Circuit) -> bool {
+        let bindings = circuit.observations.bindings.lock().unwrap();
+        !bindings.full
+            && bindings
+                .rows
+                .iter()
+                .all(|&i| self.index[i] < self.kept.len())
+    }
+
+    fn retained(&self, v: Node) -> Option<Node> {
+        if v == GROUND {
+            return Some(v);
+        }
+        let i = self.index[v.0];
+        (i < self.kept.len()).then_some(Node(i))
+    }
+
+    // Only physical branches incident on the interior belong to the
+    // reciprocal network. Leave boundary-only loads in the active matrix
+    // and in the ordinary source list. Replay the builder's summation order.
+    fn passive<const CHARGE: bool>(
+        &self,
+        edges: &[(Node, Node, f64)],
+    ) -> Result<crate::linear::Matrix> {
+        let offset = self.kept.len() - self.ports;
+        let local = |v: Node| {
+            if v == GROUND {
+                return v;
+            }
+            let i = self.index[v.0];
+            Node(if i < self.ports { i } else { i - offset })
+        };
+        let mut entries = Vec::new();
+        for &(a, b, v) in edges {
+            if self.retained(a).is_some() && self.retained(b).is_some() {
+                continue;
+            }
+            let (a, b) = (local(a), local(b));
+            let weight = if CHARGE { v } else { v.recip() };
+            entries.extend(super::CircuitBuilder::quad(a, b, a, b, weight));
+        }
+        super::assemble_linear::<CHARGE>(self.index.len() - offset, entries)
+    }
+
+    fn reduce(
+        &self,
+        circuit: &Circuit,
+        full: &FrozenMatrix,
+        high: f64,
+        workers: usize,
+    ) -> Result<ModalNetwork> {
+        if !full.line_delays.is_empty() || !full.channels.is_empty() || !full.dc_chords.is_empty() {
+            return Err(error("frequency-dependent AC overlay"));
+        }
+        let g = self.passive::<false>(&circuit.core.resistors)?;
+        let c = self.passive::<true>(&circuit.core.capacitors)?;
+        let n = self.kept.len();
+        let p = self.ports;
+        let mut active = vec![(0., 0.); n * n];
+        // Verify both directions, including missing slots. A controlled
+        // current, extra shunt or altered charge row must never silently
+        // become a Johnson source. Only diagonal taps belong to both bb's.
+        let local = |i| {
+            if i < p {
+                i
+            } else if i >= n {
+                i - (n - p)
+            } else {
+                g.dim()
+            }
+        };
+        let mut seen = 0;
+        for (col, slots) in full.pattern.col_ptr.windows(2).enumerate() {
+            let j = self.index[col];
+            for k in slots[0]..slots[1] {
+                let i = self.index[full.pattern.row_idx[k]];
+                let (a, b) = (full.conductance[k], full.capacitance[k]);
+                if i < n && j < n {
+                    active[j * n + i] = (a, b);
+                } else if a != 0. || b != 0. {
+                    let (u, v) = (local(i), local(j));
+                    if u >= g.dim() || v >= g.dim() || g.get(u, v) != a || c.get(u, v) != b {
+                        return Err(error("unowned RC interior stamp"));
+                    }
+                    seen += usize::from(a != 0.) + usize::from(b != 0.);
+                }
+            }
+        }
+        for i in 0..p {
+            active[i * n + i].0 -= g.get(i, i);
+            active[i * n + i].1 -= c.get(i, i);
+            seen += usize::from(g.get(i, i) != 0.) + usize::from(c.get(i, i) != 0.);
+        }
+        if seen != g.nnz() + c.nnz() {
+            return Err(error("incomplete RC interior stamp"));
+        }
+        // The export API owns the imaginary-axis certificate for the
+        // DC lift and G-orthonormal block Krylov projection (lanczos3d
+        // border). Its evaluation eliminates the modal rows analytically.
+        let rom = super::PassiveSchur::export_rc(&g, &c, p, high, 2e-8, 12, workers)?;
+        if rom.order() >= self.index.len() - n {
+            return Err(error("unreduced RC interior"));
+        }
+        Ok(ModalNetwork { active, rom })
+    }
+
+    fn sources(&self, circuit: &Circuit, bias: &[f64]) -> Result<Vec<BiasNoise>> {
+        let mut retained = Vec::new();
+        for (i, mut src) in circuit.noise_at_bias(bias, None)?.into_iter().enumerate() {
+            match (self.retained(src.p), self.retained(src.n)) {
+                (Some(p), Some(n)) => {
+                    src.p = p;
+                    src.n = n;
+                    retained.push(src);
+                }
+                // bias_sources emits exactly one source per resistor first.
+                _ if i < circuit.core.resistors.len() => (),
+                _ => return Err(error("independent noise in RC interior")),
+            }
+        }
+        Ok(retained)
+    }
+}
+
+struct ModalNetwork {
+    // Column-major active G,C with the mesh taps removed.
+    active: Vec<(f64, f64)>,
+    rom: RcRom,
+}
+
+// All norms in the perturbation test are Euclidean or Frobenius upper
+// bounds. Leave headroom for the final power and input referral operations.
+const MODAL_RELATIVE: f64 = 9e-7;
+
+fn phasor_norm(values: impl Iterator<Item = Z>) -> f64 {
+    values.fold(0., |s, z| s.hypot(z.abs()))
+}
+
+fn phasor_dot(a: &[Z], b: &[Z]) -> Z {
+    let mut sum = ComplexSum::default();
+    for (&x, &y) in a.iter().zip(b) {
+        sum.add_product(x, y);
+    }
+    sum.value()
+}
+
+struct ModalResponse {
+    hz: f64,
+    gain: Z,
+    gain_error: f64,
+    // B approximates A^-1. The exact output adjoint is h + delta^T B.
+    inverse: Vec<Vec<Z>>,
+    h: Vec<Z>,
+    delta: f64,
+    y: Vec<Z>,
+    y_error: f64,
+    port_norm: f64,
+}
+
+impl ModalNetwork {
+    fn at(
+        &self,
+        hz: f64,
+        lu: &mut ComplexGpLu,
+        output: (Node, Node),
+        drive: &[Z],
+    ) -> Result<ModalResponse> {
+        let n = drive.len();
+        let p = self.rom.ports();
+        let y = self.rom.evaluate(hz, None)?.y;
+        let mut a: Vec<_> = self
+            .active
+            .iter()
+            .map(|&(g, c)| Z::new(g, c * hz * std::f64::consts::TAU))
+            .collect();
+        for j in 0..p {
+            for i in 0..p {
+                a[j * n + i] += y[i * p + j];
+            }
+        }
+        lu.factor_frequency(&a)?;
+        let mut inverse = vec![vec![Z::default(); n]; n];
+        let mut work = vec![Z::default(); n];
+        let mut residual = 0_f64;
+        for (i, row) in inverse.iter_mut().enumerate() {
+            row[i] = ONE;
+            lu.solve_transpose(row, &mut work);
+            for (j, col) in a.chunks_exact(n).enumerate() {
+                let r = phasor_dot(row, col) - Z::new(f64::from(i == j), 0.);
+                let scale: f64 = row.iter().zip(col).map(|(x, y)| x.abs() * y.abs()).sum();
+                residual = residual.hypot(r.abs() + 16. * f64::EPSILON * scale);
+            }
+        }
+        let read = |v: Node, j| {
+            if v == GROUND {
+                Z::default()
+            } else {
+                inverse[v.0][j]
+            }
+        };
+        let h: Vec<_> = (0..n)
+            .map(|j| read(output.0, j) - read(output.1, j))
+            .collect();
+        // A port certificate alone does not bound amplifier gain near
+        // cancellation or feedback poles. Write A_full = A + E D E^T
+        // after exact interior elimination, with E selecting the ports.
+        // For L = I - B A_full, ||L|| <= ||I-BA|| + ||BE|| ||D||.
+        // Bound ||e^T L (I-L)^-1|| for the differential selector e.
+        let relative = self.rom.relative_bound();
+        let y_error = phasor_norm(y.iter().copied()) * relative / (1. - relative);
+        let port_norm = phasor_norm(inverse.iter().flat_map(|row| row[..p].iter().copied()));
+        let margin = 1. - residual - port_norm * y_error;
+        let hp = phasor_norm(h[..p].iter().copied());
+        let delta = (2. * residual + hp * y_error) / margin;
+        let gain = phasor_dot(&h, drive);
+        // Only port voltages excite D. In particular a unit input at
+        // an ideal source should not dominate the bound on a small load.
+        // Use delta^T = (e + delta)^T L before contracting with B drive.
+        let x: Vec<_> = inverse.iter().map(|row| phasor_dot(row, drive)).collect();
+        let gain_error = ((2. + delta) * residual * phasor_norm(x.iter().copied())
+            + (hp + delta * port_norm) * y_error * phasor_norm(x[..p].iter().copied()))
+            / gain.abs();
+        if !(margin > 0.
+            && gain.is_finite()
+            && gain.abs().is_normal()
+            && (0. ..MODAL_RELATIVE).contains(&gain_error))
+        {
+            return Err(error("unresolved modal transfer"));
+        }
+        Ok(ModalResponse {
+            hz,
+            gain,
+            gain_error,
+            inverse,
+            h,
+            delta,
+            y,
+            y_error,
+            port_norm,
+        })
+    }
+}
+
+impl ModalResponse {
+    fn noise(&self, sources: &[BiasNoise], thermal: f64) -> Result<NoisePoint> {
+        let p = self.y.len().isqrt();
+        let port = &self.h[..p];
+        // Twiss/Nyquist after eliminating the unit-conductance modes:
+        // Re Y = S0 + Z^H Z, where Z maps port voltages to modal
+        // voltages. This includes all cross-port correlations, even for
+        // a floating resistor graph. No per-resistor AC solves or samples.
+        let dissipated = |voltages: &[Z]| -> Result<f64> {
+            let mut loss = ComplexSum::default();
+            for (row, &v) in self.y.chunks_exact(p).zip(voltages) {
+                for (&y, &w) in row.iter().zip(voltages) {
+                    loss.add_product(v.conj(), w * y.re);
+                }
+            }
+            let power = thermal * loss.value().re;
+            if power < 0. || !power.is_finite() {
+                return Err(error("invalid modal dissipation"));
+            }
+            Ok(power)
+        };
+        let mut power = dissipated(port)?;
+        // Trace of B S B^H bounds the squared response of the noise
+        // covariance S to a unit adjoint perturbation.
+        let mut trace = 0.;
+        for row in &self.inverse {
+            trace += dissipated(&row[..p])?;
+        }
+        for src in sources {
+            let psd = src.density(self.hz)?;
+            let transfer = |row: &[Z]| value(row, src.p) - value(row, src.n);
+            power += transfer(&self.h).power().weighted(psd).value();
+            trace += psd * phasor_norm(self.inverse.iter().map(|row| transfer(row))).powi(2);
+        }
+        // First change the adjoint, then the passive covariance. Bound
+        // the input referral using the same gain uncertainty as AC.
+        let dh = self.delta * trace.sqrt();
+        let hp = phasor_norm(port.iter().copied()) + self.delta * self.port_norm;
+        let dp = (dh * (2. * power.sqrt() + dh) + thermal * self.y_error * hp * hp) / power;
+        let input_psd = crate::complex::ScaledPower::from(power).ratio(self.gain.power());
+        if !(power.is_normal()
+            && power > 0.
+            && input_psd.is_normal()
+            && input_psd > 0.
+            && (0. ..MODAL_RELATIVE).contains(&dp)
+            && (1. + self.gain_error).powi(2) < (1. + MODAL_RELATIVE) * (1. - dp))
+        {
+            return Err(error("unresolved modal noise"));
+        }
+        Ok(NoisePoint {
+            frequency_hz: self.hz,
+            output_psd: power,
+            input_psd,
+        })
+    }
+}
+
+struct ModalRequest<'a> {
+    frequencies: &'a [f64],
+    workers: usize,
+    output: (Node, Node),
+    rhs: Vec<Z>,
+}
+
+impl ModalRequest<'_> {
+    fn sweep<T: Send>(
+        &self,
+        cut: &ModalCut,
+        circuit: &Circuit,
+        matrix: &FrozenMatrix,
+        project: impl Fn(&ModalResponse) -> Result<T> + Sync,
+    ) -> Result<ModalSweep<T>> {
+        let high = self.frequencies.iter().copied().fold(0., f64::max);
+        let network = cut.reduce(circuit, matrix, high, self.workers)?;
+        let output = (
+            cut.retained(self.output.0).unwrap(),
+            cut.retained(self.output.1).unwrap(),
+        );
+        let drive: Vec<_> = cut.kept.iter().map(|&i| self.rhs[i]).collect();
+        let n = drive.len();
+        let pattern = CscPattern {
+            n,
+            col_ptr: (0..=n).map(|i| i * n).collect(),
+            row_idx: (0..n).cycle().take(n * n).collect(),
+        };
+        let symbolic = ComplexGpLu::analyze(&pattern)?;
+        let mut lanes = (0..self.workers.min(self.frequencies.len()))
+            .map(|_| symbolic.new_workspace())
+            .collect::<Result<Vec<_>>>()?;
+        let points = schedule_chunks(
+            &mut lanes,
+            self.frequencies,
+            || Ok(()),
+            |_, lu, _, grid, points| {
+                lu.start_frequency_chunk();
+                for &hz in grid {
+                    points.push(project(&network.at(hz, lu, output, &drive)?)?);
+                }
+                Ok(())
+            },
+        )?;
+        // A sibling may have bound an interior probe during the sweep.
+        if !cut.unobserved(circuit) {
+            return Err(error("late modal interior observation"));
+        }
+        Ok(ModalSweep {
+            points,
+            interior_rows: cut.index.len() - n,
+            modes: network.rom.order(),
+        })
+    }
+}
+
+impl Circuit {
+    /// Opt in to a certified RC projection of V(output.0) - V(output.1).
+    /// Returns one phasor per frequency, in caller order. No hidden node
+    /// voltages are synthesized. A decline uses the ordinary AC sweep.
+    pub fn modal_ac_sweep(
+        &self,
+        frequencies: &[f64],
+        output: (Node, Node),
+        source: Option<&str>,
+        workers: usize,
+        backend: &Backend,
+    ) -> Result<ModalSweep<Z>> {
+        let rhs = self.validated_ac_rhs(frequencies, source, workers)?;
+        self.output_selector(output)?;
+        if let Some(cut) = ModalCut::new(self, output) {
+            let request = ModalRequest {
+                frequencies,
+                workers,
+                output,
+                rhs,
+            };
+            let attempt = self.with_phase_sweep(backend, |c, _, matrix| {
+                Ok(request.sweep(&cut, c, &matrix, |point| Ok(point.gain)).ok())
+            })?;
+            if let Some(sweep) = attempt {
+                return Ok(sweep);
+            }
+        }
+        self.map_ac_frequencies_ref(frequencies, source, workers, backend, |point| {
+            value(&point.x, output.0) - value(&point.x, output.1)
+        })
+        .map(ModalSweep::direct)
+    }
+
+    /// Opt in to total noise using the reciprocal RC port covariance.
+    /// Individual source rankings still require the physical network.
+    /// A failed eligibility or accuracy check retries the full grid.
+    pub fn modal_noise_sweep(
+        &self,
+        frequencies: &[f64],
+        output: (Node, Node),
+        source: &str,
+        workers: usize,
+        backend: &Backend,
+    ) -> Result<ModalSweep<NoisePoint>> {
+        self.validate_noise_sweep(frequencies, workers)?;
+        let rhs = self.ac_rhs(Some(source))?;
+        self.output_selector(output)?;
+        if output.0 != output.1 {
+            if let Some(cut) = ModalCut::new(self, output) {
+                let request = ModalRequest {
+                    frequencies,
+                    workers,
+                    output,
+                    rhs,
+                };
+                let attempt = self.with_phase_sweep(backend, |c, bias, matrix| {
+                    let thermal = crate::device::thermal_noise(c.core.temperature, 1.);
+                    Ok(cut
+                        .sources(c, bias)
+                        .and_then(|sources| {
+                            request.sweep(&cut, c, &matrix, |point| point.noise(&sources, thermal))
+                        })
+                        .ok())
+                })?;
+                if let Some(sweep) = attempt {
+                    return Ok(sweep);
+                }
+            }
+        }
+        self.noise_sweep_with_workers(frequencies, output, source, workers, backend)
+            .map(ModalSweep::direct)
+    }
+}
+
 impl Circuit {
     pub(super) fn with_lti<T>(
         &self,
@@ -1738,15 +2285,12 @@ impl Circuit {
         self.map_ac_points_with(frequencies, source, workers, None, backend, project)
     }
 
-    fn map_ac_points_with<T: Send>(
+    fn validated_ac_rhs(
         &self,
         frequencies: &[f64],
         source: Option<&str>,
         workers: usize,
-        frozen: Option<(f64, &[f64])>,
-        backend: &Backend,
-        project: impl Fn(&mut AcPoint) -> T + Sync,
-    ) -> Result<Vec<T>> {
+    ) -> Result<Vec<Z>> {
         if !(1..=SWEEP_CHUNKS).contains(&workers) {
             return Err(error("AC sweep requires 1..=20 workers"));
         }
@@ -1783,6 +2327,19 @@ impl Circuit {
         if rhs.iter().any(|z| !z.is_finite()) {
             return Err(error("non-finite sum of AC excitations"));
         }
+        Ok(rhs)
+    }
+
+    fn map_ac_points_with<T: Send>(
+        &self,
+        frequencies: &[f64],
+        source: Option<&str>,
+        workers: usize,
+        frozen: Option<(f64, &[f64])>,
+        backend: &Backend,
+        project: impl Fn(&mut AcPoint) -> T + Sync,
+    ) -> Result<Vec<T>> {
+        let rhs = self.validated_ac_rhs(frequencies, source, workers)?;
         let matrix = match frozen {
             None => self.with_phase_sweep(backend, |_, _, matrix| Ok(matrix))?,
             Some((t, state)) => self.with_frozen_state(t, state, |_, _, matrix| Ok(matrix))?,
