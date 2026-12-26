@@ -13,6 +13,7 @@ use crate::{
 mod compact;
 mod helix;
 pub(crate) mod ldl;
+pub mod mixed_precision;
 pub(crate) mod ordering;
 mod panel;
 mod solve_plan;
