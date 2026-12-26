@@ -52,6 +52,13 @@ impl Extent {
     }
 }
 
+// Even a singleton with a declared off-diagonal slot must be rechecked:
+// a zero crossing could join it to the next component.
+fn diagonal_only(pattern: &super::CscPattern, j: usize) -> bool {
+    let start = pattern.col_ptr[j];
+    pattern.col_ptr[j + 1] == start + 1 && pattern.row_idx[start] == j
+}
+
 impl ComponentPartition {
     pub(super) fn clear(&mut self) {
         self.plan = None;
@@ -71,6 +78,8 @@ impl ComponentPartition {
         workers: usize,
     ) -> Option<bool> {
         if !self.plan.as_ref().is_some_and(|p| Arc::ptr_eq(p, plan))
+            || diagonal.len() != self.comp.len()
+            || csc.len() != plan.pattern.row_idx.len()
             || !self
                 .comp
                 .iter()
@@ -108,10 +117,15 @@ impl ComponentPartition {
                     }
                     positive |= v > 0.;
                     branches -= v;
-                    if comp[i] > comp[j] && strong_branch(v, d, diagonal[i]) {
+                    if comp_ends.len() > 1 && comp[i] > comp[j] && strong_branch(v, d, diagonal[i])
+                    {
                         extent.holds = false;
                         return extent;
                     }
+                }
+                if !branches.is_finite() {
+                    extent.holds = false;
+                    return extent;
                 }
                 extent.peak = extent.peak.max(d);
                 extent.shunt = extent.shunt.max((d - branches).abs());
@@ -126,12 +140,17 @@ impl ComponentPartition {
         for &end in comp_ends.iter() {
             let columns = &members[first..end as usize];
             first = end as usize;
+            if columns.len() == 1 && diagonal_only(pattern, columns[0] as usize) {
+                continue;
+            }
             let count = columns.len().div_ceil(CHUNK);
             let extent = if workers_for(workers, count, 2) == 1 {
                 measure(columns)
             } else {
-                chunks.clear();
-                chunks.resize(count, Extent::EMPTY);
+                if chunks.len() < count {
+                    chunks.resize(count, Extent::EMPTY);
+                }
+                let chunks = &mut chunks[..count];
                 parallel(chunks, workers, 2, |k, extent| {
                     let start = k * CHUNK;
                     *extent = measure(&columns[start..columns.len().min(start + CHUNK)]);
@@ -159,7 +178,11 @@ impl ComponentPartition {
     ) -> Option<bool> {
         self.clear();
         let n = diagonal.len();
-        if n.max(csc.len()) >= u32::MAX as usize || !diagonal.iter().all(|d| d.is_finite()) {
+        if n != plan.pattern.n
+            || csc.len() != plan.pattern.row_idx.len()
+            || n.max(csc.len()) >= u32::MAX as usize
+            || !super::all_finite(diagonal)
+        {
             return None;
         }
         self.comp.clear();
@@ -180,6 +203,10 @@ impl ComponentPartition {
             self.parent[root] = root as u32;
             let first = self.members.len();
             self.members.push(root as u32);
+            if diagonal_only(pattern, root) {
+                self.comp_ends.push(self.members.len() as u32);
+                continue;
+            }
             let mut extent = Extent::EMPTY;
             let mut next = first;
             while let Some(&j) = self.members.get(next) {
@@ -203,6 +230,9 @@ impl ComponentPartition {
                         self.parent_slot[i] = s as u32;
                         self.members.push(i as u32);
                     }
+                }
+                if !branches.is_finite() {
+                    return None;
                 }
                 extent.peak = extent.peak.max(d);
                 extent.shunt = extent.shunt.max((d - branches).abs());
