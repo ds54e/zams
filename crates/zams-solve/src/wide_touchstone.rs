@@ -1,0 +1,714 @@
+//! Touchstone 2.0 networks with real, positive port references. Matrices are
+//! row-major. Only frequencies run in parallel, with every reduction in index order.
+//! [`parse_touchstone`] converts to S before [`audit_passivity`] or interpolation.
+//! Projection is opt-in. The audit covers the sampled grid, and the convexity
+//! guarantee applies to linear interpolation in S at fixed references.
+use crate::{complex::ComplexSum, error, BranchPool, Complex64 as C, Result};
+
+pub const MAX_WIDE_PORTS: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Parameter {
+    S,
+    Y,
+    Z,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sample {
+    pub freq_hz: f64,
+    /// Power waves, indexed by outgoing port then incident port.
+    pub s: Vec<C>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Touchstone {
+    references: Vec<f64>,
+    samples: Vec<Sample>,
+}
+
+impl Touchstone {
+    pub fn ports(&self) -> usize {
+        self.references.len()
+    }
+
+    pub fn references(&self) -> &[f64] {
+        &self.references
+    }
+
+    pub fn samples(&self) -> &[Sample] {
+        &self.samples
+    }
+
+    /// Resample a strictly increasing in-band grid. Each interpolant lies in
+    /// the convex spectral unit ball if its two neighbors do.
+    pub fn interpolate(&self, grid_hz: &[f64]) -> Result<Self> {
+        let mut samples = Vec::new();
+        if grid_hz.is_empty() {
+            return Err(error("empty interpolation grid"));
+        }
+        let mut hi = 0;
+        for &freq_hz in grid_hz {
+            check_frequency(freq_hz, &samples)?;
+            while hi < self.samples.len() && self.samples[hi].freq_hz < freq_hz {
+                hi += 1;
+            }
+            let outside = || error("Touchstone extrapolation is undefined");
+            let b = self.samples.get(hi).ok_or_else(outside)?;
+            if b.freq_hz == freq_hz {
+                samples.push(b.clone());
+                continue;
+            }
+            let a = &self.samples[hi.checked_sub(1).ok_or_else(outside)?];
+            let t = (freq_hz - a.freq_hz) / (b.freq_hz - a.freq_hz);
+            let s: Vec<_> =
+                a.s.iter()
+                    .zip(&b.s)
+                    .map(|(&x, &y)| x * (1. - t) + y * t)
+                    .collect();
+            if s.iter().any(|z| !z.is_finite()) {
+                return Err(error("nonfinite Touchstone interpolation"));
+            }
+            samples.push(Sample { freq_hz, s });
+        }
+        Ok(Self {
+            references: self.references.clone(),
+            samples,
+        })
+    }
+}
+
+fn check_frequency(hz: f64, previous: &[Sample]) -> Result<()> {
+    if !hz.is_finite() || hz < 0. || previous.last().is_some_and(|p| hz <= p.freq_hz) {
+        return Err(error(
+            "expected finite, increasing, nonnegative frequencies",
+        ));
+    }
+    Ok(())
+}
+
+fn number(word: &str) -> Result<f64> {
+    word.parse::<f64>()
+        .ok()
+        .filter(|x| x.is_finite())
+        .ok_or_else(|| error(format!("invalid Touchstone number {word:?}")))
+}
+
+fn impedance(word: &str) -> Result<f64> {
+    let z = number(word)?;
+    if z <= 0. {
+        return Err(error("nonpositive reference impedance"));
+    }
+    Ok(z)
+}
+
+fn header(line: &str) -> Result<(String, &str)> {
+    let (key, value) = line
+        .strip_prefix('[')
+        .and_then(|s| s.split_once(']'))
+        .filter(|(_, v)| v.is_empty() || v.starts_with(char::is_whitespace))
+        .ok_or_else(|| error("malformed Touchstone header"))?;
+    Ok((key.to_ascii_uppercase(), value.trim()))
+}
+
+fn count(value: &str) -> Result<usize> {
+    value
+        .parse()
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| error("expected a positive count"))
+}
+
+/// Read S, Y (siemens) or Z (ohms) as power-wave S. Optionally check the
+/// port count from the filename. Require explicit options, port and frequency
+/// counts, network data and end marker. Defaults are Full and two-port 12_21.
+pub fn parse_touchstone(text: &str, expected_ports: Option<usize>) -> Result<Touchstone> {
+    let mut lines = text
+        .lines()
+        .map(|line| line.split('!').next().unwrap().trim())
+        .filter(|line| !line.is_empty());
+    let mut next = || {
+        lines
+            .next()
+            .ok_or_else(|| error("unexpected end of Touchstone input"))
+    };
+    let (version, value) = header(next()?)?;
+    if version != "VERSION" || value != "2.0" {
+        return Err(error("expected Touchstone [Version] 2.0"));
+    }
+    let options = next()?.to_ascii_uppercase();
+    let options: Vec<_> = options.split_whitespace().collect();
+    let ["#", unit, kind, format, "R", z] = options[..] else {
+        return Err(error("expected # unit parameter format R impedance"));
+    };
+    let default = impedance(z)?;
+    let scale = match unit {
+        "HZ" => 1.,
+        "KHZ" => 1e3,
+        "MHZ" => 1e6,
+        "GHZ" => 1e9,
+        _ => return Err(error("unsupported frequency unit")),
+    };
+    let from = match kind {
+        "S" => Parameter::S,
+        "Y" => Parameter::Y,
+        "Z" => Parameter::Z,
+        _ => return Err(error("expected S, Y or Z")),
+    };
+    let (key, value) = header(next()?)?;
+    let n = count(value)?;
+    if key != "NUMBER OF PORTS" || n > MAX_WIDE_PORTS || expected_ports.is_some_and(|p| p != n) {
+        return Err(error("invalid or inconsistent Touchstone port count"));
+    }
+    let (mut frequencies, mut references, mut matrix, mut order) = (None, None, None, None);
+    loop {
+        let (key, value) = header(next()?)?;
+        let upper = value.to_ascii_uppercase();
+        match key.as_str() {
+            "NUMBER OF FREQUENCIES" if frequencies.is_none() => frequencies = Some(count(value)?),
+            "TWO-PORT DATA ORDER"
+                if n == 2 && order.is_none() && matches!(upper.as_str(), "12_21" | "21_12") =>
+            {
+                order = Some(upper == "21_12");
+            }
+            "REFERENCE" if references.is_none() => {
+                let mut refs = Vec::with_capacity(n);
+                let mut row = value;
+                loop {
+                    for word in row.split_whitespace() {
+                        if refs.len() == n {
+                            return Err(error("too many Touchstone references"));
+                        }
+                        refs.push(impedance(word)?);
+                    }
+                    if refs.len() == n {
+                        break;
+                    }
+                    row = next()?;
+                }
+                references = Some(refs);
+            }
+            "MATRIX FORMAT"
+                if matrix.is_none() && matches!(upper.as_str(), "FULL" | "LOWER" | "UPPER") =>
+            {
+                matrix = Some(upper);
+            }
+            "NETWORK DATA" if value.is_empty() => break,
+            _ => return Err(error(format!("invalid or repeated Touchstone [{key}]"))),
+        }
+    }
+    let references = references.unwrap_or_else(|| vec![default; n]);
+    let matrix = matrix.as_deref().unwrap_or("FULL");
+    // Never allocate based on the untrusted declared frequency count.
+    let mut samples = Vec::new();
+    for _ in 0..frequencies.ok_or_else(|| error("missing [Number of Frequencies]"))? {
+        let mut words = next()?.split_whitespace();
+        let freq_hz = number(words.next().unwrap())? * scale;
+        check_frequency(freq_hz, &samples)?;
+        let mut s = vec![C::default(); n * n];
+        for i in 0..n {
+            let columns = match matrix {
+                "LOWER" => 0..i + 1,
+                "UPPER" => i..n,
+                _ => 0..n,
+            };
+            for j in columns {
+                let a = number(match words.next() {
+                    Some(word) => word,
+                    None => {
+                        words = next()?.split_whitespace();
+                        words.next().unwrap()
+                    }
+                })?;
+                let b = number(
+                    words
+                        .next()
+                        .ok_or_else(|| error("truncated Touchstone pair"))?,
+                )?;
+                let x = match format {
+                    "RI" => C::new(a, b),
+                    "MA" if a >= 0. => C::unit_degrees(b) * a,
+                    "DB" => C::unit_degrees(b) * 10f64.powf(a / 20.),
+                    _ => return Err(error("invalid Touchstone format or magnitude")),
+                };
+                if !x.is_finite() {
+                    return Err(error("nonfinite Touchstone entry"));
+                }
+                s[i * n + j] = x;
+                if matrix != "FULL" {
+                    s[j * n + i] = x;
+                }
+            }
+        }
+        if words.next().is_some() {
+            return Err(error("extra Touchstone matrix entries"));
+        }
+        if order == Some(true) {
+            s.swap(1, 2);
+        }
+        if from != Parameter::S {
+            s = convert(&s, from, Parameter::S, &references)?;
+        }
+        samples.push(Sample { freq_hz, s });
+    }
+    if !next()?.eq_ignore_ascii_case("[End]") || lines.next().is_some() {
+        return Err(error("expected final [End] after declared frequencies"));
+    }
+    Ok(Touchstone {
+        references,
+        samples,
+    })
+}
+
+fn symmetric(a: &[C], n: usize) -> bool {
+    (0..n).all(|i| (0..i).all(|j| a[i * n + j] == a[j * n + i]))
+}
+
+// Both conversion and spectral projection commute with transposition.
+// Remove asymmetric roundoff only for exactly reciprocal inputs.
+fn symmetrize(a: &mut [C], n: usize) {
+    for i in 0..n {
+        for j in 0..i {
+            let (x, y) = (a[i * n + j], a[j * n + i]);
+            let z = C::new(x.re.midpoint(y.re), x.im.midpoint(y.im));
+            a[i * n + j] = z;
+            a[j * n + i] = z;
+        }
+    }
+}
+
+/// Convert a square matrix between S, Y (siemens) and Z (ohms) using one
+/// partial-pivoted complex LU solve. No intermediate Y or Z must exist.
+pub fn convert(a: &[C], from: Parameter, to: Parameter, references: &[f64]) -> Result<Vec<C>> {
+    use Parameter::*;
+    let n = references.len();
+    if !(1..=MAX_WIDE_PORTS).contains(&n)
+        || a.len() != n * n
+        || references.iter().any(|&r| !r.is_finite() || r <= 0.)
+        || a.iter().any(|z| !z.is_finite())
+    {
+        return Err(error("invalid matrix dimensions, entries or references"));
+    }
+    if from == to {
+        return Ok(a.to_vec());
+    }
+    let factor = |i: usize, j: usize| {
+        if i == j {
+            references[i]
+        } else {
+            references[i].sqrt() * references[j].sqrt()
+        }
+    };
+    let waves = from == S || to == S;
+    let mut rows = vec![vec![C::default(); 2 * n]; n];
+    let mut scale = if waves { 1_f64 } else { 0. };
+    for (i, row) in rows.iter_mut().enumerate() {
+        for j in 0..n {
+            let one = C::new(f64::from(i == j), 0.);
+            let mut x = a[i * n + j];
+            // (I + X)^{-1}(I - X) is also the right quotient since the
+            // factors commute. Impedance uses -S on input or -S on output.
+            if waves {
+                x = match (from, to) {
+                    (S, Z) => x * -1.,
+                    (Y, S) => x * factor(i, j),
+                    (Z, S) => C::new(x.re / factor(i, j), x.im / factor(i, j)),
+                    _ => x,
+                };
+                row[j] = one + x;
+                row[n + j] = one - x;
+            } else {
+                row[j] = x;
+                row[n + j] = one;
+            }
+            scale = scale.max(row[j].abs());
+        }
+    }
+    // Apply each elimination step to all right hand sides as we factor.
+    for k in 0..n {
+        let p = (k..n)
+            .max_by(|&i, &j| rows[i][k].abs().total_cmp(&rows[j][k].abs()))
+            .unwrap();
+        rows.swap(k, p);
+        let (pivot, below) = rows[k..].split_first_mut().unwrap();
+        if !pivot[k].is_finite() || pivot[k].abs() <= n as f64 * f64::EPSILON * scale {
+            return Err(error("singular or ill-conditioned Touchstone conversion"));
+        }
+        for row in below {
+            let m = row[k] / pivot[k];
+            for (x, &y) in row[k + 1..].iter_mut().zip(&pivot[k + 1..]) {
+                *x -= m * y;
+            }
+        }
+    }
+    let mut out = vec![C::default(); n * n];
+    for k in (0..n).rev() {
+        let (above, rest) = rows.split_at_mut(k);
+        let pivot = &rest[0];
+        let solution = &mut out[k * n..(k + 1) * n];
+        for (x, &y) in solution.iter_mut().zip(&pivot[n..]) {
+            *x = y / pivot[k];
+        }
+        for row in above {
+            let m = row[k];
+            for (x, &y) in row[n..].iter_mut().zip(&*solution) {
+                *x -= m * y;
+            }
+        }
+    }
+    for (k, z) in out.iter_mut().enumerate() {
+        let r = factor(k / n, k % n);
+        *z = match (from, to) {
+            (S, Y) => C::new(z.re / r, z.im / r),
+            (S, Z) => *z * r,
+            (Z, S) => *z * -1.,
+            _ => *z,
+        };
+        if !z.is_finite() {
+            return Err(error("nonfinite Touchstone conversion"));
+        }
+    }
+    if symmetric(a, n) {
+        symmetrize(&mut out, n);
+    }
+    Ok(out)
+}
+
+struct Mode {
+    sigma: f64,
+    u: Vec<C>,
+    v: Vec<C>,
+}
+
+fn rotate(x: &mut [C], y: &mut [C], c: f64, s: C) {
+    for (a, b) in x.iter_mut().zip(y) {
+        (*a, *b) = (*a * c - *b * s.conj(), *b * c + *a * s);
+    }
+}
+
+fn power(x: &[C]) -> f64 {
+    let mut sum = ComplexSum::default();
+    for &z in x {
+        sum.add_product(z.conj(), z);
+    }
+    sum.value().re
+}
+
+fn peak_component(a: &[C]) -> f64 {
+    a.iter()
+        .fold(0_f64, |m, z| m.max(z.re.abs()).max(z.im.abs()))
+}
+
+// One-sided cyclic Jacobi. The columns in u are (S / scale) V during
+// the sweeps. Each rotation diagonalizes a 2x2 block of their Gram matrix.
+fn svd(a: &[C], n: usize) -> Result<Vec<Mode>> {
+    // Exact power-of-two normalization keeps all dot products in range.
+    let scale = f64::from_bits(peak_component(a).to_bits() & (0x7ff << 52)).max(f64::MIN_POSITIVE);
+    let scaled: Vec<_> = a
+        .iter()
+        .map(|z| C::new(z.re / scale, z.im / scale))
+        .collect();
+    let mut modes: Vec<_> = (0..n)
+        .map(|j| {
+            let u = scaled.chunks_exact(n).map(|row| row[j]).collect();
+            let mut v = vec![C::default(); n];
+            v[j].re = 1.;
+            Mode { sigma: 0., u, v }
+        })
+        .collect();
+    for _ in 0..64 {
+        let mut changed = false;
+        for q in 1..n {
+            let (left, right) = modes.split_at_mut(q);
+            let y = &mut right[0];
+            for x in left {
+                let (mut aa, mut bb, mut dot) = (0., 0., ComplexSum::default());
+                let mut overlap = 0.;
+                for (&p, &r) in x.u.iter().zip(&y.u) {
+                    aa += p.re * p.re + p.im * p.im;
+                    bb += r.re * r.re + r.im * r.im;
+                    // Compensate cancellation against near-null columns.
+                    dot.add(p.conj() * r);
+                    overlap += (p.re.abs() + p.im.abs()) * (r.re.abs() + r.im.abs());
+                }
+                let ab = dot.value();
+                let b = ab.abs();
+                // Scale the roundoff floor by participating products. Tiny
+                // coherent couplings between lossless ports can add up to gain.
+                if b <= 4. * f64::EPSILON * overlap.max(f64::EPSILON) {
+                    continue;
+                }
+                let d = 0.5 * (bb - aa);
+                let t = b.copysign(d) / (d.abs() + d.hypot(b));
+                let c = 1. / (1. + t * t).sqrt();
+                let s = ab * (t * c / b);
+                rotate(&mut x.u, &mut y.u, c, s);
+                rotate(&mut x.v, &mut y.v, c, s);
+                changed = true;
+            }
+        }
+        if changed {
+            continue;
+        }
+        // Re-evaluate the Rayleigh quotients against the input. Accumulated
+        // rotation roundoff must not act as extra gain near unit transmission.
+        for mode in &mut modes {
+            for (u, row) in mode.u.iter_mut().zip(scaled.chunks_exact(n)) {
+                let mut sum = ComplexSum::default();
+                for (&a, &v) in row.iter().zip(&mode.v) {
+                    sum.add_product(a, v);
+                }
+                *u = sum.value();
+            }
+            let (uu, vv) = (power(&mode.u), power(&mode.v));
+            let mut norm = uu.sqrt();
+            mode.sigma = if uu < f64::MIN_POSITIVE {
+                // A finite passive mode beside a huge gain can disappear
+                // when squared in the common normalization.
+                norm = mode.u.iter().fold(0_f64, |m, z| m.hypot(z.abs()));
+                scale * norm / vv.sqrt()
+            } else {
+                scale * (uu / vv).sqrt()
+            };
+            if !mode.sigma.is_finite() {
+                return Err(error("nonfinite Touchstone singular value"));
+            }
+            if norm > 0. {
+                for (u, v) in mode.u.iter_mut().zip(&mut mode.v) {
+                    *u = C::new(u.re / norm, u.im / norm);
+                    *v = *v * vv.sqrt().recip();
+                }
+            }
+        }
+        return Ok(modes);
+    }
+    Err(error("Touchstone Jacobi SVD did not converge"))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SampleAudit {
+    pub freq_hz: f64,
+    pub max_sigma: f64,
+    /// Relative Frobenius norm of S - S^T, defined as zero at S = 0.
+    pub reciprocity_defect: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PassivityReport {
+    pub samples: Vec<SampleAudit>,
+    pub max_sigma: f64,
+    pub worst_freq_hz: f64,
+    pub max_reciprocity_defect: f64,
+    /// Count of frequencies with a singular value strictly greater than one.
+    pub violation_count: usize,
+}
+
+fn max_sigma(modes: &[Mode]) -> f64 {
+    modes.iter().fold(0_f64, |m, x| m.max(x.sigma))
+}
+
+fn defect(a: &[C], n: usize) -> f64 {
+    let scale = peak_component(a);
+    if scale == 0. {
+        return 0.;
+    }
+    let normalized = |z: C| C::new(z.re / scale, z.im / scale);
+    let (mut skew, mut norm) = (0_f64, 0_f64);
+    for (k, &z) in a.iter().enumerate() {
+        let x = normalized(z);
+        norm = norm.hypot(x.abs());
+        skew = skew.hypot((x - normalized(a[k % n * n + k / n])).abs());
+    }
+    skew / norm
+}
+
+/// Test every frequency without a gain tolerance. Ties use the first frequency.
+pub fn audit_passivity(data: &Touchstone, workers: usize) -> Result<PassivityReport> {
+    let n = data.ports();
+    let samples = BranchPool::map_sweep(
+        data.samples.len(),
+        workers,
+        || Ok(()),
+        |_, i| {
+            let sample = &data.samples[i];
+            Ok(SampleAudit {
+                freq_hz: sample.freq_hz,
+                max_sigma: max_sigma(&svd(&sample.s, n)?),
+                reciprocity_defect: defect(&sample.s, n),
+            })
+        },
+    )?;
+    let mut report = PassivityReport {
+        max_sigma: 0.,
+        worst_freq_hz: samples[0].freq_hz,
+        max_reciprocity_defect: 0.,
+        violation_count: 0,
+        samples,
+    };
+    for point in &report.samples {
+        if point.max_sigma > report.max_sigma {
+            report.max_sigma = point.max_sigma;
+            report.worst_freq_hz = point.freq_hz;
+        }
+        report.max_reciprocity_defect = report.max_reciprocity_defect.max(point.reciprocity_defect);
+        report.violation_count += usize::from(point.max_sigma > 1.);
+    }
+    Ok(report)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Projection {
+    pub network: Touchstone,
+    /// Frobenius distance over all entries and frequencies together.
+    pub frobenius_delta: f64,
+}
+
+fn project(sample: &Sample, n: usize, cap: f64) -> Result<Sample> {
+    let modes = svd(&sample.s, n)?;
+    let peak = max_sigma(&modes);
+    if peak <= cap {
+        return Ok(sample.clone());
+    }
+    // Subtract just the excess dyads, preserving the unmodified subspace.
+    // For large gains reconstruct directly to avoid catastrophic cancellation.
+    let rebuild = peak > 2. * cap;
+    let mut out = sample.clone();
+    let reciprocal = symmetric(&sample.s, n);
+    let mut target = cap;
+    for _ in 0..4 {
+        if rebuild {
+            out.s.fill(C::default());
+        } else {
+            out.s.copy_from_slice(&sample.s);
+        }
+        for mode in &modes {
+            let change = match (rebuild, mode.sigma > cap) {
+                (false, false) => continue,
+                (false, true) => target - mode.sigma,
+                (true, false) => mode.sigma,
+                (true, true) => target,
+            };
+            for (row, &u) in out.s.chunks_exact_mut(n).zip(&mode.u) {
+                for (z, &v) in row.iter_mut().zip(&mode.v) {
+                    *z += u * change * v.conj();
+                }
+            }
+        }
+        if reciprocal {
+            symmetrize(&mut out.s, n);
+        }
+        let excess = max_sigma(&svd(&out.s, n)?) - cap;
+        if excess <= 0. {
+            return Ok(out);
+        }
+        if excess > 32. * n as f64 * f64::EPSILON * cap {
+            return Err(error("excessive residual in Touchstone projection"));
+        }
+        // A rounded cluster can straddle the boundary. Retry from the
+        // original vectors, nudging only clipped modes inward by the residual.
+        target -= excess + 4. * f64::EPSILON * cap;
+    }
+    Err(error("could not certify Touchstone projection"))
+}
+
+/// Project onto the spectral ball of radius `1 - epsilon` for `0 <= epsilon < 1`.
+/// Unitary invariance reduces the Frobenius minimization to clipping each
+/// singular value independently. The budget applies to the whole grid.
+/// Failure leaves the original network intact and exposes no partial projection.
+pub fn enforce_passivity(
+    data: &Touchstone,
+    epsilon: f64,
+    max_frobenius_delta: f64,
+    workers: usize,
+) -> Result<Projection> {
+    if !(0.0..1.0).contains(&epsilon)
+        || !max_frobenius_delta.is_finite()
+        || max_frobenius_delta < 0.
+    {
+        return Err(error("invalid passivity margin or Frobenius budget"));
+    }
+    let samples = BranchPool::map_sweep(
+        data.samples.len(),
+        workers,
+        || Ok(()),
+        |_, i| project(&data.samples[i], data.ports(), 1. - epsilon),
+    )?;
+    let mut frobenius_delta = 0_f64;
+    for (a, b) in data.samples.iter().zip(&samples) {
+        for (&x, &y) in a.s.iter().zip(&b.s) {
+            frobenius_delta = frobenius_delta.hypot((x - y).abs());
+        }
+    }
+    if !frobenius_delta.is_finite() || frobenius_delta > max_frobenius_delta {
+        return Err(error(format!("Touchstone projection exceeds Frobenius budget ({frobenius_delta} > {max_frobenius_delta})")));
+    }
+    Ok(Projection {
+        network: Touchstone {
+            references: data.references.clone(),
+            samples,
+        },
+        frobenius_delta,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Parameter::*, *};
+
+    #[test]
+    fn mixed_references_and_nonreciprocal_phase() -> Result<()> {
+        // S² = 0, so normalized Y = I - 2S and normalized Z = I + 2S.
+        let zero = C::default();
+        let s = [zero, C::new(0., 0.5), zero, zero];
+        let y = [C::new(0.04, 0.), C::new(0., -0.02), zero, C::new(0.01, 0.)];
+        let z = [C::new(25., 0.), C::new(0., 50.), zero, C::new(100., 0.)];
+        let cases = [(S, s), (Y, y), (Z, z)];
+        for (from, matrix) in cases {
+            for (to, expected) in cases {
+                let actual = convert(&matrix, from, to, &[25., 100.])?;
+                for (a, b) in actual.into_iter().zip(expected) {
+                    assert!((a - b).abs() < 1e-13);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pivot_and_singular_conversions() -> Result<()> {
+        let r = [50., 50.];
+        let (zero, one) = (C::default(), C::new(1., 0.));
+        let swap = [zero, one, one, zero];
+        assert_eq!(convert(&swap, Y, Z, &r)?, swap);
+        for to in [Y, Z] {
+            assert!(convert(&swap, S, to, &r).is_err());
+        }
+        for (from, to, x) in [(Y, S, -0.02), (Z, S, -50.), (Z, Y, 0.), (Y, Z, 0.)] {
+            assert!(convert(&[C::new(x, 0.)], from, to, &[50.]).is_err());
+        }
+        assert_eq!(convert(&[zero], Y, S, &[50.])?, [one]);
+        assert_eq!(convert(&[zero], Z, S, &[50.])?, [one * -1.]);
+        assert!(convert(&[one], S, Y, &r).is_err());
+        assert!(convert(&[], S, Y, &[]).is_err());
+        assert!(convert(&[one], S, Y, &[f64::NAN]).is_err());
+        assert!(convert(&[C::new(0., f64::INFINITY)], S, Z, &[50.]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn scaled_rank_deficient_and_zero_spectra() -> Result<()> {
+        for x in [0., 1e-220, 1., 1e220] {
+            let a = [C::new(0., x), C::new(x, 0.), C::default(), C::default()];
+            let peak = max_sigma(&svd(&a, 2)?);
+            assert!((peak - x.hypot(x)).abs() <= x * 1e-14);
+            assert_eq!(defect(&a, 2), if x == 0. { 0. } else { 1. });
+        }
+        assert!(svd(&[C::new(f64::MAX, f64::MAX)], 1).is_err());
+        let mut s = vec![C::default(); 4];
+        s[0].re = 1e220;
+        s[3].im = 0.5;
+        let projected = project(&Sample { freq_hz: 0., s }, 2, 1.)?;
+        assert_eq!(projected.s[3], C::new(0., 0.5));
+        Ok(())
+    }
+}
