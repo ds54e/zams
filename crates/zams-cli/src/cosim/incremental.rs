@@ -162,7 +162,9 @@ pub(super) fn run(
                     .to_owned(),
             );
         }
-        output::Recordings::new(&local, None, session.quantum, decks, includes)
+        let files = output::Recordings::new(&local, None, session.quantum, includes)?;
+        files.check_decks(decks)?;
+        Ok(files)
     };
     if recording.files.is_none() {
         session.check_wave_grid()?;

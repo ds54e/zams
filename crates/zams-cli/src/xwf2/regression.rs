@@ -481,6 +481,23 @@ impl Seek for CountReads {
 }
 
 #[test]
+fn nonzero_single_run_origin_blocks_data_access() {
+    let rows = [[0.], [1.], [2.]];
+    let file = |start| baseline_xwf2(&rows, ["time_s"], &[start]);
+    let mut bad = Reader::open(CountReads(Cursor::new(file(1)), 0)).unwrap();
+    let mut good = Reader::open(CountReads(Cursor::new(file(0)), 0)).unwrap();
+    let reads = bad.storage.input.1;
+    assert_eq!(bad.labels(), ["time_s"]);
+    assert!(bad.run_rows(0).is_err());
+    assert!(bad.samples(0, 1..3).is_err());
+    assert!(bad.min_max(0, 0..3).is_err());
+    assert!(bad.certifies_finite_samples(0).is_err());
+    assert!(good.matching_blocks(0, 0, &mut bad, 0, 0).is_err());
+    assert_eq!(bad.storage.input.1, reads);
+    assert!(Reader::open(Cursor::new(file(3))).is_err());
+}
+
+#[test]
 fn single_group_reuse_is_lazy_and_capped_at_two_mib() {
     // Thirty-two incompressible columns fill 2 MiB before framing.
     let noise = rows(8192);

@@ -254,20 +254,6 @@ fn forward(mut stderr: impl Read, mut out: impl Write, last: &Mutex<Instant>) ->
     }
 }
 
-#[derive(Debug)]
-pub(super) struct Eof(pub Box<digital::PeerEof>, ExitStatus);
-
-impl std::fmt::Display for Eof {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)?;
-        if !self.1.success() {
-            write!(f, ": SV simulation exited with {}", self.1)?;
-        }
-        Ok(())
-    }
-}
-impl std::error::Error for Eof {}
-
 pub(super) fn exchange(
     runner: &PreparedSv,
     isolated: bool,
@@ -277,7 +263,9 @@ pub(super) fn exchange(
 ) -> Result<()> {
     let dir = Scratch::new()?;
     let mut command = runner.command(&dir, isolated)?;
-    let (eof, status) = run(&mut command, Stdio::piped(), |child| {
+    // Keep premature EOF even if draining stderr or waiting for exit fails.
+    let mut eof = None;
+    let result = run(&mut command, Stdio::piped(), |child| {
         let (mut input, output) = connect(
             child.stdout.take().unwrap(),
             child.stdin.take().unwrap(),
@@ -298,25 +286,25 @@ pub(super) fn exchange(
         };
         // Unexpected EOF can precede a crash. Keep its exchange context and
         // collect the exit status, but kill immediately on any other failure.
-        let eof = match result {
-            Err(e) => Some(e.downcast::<digital::PeerEof>()?),
-            Ok(()) => None,
-        };
-        // Preserve the launcher's short exit grace on premature EOF.
+        if let Err(e) = result {
+            eof = Some(e.downcast::<digital::PeerEof>()?);
+        }
+        // Once stdout closes, bound cleanup by the launcher's exit grace
+        // without extending the final frame's deadline.
+        let grace = Instant::now() + digital::EXIT_GRACE;
         let end = input
             .get_ref()
             .final_eof
-            .unwrap_or_else(|| Instant::now() + Duration::from_secs(2));
+            .map_or(grace, |end| end.min(grace));
         receive(&drained, end, "runner stderr")?;
-        Ok((eof, end))
-    })?;
-    if let Some(eof) = eof {
-        return Err(Eof(eof, status).into());
+        Ok(((), end))
+    })
+    .and_then(|((), status)| digital::check_peer_exit(status));
+    if let Some(mut eof) = eof {
+        eof.exit_error = result.err();
+        return Err(eof);
     }
-    if !status.success() {
-        return Err(format!("SV simulation exited with {status}").into());
-    }
-    Ok(())
+    result
 }
 
 // Probe and interface processes have no interactive protocol. Drain both

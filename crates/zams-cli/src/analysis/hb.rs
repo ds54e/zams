@@ -172,7 +172,9 @@ pub(super) fn fundamental(deck: &LoadedDeck, flags: &Flags) -> Result<f64> {
     let fund = flags
         .get_key_value("--fund")
         .or_else(|| flags.get_key_value("--f1"))
-        .map(|(key, value)| crate::number(key, value))
+        .map(|(key, value)| {
+            scalar(value).map_err(|e| format!("{key} requires a finite number: {e}"))
+        })
         .transpose()?
         .or(deck.rf.hb.map(|(fund, _)| fund))
         .ok_or("HB requires --fund or an HB analysis card")?;
@@ -184,7 +186,7 @@ pub(super) fn fundamental(deck: &LoadedDeck, flags: &Flags) -> Result<f64> {
 
 fn harmonic_count(value: &str) -> Result<usize> {
     crate::integer(value)
-        .map_err(|_| format!("--harmonics requires a whole number, got {value:?}").into())
+        .map_err(|e| format!("--harmonics requires a whole number, got {value:?}: {e}").into())
 }
 
 pub(super) fn prepare(deck: &LoadedDeck, flags: &Flags) -> Result<(f64, usize)> {

@@ -823,7 +823,7 @@ pub(super) type Reply = Option<Box<dyn std::io::Write>>;
 pub(super) struct PeerEof {
     expected: &'static str,
     pub(super) at: Option<String>,
-    exit_error: Option<Box<dyn std::error::Error>>,
+    pub(super) exit_error: Option<Box<dyn std::error::Error>>,
 }
 
 impl PeerEof {
@@ -854,15 +854,21 @@ impl std::fmt::Display for PeerEof {
 }
 impl std::error::Error for PeerEof {}
 
+pub(super) const EXIT_GRACE: Duration = Duration::from_secs(2);
+
+pub(super) fn check_peer_exit(status: std::process::ExitStatus) -> Result<()> {
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("SV simulation exited with {status}").into())
+    }
+}
+
 fn wait_with_deadline(child: &mut Child) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_millis(2_000);
+    let deadline = Instant::now() + EXIT_GRACE;
     loop {
         if let Some(status) = child.try_wait()? {
-            return if status.success() {
-                Ok(())
-            } else {
-                Err(format!("SV simulation exited with {status}").into())
-            };
+            return check_peer_exit(status);
         }
         if Instant::now() >= deadline {
             return Err("timed out waiting for digital peer to exit".into());

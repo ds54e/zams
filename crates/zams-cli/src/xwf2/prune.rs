@@ -19,8 +19,8 @@ impl<R: Read + Seek> Reader<R> {
         span: TreeSpan,
         incoming: bool,
     ) -> Result<Option<(f64, f64)>> {
-        if column >= self.labels.len()
-            || span.left_leaf < self.groups
+        self.check_column(column)?;
+        if span.left_leaf < self.groups
             || span.left_leaf >= self.groups * 2
             || span.node == 0
             || span.node > span.left_leaf

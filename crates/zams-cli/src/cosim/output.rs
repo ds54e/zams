@@ -279,7 +279,6 @@ impl Recordings {
         flags: &Flags,
         save: Option<&checkpoint::Save>,
         quantum: Tick,
-        decks: &[(String, LoadedDeck)],
         include_dirs: &[PathBuf],
     ) -> Result<Self> {
         let min_pulse = flags.get("--min-pulse-ps").cloned();
@@ -329,17 +328,25 @@ impl Recordings {
             if let Some(path) = flags.get("--branch-stim") {
                 inputs.insert(Path::new(path).canonicalize()?);
             }
-            for file in files.outputs() {
-                if inputs
-                    .iter()
-                    .chain(decks.iter().flat_map(|(_, d)| &d.inputs))
-                    .any(|path| file.conflicts_with_input(path))
-                {
-                    return Err(conflict(file.format.flag(), &file.path).into());
-                }
-            }
+            files.check_inputs(&inputs)?;
         }
         Ok(files)
+    }
+
+    fn check_inputs(&self, inputs: &BTreeSet<PathBuf>) -> Result<()> {
+        for file in self.outputs() {
+            if inputs.iter().any(|path| file.conflicts_with_input(path)) {
+                return Err(conflict(file.format.flag(), &file.path).into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_decks(&self, decks: &[(String, LoadedDeck)]) -> Result<()> {
+        for (_, deck) in decks {
+            self.check_inputs(&deck.inputs)?;
+        }
+        Ok(())
     }
 
     fn outputs(&self) -> impl Iterator<Item = &Output> {

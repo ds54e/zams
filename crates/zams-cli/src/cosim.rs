@@ -43,7 +43,8 @@ mod vpi;
 use crate::{
     deck::{DeckPlan, LoadedDeck},
     digital::{
-        drive_changes, open_sample, BoundaryRun, DigitalBackend, PeerOutput, PreparedSv, SV_FLAGS,
+        drive_changes, open_sample, BoundaryRun, DigitalBackend, PeerEof, PeerOutput, PreparedSv,
+        SV_FLAGS,
     },
     front::views::Config as ViewConfig,
     parse_flags_with_inputs, Result, Scratch,
@@ -2172,21 +2173,34 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         return Err("missing --connect".into());
     }
     crate::outcome::phase(crate::Exit::Input);
+    // Protect explicit inputs and HDL dependencies before parsing a deck
+    // that may itself start with a binary recording signature.
+    let files = if flags.contains_key("--no-wave") {
+        None
+    } else {
+        Some(output::Recordings::new(
+            &flags,
+            save.as_ref(),
+            clock.quantum,
+            &include_dirs,
+        )?)
+    };
     let (map, mut decks) = standalone(&flags, &include_dirs)?;
+    if let Some(files) = &files {
+        files.check_decks(&decks)?;
+    }
     let (end, snapshots) = prepare_decks(&mut decks, &map)?;
     let mut session = Session::new(&flags, map, end, clock)?;
     session.snapshots = snapshots.into();
     check_columns(&session.scalar_labels(&decks, &flags))?;
-    if !flags.contains_key("--no-wave") {
+    if files.is_some() {
         session.check_wave_grid()?;
     }
     let verify = flags.contains_key("--verify-timing");
     if verify && (session.map.timing.is_empty() || session.map.timing_max_step.is_none()) {
         return Err("--verify-timing requires checks and structure.timing_max_step_ps".into());
     }
-    // Protect source paths, including nested HDL inputs, before inspecting
-    // port declarations or starting a backend.
-    let mut recording = CliRecording::new(&flags, save, profile, &session, &decks, &include_dirs)?;
+    let mut recording = CliRecording::new(&flags, save, profile, &session, files)?;
     let incremental = flags.contains_key("--incremental");
     let saving = recording.save.is_some() || incremental;
     let trial = session.bind_with_steps(&decks, &flags, saving, 0, None, Some(&include_dirs))?;
@@ -2765,8 +2779,7 @@ impl CliRecording {
         mut save: Option<checkpoint::Save>,
         profile: Profile,
         session: &Session,
-        decks: &[(String, LoadedDeck)],
-        include_dirs: &[PathBuf],
+        files: Option<output::Recordings>,
     ) -> Result<Self> {
         let quantum = session.quantum;
         let stop = session.stop;
@@ -2779,17 +2792,6 @@ impl CliRecording {
                 return Err("--save-at exceeds transient stop".into());
             }
         }
-        let files = if flags.contains_key("--no-wave") {
-            None
-        } else {
-            Some(output::Recordings::new(
-                flags,
-                save.as_ref(),
-                quantum,
-                decks,
-                include_dirs,
-            )?)
-        };
         Ok(Self {
             held_drive: flags.contains_key("--held-drive"),
             peer: None,
@@ -3664,8 +3666,8 @@ fn exchange(
             if !map.rtl.is_empty() && ipc_exchanges == 0 {
                 return crate::outcome::input(format!("observation elaboration: {error}"));
             }
-            if let (Some(range), Some(eof)) = (&allowed, error.downcast_mut::<pipe::Eof>()) {
-                eof.0.at = Some(quantum.display(*range.end()));
+            if let (Some(range), Some(eof)) = (&allowed, error.downcast_mut::<PeerEof>()) {
+                eof.at = Some(quantum.display(*range.end()));
             }
             error
         })?;
@@ -4280,7 +4282,7 @@ mod tests {
                 ("--wave-out".into(), wave.display().to_string()),
                 ("--event-log".into(), events.display().to_string()),
             ]);
-            let files = output::Recordings::new(&flags, None, Tick::Ps, &[], &[])?;
+            let files = output::Recordings::new(&flags, None, Tick::Ps, &[])?;
             fs::write(files.wave(), b"new wave")?;
             fs::write(files.events(), b"new events")?;
             if existing {

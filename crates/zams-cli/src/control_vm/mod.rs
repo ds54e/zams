@@ -1142,7 +1142,13 @@ impl State {
                 for name in self.sweep_plots(&current) {
                     self.current = name;
                     if cmd.eq_ignore_ascii_case("write") {
-                        self.write_plot(args, plan, plots)?;
+                        // RAW vectors are resolved against the completed plot.
+                        // Keep syntax and destination errors in their own phases.
+                        self.write_plot(args, plan, plots).inspect_err(|err| {
+                            if err.is::<expr::UnknownVector>() {
+                                plan.failure = Exit::Exec;
+                            }
+                        })?;
                     } else {
                         self.check_output_expressions(cards::file_arg(args)?.1)?;
                         self.output("wrdata", args, plan, plots)?;

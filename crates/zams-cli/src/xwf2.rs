@@ -407,6 +407,7 @@ pub struct Reader<R> {
     groups: u64,
     index: u64,
     runs_offset: u64,
+    first_row: u64,
     checksum_size: usize,
     runs: u64,
 }
@@ -529,10 +530,11 @@ impl<R: Read + Seek> Reader<R> {
         if rows == 0 && (!metadata || index != data) {
             return Err(invalid());
         }
-        // Validate every run, even when a query selects a different run.
-        // Scan the directory in the same bounded pass as the checksum.
+        // Check bounds and ordering across the entire directory in the
+        // same bounded pass as the checksum.
         let mut hash = zams_solve::FNV_OFFSET;
         let mut buf = [0; 8192];
+        let mut first_row = 0;
         let mut previous = None;
         for (offset, len) in [(0, data), (runs_offset, run_bytes)] {
             if !metadata && offset == 0 {
@@ -546,8 +548,16 @@ impl<R: Read + Seek> Reader<R> {
                 if offset == runs_offset {
                     for &word in buf[..n].as_chunks::<8>().0 {
                         let row = u64::from_le_bytes(word);
-                        if row >= rows.max(1) || previous.map_or(row != 0, |p| row <= p) {
+                        if row >= rows.max(1) || previous.is_some_and(|p| row <= p) {
                             return Err(invalid());
+                        }
+                        if previous.is_none() {
+                            // A checksummed single run permits schema inspection
+                            // before run_rows or a direct read checks its origin.
+                            if row != 0 && (!metadata || runs > 1) {
+                                return Err(invalid());
+                            }
+                            first_row = row;
                         }
                         previous = Some(row);
                     }
@@ -582,6 +592,7 @@ impl<R: Read + Seek> Reader<R> {
             groups,
             index,
             runs_offset,
+            first_row,
             checksum_size,
             runs,
         })
@@ -601,12 +612,17 @@ impl<R: Read + Seek> Reader<R> {
         self.runs
     }
 
+    fn check_column(&self, column: usize) -> Result<()> {
+        if self.first_row != 0 || column >= self.labels.len() {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     /// A checksummed internal root may certify that every sample is finite.
     /// Older writers left its byte count at zero. A single leaf has no such field.
     pub fn certifies_finite_samples(&mut self, column: usize) -> Result<bool> {
-        if column >= self.labels.len() {
-            return Err(invalid());
-        }
+        self.check_column(column)?;
         Ok(self.checksum_size != 0 && self.groups > 1 && self.entry(column, 1)?.size == 1)
     }
 
@@ -728,11 +744,9 @@ impl<R: Read + Seek> Reader<R> {
         other_col: usize,
         other_row: u64,
     ) -> Result<bool> {
-        if row >= self.rows
-            || other_row >= other.rows
-            || col >= self.labels.len()
-            || other_col >= other.labels.len()
-        {
+        self.check_column(col)?;
+        other.check_column(other_col)?;
+        if row >= self.rows || other_row >= other.rows {
             return Err(invalid());
         }
         if self.checksum_size == 0
@@ -791,7 +805,8 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     fn validate(&self, column: usize, range: &Range<u64>) -> Result<()> {
-        if column >= self.labels.len() || range.start > range.end || range.end > self.rows {
+        self.check_column(column)?;
+        if range.start > range.end || range.end > self.rows {
             Err(invalid())
         } else {
             Ok(())
@@ -907,7 +922,7 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Half-open absolute row range of a zero-based sweep run.
     pub fn run_rows(&mut self, run: u64) -> Result<Range<u64>> {
-        if run >= self.runs {
+        if run >= self.runs || self.first_row != 0 {
             return Err(invalid());
         }
         let input = &mut self.storage.input;

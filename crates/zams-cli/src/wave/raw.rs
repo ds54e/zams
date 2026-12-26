@@ -282,6 +282,18 @@ pub(super) fn check_import(path: &Path, selected: usize) -> Result<()> {
     }
     let mut input = BufReader::new(file);
     let prefix = input.fill_buf()?;
+    // FST_BL_HDR stores Euler's number after its length and two timestamps.
+    // This byte-order marker identifies FST even with a damaged block length.
+    if prefix.first() == Some(&0)
+        && prefix.get(25..33).is_some_and(|marker| {
+            marker == std::f64::consts::E.to_le_bytes()
+                || marker == std::f64::consts::E.to_be_bytes()
+        })
+    {
+        return Err(
+            crate::Exit::Usage.error("FST is export-only. Use RAW or PSF-ASCII for wave import")
+        );
+    }
     if !prefix.starts_with(b"Title:") && !prefix.starts_with(b"HEADER") {
         return Ok(());
     }

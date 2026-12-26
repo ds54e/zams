@@ -1,3 +1,4 @@
+`line 2 "zams_dpi.sv" 0
 `timescale 1fs/1fs
 package zams_dpi;
     localparam time QUANTUM_FS = 64'd@QUANTUM@;
