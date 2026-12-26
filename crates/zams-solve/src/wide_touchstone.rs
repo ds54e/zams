@@ -79,7 +79,8 @@ impl Touchstone {
 }
 
 fn check_frequency(hz: f64, previous: &[Sample]) -> Result<()> {
-    if !hz.is_finite() || hz < 0. || previous.last().is_some_and(|p| hz <= p.freq_hz) {
+    if !hz.is_finite() || hz.is_sign_negative() || previous.last().is_some_and(|p| hz <= p.freq_hz)
+    {
         return Err(error(
             "expected finite, increasing, nonnegative frequencies",
         ));
@@ -121,7 +122,9 @@ fn count(value: &str) -> Result<usize> {
 
 /// Read S, Y (siemens) or Z (ohms) as power-wave S. Optionally check the
 /// port count from the filename. Require explicit options, port and frequency
-/// counts, network data and end marker. Defaults are Full and two-port 12_21.
+/// counts, network data and end marker. The matrix format defaults to Full.
+/// Two-port files must specify `[Two-Port Data Order]` as `12_21` or `21_12`.
+/// All other port counts forbid this header.
 pub fn parse_touchstone(text: &str, expected_ports: Option<usize>) -> Result<Touchstone> {
     let mut lines = text
         .lines()
@@ -196,6 +199,9 @@ pub fn parse_touchstone(text: &str, expected_ports: Option<usize>) -> Result<Tou
             "NETWORK DATA" if value.is_empty() => break,
             _ => return Err(error(format!("invalid or repeated Touchstone [{key}]"))),
         }
+    }
+    if n == 2 && order.is_none() {
+        return Err(error("missing [Two-Port Data Order]"));
     }
     let references = references.unwrap_or_else(|| vec![default; n]);
     let matrix = matrix.as_deref().unwrap_or("FULL");
@@ -499,7 +505,7 @@ pub struct PassivityReport {
     pub max_sigma: f64,
     pub worst_freq_hz: f64,
     pub max_reciprocity_defect: f64,
-    /// Count of frequencies with a singular value strictly greater than one.
+    /// Count of frequencies with an estimated singular value strictly greater than one.
     pub violation_count: usize,
 }
 
@@ -522,7 +528,9 @@ fn defect(a: &[C], n: usize) -> f64 {
     skew / norm
 }
 
-/// Test every frequency without a gain tolerance. Ties use the first frequency.
+/// Compare each Jacobi SVD estimate of the largest singular value to one
+/// without a gain tolerance. Roundoff can change the verdict near unity.
+/// Ties for the maximum use the first frequency.
 pub fn audit_passivity(data: &Touchstone, workers: usize) -> Result<PassivityReport> {
     let n = data.ports();
     let samples = BranchPool::map_sweep(
@@ -612,8 +620,11 @@ fn project(sample: &Sample, n: usize, cap: f64) -> Result<Sample> {
 }
 
 /// Project onto the spectral ball of radius `1 - epsilon` for `0 <= epsilon < 1`.
-/// Unitary invariance reduces the Frobenius minimization to clipping each
-/// singular value independently. The budget applies to the whole grid.
+/// Mirsky's inequality, derived from von Neumann's trace inequality, bounds the
+/// Frobenius distance from below by the Euclidean distance between singular
+/// value vectors. Keeping the singular vectors and clipping each singular value
+/// to the radius attains this bound in exact arithmetic.
+/// The budget applies to the whole grid.
 /// Failure leaves the original network intact and exposes no partial projection.
 pub fn enforce_passivity(
     data: &Touchstone,

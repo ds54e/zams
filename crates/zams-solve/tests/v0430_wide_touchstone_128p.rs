@@ -300,22 +300,37 @@ fn v2(options: &str, n: usize, count: usize, headers: &str, data: &str) -> Strin
 }
 
 #[test]
+fn reject_missing_two_port_data_order() {
+    let text = v2("Hz S RI R 50", 2, 1, "", "1 0 0 3 4 0.1 -0.2 0 0");
+    assert!(parse_touchstone(&text, None).is_err());
+}
+
+#[test]
+fn both_two_port_orders_preserve_nonreciprocal_transmission() -> Result<()> {
+    for (order, terms) in [("12_21", "0.1 -0.2 3 4"), ("21_12", "3 4 0.1 -0.2")] {
+        let header = format!("[Two-Port Data Order] {order}");
+        let row = format!("1 0 0 {terms} 0 0");
+        let data = parse_touchstone(&v2("Hz S RI R 50", 2, 1, &header, &row), None)?;
+        let s = &data.samples()[0].s;
+        assert_eq!(s[1], C::new(0.1, -0.2)); // S12
+        assert_eq!(s[2], C::new(3., 4.)); // S21
+    }
+    Ok(())
+}
+
+#[test]
 fn physical_y_z_and_polar_formats() -> Result<()> {
-    for (options, headers, row) in [
-        ("kHz S mA R 50", "", "1000 0 0 0.5 90 0 0 0 0"),
+    for (options, order, row) in [
+        ("kHz S mA R 50", "12_21", "1000 0 0 0.5 90 0 0 0 0"),
         (
             "mHz s DB r 50",
-            "",
+            "12_21",
             "1 -8000 0 -6.020599913279624 90 -8000 0 -8000 0",
         ),
-        ("Hz Y RI R 25", "", "1e6 0.04 0 0 -0.02\n0 0 0.01 0"),
-        (
-            "GHz Z RI R 100",
-            "[Two-Port Data Order] 21_12",
-            "0.001 25 0 0 0 0 50 100 0",
-        ),
+        ("Hz Y RI R 25", "12_21", "1e6 0.04 0 0 -0.02\n0 0 0.01 0"),
+        ("GHz Z RI R 100", "21_12", "0.001 25 0 0 0 0 50 100 0"),
     ] {
-        let header = format!("[Reference] 25 ! near\n100 ! far\n{headers}");
+        let header = format!("[Two-Port Data Order] {order}\n[Reference] 25 ! near\n100 ! far");
         let data = parse_touchstone(&v2(options, 2, 1, &header, row), Some(2))?;
         let point = &data.samples()[0];
         assert_eq!(point.freq_hz, 1e6);
@@ -367,6 +382,7 @@ fn strict_boundary_and_budget_across_the_grid() -> Result<()> {
     for grid in [
         &[][..],
         &[-1.],
+        &[-0.0],
         &[4.],
         &[2., 2.],
         &[2., 1.],
@@ -405,12 +421,19 @@ fn reject_malformed_headers_counts_matrices_and_frequencies() {
         "GHz S RI R 50",
         2,
         2,
-        "[Reference] 25 75\n[Matrix Format] Lower",
+        "[Two-Port Data Order] 12_21\n[Reference] 25 75\n[Matrix Format] Lower",
         "0 0 0 0.2 0 0 0\n1 0 0 0.3 0 0 0",
     );
     assert!(parse_touchstone(&valid, Some(2)).is_ok());
     assert!(parse_touchstone(&valid, Some(3)).is_err());
     let bad = |text: &str| assert!(parse_touchstone(text, None).is_err(), "accepted {text}");
+    bad(&v2(
+        "Hz S RI R 50",
+        1,
+        1,
+        "[Two-Port Data Order] 12_21",
+        "0 0 0",
+    ));
     for (old, new) in [
         ("[Version] 2.0", ""),
         ("2.0", "1.1"),
@@ -429,6 +452,9 @@ fn reject_malformed_headers_counts_matrices_and_frequencies() {
         ("Ports] 2", "Ports] 0"),
         ("Ports] 2", "Ports] 257"),
         ("Ports] 2", "Ports] 1.5"),
+        ("[Two-Port Data Order] 12_21", ""),
+        ("12_21", "11_22"),
+        ("12_21", "12_21\n[Two-Port Data Order] 21_12"),
         ("[Number of Frequencies] 2", ""),
         ("Frequencies] 2", "Frequencies] 0"),
         ("Frequencies] 2", "Frequencies] 1"),
@@ -458,6 +484,7 @@ fn reject_malformed_headers_counts_matrices_and_frequencies() {
         ("\n1 0 0", "\n-1 0 0"),
         ("\n1 0 0", "\n1e308 0 0"),
         ("\n1 0 0", "\nNaN 0 0"),
+        ("\n0 0 0", "\n-0.0 0 0"),
         ("\n0 0 0", "\n2 0 0"),
     ] {
         assert!(valid.contains(old));
