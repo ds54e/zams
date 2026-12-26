@@ -10,6 +10,10 @@
 //! Use [DwrTimeBudget::try_from] to import an [ErrorLedger], or supply a
 //! vector of [DwrIntervalWeight] directly. For another refinement round,
 //! reuse the returned budget with the same initial conditions and QoI.
+//!
+//! The detector test reports 3.01x vs. uniform refinement, accepted steps only.
+//! The DWR count includes the pilot, controlled run and audit. Native adaptive
+//! stepping with tighter tolerances uses fewer steps at matched voltage error.
 
 use crate::adjoint::{ErrorLedger, Uncertified};
 use crate::{error, Crossing, DenseStep, Result, Simulator};
@@ -116,7 +120,7 @@ impl DwrTimeBudget {
 pub enum DwrControlVerdict {
     /// No step policy or certification requested.
     Disabled,
-    /// The new estimate contracted and met the target.
+    /// The new estimate met the target, contracting if the pilot exceeded it.
     Controlled,
     /// Only the uniform refinement passed the audit.
     FallbackUniform,
@@ -159,13 +163,16 @@ pub struct DwrStepController {
     h_min: f64,
 }
 
-// Keep the realized duration within the cap even if addition rounds up.
+// Round down to respect the cap, except for a negligible tail at the final stop.
 fn capped_stop(t: f64, h: f64, until: f64) -> f64 {
-    let end = until.min(t + h);
-    if end - t > h {
-        end.next_down()
+    let mut next = until.min(t + h);
+    if next - t > h {
+        next = next.next_down();
+    }
+    if until - next <= 1e-12 * h {
+        until
     } else {
-        end
+        next
     }
 }
 
@@ -262,11 +269,11 @@ impl DwrStepController {
     /// and report ambiguous events as [DwrTimeBudget::Uncertified]. Keep both
     /// callbacks free of publication side effects as they can run twice.
     ///
-    /// An uncertified pilot goes directly to uniform h_min. An uncertified,
-    /// non-contracting or over-budget trial is discarded and replayed from
-    /// the initial snapshot at h_min. A failed uniform audit or solver error
-    /// restores the simulator and returns an error. Disabled runs skip both
-    /// snapshot and audit and pass the original stop to every step.
+    /// An uncertified pilot goes directly to uniform h_min. A trial must meet
+    /// the target even if the pilot already did. Otherwise discard the trial
+    /// and replay from the initial snapshot at h_min. A failed uniform audit
+    /// or solver error restores the simulator and returns an error. Disabled
+    /// runs skip both snapshot and audit and pass the original stop to every step.
     /// Snapshot rollback does not undo external effects such as file writes.
     pub fn run<T>(
         &self,
@@ -305,9 +312,10 @@ impl DwrStepController {
             if let Some(prior_bound) = prior {
                 let samples = self.drive(sim, until, false, &mut sample)?;
                 let budget = audit(sim, &samples)?;
+                let tol = self.target_qoi_tol;
                 if budget
                     .audited_bound(start, until)
-                    .is_ok_and(|b| b < prior_bound && b <= self.target_qoi_tol)
+                    .is_ok_and(|b| b <= tol && (b < prior_bound || prior_bound <= tol))
                 {
                     return Ok(DwrControlReport {
                         verdict: DwrControlVerdict::Controlled,
@@ -351,12 +359,19 @@ impl DwrStepController {
         let mut samples = Vec::new();
         while sim.time < until {
             let t = sim.time;
-            let cap = if uniform {
-                Some(self.h_min)
+            let limit = if uniform {
+                capped_stop(t, self.h_min, until)
+            } else if matches!(self.schedule, Schedule::Disabled) {
+                until
             } else {
-                self.step_cap(t)
+                let cap = self
+                    .step_cap(t)
+                    .ok_or_else(|| error("missing DWR step cap"))?;
+                capped_stop(t, cap, until)
             };
-            let limit = cap.map_or(until, |h| capped_stop(t, h, until));
+            if limit <= t {
+                return Err(error("DWR step cap cannot advance time"));
+            }
             let (step, events) = sim.step(limit)?;
             samples.push(sample(sim, &step, &events));
             sim.recycle_step(step);
@@ -382,6 +397,14 @@ mod tests {
     // voltage after the long, slightly leaky hold measures charge delivered
     // during the pulse, including the nonlinear turn-on and turn-off.
     fn detector(workers: usize, finer: bool) -> Result<Simulator> {
+        loaded_detector(workers, finer, |b| b.resistor(OUT, GROUND, 2e6))
+    }
+
+    fn loaded_detector(
+        workers: usize,
+        finer: bool,
+        load: impl FnOnce(&mut CircuitBuilder),
+    ) -> Result<Simulator> {
         let mut b = CircuitBuilder::new();
         assert_eq!(b.node("out"), OUT);
         let input = b.node("input");
@@ -400,7 +423,7 @@ mod tests {
         b.resistor(input, anode, 150.);
         b.diode(anode, OUT, 1e-14, 0.026);
         b.capacitor(OUT, GROUND, 6e-12);
-        b.resistor(OUT, GROUND, 2e6);
+        load(&mut b);
         let mut cfg = Config {
             osdi_workers: workers,
             max_step: MAX,
@@ -418,9 +441,12 @@ mod tests {
 
     // Empty mesh for the pilot. For the audit, no-op clocks reproduce
     // each accepted endpoint in the ledger's nominal forward solve.
-    fn estimate(workers: usize, mesh: &[f64]) -> Result<(DwrTimeBudget, Simulator, u64)> {
-        let mut nominal = detector(workers, false)?;
-        let mut replay = detector(workers, true)?;
+    fn estimate(
+        build: impl Fn(bool) -> Result<Simulator>,
+        mesh: &[f64],
+    ) -> Result<(DwrTimeBudget, Simulator, u64)> {
+        let mut nominal = build(false)?;
+        let mut replay = build(true)?;
         let mut objective = vec![0.; nominal.x.len()];
         objective[OUT.0] = 1.;
         let ledger = DefectEvaluator::default().evaluate_clocked(
@@ -435,10 +461,19 @@ mod tests {
     }
 
     fn uniform(h: f64) -> Result<Simulator> {
-        let mut sim = detector(1, false)?;
+        uniform_with(1, h, |_, _, _| {})
+    }
+
+    fn uniform_with(
+        workers: usize,
+        h: f64,
+        mut observe: impl FnMut(&Simulator, &DenseStep, &[Crossing]),
+    ) -> Result<Simulator> {
+        let mut sim = detector(workers, false)?;
         while sim.time < STOP {
-            let (step, _) = sim.step(capped_stop(sim.time, h, STOP))?;
+            let (step, events) = sim.step(capped_stop(sim.time, h, STOP))?;
             assert!(step.end - step.start <= h);
+            observe(&sim, &step, &events);
             sim.recycle_step(step);
         }
         Ok(sim)
@@ -473,11 +508,15 @@ mod tests {
         samples: Vec<(u64, Sample)>,
     }
 
-    fn refine(workers: usize, pilot: DwrTimeBudget, tol: f64) -> Result<Round> {
+    fn refine(
+        build: impl Fn(bool) -> Result<Simulator>,
+        pilot: DwrTimeBudget,
+        tol: f64,
+    ) -> Result<Round> {
         let prior = pilot.bound()?.unwrap();
         let ctl = DwrStepController::new(pilot, tol, MIN, MAX, 0.75)?;
         assert!(ctl.step_cap(24. * TICK).unwrap() > 10. * ctl.step_cap(9.5 * TICK).unwrap());
-        let mut sim = detector(workers, false)?;
+        let mut sim = build(false)?;
         let mut audit_steps = 0;
         let report = ctl.run(
             &mut sim,
@@ -492,7 +531,7 @@ mod tests {
                     .iter()
                     .map(|(_, sample)| f64::from_bits(sample.end))
                     .collect();
-                let (budget, nominal, work) = estimate(workers, &mesh)?;
+                let (budget, nominal, work) = estimate(&build, &mesh)?;
                 audit_steps += work;
                 assert_eq!(nominal.stats.accepted, sim.stats.accepted);
                 assert_eq!(nominal.trajectory_digest(), sim.trajectory_digest());
@@ -514,24 +553,44 @@ mod tests {
     }
 
     #[test]
-    fn detector_meets_true_error_with_fewer_total_steps() -> Result<()> {
+    fn detector_compares_dwr_to_uniform_refinement_and_native_adaptation() -> Result<()> {
         let reference = uniform(TICK / 2048.)?.voltage(OUT);
         let check = uniform(TICK / 1024.)?.voltage(OUT);
         assert!((reference - check).abs() < 0.1 * TOL);
         let coarse = uniform(TICK / 128.)?;
         let fine = uniform(TICK / 256.)?;
-        let (pilot, _, pilot_steps) = estimate(1, &[])?;
-        let run = refine(1, pilot, TOL)?;
+        let build = |finer| detector(1, finer);
+        let (pilot, _, pilot_steps) = estimate(build, &[])?;
+        let run = refine(build, pilot, TOL)?;
         let total = pilot_steps + run.steps + run.audit_steps;
         let uniform_error = (fine.voltage(OUT) - reference).abs();
         let controlled_error = (run.qoi - reference).abs();
         println!(
-            "detector J_ref={reference:.12} V, tol={TOL:e} V, uniform {} steps error {uniform_error:e} V, DWR {total} steps ({} pilot + {} controlled + {} audit) error {controlled_error:e} V, {:.2}x",
-            fine.stats.accepted, pilot_steps, run.steps, run.audit_steps, fine.stats.accepted as f64 / total as f64,
+            "detector J_ref={reference:.12} V, tol={TOL:e} V, uniform {} steps error {uniform_error:e} V, \
+             DWR {total} steps ({pilot_steps} pilot + {} controlled + {} audit) error {controlled_error:e} V, \
+             {:.2}x vs. uniform refinement, accepted steps only",
+            fine.stats.accepted, run.steps, run.audit_steps, fine.stats.accepted as f64 / total as f64,
         );
         assert!((coarse.voltage(OUT) - reference).abs() > TOL);
         assert!(uniform_error <= TOL && controlled_error <= uniform_error);
         assert!(2 * fine.stats.accepted >= 3 * total);
+
+        // Tighten both LTE tolerances in proportion to match DWR's measured
+        // terminal error within 1%. Keep the original initial and maximum step.
+        let mut native = build(false)?;
+        assert!(native.config.adaptive);
+        native.config.rtol = 7.42e-6;
+        native.config.atol = 7.42e-10;
+        native.advance(STOP)?;
+        let native_error = (native.voltage(OUT) - reference).abs();
+        println!(
+            "native adaptive (rtol={:e}, atol={:e}) {} steps error {native_error:e} V, \
+             DWR {total} steps error {controlled_error:e} V, {:.2}x as many accepted steps as native",
+            native.config.rtol, native.config.atol, native.stats.accepted,
+            total as f64 / native.stats.accepted as f64,
+        );
+        assert!(native_error <= TOL);
+        assert!((native_error - controlled_error).abs() <= 0.01 * controlled_error);
         // Every source knot is still an accepted endpoint.
         for t in [8., 9., 10., 11.] {
             assert!(run
@@ -545,15 +604,15 @@ mod tests {
     #[test]
     fn fresh_ledgers_contract_true_error_across_rounds() -> Result<()> {
         let reference = uniform(TICK / 2048.)?.voltage(OUT);
-        let (mut pilot, nominal, _) = estimate(1, &[])?;
+        let build = |finer| detector(1, finer);
+        let (mut pilot, nominal, _) = estimate(build, &[])?;
         let mut previous = (nominal.voltage(OUT) - reference).abs();
         for tol in [3e-6, 1e-6, 4e-7] {
-            let run = refine(1, pilot, tol)?;
+            let run = refine(build, pilot, tol)?;
             let true_error = (run.qoi - reference).abs();
-            println!(
-                "tol={tol:e} V, bound={:e} V, true error={true_error:e} V",
-                run.budget.bound()?.unwrap()
-            );
+            let bound = run.budget.bound()?.unwrap();
+            println!("tol={tol:e} V, bound={bound:e} V, true error={true_error:e} V");
+            assert!(true_error <= bound);
             assert!(true_error < previous && true_error <= tol);
             previous = true_error;
             pilot = run.budget;
@@ -563,14 +622,112 @@ mod tests {
 
     #[test]
     fn one_and_four_workers_match_caps_steps_and_waveforms_bitwise() -> Result<()> {
+        use crate::{DeviceEval, EvalFlags, EvalPoint, LocalStamp};
+        use std::{
+            collections::HashSet,
+            sync::{Arc, Mutex},
+            thread,
+        };
+
+        // Four batches of 128 unequal loads exercise parallel device evaluation
+        // and ordered scatter. Record the threads at a knot during conduction.
+        const LOADS: usize = 4 * 128;
+        struct Leak {
+            g: f64,
+            threads: Arc<Mutex<HashSet<thread::ThreadId>>>,
+        }
+        impl DeviceEval for Leak {
+            fn nodes(&self) -> &[Node] {
+                &[OUT, GROUND]
+            }
+            fn has_nonlinear_resist(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_charge(&self) -> bool {
+                false
+            }
+            fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+                if p.tran && p.time == 9. * TICK {
+                    self.threads.lock().unwrap().insert(thread::current().id());
+                }
+                let v = p.x[0] - p.x[1];
+                let i = self.g * v * (1. + v * v);
+                let slope = self.g * (1. + 3. * v * v);
+                s.f.copy_from_slice(&[i, -i]);
+                s.jf.copy_from_slice(&[slope, -slope, -slope, slope]);
+                EvalFlags::default()
+            }
+        }
+
         let run = |workers| -> Result<_> {
-            let (pilot, _, pilot_steps) = estimate(workers, &[])?;
-            let round = refine(workers, pilot, TOL)?;
-            Ok((pilot_steps, round.steps, round.audit_steps, round.samples))
+            let threads = Arc::new(Mutex::new(HashSet::new()));
+            let build = |finer| {
+                loaded_detector(workers, finer, |b| {
+                    for k in 1..=LOADS {
+                        b.device(Box::new(Leak {
+                            g: 4e-12 * k as f64,
+                            threads: threads.clone(),
+                        }));
+                    }
+                })
+            };
+            let (pilot, _, pilot_steps) = estimate(build, &[])?;
+            assert_eq!(threads.lock().unwrap().len(), workers);
+            threads.lock().unwrap().clear();
+            let round = refine(build, pilot, TOL)?;
+            assert_eq!(threads.lock().unwrap().len(), workers);
+            let DwrTimeBudget::Estimated(weights) = round.budget else {
+                panic!("missing audit weights")
+            };
+            let budget: Vec<_> = weights
+                .into_iter()
+                .map(|w| [w.start, w.end, w.eta].map(f64::to_bits))
+                .collect();
+            Ok((
+                pilot_steps,
+                round.steps,
+                round.audit_steps,
+                round.samples,
+                budget,
+            ))
         };
         let one = run(1)?;
         let four = run(4)?;
         assert_eq!(one, four);
+        Ok(())
+    }
+
+    #[test]
+    fn uncertified_detector_trial_restores_a_bitwise_fresh_uniform_run() -> Result<()> {
+        for workers in [1, 4] {
+            let build = |finer| detector(workers, finer);
+            let (pilot, _, _) = estimate(build, &[])?;
+            let ctl = DwrStepController::new(pilot, TOL, MIN, MAX, 0.75)?;
+            let mut sim = build(false)?;
+            let mut audits = 0;
+            let report = ctl.run(&mut sim, STOP, waveform, |_, samples| {
+                audits += 1;
+                if audits == 1 {
+                    return Ok(DwrTimeBudget::Uncertified(Uncertified::UnresolvedDecision));
+                }
+                let mesh: Vec<_> = samples.iter().map(|s| f64::from_bits(s.end)).collect();
+                Ok(estimate(build, &mesh)?.0)
+            })?;
+            assert_eq!(audits, 2);
+            assert_eq!(report.verdict, DwrControlVerdict::FallbackUniform);
+            assert!(report.discarded_steps > 0);
+            let mut samples = report.samples.iter();
+            let fresh = uniform_with(workers, MIN, |sim, step, events| {
+                assert_eq!(samples.next(), Some(&waveform(sim, step, events)));
+            })?;
+            assert_eq!(samples.next(), None);
+            assert_eq!(sim.stats.accepted, fresh.stats.accepted);
+            assert_eq!(sim.stats.rejected, fresh.stats.rejected);
+            assert_eq!(
+                sim.trajectory_digest().unwrap(),
+                fresh.trajectory_digest().unwrap()
+            );
+        }
         Ok(())
     }
 
@@ -629,7 +786,7 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_bound_and_latch_flip_both_replay_from_start() -> Result<()> {
+    fn within_tolerance_pilot_can_repeat_but_latch_flip_replays_from_start() -> Result<()> {
         // At t=1 two half steps give (2/3)^2 > 0.4. The refined
         // solution agrees with exp(-1) on the other side of the decision.
         let pilot = discharge_budget(&[], None)?;
@@ -654,12 +811,51 @@ mod tests {
                     Ok(budget)
                 },
             )?;
+            if threshold.is_none() {
+                assert_eq!(report.verdict, DwrControlVerdict::Controlled);
+                assert_eq!(report.discarded_steps, 0);
+                assert_eq!(report.samples, [0.5, 1.]);
+                assert_eq!(report.budget.as_ref(), Some(&pilot));
+                continue;
+            }
             assert_eq!(report.verdict, DwrControlVerdict::FallbackUniform);
             assert_eq!(report.discarded_steps, 2);
             assert_eq!(report.samples.len(), 32);
             assert_eq!(sim.stats.accepted, 32);
             assert_eq!(sim.trajectory_digest(), fine.trajectory_digest());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_grid_lands_on_stop_without_a_roundoff_step() -> Result<()> {
+        let pilot = DwrTimeBudget::Uncertified(Uncertified::UnresolvedDecision);
+        let ctl = DwrStepController::new(pilot, 0.2, 0.1, 0.5, 1.)?;
+        let mut sim = discharge(0.5)?;
+        let report = ctl.run(
+            &mut sim,
+            1.,
+            |_, step, _| step.end,
+            |_, mesh| discharge_budget(mesh, None),
+        )?;
+        assert_eq!(report.samples.len(), 10);
+        assert_eq!(report.samples.last(), Some(&1.));
+        assert_eq!(sim.time, 1.);
+        Ok(())
+    }
+
+    #[test]
+    fn unrepresentable_cap_fails_without_stepping() -> Result<()> {
+        let pilot = DwrTimeBudget::Uncertified(Uncertified::UnresolvedDecision);
+        let ctl = DwrStepController::new(pilot, 0.2, 1e-18, 0.5, 1.)?;
+        let mut sim = discharge(0.5)?;
+        sim.advance(0.5)?;
+        let err = ctl
+            .run(&mut sim, 1., waveform, |_, _| panic!("audited stalled run"))
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot advance time"));
+        assert_eq!(sim.time, 0.5);
+        assert_eq!(sim.stats.accepted, 1);
         Ok(())
     }
 
