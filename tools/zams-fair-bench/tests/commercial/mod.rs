@@ -7,6 +7,10 @@ const BUCK: &str = "pmic_buck_switch";
 const MIXER: &str = "rf_mixer_twotone";
 const BUS: &str = "coupled_bus_rlc";
 const DECKS: [&str; 5] = [MESH, SRAM, BUCK, MIXER, BUS];
+const PEX: &str = "pex_rc_mesh_3d";
+const GRID: &str = "power_grid_emir_mesh";
+const RF: &str = "rf_coupled_rlc_bus";
+const ENGINES: [&str; 3] = [PEX, GRID, RF];
 
 // Analytic fixtures exercise the gates independently of the deck generator.
 // The bad traces preserve coverage, edge count and direction.
@@ -17,9 +21,13 @@ fn trace(name: &str, bad: bool) -> String {
         BUCK => (2400, 24e-6),
         MIXER => (1024, 1e-6),
         BUS => (600, 6e-9),
+        PEX => (200, 2e-9),
+        GRID => (400, 4e-9),
+        RF => (750, 3e-9),
         _ => unreachable!(),
     };
-    let mut csv = String::from("time_s,v(out)\n");
+    let extra = if name == GRID { ",v(bounce)" } else { "" };
+    let mut csv = format!("time_s,v(out){extra}\n");
     for i in 0..=n {
         let t = f64::from(i) / f64::from(n);
         let v = match name {
@@ -43,16 +51,33 @@ fn trace(name: &str, bad: bool) -> String {
             BUS if i >= 217 => 1.,
             BUS if !bad && (60..80).contains(&i) => 0.18,
             BUS => 0.,
+            PEX if i < 33 => 0.,
+            PEX if i < 61 => 0.94,
+            PEX if bad => 0.98,
+            PEX => 1.,
+            GRID if (57..134).contains(&i) => 0.973,
+            GRID if (207..322).contains(&i) => 0.945,
+            GRID => 1.,
+            RF if !bad && (80..110).contains(&i) => 0.2,
+            RF if i < 285 => 0.,
+            RF if i < 335 => 1.18,
+            RF if i < 385 => 0.96,
+            RF => 1.,
             _ => unreachable!(),
         };
-        writeln!(csv, "{},{v}", t * stop).unwrap();
+        if name == GRID {
+            let bounce = if bad { 0. } else { (1. - v) * 0.64 };
+            writeln!(csv, "{},{v},{bounce}", t * stop).unwrap();
+        } else {
+            writeln!(csv, "{},{v}", t * stop).unwrap();
+        }
     }
     csv
 }
 
 fn fixture() -> Fixture {
     let f = Fixture::new();
-    for name in DECKS {
+    for name in DECKS.into_iter().chain(ENGINES) {
         let data = trace(name, false);
         f.write(&format!("{name}-1.csv"), &data);
         f.write(&format!("{name}-4.csv"), data);
@@ -61,10 +86,14 @@ fn fixture() -> Fixture {
 }
 
 fn replay(f: &Fixture) -> Command {
+    replay_suite(f, "commercial")
+}
+
+fn replay_suite(f: &Fixture, suite: &str) -> Command {
     let mut cmd = f.cli();
     cmd.args([
         "--suite",
-        "commercial",
+        suite,
         "--reference",
         "A",
         "--csv",
@@ -150,6 +179,51 @@ fn rejected(cmd: &mut Command, f: &Fixture, reason: &str) {
         reason,
     );
     assert!(!f.0.join("failed.json").exists() && !f.0.join("failed.md").exists());
+}
+
+#[test]
+fn engines_check_deck_identity_and_both_grid_rails() {
+    let f = fixture();
+    let run = || replay_suite(&f, "v0430-engines");
+    failure(run().args(["--netlist", "deck.sp"]), "v0430-engines");
+    let (a, md) = success(&mut run());
+    assert_eq!(a.matches(r#""deck_sha256":"#).count(), 6);
+    assert_eq!(md.matches("| PASS |").count(), 6);
+    assert!(md.contains("55.0000 mV worst IR drop and 35.2000 mV peak ground bounce"));
+    assert!((number(&a, "ground_bounce_mv") - 35.2).abs() < 1e-10);
+    let compare = || {
+        let mut cmd = run();
+        cmd.args(["--baseline-json", "a.json"]);
+        cmd
+    };
+    f.write("a.json", &a);
+    let (b, md) = success(&mut compare());
+    assert_eq!(b.matches("rms_mv_delta").count(), 6);
+    for name in ENGINES {
+        assert!(md.contains(&format!("| {name} | B |")));
+        let file = format!("{name}-1.csv");
+        f.write(&file, trace(name, true));
+        rejected(
+            &mut compare(),
+            &f,
+            &format!("{name} FAIL: A: waveform failed workload envelope"),
+        );
+        f.write(&file, trace(name, false));
+    }
+    let grid = trace(GRID, false);
+    f.write(
+        &format!("{GRID}-4.csv"),
+        grid.replacen(",1,0\n", ",1,0.001\n", 1),
+    );
+    rejected(&mut compare(), &f, "power_grid_emir_mesh FAIL: B: max mV");
+    rejected(compare().args(["--max-mv", "2"]), &f, "RMS mV");
+    f.write(&format!("{GRID}-4.csv"), grid.replace("v(bounce)", "v(g)"));
+    rejected(&mut compare(), &f, "missing signal v(bounce)");
+    f.write(
+        "a.json",
+        a.replace(r#""deck_sha256":""#, r#""deck_sha256":"bad"#),
+    );
+    rejected(&mut compare(), &f, "deck SHA-256 mismatch");
 }
 
 #[test]
@@ -295,6 +369,9 @@ cat "$name-$3.csv" > "$2""#;
             BUCK => 24e-6,
             MIXER => 1e-6,
             BUS => 6e-9,
+            PEX => 2e-9,
+            GRID => 4e-9,
+            RF => 3e-9,
             _ => unreachable!(),
         };
         assert_eq!(tran[2].parse::<f64>().unwrap(), stop);
@@ -311,7 +388,7 @@ cat "$name-$3.csv" > "$2""#;
             assert!(devices.insert(id.to_ascii_lowercase()));
             assert_ne!(fields[1], fields[2]);
             match id.as_bytes()[0] {
-                b'R' | b'L' | b'C' => assert_eq!(fields.len(), 4),
+                b'R' | b'L' | b'C' | b'K' => assert_eq!(fields.len(), 4),
                 b'V' | b'I' if line.contains("pulse(") => assert_eq!(fields.len(), 10),
                 b'V' if line.contains("sin(") => assert_eq!(fields.len(), 6),
                 b'V' => assert!(fields[3].parse::<f64>().is_ok()),
@@ -343,8 +420,40 @@ cat "$name-$3.csv" > "$2""#;
                 (count("v"), count("r"), count("l"), count("c")),
                 (3, 3, 3, 5)
             ),
+            PEX => assert_eq!((count("cg"), count("rz"), count("cz")), (576, 159, 273)),
+            GRID => assert_eq!((count("c"), count("r"), count("i")), (256, 962, 25)),
+            RF => assert_eq!((count("l"), count("k"), count("cx")), (30, 30, 20)),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn engine_regression_limit_reaches_the_final_timed_case() {
+        let f = fixture();
+        f.program("mock", MOCK);
+        let run = || {
+            let mut cmd = f.cli();
+            cmd.args(["--suite", "v0430-engines"])
+                .args(["--reference", "A", "--runs", "1"])
+                .args(["--csv", "A", "1", "{workload}-1.csv"])
+                .args(["--command", "B", "4", "./mock"]);
+            cmd
+        };
+        let (json, _) = success(&mut run());
+        // Baseline medians of 1,000 s, 1,000 s and 1 ns isolate the last row.
+        let key = r#""wall_ms":{"median":"#;
+        let mut parts = json.split(key);
+        let mut baseline = parts.next().unwrap().to_owned();
+        for ms in ["1000000", "1000000", "0.000001"] {
+            let (_, rest) = parts.next().unwrap().split_once(',').unwrap();
+            write!(baseline, "{key}{ms},{rest}").unwrap();
+        }
+        f.write("a.json", baseline);
+        rejected(
+            run().args(["--baseline-json", "a.json", "--max-regression-pct", "5"]),
+            &f,
+            "rf_coupled_rlc_bus FAIL: B: wall time regression",
+        );
     }
 
     #[test]
@@ -392,19 +501,19 @@ cat "$name-$3.csv" > "$2""#;
         let (json, md) = (report.json(), report.markdown());
         assert_eq!(report.json(), json);
         assert_eq!(report.markdown(), md);
-        assert_eq!(json.matches(r#"["A","B"],["B","A"]"#).count(), 6);
-        assert_eq!(json.matches(r#""wall_ms":{"median":"#).count(), 12);
-        assert_eq!(json.matches(r#""paired_speedup":{"median":"#).count(), 6);
-        assert_eq!(json.matches(r#""iqr":"#).count(), 18);
+        assert_eq!(json.matches(r#"["A","B"],["B","A"]"#).count(), 9);
+        assert_eq!(json.matches(r#""wall_ms":{"median":"#).count(), 18);
+        assert_eq!(json.matches(r#""paired_speedup":{"median":"#).count(), 9);
+        assert_eq!(json.matches(r#""iqr":"#).count(), 27);
         assert_eq!(json.matches(r#""codes":"3/3""#).count(), 2);
         assert!(json.contains(r#""suite":"all""#));
         assert!(!json.contains("fair-bench-"));
         assert!(md.contains("Probe `v(x)` at 0.3 V") && md.contains("Probe `v(out)` at 0.97 V"));
         let hash = "424fda919e125eeece0569aa8f07196c5b5d3a01ab5ff646d84b1c9d4c464356";
-        assert_eq!(json.matches(hash).count(), 12);
+        assert_eq!(json.matches(hash).count(), 18);
         assert!(md.contains(&format!("SHA-256 `{hash}`")));
         let mut calls = String::new();
-        for name in std::iter::once("core").chain(DECKS) {
+        for name in std::iter::once("core").chain(DECKS).chain(ENGINES) {
             for threads in [1, 4, 4, 1] {
                 writeln!(calls, "{name} {threads}").unwrap();
             }

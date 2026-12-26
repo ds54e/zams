@@ -5,6 +5,12 @@ use crate::{
     Result,
 };
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GridPeaks {
+    pub drop_mv: f64,
+    pub bounce_mv: f64,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Accuracy {
     pub peak_mv: f64,
@@ -12,6 +18,7 @@ pub(crate) struct Accuracy {
     pub crossing_ps: Option<f64>,
     pub crossings: usize,
     pub codes: Option<usize>,
+    pub grid: Option<GridPeaks>,
 }
 
 impl Accuracy {
@@ -23,6 +30,11 @@ impl Accuracy {
         }
         self.crossings = run.crossings;
         self.codes = run.codes;
+        if let Some(peaks) = run.grid {
+            let grid = self.grid.get_or_insert(peaks);
+            grid.drop_mv = grid.drop_mv.max(peaks.drop_mv);
+            grid.bounce_mv = grid.bounce_mv.max(peaks.bounce_mv);
+        }
     }
 
     pub fn gate(&self, limits: &Limits) -> &'static str {
@@ -71,13 +83,15 @@ fn same_time(a: f64, b: f64) -> bool {
 }
 
 struct Cursor<'a> {
+    column: usize,
     remaining: std::iter::Peekable<std::slice::ChunksExact<'a, f64>>,
     left: &'a [f64],
 }
 
 impl<'a> Cursor<'a> {
-    fn new(wave: &'a Wave) -> Result<Self> {
+    fn new(wave: &'a Wave, column: usize) -> Result<Self> {
         Ok(Self {
+            column,
             remaining: wave.rows().peekable(),
             left: wave.rows().next().ok_or("empty waveform")?,
         })
@@ -94,14 +108,14 @@ impl<'a> Cursor<'a> {
         if t > self.left[0] {
             if let Some(right) = self.remaining.peek() {
                 let fraction = (t - self.left[0]) / (right[0] - self.left[0]);
-                return interpolate(self.left[1], right[1], fraction);
+                return interpolate(self.left[self.column], right[self.column], fraction);
             }
         }
-        Ok(self.left[1])
+        Ok(self.left[self.column])
     }
 }
 
-fn voltage(golden: &Wave, candidate: &Wave) -> Result<Accuracy> {
+fn voltage(golden: &Wave, candidate: &Wave, column: usize) -> Result<Accuracy> {
     let (first, last) = golden.endpoints()?;
     let (a0, a1) = (first[0], last[0]);
     let (first, last) = candidate.endpoints()?;
@@ -112,8 +126,8 @@ fn voltage(golden: &Wave, candidate: &Wave) -> Result<Accuracy> {
 
     // The difference is linear between consecutive knots of the union grid.
     // Its peak is at a knot. Integrate the square exactly on each interval.
-    let mut a = Cursor::new(golden)?;
-    let mut b = Cursor::new(candidate)?;
+    let mut a = Cursor::new(golden, column)?;
+    let mut b = Cursor::new(candidate, column)?;
     let mut peak: f64 = 0.0;
     let mut mean_square = 0.0;
     let (mut previous, mut left) = (a0.min(b0), 0.0);
@@ -167,11 +181,11 @@ fn edges(wave: &Wave, signals: &Signals) -> Result<Vec<Edge>> {
 
 // Absolute sanity checks also apply to the golden waveform. Agreement on a
 // truncated run, a stuck latch or a linear (unmixed) RF output is insufficient.
-fn domain(kind: Workload, wave: &Wave, edges: &[Edge]) -> Result<()> {
+fn domain(kind: Workload, wave: &Wave, edges: &[Edge]) -> Result<Option<GridPeaks>> {
     use Workload::*;
     let (first, last) = wave.endpoints()?;
     if kind == Core {
-        return Ok(());
+        return Ok(None);
     }
     let (_, _, stop) = kind.spec();
     if first[0] != 0. || !same_time(last[0], stop) {
@@ -180,20 +194,25 @@ fn domain(kind: Workload, wave: &Wave, edges: &[Edge]) -> Result<()> {
     let max_gap = match kind {
         Mixer => 8e-9,
         Buck => 1e-7,
+        Pex => 20e-12,
+        Grid => 30e-12,
+        RfBus => 5e-12,
         _ => stop / 16.,
     };
     let mut gaps = wave.rows().zip(wave.rows().skip(1));
     if gaps.any(|(a, b)| b[0] - a[0] > max_gap) {
         return Err("undersampled transient".into());
     }
-    let window = |start, end| {
+    let bounds = |start, end, column: usize| {
         wave.rows()
             .filter(|r| r[0] >= start && r[0] <= end)
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), r| {
-                (lo.min(r[1]), hi.max(r[1]))
+                (lo.min(r[column]), hi.max(r[column]))
             })
     };
+    let window = |start, end| bounds(start, end, 1);
     let (lo, hi) = window(0., last[0]);
+    let mut grid = None;
     let n = edges.len();
     let edge = edges.first().map_or(0., |e| e.time);
     let valid = match kind {
@@ -216,7 +235,7 @@ fn domain(kind: Workload, wave: &Wave, edges: &[Edge]) -> Result<()> {
         Mixer => {
             // Single-sided DFT mean-square volts on a uniform, half-open grid.
             let energy = |bin: f64| -> Result<f64> {
-                let mut cursor = Cursor::new(wave)?;
+                let mut cursor = Cursor::new(wave, 1)?;
                 let (mut re, mut im) = (0., 0.);
                 for i in 0..256 {
                     let t = f64::from(i) / 256.;
@@ -236,11 +255,50 @@ fn domain(kind: Workload, wave: &Wave, edges: &[Edge]) -> Result<()> {
             let xtalk = (0.12..0.25).contains(&a.abs().max(b.abs()));
             n == 1 && xtalk && (80e-12..150e-12).contains(&(edge - 2.05e-9))
         }
+        Pex => {
+            n == 1
+                && (310e-12..340e-12).contains(&edge)
+                && lo > -0.001
+                && hi < 1.001
+                && window(0., 200e-12).1 < 0.001
+                && (0.92..0.96).contains(&window(0., 600e-12).1)
+                && window(1.5e-9, last[0]).0 > 0.999
+        }
+        Grid => {
+            let (ground, bounce) = bounds(0., last[0], 2);
+            grid = Some(GridPeaks {
+                drop_mv: (1. - lo) * 1e3,
+                bounce_mv: bounce * 1e3,
+            });
+            n == 4
+                && (0.50e-9..0.65e-9).contains(&edge)
+                && (1.3e-9..1.4e-9).contains(&edges[1].time)
+                && (2.0e-9..2.15e-9).contains(&edges[2].time)
+                && (3.15e-9..3.3e-9).contains(&edges[3].time)
+                && (0.97..0.975).contains(&window(0., 1.7e-9).0)
+                && (0.94..0.95).contains(&lo)
+                && hi < 1.002
+                && ground > -0.001
+                && (0.032..0.039).contains(&bounce)
+                && (0.015..0.020).contains(&bounds(0., 1.7e-9, 2).1)
+                && window(3.6e-9, last[0]).0 > 0.998
+                && bounds(3.6e-9, last[0], 2).1 < 0.002
+        }
+        RfBus => {
+            let (a, b) = window(2.5e-9, last[0]);
+            n == 1
+                && (1.11e-9..1.16e-9).contains(&edge)
+                && (0.16..0.24).contains(&window(0., 1e-9).1)
+                && (1.15..1.20).contains(&hi)
+                && (0.94..0.98).contains(&window(1.35e-9, 1.56e-9).0)
+                && a > 0.995
+                && b < 1.005
+        }
     };
     if !valid || lo < -0.1 || hi > 3.5 {
         return Err(format!("waveform failed workload envelope ({lo}..{hi} V, {n} edges)").into());
     }
-    Ok(())
+    Ok(grid)
 }
 
 pub(crate) fn compare(
@@ -249,7 +307,11 @@ pub(crate) fn compare(
     signals: &Signals,
     limits: &Limits,
 ) -> Result<Accuracy> {
-    let mut accuracy = voltage(golden, candidate)?;
+    let mut accuracy = voltage(golden, candidate, 1)?;
+    if signals.workload == Workload::Grid {
+        // Enforce both budgets independently on the return rail as well.
+        accuracy.include(voltage(golden, candidate, 2)?);
+    }
     let a = edges(golden, signals)?;
     let b = edges(candidate, signals)?;
     if a.len() != b.len() {
@@ -288,7 +350,7 @@ pub(crate) fn compare(
     }
     accuracy.codes = (total > 0).then_some(total);
     accuracy.check(limits)?;
-    domain(signals.workload, candidate, &b)?;
+    accuracy.grid = domain(signals.workload, candidate, &b)?;
     Ok(accuracy)
 }
 

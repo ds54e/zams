@@ -55,7 +55,15 @@ impl Fixture {
     #[cfg(unix)]
     fn program(&self, name: &str, script: &str) {
         use std::os::unix::fs::PermissionsExt;
-        self.write(name, format!("#!/bin/sh\nset -eu\n{script}\n"));
+        // Keep the writable descriptor out of the test process. A concurrent
+        // fork can otherwise inherit it and make exec fail with ETXTBSY.
+        let status = Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$1" > "$2""#, "sh"])
+            .arg(format!("#!/bin/sh\nset -eu\n{script}\n"))
+            .arg(self.0.join(name))
+            .status()
+            .unwrap();
+        assert!(status.success());
         fs::set_permissions(self.0.join(name), fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

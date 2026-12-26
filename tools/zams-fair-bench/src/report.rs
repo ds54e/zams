@@ -185,7 +185,7 @@ impl Report<'_> {
                 .collect();
             object(&fields)
         }));
-        object(&[
+        let mut fields = vec![
             ("name", quote(&case.name)),
             ("adapter", quote(adapter)),
             ("mode", optional(mode.map(quote))),
@@ -205,7 +205,15 @@ impl Report<'_> {
                 "bit_parity",
                 optional(self.parity(case).as_deref().map(quote)),
             ),
-        ])
+        ];
+        if let Some(hash) = signals.workload.deck_sha256() {
+            fields.push(("deck_sha256", quote(hash)));
+        }
+        if let Some(grid) = a.grid {
+            fields.push(("ir_drop_mv", grid.drop_mv.to_string()));
+            fields.push(("ground_bounce_mv", grid.bounce_mv.to_string()));
+        }
+        object(&fields)
     }
 
     pub fn json(&self) -> String {

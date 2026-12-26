@@ -3,7 +3,9 @@ use crate::Result;
 pub const HELP: &str = "\
 zams-fair-bench [--netlist DECK] ADAPTER... [OPTIONS]
 
-  --suite core|commercial|all Core input (default), five built-in decks, or both
+  --suite core|commercial|v0430-engines|all
+                              Core input (default), five commercial decks,
+                              three engine decks (3D RC, EMIR, RF), or all nine
   --zams EXE                  Run Zams sim with --wave-grid accepted
   --presets cx,ax,mx          Zams presets (default all)
   --threads 1,4,8             Worker counts for each preset and ngspice (default all)
@@ -32,8 +34,8 @@ zams-fair-bench [--netlist DECK] ADAPTER... [OPTIONS]
   --markdown-out FILE         Markdown leaderboard (alias --markdown, default stderr)
 
 Commands and imports are repeatable. Timed core cases require --netlist.
-Commercial decks use v(out) and deck-specific levels. For commercial or all,
-use {workload} in each --csv path, e.g. waves/{workload}.csv.
+Built-in decks use v(out) and deck-specific levels. Include v(bounce) for
+power_grid_emir_mesh. Multi-deck --csv paths must include {workload}.
 Case names include worker counts, e.g. cx-1t, mx-8t, ngspice-klu-4t.
 Every timed process includes setup, parsing, model load, solve and output.
 See README.md for the accuracy contract and external adapter protocol.";

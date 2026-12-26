@@ -47,10 +47,12 @@ impl Signals {
         }
     }
 
-    pub fn names(&self) -> impl Iterator<Item = &String> {
+    pub fn names(&self) -> impl Iterator<Item = &str> {
         std::iter::once(&self.probe)
             .chain(&self.code)
             .chain(&self.bits)
+            .map(String::as_str)
+            .chain((self.workload == Workload::Grid).then_some("v(bounce)"))
     }
 }
 
@@ -79,6 +81,10 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub(crate) fn has_core(&self) -> bool {
+        matches!(self.suite.as_str(), "core" | "all")
+    }
+
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self> {
         let mut plan = Plan {
             suite: "core".into(),
@@ -163,14 +169,21 @@ impl Plan {
         if plan.max_regression_pct.is_some() && plan.baseline_json.is_none() {
             return Err("--max-regression-pct requires --baseline-json".into());
         }
-        if !matches!(plan.suite.as_str(), "core" | "commercial" | "all") {
-            return Err("expected --suite core, commercial or all".into());
+        if !matches!(
+            plan.suite.as_str(),
+            "core" | "commercial" | "v0430-engines" | "all"
+        ) {
+            return Err("expected --suite core, commercial, v0430-engines or all".into());
         }
         let core_flags = ["--netlist", "--code", "--bits", "--threshold-v"];
-        if plan.suite == "commercial"
+        if !plan.has_core()
             && (core_flags.iter().any(|f| seen.contains(*f)) || plan.signals.probe != "v(out)")
         {
-            return Err("commercial supplies its own decks, v(out) probe and thresholds".into());
+            return Err(format!(
+                "{} supplies its own decks, v(out) probe and thresholds",
+                plan.suite
+            )
+            .into());
         }
         if plan.json_path.is_some() && plan.json_path == plan.markdown_path {
             return Err("use distinct report files".into());
@@ -258,7 +271,7 @@ impl Plan {
                 if plan.suite != "core" && !case.path.contains("{workload}") {
                     return Err("suite imports require {workload} in --csv paths".into());
                 }
-            } else if plan.netlist.is_none() && plan.suite != "commercial" {
+            } else if plan.netlist.is_none() && plan.has_core() {
                 return Err("timed cases require --netlist".into());
             }
         }

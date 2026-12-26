@@ -40,6 +40,7 @@ pub(crate) mod rnm;
 mod tick;
 mod transcript;
 mod vpi;
+mod wire_batch;
 use crate::{
     deck::{DeckPlan, LoadedDeck},
     digital::{
@@ -2039,6 +2040,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         "--tick",
         "--mode",
         "--sync",
+        "--wire-format",
         "--netlist",
         "--sv",
         "--veryl",

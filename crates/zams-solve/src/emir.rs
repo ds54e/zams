@@ -1,5 +1,6 @@
 //! Single-pass current moments on the accepted dense trajectory.
 pub mod amg;
+pub use amg::{analyze_emir_self_heating, EmirBranchReport, EmirSelfHeatingReport, EmirWire};
 
 use crate::{voltage, Circuit, DenseStep, Node, Quadratic, Simulator, GROUND};
 

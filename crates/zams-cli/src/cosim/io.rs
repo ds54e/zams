@@ -197,6 +197,7 @@ pub(super) struct RunnerV4 {
 }
 
 const MAX_LINE: usize = 64 * 1024 * 1024;
+pub(super) const MAX_BINARY: usize = (MAX_LINE - PROTOCOL_V4.len() - 1) / 2;
 fn write_frame(output: &mut impl Write, bytes: &[u8]) -> Result<()> {
     const HEX: &[u8] = b"0123456789abcdef";
     let mut line = Vec::with_capacity(PROTOCOL_V4.len() + 2 + 2 * bytes.len());
@@ -249,7 +250,7 @@ fn read_frame(input: &mut impl BufRead, expected: &str, bytes: usize) -> Result<
         .collect()
 }
 
-fn frame_size(bindings: &[Binding]) -> Result<usize> {
+pub(super) fn frame_size(bindings: &[Binding]) -> Result<usize> {
     let mut size = 1 + 8 + 4;
     for binding in bindings {
         size += match binding {
@@ -258,7 +259,7 @@ fn frame_size(bindings: &[Binding]) -> Result<usize> {
             Binding::Real => 9,
             Binding::Norton | Binding::Ee(_) => 41,
         };
-        if size > (MAX_LINE - PROTOCOL_V4.len() - 1) / 2 {
+        if size > MAX_BINARY {
             return Err("V4 frame too large".into());
         }
     }
@@ -271,6 +272,14 @@ fn checked_word(bits: u64, conductance: bool) -> Result<u64> {
         return Err("expected finite V4 binary64 and nonnegative Norton conductance".into());
     }
     Ok(bits)
+}
+
+fn take<const N: usize>(data: &mut &[u8]) -> Result<[u8; N]> {
+    let (bytes, rest) = data
+        .split_first_chunk::<N>()
+        .ok_or("truncated V4 Drive frame")?;
+    *data = rest;
+    Ok(*bytes)
 }
 
 impl RunnerV4 {
@@ -312,6 +321,15 @@ impl RunnerV4 {
         Ok(())
     }
     pub(super) fn sense(&self, output: &mut impl Write, tick: u64, reply: &str) -> Result<()> {
+        let mut frame = Vec::with_capacity(frame_size(&self.inputs)?);
+        frame.push(b'S');
+        frame.extend(tick.to_be_bytes());
+        frame.extend(u32::try_from(self.inputs.len())?.to_be_bytes());
+        self.sense_values(&mut frame, reply)?;
+        write_frame(output, &frame)
+    }
+
+    pub(super) fn sense_values(&self, frame: &mut Vec<u8>, reply: &str) -> Result<()> {
         let mut fields = reply.split(' ');
         let logic = fields.next().unwrap();
         let has_logic = self.inputs.iter().any(|b| matches!(b, Binding::Logic(_)));
@@ -320,10 +338,6 @@ impl RunnerV4 {
             (false, _) => return Err("invalid empty V4 sense placeholder".into()),
             _ => logic.bytes().rev(),
         };
-        let mut frame = Vec::with_capacity(frame_size(&self.inputs)?);
-        frame.push(b'S');
-        frame.extend(tick.to_be_bytes());
-        frame.extend(u32::try_from(self.inputs.len())?.to_be_bytes());
         for &binding in &self.inputs {
             match binding {
                 Binding::Logic(width) => {
@@ -371,19 +385,25 @@ impl RunnerV4 {
         if bits.next().is_some() || fields.next().is_some() {
             return Err("extra V4 sense data".into());
         }
-        write_frame(output, &frame)
+        Ok(())
+    }
+
+    pub(super) fn observe_count(&self) -> usize {
+        self.offer
+            .split_ascii_whitespace()
+            .filter(|s| s.starts_with('#'))
+            .count()
     }
 
     pub(super) fn resolve(&self, input: &mut impl BufRead) -> Result<Vec<Binding>> {
-        let n = self
-            .offer
-            .split_ascii_whitespace()
-            .filter(|s| s.starts_with('#'))
-            .count();
+        let n = self.observe_count();
         if n == 0 {
             return Ok(vec![]);
         }
-        let frame = read_frame(input, "Resolve", 5 + 10 * n)?;
+        Self::parse_resolve(&read_frame(input, "Resolve", 5 + 10 * n)?, n)
+    }
+
+    pub(super) fn parse_resolve(frame: &[u8], n: usize) -> Result<Vec<Binding>> {
         if frame.len() != 5 + 10 * n
             || frame[0] != b'P'
             || u32::from_be_bytes(frame[1..5].try_into()?) as usize != n
@@ -424,21 +444,21 @@ impl RunnerV4 {
         tick: u64,
         resolved: &[Binding],
     ) -> Result<String> {
-        use std::fmt::Write;
         let limit = if resolved.is_empty() {
             frame_size(&self.outputs)?
         } else {
             MAX_LINE
         };
         let frame = read_frame(input, "Drive", limit)?;
-        let mut data = frame.as_slice();
-        fn take<const N: usize>(data: &mut &[u8]) -> Result<[u8; N]> {
-            let (bytes, rest) = data
-                .split_first_chunk::<N>()
-                .ok_or("truncated V4 Drive frame")?;
-            *data = rest;
-            Ok(*bytes)
-        }
+        self.parse_drive(&frame, tick, resolved)
+    }
+
+    pub(super) fn parse_drive(
+        &self,
+        mut data: &[u8],
+        tick: u64,
+        resolved: &[Binding],
+    ) -> Result<String> {
         if take(&mut data)? != *b"D" {
             return Err("expected V4 Drive tag".into());
         }
@@ -449,6 +469,16 @@ impl RunnerV4 {
         if u32::from_be_bytes(take(&mut data)?) as usize != self.outputs.len() {
             return Err("V4 Drive port count mismatch".into());
         }
+        self.drive_values(data, tick, resolved)
+    }
+
+    pub(super) fn drive_values(
+        &self,
+        mut data: &[u8],
+        tick: u64,
+        resolved: &[Binding],
+    ) -> Result<String> {
+        use std::fmt::Write;
         let mut logic = Vec::new();
         let mut words = String::new();
         let mut adc = [String::new(), String::new()];

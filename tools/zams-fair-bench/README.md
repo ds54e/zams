@@ -35,8 +35,18 @@ To check cross-thread reproducibility at zero error, use the release binary abov
   --runs 2 --max-ps 0 --json commercial.json --markdown-out leaderboard.md
 ```
 
-`--suite all` runs the core comparison first, then the five decks in the order
-below. Timed runs of `all` require `--netlist` for the core deck. Custom probes,
+`--suite v0430-engines` selects the last three decks in the table. For example,
+compare Zams against ngspice KLU on one thread with explicit error limits.
+
+```sh
+"$bench" --suite v0430-engines --zams zams --presets cx,ax --threads 1 \
+  --ngspice ngspice --ngspice-modes klu --reference ngspice-klu-1t \
+  --runs 2 --max-mv 0.1 --rms-mv 0.01 --max-ps 0.05 \
+  --json engines.json --markdown-out engines.md
+```
+
+`--suite all` runs core, then the five commercial decks, then the three engine
+decks. Timed runs of `all` require `--netlist` for the core deck. Custom probes,
 timing thresholds, codes and bits apply only to core. Each deck gets its own
 reference waveform, parity checks, alternating pairs and statistics. Voltage
 and timing **error limits** apply to every deck. Set them explicitly for
@@ -49,11 +59,25 @@ comparisons between solvers.
 | `pmic_buck_switch` | 1 V | A 1 MHz switch and catch diode drive an LC filter. One startup crossing. Final ripple in [0.25, 0.45) V peak-to-peak within a 1.8–2.6 V envelope. The last two cycles' extrema differ by less than 20 mV. |
 | `rf_mixer_twotone` | 0.45 V | A diode mixes 10 and 13 MHz tones. Expect 22 crossings, 3 and 23 MHz mean-square voltages in [250, 400) × 10⁻⁶ V² and a 20 MHz second harmonic in [60, 150) × 10⁻⁶ V². |
 | `coupled_bus_rlc` | 0.5 V | Two aggressors switch before the middle line. Its peak absolute crosstalk through 2 ns is in [0.12, 0.25) V. Its single crossing lags the input midpoint at 2.05 ns by [80, 150) ps. |
+| `pex_rc_mesh_3d` | 0.5 V | A 55 Ω driver feeds four 12 × 12 layers with alternating routing directions, staggered vias and coupling capacitance. One far-corner crossing in [310, 340) ps and settling within 1 mV of 1 V from 1.5 ns. |
+| `power_grid_emir_mesh` | 0.98 V | Two bursts of 9 and 16 sinks load 16 × 16 supply and return grids. Four crossings, minimum supply in [0.94, 0.95) V, peak ground bounce in [32, 39) mV and both rails recovered within 2 mV from 3.6 ns. |
+| `rf_coupled_rlc_bus` | 0.5 V | Three lines of ten RLC sections with mutual inductance and capacitive coupling. The middle line sees [0.16, 0.24) V peak crosstalk before switching, crosses once in [1.11, 1.16) ns and rings to [1.15, 1.20) V. |
+
+The harness checks the three engine decks against pinned SHA-256 digests before
+timing. Reports include each `deck_sha256` and baselines must match it. For
+imports the digest identifies the expected deck. Existing `commercial` baselines
+still apply. Generate a new `all` baseline for the nine workloads.
+
+`power_grid_emir_mesh` also requires `v(bounce)` in CSV and RAW files. Both probes monitor
+the loaded corner opposite the pads. Reports give the worst drop from 1 V
+(`ir_drop_mv`) and maximum return voltage (`ground_bounce_mv`). Peak and RMS
+errors each take the worse of the two rails. Crossings use `v(out)`.
 
 All generated decks measure `v(out)`. Each trace must cover zero through the
 specified stop time and stay between −0.1 V and 3.5 V throughout the run.
 The maximum sample gap is 8 ns for the mixer, 100 ns for
-the buck and one sixteenth of the duration for the other decks. The mixer
+the buck, 20 ps for 3D RC, 30 ps for the power grid, 5 ps for the RF bus
+and one sixteenth of the duration for the other decks. The mixer
 uses linear interpolation at 256 equally spaced points on [0, 1 µs) and
 evaluates the selected DFT bins with single-sided energy `2 |X[k] / 256|²`.
 These envelopes check the synthetic circuits' behavior. They are independent

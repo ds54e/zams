@@ -7,7 +7,7 @@ use std::str;
 #[derive(Debug)]
 pub(crate) struct Wave {
     pub input_columns: usize,
-    // Row major, in contract order: time, probe, optional digital signals.
+    // Row major in contract order. Time, probe, then grid return or digital signals.
     data: Vec<f64>,
     width: usize,
 }

@@ -263,6 +263,12 @@ pub(super) fn exchange(
 ) -> Result<()> {
     let dir = Scratch::new()?;
     let mut command = runner.command(&dir, isolated)?;
+    // Transport is local to this stream, outside the checkpoint's peer identity.
+    let controller = session.map.controller.as_ref();
+    let binary_batch = controller.is_some_and(|c| c.binary_batch);
+    if binary_batch {
+        command.args(["--wire-format", "binary-batch"]);
+    }
     // Keep premature EOF even if draining stderr or waiting for exit fails.
     let mut eof = None;
     let result = run(&mut command, Stdio::piped(), |child| {
@@ -277,10 +283,9 @@ pub(super) fn exchange(
         thread::Builder::new().spawn(move || {
             let _ = done.send(forward(stderr, io::stderr(), &last));
         })?;
-        let result = if let Some(controller) = &session.map.controller {
-            controller
-                .layout(session.stop.0)?
-                .exchange(&mut input, output, &mut handle)
+        let result = if let Some(controller) = controller {
+            let layout = controller.layout(session.stop.0)?;
+            layout.exchange(&mut input, output, binary_batch, &mut handle)
         } else {
             sv(limit, &mut input, output, &mut handle)
         };

@@ -118,6 +118,11 @@ impl Sample {
         {
             return Err("probe or threshold mismatch".into());
         }
+        if let Some(hash) = signals.workload.deck_sha256() {
+            if row.string("deck_sha256")? != hash {
+                return Err("deck SHA-256 mismatch".into());
+            }
+        }
         if row.string("accuracy_gate")? != "PASS" {
             return Err("expected passing accuracy gate".into());
         }

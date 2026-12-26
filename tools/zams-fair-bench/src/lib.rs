@@ -98,11 +98,14 @@ impl<'a> Gate<'a> {
 impl Plan {
     fn workloads(&self) -> Vec<Signals> {
         let mut jobs = Vec::new();
-        if self.suite != "commercial" {
+        if self.has_core() {
             jobs.push(self.signals.clone());
         }
-        if self.suite != "core" {
+        if matches!(self.suite.as_str(), "commercial" | "all") {
             jobs.extend(workload::COMMERCIAL.map(Signals::new));
+        }
+        if matches!(self.suite.as_str(), "v0430-engines" | "all") {
+            jobs.extend(workload::ENGINES.map(Signals::new));
         }
         jobs
     }
@@ -164,7 +167,13 @@ impl Plan {
         }
         let scratch = adapter::Scratch::new()?;
         let path = scratch.0.join(format!("{}.sp", workload.spec().0));
-        fs::write(&path, workload.deck())?;
+        let deck = workload.deck();
+        if let Some(expected) = workload.deck_sha256() {
+            if sha256::digest(deck.as_bytes()) != expected {
+                return Err("generated deck SHA-256 mismatch".into());
+            }
+        }
+        fs::write(&path, deck)?;
         self.netlist = Some(path.to_str().ok_or("invalid scratch path")?.into());
         self.run_deck()
     }

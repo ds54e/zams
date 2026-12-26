@@ -16,6 +16,8 @@ Digital simulation
                               Defaults to Xezim or Icarus for SV, Veryl for Veryl, Celox for mixed
   --digital-bin PATH          Compiler or runner (also ZAMS_DIGITAL_BIN)
   --digital-engine interp|jit|auto    Veryl, Celox or cmd execution engine
+  --wire-format hex|binary-batch     Default hex. Binary batches require V4 stdio
+                                     and are forwarded to Veryl, Celox or cmd
   --runner-a2d LIST           Ordered controller input bindings
   --runner-d2a LIST           Ordered controller output bindings
   --mode event|sampled        Event-driven (default) or fixed-period exchanges

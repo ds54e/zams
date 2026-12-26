@@ -23,6 +23,9 @@ impl Report<'_> {
         }
         for (signals, rows) in &self.boards {
             writeln!(out, "\n## {}\n", signals.workload.spec().0).unwrap();
+            if let Some(hash) = signals.workload.deck_sha256() {
+                writeln!(out, "Deck SHA-256 `{hash}`\n").unwrap();
+            }
             self.table(&mut out, signals, rows);
         }
         if p.baseline_json.is_some() {
@@ -107,6 +110,19 @@ impl Report<'_> {
                 self.parity(case).as_deref().unwrap_or("—")
             )
             .unwrap();
+        }
+        if signals.workload == crate::Workload::Grid {
+            out.push_str("\nPeak and RMS errors include both `v(out)` and `v(bounce)`.\n\n");
+            for (case, row) in p.cases.iter().zip(rows) {
+                if let Some(g) = row.accuracy.grid {
+                    writeln!(
+                        out,
+                        "- {} measured {:.4} mV worst IR drop and {:.4} mV peak ground bounce.",
+                        case.name, g.drop_mv, g.bounce_mv
+                    )
+                    .unwrap();
+                }
+            }
         }
         if p.profile {
             out.push_str("\n### Zams profile medians (ms)\n\n| Case | Parse | Model load | Qualify | Build | Solve |\n|---|---:|---:|---:|---:|---:|\n");

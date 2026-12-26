@@ -87,7 +87,7 @@ fn ngspice(
     deck: &Path,
     work: &Path,
     output: &Path,
-    probes: &[String],
+    probes: &[&str],
     mode: &str,
     threads: usize,
 ) -> Result<()> {
@@ -142,7 +142,7 @@ pub(crate) fn measure(plan: &Plan, case: &Case) -> Result<Measurement> {
     let mut cmd = Command::new(&case.path);
     let threads = case.threads.to_string();
     cmd.env("LC_ALL", "C").env("OMP_NUM_THREADS", &threads);
-    let probes: Vec<_> = plan.signals.names().cloned().collect();
+    let probes: Vec<_> = plan.signals.names().collect();
     let output = scratch.0.join(if matches!(case.adapter, Adapter::Command) {
         "wave.csv"
     } else {

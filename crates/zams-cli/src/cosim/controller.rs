@@ -29,6 +29,7 @@ const LEGACY: &str = "ZAMS_COSIM_RUNNER_V3";
 pub(super) struct Controller {
     pub(super) backend: String,
     pub(super) companion: bool,
+    pub(super) binary_batch: bool,
     single_celox_sv: bool,
     check_processes: bool,
     pub(super) program: PathBuf,
@@ -95,8 +96,25 @@ fn mixed(flags: &Flags) -> bool {
     flags.contains_key("--veryl") && sv(flags)
 }
 
+const BINARY_REQUIRES: &str =
+    "--wire-format binary-batch requires a V4 stdio controller (veryl, celox or cmd)";
+
+fn binary_batch(flags: &Flags) -> Result<bool> {
+    match flags.get("--wire-format").map(String::as_str) {
+        None | Some("hex") => Ok(false),
+        Some("binary-batch") => Ok(true),
+        _ => Err("expected --wire-format hex|binary-batch".into()),
+    }
+}
+
 pub(super) fn validate(flags: &Flags) -> Result<()> {
     digital::unified(flags)?;
+    if binary_batch(flags)?
+        && (flags.get("--sync").is_some_and(|s| s == "vpi")
+            || (!requested(flags) && (sv(flags) || flags.contains_key("--digital-backend"))))
+    {
+        return Err(BINARY_REQUIRES.into());
+    }
     if (flags.contains_key("--runner-a2d") || flags.contains_key("--runner-d2a"))
         && !requested(flags)
     {
@@ -157,8 +175,12 @@ pub(super) fn resolve<'a>(
     projects: impl Iterator<Item = &'a PathBuf>,
 ) -> Result<Option<Controller>> {
     let projects: BTreeSet<_> = projects.collect();
+    let binary_batch = binary_batch(flags)?;
     // SV cmd wrappers take the original "-s TOP SOURCES... cosim.sv" argv.
     if !requested(flags) && (projects.is_empty() || sv(flags)) {
+        if binary_batch {
+            return Err(BINARY_REQUIRES.into());
+        }
         return Ok(None);
     }
     let top = flags.get("--top").ok_or("controller requires --top")?;
@@ -199,6 +221,7 @@ pub(super) fn resolve<'a>(
     Ok(Some(Controller {
         backend: backend.to_owned(),
         companion: matches!(backend, "celox" | "veryl"),
+        binary_batch,
         check_processes,
         single_celox_sv: backend == "celox"
             && flags.contains_key("--sv")
@@ -402,6 +425,7 @@ impl RunnerV4 {
         &self,
         input: &mut BufReader<pipe::Input>,
         mut output: impl Write,
+        binary_batch: bool,
         handle: &mut digital::Dispatch<'_>,
     ) -> Result<()> {
         // Peek without consuming. Only EOF after the final Drive is normal.
@@ -418,8 +442,9 @@ impl RunnerV4 {
         }
         self.negotiate(input, &mut output)
             .map_err(crate::outcome::input)?;
+        let mut wire = super::wire_batch::Wire::new(self, binary_batch);
         input.get_mut().arm("V4 Resolve");
-        let resolved = self.resolve(input).map_err(crate::outcome::input)?;
+        let resolved = wire.resolve(input).map_err(crate::outcome::input)?;
         let capture = Capture::default();
         let mut reply: Reply = Some(Box::new(capture.clone()));
         let mut deliver = |line: &str| -> Result<()> { handle(PeerOutput::Line(line), &mut reply) };
@@ -441,11 +466,11 @@ impl RunnerV4 {
         let mut tick = 0;
         loop {
             let senses = dispatch(&format!("ZAMS_COSIM {tick}\n"))?;
-            self.sense(&mut output, tick, &senses)
+            wire.sense(&mut output, tick, &senses)
                 .map_err(|e| format!("V4 Sense at tick {tick}: {e}"))?;
             input.get_mut().arm("V4 Drive");
             expect(input, "Drive")?;
-            let frame = self.drive_frame(input, tick, &resolved)?;
+            let frame = wire.drive_frame(input, tick, &resolved)?;
             let grant = dispatch(&frame)?;
             if tick == self.stop {
                 break;

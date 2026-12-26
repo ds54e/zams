@@ -117,6 +117,18 @@ impl Operator {
         Ok(())
     }
 
+    // rhs -= C x. The stamped diagonal includes the reference edges, and
+    // each coupling contributes to both endpoint rows with opposite signs.
+    fn apply_c(&self, x: &[f64], rhs: &mut [f64]) {
+        for (i, bi) in rhs.iter_mut().enumerate() {
+            let entries = self
+                .a
+                .row_slots(i)
+                .map(|k| (self.a.column_at(k), self.gc[k].c));
+            *bi = crate::linear::compensated_row(entries, x, *bi).0;
+        }
+    }
+
     // Only whole rows move between workers. Reduction trees for inner
     // products are the same fixed trees used by the DC solver.
     fn apply(
@@ -504,15 +516,26 @@ impl<'a> SaAmg<'a> {
         if !all_finite(injection) || !all_finite(history) {
             return Err(NonFinite);
         }
-        let fine = self.fine();
         let mut b = injection.to_vec();
-        for (i, bi) in b.iter_mut().enumerate() {
-            let entries = fine
-                .a
-                .row_slots(i)
-                .map(|k| (fine.a.column_at(k), fine.gc[k].c));
-            *bi = crate::linear::compensated_row(entries, history, *bi).0;
-        }
+        self.fine().apply_c(history, &mut b);
+        self.solve_rhs(injection, b, options, |i, v| alpha * v + history[i])
+    }
+
+    // b already includes the capacitive history. Certify branch currents
+    // against the original injection using the actual nodal derivative.
+    fn solve_rhs(
+        &mut self,
+        injection: &[f64],
+        b: Vec<f64>,
+        options: Options,
+        derivative: impl Fn(usize, f64) -> f64,
+    ) -> Result<Solution> {
+        let n = injection.len();
+        let Options {
+            tol_r,
+            tol_i,
+            max_iters,
+        } = options;
         let scale = norms(&b)?.0;
         let mut x = vec![0.; n];
         let mut r = b.clone();
@@ -558,7 +581,7 @@ impl<'a> SaAmg<'a> {
             };
             if relative_residual <= tol_r {
                 for i in 0..n {
-                    z[i] = alpha * x[i] + history[i];
+                    z[i] = derivative(i, x[i]);
                 }
                 let currents = wire_currents(&self.edges, &x, &z)?;
                 let relative_kcl =
@@ -611,4 +634,485 @@ fn current_defect(
         }
     }
     Ok(worst)
+}
+
+/// One resistive wire. ID indexes [Solution::currents] in the original extraction.
+/// Supply positive density limits in A/m², including any length-dependent Blech derating.
+#[derive(Clone, Copy, Debug)]
+pub struct EmirWire {
+    pub branch_id: usize,
+    pub r0_ohm: f64,
+    /// Nonnegative resistance coefficient in 1/K.
+    pub alpha_r: f64,
+    pub area_m2: f64,
+    pub j_avg_limit: f64,
+    pub j_rms_limit: f64,
+    pub j_peak_limit: f64,
+    pub max_delta_t_k: f64,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct EmirBranchReport {
+    pub branch_id: usize,
+    pub i_avg_a: f64,
+    pub i_rms_a: f64,
+    pub i_peak_a: f64,
+    /// Absolute average, RMS and peak densities in A/m².
+    pub j_a_per_m2: [f64; 3],
+    /// Steady Joule power and rise at the full-window RMS current.
+    pub power_w: f64,
+    pub delta_t_k: f64,
+    pub transient_peak_k: Option<f64>,
+    /// Fractions of the average, RMS, peak and temperature limits, respectively.
+    pub utilization: [f64; 4],
+}
+
+impl EmirBranchReport {
+    pub fn worst_ratio(&self) -> f64 {
+        self.utilization.into_iter().fold(0., f64::max)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct EmirSelfHeatingReport {
+    /// Thermal node order.
+    pub branches: Vec<EmirBranchReport>,
+    /// Violating branch IDs by decreasing worst ratio, then increasing ID.
+    pub violators: Vec<usize>,
+}
+
+const THERMAL_SOLVE: Options = Options {
+    tol_r: 1e-14,
+    tol_i: 1e-6,
+    max_iters: 64,
+};
+
+// Check Picard convergence per wire with no absolute floor that could hide low-power runaway.
+fn heat(
+    grid: &mut SaAmg<'_>,
+    wires: &[EmirWire],
+    mean_square: &[f64],
+    prev: &[f64],
+) -> Result<(Vec<f64>, Vec<f64>)> {
+    // Cache -C T_prev / dt in watts once per interval. Only the Joule
+    // power changes during feedback. Steady state has alpha = 0.
+    let alpha = grid.alpha.ok_or(InvalidInput)?;
+    let mut history = vec![0.; wires.len()];
+    if alpha > 0. {
+        grid.fine().apply_c(prev, &mut history);
+        for h in &mut history {
+            *h *= alpha;
+        }
+    }
+    let mut power: Vec<_> = (0..wires.len())
+        .map(|i| mean_square[i] * wires[i].r0_ohm)
+        .collect();
+    const WINDOW: usize = 128;
+    let mut previous_step = f64::INFINITY;
+    for iter in 0..8 * WINDOW {
+        let rhs = power.iter().zip(&history).map(|(p, h)| p - h).collect();
+        let mut rise = grid
+            .solve_rhs(&power, rhs, THERMAL_SOLVE, |i, t| alpha * (t - prev[i]))?
+            .voltage;
+        let tol = 1e-12 * rise.iter().copied().fold(1., f64::max);
+        let mut step = 0_f64;
+        for (i, w) in wires.iter().enumerate() {
+            if rise[i] < -tol {
+                return Err(NotPositiveDefinite);
+            }
+            rise[i] = rise[i].max(0.);
+            let r = positive(w.r0_ohm * (1. + w.alpha_r * rise[i]))?;
+            let next = mean_square[i] * r;
+            if !next.is_finite() || (mean_square[i] > 0. && next == 0.) {
+                return Err(NonFinite);
+            }
+            let change = (next - power[i]).abs();
+            if change > 1e-14 * next {
+                step = step.max(change);
+            }
+            power[i] = next;
+        }
+        if step == 0. {
+            return Ok((rise, power));
+        }
+        // A gain of 0.85 needs about 187 iterations. Extend the budget only
+        // while the largest outstanding change in watts shrinks. At unit
+        // gain the relative change falls even as power grows without bound.
+        if iter % WINDOW == 0 {
+            if step >= previous_step {
+                return Err(IterationLimit);
+            }
+            previous_step = step;
+        }
+    }
+    Err(IterationLimit)
+}
+
+/// Integrate signed current and squared current by trapezoids over increasing
+/// times (seconds). Select wire currents only, excluding displacement currents.
+/// The measured currents stay fixed during resistance feedback.
+///
+/// Thermal node `i` represents `wires[i]`, with ambient at `wires.len()`. Each
+/// edge needs positive conductance (W/K) and nonnegative heat capacity (J/K).
+/// With heat capacity, also step from ambient by backward Euler using each
+/// interval's mean square. Grade the hotter of steady and transient.
+pub fn analyze_emir_self_heating(
+    wires: &[EmirWire],
+    samples: &[(f64, Solution)],
+    thermal: &[Edge],
+    workers: usize,
+) -> Result<EmirSelfHeatingReport> {
+    use crate::linear::two_sum;
+    let n = wires.len();
+    if n == 0 || samples.len() < 2 || thermal.is_empty() {
+        return Err(InvalidInput);
+    }
+    let mut transient = false;
+    for &(i, j, b) in thermal {
+        if i == j
+            || i as usize > n
+            || j as usize > n
+            || !b.g.is_finite()
+            || b.g <= 0.
+            || !b.c.is_finite()
+            || b.c < 0.
+        {
+            return Err(InvalidInput);
+        }
+        transient |= b.c > 0.;
+    }
+    let first = &samples[0].1;
+    for (time, s) in samples {
+        if !all_finite(&[*time, s.relative_residual, s.relative_kcl])
+            || !all_finite(&s.voltage)
+            || !all_finite(&s.currents)
+        {
+            return Err(NonFinite);
+        }
+        if s.currents.len() != first.currents.len() || s.voltage.len() != first.voltage.len() {
+            return Err(InvalidInput);
+        }
+    }
+    let mut seen = vec![false; first.currents.len()];
+    let mut branches = Vec::with_capacity(n);
+    for w in wires {
+        let densities = [w.j_avg_limit, w.j_rms_limit, w.j_peak_limit];
+        let physical = [w.r0_ohm, w.area_m2, w.max_delta_t_k];
+        let valid = |x: f64| x.is_finite() && x > 0.;
+        if !densities.into_iter().chain(physical).all(valid)
+            || !w.alpha_r.is_finite()
+            || w.alpha_r < 0.
+            || w.branch_id >= seen.len()
+            || seen[w.branch_id]
+        {
+            return Err(InvalidInput);
+        }
+        seen[w.branch_id] = true;
+        branches.push(EmirBranchReport {
+            branch_id: w.branch_id,
+            ..Default::default()
+        });
+    }
+    let duration = positive(samples[samples.len() - 1].0 - samples[0].0)?;
+    // Require a conductive path to ambient in every component even in transient mode.
+    let mut grid = SaAmg::build(n, thermal, 0., workers)?;
+    let mut prev = vec![0.; n];
+    let mut square = vec![0.; n];
+    let mut interval = vec![0.; n];
+    // Compensate both sums and enforce the peak bounds before grading flat traces.
+    let mut tails = vec![[0.; 2]; n];
+    for pair in samples.windows(2) {
+        let dt = positive(pair[1].0 - pair[0].0).map_err(|_| InvalidInput)?;
+        let weight = positive(dt / duration)?;
+        for (i, b) in branches.iter_mut().enumerate() {
+            let a = pair[0].1.currents[b.branch_id];
+            let z = pair[1].1.currents[b.branch_id];
+            let [avg_lo, sq_lo] = &mut tails[i];
+            (b.i_avg_a, *avg_lo) = two_sum(b.i_avg_a, weight * (0.5 * (a + z)) + *avg_lo);
+            b.i_peak_a = b.i_peak_a.max(a.abs()).max(z.abs());
+            interval[i] = 0.5 * (a * a + z * z);
+            (square[i], *sq_lo) = two_sum(square[i], weight * interval[i] + *sq_lo);
+        }
+        if transient {
+            grid.update_alpha(dt.recip())?;
+            (prev, _) = heat(&mut grid, wires, &interval, &prev)?;
+            for (b, &t) in branches.iter_mut().zip(&prev) {
+                b.transient_peak_k = Some(t.max(b.transient_peak_k.unwrap_or(0.)));
+            }
+        }
+    }
+    for (q, b) in square.iter_mut().zip(&mut branches) {
+        b.i_avg_a = b.i_avg_a.clamp(-b.i_peak_a, b.i_peak_a);
+        if q.is_finite() {
+            *q = q.min(b.i_peak_a * b.i_peak_a);
+        }
+    }
+    grid.update_alpha(0.)?;
+    let (rise, power) = heat(&mut grid, wires, &square, &prev)?;
+    for (i, (b, w)) in branches.iter_mut().zip(wires).enumerate() {
+        b.i_rms_a = square[i].sqrt();
+        b.delta_t_k = rise[i];
+        b.power_w = power[i];
+        b.j_a_per_m2 = [b.i_avg_a.abs(), b.i_rms_a, b.i_peak_a].map(|x| x / w.area_m2);
+        let [avg, rms, peak] = b.j_a_per_m2;
+        b.utilization = [
+            avg / w.j_avg_limit,
+            rms / w.j_rms_limit,
+            peak / w.j_peak_limit,
+            rise[i].max(b.transient_peak_k.unwrap_or(0.)) / w.max_delta_t_k,
+        ];
+        if !all_finite(&b.utilization) || (b.i_peak_a > 0. && square[i] == 0.) {
+            return Err(NonFinite);
+        }
+    }
+    let mut bad: Vec<_> = branches.iter().filter(|b| b.worst_ratio() > 1.).collect();
+    bad.sort_unstable_by(|a, b| {
+        b.worst_ratio()
+            .total_cmp(&a.worst_ratio())
+            .then(a.branch_id.cmp(&b.branch_id))
+    });
+    let violators = bad.into_iter().map(|b| b.branch_id).collect();
+    Ok(EmirSelfHeatingReport {
+        branches,
+        violators,
+    })
+}
+
+#[cfg(test)]
+mod heating {
+    use super::*;
+    use crate::emir::analyze_emir_self_heating as analyze;
+    const G: Branch = Branch { g: 1., c: 0. };
+    const W: EmirWire = EmirWire {
+        branch_id: 0,
+        r0_ohm: 1.,
+        alpha_r: 0.01,
+        area_m2: 0.5,
+        j_avg_limit: 1.5,
+        j_rms_limit: 2.,
+        j_peak_limit: 4.,
+        max_delta_t_k: 1.1,
+    };
+
+    fn grid(side: u32, workers: usize) -> (EmirSelfHeatingReport, Matrix, Vec<f64>) {
+        let n = side * side;
+        let mut edges: Vec<_> = (0..n).map(|i| (i, n, G)).collect();
+        for i in 0..n {
+            if i >= side {
+                edges.push((i, i - side, G));
+            }
+            if i % side != 0 {
+                edges.push((i, i - 1, G));
+            }
+        }
+        let resistors = edges.len();
+        edges.extend((0..n).map(|i| (i, n, Branch { g: 0., c: 1. })));
+        let n = n as usize;
+        let wire = |branch_id| EmirWire { branch_id, ..W };
+        let wires: Vec<_> = (0..n).map(wire).collect();
+        let mut solver = SaAmg::build(n, &edges, 0., workers).unwrap();
+        let v: Vec<_> = (0..n).map(|i| 1. + (i % 5) as f64).collect();
+        let g = solver.operators().next().unwrap().clone();
+        let rhs = g.product(&v);
+        // Manufacture V = k v with unit shunt capacitors and nonuniform steps.
+        let stages = [(0., 1., 0., 0.), (1., -1., 1., 1.), (4., 0., 1. / 3., -1.)];
+        let samples = stages.map(|(t, k, alpha, prev)| {
+            solver.update_alpha(alpha).unwrap();
+            let hist: Vec<_> = v.iter().map(|x| -prev * alpha * x).collect();
+            let load: Vec<_> = (0..n)
+                .map(|i| k * rhs[i] + (k - prev) * alpha * v[i])
+                .collect();
+            (t, solver.solve(&load, &hist, THERMAL_SOLVE).unwrap())
+        });
+        edges[..n].iter_mut().for_each(|edge| edge.2.c = 1.);
+        let r = analyze(&wires, &samples, &edges[..resistors], workers).unwrap();
+        (r, g, v)
+    }
+
+    #[test]
+    fn coupled_square_matches_dense_direct() {
+        // Eliminate the feedback analytically: (G - diag(alpha P0)) T = P0.
+        let (r, mut a, v) = grid(17, 1);
+        let p: Vec<_> = v.iter().map(|x| 0.625 * x * x).collect();
+        for (i, q) in p.iter().enumerate() {
+            a.add(i, i, -W.alpha_r * q);
+        }
+        let mut t = vec![0.; a.dim()];
+        Cholesky::factor(&a).unwrap().solve(&p, &mut t);
+        for (i, b) in r.branches.iter().enumerate() {
+            assert!((b.i_avg_a + 0.375 * v[i]).abs() < 1e-12);
+            assert!((b.i_rms_a - p[i].sqrt()).abs() < 1e-12);
+            assert!((b.i_peak_a - v[i]).abs() < 1e-12);
+            assert!((b.delta_t_k - t[i]).abs() < 1e-12);
+            assert!((b.power_w - p[i] * (1. + W.alpha_r * t[i])).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn multilevel_worker_bits() {
+        let reference = grid(96, 1).0;
+        for workers in [4, 8] {
+            let r = grid(96, workers).0;
+            assert_eq!(r, reference);
+            for (a, b) in r.branches.iter().zip(&reference.branches) {
+                let bits = |x: &EmirBranchReport| {
+                    let t = x.transient_peak_k.unwrap();
+                    [x.i_avg_a, x.i_rms_a, x.i_peak_a, x.power_w, x.delta_t_k, t].map(f64::to_bits)
+                };
+                assert_eq!(bits(a), bits(b));
+            }
+        }
+    }
+
+    fn sample(t: f64, i: f64) -> (f64, Solution) {
+        let mut s = SaAmg::build(1, &[(0, 1, G); 4], 0., 1).unwrap();
+        (t, s.solve(&[4. * i], &[0.], Options::default()).unwrap())
+    }
+
+    #[test]
+    fn coupled_heat_capacity_matches_dense_backward_euler() {
+        let wires = [W, EmirWire { branch_id: 1, ..W }];
+        let thermal = [
+            (0, 2, Branch { g: 1., c: 1e-9 }),
+            (2, 1, Branch { g: 1.5, c: 2e-9 }),
+            (1, 0, Branch { g: 0.25, c: 0.5e-9 }),
+        ];
+        let mut s = SaAmg::build(2, &[(0, 2, G), (1, 2, G)], 0., 1).unwrap();
+        let wave = [(0., 1.), (0.4e-9, 1.5), (2e-9, 1.75), (2.25e-9, 2.)]
+            .map(|(t, i)| (t, s.solve(&[i, 0.5], &[0.; 2], Options::default()).unwrap()));
+        let mut prev = [0.; 2];
+        for k in 1..wave.len() {
+            // Direct dense 2x2 solve with linear feedback moved to the diagonal.
+            // C in nJ/K is [[1.5, -0.5], [-0.5, 2.5]] including the shared edge.
+            let h = 1e-9 / (wave[k].0 - wave[k - 1].0);
+            let p = 0.5 * (wave[k - 1].1.currents[0].powi(2) + wave[k].1.currents[0].powi(2));
+            let q = 0.25;
+            let a = 1.25 + 1.5 * h - W.alpha_r * p;
+            let b = -0.25 - 0.5 * h;
+            let d = 1.75 + 2.5 * h - W.alpha_r * q;
+            let x = p + h * (1.5 * prev[0] - 0.5 * prev[1]);
+            let y = q + h * (2.5 * prev[1] - 0.5 * prev[0]);
+            let det = a * d - b * b;
+            let next = [(d * x - b * y) / det, (a * y - b * x) / det];
+
+            // A rising trace exposes every step through the public peak report.
+            let r = analyze(&wires, &wave[..=k], &thermal, 1).unwrap();
+            for i in 0..2 {
+                assert!(next[i] > prev[i]);
+                let error = (r.branches[i].transient_peak_k.unwrap() - next[i]).abs();
+                assert!(error < 1e-12, "step {k}, wire {i}, error {error:e} K");
+            }
+            prev = next;
+        }
+    }
+
+    #[test]
+    fn slow_stable_feedback_reaches_steady_state() {
+        let w = EmirWire { alpha_r: 0.85, ..W };
+        let wave = [sample(0., 1.), sample(1., 1.)];
+        let r = analyze(&[w], &wave, &[(0, 1, G)], 1).unwrap();
+        let expected = 1. / (1. - w.alpha_r);
+        assert!((r.branches[0].delta_t_k - expected).abs() < 1e-12);
+        assert!((r.branches[0].power_w - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn negative_rise_is_clamped_only_within_roundoff() {
+        let wires = [0, 1, 2].map(|branch_id| EmirWire {
+            branch_id,
+            alpha_r: 0.,
+            ..W
+        });
+        let edges = [
+            (0, 3, G),
+            (1, 3, G),
+            (2, 3, G),
+            (0, 1, Branch { g: 1., c: 1. }),
+        ];
+        let mut grid = SaAmg::build(3, &edges, 1., 1).unwrap();
+        // The differential mode of G + C has eigenvalue 5. Drive the
+        // first pair to (-d, d) and set the scale with an independent wire.
+        let mut run = |d, hot| heat(&mut grid, &wires, &[0., 0., hot], &[0., 5. * d, 0.]);
+        for (d, hot) in [(5e-13, 0.), (5e-10, 1e3)] {
+            let (rise, _) = run(d, hot).unwrap();
+            assert_eq!(rise[0], 0.);
+            assert!((rise[1] - d).abs() < 1e-12 * d);
+            assert_eq!(run(4. * d, hot), Err(NotPositiveDefinite));
+        }
+    }
+
+    #[test]
+    fn invalid_thermal_networks_fail_closed() {
+        let wave = [sample(0., 1.), sample(1., 1.)];
+        for c in [-1., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let edge = (0, 1, Branch { c, ..G });
+            assert_eq!(analyze(&[W], &wave, &[edge], 1), Err(InvalidInput));
+        }
+        for edges in [&[][..], &[(0, 0, G)], &[(0, 2, G)]] {
+            assert_eq!(analyze(&[W], &wave, edges, 1), Err(InvalidInput));
+        }
+        let wires = [W, EmirWire { branch_id: 1, ..W }];
+        let floating = [(0, 1, Branch { g: 1., c: 1. })];
+        assert_eq!(
+            analyze(&wires, &wave, &floating, 1),
+            Err(NotPositiveDefinite)
+        );
+    }
+
+    #[test]
+    fn positive_feedback_and_transient_peak() {
+        let run = |i, alpha_r| {
+            let w = EmirWire { alpha_r, ..W };
+            let wave = [sample(0., i), sample(1., i)];
+            let r = analyze(&[w], &wave, &[(0, 1, G)], 1).unwrap();
+            r.branches[0].delta_t_k
+        };
+        assert!(run(1., 0.) < run(2., 0.));
+        assert!(run(2., 0.) < run(2., W.alpha_r));
+        let w = EmirWire { alpha_r: 0.5, ..W };
+        let wave = [(0., 0.), (1., 1.), (3., 1.), (6., 0.)].map(|(t, i)| sample(t, i));
+        let edges = [(0, 1, Branch { g: 1., c: 1. })];
+        let r = analyze(&[w], &wave, &edges, 1).unwrap();
+        let b = &r.branches[0];
+        assert!((b.delta_t_k - 1.).abs() < 1e-12);
+        assert!((b.transient_peak_k.unwrap() - 8. / 7.).abs() < 1e-12);
+        assert_eq!(r.violators, [0]);
+    }
+
+    #[test]
+    fn rank_by_density_then_original_id() {
+        let mut wires = [3, 1, 2, 0].map(|branch_id| EmirWire { branch_id, ..W });
+        wires[1].j_rms_limit = 0.5;
+        wires[2].j_peak_limit = 0.25;
+        let edges = [0, 1, 2, 3].map(|i| (i, 4, G));
+        let wave: Vec<_> = (0..=100).map(|k| sample(k as f64, -1.)).collect();
+        let r = analyze(&wires, &wave, &edges, 1).unwrap();
+        assert_eq!(r.branches[0].j_a_per_m2, [2.; 3]);
+        assert_eq!(r.violators, [2, 1, 0, 3]);
+        wires[0].j_avg_limit = 2.;
+        let r = analyze(&wires, &wave, &edges, 1).unwrap();
+        assert_eq!(r.violators, [2, 1, 0]);
+    }
+
+    #[test]
+    fn invalid_or_unstable_never_signs_off() {
+        let check = |w, g, x| {
+            let mut wave = [sample(0., 1.), sample(1., 1.)];
+            wave[1].1.currents[0] = x;
+            analyze(&[w], &wave, &[(0, 1, Branch { g, ..G })], 1)
+        };
+        for bad in [0., -1., f64::NAN, f64::INFINITY] {
+            assert!(check(EmirWire { r0_ohm: bad, ..W }, 1., 1.).is_err());
+            assert!(check(EmirWire { area_m2: bad, ..W }, 1., 1.).is_err());
+            assert!(check(W, bad, 1.).is_err());
+        }
+        for bad in [f64::NAN, f64::INFINITY, f64::MAX] {
+            assert!(check(EmirWire { alpha_r: bad, ..W }, 1., 1.).is_err());
+            assert!(check(W, 1., bad).is_err());
+        }
+        for alpha_r in [1., 2.] {
+            let runaway = check(EmirWire { alpha_r, ..W }, 1., 1.);
+            assert_eq!(runaway, Err(IterationLimit));
+        }
+    }
 }
