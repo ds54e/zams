@@ -58,6 +58,12 @@ For every nonlinear transient, the report sets `time_resolved` to `false`. Even 
 
 With complete limits, `--peak-basis refined` grades average and RMS integrated on the complete replay and uses the largest peaks seen on either mesh. The report retains `time_resolved: false` and records the choice in machine provenance. The replay allows up to 32 bisections at each start time and 32,768 trial steps in total. If `refinement_capped` is true, average and RMS come from the original mesh and an otherwise passing segment stays `UNKNOWN` even with the flag.
 
+## Transient wire heating
+
+`--solver auto` is the default. Choose `--solver amg` for grounded linear RC grids with independent current sources. Connect pads through resistors to ground in rail-relative coordinates. Transients use TR-BDF2 from DC and require continuous drives. Use `--solver direct` for the voltage source in the opening example.
+
+Add `--self-heating` to `--solver amg` to model resistance feedback from the wire current history. Set `--tcr` in 1/K and `--rth-ambient` in K/W. The default `--max-delta-t 10` limits both steady and peak transient temperature rise to 10 K. With `--json`, inspect `summary.self_heating` for both maxima and the zero-based indices of violating segments. Run `--thermal-audit` separately with `auto` or `direct`.
+
 ## DC thermal audit
 
 ```sh
@@ -73,6 +79,6 @@ In Rust, connect OSDI temperature ports to `CircuitBuilder::thermal_node` and co
 ## EM and thermal signoff
 
 - `zams emir` exits zero only for `PASS`. A measured excess gives `FAIL` even with other unknowns. Missing limits, layer or width, ideal shorts, unavailable RMS or peak currents, and unresolved time dependence prevent a pass. A DC-only deck can establish an average-current violation. Invalid limits files produce `UNKNOWN` with a reason. Duplicate or unrecognized keys, missing units and nonpositive or nonfinite values are invalid.
-- Use original SPEF or DSPF records. Only `--reduction none` is supported. Voltage drop and ground bounce are measurements. The limits file grades wire currents. A missing wire thermal resistance leaves the wire temperature estimate null. Wire heating is one-way. Nonzero wire `tc1` disables the coupled adjoint.
+- Use original SPEF or DSPF records. Only `--reduction none` is supported. Voltage drop and ground bounce are measurements. The limits file grades wire currents. `--rth-wire` gives a one-way heating estimate. Without it or `--self-heating`, the wire temperature estimate is null. Nonzero wire `tc1` disables the coupled adjoint.
 - The builder accepts up to 512 die tiles to leave room for electrical hubs in the automatic LU border. At 100,000 or more unknowns, check `gamma_dim` for the actual border size. A zero value indicates no partition border. Dense connectivity or excessive hubs can still prevent partitioning.
 - The power audit applies only at DC. A `modeled` instance can fail energy balance even when its collector current agrees with an independent reference. HICUM `flsh=1` provides partial dissipation and reports `partial`. Disabled heating and idle ports report `disabled`. A device without a thermal node reports `not modeled`. The latter two have null temperature rise. Only a balanced, fully modeled device can pass the audit.

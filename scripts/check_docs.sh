@@ -229,7 +229,7 @@ for i in range(len(parsed) - 1):
     if parsed[i] <= parsed[i + 1]:
         fail(f"CHANGELOG.md headings not strictly descending: {headings}")
 REQUIRED = set("""
-0.42.0
+0.43.0 0.42.0
 0.41.0 0.40.0 0.39.0 0.38.0 0.37.0 0.36.0 0.35.0 0.34.0 0.33.0 0.32.0 0.31.1 0.31.0 0.30.0 0.28.0 0.26.0 0.24.0 0.23.0 0.22.0 0.21.0 0.20.0 0.19.0 0.18.0 0.17.0 0.16.0 0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
 0.7.0 0.6.2 0.6.1 0.6.0 0.5.2 0.5.1 0.5.0 0.4.3 0.4.2 0.4.1 0.4.0 0.3.0 0.2.0
 """.split())
@@ -691,6 +691,8 @@ for row in table[2:]:
 
 # G6. Check each baseline separately. Missing measurements must stay null.
 data = json.loads(read("docs/benchmarks.json"))
+# The latest measured SAR ADC release stays pinned until the next AWS run.
+sar_version = "0.42.0"
 history = docs[history_page]
 b01 = data["b01"]
 ng = b01["ngspice_47_klu_s"]
@@ -889,7 +891,10 @@ def check_readme_benchmarks(aws, overview):
     release_rows = [line for line in release_summary.splitlines() if line.startswith("|")]
     if release_rows[:len(expected)] != expected:
         fail(f"{notes}: expected four-column SAR ADC table matching README.md")
-    anchor = f"docs/benchmarks.md#v{ver.replace('.', '')}-sky130-11-bit-sar-adc"
+    anchor = f"docs/benchmarks.md#v{sar_version.replace('.', '')}-sky130-11-bit-sar-adc"
+    for page, section in (("README.md", summary), (notes, release_summary)):
+        if f"Zams v{sar_version}" not in section:
+            fail(f"{page}: label the SAR ADC measurements with Zams v{sar_version}")
     for value in (aws["circuit"], aws["platform"], aws["instance"], "8 threads per simulator",
                   "5 conversions (`976.5625 ns`)", "5/5 ngspice ADC codes", f"]({anchor})"):
         if value not in summary:
@@ -915,7 +920,7 @@ def check_aws(aws, version, previous=None):
     modal = version in ("0.41.0", "0.42.0")
     unified = first_unified or version == "0.38.0" or modal or summary_only
     harness = version == "0.36.0" or unified
-    current = version == ver
+    current = version == sar_version
     if (aws["version"] != version or aws["threads"] != {"zams": 8, "ngspice": 8}
             or aws["wall_statistic"] != "unprofiled median" or not aws["cpu_only"]
             or aws["instance"] != "c8a.2xlarge" or aws["reference"] != "ngspice-47 KLU"
@@ -1099,6 +1104,7 @@ for key, expected in {
     "aws_sar_adc_v0390": "332c3f4d06c9acf0bdc21f0e9c109ec978214c6488a577ec385df41f7e9ece71",
     "aws_sar_adc_v0400": "4787e911d90ecc5f36fb5d0409ca897a2d23cafbee75e3f1aefa7d4e0530f61a",
     "aws_sar_adc_v0410": "499d015f79bc3d9e6566debeefe22e0aaf536eae55faac4225782ee42a875724",
+    "aws_sar_adc": "f6869c52b6832e416d32df99e2bce701851e6f51d6485a46e09aa4a3fa14cf7e",
 }.items():
     payload = json.dumps(data[key], sort_keys=True, separators=(",", ":")).encode()
     if hashlib.sha256(payload).hexdigest() != expected:
@@ -1112,7 +1118,7 @@ check_aws(data["aws_sar_adc_v0380"], "0.38.0", data["aws_sar_adc_v0370"])
 check_aws(data["aws_sar_adc_v0390"], "0.39.0", data["aws_sar_adc_v0380"])
 check_aws(data["aws_sar_adc_v0400"], "0.40.0", data["aws_sar_adc_v0390"])
 check_aws(data["aws_sar_adc_v0410"], "0.41.0", data["aws_sar_adc_v0400"])
-check_aws(data["aws_sar_adc"], ver, data["aws_sar_adc_v0410"])
+check_aws(data["aws_sar_adc"], sar_version, data["aws_sar_adc_v0410"])
 
 # Preserve the historical B01 and release comparison tables in the guide.
 for count, wall in ng.items():

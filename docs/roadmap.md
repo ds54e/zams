@@ -5,11 +5,12 @@ depend on passing their checks. Plans can change and carry no dates.
 About 30% of capacity is reserved for fixes. The CLI, schemas and runner
 protocols may evolve before 1.0. No freeze is scheduled.
 
-## v0.43.0
+## v0.44.0
 
-Priorities include sharing immutable `k`-cache entries
-across clock windows, testing parallel windows on larger extracted ADCs
-and evaluating surrogate predictions and dormancy on live circuits.
+Priorities include sharing immutable `k`-cache entries across clock windows
+and testing parallel windows on larger extracted ADCs. We also plan to
+evaluate surrogate predictions on live circuits and test dormancy beyond
+MOS1 6T SRAM arrays.
 Default enablement depends on the [accuracy and timing checks](#under-evaluation).
 
 ## Under evaluation

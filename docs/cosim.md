@@ -162,6 +162,10 @@ All peers use [ZAMS_COSIM_RUNNER_V4](contract.md#runner_v4-wire-protocol).
 Both peers verify the layout digest before Sense. Multiple decks require a
 v0.24-compatible runner with capability `0x10`.
 
+The default stdio transport is `--wire-format hex`. Use `--wire-format binary-batch`
+with Veryl, Celox or a compatible `cmd` runner. The host forwards the option
+to the runner. Both formats use the same layout handshake and checkpoints.
+
 Stdio runners get 300 s for startup and port discovery. During simulation,
 complete frames, DUT output and forwarded stderr renew the 300 s idle budget.
 Protocol probes, writes and final EOF have 5 s deadlines.
@@ -400,9 +404,9 @@ Verilator separately.
 To install companion runners in GitHub Actions, set `cosim-runners`.
 
 ```yaml
-- uses: ds54e/zams/.github/actions/setup-zams@v0.42.0
+- uses: ds54e/zams/.github/actions/setup-zams@v0.43.0
   with:
-    version: v0.42.0
+    version: v0.43.0
     cosim-runners: 'true'
 ```
 

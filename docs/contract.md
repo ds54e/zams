@@ -211,7 +211,7 @@ The recurrence history starts empty after restore.
 External cmd, Veryl and Celox runners must answer `--protocol` with exactly
 `ZAMS_COSIM_RUNNER_V4`, LF and exit status zero. The host invokes `--stdio`
 with `--quantum-fs N` and ordered bindings. Keep logs on stderr and flush
-each line. All peers use the following canonical ASCII layout offer.
+each handshake line and data frame. All peers use the following canonical ASCII layout offer.
 
 ```text
 ZAMS_COSIM_RUNNER_V4 07 1000 0 pad:I:R:64:0000000000000000 up,dn,g,j,c:O:N:320:3d719799812dea11
@@ -234,10 +234,12 @@ with the lowercase SHA-256 hex digest of the offer excluding LF.
 The runner verifies and echoes the digest.
 SV and DPI harnesses and the VPI shim prefix the echo with
 `ZAMS_COSIM_RUNNER_V4 ` to separate it from DUT output. The VPI socket also
-starts with the version on its own line. Every message ends with LF.
+starts with the version on its own line. Each handshake message ends with LF.
 Any disagreement aborts before Sense. Island scheduling keeps the sealed bridge image format unchanged.
 
-Stdio data lines start with `ZAMS_COSIM_RUNNER_V4 `, followed by two
+Both peers must select the same transport for data after the handshake.
+Use [binary batches](#binary-batches) or the default `--wire-format hex`.
+Hex data lines start with `ZAMS_COSIM_RUNNER_V4 `, followed by two
 lowercase hex digits per payload byte and LF. The host limits incoming
 data lines to 64 MiB before LF. Multibyte fields are **big-endian**.
 Tags are single ASCII bytes before hex encoding.
@@ -276,6 +278,39 @@ Reject malformed hex, missing LF, premature EOF, unexpected tags, incorrect
 ticks, counts, types or widths, nonzero padding, trailing bytes and output
 after the last Drive. See the [wire fixtures](../crates/zams-cli/tests/v013_runner_v2_host.rs)
 for complete exchanges including a 129-bit port.
+
+### Binary batches
+
+With `--wire-format binary-batch`, V4 stdio peers exchange raw bytes after
+the ASCII handshake. Each [frame](../tools/zams-cosim-runner-core/src/wire_v4_batch.rs)
+has a 10-byte header, a payload and a 4-byte checksum, with no trailing LF.
+All multibyte fields, including the checksum, are **big-endian**.
+
+| Byte offset | Size in bytes | Field |
+| --- | --- | --- |
+| 0 | 4 | ASCII magic `ZCV4` |
+| 4 | 1 | Format version `0x01` |
+| 5 | 1 | Frame kind |
+| 6 | 4 | u32 payload length N in bytes, excluding header and checksum (maximum 33,554,421) |
+| 10 | N | Payload for the specified kind |
+| 10 + N | 4 | IEEE CRC-32 over the header and payload, stored as a u32 (reflected polynomial `0xedb88320`, initial value and final XOR `0xffffffff`) |
+
+| Kind | Payload |
+| --- | --- |
+| `0x01` Sense, `0x02` Drive | One u64 tick followed by one value list |
+| `0x03` Sense batch, `0x04` Drive batch | A u8 count (1–128), then one u64 tick and one value list per entry. Ticks must increase strictly. |
+| `0x05` Checkpoint | Version byte `0x03`, u64 tick, Sense list, then Drive list |
+| `0x80` Extension | One negotiated observation or snapshot frame in its original V4 bytes, including the tag |
+
+Each list starts with a one-byte value count for 0–254 values. For 255 or
+more, write `0xff` followed by the full unsigned 24-bit count. Use the same
+`L`, `R` and `N` tags and value encodings as above. Each tick must also fit
+the hex transport's size limit.
+
+The CLI sends a one-tick Sense batch per grant. Reply with a one-tick Drive
+batch for the same tick, or an observed Drive in an extension frame when
+observation is enabled. The CLI validates the entire reply, including the
+CRC-32, before granting the next tick.
 
 ### Paired RNM accuracy
 

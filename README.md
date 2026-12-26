@@ -25,13 +25,13 @@ Look for a 1 V divider output and about 0.63 V on the capacitor after 1 µs. Nex
 
 ## Release scope
 
-Zams v0.42.0 is pre-1.0. CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
+Zams v0.43.0 is pre-1.0. CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
-See the [release notes](.github/release-notes/v0.42.0.md) for solver changes, [AC design sensitivity](docs/sensitivity.md#design-sensitivities) and co-simulation updates. The [changelog](CHANGELOG.md) covers earlier releases.
+The [release notes](.github/release-notes/v0.43.0.md) cover transient solver choices (`--sparse-lu-mode` and `--ordering-policy`), RF power sweeps, EM/IR self-heating and binary batches for co-simulation. The [changelog](CHANGELOG.md) covers earlier releases.
 
 ## Benchmarks
 
-**SKY130 11-bit SAR ADC** · 5 conversions (`976.5625 ns`) · AWS EC2 `c8a.2xlarge` · 8 threads per simulator
+**SKY130 11-bit SAR ADC** · Zams v0.42.0 · 5 conversions (`976.5625 ns`) · AWS EC2 `c8a.2xlarge` · 8 threads per simulator
 
 | Case | ngspice-47 | Zams | Speedup |
 | --- | ---: | ---: | ---: |
@@ -73,7 +73,7 @@ Both presets match 5/5 ngspice ADC codes on each extraction. Full-RC maximum edg
 
 ## Working with Zams
 
-For an agent, start with [llms.txt](llms.txt) or its [release copy](https://raw.githubusercontent.com/ds54e/zams/v0.42.0/llms.txt).
+For an agent, start with [llms.txt](llms.txt) or its [release copy](https://raw.githubusercontent.com/ds54e/zams/v0.43.0/llms.txt).
 See [Contributing](CONTRIBUTING.md) to report a problem or run the checks.
 
 Licensed under [Apache-2.0](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)

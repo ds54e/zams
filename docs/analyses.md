@@ -172,6 +172,7 @@ With a 1 MHz LO, `zams hb --netlist rf_mixer.sp --probe 'v(out)' --pac 100k` giv
 | --- | --- |
 | RFIC studies | [`study rfic PLAN.json`](schemas.md#rfic-study-plans) grades two-port gain, noise, stability, linearity and power amplifier efficiency across corners |
 | HB | Set `.hb FUND K` or `--fund HZ --harmonics K`. Increase K to check convergence. For shooting double `--samples` from 64 |
+| HB power sweep | Use `--drive-amplitudes` with increasing positive peak voltages and `--drive-source` to select the SIN source. The [diode amplifier example](../.github/release-notes/v0.43.0.md#rf-power-sweeps) reports gain, HD2, HD3, THD and input P1dB in peak volts |
 | P1dB | `rf --netlist amp.sp --f1 1e9 --rs 50 --rl 50 --p1db`. Bracket port 2 compression with `--start-dbm`, `--stop-dbm` and `--step-db`. Add `--engine qphb --fund2 1.01e9` to compare single-tone and equal-power two-tone drive |
 | IP3 | Use `--ip3 1.01e9` with the same ports. Shooting (default) and HB report F1. QPHB checks both IM3 sides to 0.1 dB at K+2 and double grid density, then extrapolates IIP3 to zero drive. IP3 alone supports `--report summary` |
 | QPNOISE | `hb --tones 1e6,1.1e6 --probe 'v(out)' --pnoise 1003,2003` reports total output PSD. Requires a stable common period within the mesh budget. Avoid DC translations with `--flicker` |

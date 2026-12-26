@@ -2,6 +2,17 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## 0.43.0 (2026-12-26)
+
+- **Transient solves.** `zams sim --sparse-lu-mode cross-stage|full|stale-lu-gmres` controls factor reuse. Choose `--ordering-policy amd|auto-pex|nd` independently. On eligible PEX networks, `auto-pex` selects nested dissection only when symbolic fill drops by more than 10% versus AMD. When the solver API speculatively skips Newton refactorization, its error bound covers a single linear solve. Check trajectory error separately.
+- **RF power sweeps.** `zams hb --drive-amplitudes` sweeps a SIN voltage source selected with `--drive-source`. Harmonic balance recycles a GCRO-DR subspace between levels and reports gain, HD2, HD3 and THD at each level. The first 1 dB gain drop gives input P1dB in peak volts.
+- **EM and IR drop.** `zams emir --solver auto|direct|amg` adds smoothed aggregation algebraic multigrid (SA-AMG) for grounded RC grids. Use `--solver amg --self-heating` to check steady and transient wire temperature rise.
+- **Co-simulation.** `zams cosim --wire-format hex|binary-batch` enables binary batches with compatible V4 stdio runners. Hex remains the default.
+- **Yield and device models.** High-sigma analysis uses defensive mixture importance sampling to estimate the chance of failing any of several specifications. The solver batches eight Monte Carlo transients on a shared time grid and adds 8-lane SIMD evaluators for reduced FinFET and RF compact models.
+- **Interconnects.** Reduce passive RLC networks with SPRIM and audit or project sampled Touchstone data for up to 256 ports. Modal RC reduced-order model (ROM) certificates check passivity and step response.
+- **Power and memory.** The solver API certifies fixed-clock PMIC load-step envelopes. For 6T SRAM arrays, it folds dormant MOS1 cells into shared bitline loads and replays intervals that fail validation.
+- **Benchmarks and guides.** The standalone [fair benchmark harness](tools/zams-fair-bench) pairs timings with waveform accuracy checks. The [pre-1.0 guides](README.md#guides) now share a task index with [llms.txt](llms.txt). See the [release notes](.github/release-notes/v0.43.0.md) for examples and limits.
+
 ## 0.42.0 (2026-12-26)
 
 - [Five SKY130 SAR ADC conversions](docs/benchmarks.md#v0420-sky130-11-bit-sar-adc) on AWS `c8a.2xlarge` at 8 threads took 55.628 s (`ax`, 9.80× ngspice-47 KLU) and 16.494 s (`mx`, 33.06×) on Full-RC. C-only took 39.084 s (9.20×) and 16.242 s (22.13×). All four runs matched 5/5 codes and retained the v0.41.0 trajectories at 0 ULP.
