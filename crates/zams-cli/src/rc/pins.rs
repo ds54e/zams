@@ -87,6 +87,7 @@ pub(crate) struct PinBindings<'a> {
     pub(crate) has_bjt: bool,
     pending_globals: BTreeMap<String, String>,
     dspf_ground: Option<&'a str>,
+    floating_return: Option<&'a Pin>,
     divider: char,
 }
 
@@ -140,6 +141,17 @@ impl Network {
     }
 
     pub(super) fn map_pin_names(&mut self) -> Result<()> {
+        // Interning has already folded case. Distinct return spellings may
+        // also have collapsed to zero before a driven return is resolved.
+        if let Some(ports) = &self.formal_ports {
+            let mut seen = BTreeSet::new();
+            for &id in ports {
+                if !seen.insert(id) && !crate::front::is_spice_ground(self.names.name(id)) {
+                    let name = literal(self.names.name(id), self.divider.unwrap_or('/'));
+                    return Err(format!("duplicate DSPF formal pin {name}").into());
+                }
+            }
+        }
         #[derive(Clone, Copy, PartialEq)]
         enum Mapping {
             Raw,
@@ -244,29 +256,80 @@ impl Network {
         parent
     }
 
+    fn ground_net(&self, name: &str) -> bool {
+        crate::front::is_spice_ground(name) || self.dspf_ground.as_deref() == Some(name)
+    }
+
     // A root may be mentioned only as metadata or as a coupling endpoint.
     // Only a conductive path keeps omitted deck pins on the extracted net.
     pub(super) fn index_detached_roots(&mut self) {
         let mut parent = self.resistor_roots(&self.boundary_shorts);
         let divider = self.divider.unwrap_or('/');
+        let canonical = Self::canonical_node(&self.aliases);
         for pin in &self.pins {
-            if crate::front::is_spice_ground(&pin.net)
-                || self.dspf_ground.as_ref() == Some(&pin.net)
-            {
-                continue;
-            }
-            if self.names.get(&pin.net).is_some_and(|&root| {
-                super::find(&mut parent, root) == super::find(&mut parent, pin.node)
+            let ground = self.ground_net(&pin.net);
+            let owner = if ground { "0" } else { &pin.net };
+            if self.names.get(owner).is_some_and(|&root| {
+                super::find(&mut parent, canonical(root)) == super::find(&mut parent, pin.node)
             }) {
                 continue;
             }
-            let root = if pin.internal_net(divider) {
+            let root = if ground {
+                Cow::Borrowed("0")
+            } else if pin.internal_net(divider) {
                 hierarchy_path(&pin.net, divider)
             } else {
                 component(&pin.net, divider)
             };
             self.detached.insert(root.into_owned());
         }
+    }
+
+    // A return can run to a host pad, including a separately stamped RF
+    // port or controlled source. Look for an independent contact on the
+    // original selected cards, before rebinding creates new uses of the tap.
+    fn floating_return(&self, lines: &[&SpiceLine], names: &[&str]) -> Option<&Pin> {
+        if !self.detached.contains("0") {
+            return None;
+        }
+        let mut parent = self.resistor_roots(&self.boundary_shorts);
+        let mut floating = vec![false; parent.len()];
+        for pin in self.pins.iter().filter(|pin| self.ground_net(&pin.net)) {
+            floating[super::find(&mut parent, pin.node) as usize] = true;
+        }
+        let mut contacts = HashMap::new();
+        for (i, &name) in names.iter().enumerate() {
+            let root = super::find(&mut parent, i as u32) as usize;
+            if !floating[root] {
+                continue;
+            }
+            // A qualified internal node may only appear inside the child.
+            let key = self
+                .circuit_aliases
+                .get(&(i as u32))
+                .map_or(name, String::as_str);
+            if key == "0" || zams_solve::spice_terminal_instance(key).is_some() {
+                floating[root] = false;
+            } else {
+                contacts.insert(name, root);
+            }
+        }
+        for line in lines {
+            let (_, args) = split(&line.text);
+            let Ok(fields) = crate::front::comma_fields(args) else {
+                continue;
+            };
+            for field in fields {
+                for node in crate::front::terminal_fields(field) {
+                    if let Some(&root) = contacts.get(node.to_ascii_lowercase().as_str()) {
+                        floating[root] = false;
+                    }
+                }
+            }
+        }
+        self.pins.iter().find(|pin| {
+            self.ground_net(&pin.net) && floating[super::find(&mut parent, pin.node) as usize]
+        })
     }
 
     // Check flattened terminals before TICER or device folding can hide a
@@ -277,11 +340,27 @@ impl Network {
         }
         for e in deck.elements() {
             for (index, node) in e.nodes.iter().enumerate() {
-                if self.detached.contains(node) {
+                if node != "0" && self.detached.contains(node) {
                     return Err(format!(
                         "unmapped deck pin {}:{} on extracted net {}: list all pins or connect the net root to the extracted resistance network",
                         crate::spice_spelling(&e.name), index + 1, crate::spice_spelling(node)
                     ).into());
+                }
+            }
+        }
+        // Even a fully enumerated net can be split into disconnected
+        // islands. No original deck terminal remains to flag that case.
+        if self.pins.len() > 1 {
+            let mut parent = self.resistor_roots(&self.boundary_shorts);
+            let mut components = HashMap::new();
+            for pin in self.pins.iter().filter(|pin| !self.ground_net(&pin.net)) {
+                let root = super::find(&mut parent, pin.node);
+                if *components.entry(&pin.net).or_insert(root) != root {
+                    return Err(format!(
+                        "disconnected extraction pin {}:{} on net {}",
+                        pin.instance, pin.terminal, pin.net
+                    )
+                    .into());
                 }
             }
         }
@@ -334,7 +413,7 @@ impl Network {
         if let Some(net) = self
             .detached
             .iter()
-            .find(|net| builder.existing_node(net).is_some())
+            .find(|net| net.as_str() != "0" && builder.existing_node(net).is_some())
         {
             return Err(format!(
                 "unmapped deck terminal on extracted net {}",
@@ -378,8 +457,10 @@ impl Network {
                 .is_some_and(|name| name.starts_with('q'));
             pins.entry(path).or_default().push(pin);
         }
+        let names = self.ordered_names();
         PinBindings {
-            names: self.ordered_names(),
+            floating_return: self.floating_return(lines, &names),
+            names,
             pins,
             taps,
             global_names: BTreeSet::new(),
@@ -389,6 +470,27 @@ impl Network {
             divider,
         }
     }
+}
+
+// The general card tokenizer coalesces commas and whitespace. An empty
+// position must not shift a pin onto its neighbor during rebinding.
+fn check_pin_list(mut args: &str, fields: &[&str], mut count: usize, instance: &str) -> Result<()> {
+    for &field in fields {
+        if count == 0 {
+            break;
+        }
+        let group = field.strip_prefix('(').and_then(|s| s.strip_suffix(')'));
+        let Some(rest) = args.strip_prefix(field) else {
+            return Err(format!("missing deck terminal on {instance}").into());
+        };
+        if group.is_some_and(|s| s.split(',').any(|pin| pin.trim().is_empty())) {
+            return Err(format!("missing deck terminal on {instance}").into());
+        }
+        count = count.saturating_sub(crate::front::terminal_fields(field).count());
+        let rest = rest.trim_start();
+        args = rest.strip_prefix(',').unwrap_or(rest).trim_start();
+    }
+    Ok(())
 }
 
 impl PinBindings<'_> {
@@ -491,8 +593,11 @@ impl PinBindings<'_> {
         };
         // Keep byte ranges into the original card so parameter expressions,
         // waveform arguments and comments after the terminals survive intact.
-        let mut words = crate::front::comma_fields(args)?
-            .into_iter()
+        let fields = crate::front::comma_fields(args)?;
+        let mut words = fields
+            .iter()
+            .copied()
+            .filter(|s| kind != b'x' || !s.eq_ignore_ascii_case("params:"))
             .flat_map(crate::front::terminal_fields);
         let count = match kind {
             b'x' => formals.ok_or("missing extraction cell ports")?.len(),
@@ -535,6 +640,15 @@ impl PinBindings<'_> {
             b'r' | b'c' | b'l' | b'd' | b'v' | b'i' | b'b' | b'h' | b'f' | b'p' => 2,
             _ => return Err(format!("unsupported extraction instance {instance}").into()),
         };
+        if args.contains([',', '(']) {
+            // E/G control operands may instead be expressions or options.
+            let positional = if matches!(kind, b'e' | b'g') {
+                2
+            } else {
+                count
+            };
+            check_pin_list(args, &fields, positional, instance)?;
+        }
         let mut terminals: Vec<_> = words.by_ref().take(count).collect();
         if matches!(kind, b'e' | b'g') {
             let (p, n, tail) = crate::cards::positional_pair(args);
@@ -607,6 +721,20 @@ impl PinBindings<'_> {
             let actual = terminals.get(index).ok_or("missing deck terminal")?;
             let new = self.names[pin.node as usize];
             let net = literal(&pin.net, divider);
+            // A tap is spliced into a card and must survive as one terminal.
+            if new.contains('=') || crate::front::terminal_fields(new).next() != Some(new) {
+                return Err(format!("invalid extraction tap {new:?} for {instance}:{term}").into());
+            }
+            // SPICE resolves 0 and GND before formal substitution. Rewriting
+            // such an actual would silently bypass the extracted return.
+            if formals.is_some()
+                && crate::front::is_spice_ground(term)
+                && !crate::front::is_spice_ground(new)
+            {
+                return Err(
+                    format!("cannot rebind ground formal {instance}:{term} to {new}").into(),
+                );
+            }
             let ground = |s: &str| {
                 s == "0"
                     || s.eq_ignore_ascii_case("gnd")
@@ -679,6 +807,13 @@ impl PinBindings<'_> {
         }
         if let Some(instance) = self.pins.keys().next() {
             return Err(format!("unresolved extraction instance {instance}").into());
+        }
+        if let Some(pin) = self.floating_return {
+            return Err(format!(
+                "extraction pin {}:{} has no conductive path to ground or a host return",
+                pin.instance, pin.terminal
+            )
+            .into());
         }
         Ok(())
     }

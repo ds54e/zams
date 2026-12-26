@@ -58,16 +58,18 @@ pub(crate) fn passive_fields<'a>(
     Ok((fields, Some(rhs)))
 }
 
+fn initial_parameter(env: &ScopedEnv, name: &str) -> Result<f64> {
+    // The expression lexer treats NaN and infinity as identifiers.
+    // A declared parameter of the same name still takes precedence.
+    if matches!(name, "nan" | "inf" | "infinity") && !env.contains_key(name) {
+        return Err(format!("non-finite value {name}").into());
+    }
+    lookup(env, name)
+}
+
 pub(super) fn inline_value(rhs: &str, scope: &Scope, key: DrawKey) -> Result<f64> {
     let expr = scope.expressions.parse(rhs, key.named("ic"))?;
-    eval_constant(expr, rhs, &mut |name| {
-        // The expression lexer treats NaN and infinity as identifiers.
-        // A declared parameter of the same name still takes precedence.
-        if matches!(name, "nan" | "inf" | "infinity") && !scope.env.contains_key(name) {
-            return Err(format!("non-finite value {name}").into());
-        }
-        lookup(&scope.env, name)
-    })
+    eval_constant(expr, rhs, &mut |name| initial_parameter(&scope.env, name))
 }
 
 // Keep the startup choice with the selected numeric window. Only an
@@ -211,6 +213,24 @@ fn value_end(fields: &[&str]) -> usize {
     fields.len()
 }
 
+// Substituting a draw as scientific notation can turn adjacent operands
+// into a different number, e.g. 1{...} into 11e0 or {...}2 into 1e02.
+fn check_draw_groups(mut rhs: &str) -> Result<()> {
+    while let Some(i) = rhs.find(['{', '\'', '"']) {
+        let (before, group) = rhs.split_at(i);
+        let end = group_end(group).ok_or("unclosed expression or string")?;
+        rhs = group[end..].trim_start();
+        if before
+            .trim_end()
+            .ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ')'))
+            || rhs.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '.' | '{' | '\''))
+        {
+            return Err("missing operator next to grouped value".into());
+        }
+    }
+    Ok(())
+}
+
 // Keep every assignment, including repeated targets on the same card. The
 // native .ic grammar also accepts bare nodes and an omitted '='.
 pub(super) fn assignments(
@@ -222,11 +242,14 @@ pub(super) fn assignments(
 ) -> Result<()> {
     targets(cmd, args, |node, rhs| {
         let draw = key.named(&format!("v({node})"));
+        let eval = |s: &str, key| constant(s, Some(key), &mut |name| initial_parameter(env, name));
         // Keep the existing per-group statistical draw keys for .ic.
         let volts = if cmd == ".ic" && statistical_expression(&rhs) {
-            group_values(&rhs, env, draw).and_then(|s| value(&s, env, draw))
+            check_draw_groups(&rhs)
+                .and_then(|()| group_values_with(&rhs, draw, eval))
+                .and_then(|s| eval(&s, draw))
         } else {
-            value(&rhs, env, draw)
+            eval(&rhs, draw)
         }
         .map_err(|e| format!("invalid {cmd} value for V({node}): {e}"))?;
         visit(node, volts)
@@ -330,6 +353,11 @@ impl Voltages {
     fn warnings(&self) -> Result<Vec<String>> {
         let mut warnings = Vec::new();
         for (name, node) in &self.0 {
+            // UIC discards Newton hints before the circuit checks them.
+            // Check the resolved target here, including grounded formals.
+            if let Some(guess) = node.nodeset.first().filter(|_| is_spice_ground(name)) {
+                return Err(located_at(guess.source.as_ref(), "cannot seed ground").into());
+            }
             for (cmd, settings) in [(".ic", &node.ic), (".nodeset", &node.nodeset)] {
                 if let [first, other] = settings.as_slice() {
                     let mut message = format!(
