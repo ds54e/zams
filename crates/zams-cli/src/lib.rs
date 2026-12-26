@@ -19,6 +19,7 @@ pub mod pdk_install;
 pub mod phase_counters;
 pub mod publish;
 pub mod rnm_check;
+pub mod rpc_core;
 pub mod source_text;
 pub mod vams;
 pub mod xwf2;
