@@ -2,8 +2,10 @@
 //! Both branch currents of a two-port point into the line.
 #[path = "tline/checkpoint.rs"]
 mod checkpoint;
+#[path = "tline/window.rs"]
+mod window;
 use super::*;
-use std::{ops::Range, sync::Mutex};
+use window::Window;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Tline {
@@ -148,84 +150,11 @@ impl Line {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Endpoint {
     time: f64,
     left: [f64; 2],
     right: [f64; 2],
-}
-
-// Snapshots retain a slice of an append-only log. The leading trajectory
-// extends it in place. A diverging writer detaches once, and ordinary pruning
-// compacts only after enough entries expire to pay for copying the live slice.
-#[derive(Clone, Debug)]
-struct Window<T> {
-    log: Arc<Mutex<Vec<T>>>,
-    range: Range<usize>,
-}
-
-impl<T> Default for Window<T> {
-    fn default() -> Self {
-        Self {
-            log: Default::default(),
-            range: 0..0,
-        }
-    }
-}
-
-impl<T: Copy> Window<T> {
-    fn read<R>(&self, f: impl FnOnce(&[T]) -> R) -> R {
-        f(&self.log.lock().unwrap()[self.range.clone()])
-    }
-
-    fn push(&mut self, value: T) {
-        let compact = self.range.start > self.range.len();
-        if compact && self.try_compact_and_push(value) {
-            return;
-        }
-        let mut log = self.log.lock().unwrap();
-        if self.range.end != log.len() || compact {
-            let mut live = log[self.range.clone()].to_vec();
-            drop(log);
-            live.push(value);
-            self.range = 0..live.len();
-            self.log = Arc::new(Mutex::new(live));
-        } else {
-            log.push(value);
-            self.range.end += 1;
-        }
-    }
-
-    fn try_compact_and_push(&mut self, value: T) -> bool {
-        #[cfg(test)]
-        if tests::BASELINE.get() {
-            return false;
-        }
-        // Only probe ownership at the compaction threshold. A snapshot may
-        // still need the expired prefix, or have appended beyond our end.
-        let Some(log) = Arc::get_mut(&mut self.log) else {
-            return false;
-        };
-        let log = log.get_mut().unwrap();
-        log.copy_within(self.range.clone(), 0);
-        log.truncate(self.range.len());
-        log.push(value);
-        self.range = 0..log.len();
-        true
-    }
-}
-
-// Pruning leaves the next arrival near the front. Larger time steps can
-// cross many arrivals, so keep the logarithmic search beyond the head.
-fn history_partition<T>(values: &[T], before: impl Fn(&T) -> bool) -> usize {
-    #[cfg(test)]
-    if tests::BASELINE.get() {
-        return values.partition_point(before);
-    }
-    let (head, tail) = values.split_at(values.len().min(3));
-    head.iter()
-        .position(|v| !before(v))
-        .unwrap_or_else(|| head.len() + tail.partition_point(before))
 }
 
 #[derive(Default, Clone, Debug)]
@@ -263,10 +192,15 @@ impl LineHistory {
         if self.last.as_ref().is_some_and(&before) {
             return (self.last, None);
         }
-        self.samples.read(|samples| {
-            let (lo, hi) = samples.split_at(history_partition(samples, before));
-            (lo.last().copied(), hi.first().copied().or(self.last))
-        })
+        #[cfg(test)]
+        if tests::BASELINE.get() {
+            return self.samples.read(|s| {
+                let (lo, hi) = s.split_at(s.partition_point(before));
+                (lo.last().copied(), hi.first().copied().or(self.last))
+            });
+        }
+        let (lo, hi) = self.samples.bracket(before);
+        (lo, hi.or(self.last))
     }
 
     // Compare arrival times directly: (launch + td) - td can round below launch.
@@ -309,18 +243,29 @@ impl LineHistory {
         }
     }
     pub fn next_break(&self, t: f64) -> Option<f64> {
-        self.breaks
-            .read(|b| b.get(history_partition(b, |&v| v <= t)).copied())
+        #[cfg(test)]
+        if tests::BASELINE.get() {
+            return self
+                .breaks
+                .read(|b| b.get(b.partition_point(|&v| v <= t)).copied());
+        }
+        self.breaks.bracket(|&v| v <= t).1
     }
     pub fn corner(&self, t: f64) -> bool {
+        #[cfg(test)]
+        if tests::BASELINE.get() {
+            return self
+                .breaks
+                .read(|b| b.binary_search_by(|v| v.total_cmp(&t)).is_ok());
+        }
         self.breaks
-            .read(|b| b.binary_search_by(|v| v.total_cmp(&t)).is_ok())
+            .bracket(|v| v.total_cmp(&t).is_lt())
+            .1
+            .is_some_and(|v| v.total_cmp(&t).is_eq())
     }
     fn accept(&mut self, t: f64, wave: [f64; 2], td: f64, tol: [f64; 3], corners: Corners) {
         let [rel, _, abs] = tol;
-        self.breaks.range.start += self
-            .breaks
-            .read(|b| b.iter().take_while(|&&v| v < t).count());
+        self.breaks.prune(|&v| v < t);
         if let Some(last) = &mut self.last {
             if last.time == t {
                 // A resolved jump has distinct left and right limits, even for
@@ -331,9 +276,23 @@ impl LineHistory {
                 }
                 return;
             }
-            let last = *last;
-            let h = t - last.time;
-            let (prev, older, short_tail) = self.samples.read(|s| {
+        }
+        let Some(last) = self.last.replace(Endpoint {
+            time: t,
+            left: wave,
+            right: wave,
+        }) else {
+            return;
+        };
+        let secants = self.samples.append(
+            last,
+            |p| p.time + td < t,
+            |s| {
+                // Internal flights propagate only jumps. Smooth secants never
+                // schedule a breakpoint inside the lossy cascade.
+                if corners.internal {
+                    return None;
+                }
                 let mut it = s.iter().rev().copied();
                 // A source corner and a returning reflection can round to
                 // adjacent times. Their tiny secant cannot resolve a slope.
@@ -347,8 +306,11 @@ impl LineHistory {
                     short_tail = true;
                     prev = it.next();
                 }
-                (prev, it.next(), short_tail)
-            });
+                Some((prev, it.next(), short_tail))
+            },
+        );
+        if let Some((prev, older, short_tail)) = secants {
+            let h = t - last.time;
             let mut kink = false;
             let mut moving = false;
             // A TD-limited step may land a few ulps before a corner.
@@ -397,24 +359,13 @@ impl LineHistory {
             }
             // Two consecutive secants locate the change at their shared endpoint.
             // At a known corner we can also propagate the end of a ramp immediately.
-            if !corners.internal && kink && last.time + td >= t {
+            if kink && last.time + td >= t {
                 self.schedule(last.time + td, false);
             }
-            if !corners.internal && moving && corners.current {
+            if moving && corners.current {
                 self.schedule(t + td, false);
             }
         }
-        if let Some(previous) = self.last.replace(Endpoint {
-            time: t,
-            left: wave,
-            right: wave,
-        }) {
-            self.samples.push(previous);
-        }
-        // Retain the bracketing left endpoint and at least one before last.
-        self.samples.range.start += self
-            .samples
-            .read(|s| s.iter().skip(1).take_while(|p| p.time + td < t).count());
     }
 }
 
@@ -599,24 +550,24 @@ impl Circuit {
         if self.line_history.is_empty() {
             return;
         }
-        let source_corner = merged_corner || self.source_corner(t);
-        let corner = merged_corner || self.is_corner(t);
-        let previous_arrival = !self.core.delay_taps.is_empty()
-            && self.line_history[0]
-                .last
-                .is_some_and(|p| self.is_corner(p.time));
-        let upstream_corners = if previous_arrival {
-            let previous = self.line_history[0].last.unwrap().time;
-            self.workspace
-                .lock()
-                .unwrap()
-                .tap_upstream
-                .iter()
-                .map(|deps| deps.iter().any(|&j| self.line_history[j].corner(previous)))
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
+        let taps = !self.core.delay_taps.is_empty();
+        let source_corner = taps && (merged_corner || self.source_corner(t));
+        let corner = self.core.tlines.iter().any(|line| !line.internal)
+            && (merged_corner || source_corner || self.is_corner(t));
+        let previous_arrival = self.line_history[0]
+            .last
+            .map(|p| p.time)
+            .filter(|&time| taps && self.is_corner(time));
+        // Read dependencies from the pre-accept snapshot even when an
+        // earlier line in launch order has already advanced. The accepted
+        // circuit shares this slice with the previous step.
+        let upstream = previous_arrival.map(|time| {
+            (
+                self.line_history.clone(),
+                self.workspace.lock().unwrap(),
+                time,
+            )
+        });
         for (i, ((td, wave), hist)) in self
             .core
             .launches(x)
@@ -628,13 +579,17 @@ impl Circuit {
             // since the solver caps its step at the smallest positive TD.
             // A known upstream kink changes the secant abruptly. Subtracting
             // curvature inferred across the preceding kink can hide this one.
-            let curvature =
-                if tap && !(previous_arrival && upstream_corners[i - self.core.tlines.len()]) {
-                    let a = self.core.delay_taps[i - self.core.tlines.len()].a;
-                    step.map(|s| s.curvature(a))
-                } else {
-                    None
-                };
+            let curvature = step.filter(|_| tap).and_then(|s| {
+                let index = i - self.core.tlines.len();
+                let kink = upstream
+                    .as_ref()
+                    .is_some_and(|(history, workspace, previous)| {
+                        workspace.tap_upstream[index]
+                            .iter()
+                            .any(|&j| history[j].corner(*previous))
+                    });
+                (!kink).then(|| s.curvature(self.core.delay_taps[index].a))
+            });
             hist.accept(
                 t,
                 wave,
@@ -643,7 +598,7 @@ impl Circuit {
                 Corners {
                     internal: !tap && self.core.tlines[i].internal,
                     current: !tap && corner,
-                    previous_strict: tap && previous_arrival,
+                    previous_strict: tap && previous_arrival.is_some(),
                     curvature,
                 },
             );
@@ -733,7 +688,7 @@ mod tests {
         }
     }
 
-    // The baseline takes the original locked push and full partition search.
+    // Compare the cached head with a full partition search of the shared log.
     // Each serial history stays on one worker for the entire trace.
     thread_local! {
         pub(super) static BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
