@@ -1,5 +1,6 @@
 //! Fixed-budget defensive Gaussian mixtures for joint yield.
-use super::{audit::Counter, beta, dot, Moments, Proposal, Reason};
+use super::audit::{Counter, Z95};
+use super::{beta, dot, Moments, Proposal, Reason};
 use crate::BranchPool;
 use Reason::{LowEss, SolverFailures, UnmodeledRegion, UnsupportedDistribution};
 
@@ -115,6 +116,14 @@ pub fn estimate_multi_spec_union_failure<M: AsRef<[f64]>>(
     config: MixtureIsConfig<'_>,
     margins: impl Fn(&[f64]) -> M + Sync,
 ) -> Result<MixtureIsReport, Reason> {
+    mixture(proposal, config, margins).map(|(report, _)| report)
+}
+
+fn mixture<M: AsRef<[f64]>>(
+    proposal: &Proposal,
+    config: MixtureIsConfig<'_>,
+    margins: impl Fn(&[f64]) -> M + Sync,
+) -> Result<(MixtureIsReport, [f64; 2]), Reason> {
     let (modes, log_nominal, bound) = prepare(proposal, config)?;
     let draw = |i| {
         let rng = Counter::new(proposal.seed, 0, i);
@@ -186,7 +195,7 @@ pub fn estimate_multi_spec_union_failure<M: AsRef<[f64]>>(
     // n/B * (y ln(y/p)-y+p) >= n/B * (y-p)²/(2 max(y,p)).
     // Invert with 0.025 per tail, using the prior bound, never a sample max.
     let a = bound * 40_f64.ln() / n;
-    Ok(MixtureIsReport {
+    let report = MixtureIsReport {
         p_union,
         beta_union: beta(p_union),
         ess,
@@ -194,12 +203,317 @@ pub fn estimate_multi_spec_union_failure<M: AsRef<[f64]>>(
         failures,
         ci_low: (p_union - (2. * a).sqrt() * p_union.sqrt()).max(0.),
         ci_high: (p_union + a + a.sqrt() * (a + 2. * p_union).sqrt()).min(1.),
-    })
+    };
+    // Moments stores each sum in units of its largest contribution.
+    Ok((report, [ratios.sum.recip(), event.sum.recip()]))
+}
+
+/// Fixed budgets and voltages for a synthetic second-order 6T bitcell.
+#[derive(Clone, Copy, Debug)]
+pub struct SramHighSigmaAuditConfig {
+    pub seed: u64,
+    pub workers: usize,
+    pub n_mc: usize,
+    pub n_is: usize,
+    /// Independent |Vth| mismatch in volts, pull-up, pull-down, access on L then R.
+    pub sigma_vth: [f64; 6],
+    /// Nominal read SNM, write and hold margins in volts.
+    pub headroom: [f64; 3],
+}
+
+impl MixtureIsConfig<'static> {
+    /// Configure an independent brute-force cross-check near four sigma.
+    /// Call `MixtureIsConfig::sram_audit(seed, workers).run()` for the defaults.
+    pub fn sram_audit(seed: u64, workers: usize) -> SramHighSigmaAuditConfig {
+        SramHighSigmaAuditConfig {
+            seed,
+            workers,
+            n_mc: 4_000_000,
+            n_is: 4_000,
+            sigma_vth: [0.015; 6],
+            headroom: [0.100, 0.098, 0.065],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SramHighSigmaAuditReport {
+    pub n_mc: usize,
+    pub n_is: usize,
+    pub mc_failures: usize,
+    /// Read, write and hold hits, including simultaneous violations.
+    pub mc_spec_failures: [usize; 3],
+    pub p_mc: f64,
+    pub wilson95: [f64; 2],
+    pub clopper_pearson95: [f64; 2],
+    pub importance: MixtureIsReport,
+    /// Both diagnostics list all ratios first, then failure contributions.
+    pub ess_fraction: [f64; 2],
+    pub max_weight_share: [f64; 2],
+    /// Estimated number of nominal draws for the same variance of the mean.
+    pub n_mc_equiv: f64,
+    pub speedup: f64,
+}
+
+// Invert P(X <= k) for the two exact binomial limits. Horner's rule on
+// successive mass ratios in log space avoids underflow of (1-p)^n.
+fn clopper_pearson95(n: usize, hits: usize) -> [f64; 2] {
+    let solve = |k: usize, target: f64| {
+        let (mut lo, mut hi) = (0_f64, 1_f64);
+        for _ in 0..64 {
+            let p = (lo + hi) / 2.;
+            let odds = p / (1. - p);
+            let mut log_sum = 0.;
+            for i in (1..=k).rev() {
+                let t = log_sum + (odds * (n - i + 1) as f64 / i as f64).ln();
+                log_sum = t.max(0.) + (-t.abs()).exp().ln_1p();
+            }
+            if log_sum + n as f64 * (-p).ln_1p() > target.ln() {
+                lo = p;
+            } else {
+                hi = p;
+            }
+        }
+        (lo + hi) / 2.
+    };
+    let lower = hits.checked_sub(1).map_or(0., |k| solve(k, 0.975));
+    [lower, if hits == n { 1. } else { solve(hits, 0.025) }]
+}
+
+impl SramHighSigmaAuditConfig {
+    fn cell(self) -> (Proposal, impl Fn(&[f64]) -> [f64; 3]) {
+        // A higher |Vth| weakens the device. Read pits the pull-down against
+        // access, write pits access against the pull-up. Both see the opposite
+        // inverter's trip shift. Hold sees only the differential trip shift.
+        let losses = [
+            [0., 1., -1., 0.5, -0.5, 0.],
+            [-1., 0., 1., 0.5, -0.5, 0.],
+            [-0.5, 0.5, 0., 0.5, -0.5, 0.],
+        ];
+        let slopes: [[[f64; 6]; 2]; 3] = losses.map(|left| {
+            let mut right = left;
+            right.rotate_left(3);
+            [left, right].map(|a| std::array::from_fn(|i| a[i] * self.sigma_vth[i]))
+        });
+        let mut proposal = Proposal::new(self.seed, 6);
+        for (pair, h) in slopes.iter().zip(self.headroom) {
+            for a in pair {
+                // The nonnegative curvature below makes every failure satisfy
+                // a.z > h, hence mu.z > |mu|² for mu = h a / |a|².
+                let scale = h / dot(a, a);
+                proposal.centers.push(a.map(|x| scale * x).to_vec());
+            }
+        }
+        let margins = move |z: &[f64]| {
+            let ([l, r], []) = z.as_chunks::<3>() else {
+                return [f64::NAN; 3];
+            };
+            std::array::from_fn(|k| {
+                let [x, y] = slopes[k].map(|a| {
+                    let (u, v) = (dot(&a[..3], l), dot(&a[3..], r));
+                    // Cross-coupled second-order correction (u-v)² / 1 V.
+                    self.headroom[k] - (u + v) + (u - v).powi(2)
+                });
+                if x.is_finite() && y.is_finite() {
+                    x.min(y)
+                } else {
+                    f64::NAN
+                }
+            })
+        };
+        (proposal, margins)
+    }
+
+    /// Require both Kish fractions >= 5%, both peak shares <= 1%, overlapping
+    /// 95% intervals and >= 50x variance reduction per evaluation.
+    pub fn run(self) -> Result<SramHighSigmaAuditReport, Reason> {
+        let mut volts = self.sigma_vth.iter().chain(&self.headroom);
+        if self.n_mc <= self.n_is || !volts.all(|&v| v > 0. && v.is_finite()) {
+            return Err(UnsupportedDistribution);
+        }
+        let (proposal, margins) = self.cell();
+        let config = MixtureIsConfig {
+            samples: self.n_is,
+            workers: self.workers,
+            min_ess: (0.05 * self.n_is as f64).max(50.),
+            weights: &[2., 3., 3., 3., 3., 3., 3.],
+            scales: &[1.; 6],
+            half_space_cover: true,
+        };
+        let (is, shares) = mixture(&proposal, config, &margins)?;
+        if !shares.iter().all(|&s| s > 0. && s <= 0.01) {
+            return Err(LowEss);
+        }
+        // Separate from the mixture and subset levels. Only integer counts
+        // cross batch boundaries, independently of worker scheduling.
+        const SRAM_MC: u64 = u64::from_be_bytes(*b"SRAM6TMC");
+        const BLOCK: usize = 1024;
+        let blocks = BranchPool::map_sweep(
+            self.n_mc.div_ceil(BLOCK),
+            self.workers,
+            || Ok(()),
+            |_, b| {
+                let start = b * BLOCK;
+                let mut hits = [0; 4];
+                for i in start..start.saturating_add(BLOCK).min(self.n_mc) {
+                    let g = margins(&Counter::new(self.seed, SRAM_MC, i).gaussian(6));
+                    if !g.iter().all(|v| v.is_finite()) {
+                        return Err(crate::error("nonfinite SRAM margin"));
+                    }
+                    if g.iter().any(|&v| v < 0.) {
+                        hits[3] += 1;
+                        for (count, v) in hits.iter_mut().zip(g) {
+                            *count += usize::from(v < 0.);
+                        }
+                    }
+                }
+                Ok(hits)
+            },
+        )
+        .map_err(|_| SolverFailures)?;
+        let [read, write, hold, hits] =
+            std::array::from_fn(|i| blocks.iter().map(|b| b[i]).sum::<usize>());
+        let (n_mc, n_is) = (self.n_mc as f64, self.n_is as f64);
+        if hits == 0 || hits == self.n_mc {
+            return Err(LowEss);
+        }
+        let p_mc = hits as f64 / n_mc;
+        let z2 = Z95 * Z95;
+        let mid = hits as f64 + z2 / 2.;
+        let radius = Z95 * (hits as f64 * (1. - p_mc) + z2 / 4.).sqrt();
+        let wilson95 = [mid - radius, mid + radius].map(|v| v / (n_mc + z2));
+        if !(is.ci_low > 0. && is.ci_low <= wilson95[1] && wilson95[0] <= is.ci_high) {
+            return Err(Reason::WideCi);
+        }
+        // For X = w I(fail), sum X² = (sum X)² / failure_ess.
+        let var_mean = is.p_union.powi(2) * (n_is / is.failure_ess - 1.) / (n_is - 1.);
+        let n_mc_equiv = p_mc * (1. - p_mc) / var_mean;
+        let speedup = n_mc_equiv / n_is;
+        if !(speedup >= 50. && n_mc_equiv.is_finite()) {
+            return Err(Reason::WideCi);
+        }
+        Ok(SramHighSigmaAuditReport {
+            n_mc: self.n_mc,
+            n_is: self.n_is,
+            mc_failures: hits,
+            mc_spec_failures: [read, write, hold],
+            p_mc,
+            wilson95,
+            clopper_pearson95: clopper_pearson95(self.n_mc, hits),
+            importance: is,
+            ess_fraction: [is.ess / n_is, is.failure_ess / n_is],
+            max_weight_share: shares,
+            n_mc_equiv,
+            speedup,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sram_four_sigma_calibration_replays_every_bit() -> Result<(), Reason> {
+        let run = |workers| MixtureIsConfig::sram_audit(440, workers).run();
+        let r = run(1)?;
+        eprintln!("{r:?}");
+        let is = r.importance;
+        assert!(r.n_mc >= 200_000 && r.n_is <= 4_000);
+        assert!(r.mc_spec_failures.iter().all(|&hits| hits > 0));
+        assert!(r.mc_failures < r.mc_spec_failures.iter().sum::<usize>());
+        for sigma in [beta(r.p_mc), is.beta_union] {
+            assert!((3.8..=4.).contains(&sigma));
+        }
+        assert!(is.ci_low <= r.wilson95[1] && r.wilson95[0] <= is.ci_high);
+        assert!(is.ci_low <= r.clopper_pearson95[1] && r.clopper_pearson95[0] <= is.ci_high);
+        assert!(r.ess_fraction.iter().all(|&e| e >= 0.05));
+        assert!(r.max_weight_share.iter().all(|&s| s <= 0.01));
+        assert!(r.speedup >= 50. && r.speedup == r.n_mc_equiv / r.n_is as f64);
+        let bits = |r: SramHighSigmaAuditReport| {
+            let m = r.importance;
+            (
+                [r.p_mc, r.n_mc_equiv, r.speedup].map(f64::to_bits),
+                r.wilson95.map(f64::to_bits),
+                r.clopper_pearson95.map(f64::to_bits),
+                r.ess_fraction.map(f64::to_bits),
+                r.max_weight_share.map(f64::to_bits),
+                [m.p_union, m.beta_union, m.ci_low, m.ci_high].map(f64::to_bits),
+                [m.ess, m.failure_ess].map(f64::to_bits),
+            )
+        };
+        for workers in [4, 8] {
+            let other = run(workers)?;
+            assert_eq!(other, r);
+            assert_eq!(bits(other), bits(r));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sram_opposed_cones_and_missing_write_mode() {
+        let mut c = MixtureIsConfig::sram_audit(440, 4);
+        let (_, g) = c.cell();
+        let failed = |z: [f64; 6]| g(&z).map(|v| v < 0.);
+        for side in [2, 5] {
+            let mut z = [0.; 6];
+            z[side] = -7.; // linear read margin fails, curved one passes
+            assert_eq!(failed(z), [false; 3]);
+            z[side] = -8.;
+            assert_eq!(failed(z), [true, false, false]);
+            z[side] = 8.;
+            assert_eq!(failed(z), [false, true, false]);
+        }
+        assert_eq!(failed([-2.5, 2.5, 0., 2.5, -2.5, 0.]), [false, false, true]);
+        assert_eq!(failed([-4., 4., 0., 4., -4., 0.]), [true; 3]);
+
+        // Make left access dominant. The nominal component exposes the
+        // unmodeled positive tail even with a well-populated read cone.
+        c.sigma_vth[2] = 0.05;
+        let (mut p, g) = c.cell();
+        p.centers.remove(2); // omit only the left write mode
+        let q = MixtureIsConfig {
+            samples: 4000,
+            workers: 4,
+            min_ess: 50.,
+            weights: &[1.; 6],
+            scales: &[1.; 5],
+            half_space_cover: true,
+        };
+        assert_eq!(
+            estimate_multi_spec_union_failure(&p, q, g),
+            Err(UnmodeledRegion)
+        );
+    }
+
+    #[test]
+    fn sram_rejects_bad_inputs_and_insufficient_support() {
+        let mut c = MixtureIsConfig::sram_audit(440, 1);
+        for v in [0., -0.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for i in 0..6 {
+                let mut bad = c;
+                bad.sigma_vth[i] = v;
+                assert_eq!(bad.run(), Err(UnsupportedDistribution));
+            }
+            let mut bad = c;
+            bad.headroom[2] = v;
+            assert_eq!(bad.run(), Err(UnsupportedDistribution));
+        }
+        c.n_is = 32;
+        assert_eq!(c.run(), Err(LowEss));
+        c.n_is = 1_000; // sufficient Kish sizes but a failure owns over 1%
+        assert_eq!(c.run(), Err(LowEss));
+        c.n_is = 4_000;
+        c.n_mc = 200_000;
+        c.sigma_vth = [0.03; 6]; // common failures erase the 50x gain
+        assert_eq!(c.run(), Err(Reason::WideCi));
+    }
+
+    #[test]
+    fn clopper_pearson_inverts_both_tails() {
+        let [lo, hi] = clopper_pearson95(2, 1);
+        assert!((hi - 0.975_f64.sqrt()).abs() < 1e-14 && (lo + hi - 1.).abs() < 1e-14);
+    }
 
     fn config(k: usize) -> MixtureIsConfig<'static> {
         MixtureIsConfig {
