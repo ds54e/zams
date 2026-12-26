@@ -10,21 +10,21 @@ use std::{
     path::PathBuf,
 };
 
+// Recognize the assignment boundary even when the value is missing or
+// duplicated. A positional device still has a master before its arguments.
+fn analysis_args(args: &[&str]) -> bool {
+    matches!(args, [] | [_, "=", ..]) || super::parameter_group(args).is_some()
+}
+
 // Position of the analysis keyword after the name and optional output terminals.
 pub(super) fn frequency_analysis(words: &[&str]) -> Option<usize> {
-    // Keep malformed SP assignments on the analysis diagnostic path.
-    // A positional device with a terminal named sp still has a master
-    // between its pins and the first assignment.
-    if matches!(words, [_, "sp", _, "=", ..]) {
-        return Some(1);
-    }
     (1..words.len().min(4)).rev().find(|&i| {
         let keyword = match words[i] {
             "ac" | "stb" | "sp" | "hbac" => i == 1,
             "noise" | "pz" | "xf" | "hbxf" | "hbnoise" | "pnoise" | "qpac" | "qpxf" => true,
             _ => false,
         };
-        keyword && !words[1..i].contains(&"=") && Params::read(&words[i + 1..]).is_ok()
+        keyword && !words[1..i].contains(&"=") && analysis_args(&words[i + 1..])
     })
 }
 
@@ -104,9 +104,15 @@ pub(super) fn normalize_pins(text: &str) -> Result<Option<String>> {
     if !text.contains(',') {
         return Ok(None);
     }
-    Ok(pin_group(&tokens(text)?)
-        .filter(|group| group.contains(','))
-        .map(|group| text.replacen(group, &group.replace(',', " "), 1)))
+    let Some(group) = pin_group(&tokens(text)?).filter(|group| group.contains(',')) else {
+        return Ok(None);
+    };
+    if let Some(pins) = group.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        if pins.split(',').any(|pin| pin.trim().is_empty()) {
+            return Err(format!("empty Spectre terminal in {group}").into());
+        }
+    }
+    Ok(Some(text.replacen(group, &group.replace(',', " "), 1)))
 }
 
 // SPICE resolves gnd before looking up formal bindings. Give a Spectre
@@ -218,6 +224,11 @@ pub(super) fn top_masters(lines: &[Line]) -> Result<BTreeSet<String>> {
             continue;
         }
         let (cmd, tail) = split(&line.text);
+        // Batch selection sees the original options before advisory keys and
+        // save selectors are consumed and the remaining pairs are reprinted.
+        if let (false, ("options", args)) = (line.spice, split(tail)) {
+            check_assignments(args).map_err(|e| super::located(Some(&line.origin), e))?;
+        }
         if (!line.spice && matches!(cmd, "subckt" | "model"))
             || (line.spice && matches!(cmd.to_ascii_lowercase().as_str(), ".subckt" | ".model"))
         {
@@ -226,7 +237,9 @@ pub(super) fn top_masters(lines: &[Line]) -> Result<BTreeSet<String>> {
                 names.insert(name.to_ascii_lowercase());
             }
             if cmd == "model" || cmd.eq_ignore_ascii_case(".model") {
-                if let Some(base) = model_family(&words)? {
+                if let Some(base) =
+                    model_family(&words).map_err(|e| super::located(Some(&line.origin), e))?
+                {
                     names.insert(base.to_ascii_lowercase());
                 }
             }
@@ -468,17 +481,81 @@ fn normalize_literals<'a>(s: &'a str, mut probes: Option<&mut Vec<&'a str>>) -> 
             out.push(char::from(first));
             rest = &rest[1..];
         } else {
-            return Err(format!("unsupported Spectre expression {s}").into());
+            let position = s[..s.len() - rest.len()].chars().count() + 1;
+            return Err(
+                format!("unsupported Spectre expression {s:?} at character {position}").into(),
+            );
         }
     }
     Ok(out)
+}
+
+// The shared scanner skips zero-length fields. Account for all bytes so
+// consecutive or dangling commas cannot silently remove an operand.
+fn comma_entries(list: &str) -> Result<Vec<&str>> {
+    let entries = crate::front::comma_list(list)?;
+    if list.contains(',')
+        && (entries.iter().any(|entry| entry.trim().is_empty())
+            || entries.iter().map(|entry| entry.len() + 1).sum::<usize>() != list.len() + 1)
+    {
+        return Err("empty Spectre list entry".into());
+    }
+    Ok(entries)
+}
+
+// A comma can separate complete assignments, never a key from its value.
+// The ordinary field scanner treats a comma just like whitespace.
+fn check_assignments(args: &str) -> Result<()> {
+    let args = super::parameter_group(&tokens(args)?).unwrap_or(args);
+    if args.trim().is_empty() {
+        return Err("expected Spectre parameter assignments".into());
+    }
+    for entry in comma_entries(args)? {
+        Params::read(&tokens(entry)?)?;
+    }
+    Ok(())
+}
+
+// Local options can be overwritten before the solver evaluates them. Check
+// constants here, leaving parameter-dependent expressions in their own scope.
+fn check_options(args: &str) -> Result<()> {
+    use crate::expr::Expr;
+    let options = Params::read(&tokens(args)?)?;
+    for key in ["scale", "temp", "tnom"] {
+        let Some(raw) = options.0.get(key) else {
+            continue;
+        };
+        let value = expression(raw).map_err(|e| format!("Spectre {key}={raw}: {e}"))?;
+        let Ok(mut expr) = Expr::parse(&value) else {
+            // The native parameter evaluator handles the full grammar.
+            continue;
+        };
+        // NaN and Inf lex as names. Bind only those literals so lazy
+        // conditionals still skip arithmetic in their unselected arm.
+        expr.bind(&mut |node| match node {
+            Expr::Name(s) if let Ok(v) = s.parse::<f64>() => Ok(Expr::Number(v)),
+            _ => Ok(node.clone()),
+        })?;
+        if expr.independent(false) {
+            let v = expr
+                .constant_value()
+                .map_err(|_| format!("non-finite Spectre {key}={raw}"))?;
+            if key == "scale" && v <= 0. {
+                return Err(format!("Spectre scale must be finite and positive, got {raw}").into());
+            }
+            if key != "scale" && v <= -273.15 {
+                return Err(format!("Spectre {key} must exceed absolute zero, got {raw}").into());
+            }
+        }
+    }
+    Ok(())
 }
 
 // Commas always separate components. Spaces can surround an operator,
 // but a signed literal like -2 starts a new component.
 pub(super) fn vector_fields(list: &str) -> Result<Vec<String>> {
     let mut values = Vec::new();
-    for entry in crate::front::comma_list(list)? {
+    for entry in comma_entries(list)? {
         let words = crate::front::tokens(entry)?;
         for parts in words.chunk_by(|&a, &b| {
             a.ends_with(['+', '-', '*', '/']) || b.starts_with(['*', '/']) || matches!(b, "+" | "-")
@@ -544,6 +621,12 @@ impl Params {
                 .find_map(|quote| value.strip_prefix(quote)?.strip_suffix(quote))
             {
                 *value = inner.to_owned();
+            }
+            if value.trim().is_empty() {
+                return Err(format!("empty Spectre {key}").into());
+            }
+            if matches!(key, "input" | "iprobe" | "oprobe") {
+                crate::deck::probe::validate_name(value.trim(), key)?;
             }
         }
         Ok(params)
@@ -751,6 +834,13 @@ impl Params {
             && !self.0.contains_key("start")
             && !self.0.contains_key("stop")
         {
+            // Explicit points may supplement a range. Without a range the
+            // placeholder below would silently discard any spacing directive.
+            for key in ["dec", "oct", "log", "lin", "step"] {
+                if self.contains(key) {
+                    return Err(format!("frequency {key} requires a sweep range").into());
+                }
+            }
             // A scalar placeholder lets the native hierarchy bind the analysis terminals.
             ("1".into(), "1".into(), false)
         } else {
@@ -822,6 +912,7 @@ pub(super) struct Declarations {
     scope: usize,
     scope_at: Vec<usize>,
     dc_cards: Vec<usize>,
+    analyses: BTreeMap<String, zams_solve::SourceLine>,
     taken: BTreeSet<String>,
     pub(super) osdi: Option<(String, zams_solve::SourceLine)>,
     pub(super) grids: Vec<(String, super::FrequencyGrid<String>, String)>,
@@ -860,11 +951,21 @@ impl Declarations {
         let mut spellings = BTreeMap::new();
         for (index, line) in lines.iter().enumerate() {
             scope_at.push(current);
-            let cmd = split(&line.text).0;
-            if cells_only {
-                if guards.guarded(line) {
-                    continue;
+            let (cmd, args) = split(&line.text);
+            let at = |e| super::located(Some(&line.origin), e);
+            if cells_only && guards.guarded(line) {
+                continue;
+            }
+            if !line.spice {
+                if let ("options", params) = split(args) {
+                    check_options(params).map_err(at)?;
+                } else if super::is_parameters(&line.text) && line.text.contains(',') {
+                    check_assignments(&line.text["parameters".len()..]).map_err(at)?;
+                } else if cells_only && cmd == "global" && tokens(args).map_err(at)?.is_empty() {
+                    return Err(format!("{}: expected a node after global", line.origin).into());
                 }
+            }
+            if cells_only {
                 if let Some(name) = model_name(line) {
                     // Only the distinction between cell and non-cell matters here.
                     scopes[current]
@@ -878,7 +979,7 @@ impl Declarations {
                 }
             }
             taken.insert(cmd.to_ascii_lowercase());
-            let words = tokens(&line.text).map_err(|e| super::located(Some(&line.origin), e))?;
+            let words = tokens(&line.text).map_err(at)?;
             let Some((&first, tail)) = words.split_first() else {
                 return Err(format!("{}: expected a statement", line.origin).into());
             };
@@ -904,10 +1005,15 @@ impl Declarations {
             };
             match keyword.as_str() {
                 _ if line.opens_cell() => {
-                    openings.push(name);
+                    openings.push((name, &line.origin));
                     if line.spice {
-                        crate::front::validate_subckt(split(&line.text).1)
-                            .map_err(|e| super::located(Some(&line.origin), e))?;
+                        crate::front::validate_subckt(args).map_err(at)?;
+                    } else if !super::parameters::valid_name(name) {
+                        return Err(format!(
+                            "{}: invalid Spectre subckt name {name:?}",
+                            line.origin
+                        )
+                        .into());
                     }
                     let child = scopes.len();
                     if scopes[current]
@@ -925,11 +1031,19 @@ impl Declarations {
                     // Specialization emits a SPICE header with folded ports.
                     // Check formals here while the original line is available.
                     let mut dotted_ports = BTreeSet::new();
+                    let mut formals = BTreeSet::new();
                     for port in positional
                         .iter()
                         .skip(2)
                         .flat_map(|word| crate::front::terminal_fields(word))
                     {
+                        if !line.spice && !formals.insert(port) {
+                            return Err(format!(
+                                "{}: duplicate formal pin {port} in subckt {name}",
+                                line.origin
+                            )
+                            .into());
+                        }
                         if !line.spice && port == "0" {
                             return Err(format!(
                                 "{}: SPICE binds Spectre formal pin {port} to ground. Rename the pin",
@@ -951,10 +1065,14 @@ impl Declarations {
                 _ if line.closes_cell() => {
                     // Specialization emits folded SPICE boundaries. Check the
                     // original native closing name before its case is lost.
-                    if let Some(open) = openings.pop() {
-                        if !line.spice && !tail.is_empty() && tail != [open] {
-                            return Err(format!("{}: expected ends {open}", line.origin).into());
-                        }
+                    let Some((open, _)) = openings.pop() else {
+                        return Err(format!("{}: unmatched ends", line.origin).into());
+                    };
+                    if !tail.is_empty()
+                        && tail != [open]
+                        && !(line.spice && tail.len() == 1 && tail[0].eq_ignore_ascii_case(open))
+                    {
+                        return Err(format!("{}: expected ends {open}", line.origin).into());
                     }
                     current = scopes[current].parent.unwrap_or(0);
                 }
@@ -971,7 +1089,8 @@ impl Declarations {
                         "diode" | "d" | "sw" | "resistor" | "capacitor" => Master::Builtin,
                         "nmos" | "pmos"
                             if !line.spice
-                                && Params::read(&words[3..])?
+                                && Params::read(&words[3..])
+                                    .map_err(at)?
                                     .0
                                     .get("level")
                                     .is_some_and(|l| matches!(number(l), Ok(72. | 73.))) =>
@@ -984,7 +1103,7 @@ impl Declarations {
                     // Lower family calls as MOS instances. The solver picks the
                     // actual bin after binding geometry in the instance scope.
                     if matches!(native, Master::Mos1 | Master::Osdi) {
-                        if let Some(base) = model_family(tail)? {
+                        if let Some(base) = model_family(tail).map_err(at)? {
                             scopes[current]
                                 .families
                                 .insert(base.to_ascii_lowercase(), native);
@@ -1004,7 +1123,7 @@ impl Declarations {
                     let sweep = if line.spice {
                         matches!(keyword.as_str(), "dc" | ".dc")
                     } else if let [_, "dc", args @ ..] = words.as_slice() {
-                        bare = args.is_empty();
+                        bare = super::parameter_fields(args).map_err(at)?.is_empty();
                         // An annotation-only operating point can accompany a sweep.
                         line.outer.is_some()
                             || ((instance_parts(tail).is_none()
@@ -1032,7 +1151,11 @@ impl Declarations {
             }
             if !line.spice {
                 let mut check = |n: &str| -> Result<()> {
-                    check_ground(n).map_err(|e| super::located(Some(&line.origin), e))?;
+                    // Sweep discovery sees formals before bind_ground_formals
+                    // gives a local gnd its private spelling.
+                    if !cells_only {
+                        check_ground(n).map_err(at)?;
+                    }
                     if !super::parameters::valid_name(n) {
                         return Err(
                             format!("{}: unsupported Spectre node {n:?}", line.origin).into()
@@ -1057,6 +1180,12 @@ impl Declarations {
                 let pins = match words.as_slice() {
                     ["subckt", _, tail @ ..] => split_assignments(tail).0,
                     ["global", nodes @ ..] => nodes,
+                    ["ic" | "nodeset", args @ ..] if matches!(args, [_, "=", ..]) => {
+                        for (_, node) in assignment_keys(args) {
+                            check(node)?;
+                        }
+                        &[]
+                    }
                     ["parameters" | "model" | "ends", ..] => &[],
                     [cmd, ..] if cmd.starts_with('.') => &[],
                     [_, tail @ ..] => instance_parts(tail).map_or(&[][..], |(pins, _, _)| pins),
@@ -1077,11 +1206,15 @@ impl Declarations {
                 }
             }
         }
+        if let Some((name, origin)) = openings.last() {
+            return Err(format!("{origin}: missing ends {name}").into());
+        }
         let mut declarations = Self {
             use_waveform: true,
             scopes,
             globals,
             dc_cards,
+            analyses: BTreeMap::new(),
             scope: 0,
             scope_at,
             taken,
@@ -1120,6 +1253,28 @@ impl Declarations {
     }
     pub(super) fn top_level(&self, index: usize) -> bool {
         self.scope_at[index] == 0
+    }
+
+    // Batch execution has already selected a run. At this point duplicate
+    // top-level grids compete for a single slot. Local copies are checked
+    // after instance selection, and a declared master takes precedence.
+    fn record_analysis(&mut self, kind: &str, line: &Line) -> Result<()> {
+        if self.scope == 0 {
+            if let Some(first) = self.analyses.insert(kind.into(), line.origin.clone()) {
+                // Preserve the native and RF diagnostics with both origins.
+                let message = match kind {
+                    "ac" | "noise" | "stb" | "tran" => format!("duplicate {kind} analysis"),
+                    "tf" => "duplicate .tf analysis".into(),
+                    "pz" => "multiple .pz analysis cards".into(),
+                    "xf" | "hb" | "hbac" => {
+                        format!("multiple {} analysis cards", kind.to_ascii_uppercase())
+                    }
+                    _ => format!("multiple {kind} analysis cards"),
+                };
+                return Err(format!("{message} (first at {first})").into());
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn declared(&self, index: usize, name: &str) -> bool {
@@ -1564,6 +1719,7 @@ impl Declarations {
                 spice("* info".into())
             }
             [name, "tran", args @ ..] => {
+                self.record_analysis("tran", line)?;
                 let mut p = Params::read(args)?;
                 let timed = p.contains("infotimes") || p.contains("infoname");
                 let mut times = None;
@@ -1627,6 +1783,7 @@ impl Declarations {
                 spice(self.dc(rest, line)?)
             }
             [_, "envlp", rest @ ..] => {
+                self.record_analysis("envlp", line)?;
                 let mut p = Params::read(rest)?;
                 let (fund, second) = p.hb_operand(&["fund", "fundfreq", "fundfreqs"])?;
                 let (k, k2) = p.hb_operand(&["harms", "harmonics", "maxharms"])?;
@@ -1649,6 +1806,7 @@ impl Declarations {
                 spice(model)
             }
             [_, kind @ ("hb" | "pss"), rest @ ..] => {
+                self.record_analysis("hb", line)?;
                 let mut p = Params::analysis(rest)?;
                 if *kind == "pss" && (!p.contains("harms") || p.contains("oscprobe")) {
                     return Err(
@@ -1693,14 +1851,19 @@ impl Declarations {
                 }
                 spice(model)
             }
-            [_, "tf", rest @ ..] if let Ok(params) = Params::analysis(rest) => {
-                spice(params.transfer(None)?)
+            [_, "tf", rest @ ..] if analysis_args(rest) => {
+                self.record_analysis("tf", line)?;
+                spice(Params::analysis(rest)?.transfer(None)?)
             }
             [_, group, "tf", rest @ ..] if group.starts_with('(') => {
+                self.record_analysis("tf", line)?;
                 spice(Params::analysis(rest)?.transfer(Some(group))?)
             }
             words if let Some(i) = frequency_analysis(words) => {
                 let analysis = &words[i];
+                if *analysis != "sp" {
+                    self.record_analysis(analysis, line)?;
+                }
                 let rest = &words[i + 1..];
                 let terminals = &words[1..i];
                 for pin in terminals {
