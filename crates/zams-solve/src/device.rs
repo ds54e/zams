@@ -14,6 +14,7 @@ pub use diode_charge::{DiodeCapacitance, DiodeModel, FoundryDiodeModel};
 mod mos1;
 pub(crate) use mos1::{MeyerGate, Oxide};
 pub use mos1::{Mos1, MosType};
+pub mod partial_eval;
 mod smooth_switch;
 pub(crate) use smooth_switch::SmoothSwitch;
 mod tabulated;
