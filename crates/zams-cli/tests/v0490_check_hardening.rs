@@ -36,7 +36,7 @@ fn erc(b: &Bench, rules: &str, extra: &[&str], exit: i32) -> Json {
             json::parse(&text)["provenance"]["threads"].number(),
             threads.parse::<f64>().unwrap()
         );
-        // Only the worker count is allowed to differ (contract-v1).
+        // Only the worker count in provenance may differ (see docs/contract.md).
         text.replacen(&format!(r#""threads":{threads}"#), r#""threads":1"#, 1)
     };
     let one = run("1");

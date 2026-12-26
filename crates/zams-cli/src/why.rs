@@ -19,12 +19,15 @@ type Parasitics = Option<std::sync::Arc<crate::rc::Network>>;
 const HELP: &str = "Usage: zams why --netlist FILE [--analysis dc|initial-dc|tran|jump] [--time SEC] [--live [--json]]
        zams why pex DECK --parasitics FILE --spec EXPR [--top-nets K] [--pair A,B]... [--json]
   pex         Diagnose a .meas, settling, UGBW, PM, GM or f_0 limit with paired extractions.
+              Settling uses --probe EXPR, --initial V, --target V, --bits N and --start SEC.
+              For f_0, select --engine hb or shooting.
        zams why convergence DECK [--analysis dc|tran] [--threads N] [--cmin F] [--json]
   convergence  Rank failed residuals and source discontinuities and trace recovery.
                --cmin explicitly adds shunt capacitance in transient only.
        zams why DECK --spec SPEC [--parasitics FILE] [--top N] [--json]
   --spec      Rank extracted wires for a probe or AC FIND measurement, optionally with
-              a limit such as 'vm(out) >= 0.9'. Uses the same wire options as sens --spef.
+              a limit such as 'vm(out) >= 0.9'. Use --start HZ for a single AC frequency.
+              Uses the same wire options as sens --spef.
 Inspect the circuit's structural pattern and ideal voltage laws at the observation time.
   --analysis  Select a single analysis. Static inspection defaults to DC or initial DC for .tran.
               With --live and no selection or time, run all active .op, .dc, .tran, .ac and .noise

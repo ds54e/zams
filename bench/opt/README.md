@@ -4,7 +4,7 @@
 
 [Protocol and limits](PROTOCOL.md) and [input manifest](suite.txt) were frozen
 in commit `40e9c61d` before optimizer implementation. The research driver
-lives in the integration test. The public [design sensitivity command](../../docs/design-sensitivity.md)
+lives in the integration test. The public [design sensitivity command](../../docs/sensitivity.md#design-sensitivities)
 is its simulator interface.
 
 Run from the repository root with the release profile.

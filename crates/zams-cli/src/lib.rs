@@ -49,3 +49,39 @@ pub fn append_json_string(out: &mut String, s: &str) {
     }
     out.push('"');
 }
+
+#[test]
+fn cli_help_lists_all_public_modes() {
+    // The docs gate compares the transcript byte for byte with the executable.
+    // Check discoverability separately, even for modes with their own --help.
+    let transcript = include_str!("../../../docs/cli-help.txt");
+    for (command, modes) in [
+        ("check", "scope si"),
+        ("mismatch", "dc ac tran stb hb"),
+        ("pdk", "install rollback compile check-bin rc doctor inspect"),
+        ("sp", "step"),
+        ("study", "run sim pss mc corner branches pmic rfic center power-fsm trim sram faults equiv report replay"),
+        ("wave", "summary query diff zoom find eye meas four fft linearity soa import export"),
+        ("why", "pex convergence"),
+    ] {
+        let marker = format!("=== zams {command} --help (exit=0) ===\n");
+        let (_, tail) = transcript.split_once(&marker).expect("missing command help");
+        let section = tail.split("\n=== ").next().unwrap();
+        let prefix = format!("zams {command} ");
+        let listed: std::collections::BTreeSet<_> = section
+            .lines()
+            .filter_map(|line| {
+                if command == "wave" {
+                    line.strip_prefix("  ")
+                } else {
+                    line.trim_start_matches("Usage: ").trim_start().strip_prefix(&prefix)
+                }
+            })
+            .filter_map(|usage| usage.split_ascii_whitespace().next())
+            .flat_map(|word| word.split('|'))
+            .collect();
+        for mode in modes.split_ascii_whitespace() {
+            assert!(listed.contains(mode), "zams {command} --help omits {mode}");
+        }
+    }
+}

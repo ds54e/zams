@@ -81,6 +81,15 @@ pub const RETIRED: &[(&str, &str)] = &[
     ("wave slice", "wave query"),
 ];
 
+// Grouped commands reuse analysis parsers named after the old commands.
+// Always print the spelling a user can actually invoke.
+pub fn invocation(parser: &str) -> &str {
+    RETIRED
+        .iter()
+        .find_map(|&(old, public)| (old == parser).then_some(public))
+        .unwrap_or(parser)
+}
+
 pub fn reject_retired(args: &[String]) -> crate::Result<()> {
     let Some(command) = args.first() else {
         return Ok(());

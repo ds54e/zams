@@ -53,7 +53,7 @@ following tools are for maintainers building the libraries.
 
 1. Build locally on Linux x86_64. Archive signing still uses test keys.
 2. Install Bash, curl, tar, Git, SHA-256 tools, the OpenVAF LLVM runtime, a C toolchain with an ELF linker, make, readline development headers and Python 3.9+.
-3. Build from source in a writable directory. Setup verifies [pinned inputs](../scripts/osdi-inputs.sha256). Rerun `--check-only` to check files and hashes without downloading.
+3. Build from source in a writable directory. Setup verifies [pinned inputs](../scripts/osdi-inputs.sha256). Run `./scripts/setup_osdi_toolchain.sh --check-only` to check files and hashes without downloading.
 
 ```sh
 export ZAMS_OSDI_DIR="$PWD/third_party/osdi"
@@ -114,11 +114,11 @@ Install, doctor and rollback accept `--dest DIR`. For a custom root, pass
 `previous` pointers are regular SHA-256 files. Reinstall to repair them.
 
 Archive targets are `linux-x86_64`, `linux-aarch64`, `windows-x86_64` and
-`aarch64-apple-darwin`. [Signed releases](linux-release.md#verify-the-result)
+`aarch64-apple-darwin`. [Signed releases](verification.md#verify-the-result)
 require `gpgv`, the original filename, `--sums SHA256SUMS --sig SHA256SUMS.asc`
 and approved per-file licenses. `--offline` reverifies cached signatures.
 Verify `--sha256` independently. Digest installs and doctor accept
-[v1 archives](contract-v1.md) with optional VBIC and no `license` fields.
+[v1 archives](contract.md) with optional VBIC and no `license` fields.
 After digest, path and host checks, a child probes ABI and descriptor
 (five seconds per engine, no sandbox).
 
@@ -149,7 +149,7 @@ installer lock allow trailing whitespace. Doctor reports broken legacy
 pointers in `current.error` and skips loading. Managed pointers require
 exactly 64 hex digits.
 
-Archive engines and foundry model cards are separate. Packaged BSIM4 must export `ZAMS_OSDI_EVAL_BATCH_V1`. Leave `ZAMS_OSDI_BATCH` unset for default BSIM4 batching.
+Archive engines and foundry model cards are separate. Packaged BSIM4 must export `ZAMS_OSDI_EVAL_BATCH_V1`. The Berkeley adapter batches BSIM4 evaluations by default.
 
 Named installation without `--from` looks for `$ZAMS_OSDI_DIR`, then `third_party/osdi` beside the executable or at the checkout root for a local Cargo build. Supply a full bundle for cards. Named objects live under `$ZAMS_CACHE_DIR/pdk` or `$XDG_CACHE_HOME/zams/osdi/pdk`, normally `~/.cache/zams/osdi/pdk`. Use absolute paths for `ZAMS_OSDI_DIR`, `ZAMS_CACHE_DIR`, `ZAMS_SKY130_MODELS` and `ZAMS_OPENVAF_BIN`. Remove a stale override when selecting an installed archive.
 
@@ -186,7 +186,7 @@ omits the poly thermal noise that Zams includes.
 The v0.12.0 three-PDK comparison passed **720/720** with zero skips against pinned ngspice-47 and 0 ULP between 1T and 4T. It measures simulator agreement. It provides no measured silicon or foundry sign-off.
 
 - [450 primitive cases](../crates/zams-cli/tests/suite_l7_v012/v012_pdk_matrix.rs) cover ten benches per kit × five process corners × −40, 27 and 125 °C. Supplies are 1.8 V, 3.3 V and 1.2 V respectively for SKY130, GF180MCU and SG13G2. [270 design cases](../crates/zams-cli/tests/suite_l7_v012/v012_public_designs.rs) complete the comparison.
-- For live primitive replay provide `ZAMS_TIER3_DIR` containing `pdks/`, a complete `ZAMS_OSDI_DIR` with native libraries and [matching inputs](../crates/zams-cli/tests/v012_pdk_matrix/goldens.json). Run `python3 scripts/pdk_diff.py --verify`. Omitting `--verify` regenerates references.
+- For live primitive replay provide `ZAMS_TIER3_DIR` containing `pdks/`, a complete `ZAMS_OSDI_DIR` with native libraries and [matching inputs](../crates/zams-cli/tests/v012_pdk_matrix/goldens.json). Run `python3 scripts/pdk_diff.py --verify`. Running the script without arguments regenerates references.
 - The [18-deck offline smoke pack](../tests/pdk_qual/tier_a_manifest.json) uses built-in devices only. Run the command below from the repository root. Expect 18 PASS cases, a 1 µV voltage bound and identical CSV hashes for both worker counts. Inspect [check status](cli.md#output-schemas-and-exits) for missing evidence.
 
 ```sh

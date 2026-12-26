@@ -1,47 +1,46 @@
 # Zams 0.42.0
 
-Expect `zams 0.42.0` from `zams --version`. Verify flags with `zams COMMAND --help` or [CLI help](docs/cli-help.txt). Check nested modes separately.
+Run `zams <cmd> --help` first. For nested modes, also run the specific help, for example `zams mismatch dc --help`. Only when offline, read the [CLI help transcript](docs/cli-help.txt) one section at a time, starting at the matching `=== zams ...` heading.
 
-Without a clone, fetch `docs/<file>` or `crates/zams-cli/examples/<file>` under https://raw.githubusercontent.com/ds54e/zams/v0.42.0/ and resolve relative links against the source URL.
+Expect `zams 0.42.0` from `zams --version`. Run `zams demo` for a 1 V divider and an RC transient without inputs.
+Without a clone, resolve relative paths under https://raw.githubusercontent.com/ds54e/zams/v0.42.0/ and follow links relative to each source file.
 
-| Task | Read |
-| --- | --- |
-| Install Zams, run your own deck, parse JSON, validate a manifest, inspect waveforms | [CLI](docs/cli.md) |
-| Write SPICE or Spectre, extract RC, measure, export, reuse a transient | [Netlists](docs/netlists.md) |
-| Try parallel transient windows on a clocked circuit | [`sim --clock-period`](docs/cli.md#parallel-clock-windows) |
-| Simulate level 54 or 14 MOS cards without an installed engine | [Built-in BSIM4](docs/pdk.md#built-in-bsim4) |
-| Export passive RC as a SPICE subcircuit or Touchstone file | [`pdk rc --subckt-out`](docs/pdk.md#passive-rc-export) |
-| Select analyses, RF, sensitivity, variation or yield | [Analyses](docs/analyses.md) |
-| Measure converter FFT, INL and DNL, comparator noise or PLL jitter | [Analyses](docs/analyses.md#converter-measurements) |
-| Check a switching converter, loop gain or PMIC limits | [PMIC](docs/pmic.md) |
-| Search variation corners or configure sequential yield tests | [Campaigns](docs/schemas.md#sequential-joint-yield) |
-| Sample frozen-state AC or compare waveforms across corners | [`sim --actimes`](docs/schemas.md#frozen-state-ac-snapshots), [`study equiv --pvt`](docs/schemas.md#pvt-waveform-equivalence) |
-| Check loop stability at settled transient times | [`sim --stbtimes`](docs/schemas.md#frozen-state-loop-stability) |
-| Measure AC and Tian loop gain at digital exchanges | [`cosim --actimes` and `--stbtimes`](docs/cosim-checks.md#frozen-ac-and-loop-stability) |
-| Check supply hysteresis, isolation clamps and four-state crossings | [MAP v4](docs/cosim-checks.md#map-v4) |
-| Optimize bounded deck parameters across corners | [`study center`](docs/schemas.md#deck-driven-centering) |
-| Grade RFIC and power amplifier performance across corners | [`study rfic`](docs/schemas.md#rfic-study-plans) |
-| Choose trim codes, measure SRAM yield or check fault coverage | [`study trim`](docs/schemas.md#study-trim-plan), [`study sram`](docs/schemas.md#6t-sram-stability-and-yield), [`study faults`](docs/schemas.md#study-fault-plan) |
-| Audit random draws or grade a Touchstone channel | [`check scope`](docs/cli.md#diagnose-convergence-and-check-electrical-rules), [`check si`](docs/cli.md#grade-a-fitted-channel) |
-| Export pygmid lookup tables | [Device lookup tables](docs/limits.md#device-lookup-tables) |
-| Check crystal startup, trim an oscillator, measure phase noise or jitter | [Oscillators](docs/oscillators.md) |
-| Generate Liberty or IBIS files, verify timing views | [Cell characterization](crates/zams-cli/examples/characterization.md) |
-| Check frozen OpenSTA paths and write SDF | [Path signoff](docs/sta-paths.md) |
-| Check wire currents, IR drop or self-heating | [EM and IR drop](docs/emir.md) |
-| Estimate rare failures, check assertions or model aging | [Reliability](docs/reliability.md) |
-| Differentiate shared design parameters | [Design sensitivities](docs/design-sensitivity.md) |
-| Rank wire sensitivities or replay a transient adjoint | [Sensitivity](docs/sensitivity.md) |
-| Measure an eye or recover a clock | [Eye measurements](docs/eye.md) |
-| Build models, stage a PDK, check qualification | [PDK](docs/pdk.md) |
-| Connect HDL, map pins, choose a runner, resume a run | [Co-simulation](docs/cosim.md) |
-| Use Xschem, CACE, GTKWave or Surfer | [Integrations](docs/integrations.md) |
-| Diagnose errors and platform or model limits | [Limits](docs/limits.md) |
-| Verify a release or compare solver traces | [Linux release](docs/linux-release.md), [Verification](docs/verification.md) |
-| Cite baselines, run counts and inputs | [Benchmarks](docs/benchmarks.md), [Small decks](docs/m58-small-decks.md), [Provenance](docs/provenance.md) |
-| Look up earlier SAR ADC runs | [v0.34–0.37](docs/benchmarks-034-037.md), [v0.38–0.41](docs/benchmarks-038-041.md) |
-| Review modal AC, Twiss noise, AMG DC and compiled OSDI scatter | [99 hardening and speedup lanes](.github/release-notes/v0.42.0.md) |
-| Identify future work and graduation criteria | [Roadmap](docs/roadmap.md) |
-| Look up arguments and defaults | [Help transcript](docs/cli-help.txt) |
+## Guides
+
+- [CLI](docs/cli.md) — Install Zams, run a deck, check results and query waveforms.
+- [Netlists](docs/netlists.md) — Write SPICE or Spectre, measure signals, extract RC and restart a transient.
+- [Analyses](docs/analyses.md) — Choose DC, AC, RF or yield analyses, characterize cells and measure eyes.
+- [Sensitivity](docs/sensitivity.md) — Differentiate shared parameters, rank wires and replay transient adjoints.
+- [Oscillators](docs/oscillators.md) — Check startup, trim frequency and measure phase noise or jitter.
+- [Power converters](docs/pmic.md) — Measure switching stability, loop gain and PMIC limits.
+- [EM and IR drop](docs/emir.md) — Check wire current, supply drop and self-heating.
+- [Timing paths](docs/sta-paths.md) — Verify frozen OpenSTA paths and write SDF.
+- [Reliability](docs/reliability.md) — Estimate rare failures, check assertions and model aging.
+- [Models and PDKs](docs/pdk.md) — Use built-in BSIM4, export passive RC or stage and qualify a kit.
+- [Co-simulation](docs/cosim.md) — Connect HDL, map pins, choose a runner and restore a run.
+- [Co-simulation checks](docs/cosim-checks.md) — Set timing limits, observe RTL, inspect supply rails and sample AC or loop gain.
+- [Integrations](docs/integrations.md) — Use Xschem, CACE, GTKWave or Surfer.
+
+## Reference
+
+- [CLI and data contract](docs/contract.md) — Look up exit codes, JSON versions, waveforms and the runner protocol.
+- [Schemas](docs/schemas.md) — Build study plans, grade corners and interpret JSON reports.
+- [Limits](docs/limits.md) — Diagnose errors and check model, solver or platform restrictions.
+
+## Project & Evidence
+
+- [Benchmarks](docs/benchmarks.md) — Cite current measurements, methodology and sealed reports.
+- [Benchmark history](docs/benchmarks-history.md) — Compare earlier SAR ADC runs, profiles and waveform errors.
+- [Verification](docs/verification.md) — Compare solver traces and verify Linux releases and OSDI archives.
+- [Roadmap](docs/roadmap.md) — Review planned work and promotion criteria.
+
+## Common tasks
+
+- Try [parallel clock windows](docs/cli.md#parallel-clock-windows), [frozen AC](docs/schemas.md#frozen-state-ac-snapshots) or [loop stability](docs/schemas.md#frozen-state-loop-stability).
+- Measure [converter FFT, INL and DNL](docs/analyses.md#converter-measurements) or [eye width and jitter](docs/analyses.md#eye-measurements-and-clock-recovery). Grade a [fitted channel](docs/cli.md#grade-a-fitted-channel).
+- Check [sequential yield](docs/schemas.md#sequential-joint-yield), [center a design](docs/schemas.md#deck-driven-centering) or [compare waveforms across corners](docs/schemas.md#pvt-waveform-equivalence).
+- Use [RFIC](docs/schemas.md#rfic-study-plans), [trim](docs/schemas.md#study-trim-plan), [SRAM](docs/schemas.md#6t-sram-stability-and-yield) and [fault](docs/schemas.md#study-fault-plan) plans.
+- Export [device lookup tables](docs/limits.md#device-lookup-tables), [Liberty and IBIS](crates/zams-cli/examples/characterization.md) or [passive RC models](docs/pdk.md#passive-rc-export).
 
 ## Invocation rules
 
@@ -53,7 +52,7 @@ Without a clone, fetch `docs/<file>` or `crates/zams-cli/examples/<file>` under 
 - For `sim --wave-out` or `--verify-ngspice`, pass `--probe 'v(out)'` unless `.print`, `.save` or `.probe` selects signals. `.meas` alone selects none.
 - `check` exits 0 for PASS or COMPLETED (smoke only), 1 FAIL, 2 usage, 3 input, 5 INCONCLUSIVE. Inspect status. `--manifest` requires `"schema_version": 2`.
 - `pins.json` requires `"schema_version":3`, or 4 for [snapshots and supply rails](docs/cosim-checks.md#map-v4). Use `structure.ports`, `structure.settings`, `observe`, `checks` and `report`. Use `wave query --events FILE.events --observe FILE.observe` to merge boundary and passive RTL logs.
-- Use `--json` on every command for one [zams.result/2](docs/contract-v1.md) document, even on failure. Read `status`, `exit_code`, `checks`, `diagnostics` and `runs[].table`. Stdout shows up to 20 rows per table. Repeat `-o` for full deck outputs. CSV stdout is complete.
+- Use `--json` on every command for one [zams.result/2](docs/contract.md) document, even on failure. Read `status`, `exit_code`, `checks`, `diagnostics` and `runs[].table`. Stdout shows up to 20 rows per table. Repeat `-o` for full deck outputs. CSV stdout is complete.
 - Co-simulation timing limits bind when supplied. Set `report_only` per check for observation. Recordings survive failed limits. See [check rules](docs/cosim-checks.md).
 - Stdio co-simulation allows 300 s for startup and a renewable 300 s simulation idle budget. Probes, writes and final EOF have 5 s deadlines. The standalone Celox 0.19.0 companion uses Rust 1.100.1.
 - `wave query FILE.zwf` errors on empty windows. `wave zoom --wave-in FILE.zwf` accepts them and emits `samples,min,max`. For crossings prefer `.meas tran` on accepted steps. `wave find` interpolates stored samples. Use `sim --wave-grid accepted` to store solver steps.

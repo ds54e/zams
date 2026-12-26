@@ -99,9 +99,9 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn("branches: [main, 'release/**']", ci_text)
         self.assertIn("needs: [docs]", ci_text)
         self.assertIn("needs.docs.outputs.run_code != 'false'", ci_text)
-        self.assertIn("test-windows:", ci_text)
-        self.assertIn("leg: [cli-0, cli-1, remaining-workspace, static-release-smoke]", ci_text)
-        self.assertIn("leg: [solve, cli-0, cli-1]", ci_text)
+        jobs = workflow_jobs(ci_text)
+        self.assertIn("leg: [cli-0, cli-1, cli-2, remaining-workspace, static-release-smoke]", jobs["test-windows"])
+        self.assertIn("leg: [solve, cli-0, cli-1]", jobs["test"])
         self.assertIn("cargo test --offline --locked -p zams-cli", ci_text)
         self.assertIn("cargo test --offline --locked --workspace --exclude zams-cli", ci_text)
         self.assertIn("-fuse-ld=lld", ci_text)
@@ -144,18 +144,26 @@ class PublicWorkflows(unittest.TestCase):
         targets |= {path.parent.name for path in (crate / "tests").glob("*/main.rs")}
         self.assertGreater(len(targets), 20)
         jobs = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())
-        for job, rest in (("test", "solve"), ("test-windows", "remaining-workspace")):
+        for job, legs, rest in (
+            ("test", ("cli-0", "cli-1"), "solve"),
+            ("test-windows", ("cli-0", "cli-1", "cli-2"), "remaining-workspace"),
+        ):
             with self.subTest(job=job):
-                first = leg_commands(jobs[job], "cli-0")
-                second = leg_commands(jobs[job], "cli-1")
-                self.assertEqual((len(first), len(second)), (2, 1))
-                for command in first + second:
-                    self.assertIn("--offline --locked -p zams-cli ", command)
-                # Any explicit target disables Cargo's default selection.
-                self.assertRegex(first[0], r" --lib\b")
-                self.assertRegex(first[0], r" --bins\b")
-                self.assertRegex(first[1], r" --doc\b")
-                selected = re.findall(r"--test (\w+)", " ".join(first + second))
+                selected = []
+                for leg in legs:
+                    commands = leg_commands(jobs[job], leg)
+                    self.assertEqual(len(commands), 2 if leg == "cli-0" else 1, leg)
+                    for command in commands:
+                        self.assertIn("--offline --locked -p zams-cli ", command)
+                    if leg == "cli-0":
+                        # Any explicit target disables Cargo's default selection.
+                        self.assertRegex(commands[0], r" --lib\b")
+                        self.assertRegex(commands[0], r" --bins\b")
+                        self.assertRegex(commands[1], r" --doc\b")
+                    args = " ".join(cmd.split(" -- ")[0] for cmd in commands)
+                    leg_targets = re.findall(r"--test ([\w-]+)", args)
+                    self.assertTrue(leg_targets, leg)
+                    selected.extend(leg_targets)
                 self.assertCountEqual(selected, targets)
                 others = leg_commands(jobs[job], rest)
                 self.assertEqual(len(others), 1)

@@ -26,6 +26,7 @@ to a file. Keep stderr separate for diagnostics.
 | `-b` / `--batch` | Batch RAW output defaults to the deck stem plus `.raw`. An explicit `-r` overrides deck writes. |
 | `sim`, `op`, `dc`, `ac` | Run a transient, operating point, DC sweep or frequency sweep. Use `sim --soa`, `dc --tf`, `dc --gm-id`, `ac --xf` or `ac --pz` for the corresponding specialized analysis. |
 | `noise`, `stb`, `sens`, `sp` | Compute noise spectra, stability margins, sensitivities or S-parameters. |
+| `sp step` | Fit Touchstone data and sample the response of one scattering entry to a step, ramp or pulse. |
 | `char` | Generate Liberty or IBIS models with `--liberty` or `--ibis`. Use `--verify-views` to check timing views. |
 | `emir` | Check extracted wire currents, IR drop and self-heating against limits, or run `--thermal-audit` for DC power balance. |
 | `rf`, `hb`, `pss`, `pss --pac`, `pss --pnoise` | Run RF characterization, harmonic balance or periodic steady-state, AC and noise analyses. |
@@ -39,6 +40,7 @@ to a file. Keep stderr separate for diagnostics.
 | `check scope`, `check --erc`, `check --sta-paths`, `check si` | Audit variation, check electrical rules, verify timing paths or grade signal integrity. |
 | `compat DECK [--json]` | Detect SPICE, Spectre, HSPICE or LTspice syntax and check sweep points without solving. Use trusted decks because validation can load native model libraries. |
 | `why DECK` | Inspect conflicting drivers and singularities. Add `--live` to run the selected solves and `--live --json` for ranked diagnostics. |
+| `why convergence`, `why pex` | Trace [solver recovery](cli.md#diagnose-convergence-and-check-electrical-rules) or [diagnose an extracted limit](analyses.md#diagnose-an-extracted-limit). |
 | `wave summary FILE.zwf [--json]` | Summarize one run as JSON. Use `--signals`, `--max-signals`, `--run`, `--from` and `--to` to select signals and samples. Add `--json` for JSON errors. |
 | `wave` | Use `query`, `zoom`, `diff`, `find`, `eye`, `meas`, `four`, `fft`, `linearity` or `soa`. |
 | `wave import`, `wave export` | Import RAW or PSF-ASCII. Export CSV, RAW, NPY (`--format npy`), PSF-ASCII (`--format psfascii`), FST or VCD. VCD export requires `--events`. |
@@ -305,42 +307,6 @@ and check the selected descriptor with `zams op DECK --op-info`.
   ignored. For `absdelay`, transient solves interpolate accepted samples.
   DC uses the steady-state value. AC and noise apply the exact `exp(-jωτ)`
   phase for each delay evaluated at the operating point. See [model limits](limits.md).
-
-## v0.25.0 robustness gate
-
-Run both stages from the repository root with the CLI and test targets built.
-The time budgets exclude compilation.
-
-```sh
-cargo test --offline --locked -p zams-cli --test v025_contract_and_robustness
-python3 scripts/soak_parsers.py --duration-s 720 --max-cases 250000 --plateau-s 45 --report-json soak.json
-```
-
-**Deterministic torture suite (under 60 seconds).** About 2,000 targeted
-cases complement the seeded parser tests. They check bitwise round trips,
-every proper byte prefix and tiny files claiming enormous dimensions. XWF2
-mutations repair FNV-1a checksums on metadata, index entries and blocks.
-Ledger mutations recompute each changed record's SHA-256. A truncated
-waveform or ledger header must fail cleanly. After a torn ledger append,
-resume must preserve every complete record and remove only the partial tail.
-On Linux the corruption tests run with a 256 MiB address-space limit.
-
-Time the CLI on 1,000, 10,000, 100,000 and 200,000 nested definitions,
-continuation lines and cyclic parameter dependencies. Use the median of
-three runs per size. A tenfold increase may cost at most 15× as much time.
-Spectre must accept 64 nested definitions and reject the 65th in under
-200 ms even in a 200,000-level deck. SPICE nesting, continuations and
-parameter cycles must each fail with the expected diagnostic in under 1 s.
-
-**Plateau-stopped soak (at most 15 minutes, fewer than 250,000 executions).**
-The flags above are the defaults. All workers share a 12-minute deadline
-and a case budget. The strict execution limit allows at most 249,998 mutated
-cases plus one seed invocation. Stop earlier after 45 seconds without a new
-combination of format, exit code and first diagnostic word, ignoring source
-locations. This is a proxy for parser behavior. Allow for
-seed generation and in-flight calls to finish. Require a successful exit,
-nonzero cases, zero panics and no failures. Keep the JSON report for the
-stop reason, counts and any failure's seed, worker, case index and input.
 
 ## Release matrix
 

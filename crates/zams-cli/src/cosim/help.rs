@@ -16,6 +16,8 @@ Digital simulation
                               Defaults to Xezim or Icarus for SV, Veryl for Veryl, Celox for mixed
   --digital-bin PATH          Compiler or runner (also ZAMS_DIGITAL_BIN)
   --digital-engine interp|jit|auto    Veryl, Celox or cmd execution engine
+  --runner-a2d LIST           Ordered controller input bindings
+  --runner-d2a LIST           Ordered controller output bindings
   --mode event|sampled        Event-driven (default) or fixed-period exchanges
   --sync sv|vpi|auto          Default sv, auto at 1fs for SV. VPI requires Unix and cc
   --tick 1ps|100fs|10fs|1fs   Exchange quantum (default 1ps, 1fs uses VPI or runner V4)
@@ -46,6 +48,9 @@ Recordings and results
   --verify-cold                   Compare trajectory, recordings and scalars at 0 ULP
 
 Analog simulation and reporting
+  --actimes T1,T2,...          Run .ac at settled digital exchanges with a voltage --probe
+  --stbtimes T1,T2,...         Run .stb at settled digital exchanges with a zero-volt probe
+                               Each list takes up to 64 strictly increasing exchange times
   --set NAME=VALUE[,VALUE...]   Override a SPICE parameter (repeatable)
                  Use ISLAND.NAME for one island, NAME for all matching islands.
   --temp C[,C...]               Override SPICE temperature in degrees Celsius

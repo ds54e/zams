@@ -90,9 +90,6 @@ change. The per-frequency lines report global estimates.
 and the worst accepted pivot error. The probes can miss combinations
 of errors, so this check cannot certify every entry of the final matrix.
 
-<a id="transient-startup-and-thermal-limits"></a>
-<a id="osdi-transient-and-thermal-limits-in-v0160"></a>
-
 ## Transient startup and thermal limits
 
 With `.tran ... uic` or `--uic`, Zams holds the declared terminal voltages
@@ -166,16 +163,10 @@ checkpoints and incremental results made with a different charge tolerance.
 
 ## MX solver settings
 
-`ZamsEnv` reads and validates solver overrides once per process. The MX
-preset accepts three settings. Invalid values and unknown `ZAMS_MX_*`
-names cause an error. Remove retired switches from the environment,
-even those set to zero.
-
-| Setting | Default | Accepted values |
-| --- | --- | --- |
-| `ZAMS_MX_MAX_STEP` | `6` | Positive finite multiplier of the transient step ceiling |
-| `ZAMS_MX_RADIUS_UV` | `100` | Finite, nonnegative bypass radius in microvolts |
-| `ZAMS_MX_GEAR_LTE` | `spice` | `spice` or `strict` Gear local truncation error policy |
+Use [the CLI presets](cli.md#presets-and-accuracy) to select solver behavior.
+Zams validates environment overrides once at startup. If an override is
+unknown or invalid, remove the named variable and restart the process.
+Setting it to zero still counts as an override.
 
 ## Batch validation
 
@@ -185,9 +176,7 @@ canonical name, including after SPEF `*NAME_MAP` expansion. Parallel
 resistors within one block are allowed. For sweeps, JSON records the
 coordinates of each run and CSV places the sweep axes under a single header.
 
-Leave `ZAMS_OSDI_BATCH` unset. The Berkeley BSIM4 adapter batches by default. For [qualification](pdk.md#qualification), distinguish the 18 offline decks from native model comparisons.
-
-<a id="experimental-previews-in-v0110"></a>
+The Berkeley BSIM4 adapter batches by default. For [qualification](pdk.md#qualification), distinguish the 18 offline decks from native model comparisons.
 
 ## Incremental simulation and checkpoint limits
 

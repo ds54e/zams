@@ -682,16 +682,12 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
     .map_err(|e| if gated { crate::usage_error(e) } else { e })?
     else {
         let mut out = crate::outcome::stdout();
-        let invocation = match command {
-            "gm-id" => "dc --gm-id",
-            "xf" => "ac --xf",
-            "pz" => "ac --pz",
-            other => other,
-        };
-        writeln!(
-            out,
-            "Usage: zams {invocation} --netlist FILE [OPTIONS]\n{help}\n{COMMON_HELP}"
-        )?;
+        // The wave dispatcher already printed both deck and recording usage.
+        if !matches!(command, "four" | "fft") {
+            let invocation = crate::help::invocation(command);
+            writeln!(out, "Usage: zams {invocation} --netlist FILE [OPTIONS]")?;
+        }
+        writeln!(out, "{help}\n{COMMON_HELP}")?;
         if command == "op" {
             writeln!(out,"  --info oppoint|captab  Write zams.info/1 JSON with device margins or terminal capacitances
   --headroom-min V     Flag margins below V (oppoint)

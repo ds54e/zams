@@ -1,10 +1,10 @@
 # Benchmark evidence
 
-[benchmarks.json](benchmarks.json) stores the current AWS measurements under `aws_sar_adc` and previous releases under versioned keys such as `aws_sar_adc_v0410`. The top-level `version` and `baseline` identify the older [release comparisons](#release-comparisons). When quoting a speedup, include the circuit, versions, preset, thread counts and run counts.
+[benchmarks.json](benchmarks.json) stores the current AWS measurements under `aws_sar_adc` and previous releases under versioned keys such as `aws_sar_adc_v0410`. The top-level `version` and `baseline` identify the older [release comparisons](benchmarks-history.md#release-comparisons). See [benchmark history](benchmarks-history.md) for earlier runs.
 
 ## v0.42.0 SKY130 11-bit SAR ADC
 
-Zams v0.42.0 (`--release`, thin LTO) and ngspice-47 KLU each used 8 threads on AWS EC2 `c8a.2xlarge` (AMD EPYC 9R45, Zen 5, 8 vCPUs, CPU only). Each Zams time is the median of 3 unprofiled runs. The cached ngspice baselines use 3 Full-RC runs and 2 C-only runs on the same instance type, archived with [v0.37.0](benchmarks-034-037.md#v0370-sky130-11-bit-sar-adc) and [v0.35.0](benchmarks-034-037.md#v0350-sky130-11-bit-sar-adc), respectively.
+Zams v0.42.0 (`cargo build --release`, thin LTO) and ngspice-47 KLU each used 8 threads on AWS EC2 `c8a.2xlarge` (AMD EPYC 9R45, Zen 5, 8 vCPUs, CPU only). Each Zams time is the median of 3 unprofiled runs. The cached ngspice baselines use 3 Full-RC runs and 2 C-only runs on the same instance type, archived with [v0.37.0](benchmarks-history.md#v0370-sky130-11-bit-sar-adc) and [v0.35.0](benchmarks-history.md#v0350-sky130-11-bit-sar-adc), respectively.
 
 Both decks cover **5 conversions over 976.6 ns** (exactly `976.5625 ns`, `.tran 50p 976.5625n 0 50p`). Full-RC PEX has 23,742 nodes and 606 BSIM4 OSDI devices and uses `--step-ladder on`.
 
@@ -19,7 +19,7 @@ Both presets reproduced all five ngspice codes on Full-RC `[947, 1097, 1243, 138
 
 ### Wall time and accuracy since v0.41.0
 
-All four Zams trajectories match [v0.41.0](benchmarks-038-041.md#v0410-sky130-11-bit-sar-adc) at 0 ULP. The edge errors and RMSE above compare Zams with ngspice. The previous `ax` and `mx` speedups over ngspice were 9.58× and 32.77× on Full-RC, 8.98× and 21.80× on C-only. Changes and speedups use unrounded Zams medians.
+All four Zams trajectories match [v0.41.0](benchmarks-history.md#v0410-sky130-11-bit-sar-adc) at 0 ULP. The edge errors and RMSE above compare Zams with ngspice. The previous `ax` and `mx` speedups over ngspice were 9.58× and 32.77× on Full-RC, 8.98× and 21.80× on C-only. Changes and speedups use unrounded Zams medians.
 
 | Extraction | Preset | v0.41.0 | v0.42.0 | Change |
 | --- | --- | ---: | ---: | ---: |
@@ -32,7 +32,7 @@ All four Zams trajectories match [v0.41.0](benchmarks-038-041.md#v0410-sky130-11
 
 AWS run `zams-20261226T051835Z-1cb6f2` (`v0420-rc`, `ap-northeast-1a`) used a release candidate that reported `zams 0.41.0` before the version bump. The AWS summaries do not record the CLI source commit or binary SHA-256 for this run. Both decks are external.
 
-The portable `bsim4_ecl_v40_bt_simd.osdi` adapter (`--march x86-64`, SHA-256 `ae382aaf5303f9a047fec1c38b3c5deb83d6f8b38c9d94ea7920690a37b64358`) selects AVX2 or AVX-512 at runtime. See [built-in BSIM4](pdk.md#built-in-bsim4) for the separate native path.
+The portable `bsim4_ecl_v40_bt_simd.osdi` adapter (`prepare_bsim4_ecl.py --march x86-64`, SHA-256 `ae382aaf5303f9a047fec1c38b3c5deb83d6f8b38c9d94ea7920690a37b64358`) selects AVX2 or AVX-512 at runtime. See [built-in BSIM4](pdk.md#built-in-bsim4) for the separate native path.
 
 Separate `--profile` runs recorded `reduced_newton_active=true` and `condense_fallbacks=0`. Only Full-RC `ax` needed interior refinement. The wall-time comparisons exclude these profiles.
 
@@ -104,99 +104,18 @@ Each signed error is the Zams edge time minus the ngspice edge time. A negative 
 
 </details>
 
-## Historical results
+## Methodology
 
-The linked archives preserve the original measurements and precision. Through v0.36.0, Full-RC covers one conversion and C-only uses the original label of 4 conversions despite five sampled codes. From v0.37.0 onward both cover 5 conversions.
-
-| Release and evidence | Full-RC conversions | Full-RC `ax` | Full-RC `mx` | C-only `ax` | C-only `mx` |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| <a id="v0410-sky130-11-bit-sar-adc"></a>[v0.41.0](benchmarks-038-041.md#v0410-sky130-11-bit-sar-adc) | 5 | 56.924 s | 16.645 s | 40.036 s | 16.493 s |
-| <a id="v0400-sky130-11-bit-sar-adc"></a>[v0.40.0](benchmarks-038-041.md#v0400-sky130-11-bit-sar-adc) | 5 | 63.692 s | 26.768 s | 44.898 s | 18.146 s |
-| <a id="v0390-sky130-11-bit-sar-adc"></a>[v0.39.0](benchmarks-038-041.md#v0390-sky130-11-bit-sar-adc) | 5 | 65.850 s | 28.023 s | 44.946 s | 18.347 s |
-| <a id="v0380-sky130-11-bit-sar-adc"></a>[v0.38.0](benchmarks-038-041.md#v0380-sky130-11-bit-sar-adc) | 5 | 65.243 s | 30.022 s | 45.795 s | 19.600 s |
-| <a id="v0370-sky130-11-bit-sar-adc"></a>[v0.37.0](benchmarks-034-037.md#v0370-sky130-11-bit-sar-adc) | 5 | 69.851 s | 32.479 s | 50.404 s | 22.006 s |
-| <a id="v0360-sky130-11-bit-sar-adc"></a>[v0.36.0](benchmarks-034-037.md#v0360-sky130-11-bit-sar-adc) | 1 | 19.753 s | 9.583 s | 62.533 s | 25.012 s |
-| <a id="v0350-sky130-11-bit-sar-adc"></a>[v0.35.0](benchmarks-034-037.md#v0350-sky130-11-bit-sar-adc) | 1 | 20.457 s | 9.532 s | 65.192 s | 25.463 s |
-| <a id="v0340-sky130-11-bit-sar-adc"></a>[v0.34.0](benchmarks-034-037.md#v0340-sky130-11-bit-sar-adc) | 1 | 24.614 s | 11.036 s | 70.907 s | 27.117 s |
-
-### v0.32.0 post-layout transients
-
-Zams v0.32.0 `--release` build with thin LTO, Intel Core i5-13500, CPU only. Zams used 20 threads and ngspice-47 KLU used 8. These are not equal-thread ratios. RMSE and edge error use the ngspice waveform as the reference. Both input decks are external.
-
-The 2D RC-mesh PEX deck has 35,344 nodes, 64 MOSFETs, 70,312 resistors and 70,500 capacitors. It runs for 20 ns at `reltol=1e-4`.
-
-| Simulator | Wall time | Transient time | Wall speedup | Transient speedup | `v(inv_16)` RMSE |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| ngspice-47 KLU, 8T | 139.88 s | 139.53 s | 1.00× | 1.00× | Reference |
-| Zams `ax`, 20T | 20.08 s | 16.33 s | **6.97×** | **8.54×** | 0.002 mV |
-| Zams `mx`, 20T | 11.08 s | 7.53 s | **12.62×** | **18.53×** | 0.013 mV |
-
-The full-RC extracted SKY130 11-bit SAR ADC has 23,742 nodes and 606 BSIM4 OSDI devices. It runs for 200 ns with `--preset ax --step-ladder on`. This is a different deck from B01 below.
-
-| `reltol` | ngspice-47 KLU, 8T | Zams wall, 20T | Zams transient, 20T | Wall speedup | Transient speedup |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `1e-4` | 145.30 s | 68.45 s | 66.80 s | **2.12×** | **2.18×** |
-| `1e-3` | 76.11 s | 48.09 s | 46.05 s | **1.58×** | **1.65×** |
-
-Each ADC row has one ngspice time, which is the baseline for both ratios. All runs return code 947. At `reltol=1e-4`, the `v(dv)` edge differs by −4.82 ps and the RMSE is 1.154 mV.
-
-### B01 four-conversion SAR ADC
-
-Zams v0.15.2, external SKY130 11-bit SAR ADC PEX `b01_4conv.sp`, idle Intel Core i5-13500, production `bsim4_ecl.osdi` built for x86-64-v3 with `ZAMS_OSDI_MX_HOT_V1`. No profiling. The 6T placement used performance cores. The [ngspice-47 KLU + OpenMP baselines](../CHANGELOG.md#0100---2026-12-21) are 1T 591.49 s, 6T 432.36 s and 12T 493 s.
-
-| Preset | Workers | Wall time | vs ngspice 1T | vs equal threads |
-| --- | ---: | ---: | ---: | ---: |
-| ax | 1T | 296.24 s | 2.00× | 2.00× |
-| ax | 6T | 114.05 s | 5.19× | 3.79× |
-| ax | 12T | 105.68 s | 5.60× | 4.67× |
-| ax | 20T | — | — | — |
-| mx | 1T | 101.37 s | 5.84× | 5.84× |
-| mx | 6T | 41.54 s | 14.24× | 10.41× |
-| mx | 12T | 42.54 s | 13.90× | 11.59× |
-| mx | 20T | 43.58 s | 13.57× | — |
-
-Ratios against 1T preserve the reported rounding. Recomputing from displayed seconds can differ by 0.01×. The unprofiled log has no ax 20T result and no ngspice 20T reference. A dash means unavailable. The five sampled codes `[951, 1093, 1231, 1364, 1487]` match at 0.0 LSB. Across measured threads within each preset, waveforms agree at 0 ULP. CSV SHA-256 prefixes are `619a1700d05edf6b` for ax and `153b5ccee83e6fdc` for mx. Check the metric of interest before relying on relaxed stepping.
-
-To repeat with your own copy of the external deck and matching model, run on an idle host with the same affinity. Vary the thread count and preset, save separate CSVs and compare within each preset.
-
-```sh
-time zams sim --netlist b01_4conv.sp --osdi "$ZAMS_OSDI_DIR/osdi/bsim4_ecl.osdi" \
-  --preset mx --threads 6 > mx-6.csv
-sha256sum mx-6.csv
-```
-
-### Release comparisons
-
-Release LTO binaries on idle Ubuntu 24.04 x86_64. Each value is the median of the listed timed CLI runs. One warm-up preceded each repeated series. Single-run old baselines had no warm-up. Fast means cx with `--accuracy fast`. Each fast comparison has its own cx measurement. The final column gives ngspice-47 time and speedup over that baseline where available (three runs, threads unpinned).
-
-| Workload | v0.15.1 | v0.15.2 | vs v0.15.1 | Runs old/new | ngspice time and speedup |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Multiplier DCOP, 11,228 MOS, 1T | 52.156 s | 354.94 ms | 146.94× | 1/5 | 7.028 s · 19.80× |
-| RC+MOS chain DCOP, 204,800 nodes, 1T | 70.073 s | 3.638 s | 19.26× | 1/3 | — |
-| TICER MaxTau grid, 10,240 nodes, 4T | 10.218 s | 19.29 ms | 529.68× | 1/3 | — |
-| VBIC 5 GHz, 1T | 614.46 ms | 25.77 ms | 23.84× | 5/5 | — |
-| IHP PSP103 PEX 512, cx → cx, 1T | 278.37 ms | 221.74 ms | 1.26× | 5/5 | — |
-| IHP PSP103 PEX 512, cx → fast, 1T | 274.09 ms | 149.39 ms | 1.83× | 5/5 | — |
-| IHP PSP103 PEX 512, mx → mx, 1T | 98.69 ms | 91.94 ms | 1.07× | 5/5 | — |
-| BSIM4 ECL PEX 1,024, cx → cx, 1T | 232.11 ms | 169.89 ms | 1.37× | 5/5 | — |
-| BSIM4 ECL PEX 1,024, cx → fast, 1T | 232.66 ms | 93.83 ms | 2.48× | 5/5 | — |
-| RC chain 1,024, 1 fF, cx → cx, 1T | 173.77 ms | 158.57 ms | 1.10× | 5/5 | 49.69 ms · 0.31× |
-| RC chain 1,024, 1 fF, cx → fast, 1T | 168.24 ms | 151.88 ms | 1.11× | 5/5 | 49.77 ms · 0.33× |
-| RC chain 1,024, 10 fF, cx → cx, 1T | 126.59 ms | 78.97 ms | 1.60× | 5/5 | 54.32 ms · 0.69× |
-| RC ladder 2,000, 0 V start, 1T | 64.46 ms | 63.67 ms | 1.01× | 5/5 | 34.39 ms · 0.54× |
-| IHP PSP103 200 MOS, mx → mx, 4T | 272.45 ms | 261.47 ms | 1.04× | 5/5 | — |
-| IHP PSP103 200 MOS, cx → cx, 4T | 393.14 ms | 385.83 ms | 1.02× | 5/5 | — |
-| RC+MOS chain DCOP, 51,200 nodes, 1T | 3.516 s | 817.15 ms | 4.30× | 5/5 | — |
-
-The multiplier used `zams op --netlist mult_16_0.op.sp --threads 1` and `ngspice -b mult_16_0.op.sp`. For the grid use `zams pdk rc --netlist grid.dspf --reduce reduced.dspf --fmax 1e10 --rtol 0.01 --threads 4`. The comparison uses the successful reduction run. The PEX chains have 16 inverter stages with 32 (IHP) or 64 (BSIM4) RC segments per stage. Measure `v(n16)` with `.tran 5p 2n`. These generated benchmark inputs are external. The [changelog](../CHANGELOG.md#0152---2026-12-22) records the accuracy checks.
-
-## Qualification
-
-The v0.12.0 SKY130, GF180MCU and SG13G2 regression passed 720/720 (450 primitive + 270 design cases), zero skips and 0 ULP between 1T and 4T. See [qualification scope and replay](pdk.md#qualification). Simulator agreement does not establish silicon performance.
+Report the circuit, extraction, conversion window, simulator versions,
+preset, thread counts and run counts alongside a speedup. Divide the
+unrounded ngspice median by the unrounded Zams median. Keep profiled
+runs separate. Use the same input deck and host configuration when
+comparing releases. Check code agreement, maximum absolute edge error
+and waveform RMSE together before drawing conclusions about timing.
 
 ## Published evidence
 
-- [M58 small decks](m58-small-decks.md)
+- [Current results](#v0420-sky130-11-bit-sar-adc), [earlier measurements](benchmarks-history.md) and [model qualification](benchmarks-history.md#qualification).
 - [v0.6.0 sealed report](status.md), [case results and hashes](status.json), [host timings](timings.json) and [seal](status.sha256). The 60 open-PDK circuits use typical corners and 27 °C. The sampled DC/transient voltage bound is 2 mV. AC and noise use separate frequency metrics.
 - [v0.5.2 sealed subsystems](subsystems.md), [machine results](subsystems.json) and [seal](subsystems.sha256).
 

@@ -38,6 +38,9 @@ use storage::{Location, Snapshot};
 use zams_cli::campaign::LedgerReader;
 
 const HELP: &str = "Usage: zams study run STUDY.json --out DIR [--resume] [--threads N]
+       zams study sim|pss --corner NAME=FILE.sp [OPTIONS]
+       zams study mc --netlist FILE --analysis dc|ac|tran --runs N --seed N --campaign DIR [OPTIONS]
+       zams study corner --netlist FILE --analysis dc|ac|tran [OPTIONS]
        zams study branches MANIFEST --out DIR [--threads N] [--json]
        zams study pmic MANIFEST.json [--threads N] [--json]
        zams study rfic PLAN.json [--threads N] [--osdi FILE] [--json]
