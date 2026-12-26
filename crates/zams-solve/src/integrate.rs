@@ -474,6 +474,9 @@ impl std::fmt::Display for RejectionReasons {
 
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
+    /// Transient limiter and sparse update counts. Like last_linear, this
+    /// diagnostic is omitted from disk checkpoints.
+    pub limited_nr: crate::LimitedNrTelemetry,
     pub failures: crate::FailureHistory,
     pub accepted: u64,
     pub rejected: u64,
@@ -6477,6 +6480,7 @@ impl Simulator {
         let mut scratch = std::mem::take(&mut self.scratch);
         let mut result = self.step_locked(limit, next_break, report, &mut scratch);
         self.scratch = scratch;
+        self.circuit.collect_limited_nr(&mut self.stats.limited_nr);
         self.circuit.native_exact_step(false);
         self.circuit.native_step_origin(None)?;
         if let Err(cause) = &mut result {

@@ -93,6 +93,7 @@ pub use doctor::{ConvergenceTrace, RecoveryAttempt, Residual, RowId};
 mod osdi;
 mod thermal;
 pub mod energy;
+pub use crate::sparse_lu::ordering::SymbolicCostModel;
 pub use crate::tral::{TralArenaStats, TralConfig, TralStats};
 use crate::{
     api::{AmsValue, Coupling},
@@ -7209,8 +7210,14 @@ impl ReducedNewton {
         .map_err(|_| ReducedFailure::Rank)?;
         // Finishing a CSC update clears the previous stage coefficient.
         sparse.record_stage(k, &self.values);
+        let prior_updates = w.lu_calls.1;
         self.lu
             .record_update(before, &mut w.lu_calls, self.stage.h.dim());
+        w.newton_scratch.limited_nr.record_stamp_refactors(
+            w.lu_calls.1 - prior_updates,
+            w.limited,
+            self.scratch.has_limit_correction(),
+        );
         // solve_csc must see the exact coefficients that produced L and U,
         // even when the next evaluation stamps a different tangent.
         std::mem::swap(&mut self.values, &mut self.factored);
@@ -8413,6 +8420,7 @@ impl ReducedNewton {
         let mut wakes = w.native.as_ref().map_or(0, |n| n.tral_stats.wake_events);
         for iter in 0..100 {
             let start = Instant::now();
+            w.newton_scratch.limited_nr.total_nr_iterations += 1;
             if iter != 0 && !iteration_history.is_empty() {
                 w.native
                     .as_ref()
@@ -8434,11 +8442,13 @@ impl ReducedNewton {
                             .is_none_or(|columns| !columns.is_empty())
                 });
             let mut terminal = None;
+            let mut probe_limits = (false, false);
             if entry_probe || frozen_norm.is_some() {
                 if entry_probe {
                     self.scratch.probe_tolerances = None;
                 }
                 self.stamp_iteration(core, w, t, k, history, false)?;
+                probe_limits = (w.limited, self.scratch.has_limit_correction());
                 let norm = self.scaled_residual(circuit);
                 let before = frozen_norm.take();
                 let probe = self
@@ -8539,6 +8549,11 @@ impl ReducedNewton {
                 self.stamp_iteration(core, w, t, k, history, true)?;
             }
             let elapsed = start.elapsed();
+            // A declined frozen probe can be restamped at the same iterate.
+            // Preserve its veto even if the replacement stamp is clean.
+            let limited = probe_limits.0 || w.limited;
+            let correction = probe_limits.1 || self.scratch.has_limit_correction();
+            w.newton_scratch.limited_nr.record_limits(limited, correction);
             // Count a selective balance wake or a trust-region exit once
             // on the first stamp that incorporates the new native laws.
             let current = w.native.as_ref().map_or(0, |n| n.tral_stats.wake_events);
@@ -9056,6 +9071,8 @@ impl Circuit {
             }
             w.stage_tangent = None;
             w.invalidate_probes();
+            // Count each attempt, including chord re-solves and failed retries.
+            let before_refactors = w.lu_calls.1;
             let result = reduced.solve(
                 self,
                 &mut w,
@@ -9067,6 +9084,7 @@ impl Circuit {
                     iteration: &iteration_history,
                 },
             );
+            w.newton_scratch.limited_nr.total_refactors += w.lu_calls.1 - before_refactors;
             if let Some(before) = before {
                 let p = w.reduced_profile.as_mut().unwrap();
                 p.record_phases(before, reduced.phases());
@@ -9458,10 +9476,45 @@ enum FlowRequest<'a> {
     Jump(&'a [f64]),
 }
 
+/// Transient Newton work, including retries, excluding the initial DC solve.
+/// A residual probe and its replacement stamp belong to one iteration.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LimitedNrTelemetry {
+    /// Attempted Newton iterations, including failed trials and rollbacks.
+    pub total_nr_iterations: u64,
+    /// Iterations in which the device stamp signaled voltage limiting.
+    pub limited_nr_iterations: u64,
+    /// Iterations with nonzero current or charge limiter corrections.
+    pub limit_correction_iterations: u64,
+    /// Fixed-pivot LU updates on stamps with limiting or a nonzero correction.
+    /// Includes updates that would have been needed even without limiting.
+    pub limited_stamp_refactors: u64,
+    /// Same fixed-pivot convention as the second count in [Circuit::sparse_calls].
+    pub total_refactors: u64,
+    /// Cost of the active sparse factor, absent for dense solves.
+    pub symbolic_r_hat: Option<f64>,
+}
+
+impl LimitedNrTelemetry {
+    fn record_limits(&mut self, limited: bool, correction: bool) {
+        self.limited_nr_iterations += u64::from(limited);
+        self.limit_correction_iterations += u64::from(correction);
+    }
+
+    // Attribute only the updates made on this stamp. The whole Newton
+    // attempt contributes to total_refactors, including any other solves.
+    fn record_stamp_refactors(&mut self, updates: u64, limited: bool, correction: bool) {
+        if limited || correction {
+            self.limited_stamp_refactors += updates;
+        }
+    }
+}
+
 // Lazily sized, private to a Newton workspace. The accepted continuation
 // seed stays live until its replacement has passed all convergence checks.
 #[derive(Default, Debug)]
 struct NewtonScratch {
+    limited_nr: LimitedNrTelemetry,
     dc_dense: DenseScratch,
     inconclusive: Vec<std::sync::atomic::AtomicU64>,
     wake_rows: Vec<bool>,
@@ -10654,6 +10707,12 @@ impl Workspace {
             state.flush_lu_updates(total);
         }
         self.sparse.flush_lu_updates();
+        (self.active_lu_shape(), self.sparse.lu_updates)
+    }
+
+    // Only fixed cache slots and stored shape metadata. Unlike observe_lu,
+    // reading this snapshot never drains update counters.
+    fn active_lu_shape(&mut self) -> LuShape {
         let reduced = self.reduced.as_mut().and_then(|plan| {
             let factor = plan.lu.factorization.sparse_numeric()?;
             Some(("reduced", factor.shape()?))
@@ -10672,14 +10731,13 @@ impl Workspace {
                 .chain(linear)
                 .find_map(|c| Some(("full", c.factorization.sparse_numeric()?.shape()?)))
         };
-        let shape = reduced.or_else(condensed).or_else(full).map_or_else(
+        reduced.or_else(condensed).or_else(full).map_or_else(
             LuShape::default,
             |(source, factor)| LuShape {
                 source,
                 factor: Some(factor),
             },
-        );
-        (shape, self.sparse.lu_updates)
+        )
     }
 
     fn reset_reduced(&mut self) {
@@ -16684,6 +16742,20 @@ impl Circuit {
     pub fn sparse_calls(&self) -> (u64, u64) {
         self.workspace.lock().unwrap().lu_calls
     }
+
+    // Transfer trial work once per step, independently of profile collection.
+    pub(crate) fn collect_limited_nr(&self, total: &mut LimitedNrTelemetry) {
+        let mut w = self.workspace.lock().unwrap();
+        let step = std::mem::take(&mut w.newton_scratch.limited_nr);
+        total.total_nr_iterations += step.total_nr_iterations;
+        total.limited_nr_iterations += step.limited_nr_iterations;
+        total.limit_correction_iterations += step.limit_correction_iterations;
+        total.total_refactors += step.total_refactors;
+        total.limited_stamp_refactors += step.limited_stamp_refactors;
+        if step.total_nr_iterations != 0 {
+            total.symbolic_r_hat = w.active_lu_shape().factor.map(|f| f.cost.r_hat);
+        }
+    }
     /// Evaluate the DC residual and recapture equilibrium with the accepted
     /// switch positions fixed and independent waveforms sampled at `t`.
     /// A failed recapture leaves the residual available for diagnostics.
@@ -17589,6 +17661,7 @@ impl Circuit {
         let mut y = w.newton_scratch.take_iterate();
         for iter in 0..8 {
             let start = Instant::now();
+            w.newton_scratch.limited_nr.total_nr_iterations += 1;
             let stamp = |w: &mut Workspace, bias: &[f64], delta: bool| {
                 let _assembly = crate::profiling::Stage::Assembly.enter();
                 w.rhs.copy_from_slice(&source[..n]);
@@ -17955,6 +18028,9 @@ impl Circuit {
         let mut count = 0;
         let mut progress = dc::Progress::default();
         let mut balance = None;
+        // Include probes, rollbacks and condensed-to-full retries even when
+        // the iteration returns before or after its main solve.
+        let before_refactors = w.lu_calls.1;
         let result = (|| {
             type Iteration =
                 std::result::Result<ControlFlow<(Vec<f64>, Metrics), Vec<f64>>, StageFailure>;
@@ -17978,6 +18054,9 @@ impl Circuit {
              -> Iteration {
                 dc::check_stop(stop)?;
                 count = iter + 1;
+                if transient {
+                    w.newton_scratch.limited_nr.total_nr_iterations += 1;
+                }
                 // After exhausting strict jump iterations, equilibrate the
                 // differentiated system. A buffered nonlinear gate can mix
                 // femtofarad charge rows with unit voltage constraints.
@@ -18130,6 +18209,16 @@ impl Circuit {
                 if let Some(e) = w.native_error.take() {
                     return Err(e.into());
                 }
+                // A declined probe is restamped at x from the original
+                // limiter history. Read that stamp once, before an unlimited
+                // endpoint sample can clear the correction buffers.
+                let stamp_corrected = transient
+                    && !modified
+                    && (w.jacobian_corrected
+                        || w.native.as_ref().is_some_and(|n| n.has_limit_correction()));
+                if transient && !modified {
+                    w.newton_scratch.limited_nr.record_limits(w.limited, stamp_corrected);
+                }
                 #[cfg(test)]
                 if self.reduced_newton
                     && fixed_sparse
@@ -18197,6 +18286,7 @@ impl Circuit {
                     }
                 }
                 let was_limited = w.limited;
+                let prior_updates = w.lu_calls.1;
                 let reused = !nonlinear && factors.is_some();
                 let solve = match (source_jump, chord) {
                     (Some((q, _)), _) => Ok((
@@ -18241,6 +18331,13 @@ impl Circuit {
                         }
                     }
                 };
+                if transient {
+                    w.newton_scratch.limited_nr.record_stamp_refactors(
+                        w.lu_calls.1 - prior_updates,
+                        was_limited,
+                        stamp_corrected,
+                    );
+                }
                 let solve = solve.or_else(|err| {
                     if self.traits().osdi && matches!(eq, Equation::Dc(_)) {
                         *factors = None;
@@ -19015,6 +19112,9 @@ impl Circuit {
             w.certify_condensed_rank()?;
             Ok(solution)
         });
+        if matches!(eq, Equation::Transient(..)) {
+            w.newton_scratch.limited_nr.total_refactors += w.lu_calls.1 - before_refactors;
+        }
         if let (Some(key), Ok((_, metrics))) = (linear_key, &result) {
             if nonlinear && direct && !self.condense && w.sparse.full_direct_solved {
                 w.sparse.mutual_key = Some(key);
@@ -20454,6 +20554,217 @@ impl Circuit {
 #[cfg(test)]
 #[path = "chord_depth.rs"]
 mod chord_depth;
+
+#[cfg(test)]
+mod limited_nr_tests {
+    use super::*;
+    use crate::{Config, Method, MosType, Simulator};
+
+    // The built-in diode limits the Newton step via damping. Stamp a
+    // grounded Shockley junction with the same pnjlim at evaluation time
+    // so the device reports the limiter explicitly, as an OSDI model does.
+    struct Junction([Node; 1], std::sync::Mutex<f64>);
+
+    impl DeviceEval for Junction {
+        fn nodes(&self) -> &[Node] {
+            &self.0
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> crate::EvalFlags {
+            let (isat, vt) = (1e-14, 0.026);
+            let raw = p.x[0];
+            let v = if p.enable_lim {
+                let mut old = self.1.lock().unwrap();
+                *old = pnjlim(raw, *old, vt, crate::device::junction_critical(isat, vt));
+                *old
+            } else {
+                raw
+            };
+            let (_, i, g) = crate::device::diode_tangent(v, isat, vt);
+            s.f[0] = i + g * (raw - v);
+            s.jf[0] = g;
+            crate::EvalFlags {
+                limited: v != raw,
+                ..Default::default()
+            }
+        }
+    }
+
+    #[test]
+    fn limited_nr_refactors_count_actual_updates_once() {
+        let mut t = LimitedNrTelemetry::default();
+        for (updates, limited, correction, expected) in [
+            (0, true, true, 0),
+            (2, false, false, 0),
+            (1, true, false, 1),
+            (1, false, true, 2),
+            (2, true, true, 4),
+        ] {
+            t.record_stamp_refactors(updates, limited, correction);
+            assert_eq!(t.limited_stamp_refactors, expected);
+        }
+    }
+
+    #[test]
+    fn limited_nr_switching_diode_mos_is_bit_exact() -> Result<()> {
+        let h = 1e-9;
+        let ax = Some(ReducedPreset::Ax);
+        let mx = Some(ReducedPreset::Mx {
+            reference_max_step: h,
+        });
+        // Accepted trajectory digests measured before adding telemetry.
+        for (name, preset, method, depth, baseline) in [
+            ("cx", None, Method::TrBdf2, 1, 0x2ae0_258d_db94_5325_u64),
+            ("ax", ax, Method::TrBdf2, 3, 0x1b5f_57fc_a523_073e),
+            ("mx", mx, Method::SpiceTrap, 1, 0xcc36_043e_2fa7_205d),
+        ] {
+            let mut reference = None;
+            for workers in [1, 4, 8] {
+                let mut b = CircuitBuilder::new();
+                let input = b.node("in");
+                let drive = vec![(0., 0.), (h, 0.), (2. * h, 2.), (4. * h, 2.), (5. * h, 0.)];
+                b.voltage(input, GROUND, Source::Pwl(drive));
+                let tap = b.node("tap");
+                let out = b.node("out");
+                b.resistor(input, tap, 500.);
+                b.resistor(tap, out, 500.);
+                b.capacitor(out, GROUND, 1e-14);
+                // Eight grains of independently limited device evaluations.
+                for _ in 0..1024 {
+                    b.device(Box::new(Junction([out], Default::default())));
+                }
+                b.mos1(Mos1::new(MosType::Nmos, out, input, GROUND, GROUND));
+                let mut circuit = b.build()?;
+                circuit.set_reduced_preset(preset);
+                let config = Config {
+                    backend: Backend::Sparse,
+                    method,
+                    initial_step: h,
+                    max_step: h,
+                    adaptive: false,
+                    reduced_newton: preset.is_some(),
+                    chord_depth: depth,
+                    osdi_workers: workers,
+                    observe_trajectory_hash: true,
+                    ..Default::default()
+                };
+                let mut sim = Simulator::new(circuit, config, vec![], true)?;
+                assert_eq!(sim.stats.limited_nr, LimitedNrTelemetry::default());
+                let mut dc = LimitedNrTelemetry::default();
+                sim.circuit.collect_limited_nr(&mut dc);
+                assert_eq!(dc, LimitedNrTelemetry::default());
+                let before = sim.circuit.sparse_calls().1;
+                sim.advance(7. * h)?;
+                let t = sim.stats.limited_nr;
+                let hash = sim.trajectory_digest().unwrap();
+                eprintln!(
+                    "{name} {workers}T limited_nr_iterations/total_nr_iterations={}/{} \
+                     limited_stamp_refactors/total_refactors={}/{} limit_correction_iterations={} \
+                     symbolic_r_hat={:?} waveform_hash={hash:016x}",
+                    t.limited_nr_iterations,
+                    t.total_nr_iterations,
+                    t.limited_stamp_refactors,
+                    t.total_refactors,
+                    t.limit_correction_iterations,
+                    t.symbolic_r_hat,
+                );
+                assert!((1..=t.total_nr_iterations).contains(&t.limited_nr_iterations));
+                assert!(t.limit_correction_iterations <= t.total_nr_iterations);
+                assert_eq!(t.total_refactors, sim.circuit.sparse_calls().1 - before);
+                assert!(t.total_refactors > 0 && t.limited_stamp_refactors <= t.total_refactors);
+                let ratio = t.symbolic_r_hat.unwrap();
+                assert!(ratio.is_finite() && ratio > 0.);
+                if cfg!(all(
+                    target_os = "linux",
+                    target_env = "gnu",
+                    target_arch = "x86_64"
+                )) {
+                    assert_eq!(hash, baseline);
+                }
+                let observed = (t, ratio.to_bits(), hash);
+                assert_eq!(observed, *reference.get_or_insert(observed));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn limited_nr_limiter_veto_across_sparse_paths() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_model("limiter")?;
+        let out = b.node("out");
+        b.add_osdi_instance("limiter", &[], &[], &[], &[out, GROUND], 27.)?;
+        // Give condensation enough rows without loading the limiter.
+        for _ in 0..512 {
+            let p = b.private_node();
+            b.resistor(p, GROUND, 1.);
+            b.capacitor(p, GROUND, 1.);
+        }
+        let bank = b.build()?;
+        let h = 2_f64.powi(-18);
+        let mut guess = bank.initial();
+        guess[out.0] = -0.;
+        let mut history = bank.initial();
+        history[out.0] = -1024. * h;
+        for path in ["full", "condense1", "reduced"] {
+            let mut c = bank.worker_clone()?;
+            c.condense = path == "condense1";
+            c.reduced_newton = path == "reduced";
+            let (x, _) = c.stage(1., &guess, 1., &history, &Backend::Sparse)?;
+            assert_eq!(x[out.0], -1023.5 * h);
+            let mut t = LimitedNrTelemetry::default();
+            c.collect_limited_nr(&mut t);
+            assert_eq!(c.workspace.lock().unwrap().active_lu_shape().source, path);
+            assert_eq!(t.limited_nr_iterations, 1, "{path}");
+            assert_eq!(t.limited_stamp_refactors, 1, "{path}");
+            assert_eq!(t.total_refactors, c.sparse_calls().1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn limited_nr_native_probe_veto_counts_one_refactor() -> Result<()> {
+        // The native limiter declines the negative kink at -1024 * 2^-18.
+        // Its full restamp has a new slope and must replace the old LU once.
+        let h = 2_f64.powi(-18);
+        let circuit = Circuit::test_probe_bank(None)?;
+        let history = [-(circuit.core.layouts.len() as f64) * 1024. * h];
+        let (x, _) = circuit.stage(1., &[-0.], 1., &history, &Backend::Sparse)?;
+        assert_eq!(x[0].to_bits(), (-1023.5 * h).to_bits());
+        let mut t = LimitedNrTelemetry::default();
+        circuit.collect_limited_nr(&mut t);
+        assert_eq!(t.limited_nr_iterations, 1);
+        assert_eq!(t.limited_stamp_refactors, 1);
+        assert_eq!(t.total_refactors, circuit.sparse_calls().1);
+        Ok(())
+    }
+
+    #[test]
+    fn limited_nr_chord_rollback_counts_all_updates() -> Result<()> {
+        let mut c = Circuit::test_probe_bank(None)?;
+        c.chord_depth = 3;
+        let h = 2_f64.powi(-18);
+        // The positive kink accepts one chord, then rejects the follow-up.
+        // The cold rollback searches for pivots. Repeating the stage first
+        // updates the retained slope-eight tangent back to slope one.
+        let history = [c.core.layouts.len() as f64 * 1024. * h];
+        let mut t = LimitedNrTelemetry::default();
+        for stage in 1..=2 {
+            let (x, _) = c.stage(stage as f64, &[-0.], 1., &history, &Backend::Sparse)?;
+            assert_eq!(x[0], 1023.5 * h);
+            let work = c.workspace.lock().unwrap().chords;
+            assert_eq!((work.solves, work.rollbacks), (stage, stage));
+            c.collect_limited_nr(&mut t);
+            assert_eq!(t.total_refactors, c.sparse_calls().1);
+        }
+        assert!(t.total_refactors > 0);
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 #[path = "tral_certification_tests.rs"]

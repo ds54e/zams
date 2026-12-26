@@ -912,8 +912,10 @@ impl Flat {
             }
             inject(dst.charge, q, out.q[k]);
             if request.mode.limit {
-                dst.lim[row] += out.lim_rhs_resist[k];
-                inject(dst.qlim, q, out.lim_rhs_react[k]);
+                dst.corrections.add(&mut dst.lim[row], out.lim_rhs_resist[k]);
+                if q != GROUND {
+                    dst.corrections.add(&mut dst.qlim[q.0], out.lim_rhs_react[k]);
+                }
             }
         }
         if request.need_jacobian {
@@ -1029,6 +1031,7 @@ struct BatchPlan {
 struct AlignedTile(Mutex<Tile>);
 
 struct Tile {
+    corrections: Corrections,
     sums: Vec<[f64; 3]>,
     pending: usize,
     limited: bool,
@@ -1086,7 +1089,10 @@ pub(super) struct Workspace {
 impl Workspace {
     pub(super) fn is_idle(&self) -> bool {
         self.outputs.iter().all(|c| c.stamps.is_empty())
-            && self.tiles.iter().all(|t| t.0.try_lock().is_ok())
+            && self
+                .tiles
+                .iter()
+                .all(|t| t.0.try_lock().is_ok_and(|tile| !tile.corrections.any()))
     }
 
     pub(super) fn storage(&self) -> Vec<usize> {
@@ -1108,6 +1114,33 @@ pub(super) struct Colors {
     endpoint: Option<tape::Endpoint>,
 }
 
+// Track the change in the number of nonzero correction slots. A later
+// writer can cancel an earlier one, even across colors. Each batch owns
+// its signed delta until the same join that merges the private sums.
+#[derive(Default)]
+pub(super) struct Corrections(std::cell::Cell<isize>);
+
+impl Corrections {
+    fn record(&self, before: f64, after: f64) {
+        let change = (after != 0.) as isize - (before != 0.) as isize;
+        self.0.set(self.0.get() + change);
+    }
+
+    fn add(&self, dst: &mut f64, value: f64) {
+        let before = *dst;
+        *dst += value;
+        self.record(before, *dst);
+    }
+
+    fn merge(&self, batch: Self) {
+        self.0.set(self.0.get() + batch.0.into_inner());
+    }
+
+    pub(super) fn any(&self) -> bool {
+        self.0.get() != 0
+    }
+}
+
 // Keep the lifetime of each exclusive slice in its handle. Only Colors::run
 // publishes the handles to workers. The color construction below guarantees
 // distinct output indices across simultaneous batches, including merged
@@ -1127,17 +1160,8 @@ impl<'a> From<&'a mut [f64]> for Output<'a> {
         }
     }
 }
-impl Output<'_> {
-    unsafe fn write(&self, slot: usize, v: f64, first: bool) {
-        assert!(slot < self.len);
-        // SAFETY: the caller owns this slot for the duration of the batch.
-        unsafe {
-            let p = self.ptr.add(slot);
-            *p = if first { 0. + v } else { *p + v };
-        }
-    }
-}
 pub(super) struct Buffers<'a> {
+    pub corrections: &'a Corrections,
     pub flow: &'a mut [f64],
     pub lim: &'a mut [f64],
     pub scale: &'a mut [f64],
@@ -1157,30 +1181,46 @@ struct Targets<'a> {
     jr: Output<'a>,
     jq: Output<'a>,
 }
-impl Targets<'_> {
+struct Writer<'a> {
+    targets: &'a Targets<'a>,
+    corrections: &'a Corrections,
+}
+
+impl Writer<'_> {
     unsafe fn write(&self, field: Field, dst: usize, v: [f64; 3], first: bool) {
+        let t = self.targets;
         // SAFETY: writers within a color are disjoint. Across colors a join
         // or the follower's mutex orders every pair of conflicting writes.
         // Private sums are merged only after all workers have joined.
         unsafe {
+            let write = |out: &Output<'_>, value: f64, correction: bool| {
+                assert!(dst < out.len);
+                let p = out.ptr.add(dst);
+                let before = if first { 0. } else { *p };
+                let after = before + value;
+                *p = after;
+                if correction {
+                    self.corrections.record(before, after);
+                }
+            };
             match field {
                 Flow => {
-                    self.flow.write(dst, v[0], first);
-                    if self.limit {
-                        self.lim.write(dst, v[1], first);
+                    write(&t.flow, v[0], false);
+                    if t.limit {
+                        write(&t.lim, v[1], true);
                     }
-                    if self.endpoint {
-                        self.scale.write(dst, v[2], first);
+                    if t.endpoint {
+                        write(&t.scale, v[2], false);
                     }
                 }
                 Charge => {
-                    self.charge.write(dst, v[0], first);
-                    if self.limit {
-                        self.qlim.write(dst, v[1], first);
+                    write(&t.charge, v[0], false);
+                    if t.limit {
+                        write(&t.qlim, v[1], true);
                     }
                 }
-                ResistJac => self.jr.write(dst, v[0], first),
-                ChargeJac => self.jq.write(dst, v[0], first),
+                ResistJac => write(&t.jr, v[0], false),
+                ChargeJac => write(&t.jq, v[0], false),
             }
         }
     }
@@ -1467,6 +1507,11 @@ impl BatchPlan {
         let combined = request.combined;
         tile.bound = f64::INFINITY;
         tile.limited = false;
+        tile.corrections = Corrections::default();
+        let dst = Writer {
+            targets: dst,
+            corrections: &tile.corrections,
+        };
         // A latent device can skip the planned first writer.
         if !fresh {
             tile.sums.fill([0.; 3]);
@@ -1486,7 +1531,7 @@ impl BatchPlan {
                     if limit {
                         accumulate(&mut sum[1], v[1]);
                     }
-                    if dst.endpoint && f == Flow {
+                    if dst.targets.endpoint && f == Flow {
                         accumulate(&mut sum[2], v[2]);
                     }
                 }
@@ -1803,6 +1848,7 @@ impl Colors {
                 .iter()
                 .map(|plan| {
                     AlignedTile(Mutex::new(Tile {
+                        corrections: Corrections::default(),
                         sums: vec![[0.; 3]; plan.shared.len()],
                         pending: plan.predecessors,
                         bound: f64::INFINITY,
@@ -1832,17 +1878,22 @@ impl Colors {
     ) {
         let mut sums = vec![Vec::new(); self.batches.len()];
         let shared = |id: usize, buffers: &mut Buffers<'_>, visit: &mut dyn FnMut(&mut f64)| {
+            let correction = |slot: &mut f64, visit: &mut dyn FnMut(&mut f64)| {
+                let before = *slot;
+                visit(slot);
+                buffers.corrections.record(before, *slot);
+            };
             for &(field, slot) in &self.batches[id].shared {
                 let i = (slot & !FIRST) as usize;
                 match field {
                     Flow => {
                         visit(&mut buffers.flow[i]);
-                        visit(&mut buffers.lim[i]);
+                        correction(&mut buffers.lim[i], visit);
                         visit(&mut buffers.scale[i]);
                     }
                     Charge => {
                         visit(&mut buffers.charge[i]);
-                        visit(&mut buffers.qlim[i]);
+                        correction(&mut buffers.qlim[i], visit);
                     }
                     ResistJac if request.need_jacobian => visit(&mut buffers.jr[i]),
                     ChargeJac if request.need_jacobian && request.combined.is_none() => {
@@ -1974,6 +2025,7 @@ impl Colors {
                 plan, arenas, counters, workspace, charge, buffers, workers, request,
             );
         }
+        let corrections = buffers.corrections;
         let dst = self.targets(buffers, endpoint, request);
         let size = self.batch_size;
         assert!(size.is_multiple_of(EVAL_DEVICES));
@@ -2051,7 +2103,7 @@ impl Colors {
         workspace.outputs = outputs.into_iter().map(EvalStamps::empty).collect();
         result?;
         let _scatter = crate::profiling::Stage::Scatter.enter();
-        Ok(self.merge_private(workspace, &dst, request))
+        Ok(self.merge_private(workspace, &dst, request, corrections))
     }
 
     fn scatter_batches(
@@ -2142,7 +2194,12 @@ impl Colors {
         workspace: &mut Workspace,
         dst: &Targets<'_>,
         request: &DeviceEvaluation<'_>,
+        corrections: &Corrections,
     ) -> (bool, f64, u64, u64) {
+        let dst = Writer {
+            targets: dst,
+            corrections,
+        };
         let mut limited = false;
         let mut bound = f64::INFINITY;
         let mut hits = 0;
@@ -2159,6 +2216,7 @@ impl Colors {
                     unsafe { dst.write(f, (s & !FIRST) as usize, v, fresh && s & FIRST != 0) }
                 }
             }
+            corrections.merge(std::mem::take(&mut batch.corrections));
             limited |= batch.limited;
             bound = bound.min(batch.bound);
         }
@@ -2518,6 +2576,7 @@ fn endpoint_tape_preserves_color_order_and_per_batch_charge_rounding() -> Result
         let mut fields = [[0.; N]; 5];
         let [flow, lim, scale, charge, qlim] = &mut fields;
         let mut dst = Buffers {
+            corrections: &Corrections::default(),
             flow,
             lim,
             scale,
@@ -2894,9 +2953,11 @@ fn first_writes_start_at_positive_zero_and_local_charge_keeps_its_sign() {
         combined: None,
     };
     let mut fields = [[f64::NAN; 6]; 7];
+    let corrections = Corrections::default();
     let [flow, lim, scale, charge, qlim, jr, jq] = &mut fields;
     let dst = colors.targets(
         Buffers {
+            corrections: &corrections,
             flow,
             lim,
             scale,
@@ -2917,7 +2978,8 @@ fn first_writes_start_at_positive_zero_and_local_charge_keeps_its_sign() {
         assert!(local.iter().all(|x| x.to_bits() == (-0_f64).to_bits()));
         assert!(batch.sums.iter().all(|sum| sum[0].to_bits() == 0));
     }
-    let (_, _, hits, checked) = colors.merge_private(&mut workspace, &dst, &request);
+    let (_, _, hits, checked) = colors.merge_private(&mut workspace, &dst, &request, &corrections);
+    assert!(!corrections.any());
     assert_eq!((hits, checked), (45, 15));
     assert!(fields.iter().flatten().all(|x| x.to_bits() == 0));
 
@@ -2941,6 +3003,7 @@ fn first_writes_start_at_positive_zero_and_local_charge_keeps_its_sign() {
     jq.fill(f64::NAN);
     let dst = colors.targets(
         Buffers {
+            corrections: &corrections,
             flow,
             lim,
             scale,
@@ -2952,7 +3015,17 @@ fn first_writes_start_at_positive_zero_and_local_charge_keeps_its_sign() {
         false,
         &request,
     );
-    for (plan, tile) in colors.batches.iter().zip(&mut workspace.tiles) {
+    for (i, (plan, tile)) in colors.batches.iter().zip(&mut workspace.tiles).enumerate() {
+        // Cancel the shared charge correction across batches and the
+        // public current correction within each batch.
+        let out = jobs[0].stamps[1].0.as_mut().unwrap();
+        out.lim_rhs_react = match i {
+            0 => &[1., 0.],
+            1 => &[-1., 0.],
+            _ => &[0., 0.],
+        };
+        out.lim_rhs_resist = &[0., 2.];
+        jobs[0].stamps[2].0.as_mut().unwrap().lim_rhs_resist = &[0., -2.];
         let batch = tile.0.get_mut().unwrap();
         batch.sums.fill([f64::NAN; 3]);
         let mut local = [42.; 32];
@@ -2961,7 +3034,8 @@ fn first_writes_start_at_positive_zero_and_local_charge_keeps_its_sign() {
         assert!(local[2..].iter().all(|x| x.to_bits() == (-0_f64).to_bits()));
         plan.scatter(batch, &jobs, &dst, &request);
     }
-    let (_, _, hits, checked) = colors.merge_private(&mut workspace, &dst, &request);
+    let (_, _, hits, checked) = colors.merge_private(&mut workspace, &dst, &request, &corrections);
+    assert!(!corrections.any());
     assert_eq!((hits, checked), (45, 15));
     assert!(fields[..6].iter().flatten().all(|x| x.to_bits() == 0));
     assert!(fields[6].iter().all(|x| x.is_nan()));

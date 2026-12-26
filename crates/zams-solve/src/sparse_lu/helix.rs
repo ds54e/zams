@@ -16,6 +16,7 @@ use std::collections::BinaryHeap;
 use std::sync::{Arc, OnceLock};
 
 use super::compact::{Compact, CompactPattern, U16_SLOTS};
+use super::ordering::SymbolicCostModel;
 use super::panel::{Column, FlatSolvePlan, Panel, PanelPattern, SolveRow, WIDTH};
 use super::solve_plan::{serial, SPARSE_MIN};
 
@@ -51,11 +52,13 @@ pub(crate) struct Symbolic {
     col_order: Vec<usize>,
     pub(super) off_count: usize,
     static_sizes: (usize, usize),
+    cost: SymbolicCostModel,
     levels: Vec<Vec<Arc<PanelPattern>>>,
     compact: Option<Arc<CompactPattern>>,
     // Widest run of pivots at the end of a BTF block whose lower factor is
     // completely dense. Telemetry only.
     root: std::ops::Range<usize>,
+    root_flops_pct: f64,
     leaf: usize,
     // Only build the fallback ordering if a numeric pivot requires it.
     gp: OnceLock<Arc<super::GpSymbolic>>,
@@ -136,6 +139,7 @@ pub struct HelixLu {
     bad_input: std::sync::atomic::AtomicBool,
     ratios: Vec<f64>,
     pivoted: Option<(GpLu, Vec<usize>)>,
+    pivoted_cost: SymbolicCostModel,
     dc_pivots: Option<Vec<usize>>,
     // The static storage is released during GP solves. Remember which
     // representation to rebuild, including exceptional combined scales.
@@ -180,6 +184,7 @@ impl LuKind {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FactorShape {
     pub(crate) kind: LuKind,
+    pub(crate) cost: SymbolicCostModel,
     pub(crate) factor_nnz: usize,
     pub(crate) root_width: usize,
     /// Share of the exact update operations (one multiply and one subtract
@@ -342,32 +347,6 @@ impl Symbolic {
             .iter()
             .zip(&self.row_perm)
             .all(|(&j, &i)| matched[j] == i)
-    }
-
-    // Each U entry (p, k) subtracts every multiplier below pivot p.
-    fn root_flops_pct(&self) -> f64 {
-        let column = |k: usize| {
-            let (l, p) = self.position[k];
-            self.levels[l][p / WIDTH].column(p % WIDTH)
-        };
-        let below = |k| {
-            let c = column(k);
-            c.rows.len() - c.diagonal - 1
-        };
-        let (mut total, mut root) = (0_u64, 0_u64);
-        for k in 0..self.perm.len() {
-            let c = column(k);
-            let work: usize = c.rows[..c.diagonal].iter().map(|&p| below(p)).sum();
-            total += work as u64;
-            if self.root.contains(&k) {
-                root += work as u64;
-            }
-        }
-        if total == 0 {
-            0.
-        } else {
-            100. * root as f64 / total as f64
-        }
     }
 
     fn new_panels(&self) -> Vec<Vec<Panel>> {
@@ -584,6 +563,36 @@ impl Symbolic {
             first = end;
         }
         let off_count = off_block.iter().map(Vec::len).sum();
+        // successors[k] is the strict U row, even when the scatter cache
+        // was truncated. The storage budget bounds both counts below 2^27.
+        let column = |k: usize| {
+            let (l, p) = position[k];
+            levels[l][p / WIDTH].column(p % WIDTH)
+        };
+        let below = |k| {
+            let c = column(k);
+            (c.rows.len() - c.diagonal - 1) as u64
+        };
+        let products = successors
+            .iter()
+            .enumerate()
+            .map(|(k, row)| below(k) * row.len() as u64)
+            .sum();
+        let cost = SymbolicCostModel::new(
+            n,
+            sizes.0.saturating_sub(n),
+            sizes.1.saturating_sub(n) + off_count,
+            products,
+        );
+        // The root share counts only products that write root columns.
+        let root_products: u64 = root
+            .clone()
+            .map(|k| {
+                let c = column(k);
+                c.rows[..c.diagonal].iter().map(|&p| below(p)).sum::<u64>()
+            })
+            .sum();
+        let root_flops_pct = 100. * root_products as f64 / products.max(1) as f64;
         let fill = sizes.1.checked_sub(n).and_then(|u| sizes.0.checked_add(u));
         // Flatten in pivot order, independent of the panel partition.
         // Off-block entries use CSC slots and never consume a factor slot.
@@ -633,12 +642,14 @@ impl Symbolic {
             off_block,
             off_count,
             static_sizes: sizes,
+            cost,
             levels: levels
                 .into_iter()
                 .map(|level| level.into_iter().map(Arc::new).collect())
                 .collect(),
             compact,
             root,
+            root_flops_pct,
             leaf,
             gp: OnceLock::new(),
             packed: OnceLock::new(),
@@ -1101,6 +1112,7 @@ impl HelixLu {
             dirty: BinaryHeap::with_capacity(n),
             input: vec![0.; nnz + 1],
             pivoted: None,
+            pivoted_cost: SymbolicCostModel::default(),
             dc_pivots: None,
             workers: workers.max(1),
             valid: false,
@@ -1644,8 +1656,23 @@ impl HelixLu {
             self.stats.refactor_partial += lu.stats.refactor_partial - before.refactor_partial;
             self.stats.refactor_full += lu.stats.refactor_full - before.refactor_full;
             self.stats.updated_columns += lu.stats.updated_columns - before.updated_columns;
-            self.stats.repivots +=
-                u64::from(!self.fallback || lu.stats.factor_calls > before.factor_calls);
+            let repivot = !self.fallback || lu.stats.factor_calls > before.factor_calls;
+            self.stats.repivots += u64::from(repivot);
+            if repivot {
+                // GP installs its symbolic triangles during pivot search.
+                // Sum by U entry to avoid allocating a row histogram.
+                let products =
+                    lu.u.entries
+                        .iter()
+                        .map(|&(p, _)| lu.l.column(p).len() as u64)
+                        .sum();
+                self.pivoted_cost = SymbolicCostModel::new(
+                    lu.row_perm.len(),
+                    lu.l.entries.len(),
+                    lu.u.entries.len(),
+                    products,
+                );
+            }
             self.fallback = true;
             self.stats.nnz_l = lu.stats.nnz_l;
             self.stats.nnz_u = lu.stats.nnz_u;
@@ -2665,6 +2692,15 @@ impl HelixLu {
         self.stats
     }
 
+    /// Frozen at analysis, or when a pivot search installs a new pattern.
+    pub fn symbolic_cost_model(&self) -> SymbolicCostModel {
+        if self.fallback {
+            self.pivoted_cost
+        } else {
+            self.symbolic.cost
+        }
+    }
+
     pub(crate) fn take_root_hist(&mut self) -> [u64; 4] {
         std::mem::take(&mut self.root_m_hist)
     }
@@ -2685,10 +2721,11 @@ impl HelixLu {
         let (root_width, root_flops_pct) = if kind == LuKind::Gp {
             (0, 0.)
         } else {
-            (self.symbolic.root.len(), self.symbolic.root_flops_pct())
+            (self.symbolic.root.len(), self.symbolic.root_flops_pct)
         };
         Some(FactorShape {
             kind,
+            cost: self.symbolic_cost_model(),
             factor_nnz: s.nnz_l + s.nnz_u + s.nnz_off_block - self.symbolic.perm.len(),
             root_width,
             root_flops_pct,
@@ -2704,6 +2741,111 @@ mod compact_tests;
 mod tests {
     use super::*;
     use ordering::OrderingPolicy::*;
+
+    #[test]
+    fn limited_nr_symbolic_cost_tracks_rc_fill_bit_exactly() -> Result<()> {
+        use crate::linear::{Csc, Matrix};
+
+        let mut previous = 0.;
+        for (width, height, layers) in [(512, 1, 1), (32, 16, 1), (8, 8, 8)] {
+            // Same number of grounded capacitors and unit-conductance links
+            // along each available axis. The first network is a ladder.
+            let plane = width * height;
+            let n = plane * layers;
+            let mut m = Matrix::new(n);
+            for j in 0..n {
+                m.add(j, j, 1.); // kC
+                for (linked, stride) in [
+                    (j % width > 0, 1),
+                    (j / width % height > 0, width),
+                    (j >= plane, plane),
+                ] {
+                    if linked {
+                        let i = j - stride;
+                        m.add(i, i, 1.);
+                        m.add(j, j, 1.);
+                        m.add(i, j, -1.);
+                        m.add(j, i, -1.);
+                    }
+                }
+            }
+            let a = CscPattern::from_matrix(&m)?.pattern;
+            let values = Csc::from(&m).values;
+            let mut reference = None;
+            for workers in [1, 4, 8] {
+                // Give each analysis its own cache slot.
+                let mut lu = HelixLu::analyze_with(&a, Some(&values), workers, Some(&mut None))?;
+                let cost = lu.symbolic_cost_model();
+                lu.factor(&values)?;
+                // Independently enumerate the left-looking updates in U column order.
+                let mut products = 0;
+                for j in 0..n {
+                    for (p, _) in lu.column(j).upper() {
+                        products += lu.column(p).lower().count() as u64;
+                    }
+                }
+                let s = lu.stats();
+                let refactor = 2 * products + (s.nnz_l - n) as u64;
+                let solve = (2 * (s.nnz_l + s.nnz_u - 2 * n) + n) as u64;
+                assert_eq!((cost.refactor_flops, cost.solve_flops), (refactor, solve));
+                assert_eq!(
+                    cost.r_hat.to_bits(),
+                    (refactor as f64 / solve as f64).to_bits()
+                );
+                let mut changed = values.clone();
+                changed[0] += 0.125;
+                assert_eq!(lu.refactor(&changed)?, RefactorStatus::Reused);
+                assert_eq!(lu.symbolic_cost_model(), cost);
+                assert_eq!(cost, *reference.get_or_insert(cost));
+            }
+            let cost = reference.unwrap();
+            eprintln!("{width}x{height}x{layers} {cost:?}");
+            assert!(cost.r_hat > previous);
+            previous = cost.r_hat;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn limited_nr_empty_and_pivoted_costs() -> Result<()> {
+        let empty = dense_blocks(std::iter::empty());
+        assert_eq!(
+            HelixLu::analyze(&empty, &[], 1)?.symbolic_cost_model(),
+            SymbolicCostModel::default()
+        );
+        // A BTF coupling contributes only to substitution. An off-diagonal
+        // pivot in the first block brings that coupling into GP elimination.
+        let a = CscPattern {
+            n: 3,
+            col_ptr: vec![0, 2, 4, 6],
+            row_idx: vec![0, 1, 0, 1, 1, 2],
+        };
+        let mut lu = HelixLu::analyze_pattern(&a, None, 1)?;
+        let cost = lu.symbolic_cost_model();
+        assert_eq!((cost.refactor_flops, cost.solve_flops), (3, 9));
+        let mut v = [4., 1., 1., 4., 2., 3.];
+        lu.factor(&v)?;
+        v[0] = 0.;
+        v[3] = 0.;
+        assert_eq!(lu.refactor(&v)?, RefactorStatus::Repivoted);
+        // Swapping the first two rows leaves L(1,0) and U(0,1),
+        // U(0,2), U(1,2) in the pattern, including structural zeros.
+        // Two products and one division cost 5 flops. Substitution
+        // visits four strict entries and divides by three pivots.
+        let pivoted = lu.symbolic_cost_model();
+        assert_ne!(pivoted, cost);
+        assert_eq!(
+            pivoted,
+            SymbolicCostModel {
+                refactor_flops: 5,
+                solve_flops: 11,
+                r_hat: 5. / 11.,
+            }
+        );
+        lu.factor(&[4., 1., 1., 4., 2., 3.])?;
+        assert_eq!(lu.symbolic_cost_model(), cost);
+        Ok(())
+    }
 
     #[test]
     fn auto_pex_tree_reuses_default_plan_and_factor_bits() -> Result<()> {

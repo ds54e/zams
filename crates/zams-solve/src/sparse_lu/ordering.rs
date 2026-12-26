@@ -41,6 +41,31 @@ pub struct OrderingSelection {
     pub fill_reduction: f64,
 }
 
+/// Work for a full fixed-pivot update and one triangular solve.
+/// L and U counts here exclude their diagonals. Each strict U entry
+/// updates the strict L column at its row (one multiply and subtract
+/// per entry). Normalizing L and solving U each cost one divide per
+/// multiplier and pivot respectively. BTF couplings only enter the solve.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SymbolicCostModel {
+    pub refactor_flops: u64,
+    pub solve_flops: u64,
+    /// Ratio of the integer counts, or zero for an empty system.
+    pub r_hat: f64,
+}
+
+impl SymbolicCostModel {
+    pub(super) fn new(n: usize, lower: usize, upper: usize, products: u64) -> Self {
+        let refactor_flops = 2 * products + lower as u64;
+        let solve_flops = 2 * (lower as u64 + upper as u64) + n as u64;
+        Self {
+            refactor_flops,
+            solve_flops,
+            r_hat: refactor_flops as f64 / solve_flops.max(1) as f64,
+        }
+    }
+}
+
 impl CscPattern {
     pub const AMD_DEFAULT: OrderingPolicy = OrderingPolicy::AmdDefault;
     pub const NESTED_DISSECTION: OrderingPolicy = OrderingPolicy::NestedDissection;

@@ -9037,6 +9037,7 @@ pub(super) struct Native {
     lr: Vec<f64>,
     lq: Vec<f64>,
     limiter_dirty: bool,
+    limit_correction: bool,
     pub(super) jr: Vec<f64>,
     charge_at_resist: Vec<usize>,
     jq_csc: Vec<f64>,
@@ -9442,6 +9443,7 @@ impl Native {
             lr: vec![0.; n],
             lq: vec![0.; n],
             limiter_dirty: false,
+            limit_correction: false,
             jr: vec![0.; a.nnz()],
             jq,
             jq_slots,
@@ -10092,7 +10094,7 @@ impl Native {
     }
 
     pub(super) fn has_limit_correction(&self) -> bool {
-        self.limiter_dirty && self.lr.iter().chain(&self.lq).any(|&v| v != 0.)
+        self.limit_correction
     }
 
     // The time-independent stamp declaration alone says nothing about
@@ -10923,6 +10925,7 @@ impl Native {
         if self.limiter_dirty && !(fresh && mode.limit) {
             self.lr.fill(0.);
             self.lq.fill(0.);
+            self.limit_correction = false;
         }
         self.limiter_dirty = mode.limit;
         let mut cache = self.bypass.as_mut().filter(|_| bypass);
@@ -11003,7 +11006,9 @@ impl Native {
             }
             slab = Some(BypassSlice::Strict(&mut arenas.strict));
         }
+        let corrections = scatter::Corrections::default();
         let mut buffers = scatter::Buffers {
+            corrections: &corrections,
             flow: &mut self.f,
             lim: &mut self.lr,
             scale: &mut self.current_scale,
@@ -11015,7 +11020,7 @@ impl Native {
         if let Some(workspace) = &mut self.colors {
             let colors = self.plan.colors.as_ref().unwrap();
             let workers = eval_workers(self.workers, self.devices.len());
-            (self.limited, self.bound_step, hits, checked) = colors.run(
+            let result = colors.run(
                 &mut self.devices,
                 &mut arenas.devices,
                 counter_pass.zip(arenas.bsim4_lanes.as_deref_mut()),
@@ -11027,7 +11032,14 @@ impl Native {
                 workers,
                 endpoint,
                 &request,
-            )?;
+            );
+            // A failed pass can skip the private merge. Only the buffers
+            // describe which previous or partial writes survived the join.
+            if result.is_err() {
+                self.limit_correction =
+                    self.limiter_dirty && self.lr.iter().chain(&self.lq).any(|&v| v != 0.);
+            }
+            (self.limited, self.bound_step, hits, checked) = result?;
         } else {
             // Scalar reference replays of a colored plan bind lazily.
             let flat = self
@@ -11048,6 +11060,8 @@ impl Native {
                 }
 
                 flat.add(i, out, local, dst, &request, direct);
+                // A later scalar callback may fail after these writes.
+                self.limit_correction = dst.corrections.any();
             };
             if let Some(slots) = taylor_slots {
                 for (i, ((arena, d), slot)) in arenas
@@ -11122,6 +11136,7 @@ impl Native {
                 }
             }
         }
+        self.limit_correction = corrections.any();
         if capture {
             arenas.record_newton(t, gmin);
         }
@@ -16655,6 +16670,86 @@ mod tests {
     }
 
     #[test]
+    fn limited_nr_correction_matches_buffers_through_cancel_error_and_restore() -> Result<()> {
+        fn check(n: &Native) -> bool {
+            let nonzero = n.lr.iter().chain(&n.lq).any(|&v| v != 0.);
+            assert_eq!(n.has_limit_correction(), n.limiter_dirty && nonzero);
+            assert_eq!(n.has_limit_correction(), nonzero);
+            if let Some(colors) = &n.colors {
+                assert!(colors.is_idle());
+            }
+            nonzero
+        }
+
+        let mut b = delayed_resistor("diode")?;
+        let rail = b.node("rail");
+        // Opposite batches cancel on the shared rail. Each batch also
+        // owns a public row with pairs of opposing junctions.
+        let width = scatter::batch_size_for_devices(256);
+        for batch in 0..256 / width {
+            let pin = b.node(&format!("p{batch}"));
+            for i in 0..width {
+                let (node, reverse) = if i < 2 {
+                    (rail, batch % 2)
+                } else {
+                    (pin, i % 2)
+                };
+                let pins = if reverse == 0 {
+                    [node, GROUND]
+                } else {
+                    [GROUND, node]
+                };
+                b.add_osdi_instance("diode", &[], &[], &[], &pins, 27.)?;
+            }
+        }
+        let circuit = b.build()?;
+        let mode = EvalMode {
+            limit: true,
+            ..EvalMode::SAMPLE
+        };
+        for colored in [true, false] {
+            let c = circuit.worker_clone()?;
+            let mut x = c.initial();
+            let mut w = c.workspace.lock().unwrap();
+            let n = w.native.as_mut().unwrap();
+            assert!(n.colors.is_some());
+            if !colored {
+                n.colors = None;
+            }
+            n.set_workers(4);
+            let saved = n.snapshots();
+            assert!(!check(n));
+            x.fill(0.96);
+            n.eval(0., &x, mode, 0., true)?;
+            assert!(check(n) && n.lr[rail.0] != 0. && n.lq[rail.0] != 0.);
+            // Negative time makes the mock fail before the colored merge.
+            assert!(n.eval(-1., &x, mode, 0., true).is_err());
+            check(n);
+            n.restore(&saved)?;
+            check(n);
+
+            // INIT_LIM forces every junction to the same critical voltage.
+            x.fill(0.);
+            n.eval(1., &x, EvalMode { init: true, ..mode }, 0., true)?;
+            assert!(n.limited && !check(n));
+            // The first two scalar callbacks write corrections before the
+            // missing pin fails. Colored callbacks all precede scatter.
+            assert!(n.eval(2., &[0.96], mode, 0., true).is_err());
+            assert_eq!(check(n), !colored);
+            n.restore(&saved)?;
+            check(n);
+            n.eval(3., &x, mode, 0., true)?;
+            assert!(!check(n));
+            x.fill(0.96);
+            n.eval(4., &x, mode, 0., true)?;
+            assert!(check(n));
+            n.eval(5., &x, EvalMode::SAMPLE, 0., false)?;
+            assert!(!check(n));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn colored_diode_currents_and_limiter_rhs_match_batch_order_bitwise() -> Result<()> {
         let mut b = CircuitBuilder::new();
         unsafe { b.load_osdi_library(mock_fixture::compile_mock("diode"))? };
@@ -16692,6 +16787,7 @@ mod tests {
                     ..EvalMode::SAMPLE
                 };
                 n.eval_stamp(1e-9, &x, mode, 1e-12, limit, &mut arenas, form)?;
+                assert_eq!(n.has_limit_correction(), limit);
                 if limit {
                     assert!(n.limited && n.lr.iter().any(|&v| v != 0.));
                 }
@@ -16720,6 +16816,23 @@ mod tests {
         for workers in [2, 4, 8, 12, 16, 20, 32] {
             assert_eq!(serial, run(workers)?, "{workers}T");
         }
+        // The scalar path clears the prior corrections even when the
+        // next stamp also enables limiting.
+        let mut w = circuit.workspace.lock().unwrap();
+        let native = w.native.as_mut().unwrap();
+        native.colors = None;
+        let mode = EvalMode {
+            limit: true,
+            ..EvalMode::SAMPLE
+        };
+        let mut x = circuit.initial();
+        let (anode, _) = pins[0];
+        x[anode.0] = 0.96;
+        native.eval(0., &x, mode, 1e-12, true)?;
+        assert!(native.has_limit_correction());
+        x.fill(0.);
+        native.eval(1e-9, &x, mode, 1e-12, true)?;
+        assert!(!native.has_limit_correction());
         Ok(())
     }
 
