@@ -869,6 +869,10 @@ fn json_format(flags: &Flags) -> Result<bool> {
 }
 
 fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()> {
+    // Reject invalid solver names before loading any deck or native model.
+    if command == "hb" {
+        hb::preconditioner(&flags)?;
+    }
     groups::validate(&flags)?;
     let transient_noise = command == "noise"
         && ["--comparator", "--sample-phase", "--tdnoise"]

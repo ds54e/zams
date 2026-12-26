@@ -67,6 +67,20 @@ fn publish(dest: &Path, network: &Touchstone) -> Result<()> {
     outcome::artifact(dest, dest, true)
 }
 
+fn audit(network: &Touchstone, workers: usize, cap: f64) -> Result<PassivityReport> {
+    let mut report = audit_passivity(network, workers)?;
+    // The engine counts strictly above unity. Grade both audits and projections
+    // against their requested cap with the same relative allowance for SVD roundoff.
+    const SIGMA_TOL: f64 = 1e-12;
+    let limit = cap * (1. + SIGMA_TOL);
+    report.violation_count = report
+        .samples
+        .iter()
+        .filter(|s| s.max_sigma > limit)
+        .count();
+    Ok(report)
+}
+
 pub(super) fn run(flags: &Flags) -> Result<()> {
     let mut table = Table::for_flags(flags)?;
     if outcome::json() && !table.json {
@@ -127,18 +141,19 @@ pub(super) fn run(flags: &Flags) -> Result<()> {
         })
         .transpose()?;
     outcome::phase(Exit::Exec);
-    let input = audit_passivity(&network, workers)?;
+    let input = audit(&network, workers, 1.)?;
     if let Some(dest) = dest {
+        let cap = 1. - margin;
         let projection = enforce_passivity(&network, margin, budget, workers)?;
-        let projected = audit_passivity(&projection.network, workers)?;
-        if projected.max_sigma > 1. - margin {
+        let projected = audit(&projection.network, workers, cap)?;
+        if projected.violation_count != 0 {
             return Err("projected Touchstone exceeds requested gain limit".into());
         }
         publish(&dest, &projection.network).map_err(outcome::output)?;
         outcome::field("frobenius_delta", projection.frobenius_delta.to_string());
         outcome::field("input_max_sigma", input.max_sigma.to_string());
         outcome::field("input_violation_count", input.violation_count.to_string());
-        report(&mut table, &projected, Some(&input), 1. - margin)?;
+        report(&mut table, &projected, Some(&input), cap)?;
     } else {
         report(&mut table, &input, None, 1.)?;
     }
@@ -155,15 +170,13 @@ fn report(
     original: Option<&PassivityReport>,
     cap: f64,
 ) -> Result<()> {
-    let exit = if data.max_sigma > cap {
-        Exit::Fail
-    } else {
-        Exit::Ok
-    };
+    let pass = data.violation_count == 0;
+    let exit = if pass { Exit::Ok } else { Exit::Fail };
     let mut check = outcome::Check::new("Touchstone sampled gain", "passivity", exit);
     check.value = Some(data.max_sigma);
     check.max = Some(cap);
-    check.margin = Some(cap - data.max_sigma);
+    let margin = cap - data.max_sigma;
+    check.margin = Some(if pass { margin.max(0.) } else { margin });
     check.point = data
         .samples
         .iter()

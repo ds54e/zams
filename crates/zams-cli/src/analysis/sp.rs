@@ -18,7 +18,7 @@ pub(super) const HELP: &str = "Sweep differential power-wave ports at the deck's
 zams sp FILE.ts --passivity audit|project [--threads auto|N] [--json]
   Read Touchstone 2.0 S, Y or Z data (.ts or .s1p through .s256p, 256 MiB max).
   Audit reports the largest singular value of S at each sampled frequency and
-  exits 1 if any exceeds 1. This checks samples only, without a causal fit.
+  exits 1 if any exceeds unity by more than 1e-12. This checks samples only, without a causal fit.
   Project requires --touchstone OUT.ts (or OUT.sNp) and writes a separate Touchstone
   2.0 S RI file with the original references. The report grades the projected samples.
   --margin X           Clip singular values to 1-X, 0 <= X < 1 (default 0).

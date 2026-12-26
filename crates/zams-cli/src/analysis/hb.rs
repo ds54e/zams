@@ -63,7 +63,8 @@ pub(super) const HELP: &str = "Solve harmonic balance for --probe V(p[,n]) or I(
   --hb-precond standard|coupled-gcrodr  Select the Newton linear solver for driven single-tone HB.
                   Standard is the default. Coupled GCRO-DR uses two neighboring bands
                   on each side, restart 32 and one recycled vector. With this flag,
-                  --json reports hb_krylov work per deck point. Linear circuits use direct solves.
+                  --json reports hb_krylov work per deck point except for standard --sp,
+                  which keeps the default output. Linear circuits use direct solves.
   --raw-out FILE, -o FILE.raw  Write normalized Fourier coefficients or autonomous phase noise
                   in SPICE3 format for one deck point.
   --sp            Compute the driven single-tone power-wave conversion matrix.
@@ -272,6 +273,19 @@ pub(super) fn hd_dbc(amplitude: f64, carrier: f64) -> Option<f64> {
     (amplitude > 0. && carrier > 0.).then(|| 20. * (amplitude.log10() - carrier.log10()))
 }
 
+pub(super) fn preconditioner(flags: &Flags) -> Result<Option<HbKrylov>> {
+    match flags.get("--hb-precond").map(String::as_str) {
+        None => Ok(None),
+        Some("standard") => Ok(Some(HbKrylov::Standard)),
+        Some("coupled-gcrodr") => Ok(Some(HbKrylov::GcroDr {
+            bandwidth: 2,
+            restart: 32,
+            recycle: 1,
+        })),
+        Some(_) => Err(crate::Exit::Usage.error("--hb-precond expects standard or coupled-gcrodr")),
+    }
+}
+
 pub(super) fn run(
     deck: &LoadedDeck,
     flags: &Flags,
@@ -345,24 +359,16 @@ pub(super) fn run(
         return Err("use a qpac or qpxf readout with two-tone HB".into());
     }
     let auto = flags.contains_key("--autonomous") || deck.rf.hb_autonomous;
-    if let Some(value) = flags.get("--hb-precond") {
-        if auto || qp {
-            return Err(crate::Exit::Usage.error("--hb-precond requires driven single-tone HB"));
-        }
-        table.hb_krylov = Some(match value.as_str() {
-            "standard" => HbKrylov::Standard,
-            "coupled-gcrodr" => HbKrylov::GcroDr {
-                bandwidth: 2,
-                restart: 32,
-                recycle: 1,
-            },
-            _ => {
-                return Err(
-                    crate::Exit::Usage.error("--hb-precond expects standard or coupled-gcrodr")
-                )
-            }
-        });
+    let method = preconditioner(flags)?;
+    if method.is_some() && (auto || qp) {
+        return Err(crate::Exit::Usage.error("--hb-precond requires driven single-tone HB"));
     }
+    // Standard only needs instrumentation for an uncached JSON readout.
+    // Keep the original scattering solve and batch orbit reuse intact.
+    table.hb_krylov = method.filter(|solver| match solver {
+        HbKrylov::Standard => mode != "--sp" && table.json && table.orbit_cache.is_none(),
+        HbKrylov::GcroDr { .. } => true,
+    });
     table.stable_orbit = !auto;
     if !auto && (flags.contains_key("--fund-band") || flags.contains_key("--resonator")) {
         return Err("--fund-band and --resonator require autonomous HB".into());
@@ -1110,6 +1116,27 @@ pub(super) fn rf_noise(
     let [p, n] = &deck.rf.ports[1].pins;
     let label = format!("v({p},{n})");
     noise::run(deck, flags, table, workers, &label, true)
+}
+
+#[test]
+fn standard_preconditioner_reuses_the_batch_orbit() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let input = dir.0.join("sine.sp");
+    std::fs::write(
+        &input,
+        "Sine\nV1 in 0 sin(0 1 1meg)\nR1 in 0 1k\n.hb 1meg 3\n.end\n",
+    )?;
+    let deck = crate::deck::load_deck(&input, &Flags::new())?;
+    let mut flags = Flags::from([("--probe".into(), "v(in)".into())]);
+    let mut table = Table::batch(true);
+    table.orbit_cache = Some(Default::default());
+    flags.insert("--hb-precond".into(), "standard".into());
+    run(&deck, &flags, &mut table, 1)?;
+    assert_eq!(table.orbit_cache.as_ref().unwrap().solves(), 1);
+    flags.remove("--hb-precond");
+    run(&deck, &flags, &mut table, 1)?;
+    assert_eq!(table.orbit_cache.as_ref().unwrap().solves(), 1);
+    Ok(())
 }
 
 #[test]

@@ -21,11 +21,14 @@ pub(super) const FLAGS: &[&str] = &[
 
 pub(super) fn run(flags: &BTreeMap<String, String>) -> Result<()> {
     let path = Path::new(flags.get("--netlist").ok_or("missing --netlist")?);
-    let probe = Probe::parse(
+    let (probe, reference) = Probe::parse_pair(
         flags
             .get("--probe")
             .ok_or("--fixed-clock requires --probe v(NODE)")?,
     )?;
+    if reference.is_some() {
+        return Err("--fixed-clock cannot report differential extrema. Use --probe v(NODE)".into());
+    }
     if !matches!(probe, Probe::Voltage(_)) {
         return Err("--fixed-clock requires one voltage probe v(NODE)".into());
     }

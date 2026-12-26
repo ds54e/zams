@@ -238,10 +238,8 @@ impl TransientStart {
 fn parse_sim_flags(
     args: Vec<String>,
 ) -> Result<Option<std::collections::BTreeMap<String, String>>> {
-    if args.iter().any(|a| a == "--fixed-clock") {
-        return crate::parse_flags(args, fixed_clock::FLAGS);
-    }
-    // Supply implicit values for sim-local switches to the shared parser.
+    let fixed_clock = args.iter().any(|a| a == "--fixed-clock");
+    // Both modes expand sim-local switches. The shared parser handles bare --uic.
     let args = args.into_iter().flat_map(|arg| {
         let switch = matches!(
             arg.as_str(),
@@ -249,6 +247,9 @@ fn parse_sim_flags(
         );
         std::iter::once(arg).chain(switch.then(|| "on".to_owned()))
     });
+    if fixed_clock {
+        return crate::parse_flags(args, fixed_clock::FLAGS);
+    }
     crate::parse_flags(
         args,
         &[

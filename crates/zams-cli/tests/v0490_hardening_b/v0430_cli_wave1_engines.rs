@@ -127,10 +127,44 @@ I1 0 in sin(0 1m 1meg)
 ",
     );
     let hb = ["hb", "test.sp", "--sp"];
+    for deck in ["test.sp", "missing.sp"] {
+        reject(
+            &f,
+            &["hb", deck, "--sp", "--hb-precond", "bogus"],
+            2,
+            "--hb-precond expects standard or coupled-gcrodr",
+        );
+    }
     let coupled = [&hb[..], &["--hb-precond", "coupled-gcrodr"]].concat();
     assert_eq!(f.run(&hb, 0), f.run(&coupled, 0));
     let doc = parse(&f.run(&[&coupled[..], &["--json"]].concat(), 0));
     assert_eq!(doc["summary"]["hb_krylov"].array().len(), 1);
+}
+
+#[test]
+fn nonlinear_hb_sp_keeps_standard_identical_and_exercises_coupled_newton() {
+    let f = Fixture::new(
+        &RECTIFIER
+            .replace("0.8 0.5", "0.5 0.05")
+            .replace(".hb 1048576 31", "P1 out 0 50\n.hb 1048576 15"),
+    );
+    let hb = ["hb", "test.sp", "--sp", "--json"];
+    let baseline = f.run(&hb, 0);
+    assert!(!baseline.contains("hb_krylov"));
+    let run = |method| f.run(&[&hb[..], &["--hb-precond", method]].concat(), 0);
+    assert_eq!(baseline, run("standard"));
+    let plain = parse(&baseline);
+    let coupled = parse(&run("coupled-gcrodr"));
+    let work = &coupled["summary"]["hb_krylov"].array()[0];
+    assert_eq!(work["preconditioner"].string(), "coupled-gcrodr");
+    assert!(work["iterations"].number() > 0.);
+    let a = plain["runs"].array()[0]["table"]["rows"].array();
+    let b = coupled["runs"].array()[0]["table"]["rows"].array();
+    assert_eq!((a.len(), b.len()), (4, 4));
+    for (x, y) in a.iter().zip(b) {
+        assert_eq!((x.at(5), x.at(12)), (y.at(5), y.at(12)));
+        assert!((x.at(16) - y.at(16)).hypot(x.at(17) - y.at(17)) < 1e-10);
+    }
 }
 
 #[test]
@@ -219,6 +253,54 @@ fn audit_grades_samples_and_projection_round_trips_order_phase_and_references() 
     let csv = f.run(&["sp", "--passivity", "audit", "out.ts"], 0);
     assert!(csv.starts_with("frequency_hz,sigma_max,reciprocity_defect\n"));
     assert!(csv.contains("\n1000000000,0.875,"));
+}
+
+#[test]
+fn lossless_audit_projection_and_reaudit_agree_at_unity() {
+    let f = Fixture::new("");
+    let input = f.0.join("lossless.ts");
+    let write = |kind, samples| {
+        let network = format!(
+            "[Version] 2.0
+# Hz {kind} RI R 50
+[Number of Ports] 1
+[Number of Frequencies] 2
+[Network Data]
+{samples}
+[End]
+"
+        );
+        fs::write(&input, network).unwrap();
+    };
+    // Pure reactance has |S| = 1. Converting j103 ohms at 50 ohms can round up one ulp.
+    write("Z", "0 0 0\n1 0 103");
+    let audit = ["sp", "lossless.ts", "--passivity", "audit", "--json"];
+    let initial = parse(&f.run(&audit, 0));
+    assert!((initial["summary"]["max_sigma"].number() - 1.).abs() < 1e-14);
+    let projected = parse(&f.run(
+        &[
+            "sp",
+            "lossless.ts",
+            "--passivity",
+            "project",
+            "--touchstone",
+            "out.ts",
+            "--json",
+        ],
+        0,
+    ));
+    assert_eq!(projected["summary"]["input_violation_count"].number(), 0.);
+    let saved = parse(&f.run(&["sp", "out.ts", "--passivity", "audit", "--json"], 0));
+    for doc in [initial, projected, saved] {
+        assert_eq!(doc["status"].string(), "PASS");
+        assert_eq!(doc["summary"]["violation_count"].number(), 0.);
+        assert_eq!(doc["checks"].array()[0]["status"].string(), "PASS");
+        assert!(doc["checks"].array()[0]["margin"].number() >= 0.);
+    }
+    // Count only the excess outside the roundoff allowance.
+    write("S", "0 1.000000000002 0\n1 0 1.000000000000001");
+    let failed = parse(&f.run(&audit, 1));
+    assert_eq!(failed["summary"]["violation_count"].number(), 1.);
 }
 
 #[test]
@@ -311,6 +393,12 @@ fn invalid_or_over_budget_projection_never_replaces_files() {
         reject(&f, &[&sp[..], extra].concat(), 2, message);
     }
     let project = [&sp[..], &["project", "--touchstone"]].concat();
+    reject(
+        &f,
+        &[&project[..], &["saved.ts", "--json-out", "./saved.ts"]].concat(),
+        2,
+        "--touchstone and --json-out",
+    );
     for (key, value) in [
         ("--margin", "-1"),
         ("--margin", "1"),
@@ -419,6 +507,20 @@ fn fixed_clock_buck_reports_only_resolved_cycles_and_matches_unskipped_voltages(
 }
 
 #[test]
+fn fixed_clock_uic_skips_dc_and_keeps_the_following_probe() {
+    let f = Fixture::new("RC startup\nVin in 0 1\nR1 in out 1k\nC1 out 0 1n\n.tran 10n 2u\n.end\n");
+    let sim = ["sim", "test.sp", "--fixed-clock", "1u"];
+    let probe = ["--probe", "v(out)", "--json"];
+    let dc = parse(&f.run(&[&sim[..], &probe].concat(), 0));
+    let uic = parse(&f.run(&[&sim[..], &["--uic"], &probe].concat(), 0));
+    assert_eq!(uic["summary"]["probe"].string(), "v(out)");
+    assert_eq!(dc["runs"].array()[0]["table"]["rows"].array()[0].at(2), 1.);
+    let first = &uic["runs"].array()[0]["table"]["rows"].array()[0];
+    assert_eq!(first.at(2), 0.);
+    assert!((first.at(3) - (1. - (-1_f64).exp())).abs() < 1e-4);
+}
+
+#[test]
 fn fixed_clock_rejects_incompatible_outputs_and_partial_periods() {
     let f = Fixture::new(BUCK);
     let sim = ["sim", "test.sp", "--probe", "v(out)", "--fixed-clock"];
@@ -440,6 +542,7 @@ fn fixed_clock_rejects_incompatible_outputs_and_partial_periods() {
     reject(&f, &args, 2, "--probe");
     for (label, code, message) in [
         ("i(Vdd)", 2, "voltage probe"),
+        ("v(out,vin)", 2, "differential"),
         ("v(0)", 3, "non-ground"),
         ("v(bad)", 3, "unknown probe"),
     ] {
