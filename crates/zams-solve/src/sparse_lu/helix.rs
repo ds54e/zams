@@ -106,6 +106,7 @@ impl JacobianChanges {
 
 pub struct HelixLu {
     pub(super) symbolic: Arc<Symbolic>,
+    selection: ordering::OrderingSelection,
     fill_limit: usize,
     pub(super) row_scale: Vec<f64>,
     pub(super) col_scale: Vec<f64>,
@@ -866,6 +867,43 @@ impl HelixLu {
 }
 
 impl HelixLu {
+    /// Analyze and factor the original CSC slots using the numerically matched
+    /// ordering. Use [`Self::ordering_selection`] for the symbolic comparison.
+    pub fn factor_with_policy(
+        a: &CscPattern,
+        values: &[f64],
+        workers: usize,
+        policy: ordering::OrderingPolicy,
+    ) -> Result<Self> {
+        if workers == 0 {
+            return Err(error("empty LU worker set"));
+        }
+        let (mut lu, selection) = Self::analyze_with_ordering(a, values, workers, policy)?;
+        lu.factor(values)?;
+        // A rounded pivot can survive elimination on a floating island.
+        // Confirm suspect factors before exposing them, even for a zero RHS.
+        if lu.rank_warning(a.n)
+            || a.weak_reference_warning(values, &mut vec![0.; a.n], &mut vec![0.; a.n])
+        {
+            let mut live = crate::linear::Matrix::new(a.n);
+            for j in 0..a.n {
+                for s in a.column(j) {
+                    live.add(a.row_idx[s], j, values[s]);
+                }
+            }
+            crate::linear::check_live_rank(&live)?;
+        }
+        lu.selection = selection;
+        Ok(lu)
+    }
+
+    /// Initial symbolic choice recorded by [`Self::factor_with_policy`].
+    /// Separate analyses leave this at the default and return their own report.
+    /// [`Self::stats`] reflects the numeric factors after any pivoted fallback.
+    pub fn ordering_selection(&self) -> ordering::OrderingSelection {
+        self.selection
+    }
+
     /// Analyze a representative numeric matrix in its original CSC order.
     pub fn analyze(a: &CscPattern, values: &[f64], workers: usize) -> Result<Self> {
         Self::analyze_pattern(a, Some(values), workers)
@@ -1038,6 +1076,7 @@ impl HelixLu {
             symbolic.new_panels()
         };
         Self {
+            selection: Default::default(),
             fill_limit: hard_limit(a),
             static_compact: compact.is_some(),
             compact,
@@ -2664,6 +2703,65 @@ mod compact_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ordering::OrderingPolicy::*;
+
+    #[test]
+    fn auto_pex_tree_reuses_default_plan_and_factor_bits() -> Result<()> {
+        for n in [7, 2049] {
+            let mut m = crate::linear::Matrix::new(n);
+            m.add(0, 0, 4.);
+            for j in 1..n {
+                m.add(j, j, 4.);
+                m.add(j, (j - 1) / 2, -1.);
+                m.add((j - 1) / 2, j, -1.);
+            }
+            let a = CscPattern::from_matrix(&m)?.pattern;
+            let v = crate::linear::Csc::from(&m).values;
+            let mut amd = HelixLu::analyze(&a, &v, 1)?;
+            amd.factor(&v)?;
+            let bits = |lu: &HelixLu| {
+                let mut x = vec![1.; n];
+                lu.solve(&mut x, &mut vec![0.; n]);
+                lu.pack(&mut x);
+                x.into_iter().map(f64::to_bits).collect::<Vec<_>>()
+            };
+            for workers in [1, 4, 8] {
+                let lu = HelixLu::factor_with_policy(&a, &v, workers, AutoPex)?;
+                assert_eq!(lu.ordering_selection(), Default::default());
+                assert!(Arc::ptr_eq(&lu.symbolic, &amd.symbolic));
+                assert_eq!(lu.stats(), amd.stats());
+                assert_eq!(bits(&lu), bits(&amd));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn policy_factor_checks_degenerate_and_invalid_stamps() -> Result<()> {
+        for policy in [AmdDefault, NestedDissection, AutoPex] {
+            let factor = |a: &CscPattern, v: &[f64]| HelixLu::factor_with_policy(a, v, 1, policy);
+            factor(&dense_blocks([].into_iter()), &[])?.solve(&mut [], &mut []);
+            let one = dense_blocks([1].into_iter());
+            let mut x = [6.];
+            factor(&one, &[2.])?.solve(&mut x, &mut [0.]);
+            assert_eq!(x, [3.]);
+            for v in [0., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert!(factor(&one, &[v]).is_err());
+            }
+            let dependent = [1., 17., 18., 1., 16., 17., 16., 16., 32.];
+            assert!(factor(&dense_blocks([3].into_iter()), &dependent).is_err());
+            let mut a = dense_blocks([2].into_iter());
+            assert!(factor(&a, &[]).is_err());
+            assert!(factor(&a, &[1.; 4]).is_err());
+            a.row_idx[0] = 1;
+            assert!(factor(&a, &[1.; 4]).is_err());
+            a.row_idx[0] = 2;
+            assert!(factor(&a, &[1.; 4]).is_err());
+            a.col_ptr[1] = usize::MAX;
+            assert!(factor(&a, &[1.; 4]).is_err());
+        }
+        Ok(())
+    }
 
     fn factors(lu: &HelixLu) -> Vec<u64> {
         lu.levels

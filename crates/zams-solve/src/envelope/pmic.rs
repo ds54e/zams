@@ -251,8 +251,8 @@ Iload out 0 pwl(0 0 64.375u 0 64.39u 0.5)";
         let r = certify_pmic_load_step(&sim, clock, out, S).unwrap();
         let (mut samples, mut phases) = (vec![], vec![]);
         let (mut dc, mut tail) = (0., 0);
-        for k in 0..N {
-            assert_eq!(sim.voltage(out), env.strobes[k].state[out.0]);
+        for (k, strobe) in env.strobes[..N].iter().enumerate() {
+            assert_eq!(sim.voltage(out), strobe.state[out.0]);
             if sim.time >= S.t_step {
                 phases.push((sim.time, (sim.voltage(out) - S.v_nominal).abs()));
             }

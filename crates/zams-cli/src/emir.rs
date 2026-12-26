@@ -1,9 +1,10 @@
-//! Original-segment EM limits and one-way Joule heating.
+//! Original-segment EM limits and Joule heating.
 use crate::{deck::LoadedDeck, json_number as num, quoted, Result};
 use std::io::Write as _;
 use std::sync::Arc;
 use std::{collections::BTreeMap, fmt::Write, path::Path, process::ExitCode};
 use zams_cli::json_envelope::Status;
+use zams_solve::emir::amg::Solution;
 use zams_solve::{emir::amg, linear::Backend, Circuit, Config, DenseStep, Method, GAMMA, GROUND};
 
 type Flags = BTreeMap<String, String>;
@@ -260,14 +261,24 @@ fn check_amg_source(
             }
         }
         Some((kind @ ("pulse" | "sin"), [lo, hi, timing @ ..])) => {
-            for level in [lo, hi] {
-                if !finite_positive(crate::expr::scalar(level)?) {
-                    return Err(invalid().into());
-                }
+            let lo = crate::expr::scalar(lo)?;
+            let hi = crate::expr::scalar(hi)?;
+            if !finite_positive(lo) || !finite_positive(hi) {
+                return Err(invalid().into());
             }
             if kind == "sin" {
+                // Offset minus amplitude must stay positive for the whole trace.
+                if lo <= hi {
+                    return Err(invalid().into());
+                }
                 if let Some(damping) = timing.get(2) {
-                    *rate = rate.max(crate::expr::scalar(damping)?.abs());
+                    let damping = crate::expr::scalar(damping)?;
+                    if !(damping.is_finite() && damping >= 0.) {
+                        return Err(
+                            format!("AMG needs finite nonnegative SIN damping on {name}").into(),
+                        );
+                    }
+                    *rate = rate.max(damping);
                 }
             }
         }
@@ -283,11 +294,152 @@ fn check_amg_source(
     Ok(())
 }
 
+struct SelfHeating {
+    tcr: f64,
+    rth: f64,
+    limit: f64,
+    wires: std::ops::Range<usize>,
+    samples: Vec<(f64, Solution)>,
+}
+
+impl SelfHeating {
+    fn parse(flags: &Flags) -> Result<Option<Self>> {
+        let enabled = flags.contains_key("--self-heating");
+        let option = ["--self-heating", "--tcr", "--rth-ambient", "--max-delta-t"];
+        let Some(key) = option.into_iter().find(|k| flags.contains_key(*k)) else {
+            return Ok(None);
+        };
+        let usage = crate::Exit::Usage;
+        let amg = flags.get("--solver").is_some_and(|s| s == "amg");
+        if !amg || flags.contains_key("--thermal-audit") {
+            return Err(usage.error(format!(
+                "{key} requires --solver amg without --thermal-audit"
+            )));
+        }
+        if !enabled {
+            return Err(usage.error(format!("{key} requires --self-heating")));
+        }
+        let input = |key: &str, default| {
+            flags.get(key).map_or(Ok(default), |s| {
+                crate::number(key, s).map_err(|e| usage.error(e))
+            })
+        };
+        let tcr = input("--tcr", 0.0039)?;
+        let rth = input("--rth-ambient", 100.)?;
+        let limit = input("--max-delta-t", 10.)?;
+        if !tcr.is_finite() || tcr < 0. {
+            return Err(usage.error("--tcr requires a finite nonnegative coefficient"));
+        }
+        if !finite_positive(rth) || !finite_positive(rth.recip()) {
+            return Err(usage.error("--rth-ambient must give finite positive R and 1/R"));
+        }
+        if !finite_positive(limit) {
+            return Err(usage.error("--max-delta-t requires a finite positive temperature rise"));
+        }
+        Ok(Some(Self {
+            tcr,
+            rth,
+            limit,
+            wires: 0..0,
+            samples: Vec::new(),
+        }))
+    }
+
+    fn report(
+        mut self,
+        resistances: impl Iterator<Item = f64>,
+        workers: usize,
+        out: &mut String,
+    ) -> Result<amg::EmirSelfHeatingReport> {
+        let wires: Vec<_> = resistances
+            .enumerate()
+            .map(|(branch_id, r0_ohm)| amg::EmirWire {
+                branch_id,
+                r0_ohm,
+                alpha_r: self.tcr,
+                max_delta_t_k: self.limit,
+                // Only grade temperature here. The CLI grades width-based EM
+                // limits separately with dense moments and uncertainty bounds.
+                area_m2: 1.,
+                j_avg_limit: f64::MAX,
+                j_rms_limit: f64::MAX,
+                j_peak_limit: f64::MAX,
+            })
+            .collect();
+        let transient = self.samples.len() > 1;
+        if let [(_, dc)] = self.samples.as_slice() {
+            // A constant trace over a unit interval has the DC mean square.
+            let end = Solution {
+                voltage: Vec::new(),
+                currents: dc.currents.clone(),
+                ..*dc
+            };
+            self.samples.push((1., end));
+        }
+        let ambient = u32::try_from(wires.len())?;
+        let shunt = zams_solve::ticer::Branch {
+            g: self.rth.recip(),
+            c: if transient { 1e-9 } else { 0. },
+        };
+        let thermal: Vec<_> = (0..ambient).map(|i| (i, ambient, shunt)).collect();
+        let report = amg::analyze_emir_self_heating(&wires, &self.samples, &thermal, workers)
+            .map_err(|e| crate::Exit::Exec.error(format!("--self-heating: {e}")))?;
+        // The solver only returns a report after steady and transient feedback converge.
+        let (steady, peak) = thermal_maxima(&report.branches, wires.len())?;
+        write!(
+            out,
+            r#""self_heating":{{"max_delta_t_k":{steady},"peak_transient_delta_t_k":{},"converged":true,"violators":{:?}}},"#,
+            num(peak),
+            report.violators
+        )?;
+        Ok(report)
+    }
+}
+
+fn thermal_maxima(
+    branches: &[amg::EmirBranchReport],
+    wire_count: usize,
+) -> Result<(f64, Option<f64>)> {
+    if branches.is_empty() || branches.len() != wire_count {
+        return Err(
+            crate::Exit::Exec.error("--self-heating: branch count does not match extraction")
+        );
+    }
+    let mut steady = 0_f64;
+    let mut peak: Option<f64> = None;
+    for b in branches {
+        let steady_rise_k = amg_finite(b.delta_t_k, "steady temperature rise")?;
+        amg_finite(b.utilization[3], "thermal utilization")?;
+        if let Some(t) = b.transient_peak_k {
+            let t = amg_finite(t, "transient temperature peak")?;
+            peak = Some(peak.map_or(t, |p| p.max(t)));
+        }
+        steady = steady.max(steady_rise_k);
+    }
+    Ok((steady, peak))
+}
+
+fn thermal_branch(
+    report: &amg::EmirSelfHeatingReport,
+    idx: usize,
+) -> Result<&amg::EmirBranchReport> {
+    report
+        .branches
+        .get(idx)
+        .filter(|b| b.branch_id == idx)
+        .ok_or_else(|| {
+            crate::Exit::Exec.error(format!(
+                "--self-heating: no matching branch for segment {idx}"
+            ))
+        })
+}
+
 struct Grid {
     solver: amg::SaAmg<'static>,
     source_rate: f64,
     cycles: usize,
     residual: f64,
+    heating: Option<SelfHeating>,
 }
 
 impl Grid {
@@ -336,10 +488,11 @@ impl Grid {
             source_rate,
             cycles: 0,
             residual: 0.,
+            heating: None,
         })
     }
 
-    fn solve(&mut self, alpha: f64, b: &[f64], history: &[f64], tol_r: f64) -> Result<Vec<f64>> {
+    fn solve(&mut self, alpha: f64, b: &[f64], history: &[f64], tol_r: f64) -> Result<Solution> {
         let options = amg::Options {
             tol_r,
             ..Default::default()
@@ -356,7 +509,21 @@ impl Grid {
         check_amg_solution(&x, options)?;
         self.cycles += x.iterations;
         self.residual = self.residual.max(x.relative_residual);
-        Ok(x.voltage)
+        Ok(x)
+    }
+
+    fn accept(&mut self, time: f64, mut x: Solution) -> Result<Vec<f64>> {
+        let voltage = std::mem::take(&mut x.voltage);
+        if let Some(h) = &mut self.heating {
+            // Keep extraction order, excluding host resistors and displacement currents.
+            x.currents = x
+                .currents
+                .get(h.wires.clone())
+                .ok_or("missing AMG wire currents")?
+                .to_vec();
+            h.samples.push((time, x));
+        }
+        Ok(voltage)
     }
 
     fn dc(&mut self, c: &Circuit, transient: bool) -> Result<Vec<f64>> {
@@ -368,7 +535,8 @@ impl Grid {
         if transient && b != c.emir_injection(0.)? {
             return Err("AMG needs a continuous start from DC. Use --solver direct".into());
         }
-        self.solve(0., &b, &zero, 1e-12)
+        let x = self.solve(0., &b, &zero, 1e-12)?;
+        self.accept(0., x)
     }
 
     fn step(
@@ -415,12 +583,12 @@ impl Grid {
             };
             let stage = self.solve(alpha, &rhs, &history, tol)?;
             let weight = 1. / (GAMMA * (2. - GAMMA));
-            for ((q, &v), &m) in history.iter_mut().zip(first.iter()).zip(&stage) {
+            for ((q, &v), &m) in history.iter_mut().zip(first.iter()).zip(&stage.voltage) {
                 *q = -alpha * (v + weight * (m - v));
             }
             let last = self.solve(alpha, &c.emir_injection(end)?, &history, tol)?;
             // Resolve curvature before using the dense polynomial for EM.
-            let error = amg_step_error(config, first, &stage, &last)?;
+            let error = amg_step_error(config, first, &stage.voltage, &last.voltage)?;
             if error > 1. {
                 *dt = 0.5 * h;
                 if *dt < config.min_step {
@@ -436,15 +604,20 @@ impl Grid {
                 end,
                 first: first.clone(),
                 middle: GAMMA,
-                stage,
-                last: last.into(),
+                stage: self.accept(tm, stage)?,
+                last: self.accept(end, last)?.into(),
                 method: Method::TrBdf2,
             });
         }
     }
 }
 
-fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Status, String)> {
+fn analyze(
+    flags: &Flags,
+    workers: usize,
+    unresolved: &mut usize,
+    heating: Option<SelfHeating>,
+) -> Result<(Status, String)> {
     let path = Path::new(
         flags
             .get("--netlist")
@@ -534,6 +707,16 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
         .collect();
     if records.is_empty() {
         return Err("no resistor records".into());
+    }
+    let thermal_limit = heating.as_ref().map(|h| h.limit);
+    if let (Some(g), Some(mut h)) = (&mut grid, heating) {
+        h.wires = deck
+            .rc_range
+            .get()
+            .filter(|r| r.len() == records.len())
+            .ok_or("AMG resistor stamps do not match extraction")?
+            .clone();
+        g.heating = Some(h);
     }
     let pad = c
         .node(flags.get("--pad").ok_or("missing --pad")?)
@@ -646,6 +829,9 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
         for level in 0..=7 {
             let mut sim;
             let mut engine = if let Some((g, x)) = &mut initial {
+                if let Some(h) = &mut g.heating {
+                    h.samples.truncate(1); // Keep DC and replace the coarser trajectory.
+                }
                 Engine::Amg(g, x.clone(), config.initial_step.min(config.max_step))
             } else {
                 sim = crate::sim::start_transient(&deck, c.clone(), config.clone(), &resistances)?;
@@ -794,12 +980,17 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
         bounce = zams_solve::voltage(&x, ground).abs();
         dc = Some(x);
     }
+    let mut thermal = None;
     let gamma = if let Some(g) = grid {
         write!(
             out,
             r#""solver":"amg","amg_stats":{{"v_cycles":{},"max_relative_residual":{}}},"#,
             g.cycles, g.residual
         )?;
+        if let Some(h) = g.heating {
+            let resistances = records.iter().map(|(r, _)| r.nominal_value);
+            thermal = Some(h.report(resistances, workers, &mut out)?);
+        }
         // gamma_dim measures a direct LU partition border.
         "null".to_owned()
     } else {
@@ -824,9 +1015,14 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
             (Some(i), Some(rms), Some(trace.peak), Some(trace.drop_v))
         };
         let max = thresholds[idx];
+        let branch = thermal
+            .as_ref()
+            .map(|report| thermal_branch(report, idx))
+            .transpose()?;
         let dt = rms
             .zip(rth)
-            .map(|(i, k)| tile + i * i * r * (1. + tc * tile) * k);
+            .map(|(i, k)| tile + i * i * r * (1. + tc * tile) * k)
+            .or_else(|| branch.map(|b| b.delta_t_k));
         if use_amg {
             for value in [avg, rms, peak, drop, dt].into_iter().flatten() {
                 amg_finite(value, "segment result")?;
@@ -836,17 +1032,22 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
             && drop.is_some_and(f64::is_finite)
             && bounce.is_finite()
             && dt.is_none_or(f64::is_finite);
-        let s = interval_verdict([avg, rms, peak], max, valid, uncertainty[idx]);
+        let mut s = interval_verdict([avg, rms, peak], max, valid, uncertainty[idx]);
+        if !branch.is_none_or(|b| b.utilization[3] <= 1.) {
+            s = Status::Fail;
+        }
         status = combine(status, s);
         if matches!(s, Status::Unknown | Status::Inconclusive) {
             *unresolved += 1;
         }
         if crate::outcome::json() && s == Status::Fail {
+            let rise = branch.map(|b| b.delta_t_k.max(b.transient_peak_k.unwrap_or(0.)));
             for (((metric, current), limit), delta) in ["avg", "rms", "peak"]
                 .into_iter()
                 .zip([avg, rms, peak])
                 .zip(max)
                 .zip(uncertainty[idx])
+                .chain([((("delta_t", rise), thermal_limit), 0.)])
             {
                 let Some((i, l)) = current.zip(limit) else {
                     continue;
@@ -862,12 +1063,17 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
                 );
                 check.object = Some(object.clone());
                 check.value = Some(i.abs());
-                check.unit = Some("A");
+                let (code, unit, quantity) = if metric == "delta_t" {
+                    ("THERMAL_LIMIT", "K", "temperature rise".into())
+                } else {
+                    ("EM_LIMIT", "A", format!("{metric} current"))
+                };
+                check.unit = Some(unit);
                 check.max = Some(l);
                 check.margin = Some(l - i.abs());
                 check.t_s = (metric == "peak").then_some(trace.peak_time);
                 crate::outcome::report().diagnostic_at(
-                    "EM_LIMIT",
+                    code,
                     "error",
                     crate::outcome::Located {
                         file: Some(std::path::Path::new(&map.file)),
@@ -876,7 +1082,7 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
                         t_s: check.t_s,
                         hint: None,
                     },
-                    &format!("{metric} current exceeds segment limit"),
+                    &format!("{quantity} exceeds segment limit"),
                 );
                 crate::outcome::check(check);
             }
@@ -916,6 +1122,11 @@ pub(super) fn run(args: Vec<String>) -> Result<ExitCode> {
         "--wire-rth" => "--rth-wire".into(),
         _ => arg,
     });
+    let args = args.flat_map(|arg| {
+        // The shared parser expects an operand for command-local switches.
+        let value = (arg == "--self-heating").then(|| "on".into());
+        std::iter::once(arg).chain(value)
+    });
     let Some(mut flags) = crate::parse_flags(
         args,
         &[
@@ -929,6 +1140,10 @@ pub(super) fn run(args: Vec<String>) -> Result<ExitCode> {
             "--tc1",
             "--threads",
             "--solver",
+            "--self-heating",
+            "--tcr",
+            "--rth-ambient",
+            "--max-delta-t",
             "--osdi",
             "--thermal-audit",
             "--json",
@@ -953,6 +1168,12 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
   --osdi FILE      Load a trusted model library
   --threads N      Solver workers (default 20)
   --solver auto|direct|amg  Default auto. AMG uses grounded nodal RC, current sources and TR-BDF2
+  --self-heating   Wire resistance feedback with --solver amg (1 nJ/K per transient wire)
+                   violators lists zero-based segment indices in order of severity
+                   converged covers the steady solve and all transient steps
+  --tcr 1/K        Self-heating resistance coefficient (default 0.0039)
+  --rth-ambient K/W  Thermal resistance per wire to ambient (default 100)
+  --max-delta-t K  Limit on steady and transient rise (default 10)
   --reduction none Preserve original segments (only supported mode)
   --peak-basis refined  Grade observed nonlinear peaks without certifying time resolution
   --json           Emit zams.result/2 with located segment checks"
@@ -969,10 +1190,12 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
         return Err("--peak-basis requires refined".into());
     }
     flags.insert("--spef".into(), String::new());
+    let heating = SelfHeating::parse(&flags)?;
     let workers = crate::analysis::threads(&flags)?.min(20);
     crate::outcome::phase(crate::Exit::Input);
     let mut unresolved = 0;
-    let (status, payload) = analyze(&flags, workers, &mut unresolved).unwrap_or_else(|e| {
+    let result = analyze(&flags, workers, &mut unresolved, heating);
+    let (status, payload) = result.unwrap_or_else(|e| {
         crate::outcome::report().record_error(e.as_ref());
         (
             Status::Unknown,
@@ -1050,10 +1273,10 @@ mod tests {
         let solve = |solver: &str| {
             let mut f = flags.clone();
             f.insert("--solver".into(), solver.into());
-            analyze(&f, 1, &mut 0)
+            analyze(&f, 1, &mut 0, None)
         };
         let direct = solve("direct")?;
-        assert_eq!(direct, analyze(flags, 1, &mut 0)?);
+        assert_eq!(direct, analyze(flags, 1, &mut 0, None)?);
         assert_eq!(direct, solve("auto")?);
         assert!(!direct.1.contains(r#""solver":"#));
         let amg = solve("amg")?;
@@ -1139,12 +1362,165 @@ mod tests {
             &flags["--netlist"],
             format!("Grid\nRpad n0 0 1\nRret ret 0 2\nI1 n2 ret {cards}\n.end\n"),
         )?;
-        analyze(flags, 1, &mut 0)
+        analyze(flags, 1, &mut 0, SelfHeating::parse(flags)?)
     }
 
     fn reject(flags: &Flags, cards: &str, reason: &str) {
         let err = small_run(flags, cards).unwrap_err();
         assert!(err.to_string().contains(reason), "{cards}: {err}");
+    }
+
+    #[test]
+    fn amg_self_heating_matches_joule_feedback() -> Result<()> {
+        let (_dir, mut flags) = small_grid()?;
+        let cards = "3m\nC1 n2 0 1p\n.tran 1p 10p";
+        assert!(!small_run(&flags, cards)?.1.contains("self_heating"));
+        flags.insert("--self-heating".into(), String::new());
+        // The 0.2 ohm vertical wire carries 2/3 of the load in parallel
+        // with the other three edges (0.4 ohm). The pad carries all 3 mA.
+        let watts = 0.002_f64.powi(2) * 0.2;
+        let (s, out) = small_run(&flags, "3m")?;
+        assert_eq!(s, Status::Unknown); // DC still cannot certify EM.
+        let dc = &json::parse(&out)["self_heating"];
+        let cold = watts * 100.;
+        let expected = cold / (1. - 0.0039 * cold);
+        close(expected, dc["max_delta_t_k"].number(), 1e-10);
+        assert!(matches!(dc["peak_transient_delta_t_k"], json::Json::Null));
+        assert!(matches!(dc["converged"], json::Json::True));
+        flags.insert("--rth-ambient".into(), "1e7".into());
+        flags.insert("--tcr".into(), "0.025".into());
+        let cold = watts * 1e7;
+        let rise = cold / (1. - 0.025 * cold);
+        for (limit, expected) in [("11", Status::Pass), ("9", Status::Fail)] {
+            flags.insert("--max-delta-t".into(), limit.into());
+            let (s, out) = small_run(&flags, cards)?;
+            assert_eq!(s, expected);
+            let report = json::parse(&out);
+            let h = &report["self_heating"];
+            close(rise, h["max_delta_t_k"].number(), 1e-10);
+            assert!(matches!(h["converged"], json::Json::True));
+            assert_eq!(h["violators"].array().len(), usize::from(s == Status::Fail));
+            if s == Status::Fail {
+                assert_eq!(h["violators"].at(0), 1.);
+                assert_eq!(report["segments"].array()[1]["status"].string(), "FAIL");
+            }
+        }
+        assert_eq!(small_run(&flags, "3m")?.0, Status::Fail);
+        // A loop gain of 0.972 converges near the solver's iteration limit.
+        flags.insert("--tcr".into(), "0.1215".into());
+        flags.insert("--max-delta-t".into(), "300".into());
+        let (s, out) = small_run(&flags, cards)?;
+        assert_eq!(s, Status::Pass);
+        let h = &json::parse(&out)["self_heating"];
+        assert!(matches!(h["converged"], json::Json::True));
+        close(cold / (1. - 0.972), h["max_delta_t_k"].number(), 1e-10);
+        flags.insert("--tcr".into(), "0.25".into()); // Gain of two cannot converge.
+        let err = small_run(&flags, "3m").unwrap_err();
+        assert_eq!(crate::outcome::classify(err.as_ref()), crate::Exit::Exec);
+        assert!(err.to_string().contains("--self-heating"));
+        Ok(())
+    }
+
+    #[test]
+    fn amg_transient_peak_alone_can_fail() -> Result<()> {
+        let (_dir, mut flags) = small_grid()?;
+        flags.insert("--self-heating".into(), String::new());
+        flags.insert("--tcr".into(), "0".into());
+        flags.insert("--max-delta-t".into(), "6e-5".into());
+        let (s, out) = small_run(&flags, "pwl(0 1.5m 1e-5 3m)\nC1 ret 0 1p\n.tran 50n 1e-5")?;
+        assert_eq!(s, Status::Fail);
+        let h = &json::parse(&out)["self_heating"];
+        // Linear ramp from 1 to 2 mA. Trapezoidal mean square tends to 7/3 mA².
+        close(7e-6 / 3. * 0.2 * 100., h["max_delta_t_k"].number(), 1e-5);
+        assert!(h["peak_transient_delta_t_k"].number() > 6e-5);
+        assert!(matches!(h["converged"], json::Json::True));
+        assert_eq!(h["violators"].at(0), 1.);
+        Ok(())
+    }
+
+    #[test]
+    fn amg_rejects_nonfinite_thermal_results() -> Result<()> {
+        let maxima = |steady, peak, utilization| {
+            let branches = [
+                amg::EmirBranchReport {
+                    delta_t_k: 2.,
+                    transient_peak_k: Some(1.),
+                    ..Default::default()
+                },
+                amg::EmirBranchReport {
+                    branch_id: 1,
+                    delta_t_k: steady,
+                    transient_peak_k: Some(peak),
+                    utilization: [0., 0., 0., utilization],
+                    ..Default::default()
+                },
+            ];
+            thermal_maxima(&branches, branches.len())
+        };
+        assert_eq!(maxima(1., 3., 1.)?, (2., Some(3.)));
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for result in [
+                maxima(bad, 3., 1.),
+                maxima(1., bad, 1.),
+                maxima(1., 3., bad),
+            ] {
+                let err = result.unwrap_err();
+                assert_eq!(crate::outcome::classify(err.as_ref()), crate::Exit::Exec);
+                assert!(err.to_string().contains("non-finite"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn amg_rejects_mismatched_thermal_branches() {
+        let report = amg::EmirSelfHeatingReport {
+            branches: vec![amg::EmirBranchReport {
+                branch_id: 1,
+                ..Default::default()
+            }],
+            violators: vec![],
+        };
+        for err in [
+            thermal_maxima(&report.branches, 2).unwrap_err(),
+            thermal_branch(&report, 0).unwrap_err(),
+            thermal_branch(&report, 1).unwrap_err(),
+        ] {
+            assert_eq!(crate::outcome::classify(err.as_ref()), crate::Exit::Exec);
+            assert!(err.to_string().contains("--self-heating"));
+        }
+    }
+
+    #[test]
+    fn self_heating_usage_errors() {
+        let usage = |args: &str, reason: &str| {
+            let err = run(args.split_whitespace().map(str::to_owned).collect()).unwrap_err();
+            assert_eq!(crate::outcome::classify(err.as_ref()), crate::Exit::Usage);
+            assert!(err.to_string().contains(reason), "{args}: {err}");
+        };
+        for solver in [
+            "",
+            "--solver auto",
+            "--solver direct",
+            "--solver amg --thermal-audit",
+        ] {
+            for arg in [
+                "--self-heating",
+                "--tcr 0",
+                "--rth-ambient 1",
+                "--max-delta-t 1",
+            ] {
+                usage(&format!("{solver} {arg}"), "--solver amg");
+            }
+        }
+        for key in ["--tcr", "--rth-ambient", "--max-delta-t"] {
+            usage(&format!("--solver amg {key} 1"), "--self-heating");
+            for bad in ["-0.1", "NaN", "inf", "-inf", "0"] {
+                if key != "--tcr" || bad != "0" {
+                    usage(&format!("--solver amg --self-heating {key} {bad}"), key);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1196,6 +1572,14 @@ mod tests {
             ("pwl(0 1m 1p NaN)\n.tran 1p 10p", "non-finite"),
             ("pulse(1m NaN 0 1p 1p 2p 5p)\n.tran 1p 10p", "non-finite"),
             ("pwl(0 1m 1p 0)\n.tran 1p 10p", "finite positive"),
+            ("sin(1m -0.5m 1g)\n.tran 1p 10p", "finite positive"),
+            ("sin(1m 1m 1g)\n.tran 1p 10p", "finite positive"),
+            ("sin(1m 2m 1g)\n.tran 1p 10p", "finite positive"),
+            (
+                "sin(1m 0.5m 1g 0 -1)\n.tran 1p 10p",
+                "nonnegative SIN damping",
+            ),
+            ("sin(1m 0.5m 1g 0 NaN)\n.tran 1p 10p", "non-finite"),
             (
                 "pulse(1m -1m 0 1p 1p 2p 5p)\n.tran 1p 10p",
                 "finite positive",

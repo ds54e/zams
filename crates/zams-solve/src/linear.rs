@@ -8,6 +8,7 @@ mod partition;
 pub(crate) use partition::partition_candidate;
 mod transpose;
 mod weak_partition;
+pub use crate::sparse_lu::ordering::{OrderingPolicy, OrderingSelection};
 use crate::sparse_lu::{CscPattern, HelixLu, LuStats, RefactorStatus};
 use crate::{error, Result};
 use std::cmp::Reverse;
@@ -1543,7 +1544,7 @@ fn check_csc_rank(a: &Matrix, slots: &[usize], values: &[f64]) -> Result<()> {
     check_live_rank(&live)
 }
 
-fn check_live_rank(live: &Matrix) -> Result<()> {
+pub(crate) fn check_live_rank(live: &Matrix) -> Result<()> {
     let zero = vec![0.; live.dim()];
     let refs = restore_reference(live, &zero, &mut vec![0.; live.dim()]);
     crate::sparse_lu::verify_blocks(live, &zero, &zero, &zero, &refs, true, RankPolicy::Strict)
@@ -1829,7 +1830,7 @@ fn refine_solution(
     x: &mut Vec<f64>,
     scratch: &mut Refinement,
     force_first: bool,
-    measure: impl Fn(&[f64], &mut [f64]) -> ResidualCheck,
+    mut measure: impl FnMut(&[f64], &mut [f64]) -> ResidualCheck,
     mut solve: impl FnMut(&[f64], Vec<f64>) -> Result<Vec<f64>>,
 ) -> Result<(ResidualCheck, Option<Vec<f64>>)> {
     let Refinement {
@@ -2362,6 +2363,110 @@ impl From<&Matrix> for Csc {
         }
     }
 }
+
+/// Reusable sparse LU bound to the original CSC stamp for residual checks.
+pub struct CscLu<'a> {
+    backend: HelixLu,
+    pattern: &'a CscPattern,
+    values: &'a [f64],
+    work: Vec<f64>,
+    rows: Vec<[f64; 3]>,
+    refinement: Refinement,
+}
+
+impl<'a> LinearLu<'a> {
+    /// Factor CSC slots directly. Ordering is selected after row matching.
+    pub fn factor_csc_with_ordering_policy(
+        pattern: &'a CscPattern,
+        values: &'a [f64],
+        workers: usize,
+        policy: OrderingPolicy,
+    ) -> Result<CscLu<'a>> {
+        Ok(CscLu {
+            backend: HelixLu::factor_with_policy(pattern, values, workers, policy)?,
+            pattern,
+            values,
+            work: vec![0.; pattern.n],
+            rows: vec![[0.; 3]; pattern.n],
+            refinement: Refinement::default(),
+        })
+    }
+}
+
+impl CscLu<'_> {
+    pub fn ordering_selection(&self) -> OrderingSelection {
+        self.backend.ordering_selection()
+    }
+
+    pub fn stats(&self) -> LuStats {
+        self.backend.stats()
+    }
+
+    pub fn metrics(&self) -> Metrics {
+        let s = self.stats();
+        Metrics {
+            structural_nnz: self.values.len(),
+            factor_nnz: s.nnz_l + s.nnz_u + s.nnz_off_block - self.pattern.n,
+            off_block_nnz: s.nnz_off_block,
+            ..Default::default()
+        }
+    }
+
+    pub fn solve(&mut self, b: &[f64]) -> Result<Vec<f64>> {
+        self.solve_checked(b, false)
+    }
+
+    pub fn solve_transpose(&mut self, b: &[f64]) -> Result<Vec<f64>> {
+        self.solve_checked(b, true)
+    }
+
+    fn solve_checked(&mut self, b: &[f64], transpose: bool) -> Result<Vec<f64>> {
+        let a = self.pattern;
+        if b.len() != a.n || !all_finite(b) {
+            return Err(error("invalid LU right hand side"));
+        }
+        let mut solve = |rhs: &[f64], mut x: Vec<f64>| {
+            x.clear();
+            x.extend_from_slice(rhs);
+            if transpose {
+                self.backend.solve_transpose(&mut x, &mut self.work);
+            } else {
+                self.backend.solve(&mut x, &mut self.work);
+            }
+            Ok(x)
+        };
+        // Accumulate compensated row residuals in original CSC order for
+        // either direction without assembling a second copy of the matrix.
+        let measure = |x: &[f64], r: &mut [f64]| {
+            r.copy_from_slice(b);
+            for (row, v) in self.rows.iter_mut().zip(b) {
+                *row = [0., v.abs(), 0.];
+            }
+            for (j, p) in a.col_ptr.windows(2).enumerate() {
+                for s in p[0]..p[1] {
+                    let i = a.row_idx[s];
+                    let (i, j) = if transpose { (j, i) } else { (i, j) };
+                    let [tail, scale, peak] = &mut self.rows[i];
+                    *scale += subtract_product(&mut r[i], tail, self.values[s], x[j]).abs();
+                    *peak = peak.max(self.values[s].abs());
+                }
+            }
+            let mut check = ResidualCheck::default();
+            for ((v, &rhs), &[tail, scale, peak]) in r.iter_mut().zip(b).zip(&self.rows) {
+                *v += tail;
+                check.row(rhs, *v, scale, peak, 0);
+            }
+            check
+        };
+        let mut x = solve(b, Vec::new())?;
+        let (check, _) = refine_solution(&mut x, &mut self.refinement, false, measure, solve)?;
+        if !all_finite(&x) || check.score() > 1. {
+            return Err(error("CSC solve failed residual check"));
+        }
+        Ok(x)
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static SPARSE_ANALYSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -6029,6 +6134,98 @@ fn constraint_back_substitution(
 #[cfg(test)]
 #[path = "linear_worker_tests.rs"]
 mod worker_tests;
+
+#[cfg(test)]
+mod ordering_tests {
+    use super::*;
+    use OrderingPolicy::*;
+
+    #[test]
+    fn forced_nd_solves_unsorted_asymmetric_csc() -> Result<()> {
+        let a = CscPattern {
+            n: 2,
+            col_ptr: vec![0, 2, 4],
+            row_idx: vec![1, 0, 1, 0],
+        };
+        let v = [4., 1., 1., 3.];
+        let factor = |w| LinearLu::factor_csc_with_ordering_policy(&a, &v, w, NestedDissection);
+        assert!(factor(0).is_err());
+        let mut lu = factor(1)?;
+        assert_eq!(lu.ordering_selection().chosen, NestedDissection);
+        assert!(lu.solve(&[1.]).is_err());
+        assert!(lu.solve_transpose(&[f64::NAN, 1.]).is_err());
+        for x in [lu.solve(&[5., -2.])?, lu.solve_transpose(&[7., -1.])?] {
+            assert!((x[0] + 1.).abs() < 1e-13 && (x[1] - 2.).abs() < 1e-13);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn auto_pex_mesh_numeric_fill_and_worker_bits() -> Result<()> {
+        for (w, layers, percent) in [(64, 1, 20), (14, 14, 40)] {
+            let plane = w * w;
+            let n = plane * layers;
+            let mut m = Matrix::new(n);
+            for j in 0..n {
+                let (x, y, below) = (j % w, j / w % w, j >= plane);
+                m.add(j, j, 0.5);
+                // In-plane tracks, fringe coupling and the five nearest traces below.
+                for (present, stride, g) in [
+                    (x > 0, 1, 1.),
+                    (y > 0, w, 0.25),
+                    (y > 0 && x > 0, w + 1, 0.0625),
+                    (y > 0 && x + 1 < w, w - 1, 0.0625),
+                    (layers == 1 && y > 1, 2 * w, 0.03125),
+                    (below, plane, 0.25),
+                    (below && x > 0, plane + 1, 0.0625),
+                    (below && x + 1 < w, plane - 1, 0.0625),
+                    (below && y > 0, plane + w, 0.0625),
+                    (below && y + 1 < w, plane - w, 0.0625),
+                ] {
+                    if present {
+                        let i = j - stride;
+                        m.add(j, j, g);
+                        m.add(i, i, g);
+                        m.add(i, j, -g);
+                        m.add(j, i, -g);
+                    }
+                }
+            }
+            let a = CscPattern::from_matrix(&m)?.pattern;
+            let v = Csc::from(&m).values;
+            let exact: Vec<_> = (0..n).map(|i| (i % 37) as f64 / 32. - 0.5).collect();
+            let b = m.product(&exact);
+            let factor = |w, p| LinearLu::factor_csc_with_ordering_policy(&a, &v, w, p);
+            let nnz = |s: LuStats| s.nnz_l + s.nnz_u;
+            let mut amd = factor(1, AmdDefault)?;
+            assert_eq!(amd.ordering_selection().chosen, AmdDefault);
+            let baseline = nnz(amd.stats());
+            let reference = amd.solve(&b)?;
+            assert!((0..n).all(|i| (reference[i] - exact[i]).abs() < 1e-13));
+            let run = |workers| -> Result<_> {
+                let mut lu = factor(workers, AutoPex)?;
+                let choice = lu.ordering_selection();
+                let actual = nnz(lu.stats());
+                assert_eq!(choice.chosen, NestedDissection);
+                assert_eq!(choice.amd_nnz, Some(baseline - n));
+                assert_eq!(choice.nd_nnz, Some(actual - n));
+                assert!(100 * actual <= (100 - percent) * baseline);
+                let mut x = lu.solve(&b)?;
+                let errors = x.iter().zip(&reference).map(|(x, y)| (x - y).abs());
+                let error = errors.fold(0., f64::max);
+                eprintln!("{n} rows {workers}T {baseline} -> {actual}, max error {error:e}");
+                assert!(error < 1e-13);
+                lu.backend.pack(&mut x);
+                let bits = x.into_iter().map(f64::to_bits).collect::<Vec<_>>();
+                Ok((choice.fill_reduction.to_bits(), lu.stats(), bits))
+            };
+            let serial = run(1)?;
+            assert_eq!(serial, run(4)?);
+            assert_eq!(serial, run(8)?);
+        }
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 #[test]

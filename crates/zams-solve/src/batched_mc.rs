@@ -11,6 +11,9 @@
 use super::{Circuit, Core, Source};
 use crate::device::finfet_rf_simd::{eval_finfet_lane8, eval_finfet_scalar, FinFetCmgParams};
 use crate::high_sigma::EvalOutcome;
+use crate::high_sigma::{
+    estimate_multi_spec_union_failure, MixtureIsConfig, MixtureIsReport, Proposal, Reason,
+};
 use crate::{
     adjoint::StageCsc, error, linear::Matrix, sparse_lu::HelixLu, BranchPool, Config, LocalStamp,
     Method, Mos1, Node, Result, Simulator, GAMMA, GROUND,
@@ -230,6 +233,142 @@ impl BatchedFinfetMc {
         }
         EvalOutcome::Margin(worst)
     }
+}
+
+/// Limits on one device. Biases are [D, G, S, B] in volts, currents are
+/// absolute drain currents in amperes. Equality passes every limit.
+#[derive(Clone, Copy, Debug)]
+pub enum FinfetYieldSpec {
+    MinIon {
+        bias: [f64; 4],
+        limit: f64,
+    },
+    MaxIoff {
+        bias: [f64; 4],
+        limit: f64,
+    },
+    /// Maximum absolute change in vth0, in volts.
+    MaxVthShift(f64),
+}
+
+fn finfet_limits(
+    model: FinFetCmgParams,
+    pelgrom: [f64; 2],
+    specs: &[FinfetYieldSpec],
+) -> Result<Vec<(FinfetYieldSpec, BatchedFinfetMc)>> {
+    use FinfetYieldSpec::*;
+    specs
+        .iter()
+        .map(|&spec| {
+            let (bias, limit) = match spec {
+                MinIon { bias, limit } | MaxIoff { bias, limit } => (bias, limit),
+                MaxVthShift(limit) => ([0.; 4], limit),
+            };
+            Ok((spec, BatchedFinfetMc::new(model, bias, pelgrom, limit)?))
+        })
+        .collect()
+}
+
+// Each lane uses the same physical card at every bias. Keep the margins
+// sample-major so no spec, including an invalid one, is short-circuited.
+fn finfet_union_pack(
+    limits: &[(FinfetYieldSpec, BatchedFinfetMc)],
+    z: [[f64; 2]; LANE],
+) -> Result<Vec<f64>> {
+    use FinfetYieldSpec::*;
+    let (_, device) = limits
+        .first()
+        .ok_or_else(|| error("missing FinFET limits"))?;
+    let cards = z.map(|x| device.varied(x));
+    if cards
+        .iter()
+        .any(|&[v, u]| !v.is_finite() || !u.is_finite() || u <= 0.)
+    {
+        return Err(error("invalid FinFET variation"));
+    }
+    let mut rows = vec![0.; LANE * limits.len()];
+    for (j, (spec, mc)) in limits.iter().enumerate() {
+        let values = match spec {
+            MaxVthShift(limit) => {
+                cards.map(|[v, _]| EvalOutcome::Margin(limit - (v - mc.model.vth0).abs()))
+            }
+            _ => mc.packed(cards)?,
+        };
+        for (row, value) in rows.chunks_exact_mut(limits.len()).zip(values) {
+            let EvalOutcome::Margin(m) = value else {
+                return Err(error("unresolved FinFET yield margin"));
+            };
+            // Mixture failures have negative margins. Preserve +0 on ties.
+            row[j] = if matches!(spec, MinIon { .. }) {
+                0. - m
+            } else {
+                m
+            };
+        }
+    }
+    Ok(rows)
+}
+
+/// Estimate the probability of violating any limit on a single FinFET.
+/// Use two standard normal coordinates and Pelgrom coefficients in
+/// [BatchedFinfetMc::new] order. The caller must justify any half-space cover.
+/// The worker budget applies to packs of eight independent mixture draws.
+pub fn estimate_finfet_union_yield_batched(
+    model: FinFetCmgParams,
+    pelgrom: [f64; 2],
+    specs: &[FinfetYieldSpec],
+    proposal: &Proposal,
+    config: MixtureIsConfig<'_>,
+) -> std::result::Result<MixtureIsReport, Reason> {
+    use std::sync::Mutex;
+    use Reason::{LowEss, SolverFailures, UnsupportedDistribution};
+    if specs.is_empty() || config.workers == 0 || proposal.centers.iter().any(|c| c.len() != 2) {
+        return Err(UnsupportedDistribution);
+    }
+    let limits = finfet_limits(model, pelgrom, specs).map_err(|_| UnsupportedDistribution)?;
+
+    // The mixture oracle is synchronous and owns the counter and weights.
+    // Collect in order with an all-passing oracle (necessarily LowEss), then
+    // replay the identical stream. Only the replay can yield a report.
+    let serial = MixtureIsConfig {
+        workers: 1,
+        ..config
+    };
+    let draws = Mutex::new(Vec::new());
+    let capture = estimate_multi_spec_union_failure(proposal, serial, |z| {
+        let ([v, u], Ok(mut out)) = (z, draws.lock()) else {
+            return [f64::NAN];
+        };
+        out.push([*v, *u]);
+        [0.]
+    });
+    let draws = draws.into_inner().map_err(|_| SolverFailures)?;
+    match capture {
+        Err(LowEss) if draws.len() == config.samples => (),
+        Err(reason) => return Err(reason),
+        Ok(_) => return Err(SolverFailures),
+    }
+    let packs = BranchPool::map_sweep(
+        draws.len().div_ceil(LANE),
+        config.workers,
+        || Ok(()),
+        |_, i| {
+            let mut z = [[0.; 2]; LANE];
+            for (dst, src) in z.iter_mut().zip(&draws[i * LANE..]) {
+                *dst = *src;
+            }
+            finfet_union_pack(&limits, z)
+        },
+    )
+    .map_err(|_| SolverFailures)?;
+    let rows = packs.iter().flat_map(|p| p.chunks_exact(specs.len()));
+    let replay = Mutex::new(draws.iter().zip(rows));
+    estimate_multi_spec_union_failure(proposal, serial, |z| {
+        match replay.lock().ok().and_then(|mut it| it.next()) {
+            Some((point, row)) if point == z => row,
+            _ => &[],
+        }
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -877,6 +1016,184 @@ impl<'a> Batch<'a> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod finfet_union_tests {
+    use super::*;
+    use crate::high_sigma::{AuditConfig, AuditStatus};
+    use FinfetYieldSpec::*;
+
+    fn config() -> MixtureIsConfig<'static> {
+        MixtureIsConfig {
+            samples: 65_539, // three active lanes in the final pack
+            workers: 1,
+            min_ess: 5_000.,
+            weights: &[1., 4., 5.],
+            scales: &[1., 1.05],
+            half_space_cover: true,
+        }
+    }
+
+    fn bits(r: MixtureIsReport) -> ([u64; 6], usize) {
+        let fields = [
+            r.p_union,
+            r.beta_union,
+            r.ess,
+            r.failure_ess,
+            r.ci_low,
+            r.ci_high,
+        ];
+        (fields.map(f64::to_bits), r.failures)
+    }
+
+    #[test]
+    fn scalar_lanes_reports_and_verified_tails() -> Result<()> {
+        let p = FinFetCmgParams::default();
+        let root_area = (p.nfin * (2. * p.hfin + p.tfin) * p.l_eff).sqrt();
+        let a = [0.015 * root_area, 0.];
+        let sigma = a[0] / root_area;
+        let on = [0.7, 0.7, 0., 0.];
+        let off = [0.7, 0., 0., 0.];
+        let current = |vth0, u0, bias| {
+            eval_finfet_scalar(&FinFetCmgParams { vth0, u0, ..p }, bias)
+                .map_or(f64::NAN, |y| y.current[0].abs())
+        };
+        let ion = current(p.vth0 + 5. * sigma, p.u0, on);
+        let ioff = current(p.vth0 - 5. * sigma, p.u0, off);
+        let shift = 4.5 * sigma;
+        let specs = [
+            MinIon {
+                bias: on,
+                limit: ion,
+            },
+            MaxIoff {
+                bias: off,
+                limit: ioff,
+            },
+            MaxVthShift(shift),
+        ];
+        let scalar = |z: &[f64], mobility: f64| {
+            let v = p.vth0 + sigma * z[0];
+            let u = p.u0 + mobility * z[1];
+            [
+                current(v, u, on) - ion,
+                ioff - current(v, u, off),
+                shift - (v - p.vth0).abs(),
+            ]
+        };
+        // Vary both parameters, including exact current ties at +/-5.
+        let z = [-6., -5., -4.5, -1., 0., 4.5, 5., 6.].map(|v: f64| [v, v.abs() - 5.]);
+        let mobility = 0.001 * root_area;
+        let limits = finfet_limits(p, [a[0], mobility], &specs)?;
+        let packed = finfet_union_pack(&limits, z)?;
+        for (row, point) in packed.as_chunks::<3>().0.iter().zip(z) {
+            assert_eq!(
+                row.map(f64::to_bits),
+                scalar(&point, mobility / root_area).map(f64::to_bits)
+            );
+        }
+
+        // Isolate threshold variation. The two monotone currents select
+        // opposite tails. The shift limit overlaps both, so count them once.
+        for (k, h, tail) in [
+            (2, 5., 2.866515718791939e-7),
+            (3, 4.5, 3.3976731247300604e-6),
+        ] {
+            let exact = 2. * tail;
+            let mut proposal = Proposal::new(430, 2);
+            proposal.centers = vec![vec![h, 0.], vec![-h, 0.]];
+            let mut c = config();
+            let reference =
+                estimate_multi_spec_union_failure(&proposal, c, |z| scalar(z, 0.)[..k].to_vec())
+                    .map_err(|e| error(e.label()))?;
+            eprintln!("{k} specs, exact={exact:e}, {reference:?}");
+            // Rank both tails by distance to their boundary in sigma units.
+            let oracle = |z: &[f64]| {
+                let score = z[0].abs() - h;
+                let g = scalar(z, 0.);
+                assert!(g[..k].iter().all(|x| x.is_finite()));
+                assert_eq!(g[..k].iter().any(|&x| x < 0.), score > 0.);
+                EvalOutcome::Margin(score)
+            };
+            let audit = proposal.audited_estimate(AuditConfig::new(60_000, 4), oracle, None)?;
+            assert_eq!(audit.status, AuditStatus::Verified, "{audit:?}");
+            for workers in [1, 4, 8] {
+                c.workers = workers;
+                let r = estimate_finfet_union_yield_batched(p, a, &specs[..k], &proposal, c)
+                    .map_err(|e| error(e.label()))?;
+                assert_eq!(bits(r), bits(reference));
+                assert!(r.ess > c.min_ess && r.failure_ess > c.min_ess);
+                assert!(r.ci_low > 0. && (r.ci_low..=r.ci_high).contains(&exact));
+                assert!(r.ci_high - r.ci_low < 0.1 * exact);
+                assert!((r.p_union / exact - 1.).abs() < 0.03, "{r:?}");
+                assert!(audit
+                    .verified_probability()
+                    .is_some_and(|p| (r.ci_low..=r.ci_high).contains(&p)));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_specs_draws_and_mixtures() {
+        use Reason::*;
+        let mut p = Proposal::new(430, 2);
+        p.centers = vec![vec![5., 0.], vec![-5., 0.]];
+        let mut c = config();
+        c.samples = 33;
+        c.min_ess = 1.;
+        let model = FinFetCmgParams::default();
+        let run = |specs: &[FinfetYieldSpec], proposal: &Proposal, config| {
+            estimate_finfet_union_yield_batched(model, [1e-9, 0.], specs, proposal, config)
+        };
+        let good = [MaxVthShift(0.1)];
+        let bad = Err(UnsupportedDistribution);
+        let bias = [0.7, 0.7, 0., 0.];
+        assert_eq!(run(&[], &p, c), bad);
+        let invalid_bias = MinIon {
+            bias: [f64::NAN; 4],
+            limit: 0.,
+        };
+        assert_eq!(run(&[invalid_bias], &p, c), bad);
+        for limit in [-1., f64::NAN, f64::INFINITY] {
+            for spec in [
+                MinIon { bias, limit },
+                MaxIoff { bias, limit },
+                MaxVthShift(limit),
+            ] {
+                assert_eq!(run(&[good[0], spec], &p, c), bad);
+            }
+        }
+        for invalid in [
+            MixtureIsConfig { workers: 0, ..c },
+            MixtureIsConfig { samples: 1, ..c },
+            MixtureIsConfig {
+                min_ess: f64::NAN,
+                ..c
+            },
+            MixtureIsConfig { weights: &[], ..c },
+            MixtureIsConfig {
+                scales: &[0., 1.],
+                ..c
+            },
+        ] {
+            assert_eq!(run(&good, &p, invalid), bad);
+        }
+        let mut wrong = Proposal::new(430, 1);
+        wrong.centers = p.centers.clone();
+        assert_eq!(run(&good, &wrong, c), bad);
+        wrong.centers = vec![vec![5.], vec![-5.]];
+        assert_eq!(run(&good, &wrong, c), bad);
+        assert_eq!(run(&[MaxVthShift(0.)], &p, c), Err(UnmodeledRegion));
+        assert_eq!(run(&[MaxVthShift(1.)], &p, c), Err(LowEss));
+        assert_eq!(
+            estimate_finfet_union_yield_batched(model, [1e-9, 1e-8], &good, &p, c),
+            Err(SolverFailures)
+        );
+        p.veto = Some(NoGradient);
+        assert_eq!(run(&good, &p, c), Err(NoGradient));
     }
 }
 
