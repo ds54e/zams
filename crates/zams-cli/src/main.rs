@@ -60,6 +60,7 @@ mod touchstone;
 mod vacask_deck;
 mod wave;
 mod why;
+mod yield_signoff;
 
 use cli_support::*;
 use std::io::{self, Write as _};
@@ -262,6 +263,7 @@ fn dispatch(args: Vec<String>) -> Result<()> {
     let mut args = args.into_iter();
     match args.next().as_deref() {
         Some("demo") => demo::run(args.as_slice()),
+        Some("yield" | "six-sigma") => yield_signoff::run(args),
         Some("char") => characterize::run(args.as_slice()),
         Some("opt") => opt::run(args.as_slice(), outcome::stdout()),
         Some("delta") => delta::run(args.as_slice(), outcome::stdout()),
