@@ -8,7 +8,7 @@ use std::{
     fs::{self, File},
     io::{BufReader, Write},
     path::Path,
-    process::{Command, Stdio},
+    process::Command,
 };
 use zams_cli::{cosim_config::reader::Json, pdk_install::hex, publish, xwf2::Reader};
 use zams_solve::determinism_cert::{
@@ -117,7 +117,7 @@ impl Plan {
 
     // Use the ordinary transient command so all three preset expansions,
     // device models and initial conditions follow sim, with no shared state.
-    fn solve(&self, exe: &Path, deck: &Path, threads: usize) -> Result<Trace> {
+    fn solve(&self, exe: &Path, deck: &Path, threads: usize) -> Result<(Trace, TrialStats)> {
         let dir = Scratch::new()?;
         let path = dir.0.join("print.zwf");
         let output = Command::new(exe)
@@ -127,7 +127,7 @@ impl Plan {
             .args(["--threads", &threads.to_string()])
             .args(["--wave-grid", "print", "--wave-out"])
             .arg(&path)
-            .stdout(Stdio::null())
+            .args(["--json", "--phase-counters"])
             .output()?;
         if !output.status.success() {
             return Err(Exit::from_code(output.status.code()).error(format!(
@@ -135,6 +135,7 @@ impl Plan {
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
         }
+        let stats = TrialStats::parse(std::str::from_utf8(&output.stdout)?, threads)?;
         let mut wave = Reader::open(File::open(path)?)?;
         if wave.run_count() != 1 || wave.rows() == 0 {
             return Err(outcome::input("cert requires a single nonempty .tran run"));
@@ -147,38 +148,105 @@ impl Plan {
         let times = wave.samples(wave.time_column()?, 0..wave.rows())?;
         let waveform = wave.samples(column, 0..wave.rows())?;
         let spec_seconds = midrange_time(&times, &waveform)?;
-        Ok(Trace {
+        let trace = Trace {
             times,
             waveform,
             spec_seconds,
-        })
+        };
+        Ok((trace, stats))
     }
 
-    fn certify(
-        &self,
-        exe: &Path,
-        deck: &Path,
-        binary_id: &str,
-    ) -> Result<(Trace, CertReport, CertReport)> {
-        let first = self.solve(exe, deck, 1)?;
-        let traces = self
-            .threads
-            .iter()
-            .map(|&n| self.solve(exe, deck, n))
-            .collect::<Result<Vec<_>>>()?;
+    fn certify(&self, exe: &Path, deck: &Path, binary_id: &str) -> Result<Certification> {
+        let (mut traces, trials): (Vec<_>, Vec<_>) = std::iter::once(1)
+            .chain(self.threads.iter().copied())
+            .map(|n| self.solve(exe, deck, n))
+            .collect::<Result<_>>()?;
         // Include both baselines in the span, even when they differ and
         // lie on opposite sides of a multi-worker sample.
-        let runs = std::iter::once(first.run(self, binary_id, 1))
-            .chain(
-                traces
-                    .iter()
-                    .zip(&self.threads)
-                    .map(|(trace, &n)| trace.run(self, binary_id, n)),
-            )
+        let runs = traces
+            .iter()
+            .zip(&trials)
+            .map(|(trace, stats)| trace.run(self, binary_id, stats.threads))
             .collect::<Vec<_>>();
         let d0 = certify_reproducibility(D0StrictZeroUlp, &runs[..2]);
         let d1 = certify_reproducibility(D1SameBinaryCrossThread, &runs);
-        Ok((first, d0, d1))
+        Ok(Certification {
+            first: traces.swap_remove(0),
+            trials,
+            d0,
+            d1,
+        })
+    }
+}
+
+struct Certification {
+    first: Trace,
+    trials: Vec<TrialStats>,
+    d0: CertReport,
+    d1: CertReport,
+}
+
+// sim reports its solver budget even for a serial-sized problem. Keep the
+// measured last-step matrix size alongside it, including both D0 trials.
+struct TrialStats {
+    threads: usize,
+    structural_nnz: usize,
+}
+
+impl TrialStats {
+    fn parse(text: &str, requested: usize) -> Result<Self> {
+        let doc = machine::object(text)?;
+        if doc.get("schema") != Some(&r#""zams.result/2""#)
+            || doc.get("command") != Some(&r#""sim""#)
+        {
+            return Err("expected a zams.result/2 sim report".into());
+        }
+        let provenance = machine::object(doc.get("provenance").ok_or("missing sim provenance")?)?;
+        let threads = provenance
+            .get("threads")
+            .ok_or("missing sim threads")?
+            .parse()?;
+        if threads != requested {
+            return Err(format!("sim reported {threads} threads, requested {requested}").into());
+        }
+        let runs = machine::array(doc.get("runs").ok_or("missing sim runs")?)?;
+        let [run] = runs.as_slice() else {
+            return Err(outcome::input("cert requires a single .tran run"));
+        };
+        let run = machine::object(run)?;
+        let counters = machine::object(
+            run.get("phase_counters")
+                .ok_or("missing sim phase counters")?,
+        )?;
+        let structural_nnz = counters
+            .get("structural_nnz")
+            .ok_or("missing sim structural_nnz")?
+            .parse()?;
+        Ok(Self {
+            threads,
+            structural_nnz,
+        })
+    }
+
+    fn json(&self) -> String {
+        format!(
+            r#"{{"threads":{},"structural_nnz":{}}}"#,
+            self.threads, self.structural_nnz
+        )
+    }
+}
+
+#[test]
+fn trial_requires_matching_child_threads() {
+    let report = r#"{
+        "schema":"zams.result/2","command":"sim","provenance":{"threads":4},
+        "runs":[{"phase_counters":{"structural_nnz":11}}]
+    }"#;
+    let stats = TrialStats::parse(report, 4).unwrap();
+    assert_eq!((stats.threads, stats.structural_nnz), (4, 11));
+    for field in ["", r#""threads":1"#, r#""threads":"4""#] {
+        let changed = report.replace(r#""threads":4"#, field);
+        assert!(TrialStats::parse(&changed, 4).is_err());
     }
 }
 
@@ -363,7 +431,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         .transpose()
         .map_err(|e| outcome::input(format!("invalid certificate: {e}")))?;
     let plan = Plan::from_flags(&flags, saved.as_ref().map(|s| &s.plan))?;
-    outcome::report().threads = plan.threads.last().copied();
 
     outcome::phase(Exit::Input);
     let out = flags
@@ -381,8 +448,14 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     outcome::phase(Exit::Exec);
     let exe = std::env::current_exe()?;
     let binary_id = digest(BufReader::new(File::open(&exe)?))?;
-    let (first, d0, d1) = plan.certify(&exe, deck, &binary_id)?;
-    let reference = first.run(&plan, &binary_id, 1);
+    let Certification {
+        first,
+        trials,
+        d0,
+        d1,
+    } = plan.certify(&exe, deck, &binary_id)?;
+    outcome::report().threads = trials.iter().map(|t| t.threads).max();
+    let reference = first.run(&plan, &binary_id, trials[0].threads);
     let d0_pass = check("D0StrictZeroUlp", &d0, None);
     let d1_pass = check("D1SameBinaryCrossThread", &d1, None);
     let mut max_ulp_diff = d0.max_ulp_diff.max(d1.max_ulp_diff);
@@ -393,10 +466,16 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let timing_digest = digest(&reference.spec_seconds.to_be_bytes()[..])?;
     let preset = plan.preset_name();
     let threads = plan.thread_list();
+    let trials = trials
+        .iter()
+        .map(TrialStats::json)
+        .collect::<Vec<_>>()
+        .join(",");
     let summary = [
         ("preset", quoted(preset)),
         ("probe", quoted(&plan.probe)),
         ("thread_set", format!("[{threads}]")),
+        ("trials", format!("[{trials}]")),
         ("isa_tier", quoted(&format!("{:?}", reference.isa))),
         ("binary_id", quoted(&binary_id)),
         ("deck_sha256", quoted(&deck_id)),

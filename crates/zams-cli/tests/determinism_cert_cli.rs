@@ -8,7 +8,10 @@ mod json;
 
 use cold_cli::Bench;
 use json::Json;
-use std::fs::{self, File};
+use std::{
+    fmt::Write,
+    fs::{self, File},
+};
 use zams_cli::{
     pdk_install::{hex, sha256_bytes},
     xwf2::Reader,
@@ -44,6 +47,44 @@ fn report(b: &Bench, args: &[&str], exit: i32) -> Json {
             .contains("mismatch"));
     }
     doc
+}
+
+// Compare the saved single-worker reference against an independent sim,
+// byte for byte so that a change in the sign of zero cannot pass.
+fn check_four_worker_sim(b: &Bench, summary: &Json, saved: &Json) {
+    let sim = json::parse(&b.ok(&[
+        "sim",
+        "case.sp",
+        "--preset",
+        summary["preset"].string(),
+        "--threads",
+        "4",
+        "--probe",
+        summary["probe"].string(),
+        "--wave-out",
+        "sim.zwf",
+        "--phase-counters",
+        "--json",
+    ]));
+    let trial = &summary["trials"].array()[2];
+    assert_eq!(
+        trial["threads"].number(),
+        sim["provenance"]["threads"].number()
+    );
+    assert_eq!(
+        trial["structural_nnz"].number(),
+        sim["runs"].array()[0]["phase_counters"]["structural_nnz"].number()
+    );
+    let mut wave = Reader::open(File::open(b.0.join("sim.zwf")).unwrap()).unwrap();
+    for (column, field, digest) in [
+        (0, "time_bits", "grid_digest"),
+        (1, "waveform_bits", "waveform_digest"),
+    ] {
+        let samples = wave.samples(column, 0..wave.rows()).unwrap();
+        let bytes: Vec<_> = samples.iter().flat_map(|x| x.to_be_bytes()).collect();
+        assert_eq!(saved[field].string(), hex(&bytes));
+        assert_eq!(summary[digest].string(), hex(&sha256_bytes(&bytes)));
+    }
 }
 
 #[test]
@@ -87,31 +128,9 @@ fn nonlinear_transient_certifies_real_print_samples_and_replays() {
             assert_eq!(checks[i]["value"].number(), 0.);
         }
 
-        // Recompute the certificate digests from a separate 4-worker sim.
-        b.ok(&[
-            "sim",
-            "case.sp",
-            "--preset",
-            preset,
-            "--threads",
-            "4",
-            "--probe",
-            "v(out)",
-            "--wave-out",
-            "sim.zwf",
-        ]);
-        let mut wave = Reader::open(File::open(b.0.join("sim.zwf")).unwrap()).unwrap();
         let saved = json::parse(&b.text("proof.json"));
         assert_eq!(saved["status"].string(), "PASS");
-        for (column, field, digest) in [
-            (0, "time_bits", "grid_digest"),
-            (1, "waveform_bits", "waveform_digest"),
-        ] {
-            let samples = wave.samples(column, 0..wave.rows()).unwrap();
-            let bytes: Vec<_> = samples.iter().flat_map(|x| x.to_be_bytes()).collect();
-            assert_eq!(saved[field].string(), hex(&bytes));
-            assert_eq!(s[digest].string(), hex(&sha256_bytes(&bytes)));
-        }
+        check_four_worker_sim(&b, s, &saved);
         let timing = s["timing_s"].number().to_be_bytes();
         assert_eq!(saved["timing_bits"].string(), hex(&timing));
         assert_eq!(s["timing_digest"].string(), hex(&sha256_bytes(&timing)));
@@ -123,6 +142,72 @@ fn nonlinear_transient_certifies_real_print_samples_and_replays() {
         assert_eq!(replay["summary"]["max_ulp_diff"].number(), 0.);
         assert_eq!(replay["checks"].array()[2]["name"].string(), "verify");
     }
+}
+
+#[test]
+fn d1_parallel_mos1_mesh_is_bit_exact_and_replays() {
+    // 640 coupled CMOS inverters give each of four workers at least 256
+    // MOS1 channels. Source/drain resistance also grows the sparse system.
+    const WIDTH: usize = 8;
+    let mut mesh = String::from(
+        "Vdd dd 0 1.2\n\
+         Vgate in 0 PWL(0 1.2 20p 1.2 120p 0)\n\
+         .model n nmos level=1 vto=0.4 kp=120u lambda=0.02 rd=12 rs=8\n\
+         .model p pmos level=1 vto=-0.4 kp=60u lambda=0.02 rd=12 rs=8\n",
+    );
+    for i in 0..WIDTH * 80 {
+        writeln!(mesh, "Mn{i} x{i} in 0 0 n w=2u l=180n").unwrap();
+        writeln!(mesh, "Mp{i} x{i} in dd dd p w=4u l=180n").unwrap();
+        writeln!(mesh, "C{i} x{i} 0 {}f", 10 + i % 7).unwrap();
+        if i % WIDTH != 0 {
+            writeln!(mesh, "Rh{i} x{i} x{} 23", i - 1).unwrap();
+        }
+        if i >= WIDTH {
+            writeln!(mesh, "Rv{i} x{i} x{} 37", i - WIDTH).unwrap();
+        }
+    }
+    let b = Bench::new();
+    b.deck(&(mesh + ".tran 10p 160p 0 20p uic"));
+    let doc = report(
+        &b,
+        &[
+            "cert",
+            "case.sp",
+            "--probe",
+            "x0",
+            "--workers",
+            "1,4",
+            "--out",
+            "proof.json",
+        ],
+        0,
+    );
+    let saved = json::parse(&b.text("proof.json"));
+    let summary = &doc["summary"];
+    assert_eq!(summary["samples"].number(), 17.);
+    assert!(saved["waveform_bits"]
+        .string()
+        .starts_with("0000000000000000"));
+    assert!((100e-12..130e-12).contains(&summary["timing_s"].number()));
+    check_four_worker_sim(&b, summary, &saved);
+
+    let replay = report(&b, &["cert", "case.sp", "--verify", "proof.json"], 0);
+    for result in [summary, &saved, &replay["summary"]] {
+        let trials = result["trials"].array();
+        assert_eq!(trials.len(), 3);
+        for (trial, threads) in trials.iter().zip([1., 1., 4.]) {
+            assert_eq!(trial["threads"].number(), threads);
+            assert!(trial["structural_nnz"].number() >= 16_384.);
+        }
+        assert_eq!(result["max_ulp_diff"].number(), 0.);
+    }
+    let d1 = &doc["checks"].array()[1];
+    assert_eq!(d1["name"].string(), "D1SameBinaryCrossThread");
+    assert_eq!(d1["status"].string(), "PASS");
+    assert_eq!(d1["value"].number(), 0.);
+    let verify = &replay["checks"].array()[2];
+    assert_eq!(verify["name"].string(), "verify");
+    assert_eq!(verify["status"].string(), "PASS");
 }
 
 #[test]
@@ -165,12 +250,18 @@ fn check_alias_uses_custom_thread_set_and_prints_human_result() {
     assert!(b
         .ok(&["cert", "case.sp", "--verify", "proof.cert"])
         .contains("verify=PASS"));
-    // Every voltage still matches, but the original settings are binding.
-    let changed = b.text("proof.cert").replace("[1,2,4]", "[1,2,5]");
-    fs::write(b.0.join("proof.cert"), changed).unwrap();
-    let mismatch = report(&b, &["cert", "case.sp", "--verify", "proof.cert"], 1);
-    assert_eq!(mismatch["summary"]["max_ulp_diff"].number(), 0.);
-    assert_eq!(mismatch["checks"].array()[2]["status"].string(), "FAIL");
+    // Both the requested set and the child reports are binding even if
+    // every voltage still matches.
+    let proof = b.text("proof.cert");
+    for changed in [
+        proof.replace("[1,2,4]", "[1,2,5]"),
+        proof.replace(r#""threads":4"#, r#""threads":1"#),
+    ] {
+        fs::write(b.0.join("proof.cert"), changed).unwrap();
+        let mismatch = report(&b, &["cert", "case.sp", "--verify", "proof.cert"], 1);
+        assert_eq!(mismatch["summary"]["max_ulp_diff"].number(), 0.);
+        assert_eq!(mismatch["checks"].array()[2]["status"].string(), "FAIL");
+    }
 }
 
 #[test]
