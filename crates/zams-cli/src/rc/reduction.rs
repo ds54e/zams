@@ -303,6 +303,7 @@ impl Network {
                 .map(|name| net.intern(name))
                 .collect::<Result<Vec<_>>>()?;
             let id = |i: u32| ids[i as usize];
+            net.wires = rc.wires.as_ref().map(|map| map.for_inline(&ids));
             net.ports.extend(rc.ports.iter().copied().map(id));
             for pin in &rc.pins {
                 net.ports.insert(id(pin.node));
@@ -377,6 +378,9 @@ impl Network {
         for &(a, b, c) in &self.capacitors {
             if a != b && c > 0. {
                 edges.push((a, b, Branch { g: 0., c }));
+            } else if c == 0. && self.wires.is_some() {
+                // Preserve a wire tangent even when there is no forward stamp.
+                fixed.extend([a, b]);
             }
         }
         let ground = self.names.get("0").copied();
@@ -394,8 +398,13 @@ impl Network {
             return Ok(0);
         }
         let ports: Vec<_> = fixed.into_iter().collect();
-        let (result, pullback) = if self.wires.is_some() && rejected_clamps.is_none() {
-            let (result, tape) = zams_solve::ticer::reduce_with_pullback(
+        let (result, pullback) = if self.wires.is_some() {
+            let reduce = if rejected_clamps.is_some() {
+                zams_solve::ticer::reduce_for_noise_with_pullback
+            } else {
+                zams_solve::ticer::reduce_with_pullback
+            };
+            let (result, tape) = reduce(
                 self.names.len(),
                 &edges,
                 &ports,

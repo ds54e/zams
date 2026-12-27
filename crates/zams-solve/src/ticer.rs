@@ -718,6 +718,19 @@ pub fn reduce_for_noise(
     Ok(reduce_impl::<false, true>(nodes, input, ports, ground, fmax, rtol, threads)?.0)
 }
 
+/// Apply the same no-clipping noise guard while recording accepted wire pivots.
+pub fn reduce_for_noise_with_pullback(
+    nodes: usize,
+    input: &[Edge],
+    ports: &[u32],
+    ground: Option<u32>,
+    fmax: f64,
+    rtol: f64,
+    threads: usize,
+) -> Result<(Reduction, Pullback)> {
+    reduce_impl::<true, true>(nodes, input, ports, ground, fmax, rtol, threads)
+}
+
 /// Retain the accepted elimination path for reverse-mode differentiation.
 /// Verification and rejected attempts have no effect on the returned tape.
 pub fn reduce_with_pullback(
@@ -1124,15 +1137,15 @@ mod grounded_tee {
                 b.record_sens_resistor(name, 10., 1.);
             }
             for (p, n) in if reverse {
-                [("bc", "a"), ("c", "ab")]
+                [("c", "a"), ("bc", "a"), ("c", "ab")]
             } else {
-                [("ab", "c"), ("a", "bc")]
+                [("ab", "c"), ("a", "bc"), ("a", "c")]
             } {
                 let (p, n) = (b.node(p), b.node(n));
                 b.resistor(p, n, 10.);
             }
             if noise {
-                b.bind_ticer_noise_streams(2);
+                b.bind_ticer_noise_streams(2)?;
             }
             let c = b.build()?;
             let x = c.initial();
@@ -1143,11 +1156,72 @@ mod grounded_tee {
             })?;
             Ok(keys.into_inner())
         };
-        assert_eq!(streams(false, false)?, [0, 2, 4, 6]);
+        assert_eq!(streams(false, false)?, [0, 2, 4, 6, 8]);
         let keys = streams(false, true)?;
         assert!(keys.iter().all(|key| key & 1 == 0));
-        assert_eq!(keys.iter().collect::<BTreeSet<_>>().len(), 4);
-        assert_eq!(streams(true, true)?, [keys[1], keys[0], keys[3], keys[2]]);
+        assert_eq!(keys.iter().collect::<BTreeSet<_>>().len(), 5);
+        assert_eq!(
+            streams(true, true)?,
+            [keys[1], keys[0], keys[4], keys[3], keys[2]]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ticer_rejects_duplicate_mesh_noise_keys() {
+        let mut b = crate::CircuitBuilder::new();
+        let (a, tap) = (b.node("a"), b.node("tap"));
+        b.resistor(a, tap, 10.);
+        b.resistor(tap, crate::GROUND, 20.);
+        b.resistor(tap, a, 30.);
+        let err = b.bind_ticer_noise_streams(0).unwrap_err();
+        assert!(err.to_string().contains("duplicate TICER noise stream key"));
+    }
+
+    #[test]
+    fn ticer_flicker_keys_end_before_the_first_diode_law() -> Result<()> {
+        use crate::{CircuitBuilder, DiodeModel, ResistorNoise, GROUND};
+        let mut b = CircuitBuilder::new();
+        let (a, d) = (b.node("a"), b.node("d"));
+        // The builder API can supply a disabled model with nonzero KF.
+        for (name, enabled, kf) in [("roff", false, 1.), ("rzero", true, 0.), ("ron", true, 1.)] {
+            b.resistor(a, GROUND, 10.);
+            b.record_sens_resistor(name, 10., 1.);
+            b.set_last_resistor_noise(ResistorNoise {
+                enabled,
+                kf,
+                af: 1.,
+                ef: 1.,
+                copies: 1.,
+            });
+        }
+        b.diode_model(
+            d,
+            GROUND,
+            DiodeModel {
+                kf: 1.,
+                ..Default::default()
+            },
+        )?;
+        b.resistor(a, d, 20.);
+        b.bind_ticer_noise_streams(3)?;
+        let c = b.build()?;
+        let x = c.initial();
+        let mut laws = Vec::new();
+        c.transient_device_noise(&x, Some(&mut laws))?;
+        // Even at zero bias the active resistor keeps its place in the bank.
+        assert_eq!(laws.iter().map(|l| l.0).collect::<Vec<_>>(), [a, d]);
+        let white = std::cell::RefCell::new(Vec::new());
+        c.scatter_white_noise(0., &x, &[], None, &mut x.clone(), |key, _| {
+            white.borrow_mut().push(key);
+            0.
+        })?;
+        let white = white.into_inner();
+        let mut keys = c.ticer_flicker_streams();
+        let key = keys.next().unwrap();
+        assert!(!white.contains(&key));
+        assert_eq!(key, white[2] | 1);
+        assert_eq!(keys.next(), None);
         Ok(())
     }
 

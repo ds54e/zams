@@ -18,6 +18,16 @@ fn point(
     rc_fmax: Option<f64>,
     cli_noise: bool,
 ) -> Result<(LoadedDeck, OptimizationStats)> {
+    point_with_inputs(body, workers, rc_fmax, cli_noise.then_some(FMAX), None)
+}
+
+fn point_with_inputs(
+    body: &str,
+    workers: usize,
+    rc_fmax: Option<f64>,
+    cli_fmax: Option<f64>,
+    extraction: Option<Arc<crate::rc::Network>>,
+) -> Result<(LoadedDeck, OptimizationStats)> {
     let dir = crate::Scratch::new()?;
     let path = dir.0.join("noise.sp");
     std::fs::write(
@@ -29,12 +39,12 @@ fn point(
     if let Some(hz) = rc_fmax {
         flags.insert("--rc-fmax".into(), hz.to_string());
     }
-    if cli_noise {
-        flags.insert("--noise-fmax".into(), FMAX.to_string());
+    if let Some(hz) = cli_fmax {
+        flags.insert("--noise-fmax".into(), hz.to_string());
     }
-    let mut plan = DeckPlan::new(&cards, &flags, None)?;
+    let mut plan = DeckPlan::new(&cards, &flags, extraction.clone())?;
     // Exercise every topology switch, including the implicit mx cutoff.
-    let mut opts = TransientOptions::new(true, rc_fmax.or(Some(1e10)), workers, None);
+    let mut opts = TransientOptions::new(true, rc_fmax.or(Some(1e10)), workers, extraction);
     opts.enable_mx_lumping(true, false);
     opts.configure_noise(&flags);
     opts.protect_outputs(&[Probe::parse("v(out)")?], false);
@@ -124,21 +134,26 @@ fn ensemble_64_seeds_agrees_with_full_and_kt_over_c() -> Result<()> {
     Ok(())
 }
 
+fn waveform<const N: usize>(c: Circuit, cfg: Config, names: [&str; N]) -> Result<Vec<u64>> {
+    let nodes = names.map(|name| c.node(name).unwrap());
+    let stop = cfg.noise_stop.unwrap();
+    let mut sim = Simulator::new(c, cfg, vec![], true)?;
+    let mut bits = Vec::new();
+    while sim.time < stop {
+        let (step, _) = sim.step(stop)?;
+        bits.push(sim.time.to_bits());
+        bits.extend(nodes.map(|p| sim.x[p.0].to_bits()));
+        sim.recycle_step(step);
+    }
+    Ok(bits)
+}
+
 #[test]
 fn noise_waveforms_replay_bitwise_and_preserve_saved_nodes() -> Result<()> {
-    let trace = |setting, extra, workers, expected| -> Result<Vec<u64>> {
+    let trace = |setting, extra, workers, expected| {
         let (c, cfg, count) = ladder(setting, extra, workers)?;
         assert_eq!(count, expected);
-        let out = c.node("out").unwrap();
-        let stop = cfg.noise_stop.unwrap();
-        let mut sim = Simulator::new(c, cfg, vec![], true)?;
-        let mut bits = Vec::new();
-        while sim.time < stop {
-            let (step, _) = sim.step(stop)?;
-            bits.extend([sim.time.to_bits(), sim.x[out.0].to_bits()]);
-            sim.recycle_step(step);
-        }
-        Ok(bits)
+        waveform(c, cfg, ["out"])
     };
     let reduced = trace(OPT_IN, "", 1, 1)?;
     assert_eq!(reduced, trace(OPT_IN, "", 1, 1)?);
@@ -151,6 +166,41 @@ fn noise_waveforms_replay_bitwise_and_preserve_saved_nodes() -> Result<()> {
 }
 
 #[test]
+fn reduced_flicker_replays_across_workers_and_resistor_order() -> Result<()> {
+    // Both models have nonzero bias. Separate rows keep summation order
+    // fixed while reversing the two resistor laws in the flicker bank.
+    let trace = |workers, reverse, kf| {
+        let cards = if reverse {
+            "Rb aux 0 film\nRa out 0 film"
+        } else {
+            "Ra out 0 film\nRb aux 0 film"
+        };
+        let body = format!(
+            "{LADDER}\n{OPT_IN}\n{NOISE} flicker=yes
+Ibias 0 out 1m
+Iaux 0 aux 2m
+Caux aux 0 1p
+.model film r(res=1k kf={kf:e} af=1)
+{cards}"
+        );
+        let (deck, stats) = point(&body, workers, Some(1e9), false)?;
+        assert_eq!(stats.eliminated, 1);
+        assert_eq!(stats.noise.unwrap().protected_flicker, 2);
+        let c = deck.circuit()?;
+        assert!(c.node("tap").is_none());
+        let mut cfg = deck.noise_config(&c, &BTreeMap::new(), deck.tran.unwrap().1)?;
+        cfg.osdi_workers = workers;
+        waveform(c, cfg, ["out", "aux"])
+    };
+    let reference = trace(1, false, 1e-14)?;
+    assert_eq!(reference, trace(4, false, 1e-14)?);
+    assert_eq!(reference, trace(1, true, 1e-14)?);
+    assert_eq!(reference, trace(4, true, 1e-14)?);
+    assert_ne!(reference, trace(1, false, 2e-14)?);
+    Ok(())
+}
+
+#[test]
 fn parallel_noise_mesh_preserves_a_selected_interior_waveform() -> Result<()> {
     // Cross both the solver's block cut and the frontend's concurrent reparse
     // threshold. The saved tap must survive even with all its cards moved.
@@ -159,22 +209,14 @@ fn parallel_noise_mesh_preserves_a_selected_interior_waveform() -> Result<()> {
     for i in 0..arms {
         writeln!(body, "Ra{i} out t{i} 4Meg\nRb{i} t{i} 0 6Meg")?;
     }
-    let trace = |workers| -> Result<Vec<[u64; 2]>> {
+    let trace = |workers| {
         let (deck, stats) = point(&body, workers, Some(1e9), false)?;
         assert_eq!(stats.eliminated, arms - 1);
         let c = deck.circuit()?;
-        let ports = ["out", "t123"].map(|name| c.node(name).unwrap());
         let stop = deck.tran.unwrap().1;
         let mut cfg = deck.noise_config(&c, &BTreeMap::new(), stop)?;
         cfg.osdi_workers = workers;
-        let mut sim = Simulator::new(c, cfg, vec![], true)?;
-        let mut bits = Vec::new();
-        while sim.time < stop {
-            let (step, _) = sim.step(stop)?;
-            bits.push(ports.map(|p| sim.x[p.0].to_bits()));
-            sim.recycle_step(step);
-        }
-        Ok(bits)
+        waveform(c, cfg, ["out", "t123"])
     };
     assert_eq!(trace(1)?, trace(4)?);
     Ok(())
@@ -204,6 +246,84 @@ fn noise_cutoff_requires_explicit_rc_and_reaches_the_pivot_test() -> Result<()> 
 }
 
 #[test]
+fn noise_cutoff_agrees_with_cli_and_deck_validation() -> Result<()> {
+    let body = format!("{LADDER}\n{OPT_IN}\n.options trannoise_fmax=5000meg");
+    for cli in [
+        None,
+        Some(FMAX),
+        Some(1e9),
+        Some(8e9),
+        Some(f64::NAN),
+        Some(f64::INFINITY),
+    ] {
+        let (deck, stats) = point_with_inputs(&body, 1, Some(1e9), cli, None)?;
+        let mut flags = BTreeMap::new();
+        if let Some(hz) = cli {
+            flags.insert("--noise-fmax".into(), hz.to_string());
+        }
+        let c = deck.circuit()?;
+        let config = deck.noise_config(&c, &flags, deck.tran.unwrap().1);
+        if cli.is_none() || cli == Some(FMAX) {
+            assert_eq!(config?.noise_fmax, Some(FMAX));
+            assert_eq!(stats.noise.unwrap().noise_f_cut, 10. * FMAX);
+            assert_eq!(stats.eliminated, 1);
+        } else {
+            assert!(stats.noise.is_none() && stats.eliminated == 0);
+            assert!(c.node("tap").is_some());
+            let err = config.err().unwrap().to_string();
+            if cli.is_some_and(f64::is_finite) {
+                assert!(err.contains("--noise-fmax conflicts"), "{err}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn noise_extraction_preserves_wire_pullback_and_refuses_clipping() -> Result<()> {
+    use zams_solve::ticer::Branch;
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("wire.dspf");
+    std::fs::write(
+        &path,
+        ".subckt rc out saved
+R1 out mid 100
+R2 mid 0 100
+R3 out tap 10
+R4 tap saved 10
+Ct tap 0 0.1f
+.ends",
+    )?;
+    let extraction = Arc::new(crate::rc::Network::load_wires(&path)?);
+    let body = format!("{OPT_IN}\n{NOISE}\n.save v(saved)\nRload saved 0 1k\nCload out 0 1p");
+    let (deck, stats) = point_with_inputs(&body, 4, Some(1e9), None, Some(extraction.clone()))?;
+    assert_eq!(stats.eliminated, 1);
+    assert_eq!(stats.noise.unwrap().rejected_clamps, 1);
+    let c = deck.circuit()?;
+    assert!(c.node("mid").is_none() && c.node("tap").is_some());
+    let out = c.node("out").unwrap();
+    let rc = deck.parasitics.as_ref().unwrap();
+    let map = rc.wires.as_ref().unwrap();
+    assert!(map.reduction.is_some());
+    assert!(extraction.wires.as_ref().unwrap().reduction.is_none());
+    // d(G1 G2 / (G1 + G2)) / dGi = 1/4 for equal series arms.
+    let seeds = rc
+        .wire_nodes(&c)?
+        .into_iter()
+        .map(|(p, n)| Branch {
+            g: f64::from((p, n) == (out, GROUND) || (p, n) == (GROUND, out)),
+            c: 0.,
+        })
+        .collect();
+    let gradients = map.pullback(seeds);
+    assert_eq!(
+        gradients.iter().map(|b| b.g).collect::<Vec<_>>(),
+        [0.25, 0.25, 0., 0., 0.]
+    );
+    Ok(())
+}
+
+#[test]
 fn noise_exclusions_keep_both_terminals_while_an_independent_pivot_runs() -> Result<()> {
     for (guard, reasons) in [
         ("Rguard a b 100 noisy=0", [0, 1, 1, 0, 0]),
@@ -218,44 +338,54 @@ fn noise_exclusions_keep_both_terminals_while_an_independent_pivot_runs() -> Res
             [0, 1, 0, 1, 0],
         ),
         ("Rguard a b 200 m=2", [0, 0, 0, 0, 1]),
+        ("Rguard a b 200 dtemp=50 noisy=0 m=2", [1, 1, 1, 0, 1]),
     ] {
-        let body = format!("{OPT_IN}\n{NOISE}\nRleft out a 10\n{guard}\nRright b 0 10\nR3 out free 50\nR4 free 0 50\nC1 out 0 1p");
-        let (deck, stats) = point(&body, 1, Some(1e9), false)?;
-        let n = stats.noise.unwrap();
-        assert_eq!(
-            [
-                n.protected_temperature,
-                n.protected_noise,
-                n.protected_disabled,
-                n.protected_flicker,
-                n.protected_nominal
-            ],
-            reasons,
-            "{guard}"
-        );
-        assert_eq!(stats.eliminated, 1, "{guard}");
-        assert!(deck.elements().iter().any(|e| e.name == "rguard"));
-        let c = deck.circuit()?;
-        assert!(c.node("a").is_some() && c.node("b").is_some());
-        assert!(c.node("free").is_none());
-        let (_, (_, _, density)) = c
-            .named_resistor_noise()
-            .find(|(name, _)| *name == "rguard")
-            .unwrap();
-        let kelvin = if n.protected_temperature == 1 {
-            350.15
-        } else {
-            300.15
-        };
-        let expected = if n.protected_disabled == 1 {
-            0.
-        } else {
-            4. * 1.380649e-23 * kelvin / 100.
-        };
-        assert!(
-            (density - expected).abs() <= 1e-14 * expected,
-            "{guard}: {density:e}"
-        );
+        let arm = format!("Rleft out a 10\n{guard}\nRright b 0 10");
+        // Keep a and b internal to the cell so neither is a protected port.
+        let subckt = format!(".subckt guarded out\n{arm}\n.ends\nX1 out guarded");
+        for (prefix, arm) in [("", &arm), ("x1.", &subckt)] {
+            let body =
+                format!("{OPT_IN}\n{NOISE}\n{arm}\nR3 out free 50\nR4 free 0 50\nC1 out 0 1p");
+            let (deck, stats) = point(&body, 1, Some(1e9), false)?;
+            let n = stats.noise.unwrap();
+            assert_eq!(
+                [
+                    n.protected_temperature,
+                    n.protected_noise,
+                    n.protected_disabled,
+                    n.protected_flicker,
+                    n.protected_nominal
+                ],
+                reasons,
+                "{guard}"
+            );
+            assert_eq!(stats.eliminated, 1, "{guard}");
+            let name = format!("{prefix}rguard");
+            assert!(deck.elements().iter().any(|e| e.name == name));
+            let c = deck.circuit()?;
+            for node in ["a", "b"] {
+                assert!(c.node(&format!("{prefix}{node}")).is_some(), "{arm}");
+            }
+            assert!(c.node("free").is_none());
+            let (_, (_, _, density)) = c
+                .named_resistor_noise()
+                .find(|(key, _)| *key == name)
+                .unwrap();
+            let kelvin = if n.protected_temperature == 1 {
+                350.15
+            } else {
+                300.15
+            };
+            let expected = if n.protected_disabled == 1 {
+                0.
+            } else {
+                4. * 1.380649e-23 * kelvin / 100.
+            };
+            assert!(
+                (density - expected).abs() <= 1e-14 * expected,
+                "{guard}: {density:e}"
+            );
+        }
     }
     Ok(())
 }

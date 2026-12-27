@@ -398,14 +398,21 @@ impl TransientOptions {
             return None;
         }
         // Check the bound point, since a sweep can change the noise band.
-        // Leave missing or invalid settings to the usual noise validator.
-        let setting = self
-            .cli_noise_fmax
-            .as_ref()
-            .or_else(|| deck.options.get("trannoise_fmax"))?;
-        let noise_fmax = crate::expr::scalar(setting).ok()?;
+        // As in noise_config, two supplied values must agree numerically.
+        // Leave invalid or conflicting settings to the usual noise validator.
+        let cli = self.cli_noise_fmax.as_deref();
+        let card = deck.options.get("trannoise_fmax").map(String::as_str);
+        let noise_fmax = crate::expr::scalar(cli.or(card)?).ok()?;
+        if !(noise_fmax > 0. && noise_fmax.is_finite()) {
+            return None;
+        }
+        if let (Some(_), Some(value)) = (cli, card) {
+            if crate::expr::scalar(value).ok()? != noise_fmax {
+                return None;
+            }
+        }
         let f_cut = rc_fmax.max(10. * noise_fmax);
-        if noise_fmax <= 0. || !(std::f64::consts::TAU * f_cut).is_finite() {
+        if !(std::f64::consts::TAU * f_cut).is_finite() {
             return None;
         }
         Some(NoiseReductionStats {

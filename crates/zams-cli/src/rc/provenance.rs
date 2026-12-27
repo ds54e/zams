@@ -3,9 +3,10 @@
 mod archive;
 use super::{reduction::escape, Import, Network};
 use crate::Result;
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, path::Path, sync::Arc};
 use zams_solve::{ticer::Pullback, Circuit, Node, GROUND};
 
+#[derive(Clone)]
 pub(crate) struct ParasiticProvenance {
     pub kind: &'static str,
     pub net_name: String,
@@ -22,7 +23,7 @@ pub(crate) struct ParasiticProvenance {
 
 pub(crate) struct WireMap {
     pub(super) archive: String,
-    history: Vec<archive::Stage>,
+    history: Vec<Arc<archive::Stage>>,
     pub file: String,
     pub records: Vec<ParasiticProvenance>,
     pub reduction: Option<(Pullback, Vec<(u32, u32)>)>,
@@ -68,6 +69,19 @@ impl WireMap {
             cap_indices: Vec::new(),
             layers: HashMap::new(),
         }
+    }
+
+    // The inline graph resolves aliases in a new node arena. Only the
+    // current extraction's endpoints change. Earlier tapes use their own IDs.
+    pub(super) fn for_inline(&self, ids: &[u32]) -> Self {
+        let mut map = Self::new(Path::new(&self.file));
+        map.history.clone_from(&self.history);
+        map.records.clone_from(&self.records);
+        for record in &mut map.records {
+            let (i, j) = record.endpoints;
+            record.endpoints = (ids[i as usize], ids[j as usize]);
+        }
+        map
     }
 
     // The lexer identifies real comments before decoding names. Key them
@@ -240,13 +254,6 @@ impl Network {
             }
         }
         if let Some(hz) = fmax {
-            // Keep a zero-valued capacitor's tangent even though the
-            // forward graph omits its stamp.
-            for &(i, j, c) in &self.capacitors {
-                if c == 0. {
-                    fixed.extend([i, j]);
-                }
-            }
             self.ports = fixed;
             let count = self.apply_reduction(&Default::default(), hz, workers)?;
             Ok((count, Vec::new()))

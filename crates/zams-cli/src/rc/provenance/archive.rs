@@ -244,12 +244,12 @@ impl WireMap {
                         .ok_or("missing local wire card")?;
                 }
             }
-            self.history.push(Stage {
+            self.history.push(std::sync::Arc::new(Stage {
                 input,
                 tape,
                 pairs,
                 eliminated: result.eliminated,
-            });
+            }));
         }
         Ok(())
     }

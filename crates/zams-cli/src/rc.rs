@@ -228,7 +228,7 @@ impl Network {
             && self.circuit_names() == other.circuit_names()
     }
 
-    pub fn stamp(&self, b: &mut CircuitBuilder) -> std::ops::Range<usize> {
+    pub fn stamp(&self, b: &mut CircuitBuilder) -> Result<std::ops::Range<usize>> {
         let start = b.resistor_count();
         b.reserve_rc(
             self.names.len(),
@@ -269,14 +269,14 @@ impl Network {
             b.resistor(nodes[p as usize], nodes[n as usize], r);
         }
         if self.noise_ticer {
-            b.bind_ticer_noise_streams(start);
+            b.bind_ticer_noise_streams(start)?;
         }
         for &(p, n, c) in &self.capacitors {
             if c != 0. {
                 b.capacitor(nodes[p as usize], nodes[n as usize], c);
             }
         }
-        start..b.resistor_count()
+        Ok(start..b.resistor_count())
     }
     pub(crate) fn take_dspf_branches(&mut self) -> Option<impl Iterator<Item = DspfBranch<'_>>> {
         let labels = self.labels.take()?;
@@ -2894,7 +2894,7 @@ with /* markers */" /* ignore " and // */
             assert_eq!(net.ports, BTreeSet::from([input]));
             assert_eq!(pin_fields(&net), [(input, "rload", "p", "in")]);
             let mut builder = CircuitBuilder::new();
-            net.stamp(&mut builder);
+            net.stamp(&mut builder)?;
             builder.build()?;
         }
         Ok(())
@@ -2922,7 +2922,7 @@ with /* markers */" /* ignore " and // */
         builder.voltage(input, GROUND, Source::Dc(2.));
         builder.resistor(out, ret, 1000.);
         builder.resistor(ret, GROUND, 1000.);
-        net.stamp(&mut builder);
+        net.stamp(&mut builder)?;
         let circuit = builder.build()?;
         assert!(circuit.node("mid").is_none());
         circuit.set_osdi_workers(1);

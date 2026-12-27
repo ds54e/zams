@@ -1916,6 +1916,9 @@ impl Circuit {
         if !self.core.resistor_noise_streams.is_empty() {
             hash.bytes(b"TICER resistor streams");
             hash.words(&self.core.resistor_noise_streams);
+            for key in self.ticer_flicker_streams() {
+                hash.word(key);
+            }
         }
         for (&i, m) in &self.core.resistor_models {
             hash.bytes(b"resistor noise");
@@ -2312,13 +2315,13 @@ impl Circuit {
         Ok(power)
     }
 
-    // Resistor laws form the prefix of transient_device_noise's flicker list.
+    // Exactly one key per bound resistor law. An unbound suffix, including
+    // all diode and device laws, uses the ordinary law indices.
     pub(crate) fn ticer_flicker_streams(&self) -> impl Iterator<Item = u64> + '_ {
-        self.core
-            .resistor_models
-            .iter()
-            .filter(|(_, model)| model.kf != 0.)
-            .filter_map(|(&i, _)| self.core.resistor_noise_streams.get(i).copied())
+        flicker_resistors(&self.core.resistor_models)
+            .map_while(|i| self.core.resistor_noise_streams.get(i).copied())
+            .map(ticer_flicker_key)
+            .fuse()
     }
 
     pub(crate) fn transient_device_noise(
@@ -2328,11 +2331,9 @@ impl Circuit {
     ) -> Result<Vec<(Node, Node, f64)>> {
         let mut sources = Vec::new();
         if let Some(laws) = &mut flicker {
-            for (&i, model) in &self.core.resistor_models {
-                if model.kf != 0. {
-                    let (p, n, _) = self.resistor_noise(i);
-                    laws.push((p, n, self.resistor_flicker(i, bias)));
-                }
+            for i in flicker_resistors(&self.core.resistor_models) {
+                let (p, n, _) = self.resistor_noise(i);
+                laws.push((p, n, self.resistor_flicker(i, bias)));
             }
             for d in &self.core.diodes {
                 if d.kf != 0. {

@@ -120,7 +120,7 @@ fn shunts_survive_distinct_ground_ids() -> Result<()> {
     net.add(true, zero, pin, 32.)?;
     net.add(false, gnd, pin, 1e-12)?;
     let mut builder = CircuitBuilder::new();
-    net.stamp(&mut builder);
+    net.stamp(&mut builder)?;
     let circuit = builder.build()?;
     let (mut g, mut c) = circuit.jacobians(0., &circuit.initial())?;
     stamp_diagonals(&net, &circuit, &mut g, &mut c)?;
@@ -161,7 +161,7 @@ fn matrices(path: &Path, ports: &[&str], sprim: bool) -> Result<(Matrix, Matrix,
             return Err(format!("--ports: duplicate electrical port {name}").into());
         }
     }
-    net.stamp(&mut builder);
+    net.stamp(&mut builder)?;
     // Keep inductor currents separate from the nodal G and C Jacobians.
     let mut l = Matrix::new(inductors.len());
     let mut e = Matrix::new(inductors.len());

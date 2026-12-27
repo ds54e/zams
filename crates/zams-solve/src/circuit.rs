@@ -1404,6 +1404,22 @@ pub struct CircuitBuilder {
     diffusion_nodes: Vec<Node>,
     charge_atol: BTreeMap<Node, f64>,
 }
+
+// Keep the resistor prefix of the transient laws and its keys in stamp order.
+fn flicker_resistors(
+    models: &BTreeMap<usize, crate::ResistorNoise>,
+) -> impl Iterator<Item = usize> + '_ {
+    models
+        .iter()
+        .filter_map(|(&i, m)| (m.enabled && m.kf != 0.).then_some(i))
+}
+
+// White resistor keys are even. Flicker has its own draw namespace, so
+// the adjacent odd key is free there even for circuits with OSDI sources.
+fn ticer_flicker_key(white: u64) -> u64 {
+    white | 1
+}
+
 // A qualified path wins. Within that path the final node identifier may
 // itself contain literal dots or percent signs.
 fn resolve_probe(names: &crate::names::Nodes, name: &str) -> Option<Node> {
@@ -1655,7 +1671,7 @@ impl CircuitBuilder {
     /// Bind streams only after a transient-noise TICER replacement. Surviving
     /// cards retain their qualified identity. The reduced graph has exactly
     /// one conductance per unordered pair of qualified terminal names.
-    pub fn bind_ticer_noise_streams(&mut self, mesh_start: usize) {
+    pub fn bind_ticer_noise_streams(&mut self, mesh_start: usize) -> Result<()> {
         fn stream(domain: &[u8], names: &[&str], suffix: &[u64]) -> u64 {
             let mut id = crate::fingerprint::Digest::new();
             id.bytes(domain);
@@ -1696,7 +1712,20 @@ impl CircuitBuilder {
                 stream(b"internal", &pair, &[r.to_bits(), *copy])
             };
         }
+        // Check the final counters, including any collisions after masking.
+        // Preserve stamp order in the table used for scattering.
+        let mut sorted = Vec::with_capacity(keys.len() + self.resistor_models.len());
+        sorted.extend_from_slice(&keys);
+        sorted.extend(flicker_resistors(&self.resistor_models).map(|i| ticer_flicker_key(keys[i])));
+        sorted.sort_unstable();
+        if let Some(pair) = sorted.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(error(format!(
+                "duplicate TICER noise stream key {:#x}",
+                pair[0]
+            )));
+        }
         self.resistor_noise_streams = keys;
+        Ok(())
     }
 
     pub fn resistor(&mut self, p: Node, n: Node, r: f64) {
