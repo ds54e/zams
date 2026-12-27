@@ -314,7 +314,7 @@ fn dispatch(args: Vec<String>) -> Result<()> {
         Some(
             cmd @ ("hb" | "four" | "fft" | "dc" | "tf" | "xf" | "pz" | "ac" | "acmatch" | "dcmatch"
             | "hbmatch" | "tranmatch" | "stbmatch" | "sens" | "noise" | "stb" | "sp" | "rf"
-            | "mc" | "op" | "gm-id"),
+            | "eye" | "mc" | "op" | "gm-id"),
         ) => analysis::run(cmd, args.collect()),
         Some("cosim") => cosim::run(args.collect()),
         Some(cmd @ ("pss" | "pac" | "pnoise")) => periodic::run(cmd, args.collect()),

@@ -328,8 +328,8 @@ pub fn prepare(args: &mut Vec<String>) -> Result<()> {
                 ("wave", _) if sub != "query" => "--out",
                 (_, FileKind::Raw) => "--raw-out",
                 (
-                    "sim" | "tran" | "op" | "dc" | "ac" | "noise" | "stb" | "sens" | "rf" | "pss"
-                    | "hb" | "sp" | "mc" | "mismatch" | "wave" | "cosim",
+                    "sim" | "tran" | "op" | "dc" | "ac" | "noise" | "stb" | "eye" | "sens" | "rf"
+                    | "pss" | "hb" | "sp" | "mc" | "mismatch" | "wave" | "cosim",
                     FileKind::Csv,
                 ) if command != "cosim" || sweep => {
                     files.insert(key.clone());
@@ -370,6 +370,7 @@ pub fn prepare(args: &mut Vec<String>) -> Result<()> {
                 | "ac"
                 | "noise"
                 | "stb"
+                | "eye"
                 | "sens"
                 | "rf"
                 | "pss"

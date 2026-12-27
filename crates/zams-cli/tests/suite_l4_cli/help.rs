@@ -25,8 +25,9 @@ fn help_groups_the_commands_in_six_domains() {
             assert!(seen.insert(name), "duplicate command {name}");
         }
     }
-    assert_eq!(seen.len(), 27);
+    assert_eq!(seen.len(), 28);
     assert!(seen.contains("cert"));
+    assert!(seen.contains("eye"));
     assert!(seen.contains("opt") && seen.contains("rpc") && seen.contains("delta"));
     assert!(seen.contains("study"));
     assert!(success(&["study", "--help"]).contains("study replay"));

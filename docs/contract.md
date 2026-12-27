@@ -29,6 +29,7 @@ to a file. Keep stderr separate for diagnostics.
 | `opt DECK --objective EXPR --param NAME=LO:HI` | Size parameters with adjoint gradients. Check `summary.evaluations`, `summary.circuit_evaluations` and `summary.converged`. |
 | `rpc --stdio` | Serve [line-delimited JSON-RPC 2.0 requests](cli.md#sizing-edits-and-rpc) until EOF. |
 | `noise`, `stb`, `sens`, `sp` | Compute noise spectra, stability margins, sensitivities or S-parameters. |
+| `eye` | Measure a [fixed-clock NRZ eye](analyses.md#eye-measurements-and-clock-recovery) on a transient deck. Both `eye` and `stb` accept `--sens NAME[,NAME...]` for ranked card derivatives. |
 | `sp step` | Fit Touchstone data and sample the response of one scattering entry to a step, ramp or pulse. |
 | `char` | Generate Liberty or IBIS models with `--liberty` or `--ibis`. Use `--verify-views` to check timing views. |
 | `emir` | Check extracted wire currents, IR drop and self-heating against limits, or run `--thermal-audit` for DC power balance. |

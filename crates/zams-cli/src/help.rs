@@ -53,6 +53,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("ac", "Sweep frequency or select --xf or --pz"),
     ("noise", "Compute input and output noise spectra"),
     ("stb", "Measure loop stability margins"),
+    (
+        "eye",
+        "Measure a fixed-clock NRZ eye and rank sensitivities on a SPICE deck",
+    ),
     ("sens", "Compute adjoint sensitivities"),
     (
         "char",
