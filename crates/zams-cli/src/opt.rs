@@ -1,4 +1,3 @@
-//! The reserved help and deckless invocation stay pinned until promotion.
 //! A deck selects DC or the terminal values of its .tran. Minimize a SPICE
 //! expression, e.g. "(v(out)-0.6)^2;i(vdd)>=-1m", or use "v(out)=0.6"
 //! for squared error. The remaining clauses are signed response limits.
@@ -23,11 +22,19 @@ use zams_solve::{
     SpiceDeck, SpiceTemplate, GROUND,
 };
 
-const HELP: &str =
-    "Usage: zams opt --objective EXPR --param NAME [--sigma N] [--method NAME] [--json]
-Reserved Phase 2 stub for gradient-based optimization and 6-sigma targets.
-The optimization engine is unavailable. Only -h and --help succeed.
-Other invocations exit 2 (usage). --json reports ERROR with exit_code 2.";
+const HELP: &str = "Usage: zams opt DECK --objective EXPR --param NAME=LO:HI[:STDDEV] [OPTIONS]
+Optimize one or more .param values using DC or terminal transient adjoints.
+  --param NAME=LO:HI    Repeat for each bounded parameter. Use SPICE units.
+  --objective EXPR      Minimize an expression or squared target error, e.g.
+                        'v(out)=0.6;i(vdd)>=-1m'. Transients use voltages only.
+  --method dbo|sqp|pvt  Explore then refine (default dbo), run local SQP,
+                        or maximize a .tran voltage margin over .step/.temp
+                        corners with .param vdd. For pvt use voltage limits only.
+  --sigma N             Maximize reliability index beta and check beta >= N.
+                        Give limits only and append :STDDEV to varying parameters.
+  --budget N            At most N design evaluations, including backtracks.
+  --threads auto|N      Workers for independent tasks (1 through 256, default 20).
+  --json                Report parameters, responses, margins and convergence.";
 
 pub fn run(args: &[String], mut out: impl Write) -> Result<()> {
     let mut params = Vec::new();
@@ -56,12 +63,9 @@ pub fn run(args: &[String], mut out: impl Write) -> Result<()> {
         writeln!(out, "{HELP}")?;
         return Ok(());
     };
-    let Some(path) = flags.get("deck") else {
-        if params.iter().any(|p| p.contains('=')) {
-            return Err(Exit::Usage.error("missing SPICE deck for zams opt"));
-        }
-        return Err(Exit::Usage.error("zams opt engine wiring is in progress on this build"));
-    };
+    let path = flags
+        .get("deck")
+        .ok_or_else(|| Exit::Usage.error("missing SPICE deck for zams opt"))?;
     let method = flags.get("--method").map_or("dbo", String::as_str);
     if !matches!(method, "dbo" | "sqp" | "pvt") {
         return Err(Exit::Usage.error("--method requires dbo, sqp or pvt"));
@@ -75,14 +79,22 @@ pub fn run(args: &[String], mut out: impl Write) -> Result<()> {
                 .filter(|n| *n > 0)
                 .ok_or_else(|| Exit::Usage.error("--budget requires a positive integer"))
         })
-        .transpose()?;
-    let sigma = flags.get("--sigma").map(|s| scalar(s)).transpose()?;
-    if sigma.is_some_and(|s| s <= 0. || method == "pvt") {
+        .transpose()?
+        .unwrap_or(usize::MAX);
+    let sigma = flags
+        .get("--sigma")
+        .map(|s| scalar(s))
+        .transpose()
+        .map_err(crate::usage_error)?;
+    if sigma.is_some_and(|s| !s.is_finite() || s <= 0. || method == "pvt") {
         return Err(Exit::Usage.error("--sigma requires a positive target with dbo or sqp"));
     }
-    let objective = flags.get("--objective").ok_or("missing --objective EXPR")?;
-    let spec = Spec::parse(objective, sigma.is_some() || method == "pvt")?;
-    let (mut variables, draws) = variables(&params)?;
+    let objective = flags
+        .get("--objective")
+        .ok_or_else(|| Exit::Usage.error("missing --objective EXPR"))?;
+    let spec =
+        Spec::parse(objective, sigma.is_some() || method == "pvt").map_err(crate::usage_error)?;
+    let (mut variables, draws) = variables(&params).map_err(crate::usage_error)?;
     if sigma.is_some() == draws.is_empty() {
         return Err(Exit::Usage.error("use --sigma N with at least one --param NAME=LO:HI:STDDEV"));
     }
@@ -103,6 +115,9 @@ pub fn run(args: &[String], mut out: impl Write) -> Result<()> {
     let mut axes = BTreeSet::new();
     for v in &mut variables {
         let name = &v.parameter;
+        if method == "pvt" && matches!(name.as_str(), "vdd" | "temp") {
+            return Err(Exit::Usage.error(format!("cannot optimize PVT corner parameter {name}")));
+        }
         if template.grid().axes().iter().any(|(axis, _)| axis == name) {
             return Err(Exit::Usage.error(format!("cannot optimize swept parameter {name}")));
         }
@@ -131,11 +146,7 @@ pub fn run(args: &[String], mut out: impl Write) -> Result<()> {
     } else {
         let mut optimizer = DesignOptimizer::default();
         optimizer.global.workers = workers;
-        let exploration = if method == "sqp" {
-            0
-        } else {
-            budget.unwrap_or(usize::MAX) / 2
-        };
+        let exploration = if method == "sqp" { 0 } else { budget / 2 };
         optimizer.global.initial_points = optimizer.global.initial_points.min(exploration);
         optimizer.global.ei_points = optimizer
             .global
@@ -194,12 +205,12 @@ fn variables(params: &[String]) -> Result<(Vec<PvtVariable>, Draws)> {
         let mut values = range.split(':').map(|s| scalar(s.trim()));
         let lo = values.next().ok_or_else(usage)??;
         let hi = values.next().ok_or_else(usage)??;
-        if lo >= hi || !(hi - lo).is_finite() {
+        if !lo.is_finite() || !hi.is_finite() || lo >= hi || !(hi - lo).is_finite() {
             return Err(usage());
         }
         if let Some(s) = values.next() {
             let s = s?;
-            if s <= 0. || values.next().is_some() {
+            if !s.is_finite() || s <= 0. || values.next().is_some() {
                 return Err(Exit::Usage.error("expected a positive standard deviation after LO:HI"));
             }
             draws.push((variables.len(), s));
@@ -283,17 +294,20 @@ impl Spec {
             let Expr::Input(probe) = spec.bind(probe)? else {
                 return Err("a limit requires a single probe".into());
             };
-            if spec
-                .limits
-                .iter()
-                .any(|l| l.probe == probe && l.sign == sign)
-            {
-                return Err(format!("repeated response limit {term}").into());
+            // Limits are signed, including zero and negative branch currents.
+            let bound = scalar(value.trim())?;
+            for other in spec.limits.iter().filter(|l| l.probe == probe) {
+                if other.sign == sign {
+                    return Err(format!("repeated response limit {term}").into());
+                }
+                if sign * (bound - other.bound) > 0. {
+                    return Err(format!("inconsistent response limits for {term}").into());
+                }
             }
             spec.limits.push(Limit {
                 label: term.into(),
                 probe,
-                bound: scalar(value.trim())?,
+                bound,
                 sign,
             });
         }
@@ -521,6 +535,9 @@ impl Problem {
             .map(|p| p.resolve(&c))
             .collect::<Solve<Vec<_>>>()?;
         let table = c.dc_design(&pairs, &Backend::Auto)?;
+        if table.points.len() != probes.len() {
+            return Err(invalid("unexpected DC adjoint response count"));
+        }
         let index: BTreeMap<_, _> = table
             .parameters
             .iter()
@@ -542,6 +559,9 @@ impl Problem {
             .points
             .iter()
             .map(|point| {
+                if point.derivatives.len() != table.parameters.len() {
+                    return Err(invalid("unexpected DC adjoint column count"));
+                }
                 let d = columns.iter().map(|&i| DcMismatchDerivative {
                     nominal: table.parameters[i].1,
                     derivative: point.derivatives[i].re,
@@ -564,9 +584,8 @@ struct Solution {
 }
 
 impl Problem {
-    // SQP handles the box. Reduce any response violations first. The
-    // bounded monotone map puts every feasible objective ahead of every
-    // infeasible one without choosing a penalty in volts or amperes.
+    // Scale the objective once in unit-box coordinates. A continuous
+    // penalty lets SQP approach a binding response from either side.
     fn merit(
         &self,
         y: &[f64],
@@ -578,54 +597,70 @@ impl Problem {
         if !f.is_finite() {
             return Err(invalid("non-finite objective"));
         }
+
+        // Project responses onto their limits for scoring only. Otherwise
+        // a steep objective can reward movement farther outside a limit.
+        // Round the L1 hinge just inside the feasible side, using the same
+        // correction and derivative for the projection and the penalty.
+        const WIDTH: f64 = 1e-8;
+        const WEIGHT: f64 = 4.;
+        let mut projected = y.to_vec();
+        let mut slopes = vec![1.; y.len()];
         let mut violation = 0.;
-        let mut gradient = vec![0.; self.variables.len()];
+        let mut normal = vec![0.; self.variables.len()];
         for limit in &self.spec.limits {
-            let margin = limit.margin(y);
-            if margin < 0. {
-                let unit = if limit.bound == 0. {
-                    1.
-                } else {
-                    limit.bound.abs()
-                };
-                violation -= margin / unit;
-                for (g, d) in gradient.iter_mut().zip(&dy[limit.probe]) {
-                    *g -= limit.sign * d / unit;
-                }
+            let unit = if limit.bound == 0. {
+                1.
+            } else {
+                limit.bound.abs()
+            };
+            let margin = limit.margin(y) / unit;
+            if margin >= WIDTH {
+                continue;
+            }
+            let slope = (1. - margin / WIDTH).min(1.);
+            let correction = (-margin).max(0.) + 0.5 * WIDTH * slope * slope;
+            projected[limit.probe] += limit.sign * unit * correction;
+            slopes[limit.probe] -= slope;
+            violation += correction;
+            for (g, d) in normal.iter_mut().zip(&dy[limit.probe]) {
+                *g -= slope * limit.sign * d / unit;
             }
         }
-        if violation > 0. {
-            return Ok((
-                f,
-                Objective {
-                    value: std::f64::consts::FRAC_PI_2 + violation,
-                    gradient: self.scaled(&gradient),
-                },
-            ));
-        }
-        for (i, g) in gradient.iter_mut().enumerate() {
-            *g = expr.eval_path(y, 0., 0., &|j| dy[j][i]).1;
-        }
-        let mut gradient = self.scaled(&gradient);
-        // Fix one scale at the first feasible design. Otherwise a squared
-        // current error can pass the KKT tolerance before taking a step.
+
+        let cost = if violation > 0. {
+            expr.value(&projected, 0.)
+        } else {
+            f
+        };
+        // Fix the scale before clipping derivatives. Even an infeasible
+        // start needs a representative objective slope in unit-box coordinates.
         let unit = *scale.get_or_insert_with(|| {
-            let size = gradient.iter().fold(f.abs(), |a, g| a.max(g.abs()));
+            let mut size = cost.abs();
+            for (i, v) in self.variables.iter().enumerate() {
+                let g = expr.eval_path(&projected, 0., 0., &|j| dy[j][i]).1;
+                size = size.max(g.abs() * (v.bounds[1] - v.bounds[0]));
+            }
             if size == 0. {
                 1.
             } else {
                 size
             }
         });
-        let mut value = f / unit;
-        for g in &mut gradient {
-            *g /= unit;
-        }
-        if !self.spec.limits.is_empty() {
-            for g in &mut gradient {
-                *g /= 1. + value * value;
-            }
-            value = value.atan();
+        let value = cost / unit;
+        let (value, slope) = if self.spec.limits.is_empty() {
+            (value, 1.)
+        } else {
+            // Bound the scaled cost to a range of pi, below the penalty
+            // for a unit violation. Always report the original objective.
+            (value.atan() + WEIGHT * violation, 1. / (1. + value * value))
+        };
+        let mut gradient = self.scaled(&normal);
+        for (i, (g, v)) in gradient.iter_mut().zip(&self.variables).enumerate() {
+            let d = expr
+                .eval_path(&projected, 0., 0., &|j| slopes[j] * dy[j][i])
+                .1;
+            *g = WEIGHT * *g + slope * (d * (v.bounds[1] - v.bounds[0]) / unit);
         }
         Ok((f, Objective { value, gradient }))
     }
@@ -634,7 +669,7 @@ impl Problem {
         &self,
         initial: &[f64],
         optimizer: DesignOptimizer,
-        budget: Option<usize>,
+        budget: usize,
     ) -> Result<Solution> {
         struct Observation {
             x: Vec<f64>,
@@ -644,13 +679,7 @@ impl Problem {
         }
         let mut observations = Vec::new();
         let mut scale = None;
-        let exhausted = invalid("opt design budget exhausted");
         let mut evaluate = |unit: &[f64]| {
-            // Count actual calls, including Armijo backtracks. The engine's
-            // iteration limit alone does not bound the number of DC solves.
-            if budget == Some(observations.len()) {
-                return Err(exhausted.clone());
-            }
             let x = self.physical(unit);
             let (y, dy) = self.measure(&x)?;
             let (objective, score) = self.merit(&y, &dy, &mut scale)?;
@@ -662,27 +691,30 @@ impl Problem {
             });
             Ok(score)
         };
-        let report = optimizer.optimize(
+        let report = optimizer.optimize_with_budget(
             initial,
             &vec![[0., 1.]; initial.len()],
             OptimizeTarget::Minimize(&mut evaluate),
-        );
-        // Honor the engine's KKT tie-break and reuse the exact observation.
-        // Only a budget stop leaves us without the engine's report.
-        let (best, converged) = match report {
-            Ok(r) => {
-                let x = self.physical(&r.best.design);
-                (observations.iter().find(|o| o.x == x), r.converged)
-            }
-            Err(e) if e == exhausted => (
-                observations
-                    .iter()
-                    .min_by(|a, b| a.merit.total_cmp(&b.merit)),
-                false,
-            ),
-            Err(e) => return Err(e.into()),
+            budget,
+        )?;
+        // Never trade a feasible observation for a lower penalized value
+        // outside the limits, including on an interrupted line search.
+        let feasible = |o: &Observation| self.spec.limits.iter().all(|l| l.margin(&o.y) >= 0.);
+        let x = self.physical(&report.best.design);
+        let candidate = observations
+            .iter()
+            .find(|o| o.x == x)
+            .ok_or("no evaluated design")?;
+        let converged = report.converged && feasible(candidate);
+        let best = if feasible(candidate) {
+            candidate
+        } else {
+            observations
+                .iter()
+                .filter(|o| feasible(o))
+                .min_by(|a, b| a.merit.total_cmp(&b.merit))
+                .unwrap_or(candidate)
         };
-        let best = best.ok_or("no evaluated design")?;
         let margins = self
             .spec
             .limits
@@ -695,8 +727,8 @@ impl Problem {
             initial_objective: observations[0].objective,
             responses: self.spec.responses(&best.y),
             margins,
-            evaluations: observations.len(),
-            circuit_evaluations: observations.len(),
+            evaluations: report.evaluations,
+            circuit_evaluations: report.circuit_evaluations,
             converged,
         })
     }
@@ -704,8 +736,8 @@ impl Problem {
     fn yield_opt(
         &self,
         initial: &[f64],
-        mut optimizer: DesignOptimizer,
-        budget: Option<usize>,
+        optimizer: DesignOptimizer,
+        budget: usize,
         draws: &Draws,
         target: f64,
     ) -> Result<Solution> {
@@ -732,13 +764,7 @@ impl Problem {
                 grad_u: draws.iter().map(|(i, s)| g[*i] * s).collect(),
             })
         };
-        if let Some(n) = budget {
-            // The MPP target has no design callback. Reserve the engine's
-            // full 32-trial Armijo allowance for each local iteration.
-            let remaining = n - 1 - optimizer.global.initial_points - optimizer.global.ei_points;
-            optimizer.local.max_iterations = optimizer.local.max_iterations.min(remaining / 32);
-        }
-        let r = optimizer.optimize(
+        let r = optimizer.optimize_with_budget(
             initial,
             &vec![[0., 1.]; initial.len()],
             OptimizeTarget::SixSigmaBeta {
@@ -746,6 +772,7 @@ impl Problem {
                 config: &config,
                 limit_state: &limit_state,
             },
+            budget,
         )?;
         if r.best.mpp.as_ref().is_some_and(|m| m.recommend_mfis) && outcome::active() {
             outcome::report().diagnostic(
@@ -766,7 +793,7 @@ impl Problem {
         })
     }
 
-    fn pvt(&self, initial: &[f64], workers: usize, budget: Option<usize>) -> Result<Solution> {
+    fn pvt(&self, initial: &[f64], workers: usize, budget: usize) -> Result<Solution> {
         let limits = self.spec.limits.as_slice();
         if self.spec.probes.len() != 1 || !matches!(self.spec.probes[0], SensOutput::Voltage(..)) {
             return Err(Exit::Usage.error("PVT requires limits on a single terminal voltage"));
@@ -841,16 +868,11 @@ impl Problem {
             spec,
             objective: &|c| terminal(&self.spec.probes[0], c),
         };
-        let mut options = PvtOptions {
+        let options = PvtOptions {
             workers,
             ..Default::default()
         };
-        if let Some(n) = budget {
-            let trials = (n - 1).isqrt().clamp(1, options.max_backtracks + 1);
-            options.max_iterations = options.max_iterations.min((n - 1) / trials);
-            options.max_backtracks = trials - 1;
-        }
-        let report = problem.optimize(initial, &options)?;
+        let report = problem.optimize_with_budget(initial, &options, budget)?;
         if let PvtStop::Unresolved(e) = report.stop {
             return Err(e.into());
         }
@@ -900,6 +922,8 @@ impl Solution {
             .margins
             .values()
             .chain(self.responses.values())
+            .chain(parameters.values())
+            .chain([&self.objective, &self.initial_objective])
             .any(|x| !x.is_finite())
         {
             return Err(Exit::Exec.error("non-finite optimization result"));
@@ -946,6 +970,13 @@ impl Solution {
             // Only independent candidate scores, MPP starts and corners
             // share the outer budget. Each circuit has one device worker.
             let mut report = outcome::report();
+            if !self.converged {
+                report.diagnostic(
+                    "OPT_NOT_CONVERGED",
+                    "warning",
+                    "Optimization stopped before convergence. The reported design is the best observed.",
+                );
+            }
             report.threads = Some(1);
             report
                 .provenance
@@ -979,12 +1010,108 @@ impl Solution {
 }
 
 #[test]
+fn measure_pullback_matches_central_differences() -> Result<()> {
+    fn check(cards: &str, params: &[&str], probes: &str, tolerance: f64) -> Result<()> {
+        let template = SpiceTemplate::from_stream(cards.lines().map(|line| (line, None)))?;
+        let base = template.point(0)?;
+        let params = params.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (mut variables, _) = variables(&params)?;
+        let mut x = Vec::new();
+        for v in &mut variables {
+            let value = base.parameters[&v.parameter];
+            v.primitives = bindings(&template, 0, &base, v, value)?;
+            x.push(value);
+        }
+        let problem = Problem {
+            template,
+            base,
+            variables,
+            spec: Spec::parse(probes, false)?,
+        };
+        let (y, jacobian) = problem.measure(&x)?;
+        assert_eq!(y.len(), problem.spec.probes.len());
+        assert_eq!(jacobian.len(), y.len());
+        // Re-elaborate both sides of each physical .param perturbation.
+        // Differences of the primal responses are independent of the pullback.
+        for (i, var) in problem.variables.iter().enumerate() {
+            let h = x[i].abs() * 1e-5;
+            let mut plus = x.clone();
+            let mut minus = x.clone();
+            plus[i] += h;
+            minus[i] -= h;
+            let high = problem.measure(&plus)?.0;
+            let low = problem.measure(&minus)?.0;
+            for (j, row) in jacobian.iter().enumerate() {
+                let fd = (high[j] - low[j]) / (plus[i] - minus[i]);
+                let adjoint = row[i];
+                assert!(
+                    fd != 0. && (adjoint / fd - 1.).abs() < tolerance,
+                    "{} response {j}: adjoint {adjoint:e}, central difference {fd:e}",
+                    var.parameter
+                );
+            }
+        }
+        Ok(())
+    }
+
+    check(
+        ".param r=2k drive=1.2
+V1 rail 0 DC {drive}
+R1 rail mid {r*0.25}
+R2 mid out {r*0.75}
+R3 out 0 1k
+.op",
+        &["r=1k:3k", "drive=1:1.5"],
+        "v(out);i(v1)>=-1m",
+        1e-7,
+    )?;
+    check(
+        ".param r=2k c=2p
+V1 in 0 PWL(0 0 100p 0 200p 1)
+R1 in out {r}
+C1 out 0 {c}
+.tran 10p 3n",
+        &["r=1k:3k", "c=1p:3p"],
+        "v(out)",
+        1e-4,
+    )
+}
+
+#[test]
+fn non_finite_objectives_fail_before_publication() {
+    for (initial_objective, objective) in [(f64::INFINITY, 0.), (0., f64::NAN)] {
+        let solution = Solution {
+            x: Vec::new(),
+            initial_objective,
+            objective,
+            responses: BTreeMap::new(),
+            margins: BTreeMap::new(),
+            evaluations: 1,
+            circuit_evaluations: 1,
+            converged: false,
+        };
+        let mut out = Vec::new();
+        let error = solution.write(&[], "sqp", "v(out)", &mut out).unwrap_err();
+        assert_eq!(outcome::classify(error.as_ref()), Exit::Exec);
+        assert!(out.is_empty());
+    }
+}
+
+#[test]
 fn help_lists_optimization_flags() {
     let mut out = Vec::new();
     run(&["--help".into()], &mut out).unwrap();
     let help = String::from_utf8(out).unwrap();
     assert!(help.starts_with("Usage: zams opt "));
-    for flag in ["--objective", "--param", "--sigma", "--method", "--json"] {
+    for flag in [
+        "--objective",
+        "--param",
+        "--sigma",
+        "--method",
+        "--budget",
+        "--threads",
+        "--json",
+    ] {
         assert!(help.contains(flag), "missing {flag}");
     }
 }
@@ -997,9 +1124,6 @@ fn unavailable_engine_fails_closed() {
         let error = run(args, &mut out).unwrap_err();
         assert!(out.is_empty());
         assert_eq!(crate::outcome::classify(error.as_ref()), Exit::Usage);
-        assert_eq!(
-            error.to_string(),
-            "zams opt engine wiring is in progress on this build"
-        );
+        assert_eq!(error.to_string(), "missing SPICE deck for zams opt");
     }
 }

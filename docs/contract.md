@@ -25,6 +25,9 @@ to a file. Keep stderr separate for diagnostics.
 | `DECK` | Execute deck analyses and control statements in order. Print summaries and measurements. Select RAW, CSV, JSON, ZWF, FST, VCD or NPY by the extension of `-o` / `--out`. |
 | `-b` / `--batch` | Batch RAW output defaults to the deck stem plus `.raw`. An explicit `-r` overrides deck writes. |
 | `sim`, `op`, `dc`, `ac` | Run a transient, operating point, DC sweep or frequency sweep. Use `sim --soa`, `dc --tf`, `dc --gm-id`, `ac --xf` or `ac --pz` for the corresponding specialized analysis. |
+| `delta BASE EDITED` | Re-simulate a transient edit with verified partition reuse or a full solve. |
+| `opt DECK --objective EXPR --param NAME=LO:HI` | Size parameters with adjoint gradients. Check `summary.evaluations`, `summary.circuit_evaluations` and `summary.converged`. |
+| `rpc --stdio` | Serve [line-delimited JSON-RPC 2.0 requests](cli.md#sizing-edits-and-rpc) until EOF. |
 | `noise`, `stb`, `sens`, `sp` | Compute noise spectra, stability margins, sensitivities or S-parameters. |
 | `sp step` | Fit Touchstone data and sample the response of one scattering entry to a step, ramp or pulse. |
 | `char` | Generate Liberty or IBIS models with `--liberty` or `--ibis`. Use `--verify-views` to check timing views. |
@@ -68,9 +71,13 @@ Inspect the individual checks even after a failure.
 
 ## Versioned JSON schemas
 
-Pass `--json` to any command for one UTF-8 `zams.result/2` document on
+Pass `--json` for one UTF-8 `zams.result/2` document on
 stdout, including on errors. Keep stderr separate. A closed output pipe
 returns 6 and cannot receive the document.
+
+For `rpc --stdio`, `--json` applies only to CLI errors before startup.
+Once the server starts, stdout carries only JSON-RPC replies. Protocol
+errors are returned in the stream and EOF ends it without a summary.
 
 | Field | How to read it |
 | --- | --- |

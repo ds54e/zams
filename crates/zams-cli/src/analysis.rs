@@ -2342,7 +2342,7 @@ const MAX_THREADS: usize = 256;
 // can still run more independent deck points or parameter draws.
 const FREQUENCY_CHUNKS: usize = 20;
 
-fn worker_count(key: &str, value: &str) -> Result<usize> {
+pub(super) fn worker_count(key: &str, value: &str) -> Result<usize> {
     if value == "auto" {
         return Ok(std::thread::available_parallelism().map_or(1, |n| n.get().min(8)));
     }

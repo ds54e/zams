@@ -145,7 +145,7 @@ pub struct OptimizationReport {
     pub best: Trial,
     /// False if local refinement stalled or failed to certify stationarity.
     pub converged: bool,
-    /// Exact objectives in the trace, including rejected line-search trials.
+    /// Attempted designs, including backtracks and infeasible nominal MPP probes.
     pub evaluations: usize,
     /// Includes nominal probes rejected before a beta could be computed.
     pub circuit_evaluations: usize,
@@ -211,23 +211,35 @@ struct Search<'a, 'b> {
     bounds: &'b [[f64; 2]],
     trace: Vec<Trial>,
     infeasible_probes: usize,
+    budget: usize,
     stalled: bool,
 }
 
 impl<'a, 'b> Search<'a, 'b> {
-    fn new(target: OptimizeTarget<'a>, bounds: &'b [[f64; 2]]) -> Self {
+    fn new(target: OptimizeTarget<'a>, bounds: &'b [[f64; 2]], budget: usize) -> Self {
         Self {
             target,
             bounds,
             trace: Vec::new(),
             infeasible_probes: 0,
+            budget,
             stalled: false,
         }
+    }
+
+    fn evaluations(&self) -> usize {
+        self.trace.len() + self.infeasible_probes
     }
 
     // Record a completed objective before any model update can fail.
     // A rejected nominal probe has no beta or gradient to put in the GP.
     fn evaluate(&mut self, design: Vec<f64>, stage: Stage) -> Result<Option<&mut Trial>> {
+        // Charge a design once, before its scalar callback or inner MPP search.
+        // Rejected nominal probes consume a slot even though they have no beta.
+        if self.evaluations() >= self.budget {
+            self.stalled = true;
+            return Ok(None);
+        }
         let box_step = limits(&design, self.bounds);
         let (objective, gradient, mpp, circuit_evaluations) = match &mut self.target {
             OptimizeTarget::Minimize(evaluate) => {
@@ -259,7 +271,7 @@ impl<'a, 'b> Search<'a, 'b> {
                             && calls == 1
                             && e == error("MPP search requires a strictly safe nominal design") =>
                     {
-                        self.infeasible_probes += calls;
+                        self.infeasible_probes += 1;
                         return Ok(None);
                     }
                     result => result?,
@@ -323,9 +335,22 @@ impl DesignOptimizer {
         bounds: &[[f64; 2]],
         target: OptimizeTarget<'_>,
     ) -> Result<OptimizationReport> {
+        self.optimize_with_budget(initial, bounds, target, usize::MAX)
+    }
+
+    /// Limit design attempts across exploration and local line searches.
+    /// Return the best exact observation if the budget interrupts refinement.
+    pub fn optimize_with_budget(
+        &self,
+        initial: &[f64],
+        bounds: &[[f64; 2]],
+        target: OptimizeTarget<'_>,
+        budget: usize,
+    ) -> Result<OptimizationReport> {
         let global = &self.global;
         let local = &self.local;
-        if initial.is_empty()
+        if budget == 0
+            || initial.is_empty()
             || initial.len() != bounds.len()
             || !initial
                 .iter()
@@ -342,10 +367,11 @@ impl DesignOptimizer {
             ));
         }
 
-        let mut search = Search::new(target, bounds);
+        let mut search = Search::new(target, bounds, budget);
         search.evaluate(initial.to_vec(), Stage::Initial)?;
         global.explore(&mut search)?;
         local.polish(&mut search)?;
+        let evaluations = search.evaluations();
         let trace = search.trace;
         let best = best(&trace).clone();
         let culprits = if let Some(report) = &best.mpp {
@@ -372,7 +398,7 @@ impl DesignOptimizer {
         Ok(OptimizationReport {
             converged: !search.stalled && best.kkt_residual <= local.tolerance,
             best,
-            evaluations: trace.len(),
+            evaluations,
             circuit_evaluations: search.infeasible_probes
                 + trace.iter().map(|t| t.circuit_evaluations).sum::<usize>(),
             trace,
@@ -824,11 +850,11 @@ fn armijo(
     iteration: usize,
     search: &mut Search<'_, '_>,
 ) -> Result<Option<Trial>> {
-    for backtrack in 0..32 {
+    let mut alpha = 1.;
+    for _ in 0..32 {
         if search.stalled {
             break;
         }
-        let alpha = 2_f64.powi(-backtrack);
         let p: Vec<_> = current
             .design
             .iter()
@@ -858,12 +884,25 @@ fn armijo(
             accepted,
         };
         let Some(next) = search.evaluate(p, stage(false))? else {
+            alpha *= 0.5;
             continue;
         };
-        if next.cost() - current.cost() <= 1e-4 * slope {
+        let change = next.cost() - current.cost();
+        if change <= 1e-4 * slope {
             next.stage = stage(true);
             return Ok(Some(next.clone()));
         }
+        // When the directional derivative changes sign, intersect the two
+        // tangents to estimate where a response penalty became active.
+        // This bisects a quadratic and avoids repeatedly crossing a steep
+        // penalty. Keep the usual Armijo test and bound the contraction.
+        let end_slope = dot(&next.gradient, &delta);
+        let fraction = (end_slope - change) / (end_slope - slope);
+        alpha *= if next.mpp.is_none() && end_slope > 0. && (0.0..1.).contains(&fraction) {
+            fraction.clamp(0.01, 0.75)
+        } else {
+            0.5
+        };
     }
     Ok(None)
 }
@@ -1323,6 +1362,13 @@ C4 out 0 50f",
                 ..
             }
         ));
+        assert_eq!(run.evaluations, 10);
+        calls.store(0, Ordering::Relaxed);
+        let limited = opt.optimize_with_budget(&[0.53125], &[[0., 1.]], target(), 8)?;
+        assert_eq!(limited.evaluations, 8);
+        assert_eq!(limited.trace.len(), 3);
+        assert_eq!(calls.load(Ordering::Relaxed), limited.circuit_evaluations);
+        assert!(!limited.converged);
         assert!(opt.optimize(&[0.], &[[0., 1.]], target()).is_err());
         Ok(())
     }
@@ -1434,7 +1480,7 @@ C4 out 0 50f",
                 gradient: vec![x[1], x[0] + 2. * x[1]],
             })
         };
-        let mut search = Search::new(OptimizeTarget::Minimize(&mut f), &bounds);
+        let mut search = Search::new(OptimizeTarget::Minimize(&mut f), &bounds, usize::MAX);
         for x in [[2., -0.5], [6., 0.4], [2., -0.5]] {
             search.evaluate(x.to_vec(), Stage::Halton)?;
         }
@@ -1504,7 +1550,7 @@ C4 out 0 50f",
                 gradient: vec![1.],
             })
         };
-        let mut search = Search::new(OptimizeTarget::Minimize(&mut f), &[[0., 1.]]);
+        let mut search = Search::new(OptimizeTarget::Minimize(&mut f), &[[0., 1.]], usize::MAX);
         search.evaluate(vec![0.], Stage::Initial)?;
         let mut gp = HermiteGp::fit(&search.trace, search.bounds, 0.1)?;
         // Underestimate the variance at the training site. The resulting

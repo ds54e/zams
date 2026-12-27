@@ -179,6 +179,7 @@ struct Session {
 #[derive(Default)]
 pub struct RpcServer {
     sessions: BTreeMap<usize, Session>,
+    default_workers: Option<usize>,
     last_session: usize,
     last_snapshot: usize,
 }
@@ -186,6 +187,14 @@ pub struct RpcServer {
 impl RpcServer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Use this worker count when session.open omits its workers parameter.
+    pub fn with_default_workers(workers: usize) -> Self {
+        Self {
+            default_workers: Some(workers),
+            ..Self::default()
+        }
     }
 
     /// Process one complete line, returning no output for notifications.
@@ -252,8 +261,8 @@ impl RpcServer {
         let fields: &[&str] = match method {
             "session.open" => {
                 p.only(&["workers"])?;
-                let workers = p.positive("workers", Some(1))?;
-                if workers > 256 {
+                let workers = p.positive("workers", self.default_workers.or(Some(1)))?;
+                if !(1..=256).contains(&workers) {
                     return Err(invalid("workers must be in 1..=256"));
                 }
                 self.last_session += 1;
@@ -1551,6 +1560,19 @@ C1 out 0 {c:e}
             "{reply}"
         );
         assert!(!reply.contains(r#""result":"#));
+    }
+
+    #[test]
+    fn session_workers_override_the_server_default() {
+        let mut server = RpcServer::with_default_workers(4);
+        let batch = r#"[{"jsonrpc":"2.0","method":"session.open","id":9007199254740993},
+            {"jsonrpc":"2.0","params":{},"method":"session\u002eopen"},
+            {"jsonrpc":"2.0","method":"session.open","params":{"workers":2}}]"#;
+        let reply = server.handle_line(batch).unwrap();
+        assert!(reply.contains(r#""id":9007199254740993"#));
+        assert_eq!(server.sessions[&1].workers, 4);
+        assert_eq!(server.sessions[&2].workers, 4);
+        assert_eq!(server.sessions[&3].workers, 2);
     }
 
     #[test]

@@ -1,13 +1,10 @@
 //! Real executable, fresh deck and an independent primal DC solve.
 #![forbid(unsafe_code)]
 
-#[allow(dead_code)]
-#[path = "../../zams-solve/tests/support/json.rs"]
-mod json;
-#[path = "support/test_dir.rs"]
-mod test_dir;
-
-use json::{parse, Json};
+use crate::{
+    json::{parse, Json},
+    test_dir,
+};
 use std::{fs, path::PathBuf, process::Command};
 use zams_cli::pdk_install::{hex, sha256_bytes};
 
@@ -15,7 +12,7 @@ struct Case(PathBuf);
 
 impl Drop for Case {
     fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -173,7 +170,11 @@ fn deterministic_workers_and_fail_closed_usage() {
             vec!["--param", "top=500:2k", "--objective", "v(out)"],
             "missing SPICE deck",
         ),
-        (vec![], "opt engine wiring is in progress"),
+        (vec![], "missing SPICE deck"),
+        (
+            vec!["case.sp", "--param", "top=500:2k"],
+            "missing --objective",
+        ),
         (vec!["--no-such-option"], "unknown option"),
         (vec!["case.sp", "--budget", "0"], "--budget"),
         (vec!["case.sp", "--threads", "0"], "--threads"),
@@ -191,6 +192,41 @@ fn deterministic_workers_and_fail_closed_usage() {
             diagnostics[0]["message"].string().contains(reason),
             "{diagnostics:?}"
         );
+    }
+}
+
+#[test]
+fn malformed_scalars_and_limits_are_usage_errors() {
+    let b = Case::new(DIVIDER);
+    for (param, objective, extra) in [
+        ("top=bad:2k", "v(out)", &[][..]),
+        ("top=500:1e999", "v(out)", &[]),
+        ("top=500:2k:0", "v(out)>=0.5", &["--sigma", "6"]),
+        ("top=500:2k:NaN", "v(out)>=0.5", &["--sigma", "6"]),
+        ("top=500:2k:1", "v(out)>=0.5", &["--sigma", "inf"]),
+        ("top=500:2k:1", "v(out)>=0.5", &["--sigma", "-1"]),
+        ("top=500:2k", "v(out)=NaN", &[]),
+        ("top=500:2k", "v(out);v(out)<0.6", &[]),
+        ("top=500:2k", "v(out);v(out)>=1e999", &[]),
+        ("top=500:2k", "v(out);v(out)>=0.6;v(out)<=0.5", &[]),
+        ("top=500:2k", "v(out);v(out)<=0.5;v(out)<=0.6", &[]),
+    ] {
+        let args = [
+            &[
+                "opt",
+                "case.sp",
+                "--param",
+                param,
+                "--objective",
+                objective,
+                "--json",
+            ][..],
+            extra,
+        ]
+        .concat();
+        let report = parse(&b.run(&args, 2));
+        assert_eq!(report["diagnostics"].array()[0]["code"].string(), "USAGE");
+        assert_eq!(report["exit_code"].number(), 2.);
     }
 }
 
@@ -218,6 +254,9 @@ fn local_backtracks_respect_budget_and_binding_limits() {
     let s = &doc["summary"];
     assert_eq!(s["evaluations"].number(), 6.);
     assert!(matches!(s["converged"], Json::False));
+    let warning = &doc["diagnostics"].array()[0];
+    assert_eq!(warning["code"].string(), "OPT_NOT_CONVERGED");
+    assert_eq!(warning["severity"].string(), "warning");
     assert!(s["objective"].number() < s["initial_objective"].number());
     assert!(s["responses"]["v(out)"].number() <= 0.5);
     assert!(text.contains(&format!("sha256={}", s["sha256"].string())));
@@ -238,6 +277,34 @@ fn local_backtracks_respect_budget_and_binding_limits() {
     assert_eq!(failed["status"].string(), "FAIL");
     assert_eq!(failed["summary"]["evaluations"].number(), 1.);
     assert!(failed["summary"]["constraint_margins"]["v(out)>=580m"].number() < 0.);
+}
+
+#[test]
+fn sqp_converges_at_a_binding_voltage_limit() {
+    let b = Case::new(DIVIDER);
+    for (extra, target, limit, sign) in [
+        (&["--param", "bot=500:3k"][..], 0.7, "v(out)<=0.5", -1.),
+        (&[][..], 0.4, "v(out)>=0.5", 1.),
+    ] {
+        let objective = format!("v(out)={target};{limit}");
+        let args = [
+            &["opt", "case.sp", "--method", "sqp", "--param", "top=500:2k"][..],
+            extra,
+            &["--objective", &objective, "--budget", "64", "--json"],
+        ]
+        .concat();
+        let raw = b.run(&args, 0);
+        let doc = parse(&raw);
+        let s = &doc["summary"];
+        assert!(matches!(s["converged"], Json::True), "{raw}");
+        assert!(s["evaluations"].number() < 64., "{raw}");
+        assert!(doc["diagnostics"].array().is_empty());
+        let v = s["responses"]["v(out)"].number();
+        let margin = sign * (v - 0.5);
+        assert!((0.0..1e-7).contains(&margin), "{raw}");
+        assert_eq!(s["constraint_margins"][limit].number(), margin);
+        assert!((s["objective"].number() - (v - target).powi(2)).abs() < 1e-14);
+    }
 }
 
 #[test]
@@ -304,10 +371,7 @@ C1 out 0 {c}
     assert!(s["objective"].number() < 1e-10);
 }
 
-#[test]
-fn pvt_window_centers_the_worst_of_four_transient_corners() {
-    let b = Case::new(
-        "* transient divider
+const PVT_DECK: &str = "* transient divider
 .param vdd=1 r=2
 .step param vdd list 0.9 1.1
 .temp 27 50
@@ -317,26 +381,22 @@ R2 out 0 1k
 C1 out 0 1p
 .tran 1n 4n
 .end
-",
-    );
-    let run = |n| {
-        b.run(
-            &[
-                "opt",
-                "case.sp",
-                "--method",
-                "pvt",
-                "--param",
-                "r=0.5:2.5",
-                "--objective",
-                "v(out)>=0.35;v(out)<=0.65",
-                "--threads",
-                n,
-                "--json",
-            ],
-            0,
-        )
-    };
+";
+const PVT_ARGS: &[&str] = &[
+    "opt",
+    "case.sp",
+    "--method",
+    "pvt",
+    "--param",
+    "r=0.5:2.5",
+    "--objective",
+    "v(out)>=0.35;v(out)<=0.65",
+];
+
+#[test]
+fn pvt_window_centers_the_worst_of_four_transient_corners() {
+    let b = Case::new(PVT_DECK);
+    let run = |n| b.run(&[PVT_ARGS, &["--threads", n, "--json"]].concat(), 0);
     let raw = run("1");
     assert_eq!(raw, run("4"));
     let report = parse(&raw);
@@ -354,36 +414,29 @@ C1 out 0 1p
     }
 }
 
-#[test]
-fn six_sigma_uses_dc_margin_adjoints() {
-    let b = Case::new(
-        "* reference
+const SIGMA_DECK: &str = "* reference
 .param ref=0.46
 Vref in 0 {ref}
 R1 in out 1k
 R2 out 0 1k
 .op
 .end
-",
-    );
-    let run = |n| {
-        b.run(
-            &[
-                "opt",
-                "case.sp",
-                "--param",
-                "ref=0.4:0.6:0.01",
-                "--sigma",
-                "6",
-                "--objective",
-                "v(out)>=0.215;v(out)<=0.285",
-                "--threads",
-                n,
-                "--json",
-            ],
-            0,
-        )
-    };
+";
+const SIGMA_ARGS: &[&str] = &[
+    "opt",
+    "case.sp",
+    "--param",
+    "ref=0.4:0.6:0.01",
+    "--sigma",
+    "6",
+    "--objective",
+    "v(out)>=0.215;v(out)<=0.285",
+];
+
+#[test]
+fn six_sigma_uses_dc_margin_adjoints() {
+    let b = Case::new(SIGMA_DECK);
+    let run = |n| b.run(&[SIGMA_ARGS, &["--threads", n, "--json"]].concat(), 0);
     let raw = run("1");
     assert_eq!(raw, run("4"));
     let report = parse(&raw);
@@ -394,4 +447,63 @@ R2 out 0 1k
     assert!((s["objective"].number() - 7.).abs() < 1e-8);
     assert!((s["constraint_margins"]["beta>=6"].number() - 1.).abs() < 1e-8);
     assert!(s["circuit_evaluations"].number() > s["evaluations"].number());
+}
+
+#[test]
+fn sigma_and_pvt_bound_actual_design_evaluations() {
+    for (deck, args, budgets) in [
+        (SIGMA_DECK, SIGMA_ARGS, &[1, 8, 40][..]),
+        (PVT_DECK, PVT_ARGS, &[1, 5][..]),
+    ] {
+        let b = Case::new(deck);
+        for &budget in budgets {
+            // Both starting designs miss their specifications.
+            let code = i32::from(budget == 1);
+            let raw = b.run(
+                &[args, &["--budget", &budget.to_string(), "--json"]].concat(),
+                code,
+            );
+            let report = parse(&raw);
+            let s = &report["summary"];
+            let n = s["evaluations"].number();
+            assert!((1.0..=f64::from(budget)).contains(&n), "{raw}");
+            if budget == 1 {
+                assert!(matches!(s["converged"], Json::False));
+                assert_eq!(s["objective"].number(), s["initial_objective"].number());
+                assert!(report["diagnostics"]
+                    .array()
+                    .iter()
+                    .any(|d| d["code"].string() == "OPT_NOT_CONVERGED"));
+            } else {
+                assert!(s["objective"].number() > s["initial_objective"].number());
+            }
+            if args == PVT_ARGS {
+                assert_eq!(s["circuit_evaluations"].number(), 4. * n);
+            } else {
+                assert!(s["circuit_evaluations"].number() > n);
+            }
+        }
+    }
+}
+
+#[test]
+fn pvt_reserves_vdd_even_without_a_supply_sweep() {
+    let b = Case::new(&PVT_DECK.replace(".step param vdd list 0.9 1.1", ""));
+    let report = parse(&b.run(
+        &[
+            "opt",
+            "case.sp",
+            "--method",
+            "pvt",
+            "--param",
+            "VDD=0.8:1.2",
+            "--objective",
+            "v(out)>=0.35",
+            "--json",
+        ],
+        2,
+    ));
+    let error = &report["diagnostics"].array()[0];
+    assert_eq!(error["code"].string(), "USAGE");
+    assert!(error["message"].string().contains("corner parameter vdd"));
 }

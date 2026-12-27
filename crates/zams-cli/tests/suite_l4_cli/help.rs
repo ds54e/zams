@@ -73,7 +73,7 @@ fn reserved_commands_accept_help_after_operands() {
     );
 }
 
-fn assert_reserved_command_error(args: &[&str]) {
+fn assert_usage_error(args: &[&str], message: &str) {
     let out = invoke(args);
     let command = args[0];
     let exit_code = 2;
@@ -86,25 +86,31 @@ fn assert_reserved_command_error(args: &[&str]) {
     assert!(report["runs"].array().is_empty());
     let diagnostic = &report["diagnostics"].array()[0];
     assert_eq!(diagnostic["code"].string(), "USAGE");
-    assert_eq!(
-        diagnostic["message"].string(),
-        format!("zams {command} engine wiring is in progress on this build")
-    );
+    assert_eq!(diagnostic["message"].string(), message);
 }
 
 #[test]
 fn opt_json_reports_unavailable_engine() {
-    assert_reserved_command_error(&["opt", "--objective", "gain", "--param", "width", "--json"]);
+    assert_usage_error(
+        &["opt", "--objective", "gain", "--param", "width", "--json"],
+        "missing SPICE deck for zams opt",
+    );
 }
 
 #[test]
 fn rpc_json_reports_unavailable_engine() {
-    assert_reserved_command_error(&["rpc", "--stdio", "--json"]);
+    assert_usage_error(&["rpc", "--json"], "zams rpc requires --stdio");
+    assert!(success(&["rpc", "--stdio", "--json"]).is_empty());
 }
 
 #[test]
 fn delta_json_reports_unavailable_engine() {
-    assert_reserved_command_error(&["delta", "a.sp", "b.sp", "--json"]);
+    let message = "expected a SPICE file at a.sp";
+    assert_usage_error(&["delta", "a.sp", "b.sp", "--json"], message);
+    assert_eq!(
+        failure(&["delta", "a.sp", "b.sp"]),
+        format!("zams: {message}\n")
+    );
 }
 
 #[test]

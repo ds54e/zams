@@ -10,14 +10,14 @@ Usage: zams -b [-r FILE.raw] <deck.sp>
 Zams circuit and mixed-signal simulator
 Run zams pss --poincare [--power-breakdown] --help for event shooting and cycle energy.
   --accuracy fast  Loose SPICE-class charge floor (chgtol=1e-14, trtol=7 on cx/ax, not for timing signoff)
-  --json         Emit one zams.result/2 document, including on errors
+  --json         Emit one zams.result/2 document, except during an RPC session
   -h, --help     Show help
   -V, --version  Print the Zams version
 
 Circuit simulation:
   demo       Run a built-in RC transient and voltage divider
   sim        Simulate a transient or check limits with --soa
-  delta      Incremental ECO re-simulation (reserved stub, help only)
+  delta      Re-simulate a SPICE edit with verified partition reuse
   op         Inspect device operating points
   dc         Sweep DC bias or select --tf or --gm-id
   ac         Sweep frequency or select --xf or --pz
@@ -35,13 +35,13 @@ RF analysis:
 
 Mixed-signal simulation and automation:
   cosim      Run analog and digital simulation together
-  rpc        Stateful JSON-RPC 2.0 over stdio (reserved stub, help only)
+  rpc        Serve stateful JSON-RPC 2.0 over stdio
 
 Variation:
   mc         Run seeded Monte Carlo trials
   mismatch   Estimate mismatch for dc, ac, tran, stb or hb
   study      Run corners, Monte Carlo campaigns or multi-test studies
-  opt        Gradient-based optimization (reserved stub, help only)
+  opt        Optimize SPICE parameters with adjoint gradients
 
 Diagnostics:
   check      Check golden waveforms and determinism
@@ -231,10 +231,11 @@ directory and cannot replace input files.
 --wave-grid selects the samples for both --raw-out and --wave-out.
 
 === zams delta --help (exit=0) ===
-Usage: zams delta <base_deck> <edited_deck> [--threads N] [--json]
-Reserved Phase 2 stub for certified incremental ECO re-simulation using Merkle hashes.
-The incremental engine is unavailable. Only -h and --help succeed.
-Other invocations exit 2 (usage). --json reports ERROR with exit_code 2.
+Usage: zams delta <base_deck> <edited_deck> [--threads auto|N] [--json]
+Re-simulate a SPICE transient after an ECO. Verify reused partitions on
+the edited deck or run a full solve and report the fallback reason.
+  --threads auto|N  Workers for residual checks (1 through 256, default 1).
+  --json            Include the edited waveform preview, endpoints and digest.
 
 === zams op --help (exit=0) ===
 Usage: zams op --netlist FILE [OPTIONS]
@@ -989,10 +990,13 @@ Analog simulation and reporting
   --osdi FILE (repeatable)  --parasitics FILE  --param-seed N  --variation all|process|mismatch
 
 === zams rpc --help (exit=0) ===
-Usage: zams rpc --stdio [--threads N] [--json]
-Reserved Phase 2 stub for stateful JSON-RPC 2.0 over stdin and stdout.
-The RPC engine is unavailable. Only -h and --help succeed.
-Other invocations exit 2 (usage). --json reports ERROR with exit_code 2.
+Usage: zams rpc --stdio [--threads auto|N] [--json]
+Serve stateful JSON-RPC 2.0 over stdin and stdout until EOF.
+Send one request or batch per line. Start with session.open, then
+session.load_deck and sim.run. Replies are flushed after each line.
+  --threads auto|N  Session workers (1 through 256, default 1, auto up to 8).
+  --json            Report CLI errors as zams.result/2 before startup.
+                    An active stream contains only JSON-RPC replies.
 
 === zams mc --help (exit=0) ===
 Usage: zams mc --netlist FILE [OPTIONS]
@@ -1102,10 +1106,19 @@ Use study sim|pss|mc --help for corners and campaigns.
 See zams study corner --help for WCD and WCC extraction or replay.
 
 === zams opt --help (exit=0) ===
-Usage: zams opt --objective EXPR --param NAME [--sigma N] [--method NAME] [--json]
-Reserved Phase 2 stub for gradient-based optimization and 6-sigma targets.
-The optimization engine is unavailable. Only -h and --help succeed.
-Other invocations exit 2 (usage). --json reports ERROR with exit_code 2.
+Usage: zams opt DECK --objective EXPR --param NAME=LO:HI[:STDDEV] [OPTIONS]
+Optimize one or more .param values using DC or terminal transient adjoints.
+  --param NAME=LO:HI    Repeat for each bounded parameter. Use SPICE units.
+  --objective EXPR      Minimize an expression or squared target error, e.g.
+                        'v(out)=0.6;i(vdd)>=-1m'. Transients use voltages only.
+  --method dbo|sqp|pvt  Explore then refine (default dbo), run local SQP,
+                        or maximize a .tran voltage margin over .step/.temp
+                        corners with .param vdd. For pvt use voltage limits only.
+  --sigma N             Maximize reliability index beta and check beta >= N.
+                        Give limits only and append :STDDEV to varying parameters.
+  --budget N            At most N design evaluations, including backtracks.
+  --threads auto|N      Workers for independent tasks (1 through 256, default 20).
+  --json                Report parameters, responses, margins and convergence.
 
 === zams check --help (exit=0) ===
 Usage: zams check --manifest FILE [--threads N] [--determinism-threads 1,4] [--json] [--osdi PATH]

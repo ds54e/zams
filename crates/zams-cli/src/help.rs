@@ -16,7 +16,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("sim", "Simulate a transient or check limits with --soa"),
     (
         "delta",
-        "Incremental ECO re-simulation (reserved stub, help only)",
+        "Re-simulate a SPICE edit with verified partition reuse",
     ),
     ("op", "Inspect device operating points"),
     ("dc", "Sweep DC bias or select --tf or --gm-id"),
@@ -40,20 +40,14 @@ const COMMANDS: &[(&str, &str)] = &[
     ("hb", "Solve harmonic balance and sideband analyses"),
     ("sp", "Compute scattering parameters"),
     ("cosim", "Run analog and digital simulation together"),
-    (
-        "rpc",
-        "Stateful JSON-RPC 2.0 over stdio (reserved stub, help only)",
-    ),
+    ("rpc", "Serve stateful JSON-RPC 2.0 over stdio"),
     ("mc", "Run seeded Monte Carlo trials"),
     ("mismatch", "Estimate mismatch for dc, ac, tran, stb or hb"),
     (
         "study",
         "Run corners, Monte Carlo campaigns or multi-test studies",
     ),
-    (
-        "opt",
-        "Gradient-based optimization (reserved stub, help only)",
-    ),
+    ("opt", "Optimize SPICE parameters with adjoint gradients"),
     ("check", "Check golden waveforms and determinism"),
     ("compat", "Check SPICE and Spectre dialect compatibility"),
     (
@@ -125,7 +119,7 @@ Usage: zams -b [-r FILE.raw] <deck.sp>
 Zams circuit and mixed-signal simulator
 Run zams pss --poincare [--power-breakdown] --help for event shooting and cycle energy.
   --accuracy fast  Loose SPICE-class charge floor (chgtol=1e-14, trtol=7 on cx/ax, not for timing signoff)
-  --json         Emit one zams.result/2 document, including on errors
+  --json         Emit one zams.result/2 document, except during an RPC session
   -h, --help     Show help
   -V, --version  Print the Zams version
 ",

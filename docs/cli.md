@@ -53,25 +53,19 @@ Single-analysis commands accept a positive integer in an ngspice `.control` line
 
 ## 26 primary commands
 
-Zams has 23 active commands and 3 reserved Phase 2 command stubs.
-The engines for `opt`, `rpc` and `delta` are unavailable. Only `-h` and `--help`
-succeed for these stubs. Attempts to run them exit 2 ([usage](contract.md#exit-codes)).
-With `--json`, stdout contains one `zams.result/2` document with `status` set to
-`ERROR`, `exit_code` set to 2 and a `USAGE` diagnostic.
-
 | Task | Commands and selectors | Contract |
 | --- | --- | --- |
 | Verify installation | `demo` | In-memory divider and RC |
 | Bias and time | `op`, `dc` (`--tf`, `--gm-id`), `sim` (`--soa`) | [Deck syntax and outputs](netlists.md) |
-| Re-simulate an ECO | `delta` (help only) | Reserved for incremental simulation using Merkle hashes |
+| Re-simulate an ECO | `delta` | [Verified transient partition reuse](#sizing-edits-and-rpc) |
 | Linearize and drive | `ac` (`--xf`, `--pz`), `noise`, `stb`, `rf`, `pss` (`--pac`, `--pnoise`), `hb`, `sp` | [Analyses](analyses.md) |
 | Characterize cells | `char` | [Liberty and IBIS](analyses.md#cell-characterization) |
 | Check PDN wires | `emir` | [EM and IR drop](analyses.md#em-and-ir-drop) |
 | Vary parameters | `sens`, `mc`, `mismatch dc/ac/tran/stb/hb`, `study sim/pss/mc` | [Variation and yield](analyses.md#variation-and-yield) |
-| Optimize a design | `opt` (help only) | Reserved for gradient-based optimization and 6-sigma targets |
+| Optimize a design | `opt` | [Adjoint sizing, yield targets and PVT margins](#sizing-edits-and-rpc) |
 | Share Monte Carlo draws | `study` | [Study examples](../crates/zams-cli/examples/study.md) |
 | Couple domains | `cosim` | [HDL and pins](cosim.md) |
-| Serve agent requests | `rpc` (help only) | Reserved for stateful JSON-RPC 2.0 over stdio |
+| Serve agent requests | `rpc --stdio` | [Stateful JSON-RPC 2.0](#sizing-edits-and-rpc) |
 | Diagnose and compare | `compat`, `why`, `check` | [Dialect compatibility](netlists.md#deck-compatibility), static inspection, live solve, reference comparison |
 | Process recordings | `wave` | [Offline queries](#waveforms) |
 | Manage models and RC | `pdk install/rollback/doctor/inspect/compile/check-bin/rc` | [Model inputs](pdk.md) |
@@ -81,6 +75,58 @@ Select one slash-separated mode. Most analyses accept `--netlist FILE`. Quote pr
 See the [current CLI and JSON reference](contract.md) and [agent JSON contracts](schemas.md) for `zams wave summary FILE.zwf --json` and `zams why DECK --live --json`.
 
 For [AC design gradients](sensitivity.md#design-sensitivities), `sens --design` accepts `--analysis ac --source Vin`. The deck's AC phasors still determine the excitation. For waveform comparisons across corners, `zams study --help` lists the required `equiv --pvt` tolerances.
+
+## Sizing, edits and RPC
+
+Use `opt` to minimize a DC or terminal transient expression. Repeat `--param`
+for each bounded root parameter. The example targets 0.6 V at the end of
+the transient and checks a 0.55 V lower limit.
+
+```sh
+cat > base.sp <<'SPICE'
+* Divider
+.param top=2k
+V1 rail 0 1.2
+R1 rail out {top}
+R2 out 0 1k
+.tran 1n 4n
+.save v(out)
+.end
+SPICE
+zams opt base.sp --param top=500:3k --objective 'v(out)=0.6;v(out)>=0.55' --budget 64 --json
+sed 's/top=2k/top=1k/' base.sp > edited.sp
+zams delta base.sp edited.sp --json
+```
+
+The default `--method dbo` explores the parameter box before local SQP
+refinement. Select `--method sqp` for local steps alone. For `--sigma N`,
+give only limits and append `:STDDEV` to each independently varying parameter.
+Start inside the limits. For `--method pvt`, give a single terminal voltage
+limit or window and specify `.param vdd` and the transient corners in the deck.
+The budget counts designs, including backtracks. A design may need multiple
+circuit evaluations for yield or corners. Check `summary.converged` separately
+from the pass or fail verdict on the limits.
+
+`delta` solves the base transient and checks whether it can reuse partitions
+for the edit on its backward Euler grid. Inspect `summary.certified` for
+verified reuse or `summary.fallback_reason` for a full solve. The waveform
+and `summary.endpoints` describe the edited deck in either case.
+
+Start `zams rpc --stdio` to work with an inline, self-contained SPICE deck.
+Send one JSON-RPC request or batch per line. Use the session ID returned by
+`session.open` in subsequent calls. A fresh server starts at 1.
+
+```sh
+zams rpc --stdio <<'RPC'
+{"jsonrpc":"2.0","id":1,"method":"session.open"}
+{"jsonrpc":"2.0","id":2,"method":"session.load_deck","params":{"session":1,"deck":"V1 in 0 1\nR1 in out 1k\nR2 out 0 1k\n.op"}}
+{"jsonrpc":"2.0","id":3,"method":"sim.run","params":{"session":1,"analysis":"op"}}
+{"jsonrpc":"2.0","id":4,"method":"session.close","params":{"session":1}}
+RPC
+```
+
+Each reply is flushed before the next line is read. Notifications receive
+no reply. Close stdin to stop the server. See the [JSON contract](contract.md#versioned-json-schemas).
 
 ## Presets and accuracy
 

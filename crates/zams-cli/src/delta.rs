@@ -9,10 +9,11 @@ use zams_solve::delta_netlist::{
     run_netlist_delta, DeltaConfig, DeltaFallbackReason, NetlistDeltaRun, NetlistTrajectory,
 };
 
-const HELP: &str = "Usage: zams delta <base_deck> <edited_deck> [--threads N] [--json]
-Reserved Phase 2 stub for certified incremental ECO re-simulation using Merkle hashes.
-The incremental engine is unavailable. Only -h and --help succeed.
-Other invocations exit 2 (usage). --json reports ERROR with exit_code 2.";
+const HELP: &str = "Usage: zams delta <base_deck> <edited_deck> [--threads auto|N] [--json]
+Re-simulate a SPICE transient after an ECO. Verify reused partitions on
+the edited deck or run a full solve and report the fallback reason.
+  --threads auto|N  Workers for residual checks (1 through 256, default 1).
+  --json            Include the edited waveform preview, endpoints and digest.";
 
 pub fn run(args: &[String], mut out: impl Write) -> Result<()> {
     if matches!(args, [flag] if crate::help::is_help(flag)) {
@@ -42,14 +43,10 @@ fn parse(args: &[String]) -> Result<(&Path, &Path, DeltaConfig)> {
         match arg {
             "--threads" if workers.is_some() => return Err(Exit::Usage.error("repeated --threads")),
             "--threads" => {
-                workers = Some(
-                    args.next()
-                        .and_then(|n| n.parse::<usize>().ok())
-                        .filter(|n| (1..=256).contains(n))
-                        .ok_or_else(|| {
-                            Exit::Usage.error("--threads requires an integer from 1 through 256")
-                        })?,
-                );
+                let value = args
+                    .next()
+                    .ok_or_else(|| Exit::Usage.error("missing --threads value"))?;
+                workers = Some(crate::analysis::worker_count(arg, value)?);
             }
             flag if flag.starts_with('-') => {
                 return Err(Exit::Usage.error(format!("unknown option {flag}")));
@@ -60,13 +57,6 @@ fn parse(args: &[String]) -> Result<(&Path, &Path, DeltaConfig)> {
     let [base, edited] = paths.as_slice() else {
         return Err(Exit::Usage.error("zams delta requires a base deck and an edited deck"));
     };
-    // Keep the original JSON diagnostic for callers probing two absent decks.
-    if outcome::json() && !base.exists() && !edited.exists() {
-        return Err(Exit::Usage.error_with_hint(
-            "zams delta engine wiring is in progress on this build",
-            Some("Neither deck was found. Supply two existing SPICE files."),
-        ));
-    }
     for path in &paths {
         if !path.is_file() {
             return Err(Exit::Usage.error(format!("expected a SPICE file at {}", path.display())));
@@ -247,7 +237,7 @@ fn report(out: &mut impl Write, run: &NetlistDeltaRun, waves: &[Wave<'_>]) -> Re
     outcome::field("max_kvl_v", json_number(cert.map(|c| c.max_kvl_v)));
     outcome::field("trajectory_sha256", quoted(&digest));
     outcome::field("samples", times.len().to_string());
-    outcome::field("tstop_s", times[last].to_string());
+    outcome::field("tstop_s", json_number(Some(times[last])));
     waveform(out, times, waves)
 }
 
@@ -286,7 +276,9 @@ fn help_lists_both_decks_and_worker_options() {
     let mut out = Vec::new();
     run(&["--help".into()], &mut out).unwrap();
     let help = String::from_utf8(out).unwrap();
-    assert!(help.starts_with("Usage: zams delta <base_deck> <edited_deck> [--threads N] [--json]"));
+    assert!(
+        help.starts_with("Usage: zams delta <base_deck> <edited_deck> [--threads auto|N] [--json]")
+    );
 }
 
 #[test]
@@ -298,7 +290,7 @@ fn unavailable_engine_fails_closed() {
         (&[][..], "deck"),
         (&operands[..1], "deck"),
         (&operands[..3], "--threads"),
-        (&operands[..], "base.sp"),
+        (&operands[..], "expected a SPICE file at"),
     ] {
         let mut out = Vec::new();
         let error = run(args, &mut out).unwrap_err();

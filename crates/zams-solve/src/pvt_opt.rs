@@ -175,6 +175,7 @@ pub enum PvtStop {
     /// Clarke stationarity to the requested bundle and residual tolerances.
     Stationary,
     IterationLimit,
+    EvaluationLimit,
     LineSearchFailed,
     /// A later numerical failure after a complete forward evaluation.
     Unresolved(String),
@@ -467,6 +468,7 @@ impl PvtProblem<'_> {
         mut step: f64,
         options: &PvtOptions,
         report: &mut PvtReport,
+        budget: usize,
     ) -> std::result::Result<(Point, f64), PvtStop> {
         let design = &point.design;
         let ray = || design.x.iter().zip(&direction.vector).zip(self.variables);
@@ -505,6 +507,11 @@ impl PvtProblem<'_> {
                 step *= 0.5;
                 continue;
             }
+            // Every attempt runs the complete corner set, including rejected
+            // backtracks. Stop before launching any part of the next set.
+            if report.solves.forward / self.corners.len() >= budget {
+                return Err(PvtStop::EvaluationLimit);
+            }
             let trial = match self.evaluate(x, options.workers, &mut report.solves) {
                 Ok(trial) => trial,
                 Err(e) => {
@@ -530,7 +537,17 @@ impl PvtProblem<'_> {
     /// The initial design must lie in the box and solve at every corner.
     /// A failed trial is backtracked as a whole, never by dropping a corner.
     pub fn optimize(&self, initial: &[f64], options: &PvtOptions) -> Result<PvtReport> {
-        self.search(initial, options, |point, active, solves| {
+        self.optimize_with_budget(initial, options, usize::MAX)
+    }
+
+    /// Limit complete design evaluations, counting the initial corner set.
+    pub fn optimize_with_budget(
+        &self,
+        initial: &[f64],
+        options: &PvtOptions,
+        budget: usize,
+    ) -> Result<PvtReport> {
+        self.search(initial, options, budget, |point, active, solves| {
             self.adjoints(point, active, options.workers, solves)
         })
     }
@@ -539,8 +556,12 @@ impl PvtProblem<'_> {
         &self,
         initial: &[f64],
         options: &PvtOptions,
+        budget: usize,
         differentiate: impl Fn(&Point, &[usize], &mut PvtSolves) -> Result<Vec<Vec<f64>>>,
     ) -> Result<PvtReport> {
+        if budget == 0 {
+            return Err(error("PVT requires a positive design budget"));
+        }
         self.validate(initial, options)?;
         let mut solves = PvtSolves::default();
         let mut point = self.evaluate(initial.to_vec(), options.workers, &mut solves)?;
@@ -605,7 +626,7 @@ impl PvtProblem<'_> {
             for d in &mut direction.vector {
                 *d /= residual;
             }
-            match self.armijo(&point, &direction, step, options, &mut report) {
+            match self.armijo(&point, &direction, step, options, &mut report, budget) {
                 Ok(next) => (point, step) = next,
                 Err(stop) => {
                     report.stop = stop;
@@ -902,7 +923,7 @@ Dload out 0 junction
     // Same starting point, QP, stopping rules and Armijo tests. Re-evaluate
     // all corners at each positive and negative coordinate perturbation.
     fn naive_minimax(p: &PvtProblem<'_>, options: &PvtOptions) -> Result<PvtReport> {
-        p.search(&START, options, |point, active, solves| {
+        p.search(&START, options, usize::MAX, |point, active, solves| {
             let x = &point.design.x;
             let mut all = Vec::new();
             for i in 0..p.corners.len() {

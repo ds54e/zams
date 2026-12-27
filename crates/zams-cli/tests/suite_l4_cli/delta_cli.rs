@@ -1,10 +1,8 @@
 //! End-to-end transient ECO checks against the public cold simulator.
-#[path = "../../zams-solve/tests/support/json.rs"]
-mod json;
-#[path = "support/test_dir.rs"]
-mod test_dir;
-
-use json::Json;
+use crate::{
+    json::{self, Json},
+    test_dir,
+};
 use std::{fs, path::PathBuf, process::Command};
 use zams_solve::delta_netlist::cold_spice_netlist;
 
@@ -35,7 +33,6 @@ impl Case {
     fn run(&self, args: &[&str], exit: i32) -> String {
         let out = Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&self.0)
-            .env_remove("ZAMS_NGSPICE_COMPAT")
             .args(args)
             .output()
             .unwrap();
@@ -53,6 +50,7 @@ impl Case {
         };
         let serial = solve("1");
         assert_eq!(serial, solve("4"));
+        assert_eq!(serial, solve("auto"));
         let doc = json::parse(&serial);
         assert_eq!(doc["schema"].string(), "zams.result/2");
         assert_eq!(doc["command"].string(), "delta");
@@ -78,6 +76,10 @@ impl Case {
         assert_eq!(csv.next().unwrap(), names.join(","));
         let rows = table["rows"].array();
         assert_eq!(rows.len(), 9);
+        assert_eq!(
+            doc["summary"]["tstop_s"].number(),
+            rows.last().unwrap().at(0)
+        );
         // Delta also includes the initial bias. sim CSV starts at TSTEP.
         assert_eq!(rows[0].at(0), 0.);
         for row in &rows[1..] {
@@ -108,7 +110,7 @@ impl Case {
 
 impl Drop for Case {
     fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 

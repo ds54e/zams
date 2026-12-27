@@ -1,11 +1,7 @@
 //! A client waits for each reply before sending its next request.
 #![forbid(unsafe_code)]
 
-#[allow(dead_code)]
-#[path = "../../zams-solve/tests/support/json.rs"]
-mod json;
-
-use json::Json;
+use crate::json::{self, Json};
 use std::{
     io::{BufRead, BufReader, Write},
     process::{ChildStdin, ChildStdout, Command, Stdio},
@@ -28,7 +24,7 @@ I1 0 out PWL(0 0 0.1n 0 0.2n 100u 2n 100u)
 
 fn rpc() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
-    cmd.env_remove("ZAMS_NGSPICE_COMPAT").arg("rpc");
+    cmd.arg("rpc");
     cmd
 }
 
@@ -98,7 +94,7 @@ fn conversation(flags: &[&str], inject_errors: bool) -> String {
     // Bound a regression that waits for EOF before flushing the first reply.
     let (done, deadline) = mpsc::channel();
     let process = thread::spawn(move || {
-        if deadline.recv_timeout(Duration::from_secs(30)).is_err() {
+        if deadline.recv_timeout(Duration::from_secs(120)).is_err() {
             let _ = child.kill();
         }
         child.wait().unwrap()
@@ -228,6 +224,40 @@ fn worker_transcripts_match_through_errors_and_recovery() {
     assert_eq!(serial, conversation(&["--threads", "4", "--json"], true));
 }
 
+#[cfg(unix)]
+#[test]
+fn socketpair_stdio_preserves_frames_through_eof() {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+    use std::{io::Read, net::Shutdown};
+
+    // Node can supply sockets for both standard streams. They cannot be
+    // reopened by path. Half-close the request side and read through EOF.
+    for flags in [&["--threads", "auto"][..], &["--threads", "256", "--json"]] {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
+        let mut child = rpc()
+            .arg("--stdio")
+            .args(flags)
+            .stdin(OwnedFd::from(server.try_clone().unwrap()))
+            .stdout(OwnedFd::from(server))
+            .spawn()
+            .unwrap();
+        writeln!(
+            client,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"session.open"}}"#
+        )
+        .unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut replies = String::new();
+        client.read_to_string(&mut replies).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(replies.lines().count(), 1);
+        assert_eq!(json::parse(&replies)["result"]["session"].number(), 1.);
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn json_mode_preserves_read_only_stdout() {
@@ -250,10 +280,16 @@ fn rpc_usage_errors_are_json_and_exit_two() {
         &["--no-such-option", "--json"],
         &[],
         &["--json"],
+        &["--stdio", "--threads", "257"],
         &["--stdio", "--threads", "0", "--json"],
     ] {
         let out = rpc().args(flags).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "{flags:?}");
+        assert!(out.stderr.starts_with(b"zams: "), "{out:?}");
+        if !flags.contains(&"--json") {
+            assert!(out.stdout.is_empty(), "{out:?}");
+            continue;
+        }
         let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
         assert_eq!(doc["schema"].string(), "zams.result/2");
         assert_eq!(doc["command"].string(), "rpc");

@@ -73,7 +73,7 @@ use zams_solve::SpiceDeck;
 #[cfg(feature = "embedded")]
 pub use batch_plan::embedded;
 
-fn run() -> Result<ExitCode> {
+fn run(writer: &mut Option<ReservedStdout>) -> Result<ExitCode> {
     let mut args = env_compat::arguments().map_err(|message| {
         // Empty operands are rejected before the command parser sees them.
         let mut args = env::args_os().skip(1);
@@ -149,6 +149,18 @@ fn run() -> Result<ExitCode> {
     help::normalize(&mut args)?;
     help::reject_retired(&args)?;
     if let [cmd, rest @ ..] = args.as_slice() {
+        if cmd == "rpc" {
+            if let Some(workers) = rpc::prepare(rest, outcome::stdout())? {
+                // Only a valid session takes ownership. Plain stdio needs
+                // the same isolation as a stream opened with --json.
+                let stream = writer
+                    .take()
+                    .map_or_else(reserve_stdout, Ok)
+                    .map_err(outcome::output)?;
+                rpc::serve(stream, workers)?;
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
         if cmd == "study" {
             if rest
                 .first()
@@ -252,7 +264,6 @@ fn dispatch(args: Vec<String>) -> Result<()> {
         Some("demo") => demo::run(args.as_slice()),
         Some("char") => characterize::run(args.as_slice()),
         Some("opt") => opt::run(args.as_slice(), outcome::stdout()),
-        Some("rpc") => rpc::run(args.as_slice(), outcome::stdout()),
         Some("delta") => delta::run(args.as_slice(), outcome::stdout()),
         Some("mismatch") => {
             if args.as_slice() != ["--help"] {
@@ -324,26 +335,38 @@ fn dispatch(args: Vec<String>) -> Result<()> {
 // A CLI process runs one command. Reserve stdout for the result writer
 // before any worker can load a native model.
 // OSDI display callbacks (and native stdio at process exit) then go to stderr.
-#[cfg(unix)]
-fn reserve_stdout() -> io::Result<std::fs::File> {
-    use std::io::Write as _;
-    use std::os::fd::{AsFd, AsRawFd};
+#[cfg(any(unix, windows))]
+type ReservedStdout = std::fs::File;
+
+#[cfg(any(unix, windows))]
+fn reserve_stdout() -> io::Result<ReservedStdout> {
+    #[cfg(unix)]
+    use std::os::fd::AsFd;
+    #[cfg(windows)]
+    use std::os::windows::io::AsHandle;
     unsafe extern "C" {
+        #[cfg_attr(windows, link_name = "_dup2")]
         fn dup2(oldfd: i32, newfd: i32) -> i32;
     }
     let stdout = io::stdout();
     stdout.lock().flush()?;
+    #[cfg(unix)]
     let result = stdout.as_fd().try_clone_to_owned()?;
-    // SAFETY: both descriptors are live standard streams. dup2 atomically
-    // replaces fd 1 while the owned duplicate keeps the result stream open.
-    if unsafe { dup2(io::stderr().as_raw_fd(), stdout.as_raw_fd()) } == -1 {
+    #[cfg(windows)]
+    let result = stdout.as_handle().try_clone_to_owned()?;
+    // SAFETY: 2 and 1 are the standard error and output descriptors on
+    // POSIX and the Windows CRT. The owned duplicate survives redirection.
+    if unsafe { dup2(2, 1) } == -1 {
         return Err(io::Error::last_os_error());
     }
     Ok(result.into())
 }
 
-#[cfg(not(unix))]
-fn reserve_stdout() -> io::Result<io::Stdout> {
+#[cfg(not(any(unix, windows)))]
+type ReservedStdout = io::Stdout;
+
+#[cfg(not(any(unix, windows)))]
+fn reserve_stdout() -> io::Result<ReservedStdout> {
     Ok(io::stdout())
 }
 
@@ -425,7 +448,9 @@ fn main() -> ExitCode {
             .find(|a| *a != "--json")
             .map_or("zams", String::as_str)
     };
-    match std::panic::catch_unwind(run) {
+    // Taking the writer transfers the stream permanently, even if RPC
+    // unwinds. Until that point it remains available for usage errors.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut writer))) {
         Ok(Ok(code)) => {
             let mut r = outcome::report();
             if code != ExitCode::SUCCESS {
@@ -460,7 +485,7 @@ fn main() -> ExitCode {
             outcome::report().internal_failure();
         }
     }
-    if outcome::json() {
+    if outcome::json() && (sim_csv || writer.is_some()) {
         let doc = machine::finish(command);
         if let Some(out) = writer.as_mut().filter(|_| json) {
             if let Err(e) = writeln!(out, "{doc}").and_then(|_| out.flush()) {

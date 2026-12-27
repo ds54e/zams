@@ -44,7 +44,7 @@ Without a clone, resolve relative paths under https://raw.githubusercontent.com/
 
 ## Invocation rules
 
-- The [CLI](docs/cli.md#26-primary-commands) has 23 active commands, including `char` and `emir`, and 3 reserved Phase 2 command stubs (`opt`, `rpc`, `delta`). Only help is available for the stubs. Other invocations exit 2.
+- The [CLI](docs/cli.md#26-primary-commands) has 26 commands. Use [`opt` for sizing, `delta` for transient edits and `rpc --stdio` for JSON-RPC sessions](docs/cli.md#sizing-edits-and-rpc).
 - `sens --design PARAM --analysis ac --source Vin --start 1meg` accepts the source name. Set the AC drive in the deck.
 - [Transient presets](docs/cli.md#presets-and-accuracy) by accuracy are `cx > ax > mx` (reference, timing, fast). Omitting `--preset` keeps device latency on where supported.
 - `zams <deck>` and `sim` default to `--threads 1`. Sweep and analysis commands such as `dc`, `ac` and `noise` default to 20 workers. In `sim`, ngspice `.control` hints like `set num_threads=4` leave the CLI budget unchanged.
@@ -53,7 +53,7 @@ Without a clone, resolve relative paths under https://raw.githubusercontent.com/
 - For `sim --wave-out` or `--verify-ngspice`, pass `--probe 'v(out)'` unless `.print`, `.save` or `.probe` selects signals. `.meas` alone selects none.
 - `check` exits 0 for PASS or COMPLETED (smoke only), 1 FAIL, 2 usage, 3 input, 5 INCONCLUSIVE. Inspect status. `--manifest` requires `"schema_version": 2`.
 - `pins.json` requires `"schema_version":3`, or 4 for [snapshots and supply rails](docs/cosim-checks.md#map-v4). Use `structure.ports`, `structure.settings`, `observe`, `checks` and `report`. Use `wave query --events FILE.events --observe FILE.observe` to merge boundary and passive RTL logs.
-- Use `--json` on every command for one [zams.result/2](docs/contract.md) document, even on failure. Read `status`, `exit_code`, `checks`, `diagnostics` and `runs[].table`. Stdout shows up to 20 rows per table. Repeat `-o` for full deck outputs. CSV stdout is complete.
+- Use `--json` for one [zams.result/2](docs/contract.md) document, even on failure. An active `rpc --stdio` stream always carries only JSON-RPC replies. Read `status`, `exit_code`, `checks`, `diagnostics` and `runs[].table`. Stdout shows up to 20 rows per table. Repeat `-o` for full deck outputs. CSV stdout is complete.
 - Co-simulation timing limits bind when supplied. Set `report_only` per check for observation. Recordings survive failed limits. See [check rules](docs/cosim-checks.md).
 - Stdio co-simulation allows 300 s for startup and a renewable 300 s simulation idle budget. Probes, writes and final EOF have 5 s deadlines. The standalone Celox 0.19.0 companion uses Rust 1.100.1.
 - `wave query FILE.zwf` errors on empty windows. `wave zoom --wave-in FILE.zwf` accepts them and emits `samples,min,max`. For crossings prefer `.meas tran` on accepted steps. `wave find` interpolates stored samples. Use `sim --wave-grid accepted` to store solver steps.
