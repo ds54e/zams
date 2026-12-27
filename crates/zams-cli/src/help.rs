@@ -60,7 +60,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("sim", "Simulate a transient or check limits with --soa"),
     (
         "delta",
-        "Re-simulate a SPICE edit with verified partition reuse",
+        "Re-simulate a SPICE edit or rank ECO and extracted RC sensitivities",
     ),
     ("op", "Inspect device operating points"),
     ("dc", "Sweep DC bias or select --tf or --gm-id"),
@@ -350,6 +350,7 @@ fn can_stand_alone(command: &str, flag: &str) -> bool {
         )
         || (command == "osc" && flag == "--sens")
         || (matches!(command, "sp" | "noise") && flag == "--sens")
+        || (command == "delta" && matches!(flag, "--sens" | "--pex-sens"))
         || crate::sim::is_switch(flag)
         || matches!(
             flag,
