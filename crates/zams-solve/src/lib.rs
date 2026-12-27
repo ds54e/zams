@@ -120,6 +120,7 @@ pub mod sprim_rlc;
 pub mod sram_adjoint;
 pub(crate) mod surrogate;
 pub mod thermal_adjoint;
+pub mod swcap_adjoint;
 pub mod ticer;
 pub mod tral;
 pub mod tree_fork;
