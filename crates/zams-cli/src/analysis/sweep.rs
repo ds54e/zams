@@ -287,8 +287,16 @@ impl Output {
                 crate::outcome::field("groups", format!("[{summaries}]"));
             }
         }
+        // Standalone AC --format json writes the complete table directly,
+        // bypassing the result/2 envelope that normally carries summaries.
+        let mut ac_recycling = None;
         for (key, values) in self.summaries {
-            crate::outcome::field(key, format!("[{}]", values.join(",")));
+            let rows = format!("[{}]", values.join(","));
+            if key == "ac_recycling" && !crate::outcome::json() {
+                ac_recycling = Some(rows);
+            } else {
+                crate::outcome::field(key, rows);
+            }
         }
         qualify_axes(&self.columns, &mut axes);
         let mut out = io::BufWriter::new(writer);
@@ -347,6 +355,9 @@ impl Output {
         }
         if json {
             out.write_all(b"]")?;
+            if let Some(stats) = ac_recycling {
+                write!(out, r#","summary":{{"ac_recycling":{stats}}}"#)?;
+            }
             if self.stable_orbit {
                 out.write_all(br#","stability":"STABLE","reason_code":null"#)?;
             }

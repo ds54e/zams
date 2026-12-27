@@ -1,0 +1,367 @@
+//! Exercise the real SPICE front end and both AC table writers.
+#[expect(dead_code, reason = "Fixture already supplies the build directory")]
+#[path = "../../zams-osdi/tests/support/native.rs"]
+mod native;
+#[path = "support/wave_a.rs"]
+mod wave_a;
+use wave_a::{json::parse, Fixture};
+
+const AMPLIFIER: &str = "AC coupled transconductance amplifier
+Vin in 0 DC 0.1 AC 1.25 31
+Rin in gate 100
+Rg gate 0 5k
+Cg gate 0 10p
+D1 gate 0 active
+.model active D(Is=10n N=1.1 Cjo=8p)
+G1 0 a gate 0 5m
+R1 a 0 330
+C1 a 0 12n
+L1 a l1 70u
+Rs1 l1 0 50
+G2 0 b a 0 7m
+R2 b 0 220
+C2 b 0 4n
+L2 b l2 6u
+Rs2 l2 0 35
+G3 0 out b 0 8m
+R3 out 0 510
+C3 out 0 120p
+L3 out l3 5u
+Rs3 l3 0 75
+Rfb out gate 15k
+Itrim 0 b 0 AC 25u -35
+.ac dec 40 100 100meg
+.end
+";
+
+fn compare_rows(direct: &str, recycled: &str, count: usize) -> f64 {
+    let a = parse(direct);
+    let b = parse(recycled);
+    let labels = |doc: &wave_a::json::Json| {
+        doc["columns"]
+            .array()
+            .iter()
+            .map(|k| k.string().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let columns = labels(&a);
+    assert_eq!(columns, labels(&b));
+    assert_eq!(a["rows"].array().len(), count);
+    assert_eq!(b["rows"].array().len(), count);
+    let mut worst = 0_f64;
+    for (x, y) in a["rows"].array().iter().zip(b["rows"].array()) {
+        assert_eq!(x.at(0).to_bits(), y.at(0).to_bits());
+        assert_eq!(x.array().len(), columns.len());
+        assert_eq!(y.array().len(), columns.len());
+        for (i, label) in columns.iter().enumerate().skip(1) {
+            let (expected, got) = (x.at(i), y.at(i));
+            let error = (got - expected).abs();
+            assert!(
+                error <= 1e-11 * expected.abs(),
+                "{} Hz {label} direct={expected:e}, recycled={got:e}",
+                x.at(0)
+            );
+            if expected != 0. {
+                worst = worst.max(error / expected.abs());
+            }
+        }
+    }
+    worst
+}
+
+#[test]
+fn ac_recycling_matches_every_amplifier_frequency_and_reuses_lu() {
+    let f = Fixture::new(AMPLIFIER);
+    let args = ["ac", "test.sp", "--probe", "v(out),v(a),i(Vin),i(L2)"];
+    let opt = [&args[..], &["--recycle"]].concat();
+    let run = |cmd: &[&str], format, threads| {
+        f.run(
+            &[cmd, &["--format", format, "--threads", threads]].concat(),
+            0,
+        )
+    };
+    let csv = run(&opt, "csv", "1");
+    assert_eq!(csv, run(&opt, "csv", "4"));
+    let direct = run(&args, "json", "1");
+    assert!(!direct.contains("ac_recycling"));
+    let recycled = run(&opt, "json", "1");
+    assert_eq!(recycled, run(&opt, "json", "4"));
+    let worst = compare_rows(&direct, &recycled, 241);
+    let rows = parse(&recycled);
+    let direct_csv = run(&args, "csv", "1");
+    assert_eq!(direct_csv.lines().next(), csv.lines().next());
+    for (doc, text) in [(&rows, &csv), (&parse(&direct), &direct_csv)] {
+        assert_eq!(text.lines().count(), 242);
+        for (row, line) in doc["rows"].array().iter().zip(text.lines().skip(1)) {
+            let fields = line.split(',').map(|s| s.parse::<f64>().unwrap());
+            assert!(fields.eq(row.array().iter().map(|v| v.number())));
+        }
+    }
+
+    assert!(!f
+        .run(&[&args[..], &["--json"]].concat(), 0)
+        .contains("ac_recycling"));
+    let report = f.deterministic(&opt, 0);
+    let stats = &report["summary"]["ac_recycling"].array()[0];
+    let full = &rows["summary"]["ac_recycling"].array()[0];
+    for key in [
+        "frequencies",
+        "lu_factorizations",
+        "recycled_hits",
+        "max_backward_error",
+    ] {
+        assert_eq!(stats[key].number(), full[key].number());
+    }
+    let lu = stats["lu_factorizations"].number();
+    let hits = stats["recycled_hits"].number();
+    let backward = stats["max_backward_error"].number();
+    eprintln!("241 frequencies, LU {lu}, recycled hits {hits}, worst relative error {worst:e}, max row backward error {backward:e}");
+    assert_eq!(stats["frequencies"].number(), 241.);
+    assert!((1.0..=24.).contains(&lu));
+    assert!(hits > 120.);
+    assert!(backward > 0. && backward <= 1e-12);
+}
+
+#[test]
+fn ac_recycling_refreshes_when_a_small_current_is_lost_in_kcl_cancellation() {
+    let f = Fixture::new(
+        "Unloaded low-pass
+Vin in 0 0 AC 1
+R1 in out 1k
+C1 out 0 1n
+.end
+",
+    );
+    // At 10 Hz the real input current is about 4 pA, from the difference
+    // between two nearly identical 1 mA terms in the input node equation.
+    let args = [
+        "ac",
+        "test.sp",
+        "--probe",
+        "v(out),i(Vin)",
+        "--format",
+        "json",
+        "--start",
+        "10",
+        "--stop",
+        "100g",
+        "--points",
+        "241",
+    ];
+    let direct = f.run(&args, 0);
+    let recycled = f.run(&[&args[..], &["--recycle"]].concat(), 0);
+    compare_rows(&direct, &recycled, 241);
+    let doc = parse(&recycled);
+    let stats = &doc["summary"]["ac_recycling"].array()[0];
+    let lu = stats["lu_factorizations"].number();
+    assert!(lu > 10. && lu < 120., "{stats:?}");
+    assert!(stats["recycled_hits"].number() > 100.);
+}
+
+#[test]
+fn ac_recycling_sums_phasors_and_honors_named_unit_drives() {
+    let f = Fixture::new(
+        "Cancelling sources
+Ia 0 out 0 AC 1e20 45
+Ib 0 out 0 AC 0.002 20 m=3
+Ic out 0 0 AC 1e20 45
+R1 out 0 90
+C1 out 0 4n
+.ac dec 12 1k 1meg
+.end
+",
+    );
+    for extra in [&[][..], &["--source", "iC"]] {
+        let args = [
+            &[
+                "ac",
+                "--netlist",
+                "test.sp",
+                "--probe",
+                "v(out)",
+                "--format",
+                "json",
+            ][..],
+            extra,
+        ]
+        .concat();
+        let direct = f.run(&args, 0);
+        let recycled = f.run(&[&args[..], &["--recycle"]].concat(), 0);
+        compare_rows(&direct, &recycled, 37);
+    }
+}
+
+#[test]
+fn ac_recycling_keeps_stepped_plots_measurements_and_reports_in_order() {
+    let f = Fixture::new(
+        "Stepped source impedance
+.param r=1000
+Vin in 0 0 AC 1
+R1 in out {r}
+C1 out 0 1n
+.ac dec 10 1k 1meg
+.meas ac gain find vm(out) at=10k
+.end
+",
+    );
+    let run = |threads| {
+        let text = f.run(
+            &[
+                "ac",
+                "--recycle",
+                "test.sp",
+                "--probe",
+                "v(out)",
+                "--set",
+                "r=1000,2000",
+                "--threads",
+                threads,
+                "--format",
+                "json",
+                "--raw-out",
+                "ac.raw",
+                "--raw-ascii",
+            ],
+            0,
+        );
+        (text, std::fs::read_to_string(f.0.join("ac.raw")).unwrap())
+    };
+    let serial = run("1");
+    assert_eq!(serial, run("4"));
+    assert_eq!(serial.1.matches("Plotname: AC Analysis").count(), 2);
+    let doc = parse(&serial.0);
+    let summaries = doc["summary"]["ac_recycling"].array();
+    assert_eq!(summaries.len(), 2);
+    for (i, stats) in summaries.iter().enumerate() {
+        assert_eq!(stats["point"].number(), i as f64);
+        assert_eq!(stats["frequencies"].number(), 31.);
+        let gain = doc["measurement_runs"].array()[i]["measurements"]["gain"].number();
+        let rc = (i + 1) as f64 * 1e-6;
+        let expected = 1. / 1_f64.hypot(std::f64::consts::TAU * 1e4 * rc);
+        assert!((gain / expected - 1.).abs() <= 1e-11);
+    }
+}
+
+#[test]
+fn ac_recycling_rejects_non_affine_stamps_and_invalid_requests() {
+    let reject = |f: &Fixture, options: &[&str], code, message: &str| {
+        let args = [
+            &["ac", "test.sp", "--probe", "v(out)", "--json"][..],
+            options,
+        ]
+        .concat();
+        let text = f.run(&args, code);
+        let doc = parse(&text);
+        assert!(doc["runs"].array().is_empty(), "{text}");
+        assert!(doc["artifacts"].array().is_empty(), "{text}");
+        assert!(
+            doc["diagnostics"].array()[0]["message"]
+                .string()
+                .contains(message),
+            "{text}"
+        );
+    };
+    for (device, reason) in [
+        ("T1 in 0 out 0 z0=50 td=1n", "transmission lines"),
+        (
+            "Q1 out in 0 fast\n.model fast npn(bf=100 tf=20p ptf=30)",
+            "BJT PTF",
+        ),
+    ] {
+        let f = Fixture::new(&format!(
+            "Frequency dependent stamp
+Vin in 0 0 AC 1
+{device}
+Rload out 0 50
+.ac dec 10 1meg 1g
+.end
+"
+        ));
+        f.run(&["ac", "test.sp", "--probe", "v(out)"], 0);
+        reject(&f, &["--recycle"], 3, reason);
+    }
+
+    // The native model can supply a phase stamp for direct AC, but it
+    // cannot be represented by the two fixed real Jacobians.
+    let delayed = Fixture::new(
+        "Native phase stamp
+Vdrive in 0 DC 0 AC 1
+R1 in out 50
+.model delayed resistor_2
+N1 out 0 delayed
+.ac lin 1 1G 1G
+.end
+",
+    );
+    native::compile(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../zams-osdi/tests/osdi_mock/mock_compat.c"),
+        &delayed.0.join("delay.osdi"),
+        &[
+            "-DSTRIDE=400",
+            "-DCONTRACT",
+            "-DCONTRACT_DELAY",
+            "-DAC_DELAY",
+        ],
+    );
+    delayed.run(
+        &["ac", "test.sp", "--probe", "v(out)", "--osdi", "delay.osdi"],
+        0,
+    );
+    reject(
+        &delayed,
+        &["--recycle", "--osdi", "delay.osdi"],
+        3,
+        "OSDI absdelay",
+    );
+
+    let f = Fixture::new(
+        "No deck excitation
+Vin in 0 1
+R1 in out 1k
+C1 out 0 1n
+.ac lin 2 10 100
+.end
+",
+    );
+    reject(&f, &["--recycle"], 3, "nonzero AC excitation");
+    reject(
+        &f,
+        &["--recycle", "--start", "0", "--scale", "lin"],
+        3,
+        "positive AC frequencies",
+    );
+    reject(
+        &f,
+        &["--recycle", "--source", "bad"],
+        3,
+        "unknown independent source",
+    );
+    reject(
+        &f,
+        &["--recycle", "--recycle"],
+        2,
+        "repeated option --recycle",
+    );
+    reject(
+        &f,
+        &["--recycle", "--threads", "0"],
+        2,
+        "--threads requires",
+    );
+    reject(&f, &["--recycle=off"], 2, "unknown option --recycle");
+    for mode in ["--xf", "--pz"] {
+        reject(&f, &[mode, "--recycle"], 2, "unknown option --recycle");
+    }
+    let args = [
+        "ac", "test.sp", "--source", "Vin", "--probe", "v(out)", "--format", "json",
+    ];
+    compare_rows(
+        &f.run(&args, 0),
+        &f.run(&[&args[..], &["--recycle"]].concat(), 0),
+        2,
+    );
+    assert!(f
+        .run(&["ac", "--recycle", "--help"], 0)
+        .contains("--recycle"));
+}

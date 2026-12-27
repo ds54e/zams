@@ -6,6 +6,8 @@
 //! Each band starts with its own pivoted LU. Forward and plain-transpose
 //! solves share that factor and keep separate harmonic Ritz spaces. Only
 //! a fresh residual in the original MNA equations can accept a solution.
+//! Paired responses must agree to 1e-11 relative to their larger magnitude
+//! or unity, whichever is greater.
 
 use crate::complex::ComplexSum;
 use crate::linear::Matrix;
@@ -29,8 +31,8 @@ pub struct Frequency<'a> {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct SweepConfig {
-    /// Relative Euclidean residual tolerance in (0, 1).
+pub struct SweepConfig<'a> {
+    /// Relative Euclidean residual and rowwise backward-error tolerance in (0, 1).
     pub tol: f64,
     /// Number of contiguous points per independent band.
     pub band_size: usize,
@@ -43,9 +45,12 @@ pub struct SweepConfig {
     /// Harmonic Ritz columns retained across restarts and frequencies (0 to 63).
     /// Zero keeps the same previous-solution seed for ordinary GMRES.
     pub recycle: usize,
+    /// For tabulated forward responses, check both quadratures separately
+    /// and refactor when cancellation obscures a requested MNA component.
+    pub readouts: Option<&'a [usize]>,
 }
 
-impl Default for SweepConfig {
+impl Default for SweepConfig<'_> {
     fn default() -> Self {
         Self {
             tol: 1e-12,
@@ -54,6 +59,7 @@ impl Default for SweepConfig {
             refresh_iters: 80,
             max_iters: 96,
             recycle: 18,
+            readouts: None,
         }
     }
 }
@@ -63,6 +69,8 @@ pub struct Solution {
     pub x: Vec<Z>,
     /// A zero excitation has the exact zero solution and a reported error of zero.
     pub relative_residual: f64,
+    /// Largest |r_i| / (||A_i||₁ ||x||∞ + |b_i|) in the live equations.
+    pub backward_error: f64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -86,6 +94,7 @@ pub struct SweepReport {
     pub total_krylov_iters: usize,
     pub recycled_subspace_hits: usize,
     pub max_relative_residual: f64,
+    pub max_backward_error: f64,
     /// Canonical SHA-256 over ordered frequencies, work, residuals and phasors.
     pub sha256: String,
 }
@@ -144,6 +153,9 @@ impl AcPencil {
             || !(0. < config.tol && config.tol < 1.)
             || config.max_iters == 0
             || config.recycle >= BASIS
+            || config
+                .readouts
+                .is_some_and(|rows| rows.iter().any(|&i| i >= self.pattern.n))
         {
             return Err(error("invalid recycled AC sweep configuration"));
         }
@@ -203,6 +215,8 @@ impl AcPencil {
             let [forward, transpose] = 'attempt: loop {
                 if refresh {
                     let before = lu.stats();
+                    // A failed iteration may have crossed a change in pivot order.
+                    lu.start_frequency_chunk();
                     lu.factor_frequency(&live)
                         .map_err(|e| error(format!("AC anchor at {} rad/s: {e}", f.omega)))?;
                     let after = lu.stats();
@@ -239,6 +253,17 @@ impl AcPencil {
                     };
                     solutions[side] = Some(solution);
                 }
+                if let (Some(b), Some(c), [Some(forward), Some(adjoint)]) =
+                    (f.forward, f.transpose, &solutions)
+                {
+                    if !dual_responses_agree(b, c, &forward.x, &adjoint.x) {
+                        if refresh {
+                            return Err(error(format!("AC duality failed at {} rad/s", f.omega)));
+                        }
+                        refresh = true;
+                        continue 'attempt;
+                    }
+                }
                 break solutions;
             };
             points.push(SweepPoint {
@@ -267,6 +292,7 @@ impl SweepReport {
         let mut digest = b"ac-recycling-v1".to_vec();
         let mut row = Vec::new();
         let mut max_relative_residual = 0_f64;
+        let mut max_backward_error = 0_f64;
         for p in &points {
             row.clear();
             row.extend(p.omega.to_le_bytes());
@@ -281,6 +307,7 @@ impl SweepReport {
                 row.push(u8::from(s.is_some()));
                 if let Some(s) = s {
                     max_relative_residual = max_relative_residual.max(s.relative_residual);
+                    max_backward_error = max_backward_error.max(s.backward_error);
                     row.extend(s.relative_residual.to_le_bytes());
                     row.extend((s.x.len() as u64).to_le_bytes());
                     for z in &s.x {
@@ -297,6 +324,7 @@ impl SweepReport {
             total_krylov_iters: points.iter().map(|p| p.krylov_iters).sum(),
             recycled_subspace_hits: points.iter().map(|p| p.recycled_subspace_hits).sum(),
             max_relative_residual,
+            max_backward_error,
             sha256: portable_sha::hex(&portable_sha::sha256_bytes(&digest)),
             points,
         }
@@ -317,6 +345,22 @@ fn dot(x: &[Z], y: &[Z]) -> Z {
     x.iter()
         .zip(y)
         .fold(Z::default(), |s, (&x, &y)| s + x.conj() * y)
+}
+
+// Backward error alone cannot bound the response of an ill-conditioned
+// circuit. Use the plain transpose here, with compensation for cancellation.
+fn dual_responses_agree(b: &[Z], c: &[Z], x: &[Z], lambda: &[Z]) -> bool {
+    let response = |u: &[Z], v: &[Z]| {
+        let mut sum = ComplexSum::default();
+        for (&a, &b) in u.iter().zip(v) {
+            sum.add_product(a, b);
+        }
+        sum.value()
+    };
+    let forward = response(c, x);
+    let adjoint = response(lambda, b);
+    let scale = 1_f64.max(forward.abs()).max(adjoint.abs());
+    scale.is_finite() && (forward - adjoint).abs() / scale <= 1e-11
 }
 
 fn axpy(y: &mut [Z], a: Z, x: &[Z]) {
@@ -396,6 +440,31 @@ impl System<'_> {
         r.into_iter().map(ComplexSum::value).collect()
     }
 
+    // A small current residual at a high-impedance gate can still imply a
+    // large voltage error. Bound each row by (||A_i||₁ ||x||∞ + |b_i|) tol.
+    // This implies the normwise backward-error bound without letting a via
+    // set the scale for every row. The transpose uses the live column sums.
+    fn certified_error(&self, b: &[Z], x: &[Z], r: &[Z], relative: f64, tol: f64) -> Option<f64> {
+        if !relative.is_finite() || relative > tol {
+            return None;
+        }
+        let xmax = x.iter().map(|z| z.abs()).fold(0., f64::max);
+        let mut sums = vec![0.; b.len()];
+        self.products(self.values, x, |i, a, _| sums[i] += a.abs());
+        let mut worst = 0_f64;
+        for ((sum, b), r) in sums.into_iter().zip(b).zip(r) {
+            let scale = sum * xmax + b.abs();
+            let defect = r.abs();
+            if !scale.is_finite() || !defect.is_finite() || defect > tol * scale {
+                return None;
+            }
+            if scale > 0. {
+                worst = worst.max(defect / scale);
+            }
+        }
+        Some(worst)
+    }
+
     fn direct(&mut self, b: &[Z], tol: f64) -> Option<Solution> {
         let scale = norm(b);
         let mut x = vec![Z::default(); b.len()];
@@ -410,10 +479,11 @@ impl System<'_> {
             } else {
                 d / scale
             };
-            if relative_residual <= tol {
+            if let Some(backward_error) = self.certified_error(b, &x, &r, relative_residual, tol) {
                 return Some(Solution {
                     x,
                     relative_residual,
+                    backward_error,
                 });
             }
         }
@@ -434,6 +504,7 @@ impl System<'_> {
             return Some(Solution {
                 x: b.to_vec(),
                 relative_residual: 0.,
+                backward_error: 0.,
             });
         }
         let mut x = seed.map_or_else(|| vec![Z::default(); b.len()], |s| s.x.clone());
@@ -447,7 +518,8 @@ impl System<'_> {
         let start = work.steps;
         let width = BASIS.min(b.len());
         let keep = config.recycle.min(width - 1);
-        while before / scale > config.tol {
+        let mut certified = self.trial_error(b, &x, &r, before / scale, config);
+        while certified.is_none() {
             let cycle_start = work.steps;
             let mut space = self.refresh_space(std::mem::take(saved));
             if work.steps == start && !space.is_empty() {
@@ -457,7 +529,7 @@ impl System<'_> {
                 project(&space, &mut x, &mut r, 1.);
             }
             let mut beta = norm(&r);
-            if beta / scale > config.tol {
+            if beta != 0. && self.trial_error(b, &x, &r, beta / scale, config).is_none() {
                 divide(&mut r, beta);
                 let mut v = r.clone();
                 while space.len() < width && work.steps - start < config.max_iters {
@@ -477,8 +549,9 @@ impl System<'_> {
             }
             r = self.residual(b, &x);
             let after = norm(&r);
+            certified = self.trial_error(b, &x, &r, after / scale, config);
             if !after.is_finite()
-                || (after / scale > config.tol
+                || (certified.is_none()
                     && (work.steps - start == config.max_iters
                         || after >= before
                         || work.steps == cycle_start))
@@ -491,7 +564,62 @@ impl System<'_> {
         Some(Solution {
             x,
             relative_residual: before / scale,
+            backward_error: certified?,
         })
+    }
+
+    // A row scaled by the largest voltage can hide a tiny branch current.
+    // Keep the original certificate, then bound each quadrature by the
+    // absolute contributions that actually enter that equation.
+    fn trial_error(
+        &self,
+        b: &[Z],
+        x: &[Z],
+        r: &[Z],
+        relative: f64,
+        config: SweepConfig,
+    ) -> Option<f64> {
+        let error = self.certified_error(b, x, r, relative, config.tol)?;
+        if let Some(readouts) = config.readouts.filter(|_| !self.transpose) {
+            let mut terms: Vec<_> = b.iter().map(|z| Z::new(z.re.abs(), z.im.abs())).collect();
+            self.products(self.values, x, |i, a, v| {
+                terms[i].re += (a.re * v.re).abs() + (a.im * v.im).abs();
+                terms[i].im += (a.re * v.im).abs() + (a.im * v.re).abs();
+            });
+            for (s, r) in terms.iter().zip(r) {
+                if !s.is_finite()
+                    || r.re.abs() > config.tol * s.re
+                    || r.im.abs() > config.tol * s.im
+                {
+                    return None;
+                }
+            }
+            // Near a cancellation (for example the input current of an
+            // unloaded RC at low frequency), even a roundoff-sized residual
+            // may swamp one displayed component. Require each component to
+            // contribute above that floor in at least one incident equation.
+            const FLOOR: f64 = 4. * f64::EPSILON / 1e-11;
+            for &j in readouts {
+                let mut real = false;
+                let mut imag = false;
+                for k in self.pattern.col_ptr[j]..self.pattern.col_ptr[j + 1] {
+                    let a = self.values[k];
+                    let s = terms[self.pattern.row_idx[k]];
+                    if a.re != 0. {
+                        real |= (a.re * x[j].re).abs() >= FLOOR * s.re;
+                        imag |= (a.re * x[j].im).abs() >= FLOOR * s.im;
+                    }
+                    if a.im != 0. {
+                        real |= (a.im * x[j].re).abs() >= FLOOR * s.im;
+                        imag |= (a.im * x[j].im).abs() >= FLOOR * s.re;
+                    }
+                }
+                if !real || !imag {
+                    return None;
+                }
+            }
+        }
+        Some(error)
     }
 
     // The operator changed. Repeat QR on the new images, applying the
@@ -887,6 +1015,192 @@ mod tests {
                 assert!(s.x.iter().map(bits).eq(t.x.iter().map(bits)));
             }
         }
+        Ok(())
+    }
+
+    // A high-impedance input drives a common-source stage on local rails.
+    // The gate sees a 100 MΩ bias path, input feedthrough and Miller coupling.
+    fn via_amplifier() -> Result<(Matrix, Matrix, Vector, Vector)> {
+        let mut builder = CircuitBuilder::new();
+        let pad = builder.node("vdd_pad");
+        let vdd = builder.node("vdd");
+        let vss = builder.node("vss");
+        let input = builder.node("in");
+        let gate = builder.node("gate");
+        let out = builder.node("out");
+        let supply = builder.voltage(pad, GROUND, Source::Dc(0.));
+        let drive = builder.voltage(input, vss, Source::Dc(0.));
+        builder.resistor(pad, vdd, 1e-3);
+        builder.resistor(vss, GROUND, 1e-3);
+        builder.capacitor(vdd, vss, 100e-12);
+        builder.resistor(input, gate, 100e6);
+        builder.capacitor(input, gate, 1e-18);
+        builder.capacitor(gate, out, 1e-18);
+        builder.capacitor(gate, vss, 10e-15);
+        builder.vccs(out, vss, gate, vss, 4e-3);
+        builder.resistor(out, vdd, 1500.);
+        builder.resistor(out, vss, 50e3);
+        builder.capacitor(out, vss, 100e-15);
+
+        let circuit = builder.build()?;
+        let (g, c) = circuit.ac_jacobians(0., &circuit.initial())?;
+        for branch in [supply, drive] {
+            assert_eq!(g.get(branch.0, branch.0), 0.);
+            assert_eq!(c.get(branch.0, branch.0), 0.);
+        }
+        assert_eq!(g.get(pad.0, vdd.0), -1e3);
+        assert!(g.get(vss.0, vss.0) >= 1e3);
+        assert_eq!(c.get(gate.0, out.0), -1e-18);
+        let mut b = vec![Z::default(); g.dim()];
+        let mut probe = b.clone();
+        b[drive.0] = Z::new(1., -0.25);
+        b[supply.0] = Z::new(0.01, 0.005);
+        probe[out.0] = Z::new(0.6, 0.8);
+        probe[vss.0] = probe[out.0] * -1.;
+        Ok((g, c, b, probe))
+    }
+
+    // Independent of the Krylov products and anchor. The infinity norm of
+    // the transpose uses the column sums of the live complex matrix.
+    fn scaled_backward_error(
+        pattern: &CscPattern,
+        values: &[Z],
+        transpose: bool,
+        rhs: &[Z],
+        x: &[Z],
+    ) -> f64 {
+        let mut residual = rhs.to_vec();
+        let mut sums = vec![0.; pattern.n];
+        for (j, col) in pattern.col_ptr.windows(2).enumerate() {
+            for k in col[0]..col[1] {
+                let i = pattern.row_idx[k];
+                let (row, column) = if transpose { (j, i) } else { (i, j) };
+                residual[row] -= values[k] * x[column];
+                sums[row] += values[k].abs();
+            }
+        }
+        let inf = |v: &[Z]| {
+            assert!(v.iter().all(|z| z.is_finite()));
+            v.iter().map(|z| z.abs()).fold(0., f64::max)
+        };
+        let scale = sums.into_iter().fold(0., f64::max) * inf(x) + inf(rhs);
+        assert!(scale.is_finite() && scale > 0.);
+        inf(&residual) / scale
+    }
+
+    #[test]
+    fn extreme_scale_mna_certification_and_adjoint_duality() -> Result<()> {
+        let (g, c, b, probe) = via_amplifier()?;
+        let pencil = AcPencil::new(&g, &c)?;
+        // Ten intervals per decade from 10 Hz through 100 GHz, inclusive.
+        let frequencies: Vec<_> = (0..=100)
+            .map(|i| Frequency {
+                omega: std::f64::consts::TAU * 10_f64.powf(1. + f64::from(i) / 10.),
+                forward: Some(&b),
+                transpose: Some(&probe),
+            })
+            .collect();
+        let config = SweepConfig::default();
+        let one = pencil.sweep(&frequencies, config)?;
+        let four = pencil.sweep(
+            &frequencies,
+            SweepConfig {
+                workers: 4,
+                ..config
+            },
+        )?;
+        // The digest covers both IEEE words of every phasor, including signed zeros.
+        assert_eq!(one.sha256, four.sha256);
+        assert_eq!(one, four);
+        assert_eq!(one.points.len(), frequencies.len());
+        assert!(one
+            .points
+            .iter()
+            .any(|p| p.lu_factorizations == 0 && p.recycled_subspace_hits == 2));
+        let response =
+            |u: &[Z], v: &[Z]| u.iter().zip(v).fold(Z::default(), |s, (&a, &b)| s + a * b);
+        let defect = |u: Z, v: Z| (u - v).abs() / 1_f64.max(u.abs()).max(v.abs());
+        let pattern = &pencil.pattern;
+        let mut direct = ComplexGpLu::analyze(pattern)?;
+        let mut scratch = vec![Z::default(); g.dim()];
+        let mut values = Vec::with_capacity(pattern.row_idx.len());
+        let mut worst_duality = 0_f64;
+        let mut worst_eta = 0_f64;
+        let mut worst_error = 0_f64;
+        for (point, f) in one.points.iter().zip(&frequencies) {
+            assert_eq!(point.omega.to_bits(), f.omega.to_bits());
+            let hz = f.omega / std::f64::consts::TAU;
+            // Restamp the original Jacobians and pivot afresh at every shift.
+            values.clear();
+            for (j, col) in pattern.col_ptr.windows(2).enumerate() {
+                for &i in &pattern.row_idx[col[0]..col[1]] {
+                    values.push(Z::new(g.get(i, j), c.get(i, j) * f.omega));
+                }
+            }
+            direct.factor(&values)?;
+            let forward = point.forward.as_ref().unwrap();
+            let adjoint = point.transpose.as_ref().unwrap();
+            let gain = response(&probe, &forward.x);
+            let dual = response(&b, &adjoint.x);
+            let duality = defect(gain, dual);
+            assert!(duality <= 1e-11, "{hz:e} Hz duality {duality:e}");
+            worst_duality = worst_duality.max(duality);
+            for (transpose, rhs, readout, solution) in
+                [(false, &b, &probe, forward), (true, &probe, &b, adjoint)]
+            {
+                let mut reference = rhs.clone();
+                if transpose {
+                    direct.solve_transpose(&mut reference, &mut scratch);
+                } else {
+                    direct.solve(&mut reference, &mut scratch);
+                }
+                let err = relative_error(&solution.x, &reference);
+                let gain_err = defect(
+                    response(readout, &solution.x),
+                    response(readout, &reference),
+                );
+                let eta = scaled_backward_error(pattern, &values, transpose, rhs, &solution.x);
+                assert!(
+                    err <= 1e-11 && gain_err <= 1e-11,
+                    "{hz:e} Hz transpose={transpose} LU error {err:e}, gain error {gain_err:e}"
+                );
+                assert!(
+                    eta <= config.tol,
+                    "{hz:e} Hz transpose={transpose} backward error {eta:e}"
+                );
+                assert!(solution.relative_residual <= config.tol);
+                worst_error = worst_error.max(err);
+                worst_eta = worst_eta.max(eta);
+            }
+        }
+        eprintln!("10 Hz to 100 GHz, {} pairs, LU {}, hits {}, max backward error {worst_eta:e}, duality {worst_duality:e}, LU error {worst_error:e}",
+            one.total_frequencies, one.lu_factorizations, one.recycled_subspace_hits);
+        Ok(())
+    }
+
+    #[test]
+    fn cancelling_responses_refresh_both_seeds_despite_small_residuals() -> Result<()> {
+        // For A = I the exact solutions are the RHS vectors. Each perturbation
+        // is below the relative tolerance, but the readouts cancel to near zero.
+        let mut g = Matrix::new(2);
+        g.add(0, 0, 1.);
+        g.add(1, 1, 1.);
+        let pencil = AcPencil::new(&g, &Matrix::new(2))?;
+        let mut b = [[Z::new(1., 0.), Z::new(-1., 0.)]; 2];
+        let mut c = [[Z::new(1e3, 0.); 2]; 2];
+        b[1][0].re += 5e-13;
+        c[1][1].re += 2e-10;
+        let frequencies = [0, 1].map(|i| Frequency {
+            omega: 1. + i as f64,
+            forward: Some(&b[i]),
+            transpose: Some(&c[i]),
+        });
+        let report = pencil.sweep(&frequencies, SweepConfig::default())?;
+        let retry = &report.points[1];
+        assert_eq!(retry.krylov_iters, 0);
+        assert_eq!(retry.lu_factorizations, 1);
+        assert_eq!(retry.forward.as_ref().unwrap().x, b[1]);
+        assert_eq!(retry.transpose.as_ref().unwrap().x, c[1]);
         Ok(())
     }
 

@@ -1,11 +1,12 @@
 mod diff_stb;
 mod fra;
+mod recycle;
 use super::*;
 use crate::probe_core::ac_value;
 use crate::{deck::TypedNoise, periodic::noise::Contributor};
 use raw::Sample::{Complex, Real};
 use std::{collections::BTreeSet, sync::Arc};
-use zams_solve::{AcSweep, Complex64, Node, GROUND};
+use zams_solve::{ac_recycling::SweepConfig, AcSweep, Complex64, Node, GROUND};
 
 fn noise_error(e: zams_api::AmsError) -> Box<dyn std::error::Error> {
     match e {
@@ -388,18 +389,36 @@ pub(super) fn run(
         "ac" => {
             let (probes, nodes) = table.waveform_probes(deck, &c, flags, raw::Analysis::Ac)?;
             let mut measures = crate::measure::start(&deck.measures, "ac", &c)?;
-            let points = c
-                .map_ac_frequencies(&freqs, source, workers, &Backend::Auto, |point| {
-                    (
-                        phasor_row(point.frequency_hz, nodes[0].phasor(|n| ac_value(&point, n))),
-                        nodes[1..]
-                            .iter()
-                            .map(|signal| signal.phasor(|n| ac_value(&point, n)))
-                            .collect::<Vec<_>>(),
-                        crate::measure::ac_readings(&point, &measures),
-                    )
-                })
-                .map_err(crate::outcome::execution)?;
+            let project = |point: zams_solve::AcPoint| {
+                (
+                    phasor_row(point.frequency_hz, nodes[0].phasor(|n| ac_value(&point, n))),
+                    nodes[1..]
+                        .iter()
+                        .map(|signal| signal.phasor(|n| ac_value(&point, n)))
+                        .collect::<Vec<_>>(),
+                    crate::measure::ac_readings(&point, &measures),
+                )
+            };
+            let points = if flags.contains_key("--recycle") {
+                let readouts: Vec<_> = nodes
+                    .iter()
+                    .map(|p| [p.0, p.1])
+                    .chain(measures.iter().flat_map(|m| m.probe_pairs()))
+                    .flatten()
+                    .filter(|&n| n != GROUND)
+                    .map(|n| n.0)
+                    .collect();
+                let config = SweepConfig {
+                    workers,
+                    tol: 1e-14,
+                    readouts: Some(&readouts),
+                    ..Default::default()
+                };
+                recycle::sweep(deck, c, &freqs, source, config, table, project)?
+            } else {
+                c.map_ac_frequencies(&freqs, source, workers, &Backend::Auto, project)
+                    .map_err(crate::outcome::execution)?
+            };
             if points.len() != freqs.len() {
                 return Err("incomplete AC frequency sweep".into());
             }

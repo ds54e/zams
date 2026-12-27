@@ -144,6 +144,9 @@ Tabulate gm/|Id| and operating-point variables over the deck's .dc sweep.
 const AC_HELP: &str = "Linearize at the deck's DC operating point and solve its AC phasors.
   --probe EXPR          Select v(node) or i(branch) (required unless using --raw-out)
   --source NAME         Apply a unit AC phasor (1 V or 1 A, zero phase)
+  --recycle             Reuse LU factors and Krylov vectors across positive frequencies.
+                        Requires a fixed G + jωC model without delays or scattering.
+                        JSON reports LU counts, hits and row errors in summary.ac_recycling.
   --start HZ            First frequency (alone for a single frequency)
   --stop HZ --points N  Last frequency and total number of samples, endpoints included
   --scale lin|log       Linear or logarithmic spacing (default log)
@@ -512,7 +515,13 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         "ac" => (
             AC_HELP,
             &[
-                "--probe", "--source", "--start", "--stop", "--points", "--scale",
+                "--probe",
+                "--source",
+                "--recycle",
+                "--start",
+                "--stop",
+                "--points",
+                "--scale",
             ],
         ),
         "mc" => (
