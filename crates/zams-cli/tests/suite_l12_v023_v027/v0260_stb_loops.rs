@@ -499,3 +499,252 @@ fn parallel_paths_through_gate_and_drain_resistors_share_one_break() {
     assert!(r["summary"]["loops"].array().is_empty());
     assert_eq!(r["summary"]["not_analyzed"].array().len(), 1);
 }
+
+const AC_COUPLED: &str = include_str!("../../../../tests/fixtures/issues/934/loop.sp");
+
+#[test]
+fn ac_coupled_loop_keeps_the_lowest_margin_and_its_frequency() {
+    let two_poles = AC_COUPLED.replace(
+        "E4 d 0 c 0 1\nR3 d e 1k\nC3 e 0 159.155n\nE3 y 0 e",
+        "E3 y 0 c",
+    );
+    // Swapping the second RC makes the rising crossing the limiting one.
+    let rising = two_poles.replace("R2 b c 1k\nC2 c 0 159.155n", "C2 b c 47n\nR2 c 0 1k");
+    for (deck, hz, pm) in [
+        (AC_COUPLED, 9761.3, -53.32),
+        (&two_poles, 31516.3, 9.77),
+        (&rising, 107.445, 9.77),
+    ] {
+        let report = Case::new(deck).identical(&["stb", "--loops"], 0);
+        let l = &report["summary"]["loops"].array()[0];
+        assert!((l["unity_gain_hz"].number() - hz).abs() < 0.1);
+        assert!((l["phase_margin_deg"].number() - pm).abs() < 0.01);
+        if pm > 0. {
+            assert!(matches!(l["phase_crossing_hz"], Json::Null));
+            assert!(matches!(l["gain_margin_db"], Json::Null));
+        } else {
+            assert!((l["gain_margin_db"].number() + 22.95).abs() < 0.01);
+        }
+    }
+}
+
+#[test]
+fn ac_coupled_mismatch_keeps_frequency_and_phase_derivatives_together() {
+    let manual = AC_COUPLED
+        .replace("0 fb 1000", "0 q 1000\nVp fb q 0")
+        .replace(
+            ".end",
+            ".param r={1k*agauss(1,0.03,3)}\n.stb Vp dec 100 1 1meg\n.end",
+        );
+    for (deck, active) in [
+        (manual.replace("R2 b c 1k", "R2 b c {r}"), true),
+        (manual, false),
+    ] {
+        let case = Case::new(&deck);
+        let report =
+            wave_b::json::parse(&case.cli(&["mismatch", "stb", "test.sp", "--format", "json"], 0));
+        let rows = report["rows"].array();
+        assert!((rows[0].at(1) - 9761.295).abs() < 0.02);
+        assert!((rows[1].at(1) + 53.32).abs() < 0.001);
+        assert!((rows[2].at(1) + 22.95).abs() < 0.01);
+        // Differentiate the three-pole transfer at the falling root
+        // with R2 varying by 10 ohms per standardized draw.
+        for (row, slope) in rows.iter().zip([-33.759116_f64, 0.063538316]) {
+            let expected = if active { slope } else { 0. };
+            assert!((row.at(2) - expected.abs()).abs() < 1e-6);
+            assert!((row.at(5) - expected).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn lowest_gain_margin_keeps_its_own_phase_crossing() {
+    // T = 1000 (jx)^3 / (1+jx)^7. The negative real axis is crossed
+    // at atan(x) = pi/14 and 5*pi/14. The latter has higher gain.
+    let deck = include_str!("../../../../tests/fixtures/issues/934/multiple.sp");
+    let report = Case::new(deck).report(&["stb", "--loops"], 0);
+    let l = &report["summary"]["loops"].array()[0];
+    assert!((l["phase_crossing_hz"].number() - 2076.6).abs() < 0.1);
+    assert!((l["gain_margin_db"].number() + 28.27).abs() < 0.01);
+    assert!((l["phase_margin_deg"].number() + 467.4).abs() < 0.01);
+    // At the top of this wider grid the gain falls below bridge roundoff.
+    // Incidental phase flips there must not abort the resolved projection.
+    let manual = deck
+        .replace("0 fb 1000", "0 q {agauss(1000,10,1)}\nVp fb q 0")
+        .replace(".ac dec 100 1 10meg", ".stb Vp dec 100 1 1t");
+    let case = Case::new(&manual);
+    let report =
+        wave_b::json::parse(&case.cli(&["mismatch", "stb", "test.sp", "--format", "json"], 0));
+    let rows = report["rows"].array();
+    assert!((rows[1].at(1) + 467.4).abs() < 0.01);
+    assert!((rows[2].at(1) + 28.27).abs() < 0.01);
+    assert!((rows[2].at(5) + 0.2 / std::f64::consts::LN_10).abs() < 1e-8);
+}
+
+#[test]
+fn extracted_feedback_matches_explicit_wires_and_manual_tian() {
+    let host = include_str!("../../../../tests/fixtures/issues/1324/host.sp");
+    let cards = host
+        .replace("0 d 20", "0 dg 20")
+        .replace("R3 c2 d 1k", "R3 c2 dr 1k")
+        .replace(
+            "C3 d 0 1p",
+            "C3 dc 0 1p\nRw1 d dr 1\nRw2 d dc 1\nRw3 d dg 1",
+        );
+    let reference = Case::new(&cards).report(&["stb", "--loops"], 0);
+    let explicit = &reference["summary"]["loops"].array()[0];
+    let case = Case::new(host);
+    let probe = host
+        .replace("E3 c2", "Vt q c2 0\nE3 q")
+        .replace(".ac", ".stb Vt");
+    std::fs::write(case.0.join("probe.sp"), probe).unwrap();
+    for (file, wires) in [
+        (
+            "wire.dspf",
+            include_str!("../../../../tests/fixtures/issues/1324/wire.dspf"),
+        ),
+        (
+            "wire.spef",
+            include_str!("../../../../tests/fixtures/issues/1324/wire.spef"),
+        ),
+    ] {
+        std::fs::write(case.0.join(file), wires).unwrap();
+        let r = case.identical(&["stb", "--loops", "--parasitics", file], 0);
+        let loops = r["summary"]["loops"].array();
+        assert_eq!(loops.len(), 1);
+        assert!(r["summary"]["not_analyzed"].array().is_empty());
+        let csv = case.cli(&["stb", "--tian", "probe.sp", "--parasitics", file], 0);
+        for (key, col) in [("unity_gain_hz", 5), ("phase_margin_deg", 6)] {
+            let manual = csv
+                .lines()
+                .find_map(|s| s.split(',').nth(col)?.parse::<f64>().ok())
+                .unwrap();
+            let measured = loops[0][key].number();
+            assert!((measured / explicit[key].number() - 1.).abs() < 1e-7);
+            assert!((measured / manual - 1.).abs() < 1e-7);
+        }
+        assert!((loops[0]["phase_margin_deg"].number() + 25.).abs() < 0.01);
+    }
+}
+
+#[test]
+fn only_live_extracted_coupling_completes_the_feedback_path() {
+    let case = Case::new(&AC_COUPLED.replace("Cc y fb 47n", ""));
+    for (file, rc, expected) in [
+        (
+            "coupling.dspf",
+            "*|DSPF 1.3\n*|NET y 0\nCc y fb 47n\n",
+            Some(-53.32),
+        ),
+        ("open.dspf", "*|DSPF 1.3\n*|NET y 0\nCc y fb 0\n", None),
+        (
+            "tie.spef",
+            "*R_UNIT 1 OHM *D_NET y 0 *CONN *P y O *P fb I *RES 1 y fb 0 *END\n",
+            Some(-72.78),
+        ),
+    ] {
+        std::fs::write(case.0.join(file), rc).unwrap();
+        let r = case.report(&["stb", "--loops", "--parasitics", file], 0);
+        let loops = r["summary"]["loops"].array();
+        assert_eq!(loops.len(), usize::from(expected.is_some()));
+        if let Some(pm) = expected {
+            assert!((loops[0]["phase_margin_deg"].number() - pm).abs() < 0.01);
+        }
+    }
+}
+
+#[test]
+fn extracted_shared_gate_without_a_deck_port_is_inconclusive() {
+    let case = Case::new(CMOS);
+    let gates = include_str!("../../../../tests/fixtures/issues/1324/gates.dspf");
+    std::fs::write(case.0.join("gates.dspf"), gates).unwrap();
+    let r = case.report(&["stb", "--loops", "--parasitics", "gates.dspf"], 5);
+    assert_eq!(r["status"].string(), "INCONCLUSIVE");
+    assert!(r["summary"]["loops"].array().is_empty());
+    let skipped = r["summary"]["not_analyzed"].array();
+    assert_eq!(skipped.len(), 1);
+    assert!(skipped[0]["reason"]
+        .string()
+        .contains("no common probe port"));
+}
+
+#[test]
+fn feedback_through_switch_line_mutual_and_nport_matches_manual_tian() {
+    for (load, path) in [
+        (
+            "10k",
+            "S1 x b on 0 sw\nVon on 0 1\n.model sw sw(vt=.5 ron=1k roff=1e9)",
+        ),
+        ("1k", "T1 x 0 b 0 z0=1k td=10n"),
+        ("1k", "L1 x 0 1m\nL2 b 0 1m\nK1 L1 L2 .9"),
+        ("10k", "Y1 x 0 b 0 nport file=\"port.s2p\""),
+    ] {
+        let deck = format!(
+            "three poles
+G1 0 p b 0 10m
+Rp p 0 1k
+Cp p 0 1n
+E2 u 0 p 0 10
+R2 u v 1k
+C2 v 0 1n
+E3 w 0 v 0 -1
+R3 w x 1k
+C3 x 0 1n
+Rb b 0 {load}
+{path}
+.ac dec 40 100 100meg
+.end"
+        );
+        let c = Case::new(&deck);
+        std::fs::write(
+            c.0.join("port.s2p"),
+            "# Hz S RI R 50\n0 .5 0 .5 0 .5 0 .5 0\n1e10 .5 0 .5 0 .5 0 .5 0\n",
+        )
+        .unwrap();
+        let r = c.identical(&["stb", "--loops"], 0);
+        let loops = r["summary"]["loops"].array();
+        assert_eq!(loops.len(), 1, "{path}");
+        let pm = loops[0]["phase_margin_deg"].number();
+        let manual = deck
+            .replace("p b 0 10m", "p q 0 10m\nVp b q 0")
+            .replace(".ac", ".stb Vp");
+        std::fs::write(c.0.join("manual.sp"), manual).unwrap();
+        let csv = c.cli(&["stb", "--tian", "manual.sp"], 0);
+        let hand = csv
+            .lines()
+            .skip(1)
+            .filter_map(|s| s.split(',').nth(6)?.parse::<f64>().ok())
+            .min_by(f64::total_cmp)
+            .unwrap();
+        assert!(
+            pm < -40. && (pm - hand).abs() < 1e-8,
+            "{path}: {pm} vs {hand}"
+        );
+    }
+}
+
+#[test]
+fn jfet_gate_is_a_control_but_switch_control_is_frozen() {
+    let c = Case::new(
+        "JFET
+Vdd dd 0 10
+R1 dd d 1k
+J1 d g 0 jf
+Rf d g 100k
+Rg g 0 1k
+C1 d 0 1n
+.model jf njf(vto=-2 beta=.002)
+.ac dec 40 100 100meg
+.end",
+    );
+    let r = c.identical(&["stb", "--loops"], 0);
+    let pin = &r["summary"]["loops"].array()[0]["break_pin"];
+    assert_eq!(pin["terminal"].string(), "gate");
+    assert_eq!(pin["device"].string(), "j1");
+    let no_feedback = AMP.replace(
+        "Rfb out fb 1k",
+        "S1 fb 0 out 0 sw\n.model sw sw(vt=.5 ron=1k roff=1meg)",
+    );
+    let r = Case::new(&no_feedback).identical(&["stb", "--loops"], 0);
+    assert!(r["summary"]["loops"].array().is_empty());
+}

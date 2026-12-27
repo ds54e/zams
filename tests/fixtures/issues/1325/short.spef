@@ -1,0 +1,11 @@
+*SPEF "IEEE 1481-1998"
+*DELIMITER :
+*R_UNIT 1 OHM
+*C_UNIT 1 FF
+*D_NET vdd 0
+*CONN
+*P vdd I
+*I M1:d B
+*RES
+1 vdd M1:d 1
+*END

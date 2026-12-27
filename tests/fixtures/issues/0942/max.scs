@@ -1,0 +1,7 @@
+simulator lang=spectre
+parameters amb=temp unused=max(1,0)
+v1 (t 0) vsource dc=amb*1m
+r1 (t 0) resistor r=1k
+o1 options temp=77
+d1 dc
+save t

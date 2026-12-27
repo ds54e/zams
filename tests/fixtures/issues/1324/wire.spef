@@ -1,0 +1,16 @@
+*SPEF "IEEE 1481-1998"
+*DESIGN "host"
+*DIVIDER /
+*DELIMITER :
+*C_UNIT 1 PF
+*R_UNIT 1 OHM
+*D_NET d 0
+*CONN
+*I R3:2 B
+*I C3:1 B
+*I E1:cn I
+*RES
+1 d R3:2 1
+2 d C3:1 1
+3 d E1:cn 1
+*END

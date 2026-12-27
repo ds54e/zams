@@ -64,11 +64,6 @@ pub(crate) fn lower_card(
             inputs.insert(path);
             return Ok(Some(sources));
         }
-        name if name.starts_with(['v', 'i']) && args.to_ascii_lowercase().contains("pat") => {
-            if let Some(text) = pat(&line.text).map_err(|e| located(line, e))? {
-                line.text = text;
-            }
-        }
         ".biaschk" => line.text = format!(".assert {args}"),
         ".lstb" => {
             let (args, mode) = take_scalar_option(args, "mode")?;
@@ -191,37 +186,6 @@ pub(crate) fn pattern(
         write!(wave, " r={wrap} td={delay}")?;
     }
     Ok(wave)
-}
-
-fn pat(text: &str) -> Result<Option<String>> {
-    use crate::expr::scalar;
-    let mut words = text.splitn(2, |c: char| c.is_whitespace());
-    let name = words.next().unwrap();
-    let (a, tail) = split(words.next().unwrap_or("").trim());
-    let (b, args) = split(tail);
-    if !args.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("pat")) {
-        return Ok(None);
-    }
-    let fields = args[3..]
-        .trim()
-        .trim_matches(['(', ')'])
-        .split(|c: char| c.is_whitespace() || c == ',')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>();
-    let [high, low, delay, rise, fall, period, pattern_bits] = fields[..] else {
-        return Err("expected PAT high low delay rise fall period bBITS".into());
-    };
-    let bits = pattern_bits.trim_start_matches(['b', 'B']);
-    let wave = pattern(
-        bits.as_bytes(),
-        [scalar(low)?, scalar(high)?],
-        scalar(delay)?,
-        scalar(period)?,
-        scalar(rise)?,
-        scalar(fall)?,
-        false,
-    )?;
-    Ok(Some(format!("{name} {a} {b} {wave}")))
 }
 
 fn vector(path: &std::path::Path) -> Result<Vec<zams_solve::SpiceLine>> {

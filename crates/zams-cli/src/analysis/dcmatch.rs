@@ -24,8 +24,11 @@ signed shares of variance in the declared mismatch coordinates.
   --h VALUE             Elaboration half-step in standard deviations (default 0.001)
 Each draw row reports the nominal output, total variance and sigma, signed sensitivity,
 and variance contribution. Reused draws move all dependent device parameters together.
-Physical axes include resistances, independent DC sources, SIN offsets, diode Is/Vt (including model Is/N), and real
-OSDI instance and model parameters. Draws affecting Spectre MOS1 parameters use paired solves.
+Physical axes include resistances, controlled gains, independent DC sources, SIN offsets,
+diode Is/Vt (including model Is/N) and Rs, switch Ron/Roff, and real OSDI instance
+and model parameters.
+Capacitance, inductance, mutual coupling and diode charge have zero DC sensitivity.
+Draws affecting Spectre MOS1 parameters use paired solves.
 Both perturbations must preserve the selected bins, connectivity, and native node topology.";
 
 // OSDI's insertion order is the flattened deck order. Model perturbations
@@ -74,7 +77,9 @@ impl Axis {
             }
         } else {
             for [key, _] in &args[position + 1..] {
-                marker.set_param_numeric(scope, key, 1.)?;
+                if !crate::native::instance_temperature(&card.model_type, key) {
+                    marker.set_param_numeric(scope, key, 1.)?;
+                }
             }
         }
         Ok((marker.get_real_param(scope, name)? == 0.).then(|| {
@@ -165,6 +170,7 @@ fn changes(
     hz: Option<f64>,
 ) -> Result<Changes> {
     let dynamic = command != "dcmatch";
+    let gain_supported = matches!(command, "acmatch" | "stbmatch" | "hbmatch");
     let mut drives = Vec::new();
     let elements = center.elements();
     if elements.len() != side.elements().len() || center.libraries != side.libraries {
@@ -210,22 +216,12 @@ fn changes(
             }
             changes.paired = true;
         }
-        let (name, value, shifted, supported) = match (a, b) {
-            (Linear { name, gain, .. }, Linear { gain: shifted, .. }) => (
-                name,
-                gain,
-                shifted,
-                matches!(command, "acmatch" | "stbmatch" | "hbmatch"),
-            ),
-            (Mutual(name, _, _, k), Mutual(_, _, _, shifted)) => {
-                (name, k, shifted, command == "hbmatch")
-            }
+        let (name, value, shifted) = match (a, b) {
+            (Linear { name, gain, .. }, Linear { gain: shifted, .. }) => (name, gain, shifted),
+            (Mutual(name, _, _, k), Mutual(_, _, _, shifted)) if dynamic => (name, k, shifted),
             _ => continue,
         };
         if value != shifted {
-            if !supported {
-                return Err(format!("unsupported mismatch auxiliary device gain at {name}").into());
-            }
             changes
                 .axes
                 .insert(Axis::Primitive(name.clone()), (*value, *shifted));
@@ -246,6 +242,18 @@ fn changes(
             || e.args.len() != f.args.len()
         {
             return Err(topology().into());
+        }
+        // Independent current arguments already include M. Other parallel
+        // copies affect the whole device law, with no primitive M axis.
+        if e.multiplier != f.multiplier && e.kind != 'i' {
+            if !matches!(command, "dcmatch" | "acmatch" | "tranmatch") {
+                return Err(format!(
+                    "unsupported multiplier variation at {} for {command}",
+                    e.name
+                )
+                .into());
+            }
+            changes.paired = true;
         }
         if hz.is_some() && e.ac != f.ac {
             let (Some(_), Some(_)) = (e.ac, f.ac) else {
@@ -323,10 +331,43 @@ fn changes(
                     return Err(topology().into());
                 }
                 if a[1] != b[1] {
-                    record(native(false, i), scalar(&a[1])?, scalar(&b[1])?);
+                    // A temperature draw changes setup itself. There is no
+                    // descriptor slot to perturb on the nominal instance.
+                    if crate::native::instance_temperature(&model.model_type, &a[0]) {
+                        if !matches!(command, "dcmatch" | "acmatch" | "tranmatch") {
+                            return Err(
+                                format!("unsupported temperature draw for {command}").into()
+                            );
+                        }
+                        changes.paired = true;
+                    } else {
+                        record(native(false, i), scalar(&a[1])?, scalar(&b[1])?);
+                    }
                 }
             }
             instance += 1;
+            continue;
+        }
+        if e.kind == 's' {
+            // Inline switches have four numeric fields. A named model and
+            // its optional initial state must stay fixed. Use the same
+            // effective parallel resistances as the switch stamp in both cases.
+            if args.len() != 4 && args != &f.args {
+                return Err(topology().into());
+            }
+            let model = center.switch_model(e)?;
+            let other = side.switch_model(f)?;
+            for ((key, a), (_, b)) in model.numeric.into_iter().zip(other.numeric) {
+                if a == b {
+                    continue;
+                }
+                if !matches!(key.as_str(), "ron" | "roff") {
+                    return Err(format!("unsupported model variation {key} at {}", e.name).into());
+                }
+                // The transient tape has no switch resistance axis.
+                changes.paired |= command == "tranmatch";
+                record(Axis::Primitive(format!("{}.{key}", e.name)), a, b);
+            }
             continue;
         }
         if let Some(model) = args.first().and_then(|n| center.models.get(n)) {
@@ -346,8 +387,13 @@ fn changes(
                     continue;
                 }
                 let (field, scale) = match (e.kind, model.model_type.as_str(), key.as_str()) {
-                    ('d', "d", "is") => ("is", 1.),
-                    ('d', "d", k @ ("cjo" | "vj" | "m")) if dynamic => (k, 1.),
+                    ('d', "d", k @ ("is" | "rs")) => (k, 1.),
+                    ('d', "d", k @ ("cjo" | "vj" | "m")) => {
+                        if !dynamic {
+                            continue;
+                        }
+                        (k, 1.)
+                    }
                     ('d', "d", "n") => {
                         // The solver differentiates nominal Vt. Its diode stamp then
                         // scales both Vt and Is to the operating temperature.
@@ -382,8 +428,23 @@ fn changes(
             .filter(|(_, (a, b))| a != b)
         {
             let parameter = match e.kind {
-                'c' | 'l' if dynamic && args.len() == 1 => e.name.clone(),
-                'r' if args.len() == 1 => e.name.clone(),
+                // Storage has no DC stamp. Leave the draw column present
+                // so shared resistive loadings and correlations still apply.
+                'c' | 'l' if i == 0 && (args.len() == 1 || e.kind == 'l') => {
+                    if !dynamic {
+                        continue;
+                    }
+                    e.name.clone()
+                }
+                // A positional value or model can precede key/value pairs.
+                // Only the resistance itself may change on this axis.
+                'r' if (args.len() - i) % 2 == 1 && (i == 0 || args[i - 1] == "r") => {
+                    e.name.clone()
+                }
+                'v' | 'i' if command == "tranmatch" && combined_sine(args) && i == 1 => continue,
+                'e' | 'g' if gain_supported && args.len() == 1 => e.name.clone(),
+                // F/H retain the controlling branch as their first argument.
+                'f' | 'h' if gain_supported && args.len() == 2 && i == 1 => e.name.clone(),
                 'v' | 'i' if args.len() == 1 || (args[0] == "dc" && i == 1) => {
                     format!("{}.dc", e.name)
                 }
@@ -418,7 +479,14 @@ fn changes(
                     .into())
                 }
             };
-            record(Axis::Primitive(parameter), scalar(a)?, scalar(b)?);
+            let (mut a, mut b) = (scalar(a)?, scalar(b)?);
+            // Scalar R arguments are R/M, but the hierarchy retains M
+            // when the solver differentiates the per-copy resistance.
+            if e.kind == 'r' && args.len() == 1 {
+                a *= e.multiplier;
+                b *= f.multiplier;
+            }
+            record(Axis::Primitive(parameter), a, b);
         }
     }
     if let Some(hz) = hz.filter(|_| !drives.is_empty()) {
@@ -495,20 +563,14 @@ fn centered_slope(hi: f64, lo: f64, h: f64) -> f64 {
     }
 }
 
-// A combined source is lowered to just its bias or just its waveform by
-// the front end. Bind the complementary view with the same frozen draws
-// so both operands are available, including inside parameterized cells.
-fn complementary_analysis(deck: &LoadedDeck, command: &str) -> Option<&'static str> {
-    if command == "tranmatch" {
-        return deck
-            .elements()
-            .iter()
-            .any(|e| matches!(e.kind, 'v' | 'i') && e.args.first().is_some_and(|v| v == "sin"))
-            .then_some("dc");
-    }
-    if command == "hbmatch" {
-        return None;
-    }
+// Bias analyses still validate the hidden waveform with the same frozen
+// draws. Transient and HB already see the waveform selected by the parser.
+fn waveform_analysis<'a>(deck: &LoadedDeck, command: &'a str) -> Option<&'a str> {
+    let analysis = match command {
+        "dcmatch" | "acmatch" => command,
+        "stbmatch" => "stb",
+        _ => return None,
+    };
     // Skip a second elaboration for ordinary DC-only decks. Translated
     // Spectre locations are virtual, so use the original input when known.
     // Only the parser determines whether a candidate actually has a wave.
@@ -521,7 +583,7 @@ fn complementary_analysis(deck: &LoadedDeck, command: &str) -> Option<&'static s
         match &source.location {
             Some(loc) if loc.file.is_absolute() => files.insert(loc.file.as_ref()),
             _ if deck.inputs.len() == 1 => files.insert(deck.inputs.first()?.as_path()),
-            _ => return Some("tran"),
+            _ => return Some(analysis),
         };
     }
     files
@@ -532,33 +594,28 @@ fn complementary_analysis(deck: &LoadedDeck, command: &str) -> Option<&'static s
                 text.contains("sin") || text.contains("pulse") || text.contains("pwl")
             })
         })
-        .then_some("tran")
+        .then_some(analysis)
 }
 
 // Compare only the hidden source operands. Keep the selected analysis,
 // sweep, device models and all other elements from the original plan.
 type HiddenWaves = BTreeMap<String, Vec<String>>;
 
-fn bind_sources(deck: &mut LoadedDeck, other: &LoadedDeck, transient: bool) -> Result<HiddenWaves> {
-    let (bias, waves) = if transient {
-        (other, &*deck)
-    } else {
-        (&*deck, other)
-    };
+fn hidden_waves(bias: &LoadedDeck, waves: &LoadedDeck) -> Result<HiddenWaves> {
     let biases: BTreeMap<_, _> = bias
         .elements()
         .iter()
         .filter(|e| matches!(e.kind, 'v' | 'i'))
-        .filter_map(|e| crate::deck::dc_source_value(&e.args).map(|v| (&e.name, (e, v))))
+        .filter(|e| crate::deck::dc_source_value(&e.args).is_some())
+        .map(|e| (&e.name, e))
         .collect();
     let mut hidden = HiddenWaves::new();
-    let mut initial = Vec::new();
     for wave in waves
         .elements()
         .iter()
         .filter(|e| matches!(e.kind, 'v' | 'i'))
     {
-        let Some(&(e, value)) = biases.get(&wave.name) else {
+        let Some(&e) = biases.get(&wave.name) else {
             continue;
         };
         if !matches!(
@@ -570,23 +627,104 @@ fn bind_sources(deck: &mut LoadedDeck, other: &LoadedDeck, transient: bool) -> R
         if wave.nodes != e.nodes || wave.location != e.location {
             return Err(format!("inconsistent DC and transient source {}", e.name).into());
         }
-        if transient {
-            if wave.args[0] == "sin" {
-                initial.push((wave.name.clone(), value / wave.multiplier));
-            }
-        } else {
-            // Only VO may vary behind an explicit DC bias.
-            let mut args = wave.args.clone();
-            if args[0] == "sin" {
-                args.remove(1);
-            }
-            hidden.insert(wave.name.clone(), args);
+        // Only VO may vary behind an explicit DC bias.
+        let mut args = wave.args.clone();
+        if args[0] == "sin" {
+            args.remove(1);
         }
-    }
-    for (name, bias) in initial {
-        deck.base.set_dc_source(&name, bias)?;
+        hidden.insert(wave.name.clone(), args);
     }
     Ok(hidden)
+}
+
+// A guard depending on an outer .step can select a different .dc card
+// at each corner. Such a sweep is known only after the corner is bound.
+// Replay it with a scalar temperature, keeping the original bias order.
+pub(super) fn conditional_temperature(
+    deck: &LoadedDeck,
+    readout: Readout<'_>,
+    table: &mut Table,
+    workers: usize,
+) -> Result<()> {
+    let point = table.run;
+    let mut at = |temp: f64, outer: Option<f64>| -> Result<()> {
+        let mut flags = readout.flags.clone();
+        flags.insert("--temp".into(), temp.to_string());
+        let (cards, rc) = crate::deck::load_inputs(
+            Path::new(required(&flags, "--netlist")?),
+            &flags,
+            false,
+            Some("dcmatch"),
+        )?;
+        let mut plan = DeckPlan::with_grid_ledger(
+            &cards,
+            &flags,
+            rc,
+            Some(&DrawLedger::default()),
+            "dcmatch",
+        )?;
+        plan.line_domain = deck.line_domain;
+        let elaborate = |side: &DrawLedger| -> Result<_> {
+            let mut d = plan.frozen_point(point, side, &plan.models)?;
+            if d.coordinates != deck.coordinates
+                || d.dc != deck.dc
+                || d.dc2 != deck.dc2
+                || d.dc_list != deck.dc_list
+            {
+                return Err("temperature or draw changes the selected DC sweep grid".into());
+            }
+            // Only the independent inner source, if any, still needs a sweep.
+            if let Some(list) = &mut d.dc_list {
+                list.values = vec![temp];
+            }
+            for axis in [&mut d.base.dc, &mut d.base.dc2].into_iter().flatten() {
+                if axis.source.eq_ignore_ascii_case("temp") {
+                    axis.start = temp;
+                    axis.stop = temp;
+                } else if let Some(y) = outer {
+                    axis.start = y;
+                    axis.stop = y;
+                }
+            }
+            Ok(d)
+        };
+        let ledger = DrawLedger::default();
+        let mut d = elaborate(&ledger)?;
+        crate::soa::check_assertions(&d, crate::soa::Scope::Point(point))?;
+        run(
+            &mut d,
+            ledger,
+            Readout {
+                flags: &flags,
+                ..readout
+            },
+            table,
+            workers,
+            elaborate,
+        )
+    };
+    match dc_sweep(deck, readout.flags)? {
+        Some(SourceSweep::Single { values, .. }) => {
+            for t in values {
+                at(t, None)?;
+            }
+        }
+        Some(SourceSweep::Nested { inner, outer }) if inner.source.eq_ignore_ascii_case("temp") => {
+            let temps = inner.values()?;
+            for y in outer.values()? {
+                for &t in &temps {
+                    at(t, Some(y))?;
+                }
+            }
+        }
+        Some(SourceSweep::Nested { outer, .. }) => {
+            for t in outer.values()? {
+                at(t, None)?;
+            }
+        }
+        None => return Err("missing temperature sweep".into()),
+    }
+    Ok(())
 }
 
 pub(super) fn run(
@@ -634,18 +772,25 @@ pub(super) fn run(
         return Err("--h must be positive".into());
     }
     let command = readout.command;
+    // Front-end reductions use effective ohms. For multipliers retained by
+    // the solver, changes() restores the corresponding per-copy coordinate.
+    deck.rf.resistor_nominals.clear();
     if command == "tranmatch" && deck.uic {
         return Err("tranmatch requires DC initialization and does not support UIC".into());
     }
     let point = table.run;
-    let inputs = complementary_analysis(deck, command)
-        .map(|kind| {
-            crate::deck::load_inputs(
+    let inputs = waveform_analysis(deck, command)
+        .map(|kind| -> Result<_> {
+            let (mut cards, rc) = crate::deck::load_waveform_inputs(
                 Path::new(required(flags, "--netlist")?),
                 flags,
-                false,
-                Some(kind),
-            )
+                kind,
+            )?;
+            // The complementary waveform must use the same rebuilt DC grid.
+            if table.rebuilt_dc != [None, None] {
+                cards.invocation.command = Some("dcmatch");
+            }
+            Ok((cards, rc))
         })
         .transpose()?;
     let plan = inputs
@@ -654,15 +799,22 @@ pub(super) fn run(
             DeckPlan::with_grid_ledger(cards, flags, rc.clone(), Some(&DrawLedger::default()), "dc")
         })
         .transpose()?;
-    let bind = |d: &mut LoadedDeck, side: &DrawLedger| -> Result<HiddenWaves> {
+    let bind = |d: &LoadedDeck, side: &DrawLedger| -> Result<HiddenWaves> {
         let Some(plan) = &plan else {
             return Ok(HiddenWaves::new());
         };
         let other = plan.frozen_point(point, side, &plan.models)?;
-        bind_sources(d, &other, command == "tranmatch")
+        hidden_waves(d, &other)
     };
     let hidden = bind(deck, &ledger)?;
-    let startup = command == "tranmatch" && deck.elements().iter().any(|e| combined_sine(&e.args));
+    // The startup adjoint cannot reverse the coupled flux projection.
+    // Differentiate the complete trajectory for each active draw, since
+    // even a load change can affect both winding currents at startup.
+    let coupled_start = command == "tranmatch"
+        && deck
+            .extra
+            .iter()
+            .any(|(e, _)| matches!(e, crate::devices::Extra::Mutual(..)));
     // Native DC axes live inside a deck point. Clamp the swept sources on
     // both sides of every draw so their original cards contribute no loading.
     // A caller requesting one bias has already set all source values.
@@ -754,7 +906,7 @@ pub(super) fn run(
             DrawLedger::batch(ids, delta)
         };
         let mut shifted = elaborate(&side)?;
-        let other = bind(&mut shifted, &side)?;
+        let other = bind(&shifted, &side)?;
         if let Some(name) = other
             .keys()
             .chain(hidden.keys())
@@ -803,7 +955,7 @@ pub(super) fn run(
             return Err("draw changes transient mesh or initial conditions".into());
         }
         let mut delta = changes(deck, &shifted, &layouts, command, drive_hz)?;
-        delta.paired |= startup;
+        delta.paired |= coupled_start && !delta.axes.is_empty();
         if let Some(grid) = &dc {
             // A sweep replaces the card bias but retains M. A zero
             // start hides multiplier changes in the clamped source.
@@ -819,9 +971,14 @@ pub(super) fn run(
         }
         Ok((delta, shifted))
     };
-    let sides = |i: usize| -> std::result::Result<_, String> {
+    let sides = |i: usize| -> std::result::Result<_, (crate::Exit, String)> {
         let label = ordered[i].1;
-        let context = |e| format!("mismatch draw {label}: {e}");
+        let context = |e: Box<dyn std::error::Error>| {
+            (
+                crate::outcome::classify(e.as_ref()),
+                format!("mismatch draw {label}: {e}"),
+            )
+        };
         let (minus, lo) = perturb(&[i], -h).map_err(context)?;
         let (plus, hi) = perturb(&[i], h).map_err(context)?;
         if !minus.paired && !plus.paired {
@@ -953,13 +1110,21 @@ pub(super) fn run(
             // Paired solves, topology errors and ambiguous ownership need
             // the complete single-draw path (including its diagnostics).
             for &i in group {
-                rows.push((i, sides(i)?));
+                // Preserve the exit classification across workers, including
+                // a missing measurement on either side of a paired solve.
+                match sides(i) {
+                    Ok(pair) => rows.push((i, pair)),
+                    Err(e) => return Ok(Err(e)),
+                }
             }
         }
-        Ok::<_, String>(rows)
+        Ok(Ok(rows))
     })?;
+    let mut rows = Vec::new();
+    for batch in batches {
+        rows.extend(batch.map_err(|(exit, message)| exit.error(message))?);
+    }
     let c = nominal.unwrap_or_else(|| deck.circuit())?;
-    let mut rows: Vec<_> = batches.into_iter().flatten().collect();
     rows.sort_unstable_by_key(|r| r.0);
     let (mut sides, paired): (Vec<_>, Vec<_>) = rows.into_iter().map(|r| r.1).unzip();
     if let Some(hz) = drive_hz {
@@ -1046,9 +1211,12 @@ pub(super) fn run(
         let output = deck.resolve_pair(readout.probe, &c)?;
         return acmatch::report(&c, output, &grid, draws, ratio, workers, table);
     }
+    let [outer, inner] = table.rebuilt_dc;
     let axes: &[&str] = match &dc {
         Some(SourceSweep::Nested { .. }) => &NESTED_COLUMNS,
+        _ if outer.is_some() => &NESTED_COLUMNS,
         Some(SourceSweep::Single { label, .. }) => &[label],
+        None if inner.is_some() => &["source_value"],
         None => &[],
     };
     if draws.rank.is_some() {
@@ -1072,20 +1240,15 @@ pub(super) fn run(
     let mut point = 0;
     scalar_points(deck, dc.as_ref(), Some(c), |d, mut bias, y, x| {
         table.prefix.truncate(prefix);
-        for value in [y, x].into_iter().flatten() {
+        for value in [y.or(outer), x.or(inner)].into_iter().flatten() {
             table
                 .prefix
                 .push_str(&table.screening_fields([Some(value)]));
             table.prefix.push(',');
         }
-        // The adjoint settles a private clone. In a switch sweep,
-        // settle the original too so the next bias inherits its switch bits.
-        // Empty projections already settle the original in operating_value.
-        if x.is_some()
-            && !draws.parameters.is_empty()
-            && !bias.circuit.switch_state_snapshot().is_empty()
-        {
-            bias.settle(None)?;
+        // Empty and fully paired projections continue in operating_value.
+        if x.is_some() && !draws.parameters.is_empty() {
+            bias.prepare_adjoint(d)?;
         }
         scalar_report(d, bias, readout, &draws, workers, table, point)?;
         point += 1;
@@ -1107,6 +1270,29 @@ struct ScalarPoint<'a> {
 }
 
 impl ScalarPoint<'_> {
+    fn prepare_adjoint(&mut self, deck: &LoadedDeck) -> Result<()> {
+        let traits = self.circuit.traits();
+        let nonlinear = traits.nl_static || traits.nl_charge || traits.osdi;
+        if !nonlinear && self.circuit.switch_state_snapshot().is_empty() {
+            return Ok(());
+        }
+        let continuing = self.seed.solution.is_some();
+        self.settle(None)?;
+        if continuing && nonlinear {
+            // The adjoint solves a private OP without a guess argument. Give
+            // it the accepted branch as voltage hints. Nodesets are released
+            // before linearization and never become constraints on the probe.
+            let mut builder = deck.builder()?;
+            let x = self.seed.solution.as_ref().unwrap();
+            for (name, node) in self.circuit.named_nodes() {
+                builder.nodeset(name, x[node.0]);
+            }
+            self.circuit = deck.finish_circuit(builder)?;
+            self.circuit.seed_switch_state(&self.seed.switches)?;
+        }
+        Ok(())
+    }
+
     fn settle(&mut self, bias: Option<(&str, f64)>) -> Result<&[f64]> {
         if self.seed.solution.is_some() {
             self.circuit.seed_switch_state(&self.seed.switches)?;
@@ -1176,9 +1362,7 @@ fn transient_measure(
     use zams_solve::adjoint::AdjointTape;
     let flags = readout.flags;
     let draws = draws.filter(|d| !d.parameters.is_empty());
-    let startup = deck.elements().iter().any(|e| combined_sine(&e.args));
-    let timing = flags.contains_key("--threshold");
-    if timing && !startup {
+    if flags.contains_key("--threshold") {
         let params = draws.map_or(&[][..], |d| d.parameters.as_slice());
         let t = tranmatch::measure(deck, c, readout, params, workers)?;
         return Ok((
@@ -1188,70 +1372,36 @@ fn transient_measure(
                 .transpose()?,
         ));
     }
-    if !timing
-        && flags.keys().any(|k| {
-            k.starts_with("--trigger") || matches!(k.as_str(), "--direction" | "--occurrence")
-        })
+    if flags
+        .keys()
+        .any(|k| k.starts_with("--trigger") || matches!(k.as_str(), "--direction" | "--occurrence"))
     {
         return Err("crossing options require --threshold".into());
     }
-    let probe = |expr: &str| tranmatch::voltage_probe(deck, &c, expr);
-    let target = probe(readout.probe)?;
-    let trigger = flags.get("--trigger").map(|e| probe(e)).transpose()?;
-    let (mut sim, resistances, stop) = tranmatch::start(deck, c, startup, workers)?;
-    if !timing && draws.is_none() {
+    let target = tranmatch::voltage_probe(deck, &c, readout.probe)?;
+    let (mut sim, resistances, stop) = tranmatch::start(deck, c, workers)?;
+    let Some(draws) = draws else {
         resistances.advance(&mut sim, stop)?;
         return Ok((voltage_difference(&sim.x, target), None));
-    }
+    };
     let tape = AdjointTape::record(&mut sim, stop)?;
-    if timing {
-        // Startup jumps are differentiated by the paired solves above.
-        let crossing = |nodes, prefix: &str| {
-            tranmatch::crossing(flags, nodes, prefix, || {
-                let key = format!("{prefix}threshold");
-                super::scalar(
-                    flags,
-                    if flags.contains_key(&key) {
-                        &key
-                    } else {
-                        "--threshold"
-                    },
-                )
-            })
-        };
-        let target = crossing(target, "--")?;
-        let t = match trigger {
-            Some(nodes) => {
-                tape.delay_gradient(&crossing(nodes, "--trigger-")?, &target, &[], workers)?
-            }
-            None if flags.keys().any(|k| k.starts_with("--trigger-")) => {
-                return Err("trigger options require --trigger".into())
-            }
-            None => tape.crossing_gradient(&target, &[], workers)?,
-        };
-        return Ok((t.time, None));
-    }
     let (p, n) = target;
     let value = voltage_difference(&sim.x, (p, n));
-    let result = draws
-        .map(|d| {
-            let mut objective = vec![vec![0.; sim.x.len()]; tape.samples().len()];
-            let last = objective.last_mut().unwrap();
-            for (node, weight) in [(p, 1.), (n, -1.)] {
-                if node != zams_solve::GROUND {
-                    last[node.0] += weight;
-                }
-            }
-            tape.mismatch_projected(
-                &objective,
-                &d.parameters,
-                &d.columns,
-                d.correlation.as_deref(),
-                workers,
-            )
-        })
-        .transpose()?;
-    Ok((value, result))
+    let mut objective = vec![vec![0.; sim.x.len()]; tape.samples().len()];
+    let last = objective.last_mut().unwrap();
+    for (node, weight) in [(p, 1.), (n, -1.)] {
+        if node != zams_solve::GROUND {
+            last[node.0] += weight;
+        }
+    }
+    let result = tape.mismatch_projected(
+        &objective,
+        &draws.parameters,
+        &draws.columns,
+        draws.correlation.as_deref(),
+        workers,
+    )?;
+    Ok((value, Some(result)))
 }
 
 fn scalar_report(

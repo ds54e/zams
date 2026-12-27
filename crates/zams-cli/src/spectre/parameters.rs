@@ -4,15 +4,8 @@ use crate::Result;
 use std::collections::BTreeMap;
 use zams_solve::SourceLine;
 
-pub(super) fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.$!:#[]".contains(&b))
-}
-
 pub(super) fn check_name(name: &str) -> Result<()> {
-    if !valid_name(name) {
+    if !zams_solve::SpiceTemplate::spectre_parameter_name(name) {
         return Err(format!("invalid parameter assignment at {name:?}").into());
     }
     Ok(())

@@ -313,6 +313,14 @@ impl Cache {
 }
 
 impl Bound {
+    pub(crate) fn terminals(&self) -> (&str, &[String]) {
+        (&self.name, &self.pins)
+    }
+
+    pub(crate) fn channel_name(&self) -> Option<&str> {
+        (!self.network.lumped).then_some(&self.name)
+    }
+
     // All points in a draw share the fit cache. A changed impedance,
     // port order or Touchstone payload cannot be a fixed HB coefficient.
     pub fn same_network(&self, other: &Self) -> bool {

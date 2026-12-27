@@ -1,0 +1,18 @@
+simulator lang=spectre
+statistics {
+  mismatch { vary dvt dist=gauss std=5m }
+}
+model nch mos1 type=n vto=0.5 kp=200u
+subckt core (d g s b)
+parameters shift=0
+vs (gi g) vsource dc=-shift
+m1 (d gi s b) nch w=10u l=1u
+ends core
+subckt nmos_mm (d g s b)
+parameters dvt=0
+c (d g s b) core shift=dvt
+ends nmos_mm
+vdd (vdd 0) vsource dc=1.8
+i1 (vdd g) isource dc=50u
+x1 (g g 0 0) nmos_mm
+op1 dc

@@ -97,12 +97,13 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
         outcome::report().threads = Some(1);
     }
     let mut options = periodic::autonomous::Options::parse(&flags)?;
-    if let Some(n) = flags.get("--intervals") {
-        options.intervals = crate::integer(n)?;
-    }
-    if options.intervals < 2 {
+    let intervals = flags
+        .get("--intervals")
+        .map_or(Ok(128), |n| crate::integer(n))?;
+    if intervals < 2 {
         return Err("--intervals must be at least 2".into());
     }
+    options.intervals = Some(intervals);
     if !matches!(options.probe, Probe::Voltage(_)) {
         return Err("osc --sens requires a voltage probe".into());
     }
@@ -149,7 +150,7 @@ fn differentiate(
     let swing = periodic::autonomous::swing(&orbit, probe);
     let checks = deck.resistances(&circuit)?;
     let mut sim = Simulator::new(circuit, config, vec![], false)?;
-    let mut intervals = options.intervals;
+    let mut intervals = orbit.samples().count() / 2;
     // Match the closure tolerances used by autonomous::Options on each mesh.
     let section = |intervals, period, v_cross| {
         let precision = (128. / intervals as f64).powi(3).max(0.01);

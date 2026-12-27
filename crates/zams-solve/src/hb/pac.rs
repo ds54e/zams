@@ -350,6 +350,7 @@ impl Circuit {
         if !local.osdi_periodic_memoryless() {
             return Err(error("HB conversion requires memoryless OSDI instances"));
         }
+        local.hb_check_osdi_time(f0, |i| orbit.harmonics[0][i].re)?;
         local.hb_instantaneous();
         if matches!(analysis, SidebandAnalysis::Probe | SidebandAnalysis::Scattering) {
             // Callers can supply or edit Fourier coefficients directly.

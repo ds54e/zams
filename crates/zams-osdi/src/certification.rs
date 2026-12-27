@@ -456,9 +456,11 @@ impl QualificationCache {
 
 impl OsdiArena {
     pub(super) fn qualification_witness(&mut self) -> Result<f64> {
-        WITNESS.with(|slot| match slot.try_borrow_mut() {
-            Ok(mut scratch) => self.witness(&mut scratch),
-            Err(_) => self.witness(&mut WitnessScratch::default()),
+        self.with_probe(|arena| {
+            WITNESS.with(|slot| match slot.try_borrow_mut() {
+                Ok(mut scratch) => arena.witness(&mut scratch),
+                Err(_) => arena.witness(&mut WitnessScratch::default()),
+            })
         })
     }
 

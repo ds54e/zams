@@ -1,0 +1,5 @@
+EXP pulse
+V1 a 0 EXP(0 1 980n 1n 1020n 1n)
+R1 a 0 1k
+.tran 250n 2u
+.end

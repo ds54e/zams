@@ -245,13 +245,15 @@ fn compare_grids(b: &Bench, adaptive: &str, stop: usize) {
     let times = column(&mut mesh, "time_s");
     assert_eq!(times.first(), Some(&0.));
     assert_eq!(times.last(), Some(&(stop as f64 * 1e-12)));
-    assert!(times.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(times.windows(2).all(|pair| pair[0] <= pair[1]));
+    assert!(times.windows(3).all(|triple| triple[0] < triple[2]));
     let common: Vec<_> = times
         .iter()
         .enumerate()
         .filter_map(|(i, &t)| {
             let ps = (t / 1e-12).round() as usize;
-            (ps as f64 * 1e-12 == t).then_some((i, ps))
+            // The uniform grid samples the settled side of a drive edge.
+            (ps as f64 * 1e-12 == t && times.get(i + 1) != Some(&t)).then_some((i, ps))
         })
         .collect();
     assert!(common.len() > 2 && common.len() < times.len());

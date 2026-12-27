@@ -1,0 +1,8 @@
+simulator lang=spectre
+parameters rl=1k
+v1 (in 0) vsource type=sine ampl=1 freq=1M
+r1 (in out) resistor r=1k
+r2 (out 0) resistor r=rl
+op1 pss fund=1M harms=2
+a1 alter param=rl value=3k
+op2 pss fund=1M harms=2

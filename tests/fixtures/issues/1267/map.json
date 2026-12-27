@@ -1,0 +1,2 @@
+{"schema_version":3,"structure":{"settings":{"vdd":1.0},
+ "ports":{"a2d":[{"port":"d","node":"b"}],"d2a":[{"port":"q","node":"q"}]}}}

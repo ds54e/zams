@@ -1,0 +1,9 @@
+simulator lang=spectre
+Vck (ck 0) vsource type=sine ampl=1 freq=1M
+Rck (ck 0) resistor r=1k
+Vlo (lo 0) vsource type=sine dc=0 ampl=1 freq=1M
+Rn (n 0) resistor r=1k
+B1 (out 0) bsource v=v(n)*v(lo)
+save lo
+h1 hb fund=1M harms=4
+n1 (out 0) hbnoise freq=1k

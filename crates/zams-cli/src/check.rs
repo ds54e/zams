@@ -69,6 +69,7 @@ The two modes above accept --incremental --cache-dir DIR [--prefix-time SEC] [--
   --slew-min SEC --slew-max SEC  10–90% transition limits (0 to 10n).
   --vdd V       Full swing for slew (default highest source level).
   --node NAME   Limit high impedance, capacitance and slew checks to this node.
+  --parasitics FILE  Include SPEF or DSPF wiring in ERC connectivity and simulation.
        zams check --sta-paths FILE.json [--min-paths N] [--sdf FILE] [--threads N]
                   [--max-step SEC] [--stop SEC] [--json] [--osdi PATH]
   Compare frozen OpenSTA paths with standalone ngspice. Emit zams.sta_paths/1.
@@ -511,17 +512,25 @@ impl Header {
     fn read(csv: &mut impl BufRead, analysis: Analysis) -> Result<Self> {
         let mut line = String::new();
         csv.read_line(&mut line)?;
-        let mut axes = header_fields(&line)?;
-        let axis = axes.iter().rposition(|s| match analysis {
-            Analysis::Tran => matches!(s.as_str(), "time_s" | "time"),
-            Analysis::Dc => matches!(
-                s.as_str(),
-                "source_value" | "inner_value" | "sweep" | "sweep_v"
-            ),
-            Analysis::Ac | Analysis::Noise => {
-                matches!(s.as_str(), "frequency_hz" | "freq_hz" | "frequency")
-            }
-        });
+        let mut axes = header_fields(crate::strip_bom(&line))?;
+        if analysis == Analysis::Dc && axes.iter().any(|s| s == OPERATING_POINT) {
+            return Err("reserved operating point coordinate in CSV".into());
+        }
+        let axis = match analysis {
+            Analysis::Tran => axes
+                .iter()
+                .rposition(|s| matches!(s.as_str(), "time_s" | "time")),
+            // Rebuilt DC sweeps and stepped operating points use the actual
+            // sweep names. The last coordinate before the probes varies fastest.
+            Analysis::Dc => axes
+                .iter()
+                .take_while(|s| !s.starts_with("v(") && !s.starts_with("i("))
+                .count()
+                .checked_sub(1),
+            Analysis::Ac | Analysis::Noise => axes
+                .iter()
+                .rposition(|s| matches!(s.as_str(), "frequency_hz" | "freq_hz" | "frequency")),
+        };
         // An unswept DC operating point has no source column. Give
         // both readers a single internal coordinate for comparison.
         let axis = match axis {
@@ -532,14 +541,14 @@ impl Header {
             }
             None => return Err("missing analysis axis in CSV".into()),
         };
-        axes[axis] = match analysis {
-            Analysis::Tran => "time_s",
-            Analysis::Dc if axes[axis] == OPERATING_POINT => OPERATING_POINT,
-            Analysis::Dc if axes[axis] == "inner_value" => "inner_value",
-            Analysis::Dc => "source_value",
-            _ => "frequency_hz",
+        match analysis {
+            Analysis::Tran => axes[axis] = "time_s".into(),
+            Analysis::Dc if matches!(axes[axis].as_str(), "sweep" | "sweep_v") => {
+                axes[axis] = "source_value".into();
+            }
+            Analysis::Dc => (),
+            Analysis::Ac | Analysis::Noise => axes[axis] = "frequency_hz".into(),
         }
-        .into();
         if axis + 1 == axes.len()
             || axes.iter().any(String::is_empty)
             || axes.iter().collect::<BTreeSet<_>>().len() != axes.len()

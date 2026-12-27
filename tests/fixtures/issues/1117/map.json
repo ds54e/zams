@@ -1,0 +1,7 @@
+{
+  "schema_version": 3,
+  "structure": {
+    "settings": {"vdd": "vdd", "rhi": 1, "rlo": 1},
+    "ports": {"d2a": [{"port": "q", "node": "q"}]}
+  }
+}

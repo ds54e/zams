@@ -84,7 +84,8 @@ or IM3 power delivered to RL. IP3 uses the sideband at F2 - 2 F1.
                   Port 2 is a noiseless load. --rs and --rl override deck impedances.
                   DSB uses the signal and image gains at sidebands H and -H.
   --top-k N       With --nf, rank device and input-port noise by sideband.
-  --noise-truncation-tol X  Relative full/half-band PSD tolerance for NF (default 0.01).
+  --noise-truncation-tol X  Relative tolerance for full/half-band NF power differences
+                  and conversion power outside -K..K (default 0.01).
   --start-dbm P   First input power (default -50 dBm, choose a small-signal level)
   --stop-dbm P    Last input power (default +20 dBm)
   --step-db D     Power increment (default 3 dB). P1dB is refined within the bracket.

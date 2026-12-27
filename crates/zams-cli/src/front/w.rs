@@ -80,7 +80,7 @@ pub(super) fn bind(
             Extra::CurrentSwitch {
                 name: scope.name(name),
                 pins: [pins[0], pins[1]].map(|n| scope.node(n, &data.globals)),
-                control: scope.name(pins[2]),
+                control: scope.control_branch(pins[2]),
                 multiplier: scope.multiplier,
                 ron,
                 roff,

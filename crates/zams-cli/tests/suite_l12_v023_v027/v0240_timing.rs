@@ -71,6 +71,132 @@ fn closed_form_rc_two_steps_and_uncertainty() {
 }
 
 #[test]
+fn verified_sweep_matches_each_standalone_setup_check() {
+    if !installed("iverilog") {
+        return;
+    }
+    let b = Bench::new();
+    b.put(
+        "d.sp",
+        include_str!("../../../../tests/fixtures/issues/1349/d.sp"),
+    );
+    b.put(
+        "dut.sv",
+        include_str!("../../../../tests/fixtures/issues/1349/d.sv"),
+    );
+    let map = include_str!("../../../../tests/fixtures/issues/1349/m.json");
+    let flags = ["--tick", "10fs", "--verify-timing", "--sweep"];
+    let sweep = b.cosim(map, "icarus", &flags, 5);
+    assert_eq!(sweep["status"].string(), "INCONCLUSIVE");
+    assert_eq!(sweep["checks"].array().len(), 4);
+    let table = &sweep["runs"].array()[0]["table"];
+    assert_eq!(table["rows"].array().len(), 2);
+    let plain = b.cosim(map, "icarus", &["--tick", "10fs", "--sweep"], 0);
+    let original = &plain["runs"].array()[0]["table"];
+    for (point, rr, exit) in [(0, "rr=1k", 5), (1, "rr=0.98k", 0)] {
+        let single = b.cosim(
+            map,
+            "icarus",
+            &["--tick", "10fs", "--verify-timing", "--set", rr],
+            exit,
+        );
+        for name in ["cap_physical_setup", "cap_wire_setup"] {
+            let expected = check(&single, name);
+            let actual = sweep["checks"]
+                .array()
+                .iter()
+                .find(|c| c["point"].number() == point as f64 && c["name"].string() == name)
+                .unwrap();
+            assert_eq!(actual["status"].string(), expected["status"].string());
+            for key in ["margin", "uncertainty_s"] {
+                assert_eq!(actual[key].number(), expected[key].number());
+            }
+            let col = table["columns"]
+                .array()
+                .iter()
+                .position(|c| c["name"].string() == format!("timing_{name}_uncertainty_s"))
+                .unwrap();
+            assert_eq!(
+                table["rows"].array()[point].at(col),
+                expected["uncertainty_s"].number()
+            );
+        }
+        for i in [1, 2] {
+            let hashes = |t: &Json| {
+                let row = t["rows"].array()[point].array();
+                row[row.len() - i].string().to_owned()
+            };
+            assert_eq!(hashes(table), hashes(original));
+        }
+    }
+    let args = [
+        "cosim",
+        "d.sp",
+        "dut.sv",
+        "--top",
+        "dut",
+        "--connect",
+        "map.json",
+        "--digital-backend",
+        "icarus",
+    ];
+    let args = [&args[..], &flags].concat();
+    let csv = b.run(&args, 5);
+    let rows = std::str::from_utf8(&csv.stdout).unwrap();
+    assert_eq!(rows.lines().count(), 3);
+    assert!(rows.starts_with("rr,point,"));
+    assert!(rows.contains("timing_cap_physical_setup_uncertainty_s"));
+    assert!(
+        String::from_utf8_lossy(&csv.stderr).contains("point 0: cap_physical_setup: INCONCLUSIVE")
+    );
+    let optional = map.replace(
+        r#""setup_ps":116.41"#,
+        r#""setup_ps":116.41,"report_only":true"#,
+    );
+    let report = b.cosim(&optional, "icarus", &flags, 0);
+    assert_eq!(
+        check(&report, "cap_wire_setup")["status"].string(),
+        "INCONCLUSIVE"
+    );
+    for missing in [
+        r#""timing_max_step_ps":500,"#,
+        r#""setup_hold":[{"name":"cap","data":"d","clock":"ck","setup_ps":116.41}]"#,
+    ] {
+        b.put("map.json", &map.replace(missing, ""));
+        let error = b.run(&args, 3);
+        assert!(String::from_utf8_lossy(&error.stderr)
+            .contains("--verify-timing requires checks and structure.timing_max_step_ps"));
+    }
+}
+
+#[test]
+fn issue_964_capture_waits_for_a_valid_level_even_on_a_runt() {
+    if !installed("iverilog") {
+        return;
+    }
+    let b = Bench::new();
+    // The clock reaches 0.6 V at 10 ps. Data leaves the band at 12.2 ps.
+    for data in [
+        "PWL(0 0.5 12p 0.5 13p 1)",
+        "PWL(0 1 8p 1 9p 0.5 12p 0.5 13p 1)",
+        "PWL(0 0 8p 0 9p 0.5 12p 0.5 13p 0)",
+    ] {
+        deck(&b, data, CLOCK);
+        let report = b.cosim(&map(SETUP), "icarus", &[], 1);
+        let setup = check(&report, "test_physical_setup");
+        assert_eq!(setup["status"].string(), "FAIL");
+        ps(&setup["value"], -2.2);
+        ps(&setup["margin"], -3.2);
+    }
+    deck(&b, "0.5", CLOCK);
+    let report = b.cosim(&map(SETUP), "icarus", &[], 5);
+    assert_eq!(
+        check(&report, "test_physical_setup")["reason"].string(),
+        "data in transition at stop"
+    );
+}
+
+#[test]
 fn quiet_no_capture_runt_and_stop_window() {
     if !installed("iverilog") {
         return;

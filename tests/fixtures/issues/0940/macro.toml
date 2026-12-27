@@ -1,0 +1,10 @@
+netlist="cell.sp"
+slews_ps=[200]
+loads_ff=[5]
+settle_ps=3000
+[macro]
+name="INV"
+supplies=["vdd:1"]
+pins=["a:input:vdd","y:output:vdd"]
+states=["0","1"]
+arcs=["a:y:0"]

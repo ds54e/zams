@@ -1,0 +1,8 @@
+simulator lang=spectre
+subckt seg (a b)
+N1 (a 0 b 0) nport file="pad.s2p"
+ends seg
+V1 (s 0) vsource dc=0 mag=1
+RS (s in) resistor r=50
+X1 (in out) seg
+RL (out 0) resistor r=50

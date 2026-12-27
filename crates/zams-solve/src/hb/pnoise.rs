@@ -7,7 +7,7 @@ use super::{
 use crate::circuit::Diode;
 use crate::complex::ComplexSum;
 use crate::device::shot_noise;
-use crate::floquet::NoiseSource;
+use crate::floquet::{NoiseSource, PhaseDiffusion, PhaseResponse};
 use crate::{error, Node, PowerLaw, Result};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -145,6 +145,11 @@ struct NoiseGrid {
     sources: Vec<Vec<NoiseSource>>,
 }
 
+enum Sampling<'a> {
+    Forced(Option<&'a [NoiseGrid; 2]>),
+    Autonomous,
+}
+
 impl Adjoint {
     fn envelope<'a>(
         &'a self,
@@ -167,6 +172,172 @@ impl Adjoint {
                 Self::Sidebands(_) => samples[row.0 * n + i].into(),
             }
         })
+    }
+}
+
+pub(super) fn signed(h: &[Vec<Z>]) -> Vec<Z> {
+    h[1..]
+        .iter()
+        .rev()
+        .flatten()
+        .map(|z| z.conj())
+        .chain(h.iter().flatten().copied())
+        .collect()
+}
+
+impl Band {
+    fn phase_point(self, gain: f64) -> Result<(HbPhaseNoisePoint, Vec<HbNoisePart>)> {
+        let point = HbPhaseNoisePoint::from_psd(
+            HbPhaseNoisePoint::scale_power(self.total()[0][0].re, gain),
+            HbPhaseNoisePoint::scale_power(self.colored.powers()[0], gain),
+        )?;
+        Ok((point, self.parts))
+    }
+}
+
+impl PhaseResponse<'_> {
+    fn band(&self, hz: f64, projection: Projection) -> Result<Band> {
+        if !hz.is_finite() || hz < 0. {
+            return Err(error("expected nonnegative phase noise offset"));
+        }
+        let weights = self.weights(hz)?;
+        self.circuit
+            .project_phase(&self.orbit, hz, projection, weights)
+    }
+
+    /// Linearized spectrum including power laws and optional fractional-frequency parts.
+    pub fn phase_noise_at(
+        &self,
+        hz: f64,
+        ranked: bool,
+    ) -> Result<(HbPhaseNoisePoint, Vec<HbNoisePart>)> {
+        if hz <= 0. {
+            return Err(error("expected positive phase noise offset"));
+        }
+        self.band(hz, Projection::for_report(ranked))?
+            .phase_point(self.orbit.frequency_hz / hz)
+    }
+
+    /// White SSB level with the linewidth set by long-term diffusion.
+    pub fn white_noise_at(
+        &self,
+        diffusion: PhaseDiffusion,
+        hz: f64,
+        ranked: bool,
+    ) -> Result<(f64, Vec<HbNoisePart>)> {
+        let base = diffusion.l_dbc_per_hz(hz)?;
+        let band = self.band(hz, Projection::for_report(ranked))?;
+        let density = band.white.powers()[0];
+        let level = if hz == 0. {
+            base
+        } else if diffusion.c == 0. {
+            10. * (density.log10() - std::f64::consts::LOG10_2
+                + 2. * (diffusion.f0_hz.log10() - hz.log10()))
+        } else {
+            base + 10. * (density.log10() - std::f64::consts::LOG10_2 - diffusion.c.log10())
+        };
+        Ok((level, band.parts))
+    }
+
+    // Six-point Gauss-Legendre on octave panels. Resolve the slowest
+    // transverse decay even when the requested grid starts well above it.
+    // Use the same positive weights for totals and individual sources.
+    fn integrate(
+        &self,
+        lo: f64,
+        mut hi: f64,
+        corner: f64,
+        ranked: bool,
+        mut add: impl FnMut(f64, f64, Band),
+    ) -> Result<()> {
+        let floor = self.decay_hz.min(corner).min(self.orbit.frequency_hz / 32.);
+        if !(lo >= 0. && hi > lo && hi.is_finite() && floor > 0.) {
+            return Err(error("invalid phase noise integration interval"));
+        }
+        while hi > lo {
+            let left = if hi <= floor { lo } else { (hi * 0.5).max(lo) };
+            let mid = left.midpoint(hi);
+            let half = (hi - left) * 0.5;
+            for (x, w) in [
+                (0.2386191860831969, 0.46791393457269104),
+                (0.6612093864662645, 0.3607615730481386),
+                (0.932469514203152, 0.17132449237917036),
+            ] {
+                for hz in [mid - half * x, mid + half * x] {
+                    add(hz, w * half, self.band(hz, Projection::for_report(ranked))?);
+                }
+            }
+            hi = left;
+        }
+        Ok(())
+    }
+
+    /// White period variance integrated over the Nyquist band of successive
+    /// periods. Each density is one-sided and fractional, so divide by f0².
+    pub fn period_variance(&self, ranked: bool) -> Result<(f64, BTreeMap<Arc<str>, f64>)> {
+        let f0 = self.orbit.frequency_hz;
+        let mut total = 0.;
+        let mut parts = BTreeMap::new();
+        self.integrate(0., 0.5 * f0, f0, ranked, |_, w, band| {
+            let weight = w / f0 / f0;
+            total += weight * band.white.powers()[0];
+            for part in band.parts {
+                *parts.entry(part.contributor).or_default() += weight * part.power;
+            }
+        })?;
+        if !total.is_finite() {
+            return Err(error("non-finite period variance"));
+        }
+        Ok((total, parts))
+    }
+
+    /// RMS timing jitter over a continuous offset band. Regularize only the
+    /// white linewidth. A power law needs a strictly positive lower limit.
+    pub fn band_jitter(
+        &self,
+        diffusion: PhaseDiffusion,
+        lo: f64,
+        hi: f64,
+        flicker: bool,
+    ) -> Result<f64> {
+        if flicker && lo <= 0. {
+            return Err(error("flicker --jitter-band requires LO > 0"));
+        }
+        let f0 = self.orbit.frequency_hz;
+        let width = std::f64::consts::PI * diffusion.c * f0 * f0;
+        let mut white = 0.;
+        let mut colored = 0.;
+        self.integrate(
+            lo,
+            hi,
+            if width > 0. { width } else { f0 },
+            false,
+            |hz, w, band| {
+                let d = hz.hypot(width);
+                white += (w / d) * (band.white.powers()[0] / d);
+                if flicker {
+                    colored += (w / hz) * (band.colored.powers()[0] / hz);
+                }
+            },
+        )?;
+        if !colored.is_finite() || colored.sqrt() * f0 > 0.1_f64.sqrt() {
+            return Err(error("flicker jitter exceeds 0.1 rad^2"));
+        }
+        let rms = white.sqrt().hypot(colored.sqrt()) / TAU;
+        if !rms.is_finite() {
+            return Err(error("non-finite integrated phase jitter"));
+        }
+        Ok(rms)
+    }
+}
+
+impl Projection {
+    fn for_report(ranked: bool) -> Self {
+        if ranked {
+            Self::Ranked
+        } else {
+            Self::Total
+        }
     }
 }
 
@@ -346,10 +517,14 @@ impl Circuit {
         let adjoints = selectors.iter().map(readout).collect::<Result<Vec<_>>>()?;
         let k = orbit.harmonics.len() - 1;
         let dim = self.core.init.len();
-        let mut bands =
-            self.project_noise(orbit, hz, &adjoints, Projection::Total, grids, |t, x, _| {
-                sources(t, x)
-            })?;
+        let mut bands = self.project_noise(
+            orbit,
+            hz,
+            &adjoints,
+            Projection::Total,
+            Sampling::Forced(grids),
+            |t, x, _| sources(t, x),
+        )?;
 
         for (j, fh) in system.frequencies().enumerate() {
             self.add_channel_noise(
@@ -424,10 +599,17 @@ impl Circuit {
         f0: f64,
         offset: f64,
         order: usize,
-        coefficient: impl FnMut(usize, Node) -> Z,
+        mut coefficient: impl FnMut(usize, Node) -> Z,
     ) -> Result<f64> {
         Ok(self
-            .lumped_phase_band(f0, offset, order, false, coefficient)?
+            .lumped_phase_band(f0, offset, order, false, |j, row| {
+                let v = coefficient(j.abs_diff(order), row);
+                if j < order {
+                    v.conj()
+                } else {
+                    v
+                }
+            })?
             .white
             .powers()[0])
     }
@@ -457,10 +639,8 @@ impl Circuit {
                 &mut bands,
                 sideband,
                 |gain, _, row, amplitude| {
-                    let v = *rows
-                        .entry(row.0)
-                        .or_insert_with(|| coefficient(j.abs_diff(order), row));
-                    gain.add_product(if j < order { v } else { v.conj() }, amplitude);
+                    let v = *rows.entry(row.0).or_insert_with(|| coefficient(j, row));
+                    gain.add_product(v.conj(), amplitude);
                 },
             )?;
         }
@@ -531,13 +711,11 @@ impl Circuit {
         offset_hz: f64,
         projection: Projection,
     ) -> Result<(HbPhaseNoisePoint, Vec<HbNoisePart>)> {
+        if let Some(response) = self.hb_phase_response(orbit)? {
+            return response.phase_noise_at(offset_hz, projection == Projection::Ranked);
+        }
         let full = self.phase_band(orbit, offset_hz, projection)?;
-        let gain = orbit.frequency_hz / offset_hz;
-        let point = HbPhaseNoisePoint::from_psd(
-            HbPhaseNoisePoint::scale_power(full.total()[0][0].re, gain),
-            HbPhaseNoisePoint::scale_power(full.colored.powers()[0], gain),
-        )?;
-        Ok((point, full.parts))
+        full.phase_point(orbit.frequency_hz / offset_hz)
     }
 
     fn phase_band(
@@ -547,31 +725,34 @@ impl Circuit {
         projection: Projection,
     ) -> Result<Band> {
         let ppv = self.cached_adjoint(orbit)?;
-        let h = &ppv.harmonics;
-        let lambda = h[1..]
-            .iter()
-            .rev()
-            .flatten()
-            .map(|z| z.conj())
-            .chain(h.iter().flatten().copied())
-            .collect();
-        let [mut full, _] = self.project_noise(
-            orbit,
-            offset_hz,
-            &[Adjoint::Sidebands(lambda)],
-            projection,
-            None,
-            |t, x, ids| self.periodic_noise_ids(t, x, true, ids),
-        )?;
+        let lambda = signed(&ppv.harmonics);
+        self.project_phase(orbit, offset_hz, projection, lambda)
+    }
+
+    fn project_phase(
+        &self,
+        orbit: &HarmonicBalance,
+        hz: f64,
+        projection: Projection,
+        lambda: Vec<Z>,
+    ) -> Result<Band> {
+        let dim = self.core.init.len();
+        let k = orbit.harmonics.len() - 1;
         let em = self.lumped_phase_band(
             orbit.frequency_hz,
-            offset_hz,
-            h.len() - 1,
+            hz,
+            k,
             projection == Projection::Ranked,
-            |k, row| h[k][row.0],
+            |j, row| lambda[j * dim + row.0],
         )?;
-        // Include EM power once in the white floor, and expose its signed
-        // sidebands only in ranked reports (baseband parts are power laws).
+        let [mut full, _] = self.project_noise(
+            orbit,
+            hz,
+            &[Adjoint::Sidebands(lambda)],
+            projection,
+            Sampling::Autonomous,
+            |t, x, ids| self.periodic_noise_ids(t, x, true, ids),
+        )?;
         full.white.diagonal[0] += em.white.powers()[0];
         full.parts.extend(em.parts);
         Ok(full)
@@ -583,16 +764,27 @@ impl Circuit {
         hz: f64,
         adjoints: &[Adjoint],
         projection: Projection,
-        grids: Option<&[NoiseGrid; 2]>,
+        sampling: Sampling<'_>,
         mut sources: impl FnMut(f64, &[f64], Option<&mut Vec<Arc<str>>>) -> Result<Vec<NoiseSource>>,
     ) -> Result<[Band; 2]> {
         let k = orbit.harmonics.len() - 1;
         let dim = self.core.init.len();
-        let m = orbit.pnoise_sample_count();
+        let mut m = orbit.pnoise_sample_count();
+        // Native noise densities can vary more sharply over a period than
+        // the orbit. Only repeat model evaluations, never a user's source
+        // callback or a forced sweep's two cached grids.
+        let (grids, limit) = match sampling {
+            Sampling::Forced(grids) => (grids, m),
+            Sampling::Autonomous if self.traits().osdi => (None, 8 * m),
+            Sampling::Autonomous => (None, m),
+        };
         let workers = grids.map_or_else(|| self.workspace.lock().unwrap().workers, |_| 1);
         let mut grid = GridTransform::new(workers);
         let mut laws = Vec::new();
-        let mut average = |n: usize, shift: f64| -> Result<[Band; 2]> {
+        let mut average = |m: usize, n: usize, shift: f64| -> Result<[Band; 2]> {
+            if n == m {
+                laws.clear();
+            }
             let offset = TAU * shift / n as f64;
             let [full, half] = [k, k / 2].map(|limit| {
                 adjoints
@@ -846,17 +1038,20 @@ impl Circuit {
             }
             Ok(bands)
         };
-        let power = average(m, 0.)?;
-        let check = average(m + 1, FRAC_1_SQRT_2)?;
-        for (a, b) in power.iter().zip(check) {
-            if !a.agrees(&b) {
+        loop {
+            let power = average(m, m, 0.)?;
+            let check = average(m, m + 1, FRAC_1_SQRT_2)?;
+            if power.iter().zip(&check).all(|(a, b)| a.agrees(b)) {
+                return Ok(power);
+            }
+            if m >= limit {
                 return Err(error(format!(
                     "unresolved HB PNoise average on {m} and {} samples",
                     m + 1
                 )));
             }
+            m *= 2;
         }
-        Ok(power)
     }
 }
 

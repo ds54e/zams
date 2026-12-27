@@ -5,6 +5,66 @@ use super::{
 use crate::{error, Complex64 as C, Result};
 use std::f64::consts::TAU;
 
+// Relative scattering precision used when selecting the delay model.
+const DELAY_TOL: f64 = 1e-12;
+
+// A uniform lossless line has prompt reflections and repeated round trips.
+// Neither a common delay nor a finite rational core represents both exactly.
+// Recover its real junction reflection rho from r = S11 and t = S21:
+// r = rho/(1+rho²) * (1+r²-t²). Fit this identity across the training
+// band so half-wave reflection nulls carry no weight.
+fn lossless_line(hz: &[f64], data: &[C]) -> Option<PassiveModel> {
+    let pairs = data.as_chunks::<4>().0;
+    let one = C::new(1., 0.);
+    let (mut cross, mut power) = (0., 0.);
+    for &[r, t, _, _] in pairs {
+        let x = one + r * r - t * t;
+        cross += (r * x.conj()).re;
+        power += x.norm2();
+    }
+    let a = 2. * cross / power;
+    // Let the ordinary matched-flight fit handle vanishing reflections.
+    if !(1e-8..1.).contains(&a.abs()) {
+        return None;
+    }
+    let rho = a / (1. + (1. - a * a).sqrt());
+    // At the native impedance t/(1-rho*r) = exp(-j omega td).
+    // Unwrap increments before taking the slope across the band.
+    let flight = |s: &[C; 4]| s[1] / (one - s[0] * rho);
+    let mut previous = flight(&pairs[0]);
+    let mut phase = 0.;
+    for s in &pairs[1..] {
+        let next = flight(s);
+        let step = previous * next.conj();
+        phase += step.im.atan2(step.re);
+        previous = next;
+    }
+    let td = phase / (TAU * (hz.last()? - hz[0]));
+    if !(td > 0. && (2. * td).is_finite()) {
+        return None;
+    }
+    let line = super::Through {
+        td,
+        mismatch: rho,
+        dc: 1.,
+    };
+    let model = PassiveModel::realize(
+        vec![0.5 * td; 2],
+        vec![0., 1., 1., 0.],
+        vec![],
+        Some(line),
+        None,
+    )
+    .ok()?;
+    // Require round-trip agreement on all four entries, including the
+    // reverse path. The caller still checks its reserved frequencies.
+    hz.iter()
+        .flat_map(|&f| model.scattering(f))
+        .zip(data)
+        .all(|(fit, &sample)| (fit - sample).abs() <= 1e-8)
+        .then_some(model)
+}
+
 fn flight_times(n: usize, w: &[f64], data: &[C], peak: f64) -> Vec<f64> {
     // d(arg S_ij)/dw -> -(tau_i+tau_j) in the high-frequency tail of a
     // proper real rational core. Phase increments must be unambiguous (< pi).
@@ -123,6 +183,14 @@ fn flight_times(n: usize, w: &[f64], data: &[C], peak: f64) -> Vec<f64> {
             if !changed {
                 break;
             }
+        }
+    }
+    // Phase roundoff on a flat response can otherwise set the transient
+    // step bound. Drop only inferred delays whose phase shift stays below
+    // the fit tolerance across the entire measured band.
+    for delay in &mut tau {
+        if *delay * w[w.len() - 1] <= DELAY_TOL {
+            *delay = 0.;
         }
     }
     tau
@@ -305,6 +373,11 @@ pub(super) fn fit(
             }
         }
     }
+    if n == 2 && order == 0 && delays.is_none() && through.is_none() && hz.len() >= 4 {
+        if let Some(line) = lossless_line(hz, data) {
+            return Ok(line);
+        }
+    }
     let w: Vec<_> = hz.iter().map(|f| f * TAU).collect();
     let peak = data
         .iter()
@@ -345,7 +418,7 @@ pub(super) fn fit(
     };
     let delayed = candidate(estimated);
     let residual = delayed.as_ref().map_or(f64::INFINITY, error);
-    if residual > peak * 1e-12 {
+    if residual > peak * DELAY_TOL {
         if let Ok(local) = candidate(vec![0.; n]) {
             if error(&local) < residual {
                 return Ok(local);

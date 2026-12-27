@@ -224,6 +224,22 @@ impl Network {
             .iter()
             .map(move |&(p, n, r)| (names[p as usize], names[n as usize], r))
     }
+    // Use the same bound names and live branches as stamp(), including
+    // ideal boundary ties that survived short collapse.
+    pub(crate) fn passive_links(&self) -> impl Iterator<Item = (char, &str, &str)> {
+        let names = self.circuit_names();
+        let ties = self.boundary_shorts.iter().map(|&(p, n)| ('v', p, n));
+        let resistors = self.resistors.iter().map(|&(p, n, _)| ('r', p, n));
+        let capacitors = self
+            .capacitors
+            .iter()
+            .filter(|&&(_, _, c)| c != 0.)
+            .map(|&(p, n, _)| ('c', p, n));
+        ties.chain(resistors)
+            .chain(capacitors)
+            .filter(|&(_, p, n)| p != n)
+            .map(move |(kind, p, n)| (kind, names[p as usize], names[n as usize]))
+    }
     pub(crate) fn same_stamps(&self, other: &Self) -> bool {
         self.boundary_shorts == other.boundary_shorts
             && self.resistors == other.resistors
@@ -269,7 +285,17 @@ impl Network {
             }
         }
         for &(p, n, r) in &self.resistors {
-            b.resistor(nodes[p as usize], nodes[n as usize], r);
+            let (p, n) = (nodes[p as usize], nodes[n as usize]);
+            if r == 0. && p == n {
+                continue;
+            }
+            // Use the R-card current equation for stiff wires even when a
+            // junction is hidden behind its model's series resistance.
+            if (0.0..=1e-6).contains(&r) {
+                b.spice_resistor(p, n, r);
+            } else {
+                b.resistor(p, n, r);
+            }
         }
         if self.noise_ticer {
             b.bind_ticer_noise_streams(start)?;
@@ -431,6 +457,7 @@ impl Network {
         let mut line = String::new();
         let mut count = 0u64;
         let mut dspf_state = DspfState::default();
+        let mut branch = PendingRc::default();
         let mut instances = false;
         let mut formals = Vec::new();
         let mut possible_title = None;
@@ -445,6 +472,7 @@ impl Network {
                 .read_line(&mut line, if export { 1024 * 1024 + 1 } else { u64::MAX })
                 .map_err(|e| format!("{}:{}: {e}", path.display(), count + 1))?;
             if len == 0 {
+                branch.flush(path, &mut net)?;
                 break;
             }
             count += 1;
@@ -514,22 +542,23 @@ impl Network {
                     FirstLine::Card => (),
                 }
             }
-            // Plain DSPF branches need only borrowed fields. Leave escaped
-            // records, comments and Unicode whitespace to the general parser.
-            if !spef && !instances && lexer.block.is_none() {
-                if let Some(r) = dspf_branch(s).filter(|_| plain_dspf(s)) {
-                    port_continuation = false;
-                    dspf_rc(r, s.split_ascii_whitespace(), &mut net, count)
-                        .map_err(|e| format!("{}:{count}: {e}", path.display()))?;
-                    continue;
-                }
-            }
             // A block comment may precede the signature in a .pex file,
             // including on the same line as *SPEF.
             let mut rest = s;
             if !spef {
                 rest = lexer.skip_comments(rest, count, net.wires.as_mut());
                 if rest.is_empty() {
+                    continue;
+                }
+                // Delay each RC card until we see whether it continues. Keep
+                // the two physical line buffers on the ordinary ASCII path.
+                if !instances && rest.len() == s.len() && dspf_branch(s).is_some() && plain_dspf(s)
+                {
+                    branch.flush(path, &mut net)?;
+                    port_continuation = false;
+                    branch.line = count;
+                    branch.plain = true;
+                    std::mem::swap(&mut branch.text, &mut line);
                     continue;
                 }
                 spef = rest
@@ -540,6 +569,7 @@ impl Network {
                 // an existing DSPF layout that references the original indices.
                 if spef
                     && (subckt_seen
+                        || !branch.text.is_empty()
                         || !net.names.is_empty()
                         || dspf_state.owner.is_some()
                         || net.dspf_ground.is_some()
@@ -583,20 +613,43 @@ impl Network {
             // start a block comment that consumes subsequent extraction cards.
             if rest.starts_with('*') && !rest.starts_with("*|") {
                 if dspf_instance_header(rest) {
+                    branch.flush(path, &mut net)?;
                     instances = true;
                     port_continuation = false;
                 }
                 continue;
             }
+            let tail = rest.strip_prefix('+').filter(|_| !branch.text.is_empty());
             let record = dspf_record(
-                rest,
+                tail.unwrap_or(rest),
                 &mut lexer.block,
                 count,
                 net.divider.unwrap_or('/'),
                 net.wires.as_mut(),
+                tail.map(|_| branch.continuation()),
             );
             lexer.escaped |= record.contains([LITERAL_SLASH, LITERAL_DIVIDER]);
             let s = record.as_ref();
+            if tail.is_some() {
+                let limit = if export {
+                    1024 * 1024
+                } else {
+                    crate::source_text::MAX_DATA_BYTES as usize
+                };
+                if branch.text.len() + 1 + s.len() > limit {
+                    return Err(format!(
+                        "{}:{count}: RC card exceeds memory budget",
+                        path.display()
+                    )
+                    .into());
+                }
+                branch.append(s);
+                continue;
+            }
+            if s.trim().is_empty() {
+                continue;
+            }
+            branch.flush(path, &mut net)?;
             let cmd = s.split_whitespace().next().unwrap_or("");
             saw_end |= cmd.eq_ignore_ascii_case(".end");
             // The host deck already supplies the devices in the DSPF
@@ -669,8 +722,14 @@ impl Network {
                     continue;
                 }
             }
-            dspf(s, &mut dspf_state, &mut net, count)
-                .map_err(|e| format!("{}:{count}: {e}", path.display()))?;
+            if dspf_branch(cmd).is_some() {
+                branch.line = count;
+                branch.plain = false;
+                branch.text.push_str(s);
+            } else {
+                dspf(s, &mut dspf_state, &mut net, count)
+                    .map_err(|e| format!("{}:{count}: {e}", path.display()))?;
+            }
         }
         // A bare parameter can resemble prose. If neither terminal occurs
         // in the circuit, prefer a heading. For a valid numeric RC card
@@ -1142,8 +1201,8 @@ fn dspf_instance_header(s: &str) -> bool {
 
 // Doubled slashes can be part of a name. An attached // after a net
 // capacitance, a closing pin delimiter or an RC value starts a comment.
-fn dspf_name_field(prefix: &str, field: usize) -> bool {
-    if dspf_branch(prefix).is_some() {
+fn dspf_name_field(prefix: &str, field: usize, rc: bool) -> bool {
+    if rc {
         return field < 4;
     }
     let tag = prefix
@@ -1166,19 +1225,22 @@ fn dspf_record<'a>(
     line: u64,
     divider: char,
     mut wires: Option<&mut WireMap>,
+    prior_rc: Option<(u64, usize)>,
 ) -> Cow<'a, str> {
     let mut decoded = String::new();
     let mut start = 0;
     let mut end = s.len();
     let mut chars = s.chars();
-    let mut fields = 0;
+    // Comment markers in a wrapped terminal name are still part of the name.
+    let (origin, mut fields) = prior_rc.unwrap_or((line, 0));
+    let rc = prior_rc.is_some() || dspf_branch(s).is_some();
     let mut in_field = false;
     while let Some(c) = chars.next() {
         let rest = chars.as_str();
         let i = s.len() - rest.len() - c.len_utf8();
         match c {
             '/' if rest.starts_with('/') => {
-                if in_field && dspf_name_field(&s[..i], fields) {
+                if in_field && dspf_name_field(&s[..i], fields, rc) {
                     chars.next();
                     continue;
                 }
@@ -1189,7 +1251,7 @@ fn dspf_record<'a>(
                 decoded.push_str(&s[start..i]);
                 decoded.push(' ');
                 if let Some(map) = &mut wires {
-                    map.annotate(line, rest[1..].split("*/").next().unwrap());
+                    map.annotate(origin, rest[1..].split("*/").next().unwrap());
                 }
                 let Some((_, tail)) = rest[1..].split_once("*/") else {
                     *block = Some(line);
@@ -1213,7 +1275,7 @@ fn dspf_record<'a>(
             }
             // A dollar may be embedded in a name, but after an RC value
             // it begins a comment even without intervening whitespace.
-            '$' if in_field && (fields < 4 || dspf_branch(s).is_none()) => (),
+            '$' if in_field && (fields < 4 || !rc) => (),
             ';' | '$' => {
                 end = i;
                 break;
@@ -1230,7 +1292,7 @@ fn dspf_record<'a>(
     if let Some(map) = wires.filter(|_| end < s.len()) {
         let comment = &s[end..];
         map.annotate(
-            line + u64::from(end == 0),
+            origin + u64::from(end == 0 && prior_rc.is_none()),
             comment.strip_prefix("//").unwrap_or(&comment[1..]),
         );
     }
@@ -1369,6 +1431,49 @@ fn plain_dspf(s: &str) -> bool {
         && !s.contains("//")
         && s.bytes()
             .all(|b| b.is_ascii() && !matches!(b, b'\\' | b';' | b'$' | 0 | 1 | 0x0b))
+}
+
+#[derive(Default)]
+struct PendingRc {
+    text: String,
+    line: u64,
+    plain: bool,
+    fields: usize,
+}
+
+impl PendingRc {
+    // Only wrapped cards need a field count. Stop counting at the value
+    // and scan each fragment once, even with many continuation lines.
+    fn continuation(&mut self) -> (u64, usize) {
+        if self.fields == 0 {
+            self.fields = self.text.split_whitespace().take(4).count();
+        }
+        (self.line, self.fields)
+    }
+
+    fn append(&mut self, tail: &str) {
+        self.fields += tail.split_whitespace().take(4 - self.fields).count();
+        self.text.push(' ');
+        self.text.push_str(tail);
+        self.plain = false;
+    }
+
+    fn flush(&mut self, path: &Path, net: &mut Network) -> Result<()> {
+        if self.text.is_empty() {
+            return Ok(());
+        }
+        let s = self.text.trim();
+        let r = dspf_branch(s).unwrap();
+        if self.plain {
+            dspf_rc(r, s.split_ascii_whitespace(), net, self.line)
+        } else {
+            dspf_rc(r, s.split_whitespace(), net, self.line)
+        }
+        .map_err(|e| format!("{}:{}: {e}", path.display(), self.line))?;
+        self.text.clear();
+        self.fields = 0;
+        Ok(())
+    }
 }
 
 // Reduced DSPF encodes ideal port ties separately from finite resistors.

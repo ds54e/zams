@@ -137,6 +137,59 @@ fn coarse_transient_reports_sine_peak_and_rms() {
     );
 }
 
+fn check_filter_bias(case: &str, options: &[&str]) {
+    let deck = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/issues")
+        .join(case);
+    // Sample the original adaptive run. A .meas landing can hide the drift.
+    let simulate = |threads| {
+        let mut args = vec!["--probe", "v(out)", "--threads", threads];
+        args.extend_from_slice(options);
+        run("sim", &deck, &args)
+    };
+    let csv = simulate("1");
+    assert!(csv == simulate("4"), "{case} differs between 1T and 4T");
+    let (time, out) = csv.lines().last().unwrap().split_once(',').unwrap();
+    assert_eq!(time.parse::<f64>().unwrap(), 1e-3);
+    let out = out.parse::<f64>().unwrap();
+
+    // Relative to 1.5 V, Vout/Iin = 1/(R1 Cp C1 (s + slow)(s + fast)).
+    // Convolve each pole with the 20 mA sine at exactly 1000 cycles.
+    let sum = 1e9_f64 + 1e7 + 1e3;
+    let fast = 0.5 * (sum + (sum * sum - 4e12).sqrt());
+    let slow = 1e12 / fast;
+    let w = std::f64::consts::TAU * 1e6;
+    let response = |rate: f64| w * (-rate * 1e-3).exp_m1() / (rate * rate + w * w);
+    let exact = 1.5 + 2e15 * (response(slow) - response(fast)) / (fast - slow);
+    assert!((out - exact).abs() < 1e-3, "{case} gave {out} vs {exact} V");
+}
+
+#[test]
+fn gear_preserves_filter_bias_with_mos() {
+    check_filter_bias("1246/mos.sp", &[]);
+}
+
+#[test]
+fn trap_preserves_filter_bias_with_mos() {
+    check_filter_bias("1246/mos.sp", &["--method", "trap"]);
+}
+
+#[test]
+fn trap_preserves_filter_bias_with_static_diode() {
+    check_filter_bias("1255/diode.sp", &[]);
+    check_filter_bias("1255/diode_coarse.sp", &[]);
+}
+
+#[test]
+fn trap_preserves_filter_bias_with_open_switch() {
+    check_filter_bias("1348/switch.sp", &[]);
+}
+
+#[test]
+fn trap_preserves_filter_bias_with_mutual_inductance() {
+    check_filter_bias("1348/pair.sp", &[]);
+}
+
 #[test]
 #[ignore = "Tier 2: requires third_party/osdi with the IHP PSP103 model, TT card and ngspice-47"]
 fn psp103_tables_match_ngspice47() {
@@ -178,11 +231,14 @@ Np d g rail rail sg13g2_lv_pmos_psp w=2u l=0.13u nf=1
         ),
     )
     .unwrap();
-    let sweep = json::parse(&run("gm-id", &deck, &["--format", "json"]));
+    let sweep = json::parse(&run("dc", &deck, &["--gm-id", "--format", "json"]));
     let op = json::parse(&run("op", &deck, &["--format", "json", "--instance", "NP"]));
     for report in [&op, &sweep] {
-        assert_eq!(report["schema_version"].number(), 1.);
+        assert_eq!(report["schema"].string(), "zams.result/2");
+        assert_eq!(report["runs"].array().len(), 1);
     }
+    let op = &op["runs"].array()[0]["table"];
+    let sweep = &sweep["runs"].array()[0]["table"];
     assert_eq!(op["rows"].array().len(), 1);
     assert_eq!(sweep["rows"].array().len(), 10);
     let mut worst = 0_f64;
@@ -268,7 +324,7 @@ Np d g rail rail sg13g2_lv_pmos_psp w=2u l=0.13u nf=1
         ),
     )
     .unwrap();
-    let csv = run("dc", &deck, &[]);
+    let csv = run("op", &deck, &[]);
     let row = csv.lines().nth(1).unwrap().split(',').collect::<Vec<_>>();
     assert_eq!(row[0], "\"nn\"");
     assert!(row[7].parse::<f64>().unwrap().abs() <= 1e-9);

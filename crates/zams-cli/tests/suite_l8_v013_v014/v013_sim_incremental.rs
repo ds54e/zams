@@ -58,6 +58,10 @@ C1 out 0 1p
     }
 
     fn cuts(&self) -> Vec<(f64, PathBuf)> {
+        self.cuts_before(100e-9)
+    }
+
+    fn cuts_before(&self, stop: f64) -> Vec<(f64, PathBuf)> {
         let mut cuts = Vec::new();
         let mut images = 0;
         for item in fs::read_dir(self.0.join("cache")).unwrap() {
@@ -66,7 +70,7 @@ C1 out 0 1p
                 Some("zsim") => {
                     let bytes = fs::read(&path).unwrap();
                     let time = f64::from_le_bytes(bytes[..8].try_into().unwrap());
-                    assert!(time > 0. && time < 100e-9);
+                    assert!(time > 0. && time < stop);
                     assert!(path.with_extension("zprefix").is_file());
                     cuts.push((time, path));
                 }
@@ -181,6 +185,33 @@ fn earlier_edit_falls_back_and_a_change_before_the_first_cut_forces_cold() {
     check_resume(&miss, 0.);
     assert_eq!(miss.stdout, dir.run("1", &[], true).stdout);
     assert_eq!(dir.cuts().len(), 8);
+}
+
+#[test]
+fn pending_line_arrivals_reuse_the_latest_cut_but_nearby_source_edits_do_not() {
+    let dir = Fixture::new();
+    let deck = include_str!("../../../../tests/fixtures/issues/1067/delay.sp");
+    let path = dir.0.join("rc.sp");
+    fs::write(&path, deck).unwrap();
+    let cold = dir.run("1", VERIFY, true);
+    check_resume(&cold, 0.);
+    assert_eq!(field(&cold, "checkpoints_saved="), "8");
+    let cuts = dir.cuts_before(60e-6);
+    assert_eq!(cuts.len(), 8);
+    let latest = cuts[7].0;
+    let warm = dir.run("1", VERIFY, true);
+    check_resume(&warm, latest);
+    assert_eq!(field(&warm, "checkpoints_saved="), "0");
+    assert_eq!(warm.stdout, cold.stdout);
+
+    // The prefix still ends on the same flat PWL segment. The new source
+    // corner inside max_step can change the step preceding the cut.
+    let edge = latest + 0.01e-6;
+    let edited = deck.replace("40u 1)", &format!("40u 1 {edge:.17e} 1 57u 0)"));
+    fs::write(path, edited).unwrap();
+    let changed = dir.run("1", VERIFY, true);
+    check_resume(&changed, cuts[6].0);
+    assert_eq!(changed.stdout, dir.run("1", &[], true).stdout);
 }
 
 #[test]

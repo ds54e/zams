@@ -731,6 +731,8 @@ impl Oscillator {
     fn verify_orbit(&self, x: &[Vec<Z>], stage: Stage) -> Result<HarmonicBalance> {
         let mut physical = Spectrum::new();
         self.physical_into(x, stage, &mut physical);
+        self.system.workers[0]
+            .hb_check_osdi_time(self.system.omega / TAU, |i| physical[0][i].re)?;
         let fundamental = &physical[1];
         let measured = fundamental[self.probe.p]
             - fundamental.get(self.probe.n.0).copied().unwrap_or_default();

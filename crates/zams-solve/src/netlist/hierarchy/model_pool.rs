@@ -275,6 +275,13 @@ pub(super) fn declare(
             scaled: card.scaled_mos() || card.is_mos1(),
         };
         let bin = bounds.map(|bounds| Bin::new(&binding, bounds, &card));
+        if let Some(bounds) = bounds {
+            deck.model_bin_bounds
+                .insert(qualified.clone(), bounds.as_array());
+        } else if bins::base_name(&declaration.name).is_some() {
+            // A later ordinary dotted declaration can replace an earlier bin.
+            deck.model_bin_bounds.remove(&qualified);
+        }
         declarations.insert(declaration.name.to_ascii_lowercase(), (binding, bin));
         if let Some(origin) = &line.source {
             deck.model_origins.insert(qualified.clone(), origin.clone());

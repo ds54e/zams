@@ -11,9 +11,9 @@ zams study mc --high-sigma --netlist normal.sp --analysis dc --probe 'v(out)' \
 
 The target is the joint probability of **any** specification failing at a point. Give both sides of a window as separate specs. Read `rare/report.json`. A verified estimate can exceed the design's allowed failure probability. Compare its upper confidence limit against the design requirement. A one-sided Gaussian 6σ tail is about 9.866e-10.
 
-The pilot relinearizes the signed margin in independent Gaussian coordinates. DC and transient probes use mismatch sensitivities where available. For transient crossing time add `--threshold V` with a single voltage probe. For delay also supply `--trigger 'v(in)'`. The direction, occurrence and trigger options follow `mismatch tran`. Timing uses the TR-BDF2 mismatch mesh. Measurements and unsupported sensitivities use paired differences. Spectre uniform and truncated draws use inverse CDF mapping. Correlated Gaussian vectors require explicit unbounded truncation (`truncate tr=-1`).
+The pilot relinearizes the signed margin in independent Gaussian coordinates. DC and transient probes use mismatch sensitivities where available. For transient crossing time add `--threshold V` with a single voltage probe. For delay also supply `--trigger 'v(in)'`. The direction, occurrence and trigger options follow `mismatch tran`. Timing uses the TR-BDF2 mismatch mesh. For regenerative edges the solver can shorten the step below the `.tran` print interval and computes sensitivities on the accepted steps. Measurements and unsupported sensitivities use paired differences. Spectre uniform and truncated draws use inverse CDF mapping. Correlated Gaussian vectors require explicit unbounded truncation (`truncate tr=-1`).
 
-After finding a boundary, the pilot checks both sides of up to 32 coordinate axes at 3, 4.5, 6 and 6.5 standard deviations. It also checks the opposite direction and 160 scaled Gaussian draws across both half-spaces. A failure outside all modeled half-spaces gives `unmodeled_region`. A failed solve or non-finite result takes precedence and gives `solver_failures`. These checks contribute no samples to the final estimate or its failure counts.
+After finding a boundary, the pilot checks both sides of up to 32 coordinate axes at 3, 4.5, 6 and 6.5 standard deviations. It also checks the opposite direction and 160 scaled Gaussian draws across both half-spaces. A failure outside all modeled half-spaces gives `unmodeled_region`. The geometric check allows for rounding at the boundary. The event still uses the exact comparison in each spec. A failed solve or non-finite required result takes precedence and gives `solver_failures`. Unresolved measurements that no spec uses do not affect high-sigma estimates or corner searches. These checks contribute no samples to the final estimate or its failure counts.
 
 The final fixed sample uses an independent stream, 10% nominal draws and 90% split equally between shifted centers. Every component has identity covariance. Each failure contributes the nominal density divided by the full mixture density, divided by N. The report gives the failing-weight Kish ESS, a log-scale normal 95% interval and its width in Gaussian standard deviations. ESS below 50, width above 0.25, unresolved draws, unsupported laws or a failed pilot produce an inconclusive report and nonzero exit. The two failure bounds count every unresolved draw as passing or failing. Zero sampled failures alone cannot establish zero risk. A finite pilot can miss disconnected regions. Include known modes explicitly and validate against independent data.
 
@@ -135,7 +135,19 @@ history or a time-dependent drive.
 
 Use `.assert v(g,s) 1.2` for an absolute limit, `.assert v(g,s) max=1.2` for a signed ceiling or `.assert v(g,s) min=-0.3` for a signed floor. `sim --soa` reports the resolved peak, time and verdict. Mandatory assertions exit nonzero on excess or unknown time resolution, including when a command-line probe overrides advisory `.soa` cards. This applies to each transient MC trial and to netlist runs with `wave four`, `wave fft`, `mismatch tran` and transient `sens` without `--design`. Transient `sens --design` skips `.assert` and warns on stderr. Run `sim --soa` separately to enforce limits.
 
-`.assert` requires a `.tran` analysis. Co-simulation and its MC trials reject
+`.assert` and `.biaschk` require a `.tran` analysis. A direct run evaluates
+these limits on the transient even when the deck also requests `.op`, `.dc`,
+`.ac` or `.noise`. When a source specifies both a DC bias
+and a waveform, the operating point uses the bias and the assertion uses
+the waveform. The check covers the full transient even with
+`noise --sample-phase`, `noise --tdnoise` or `stb --loops`.
+
+The assertion replay in `sim` includes
+capacitance added by `--cmin`. Both `sim` and transient `mc` reject `.assert`
+with `.trannoise` or `--noise-fmax` because the replay omits noise. Use
+`wave soa` to check the recorded samples of a noisy waveform.
+
+Co-simulation and its MC trials reject
 `.soa` and `.assert` because the SOA replay cannot reproduce digital feedback.
 Direct and batch runs include monitor results under `runs[].soa` in JSON.
 An advisory `.soa` excess keeps the run successful. A mandatory violation
@@ -219,4 +231,4 @@ For accumulated damage `D`, the reported `delvto` is the signed increment applie
 | Berkeley BSIM4 (levels 14 and 54, `bsim4_ecl` or `bsim4`) | `+D^n` | `-D^n` | Signed `VTH0` |
 | PSP103 (level 103.6, `psp103va`, `psp103tva` or `pspnqs103va`) | `+D^n` | `+D^n` | Polarity-normalized flat-band voltage `VFB_T` |
 
-The aging law's `polarity` must match the device even when both polarities use the same sign. Aging rejects other descriptors, including BSIM-CMG, because their `delvto` sign has not been verified. The aged simulation adds the increment to existing model and instance shifts, including the `delvt0` alias. Native models must support the instance parameter. Check both fresh and aged results. Only mandatory assertions determine the limit exit status.
+The aging law's `polarity` must match the device even when both polarities use the same sign. Aging rejects other descriptors, including BSIM-CMG, because their `delvto` sign has not been verified. The aged simulation adds the increment to the effective fresh shift, including the `delvt0` alias. MOS1 adds the model and instance shifts. For OSDI devices, an instance value overrides the model default, even when the instance specifies zero. Native models must support the instance parameter. Check both fresh and aged results. Only mandatory assertions determine the limit exit status.

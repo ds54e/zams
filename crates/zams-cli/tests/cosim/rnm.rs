@@ -152,13 +152,24 @@ fn mixed_split_and_norton_frames_track_the_loaded_voltage_on_both_grids() {
         assert!(stdout.contains("negative pad"));
         let mut reader = b.wave(&wave);
         let times = column(&mut reader, "time_s");
+        let pairs = times
+            .windows(2)
+            .filter(|w| w[0] == w[1])
+            .map(|w| w[0])
+            .collect::<Vec<_>>();
+        if grid == "adaptive" {
+            assert_eq!(pairs, [5. * 1e-12, 11. * 1e-12]);
+        } else {
+            assert!(pairs.is_empty());
+        }
         for label in ["v(pad)", "r(sense)"] {
-            for (t, v) in times.iter().zip(column(&mut reader, label)) {
-                let expected = if (5. * 1e-12..11. * 1e-12).contains(t) {
-                    -1.
+            for (i, (&t, v)) in times.iter().zip(column(&mut reader, label)).enumerate() {
+                let active = if times.get(i + 1) == Some(&t) {
+                    5. * 1e-12 < t && t <= 11. * 1e-12
                 } else {
-                    0.
+                    (5. * 1e-12..11. * 1e-12).contains(&t)
                 };
+                let expected = if active { -1. } else { 0. };
                 assert!((expected - v).abs() < 1e-7, "{grid} {label} {t} {v}");
             }
         }

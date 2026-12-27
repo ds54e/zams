@@ -44,7 +44,7 @@ pub(super) fn law(
     let (kind, scale) = match (winding, charge_or_flux) {
         (false, false) => (BehaviorKind::Current, factor * m),
         (false, true) => (BehaviorKind::Charge, factor * m),
-        (true, false) => (BehaviorKind::Voltage, factor / m),
+        (true, false) => (BehaviorKind::Inductance, factor / m),
         (true, true) => (BehaviorKind::Flux, factor),
     };
     if scale != 1. {

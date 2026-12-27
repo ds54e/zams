@@ -131,6 +131,7 @@ pub(super) fn build(
             "--exe",
             "--build",
             "--timing",
+            "--assert",
             "-fno-inline",
             "--relative-includes",
             "--top-module",

@@ -70,9 +70,7 @@ pub(super) fn run(
         return Err("FRA requires TR-BDF2".into());
     }
     let resistance = deck.resistances(&circuit)?;
-    let sim = resistance
-        .start(circuit, config, vec![])
-        .map_err(crate::outcome::execution)?;
+    let sim = stb_simulator(circuit, config, flags, &resistance)?;
     let points = sim
         .fra(freqs, probe, options)
         .map_err(crate::periodic::event_error)?;

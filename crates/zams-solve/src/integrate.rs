@@ -407,6 +407,19 @@ impl DenseStep {
         self.sample_at(u)
             .map_or_else(|| self.polynomial(n).at(u), |x| x[n.0])
     }
+    /// Dense output for an algebraic terminal that may jump. A history-based
+    /// midpoint can extrapolate past a new plateau. Only a solved internal
+    /// stage supplies an additional physical bound on the interval.
+    pub fn bounded_node_at(&self, n: Node, u: f64) -> f64 {
+        let (a, b) = (voltage(&self.first, n), voltage(&self.last, n));
+        let (mut lo, mut hi) = (a.min(b), a.max(b));
+        if !matches!(self.method, Method::SpiceTrap | Method::Gear2) {
+            let stage = voltage(&self.stage, n);
+            lo = lo.min(stage);
+            hi = hi.max(stage);
+        }
+        self.node_at(n, u).clamp(lo, hi)
+    }
     pub(crate) fn sample_at(&self, u: f64) -> Option<&[f64]> {
         if u == 0. {
             Some(&self.first)
@@ -1373,6 +1386,9 @@ impl TangentScope {
 #[derive(Debug)]
 pub struct Simulator {
     pub(crate) event_shooting: bool,
+    // Only clocked replays may refine a fixed step for switch charge.
+    // Ordinary fixed meshes also drive bit-exact replay and adjoints.
+    switch_plates: Vec<usize>,
     /// Fresh-start diagnostics in OSDI instance order, indexed like osdi_node.
     pub uic_warnings: Vec<(usize, &'static str)>,
     tangent_scope: TangentScope,
@@ -2502,6 +2518,7 @@ impl Simulator {
             circuit,
             config: self.config.clone(),
             event_shooting: self.event_shooting,
+            switch_plates: self.switch_plates.clone(),
             guards: s.guards.clone(),
             time: s.time,
             x: s.x.clone(),
@@ -2604,6 +2621,9 @@ impl Simulator {
         } else {
             (circuit.initial(), Vec::new())
         };
+        if config.uic {
+            circuit.seed_uic_devices(&mut x);
+        }
         let original = if followed.is_empty() {
             None
         } else {
@@ -2640,6 +2660,7 @@ impl Simulator {
                         // charge projection underdetermined (four-pin VBIC).
                         circuit.native_restore(&original)?;
                         x = circuit.initial();
+                        circuit.seed_uic_devices(&mut x);
                         uic_warnings.extend(followed.iter().map(|&i| (i, "uic jump failed with terminal bias, retrying from the declared initial state")));
                         project(&x)?
                     }
@@ -2743,6 +2764,7 @@ impl Simulator {
             circuit,
             config,
             event_shooting: false,
+            switch_plates: Vec::new(),
             guards: guards.into(),
             reports: Default::default(),
             current_probes: Default::default(),
@@ -3127,12 +3149,22 @@ impl Simulator {
             && self.circuit.has_nonlinear_devices_and_caps()
     }
 
+    // Nonlinear and switching controls can make the mesh asymmetric even
+    // on a separate linear island integrating a zero-mean ripple current.
+    fn current_driven_bias(&self) -> bool {
+        self.adaptive_analog()
+            && (self.circuit.traits().nonlinear() || !self.circuit.switches.is_empty())
+            && self.circuit.has_current_tone()
+    }
+
     fn limit_dc_bias(&self) -> bool {
         let linear_trap = self.config.method == Method::SpiceTrap
             && self.adaptive_analog()
             && self.circuit.switches.is_empty();
         ((self.config.method == Method::Gear2 || linear_trap) && !self.circuit.traits().nonlinear())
             || self.control_feedback()
+            || (matches!(self.config.method, Method::Gear2 | Method::SpiceTrap)
+                && self.current_driven_bias())
     }
 
     // In a linear network the AC response is independent of the DC bias.
@@ -3242,10 +3274,22 @@ impl Simulator {
             };
             factor * h * h
         };
+        // DD3 already divides Q''' by six. Use the full trapezoidal
+        // current defect h² Q'''/12 on these capacitors, or coarse steps
+        // can still integrate unequal charge over the two half-cycles.
+        let cap_scale = if spice && !restart && self.current_driven_bias() {
+            0.5 * h * h
+        } else {
+            scale
+        };
         #[inline(always)]
-        move |i, [last, start], tolerance, [d1, dd1]| {
+        move |i, [last, start], tolerance: &HistoryTolerance, [d1, dd1]| {
             let d0 = inv_h(last - start);
             let dd0 = inv_h01(d0 - d1);
+            let scale = match tolerance {
+                HistoryTolerance::Capacitor { .. } => cap_scale,
+                _ => scale,
+            };
             let defect = if restart {
                 scale * dd0.abs()
             } else {
@@ -3371,6 +3415,23 @@ impl Simulator {
                 && ((q[i] - self.accepted.q[i]).abs() > charge_roundoff(i)
                     || a.abs().min(b.abs()) > c.flow_atol(i))
         };
+        // A clamped behavioral voltage can have an exactly stationary
+        // charge but a nonzero, alternating trapezoidal rate. The voltage
+        // reversal screen below cannot see this parasitic mode.
+        if self.adaptive_analog()
+            && method == Method::SpiceTrap
+            && c.has_behavioral_sources()
+            && (0..c.physical_unknowns()).any(|i| {
+                let (a, b) = (self.accepted.qdot[i], rate(i));
+                x[i] == self.x[i]
+                    && c.differential(i)
+                    && opposed(a, b)
+                    && a.abs().min(b.abs()) > c.flow_atol(i).max(charge_roundoff(i) / h)
+                    && (q[i] - self.accepted.q[i]).abs() <= charge_roundoff(i)
+            })
+        {
+            return Ok(Ringing::Retry);
+        }
         // A stiff diffusion pole can add a sawtooth to an otherwise
         // monotone ramp. Both rates may have the same sign. Test their
         // increments, and the measured currents of incident constraints.
@@ -5062,7 +5123,14 @@ impl Simulator {
         let outgoing = c
             .after_pwl_jump(t)
             .filter(|_| self.config.adaptive && !c.nonlinear_nodal_charge());
+        let trap_currents = self.config.method == Method::SpiceTrap && self.adaptive_analog();
+        let (exp_corner, project_exp) = if trap_currents {
+            c.exp_projection(t)
+        } else {
+            (false, false)
+        };
         let corner = outgoing.is_some()
+            || exp_corner
             || (self.at_initial_dc() && c.initial_source_jump())
             || self.config.adaptive
                 && c.active_spans().is_none()
@@ -5687,8 +5755,31 @@ impl Simulator {
                 .enumerate()
                 .fold((0, 0.), worst_defect);
         }
-        if self.config.method == Method::SpiceTrap && self.adaptive_analog() {
+        if trap_currents {
             c.recover_plate_currents(t..end, &first, &mut mid, &mut last, &mut endpoint.flow);
+            // Recover instantaneous currents at fixed charge. The incoming
+            // endpoint of a corner still belongs to the preceding segment.
+            if project_exp && !c.is_corner(end) && incoming.is_none() {
+                let right = c.jump_with_current(
+                    end,
+                    &last,
+                    &endpoint.charge,
+                    &[],
+                    &[],
+                    &self.config.backend,
+                )?;
+                for (i, (&x, y)) in right.x.iter().zip(&mut last).enumerate() {
+                    if x != *y {
+                        *y = x;
+                        mid[i] = 0.5 * (first[i] + x);
+                    }
+                }
+                endpoint.flow.copy_from_slice(&c.flow(end, &last)?);
+                endpoint
+                    .charge
+                    .buffer()
+                    .copy_from_slice(&c.charges_at(end, &last)?);
+            }
         }
         let mut workers = self.config.osdi_workers;
         let pending = if workers >= 4
@@ -5796,9 +5887,21 @@ impl Simulator {
                 1.
             };
         scratch.lte.history_peak = None;
+        // A fixed clock bounds source edges but not the settling of a
+        // charged switch terminal. Use embedded TR-BDF2 quadrature on
+        // those rows alone. Keep the clock step elsewhere.
+        let plates: &[usize] = if method == Method::TrBdf2 {
+            &self.switch_plates
+        } else {
+            &[]
+        };
         // Native local storage follows the full nodal prefix. Iterate a
         // compact nodal range while retaining the original local indices.
-        let active = c.active_rows();
+        let active = if plates.is_empty() {
+            c.active_rows()
+        } else {
+            Some(plates)
+        };
         let physical = active.map_or(c.physical_unknowns(), <[usize]>::len);
         let row = |i: usize| {
             active.map_or(i, |rows| {
@@ -5812,7 +5915,7 @@ impl Simulator {
         let mut restart_after_decay = false;
         let mut smooth_mx = false;
         scratch.lte.track_tral = method == Method::Gear2 && c.reduced_newton && tral.is_some();
-        let (raw_error, lte_failure) = if !self.config.adaptive {
+        let (raw_error, lte_failure) = if !self.config.adaptive && plates.is_empty() {
             (0., None)
         } else {
             let mid = observed.as_ref().unwrap_or(&mid);
@@ -6314,7 +6417,7 @@ impl Simulator {
                         } else if !c.source_branch(i)
                             || !(c.traits().osdi || c.drives_differentiated_charge(i))
                         {
-                            // For device and feedthrough charge, control the
+                            // For differentiated charge, control the
                             // terminal charge above. Interpolating the discretized
                             // source current can amplify roundoff as h falls.
                             let interpolated = first[i] + m * (last[i] - first[i]);
@@ -6345,7 +6448,7 @@ impl Simulator {
                     physical,
                     workers,
                     |rows| embedded(rows.clone()).chain(explicit(rows)),
-                    ports,
+                    self.config.adaptive.then_some(ports).into_iter().flatten(),
                     boundary,
                     false,
                 )?
@@ -6400,9 +6503,24 @@ impl Simulator {
         self.controller.next_h = h;
     }
 
+    pub(crate) fn prepare_clock_charge(&mut self) {
+        self.switch_plates.clear();
+        let method = self.config.method;
+        if !self.config.adaptive && method == Method::TrBdf2 && !self.charge_truncation(method) {
+            self.switch_plates.extend(self.circuit.switched_storage());
+        }
+    }
+
     pub(crate) fn prepare_event_shooting(&mut self, factor: f64, snap_endpoints: bool) {
         self.config.adaptive = false;
         self.event_shooting = snap_endpoints;
+        // A hybrid strobe follows a moving section. Its event tape and the
+        // perturbed trajectories must use the same unsnapped mesh.
+        if snap_endpoints {
+            self.prepare_clock_charge();
+        } else {
+            self.switch_plates.clear();
+        }
         self.set_replay_step(self.config.max_step * factor);
     }
 
@@ -6898,9 +7016,14 @@ impl Simulator {
         }
         // Both endpoint currents can be negligible on opposite sides
         // of a narrow peak. Sample the drive extremum without restarting
-        // history (the forcing is smooth here).
+        // history (the forcing is smooth here). For feedback-controlled
+        // Trap, sample both polarities of an injected tone so that Gear
+        // damping does not repeatedly favour just one half-cycle.
         self.prepare_native_current(scratch)?;
-        if self.control_diode_current() || scratch.current_probe.is_some() {
+        if self.control_diode_current()
+            || scratch.current_probe.is_some()
+            || (self.control_feedback() && self.current_driven_bias())
+        {
             end = self
                 .circuit
                 .source_extrema(self.time, end)
@@ -6938,6 +7061,8 @@ impl Simulator {
         let mut bracket = None::<(f64, f64)>;
         let mut knee_bracket = None::<(f64, f64, f64)>;
         let landing_tol = (8. * f64::EPSILON * end.abs()).max((end - self.time) * 1e-13);
+        let fixed_charge = !self.switch_plates.is_empty();
+        let snap_switch = self.event_shooting || fixed_charge;
         let mut ring_refactors = None;
         // Trap and Gear use backward Euler for their first interval.
         let mut uic = (self.time == 0.
@@ -7263,9 +7388,29 @@ impl Simulator {
                     start.largest = start.largest.max(h);
                 }
             }
-            // The initial impulse has no smooth left rate for the LTE
-            // estimate. Require Newton convergence on the short BE step.
-            let waive_lte = (meyer_start || escaping) && euler;
+            // Bracket a discrete voltage transition before transferring the
+            // load charge in one implicit Euler interval. A smooth LTE estimate
+            // across this impulse is independent of the interval width.
+            let voltage_step = self.adaptive_analog()
+                && self.circuit.voltage_steps(&first, &last).next().is_some()
+                && self.circuit.has_storage();
+            if voltage_step {
+                let resolution = (1e-6 * self.reference_max_step()).max(2. * floor);
+                if h > resolution || !euler {
+                    if h > resolution {
+                        end = self.time.midpoint(end);
+                    } else {
+                        method = Method::BackwardEuler;
+                    }
+                    bracket = None;
+                    self.stats.rejected += 1;
+                    self.stats.rejection_reasons.other += 1;
+                    scratch.recycle_trial(&self.circuit, &self.config, stage, last);
+                    continue;
+                }
+            }
+            // Require Newton convergence on the short impulse step.
+            let waive_lte = (meyer_start || escaping || voltage_step) && euler;
             let err = if waive_lte { err.min(1.) } else { err };
             if let Some(top) = lte_failure.filter(|_| !waive_lte) {
                 self.stats.failures.record(end, h, Failure::Lte(top));
@@ -7287,7 +7432,10 @@ impl Simulator {
                     force_restart = true;
                 } else {
                     prev_alg_err = algebraic_trap.then_some(err);
-                    let reduction = if reduced
+                    let reduction = if !self.config.adaptive {
+                        // Use reproducible dyadic substeps on the clock mesh.
+                        0.5
+                    } else if reduced
                         && step_method == Method::SpiceTrap
                         && self.controller.charge_history.len() == 2
                     {
@@ -7487,7 +7635,7 @@ impl Simulator {
                 continue;
             }
             let sampling = Other::EndpointSample.enter();
-            let s = DenseStep {
+            let mut s = DenseStep {
                 start: self.time,
                 end,
                 middle,
@@ -7500,6 +7648,15 @@ impl Simulator {
                 method: step_method,
             };
             self.circuit.recycle_endpoint(last);
+            if voltage_step {
+                // Euler's branch current is the average that transfers the
+                // charge. Hold it over this interval, then recover the finite
+                // outgoing current by projecting the new charge below.
+                for row in self.circuit.voltage_steps(&self.x, &s.last) {
+                    Arc::make_mut(&mut s.first)[row.0] = s.last[row.0];
+                    s.stage[row.0] = s.last[row.0];
+                }
+            }
             drop(sampling);
             let events_timer = Integrate::Events.enter();
             let mut guards = self.guards.clone();
@@ -7544,7 +7701,7 @@ impl Simulator {
             // A rounded endpoint can fall a few ulps before a threshold.
             // Leave room to isolate the crossing on the next step instead
             // of forming a charge difference across that tiny interval.
-            let slack = if self.event_shooting {
+            let slack = if snap_switch {
                 self.endpoint_roundoff(end, h).min(0.01 * h)
             } else {
                 (64. * f64::EPSILON * end).min(0.01 * h)
@@ -7564,7 +7721,7 @@ impl Simulator {
                     // A fixed event mesh may end just short of an exact
                     // crossing. Use one canonical time for complementary contacts.
                     let slope = 2. * poly.a + poly.b;
-                    let snap = self.event_shooting
+                    let snap = snap_switch
                         && smooth_end
                         && slope != 0.
                         && (slope > 0.) != sw.on
@@ -7686,8 +7843,8 @@ impl Simulator {
                 .any(|r| r.end == end && r.start < end);
             // A TABLE corner changes the current of an ideal voltage
             // constraint at fixed charge. Retain all coincident knees.
-            let slope_change =
-                (ramp_end || charge_corner.is_some()) && self.circuit.needs_slope_projection();
+            let slope_change = voltage_step
+                || (ramp_end || charge_corner.is_some()) && self.circuit.needs_slope_projection();
             let mut slope_only = false;
             if source_jump
                 || slope_change
@@ -7703,7 +7860,7 @@ impl Simulator {
                 for &i in &switch_landing {
                     let sw = circuit.runtime_switch_mut(i);
                     sw.on = !sw.on;
-                    if self.event_shooting {
+                    if snap_switch {
                         // Hold the new word through jump projection if the
                         // rounded control lies just behind the surface.
                         let (p, n) = sw.discrete_control().unwrap();
@@ -7745,7 +7902,7 @@ impl Simulator {
                         kind,
                         &mut events,
                     )?);
-                    if self.event_shooting && !switch_landing.is_empty() {
+                    if snap_switch && !switch_landing.is_empty() {
                         let accepted = &mut post.as_mut().unwrap().0;
                         for &i in &switch_landing {
                             accepted.circuit.runtime_switch_mut(i).hysteresis =
@@ -8066,6 +8223,13 @@ impl Simulator {
             if reduced && attempt != 0 && self.controller.charge_history.len() < 2 {
                 // Hold a rejected startup step until DD3 has a full stencil.
                 self.controller.next_h = self.controller.next_h.min(h.max(floor));
+            } else if fixed_charge
+                && !jumped
+                && (lte_rejected || self.controller.next_h < self.config.max_step)
+            {
+                let growth = if err > 0.125 { 1. } else { 2. };
+                self.controller.next_h =
+                    (growth * h).clamp(self.config.min_step, self.config.max_step);
             } else if lte_rejected && self.adaptive_analog() {
                 let recovery = 1.25;
                 self.controller.next_h = self.controller.next_h.min((recovery * h).max(floor));

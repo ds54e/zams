@@ -2,6 +2,7 @@
 use super::{PeerStartError, PreparedSv, Result, Scratch, Session};
 use crate::digital::{self, PeerOutput, Reply};
 use std::{
+    collections::VecDeque,
     io::{self, BufRead, BufReader, Error, ErrorKind::TimedOut, Read, Write},
     process::{Child, Command, ExitStatus, Output, Stdio},
     rc::Rc,
@@ -18,6 +19,75 @@ use std::{
 pub(super) const CONTROL: Duration = Duration::from_secs(5);
 pub(super) const WORK: Duration = Duration::from_secs(300);
 type Bytes = io::Result<Vec<u8>>;
+
+const MESSAGE_LIMIT: usize = 8192;
+
+pub(super) struct DutMessages {
+    icarus: Option<IcarusReports>,
+    tail: Option<VecDeque<u8>>,
+}
+
+impl DutMessages {
+    pub(super) fn new(runner: &PreparedSv, scalar_only: bool) -> Self {
+        Self {
+            icarus: runner.is_icarus_harness().then(IcarusReports::default),
+            tail: scalar_only.then(VecDeque::new),
+        }
+    }
+
+    pub(super) fn observe(&mut self, bytes: &[u8]) -> Result<()> {
+        // Keep the last diagnostics on a failed scalar trial without
+        // mixing HDL output into CSV or retaining a verbose trace.
+        if let Some(tail) = &mut self.tail {
+            let part = &bytes[bytes.len().saturating_sub(MESSAGE_LIMIT)..];
+            tail.drain(..(tail.len() + part.len()).saturating_sub(MESSAGE_LIMIT));
+            tail.extend(part);
+        }
+        if let Some(reports) = &mut self.icarus {
+            reports.observe(bytes)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn report_failure(self) {
+        if let Some(mut tail) = self.tail {
+            let _ = io::stderr().write_all(tail.make_contiguous());
+        }
+    }
+}
+
+// vvp can exit successfully after $error. Require the source location
+// and the simulator's time/scope footer so ordinary DUT text (including
+// a $display starting with "ERROR:") is not itself a verdict.
+#[derive(Default)]
+struct IcarusReports {
+    line: Vec<u8>,
+    pending: bool,
+}
+
+impl IcarusReports {
+    fn observe(&mut self, bytes: &[u8]) -> Result<()> {
+        // A path or message can span several transport chunks. Only the
+        // prefix is needed, even for an unbounded line of $write output.
+        let take = bytes.len().min(MESSAGE_LIMIT - self.line.len());
+        self.line.extend_from_slice(&bytes[..take]);
+        if !bytes.ends_with(b"\n") {
+            return Ok(());
+        }
+        let line = String::from_utf8_lossy(&self.line);
+        if self.pending && line.starts_with("       Time: ") && line.contains("  Scope: ") {
+            return Err(crate::outcome::execution("Icarus reported a DUT error"));
+        }
+        if let Some((_, report)) = line.split_once("ERROR: ") {
+            self.pending = report
+                .split_once(": ")
+                .and_then(|(location, _)| location.rsplit_once(':'))
+                .is_some_and(|(path, number)| !path.is_empty() && number.parse::<u32>().is_ok());
+        }
+        self.line.clear();
+        Ok(())
+    }
+}
 
 fn receive<T>(rx: &Receiver<io::Result<T>>, end: Instant, phase: &str) -> io::Result<T> {
     let timeout = || Error::new(TimedOut, format!("timed out waiting for {phase}"));

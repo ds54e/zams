@@ -11,6 +11,7 @@ use zams_solve::{linear::Backend, Circuit};
 
 pub(super) struct Metric {
     pub name: String,
+    pub analysis: String,
     limit: Option<(String, f64)>,
 }
 
@@ -31,7 +32,7 @@ impl Metric {
             (spec, None)
         };
         let name = name.to_ascii_lowercase();
-        match deck
+        let analysis = match deck
             .measures
             .iter()
             .find(|m| m.name.eq_ignore_ascii_case(&name))
@@ -42,9 +43,14 @@ impl Metric {
             Some(m) if m.analysis == "dc" && deck.dc2.is_some() => {
                 return Err(Exit::Input.error("ECO DC measurements require a single sweep axis"));
             }
-            _ => {}
-        }
-        Ok(Self { name, limit })
+            Some(m) => m.analysis.clone(),
+            None => "op".into(),
+        };
+        Ok(Self {
+            name,
+            analysis,
+            limit,
+        })
     }
 
     pub fn check(&self, value: f64) {

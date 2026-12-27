@@ -66,6 +66,150 @@ fn close(x: f64, y: f64, tol: f64) {
     assert!((x / y - 1.).abs() <= tol, "{x:e} vs {y:e} (rtol {tol:e})")
 }
 
+fn field(csv: &str, name: &str) -> f64 {
+    let mut lines = csv.lines();
+    let index = lines
+        .next()
+        .unwrap()
+        .split(',')
+        .position(|s| s == name)
+        .unwrap();
+    num(lines.next().unwrap(), index)
+}
+
+fn oscillator_yield(b: &Bench, fund: &str, probe: &str, runs: usize) -> String {
+    let report = b.ok(&[
+        "mc",
+        "--autonomous",
+        "--fund",
+        fund,
+        "--harmonics",
+        "15",
+        "--probe",
+        probe,
+        "--runs",
+        &runs.to_string(),
+        "--seed",
+        "1",
+        "--report",
+        "summary",
+    ]);
+    assert_eq!(field(&report, "osc_ok_count"), runs as f64, "{report}");
+    assert_eq!(field(&report, "solver_failures"), 0.);
+    assert_eq!(field(&report, "yield"), 1.);
+    report
+}
+
+#[test]
+fn targeted_oscillator_search_recovers_differential_startup() {
+    let b = Bench::new(include_str!(
+        "../../../../tests/fixtures/issues/1216/pair.sp"
+    ));
+    let hb = b.ok(&[
+        "hb",
+        "--autonomous",
+        "--fund",
+        "1.12g",
+        "--band",
+        "1g,1.25g",
+        "--harmonics",
+        "15",
+        "--probe",
+        "v(a)",
+        "--report",
+        "summary",
+    ]);
+    close(field(&hb, "fundamental_hz"), 1.124e9, 1e-5);
+    close(field(&hb, "amplitude"), 1.4776, 1e-4);
+    assert_eq!(field(&hb, "phase_deg"), 0.);
+    let single = oscillator_yield(&b, "1.12g", "v(a)", 6);
+    let pair = oscillator_yield(&b, "1.12g", "v(a,b)", 6);
+    close(
+        field(&single, "f0_hz_mean"),
+        field(&pair, "f0_hz_mean"),
+        1e-9,
+    );
+    close(
+        2. * field(&single, "amplitude_v_mean"),
+        field(&pair, "amplitude_v_mean"),
+        0.01,
+    );
+}
+
+#[test]
+fn unresolved_differential_retry_is_not_a_nonstarting_die() {
+    let deck =
+        include_str!("../../../../tests/fixtures/issues/1216/pair.sp").replace("g=1.5m", "g=3m");
+    let b = Bench::new(&deck);
+    let args = ["--autonomous", "--fund", "1.12g", "--probe", "v(a)"];
+    let too_few = b.run(
+        &[
+            &["mc"][..],
+            &args,
+            &[
+                "--harmonics",
+                "9",
+                "--runs",
+                "1",
+                "--seed",
+                "1",
+                "--report",
+                "summary",
+            ],
+        ]
+        .concat(),
+        "1",
+    );
+    assert!(!too_few.status.success());
+    let report = String::from_utf8(too_few.stdout).unwrap();
+    assert_eq!(field(&report, "osc_no_start_count"), 0.);
+    assert_eq!(field(&report, "solver_failures"), 1.);
+    let spectrum = b.ok(&[
+        &["hb"][..],
+        &args,
+        &["--harmonics", "11", "--report", "summary"],
+    ]
+    .concat());
+    close(field(&spectrum, "fundamental_hz"), 1.11673e9, 1e-5);
+}
+
+#[test]
+fn ring_search_checks_the_saturated_frequency_against_the_band() {
+    let b = Bench::new(include_str!(
+        "../../../../tests/fixtures/issues/1217/ring.sp"
+    ));
+    let args = [
+        "hb",
+        "--autonomous",
+        "--fund",
+        "284.7meg",
+        "--harmonics",
+        "15",
+        "--probe",
+        "v(a)",
+        "--report",
+        "summary",
+    ];
+    for band in [
+        &[][..],
+        &["--band", "200meg,400meg"],
+        &["--fund-band", "200meg,400meg"],
+    ] {
+        let report = b.ok(&[&args[..], band].concat());
+        close(field(&report, "fundamental_hz"), 284.718e6, 1e-5);
+        close(field(&report, "amplitude"), 0.4834, 1e-4);
+    }
+    let report = oscillator_yield(&b, "284.7meg", "v(a)", 4);
+    close(field(&report, "f0_hz_mean"), 283.424e6, 1e-5);
+    // Exclude the saturated orbit, with the small-signal zero respectively
+    // outside and inside the requested band.
+    for band in ["210meg,250meg", "380meg,420meg"] {
+        let outside = b.run(&[&args[..], &["--band", band]].concat(), "1");
+        assert!(!outside.status.success() && outside.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&outside.stderr).contains("WrongMode"));
+    }
+}
+
 #[test]
 fn high_q_frequency_uncertainty_bounds_true_error_and_rejects_loose_orbit() {
     // Butterworth–Van Dyke crystal. A gain of 2.1 times loss also

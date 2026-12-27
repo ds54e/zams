@@ -26,9 +26,7 @@ impl Line {
     pub(super) fn is_include(&self) -> bool {
         let (cmd, args) = super::split(&self.text);
         if self.spice {
-            cmd.eq_ignore_ascii_case(".include")
-                || cmd.eq_ignore_ascii_case(".inc")
-                || crate::cards::is_bare_include(cmd, args)
+            crate::cards::is_include(cmd) || crate::cards::is_bare_include(cmd, args)
         } else {
             cmd == "include"
         }
@@ -112,6 +110,8 @@ struct Selection<'a> {
     wanted: Option<&'a str>,
     section: Option<(String, SourceLine)>,
     library: Option<(String, SourceLine)>,
+    // A SPICE library section may be requested from a Spectre include.
+    before_lib: Option<bool>,
     found: bool,
 }
 
@@ -161,11 +161,46 @@ fn check_strings(text: &str) -> Result<()> {
 
 impl Selection<'_> {
     fn active(&self) -> bool {
-        self.section.as_ref().map(|(s, _)| s.as_str()) == self.wanted
+        match (&self.section, self.wanted) {
+            (Some((name, _)), Some(wanted)) if self.before_lib.is_some() => {
+                name.eq_ignore_ascii_case(wanted)
+            }
+            (section, wanted) => section.as_ref().map(|(s, _)| s.as_str()) == wanted,
+        }
     }
 
-    fn boundary(&mut self, cmd: &str, args: &str, origin: &SourceLine) -> Result<bool> {
+    fn boundary(
+        &mut self,
+        cmd: &str,
+        args: &str,
+        origin: &SourceLine,
+        spice: &mut bool,
+    ) -> Result<bool> {
         match cmd {
+            _ if cmd.eq_ignore_ascii_case(".lib") && (*spice || self.wanted.is_some()) => {
+                let (name, tail) = crate::cards::include_file(args, true)?;
+                if !tail.is_empty() {
+                    // Two arguments request another file, even inside a section.
+                    return Ok(false);
+                }
+                if self.section.is_some() {
+                    return Err(error("nested .lib section"));
+                }
+                self.before_lib = Some(*spice);
+                *spice = true;
+                self.section = Some((name.into(), origin.clone()));
+                if self.active() && std::mem::replace(&mut self.found, true) {
+                    return Err(error(format!("duplicate .lib section {name}")));
+                }
+            }
+            _ if cmd.eq_ignore_ascii_case(".endl") => {
+                *spice = self.before_lib.take().ok_or("unmatched .endl")?;
+                // SPICE selects by the opening name. A closing label is optional.
+                if !args.is_empty() {
+                    crate::cards::section_name(args)?;
+                }
+                self.section = None;
+            }
             "library" | "section" => {
                 check_strings(args)?;
                 if args.split_whitespace().count() != 1
@@ -228,7 +263,9 @@ pub(super) struct Flat {
 
 impl Flat {
     pub(super) fn control_runs(&self, wanted: Option<&str>) -> Vec<crate::cards::ControlRun> {
-        if wanted != Some("tran") {
+        // The batch VM dispatches the program by command site. Only standalone
+        // transient runs need to be materialized as separate plot epochs.
+        if wanted != Some("tran") || !self.control.program.is_empty() {
             return Vec::new();
         }
         crate::cards::take_control_runs(
@@ -372,6 +409,7 @@ impl IncludeCache<'_> {
 }
 
 struct Reader<'a> {
+    invocation: crate::cards::Invocation,
     inputs: &'a mut BTreeSet<PathBuf>,
     cache: IncludeCache<'a>,
     stack: Vec<crate::cards::IncludeTarget>,
@@ -386,8 +424,10 @@ impl<'i> Reader<'i> {
         path: &Path,
         inputs: &'i mut BTreeSet<PathBuf>,
         campaign: Option<&'i crate::cards::CampaignSources>,
+        invocation: crate::cards::Invocation,
     ) -> Self {
         Self {
+            invocation,
             inputs,
             cache: IncludeCache {
                 campaign,
@@ -401,6 +441,15 @@ impl<'i> Reader<'i> {
             in_section_include: false,
             cells: 0,
             replayed: 0,
+        }
+    }
+
+    // Keep logical output cards in deck order alongside native save statements.
+    fn record_output(&mut self, output: &crate::cards::OutputCard) {
+        if self.cells == 0 {
+            if let Some((text, origin)) = output.logical("") {
+                self.flat.lines.push(Line::directive(text, origin));
+            }
         }
     }
 
@@ -471,11 +520,18 @@ impl<'i> Reader<'i> {
             };
             // Includes and inline headers are parsed immediately. Fold their
             // continuation before opening a file or checking the pin group.
-            if !spice && matches!(super::split(&text).0, "include" | "inline") {
+            let cmd = super::split(&text).0;
+            if (!spice && matches!(cmd, "include" | "inline"))
+                || (spice && cmd.eq_ignore_ascii_case(".lib"))
+            {
                 while let Some((j, (raw, _))) =
                     lines.next_if(|(_, (s, _))| block.is_none() && s.trim_start().starts_with('+'))
                 {
-                    let part = SpiceTemplate::spectre_line(raw, &mut block, j + 1);
+                    let part = if spice {
+                        Cow::Borrowed(crate::cards::physical_card(raw, Some(&text)))
+                    } else {
+                        SpiceTemplate::spectre_line(raw, &mut block, j + 1)
+                    };
                     crate::cards::append_continuation(text.to_mut(), &part[1..]);
                     self.flat.translated = true;
                 }
@@ -489,16 +545,23 @@ impl<'i> Reader<'i> {
                 file: file.clone(),
                 line: start,
             };
+            let (cmd, args) = super::split(&text);
+            let at = |e| located(Some(&origin), e);
+            if selection
+                .boundary(cmd, args, &origin, &mut spice)
+                .map_err(at)?
+            {
+                self.flat.translated |= cmd.starts_with('.');
+                previous = None;
+                continue;
+            }
             if spice && selection.active() {
                 self.flat.conditions.record(&text, &origin, true);
             }
-            if output.continuation(&text)? {
-                continue;
+            if !text.starts_with('+') {
+                self.record_output(&output);
             }
-            let (cmd, args) = super::split(&text);
-            let at = |e| located(Some(&origin), e);
-            if selection.boundary(cmd, args, &origin).map_err(at)? {
-                previous = None;
+            if output.continuation(&text)? {
                 continue;
             }
             let language_header = cmd == "simulator" && selection.section.is_none();
@@ -510,10 +573,7 @@ impl<'i> Reader<'i> {
             } else {
                 Cow::Borrowed("")
             };
-            match conditions
-                .select(&directive, args, self.cells != 0)
-                .map_err(at)?
-            {
+            match conditions.select(&directive, args).map_err(at)? {
                 MixedCard::Skip => {
                     self.flat.translated = true;
                     previous = None;
@@ -635,7 +695,13 @@ impl<'i> Reader<'i> {
                 _ if spice && cmd.eq_ignore_ascii_case(".control") => {
                     self.flat.translated = true;
                     let mut raw = lines.by_ref().map(|(i, (raw, _))| (i, raw));
-                    let block = crate::cards::ControlBlock::read(&mut raw, line.origin, args, dir)?;
+                    let block = crate::cards::ControlBlock::read_with_invocation(
+                        self.invocation,
+                        &mut raw,
+                        line.origin,
+                        args,
+                        dir,
+                    )?;
                     self.flat.control.accept(&block)?;
                     let start = self.flat.lines.len();
                     for (text, origin) in block.cards {
@@ -672,7 +738,7 @@ impl<'i> Reader<'i> {
                     self.flat.translated |= spice && cmd.eq_ignore_ascii_case("include")
                         || path_needs_translation
                         || args.contains('\\');
-                    self.include(args, dir, spice, &line.origin).map_err(at)?;
+                    self.include(&line, dir)?;
                     previous = None;
                 }
                 _ if spice && cmd.eq_ignore_ascii_case("pre_osdi") => {
@@ -694,6 +760,7 @@ impl<'i> Reader<'i> {
                 path.display()
             )));
         }
+        self.record_output(&output);
         output.finish()?;
         branches.finish(&mut self.flat.lines)?;
         conditions
@@ -719,8 +786,26 @@ impl<'i> Reader<'i> {
         Ok(())
     }
 
-    fn include(&mut self, args: &str, dir: &Path, spice: bool, origin: &SourceLine) -> Result<()> {
-        let key = self.cache.target(args, dir)?;
+    fn include(&mut self, line: &Line, dir: &Path) -> Result<()> {
+        let (cmd, args) = super::split(&line.text);
+        let origin = &line.origin;
+        let spice = line.spice;
+        let at = |e| located(Some(origin), e);
+        let key = if spice && cmd.eq_ignore_ascii_case(".lib") {
+            self.flat.translated = true;
+            crate::cards::Include::resolve(&line.text, origin)?.target
+        } else {
+            self.cache.target(args, dir).map_err(at)?
+        };
+        self.include_target(key, spice, origin).map_err(at)
+    }
+
+    fn include_target(
+        &mut self,
+        key: crate::cards::IncludeTarget,
+        spice: bool,
+        origin: &SourceLine,
+    ) -> Result<()> {
         if let Some(message) = crate::cards::include_cycle(&self.stack, &key) {
             return Err(error(message));
         }
@@ -775,24 +860,15 @@ pub(super) fn read(
     dir: &Path,
     inputs: &mut BTreeSet<PathBuf>,
 ) -> Result<Flat> {
-    read_bound(src, path, dir, inputs, BTreeMap::new(), None, false)
-}
-
-pub(super) fn read_bound(
-    src: &str,
-    path: &Path,
-    dir: &Path,
-    inputs: &mut BTreeSet<PathBuf>,
-    bindings: BTreeMap<String, String>,
-    campaign: Option<&crate::cards::CampaignSources>,
-    inventory: bool,
-) -> Result<Flat> {
-    let conditions = super::structural::Conditions {
-        bindings,
-        inventory: inventory.then(Vec::new),
-        ..Default::default()
-    };
-    select(src, path, dir, inputs, conditions, campaign)
+    select(
+        src,
+        path,
+        dir,
+        inputs,
+        Default::default(),
+        None,
+        Default::default(),
+    )
 }
 
 pub(super) fn select(
@@ -802,8 +878,9 @@ pub(super) fn select(
     inputs: &mut BTreeSet<PathBuf>,
     conditions: super::structural::Conditions,
     campaign: Option<&crate::cards::CampaignSources>,
+    invocation: crate::cards::Invocation,
 ) -> Result<Flat> {
-    let mut reader = Reader::new(path, inputs, campaign);
+    let mut reader = Reader::new(path, inputs, campaign, invocation);
     reader.flat.conditions = conditions;
     let lines = src
         .trim_start_matches('\u{feff}')
@@ -819,12 +896,11 @@ pub(super) fn selected_include(
     campaign: Option<&crate::cards::CampaignSources>,
 ) -> Result<Vec<Line>> {
     let path = line.origin.file.as_ref();
-    let mut reader = Reader::new(path, inputs, campaign);
+    let mut reader = Reader::new(path, inputs, campaign, Default::default());
     // The file is part of the calling cell. Its own guards can also
     // depend on instance parameters.
     reader.cells = 1;
-    let args = super::split(&line.text).1;
-    reader.include(args, path.parent().unwrap(), line.spice, &line.origin)?;
+    reader.include(line, path.parent().unwrap())?;
     Ok(finish(reader)?.lines)
 }
 
@@ -839,6 +915,9 @@ fn finish(mut reader: Reader<'_>) -> Result<Flat> {
         .any(|line| !line.spice && (line.opens_cell() || line.closes_cell()));
     let mut subckts = crate::cards::Subckts::default();
     for line in &mut reader.flat.lines {
+        if !line.spice {
+            reader.flat.translated |= SpiceTemplate::unescape_spectre_names(&mut line.text);
+        }
         let top = depth.top_level(line);
         let (cmd, args) = super::split(&line.text);
         if !line.spice && cmd != "include" {
@@ -1230,12 +1309,13 @@ R2 d
                     6,
                     r#"M1 d g s b model $mfactor=2 file="dir//a ; $ b" other='a // b'"#
                 ),
+                (9, ".probe tran V(d, s)"),
                 (12, ".tran 1n 10n"),
                 (15, "R2 d 0 1k"),
             ]
         );
         assert_eq!(flat.control_blocks.len(), 1);
-        assert_eq!(flat.control_blocks[0], 2..3);
+        assert_eq!(flat.control_blocks[0], 3..4);
         assert_eq!(
             crate::front::tokens(cards[1].1)?,
             [

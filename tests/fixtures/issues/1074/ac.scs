@@ -1,0 +1,8 @@
+simulator lang=spectre
+parameters gg=1
+V1 (in 0) vsource dc=1 mag=1
+R1 (in out) resistor r=1k
+R2 (out 0) resistor r=1k*gg
+s1 sweep param=gg values=[1 2] {
+  n1 ac start=1k stop=1k dec=1
+}

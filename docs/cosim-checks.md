@@ -10,11 +10,14 @@ Add a `checks` object to a [v3 connection map](cosim.md#pin-map).
 
 Select `rising`, `falling` or `both` with `clock_edge` and `data_edge`.
 The defaults are rising clock edges and both data edges at the DUT.
-Physical setup uses the last far-threshold arrival, or the next arrival
-for data in transition. Hold starts at the first near-threshold departure.
+Physical setup uses the last far-threshold arrival. If data is between
+thresholds at capture, setup waits for the next valid level. This includes
+data that starts between thresholds and a runt that returns to the same
+level. Hold starts at the first near-threshold departure.
 A departure counts even if data stays between thresholds through stop.
 Coincident arrivals count against hold alone. A capture with steady data
-passes as quiet. No capture or an unfinished hold window gives exit 5.
+passes as quiet. No capture, data still awaiting a valid level at stop,
+or an unfinished hold window gives exit 5.
 Non-overlap includes intervals already active at startup or still open
 at stop. For an open overlap, the reported duration ends at stop.
 Negative slack gives exit 1. Set `report_only` per check or under `report`
@@ -23,8 +26,12 @@ to keep verdicts without binding the exit status.
 Set `structure.timing_max_step_ps` to cap the analog step. With
 `--verify-timing`, a second run limits each island to half its largest
 accepted step, even when adaptive stepping stayed below the cap. A margin within
-`uncertainty_s` is inconclusive. Inspect `summary.timing` in JSON for up
-to five worst rows per domain, ordered by slack, clock time and kind,
+`uncertainty_s` is inconclusive. With `--sweep --verify-timing`, each corner
+gets its own second run. The table adds `timing_*_uncertainty_s` columns
+for configured limits and keeps the original run's slack and hashes.
+JSON checks identify the corner by `point`. For a single run, inspect
+`summary.timing` in JSON for up to five worst rows per domain,
+ordered by slack, clock time and kind,
 and runt peaks and durations. Times are seconds.
 
 Put `"rtl":[{"name":"state","path":"u_ctl.state"}]` under `observe`.
@@ -42,20 +49,47 @@ A binding failure still wins.
 zams wave query --events cosim.events --observe trace.observe --signal 'sta*' --edge rising --json -o edges.csv
 ```
 
+For scalar logic in either log, `--edge rising` matches `0` to `1`, `0` to
+`x` or `z`, and `x` or `z` to `1`. Falling edges reverse these transitions.
+A pulse through an unknown level can therefore produce two matches per edge.
+Only `--edge any` includes initial values and changes between `x` and `z`.
+Vectors compare as unsigned values when both values are fully known.
+Real signals compare numerically.
+
 The JSON preview contains up to 20 rows. CSV contains all matches.
 An empty selection succeeds. Unknown literal names and malformed logs
 give exit 3, invalid options give exit 2 and output failures give exit 6.
 
-Use `--min-pulse-ps`
-to check complete logic pulses. No complete pulse gives exit 5. A short pulse
-gives exit 1 and recording continues. Inspect `summary.pulse_violations` and
-up to 20 examples alongside the minimum width in `checks`.
+Use `--min-pulse-ps` to check complete logic pulses during cosimulation or
+event export. An `a2d` edge completes when the receiver reaches the opposite
+known level. For example, `0 → X → 1 → X → 0` measures from the 1 to the final
+0. Returning through X to the same level adds no edge. Z interrupts the pulse.
+No complete pulse gives exit 5. A short pulse gives exit 1 and recording
+continues. Inspect `summary.pulse_violations` and up to 20 examples alongside
+the minimum width in `checks`.
 
 Repeat `-o` for a native `.xwf2` or `.zwf` recording, `.events`, `.vcd` and
 `.fst`. Native files publish before conversion. A failed limit preserves
 the recordings. A failed cold verification discards unverified results.
 Use `--no-wave` for scalars alone. A Monte Carlo run reports map violations
-separately from yield requirements.
+separately from yield requirements. A quiet timing check leaves its slack
+column empty and the trial can still pass. An explicit numeric yield
+requirement on that column needs a measured value to pass.
+
+In `mc --analysis cosim`, a binding map failure marks the row `failed` and
+gives exit 1. An inconclusive binding check marks it `unresolved` and gives
+exit 5 unless a failure takes precedence. Completed trials keep their scalar
+values and hashes. Yield still uses the requested specs independently.
+Check stderr for the affected runs or use `--json` for per-trial checks and
+the counts `summary.map_violations` and `summary.map_inconclusive`. The counts
+include report-only results, which leave the verdict unchanged.
+
+In `study run`, a failed or inconclusive
+binding map check prevents that trial from passing joint yield. Each
+individual spec still uses its captured measurement. See
+`points[].cosim_checks` in `report.json` for affected tests, verdicts,
+check names and trial counts. `study report` and `study run --resume`
+reuse the stored verdicts.
 
 ## Map migration
 
@@ -215,6 +249,8 @@ the HDL prefix from time zero. Only the analog prefix is skipped.
 Add `--held-drive` to restore to stop digital execution at the cut.
 The analog solver continues to transient stop with the existing logic
 and RNM drive targets. Crossings still appear in the event log.
+With `--observe-out`, the RTL log ends at the cut and includes changes
+at that tick.
 
 ## Branch timelines
 

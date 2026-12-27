@@ -335,7 +335,7 @@ fn hidden_energy(
         let stop = w.stop + extra;
         let t = b.transient(v, &inputs, Fixture::Load(load), Window { stop, step, ..w })?;
         Ok(t.energy
-            - lookup(leaks, before, h.q).rail * (w.mid - w.energy_from)
+            - lookup(leaks, before, h.q).rail * (w.mid - w.measure_from)
             - lookup(leaks, after, h.q).rail * (stop - w.mid))
     };
     for step in [w.step, w.step / 2.] {
@@ -393,7 +393,7 @@ fn extra_charge(b: &mut Bench, pin: usize, slew: f64, load: f64, leaks: &[Leakag
         (t, w, lookup(leaks, 0, None), lookup(leaks, 1 << pin, None))
     };
     Ok(t.charge.iter().sum::<f64>()
-        - before.gate[pin] * (w.mid - w.start)
+        - before.gate[pin] * (w.mid - w.measure_from)
         - after.gate[pin] * (w.stop - w.mid))
 }
 
@@ -428,19 +428,6 @@ fn characterize(b: &mut Bench, j: Probe, leaks: &[Leakage], mode: PowerMode) -> 
     let v = s.rails[0];
     let seq = b.cell.sequential();
     let clock_arc = seq && j.arc.pin == 1;
-    let (t, w) = if clock_arc {
-        Capture {
-            data: j.slew,
-            clock: j.slew,
-            rise: j.rise,
-            load: j.load,
-        }
-        .clock_arc(b)?
-    } else {
-        combinational(b, j)?
-    };
-    let [delay, transition] = timing(s, j, &t.output, w)?;
-    let dv = t.output.last().unwrap().1 - t.output[0].1;
     let input_rise = clock_arc || j.input_rise();
     let (before, after) = if clock_arc {
         // Clock always rises, with data held at the target output.
@@ -451,37 +438,51 @@ fn characterize(b: &mut Bench, j: Probe, leaks: &[Leakage], mode: PowerMode) -> 
     };
     let initial = lookup(leaks, before, seq.then_some(!j.rise));
     let final_state = lookup(leaks, after, seq.then_some(j.rise));
-    // Bound residual energy through the half-period before capture to 0.01 fJ.
-    if clock_arc && (t.initial_power - initial.rail).abs() * (w.mid - w.energy_from) > 1e-17 {
-        return Err(crate::Exit::Inconclusive.error(format!(
-            "unsettled data edge at clock energy boundary: {} vs {} W",
-            t.initial_power, initial.rail
-        )));
-    }
-    let leak = initial.rail * (w.mid - w.energy_from) + final_state.rail * (w.stop - w.mid);
-    let mut gate = [0.; 2];
-    let mut accumulate = |i: usize, state: &Leakage, dt: f64| {
-        gate[i] += state.gate[j.arc.pin] * dt;
+    let arc = Capture {
+        data: j.slew,
+        clock: j.slew,
+        rise: j.rise,
+        load: j.load,
     };
-    if clock_arc {
-        // The data edge precedes the clock edge by one period.
-        let data = 0.75 * w.mid;
-        accumulate(
-            0,
-            lookup(leaks, usize::from(!j.rise), Some(!j.rise)),
-            data - w.start,
-        );
-        accumulate(0, initial, w.mid - data);
-    } else {
-        accumulate(0, initial, w.mid - w.start);
-    }
-    accumulate(1, final_state, w.stop - w.mid);
+    let mut retries = [s.settle, 4. * s.settle, 16. * s.settle].into_iter();
+    let mut settle = 0.;
+    let (t, w, pre, post, leak) = loop {
+        let (t, w) = if clock_arc {
+            arc.clock_arc(b, settle)?
+        } else {
+            combinational(b, j)?
+        };
+        let pre = w.mid - w.measure_from;
+        let post = w.stop - w.mid;
+        let leak = initial.rail * pre + final_state.rail * post;
+        // Allow a weak-inversion tail relative to the nominal clock energy.
+        // If it exceeds that budget, delay capture and both integrals
+        // together until the residual fits the absolute settling bound.
+        let residual = (t.initial_power - initial.rail).abs() * pre;
+        let limit = if settle == 0. {
+            (0.005 * (t.energy - leak).abs()).max(1e-17)
+        } else {
+            1e-17
+        };
+        if !clock_arc || (residual.is_finite() && residual <= limit) {
+            break (t, w, pre, post, leak);
+        }
+        let Some(extra) = retries.next() else {
+            return Err(crate::Exit::Inconclusive.error(format!(
+                "unsettled data edge at clock energy boundary: {residual:e} J exceeds {limit:e} J"
+            )));
+        };
+        settle = extra;
+    };
+    let [delay, transition] = timing(s, j, &t.output, w)?;
+    let dv = t.output.last().unwrap().1 - t.output[0].1;
     // During a linear ramp the conductive current changes continuously.
     // Each half differs from its endpoint baseline by a triangle of
     // base ramp/2 and height (I_after - I_before)/2.
-    let correction = (final_state.gate[j.arc.pin] - initial.gate[j.arc.pin]) * s.ramp(j.slew) / 8.;
-    gate[0] += correction;
-    gate[1] -= correction;
+    let i_before = initial.gate[j.arc.pin];
+    let i_after = final_state.gate[j.arc.pin];
+    let correction = (i_after - i_before) * s.ramp(j.slew) / 8.;
+    let gate = [i_before * pre + correction, i_after * post - correction];
     let cap = [0, 1].map(|i| {
         let displacement = t.charge[i] - gate[i];
         // A purely resistive pin can cancel down to the rounding error
@@ -503,13 +504,13 @@ fn characterize(b: &mut Bench, j: Probe, leaks: &[Leakage], mode: PowerMode) -> 
     // Only remove the load charge delivered inside the energy window.
     // The earlier CCS trace can still include conditioning feedthrough.
     let energy_swing = if clock_arc {
-        let i = t.output.partition_point(|p| p.0 < w.energy_from);
+        let i = t.output.partition_point(|p| p.0 < w.measure_from);
         if i == 0 || i == t.output.len() {
             return Err("clock energy boundary outside measured waveform".into());
         }
         let (a, x) = t.output[i - 1];
         let (b, y) = t.output[i];
-        t.output.last().unwrap().1 - (x + (y - x) * (w.energy_from - a) / (b - a))
+        t.output.last().unwrap().1 - (x + (y - x) * (w.measure_from - a) / (b - a))
     } else {
         dv
     };
@@ -662,14 +663,17 @@ fn constraints(
 }
 
 pub(super) fn library(s: &Spec, slews: &[f64], loads: &[f64]) -> String {
-    header(s, slews, loads, PowerMode::Legacy)
+    // The macro writer emits its own temperature with the supply maps.
+    header(s, slews, loads, PowerMode::Legacy, None)
 }
 
-fn header(s: &Spec, slews: &[f64], loads: &[f64], mode: PowerMode) -> String {
+fn header(s: &Spec, slews: &[f64], loads: &[f64], mode: PowerMode, temp: Option<f64>) -> String {
     let mut out = String::from("library (zams) {\n  delay_model : table_lookup;\n  time_unit : \"1ns\";\n  voltage_unit : \"1V\";\n  current_unit : \"1mA\";\n");
     mode.header(&mut out, s);
+    if let Some(temp) = temp {
+        writeln!(out, "  nom_temperature : {temp};").unwrap();
+    }
     if let Some(corner) = &s.corner {
-        writeln!(out, "  nom_temperature : {};", corner.temp_c).unwrap();
         writeln!(
             out,
             "  operating_conditions ({}) {{ voltage : {}; temperature : {}; }}",
@@ -783,11 +787,16 @@ pub(super) fn generate_with_options(
         check_macro(&report)?;
         return Ok(report);
     }
+    let (extracted, wrapper) = super::extract::prepare(s, mode)?;
+    let temp = s.temperature(
+        wrapper
+            .as_ref()
+            .or_else(|| extracted.first().map(|x| &x.deck)),
+    )?;
     let mut report = Report {
-        text: header(s, &slews, &loads, mode),
+        text: header(s, &slews, &loads, mode, Some(temp)),
         ..Default::default()
     };
-    let (extracted, wrapper) = super::extract::prepare(s, mode)?;
     let inputs: Vec<Vec<_>> = extracted
         .iter()
         .map(|x| x.pins.iter().map(String::as_str).collect())

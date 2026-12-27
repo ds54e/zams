@@ -1,0 +1,24 @@
+`include "disciplines.vams"
+module sqmos(d,g,s,b);
+  inout d,g,s,b;
+  electrical d,g,s,b;
+  parameter real kp=20m, vto=0.5, lambda=0.1;
+  (* desc="drain current" *) real id;
+  (* desc="gate current" *) real ig;
+  (* desc="source current" *) real is;
+  (* desc="bulk current" *) real ib;
+  (* desc="output conductance" *) real gds;
+  real vov, vds;
+  analog begin
+    vov = V(g,s) - vto;
+    vds = V(d,s);
+    if (vov <= 0) id = 0;
+    else if (vds < vov) id = kp*(vov-vds/2)*vds*(1+lambda*vds);
+    else id = kp*vov*vov/2*(1+lambda*vds);
+    gds = ddx(id, V(d));
+    ig = 0;
+    is = -id;
+    ib = 0;
+    I(d,s) <+ id;
+  end
+endmodule

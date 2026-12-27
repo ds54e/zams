@@ -54,14 +54,20 @@ pub(super) fn zoom(mut args: Vec<String>) -> crate::Result<()> {
     let column = query::column(&reader, probe)?;
     let range = window.sampled_rows(&mut reader, run)?;
     let bounds = reader.min_max(column, range.clone())?;
+    let samples = range.end - range.start;
+    if crate::outcome::json() {
+        writeln!(
+            crate::outcome::stdout(),
+            r#"{{"analysis":"zoom","columns":["samples","min","max"],"rows":[[{samples},{},{}]]}}"#,
+            crate::json_number(bounds.map(|(min, _)| min)),
+            crate::json_number(bounds.map(|(_, max)| max))
+        )?;
+        return Ok(());
+    }
     writeln!(crate::outcome::stdout(), "samples,min,max")?;
     match bounds {
-        Some((min, max)) => writeln!(
-            crate::outcome::stdout(),
-            "{},{min:.17e},{max:.17e}",
-            range.end - range.start
-        )?,
-        None => writeln!(crate::outcome::stdout(), "{},,", range.end - range.start)?,
+        Some((min, max)) => writeln!(crate::outcome::stdout(), "{samples},{min:.17e},{max:.17e}")?,
+        None => writeln!(crate::outcome::stdout(), "{samples},,")?,
     }
     Ok(())
 }

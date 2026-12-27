@@ -501,11 +501,44 @@ fn empty_circuits_are_refusals() {
         "title\n.op\n.end\n",
     ] {
         fs::write(f.0.join("dut.sp"), deck).unwrap();
-        let j = summary(&f.run(&["why", "dut.sp", "--live", "--json"], 4));
+        let text = f.run(&["why", "dut.sp", "--live", "--json"], 3);
+        assert_eq!(
+            json::parse(&text)["diagnostics"].array()[0]["code"].string(),
+            "INPUT"
+        );
+        let j = summary(&text);
         assert_eq!(j["status"].string(), "refusal", "{deck:?}: {j:?}");
         assert!(j["causes"].array()[0]["summary"]
             .string()
             .contains("no circuit elements"));
+    }
+}
+
+#[test]
+fn live_refuses_outer_sweeps_as_located_input_errors() {
+    let f = Fixture::new();
+    for (card, name) in [
+        (".step param r 1k 3k 1k", ".step"),
+        (".temp 0 27 85", ".temp"),
+    ] {
+        fs::write(
+            f.0.join("dut.sp"),
+            format!("divider\n.param r=1k\nV1 a 0 1\nR1 a 0 {{r}}\n{card}\n.op\n.end\n"),
+        )
+        .unwrap();
+        for extra in [&[][..], &["--analysis", "tran"], &["--time", "0"]] {
+            let mut args = vec!["why", "dut.sp", "--live", "--json"];
+            args.extend_from_slice(extra);
+            let doc = json::parse(&f.run(&args, 3));
+            let diagnostic = &doc["diagnostics"].array()[0];
+            assert_eq!(diagnostic["code"].string(), "INPUT");
+            assert_eq!(diagnostic["line"].number(), 5.);
+            assert_eq!(diagnostic["object"].string(), name);
+            assert_eq!(doc["summary"]["status"].string(), "refusal");
+            let cause = &doc["summary"]["causes"].array()[0];
+            assert_eq!(cause["node_or_device"].string(), name);
+            assert_eq!(cause["location"]["line"].number(), 5.);
+        }
     }
 }
 

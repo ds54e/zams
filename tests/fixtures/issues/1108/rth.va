@@ -1,0 +1,13 @@
+`include "disciplines.vams"
+module rth(p, n);
+  inout p, n;
+  electrical p, n;
+  thermal dt;
+  parameter real rt = 300;
+  parameter real ct = 1n;
+  analog begin
+    I(p,n) <+ V(p,n)/1000*(1 - 1e-3*Temp(dt));
+    Pwr(dt) <+ Temp(dt)/rt - V(p,n)*V(p,n)/1000;
+    Pwr(dt) <+ ddt(ct*Temp(dt));
+  end
+endmodule

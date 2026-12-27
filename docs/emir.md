@@ -50,7 +50,7 @@ Every wire option requires an extraction file, even alongside `--thermal-audit`.
 
 Bare `emir` uses `zams.emir/1`. With `--json`, read `summary.segments` in `zams.result/2` and inspect `checks` for the verdict. The report identifies each original resistor by file, line, net and segment ID. Over the full transient, `i_avg_a` is signed from the first node to the second. Limits apply to its magnitude, `i_rms_a` and absolute `i_peak_a`. The solver lands on sine drive extrema and integrates current and squared current on each accepted quadratic and tests interior extrema. `v_drop_v` is the maximum absolute difference from the pad to either endpoint. Ground bounce is the maximum absolute voltage of the selected return relative to node 0. With a wire thermal resistance in K/W, `delta_t_k` is the tile rise plus RMS current squared times wire resistance times thermal resistance. The optional `--tc1` in 1/K scales resistance for this estimate by `1 + tc1 * tile_rise`.
 
-For time-resolved linear drives, Zams halves the observed maximum step and estimates current uncertainty from successive solutions. A wire passes when every upper bound meets its limit. A lower bound above a limit gives `FAIL`. After up to seven refinements, a remaining overlap gives `INCONCLUSIVE` and exit 5 unless a violation already determines the verdict.
+For time-resolved linear drives, Zams bisects each accepted time interval, including short steps near source edges. Linear RLC networks with constant mutual coupling (`K` cards) use this same refinement. It estimates uncertainty from changes in average, RMS and peak current between successive solutions. With `--self-heating`, the refinement also checks changes in steady and peak transient temperature rise. Thermal feedback convergence alone does not establish time resolution. A wire passes when every upper bound meets its limit. A lower bound above a limit gives `FAIL`. After up to seven refinements, a remaining overlap gives `INCONCLUSIVE` and exit 5 unless a violation already determines the verdict.
 
 On nonlinear decks a private replay bisects steps near MOS cutoff and during large voltage changes. OSDI uses voltage changes alone. The report uses the largest current and ground bounce seen on either mesh. Voltage drop comes from the complete replay, or the largest observed drop if the replay is capped. By default average and RMS stay on the original mesh. Compare `refined_steps` with `accepted_steps` and inspect `refinement` for the method.
 
@@ -63,6 +63,13 @@ With complete limits, `--peak-basis refined` grades average and RMS integrated o
 `--solver auto` is the default. Choose `--solver amg` for grounded linear RC grids with independent current sources. Connect pads through resistors to ground in rail-relative coordinates. Transients use TR-BDF2 from DC and require continuous drives. Use `--solver direct` for the voltage source in the opening example.
 
 Add `--self-heating` to `--solver amg` to model resistance feedback from the wire current history. Set `--tcr` in 1/K and `--rth-ambient` in K/W. The default `--max-delta-t 10` limits both steady and peak transient temperature rise to 10 K. With `--json`, inspect `summary.self_heating` for both maxima and the zero-based indices of violating segments. Run `--thermal-audit` separately with `auto` or `direct`.
+
+The wire starts at the tile temperature. Both the resistance correction
+`1 + tcr * delta_t_k` and the limit use the total rise above ambient,
+including `--tile-k`. The segment's `delta_t_k` gives the steady rise with
+feedback. If you also supply `--rth-wire`, `one_way_delta_t_k` reports the
+separate estimate using `--tc1`. Only the feedback calculation determines
+the thermal verdict.
 
 ## Rank wires by hotspot sensitivity
 

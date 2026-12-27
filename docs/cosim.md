@@ -91,6 +91,10 @@ Map at least one port or measurement. Here is a manual map.
 ```
 
 A more specific `rz` overrides release resistance. Keep `trise_ps` and `tfall_ps` in picoseconds.
+Use `tx_ps` for the receiver delay in picoseconds. A nonzero `tx_x_ps`
+overrides that delay for transitions to X. Shared defaults and rules can
+serve both directions. Setting either delay directly on a `d2a` port gives
+exit 3. The IE report shows zero receiver delay on output drivers.
 
 ## Optional auto-connect
 
@@ -136,6 +140,12 @@ Veryl, Celox and `--digital-backend cmd` use V4 at all ticks regardless of
 
 Veryl also accepts a directory or `Veryl.toml`.
 See [controller limits](limits.md#external-digital-controllers).
+
+An immediate SV assertion that calls `$error` gives exit 4 in `cosim`.
+Verilator builds enable assertions. Celox sends DUT messages to stderr.
+For Icarus, Zams recognizes the simulator's error location and time/scope
+lines even when the process exits successfully. In Monte Carlo runs, a
+digital simulation error marks that trial `failed` and other trials continue.
 
 Select Verilator with `--digital-backend verilator`.
 DPI builds require Verilator, Make and a C++ compiler. Use `--sv` or `-f`
@@ -410,9 +420,9 @@ Verilator separately.
 To install companion runners in GitHub Actions, set `cosim-runners`.
 
 ```yaml
-- uses: ds54e/zams/.github/actions/setup-zams@v0.58.0
+- uses: ds54e/zams/.github/actions/setup-zams@v0.58.1
   with:
-    version: v0.58.0
+    version: v0.58.1
     cosim-runners: 'true'
 ```
 
@@ -474,6 +484,12 @@ across Icarus Verilog and Verilator.
 ## Recordings and restore
 
 Default event-mode output is `cosim.xwf2` and `cosim.events`. Set `--wave-out FILE` and `--event-log FILE` to rename them. Successful runs atomically replace matching recordings unless `--no-clobber` is set. `--no-wave` suppresses recording and conflicts with recording options, `--min-pulse-ps` and `--save-at`. Keep the event log for [VCD or FST export](integrations.md#gtkwave-and-surfer).
+
+At an instantaneous change on an exchange, the default adaptive grid records two rows at the same time. The first holds the values just before the change and the second holds the settled values. This preserves the crossing time in `wave find` and `wave meas` even when only a digital pin changes. The uniform grid samples the settled side at grid points.
+
+Use `.save v(c)` or `.print tran v(q,c)` in an analog deck to add voltages to the map's `observe.probes`. Each deck selects nodes on its own island. Recordings require explicit voltage probes. Wildcards, branch currents and device vectors are unsupported.
+
+Use `.four 2g v(c)` to measure the final 2 GHz period on the committed coupled trajectory. The harmonic table and THD appear on stderr and in `runs[].four` with `--json`, even with `--no-wave`. Scalar-only sweeps, checkpoints and incremental replay do not support `.four`.
 
 Explicit `--save-at T_PS FILE` checkpoints are create-only. Use `--restore FILE` with unchanged deck, pin map, view configuration, tick, mode and grid. SV replay stops on a drive mismatch.
 

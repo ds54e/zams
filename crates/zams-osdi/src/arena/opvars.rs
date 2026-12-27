@@ -60,7 +60,7 @@ impl OsdiArena {
         result
     }
 
-    pub(super) fn mos_currents(&mut self, bias: &[f64]) -> Result<[f64; 4]> {
+    pub(super) fn mos_currents(&mut self, bias: &[f64], time: f64) -> Result<[f64; 4]> {
         let roles = self.lib.mos_roles(&self.model().name)?;
         self.separate_pins(bias, |a, v| {
             let rows = roles
@@ -69,7 +69,7 @@ impl OsdiArena {
             if rows.iter().any(|&row| row >= a.active_nodes()) {
                 return Err(invalid("collapsed MOS current terminal"));
             }
-            let dc = a.eval(v, 0., ANALYSIS_DC | ANALYSIS_STATIC)?;
+            let dc = a.eval(v, time, ANALYSIS_DC | ANALYSIS_STATIC)?;
             Ok(rows.map(|row| dc.f[row]))
         })
     }
@@ -119,6 +119,7 @@ impl OsdiArena {
     pub(super) fn vbic_opvars<const N: usize>(
         &mut self,
         bias: &[f64],
+        time: f64,
         names: [&str; N],
     ) -> Result<[Option<f64>; N]> {
         self.separate_pins(bias, |a, v| {
@@ -134,9 +135,9 @@ impl OsdiArena {
             let sign = f64::from(a.get_int_param(ParamScope::Model, "type")?);
             let vbe = sign * (v[bi] - v[ei]);
             let vbc = sign * (v[bi] - v[ci]);
-            let dc = a.eval(v, 0., ANALYSIS_DC | ANALYSIS_STATIC)?;
+            let dc = a.eval(v, time, ANALYSIS_DC | ANALYSIS_STATIC)?;
             let [ic, ib, ie, is] = std::array::from_fn(|i| dc.f[i]);
-            let ac = a.eval(v, 0., ANALYSIS_AC)?;
+            let ac = a.eval(v, time, ANALYSIS_AC)?;
             let entry = |row, col| {
                 let mut y = [0., 0.];
                 for (i, &(r, c)) in ac.scatter.jacobian.iter().enumerate() {
@@ -167,7 +168,7 @@ impl OsdiArena {
             // from the base row without disturbing either junction bias.
             let mut base = v.to_vec();
             base[bx] = v[bi];
-            let stamp = a.eval(&base, 0., ANALYSIS_DC | ANALYSIS_STATIC)?;
+            let stamp = a.eval(&base, time, ANALYSIS_DC | ANALYSIS_STATIC)?;
             let base_g = |col| {
                 stamp
                     .scatter

@@ -22,6 +22,7 @@ pub(super) fn uniform_window(columns: usize, period: u64) -> u64 {
 }
 
 impl Circuit<'_> {
+    /// Return the adaptive left limit for comparison with the settled exchange.
     pub(super) fn commit_interval(
         &mut self,
         tick: SvTick,
@@ -29,7 +30,7 @@ impl Circuit<'_> {
         mut row: Vec<f64>,
         wave: Option<&mut xwf2::Writer<File>>,
         uniform: Option<u64>,
-    ) -> Result<()> {
+    ) -> Result<Option<Vec<f64>>> {
         let quantum = self.quantum;
         let mut observe = |group: usize, segment: &CommittedSegment<'_>| -> Result<()> {
             for meter in &mut self.rnm.meters {
@@ -43,7 +44,8 @@ impl Circuit<'_> {
         let groups = self.resistances.len();
         let solver = self.bridge.solver_mut();
         let Some(wave) = wave else {
-            return visit_dense(solver, groups, end, |i, s| observe(i, &s));
+            visit_dense(solver, groups, end, |i, s| observe(i, &s))?;
+            return Ok(None);
         };
         let count = self.voltages.len();
         let mut columns = vec![Vec::new(); groups];
@@ -52,8 +54,10 @@ impl Circuit<'_> {
         }
         let sense_offset = 1 + count + self.drives.len();
         let mut changes = events.iter().peekable();
-        let mut emit = |time, row_at, values: &[f64]| -> Result<()> {
-            while let Some(event) = changes.next_if(|e| e.at <= row_at) {
+        let mut advance = |row: &mut [f64], row_at| -> Result<()> {
+            // Coincident publications belong to the settled row, even when
+            // earlier fractional crossings were delivered in the same OPEN.
+            while let Some(event) = changes.next_if(|e| e.at <= row_at && e.at < end) {
                 if self.power.isolated(event.slot as usize) {
                     continue; // Only the effective value at OPEN reaches the peer.
                 }
@@ -64,9 +68,15 @@ impl Circuit<'_> {
                 }
                 row[sense_offset + index] = match &event.drive.value {
                     AmsValue::Norton { j, .. } => *j,
-                    v => logic_number(Logic::from_value(v)?),
+                    v => logic_number(
+                        self.transfers[event.slot as usize].apply(Logic::from_value(v)?),
+                    ),
                 };
             }
+            Ok(())
+        };
+        let mut emit = |time, row_at, values: &[f64]| -> Result<()> {
+            advance(&mut row, row_at)?;
             row[0] = time;
             row[1..1 + count].copy_from_slice(values);
             Ok(wave.row(&row)?)
@@ -84,7 +94,9 @@ impl Circuit<'_> {
         let visit = |group: usize, segment: CommittedSegment<'_>| -> Result<()> {
             observe(group, &segment)?;
             let fill = |at, values: &mut [f64]| {
-                let settled = segment.right_limit.filter(|_| at == segment.end);
+                let settled = segment
+                    .right_limit
+                    .filter(|_| at == segment.end && at != end);
                 let u = segment.fraction(at);
                 let voltage = |node| match settled {
                     Some(x) => zams_solve::voltage(x, node),
@@ -128,6 +140,10 @@ impl Circuit<'_> {
                     add(segment.end, time, row_at)?;
                     last_at = row_at;
                 }
+            } else {
+                // The final segments arrive together in group order. Retain
+                // each island's incoming polynomial, including clipped steps.
+                fill(end, &mut values);
             }
             next_row[group] = first + pending.len();
             let complete = *next_row.iter().min().unwrap();
@@ -142,7 +158,12 @@ impl Circuit<'_> {
         if !pending.is_empty() {
             return Err("incomplete island waveform interval".into());
         }
-        Ok(())
+        if uniform.is_some() {
+            return Ok(None);
+        }
+        advance(&mut row, end)?;
+        row[1..1 + count].copy_from_slice(&values);
+        Ok(Some(row))
     }
 }
 

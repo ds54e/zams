@@ -1611,6 +1611,60 @@ fn uniform_profile_probes_and_offline_vcd_share_one_recording() {
 }
 
 #[test]
+fn issue_991_receiver_pulses_cross_x_in_live_and_recorded_checks() {
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "short and long pulses
+Vdd vdd 0 1
+Vd d 0 pwl(0 0 1n 0 1.01n 1 1.013n 1 1.023n 0)
+Ve e 0 pwl(0 0 1n 0 1.01n 1 2n 1 2.01n 0)
+Rq q 0 1k
+.tran 10p 3n
+.end",
+    );
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs\nmodule sar(input d,e, output q); assign q=0; endmodule",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{
+        "settings":{"vdd":"vdd","low_ratio":0.3,"high_ratio":0.7},
+        "ports":{"a2d":[{"port":"d","node":"d","x_policy":"x"},{"port":"e","node":"e"}],
+                 "d2a":[{"port":"q","node":"q"}]}}}"#,
+    );
+    let args = ["--min-pulse-ps", "50", "--json"];
+    let live = b.cosim(
+        "dut.sp",
+        &[&["--digital-backend", "icarus"][..], &args].concat(),
+    );
+    let export = [
+        "wave",
+        "export",
+        "cosim.xwf2",
+        "--format",
+        "vcd",
+        "--out",
+        "pins.vcd",
+        "--events",
+        "cosim.events",
+    ];
+    let offline = b.run(&[&export[..], &args].concat());
+    for output in [live, offline] {
+        let doc = json::parse(&expect_code(output, 1));
+        assert_eq!(doc["summary"]["pulse_violations"].number(), 1.);
+        let check = &doc["checks"].array()[0];
+        assert_eq!(check["kind"].string(), "min_pulse");
+        assert_eq!(check["value"].number(), 13e-12);
+    }
+    // The X transitions must still be visible to the waveform consumer.
+    let edges = String::from_utf8(b.bytes("cosim.events")).unwrap();
+    assert_eq!(edges.matches("\ta2d\td\tx\n").count(), 2);
+    success(b.run(&[&export[..], &["--probe", "d(d)", "--min-pulse-ps", "13"]].concat()));
+}
+
+#[test]
 fn pulse_failure_leaves_all_cosim_destinations_unpublished() {
     let b = Bench::new();
     b.put("dut.sv", "`timescale 1ps/1fs\nmodule sar(output reg q=0); initial begin #1 q=1; #1 q=0; end endmodule");
@@ -1959,6 +2013,87 @@ mod trannoise;
 mod islands;
 
 #[test]
+fn issue_1117_deck_outputs_use_the_committed_coupled_waveform() {
+    let b = Bench::new();
+    let deck = include_str!("../../../tests/fixtures/issues/1117/cosim.sp");
+    b.put("dut.sp", deck);
+    b.put(
+        "dut.sv",
+        include_str!("../../../tests/fixtures/issues/1117/dut.sv"),
+    );
+    b.put(
+        "map.json",
+        include_str!("../../../tests/fixtures/issues/1117/map.json"),
+    );
+    let run = |args: &[&str]| {
+        b.cosim_top(
+            "dut.sp",
+            "dut",
+            &[&["--digital-backend", "icarus"][..], args].concat(),
+        )
+    };
+    let output = run(&[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(".four v(c) at 2000000000 Hz, THD = "),
+        "{stderr}"
+    );
+    assert!(success(output).contains("m1 = "));
+    let mut wave = b.wave("cosim.xwf2");
+    assert_eq!(wave.labels().iter().filter(|s| *s == "v(c)").count(), 1);
+    let c = column(&mut wave, "v(c)");
+    let q = column(&mut wave, "v(q)");
+    let diff = column(&mut wave, "v(q,c)");
+    assert!(c.iter().any(|&v| v > 0.99));
+    for ((q, c), d) in q.iter().zip(c).zip(diff) {
+        assert_eq!(q - c, d);
+    }
+
+    let report = json::parse(&success(run(&["--json", "--no-wave"])));
+    let trial = &report["runs"].array()[0];
+    assert!(trial["results"]["m1"].number() > 0.99);
+    let four = &trial["four"].array()[0];
+    assert_eq!(four["probe"].string(), "v(c)");
+    assert_eq!(four["fundamental_hz"].number(), 2e9);
+    let bins = four["harmonics"].array();
+    assert_eq!(bins.len(), 10);
+    // The odd harmonics of a unit square wave are filtered by the RC pole
+    // including the 1 ohm output resistance of the digital driver.
+    let amplitude = |k: f64| {
+        let wrc = std::f64::consts::TAU * 2e9 * 2001. * 20e-15;
+        2. / (std::f64::consts::PI * k * (k * wrc).hypot(1.))
+    };
+    let thd = 100.
+        * [3., 5., 7., 9.]
+            .map(amplitude)
+            .into_iter()
+            .fold(0., f64::hypot)
+        / amplitude(1.);
+    assert!((bins[1]["amplitude"].number() - amplitude(1.)).abs() < 1e-4);
+    assert!((four["thd_percent"].number() - thd).abs() < 0.01);
+
+    // Sampled mode must request the dense stream even without any .meas.
+    b.put("dut.sp", &deck.replace(".meas tran m1 max v(c)", ""));
+    let sampled = json::parse(&success(run(&["--mode", "sampled", "--json", "--no-wave"])));
+    let result = &sampled["runs"].array()[0]["four"].array()[0];
+    assert!((result["thd_percent"].number() - thd).abs() < 0.01);
+
+    for (card, reason) in [
+        (".save v(missing)", "missing"),
+        (".print tran v(missing)", "missing"),
+        (".four 2g v(missing)", "missing"),
+        (".save all", "explicit voltages"),
+        (".print tran i(Vdd)", "only voltages"),
+        (".four 2meg v(c)", "complete fundamental period"),
+    ] {
+        b.put("dut.sp", &deck.replace(".end", &format!("{card}\n.end")));
+        let report = json::parse(&expect_code(run(&["--json", "--no-wave"]), 3));
+        let message = report["diagnostics"].array()[0]["message"].string();
+        assert!(message.contains(reason), "{card}: {message}");
+    }
+}
+
+#[test]
 fn dense_measurements_and_final_probes_survive_grid_changes_and_restore() {
     let b = Bench::new();
     b.put(
@@ -2238,6 +2373,106 @@ fn mixed_behavioral_receiver_checks_nominal_and_mapped_returns() {
             && String::from_utf8_lossy(&out.stderr).contains("fixed supply requires vss=0"),
         "{out:?}"
     );
+}
+
+#[test]
+fn json_keeps_metrics_separate_from_dut_and_report_text() {
+    let b = Bench::new();
+    b.put(
+        "buffer.sp",
+        include_str!("../../../tests/fixtures/issues/1267/buffer.sp"),
+    );
+    b.put(
+        "map.json",
+        include_str!("../../../tests/fixtures/issues/1267/map.json"),
+    );
+    for (message, extra) in [
+        ("hello", &[][..]),
+        ("{ts:0}", &[]),
+        (r#"{\"runs\":[]}"#, &[]),
+        ("hello", &["--islands", "--profile"]),
+        ("staged", &["--incremental", "--verify-cold"]),
+    ] {
+        b.put(
+            "dut.sv",
+            &format!(
+                r#"module sar(input d, output q);
+            assign q = d;
+            initial $display("{message}");
+        endmodule"#
+            ),
+        );
+        let flags = [
+            "--digital-backend",
+            "icarus",
+            "--no-wave",
+            "--probe",
+            "v(q)",
+            "--json",
+        ];
+        let out = b.cosim("buffer.sp", &[&flags[..], extra].concat());
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let doc = json::parse(&success(out));
+        assert_eq!(doc["status"].string(), "COMPLETED");
+        assert_eq!(doc["total_rows"].number(), 1.);
+        let metrics = doc["runs"].array()[0]["metrics"].array();
+        for name in ["pk", "v(q)"] {
+            let m = metrics.iter().find(|m| m["name"].string() == name).unwrap();
+            assert!((m["value"].number() - 10_000. / 10_050.).abs() < 1e-12);
+        }
+        assert!(stderr.contains(&message.replace('\\', "")), "{stderr}");
+        if extra.contains(&"--islands") {
+            assert!(
+                stderr.contains("islands[") && stderr.contains("lte_rejections="),
+                "{stderr}"
+            );
+        }
+        if extra.contains(&"--verify-cold") {
+            assert_eq!(stderr.matches(message).count(), 1, "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn behavioral_receiver_uses_its_supply_before_map_overrides() {
+    let b = Bench::new();
+    b.put("dut.sv", "module sar(input ramp); endmodule");
+    let rx = include_str!("../../../tests/fixtures/issues/1329/rx.vams");
+    for (id, module, rail, pin, span) in [
+        ("own", rx.to_owned(), "Vdd vdd 0 1.8", "", 1.),
+        ("alias", rx.replace("vsup", "vdd"), "", "", 1.),
+        ("pin", rx.to_owned(), "", r#","vdd":1.2"#, 1.2),
+        (
+            "live",
+            rx.to_owned(),
+            "Vdd core 0 0.9",
+            r#","vdd":"core""#,
+            0.9,
+        ),
+    ] {
+        b.put("rx.vams", &module);
+        b.put(
+            "ramp.sp",
+            &format!("ramp\n{rail}\nV1 a 0 pwl(0 0 1n 1 2n 0)\nR1 a 0 1k\n.tran 2p 2n"),
+        );
+        b.put(
+            "map.json",
+            &format!(
+                r#"{{"schema_version":3,"structure":{{"connectmodules":["rx.vams"],
+            "ports":{{"a2d":[{{"port":"ramp","node":"a","connectmodule":"rx"{pin}}}]}}}}}}"#
+            ),
+        );
+        b.recording("ramp.sp", "sar", id, &["--digital-backend", "icarus"]);
+        let events = edges(&b.bytes(&format!("{id}.events")), "ramp");
+        assert_eq!(events.len(), 2, "{id} {events:?}");
+        for ((time, bit), (expected, logic)) in events
+            .into_iter()
+            .zip([(700. * span, 1), (2000. - 300. * span, 0)])
+        {
+            assert_eq!(bit, logic, "{id}");
+            assert!((time - expected).abs() < 0.01, "{id} {time} vs {expected}");
+        }
+    }
 }
 
 #[test]
@@ -3515,4 +3750,144 @@ echo "ZAMS_COSIM_RUNNER_V4 $digest"
 #[cfg(unix)]
 fn handshaking_peer(script: &str) -> String {
     script.replacen('\n', &format!("\n{HANDSHAKE}\n"), 1)
+}
+
+#[test]
+fn issue_965_ramp_end_at_a_source_breakpoint_keeps_the_midpoint() {
+    let b = Bench::new();
+    for (edge, rise, step) in [(1674, 1, "10p"), (1674, 1, "0.1p"), (1000, 50, "10p")] {
+        let end = edge + rise;
+        b.put(
+            "dut.sp",
+            &format!(
+                "Coincident breakpoints
+Vdd vdd 0 1
+Vd d 0 pwl(0 0 {end}p 0 {}p 1)
+Rd d 0 1k
+Rq q 0 1k
+.tran 10p 3n
+.meas tran t50 when v(q)=0.4761904762 rise=1
+.end",
+                end + 2
+            ),
+        );
+        b.put(
+            "dut.sv",
+            &format!(
+                "`timescale 1ps/1fs
+module dut(output reg q); initial begin q=0; #{edge} q=1; end endmodule"
+            ),
+        );
+        b.put(
+            "map.json",
+            &format!(
+                r#"{{"schema_version":3,"structure":{{"settings":{{"vdd":"vdd","tr_ps":{rise}}},
+"ports":{{"d2a":[{{"port":"q","node":"q"}}]}}}}}}"#
+            ),
+        );
+        let out = success(b.cosim_top(
+            "dut.sp",
+            "dut",
+            &[
+                "--digital-backend",
+                "icarus",
+                "--no-wave",
+                "--max-step",
+                step,
+                "--probe",
+                "t50",
+            ],
+        ));
+        let t50 = out
+            .lines()
+            .find_map(|s| s.strip_prefix("t50 = "))
+            .unwrap()
+            .parse::<f64>()
+            .unwrap();
+        assert!(
+            (t50 * 1e12 - f64::from(edge) - f64::from(rise) / 2.).abs() < 1e-6,
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn issue_969_feedback_preserves_x_band_and_supply_lockout_crossings() {
+    let b = Bench::new();
+    let ramp = "Vdd vdd 0 1\nVd d 0 pwl(0 0 1.1n 1 2.2n 0)";
+    let rc = "Vdd vdd 0 1\nVs s 0 pulse(0 1 0.1n 10p 10p 5n 10n)\nR1 s d 1k\nC1 d 0 1p";
+    let span = "Vdd vdd 0 pwl(0 1 1.1n 0 2.2n 1)\nVd d 0 1";
+    for (stimulus, policy, expected, final_q) in [
+        (
+            ramp,
+            r#""x_policy":"x""#,
+            "0@0 x@330 1@770 x@1430 0@1870",
+            0.,
+        ),
+        (
+            rc,
+            r#""x_policy":"x""#,
+            "0@0 x@461 1@1308 x@5464 0@6312",
+            0.,
+        ),
+        (span, r#""min_span_v":0.7"#, "1@0 x@330 1@1870", 1. / 1.05),
+    ] {
+        b.put(
+            "dut.sp",
+            &format!("X receiver\n{stimulus}\nRq q 0 1k\n.tran 10p 8n\n.end"),
+        );
+        b.put("map.json", &format!(r#"{{"schema_version":3,"structure":{{"settings":{{"vdd":"vdd","tr_ps":1,"low_ratio":0.3,"high_ratio":0.7}},
+"ports":{{"a2d":[{{"port":"d","node":"d",{policy}}}],"d2a":[{{"port":"q","node":"q"}}]}}}}}}"#));
+        for delay in ["", "#1", "#13"] {
+            b.put(
+                "dut.sv",
+                &format!(
+                    "`timescale 1ps/1fs
+module dut(input d, output q); assign {delay} q = d; endmodule"
+                ),
+            );
+            let out = b.recording(
+                "dut.sp",
+                "dut",
+                "rx",
+                &["--digital-backend", "icarus", "--probe", "v(q)"],
+            );
+            let q = out
+                .lines()
+                .find_map(|s| s.strip_prefix("v(q) = "))
+                .unwrap()
+                .parse::<f64>()
+                .unwrap();
+            assert!((q - final_q).abs() < 1e-9, "{out}");
+            let events = String::from_utf8(b.bytes("rx.events")).unwrap();
+            let trace = events
+                .lines()
+                .filter_map(|line| {
+                    let (t, value) = line.split_once("\ta2d\td\t")?;
+                    Some(format!("{value}@{}", t.split_once('.')?.0))
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(trace, expected, "{stimulus}, delay={delay}\n{events}");
+        }
+    }
+    // At 660 ps d reaches 0.3 V. The zero-rise-time response pulls it
+    // above 0.7 V through the divider, so both deliveries are real.
+    b.put(
+        "dut.sp",
+        "Pad feedback\nVdd vdd 0 1\nVd s 0 pwl(0 0 1.1n 1)\nR1 s d 550\nR2 d q 500\n.tran 10p 3n\n.end",
+    );
+    b.put(
+        "dut.sv",
+        "module dut(input d, output q); assign q = (d !== 1'b0); endmodule",
+    );
+    b.put("map.json", r#"{"schema_version":3,"structure":{"settings":{"vdd":"vdd","tr_ps":0,"low_ratio":0.3,"high_ratio":0.7},
+"ports":{"a2d":[{"port":"d","node":"d","x_policy":"x"}],"d2a":[{"port":"q","node":"q"}]}}}"#);
+    b.recording("dut.sp", "dut", "jump", &["--digital-backend", "icarus"]);
+    let log = String::from_utf8(b.bytes("jump.events")).unwrap();
+    let edges: Vec<_> = log
+        .lines()
+        .filter_map(|line| line.strip_prefix("660.0000000000000000\ta2d\td\t"))
+        .collect();
+    assert_eq!(edges, ["x", "1"], "{log}");
 }

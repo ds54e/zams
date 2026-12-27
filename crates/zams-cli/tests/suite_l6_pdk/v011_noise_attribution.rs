@@ -90,6 +90,86 @@ fn names(rows: &[Vec<String>], column: usize) -> Vec<&str> {
         .collect()
 }
 
+#[test]
+fn issue_1070_spectre_mos1_noise_belongs_to_the_flattened_instance() {
+    let b = Bench::new(include_str!(
+        "../../../../tests/fixtures/issues/1070/inv.scs"
+    ));
+    let args = [
+        "noise", "--source", "V1", "--start", "1k", "--probe", "v(c)",
+    ];
+    let ranked = b.run(&args, Some(8));
+    assert_eq!(
+        names(&ranked, 4),
+        ["xb.mp", "xb.ro", "xa.mp", "xa.ro", "xa.mn", "rb", "ra", "xb.mn"]
+    );
+    let grouped = |by| b.run(&[&args[..], &["--group-by", by]].concat(), None);
+    let instances = grouped("instance");
+    let masters = grouped("subckt");
+    assert_eq!(names(&instances, 4), ["xb", "xa", "rb", "ra"]);
+    assert_eq!(names(&masters, 4), ["inv", "(top)"]);
+    let power = |i: usize| value(&ranked[i], 5);
+    close(
+        value(&instances[0], 5),
+        power(0) + power(1) + power(7),
+        1e-14,
+    );
+    close(
+        value(&instances[1], 5),
+        power(2) + power(3) + power(4),
+        1e-14,
+    );
+    close(value(&masters[1], 5), power(5) + power(6), 1e-14);
+    close(
+        value(&masters[0], 5) + value(&masters[1], 5),
+        value(&ranked[0], 1),
+        1e-14,
+    );
+}
+
+#[test]
+fn issue_933_channel_owners_follow_assembly_across_lossless_o_w_and_nport_cards() {
+    let line = include_str!("../../../../tests/fixtures/issues/933/line.sp");
+    // A lossless O has no channel. W stamps after O2 even though X1 occurs first.
+    let mixed = include_str!("../../../../tests/fixtures/issues/933/mixed-line.sp");
+    let port = include_str!("../../../../tests/fixtures/issues/933/port.scs");
+    let args = [
+        "noise", "--source", "V1", "--start", "1meg", "--probe", "v(out)",
+    ];
+    for (deck, owner, expected) in [
+        (line, "x1.o1", 8.09386849e-20),
+        (mixed, "x1.w1", 8.09386849e-20),
+        (port, "x1.n1", 1.55400674e-19),
+    ] {
+        let b = Bench::new(deck);
+        fs::write(
+            b.0.join("pad.s2p"),
+            include_str!("../../../../tests/fixtures/issues/933/pad.s2p"),
+        )
+        .unwrap();
+        let ranked = b.run(&args, Some(9));
+        let instances = b.run(&[&args[..], &["--group-by", "instance"]].concat(), None);
+        let masters = b.run(&[&args[..], &["--group-by", "subckt"]].concat(), None);
+        let mut sources = vec!["rl", owner, "rs"];
+        if owner != "x1.n1" {
+            sources.push("o2");
+        }
+        assert_eq!(names(&ranked, 4), sources);
+        sources[1] = "x1";
+        assert_eq!(names(&instances, 4), sources);
+        assert_eq!(names(&masters, 4), ["(top)", "seg"]);
+        close(value(&ranked[1], 5), expected, 1e-8);
+        assert_eq!(b.run(&args, Some(2)), ranked[..2]);
+        assert_eq!(instances[1][5], ranked[1][5]);
+        assert_eq!(masters[1][5], ranked[1][5]);
+        close(
+            value(&masters[0], 5) + value(&masters[1], 5),
+            value(&ranked[0], 1),
+            1e-14,
+        );
+    }
+}
+
 fn check_typed(rows: &[Vec<String>], name: usize, power: usize) {
     assert_eq!(
         names(&rows[..3], name),
@@ -139,6 +219,74 @@ fn typed_white_noise_ranks_by_label_in_hb_and_lti() {
 }
 
 #[test]
+fn typed_noise_labels_are_local_to_each_module_instance() {
+    let bench = Bench::new(
+        "hierarchical noise
+Vs p 0 DC 0 AC 1 SIN(0 1m 1meg)
+Rg i 0 10k
+Rl o 0 1k
+.noise v(o) Vs lin 1 1k 1k
+.hb 1meg 3
+.end",
+    );
+    let source = include_str!("../fixtures/issues/1007/hierarchy.va");
+    let path = bench.0.join("noisy.vams");
+    fs::write(&path, source).unwrap();
+    let noise = ["noise", "--top", "top"];
+    let ranked = bench.run(&noise, Some(10));
+    assert_eq!(
+        names(&ranked, 4),
+        ["g1.gate", "g1.chan", "r1.thermal", "rl", "r2.thermal", "rg"]
+    );
+    close(value(&ranked[2], 5), 2.4441e-17, 2e-5);
+    close(value(&ranked[4], 5), 7.3146e-18, 2e-5);
+    let total = value(&ranked[0], 1);
+    close(ranked.iter().map(|row| value(row, 5)).sum(), total, 1e-14);
+    for (args, column) in [
+        (&noise[..], 4),
+        (
+            &["hb", "--top", "top", "--probe", "v(o)", "--pnoise", "1k"][..],
+            5,
+        ),
+    ] {
+        let grouped = bench.run(&[args, &["--group-by", "instance"]].concat(), None);
+        assert_eq!(names(&grouped, column), ["g1", "r1", "rl", "r2", "rg"]);
+        close(value(&grouped[0], column + 1), 2.4247e-16, 2e-5);
+        close(value(&grouped[1], column + 1), value(&ranked[2], 5), 1e-10);
+        close(value(&grouped[3], column + 1), value(&ranked[4], 5), 1e-10);
+        close(value(&grouped[0], 1), total, 1e-10);
+    }
+
+    // Split each thermal density equally between white and flicker at 1 kHz.
+    // Equal labels on the same instance still combine before the cutoff.
+    let mixed = source.replace(
+        "white_noise(4*1.380649e-23*$temperature/r, \"thermal\")",
+        "white_noise(2*1.380649e-23*$temperature/r, \"thermal\") +
+         flicker_noise(2e3*1.380649e-23*$temperature/r, 1, \"thermal\")",
+    );
+    fs::write(&path, mixed).unwrap();
+    let first = bench.run(&noise, Some(3));
+    assert_eq!(names(&first, 4), ["g1.gate", "g1.chan", "r1.thermal"]);
+    close(value(&first[2], 5), value(&ranked[2], 5), 1e-14);
+
+    // Omitted labels fall back to the full instance path. Dots in a
+    // user label must never be treated as hierarchy separators.
+    let nested = source
+        .replace("module top", "module stage")
+        .replace(", \"thermal\"", "")
+        .replace("\"gate\"", "\"gate.extra\"")
+        + "\nmodule top(inout electrical p,i,o); stage u(p,i,o); endmodule\n";
+    fs::write(path, nested).unwrap();
+    let ranked = bench.run(&noise, Some(10));
+    assert_eq!(
+        names(&ranked, 4),
+        ["u.g1.gate.extra", "u.g1.chan", "u.r1", "rl", "u.r2", "rg"]
+    );
+    let grouped = bench.run(&["noise", "--top", "top", "--group-by", "instance"], None);
+    assert_eq!(names(&grouped, 4), ["u.g1", "u.r1", "rl", "u.r2", "rg"]);
+}
+
+#[test]
 fn autonomous_pnoise_groups_period_variance_before_cutoff() {
     let bench = Bench::new(include_str!("../analysis/leeson_rlc.sp"));
     bench.typed("tank", "0.0");
@@ -182,6 +330,32 @@ D1 c 0 dmod m=2
 .noise v(c) Vin lin 1 1k 1k
 .hb 1meg 3
 .end";
+
+#[test]
+fn behavioral_resistor_noise_keeps_its_instance_and_master_across_stamp_orders() {
+    let deck = include_str!("../../../../tests/fixtures/issues/1064/vcr.sp");
+    // A native TABLE is assembled before the R= laws, even when written last.
+    let table = deck.replace("R2 q 0 1k", "R2 q 0 TABLE (0 1) (300) (1k 1k)");
+    for text in [deck, &table] {
+        let bench = Bench::new(text);
+        let total = bench.run(&["noise"], None);
+        let ranked = bench.run(&["noise"], Some(9));
+        let instances = bench.run(&["noise", "--group-by", "instance"], None);
+        let masters = bench.run(&["noise", "--group-by", "subckt"], None);
+        assert_eq!(names(&ranked, 4), ["r2", "x2.r9", "x1.r9", "r1"]);
+        assert_eq!(names(&instances, 4), ["r2", "x2", "x1", "r1"]);
+        assert_eq!(names(&masters, 4), ["(top)", "cell"]);
+        assert_eq!(bench.run(&["noise"], Some(2)), ranked[..2]);
+        for (row, instance) in ranked.iter().zip(&instances) {
+            assert_eq!(row[..3], total[0]);
+            assert_eq!(row[5], instance[5]);
+        }
+        let cell = value(&ranked[1], 5) + value(&ranked[2], 5);
+        close(value(&masters[1], 5), cell, 1e-14);
+        close(cell, 2.12781e-18, 1e-5);
+        close(value(&masters[0], 5) + cell, value(&total[0], 1), 1e-14);
+    }
+}
 
 #[test]
 fn lti_and_hb_attribute_bjt_diode_and_table_resistor_to_netlist_elements() {

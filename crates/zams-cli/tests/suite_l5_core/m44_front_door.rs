@@ -213,6 +213,41 @@ transfer (out 0) xf start=1k stop=2k lin=2
 }
 
 #[test]
+fn compat_validates_single_analysis_hspice_sweeps_without_solving() {
+    let b = Bench::new();
+    let data = include_str!("../../../../tests/fixtures/issues/0875/data.sp");
+    let monte = include_str!("../../../../tests/fixtures/issues/0875/monte.sp");
+    let opt = include_str!("../../../../tests/fixtures/issues/0875/opt.sp");
+    let scripted = data.replace(".end\n", ".control\nrun\nlet y=v(b)*2\n.endc\n.end\n");
+    for deck in [
+        data,
+        &data.replace(".dc data=tab", ".op"),
+        &data.replace("data=tab", "data=tab sweep monte=2"),
+        &scripted,
+        monte,
+        &monte.replace("monte=3", "MONTE = 3"),
+        opt,
+    ] {
+        b.write("test.sp", deck);
+        let report = b.ok(&["compat", "test.sp", "--json"]);
+        assert!(report.contains(r#""unsupported_count":0"#), "{report}");
+        assert!(report.contains(r#""runs":[]"#), "{report}");
+    }
+    for bad in [
+        data.replace("3k\n", "bad\n"),
+        data.replace("data=tab", "data=missing"),
+        scripted.replace("v(b)", "v(missing)"),
+        monte.replace("monte=3", "monte=0"),
+        opt.replace("opt1(1,0,2)", "opt1(1,2,0)"),
+    ] {
+        b.write("test.sp", &bad);
+        let (code, out, err) = b.run(&["compat", "test.sp"]);
+        assert_eq!(code, 3, "{bad} {out} {err}");
+        assert!(out.contains("unsupported"), "{out}");
+    }
+}
+
+#[test]
 fn m44_shared_state_never_crosses_alter_data_monte() {
     let b = Bench::new();
     let base="* sweep\n.param x=1 y=0 random=agauss(1,0.1,1)\nV1 out 0 {x+random}\nR1 out 0 1k\n.save v(out)";
@@ -527,6 +562,65 @@ Xmid out mid
     );
     let root = format!("{deck}\n.param x=7\n.option parhier=global");
     assert_eq!(first(&b.deck(&root)), 7.);
+}
+
+#[test]
+fn mixed_analyses_apply_assertions_to_the_transient_in_either_order() {
+    let b = Bench::new();
+    let deck = include_str!("../../../../tests/fixtures/issues/0900/assert.sp");
+    for (other, card) in [
+        ("op", ".op"),
+        ("ac", ".ac lin 2 10 100"),
+        ("dc", ".dc V1 0 1 1"),
+        ("noise", ".noise v(b) V1 lin 2 10 100"),
+    ] {
+        for (limit, expected, other_first) in [
+            (".assert v(b) max=2", 0, true),
+            (".assert v(b) max=0.5", 1, true),
+            (".biaschk v(b) max=2", 0, false),
+            (".biaschk v(b) max=0.5", 1, false),
+        ] {
+            let (analyses, order) = if other_first {
+                (format!("{card}\n.tran 0.1n 40n"), [other, "tran"])
+            } else {
+                (format!(".tran 0.1n 40n\n{card}"), ["tran", other])
+            };
+            let input = deck
+                .replace(".op\n.tran 0.1n 40n", &analyses)
+                .replace(".assert v(b) max=2", limit);
+            b.write("mixed.sp", &input);
+            b.ok(&["compat", "mixed.sp"]);
+            let (code, out, err) = b.run(&["mixed.sp"]);
+            assert_eq!(code, expected, "{input} {out} {err}");
+            let runs: Vec<_> = out
+                .lines()
+                .filter_map(|line| line.split_once("  "))
+                .filter_map(|(name, _)| (!name.is_empty()).then_some(name))
+                .collect();
+            assert_eq!(runs, order, "{out}");
+            assert_eq!(out.matches("SOA ").count(), 1, "{out}");
+            assert!(
+                out.contains(&format!("\"violated\":{}", expected == 1)),
+                "{out}"
+            );
+        }
+    }
+    b.write(
+        "mixed.scs",
+        include_str!("../../../../tests/fixtures/issues/0900/mixed.scs"),
+    );
+    b.ok(&["compat", "mixed.scs"]);
+    assert!(b.ok(&["mixed.scs"]).contains("\"violated\":false"));
+
+    b.write(
+        "missing.sp",
+        &deck.replace(".tran 0.1n 40n", ".ac lin 2 10 100"),
+    );
+    for args in [&["missing.sp"][..], &["compat", "missing.sp"]] {
+        let (code, out, err) = b.run(args);
+        assert_eq!(code, 3, "{out} {err}");
+        assert!(format!("{out}{err}").contains("requires .tran"));
+    }
 }
 
 #[test]

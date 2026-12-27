@@ -234,6 +234,12 @@ struct Drive {
 
 enum Axis {
     Primitive(String),
+    // The shared sensitivity stamp uses the per-copy card resistance.
+    // Two-tone parameters use the flattened resistance R/M.
+    ParallelResistance {
+        key: String,
+        copies: f64,
+    },
     // The diode sensitivity stamp uses nominal n*kT/q as its coordinate.
     Emission {
         vt: String,
@@ -276,7 +282,7 @@ impl Plan {
             // Reject any separate multiplier before binding even a subset.
             // Elaboration already folds scalar R/L/C into effective values.
             // Model-backed diodes and MOS1 carry copies on the device stamp.
-            if e.multiplier != 1. {
+            if e.kind != 'r' && e.multiplier != 1. {
                 return Err(error(format!("unsupported two-tone multiplier on {name}")));
             }
             let model = e.args.first().and_then(|key| deck.models.get(key));
@@ -312,7 +318,15 @@ impl Plan {
                     add(name.clone(), Axis::Primitive(name))?;
                 }
                 'r' | 'c' | 'l' if e.args.len() == 1 && model.is_none() => {
-                    add(name.clone(), Axis::Primitive(name))?;
+                    let axis = if e.kind == 'r' && e.multiplier != 1. {
+                        Axis::ParallelResistance {
+                            key: name.clone(),
+                            copies: e.multiplier,
+                        }
+                    } else {
+                        Axis::Primitive(name.clone())
+                    };
+                    add(name, axis)?;
                 }
                 'd' => {
                     let value = |key| model?.numeric.iter().find(|(k, _)| k == key).map(|p| p.1);
@@ -581,7 +595,9 @@ impl Axis {
                 }
                 peak
             }
-            Self::Primitive(key) | Self::Emission { vt: key, .. } => {
+            Self::Primitive(key)
+            | Self::ParallelResistance { key, .. }
+            | Self::Emission { vt: key, .. } => {
                 let param = DcMismatchParameter::Primitive(key.clone());
                 let mut nominal = 0.;
                 for (slope, dual) in slopes.iter_mut().zip(duals) {
@@ -596,6 +612,9 @@ impl Axis {
                 if let Self::Emission { n, .. } = self {
                     slopes = slopes.map(|v| v * (nominal / n));
                     nominal = *n;
+                } else if let Self::ParallelResistance { copies, .. } = self {
+                    slopes = slopes.map(|v| v * copies);
+                    nominal /= copies;
                 }
                 nominal
             }

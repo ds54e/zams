@@ -71,6 +71,18 @@ struct Point<'a> {
     sampling: Option<high::Sampling>,
 }
 
+// A rebuilt temperature curve starts at the scheduling coordinate, but
+// scalar probes read its last actual sample (also for descending sweeps).
+fn dc_probe_temperature(plan: &DeckPlan, index: usize) -> Result<Option<f64>> {
+    let Some(("temp", range)) = plan.template.dc_curve(index)? else {
+        return Ok(None);
+    };
+    let coordinates = plan.template.point_parameters(range.end - 1)?;
+    Ok(Some(
+        *coordinates.get("temp").ok_or("missing DC temperature")?,
+    ))
+}
+
 fn ordered_inputs(
     corner: &Corner,
     source: &crate::cards::Cards,
@@ -117,6 +129,22 @@ fn assertion_failure(deck: &crate::deck::LoadedDeck) -> Result<Option<Trial>> {
     }))
 }
 
+// A sampled expression or device can be invalid before the first solve.
+// Store the diagnostic even in the padded tail of a reusable chunk. Reports
+// and exit status are reduced only over the requested prefix.
+fn failed_sample(error: Box<dyn std::error::Error>) -> Result<Trial> {
+    if fatal_error(error.as_ref()) {
+        return Err(error);
+    }
+    Ok(Trial {
+        status: TrialStatus::SolverFailed {
+            code: 1,
+            message: error.to_string(),
+        },
+        metric_bits: Vec::new(),
+    })
+}
+
 impl Point<'_> {
     fn fingerprint(&self) -> Result<PointFingerprint> {
         let files = ordered_inputs(self.corner, self.source, &self.inputs, &self.libraries)?;
@@ -136,21 +164,15 @@ impl Point<'_> {
         // circuit or reuse mutable model state, even within a single chunk.
         if let Some(s) = &self.sampling {
             let (x, _) = s.draw(run);
-            return match self.injected(s, &x, run, metrics) {
-                Ok(t) => Ok(t),
-                Err(e) if fatal_error(e.as_ref()) => Err(e),
-                Err(e) => Ok(Trial {
-                    status: TrialStatus::SolverFailed {
-                        code: 1,
-                        message: e.to_string(),
-                    },
-                    metric_bits: Vec::new(),
-                }),
-            };
+            return self.injected(s, &x, run, metrics).or_else(failed_sample);
         }
-        let deck = self
+        let deck = match self
             .plan
-            .point_for_run(self.index, run, &ModelCache::default())?;
+            .point_for_run(self.index, run, &ModelCache::default())
+        {
+            Err(e) if self.plan.resample_params => return failed_sample(e),
+            result => result?,
+        };
         self.evaluate(deck, run, metrics, None)
     }
 
@@ -173,31 +195,32 @@ impl Point<'_> {
                 return Ok(assertion.unwrap());
             }
         }
-        if self.corner.flags["--analysis"] == "dc" {
-            deck.set_dc_start()?;
-        }
+        let mut build = || {
+            if self.corner.flags["--analysis"] == "dc" {
+                deck.set_dc_start()?;
+            }
+            deck.circuit()
+        };
+        let circuit = match build() {
+            Err(e) if self.plan.resample_params => return failed_sample(e),
+            result => result?,
+        };
         let request = &self.request;
         let labels = request.labels(&deck);
-        let circuit = deck.circuit()?;
         circuit.set_osdi_workers(1);
         if self.corner.flags.contains_key("--threshold") {
             return self.timing(&deck, circuit);
         }
         let bound = request.bind(&deck, &circuit)?;
-        // Loading, elaboration and binding errors above are fatal. Only the
-        // in-memory numerical solve can contribute a solver failure.
-        let failure = |message| Trial {
-            status: TrialStatus::SolverFailed { code: 1, message },
-            metric_bits: Vec::new(),
-        };
         let draw = ledger.map(TrialOverride::Latent);
         let values = match request.solve(&deck, circuit, bound, run, draw, &mut None) {
             Ok(values) => values,
-            Err(e) if fatal_error(e.as_ref()) => return Err(e),
-            Err(e) => return Ok(failure(e.to_string())),
+            Err(e) => return failed_sample(e),
         };
-        if values.iter().flatten().any(|v| !v.is_finite()) {
-            return Ok(failure("non-finite scalar result".into()));
+        // Injected draws check finiteness against the active limits below
+        // the search or estimator, so an unrelated .meas cannot veto them.
+        if ledger.is_none() && values.iter().flatten().any(|v| !v.is_finite()) {
+            return failed_sample("non-finite scalar result".into());
         }
         // A missing conditional measurement is unresolved. Preserve the
         // other metrics and fail only specs that need the missing value.
@@ -491,12 +514,15 @@ pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Resu
         return Err("high-sigma requires --spec and does not support --rank-top-k".into());
     }
     let timing = flags.contains_key("--threshold");
-    if flags
+    if let Some(flag) = flags
         .keys()
-        .any(|k| super::tranmatch::FLAGS[1..].contains(&k.as_str()))
-        && !(timing && (high || extract) && analysis == "tran" && flags.contains_key("--probe"))
+        .find(|k| super::tranmatch::FLAGS[1..].contains(&k.as_str()))
     {
-        return Err("timing requires --high-sigma --analysis tran --threshold and --probe".into());
+        if !(timing && (high || extract) && analysis == "tran" && flags.contains_key("--probe")) {
+            return Err(crate::Exit::Input.error(format!(
+                "{flag} requires --analysis tran, --threshold and --probe with study corner or --high-sigma"
+            )));
+        }
     }
     let runs = super::count(&flags, "--runs")?;
     let rule = stop::parse(&flags, high, &specs, runs)?;
@@ -540,10 +566,13 @@ pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Resu
         for index in indices {
             let curve = plan.template.dc_curve(index)?;
             let deck = plan.nominal_point(index, &plan.models)?;
-            let temperature = deck
-                .options
-                .get("temp")
-                .map_or(Ok(27.), |s| crate::expr::scalar(s))?;
+            let temperature = match dc_probe_temperature(plan, index)? {
+                Some(temp) => temp,
+                None => deck
+                    .options
+                    .get("temp")
+                    .map_or(Ok(27.), |s| crate::expr::scalar(s))?,
+            };
             // The frontend has already normalized units and parameter names.
             // Replace the initial value with this point's swept coordinate.
             let mut overrides: BTreeMap<_, _> = source
@@ -560,12 +589,22 @@ pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Resu
             if analysis == "dc" {
                 request.dc_grid(plan, index, &[])?;
             }
-            request.bind(&deck, &deck.circuit()?)?;
+            let circuit = deck.circuit()?;
+            request.bind(&deck, &circuit)?;
             let labels = request.labels(&deck);
-            if timing && (labels.len() != 1 || request.probe_count() != 1 || deck.uic) {
-                return Err(
-                    "timing requires one voltage probe with DC initialization and no .meas".into(),
-                );
+            if timing {
+                if labels.len() != 1 || request.probe_count() != 1 || deck.uic {
+                    return Err(
+                        "timing requires one voltage probe with DC initialization and no .meas"
+                            .into(),
+                    );
+                }
+                super::tranmatch::crossings(
+                    &deck,
+                    &circuit,
+                    &corner.flags["--probe"],
+                    &corner.flags,
+                )?;
             }
             let point = Point {
                 sampling: None,

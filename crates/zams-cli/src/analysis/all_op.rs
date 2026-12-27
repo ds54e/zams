@@ -8,7 +8,12 @@ struct Root {
     hits: usize,
 }
 
-pub(super) fn run(deck: &LoadedDeck, flags: &Flags, workers: usize) -> Result<()> {
+pub(super) fn run(
+    deck: &LoadedDeck,
+    flags: &Flags,
+    workers: usize,
+    mut out: impl Write,
+) -> Result<()> {
     for key in [
         "--probe",
         "--source",
@@ -139,7 +144,6 @@ pub(super) fn run(deck: &LoadedDeck, flags: &Flags, workers: usize) -> Result<()
         check.margin = Some(max as f64 - distinct as f64);
         outcome::check(check);
     }
-    let mut out = outcome::stdout();
     if json {
         writeln!(
             out,

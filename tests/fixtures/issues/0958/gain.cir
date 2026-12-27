@@ -1,0 +1,12 @@
+gain
+V1 b 0 1
+E1 e 0 b 0 2
+R3 e 0 1k
+.control
+op
+print v(e)
+alter @e1[gain] = 5
+op
+print v(e)
+.endc
+.end

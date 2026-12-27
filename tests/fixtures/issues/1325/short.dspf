@@ -1,0 +1,4 @@
+*|DSPF 1.3
+*|NET vdd 0
+*|I (M1:d M1 d B 0 0 0)
+Rw1 vdd M1:d 1

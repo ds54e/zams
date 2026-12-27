@@ -730,3 +730,291 @@ fn power_fsm_timeline_limits_apply_only_with_output() {
         assert!(!b.0.join("large.ptl").exists());
     }
 }
+
+#[test]
+fn pmic_and_shooting_publish_binding_assertions() {
+    let b = Bench::new("assertions");
+    b.put("plan.json", r#"{"schema":"zams.pmic/1","tests":[
+{"name":"ls","kind":"load_step","netlist":"a.sp","probe":"v(out)","target":2.5,"band":0.6,"limits":{"max_overshoot_v":0.7}},
+{"name":"s","kind":"soa","netlist":"a.sp","devices":[{"name":"r2","voltage":"v(out)","max_v":10}]},
+{"name":"p","kind":"psrr","netlist":"a.sp","source":"vdd","probe":"v(out)","frequencies":[100],"limits":{"min_db":1}}]}"#);
+    for (limit, exit, status) in [(1, 1, "FAIL"), (3, 0, "PASS")] {
+        b.put(
+            "a.sp",
+            &format!(
+                "binding ceiling
+Vdd in 0 DC 5 SIN(5 0.1 1k) AC 1
+R1 in out 1k
+R2 out 0 1k
+C1 out 0 1u
+.assert v(out) max={limit}
+.tran 1u 1m
+.end"
+            ),
+        );
+        let check = format!(r#""kind":"assert","status":"{status}","binding":true"#);
+        let report = b.run(&["study", "pmic", "plan.json", "--json"], exit);
+        assert_eq!(report.matches(&check).count(), 3, "{report}");
+        if exit == 1 {
+            let table = b.run(&["study", "pmic", "plan.json"], exit);
+            for name in ["ls", "s", "p"] {
+                assert!(table.contains(&format!("FAIL {name}.assert")), "{table}");
+            }
+        }
+        for mode in [&[][..], &["--poincare"], &["--pac", "--frequency", "100"]] {
+            let args = [
+                "pss",
+                "--netlist",
+                "a.sp",
+                "--period",
+                "1m",
+                "--probe",
+                "v(out)",
+                "--json",
+            ];
+            let report = b.run(&[args.as_slice(), mode].concat(), exit);
+            assert_eq!(report.matches(&check).count(), 1, "{report}");
+        }
+    }
+}
+
+#[test]
+fn issue_972_ac_coupling_retains_crossing_on_a_wide_sweep() {
+    let b = Bench::new("low-gain");
+    let deck = include_str!("../../../../tests/fixtures/issues/0972/amp.sp");
+    b.put("amp.sp", deck);
+    b.put("short.sp", &deck.replace("10k 10g", "10k 100meg"));
+    for mode in [vec![], vec!["--tian"]] {
+        let crossing = |file: &str| {
+            let mut args = vec!["stb", "--netlist", file];
+            args.extend_from_slice(&mode);
+            let csv = b.run(&args, 0);
+            let mut hits = csv.lines().skip(1).filter_map(|line| {
+                let mut fields = line.split(',').skip(5);
+                Some((
+                    fields.next()?.parse::<f64>().ok()?,
+                    fields.next()?.parse::<f64>().ok()?,
+                ))
+            });
+            let point = hits.next().unwrap();
+            assert!(hits.next().is_none());
+            point
+        };
+        let (hz, margin) = crossing("amp.sp");
+        assert!((hz - 14.203e6).abs() < 2e3 && (margin + 150.6).abs() < 0.02);
+        let short = crossing("short.sp");
+        assert!((hz - short.0).abs() < 1. && (margin - short.1).abs() < 1e-4);
+    }
+}
+
+fn first_tian_gain(csv: &str) -> (f64, Z) {
+    let fields: Vec<_> = csv.lines().nth(1).unwrap().split(',').collect();
+    let (freq, real) = if csv.starts_with("record,") {
+        assert_eq!(fields[0], "\"tian_sideband_0\"");
+        (1, 2)
+    } else {
+        (0, 3)
+    };
+    let value = |i: usize| fields[i].parse::<f64>().unwrap();
+    (value(freq), Z::new(value(real), value(real + 1)))
+}
+
+#[test]
+fn issue_1034_startup_strobe_for_discontinuous_conduction() {
+    let b = Bench::new("startup");
+    b.put(
+        "dcm.sp",
+        include_str!("../../../../tests/fixtures/issues/1034/dcm.sp"),
+    );
+    let gain = |mode: &str| {
+        let csv = b.run(
+            &[
+                "stb",
+                mode,
+                "--netlist",
+                "dcm.sp",
+                "--probe",
+                "Vprobe",
+                "--period",
+                "1u",
+                "--startup",
+                "100u",
+                "--start",
+                "20k",
+            ],
+            0,
+        );
+        let (hz, gain) = first_tian_gain(&csv);
+        assert_eq!(hz, 20e3);
+        gain
+    };
+    let periodic = gain("--periodic");
+    ratio(periodic, Z::new(0.00051574, -0.00970408), 0.01, 0.02);
+    ratio(gain("--fra"), periodic, 0.01, 0.02);
+    for args in [
+        &["--startup", "1u"][..],
+        &["--fra", "--startup", "1u"],
+        &["--periodic", "--period", "1u", "--startup", "-1u"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&b.0)
+            .args(["stb", "dcm.sp", "--probe", "Vprobe", "--start", "20k"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("--startup"),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn issue_981_pwm_fra_lands_across_tones_and_steps() {
+    let b = Bench::new("pwm");
+    let source = include_str!("../../../../tests/fixtures/issues/0981/pwm.sp");
+    for (step, tone, volts) in [("10n", "100k", "1m"), ("4n", "300k", "10m")] {
+        b.put(
+            "pwm.sp",
+            &source.replace(".tran 10n", &format!(".tran {step}")),
+        );
+        let args = [
+            "--netlist",
+            "pwm.sp",
+            "--period",
+            "1u",
+            "--probe",
+            "Vp",
+            "--start",
+            tone,
+        ];
+        let periodic = b.run(&[&["stb", "--periodic"][..], &args].concat(), 0);
+        let fra = b.run(
+            &[&["stb", "--fra", "--fra-volts", volts][..], &args].concat(),
+            0,
+        );
+        let (hz, reference) = first_tian_gain(&periodic);
+        let (measured_hz, gain) = first_tian_gain(&fra);
+        assert_eq!(measured_hz, hz);
+        ratio(gain, reference, 0.01, 0.02);
+    }
+}
+
+#[test]
+fn issue_968_event_shooting_preserves_charge_with_constrained_plates() {
+    let b = Bench::new("source-plate");
+    let source = include_str!("../../../../tests/fixtures/issues/0968/cin.sp");
+    // In each half cycle the load sees the switch plus 100 uS to ground.
+    // The switches and this load determine the single RC multiplier.
+    for (caps, nf) in [
+        ("Cin in 0 10u", 2.),
+        ("Csw b in 1n", 3.),
+        ("Cc ck x 1p\nRx x 0 1k", 2.),
+        ("E1 e 0 b 0 1\nCe e 0 1n", 2.),
+        ("Vp b a 0\nC2 a 0 1n", 3.),
+    ] {
+        b.put("rc.sp", &source.replace("Cin in 0 10u", caps));
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&b.0)
+            .args([
+                "pss",
+                "--poincare",
+                "--netlist",
+                "rc.sp",
+                "--period",
+                "1u",
+                "--probe",
+                "v(b)",
+            ])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{caps}: {log}");
+        let lambda = log
+            .split_once("STABLE lambda=")
+            .unwrap()
+            .1
+            .split('+')
+            .next()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap();
+        let exact = (-0.5e-6_f64 * (1.1e-3 + 0.101e-3) / (nf * 1e-9)).exp();
+        assert!((lambda - exact).abs() < 1e-6, "{caps}: {log}");
+    }
+    let pac = |caps, probe| {
+        b.put("rc.sp", &source.replace("Cin in 0 10u", caps));
+        let csv = b.run(
+            &[
+                "pss",
+                "--pac",
+                "--netlist",
+                "rc.sp",
+                "--period",
+                "1u",
+                "--probe",
+                probe,
+                "--source",
+                "Vin",
+                "--frequency",
+                "100k",
+            ],
+            0,
+        );
+        row(csv.lines().nth(1).unwrap())
+    };
+    let (a, b) = (pac("", "v(b)"), pac("Cin in 0 10u", "v(b)"));
+    for i in 3..7 {
+        assert!((a[i] - b[i]).abs() < 1e-9, "{a:?} {b:?}");
+    }
+    // The added supply current is -j*2*pi*f*C per volt of PAC drive.
+    let (a, b) = (pac("", "i(Vin)"), pac("Cin in 0 10u", "i(Vin)"));
+    let current = Z::new(b[3] - a[3], b[4] - a[4]);
+    let expected = Z::new(0., -std::f64::consts::TAU * 1e5 * 10e-6);
+    assert!((current - expected).abs() < 5e-6, "{current:?}");
+}
+
+#[test]
+fn issue_973_pmic_limits_use_solved_sine_peaks() {
+    let b = Bench::new("solved-peaks");
+    b.put("pmic.json",r#"{"schema":"zams.pmic/1","tests":[
+{"name":"start","kind":"soft_start","netlist":"d.sp","probe":"v(out)","current":"i(vin)","target":1,"band":0.5,"limits":{"max_inrush_a":0.095}},
+{"name":"load","kind":"load_step","netlist":"d.sp","probe":"v(out)","target":1,"band":0.5,"limits":{"max_undershoot_v":0.095,"max_overshoot_v":0.005}},
+{"name":"line","kind":"line_step","netlist":"d.sp","probe":"v(out)","target":1,"band":0.5,"limits":{"max_undershoot_v":0.095,"max_overshoot_v":0.005}}]}"#);
+    for (method, vto, width) in [("trap", "0.9", "10000u"), ("gear", "0.99", "1000000u")] {
+        // Both saturated devices draw 0.5 * kp * W/L * (1 - Vto)^2 = 0.1 A.
+        b.put(
+            "d.sp",
+            &format!(
+                "Sine-gated load
+Vin in 0 1
+Rin in out 1
+Vck g 0 SIN(0 1 10meg)
+.model mn nmos level=1 vto={vto} kp=2m
+M1 out g 0 0 mn w={width} l=1u
+.options method={method}
+.tran 10n 500n
+.end"
+            ),
+        );
+        let report = b.run(&["study", "pmic", "pmic.json", "--threads", "1"], 1);
+        for (name, status, expected) in [
+            ("start.max_drop_v", "PASS", 0.1),
+            ("start.max_inrush_a", "FAIL", 0.1),
+            ("load.max_undershoot_v", "FAIL", 0.1),
+            ("load.max_overshoot_v", "PASS", 0.),
+            ("line.max_undershoot_v", "FAIL", 0.1),
+            ("line.max_overshoot_v", "PASS", 0.),
+        ] {
+            let line = report.lines().find(|line| line.contains(name)).unwrap();
+            assert!(line.starts_with(status), "{report}");
+            let value = line
+                .split_whitespace()
+                .nth(2)
+                .unwrap()
+                .parse::<f64>()
+                .unwrap();
+            assert!((value - expected).abs() < 1e-8, "{report}");
+        }
+    }
+}

@@ -1,10 +1,18 @@
 use super::*;
 
+// A renamed argument carries both the caller's sample and the center
+// needed if a descendant binds the original varied parameter again.
+#[derive(Clone)]
+pub(super) struct Process {
+    name: String,
+    center: f64,
+}
+
 #[derive(Clone)]
 pub(super) struct Binding {
     pub value: f64,
     // Only pure name aliases carry a variation source across call boundaries.
-    pub process: Option<String>,
+    pub process: Option<Process>,
 }
 
 impl Binding {
@@ -37,50 +45,55 @@ type CallDefs = BTreeMap<String, (usize, String)>;
 
 pub(super) struct Arguments<'a> {
     caller: &'a Scope,
+    trial: Option<&'a Trial<'a>>,
     defs: &'a CallDefs,
     key: DrawKey<'a>,
+    spectre: bool,
     values: BTreeMap<String, Binding>,
     active: BTreeSet<String>,
-    alter_targets: BTreeSet<String>,
+    unmatched: BTreeSet<String>,
 }
 
 impl<'a> Arguments<'a> {
-    pub(super) fn new(caller: &'a Scope, defs: &'a CallDefs, key: DrawKey<'a>) -> Self {
+    pub(super) fn new(
+        caller: &'a Scope,
+        defs: &'a CallDefs,
+        key: DrawKey<'a>,
+        trial: Option<&'a Trial<'a>>,
+        spectre: bool,
+    ) -> Self {
         Self {
             caller,
+            trial,
             defs,
             key,
+            spectre,
             values: BTreeMap::new(),
             active: BTreeSet::new(),
-            alter_targets: BTreeSet::new(),
+            unmatched: BTreeSet::new(),
         }
     }
 
     // Keep only new names until sibling references and the child's
     // conditional declarations have both been resolved.
-    pub(super) fn check_alter_targets(
-        &mut self,
-        original: Option<&str>,
-        sub: &str,
-        defaults: &Defs,
-    ) {
-        self.alter_targets.extend(
+    pub(super) fn check_targets(&mut self, original: Option<&str>, sub: &str, defaults: &Defs) {
+        self.unmatched.extend(
             self.defs
                 .keys()
                 .filter(|k| k.as_str() != "m" && !defaults.contains_key(*k))
                 .cloned(),
         );
-        if let Some(args) = original.filter(|_| !self.alter_targets.is_empty()) {
+        if let Some(args) = original.filter(|_| !self.unmatched.is_empty()) {
             if let Ok((pins, base)) = header(args) {
                 if pins.last().is_some_and(|master| master == sub) {
-                    self.alter_targets.retain(|k| !base.contains_key(k));
+                    self.unmatched.retain(|k| !base.contains_key(k));
                 }
             }
         }
     }
 
-    pub(super) fn into_alter_targets(self) -> BTreeSet<String> {
-        self.alter_targets
+    pub(super) fn into_unmatched(self) -> BTreeSet<String> {
+        self.unmatched
     }
 
     // Replay the original X expressions in card order. A statistical draw
@@ -120,27 +133,37 @@ impl<'a> Arguments<'a> {
     }
 
     fn lookup(&mut self, formal: &str, name: &str, alias: bool) -> Result<Binding> {
-        // Use card positions, since the memoized value of a forward reference
-        // may already exist. Self references still see the caller's binding.
-        if self
-            .defs
-            .get(name)
-            .is_some_and(|(i, _)| *i < self.defs[formal].0 || !self.caller.env.contains_key(name))
+        // A sibling reference is valid even when a caller binding takes
+        // precedence over the later argument. A self-reference is not a use.
+        if formal != name {
+            self.unmatched.remove(name);
+        }
+        // Spectre evaluates all arguments in the caller, including m. Only
+        // SPICE X cards can see siblings by card position or forward reference.
+        if !self.spectre
+            && self.defs.get(name).is_some_and(|(i, _)| {
+                *i < self.defs[formal].0 || !self.caller.env.contains_key(name)
+            })
         {
-            // A helper used by another argument needs no matching formal.
-            self.alter_targets.remove(name);
             return self.get(name);
         }
-        // A pure alias forwards the process binding through renamed formals.
-        // Arithmetic uses the caller's sample, except that for r=r+... only
-        // the child supplies r's mismatch.
+        // A formal with its own mismatch law draws at the child site.
+        // This also covers a renamed alias whose process identity was
+        // broken by arithmetic along the way. For r=r+... only r is reset.
         if let Some(Ok(binding)) = self.caller.process_values.get(name) {
-            if binding
-                .process
-                .as_deref()
-                .is_some_and(|p| alias || p == formal)
-            {
+            let child_mismatch = alias
+                && self
+                    .trial
+                    .and_then(|trial| trial.stats.laws(formal))
+                    .is_some_and(|laws| laws.mismatch.is_some());
+            if child_mismatch || binding.process.as_ref().is_some_and(|p| p.name == formal) {
                 return Ok(binding.clone());
+            }
+            if alias && binding.process.is_some() {
+                return Ok(Binding {
+                    value: lookup(&self.caller.env, name)?,
+                    process: binding.process.clone(),
+                });
             }
         }
         lookup(&self.caller.env, name).map(Binding::nominal)
@@ -156,7 +179,7 @@ struct Bindings<'a> {
     env: ProcessValues,
     inherited: Option<ScopedEnv>,
     overrides: &'a Env,
-    process_args: &'a BTreeMap<String, String>,
+    process_args: &'a BTreeMap<String, Process>,
     process: &'a ProcessValues,
     coefficient_samples: Option<ProcessValues>,
     key: DrawKey<'a>,
@@ -207,10 +230,12 @@ impl Bindings<'_> {
         let mut binding = if let Some(center) = center {
             center.clone()?
         } else if let Some(&value) = self.overrides.get(name) {
-            Binding {
-                value,
-                process: self.process_args.get(name).cloned(),
-            }
+            let process = self.process_args.get(name).cloned();
+            let value = match &process {
+                Some(p) if self.mismatch_multiplier.is_none() || p.name == name => p.center,
+                _ => value,
+            };
+            Binding { value, process }
         } else if let Some(rhs) = self.defs.get(name) {
             Binding::expression(
                 self.expressions,
@@ -227,7 +252,8 @@ impl Bindings<'_> {
             let key = self.key;
             let path = self.path;
             let trial = self.trial;
-            let draw_process = self.draw_process && binding.process.as_deref() != Some(name);
+            let draw_process =
+                self.draw_process && binding.process.as_ref().is_none_or(|p| p.name != name);
             let multiplier = self.mismatch_multiplier;
             let mut width = |rhs: &str| constant(rhs, None, &mut |k| Ok(self.get(k)?.value));
             if let Some(law) = laws.process.as_ref().filter(|_| draw_process) {
@@ -235,7 +261,10 @@ impl Bindings<'_> {
             }
             // Retain alias identity even in mismatch-only trials.
             if laws.process.is_some() || binding.process.is_none() {
-                binding.process = Some(name.to_owned());
+                binding.process = Some(Process {
+                    name: name.to_owned(),
+                    center: binding.value,
+                });
             }
             if let (Some(law), Some(m)) = (&laws.mismatch, multiplier) {
                 binding.value =

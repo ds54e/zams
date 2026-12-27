@@ -335,6 +335,10 @@ pub trait DeviceEval: Send + Sync {
         None
     }
 
+    /// Initialize private storage coordinates from the declared global UIC
+    /// state before sampling charge. Only write the device's own auxiliary rows.
+    fn seed_uic(&self, _state: &mut [f64]) {}
+
     /// Optional row-major Hessian of a behavioral source's scalar law
     /// at DC. The first two terminals stamp the law with opposite signs.
     fn behavioral_hessian(&self, _bias: &[f64]) -> Option<Vec<f64>> {

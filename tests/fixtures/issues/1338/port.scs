@@ -1,0 +1,7 @@
+simulator lang=spectre
+P1 (a 0) port r=50 num=1 dc=0.3
+V2 (b 0) vsource dc=0.2 mag=1
+Rb (b a) resistor r=1k
+Ro (a out) resistor r=500
+Rz (out 0) resistor r=2k
+C1 (out 0) capacitor c=10p

@@ -40,6 +40,8 @@ fn bits(pz: &PoleZero) -> Vec<u64> {
 
 fn checked(circuit: &Circuit, input: XfSource, output: (Node, Node)) -> Result<PoleZero> {
     let serial = circuit.pole_zero_with_workers(Some(input.clone()), output, 1)?;
+    let four = circuit.pole_zero_with_workers(Some(input.clone()), output, 4)?;
+    assert_eq!(bits(&serial), bits(&four));
     let parallel = circuit.pole_zero_with_workers(Some(input.clone()), output, 20)?;
     assert_eq!(serial.poles.len(), parallel.poles.len());
     assert_eq!(bits(&serial), bits(&parallel));

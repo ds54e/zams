@@ -16,6 +16,9 @@ type Values = BTreeMap<String, f64>;
 pub(super) struct Definitions {
     expressions: BTreeMap<String, String>,
     positions: BTreeMap<String, usize>,
+    // Part of equality so adjacent mixed-language calls cannot share a
+    // resolution when the same argument text has different scoping rules.
+    pub(super) spectre_call: bool,
 }
 
 impl Definitions {
@@ -39,6 +42,9 @@ impl Definitions {
         child: &ScopedValues,
     ) -> Result<f64> {
         // Implicit M scales elements only. It never binds a parameter in the child.
+        if self.spectre_call {
+            return value(rhs, caller);
+        }
         evaluate(rhs, &mut false, |key, tainted| {
             if !self.precedes(key, "m") {
                 if let Some(value) = caller.lookup(key, tainted) {
@@ -129,6 +135,11 @@ impl ScopedValues {
         self.lookup(name, &mut false).is_some()
     }
 
+    fn require(&self, name: &str, tainted: &mut bool) -> Result<f64> {
+        self.lookup(name, tainted)
+            .ok_or_else(|| error(format!("undefined parameter {name}")))
+    }
+
     // Follow the same shadowing rules for provenance as for the value.
     fn lookup(&self, name: &str, tainted: &mut bool) -> Option<f64> {
         let mut next = self.0.as_deref();
@@ -139,7 +150,8 @@ impl ScopedValues {
             }
             next = frame.parent.0.as_deref();
         }
-        None
+        // Match the CLI expression reader without adding a synthetic .param.
+        (name == "pi").then_some(std::f64::consts::PI)
     }
 
     /// The public deck exposes only the top-level parameters, once per point.
@@ -428,11 +440,7 @@ pub(super) fn value(s: &str, values: &ScopedValues) -> Result<f64> {
 }
 
 pub(super) fn model_value(s: &str, values: &ScopedValues, tainted: &mut bool) -> Result<f64> {
-    evaluate(s, tainted, |name, tainted| {
-        values
-            .lookup(name, tainted)
-            .ok_or_else(|| error(format!("undefined parameter {name}")))
-    })
+    evaluate(s, tainted, |name, tainted| values.require(name, tainted))
 }
 struct Resolver<'a> {
     caller: &'a ScopedValues,
@@ -473,6 +481,9 @@ impl Resolver<'_> {
             let start = work.len();
             let mut tainted = false;
             let value = evaluate_partial(expr, &mut tainted, |key, tainted| {
+                if override_expr.is_some() && self.overrides.spectre_call {
+                    return self.caller.require(key, tainted).map(Some);
+                }
                 if (override_expr.is_some() && !self.overrides.precedes(key, name))
                     || (key == name && self.defaults.positions.contains_key(name))
                 {
@@ -497,10 +508,7 @@ impl Resolver<'_> {
                     work.push(Work::Visit(key));
                     return Ok(None);
                 }
-                self.caller
-                    .lookup(key, tainted)
-                    .map(Some)
-                    .ok_or_else(|| error(format!("undefined parameter {key}")))
+                self.caller.require(key, tainted).map(Some)
             })
             .map_err(|e| {
                 // Finish entries are the enclosing definitions. Rebuild the
@@ -555,14 +563,19 @@ pub(super) fn definition_value(s: &str, defaults: &Definitions, tainted: &mut bo
         origins: None,
     };
     evaluate(s, tainted, |name, tainted| {
+        if !defaults.contains_key(name) {
+            if let Some(value) = empty.lookup(name, tainted) {
+                return Ok(value);
+            }
+        }
         resolver.visit(std::iter::once(name))?;
         *tainted |= resolver.tainted.contains(name);
         Ok(resolver.values[name])
     })
 }
 
-/// Earlier arguments shadow the caller in an override expression. Self and
-/// forward references still see the caller first, then the local definitions.
+/// Spectre call arguments read only the caller. On SPICE X cards earlier
+/// arguments shadow the caller, while self and forward references try it first.
 pub(super) fn resolve(
     caller: &ScopedValues,
     defaults: &Definitions,

@@ -23,6 +23,29 @@ fn check(r: Report, reason: &str, exit: u8) {
 }
 
 #[test]
+fn help_describes_start_time_alignment_and_all_tube_verdicts() {
+    let output = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .args(["study", "equiv", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    for phrase in [
+        "difference in start times",
+        "zero shift",
+        "identical time axes",
+        "PASS",
+        "ORDER_VIOLATED",
+        "TUBE_EXCEEDED",
+        "UNMATCHED_GLITCH",
+        "EVENT_COUNT_MISMATCH",
+        "TUBE_USAGE_INVALID",
+    ] {
+        assert!(text.contains(phrase), "missing {phrase} in {text}");
+    }
+}
+
+#[test]
 fn translated_linear_ramp_with_extra_knots() {
     let a = Trace {
         t: &[0., 20.],

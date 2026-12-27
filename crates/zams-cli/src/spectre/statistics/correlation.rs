@@ -589,6 +589,7 @@ impl Vector {
 pub(crate) struct Trial<'a> {
     pub(crate) stats: &'a Statistics,
     pub(crate) variation: Variation,
+    pub(crate) process_key: Option<DrawKey<'a>>,
     process: RefCell<Option<Arc<Compiled>>>,
     mismatch: RefCell<Option<Arc<Compiled>>>,
     cutoffs: RefCell<BTreeMap<String, BTreeMap<String, f64>>>,
@@ -603,6 +604,7 @@ impl<'a> Trial<'a> {
         Self {
             stats,
             variation,
+            process_key: None,
             process: stats.correlations.process.initial(),
             mismatch: stats.correlations.mismatch.initial(),
             cutoffs: RefCell::default(),
@@ -799,7 +801,10 @@ impl<'a> Trial<'a> {
         let (path, multiplier) = instance.map_or((None, 1.), |(p, m)| (Some(p), m));
         let (plan, base) = match path {
             Some(_) => (self.mismatch.borrow(), seed.named("mismatch")),
-            None => (self.process.borrow(), seed.named("process")),
+            None => (
+                self.process.borrow(),
+                self.process_key.unwrap_or(seed).named("process"),
+            ),
         };
         let scalar = path.map_or(base, |p| base.named(p)).named(name);
         let path_name = path.unwrap_or("");

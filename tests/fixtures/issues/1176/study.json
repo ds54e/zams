@@ -1,0 +1,8 @@
+{"schema":"zams.study/1","seed":5,"runs":4,"dut":"r1","corners":[],"temps":[27],"sets":{},
+ "tests":[{"name":"gain","netlist":"rc.sp","analysis":"ac",
+   "capture":[{"name":"h","kind":"complex","probe":"v(out)"}],
+   "calc":[{"name":"re_first","op":"value","input":"h","index":0},
+           {"name":"db_first","op":"db","input":"h","index":0},
+           {"name":"mag_first","op":"magnitude","input":"h","index":0},
+           {"name":"db_last","op":"db","input":"h"}]}],
+ "specs":[{"name":"gain_at_1k_max_minus_3dB","test":"gain","calc":"db_first","max":-3}]}

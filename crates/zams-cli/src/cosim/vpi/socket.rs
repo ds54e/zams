@@ -156,7 +156,6 @@ pub(in crate::cosim) struct Peer {
     child: Simulator,
     reader: File,
     dir: Scratch,
-    capture_stdout: bool,
 }
 
 impl Peer {
@@ -195,15 +194,10 @@ impl Peer {
         if mute {
             mute_stdout(&mut command)?;
         }
-        let capture_stdout = runner.xezim && !isolated;
-        if isolated {
-            command.stdout(Stdio::null());
-        } else if capture_stdout {
-            // VPI frames travel over the socket. Stage Xezim's separate
-            // output with the trial so it goes through the same DUT filter
-            // as SV mode without blocking a peer that fills a stdout pipe.
-            command.stdout(File::create(dir.0.join("stdout"))?);
-        }
+        // VPI frames travel over the socket. Stage the separate DUT output
+        // for the SV diagnostic filter, even in scalar trials where vvp
+        // can report an error solely on stdout.
+        command.stdout(File::create(dir.0.join("stdout"))?);
         let mut child = Simulator(
             command
                 .process_group(0)
@@ -212,12 +206,7 @@ impl Peer {
         );
         drop(command);
         let reader = endpoint.connect(&mut child.0)?;
-        Ok(Self {
-            child,
-            reader,
-            dir,
-            capture_stdout,
-        })
+        Ok(Self { child, reader, dir })
     }
 
     pub(in crate::cosim) fn exchange(
@@ -256,24 +245,22 @@ impl Peer {
         let start = Instant::now();
         loop {
             if let Some(status) = self.child.0.try_wait()? {
-                if self.capture_stdout {
-                    let mut output = BufReader::new(File::open(self.dir.0.join("stdout"))?);
-                    let mut bytes = Vec::new();
-                    let mut continued = false;
-                    loop {
-                        bytes.clear();
-                        if output.by_ref().take(8192).read_until(b'\n', &mut bytes)? == 0 {
-                            break;
-                        }
-                        let complete = bytes.ends_with(b"\n");
-                        let text = if continued || !complete {
-                            PeerOutput::Chunk(&bytes)
-                        } else {
-                            PeerOutput::Text(&bytes)
-                        };
-                        handle(text, &mut None)?;
-                        continued = !complete;
+                let mut output = BufReader::new(File::open(self.dir.0.join("stdout"))?);
+                let mut bytes = Vec::new();
+                let mut continued = false;
+                loop {
+                    bytes.clear();
+                    if output.by_ref().take(8192).read_until(b'\n', &mut bytes)? == 0 {
+                        break;
                     }
+                    let complete = bytes.ends_with(b"\n");
+                    let text = if continued || !complete {
+                        PeerOutput::Chunk(&bytes)
+                    } else {
+                        PeerOutput::Text(&bytes)
+                    };
+                    handle(text, &mut None)?;
+                    continued = !complete;
                 }
                 if !status.success() {
                     return Err(format!("SV simulation exited with {status}").into());

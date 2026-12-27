@@ -183,6 +183,60 @@ impl AnalyticWaveform {
         })
     }
 
+    /// High level for supply domains and swing references. Use the specified
+    /// EXP levels and the AM envelope, independent of the simulation window.
+    /// A growing sinusoid has no finite full-swing reference.
+    pub fn high_level(&self) -> Option<f64> {
+        let high = match self.shape {
+            Shape::Sin {
+                offset,
+                amplitude,
+                damping,
+                ..
+            } => {
+                if damping < 0. && amplitude != 0. {
+                    return None;
+                }
+                offset + amplitude.abs()
+            }
+            Shape::Exp {
+                initial, pulsed, ..
+            } => initial.max(pulsed),
+            Shape::Sffm {
+                offset,
+                amplitude,
+                carrier,
+                ..
+            } => {
+                if carrier.hz == 0. {
+                    self.sample(self.delays[0]).0
+                } else {
+                    offset + amplitude.abs()
+                }
+            }
+            Shape::Am {
+                offset,
+                envelope,
+                amplitude,
+                modulation,
+                carrier,
+            } => {
+                let (base, swing) = if modulation.hz == 0. {
+                    (envelope + amplitude * modulation.phase.sin(), 0.)
+                } else {
+                    (envelope, amplitude.abs())
+                };
+                if carrier.hz == 0. {
+                    let s = carrier.phase.sin();
+                    offset + base * s + swing * s.abs()
+                } else {
+                    offset + (base.abs() + swing)
+                }
+            }
+        };
+        high.is_finite().then_some(high.max(self.sample(0.).0))
+    }
+
     pub(crate) fn absolute_bound(&self) -> Option<f64> {
         match self.shape {
             Shape::Sin {
@@ -710,6 +764,22 @@ impl Source {
 mod tests {
     use super::*;
     use crate::{parse_spice_str, Simulator};
+
+    #[test]
+    fn high_levels_use_the_active_waveform_and_signed_offsets() -> Result<()> {
+        let high = |kind, params: &[f64]| {
+            AnalyticWaveform::parse(kind, params, 0.01, 1.).map(|w| w.high_level())
+        };
+        assert_eq!(high("sin", &[-1., -2., 1., 0., 0., 90.])?, Some(1.));
+        assert_eq!(high("sin", &[0., 1., 1., 0., -1.])?, None);
+        assert_eq!(high("exp", &[2., 0.])?, Some(2.));
+        assert_eq!(high("sffm", &[1., -2., 10., 1., 1., 3.])?, Some(3.));
+        assert_eq!(high("sffm", &[1., 2., 0.])?, Some(1.));
+        assert_eq!(high("am", &[-1., -2., -3.])?, Some(4.));
+        assert_eq!(high("am", &[1., 2., 3., 0., 1.])?, Some(3.));
+        assert_eq!(high("am", &[1., 2., 3., 1., 0.])?, Some(1.));
+        Ok(())
+    }
 
     #[test]
     fn sine_constants_follow_derivative_and_drive_scaling() -> Result<()> {

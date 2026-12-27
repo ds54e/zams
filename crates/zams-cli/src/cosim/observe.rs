@@ -68,6 +68,9 @@ impl<'a> Log<'a> {
         }
         Ok(())
     }
+    pub fn pending(&self) -> bool {
+        self.open.is_some()
+    }
     pub fn frame(&mut self, line: &str, quantum: u64) -> Result<()> {
         let mut fields = line.split(' ');
         let tick = fields

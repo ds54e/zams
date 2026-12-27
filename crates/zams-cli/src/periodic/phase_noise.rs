@@ -1,5 +1,7 @@
 //! Device-resolved timing variance on an autonomous shooting orbit.
 use super::{autonomous, load_transient_deck, noise, Result};
+use crate::deck::Contributor;
+use crate::devices::{NoiseStamp, Observer};
 use std::{collections::BTreeMap, io::Write, path::Path};
 use zams_solve::{
     adjoint::step_linearize,
@@ -18,6 +20,7 @@ pub(super) fn run(flags: &BTreeMap<String, String>, out: impl Write) -> Result<(
         flags,
     )?;
     super::require_dc_start(&deck, "pnoise")?;
+    crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
     let probe = deck
         .rf
         .hb_readouts
@@ -43,29 +46,107 @@ pub(super) fn run(flags: &BTreeMap<String, String>, out: impl Write) -> Result<(
             "--group-by unsupported for flicker phase noise",
         ));
     }
+    let attribute = !flicker && (k != 0 || grouping.is_some());
+    let mut owners = BTreeMap::new();
+    let observer = attribute.then_some(Observer::ResistorNoise(&mut owners));
+    let (builder, mut typed) = deck.assemble(true, None, observer)?;
+    let circuit = deck.finish_circuit(builder)?;
+    let (orbit, probe) = options.shoot_circuit(&deck, circuit.clone())?;
+    let response = circuit.shooting_phase_response(&orbit)?;
     if flicker {
-        let (orbit, _) = options.shoot(&deck)?;
         table.phase_spectrum(orbit.period.recip(), &offsets, |df| {
-            orbit.phase_noise_at(df)
+            if let Some(r) = &response {
+                r.phase_noise_at(df, false).map(|p| p.0)
+            } else {
+                orbit.phase_noise_at(df)
+            }
         })?;
+        table.warn_phase_band(
+            orbit.period.recip(),
+            orbit.transverse_radius()?,
+            &offsets,
+            None,
+        );
         return table.write(out);
     }
-    let (mut circuit, typed) = deck.noise_circuit()?;
-    let (orbit, probe) = options.shoot_circuit(&deck, circuit.clone())?;
     let diffusion = orbit.phase_diffusion()?;
-    let variance = diffusion.c * orbit.period;
-    let (ranked, coverage, others) = rank(
-        if grouping.is_some() { usize::MAX } else { k },
-        variance,
-        || {
-            let mut models = noise::load(&deck, &mut circuit, typed)?;
-            contributions(&circuit, &orbit, probe, &mut models)
-        },
-    )?;
+    table.warn_phase_band(diffusion.f0_hz, orbit.transverse_radius()?, &offsets, None);
+    let native = if attribute && response.is_some() {
+        // Bias response reports independent source slots. Bind them before
+        // ranking so a quiet source cannot shift a later device's name.
+        let junctions = deck
+            .elements()
+            .iter()
+            .filter(|e| matches!(e.kind, 'q' | 'j'));
+        for (i, e) in circuit.junction_transistor_indices().zip(junctions) {
+            owners.insert(NoiseStamp::Device(i), e.name.clone());
+        }
+        for (name, channel, series) in circuit.mos1_noise_indices() {
+            owners.insert(NoiseStamp::Device(channel), name.to_owned());
+            for i in series {
+                owners.insert(NoiseStamp::Resistor(i), name.to_owned());
+            }
+        }
+        Some(crate::analysis::OsdiNoiseNames::new(&deck))
+    } else {
+        None
+    };
+    let owner = |id: &str, typed: Option<&crate::deck::TypedNoise>| {
+        let stamp = NoiseStamp::parse(id);
+        if let Some(owner) = typed.and_then(|t| t.contributors.get(id)) {
+            return owner.clone();
+        }
+        if let Some((name, _)) = native.as_ref().and_then(|names| names.split(id)) {
+            return Contributor::element(name.to_owned());
+        }
+        let name = stamp
+            .and_then(|key| owners.get(&key))
+            .map_or(id, String::as_str);
+        Contributor::element(deck.display_name(name).to_owned())
+    };
+    let (variance, (ranked, coverage, others)) = if let Some(r) = &response {
+        // Grouped PSD uses source weights at each offset. The ordinary
+        // shooting table ranks the integrated one-period variances.
+        let limit = if grouping.is_some() { 0 } else { k };
+        let (variance, parts) = r.period_variance(limit > 0)?;
+        let ranks = rank(limit, variance, || {
+            let mut totals = BTreeMap::new();
+            for (id, power) in parts {
+                *totals.entry(owner(&id, typed.as_ref())).or_insert(0.) += power;
+            }
+            Ok(totals
+                .into_iter()
+                .map(|(key, power)| (key.name, power))
+                .collect())
+        })?;
+        (variance, ranks)
+    } else {
+        let variance = diffusion.c * orbit.period;
+        let ranks = rank(
+            if grouping.is_some() { usize::MAX } else { k },
+            variance,
+            || {
+                let mut circuit = circuit.clone();
+                let mut models = noise::load(&deck, &mut circuit, typed.take())?;
+                contributions(
+                    &circuit,
+                    &orbit,
+                    probe,
+                    &mut models,
+                    grouping.map(|mode| (&deck, mode.as_str())),
+                )
+            },
+        )?;
+        (variance, ranks)
+    };
+    let level_at = |offset, ranked| match &response {
+        Some(r) => r.white_noise_at(diffusion, offset, ranked),
+        None => Ok((diffusion.l_dbc_per_hz(offset)?, Vec::new())),
+    };
     if let Some(mode) = grouping {
         let mut grouped = crate::analysis::groups::Spectrum::default();
         for offset in offsets {
-            let level = diffusion.l_dbc_per_hz(offset)?;
+            let (level, parts) = level_at(offset, true)?;
             let total = 10f64.powf(level / 10.);
             if !total.is_finite() {
                 return Err(crate::outcome::input(
@@ -77,6 +158,23 @@ pub(super) fn run(flags: &BTreeMap<String, String>, out: impl Write) -> Result<(
             } else {
                 format!("{level:.15e}")
             };
+            let mut groups = Vec::new();
+            if response.is_some() {
+                let density = parts.iter().map(|p| p.power).sum::<f64>();
+                for part in parts.into_iter().filter(|p| p.power > 0.) {
+                    let source = owner(&part.contributor, typed.as_ref());
+                    groups.push((source.group(&deck, mode), part.power / density * total));
+                }
+            } else {
+                for (name, v) in &ranked {
+                    let power = if variance == 0. {
+                        0.
+                    } else {
+                        v / variance * total
+                    };
+                    groups.push((name.clone(), power));
+                }
+            }
             grouped.add(
                 offset,
                 format!(
@@ -86,16 +184,7 @@ pub(super) fn run(flags: &BTreeMap<String, String>, out: impl Write) -> Result<(
                     variance.sqrt()
                 ),
                 total,
-                ranked.iter().map(|(name, v)| {
-                    (
-                        crate::analysis::groups::key(&deck, mode, name),
-                        if variance == 0. {
-                            0.
-                        } else {
-                            v / variance * total
-                        },
-                    )
-                }),
+                groups,
             );
         }
         grouped.write(
@@ -107,7 +196,7 @@ pub(super) fn run(flags: &BTreeMap<String, String>, out: impl Write) -> Result<(
     table.columns("offset_hz,l_dbc_per_hz,f0_hz,diffusion_s,sigma_dT_s,rank,device,period_variance_s2,coverage,others_variance_s2"
         .split(',').map(String::from))?;
     for offset in offsets {
-        let level = diffusion.l_dbc_per_hz(offset)?;
+        let (level, _) = level_at(offset, false)?;
         let db = if table.json && level == f64::NEG_INFINITY {
             "null".into()
         } else {
@@ -158,7 +247,7 @@ fn rank(
     let sum = shown + others;
     if !sum.is_finite() || (sum - total).abs() > 1e-3 * total {
         return Err(format!(
-            "device phase noise variance sum {sum:e} disagrees with c*T {total:e}"
+            "device phase noise variance sum {sum:e} disagrees with total {total:e}"
         )
         .into());
     }
@@ -176,7 +265,8 @@ fn contributions(
     orbit: &AutonomousOrbit,
     probe: Node,
     models: &mut [noise::Device],
-) -> Result<Vec<(String, f64)>> {
+    grouping: Option<(&crate::deck::LoadedDeck, &str)>,
+) -> Result<Contributions> {
     let samples = orbit.samples().collect::<Vec<_>>();
     let n = samples[0].1.len();
     let border = 2 * (samples.len() - 1) * n;
@@ -258,14 +348,23 @@ fn contributions(
         for (source, variance) in variances.into_iter().enumerate() {
             let key = device
                 .typed_contributor(source)
-                .unwrap_or_else(|| noise::Contributor::element(device.name.clone()));
+                .unwrap_or_else(|| Contributor::element(device.name.clone()));
             *grouped.entry(key).or_insert(0.) += variance;
         }
     }
     if grouped.values().any(|v| !v.is_finite() || *v < 0.) {
         return Err("invalid device phase noise contribution".into());
     }
-    Ok(grouped.into_iter().map(|(key, v)| (key.name, v)).collect())
+    Ok(grouped
+        .into_iter()
+        .map(|(key, v)| {
+            let name = match grouping {
+                Some((deck, mode)) => key.group(deck, mode),
+                None => key.name,
+            };
+            (name, v)
+        })
+        .collect())
 }
 
 fn interval_variance(density: f64, gain: f64, h: f64) -> f64 {

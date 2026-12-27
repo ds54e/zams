@@ -1,0 +1,17 @@
+`include "disciplines.vams"
+module sqm(d,g,s,b);
+  inout d,g,s,b;
+  electrical d,g,s,b;
+  parameter real vth0=0.4, k=2m;
+  (* desc="drain current" *) real id;
+  (* desc="transconductance" *) real gm;
+  (* desc="output conductance" *) real gds;
+  analog begin
+    id = k/2*(V(g,s)-vth0)*(V(g,s)-vth0) + 1u*V(d,s);
+    gm = ddx(id, V(g));
+    gds = ddx(id, V(d));
+    I(d,s) <+ id;
+    I(g,s) <+ ddt(2f*V(g,s));
+    I(b,s) <+ 0;
+  end
+endmodule

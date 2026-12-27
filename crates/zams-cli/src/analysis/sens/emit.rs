@@ -72,24 +72,28 @@ fn identifier(name: &str) -> Result<()> {
 struct Spice<'a> {
     text: String,
     parameters: &'a [Contribution],
-    spans: [Option<Range<usize>>; 2],
+    spans: [Option<(Range<usize>, f64)>; 2],
 }
 
 impl Spice<'_> {
     fn value(&mut self, name: &str, value: f64) -> Result<()> {
+        self.stamp(name, value, 1.)
+    }
+
+    fn stamp(&mut self, name: &str, value: f64, scale: f64) -> Result<()> {
         let Some(i) = self.parameters.iter().position(|p| p.name == name) else {
             write!(self.text, "{value:e}")?;
             return Ok(());
         };
-        // Raw linear stamps can round a suffix differently from the decimal
-        // expression parser. Write the exact adjoint nominal and reject scaled axes.
-        let nominal = self.parameters[i].nominal;
+        // The manifest and finite difference denominator use card units.
+        // The flattened ngspice deck needs the effective value on every run.
+        let nominal = self.parameters[i].nominal * scale;
         if self.spans[i].is_some() || (nominal - value).abs() > 8. * f64::EPSILON * value.abs() {
             return Err(format!("ambiguous or scaled parameter {name}").into());
         }
         let start = self.text.len();
         write!(self.text, "{nominal:e}")?;
-        self.spans[i] = Some(start..self.text.len());
+        self.spans[i] = Some((start..self.text.len(), scale));
         Ok(())
     }
 
@@ -237,7 +241,7 @@ impl Spice<'_> {
         self.text.push_str("* Terminal voltage verification\n");
         for (index, e) in deck.elements().iter().enumerate() {
             identifier(&e.name)?;
-            if !e.name.starts_with(e.kind) || e.multiplier != 1. {
+            if !e.name.starts_with(e.kind) || (e.kind != 'r' && e.multiplier != 1.) {
                 return Err(format!("unsupported instance {}", e.name).into());
             }
             write!(self.text, "{} ", e.name)?;
@@ -252,7 +256,11 @@ impl Spice<'_> {
             }
             match (e.kind, e.args.as_slice()) {
                 ('r' | 'c' | 'l', [arg]) if !deck.models.contains_key(arg) => {
-                    self.value(&e.name, scalar(arg)?)?;
+                    let scale = deck
+                        .sensitivity_nominals
+                        .get(&e.name)
+                        .map_or(1., |&(_, scale)| scale);
+                    self.stamp(&e.name, scalar(arg)?, scale)?;
                 }
                 ('v' | 'i', _) => self.source(e)?,
                 ('m', _) => self.mos(deck, e, index)?,
@@ -460,12 +468,16 @@ pub(super) fn write(
             render(&rebind(&rows[i].name, value)?)?.text
         } else {
             let mut text = spice.text.clone();
-            let span = spice.spans[i].clone().ok_or_else(|| {
+            let (span, scale) = spice.spans[i].clone().ok_or_else(|| {
                 format!(
                     "--emit-ngspice cannot perturb {} independently",
                     rows[i].name
                 )
             })?;
+            let value = value * scale;
+            if !value.is_finite() {
+                return Err(format!("nonfinite perturbed stamp for {}", rows[i].name).into());
+            }
             text.replace_range(span, &format!("{value:e}"));
             text
         };

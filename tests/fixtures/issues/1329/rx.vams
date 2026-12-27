@@ -1,0 +1,7 @@
+connectmodule rx(input electrical a, output logic q);
+  parameter real vsup = 1.0;
+  analog begin
+    if (V(a) < 0.3) q = 0;
+    if (V(a) > 0.7) q = 1;
+  end
+endconnectmodule

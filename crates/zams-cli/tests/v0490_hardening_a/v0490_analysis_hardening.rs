@@ -650,3 +650,399 @@ M1 d g 0 b dut w=2u l={len}";
         3
     );
 }
+
+#[test]
+fn zero_design_offsets_use_device_and_model_scales() {
+    let offsets = Fixture::new(include_str!(
+        "../../../../tests/fixtures/issues/0962/offset.sp"
+    ));
+    let doc = parse(&offsets.run(
+        &[
+            "sens",
+            "test.sp",
+            "--design",
+            "dr,dtmp,drs",
+            "--probe",
+            "v(a);v(b);v(c)",
+        ],
+        0,
+    ));
+    let data = &doc["payload"];
+    let columns = data["parameters"].array();
+    assert_eq!(columns[0]["method"].string(), "adjoint");
+    assert_eq!(columns[2]["method"].string(), "central_fd");
+    let current = (1. - data["values"].at(2)) / 1000.;
+    let vt = 1.380649e-23 * 300.15 / 1.602176634e-19;
+    let drs = current * 1000. / (1010. + vt / current);
+    for (i, expected) in [-2.5e-6, -2.5e-4, drs].into_iter().enumerate() {
+        let d = &columns[i]["derivatives"];
+        assert!((d.at(i) / expected - 1.).abs() < 1e-5, "{d:?}");
+        assert_eq!(d.at((i + 1) % 3), 0.);
+        assert_eq!(d.at((i + 2) % 3), 0.);
+    }
+
+    for (r, offset) in [(1e5, "sin(x)"), (1e20, "x")] {
+        let f = deck(
+            &format!(".param x=0\nV1 in 0 1\nR1 in a {{{r:e}+{offset}}}\nR2 a 0 {r:e}"),
+            ".op",
+        );
+        let doc = parse(&f.run(&["sens", "test.sp", "--design", "x", "--probe", "v(a)"], 0));
+        let d = doc["payload"]["parameters"].array()[0]["derivatives"].at(0);
+        assert!((d * (-4. * r) - 1.).abs() < 1e-6, "{r}: {d}");
+    }
+
+    let cjo = Fixture::new(include_str!(
+        "../../../../tests/fixtures/issues/0962/cjo.sp"
+    ));
+    let doc = parse(&cjo.run(
+        &[
+            "sens",
+            "test.sp",
+            "--design",
+            "dcj",
+            "--analysis",
+            "ac",
+            "--source",
+            "V1",
+            "--start",
+            "1g",
+            "--probe",
+            "v(c)",
+        ],
+        0,
+    ));
+    // At zero bias, |H| = 1 / hypot(1 + R g, omega R C).
+    let gain = doc["payload"]["values"].at(0);
+    let expected = -(std::f64::consts::TAU * 1e9 * 1000.).powi(2) * 20e-15 * gain.powi(3);
+    let d = doc["payload"]["parameters"].array()[0]["derivatives"].at(0);
+    assert!((d / expected - 1.).abs() < 1e-6, "{d} vs {expected}");
+}
+
+#[test]
+fn design_perturbs_table_columns_and_preserves_other_bindings() {
+    let src = include_str!("../../../../tests/fixtures/issues/1058/table.sp");
+    let table = Fixture::new(src);
+    let args = ["sens", "test.sp", "--design", "rr", "--probe", "v(out)"];
+    for analysis in ["dc", "ac", "tran", "noise"] {
+        let mut cmd = args.to_vec();
+        cmd.extend(["--analysis", analysis]);
+        let noise = analysis == "noise";
+        if noise || analysis == "ac" {
+            cmd.extend(["--start", "1k", "--source", "V1"]);
+        }
+        let doc = parse(&table.run(&cmd, 0));
+        let p = &doc["payload"]["parameters"].array()[0];
+        assert_eq!(p["value"].number(), 3000.);
+        let expected = if noise {
+            // Output PSD is 4 k T times the parallel resistance.
+            4. * 1.380649e-23 * 300.15 / 16.
+        } else {
+            assert_eq!(doc["payload"]["values"].at(0), 0.25);
+            -1. / 16000.
+        };
+        let d = p["derivatives"].at(0);
+        assert!((d / expected - 1.).abs() < 1e-7, "{analysis}: {d}");
+    }
+    let multi = Fixture::new(&src.replace("3k 1k", "3k 1k\n4k 2k"));
+    let csv = multi.run(&["dc", "test.sp", "--set", "RR=2k", "--probe", "v(out)"], 0);
+    assert_eq!(
+        csv,
+        "cases,rr,load,v(out)\n0,2000,1000,0.3333333333333333\n1,2000,2000,0.5\n"
+    );
+    multi.run(&args, 2);
+    let columns = src
+        .replace("cases rr load", "cases rr load spare")
+        .replace("3k 1k", "3k 1k 0");
+    let design = [
+        "sens",
+        "test.sp",
+        "--design",
+        "rr,load,spare",
+        "--probe",
+        "v(out)",
+    ];
+    // Each column must bind a parameter. Referencing spare in a separate
+    // expression keeps it free without changing the divider or its gradient.
+    let unbound = Fixture::new(&columns.replace(".param rr=1k load=2k", ""));
+    unbound.run(&design, 2);
+    let undeclared =
+        Fixture::new(&columns.replace(".param rr=1k load=2k", ".param monitor={spare}"));
+    let doc = parse(&undeclared.run(&design, 0));
+    let p = doc["payload"]["parameters"].array();
+    assert_eq!(p[0]["derivatives"].at(0), -0.0000625);
+    assert_eq!(p[1]["derivatives"].at(0), 0.0001875);
+    assert_eq!(p[2]["value"].number(), 0.);
+    assert_eq!(p[2]["derivatives"].at(0), 0.);
+    table.run(
+        &["dc", "test.sp", "--set", "rr=2k,5k", "--probe", "v(out)"],
+        3,
+    );
+}
+
+#[test]
+fn ac_sensitivity_selects_ac_sweeps_and_alter_epochs() {
+    let src = include_str!("../../../../tests/fixtures/issues/1074/ac.scs");
+    let ac = |net: &str| {
+        Fixture::new(net).run(
+            &["sens", "test.sp", "--probe", "v(out)", "--start", "1k"],
+            0,
+        )
+    };
+    let swept = ac(src);
+    assert!(swept.starts_with("gg,frequency_hz,"));
+    let explicit = Fixture::new(&format!(
+        "{src}simulator lang=spice\n.sens v(out) AC LIN 1 1k 1k\n"
+    ));
+    assert_eq!(explicit.run(&["sens", "test.sp"], 0), swept);
+    let rows = |csv: &str| {
+        csv.lines()
+            .filter(|l| l.contains("\"r2\""))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        rows(&swept),
+        [
+            "1,1000,\"r2\",1000,0.00025,0",
+            "2,1000,\"r2\",2000,0.0001111111111111111,0",
+        ]
+    );
+    let dc = ac(&src.replace("ac start=1k stop=1k dec=1", "dc"));
+    assert!(dc.starts_with("frequency_hz,"));
+    assert_eq!(rows(&dc), ["1000,\"r2\",1000,0.00025,0"]);
+    let base = src.split_once("s1 sweep").unwrap().0;
+    let alter = ac(&format!(
+        "{base}n1 ac freq=1k\na1 alter param=gg value=2\nn2 ac freq=1k\n"
+    ));
+    assert!(alter.starts_with("alter,frequency_hz,"));
+    assert_eq!(
+        rows(&alter),
+        [
+            "0,1000,\"r2\",1000,0.00025,0",
+            "1,1000,\"r2\",2000,0.0001111111111111111,0",
+        ]
+    );
+}
+
+#[test]
+fn short_steps_preserve_ramp_crossing_and_mismatch() {
+    let clock = include_str!("../../../../tests/fixtures/issues/1022/clk.sp");
+    let ramp = clock
+        .lines()
+        .filter(|l| !l.contains("ck "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for net in [clock.to_owned(), ramp.replace("100n", "16n")] {
+        let doc = parse(&Fixture::new(&net).run(
+            &[
+                "mismatch",
+                "tran",
+                "test.sp",
+                "--probe",
+                "v(o)",
+                "--threshold",
+                "0.5",
+                "--format",
+                "json",
+            ],
+            0,
+        ));
+        let row = &doc["rows"].array()[0];
+        // At 51 time constants the ramp lags by RC. The draw moves
+        // the crossing by C * sigma_R = 10 nF * 50 ohm.
+        assert!((row.at(1) / 510e-6 - 1.).abs() < 1e-8, "{row:?}");
+        assert!((row.at(3) / 0.5e-6 - 1.).abs() < 1e-6, "{row:?}");
+    }
+}
+
+#[test]
+fn zero_drop_resistor_ac_sensitivity_and_mismatch() {
+    let rc = include_str!("../../../../tests/fixtures/issues/1173/rc.sp");
+    let control = "0.02*abs(v(out,z))";
+    // -Z/(R0+Z)^2 with Z = 2300 + 1/(j omega C).
+    let expected = [-1.994643209098649e-4, -6.026931996769678e-5];
+    let sens =
+        |net: &str| parse(&Fixture::new(net).run(&["sens", "test.sp", "--format", "json"], 0));
+    for law in [
+        control,
+        "1u*abs(v(out,z))",
+        "0.02*(1-exp(-abs(v(out,z))))",
+        "-0.02*abs(v(out,z))",
+    ] {
+        let doc = sens(&rc.replace(control, law));
+        let row = doc["rows"]
+            .array()
+            .iter()
+            .find(|r| r.array()[1].string() == "r0")
+            .unwrap();
+        for (i, d) in expected.iter().enumerate() {
+            assert!((row.at(3 + i) / d - 1.).abs() < 1e-9, "{row:?}");
+        }
+    }
+    let draws = rc
+        .replace("out 1k", "out {agauss(1000,10,1)}")
+        .replace(".sens v(out) ac", ".ac");
+    let doc = parse(&Fixture::new(&draws).run(
+        &[
+            "mismatch", "ac", "test.sp", "--probe", "v(out)", "--format", "json",
+        ],
+        0,
+    ));
+    let row = &doc["rows"].array()[0];
+    for (i, d) in expected.iter().enumerate() {
+        assert!((row.at(4 + i) / (10. * d) - 1.).abs() < 1e-9, "{row:?}");
+    }
+    // Zero DC drop does not erase the mixed derivative of a smooth control.
+    let doc = sens(
+        &rc.replace(control, "0.02*v(ctrl)")
+            .replace("Cc z", "Vctrl ctrl 0 0\nCc z"),
+    );
+    let axis = |key| {
+        doc["rows"]
+            .array()
+            .iter()
+            .find(|r| r.array()[1].string() == key)
+            .unwrap()
+    };
+    for col in [3, 4] {
+        assert!((axis("vctrl.dc").at(col) / axis("ra").at(col) - 40.).abs() < 1e-8);
+    }
+}
+
+#[test]
+fn unresolved_design_and_mismatch_metrics_are_inconclusive() {
+    let rc = Fixture::new(include_str!("../../../../tests/fixtures/issues/1208/rc.sp"));
+    let loop_deck = Fixture::new(include_str!(
+        "../../../../tests/fixtures/issues/1208/loop.sp"
+    ));
+    let missing = |f: &Fixture, args: &[&str]| {
+        let doc = parse(&f.run(&[args, &["--json"]].concat(), 5));
+        assert_eq!(doc["status"].string(), "INCONCLUSIVE");
+        assert_eq!(doc["exit_code"].number(), 5.);
+        assert_eq!(
+            doc["diagnostics"].array()[0]["code"].string(),
+            "INCONCLUSIVE"
+        );
+        assert!(doc["runs"].array().is_empty());
+    };
+    let design = |parameter, analysis, name| {
+        [
+            "sens",
+            "test.sp",
+            "--design",
+            parameter,
+            "--analysis",
+            analysis,
+            "--probe",
+            name,
+        ]
+    };
+    for extra in [&["--values"][..], &[]] {
+        missing(
+            &rc,
+            &[&design("r", "tran", "rise(b,5)")[..], extra].concat(),
+        );
+        rc.run(
+            &[&design("r", "tran", "rise(b,0.5)")[..], extra].concat(),
+            0,
+        );
+        for metric in ["ugbw", "pm", "gm"] {
+            missing(
+                &loop_deck,
+                &[&design("g", "stb", metric)[..], extra].concat(),
+            );
+        }
+    }
+    let timing = [
+        "mismatch",
+        "tran",
+        "test.sp",
+        "--probe",
+        "v(b)",
+        "--threshold",
+    ];
+    missing(&rc, &[&timing[..], &["5"]].concat());
+    missing(
+        &rc,
+        &[
+            &timing[..],
+            &["0.5", "--trigger", "v(a)", "--trigger-threshold", "5"],
+        ]
+        .concat(),
+    );
+    rc.run(&[&timing[..], &["0.5"]].concat(), 0);
+    // A separate DC bias and waveform require paired draw solves. Their
+    // worker diagnostic must preserve the missing crossing status too.
+    let paired = deck(
+        "V1 a 0 DC 0 SIN(0 1 1meg)\nR1 a b {agauss(1k,50,1)}\nC1 b 0 1n",
+        ".tran 10n 10u",
+    );
+    missing(&paired, &[&timing[..], &["5"]].concat());
+    loop_deck.run(&design("g", "stb", "bogus"), 2);
+}
+
+#[test]
+fn forced_winding_mismatch_starts_at_outgoing_voltage() {
+    let source = include_str!("../../../../tests/fixtures/issues/1231/choke.sp");
+    let coefficient = "L='100u*(1+0*i(L1))'";
+    let w = std::f64::consts::TAU * 1e6;
+    let a = 1e-3 * w * 100e-6;
+    let args = [
+        "mismatch",
+        "tran",
+        "test.sp",
+        "--probe",
+        "v(b)",
+        "--threshold",
+    ];
+    for (law, k) in [
+        (coefficient, 0.),
+        ("flux='100u*x'", 0.),
+        ("100u", 0.),
+        ("L='100u*(1+0.5*i(L1))'", 0.5e-3),
+    ] {
+        let net = source.replace(coefficient, law);
+        for step in ["1n", "5n"] {
+            let f = Fixture::new(&net.replace("1n 2u", &format!("{step} 2u")));
+            for edge in ["rising", "falling"] {
+                let doc = parse(&f.run(
+                    &[&args[..], &["1", "--direction", edge, "--json"]].concat(),
+                    5,
+                ));
+                assert!(doc["diagnostics"].array()[0]["message"]
+                    .string()
+                    .contains("crossing not found"));
+            }
+        }
+
+        // At 1 kohm the first rising crossing satisfies
+        // sin(theta) + a (1 + k sin(theta)) cos(theta) = 0.8.
+        // Differentiate that equation for a 10 ohm standard deviation.
+        let slope = |t: f64| t.cos() - a * t.sin() + a * k * (2. * t).cos();
+        let mut theta = (0.8 / a.hypot(1.)).asin() - a.atan();
+        for _ in 0..3 {
+            theta -= (theta.sin() + a * (1. + k * theta.sin()) * theta.cos() - 0.8) / slope(theta);
+        }
+        let sensitivity = -0.01 * theta.sin() / (w * slope(theta));
+        let f = Fixture::new(&net.replace("50,3,3", "1k,30,3"));
+        let doc = parse(
+            &f.run(
+                &[
+                    &args[..],
+                    &["0.8", "--direction", "rising", "--format", "json"],
+                ]
+                .concat(),
+                0,
+            ),
+        );
+        let row = &doc["rows"].array()[0];
+        assert!(
+            (row.at(1) / (theta / w) - 1.).abs() < 1e-5,
+            "{law}: {row:?}"
+        );
+        assert!(
+            (row.at(4) / sensitivity - 1.).abs() < 2e-3,
+            "{law}: {row:?}"
+        );
+    }
+}

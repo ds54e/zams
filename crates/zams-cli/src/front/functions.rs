@@ -416,8 +416,8 @@ impl Functions {
 }
 
 // Prune constant arms before opening includes. Once a reachable predicate
-// depends on cell parameters, pass the rest of that chain (including nested
-// guards) to instance expansion. Still check the directive nesting here.
+// depends on parameters, pass the rest of that chain (including nested
+// guards) to point and instance expansion. Still check directive nesting here.
 #[derive(Default)]
 pub(crate) struct MixedConditions {
     conditions: SpiceConditions,
@@ -435,7 +435,7 @@ impl MixedConditions {
         self.deferred != 0
     }
 
-    pub(crate) fn select(&mut self, cmd: &str, args: &str, local: bool) -> Result<MixedCard> {
+    pub(crate) fn select(&mut self, cmd: &str, args: &str) -> Result<MixedCard> {
         let mut defer = false;
         let selected = self.conditions.select(cmd, || -> Result<f64> {
             if self.deferred != 0 {
@@ -444,7 +444,7 @@ impl MixedConditions {
             // A forward .func call may not even parse until the function
             // pass has expanded it. Only fold known constant predicates.
             let expr = Expr::parse(args);
-            if local && !expr.as_ref().is_ok_and(|e| e.independent(false)) {
+            if !expr.as_ref().is_ok_and(|e| e.independent(false)) {
                 defer = true;
                 return Ok(1.);
             }
@@ -556,10 +556,8 @@ pub(crate) fn mixed_functions(src: &str, path: &Path) -> Result<Option<String>> 
     for line in &mut cards {
         let (cmd, args) = split(&line.text);
         let cmd = lowercase(cmd);
-        // The reader sees native cell boundaries too and enforces constant
-        // top-level guards. This prepass sees only SPICE cards.
         if let MixedCard::Skip = conditions
-            .select(&cmd, args, true)
+            .select(&cmd, args)
             .map_err(|e| located(line, e))?
         {
             continue;

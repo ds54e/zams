@@ -101,18 +101,14 @@ fn rows(
 ) -> Result<Sample> {
     let names = names(c);
     let mut out = vec![];
-    let (mut native, mut bipolar) = (0, 0);
+    let (mut native, mut bipolar, mut jfet) = (0, 0, 0);
     // CircuitBuilder stamps Spectre MOS1 extras after ordinary elements.
-    // Use this same order for their otherwise anonymous solver instances.
     let mut mos1 = c.mos1_points(x);
     let ordinary = deck
         .elements()
         .iter()
         .map(|e| (e.name.as_str(), e.kind, Some(e)));
-    let extras = deck.extra.iter().filter_map(|(extra, _)| match extra {
-        crate::devices::Extra::Mos1(_, _, name, _) => Some((name.as_str(), 'm', None)),
-        _ => None,
-    });
+    let extras = deck.spectre_mos1_names().map(|name| (name, 'm', None));
     for (order, (name, letter, element)) in ordinary.chain(extras).enumerate() {
         let path = deck.probe_name(name).to_owned();
         let (kind, region, reversed, vov, headroom, headroom_kind, gm, gds, caps) = if let Some(e) =
@@ -126,8 +122,9 @@ fn rows(
                     format!("info at positive time unsupported for {path} (uses_abstime)").into(),
                 );
             }
-            let caps = c.osdi_caps(i, x).map_err(|err| format!("{path}: {err}"))?;
-            if op::ModelFamily::classify(info.name) == op::ModelFamily::Vbic13 {
+            let family = op::ModelFamily::classify(info.name);
+            let caps = || c.osdi_caps(i, x).map_err(|err| format!("{path}: {err}"));
+            if family == op::ModelFamily::Vbic13 {
                 let [gm, gds, bc, be, ce] =
                     c.info_opvars(i, x, ["gm", "go", "vbc", "vbe", "vce"])?;
                 (
@@ -139,13 +136,28 @@ fn rows(
                     "vbc",
                     gm,
                     gds,
-                    caps,
+                    caps()?,
                 )
             } else {
                 let values = c.info_opvars(i, x, op::MARGIN_KEYS)?;
                 let m = op::mos_margins(c, i, op::model_polarity(deck, e), values);
                 let [gm, gds, region] = c.info_opvars(i, x, ["gm", "gds", "region"])?;
                 let scale = c.osdi_opvar_scale(i)?;
+                // A custom model can export gm/gds per copy or already
+                // scaled. Compare like quantities with the assembled Cgg.
+                let (caps, gm, gds) =
+                    if matches!(family, op::ModelFamily::Other | op::ModelFamily::OtherPsp)
+                        && scale == 1.
+                        && c.osdi_mos_terminals(i).is_some()
+                        && c.osdi_width_multiplier(i)? != 1.
+                    {
+                        let (caps, gm, gds) = c
+                            .osdi_mos_admittance(i, x)
+                            .map_err(|err| format!("{path}: {err}"))?;
+                        (caps, Some(gm), Some(gds))
+                    } else {
+                        (caps()?, gm.map(|v| v * scale), gds.map(|v| v * scale))
+                    };
                 (
                     "osdi",
                     m.region.or(region),
@@ -153,13 +165,44 @@ fn rows(
                     m.overdrive,
                     m.headroom,
                     if m.psp { "vsat" } else { "vdsat" },
-                    gm.map(|v| v * scale),
-                    gds.map(|v| v * scale),
+                    gm,
+                    gds,
                     caps,
                 )
             }
         } else if element.is_some_and(|e| deck.builtin_bsim4_instance(e)) {
             return Err(format!("{path}: BSIM4 device info requires bsim4_ecl.osdi").into());
+        } else if let Some(e) = element.filter(|e| e.kind == 'j' && omitted.is_none()) {
+            // Captab handles JFET storage separately, including omissions.
+            let caps = c.jfet_caps(jfet, x)?;
+            jfet += 1;
+            if caps.reduction == zams_solve::Reduction::Schur1 {
+                // RD/RS hide the intrinsic D/S voltages from the terminal table.
+                ("jfet", None, None, None, None, "vdsat", None, None, caps)
+            } else {
+                let pins = [0, 1, 2].map(|i| voltage(x, caps.nodes[i]));
+                let p = deck.jfet_point(e, pins, caps)?;
+                let region = p.vov.map(|u| {
+                    if u <= 0. {
+                        0.
+                    } else if p.headroom < 0. {
+                        1.
+                    } else {
+                        2.
+                    }
+                });
+                (
+                    "jfet",
+                    region,
+                    Some(p.reversed),
+                    p.vov,
+                    Some(p.headroom),
+                    "vdsat",
+                    Some(p.gm),
+                    Some(p.gds),
+                    p.caps,
+                )
+            }
         } else if matches!(letter, 'm' | 'q') {
             let mos = letter == 'm';
             let p = if mos {
@@ -628,6 +671,8 @@ impl InfoRow {
         let mut status = vec![];
         if self.cutoff() {
             status.push("cutoff");
+        } else if self.kind == "jfet" && self.headroom.is_none() {
+            status.push("missing headroom (intrinsic voltages behind RD/RS unavailable)");
         } else if self.rank().is_none() {
             status.push("missing headroom");
         } else if self.headroom.zip(minimum).is_some_and(|(v, min)| v < min) {
@@ -660,7 +705,7 @@ impl InfoRow {
             .take(4)
             .map(String::as_str)
             .eq(["d", "g", "s", "b"]);
-        let input = (mos || self.headroom_kind == "vbc").then(|| c.c[n + 1]);
+        let input = (mos || self.kind == "jfet" || self.headroom_kind == "vbc").then(|| c.c[n + 1]);
         let ft = self
             .gm
             .zip(input)

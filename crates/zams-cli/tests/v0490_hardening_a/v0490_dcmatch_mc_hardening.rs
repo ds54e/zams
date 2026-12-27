@@ -586,3 +586,367 @@ Vtap tap 0 2
     assert_eq!(json::parse(&envelope)["exit_code"].number(), 4.);
     assert!(errors.contains("MC solver failures: 6"));
 }
+
+#[test]
+fn resistor_mismatch_uses_effective_ohms_once() {
+    let divider = include_str!("../../../../tests/fixtures/issues/0916/divider.sp");
+    let probe = ["--probe", "v(out)"];
+    let (_, dc) = tables(divider, DC, &probe, 0);
+    let expected = 2000. * 2.5 / 2250_f64.powi(2);
+    assert!((field(&dc, "sensitivity").number() + expected).abs() < 1e-12);
+    let tone = divider.replace("DC 1 AC 1", "sin(0 1 1k)");
+    let loop_deck = "loop
+Rp p 0 {agauss(1k,10,1)} m=4
+Rn n 0 1k
+Cp p 0 1u
+G1 p 0 n 0 8m
+Vprobe p n 0
+.stb Vprobe dec 20 1 100meg
+.end";
+    let hb = ["--probe", "v(out)", "--fund", "1k", "--harmonics", "3"];
+    for (mode, deck, args) in [
+        ("dc", divider, &probe[..]),
+        ("ac", divider, &probe[..]),
+        ("tran", divider, &probe[..]),
+        ("hb", &tone, &hb[..]),
+        ("stb", loop_deck, &["--probe", "Vprobe"][..]),
+    ] {
+        let explicit = deck.replace("} m=4", "/4}");
+        let report = |net| run(net, &["mismatch", mode], args, 0).0;
+        assert_eq!(report(deck), report(&explicit), "{mode}");
+    }
+
+    for (temp, scale) in [("125", 1.196), ("-40", 0.866)] {
+        let deck = divider.replace("m=4", "tc1=2m");
+        let (_, t) = tables(&deck, DC, &["--probe", "v(out)", "--temp", temp], 0);
+        let sigma = 2000. * 10. * scale / (2000_f64 + 1000. * scale).powi(2);
+        assert!((field(&t, "sigma").number() - sigma).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn dc_temperature_rebinds_mismatch_at_each_bias() {
+    let deck = include_str!("../../../../tests/fixtures/issues/1073/temperature.sp");
+    let probe = ["--probe", "v(a)"];
+    let (csv, t) = tables(deck, DC, &probe, 0);
+    assert!(csv.starts_with("source_value,draw,"));
+    let hot = &t["rows"].array()[1];
+    assert_eq!(hot.at(0), 85.);
+    assert!((hot.at(2) - 3000. / 4058.).abs() < 1e-12);
+    assert!((hot.at(4) - 30. * 1058. / 4058_f64.powi(2)).abs() < 1e-12);
+
+    let guarded = deck.replace(
+        ".dc temp 27 85 58",
+        ".step param x list 1 2\n.if (x==1)\n.dc temp 27 85 58\n.else\n.dc temp list 85 27\n.endif",
+    );
+    let (_, t) = tables(&guarded, DC, &probe, 0);
+    let rows = t["rows"].array();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[1].at(3), hot.at(2));
+    assert_eq!(rows[2].at(5), hot.at(4));
+    assert_eq!(rows[3].at(3), 0.75);
+    let resistor = deck.replace("temp 27 85 58", "R1 1k 2k 1k");
+    let (_, t) = tables(&resistor, DC, &probe, 0);
+    assert!((t["rows"].array()[1].at(2) - 0.6).abs() < 1e-12);
+
+    // Rebuild both the nominal circuit and the draw loadings, including
+    // model coefficients and a temperature-dependent statistical width.
+    let model = deck
+        .replace("1k tc1=1m", "rm 1k\n.model rm r(tc1=1m tc2=2u)")
+        .replace("30,1", "temper,1")
+        .replace("DC 1", "DC {1+0.001*(temper-27)}");
+    let rows = |net: &str| {
+        run(net, DC, &probe, 0)
+            .0
+            .split_once('\n')
+            .unwrap()
+            .1
+            .to_owned()
+    };
+    for variant in [model, deck.replace("tc1=1m", "tc1=1m dtemp=20")] {
+        assert_eq!(
+            rows(&variant),
+            rows(&variant.replace(".dc temp", ".temp").replace("85 58", "85"))
+        );
+    }
+
+    for (axes, points) in [
+        (
+            "V1 1 2 1 temp 27 85 58",
+            [(27., 1.), (27., 2.), (85., 1.), (85., 2.)],
+        ),
+        (
+            "temp 27 85 58 V1 1 2 1",
+            [(1., 27.), (1., 85.), (2., 27.), (2., 85.)],
+        ),
+    ] {
+        let nested = deck.replace("temp 27 85 58", axes);
+        let (csv, t) = tables(&nested, DC, &probe, 0);
+        assert!(csv.starts_with("outer_value,inner_value,draw,"));
+        assert_eq!(t["rows"].array().len(), points.len());
+        for (row, (y, x)) in t["rows"].array().iter().zip(points) {
+            assert_eq!((row.at(0), row.at(1)), (y, x));
+            let (temp, bias) = if axes.starts_with("V1") {
+                (y, x)
+            } else {
+                (x, y)
+            };
+            let r = 1000. + temp - 27.;
+            assert!((row.at(3) - bias * 3000. / (3000. + r)).abs() < 1e-12);
+            assert!((row.at(5) - bias * 30. * r / (3000. + r).powi(2)).abs() < 1e-12);
+        }
+    }
+}
+
+fn relative(actual: f64, expected: f64, tolerance: f64) {
+    assert!(
+        (actual - expected).abs() <= tolerance * expected.abs(),
+        "{actual:e} vs {expected:e}"
+    );
+}
+
+#[test]
+fn open_and_shorted_capacitors_keep_distinct_sensitivity_rows() {
+    let deck = "parasitics
+.param cpar=0
+V1 a 0 AC 1 PWL(0 0 1n 1)
+R1 a b 1k
+R2 b 0 3k
+C2 b 0 {cpar}
+C3 b b 2p
+C1 b 0 1p
+.tran 10p 3n
+.end";
+    for args in [
+        &["--probe", "v(b)", "--start", "100meg"][..],
+        &["--probe", "tran(v(b))"],
+        &["--probe", "tran(v(b),checkpoints=4)"],
+    ] {
+        let csv = run(deck, &["sens"], args, 0).0;
+        // A shorted device still reports the per-copy card value.
+        let parallel = deck.replace("C3 b b 2p", "C3 b b 2p m=3");
+        assert_eq!(run(&parallel, &["sens"], args, 0).0, csv);
+        let row = |name| {
+            csv.lines()
+                .find_map(|line| line.split_once(name))
+                .unwrap()
+                .1
+                .split(',')
+                .map(|v| v.parse::<f64>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let active = row("\"c1\",");
+        let open = row("\"c2\",");
+        let short = row("\"c3\",");
+        assert_eq!([active[0], open[0], short[0]], [1e-12, 0., 2e-12]);
+        assert_eq!(open[1..], active[1..]);
+        assert!(short[1..].iter().all(|&d| d == 0.));
+        if active.len() == 3 {
+            // dH/dC = -j w R1 H^2 for this loaded divider.
+            let wr = std::f64::consts::TAU * 1e8 * 1e3;
+            let (a, b) = (4. / 3., wr * 1e-12);
+            let scale = wr / (a * a + b * b).powi(2);
+            relative(open[1], -2. * a * b * scale, 1e-12);
+            relative(open[2], (b * b - a * a) * scale, 1e-12);
+        } else {
+            relative(open[1], -9.17972e10, 1e-5);
+        }
+    }
+}
+
+#[test]
+fn spectre_controlled_gains_reach_both_transient_adjoints_and_ac_and_hb_draws() {
+    for (name, source, expected) in [
+        ("gx", "(o 0 i 0) vccs gm=1m", -914.4527464),
+        ("ex", "(o 0 i 0) vcvs gain=1", 1.),
+        ("fx", "(o 0) cccs probe=v1 gain=1", 0.9144527464),
+        ("hx", "(o 0) ccvs probe=v1 rm=1k", -0.001),
+    ] {
+        let deck = format!(
+            "simulator lang=spectre
+v1 (i 0) vsource type=pulse val0=0 val1=1 delay=1u rise=1u fall=1u width=5u period=20u
+ri (i 0) resistor r=1k
+rl (o 0) resistor r=1k
+cl (o 0) capacitor c=1n
+{name} {source}
+t1 tran stop=4u step=10n"
+        );
+        for probe in ["tran(v(o))", "tran(v(o),checkpoints=8)"] {
+            let csv = run(&deck, &["sens"], &["--probe", probe], 0).0;
+            let row = csv
+                .lines()
+                .find(|line| line.starts_with(&format!("\"{name}\",")))
+                .unwrap();
+            relative(
+                row.rsplit(',').next().unwrap().parse().unwrap(),
+                expected,
+                1e-9,
+            );
+            if name == "fx" {
+                let mixed = deck.replace(
+                    &format!("{name} {source}\nt1 tran stop=4u step=10n"),
+                    "simulator lang=spice\nFx o 0 v1 1\n.tran 10n 4u\n.end",
+                );
+                assert_eq!(csv, run(&mixed, &["sens"], &["--probe", probe], 0).0);
+            }
+        }
+        let deck = format!(
+            "simulator lang=spectre
+parameters dv=0
+statistics {{ mismatch {{ vary dv dist=gauss std=0.01 }} }}
+subckt cell (i o)
+v1 (i 0) vsource dc=0 mag=1
+ri (i 0) resistor r=1k
+{name} {source}*(1+dv)
+ends cell
+x1 (i o) cell
+rl (o 0) resistor r=1k
+cl (o 0) capacitor c=1n"
+        );
+        for (analysis, drive, flags, peak) in [
+            ("ac", "dc=0 mag=1", &["--start", "1k"][..], 1.),
+            (
+                "hb",
+                "type=sine ampl=1 freq=1k",
+                &["--fund", "1k", "--harmonics", "3"],
+                0.5,
+            ),
+        ] {
+            let (_, result) = tables(
+                &deck.replace("dc=0 mag=1", drive),
+                &["mismatch", analysis],
+                &[&["--probe", "v(o)"][..], flags].concat(),
+                0,
+            );
+            let voltage_gain = matches!(name, "ex" | "hx");
+            let attenuation = if voltage_gain {
+                1.
+            } else {
+                1_f64.hypot(std::f64::consts::TAU * 1e-3)
+            };
+            relative(
+                field(&result, "rms").number(),
+                0.01 * peak / attenuation,
+                1e-9,
+            );
+        }
+    }
+}
+
+#[test]
+fn statistical_copy_counts_project_the_complete_draw() {
+    let bias = "copy count
+.param q=agauss(2,0.02,1)
+Vcc vcc 0 5
+Vin in 0 DC 0.7 AC 1
+Rc vcc out 1k
+Q1 out in 0 npn1 m={q}
+.model npn1 npn(is=1e-16 bf=100)
+.ac lin 1 1k 1k
+.end";
+    let probe = ["--probe", "v(out)"];
+    let sigma = |deck: &str, kind: &str, column: &str| {
+        let (_, t) = tables(deck, &["mismatch", kind], &probe, 0);
+        field(&t, column).number()
+    };
+    let dc = sigma(bias, "dc", "sigma");
+    relative(dc, 1.134059e-3, 1e-6);
+    relative(sigma(bias, "ac", "sigma_mag"), 0.04384544, 1e-6);
+    let ramp = bias
+        .replace("DC 0.7 AC 1", "PWL(0 0 1n 0.8)")
+        .replace(".ac lin 1 1k 1k", ".tran 1p 2n");
+    let (_, crossing) = tables(
+        &ramp,
+        &["mismatch", "tran"],
+        &["--probe", "v(out)", "--threshold", "4.9"],
+        0,
+    );
+    // At fixed collector current dVbe = -Vt dM/M. The ramp rises at 0.8 V/ns.
+    let vt = 1.380649e-23 * 300.15 / 1.602176634e-19;
+    relative(
+        field(&crossing, "sensitivity").number(),
+        -vt * 0.01 / 0.8e9,
+        1e-3,
+    );
+    // M and R each contribute one percent. A shared draw must add
+    // coherently, an independent one in quadrature.
+    for (value, factor) in [("{500*q}", 2.), ("{agauss(1k,10,1)}", 2_f64.sqrt())] {
+        let deck = bias.replace("out 1k", &format!("out {value}"));
+        relative(sigma(&deck, "dc", "sigma"), factor * dc, 1e-7);
+    }
+    let switch = "copies of a cell
+.param q=agauss(2,0.02,1)
+V1 in 0 1 AC 1
+R1 in out 1k
+X1 out in cell m={q}
+.subckt cell a c
+S1 a 0 c 0 sw
+.ends
+.model sw sw(vt=0.5 ron=1k)
+.end";
+    relative(sigma(switch, "dc", "sigma"), 0.02 / 9., 1e-8);
+    let bare = switch.replace("X1 out in cell m={q}", "D1 out 0 m={q}");
+    relative(sigma(&bare, "dc", "sigma"), 2.42459e-4, 1e-5);
+    let line = "quarter wave
+.param q=agauss(2,0.02,1)
+V1 in 0 0 AC 1
+R1 in a 50
+X1 a out cell m={q}
+.subckt cell a b
+T1 a 0 b 0 z0=50 td=1n
+.ends
+RL out 0 50
+.ac lin 1 250meg 250meg
+.end";
+    // |H| = q / (1 + q^2).
+    relative(sigma(line, "ac", "sigma_mag"), 0.02 * 3. / 25., 1e-8);
+    let jfet = "JFET
+.param q=agauss(2,0.02,1)
+Vdd vdd 0 5
+Vin in 0 sin(-0.5 0.1 1k)
+Rd vdd out 1k
+J1 out in 0 nj m={q}
+.model nj njf(vto=-1 beta=1m)
+.end";
+    relative(sigma(jfet, "dc", "sigma"), 5e-3, 1e-6);
+    reject(
+        jfet,
+        &["mismatch", "hb"],
+        &["--probe", "v(out)", "--fund", "1k", "--harmonics", "3"],
+        3,
+        "unsupported multiplier variation at j1",
+    );
+}
+
+#[test]
+fn coupled_winding_crossing_sigma_matches_the_equivalent_inductor_network() {
+    let deck = "driven transformer
+V1 a 0 PULSE(0 1 2n 1n 1n 50n 100n)
+R1 a p {50*(1+agauss(0,0.05,1))}
+L1 p 0 1u
+L2 o 0 1u
+K1 L1 L2 0.9
+RL o 0 50
+.tran 5p 5n
+.end";
+    let sigma = |deck: &str| {
+        let (_, t) = tables(
+            deck,
+            &["mismatch", "tran"],
+            &["--probe", "v(p)", "--threshold", "0.2"],
+            0,
+        );
+        field(&t, "sigma").number()
+    };
+    let k = sigma(deck);
+    // Difference the crossing at 49.5 and 50.5 ohms, scaled by sigma_R = 2.5 ohms.
+    relative(k, 2.782e-13, 5e-4);
+    let tee = deck.replace(
+        "L1 p 0 1u\nL2 o 0 1u\nK1 L1 L2 0.9",
+        "La p t 0.1u\nLb o t 0.1u\nLm t 0 0.9u",
+    );
+    relative(sigma(&tee), k, 1e-10);
+    for coupling in ["0.01", "0.5", "1"] {
+        assert!(sigma(&deck.replace("L2 0.9", &format!("L2 {coupling}"))) > 0.);
+    }
+}

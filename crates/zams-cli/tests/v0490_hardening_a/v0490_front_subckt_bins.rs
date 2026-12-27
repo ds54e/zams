@@ -256,6 +256,27 @@ fn invalid_bsim4_geometry_fails_before_model_setup() {
 }
 
 #[test]
+fn issue_977_omitted_independent_source_bias_defaults_to_zero() {
+    let b = Bench::new();
+    let divider = |source| format!("V1 in 0 2\nR1 in a 1k\n{source}\nR2 b 0 1k\n.op");
+    for (device, expected) in [("Vm", "1,1"), ("Im", "2,0")] {
+        for suffix in ["", " dC", " AC"] {
+            let deck = divider(format!("{device} a b{suffix}"));
+            assert_eq!(
+                output(&b, "dc", &deck, "v(a),v(b)", "1"),
+                format!("v(a),v(b)\n{expected}\n")
+            );
+        }
+    }
+    let stepped = |bias| format!("V1 out 0 {bias}\nR1 out 0 1k\n.step V1 list 1 2");
+    assert_eq!(
+        output(&b, "dc", &stepped("DC"), "v(out)", "1"),
+        output(&b, "dc", &stepped("0"), "v(out)", "1")
+    );
+    reject(&b, "dc", "V1 out 0 DC=", "missing DC source value");
+}
+
+#[test]
 fn malformed_independent_sources_never_emit_samples() {
     let b = Bench::new();
     for (rhs, reason) in [

@@ -1396,6 +1396,8 @@ pub struct CircuitBuilder {
     current_jumps: Vec<f64>,
     periodic_current_jumps: std::collections::BTreeSet<usize>,
     rate_guards: Vec<RateGuard>,
+    stepped_voltages: Vec<(Node, Node, Node)>,
+    linearize_sources: bool,
     drivers: Vec<SsL2e>,
     switches: Vec<Switch>,
     switch_branches: BTreeMap<usize, Node>,
@@ -2957,6 +2959,36 @@ impl CircuitBuilder {
         self.named_mos1_at(name, m, temp, None, 0, [0; 2])
     }
 
+    /// Bind independent per-copy drain and source depletion capacitances to
+    /// the channel. The terminal matrix and multiplier adjoint both consume
+    /// the junctions immediately preceding the channel in D, S order.
+    pub fn named_mos1_with_junctions(
+        &mut self,
+        name: &str,
+        m: Mos1,
+        caps: [f64; 2],
+    ) -> Result<usize> {
+        let temp = self.temp_c.or(m.tnom).or(self.tnom).unwrap_or(27.);
+        let nominal = m.tnom.or(self.tnom).unwrap_or(27.);
+        let [d, _, s, bulk] = m.terminals;
+        for (pin, cj) in [d, s].into_iter().zip(caps) {
+            if cj == 0. {
+                continue;
+            }
+            let nodes = if m.kind == crate::MosType::Nmos {
+                [bulk, pin]
+            } else {
+                [pin, bulk]
+            };
+            let charge = DiodeCharge::mos_junction(
+                nodes, m.multiplier, cj, m.pb, m.mj, 0.5,
+                (temp + 273.15, nominal + 273.15),
+            ).map_err(|e| error(format!("invalid MOS1 junction capacitance for {name}: {e}")))?;
+            self.register_diode_charge(charge);
+        }
+        Ok(self.named_mos1_at(name, m, temp, None, 0, caps.map(|c| usize::from(c != 0.))))
+    }
+
     pub(crate) fn named_mos1_at(
         &mut self,
         name: &str,
@@ -3004,6 +3036,16 @@ impl CircuitBuilder {
     /// supplies the absolute scale in the integrator's own charge units.
     pub fn charge_atol(&mut self, row: Node, atol: f64) {
         self.charge_atol.insert(row, atol);
+    }
+    /// Register a piecewise constant behavioral voltage for transient edge detection.
+    pub fn stepped_voltage(&mut self, row: Node) -> Result<()> {
+        let i = self
+            .kvl
+            .binary_search_by_key(&row, |k| k.row)
+            .map_err(|_| error("unknown voltage branch"))?;
+        let (_, _, p, n, _) = self.linear_branches[self.kvl[i].voltage_term];
+        self.stepped_voltages.push((row, p, n));
+        Ok(())
     }
     /// Independent current from p to n. The law returns (amperes, amperes/second).
     pub fn smooth_current(
@@ -3392,8 +3434,9 @@ impl CircuitBuilder {
         let mut pat = Matrix::frozen_pattern(dim, |i| q.row(i));
         let layouts = osdi::BoundLayout::collect(&self.arenas);
         let native = !layouts.is_empty();
+        let heat_capacity = osdi::heat_capacities(&mut self.arenas, &self.init, &self.die)?;
         for l in &layouts {
-            l.pattern(&mut pat, &mut self.caps);
+            l.pattern(&mut pat, &mut self.caps, &heat_capacity);
         }
         let traits = Traits {
             nl_static: native
@@ -3538,6 +3581,33 @@ impl CircuitBuilder {
             corners,
         };
         let g = assemble_linear::<false>(dim, self.g)?;
+        // A Meyer input presents a load through its private rate equations
+        // even though its gate has no nodal charge row. Only strengthen the
+        // drain regularization when no gate, linear path or storage loads it.
+        if self.mos1_group.iter().any(|(_, m)| m.meyer_cox > 0.) {
+            let mut gates = vec![false; dim];
+            for (_, m) in &self.mos1_group {
+                let gate = m.terminals[1];
+                if gate != GROUND {
+                    gates[gate.0] = true;
+                }
+            }
+            for (_, device) in self.sens_devices.ordinary_mut() {
+                if let sens::Device::Mos1(m, Some(gate), _) = device {
+                    let d = m.terminals[0];
+                    if gate.model.cgdo == 0.
+                        && gate.model.cgso == 0.
+                        && d != GROUND
+                        && !gates[d.0]
+                        && g.row_is_empty(d.0)
+                        && q.pat.row_is_empty(d.0)
+                    {
+                        Arc::make_mut(gate).unloaded = true;
+                        self.devices[gate.index] = Device(gate.clone());
+                    }
+                }
+            }
+        }
         let stateful = self.arenas.iter().any(osdi::needs_snapshot);
         // The LTE history starts with assembled rows, followed by each device's
         // compact local storage rows in scatter order.
@@ -3546,7 +3616,6 @@ impl CircuitBuilder {
         for n in &self.die.nodes {
             thermal[n.0] = true;
         }
-        let heat_capacity = osdi::heat_capacities(&mut self.arenas, &self.init, &self.die)?;
         let mut native_storage = vec![false; dim];
         let mut storage_rows: Vec<_> = (0..dim)
             .map(|i| q.kind[i] == StorageKind::Device || !q.pat.row(i).is_empty())
@@ -3714,6 +3783,7 @@ impl CircuitBuilder {
             pulse_resets,
             periodic_current_jumps: self.periodic_current_jumps,
             rate_guards: self.rate_guards,
+            stepped_voltages: self.stepped_voltages,
             exp_edges,
         };
         if let Some(mut circuit) = live {
@@ -4070,13 +4140,17 @@ pub(crate) struct HistoryLte {
 #[derive(Clone, Debug, Default)]
 struct NumericalPlans {
     spd: std::sync::OnceLock<Result<Option<Arc<crate::sparse_lu::ldl::Plan>>>>,
+    current_tone: std::sync::OnceLock<bool>,
     prescribed_plates: std::sync::OnceLock<Vec<PrescribedPlate>>,
     feedthrough: std::sync::OnceLock<Vec<Feedthrough>>,
     capacitive_drives: std::sync::OnceLock<Vec<usize>>,
+    exp_projection: std::sync::OnceLock<Vec<(f64, f64)>>,
     charge_branches: std::sync::OnceLock<Vec<bool>>,
+    algebraic_osdi_pins: std::sync::OnceLock<Vec<bool>>,
     history_lte: std::sync::OnceLock<HistoryLte>,
     feedback_rows: std::sync::OnceLock<Box<[usize]>>,
     series_gmin: std::sync::OnceLock<Option<Arc<[Node]>>>,
+    nodeset_clamps: std::sync::OnceLock<Vec<(Node, f64)>>,
     dc_blocks: std::sync::OnceLock<Result<Arc<dc::Blocks>>>,
     newton_plan: std::sync::OnceLock<Result<crate::linear::NewtonPlan>>,
     ordered_plans: [std::sync::OnceLock<Arc<factors::NewtonSlot>>; 2],
@@ -4236,6 +4310,7 @@ struct DeviceLaws {
     pulse_resets: Vec<usize>,
     periodic_current_jumps: std::collections::BTreeSet<usize>,
     rate_guards: Vec<RateGuard>,
+    stepped_voltages: Vec<(Node, Node, Node)>,
     exp_edges: Vec<(f64, f64)>,
     has_periodic_source: bool,
 }
@@ -13104,6 +13179,31 @@ impl Circuit {
     pub fn osdi_node_name(&self, index: usize) -> Option<&str> {
         self.core.layouts.iter().find_map(|l| l.node_name(index))
     }
+    /// Native terminal voltages without native charge history. A static
+    /// output law can jump within a dense step, even with an external load.
+    pub fn algebraic_osdi_pins(&self) -> &[bool] {
+        if self.core.recipes.is_empty() {
+            return &[];
+        }
+        self.core.plans.algebraic_osdi_pins.get_or_init(|| {
+            let mut pins = vec![false; self.core.init.len()];
+            for (recipe, _) in self.core.recipes.iter() {
+                for &pin in recipe.terminals.iter() {
+                    if pin != zams_osdi::abi::GROUND {
+                        pins[pin as usize] = !self.core.native_storage[pin as usize];
+                    }
+                }
+            }
+            // Retain smooth extrema on independent ground-referenced inputs.
+            for law in self.core.kvl.iter().filter(|law| law.source.is_some()) {
+                let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
+                if p != n && (p == GROUND || n == GROUND) {
+                    pins[p.min(n).0] = false;
+                }
+            }
+            pins
+        })
+    }
     pub fn is_osdi_flow_unknown(&self, index: usize) -> bool {
         self.core.layouts.iter().any(|l| l.has_flow_row(index))
     }
@@ -14144,6 +14244,12 @@ impl Circuit {
         Ok(())
     }
 
+    pub(crate) fn seed_uic_devices(&self, state: &mut [f64]) {
+        for dev in &self.core.devices {
+            dev.0.seed_uic(state);
+        }
+    }
+
     /// Seed private OSDI rows from their held terminal voltages. Keep the
     /// changed instance indices for diagnostics if the global jump fails.
     pub(crate) fn uic_state(
@@ -14152,14 +14258,19 @@ impl Circuit {
     ) -> Result<(Vec<f64>, Vec<usize>)> {
         let mut x = self.initial();
         let core = &self.core;
-        if core.layouts.is_empty() || x.iter().all(|&v| v == 0.) {
+        let bias_terminals = x.iter().any(|&v| v != 0.);
+        if core.layouts.is_empty()
+            || (!bias_terminals && !core.layouts.iter().any(|l| l.has_implicit_storage()))
+        {
             return Ok((x, Vec::new()));
         }
         let mut fixed = core.thermal[..x.len()].to_vec();
         for n in &core.ic_nodes {
             fixed[n.0] = true;
         }
-        self.seed_uic_supplies(&mut x, &mut fixed)?;
+        if bias_terminals {
+            self.seed_uic_supplies(&mut x, &mut fixed)?;
+        }
         for i in 0..x.len() {
             let other = self.residual_row(Node(i));
             if other != Node(i) {
@@ -14440,6 +14551,15 @@ impl Circuit {
         }
         &mut Arc::make_mut(&mut self.switches)[i]
     }
+    pub(crate) fn switched_storage(&self) -> impl Iterator<Item = usize> + '_ {
+        self.switches
+            .iter()
+            .filter(|s| s.discrete_control().is_some())
+            .flat_map(|s| [s.p, s.n])
+            .filter(|&n| n != GROUND && self.has_charge_storage(n.0))
+            .map(|n| n.0)
+    }
+
     pub(crate) fn clamped_switch_currents(&self) -> impl Iterator<Item = Node> + '_ {
         self.core.switch_branches.iter().filter_map(|(&i, &row)| {
             let sw = &self.switches[i];
@@ -15010,17 +15130,34 @@ impl Circuit {
                 .filter(|law| law.is_voltage_source)
                 .map(|law| {
                     let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
-                    (law.row, p, n)
+                    let meter = law
+                        .source
+                        .is_some_and(|s| matches!(self.core.sources[s].2, Source::Dc(0.)));
+                    (law.row, p, n, meter)
                 });
-            for (row, p, n) in sources.chain(self.ideal_jumpers()) {
+            let jumpers = self.ideal_jumpers().map(|(row, p, n)| (row, p, n, true));
+            for (row, p, n, meter) in sources.chain(jumpers) {
                 let [p, n] = [p, n].map(|pin| self.residual_row(pin));
                 if p != GROUND && n != GROUND {
                     sets.join(p.0, n.0);
                 }
-                branches.push((row, p.min(n)));
+                branches.push((row, p.min(n), !meter || p.max(n) == GROUND));
+            }
+            // A floating chain of ammeters only observes the network current.
+            // Keep its algebraic LTE check. A source imposing a plate voltage,
+            // even through a series meter, differentiates linear charge and
+            // can amplify roundoff without bound as the step shrinks.
+            let mut imposed = vec![false; dim + 1];
+            for &(_, pin, drives) in &branches {
+                if drives && pin != GROUND {
+                    imposed[sets.root(pin.0)] = true;
+                }
             }
             for j in 0..dim {
-                if self.device_storage(j) {
+                if self.device_storage(j)
+                    || (imposed[sets.root(j)]
+                        && self.core.q.lin.row(j).iter().any(|&(_, c)| c != 0.))
+                {
                     sets.join(dim, j);
                 }
             }
@@ -15050,7 +15187,7 @@ impl Circuit {
                 }
             }
             let mut driven = vec![false; dim];
-            for (row, pin) in branches {
+            for (row, pin, _) in branches {
                 driven[row.0] = pin != GROUND && sets.root(pin.0) == dim;
             }
             driven
@@ -15224,6 +15361,20 @@ impl Circuit {
         !self.core.diodes.is_empty()
     }
 
+    pub(crate) fn voltage_steps<'a>(
+        &'a self,
+        first: &'a [f64],
+        last: &'a [f64],
+    ) -> impl Iterator<Item = Node> + 'a {
+        self.core
+            .stepped_voltages
+            .iter()
+            .filter_map(move |&(row, p, n)| {
+                let at = |x| voltage(x, p) - voltage(x, n);
+                ((at(last) - at(first)).abs() > self.core.tolerances[2]).then_some(row)
+            })
+    }
+
     // Without a scheduled corner or a known clock, endpoint LTE can miss
     // an entire pulse. Probe the explicit time law at fixed accepted bias.
     // Keep long steps on flat and linear segments. At a bend, let the
@@ -15267,7 +15418,9 @@ impl Circuit {
             start + h * (first as f64 / intervals as f64)
         }
     }
-    pub(crate) fn has_storage(&self) -> bool {
+    /// Whether the assembled equations contain charge or flux storage,
+    /// including linear windings lowered from behavioral expressions.
+    pub fn has_storage(&self) -> bool {
         self.core.storage_rows.contains(&true)
     }
 
@@ -15390,14 +15543,26 @@ impl Circuit {
                 _ => None,
             })
     }
+    // Independent currents enter nodal charge balance directly. Voltage
+    // sources instead drive a branch equation. Cache this for LTE trials.
+    pub(crate) fn has_current_tone(&self) -> bool {
+        *self.core.plans.current_tone.get_or_init(|| {
+            self.core.sources.iter().any(|(p, _, source)| {
+                (*p == GROUND || !self.source_branch(p.0))
+                    && matches!(source, Source::Analytic(w) if w.max_frequency() > 0.)
+            })
+        })
+    }
     // A forcing-only continuation keeps the accepted charge and native
     // history. Its matrix pattern is unchanged, but cached source metadata
     // and the checkpoint fingerprint belong to the previous forcing.
     fn edit_sources(&mut self) -> &mut [(Node, Node, Source)] {
         let core = Arc::make_mut(&mut self.core);
         core.plans.checkpoint_key.take();
+        core.plans.current_tone.take();
         core.plans.prescribed_plates.take();
         core.plans.capacitive_drives.take();
+        core.plans.exp_projection.take();
         &mut core.sources
     }
 
@@ -15744,6 +15909,10 @@ impl Circuit {
     // A constant ideal voltage drop transmits a slope to the other terminal.
     // Ground ends a path. Joining through it would couple unrelated supplies.
     fn capacitive_drives(&self) -> Vec<usize> {
+        self.capacitive_drives_for((0..self.core.init.len()).filter(|&i| self.differential(i)))
+    }
+
+    fn capacitive_drives_for(&self, rows: impl Iterator<Item = usize>) -> Vec<usize> {
         let core = &self.core;
         if core.kvl.is_empty() || core.q.pat.nnz() == 0 {
             return Vec::new();
@@ -15792,16 +15961,14 @@ impl Circuit {
         }
         // Mark every component containing charge with a single extra root.
         let mut pending = Vec::new();
-        for i in 0..dim {
-            if self.differential(i) {
-                pending.push(i);
-                while let Some(node) = pending.pop() {
-                    let root = sets.root(node);
-                    if let Some(inputs) = controls.remove(&root) {
-                        pending.extend(inputs);
-                    }
-                    sets.join(dim, root);
+        for i in rows {
+            pending.push(i);
+            while let Some(node) = pending.pop() {
+                let root = sets.root(node);
+                if let Some(inputs) = controls.remove(&root) {
+                    pending.extend(inputs);
                 }
+                sets.join(dim, root);
             }
         }
         drives
@@ -16282,11 +16449,12 @@ impl Circuit {
 
     pub(crate) fn reset_channels(&mut self, dc: bool, prepare_band: bool) -> Result<()> {
         self.legacy_line_model = false;
-        if self.channels.is_empty() {
-            return Ok(());
-        }
-        for channel in Arc::make_mut(&mut self.channels) {
-            channel.reset(dc);
+        // A nonmodal line with only static losses still cascades delays
+        // and needs the ramp bound even when it has no fitted channels.
+        if !self.channels.is_empty() {
+            for channel in Arc::make_mut(&mut self.channels) {
+                channel.reset(dc);
+            }
         }
         if prepare_band && self.channels.iter().any(|c| c.fit_band_hz().is_some()) {
             // Engineering bandwidth of a linear ramp (0.35 / rise time).
@@ -16343,9 +16511,70 @@ impl Circuit {
             .fold((20. * self.device_tone_frequency()).recip(), f64::min)
     }
 
+    // A series plate, ideal ammeter or Meyer gate has no single local
+    // KCL correction. Its branch current requires differentiated KVL.
+    // Return whether the outgoing slope changes at t and whether to
+    // recover the instantaneous current on the following interval.
+    pub(crate) fn exp_projection(&self, t: f64) -> (bool, bool) {
+        let core = &self.core;
+        if core.exp_edges.is_empty() || self.traits().osdi || self.active_spans().is_some() {
+            return (false, false);
+        }
+        let edges = core.plans.exp_projection.get_or_init(|| {
+            // Direct plates already have an exact local correction. A Meyer
+            // model stores Q on auxiliary rate rows, so trace the physical
+            // pins back to their drives as well.
+            let mut covered = vec![false; core.init.len()];
+            for plate in core
+                .plans
+                .prescribed_plates
+                .get_or_init(|| self.prescribed_plates())
+            {
+                covered[plate.row] = true;
+                if plate.other != GROUND {
+                    covered[plate.other.0] = true;
+                }
+            }
+            let rows = (0..core.init.len()).filter(|&i| !covered[i] && self.differential(i));
+            let pins = core
+                .sens_devices
+                .ordinary()
+                .iter()
+                .filter_map(|(_, d)| {
+                    if let sens::Device::Mos1(_, Some(gate), ..) = d {
+                        Some(&gate.nodes[..4])
+                    } else {
+                        None
+                    }
+                })
+                .flatten()
+                .filter(|&&node| node != GROUND)
+                .map(|&node| core.representative(node).0);
+            self.capacitive_drives_for(rows.chain(pins))
+                .into_iter()
+                .filter_map(|i| match &core.sources[i].2 {
+                    Source::Analytic(w) => w.exp_edges(),
+                    _ => None,
+                })
+                .flatten()
+                .collect()
+        });
+        let before = (t - 8. * f64::EPSILON * t).next_down();
+        let corner = edges.iter().any(|&(delay, _)| before < delay && delay <= t);
+        (corner, Self::exp_limit(edges, t).is_finite())
+    }
+
+    pub(crate) fn has_behavioral_sources(&self) -> bool {
+        self.core.has_behavioral_sources
+    }
+
     pub(crate) fn exp_step_limit(&self, time: f64) -> f64 {
+        Self::exp_limit(&self.core.exp_edges, time)
+    }
+
+    fn exp_limit(edges: &[(f64, f64)], time: f64) -> f64 {
         let mut limit = f64::INFINITY;
-        for &(delay, tau) in &self.core.exp_edges {
+        for &(delay, tau) in edges {
             if time < delay {
                 continue;
             }
@@ -19789,10 +20018,11 @@ impl Circuit {
         Err(error("charge knee slope iteration limit"))
     }
 
-    // Structural zeros can join unrelated gate nets to a supply. Use the
-    // evaluated Jacobian only after a failed jump, leaving core.groups alone.
+    // Structural zeros can join unrelated gate nets to a supply. Recover
+    // the actual components from the evaluated Jacobian for this jump.
     fn floating_charge_components(
         &self,
+        split_groups: bool,
         q: &Matrix,
         g: &Matrix,
         target: JumpCharge,
@@ -19811,13 +20041,31 @@ impl Circuit {
             // patterned rows whose evaluated capacitance is exactly zero.
             edges.push((Node(i), if excluded { GROUND } else { Node(i) }));
             for &(j, c) in q.row(i) {
-                if c != 0. && j != i {
-                    edges.push((Node(i), Node(j)));
+                // Temperature dependence of Q does not transfer charge.
+                if c == 0. || j == i || self.core.thermal[j] {
+                    continue;
                 }
+                // A saturated junction can have a derivative below the
+                // rounding error of a neighbouring diagonal. Ignore it for
+                // connectivity only. The charge equations keep every entry.
+                if split_groups
+                    && c.abs() <= f64::EPSILON * q.get(i, i).abs().max(q.get(j, j).abs())
+                {
+                    continue;
+                }
+                edges.push((Node(i), Node(j)));
             }
         }
-        for &i in self.core.groups.iter().flatten() {
-            edges.push((Node(i), GROUND));
+        for group in &self.core.groups {
+            // Only the representative already has summed KCL. Structural
+            // zeros can split off further floating junctions in a device
+            // whose temperature is a separate state.
+            let projected = if split_groups {
+                &group[..1]
+            } else {
+                group.as_slice()
+            };
+            edges.extend(projected.iter().map(|&i| (Node(i), GROUND)));
         }
         floating_caps(n, &edges)
             .into_iter()
@@ -19878,12 +20126,21 @@ impl Circuit {
         let n = x.len();
         let scratch = &mut workspace.newton_scratch;
         let q = self.total_capacitance(t, x, native, None, target.knees, &mut scratch.flow);
-        let mut recovery = if let Some(e) = failure {
-            let groups = self.floating_charge_components(&q, g, target);
+        // A self-heating model can have several independent electrical
+        // charge groups sharing a temperature. Project the same groups
+        // throughout Newton, even if a rounded pivot looks nonsingular.
+        let heated = native.is_some() && self.core.heat_capacity.iter().any(|&c| c > 0.);
+        let mut recovery = if heated || failure.is_some() {
+            let split = heated || (t > 0. && !self.core.heat_capacity.is_empty());
+            let groups = self.floating_charge_components(split, &q, g, target);
             if groups.is_empty() {
-                return Err(e);
+                if let Some(e) = failure {
+                    return Err(e);
+                }
+                None
+            } else {
+                Some((groups, Vec::with_capacity(n)))
             }
-            Some((groups, Vec::with_capacity(n)))
         } else {
             None
         };
@@ -19999,6 +20256,12 @@ impl Circuit {
             // jump. Eliminating the terminal currents numerically would
             // round away the low parts of the external injections.
             let stored = self.differential(i);
+            // With self-heating disabled, a patterned thermal row may
+            // store no heat. Use the algebraic law for its post-event
+            // rate while retaining the charge consistency check below.
+            if t > 0. && stored && self.core.thermal[i] && q.row(i).iter().all(|&(_, v)| v == 0.) {
+                equations.push(derivative(&[i]));
+            }
             let summed = workspace.projection.summed[i];
             let flow = if summed {
                 &workspace.projection.matrix
@@ -20392,7 +20655,7 @@ impl DcTerms {
     };
     fn clamps(self, circuit: &Circuit) -> impl Iterator<Item = (Node, f64)> + '_ {
         let hints = if self.clamp_nodeset {
-            &circuit.core.nodeset[..]
+            circuit.nodeset_clamps()
         } else {
             &[]
         };
@@ -20947,6 +21210,26 @@ mod reduced_stage_tests {
             assert_eq!(expected, actual);
             assert_eq!(in_place.map(f64::to_bits), boundary.map(f64::to_bits));
         }
+    }
+
+    #[test]
+    fn linear_charge_lte_distinguishes_a_floating_meter_from_a_series_drive() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let supply = b.node("supply");
+        let plate = b.node("plate");
+        let sense = b.node("sense");
+        let load = b.node("load");
+        let source = b.voltage(supply, GROUND, Source::Pwl(vec![(0., 0.), (1e-6, 1.)]));
+        let series = b.voltage(supply, plate, Source::Dc(0.));
+        b.capacitor(plate, GROUND, 1e-9);
+        b.resistor(plate, sense, 10.);
+        let floating = b.voltage(sense, load, Source::Dc(0.));
+        b.capacitor(load, GROUND, 1e-10);
+        let circuit = b.build()?;
+        assert!(circuit.drives_differentiated_charge(source.0));
+        assert!(circuit.drives_differentiated_charge(series.0));
+        assert!(!circuit.drives_differentiated_charge(floating.0));
+        Ok(())
     }
 
     #[test]

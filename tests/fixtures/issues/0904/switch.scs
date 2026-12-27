@@ -1,0 +1,17 @@
+simulator lang=spectre
+global 0
+parameters dx=0
+statistics {
+  mismatch {
+    vary dx dist=gauss std=1
+  }
+}
+simulator lang=spice
+Vctrl ctrl 0 2
+Vin in 0 1 AC 1
+S1 in out ctrl 0 SWMOD
+Rload out 0 100
+.model SWMOD SW(RON={10 + dx} ROFF=1meg VT=1)
+.ac LIN 1 1k 1k
+.tran 1n 2n
+.end

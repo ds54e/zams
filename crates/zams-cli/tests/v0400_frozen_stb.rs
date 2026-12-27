@@ -139,6 +139,45 @@ Greturn p 0 z 0 8m
     }
 
     #[test]
+    fn probe_caps_share_one_voltage_state_in_the_pole_count() -> Result<()> {
+        isolated(|| {
+            for caps in [
+                "Cp p 0 2p",
+                "Cp p 0 1p\nCn n 0 1p",
+                "Cp p 0 7p\nCn n 0 0.1p",
+            ] {
+                let deck = LOOP.replace(".tran", &format!("{caps}\n.tran"));
+                let report = measure(&deck, "250u,300u", 1)?;
+                assert_eq!(report.exit, Exit::Ok, "{caps}: {:?}", report.diagnostics);
+                assert_eq!(
+                    report.fields["stbtimes"]
+                        .matches(r#""stable":true,"rhp_poles":0"#)
+                        .count(),
+                    2
+                );
+                let unstable = deck.replace("Greturn p 0 z 0 8m", "Greturn p 0 z 0 20m");
+                let report = measure(&unstable, "0", 1)?;
+                assert_eq!(report.exit, Exit::Fail);
+                assert!(report.fields["stbtimes"].contains(r#""stable":false,"rhp_poles":2"#));
+            }
+            let mos = "Common source with a capacitive probe
+Vdd vdd 0 3
+M1 out g 0 0 nm w=20u l=1u ad=10p
+Rd vdd out 10k
+Cl out 0 1p
+Vprobe out g 0
+.model nm nmos(level=1 vto=0.7 kp=100u tox=10n cj=1e-3)
+.tran 1n 10u
+.stb Vprobe dec 10 1k 1g
+";
+            let report = measure(mos, "9u", 1)?;
+            assert_eq!(report.exit, Exit::Ok, "{:?}", report.diagnostics);
+            assert!(report.fields["stbtimes"].contains(r#""stable":true,"rhp_poles":0"#));
+            Ok(())
+        })
+    }
+
+    #[test]
     fn resonant_loop_passes_on_a_rising_crossing_and_growing_pair_fails() -> Result<()> {
         isolated(|| {
             let deck = "Resonant feedback

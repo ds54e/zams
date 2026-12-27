@@ -28,6 +28,12 @@ pub(crate) fn paths(
     if paths.len() > 1 && flags.contains_key("--parasitics") {
         return Err("--parasitics requires a single analog deck; use a {deck, parasitics} entry for each extracted island".into());
     }
+    if paths.len() > 1 && flags.contains_key("--dspf") {
+        return Err(
+            "--dspf requires a single analog deck. Use .dspf_include in each extracted island"
+                .into(),
+        );
+    }
     if !map.island_parasitics.is_empty() && flags.contains_key("--parasitics") {
         return Err("cannot combine --parasitics with island parasitics".into());
     }
@@ -40,6 +46,7 @@ pub(super) fn load_inputs(
     map: &Map,
     flags: &super::Flags,
     unmatched: &mut BTreeSet<String>,
+    sampled: &[&str],
 ) -> Result<crate::deck::Inputs> {
     let extraction = map.island_parasitics.get(name);
     let load = |flags: &super::Flags| {
@@ -51,9 +58,9 @@ pub(super) fn load_inputs(
                     .ok_or("non-UTF8 island extraction path")?
                     .into(),
             );
-            crate::deck::load_island_inputs(path, &local, name)
+            crate::deck::load_cosim_inputs(path, &local, Some(name), sampled)
         } else {
-            crate::deck::load_cosim_inputs(path, flags, false, Some("tran"))
+            crate::deck::load_cosim_inputs(path, flags, None, sampled)
         }
     };
     let Some(sets) = flags.get("--set").filter(|_| !map.islands.is_empty()) else {
@@ -155,18 +162,45 @@ impl<'a> Island<'a> {
         self.column(name, true)
     }
 
-    fn column(&mut self, name: &str, probe: bool) -> Result<Node> {
-        let node = self
-            .node(name)?
-            .ok_or_else(|| format!("unknown analog node {name:?} in island {:?}", self.name))?;
-        let (_, observed) = self.voltages.entry(node).or_insert_with(|| {
-            let label = if self.name.is_empty() {
-                name.to_owned()
+    // Deck probes are local even when several islands have the same node.
+    // Single-ended selections share the map's per-node waveform column.
+    pub fn observe_deck(&mut self) -> Result<Vec<(String, [Node; 2])>> {
+        let saves = &self.deck.saves;
+        if saves.has_wildcards() {
+            return Err("cosim requires explicit voltages for .save, .print and .probe".into());
+        }
+        let mut pairs = Vec::new();
+        for label in &saves.labels {
+            if !label.starts_with("v(") {
+                return Err(saves
+                    .error(label, "cosim recordings support only voltages")
+                    .into());
+            }
+            let (p, reference) = crate::deck::voltage_terminals(label)?;
+            if let Some(n) = reference {
+                let node = |name| self.required_node(name).map_err(|e| saves.error(label, e));
+                let pair = [node(p)?, node(n)?];
+                self.couplings.push(pair);
+                let [p, n] = [p, n].map(|name| super::qualified(self.name, name));
+                pairs.push((format!("{p},{n}"), pair));
             } else {
-                format!("{}.{name}", self.name)
-            };
-            (label, false)
-        });
+                self.observe(p).map_err(|e| saves.error(label, e))?;
+            }
+        }
+        Ok(pairs)
+    }
+
+    fn required_node(&self, name: &str) -> Result<Node> {
+        self.node(name)?
+            .ok_or_else(|| format!("unknown analog node {name:?} in island {:?}", self.name).into())
+    }
+
+    fn column(&mut self, name: &str, probe: bool) -> Result<Node> {
+        let node = self.required_node(name)?;
+        let (_, observed) = self
+            .voltages
+            .entry(node)
+            .or_insert_with(|| (super::qualified(self.name, name), false));
         *observed |= probe;
         Ok(node)
     }

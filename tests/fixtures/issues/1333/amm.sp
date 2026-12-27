@@ -1,0 +1,9 @@
+Charging current of an EXP source
+V1 x 0 EXP(0 1 1u 100n 40u 100n)
+Vm x z 0
+C1 z 0 1n
+.tran 100n 4u
+.meas tran fourth WHEN i(V1)=-5u RISE=4
+.meas tran last WHEN i(V1)=-5u RISE=LAST
+.meas tran late_rms RMS i(V1) FROM=3u TO=4u
+.end

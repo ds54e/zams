@@ -1,0 +1,10 @@
+simulator lang=spectre
+v1 (out 0) vsource type=pulse val0=0 val1=1 rise=1n
+r1 (out 0) resistor r=1k
+simulator lang=spice
+.control
+tran 1n 2n
+let q=v(out)*2
+print q
+write ctl.raw v(out)
+.endc

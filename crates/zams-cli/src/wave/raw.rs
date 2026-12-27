@@ -1,7 +1,7 @@
 //! Typed Xschem observables and point-major SPICE3 rawfiles.
 #![forbid(unsafe_code)]
 
-use crate::analysis::op::{DeviceIndex, ModelFamily, Signals, StreamOpvars};
+use crate::analysis::op::{DeviceIndex, DeviceSlot, ModelFamily, Signals, StreamOpvars};
 use crate::deck::{probe, LoadedDeck, Probe, TransientProbes};
 use crate::probe_core::voltage_difference;
 use crate::{Result, Scratch};
@@ -222,12 +222,16 @@ pub(crate) fn bind_static(deck: &LoadedDeck, c: &Circuit, label: &str) -> Result
             return Ok(BoundSignal(node, GROUND, Difference));
         }
     }
-    if let Some((element, _)) = DeviceIndex::get(deck, c, key) {
-        if let ('r', [r], [p, n]) = (
-            element.kind,
-            element.args.as_slice(),
-            element.nodes.as_slice(),
-        ) {
+    if let Some(DeviceSlot::Element(i, _)) = DeviceIndex::get(deck, c, key) {
+        let element = &deck.elements()[i];
+        // The front end has already applied the temperature coefficients.
+        // A trailing dtemp pair preserves the device temperature for noise.
+        let resistance = match element.args.as_slice() {
+            [r] => Some(r),
+            [r, key, _] if key == "dtemp" => Some(r),
+            _ => None,
+        };
+        if let ('r', Some(r), [p, n]) = (element.kind, resistance, element.nodes.as_slice()) {
             let p = c.probe_node(p).ok_or("unknown resistor terminal")?;
             let n = c.probe_node(n).ok_or("unknown resistor terminal")?;
             let (r, branch) = c.spice_resistor_probe(p, n, crate::expr::scalar(r)?);
@@ -587,6 +591,7 @@ impl Observable {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sweep {
+    Parameter,
     Temperature,
     Resistance,
     Voltage,
@@ -596,6 +601,8 @@ pub enum Sweep {
 impl Sweep {
     pub(crate) fn axis(self, outer: bool) -> (&'static str, RawType) {
         match (self, outer) {
+            (Self::Parameter, false) => ("param-sweep", RawType::NoType),
+            (Self::Parameter, true) => ("param-outer", RawType::NoType),
             (Self::Resistance, false) => ("res-sweep", RawType::Resistance),
             (Self::Resistance, true) => ("res-outer", RawType::Resistance),
             (Self::Temperature, false) => ("temp-sweep", RawType::Temperature),
@@ -651,6 +658,13 @@ pub(crate) enum Analysis<'a> {
 pub(crate) fn dc_axis(deck: &LoadedDeck, source: &str) -> Result<Sweep> {
     if source.eq_ignore_ascii_case("temp") {
         return Ok(Sweep::Temperature);
+    }
+    if deck
+        .dc_list
+        .as_ref()
+        .is_some_and(|d| d.parameter && d.source == source)
+    {
+        return Ok(Sweep::Parameter);
     }
     let source = deck.element_name(source)?;
     if deck
@@ -1376,6 +1390,7 @@ impl Layout {
                     Sweep::Voltage => "v-sweep",
                     Sweep::Temperature => "temp-sweep",
                     Sweep::Resistance => "res-sweep",
+                    Sweep::Parameter => "param-sweep",
                 };
                 (scale, 1 + usize::from(outer.is_some()), 1)
             }
@@ -1664,11 +1679,13 @@ impl<W: Write + Seek> Plots<W> {
                 t.signals.sample_from(
                     &t.circuit,
                     state,
+                    row[0],
                     |node| row[1 + columns[node.0]],
                     &mut t.row[1..],
                 )?;
             } else {
-                t.signals.sample(&t.circuit, &row[1..], &mut t.row[1..])?;
+                t.signals
+                    .sample_at(&t.circuit, &row[1..], row[0], &mut t.row[1..])?;
             }
             &t.row[..]
         } else {

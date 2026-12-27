@@ -36,7 +36,12 @@ input stimuli, ammeter, fixture and external loads to the command. Use the
 cell name to select the function and pin contract. For example, an inverter
 wrapper can instantiate `X1 a y vdd 0 my_inv`. Set `cell = "INV"` and
 `netlist = "wrapper.sp"` in the same spec. Include model cards and a
-single process and temperature point in the wrapper.
+single process and temperature point in the wrapper. Liberty records the
+operating temperature in `nom_temperature`. IBIS repeats that temperature
+in all three columns of `[Temperature Range]` because the voltage sweep
+uses one temperature. The source is the named corner's `temp_c` or the
+deck's `.temp` or `.options temp`. The default is 27 °C, including for
+built-in cells.
 
 | Cell | Inputs | Output |
 | --- | --- | --- |
@@ -52,11 +57,19 @@ meter subtracts VDD leakage over the measurement window and the rising
 load charge times VDD. Combinational static power includes the input
 sources. DFF and LATCH leakage reports VDD power for each reachable
 combination of data, clock and stored bit `iq`. A clock pulse selects the
-stored bit before the final DC solve. Setup and hold use the largest load
-and a data-slew by clock-slew grid. DFF and PAD transients use Gear2 for
-both built-in cells and supplied netlists. DFF setup and hold runs limit
-the step to 1/40 of the shorter physical ramp. LATCH includes clock-to-Q
-timing and a positive-unate data-to-Q arc measured with the clock high.
+stored bit before the final DC solve. If direct Newton fails, Zams first
+lets the stored charge relax at the final input voltages. Both the transient
+and the unshunted DC solution must give Q within 1% of the requested rail.
+
+Setup and hold use the largest load and a data-slew by clock-slew grid.
+DFF and PAD transients use Gear2 for both built-in cells and supplied
+netlists. DFF charge error control uses the charge corresponding to the
+absolute voltage tolerance on the 1 fF leakage load as its floor. DFF setup
+and hold runs limit the step to 1/40 of the shorter physical ramp.
+For a DFF, Zams connects the load directly to Q and computes the load
+current from the slope of the voltage waveform at each accepted step.
+LATCH includes clock-to-Q timing and a positive-unate data-to-Q arc
+measured with the clock high.
 
 Each input capacitance is the mean leakage-corrected charge in the
 direction of the input transition divided by VDD. Timing arcs contribute
@@ -96,10 +109,20 @@ other inputs and, for storage cells, the stored bit. PAD enable transitions
 are reported as `not_characterized`. A DFF clock rise that captures new
 data has zero input energy because the output arc accounts for it.
 
-The data and capture edges occur at three and four stimulus periods.
-The clock supply and load integrals start halfway between those edges.
-The charge measurement still starts at 2.25 periods. The residual rail
-power at the split, integrated over half a period, must fit in 0.01 fJ.
+For DFF and LATCH clock arcs, the data edge occurs at three stimulus
+periods and capture normally occurs at four. The output trace starts at
+2.25 periods to check for early transitions. Input charge, supply energy
+and load charge integrals start half a period before capture, normally
+at 3.5 periods.
+
+To estimate the energy from a slow data-edge tail, Zams multiplies the
+residual rail power at the integration boundary by half a period. The
+nominal limit is the larger of 0.01 fJ and 0.5% of the absolute clock
+rail energy after leakage subtraction. If the estimate exceeds this limit,
+Zams keeps the data edge fixed and delays capture and the integration
+boundary together by one, four, then sixteen settling windows. A retry
+must bring the estimate within 0.01 fJ. Otherwise the point is inconclusive.
+
 For passive tables the half spread between extreme loads plus the change
 at 1.5 times the settling window must fit in 3% of the larger of absolute
 energy and 2% of input capacitance times supply voltage squared. A failed
@@ -125,8 +148,17 @@ from DC levels. Each input and starting state selects one output. An
 unchanged output selects a passive table. Dynamic energy sums all rails
 and is attributed to the characterized pin's supply.
 
+For each macro input, Liberty reports the largest leakage-corrected charge
+divided by the pin's supply voltage across the sampled edges. For an input
+without arcs, Zams ramps the pin in both directions at each specified slew
+for every pair of declared states differing only at that pin. These runs
+add no output load or timing and power tables. If no such pair exists,
+Zams omits the capacitance and warns which pin lacks a measurement.
+
 Each DC state reports rail watts, total supply watts and separate input
 watts. Set `nom_temperature` in Celsius to override the deck temperature.
+Zams applies the override before evaluating resistor temperature
+coefficients and `temper` expressions for both DC and timing runs.
 Macro `gmin` defaults to 1e-12 S. A second solve uses one tenth of that
 value. A change above 1% makes the measurement inconclusive.
 
@@ -216,7 +248,10 @@ separate protection diodes. A custom pad must expose a genuine enable pin.
 Account for any existing die capacitance before adding `c_comp_pf`.
 IBIS filenames must be lowercase ASCII and end in `.ibs`.
 
-Each sweep point starts from independent DC initialization. A zero load or
+Each sweep point starts from independent DC initialization. Liberty
+characterization rejects `.ic` cards in the cell or macro netlist because
+forcing a node can add startup energy to the measured transition. A
+`.nodeset` can still supply an initial guess for the DC solve. A zero load or
 an incompatible layout forces a fresh build. An unresolved crossing,
 incomplete swing, failed solve, missing pushout bracket or CCS charge error
 over 1% prevents publication. Inspect a longer `settle_ps` or a smaller

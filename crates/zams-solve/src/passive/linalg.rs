@@ -294,11 +294,50 @@ pub(crate) fn eigen_blocks(a: &[Vec<C>]) -> Vec<Vec<usize>> {
     pattern.diagonal_blocks()
 }
 
+// Identical columns give an exact zero eigenvalue. This occurs in
+// (G^-1 C)^T when a voltage constraint ties two storage nodes together.
+// In coordinates x_i + x_j, x_j the similarity adds row j to row i
+// and zeros column j. The block decomposition then isolates the zero
+// before balancing or QR can turn it into a small pole of either sign.
+fn isolate_equal_columns(a: &mut [Vec<C>]) {
+    // Test the original entries, so rounding in a row sum cannot make
+    // another pair appear identical. Keep even a one-ulp difference.
+    // Sort finite columns to avoid a cubic search on sparse matrices.
+    // Stable ordering keeps the first index as the representative.
+    let column = |j: usize| a.iter().flat_map(move |row| [row[j].re, row[j].im]);
+    let mut order: Vec<_> = (0..a.len())
+        .filter(|&j| column(j).any(|x| x != 0.))
+        .collect();
+    order.sort_by(|&i, &j| column(i).partial_cmp(column(j)).unwrap());
+    let mut pairs = Vec::new();
+    for group in order.chunk_by(|&i, &j| column(i).eq(column(j))) {
+        pairs.extend(group[1..].iter().map(|&j| (group[0], j)));
+    }
+    for (i, j) in pairs {
+        let (before, after) = a.split_at_mut(j);
+        // Leave extreme entries to the scaled QR path.
+        if before[i]
+            .iter()
+            .zip(&after[0])
+            .any(|(&x, &y)| !(x + y).is_finite())
+        {
+            continue;
+        }
+        for (x, &y) in before[i].iter_mut().zip(&after[0]) {
+            *x += y;
+        }
+        for row in &mut *a {
+            row[j] = C::default();
+        }
+    }
+}
+
 /// Unitary Hessenberg reduction, then implicit single-shift QR with a
 /// trailing 2x2 Wilkinson shift. Used for denominator zeros and small
 /// bounded-real Hamiltonian pencils. Input is scaled before iteration.
-pub fn eigen(a: Vec<Vec<C>>) -> Result<Vec<C>> {
+pub fn eigen(mut a: Vec<Vec<C>>) -> Result<Vec<C>> {
     validate(&a)?;
+    isolate_equal_columns(&mut a);
     let blocks = eigen_blocks(&a);
     if blocks.len() == 1 {
         return solve_block(a);
@@ -653,6 +692,29 @@ mod tests {
             assert!(eigen_block(vec![vec![z]]).is_err());
             assert!(eigen(vec![vec![z, C::default()], vec![C::default(); 2]]).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_columns_isolate_only_exact_zero_modes() -> Result<()> {
+        let a = [[1., 1., 3.], [2., 2., -3.], [4., 4., -5.]];
+        let mut a = a.map(|row| row.map(|v| C::new(v, 0.)).to_vec()).to_vec();
+        let mut roots = eigen(a.clone())?;
+        roots.sort_by(|x, y| x.re.total_cmp(&y.re));
+        assert_eq!(roots, [-5., 0., 3.].map(|v| C::new(v, 0.)));
+        a[2][1].re = 4_f64.next_up();
+        let original = a.clone();
+        isolate_equal_columns(&mut a);
+        assert_eq!(a, original);
+
+        let mut huge = vec![vec![C::new(f64::MAX, 0.); 2]; 2];
+        isolate_equal_columns(&mut huge);
+        assert!(huge.iter().flatten().all(|z| z.is_finite()));
+
+        let repeated = [1., 2., 5.].map(|v| vec![C::new(v, 0.); 3]).to_vec();
+        let roots = eigen(repeated)?;
+        assert_eq!(roots.iter().filter(|&&r| r == C::default()).count(), 2);
+        assert!(roots.contains(&C::new(8., 0.)));
         Ok(())
     }
 

@@ -11,6 +11,8 @@ use std::io::Write;
 use std::path::Path;
 use zams_cli::cosim_config::reader::Json;
 
+pub(crate) const PREVIEW_ROWS: usize = 20;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FileKind {
     Raw,
@@ -522,7 +524,7 @@ fn table(
         .join(",");
     let rows = array(rows)?;
     let total = stream_count.unwrap_or(rows.len());
-    let truncated = total > rows.len() || bounded && total > 20;
+    let truncated = total > rows.len() || bounded && total > PREVIEW_ROWS;
     let data = if truncated {
         let failed: BTreeSet<_> = report
             .checks
@@ -543,7 +545,7 @@ fn table(
         (0..rows.len())
             .filter(|&i| priority(i))
             .chain((0..rows.len()).filter(|&i| !priority(i)))
-            .take(20)
+            .take(PREVIEW_ROWS)
             .map(|i| rows[i])
             .collect::<Vec<_>>()
             .join(",")
@@ -797,10 +799,18 @@ fn publish(command: &str, text: &str) -> Result<()> {
     }
     if !json_files.is_empty() {
         let doc = render(command, text, &outcome::report(), false)?;
+        // A saved OP inspection is also a requested output. Render it before
+        // adding its digest so only the stdout report lists the file.
+        let op_info = command == "op"
+            && object(text).is_ok_and(|fields| fields.get("schema") == Some(&r#""zams.info/1""#));
         for path in json_files {
             recheck(&path)?;
             let mut dest = Destination::new(path.clone())?;
             writeln!(dest.file, "{doc}")?;
+            if op_info {
+                dest.file.flush()?;
+                outcome::artifact(&path, &dest.stage.0.join("plots.raw"), complete)?;
+            }
             staged.push((path, dest));
         }
     }

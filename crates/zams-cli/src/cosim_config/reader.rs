@@ -37,6 +37,10 @@ impl IeOverrides {
         self.rz.is_some()
     }
 
+    pub fn sets_receiver_delay(&self) -> bool {
+        self.tx.is_some() || self.tx_x.is_some()
+    }
+
     pub fn field(&mut self, key: &str, j: &mut Json<'_>) -> Result<()> {
         const PS: f64 = 1e-12;
         match key {

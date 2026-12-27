@@ -125,6 +125,14 @@ fn grid(s: &str, unit: f64, min: f64) -> Result<Vec<f64>> {
 }
 
 impl Spec {
+    pub(super) fn temperature(&self, deck: Option<&crate::deck::LoadedDeck>) -> Result<f64> {
+        if let Some(corner) = &self.corner {
+            return Ok(corner.temp_c);
+        }
+        deck.and_then(|d| d.options.get("temp"))
+            .map_or(Ok(27.), |t| crate::expr::scalar(t))
+    }
+
     // Deliberately small TOML subset. Reject unsupported fields so a
     // misspelled parameter cannot silently select a default corner.
     pub fn parse(text: &str, path: &Path, ibis: bool) -> Result<Self> {

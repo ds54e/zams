@@ -17,6 +17,7 @@
 //! An unconditional `absdelay(u, td)` with positive constant duration reads a
 //! solver-owned delayed output. Its launch contribution supplies -u and the
 //! analytic derivatives. Zero duration lowers directly to u.
+//! Integer arguments to abs, min and max produce integer results.
 //! Integer-only division truncates toward zero. A real operand selects real division.
 //! Parameter-only conditions select contributions during elaboration. Runtime
 //! conditions must leave a voltage source present on the same branch on every path.
@@ -155,6 +156,8 @@ pub struct NoiseRow {
     pub positive: Option<usize>,
     pub negative: Option<usize>,
     pub label: Option<String>,
+    /// Enclosing module instance relative to the selected top (empty at the top).
+    pub instance_path: String,
     pub span: Span,
     ops: Vec<(Op, Span)>,
     power: usize,
@@ -167,6 +170,7 @@ enum Unary {
     Not,
     BitNot,
     IntegerNeg,
+    IntegerAbs,
     Neg,
     Exp,
     Ln,
@@ -181,6 +185,13 @@ enum Unary {
 }
 
 impl Unary {
+    fn for_kind(self, kind: NumericKind) -> Self {
+        match (self, kind) {
+            (Self::Abs, NumericKind::Integer) => Self::IntegerAbs,
+            _ => self,
+        }
+    }
+
     fn math(name: &str) -> Option<Self> {
         Some(match name {
             "exp" => Self::Exp,
@@ -367,6 +378,7 @@ pub(crate) type NodeIndex = RefCell<BTreeMap<String, usize>>;
 #[derive(Clone, Copy)]
 struct Scope<'a> {
     instance: usize,
+    instance_path: &'a str,
     map: &'a crate::elab::BranchResolver<'a>,
     variables: &'a crate::analog::Variables,
     slots: &'a BTreeMap<String, usize>,
@@ -1109,7 +1121,7 @@ impl TypedAnalogIr {
         &mut self,
         slots: &BTreeMap<String, usize>,
         stmt: &AnalogStmt,
-        instance: usize,
+        (instance, instance_path): (usize, &str),
         map: &crate::elab::BranchResolver<'_>,
         nodes: &NodeIndex,
         bindings: crate::ir::EmitScope<'_>,
@@ -1119,6 +1131,7 @@ impl TypedAnalogIr {
             stmt,
             Scope {
                 instance,
+                instance_path,
                 variables: bindings.variables,
                 slots,
                 in_event: false,
@@ -1747,6 +1760,7 @@ impl TypedAnalogIr {
             positive,
             negative,
             label: label.map(str::to_owned),
+            instance_path: scope.instance_path.to_owned(),
             span,
             ops,
             power: power?,
@@ -1847,7 +1861,8 @@ impl TypedAnalogIr {
             let b = self.lower_expr(b, scope)?;
             if let Some(op) = BinaryMath::named(name) {
                 let slot = self.emit(Op::Math(op, a.scalar_arg(span)?, b.scalar_arg(span)?), span);
-                return Ok(Parts::scalar(slot, a.constant && b.constant));
+                let kind = a.kind.promote(b.kind).math_result(name);
+                return Ok(Parts::scalar(slot, a.constant && b.constant).with_kind(kind));
             }
             // The math function pow() always uses real arithmetic.
             return self.binary(Binary::Pow, a.with_kind(NumericKind::Real), b, span);
@@ -1857,12 +1872,12 @@ impl TypedAnalogIr {
                 return Err(error(span, arity(name, "one argument", args.len())));
             };
             let arg = ir.lower_expr(arg, scope)?;
-            Ok((arg.scalar_arg(span)?, arg.constant))
+            Ok((arg.scalar_arg(span)?, arg))
         };
         let op = match name {
             "slew" if args.len() == 1 => {
-                let (arg, constant) = unary_arg(self)?;
-                return Ok(Parts::scalar(arg, constant));
+                let (slot, arg) = unary_arg(self)?;
+                return Ok(Parts::scalar(slot, arg.constant));
             }
             "idt" => {
                 let [arg, rest @ ..] = args else {
@@ -1929,24 +1944,23 @@ impl TypedAnalogIr {
                 });
             }
             "limexp" => {
-                let (arg, constant) = unary_arg(self)?;
+                let (slot, arg) = unary_arg(self)?;
                 let site = self.limiter_count;
                 if !scope.noise_power {
                     self.limiter_count += 1;
                 }
                 return Ok(Parts::scalar(
-                    self.emit(Op::LimExp { arg, site }, span),
-                    constant,
+                    self.emit(Op::LimExp { arg: slot, site }, span),
+                    arg.constant,
                 ));
             }
             _ => Unary::math(name)
                 .ok_or_else(|| error(span, format!("unsupported function '{name}'")))?,
         };
-        let (slot, constant) = unary_arg(self)?;
-        Ok(Parts::scalar(
-            self.emit(Op::Unary(op, slot), span),
-            constant,
-        ))
+        let (slot, arg) = unary_arg(self)?;
+        let kind = arg.kind.math_result(name);
+        let result = self.emit(Op::Unary(op.for_kind(kind), slot), span);
+        Ok(Parts::scalar(result, arg.constant).with_kind(kind))
     }
 
     /// Differentiate the operand's freshly lowered DAG, sharing its primal registers.
@@ -2009,7 +2023,7 @@ impl TypedAnalogIr {
                 | Op::Temperature
                 | Op::ThermalVoltage
                 | Op::Integer(..)
-                | Op::Unary(Unary::IntegerNeg, _) => 0,
+                | Op::Unary(Unary::IntegerNeg | Unary::IntegerAbs, _) => 0,
                 Op::Voltage(p, n) if p == n => 0,
                 Op::Voltage(p, _) if p == Some(node) => one,
                 Op::Voltage(_, n) if n == Some(node) => self.emit(Op::Constant(-1.), loc),
@@ -2044,6 +2058,7 @@ impl TypedAnalogIr {
                             Unary::Not
                             | Unary::BitNot
                             | Unary::IntegerNeg
+                            | Unary::IntegerAbs
                             | Unary::Round { .. } => unreachable!(),
                         };
                         self.diff_binary(Binary::Mul, da, slope, loc)

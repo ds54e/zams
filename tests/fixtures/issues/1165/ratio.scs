@@ -1,0 +1,16 @@
+simulator lang=spectre
+statistics {
+  mismatch { vary r dist=gauss std=10 percent=yes }
+}
+subckt load (p n)
+parameters ohms=1k
+r2 (p n) resistor r=ohms
+ends load
+subckt divider (p q)
+parameters r=1k
+r1 (p q) resistor r=r
+lower (q 0) load ohms=r
+ends divider
+vsupply (in 0) vsource dc=1
+dut (in out) divider
+op1 dc

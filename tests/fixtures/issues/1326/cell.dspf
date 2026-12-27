@@ -1,0 +1,23 @@
+*|DSPF 1.3
+*|DIVIDER /
+*|DELIMITER :
+.SUBCKT amp d g s b
+*|NET d 0
+*|P (d B 0 0 0)
+*|I (M1:DRN M1 DRN B 0 0 0)
+Rd d M1:DRN 100
+*|NET g 0
+*|P (g B 0 0 0)
+*|I (M1:GATE M1 GATE B 0 0 0)
+Rg g M1:GATE 100
+*|NET s 0
+*|P (s B 0 0 0)
+*|I (M1:SRC M1 SRC B 0 0 0)
+Rs s M1:SRC 100
+*|NET b 0
+*|P (b B 0 0 0)
+*|I (M1:BULK M1 BULK B 0 0 0)
+Rb b M1:BULK 100
+* Instance Section
+M1 M1:DRN M1:GATE M1:SRC M1:BULK nch w=2u l=1u
+.ENDS

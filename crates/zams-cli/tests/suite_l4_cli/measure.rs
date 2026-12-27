@@ -160,6 +160,40 @@ fn assert_measurements(output: std::process::Output, expected: &[(&str, f64)]) {
 }
 
 #[test]
+fn transient_plateau_roundoff_does_not_add_crossings() {
+    let clock = run(
+        "sim",
+        "Clock with a capacitive load
+V1 out 0 PULSE(0 1.8 1n .1n .1n 5n 12n)
+R1 b out 100
+C1 out 0 2p
+C2 b 0 1p
+.tran 10p 40n
+.meas tran per trig v(out) val=1.8 rise=1 targ v(out) val=1.8 rise=2
+.meas tran mid trig v(out) val=0.9 rise=1 targ v(out) val=0.9 rise=2
+.end",
+    );
+    assert_measurements(clock, &[("per", 12e-9), ("mid", 12e-9)]);
+
+    for load in ["C1 out 0 2n", "R2 out 0 1k"] {
+        let output = run(
+            "sim",
+            &format!(
+                "Ideal pulse
+V1 out 0 PULSE(0 1 1u .1u .2u 2u 5u)
+R1 b out 100
+{load}
+.tran 50n 10u 0 2n
+.meas tran c1 when v(out)=1 cross=1
+.meas tran c2 when v(out)=1 cross=2
+.end"
+            ),
+        );
+        assert_measurements(output, &[("c1", 1.1e-6), ("c2", 6.1e-6)]);
+    }
+}
+
+#[test]
 fn descending_dc_extrema_follow_sweep_order_and_clipped_bounds() {
     let output = run(
         "dc",

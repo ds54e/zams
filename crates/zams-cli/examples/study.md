@@ -8,7 +8,7 @@ zams study report results
 zams study replay results --test gain --point 0 --run 7
 ```
 
-The report goes to stdout and `results/report.json`. The point summary also goes to `results/report.csv`. Exit 0 means every requested trial passed, 1 means a failure or unresolved result and 2 means invalid input. Replay exits successfully when status and every stored bit match, including for a reproduced solver failure. Point and run numbers start at zero.
+The report goes to stdout and `results/report.json`. The point summary also goes to `results/report.csv`. Exit 0 means every requested trial passed with complete results. A limit or assertion violation gives exit 1. Unresolved results give exit 5 unless a higher-priority verdict applies. See the [exit codes](../../../docs/contract.md) for input and execution errors. Replay exits successfully when status and every stored bit match, including for a reproduced solver failure. Point and run numbers start at zero.
 
 ## Editing a study
 
@@ -26,7 +26,9 @@ Change limits or calculator settings in the manifest and run `zams study report 
 
 Use `zams study run study.json --out results --resume` after changing inputs or adding captures. The campaign in each `tests/NAME` directory stores raw words, up to 65,535 per trial and 2^26 per study including padding to 16 trials. Each test has a fixed capture grid. A capture change rebuilds that test. Keep `study.lock.json` with the campaigns.
 
-Joint yield counts a trial once, at its corner, temperature, set values and run. It must pass every limit. Solver failures and unresolved values stay in the denominator. The report uses population sigma for summaries and sample standard deviation for Cpk. Cpk uses the nearer limit divided by three sample standard deviations. Missing trials, fewer than two observations or zero variance give a null capability with a reason. The worst point has the lowest joint yield. Per-spec ties use the smallest signed margin, then the earliest point.
+Joint yield counts a trial once, at its corner, temperature, set values and run. It must solve and pass every limit and mandatory assertion. Solver failures and unresolved limits stay in the denominator. An unresolved diagnostic capture or calculator without a limit can count in both `unresolved` and `passed`. The report uses population sigma for summaries and sample standard deviation for Cpk. Cpk uses the nearer limit divided by three sample standard deviations. Missing trials, fewer than two observations or zero variance give a null capability with a reason. The worst point has the lowest joint yield. Per-spec ties use the smallest signed margin, then the earliest point.
+
+For `.dc temp`, `study run` joins tests at the first sweep temperature in `coordinate.temp`. Scalar DC probes read the final sample. Their per-point metrics and specs give its temperature in `sample_temp`, and the corresponding spec matrix rows use it for `temp_c`. For example, `.dc temp -40 125 55` joins a bias test at −40 °C and reports the swept probe at 125 °C. In `study mc`, the point's `temperature` is the final sweep temperature.
 
 ## Captures and calculations
 
@@ -34,7 +36,7 @@ A capture string selects a scalar by probe name. Objects accept `name`, `kind` a
 
 | Analysis | Captures and calculator fields |
 | --- | --- |
-| dc | Use a voltage probe for the final bias or `kind` of `levels` for the whole source sweep. |
+| dc | Use `v(out)` or `v(out,ref)` for the final bias or `kind` of `levels` for the whole single-axis source sweep. For nested sweeps, move the outer source to `.step` to capture a separate curve at each operating point. |
 | tran | Use `samples` with `n`, optional `start` and `step` in seconds. Strobes start at zero and use the print interval by default. For `settling`, set `t0`, `bits`, `initial` and `final`. The capture returns the last band entry relative to t0, interpolated between accepted steps. The half-width is the step magnitude divided by 2^(bits+1). The final tenth must stay inside. |
 | ac | Use `complex` for real and imaginary pairs. Select `cmrr` with `drives` of `"Vp,Vn"`, or `psrr` with `"Vdd,Vp,Vn"` or `"Vdd,Vin"`. The same-named calculator returns the lowest rejection in dB across frequencies. A zero numerator is unresolved. |
 | stb | Use a column such as `phase_margin_deg` or `magnitude` with a .stb card. |
@@ -46,7 +48,9 @@ Use `device` for a sampled primitive value such as `xdut.ra`. Use `measure` for 
 
 For a sampled waveform choose `sndr`, `enob`, `sfdr` or `thd`, a coherent odd `bin` below Nyquist and `window` of `rect`, `hann` or `bh4`. Use a power of two from 64 through 16384. Set `harmonics` to the highest harmonic, default 5. Folded lobes must be disjoint. SNDR, SFDR and THD are in dB.
 
-For a ladder choose `inl` or `dnl`, `bits` and `fit` of `endpoint` or `best-fit`. Supply 2^bits DAC levels. For `"mode":"adc"` sweep all codes monotonically at steps no larger than 1/64 of the supplied `lsb`. The result is peak absolute error in LSB. Use a zero-based `index` for a signed value. ADC DNL uses only codes 1 through 2^bits − 2. The two saturation codes each have only one transition, so the calculator excludes them from the peak and rejects their indices. Other operations include `value` with optional word index, `last`, `min`, `max`, `mean`, `magnitude` and `db`.
+For a ladder choose `inl` or `dnl`, `bits` and `fit` of `endpoint` or `best-fit`. Supply 2^bits DAC levels. For `"mode":"adc"` sweep all codes monotonically at steps no larger than 1/64 of the supplied `lsb`. The result is peak absolute error in LSB. Use a zero-based `index` for a signed value. ADC DNL uses only codes 1 through 2^bits − 2. The two saturation codes each have only one transition, so the calculator excludes them from the peak and rejects their indices.
+
+`value` selects a zero-based word. For a complex capture, words 0 and 1 are the real and imaginary parts at the first frequency. `magnitude` and `db` select a zero-based sample, so `"index":1` uses both parts at the second frequency. On real captures these operations use the absolute value. Omit `index` to select the last word or sample. Operations such as `last`, `min`, `max` and `mean` reject `index`.
 
 ## Exchange recorded data
 

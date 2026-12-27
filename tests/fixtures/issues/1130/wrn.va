@@ -1,0 +1,10 @@
+`include "disciplines.vams"
+module wrn(p,n); inout p,n; electrical p,n;
+parameter real vmax=0.4;
+analog begin
+  I(p,n) <+ 1m*V(p,n);
+  if (V(p,n) > vmax) $warning("overvoltage: V=%g exceeds vmax=%g", V(p,n), vmax);
+  if (V(p,n) > 0.6) $error("high voltage %g", V(p,n));
+  if (V(p,n) > 0.9) $fatal(0,"excessive voltage %g", V(p,n));
+end
+endmodule

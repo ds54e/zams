@@ -143,6 +143,103 @@ C1 x 0 1n
     }
 }
 
+fn has_ngspice() -> bool {
+    Command::new("ngspice")
+        .arg("-v")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[test]
+fn ngspice_verification_resolves_exp_edges_on_the_print_grid() {
+    if !has_ngspice() {
+        return;
+    }
+    let deck = include_str!("../../../../tests/fixtures/issues/0903/exp.cir");
+    for (source, sample, expected) in [
+        (deck.to_owned(), 4, 1.),
+        (deck.replace("250n", "1n"), 980, 0.),
+        (
+            deck.replace("980n 1n 1020n 1n", "300n 100n 900n 100n"),
+            1,
+            0.,
+        ),
+        (
+            deck.replace("V1 a 0 EXP(0 1 ", "I1 0 a DC 0 EXP(0 1m "),
+            4,
+            1.,
+        ),
+        (
+            deck.replace(".tran 250n", "V2 b 0 AM(1 1 1 10 20 1.1u 0 90)\n.tran 1n"),
+            981,
+            1. - (-1_f64).exp(),
+        ),
+    ] {
+        let c = Case::new(&source);
+        let csv = c.success(&[
+            "sim",
+            "--netlist",
+            "dut.sp",
+            "--probe",
+            "v(a)",
+            "--verify-ngspice",
+        ]);
+        let value: f64 = csv
+            .lines()
+            .nth(sample)
+            .unwrap()
+            .split_once(',')
+            .unwrap()
+            .1
+            .parse()
+            .unwrap();
+        assert!(
+            (value - expected).abs() < 1e-6,
+            "{source} at sample {sample}: {value}"
+        );
+    }
+}
+
+#[test]
+fn ngspice_verification_exposes_mixed_comparison_precedence() {
+    if !has_ngspice() {
+        return;
+    }
+    let deck = include_str!("../../../../tests/fixtures/issues/0943/comparison.sp");
+    for (law, mismatch) in [
+        ("v(cmd)==v(sense)>0.5", true),
+        ("v(cmd)!=v(sense)<0.5", true),
+        ("(v(cmd)==v(sense))>0.5", false),
+        ("v(cmd)==(v(sense)>0.5)", false),
+    ] {
+        let c = Case::new(&deck.replace("v(cmd)==v(sense)>0.5", law));
+        let out = c.run(&[
+            "sim",
+            "--netlist",
+            "dut.sp",
+            "--probe",
+            "v(out)",
+            "--verify-ngspice",
+            "--atol",
+            "0",
+            "--rtol",
+            "0",
+        ]);
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(if mismatch { 4 } else { 0 }),
+            "{law}: {log}"
+        );
+        if mismatch {
+            assert!(
+                log.contains("ngspice mismatch") && log.contains("solver=0e0 ngspice=1e0"),
+                "{log}"
+            );
+        }
+    }
+}
+
 #[test]
 fn spice_powers_group_left_and_verify_against_ngspice() {
     let deck = "* powers
@@ -161,11 +258,7 @@ R1 x 0 1k
     ] {
         c.write("law.sp", &deck.replace("2**3**v(in)", expr));
         let mut args = vec!["sim", "--netlist", "law.sp", "--probe", "v(x)"];
-        if Command::new("ngspice")
-            .arg("-v")
-            .output()
-            .is_ok_and(|o| o.status.success())
-        {
+        if has_ngspice() {
             args.extend(["--verify-ngspice", "--atol", "0", "--rtol", "0"]);
         }
         let csv = c.success(&args);

@@ -5,7 +5,9 @@ use super::{
     PathBuf, Result, SourceLine, SpiceDeck, SpiceElement, SpiceLine,
 };
 use crate::circuit::SourceMultiplier;
+use crate::expr::references_name;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 use std::sync::Arc;
 
 mod bins;
@@ -44,6 +46,33 @@ struct Block {
     origins: BTreeMap<String, SourceLine>,
     children: BTreeMap<String, Block>,
     cards: Vec<Card>,
+}
+
+impl Block {
+    // Check this body only. A free argument is inherited by instantiated
+    // descendants, never by an unused subcircuit definition.
+    fn reads_argument(&self, name: &str) -> bool {
+        self.params.values().any(|rhs| references_name(rhs, name))
+            || self.cards.iter().any(|card| {
+                if card.rc.is_some() {
+                    return false; // packed runs contain literals only
+                }
+                let mut args = card.args.as_str();
+                match card.kind.unwrap_or(card.cmd.as_bytes()[0]) {
+                    b'x' => args = args.split_once('=').map_or("", |(_, rhs)| rhs),
+                    b'r' | b'l' | b'c' | b'i' | b'v' => {
+                        for _ in 0..2 {
+                            args = args
+                                .trim_start()
+                                .split_once(char::is_whitespace)
+                                .map_or("", |(_, rest)| rest);
+                        }
+                    }
+                    _ => (),
+                }
+                references_name(args, name)
+            })
+    }
 }
 
 pub(super) struct Card {
@@ -144,6 +173,23 @@ fn owned_line(line: SpiceLine) -> (String, Option<SourceLine>) {
     (line.text, line.source)
 }
 
+// Translate analysis commands while the .control context is still known.
+// Outside the block, names such as Dc, Tran and Stb belong to elements.
+pub(super) fn control_analysis(cmd: &str) -> Option<&'static str> {
+    Some(match cmd {
+        "op" => ".op",
+        "tran" => ".tran",
+        "dc" => ".dc",
+        "tf" => ".tf",
+        "ac" => ".ac",
+        "noise" => ".noise",
+        "stb" => ".stb",
+        "sens" => ".sens",
+        "fourier" => ".four",
+        _ => return None,
+    })
+}
+
 fn read<T: AsRef<str>>(
     lines: impl Iterator<Item = Result<(T, Option<SourceLine>)>>,
     pack: bool,
@@ -170,27 +216,21 @@ fn read<T: AsRef<str>>(
         {
             continue;
         }
-        let cmd = cmd.to_ascii_lowercase();
+        let cmd = if control {
+            let cmd = cmd.to_ascii_lowercase();
+            match cmd.as_str() {
+                ".control" | ".endc" | "pre_osdi" => cmd,
+                _ => match control_analysis(&cmd) {
+                    Some(name) => name.into(),
+                    None => continue,
+                },
+            }
+        } else {
+            SpiceTemplate::spice_card_name(cmd, args).to_ascii_lowercase()
+        };
         match cmd.as_str() {
             ".control" => control = true,
             ".endc" => control = false,
-            _ if control
-                && !matches!(
-                    cmd.as_str(),
-                    "pre_osdi"
-                        | "op"
-                        | "tran"
-                        | "dc"
-                        | "tf"
-                        | "ac"
-                        | "noise"
-                        | "stb"
-                        | "sens"
-                        | "fourier"
-                ) =>
-            {
-                continue
-            }
             ".end" => break,
             ".include" | ".lib" | "pre_osdi" => {
                 let (file, section) = if cmd == ".lib" {
@@ -623,11 +663,21 @@ impl Scope<'_> {
         &'a self,
         name: &'a str,
         globals: &BTreeSet<String>,
+        spectre: bool,
     ) -> (u32, std::borrow::Cow<'a, str>) {
         if name == "0" {
             (0, "0".into())
         } else if let Some((path, label)) = self.ports.get(name) {
             (*path, label.as_str().into())
+        } else if spectre && name.contains("\\.") {
+            // A literal dot stays inside the component even when the name
+            // before it is also a subcircuit instance in this scope.
+            let path = if globals.contains(name) {
+                0
+            } else {
+                self.prefix
+            };
+            (path, name.replace("\\.", "%2e").into())
         } else if globals.contains(name) {
             (0, super::escape_spice_name(name))
         } else {
@@ -646,12 +696,12 @@ impl Scope<'_> {
             super::escape_spice_name(name)
         }
     }
-    fn node(&self, name: &str, globals: &BTreeSet<String>, paths: &Paths) -> String {
+    fn node(&self, name: &str, globals: &BTreeSet<String>, paths: &Paths, spectre: bool) -> String {
         if self.prefix == 0 && self.ports.is_empty() && !name.contains('.') {
             return self.qualify(name, paths);
         }
         let lower = name.to_ascii_lowercase();
-        let (path, label) = self.terminal(&lower, globals);
+        let (path, label) = self.terminal(&lower, globals, spectre);
         paths.terminal(path, &label)
     }
 
@@ -663,6 +713,14 @@ impl Scope<'_> {
             name.to_ascii_lowercase()
         )
     }
+    fn control_branch(&self, name: &str, paths: &Paths) -> String {
+        let local = SpiceTemplate::branch_reference(name, |head| {
+            self.lexical
+                .last()
+                .is_some_and(|f| f.block.instances.contains(head))
+        });
+        paths.terminal(self.prefix, &local)
+    }
     fn probe_node(&self, name: &str, globals: &BTreeSet<String>, paths: &Paths) -> String {
         let lower = name.to_ascii_lowercase();
         if lower.contains(['.', '%'])
@@ -671,7 +729,7 @@ impl Scope<'_> {
         {
             self.probe(&lower, paths)
         } else {
-            self.node(terminal_name(name, false), globals, paths)
+            self.node(terminal_name(name, false), globals, paths, false)
         }
     }
     fn num(&self, s: &str) -> Result<f64> {
@@ -751,8 +809,52 @@ pub struct SpiceTemplate {
     root: Block,
     globals: BTreeSet<String>,
     grid: super::SweepGrid,
+    // A SPICE .param temp shadows the expression alias, not the device setting.
+    declared_temp: bool,
 }
 impl SpiceTemplate {
+    /// Identify the two legacy analysis forms accepted outside .control.
+    /// Require a voltage probe for noise or a trailing UIC without line
+    /// parameters for tran. Otherwise a dotless name denotes an element.
+    pub fn spice_card_name<'a>(cmd: &'a str, args: &str) -> &'a str {
+        if cmd.eq_ignore_ascii_case("noise")
+            && args
+                .trim_start()
+                .strip_prefix(['v', 'V'])
+                .is_some_and(|s| s.trim_start().starts_with('('))
+        {
+            ".noise"
+        } else if cmd.eq_ignore_ascii_case("tran")
+            && !args.contains('=')
+            && args
+                .rsplit(|c: char| c.is_whitespace() || c == ',')
+                .find(|s| !s.is_empty())
+                .is_some_and(|s| s.eq_ignore_ascii_case("uic"))
+        {
+            ".tran"
+        } else {
+            cmd
+        }
+    }
+
+    /// Bind a control operand relative to the current scope. Recognize
+    /// ngspice's voltage-source prefix before adding any outer instance
+    /// path. Ordinary dotted source names remain one escaped component.
+    pub fn branch_reference(name: &str, is_instance: impl FnOnce(&str) -> bool) -> String {
+        let name = name.to_ascii_lowercase();
+        let path = name
+            .strip_prefix("v.")
+            .filter(|p| {
+                p.starts_with('x') && p.rsplit_once('.').is_some_and(|(_, s)| s.starts_with('v'))
+            })
+            .unwrap_or(&name);
+        if super::spice_terminal_instance(path).is_some_and(is_instance) {
+            path.to_owned()
+        } else {
+            super::escape_spice_name(&name).into_owned()
+        }
+    }
+
     /// Read a titled deck, resolving includes relative to the input file.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
@@ -798,6 +900,7 @@ impl SpiceTemplate {
     pub(super) fn from_cards(cards: Vec<Card>, spectre: bool) -> Result<Self> {
         let mut globals = BTreeSet::new();
         let mut root = block(&mut cards.into_iter(), None, &mut globals, 0)?;
+        let declared_temp = !spectre && root.params.contains_key("temp");
         // Spectre temperatures are also expression operands. Install
         // expressions before resolving the dependency graph so that options
         // may follow devices and sweep overrides still take precedence.
@@ -822,6 +925,11 @@ impl SpiceTemplate {
             for (key, expr) in temperatures {
                 root.params.entry(key).or_insert(expr);
             }
+            // Embedded SPICE reads the operating temperature through temper.
+            // Keep the alias live across .temp lists and sweep overrides.
+            root.params
+                .entry("temper".into())
+                .or_insert_with(|| "temp".into());
         }
         let mut grid = super::SweepGrid::default();
         let mut ordinary = Vec::with_capacity(root.cards.len());
@@ -862,6 +970,7 @@ impl SpiceTemplate {
             root,
             globals,
             grid,
+            declared_temp,
         })
     }
 
@@ -908,8 +1017,28 @@ impl SpiceTemplate {
             tainted.remove(&name);
             coordinates.insert(name, value);
         }
-        let (source_steps, overrides) =
+        // A SPICE temper axis also changes the device operating temperature
+        // when the mixed reader installed the default alias.
+        if let Some(&t) = coordinates.get("temper") {
+            if self
+                .root
+                .params
+                .get("temper")
+                .is_some_and(|alias| alias == "temp")
+            {
+                if t <= -273.15 || coordinates.insert("temp".into(), t).is_some() {
+                    return Err(error("invalid or duplicate temperature sweep"));
+                }
+                if tainted.contains("temper") {
+                    tainted.insert("temp".into());
+                }
+            }
+        }
+        let (source_steps, mut overrides) =
             super::expr::sweep_bindings(&coordinates, &self.grid.source_steps);
+        if self.declared_temp {
+            overrides.remove("temp");
+        }
         // Sweep values become decimal literals here. Preserve provenance for
         // parameter bindings only, since a source step cannot shadow a parameter.
         tainted.retain(|name| overrides.contains_key(name));
@@ -978,6 +1107,15 @@ struct Call<'a> {
     // Adjacent fingers and unit capacitors often have identical geometry.
     // Keep at most one resolution per caller. Pins and paths remain per call.
     previous: Option<(&'a Block, Definitions, ScopedValues)>,
+    free: Vec<Rc<FreeArgument<'a>>>,
+}
+
+struct FreeArgument<'a> {
+    depth: usize,
+    card: &'a Card,
+    cell: String,
+    name: String,
+    used: std::cell::Cell<bool>,
 }
 
 impl<'a> Elaborator<'a> {
@@ -1073,17 +1211,32 @@ impl<'a> Elaborator<'a> {
             scope,
             remaining: &body.cards,
             previous: None,
+            free: Vec::new(),
         })
     }
 
     fn expand(&mut self, deck: &mut SpiceDeck, body: &'a Block, scope: Scope<'a>) -> Result<()> {
         let globals = self.globals;
         let mut active = vec![self.enter(deck, body, scope)?];
+        let mut diode_nodes = BTreeMap::new();
         let mut w = Vec::new();
         while let Some((current, parents)) = active.split_last_mut() {
             let scope = &current.scope;
             let remaining = current.remaining;
             let Some((first, rest)) = remaining.split_first() else {
+                if let Some(arg) = current
+                    .free
+                    .iter()
+                    .find(|arg| arg.depth == parents.len() && !arg.used.get())
+                {
+                    return Err(super::located(
+                        arg.card.source.as_ref(),
+                        error(format!(
+                            "unknown parameter {} on {} (instance {})",
+                            arg.name, arg.cell, arg.card.cmd
+                        )),
+                    ));
+                }
                 active.pop();
                 continue;
             };
@@ -1103,8 +1256,17 @@ impl<'a> Elaborator<'a> {
             }
             // Keep directives and instance calls at their exact position. Every
             // contiguous primitive run has one ordered template per parameter point.
-            if self.compact && scope.prefix != 0 && primitive_card(first) {
-                let n = 1 + rest.iter().take_while(|c| primitive_card(c)).count();
+            // Keep ambiguous diodes as individual elements until all other
+            // terminal connections (including later calls) are known.
+            let pack = |c: &Card| {
+                primitive_card(c)
+                    && !(c.kind.is_none()
+                        && c.cmd.starts_with('d')
+                        && !deck.models.is_empty()
+                        && fields(&c.args).is_ok_and(|w| ambiguous_diode(&w, scope, deck)))
+            };
+            if self.compact && scope.prefix != 0 && pack(first) {
+                let n = 1 + rest.iter().take_while(|c| pack(c)).count();
                 self.charge(n)?;
                 self.compiler.emit(deck, scope, &remaining[..n], globals)?;
                 current.remaining = &remaining[n..];
@@ -1201,12 +1363,12 @@ impl<'a> Elaborator<'a> {
                 let formal_m = inner.formal_m || (explicit && inner.params.contains_key("m"));
                 let implicit_m = if formal_m { None } else { params.remove("m") };
                 if explicit {
+                    params.spectre_call = true;
                     if let Some(key) = params.keys().find(|k| !inner.params.contains_key(*k)) {
                         return Err(at(error(format!("unknown parameter {key} on {sub}"))));
                     }
                 }
-                // Equal definitions include assignment positions, which
-                // determine whether an override can see a sibling argument.
+                // Equality includes the call language and assignment positions.
                 let values = match &current.previous {
                     Some((block, args, values))
                         if std::ptr::eq(*block, inner)
@@ -1218,11 +1380,47 @@ impl<'a> Elaborator<'a> {
                     _ => resolve(&scope.values, &inner.params, &params, &inner.origins)
                         .map_err(at)?,
                 };
-                if let Some(expr) = implicit_m {
+                if let Some(ref expr) = implicit_m {
                     let local = params
-                        .multiplier(&expr, &scope.values, &values)
-                        .map_err(|e| at(super::parameter_error("m", &expr, e)))?;
+                        .multiplier(expr, &scope.values, &values)
+                        .map_err(|e| at(super::parameter_error("m", expr, e)))?;
                     multiplier = combined_multiplier(multiplier, local).map_err(at)?;
+                }
+                // Preserve sibling helpers and free parameters read through
+                // a nested call, including calls to a top-level sibling.
+                let mut free = Vec::new();
+                for arg in &current.free {
+                    if !arg.used.get()
+                        && !params.contains_key(&arg.name)
+                        && !inner.params.contains_key(&arg.name)
+                    {
+                        if inner.reads_argument(&arg.name) {
+                            arg.used.set(true);
+                        } else {
+                            free.push(arg.clone());
+                        }
+                    }
+                }
+                for name in params
+                    .keys()
+                    .filter(|name| !inner.params.contains_key(*name))
+                {
+                    if !inner.reads_argument(name)
+                        && !params
+                            .iter()
+                            .any(|(key, rhs)| key != name && references_name(rhs, name))
+                        && !implicit_m
+                            .as_ref()
+                            .is_some_and(|rhs| references_name(rhs, name))
+                    {
+                        free.push(Rc::new(FreeArgument {
+                            depth: parents.len() + 1,
+                            card: first,
+                            cell: sub.clone(),
+                            name: name.clone(),
+                            used: std::cell::Cell::new(false),
+                        }));
+                    }
                 }
                 current.previous = Some((inner, params, values.clone()));
                 deck.instance_cells
@@ -1236,14 +1434,17 @@ impl<'a> Elaborator<'a> {
                         .iter()
                         .cloned()
                         .zip(names.iter().map(|n| {
-                            let (path, label) = scope.terminal(terminal_name(n, explicit), globals);
+                            let (path, label) =
+                                scope.terminal(terminal_name(n, explicit), globals, explicit);
                             (path, label.into())
                         }))
                         .collect(),
                     values,
                     lexical: scope.lexical[..=frame].to_vec(),
                 };
-                active.push(self.enter(deck, inner, child)?);
+                let mut call = self.enter(deck, inner, child)?;
+                call.free = free;
+                active.push(call);
             } else if explicit {
                 self.charge(1).map_err(at)?;
                 element(deck, scope, cmd, *kind, &w, globals, source.as_ref()).map_err(at)?;
@@ -1251,10 +1452,62 @@ impl<'a> Elaborator<'a> {
                 self.charge(1).map_err(at)?;
                 card(deck, scope, cmd, &w, globals, source.as_ref())
                     .map_err(|e| at(error(format!("{cmd} {args}: {e}"))))?;
+                if cmd.starts_with('d')
+                    && !deck.models.is_empty()
+                    && ambiguous_diode(&w, scope, deck)
+                {
+                    let i = deck.elements.len() - 1;
+                    diode_nodes
+                        .entry(deck.elements[i].nodes[1].clone())
+                        .or_insert((i, 0));
+                }
+            }
+        }
+        // Each candidate accounts for one visit. A second visit, even from
+        // a packed run, establishes that the spelling is also used as a net.
+        if !diode_nodes.is_empty() {
+            deck.visit_paths(|branch, name| {
+                if !branch {
+                    if let Some((_, count)) = diode_nodes.get_mut(name) {
+                        *count += 1;
+                    }
+                }
+            });
+            if let Some((i, _)) = diode_nodes.values().filter(|(_, n)| *n == 1).min() {
+                let e = &deck.elements[*i];
+                return Err(super::located(e.location.as_ref(), error(format!(
+                    "{}: possible missing diode node before model {} (expected anode cathode [model])",
+                    e.name, e.nodes[1]
+                ))));
             }
         }
         Ok(())
     }
+}
+
+// A two-terminal diode without a model is valid. Only suspect a missing
+// cathode when the second token names a diode model in this lexical scope.
+fn ambiguous_diode(words: &[&str], scope: &Scope, deck: &SpiceDeck) -> bool {
+    let Ok((pins, _)) = ungroup_pins(words) else {
+        return false;
+    };
+    let Some(node) = bare_diode_node(&pins) else {
+        return false;
+    };
+    !scope.ports.contains_key(&node.to_ascii_lowercase())
+        && scope
+            .lookup_model(node)
+            .and_then(|model| deck.models.get(model))
+            .is_some_and(|model| model.model_type == "d")
+}
+
+pub(super) fn bare_diode_node<'a>(w: &[&'a str]) -> Option<&'a str> {
+    let node = match w {
+        [_, node] => *node,
+        [_, node, m, "=", _] if m.eq_ignore_ascii_case("m") => *node,
+        _ => return None,
+    };
+    (terminal_name(node, false) != "0").then_some(node)
 }
 
 fn primitive_card(card: &Card) -> bool {
@@ -1277,11 +1530,7 @@ fn primitive_card(card: &Card) -> bool {
             | b'm'
             | b't'
             | b'o'
-    ) && (card.kind.is_some()
-        || !matches!(
-            card.cmd.as_str(),
-            "noise" | "dc" | "sens" | "stb" | "tran" | "tf" | "op"
-        ))
+    )
 }
 
 // Keep bare release identifiers identical to the quoted strings emitted by
@@ -1527,7 +1776,7 @@ fn card(
         }
     };
     match (cmd, w) {
-        (".op" | "op", []) => deck.op = true,
+        (".op", []) => deck.op = true,
         (".temp", fields) => {
             deck.options
                 .insert("temp".into(), numeric_text(&fields.join(" "), scope)?);
@@ -1623,7 +1872,7 @@ fn card(
                 return Err(error("expected .ic v(node)=value"));
             }
         }
-        (".tran" | "tran", fields) => {
+        (".tran", fields) => {
             deck.tran_uic = fields.last().is_some_and(|s| s.eq_ignore_ascii_case("uic"));
             let fields = &fields[..fields.len() - usize::from(deck.tran_uic)];
             let values = positional_values(fields, scope)?;
@@ -1646,10 +1895,10 @@ fn card(
             deck.tran_start = start;
             deck.tran_max_step = max;
         }
-        (".ac" | "ac", [scale, fields @ ..]) => {
+        (".ac", [scale, fields @ ..]) => {
             deck.ac = Some(frequency_sweep(scale, fields, scope)?);
         }
-        (".four" | "fourier", fields) => {
+        (".four", fields) => {
             let mut fields = fields;
             let hz = number(&next_expression(&mut fields)?)?;
             if fields.is_empty() {
@@ -1663,7 +1912,7 @@ fn card(
                 return Err(error("invalid .four probe"));
             }
         }
-        (".sens" | "sens", [kind, probe, rest @ ..]) if probe.starts_with('(') => {
+        (".sens", [kind, probe, rest @ ..]) if probe.starts_with('(') => {
             use super::SensAnalysis;
             let output = readout(kind, probe)?;
             let sweep = match rest {
@@ -1682,7 +1931,7 @@ fn card(
                 return Err(error("duplicate .sens analysis"));
             }
         }
-        (".noise" | "noise", [v, output, input, scale, fields @ ..]) => {
+        (".noise", [v, output, input, scale, fields @ ..]) => {
             let super::SensOutput::Voltage(p, n) = readout(v, output)? else {
                 return Err(error("expected .noise v(out[,ref])"));
             };
@@ -1701,9 +1950,7 @@ fn card(
                 sweep,
             });
         }
-        (".stb" | "stb", [positive, negative, scale, fields @ ..])
-            if negative.starts_with(['v', 'V']) =>
-        {
+        (".stb", [positive, negative, scale, fields @ ..]) if negative.starts_with(['v', 'V']) => {
             deck.stb = Some(super::StbSweep {
                 probe: format!(
                     "{},{}",
@@ -1713,13 +1960,13 @@ fn card(
                 sweep: frequency_sweep(scale, fields, scope)?,
             });
         }
-        (".stb" | "stb", [probe, scale, fields @ ..]) => {
+        (".stb", [probe, scale, fields @ ..]) => {
             deck.stb = Some(super::StbSweep {
                 probe: scope.probe(probe, &deck.expansion.paths),
                 sweep: frequency_sweep(scale, fields, scope)?,
             });
         }
-        (".tf" | "tf", [kind, probe, input]) => {
+        (".tf", [kind, probe, input]) => {
             let tf = super::TfAnalysis {
                 output: readout(kind, probe)?,
                 input: scope.probe(input, &deck.expansion.paths),
@@ -1728,7 +1975,7 @@ fn card(
                 return Err(error("duplicate .tf analysis"));
             }
         }
-        (".dc" | "dc", [name, "list", values @ ..]) if !values.is_empty() => {
+        (".dc", [name, "list", values @ ..]) if !values.is_empty() => {
             let name = scope.probe(name, &deck.expansion.paths);
             let values = values
                 .iter()
@@ -1748,11 +1995,12 @@ fn card(
                         .zip(&values)
                         .all(|(a, b)| a.to_bits() == b.to_bits())
                 });
+            deck.dc_origin = source.cloned();
             deck.dc = regular.then_some(axis);
             deck.dc_list = (!regular).then_some((name, values));
             deck.dc2 = None;
         }
-        (".dc" | "dc", fields) => {
+        (".dc", fields) => {
             deck.dc_list = None;
             let mut fields = fields;
             let axis = |fields: &mut &[&str]| {
@@ -1779,6 +2027,7 @@ fn card(
                 }
                 Some(outer)
             };
+            deck.dc_origin = source.cloned();
             deck.dc = Some(inner);
         }
         _ if cmd.starts_with('.') => return Err(error("invalid SPICE statement")),
@@ -1866,6 +2115,7 @@ fn element(
 ) -> Result<()> {
     let (element, polar) = primitive(
         scope,
+        &deck.models,
         cmd,
         kind,
         w,
@@ -2032,11 +2282,12 @@ pub(super) fn multiplied_current(w: &[&str], multiplier: f64) -> Result<ParsedPr
         multiplier,
         ..Default::default()
     };
-    primitive(&scope, w[0], None, &w[1..], None, None)
+    primitive(&scope, &Default::default(), w[0], None, &w[1..], None, None)
 }
 
 fn primitive(
     scope: &Scope,
+    models: &super::models::ModelTable,
     cmd: &str,
     explicit_kind: Option<u8>,
     w: &[&str],
@@ -2057,7 +2308,12 @@ fn primitive(
         (q_fields, m) = super::bjt_fields(w, m, |v| scope.num(v))?;
         w = &q_fields;
     }
-    if matches!(kind, b'r' | b'l' | b'i' | b'g')
+    if kind == b'f' {
+        // The controlling branch already sums the inherited parallel copies.
+        // Only a multiplier on the F instance itself scales its gain.
+        m = 1.;
+    }
+    if matches!(kind, b'r' | b'l' | b'i' | b'g' | b'f')
         || (matches!(kind, b'c' | b'd')
             && (w.get(3) == Some(&"=") || w.get(2).is_some_and(|v| scope.model(v).is_err())))
     {
@@ -2105,7 +2361,7 @@ fn primitive(
         .iter()
         .map(|n| terminal_name(n, explicit_kind.is_some()))
         .map(|n| match flat {
-            Some((paths, globals)) => scope.node(n, globals, paths),
+            Some((paths, globals)) => scope.node(n, globals, paths, explicit_kind.is_some()),
             None => n.to_ascii_lowercase(),
         })
         .collect();
@@ -2198,6 +2454,18 @@ fn primitive(
                 e.push(format!("({text})"));
             }
         }
+        // Spectre scalar expressions are braced. A bare master names a
+        // nominal already evaluated in the declaring instance's scope.
+        (b'r' | b'l', [master]) if explicit_kind.is_some() && !master.starts_with('{') => {
+            let model = &models[scope.model(master)?];
+            let nominal = if kind == b'r' {
+                model.value("res")
+            } else {
+                model.value("l").or_else(|| model.value("ind"))
+            }
+            .ok_or_else(|| error(format!("missing nominal value on {master}")))?;
+            e.push(scaled(nominal).to_string());
+        }
         (b'r', args)
             if args.contains(&"=") || args.iter().any(|v| scope.lookup_model(v).is_some()) =>
         {
@@ -2208,23 +2476,21 @@ fn primitive(
         }
         (b'f' | b'h', [control, gain @ ..]) => {
             // Like W, the branch name is local to this instance and cannot be
-            // shared by compact runs. Its current already sums parallel copies,
-            // so F keeps its gain and H divides its transresistance by m.
+            // shared by compact runs. H divides its transresistance by m.
             let (paths, _) = flat.ok_or_else(|| error("missing controlling branch path"))?;
-            e.push(scope.qualify(control, paths));
+            e.push(scope.control_branch(control, paths));
             let gain = gain.join(" ");
-            e.push(if kind == b'h' {
-                scaled_text(&gain)?
-            } else {
-                numeric_text(&gain, scope)?
-            });
+            e.push(scaled_text(&gain)?);
         }
         (b'f' | b'h', []) => return Err(error("expected controlling branch and gain")),
         (b'w', [control, model, state @ ..]) => {
             // W stays outside compact primitive runs because the branch
             // reference belongs to this particular instance path.
             let (paths, _) = flat.ok_or_else(|| error("missing W instance path"))?;
-            e.extend([scope.model(model)?.into(), scope.qualify(control, paths)]);
+            e.extend([
+                scope.model(model)?.into(),
+                scope.control_branch(control, paths),
+            ]);
             e.extend(state.iter().map(|s| s.to_ascii_lowercase()));
         }
         (b't', params) => {
@@ -2399,7 +2665,10 @@ fn primitive(
     // A bare diode must retain its implicit thermal voltage until stamping.
     // Exporters must write its separate multiplier. Named diodes carry M in args.
     // Resolve switch defaults and line models per instance at stamp time.
+    // Scalar resistors already carry R/M in args. Keep M to differentiate
+    // the stamp with respect to the card resistance, including inherited M.
     let multiplier = if matches!(kind, b'i' | b'j' | b'q' | b's' | b'w' | b't' | b'o')
+        || (kind == b'r' && e.len() == 1)
         || (kind == b'd' && e.is_empty())
     {
         m
@@ -2486,6 +2755,66 @@ model nch.2 mos1 lmin=0 lmax=1u wmin=2u wmax=3u vto=0.25 kp=100u lambda=0 cox=0 
         )?
         .expect("Spectre language header");
         Ok([SpiceTemplate::from_stream(lines)?, spectre])
+    }
+
+    #[test]
+    fn issue_947_inherited_nominals_follow_each_declaring_instance() -> Result<()> {
+        let template = SpiceTemplate::spectre(
+            "simulator lang=spectre
+subckt outer (p) scale=2
+simulator lang=spice
+.model rm res res={scale*1k}
+.model lm l l={scale}
+simulator lang=spectre
+subckt inner (q) scale=10
+load (q 0) rm m=2
+coil (q 0) lm
+override (q 0) rm r=scale
+ends inner
+x1 (p) inner
+ends outer
+xa (a) outer
+xb (b) outer scale=4",
+            Path::new("nominals.scs"),
+            Path::new("."),
+            &mut Default::default(),
+        )?
+        .unwrap();
+        for deck in [template.point(0)?, template.point_flat(0)?] {
+            let values = deck
+                .elements()
+                .iter()
+                .map(|e| e.args[0].parse::<f64>().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(values, [1000., 2., 10., 2000., 4., 10.]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn issue_976_relative_controls_distinguish_paths_and_literal_names() -> Result<()> {
+        let deck = super::parse_untitled(
+            "Xtop in parent
+.subckt parent a
+F1 out 0 v.x1.vs 1
+H1 b 0 x1.vs 1k
+W1 a out V.X1.VS wm
+.model wm csw ron=1
+F2 out 0 v.local 1
+V.local a b 0
+X1 a child
+.ends
+.subckt child p
+Vs p m 0
+R1 m 0 1k
+.ends",
+        )?;
+        let devices = deck.elements();
+        assert_eq!(devices[0].args[0], "xtop.x1.vs");
+        assert_eq!(devices[1].args[0], "xtop.x1.vs");
+        assert_eq!(devices[2].args[1], "xtop.x1.vs");
+        assert_eq!(devices[3].args[0], "xtop.v%2elocal");
+        Ok(())
     }
 
     #[test]
@@ -2935,6 +3264,79 @@ I1 0 src 1m";
             run(crate::parse_netlist(text)?)?,
             run(unsafe { deck.build_circuit()? })?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn analysis_names_are_elements_outside_control_in_both_languages() -> Result<()> {
+        for header in ["analysis names", "simulator lang=spice"] {
+            let text = format!(
+                "{header}
+Vin in 0 5
+.control
+DC Vin 5 5 1
+tran 10n 500n
+stb Vin lin 1 1 1
+.endc
+Dc out 0 dm
+Tran in 0 out 0 z0=50 td=1n
+Stb in out in 0 sw
+.model dm d(is=1e-14)
+.model sw sw(ron=1 roff=1g)"
+            );
+            let deck = parse_spice_str(&text, None)?;
+            assert_eq!(deck.dc.as_ref().unwrap().source, "vin");
+            assert_eq!(deck.dc_origin.as_ref().unwrap().line, 4);
+            assert_eq!(deck.tran, Some((1e-8, 5e-7)));
+            assert_eq!(deck.stb.as_ref().unwrap().probe, "vin");
+            let kinds: Vec<_> = deck
+                .elements()
+                .iter()
+                .map(|e| (e.name.as_str(), e.kind))
+                .collect();
+            assert_eq!(
+                kinds,
+                [("vin", 'v'), ("dc", 'd'), ("tran", 't'), ("stb", 's')]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn short_diode_checks_model_scope_and_other_terminal_uses() -> Result<()> {
+        for tail in ["Dm", "Dm m=2"] {
+            let src = format!("* junction\nV1 a 0 1\nD1 a {tail}\n.model dm D");
+            for err in [
+                parse_spice_str(&src, None).unwrap_err(),
+                crate::parse_netlist(&src).unwrap_err(),
+            ] {
+                let message = err.to_string();
+                assert!(
+                    message.contains(":3:") && message.contains("missing diode node"),
+                    "{message}"
+                );
+            }
+            let connected = format!("{src}\nR1 DM 0 1k");
+            crate::parse_netlist(&connected)?;
+            parse_spice_str(&connected, None)?;
+        }
+        let text = ".model dm d
+.subckt cell a
+DC a DM
+.ends
+X1 out cell";
+        for (extra, valid) in [
+            ("", false),
+            ("R1 dm 0 1k", true),
+            (".model dm npn", true),
+            ("D2 a 0 dm", false),
+        ] {
+            let src = text.replace(".ends", &format!("{extra}\n.ends"));
+            let template = SpiceTemplate::from_stream(src.lines().map(|s| (s, None)))?;
+            for result in [template.point(0), template.point_flat(0)] {
+                assert_eq!(result.is_ok(), valid, "{extra}: {result:?}");
+            }
+        }
         Ok(())
     }
 

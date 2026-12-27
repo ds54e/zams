@@ -37,11 +37,11 @@ pub(crate) fn compat_options(line: &mut SpiceLine) -> Result<()> {
 fn syntax(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
         ".ac" | "ac" => ".ac LIN|DEC|OCT COUNT START STOP",
-        ".tran" | "tran" => ".tran TSTEP TSTOP [TSTART [TMAX]] [UIC]",
-        ".dc" | "dc" => ".dc SOURCE START STOP INCREMENT [SOURCE2 START STOP INCREMENT] or .dc SOURCE LIST VALUE ...",
-        ".tf" | "tf" => ".tf V(out[,ref]) or I(branch) followed by the input source",
-        ".sens" | "sens" => ".sens V(out[,ref]) or I(branch) optionally followed by DC or AC LIN|DEC|OCT COUNT START STOP",
-        ".stb" | "stb" => ".stb PROBE LIN|DEC|OCT COUNT START STOP",
+        ".tran" => ".tran TSTEP TSTOP [TSTART [TMAX]] [UIC]",
+        ".dc" => ".dc SOURCE START STOP INCREMENT [SOURCE2 START STOP INCREMENT] or .dc SOURCE LIST VALUE ...",
+        ".tf" => ".tf V(out[,ref]) or I(branch) followed by the input source",
+        ".sens" => ".sens V(out[,ref]) or I(branch) optionally followed by DC or AC LIN|DEC|OCT COUNT START STOP",
+        ".stb" => ".stb PROBE LIN|DEC|OCT COUNT START STOP",
         _ => return None,
     })
 }
@@ -124,15 +124,15 @@ fn analysis_error(message: &str) -> Option<String> {
         (".ac" | "ac", _) if reason.starts_with("invalid AC frequency sweep") => {
             format!("{reason}, expected finite frequencies with 0 <= START <= STOP and positive START for DEC or OCT")
         }
-        (".tran" | "tran", _) if reason.starts_with("invalid transient window") => format!(
+        (".tran", _) if reason.starts_with("invalid transient window") => format!(
             "{reason}, expected {} with positive TSTEP and TMAX and 0 <= TSTART < TSTOP",
             syntax(cmd)?
         ),
-        (".dc" | "dc", "invalid DC sweep") => format!("{reason}, {INCREMENT}"),
-        (".dc" | "dc", "unrepresentable sweep size") => {
+        (".dc", "invalid DC sweep") => format!("{reason}, {INCREMENT}"),
+        (".dc", "unrepresentable sweep size") => {
             format!("{reason}, increase the increment or reduce the sweep range")
         }
-        (".dc" | "dc", _)
+        (".dc", _)
             if super::dc_list_args(".dc", args).is_some_and(|(_, values)| values.is_empty()) =>
         {
             return Some(format!("{origin}expected at least one .dc list value"))
@@ -140,7 +140,7 @@ fn analysis_error(message: &str) -> Option<String> {
         (_, "invalid SPICE statement" | "missing expression") => {
             format!("expected {}", syntax(cmd)?)
         }
-        (".dc" | "dc", _) => format!(
+        (".dc", _) => format!(
             "{reason}, expected {}. For a linear sweep, {INCREMENT}",
             syntax(cmd)?
         ),

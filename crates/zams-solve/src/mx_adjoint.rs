@@ -923,10 +923,15 @@ Dclamp out 0 dlim
 
     #[test]
     fn v44_forward_hash_and_worker_determinism() -> Result<()> {
-        // Recorded by plain Simulator::step on 3bf47f1b (last V44 solver).
+        // Recorded by plain Simulator::step on glibc at 3bf47f1b (last V44
+        // solver). Other math libraries may round device laws differently.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
         const V44: u64 = 0x74ab3532593cf5ba;
         let (one, reference) = solve(1, Storage::Direct)?;
-        assert_eq!(one.trajectory_digest(), Some(V44));
+        let expected = one.trajectory_digest();
+        assert!(expected.is_some());
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        assert_eq!(expected, Some(V44));
         assert_eq!(one.config.method, Method::SpiceTrap);
         assert_eq!(one.config.errpreset, ErrPreset::Liberal);
         assert_eq!(one.circuit.newton_tolerances()[0], 2.5e-4);
@@ -941,10 +946,10 @@ Dclamp out 0 dlim
                 }
                 Ok(())
             })?;
-            assert_eq!(plain.trajectory_digest(), Some(V44));
+            assert_eq!(plain.trajectory_digest(), expected);
             for storage in [Storage::Direct, Storage::Revolve { checkpoints: 4 }] {
                 let (sim, r) = solve(workers, storage)?;
-                assert_eq!(sim.trajectory_digest(), Some(V44));
+                assert_eq!(sim.trajectory_digest(), expected);
                 assert_eq!(r.value.to_bits(), reference.value.to_bits());
                 assert_eq!(sim.stats.accepted, plain.stats.accepted);
                 assert_eq!(sim.stats.rejection_reasons, plain.stats.rejection_reasons);

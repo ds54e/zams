@@ -81,6 +81,44 @@ const LINE: &[&str] = &[
 ];
 
 #[test]
+fn sprim_open_ladder_retains_the_dc_reflection_across_orders() {
+    let mut deck = String::from("* Open far end\n");
+    for i in 0..20 {
+        let next = i + 1;
+        writeln!(
+            deck,
+            "R{i} n{i} l{i} 2\nL{i} l{i} n{next} 20p\nC{i} n{next} 0 10f"
+        )
+        .unwrap();
+    }
+    let f = Fixture::new(&deck);
+    for band in ["100meg", "1g", "10g"] {
+        for order in 2..=20 {
+            let order = order.to_string();
+            let args = [
+                "--ports",
+                "n0",
+                "--fmax",
+                band,
+                "--sprim-order",
+                &order,
+                "--touchstone-out",
+                "open.s1p",
+                "--json",
+            ];
+            let text = f.run(&[RC, &args].concat(), 0);
+            let doc = parse(&text);
+            assert!(doc["summary"]["max_sigma"].number() <= 1. + 1e-12, "{text}");
+            let file = fs::read_to_string(f.0.join("open.s1p")).unwrap();
+            let data = touchstone64::parse_touchstone(&file, Some(1)).unwrap();
+            let dc = &data.samples()[0];
+            assert_eq!(dc.freq_hz, 0.);
+            assert!((dc.s[0] - Z::new(1., 0.)).abs() < 1e-12, "{text}");
+        }
+    }
+}
+
+#[test]
 fn sprim_reduces_the_ladder_and_preserves_complex_waves_and_port_order() {
     let f = ladder();
     let args = [RC, LINE, &["--sprim-order", "3", "--json"]].concat();

@@ -91,6 +91,12 @@ fn bordered_transpose(jacs: &[Jacobian], b: &[Vec<Z>], border: (usize, f64), ome
 }
 
 fn harmonic_transpose(jacs: &[Jacobian], k: usize, omega: f64, charge: bool) -> Matrix {
+    harmonic_columns(jacs, k, omega, charge, k)
+}
+
+// For the slow bias response only the DC output columns of C^T are
+// needed. Keep all input harmonics for conversion into those columns.
+fn harmonic_columns(jacs: &[Jacobian], k: usize, omega: f64, charge: bool, last: usize) -> Matrix {
     let dim = jacs[0].0.dim();
     let mut matrix = Matrix::new((2 * k + 1) * dim + 1);
     let re = |h: usize| (2 * h).saturating_sub(1) * dim;
@@ -121,7 +127,7 @@ fn harmonic_transpose(jacs: &[Jacobian], k: usize, omega: f64, charge: bool) -> 
                 fft(&mut g, false);
             }
             fft(&mut c, false);
-            for h in 0..=k {
+            for h in 0..=last {
                 let coeff = |index: usize| {
                     if charge {
                         c[index]
@@ -150,6 +156,9 @@ fn harmonic_transpose(jacs: &[Jacobian], k: usize, omega: f64, charge: bool) -> 
     }
     matrix
 }
+
+#[path = "bias.rs"]
+mod bias;
 
 #[path = "deflated.rs"]
 mod deflated;
@@ -514,9 +523,10 @@ impl Circuit {
         Ok(adjoint)
     }
 
-    /// Free-running white timing diffusion. Use [PhaseDiffusion::l_dbc_per_hz]
-    /// for the SSB Lorentzian at any offset. A declared flicker process is
-    /// unsupported even when its power is zero at the sampled biases.
+    /// Long-term white timing diffusion. Use [Self::hb_phase_response] for
+    /// the bias correction to the SSB Lorentzian at nonzero offsets.
+    /// A declared flicker process is unsupported even when its power is zero
+    /// at the sampled biases.
     /// Use [Self::hb_auto_pnoise_at] for the linearized spectrum including flicker.
     pub fn hb_auto_pnoise(&self, orbit: &HarmonicBalance) -> Result<PhaseDiffusion> {
         self.require_white_declarations("autonomous HB PNoise", true)?;

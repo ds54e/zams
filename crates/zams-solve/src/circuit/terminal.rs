@@ -201,16 +201,43 @@ fn reduce(g: &[f64], mut c: Vec<f64>, ext: &[usize]) -> Result<Vec<f64>> {
     let (a, work) = work.split_at_mut(m * m);
     let (r, work) = work.split_at_mut(m * p);
     let (lt, cr) = work.split_at_mut(m * p);
-    for (row, &i) in internal.iter().enumerate() {
-        for (col, &j) in internal.iter().enumerate() {
-            a[row * m + col] = g[i * n + j];
+    let assemble = |a: &mut [f64], r: &mut [f64], lt: &mut [f64]| {
+        for (row, &i) in internal.iter().enumerate() {
+            for (col, &j) in internal.iter().enumerate() {
+                a[row * m + col] = g[i * n + j];
+            }
+            for (col, &j) in ext.iter().enumerate() {
+                r[row * p + col] = -g[i * n + j];
+                lt[row * p + col] = -g[j * n + i];
+            }
         }
-        for (col, &j) in ext.iter().enumerate() {
-            r[row * p + col] = -g[i * n + j];
-            lt[row * p + col] = -g[j * n + i];
+    };
+    assemble(a, r, lt);
+    if let Err(singular) = responses(a, r, lt, p) {
+        // A noise equation can dwarf the other internal equations in
+        // cutoff. Retry the same rank test in row-equilibrated units.
+        // For A' = D^-1 A, scale the right RHS and the left *solution*
+        // by D^-1. The transpose solve applies the inverse pivots first.
+        assemble(a, r, lt);
+        let (mut stack, mut heap) = ([0.; 8], Vec::new());
+        let scales = workspace(m, &mut stack, &mut heap);
+        for (i, row) in a.chunks_exact_mut(m).enumerate() {
+            let d = row.iter().map(|x| x.abs()).fold(0., f64::max);
+            if d == 0. {
+                return Err(singular);
+            }
+            scales[i] = d;
+            for v in row.iter_mut().chain(&mut r[i * p..(i + 1) * p]) {
+                *v /= d;
+            }
+        }
+        responses(a, r, lt, p)?;
+        for (i, &d) in scales.iter().enumerate() {
+            for v in &mut lt[i * p..(i + 1) * p] {
+                *v /= d;
+            }
         }
     }
-    responses(a, r, lt, p)?;
     // Contract [I L] C [I; R], including the private/private storage.
     for i in 0..n {
         for (j, &col) in ext.iter().enumerate() {
@@ -590,7 +617,7 @@ impl Circuit {
         })
     }
 
-    pub fn osdi_caps(&self, index: usize, x: &[f64]) -> Result<TerminalCaps> {
+    fn osdi_pin_stamp(&self, index: usize, x: &[f64]) -> Result<zams_osdi::PinStamp> {
         if x.len() != self.core.init.len() {
             return Err(error("OSDI bias dimension"));
         }
@@ -615,7 +642,34 @@ impl Circuit {
         if local.iter().any(|v| !v.is_finite()) {
             return Err(error("non-finite OSDI bias"));
         }
-        let s = a.pin_stamp(&local).map_err(native_error)?;
+        a.pin_stamp(&local).map_err(native_error)
+    }
+
+    /// The external drain row in physical pin order includes all parallel
+    /// copies, even when the descriptor exports per-copy operating variables.
+    pub fn osdi_mos_admittance(&self, index: usize, x: &[f64]) -> Result<(TerminalCaps, f64, f64)> {
+        let s = self.osdi_pin_stamp(index, x)?;
+        if !s
+            .pins
+            .iter()
+            .take(4)
+            .map(String::as_str)
+            .eq(["d", "g", "s", "b"])
+        {
+            return Err(error("expected OSDI MOS terminals"));
+        }
+        // The same left and right responses used for C give the Schur
+        // complement when applied to G. Tied terminals remain distinct.
+        let ext: Vec<_> = (0..s.pins.len()).collect();
+        let g = reduce(&s.g, s.g.clone(), &ext)?;
+        Ok((Self::osdi_pin_caps(s)?, g[1], g[0]))
+    }
+
+    pub fn osdi_caps(&self, index: usize, x: &[f64]) -> Result<TerminalCaps> {
+        Self::osdi_pin_caps(self.osdi_pin_stamp(index, x)?)
+    }
+
+    fn osdi_pin_caps(s: zams_osdi::PinStamp) -> Result<TerminalCaps> {
         let nodes = s
             .nodes
             .into_iter()
@@ -674,6 +728,24 @@ mod tests {
             reduce(&[0.], vec![-0.], &[0])?[0].to_bits(),
             (-0_f64).to_bits()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn schur_equilibration_preserves_both_responses_and_rejects_rank_loss() -> Result<()> {
+        // Changing the units of the first internal equation by 2^80
+        // leaves both external admittance coefficients unchanged. Its
+        // zero diagonal also forces a row interchange after scaling.
+        let h = 2_f64.powi(80);
+        let g = [0., -10., -19., -2. * h, 0., h, -8., 2., 3.];
+        let c = vec![1., 2., 3., 4. * h, 5. * h, 6. * h, 7., 8., 9.];
+        // [1,4/h,5] C [1,1,2]^T.
+        let result = reduce(&g, c.clone(), &[0])?[0];
+        assert!((result - (9. + 4. * 21. + 5. * 33.)).abs() < 1e-12);
+        for delta in [0., f64::EPSILON] {
+            let g = [0., 1., 2., 1., h, h, 2., 1., 1. + delta];
+            assert!(reduce(&g, c.clone(), &[0]).is_err());
+        }
         Ok(())
     }
 

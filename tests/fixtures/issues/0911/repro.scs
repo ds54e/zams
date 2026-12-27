@@ -1,0 +1,7 @@
+simulator lang=spectre
+v1 (in 0) vsource dc=1
+r1 (in o) resistor r=1k
+r2 (o 0) resistor r=1k
+t1 tran stop=1n step=1n
+simulator lang=spice
+.print tran v(in,o)

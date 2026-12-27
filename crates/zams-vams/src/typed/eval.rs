@@ -248,6 +248,10 @@ impl Unary {
                 word(x).map_or(f64::NAN, |n| f64::from(n.wrapping_neg())),
                 None,
             ),
+            Self::IntegerAbs => (
+                word(x).map_or(f64::NAN, |n| f64::from(n.wrapping_abs())),
+                None,
+            ),
             Self::Neg => (-x, Some(-1.)),
             Self::Exp => {
                 let y = x.exp();

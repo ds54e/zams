@@ -42,7 +42,7 @@ pub(super) const HELP: &str = "Carrier envelopes: zams rf --engine envlp or zams
   --fund HZ --harmonics K    Carrier grid (also accepts .hb FUND K).
   --dtau SEC                 Uniform spacing (at least two periods), or initial adaptive step.
   --adaptive --stop SEC      Advance to the exact stop time with charge LTE control.
-                             Defaults: dtau=2 carrier periods, min-step=dtau/64,
+                             Defaults: dtau=2 carrier periods, min-step=1e-6*dtau,
                              max-step=16*dtau, atol=1e-15, rtol=1e-3.
   --min-step SEC --max-step SEC --atol X --rtol X   Override adaptive controls.
   --pwl 'T,G;T,G;...'        Real piecewise-linear gain, or --pwl @FILE (T,G rows).
@@ -65,6 +65,7 @@ for harmonics 1..K in volts or amps. time_s is slow time in seconds.
                              point. Am lists input, output, gain and phase at each driven sample.
   --channel BW,OFFSET        Adjacent channel power (ACPR) in dBc. BW and OFFSET are in Hz and
                              must be multiples of 1/(N*dtau) for a power-of-two N samples.
+                             A bin centered on a channel edge contributes half its power.
   --skip N                   Exclude the first N samples from every metric (default 0).
   --max-evm PCT --max-acpr DBC   Exit 1 above an RMS EVM or worst-side ACPR limit.
 Metrics compare the probe's fundamental with the drive I+jQ on uniform samples. EVM removes
@@ -108,7 +109,9 @@ impl Mesh {
             stop,
             EnvelopeOptions {
                 initial_step: dt,
-                min_step: option("--min-step", card.and_then(|c| c.min_step))?.unwrap_or(dt / 64.),
+                // At a corner the first charge increment can be governed
+                // entirely by atol. Allow six decades of step refinement.
+                min_step: option("--min-step", card.and_then(|c| c.min_step))?.unwrap_or(dt * 1e-6),
                 max_step: max_step.unwrap_or(16. * dt),
                 atol: option("--atol", card.and_then(|c| c.atol))?.unwrap_or(1e-15),
                 rtol: option("--rtol", card.and_then(|c| c.rtol))?.unwrap_or(1e-3),
@@ -200,7 +203,16 @@ pub(super) fn run(
         if opt.max_step > 0. && (stop / opt.max_step).ceil() >= limit as f64 {
             return Err("adaptive envelope trace exceeds 256 MiB even at maximum step".into());
         }
-        let trace = circuit.hb_envelope_adaptive(fund, k, stop, &source, opt)?;
+        let trace = circuit
+            .hb_envelope_adaptive(fund, k, stop, &source, opt)
+            .map_err(|mut cause| {
+                if let zams_api::AmsError::ProtocolViolation(message) = &mut cause {
+                    if message.starts_with("adaptive HB envelope LTE ") {
+                        message.push_str(". Try decreasing --min-step or increasing --atol");
+                    }
+                }
+                cause
+            })?;
         let gains = trace
             .times
             .iter()

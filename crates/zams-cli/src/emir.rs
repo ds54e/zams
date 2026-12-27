@@ -304,7 +304,6 @@ struct SelfHeating {
     tcr: f64,
     rth: f64,
     limit: f64,
-    wires: std::ops::Range<usize>,
     samples: Vec<(f64, Solution)>,
 }
 
@@ -348,16 +347,36 @@ impl SelfHeating {
             tcr,
             rth,
             limit,
-            wires: 0..0,
             samples: Vec::new(),
         }))
     }
 
-    fn report(
+    // Use the same signed extraction-order currents for the forward check
+    // and its adjoint, including the actual TR-BDF2 stage solves.
+    fn sample(
+        &mut self,
+        time: f64,
+        x: &[f64],
+        traces: &[zams_solve::emir::WireTrace],
+        pad: zams_solve::Node,
+    ) {
+        self.samples.push((
+            time,
+            Solution {
+                voltage: Vec::new(),
+                currents: traces.iter().map(|t| t.dc(x, pad).0).collect(),
+                iterations: 0,
+                relative_residual: 0.,
+                relative_kcl: 0.,
+            },
+        ));
+    }
+
+    fn solve(
         &mut self,
         resistances: impl Iterator<Item = f64>,
+        tile_k: f64,
         workers: usize,
-        out: &mut String,
     ) -> Result<amg::EmirSelfHeatingReport> {
         let wires: Vec<_> = resistances
             .enumerate()
@@ -390,18 +409,22 @@ impl SelfHeating {
             c: if transient { Self::CAPACITY } else { 0. },
         };
         let thermal: Vec<_> = (0..ambient).map(|i| (i, ambient, shunt)).collect();
-        let report = amg::analyze_emir_self_heating(&wires, &self.samples, &thermal, workers)
-            .map_err(|e| crate::Exit::Exec.error(format!("--self-heating: {e}")))?;
+        let report = amg::analyze_emir_self_heating_at_tile(
+            &wires,
+            &self.samples,
+            &thermal,
+            tile_k,
+            workers,
+        )
+        .map_err(|e| crate::Exit::Exec.error(format!("--self-heating: {e}")))?;
         // The solver only returns a report after steady and transient feedback converge.
-        let (steady, peak) = thermal_maxima(&report.branches, wires.len())?;
-        write!(
-            out,
-            r#""self_heating":{{"max_delta_t_k":{steady},"peak_transient_delta_t_k":{},"converged":true,"violators":{:?}}},"#,
-            num(peak),
-            report.violators
-        )?;
+        thermal_maxima(&report.branches, wires.len())?;
         Ok(report)
     }
+}
+
+fn thermal_rise(b: &amg::EmirBranchReport) -> f64 {
+    b.delta_t_k.max(b.transient_peak_k.unwrap_or(0.))
 }
 
 fn thermal_maxima(
@@ -447,7 +470,6 @@ struct Grid {
     source_rate: f64,
     cycles: usize,
     residual: f64,
-    heating: Option<SelfHeating>,
 }
 
 impl Grid {
@@ -496,7 +518,6 @@ impl Grid {
             source_rate,
             cycles: 0,
             residual: 0.,
-            heating: None,
         })
     }
 
@@ -520,20 +541,6 @@ impl Grid {
         Ok(x)
     }
 
-    fn accept(&mut self, time: f64, mut x: Solution) -> Result<Vec<f64>> {
-        let voltage = std::mem::take(&mut x.voltage);
-        if let Some(h) = &mut self.heating {
-            // Keep extraction order, excluding host resistors and displacement currents.
-            x.currents = x
-                .currents
-                .get(h.wires.clone())
-                .ok_or("missing AMG wire currents")?
-                .to_vec();
-            h.samples.push((time, x));
-        }
-        Ok(voltage)
-    }
-
     fn dc(&mut self, c: &Circuit, transient: bool) -> Result<Vec<f64>> {
         // The DC bias can differ from the outgoing waveform at t=0.
         let mut zero = c.initial();
@@ -544,7 +551,7 @@ impl Grid {
             return Err("AMG needs a continuous start from DC. Use --solver direct".into());
         }
         let x = self.solve(0., &b, &zero, 1e-12)?;
-        self.accept(0., x)
+        Ok(x.voltage)
     }
 
     fn step(
@@ -612,8 +619,8 @@ impl Grid {
                 end,
                 first: first.clone(),
                 middle: GAMMA,
-                stage: self.accept(tm, stage)?,
-                last: self.accept(end, last)?.into(),
+                stage: stage.voltage,
+                last: last.voltage.into(),
                 method: Method::TrBdf2,
             });
         }
@@ -667,7 +674,7 @@ fn analyze(
     let input = |key: &str| flags.get(key).map(|s| crate::number(key, s)).transpose();
     let rth = input("--rth-wire")?;
     let tile = input("--tile-k")?.unwrap_or(0.);
-    if tile < 0. {
+    if !tile.is_finite() || tile < 0. {
         return Err("--tile-k must be a nonnegative temperature rise above ambient".into());
     }
     let tc = input("--tc1")?.unwrap_or(0.);
@@ -680,7 +687,7 @@ fn analyze(
     let mut c = deck.finish_circuit(builder)?;
     let thermal_limit = heating.as_ref().map(|h| h.limit);
     let mut adjoint = if flags.contains_key("--sens") {
-        Some(sens::Analysis::new(&deck, &c, budget, heating.take())?)
+        Some(sens::Analysis::new(&deck, &c, budget)?)
     } else {
         None
     };
@@ -725,15 +732,6 @@ fn analyze(
         .collect();
     if records.is_empty() {
         return Err("no resistor records".into());
-    }
-    if let (Some(g), Some(mut h)) = (&mut grid, heating) {
-        h.wires = deck
-            .rc_range
-            .get()
-            .filter(|r| r.len() == records.len())
-            .ok_or("AMG resistor stamps do not match extraction")?
-            .clone();
-        g.heating = Some(h);
     }
     let pad = c
         .node(flags.get("--pad").ok_or("missing --pad")?)
@@ -791,6 +789,9 @@ fn analyze(
         })
         .collect::<Result<_>>()?;
     let mut uncertainty = vec![[0.; 3]; traces.len()];
+    let mut thermal = None;
+    let mut thermal_error = vec![0.; if heating.is_some() { traces.len() } else { 0 }];
+    let wire_resistances = || records.iter().map(|(r, _)| r.nominal_value);
     let mut gamma = 0;
     let mut bounce = 0_f64;
     let mut resolved = false;
@@ -844,9 +845,11 @@ fn analyze(
             let x = g.dc(&c, true)?;
             initial = Some((g, Arc::<[f64]>::from(x)));
         }
-        let refinement = c.peak_refinement();
-        // Halve the *observed* maximum step, since a source bandwidth
-        // cap can be much smaller than the deck's requested print step.
+        let refinement = c.emir_peak_refinement();
+        // A global maximum step can shrink repeatedly without changing any
+        // samples near an edge. Bisect each original accepted interval, keeping
+        // the adaptive controller free to insert further steps if needed.
+        let mut mesh = vec![0.];
         let empty = traces.clone();
         let mut previous = vec![[0.; 3]; traces.len()];
         let mut straddles = vec![false; traces.len()];
@@ -857,11 +860,11 @@ fn analyze(
             if let Some(a) = &mut adjoint {
                 a.steps.clear();
             }
+            if let Some(h) = &mut heating {
+                h.samples.clear();
+            }
             let mut sim;
             let mut engine = if let Some((g, x)) = &mut initial {
-                if let Some(h) = &mut g.heating {
-                    h.samples.truncate(1); // Keep DC and replace the coarser trajectory.
-                }
                 Engine::Amg(g, x.clone(), config.initial_step.min(config.max_step))
             } else {
                 sim = crate::sim::start_transient(&deck, c.clone(), config.clone(), &resistances)?;
@@ -894,21 +897,34 @@ fn analyze(
             }
             let mut steps = 0;
             resolved = stop > 0.;
-            let mut widest = 0_f64;
             let mut time = 0.;
+            let divisions = 1usize << level;
+            let mut interval = 0;
+            let mut part = 1;
             while time < stop {
                 steps += 1;
+                let limit = if level == 0 {
+                    stop
+                } else {
+                    let start = mesh[interval];
+                    let end = mesh[interval + 1];
+                    if part == divisions {
+                        end
+                    } else {
+                        start + (end - start) * (part as f64 / divisions as f64)
+                    }
+                };
                 let (step, right) = match &mut engine {
                     Engine::Direct(sim) => {
                         resolved &= sim.emir_time_resolved();
-                        let (step, _) = sim.step(sim.emir_step_limit(stop))?;
+                        let (step, _) = sim.step(sim.emir_step_limit(limit))?;
                         resistances.check_endpoint(sim, &step)?;
                         gamma = gamma.max(sim.stats.last_linear.gamma_dim);
                         time = sim.time;
                         (step, &sim.x)
                     }
                     Engine::Amg(g, x, dt) => {
-                        let step = g.step(&c, &config, time, stop, x, dt)?;
+                        let step = g.step(&c, &config, time, limit, x, dt)?;
                         // Both stages and the curvature test passed. A forced
                         // corner can still leave less than a resolvable step.
                         let h = step.end - step.start;
@@ -919,7 +935,25 @@ fn analyze(
                         (step, &*x)
                     }
                 };
-                widest = widest.max(step.end - step.start);
+                if level == 0 && resolved {
+                    mesh.push(time);
+                } else if time == limit {
+                    if part == divisions {
+                        interval += 1;
+                        part = 1;
+                    } else {
+                        part += 1;
+                    }
+                }
+                if let Some(h) = &mut heating {
+                    if h.samples.is_empty() {
+                        h.sample(0., &step.first, &traces, pad);
+                    }
+                    if step.method == Method::TrBdf2 {
+                        h.sample(step.time_at(step.middle), &step.stage, &traces, pad);
+                    }
+                    h.sample(step.end, &step.last, &traces, pad);
+                }
                 if constant {
                     constant = step.first == step.last
                         && step.first == *right
@@ -982,19 +1016,38 @@ fn analyze(
                     == Status::Inconclusive;
                 previous[i] = now;
             }
+            if let Some(h) = &mut heating {
+                let report = h.solve(wire_resistances(), tile, workers)?;
+                if let Some(prior) = &thermal {
+                    for (i, b) in report.branches.iter().enumerate() {
+                        let old = thermal_branch(prior, i)?;
+                        // Thermal feedback convergence is independent of the
+                        // first-order time integration error. Track both rises.
+                        let change = (b.delta_t_k - old.delta_t_k).abs().max(
+                            (b.transient_peak_k.unwrap_or(0.) - old.transient_peak_k.unwrap_or(0.))
+                                .abs(),
+                        );
+                        thermal_error[i] = amg_finite(4. * change, "thermal refinement error")?;
+                        straddles[i] |= current_verdict(thermal_rise(b), h.limit, thermal_error[i])
+                            == Status::Inconclusive;
+                    }
+                }
+                thermal = Some(report);
+            }
             if !resolved || level >= 2 && !straddles.contains(&true) {
                 break;
             }
-            let next = 0.5 * widest.min(config.max_step);
-            if next < config.min_step || next <= 0. {
+            if mesh.windows(2).any(|w| {
+                let half = (w[1] - w[0]) / (2 * divisions) as f64;
+                half < config.min_step || half < 2. * (w[1].next_up() - w[1])
+            }) {
                 if level == 0 {
                     resolved = false;
                     uncertainty.fill([f64::INFINITY; 3]);
+                    thermal_error.fill(f64::INFINITY);
                 }
                 break;
             }
-            config.max_step = next;
-            config.initial_step = config.initial_step.min(next);
         }
         // A limit overlap affects the aggregate and the wire whose
         // interval straddles the limit. Other wires keep their own bounds.
@@ -1016,17 +1069,16 @@ fn analyze(
         bounce = zams_solve::voltage(&x, ground).abs();
         dc = Some(x);
     }
-    let mut thermal = None;
+    if let (Some(h), Some(x)) = (&mut heating, &dc) {
+        h.sample(0., x, &traces, pad);
+        thermal = Some(h.solve(wire_resistances(), tile, workers)?);
+    }
     let gamma = if let Some(g) = grid {
         write!(
             out,
             r#""solver":"amg","amg_stats":{{"v_cycles":{},"max_relative_residual":{}}},"#,
             g.cycles, g.residual
         )?;
-        if let Some(mut h) = g.heating {
-            let resistances = records.iter().map(|(r, _)| r.nominal_value);
-            thermal = Some(h.report(resistances, workers, &mut out)?);
-        }
         // gamma_dim measures a direct LU partition border.
         "null".to_owned()
     } else if pdn.is_some() {
@@ -1034,6 +1086,19 @@ fn analyze(
     } else {
         gamma.to_string()
     };
+    if let (Some(h), Some(report)) = (&heating, &mut thermal) {
+        let (steady, peak) = thermal_maxima(&report.branches, records.len())?;
+        report.violators.retain(|&i| {
+            current_verdict(thermal_rise(&report.branches[i]), h.limit, thermal_error[i])
+                == Status::Fail
+        });
+        write!(
+            out,
+            r#""self_heating":{{"max_delta_t_k":{steady},"peak_transient_delta_t_k":{},"converged":true,"violators":{:?}}},"#,
+            num(peak),
+            report.violators
+        )?;
+    }
     let mut human = String::new();
     if let Some(a) = adjoint {
         let grid = sens::Grid {
@@ -1052,7 +1117,7 @@ fn analyze(
             traces: &traces,
             dc: dc.as_deref(),
         };
-        (thermal, human) = a.report(grid, &mut out)?;
+        human = a.report(grid, heating.as_ref().zip(thermal.as_ref()), &mut out)?;
     }
     write!(
         out,
@@ -1079,12 +1144,12 @@ fn analyze(
             .as_ref()
             .map(|report| thermal_branch(report, idx))
             .transpose()?;
-        let dt = rms
+        let one_way = rms
             .zip(rth)
-            .map(|(i, k)| tile + i * i * r * (1. + tc * tile) * k)
-            .or_else(|| branch.map(|b| b.delta_t_k));
+            .map(|(i, k)| tile + i * i * r * (1. + tc * tile) * k);
+        let dt = branch.map(|b| b.delta_t_k).or(one_way);
         if use_amg {
-            for value in [avg, rms, peak, drop, dt].into_iter().flatten() {
+            for value in [avg, rms, peak, drop, dt, one_way].into_iter().flatten() {
                 amg_finite(value, "segment result")?;
             }
         }
@@ -1101,8 +1166,10 @@ fn analyze(
             && bounce.is_finite()
             && dt.is_none_or(f64::is_finite);
         let mut s = interval_verdict([avg, rms, peak], max, valid, uncertainty[idx]);
-        if !branch.is_none_or(|b| b.utilization[3] <= 1.) {
-            s = Status::Fail;
+        let rise = branch.map(thermal_rise);
+        let rise_error = thermal_error.get(idx).copied().unwrap_or_default();
+        if let Some((t, limit)) = rise.zip(thermal_limit) {
+            s = combine(s, current_verdict(t, limit, rise_error));
         }
         status = combine(status, s);
         if matches!(s, Status::Unknown | Status::Inconclusive) {
@@ -1120,13 +1187,12 @@ fn analyze(
             }
         } else if s == Status::Fail {
             let site = location.text();
-            let rise = branch.map(|b| b.delta_t_k.max(b.transient_peak_k.unwrap_or(0.)));
             for (((metric, current), limit), delta) in ["avg", "rms", "peak"]
                 .into_iter()
                 .zip([avg, rms, peak])
                 .zip(max)
                 .zip(uncertainty[idx])
-                .chain([((("delta_t", rise), thermal_limit), 0.)])
+                .chain([((("delta_t", rise), thermal_limit), rise_error)])
             {
                 let Some((i, l)) = current.zip(limit) else {
                     continue;
@@ -1171,7 +1237,7 @@ fn analyze(
         }
         write!(
             out,
-            r#"{{"net":{},"segment_id":{},"line":{},"layer":{},"width_m":{},"length_m":{},"r_ohm":{},"i_avg_a":{},"i_rms_a":{},"i_peak_a":{},"v_drop_v":{},"delta_t_k":{},"status":"{}",{},"nodes":{}}}"#,
+            r#"{{"net":{},"segment_id":{},"line":{},"layer":{},"width_m":{},"length_m":{},"r_ohm":{},"i_avg_a":{},"i_rms_a":{},"i_peak_a":{},"v_drop_v":{},"delta_t_k":{},"status":"{}",{},"nodes":{}"#,
             quoted(&seg.net_name),
             quoted(&seg.segment_id),
             seg.line,
@@ -1192,6 +1258,10 @@ fn analyze(
             location.fields(),
             rc.terminal_locations(seg)
         )?;
+        if let (Some(_), Some(estimate)) = (branch, one_way) {
+            write!(out, r#","one_way_delta_t_k":{estimate}"#)?;
+        }
+        out.push('}');
     }
     out.push_str("]}");
     if !human.is_empty() {
@@ -1250,8 +1320,8 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
   --spef, --dspf   Aliases for --parasitics FILE
   --ground NODE    Measure ground bounce at NODE relative to 0
   --rth-wire K/W   Report one-way Joule temperature rise (also --wire-rth)
-  --tile-k K       Tile rise above ambient (default 0)
-  --tc1 1/K        Correct wire resistance at tile temperature for heating only
+  --tile-k K       Tile rise above ambient for one-way and self-heating estimates (default 0)
+  --tc1 1/K        Correct wire resistance at tile temperature for --rth-wire
   --thermal-audit  Polish DC and check native device power balance
   --osdi FILE      Load a trusted model library
   --threads N      Solver workers (default 20)
@@ -1262,7 +1332,7 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
                    converged covers the steady solve and all transient steps
   --tcr 1/K        Self-heating resistance coefficient (default 0.0039)
   --rth-ambient K/W  Thermal resistance per wire to ambient (default 100)
-  --max-delta-t K  Limit on steady and transient rise (default 10)
+  --max-delta-t K  Limit on steady and transient rise including --tile-k (default 10)
 {}
   --reduction none Preserve original segments (only supported mode)
   --peak-basis refined  Grade observed nonlinear peaks without certifying time resolution

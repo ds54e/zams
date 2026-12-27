@@ -146,12 +146,47 @@ fn mean_step(pole: C, t: f64) -> C {
     }
 }
 
-/// Closed-form step response of a stable pole-residue macromodel.
+/// Closed-form step response of a stable macromodel.
 #[derive(Clone, Debug)]
 pub struct StepKernel {
     modes: Vec<Mode>,
     feedthrough: f64,
     delay: f64,
+    echoes: Option<Echoes>,
+}
+
+// Each round trip multiplies the remaining step error by rho². For a
+// through path the first step is 1-rho² and the final value is one. For
+// a reflection the first step is rho and the final value is zero.
+#[derive(Clone, Copy, Debug)]
+struct Echoes {
+    period: f64,
+    ratio: f64,
+    dc: f64,
+}
+
+impl Echoes {
+    fn decay(self, t: f64) -> f64 {
+        self.ratio.powf((t / self.period).floor())
+    }
+
+    // Average the geometric staircase over the ramp window. Sum whole
+    // round trips analytically between its two partial end intervals.
+    fn mean_decay(self, end: f64, duration: f64) -> f64 {
+        let cycles = end / self.period;
+        if !cycles.is_finite() {
+            return 0.;
+        }
+        let last = cycles.floor();
+        let right = (cycles.fract() * self.period).min(duration);
+        let rest = (duration - right) / self.period;
+        let whole = rest.floor().min(last);
+        let left = (duration - right - whole * self.period).max(0.);
+        let sum = (1. - self.ratio.powf(whole)) / (1. - self.ratio);
+        self.ratio.powf((last - whole - 1.).max(0.)) * (left / duration)
+            + self.ratio.powf(last - whole) * (sum * self.period / duration)
+            + self.ratio.powf(last) * (right / duration)
+    }
 }
 
 /// Minimum allowed decay rate `−Re(pole)`. Poles closer to the imaginary axis
@@ -203,11 +238,15 @@ impl StepKernel {
             modes,
             feedthrough,
             delay,
+            echoes: None,
         })
     }
 
     /// DC gain `H(0) = d − Σ r/p`, counting conjugate pairs twice.
     pub fn dc_gain(&self) -> f64 {
+        if let Some(echoes) = self.echoes {
+            return echoes.dc;
+        }
         let mut dc = self.feedthrough;
         for mode in &self.modes {
             match *mode {
@@ -235,6 +274,9 @@ impl StepKernel {
         let tau = t - self.delay;
         if tau < 0.0 {
             return Ok(0.0);
+        }
+        if let Some(echoes) = self.echoes {
+            return Ok(echoes.dc + (self.feedthrough - echoes.dc) * echoes.decay(tau));
         }
         let mut y = self.feedthrough;
         for mode in &self.modes {
@@ -267,6 +309,10 @@ impl StepKernel {
         let duration = tau.min(tr);
         let fraction = duration / tr;
         let age = tau - duration;
+        if let Some(echoes) = self.echoes {
+            let mean = echoes.mean_decay(tau, duration);
+            return checked_sample(fraction * (echoes.dc + (self.feedthrough - echoes.dc) * mean));
+        }
         // Average the step over [age, tau] using K(age + u) =
         // K(age) + exp(p·age) K(u). This keeps the rise interval even
         // when subtracting tr from tau rounds back to tau.
@@ -332,6 +378,15 @@ impl StepKernel {
         if age.is_nan() || age < 0.0 {
             return f64::INFINITY;
         }
+        if let Some(echoes) = self.echoes {
+            let bound = (self.feedthrough - echoes.dc).abs() * echoes.decay(age);
+            // Each round-trip interval contains at most ceil(period/ui) samples.
+            return if sum {
+                bound * (echoes.period / ui).ceil() / (1. - echoes.ratio)
+            } else {
+                bound
+            };
+        }
         // Past both edges a mode contributes r·K(ui)·exp(p·τ), averaged over
         // a rise interval that starts no earlier than `age`.
         let bound = |pole: C, residue: C, copies: f64| {
@@ -369,7 +424,7 @@ impl StepKernel {
             return Err(error("step kernel: invalid bit parameters"));
         }
         // An ideal through path has a flat top between the two corners.
-        if self.modes.is_empty() {
+        if self.modes.is_empty() && self.echoes.is_none() {
             if self.feedthrough <= 0. {
                 // Match the first grid point (delay + 0), including signed zero.
                 return Ok((self.delay + 0., 0.));
@@ -377,18 +432,30 @@ impl StepKernel {
             let t = self.delay + 0.5 * ui + 0.5 * rise;
             return Ok((t, self.bit(t, ui, rise)?));
         }
-        // Resolve fast ringing even when an integer number of cycles fits
-        // between successive points on the nominal 64-sample UI grid.
+        // A port capacitance can give the passivity correction a very fast
+        // real pole. Its exponential is local to each ramp corner. Sample
+        // those transients separately when that costs less than even one
+        // UI on the uniform grid. Use the same eight points per time constant
+        // through the cutoff in real_kernel. Keep oscillatory poles on the
+        // full grid so fast ringing cannot alias away.
+        const LOCAL_STEPS: usize = 8 * 40;
+        const CORNER_SAMPLES: usize = 4 * (LOCAL_STEPS + 1);
+        let mut local = Vec::new();
         let fastest = self
             .modes
             .iter()
             .map(|mode| match mode {
+                Mode::Real { pole, .. } if 8. * (-pole * ui) > CORNER_SAMPLES as f64 => {
+                    local.push(-0.125 / pole);
+                    0.
+                }
                 Mode::Real { pole, .. } => -pole,
                 Mode::ConjugatePair { pole, .. } => pole.abs(),
             })
             .fold(0., f64::max);
         let steps = (8. * (fastest * ui)).ceil().max(64.) as usize;
-        if steps >= MAX_STEPS || self.delay + ui <= self.delay {
+        let budget = MAX_STEPS.saturating_sub(local.len().saturating_mul(CORNER_SAMPLES));
+        if steps >= budget || self.delay + ui <= self.delay {
             return Err(error(
                 "step kernel: cannot resolve bit response within sample budget",
             ));
@@ -396,7 +463,7 @@ impl StepKernel {
         let at = |i: f64| self.delay + i / steps as f64 * ui;
         let (mut first, mut last, mut best) = (0, 0, 0.0_f64);
         let mut settled = false;
-        for i in 0..MAX_STEPS {
+        for i in 0..budget {
             let t = at(i as f64);
             if i % steps == 0 && self.bit_envelope(t, ui, rise, false) <= best.max(1e-12) {
                 settled = true;
@@ -429,6 +496,19 @@ impl StepKernel {
                 last = first;
             }
         }
+        let mut stride = ui / steps as f64;
+        for dt in local {
+            for corner in [0., rise, ui, ui + rise] {
+                for i in 0..=LOCAL_STEPS {
+                    let t = self.delay + corner + i as f64 * dt;
+                    let y = self.bit(t, ui, rise)?;
+                    if y > best * (1. + 1e-12) {
+                        (center, best, stride) = (t, y, dt);
+                        last = first;
+                    }
+                }
+            }
+        }
         if first != last && best > 0. {
             let t = at((first + last) as f64 / 2.0);
             let y = self.bit(t, ui, rise)?;
@@ -438,7 +518,6 @@ impl StepKernel {
         }
         // Golden-section refinement between the neighboring grid points.
         let golden = (5.0_f64.sqrt() - 1.0) / 2.0;
-        let stride = ui / steps as f64;
         let (mut lo, mut hi) = (center - stride, center + stride);
         let mut peak = (center, best);
         for _ in 0..40 {
@@ -517,15 +596,30 @@ pub fn peak_distortion(h: &[f64], cursor: usize) -> f64 {
 
 impl super::PassiveModel {
     /// Step kernel of scattering entry `S[output, input]` (zero-based) of a
-    /// rational realization. The reference-plane delays of both ports become
-    /// the kernel delay. Distributed and through-line models have no finite
-    /// pole-residue form and are rejected.
+    /// rational realization or a fitted lossless line. For rational models
+    /// the reference-plane delays of both ports become the kernel delay.
     pub fn step_kernel(&self, output: usize, input: usize) -> Result<StepKernel> {
         let n = self.ports();
         if output >= n || input >= n {
             return Err(error(
                 "step kernel: scattering entry outside the port range",
             ));
+        }
+        if let Some(line) = self.through {
+            if self.rlgc.is_none() && self.modes.is_empty() && self.direct == [0., 1., 1., 0.] {
+                let ratio = line.mismatch * line.mismatch;
+                let through = output != input;
+                return Ok(StepKernel {
+                    modes: vec![],
+                    feedthrough: if through { 1. - ratio } else { line.mismatch },
+                    delay: if through { line.td } else { 0. },
+                    echoes: Some(Echoes {
+                        period: 2. * line.td,
+                        ratio,
+                        dc: f64::from(through),
+                    }),
+                });
+            }
         }
         if self.through.is_some() || self.rlgc.is_some() {
             return Err(error(

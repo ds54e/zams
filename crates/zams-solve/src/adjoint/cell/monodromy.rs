@@ -48,6 +48,8 @@ struct TangentStep {
 struct Jump {
     t: f64,
     flow_row: Vec<Option<usize>>,
+    // Differential rows in the extra block for a source-constrained jump.
+    rate_rows: Vec<usize>,
     corrections: Vec<(usize, Vec<f64>, Vec<f64>)>,
     lu: GpLu,
     charge: Matrix,
@@ -310,6 +312,80 @@ impl TangentStage {
 }
 
 impl Jump {
+    // P = [Q_d; F_a] can leave a source current undetermined. Recover it
+    // from the outgoing DAE F_d x + Q_d x' = b_d and F_a x' = b'_a. This
+    // form requires constant storage Jacobians within each switch mode.
+    fn constrained_projection(
+        c: &Circuit,
+        point: &Point,
+        projection: &Matrix,
+        rows: &[usize],
+    ) -> Result<Matrix> {
+        if c.traits().nl_charge {
+            return Err(CellError::SingularProjection);
+        }
+        let n = projection.dim();
+        let (flow, _) = c.transient_jacobians(point.t, &point.x)?;
+        let mut system = Matrix::new(2 * n);
+        let mut branches = vec![Vec::new(); n];
+        let mut stored = vec![false; n];
+        for i in 0..n {
+            for &(j, a) in projection.row(i) {
+                system.add(i, j, a);
+                system.add(n + i, n + j, a);
+                if c.source_branch(j) && a != 0. {
+                    branches[j].push((i, a));
+                }
+            }
+        }
+        for &i in rows {
+            stored[i] = true;
+            for &(j, a) in flow.row(i) {
+                system.add(n + i, j, a);
+                if c.source_branch(j) && a != 0. {
+                    branches[j].push((i, a));
+                }
+            }
+        }
+
+        // Eliminate ideal branch currents along chains of algebraic KCL
+        // rows. A path between two stored nodes (or ground) has no pivot
+        // in P. Use its free current-rate slot for the source impulse in
+        // the two charge rows. Their sum is then conserved across a probe.
+        let ground = n;
+        let mut parent: Vec<_> = (0..=ground).collect();
+        for (j, pins) in branches.iter().enumerate() {
+            let (p, m) = match *pins.as_slice() {
+                [(p, a)] if a.abs() == 1. => (p, ground),
+                [(p, a), (m, b)] if a.abs() == 1. && a == -b => (p, m),
+                _ => continue,
+            };
+            if c.source_branch(p) || (m != ground && c.source_branch(m)) {
+                continue;
+            }
+            let [p, m] = [p, m].map(|mut i| {
+                while parent[i] != i {
+                    parent[i] = parent[parent[i]];
+                    i = parent[i];
+                }
+                i
+            });
+            if p != ground && !stored[p] {
+                parent[p] = m;
+            } else if m != ground && !stored[m] {
+                parent[m] = p;
+            } else {
+                if p != ground {
+                    system.add(p, n + j, 1.);
+                }
+                if m != ground {
+                    system.add(m, n + j, -1.);
+                }
+            }
+        }
+        Ok(system)
+    }
+
     fn build(
         pre: &Segment,
         post: &Segment,
@@ -356,6 +432,17 @@ impl Jump {
                 }
             }
         }
+        let (lu, rate_rows) = match pool.factor_matrix(&projection) {
+            Ok(lu) => (lu, Vec::new()),
+            Err(_) if phases.is_none() => {
+                let system = Self::constrained_projection(c, right, &projection, &rows)?;
+                let lu = pool
+                    .factor_matrix(&system)
+                    .map_err(|_| CellError::SingularProjection)?;
+                (lu, rows.clone())
+            }
+            Err(_) => return Err(CellError::SingularProjection),
+        };
         let h = left.t
             - pre
                 .steps
@@ -376,6 +463,12 @@ impl Jump {
                     time[*row] += ft[i];
                 }
             }
+            if !rate_rows.is_empty() {
+                time.resize(2 * n, 0.);
+                for &i in &rate_rows {
+                    time[n + i] = ft[i];
+                }
+            }
         }
         let mut ramps = vec![];
         ramp_columns(post, right.t, h, 1., &mut ramps);
@@ -386,6 +479,7 @@ impl Jump {
         Ok(Self {
             t: right.t,
             flow_row,
+            rate_rows,
             corrections: pre
                 .steps
                 .last()
@@ -401,9 +495,7 @@ impl Jump {
                     Some((tie.event, delta, change.clone()))
                 })
                 .collect(),
-            lu: pool
-                .factor_matrix(&projection)
-                .map_err(|_| CellError::SingularProjection)?,
+            lu,
             charge,
             time,
             ramps,
@@ -537,6 +629,10 @@ impl Monodromy {
                     for (dst, value) in rhs.iter_mut().zip(jump.charge.product_rows(x)) {
                         *dst = value;
                     }
+                    if !jump.rate_rows.is_empty() {
+                        rhs.resize(2 * self.n, 0.);
+                        work.resize(rhs.len(), 0.);
+                    }
                     subtract_scaled(rhs, &jump.time, time);
                     for &(row, event, a) in &jump.ramps {
                         rhs[row] -= a * events[event];
@@ -546,7 +642,13 @@ impl Monodromy {
                         for (row, &b) in jump.flow_row.iter().zip(tone.drive) {
                             if let Some(i) = row {
                                 rhs[*i] += tone.part(z * b);
+                                if !jump.rate_rows.is_empty() {
+                                    rhs[self.n + i] += tone.part(z * b * Z::new(0., TAU * tone.hz));
+                                }
                             }
+                        }
+                        for &i in &jump.rate_rows {
+                            rhs[self.n + i] += tone.part(z * tone.drive[i]);
                         }
                     }
                     for (event, flow, change) in &jump.corrections {
@@ -561,6 +663,8 @@ impl Monodromy {
                     }
                     jump.lu.solve(rhs, &mut work);
                     check_tangent(rhs, "non-finite Floquet tangent")?;
+                    rhs.truncate(self.n);
+                    work.truncate(self.n);
                     std::mem::swap(x, rhs);
                 }
             };
@@ -588,9 +692,15 @@ impl Monodromy {
             let [x, pre, _] = &mut states;
             match op {
                 Op::Jump(jump) => {
+                    if !jump.rate_rows.is_empty() {
+                        x.resize(2 * self.n, 0.);
+                        work.resize(x.len(), 0.);
+                    }
                     jump.lu.solve_transpose(x, &mut work);
                     check_tangent(x, "non-finite transposed monodromy")?;
                     time -= dot(x, &jump.time);
+                    x.truncate(self.n);
+                    work.truncate(self.n);
                     for &(row, event, a) in &jump.ramps {
                         events[event] -= a * x[row];
                     }

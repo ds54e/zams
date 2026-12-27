@@ -100,6 +100,9 @@ impl Entry {
             Some(s) if s.contains("NPORT_NON_PASSIVE") => {
                 "Check port references and replace the active network with passive data."
             }
+            Some(s) if s.contains("missing diode node") => {
+                "Supply both diode terminals before the model name, for example D1 out 0 dm."
+            }
             Some(s) if s.contains("model") || s.contains("OSDI") => {
                 "Check the model type and parameters or install the matching OSDI provider."
             }
@@ -244,6 +247,25 @@ fn validate_outputs(
 // Reconcile the original logical cards with the final report.
 // Generated devices may share one source location (e.g. LTspice ESR).
 type Sites = BTreeSet<crate::cards::IncludeSite>;
+// A scripted HSPICE sweep can bind its control vectors only after the
+// planner has expanded table rows and lowered the analysis modifiers.
+pub(crate) struct ControlChecks {
+    declarations: inventory::Declarations,
+    program: Vec<(SourceLine, String)>,
+    scheduled: Vec<crate::cards::Analysis>,
+}
+
+impl ControlChecks {
+    pub(crate) fn check(
+        &self,
+        deck: &deck::LoadedDeck,
+        circuit: &zams_solve::Circuit,
+    ) -> Result<()> {
+        self.declarations
+            .check_control(&self.program, &self.scheduled, deck, circuit)
+    }
+}
+
 fn evaluate(
     path: &Path,
     src: &str,
@@ -273,7 +295,7 @@ fn evaluate(
     let mut cards = crate::cards::Cards {
         stream_rc: true,
         analysis: analysis.map(str::to_owned),
-        periodic_stb: mode == Some("pstb"),
+        force_waveform: mode == Some("pstb"),
         ..Default::default()
     };
     cards.invocation.command = Some("compat");
@@ -313,13 +335,16 @@ fn evaluate(
         } else {
             spice
         };
-        let card = Card {
+        let mut card = Card {
             spice,
             line: SpiceLine {
                 text: text.into(),
                 source,
             },
         };
+        // Check model positions on the same terminal layout as elaboration,
+        // while reporting the user's original spelling.
+        let normalized = spice && crate::cards::normalize_spice_header(&mut card.line.text);
         let line = &card.line;
         let Some(origin) = &line.source else { continue };
         sites.insert((origin.file.clone(), origin.line));
@@ -340,14 +365,13 @@ fn evaluate(
         }
         // The sweep reader validates column names and row values. They
         // are data, even when a value happens to spell a device master.
-        let table_row = !card.spice && in_table;
-        if !card.spice {
-            in_table = if in_table {
-                text.trim() != "}"
-            } else {
-                crate::cards::vocabulary::table_header(text)
-            };
-        }
+        let table_row = in_table;
+        in_table = match (card.spice, in_table) {
+            (true, false) => cmd == ".data",
+            (true, true) => cmd != ".enddata",
+            (false, false) => crate::cards::vocabulary::table_header(text),
+            (false, true) => text.trim() != "}",
+        };
         let mut issue = match cmd.as_str() {
             _ if table_row => None,
             ".probe" | ".save" | ".print" | ".ic" | ".nodeset" | ".four" | ".meas" | ".measure" => {
@@ -384,7 +408,11 @@ fn evaluate(
         }
         entries.push(Entry {
             origin: origin.clone(),
-            card: card.line.text,
+            card: if normalized {
+                text.into()
+            } else {
+                card.line.text
+            },
             issue,
         });
     }
@@ -398,12 +426,19 @@ fn evaluate(
         crate::batch_plan::select_control(&mut cards)?;
     }
     use crate::cards::{Analysis, Directive};
+    let controls = controls.map(|declarations| ControlChecks {
+        declarations,
+        program: cards.control.program.clone(),
+        scheduled: cards.spectre_batch.iter().map(|a| a.kind).collect(),
+    });
+    if batch && cards.lines.iter().any(|line| has_batch_sweep(&line.text)) {
+        return crate::batch_plan::validate(cards, path, controls);
+    }
     // A flat deck can be checked at the original card sites before the
     // batch planner filters outputs by analysis. Multi-analysis decks need
     // the planner to separate their independent requests first.
     let mut analyses = 0;
     let needs_plan = !cards.spectre_batch.is_empty()
-        || !cards.structural_analyses.is_empty()
         || cards
             .lines
             .iter()
@@ -415,19 +450,28 @@ fn evaluate(
                     analyses > 1
                 }
                 Directive::Run | Directive::Reject => true,
-                _ => crate::cards::split(&line.text)
-                    .0
-                    .eq_ignore_ascii_case(".assert"),
+                _ => matches!(
+                    crate::cards::lowercase(split(&line.text).0).as_ref(),
+                    ".assert" | ".biaschk"
+                ),
             });
     if batch && cards.control.program.is_empty() && needs_plan {
-        return crate::batch_plan::validate(cards, path);
+        return crate::batch_plan::validate(cards, path, None);
     }
     // Collect independent errors from flat SPICE decks. Recovery uses only
     // this in-memory inventory. Never run or publish a repaired deck.
     loop {
         let mut validate = || -> Result<()> {
+            // Mixed programs keep the circuit in the individual analysis
+            // templates. Use one for the inventory checks before walking
+            // the complete dispatch table below.
+            let circuit_cards = cards
+                .spectre_batch
+                .iter()
+                .find_map(|a| a.point.as_deref())
+                .unwrap_or(&cards);
             let plan = deck::DeckPlan::with_grid_ledger(
-                &cards,
+                circuit_cards,
                 flags,
                 None,
                 None,
@@ -445,8 +489,8 @@ fn evaluate(
                 }
                 plan.validate_models(i, &point)?;
                 let circuit = point.circuit()?;
-                if let Some(declarations) = &controls {
-                    declarations.check_control(&cards.control.program, &point, &circuit)?;
+                if let Some(checks) = &controls {
+                    checks.check(&point, &circuit)?;
                 }
                 let channel =
                     !point.nports.is_empty() && matches!(mode, Some("pss" | "pac" | "pnoise"));
@@ -588,9 +632,24 @@ fn evaluate(
     // Keep the per-card diagnostics above for programs and implicit OP
     // decks, then require the same schedulable plan as direct execution.
     if batch {
-        crate::batch_plan::validate(cards, path)?;
+        crate::batch_plan::validate(cards, path, None)?;
     }
     Ok(())
+}
+
+fn has_batch_sweep(text: &str) -> bool {
+    let (cmd, args) = split(text);
+    cmd.eq_ignore_ascii_case(".data")
+        || (args.contains('=')
+            && matches!(
+                crate::cards::Directive::line(text),
+                crate::cards::Directive::Execute(_)
+            )
+            && front::comma_fields(args).is_ok_and(|fields| {
+                front::parameters::assignment_keys(&fields).any(|(_, key)| {
+                    key.eq_ignore_ascii_case("monte") || key.eq_ignore_ascii_case("optimize")
+                })
+            }))
 }
 
 // The frontend also reports errors that arise before a Cards object exists,

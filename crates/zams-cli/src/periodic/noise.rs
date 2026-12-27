@@ -1,7 +1,7 @@
 //! Recover independent source densities on the transient orbit. Native noise
 //! probes have private arenas so evaluating a density cannot move the orbit.
 use super::{node, scalar, Circuit, Extra, LoadedDeck, Node, Result, GROUND};
-use crate::deck::TypedNoise;
+use crate::deck::{Contributor, TypedNoise};
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use zams_osdi::{abi, OsdiArena};
@@ -183,36 +183,6 @@ impl Native {
             });
         }
         Ok(())
-    }
-}
-
-// A VAMS label may spell the name of an unrelated physical element.
-#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) struct Contributor {
-    pub(crate) name: String,
-    pub(crate) explicit: bool,
-}
-
-impl Contributor {
-    pub(crate) fn element(name: String) -> Self {
-        Self {
-            name,
-            explicit: false,
-        }
-    }
-
-    pub(crate) fn typed(typed: &TypedNoise, id: &str) -> Self {
-        let label = typed.label(id);
-        // TypedNoise::label borrows the input ID on a miss. An explicit
-        // label can itself be spelled exactly like the solver ID.
-        if std::ptr::eq(label, id) {
-            Self::element(typed.name.clone())
-        } else {
-            Self {
-                name: label.to_owned(),
-                explicit: true,
-            }
-        }
     }
 }
 
@@ -483,7 +453,7 @@ impl Device {
             return None;
         };
         let id = format!("device[{}].source[{source}]", typed.index);
-        Some(Contributor::typed(typed, &id))
+        typed.contributors.get(&id).cloned()
     }
 
     pub(crate) fn sample(

@@ -19,6 +19,7 @@ pub(super) fn may_need_waveform_check(cmd: &str, args: &str) -> bool {
 
 pub(super) fn is_waveform(keyword: &str) -> bool {
     keyword.eq_ignore_ascii_case("pwl")
+        || keyword.eq_ignore_ascii_case("pat")
         || CHECKED_WAVES
             .iter()
             .any(|k| keyword.eq_ignore_ascii_case(k))
@@ -313,7 +314,7 @@ pub(super) fn take_timing_options<'a>(
 
 // A parenthesized pin list occupies one grouped field. Keep the original
 // suffix for scalar evaluation, including commas inside function arguments.
-pub(super) fn prefix(args: &str) -> Result<([&str; 2], &str)> {
+pub(crate) fn prefix(args: &str) -> Result<([&str; 2], &str)> {
     let fields = super::scan_fields(args, super::Fields::SourcePins)?;
     let mut pins = fields
         .iter()
@@ -345,12 +346,14 @@ impl<'a> Clauses<'a> {
         let (pins, rhs) = prefix(args)?;
         let mut components = comma_fields(rhs)?;
         let mut assigned_ac = false;
+        let mut assigned_dc = false;
         for i in (1..components.len()).rev() {
             if components[i] == "="
                 && (components[i - 1].eq_ignore_ascii_case("dc")
                     || components[i - 1].eq_ignore_ascii_case("ac"))
             {
                 assigned_ac |= components[i - 1].eq_ignore_ascii_case("ac");
+                assigned_dc |= components[i - 1].eq_ignore_ascii_case("dc");
                 components.remove(i);
             }
         }
@@ -382,7 +385,7 @@ impl<'a> Clauses<'a> {
                 }
             }
         }
-        let (dc, transient) = match wave {
+        let (mut dc, transient) = match wave {
             Some(0) => {
                 let end = components
                     .iter()
@@ -396,6 +399,15 @@ impl<'a> Clauses<'a> {
             }
             None => (components, Vec::new()),
         };
+        if matches!(dc.as_slice(), [word] if word.eq_ignore_ascii_case("dc")) {
+            if assigned_dc {
+                return Err("missing DC source value".into());
+            }
+            if transient.is_empty() {
+                // A step can replace an omitted bias just like an explicit zero.
+                dc.clear();
+            }
+        }
         if !transient.is_empty() && empty_field(rhs, 2)? {
             return Err(format!("invalid independent source {name}: empty waveform field").into());
         }
@@ -410,17 +422,51 @@ impl<'a> Clauses<'a> {
     }
 }
 
+// PAT expands to a numeric PWL, so its operands need the active point
+// and instance bindings before generating any knots.
+pub(crate) fn has_pattern(cmd: &str, args: &str) -> bool {
+    cmd.starts_with(['v', 'V', 'i', 'I'])
+        && args
+            .split(|c: char| c.is_whitespace() || matches!(c, ',' | '('))
+            .any(|s| s.eq_ignore_ascii_case("pat"))
+}
+
+fn pattern(call: &str, scope: &Scope, key: DrawKey) -> Result<String> {
+    let args = call[3..].trim();
+    let args = args
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(args);
+    let fields = comma_fields(args)?;
+    let [high, low, delay, rise, fall, period, bits] = fields[..] else {
+        return Err("expected PAT high low delay rise fall period bBITS".into());
+    };
+    let value = |field, name| scope.value(field, key.named(name));
+    crate::cards::commercial::pattern(
+        bits.trim_start_matches(['b', 'B']).as_bytes(),
+        [value(low, "low")?, value(high, "high")?],
+        value(delay, "delay")?,
+        value(period, "period")?,
+        value(rise, "rise")?,
+        value(fall, "fall")?,
+        false,
+    )
+}
+
 // Bind independent clauses in the active instance. AC and DC operands
 // have their own keys and must not shift the waveform's group indices.
 pub(super) fn scoped_waveform(text: &str, scope: &Scope, key: DrawKey) -> Result<Option<String>> {
     let (name, args) = split(text);
     let clauses = Clauses::parse(name, args)?;
-    if clauses.transient.is_empty() {
+    let Some(first) = clauses.transient.first() else {
         return Ok(None);
-    }
+    };
+    let pat = first
+        .get(..3)
+        .is_some_and(|s| s.eq_ignore_ascii_case("pat"));
     let ac = clauses.ac.get(1..).unwrap_or_default();
     let literal_ac = ac.iter().all(|s| crate::expr::scalar(s).is_ok());
-    if clauses.dc.is_empty() && literal_ac {
+    if !pat && clauses.dc.is_empty() && literal_ac {
         return Ok(Some(scope.group_values(text, key)?));
     }
     let mut result = format!("{name} {}", clauses.pins.join(" "));
@@ -436,7 +482,11 @@ pub(super) fn scoped_waveform(text: &str, scope: &Scope, key: DrawKey) -> Result
         .collect::<Vec<_>>()
         .join(" ");
     result.push(' ');
-    result.push_str(&scope.group_values(&wave, key)?);
+    if pat {
+        result.push_str(&pattern(&wave, scope, key)?);
+    } else {
+        result.push_str(&scope.group_values(&wave, key)?);
+    }
     if !literal_ac {
         let (mag, phase) = super::ac_values(ac, &scope.env, key)?;
         result.push_str(&format!(" AC {mag:e} {phase:e}"));
@@ -464,12 +514,94 @@ fn dc_value(name: &str, fields: &[&str], scope: &Scope, key: DrawKey) -> Result<
     scope.value(&bias, key)
 }
 
+pub(super) fn may_be_port(name: &str, args: &str) -> bool {
+    name.starts_with(['v', 'V'])
+        && args
+            .split(|c: char| c.is_whitespace() || matches!(c, ',' | '='))
+            .any(|s| s.eq_ignore_ascii_case("portnum"))
+}
+
+// ngspice adds PORTNUM and optional Z0 after the ordinary voltage
+// source clauses. Bind all operands in the active instance and sweep point.
+pub(super) fn voltage_port(
+    name: &str,
+    args: &str,
+    scope: &Scope,
+    key: DrawKey,
+) -> Result<Option<crate::rf::Port>> {
+    let (_, rhs) = prefix(args)?;
+    let fields = comma_fields(rhs)?;
+    let option = |(i, s): (usize, &&str)| {
+        (s.eq_ignore_ascii_case("portnum") || s.eq_ignore_ascii_case("z0"))
+            && (i == 0
+                || !["=", "dc", "ac"]
+                    .iter()
+                    .any(|k| fields[i - 1].eq_ignore_ascii_case(k)))
+    };
+    let Some(start) = fields.iter().enumerate().position(option) else {
+        return Ok(None);
+    };
+    let mut rest = &fields[start..];
+    if fields.len() == 1 || !rest.iter().any(|s| s.eq_ignore_ascii_case("portnum")) {
+        return Ok(None);
+    }
+    let end = rest[0].as_ptr() as usize - args.as_ptr() as usize;
+    let source = Clauses::parse(name, &args[..end])?;
+    if !source.transient.is_empty() || !source.modifiers.is_empty() {
+        return Err(format!("{name}: expected DC and AC clauses before RF port parameters").into());
+    }
+    let dc = if source.dc.is_empty() {
+        0.
+    } else {
+        dc_value(name, &source.dc, scope, key)?
+    };
+    let polar = source
+        .ac
+        .get(1..)
+        .map(|fields| super::ac_values(fields, &scope.env, key))
+        .transpose()?;
+    let mut number = None;
+    let mut z0 = None;
+    while let Some((&param, tail)) = rest.split_first() {
+        let tail = tail.strip_prefix(&["="]).unwrap_or(tail);
+        let (&expr, tail) = tail
+            .split_first()
+            .filter(|(v, _)| **v != "=")
+            .ok_or_else(|| format!("{name}: missing RF port parameter value for {param}"))?;
+        let duplicate = if param.eq_ignore_ascii_case("portnum") {
+            number
+                .replace(crate::rf::positive_integer(
+                    scope.value(expr, key.named("num"))?,
+                )?)
+                .is_some()
+        } else if param.eq_ignore_ascii_case("z0") {
+            z0.replace(scope.value(expr, key.named("z0"))?).is_some()
+        } else {
+            return Err(format!("{name}: unsupported port parameter {param}").into());
+        };
+        if duplicate {
+            return Err(format!("{name}: duplicate port parameter {param}").into());
+        }
+        rest = tail;
+    }
+    Ok(Some(crate::rf::Port {
+        name: name.into(),
+        origin: None,
+        pins: source.pins.map(str::to_owned),
+        number,
+        z0: z0.unwrap_or(50.),
+        dc,
+        source_ac: Some(crate::rf::PortDrive { polar }),
+    }))
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Sources {
     // Symbolic for decks lowered before grid expansion, numeric at a point.
     steps: BTreeMap<String, String>,
     pub(crate) use_waveform: bool,
-    sampled: Option<String>,
+    pub(super) assertions: bool,
+    sampled: Vec<String>,
     sampled_hb: bool,
 }
 
@@ -492,43 +624,40 @@ pub(super) enum StepTarget {
 }
 
 // The grid and point passes must agree on bare names. Only a top-level
-// source can claim a step, and guards or includes can defer that decision.
+// element can claim a step, and guards or includes can defer that decision.
 pub(super) fn step_target(block: &Block<'_>, name: &str) -> StepTarget {
-    // A bare passive name is also a common parameter name (e.g. CL).
-    // Only an actual declaration wins, not a reference in the element value.
-    if name.starts_with(['r', 'c', 'l', 'R', 'C', 'L'])
-        && !block
-            .dc_resistor
-            .as_ref()
-            .is_some_and(|r| r.eq_ignore_ascii_case(name))
-    {
-        let key = name.to_ascii_lowercase();
-        if block.params.defs.contains_key(&key)
-            || block
-                .literals
-                .as_ref()
-                .is_some_and(|env| env.contains_key(&key))
-        {
-            return StepTarget::Parameter;
-        }
-        // A selected guard or include may still declare this name.
-        if block.lines.iter().chain(&block.changes).any(|line| {
-            let cmd = split(&line.text).0;
-            cmd.eq_ignore_ascii_case(".param") || crate::cards::is_include(cmd)
-        }) {
-            return StepTarget::Deferred;
-        }
-    }
     let mut depth = 0;
     let mut target = StepTarget::Parameter;
-    for line in block.lines.iter().chain(&block.changes) {
-        let cmd = split(&line.text).0;
+    for line in block.changes.iter().chain(&block.lines) {
+        let (cmd, args) = split(&line.text);
         if cmd.eq_ignore_ascii_case(".if") || cmd.eq_ignore_ascii_case(".subckt") {
             depth += 1;
         } else if cmd.eq_ignore_ascii_case(".endif") || cmd.eq_ignore_ascii_case(".ends") {
             depth -= 1;
         } else if cmd.eq_ignore_ascii_case(name) {
             if depth == 0 {
+                // Preserve parameterized loads such as CL out 0 {cl/2}.
+                // An unrelated declaration must not hide a scalar element.
+                if name.starts_with(['r', 'c', 'l', 'R', 'C', 'L'])
+                    && !block
+                        .dc_resistor
+                        .as_ref()
+                        .is_some_and(|r| r.eq_ignore_ascii_case(name))
+                    && crate::expr::references_name(crate::cards::positional_pair(args).2, name)
+                {
+                    let key = name.to_ascii_lowercase();
+                    if block.params.defs.contains_key(&key)
+                        || block
+                            .literals
+                            .as_ref()
+                            .is_some_and(|env| env.contains_key(&key))
+                    {
+                        return StepTarget::Parameter;
+                    }
+                    if block.has_deferred_parameters() {
+                        return StepTarget::Deferred;
+                    }
+                }
                 return StepTarget::Source;
             }
             target = StepTarget::Deferred;
@@ -543,7 +672,7 @@ impl Sources {
     pub(crate) fn new<'a>(lines: impl Iterator<Item = &'a str>, cards: &super::Cards) -> Self {
         Self {
             use_waveform: cards.use_waveform(),
-            sampled: cards.sampled_source.clone(),
+            sampled: cards.sampled_sources.clone(),
             sampled_hb: cards.analysis.as_deref() == Some("hb"),
             ..Self::from_steps(lines)
         }
@@ -579,6 +708,7 @@ impl Sources {
         Ok(Self {
             steps,
             use_waveform: self.use_waveform,
+            assertions: self.assertions,
             sampled: self.sampled.clone(),
             sampled_hb: self.sampled_hb,
         })
@@ -683,22 +813,26 @@ impl Sources {
     }
 
     pub(crate) fn samples(&self, path: &str, name: &str) -> bool {
-        let Some(target) = &self.sampled else {
-            return false;
-        };
-        let local = if path.is_empty() {
-            target.as_str()
-        } else {
-            let Some(local) = target.strip_prefix(path).and_then(|s| s.strip_prefix('.')) else {
-                return false;
-            };
-            local
-        };
-        local.eq_ignore_ascii_case(name)
+        self.sampled.iter().any(|target| {
+            if path.is_empty() {
+                target.eq_ignore_ascii_case(name)
+            } else {
+                target
+                    .strip_prefix(path)
+                    .and_then(|s| s.strip_prefix('.'))
+                    .is_some_and(|local| local.eq_ignore_ascii_case(name))
+            }
+        })
     }
 
     pub(crate) fn lower_sampled(&self, text: &str) -> Result<Option<String>> {
         self.lower_source(text, None, true)
+    }
+
+    // HB updates the SIN offset in place. A separate DC clause must also
+    // leave the waveform visible so unsupported offsets get a diagnostic.
+    pub(crate) fn keep_sampled_waveform(&self, has_dc: bool, sine: bool) -> bool {
+        self.sampled_hb && (has_dc || sine)
     }
 
     pub(crate) fn lower(&self, text: &str, top_level: bool) -> Result<Option<String>> {
@@ -777,7 +911,7 @@ impl Sources {
                 .map_or(*call, |(name, _)| name)
                 .eq_ignore_ascii_case("sin")
         });
-        let sampled = sampled && !transient.is_empty() && !(self.sampled_hb && (has_dc || sine));
+        let sampled = sampled && !transient.is_empty() && !self.keep_sampled_waveform(has_dc, sine);
         if !sampled
             && !stepped
             && normalized.is_none()
@@ -799,23 +933,26 @@ impl Sources {
         {
             return Err(format!("invalid independent source {name}: non-finite DC value").into());
         }
-        // A native template can still have symbolic operands. Keep the
-        // bias until the reader binds it in each instantiated subcircuit.
-        let use_waveform =
-            !sampled && (self.use_waveform || (!stepped && !has_dc)) && !transient.is_empty();
+        // An assertion adds a transient to a bias analysis. Bind both clauses
+        // in the same instance and draw. The solver uses the explicit bias
+        // for the operating point and the waveform for transient startup.
+        let use_waveform = !sampled
+            && (self.use_waveform || self.assertions || (!stepped && !has_dc))
+            && !transient.is_empty();
         if !use_waveform && !transient.is_empty() {
             check_discarded_waveform(name, pins, &transient, &pwl_options)?;
         }
+        // A native template can still have symbolic operands. Keep the
+        // bias until the reader binds it in each instantiated subcircuit.
+        let dc = if stepped { bias.as_slice() } else { dc };
         let bind_dc = use_waveform
-            && !stepped
-            && has_dc
-            && !matches!(dc, [v] if crate::expr::scalar(v).is_ok());
+            && !dc.is_empty()
+            && (!self.use_waveform
+                || (!stepped && !matches!(dc, [v] if crate::expr::scalar(v).is_ok())));
         let selected = if sampled {
             &["0"][..]
         } else if use_waveform {
             transient.as_slice()
-        } else if let Some(bias) = bias {
-            &[bias][..]
         } else {
             dc
         };

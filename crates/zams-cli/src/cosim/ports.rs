@@ -319,7 +319,10 @@ fn inactive_branch_len(words: &[&str], is_module: impl Fn(&str) -> bool) -> Opti
     None
 }
 
-fn untimed_delays<'a>(mut words: &[&'a str], top: &'a str) -> BTreeSet<&'a str> {
+fn instance_tree<'a>(
+    mut words: &[&'a str],
+    top: &'a str,
+) -> (BTreeSet<&'a str>, BTreeSet<&'a str>) {
     let mut delayed = BTreeSet::new();
     let mut modules = BTreeMap::new();
     let mut directive = false;
@@ -385,7 +388,7 @@ fn untimed_delays<'a>(mut words: &[&'a str], top: &'a str) -> BTreeSet<&'a str> 
             i += 1;
         }
     }
-    delayed
+    (checked, delayed)
 }
 
 // The harness instantiates the selected top without parameter overrides.
@@ -1360,7 +1363,7 @@ pub(super) struct Validated {
     pub sky130: Option<std::result::Result<Sky130, String>>,
     pub ranges: BTreeMap<String, (i128, i128)>,
     pub check_timescales: Vec<String>,
-    pub lowered: Option<(usize, String)>,
+    pub lowered: BTreeMap<usize, String>,
     pub real: BTreeSet<String>,
 }
 
@@ -1525,7 +1528,8 @@ pub(super) fn validate(
                 check_norton_calls(words)?;
                 reject_struct_conditionals(words, native_xezim)?;
             }
-            let mut validated = validate_ports(inputs, words, confirm_scales, top, map)?;
+            let icarus = matches!(backend, Backend::Sv(DigitalBackend::Icarus(_)));
+            let mut validated = validate_ports(inputs, words, confirm_scales, top, map, icarus)?;
             hierarchy::observe(words, top, &map.rtl, &mut validated.real)?;
             if map.power_domains.iter().any(|d| d.requires_four_state())
                 && !matches!(backend, Backend::Sv(DigitalBackend::Cmd(_)))
@@ -1642,6 +1646,7 @@ fn validate_ports(
     confirm_scales: bool,
     top: &str,
     map: &Map,
+    icarus: bool,
 ) -> Result<Validated> {
     let mut mapped = mappings(map);
     let udn = &map.udn_shapes;
@@ -1651,11 +1656,10 @@ fn validate_ports(
         ranges,
         ..
     } = check_ports(words, top, &mapped, udn, map.portable_udn)?;
-    // Rewrite only the selected top's mapped pads in a scratch copy.
+    // Lower mapped drivers in a scratch copy of the selected top.
     // Keep original directives (preprocessing consumes timescales).
-    let lowered = if lower.is_empty() {
-        None
-    } else {
+    let mut lowered = BTreeMap::new();
+    if !lower.is_empty() {
         // Only locate edits here. Directions were checked after preprocessing.
         mapped.retain(|_, entry| entry.0 == "inout");
         let (index, original) = inputs
@@ -1671,9 +1675,17 @@ fn validate_ports(
             })?;
         // Body edits and declarations may be interleaved across several pads.
         let text = apply_edits(&inputs[index], original)?;
-        Some((index, text))
-    };
-    let delayed = untimed_delays(words, top);
+        lowered.insert(index, text);
+    }
+    let (reachable, delayed) = instance_tree(words, top);
+    if icarus && !udn.is_empty() {
+        for (index, input) in inputs.iter().enumerate() {
+            let src = lowered.get(&index).unwrap_or(input);
+            if let Some(text) = lower::unused_norton_ports(src, &reachable)? {
+                lowered.insert(index, text);
+            }
+        }
+    }
     if !confirm_scales {
         if let Some(name) = delayed.first() {
             return Err(crate::digital::untimed_delay(name).into());
@@ -1692,6 +1704,10 @@ fn validate_ports(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn untimed_delays<'a>(words: &[&'a str], top: &'a str) -> BTreeSet<&'a str> {
+        instance_tree(words, top).1
+    }
 
     fn check<'a>(
         words: &[&'a str],
@@ -1789,7 +1805,7 @@ mod tests {
         )?;
         let src = "module model(output real j, input real feedback,
                                 output [63:0] g, input [63:0] raw); endmodule";
-        let ports = validate_ports(&[], &tokens(src), false, "model", &map)?;
+        let ports = validate_ports(&[], &tokens(src), false, "model", &map, false)?;
         for mode in [Mode::Event, Mode::Sampled] {
             let sv = harness(
                 &map,
@@ -1828,7 +1844,7 @@ mod tests {
             }}}"#,
         )?;
         let src = "module model(input [63:0] x, output [63:0] y); endmodule";
-        let ports = validate_ports(&[], &tokens(src), false, "model", &map)?;
+        let ports = validate_ports(&[], &tokens(src), false, "model", &map, false)?;
         let sv = harness(
             &map,
             "model",

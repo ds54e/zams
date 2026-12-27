@@ -1,0 +1,7 @@
+*SPEF
+*R_UNIT 1 OHM
+*C_UNIT 1 PF
+*D_NET vdd 0
+*RES
+1 vdd load 10 W=1u layer=M1
+*END

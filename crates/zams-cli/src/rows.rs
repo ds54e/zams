@@ -12,6 +12,8 @@ pub(crate) struct RowAxis {
     // Spectre device rows replace this source's DC value during lowering.
     pub dc_source: Option<String>,
     pub dc_operating_points: bool,
+    // An inline Spectre dc param= scan is one curve per independent corner.
+    pub dc_parameter: bool,
     // HSPICE .dc data=NAME supplies the entire sweep, one .op per row.
     pub standalone_dc_table: bool,
     pub swept_analyses: BTreeSet<String>,
@@ -45,6 +47,7 @@ impl RowAxis {
             origin: origin.clone(),
             dc_source: None,
             dc_operating_points: false,
+            dc_parameter: false,
             standalone_dc_table: false,
             swept_analyses: BTreeSet::new(),
         })
@@ -115,6 +118,18 @@ pub fn hspice(lines: &mut Vec<SpiceLine>, analysis: Option<&str>) -> Result<Opti
     }) {
         return Ok(None);
     }
+    // XF inherits the AC grid, including its row axis, unless the deck
+    // supplies an XF grid of its own. A CLI frequency override keeps rows.
+    let mut top = crate::cards::top_level();
+    let analysis = if analysis == Some("xf")
+        && !lines.iter().any(|line| {
+            let cmd = split(&line.text).0;
+            top(cmd) && cmd.eq_ignore_ascii_case(".xf")
+        }) {
+        Some("ac")
+    } else {
+        analysis
+    };
     let mut tables = BTreeMap::new();
     let mut selected = None;
     let mut standalone_dc_table = false;

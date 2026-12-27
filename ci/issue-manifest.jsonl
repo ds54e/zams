@@ -1,0 +1,12 @@
+{"id":1332,"priority":"P0","cluster":"ticer-shunt","repro":"At 40 ns, sim r.sp with --preset mx gives 0.666667 V versus 0.191507 V with explicit shunts.","verified_on":"a8986c2a","golden_impact":"none"}
+{"id":1246,"priority":"P0","cluster":"tran-bias","repro":"With Gear at 1 ms, mos.sp gives 1.171151 V versus 1.302000 V in linear.sp.","verified_on":"a8986c2a","golden_impact":"none"}
+{"id":1255,"priority":"P0","cluster":"tran-bias","repro":"With default trap at 1 ms, diode.sp gives 1.252015 V versus 1.302352 V in linear.sp.","verified_on":"a8986c2a","golden_impact":"none"}
+{"id":1333,"priority":"P0","cluster":"tran-companion","repro":"With default trap, amm.sp reports a fourth current crossing at 1.7751 us. The direct capacitor has no fourth crossing.","verified_on":"a8986c2a","golden_impact":"none"}
+{"id":1334,"priority":"P0","cluster":"tran-companion","repro":"After the ramp, b.sp measures 2.31935 mA RMS from 1 to 4 us versus 0 A with the equivalent PWL source.","verified_on":"a8986c2a","golden_impact":"none"}
+{"id":1344,"priority":"P0","cluster":"fixed-clock","repro":"At 300 us, buck.sp gives 4.393334 V with --fixed-clock versus 4.314192 V with adaptive trbdf2. Poincare PSS gives 4.359928 V.","verified_on":"a8986c2a","golden_impact":"none"}
+{"id":934,"priority":"P0","cluster":"stb-loops","repro":"For loop.sp, stb --loops reports 90.64 deg. A manual Tian probe also finds -53.32 deg at 9761 Hz.","verified_on":"a8986c2a","golden_impact":"none"}
+{"id":899,"priority":"P0","cluster":"verdict-fail-open","repro":"cosim exits 1 with -1 ns setup slack. study run study.json reports PASS for both trials and exits 0.","verified_on":"a8986c2a","golden_impact":"none"}
+{"id":1161,"priority":"P0","cluster":"char-macro","repro":"char --liberty m.toml reports PASS without warnings and writes 0 pF for input b, which has no timing arc.","verified_on":"a8986c2a","golden_impact":"none"}
+{"id":1324,"priority":"P0","cluster":"stb-loops","repro":"stb --loops host.sp --parasitics wire.dspf finds zero loops. The manual Tian probe measures -25.00 deg.","verified_on":"a8986c2a","golden_impact":"none"}
+{"id":898,"priority":"P2","cluster":"docs-cli","repro":"compat advertises exits 1 and 2 but returns 3 for both decks. study run exits 5 for unresolved and 3 for invalid input.","verified_on":"a8986c2a","golden_impact":"none"}
+{"id":938,"priority":"P2","cluster":"docs-cli","repro":"At 1 Hz with tox, a.sp gives 5.791826e-11 V^2/Hz, matching NLEV=2. The documented default NLEV=0 gives 2.895912e-7 V^2/Hz.","verified_on":"a8986c2a","golden_impact":"none"}

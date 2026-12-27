@@ -501,7 +501,6 @@ fn main() -> ExitCode {
             }
         }
         Ok(Err(e)) => {
-            let exit = outcome::classify(e.as_ref());
             if !e
                 .downcast_ref::<io::Error>()
                 .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
@@ -509,16 +508,12 @@ fn main() -> ExitCode {
                 let _ = writeln!(io::stderr(), "zams: {e}");
             }
             let mut report = outcome::report();
-            if let Some((stability, reason)) = orbit_diagnostic(&e.to_string()) {
+            if report.record_orbit_error(e.as_ref()) {
                 if report.body.is_empty() && matches!(command, "hb" | "pss") {
                     report
                         .body
                         .extend_from_slice(br#"{"runs":[{"columns":[],"rows":[]}]}"#);
                 }
-                report.fields.insert("stability".into(), quoted(stability));
-                report.fields.insert("reason_code".into(), quoted(reason));
-                report.exit = report.exit.merge(exit);
-                report.diagnostic(reason, "error", &e.to_string());
             } else {
                 report.record_error(e.as_ref());
             }

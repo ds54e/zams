@@ -2,6 +2,15 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## 0.58.1 (2026-12-28)
+
+This release resolves 286 tracked issues across analyses, front ends, characterization, and cross-platform CI while preserving 0-ULP determinism. See the [release notes](.github/release-notes/v0.58.1.md) for details.
+
+- **Stability and parity.** Resolved 286 tracked issues across DC, AC, transient, sensitivity, mismatch, harmonic balance, PSS/PNoise/STB, Monte Carlo, OSDI, Spectre/SPICE/Verilog-A front ends, EM/IR, cosimulation, characterization, and CLI workflows while preserving 0-ULP `1T == 4T` determinism across `cx`, `ax`, and `mx`.
+- **Characterization.** Hardened sequential and combinational Liberty characterization (DFF grounded-load charge/energy windows, settling retries, MOS1 transmission-gate latches, and unloaded-drain regularization) with byte-identical 1T/4T OpenSTA-validated output.
+- **Device and solver fixes.** Resolved tied-plate BSIM4 charge conservation, PSP103 Schur equilibration across temperature/bias, temperature-aware mismatch across DC/AC/transient, comparator-edge adaptive bracketing, and AC sensitivity convergence on switched-off BSIM4 devices with `rbodymod=1` / `tnoimod=1`.
+- **Cross-platform CI.** Aligned cross-platform test assertions for Linux glibc 2.39 and Windows MSVC UCRT (`wcd_adjoint` tangent-saddle tolerance and `mx_adjoint` platform-guarded glibc digest with cross-platform worker/storage determinism).
+
 ## 0.58.0 (2026-12-27)
 
 This release rolls up v0.45.0 through v0.58.0. See the [release notes](.github/release-notes/v0.58.0.md) for workloads, limits and examples.

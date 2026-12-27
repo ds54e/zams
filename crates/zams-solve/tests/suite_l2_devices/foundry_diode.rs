@@ -467,7 +467,7 @@ fn zero_area_opens_shared_series_path_but_keeps_independent_sidewall() -> Result
 
 #[test]
 fn breakdown_only_diode_clamps_without_saturation_current() -> Result<()> {
-    for level in [1, 3] {
+    for level in ["", "level=1", "level=3"] {
         let c = spice(&format!(
             "* breakdown only
 .temp 27
@@ -475,7 +475,7 @@ fn breakdown_only_diode_clamps_without_saturation_current() -> Result<()> {
 V1 in 0 6.1 AC 1
 R1 in out 1k
 D1 0 out dz
-.model dz D(level={level} is=0 bv=5.1 ibv=1m)"
+.model dz D({level} is=0 bv=5.1 ibv=1m)"
         ))?;
         let out = c.node("out").unwrap().0;
         let run = |workers| -> Result<_> {
@@ -490,6 +490,29 @@ D1 0 out dz
             Ok((dc.to_bits(), ac.re.to_bits(), ac.im.to_bits()))
         };
         assert_eq!(run(1)?, run(20)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn zero_saturation_junction_capacitance_uses_default_level_one() -> Result<()> {
+    for build in [spice, parse_netlist as fn(&str) -> Result<Circuit>] {
+        let response = |level: &str| -> Result<_> {
+            let c = build(&format!(
+                "* junction capacitor
+V1 in 0 6.1 AC 1
+R1 in out 1k
+D1 0 out dz
+.model dz D({level} is=0 cjo=1p)"
+            ))?;
+            let out = c.node("out").unwrap().0;
+            let dc = c.dc(0., &Backend::Auto)?[out];
+            let ac = c.map_ac_frequencies(&[1e8], None, 1, &Backend::Auto, |p| p.x[out])?[0];
+            relative(dc, 6.1, 1e-8);
+            assert!(ac.im < 0.);
+            Ok((dc, ac))
+        };
+        assert_eq!(response("")?, response("level=1")?);
     }
     Ok(())
 }

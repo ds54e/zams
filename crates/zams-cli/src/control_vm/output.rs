@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 // Keep the VM lookup key intact when applying settype to a RAW column.
 fn typed_label(name: String, kind: &str) -> String {
@@ -9,18 +10,39 @@ fn typed_label(name: String, kind: &str) -> String {
     }
 }
 
-fn redirect(args: &str, echo: bool) -> Result<(&str, Option<(&str, bool)>)> {
+// Process echo quotes and redirections in the same pass. A quoted '>'
+// is text, and a comparison inside a print expression belongs to the parser.
+fn redirect(args: &str, echo: bool) -> Result<(String, Option<(&str, bool)>)> {
+    let mut body = String::new();
     let mut quote = None;
     let mut depth = 0usize;
-    for (i, c) in args.char_indices() {
-        if let Some(q) = quote {
+    let mut end = 0;
+    let mut chars = args.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if let Some((q, _)) = quote {
             if c == q {
-                quote = None
+                quote = None;
+                if !echo {
+                    body.push(c);
+                }
+            } else if c == '\\' && chars.peek().is_some_and(|&(_, ch)| ch == q) {
+                if !echo {
+                    body.push(c);
+                }
+                body.push(chars.next().unwrap().1);
+            } else {
+                body.push(c);
             }
+            end = body.len();
             continue;
         }
         match c {
-            '"' | '\'' => quote = Some(c),
+            '"' | '\'' => {
+                quote = Some((c, body.len()));
+                if echo {
+                    continue;
+                }
+            }
             '(' if !echo => depth += 1,
             ')' => depth = depth.saturating_sub(1),
             '>' if depth == 0 => {
@@ -29,20 +51,64 @@ fn redirect(args: &str, echo: bool) -> Result<(&str, Option<(&str, bool)>)> {
                 if !rest.is_empty() {
                     return Err("unexpected text after redirection".into());
                 }
-                return Ok((args[..i].trim(), Some((file, tail.starts_with('>')))));
+                body.truncate(end);
+                return Ok((body, Some((file, tail.starts_with('>')))));
             }
             '`' | '|' => return Err("unsupported redirection".into()),
             _ => {}
         }
+        body.push(c);
+        if !c.is_whitespace() {
+            end = body.len();
+        }
     }
-    Ok((args, None))
+    if let Some((q, at)) = quote.filter(|_| echo) {
+        body.insert(at, q);
+    }
+    Ok((body, None))
+}
+
+impl Text {
+    fn stage(self, plan: &mut BatchPlan, path: PathBuf) {
+        if self.append {
+            if let Some(prior) = plan.text.get_mut(&path) {
+                prior.bytes.extend(self.bytes);
+                return;
+            }
+        }
+        plan.text.insert(path, self);
+    }
+}
+
+impl Data {
+    fn all_names(&self) -> impl Iterator<Item = &str> {
+        self.saved
+            .iter()
+            .chain(self.let_names.iter().filter(|name| {
+                self.vars.contains_key(*name)
+                    && (self.scale.bias || **name != self.scale.name)
+                    && !self.saved.contains(name)
+            }))
+            .map(String::as_str)
+    }
 }
 
 impl State {
+    fn all_vectors(&self, include_axes: bool) -> Result<Vec<(String, Vector)>> {
+        let p = &self.plots[&self.current];
+        let axes = p.source.as_ref().map_or(0, |src| src.axes);
+        [p.scale.name.as_str(), "outer_value"]
+            .into_iter()
+            .take(if include_axes { axes } else { 0 })
+            .chain(p.all_names())
+            .map(|key| Ok((key.to_owned(), self.eval(key)?)))
+            .collect()
+    }
+
     fn wrdata(&self, args: &str, out: &mut Vec<u8>) -> Result<()> {
         let p = &self.plots[&self.current];
         let vectors = if args.is_empty() || args.eq_ignore_ascii_case("all") {
-            self.list(&p.saved.join(" "))?
+            self.all_vectors(false)?
         } else {
             self.list(args)?
         };
@@ -86,57 +152,77 @@ impl State {
         Ok(())
     }
 
-    fn console_text(
-        &self,
-        cmd: &str,
-        body: &str,
-        console: bool,
-        bytes: &mut Vec<u8>,
-    ) -> Result<()> {
-        if cmd == "echo" {
-            writeln!(bytes, "{}", body.trim_matches(['"', '\'']))?
-        } else {
-            for (name, v) in self.vector_list(body, console)? {
-                for z in v.data {
-                    write!(bytes, "{name} = {:.16e}", z.re)?;
-                    if v.complex {
-                        write!(bytes, ",{:.16e}", z.im)?
+    pub(super) fn display(&mut self, echo: bool, args: &str, plan: &mut BatchPlan) -> Result<()> {
+        let current = self.current.clone();
+        let mut plots = self.sweep_plots(&current);
+        if plots.len() > 1 {
+            // A plain message or an explicitly qualified list (op1.p op2.p)
+            // is one request, even while the last sweep is still selected.
+            let (expanded, local) = self.expand_output(args)?;
+            let varies = std::cell::Cell::new(local);
+            if !echo && !local {
+                let (body, _) = redirect(&expanded, false)?;
+                check_vector_list(&body.to_ascii_lowercase(), |key| {
+                    varies.set(varies.get() || self.plot_local(key));
+                    Ok(())
+                })?;
+            }
+            if !varies.get() {
+                plots = vec![current.clone()];
+            }
+        }
+        // Stage a complete command. '>' truncates each destination once,
+        // even when different points expand to the same filename.
+        let mut files = BTreeMap::new();
+        let mut console = Vec::new();
+        for plot in plots {
+            self.current = plot;
+            let expanded = self.expand(args)?;
+            let (body, dest) = redirect(&expanded, echo)?;
+            let mut bytes = vec![];
+            if echo {
+                writeln!(bytes, "{body}")?;
+            } else {
+                if crate::deck::probe::list(&body).any(str::is_empty) {
+                    return Err("expected vector list".into());
+                }
+                let vectors = if body.eq_ignore_ascii_case("all") {
+                    self.all_vectors(true)?
+                } else {
+                    self.vector_list(&body, dest.is_none())?
+                };
+                for (name, v) in vectors {
+                    check_finite(&v)?;
+                    for z in v.data {
+                        write!(bytes, "{name} = {:.16e}", z.re)?;
+                        if v.complex {
+                            write!(bytes, ",{:.16e}", z.im)?
+                        }
+                        writeln!(bytes)?;
                     }
-                    writeln!(bytes)?;
                 }
             }
+            self.budget.reserve(0, 0, bytes.len())?;
+            if let Some((file, append)) = dest {
+                let path = Self::destination(file, false, plan)?;
+                let entry = files.entry(path).or_insert_with(|| Text {
+                    append,
+                    bytes: Vec::new(),
+                });
+                entry.bytes.extend(bytes);
+            } else {
+                console.extend(bytes);
+            }
+        }
+        self.current = current;
+        plan.console.extend(console);
+        for (path, text) in files {
+            text.stage(plan, path);
         }
         Ok(())
     }
 
-    pub(super) fn output(
-        &mut self,
-        cmd: &str,
-        args: &str,
-        plan: &mut BatchPlan,
-        plots: &mut Vec<Plot>,
-    ) -> Result<()> {
-        let mut bytes = vec![];
-        let (file, append) = match cmd {
-            "echo" | "print" => {
-                let (body, dest) = redirect(args, cmd == "echo")?;
-                self.console_text(cmd, body, dest.is_none(), &mut bytes)?;
-                let Some(dest) = dest else {
-                    self.budget.reserve(0, 0, bytes.len())?;
-                    plan.console.extend(bytes);
-                    return Ok(());
-                };
-                dest
-            }
-            "write" if args.is_empty() => return Ok(()),
-            _ => {
-                let (file, rest) = cards::file_arg(args)?;
-                if cmd == "wrdata" {
-                    self.wrdata(rest, &mut bytes)?
-                }
-                (file, self.append)
-            }
-        };
+    fn destination(file: &str, write: bool, plan: &mut BatchPlan) -> Result<PathBuf> {
         if file.is_empty()
             || file.contains(['|', '<', '>', '`', '$'])
             || file.starts_with("//")
@@ -149,22 +235,36 @@ impl State {
             &env::current_dir()?.canonicalize()?,
             file,
             &plan.inputs,
-            cmd == "write" && !plan.options.output.is_empty(),
+            write && !plan.options.output.is_empty(),
         )?;
         plan.failure = prior;
+        Ok(path)
+    }
+
+    pub(super) fn output(
+        &mut self,
+        cmd: &str,
+        args: &str,
+        plan: &mut BatchPlan,
+        plots: &mut Vec<Plot>,
+    ) -> Result<()> {
+        if cmd == "write" && args.is_empty() {
+            return Ok(());
+        }
+        let (file, rest) = cards::file_arg(args)?;
         if cmd == "write" {
-            self.write_raw(args, path, append, plan, plots)?;
+            let path = Self::destination(file, true, plan)?;
+            self.write_raw(args, path, self.append, plan, plots)?;
         } else {
+            let mut bytes = vec![];
+            self.wrdata(rest, &mut bytes)?;
+            let path = Self::destination(file, false, plan)?;
             self.budget.reserve(0, 0, bytes.len())?;
-            let entry = plan.text.entry(path).or_insert_with(|| Text {
-                append,
-                bytes: vec![],
-            });
-            if !append {
-                entry.bytes.clear();
-                entry.append = false
+            Text {
+                append: self.append,
+                bytes,
             }
-            entry.bytes.extend(bytes);
+            .stage(plan, path);
         }
         Ok(())
     }
@@ -186,6 +286,7 @@ impl State {
             append,
             title: src.title.clone(),
             analysis: src.analysis,
+            dc_label: None,
             encoding: if self.ascii || plan.options.ascii {
                 Encoding::Ascii
             } else {
@@ -242,19 +343,39 @@ impl State {
         Ok(())
     }
 
-    fn raw_names<'a>(rest: &'a str, p: &'a Data, src: &Metadata) -> Result<Vec<&'a str>> {
+    fn raw_names<'a>(rest: &'a str, p: &'a Data, src: &Metadata) -> Result<Vec<Cow<'a, str>>> {
         let mut names = Vec::new();
-        for name in crate::front::comma_fields(if rest.is_empty() { "all" } else { rest })? {
+        let fields = crate::front::comma_fields(if rest.is_empty() { "all" } else { rest })?;
+        // A separate operator connects its operands. Keep a signed vector
+        // such as -v(out) as its own column in a whitespace-separated list.
+        let operator = |s: &str| matches!(s, "+" | "-" | "*" | "/" | "%" | "^" | "**");
+        for group in fields.chunk_by(|a, b| operator(a) || operator(b)) {
+            let name = match group {
+                [name] => Cow::Borrowed(*name),
+                _ => Cow::Owned(group.concat()),
+            };
             if name.eq_ignore_ascii_case("all") {
-                names.extend(p.saved.iter().map(String::as_str));
+                // Keep explicit selections such as "all gain" unique.
+                let explicit = |key: &str| {
+                    fields
+                        .chunk_by(|a, b| operator(a) || operator(b))
+                        .any(|group| matches!(group, [field] if field.eq_ignore_ascii_case(key)))
+                };
+                names.extend(
+                    p.all_names()
+                        .filter(|key| !explicit(key))
+                        .map(Cow::Borrowed),
+                );
                 // SP starts with the port matrices. Include derived
                 // spectra such as Cseries and Rseries on the same grid.
                 if matches!(src.analysis, RawAnalysis::Sp(_)) {
                     names.extend(p.vars.iter().filter_map(|(key, v)| {
                         (key != &p.scale.name
                             && !p.saved.contains(key)
+                            && !p.let_names.contains(key)
+                            && !explicit(key)
                             && v.data.len() == p.scale.axis.len())
-                        .then_some(key.as_str())
+                        .then_some(Cow::Borrowed(key.as_str()))
                     }));
                 }
             } else if src.axes == 0 || !name.eq_ignore_ascii_case(&p.scale.name) {
@@ -272,7 +393,7 @@ impl State {
         plot: &mut Plot,
         p: &Data,
         src: &Metadata,
-        names: Vec<&str>,
+        names: Vec<Cow<'_, str>>,
     ) -> Result<Vec<Vector>> {
         let mut fields = vec![];
         let mut types = vec![];
@@ -298,8 +419,10 @@ impl State {
         }
         let mut custom = p.plot_name.is_some()
             || (matches!(src.analysis, RawAnalysis::Noise { .. }) && src.axes == 0);
-        for name in names {
-            let (label, kind) = self.raw_label(name, p, src, &mut custom)?;
+        for name in &names {
+            let v = self.eval(name)?;
+            check_finite(&v)?;
+            let (label, kind) = Self::raw_label(name, p, src, &mut custom);
             let label = if let Some(t) = p.types.get(&label) {
                 custom = true;
                 types.push(t.clone());
@@ -320,7 +443,6 @@ impl State {
             {
                 return Err(format!("ambiguous RAW variable name {label}").into());
             }
-            let v = self.eval(name)?;
             v.check_scale(&p.scale)?;
             if v.data.len() != 1 && v.data.len() != p.scale.axis.len() {
                 return Err("incompatible write vector length".into());
@@ -350,58 +472,54 @@ impl State {
     }
 
     fn raw_label(
-        &self,
         name: &str,
         p: &Data,
         src: &Metadata,
         custom: &mut bool,
-    ) -> Result<(String, raw::RawType)> {
+    ) -> (String, raw::RawType) {
         let key = name.to_ascii_lowercase();
-        Ok(
-            if matches!(src.analysis, RawAnalysis::Noise { .. }) && p.saved.contains(&key) {
-                let current = matches!(
-                    src.analysis,
-                    RawAnalysis::Noise {
-                        current_input: true
-                    }
-                ) && key.starts_with("inoise_");
-                let kind = match (src.axes == 0, current) {
-                    (true, true) => raw::RawType::Current,
-                    (true, false) => raw::RawType::Voltage,
-                    (false, true) => raw::RawType::CurrentDensity,
-                    (false, false) => raw::RawType::VoltageDensity,
-                };
-                (key, kind)
-            } else if matches!(
+        if matches!(src.analysis, RawAnalysis::Noise { .. }) && p.saved.contains(&key) {
+            let current = matches!(
                 src.analysis,
-                RawAnalysis::Four | RawAnalysis::Tf | RawAnalysis::Sens(_)
-            ) && p.vars.contains_key(&key)
-            {
-                (key, raw::RawType::NoType)
-            } else if !p.vars.contains_key(&key)
-                && !p.vars.contains_key(&format!("v({key})"))
-                && p.vars.contains_key(&format!("i({key})"))
-            {
-                (format!("i({key})"), raw::RawType::Current)
-            } else if key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                && (p.vars.contains_key(&key)
-                    || self.plots["const"].vars.contains_key(&key)
-                        && !p.vars.contains_key(&format!("v({key})")))
-            {
-                *custom = true;
-                (key, raw::RawType::NoType)
-            } else {
-                let observable = raw::Observable::parse(name)?;
-                let label = observable.canonical_name();
-                // Operators such as + and - are also legal in node names.
-                // A bare RAW name must identify an actual stored probe.
-                if !key.contains('(') && !p.vars.contains_key(&label) && !p.vars.contains_key(&key)
-                {
-                    return Err(format!("invalid RAW vector {name}").into());
+                RawAnalysis::Noise {
+                    current_input: true
                 }
-                (label, observable.kind())
-            },
-        )
+            ) && key.starts_with("inoise_");
+            let kind = match (src.axes == 0, current) {
+                (true, true) => raw::RawType::Current,
+                (true, false) => raw::RawType::Voltage,
+                (false, true) => raw::RawType::CurrentDensity,
+                (false, false) => raw::RawType::VoltageDensity,
+            };
+            (key, kind)
+        } else if matches!(
+            src.analysis,
+            RawAnalysis::Four | RawAnalysis::Tf | RawAnalysis::Sens(_)
+        ) && p.vars.contains_key(&key)
+        {
+            (key, raw::RawType::NoType)
+        } else if !p.vars.contains_key(&key)
+            && !p.vars.contains_key(&format!("v({key})"))
+            && p.vars.contains_key(&format!("i({key})"))
+        {
+            (format!("i({key})"), raw::RawType::Current)
+        } else {
+            // Only stored probes and explicit probe calls carry physical
+            // types. A bare expression like -y is also a legal node name.
+            if let Ok(observable) = raw::Observable::parse(name) {
+                let label = observable.canonical_name();
+                if key.contains('(')
+                    || key.starts_with('@')
+                    || (!p.vars.contains_key(&key) && p.vars.contains_key(&label))
+                {
+                    return (label, observable.kind());
+                }
+            }
+            // The VM already evaluated the expression. Export it like a
+            // let vector, retaining its spelling as a single RAW field.
+            *custom = true;
+            (key.split_whitespace().collect(), raw::RawType::NoType)
+        }
     }
 }
 

@@ -9,9 +9,13 @@ pub(super) use std::{env, fs};
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub(crate) const PS: f64 = 1e-12;
 
+pub(crate) fn strip_bom(src: &str) -> &str {
+    src.strip_prefix('\u{feff}').unwrap_or(src)
+}
+
 // Both restricted TOML dialects treat the first # as the start of a comment.
 pub(crate) fn config_lines(src: &str) -> impl Iterator<Item = (usize, &str)> {
-    src.lines().enumerate().filter_map(|(i, line)| {
+    strip_bom(src).lines().enumerate().filter_map(|(i, line)| {
         let line = line.split('#').next()?.trim();
         (!line.is_empty()).then_some((i + 1, line))
     })

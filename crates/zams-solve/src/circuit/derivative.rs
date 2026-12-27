@@ -3,6 +3,13 @@ use super::{Circuit, CircuitBuilder, Node, SmoothCurrent, Source, SourceLimit, G
 use std::{collections::BTreeMap, sync::Arc};
 
 impl CircuitBuilder {
+    /// A time-only copy of a prescribed waveform has no source Jacobian.
+    /// Keep the DAE equations for PAC and transient parameter adjoints, even
+    /// when the nominal drive is DC and its time derivative vanishes.
+    pub fn retain_source_derivatives(&mut self) {
+        self.linearize_sources = true;
+    }
+
     // Walk only independent KVL edges. A behavioral source's zero-volt
     // placeholder is not a short. Walking from p to n also handles floating
     // differential probes, reversed ammeters and stacked supplies.
@@ -79,7 +86,7 @@ impl CircuitBuilder {
         n: Node,
         order: usize,
     ) -> Option<Node> {
-        if order == 0 {
+        if self.linearize_sources || order == 0 {
             return None;
         }
         let path = self.prescribed_path(p, n)?;
@@ -129,6 +136,29 @@ impl CircuitBuilder {
         evaluate: impl Fn(f64, &[f64], &[f64]) -> f64 + Send + Sync + 'static,
         guards: impl IntoIterator<Item = impl Fn(f64, &[f64], &[f64]) -> bool + Send + Sync + 'static>,
     ) -> Option<Node> {
+        if self.linearize_sources && !ports.is_empty() {
+            return None;
+        }
+        let inputs = self.guarded_inputs(ports, guards, true)?;
+        Some(self.stamp_rate(move |t| (inputs.eval(t, &evaluate), None)))
+    }
+
+    /// Land on a continuous voltage law's slope changes, including clamps
+    /// driven by independent voltages. Keep the original KVL stamp.
+    pub fn prescribed_slope_guards(
+        &mut self,
+        ports: &[(Node, Node)],
+        guards: impl IntoIterator<Item = impl Fn(f64, &[f64], &[f64]) -> bool + Send + Sync + 'static>,
+    ) {
+        self.guarded_inputs(ports, guards, false);
+    }
+
+    fn guarded_inputs(
+        &mut self,
+        ports: &[(Node, Node)],
+        guards: impl IntoIterator<Item = impl Fn(f64, &[f64], &[f64]) -> bool + Send + Sync + 'static>,
+        rate_source: bool,
+    ) -> Option<Arc<Inputs>> {
         let paths = ports
             .iter()
             .map(|&(p, n)| self.prescribed_path(p, n))
@@ -138,7 +168,9 @@ impl CircuitBuilder {
             .map(|path| {
                 path.into_iter()
                     .map(|(index, sign)| {
-                        self.register_rate_source(index);
+                        if rate_source {
+                            self.register_rate_source(index);
+                        }
                         (sign, self.sources[index].2.clone())
                     })
                     .collect()
@@ -150,7 +182,7 @@ impl CircuitBuilder {
             self.rate_guards
                 .push(RateGuard(Arc::new(move |t| inputs.eval(t, &guard))));
         }
-        Some(self.stamp_rate(move |t| (inputs.eval(t, &evaluate), None)))
+        Some(inputs)
     }
 }
 

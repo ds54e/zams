@@ -1,0 +1,15 @@
+subckt resistor
+.subckt div in out
+R1 in out 1k
+.ends
+V1 a 0 1
+X1 a o div
+R2 o 0 1k
+.control
+op
+print v(o)
+alter r.x1.r1 = 3k
+op
+print v(o)
+.endc
+.end

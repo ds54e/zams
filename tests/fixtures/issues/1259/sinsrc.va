@@ -1,0 +1,10 @@
+`include "disciplines.vams"
+module sinsrc(p,n); inout p,n; electrical p,n;
+  (* desc="internal source voltage" *) real vs;
+  (* desc="power absorbed" *) real pw;
+  analog begin
+    vs = sin(2*3.141592653589793*1e6*$abstime);
+    I(p,n) <+ (V(p,n)-vs)/50;
+    pw = V(p,n)*(V(p,n)-vs)/50;
+  end
+endmodule

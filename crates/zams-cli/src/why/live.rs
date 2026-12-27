@@ -31,6 +31,33 @@ pub(super) fn plan<'a>(cards: &'a Cards, flags: &'a Flags, rc: Parasitics) -> Re
     Ok(plan)
 }
 
+pub(super) fn single_point_error(cards: &Cards) -> Box<dyn std::error::Error> {
+    let message = "this command requires a single deck point";
+    // Attribute the refusal only when there is a single sweep declaration.
+    let mut sweeps = cards.lines.iter().filter_map(|line| {
+        let (head, args) = crate::cards::split(&line.text);
+        if head.eq_ignore_ascii_case(".step")
+            || (head.eq_ignore_ascii_case(".temp") && args.split_whitespace().count() > 1)
+        {
+            Some((head, line.source.as_ref()?))
+        } else {
+            None
+        }
+    });
+    if let (Some((head, at)), None) = (sweeps.next(), sweeps.next()) {
+        return Box::new(crate::outcome::CodedError {
+            exit: crate::Exit::Input,
+            code: "INPUT",
+            file: at.file.display().to_string(),
+            line: at.line,
+            object: head.to_ascii_lowercase(),
+            message: message.into(),
+            hint: "Select one parameter and temperature point for the live check.",
+        });
+    }
+    crate::outcome::input(message)
+}
+
 pub(super) fn run(
     flags: &Flags,
     cards: &mut Cards,
@@ -55,17 +82,20 @@ pub(super) fn run(
             let grid = plan(cards, flags, rc.clone())?;
             if let Some(axis) = axis {
                 if grid.template.axes() != [axis.as_str()] {
-                    return Err("this command requires a single deck point".into());
+                    return Err(single_point_error(cards));
                 }
                 for i in 0..grid.template.point_count() {
                     let value = grid.template.point_parameters(i)?[&axis];
                     grid.point(i, &cache)
                         .and_then(|mut deck| inspect(&mut deck, flags, dc, None, report))
-                        .map_err(|e| format!("DC solve at {axis}={value}: {e}"))?;
+                        .map_err(|e| {
+                            crate::outcome::classify(e.as_ref())
+                                .error(format!("DC solve at {axis}={value}: {e}"))
+                        })?;
                 }
             } else {
                 if grid.template.point_count() != 1 {
-                    return Err("this command requires a single deck point".into());
+                    return Err(single_point_error(cards));
                 }
                 inspect(&mut grid.point(0, &cache)?, flags, dc, None, report)?;
             }
@@ -85,7 +115,7 @@ pub(super) fn run(
                 plan.line_domain = crate::mtline::Domain::Frequency;
             }
             if plan.template.point_count() != 1 {
-                return Err("this command requires a single deck point".into());
+                return Err(single_point_error(cards));
             }
             plan.point(0, &cache)
         };
@@ -135,9 +165,6 @@ pub(super) fn run(
 }
 
 pub(super) fn validate_outputs(deck: &LoadedDeck, c: &Circuit, solve: Solve) -> Result<()> {
-    if deck.elements().is_empty() && c.initial().is_empty() {
-        return Err("deck contains no circuit elements".into());
-    }
     for label in &deck.saves.labels {
         if label.contains('@') && matches!(solve, Solve::Selected(ConstraintAnalysis::Dc)) {
             crate::analysis::op::Signals::bind(deck, c, &[], &[label])?;

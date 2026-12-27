@@ -1,0 +1,4 @@
+cell="LATCH"
+netlist="latch.sp"
+slews_ps=[20]
+loads_ff=[10]

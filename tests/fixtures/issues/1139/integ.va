@@ -1,0 +1,5 @@
+`include "disciplines.vams"
+module integ(o,i); inout o,i; electrical o,i;
+parameter real k=1e6; parameter real ic=0.25;
+analog V(o) <+ idt(k*V(i),ic);
+endmodule

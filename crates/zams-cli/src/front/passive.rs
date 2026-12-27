@@ -15,6 +15,7 @@ pub(super) fn model_kind(kind: &str) -> Option<&'static str> {
 pub(super) struct Models {
     pub(super) noise: BTreeMap<String, resistor::Noise>,
     pub(super) resistor_nominals: BTreeMap<String, (f64, f64)>,
+    pub(super) capacitor_nominals: BTreeMap<String, (f64, f64)>,
     devices: BTreeMap<String, BTreeMap<String, Geometry>>,
     warned_models: HashSet<String>,
     pub(super) resistor_offsets_per_side: bool,
@@ -195,13 +196,16 @@ impl Models {
             if m < 0. {
                 return Err(format!("{cmd}: m must be nonnegative").into());
             }
+            let multiplier = factor * scale * m;
+            if let Some(&nominal) = model.get("cap") {
+                let total = multiplier * scope.multiplier;
+                if total != 1. {
+                    self.capacitor_nominals
+                        .insert(scope.name(cmd), (nominal, total));
+                }
+            }
             Geometry::C(capacitor::Geometry::bind(
-                cmd,
-                name,
-                &model,
-                &instance,
-                factor * scale * m,
-                ic,
+                cmd, name, &model, &instance, multiplier, ic,
             )?)
         };
         self.devices

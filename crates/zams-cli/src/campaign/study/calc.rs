@@ -2,9 +2,13 @@ use super::*;
 use zams_solve::Complex64;
 
 impl Capture {
+    fn complex(&self) -> bool {
+        matches!(self.kind.as_str(), "complex" | "cmrr" | "psrr")
+    }
+
     pub fn width(&self, grid: &[f64]) -> usize {
         match self.kind.as_str() {
-            "complex" | "cmrr" | "psrr" => 2 * grid.len(),
+            _ if self.complex() => 2 * grid.len(),
             "psd" | "levels" | "samples" | "strobe" => grid.len(),
             _ => 1,
         }
@@ -161,6 +165,16 @@ impl Calc {
             "value" | "min" | "max" | "mean" | "last" | "magnitude" | "db" => (),
             _ => return Err(format!("invalid calculator {} for {}", self.op, c.kind).into()),
         }
+        if let Some(i) = self.index {
+            let count = match self.op.as_str() {
+                "magnitude" | "db" if c.complex() => g.len(),
+                "value" | "magnitude" | "db" | "inl" | "dnl" => c.width(g),
+                _ => return Err(format!("index is not supported for {}", self.op).into()),
+            };
+            if i >= count {
+                return Err("invalid sample index".into());
+            }
+        }
         Ok(())
     }
 
@@ -208,10 +222,12 @@ impl Calc {
             "max" => x.iter().copied().fold(f64::NEG_INFINITY, f64::max),
             "mean" => sum(x.iter().copied()) / x.len() as f64,
             "magnitude" | "db" => {
-                let v = if matches!(c.kind.as_str(), "complex" | "cmrr" | "psrr") {
-                    x[x.len() - 2].hypot(x[x.len() - 1])
+                let v = if c.complex() {
+                    let pairs = x.as_chunks::<2>().0;
+                    let [re, im] = pairs[self.index.unwrap_or(pairs.len() - 1)];
+                    re.hypot(im)
                 } else {
-                    x[x.len() - 1].abs()
+                    x[self.index.unwrap_or(x.len() - 1)].abs()
                 };
                 if self.op == "db" {
                     20. * v.log10()

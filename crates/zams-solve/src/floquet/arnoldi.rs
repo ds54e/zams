@@ -143,10 +143,21 @@ impl Monodromy {
         if n > 256 {
             return self.clustered();
         }
-        Ok((
-            arnoldi(n, n, n, Selection::Full, |v| self.apply(v))?.values,
-            None,
-        ))
+        // A full projection already costs n products. Form the map in its
+        // original coordinates so eigen() can isolate algebraic modes and
+        // balance charge and voltage scales *before* mixing their columns.
+        // Arnoldi on a raw ddt(C*V) state can lose the physical mode to
+        // cancellation between entries of order 1/C.
+        let mut map = vec![vec![Complex64::default(); n]; n];
+        let mut axis = vec![0.; n];
+        for j in 0..n {
+            axis[j] = 1.;
+            for (row, value) in map.iter_mut().zip(self.apply(&axis)?) {
+                row[j].re = value;
+            }
+            axis[j] = 0.;
+        }
+        Ok((leading(map, Selection::Full)?, None))
     }
 }
 
@@ -155,8 +166,29 @@ pub(crate) fn projected_values(
     n: usize,
     dimension: usize,
     krylov_dim: usize,
-    apply: impl FnMut(&[f64]) -> Result<Vec<f64>>,
+    mut apply: impl FnMut(&[f64]) -> Result<Vec<f64>>,
 ) -> Result<Vec<Complex64>> {
+    // On a full real projection, use the physical coordinate axes. A ddt
+    // unknown can be larger than its voltage by a factor of omega. Mixing
+    // the two in an orthogonal basis loses the small reciprocal entries
+    // before the eigensolver can balance the matrix. This costs n products
+    // either way. Packed complex Bloch vectors still need their own basis.
+    if n > 0 && dimension == n && krylov_dim >= n {
+        let mut matrix = vec![vec![Complex64::default(); n]; n];
+        let mut axis = vec![0.; n];
+        for j in 0..n {
+            axis[j] = 1.;
+            let column = apply(&axis)?;
+            axis[j] = 0.;
+            if column.len() != n {
+                return Err(error("invalid Floquet product dimension").into());
+            }
+            for (row, value) in matrix.iter_mut().zip(column) {
+                row[j].re = value;
+            }
+        }
+        return leading(matrix, Selection::TopEight);
+    }
     Ok(arnoldi(n, dimension, krylov_dim, Selection::TopEight, apply)?.values)
 }
 
@@ -472,6 +504,23 @@ pub(crate) fn checked_multipliers(
 mod tests {
     use super::*;
     use crate::{CircuitBuilder, Config, GROUND};
+
+    #[test]
+    fn full_real_projection_preserves_multipliers_in_derivative_units() -> Result<()> {
+        // A diagonal change of units on [[.75, .25], [.25, .75]].
+        let omega = 3e8;
+        let roots = projected_values(2, 2, 24, |v| {
+            Ok(vec![
+                0.75 * v[0] + 0.25 * v[1] / omega,
+                0.25 * omega * v[0] + 0.75 * v[1],
+            ])
+        })?;
+        assert_eq!(roots.len(), 2);
+        for (root, expected) in roots.iter().zip([1., 0.5]) {
+            assert!((*root - Complex64::new(expected, 0.)).abs() < 1e-12);
+        }
+        Ok(())
+    }
 
     #[test]
     fn event_cutoff_keeps_interleaved_conjugates() {

@@ -70,6 +70,13 @@ fn bits(wave: &mut Reader<File>, label: &str) -> Vec<u64> {
     column(wave, label).into_iter().map(f64::to_bits).collect()
 }
 
+fn sample_keys(times: &[u64]) -> impl Iterator<Item = (u64, bool)> + '_ {
+    times
+        .iter()
+        .enumerate()
+        .map(|(i, &t)| (t, times.get(i + 1) == Some(&t)))
+}
+
 #[test]
 fn independent_rc_islands_match_isolated_runs_at_zero_ulp() {
     let b = Bench::new();
@@ -95,8 +102,20 @@ endmodule",
         let times = bits(&mut merged, "time_s");
         let events = String::from_utf8(b.bytes(&format!("{tag}.events"))).unwrap();
         let vcd = String::from_utf8(b.bytes(&format!("{tag}.vcd"))).unwrap();
-        let indices: BTreeMap<_, _> = times.iter().copied().zip(0..).collect();
-        assert!(times.windows(2).all(|t| t[0] < t[1]));
+        let indices: BTreeMap<_, _> = sample_keys(&times).zip(0..).collect();
+        assert_eq!(indices.len(), times.len());
+        assert!(times.windows(2).all(|t| t[0] <= t[1]));
+        let paired: Vec<_> = sample_keys(&times)
+            .filter_map(|(t, left)| left.then_some(t))
+            .collect();
+        if grid == "adaptive" {
+            assert_eq!(
+                paired,
+                [17., 31., 81., 92.].map(|ps| (ps * 1e-12_f64).to_bits())
+            );
+        } else {
+            assert!(paired.is_empty());
+        }
         for name in ["fast", "slow"] {
             let isolated = format!("{tag}-{name}");
             simulate(&b, &isolated, mode, grid, &[name]);
@@ -110,9 +129,9 @@ endmodule",
                 let label = format!("v({name}.{node})");
                 let values = bits(&mut merged, &label);
                 let expected = bits(&mut reference, &format!("v({node})"));
-                for (&time, value) in oracle.iter().zip(expected) {
+                for ((time, left), value) in sample_keys(&oracle).zip(expected) {
                     // Adaptive recordings can also contain budget-only host exchanges.
-                    if let Some(&i) = indices.get(&time) {
+                    if let Some(&i) = indices.get(&(time, left)) {
                         assert_eq!(
                             values[i],
                             value,
@@ -120,6 +139,7 @@ endmodule",
                             f64::from_bits(time)
                         );
                     } else {
+                        assert!(!left, "lost pre-edge sample");
                         assert_eq!(grid, "adaptive");
                         let ps = (f64::from_bits(time) / 1e-12).round();
                         assert_eq!(ps * 1e-12, f64::from_bits(time), "lost mesh endpoint");

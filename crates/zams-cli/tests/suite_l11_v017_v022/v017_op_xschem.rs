@@ -393,6 +393,112 @@ M1 0 g d 0 dut w=10u l=1u
 }
 
 #[test]
+fn issue_1072_spectre_mos1_currents_match_spice_across_output_paths() {
+    let b = Bench::new("");
+    let native = include_str!("../../../../tests/fixtures/issues/1072/native.scs");
+    let spice = native.replace(
+        "M1 (out in 0 0) nm w=1u l=1u",
+        "simulator lang=spice\nM1 out in 0 0 nm w=1u l=1u\nsimulator lang=spectre",
+    );
+    for (mode, card) in [
+        ("op", "o1 dc"),
+        ("dc", "o1 dc dev=V1 param=dc start=0 stop=1 step=0.5"),
+        ("sim", "t1 tran step=1n stop=2n"),
+    ] {
+        let run = |deck: &str| {
+            fs::write(b.0.join("dut.scs"), deck.replace("o1 dc", card)).unwrap();
+            b.run(&["dut.scs", "-o", "out.csv"]);
+            let csv = fs::read_to_string(b.0.join("out.csv")).unwrap();
+            b.run(&[
+                mode,
+                "--netlist",
+                "dut.scs",
+                "--raw-out",
+                "test.raw",
+                "--raw-ascii",
+            ]);
+            (csv, b.raw())
+        };
+        let output = run(native);
+        assert_eq!(output, run(&spice));
+        let (csv, raw) = output;
+        let header = csv.lines().next().unwrap();
+        let drain = column(&raw, "i(@m1[id])");
+        assert!(header.contains("i(@m1[id])"));
+        assert!((drain.last().unwrap().0 - 12.5e-6).abs() < 2e-12);
+        if mode == "dc" {
+            assert_eq!(drain.len(), 3);
+            assert_eq!(drain[0].0, 0.);
+        }
+        for pin in ["ig", "is", "ib"] {
+            let label = format!("i(@m1[{pin}])");
+            assert_eq!(header.contains(&label), mode != "sim");
+            assert_eq!(raw.contains(&label), mode != "sim");
+        }
+    }
+}
+
+#[test]
+fn issue_1072_spectre_terminal_selectors_distinguish_mos1_and_branch_currents() {
+    let b = Bench::new("");
+    let deck = include_str!("../../../../tests/fixtures/issues/1072/native.scs")
+        .replace("opts options currents=all", "save M1:1 M1:d V1:1");
+    fs::write(b.0.join("dut.scs"), deck).unwrap();
+    b.run(&["dut.scs", "-o", "out.csv"]);
+    let csv = fs::read_to_string(b.0.join("out.csv")).unwrap();
+    assert_eq!(csv.lines().next(), Some("i(@m1[id]),i(v1)"));
+    let row = csv.lines().nth(1).unwrap();
+    let (id, supply) = row.split_once(',').unwrap();
+    assert!((id.parse::<f64>().unwrap() + supply.parse::<f64>().unwrap()).abs() < 1e-14);
+}
+
+#[test]
+fn issue_1072_spectre_mos1_binds_hierarchical_and_explicit_probes() {
+    let b = Bench::new("");
+    let deck = include_str!("../../../../tests/fixtures/issues/1072/native.scs")
+        .replace(
+            "opts options currents=all",
+            "simulator lang=spice\n.options savecurrents\nsimulator lang=spectre",
+        )
+        .replace(
+            "M1 (out in 0 0) nm w=1u l=1u",
+            "subckt cell (d g)\nM1 (d g 0 0) nm w=1u l=1u m=2\nends cell\nX1 (out in) cell",
+        );
+    fs::write(b.0.join("dut.scs"), &deck).unwrap();
+    let run = |args: &[&str]| {
+        b.run(
+            &[
+                &["op", "dut.scs", "--raw-out", "test.raw", "--raw-ascii"][..],
+                args,
+            ]
+            .concat(),
+        );
+        b.raw()
+    };
+    let raw = run(&[]);
+    let id = column(&raw, "i(@m.x1.m1[id])");
+    assert!((id[0].0 - 25e-6).abs() < 2e-12);
+    assert_eq!(
+        column(&run(&["--probe", "@x1.m1[id]"]), "i(@x1.m1[id])"),
+        id
+    );
+    let pins = deck.replace(
+        "o1 dc",
+        "save X1.M1:d X1.M1:1 X1.M1:g X1.M1:s X1.M1:b\no1 dc",
+    );
+    fs::write(b.0.join("dut.scs"), pins).unwrap();
+    b.run(&["dut.scs", "-o", "out.csv"]);
+    let csv = fs::read_to_string(b.0.join("out.csv")).unwrap();
+    assert_eq!(
+        csv.lines().next(),
+        Some("i(@m.x1.m1[id]),i(@m.x1.m1[ig]),i(@m.x1.m1[is]),i(@m.x1.m1[ib]),i(v1)")
+    );
+    let renamed = deck.replace("M1 (d", "Dut (d");
+    fs::write(b.0.join("dut.scs"), renamed).unwrap();
+    assert_eq!(column(&run(&[]), "i(@x1.dut[id])"), id);
+}
+
+#[test]
 fn dc_regions_and_signed_terminal_currents_include_tied_source_and_bulk() {
     let b = Bench::new(&format!("{MOS}\nVd d 0 0.3\nVg g 0 0\n.dc vg 0 0.8 0.2"));
     b.run(&[
@@ -476,7 +582,14 @@ fn launcher_and_opt_in_shim_accept_stock_argument_lists() {
     let link = b.0.join("linked ngspice");
     let copy = b.0.join("NGSPICE.EXE");
     let hard = b.0.join("zams-ngspice");
-    fs::copy(ZAMS, &copy).unwrap();
+    // Keep the writable descriptor in the child so a concurrent fork
+    // cannot inherit it and make exec fail with ETXTBSY.
+    assert!(Command::new("cp")
+        .arg(ZAMS)
+        .arg(&copy)
+        .status()
+        .unwrap()
+        .success());
     fs::hard_link(&copy, &hard).unwrap();
     std::os::unix::fs::symlink(&copy, &link).unwrap();
     for program in [copy, hard, link] {
@@ -651,6 +764,80 @@ M1 d g 0 0 dut w=10u l=1u nrd=1 nrs=1
     );
     assert!((column(&raw, "@m1[gm]")[0].0 - 5.405946829136639e-4).abs() < 1e-10);
     assert!(column(&raw, "i(@m1[is])")[0].0 > 0.);
+}
+
+#[test]
+fn issue_1124_psp_pin_currents_follow_interchange_without_changing_raw_outputs() {
+    let path = osdi_dir::osdi_dir().join("osdi/psp103.osdi");
+    if !path.is_file() {
+        return;
+    }
+    let lib = path.to_str().unwrap();
+    let b = Bench::new("");
+    let read = |cmd, deck: &str| {
+        fs::write(b.0.join("test.sp"), deck).unwrap();
+        let [one, four] = ["1", "4"].map(|workers| {
+            b.run(&[
+                cmd,
+                "test.sp",
+                "--osdi",
+                lib,
+                "--threads",
+                workers,
+                "--raw-out",
+                "test.raw",
+                "--raw-ascii",
+            ]);
+            b.raw()
+        });
+        assert_eq!(one, four);
+        one
+    };
+    let deck = include_str!("../../../../tests/fixtures/issues/1124/op.sp")
+        .replace(".save all", ".save all @m1[ide] @m1[ise] @m1[sdint]");
+    for polarity in [1., -1.] {
+        for reversed in [false, true] {
+            let vd = if reversed { -0.5 } else { 0.5 } * polarity;
+            let source = deck
+                .replace("type=1", &format!("type={polarity}"))
+                .replace("0 -0.5", &format!("0 {vd}"))
+                .replace("0 0.8", &format!("0 {}", 0.8 * polarity))
+                .replace("0 -0.6", &format!("0 {}", -0.6 * polarity));
+            let raw = read("op", &source);
+            let at = |name| column(&raw, name)[0].0;
+            let (id, is) = (at("i(@m1[id])"), at("i(@m1[is])"));
+            let (ide, ise) = (at("i(@m1[ide])"), at("@m1[ise]"));
+            assert_eq!(at("@m1[sdint]") < 0., reversed);
+            assert_eq!((id, is), if reversed { (ise, ide) } else { (ide, ise) });
+            // Saved MOS currents use the same polarity convention as MOS1.
+            assert!((id + polarity * at("i(vd)")).abs() < 2e-12, "{raw}");
+            let [one, four] = ["1", "4"].map(|threads| {
+                b.run(&[
+                    "op",
+                    "test.sp",
+                    "--osdi",
+                    lib,
+                    "--threads",
+                    threads,
+                    "--info",
+                    "oppoint",
+                ])
+            });
+            assert_eq!(one, four);
+            assert!(one.contains(&format!("\"reversed\":{reversed}")), "{one}");
+        }
+    }
+    let raw = read(
+        "sim",
+        include_str!("../../../../tests/fixtures/issues/1124/pass.sp"),
+    );
+    let id = column(&raw, "i(@m1[id])");
+    let supply = column(&raw, "i(vin)");
+    for k in [20, 220] {
+        // The small difference is displacement current at the print point.
+        assert!((id[k].0 + supply[k].0).abs() < 1e-6);
+    }
+    assert!(id[20].0 > 1e-4 && id[220].0 < -1e-4);
 }
 
 #[test]
@@ -1077,5 +1264,37 @@ fn temperature_list_preserves_order_and_recomputes_temper() {
     );
     for ((i, _), r) in column(&raw, "i(v1)").into_iter().zip([960., 1080., 1025.]) {
         assert!((i + 1. / r).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn issue_1264_resistor_observables_follow_the_effective_resistance() {
+    for (params, r) in [
+        ("dtemp=10", 1000.),
+        ("tc1=1m dtemp=10", 1010.),
+        ("tc1=1m temp=50", 1023.),
+    ] {
+        for analysis in [".op", ".dc v1 1 2 1", ".tran 1n 2n", ".ac lin 1 1 1"] {
+            let ac = analysis.starts_with(".ac");
+            let probes = if ac { "@r1[i]" } else { "@r1[i] @r1[p] @r1[r]" };
+            let b = Bench::new(&format!(
+                "V1 a 0 2 AC 2\nR1 a 0 1k {params}\n.save {probes}\n{analysis}"
+            ));
+            b.run(&["test.sp", "-o", "probes.csv"]);
+            let csv = fs::read_to_string(b.0.join("probes.csv")).unwrap();
+            let row: Vec<f64> = csv
+                .lines()
+                .last()
+                .unwrap()
+                .split(',')
+                .map(|x| x.parse().unwrap())
+                .collect();
+            let values = &row[usize::from(analysis != ".op")..];
+            assert!((values[0] - 2. / r).abs() < 1e-12, "{params}: {csv}");
+            if !ac {
+                assert!((values[1] - 4. / r).abs() < 1e-12, "{params}: {csv}");
+                assert!((values[2] - r).abs() < 1e-9, "{params}: {csv}");
+            }
+        }
     }
 }

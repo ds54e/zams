@@ -8,6 +8,8 @@ pub enum AmsError {
     /// Leading right and left multipliers could not be certified.
     FloquetUnresolved(String),
     NoiseUnresolved(String),
+    /// A valid transient measurement has no usable threshold crossing.
+    CrossingUnresolved(&'static str),
     /// The forward jump needed a local charge group with no transpose yet.
     FloatingChargeGroupAdjoint,
     InvalidTime(&'static str),
@@ -33,6 +35,7 @@ impl fmt::Display for AmsError {
                 "PSTB unstable probe remainder with both terminals grounded"
             ),
             Self::NoiseUnresolved(msg) => write!(f, "noise unresolved: {msg}"),
+            Self::CrossingUnresolved(msg) => f.write_str(msg),
             Self::FloquetUnresolved(msg) => write!(f, "Floquet stability undecidable: {msg}"),
             Self::FloatingChargeGroupAdjoint => write!(
                 f,

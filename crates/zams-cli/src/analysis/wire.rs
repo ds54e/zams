@@ -441,7 +441,8 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
     if fmax.is_some_and(|hz| hz <= 0.) {
         return Err("--rc-fmax requires a positive band edge".into());
     }
-    let mut deck = crate::deck::load_deck(&path, &flags)?;
+    // Both DC and small-signal wire objectives use the source's DC bias.
+    let mut deck = crate::deck::load_single_deck(&path, &flags, false, Some("sens"))?;
     crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
     let obj = objective(&deck, &flags)?;
     let mut rc = deck.parasitics.take().ok_or("missing wire extraction")?;

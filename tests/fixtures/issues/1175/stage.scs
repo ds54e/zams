@@ -1,0 +1,11 @@
+simulator lang=spectre
+parameters wn=1 wp=2
+subckt stage (n p)
+parameters wn=1 wp=2
+rn (n 0) resistor r=1k*wn
+rp (p 0) resistor r=1k*wp
+ends stage
+in (0 n) isource dc=1m
+ip (0 p) isource dc=1m
+x1 (n p) stage wn=wn*4 wp=wn*8
+op1 dc

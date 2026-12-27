@@ -13,7 +13,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
 };
-use zams_api::{PhysTime, SvTick};
+use zams_api::{PhysTime, SvTick, ONE_TICK};
 use zams_cli::xwf2;
 use zams_solve::{
     fnv1a, incremental_cache::DigitalCheckpointEnvelope, BridgeCheckpoint, Logic, FNV_OFFSET,
@@ -803,6 +803,7 @@ impl Replay {
             return Err("checkpoint wave prefix length differs from cut".into());
         }
         let mut previous = -1.;
+        let mut paired = false;
         let mut start = 0;
         let mut row = vec![0.; reader.labels().len()];
         // Legacy XWF2 bounds each dimension independently. Decode at most
@@ -831,12 +832,21 @@ impl Replay {
                     None if index + 1 == rows => Some(tick),
                     None => None,
                 };
-                if row[0] <= previous
+                // Only a nonzero adaptive exchange can have a left/settled pair.
+                let repeated = row[0] == previous;
+                if repeated {
+                    let at = crate::wave::vcd::sample_time(row[0], circuit.quantum)?;
+                    if uniform.is_some() || paired || at.0 == 0 || !at.0.is_multiple_of(ONE_TICK) {
+                        return Err("invalid checkpoint wave sample pair".into());
+                    }
+                }
+                if row[0] < previous
                     || expected_tick.is_some_and(|t| row[0] != t as f64 * circuit.quantum.seconds())
                 {
                     return Err("checkpoint wave time differs from recording grid".into());
                 }
                 previous = row[0];
+                paired = repeated;
                 if circuit.recording {
                     wave.row(&row)?;
                 }

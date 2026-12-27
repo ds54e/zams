@@ -79,8 +79,10 @@ By default a live run executes every
 active `.op`, `.dc`, `.tran`, `.ac` and `.noise` analysis. With none of these
 cards, it solves the DC operating point. Use `--analysis` to select one
 solve or `--time` to inspect a specific time. Live checks validate output
-references and initial voltage constraints. Decks without circuit elements
-return `refusal`. Static text inspection alone cannot establish a pass.
+references and initial voltage constraints. A live check accepts one deck
+point, including a card's own `.dc` sweep. Multiple points from `.step` or
+`.temp` and decks without circuit elements return `refusal` with exit 3.
+Static text inspection alone cannot establish a pass.
 
 | `status` | Exit | Meaning |
 | --- | --- | --- |
@@ -112,7 +114,10 @@ standard-normal coordinates, radius `beta`, measured `value`, signed margin
 `g` (positive on the failing side), status and reason. Replay maps the labels
 back to the current draw sites and applies the same correlation transform.
 It recomputes the metric and margin and keeps the saved search verdict and
-reason. A saved FAIL exits 1 and a saved INCONCLUSIVE exits 5.
+reason. Mandatory `.assert` checks apply at nominal bias, during the search
+and confirmation, and at the replayed point. A violation yields FAIL (exit 1).
+Unknown time resolution yields INCONCLUSIVE (exit 5) unless a failure is
+known. A saved PASS cannot override either assertion result.
 Use the same deck, probes, analysis, variation mode and point grid.
 
 ```sh
@@ -259,8 +264,16 @@ two samples, a strictly increasing `time_s` axis and one corresponding signal.
 
 Supply all four limits in volts and seconds. Use nonnegative values and
 choose `--delta-t` strictly between zero and 10% of the shorter trace span.
-The default comparison checks both directions and matches qualifying
-glitches in order. Use `--rnm-side a` or `--rnm-side b` for a held signal.
+The default comparison requires equal trace spans and matches qualifying
+glitches in order. It shifts the whole recording by the difference in start
+times, which must be within `--delta-t`. If both recordings start together,
+the shift is zero. Identical time axes require every pair of samples to
+agree within `--epsilon-v`. For different axes, the comparison checks both
+sets of sample times with interpolation after the shift. A 20 ps delay
+inside a ramp of 0.1 V/ns therefore needs 2 mV of voltage tolerance when
+both recordings start together, even with `--delta-t 100p`.
+
+Use `--rnm-side a` or `--rnm-side b` for a held signal.
 Alternatively, `--autonomous metrics-only` compares period and RMS jitter
 within `--delta-t` and the first three harmonic RMS voltages within
 `--epsilon-v`. It needs at least three rising mid-swing crossings.
@@ -268,6 +281,17 @@ within `--delta-t` and the first three harmonic RMS voltages within
 Read `summary.study_equiv.corners[]` in manifest order for the labels,
 `reason_code`, `mode` and `time_axes_identical`. In `tube` mode, `n_a` and
 `n_b` count events and `a_to_b` and `b_to_a` report directional coverage.
+Both can be true even when the required alignment fails.
+
+| Reason code | Meaning |
+| --- | --- |
+| `PASS` | All applicable checks passed. |
+| `UNMATCHED_GLITCH` | Qualifying glitches differ in count, polarity or timing beyond `--delta-t`. |
+| `EVENT_COUNT_MISMATCH` | The traces have different event counts. |
+| `TUBE_EXCEEDED` | A same-axis sample exceeds the voltage limit, directional coverage fails, or a metrics-only limit is exceeded. |
+| `ORDER_VIOLATED` | Different axes have coverage both ways but fail the equal-span, start-time or aligned voltage check. |
+| `TUBE_USAGE_INVALID` | The recordings or limits are invalid for the selected mode. |
+
 `summary.study_equiv.pvt_summary` gives `total`, `passed`, `failed`,
 `inconclusive` and `worst_corner`. All passes exit 0 with a null worst
 corner. A mismatch exits 1. Invalid input exits 3 (`TUBE_USAGE_INVALID`).
@@ -387,7 +411,7 @@ Give 1 to 64 strictly increasing SPICE times from zero through `tstop`,
 inclusive. The transient lands on each requested time. For each settled
 state Zams linearizes the circuit there and runs the deck's AC sweep.
 Use `--uic` to skip DC initialization. Other supported simulation options
-are `--set`, `--param-seed`, `--temp`, `--osdi` and `--osdi-dir`.
+are `--threads`, `--set`, `--param-seed`, `--temp`, `--osdi` and `--osdi-dir`.
 
 Text output gives a `# actimes` line per time and a table per settled state.
 With `--json`, read `summary.actimes.reason_code`, `t_stop_s` and `snapshots[]`.
@@ -403,6 +427,9 @@ Each snapshot contains `time_s`, `reason_code` and two result fields.
 Settlement requires finite values with `dv` at most 1 nV, `di` at most
 1 pA, `equilibrium_distance` at most 1e-6 and `g2_growth` at most 0.5.
 Both change limits include drift projected over the print interval.
+After two trapezoidal steps, the current check discounts an alternating
+branch current only when both successive endpoint averages agree with the
+recomputed DC current within projected roundoff.
 The growth estimate ignores roundoff separately for voltage and current.
 Zams reports `di` as zero at or below the current roundoff floor of
 `64 × ε × max(I_peak, I_KCL)`. Here `ε` is double-precision machine epsilon

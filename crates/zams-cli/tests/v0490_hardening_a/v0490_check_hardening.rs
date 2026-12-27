@@ -51,6 +51,44 @@ fn hits(doc: &Json) -> Vec<&str> {
 }
 
 const STATIC: &str = "floating_gate,level_shifter,bulk_diode";
+const JFET_DRIVE: &str = "Vd d 0 1
+Vg g 0 1
+J1 d g o jn
+M1 q o 0 0 nm w=1u l=1u
+R1 q d 1k
+.model nm nmos level=1 vto=0.5 kp=200u
+.model jn njf vto=-2 beta=1m
+.tran 0.1n 20n";
+
+#[test]
+fn jfet_channel_drives_a_mos_gate_only_above_the_dynamic_threshold() {
+    let b = Bench::new();
+    for model in ["njf", "pjf"] {
+        let deck = JFET_DRIVE.replace("njf", model);
+        b.deck(&deck);
+        assert!(hits(&erc(&b, "floating_gate,dyn_highz", &[], 0)).is_empty());
+        // Vds = Vgs = 0. The zero-bias channel conductance is 4 mS.
+        erc(&b, "dyn_highz", &["--node", "o", "--g-min", "3m"], 0);
+        let high = erc(&b, "dyn_highz", &["--node", "o", "--g-min", "5m"], 1);
+        assert_eq!(hits(&high), ["o"]);
+        b.deck(&deck.replace("vto=-2", "vto=2"));
+        assert_eq!(hits(&erc(&b, "dyn_highz", &["--node", "o"], 1)), ["o"]);
+    }
+}
+
+#[test]
+fn jfet_gate_is_separate_and_unavailable_channel_bias_is_located() {
+    let b = Bench::new();
+    b.deck(&JFET_DRIVE.replace("d g o jn", "d o g jn"));
+    assert_eq!(hits(&erc(&b, "floating_gate", &[], 1)), ["m1"]);
+
+    b.deck(&JFET_DRIVE.replace("beta=1m", "beta=1m rd=10"));
+    let unknown = erc(&b, "dyn_highz", &["--node", "o"], 5);
+    assert!(hits(&unknown).is_empty());
+    assert_eq!(unknown["diagnostics"].array()[0]["object"].string(), "j1");
+    erc(&b, "dyn_highz", &["--node", "d"], 0);
+}
+
 const MIXED: &str = ".model n nmos level=1 vto=.4 kp=150u
 .model p pmos level=54 vth0=-.5 k1=.53 k2=-.0186
 .model q npn(is=1e-14 bf=1)

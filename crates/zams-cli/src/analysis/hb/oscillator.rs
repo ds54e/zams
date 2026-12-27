@@ -1,7 +1,7 @@
 use super::*;
 use zams_solve::oscillator::{pulling_spectrum, vswr_point};
 
-pub(super) fn run(deck: &LoadedDeck, flags: &Flags) -> Result<()> {
+pub(super) fn run(deck: &LoadedDeck, flags: &Flags, out: impl std::io::Write) -> Result<()> {
     let get = |key: &str| flags.get(key).ok_or_else(|| format!("missing {key}"));
     let workers = crate::analysis::threads(flags)?;
     let mut table = Table::for_flags(flags)?;
@@ -92,5 +92,5 @@ pub(super) fn run(deck: &LoadedDeck, flags: &Flags) -> Result<()> {
             table.row_fmt(format_args!("{f0},{hz},{half},{locked},{f},{a},{}", a * a));
         }
     }
-    table.write(crate::outcome::stdout())
+    table.write(out)
 }

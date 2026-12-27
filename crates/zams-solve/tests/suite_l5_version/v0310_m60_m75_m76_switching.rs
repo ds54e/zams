@@ -290,3 +290,20 @@ Vprobe out drv 0
         }
     }
 }
+
+#[test]
+fn issue_968_constrained_source_currents_preserve_pstb_and_transpose() {
+    // Voltage-only feedback isolates the load from the extra capacitance.
+    // The second case includes the series Vbias, Efb and Vprobe constraints.
+    for plates in ["Cin in 0 10u", "Cret ret 0 1p\nCctrl ctrl 0 1p"] {
+        let deck = FEEDBACK.replace(".tran", &format!("{plates}\n.tran"));
+        let orbit = shoot(&sim(&deck, 1), 1e-6).unwrap();
+        duality(&orbit.refined.monodromy(Boundary::Periodic).unwrap());
+        let report = orbit.pstb_with_workers(&[1e5], "vprobe", 1).unwrap();
+        let gain = report.points[0].return_ratio;
+        assert!(
+            (gain - Complex64::new(-0.0185866, -0.0199546)).abs() < 1e-6,
+            "{plates}: {gain:?}"
+        );
+    }
+}

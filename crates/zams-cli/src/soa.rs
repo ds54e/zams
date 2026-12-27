@@ -144,6 +144,7 @@ One monitor prints a JSON object. Multiple monitors print an ordered JSON array.
         .then(|| crate::analysis::threads(&flags))
         .transpose()?;
     crate::outcome::phase(crate::Exit::Input);
+    let mut out = crate::result_output()?;
     let deck = load_transient_deck(
         Path::new(flags.get("--netlist").ok_or("missing --netlist")?),
         &flags,
@@ -169,6 +170,7 @@ One monitor prints a JSON object. Multiple monitors print an ordered JSON array.
                 .ok_or("missing --thermal-history")?,
             flags.get("--cmin"),
             workers,
+            out,
         );
     }
     if flags.contains_key("--thermal-history") {
@@ -187,7 +189,7 @@ One monitor prints a JSON object. Multiple monitors print an ordered JSON array.
         workers,
         Scope::Point(0),
     )?;
-    writeln!(crate::outcome::stdout(), "{report}")?;
+    writeln!(out, "{report}")?;
     verdict(failed)
 }
 
@@ -296,8 +298,16 @@ pub(super) fn check_assertions(deck: &LoadedDeck, scope: Scope) -> Result<()> {
 }
 
 pub(super) fn assess(deck: &LoadedDeck, scope: Scope) -> Result<Option<(bool, String)>> {
+    assess_on(deck, scope, || deck.assertion_circuit())
+}
+
+pub(super) fn assess_on(
+    deck: &LoadedDeck,
+    scope: Scope,
+    circuit: impl FnOnce() -> Result<Circuit>,
+) -> Result<Option<(bool, String)>> {
     if deck.soa.iter().any(|m| m.assertion) {
-        let circuit = deck.circuit()?;
+        let circuit = circuit()?;
         validate_assertions(deck, &circuit, deck.tran.is_some())?;
         crate::sim::noise::reject_unsupported(deck, ".assert")?;
         let (report, failed) = evaluate(deck, circuit, &deck.soa, None, None, scope)?;
@@ -430,10 +440,20 @@ fn evaluate<'a>(
                 "V"
             });
             check.value = Some(peak.value);
-            if m.kind == Kind::Min {
-                check.min = Some(m.limit)
-            } else {
-                check.max = Some(m.limit)
+            match m.kind {
+                Kind::Absolute => {
+                    check.min = Some(-m.limit);
+                    check.max = Some(m.limit);
+                    check.margin = Some(m.limit - peak.value.abs());
+                }
+                Kind::Max => {
+                    check.max = Some(m.limit);
+                    check.margin = Some(m.limit - peak.value);
+                }
+                Kind::Min => {
+                    check.min = Some(m.limit);
+                    check.margin = Some(peak.value - m.limit);
+                }
             }
             if m.assertion && exit != Exit::Ok && (failed.is_none() || exit == Exit::Fail) {
                 failed = Some((m, exit));

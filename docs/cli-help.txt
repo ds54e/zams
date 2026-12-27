@@ -1,7 +1,7 @@
-# Zams v0.58.0 Verbatim CLI Help (Generated from release binary)
+# Zams v0.58.1 Verbatim CLI Help (Generated from release binary)
 
 === zams --version (exit=0) ===
-zams 0.58.0
+zams 0.58.1
 
 === zams --help (exit=0) ===
 Usage: zams COMMAND [OPTIONS]
@@ -116,7 +116,7 @@ With .option savecurrents, named branch currents supplement default or requested
                        at x(T). Requires .ac and --probe; prints one AC table per time.
                        Unsettled states exit 5 (ACTIMES_UNSETTLED) without an AC result;
                        invalid ranges exit 3 (ACTIMES_INVALID_RANGE).
-                       Combines only with --uic, --set, --param-seed, --temp, --osdi and --osdi-dir.
+                       Supports --threads, --uic, --set, --param-seed, --temp, --osdi and --osdi-dir.
   --stbtimes T1,T2,... Run the deck's .stb sweep at settled transient times using the same
                        time limits as --actimes. Use a single zero-volt probe in .stb or
                        override it with --probe NAME. Supports --threads. Unstable loops
@@ -384,6 +384,7 @@ Linearize at the deck's DC operating point and solve its AC phasors.
   --stop HZ --points N  Last frequency and total number of samples, endpoints included
   --scale lin|log       Linear or logarithmic spacing (default log)
 Without overrides, use the deck AC phasors and .ac frequency grid.
+With ngspice voltage ports and no .ac card, use the .sp grid.
   --netlist FILE        Input SPICE deck (native model libraries must be trusted)
   --temp C[,C...]       Override SPICE operating temperatures in Celsius.
   --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
@@ -455,6 +456,8 @@ Compute one-sided power spectra using .noise V(out[,ref]) input LIN|DEC|OCT coun
 Usage: zams stb --netlist FILE [OPTIONS]
 Measure directed double-injection loop gain using .stb Vprobe LIN|DEC|OCT count start stop.
   --loops              Find feedback paths and measure bidirectional Tian margins.
+                       Report the lowest phase and gain margins independently,
+                       each with its crossing frequency. Include extracted RC paths.
   --max-loops N        Limit automatic probes (default 32). Omitted loops exit 5.
   --tian               Use bidirectional gain with a manual probe.
   By default single-probe stb uses directed gain (Y12-Y21)/(Y11+Y22+2Y21).
@@ -482,6 +485,8 @@ Measure directed double-injection loop gain using .stb Vprobe LIN|DEC|OCT count 
                        report eight leading multipliers with residuals. If Arnoldi fails,
                        retry with the full spectrum through 512 unknowns.
                        --max-newton N sets the shooting iteration limit.
+  --startup SEC        Advance to the first shooting strobe for --periodic or
+                       --fra with --period (default 0). --start still selects Hz.
   --diff-probes Vp,Vn  Measure bidirectional Tian DM and CM gains (opposite mode closed).
                        Both zero-volt probes point from return to drive. For each mode,
                        T=(Y12+Y21)/(Y11+Y22) of its effective two-port. Conversion is the
@@ -704,8 +709,8 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
   --spef, --dspf   Aliases for --parasitics FILE
   --ground NODE    Measure ground bounce at NODE relative to 0
   --rth-wire K/W   Report one-way Joule temperature rise (also --wire-rth)
-  --tile-k K       Tile rise above ambient (default 0)
-  --tc1 1/K        Correct wire resistance at tile temperature for heating only
+  --tile-k K       Tile rise above ambient for one-way and self-heating estimates (default 0)
+  --tc1 1/K        Correct wire resistance at tile temperature for --rth-wire
   --thermal-audit  Polish DC and check native device power balance
   --osdi FILE      Load a trusted model library
   --threads N      Solver workers (default 20)
@@ -720,7 +725,7 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
                    converged covers the steady solve and all transient steps
   --tcr 1/K        Self-heating resistance coefficient (default 0.0039)
   --rth-ambient K/W  Thermal resistance per wire to ambient (default 100)
-  --max-delta-t K  Limit on steady and transient rise (default 10)
+  --max-delta-t K  Limit on steady and transient rise including --tile-k (default 10)
   --sens           Rank original wires by adjoint impact on worst IR drop and peak |I|
                    Linear RC from DC, no jumps. Use method=trbdf2 for interior peaks.
                    With --self-heating, include the hottest steady or transient rise.
@@ -767,7 +772,8 @@ or IM3 power delivered to RL. IP3 uses the sideband at F2 - 2 F1.
                   Port 2 is a noiseless load. --rs and --rl override deck impedances.
                   DSB uses the signal and image gains at sidebands H and -H.
   --top-k N       With --nf, rank device and input-port noise by sideband.
-  --noise-truncation-tol X  Relative full/half-band PSD tolerance for NF (default 0.01).
+  --noise-truncation-tol X  Relative tolerance for full/half-band NF power differences
+                  and conversion power outside -K..K (default 0.01).
   --start-dbm P   First input power (default -50 dBm, choose a small-signal level)
   --stop-dbm P    Last input power (default +20 dBm)
   --step-db D     Power increment (default 3 dB). P1dB is refined within the bracket.
@@ -807,7 +813,7 @@ Carrier envelopes: zams rf --engine envlp or zams hb --envelope
   --fund HZ --harmonics K    Carrier grid (also accepts .hb FUND K).
   --dtau SEC                 Uniform spacing (at least two periods), or initial adaptive step.
   --adaptive --stop SEC      Advance to the exact stop time with charge LTE control.
-                             Defaults: dtau=2 carrier periods, min-step=dtau/64,
+                             Defaults: dtau=2 carrier periods, min-step=1e-6*dtau,
                              max-step=16*dtau, atol=1e-15, rtol=1e-3.
   --min-step SEC --max-step SEC --atol X --rtol X   Override adaptive controls.
   --pwl 'T,G;T,G;...'        Real piecewise-linear gain, or --pwl @FILE (T,G rows).
@@ -830,6 +836,7 @@ for harmonics 1..K in volts or amps. time_s is slow time in seconds.
                              point. Am lists input, output, gain and phase at each driven sample.
   --channel BW,OFFSET        Adjacent channel power (ACPR) in dBc. BW and OFFSET are in Hz and
                              must be multiples of 1/(N*dtau) for a power-of-two N samples.
+                             A bin centered on a channel edge contributes half its power.
   --skip N                   Exclude the first N samples from every metric (default 0).
   --max-evm PCT --max-acpr DBC   Exit 1 above an RMS EVM or worst-side ACPR limit.
 Metrics compare the probe's fundamental with the drive I+jQ on uniform samples. EVM removes
@@ -878,8 +885,10 @@ Use --fund-band LO,HI to set the search band in Hz and --resonator Lm,Rm,Cm
 to name the series motional elements across the voltage probe.
 
 zams pss --pnoise --autonomous --netlist FILE --probe 'v(out)' --frequency DF[,DF...] [--top-k K]
-Autonomous PNoise reports SSB L(DF) in dBc/Hz at offsets in Hz, and full-band
-one-period RMS jitter sigma_dT in seconds (sqrt(c*T) without threshold noise). Devices are ranked by
+Autonomous PNoise reports SSB L(DF) in dBc/Hz at offsets in Hz and estimates
+one-period RMS jitter sigma_dT in seconds (sqrt(c*T) without threshold noise).
+Smooth shooting and HB use zero-offset phase sensitivity. Both warn about bias
+filtering and jitter error above the slowest transverse decay rate. Devices are ranked by
 their contributions to the integrated period variance (default K=5). coverage
 is the fraction of attributed variance shown. others_variance_s2 sums omitted
 devices (the full variance for totals alone). Zero variance has full coverage.
@@ -905,6 +914,8 @@ and --typed-vams FILE [--top MODULE] for a typed current law.
 Autonomous PSS finds a rising mid-swing crossing before the .tran stop time,
 then solves for the period using TR-BDF2. --start skips a startup prefix.
 A --period guess guides startup sampling and is refined from measured cycles.
+The .tran maximum step sizes the refined mesh (at least 256 intervals).
+Shooting rejects growing transverse Floquet modes.
 The waveform defaults to CSV on stdout. Frequency, peak-to-peak swing and amplitude
 (half the swing, in probe units) are on stderr.
 
@@ -976,7 +987,8 @@ Solve harmonic balance for --probe V(p[,n]) or I(branch), or use --sp with RF po
                   --touchstone-format RI|MA|DB selects the representation (default RI).
   --autonomous    Find a free-running oscillator with a DC supply and a voltage probe.
                   --fund estimates the frequency (search band 0.9 to 1.1 times FUND).
-                  --band LO,HI overrides the resonance search range in Hz.
+                  --band LO,HI sets the accepted frequency range in Hz.
+                  A small-signal resonance outside the band can seed an in-band orbit.
                   The probe fundamental has positive cosine phase at time zero.
   --ppv-out FILE  Write the timing PPV on a uniform phase grid (CSV). KCL rows use
                   s/C and rad/C. KVL rows use 1/V and rad/(V s).
@@ -1000,6 +1012,8 @@ Solve harmonic balance for --probe V(p[,n]) or I(branch), or use --sp with RF po
                   RMS jitter in seconds. Alternatively use --frequency or an offset sweep.
                   White diffusion is the default. With --flicker, report linearized phase
                   and flicker PSD (rad^2/Hz) at positive offsets.
+                  Both use zero-offset phase sensitivity. Zams warns about bias filtering
+                  and jitter error above the slowest transverse decay rate.
   --top-k K       Rank autonomous phase PSD by source and signed sideband (default 0).
   --allan TAU,... Report fractional-frequency Allan deviation at averaging times
                   in seconds of at least ten periods. Includes folded noise.
@@ -1060,8 +1074,9 @@ phases are cosine-referenced to source time zero, and THD is in percent.
   --flicker       Include cyclostationary 1/f device noise in PNoise totals (no ranking
                   or sideband limits). Avoid singular DC translations. Also accepted as
                   flicker=yes on Spectre hbnoise or .hbnoise V(out) DEC count start stop.
-  --noise-truncation-tol X  Maximum relative difference between the full and half-band PSD
-                  folds (default 0.01). Increase --harmonics to resolve the noise.
+  --noise-truncation-tol X  Limit the relative full/half-band PSD difference and the
+                  fraction of each conversion derivative's power outside -K..K
+                  (default 0.01). Increase --harmonics to resolve the noise.
   --spectrum      Report the HB spectrum and THD even when the deck contains hbac.
   --report full|summary  For a single-tone spectrum, summary gives one row per probe
                   with signed DC, fundamental peak and phase, THD (%) and HD2/HD3 (dBc).
@@ -1092,7 +1107,7 @@ Carrier envelopes: zams rf --engine envlp or zams hb --envelope
   --fund HZ --harmonics K    Carrier grid (also accepts .hb FUND K).
   --dtau SEC                 Uniform spacing (at least two periods), or initial adaptive step.
   --adaptive --stop SEC      Advance to the exact stop time with charge LTE control.
-                             Defaults: dtau=2 carrier periods, min-step=dtau/64,
+                             Defaults: dtau=2 carrier periods, min-step=1e-6*dtau,
                              max-step=16*dtau, atol=1e-15, rtol=1e-3.
   --min-step SEC --max-step SEC --atol X --rtol X   Override adaptive controls.
   --pwl 'T,G;T,G;...'        Real piecewise-linear gain, or --pwl @FILE (T,G rows).
@@ -1115,6 +1130,7 @@ for harmonics 1..K in volts or amps. time_s is slow time in seconds.
                              point. Am lists input, output, gain and phase at each driven sample.
   --channel BW,OFFSET        Adjacent channel power (ACPR) in dBc. BW and OFFSET are in Hz and
                              must be multiples of 1/(N*dtau) for a power-of-two N samples.
+                             A bin centered on a channel edge contributes half its power.
   --skip N                   Exclude the first N samples from every metric (default 0).
   --max-evm PCT --max-acpr DBC   Exit 1 above an RMS EVM or worst-side ACPR limit.
 Metrics compare the probe's fundamental with the drive I+jQ on uniform samples. EVM removes
@@ -1132,6 +1148,7 @@ Usage: zams sp --netlist FILE [OPTIONS]
 Sweep differential power-wave ports at the deck's DC bias.
   --p1db or --ip3 F2 selects a large-signal power sweep (see zams rf --help).
   P1 p n [port=1] [z0=50] [dc=0]     SPICE port, numbered from 1
+  V1 p n DC 0 AC 1 portnum 1 z0 50    ngspice voltage port (default 50 ohms)
   .sp LIN|DEC|OCT count start stop [0|1] [mode=ss|mm]   Noise defaults on for two ports
   P1 (p n) port num=1 r=50 dc=0       Spectre port
   analysis sp start=1M stop=1G dec=5  Spectre frequency sweep
@@ -1211,6 +1228,7 @@ Digital simulation
 
 Recordings and results
   --json                          Emit one zams.result/2 document on stdout
+                                  Send DUT text, island reports and profiles to stderr
   -o FILE, --out FILE             Repeat for .zwf/.xwf2, .events, .fst, .vcd or .json
   --wave-out FILE, --wave FILE    XWF2 waveform (default cosim.xwf2)
   --event-log FILE                Transitions (default cosim.events)
@@ -1245,7 +1263,10 @@ Analog simulation and reporting
   --islands [report]  --profile  --threads N (1..256)
   --max-step SEC  --errpreset liberal|moderate|conservative
   --noise-fmax HZ  --noise-flicker  --noise-seed N  --noise-scale GAIN
-  --osdi FILE (repeatable)  --parasitics FILE  --param-seed N  --variation all|process|mismatch
+  --osdi FILE (repeatable)  --param-seed N  --variation all|process|mismatch
+  --parasitics FILE             Add DSPF or SPEF RC to a single analog deck
+  --dspf FILE                   Replace one matching cell with its DSPF devices and RC
+  --collapse-shorts             Collapse eligible sub-microohm extraction taps
 
 === zams rpc --help (exit=0) ===
 Usage: zams rpc --stdio [--threads auto|N] [--json]
@@ -1269,10 +1290,10 @@ HB takes one --probe v(p), v(p,n) or i(branch), --fund HZ and --harmonics K (or 
   --harmonic H,...      Distinct HB bins (default 1). Each gives normalized hN_real, hN_imag,
                        hN_mag and, for N >= 2, hN_hd_dbc relative to the fundamental.
                        HD is unresolved when the carrier is below numerical resolution.
-                       Sampling a SIN source changes its offset and preserves its tone.
+                       Sampling a SIN or Spectre type=sine source changes only its offset.
   --autonomous         Select free-running HB. Supply an HB card or --fund HZ,
-                       --harmonics K and --probe V(node). Optional --band LO,HI
-                       and --initial-amplitude V control the resonance search.
+                       --harmonics K and --probe V(node). Use --band LO,HI for the
+                       accepted frequency range and --initial-amplitude V for startup.
   --max-swing V        Maximum allowed half peak-to-peak voltage. osc_state is
                        0 ok, 1 no_start, 2 wrong_mode, 3 overdrive or 4 squegging.
                        Only state 0 contributes measurements or passes specs.
@@ -1284,9 +1305,12 @@ Combine --veryl with --sv or -f for mixed Veryl/SV on Celox. Filelist sources pr
 Select v(node[,ref]), d(port), r(port) with --probe. Each row includes .meas tran values, optional connect-map adc_spectrum and jitter metrics,
 and the committed trajectory and event log hashes.
 Use --digital-backend, --digital-bin, --mode, --tick, --max-step and --errpreset as in cosim.
+Named islands have independent local draws and share Spectre process variation.
+Binding cosim map checks can mark a row failed or unresolved independently of yield.
 Transient and cosim MC accept --noise-fmax, --noise-seed, --noise-flicker and --noise-scale as in sim.
 Each trial derives its noise seed from the base seed and run number. Run zero uses the base seed.
 Optionally sample a source using --source, --mean and --sigma. The DC sweep axis must be distinct.
+In tran and cosim, the draw replaces the selected waveform for the entire trial.
   --source NAME         Independent voltage or current source to vary
   --probe EXPR          v(node) or i(branch), comma-separated in op, dc, tran or ac
   --mean X --sigma S    Mean and standard deviation in volts or amperes
@@ -1464,6 +1488,7 @@ The two modes above accept --incremental --cache-dir DIR [--prefix-time SEC] [--
   --slew-min SEC --slew-max SEC  10–90% transition limits (0 to 10n).
   --vdd V       Full swing for slew (default highest source level).
   --node NAME   Limit high impedance, capacitance and slew checks to this node.
+  --parasitics FILE  Include SPEF or DSPF wiring in ERC connectivity and simulation.
        zams check --sta-paths FILE.json [--min-paths N] [--sdf FILE] [--threads N]
                   [--max-step SEC] [--stop SEC] [--json] [--osdi PATH]
   Compare frozen OpenSTA paths with standalone ngspice. Emit zams.sta_paths/1.
@@ -1606,6 +1631,7 @@ Inspect the circuit's structural pattern and ideal voltage laws at the observati
               analyses, defaulting to DC if none are present.
   --time      Observation time in seconds (default 0). Initial DC runs at time 0.
   --live      Run the selected solve and report the original driver lines on failure.
+              Select one deck point. Multiple .step or .temp points are refused.
               Transient runs from initialization to --time (default .tran stop).
               DC runs a deck's .dc sweep when --time is omitted.
               Jump advances to --time and projects the state across the jump.
@@ -1659,6 +1685,9 @@ Indexed recordings may use .zwf or .xwf2.
                                                    Merge cosim voltages and four-state transitions at 1 fs
 
 Summary accepts inclusive --from and --to bounds. Use --json to include JSON errors.
+Export with --json requires --out FILE for the converted data.
+For scalar events, --edge counts both transitions in 0 to X/Z to 1 as rising
+and both transitions in 1 to X/Z to 0 as falling.
 --start SEC and --end SEC are inclusive. --run N selects a zero-based sweep run.
 Query and find default to run 0. Diff and CSV/RAW export default to all runs (one RAW plot per run).
 Multi-run CSV includes the zero-based run and sweep coordinates, even with --probe.
@@ -1837,10 +1866,13 @@ Interface elements (IE)
   Settings       vdd, vss, domain, rhi, rlo, rz (ohms), low_ratio, high_ratio,
                  min_span_v, tr_ps, trise_ps, tfall_ps, tx_ps, tx_x_ps, x_policy
                  (snap|x), ref_node, vdiff_low, vdiff_high and connectmodule.
+                 tx_ps delays receiver transitions. A nonzero tx_x_ps overrides
+                 it for transitions to X. Neither key is valid on a d2a pin.
   Pin loads      c_pad_f, pull_up_ohm and pull_down_ohm.
   connectmodules Array of map-relative Verilog-AMS paths. Select a connectmodule
-                 by name. L2E vsup (or vdd) and vss set drive rails unless
-                 overridden by the map. Unspecified rails use live vdd and 0.
+                 by name. For L2E and E2L, vsup (or vdd) sets the high rail unless
+                 overridden by the map. L2E also accepts a fixed vss. Unspecified
+                 rails default to live vdd and ground.
                  rout, rhi, rlo and rz use ohms. Transition times use seconds.
                  analog V(a) <+ transition(!d, 0, 1e-12, 2e-12);
                  analog begin if (V(a) < 0.3) q = 0; if (V(a) > 0.7) q = 1; end
@@ -2241,6 +2273,7 @@ Tabulate gm/|Id| and operating-point variables over the deck's .dc sweep.
 === zams ac --xf --help (exit=0) ===
 Usage: zams ac --xf --netlist FILE [OPTIONS]
 Sweep unit-source gains using .xf V(out[,ref]) LIN|DEC|OCT count start stop.
+Without .xf, use the .ac frequency grid and any associated data sweep.
   --probe V(out[,ref])  Select the output voltage
   --start HZ [--stop HZ --points N --scale lin|log]  Override the frequency grid.
   --psrr VDD,VP,VN | --cmrr VP,VN   Summarize rejection in dB with --json
@@ -2353,8 +2386,10 @@ Use --fund-band LO,HI to set the search band in Hz and --resonator Lm,Rm,Cm
 to name the series motional elements across the voltage probe.
 
 zams pss --pnoise --autonomous --netlist FILE --probe 'v(out)' --frequency DF[,DF...] [--top-k K]
-Autonomous PNoise reports SSB L(DF) in dBc/Hz at offsets in Hz, and full-band
-one-period RMS jitter sigma_dT in seconds (sqrt(c*T) without threshold noise). Devices are ranked by
+Autonomous PNoise reports SSB L(DF) in dBc/Hz at offsets in Hz and estimates
+one-period RMS jitter sigma_dT in seconds (sqrt(c*T) without threshold noise).
+Smooth shooting and HB use zero-offset phase sensitivity. Both warn about bias
+filtering and jitter error above the slowest transverse decay rate. Devices are ranked by
 their contributions to the integrated period variance (default K=5). coverage
 is the fraction of attributed variance shown. others_variance_s2 sums omitted
 devices (the full variance for totals alone). Zero variance has full coverage.
@@ -2380,6 +2415,8 @@ and --typed-vams FILE [--top MODULE] for a typed current law.
 Autonomous PSS finds a rising mid-swing crossing before the .tran stop time,
 then solves for the period using TR-BDF2. --start skips a startup prefix.
 A --period guess guides startup sampling and is refined from measured cycles.
+The .tran maximum step sizes the refined mesh (at least 256 intervals).
+Shooting rejects growing transverse Floquet modes.
 The waveform defaults to CSV on stdout. Frequency, peak-to-peak swing and amplitude
 (half the swing, in probe units) are on stderr.
 
@@ -2438,8 +2475,10 @@ Use --fund-band LO,HI to set the search band in Hz and --resonator Lm,Rm,Cm
 to name the series motional elements across the voltage probe.
 
 zams pss --pnoise --autonomous --netlist FILE --probe 'v(out)' --frequency DF[,DF...] [--top-k K]
-Autonomous PNoise reports SSB L(DF) in dBc/Hz at offsets in Hz, and full-band
-one-period RMS jitter sigma_dT in seconds (sqrt(c*T) without threshold noise). Devices are ranked by
+Autonomous PNoise reports SSB L(DF) in dBc/Hz at offsets in Hz and estimates
+one-period RMS jitter sigma_dT in seconds (sqrt(c*T) without threshold noise).
+Smooth shooting and HB use zero-offset phase sensitivity. Both warn about bias
+filtering and jitter error above the slowest transverse decay rate. Devices are ranked by
 their contributions to the integrated period variance (default K=5). coverage
 is the fraction of attributed variance shown. others_variance_s2 sums omitted
 devices (the full variance for totals alone). Zero variance has full coverage.
@@ -2465,6 +2504,8 @@ and --typed-vams FILE [--top MODULE] for a typed current law.
 Autonomous PSS finds a rising mid-swing crossing before the .tran stop time,
 then solves for the period using TR-BDF2. --start skips a startup prefix.
 A --period guess guides startup sampling and is refined from measured cycles.
+The .tran maximum step sizes the refined mesh (at least 256 intervals).
+Shooting rejects growing transverse Floquet modes.
 The waveform defaults to CSV on stdout. Frequency, peak-to-peak swing and amplitude
 (half the swing, in probe units) are on stderr.
 
@@ -2499,8 +2540,11 @@ signed shares of variance in the declared mismatch coordinates.
   --h VALUE             Elaboration half-step in standard deviations (default 0.001)
 Each draw row reports the nominal output, total variance and sigma, signed sensitivity,
 and variance contribution. Reused draws move all dependent device parameters together.
-Physical axes include resistances, independent DC sources, SIN offsets, diode Is/Vt (including model Is/N), and real
-OSDI instance and model parameters. Draws affecting Spectre MOS1 parameters use paired solves.
+Physical axes include resistances, controlled gains, independent DC sources, SIN offsets,
+diode Is/Vt (including model Is/N) and Rs, switch Ron/Roff, and real OSDI instance
+and model parameters.
+Capacitance, inductance, mutual coupling and diode charge have zero DC sensitivity.
+Draws affecting Spectre MOS1 parameters use paired solves.
 Both perturbations must preserve the selected bins, connectivity, and native node topology.
   --netlist FILE        Input SPICE deck (native model libraries must be trusted)
   --temp C[,C...]       Override SPICE operating temperatures in Celsius.
@@ -2528,6 +2572,7 @@ Device sigma is the signed square root of its contribution. --top-k applies afte
   --start HZ [--stop HZ --points N --scale lin|log]  Override the frequency grid.
   --h VALUE             Elaboration half-step in standard deviations (default 0.001).
 Uses deck AC excitations and the .ac grid or a named Spectre acmatch sweep.
+Physical axes include R, C, L, K, controlled gains, diode Rs and switch Ron/Roff.
 Each frequency and draw reports the nominal phasor, signed complex sensitivity,
 Cartesian covariance, complex RMS and magnitude, dB and phase (degrees) sigmas.
 Polar sigmas are empty in CSV and null in JSON at an output null
@@ -2557,6 +2602,9 @@ Paired rows add linear rejection_floor, iq_gain_db and iq_phase_error_deg (+90°
 === zams mismatch tran --help (exit=0) ===
 Usage: zams mismatch tran --netlist FILE [OPTIONS]
 Project mismatch on the nominal TR-BDF2 mesh of a .tran deck.
+Waveform sources start at their time-zero values, even with an explicit DC bias.
+Without --threshold, report terminal voltage and its spread at the stop time.
+Switch Ron/Roff draws and draws in circuits with coupled inductors use paired solves.
   --probe EXPR --threshold V     Target v(node) or v(p,n) and threshold
   --direction rising|falling|either   Target edge (default either)
   --occurrence N                 Count matching edges from time zero (default 1)
@@ -2565,7 +2613,7 @@ Project mismatch on the nominal TR-BDF2 mesh of a .tran deck.
   --trigger-direction EDGE       Default either
   --trigger-occurrence N         Default 1
   --h VALUE                      Elaboration half-step in standard deviations (default 0.001)
-Nominal, sigma and signed draw sensitivities are seconds. Variance and contributions are s².
+With --threshold, nominal, sigma and sensitivities are in seconds and variance in s².
   --netlist FILE        Input SPICE deck (native model libraries must be trusted)
   --temp C[,C...]       Override SPICE operating temperatures in Celsius.
   --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
@@ -2592,6 +2640,7 @@ Project bidirectional Tian loop stability mismatch.
 Use increasing frequencies resolving each crossing with less than half a turn per step.
 Reports nominal and sigma for unity gain frequency (Hz), phase margin (degrees) and gain
 margin (dB), with each draw's signed sensitivity and contribution to variance.
+Use the lowest phase margin and its unity gain frequency, and the lowest gain margin.
 Missing crossings give empty CSV fields or JSON null.
   --netlist FILE        Input SPICE deck (native model libraries must be trusted)
   --temp C[,C...]       Override SPICE operating temperatures in Celsius.
@@ -2659,6 +2708,13 @@ voltage_v and temp_c. Name and process are nonempty strings of at most 256 bytes
 Exit 0 if all pass, 1 for mismatch, 3 for invalid input. The first corner with the
 highest nonzero exit is worst_corner (null on success).
 Each file must contain one time_s run and one corresponding signal.
+Tube mode requires equal spans. --delta-t bounds the shift of the whole recording
+given by the difference in start times. With a common start, compare at zero shift.
+On identical time axes each sample pair must agree within --epsilon-v.
+Both directions can be covered even when alignment fails. Reason codes are PASS,
+TUBE_EXCEEDED (sample, coverage or metric limit), ORDER_VIOLATED (covered but
+misaligned on different axes), UNMATCHED_GLITCH, EVENT_COUNT_MISMATCH and
+TUBE_USAGE_INVALID.
 RNM uses zero-order hold. Matching steps share the edge, resolved analog ramps stay linear.
 Metrics-only compares period and RMS timing jitter within delta-t and the first three
 harmonic RMS voltages within epsilon-v. Supply at least three rising mid-swing crossings.

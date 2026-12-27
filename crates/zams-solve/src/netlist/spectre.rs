@@ -12,6 +12,22 @@ use std::{
 };
 
 impl SpiceTemplate {
+    /// Circuit names after decoding Spectre escapes.
+    pub fn spectre_circuit_name(s: &str) -> bool {
+        !matches!(s, "" | "+" | "-")
+            && s.split("\\.").all(|part| {
+                part.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.$!:#[]<>+-".contains(&b))
+            })
+    }
+
+    /// Parameter keys exclude the operators used in expressions.
+    pub fn spectre_parameter_name(s: &str) -> bool {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.$!:#[]".contains(&b))
+    }
+
     /// Whether the Spectre hierarchy handles this SPICE model type directly.
     pub fn spectre_builtin_model(ty: &str) -> bool {
         spice_kind(ty).is_some()
@@ -247,12 +263,17 @@ impl SpiceTemplate {
                         args = format!("{name} {canonical} {}", rest.join(" "));
                     }
                 }
-                (cmd.to_ascii_lowercase(), None, args)
+                (
+                    Self::spice_card_name(cmd, &args).to_ascii_lowercase(),
+                    None,
+                    args,
+                )
             } else {
                 lower(&words, &scopes, scope, check_node).map_err(|e| located(Some(origin), e))?
             };
             let analysis = cmd.trim_start_matches('.');
             if kind.is_none()
+                && cmd.starts_with('.')
                 && matches!(
                     analysis,
                     "op" | "dc" | "tran" | "ac" | "noise" | "sens" | "stb"
@@ -335,11 +356,7 @@ impl Namespace<'_> {
 }
 
 fn identifier(s: &str) -> Result<()> {
-    if s.is_empty()
-        || !s
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.$!:#[]".contains(&b))
-    {
+    if !SpiceTemplate::spectre_circuit_name(s) {
         return Err(error(format!("unsupported Spectre identifier {s:?}")));
     }
     Ok(())
@@ -430,7 +447,9 @@ impl<'a> Params<'a> {
     fn read(words: &[&'a str]) -> Result<Self> {
         let mut params = BTreeMap::new();
         let mut insert = |key: Cow<'a, str>, value| {
-            identifier(&key)?;
+            if !SpiceTemplate::spectre_parameter_name(&key) {
+                return Err(error(format!("unsupported Spectre identifier {key:?}")));
+            }
             match params.entry(key) {
                 Entry::Vacant(slot) => {
                     slot.insert(value);
@@ -665,9 +684,11 @@ fn lower<'a>(
                 return directive(".op", String::new());
             }
             let mut p = Params::read(rest)?;
-            let dev =
+            let mut dev =
                 p.0.remove("dev")
-                    .ok_or_else(|| error("expected dc dev=source"))?;
+                    .ok_or_else(|| error("expected dc dev=source"))?
+                    .into_owned();
+            SpiceTemplate::unescape_spectre_names(&mut dev);
             identifier(&dev)?;
             if p.0.remove("param").is_some_and(|s| s != "dc") {
                 return Err(error("only a source dc parameter sweep is supported"));
@@ -764,7 +785,6 @@ fn lower<'a>(
             };
             let mut p = Params::read(rest)?;
             let key = folded(master);
-            let caller = scope;
             let declared = loop {
                 if let Some(found) = scopes[scope].masters.get(key.as_ref()) {
                     break Some(found);
@@ -779,22 +799,20 @@ fn lower<'a>(
             };
             let (kind, args) = match declared {
                 Some(Master::Passive(kind, params)) => {
-                    // The native R and L cards take a scalar value.
+                    // Keep the master until hierarchy expansion has evaluated
+                    // its declaration. Only instance overrides bind here.
                     let (key, alias) = if *kind == b'r' {
                         ("r", "res")
                     } else {
                         ("l", "ind")
                     };
                     let value = match params.as_slice() {
-                        [] => p.take(key)?,
-                        [(k, v)] if k == key || k == alias => {
+                        [] => format!("{{{}}}", p.take(key)?),
+                        [(k, _)] if k == key || k == alias => {
                             if p.0.contains_key(key) {
-                                p.take(key)?
-                            } else if caller == scope {
-                                v.clone()
+                                format!("{{{}}}", p.take(key)?)
                             } else {
-                                // Never rebind a parent's expression to a child's parameters.
-                                super::expr::value(v, &Default::default())?.to_string()
+                                master.to_string()
                             }
                         }
                         _ => {
@@ -803,8 +821,7 @@ fn lower<'a>(
                             )))
                         }
                     };
-                    let m = p.optional("m", "1")?;
-                    (*kind, format!("{{{value}}} m={{{m}}}"))
+                    (*kind, value)
                 }
                 Some(Master::Builtin(kind)) => {
                     let allowed: &[&str] = match kind {
@@ -846,18 +863,10 @@ fn lower<'a>(
                     ));
                 }
                 Some(Master::Subckt) => {
-                    // Earlier call arguments shadow caller bindings. Render them
-                    // in card order even though lookup and validation use a map.
-                    let mut params = String::new();
-                    for pair in rest.windows(2).filter(|w| w[1] == "=") {
-                        let key = folded(pair[0]);
-                        write!(params, " {key}={}", p.take(&key)?).unwrap();
-                    }
-                    p.finish()?;
                     return Ok((
                         name.to_ascii_lowercase(),
                         Some(b'x'),
-                        format!("{pins} {master}{params}"),
+                        p.render(&[pins, master], None)?,
                     ));
                 }
                 None => match *master {
@@ -881,20 +890,22 @@ fn lower<'a>(
                             return Err(error(format!("{master} requires {required} terminals")));
                         }
                         let probe = if control {
-                            let branch =
+                            let mut branch =
                                 p.0.remove("probe")
-                                    .ok_or_else(|| error("missing parameter probe"))?;
+                                    .ok_or_else(|| error("missing parameter probe"))?
+                                    .into_owned();
+                            SpiceTemplate::unescape_spectre_names(&mut branch);
                             format!(" {branch}")
                         } else {
                             String::new()
                         };
                         let gain = p.take(coefficient)?;
+                        let mut args = format!("{pins}{probe} {{{gain}}}");
+                        if matches!(kind, b'g' | b'f') && p.0.contains_key("m") {
+                            write!(args, " m={{{}}}", p.take("m")?).unwrap();
+                        }
                         p.finish()?;
-                        return Ok((
-                            name.to_ascii_lowercase(),
-                            Some(kind),
-                            format!("{pins}{probe} {{{gain}}}"),
-                        ));
+                        return Ok((name.to_ascii_lowercase(), Some(kind), args));
                     }
                     "vsource" | "isource" => (master.as_bytes()[0], source(&mut p)?),
                     "diode" => {

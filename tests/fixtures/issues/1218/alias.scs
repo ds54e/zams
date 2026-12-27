@@ -1,0 +1,8 @@
+simulator lang=spectre
+v1 (a 0) vsource dc=1
+r1 (a b) resistor r=1k
+n1 (b 0) mm scale=1
+model mm alres R=1k
+base dc dev=v1 param=dc start=1 stop=1 step=1
+change alter dev=n1 param=mult value=3
+changed dc dev=v1 param=dc start=1 stop=1 step=1

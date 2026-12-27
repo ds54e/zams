@@ -8,6 +8,7 @@ use zams_solve::{Complex64 as Z, PortPoint};
 pub(super) const HELP: &str = "Sweep differential power-wave ports at the deck's DC bias.
   --p1db or --ip3 F2 selects a large-signal power sweep (see zams rf --help).
   P1 p n [port=1] [z0=50] [dc=0]     SPICE port, numbered from 1
+  V1 p n DC 0 AC 1 portnum 1 z0 50    ngspice voltage port (default 50 ohms)
   .sp LIN|DEC|OCT count start stop [0|1] [mode=ss|mm]   Noise defaults on for two ports
   P1 (p n) port num=1 r=50 dc=0       Spectre port
   analysis sp start=1M stop=1G dec=5  Spectre frequency sweep

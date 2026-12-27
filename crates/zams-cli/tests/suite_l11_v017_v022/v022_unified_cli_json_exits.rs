@@ -602,14 +602,14 @@ fn json_aliases_and_run_previews_preserve_failures() {
             assert_eq!(j["schema"].string(), "zams.result/2");
         }
     }
-    for output in [&[][..], &["--out", "export.csv"]] {
+    for (output, exit) in [(&[][..], 2), (&["--out", "export.csv"], 0)] {
         let j = b.doc(
             &[
                 &["wave", "export", "out.zwf", "--format", "csv"][..],
                 output,
             ]
             .concat(),
-            0,
+            exit,
         );
         assert!(matches!(&j["summary"],Json::Object(o) if !o.contains_key("text")));
         assert_eq!(
@@ -936,4 +936,591 @@ fn issue_844_invalid_check_manifest_emits_one_error_document() {
     assert_eq!(j["status"].string(), "ERROR");
     assert_eq!(j["diagnostics"].array()[0]["code"].string(), "INPUT");
     assert!(j["runs"].array().is_empty());
+}
+
+#[test]
+fn issue_1023_json_export_needs_a_file_for_the_converted_data() {
+    let b = Case::new();
+    b.run(&["ok.sp", "-o", "in.zwf"], 0);
+    for format in ["csv", "raw", "npy", "psfascii"] {
+        let args = ["wave", "export", "in.zwf", "--format", format];
+        for out in [&[][..], &["--out", "-"]] {
+            let j = b.doc(&[&args[..], out].concat(), 2);
+            assert_eq!(j["status"].string(), "ERROR");
+            assert!(j["diagnostics"].array()[0]["message"]
+                .string()
+                .contains("--out"));
+            assert!(j["artifacts"].array().is_empty());
+        }
+        let file = format!("out.{format}");
+        let j = b.doc(&[&args[..], &["--out", &file]].concat(), 0);
+        assert_eq!(j["summary"]["format"].string(), format);
+        assert_eq!(j["artifacts"].array().len(), 1);
+        assert!(fs::metadata(b.0.join(&file)).unwrap().len() > 0);
+    }
+    assert_eq!(
+        b.run(&["wave", "export", "in.zwf", "--format", "csv"], 0),
+        b.read("out.csv")
+    );
+}
+
+#[test]
+fn issue_1026_wave_reports_use_typed_rows_and_bound_stdout() {
+    let b = Case::new();
+    let file = fs::File::create(b.0.join("clock.zwf")).unwrap();
+    let mut writer = zams_cli::xwf2::Writer::new(file, &["time_s".into(), "v(a)".into()]).unwrap();
+    for i in 0..=4000 {
+        writer.row(&[f64::from(i), f64::from(i % 2)]).unwrap();
+    }
+    writer.finish().unwrap();
+    let find = [
+        "wave",
+        "find",
+        "clock.zwf",
+        "--probe",
+        "v(a)",
+        "--cross",
+        "0.5",
+    ];
+    let preview = b.doc(&find, 0);
+    assert!(matches!(&preview["summary"], Json::Object(o) if !o.contains_key("text")));
+    let table = &preview["runs"].array()[0]["table"];
+    assert_eq!(table["total_rows"].number(), 4000.);
+    assert!(matches!(table["truncated"], Json::True));
+    assert_eq!(table["rows"].array().len(), 20);
+    assert_eq!(table["columns"].array()[1]["unit"].string(), "s");
+    let rows = table["rows"].array();
+    assert_eq!(rows[0].at(0), 1.);
+    assert_eq!(rows[0].at(1), 0.5);
+    assert_eq!(rows[0].array()[2].string(), "rise");
+    assert_eq!(rows[1].array()[2].string(), "fall");
+    b.run(&[&find[..], &["-o", "all.json"]].concat(), 0);
+    let full = parse(&b.read("all.json"));
+    let table = &full["runs"].array()[0]["table"];
+    assert!(matches!(table["truncated"], Json::False));
+    assert_eq!(table["rows"].array().len(), 4000);
+    assert_eq!(table["rows"].array()[3999].at(1), 3999.5);
+    assert_eq!(b.run(&find, 0).lines().count(), 4001);
+
+    let zoom = ["wave", "zoom", "clock.zwf", "--probe", "v(a)", "--start"];
+    let j = b.doc(&[&zoom[..], &["0", "--end", "10"]].concat(), 0);
+    let row = &j["runs"].array()[0]["table"]["rows"].array()[0];
+    assert_eq!([row.at(0), row.at(1), row.at(2)], [11., 0., 1.]);
+    let j = b.doc(&[&zoom[..], &["0.1", "--end", "0.9"]].concat(), 0);
+    let row = j["runs"].array()[0]["table"]["rows"].array()[0].array();
+    assert_eq!(row[0].number(), 0.);
+    assert!(matches!((&row[1], &row[2]), (Json::Null, Json::Null)));
+}
+
+#[test]
+fn issue_1026_four_deck_preserves_the_harmonic_table_in_the_envelope() {
+    let b = Case::new();
+    b.write(
+        "rc.sp",
+        include_str!("../../../../tests/fixtures/issues/1026/rc.sp"),
+    );
+    let args = [
+        "wave",
+        "four",
+        "rc.sp",
+        "--probe",
+        "v(b)",
+        "--fundamental",
+        "250k",
+    ];
+    let j = b.doc(&args, 0);
+    let table = &j["runs"].array()[0]["table"];
+    let bare = parse(&b.run(&[&args[..], &["--format", "json"]].concat(), 0));
+    assert_eq!(
+        table["columns"].array()[1]["name"].string(),
+        "fundamental_hz"
+    );
+    assert_eq!(table["rows"].array().len(), bare["rows"].array().len());
+    let first = &table["rows"].array()[1];
+    assert_eq!(first.array()[0].string(), "v(b)");
+    assert_eq!(first.at(1), 250000.);
+    assert_eq!(first.at(2), 1.);
+    assert_eq!(first.at(4), bare["rows"].array()[1].at(4));
+}
+
+#[test]
+fn issue_1001_transient_json_matches_the_full_csv_print_grid() {
+    let b = Case::new();
+    let deck = include_str!("../../../../tests/fixtures/issues/1001/rc.sp");
+    b.write("rc.sp", deck);
+    b.run(&["rc.sp", "-o", "out.csv", "-o", "out.json"], 0);
+    let full = parse(&b.read("out.json"));
+    let run = &full["runs"].array()[0];
+    let table = &run["table"];
+    assert_eq!(run["points"].number(), 201.);
+    assert_eq!(table["total_rows"].number(), 201.);
+    assert!(matches!(table["truncated"], Json::False));
+    let csv = b.read("out.csv");
+    let mut lines = csv.lines();
+    let names = table["columns"]
+        .array()
+        .iter()
+        .map(|c| c["name"].string())
+        .collect::<Vec<_>>();
+    assert_eq!(names.join(","), lines.next().unwrap());
+    assert_eq!(table["rows"].array().len(), 201);
+    for row in table["rows"].array() {
+        let fields = lines
+            .next()
+            .unwrap()
+            .split(',')
+            .map(|x| x.parse::<f64>().unwrap());
+        assert!(row.array().iter().map(Json::number).eq(fields));
+    }
+    assert!(lines.next().is_none());
+    let stdout = b.doc(&["rc.sp"], 0);
+    let preview = &stdout["runs"].array()[0]["table"];
+    assert_eq!(preview["rows"].array().len(), 20);
+    assert_eq!(preview["total_rows"].number(), 201.);
+    assert!(matches!(preview["truncated"], Json::True));
+    b.write(
+        "selected.sp",
+        &deck.replace(
+            ".end",
+            ".print tran v(out)\n.meas tran peak max v(out)\n.end",
+        ),
+    );
+    let j = b.doc(&["-b", "selected.sp", "-o", "selected.json"], 0);
+    let preview = &j["runs"].array()[0]["table"];
+    assert_eq!(preview["rows"].array().len(), 20);
+    assert_eq!(preview["total_rows"].number(), 201.);
+    assert!(matches!(preview["truncated"], Json::True));
+    let full = parse(&b.read("selected.json"));
+    let run = &full["runs"].array()[0];
+    assert_eq!(run["table"]["columns"].array().len(), 2);
+    assert_eq!(
+        run["table"]["columns"].array()[1]["name"].string(),
+        "v(out)"
+    );
+    assert_eq!(run["table"]["rows"].array().len(), 201);
+    assert!(run["measurements"]["peak"].number() > 0.9);
+}
+
+impl Case {
+    fn issue(id: &str) -> Self {
+        let b = Self::new();
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/issues")
+            .join(id);
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), b.0.join(entry.file_name())).unwrap();
+        }
+        b
+    }
+
+    fn artifacts(&self, doc: &Json, files: &[&str]) {
+        let artifacts = doc["artifacts"].array();
+        assert_eq!(artifacts.len(), files.len(), "{artifacts:?} vs {files:?}");
+        for file in files {
+            let path = self.0.join(file).canonicalize().unwrap();
+            let artifact = artifacts
+                .iter()
+                .find(|a| self.0.join(a["path"].string()).canonicalize().unwrap() == path)
+                .unwrap_or_else(|| panic!("missing {file} in {artifacts:?}"));
+            let bytes = path.metadata().unwrap().len();
+            assert!(bytes > 0);
+            assert_eq!(artifact["bytes"].number(), bytes as f64);
+            assert_eq!(artifact["format"].string(), path.extension().unwrap());
+            assert_eq!(
+                artifact["sha256"].string(),
+                zams_cli::pdk_install::sha256_file(&path).unwrap()
+            );
+            assert!(matches!(artifact["complete"], Json::True));
+        }
+    }
+}
+
+#[test]
+fn issue_1000_raw_artifacts_follow_successful_publication() {
+    let b = Case::issue("1000");
+    let noise = b.doc(
+        &[
+            "noise",
+            "rc.sp",
+            "--raw-out",
+            "n.raw",
+            "-o",
+            "n.csv",
+            "-o",
+            "n.json",
+        ],
+        0,
+    );
+    for doc in [&noise, &parse(&b.read("n.json"))] {
+        b.artifacts(doc, &["n.raw", "n.csv"]);
+    }
+    let failed = b.doc(
+        &["noise", "rc.sp", "--probe", "v(nope)", "--raw-out", "n.raw"],
+        3,
+    );
+    b.artifacts(&failed, &[]);
+    b.artifacts(&noise, &["n.raw", "n.csv"]);
+    let stb = b.doc(&["stb", "loop.sp", "--raw-out", "loop.raw"], 0);
+    b.artifacts(&stb, &["loop.raw"]);
+    let mc = b.doc(
+        &[
+            "mc",
+            "rc.sp",
+            "--probe",
+            "v(out)",
+            "--runs",
+            "2",
+            "--raw-out",
+            "mc.raw",
+        ],
+        0,
+    );
+    b.artifacts(&mc, &["mc.raw"]);
+}
+
+#[test]
+fn issue_1000_info_and_rc_artifacts_exclude_their_own_report_hash() {
+    let b = Case::issue("1000");
+    for kind in ["oppoint", "captab"] {
+        let doc = b.doc(&["op", "rc.sp", "--info", kind, "-o", "info.json"], 0);
+        b.artifacts(&doc, &["info.json"]);
+        let saved = parse(&b.read("info.json"));
+        assert_eq!(saved["summary"]["info"].string(), kind);
+        b.artifacts(&saved, &[]);
+    }
+    let doc = b.doc(
+        &[
+            "pdk",
+            "rc",
+            "--netlist",
+            "bus.sp",
+            "--ports",
+            "in,out",
+            "--subckt-out",
+            "bus.subckt",
+            "--touchstone-out",
+            "bus.s2p",
+            "-o",
+            "cert.json",
+        ],
+        0,
+    );
+    for report in [&doc, &parse(&b.read("cert.json"))] {
+        b.artifacts(report, &["bus.subckt", "bus.s2p"]);
+    }
+}
+
+#[test]
+fn issue_1000_checkpoint_and_final_flight_record_bytes() {
+    let b = Case::new();
+    let run = |extra: &[&str]| {
+        b.doc(
+            &[&["sim", "ok.sp", "--probe", "v(a)"][..], extra].concat(),
+            0,
+        )
+    };
+    let saved = run(&[
+        "--save-state",
+        "state.chk",
+        "--save-at",
+        "1n",
+        "--flight-record",
+        "flight.zfr",
+    ]);
+    b.artifacts(&saved, &["state.chk", "flight.zfr"]);
+    let resumed = run(&["--restart", "state.chk", "--flight-record", "resumed.zfr"]);
+    b.artifacts(&resumed, &["resumed.zfr"]);
+    let swept = run(&["--temp", "20,30", "--flight-record", "sweep.zfr"]);
+    b.artifacts(&swept, &["sweep.p0.zfr", "sweep.p1.zfr"]);
+}
+
+#[test]
+fn issue_1000_interrupted_flight_record_reports_the_flushed_prefix() {
+    let b = Case::issue("1000");
+    let doc = b.doc(
+        &[
+            "sim",
+            "partial.sp",
+            "--probe",
+            "v(a)",
+            "--flight-record",
+            "partial.zfr",
+        ],
+        4,
+    );
+    let [trace] = doc["artifacts"].array() else {
+        panic!("expected the incomplete trace")
+    };
+    let path = b.0.join("partial.zfr");
+    assert!(matches!(trace["complete"], Json::False));
+    assert!(trace["bytes"].number() > 0.);
+    assert_eq!(
+        trace["bytes"].number(),
+        path.metadata().unwrap().len() as f64
+    );
+    assert_eq!(
+        trace["sha256"].string(),
+        zams_cli::pdk_install::sha256_file(&path).unwrap()
+    );
+}
+
+#[test]
+fn issue_960_control_console_and_warnings_survive_machine_output() {
+    let b = Case::issue("0960");
+    let console = "ratio = 5.0000000000000000e-1\nhello\n";
+    assert!(b.run(&["ratio.cir"], 0).starts_with(console));
+    let doc = b.doc(&["ratio.cir"], 0);
+    let batch = b.doc(&["-b", "ratio.cir"], 0);
+    assert!(b.run(&["ratio.cir", "-o", "out.json"], 0).is_empty());
+    for report in [&doc, &batch, &parse(&b.read("out.json"))] {
+        assert_eq!(report["summary"]["console"].string(), console);
+        let [warning] = report["diagnostics"].array() else {
+            panic!("expected one unknown vector warning")
+        };
+        assert_eq!(warning["severity"].string(), "warning");
+        assert!(warning["message"]
+            .string()
+            .contains("unknown vector v(nope)"));
+    }
+    let csv = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&b.0)
+        .args(["ratio.cir", "-o", "out.csv"])
+        .output()
+        .unwrap();
+    assert!(csv.status.success() && csv.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&csv.stderr).contains(console));
+    assert_eq!(b.read("out.csv"), "v(a),v(b),i(v1)\n1,0.5,-0.0005\n");
+
+    b.write(
+        "redirect.cir",
+        &b.read("ratio.cir")
+            .replace("echo hello", "echo hello > greeting"),
+    );
+    let doc = b.doc(&["redirect.cir", "-o", "both.csv", "-o", "both.json"], 0);
+    assert_eq!(b.read("greeting"), "hello\n");
+    for report in [&doc, &parse(&b.read("both.json"))] {
+        assert_eq!(
+            report["summary"]["console"].string(),
+            "ratio = 5.0000000000000000e-1\n"
+        );
+    }
+}
+
+#[test]
+fn issue_1249_signed_peak_has_consistent_bounds_and_margin() {
+    let b = Case::issue("1249");
+    let deck = b.read("abs.sp");
+    b.write("advisory.sp", &deck.replace(".assert", ".soa"));
+    for args in [
+        &["abs.sp"][..],
+        &["advisory.sp"],
+        &["sim", "abs.sp", "--probe", "v(a)"],
+        &["sim", "--soa", "--netlist", "abs.sp"],
+        &[
+            "mc",
+            "abs.sp",
+            "--analysis",
+            "tran",
+            "--runs",
+            "2",
+            "--probe",
+            "v(a)",
+        ],
+    ] {
+        let binding = args[0] != "advisory.sp";
+        let doc = b.doc(args, i32::from(binding));
+        let checks = doc["checks"].array();
+        assert_eq!(checks.len(), if args[0] == "mc" { 2 } else { 1 });
+        for check in checks {
+            assert_eq!(matches!(check["binding"], Json::True), binding);
+            assert_eq!(check["status"].string(), "FAIL");
+            assert_eq!(check["value"].number(), -0.0005);
+            assert_eq!(check["min"].number(), -0.0001);
+            assert_eq!(check["max"].number(), 0.0001);
+            assert!((check["margin"].number() + 0.0004).abs() < 1e-15);
+        }
+    }
+    for (limit, exit, margin, absent) in [
+        ("i(V1) max=0.1m", 0, 0.0001, Some("min")),
+        ("i(V1) min=-0.1m", 1, -0.0004, Some("max")),
+        ("v(a) 2", 0, 1., None),
+        ("v(a) 1", 0, 0., None),
+    ] {
+        b.write("other.sp", &deck.replace("i(V1) 0.1m", limit));
+        let doc = b.doc(&["other.sp"], exit);
+        let check = &doc["checks"].array()[0];
+        assert!((check["margin"].number() - margin).abs() < 1e-15);
+        if let Some(key) = absent {
+            assert!(matches!(check[key], Json::Null));
+        }
+    }
+}
+
+#[test]
+fn issue_1356_nested_dc_json_matches_csv_for_every_coordinate() {
+    let b = Case::issue("1356");
+    b.run(&["n.sp", "-o", "n.csv", "-o", "n.json"], 0);
+    let csv = b.read("n.csv");
+    let mut lines = csv.lines();
+    assert_eq!(lines.next(), Some("outer_value,inner_value,v(out)"));
+    let rows = lines
+        .map(|line| parse(&format!("[{line}]")))
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 9);
+    for doc in [
+        parse(&b.read("n.json")),
+        b.doc(&["n.sp"], 0),
+        b.doc(&["dc", "n.sp"], 0),
+    ] {
+        let table = &doc["runs"].array()[0]["table"];
+        let columns = table["columns"]
+            .array()
+            .iter()
+            .map(|c| c["name"].string())
+            .collect::<Vec<_>>();
+        assert_eq!(columns, ["outer_value", "inner_value", "v(out)"]);
+        assert_eq!(table["rows"].array().len(), rows.len());
+        for (row, expected) in table["rows"].array().iter().zip(&rows) {
+            for i in 0..3 {
+                assert_eq!(row.at(i), expected.at(i));
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_1229_only_parameters_can_step_charge_and_flux_laws() {
+    let b = Case::new();
+    for (device, law, values, second) in [
+        ("C1", "R1 a y 1k\nC1 y 0 Q='1n*x'", "1n 4n", 0.2212),
+        (
+            "L1",
+            "L1 a y flux='100u*x'\nR1 y 0 100",
+            "100u 200u",
+            0.3935,
+        ),
+    ] {
+        let deck = format!(
+            "* step law\nV1 a 0 PULSE(0 1 0 1n 1n 1 2)\n{law}
+.step {device} list {values}
+.tran 10n 2u
+.meas tran v1 FIND v(y) AT=1u
+.end"
+        );
+        b.write("step.sp", &deck);
+        let error = b.doc(&["step.sp"], 3);
+        assert!(error["diagnostics"].array()[0]["message"]
+            .string()
+            .contains("cannot .step"));
+        b.doc(&["compat", "step.sp"], 3);
+        let nominal = values.split_whitespace().next().unwrap();
+        b.write(
+            "step.sp",
+            &deck.replace(&format!("{nominal}*x"), "{k}*x").replace(
+                &format!(".step {device}"),
+                &format!(".param k={nominal}\n.step param k"),
+            ),
+        );
+        let doc = b.doc(&["step.sp"], 0);
+        let runs = doc["runs"].array();
+        assert_eq!(runs.len(), 2);
+        for (run, target) in runs.iter().zip([0.6321, second]) {
+            assert!((run["measurements"]["v1"].number() - target).abs() < 0.001);
+        }
+    }
+}
+
+#[test]
+fn issue_1317_alter_limits_are_additive() {
+    let b = Case::new();
+    for (base, change, exit) in [
+        (".assert v(out) 0.6", ".assert v(in) 5", 1),
+        (".assert v(out) max=0.6", ".assert v(out) min=-1", 1),
+        (".biaschk v(out) 0.6", ".biaschk v(in) 5", 1),
+        (".soa v(out) 0.6", ".soa v(in) 5", 0),
+    ] {
+        b.write(
+            "limits.sp",
+            &format!(
+                "* limits
+.param r=1k
+V1 in 0 1
+R1 in out {{r}}
+R2 out 0 1k
+{base}
+.tran 1n 2n
+.alter case2
+.param r=100
+{change}
+.end"
+            ),
+        );
+        let doc = b.doc(&["limits.sp"], exit);
+        let checks = doc["checks"].array();
+        assert_eq!(checks.len(), 3, "{doc:?}");
+        assert!(
+            checks.iter().any(|c| c["point"].number() == 1.
+                && c["name"].string() == "v(out)"
+                && c["value"].number() > 0.9),
+            "{doc:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn issue_1278_flight_creation_is_an_output_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let b = Case::new();
+    b.write("trace.zfr", "existing");
+    let path = b.0.join("trace.zfr");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    // Privileged test users can still write this file.
+    if fs::OpenOptions::new().write(true).open(path).is_err() {
+        let doc = b.doc(
+            &[
+                "sim",
+                "ok.sp",
+                "--probe",
+                "v(a)",
+                "--flight-record",
+                "trace.zfr",
+            ],
+            6,
+        );
+        assert_eq!(doc["diagnostics"].array()[0]["code"].string(), "OUTPUT");
+        assert_eq!(b.read("trace.zfr"), "existing");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn issue_1278_failed_checkpoint_and_large_raw_writes_preserve_previous_output() {
+    let b = Case::new();
+    // Exceed the RAW writer's 128 KiB buffer in both analyses.
+    b.write(
+        "ac.sp",
+        "* ac\nV1 a 0 AC 1\nR1 a 0 1k\n.ac dec 1000 1 1e9\n.end",
+    );
+    b.write("dc.sp", "* dc\nV1 a 0 1\nR1 a 0 1k\n.dc V1 0 9 0.001\n.end");
+    for (cmd, input, flag, file) in [
+        ("sim", "ok.sp", "--save-state", "state.ck"),
+        ("ac", "ac.sp", "-o", "ac.raw"),
+        ("dc", "dc.sp", "-o", "dc.raw"),
+    ] {
+        b.write(file, "existing");
+        let out = Command::new("sh")
+            .current_dir(&b.0)
+            .args(["-c", r#"trap "" XFSZ && ulimit -f 0 && exec "$@""#, "sh"])
+            .arg(env!("CARGO_BIN_EXE_zams"))
+            .args([cmd, input, "--probe", "v(a)", flag, file, "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(6), "{cmd}: {out:?}");
+        let doc = parse(std::str::from_utf8(&out.stdout).unwrap());
+        assert_eq!(doc["exit_code"].number(), 6.);
+        assert_eq!(doc["diagnostics"].array()[0]["code"].string(), "OUTPUT");
+        assert_eq!(b.read(file), "existing");
+    }
 }

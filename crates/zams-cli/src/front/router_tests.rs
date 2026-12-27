@@ -818,7 +818,7 @@ Qp (c b 0 0) qmod 2";
         .any(|w| w[0] == "sw_et" && w[1].parse::<f64>() == Ok(0.)));
     assert_eq!(r.name, "x1.rsub");
     assert_eq!((p.kind, p.args[0].as_str()), ('n', "qmod"));
-    assert_eq!(p.args[1], "m");
+    assert_eq!(p.args[1], "$mfactor");
     assert_eq!(p.args[2].parse::<f64>().unwrap(), 2.);
     let renamed = src
         .replace("Rt t 0", "Rthermal 0 theta")
@@ -2682,6 +2682,35 @@ fn ngspice_receives_original_power_chain() -> Result<()> {
     let template = Template::new(&input, 0)?;
     let lines = template.reference_lines(0, &input, &mut BTreeSet::new())?;
     assert!(lines.iter().any(|line| line.text == source), "{lines:?}");
+    Ok(())
+}
+
+#[test]
+fn expanded_ngspice_reference_preserves_mixed_comparison_chains() -> Result<()> {
+    let input = cards(
+        ".param t=0.5
+.subckt stage a b x
+B1 x 0 V={v(a)==v(b)>t}
+.ends
+X1 in ref out stage
+B2 y 0 V={v(in)!=(v(ref)+1)<=t}
+E1 z 0 value={v(in)==v(ref)>=t}",
+    );
+    let template = Template::new(&input, 0)?;
+    let lines = template.reference_lines(0, &input, &mut BTreeSet::new())?;
+    for source in input
+        .lines
+        .iter()
+        .filter(|l| l.text.starts_with(['B', 'E']))
+    {
+        assert!(
+            lines.iter().any(|line| line.text == source.text),
+            "{lines:?}"
+        );
+    }
+    for law in ["(a==b)>c", "a==(b>c)", "a==b && c>d", "if(a==b,c>d,0)"] {
+        assert!(!mixed_comparison_chain(law), "{law}");
+    }
     Ok(())
 }
 

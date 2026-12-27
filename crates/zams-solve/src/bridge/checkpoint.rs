@@ -573,7 +573,7 @@ impl Timeline {
         let successor = self
             .committed_dense
             .as_ref()
-            .map(|d| self.physical(d.end))
+            .map(|d| self.mesh_end(left.at, d))
             .transpose()?;
         let horizon = successor.unwrap_or(left.at);
         // The queue is time ordered. Include only the sealed prefix and
@@ -733,7 +733,7 @@ impl Timeline {
             g.sim.stats.accepted.checked_add(1).ok_or_else(invalid)?;
             let limit = g.natural_step_limit(at);
             let (dense, _) = Self::observed_step(&self.bindings, &mut g.sim, limit)?;
-            if g.physical(g.sim.time)? != end {
+            if g.mesh_end(at, &dense)? != end {
                 return Err(error(
                     "bridge checkpoint replay missed accepted mesh endpoint",
                 ));

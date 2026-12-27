@@ -4,7 +4,8 @@ use std::{f64::consts::TAU, io::Write};
 use zams_api::AmsError;
 use zams_solve::{
     floquet::{AutonomousOrbit, AutonomousShooting, Boundary, PeriodicOrbit, Shooting, WarmStart},
-    AutoHb, Circuit, Complex64, Config, HarmonicBalance, Method, Node, Simulator, GROUND,
+    AutoHb, AutoHbDiagnostic, Circuit, Complex64, Config, HarmonicBalance, Method, Node, Simulator,
+    GROUND,
 };
 
 type Probe = (Node, Node);
@@ -16,6 +17,50 @@ fn is_autonomous_hb_retryable(error: &AmsError) -> bool {
         s.starts_with("autonomous HB Newton")
             || s.starts_with("amplitude ladder failed")
             || s == "periodic GMRES failed to converge")
+}
+
+fn find_mode(
+    circuit: &Circuit,
+    options: AutoHb,
+    fund: f64,
+    targeted: bool,
+) -> zams_solve::Result<HarmonicBalance> {
+    let result = if targeted {
+        circuit.harmonic_balance_auto_mode(options, fund)
+    } else {
+        circuit.harmonic_balance_auto(options)
+    };
+    let Err(error) = result else { return result };
+    let no_start = AutoHbDiagnostic::from_error(&error) == Some(AutoHbDiagnostic::NoStart);
+    if targeted && no_start && options.probe.1 == GROUND {
+        // A passive single-ended port can still see an active differential
+        // mode. The ordinary solver retries its peer and restores probe phase.
+        return circuit.harmonic_balance_auto(options);
+    }
+    // WrongMode also denotes competing resonances. Never relax that guard.
+    let outside = matches!(&error, AmsError::ProtocolViolation(s)
+        if s.starts_with("active resonance outside requested band")
+            || s.ends_with("oscillation frequency left the search band"));
+    if !outside && (targeted || !no_start) {
+        return Err(error);
+    }
+
+    // The small-signal zero can be far from the saturated frequency. Use
+    // the solver's wider diagnostic range for seeding, retaining its guard
+    // against competing resonances and the requested band for acceptance.
+    let (lo, hi) = options.frequency_band_hz;
+    let wide = AutoHb {
+        frequency_band_hz: (lo / 4., hi * 4.),
+        ..options
+    };
+    let orbit = circuit.harmonic_balance_auto_mode(wide, fund)?;
+    if !(lo..=hi).contains(&orbit.frequency_hz) {
+        return Err(AmsError::ProtocolViolation(format!(
+            "oscillation frequency {} Hz outside requested band [{lo}, {hi}] Hz [auto_hb reason=WrongMode]",
+            orbit.frequency_hz
+        )));
+    }
+    Ok(orbit)
 }
 
 pub(crate) fn solve(
@@ -30,25 +75,17 @@ pub(crate) fn solve(
     let hb = if flags.contains_key("--resonator") {
         resonator(deck, circuit, options, flags, workers, false)?.orbit
     } else {
-        let attempt = |options| {
-            if flags.contains_key("--trim")
-                || flags.contains_key("--runs")
-                || flags.contains_key("--band")
-            {
-                circuit.harmonic_balance_auto_mode(options, fund)
-            } else {
-                circuit.harmonic_balance_auto(options)
-            }
-        };
+        let targeted = flags.contains_key("--trim")
+            || flags.contains_key("--runs")
+            || flags.contains_key("--band");
+        let attempt = |options| find_mode(circuit, options, fund, targeted);
         let mut result = attempt(options);
         // Changing the starting point shifts the doubling ladder and hence its
         // Newton brackets. This matters near very narrow crystal resonances.
         let mut eighths = 0;
         for _ in 0..16 {
             let Err(e) = &result else { break };
-            if zams_solve::AutoHbDiagnostic::from_error(e)
-                == Some(zams_solve::AutoHbDiagnostic::InitialAmplitude)
-            {
+            if AutoHbDiagnostic::from_error(e) == Some(AutoHbDiagnostic::InitialAmplitude) {
                 eighths += 8;
             } else if !flags.contains_key("--initial-amplitude") && is_autonomous_hb_retryable(e) {
                 eighths += 1;
@@ -60,7 +97,26 @@ pub(crate) fn solve(
                 ..options
             });
         }
-        result?
+        match result {
+            Err(e)
+                if probe.1 == GROUND
+                    && options.harmonics < 31
+                    && AutoHbDiagnostic::from_error(&e) == Some(AutoHbDiagnostic::NoStart) =>
+            {
+                // A failed differential retry can also surface as NoStart.
+                // Check at maximum order before counting a non-starting die.
+                // Never publish the higher-order waveform for a request at K.
+                let witness = circuit.harmonic_balance_auto(AutoHb {
+                    harmonics: 31,
+                    ..options
+                })?;
+                return Err(format!(
+                    "unresolved autonomous HB at K={}: a higher-order solve found an orbit at {} Hz, try a differential probe or more harmonics",
+                    options.harmonics, witness.frequency_hz
+                ).into());
+            }
+            other => other?,
+        }
     };
     check(deck, circuit, flags, diagnostics, &hb, probe)?;
     Ok((label, hb, probe))
@@ -154,6 +210,22 @@ fn check(
             "{}",
             cross_check(deck, circuit.clone(), hb, probe, strict)?
         )?;
+    } else if !flags.contains_key("--resonator") {
+        // The HB adjoint checks transverse stability and is cached for
+        // phase noise. Its additional residual and timing normalization
+        // tests can be unresolved for a spectrum that passed the HB solve.
+        if let Err(e) = circuit.hb_auto_adjoint(hb) {
+            if !matches!(&e, AmsError::ProtocolViolation(s)
+                if s.starts_with("unresolved autonomous HB orbit residual")
+                    || s.starts_with("unresolved autonomous HB PPV normalization"))
+            {
+                return Err(e.into());
+            }
+            writeln!(
+                diagnostics,
+                "warning: autonomous HB stability unverified ({e})"
+            )?;
+        }
     }
     if let Some(path) = flags.get("--ppv-out") {
         let dest = zams_cli::publish::regular_output_path(std::path::Path::new(path))
@@ -411,7 +483,7 @@ pub(crate) fn period_estimate(flags: &mut Flags) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn pss(deck: &LoadedDeck, mut flags: Flags) -> Result<()> {
+pub(crate) fn pss(deck: &LoadedDeck, mut flags: Flags, out: impl std::io::Write) -> Result<()> {
     period_estimate(&mut flags)?;
     let workers = crate::analysis::threads(&flags)?;
     let (label, hb, probe) = solve(
@@ -433,6 +505,7 @@ pub(crate) fn pss(deck: &LoadedDeck, mut flags: Flags) -> Result<()> {
         swing / 2.
     );
     crate::periodic::write_pss(
+        out,
         &flags,
         label,
         values

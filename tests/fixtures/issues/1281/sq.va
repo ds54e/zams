@@ -1,0 +1,15 @@
+`include "disciplines.vams"
+module bsim4_ecl(d, g, s, b);
+  inout d, g, s, b; electrical d, g, s, b;
+  parameter integer type = 1;
+  parameter real vth0 = 0.4;
+  parameter real tnom = 27;
+  (* type="instance" *) parameter real w = 1e-6;
+  (* type="instance" *) parameter real l = 1e-7;
+  (* type="instance" *) parameter real delvto = 0;
+  real vov;
+  analog begin
+    vov = V(g,s) - vth0 - delvto + 1e-3*($temperature - 300.15);
+    I(d,s) <+ 1e-4*w/l*vov*vov*V(d,s)/(1 + V(d,s));
+  end
+endmodule

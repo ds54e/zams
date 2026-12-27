@@ -343,6 +343,11 @@ fn lower_spice(lines: &mut Vec<input::Line>, inputs: &mut BTreeSet<PathBuf>) -> 
     // Structural replays and deferred cell-local includes read fresh cards.
     let mut changed = !expand_models(lines)?.is_empty();
     validate_cells(lines)?;
+    changed |= crate::cards::parasitics::expand(
+        lines,
+        |line| (&line.text, line.spice, Some(&line.origin)),
+        |line, text| input::Line::directive(text, line.origin.clone()),
+    )?;
     let ac = lines.iter().find_map(|line| {
         let (cmd, args) = split(&line.text);
         (line.spice && cmd.eq_ignore_ascii_case(".ac")).then(|| args.to_owned())
@@ -380,6 +385,21 @@ fn lower_spice(lines: &mut Vec<input::Line>, inputs: &mut BTreeSet<PathBuf>) -> 
     Ok(changed)
 }
 
+// These cards need the CLI stamps even in a mixed hierarchy. Keep the
+// native reader for ordinary linear sources and scalar storage elements.
+fn spice_device(cmd: &str, args: &str) -> bool {
+    match cmd.as_bytes().first().map(u8::to_ascii_lowercase) {
+        Some(b'b' | b'k') => true,
+        Some(b'r') => {
+            crate::front::spice_resistance(args) || crate::front::statistical_expression(args)
+        }
+        Some(b'c' | b'l') => crate::front::spice_storage(cmd, args),
+        Some(b'f' | b'h') => crate::front::source_prefix(args)
+            .is_ok_and(|(_, tail)| crate::devices::poly::arguments(tail).is_some()),
+        _ => false,
+    }
+}
+
 fn is_parameters(text: &str) -> bool {
     text.split(|c: char| c.is_whitespace() || c == '(').next() == Some("parameters")
 }
@@ -406,6 +426,15 @@ fn temperature_option(args: &str, key: &str) -> Result<Option<String>> {
         .remove(key)
         .map(|s| front::expression(&s))
         .transpose()
+}
+
+// Match the native Spectre expression environment during earlier binding
+// passes. Keep the operating temperature symbolic until any sweep overrides
+// have been applied. Explicit parameters still shadow the built-ins.
+pub(crate) fn expression_temperatures(defs: &mut BTreeMap<String, String>, tnom: Option<&str>) {
+    defs.entry("temp".into()).or_insert_with(|| "temper".into());
+    defs.entry("tnom".into())
+        .or_insert_with(|| tnom.unwrap_or("27").into());
 }
 
 fn parameter_group<'a>(words: &[&'a str]) -> Option<&'a str> {
@@ -501,6 +530,12 @@ enum Device {
         input: Option<String>,
     },
     Port,
+    Relay {
+        lo: f64,
+        hi: f64,
+        open: f64,
+        closed: f64,
+    },
     Nport(PathBuf, bool),
     Mos1,
     Mtline,
@@ -609,6 +644,7 @@ fn bind_port(
         number: None,
         z0: 50.,
         dc: 0.,
+        source_ac: None,
     };
     for [key, raw] in params {
         let value = crate::expr::scalar(raw)?;
@@ -636,6 +672,38 @@ struct SpAnalysis {
     noise: Option<bool>,
 }
 
+pub(crate) struct BatchAnalysis {
+    pub kind: crate::cards::Analysis,
+    pub origin: SourceLine,
+    // Structural sweeps share the template compiled for the selected arms.
+    pub point: Option<Box<crate::cards::Cards>>,
+}
+
+impl BatchAnalysis {
+    fn shared(
+        mut kind: crate::cards::Analysis,
+        origin: &SourceLine,
+        lines: &[input::Line],
+    ) -> Self {
+        if kind == crate::cards::Analysis::Dc
+            && lines.iter().any(|l| {
+                if l.spice {
+                    split(&l.text).0.eq_ignore_ascii_case(".op")
+                } else {
+                    split(&l.text).1 == "dc"
+                }
+            })
+        {
+            kind = crate::cards::Analysis::Op;
+        }
+        Self {
+            kind,
+            origin: origin.clone(),
+            point: None,
+        }
+    }
+}
+
 pub struct Template {
     info: InfoCards,
     pub(super) epoch: Option<usize>,
@@ -645,12 +713,15 @@ pub struct Template {
     // Inner axis values in plot point order, frozen at structural selection.
     structural_coordinates: Vec<f64>,
     variants: Vec<Template>,
+    pub(super) batch_saves: Option<Box<crate::cards::SaveSet>>,
     pub(super) statistics: Option<std::sync::Arc<statistics::Statistics>>,
     pub(super) rows: Option<crate::rows::RowAxis>,
-    pub(super) dc_values: Option<std::sync::Arc<crate::rows::RowAxis>>,
+    pub(super) dc_values: Option<crate::rows::RowAxis>,
     pub(super) mismatch: MatchCard,
     pub(super) sampling: Option<sampling::Layout>,
     pub(super) dc_list: Option<(String, String, SourceLine)>,
+    pub(super) dc_inner: Option<String>,
+    pub(super) dc_outer: Option<String>,
     noise_origin: Option<SourceLine>,
     pub(super) four: Vec<(String, SourceLine)>,
     pub(super) measurements: Vec<(String, SourceLine, crate::expr::NumberParser)>,
@@ -695,15 +766,17 @@ fn compile_solver(text: &str, dir: &Path, origins: &[Option<SourceLine>]) -> Res
 
 impl Template {
     pub(super) fn dc_source_rows(&self) -> Option<&crate::rows::RowAxis> {
-        self.rows
-            .as_ref()
-            .filter(|r| self.variants.is_empty() && r.dc_operating_points)
+        self.rows.as_ref().filter(|r| r.dc_operating_points)
     }
 
-    // Standalone DC emits its own bias column. MC retains the row axis.
+    // DC emits its own bias column. MC retains the row axis.
     pub(super) fn continue_dc_source(&mut self) {
         if self.dc_source_rows().is_some() {
-            self.dc_values = self.rows.take().map(std::sync::Arc::new);
+            self.dc_values = self.rows.take();
+            self.has_dc_sweep = true;
+            for variant in &mut self.variants {
+                variant.continue_dc_source();
+            }
         }
     }
 
@@ -726,14 +799,18 @@ impl Template {
         let expanded = crate::front::mixed_functions(src, path)?;
         cards.mixed_functions = expanded.is_some();
         let src = expanded.as_deref().unwrap_or(src);
-        let mut flat = input::read_bound(
+        let inventory = cards.invocation.sequential || cards.invocation.command == Some("compat");
+        let mut flat = input::select(
             src,
             path,
             dir,
             &mut cards.inputs,
-            BTreeMap::new(),
+            structural::Conditions {
+                inventory: inventory.then(Vec::new),
+                ..Default::default()
+            },
             cards.preloaded.campaign.as_deref(),
-            cards.invocation.sequential || cards.invocation.command == Some("compat"),
+            cards.invocation,
         )?;
         sampling::prepare_widths(
             &mut flat.lines,
@@ -755,7 +832,7 @@ impl Template {
         if has_alters || cards.invocation.sequential {
             validate_cells(&flat.lines)?;
         }
-        cards.control.present = flat.control.present;
+        flat.control.check_sweep(cards.analysis.as_deref())?;
         if let Some(inventory) = flat.conditions.inventory.take() {
             cards.original_cards = inventory;
             expand_bins(
@@ -798,6 +875,11 @@ impl Template {
             other => other,
         };
         let runs = flat.control_runs(wanted);
+        if cards.invocation.sequential {
+            cards.control = std::mem::take(&mut flat.control);
+        } else {
+            cards.control.present = flat.control.present;
+        }
         cards.has_control_output = runs.iter().any(crate::cards::ControlRun::has_output);
         if runs.len() > 1 {
             parameters::validate(&flat.lines)?;
@@ -809,39 +891,23 @@ impl Template {
         // its own environment, just as a single-analysis command would.
         if cards.invocation.sequential
             && flat.conditions.path.is_empty()
-            && !flat.control.present
-            && (flat.lines.iter().any(|l| !l.spice)
+            && (cards.control.present
+                || flat.lines.iter().any(|l| !l.spice)
                 || path
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("scs")))
-            && !flat
-                .lines
-                .iter()
-                .any(|l| l.spice && split(&l.text).0.eq_ignore_ascii_case(".four"))
         {
             let mut compile = |epoch, lines: &[input::Line]| {
-                alter::batch_analyses(lines, |mut run, kind, selected| {
-                    let mut point = crate::cards::Cards {
-                        analysis: Some(kind.into()),
-                        cosim_config: cards.cosim_config.clone(),
-                        mixed_functions: cards.mixed_functions,
-                        ..Default::default()
-                    };
-                    Self::read_lines(selected, dir, None, epoch, Some(kind), false, &mut point)?;
-                    // Only lowering knows whether a bare dc inside a
-                    // sweep became an independent-source scan or an OP.
-                    if run == crate::cards::Analysis::Dc
-                        && !point.spectre.iter().any(|t| t.has_dc_sweep)
-                        && !point
-                            .lines
-                            .iter()
-                            .any(|l| split(&l.text).0.eq_ignore_ascii_case(".dc"))
-                    {
-                        run = crate::cards::Analysis::Op;
-                    }
-                    cards.inputs.append(&mut point.inputs);
-                    cards.spectre_batch.push((run, point));
-                    Ok(())
+                Self::batch_analyses(lines, cards, |analysis, selected, point| {
+                    Self::read_lines(
+                        selected,
+                        dir,
+                        None,
+                        epoch,
+                        Some(analysis.kind),
+                        false,
+                        point,
+                    )
                 })
             };
             if has_alters {
@@ -857,17 +923,6 @@ impl Template {
             return Ok(true);
         }
         if !flat.conditions.path.is_empty() {
-            if cards.invocation.sequential && !flat.control.present {
-                alter::batch_analyses(&flat.lines, |mut kind, _, lines| {
-                    if kind == crate::cards::Analysis::Dc
-                        && lines.iter().any(|l| !l.spice && split(&l.text).1 == "dc")
-                    {
-                        kind = crate::cards::Analysis::Op
-                    }
-                    cards.structural_analyses.push(kind);
-                    Ok(())
-                })?;
-            }
             structural::compile(src, path, dir, wanted, flat, &runs, cards)?;
         } else if runs.len() > 1 {
             for (plot, lines) in input::plots(flat.lines, &runs) {
@@ -888,10 +943,58 @@ impl Template {
                 cards,
             )?;
         }
-        if has_alters && cards.spectre.is_empty() {
+        if has_alters && cards.spectre.is_empty() && cards.spectre_batch.is_empty() {
             return Err("no matching analysis in Spectre alter epochs".into());
         }
         Ok(true)
+    }
+
+    fn batch_analyses(
+        lines: &[input::Line],
+        cards: &mut crate::cards::Cards,
+        mut compile: impl FnMut(
+            alter::BatchAnalysis,
+            Vec<input::Line>,
+            &mut crate::cards::Cards,
+        ) -> Result<()>,
+    ) -> Result<()> {
+        for (analysis, origin, selected) in alter::batch_analyses(lines)? {
+            let mut point = crate::cards::Cards {
+                analysis: Some(analysis.kind.into()),
+                invocation: cards.invocation,
+                control: std::mem::take(&mut cards.control),
+                cosim_config: cards.cosim_config.clone(),
+                mixed_functions: cards.mixed_functions,
+                ..Default::default()
+            };
+            point.preloaded.campaign = cards.preloaded.campaign.clone();
+            let compiled = compile(analysis, selected, &mut point);
+            cards.control = std::mem::take(&mut point.control);
+            compiled?;
+            // Only lowering knows whether a bare dc inside a sweep became
+            // an independent-source scan or a sequence of operating points.
+            let mut run = analysis.run;
+            if run == crate::cards::Analysis::Dc {
+                for template in &mut point.spectre {
+                    template.continue_dc_source();
+                }
+                if !point.spectre.iter().any(|t| t.has_dc_sweep)
+                    && !point
+                        .lines
+                        .iter()
+                        .any(|l| split(&l.text).0.eq_ignore_ascii_case(".dc"))
+                {
+                    run = crate::cards::Analysis::Op;
+                }
+            }
+            cards.inputs.append(&mut point.inputs);
+            cards.spectre_batch.push(BatchAnalysis {
+                kind: run,
+                origin: origin.clone(),
+                point: Some(Box::new(point)),
+            });
+        }
+        Ok(())
     }
 
     fn read_lines(
@@ -929,9 +1032,17 @@ impl Template {
         }
         let mut saved = lower_spice(&mut lines, &mut cards.inputs)?;
         let mut depth = sweep::ScopeDepth::default();
+        let mut save_all = None;
+        let mut include_currents = true;
         for line in &mut lines {
             let top = depth.top_level(line);
             let (cmd, args) = split(&line.text);
+            if line.spice && top && matches!(cmd, ".save" | ".print" | ".probe") {
+                crate::cards::SaveSet::add_output(&mut cards.saves, cmd, args, Some(&line.origin))?;
+                line.text.clear();
+                saved = true;
+                continue;
+            }
             if let (false, Some(tail)) = (line.spice, option_args(cmd, args)) {
                 let mut opts = fields(tail)
                     .and_then(|w| front::Params::read(&w))
@@ -957,17 +1068,12 @@ impl Template {
                         }
                     }
                 }
+                if let Some(mode) = opts.get("currents") {
+                    include_currents = mode != "none";
+                }
                 if let Some(mode) = opts.remove("save") {
                     match mode.as_str() {
-                        "all" | "allpub" => {
-                            for key in ["op", "dc", "tran", "ac", "hb", "pss"] {
-                                cards
-                                    .saves
-                                    .entry(key.into())
-                                    .or_default()
-                                    .control_save("allv", &line.origin);
-                            }
-                        }
+                        "all" | "allpub" => save_all = Some(line.origin.clone()),
                         "selected" => {}
                         _ => return Err(format!("{}: unsupported save={mode}", line.origin).into()),
                     }
@@ -993,9 +1099,18 @@ impl Template {
                 return Err(format!("{}: expected top-level save NODE ...", line.origin).into());
             }
             for node in args.split_whitespace() {
-                let signal = if let Some(branch) =
-                    node.strip_suffix(":p").or_else(|| node.strip_suffix(":1"))
-                {
+                let analyses = ["dc", "op", "ac", "tran", "hb", "pss"];
+                if let Some((device, pin @ ("1" | "d" | "g" | "s" | "b"))) = node.rsplit_once(':') {
+                    for analysis in analyses {
+                        cards
+                            .saves
+                            .entry(analysis.into())
+                            .or_default()
+                            .spectre_terminal(device, pin, &line.origin);
+                    }
+                    continue;
+                }
+                let signal = if let Some(branch) = node.strip_suffix(":p") {
                     format!("i({branch})")
                 } else if node == "*" {
                     "allv".into()
@@ -1004,7 +1119,7 @@ impl Template {
                 } else {
                     format!("v({node})")
                 };
-                for analysis in ["dc", "op", "ac", "tran", "hb", "pss"] {
+                for analysis in analyses {
                     cards
                         .saves
                         .entry(analysis.into())
@@ -1015,8 +1130,22 @@ impl Template {
             line.text.clear();
             saved = true;
         }
+        // A separate options statement can turn off implicit currents.
+        // Explicit signal requests, including source terminals, still apply.
+        if let Some(origin) = save_all {
+            let selector = if include_currents { "all" } else { "allv" };
+            for key in ["op", "dc", "tran", "ac", "hb", "pss"] {
+                cards
+                    .saves
+                    .entry(key.into())
+                    .or_default()
+                    .control_save(selector, &origin);
+            }
+        }
         lines.retain(|line| !line.text.is_empty());
+        let dc = sweep::rebuild_dc(&mut lines, wanted)?;
         let (rows, mut changed) = sweep::take(&mut lines, wanted, cards.use_waveform())?;
+        changed |= dc.is_some();
         changed |= saved;
         cards.statistics = statistics::Statistics::take(&mut lines)?.map(std::sync::Arc::new);
         for line in &lines {
@@ -1055,10 +1184,10 @@ impl Template {
                 line.spice
                     && (crate::front::startup_directive(cmd, args)
                         || crate::front::has_inline_ic(cmd, args)
-                        || sampling::spice_inductor(line)
+                        || sampling::scoped_spice_card(line)
                         || crate::front::dc_list_args(cmd, args).is_some()
-                        || cmd.starts_with(['e', 'E', 'g', 'G', 'b', 'B', 'w', 'W'])
-                        || (cmd.starts_with(['r', 'R']) && crate::front::spice_resistance(args))
+                        || cmd.starts_with(['e', 'E', 'g', 'G', 'w', 'W'])
+                        || spice_device(cmd, args)
                         || cmd.eq_ignore_ascii_case(".soa")
                         || cmd.eq_ignore_ascii_case(".assert")
                         || cmd.eq_ignore_ascii_case(".meas")
@@ -1066,7 +1195,8 @@ impl Template {
             });
         // A structural arm can leave just parameters and SPICE cards. Keep
         // its Spectre layout so a process draw can select a different arm.
-        if epoch.is_none()
+        if dc.is_none()
+            && epoch.is_none()
             && !(structural
                 && (cards.statistics.is_some()
                     || lines.iter().any(|l| {
@@ -1103,6 +1233,8 @@ impl Template {
             }));
             changed = true;
         }
+        let device_steps = sweep::bind_steps(&mut lines, dc.as_ref())?;
+        changed |= !device_steps.is_empty();
         // Even the first LIST can depend on a structural choice or a draw.
         // Retain the operands so each trial can bind its own singleton axes.
         let defer_lists = structural || cards.statistics.is_some();
@@ -1170,10 +1302,17 @@ impl Template {
                 && (crate::cards::commercial::hierarchy_option(cmd, args)
                     || cmd.eq_ignore_ascii_case(".subckt"))
         });
-        let conditional = spice_hierarchy
+        let random_params = lines.iter().any(|line| {
+            line.spice
+                && split(&line.text).0.eq_ignore_ascii_case(".param")
+                && crate::front::statistical_expression(&line.text)
+        });
+        let conditional = random_params
+            || device_steps.iter().any(|(axis, operand)| axis != operand)
+            || spice_hierarchy
             || swaps.is_some()
             || scoped_global
-            || cards.sampled_source.is_some()
+            || !cards.sampled_sources.is_empty()
             || guarded
             || lines.iter().any(sampling::needs_binding);
         // Specialization can visit every instance. A view can replace a large
@@ -1201,6 +1340,7 @@ impl Template {
                 cause
             })?;
         if let Some(layout) = &mut sampling {
+            layout.device_steps = device_steps;
             layout.hierarchy.campaign = cards.preloaded.campaign.clone();
             if spice_hierarchy || guarded {
                 layout.hierarchy.warnings = Some(cards.option_warnings.clone());
@@ -1244,13 +1384,22 @@ impl Template {
             sources.use_waveform,
         )?;
         template.dynamic_grid = dynamic_grid;
+        if let Some(dc) = dc {
+            template.has_dc_sweep = true;
+            template.dc_inner = dc.inner;
+            template.dc_outer = dc.outer_name;
+        }
         template.line_meters = line_meters;
         template.statistics = cards.statistics.clone();
         template.sampling = sampling.filter(|_| {
-            cards.statistics.is_some() || rows.is_some() || !template.grid().axes().is_empty()
+            random_params
+                || cards.statistics.is_some()
+                || rows.is_some()
+                || !template.grid().axes().is_empty()
         });
         template.mismatch = mismatch;
         template.epoch = epoch;
+        template.has_dc_sweep |= rows.as_ref().is_some_and(|r| r.dc_parameter);
         template.rows = rows;
         cards.spectre.push(template);
         Ok(())
@@ -1282,14 +1431,20 @@ impl Template {
         let mut measurements = Vec::new();
         let mut four = Vec::new();
         let mut spice_devices = BTreeSet::new();
+        let mut behavior_names = BTreeMap::new();
         let mut device_lines = std::borrow::Cow::Borrowed(lines);
         let shadowed_dc = declarations.shadowed_dc(lines)?;
         for (index, line) in lines.iter().enumerate() {
             if !line.spice {
-                if let Some(text) =
-                    front::behavior(&line.text, |name| declarations.declared(index, name))
-                        .map_err(|e| located(Some(&line.origin), e))?
+                if let Some(text) = front::behavior(&line.text, |name, master| {
+                    (!declarations.declared(index, master)).then(|| declarations.name(name, 'b'))
+                })
+                .map_err(|e| located(Some(&line.origin), e))?
                 {
+                    // These stamps bypass the solver's instance name map.
+                    if let Some((internal, external)) = declarations.alias.take() {
+                        behavior_names.insert(internal, external);
+                    }
                     device_lines.to_mut()[index] =
                         input::Line::directive(text, line.origin.clone());
                     spice_devices.insert(index);
@@ -1303,8 +1458,8 @@ impl Template {
             }
             let (name, args) = split(&line.text);
             if let Some((source, fields)) = crate::front::dc_list_args(name, args) {
-                // The solver accepts stepped .dc cards only. Bind list expressions
-                // alongside .meas once the parameters for this point are known.
+                // Bind SPICE list expressions alongside .meas once the
+                // parameters and random draws for this point are known.
                 if !declarations.top_level(index) {
                     return Err(format!("{}: expected a top-level {name}", line.origin).into());
                 }
@@ -1348,7 +1503,8 @@ impl Template {
                 }
                 // Check embedded SPICE in the selected instance scope. The
                 // solver still owns the .ic clamp and its source location.
-                if name.eq_ignore_ascii_case(".tran") || name.eq_ignore_ascii_case("tran") {
+                let name = SpiceTemplate::spice_card_name(name, args);
+                if name.eq_ignore_ascii_case(".tran") {
                     let window = declarations
                         .startup
                         .spice(args, Some(&line.origin))
@@ -1364,7 +1520,7 @@ impl Template {
                 crate::front::normalize_spice_units(&mut card)?;
                 changed |= card.text != line.text;
                 changed |= crate::cards::normalize_dc_voltage_unit(&mut card.text);
-                if crate::front::normalize_noise(name).eq_ignore_ascii_case(".noise") {
+                if name.eq_ignore_ascii_case(".noise") {
                     crate::rf::check_noise_card(args)
                         .map_err(|e| located(Some(&line.origin), e))?;
                     noise_origin = Some(line.origin.clone());
@@ -1404,8 +1560,7 @@ impl Template {
                     changed = true;
                 } else if name.eq_ignore_ascii_case(".soa")
                     || name.eq_ignore_ascii_case(".assert")
-                    || name.starts_with(['b', 'B'])
-                    || (name.starts_with(['r', 'R']) && crate::front::spice_resistance(args))
+                    || spice_device(name, args)
                 {
                     spice_devices.insert(index);
                     changed = true;
@@ -1598,6 +1753,7 @@ impl Template {
             grid_points: vec![],
             structural_coordinates: vec![],
             variants: vec![],
+            batch_saves: None,
             statistics: None,
             rows: None,
             dc_values: None,
@@ -1609,15 +1765,21 @@ impl Template {
             }),
             sampling: None,
             has_dc_sweep: has_dc_sweep || dc_list.is_some(),
+            dc_inner: None,
+            dc_outer: None,
             dc_list,
             noise_origin,
             measurements,
             four,
             info: declarations.info,
             startup: declarations.startup,
-            spice_devices: (!spice_devices.is_empty())
-                .then(|| sampling::Hierarchy::new(&device_lines, Some(&spice_devices)))
-                .transpose()?,
+            spice_devices: if spice_devices.is_empty() {
+                None
+            } else {
+                let mut hierarchy = sampling::Hierarchy::new(&device_lines, Some(&spice_devices))?;
+                hierarchy.behavior_names = behavior_names;
+                Some(hierarchy)
+            },
             mismatch: MatchCard::default(),
             inner,
             sp: declarations.sp,
@@ -1634,6 +1796,18 @@ impl Template {
             line_meters: BTreeSet::new(),
         })
     }
+    // Both the sampled parameter hierarchy and the SPICE devices omitted
+    // from the native deck can require a fresh expansion on each MC trial.
+    pub(super) fn has_spice_draws(&self) -> bool {
+        self.sampling
+            .iter()
+            .map(|layout| &layout.hierarchy)
+            .chain(&self.spice_devices)
+            .flat_map(|hierarchy| &hierarchy.lines)
+            .any(|line| crate::front::statistical_expression(split(&line.text).1))
+            || self.variants.iter().any(Self::has_spice_draws)
+    }
+
     pub(super) fn at_point(&self, point: usize) -> &Self {
         match self.variant_by_point.get(point) {
             Some(&index) if index > 0 => &self.variants[index - 1],
@@ -1847,6 +2021,31 @@ impl Template {
                         )?;
                         continue;
                     }
+                    Device::Relay {
+                        lo,
+                        hi,
+                        open,
+                        closed,
+                    } => {
+                        let name = self
+                            .original(line, &element.name)
+                            .unwrap_or_else(|| element.name.clone());
+                        let multiplier = match params {
+                            [] => 1.,
+                            [key, value] if matches!(key.as_str(), "m" | "$mfactor") => {
+                                crate::expr::scalar(value)?
+                            }
+                            _ => return Err("unexpected relay operand".into()),
+                        };
+                        crate::devices::Relay::bind(
+                            name,
+                            &element.nodes,
+                            [*lo, *hi],
+                            [*closed, *open],
+                            multiplier,
+                        )
+                        .map_err(|e| located(origin.as_ref(), e))?
+                    }
                     Device::Port => {
                         let name = self
                             .original(line, &element.name)
@@ -1857,6 +2056,8 @@ impl Template {
                         continue;
                     }
                     Device::Mos1 => mos::device(
+                        self.original(line, &element.name)
+                            .unwrap_or_else(|| element.name.clone()),
                         element,
                         model_card()?,
                         metadata.options.get("gmin").map(String::as_str),
@@ -2238,6 +2439,26 @@ impl Template {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_alters_preserve_alias_order_through_lowering() -> Result<()> {
+        let src = include_str!("../../../tests/fixtures/issues/1218/alias.scs");
+        let mut cards = crate::cards::Cards {
+            analysis: Some("dc".into()),
+            ..Default::default()
+        };
+        Template::read(src, Path::new("alias.scs"), Path::new("."), &mut cards)?;
+        let plan = crate::front::Template::new(&cards, 0)?;
+        let deck = plan.elaborate(1, &mut BTreeSet::new())?.0;
+        let instance = deck.elements().iter().find(|e| e.kind == 'm').unwrap();
+        let keys: Vec<_> = instance.args[1..]
+            .iter()
+            .step_by(2)
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["scale", "mult"]);
+        Ok(())
+    }
 
     #[test]
     fn alters_rebind_caller_expressions_without_overwriting_subckt_defaults() -> Result<()> {

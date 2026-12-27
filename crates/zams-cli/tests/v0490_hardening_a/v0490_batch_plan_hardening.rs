@@ -762,3 +762,81 @@ fn error_reports_cannot_overwrite_includes_or_escape_control_paths() {
     );
     assert!(!c.0.join("a.csv").exists());
 }
+
+#[test]
+fn monte_and_study_replay_the_mc_noise_stream_for_each_trial() {
+    let c = Case::new();
+    let deck = "thermal noise
+Xdut out cell
+.subckt cell a
+R1 a 0 1k
+.ends
+.tran 1n 20n
+.trannoise fmax=500meg seed=3
+.meas tran v find v(out) at=20n
+.end";
+    c.write("study.json", r#"{"schema":"zams.study/1","seed":7,"runs":192,"variation":"all","dut":"xdut","corners":[],"temps":[27],"sets":{},
+ "tests":[{"name":"t","netlist":"noise.sp","analysis":"tran","capture":["v(out)"],"calc":[]}],
+ "specs":[{"name":"s","test":"t","calc":"v(out)","min":-50e-6,"max":50e-6}]}"#);
+    let command = |args: &[&str], code| {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&c.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for seed in ["", " seed=3"] {
+        let body = deck.replace(" seed=3", seed);
+        c.write("noise.sp", &body);
+        c.write(
+            "monte.sp",
+            &body.replace(".tran 1n 20n", ".tran 1n 20n sweep monte=192"),
+        );
+        let batch_report = |threads| {
+            c.run(&["monte.sp", "--threads", threads, "-o", "full.json"], 0);
+            c.read("full.json")
+        };
+        let one = batch_report("1");
+        same_report(&one, &batch_report("4"));
+        let mc = command(
+            &["mc", "noise.sp", "--analysis", "tran", "--runs", "192"],
+            0,
+        );
+        let reference: Vec<_> = mc
+            .lines()
+            .skip(1)
+            .map(|row| row.rsplit(',').next().unwrap().parse::<f64>().unwrap())
+            .collect();
+        let batch: Vec<_> = json::parse(&one)["runs"]
+            .array()
+            .iter()
+            .map(|run| run["metrics"].array()[0]["value"].number())
+            .collect();
+        assert_eq!(batch, reference);
+        let passed = reference.iter().filter(|v| v.abs() <= 50e-6).count();
+        assert!((48..115).contains(&passed));
+        let study = |threads| {
+            command(
+                &[
+                    "study",
+                    "run",
+                    "study.json",
+                    "--threads",
+                    threads,
+                    "--out",
+                    &format!("run-{threads}-{}", seed.len()),
+                ],
+                1,
+            )
+        };
+        let serial = study("1");
+        assert_eq!(serial, study("4"));
+        let report = json::parse(&serial);
+        assert_eq!(report["overall"]["passed"].number(), passed as f64);
+        let sigma = report["overall"]["specs"].array()[0]["sigma"].number();
+        let thermal = (4. * 1.380649e-23_f64 * 300.15 * 1000. * 5e8).sqrt();
+        assert!((sigma / thermal - 1.).abs() < 0.2, "{sigma}");
+    }
+}

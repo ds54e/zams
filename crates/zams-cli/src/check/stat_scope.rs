@@ -27,6 +27,35 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<()> {
     audit(Path::new(path), seed, mode).map_err(outcome::input_source)
 }
 
+// The two source bindings can differ only for waveform and file sources.
+// In the absence of an analysis card use the operating point.
+fn source_analyses(deck: &LoadedDeck) -> (bool, bool) {
+    let waveform = deck.tran.is_some()
+        || deck.rf.hb.is_some()
+        || deck.rf.hb_autonomous
+        || deck.rf.envlp.is_some();
+    let bias = !waveform
+        || deck.op
+        || deck.dc.is_some()
+        || deck.dc_list.is_some()
+        || deck.ac.is_some()
+        || deck.noise.is_some()
+        || deck.tf.is_some()
+        || deck.sens.is_some()
+        || deck.stb.is_some()
+        || deck.rf.sweep.is_some()
+        || deck.rf.xf.is_some();
+    let separate_bias = bias
+        && (deck
+            .source_cards()
+            .any(|(_, args, _)| deck::dc_source_value(args).is_none())
+            || deck
+                .extra
+                .iter()
+                .any(|(e, _)| matches!(e, crate::devices::Extra::FileSource { .. })));
+    (waveform, separate_bias)
+}
+
 fn audit(path: &Path, seed: u64, mode: &str) -> Result<()> {
     input(path)?;
     let mut flags = BTreeMap::from([("--param-seed".into(), seed.to_string())]);
@@ -35,11 +64,37 @@ fn audit(path: &Path, seed: u64, mode: &str) -> Result<()> {
         flags.insert("--variation".into(), mode.into());
     }
     let plan = deck::DeckPlan::new(&cards, &flags, rc)?;
+    // Keep the waveform elaboration for draw discovery, including a draw
+    // on a waveform that a DC-only deck never uses. Bind a second view only
+    // when the declared analyses also need independent-source biases.
+    let bias_inputs =
+        std::cell::LazyCell::new(|| deck::load_inputs(path, &flags, false, Some("op")));
+    let mut bias_plan = None;
     let mut checks = Vec::new();
     let mut active_sites = 0;
     for point in 0..plan.template.point_count() {
         let ledger = DrawLedger::auditing();
         let base = plan.frozen_trial(point, &ledger)?;
+        let (waveform, separate_bias) = source_analyses(&base);
+        let mut views = vec![&plan];
+        if separate_bias {
+            let bias = match &mut bias_plan {
+                Some(bias) => bias,
+                slot @ None => {
+                    let (cards, rc) = bias_inputs.as_ref().map_err(|e| e.to_string())?;
+                    let bias = deck::DeckPlan::new(cards, &flags, rc.clone())?;
+                    if bias.template.point_count() != plan.template.point_count() {
+                        return Err("bias and waveform scope grids differ".into());
+                    }
+                    slot.insert(bias)
+                }
+            };
+            bias.frozen_trial(point, &ledger)?;
+            if !waveform {
+                views.clear();
+            }
+            views.push(bias);
+        }
         let (sites, scopes) = ledger.evidence();
         let mut rows = BTreeMap::<(&str, String), Finding>::new();
         let selected = |kind: &str| mode == "both" || mode == kind;
@@ -72,12 +127,19 @@ fn audit(path: &Path, seed: u64, mode: &str) -> Result<()> {
                 )
             })
             .collect();
-        let base = if coordinates.is_empty() {
-            base
-        } else {
-            plan.latent_trial(point, &DrawLedger::latent(coordinates.clone()))?
+        let trial = |values| {
+            let ledger = DrawLedger::latent(values);
+            views
+                .iter()
+                .map(|plan| plan.latent_trial(point, &ledger))
+                .collect::<Result<Vec<_>>>()
         };
-        let elements = devices(&base);
+        let bases = if coordinates.is_empty() {
+            vec![base]
+        } else {
+            trial(coordinates.clone())?
+        };
+        let elements: Vec<_> = bases.iter().map(devices).collect();
         for (path, name) in &scopes.shadowed {
             let kind = if path.is_empty() {
                 "process"
@@ -103,13 +165,20 @@ fn audit(path: &Path, seed: u64, mode: &str) -> Result<()> {
                 key,
                 0.5 + 0.5 * crate::front::DrawKey::new(key, 2).uniform(),
             );
-            let side = plan.latent_trial(point, &DrawLedger::latent(probe))?;
-            let other = devices(&side);
-            let changed = elements
-                .iter()
-                .filter_map(|(&name, value)| (other.get(name) != Some(value)).then_some(name))
-                .chain(other.keys().copied().filter(|n| !elements.contains_key(n)))
-                .collect::<BTreeSet<_>>();
+            // A draw active in both views still counts as a single site.
+            let sides = trial(probe)?;
+            let mut changed = BTreeSet::new();
+            for (elements, side) in elements.iter().zip(&sides) {
+                let other = devices(side);
+                changed.extend(
+                    elements
+                        .iter()
+                        .filter_map(|(&name, value)| {
+                            (other.get(name) != Some(value)).then_some(name)
+                        })
+                        .chain(other.keys().copied().filter(|n| !elements.contains_key(n))),
+                );
+            }
             if changed.is_empty() {
                 continue;
             }
@@ -127,7 +196,8 @@ fn audit(path: &Path, seed: u64, mode: &str) -> Result<()> {
                 // like an instance multiplier does.
                 if let Some((name, m)) = changed.iter().find_map(|&name| {
                     let m = elements
-                        .get(name)
+                        .iter()
+                        .find_map(|e| e.get(name))
                         .map_or(1., |d| d.copies(inherited.is_some()))
                         * scopes.copies.get(name).unwrap_or(&1.);
                     (m > 1.).then_some((name, m))
@@ -147,7 +217,8 @@ fn audit(path: &Path, seed: u64, mode: &str) -> Result<()> {
                     ));
                 }
             }
-            if let Some(reason) = sibling_error(kind, owner, &scopes.instances, &elements, &changed)
+            if let Some(reason) =
+                sibling_error(kind, owner, &scopes.instances, &elements[0], &changed)
             {
                 row.reason = Some(reason);
             }

@@ -5183,6 +5183,29 @@ fn linear_trap_bounds_biased_startup_and_history_charge() -> Result<()> {
 }
 
 #[test]
+fn bias_control_follows_a_tone_added_on_replay() -> Result<()> {
+    let c = crate::parse_netlist(
+        "R1 a 0 1k\nC1 a 0 1n\nS1 a 0 ctl 0 1 1meg 0.5 0\nV1 ctl 0 SIN(0 0.1 1meg)",
+    )?;
+    let a = c.node("a").unwrap();
+    let config = Config {
+        method: Method::SpiceTrap,
+        ..Default::default()
+    };
+    let original = Simulator::new(c, config, vec![], true)?;
+    assert!(!original.limit_dc_bias());
+    let mark = original.snapshot()?;
+    let mut replay = original.replay(&mark)?;
+    let tone = crate::AnalyticWaveform::parse("sin", &[0., 1e-3, 1e6], 1e-8, 1e-5)?;
+    replay
+        .circuit
+        .add_test_tone(a, crate::Source::Analytic(tone));
+    assert!(replay.limit_dc_bias());
+    assert!(!original.limit_dc_bias());
+    Ok(())
+}
+
+#[test]
 fn capacitor_history_uses_branch_voltage_resolution_near_zero() -> Result<()> {
     let build = |load: &str| {
         let c = crate::parse_netlist(&format!("C1 a 0 1f\nC2 a 0 1p\n{load}"))?;

@@ -720,3 +720,32 @@ fn separate_islands_share_a_clock_without_sharing_rail_history() {
     assert_eq!(transitions(&b, "q"), [(0, '1'), (164, '0'), (864, '1')]);
     assert_eq!(transitions(&b, "aux"), [(0, '0'), (549, 'x'), (665, '0')]);
 }
+
+#[test]
+fn issue_1019_dpi_masks_after_module_blocks_preserve_isolation_events() {
+    if !verilator::available() {
+        return;
+    }
+    let b = bench();
+    b.put("map.json", &crossings(r#"{"port":"q"},{"port":"a"}"#));
+    let sense = "assign zams_dpi :: sense_four_state = '1;";
+    let drive = "assign\nzams_dpi::drive_bval = {1'b0,zams_dpi::sense_bval[0],~iso};";
+    let init = "reg n; initial begin n = 0; end";
+    let function = "function f(input x); f = x; endfunction";
+    let mut reference = None;
+    for items in [
+        format!("{sense}\n{drive}\n{init}\n{function}"),
+        format!("{init}\n{sense}\n{function}\n{drive}"),
+    ] {
+        b.put(
+            "dut.sv",
+            &DUT.replace("endmodule", &format!("{items}\nendmodule")),
+        );
+        run(&b, "verilator", "sampled", &[], 1);
+        let events = b.read("cosim.events");
+        assert_eq!(reference.get_or_insert_with(|| events.clone()), &events);
+    }
+    let duplicate = format!("{sense}\n{init}\n{sense}\n{drive}\nendmodule");
+    b.put("dut.sv", &DUT.replace("endmodule", &duplicate));
+    assert!(run(&b, "verilator", "sampled", &[], 3).contains("multiple sense_four_state masks"));
+}

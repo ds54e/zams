@@ -44,7 +44,7 @@ impl Trial<'_> {
             },
         )?)?;
         let trigger = f.get("--trigger").map(|s| pair(s)).transpose()?;
-        let (mut sim, _, _) = tranmatch::start(deck, c, false, self.workers)?;
+        let (mut sim, _, _) = tranmatch::start(deck, c, self.workers)?;
         let opts = NoiseOptions {
             fmax: self.opts.fmax.or(Some(0.5 / sim.config.max_step)),
             ..self.opts
@@ -110,9 +110,9 @@ impl Trial<'_> {
         let c = circuit(deck)?;
         let (p, n) = tranmatch::voltage_probe(deck, &c, required(f, "--input")?)?;
         let branch = c.branch(source).ok_or("missing input voltage branch")?;
-        let (mut active, _, _) = tranmatch::start(deck, c, false, self.workers)?;
+        let (mut active, _, _) = tranmatch::start(deck, c, self.workers)?;
         deck.base.hold_voltage(clock, scalar(f, "--held")?)?;
-        let (mut held, _, _) = tranmatch::start(deck, circuit(deck)?, false, self.workers)?;
+        let (mut held, _, _) = tranmatch::start(deck, circuit(deck)?, self.workers)?;
         let mut peak = 0f64;
         let mut residual = 0.;
         let mut charge = 0.;

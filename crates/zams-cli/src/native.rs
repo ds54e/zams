@@ -123,6 +123,14 @@ pub(super) fn instance(libs: &[Arc<OsdiLibrary>], descriptor: &str) -> Result<In
     Ok(lib.instance(descriptor)?)
 }
 
+fn bsim(descriptor: &str) -> bool {
+    zams_osdi::mos::is_bsim4(descriptor) || zams_osdi::mos::is_bsim3(descriptor)
+}
+
+pub(super) fn instance_temperature(descriptor: &str, key: &str) -> bool {
+    (key.eq_ignore_ascii_case("temp") || key.eq_ignore_ascii_case("dtemp")) && bsim(descriptor)
+}
+
 pub(super) fn configured_arena(
     deck: &SpiceDeck,
     e: &SpiceElement,
@@ -157,6 +165,10 @@ pub(super) fn configured_arena(
     for [k, v] in params.as_chunks::<2>().0 {
         inputs.push((k.clone(), scalar(v)?));
     }
+    let mut temp = option("temp", 27.)?;
+    if bsim(&card.model_type) {
+        temp = zams_osdi::mos::take_bsim_temperature(&mut inputs, temp);
+    }
     if card.model_type == "bsimcmg_va" {
         let default = card
             .numeric
@@ -180,7 +192,7 @@ pub(super) fn configured_arena(
         option("vntol", 1e-6)?,
     )?;
     Ok(builder.setup_with_gmin(
-        option("temp", 27.)? + 273.15,
+        temp + 273.15,
         pins,
         first,
         tnom + 273.15,

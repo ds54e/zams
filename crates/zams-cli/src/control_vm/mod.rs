@@ -7,7 +7,7 @@ use super::*;
 use crate::measure::MeasOutcome;
 use expr::Vector;
 pub(crate) use expr::{check_expression, check_vector_list};
-pub(crate) use flow::alter_args;
+pub(crate) use flow::{alter_args, alter_path, DeviceEdits};
 pub(super) use output::RawSchema;
 use std::rc::Rc;
 use zams_solve::SourceLine;
@@ -34,14 +34,84 @@ struct Data {
     // Key by the whole command body. Repeated names can request different
     // thresholds or windows, even on the same plot.
     tran_measures: BTreeMap<String, MeasOutcome>,
+    accepted: Accepted,
     unresolved: BTreeSet<String>,
     scale: Rc<Scale>,
     params: BTreeMap<String, f64>,
     saved: Vec<String>,
+    // Keep user vectors separate from measurement slots, scale aliases and
+    // extra device probes captured only to evaluate expressions.
+    let_names: BTreeSet<String>,
     restricted_saves: bool,
     types: BTreeMap<String, String>,
     plot_name: Option<String>,
     source: Option<Metadata>,
+}
+
+// Named limits can change after the solve. Retain just the native operands
+// of those commands on a shared time axis, separate from the print grid.
+#[derive(Default)]
+struct Accepted {
+    start: f64,
+    times: Vec<f64>,
+    columns: BTreeMap<String, (raw::BoundSignal, Vec<f64>)>,
+}
+
+fn native_tran(text: &str, value: impl Fn(&str) -> Result<f64>) -> Result<measure::Measure> {
+    measure::Measure::parse(
+        text,
+        str::to_ascii_lowercase,
+        str::to_ascii_lowercase,
+        value,
+    )
+}
+
+impl Accepted {
+    fn bind(&mut self, text: &str, deck: &LoadedDeck, c: &Circuit) {
+        // A placeholder lets the measurement grammar identify probes even
+        // before a loop variable or an earlier measurement has a value. A
+        // WHEN expression containing a second probe still needs both inputs.
+        let Ok(spec) = native_tran(text, |term| {
+            let term = term.to_ascii_lowercase();
+            if term.contains("v(") || term.contains("i(") {
+                return Err("expected a scalar limit".into());
+            }
+            Ok(0.)
+        }) else {
+            return;
+        };
+        for signal in spec.signals().into_iter().flatten() {
+            let key = signal.label();
+            if self.columns.contains_key(&key) {
+                continue;
+            }
+            if let Ok(probe) = raw::bind_signal(deck, c, &key) {
+                self.columns.insert(key, (probe, Vec::new()));
+            }
+        }
+    }
+
+    fn replay(&self, mut spec: measure::Measure) -> Option<MeasOutcome> {
+        let mut columns = [None; 3];
+        for (slot, signal) in columns.iter_mut().zip(spec.signals()) {
+            if let Some(signal) = signal {
+                *slot = Some(&self.columns.get(&signal.label())?.1);
+            }
+        }
+        if columns.iter().all(Option::is_none) {
+            return None;
+        }
+        spec.default_tran_start(self.start);
+        let mut reading = spec.accumulator();
+        for (i, &time) in self.times.iter().enumerate() {
+            let probes = columns.map(|col| col.map_or(0., |v| v[i]));
+            reading.record(time, spec.project(time, probes));
+        }
+        Some(match reading.finish() {
+            Ok((_, x)) => MeasOutcome::Resolved(x),
+            Err(e) => MeasOutcome::Unresolved(e.to_string()),
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -50,6 +120,7 @@ struct Metadata {
     title: String,
     coordinates: BTreeMap<String, f64>,
     axes: usize,
+    outer_source: Option<String>,
 }
 
 // Include implicit batch outputs and accumulated writes, even after destroy.
@@ -79,6 +150,15 @@ enum Temperature {
     Option(SpiceLine),
 }
 
+// Direct runs use degrees for phase readouts and radians for trigonometry.
+// Batch mode and an explicit "set units" use one unit for both.
+#[derive(Clone, Copy, PartialEq)]
+enum Units {
+    Native,
+    Radians,
+    Degrees,
+}
+
 pub(super) struct State {
     budget: Budget,
     // Bound staged RAW copies separately from the live vectors that
@@ -93,15 +173,19 @@ pub(super) struct State {
     plots: BTreeMap<String, Data>,
     current: String,
     counts: BTreeMap<String, usize>,
-    pub radians: bool,
+    units: Units,
     pub workers: usize,
     square: bool,
     temp: Option<Temperature>,
+    // The card reader lowers solver options into the deck. Track their
+    // control sites so reset can drop them without touching deck options.
+    options: BTreeMap<IncludeSite, bool>,
     pub(super) ascii: bool,
     append: bool,
     wr: raw::Wrdata,
     devices: BTreeSet<String>,
     tran_commands: BTreeSet<String>,
+    accepted: Accepted,
 }
 
 impl Data {
@@ -141,6 +225,9 @@ impl Data {
             "ac" | "noise" | "sp" => "frequency",
             "tran" => "time",
             "dc" if crate::analysis::temperature_axis(deck) => "temp-sweep",
+            "dc" if matches!(plot.analysis, RawAnalysis::Dc(raw::Sweep::Parameter, _)) => {
+                "param-sweep"
+            }
             "dc" if matches!(plot.analysis, RawAnalysis::Dc(raw::Sweep::Resistance, _)) => {
                 "res-sweep"
             }
@@ -263,12 +350,14 @@ impl Data {
             title: plot.title,
             coordinates: plot.coordinates,
             axes,
+            outer_source: deck.dc2.as_ref().map(|s| s.source.clone()),
         });
     }
 
     fn integrated_noise(&self) -> Self {
         Self {
             tran_measures: BTreeMap::new(),
+            accepted: Accepted::default(),
             unresolved: BTreeSet::new(),
             restricted_saves: false,
             run: self.run,
@@ -277,6 +366,7 @@ impl Data {
             types: BTreeMap::new(),
             plot_name: None,
             saved: vec!["onoise_total".into(), "inoise_total".into()],
+            let_names: BTreeSet::new(),
             source: self.source.clone().map(|mut src| {
                 src.axes = 0;
                 src
@@ -301,9 +391,13 @@ impl State {
         // solver drops the circuit, using the same sampler as .save.
         let mut devices = BTreeSet::new();
         let mut tran_commands = BTreeSet::new();
-        for (_, text) in program {
+        let mut options = BTreeMap::new();
+        for (origin, text) in program {
             let (cmd, args) = cards::split(text);
             let cmd = cmd.to_ascii_lowercase();
+            if matches!(cmd.as_str(), "option" | "options") {
+                options.insert((origin.file.clone(), origin.line), true);
+            }
             if matches!(cmd.as_str(), "meas" | "measure") {
                 let (analysis, body) = cards::split(args);
                 if analysis.eq_ignore_ascii_case("tran") {
@@ -352,16 +446,22 @@ impl State {
             )]),
             current: "const".into(),
             counts: Default::default(),
-            radians: batch,
+            units: if batch { Units::Radians } else { Units::Native },
             workers: 1,
             square: false,
             temp: None,
+            options,
             ascii: false,
             append: false,
             wr: Default::default(),
             devices,
             tran_commands,
+            accepted: Accepted::default(),
         }
+    }
+
+    pub(super) fn phase_radians(&self) -> bool {
+        self.units == Units::Radians
     }
 
     pub(super) fn prepare_tran(
@@ -370,26 +470,22 @@ impl State {
         c: &Circuit,
     ) -> Result<Vec<String>> {
         let mut pending = Vec::new();
+        self.accepted = Accepted {
+            start: deck.tran_start,
+            ..Default::default()
+        };
         for body in &self.tran_commands {
-            // Only native probes that bind on this circuit can be measured
-            // live. A later command may instead use a let vector, a different
-            // plot, or a scalar that does not exist until after the solve.
-            let Ok(body) = self.expand(body) else {
+            // Only literal limits are immutable. Even an existing deck
+            // parameter can be shadowed by a let before the command runs.
+            if body.contains('$') {
+                let expanded = self.expand(body).ok();
+                let text = format!("tran {}", expanded.as_ref().unwrap_or(body));
+                self.accepted.bind(&text, deck, c);
                 continue;
-            };
-            let Ok(mut spec) = measure::Measure::parse(
-                &format!("tran {body}"),
-                str::to_ascii_lowercase,
-                str::to_ascii_lowercase,
-                |s| {
-                    crate::front::measurement_value(
-                        s,
-                        &deck.parameters,
-                        None,
-                        crate::expr::measurement_scalar,
-                    )
-                },
-            ) else {
+            }
+            let text = format!("tran {body}");
+            let Ok(mut spec) = native_tran(&text, crate::expr::measurement_scalar) else {
+                self.accepted.bind(&text, deck, c);
                 continue;
             };
             if spec.signals().iter().all(Option::is_none)
@@ -401,9 +497,31 @@ impl State {
             self.budget.reserve(0, 1, body.len())?;
             spec.default_tran_start(deck.tran_start);
             deck.measures.push(spec);
-            pending.push(body);
+            pending.push(body.clone());
         }
         Ok(pending)
+    }
+
+    pub(super) fn accepted_sample(&mut self, time: f64, state: &[f64]) -> Result<()> {
+        let trace = &mut self.accepted;
+        if trace.columns.is_empty() {
+            return Ok(());
+        }
+        // Adjacent steps share an endpoint. Keep both sides of actual jumps.
+        if trace.times.last() == Some(&time)
+            && trace
+                .columns
+                .values()
+                .all(|(probe, values)| values.last() == Some(&probe.voltage(state)))
+        {
+            return Ok(());
+        }
+        self.budget.reserve(0, trace.columns.len() + 1, 0)?;
+        trace.times.push(time);
+        for (probe, values) in trace.columns.values_mut() {
+            values.push(probe.voltage(state));
+        }
+        Ok(())
     }
 
     pub(super) fn reserve_plots(&mut self, plots: &[Plot], deck: &LoadedDeck) -> Result<()> {
@@ -426,6 +544,11 @@ impl State {
         Ok(())
     }
     pub(super) fn configure(&self, cards: &mut Cards) -> Result<()> {
+        if self.resets > 0 && !self.options.is_empty() {
+            cards
+                .lines
+                .retain(|line| !site(line).is_some_and(|s| self.options.get(&s) == Some(&false)));
+        }
         self.edits.apply(cards)?;
         for line in &mut cards.lines {
             if line.text.contains('$')
@@ -441,6 +564,26 @@ impl State {
             )?,
             Some(Temperature::Option(line)) => cards.insert_base(line.clone()),
             None => (),
+        }
+        Ok(())
+    }
+    fn reset(&mut self) {
+        self.edits.reset();
+        self.temp = None;
+        for enabled in self.options.values_mut() {
+            *enabled = false;
+        }
+        self.resets += 1;
+    }
+
+    fn option(&mut self, origin: &SourceLine, args: &str) -> Result<()> {
+        self.options
+            .insert((origin.file.clone(), origin.line), true);
+        if let Some(temp) = crate::front::operating_temperature(".option", args)? {
+            self.temp = Some(Temperature::Option(SpiceLine {
+                text: format!(".temp {temp}"),
+                source: Some(origin.clone()),
+            }));
         }
         Ok(())
     }
@@ -523,14 +666,9 @@ impl State {
             restricted_saves: deck.saves.requested() && !deck.saves.has_wildcards(),
             run: index,
             output,
+            accepted: std::mem::take(&mut self.accepted),
             tran_measures: pending
-                .map(|(body, reading)| {
-                    let outcome = match reading.finish() {
-                        Ok((_, x)) => MeasOutcome::Resolved(x),
-                        Err(e) => MeasOutcome::Unresolved(e.to_string()),
-                    };
-                    (body, outcome)
-                })
+                .map(|(body, reading)| (body, reading.finish().into()))
                 .collect(),
             ..Default::default()
         };
@@ -590,13 +728,13 @@ impl State {
             check_delimiters(&rhs)?;
             let value = self.eval(&rhs)?;
             check_finite(&value)?;
-            self.assign(&name, value)?;
+            self.assign(&name, value, true)?;
         }
         self.current = current;
         Ok(())
     }
 
-    fn assign(&mut self, name: &str, v: Vector) -> Result<()> {
+    fn assign(&mut self, name: &str, v: Vector, from_let: bool) -> Result<()> {
         let name = name.trim().to_ascii_lowercase();
         let (name, index) = match name.split_once('[') {
             Some((name, index)) => {
@@ -635,11 +773,29 @@ impl State {
             target.complex |= v.complex;
         } else {
             p.unresolved.remove(key);
+            if from_let {
+                p.let_names.insert(key.into());
+            } else {
+                p.let_names.remove(key);
+            }
             p.vars.insert(key.into(), v);
         }
         Ok(())
     }
     fn expand(&self, text: &str) -> Result<String> {
+        self.expand_output(text).map(|(expanded, _)| expanded)
+    }
+
+    fn plot_local(&self, key: &str) -> bool {
+        !key.split_once('.')
+            .is_some_and(|(plot, _)| self.plots.contains_key(plot))
+            && !self.plots["const"].vars.contains_key(key)
+            && !matches!(key, "pi" | "j")
+    }
+
+    // Display commands need to know whether a substitution varies by plot.
+    fn expand_output(&self, text: &str) -> Result<(String, bool)> {
+        let mut local = false;
         let mut out = String::new();
         // Repeated substitutions can grow exponentially in just a few
         // ticks. Bound the command before copying each replacement.
@@ -651,37 +807,58 @@ impl State {
         };
         let mut rest = text;
         while let Some((before, tail)) = rest.split_once('$') {
+            let vector = tail.starts_with('&');
             let name = tail.strip_prefix('&').unwrap_or(tail);
-            let end = name
-                .find(|c: char| {
-                    !c.is_ascii_alphanumeric()
-                        && c != '_'
-                        && !(tail.starts_with('&') && ".[]".contains(c))
-                })
-                .unwrap_or(name.len());
+            let mut end = name
+                .bytes()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_' || (vector && *c == b'.'))
+                .count();
+            // Keep the whole probe and any following sample index. Stop at
+            // the matching delimiter so surrounding expression syntax stays intact.
+            if vector && end > 0 {
+                for (open, close) in [('(', ')'), ('[', ']')] {
+                    let suffix = &name[end..];
+                    if suffix.starts_with(open) {
+                        let mut depth = 0;
+                        end += suffix
+                            .find(|c| {
+                                if c == open {
+                                    depth += 1;
+                                } else if c == close {
+                                    depth -= 1;
+                                }
+                                depth == 0
+                            })
+                            .ok_or_else(|| format!("missing {close} in vector substitution"))?
+                            + 1;
+                    }
+                }
+            }
             // ngspice uses {$var} to delimit a substitution inside a name.
             let braced = before.ends_with('{') && name[end..].starts_with('}');
             append(&before[..before.len() - usize::from(braced)])?;
             let key = &name[..end];
             if key.eq_ignore_ascii_case("curplot") {
+                local = true;
                 append(&self.current)?
             } else if let Some(value) = self
                 .strings
                 .get(&key.to_ascii_lowercase())
-                .filter(|_| !tail.starts_with('&'))
+                .filter(|_| !vector)
             {
                 append(value)?
-            } else if key.is_empty() && tail.starts_with('&') {
+            } else if key.is_empty() && vector {
                 return Err("expected vector name after $&".into());
             } else if key.is_empty() {
                 append("$")?
             } else {
+                local |= self.plot_local(&key.to_ascii_lowercase());
                 append(&self.scalar(key)?.to_string())?
             }
             rest = &name[end + usize::from(braced)..];
         }
         append(rest)?;
-        Ok(out)
+        Ok((out, local))
     }
     fn set(&mut self, args: &str) -> Result<()> {
         let fields = crate::front::comma_fields(args)?;
@@ -694,9 +871,9 @@ impl State {
             };
             match k.to_ascii_lowercase().as_str() {
                 "units" => {
-                    self.radians = match value.to_ascii_lowercase().as_str() {
-                        "degrees" => false,
-                        "radians" => true,
+                    self.units = match value.to_ascii_lowercase().as_str() {
+                        "degrees" => Units::Degrees,
+                        "radians" => Units::Radians,
                         _ => return Err("expected degrees or radians".into()),
                     }
                 }
@@ -791,14 +968,14 @@ impl State {
         let saved = self.current.clone();
         for name in self.sweep_plots(&selected) {
             self.current = name;
-            let Some((key, x)) = self.measure_current(body, report)? else {
+            let Some((key, values)) = self.measure_current(body, report)? else {
                 continue;
             };
-            self.assign(&key, Vector::scalar(x))?;
             if self.current == selected && selected != saved {
+                self.assign(&key, values.clone(), false)?;
                 self.current.clone_from(&saved);
-                self.assign(&key, Vector::scalar(x))?;
             }
+            self.assign(&key, values, false)?;
         }
         self.current = saved;
         Ok(())
@@ -808,7 +985,7 @@ impl State {
         &mut self,
         body: &str,
         report: &mut Report,
-    ) -> Result<Option<(String, f64)>> {
+    ) -> Result<Option<(String, Vector)>> {
         let p = &self.plots[&self.current];
         let kind = report.runs[p.run].analysis;
         let mode = if matches!(kind, "op" | "noise") {
@@ -816,7 +993,8 @@ impl State {
         } else {
             kind
         };
-        let mut spec = measure::Measure::control(&format!("{mode} {body}"), |s| {
+        let text = format!("{mode} {body}");
+        let scalar = |s: &str| {
             // A PARAM depending on a missing result is itself unresolved.
             // Keep this local to the plot without creating a printable vector.
             if p.unresolved.contains(&s.to_ascii_lowercase()) {
@@ -824,12 +1002,43 @@ impl State {
             } else {
                 self.scalar(s)
             }
-        })?;
-        if self.radians {
+        };
+        let mut spec = measure::Measure::control(&text, scalar)?;
+        if self.phase_radians() {
             spec.phase_radians()
         }
-        let vectors;
-        let outcome = if let Some(native) = p.tran_measures.get(body) {
+        let mut values = Vec::new();
+        let mut unresolved = false;
+        let mut publish = |bias: Option<f64>, outcome: MeasOutcome| {
+            let coordinate = bias.map(|bias| {
+                let source = p
+                    .source
+                    .as_ref()
+                    .and_then(|s| s.outer_source.as_deref())
+                    .unwrap_or("outer_value");
+                format!("{source}={bias}")
+            });
+            match &outcome {
+                MeasOutcome::Resolved(x) => values.push(*x),
+                MeasOutcome::Unresolved(reason) => {
+                    unresolved = true;
+                    let location = coordinate.as_deref().unwrap_or(&self.current);
+                    report.diagnostics.push(format!("{location}: {reason}"));
+                }
+            }
+            report.runs[p.run]
+                .measurements
+                .add(&spec.name, outcome, coordinate.as_deref());
+        };
+        let live = p.tran_measures.get(body);
+        let replay = if live.is_none() && !p.accepted.columns.is_empty() {
+            native_tran(&text, scalar)
+                .ok()
+                .and_then(|spec| p.accepted.replay(spec))
+        } else {
+            None
+        };
+        if let Some(native) = live.or(replay.as_ref()) {
             // Explicit saves still restrict control commands, including
             // those whose readings were collected during the solve.
             if p.restricted_saves {
@@ -839,62 +1048,47 @@ impl State {
                     }
                 }
             }
-            native
+            publish(None, native.clone());
         } else {
-            vectors = self.measure_vectors(p, &spec)?;
-            &vectors
-        };
-        let measurements = &mut report.runs[p.run].measurements;
-        match outcome {
-            MeasOutcome::Resolved(x) => {
-                measurements.add(spec.name.clone(), *x);
-                Ok(Some((spec.name, *x)))
-            }
-            MeasOutcome::Unresolved(reason) => {
-                report
-                    .diagnostics
-                    .push(format!("{}: {reason}", self.current));
-                let plot = self.plots.get_mut(&self.current).unwrap();
-                // Invalidate both the local slot and the fallback binding
-                // that assign would have updated on success.
-                plot.vars.remove(&spec.name);
-                plot.unresolved.insert(spec.name.clone());
-                self.plots.get_mut("const").unwrap().vars.remove(&spec.name);
-                // Replay with no bound nodes or samples publishes an empty
-                // scalar slot. Keep the actual solver or vector diagnostic.
-                spec.analysis = "dc".into();
-                measurements.record(&measure::replay_dc(&[spec], &[])?);
-                Ok(None)
-            }
+            self.measure_vectors(p, &spec, publish)?;
+        }
+        if unresolved {
+            // Never expose a stale or partially populated result vector.
+            let plot = self.plots.get_mut(&self.current).unwrap();
+            plot.vars.remove(&spec.name);
+            plot.unresolved.insert(spec.name.clone());
+            self.plots.get_mut("const").unwrap().vars.remove(&spec.name);
+            Ok(None)
+        } else {
+            Ok(Some((spec.name, Vector::real(values))))
         }
     }
 
-    fn measure_vectors(&self, p: &Data, spec: &measure::Measure) -> Result<MeasOutcome> {
-        let result = spec.on_vectors(&p.scale.axis, |key, phase| {
-            let v = self.eval(key)?;
-            v.check_scale(&p.scale)?;
-            Ok(v.data
-                .iter()
-                .map(|z| {
-                    if phase && self.radians {
-                        z.re.to_degrees()
-                    } else {
-                        z.re
-                    }
-                })
-                .collect())
-        });
-        match result {
-            Ok(x) => Ok(MeasOutcome::Resolved(x)),
-            Err(e) => {
-                let message = e.to_string();
-                if message.starts_with(&format!("measurement {} did not resolve", spec.name)) {
-                    Ok(MeasOutcome::Unresolved(message))
-                } else {
-                    Err(e)
-                }
-            }
-        }
+    fn measure_vectors(
+        &self,
+        p: &Data,
+        spec: &measure::Measure,
+        publish: impl FnMut(Option<f64>, MeasOutcome),
+    ) -> Result<()> {
+        spec.on_vectors(
+            &p.scale.axis,
+            &p.scale.outer,
+            |key, phase| {
+                let v = self.eval(key)?;
+                v.check_scale(&p.scale)?;
+                Ok(v.data
+                    .iter()
+                    .map(|z| {
+                        if phase && self.phase_radians() {
+                            z.re.to_degrees()
+                        } else {
+                            z.re
+                        }
+                    })
+                    .collect())
+            },
+            publish,
+        )
     }
 
     fn set_plot(&mut self, args: &str) -> Result<()> {
@@ -940,6 +1134,7 @@ impl State {
                 analysis: RawAnalysis::Dc(raw::Sweep::Voltage, None),
                 title: "Control plot".into(),
                 axes: 1,
+                outer_source: None,
                 coordinates: Default::default(),
             });
             p.saved = p.vars.keys().filter(|k| **k != name).cloned().collect();
@@ -1019,6 +1214,7 @@ impl State {
                 append: p.output > 0,
                 title: String::new(),
                 analysis: src.analysis,
+                dc_label: None,
                 encoding: Encoding::Binary,
                 labels: vec![],
                 nodes: vec![],
@@ -1064,24 +1260,18 @@ impl State {
         plots: &mut Vec<Plot>,
     ) -> Result<()> {
         match cmd.to_ascii_lowercase().as_str() {
-            "alter" | "alterparam" | "altermod" => self.alter(&cmd.to_ascii_lowercase(), args)?,
+            "alter" | "alterparam" | "altermod" => {
+                self.alter(origin, &cmd.to_ascii_lowercase(), args)?
+            }
             "reset" => {
-                self.edits.reset();
+                self.reset();
                 // Build every analysis between resets from the same draw.
                 // DeckPlan uses this key for the grid and for each point.
-                self.resets += 1;
                 plan.flags
                     .insert("--param-seed".into(), self.resets.to_string());
             }
             "set" => self.set(args)?,
-            "option" | "options" => {
-                if let Some(temp) = crate::front::operating_temperature(".option", args)? {
-                    self.temp = Some(Temperature::Option(SpiceLine {
-                        text: format!(".temp {temp}"),
-                        source: Some(origin.clone()),
-                    }));
-                }
-            }
+            "option" | "options" => self.option(origin, args)?,
             "unset" => {
                 for key in args.split_whitespace() {
                     match key.to_ascii_lowercase().as_str() {
@@ -1111,11 +1301,11 @@ impl State {
                     return Err("unlet requires a vector name".into());
                 }
                 for key in args.split_whitespace() {
-                    self.plots
-                        .get_mut(&self.current)
-                        .unwrap()
-                        .vars
-                        .remove(&key.to_ascii_lowercase());
+                    let p = self.plots.get_mut(&self.current).unwrap();
+                    let key = key.to_ascii_lowercase();
+                    p.vars.remove(&key);
+                    p.let_names.remove(&key);
+                    p.saved.retain(|name| !name.eq_ignore_ascii_case(&key));
                 }
             }
             "destroy" => {
@@ -1158,37 +1348,6 @@ impl State {
                 self.current = current;
                 self.append = append;
             }
-            "print" => {
-                // A comparison inside parentheses is not a redirection.
-                let mut depth = 0usize;
-                let end = args.find(|ch| {
-                    match ch {
-                        '(' => depth += 1,
-                        ')' => depth = depth.saturating_sub(1),
-                        _ => (),
-                    }
-                    ch == '>' && depth == 0
-                });
-                let body = args[..end.unwrap_or(args.len())].trim();
-                match self.check_output_expressions(body) {
-                    // Console-only prints may skip missing probes. Warn once
-                    // and still validate every expression that would print.
-                    Err(e) if end.is_none() && e.is::<expr::UnknownVector>() => {
-                        let items = self.vector_list(body, true)?;
-                        for (_, v) in &items {
-                            check_finite(v)?;
-                        }
-                        for (name, _) in items {
-                            self.output("print", &name, plan, plots)?;
-                        }
-                    }
-                    result => {
-                        result?;
-                        self.output("print", args, plan, plots)?;
-                    }
-                }
-            }
-            "echo" => self.output("echo", args, plan, plots)?,
             _ => {}
         }
         Ok(())
@@ -1215,73 +1374,14 @@ fn check_finite(value: &Vector) -> Result<()> {
 }
 
 pub(crate) fn select_control(cards: &mut Cards) -> Result<()> {
-    let skipped = flow::Flow::select(&mut cards.control.program)?;
+    let skipped = flow::Flow::select(&mut cards.control)?;
     if !skipped.is_empty() {
         cards
             .lines
             .retain(|line| !site(line).is_some_and(|s| skipped.contains(&s)));
-    }
-    Ok(())
-}
-
-// Follow the batch dispatch table without creating plots, solving the
-// circuit or opening output files. Only apply edits known before a solve.
-pub(super) fn validate(
-    plan: &mut BatchPlan,
-    lines: &[SpiceLine],
-    report: &mut Report,
-    plots: &mut Vec<Plot>,
-) -> Result<()> {
-    let program = std::mem::take(&mut plan.cards.control.program);
-    let mut vm = State::new(plan.options.batch, &program);
-    let mut active = 0..0;
-    if plan.dispatch.is_empty() {
-        active = 0..plan.steps.len();
-        for i in active.clone() {
-            plan.execute_step(i, lines, report, plots, Some(&mut vm))?;
-        }
-    }
-    let mut dynamic_plot = false;
-    for (origin, text) in &program {
-        let (cmd, args) = cards::split(text);
-        if let Some(range) = plan
-            .dispatch
-            .get(&(origin.file.clone(), origin.line))
-            .cloned()
-        {
-            active = range;
-            dynamic_plot = false;
-            for i in active.clone() {
-                plan.execute_step(i, lines, report, plots, Some(&mut vm))?;
-            }
-            continue;
-        }
-        let cmd = cmd.to_ascii_lowercase();
-        let error = |why: &str| format!("{origin}: .control {text}: {why}");
-        match cmd.as_str() {
-            "quit" => break,
-            "foreach" if cards::split(args).1.is_empty() => {
-                return Err(error("foreach requires values").into());
-            }
-            "setplot" | "destroy" => dynamic_plot = true,
-            "meas" | "measure" if !dynamic_plot => {
-                let target = cards::split(args).0;
-                let group = active
-                    .clone()
-                    .map(|i| (i, plan.steps[i].analysis.name(), i));
-                if !target.contains('$') && measurement_plot(target, group).is_none() {
-                    return Err(error("meas must follow run or a matching analysis").into());
-                }
-            }
-            "reset" => vm.edits.reset(),
-            "alter" | "alterparam" | "altermod" => {
-                let (_, _, rhs) = alter_args(args).map_err(|e| error(&e.to_string()))?;
-                if !args.contains('$') && crate::expr::scalar(rhs.trim()).is_ok() {
-                    vm.alter(&cmd, args).map_err(|e| error(&e.to_string()))?;
-                }
-            }
-            _ => {}
-        }
+        cards
+            .spectre_batch
+            .retain(|a| !skipped.contains(&(a.origin.file.clone(), a.origin.line)));
     }
     Ok(())
 }
@@ -1293,55 +1393,181 @@ pub(super) fn execute(
     plots: &mut Vec<Plot>,
 ) -> Result<()> {
     let program = std::mem::take(&mut plan.cards.control.program);
-    let mut vm = State::new(plan.options.batch, &program);
-    let mut flow = flow::Flow::compile(&program)?;
-    if plan.dispatch.is_empty() {
-        for i in 0..plan.steps.len() {
-            plan.execute_step(i, lines, report, plots, Some(&mut vm))?;
-        }
-    }
-    let mut pc = 0;
+    let mut budget = Budget::default();
+    let mut raw_budget = Budget::default();
     let mut ticks = 0;
-    while let Some((origin, text)) = program.get(pc) {
-        ticks += 1;
-        plan.failure = Exit::Input;
-        crate::limits::points("control commands", ticks).map_err(|e| format!("{origin}: {e}"))?;
-        let (cmd, args) = cards::split(text);
-        if ["if", "while", "dowhile"]
-            .iter()
-            .any(|c| cmd.eq_ignore_ascii_case(c))
-        {
-            check_delimiters(args).map_err(|e| format!("{origin}: {text}: {e}"))?;
+    let scoped = plan.cases.len() > 1;
+    let sets = plan.cards.sets.clone();
+    for ordinal in 0..plan.cases.len() {
+        if ordinal > 0 {
+            plan.cards.sets.clone_from(&sets);
+            plan.flags.clone_from(&plan.options.overrides);
         }
-        if let Some(next) = flow
-            .next(pc, &program, &mut vm)
-            .map_err(|e| format!("{origin}: {text}: {e}"))?
-        {
-            pc = next;
-            continue;
-        }
-        pc += 1;
-        if cmd.eq_ignore_ascii_case("quit") {
-            break;
-        }
-        let mut execute = || -> Result<()> {
-            if cmd.eq_ignore_ascii_case("let") {
-                return vm.let_binding(args);
-            }
-            let expanded = vm.expand(args)?;
-            let args = expanded.as_str();
-            let site = (origin.file.clone(), origin.line);
-            if let Some(range) = plan.dispatch.get(&site).cloned() {
-                vm.sweeps.clear();
-                vm.group_start = report.runs.len();
-                for i in range {
-                    plan.execute_step(i, lines, report, plots, Some(&mut vm))?;
-                }
-                return Ok(());
-            }
-            vm.command(origin, cmd, args, plan, report, plots)
+        plan.cards.alter_case = scoped.then_some(ordinal);
+        // With no local block, inherit the base program or its deck analyses.
+        let index = if plan.cases[ordinal].program.is_empty() {
+            0
+        } else {
+            ordinal
         };
-        execute().map_err(|e| format!("{origin}: .control {text}: {e}"))?;
+        let script = &program[plan.cases[index].program.clone()];
+        let mut vm = State::new(plan.options.batch, script);
+        vm.budget = budget;
+        vm.raw_budget = raw_budget;
+        let flow = flow::Flow::compile(script)?;
+        let mut active = 0..0;
+        if plan.cases[index].dispatch.is_empty() {
+            active = 0..plan.implicit;
+            for i in active.clone() {
+                plan.execute_step(i, lines, report, plots, Some(&mut vm))?;
+            }
+        }
+        let mut session = Session {
+            plan,
+            lines,
+            report,
+            plots,
+            index,
+        };
+        if session.plan.options.validate {
+            session.validate(script, &mut vm, active)?;
+        } else {
+            session.run(script, &mut vm, flow, &mut ticks)?;
+        }
+        // Cases are independent programs but share the batch allocation limits.
+        budget = vm.budget;
+        raw_budget = vm.raw_budget;
     }
     Ok(())
+}
+
+struct Session<'a> {
+    plan: &'a mut BatchPlan,
+    lines: &'a [SpiceLine],
+    report: &'a mut Report,
+    plots: &'a mut Vec<Plot>,
+    index: usize,
+}
+
+impl Session<'_> {
+    fn step(&mut self, i: usize, vm: &mut State) -> Result<()> {
+        match self
+            .plan
+            .execute_step(i, self.lines, self.report, self.plots, Some(vm))
+        {
+            Err(e) if self.plan.failure == Exit::Input => Err(vm.edits.input_error(e).into()),
+            result => result,
+        }
+    }
+
+    // Follow the batch dispatch table without creating plots, solving the
+    // circuit or opening output files. Only apply edits known before a solve.
+    fn validate(
+        &mut self,
+        program: &[(SourceLine, String)],
+        vm: &mut State,
+        mut active: std::ops::Range<usize>,
+    ) -> Result<()> {
+        let mut dynamic_plot = false;
+        for (origin, text) in program {
+            let (cmd, args) = cards::split(text);
+            if let Some(range) = self.plan.cases[self.index]
+                .dispatch
+                .get(&(origin.file.clone(), origin.line))
+                .cloned()
+            {
+                active = range;
+                dynamic_plot = false;
+                for i in active.clone() {
+                    self.step(i, vm)?;
+                }
+                continue;
+            }
+            let cmd = cmd.to_ascii_lowercase();
+            let error = |why: &str| format!("{origin}: .control {text}: {why}");
+            match cmd.as_str() {
+                "quit" => break,
+                "foreach" if cards::split(args).1.is_empty() => {
+                    return Err(error("foreach requires values").into());
+                }
+                "setplot" | "destroy" => dynamic_plot = true,
+                "meas" | "measure" if !dynamic_plot => {
+                    let target = cards::split(args).0;
+                    let group = active
+                        .clone()
+                        .map(|i| (i, self.plan.steps[i].analysis.name(), i));
+                    if !target.contains('$') && measurement_plot(target, group).is_none() {
+                        return Err(error("meas must follow run or a matching analysis").into());
+                    }
+                }
+                "reset" => vm.reset(),
+                "option" | "options" if !args.contains('$') => vm.option(origin, args)?,
+                "alter" | "alterparam" | "altermod" => {
+                    let (_, _, rhs) = alter_args(args).map_err(|e| error(&e.to_string()))?;
+                    if !args.contains('$') && crate::expr::scalar(rhs.trim()).is_ok() {
+                        vm.alter(origin, &cmd, args)
+                            .map_err(|e| error(&e.to_string()))?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn run(
+        &mut self,
+        program: &[(SourceLine, String)],
+        vm: &mut State,
+        mut flow: flow::Flow,
+        ticks: &mut usize,
+    ) -> Result<()> {
+        let mut pc = 0;
+        while let Some((origin, text)) = program.get(pc) {
+            *ticks += 1;
+            self.plan.failure = Exit::Input;
+            crate::limits::points("control commands", *ticks)
+                .map_err(|e| format!("{origin}: {e}"))?;
+            let (cmd, args) = cards::split(text);
+            if ["if", "while", "dowhile"]
+                .iter()
+                .any(|c| cmd.eq_ignore_ascii_case(c))
+            {
+                check_delimiters(args).map_err(|e| format!("{origin}: {text}: {e}"))?;
+            }
+            if let Some(next) = flow
+                .next(pc, program, vm)
+                .map_err(|e| format!("{origin}: {text}: {e}"))?
+            {
+                pc = next;
+                continue;
+            }
+            pc += 1;
+            if cmd.eq_ignore_ascii_case("quit") {
+                break;
+            }
+            let mut execute = || -> Result<()> {
+                if cmd.eq_ignore_ascii_case("let") {
+                    return vm.let_binding(args);
+                }
+                if cmd.eq_ignore_ascii_case("print") || cmd.eq_ignore_ascii_case("echo") {
+                    return vm.display(cmd.eq_ignore_ascii_case("echo"), args, self.plan);
+                }
+                let expanded = vm.expand(args)?;
+                let args = expanded.as_str();
+                let site = (origin.file.clone(), origin.line);
+                if let Some(range) = self.plan.cases[self.index].dispatch.get(&site).cloned() {
+                    vm.sweeps.clear();
+                    vm.group_start = self.report.runs.len();
+                    for i in range {
+                        self.step(i, vm)?;
+                    }
+                    return Ok(());
+                }
+                vm.command(origin, cmd, args, self.plan, self.report, self.plots)
+            };
+            execute().map_err(|e| format!("{origin}: .control {text}: {e}"))?;
+        }
+        Ok(())
+    }
 }

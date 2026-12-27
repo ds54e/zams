@@ -121,6 +121,7 @@ pub(crate) struct Measurement {
     crossing: Option<CrossingSeed>,
     knot_slope: Option<f64>,
     previous_secant: Option<(f64, f64)>,
+    span: crossing::CrossingSpan,
 }
 
 impl Measurement {
@@ -154,6 +155,7 @@ impl Measurement {
             crossing: None,
             knot_slope: None,
             previous_secant: None,
+            span: Default::default(),
         })
     }
 
@@ -243,14 +245,15 @@ impl Measurement {
     }
 
     pub(crate) fn value(&self) -> Result<f64> {
+        self.span.finish()?;
         if self.knot_slope.is_some() {
-            return Err(error(
+            return Err(crate::api::AmsError::CrossingUnresolved(
                 "non-differentiable crossing at the end of the observation interval",
             ));
         }
         if matches!(self.objective, TransientObjective::Crossing { .. }) && self.crossing.is_none()
         {
-            return Err(error(
+            return Err(crate::api::AmsError::CrossingUnresolved(
                 "no matching threshold crossing in transient interval",
             ));
         }
@@ -902,7 +905,23 @@ impl AdjointTape {
             let circuit = sim.circuit.clone();
             let prior = sim.previous_charge_sample().map(|s| s.time);
             let previous_h = prior.map(|t| sim.time - t);
-            let (step, _, tral) = trace.advance(sim, strobe)?;
+            // An adaptive run can spend thousands of steps at the hard cap.
+            // If accumulated rounding would leave an extra step at the
+            // strobe, divide the remaining interval before forming dQ/dt.
+            // Both steps still obey LTE, breakpoints and the maximum step.
+            let h = sim.config.max_step;
+            let tail = strobe - (sim.time + h);
+            let roundoff = (tape.steps.len() as f64 + 1.) * f64::EPSILON * strobe;
+            let limit = if sim.config.adaptive
+                && tail > 0.
+                && tail <= roundoff.min(0.25 * h)
+                && 0.5 * h >= sim.config.min_step
+            {
+                sim.time.midpoint(strobe)
+            } else {
+                strobe
+            };
+            let (step, _, tral) = trace.advance(sim, limit)?;
             check_jump(&sim.circuit, step.start)?;
             if !sim.circuit.same_devices(&circuit) {
                 return Err(error("switch jump inside adjoint interval"));

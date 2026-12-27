@@ -237,11 +237,124 @@ fn adaptive_vcd_orders_fractional_threshold_and_whole_ps_exchange() {
     assert_eq!(column(&mut wave, "d(i)")[corner..=corner + 1], [0., 1.]);
     let boundary = 11. * 1e-12;
     let i = times.iter().position(|&t| t == boundary).unwrap();
-    assert!(times[i - 1] < boundary && boundary < times[i + 1]);
-    assert_eq!(column(&mut wave, "d(o)")[i - 1..=i], [0., 1.]);
+    assert!(times[i - 1] < boundary && boundary < times[i + 2]);
+    assert_eq!(times[i + 1], boundary);
+    assert_eq!(column(&mut wave, "d(o)")[i..=i + 1], [0., 1.]);
     let vcd = String::from_utf8(b.bytes("mesh.vcd")).unwrap();
     for stamp in ["#590", "#11000", "#16000"] {
         assert_eq!(vcd.lines().filter(|&line| line == stamp).count(), 1);
+    }
+}
+
+#[test]
+fn adaptive_drive_edge_matches_deck_measurements_and_survives_restore() {
+    let b = Bench::new();
+    let deck = include_str!("../../../../tests/fixtures/issues/1345/d.sp");
+    b.put("dut.sp", deck);
+    b.put(
+        "dut.sv",
+        include_str!("../../../../tests/fixtures/issues/1345/d.sv"),
+    );
+    b.put(
+        "map.json",
+        include_str!("../../../../tests/fixtures/issues/1345/m.json"),
+    );
+    let run = |extra: &[&str]| {
+        success(b.cosim_top(
+            "dut.sp",
+            "dut",
+            &[&["--digital-backend", "icarus"][..], extra].concat(),
+        ))
+    };
+    let report = run(&[
+        "--probe",
+        "t1,a",
+        "--vcd-out",
+        "edge.vcd",
+        "--fst-out",
+        "edge.fst",
+        "--save-at",
+        "1000000",
+        "cut",
+    ]);
+    let wave = "cosim.xwf2";
+    let edge = |probe: &str| {
+        let csv = success(b.run(&["wave", "find", wave, "--probe", probe, "--cross", "0.5"]));
+        let rows: Vec<_> = csv.lines().skip(1).collect();
+        assert_eq!(rows.len(), 1, "{csv}");
+        assert_eq!(
+            rows[0].split(',').nth(1).unwrap().parse::<f64>().unwrap(),
+            1e-6
+        );
+    };
+    edge("v(ck)");
+    edge("d(ck)");
+    for (name, spec, expected) in [
+        ("t1", "when v(ck)=0.5 rise=1", 1e-6),
+        ("a", "avg v(ck)", 500. / 1001.),
+    ] {
+        let card = format!(".meas tran {name} {spec}");
+        let output = success(b.run(&["wave", "meas", wave, "--meas", &card]));
+        let value = super::json::parse(&output)["measurements"][name].number();
+        let live = report
+            .lines()
+            .find_map(|s| s.strip_prefix(&format!("{name} = ")))
+            .unwrap()
+            .parse::<f64>()
+            .unwrap();
+        assert!((value - expected).abs() <= 1e-12 * expected, "{output}");
+        assert!((value - live).abs() <= 1e-12 * expected, "{report}");
+    }
+    let saved = b.bytes(wave);
+    run(&["--restore", "cut"]);
+    assert_eq!(b.bytes(wave), saved);
+
+    // The logic still steps when a capacitor holds the analog voltage.
+    b.put("dut.sp", &deck.replace(".tran", "C1 ck 0 10f\n.tran"));
+    run(&[]);
+    edge("d(ck)");
+    let mut w = b.wave(wave);
+    let times = column(&mut w, "time_s");
+    let i = times.partition_point(|&t| t < 1e-6);
+    assert_eq!(times[i..=i + 1], [1e-6, 1e-6]);
+    assert_eq!(column(&mut w, "v(ck)")[i..=i + 1], [0., 0.]);
+}
+
+#[test]
+fn vcd_checks_both_sides_of_an_edge_across_wave_blocks() {
+    let b = Bench::new();
+    let file = std::fs::File::create(b.0.join("pair.xwf2")).unwrap();
+    let mut writer = zams_cli::xwf2::Writer::new(file, &["time_s".into(), "d(ck)".into()]).unwrap();
+    for tick in 0..8192 {
+        writer.row(&[f64::from(tick) * 1e-12, 0.]).unwrap();
+    }
+    writer.row(&[8191. * 1e-12, 1.]).unwrap();
+    writer.finish().unwrap();
+    assert_eq!(b.wave("pair.xwf2").block_end(0), 8192);
+    let export = |edge| {
+        b.put(
+            "pair.events",
+            &format!("0.0000000000000000\td2a\tck\t0\n{edge}.0000000000000000\td2a\tck\t1\n"),
+        );
+        b.run(&[
+            "wave",
+            "export",
+            "pair.xwf2",
+            "--format",
+            "vcd",
+            "--events",
+            "pair.events",
+        ])
+    };
+    let vcd = success(export(8191));
+    assert_eq!(vcd.lines().filter(|&s| s == "#8191000").count(), 1);
+    for edge in [8190, 8192] {
+        let out = export(edge);
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("event log disagrees"),
+            "{out:?}"
+        );
     }
 }
 

@@ -1,0 +1,8 @@
+simulator lang=spectre
+vd (vdd 0) vsource dc=2
+vg (g 0) vsource type=pulse val0=0 val1=1.5 delay=1n rise=1n fall=1n width=100n period=200n
+rl (vdd d) resistor r=50k
+vs (s 0) vsource dc=0.1
+m1 (d g s 0) nm w=2u l=1u ad=100p
+model nm mos1 type=n vto=0.5 kp=20u lambda=0.05 cj=1m pb=0.8
+t1 tran stop=6n step=0.05n maxstep=0.05n

@@ -75,6 +75,319 @@ impl Drop for Fixture {
     }
 }
 
+impl Fixture {
+    // The CSV numbers round-trip to binary64. Compare every print point
+    // including signed zero, and retain the serial log for diagnostics.
+    fn repeatable(&self, args: &[&str]) -> (String, String) {
+        let [one, four] = ["1", "4"].map(|workers| {
+            let run = self.run(&[args, &["--threads", workers]].concat());
+            assert!(run.status.success(), "{args:?} {run:?}");
+            run
+        });
+        assert_eq!(one.stdout, four.stdout);
+        if !args.contains(&"--profile") {
+            assert_eq!(one.stderr, four.stderr);
+        }
+        (
+            String::from_utf8(one.stdout).unwrap(),
+            String::from_utf8(one.stderr).unwrap(),
+        )
+    }
+
+    fn compile_osdi(&self, model: &str, source: &str) -> bool {
+        let compiler = zams_cli::env_compat::OPENVAF_BIN.get();
+        fs::write(self.0.join(format!("{model}.va")), source).unwrap();
+        let run = Command::new(compiler.as_deref().unwrap_or("openvaf-r".as_ref()))
+            .current_dir(&self.0)
+            .arg(format!("{model}.va"))
+            .arg("-o")
+            .arg(format!("{model}.osdi"))
+            .output();
+        if compiler.is_none()
+            && run
+                .as_ref()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            eprintln!("optional openvaf-r unavailable");
+            return false;
+        }
+        let run = run.unwrap();
+        assert!(run.status.success(), "{run:?}");
+        true
+    }
+}
+
+#[test]
+fn issue_1016_static_coupled_losses_limit_the_step() {
+    let f = Fixture::new();
+    let deck = include_str!("../../../tests/fixtures/issues/1016/w.sp");
+    // 4000 harmonics of the 200 ns trapezoid through the distributed
+    // RLGC chain matrix exp([0, R+sL; G+sC, 0] * length), at 7.6 ns.
+    for (loss, reference) in [
+        ("Ro=6 0.5 9", 0.017894251337),
+        ("Go=1m 0 1m", 0.018704229811),
+    ] {
+        fs::write(f.0.join("bench.sp"), deck.replace("Ro=6 0.5 9", loss)).unwrap();
+        let (csv, log) = f.repeatable(&["sim", "bench.sp", "--probe", "v(b0),v(b1)", "--profile"]);
+        let max: f64 = log_field(&log, "dt_max=").parse().unwrap();
+        assert!(max <= 0.5e-9 / 128., "{loss} {max}");
+        let mut row = csv.lines().nth(76).unwrap().split(',');
+        let t: f64 = row.next().unwrap().parse().unwrap();
+        let v: f64 = row.next().unwrap().parse().unwrap();
+        assert!(
+            (t - 7.6e-9).abs() < 1e-22 && (v - reference).abs() < 0.002,
+            "{loss} {t} {v}"
+        );
+    }
+}
+
+#[test]
+fn issue_1069_ladder_keeps_all_poles_and_checks_the_transfer() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        include_str!("../../../tests/fixtures/issues/1069/ladder.sp"),
+    )
+    .unwrap();
+    let (csv, _) = f.repeatable(&["pz", "--netlist", "bench.sp"]);
+    assert_eq!(csv.lines().count(), 401);
+    // The loaded end imposes v[401] = (1 - R/Rload) v[400] on the
+    // discrete sine modes. Each pi/400 interval contains one root.
+    let width = std::f64::consts::PI / 400.;
+    for (line, k) in csv.lines().skip(1).zip((0..400).rev()) {
+        let fields: Vec<_> = line.split(',').collect();
+        assert_eq!(fields[0], "\"pole\"");
+        assert_eq!(fields[3], "0");
+        assert!(fields[4].is_empty());
+        assert!(fields[5].parse::<f64>().unwrap() <= 1e-6);
+        let mut lo = f64::from(k) * width;
+        let mut hi = lo + width;
+        for _ in 0..55 {
+            let t = (lo + hi) / 2.;
+            let residual = (401. * t).sin() - 0.995 * (400. * t).sin();
+            if (residual > 0.) == (k % 2 == 0) {
+                lo = t;
+            } else {
+                hi = t;
+            }
+        }
+        let pole = fields[2].parse::<f64>().unwrap();
+        let expected = -4. * (lo / 2.).sin().powi(2) / (2.5 * 2.5e-12);
+        assert!((pole / expected - 1.).abs() < 1e-10, "{line} vs {expected}");
+    }
+}
+
+#[test]
+fn issue_1130_only_circuit_biases_emit_model_messages() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "wrn",
+        include_str!("../../../tests/fixtures/issues/1130/wrn.va"),
+    ) {
+        return;
+    }
+    let deck = include_str!("../../../tests/fixtures/issues/1130/wrn.sp");
+    let args = [
+        "dc",
+        "--netlist",
+        "bench.sp",
+        "--osdi",
+        "wrn.osdi",
+        "--probe",
+        "v(a),i(V1)",
+    ];
+    fs::write(f.0.join("bench.sp"), deck).unwrap();
+    let (csv, log) = f.repeatable(&args);
+    assert!(
+        csv.contains("0.1,-0.0001") && !log.contains("OSDI("),
+        "{csv} {log}"
+    );
+    let inspect = f.run(&["pdk", "inspect", "--osdi", "wrn.osdi"]);
+    assert!(
+        inspect.status.success() && !String::from_utf8_lossy(&inspect.stderr).contains("OSDI("),
+        "{inspect:?}"
+    );
+    fs::write(f.0.join("bench.sp"), deck.replace("0.1", "0.5")).unwrap();
+    let (_, log) = f.repeatable(&args);
+    let warning = "OSDI(warn): overvoltage: V=0.5 exceeds vmax=0.4";
+    assert!(
+        log.contains(warning)
+            && log
+                .lines()
+                .filter(|l| l.contains("OSDI("))
+                .all(|l| l.contains(warning)),
+        "{log}"
+    );
+}
+
+#[test]
+fn issue_1108_switch_preserves_warm_osdi_storage() {
+    let f = Fixture::new();
+    let check = |deck: &str, library: &str, output: &str, expected: f64| {
+        fs::write(f.0.join("bench.sp"), deck).unwrap();
+        let (csv, _) = f.repeatable(&["sim", "bench.sp", "--osdi", library, "--probe", output]);
+        assert_eq!(csv.lines().count(), 201);
+        for row in csv.lines().skip(1) {
+            let v: f64 = row.split_once(',').unwrap().1.parse().unwrap();
+            assert!((v - expected).abs() < 1e-6, "{row}");
+        }
+    };
+    if f.compile_osdi(
+        "rth",
+        include_str!("../../../tests/fixtures/issues/1108/rth.va"),
+    ) {
+        // KCL with the steady-state temperature rise 0.3 * v^2 K.
+        check(
+            include_str!("../../../tests/fixtures/issues/1108/sw.sp"),
+            "rth.osdi",
+            "v(out)",
+            1.00015006754,
+        );
+        fs::write(
+            f.0.join("bench.sp"),
+            include_str!("../../../tests/fixtures/issues/1108/power.sp"),
+        )
+        .unwrap();
+        let (csv, _) = f.repeatable(&["sim", "bench.sp", "--osdi", "rth.osdi", "--probe", "i(V1)"]);
+        assert_eq!(csv.lines().count(), 2001);
+        for (ns, row) in (1..).zip(csv.lines().skip(1)) {
+            let current: f64 = row.split_once(',').unwrap().1.parse().unwrap();
+            // Power quadruples at 1 us. Heat is continuous, then relaxes
+            // to the new steady state with a 300 ns time constant.
+            let (v, rise) = if ns < 1000 {
+                (1., 0.3)
+            } else {
+                (2., 1.2 - 0.9 * (f64::from(1000 - ns) / 300.).exp())
+            };
+            assert!(
+                (current + v * 1e-3 * (1. - 1e-3 * rise)).abs() < 1e-10,
+                "{row}"
+            );
+        }
+    }
+    let vbic = osdi_dir::osdi_dir().join("osdi/vbic_1p3.osdi");
+    if vbic.is_file() {
+        let deck = include_str!("../../../tests/fixtures/issues/1108/vbic.sp");
+        let library = vbic.to_str().unwrap();
+        // ngspice-47 with the same four-terminal VBIC descriptor.
+        check(deck, library, "v(c)", 1.134546028);
+        let step = deck.replace("S1 vdd x ctrl 0 sm", "Istep vdd 0 PWL(0 0 50n 0 50n 1m)");
+        check(&step, library, "v(c)", 1.134546028);
+        let cold = deck.replace("sw_et=1 rth=300 cth=1n", "sw_et=0 rth=300");
+        check(&cold, library, "v(c)", 1.136997876);
+
+        let corner = osdi_dir::osdi_dir().join("pdk_models/ihp-sg13g2-models/models/cornerHBT.lib");
+        if corner.is_file() {
+            let hbt = include_str!("../../../tests/fixtures/issues/1108/hbt.sp")
+                .replace("cornerHBT.lib", corner.to_str().unwrap());
+            check(&hbt, library, "v(c)", 1.47587459013);
+            // The first noise cell projects the warm state at time zero.
+            for (method, seed) in [("trap", 1), ("be", 4)] {
+                let noisy = hbt.replace(
+                    "S1 vdd x ctrl 0 sm",
+                    &format!(".trannoise fmax=100meg seed={seed} flicker=yes"),
+                );
+                fs::write(f.0.join("bench.sp"), noisy).unwrap();
+                let (csv, _) = f.repeatable(&[
+                    "sim", "bench.sp", "--osdi", library, "--method", method, "--probe", "v(c)",
+                ]);
+                assert_eq!(csv.lines().count(), 201);
+                for row in csv.lines().skip(1) {
+                    let v: f64 = row.split_once(',').unwrap().1.parse().unwrap();
+                    assert!((v - 1.47587459013).abs() < 1e-3, "{row}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_1108_inductor_flux_survives_cold_and_warm_steps() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "ind",
+        include_str!("../../../tests/fixtures/issues/1108/ind.va"),
+    ) {
+        return;
+    }
+    let deck = include_str!("../../../tests/fixtures/issues/1108/step.sp");
+    for step in ["0 1u 0 1u 1", "1 1u 1 1u 2"] {
+        fs::write(f.0.join("bench.sp"), deck.replace("0 1u 0 1u 1", step)).unwrap();
+        let (csv, _) = f.repeatable(&["sim", "bench.sp", "--osdi", "ind.osdi", "--probe", "v(o)"]);
+        let v: f64 = csv
+            .lines()
+            .nth(2000)
+            .unwrap()
+            .split_once(',')
+            .unwrap()
+            .1
+            .parse()
+            .unwrap();
+        assert!((v - (-1_f64).exp()).abs() < 1e-6, "{step} {v}");
+    }
+}
+
+#[test]
+fn issue_1139_uic_initializes_integrators_and_respects_explicit_state() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "integ",
+        include_str!("../../../tests/fixtures/issues/1139/integ.va"),
+    ) {
+        return;
+    }
+    let deck = include_str!("../../../tests/fixtures/issues/1139/uic.sp");
+    for (ic, initial) in [
+        ("", 0.25),
+        (".ic v(a)=1 v(o)=0.25", 0.25),
+        (".ic v(n1.implicit_equation_0)=0.6", 0.6),
+        (".ic v(n1.implicit_equation_0)=0", 0.),
+    ] {
+        fs::write(
+            f.0.join("bench.sp"),
+            deck.replace(".tran", &format!("{ic}\n.tran")),
+        )
+        .unwrap();
+        let (csv, log) =
+            f.repeatable(&["sim", "bench.sp", "--osdi", "integ.osdi", "--probe", "v(o)"]);
+        assert!(!log.contains("did not converge"), "{log}");
+        assert_eq!(csv.lines().count(), 1001);
+        for row in csv.lines().skip(1) {
+            let (time, volts) = row.split_once(',').unwrap();
+            let expected = initial + 1e6 * time.parse::<f64>().unwrap();
+            assert!(
+                (volts.parse::<f64>().unwrap() - expected).abs() < 1e-10,
+                "{row}"
+            );
+        }
+    }
+    assert!(f.compile_osdi(
+        "quad",
+        include_str!("../../../tests/fixtures/issues/1139/quad.va")
+    ));
+    fs::write(
+        f.0.join("bench.sp"),
+        include_str!("../../../tests/fixtures/issues/1139/quad.sp"),
+    )
+    .unwrap();
+    let (csv, _) = f.repeatable(&[
+        "sim",
+        "bench.sp",
+        "--osdi",
+        "quad.osdi",
+        "--probe",
+        "v(x),v(y)",
+    ]);
+    assert_eq!(csv.lines().count(), 1001);
+    for row in csv.lines().skip(1) {
+        let mut values = row.split(',').map(|s| s.parse::<f64>().unwrap());
+        let angle = std::f64::consts::TAU * 1e6 * values.next().unwrap();
+        for expected in [angle.cos(), angle.sin()] {
+            assert!((values.next().unwrap() - expected).abs() < 5e-5, "{row}");
+        }
+    }
+}
+
 #[test]
 fn sim_checks_signed_capacitance_at_each_node() {
     let f = Fixture::new();
@@ -936,6 +1249,64 @@ Vin in 0 SIN(0 1 1meg)
 Efollow out 0 in 0 1
 Rload out 0 1k
 .tran 100n 2u";
+
+#[test]
+fn issue_1225_ngspice_verifies_local_mos1_nominal_temperature() {
+    if !ngspice_available() {
+        return;
+    }
+    let f = Fixture::new();
+    let nmos = include_str!("../../../tests/fixtures/issues/1225/nmos.sp");
+    let pmos = nmos
+        .replace("PULSE(0 1", "PULSE(2 1")
+        .replace("R1 d o", "R1 0 o")
+        .replace("M1 o g 0 0", "M1 o g d d")
+        .replace("nmos", "pmos")
+        .replace("vto=0.4", "vto=-0.4");
+    for deck in [nmos, &pmos] {
+        fs::write(f.0.join("bench.sp"), deck).unwrap();
+        let args = ["sim", "bench.sp", "--probe", "v(o)"];
+        assert_eq!(
+            f.success(&[&args[..], &["--verify-ngspice"]].concat()),
+            f.success(&args)
+        );
+    }
+}
+
+#[test]
+fn issue_1238_ngspice_verifies_cmin_plus_existing_cshunt() {
+    if !ngspice_available() {
+        return;
+    }
+    let f = Fixture::new();
+    let pulse = include_str!("../../../tests/fixtures/issues/1238/pulse.sp");
+    let args = ["sim", "bench.sp", "--probe", "v(out)", "--verify-ngspice"];
+    fs::write(
+        f.0.join("bench.sp"),
+        pulse.replace(".tran", "C2 in 0 20p\nC3 out 0 20p\n.tran"),
+    )
+    .unwrap();
+    let expected = f.success(&args);
+    for (options, cmin) in [("", "20p"), (".options cshunt=8p", "12p")] {
+        fs::write(
+            f.0.join("bench.sp"),
+            pulse.replace(".tran", &format!("{options}\n.tran")),
+        )
+        .unwrap();
+        let verified = f.success(&[&args[..], &["--cmin", cmin]].concat());
+        let sample = |csv: &str| {
+            csv.lines()
+                .nth(101)
+                .unwrap()
+                .split_once(',')
+                .unwrap()
+                .1
+                .parse::<f64>()
+                .unwrap()
+        };
+        assert!((sample(&verified) - sample(&expected)).abs() < 1e-10);
+    }
+}
 
 #[test]
 fn ngspice_measurement_uses_the_solver_step_limit() {
@@ -1835,6 +2206,79 @@ fn mx_step_multiplier_is_guarded_and_respects_preset_selection() {
         assert_eq!(base.0, 1e-9);
         assert_eq!(profile(run(preset, "8")), base);
     }
+}
+
+#[test]
+fn inline_ticer_preserves_per_node_shunts_across_workers() {
+    let f = Fixture::new();
+    let ladder = include_str!("../../../tests/fixtures/issues/1332/r.sp");
+    // At DC, work back from a unit output with an open end. Each 1k arm
+    // adds the current through all downstream 20k shunts.
+    let (mut v, mut drop) = (1., 0.);
+    for _ in 0..10 {
+        drop += v / 20.;
+        v += drop;
+    }
+    let shunt = ".options rshunt=20k";
+    // The 1 pF ladder reaches 0.47566 V at 40 ns (ngspice-47).
+    for (option, extra, expected, tolerance) in [
+        (shunt, &[][..], 1. / v, 1e-6),
+        (".options cshunt=1p", &[], 0.47566, 5e-4),
+        ("", &["--cmin", "1p"], 0.47566, 5e-4),
+    ] {
+        fs::write(f.0.join("bench.sp"), ladder.replace(shunt, option)).unwrap();
+        let args = ["sim", "bench.sp", "--probe", "v(o)", "--profile"];
+        for mode in [
+            ["--preset", "cx"],
+            ["--preset", "mx"],
+            ["--rc-fmax", "1e10"],
+        ] {
+            let run = |threads| {
+                let result = f.run(&[&args[..], &mode, extra, &["--threads", threads]].concat());
+                let log = String::from_utf8(result.stderr).unwrap();
+                assert!(result.status.success(), "{mode:?} {log}");
+                if !extra.is_empty() {
+                    assert!(log.contains("on 11 named nodes"), "{log}");
+                }
+                let csv = String::from_utf8(result.stdout).unwrap();
+                let (_, last) = csv.lines().last().unwrap().split_once(',').unwrap();
+                let actual = last.parse::<f64>().unwrap();
+                assert!(
+                    (actual - expected).abs() < tolerance,
+                    "{option} {extra:?} {mode:?} got {actual}, expected {expected}"
+                );
+                (csv, log_field(&log, "trajectory_hash=").to_owned())
+            };
+            assert_eq!(run("1"), run("4"));
+        }
+    }
+}
+
+#[test]
+fn mx_cmin_reaches_capacitor_stubs_and_internal_plate_nodes() {
+    let f = Fixture::new();
+    let deck = include_str!("../../../tests/fixtures/issues/1332/stubs.sp");
+    fs::write(f.0.join("bench.sp"), deck).unwrap();
+    let run = |threads| {
+        let result = f.run(&[
+            "sim",
+            "bench.sp",
+            "--probe",
+            "v(o)",
+            "--preset",
+            "mx",
+            "--cmin",
+            "1p",
+            "--threads",
+            threads,
+        ]);
+        let log = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{log}");
+        // in, o, tap and two private plate nodes per instance.
+        assert!(log.contains("on 7 named nodes"), "{log}");
+        result.stdout
+    };
+    assert_eq!(run("1"), run("4"));
 }
 
 #[test]
@@ -4759,6 +5203,11 @@ fn pvt_pss_expands_corner_in_model_and_parasitic_paths() {
 
 #[cfg(unix)]
 fn verification_deck(directives: &str, pvt: bool) -> String {
+    verification_deck_with(directives, pvt, &[])
+}
+
+#[cfg(unix)]
+fn verification_deck_with(directives: &str, pvt: bool, options: &[&str]) -> String {
     let f = Fixture::new();
     fs::write(
         f.0.join("bench.sp"),
@@ -4781,8 +5230,53 @@ printf '0 1\n1e-9 1\n2e-9 1\n' > wave.dat
         vec!["sim", "--netlist", "bench.sp"]
     };
     args.extend(["--probe", "v(x)", "--osdi-dir", ".", "--verify-ngspice"]);
+    args.extend_from_slice(options);
     f.success(&args);
     fs::read_to_string(bin.join("reference.sp")).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn issue_1238_reference_combines_cmin_with_one_effective_shunt() {
+    for (cards, expected) in [
+        ("", 20e-12),
+        (".options cshunt=1p\n.option CSHUNT=5p reltol=1e-6", 25e-12),
+    ] {
+        let deck = verification_deck_with(cards, false, &["--cmin", "20p"]).to_ascii_lowercase();
+        assert_eq!(deck.matches("cshunt").count(), 1, "{deck}");
+        let value = deck
+            .split_once("cshunt=")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap();
+        assert!(
+            (value.parse::<f64>().unwrap() - expected).abs() < 1e-26,
+            "{deck}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn issue_1225_reference_materializes_mos1_defaults_and_keeps_model_overrides() {
+    let cell = ".subckt stage p
+.options tnom=120
+.model n NMOS(level=1 vto=0.4)
+.model p PMOS(vto=-0.4)
+.model own NMOS(level=1 TNOM=45)
+R1 p 0 1k
+.ends
+X1 x stage";
+    let deck = verification_deck(cell, false).to_ascii_lowercase();
+    assert!(
+        deck.contains(".model n nmos level=1 vto=0.4 tnom=1.2e2"),
+        "{deck}"
+    );
+    assert!(deck.contains(".model p pmos vto=-0.4 tnom=1.2e2"), "{deck}");
+    assert!(deck.contains(".model own nmos level=1 tnom=45"), "{deck}");
+    assert_eq!(deck.matches("tnom=").count(), 3, "{deck}");
 }
 
 #[cfg(unix)]
@@ -5523,6 +6017,61 @@ E2 outn 0 LAPLACE vn 0 {g} / 1
 }
 
 #[test]
+fn issue_1153_dcmatch_follows_the_continued_dc_branch() {
+    let f = Fixture::new();
+    let schmitt = include_str!("../../../tests/fixtures/issues/1153/schmitt.sp");
+    let tunnel = include_str!("../../../tests/fixtures/issues/1153/tunnel.sp");
+    let check = |deck: &str, probe: &str, draws: usize, axes: usize| {
+        let bench = f.0.join("bench.sp");
+        fs::write(&bench, deck).unwrap();
+        let args = ["--netlist", "bench.sp", "--probe", probe];
+        let run = |threads| {
+            f.success(
+                &[
+                    &["dcmatch"][..],
+                    &args,
+                    &["--format", "json", "--threads", threads],
+                ]
+                .concat(),
+            )
+        };
+        let report = run("1");
+        assert_eq!(report, run("20"));
+        let data = json::parse(&report);
+        let rows = data["rows"].array();
+        let nominal = deck
+            .replace("{agauss(10k,100,1)}", "10k")
+            .replace("{agauss(20k,200,1)}", "20k")
+            .replace("{agauss(5k,100,1)}", "5k");
+        fs::write(bench, nominal).unwrap();
+        let dc = f.success(&[&["dc"][..], &args].concat());
+        assert_eq!(rows.len(), (dc.lines().count() - 1) * draws);
+        for (line, point) in dc.lines().skip(1).zip(rows.chunks_exact(draws)) {
+            let value: f64 = line.rsplit(',').next().unwrap().parse().unwrap();
+            for row in point {
+                assert!((row.at(axes + 1) - value).abs() < 1e-7, "{line}: {row:?}");
+            }
+        }
+        rows.last().unwrap().at(axes + 3)
+    };
+    // At Vin = 1 V the feedback divider sees 0.8 V on the high branch
+    // and 1 V on the low branch. Allow for the finite driver resistance.
+    let spread = 2. / 9. * 0.01 * 2_f64.sqrt();
+    let falling = check(schmitt, "v(x)", 2, 1);
+    assert!((falling - 0.8 * spread).abs() < 1e-6, "{falling}");
+    let rising = check(&schmitt.replace("1.8 1.0 -0.2", "0 1.0 0.2"), "v(x)", 2, 1);
+    assert!((rising - spread).abs() < 1e-6, "{rising}");
+    let nested = check(
+        &schmitt.replace("-0.2", "-0.2 Vdd 1.8 1.7 -0.1"),
+        "v(x)",
+        2,
+        2,
+    );
+    assert!((nested - 0.7 * spread).abs() < 1e-6, "{nested}");
+    check(tunnel, "v(out)", 1, 1);
+}
+
+#[test]
 fn dcmatch_single_sweep_preserves_hysteresis_for_analytic_and_paired_draws() {
     let f = Fixture::new();
     // Varying the swept source multiplier forces paired solves. In both
@@ -5665,4 +6214,115 @@ R1 out 0 1k
     let h1 = &parsed["rows"].array()[1];
     assert!((h1.at(4) - 0.00017101299).abs() < 1e-10, "{fft}");
     assert!((h1.at(5) + 90.).abs() < 1e-8, "{fft}");
+}
+
+#[test]
+fn utf8_bom_in_golden_csv_raw_and_toml_inputs() {
+    let f = Fixture::new();
+    let write = |path: &str, data: &str| fs::write(f.0.join(path), data).unwrap();
+    write(
+        "d.sp",
+        "ramp\nV1 in 0 PWL(0 0 10n 1)\nR1 in out 1k\nR2 out 0 1k\n.tran 1n 10n\n.end",
+    );
+    let csv = f.success(&["sim", "d.sp", "--probe", "v(in),v(out)"]);
+    write("g.csv", &format!("\u{feff}{csv}"));
+    let check = f.success(&["check", "--netlist", "d.sp", "--golden-csv", "g.csv"]);
+    assert!(check.starts_with("PASS"), "{check}");
+
+    f.success(&[
+        "sim",
+        "d.sp",
+        "--probe",
+        "v(out)",
+        "--raw-out",
+        "w.raw",
+        "--raw-ascii",
+    ]);
+    let raw = fs::read_to_string(f.0.join("w.raw")).unwrap();
+    write("bom.raw", &format!("\u{feff}{raw}"));
+    for input in ["w.raw", "bom.raw"] {
+        f.success(&["wave", "import", input, "--out", &format!("{input}.zwf")]);
+    }
+    let read = |file: &str| fs::read(f.0.join(file)).unwrap();
+    assert_eq!(read("w.raw.zwf"), read("bom.raw.zwf"));
+
+    write(
+        "wire.spef",
+        "*R_UNIT 1 OHM\n*D_NET out 0\n*RES\n1 out out:1 10 W=2u L=1u layer=M1\n*END",
+    );
+    let run = |prefix: &str| {
+        write(
+            "cell.toml",
+            &format!("{prefix}cell = \"INV\"\nslews_ps = [20]\nloads_ff = [10]\n"),
+        );
+        f.success(&["char", "--liberty", "cell.toml", "--out", "cell.lib"]);
+        write(
+            "limits.toml",
+            &format!("{prefix}[M1]\navg=\"1 A/um\"\nrms=\"1 A/um\"\npeak=\"1 A/um\"\n"),
+        );
+        let report = f.success(&[
+            "emir",
+            "d.sp",
+            "--pad",
+            "out",
+            "--spef",
+            "wire.spef",
+            "--limits",
+            "limits.toml",
+        ]);
+        (read("cell.lib"), report)
+    };
+    assert_eq!(run(""), run("\u{feff}"));
+}
+
+#[test]
+fn ngspice_hierarchical_sources_match_short_names_on_analysis_cards() {
+    let f = Fixture::new();
+    let deck = include_str!("../../../tests/fixtures/issues/1314/sources.sp");
+    let write = |src: &str| fs::write(f.0.join("d.sp"), src).unwrap();
+    for card in [
+        ".dc v.x1.vm 0 1 1",
+        ".dc V1 0 1 1 V.X1.VM 0 1 1",
+        ".dc v.x1.vm list 0 1",
+        ".dc i.x1.i2 0 1m 1m",
+        ".tf v(out) v.x1.vm",
+        ".tf i(v.x1.vm) V1",
+        ".noise v(out) v.x1.vm lin 1 1k 1k",
+        ".stb v.x1.vm dec 1 1k 10k",
+        ".control\ndc v.x1.vm 0 1 1\n.endc",
+    ] {
+        let mut src = deck.replace("\n.end\n", &format!("\n{card}\n.end\n"));
+        if card.starts_with(".stb") {
+            src = src.replace("DC 0.5 AC 1", "0");
+        }
+        let short = src
+            .replace("v.x1.", "x1.")
+            .replace("V.X1.", "X1.")
+            .replace("i.x1.", "x1.");
+        write(&short);
+        let reference = f.success(&["d.sp", "--json"]);
+        write(&src);
+        assert_eq!(f.success(&["d.sp", "--json"]), reference, "{card}");
+    }
+    write(deck);
+    let sweep = |name: &str| {
+        f.run(&[
+            "dc", "d.sp", "--source", name, "--start", "0", "--stop", "1", "--step", "1",
+            "--probe", "v(out)",
+        ])
+    };
+    let output = sweep("V.X1.Vm");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, sweep("x1.vm").stdout);
+    for invalid in ["i.x1.vm", "v.x1.i2", "v.v1"] {
+        assert_eq!(sweep(invalid).status.code(), Some(3), "{invalid}");
+    }
+    write(&deck.replace("X1", "X.1").replace("Vm", "V.m"));
+    assert_eq!(sweep("v.x.1.v.m").stdout, output.stdout);
+    // A literal source named V.X1.Vm takes precedence over the alias.
+    write(&deck.replace("V1 in", "V.X1.Vm lit 0 0\nV1 in"));
+    let literal = sweep("v.x1.vm");
+    assert!(literal.status.success(), "{literal:?}");
+    assert_ne!(literal.stdout, output.stdout);
+    assert_eq!(literal.stdout, sweep("v%2ex1%2evm").stdout);
 }

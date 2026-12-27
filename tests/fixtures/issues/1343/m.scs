@@ -1,0 +1,9 @@
+simulator lang=spectre
+parameters vin=0
+V1 (in 0) vsource dc=vin
+R1 (in out) resistor r=1k
+R2 (out 0) resistor r=1k
+save out
+d1 dc param=vin start=0 stop=2 step=1
+simulator lang=spice
+.meas dc span pp v(out)

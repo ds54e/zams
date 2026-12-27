@@ -189,6 +189,8 @@ impl PassiveModel {
     }
     /// Common-pole vector fit. Supply calibrated reference-plane flight times,
     /// or estimate them from high-frequency unwrapped phase increments.
+    /// At order zero, automatic fitting can also identify a lossless line
+    /// with prompt reflections and repeated flights at a mismatched reference.
     /// Automatic fitting also tries zero delays for unresolved reflections
     /// and keeps the smaller peak sample error after passivity enforcement.
     /// Extraction assumes the tail resolves the asymptotic group delay and
@@ -248,7 +250,7 @@ impl PassiveModel {
         self.sample_band = Some((hz, hz));
         Ok(self)
     }
-    /// Reference-plane delays. For dispersive RLGC lines these split the
+    /// Reference-plane delays. For distributed lines these split the
     /// through flight time equally, while same-end reflections remain local.
     pub fn delays(&self) -> &[f64] {
         &self.delays
@@ -353,27 +355,39 @@ pub fn check_sample_causality(hz: &[f64], raw: &[C], n: usize) -> Result<()> {
         for i in (2..count - 2).step_by((count / 128).max(1)) {
             let w = x[i];
             let z = at(i);
-            let integral = |step: usize| {
-                let val = |j: usize| {
-                    if i == j {
-                        (at(i + 1).re - at(i - 1).re) / (x[i + 1] - x[i - 1])
-                    } else {
-                        (at(j).re - z.re) / (x[j] - w) * (2. * w / (x[j] + w))
-                    }
-                };
-                (0..count - 1)
-                    .step_by(step)
-                    .map(|j| {
-                        let l = (j + step).min(count - 1);
-                        (x[l] - x[j]) * (val(j) + val(l)) / 2.
-                    })
-                    .sum::<f64>()
+            let slope = |d: usize| (at(i + d).re - at(i - d).re) / (x[i + d] - x[i - d]);
+            let val = |j: usize| {
+                if i == j {
+                    slope(1)
+                } else {
+                    (at(j).re - z.re) / (x[j] - w) * (2. * w / (x[j] + w))
+                }
             };
-            let fine = integral(1);
+            // Compare each pair of trapezoids with its coarse panel before
+            // summing. Opposite errors on the flanks of a narrow resonance
+            // can cancel almost exactly in a whole-band comparison.
+            let mut fine = 0.;
+            let mut uncertainty = 0.;
+            let mut left = val(0);
+            for j in (0..count - 1).step_by(2) {
+                let mid = val(j + 1);
+                let mut area = (x[j + 1] - x[j]) * (left + mid) * 0.5;
+                if j + 2 < count {
+                    let right = val(j + 2);
+                    area += (x[j + 2] - x[j + 1]) * (mid + right) * 0.5;
+                    let coarse = (x[j + 2] - x[j]) * (left + right) * 0.5;
+                    uncertainty += (area - coarse).abs();
+                    left = right;
+                }
+                fine += area;
+            }
+            // The removable singularity uses a numerical derivative. Account
+            // separately for its own grid error with its trapezoidal weight.
+            uncertainty += (slope(1) - slope(2)).abs() * (x[i + 1] - x[i - 1]) * 0.5;
             let low = 2. * (x[0] / w).atanh();
             let high = 2. * w.atanh();
             let residual = std::f64::consts::PI * z.im - fine + z.re * (high - low);
-            let allowance = bound * (low + high) + 2. * (fine - integral(2)).abs() + 0.01;
+            let allowance = bound * (low + high) + 2. * uncertainty + 0.01;
             if residual.abs() > allowance {
                 return Err(error(format!(
                     r#"nport_noncausal: {{"code":"nport_noncausal","frequency_hz":{},"output_port":{},"input_port":{}}}"#,

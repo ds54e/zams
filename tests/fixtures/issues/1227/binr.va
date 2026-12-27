@@ -1,0 +1,12 @@
+`include "disciplines.vams"
+module binr(d,g,s,b);
+  inout d,g,s,b; electrical d,g,s,b;
+  (* type="instance" *) parameter real l=1u from (0:inf);
+  (* type="instance" *) parameter real w=1u from (0:inf);
+  parameter real k=0;
+  parameter real lmin=0;
+  analog begin
+    I(d,s) <+ V(d,s)*(1m + k + 1k*lmin);
+    I(g,s) <+ 0; I(b,s) <+ 0;
+  end
+endmodule

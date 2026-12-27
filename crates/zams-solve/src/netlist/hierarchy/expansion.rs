@@ -246,6 +246,7 @@ struct Parameters {
 impl SubcktTemplate {
     fn new(
         elements: &[ParsedPrimitive],
+        cards: &[Card],
         scope: &Scope,
         globals: &BTreeSet<String>,
     ) -> Result<Self> {
@@ -261,7 +262,7 @@ impl SubcktTemplate {
         };
         let mut slots = HashMap::with_capacity(count);
         t.offsets.push(0);
-        for (e, _) in elements {
+        for ((e, _), card) in elements.iter().zip(cards) {
             for name in &e.nodes {
                 let slot = if let Some(&slot) = slots.get(name.as_str()) {
                     slot
@@ -274,10 +275,13 @@ impl SubcktTemplate {
                         let binding = index(t.ports.len())?;
                         t.ports.push(name.clone());
                         Terminal::Port(binding)
-                    } else if globals.contains(name) {
-                        Terminal::Global(escape_spice_name(name).into_owned())
                     } else {
-                        Terminal::Local(scope.local_terminal(name).into_owned())
+                        let (path, label) = scope.terminal(name, globals, card.kind.is_some());
+                        if path == 0 {
+                            Terminal::Global(label.into_owned())
+                        } else {
+                            Terminal::Local(label.into_owned())
+                        }
                     };
                     t.terminals.push(terminal);
                     slot
@@ -401,9 +405,16 @@ impl Compiler {
                         };
                         super::super::located(card.source.as_ref(), e)
                     };
-                    let parsed =
-                        primitive(scope, &card.cmd, card.kind, &w, card.source.as_ref(), None)
-                            .map_err(at)?;
+                    let parsed = primitive(
+                        scope,
+                        &deck.models,
+                        &card.cmd,
+                        card.kind,
+                        &w,
+                        card.source.as_ref(),
+                        None,
+                    )
+                    .map_err(at)?;
                     elements.push(parsed);
                 }
                 // In a five-field Q card a parameter can select the area form,
@@ -418,7 +429,7 @@ impl Compiler {
                     std::collections::hash_map::Entry::Vacant(e) => {
                         let id = index(plan.templates.len())?;
                         plan.templates
-                            .push(SubcktTemplate::new(&elements, scope, globals)?);
+                            .push(SubcktTemplate::new(&elements, cards, scope, globals)?);
                         *e.insert(id)
                     }
                 };

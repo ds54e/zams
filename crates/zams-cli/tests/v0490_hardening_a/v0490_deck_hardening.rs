@@ -48,6 +48,48 @@ fn reject(b: &Bench, fragments: &[&str]) {
 }
 
 #[test]
+fn diode_named_dc_clamps_in_batch_transient_and_dc_sweeps() {
+    let b = Bench::new();
+    for name in ["D1", "Dc", "DC"] {
+        let clamp = format!("R1 in out 1k\nR2 out 0 1k\n{name} out 0 1e-14 0.026");
+        b.deck(&format!(
+            "Vin in 0 PULSE(0 5 0 1n 1n 1u 2u)\n{clamp}\n.tran 10n 500n\n.meas tran vf find v(out) at=400n"
+        ));
+        let sim = b.run(&["sim", "--netlist", "case.sp"], true);
+        for result in [String::from_utf8(sim.stderr).unwrap(), b.ok(&["case.sp"])] {
+            let vf: f64 = result.split_once('=').unwrap().1.trim().parse().unwrap();
+            assert!((vf - 0.6919595).abs() < 1e-6, "{name}: {result}");
+        }
+        b.deck(&format!("Vin in 0 5\n{clamp}\n.dc Vin 5 5 1"));
+        let result = b.ok(&["dc", "--netlist", "case.sp", "--probe", "v(out)"]);
+        let vf: f64 = result.trim().rsplit_once(',').unwrap().1.parse().unwrap();
+        assert!((vf - 0.6919595).abs() < 1e-6, "{name}: {result}");
+    }
+}
+
+#[test]
+fn missing_diode_node_reports_the_instance_line_and_preserves_valid_forms() {
+    let b = Bench::new();
+    let deck = "V1 in 0 6\nR1 in out 1k\nR2 out 0 1k\nD1 out dm\n.model dm D(is=1e-14)\n.op";
+    b.deck(deck);
+    reject(&b, &["case.sp:5:", "d1", "missing diode node", "dm"]);
+    let report = b.command(&["compat", "case.sp"]).output().unwrap();
+    assert_eq!(report.status.code(), Some(3));
+    let message = String::from_utf8(report.stdout).unwrap();
+    assert!(
+        message.contains("case.sp:5 unsupported D1 out dm"),
+        "{message}"
+    );
+    assert!(message.contains("both diode terminals"), "{message}");
+    for pins in ["out 0", "out 0 dm"] {
+        b.deck(&deck.replace("out dm", pins));
+        let result = b.ok(&["dc", "--netlist", "case.sp", "--probe", "v(out)"]);
+        let vf: f64 = result.lines().nth(1).unwrap().parse().unwrap();
+        assert!((vf - 0.69465).abs() < 1e-5, "{pins}: {result}");
+    }
+}
+
+#[test]
 fn direct_and_indirect_includes_report_the_closing_edge() {
     let b = Bench::new();
     b.deck(".INCLUDE './case.sp'\nV1 a 0 1\n.op");

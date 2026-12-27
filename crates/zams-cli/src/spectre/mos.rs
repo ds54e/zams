@@ -5,36 +5,20 @@ use crate::{
 };
 use zams_solve::{ModelCard, Mos1, MosType, SpiceElement, GROUND};
 
-#[derive(Clone, Copy)]
-pub(super) struct Scale {
-    length: f64,
-    temp: f64,
-    tnom: f64,
-}
-
-impl PartialEq<f64> for Scale {
-    fn eq(&self, length: &f64) -> bool {
-        self.length == *length
-    }
-}
-
-pub(super) fn scale(deck: &zams_solve::SpiceDeck) -> Result<Scale> {
+pub(super) fn scale(deck: &zams_solve::SpiceDeck) -> Result<f64> {
     let scale = deck.options.get("scale").map_or(Ok(1.), |s| scalar(s))?;
     if !scale.is_finite() || scale <= 0. {
         return Err("scale must be finite and positive".into());
     }
-    Ok(Scale {
-        length: scale,
-        temp: deck.options.get("temp").map_or(Ok(27.), |s| scalar(s))?,
-        tnom: deck.options.get("tnom").map_or(Ok(27.), |s| scalar(s))?,
-    })
+    Ok(scale)
 }
 
 pub(super) fn device(
+    name: String,
     e: &SpiceElement,
     card: &ModelCard,
     gmin: Option<&str>,
-    options: Scale,
+    scale: f64,
 ) -> Result<Extra> {
     let pins: &[String; 4] = e
         .nodes
@@ -96,7 +80,6 @@ pub(super) fn device(
             _ => return Err(format!("unsupported MOS1 model parameter {key}").into()),
         }
     }
-    let scale = options.length;
     // Match the multiplication order of the CLI's SPICE scale_geometry.
     let area_scale = scale * scale;
     let mut multiplier = None;
@@ -129,23 +112,11 @@ pub(super) fn device(
         }
     }
     let multiplier = multiplier.unwrap_or(1.);
-    let stamp_kp = if junctions == [0.; 2] {
-        // Preserve the original single-device binding for common junctions.
-        m.isat *= multiplier;
-        m.js *= multiplier;
-        m.cox *= multiplier;
-        m.cgso *= multiplier;
-        m.cgdo *= multiplier;
-        m.cgbo *= multiplier;
-        m.cj *= multiplier;
-        m.kp * multiplier
-    } else {
-        // SPICE multiplies the completed per-copy channel and junction stamps.
-        m.multiplier = multiplier;
-        m.kp
-    };
-    m.kp *= multiplier;
-    if multiplier <= 0.
+    // Keep per-copy coefficients for sensitivity axes. The MOS1 stamp
+    // scales the completed channel and junctions by the instance count.
+    m.multiplier = multiplier;
+    if !multiplier.is_finite()
+        || multiplier <= 0.
         || !m.w.is_finite()
         || !m.l.is_finite()
         || m.w <= 0.
@@ -153,42 +124,22 @@ pub(super) fn device(
         || m.pb <= 0.
         || m.phi <= 0.
         || m.tnom.is_some_and(|t| t <= -273.15)
-        || [
-            m.gamma, m.isat, m.js, m.ad, m.asrc, m.kp, m.cox, m.cgso, m.cgdo, m.cgbo, m.cj, m.gmin,
-        ]
-        .iter()
-        .any(|&v| !v.is_finite() || v < 0.)
+        || [m.gamma, m.ad, m.asrc, m.gmin]
+            .iter()
+            .any(|&v| !v.is_finite() || v < 0.)
+        || [m.isat, m.js, m.kp, m.cox, m.cgso, m.cgdo, m.cgbo, m.cj]
+            .iter()
+            .any(|&v| !(v * multiplier).is_finite() || v < 0.)
     {
         return Err(format!("invalid MOS1 parameters for {}", e.name).into());
-    }
-    // SPICE corrects each per-copy capacitance after applying the area.
-    let nominal = m.tnom.unwrap_or(options.tnom);
-    let pb = m.pb;
-    for cap in &mut junctions {
-        if *cap == 0. {
-            continue;
-        }
-        let junction = Mos1 {
-            cj: *cap,
-            pb,
-            tnom: Some(nominal),
-            ..m.clone()
-        }
-        .at_temperature(options.temp);
-        if junction.cj == 0. {
-            return Err(format!("invalid MOS1 junction capacitance for {}", e.name).into());
-        }
-        *cap = junction.cj;
-        m.pb = junction.pb;
     }
     Ok(Extra::Mos1(
         pins.clone(),
         Box::new(SpectreMos1 {
             model: m,
-            stamp_kp,
             junctions,
         }),
-        e.name.clone(),
+        name,
         e.args[0].clone(),
     ))
 }

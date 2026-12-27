@@ -1,0 +1,9 @@
+simulator lang=spectre
+i1 (0 t) isource dc=1m
+r1 (t 0) resistor r=1k
+o1 options temp=77
+if (temp > 50) {
+r2 (t 0) resistor r=1k
+}
+d1 dc
+save t

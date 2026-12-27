@@ -1060,6 +1060,7 @@ impl<'a> ElabContext<'a> {
         // All blocks of an instance append their contributions contiguously.
         // Their starting offset identifies the instance even for repeated cells.
         let instance = self.typed.as_ref().map_or(0, |ir| ir.contributions().len());
+        let instance_path = hier_prefix.split_once('.').map_or("", |(_, path)| path);
         let mut iteration_params = Parameters::new();
         let blocks = || {
             generate::items(
@@ -1113,7 +1114,7 @@ impl<'a> ElabContext<'a> {
                 ir.lower_stmt(
                     &slots,
                     &body,
-                    instance,
+                    (instance, instance_path),
                     &analog_branch,
                     &self.typed_nodes,
                     scope,

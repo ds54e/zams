@@ -2,6 +2,7 @@
 //! evaluation, including any frequency grid or orbit refinement.
 use super::{campaign, hb, lti, mc::scalar::ScalarRequest, DeckPlan, Flags, LoadedDeck, Result};
 use crate::{
+    cards::Cards,
     json_number,
     outcome::{self, Check},
     quoted,
@@ -195,8 +196,8 @@ impl Metric {
         // A single-signal sweep can reuse the forward factorization. The
         // transpose pass adds no separate circuit evaluation to the screen.
         if let Some(scores) = screen {
-            let ac =
-                measure.filter(|m| m.analysis == "ac" && matches!(m.signals(), [Some(_), None]));
+            let ac = measure
+                .filter(|m| m.analysis == "ac" && matches!(m.signals(), [Some(_), None, None]));
             if ac.is_some() || analysis == "op" {
                 let rc = deck.parasitics.as_ref().unwrap();
                 let map = rc.wires.as_ref().unwrap();
@@ -266,6 +267,18 @@ fn masked(a: f64, b: f64, tol: f64) -> bool {
     let small = tol.max(0.01 * a.abs().max(b.abs()));
     (a.abs() <= small) != (b.abs() <= small) || a * b < 0.
 }
+pub(crate) fn plan<'a>(
+    cards: &'a Cards,
+    flags: &'a Flags,
+    net: Option<Arc<Network>>,
+) -> Result<DeckPlan<'a>> {
+    let plan = DeckPlan::new(cards, flags, net)?;
+    if plan.template.point_count() != 1 {
+        return Err("why pex requires a single deck point".into());
+    }
+    Ok(plan)
+}
+
 pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
     let mut pairs = Vec::new();
     let Some(mut flags) = crate::parse_flags_with_inputs(
@@ -326,17 +339,14 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
     flags.insert("--spef".into(), String::new());
     let path = Path::new(super::required(&flags, "--netlist")?);
     outcome::phase(Exit::Input);
-    let (cards, network) = crate::deck::load_inputs(path, &flags, false, None)?;
+    let (mut cards, network) = crate::deck::load_inputs(path, &flags, false, None)?;
     let rc = network.unwrap();
     let mut scores = screen(&rc);
     if scores.is_empty() {
         return Err("no extracted wire candidates".into());
     }
-    let build = |net| -> Result<LoadedDeck> {
-        let plan = DeckPlan::new(&cards, &flags, net)?;
-        if plan.template.point_count() != 1 {
-            return Err("why pex requires a single deck point".into());
-        }
+    let build = |cards: &Cards, net| -> Result<LoadedDeck> {
+        let plan = plan(cards, &flags, net)?;
         let mut deck = plan.point(0, &plan.models)?;
         if cards.control.radians {
             for measure in &mut deck.measures {
@@ -345,9 +355,15 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
         }
         Ok(deck)
     };
-    let schematic = build(None)?;
-    let full = build(Some(rc.clone()))?;
-    metric.resolve(&schematic)?;
+    // The active .meas can be scoped or conditional. Discover it before
+    // solving, then bind the same sources for every counterfactual.
+    let mut schematic = build(&cards, None)?;
+    let (analysis, _) = metric.resolve(&schematic)?;
+    if matches!(analysis, "op" | "dc" | "ac" | "stb") {
+        cards.analysis = Some(analysis.into());
+        schematic = build(&cards, None)?;
+    }
+    let full = build(&cards, Some(rc.clone()))?;
     let mut solves = 0;
     let mut adjoint = 0;
     let mut problems = Vec::new();
@@ -403,7 +419,7 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
         let mut variant = |selection| {
             let deck = rc
                 .select(selection)
-                .and_then(|net| build(Some(Arc::new(net))));
+                .and_then(|net| build(&cards, Some(Arc::new(net))));
             solve(deck, None, &mut 0)
         };
         for group in &groups {

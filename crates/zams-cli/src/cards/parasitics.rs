@@ -3,35 +3,65 @@
 use super::*;
 
 pub(super) fn candidate(line: &SpiceLine) -> bool {
-    let (cmd, args) = split(&line.text);
+    has_parasitics(&line.text)
+}
+
+fn has_parasitics(text: &str) -> bool {
+    let (cmd, args) = split(text);
     cmd.starts_with(['c', 'C', 'l', 'L', 'v', 'V'])
         && args.contains('=')
         && args.split('=').any(|s| {
-            s.split_whitespace()
-                .next_back()
+            s.trim_end()
+                .rsplit(|c: char| c == ',' || c.is_whitespace())
+                .next()
                 .is_some_and(|key| matches!(lowercase(key).as_ref(), "rser" | "rpar" | "cpar"))
         })
 }
 
 pub(super) fn lower(lines: &mut Vec<SpiceLine>) -> Result<()> {
-    if !lines.iter().any(candidate) {
-        return Ok(());
+    expand(
+        lines,
+        |line| (&line.text, true, line.source.as_ref()),
+        |line, text| SpiceLine {
+            text,
+            source: line.source.clone(),
+        },
+    )?;
+    Ok(())
+}
+
+// The generated names must also avoid native Spectre nets and devices.
+pub(crate) fn expand<T>(
+    lines: &mut Vec<T>,
+    read: impl Fn(&T) -> (&str, bool, Option<&SourceLine>),
+    make: impl Fn(&T, String) -> T,
+) -> Result<bool> {
+    let selected = |line: &T| {
+        let (text, spice, _) = read(line);
+        spice && has_parasitics(text)
+    };
+    if !lines.iter().any(selected) {
+        return Ok(false);
     }
     let mut tag = "__lt_".to_owned();
     while lines
         .iter()
-        .any(|line| line.text.to_ascii_lowercase().contains(&tag))
+        .any(|line| read(line).0.to_ascii_lowercase().contains(&tag))
     {
         tag.push('_');
     }
+    let mut owners = BTreeMap::new();
     for (index, line) in std::mem::take(lines).into_iter().enumerate() {
-        if !candidate(&line) {
+        if !selected(&line) {
             lines.push(line);
             continue;
         }
-        let (cmd, args) = split(&line.text);
-        let (p, n, tail) = positional_pair(args);
-        let at = |e| crate::front::located(&line, e);
+        let (text, _, source) = read(&line);
+        let (cmd, args) = split(text);
+        // Keep private series nodes stable across edits of the same element.
+        let index = *owners.entry(cmd.to_ascii_lowercase()).or_insert(index);
+        let at = |e| crate::front::located_at(source, e);
+        let ([p, n], tail) = crate::front::source_prefix(args).map_err(at)?;
         let (tail, series) = take_scalar_option(tail, "rser").map_err(at)?;
         let (tail, parallel) = take_scalar_option(&tail, "rpar").map_err(at)?;
         let (tail, cap) = take_scalar_option(&tail, "cpar").map_err(at)?;
@@ -39,12 +69,7 @@ pub(super) fn lower(lines: &mut Vec<SpiceLine>) -> Result<()> {
             .map_err(at)?
             .map(|(_, m, _)| format!(" m={m}"))
             .unwrap_or_default();
-        let mut emit = |text| {
-            lines.push(SpiceLine {
-                text,
-                source: line.source.clone(),
-            })
-        };
+        let mut emit = |text| lines.push(make(&line, text));
         let pin = if let Some(r) = series.filter(|v| v.parse::<f64>() != Ok(0.)) {
             let pin = format!("{tag}{index}");
             emit(format!("R{pin} {p} {pin} {r}{m}"));
@@ -60,5 +85,27 @@ pub(super) fn lower(lines: &mut Vec<SpiceLine>) -> Result<()> {
             emit(format!("Cp{tag}{index} {p} {n} {c}{m}"));
         }
     }
-    Ok(())
+    Ok(true)
+}
+
+// All parts of one lowered card are adjacent and retain its physical origin.
+// Only group the generated elements, never a user's similarly named resistor.
+pub(crate) fn principal<'a>(group: &[&'a SpiceLine]) -> Option<&'a SpiceLine> {
+    if group.len() < 2 {
+        return None;
+    }
+    let mut principal = None;
+    for &line in group {
+        let cmd = split(&line.text).0;
+        if ["R__lt_", "Rp__lt_", "Cp__lt_"]
+            .iter()
+            .any(|tag| cmd.starts_with(tag))
+        {
+            continue;
+        }
+        if !cmd.starts_with(['c', 'C', 'l', 'L', 'v', 'V']) || principal.replace(line).is_some() {
+            return None;
+        }
+    }
+    principal
 }

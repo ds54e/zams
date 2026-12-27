@@ -54,7 +54,8 @@ impl Flow {
     }
     // Check both arms of data-dependent branches. Literal predicates
     // are known before solving, so do not bind analyses in the other arm.
-    pub fn select(program: &mut Vec<(SourceLine, String)>) -> Result<BTreeSet<cards::IncludeSite>> {
+    pub fn select(control: &mut cards::ControlState) -> Result<BTreeSet<cards::IncludeSite>> {
+        let program = &mut control.program;
         let flow = Self::compile(program)?;
         let mut skipped = vec![false; program.len()];
         let mut pc = 0;
@@ -77,15 +78,24 @@ impl Flow {
             pc += 1;
         }
         let mut index = 0;
+        let mut kept = 0;
+        let mut starts = control.alter_starts.iter_mut().peekable();
         let mut sites = BTreeSet::new();
         program.retain(|(origin, _)| {
+            while let Some(at) = starts.next_if(|at| **at == index) {
+                *at = kept;
+            }
             let skip = skipped[index];
             index += 1;
+            kept += usize::from(!skip);
             if skip {
                 sites.insert((origin.file.clone(), origin.line));
             }
             !skip
         });
+        for at in starts {
+            *at = kept;
+        }
         Ok(sites)
     }
 
@@ -153,17 +163,87 @@ impl Flow {
     }
 }
 
+#[derive(Clone)]
+struct Edit {
+    param: String,
+    value: f64,
+    command: String,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct DeviceEdits(Vec<Edit>);
+
+impl DeviceEdits {
+    fn push(&mut self, edit: Edit) {
+        // A loop may update one field thousands of times. Keep the latest
+        // occurrence of each spelling, in execution order across aliases.
+        self.0.retain(|prior| prior.param != edit.param);
+        self.0.push(edit);
+    }
+
+    pub(crate) fn missing(&self, name: &str) -> String {
+        format!("{}: unknown alter target {name}", self.0[0].command)
+    }
+
+    pub(crate) fn apply(
+        &self,
+        line: &SpiceLine,
+        model: bool,
+        passive_model: impl Fn(&str, &str) -> bool,
+    ) -> Result<SpiceLine> {
+        let mut line = line.clone();
+        for edit in &self.0 {
+            line.text = replace(&line.text, &edit.param, edit.value, model, &passive_model)
+                .map_err(|e| format!("{}: {e}", edit.command))?;
+        }
+        Ok(line)
+    }
+}
+
+// ngspice adds the leaf device letter to a flattened instance path.
+// Require it to agree with the leaf before accepting the alias.
+pub(crate) fn alter_path(name: &str) -> &str {
+    if let Some((kind, path)) = name.split_once('.') {
+        if kind.len() == 1
+            && path.starts_with('x')
+            && path
+                .rsplit_once('.')
+                .is_some_and(|(_, leaf)| leaf.starts_with(kind))
+        {
+            return path;
+        }
+    }
+    name
+}
+
 #[derive(Default)]
 pub(super) struct Edits {
     params: BTreeMap<String, f64>,
     pending: BTreeMap<String, f64>,
-    devices: BTreeMap<(String, String, bool), f64>,
+    devices: BTreeMap<String, DeviceEdits>,
+    models: BTreeMap<String, DeviceEdits>,
 }
 impl Edits {
     pub fn reset(&mut self) {
         self.params.append(&mut self.pending);
         self.devices.clear();
+        self.models.clear();
     }
+    // A named field can be rejected later by the device parser. Retain the
+    // physical card diagnostic and identify the commands that changed it.
+    pub fn input_error(&self, error: impl std::fmt::Display) -> String {
+        let mut message = error.to_string();
+        if !message.contains(".control alter") {
+            for edits in self.devices.values().chain(self.models.values()) {
+                for edit in &edits.0 {
+                    message.push_str("\n  active edit: ");
+                    message.push_str(&edit.command);
+                }
+            }
+        }
+        message
+    }
+
     pub fn apply(&self, cards: &mut Cards) -> Result<()> {
         for (key, value) in &self.params {
             cards.sets.retain(|p| p.name != *key);
@@ -172,40 +252,38 @@ impl Edits {
                 &BTreeMap::from([("--set".into(), format!("{key}={value}"))]),
             )?;
         }
-        for ((key, param, model), value) in &self.devices {
-            let mut depth = 0usize;
+        cards.device_edits.clone_from(&self.devices);
+        for (key, edits) in &self.models {
+            let mut depth = cards::SpiceDepth::default();
             let line = cards
                 .lines
                 .iter_mut()
                 .find(|line| {
                     let (cmd, args) = cards::split(&line.text);
-                    if cmd.eq_ignore_ascii_case(".subckt") {
-                        depth += 1;
-                    }
-                    if cmd.eq_ignore_ascii_case(".ends") {
-                        depth = depth.saturating_sub(1);
-                    }
-                    if depth != 0 {
-                        return false;
-                    }
-                    if *model {
-                        cmd.eq_ignore_ascii_case(".model")
-                            && cards::split(args).0.eq_ignore_ascii_case(key)
-                    } else {
-                        cmd.eq_ignore_ascii_case(key)
-                    }
+                    depth.at_root(cmd)
+                        && cmd.eq_ignore_ascii_case(".model")
+                        && cards::split(args).0.eq_ignore_ascii_case(key)
                 })
-                .ok_or_else(|| format!("unknown alter target {key}"))?;
-            line.text = replace(&line.text, param, *value, *model)?;
+                .ok_or_else(|| edits.missing(key))?;
+            *line = edits.apply(line, true, |_, _| false)?;
         }
         Ok(())
     }
 }
 
-fn replace(card: &str, param: &str, value: f64, model: bool) -> Result<String> {
+fn replace(
+    card: &str,
+    param: &str,
+    value: f64,
+    model: bool,
+    passive_model: impl Fn(&str, &str) -> bool,
+) -> Result<String> {
     let number = value.to_string();
     let (name, tail) = cards::split(card);
     let kind = name.to_ascii_lowercase();
+    if !model && kind.starts_with('e') && matches!(param, "" | "gain") {
+        return crate::devices::replace_e_gain(name, tail, &number);
+    }
     if !model && kind.starts_with(['v', 'i']) && matches!(param, "" | "dc" | "ac") {
         let mut tokens = crate::front::tokens(card)?;
         if tokens.len() < 3 {
@@ -255,13 +333,48 @@ fn replace(card: &str, param: &str, value: f64, model: bool) -> Result<String> {
             "" | "dc" | "resistance" | "capacitance" | "inductance" | "r" | "c" | "l"
         )
     {
-        let mut tokens = crate::front::tokens(card)?;
-        if !kind.starts_with(['r', 'c', 'l']) || tokens.len() < 3 {
-            return Err(format!("unsupported alter target {name}").into());
-        }
-        let i = if tokens.get(4) == Some(&"=") { 5 } else { 3 };
-        *tokens.get_mut(i).ok_or("missing element value")? = &number;
-        return Ok(tokens.join(" "));
+        use crate::front::parameters::{split_assignments, unique_assignment};
+        let keys: &[&str] = match kind.as_bytes().first() {
+            Some(b'r') => &["r"],
+            Some(b'c') => &["c", "cap", "q"],
+            Some(b'l') => &["l", "flux"],
+            _ => return Err(format!("unsupported alter target {name}").into()),
+        };
+        let mut fields = crate::front::comma_fields(tail)?;
+        let pins = if tail.starts_with('(') { 1 } else { 2 };
+        let args = fields.get(pins..).ok_or("missing passive terminals")?;
+        // A named value can follow modifiers such as m= or ic=. Replace
+        // its entire expression without touching the adjacent assignments.
+        let value = match unique_assignment(args, keys, || format!("duplicate value on {name}"))? {
+            Some(range) => {
+                let key = args[range.start];
+                if key.eq_ignore_ascii_case("q") || key.eq_ignore_ascii_case("flux") {
+                    return Err(format!(
+                        "cannot alter {name} with a {key}= law directly, use alterparam and reset"
+                    )
+                    .into());
+                }
+                if range.start + 2 == range.end {
+                    return Err(format!("missing element value on {name}").into());
+                }
+                range.start + 2..range.end
+            }
+            None => {
+                let (pos, _) = split_assignments(args);
+                let first = pos
+                    .first()
+                    .ok_or_else(|| format!("missing element value on {name}"))?;
+                if !kind.starts_with('l') && passive_model(&kind[..1], first) {
+                    // Insert after a lone model or replace its positional value.
+                    1..pos.len()
+                } else {
+                    // A positional value can precede a model or a positional IC.
+                    0..1
+                }
+            }
+        };
+        fields.splice(pins + value.start..pins + value.end, [number.as_str()]);
+        return Ok(format!("{name} {}", fields.join(" ")));
     }
     if param.is_empty() {
         return Err("missing alter parameter".into());
@@ -280,7 +393,16 @@ fn replace(card: &str, param: &str, value: f64, model: bool) -> Result<String> {
         (name.to_string(), tail)
     };
     let mut fields = crate::front::comma_fields(args)?;
-    if let Some(i) = fields
+    if !model
+        && kind.starts_with('d')
+        && param == "area"
+        && fields
+            .get(3)
+            .is_some_and(|s| !s.eq_ignore_ascii_case("off"))
+        && fields.get(4) != Some(&"=")
+    {
+        fields[3] = &number;
+    } else if let Some(i) = fields
         .windows(2)
         .position(|w| w[0].eq_ignore_ascii_case(param) && w[1] == "=")
     {
@@ -311,7 +433,7 @@ pub(crate) fn alter_args(args: &str) -> Result<(&str, &str, &str)> {
 }
 
 impl State {
-    pub fn alter(&mut self, cmd: &str, args: &str) -> Result<()> {
+    pub fn alter(&mut self, origin: &SourceLine, cmd: &str, args: &str) -> Result<()> {
         let (target, param, rhs) = alter_args(args)?;
         let value = self.scalar(rhs)?;
         let name = target.to_ascii_lowercase();
@@ -321,9 +443,19 @@ impl State {
             }
             self.edits.pending.insert(name, value);
         } else {
-            self.edits
-                .devices
-                .insert((name, param.to_ascii_lowercase(), cmd == "altermod"), value);
+            let edits = if cmd == "altermod" {
+                self.edits.models.entry(name).or_default()
+            } else {
+                self.edits
+                    .devices
+                    .entry(alter_path(&name).to_owned())
+                    .or_default()
+            };
+            edits.push(Edit {
+                param: param.to_ascii_lowercase(),
+                value,
+                command: format!("{origin}: .control {cmd} {args}"),
+            });
         }
         Ok(())
     }

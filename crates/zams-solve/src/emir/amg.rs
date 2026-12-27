@@ -811,6 +811,7 @@ fn heat(
     wires: &[EmirWire],
     mean_square: &[f64],
     prev: &[f64],
+    tile_k: f64,
 ) -> Result<(Vec<f64>, Vec<f64>)> {
     // Cache -C T_prev / dt in watts once per interval. Only the Joule
     // power changes during feedback. Steady state has alpha = 0.
@@ -822,8 +823,11 @@ fn heat(
             *h *= alpha;
         }
     }
+    // The thermal grid solves for rise relative to the tile. Resistance
+    // is referenced to ambient, including at the first power estimate.
+    let resistance = |w: &EmirWire, rise: f64| w.r0_ohm * (1. + w.alpha_r * (tile_k + rise));
     let mut power: Vec<_> = (0..wires.len())
-        .map(|i| mean_square[i] * wires[i].r0_ohm)
+        .map(|i| mean_square[i] * resistance(&wires[i], 0.))
         .collect();
     const WINDOW: usize = 128;
     let mut previous_step = f64::INFINITY;
@@ -839,7 +843,7 @@ fn heat(
                 return Err(NotPositiveDefinite);
             }
             rise[i] = rise[i].max(0.);
-            let r = positive(w.r0_ohm * (1. + w.alpha_r * rise[i]))?;
+            let r = positive(resistance(w, rise[i]))?;
             let next = mean_square[i] * r;
             if !next.is_finite() || (mean_square[i] > 0. && next == 0.) {
                 return Err(NonFinite);
@@ -880,9 +884,21 @@ pub fn analyze_emir_self_heating(
     thermal: &[Edge],
     workers: usize,
 ) -> Result<EmirSelfHeatingReport> {
+    analyze_emir_self_heating_at_tile(wires, samples, thermal, 0., workers)
+}
+
+/// As in [analyze_emir_self_heating], with the thermal reference held
+/// `tile_k` above ambient. Report and grade total rises above ambient.
+pub fn analyze_emir_self_heating_at_tile(
+    wires: &[EmirWire],
+    samples: &[(f64, Solution)],
+    thermal: &[Edge],
+    tile_k: f64,
+    workers: usize,
+) -> Result<EmirSelfHeatingReport> {
     use crate::linear::two_sum;
     let n = wires.len();
-    if n == 0 || samples.len() < 2 || thermal.is_empty() {
+    if n == 0 || samples.len() < 2 || thermal.is_empty() || !tile_k.is_finite() || tile_k < 0. {
         return Err(InvalidInput);
     }
     let mut transient = false;
@@ -953,9 +969,9 @@ pub fn analyze_emir_self_heating(
         }
         if transient {
             grid.update_alpha(dt.recip())?;
-            (prev, _) = heat(&mut grid, wires, &interval, &prev)?;
+            (prev, _) = heat(&mut grid, wires, &interval, &prev, tile_k)?;
             for (b, &t) in branches.iter_mut().zip(&prev) {
-                b.transient_peak_k = Some(t.max(b.transient_peak_k.unwrap_or(0.)));
+                b.transient_peak_k = Some((tile_k + t).max(b.transient_peak_k.unwrap_or(0.)));
             }
         }
     }
@@ -966,10 +982,10 @@ pub fn analyze_emir_self_heating(
         }
     }
     grid.update_alpha(0.)?;
-    let (rise, power) = heat(&mut grid, wires, &square, &prev)?;
+    let (rise, power) = heat(&mut grid, wires, &square, &prev, tile_k)?;
     for (i, (b, w)) in branches.iter_mut().zip(wires).enumerate() {
         b.i_rms_a = square[i].sqrt();
-        b.delta_t_k = rise[i];
+        b.delta_t_k = tile_k + rise[i];
         b.power_w = power[i];
         b.j_a_per_m2 = [b.i_avg_a.abs(), b.i_rms_a, b.i_peak_a].map(|x| x / w.area_m2);
         let [avg, rms, peak] = b.j_a_per_m2;
@@ -977,7 +993,7 @@ pub fn analyze_emir_self_heating(
             avg / w.j_avg_limit,
             rms / w.j_rms_limit,
             peak / w.j_peak_limit,
-            rise[i].max(b.transient_peak_k.unwrap_or(0.)) / w.max_delta_t_k,
+            b.delta_t_k.max(b.transient_peak_k.unwrap_or(0.)) / w.max_delta_t_k,
         ];
         if !all_finite(&b.utilization) || (b.i_peak_a > 0. && square[i] == 0.) {
             return Err(NonFinite);
@@ -1289,6 +1305,27 @@ mod heating {
     }
 
     #[test]
+    fn tile_bias_is_present_before_the_first_thermal_step() {
+        let run = |tile, current| {
+            let samples = [sample(0., current), sample(1., current)];
+            let thermal = [(0, 1, Branch { g: 1., c: 1. })];
+            analyze_emir_self_heating_at_tile(&[W], &samples, &thermal, tile, 1)
+        };
+        let hot = run(10., 1.).unwrap();
+        let b = &hot.branches[0];
+        // Unit conductance, heat capacity and time step. Only the local
+        // temperature increment contributes to the backward Euler history.
+        assert!((b.power_w - 1.1 / 0.99).abs() < 1e-12);
+        assert!((b.delta_t_k - 10. - b.power_w).abs() < 1e-12);
+        assert!((b.transient_peak_k.unwrap() - 10. - 1.1 / 1.99).abs() < 1e-12);
+        assert_eq!(run(10., 0.).unwrap().violators, [0]);
+        assert!(run(W.max_delta_t_k, 0.).unwrap().violators.is_empty());
+        for tile in [-1., f64::INFINITY, f64::NAN] {
+            assert_eq!(run(tile, 1.), Err(InvalidInput));
+        }
+    }
+
+    #[test]
     fn coupled_heat_capacity_matches_dense_backward_euler() {
         let wires = [W, EmirWire { branch_id: 1, ..W }];
         let thermal = [
@@ -1351,7 +1388,7 @@ mod heating {
         let mut grid = SaAmg::build(3, &edges, 1., 1).unwrap();
         // The differential mode of G + C has eigenvalue 5. Drive the
         // first pair to (-d, d) and set the scale with an independent wire.
-        let mut run = |d, hot| heat(&mut grid, &wires, &[0., 0., hot], &[0., 5. * d, 0.]);
+        let mut run = |d, hot| heat(&mut grid, &wires, &[0., 0., hot], &[0., 5. * d, 0.], 0.);
         for (d, hot) in [(5e-13, 0.), (5e-10, 1e3)] {
             let (rise, _) = run(d, hot).unwrap();
             assert_eq!(rise[0], 0.);

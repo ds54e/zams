@@ -1,7 +1,7 @@
 //! Check top-level four-state transport on the preprocessed design. For a
 //! DPI peer, a mask on an unrelated slot is not evidence for a crossing.
 use super::{
-    hierarchy::{definition, module_parts, modules, Words},
+    hierarchy::{definition, module_items, module_parts, modules, Words},
     inventory::Direction,
     sky130, BTreeSet, Backend, Map, Result,
 };
@@ -76,8 +76,11 @@ fn masked_slots(body: Words<'_>, map: &Map, inputs: &BTreeSet<&str>) -> Result<B
     let mut reads = BTreeSet::new();
     let mut sense = None;
     let mut drive = None;
-    for item in body.split(|w| *w == ";") {
-        if let ["assign", "zams_dpi", ":", ":", plane, "=", rhs @ ..] = item {
+    // Blocks such as initial ... end have no trailing semicolon. Locate the
+    // continuous assignment at module scope before slicing its expression.
+    for i in module_items(body) {
+        if let ["assign", "zams_dpi", ":", ":", plane, "=", tail @ ..] = &body[i..] {
+            let rhs = &tail[..super::boundary(tail, &[";"])];
             let previous = match *plane {
                 "sense_four_state" => sense.replace(rhs),
                 "drive_bval" => drive.replace(rhs),
@@ -87,6 +90,8 @@ fn masked_slots(body: Words<'_>, map: &Map, inputs: &BTreeSet<&str>) -> Result<B
                 return Err(format!("multiple {plane} masks").into());
             }
         }
+    }
+    for item in body.split(|w| *w == ";") {
         let Some(eq) = item.iter().position(|w| *w == "=") else {
             continue;
         };

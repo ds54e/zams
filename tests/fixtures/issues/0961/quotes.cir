@@ -1,0 +1,9 @@
+echo quotes
+V1 a 0 1
+R1 a 0 1k
+.control
+echo "a" and "b"
+echo say "hi"
+echo 1,"two" > o.txt
+.endc
+.end

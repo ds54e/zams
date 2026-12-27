@@ -59,6 +59,9 @@ pub struct Rlc {
 pub struct SprimModel {
     reduced: Rlc,
     stiffness: Columns,
+    // Projected DC transfer before rotating the Krylov basis. A singular
+    // DC solve need only fail sweeps which actually request DC.
+    dc: Option<Result<Vec<Z>>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -346,6 +349,47 @@ impl Rlc {
         Ok(out)
     }
 
+    fn project_ports(&self, v: &Columns) -> Result<Columns> {
+        let b_v: Columns = self
+            .b_v
+            .iter()
+            .map(|b| v.iter().map(|u| dot(u, b)).collect())
+            .collect();
+        for b in &b_v {
+            finite(b)?;
+        }
+        Ok(b_v)
+    }
+
+    // At DC only the row space of E matters: E v = 0 and Eᵀ i supplies
+    // the constraint forces. Split projection can leave almost redundant
+    // rows. Orthonormalize them before solving the reduced saddle system.
+    // A residual below sqrt(eps) contributes below roundoff to the Gram
+    // matrix. At nonzero frequency L couples the currents, so keep them all.
+    fn projected_dc(&self, v: &Columns, j: &Columns) -> Result<Vec<Z>> {
+        let incidence = project(&self.e, j, v, false)?;
+        let mut rows = Vec::new();
+        for i in 0..incidence.dim() {
+            let row = (0..v.len()).map(|k| incidence.get(i, k)).collect();
+            append(&mut rows, row, f64::EPSILON.sqrt())?;
+        }
+        let mut e = Matrix::new(rows.len());
+        for (i, row) in rows.into_iter().enumerate() {
+            for (k, value) in row.into_iter().enumerate() {
+                e.add(i, k, value);
+            }
+        }
+        // The DC pencil omits both dynamic blocks.
+        let dc = Rlc {
+            g: project(&self.g, v, v, true)?,
+            c: Matrix::new(v.len()),
+            l: Matrix::new(e.dim()),
+            e,
+            b_v: self.project_ports(v)?,
+        };
+        Ok(dc.sweep(&[0.])?.remove(0))
+    }
+
     /// Each (nonnegative real shift, positive block count) generates a
     /// local Arnoldi space. A column is deflated when its residual norm
     /// is below `tol_deflate` times its starting norm.
@@ -394,6 +438,11 @@ impl Rlc {
         if v.is_empty() {
             return Err(Numerical);
         }
+        // Evaluate the zero-shift interpolation in its original coordinates.
+        // Mixing the DC voltage with high-conductance directions in the C
+        // eigenspace can lose the last digits of an open port's impedance.
+        let dc = (!j.is_empty() && points.iter().any(|&(s, _)| s == 0.))
+            .then(|| self.projected_dc(&v, &j));
         // Keep every voltage direction, including the nullspace of C.
         // Using V Q_c for G, E and Bv leaves C exactly diagonal.
         let (c, q) = psd_modes(&project(&self.c, &v, &v, true)?)?;
@@ -415,14 +464,7 @@ impl Rlc {
             .map(|i| q.iter().map(|u| u[i]).collect())
             .collect();
         let g = project(&d, &qt, &qt, true)?;
-        let b_v: Columns = self
-            .b_v
-            .iter()
-            .map(|b| v.iter().map(|u| dot(u, b)).collect())
-            .collect();
-        for b in &b_v {
-            finite(b)?;
-        }
+        let b_v = self.project_ports(&v)?;
         let reduced = Rlc {
             g,
             c,
@@ -431,7 +473,11 @@ impl Rlc {
             b_v,
         };
         let stiffness = reduced.stiffness()?;
-        Ok(SprimModel { reduced, stiffness })
+        Ok(SprimModel {
+            reduced,
+            stiffness,
+            dc,
+        })
     }
 
     // L = RᵀR. Form the Gram matrix of R⁻ᵀE once, without inverting L.
@@ -561,7 +607,15 @@ impl SprimModel {
         let mut out = Vec::with_capacity(omega.len());
         let mut coupled = Vec::new();
         for &w in omega {
-            if w == 0. || k * f64::EPSILON.sqrt() > w.abs() * (g + w.abs() * c) {
+            if w == 0. {
+                if let Some(dc) = &self.dc {
+                    out.push(dc.clone()?);
+                } else {
+                    out.extend(a.sweep(&[w])?);
+                }
+                continue;
+            }
+            if k * f64::EPSILON.sqrt() > w.abs() * (g + w.abs() * c) {
                 out.extend(a.sweep(&[w])?);
                 continue;
             }

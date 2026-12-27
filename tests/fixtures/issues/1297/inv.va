@@ -1,0 +1,7 @@
+`include "disciplines.vams"
+module inv(i,o,g);
+  inout i,o,g;
+  electrical i,o,g;
+  parameter real vdd=1.8;
+  analog V(o,g) <+ (V(i,g) > vdd/2 ? 0 : vdd);
+endmodule

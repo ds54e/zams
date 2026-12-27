@@ -704,7 +704,8 @@ impl StiffIslands {
 
 impl Circuit {
     /// Enable backward Euler pseudo-time recovery after nested DC fails.
-    /// Disabled by default. This does not change the ordinary portfolio.
+    /// When releasing a transient to DC, try charge continuation before
+    /// shunting storage nodes. Disabled by default.
     pub fn set_implicit_ptc(&mut self, enabled: bool) {
         self.implicit_ptc = enabled;
     }
@@ -1566,6 +1567,32 @@ impl Circuit {
         }
     }
 
+    // Replacing two KCL rows in the same ideal voltage-source component
+    // leaves a branch current undetermined. Keep all guesses, but hold at
+    // most one node per floating component and none on a driven rail.
+    pub(super) fn nodeset_clamps(&self) -> &[(Node, f64)] {
+        let core = &self.core;
+        if core.nodeset.is_empty() || core.kvl.is_empty() {
+            return &core.nodeset;
+        }
+        core.plans.nodeset_clamps.get_or_init(|| {
+            let ground = core.init.len();
+            let mut sets = circuit_components::Components::new(ground + 1);
+            for (law, _) in self.startup_voltage_sources() {
+                let (_, _, p, n, _) = core.linear_branches[law.voltage_term];
+                sets.join(p.0.min(ground), n.0.min(ground));
+            }
+            let mut hints = Vec::new();
+            for &(node, value) in &core.nodeset {
+                if sets.root(node.0) != sets.root(ground) {
+                    sets.join(ground, node.0);
+                    hints.push((node, value));
+                }
+            }
+            hints
+        })
+    }
+
     pub(super) fn cold_dc_seed(
         &self,
         t: f64,
@@ -1710,17 +1737,18 @@ impl Circuit {
         // Let internal nodes settle with the hinted voltages held. Only
         // the released solve below may supply the operating point. A hint
         // conflicting with an ideal source can make this trial singular.
-        if terms.cold_init && !self.core.nodeset.is_empty() && self.traits().nonlinear() {
-            let trial = self.dc_newton(
-                t,
-                cold.as_deref().unwrap_or(guess),
-                backend,
-                DcTerms {
-                    clamp_nodeset: true,
-                    ..terms
-                },
-                stop,
-            );
+        if terms.cold_init && self.traits().nonlinear() && !self.nodeset_clamps().is_empty() {
+            let seed = cold.as_deref().unwrap_or(guess);
+            let held = DcTerms {
+                clamp_nodeset: true,
+                ..terms
+            };
+            // A saturated device can have zero output conductance at the
+            // first tangent. Retain the hints throughout Gmin recovery.
+            let trial = match self.dc_newton(t, seed, backend, held, stop) {
+                Err(e) if !is_fatal_osdi_error(&e) => search.warm_start(seed, held),
+                result => result,
+            };
             self.native_restore(history)?;
             match trial {
                 Ok(x) => cold = Some(x),
@@ -1824,6 +1852,36 @@ impl Circuit {
         self.native_restore(history)?;
         if !self.traits().nonlinear() {
             return Err(self.diagnose_dc_failure(t, terms, cause));
+        }
+        // A grounded Gmin ladder can erase the state selected by a clock
+        // pulse. First hold the sources at their final values and let the
+        // transient charge relax. Verify the clean DC equations on release.
+        if search.continuing_transient() {
+            for stage in [3, 7, 1] {
+                let trial = match stage {
+                    3 => self.record_stage("pta", || {
+                        let seed = search.pta(guess, 1e-10)?;
+                        search.newton(&seed, terms)
+                    }),
+                    7 => self.record_stage("implicit_ptc", || search.implicit_ptc(guess)),
+                    // Weakly conducting internal nodes may still need
+                    // regularization. Start at the release end of the
+                    // ladder to avoid overwhelming the latch feedback.
+                    _ => self.record_stage("gmin", || {
+                        DcSearch::with_history(self, t, backend, terms, stop, history.clone())
+                            .gmin(guess, GMIN_RELEASE)
+                    }),
+                };
+                search.resume()?;
+                match trial {
+                    Err(e) if is_fatal_osdi_error(&e) => return Err(e),
+                    Ok(root) if self.dc_balanced(t, &root, terms)? => {
+                        self.workspace.lock().unwrap().dc_stats.stage = stage;
+                        return Ok(root);
+                    }
+                    _ => search.resume()?,
+                }
+            }
         }
         let cold_sweep = terms.cold_init && terms.swept.is_some() && self.traits().osdi;
         let terms = DcTerms {
@@ -2954,6 +3012,16 @@ impl<'a> DcSearch<'a> {
         true
     }
 
+    fn continuing_transient(&self) -> bool {
+        self.circuit.implicit_ptc
+            && self.circuit.run_inputs.is_some()
+            && self.t > 0.
+            && !self.terms.cold_init
+            && self.terms.clean()
+            && self.terms.swept.is_none()
+            && self.terms.swept2.is_none()
+    }
+
     fn implicit_ptc(&self, seed: &[f64]) -> Result<Vec<f64>> {
         let mut x = seed.to_vec();
         let mut q = self.circuit.charges_at(self.t, &x)?;
@@ -2963,9 +3031,25 @@ impl<'a> DcSearch<'a> {
                 Ok((next, charge, iters)) => {
                     x = next;
                     q = charge;
-                    let (r, scale) = self.sample(&x)?;
-                    if self.circuit.search_balanced(&r, &scale) {
-                        let root = self.newton(&x, self.terms)?;
+                    // A weak storage node can still be moving when
+                    // its current drops below ABSTOL. Probe the clean
+                    // endpoint from each accepted continuation step.
+                    let root = if self.continuing_transient() {
+                        self.try_endpoint(
+                            &x,
+                            DcTerms {
+                                watchdog: Watchdog::Disabled,
+                                ..self.terms
+                            },
+                        )?
+                    } else {
+                        let (r, scale) = self.sample(&x)?;
+                        self.circuit
+                            .search_balanced(&r, &scale)
+                            .then(|| self.newton(&x, self.terms))
+                            .transpose()?
+                    };
+                    if let Some(root) = root {
                         let j = self.tangent(&root)?;
                         if !self.stable_feedback(&j) {
                             return Err(error("unstable differential mode after PTC"));

@@ -237,8 +237,9 @@ impl Aclr {
     }
 }
 
-/// Equal-width half-open channels centered at 0 and ±offset_hz. Both
-/// dimensions must be whole bins, with no overlap or Nyquist wrap.
+/// Equal-width channels centered at 0 and ±offset_hz. Both dimensions must
+/// be whole bins, with no overlap or Nyquist wrap. A bin centered exactly
+/// on a channel edge contributes half its power to that channel.
 pub fn aclr(power: &[f64], df_hz: f64, bandwidth_hz: f64, offset_hz: f64) -> Measurement<Aclr> {
     validate_power(power, df_hz)?;
     let n = power.len();
@@ -261,7 +262,20 @@ pub fn aclr(power: &[f64], df_hz: f64, bandwidth_hz: f64, offset_hz: f64) -> Mea
         return Err(InvalidChannel);
     }
     let start = n / 2 - width / 2;
-    let channel = |i: usize| integrate(&power[i..i + width]);
+    let channel = |i: usize| {
+        let end = i + width;
+        if width % 2 == 1 {
+            return integrate(&power[i..end]);
+        }
+        // The two Nyquist endpoints represent the same FFT bin.
+        let mut sum = Sum::default();
+        sum.add(0.5 * power[i]);
+        for &p in &power[i + 1..end] {
+            sum.add(p);
+        }
+        sum.add(0.5 * power[end % n]);
+        finite(sum.value())
+    };
     let main_power = channel(start)?;
     if main_power == 0. {
         return Err(ZeroMainPower);

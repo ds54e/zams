@@ -353,6 +353,7 @@ impl Pulses {
 struct Pin {
     direction: Option<Direction>,
     value: Option<Value>,
+    level: Option<char>,
     edge: Option<PhysTime>,
 }
 
@@ -372,11 +373,18 @@ impl Pin {
         {
             return Err(format!("event direction changed for {name}").into());
         }
-        if self.value == Some(e.value) {
-            return Ok(());
-        }
-        if let (Some(Value::Bit(old @ ('0' | '1'))), Value::Bit('0' | '1')) = (self.value, e.value)
-        {
+        // Keep X in the trace and sample check. A receiver crossing the
+        // threshold band completes an edge only at the opposite known level.
+        self.value = Some(e.value);
+        let level = match e.value {
+            Value::Bit('x') if e.direction == Direction::A2d => return Ok(()),
+            Value::Bit(bit @ ('0' | '1')) => Some(bit),
+            _ => None,
+        };
+        if let (Some(old), Some(new)) = (self.level, level) {
+            if old == new {
+                return Ok(());
+            }
             if let (Some(start), Some(limit)) = (self.edge, limit) {
                 let width = PhysTime(e.at.0 - start.0);
                 pulses.narrowest = Some(pulses.narrowest.map_or(width, |v| v.min(width)));
@@ -392,7 +400,7 @@ impl Pin {
         } else {
             self.edge = None;
         }
-        self.value = Some(e.value);
+        self.level = level;
         Ok(())
     }
 }
@@ -827,21 +835,31 @@ pub(super) fn export_with_layout(
     };
     let mut next = events.next(&signals.pins)?;
     let mut previous = None;
+    let mut after_edge = false;
     let mut first = 0;
     while first < r.rows() {
         let end = r
             .block_end(first)
             .min(first + ((1 << 20) / signals.read.len()).max(1) as u64);
+        // Look ahead one timestamp so a pair split across storage blocks
+        // consumes its coincident events only on the settled row.
         let batch = signals
             .read
             .iter()
-            .map(|&c| r.samples(c, first..end))
+            .map(|&c| {
+                let extra = u64::from(c == signals.read[0] && end < r.rows());
+                r.samples(c, first..end + extra)
+            })
             .collect::<std::io::Result<Vec<_>>>()?;
-        for (i, &sec) in batch[0].iter().enumerate() {
+        for (i, &sec) in batch[0][..(end - first) as usize].iter().enumerate() {
             let at = sample_time(sec, quantum)?;
-            if previous.map_or(at != PhysTime(0), |p| at <= p) {
-                return Err("cosim row times must start at zero and increase".into());
+            let before_edge = batch[0].get(i + 1) == Some(&sec);
+            if (!after_edge && previous.map_or(at != PhysTime(0), |p| at <= p))
+                || (before_edge && (after_edge || at.0 == 0 || !at.0.is_multiple_of(ONE_TICK)))
+            {
+                return Err("cosim row times must start at zero and increase except for paired exchange samples".into());
             }
+            after_edge = before_edge;
             // Before consuming intervening edges, anchor the last flat voltage
             // sample before a slope. A boundary event is never a voltage sample.
             if let (Some(prev), Some(t)) = (previous, trace.as_mut()) {
@@ -852,7 +870,10 @@ pub(super) fn export_with_layout(
                 }
             }
             previous = Some(at);
-            while let Some(event) = next.as_ref().filter(|e| e.at <= at) {
+            while let Some(event) = next
+                .as_ref()
+                .filter(|e| e.at < at || (!before_edge && e.at == at))
+            {
                 signals.event(event, limit, &mut trace)?;
                 next = events.next(&signals.pins)?;
             }

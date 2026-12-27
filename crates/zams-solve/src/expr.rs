@@ -9,6 +9,57 @@ pub fn identifier_len(s: &str) -> usize {
         .count()
 }
 
+// Probe arguments are node or branch names, even when they look like quantities.
+pub fn identifier_or_probe_len(s: &str) -> usize {
+    let n = identifier_len(s);
+    let tail = s[n..].trim_start_matches([' ', '\t']);
+    const PROBES: &[&str] = &[
+        "v", "i", "vr", "vi", "vm", "vp", "vdb", "vph", "ir", "ii", "im", "ip", "idb", "iph",
+    ];
+    if !tail.starts_with('(') || !PROBES.iter().any(|name| s[..n].eq_ignore_ascii_case(name)) {
+        return n;
+    }
+    let mut depth = 0;
+    for (i, byte) in tail.bytes().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' if depth == 1 => return s.len() - tail.len() + i + 1,
+            b')' => depth -= 1,
+            _ => (),
+        }
+    }
+    n
+}
+
+// Search expression operands without mistaking units, function names,
+// option keys or the nodes in V(...) and I(...) for parameters.
+pub fn references_name(rest: &str, name: &str) -> bool {
+    name_offset(rest, name).is_some()
+}
+
+pub fn name_offset(text: &str, name: &str) -> Option<usize> {
+    let mut rest = text;
+    while let Some(ch) = rest.chars().next() {
+        let n = if ch.is_ascii_digit() || ch == '.' {
+            numeric_token_len(rest)
+        } else if ch.is_ascii_alphabetic() || ch == '_' {
+            let n = identifier_or_probe_len(rest);
+            let tail = rest[n..].trim_start();
+            if rest[..n].eq_ignore_ascii_case(name)
+                && !tail.starts_with('(')
+                && (!tail.starts_with('=') || tail.starts_with("=="))
+            {
+                return Some(text.len() - rest.len());
+            }
+            n
+        } else {
+            ch.len_utf8()
+        };
+        rest = &rest[n..];
+    }
+    None
+}
+
 pub fn take(rest: &mut &str, token: &str) -> bool {
     *rest = rest.trim_start();
     let Some(tail) = rest.strip_prefix(token) else {

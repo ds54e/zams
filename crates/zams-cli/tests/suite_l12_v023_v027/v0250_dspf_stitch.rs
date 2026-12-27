@@ -465,3 +465,468 @@ r2 y r2:n 1k
         }
     }
 }
+
+#[test]
+fn mos_mismatch_survives_geometry_only_extraction() {
+    let deck = DECK
+        .replace(".model", ".param dv=agauss(0,20m,1)\n.model")
+        .replace("l=1u", "l=1u delvto={dv}");
+    let layout = DSPF.replace("100 $l=2u", "1");
+    let c = Case::new(&deck);
+    c.write("x.dspf", &layout);
+    let args = [
+        "mc",
+        "d.sp",
+        "--analysis",
+        "op",
+        "--runs",
+        "400",
+        "--seed",
+        "1",
+        "--probe",
+        "v(y)",
+        "--spec",
+        "v(y) < 0.66",
+        "--min-yield",
+        "95",
+    ];
+    let reference = c.run(&args, 1);
+    let flag = c.run(&[&args[..], &DC[4..]].concat(), 1);
+    c.write(
+        "d.sp",
+        &deck.replace("x1 a", ".dspf_include \"x.dspf\" cell=inv\nx1 a"),
+    );
+    let card = c.run(&args, 1);
+    c.write(
+        "x.dspf",
+        &layout
+            .replace("w=2u", "w=1u")
+            .replace(".ends", "M1@2 y a 0 0 n w=1u l=1u\n.ends"),
+    );
+    let fingers = c.run(&args, 1);
+    let sigma = rows(&reference)[0].at(2);
+    assert!((0.02..0.03).contains(&sigma));
+    for result in [flag, card, fingers] {
+        assert!((rows(&result)[0].at(2) - sigma).abs() < 1e-5);
+        assert_eq!(
+            result["checks"].array()[0]["value"].number(),
+            reference["checks"].array()[0]["value"].number()
+        );
+    }
+    // An inline draw would be resampled independently for each finger.
+    c.write("d.sp", &deck.replace("{dv}", "{agauss(0,20m,1)}"));
+    let bad = c.run(DC, 3);
+    let d = &bad["diagnostics"].array()[0];
+    assert_eq!(d["code"].string(), "STITCH-005");
+    assert!(d["message"].string().contains("delvto"));
+}
+
+#[test]
+fn mos_electrical_parameters_are_inherited_and_conflicts_are_named() {
+    let deck = DECK.replace("vto=0.4", "vto=0.4 rsh=100");
+    let c = Case::new(&deck);
+    for param in ["delvto=50m", "temp=100", "dtemp=70", "nrd=5 nrs=5"] {
+        let values = format!("l=1u {param}");
+        c.write("d.sp", &deck.replace("l=1u", &values));
+        c.write("x.dspf", &DSPF.replace("l=1u", &values));
+        let explicit = rows(&c.run(DC, 0))[0].at(0);
+        c.write("x.dspf", DSPF);
+        assert_eq!(rows(&c.run(DC, 0))[0].at(0), explicit, "{param}");
+        let key = param.split_once('=').unwrap().0;
+        c.write("x.dspf", &DSPF.replace("l=1u", &format!("l=1u {key}=1")));
+        let bad = c.run(DC, 3);
+        let d = &bad["diagnostics"].array()[0];
+        assert_eq!(d["code"].string(), "STITCH-005");
+        assert!(d["message"].string().contains(key));
+    }
+    c.write(
+        "d.sp",
+        &deck.replace("l=1u", "l=1u ad=1p as=1p pd=1u ps=1u"),
+    );
+    c.write(
+        "x.dspf",
+        &DSPF.replace("l=1u", "l=1u ad=2p as=2p pd=2u ps=2u"),
+    );
+    c.run(DC, 0);
+}
+
+#[test]
+fn cosim_and_mc_apply_the_same_stitch_as_the_include_card() {
+    const HOST: &str = include_str!("../../../../tests/fixtures/issues/1321/host.sp");
+    const CELL: &str = include_str!("../../../../tests/fixtures/issues/1321/cell.dspf");
+    let c = Case::new(HOST);
+    c.write("cell.dspf", CELL);
+    c.write(
+        "dut.sv",
+        include_str!("../../../../tests/fixtures/issues/1321/dut.sv"),
+    );
+    c.write(
+        "map.json",
+        include_str!("../../../../tests/fixtures/issues/1321/map.json"),
+    );
+    let common = [
+        "--sv",
+        "dut.sv",
+        "--top",
+        "dut",
+        "--connect",
+        "map.json",
+        "--probe",
+        "v(s)",
+        "--digital-backend",
+        "icarus",
+    ];
+    let solo = ["cosim", "d.sp", "--no-wave"];
+    let mc = ["mc", "d.sp", "--analysis", "cosim", "--runs", "2"];
+    for args in [&solo[..], &mc[..]] {
+        fails(
+            &c,
+            &[args, &common, &["--dspf", "missing.dspf"]].concat(),
+            7,
+        );
+        c.run(&[args, &common, &["--collapse-shorts"]].concat(), 3);
+    }
+    if std::process::Command::new("iverilog")
+        .arg("-V")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let run = |args: &[&str], extra: &[&str]| c.run(&[args, &common, extra].concat(), 0);
+    let flag = ["--dspf", "cell.dspf"];
+    let bare = run(&solo, &[]);
+    let stitched = run(&solo, &flag);
+    let batch = run(&mc, &flag);
+    c.write(
+        "short.dspf",
+        &CELL.replace("Rw1 a", "Rw0 a mid 0.1u\nRw1 mid"),
+    );
+    let collapsed = run(&solo, &["--dspf", "short.dspf", "--collapse-shorts"]);
+    assert_eq!(collapsed["summary"]["collapsed_count"].number(), 1.);
+    c.write(
+        "d.sp",
+        &HOST.replace(".tran", ".dspf_include \"cell.dspf\" cell=cell\n.tran"),
+    );
+    let include = run(&solo, &[]);
+    let hash = "committed_trajectory_hash";
+    let expected = include["summary"][hash].string();
+    assert_ne!(bare["summary"][hash].string(), expected);
+    assert_eq!(stitched["summary"][hash].string(), expected);
+    assert_eq!(collapsed["summary"][hash].string(), expected);
+    assert_eq!(rows(&batch).len(), 2);
+    for row in rows(&batch) {
+        assert!((row.at(2) - (1. - (-1_f64).exp())).abs() < 0.005);
+        assert_eq!(row.array()[3].string(), expected);
+    }
+}
+
+#[test]
+fn stitch_only_restricts_conditions_that_can_change_the_target() {
+    let c = Case::new(DECK);
+    c.write("x.dspf", DSPF);
+    let expected = rows(&c.run(DC, 0))[0].at(0);
+    let include = ".dspf_include \"x.dspf\" cell=inv inst=x1";
+    for other in [
+        ".subckt other p q\n.param k=1\n.if (k>0)\nR1 p q 1k\n.else\nR1 p q 2k\n.endif\n.ends",
+        ".param k=1\n.if (k>0)\n.if (k<2)\n.param z=1\n.endif\n.endif",
+    ] {
+        let deck = DECK.replace(".subckt inv", &format!("{other}\n.subckt inv"));
+        c.write("d.sp", &deck);
+        assert_eq!(rows(&c.run(DC, 0))[0].at(0), expected);
+        c.write("d.sp", &deck.replace("x1 a", &format!("{include}\nx1 a")));
+        assert_eq!(rows(&c.run(&DC[..4], 0))[0].at(0), expected);
+    }
+    for deck in [
+        DECK.replace(".subckt inv", ".if 1\n.subckt inv")
+            .replace(".ends", ".ends\n.endif"),
+        DECK.replace("m1 y", ".if 1\nm1 y")
+            .replace(".ends", ".endif\n.ends"),
+        DECK.replace("x1 a y inv", ".if 1\nx1 a y inv\n.endif"),
+    ] {
+        c.write("d.sp", &deck);
+        fails(&c, DC, 1);
+        c.write(
+            "d.sp",
+            &deck.replace(".model", &format!("{include}\n.model")),
+        );
+        fails(&c, &DC[..4], 1);
+    }
+}
+
+#[test]
+fn x_taps_accept_formals_or_positions_without_rebinding_other_pins() {
+    let c = Case::new("");
+    for (first, last, p, n) in [
+        ("a", "b", "a", "b"),
+        ("a", "b", "1", "2"),
+        ("n", "p", "n", "p"),
+        ("2", "1", "2", "1"),
+        ("a", "gnd", "a", "gnd"),
+        ("a", "gnd", "1", "2"),
+    ] {
+        let master = format!(".subckt rpoly {first} {last}\nR1 {first} {last} 1k\n.ends");
+        let body = format!("* resistor cell\nV1 i 0 1\nRL o 0 1k\n{master}");
+        let deck = format!("{body}\nXc i o amp\n.subckt amp i o\nX1 i o rpoly\n.ends\n.end");
+        let dspf = format!(
+            "*|DSPF 1.3
+.SUBCKT amp i o
+*|NET i 0
+*|P (i I)
+*|I (X1:{p} X1 {p} B)
+R1 i X1:{p} 100
+*|NET o 0
+*|P (o O)
+*|I (X1:{n} X1 {n} B)
+R2 X1:{n} o 100
+*|INSTANCE_SECTION
+X1 X1:{p} X1:{n} rpoly
+.ENDS"
+        );
+        c.write("x.dspf", &dspf);
+        let dc = ["dc", "d.sp", "--probe", "v(o)"];
+        c.write("d.sp", &deck);
+        let args = [&dc[..], &DC[4..]].concat();
+        let flat_args = [&dc[..], &["--parasitics", "x.dspf"]].concat();
+        let flat_deck = format!("{body}\nX1 i o rpoly\n.end");
+        if last == "gnd" {
+            fails(&c, &args, 6);
+            c.write("d.sp", &flat_deck);
+            c.run(&flat_args, 3);
+            continue;
+        }
+        let stitched = rows(&c.run(&args, 0))[0].at(0);
+        assert!((stitched - 1. / 2.2).abs() < 1e-12);
+        c.write("d.sp", &flat_deck);
+        let flat = c.run(&flat_args, 0);
+        assert_eq!(rows(&flat)[0].at(0), stitched);
+        c.write("d.sp", &deck);
+        c.write(
+            "x.dspf",
+            &dspf.replace(&format!("X1 {p} B"), &format!("X1 {n} B")),
+        );
+        fails(&c, &args, 6);
+    }
+}
+
+#[test]
+fn known_dspf_metadata_is_inert_but_unknown_delimiters_still_fail() {
+    let c = Case::new(DECK);
+    c.write("x.dspf", DSPF);
+    let expected = rows(&c.run(DC, 0))[0].at(0);
+    let headers = "*|OPERATING_TEMPERATURE 25\n*|DeviceFingerDelim \"@\"\n*|DELIMITER \":\"";
+    c.write(
+        "x.dspf",
+        &DSPF.replace(".subckt", &format!("{headers}\n.subckt")),
+    );
+    assert_eq!(rows(&c.run(DC, 0))[0].at(0), expected);
+    for unsupported in [
+        "*|DELIMITER \"!\"",
+        "*|DeviceFingerDelim \"%\"",
+        "*|UNKNOWN",
+    ] {
+        c.write("x.dspf", &format!("{unsupported}\n{DSPF}"));
+        let err = c.run(DC, 3);
+        let d = &err["diagnostics"].array()[0];
+        assert_eq!(d["code"].string(), "STITCH-007");
+        assert!(d["message"].string().contains(unsupported));
+    }
+}
+
+#[test]
+fn wrapped_dspf_branches_keep_geometry_and_first_line_across_importers() {
+    let c = Case::new("divider\nV1 vdd 0 1\nRl load 0 1k\n.tran 1n 10n\n.end");
+    c.write(
+        "limits.toml",
+        "[M1]\navg=\"2 mA/um\"\nrms=\"2 mA/um\"\npeak=\"2 mA/um\"",
+    );
+    for r in [
+        "R1 vdd load 1k\n+ W=1u layer=M1",
+        "R1 vdd load\n+ 1k W=1u layer=M1",
+        "R1 vdd\n* comment\n+ load 1k$ comment\n + W=1u\n+ layer=M1",
+    ] {
+        c.write(
+            "x.dspf",
+            &format!("*|DSPF 1.3\n*|NET vdd 0\n{r}\nC1 load 0\n+ 1p"),
+        );
+        let layout = ["--parasitics", "x.dspf"];
+        let dc = c.run(
+            &[&["dc", "d.sp", "--probe", "v(load)"][..], &layout].concat(),
+            0,
+        );
+        assert_eq!(rows(&dc)[0].at(0), 0.5);
+        let rc = c.run(&["pdk", "rc", "--netlist", "x.dspf"], 0);
+        assert!(rc["summary"]["text"]
+            .string()
+            .contains("resistors=1 capacitors=1"));
+        let emir = c.run(
+            &[
+                &["emir", "d.sp", "--pad", "vdd", "--limits", "limits.toml"][..],
+                &layout,
+            ]
+            .concat(),
+            0,
+        );
+        let seg = &emir["summary"]["segments"].array()[0];
+        assert_eq!(seg["line"].number(), 3.);
+        assert_eq!(seg["width_m"].number(), 1e-6);
+        assert_eq!(seg["layer"].string(), "M1");
+    }
+    for bad in [
+        "+ 1k",
+        "R1 vdd load 1k\n+ W=1u W=2u",
+        "R1 vdd load\n*|NET load 0\n+ 1k",
+    ] {
+        c.write("x.dspf", &format!("*|NET vdd 0\n{bad}"));
+        c.run(&["pdk", "rc", "--netlist", "x.dspf"], 3);
+    }
+}
+
+#[test]
+fn issue_1272_short_contraction_keeps_unannotated_internal_nodes() {
+    let c = Case::new(
+        "* divider
+V1 in 0 1
+X1 out cell
+R2 out 0 1k
+.subckt cell o
+R1 mid o 1k
+R3 mid 0 1k
+.ends
+.op
+.end",
+    );
+    c.write(
+        "wire.dspf",
+        "*|DSPF 1.3\n*|DIVIDER .\n*|NET in 0\nR1 in x1.mid 0.5u",
+    );
+    c.write(
+        "wire.spef",
+        "*SPEF \"IEEE 1481-1998\"
+*DIVIDER .
+*DELIMITER :
+*R_UNIT 1 OHM
+*C_UNIT 1 PF
+*D_NET in 0
+*RES
+1 in in:1 5e-7
+2 in:1 X1.MID 4e-7
+*END",
+    );
+    for (file, count) in [("wire.dspf", 0.), ("wire.spef", 1.)] {
+        let out = c.run(
+            &["op", "d.sp", "--parasitics", file, "--collapse-shorts"],
+            0,
+        );
+        let row = &rows(&out)[0];
+        assert!((row.at(1) - 0.5).abs() < 1e-8, "{out:?}");
+        assert!((row.at(2) - 1.).abs() < 1e-8);
+        assert!((row.at(3) + 0.0015).abs() < 1e-10);
+        assert_eq!(out["summary"]["collapsed_count"].number(), count);
+    }
+}
+
+#[test]
+fn stitched_dspf_ignores_initial_bom_and_device_comment_tails() {
+    let deck = include_str!("../../../../tests/fixtures/issues/1323/top.sp");
+    let clean = include_str!("../../../../tests/fixtures/issues/1323/clean.dspf");
+    let c = Case::new(deck);
+    let base = ["dc", "d.sp", "--probe", "v(out)"];
+    let args = [&base[..], &["--dspf", "amp.dspf"]].concat();
+    c.write("amp.dspf", clean);
+    let reference = rows(&c.run(&args, 0))[0].at(0);
+    assert!((reference - 0.19096289).abs() < 1e-8);
+    let check = |args: &[&str]| assert_eq!(rows(&c.run(args, 0))[0].at(0), reference);
+    let sim = [
+        "sim", "d.sp", "--probe", "v(out)", "--dspf", "amp.dspf", "-o", "out.csv",
+    ];
+    c.run(&sim, 0);
+    let wave = || std::fs::read(c.0.join("out.csv")).unwrap();
+    let plain = wave();
+    c.write("amp.dspf", &format!("\u{feff}{clean}"));
+    c.run(&sim, 0);
+    assert_eq!(wave(), plain);
+    let include = deck.replace(".op", ".dspf_include \"amp.dspf\" cell=amp\n.op");
+    for comment in ["$X=1.0 $Y=2.0", "$ first finger", "; poly"] {
+        let data = clean
+            .replace("w=2u l=1u", &format!("w=2u {comment}\n+ l=1u {comment}"))
+            .replace(" 10k", &format!(" 10k {comment}"));
+        c.write("amp.dspf", &data);
+        c.write("d.sp", deck);
+        check(&args);
+        c.write("d.sp", &include);
+        check(&base);
+        c.write("amp.dspf", &data.replace("l=1u", "l=3u"));
+        fails(&c, &base, 5);
+    }
+    // A dollar within a device name is part of the name.
+    c.write("d.sp", &deck.replace("M1 ", "M$1 "));
+    c.write(
+        "amp.dspf",
+        &clean.replace("M1 ", "M$1 ").replace("l=1u", "l=1u $X=1"),
+    );
+    check(&args);
+}
+
+#[test]
+fn mos_terminal_aliases_bind_the_original_taps_in_dspf_and_spef() {
+    let flat = include_str!("../../../../tests/fixtures/issues/1326/flat.sp");
+    let cell = include_str!("../../../../tests/fixtures/issues/1326/cell.sp");
+    let layout = include_str!("../../../../tests/fixtures/issues/1326/cell.dspf");
+    let c = Case::new(flat);
+    let check = |args: &[&str]| {
+        let out = c.run(args, 0);
+        let row = &rows(&out)[0];
+        // 10k load and 100 ohms between the source tap and the load.
+        assert!((row.at(0) - 0.18993372323).abs() < 1e-9);
+        assert!((row.at(1) - 1.01 * row.at(0)).abs() < 1e-9);
+        assert!(row.at(2).abs() < 1e-9);
+    };
+    for (file, data) in [
+        (
+            "flat.dspf",
+            include_str!("../../../../tests/fixtures/issues/1326/flat.dspf"),
+        ),
+        (
+            "flat.spef",
+            include_str!("../../../../tests/fixtures/issues/1326/flat.spef"),
+        ),
+    ] {
+        c.write(file, data);
+        check(&[
+            "dc",
+            "d.sp",
+            "--parasitics",
+            file,
+            "--probe",
+            "v(out),v(m1:src),v(m1:bulk)",
+        ]);
+        c.write(file, &data.replace("DRN", "DRAIN").replace("SRC", "SOURCE"));
+        check(&[
+            "dc",
+            "d.sp",
+            "--parasitics",
+            file,
+            "--probe",
+            "v(out),v(m1:source),v(m1:bulk)",
+        ]);
+    }
+    let base = ["dc", "d.sp", "--probe", "v(out),v(x1.m1:src),v(x1.m1:bulk)"];
+    let args = [&base[..], &["--dspf", "cell.dspf"]].concat();
+    c.write("d.sp", cell);
+    c.write("cell.dspf", layout);
+    check(&args);
+    c.write(
+        "cell.dspf",
+        &layout
+            .replace(" DRN ", " DRAIN ")
+            .replace(" SRC ", " SOURCE "),
+    );
+    c.write(
+        "d.sp",
+        &cell.replace(".op", ".dspf_include \"cell.dspf\" cell=amp\n.op"),
+    );
+    check(&base);
+    c.write("cell.dspf", &layout.replace(" DRN ", " SRC "));
+    fails(&c, &base, 6);
+}

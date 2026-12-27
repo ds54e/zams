@@ -190,6 +190,7 @@ impl Circuit {
         }
         local.hb_instantaneous();
         let bias = orbit.harmonics[0].iter().map(|z| z.re).collect::<Vec<_>>();
+        local.hb_check_osdi_time(f1.min(f2), |i| bias[i])?;
         let tangent = local.transient_jacobians(0., &bias)?;
         let pattern = super::super::CscPattern::from_matrix(&tangent.0)?.pattern;
         let workers = local.into_phase_workers(worker_limit)?;

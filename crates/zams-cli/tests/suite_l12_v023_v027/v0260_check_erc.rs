@@ -401,3 +401,197 @@ fn standalone_slew_and_capacitance_sample_short_pulses() {
         assert!(d["summary"]["max_step"].number() <= 2.5e-12);
     }
 }
+
+#[test]
+fn nodecap_reduces_derivative_rows_at_each_bias() {
+    let deck = include_str!("../../../../tests/fixtures/issues/1304/law.sp");
+    let run = |deck: &str, limit, value, exit| {
+        Fixture::new(deck).deterministic(
+            &[
+                "check",
+                "--erc",
+                "test.sp",
+                "--rules",
+                "dyn_nodecap",
+                "--node",
+                "b",
+                limit,
+                value,
+            ],
+            exit,
+        )
+    };
+    let law = "C2 b 0 c='1p*(1+v(b))'";
+    for card in [law, "C2 b 0 q='1p*(v(b)+v(b)*v(b)/2)'"] {
+        let deck = deck.replace(law, card);
+        let initial = run(&deck, "--cap-max", "0.9p", 1);
+        let hit = &initial["checks"].array()[1];
+        assert_eq!(hit["t_s"].number(), 0.);
+        assert_eq!(hit["value"].number(), 1e-12);
+        run(&deck, "--cap-min", "0.5p", 0);
+        let later = run(&deck, "--cap-max", "1.5p", 1);
+        let hit = &later["checks"].array()[1];
+        assert!(hit["t_s"].number() > 1e-9);
+        assert!((1.5e-12..1.6e-12).contains(&hit["value"].number()));
+    }
+    // A diode selects the full Jacobian. Count each direct Q stamp only once.
+    let mixed = deck.replace(
+        law,
+        &format!("{law}\nC3 b 0 0.2p\nC4 b 0 q='0.3p*v(b)'\nD1 0 in d\n.model d d"),
+    );
+    for case in [mixed, deck.replace(law, "B2 b 0 i='1.5p*ddt(v(b))'")] {
+        let result = run(&case, "--cap-max", "1.4p", 1);
+        assert!((result["checks"].array()[1]["value"].number() - 1.5e-12).abs() < 1e-24);
+    }
+    // The solver can eliminate a prescribed derivative. Without a stamp
+    // the rule cannot certify the node as having zero capacitance.
+    run(
+        &deck.replace("R1 in b 1k", "V2 b 0 1"),
+        "--cap-max",
+        "1.5p",
+        5,
+    );
+}
+
+#[test]
+fn analytic_sources_set_domains_and_default_slew_swing() {
+    let domain = include_str!("../../../../tests/fixtures/issues/1305/domain.sp");
+    let exp = "exp(0 3.3 1n 1n 500n 1n)";
+    for source in [
+        exp,
+        "dc 1.2 exp(0 3.3 1n 1n 500n 1n)",
+        "sin(1.65 -1.65 10meg)",
+    ] {
+        let f = Fixture::new(&domain.replace(exp, source));
+        let result = f.deterministic(
+            &["check", "--erc", "test.sp", "--rules", "level_shifter"],
+            1,
+        );
+        let hit = &result["checks"].array()[1];
+        assert_eq!(hit["object"].string(), "mp2");
+        assert!((hit["value"].number() - 2.1).abs() < 1e-12);
+    }
+    let deck = include_str!("../../../../tests/fixtures/issues/1305/sine.sp");
+    let sin = "sin(0.5 0.5 10meg)";
+    let args = [
+        "check",
+        "--erc",
+        "test.sp",
+        "--rules",
+        "slew",
+        "--slew-max",
+        "20n",
+    ];
+    for source in [sin, "sffm(0.5 0.5 10meg 0 1meg)"] {
+        let f = Fixture::new(&deck.replace(sin, source));
+        let result = f.deterministic(&args, 1);
+        assert_eq!(result["summary"]["vdd"].number(), 1.);
+        let duration = result["checks"].array()[1]["value"].number();
+        assert!((duration - 0.8_f64.asin() / (std::f64::consts::PI * 1e7)).abs() < 1e-12);
+        f.deterministic(&[&args[..], &["--vdd", "0.5"]].concat(), 0);
+    }
+    let am = Fixture::new(&deck.replace(sin, "am(0.5 0 1 1meg 10meg)"));
+    let result = am.deterministic(
+        &["check", "--erc", "test.sp", "--rules", "level_shifter"],
+        0,
+    );
+    assert_eq!(result["summary"]["vdd"].number(), 1.5);
+    // A finite second supply cannot bound a growing sine.
+    let growing = Fixture::new(&deck.replace(sin, "sin(0.5 0.5 10meg 0 -1e5)\nV2 other 0 1"));
+    growing.deterministic(&args, 5);
+    growing.deterministic(&[&args[..], &["--vdd", "1"]].concat(), 1);
+}
+
+#[test]
+fn parasitic_resistors_join_gate_and_current_paths() {
+    let short = Fixture::new(include_str!(
+        "../../../../tests/fixtures/issues/1325/short.sp"
+    ));
+    let args = [
+        "check",
+        "--erc",
+        "test.sp",
+        "--slew-max",
+        "1",
+        "--parasitics",
+    ];
+    for (name, contents, line) in [
+        (
+            "short.dspf",
+            include_str!("../../../../tests/fixtures/issues/1325/short.dspf"),
+            4.,
+        ),
+        (
+            "short.spef",
+            include_str!("../../../../tests/fixtures/issues/1325/short.spef"),
+            10.,
+        ),
+    ] {
+        std::fs::write(short.0.join(name), contents).unwrap();
+        let report = short.deterministic(&[&args[..], &[name]].concat(), 1);
+        assert_eq!(report["summary"]["violations"].number(), 2.);
+        let diagnostics = report["diagnostics"].array();
+        assert!(diagnostics
+            .iter()
+            .any(|d| d["code"].string() == "dyn_dcpath" && d["object"].string() == "m1"));
+        assert!(diagnostics
+            .iter()
+            .any(|d| d["code"].string() == "dyn_dcpath"
+                && d["file"].string().ends_with(name)
+                && d["line"].number() == line));
+        short.deterministic(&[&args[..], &[name, "--i-min", "20m"]].concat(), 0);
+    }
+    let ports = Fixture::new(
+        &include_str!("../../../../tests/fixtures/issues/1325/short.sp").replace("M1 vdd", "M1 vd"),
+    );
+    std::fs::write(
+        ports.0.join("boundary.spef"),
+        include_str!("../../../../tests/fixtures/issues/1325/boundary.spef"),
+    )
+    .unwrap();
+    let report = ports.deterministic(&[&args[..], &["boundary.spef"]].concat(), 1);
+    assert!(report["diagnostics"]
+        .array()
+        .iter()
+        .any(|d| d["code"].string() == "dyn_dcpath" && d["object"].string() == "m1"));
+    let gate = Fixture::new(include_str!(
+        "../../../../tests/fixtures/issues/1325/gate.sp"
+    ));
+    std::fs::write(
+        gate.0.join("gate.dspf"),
+        include_str!("../../../../tests/fixtures/issues/1325/gate.dspf"),
+    )
+    .unwrap();
+    gate.deterministic(&[&args[..], &["gate.dspf"]].concat(), 0);
+}
+
+#[test]
+fn slew_keeps_slow_excursions_that_return_through_the_entry_threshold() {
+    let ramp = include_str!("../../../../tests/fixtures/issues/1340/ramp.sp");
+    let pass = include_str!("../../../../tests/fixtures/issues/1340/pass.sp");
+    let run = |deck: &str, node, exit| {
+        Fixture::new(deck).deterministic(
+            &[
+                "check", "--erc", "test.sp", "--rules", "slew", "--node", node,
+            ],
+            exit,
+        )
+    };
+    let long = ramp.replace(".tran 1n 100n", ".tran 1n 250n");
+    for wave in [
+        &long,
+        &long.replace(
+            "0 0 100n 1.6 200n 0 300n 0",
+            "0 1.8 100n 0.2 200n 1.8 300n 1.8",
+        ),
+    ] {
+        let result = run(wave, "n", 1);
+        let hit = &result["checks"].array()[1];
+        assert!((hit["t_s"].number() - 11.25e-9).abs() < 1e-15);
+        assert!((hit["value"].number() - 177.5e-9).abs() < 1e-15);
+    }
+    run(ramp, "n", 1);
+    run(pass, "out", 1);
+    run(&pass.replace("110n", "200n"), "out", 1);
+    run(&long.replace("100n", "1n").replace("200n", "2n"), "n", 5);
+}

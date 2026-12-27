@@ -14,6 +14,49 @@ pub(super) struct Line {
 }
 
 impl super::SpiceTemplate {
+    /// Decode name escapes after joining continuations and reading includes.
+    /// Restrict this to the positional fields, leaving strings and parameter
+    /// expressions to their own readers. Preserve literal dots in terminal
+    /// names until the hierarchy distinguishes ports from local paths.
+    pub fn unescape_spectre_names(line: &mut String) -> bool {
+        if !line.contains('\\') {
+            return false;
+        }
+        let command = line.split_whitespace().next().unwrap_or_default();
+        let save = command == "save";
+        let instance_end = line.len() - line.trim_start().len() + command.len();
+        let mut chars = line.char_indices();
+        let mut out = String::new();
+        let mut start = 0;
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '=' | '"' | '\'' => break,
+                '\\' => {
+                    let Some((j, escaped)) = chars.next() else {
+                        break;
+                    };
+                    if "<>[]+-".contains(escaped) || (escaped == '.' && (save || i < instance_end))
+                    {
+                        out.push_str(&line[start..i]);
+                        if save && escaped == '.' {
+                            out.push_str("%2e");
+                        } else {
+                            out.push(escaped);
+                        }
+                        start = j + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if start == 0 {
+            return false;
+        }
+        out.push_str(&line[start..]);
+        *line = out;
+        true
+    }
+
     /// Strip Spectre comments on a physical line. Both readers keep the
     /// opening line of a block comment separately for each included file.
     pub fn spectre_line<'a>(raw: &'a str, block: &mut Option<usize>, line: usize) -> Cow<'a, str> {
@@ -320,21 +363,16 @@ impl Reader<'_> {
                     }
                     previous = None;
                 }
-                _ if spice
-                    && control.is_some()
-                    && !matches!(
-                        cmd.to_ascii_lowercase().as_str(),
-                        "op" | "tran"
-                            | "dc"
-                            | "ac"
-                            | "noise"
-                            | "sens"
-                            | "stb"
-                            | "fourier"
-                            | "pre_osdi"
-                    ) =>
-                {
-                    previous = None;
+                _ if spice && control.is_some() && directive != "pre_osdi" => {
+                    if let Some(name) = super::super::hierarchy::control_analysis(&directive) {
+                        previous = Some(self.lines.len());
+                        self.lines.push(Line {
+                            text: format!("{name} {args}"),
+                            ..line
+                        });
+                    } else {
+                        previous = None;
+                    }
                 }
                 _ if (!spice && cmd == "include")
                     || (spice
@@ -438,6 +476,8 @@ pub(super) fn read(
     for line in &mut reader.lines {
         if line.spice {
             fold_pwl_fragments(&mut line.text);
+        } else {
+            super::SpiceTemplate::unescape_spectre_names(&mut line.text);
         }
     }
     Ok(reader.lines)

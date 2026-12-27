@@ -1,6 +1,6 @@
 #[cfg(unix)]
 use super::executable;
-use super::{success, xezim, Bench};
+use super::{expect_code, json, success, xezim, Bench};
 use std::process::Output;
 
 const DECK: &str = "noisy randomized die
@@ -72,6 +72,325 @@ fn backends() -> Vec<(&'static str, String)> {
         bins.push(("xezim", bin.to_str().unwrap().into()));
     }
     bins
+}
+
+#[test]
+fn issue_1004_failing_dut_assertion_is_visible_in_cosim_and_mc() {
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "assertion\nVdd vdd 0 1\nVd d 0 pwl(0 0 5p 0 7p 1)\nR1 q 0 1k\n.tran 1p 20p",
+    );
+    let dut = include_str!("../../../../tests/fixtures/issues/1004/dut.sv");
+    b.put("dut.sv", dut);
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{
+        "a2d":[{"port":"d","node":"d"}],"d2a":[{"port":"q","node":"q"}]}}}"#,
+    );
+    let mut peers = backends();
+    if super::verilator::available() {
+        peers.push(("verilator", "verilator".into()));
+    }
+    if let Some(bin) = std::env::var_os("ZAMS_CELOX_RUNNER").filter(|p| !p.is_empty()) {
+        let path = std::fs::canonicalize(bin).unwrap();
+        peers.push(("celox", path.to_str().unwrap().into()));
+    }
+    for (backend, bin) in peers {
+        let flags = [
+            "--digital-backend",
+            backend,
+            "--digital-bin",
+            &bin,
+            "--probe",
+            "v(q)",
+        ];
+        let live = b.cosim_top(
+            "dut.sp",
+            "dut",
+            &[&flags[..], &["--no-wave", "--json"]].concat(),
+        );
+        let stderr = String::from_utf8_lossy(&live.stderr).into_owned();
+        let output = expect_code(live, 4);
+        assert_eq!(json::parse(&output)["status"].string(), "ERROR");
+        assert!(
+            output.contains("q is wrong") || stderr.contains("q is wrong"),
+            "{backend}: {output} {stderr}"
+        );
+        let trial = mc(&b, "1", "1", &flags);
+        assert!(
+            String::from_utf8_lossy(&trial.stderr).contains("q is wrong"),
+            "{backend}: {trial:?}"
+        );
+        assert!(success(trial).ends_with("0,failed,,,\n"));
+    }
+    #[cfg(unix)]
+    {
+        let flags = [
+            "--digital-backend",
+            "icarus",
+            "--sync",
+            "vpi",
+            "--probe",
+            "v(q)",
+        ];
+        let trial = mc(&b, "1", "1", &flags);
+        assert!(String::from_utf8_lossy(&trial.stderr).contains("q is wrong"));
+        assert!(success(trial).ends_with("0,failed,,,\n"));
+    }
+    // A warning and a display that resembles an error must stay nonfatal.
+    b.put(
+        "dut.sv",
+        &dut.replace("q == 0", "q == 1")
+            .replace("\"edge ", "\"ERROR: dut.sv:7: "),
+    );
+    let clean = success(b.cosim_top(
+        "dut.sp",
+        "dut",
+        &["--digital-backend", "icarus", "--no-wave"],
+    ));
+    assert!(clean.contains("ERROR: dut.sv:7: seen") && clean.contains("checking q"));
+}
+
+#[test]
+fn issue_1020_map_verdicts_preserve_measurements_and_bind_separately_from_yield() {
+    let b = Bench::new();
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs\nmodule dut(input iso, output q); assign q=1; endmodule",
+    );
+    let deck = "isolation
+.param cosim_power_vdd__v_off=0.4 cosim_power_vdd__v_on=0.8
+Vdd vdd 0 PWL(0 1 40p 1 41p 0 90p 0 91p 1)
+Viso iso 0 0
+R1 q 0 10k
+.tran 1p 200p";
+    let map = r#"{"schema_version":4,
+        "power_domains":[{"rail":"vdd","isolation":[{"port":"q","iso_en":"iso","clamp":0}]}],
+        "structure":{"settings":{"vdd":1,"x_policy":"x"},"ports":{
+          "a2d":[{"port":"iso","node":"iso"}],"d2a":[{"port":"q","node":"q"}]}}}"#;
+    b.put("map.json", map);
+    let flags = &["--digital-backend", "icarus", "--probe", "v(q)"][..];
+    for (iso, code, status, verdict, failures, unknown) in [
+        ("0", 1, "failed", "FAIL", 2., 0.),
+        ("0.5", 5, "unresolved", "INCONCLUSIVE", 0., 2.),
+    ] {
+        b.put(
+            "dut.sp",
+            &deck.replace("Viso iso 0 0", &format!("Viso iso 0 {iso}")),
+        );
+        let output = mc(&b, "2", "2", flags);
+        let diagnostic = format!("isolation[q] {verdict}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr)
+                .matches(&diagnostic)
+                .count(),
+            2
+        );
+        let csv = expect_code(output, code);
+        for row in csv.lines().skip(1) {
+            let fields = row.split(',').collect::<Vec<_>>();
+            assert_eq!(fields[1], status);
+            assert!(fields[2].parse::<f64>().unwrap().is_finite());
+            assert_eq!((fields[3].len(), fields[4].len()), (16, 16));
+        }
+        let args = [flags, &["--json"]].concat();
+        let text = expect_code(mc(&b, "2", "1", &args), code);
+        assert_eq!(text, expect_code(mc(&b, "2", "2", &args), code));
+        let doc = json::parse(&text);
+        assert_eq!(doc["status"].string(), verdict);
+        assert_eq!(doc["summary"]["map_violations"].number(), failures);
+        assert_eq!(doc["summary"]["map_inconclusive"].number(), unknown);
+        let points = doc["checks"]
+            .array()
+            .iter()
+            .filter(|c| c["kind"].string() == "isolation" && c["status"].string() == verdict)
+            .map(|c| c["point"].number())
+            .collect::<Vec<_>>();
+        assert_eq!(points, [0., 1.]);
+    }
+    b.put("dut.sp", deck);
+    let args = [
+        flags,
+        &["--spec", "v(q) > 0.9", "--min-yield", "90", "--json"],
+    ]
+    .concat();
+    let doc = json::parse(&expect_code(mc(&b, "2", "2", &args), 1));
+    assert!(doc["checks"]
+        .array()
+        .iter()
+        .any(|c| c["kind"].string() == "min_yield" && c["status"].string() == "PASS"));
+
+    b.put(
+        "dut.sp",
+        &deck.replace(
+            "v_on=0.8",
+            "v_on=0.8 cosim_power_vdd__v_rec=0.65 cosim_power_vdd__max_brownouts=0",
+        ),
+    );
+    let brownout = map.replace(
+        r#","isolation":[{"port":"q","iso_en":"iso","clamp":0}]"#,
+        "",
+    );
+    let args = [flags, &["--mode", "sampled"]].concat();
+    for (only, code, status) in [(false, 1, "failed"), (true, 0, "ok")] {
+        b.put(
+            "map.json",
+            &brownout.replacen('{', &format!(r#"{{"report":{{"report_only":{only}}},"#), 1),
+        );
+        let output = mc(&b, "2", "2", &args);
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(err.contains("brownout[vdd] FAIL"), "{err}");
+        assert_eq!(err.contains("(report only)"), only);
+        assert_eq!(
+            expect_code(output, code)
+                .matches(&format!(",{status},"))
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
+fn issue_1020_unused_timing_columns_do_not_override_the_pulse_verdict() {
+    let b = bench();
+    b.put(
+        "dut.sp",
+        &DECK.replace("{offset}", "PWL(0 0 1p 0 2p 1 4p 1 5p 0)"),
+    );
+    let map = r#"{"schema_version":3,"structure":{"ports":{
+        "d2a":[{"port":"drive","node":"pad"}],"a2d":[{"port":"sense","node":"die"}]}},
+        "checks":{"pulse":[{"name":"width","signal":"sense","high_ps":LIMIT}]}}"#;
+    for (limit, code, status) in [(1, 0, "ok"), (5, 1, "failed")] {
+        b.put("map.json", &map.replace("LIMIT", &limit.to_string()));
+        let csv = expect_code(mc(&b, "1", "1", &["--digital-backend", "icarus"]), code);
+        let row = csv.lines().nth(1).unwrap();
+        assert!(
+            row.starts_with(&format!("0,{status},")) && row.contains(",,"),
+            "{csv}"
+        );
+    }
+}
+
+#[test]
+fn issue_1075_sampled_inline_waveforms_match_dc_for_the_whole_trial() {
+    let b = bench();
+    let flags = [
+        "--digital-backend",
+        "icarus",
+        "--source",
+        "Vdie",
+        "--mean",
+        "0.7",
+        "--sigma",
+        "0.1",
+        "--seed",
+        "1",
+        "--probe",
+        "v(die)",
+    ];
+    let mut reference = None;
+    for wave in [
+        "DC 0.5",
+        "PWL(0 0.5 40p 1 80p 0.5)",
+        "PULSE(0.5 1 10p 1p 1p 15p 40p)",
+        "SIN(0.5 0.1 10g)",
+        "DC 0.5 SIN(0.5 0.1 10g)",
+    ] {
+        b.put(
+            "dut.sp",
+            &DECK
+                .replace("Vdie die 0 {offset}", &format!("Vdie die 0 {wave}"))
+                .replace("peak max v(out)", "average avg v(die)"),
+        );
+        let csv = success(mc(&b, "3", "2", &flags));
+        for row in csv.lines().skip(1) {
+            let fields = row.split(',').collect::<Vec<_>>();
+            assert_eq!(fields[2], "ok");
+            let draw = fields[1].parse::<f64>().unwrap();
+            for value in &fields[3..5] {
+                assert!(
+                    (value.parse::<f64>().unwrap() - draw).abs() < 1e-12,
+                    "{wave}: {row}"
+                );
+            }
+        }
+        assert_eq!(reference.get_or_insert_with(|| csv.clone()), &csv, "{wave}");
+    }
+    let args = [&flags[..], &["--spec", "v(die) < 0.6", "--min-yield", "99"]].concat();
+    let summary = expect_code(mc(&b, "20", "2", &args), 1);
+    assert!(summary.ends_with(",4,0.2,4,0.2,99\n"), "{summary}");
+}
+
+#[test]
+fn issue_1075_spectre_waveform_uses_the_public_source_name() {
+    let b = bench();
+    b.put(
+        "dut.sp",
+        "simulator lang=spectre
+Supply (vdd 0) vsource dc=1
+Bias (die 0) vsource type=sine sinedc=0.5 ampl=0.1 freq=100M
+Load (pad 0) resistor r=1k
+t1 tran stop=80p maxstep=1p",
+    );
+    let flags = [
+        "--digital-backend",
+        "icarus",
+        "--source",
+        "Bias",
+        "--mean",
+        "0.7",
+        "--sigma",
+        "0.1",
+        "--seed",
+        "1",
+        "--probe",
+        "v(die)",
+    ];
+    let csv = success(mc(&b, "3", "2", &flags));
+    for row in csv.lines().skip(1) {
+        let fields = row.split(',').collect::<Vec<_>>();
+        assert_eq!(fields[2], "ok");
+        assert_eq!(fields[1], fields[3], "{row}");
+    }
+}
+
+#[test]
+fn issue_1075_island_prefix_can_also_name_a_subcircuit() {
+    let b = bench();
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"islands":{"x1":"dut.sp"},
+        "ports":{"d2a":[{"port":"drive","node":"pad"}],"a2d":[{"port":"sense","node":"die"}]}}}"#,
+    );
+    let flags = [
+        "--digital-backend",
+        "icarus",
+        "--source",
+        "x1.Ibias",
+        "--mean",
+        "0.0004",
+        "--sigma",
+        "0",
+        "--probe",
+        "v(die)",
+    ];
+    for source in [
+        "Ibias 0 die PULSE(0 1m 10p 1p 1p 20p 40p) m=2",
+        ".subckt cell p\nIbias 0 p PWL(0 0 80p 0.1m) m=2\n.ends\nX1 die cell",
+    ] {
+        b.put(
+            "dut.sp",
+            &DECK.replace("Vdie die 0 {offset}", &format!("Rdie die 0 1k\n{source}")),
+        );
+        let csv = success(mc(&b, "1", "1", &flags));
+        let row = csv.lines().nth(1).unwrap().split(',').collect::<Vec<_>>();
+        assert_eq!(row[2], "ok");
+        assert!(
+            (row[3].parse::<f64>().unwrap() - 0.8).abs() < 1e-10,
+            "{csv}"
+        );
+    }
 }
 
 #[test]
@@ -538,6 +857,77 @@ fn one_compile_and_bounded_parent_rss_through_256_isolated_trials() {
 }
 
 #[test]
+fn named_islands_split_local_draws_and_share_process_variation() {
+    let b = Bench::new();
+    b.put(
+        "dut.sv",
+        "module dut(output qa, output qb); assign qa=0; assign qb=0; endmodule",
+    );
+    b.put(
+        "lane.sp",
+        include_str!("../../../../tests/fixtures/issues/1313/lane.sp"),
+    );
+    b.put(
+        "lane.scs",
+        include_str!("../../../../tests/fixtures/issues/1313/lane.scs"),
+    );
+    for (deck, probes) in [
+        ("lane.sp", "v(a.local),v(b.local)"),
+        ("lane.scs", "v(a.local),v(b.local),v(a.shared),v(b.shared)"),
+    ] {
+        b.put(
+            "map.json",
+            &r#"{"schema_version":3,"structure":{
+            "islands":{"a":"DECK","b":"DECK"},"settings":{"vdd":1},
+            "ports":{"d2a":[{"port":"qa","node":"a.q"},{"port":"qb","node":"b.q"}]}}}"#
+                .replace("DECK", deck),
+        );
+        let run = |threads| {
+            success(b.run(&[
+                "mc",
+                "--analysis",
+                "cosim",
+                "--runs",
+                "4",
+                "--seed",
+                "1",
+                "--threads",
+                threads,
+                "--digital-backend",
+                "icarus",
+                "--sv",
+                "dut.sv",
+                "--top",
+                "dut",
+                "--connect",
+                "map.json",
+                "--probe",
+                probes,
+            ]))
+        };
+        let csv = run("1");
+        assert_eq!(csv, run("4"));
+        let rows: Vec<_> = csv
+            .lines()
+            .skip(1)
+            .map(|row| row.split(',').collect::<Vec<_>>())
+            .collect();
+        assert_eq!(rows.len(), 4);
+        for row in &rows {
+            assert_eq!(row[1], "ok");
+            assert_ne!(row[2], row[3], "{deck} {row:?}");
+            if deck == "lane.scs" {
+                assert_eq!(row[4], row[5], "{row:?}");
+            }
+        }
+        assert_ne!(rows[0][2], rows[1][2]);
+        if deck == "lane.scs" {
+            assert_ne!(rows[0][4], rows[1][4]);
+        }
+    }
+}
+
+#[test]
 fn named_spectre_dies_and_unresolved_measures_match_standalone() {
     let b = bench();
     b.put(
@@ -831,4 +1221,73 @@ fn phase_counters_preserve_cosim_rows_across_worker_counts() {
     assert_eq!(rows, plain.strip_suffix("}\n").unwrap());
     let log = format!("phase_counters={}", counters.strip_suffix("}\n").unwrap());
     zams_cli::phase_counters::PhaseCounters::from_stderr(&log).unwrap();
+}
+
+#[test]
+fn issue_966_quiet_slacks_are_empty_without_invalidating_mc_trials() {
+    let b = Bench::new();
+    let deck = "Quiet hold
+Vdd vdd 0 1
+Vck ck 0 pulse(0 1 2n 10p 10p 0.5n 2n)
+Vd d 0 pwl(0 0 1.5n 0 1.51n 1)
+Rq q 0 1k
+.tran 10p 5n
+.meas tran qf find v(q) at=3n
+.end";
+    b.put("dut.sp", deck);
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs
+module dut(input ck,d, output reg q); initial q=0; always @(posedge ck) q<=d; endmodule",
+    );
+    let map = r#"{"schema_version":3,"structure":{"settings":{"vdd":"vdd","tr_ps":7},
+"ports":{"a2d":[{"port":"ck","node":"ck"},{"port":"d","node":"d"}],"d2a":[{"port":"q","node":"q"}]}},
+"checks":{"setup_hold":[{"name":"c","data":"d","clock":"ck","setup_ps":200,"hold_ps":20}]}}"#;
+    let flags = ["--digital-backend", "icarus", "--probe", "qf"];
+    let with_spec = |spec: &str| {
+        mc(
+            &b,
+            "2",
+            "1",
+            &[&flags[..], &["--spec", spec, "--min-yield", "90"]].concat(),
+        )
+    };
+    let report_only = map.replace(r#""hold_ps":20"#, r#""hold_ps":20,"report_only":true"#);
+    let setup_only = map.replace(r#","hold_ps":20"#, "");
+    for config in [map, &report_only, &setup_only] {
+        b.put("map.json", config);
+        let csv = success(mc(&b, "2", "2", &flags));
+        let rows = csv.lines().skip(1).collect::<Vec<_>>();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            let cells = row.split(',').collect::<Vec<_>>();
+            assert_eq!((cells[1], cells[4], cells[6]), ("ok", "", ""), "{csv}");
+        }
+        let summary = success(with_spec("qf > 0.5"));
+        let mut lines = summary.lines();
+        let fields = lines
+            .next()
+            .unwrap()
+            .split(',')
+            .zip(lines.next().unwrap().split(','))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(fields["unresolved"], "0");
+        assert_eq!(fields["yield"], "1");
+        assert_eq!(fields["timing_c_wire_hold_slack_s_count"], "0");
+    }
+    // A quiet check cannot satisfy an explicit numeric spec on its slack.
+    b.put("map.json", map);
+    super::expect_code(with_spec("timing_c_wire_hold_slack_s >= 0"), 1);
+    // A real missing measurement and a clock with no capture still bind.
+    let no_clock = deck.replace("pulse(0 1 2n 10p 10p 0.5n 2n)", "0");
+    let missing = deck.replace(".end", ".meas tran missing when v(q)=2 rise=1\n.end");
+    for invalid in [&missing, &no_clock] {
+        b.put("dut.sp", invalid);
+        let csv = super::expect_code(mc(&b, "1", "1", &flags), 5);
+        assert!(csv.contains("0,unresolved,"), "{csv}");
+    }
+    b.put("dut.sp", &no_clock);
+    b.put("map.json", &report_only);
+    let csv = success(mc(&b, "1", "1", &flags));
+    assert!(csv.contains("0,ok,"), "{csv}");
 }

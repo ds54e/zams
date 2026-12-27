@@ -1,0 +1,14 @@
+simulator lang=spectre
+parameters base=1 supply=1
+statistics {
+ process {
+  vary base dist=gauss std=0.1
+ }
+}
+simulator lang=spice
+V1 a 0 {supply}
+R1 a 0 1k
+V2 b 0 {base}
+R2 b 0 1k
+.step param supply list {base} {base+0.15}
+.op

@@ -179,7 +179,7 @@ simulator lang=spice
             .unwrap(),
     );
     for (key, expected) in [("l", 0.486e-6), ("w", 2.43e-6)] {
-        let prefix = format!("\"mos1[0].{key}\",");
+        let prefix = format!("\"x1.m1.{key}\",");
         let row = sens
             .lines()
             .find_map(|line| line.strip_prefix(&prefix))
@@ -1321,4 +1321,318 @@ fn drop_in_volare_active_link_selects_the_nested_variant() {
     std::os::unix::fs::symlink("versions/selected/gf180mcuD", d.0.join(".volare/gf180mcuD"))
         .unwrap();
     assert_eq!(volts(&mut d.analysis("dc")), 9.);
+}
+
+#[test]
+fn issue_910_mixed_control_executes_the_program_in_direct_and_batch_runs() {
+    let source = include_str!("../../../../tests/fixtures/issues/0910/repro.scs");
+    for batch in [false, true] {
+        let d = Deck::new();
+        d.write("mixed.scs", source);
+        let raw = d.0.join("ctl.raw");
+        let compat = success(d.cli().args(["compat", "mixed.scs"]).output().unwrap());
+        assert!(
+            compat.contains("0 unsupported, 0 silent ignores"),
+            "{compat}"
+        );
+        assert!(!raw.exists());
+        let mut cmd = d.cli();
+        if batch {
+            cmd.arg("-b");
+        }
+        let out = success(cmd.arg("mixed.scs").output().unwrap());
+        assert_eq!(
+            out,
+            "q = 0.0000000000000000e0\nq = 2.0000000000000000e0\nq = 2.0000000000000000e0\ntran  3 points\n"
+        );
+        let bytes = fs::read(raw).unwrap();
+        let header = String::from_utf8_lossy(&bytes);
+        assert!(
+            header.contains("No. Points: 3") && header.contains("v(out)"),
+            "{header}"
+        );
+    }
+
+    let d = Deck::new();
+    let minimal = source
+        .replace("type=pulse val0=0 val1=1 rise=1n", "dc=1")
+        .replace(
+            "let q=v(out)*2\nprint q\nwrite ctl.raw v(out)",
+            "print v(out)",
+        );
+    d.write("minimal.scs", &minimal);
+    let out = success(d.cli().arg("minimal.scs").output().unwrap());
+    assert_eq!(out.matches("v(out) = 1.0000000000000000e0").count(), 3);
+    assert!(out.ends_with("tran  3 points\n"), "{out}");
+}
+
+#[test]
+fn issue_910_mixed_run_uses_declarations_and_measures_each_plot_once() {
+    let d = Deck::new();
+    let source = include_str!("../../../../tests/fixtures/issues/0910/repro.scs")
+        .replace("type=pulse val0=0 val1=1 rise=1n", "dc=1 mag=1\nsave out");
+    let deck = source.replace(
+        "simulator lang=spice",
+        "t1 tran stop=2n step=1n\nsimulator lang=spice",
+    );
+    d.write(
+        "mixed.scs",
+        &deck.replace(
+            "tran 1n 2n",
+            "run\nmeas tran peak max v(out)\nset wr_vecnames\nwrdata values.dat v(out)",
+        ),
+    );
+    let out = success(d.cli().arg("mixed.scs").output().unwrap());
+    assert_eq!(out.matches("tran  3 points").count(), 1, "{out}");
+    assert!(out.contains(".meas peak = 1.00000000e0"), "{out}");
+    let data = fs::read_to_string(d.0.join("values.dat")).unwrap();
+    assert_eq!(data.lines().next(), Some("time v(out)"));
+    assert_eq!(data.lines().count(), 4);
+
+    d.write(
+        "mixed.scs",
+        &deck.replace("tran 1n 2n", "op\ndc v1 0 1 0.5\nac lin 2 1k 2k\nrun\nrun"),
+    );
+    let out = success(d.cli().arg("mixed.scs").output().unwrap());
+    assert!(
+        out.ends_with("op  1 point\ndc  3 points\nac  2 points\ntran  3 points\ntran  3 points\n"),
+        "{out}"
+    );
+
+    let timed = source
+        .replace("tran 1n 2n", "op\ntran 1n 2n")
+        .replace("let q=v(out)*2", "let q=time");
+    d.write("timed.scs", &timed);
+    success(d.cli().args(["compat", "timed.scs"]).output().unwrap());
+    let out = success(d.cli().arg("timed.scs").output().unwrap());
+    assert!(out.ends_with("op  1 point\ntran  3 points\n"), "{out}");
+    d.write("timed.scs", &timed.replace("tran 1n 2n\n", ""));
+    let check = d.cli().args(["compat", "timed.scs"]).output().unwrap();
+    assert_eq!(check.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&check.stdout).contains("unknown vector time"));
+
+    d.write("missing.scs", &source.replace("tran 1n 2n", "run"));
+    failure(
+        d.cli().arg("missing.scs").output().unwrap(),
+        ".control run requires a deck analysis",
+    );
+    assert!(!d
+        .cli()
+        .args(["compat", "missing.scs"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+}
+
+#[test]
+fn mixed_control_repeats_a_conditional_spectre_dc_parameter_curve() {
+    let d = Deck::new();
+    let divider = include_str!("../../../../tests/fixtures/issues/1343/m.scs").replace(
+        "R2 (out 0)",
+        "if (vin > 1) { R3 (out 0) resistor r=1k }\nR2 (out 0)",
+    );
+    let deck = format!(
+        "{divider}\n.control\nrun\nprint length(v(out))\nrun\nprint length(v(out))\n.endc\n"
+    );
+    d.write("curve.scs", &deck);
+    let out = success(d.cli().arg("curve.scs").output().unwrap());
+    assert_eq!(out.matches("dc  3 points").count(), 2, "{out}");
+    assert_eq!(out.matches("length(v(out)) = 3.").count(), 2, "{out}");
+    assert_eq!(
+        out.matches(".meas span = 6.66666667e-1").count(),
+        2,
+        "{out}"
+    );
+
+    // A later point may change the circuit but cannot add a command.
+    let extra = "simulator lang=spectre
+if (vin > 1) {
+simulator lang=spice
+.control
+print v(out)
+.endc
+simulator lang=spectre
+}";
+    d.write("changed.scs", &format!("{deck}{extra}\n"));
+    failure(
+        d.cli().arg("changed.scs").output().unwrap(),
+        "structural condition changes the control program",
+    );
+}
+
+#[test]
+fn issue_911_mixed_output_cards_select_ordered_signals_and_report_unknown_probes() {
+    let d = Deck::new();
+    let source = include_str!("../../../../tests/fixtures/issues/0911/repro.scs");
+    let print = ".print tran v(in,o)";
+    for (card, columns, values) in [
+        (print, "\"v(in,o)\"", "0.5"),
+        (".save v(o)", "v(o)", "0.5"),
+        (".probe v(o)", "v(o)", "0.5"),
+        (
+            ".SAVE v(o)
+simulator lang=spectre
+save v1:p
+simulator lang=spice
+.print tran V(in,
++ o)
+.probe v(o)
+.print dc v(in)",
+            "v(o),i(v1),\"v(in,o)\"",
+            "0.5,-0.0005,0.5",
+        ),
+    ] {
+        d.write("mixed.scs", &source.replace(print, card));
+        success(
+            d.cli()
+                .args(["mixed.scs", "-o", "out.csv"])
+                .output()
+                .unwrap(),
+        );
+        let csv = fs::read_to_string(d.0.join("out.csv")).unwrap();
+        assert_eq!(
+            csv,
+            format!("time_s,{columns}\n0,{values}\n0.000000001,{values}\n")
+        );
+        let sim = success(d.cli().args(["sim", "mixed.scs"]).output().unwrap());
+        assert_eq!(sim.lines().next().unwrap(), format!("time_s,{columns}"));
+    }
+    d.write("mixed.scs", &source.replace(print, ".save v(nope)"));
+    for args in [vec!["mixed.scs", "-o", "bad.csv"], vec!["sim", "mixed.scs"]] {
+        let bad = d.cli().args(args).output().unwrap();
+        assert_eq!(bad.status.code(), Some(3));
+        failure(bad, "mixed.scs:7: .save v(nope): unknown probe v(nope)");
+    }
+    assert!(!d.0.join("bad.csv").exists());
+    let compat = d.cli().args(["compat", "mixed.scs"]).output().unwrap();
+    assert!(!compat.status.success());
+    assert!(String::from_utf8_lossy(&compat.stdout).contains("unsupported .save v(nope)"));
+}
+
+#[test]
+fn issue_911_mixed_sweep_keeps_differential_outputs_for_sim_and_control() {
+    let d = Deck::new();
+    let source = include_str!("../../../../tests/fixtures/issues/0911/repro.scs")
+        .replace(
+            "v1 (in 0) vsource dc=1",
+            "parameters x=1
+if (x > 1) {
+v1 (in 0) vsource dc=2
+} else {
+v1 (in 0) vsource dc=1
+}",
+        )
+        .replace(".print", ".step param x list 1 2\n.print");
+    d.write("sweep.scs", &source);
+    let sim = success(d.cli().args(["sim", "sweep.scs"]).output().unwrap());
+    assert_eq!(sim.lines().next(), Some("x,time_s,\"v(in,o)\""));
+    let drops: Vec<f64> = sim
+        .lines()
+        .skip(1)
+        .map(|r| r.rsplit_once(',').unwrap().1.parse().unwrap())
+        .collect();
+    assert_eq!(drops, [0.5, 1.0]);
+
+    d.write("sweep.scs", &format!("{source}.include commands.inc\n"));
+    d.write(
+        "commands.inc",
+        ".control\nrun\nlet drop=v(in,o)\nprint drop\n.endc",
+    );
+    let out = success(d.cli().arg("sweep.scs").output().unwrap());
+    assert_eq!(out.matches("tran  2 points").count(), 2, "{out}");
+    assert!(out.contains("drop = 1.0000000000000000e0"), "{out}");
+}
+
+#[test]
+fn issue_980_mixed_flux_retains_branch_current_and_scoped_nonlinear_law() {
+    let d = Deck::new();
+    let source = include_str!("../../../../tests/fixtures/issues/0980/repro.scs");
+    for native in ["o1 options temp=27", "rq (q 0) resistor r=1k"] {
+        d.write("mixed.scs", &source.replace("o1 options temp=27", native));
+        let out = success(
+            d.cli()
+                .args(["dc", "mixed.scs", "--probe", "v(b),v(c),i(l1)"])
+                .output()
+                .unwrap(),
+        );
+        let row: Vec<f64> = out
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .map(|x| x.parse().unwrap())
+            .collect();
+        // L1 shorts b to c at DC, leaving R2 and R3 in parallel.
+        assert_eq!(row.len(), 3);
+        for (actual, expected) in row.iter().zip([1. / 3., 1. / 3., 1. / 3000.]) {
+            assert!((actual - expected).abs() < 1e-14, "{out}");
+        }
+    }
+
+    let scoped = source.replace(
+        "L1 b c flux={1u*x}",
+        ".subckt coil p n induct=1u\nL1 p n FlUx = {induct*tanh(x)}\n.ends\nX1 b c coil",
+    );
+    let transient = scoped
+        .replace("DC 1", "PULSE(0 1 0 1n)")
+        .replace(".op", ".tran 1n 10n");
+    for (deck, command, args) in [
+        (&scoped, "dc", &["--probe", "i(x1.l1)"][..]),
+        (
+            &scoped,
+            "ac",
+            &["--probe", "v(c)", "--source", "V1", "--start", "1e6"],
+        ),
+        (&transient, "sim", &["--probe", "v(c)"]),
+    ] {
+        let body = deck.split_once("simulator lang=spice\n").unwrap().1;
+        d.write("mixed.scs", deck);
+        d.write("plain.sp", &format!("reference\n{body}"));
+        let run = |file| success(d.cli().args([command, file]).args(args).output().unwrap());
+        assert_eq!(run("mixed.scs"), run("plain.sp"), "{command}");
+    }
+}
+
+#[test]
+fn issue_1071_spectre_save_all_includes_default_source_currents() {
+    let d = Deck::new();
+    let source = include_str!("../../../../tests/fixtures/issues/1071/repro.scs");
+    for mode in ["allpub", "all"] {
+        let deck = source.replace("allpub", mode);
+        d.write("all.scs", &deck);
+        let op = success(d.cli().args(["op", "all.scs"]).output().unwrap());
+        assert_eq!(op, "v(in),v(out),i(v1)\n1,0.5,-0.0005\n");
+        for analysis in [
+            "o1 dc",
+            "t1 tran stop=2n step=1n",
+            "d1 dc dev=V1 param=dc start=0 stop=1 step=0.5",
+            "a1 ac start=1k stop=2k lin=2",
+        ] {
+            let deck = deck
+                .replace("o1 dc", analysis)
+                .replace("dc=1", "dc=1 mag=1");
+            let run = |text| {
+                d.write("all.scs", text);
+                success(d.cli().args(["all.scs", "-o", "all.csv"]).output().unwrap());
+                fs::read_to_string(d.0.join("all.csv")).unwrap()
+            };
+            let csv = run(&deck);
+            let default = deck.replace(&format!("saveOptions options save={mode}\n"), "");
+            assert_eq!(csv, run(&default), "{mode} {analysis}");
+            assert!(csv.contains("i(v1)") && csv.contains("-0.0005"), "{csv}");
+        }
+    }
+    for selection in [
+        "save *",
+        "s options save=allpub currents=none",
+        "s options save=all\nc options currents=none",
+    ] {
+        d.write(
+            "nodes.scs",
+            &source.replace("saveOptions options save=allpub", selection),
+        );
+        let op = success(d.cli().args(["op", "nodes.scs"]).output().unwrap());
+        assert_eq!(op, "v(in),v(out)\n1,0.5\n");
+    }
 }

@@ -771,8 +771,8 @@ fn assemble<'a>(
         if !matches!(e.kind, 'r' | 'c' | 'l' | 'v' | 'i') {
             return Err(error(format!("unsupported BJT adjoint device {}", e.name)));
         }
-        // I cards retain M even though their flattened bias already includes it.
-        if e.multiplier != 1. {
+        // Scalar R already holds R/M. I cards retain M for bias replacement.
+        if e.kind != 'r' && e.multiplier != 1. {
             return Err(error(format!(
                 "unsupported linear multiplier on {}",
                 e.name

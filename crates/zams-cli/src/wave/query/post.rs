@@ -227,6 +227,7 @@ pub(super) fn run(
                 .get("--strobe")
                 .or_else(|| flags.get("--input"))
                 .map(|s| Probe::new(canonical_label(s.clone()))),
+            None,
         ]
     };
     let mut wanted = vec!["time_s".to_owned()];
@@ -253,6 +254,13 @@ pub(super) fn run(
     if let Some(m) = measure {
         let mut reading = m.accumulator();
         let mut segments = Segments::new(rows, inputs);
+        segments.measure = Some((
+            &m,
+            match &mut probes[2] {
+                Some(p) => p.resolve(&r)?,
+                None => Input::default(),
+            },
+        ));
         segments.keep_incoming_slope = m.is_derivative();
         // Keep one incoming chord until we have seen the other side of a
         // possible jump. The two limits can straddle a recording block.
@@ -358,21 +366,23 @@ pub(super) fn run(
 
 // Each right endpoint owns exactly one segment. On a gap restore its actual
 // predecessor without feeding the skipped interval into the accumulator.
-struct Segments {
+struct Segments<'a> {
     rows: Range<u64>,
     inputs: [Input; 3],
+    measure: Option<(&'a Measure, Input)>,
     block: Vec<(Input, Vec<f64>)>,
     previous: Option<Sample>,
     next: u64,
     keep_incoming_slope: bool,
 }
-impl Segments {
+impl Segments<'_> {
     fn new(rows: Range<u64>, inputs: [Input; 3]) -> Self {
         Self {
             next: rows.start,
             keep_incoming_slope: false,
             rows,
             inputs,
+            measure: None,
             block: Vec::with_capacity(3),
             previous: None,
         }
@@ -428,10 +438,19 @@ impl Segments {
         self.next = block.end;
         let rows = block.start - u64::from(gap)..block.end;
         let [time, a, b] = self.inputs.map(|input| self.load(r, &rows, input));
-        let [time, mut a, mut b] = [time?, a?, b?].map(|i| self.block[i].1.iter().copied());
+        let measure = self.measure;
+        let rhs = self.load(r, &rows, measure.map(|(_, rhs)| rhs).unwrap_or_default())?;
+        let [time, mut a, mut b, mut rhs] =
+            [time?, a?, b?, rhs].map(|i| self.block[i].1.iter().copied());
         // The clock is always recorded. Empty probe slices supply ground
         // without allocating or streaming a block of zeros.
-        let mut samples = time.map(move |t| (t, [a.next().unwrap_or(0.), b.next().unwrap_or(0.)]));
+        let mut samples = time.map(move |t| {
+            let (a, b) = (a.next().unwrap_or(0.), b.next().unwrap_or(0.));
+            let values = measure.map_or([a, b], |(m, _)| {
+                m.project(t, [a, b, rhs.next().unwrap_or(0.)])
+            });
+            (t, values)
+        });
         if gap {
             self.previous = samples.next();
         }

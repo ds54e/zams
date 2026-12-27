@@ -5,9 +5,57 @@ use crate::{
     cosim::{self as boundary, Session},
     deck::ModelCache,
     digital::{PeerStartError, PreparedSv},
+    outcome::{self, Check, Exit},
 };
 
 type Decks = Vec<(String, LoadedDeck)>;
+
+pub(super) struct CompletedTrial {
+    pub hashes: [u64; 2],
+    pub verdict: Exit,
+    pub unresolved: bool,
+}
+
+#[derive(Default)]
+struct MapChecks {
+    violations: AtomicU64,
+    inconclusive: AtomicU64,
+}
+
+impl MapChecks {
+    fn record(
+        &self,
+        writer: &mut Writer<'_>,
+        run: u64,
+        checks: Vec<Check>,
+    ) -> std::result::Result<Exit, String> {
+        let mut verdict = Exit::Ok;
+        for mut check in checks {
+            check.point = Some(writer.first_trial + run as usize);
+            if check.binding {
+                verdict = verdict.merge(check.exit);
+            }
+            if check.kind != "measurement" && check.exit != Exit::Ok {
+                let counter = match check.exit {
+                    Exit::Fail => &self.violations,
+                    _ => &self.inconclusive,
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+                writeln!(
+                    writer.diagnostics,
+                    "MC run {run}: {}[{}] {}{}",
+                    check.kind,
+                    check.name,
+                    check.exit.status(true),
+                    if check.binding { "" } else { " (report only)" }
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            outcome::check(check);
+        }
+        Ok(verdict)
+    }
+}
 
 #[derive(Clone)]
 struct Batch<'a> {
@@ -100,9 +148,10 @@ impl Batch<'_> {
         template: Decks,
         mut table: Table,
         spool: &Spool,
-        distribution: &Distribution,
-        runs: u64,
+        (runs, distribution): (u64, &Distribution),
+        checks: &MapChecks,
     ) -> Result<Table> {
+        table.run = point;
         let mut scalars = self.session.scalar_labels(&template, self.flags);
         let mut columns = vec!["run".to_owned()];
         if distribution.source.is_some() {
@@ -153,27 +202,20 @@ impl Batch<'_> {
                         }
                         Err(e) => Err(e),
                     };
-                    let (values, hashes) = match result {
+                    let (values, completed) = match result {
                         Ok(r) => {
-                            if crate::outcome::json() {
-                                let count = r
-                                    .checks
-                                    .iter()
-                                    .filter(|c| c.exit == crate::Exit::Fail)
-                                    .count();
-                                let mut report = crate::outcome::report();
-                                let field =
-                                    report.fields.entry("map_violations".into()).or_default();
-                                *field = (field.parse::<usize>().unwrap_or_default() + count)
-                                    .to_string();
-                            }
+                            let verdict = checks.record(writer, run, r.checks)?;
                             if let (Some(counts), Some(trial)) = (&mut writer.counters, r.counters)
                             {
                                 counts.merge(trial);
                             }
                             (
                                 Ok(r.values.into_iter().map(|(_, v)| v).collect()),
-                                Some([r.trajectory_hash, r.event_hash]),
+                                Some(CompletedTrial {
+                                    hashes: [r.trajectory_hash, r.event_hash],
+                                    verdict,
+                                    unresolved: r.unresolved_scalars,
+                                }),
                             )
                         }
                         #[cfg(unix)]
@@ -190,7 +232,7 @@ impl Batch<'_> {
                         }
                         Err(e) => (Err(TrialInputError(e).into()), None),
                     };
-                    writer.scalar_row(run, draw, values, hashes)?;
+                    writer.scalar_row(run, draw, values, completed)?;
                 }
                 Ok(())
             },
@@ -336,6 +378,7 @@ pub(in crate::analysis) fn run(flags: &Flags, json: bool) -> Result<()> {
     let spool = Spool::new(mc_workers(flags)?, flags)?;
     let runs = count(flags, "--runs")?;
     let distribution = Distribution::new(flags)?;
+    let checks = MapChecks::default();
     // The thread budget is spent on independent digital/analog trials.
     let mut flags = flags.clone();
     flags.insert("--threads".into(), "1".into());
@@ -344,8 +387,15 @@ pub(in crate::analysis) fn run(flags: &Flags, json: bool) -> Result<()> {
         json,
         &[],
         Some((runs, &distribution)),
-        |batch, point, decks, table| batch.trials(point, decks, table, &spool, &distribution, runs),
+        |batch, point, decks, table| {
+            batch.trials(point, decks, table, &spool, (runs, &distribution), &checks)
+        },
     )?;
+    outcome::field("map_violations", checks.violations.into_inner().to_string());
+    outcome::field(
+        "map_inconclusive",
+        checks.inconclusive.into_inner().to_string(),
+    );
     spool.status()
 }
 
@@ -361,13 +411,19 @@ pub(in crate::analysis) fn scalar_sweep(
         include_dirs,
         None,
         |batch, point, decks, mut table| {
-            batch.columns(
-                &mut table,
-                vec!["point".into()],
-                &batch.session.scalar_labels(&decks, flags),
-            )?;
+            let verify = flags.contains_key("--verify-timing");
+            let mut labels = batch.session.scalar_labels(&decks, flags);
             let trial = batch.session.bind(&decks, flags, false, 0)?;
-            let result = batch.session.run(&batch.runner, trial, None)?;
+            if verify {
+                labels.extend(trial.uncertainty_labels());
+            }
+            batch.columns(&mut table, vec!["point".into()], &labels)?;
+            let mut result = batch.session.run(&batch.runner, trial, None)?;
+            if verify {
+                batch
+                    .session
+                    .verify_timing(&decks, flags, &batch.runner, &mut result)?;
+            }
             result.verdicts(Some(point));
             if result
                 .values
@@ -380,7 +436,9 @@ pub(in crate::analysis) fn scalar_sweep(
             let quote = if json { "\"" } else { "" };
             table.row_with(|out| {
                 write!(out, "{point}").unwrap();
-                for (_, value) in result.values {
+                let checks = if verify { result.timing_checks() } else { &[] };
+                let scalars = result.values.iter().map(|(_, v)| *v);
+                for value in scalars.chain(checks.iter().map(|c| c.uncertainty)) {
                     match value {
                         Some(v) => write!(out, ",{v}").unwrap(),
                         None => write!(out, ",{missing}").unwrap(),

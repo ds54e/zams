@@ -10,6 +10,8 @@ pub(super) struct Snapshot {
 pub(super) struct Location {
     pub corner: String,
     pub temperature: f64,
+    // Keep the last DC sample out of the cross-test join key.
+    pub probe_temp: Option<f64>,
     pub overrides: Flags,
     pub files: Vec<(PathBuf, String)>,
     pub libraries: usize,
@@ -38,8 +40,11 @@ impl Location {
                 quoted(&p.to_string_lossy())
             )
         }));
+        let probe = self
+            .probe_temp
+            .map_or_else(String::new, |v| format!(r#","probe_temp":{v}"#));
         format!(
-            r#"{{"coordinate":{},"files":[{files}],"libraries":{}}}"#,
+            r#"{{"coordinate":{}{probe},"files":[{files}],"libraries":{}}}"#,
             self.coordinate(),
             self.libraries
         )
@@ -60,6 +65,7 @@ impl Location {
                     }
                     Ok(())
                 })?,
+                "probe_temp" => p.probe_temp = Some(j.finite()?),
                 "libraries" => p.libraries = j.number()?.parse()?,
                 "files" => {
                     p.files = j.array(|j| {

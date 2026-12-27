@@ -1,0 +1,7 @@
+netlist="nand.sp"
+[macro]
+name="N"
+supplies=["vdd:1"]
+pins=["a:input:vdd","b:input:vdd","y:output:vdd"]
+states=["00","10","01","11"]
+arcs=["a:y:01"]

@@ -81,6 +81,118 @@ fn success(out: Output) -> String {
 }
 
 #[test]
+fn log_and_trigonometry_agree_in_direct_and_batch_runs() {
+    let b = Bench::new();
+    let log = include_str!("../../../../tests/fixtures/issues/0893/log.sp");
+    let trig = include_str!("../../../../tests/fixtures/issues/0928/trig.sp");
+    for batch in [false, true] {
+        let run = |deck: &str| {
+            let mut command = b.command(deck);
+            if batch {
+                command.arg("-b");
+            }
+            success(command.arg("bench.sp").output().unwrap())
+        };
+        let text = run(log);
+        assert!(text.contains(".meas m1 = 4.60517019e0"), "{text}");
+        let values = |output: &str| {
+            output
+                .lines()
+                .filter(|line| !line.starts_with(' '))
+                .filter_map(|line| line.split_once(" = "))
+                .map(|(_, x)| x.parse::<f64>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(&text), [100_f64.ln(), 100_f64.ln(), 2.]);
+        let text = run(&trig.replace(
+            ".endc",
+            "print cos(1) tan(1) asin(0.5) acos(0.5) ph(j)
+set units=degrees
+print sin(90) atan(1) ph(j)
+set units=radians
+print cos(pi) ph(j)
+.endc",
+        ));
+        assert!(text.contains(".meas m_cos = -1.00000000e0"), "{text}");
+        let half_pi = std::f64::consts::FRAC_PI_2;
+        let expected = [
+            1_f64.sin(),
+            1_f64.atan(),
+            1_f64.cos(),
+            1_f64.tan(),
+            0.5_f64.asin(),
+            0.5_f64.acos(),
+            if batch { half_pi } else { 90. },
+            1.,
+            45.,
+            90.,
+            -1.,
+            half_pi,
+        ];
+        let actual = values(&text);
+        assert_eq!(actual.len(), expected.len(), "{text}");
+        for (a, e) in actual.iter().zip(expected) {
+            assert!((a - e).abs() < 1e-12, "{a} vs {e} in {text}");
+        }
+    }
+}
+
+#[test]
+fn nested_dc_measurements_restart_at_each_outer_bias() {
+    let b = Bench::new();
+    let direct = include_str!("../../../../tests/fixtures/issues/0895/nested.sp");
+    let sweep = "dc V1 0 1 1 V2 0 10 10";
+    let run = direct.replace(
+        &format!(".control\n{sweep}"),
+        &format!(".{sweep}\n.control\nrun"),
+    );
+    for deck in [direct, &run] {
+        let out = b
+            .command(deck)
+            .args(["-b", "bench.sp", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(5), "{out:?}");
+        let report = String::from_utf8(out.stdout).unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        for (bias, area) in [(0, "2.5e-1"), (10, "5.25e0")] {
+            assert!(
+                err.contains(&format!("v2={bias}: measurement crossing did not resolve")),
+                "{err}"
+            );
+            assert!(
+                report.contains(&format!("\"crossing@v2={bias}\":null")),
+                "{report}"
+            );
+            assert!(
+                report.contains(&format!("\"area@v2={bias}\":{area}")),
+                "{report}"
+            );
+        }
+        assert!(!report.contains("\"crossing\":"), "{report}");
+    }
+    let mixed = direct
+        .replace("v(x)=3", "v(x)=0.25")
+        .replace(".endc", "echo $&area[0] $&area[1] > areas\n.endc");
+    let out = b.command(&mixed).arg("bench.sp").output().unwrap();
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains(".meas crossing@v2=0 = 5.00000000e-1"),
+        "{text}"
+    );
+    assert!(!text.contains("crossing@v2=10"), "{text}");
+    assert_eq!(b.numbers("areas"), [0.25, 5.25]);
+
+    let derived = direct
+        .replace("v(x)=3", "v(a)=0.5")
+        .replace(".endc", "meas dc twice param='area*2'\n.endc");
+    let text = b.run(&derived);
+    assert!(text.contains("twice@v2=0 = 5.00000000e-1"), "{text}");
+    assert!(text.contains("twice@v2=10 = 1.05000000e1"), "{text}");
+}
+
+#[test]
 fn ota_5t_style_gain_bandwidth_and_margin() {
     let b = Bench::new();
     let dir = b.0.display();
@@ -765,10 +877,74 @@ write s.raw
 }
 
 #[test]
+fn raw_expressions_keep_their_names_and_match_let_vectors() {
+    let b = Bench::new();
+    let deck = include_str!("../../../../tests/fixtures/issues/0921/gain.sp");
+    b.run(deck);
+    let binary = fs::read(b.0.join("gain.raw")).unwrap();
+    let start = binary.len() - 3 * 3 * 16;
+    let header = std::str::from_utf8(&binary[..start]).unwrap();
+    assert!(
+        header.ends_with("\t1\tvdb(out)\tnotype\n\t2\tvp(out)\tnotype\nBinary:\n"),
+        "{header}"
+    );
+    for row in binary[start..].as_chunks::<48>().0 {
+        let sample = |i: usize| f64::from_le_bytes(row[i..i + 8].try_into().unwrap());
+        let wrc = std::f64::consts::TAU * sample(0) * 1e-6;
+        assert!((sample(16) + 10. * (1. + wrc * wrc).log10()).abs() < 1e-12);
+        assert!((sample(32) + wrc.atan()).abs() < 1e-12);
+    }
+
+    let names = "vdb(out) vp(out) vm(out) vr(out) vi(out) db(v(out)) mag(v(out)) v(out)*2 v(out)/v(in) v(out)-v(in) -v(out) i(v1)*2 -out -i(V1)";
+    let mut commands = format!("set filetype=ascii\nwrite gain.raw {names}\n");
+    let mut labels = Vec::new();
+    for (i, name) in names.split_whitespace().enumerate() {
+        commands.push_str(&format!("let expr{i}={name}\n"));
+        labels.push(format!("expr{i}"));
+    }
+    commands.push_str(&format!("write ref.raw {}", labels.join(" ")));
+    b.run(&deck.replace("write gain.raw vdb(out) vp(out)", &commands));
+    let raw = b.read("gain.raw");
+    assert!(raw.contains("\t0\tfrequency\tfrequency\n"), "{raw}");
+    for (i, name) in names.to_ascii_lowercase().split_whitespace().enumerate() {
+        assert!(
+            raw.contains(&format!("\t{}\t{name}\tnotype\n", i + 1)),
+            "{raw}"
+        );
+    }
+    assert_eq!(
+        raw.split_once("Values:").unwrap().1,
+        b.read("ref.raw").split_once("Values:").unwrap().1
+    );
+    b.run("* transient\nV1 a 0 2\nV2 b 0 1\n.control\ntran 1n 2n\nset filetype=ascii\nwrite d.raw v(a) - v(b) v(a,b)\n.endc\n.end");
+    let raw = b.read("d.raw");
+    assert!(raw.contains("\tv(a)-v(b)\tnotype\n"), "{raw}");
+    assert!(raw.contains("\tv(a,b)\tvoltage\n"), "{raw}");
+    assert_eq!(
+        raw.split_once("Values:")
+            .unwrap()
+            .1
+            .matches("1.0000000000000000e0")
+            .count(),
+        6
+    );
+    let err = b.fail(&deck.replace("gain.raw vdb(out) vp(out)", "bad.raw v(out)/0"));
+    assert!(err.contains("non-finite"), "{err}");
+    assert!(!b.0.join("bad.raw").exists());
+}
+
+#[test]
 fn invalid_raw_labels_are_located_and_all_outputs_stay_unpublished() {
     let b = Bench::new();
     fs::write(b.0.join("a.raw"), "old").unwrap();
-    for expr in ["v(y)*2", "-y", "-i(V1)", "vdb(y)", "db(v(y))", "v(y) y"] {
+    for expr in [
+        "v(y)*2 V(Y)*2",
+        "-y -y",
+        "-i(V1) -i(v1)",
+        "vdb(y) VDB(y)",
+        "db(v(y)) db(v(y))",
+        "v(y) y",
+    ] {
         let err = b.interrupted(
             &format!(
                 "* write
@@ -963,4 +1139,599 @@ fn repeated_small_transients_hit_the_total_plot_limit() {
     assert!(fs::read(b.0.join("bench.raw"))
         .unwrap()
         .starts_with(b"Title: "));
+}
+
+fn printed(output: &str, name: &str) -> Vec<f64> {
+    let values = output
+        .lines()
+        .filter_map(|line| line.trim().split_once(" = "))
+        .filter(|(key, _)| *key == name)
+        .flat_map(|(_, text)| text.split(','))
+        .map(|s| s.parse().unwrap())
+        .collect::<Vec<_>>();
+    assert!(!values.is_empty(), "missing {name} in {output}");
+    values
+}
+
+#[test]
+fn issue_894_hyperbolic_functions_keep_both_ac_components() {
+    let b = Bench::new();
+    let deck = include_str!("../../../../tests/fixtures/issues/0894/control.sp");
+    for units in ["degrees", "radians"] {
+        let out = b.run(&deck.replace("let z=", &format!("set units={units}\nlet z=")));
+        for (builtin, reference) in [("s1", "s2"), ("c1", "c2"), ("t1", "t2")] {
+            let actual = printed(&out, builtin);
+            assert_eq!(actual.len(), 2);
+            for (a, b) in actual.iter().zip(printed(&out, reference)) {
+                assert!((a - b).abs() < 1e-14, "{out}");
+            }
+        }
+        let large = printed(&out, "tanh(1000+j)");
+        assert!((large[0] - 1.).abs() < 1e-14 && large[1].abs() < 1e-14);
+    }
+}
+
+#[test]
+fn issue_909_reset_restores_deck_temperature_and_shunt() {
+    let b = Bench::new();
+    let deck = include_str!("../../../../tests/fixtures/issues/0909/control.sp");
+    for command in ["set temp=127", "option temp=127"] {
+        for (base, expected) in [("", 1.), (".temp 77", 1.2)] {
+            let out = b.run(
+                &deck
+                    .replace(".control", &format!("{base}\n.control"))
+                    .replace("set temp=127", command),
+            );
+            let values = printed(&out, "v(out)");
+            assert_eq!(values.len(), 3);
+            assert!((values[0] - expected).abs() < 1e-14, "{out}");
+            assert!((values[1] - 4. / 3.).abs() < 1e-14, "{out}");
+            assert_eq!(values[0], values[2]);
+        }
+    }
+    let deck = deck.replace("op\nprint v(out)\nset temp=127", "option rshunt=1k");
+    for (base, expected) in [("", 1.), (".options rshunt=2k", 0.8)] {
+        let out = b.run(&deck.replace(".control", &format!("{base}\n.control")));
+        let values = printed(&out, "v(out)");
+        assert_eq!(values.len(), 2);
+        assert!((values[0] - 2. / 3.).abs() < 1e-14, "{out}");
+        assert!((values[1] - expected).abs() < 1e-14, "{out}");
+    }
+}
+
+#[test]
+fn issue_926_nested_dc_keeps_inner_and_outer_axes_in_one_plot() {
+    let b = Bench::new();
+    let deck = include_str!("../../../../tests/fixtures/issues/0926/control.sp");
+    let original = "dc V1 1 2 1 R2 3k 1k -1k";
+    for (command, axis, count, peak) in [
+        (original, "res-outer", 6, 1.5),
+        ("dc R2 1k 3k 1k V1 1 2 1", "v(v-outer)", 6, 1.5),
+        ("dc V1 1 2 1 temp 27 127 100", "temp-outer", 4, 1.),
+        ("dc R2 1k 3k 1k temp 27 127 100", "temp-outer", 6, 1.5),
+    ] {
+        let deck = deck.replace("R1 in out 1k", "R1 in out 1k tc1=0.01");
+        for analysis in [
+            format!(".control\n{command}"),
+            format!(".{command}\n.control\nrun"),
+        ] {
+            let out = b.run(&deck.replace(&format!(".control\n{original}"), &analysis));
+            assert_eq!(printed(&out, "length(v(out))"), [count as f64]);
+            assert_eq!(printed(&out, "maximum(v(out))"), [peak]);
+            assert!(out.contains(&format!("dc  {count} points")), "{out}");
+            let raw = b.read("nested.raw");
+            assert!(
+                raw.contains(axis) && raw.contains(&format!("No. Points: {count}")),
+                "{raw}"
+            );
+            assert_eq!(raw.matches("Plotname:").count(), 1);
+            let rows = b.numbers("nested.dat");
+            assert_eq!(rows.len(), 4 * count);
+            if command == original {
+                assert_eq!(
+                    rows.iter().step_by(4).copied().collect::<Vec<_>>(),
+                    [1., 2., 1., 2., 1., 2.]
+                );
+                assert_eq!(
+                    rows[1..].iter().step_by(4).copied().collect::<Vec<_>>(),
+                    [3000., 3000., 2000., 2000., 1000., 1000.]
+                );
+            }
+        }
+    }
+    let stepped = deck.replace(".control", ".param k=1\n.step param k list 1 2\n.control");
+    let out = success(
+        b.command(&stepped)
+            .args(["bench.sp", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let report = json::parse(&out);
+    let runs = report["runs"].array();
+    assert_eq!(runs.len(), 2);
+    for (run, k) in runs.iter().zip([1., 2.]) {
+        assert_eq!(run["coordinates"]["k"].number(), k);
+        assert_eq!(run["points"].number(), 6.);
+        assert_eq!(run["table"]["rows"].array().len(), 6);
+    }
+    assert_eq!(b.read("nested.raw").matches("Plotname:").count(), 2);
+    // Implicit RAW output must replace the file on the first curve.
+    success(
+        b.command(deck)
+            .args(["-b", "-r", "nested.raw", "bench.sp"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(b.read("nested.raw").matches("Plotname:").count(), 1);
+    b.run(&deck.replace(original, &format!("{original} monte=2")));
+    let raw = b.read("nested.raw");
+    for trial in 0..2 {
+        assert!(raw.contains(&format!("Title: Zams run {trial} monte={trial}")));
+    }
+    assert_eq!(raw.matches("No. Points: 6").count(), 2);
+}
+
+#[test]
+fn issue_952_tran_limits_follow_current_control_bindings() {
+    let b = Bench::new();
+    let deck = include_str!("../../../../tests/fixtures/issues/0952/control.sp");
+    let out = b.run(deck);
+    for (name, value) in [
+        ("t_copy", 2e-7),
+        ("t_node", 2e-7),
+        ("v_node", 0.1),
+        ("lo", 0.1),
+        ("again", 8e-7),
+    ] {
+        assert_eq!(printed(&out, &format!(".meas {name}")), [value], "{out}");
+    }
+}
+
+#[test]
+fn issue_954_all_includes_let_vectors_and_respects_saves() {
+    let b = Bench::new();
+    let deck = include_str!("../../../../tests/fixtures/issues/0954/control.sp");
+    for (save, signals, width) in [("", "v(a) i(v1) p", 4), (".save v(a)", "v(a) p", 3)] {
+        let out = b.run(&deck.replace(".control", &format!("{save}\n.control")));
+        assert_eq!(printed(&out, "time").len(), 3);
+        assert_eq!(printed(&out, "v(a)").len(), 3);
+        assert_eq!(printed(&out, "p").last(), Some(&2.));
+        assert!(!out.contains("gone"));
+        for file in ["o1.raw", "o2.raw", "o5.raw"] {
+            let raw = b.read(file);
+            assert!(raw.contains(&format!("No. Variables: {width}")), "{raw}");
+            assert_eq!(raw.matches("\tp\tnotype").count(), 1);
+            assert_eq!(raw.contains("i(v1)"), save.is_empty());
+            assert!(!raw.contains("gone"));
+        }
+        let data = b.read("o4.txt");
+        assert!(data.starts_with(&format!("time {signals}\n")), "{data}");
+        assert_eq!(
+            data.split_whitespace()
+                .last()
+                .unwrap()
+                .parse::<f64>()
+                .unwrap(),
+            2.
+        );
+    }
+}
+
+fn both_modes(deck: &str, check: impl Fn(&Bench, &str)) {
+    for flags in [&[][..], &["-b"]] {
+        let b = Bench::new();
+        let out = success(
+            b.command(deck)
+                .args(flags)
+                .arg("bench.sp")
+                .output()
+                .unwrap(),
+        );
+        check(&b, &out);
+    }
+}
+
+#[test]
+fn alter_aliases_follow_command_order_and_reset_together() {
+    let deck = include_str!("../../../../tests/fixtures/issues/0951/order.sp");
+    let deck = deck.replace(
+        ".endc",
+        "alter v1 dc = 7\nalter @v1[dc] = 9\nop\nprint v(b)\nreset\nop\nprint v(b)\n.endc",
+    );
+    both_modes(&deck, |_, out| {
+        assert_eq!(printed(out, "v(b)"), [0.5, 1.5, 2.5, 3.75, 2.5, 4.5, 0.5]);
+    });
+    let cap = "capacitor aliases
+V1 x 0 AC 1
+C1 x 0 1u
+.control
+alter c1 capacitance=2u
+ac lin 1 1k 1k
+alter c1=4u
+ac lin 1 1k 1k
+let ratio=imag(i(v1))/imag(ac1.i(v1))
+print ratio
+.endc
+.end";
+    both_modes(cap, |_, out| assert_eq!(printed(out, "ratio"), [2.]));
+}
+
+#[test]
+fn print_and_vector_echo_follow_sweep_order_until_plot_selection() {
+    let deck = include_str!("../../../../tests/fixtures/issues/0953/steps.sp");
+    let deck = deck.replace(".endc", "echo header\nprint p > vals\necho $curplot $&p > log\necho done >> log\nprint op1.p op2.p\necho first=$&op1.p\nsetplot op2\nprint p >> vals\n.endc");
+    for (cases, expected) in [
+        ("", vec![1., 4. / 3., 1.5]),
+        (".alter load\n.param rv=3k", vec![1., 1.5]),
+    ] {
+        let input = if cases.is_empty() {
+            deck.clone()
+        } else {
+            deck.replace(".step param rv list 1k 2k 3k", "")
+                .replace(".end\n", &format!("{cases}\n.end\n"))
+        };
+        both_modes(&input, |b, out| {
+            assert_eq!(printed(out, "p"), expected);
+            assert_eq!(printed(out, "op1.p"), [1.]);
+            assert_eq!(printed(out, "op2.p"), [expected[1]]);
+            assert_eq!(out.matches("header\n").count(), 1);
+            assert_eq!(out.matches("first=1\n").count(), 1);
+            let mut log = String::new();
+            for (i, p) in expected.iter().enumerate() {
+                log.push_str(&format!("op{} {p}\n", i + 1));
+                assert!(out.contains(&format!("p is {p}\n")), "{out}");
+            }
+            assert_eq!(b.read("log"), log + "done\n");
+            let mut vals = expected.clone();
+            vals.push(expected[1]);
+            assert_eq!(printed(&b.read("vals"), "p"), vals);
+        });
+    }
+}
+
+#[test]
+fn issue_956_alter_preserves_passive_models_and_temperature_coefficients() {
+    let b = Bench::new();
+    let deck = include_str!("../../../../tests/fixtures/issues/0956/control.sp");
+    for (r, c, param) in [
+        ("rm", "cm", ""),
+        ("rm 1k", "cm 1n", "r"),
+        ("rm r=1k", "cm cap=1n", "resistance"),
+        ("rm w=1u l=1u", "cm c=1n", ""),
+        ("1k rm", "1n cm", ""),
+    ] {
+        let out = b.run(
+            &deck
+                .replace("b 0 rm", &format!("b 0 {r}"))
+                .replace("c 0 cm", &format!("c 0 {c}"))
+                .replace("alter r2 =", &format!("alter r2 {param} =")),
+        );
+        let voltage = printed(&out, "v(b)");
+        assert_eq!(voltage.len(), 2);
+        assert!((voltage[0] - 4. / 3.).abs() < 1e-14, "{out}");
+        assert!((voltage[1] - 12. / 7.).abs() < 1e-14, "{out}");
+        let gain = 1. / (std::f64::consts::TAU * 1e5 * 1e3 * 4e-9).hypot(1.);
+        assert!(
+            (printed(&out, "mag(v(c))")[0] - gain).abs() < 1e-14,
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn echo_and_conditions_expand_complete_voltage_and_current_probes() {
+    let deck = include_str!("../../../../tests/fixtures/issues/0955/echo.sp");
+    let deck = deck.replace(
+        ".endc",
+        "if $&v(out) > 2\necho $&i(v1) {$&op1.v(in,out)[0]}V\nend\n.endc",
+    );
+    let shadowed = deck.replace(" in ", " v ").replace("v(in,out)", "v(v,out)");
+    for input in [&deck, &shadowed] {
+        both_modes(input, |_, out| {
+            assert!(out.starts_with("vout = 2.5 V\n-0.0025 2.5V\n"), "{out}");
+        });
+    }
+}
+
+#[test]
+fn zero_ac_phasor_has_finite_positive_powers() {
+    let deck = include_str!("../../../../tests/fixtures/issues/0957/zero.cir");
+    let deck = deck.replace(
+        ".endc",
+        "print v(q)**2 pow(v(q),2) v(q)^0.5\nlet pw=v(in)^2+v(q)^2\nprint real(pw)\n.endc",
+    );
+    both_modes(&deck, |_, out| {
+        assert_eq!(
+            out.matches(" = 0.0000000000000000e0,0.0000000000000000e0\n")
+                .count(),
+            5,
+            "{out}"
+        );
+        assert_eq!(printed(out, "real(pw)"), [1.]);
+    });
+    let bad = deck.replace("v(q)^2", "v(q)^(-1)");
+    assert!(Bench::new().fail(&bad).contains("non-finite"));
+}
+
+#[test]
+fn alter_replaces_positional_gain_and_diode_area() {
+    let gain = include_str!("../../../../tests/fixtures/issues/0958/gain.cir");
+    both_modes(gain, |_, out| assert_eq!(printed(out, "v(e)"), [2., 5.]));
+    let grouped = gain.replace("e 0 b 0 2", "(e,0) (b,0) {1+1}");
+    both_modes(&grouped, |_, out| {
+        assert_eq!(printed(out, "v(e)"), [2., 5.])
+    });
+    let diode = include_str!("../../../../tests/fixtures/issues/0958/area.cir");
+    for card in ["2", "area=2", "2 m=2"] {
+        both_modes(&diode.replace("dm 2", &format!("dm {card}")), |_, out| {
+            let i = printed(out, "i(v1)");
+            assert_eq!(i.len(), 2);
+            assert!(i[0] < 0. && (i[1] / i[0] - 2.).abs() < 1e-7, "{out}");
+        });
+    }
+}
+
+#[test]
+fn issue_959_late_tran_windows_use_accepted_steps_without_changing_the_print_grid() {
+    let b = Bench::new();
+    let deck = include_str!("../../../../tests/fixtures/issues/0959/control.sp");
+    for deck in [
+        deck.to_owned(),
+        deck.replace("tran 1u 10u\nlet t1=2u", "let t1=2u\ntran 1u 10u"),
+    ] {
+        let out = b.run(&deck);
+        assert_eq!(printed(&out, "length(v(in))"), [11.]);
+        for (name, value) in [
+            ("peak_lit", 1.),
+            ("peak_let", 1.),
+            ("area_lit", 1.01e-7),
+            ("area_let", 1.01e-7),
+            ("tr", 2.5005e-6),
+            ("diff", 2.5005e-6),
+            ("delay", 3e-8),
+            ("low", -1e-3),
+            ("pk", 1.),
+            ("loop2u", 1.),
+            ("loop3u", 0.),
+        ] {
+            assert_eq!(printed(&out, &format!(".meas {name}")), [value], "{out}");
+        }
+    }
+}
+
+#[test]
+fn late_find_when_replays_both_trigger_signals_between_print_samples() {
+    // All print samples miss the pulse. At the rising crossing the two
+    // trigger voltages are 0.75 V and 0.25 V and the output is twice Vin.
+    let deck = "late crossing
+Vin in 0 PULSE(0 1 2.5u 1n 1n 100n 100u)
+Vref ref 0 PULSE(1 0 2.5u 1n 1n 100n 100u)
+Eout out 0 in 0 2
+Rout out 0 1k
+.control
+tran 1u 10u
+let gap=0.5
+meas tran sample find v(out) when v(in)=v(ref)+gap rise=1
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, ".meas sample"), [1.5], "{out}");
+    });
+}
+
+#[test]
+fn issue_1230_alter_selects_the_passive_value_by_name() {
+    let b = Bench::new();
+    for (card, edit, expected) in [
+        ("R2 y 0 m=2 r=1k", "r2 = 3k", 0.6),
+        ("R2 y 0 tc1=1m R=1k", "@r2[resistance] = 3k", 0.75),
+        ("R2 y 0 1k m=2", "r2 resistance = 3k", 0.6),
+        ("C2 y 0 m=2 c=1n", "c2 = 4n", 0.0198904),
+        ("C2 y 0 ic=0 C=1n", "c2 capacitance = 4n", 0.0397573),
+        ("L2 y 0 m=2 l=100u", "@l2[inductance] = 400u", 0.782479),
+    ] {
+        b.run(&format!(
+            "* divider\nV1 a 0 AC 1\nR1 a y 1k\n{card}
+.control
+alter {edit}
+ac lin 1 1meg 1meg
+let gain=vm(y)
+echo $&gain > gain
+.endc
+.end"
+        ));
+        let gain = b.numbers("gain")[0];
+        assert!((gain - expected).abs() < 1e-6, "{card}: {gain}");
+    }
+    for (card, edit) in [
+        ("C2 y 0 Q='1n*v(y)'", "c2 = 4n"),
+        ("L2 y 0 flux='100u*x'", "l2 = 400u"),
+    ] {
+        let err = b.fail(&format!(
+            "* law\nV1 a 0 AC 1\nR1 a y 1k\n{card}\n.control\nalter {edit}\nac lin 1 1meg 1meg\n.endc\n.end"
+        ));
+        assert!(err.contains("cannot alter") && err.contains("law"), "{err}");
+    }
+}
+
+#[test]
+fn issue_1303_im_takes_the_imaginary_part_of_an_expression() {
+    let b = Bench::new();
+    b.run(
+        "* AC phasors
+Vin vin 0 AC 2 30
+R1 vin out 1k
+C1 out 0 1n
+.control
+ac lin 1 159.154943k 159.154943k
+let a=im(vin)
+let b=imag(vin)
+let c=im(v(out))
+let d=im(vin#branch)
+let e=mag(i(vin))
+echo $&a $&b $&c $&d $&e > parts
+.endc
+.end",
+    );
+    let v = b.numbers("parts");
+    assert_eq!(v[0], v[1]);
+    assert!((v[0] - 1.).abs() < 1e-9);
+    assert!((v[2] + 0.3660254).abs() < 1e-7);
+    assert!((v[3] + 0.0013660254).abs() < 1e-9);
+    assert!((v[4] - 0.0014142136).abs() < 1e-9);
+}
+
+#[test]
+fn alter_is_scoped_to_the_selected_instance_and_reports_the_edit_site() {
+    let deck = include_str!("../../../../tests/fixtures/issues/0958/sub.cir");
+    both_modes(deck, |_, out| assert_eq!(printed(out, "v(o)"), [0.5, 0.25]));
+    let nested = deck
+        .replace(
+            "X1 a o div",
+            ".subckt outer a b\nXc a b div\n.ends\nX2 a p outer\nX1 a o outer\nR3 p 0 1k",
+        )
+        .replace("r.x1.r1", "@r.X1.Xc.R1[resistance]")
+        .replace(".endc", "print v(p)\nreset\nop\nprint v(o)\n.endc");
+    both_modes(&nested, |_, out| {
+        assert_eq!(printed(out, "v(o)"), [0.5, 0.25, 0.5]);
+        assert_eq!(printed(out, "v(p)"), [0.5]);
+    });
+    let error = Bench::new().fail(&deck.replace("r.x1.r1", "@r2[bogus]"));
+    assert!(
+        error.contains("bench.sp:11: .control alter @r2[bogus]") && error.contains("unsupported"),
+        "{error}"
+    );
+    let error = Bench::new().fail(&deck.replace("r.x1.r1", "r.x3.r1"));
+    assert!(
+        error.contains("bench.sp:11: .control alter r.x3.r1")
+            && error.contains("unknown alter target"),
+        "{error}"
+    );
+    let gain = include_str!("../../../../tests/fixtures/issues/0958/gain.cir");
+    let error = Bench::new().fail(&gain.replace("b 0 2", "value={2*v(b)}"));
+    assert!(
+        error.contains("bench.sp:8: .control alter @e1[gain]")
+            && error.contains("unsupported alter target"),
+        "{error}"
+    );
+}
+
+#[test]
+fn echo_removes_paired_quotes_and_preserves_quoted_redirects() {
+    let deck = include_str!("../../../../tests/fixtures/issues/0961/quotes.cir");
+    let deck = deck.replace(
+        ".endc",
+        "echo 'x' y\necho \"a > b\" and 'say \"hi\"' >> o.txt\n.endc",
+    );
+    both_modes(&deck, |b, out| {
+        assert_eq!(out, "a and b\nsay hi\nx y\n");
+        assert_eq!(b.read("o.txt"), "1,two\na > b and say \"hi\"\n");
+    });
+}
+
+#[test]
+fn alter_control_runs_each_window_and_measurement_in_its_own_case() {
+    let timing = include_str!("../../../../tests/fixtures/issues/0979/timing.sp");
+    both_modes(timing, |_, out| {
+        assert_eq!(printed(out, ".meas q"), [-5e-7, -7.5e-7, -1e-6]);
+        assert_eq!(out.matches("tran  ").count(), 3);
+    });
+    let labels = include_str!("../../../../tests/fixtures/issues/0979/labels.sp");
+    both_modes(labels, |_, out| {
+        assert_eq!(printed(out, ".meas p1"), [0.333333333]);
+        assert_eq!(printed(out, ".meas p2"), [0.25]);
+        assert_eq!(out.matches("tran  ").count(), 3);
+    });
+    let mixed = timing.replace(".control\ntran 10u 5m\n.endc", "");
+    both_modes(&mixed, |_, out| {
+        assert_eq!(printed(out, ".meas q"), [-5e-7, -7.5e-7, -2e-7]);
+    });
+    let b = Bench::new();
+    let text = success(
+        b.command(&mixed)
+            .args(["-b", "bench.sp", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let report = json::parse(&text);
+    let runs = report["runs"].array();
+    assert_eq!(runs.len(), 3);
+    for (i, run) in runs.iter().enumerate() {
+        assert_eq!(run["coordinates"]["alter"].number(), i as f64);
+    }
+    let raw = fs::read(b.0.join("bench.raw")).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&raw).matches("Plotname:").count(),
+        3
+    );
+}
+
+#[test]
+fn alter_local_runs_keep_their_own_steps_edits_and_quit() {
+    let deck = "case-local dispatch
+.param level=1
+V1 x 0 {level}
+R1 x 0 1k
+.step param level list 1 2
+.op
+.control
+run
+print v(x)
+quit
+.endc
+.alter first
+R1 x 0 2k
+.control
+alter r1=4k
+run
+print i(v1)
+quit
+.endc
+.alter inherits
+V1 x 0 {level*3}
+.alter last
+V1 x 0 {level*4}
+.control
+op
+print i(v1)
+op
+print v(x)
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "v(x)"), [1., 2., 3., 6., 4., 8.]);
+        assert_eq!(printed(out, "i(v1)"), [-0.00025, -0.0005, -0.004, -0.008]);
+        assert_eq!(out.matches("op  1 point").count(), 10);
+    });
+}
+
+#[test]
+fn alter_replays_an_included_control_block_per_case_on_warm_loads() {
+    let b = Bench::new();
+    fs::write(b.0.join("cmd.inc"), ".control\nop\nprint v(x)\n.endc\n").unwrap();
+    let deck = "repeated control include
+V1 x 0 1
+R1 x 0 1k
+.op
+.alter a
+V1 x 0 2
+.include cmd.inc
+.alter b
+V1 x 0 3
+.include cmd.inc
+.alter c
+V1 x 0 4
+.end";
+    for flags in [&[][..], &["-b"]] {
+        let out = success(
+            b.command(deck)
+                .env("XDG_CACHE_HOME", &b.0)
+                .args(flags)
+                .arg("bench.sp")
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(printed(&out, "v(x)"), [2., 3.]);
+        assert_eq!(out.matches("op  1 point").count(), 4);
+    }
 }

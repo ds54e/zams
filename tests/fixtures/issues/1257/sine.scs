@@ -1,0 +1,7 @@
+simulator lang=spectre
+bias (a 0) vsource type=sine sinedc=1 ampl=1 freq=1M
+aux (b 0) vsource type=sine ampl=0.1 freq=1M
+r1 (a c) resistor r=1k
+r2 (b c) resistor r=1k
+r3 (c 0) resistor r=1k
+h1 hb fund=1M harms=3

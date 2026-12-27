@@ -151,7 +151,9 @@ impl History {
             }
         }
         for row in std::mem::take(&mut self.pending).into_iter().flatten() {
-            let arrival = if runt || super::jitter::coincident(at, row.clock) {
+            // A capture inside a runt waits for the return to a valid
+            // level. The return is not a new edge for later captures.
+            let arrival = if super::jitter::coincident(at, row.clock) {
                 self.last[0]
             } else {
                 Some(at)
@@ -425,13 +427,15 @@ impl Check {
                 self.signals[pin].sample_peak(v);
             }
 
-            let changing = self.signals[0].departure.is_some()
-                && self.signals[0]
-                    .edge
-                    .is_none_or(|e| Some(e) != self.signals[0].logical_level());
+            // An initially mid-band pad has no valid level to depart from.
+            let data = &self.signals[0];
+            let changing = data.level.is_none()
+                || data.departure.is_some()
+                    && data.edge.is_none_or(|e| Some(e) != data.logical_level());
             let s = &mut self.signals[i];
             let logical = rising ^ matches!(s.pin.transfer, super::map::Transfer::Invert);
             let qualifies = s.edge.is_none_or(|e| e == logical);
+            let initial = s.level.is_none();
             let level = *s.level.get_or_insert(!rising);
             if high != rising {
                 if level != rising && s.departure.is_none() {
@@ -455,6 +459,10 @@ impl Check {
                 continue;
             }
             s.level = Some(rising);
+            if initial && !qualifies && self.kind == Kind::SetupHold && i == 0 {
+                // Only now is the direction of the initial transition known.
+                self.physical.pending.fill(None);
+            }
             if qualifies {
                 self.physical
                     .edge(self.kind, i, logical, near.unwrap_or(at), at, changing);
@@ -502,17 +510,33 @@ impl Check {
             .diff_sec(PhysTime(0), tick.seconds())
     }
 
+    fn domains(&self) -> impl Iterator<Item = (&'static str, &History)> {
+        [("physical", &self.physical), ("wire", &self.wire)]
+            .into_iter()
+            .skip(usize::from(self.wire_only()))
+    }
+
+    fn limits(&self) -> impl Iterator<Item = (usize, &'static str, PhysTime)> + '_ {
+        self.kind
+            .names()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(k, kind)| Some((k, kind, self.limits[k]?)))
+    }
+
+    pub fn uncertainty_labels(&self) -> impl Iterator<Item = String> + '_ {
+        self.domains().flat_map(move |(domain, _)| {
+            self.limits().map(move |(_, kind, _)| {
+                format!("timing_{}_{domain}_{kind}_uncertainty_s", self.name)
+            })
+        })
+    }
+
     pub fn verdicts(&self, tick: Tick) -> Vec<crate::outcome::Check> {
         use crate::{outcome::Check, Exit};
         let mut checks = vec![];
-        for (domain, h) in [("physical", &self.physical), ("wire", &self.wire)] {
-            if domain == "physical" && self.wire_only() {
-                continue;
-            }
-            for (k, kind) in self.kind.names().into_iter().enumerate() {
-                let Some(limit) = self.limits[k] else {
-                    continue;
-                };
+        for (domain, h) in self.domains() {
+            for (k, kind, limit) in self.limits() {
                 let gap = h.rows[k][0].map(|r| r.gap(self.kind == Kind::SetupHold && k == 0, tick));
                 let min = self.minimum(k, tick);
                 let (exit, reason) = if gap.is_some_and(|g| g < min) {

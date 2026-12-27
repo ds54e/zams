@@ -136,3 +136,39 @@ fn observed_real_query_preserves_fractional_changes() {
         .unwrap()
         .ends_with(",-0.125,1.0000000000000002\n"));
 }
+
+#[test]
+fn issue_1021_scalar_edges_include_both_sides_of_unknown_levels() {
+    let b = Bench::new();
+    let mut log = String::new();
+    let mut obs = String::from("#zams.observe/1\n");
+    for (i, bit) in "0x1x0z1z0xz01".chars().enumerate() {
+        log.push_str(&format!("{i}.0000000000000000\ta2d\tck\t{bit}\n"));
+        obs.push_str(&format!("{}\tstate\t{bit}\n", i * 1000));
+    }
+    b.put("log", &log);
+    b.put("side", &obs);
+    for source in ["a2d", "observe"] {
+        for (edge, expected) in [
+            ("rising", &["0x", "x1", "0z", "z1", "0x", "01"][..]),
+            ("falling", &["1x", "x0", "1z", "z0", "z0"]),
+        ] {
+            let r = query(
+                &b,
+                &["--observe", "side", "--dir", source, "--edge", edge],
+                0,
+            );
+            let rows = r["runs"].array()[0]["table"]["rows"].array();
+            let edges = rows
+                .iter()
+                .map(|row| {
+                    let cells = row.array();
+                    format!("{}{}", cells[3].string(), cells[4].string())
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(edges, expected, "{source} {edge}");
+        }
+    }
+    let r = query(&b, &["--edge", "any"], 0);
+    assert_eq!(r["runs"].array()[0]["table"]["rows"].array().len(), 13);
+}

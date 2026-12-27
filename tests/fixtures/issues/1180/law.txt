@@ -1,0 +1,12 @@
+device=N1
+mechanism=BTI
+polarity=nmos
+A=0.05 V/s^n
+Ea=0.025851999786435 eV
+gamma=1 1/V
+n=0.5 1
+Vmin=0 V
+Vmax=2 V
+Tmin=250 K
+Tmax=400 K
+lifetime=1 s

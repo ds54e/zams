@@ -95,7 +95,8 @@ pub(super) const HELP: &str = "Solve harmonic balance for --probe V(p[,n]) or I(
                   --touchstone-format RI|MA|DB selects the representation (default RI).
   --autonomous    Find a free-running oscillator with a DC supply and a voltage probe.
                   --fund estimates the frequency (search band 0.9 to 1.1 times FUND).
-                  --band LO,HI overrides the resonance search range in Hz.
+                  --band LO,HI sets the accepted frequency range in Hz.
+                  A small-signal resonance outside the band can seed an in-band orbit.
                   The probe fundamental has positive cosine phase at time zero.
   --ppv-out FILE  Write the timing PPV on a uniform phase grid (CSV). KCL rows use
                   s/C and rad/C. KVL rows use 1/V and rad/(V s).
@@ -119,6 +120,8 @@ pub(super) const HELP: &str = "Solve harmonic balance for --probe V(p[,n]) or I(
                   RMS jitter in seconds. Alternatively use --frequency or an offset sweep.
                   White diffusion is the default. With --flicker, report linearized phase
                   and flicker PSD (rad^2/Hz) at positive offsets.
+                  Both use zero-offset phase sensitivity. Zams warns about bias filtering
+                  and jitter error above the slowest transverse decay rate.
   --top-k K       Rank autonomous phase PSD by source and signed sideband (default 0).
   --allan TAU,... Report fractional-frequency Allan deviation at averaging times
                   in seconds of at least ten periods. Includes folded noise.
@@ -179,8 +182,9 @@ phases are cosine-referenced to source time zero, and THD is in percent.
   --flicker       Include cyclostationary 1/f device noise in PNoise totals (no ranking
                   or sideband limits). Avoid singular DC translations. Also accepted as
                   flicker=yes on Spectre hbnoise or .hbnoise V(out) DEC count start stop.
-  --noise-truncation-tol X  Maximum relative difference between the full and half-band PSD
-                  folds (default 0.01). Increase --harmonics to resolve the noise.
+  --noise-truncation-tol X  Limit the relative full/half-band PSD difference and the
+                  fraction of each conversion derivative's power outside -K..K
+                  (default 0.01). Increase --harmonics to resolve the noise.
   --spectrum      Report the HB spectrum and THD even when the deck contains hbac.
   --report full|summary  For a single-tone spectrum, summary gives one row per probe
                   with signed DC, fundamental peak and phase, THD (%) and HD2/HD3 (dBc).
@@ -741,7 +745,12 @@ fn analyze(deck: &LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) 
             "HB probe frequency, source and sideband options require PAC or PXF output".into(),
         );
     }
-    let circuit = deck.circuit().map_err(input_source)?;
+    let circuit = if mode == "--sens" {
+        deck.sensitivity_circuit()
+    } else {
+        deck.circuit()
+    }
+    .map_err(input_source)?;
     let signal = parse_signal(deck, &label)?;
     let (p, n) = signal.nodes(&circuit)?;
     circuit.set_osdi_workers(workers);
@@ -839,7 +848,7 @@ fn write_phase_noise(output: RawOutput<'_>, samples: Vec<[f64; 3]>) -> Result<()
     raw::write_raw_plots_atomic(output.path, &[plot]).map_err(crate::outcome::output)
 }
 
-pub(crate) fn pss(deck: &LoadedDeck, mut flags: Flags) -> Result<()> {
+pub(crate) fn pss(deck: &LoadedDeck, mut flags: Flags, out: impl std::io::Write) -> Result<()> {
     if [
         "--vswr",
         "--load-port",
@@ -852,10 +861,10 @@ pub(crate) fn pss(deck: &LoadedDeck, mut flags: Flags) -> Result<()> {
     .any(|k| flags.contains_key(*k))
     {
         period_estimate(&mut flags)?;
-        return oscillator::run(deck, &flags);
+        return oscillator::run(deck, &flags, out);
     }
     let Some(path) = super::raw_output(deck, &flags)?.map(|file| file.path.to_owned()) else {
-        return autonomous::pss(deck, flags);
+        return autonomous::pss(deck, flags, out);
     };
     period_estimate(&mut flags)?;
     let (label, hb, (p, n)) = autonomous::solve(
@@ -874,7 +883,7 @@ pub(crate) fn pss(deck: &LoadedDeck, mut flags: Flags) -> Result<()> {
         hb.frequency_hz,
         swing / 2.
     );
-    crate::periodic::write_pss(&flags, label, waveform.into_iter())
+    crate::periodic::write_pss(out, &flags, label, waveform.into_iter())
 }
 
 fn write_orbit(

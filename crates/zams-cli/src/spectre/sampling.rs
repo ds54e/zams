@@ -175,7 +175,10 @@ fn bsource_law(text: &str) -> Result<bool> {
         return Ok(false);
     };
     Ok(front::terminal_fields(pins).count() == 2
-        && Params::read(rest).is_ok_and(|p| p.0.len() == 1 && (p.contains("v") || p.contains("i"))))
+        && Params::read(rest).is_ok_and(|p| {
+            p.0.len() == 1 && (p.contains("v") || p.contains("i"))
+                || p.0.len() == 2 && p.contains("i") && p.contains("m")
+        }))
 }
 
 // Only inspect assignment values. Parentheses in the instance header
@@ -219,18 +222,68 @@ fn binary_calls(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_
     })
 }
 
-// Lower the entire L card in the lexical instance. The native reader
-// scales both L and IC for a trailing m=, whereas a local SPICE m=
-// divides L and leaves the declared aggregate branch current intact.
-pub(super) fn spice_inductor(line: &Line) -> bool {
-    line.spice && line.text.starts_with(['l', 'L']) && line.text.contains('=')
+// Expand PAT only after the instance parameters are known. Likewise,
+// bind scalar L here so local m= divides L without scaling its IC.
+// Behavioral storage laws are stamped separately after specialization.
+pub(super) fn scoped_spice_card(line: &Line) -> bool {
+    if !line.spice {
+        return false;
+    }
+    let (cmd, args) = split(&line.text);
+    front::has_pattern(cmd, args)
+        || (cmd.starts_with(['l', 'L']) && args.contains('=') && !front::spice_storage(cmd, args))
+}
+
+struct GeneratedDevice {
+    header: String,
+    params: Params,
+    expressions: Vec<&'static str>,
+}
+
+// These primitives generate a behavioral law or a PWL pattern before the
+// native solver sees them. Evaluate their operands in the caller's scope.
+fn generated_device(text: &str) -> Result<Option<GeneratedDevice>> {
+    if !text.contains("relay") && !text.contains("prbs") {
+        return Ok(None);
+    }
+    let words = fields(text)?;
+    let Some(header) = super::front::device_header(&words, &BTreeSet::new()) else {
+        return Ok(None);
+    };
+    let keys: &[&str] = match header.master {
+        "relay" => &["vt1", "vt2", "ropen", "rclosed"],
+        "vsource" | "isource" => &["period", "bitrate", "val0", "val1", "delay", "rise", "fall"],
+        _ => return Ok(None),
+    };
+    let params = Params::read(header.args)?;
+    if header.master != "relay" && !params.0.get("type").is_some_and(|s| s == "prbs") {
+        return Ok(None);
+    }
+    let expressions = keys
+        .iter()
+        .copied()
+        .filter(|key| {
+            params
+                .0
+                .get(*key)
+                .is_some_and(|v| super::number(v).is_err())
+        })
+        .collect::<Vec<_>>();
+    Ok((!expressions.is_empty()).then(|| GeneratedDevice {
+        header: header.grouped(words[0]),
+        params,
+        expressions,
+    }))
 }
 
 pub(super) fn needs_binding(line: &Line) -> bool {
-    spice_inductor(line) || (!line.spice && binary_calls(&line.text).next().is_some())
+    scoped_spice_card(line)
+        || (!line.spice
+            && (binary_calls(&line.text).next().is_some()
+                || generated_device(&line.text).is_ok_and(|device| device.is_some())))
 }
 
-fn nominal_temperature(line: &Line) -> Result<Option<String>> {
+pub(super) fn nominal_temperature(line: &Line) -> Result<Option<String>> {
     let (cmd, args) = split(&line.text);
     if line.spice {
         if cmd.eq_ignore_ascii_case(".option") || cmd.eq_ignore_ascii_case(".options") {
@@ -245,6 +298,7 @@ pub(crate) struct Layout {
     pub(crate) conditional: bool,
     pub(super) hierarchy: Hierarchy,
     source_steps: BTreeSet<String>,
+    pub(super) device_steps: BTreeMap<String, String>,
     pub(super) replay: Option<Box<super::structural::Replay>>,
     directory: PathBuf,
     use_waveform: bool,
@@ -256,6 +310,7 @@ pub(crate) struct Hierarchy {
     pub(crate) swaps: Option<front::views::Swaps>,
     pub(crate) deferred_views: Option<Box<front::views::Config>>,
     pub(crate) lines: Vec<SpiceLine>,
+    pub(super) behavior_names: BTreeMap<String, String>,
     // These markers replay an explicit temperature after parameter binding.
     temperature_cards: BTreeSet<usize>,
     cards: Vec<Line>,
@@ -278,6 +333,7 @@ impl Hierarchy {
             swaps: None,
             deferred_views: None,
             lines: hierarchy,
+            behavior_names: BTreeMap::new(),
             include_scopes: lines
                 .iter()
                 .any(Line::is_include)
@@ -346,7 +402,7 @@ impl Hierarchy {
                 if cmd.starts_with(['x', 'X']) {
                     format!("x{}", line.text)
                 } else if (selected.is_none()
-                    && (spice_inductor(line)
+                    && (scoped_spice_card(line)
                         || crate::cards::commercial::hierarchy_option(cmd, args)))
                     || [
                         ".subckt", ".ends", ".param", ".if", ".elseif", ".else", ".endif",
@@ -518,6 +574,10 @@ impl<'a> Replay<'a> {
         super::front::model_name(self.card(index).ok()?)
     }
 
+    pub(crate) fn behavior_name(&self, name: &str) -> Option<&str> {
+        self.layout.behavior_names.get(name).map(String::as_str)
+    }
+
     // The native instance reader accepts arithmetic only. Evaluate a whole
     // function call with the CLI evaluator after lexical and sweep binding.
     pub(crate) fn bind_card(
@@ -541,18 +601,38 @@ impl<'a> Replay<'a> {
                     super::front::instance_parts(tail)
                 {
                     let mut params = Params::read(rest)?;
-                    params.0.retain(|k, _| {
-                        matches!(k.as_str(), "m" | "mag" | "phase" | "pacmag" | "pacphase")
-                    });
-                    return Ok(format!(
-                        "{marker} {source} {} {master} dc=0 {}",
-                        pins.join(" "),
-                        params.assignments()
-                    ));
+                    let ty = params.0.get("type").map_or("dc", String::as_str);
+                    if !self
+                        .layout
+                        .sources
+                        .keep_sampled_waveform(ty != "dc" && params.contains("dc"), ty == "sine")
+                    {
+                        params.0.retain(|k, _| {
+                            matches!(k.as_str(), "m" | "mag" | "phase" | "pacmag" | "pacphase")
+                        });
+                        return Ok(format!(
+                            "{marker} {source} {} {master} dc=0 {}",
+                            pins.join(" "),
+                            params.assignments()
+                        ));
+                    }
                 }
             }
         }
         if !line.spice {
+            if let Some(GeneratedDevice {
+                header,
+                mut params,
+                expressions,
+            }) = generated_device(&line.text)?
+            {
+                for key in expressions {
+                    let expr = super::front::expression(&params.raw(key)?)?;
+                    let value = front::bound_value(&expr, env)?;
+                    params.0.insert(key.into(), format!("{value:e}"));
+                }
+                return Ok(format!("{marker} {header} {}", params.assignments()));
+            }
             let bsource = bsource_law(&line.text)?;
             let mut last = 0;
             for range in binary_calls(&line.text) {
@@ -601,7 +681,8 @@ pub(super) fn source_steps(lines: &[Line], sources: &front::Sources) -> Result<B
                 .next()
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            if sources.is_stepped(&name)
+            if name.starts_with(['v', 'i'])
+                && sources.is_stepped(&name)
                 && (line.spice
                     || matches!(
                         fields(&line.text)?
@@ -631,6 +712,7 @@ impl Layout {
             conditional,
             hierarchy,
             source_steps,
+            device_steps: BTreeMap::new(),
             replay: None,
             directory: dir.into(),
             use_waveform: sources.use_waveform,
@@ -650,6 +732,8 @@ impl Layout {
     ) -> Result<Template> {
         if let Some(&temp) = coordinates.get("temp") {
             coordinates.insert("temper".into(), temp);
+        } else if let Some(&temp) = coordinates.get("temper") {
+            coordinates.insert("temp".into(), temp);
         }
         let selected = match (&self.replay, trial) {
             (Some(replay), Some(trial)) => replay.expand_selected(
@@ -703,6 +787,18 @@ impl Layout {
                     origin()?,
                 ));
             }
+        }
+        for (axis, operand) in &self.device_steps {
+            // The initial expansion builds the grid. A stepped L with IC
+            // or m needs a scalar even here, before any points are solved.
+            let value = if bound {
+                coordinates
+                    .remove(axis)
+                    .ok_or_else(|| format!("missing sweep coordinate {axis}"))?
+            } else {
+                1.
+            };
+            coordinates.insert(operand.clone(), value);
         }
         let (expanded, replay) =
             front::sample_hierarchy(&self.hierarchy, coordinates, key, trial, inputs)?;

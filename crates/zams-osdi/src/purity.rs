@@ -137,6 +137,10 @@ impl PurityReport {
     }
     /// Probe at caller-selected biases and restore the entry image on every exit.
     pub fn probe_at(arena: &mut OsdiArena, a: &[f64], b: &[f64], rel_tol: f64) -> Result<Self> {
+        arena.with_probe(|arena| Self::measure(arena, a, b, rel_tol))
+    }
+
+    fn measure(arena: &mut OsdiArena, a: &[f64], b: &[f64], rel_tol: f64) -> Result<Self> {
         if !rel_tol.is_finite() || rel_tol < 0.0 || (!a.is_empty() && a == b) {
             return Err(OsdiError::InvalidDescriptor(
                 "invalid purity probe points or tolerance".into(),

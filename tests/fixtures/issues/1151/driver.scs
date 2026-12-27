@@ -1,0 +1,5 @@
+simulator lang=spectre
+v1 (a 0) vsource dc=2
+drv (o 0) bsource v=v(a)
+r1 (o 0) resistor r=1k
+op1 dc

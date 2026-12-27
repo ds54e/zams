@@ -7,7 +7,7 @@ use super::{
 use std::collections::BTreeSet;
 use zams_solve::{
     AcMismatchParameter as Parameter, AcMismatchPoint, AcMismatchPolar, Complex64,
-    DcMismatchParameter, IqImbalance, Node, StbMetric, XfPath, XfSource,
+    DcMismatchParameter, IqImbalance, Node, StbMetric, StbMismatch, XfPath, XfSource,
 };
 
 pub(super) const HELP: &str = "Estimate first-order AC mismatch at zero statistical draw.
@@ -17,6 +17,7 @@ Device sigma is the signed square root of its contribution. --top-k applies afte
   --start HZ [--stop HZ --points N --scale lin|log]  Override the frequency grid.
   --h VALUE             Elaboration half-step in standard deviations (default 0.001).
 Uses deck AC excitations and the .ac grid or a named Spectre acmatch sweep.
+Physical axes include R, C, L, K, controlled gains, diode Rs and switch Ron/Roff.
 Each frequency and draw reports the nominal phasor, signed complex sensitivity,
 Cartesian covariance, complex RMS and magnitude, dB and phase (degrees) sigmas.
 Polar sigmas are empty in CSV and null in JSON at an output null
@@ -34,6 +35,7 @@ pub(super) const STB_HELP: &str = "Project bidirectional Tian loop stability mis
 Use increasing frequencies resolving each crossing with less than half a turn per step.
 Reports nominal and sigma for unity gain frequency (Hz), phase margin (degrees) and gain
 margin (dB), with each draw's signed sensitivity and contribution to variance.
+Use the lowest phase margin and its unity gain frequency, and the lowest gain margin.
 Missing crossings give empty CSV fields or JSON null.";
 
 // The flat element exposes a rectangular phasor. The solver retains the
@@ -139,7 +141,7 @@ pub(super) fn align_phase_margin(
     c: &Circuit,
     probe: &str,
     workers: usize,
-    r: &mut zams_solve::StbMismatch,
+    r: &mut StbMismatch,
 ) -> Result<()> {
     if let (Some(unity), Some(pm)) = (&r.unity_gain_hz, &mut r.phase_margin_deg) {
         let mut trace = lti::StabilityTrace::default();
@@ -169,6 +171,59 @@ pub(super) fn align_phase_margin(
     Ok(())
 }
 
+// The solver refines the first simple crossing of each kind. Reuse its
+// samples to locate later brackets, then refine only those intervals with
+// the same draws and correlation. Compare margins after phase alignment.
+fn lowest_refined_margins(
+    grid: &[f64],
+    solve: impl Fn(&[f64]) -> Result<StbMismatch>,
+) -> Result<[Option<StbMetric>; 3]> {
+    fn lower(new: &Option<StbMetric>, old: &Option<StbMetric>) -> bool {
+        matches!((new, old), (Some(a), Some(b)) if a.value < b.value)
+    }
+
+    let mut best = solve(grid)?;
+    let mut trace = lti::StabilityTrace::default();
+    for (i, p) in best.points.iter().enumerate() {
+        let [.., unity, _, _, gain] = trace.sample(p.frequency_hz, p.return_ratio)?;
+        if i == 0 {
+            continue;
+        }
+        let left = grid[i - 1];
+        let later_unity =
+            unity.is_some() && best.unity_gain_hz.as_ref().is_some_and(|u| u.value <= left);
+        let later_phase = best.phase_crossing_hz.is_some_and(|f| f <= left)
+            && gain.is_some_and(|db| {
+                // In the stop band, roundoff alone can flip the phase across
+                // the negative real axis. Refine such a bracket only if its
+                // interpolated margin could improve on the current minimum.
+                let peak = best.points[i - 1]
+                    .return_ratio
+                    .abs()
+                    .max(p.return_ratio.abs());
+                peak > lti::BRIDGE_ROUNDOFF
+                    || best.gain_margin_db.as_ref().is_some_and(|m| db < m.value)
+            });
+        if !later_unity && !later_phase {
+            continue;
+        }
+        let candidate = solve(&grid[i - 1..=i])?;
+        if later_unity && lower(&candidate.phase_margin_deg, &best.phase_margin_deg) {
+            best.unity_gain_hz = candidate.unity_gain_hz;
+            best.phase_margin_deg = candidate.phase_margin_deg;
+        }
+        if later_phase && lower(&candidate.gain_margin_db, &best.gain_margin_db) {
+            best.phase_crossing_hz = candidate.phase_crossing_hz;
+            best.gain_margin_db = candidate.gain_margin_db;
+        }
+    }
+    Ok([
+        best.unity_gain_hz,
+        best.phase_margin_deg,
+        best.gain_margin_db,
+    ])
+}
+
 pub(super) fn stability(
     c: &Circuit,
     probe: &str,
@@ -181,14 +236,8 @@ pub(super) fn stability(
     let correlation = draws.correlation.as_deref();
     let tian = |hz: &[f64]| c.stb_sweep_with_workers(hz, probe, workers, &Backend::Auto);
     let metrics = if parameters.is_empty() {
-        let mut first = [None; 3];
-        lti::StabilityTrace::default().batch(grid, tian, |_, row| {
-            let [_, _, _, _, unity, phase, _, gain] = row;
-            for (slot, value) in first.iter_mut().zip([unity, phase, gain]) {
-                *slot = slot.or(value);
-            }
-        })?;
-        first.map(|v| {
+        let [unity, phase, _, gain] = lti::StabilityTrace::lowest_margins(grid, tian)?;
+        [unity, phase, gain].map(|v| {
             v.map(|value| StbMetric {
                 value,
                 sigma: 0.,
@@ -197,18 +246,20 @@ pub(super) fn stability(
             })
         })
     } else {
-        let mut r = c
-            .stb_mismatch(
-                grid,
-                probe,
-                &parameters,
-                &draws.columns,
-                correlation,
-                &Backend::Auto,
-            )
-            .map_err(crate::outcome::execution)?;
-        align_phase_margin(c, probe, workers, &mut r)?;
-        [r.unity_gain_hz, r.phase_margin_deg, r.gain_margin_db]
+        lowest_refined_margins(grid, |hz| {
+            let mut r = c
+                .stb_refined_margins(
+                    hz,
+                    probe,
+                    &parameters,
+                    &draws.columns,
+                    correlation,
+                    &Backend::Auto,
+                )
+                .map_err(crate::outcome::execution)?;
+            align_phase_margin(c, probe, workers, &mut r)?;
+            Ok(r)
+        })?
     };
     table.columns(
         [

@@ -90,7 +90,13 @@ pub(super) fn validate_flags(flags: &Flags) -> Result<&'static str> {
         }
         _ => return Err("transient sens --preset requires cx or ax".into()),
     }
-    Ok(if transient { "tran" } else { "sens" })
+    Ok(if transient {
+        "tran"
+    } else if lti::sweep_override(flags) && !flags.contains_key("--analysis") {
+        "ac-sens"
+    } else {
+        "sens"
+    })
 }
 
 pub(super) fn validate_export(cards: &crate::cards::Cards, points: usize) -> Result<()> {
@@ -124,6 +130,18 @@ pub(crate) fn resolve_output(deck: &LoadedDeck, c: &Circuit) -> Result<(Node, No
     }
 }
 
+// A scalar C across one node has identically zero terminal voltage.
+// It has no storage slot, even in a circuit retaining zero-farad axes.
+fn shorted_capacitor(e: &zams_solve::SpiceElement) -> Option<f64> {
+    let ('c', [p, n], [value]) = (e.kind, e.nodes.as_slice(), e.args.as_slice()) else {
+        return None;
+    };
+    if p == n || (crate::front::is_spice_ground(p) && crate::front::is_spice_ground(n)) {
+        return crate::expr::scalar(value).ok();
+    }
+    None
+}
+
 pub(crate) fn solve(
     deck: &LoadedDeck,
     c: &Circuit,
@@ -131,7 +149,7 @@ pub(crate) fn solve(
     workers: usize,
     ac: bool,
 ) -> Result<zams_solve::SensitivityTable> {
-    let checked = |result: zams_solve::SensitivityTable, grid: Option<&[f64]>| {
+    let checked = |mut result: zams_solve::SensitivityTable, grid: Option<&[f64]>| {
         if result.parameters.is_empty() || result.points.is_empty() {
             return Err("empty sensitivity result".into());
         }
@@ -142,6 +160,20 @@ pub(crate) fn solve(
             })
         {
             return Err("incomplete sensitivity result".into());
+        }
+        // The adjoint differentiates the assembled stamp. Pull back the
+        // entire column (including mutual terms) before ranking or export.
+        for (i, (name, value)) in result.parameters.iter_mut().enumerate() {
+            if let Some(&(nominal, scale)) = deck.sensitivity_nominals.get(name) {
+                *value = nominal;
+                for point in &mut result.points {
+                    let d = point.derivatives[i] * scale;
+                    if !d.is_finite() {
+                        return Err(format!("nonfinite sensitivity for {name}").into());
+                    }
+                    point.derivatives[i] = d;
+                }
+            }
         }
         Ok(result)
     };
@@ -170,18 +202,28 @@ pub(crate) fn solve(
     } else {
         resolve_output(deck, c)?
     };
-    let result = if let Some(grid) = &grid {
+    let mut result = if let Some(grid) = &grid {
         c.ac_sensitivity(grid, output, &Backend::Auto)
             .map_err(crate::outcome::execution)?
     } else {
         c.dc_sensitivity(output, &Backend::Auto)
             .map_err(crate::outcome::execution)?
     };
+    if ac {
+        for e in deck.elements() {
+            if let Some(value) = shorted_capacitor(e) {
+                result.parameters.push((e.name.clone(), value));
+                for point in &mut result.points {
+                    point.derivatives.push(Default::default());
+                }
+            }
+        }
+    }
     checked(result, grid.as_deref())
 }
 
 pub(super) fn run(
-    deck: &LoadedDeck,
+    deck: &mut LoadedDeck,
     flags: &Flags,
     table: &mut Table,
     workers: usize,
@@ -192,7 +234,9 @@ pub(super) fn run(
     let ac = flags.get("--analysis").is_some_and(|a| a == "noise")
         || deck.sens.as_ref().and_then(|s| s.sweep).is_some()
         || lti::sweep_override(flags);
-    if let Some(request) = transient_request(flags)? {
+    let request = transient_request(flags)?;
+    deck.retain_zero_capacitance = ac || request.is_some();
+    if let Some(request) = request {
         if ac {
             return Err("transient sens cannot be combined with an AC sweep".into());
         }
@@ -205,7 +249,7 @@ pub(super) fn run(
             flags.get("--emit-ngspice").map(String::as_str),
         );
     }
-    let result = solve(deck, &circuit(deck)?, flags, workers, ac)?;
+    let result = solve(deck, &deck.sensitivity_circuit()?, flags, workers, ac)?;
     let cols: &[&str] = if ac {
         &[
             "frequency_hz",
@@ -242,44 +286,8 @@ pub(super) fn run(
 struct TransientAxes {
     labels: Vec<String>,
     params: Vec<TransientParameter>,
+    shorted: Vec<Contribution>,
     mos1: BTreeMap<String, Mos1Instance>,
-}
-
-// The Spectre reader retains a pre-temperature, parallel-scaled model.
-fn spectre_mos1(deck: &LoadedDeck, mos: &zams_solve::Mos1, model: &str) -> Result<Mos1Instance> {
-    let card = deck.models.get(model).ok_or("unknown Spectre MOS1 model")?;
-    let value = |key: &str| card.numeric.iter().rev().find(|p| p.0 == key).map(|p| p.1);
-    let defaults = zams_solve::Mos1::new(mos.kind, GROUND, GROUND, GROUND, GROUND);
-    let gmin = deck
-        .options
-        .get("gmin")
-        .map(|s| crate::expr::scalar(s))
-        .transpose()?
-        .unwrap_or(defaults.gmin);
-    let copies = [
-        (mos.kp, value("kp").unwrap_or(defaults.kp)),
-        (mos.gmin, value("gmin").unwrap_or(gmin)),
-        (mos.isat, value("is").unwrap_or(defaults.isat)),
-        (mos.cgdo, value("cgdo").unwrap_or(defaults.cgdo)),
-        (mos.cgso, value("cgso").unwrap_or(defaults.cgso)),
-        (mos.cgbo, value("cgbo").unwrap_or(defaults.cgbo)),
-        (mos.cj, value("cj").unwrap_or(defaults.cj)),
-        (mos.js, value("js").unwrap_or(defaults.js)),
-        (
-            mos.cox,
-            value("cox").unwrap_or_else(|| {
-                value("tox").map_or(defaults.cox, |t| 3.9 * 8.854214871e-12 / t)
-            }),
-        ),
-    ]
-    .into_iter()
-    .find(|(_, unit)| *unit > 0.)
-    .map(|(scaled, unit)| scaled / unit)
-    .ok_or("cannot determine Spectre MOS1 multiplier from zero model coefficients")?;
-    Ok(Mos1Instance {
-        copies,
-        junctions: 0,
-    })
 }
 
 // Keep the same axes and flattened element order for both adjoint paths.
@@ -287,6 +295,7 @@ fn transient_parameters(deck: &LoadedDeck, c: &Circuit) -> Result<TransientAxes>
     let mut mos1 = BTreeMap::new();
     let mut names = c.transient_mos1_instances();
     let mut params = Vec::new();
+    let mut shorted = Vec::new();
     let mut instance = 0;
     let primitive = |name: String| {
         (
@@ -315,8 +324,19 @@ fn transient_parameters(deck: &LoadedDeck, c: &Circuit) -> Result<TransientAxes>
     };
     for e in deck.elements() {
         let name = &e.name;
+        if let Some(nominal) = shorted_capacitor(e) {
+            shorted.push(Contribution {
+                name: parameter_label(deck, name),
+                nominal: deck
+                    .sensitivity_nominals
+                    .get(name)
+                    .map_or(nominal, |&(value, _)| value),
+                derivative: 0.,
+            });
+            continue;
+        }
         match e.kind {
-            'r' | 'c' | 'l' => params.push(primitive(name.clone())),
+            'r' | 'c' | 'l' | 'e' | 'g' | 'f' | 'h' => params.push(primitive(name.clone())),
             'v' | 'i' if e.args.len() == 1 || (e.args.len() == 2 && e.args[0] == "dc") => {
                 params.push(primitive(format!("{name}.dc")));
             }
@@ -348,13 +368,31 @@ fn transient_parameters(deck: &LoadedDeck, c: &Circuit) -> Result<TransientAxes>
             _ => {}
         }
     }
+    for port in &deck.rf.ports {
+        params.push(primitive(format!("{}.dc", port.name)));
+        params.push(primitive(format!("{}.z0", port.name)));
+    }
     for (extra, _) in &deck.extra {
         match extra {
+            Extra::Behavior {
+                name,
+                kind: crate::devices::BehaviorKind::Relay(relay),
+                ..
+            } => {
+                params.push(primitive(format!("{name}.rclosed")));
+                if relay.open.is_finite() {
+                    params.push(primitive(format!("{name}.ropen")));
+                }
+            }
             Extra::Linear { name, .. } | Extra::Mutual(name, ..) => {
                 params.push(primitive(name.clone()))
             }
-            Extra::Mos1(_, m, name, model) => {
-                params.extend(mos(name, Some(spectre_mos1(deck, m, model)?))?)
+            Extra::Mos1(_, m, name, _) => {
+                let instance = Mos1Instance {
+                    copies: m.multiplier,
+                    junctions: m.junctions.iter().filter(|&&c| c != 0.).count(),
+                };
+                params.extend(mos(name, Some(instance))?)
             }
             _ => {}
         }
@@ -363,6 +401,7 @@ fn transient_parameters(deck: &LoadedDeck, c: &Circuit) -> Result<TransientAxes>
     Ok(TransientAxes {
         labels,
         params,
+        shorted,
         mos1,
     })
 }
@@ -447,7 +486,7 @@ fn transient(
                 .into(),
         );
     }
-    let mut c = circuit(deck)?;
+    let mut c = deck.sensitivity_circuit()?;
     // The builder turns each deck .ic entry into a DC clamp, including zero volts.
     if !deck.ic.is_empty() {
         return Err("transient sens does not support .ic clamp release at DC startup".into());
@@ -486,9 +525,10 @@ fn transient(
     let TransientAxes {
         labels,
         params,
+        shorted,
         mos1,
     } = transient_parameters(deck, &c)?;
-    if params.is_empty() {
+    if params.is_empty() && shorted.is_empty() {
         return Err("no supported transient sensitivity parameters".into());
     }
     let screening = table.screening_limit.is_some() || export.is_some();
@@ -503,7 +543,7 @@ fn transient(
         .resistances(&c)?
         .start(c, config, vec![])
         .map_err(crate::outcome::execution)?;
-    let (gradients, used, counters) = if terminal {
+    let (mut gradients, used, counters) = if terminal {
         let mut schedule = request
             .schedule
             .unwrap_or(CheckpointSchedule::new(usize::MAX)?);
@@ -547,6 +587,17 @@ fn transient(
     if gradients.len() != labels.len() {
         return Err("incomplete transient sensitivity result".into());
     }
+    for (param, gradient) in params.iter().zip(&mut gradients) {
+        if let TransientParameter::Primitive(key) = param {
+            if let Some(&(nominal, scale)) = deck.sensitivity_nominals.get(key) {
+                gradient.nominal = nominal;
+                gradient.derivative *= scale;
+                if !gradient.derivative.is_finite() {
+                    return Err(format!("nonfinite transient sensitivity for {key}").into());
+                }
+            }
+        }
+    }
     let mut rows = labels
         .into_iter()
         .zip(gradients)
@@ -554,7 +605,8 @@ fn transient(
             name,
             nominal: d.nominal,
             derivative: d.derivative,
-        });
+        })
+        .chain(shorted);
     let mut ranked = Vec::new();
     if screening {
         ranked.extend(rows.by_ref());
@@ -627,7 +679,7 @@ R1 out 0 1
         .numeric
         .push(("roff".into(), f64::INFINITY));
     let mut table = Table::for_flags(&flags)?;
-    run(&deck, &flags, &mut table, 1)?;
+    run(&mut deck, &flags, &mut table, 1)?;
     let mut output = Vec::new();
     table.write(&mut output)?;
     assert_eq!(

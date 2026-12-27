@@ -377,6 +377,28 @@ fn three_level_veryl_sv_veryl_replays_hidden_state_and_binds_options() {
 }
 
 #[test]
+fn issue_1004_assertion_and_output_use_stderr_without_corrupting_drives() {
+    let dir = std::path::Path::new("../../tests/fixtures/issues/1004");
+    let output = invoke_in(
+        dir,
+        "--standalone --engine interp -s dut dut.sv",
+        "step d=0\nstep d=1\n",
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.stdout, b"outputs q=0\n");
+    let messages = String::from_utf8(output.stderr).unwrap();
+    for expected in [
+        "edge seen\n",
+        "Warning:",
+        "checking q",
+        "Error:",
+        "q is wrong",
+    ] {
+        assert!(messages.contains(expected), "{messages}");
+    }
+}
+
+#[test]
 fn clocked_and_combinational_finish_abort_before_drive() {
     let args = "-s Halt halt.sv --event --stop 2 --a2d clk:1 --a2d halt:1 \
                 --a2d immediate:1 --d2a q:1";

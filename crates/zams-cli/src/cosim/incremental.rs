@@ -251,7 +251,11 @@ pub(super) fn run(
         fs::rename(pending, path).map_err(crate::outcome::output)?;
     }
     if let RecordingMode::Stage(Some(buffer)) = recording.mode {
-        crate::outcome::stdout().write_all(&buffer)?;
+        if crate::outcome::json() {
+            std::io::stderr().write_all(&buffer)?;
+        } else {
+            crate::outcome::stdout().write_all(&buffer)?;
+        }
     }
     let _ = writeln!(
         std::io::stderr(),

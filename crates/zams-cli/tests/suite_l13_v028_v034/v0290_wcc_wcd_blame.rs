@@ -51,6 +51,60 @@ const CLIPPED: &str =
     "clipped\n.param x=agauss(0,1,1)\nV1 out 0 {max(x,min(-10*x-25,5))}\nR1 out 0 1k\n.end";
 
 #[test]
+fn issue_1341_mandatory_assertions_grade_corner_extraction_and_replay() {
+    let deck = include_str!("../../../../tests/fixtures/issues/1341/corner.sp");
+    for mode in ["wcd", "wcc"] {
+        let f = Fixture::new(deck);
+        let args = ["--extract", mode, "--spec", "v(out) < 1.2"];
+        let doc = parse(&corner(&f, "v(out)", &args, 1));
+        let row = &doc["summary"]["results"].array()[0];
+        assert_eq!(row["status"].string(), "FAIL");
+        assert!(row["reason"].string().contains(".assert"));
+        check_replay(&f, "v(out)", 1, "FAIL", Some(row["reason"].string()));
+        // An older result could have recorded PASS with these exact draws.
+        let saved = String::from_utf8(f.bytes("corner.json")).unwrap();
+        std::fs::write(f.0.join("corner.json"), saved.replace("FAIL", "PASS")).unwrap();
+        check_replay(&f, "v(out)", 1, "FAIL", Some(row["reason"].string()));
+    }
+    let f = Fixture::new(&deck.replace("v(b) max=0.5", "v(out) max=1.05"));
+    let args = ["--extract", "wcc", "--spec", "v(out) < 1.2"];
+    let mut tran = corner_args("v(out)");
+    tran[3] = "tran";
+    tran.extend(args);
+    let doc = parse(&f.run(&tran, 1));
+    let row = &doc["results"].array()[0];
+    assert!(row["reason"].string().contains(".assert"));
+    assert!((row["value"].number() - 1.15).abs() < 1e-10);
+
+    // Both nominal and the reported boundary satisfy this assertion. Only
+    // the search and confirmation see violations, which replay must retain.
+    let f = Fixture::new(&deck.replace("v(b) max=0.5", "v(out) max=1.16"));
+    let audit = [
+        "--extract",
+        "wcd",
+        "--spec",
+        "v(out) < 1.15",
+        "--threads",
+        "4",
+    ];
+    let doc = parse(&corner(&f, "v(out)", &audit, 1));
+    let row = &doc["summary"]["results"].array()[0];
+    assert_eq!(row["confirmation_runs"].number(), 4096.);
+    assert!(row["value"].number() < 1.16);
+    assert!(row["reason"].string().contains(".assert"));
+    check_replay(&f, "v(out)", 1, "FAIL", Some(row["reason"].string()));
+
+    let unknown = deck
+        .replace("max=0.5", "max=2")
+        .replace(".end", "Bopaque x 0 v=exp(-1e24*(time-0.345n)^2)\n.end");
+    let f = Fixture::new(&unknown);
+    let doc = parse(&corner(&f, "v(out)", &args, 5));
+    let reason = doc["summary"]["results"].array()[0]["reason"].string();
+    assert!(reason.contains(".assert"));
+    check_replay(&f, "v(out)", 5, "INCONCLUSIVE", Some(reason));
+}
+
+#[test]
 fn wcd_detects_a_clipped_failure_region_only_for_a_strict_limit() {
     let f = Fixture::new(CLIPPED);
     for (spec, code) in [("v(out) < 5", 5), ("v(out) <= 5", 0)] {

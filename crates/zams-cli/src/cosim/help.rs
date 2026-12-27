@@ -26,6 +26,7 @@ Digital simulation
 
 Recordings and results
   --json                          Emit one zams.result/2 document on stdout
+                                  Send DUT text, island reports and profiles to stderr
   -o FILE, --out FILE             Repeat for .zwf/.xwf2, .events, .fst, .vcd or .json
   --wave-out FILE, --wave FILE    XWF2 waveform (default cosim.xwf2)
   --event-log FILE                Transitions (default cosim.events)
@@ -60,7 +61,10 @@ Analog simulation and reporting
   --islands [report]  --profile  --threads N (1..256)
   --max-step SEC  --errpreset liberal|moderate|conservative
   --noise-fmax HZ  --noise-flicker  --noise-seed N  --noise-scale GAIN
-  --osdi FILE (repeatable)  --parasitics FILE  --param-seed N  --variation all|process|mismatch";
+  --osdi FILE (repeatable)  --param-seed N  --variation all|process|mismatch
+  --parasitics FILE             Add DSPF or SPEF RC to a single analog deck
+  --dspf FILE                   Replace one matching cell with its DSPF devices and RC
+  --collapse-shorts             Collapse eligible sub-microohm extraction taps";
 
 pub(crate) const MAP: &str = r#"Connection-map schema for zams cosim --connect MAP.json
 
@@ -121,10 +125,13 @@ Interface elements (IE)
   Settings       vdd, vss, domain, rhi, rlo, rz (ohms), low_ratio, high_ratio,
                  min_span_v, tr_ps, trise_ps, tfall_ps, tx_ps, tx_x_ps, x_policy
                  (snap|x), ref_node, vdiff_low, vdiff_high and connectmodule.
+                 tx_ps delays receiver transitions. A nonzero tx_x_ps overrides
+                 it for transitions to X. Neither key is valid on a d2a pin.
   Pin loads      c_pad_f, pull_up_ohm and pull_down_ohm.
   connectmodules Array of map-relative Verilog-AMS paths. Select a connectmodule
-                 by name. L2E vsup (or vdd) and vss set drive rails unless
-                 overridden by the map. Unspecified rails use live vdd and 0.
+                 by name. For L2E and E2L, vsup (or vdd) sets the high rail unless
+                 overridden by the map. L2E also accepts a fixed vss. Unspecified
+                 rails default to live vdd and ground.
                  rout, rhi, rlo and rz use ohms. Transition times use seconds.
                  analog V(a) <+ transition(!d, 0, 1e-12, 2e-12);
                  analog begin if (V(a) < 0.3) q = 0; if (V(a) > 0.7) q = 1; end

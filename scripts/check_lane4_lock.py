@@ -3,6 +3,7 @@
 
 import argparse
 import ast
+import fnmatch
 from functools import lru_cache
 import os
 from pathlib import Path
@@ -23,12 +24,33 @@ CORE = {
 }
 
 
-def protected(path):
+CORE_B_PATTERNS = (
+    SRC + "hb.rs",
+    SRC + "hb/*",
+    SRC + "floquet.rs",
+    SRC + "floquet/*",
+    SRC + "envelope/*",
+    SRC + "oscillator*",
+    SRC + "pole_zero*",
+    SRC + "tline*",
+    SRC + "lti*",
+)
+
+
+def is_core_a_root(path):
     if path.startswith(SRC):
         name = path[len(SRC):]
-        return (name in CORE or name.startswith(("condense/", "ccc/", "osdi/", "sparse_lu/"))
+        return (name in CORE or name.startswith(("condense/", "ccc/", "osdi/", "sparse_lu/", "device/"))
                 or ("/" not in name and name.startswith("sparse_lu")))
     return path.startswith("crates/zams-osdi/") or path == "crates/zams-cli/src/sim/windows.rs"
+
+
+def is_core_b_leaf(path):
+    return (not is_core_a_root(path)) and any(fnmatch.fnmatch(path, pat) for pat in CORE_B_PATTERNS)
+
+
+def protected(path):
+    return is_core_a_root(path) or is_core_b_leaf(path)
 
 
 def git(*args):
@@ -213,6 +235,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("base_ref")
     parser.add_argument("--allow-lane4", action="store_true", help="permit Lane 4 changes")
+    parser.add_argument(
+        "--allow-lane4-paths",
+        default="",
+        help="comma-separated non-root leaf path globs (or 'core-b') permitted under exclusive Core-B lease",
+    )
     args = parser.parse_args()
     if args.allow_lane4:
         print("Lane 4 lock BYPASSED (--allow-lane4)", file=sys.stderr)
@@ -220,10 +247,19 @@ def main():
     os.chdir(os.fsdecode(git("rev-parse", "--show-toplevel")).rstrip("\n"))
     base = git("rev-parse", "--verify", "--end-of-options", args.base_ref + "^{commit}").decode().strip()
     blocked = violations(base)
+    if args.allow_lane4_paths:
+        raw = [x.strip() for x in args.allow_lane4_paths.split(",") if x.strip()]
+        patterns = list(CORE_B_PATTERNS) if raw == ["core-b"] else raw
+        remaining = set()
+        for path in blocked:
+            if path in (LIB, MANIFEST) or is_core_a_root(path) or not any(fnmatch.fnmatch(path, pat) for pat in patterns):
+                remaining.add(path)
+        blocked = remaining
     if blocked:
         print("Lane 4 protected paths changed:", *sorted(blocked), sep="\n", file=sys.stderr)
         return 1
-    print("Lane 4 lock OK against", base)
+    mode = f" (--allow-lane4-paths={args.allow_lane4_paths})" if args.allow_lane4_paths else ""
+    print(f"Lane 4 lock OK{mode} against", base)
     return 0
 
 

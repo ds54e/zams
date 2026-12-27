@@ -103,8 +103,10 @@ uses the time-zero waveform values of independent voltage sources to
 initialize undeclared terminals connected to ground through one or more
 such sources. A floating source chain fixes only voltage differences.
 Specify its terminal voltages in `.ic` to set the local bias. With no node
-`.ic` or all-zero node conditions, startup skips this step and the local
-solve, including when a capacitor has an `ic=` override.
+`.ic` or all-zero node conditions, startup skips terminal biasing, including
+when a capacitor has an `ic=` override. OpenVAF implicit states still receive
+the OSDI initial-condition evaluation. In particular, `idt(x, ic)` starts at
+`ic` unless an explicit `.ic` overrides that internal state.
 
 This intentionally changes early samples relative to ngspice-47 `uic`.
 For OSDI comparisons, specify every external node in `.ic` and omit `uic`
@@ -141,6 +143,11 @@ being differentiated. The CLI also rejects `uic` with transient sensitivity.
 **Thermal accuracy.** The solver scales energy errors by heat capacity
 from the thermal Jacobian. BSIM-CMG and BSIM-BULK transients can still
 require extra steps.
+
+**VBIC area and noise.** On a level-9 `Q` card, positional area or `area=`
+multiplies the number of copies set by `m=`. Zams passes the product as
+the OSDI multiplier so VBIC 1.3 counts each emitter once in shot noise.
+This models parallel unit emitters for flicker noise as well.
 
 **VBIC self-heating.** A four-pin VBIC `Q` card without an explicit
 self-heating setting defaults to `sw_et=0`. Zams warns when the model
@@ -184,6 +191,25 @@ The Berkeley BSIM4 adapter batches by default. For [qualification](pdk.md#qualif
 - [Coupled reuse](cosim.md#reuse-a-coupled-boundary) restores one prefix and replays digital exchanges from zero. Edits to sources or pins invalidate reuse. Use `--verify-cold` to compare with a fresh run.
 - CLI [transient sensitivities](sensitivity.md#checkpointed-transient-sensitivity) require a terminal voltage referenced to ground. Derivatives hold the accepted time grid fixed. Use cx or ax. Specify a positive checkpoint budget once. Both full tape and replay reject `.ic` DC clamps, UIC and Spectre `skipdc=yes`. Checkpoint replay also rejects switches, hysteresis, noise, TRAL, projected startup and non-replayable hidden state. The snapshot budget does not bound total process memory.
 
+## Automatic feedback search
+
+[`stb --loops`](analyses.md#linear-analyses) shares one probe among controls
+on the same node, including a gate and a buffer input. MOS gates linked by
+passive components can share a probe even with separate drains. Capacitors
+between driven outputs may provide Miller compensation. They stay in the
+measured circuit but do not group the inputs.
+
+The probe splits a shared gate or a common feed to individual gate impedances,
+including parallel bypass capacitors. With `--parasitics`, the search follows
+DSPF and SPEF resistors, coupling capacitors and ideal ties. Probes must split
+deck terminals. A passive bypass around the probe, a feed requiring a split
+inside an extracted branch or multiport, or no common break puts the group
+under `not_analyzed`.
+
+Passive meshes alone yield no probes. The search flags behavioral sources,
+current controls and passive feedback from drain to source or collector to
+emitter as unsupported. Hidden controls can still leave loops undiscovered.
+
 ## Choosing a model or analysis
 
 - The [front end](netlists.md) accepts subsets
@@ -215,6 +241,12 @@ The Berkeley BSIM4 adapter batches by default. For [qualification](pdk.md#qualif
   for inconclusive scans and prebuilt libraries without provenance. These
   libraries can load and may execute unreported hooks during qualification
   or Newton trials. Use only trusted models with independently verified behavior.
+- HB requires time-independent OSDI device laws. For models without a
+  time-independence guarantee, Zams compares currents, charges, their
+  derivatives and step bounds at fixed biases on two grids spanning
+  successive periods. A change stops HB and its PAC and PNoise analyses.
+  Sampling can miss later or narrower changes. Use `pss`, `pss --pac` or
+  `pss --pnoise` for models driven by `$abstime`.
 - With `flicker=yes`, clocked noise accepts typed OSDI 0.4 white and
   flicker KCL currents together. Power laws with `0 <= exponent < 2`
   use the existing 19 poles. Signed flicker with a declared power law
@@ -249,10 +281,13 @@ The Berkeley BSIM4 adapter batches by default. For [qualification](pdk.md#qualif
   operating point. Lossy coupled lines need a common modal basis for
   transient analysis.
 - Autonomous PSS shooting verifies the orbit on a second mesh with twice
-  as many intervals. The separate autonomous HB Floquet check limits storage
+  as many intervals. The refined mesh has at least 256 intervals and
+  scales with the estimated period divided by the `.tran` maximum step.
+  Autonomous PSS and free-running HB check for unstable transverse modes.
+  The separate autonomous HB Floquet check limits storage
   for sparse charge maps on each refined mesh to 256 MiB. If it reports
   `autonomous Floquet refined mesh memory limit`, simplify the circuit
-  before retrying the phase-noise analysis.
+  before retrying the analysis.
 - For periodic RF, OSDI 0.5, or checkpointed sensitivity workflows, check convergence
   against a simpler reference. Halve the maximum time step or increase the
   harmonic count and compare the quantity you intend to report.
@@ -303,6 +338,9 @@ dependencies.
   A smaller integration step cannot supply missing high-frequency data.
   Resolve flight times with less than half a cycle between adjacent
   samples and include DC or enough low-frequency data to extrapolate it.
+  For a uniform lossless line with equal port references, the automatic
+  fit can recover the flight time and impedance mismatch. Its step
+  response includes the prompt reflection and subsequent round trips.
 - For delayed rational nports and unequal reflection paths the simulator
   lands on source arrivals and limits the step to one sixteenth of the
   shortest positive PULSE or PWL interval. The delay history stores cell
@@ -311,7 +349,8 @@ dependencies.
   Regenerate checkpoints made with the earlier endpoint history.
 - A finite-band test can reject inconsistent data but cannot establish
   causality outside the file. A subtracted Kramers–Kronig check on the
-  original samples accounts for both missing tails. It needs at least
+  original samples accounts for both missing tails and estimates local
+  quadrature error around resonances. It needs at least
   six samples. `nport_noncausal` indicates inconsistent phase.
   `nport_fit_residual` indicates excessive fit error. If both checks
   fail on unclipped samples, phase takes precedence when the inconsistency

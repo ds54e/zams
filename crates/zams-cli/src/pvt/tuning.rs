@@ -2,9 +2,9 @@ mod trim;
 use crate::{
     deck::{load_transient_deck, Probe},
     expr::scalar,
-    parse_flags,
+    outcome, parse_flags,
     periodic::autonomous,
-    Result,
+    Exit, Result,
 };
 use std::io::Write as _;
 use std::{collections::BTreeMap, fmt::Write, path::Path, thread};
@@ -44,6 +44,12 @@ fn parse(corner: &super::Corner) -> Result<BTreeMap<String, String>> {
     .ok_or_else(|| "unexpected PVT help option".into())
 }
 
+// The boxed CLI error cannot cross a worker boundary. Classify it before
+// formatting the corner or trim coordinate into the diagnostic.
+fn worker_error(prefix: String, e: Box<dyn std::error::Error>) -> (Exit, String) {
+    (outcome::classify(e.as_ref()), format!("{prefix}: {e}"))
+}
+
 pub(super) fn run(corners: &[super::Corner], jobs: usize) -> Result<()> {
     // Parse the same expanded values that were checked before dispatch.
     let plans = corners
@@ -59,12 +65,16 @@ pub(super) fn run(corners: &[super::Corner], jobs: usize) -> Result<()> {
                 .map(|(corner, flags)| {
                     scope.spawn(move || {
                         curve(flags, &corner.name, &corner.file)
-                            .map_err(|e| format!("corner {}: {e}", corner.name))
+                            .map_err(|e| worker_error(format!("corner {}", corner.name), e))
                     })
                 })
                 .collect();
             for run in runs {
-                curves.push(run.join().map_err(|_| "corner worker panicked")??);
+                curves.push(
+                    run.join()
+                        .map_err(|_| outcome::execution("corner worker panicked"))?
+                        .map_err(|(exit, message)| exit.error(message))?,
+                );
             }
             Ok(())
         })?;
@@ -108,7 +118,7 @@ fn curve(flags: &BTreeMap<String, String>, name: &str, file: &str) -> Result<Str
         return Err("--vctrl requires at least two strictly monotone voltages".into());
     }
     let source = flags.get("--source").map_or("Vctrl", String::as_str);
-    let mut deck = load_transient_deck(Path::new(file), flags)?;
+    let mut deck = load_transient_deck(Path::new(file), flags).map_err(outcome::input_source)?;
     crate::periodic::require_dc_start(&deck, "study pss")?;
     let source = deck.element_name(source)?.to_owned();
     if !deck.elements().iter().any(|e| {
@@ -130,14 +140,23 @@ fn curve(flags: &BTreeMap<String, String>, name: &str, file: &str) -> Result<Str
         let mut points = Vec::with_capacity(volts.len());
         let mut coarse = Vec::with_capacity(volts.len());
         let mut fine = Vec::with_capacity(volts.len());
+        let mut meshes = Vec::with_capacity(volts.len());
         for &v in &volts {
             deck.set_dc_source(&source, v)?;
             let (orbit, probe) = options
                 .shoot(&deck)
-                .map_err(|e| format!("Vctrl={v} V: {e}"))?;
+                .map_err(|e| outcome::execution(format!("Vctrl={v} V: {e}")))?;
+            meshes.push(orbit.samples().count() / 2);
             coarse.push(orbit.coarse_period.recip());
             fine.push(orbit.period.recip());
             points.push((orbit.period.recip(), autonomous::swing(&orbit, probe)));
+        }
+        // A change in the step-derived mesh must not look like a tuning
+        // shift. Use the finest requested mesh throughout the stencil.
+        let intervals = *meshes.iter().max().unwrap();
+        if meshes.iter().any(|&n| n != intervals) {
+            options.intervals = Some(intervals);
+            continue;
         }
         let mut slopes = Vec::with_capacity(volts.len());
         let mut resolved = true;
@@ -154,7 +173,7 @@ fn curve(flags: &BTreeMap<String, String>, name: &str, file: &str) -> Result<Str
                     .take(2)
                     .map(|pair| (pair[1] - pair[0]).abs())
                     .fold(f64::INFINITY, f64::min);
-                if options.intervals < MAX_INTERVALS || gap.abs() > 5e-8 * fine[i] / dv {
+                if intervals < MAX_INTERVALS || gap.abs() > 5e-8 * fine[i] / dv {
                     resolved = false;
                 } else if (7.0..=9.0).contains(&(previous_gap[i] / gap)) {
                     // AM-to-PM conversion of TR-BDF2 amplitude damping
@@ -169,17 +188,21 @@ fn curve(flags: &BTreeMap<String, String>, name: &str, file: &str) -> Result<Str
         if resolved {
             break (points, slopes);
         }
-        if options.intervals >= MAX_INTERVALS {
-            return Err("unresolved tuning gain: autonomous shooting meshes disagree".into());
+        if intervals >= MAX_INTERVALS {
+            return Err(Exit::Inconclusive
+                .error("unresolved tuning gain: autonomous shooting meshes disagree"));
         }
-        options.intervals *= 2;
+        options.intervals = Some(2 * intervals);
     };
 
     let mut rows = String::new();
     for (i, &(hz, swing)) in points.iter().enumerate() {
         let slope = slopes[i];
         if !hz.is_finite() || !swing.is_finite() || !slope.is_finite() {
-            return Err(format!("non-finite tuning result at Vctrl={} V", volts[i]).into());
+            return Err(outcome::execution(format!(
+                "non-finite tuning result at Vctrl={} V",
+                volts[i]
+            )));
         }
         writeln!(
             rows,

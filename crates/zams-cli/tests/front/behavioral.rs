@@ -364,3 +364,331 @@ Rlaw ref 0 R={1k*v(X1.Xsub.hidden)}",
     check_dc(&deck, "v(expr)", 4.);
     check_dc(&deck, "i(vref)", -0.00025);
 }
+
+fn last_value(csv: &str, column: usize) -> f64 {
+    csv.lines()
+        .last()
+        .unwrap()
+        .split(',')
+        .nth(column)
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+fn measurement(log: &str, name: &str) -> f64 {
+    log.lines()
+        .find_map(|line| line.strip_prefix(&format!("{name} = ")))
+        .unwrap_or_else(|| panic!("missing {name} in {log}"))
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn issue_1157_guarded_pulses_integrate_both_limits() {
+    let source = include_str!("../../../../tests/fixtures/issues/1157/step.sp");
+    for (start, end) in [(1954., 1956.), (1484., 1486.), (394., 398.), (2014., 2018.)] {
+        let deck = Deck::new(
+            &source
+                .replace("1954n", &format!("{start}n"))
+                .replace("1956n", &format!("{end}n")),
+        );
+        let csv = output(deck.run("sim", &["--probe", "v(o)"]));
+        // RC = 1 ms. Integrate the pulse, then discharge until tstop.
+        let expected =
+            -1e6 * ((start - end) * 1e-6_f64).exp_m1() * ((end - 3000.) * 1e-6_f64).exp();
+        close(last_value(&csv, 1), expected, 1e-4);
+    }
+    let narrow = source
+        .replace(
+            "time>1954n&&time<1956n?1m",
+            "2.0003u<=time&&2.0013u>=time?1",
+        )
+        .replace("C1 o 0 1p", "C1 o 0 1n")
+        .replace("10n 3u", "20n 8u");
+    let csv = output(Deck::new(&narrow).run("sim", &["--probe", "v(o)", "--reltol", "1e-5"]));
+    close(last_value(&csv, 1), 0.999994, 1e-6);
+}
+
+#[test]
+fn issue_1159_uic_initializes_derivative_arguments() {
+    let rc = include_str!("../../../../tests/fixtures/issues/1159/rc.sp");
+    let run = |src: &str| last_value(&output(Deck::new(src).run("sim", &["--probe", "v(o)"])), 1);
+    // ln(2/v) + 2(2-v) = t/RC. An additional 1 pF scales the log term.
+    for (src, scale) in [
+        (rc.to_owned(), 1.),
+        (rc.replace("R1", "C2 o 0 1p\nR1"), 1.001),
+    ] {
+        let v = run(&src);
+        close(scale * (2. / v).ln() + 2. * (2. - v), 1., 1e-4);
+    }
+    for argument in ["v(o)", "v(o)-1"] {
+        let law = format!("B1 o 0 I={{1n*ddt({argument})}}");
+        close(
+            run(&rc.replace("C1 o 0 C='1n*(1+2*v(o))'", &law)),
+            2. / std::f64::consts::E,
+            1e-5,
+        );
+    }
+    // RK4 integration with a 50 ps step of C(v)v' = -i-v/R, Li' = v.
+    let tank = include_str!("../../../../tests/fixtures/issues/1159/tank.sp");
+    close(run(tank), 1.455734455, 0.005);
+    close(run(&tank.replace("1n 1u", "0.1n 1u")), 1.455734455, 5e-5);
+}
+
+#[test]
+fn issue_1228_linear_flux_retains_sampled_winding_history() {
+    let flux = include_str!("../../../../tests/fixtures/issues/1228/flux.sp");
+    for l in [1., 100.] {
+        let run = |law: &str| {
+            let deck = Deck::new(&flux.replace("flux='1u*x'", law));
+            let out = deck.run("sim", &["--probe", "v(x),i(l1)"]);
+            let log = String::from_utf8_lossy(&out.stderr).into_owned();
+            (output(out), log)
+        };
+        let (csv, log) = run(&format!("flux='{l}u*x'"));
+        let (plain, plain_log) = run(&format!("{l}u"));
+        assert_eq!(csv.lines().count(), plain.lines().count());
+        for (row, reference) in csv.lines().skip(1).zip(plain.lines().skip(1)) {
+            for (a, b) in row.split(',').zip(reference.split(',')) {
+                close(a.parse().unwrap(), b.parse().unwrap(), 1e-13);
+            }
+        }
+        for name in ["peak", "at342"] {
+            close(
+                measurement(&log, name),
+                measurement(&plain_log, name),
+                1e-13,
+            );
+        }
+        let omega = std::f64::consts::TAU * 300e3;
+        let a = omega * l * 1e-9;
+        let peak = a / (1. + a * a).sqrt();
+        let phase = omega * 3.42e-6;
+        close(measurement(&log, "peak"), peak, 2e-4 * peak);
+        close(
+            measurement(&log, "at342"),
+            a * (phase.cos() + a * phase.sin()) / (1. + a * a),
+            2e-4 * peak,
+        );
+    }
+}
+
+#[test]
+fn issue_1333_exponential_charging_current_has_one_rising_crossing() {
+    let amm = include_str!("../../../../tests/fixtures/issues/1333/amm.sp");
+    let gate = include_str!("../../../../tests/fixtures/issues/1333/gate.sp");
+    let series = amm.replace("Vm x z 0\nC1 z 0 1n", "C1 x z 2n\nC2 z 0 2n\nR1 z 0 1g");
+    // The series midpoint leaks through 1 Gohm. The gate crossing is
+    // checked against a Gear run, the linear loads against C dV/dt.
+    let linear = 1e-6 + 1e-7 * 2000_f64.ln();
+    for (src, crossing) in [(amm, linear), (series.as_str(), linear), (gate, 1.653e-6)] {
+        let run = Deck::new(src).run("sim", &["--probe", "i(v1)"]);
+        let log = String::from_utf8(run.stderr).unwrap();
+        assert_eq!(run.status.code(), Some(5), "{log}");
+        assert!(log.contains("measurement fourth did not resolve"), "{log}");
+        close(measurement(&log, "last"), crossing, 3e-9);
+        close(measurement(&log, "late_rms"), 0., 5e-10);
+    }
+}
+
+#[test]
+fn issue_1334_clamped_voltage_recovers_both_ramp_currents() {
+    let ramp = include_str!("../../../../tests/fixtures/issues/1334/b.sp");
+    let pwl = ramp.replace(
+        "min(1,max(0,(time-0.5u)/0.2u))",
+        "pwl(time,0,0,0.5u,0,0.7u,1,10u,1)",
+    );
+    for src in [ramp, &pwl] {
+        let run = Deck::new(src).run("sim", &["--probe", "i(b1)"]);
+        let log = String::from_utf8_lossy(&run.stderr).into_owned();
+        let csv = output(run);
+        for row in csv.lines().skip(1) {
+            let (t, i) = row.split_once(',').unwrap();
+            let t: f64 = t.parse().unwrap();
+            if t > 0.51e-6 && t < 0.69e-6 {
+                close(i.parse().unwrap(), -5e-3, 1e-10);
+            }
+        }
+        close(measurement(&log, "last"), 0.7e-6, 1e-9);
+        for name in ["pk", "rms"] {
+            close(measurement(&log, name), 0., 1e-11);
+        }
+    }
+    // The clipping times can also depend on a prescribed voltage.
+    let limiter = ramp.replace(
+        "B1 x 0 V={min(1,max(0,(time-0.5u)/0.2u))}",
+        "V1 t 0 SIN(0 2 200k)\nB1 x 0 V={max(-1,min(1,v(t)))}",
+    );
+    let csv = output(Deck::new(&limiter).run("sim", &["--probe", "i(b1)"]));
+    for row in csv.lines().skip(1) {
+        let (t, i) = row.split_once(',').unwrap();
+        let t: f64 = t.parse().unwrap();
+        if (0.45e-6..2.08e-6).contains(&t) {
+            close(i.parse().unwrap(), 0., 1e-11);
+        }
+    }
+    // A series resistor removes the prescribed path. Catch the first
+    // alternating rate on the plateau before it creates a false crossing.
+    let sensed = limiter.replace("V1 t 0", "R11 s t 1k\nV1 s 0");
+    let run = Deck::new(&sensed).run("sim", &["--probe", "i(b1)"]);
+    let log = String::from_utf8_lossy(&run.stderr).into_owned();
+    output(run);
+    close(measurement(&log, "last"), 1. / (12. * 200e3), 3e-9);
+}
+
+#[test]
+fn issue_1344_fixed_clock_resolves_switch_node_charge() {
+    let buck = include_str!("../../../../tests/fixtures/issues/1344/buck.sp");
+    let deck = Deck::new(buck);
+    // Independent SDIRK2 on (iL, vout, Qdiode), with the two switch
+    // transitions at 5 and 105 ns. Check t = 300 us and settled t = 1.5 ms.
+    let args = [
+        "--fixed-clock",
+        "1u",
+        "--max-skip-cycles",
+        "1",
+        "--probe",
+        "v(o)",
+    ];
+    let one = output(deck.run("sim", &args));
+    let four = output(deck.run("sim", &[&args[..], &["--threads", "4"]].concat()));
+    assert_eq!(one, four);
+    close(last_value(&one, 3), 4.31410209, 0.002);
+    let pss = output(deck.run("pss", &["--poincare", "--period", "1u", "--probe", "v(o)"]));
+    close(last_value(&pss, 1), 4.28527508, 0.002);
+    let linear = buck
+        .replace(" cjo=50p", "")
+        .replace(".tran 20n", "Cx x 0 50p\n.tran 10n");
+    let csv = output(Deck::new(&linear).run("sim", &args));
+    close(last_value(&csv, 3), 4.346, 0.002);
+}
+
+#[test]
+fn issue_1158_prescribed_charge_reaches_pac_and_sidebands() {
+    let source = include_str!("../../../../tests/fixtures/issues/1158/pac.sp");
+    let pac = |law: &str, band: &str, probe: &str| {
+        let deck = Deck::new(&source.replace("B1 0 o I={1n*ddt(v(b))}", law));
+        let csv = output(deck.run(
+            "pac",
+            &[
+                "--period",
+                "10u",
+                "--frequency",
+                "13k",
+                "--probe",
+                probe,
+                "--source",
+                "V2",
+                "--sideband",
+                band,
+            ],
+        ));
+        (last_value(&csv, 3), last_value(&csv, 4))
+    };
+    let gain = std::f64::consts::TAU * 13e3 * 1e-6;
+    let product = "B1 0 o I={1n*ddt(v(b)*v(a)^2)}";
+    // v(a)^2 has mean 0.22 and a sine fundamental with amplitude 0.24.
+    for (law, ratio) in [
+        ("B1 0 o I={1n*ddt(v(b))}", 1.),
+        (product, 0.22),
+        ("C1 b x C='1n*(1+v(a)^2)'\nVx x 0 0\nF1 0 o Vx 1", 1.22),
+        ("C1 b x Q='1n*(x+x*x*x)'\nVx x 0 0\nF1 0 o Vx 1", 1.),
+    ] {
+        let (re, im) = pac(law, "0", "v(o)");
+        close(re, 0., 1e-9);
+        close(im, gain * ratio, 1e-8);
+    }
+    for (band, hz) in [("-1", 87e3), ("1", 113e3)] {
+        let (re, im) = pac(product, band, "v(o)");
+        close(re, std::f64::consts::TAU * hz * 0.12e-6, 1e-7);
+        close(im, 0., 1e-9);
+    }
+    let (_, im) = pac("C1 b 0 C='1n*(1+v(a)^2)'", "0", "i(V2)");
+    close(im, -gain * 1.22e-3, 1e-11);
+}
+
+#[test]
+fn issue_1158_transient_source_derivative_reaches_mismatch() {
+    let src = include_str!("../../../../tests/fixtures/issues/1158/tran.sp");
+    let sens = output(Deck::new(src).run("sens", &["--analysis", "tran", "--probe", "v(o)"]));
+    let row = sens
+        .lines()
+        .find(|line| line.starts_with("\"v2.dc\","))
+        .unwrap();
+    close(last_value(row, 2), 1., 1e-8);
+    let varied = Deck::new(&src.replace("V2 b 0 1", "V2 b 0 {agauss(1,0.1,1)}"));
+    let mismatch = output(varied.run("tranmatch", &["--probe", "v(o)"]));
+    close(last_value(&mismatch, 3), 0.1, 1e-9);
+}
+
+#[test]
+fn issue_1351_linear_capacitor_controls_lte_on_an_imposed_sine() {
+    let sine = include_str!("../../../../tests/fixtures/issues/1351/sine.sp");
+    let ripple = include_str!("../../../../tests/fixtures/issues/1351/ripple.sp");
+    for method in ["be", "trbdf2"] {
+        let run = |src: &str| {
+            let deck = Deck::new(src);
+            let sim = |workers| {
+                output(deck.run(
+                    "sim",
+                    &["--probe", "i(v1)", "--method", method, "--threads", workers],
+                ))
+            };
+            let csv = sim("1");
+            assert_eq!(csv, sim("4"));
+            last_value(&csv, 1)
+        };
+        // At four periods i(V1) = -2*pi*f*C.
+        for (cap, c) in [("1n", 1e-9), ("1u", 1e-6)] {
+            let amp = std::f64::consts::TAU * 1e6 * c;
+            close(
+                run(&sine.replace("x 0 1n", &format!("x 0 {cap}"))),
+                -amp,
+                amp * 1e-4,
+            );
+        }
+        // The series RC draws the difference between the drive and the
+        // low-pass response, including the exponential startup component.
+        let wt = std::f64::consts::TAU;
+        let load = 0.05 / 100. * wt / (1. + wt * wt) * (1. - (-2_f64).exp());
+        close(run(ripple), -0.05 * wt * 0.1 - load, 2e-5);
+    }
+}
+
+#[test]
+fn issue_1169_comparator_steps_transfer_charge_and_restart_at_both_edges() {
+    let source = include_str!("../../../../tests/fixtures/issues/1169/cmp.sp");
+    let mos = include_str!("../../../../tests/fixtures/issues/1169/mos.sp");
+    let run = |src: &str, method| {
+        let deck = Deck::new(src);
+        let sample = |workers| {
+            let r = deck.run("sim", &["--method", method, "--threads", workers]);
+            assert!(r.status.success(), "{method} {r:?}");
+            String::from_utf8(r.stderr).unwrap()
+        };
+        let log = sample("1");
+        assert_eq!(log, sample("4"));
+        log
+    };
+    for method in ["trap", "gear", "be", "trbdf2"] {
+        let log = run(
+            &source.replace(
+                ".end",
+                "\
+.meas tran up INTEG i(b1) FROM=0 TO=50n
+.meas tran down INTEG i(b1) FROM=50n TO=100n
+.end",
+            ),
+            method,
+        );
+        // High from 19 to 61 ns. Each 1 V step transfers C times 1 V.
+        close(measurement(&log, "x"), 42e-9, 2e-15);
+        close(measurement(&log, "up"), -10e-12, 1e-19);
+        close(measurement(&log, "down"), 10e-12, 1e-19);
+        let e = source.replace("B1 o 0 V={v(a)>0.9?1:0}", "E1 o 0 VALUE={u(v(a)-0.6)}");
+        close(measurement(&run(&e, method), "x"), 48e-9, 2e-15);
+        // ngspice-47 with the intrinsic Meyer gate and no series resistor.
+        close(measurement(&run(mos, method), "x"), 9.78534e-8, 1e-10);
+    }
+}

@@ -17,7 +17,7 @@ impl History {
             driven: &net.driven,
             previous: &self.previous.x,
             older: &self.older.x,
-            last_drive_gain: self.previous.a,
+            last_carrier: &self.previous.x[1],
             history: &self.charge,
             alpha: self.alpha,
             beta: self.beta,

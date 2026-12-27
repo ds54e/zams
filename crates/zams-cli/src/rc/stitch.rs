@@ -5,7 +5,7 @@ use crate::{
     Exit, Result,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet},
     path::Path,
 };
 
@@ -119,6 +119,12 @@ impl Network {
             }
             self.collapse();
         }
+        if flags.contains_key("--erc") {
+            // Keep ties between distinct host ports visible to ERC. A SPICE
+            // jumper has the same zero drop and a measurable branch current.
+            self.resistors
+                .extend(self.boundary_shorts.drain(..).map(|(p, n)| (p, n, 0.)));
+        }
         Ok(())
     }
     fn collapse(&mut self) {
@@ -131,8 +137,14 @@ impl Network {
         let mut fixed = self.ports.clone();
         fixed.extend(self.boundary_shorts.iter().flat_map(|&(p, n)| [p, n]));
         for (name, id) in self.names.iter() {
+            // Before elaboration, a host terminal like x1.mid may appear
+            // only as mid in the cell definition. Preserve candidate instance
+            // paths, but leave extraction taps such as x1.mid:1 eligible.
+            let key = self.circuit_aliases.get(&id).map_or(name, String::as_str);
             if name == "0"
                 || self.defined.0.contains_key(name)
+                || zams_solve::spice_terminal_instance(key)
+                    .is_some_and(|head| head.starts_with('x'))
                 || !name.contains(':') && self.defined.0.is_empty()
             {
                 fixed.insert(id);
@@ -188,7 +200,7 @@ impl Network {
 use crate::{
     cards::{split, Cards},
     expr::scalar,
-    front::{header, ReferenceHierarchy},
+    front::{header, subckt_name},
 };
 use std::path::PathBuf;
 use zams_solve::{SourceLine, SpiceLine};
@@ -269,23 +281,36 @@ fn parse_cell(path: &Path) -> Result<Cell> {
     let mut state = super::DspfState::default();
     let mut instances = false;
     let mut ended = false;
-    let mut lines: Vec<(usize, String)> = Vec::new();
-    for (i, s) in text.lines().enumerate() {
-        let s = s.trim();
-        if s.is_empty() {
-            continue;
+    let mut lines = crate::strip_bom(&text)
+        .lines()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            let s = s.trim();
+            let keep = !s.starts_with('*') || s.starts_with("*|") || super::dspf_instance_header(s);
+            (keep && !s.is_empty()).then_some((i + 1, s))
+        })
+        .peekable();
+    while let Some((line, head)) = lines.next() {
+        if head.starts_with('+') {
+            return Err(error(path, line, 7, "+", "unexpected continuation"));
         }
-        if let Some(tail) = s.strip_prefix('+') {
-            let (_, line) = lines
-                .last_mut()
-                .ok_or_else(|| error(path, i + 1, 7, "+", "unexpected continuation"))?;
-            line.push(' ');
-            line.push_str(tail);
-        } else if !s.starts_with('*') || s.starts_with("*|") || super::dspf_instance_header(s) {
-            lines.push((i + 1, s.into()));
+        // Strip each physical comment before folding the next '+' line.
+        let device = instances && device_card(head);
+        let mut text = if device {
+            crate::cards::dspf_device_text(head)
+        } else {
+            head
         }
-    }
-    for (line, text) in lines {
+        .to_owned();
+        while let Some((_, tail)) = lines.next_if(|(_, s)| s.starts_with('+')) {
+            let tail = &tail[1..];
+            text.push(' ');
+            text.push_str(if device {
+                crate::cards::dspf_device_text(tail)
+            } else {
+                tail
+            });
+        }
         let (cmd, args) = split(&text);
         let bad = |msg: &str| error(path, line, 7, cmd, msg);
         if super::dspf_instance_header(&text) {
@@ -297,10 +322,18 @@ fn parse_cell(path: &Path) -> Result<Cell> {
         }
         let tag = cmd.split('(').next().unwrap().to_ascii_lowercase();
         match tag.as_str() {
-            "*|dspf" | "*|design" | "*|date" | "*|vendor" | "*|program" | "*|version"
-            | "*|busbit" | "*|bus_delimiter" => (),
-            "*|delimiter" if args.trim() == ":" => (),
-            "*|divider" if matches!(args.trim(), "/" | ".") => (),
+            "*|dspf"
+            | "*|design"
+            | "*|date"
+            | "*|vendor"
+            | "*|program"
+            | "*|version"
+            | "*|busbit"
+            | "*|bus_delimiter"
+            | "*|operating_temperature" => (),
+            "*|devicefingerdelim" if matches!(args, "@" | "\"@\"") => (),
+            "*|delimiter" if matches!(args, ":" | "\":\"") => (),
+            "*|divider" if matches!(args, "/" | "." | "\"/\"" | "\".\"") => (),
             ".subckt" if cell.name.is_empty() && !ended => {
                 let (name, ports) = split(args);
                 cell.name = name.to_ascii_lowercase();
@@ -329,8 +362,11 @@ fn parse_cell(path: &Path) -> Result<Cell> {
                 super::dspf(&text, &mut state, &mut cell.rc, line as u64)
                     .map_err(|e| error(path, line, if tag == "*|i" { 6 } else { 7 }, cmd, e))?;
             }
+            _ if cell.name.is_empty() && tag.starts_with("*|") => {
+                return Err(bad(&format!("unsupported DSPF header {text}")))
+            }
             _ if ended || cell.name.is_empty() => return Err(bad("record outside DSPF cell")),
-            _ if instances && device_card(cmd) => {
+            _ if device => {
                 cell.devices.push(SpiceLine {
                     text,
                     source: Some(SourceLine {
@@ -456,8 +492,59 @@ fn geometry(d: &Device, path: &Path) -> Result<(f64, f64)> {
     Ok((width, value("l", None)?))
 }
 
-fn check_ownership(req: &Request, cell: &Cell, body: &[SpiceLine]) -> Result<()> {
+fn reconcile_mos(path: &Path, original: &Device, d: &Device, line: &mut SpiceLine) -> Result<f64> {
+    let bad = |msg: &str| error(path, d.line, 5, &d.name, msg);
+    let (width, length) = geometry(d, path)?;
+    let (expected, original_length) = geometry(original, path)?;
+    if length != original_length {
+        return Err(bad("conflicting device length"));
+    }
+    for k in ["sa", "sb", "sd", "nf", "m"] {
+        if original.params.contains_key(k) && !d.params.contains_key(k)
+            || d.params
+                .get(k)
+                .is_some_and(|v| scalar(v).ok().is_none_or(|n| !n.is_finite() || n < 0.))
+        {
+            return Err(bad(&format!("missing or invalid {k}")));
+        }
+    }
+
+    // Keep expressions unevaluated so they bind in the original scope on
+    // every draw. Copying an inline random call to multiple fingers would
+    // turn one sample into independent samples. Likewise we cannot infer
+    // per-finger junction geometry or source/drain resistance from a total.
+    let split = d.name != original.name || (width - expected).abs() > 1e-10 * expected;
+    for (key, value) in &original.params {
+        if matches!(key.as_str(), "w" | "l" | "nf" | "m" | "sa" | "sb" | "sd") {
+            continue;
+        }
+        let junction = matches!(key.as_str(), "ad" | "as" | "pd" | "ps");
+        if let Some(extracted) = d.params.get(key) {
+            if !junction && !same_value(value, extracted) {
+                return Err(bad(&format!("conflicting device parameter {key}")));
+            }
+        } else if split
+            && (junction
+                || matches!(key.as_str(), "nrd" | "nrs")
+                || crate::front::statistical_expression(value))
+        {
+            return Err(bad(&format!("missing per-finger parameter {key}")));
+        } else {
+            line.text.push_str(&format!(" {key}={value}"));
+        }
+    }
+    Ok(width)
+}
+
+fn check_ownership(
+    req: &Request,
+    cell: &mut Cell,
+    lines: &[SpiceLine],
+    matched: &MatchedScope,
+) -> Result<()> {
     let path = &req.path;
+    let (start, end) = matched.defs[matched.index];
+    let body = &lines[start + 1..end];
     let mut host = BTreeMap::new();
     for line in body.iter().filter(|l| !l.text.starts_with('.')) {
         if !device_card(&line.text) {
@@ -504,7 +591,7 @@ fn check_ownership(req: &Request, cell: &Cell, body: &[SpiceLine]) -> Result<()>
                 "detached *|I terminal",
             ));
         }
-        let key = (&pin.instance, &pin.terminal);
+        let key = (pin.instance.as_str(), pin.terminal.as_str());
         if pins.insert(key, pin).is_some() {
             return Err(error(
                 path,
@@ -526,7 +613,8 @@ fn check_ownership(req: &Request, cell: &Cell, body: &[SpiceLine]) -> Result<()>
         ));
     }
     let mut consumed = BTreeSet::new();
-    for line in &cell.devices {
+    let mut formal_ports = BTreeMap::<usize, Vec<String>>::new();
+    for line in &mut cell.devices {
         let d = device(path, line)?;
         let fail = |n, msg: &str| error(path, d.line, n, &d.name, msg);
         if !names.insert(d.name.clone()) {
@@ -578,54 +666,63 @@ fn check_ownership(req: &Request, cell: &Cell, body: &[SpiceLine]) -> Result<()>
         }
         let total = totals.entry(base.to_string()).or_insert(0.);
         if mos {
-            let (width, length) = geometry(&d, path)?;
-            if length != geometry(original, path)?.1 {
-                return Err(fail(5, "conflicting device length"));
-            }
-            for k in ["sa", "sb", "sd", "nf", "m"] {
-                if original.params.contains_key(k) && !d.params.contains_key(k)
-                    || d.params
-                        .get(k)
-                        .is_some_and(|v| scalar(v).ok().is_none_or(|n| !n.is_finite() || n < 0.))
-                {
-                    return Err(fail(5, &format!("missing or invalid {k}")));
-                }
-            }
-            *total += width;
+            *total += reconcile_mos(path, original, &d, line)?;
         }
+        let mut formals: &[String] = &[];
+        if d.name.starts_with('x') {
+            if let Some(&Some(scope)) = matched.masters.get(&d.values[0]) {
+                formals = match formal_ports.entry(scope) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => e.insert(matched.ports(lines, scope)?),
+                };
+            }
+        }
+        let labels: &[&[&str]] = if mos {
+            &super::pins::MOS_TERMINALS
+        } else if d.name.starts_with('j') {
+            &[&["d"], &["g"], &["s"], &["b"]]
+        } else if d.name.starts_with('q') {
+            &[&["c"], &["b"], &["e"], &["s"]]
+        } else if d.name.starts_with('d') {
+            &[&["p", "a"], &["n", "k"]]
+        } else if d.name.starts_with(['r', 'c', 'l', 'i', 'v']) {
+            &[&["p", "+", "pos"], &["n", "-", "neg"]]
+        } else {
+            &[&["p"], &["n"]]
+        };
         for (i, (tap, net)) in d.nodes.iter().zip(&original.nodes).enumerate() {
-            let labels: &[&str] = if mos || d.name.starts_with('j') {
-                &["d", "g", "s", "b"]
-            } else if d.name.starts_with('q') {
-                &["c", "b", "e", "s"]
-            } else {
-                &["p", "n"]
-            };
-            let terminal = labels.get(i).copied().unwrap_or("");
             let number = (i + 1).to_string();
-            let aliases: &[&str] = match (d.name.as_bytes()[0], i) {
-                (b'd', 0) => &["a"],
-                (b'd', 1) => &["k"],
-                (b'r' | b'c' | b'l' | b'i' | b'v', 0) => &["+", "pos"],
-                (b'r' | b'c' | b'l' | b'i' | b'v', 1) => &["-", "neg"],
-                _ => &[],
-            };
-            let mut labels = [terminal, &number]
+            let terminals = labels.get(i).copied().unwrap_or_default();
+            let formal = formals.get(i).map(String::as_str);
+            // A formal named "n" or "1" can be at any position. Never
+            // consume its tap as a positional alias for another pin.
+            let mut labels = formal
                 .into_iter()
-                .chain(aliases.iter().copied())
-                .filter(|s| !s.is_empty());
+                .chain(terminals.iter().copied())
+                .chain(std::iter::once(number.as_str()))
+                .filter(|&s| formal == Some(s) || !formals.iter().any(|f| f == s));
             let pin = labels
                 .clone()
-                .find_map(|t| pins.get(&(&d.name, &t.to_string())).copied());
+                .find_map(|t| pins.get(&(d.name.as_str(), t)).copied());
             if let Some(pin) = pin {
                 if nodes[pin.node as usize] != tap || &pin.net != net {
                     return Err(fail(6, "*|I terminal or net conflict"));
                 }
-                consumed.insert((&pin.instance, &pin.terminal));
+                // SPICE binds global ground before X port substitution, so a
+                // non-ground tap here would leave its wire disconnected.
+                if formal.is_some_and(crate::front::is_spice_ground)
+                    && !crate::front::is_spice_ground(tap)
+                {
+                    return Err(fail(6, "cannot rebind ground formal to a tap"));
+                }
+                consumed.insert((pin.instance.as_str(), pin.terminal.as_str()));
             } else if tap != net
                 || labels.any(|label| cell.rc.names.contains_key(&format!("{}:{label}", d.name)))
             {
-                return Err(fail(6, &format!("missing *|I {}:{terminal}", d.name)));
+                let label = formal
+                    .or_else(|| terminals.first().copied())
+                    .unwrap_or(&number);
+                return Err(fail(6, &format!("missing *|I {}:{label}", d.name)));
             }
         }
     }
@@ -651,7 +748,14 @@ fn check_ownership(req: &Request, cell: &Cell, body: &[SpiceLine]) -> Result<()>
 struct MatchedScope {
     index: usize,
     defs: Vec<(usize, usize)>,
+    masters: BTreeMap<String, Option<usize>>,
     chain: Vec<(usize, usize)>,
+}
+impl MatchedScope {
+    fn ports(&self, lines: &[SpiceLine], scope: usize) -> Result<Vec<String>> {
+        let (_, args) = split(&lines[self.defs[scope].0].text);
+        Ok(header(&args[subckt_name(args).len()..])?.0)
+    }
 }
 fn match_scope(lines: &[SpiceLine], req: &Request, cell: &Cell) -> Result<MatchedScope> {
     let path = &req.path;
@@ -667,22 +771,35 @@ fn match_scope(lines: &[SpiceLine], req: &Request, cell: &Cell) -> Result<Matche
     };
     let mut definitions = vec![(0, lines.len())];
     let mut scope = 0;
-    let mut matches = vec![];
+    // Definitions and calls must be unique and unconditional to be used
+    // on a selected path. Keep unavailable entries to detect ambiguities.
+    let mut masters = BTreeMap::new();
     let mut calls = BTreeMap::new();
+    let mut depth = 0usize;
     for (i, line) in lines.iter().enumerate() {
         let (cmd, args) = split(&line.text);
         let cmd = cmd.to_ascii_lowercase();
         match cmd.as_str() {
-            ".if" | ".alter" | ".lib" | ".inc" | ".include" => return Err(bad()),
+            ".alter" | ".lib" | ".inc" | ".include" => return Err(bad()),
+            ".if" => {
+                // Replacement removes the device body, so its branch choices
+                // must be unambiguous. Other cells keep their guards intact.
+                if scope != 0 && masters.get(target) == Some(&Some(scope)) {
+                    return Err(bad());
+                }
+                depth += 1;
+            }
+            ".endif" => depth = depth.checked_sub(1).ok_or_else(bad)?,
             ".subckt" => {
                 if scope != 0 {
                     return Err(bad());
                 }
                 scope = definitions.len();
                 definitions.push((i, lines.len()));
-                if crate::front::subckt_name(args).eq_ignore_ascii_case(target) {
-                    matches.push(scope);
-                }
+                masters
+                    .entry(subckt_name(args).to_ascii_lowercase())
+                    .and_modify(|slot| *slot = None)
+                    .or_insert((depth == 0).then_some(scope));
             }
             ".ends" => {
                 definitions[scope].1 = i;
@@ -707,26 +824,43 @@ fn match_scope(lines: &[SpiceLine], req: &Request, cell: &Cell) -> Result<Matche
                     ));
                 }
             }
-            _ if cmd.starts_with('x') && calls.insert((scope, cmd.clone()), i).is_some() => {
-                return Err(bad())
+            _ if cmd.starts_with('x') => {
+                if req.inst.is_none()
+                    && depth > 0
+                    && header(args).is_ok_and(|(pos, _)| pos.last().is_some_and(|s| s == target))
+                {
+                    return Err(bad());
+                }
+                let call = (depth == 0).then_some(i);
+                // Different branches can reuse the same local instance name.
+                if let Some(previous) = calls.insert((scope, cmd), call) {
+                    if previous.is_some() || call.is_some() {
+                        return Err(bad());
+                    }
+                }
             }
             _ => (),
         }
     }
-    let [index] = matches[..] else {
+    if scope != 0 || depth != 0 {
         return Err(bad());
-    };
+    }
+    let index = masters.get(target).copied().flatten().ok_or_else(bad)?;
     let mut chain = Vec::new();
     if let Some(inst) = &req.inst {
-        let hierarchy = ReferenceHierarchy::new(lines).map_err(|_| bad())?;
-        let mut prefix = String::new();
         for part in inst.split('.') {
-            let i = *calls.get(&(scope, part.to_string())).ok_or_else(bad)?;
-            if !prefix.is_empty() {
-                prefix.push('.');
-            }
-            prefix.push_str(part);
-            scope = hierarchy.scope(&prefix).ok_or_else(bad)?;
+            let i = calls
+                .get(&(scope, part.to_string()))
+                .copied()
+                .flatten()
+                .ok_or_else(bad)?;
+            let (pos, _) = header(split(&lines[i].text).1).map_err(|_| bad())?;
+            scope = pos
+                .last()
+                .and_then(|name| masters.get(name))
+                .copied()
+                .flatten()
+                .ok_or_else(bad)?;
             chain.push((scope, i));
         }
         if scope != index {
@@ -736,6 +870,7 @@ fn match_scope(lines: &[SpiceLine], req: &Request, cell: &Cell) -> Result<Matche
     Ok(MatchedScope {
         index,
         defs: definitions,
+        masters,
         chain,
     })
 }
@@ -792,10 +927,9 @@ pub(crate) fn substitute(cards: &mut Cards, flags: &BTreeMap<String, String>) ->
             return Err(error(path, cell.line, 3, name, "overlapping stitches"));
         }
         seen.push((name.clone(), req.inst.clone()));
-        let MatchedScope { index, defs, chain } = match_scope(lines, req, &cell)?;
-        let (start, end) = defs[index];
-        let (_, ports) = split(split(&lines[start].text).1);
-        let (ports, _) = header(ports)?;
+        let matched = match_scope(lines, req, &cell)?;
+        let (start, end) = matched.defs[matched.index];
+        let ports = matched.ports(lines, matched.index)?;
         if ports != cell.ports || ports.iter().collect::<BTreeSet<_>>().len() != ports.len() {
             return Err(error(
                 path,
@@ -809,7 +943,8 @@ pub(crate) fn substitute(cards: &mut Cards, flags: &BTreeMap<String, String>) ->
         cell.bind_ground(cards, &globals, flags.get("--source").map(String::as_str))
             .map_err(|e| error(path, cell.line, 7, "*|GROUND_NET", e))?;
         let body = &lines[start + 1..end];
-        check_ownership(req, &cell, body)?;
+        check_ownership(req, &mut cell, lines, &matched)?;
+        let MatchedScope { defs, chain, .. } = matched;
         let mut replacement: Vec<_> = body
             .iter()
             .filter(|l| l.text.starts_with('.'))

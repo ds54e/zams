@@ -37,7 +37,8 @@ pub(super) fn import(mut args: impl Iterator<Item = String>) -> Result<()> {
     if data.len() > CAP {
         return Err("waveform exceeds 256 MiB".into());
     }
-    let mut bytes = data.as_slice();
+    // Only the leading header is text. Keep binary samples byte-for-byte.
+    let mut bytes = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
     let mut index = 0;
     while !bytes.is_empty() {
         let target = (index == plot).then_some(tmp.as_path());

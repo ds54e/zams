@@ -817,16 +817,12 @@ ends
 drive (in 0) vsource dc=1
 top (in mid) arm r_val=r_nom
 bottom (mid 0) resistor r=1000";
-    for (mode, reference) in [("all", "process"), ("mismatch", "mismatch")] {
-        let expected = if mode == "all" {
-            deck.into()
-        } else {
-            deck.replace("r_val=r_nom", "r_val=1000")
-        };
-        assert_eq!(
-            mc(deck, "v(mid)", mode, "8", "1"),
-            mc(&expected, "v(mid)", reference, "8", "1")
-        );
+    // r_val has no law of its own. Both spellings receive r_nom's sample.
+    let expected = deck.replace("r_val=r_nom", "r_val=1*r_nom");
+    for mode in ["all", "mismatch", "process"] {
+        let csv = mc(deck, "v(mid)", mode, "8", "1");
+        assert_eq!(csv, mc(&expected, "v(mid)", mode, "8", "1"));
+        assert!(samples(&csv).iter().any(|&v| v != 0.5));
     }
     let direct = deck
         .replace("r_val", "r_nom")
@@ -836,6 +832,76 @@ bottom (mid 0) resistor r=1000";
         mc(&expression, "v(mid)", "process", "8", "1"),
         mc(&direct, "v(mid)", "process", "8", "1")
     );
+}
+
+#[test]
+fn issue_1165_bare_arguments_share_the_parent_sample_with_the_child() {
+    let ratio = include_str!("../../../../tests/fixtures/issues/1165/ratio.scs");
+    let reference = ratio.replace("ohms=r", "ohms=1*r");
+    let expected = mc(&reference, "v(out)", "mismatch", "16", "1");
+    assert!(samples(&expected).iter().all(|&v| (v - 0.5).abs() < 1e-14));
+    let mismatch = |text: &str| success(run("dcmatch", text, &["--probe", "v(out)"]));
+    let zero = mismatch(&reference);
+    assert!(zero
+        .lines()
+        .skip(1)
+        .all(|row| row.split(',').nth(3) == Some("0")));
+    for rhs in ["r", "(r)", "{r}", "+r", "rr"] {
+        let deck = ratio
+            .replace("parameters r=1k", "parameters r=1k rr=r")
+            .replace("ohms=r", &format!("ohms={rhs}"));
+        assert_eq!(
+            mc(&deck, "v(out)", "mismatch", "16", "4"),
+            expected,
+            "{rhs}"
+        );
+        assert_eq!(mismatch(&deck), zero, "{rhs}");
+    }
+    let circuit = ratio.replace("vsource dc=1", "vsource dc=1 mag=1");
+    for (mode, card) in [
+        ("dc", "op1 dc"),
+        ("ac", "a ac freq=1k"),
+        ("tran", "t tran step=1n stop=2n"),
+    ] {
+        let deck = circuit.replace("op1 dc", card);
+        let output = success(run(
+            "mc",
+            &deck,
+            &[
+                "--analysis",
+                mode,
+                "--runs",
+                "4",
+                "--seed",
+                "1",
+                "--threads",
+                "1",
+                "--probe",
+                "v(out)",
+            ],
+        ));
+        assert_eq!(
+            output,
+            "run,status,v(out)\n0,ok,0.5\n1,ok,0.5\n2,ok,0.5\n3,ok,0.5\n"
+        );
+    }
+
+    let vt = include_str!("../../../../tests/fixtures/issues/1165/vt.scs");
+    let reference = vt.replace("shift=dvt", "shift=dvt*1");
+    let output = mc(vt, "v(g)", "mismatch", "32", "1");
+    assert_eq!(output, mc(&reference, "v(g)", "mismatch", "32", "4"));
+    assert!(samples(&output).windows(2).any(|p| p[0] != p[1]));
+    let report = success(run("dcmatch", vt, &["--probe", "v(g)"]));
+    let sigma = report
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .nth(3)
+        .unwrap()
+        .parse::<f64>()
+        .unwrap();
+    assert!((sigma - 0.005).abs() < 1e-10, "{report}");
 }
 
 #[test]
@@ -3305,7 +3371,7 @@ fn structural_list_coordinates_keep_alias_values_from_their_prefix() {
     ] {
         let deck = format!(
             "simulator lang=spectre
-parameters y=0 z=0
+parameters x=0 y=0 z=0
 if (z) {{ parameters gain=20 }}
 else {{ parameters gain=2 }}
 if (y > 10) {{ drive (out 0) vsource dc=100+y }}
@@ -4263,7 +4329,16 @@ s sweep dev=gate param=dc {axis} {{
   operating dc
 }}"
         );
-        let output = success(run("dc", &deck, &["--probe", "v(out)", "--threads", "3"]));
+        let args = ["--probe", "v(out)", "--threads", "3"];
+        let output = success(run("dc", &deck, &args));
+        if axis.starts_with("values=") {
+            let (circuit, _) = deck.split_once("s sweep").unwrap();
+            let direct = format!("{circuit}operating dc dev=gate param=dc {axis}");
+            assert_eq!(
+                success(run("dc", &direct, &args)),
+                output.replacen("gate_dc", "source_value", 1)
+            );
+        }
         output
             .lines()
             .skip(1)
@@ -4847,35 +4922,70 @@ b (lo) stage setting=0.5"
 }
 
 #[test]
+fn spectre_instance_rhs_uses_the_caller_while_spice_retains_sibling_bindings() {
+    let src = include_str!("../../../../tests/fixtures/issues/1175/stage.scs");
+    let dc = |deck: &str| success(run("dc", deck, &["--probe", "v(n),v(p)"]));
+    for (args, expected) in [
+        ("wn=wn*4 wp=wn*8", "4,8"),
+        ("wp=wn*8 wn=wn*4", "4,8"),
+        ("wn=wp wp=wn", "2,1"),
+        ("wp=wn wn=wp", "2,1"),
+        ("wn=wn*4 wp=2 m=wn", "4,2"),
+    ] {
+        let deck = src.replace("wn=wn*4 wp=wn*8", args);
+        assert_eq!(dc(&deck), format!("v(n),v(p)\n{expected}\n"), "{args}");
+    }
+    let sweep = src.replace("op1 dc", "sw sweep param=wn values=[1 2] {\nop1 dc\n}");
+    assert_eq!(dc(&sweep), "wn,v(n),v(p)\n1,4,8\n2,8,16\n");
+    let nested = src.replace(
+        "x1 (n p) stage wn=wn*4 wp=wn*8",
+        "subckt parent (n p) wn=3
+x1 (n p) stage wn=wn*4 wp=wn*8
+ends parent
+x0 (n p) parent wn=2",
+    );
+    assert_eq!(dc(&nested), "v(n),v(p)\n8,16\n");
+    let mixed = src.replace(
+        "x1 (n p) stage wn=wn*4 wp=wn*8",
+        "simulator lang=spice
+X1 n p stage wn={wn*4} wp={wn*8}
+simulator lang=spectre",
+    );
+    assert_eq!(dc(&mixed), "v(n),v(p)\n4,32\n");
+}
+
+#[test]
 fn spectre_instance_arguments_keep_written_order_through_overlays() {
+    // a always reads the caller's z. Include the formal z in the output
+    // separately so each overlay must still update its target.
     let src = "simulator lang=spectre
 parameters z=9
 subckt cell (p) a=0 z=0
-drive (p 0) vsource dc=a
+drive (p 0) vsource dc=a+z
 ends
 u (out) cell z=3 a=z";
     let dc = |deck: &str| success(run("dc", deck, &["--probe", "v(out)"]));
     for deck in [src.to_owned(), src.replace("dc=a", "dc=max(a,0)")] {
-        assert_eq!(dc(&deck), "v(out)\n3\n");
-        assert_eq!(dc(&deck.replace("z=3 a=z", "a=z z=3")), "v(out)\n9\n");
+        assert_eq!(dc(&deck), "v(out)\n12\n");
+        assert_eq!(dc(&deck.replace("z=3 a=z", "a=z z=3")), "v(out)\n12\n");
         let bare = deck.replace(" z=3 a=z", "");
         assert_eq!(
             dc(&format!(
                 "{bare}\nb altergroup {{\nu (out) cell z=5 a=z\n}}"
             )),
-            "alter,v(out)\n0,0\n1,5\n"
+            "alter,v(out)\n0,0\n1,14\n"
         );
         assert_eq!(
             dc(&format!(
                 "{deck}\nb alter dev=u param=z value=5\nc altergroup {{\nu (out) cell z=7\n}}"
             )),
-            "alter,v(out)\n0,3\n1,5\n2,7\n"
+            "alter,v(out)\n0,12\n1,14\n2,16\n"
         );
         assert_eq!(
             dc(&format!(
                 "{deck}\ns sweep dev=u param=z values=[4 5] {{\nrun dc\n}}"
             )),
-            "u_z,v(out)\n4,4\n5,5\n"
+            "u_z,v(out)\n4,13\n5,14\n"
         );
     }
 }
@@ -5127,4 +5237,120 @@ sweep1 ac freq=1k";
         success(run("ac", deck, &args)),
         success(run("ac", &zero, &args))
     );
+}
+
+#[test]
+fn issue_0920_alter_epochs_match_op_and_driven_pss() {
+    let deck = include_str!("../../../../tests/fixtures/issues/0920/alter.scs");
+    for text in [
+        deck.to_owned(),
+        deck.replace(
+            "a1 alter param=rl value=3k",
+            "a1 altergroup {\nparameters rl=3k\n}",
+        ),
+        deck.replace("op2 dc", "simulator lang=spice\n.op"),
+    ] {
+        let op = success(run("op", &text, &[]));
+        assert_eq!(
+            op,
+            "alter,v(in),v(out),i(v1)\n0,1,0.5,-0.0005\n1,1,0.75,-0.00025\n"
+        );
+    }
+    let hb = include_str!("../../../../tests/fixtures/issues/0920/hb.scs");
+    let solve = |deck: &str| success(run("hb", deck, &["--probe", "v(out)"]));
+    let out = solve(hb);
+    assert_eq!(out, solve(&hb.replace(" pss ", " hb ")));
+    assert!(out.contains("0,\"v(out)\",1000000,1,1000000,0.5,"));
+    assert!(out.contains("1,\"v(out)\",1000000,1,1000000,0.75,"));
+}
+
+#[test]
+fn issue_0942_spectre_temperatures_survive_expression_binding_and_guards() {
+    let deck = include_str!("../../../../tests/fixtures/issues/0942/max.scs");
+    for function in ["max", "min", "pow"] {
+        let deck = deck.replace("max", function);
+        let dc = |netlist: &str| success(run("dc", netlist, &[]));
+        assert_eq!(dc(&deck), "v(t)\n0.077\n");
+        assert_eq!(dc(&deck.replace("o1 options temp=77", "")), "v(t)\n0.027\n");
+        let nominal = deck
+            .replace("amb=temp", "amb=tnom")
+            .replace("temp=77", "temp=77 tnom=42");
+        assert_eq!(dc(&nominal), "v(t)\n0.042\n");
+        assert_eq!(
+            dc(&deck.replace("d1 dc", "s sweep param=temp values=[27 77] {\nd1 dc\n}")),
+            "temp,v(t)\n27,0.027\n77,0.077\n"
+        );
+    }
+    let deck = include_str!("../../../../tests/fixtures/issues/0942/if.scs");
+    for condition in ["temp > 50", "amb > 50", "tnom == 27"] {
+        let text = deck.replace(
+            "if (temp > 50)",
+            &format!("parameters amb=temp\nif ({condition})"),
+        );
+        assert_eq!(success(run("dc", &text, &[])), "v(t)\n0.5\n");
+    }
+    let text = deck
+        .replace("temp=77", "temp=77 tnom=35")
+        .replace("temp > 50", "tnom > 50");
+    assert_eq!(success(run("dc", &text, &[])), "v(t)\n1\n");
+}
+
+#[test]
+fn issue_0944_mixed_spice_axes_follow_each_spectre_trial() {
+    let step = include_str!("../../../../tests/fixtures/issues/0944/step.scs");
+    let temp = include_str!("../../../../tests/fixtures/issues/0944/temp.scs");
+    let range = step.replace("list {base} {base+0.15}", "{base} {base+0.2} 0.2");
+    for (deck, delta) in [(step, 0.15), (&range, 0.2), (temp, 0.)] {
+        let probe = if delta == 0. {
+            "v(c),v(b)"
+        } else {
+            "v(a),v(b)"
+        };
+        for analysis in ["op", "dc", "tran"] {
+            let deck = if analysis == "tran" {
+                deck.replace(".op", ".tran 1n 2n")
+            } else {
+                deck.to_owned()
+            };
+            let args = [
+                "--analysis",
+                analysis,
+                "--runs",
+                "2",
+                "--seed",
+                "5",
+                "--probe",
+                probe,
+            ];
+            let out = deterministic("mc", &deck, &args);
+            let options = deck.replace(
+                "simulator lang=spice",
+                "o1 options temp=27\nsimulator lang=spice",
+            );
+            assert_eq!(out, success(run("mc", &options, &args)));
+            let mut rows = out.lines().skip(1);
+            let mut draws = [0.; 2];
+            for index in 0..2 {
+                for (run, draw) in draws.iter_mut().enumerate() {
+                    let row: Vec<_> = rows.next().unwrap().split(',').collect();
+                    assert_eq!(row[1], run.to_string());
+                    let value: f64 = row[row.len() - 2].parse().unwrap();
+                    let base: f64 = row.last().unwrap().parse().unwrap();
+                    if index == 0 {
+                        *draw = base;
+                    }
+                    assert_eq!(base, *draw);
+                    let expected = if delta == 0. {
+                        base * [50., 100.][index]
+                    } else {
+                        base + index as f64 * delta
+                    };
+                    assert!((value - expected).abs() < 1e-12, "{out}");
+                    assert_eq!(row[0].parse::<f64>().unwrap(), value);
+                }
+            }
+            assert_ne!(draws[0], draws[1]);
+            assert!(rows.next().is_none());
+        }
+    }
 }

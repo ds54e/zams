@@ -687,14 +687,16 @@ fn ngspice47_base_conductance_follows_trb_when_rbm_is_omitted() -> Result<()> {
             close(c.jacobians(0., &x)?.0.get(b, b), gx, 1e-15);
         }
     }
-    // Without TRM, omitted RBM follows scaled RB including AREA.
+    // At high injection the distributed base approaches RBM = 100 / AREA.
+    // Ib = 95.70672629 mA and IRB = 2 pA give a crowding weight of 3.590316e-6.
     let c = spice("* omitted rbm\n.temp 77\nQ1 c b 0 q 2\n.model q npn(rb=100 trb1=.01 irb=1p)")?;
     let mut x = c.initial();
     x[c.bjt_nodes(0)[1].0] = 0.8;
     let b = c.node("b").unwrap().0;
-    close(c.jacobians(0., &x)?.0.get(b, b), 1. / 75., 1e-15);
+    let rb = 50. + (75. - 50.) * 3.59031565427923e-6;
+    close(c.jacobians(0., &x)?.0.get(b, b), 1. / rb, 1e-15);
 
-    // Without IRB or an explicit RBM, TRM has no effect. At 77 C
+    // With unit base charge and no IRB, only RB contributes. At 77 C
     // ngspice-47 reports GX = 1 / (100 * (1 + .002*50 + 5e-6*50^2)).
     let c = spice(
         "* hot base\n.temp 77\nQ1 c b 0 q\n.model q npn(rb=100 trb1=.002 trb2=5e-6 trm1=.01)",
@@ -721,7 +723,7 @@ Q1 c b 0 qm 2
         let c = build(deck)?;
         let x = c.dc(0., &Backend::Sparse)?;
         let b = c.node("b").unwrap().0;
-        // With IRB and RBM omitted, a nonzero TRM1 leaves GX = AREA / RB(T).
+        // With unit base charge and no IRB, GX = AREA / RB(T).
         let rb = 100. * (1. - 0.002 * 50. + 5e-6 * 50. * 50.);
         close(c.jacobians(0., &x)?.0.get(b, b), 2. / rb, 1e-15);
     }
@@ -735,8 +737,48 @@ fn base_resistance_bounds_are_checked_after_card_assignment_and_scaling() -> Res
         assert!(build(card).unwrap_err().to_string().contains("rbm"));
     }
     build("rbm=10 rb=10")?;
-    let hot = spice("* scaled rbm\n.temp 77\nQ1 c b 0 q\n.model q npn(rb=10 rbm=9 trm1=0.01)");
-    assert!(hot.unwrap_err().to_string().contains("rbm"));
+    // The ordering constraint applies at TNOM. The two temperature
+    // polynomials can cross, but each resistance must stay nonnegative.
+    spice("* scaled rbm\n.temp 77\nQ1 c b 0 q\n.model q npn(rb=10 rbm=9 trm1=0.01)")?;
+    for tc in ["trm1", "trb1"] {
+        let hot = spice(&format!(
+            "* invalid scaling\n.temp 77\nQ1 c b 0 q\n.model q npn(rb=10 rbm=9 {tc}=-0.03)"
+        ));
+        assert!(hot.unwrap_err().to_string().contains("resistance"));
+    }
+    Ok(())
+}
+
+#[test]
+fn omitted_rbm_matches_nominal_rb_before_temperature_scaling() -> Result<()> {
+    // ngspice-47 collector currents at 125 C, rounded to 0.1 uA.
+    for (params, hot_ma) in [
+        ("irb=0.5m trb1=2m", 13.7389),
+        ("irb=0.5m trb1=2m trm1=-1m", 14.1593),
+        ("ikf=5m trb1=2m", 6.2480),
+        ("ikf=5m trm1=-2m", 6.9475),
+        ("irb=0.5m trm1=-2m", 16.1478),
+    ] {
+        for temp in [-40, 27, 125] {
+            let current = |rbm: &str| -> Result<f64> {
+                let c = spice(&format!(
+                    "* default minimum base resistance
+.model q npn(is=1e-15 bf=50 rb=500 {params} {rbm})
+.temp {temp}
+.options tnom=27 reltol=1e-7 abstol=1e-15 vntol=1e-9
+Vc c 0 2
+Vb b 0 0.8
+Q1 c b 0 0 q"
+                ))?;
+                Ok(-c.dc(0., &Backend::Auto)?[c.branch("vc").unwrap().0])
+            };
+            let omitted = current("")?;
+            assert_eq!(omitted, current("rbm=500")?, "{temp} C, {params}");
+            if temp == 125 {
+                close(omitted, hot_ma * 1e-3, 1e-7);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -790,7 +832,7 @@ fn implicit_rbm_is_continuous_at_zero_trm() -> Result<()> {
         Ok(c.jacobians(0., &x)?.0.get(b, b))
     };
     let zero = conductance(0., 1)?;
-    close(zero, 1. / 75., 1e-15);
+    close(zero, 1. / (50. + 25. * 3.59031565427923e-6), 1e-15);
     for trm in [0., 1e-20, -1e-20] {
         let gx = conductance(trm, 1)?;
         close(gx, zero, 1e-15);

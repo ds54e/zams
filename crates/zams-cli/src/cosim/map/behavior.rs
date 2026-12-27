@@ -84,6 +84,11 @@ pub(super) fn load(
 
 impl Behavior {
     pub(super) fn bind(&self, e: &mut Electrical, sense: Option<bool>) -> Result<()> {
+        // Both directions use the module's nominal rails before the map,
+        // rule and pin overrides. Without a high rail, retain the IE supply.
+        if let Some(high) = self.vsup {
+            e.set_vdd("", Some(high));
+        }
         if sense == Some(true) && self.vss != 0. && matches!(e.supply, Some(Supply::Volts(_))) {
             return Err("fixed supply requires vss=0".into());
         }
@@ -96,11 +101,6 @@ impl Behavior {
                 },
                 Some(false),
             ) => {
-                // Set nominal drive rails before applying map, rule and pin
-                // overrides. Unparameterized drivers still follow live rails.
-                if let Some(high) = self.vsup {
-                    e.set_vdd("", Some(high));
-                }
                 e.fixed_return = self.vss;
                 let model = &mut e.ie.model;
                 model.rhi = hi.unwrap_or(model.rhi);

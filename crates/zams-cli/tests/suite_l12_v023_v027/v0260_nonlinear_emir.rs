@@ -246,3 +246,117 @@ M1 d g 0 0 n w=1u l=1u
     assert_eq!(r["summary"]["peak_abs"].number(), 1.);
     assert!(matches!(r["summary"]["violated"], Json::False));
 }
+
+#[test]
+fn coupled_bond_wires_use_linear_current_bounds() {
+    let k = include_str!("../../../../tests/fixtures/issues/1242/k.sp");
+    let tee = include_str!("../../../../tests/fixtures/issues/1242/tee.sp");
+    let case = Case::new(k);
+    fs::write(
+        case.0.join("wire.dspf"),
+        include_str!("../../../../tests/fixtures/issues/1242/p.dspf"),
+    )
+    .unwrap();
+    fs::write(
+        case.0.join("limits.toml"),
+        include_str!("../../../../tests/fixtures/issues/1242/l.toml"),
+    )
+    .unwrap();
+    let mut args = EM.to_vec();
+    args[4] = "vdd";
+    let run = |deck: &str| {
+        fs::write(case.0.join("test.sp"), deck).unwrap();
+        let report = case.identical(&args, 0);
+        let s = &report["summary"];
+        assert!(matches!(s["time_resolved"], Json::True));
+        assert!(matches!(s, Json::Object(fields) if !fields.contains_key("refinement")));
+        let wire = &s["segments"].array()[0];
+        ["i_avg_a", "i_rms_a", "i_peak_a"].map(|key| wire[key].number())
+    };
+    for (coupled, reference) in [
+        (run(k), run(tee)),
+        (
+            run(&k.replace("L2 0.5", "L2 1e-9")),
+            run(&k.replace("K1 L1 L2 0.5", "")),
+        ),
+    ] {
+        for (current, expected) in coupled.into_iter().zip(reference) {
+            assert!(
+                (current / expected - 1.).abs() < 1e-5,
+                "{current} vs {expected}"
+            );
+        }
+    }
+    // A real nonlinear element still requires replay, even with constant K.
+    fs::write(
+        case.0.join("test.sp"),
+        k.replace(".end", "D1 0 load d\n.model d d\n.end"),
+    )
+    .unwrap();
+    let nonlinear = case.report(&args, 5);
+    assert!(matches!(nonlinear["summary"]["time_resolved"], Json::False));
+    assert_eq!(nonlinear["summary"]["refinement"].string(), "voltage_split");
+}
+
+#[test]
+fn wire_feedback_uses_tile_temperature_and_grades_total_rise() {
+    let case = Case::new(include_str!(
+        "../../../../tests/fixtures/issues/1181/wire.sp"
+    ));
+    fs::write(
+        case.0.join("wire.spef"),
+        include_str!("../../../../tests/fixtures/issues/1181/wire.spef"),
+    )
+    .unwrap();
+    fs::write(
+        case.0.join("limits.toml"),
+        include_str!("../../../../tests/fixtures/issues/1181/metal.toml"),
+    )
+    .unwrap();
+    let args = [
+        "emir",
+        "--parasitics",
+        "wire.spef",
+        "--pad",
+        "b",
+        "--limits",
+        "limits.toml",
+        "--solver",
+        "amg",
+    ];
+    let feedback = ["--self-heating", "--rth-ambient", "800"];
+    let one_way = ["--rth-wire", "800", "--tc1", "0.0039"];
+    let report = |extra: &[&str], exit| case.report(&[&args[..], extra].concat(), exit);
+    let cold = report(&feedback, 0);
+    let cold = &cold["summary"]["self_heating"];
+    assert!((cold["max_delta_t_k"].number() - 8. / (1. - 8. * 0.0039)).abs() < 1e-9);
+    let hot = [&feedback[..], &["--tile-k", "100"]].concat();
+    let expected = 100. + 8. * 1.39 / (1. - 8. * 0.0039);
+    for extra in [&hot, &[&hot[..], &one_way].concat()] {
+        let result = report(extra, 1);
+        let s = &result["summary"];
+        let h = &s["self_heating"];
+        let segment = &s["segments"].array()[0];
+        assert!((h["max_delta_t_k"].number() - expected).abs() < 1e-9);
+        let peak = 100. + 1.39 * cold["peak_transient_delta_t_k"].number();
+        assert!((h["peak_transient_delta_t_k"].number() - peak).abs() < 1e-9);
+        assert_eq!(h["violators"].at(0), 0.);
+        assert_eq!(segment["delta_t_k"].number(), h["max_delta_t_k"].number());
+        if extra.contains(&"--rth-wire") {
+            assert!((segment["one_way_delta_t_k"].number() - 111.12).abs() < 1e-10);
+        }
+        assert_eq!(segment["status"].string(), "FAIL");
+        let hit = result["checks"]
+            .array()
+            .iter()
+            .find(|c| c["name"].string() == "a/1.delta_t")
+            .unwrap();
+        assert_eq!(hit["unit"].string(), "K");
+        assert_eq!(hit["value"].number(), segment["delta_t_k"].number());
+    }
+    report(&[&hot[..], &["--max-delta-t", "112"]].concat(), 0);
+    let result = report(&[&one_way[..], &["--tile-k", "100"]].concat(), 0);
+    assert!(
+        (result["summary"]["segments"].array()[0]["delta_t_k"].number() - 111.12).abs() < 1e-10
+    );
+}

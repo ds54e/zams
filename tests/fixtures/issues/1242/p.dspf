@@ -1,0 +1,2 @@
+R1 vdd load 0.5 W=1u layer=M1
+R2 vdd2 load 0.4 W=1u layer=M1

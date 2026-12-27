@@ -1385,6 +1385,7 @@ pub struct AutonomousOrbit {
 struct PhaseWeights {
     stages: Vec<DriveWeights>,
     normalization_error: f64,
+    transverse_radius: f64,
 }
 
 struct Shot {
@@ -1657,7 +1658,7 @@ impl Shot {
         Ok(dx)
     }
 
-    fn check_transverse_stability(&self, probe: Node) -> Result<()> {
+    fn check_transverse_stability(&self, probe: Node) -> Result<f64> {
         // Differentiate the return map on x[probe] = v_cross. Adjusting the
         // period by -T * column[probe] / period_column[probe] returns each
         // perturbation to the section and removes the neutral phase direction.
@@ -1670,7 +1671,7 @@ impl Shot {
             ));
         }
         if n == 1 {
-            return Ok(());
+            return Ok(0.);
         }
         let mut work = StepWorkspace::default();
         let mut column = vec![0.; n];
@@ -1691,9 +1692,9 @@ impl Shot {
             .iter()
             .any(|mu| !mu.is_finite() || mu.abs() >= 1. - tol)
         {
-            return Err(error("phase diffusion requires a stable cycle with all transverse Floquet multipliers inside the unit circle"));
+            return Err(error("autonomous shooting requires a stable cycle with all transverse Floquet multipliers inside the unit circle"));
         }
-        Ok(())
+        Ok(values.iter().map(|mu| mu.abs()).fold(0., f64::max))
     }
 
     // Transpose the same equilibrated border used by correction. With D =
@@ -1961,6 +1962,12 @@ impl AutonomousOrbit {
         })
     }
 
+    /// Require decay on the rising section of the refined shooting mesh.
+    /// The phase direction is free and does not count as a growing mode.
+    pub fn require_stable(&self) -> Result<()> {
+        self.fine.check_transverse_stability(self.probe).map(|_| ())
+    }
+
     // Reverse chronological order matches the quadrature sweep. The cache
     // belongs to the immutable verified mesh, including its stability result.
     fn phase_weights(&self) -> Result<&[DriveWeights]> {
@@ -1974,11 +1981,16 @@ impl AutonomousOrbit {
         Ok(self.phase_solution()?.normalization_error)
     }
 
+    /// Largest transverse multiplier magnitude on the verified shooting mesh.
+    pub fn transverse_radius(&self) -> Result<f64> {
+        Ok(self.phase_solution()?.transverse_radius)
+    }
+
     fn phase_solution(&self) -> Result<&PhaseWeights> {
         self.weights
             .get_or_init(|| {
                 let shot = &self.fine;
-                shot.check_transverse_stability(self.probe)?;
+                let transverse_radius = shot.check_transverse_stability(self.probe)?;
                 let mut bar = shot.phase_adjoint(self.probe)?;
                 let normalization = bar
                     .iter()
@@ -2016,6 +2028,7 @@ impl AutonomousOrbit {
                 Ok(PhaseWeights {
                     stages: weights,
                     normalization_error,
+                    transverse_radius,
                 })
             })
             .as_ref()
@@ -3792,6 +3805,7 @@ mod tests {
     fn phase_diffusion_rejects_repelling_cycle() -> Result<()> {
         let (sim, cfg) = oscillator(-1., false, -0.05)?;
         let orbit = AutonomousOrbit::shoot(&sim, cfg)?;
+        assert!(orbit.require_stable().is_err());
         let err = orbit.phase_diffusion().unwrap_err();
         assert!(err.to_string().contains("transverse Floquet"), "{err}");
         Ok(())

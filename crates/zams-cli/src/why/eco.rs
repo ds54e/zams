@@ -6,10 +6,7 @@ mod report;
 
 use super::{Flags, LoadedDeck, Result};
 use crate::{
-    deck::{load_inputs, DeckPlan},
-    outcome, parse_flags_with_inputs,
-    rc::Network,
-    Exit,
+    analysis::pex::plan, deck::load_inputs, outcome, parse_flags_with_inputs, rc::Network, Exit,
 };
 use diff::Layout;
 use metric::Metric;
@@ -63,22 +60,23 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             .map_err(|e| outcome::context(flag.into(), e))?;
         Ok((cards, network.ok_or("missing SPEF extraction")?))
     };
-    let (old_cards, old_rc) = load("--old-spef", old_path)?;
-    let (new_cards, new_rc) = load("--new-spef", new_path)?;
+    let (mut old_cards, old_rc) = load("--old-spef", old_path)?;
+    let (mut new_cards, new_rc) = load("--new-spef", new_path)?;
     let old = Layout::new(&old_rc)?;
     let new = Layout::new(&new_rc)?;
-    let before = DeckPlan::new(&old_cards, &flags, Some(old_rc.clone()))?;
-    let after = DeckPlan::new(&new_cards, &flags, Some(new_rc.clone()))?;
-    if before.template.point_count() != 1 || after.template.point_count() != 1 {
-        return Err("why pex requires a single deck point".into());
-    }
     let (metric, edits) = {
+        let before = plan(&old_cards, &flags, Some(old_rc.clone()))?;
         let host = before.point(0, &before.models)?;
         (
             Metric::select(&host, &flags)?,
             diff::changes(&old, &new, &host)?,
         )
     };
+    // Use the selected measurement's bias for both endpoints and every edit.
+    old_cards.analysis = Some(metric.analysis.clone());
+    new_cards.analysis = Some(metric.analysis.clone());
+    let before = plan(&old_cards, &flags, Some(old_rc.clone()))?;
+    let after = plan(&new_cards, &flags, Some(new_rc.clone()))?;
     outcome::phase(Exit::Exec);
     // Steps 0..=edits.len() share the old pin bindings. Keep the actual new
     // import separate so a binding change cannot be charged to the last edit.

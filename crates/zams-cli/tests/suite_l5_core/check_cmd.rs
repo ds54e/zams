@@ -1262,3 +1262,175 @@ fn osdi_audit_rejects_non_finite_model_charge_and_keeps_json_valid() {
         assert!(matches!(t["bit_exact"], Json::False));
     }
 }
+
+#[test]
+fn issue_963_current_multiplier_does_not_create_a_second_draw() {
+    let dir = Fixture::new();
+    for (dc, ac, m) in [
+        ("", "", "1"),
+        ("DC ", "AC 1", "{mm}"),
+        ("DC=", "", "1"),
+        ("DC ", "", "2"),
+    ] {
+        dir.write("draw.sp", &format!("one draw\n.param mm=1\nI1 0 o {dc}{{0.1m*(1+agauss(0,1,1)/50)}} {ac} m={m}\nRL o 0 1k\n.op\n.end"));
+        let doc = json::parse(&dir.check(&["scope", "draw.sp", "--json"], i32::from(m == "2")));
+        let checks = doc["checks"].array();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0]["value"].number(), 1.);
+        if m == "2" {
+            assert!(checks[0]["reason"].string().contains("parallel copies"));
+        }
+        let output = dir.invoke(
+            &["mismatch", "dc", "--netlist", "draw.sp", "--probe", "v(o)"],
+            0,
+        );
+        let csv = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(csv.lines().count(), 2, "{csv}");
+        assert!(
+            csv.lines()
+                .nth(1)
+                .unwrap()
+                .split(',')
+                .nth(4)
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+                > 0.
+        );
+    }
+}
+
+#[test]
+fn issue_1009_stat_scope_checks_source_clauses_used_by_declared_analyses() {
+    let dir = Fixture::new();
+    let bias = "V1 a 0 DC {0.7+agauss(0,0.01,1)} AC 1 SIN(0.7 0.1 1k)";
+    let wave = "V1 a 0 DC 1 SIN({1+agauss(0,1,1)/50} 1 1k)";
+    let tran = ".tran 1u 10u";
+    for (source, analysis, code) in [
+        (bias, ".op", 0),
+        (bias, ".dc R1 1k 2k 1k", 0),
+        (bias, ".ac lin 1 1k 1k", 0),
+        (bias, tran, 1),
+        (wave, ".op", 1),
+        (wave, tran, 0),
+        (
+            "I1 0 a DC {1m+agauss(0,10u,1)} AC 1 PULSE(1m 2m 0 1n 1n 1u 2u)",
+            ".op",
+            0,
+        ),
+        (
+            "V1 a 0 DC {agauss(1,.1,1)} SIN({agauss(2,.1,1)} 1 1k)",
+            ".op\n.tran 1u 10u",
+            0,
+        ),
+    ] {
+        dir.write(
+            "bias.sp",
+            &format!("independent clauses\n{source}\nR1 a 0 1k\n{analysis}\n.end"),
+        );
+        let doc = json::parse(&dir.check(&["scope", "bias.sp", "--json"], code));
+        assert_eq!(
+            doc["checks"].array().len(),
+            if analysis.contains('\n') { 2 } else { 1 }
+        );
+        for row in doc["checks"].array() {
+            assert_eq!(row["value"].number(), f64::from(1 - code));
+        }
+    }
+    dir.write(
+        "bias.scs",
+        "simulator lang=spectre
+statistics { mismatch { vary vos dist=gauss std=0.01 } }
+parameters vos=0
+subckt cell (a)
+V1 (a 0) vsource dc=0.7+vos type=sine sinedc=0.7 ampl=0.1 freq=1k
+ends
+A (a) cell
+R1 (a 0) resistor r=1k
+bias dc",
+    );
+    dir.check(&["scope", "bias.scs"], 0);
+}
+
+#[test]
+fn issue_998_pass_gate_connectivity_ignores_junction_leakage_and_pin_order() {
+    let dir = Fixture::new();
+    for model in ["level=1 vto=0.5 kp=200u", "level=54 vth0=.4 k1=.3"] {
+        for pins in ["d2 g o", "o g d2"] {
+            for (drive, code) in [("1.8", 0), ("PULSE(1.8 0 2n .1n .1n 30n 80n)", 1)] {
+                dir.write(
+                    "gate.sp",
+                    &format!(
+                        "pass gate
+.model nm nmos {model}
+Vg g 0 {drive}
+Vd d2 0 1
+M1 {pins} 0 nm w=2u l=1u
+C1 o 0 10f
+.model sense nmos level=1 vto=0.2 kp=200u
+VDD dd 0 1.8
+M2 dd o 0 0 sense w=200u l=1u
+.tran 0.1n 20n
+.end"
+                    ),
+                );
+                let text = dir.check(
+                    &[
+                        "--erc",
+                        "gate.sp",
+                        "--rules",
+                        "dyn_highz,dyn_floatdcpath",
+                        "--json",
+                    ],
+                    code,
+                );
+                if code == 1 {
+                    let doc = json::parse(&text);
+                    let events = doc["diagnostics"].array();
+                    assert_eq!(events.len(), 2, "{text}");
+                    for (event, object) in events.iter().zip(["o", "m2"]) {
+                        assert_eq!(event["object"].string(), object);
+                        assert!((2e-9..2.3e-9).contains(&event["t_s"].number()), "{text}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_999_si_grades_pulse_and_eye_with_a_shunt_capacitor_at_a_port() {
+    let dir = Fixture::new();
+    dir.write(
+        "si.json",
+        r#"{"schema_version":1,"channel":"ch.s2p","bit_rate_hz":1e10,
+        "masks":{"pulse_peak_v":{"lower":0.8},"eye_height_v":{"lower":0.7}}}"#,
+    );
+    for port in ["a", "b"] {
+        dir.write(
+            "ch.sp",
+            &format!(
+                "trace and pad
+R1 a b 20
+C1 {port} 0 1p
+P1 a 0 port=1 z0=50
+P2 b 0 port=2 z0=50
+.sp LIN 200 100meg 20g 0
+.end"
+            ),
+        );
+        dir.invoke(&["sp", "ch.sp", "--touchstone", "ch.s2p"], 0);
+        let doc = json::parse(&dir.check(&["si", "si.json", "--json"], 0));
+        let findings = doc["summary"]["findings"].array();
+        assert_eq!(findings.len(), 2);
+        let pulse = findings
+            .iter()
+            .find(|f| f["name"].string() == "pulse_peak_v")
+            .unwrap();
+        let bounds = pulse["interval"].array();
+        let peak = (bounds[0].number() + bounds[1].number()) / 2.;
+        let tau = 1e-12 * 50. * 70. / 120.;
+        let expected = 100. / 120. * (1. - (-100e-12_f64 / tau).exp());
+        assert!((peak - expected).abs() < 1e-6, "{peak}");
+    }
+}

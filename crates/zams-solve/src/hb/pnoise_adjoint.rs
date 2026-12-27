@@ -105,7 +105,7 @@ impl Circuit {
     // drives and verify the orbit without running DC or a second nonlinear HB.
     fn verify_driven_adjoint(&self, orbit: &HarmonicBalance, k: usize) -> Result<()> {
         let f = orbit.frequency_hz;
-        let n = driven_grid(self.core.has_behavioral_sources, f, k, 1)?;
+        let n = driven_grid(self.needs_fine_hb_grid(), f, k, 1)?;
         let (bias, [drive]) = self.hb_drives([f], [k])?;
         let mut local = self.hb_biased_worker(bias)?;
         let dc_drive = local.take_hb_dc_drive();
@@ -770,7 +770,7 @@ fn checked_factor(matrix: &Matrix) -> Result<LinearLu<'_>> {
 // Project a sampled covector into the real waveform metric. The PPV lives
 // in this metric, so d log(c)/d(packed PPV) has no factor of two. The
 // state gradient passed to a packed transpose solve does have that factor.
-fn spectrum(samples: &[Vec<f64>], k: usize) -> Spectrum {
+pub(super) fn spectrum(samples: &[Vec<f64>], k: usize) -> Spectrum {
     let mut result = vec![vec![Z::default(); samples[0].len()]; k + 1];
     let mut bins = vec![Z::default(); samples.len()];
     for j in 0..samples[0].len() {

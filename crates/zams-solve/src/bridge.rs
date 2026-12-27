@@ -408,6 +408,27 @@ impl Timeline {
         self.project_time(t, false)
     }
 
+    fn mesh_end(&self, from: PhysTime, step: &crate::DenseStep) -> Result<PhysTime> {
+        let at = self.physical(step.end)?;
+        if at > from {
+            return Ok(at);
+        }
+        // A computed ramp end and a source knot can be adjacent binary64
+        // seconds whose products with the tick rate round to the same value.
+        // Scale the interval itself before adding it to the 64.64 clock.
+        if at == from && self.physical(step.start)? == from {
+            let span = PhysTime::from_sec(step.end - step.start, self.tick_sec)?;
+            if span.0 > 0 {
+                return from
+                    .0
+                    .checked_add(span.0)
+                    .map(PhysTime)
+                    .ok_or_else(|| error("physical time overflow"));
+            }
+        }
+        Err(error("step smaller than fixed-point resolution"))
+    }
+
     fn project_time(&self, t: f64, receiver: bool) -> Result<PhysTime> {
         // Preserve the exact host endpoint when the finite step limit rounds
         // to solver seconds and back to a neighbouring fixed-point stamp.
@@ -589,11 +610,8 @@ impl Timeline {
         self.replayed_steps.fetch_add(1, Ordering::Relaxed);
         let at = match input_at {
             Some(at) if sim.time == limit => at,
-            _ => self.physical(sim.time)?,
+            _ => self.mesh_end(left.at, &dense)?,
         };
-        if at <= left.at {
-            return Err(error("step smaller than fixed-point resolution"));
-        }
         Ok(Mark {
             at,
             state: sim.snapshot()?,
@@ -910,10 +928,7 @@ impl Timeline {
                     _ => cause,
                 })
                 .and_then(|(dense, events)| {
-                    let at = self.physical(self.sim.time)?;
-                    if at <= self.through {
-                        return Err(error("step smaller than fixed-point resolution"));
-                    }
+                    let at = self.mesh_end(self.through, &dense)?;
                     let events = self.queue_events(events, self.through, at, scratch)?;
                     Ok((dense, events, at))
                 })
@@ -1060,6 +1075,10 @@ impl Timeline {
             {
                 if let Some(time) = protected_time((g.part, g.slot)) {
                     let mut guard = g.clone();
+                    // The host has already sampled this receiver through t.
+                    // On a shortened mesh a root can move just past its old
+                    // time, creating an artificial excursion out of X and back.
+                    let time = if g.can_enter_x() { time.max(end) } else { time };
                     guard.observe_range(&dense, dense.start, time, true)?;
                     protected.push((index, time, guard.memory()));
                 }
@@ -2460,10 +2479,26 @@ impl AmsBridge for AnalogSolverBridge {
                 }
                 state.rounds = Some((phi, rounds));
             }
-            let mut events: Vec<_> = apply_inputs(&mut sim, &seed, &drives, &norton_edits)?
-                .into_iter()
-                .map(Publication::from)
-                .collect();
+            let before = sim.guards.clone();
+            let mut crossings = apply_inputs(&mut sim, &seed, &drives, &norton_edits)?;
+            // At a threshold the open interval determines the new level.
+            // Re-sampling the equality during an unrelated drive must not
+            // undo that delivery. A real pad or rail jump still takes effect.
+            for (index, guard) in before.iter().enumerate() {
+                if guard.can_enter_x()
+                    && group
+                        .delivered
+                        .get(&(guard.part, guard.slot))
+                        .is_some_and(|d| d.at == phi)
+                    && guard.same_sample(&seed.x_minus, &sim.x)
+                {
+                    sim.guards[index].restore(guard.memory());
+                    crossings.retain(|e| {
+                        (e.part, e.slot, e.driver) != (guard.part, guard.slot, guard.driver)
+                    });
+                }
+            }
+            let mut events: Vec<_> = crossings.into_iter().map(Publication::from).collect();
             for binding in group.bindings.values() {
                 binding.endpoint(
                     &mut sim,

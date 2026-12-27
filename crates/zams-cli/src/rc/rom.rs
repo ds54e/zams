@@ -213,9 +213,11 @@ pub(super) fn destination(value: &str) -> Result<PathBuf> {
 
 fn publish(outputs: impl Iterator<Item = (PathBuf, String)>) -> Result<()> {
     let mut staged = Vec::new();
+    let mut paths = Vec::new();
     for (path, data) in outputs {
         let mut dest = Destination::new(path.clone())?;
         dest.file.write_all(data.as_bytes())?;
+        paths.push(path.clone());
         staged.push((path, dest));
     }
     batch_plan::publish_staged(staged, |path| {
@@ -223,7 +225,11 @@ fn publish(outputs: impl Iterator<Item = (PathBuf, String)>) -> Result<()> {
             return Err("RC output path changed".into());
         }
         Ok(())
-    })
+    })?;
+    for path in paths {
+        outcome::artifact(&path, &path, true)?;
+    }
+    Ok(())
 }
 
 pub(super) fn run(

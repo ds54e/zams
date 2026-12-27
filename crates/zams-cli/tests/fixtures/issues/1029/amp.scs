@@ -1,0 +1,8 @@
+simulator lang=spectre
+V1 (in 0) vsource type=sine sinedc=0.7 ampl=1m freq=1M
+Vdd (vdd 0) vsource dc=3
+R1 (vdd out) resistor r=1k
+R2 (out 0) resistor r=10k
+G1 (out 0 in 0) vccs gm=1m
+h1 hb fund=1M harms=4
+t1 tran stop=2u

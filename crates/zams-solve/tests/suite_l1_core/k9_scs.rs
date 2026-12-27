@@ -187,6 +187,26 @@ fn spectre_rejects_ordinary_gnd_nets_at_their_source() {
 }
 
 #[test]
+fn adjacent_calls_with_identical_arguments_use_their_own_language() {
+    let text = "simulator lang=spectre
+parameters a=2
+subckt cell (p) a=1 b=1
+load (p 0) resistor r=10*a+b
+ends cell
+u1 (left) cell a=3 b=a m=a
+simulator lang=spice
+X2 right cell a=3 b=a m=a
+simulator lang=spectre
+u3 (last) cell a=3 b=a m=a";
+    let deck = parse_spice_str(text, None).unwrap();
+    let values: Vec<_> = deck.elements().iter().map(|r| &r.args[0]).collect();
+    // Both b and the copy count m read 2 in Spectre and 3 in SPICE.
+    assert_eq!(values, ["16", "11", "16"]);
+    let err = parse_spice_str(&text.replace("parameters a=2", ""), None).unwrap_err();
+    assert!(err.to_string().contains("undefined parameter a"), "{err}");
+}
+
+#[test]
 fn spectre_gnd_formal_binds_through_nested_calls_and_primitives() {
     let src = "simulator lang=spectre
 parameters offset=-0.0

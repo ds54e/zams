@@ -1,0 +1,13 @@
+simulator lang=spectre
+parameters r=1k
+statistics {
+mismatch { vary r dist=gauss std=1 percent=yes }
+}
+subckt leg (p n)
+load (p n) resistor r=r
+ends leg
+bias (top 0) vsource dc=1 mag=1
+upper (top out) leg
+lower (out 0) leg
+op1 dc
+mm (out 0) dcmatch

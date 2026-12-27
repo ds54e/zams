@@ -1,0 +1,6 @@
+simulator lang=spectre
+v1 (out 0) vsource type=sine dc=1 ampl=1 freq=1M
+save out
+t1 tran stop=2u step=1u
+simulator lang=spice
+.four 1Meg v(out)

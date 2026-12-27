@@ -1,0 +1,15 @@
+simulator lang=spectre
+global 0
+parameters dx=0
+statistics {
+  mismatch {
+    vary dx dist=gauss std=1
+  }
+}
+simulator lang=spice
+I1 0 out 1m AC 1m
+D1 out 0 DMOD
+.model DMOD D(IS=1e-14 RS={10 + dx})
+.ac LIN 1 1meg 1meg
+.tran 1n 2n
+.end

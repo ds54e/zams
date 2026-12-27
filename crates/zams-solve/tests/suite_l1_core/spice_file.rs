@@ -432,6 +432,34 @@ fn parameter_free_variables_use_the_definition_scope() {
 }
 
 #[test]
+fn spice_x_arguments_require_a_declaration_or_an_active_consumer() {
+    let text = "free arguments
+X1 out wrapper rload=3k
+.subckt wrapper p
+X2 p leaf
+.ends
+.subckt leaf p
+R1 p 0 {rload}
+.ends
+.subckt unused p
+R2 p 0 {rlaod}
+.ends";
+    let deck = parse_spice_str(text, None).unwrap();
+    assert_eq!(deck.elements()[0].args, ["3000"]);
+    for cell in ["leaf p rload=1k", "leaf p"] {
+        let typo = text
+            .replace("leaf p", cell)
+            .replace("{rload}", "1k")
+            .replace("rload=3k", "rlaod=3k");
+        let error = parse_spice_str(&typo, None).unwrap_err().to_string();
+        assert!(
+            error.contains("<input>:2: unknown parameter rlaod on wrapper (instance x1)"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn shadow_gradient_includes_dc_charge_and_stage_history() -> zams_solve::Result<()> {
     use zams_solve::{
         adjoint::{AdjointTape, ParamSpec},
@@ -1033,6 +1061,12 @@ fn scalar_temperature_tracks_the_last_assignment_at_each_point() -> zams_solve::
         solve(".param temp=7\n.temp 40\n.option temp=60")?,
         [(7., cold.1)]
     );
+    for sweep in [".temp 40 60", ".step temp list 40 60"] {
+        assert_eq!(
+            solve(&format!(".param temp=7\n{sweep}"))?,
+            [(7., cold.1), (7., hot.1)]
+        );
+    }
     assert_eq!(solve(".temp 40\n.option temp={temp+1}")?, [cold]);
     assert!(solve(".option temp=60").is_err());
     for expr in ["{missing}", "{1/0}", ""] {

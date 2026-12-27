@@ -1,6 +1,6 @@
 use super::{evaluate, quoted, verdict, LoadedDeck, Monitor, Result};
 use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::io::Write;
 use zams_solve::{
     aging::{BtiRecovery, Damage, HciLuckyElectron, StressLaw, ThermalHistory},
     Circuit, CircuitBuilder, DenseStep, ModelCard, Node, Source, GROUND,
@@ -320,6 +320,7 @@ pub(super) fn run(
     history: &str,
     cmin: Option<&String>,
     workers: Option<usize>,
+    mut out: impl Write,
 ) -> Result<()> {
     let (_, stop) = deck.tran.ok_or("missing .tran")?;
     let text = crate::source_text::read_input_text(
@@ -487,7 +488,7 @@ pub(super) fn run(
     let resolved = exposure.time_resolved;
     let status = if resolved { "resolved" } else { "UNKNOWN" };
     writeln!(
-        crate::outcome::stdout(),
+        out,
         r#"{{"schema":"zams.aging/1","device":{},"mechanism":"{mechanism}",{details},"time_resolved":{resolved},"status":"{status}","damage":{d},"delvto":{shift},"fresh":{before},"aged":{after}}}"#,
         quoted(device)
     )?;

@@ -11,15 +11,22 @@ impl Params {
     }
 
     fn dc_axis(mut self, suffix: &str, operands: &mut Vec<String>) -> Result<String> {
-        let source = self.raw("dev")?;
-        if !source
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_.$!:#[]".contains(&c))
-        {
+        let mut source = self.raw("dev")?;
+        zams_solve::SpiceTemplate::unescape_spectre_names(&mut source);
+        if !zams_solve::SpiceTemplate::spectre_circuit_name(&source) {
             return Err(format!("invalid DC source {source}").into());
         }
         if self.0.remove("param").is_some_and(|s| s != "dc") {
             return Err("only a source dc parameter sweep is supported".into());
+        }
+        if self.contains("values") {
+            let values = self.vector("values")?;
+            self.finish()?;
+            if values.is_empty() {
+                return Err("empty DC sweep".into());
+            }
+            crate::limits::points("DC values", values.len())?;
+            return Ok(format!("{source} list {}", values.join(" ")));
         }
         let (start, stop) = self.limits()?;
         if self.0.contains_key("lin") {
@@ -84,6 +91,9 @@ impl Declarations {
 
     pub(super) fn dc(&mut self, fields: &[&str], line: &Line) -> Result<String> {
         let mut p = Params::dc_params(fields)?;
+        if p.contains("values") && (line.outer.is_some() || p.contains("dev2")) {
+            return Err("DC values requires a single source axis".into());
+        }
         let mut operands = Vec::new();
         let mut axes = Vec::new();
         if let Some((args, origin)) = line.outer.as_deref() {

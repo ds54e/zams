@@ -62,6 +62,7 @@ impl Peer {
             "--config",
             "--restore",
             "--parasitics",
+            "--dspf",
         ] {
             if let Some(path) = flags
                 .get(flag)

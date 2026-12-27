@@ -705,6 +705,68 @@ fn adaptive_envelope_visits_pwl_corners_and_holds_endpoint_gains() {
 }
 
 #[test]
+fn adaptive_envelope_defaults_resolve_rc_edges() {
+    let dir = crate::test_dir::create("rc-envelope");
+    let run_rc = |r, modulation, gain, extra: &[&str]| {
+        std::fs::write(
+            dir.join("rc.sp"),
+            format!("RC low-pass\nV1 in 0 SIN(0 1 1meg)\nR1 in a {r}\nC1 a 0 100p\n.end\n"),
+        )
+        .unwrap();
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&dir)
+            .args([
+                "rf",
+                "--engine",
+                "envlp",
+                "--netlist",
+                "rc.sp",
+                "--fund",
+                "1meg",
+                "--harmonics",
+                "3",
+                "--probe",
+                "v(a)",
+                "--adaptive",
+                "--stop",
+                "60u",
+                "--format",
+                "json",
+                modulation,
+                gain,
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let pulse = "10u,1u,1u,20u,60u";
+    for (r, modulation, gain, plateau, amplitude) in [
+        (50., "--pulse", pulse, 31e-6, 1.),
+        (1000., "--pwl", "0,1;10u,1;30u,2;60u,2", 60e-6, 2.),
+    ] {
+        let out = run_rc(r, modulation, gain, &[]);
+        assert!(out.status.success(), "{out:?}");
+        let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        let rows = report["rows"].array();
+        assert_eq!(rows.last().unwrap().at(0), 60e-6);
+        let point = rows
+            .iter()
+            .find(|row| row.at(0) == plateau && row.at(4) == 1.)
+            .unwrap();
+        let expected = amplitude / 1_f64.hypot(std::f64::consts::TAU * 1e6 * r * 100e-12);
+        assert!((point.at(8) - expected).abs() < 1e-6);
+    }
+    let limited = run_rc(50., "--pulse", pulse, &["--min-step", "1n"]);
+    assert!(!limited.status.success());
+    let error = String::from_utf8(limited.stderr).unwrap();
+    assert!(
+        error.contains("--min-step") && error.contains("--atol"),
+        "{error}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn adaptive_envelope_rejects_bad_controls_and_knots() {
     for (flags, message) in [
         (vec!["--pwl", "1u,1;1u,0"], "strictly increasing"),
@@ -808,6 +870,51 @@ fn iq_rows(x: &[f64]) -> String {
 }
 
 const CHANNEL: [&str; 2] = ["--channel", "156250,156250"];
+
+#[test]
+fn envelope_am_acpr_splits_even_channel_edges() {
+    let deck = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/issues/1336/pa.sp"
+    );
+    let drive = [
+        "--engine",
+        "envlp",
+        "--harmonics",
+        "5",
+        "--dtau",
+        "4u",
+        "--points",
+        "64",
+    ];
+    let am = [
+        "--am",
+        "0.5,7812.5",
+        "--probe",
+        "v(out)",
+        "--report",
+        "summary",
+        "--json",
+    ];
+    // Expanding 2x - 0.225x³ at x = 1 + 0.5 sin(t) gives the following
+    // two-sided magnitudes at bins 0, 2, 4 and 6. Only bin 4 is on an edge.
+    let [dc, a, b, c] = [1.690625_f64, 0.320703125, 0.0421875, 0.003515625];
+    for (channel, weight, exit) in [("27343.75,31250", 0., 0), ("31250,31250", 0.5, 1)] {
+        let limits = ["--channel", channel, "--max-acpr", "-50"];
+        let out = run(deck, &[&drive[..], &am, &limits].concat());
+        assert_eq!(out.status.code(), Some(exit), "{out:?}");
+        let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        let metrics = &doc["summary"]["envelope_metrics"].array()[0];
+        let main = dc * dc + 2. * (a * a + weight * b * b);
+        let expected = 10. * ((c * c + weight * b * b) / main).log10();
+        for key in ["acpr_lower_dbc", "acpr_upper_dbc", "acpr_worst_dbc"] {
+            assert!(
+                (metrics[key].number() - expected).abs() < 1e-8,
+                "{key} {metrics:?}"
+            );
+        }
+    }
+}
 
 #[test]
 fn envelope_metrics_match_cubic_closed_form() {

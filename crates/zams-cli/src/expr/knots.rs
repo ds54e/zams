@@ -64,6 +64,78 @@ pub(crate) fn thresholds(expr: &Expr, out: &mut Vec<Expr>, rounding: &mut Vec<Ex
     }
 }
 
+// Only a change of discrete level can impose an impulse on the load.
+// Leave continuous branches, including steep ramps, under ordinary LTE.
+pub(crate) fn discrete_levels(expr: &Expr) -> bool {
+    match expr {
+        Expr::Number(_) => true,
+        Expr::Neg(x) | Expr::Table(_, x) => discrete_levels(x),
+        Expr::Op(op, a, b) => {
+            super::is_comparison(op)
+                || matches!(op.as_str(), "&&" | "||")
+                || (discrete_levels(a) && discrete_levels(b))
+        }
+        Expr::Call(name, args) if name == "if" => args[1..].iter().all(discrete_levels),
+        Expr::Call(name, _) => matches!(name.as_str(), "u" | "sign" | "sgn" | "not" | "!"),
+        _ => false,
+    }
+}
+
+// A law whose only use of time is a set of threshold tests is exactly
+// piecewise constant. Repeated PWL knots carry its two limits through the
+// ordinary source jump machinery, even for pulses narrower than a step.
+pub(crate) fn stepped_current(expr: &Expr) -> Option<Vec<(f64, f64)>> {
+    fn collect(e: &Expr, times: &mut Vec<f64>) -> Option<()> {
+        match e {
+            Expr::Number(_) => (),
+            Expr::Neg(x) | Expr::Table(_, x) => collect(x, times)?,
+            Expr::Op(op, a, b)
+                if matches!(op.as_str(), "<" | "<=" | ">" | ">=")
+                    && (matches!(**a, Expr::Time) || matches!(**b, Expr::Time)) =>
+            {
+                let bound = if matches!(**a, Expr::Time) { b } else { a };
+                let t = bound.constant_value().ok()?;
+                if t <= 0. {
+                    return None;
+                }
+                // Respect strict comparisons and either operand order.
+                times.push(if e.value(&[], t) == e.value(&[], t.next_down()) {
+                    t.next_up()
+                } else {
+                    t
+                });
+            }
+            Expr::Op(_, a, b) => {
+                collect(a, times)?;
+                collect(b, times)?;
+            }
+            Expr::Call(name, args) if name != "ddt" => {
+                for arg in args {
+                    collect(arg, times)?;
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+    let mut times = Vec::new();
+    collect(expr, &mut times)?;
+    sort_unique(&mut times);
+    let mut level = expr.value(&[], 0.);
+    let mut points = vec![(0., level)];
+    for t in times {
+        let next = expr.value(&[], t);
+        if !t.is_finite() || !next.is_finite() || !level.is_finite() {
+            return None;
+        }
+        if next != level {
+            points.extend([(t, level), (t, next)]);
+            level = next;
+        }
+    }
+    (points.len() > 1).then_some(points)
+}
+
 pub(crate) fn sort_unique(phases: &mut Vec<f64>) {
     phases.sort_by(f64::total_cmp);
     phases.dedup();

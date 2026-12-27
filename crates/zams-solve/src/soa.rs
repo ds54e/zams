@@ -168,6 +168,57 @@ impl Monitor {
 }
 
 impl Simulator {
+    /// Visit solved states inside an accepted step in chronological order.
+    /// Use the snapshot at step.start for private solves so a regulator's
+    /// running peak, drop and settling time share one ordered sample stream.
+    pub fn visit_peak_samples(
+        &self,
+        left: &crate::SimSnapshot,
+        step: &DenseStep,
+        pairs: &[(Node, Node)],
+        mut sample: impl FnMut(f64, &[f64]),
+    ) -> Result<()> {
+        if left.time != step.start || self.time != step.end {
+            return Err(error("peak sample snapshot does not bracket the step"));
+        }
+        let invalid = |v: Node| v != GROUND && v.0 >= self.x.len();
+        if pairs.iter().any(|&(p, n)| invalid(p) || invalid(n))
+            || [step.first.len(), step.stage.len(), step.last.len()] != [self.x.len(); 3]
+        {
+            return Err(error("invalid peak sample node or step width"));
+        }
+        let middle = step.time_at(step.middle);
+        let mut times = vec![middle];
+        times.extend(self.circuit.source_extrema(step.start, step.end));
+        for &(p, n) in pairs {
+            // Dense output can nominate an extremum but cannot certify its
+            // value, especially on algebraic nodes under Gear or SPICE Trap.
+            let q = step.sample_polynomial(|x| voltage(x, p) - voltage(x, n));
+            let u = -q.b / (2. * q.a);
+            if u > 0. && u < 1. {
+                times.push(step.time_at(u));
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        times.dedup();
+        let mut scratch = None;
+        for t in times {
+            if t <= step.start || t >= step.end {
+                continue;
+            }
+            if t == middle && matches!(step.method, Method::TrBdf2 | Method::Trapezoidal) {
+                sample(t, &step.stage);
+            } else {
+                self.with_isolated_replay(left, &mut scratch, |sim| {
+                    sim.advance(t)?;
+                    sample(t, &sim.x);
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// Advance to stop while observing `|x[p] - x[n]|`. For a branch current use
     /// its MNA unknown and GROUND. Interpolation only nominates interior peaks.
     pub fn peak_soa(&mut self, p: Node, n: Node, stop: f64) -> Result<SoaPeak> {

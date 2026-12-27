@@ -1,0 +1,12 @@
+print and json
+V1 a 0 dc 1
+R1 a b 1k
+R2 b 0 1k
+.control
+op
+let ratio=v(b)/v(a)
+print ratio
+echo hello
+print v(nope)
+.endc
+.end

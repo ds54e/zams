@@ -83,6 +83,38 @@ R2 out 0 {r}
 }
 
 #[test]
+fn periodic_tables_keep_constant_supply_and_following_transient() {
+    let c = Case::new("");
+    let deck = include_str!("../fixtures/issues/1029/amp.scs");
+    for analysis in ["hb", "pss"] {
+        c.write("amp.scs", &deck.replace("h1 hb", &format!("h1 {analysis}")));
+        let report = json::parse(&c.ok(&["amp.scs", "--json"]));
+        let runs = report["runs"].array();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0]["analysis"].string(), analysis);
+        assert_eq!(runs[1]["analysis"].string(), "tran");
+        assert!(runs[1]["points"].number() > 1.);
+        let rows = runs[0]["table"]["rows"].array();
+        let bins = |name: &str| {
+            rows.iter()
+                .map(|r| r.array())
+                .filter(|r| r[0].string() == name)
+                .collect::<Vec<_>>()
+        };
+        let rail = bins("v(vdd)");
+        assert_eq!(rail.len(), 5);
+        for (h, row) in rail.iter().enumerate() {
+            assert_eq!(row[2].number(), h as f64);
+            assert_eq!(row[4].number(), if h == 0 { 3. } else { 0. });
+            assert!(matches!(row[6], json::Json::Null));
+        }
+        let out = bins("v(out)");
+        assert!((out[0][4].number() - 2.3 / 1.1).abs() < 1e-12);
+        assert!((out[1][4].number() - 1e-3 / 1.1).abs() < 1e-12);
+    }
+}
+
+#[test]
 fn astra_02_period_restart_is_a_jump() {
     let c = Case::new(
         "Pulse restart

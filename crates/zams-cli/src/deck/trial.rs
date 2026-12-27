@@ -59,6 +59,7 @@ impl<'a> TrialCircuit<'a> {
         if base.options != die.options
             || base.libraries != die.libraries
             || base.tran != die.tran
+            || base.capacitor_ic != die.capacitor_ic
             || !base.ic.is_empty()
             || !die.ic.is_empty()
             || base.elements().len() != die.elements().len()

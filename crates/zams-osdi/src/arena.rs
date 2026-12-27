@@ -1112,9 +1112,9 @@ pub struct OsdiArena {
     owner: std::cell::OnceCell<Arc<()>>,
     // Compact rows are bounded by the descriptor's u32 node count.
     active_nodes: u32,
-    explicit_residuals: bool,
     combine_psp: bool,
     combined: bool,
+    probing: bool,
     // Index of the committed buffers. The other pair is callback scratch.
     current: bool,
 
@@ -1313,10 +1313,10 @@ impl InstanceBuilder {
             storage,
             current: true,
             id,
-            explicit_residuals: combine_psp || lib.explicit_residuals,
             combine_psp,
             active_nodes: scatter.local_to_external.len() as u32,
             combined: false,
+            probing: false,
             transient: if lib.version() == crate::AbiVersion::V0_5 {
                 Transient::Osdi05(Box::default())
             } else {
@@ -1915,6 +1915,16 @@ impl OsdiArena {
         PurityReport::probe(self, 1e-9)
     }
 
+    pub(crate) fn with_probe<T>(
+        &mut self,
+        probe: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let previous = std::mem::replace(&mut self.probing, true);
+        let result = probe(self);
+        self.probing = previous;
+        result
+    }
+
     // Only untouched builder models can be shared before setup.
     fn private_builder_model(&mut self) -> Result<()> {
         if self.configured_model.setup_conditions.is_some() {
@@ -2317,12 +2327,12 @@ impl OsdiArena {
     pub fn get_opvar(&mut self, name: &str) -> Result<f64> {
         if self.epoch != 0 && opvars::vbic_layout(&self.model().name, self.node_names()) {
             let v = self.storage.values(self.prev_solve())[..self.active_nodes()].to_vec();
-            return self.vbic_opvars(&v, [name])?[0]
+            return self.vbic_opvars(&v, 0., [name])?[0]
                 .ok_or_else(|| OsdiError::UnknownParam(name.into()));
         }
         if self.epoch != 0 && self.bsim4_without_outputs() {
             let v = self.storage.values(self.prev_solve())[..self.active_nodes()].to_vec();
-            return self.bsim4_opvars(&v, [name])?[0]
+            return self.bsim4_opvars(&v, 0., [name])?[0]
                 .ok_or_else(|| OsdiError::UnknownParam(name.into()));
         }
         let p = *self
@@ -2359,7 +2369,18 @@ impl OsdiArena {
         v: &[f64],
         names: [&str; N],
     ) -> Result<[Option<f64>; N]> {
-        self.read_opvars(v, names, true)
+        self.opvars_at(v, 0., names)
+    }
+
+    /// Instantaneous operating-point outputs at a frozen bias and sample time.
+    /// Keep static evaluation semantics and restore the device after the read.
+    pub fn opvars_at<const N: usize>(
+        &mut self,
+        v: &[f64],
+        time: f64,
+        names: [&str; N],
+    ) -> Result<[Option<f64>; N]> {
+        self.read_opvars(v, time, names, true)
     }
 
     /// The inspector treats unavailable and non-finite scalar outputs alike.
@@ -2369,20 +2390,21 @@ impl OsdiArena {
         v: &[f64],
         names: [&str; N],
     ) -> Result<[Option<f64>; N]> {
-        self.read_opvars(v, names, false)
+        self.read_opvars(v, 0., names, false)
     }
 
     fn read_opvars<const N: usize>(
         &mut self,
         v: &[f64],
+        time: f64,
         names: [&str; N],
         strict: bool,
     ) -> Result<[Option<f64>; N]> {
         if self.bsim4_without_outputs() {
-            return self.bsim4_opvars(v, names);
+            return self.bsim4_opvars(v, time, names);
         }
         if opvars::vbic_layout(&self.model().name, self.node_names()) {
-            return self.vbic_opvars(v, names);
+            return self.vbic_opvars(v, time, names);
         }
         let pins = ["id", "ig", "is", "ib"];
         let currents = if names.iter().any(|name| {
@@ -2394,13 +2416,13 @@ impl OsdiArena {
                     .is_some_and(|p| p.flags & PARA_KIND_MASK == PARA_KIND_OPVAR)
         }) && self.lib.mos_roles(&self.model().name).is_ok()
         {
-            Some(self.mos_currents(v)?)
+            Some(self.mos_currents(v, time)?)
         } else {
             None
         };
         let image = self.snapshot();
         let result = (|| {
-            self.eval(v, 0., ANALYSIS_DC | ANALYSIS_STATIC)?;
+            self.eval(v, time, ANALYSIS_DC | ANALYSIS_STATIC)?;
             let mut values = [None; N];
             for (dst, name) in values.iter_mut().zip(names) {
                 if self
@@ -2963,12 +2985,22 @@ impl OsdiArena {
                 // Use descriptor rows before collapse. Only ground has no class.
                 let class = |n: u32| desc.node_class.get(n as usize).copied();
                 match (class(pair.node_1), class(pair.node_2)) {
-                    // OpenVAF stamps m times each KCL row and reports m*S for
-                    // every source. An unscaled flow equation instead describes
-                    // the mean of m independent drives, with PSD S/m. Correct
-                    // the shared drive once, preserving all coherent transfers.
+                    // A flow unknown can constrain voltage (V <+ noise)
+                    // or carry a sensed current (e.g. PSP's NOII). OpenVAF
+                    // already returns S/m for a voltage residual. Only a
+                    // current residual needs m*S converted to S/m.
                     (Some(Flow), None | Some(Flow)) | (None, Some(Flow)) => {
-                        *p = *p / copies / copies;
+                        let voltage = |n: u32| desc.voltage_residual.get(n as usize);
+                        let a = voltage(pair.node_1);
+                        let b = voltage(pair.node_2);
+                        if a.zip(b).is_some_and(|(x, y)| x != y) {
+                            return Err(OsdiError::UnsupportedFeature(format!(
+                                "noise source {source} mixes voltage and current residuals with $mfactor"
+                            )));
+                        }
+                        if a.or(b) != Some(&true) {
+                            *p = *p / copies / copies;
+                        }
                     }
                     // A single PSD cannot scale the two endpoints differently.
                     (Some(Flow), _) | (_, Some(Flow)) => {
@@ -4313,7 +4345,10 @@ impl OsdiArena {
             (true, true) => EvalMode::StaticNewton,
             (false, true) => EvalMode::Newton,
             (true, false) => EvalMode::Residuals,
-            (false, false) if flags & ANALYSIS_TRAN != 0 && self.explicit_residuals => {
+            (false, false)
+                if flags & ANALYSIS_TRAN != 0
+                    && (self.combine_psp || self.lib.explicit_residuals) =>
+            {
                 EvalMode::Residuals
             }
             (false, false) => EvalMode::DynamicResiduals,
@@ -4449,12 +4484,12 @@ impl OsdiArena {
                         },
                         dt,
                     };
-                    (m.eval)(
-                        ptr::null_mut(),
-                        inst,
-                        model,
-                        (&raw mut info).cast::<OsdiSimInfo>(),
-                    )
+                    let handle = if self.probing {
+                        crate::limiter::probe_handle()
+                    } else {
+                        ptr::null_mut()
+                    };
+                    (m.eval)(handle, inst, model, (&raw mut info).cast::<OsdiSimInfo>())
                 },
             );
             Self::check_return(ret)?;

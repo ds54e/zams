@@ -84,6 +84,75 @@ fn matrix(b: &Bench, target: &str, common: &[&str]) {
 }
 
 #[test]
+fn held_drive_drains_observations_through_the_verified_cut() {
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "held drive\nVdd vdd 0 1\nR1 q x 1k\nC1 x 0 1p\n.tran 10p 10n\n.end\n",
+    );
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs\nmodule sar(output reg q); reg [3:0] n = 0;
+         initial q = 0; always #1000 begin n = n + 1; q = ~q; end endmodule",
+    );
+    let common = ["--digital-backend", "icarus", "--probe", "v(x)"];
+    let structure =
+        r#""structure":{"settings":{"vdd":"vdd"},"ports":{"d2a":[{"port":"q","node":"q"}]}}"#;
+    let save = |image, observe| {
+        b.put(
+            "map.json",
+            &format!(r#"{{"schema_version":3,{structure}{observe}}}"#),
+        );
+        success(run(
+            &b,
+            "saved",
+            &[&common[..], &["--save-at", "5000", image]].concat(),
+        ));
+    };
+    let held = |backend, image, extra: &[&str]| {
+        let result = b.cosim(
+            "dut.sp",
+            &[
+                &["--digital-backend", backend, "--probe", "v(x)"][..],
+                &["--restore", image, "--held-drive"],
+                extra,
+            ]
+            .concat(),
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!stderr.contains("invalid or truncated reply"), "{stderr}");
+        let out = success(result);
+        out.lines()
+            .find_map(|s| s.strip_prefix("v(x) = "))
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    save("plain.ckp", "");
+    let expected = held("icarus", "plain.ckp", &["--no-wave"]);
+    assert!((expected - 0.99378).abs() < 1e-5);
+    save("obs.ckp", r#","observe":{"rtl":[{"name":"n","path":"n"}]}"#);
+    assert_eq!(held("icarus", "obs.ckp", &["--no-wave"]), expected);
+    let mut peers = vec![("icarus", "iverilog".into())];
+    peers.extend(super::xezim::binary().map(|exe| ("xezim", exe)));
+    if super::verilator::available() {
+        peers.push(("verilator", "verilator".into()));
+    }
+    for (backend, exe) in peers {
+        let path = format!("{backend}.observe");
+        let extra = [
+            "--digital-bin",
+            exe.to_str().unwrap(),
+            "--observe-out",
+            &path,
+        ];
+        assert_eq!(held(backend, "obs.ckp", &extra), expected);
+        let log = String::from_utf8(b.bytes(&path)).unwrap();
+        assert_eq!(log.lines().last(), Some("5000000\tn\t0101"));
+    }
+}
+
+#[test]
 fn sar_across_backends_and_worker_budgets() {
     matrix(&sar(), "19", &[]);
 }

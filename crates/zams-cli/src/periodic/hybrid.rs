@@ -28,6 +28,7 @@ fn thresholds(flags: &BTreeMap<String, String>, circuit: &Circuit) -> Result<Vec
 }
 
 pub(super) fn run(
+    out: impl std::io::Write,
     deck: &LoadedDeck,
     flags: &BTreeMap<String, String>,
     pnoise: bool,
@@ -85,6 +86,7 @@ pub(super) fn run(
     } else if let Some(probe) = flags.get("--probe") {
         let pair = deck.resolve_pair(probe, &sim.circuit)?;
         return write_pss(
+            out,
             flags,
             probe.clone(),
             orbit
@@ -112,5 +114,5 @@ pub(super) fn run(
             ));
         }
     }
-    table.write(crate::outcome::stdout())
+    table.write(out)
 }

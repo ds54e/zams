@@ -1,0 +1,7 @@
+simulator lang=spectre
+opts options currents=all
+model nm mos1 type=n vto=0.5 kp=100u
+V1 (in 0) vsource dc=1
+R1 (in out) resistor r=1k
+M1 (out in 0 0) nm w=1u l=1u
+o1 dc

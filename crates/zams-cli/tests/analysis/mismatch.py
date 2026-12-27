@@ -11,8 +11,9 @@ cli, root = sys.argv[1], Path(sys.argv[2]).resolve()
 
 def report(deck, cmd, *args, error=None):
     with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp, "test.sp")
-        path.write_text(deck + ".end\n")
+        spectre = deck.startswith("simulator")
+        path = Path(tmp, "test.scs" if spectre else "test.sp")
+        path.write_text(deck if spectre or deck.rstrip().endswith(".end") else deck + ".end\n")
         def run(n):
             p = subprocess.run([cli, *(("mismatch", cmd[:-5]) if cmd.endswith("match") else (cmd,)), "--netlist", path, "--format", "json",
                                 "--threads", str(n), *args], capture_output=True)
@@ -30,6 +31,118 @@ def report(deck, cmd, *args, error=None):
 
 def near(x, y, tol=1e-5):
     assert abs(x-y) <= tol * abs(y), (x, y)
+
+
+issues = Path(__file__).resolve().parents[4] / "tests/fixtures/issues"
+out = ("--probe", "v(out)")
+
+
+def check_slope(deck, cmd, slope, *args):
+    row, = report(deck, cmd, *out, *args)
+    if cmd == "acmatch":
+        near(row["sensitivity_real"], slope, 1e-8)
+        near(row["sigma_mag"], abs(slope), 1e-8)
+    else:
+        near(row["sensitivity"], slope, 1e-8)
+        near(row["sigma"], abs(slope), 1e-8)
+
+
+# Issue 904. A unit change in series resistance drops the drive current.
+# Exercise both switch states, including the inactive resistance.
+diode = (issues / "0904/diode.scs").read_text()
+switch = (issues / "0904/switch.scs").read_text()
+off = switch.replace("ctrl 0 2", "ctrl 0 0")
+inline = switch.replace("ctrl 0 SWMOD", "ctrl 0 RON={10+dx} ROFF=1meg VT=1")
+for cmd in ("dcmatch", "acmatch", "tranmatch"):
+    check_slope(diode, cmd, .001)
+    check_slope(switch, cmd, -100/110**2)
+    check_slope(inline, cmd, -100/110**2)
+    check_slope(off, cmd, 0)
+    check_slope(off.replace("RON={10 + dx} ROFF=1meg", "RON=1 ROFF={10 + dx}"), cmd, -100/110**2)
+report(switch.replace("VT=1", "VT={1+dx}"), "dcmatch", *out, error="unsupported model variation vt")
+
+
+# Issue 906. Controlled gains drive the same load voltage. For the two equal
+# windings, H = j*k*X*R / ((R+jX)^2 + (kX)^2), X = omega*L.
+gain = (issues / "0906/gain.sp").read_text()
+vcvs = gain.replace("G1 0 out in 0 {agauss(2m, 0.1m, 1)}", "E1 out 0 in 0 {agauss(2, 0.1, 1)}")
+for deck in (gain, vcvs):
+    for cmd in ("dcmatch", "tranmatch"):
+        check_slope(deck, cmd, .05)
+coupled = (issues / "0906/coupled.sp").read_text()
+check_slope(coupled, "dcmatch", 0)
+row, = report(coupled, "acmatch", *out)
+x, k = math.tau*1e8*10e-9, .8
+den = (50 + 1j*x)**2 + (k*x)**2
+near(row["sigma_mag"], abs(50*x/den) * .05 * (1 - 2*(k*x)**2/den).real, 1e-8)
+# Independent ngspice-47 reference with a 0.1 ps maximum step. Allow
+# 0.5% for interpolation on the fixture's coarser 100 ps mesh.
+for args, expected in [((), -.0950341), (("--threshold", ".05"), 2.91855e-10)]:
+    center, lo, hi = [
+        report(coupled.replace("0.8,", f"{k + .05*shift},"), "tranmatch", *out, *args)[0]
+        for shift in (0., -.01, .01)
+    ]
+    near(center["nominal"], expected, .005)
+    assert center["sensitivity"] < 0 and center["sigma"] > 0
+    near(center["sensitivity"], (hi["nominal"] - lo["nominal"])/.02, .001)
+mixed = coupled.replace("R1 n1 p1 50", "R1 n1 p1 {agauss(50,1,1)}")
+rows = report(mixed, "tranmatch", *out)
+assert len(rows) == 2 and all(r["contribution"] > 0 for r in rows)
+
+
+# Issue 917. A fixed temperature law scales both R and its spread exactly once.
+divider = (issues / "0917/divider.scs").read_text()
+for cmd in ("dcmatch", "acmatch", "tranmatch"):
+    check_slope(divider, cmd, -2000*10/3000**2)
+    hot = divider.replace("tc1=0", "tc1=1m") + "opts options temp=125\n"
+    check_slope(hot, cmd, -2000*10.98/3098**2)
+    scale = 1 + 1e-6 * 98**2
+    check_slope(hot.replace("tc1=1m", "tc2=1u"), cmd, -2000*10*scale/(2000+1000*scale)**2)
+driven = divider.replace("dc=1", "type=sine sinedc=1 ampl=.1 freq=1M")
+row, = report(driven, "hbmatch", *out, "--fund", "1meg", "--harmonics", "1", "--harmonic", "0")
+near(row["sensitivity_real"], -2000*10/3000**2)
+spice = (issues / "0917/divider.sp").read_text()
+for option in ("temp=50", "dtemp=10"):
+    check_slope(spice.replace("temp=50", option), "dcmatch", -2000*10/3000**2)
+for option in ("RM", "tc1=1m"):
+    check_slope(spice.replace("temp=50", option), "dcmatch", -2000*10.98/3098**2, "--temp", "125")
+model = spice.replace("{agauss(1k,10,1)} temp=50", "RM").replace(
+    "R(tc1=", "R(res={agauss(1k,10,1)} tc1=")
+check_slope(model, "dcmatch", -2000*10.98/3098**2, "--temp", "125")
+report(divider.replace("tc1=0", "tc1=(rr-1k)/1e6"), "dcmatch", *out, error="unsupported parameter at r1")
+
+
+# Issue 918. Keep the individual zero rows, including when all loadings vanish.
+storage = (issues / "0918/storage.sp").read_text()
+only_storage = storage.replace("{agauss(1k,10,1)}", "1k").replace("0.01u,1)}", "0.01u,1)} ic=0")
+for deck, sigma in [(storage, 2000*10/3000**2), (only_storage, 0)]:
+    rows = report(deck, "dcmatch", *out)
+    zeros = [r for r in rows if not r["draw"].startswith("r1.")]
+    assert len(zeros) == 3 and all(r["sensitivity"] == r["contribution"] == 0 for r in zeros)
+    for row in rows:
+        near(row["sigma"], sigma)
+check_slope(divider + "C1 (out 0) capacitor c=rr*1f\n", "dcmatch", -2000*10/3000**2)
+
+
+# Issue 919. Use the selected analysis rows for both the bias and waveform.
+sweep = (issues / "0919/sweep.scs").read_text()
+pulse = "type=pulse dc=1 val0=0 val1=1 rise=1u"
+sine = "type=sine dc=1 sinedc=0 ampl=1 freq=1M"
+for cmd, card, args in [
+    ("dcmatch", "m (out 0) dcmatch", ()),
+    ("acmatch", "m (out 0) acmatch start=1k stop=1k lin=1", ()),
+    ("tranmatch", "m tran stop=0.25u", out),
+]:
+    for wave in ([sine] if cmd == "tranmatch" else [pulse, "type=pwl dc=1 wave=[0 0 1u 1]", sine]):
+        deck = sweep.replace(pulse, wave).replace("m (out 0) dcmatch", card)
+        rows = report(deck, cmd, *args)
+        assert [r["rl"] for r in rows if r["draw"] == "mismatch.x1.r"] == [1000, 2000]
+        for row in rows:
+            load = row["rl"]
+            near(row["nominal_real" if cmd == "acmatch" else "nominal"], load/(1000+load))
+            near(row["sigma_mag" if cmd == "acmatch" else "sigma"], 10*load/(1000+load)**2)
+# Only the second row has a varying pulse height behind the explicit bias.
+report(sweep.replace("val1=1", "val1=1+(rl-1k)*r/1e6"), "dcmatch", error="unsupported parameter at v1")
 
 
 bridge = """balanced divider

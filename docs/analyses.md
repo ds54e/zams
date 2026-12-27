@@ -150,7 +150,9 @@ phase-noise table. The separate LC example exercises the HB cross-check.
 | [`cosim --actimes` and `--stbtimes`](cosim-checks.md#frozen-ac-and-loop-stability) | Choose settled digital exchange times and include `.ac` or `.stb` in the analog deck | Gain and loop margins with the actual digital drives held at each boundary |
 | `stb --periodic --period T` | Forced TR-BDF2 orbit. For smooth circuits, full spectrum through 64 MNA unknowns, then eight leading roots with Arnoldi residuals. Dense fallback through 512 | Check Tian sideband-zero margins and closed-loop Floquet multipliers. Marginal or growing modes coupled to the grounded probe invalidate it |
 
-Use `zams stb --loops amp.sp --json` for automatic Tian probes. The search looks for cycles through E/G voltage controls, MOS gates (including OSDI M and N instances) and BJT bases at the operating point. Feedback controls at one node share a probe, including a MOS gate and the input of a voltage buffer. MOS gates linked through passive components, including capacitors, can share a probe even when their drains are separate. Capacitors between two driven outputs can provide Miller compensation, so the search excludes them when grouping inputs and retains them in the measured circuit. The probe splits a shared gate or the common feed to individual gate impedances, including parallel bypass capacitors. If a passive path still connects the feed to a gate around the probe, or the gate network has no common break, the group is reported under `not_analyzed`. Passive meshes alone yield no probes. Behavioral sources, current controls and passive feedback paths from drain to source or collector to emitter are reported as unsupported. Hidden device controls can still leave loops undiscovered. The frequency grid comes from CLI overrides, `.stb`, `.ac` or 1 Hz to 1 THz with 100 intervals per decade. Null margins indicate missing crossings. `--max-loops` defaults to 32. Skipped probes appear under `not_analyzed` and give exit 5.
+Use `zams stb --loops amp.sp --json` to place Tian probes at E/G controls, MOS and JFET gates, OSDI M and N controls and BJT bases. The search follows switch resistances at the operating point, transmission lines, mutually coupled inductors and n-ports. Switch controls stay frozen. Tian measures the actual transmission. See [probe placement and coverage](limits.md#automatic-feedback-search) for shared gates and `--parasitics`. Skipped probes appear under `not_analyzed` and give exit 5. `--max-loops` defaults to 32.
+
+The grid comes from CLI overrides, `.stb`, `.ac` or 1 Hz to 1 THz with 100 intervals per decade. Across rising and falling crossings, `stb --loops` reports the lowest signed phase margin and its unity-gain frequency. It independently reports the lowest gain margin and its phase-crossing frequency. Null margins indicate missing crossings. `mismatch stb` uses the same selection on its own sweep and evaluates sigma and sensitivities at the selected crossings.
 
 Each probe leaves companion loops closed. Individual margins cannot establish overall stability. For a manual comparison use `stb --tian --probe Vtest` with a zero-volt series source in either orientation and the same sweep. Both use (Y12 + Y21) / (Y11 + Y22).
 
@@ -190,7 +192,14 @@ With a 1 MHz LO, `zams hb --netlist rf_mixer.sp --probe 'v(out)' --pac 100k` giv
 | Envelope | `rf --engine envlp` with one carrier and `--am`, `--pulse`, `--pwl` or `--iq`. Use `--dtau` ≥ two periods or `--adaptive --stop SEC` |
 | Crystal | `hb --autonomous --fund-band 9meg,11meg --resonator Lm,Rm,Cm --probe 'v(x)'` checks startup and full-circuit stability |
 
+For ngspice ports such as `V1 in 0 DC 0 AC 1 portnum 1 z0 50`, `portnum`
+and `z0` accept spaces or `=` in either order. The default is 50 Ω. SP excites
+each port in turn. DC and AC drive the port through its impedance. Without
+`.ac` or a grid override, `zams ac` uses the `.sp` grid for these ports.
+
 Driven HB, QPHB, forced PSS and PAC reject growing Floquet modes. Proven unstable orbits exit 4 (`DRIVEN_ORBIT_UNSTABLE`) and unresolved stability exits 5. JSON tables contain `stability`, `reason_code` and no result rows. Event shooting refines steps to resolve rapid continuous growth before accepting a stable return.
+
+For single-tone `hb --pnoise` and `rf --nf --engine hb`, matching full and half-band powers can miss a conversion harmonic above K. An independent oversampled grid checks the fraction of each flow and charge derivative's mean square outside ±K. `--noise-truncation-tol` limits both this fraction and the relative difference between the two PSD folds (default 0.01). Increase `--harmonics` if either check reports truncation. Both checks precede sideband filtering and ranking.
 
 Two-tone noise defaults to white noise, including at the beat frequency. Use `--flicker` to include flicker away from DC translations. An independent oversampled grid checks for omitted conversion energy. Increase the harmonic order if the check reports truncation.
 
@@ -244,8 +253,10 @@ zams mc --analysis dc --netlist divider.scs --probe 'v(out)' --runs 8 --seed 42 
   --spec 'v(out) > 0.4' --min-yield 95
 ```
 
-- `mismatch` projects statistical draws around nominal conditions. Choose `dc` for bias, `ac` for phasors, `tran` for crossing time or delay, `stb` for margins or `hb` for harmonics. Use the mode's help. In transient mode set `--threshold` and optional `--trigger`. Signed sensitivities are in seconds and variance contributions in s².
+- `mismatch` projects statistical draws around nominal conditions. Choose `dc` for bias, `ac` for phasors, `tran` for terminal voltage or timing, `stb` for margins or `hb` for harmonics. DC sweeps carry the operating point forward to follow hysteresis. Capacitor, inductor, mutual coupling and diode charge draws contribute zero at DC. Transients start from the waveform value at time zero, even with an explicit DC bias. Set `--threshold` for a crossing time and add `--trigger` for a delay. Timing sensitivities are in seconds and variance contributions in s².
+  DC, AC and transient mismatch use paired solves for draws that vary the copy count of a supported BJT, JFET, bare diode, switch or transmission line. HB and stability mismatch reject these changes.
 - `mc` samples trials. Choose op (default), dc, tran, ac, stb, hb or cosim. `--variation all|process|mismatch` controls Spectre statistics. `--seed` fixes trial draws. `--param-seed` overrides the deck seed. Use `--jobs` within the thread budget.
+  With `.trannoise`, `mc`, `study run` and `.tran ... sweep monte=N` use the deck's noise seed for trial zero and derive a new seed for each later trial. Captures in one trial replay the same noise.
 - Spectre `dist=gauss` has no implicit cutoff. Use `truncate tr=4` to restrict the distribution to four standard deviations. Summary moments and quantiles use finite observations only.
 - Repeat `--spec` for limits with `<`, `<=`, `>` or `>=`. Summary yields are fractions of all requested trials, including failures and unresolved measurements in the denominator. `--min-yield` requires specs and takes a percentage from 0 through 100. Exit 1 if any corner misses joint yield, 2 for an invalid target.
 - `study sim --corner TT=tt.sp --corner SS=ss.sp --temp -40,27,125 --set vdd=1.6,1.8` sweeps named decks. Use `{corner}` in output paths to avoid collisions. `--json-out -` returns ordered `corners` with `name` and `runs`. For oscillator tuning use `study pss` with a probe and monotone `--vctrl` voltages. The default tuning source is Vctrl and signed gain is in Hz/V.
@@ -310,7 +321,15 @@ Use [`zams emir`](emir.md) for wire currents, pad drop and ground bounce. Add `-
 
 ## Noise ownership
 
+`noise --top-k` and `hb --autonomous --pnoise --top-k` show the OSDI device path, source and index, for example `x1.n1.flicker[9]`. The latter also gives the sideband.
+
 Use `zams noise amp.sp --group-by subckt --json -o all.csv` with a `.noise` sweep. Choose `instance` for the enclosing instance path (top-level devices keep their names), `subckt` for the original master or `(top)`, or `net` for the extracted resistor owner. Device noise stays in `(devices)` in net mode.
+For stitched DSPF cells, `net` includes the instance path. For example, `x1.b` and `x2.b` report separate contributions even when both instances use the same DSPF file. Flat extractions keep their net names.
+
+For typed Verilog-AMS, `--top-k` combines equal labels within each instance
+and names the rows by path and label, such as `r1.thermal`. Anonymous sources
+use the instance path. Top-level labels stand alone. `--group-by instance`
+combines all sources per instance. The filename identifies the top module.
 
 The solver retains the original total. `residual_psd` gives the difference between that total and the sum of all groups. JSON `summary.groups` ranks up to 20 groups by trapezoidal integration over frequency. A single frequency uses its PSD directly. For multiple parameter points, `summary.groups` contains one entry per point in sweep order. Each entry has a zero-based `index` and its own ranked `groups` array. CSV stdout and the output file contain every frequency and group. Omit `--top-k` when grouping.
 

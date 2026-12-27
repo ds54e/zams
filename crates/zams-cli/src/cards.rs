@@ -4,7 +4,7 @@ mod control;
 pub(crate) mod vocabulary;
 pub(crate) use vocabulary::Analysis;
 pub(crate) mod disk;
-mod parasitics;
+pub(crate) mod parasitics;
 mod pdk_path;
 mod spiceinit;
 use crate::{
@@ -111,6 +111,7 @@ pub(crate) fn include_cycle(stack: &[IncludeTarget], next: &IncludeTarget) -> Op
 
 // Keep CLI assignments separate until the active deck has established
 // which names are parameters and which bare steps belong to sources.
+#[derive(Clone)]
 pub(crate) struct ParameterOverride {
     pub name: String,
     pub initial: f64,
@@ -138,19 +139,25 @@ pub struct Cards {
     /// Instance selections and IE defaults, kept separate from analog cards.
     pub(crate) view_errors: Vec<String>,
     pub cosim_config: Option<crate::front::views::Config>,
+    /// Stable local draw namespace for a named analog island.
+    pub(crate) draw_island: String,
     pub rows: Option<crate::rows::RowAxis>,
     pub analysis: Option<String>,
     // A batch analysis absent from the base runs only where declared.
     pub(crate) alter_analysis: Option<Analysis>,
+    // A case-local .control program selects one original .alter ordinal.
+    pub(crate) alter_case: Option<usize>,
     // A lowered sweep already supplies the selected top-level DC analysis.
     pub dc_replaced: bool,
     // MC reduces an entire DC curve to one set of metrics per draw.
     pub(crate) scalar_dc: bool,
     // Preserve the element namespace when a batch .dc becomes a grid axis.
     pub(crate) dc_resistor: Option<String>,
-    pub periodic_stb: bool,
+    pub force_waveform: bool,
     pub(crate) check_ie_invariance: bool,
-    pub sampled_source: Option<String>,
+    // Candidate local names of the one MC source. An island prefix can
+    // also be an instance name until the deck has been elaborated.
+    pub sampled_sources: Vec<String>,
     pub hb_spectrum: bool,
     pub mismatch: crate::spectre::MatchCard,
     pub meter_native_lines: bool,
@@ -159,8 +166,7 @@ pub struct Cards {
     pub(crate) original_cards: Vec<crate::compat::Card>,
     pub statistics: Option<Arc<crate::spectre::statistics::Statistics>>,
     pub spectre: Vec<crate::spectre::Template>,
-    pub(crate) structural_analyses: Vec<Analysis>,
-    pub(crate) spectre_batch: Vec<(Analysis, Cards)>,
+    pub(crate) spectre_batch: Vec<crate::spectre::BatchAnalysis>,
     // Native elaboration keeps the first card of each literal run here.
     // Its source location identifies the remaining borrowed physical lines.
     pub lines: Vec<SpiceLine>,
@@ -172,6 +178,7 @@ pub struct Cards {
     pub(crate) mixed_option_origins: BTreeMap<String, SourceLine>,
     pub(crate) option_warnings: Arc<std::sync::Mutex<BTreeSet<String>>>,
     pub(crate) control: ControlState,
+    pub(crate) device_edits: BTreeMap<String, crate::batch_plan::DeviceEdits>,
     pub(crate) control_blocks: Vec<(usize, SourceLine)>,
     pub(crate) defer_controls: bool,
     pub(crate) control_sites: BTreeSet<IncludeSite>,
@@ -350,6 +357,23 @@ pub(crate) fn physical_card<'a>(raw: &'a str, previous: Option<&str>) -> &'a str
         ]
         .iter()
         .any(|k| cmd.eq_ignore_ascii_case(k));
+    trim_inline(raw, path_end, |i| {
+        !(is_include(cmd) && raw.len() - args.len() == i && pdk_path::starts_variable(args))
+            // Preserve device parameters such as $mfactor and node names.
+            && (dollar_comment
+                || raw[i + 1..].starts_with(char::is_whitespace)
+                || i + 1 == raw.len()
+                || is_bare_include(cmd, split(&raw[..i]).1))
+    })
+}
+
+// In a DSPF device card, a separate $X=... token is a comment. A dollar
+// inside a name and doubled hierarchy separators still belong to the name.
+pub(crate) fn dspf_device_text(raw: &str) -> &str {
+    trim_inline(raw, raw.len(), |_| true)
+}
+
+fn trim_inline(raw: &str, path_end: usize, dollar_comment: impl Fn(usize) -> bool) -> &str {
     let mut quote = None;
     for (i, c) in raw.char_indices() {
         if let Some(q) = quote {
@@ -360,15 +384,7 @@ pub(crate) fn physical_card<'a>(raw: &'a str, previous: Option<&str>) -> &'a str
             quote = Some(c);
         } else if c == ';'
             || (i >= path_end && raw[i..].starts_with("//"))
-            || c == '$'
-                && (i == 0 || raw[..i].ends_with(char::is_whitespace))
-                && !(is_include(cmd) && raw.len() - args.len() == i
-                    && pdk_path::starts_variable(args))
-                // Preserve device parameters such as $mfactor and node names.
-                && (dollar_comment
-                    || raw[i + 1..].starts_with(char::is_whitespace)
-                    || i + 1 == raw.len()
-                    || is_bare_include(cmd, split(&raw[..i]).1))
+            || c == '$' && (i == 0 || raw[..i].ends_with(char::is_whitespace)) && dollar_comment(i)
         {
             return raw[..i].trim_end();
         }
@@ -376,7 +392,7 @@ pub(crate) fn physical_card<'a>(raw: &'a str, previous: Option<&str>) -> &'a str
     raw
 }
 
-fn section_name(s: &str) -> Result<&str> {
+pub(crate) fn section_name(s: &str) -> Result<&str> {
     let (name, rest) = file_arg(s)?;
     if name.is_empty() || !rest.is_empty() {
         return Err(format!("invalid .lib section {s}").into());
@@ -397,9 +413,20 @@ pub(crate) fn top_level() -> impl FnMut(&str) -> bool {
 
 pub fn split(s: &str) -> (&str, &str) {
     let s = s.trim();
-    s.split_once(char::is_whitespace)
+    let (head, rest) = s
+        .split_once(char::is_whitespace)
         .map(|(a, b)| (a, b.trim_start()))
-        .unwrap_or((s, ""))
+        .unwrap_or((s, ""));
+    // Keep the entire predicate, including its opening delimiter. Parentheses
+    // in device names, file arguments and other directives stay significant.
+    if head.starts_with('.') {
+        if let Some((cmd, _)) = head.split_once('(') {
+            if cmd.eq_ignore_ascii_case(".if") || cmd.eq_ignore_ascii_case(".elseif") {
+                return s.split_at(cmd.len());
+            }
+        }
+    }
+    (head, rest)
 }
 
 // Consume one positional operand. Only separators at the boundary belong
@@ -511,6 +538,9 @@ pub(crate) struct SaveSet {
     no_sub: bool,
     pub origins: BTreeMap<String, String>,
     pub control_labels: HashSet<String>,
+    // :1 can select either a voltage branch or a MOS drain. Keep the
+    // selector until the elaborated deck supplies the device and raw name.
+    spectre_terminals: BTreeMap<String, (String, String)>,
 }
 
 impl SaveSet {
@@ -526,29 +556,39 @@ impl SaveSet {
         let mut sets = BTreeMap::<String, Self>::new();
         for line in lines.iter().filter(|l| l.text.starts_with(OUTPUT)) {
             let (directive, args) = split(&line.text[OUTPUT.len()..]);
-            let (analysis, operands) = output_operands(directive, args);
-            let mut all = operands.is_empty();
-            let mut labels = Vec::new();
-            parse_signals(directive, args, false, |label| {
-                if label.eq_ignore_ascii_case("all") {
-                    all = true;
-                } else if label.starts_with('@') || label.contains('(') {
-                    labels.push(label.to_ascii_lowercase());
-                }
-            })?;
-            for key in ["tran", "dc", "ac", "op", "noise", "hb", "pss"] {
-                if !analysis.is_empty() && !analysis.eq_ignore_ascii_case(key) {
-                    continue;
-                }
-                let set = sets.entry(key.into()).or_default();
-                set.all_voltages |= all;
-                set.all_currents |= all;
-                for label in &labels {
-                    set.insert(label.clone(), crate::front::located(line, directive));
-                }
-            }
+            Self::add_output(&mut sets, directive, args, line.source.as_ref())?;
         }
         Ok(sets)
+    }
+
+    pub(super) fn add_output(
+        sets: &mut BTreeMap<String, Self>,
+        directive: &str,
+        args: &str,
+        source: Option<&SourceLine>,
+    ) -> Result<()> {
+        let (analysis, operands) = output_operands(directive, args);
+        let mut all = operands.is_empty();
+        let mut labels = Vec::new();
+        parse_signals(directive, args, false, |label| {
+            if label.eq_ignore_ascii_case("all") {
+                all = true;
+            } else if label.starts_with('@') || label.contains('(') {
+                labels.push(label.to_ascii_lowercase());
+            }
+        })?;
+        for key in ["tran", "dc", "ac", "op", "noise", "hb", "pss"] {
+            if !analysis.is_empty() && !analysis.eq_ignore_ascii_case(key) {
+                continue;
+            }
+            let set = sets.entry(key.into()).or_default();
+            set.all_voltages |= all;
+            set.all_currents |= all;
+            for label in &labels {
+                set.insert(label.clone(), crate::front::located_at(source, directive));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn insert(&mut self, label: String, origin: String) {
@@ -585,6 +625,17 @@ impl SaveSet {
         }
     }
 
+    pub(super) fn spectre_terminal(&mut self, device: &str, pin: &str, site: &SourceLine) {
+        let device = device.to_ascii_lowercase();
+        let (label, param) = if pin == "1" {
+            (format!("i({device})"), "id".to_owned())
+        } else {
+            (format!("@{device}[i{pin}]"), format!("i{pin}"))
+        };
+        self.control_save(&label, site);
+        self.spectre_terminals.insert(label, (device, param));
+    }
+
     pub fn selected(&self, deck: &crate::deck::LoadedDeck, c: &zams_solve::Circuit) -> Vec<String> {
         use crate::deck::Probe;
         let mut labels = Vec::new();
@@ -608,7 +659,16 @@ impl SaveSet {
             }
         }
         for label in &self.labels {
-            add(label.clone());
+            let current = self
+                .spectre_terminals
+                .get(label)
+                .and_then(|(device, param)| {
+                    let name = deck.element_name(device).ok()?;
+                    c.mos1_instance(name)?;
+                    let name = crate::analysis::op::raw_device_name(deck, name);
+                    Some(format!("@{name}[{param}]"))
+                });
+            add(current.unwrap_or_else(|| label.clone()));
         }
         for (probe, _) in deck.saved_currents(c) {
             add(probe.to_string());
@@ -683,11 +743,16 @@ impl OutputCard {
         }
     }
 
+    pub(crate) fn logical(&self, prefix: &str) -> Option<(String, SourceLine)> {
+        let (source, directive) = self.pending.as_ref()?;
+        Some((format!("{prefix}{directive} {}", self.args), source.clone()))
+    }
+
     fn record(&self, lines: &mut Vec<SpiceLine>) {
-        if let Some((source, directive)) = &self.pending {
+        if let Some((text, source)) = self.logical(OUTPUT) {
             lines.push(SpiceLine {
-                text: format!("{OUTPUT}{directive} {}", self.args),
-                source: Some(source.clone()),
+                text,
+                source: Some(source),
             });
         }
     }
@@ -984,7 +1049,7 @@ fn normalize_spice_cards(cards: &mut Cards) -> Result<()> {
             if depth.at_root(&cmd)
                 && matches!(
                     conditions
-                        .select(&cmd, args, true)
+                        .select(&cmd, args)
                         .map_err(|e| crate::front::located(line, e))?,
                     crate::front::MixedCard::Keep
                 )
@@ -1145,30 +1210,33 @@ fn include_args(raw: &str) -> Result<(&str, Option<&str>)> {
 // Normalize after continuations, before either hierarchy reader binds pins.
 pub(super) fn normalize_spice_header(card: &mut String) -> bool {
     let (cmd, args) = split(card);
-    if cmd.starts_with(['r', 'R', 'c', 'C', 'l', 'L']) && args.contains('(') {
-        // The native reader opens only the first group. Unwrap singleton
-        // pins separately, leaving (p q), bit names and the value untouched.
+    if cmd.starts_with(['r', 'R', 'c', 'C', 'l', 'L', 'd', 'D', 's', 'S']) && args.contains('(') {
+        // The native reader opens only the first group. Consume exactly the
+        // terminals, leaving bit names, models and grouped values untouched.
         let Ok(fields) = crate::front::comma_fields(args) else {
             return false;
         };
-        let &[first, second, ..] = fields.as_slice() else {
-            return false;
-        };
-        let single = |field| {
-            let mut pins = crate::front::terminal_fields(field);
-            let pin = pins.next()?;
-            pins.next().is_none().then_some(pin)
-        };
-        let (Some(p), Some(n)) = (single(first), single(second)) else {
-            return false;
-        };
-        if p == first && n == second {
-            return false;
+        let count = if cmd.starts_with(['s', 'S']) { 4 } else { 2 };
+        let mut pins = Vec::with_capacity(count);
+        let mut grouped = false;
+        for field in fields {
+            grouped |= field.starts_with('(');
+            let before = pins.len();
+            pins.extend(crate::front::terminal_fields(field));
+            if pins.len() == before || pins.len() > count {
+                return false;
+            }
+            if pins.len() == count {
+                if !grouped {
+                    return false;
+                }
+                let start = args.as_ptr() as usize - card.as_ptr() as usize;
+                let end = field.as_ptr() as usize - card.as_ptr() as usize + field.len();
+                card.replace_range(start..end, &pins.join(" "));
+                return true;
+            }
         }
-        let start = first.as_ptr() as usize - card.as_ptr() as usize;
-        let end = second.as_ptr() as usize - card.as_ptr() as usize + second.len();
-        card.replace_range(start..end, &format!("{p} {n}"));
-        return true;
+        return false;
     }
     // Both hierarchy readers expect PARAMS: as a separate field. Only split
     // the first assignment name, leaving pin names and expressions untouched.
@@ -1457,34 +1525,24 @@ fn spice_batch_card<'a>(
 }
 
 impl Cards {
-    // Periodic STB selects the same cards and sweep rows as ordinary STB,
-    // but shooting needs the transient drive rather than the DC bias.
+    // Periodic STB and the hidden waveform check for mismatch need the
+    // transient drive while retaining the selected analysis and sweep rows.
     pub fn use_waveform(&self) -> bool {
-        self.periodic_stb
+        self.force_waveform
             || matches!(
                 self.analysis.as_deref(),
                 None | Some(
-                    "tran" | "four" | "hb" | "pss" | "hbxf" | "pnoise" | "hbmatch" | "envlp"
+                    "tran"
+                        | "four"
+                        | "hb"
+                        | "pss"
+                        | "hbxf"
+                        | "pnoise"
+                        | "hbnoise"
+                        | "hbmatch"
+                        | "envlp"
                 )
             )
-    }
-
-    pub fn row_analysis(analysis: Option<&str>) -> Option<&str> {
-        analysis.filter(|k| {
-            matches!(
-                *k,
-                "hbmatch"
-                    | "acmatch"
-                    | "dc"
-                    | "dcmatch"
-                    | "tran"
-                    | "ac"
-                    | "stb"
-                    | "sp"
-                    | "noise"
-                    | "xf"
-            )
-        })
     }
 
     /// Read a selected include in the directory of the physical card.
@@ -1505,7 +1563,13 @@ impl Cards {
         if let Some(sources) = &cache.control_sources {
             cards.lines = cards.control_declarations(sources, &BTreeMap::new());
         } else {
-            cards.lines.retain(|line| !line.text.starts_with(OUTPUT));
+            let mut depth = SpiceDepth::default();
+            cards.lines.retain(|line| {
+                !line.text.starts_with(OUTPUT)
+                    && !(cache.batch_scheduled
+                        && depth.at_root(split(&line.text).0)
+                        && Directive::line(&line.text).scheduled())
+            });
         }
         for line in &cards.lines {
             // Only the top-level deck may declare cases and explicit steps.
@@ -1595,23 +1659,23 @@ impl Cards {
         path: &Path,
         meter_native_lines: bool,
         analysis: Option<&str>,
-        periodic_stb: bool,
+        force_waveform: bool,
     ) -> Result<Self> {
-        Self::load_for_analysis(path, meter_native_lines, analysis, periodic_stb, None)
+        Self::load_for_analysis(path, meter_native_lines, analysis, force_waveform, None)
     }
     pub fn load_for_analysis(
         path: &Path,
         meter_native_lines: bool,
         analysis: Option<&str>,
-        periodic_stb: bool,
+        force_waveform: bool,
         sampled_source: Option<&str>,
     ) -> Result<Self> {
         Self::load_with_options(
             path,
             meter_native_lines,
             analysis,
-            periodic_stb,
-            sampled_source,
+            force_waveform,
+            sampled_source.as_slice(),
             false,
             None,
         )
@@ -1620,22 +1684,32 @@ impl Cards {
         path: &Path,
         meter_native_lines: bool,
         analysis: Option<&str>,
-        periodic_stb: bool,
-        sampled_source: Option<&str>,
+        force_waveform: bool,
+        sampled_sources: &[&str],
         check_ie_invariance: bool,
         sens_rc: Option<Arc<crate::deck::SensRc>>,
     ) -> Result<Self> {
         let mut cards = Self {
             stream_rc: !meter_native_lines && !check_ie_invariance && sens_rc.is_none(),
-            sampled_source: sampled_source.map(str::to_ascii_lowercase),
-            analysis: analysis.map(str::to_owned),
-            periodic_stb,
+            sampled_sources: sampled_sources
+                .iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect(),
+            // RF selects no particular carrier card. Keep its waveform and
+            // Spectre bindings while scoping SPICE data rows in finish_root.
+            analysis: analysis.filter(|&k| k != "rf").map(str::to_owned),
+            force_waveform,
             meter_native_lines,
             check_ie_invariance,
             sens_rc,
             ..Self::default()
         };
         Self::load_root(&mut cards, path, analysis, None)?;
+        // The frequency override selects AC rows and Spectre epochs. Once
+        // selected, keep the ordinary sensitivity elaboration and axes.
+        if analysis == Some("ac-sens") {
+            cards.analysis = Some("sens".into());
+        }
         Ok(cards)
     }
 
@@ -1643,9 +1717,11 @@ impl Cards {
         path: &Path,
         analysis: Option<&str>,
         corner: Option<&Path>,
+        force_waveform: bool,
     ) -> Result<Self> {
         let mut cards = Self {
             analysis: analysis.map(str::to_owned),
+            force_waveform,
             campaign_includes: Some(Vec::new()),
             ..Self::default()
         };
@@ -1768,11 +1844,13 @@ impl Cards {
         if !cards.invocation.sequential && cards.spectre.is_empty() && cards.rows.is_none() {
             let spice_analysis = analysis.map(|k| match k {
                 "sens" | "dcmatch" | "op" => "dc",
-                "acmatch" => "ac",
+                "acmatch" | "ac-sens" => "ac",
                 "hbmatch" => "hb",
                 _ => k,
             });
-            cards.rows = crate::rows::hspice(&mut cards.lines, Self::row_analysis(spice_analysis))?;
+            // None selects all references. Keep the requested analysis even
+            // when it cannot own a .data sweep, so it inherits no other rows.
+            cards.rows = crate::rows::hspice(&mut cards.lines, spice_analysis)?;
         }
         // A conditional can disable the instance that owns a source, even if
         // the file card itself is outside the lexical .if block.
@@ -1812,6 +1890,7 @@ impl Cards {
 
     pub fn has_spice_draws(&self) -> bool {
         self.preloaded.bins.values().any(|b| b.random)
+            || self.spectre.iter().any(|t| t.has_spice_draws())
             || self.lines.iter().any(|line| {
                 let (cmd, args) = split(&line.text);
                 is_include(cmd) || crate::front::statistical_expression(args)
@@ -1875,7 +1954,7 @@ impl Cards {
             && !cache.sections.contains_key(&include.target)
             && {
                 cache.source(path)?;
-                cache.restore(&include.target).is_none()
+                cache.restore(&include.target, self.invocation).is_none()
             };
         let parsed = if let Some(parsed) = cache.sections.get(&include.target) {
             parsed.clone()
@@ -2026,6 +2105,16 @@ impl Cards {
                         file: stack.last().unwrap().0.as_path().into(),
                         line: block.opening,
                     };
+                    if self.invocation.sequential && !self.defer_controls {
+                        // Count boundaries in expanded include order, including
+                        // cases without a block and blocks without solver cards.
+                        let from = self.control_blocks.last().map_or(0, |(at, _)| *at);
+                        for line in &self.lines[from..] {
+                            if split(&line.text).0.eq_ignore_ascii_case(".alter") {
+                                self.control.alter_starts.push(self.control.program.len());
+                            }
+                        }
+                    }
                     self.control_blocks.push((self.lines.len(), origin));
                     self.control.present = true;
                     // A selected guard or deferred include can clear a let
@@ -2141,6 +2230,7 @@ impl Cards {
                     .iter()
                     .any(|l| split(&l.text).0.eq_ignore_ascii_case(".if")));
         if !deferred {
+            self.control.check_sweep(self.analysis.as_deref())?;
             if outputs {
                 self.saves = SaveSet::collect(&self.lines)?;
             }
@@ -2191,6 +2281,7 @@ impl Cards {
                 selected.accept(block)?;
             }
             selected.finish()?;
+            selected.check_sweep(self.analysis.as_deref())?;
             // The writer opens one set of destinations for the entire sweep.
             if point == 0 {
                 selected.present |= self.control.present;
@@ -2452,6 +2543,9 @@ pub(crate) struct CardCache {
     pub(crate) campaign: Option<Arc<CampaignSources>>,
     pub(crate) sourcepath: SourcePath,
     control_sources: Option<crate::front::Sources>,
+    // The batch planner has already copied selected top-level analysis
+    // and measurement cards out of deferred includes in declaration order.
+    pub(crate) batch_scheduled: bool,
     disk: disk::Disk,
     pub(crate) bins: Arc<bins::Index>,
     pub(crate) psp: Arc<psp::Index>,

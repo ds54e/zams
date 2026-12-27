@@ -137,7 +137,13 @@ impl PhaseGrid {
         }
     }
 
-    fn mos1_projections(&self, partial: &crate::Mos1, rows: [Node; 4]) -> Vec<Projection> {
+    fn mos1_projections(
+        &self,
+        partial: &crate::Mos1,
+        rows: [Node; 4],
+        axis: &str,
+        gate: Option<(&crate::device::MeyerGate, [Node; 7])>,
+    ) -> Vec<Projection> {
         let mut sum = vec![Projection::default(); self.duals.len()];
         let mut local = Vec::new();
         let mut stamp = crate::LocalStamp::default();
@@ -152,6 +158,14 @@ impl PhaseGrid {
             );
             for (j, row) in rows.into_iter().enumerate() {
                 self.add_terminal(&mut sum, i, row, stamp.f[j], stamp.q[j]);
+            }
+            // The Meyer oxide charge lives on separate rate equations.
+            // Their adjoints carry the bias-dependent terminal partition.
+            if let Some((gate, gate_rows)) = gate {
+                gate.partial(axis, x, &mut stamp);
+                for (j, row) in gate_rows.into_iter().enumerate() {
+                    self.add_terminal(&mut sum, i, row, stamp.f[j], stamp.q[j]);
+                }
             }
         }
         sum
@@ -585,12 +599,16 @@ impl Circuit {
                         }
                     }
                 }
-                Device::Mos1(ref mos, ..) if columns.axes.is_none() => {
+                Device::Mos1(ref mos, ref gate, ..) if columns.axes.is_none() => {
+                    let gate = gate
+                        .as_deref()
+                        .map(|g| (g, g.nodes.map(|n| self.residual_row(n))));
                     let rows = mos.terminals.map(|n| self.residual_row(n));
                     for (axis, nominal, partial) in mos.geometry_partials() {
                         let label = format!("{name}.{axis}");
-                        let [base, check] =
-                            grids.each_ref().map(|g| g.mos1_projections(&partial, rows));
+                        let [base, check] = grids
+                            .each_ref()
+                            .map(|g| g.mos1_projections(&partial, rows, axis, gate));
                         for (i, row) in derivatives.iter_mut().enumerate() {
                             row.push(Projection::checked_mean(
                                 &base[i], &check[i], &grids, &label, unique[i], k,

@@ -255,6 +255,7 @@ impl OsdiArena {
     pub(super) fn bsim4_opvars<const N: usize>(
         &mut self,
         bias: &[f64],
+        time: f64,
         names: [&str; N],
     ) -> Result<[Option<f64>; N]> {
         if bias.len() != self.active_nodes() || !bias.iter().all(|v| v.is_finite()) {
@@ -271,9 +272,9 @@ impl OsdiArena {
             for (&slot, &value) in a.scatter.node_mapping.iter().zip(&volts) {
                 v[slot as usize] = value;
             }
-            let dc = a.eval(&v, 0., ANALYSIS_DC | ANALYSIS_STATIC)?;
+            let dc = a.eval(&v, time, ANALYSIS_DC | ANALYSIS_STATIC)?;
             let [id, ig, is, ib] = std::array::from_fn(|i| dc.f[i]);
-            let ac = a.eval(&v, 0., ANALYSIS_AC)?;
+            let ac = a.eval(&v, time, ANALYSIS_AC)?;
             let mut y = [[[0.; 2]; NODES.len()]; NODES.len()];
             for (k, &(r, c)) in ac.scatter.jacobian.iter().enumerate() {
                 let entry = &mut y[r as usize][c as usize];

@@ -1,0 +1,7 @@
+simulator lang=spectre
+I1 (0 out) isource dc=1m
+R1 (out 0) resistor r=1k tc1=0.01
+save out
+d1 dc param=temp start=27 stop=127 step=50
+simulator lang=spice
+.meas dc span pp v(out)

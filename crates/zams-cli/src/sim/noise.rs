@@ -14,6 +14,12 @@ pub(crate) fn trial_seed(base: u64, run: u64) -> u64 {
     base ^ splitmix64(base) ^ splitmix64(state)
 }
 
+// Derive from the resolved deck seed and absolute trial ordinal. All captures
+// of the same trial, including separate measurement solves, must replay it.
+pub(crate) fn seed_trial(config: &mut Config, run: u64) {
+    config.white_noise_seed = config.white_noise_seed.map(|base| trial_seed(base, run));
+}
+
 pub(crate) fn spice_options(
     args: &str,
     bind: impl Fn(&str, &str) -> Result<String>,

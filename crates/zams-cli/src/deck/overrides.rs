@@ -5,6 +5,24 @@ use crate::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use zams_solve::SpiceLine;
 
+impl Cards {
+    // Keep the table's row identity and other columns. Bind scalar overrides
+    // before planning so guards, dependent steps and output labels all see
+    // the same value. A list still conflicts with the existing sweep axis.
+    pub(crate) fn override_data_columns(&mut self) {
+        let Some(table) = &mut self.rows else { return };
+        for set in &self.sets {
+            if !set.fallback && split(&set.card.text).0 == ".param" {
+                if let Some(i) = table.columns.iter().position(|k| k == &set.name) {
+                    for row in &mut table.rows {
+                        row[i] = set.initial;
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn values(text: &str, temperature: bool) -> Result<Vec<String>> {
     text.split(',')
         .map(|item| {
@@ -53,6 +71,7 @@ pub(crate) fn apply_overrides(cards: &mut Cards, flags: &BTreeMap<String, String
         });
     }
 
+    cards.override_data_columns();
     let Some(temp) = temp else { return Ok(()) };
     cards.full_lines.take();
     let mut depth = crate::cards::SpiceDepth::default();

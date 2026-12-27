@@ -481,35 +481,34 @@ impl<'a> Lexer<'a> {
         }
 
         let num_end = self.pos;
-        let scale = match self.peek() {
-            Some(b'T') => Some(1e12),
-            Some(b'G') => Some(1e9),
-            Some(b'M') => Some(1e6),
-            Some(b'K' | b'k') => Some(1e3),
-            Some(b'm') => Some(1e-3),
-            Some(b'u') => Some(1e-6),
-            Some(b'n') => Some(1e-9),
-            Some(b'p') => Some(1e-12),
-            Some(b'f') => Some(1e-15),
-            Some(b'a') => Some(1e-18),
-            _ => None,
-        };
-        let scale_mult = if let Some(s) = scale {
-            // Only consume scale suffix if not followed by an identifier character.
-            if self
-                .peek2()
-                .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == b'_'))
-            {
-                self.bump();
-                s
-            } else {
-                1.0
-            }
-        } else {
-            1.0
+        let power = match self.peek() {
+            Some(b'T') => 12,
+            Some(b'G') => 9,
+            Some(b'M') => 6,
+            Some(b'K' | b'k') => 3,
+            Some(b'm') => -3,
+            Some(b'u') => -6,
+            Some(b'n') => -9,
+            Some(b'p') => -12,
+            Some(b'f') => -15,
+            Some(b'a') => -18,
+            _ => 0,
         };
 
-        let raw = self.src[start_pos..num_end].replace('_', "");
+        let mut raw = self.src[start_pos..num_end].replace('_', "");
+        if power != 0
+            && self
+                .peek2()
+                .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == b'_'))
+        {
+            self.bump();
+            // Round once, after shifting the decimal exponent. Leave malformed
+            // or unbounded exponents to the float parser for its usual verdict.
+            let (mantissa, exponent) = raw.split_once(['e', 'E']).unwrap_or((&raw, "0"));
+            if let Ok(e) = exponent.parse::<i64>() {
+                raw = format!("{mantissa}e{}", e.saturating_add(power));
+            }
+        }
         // Only unsuffixed decimal words within the signed range take
         // part in wrapping integer arithmetic.
         let kind = if self.pos == integer_end && raw.parse::<i32>().is_ok() {
@@ -517,7 +516,7 @@ impl<'a> Lexer<'a> {
         } else {
             NumericKind::Real
         };
-        match raw.parse::<f64>().map(|v| v * scale_mult) {
+        match raw.parse::<f64>() {
             Ok(v) if v.is_finite() => Some(Token {
                 kind: TokenKind::Number(v, kind),
                 span: Span::new(start_line, start_col, start_pos, self.pos),
@@ -692,6 +691,24 @@ mod tests {
         let errors = tokenize("\"温度\\").unwrap_err();
         assert_eq!(errors[0].code, "VAMS-LEX002");
         assert_eq!(errors[0].span.end, "\"温度\\".len());
+    }
+
+    #[test]
+    fn scale_suffix_shifts_decimal_before_binary_rounding() {
+        for (literal, expected) in [
+            ("1e-324T", 1e-312),
+            ("3e-324T", 3e-312),
+            ("1E+3_10m", 1e307),
+            ("1.5e326a", 1.5e308),
+            ("3n", 3e-9),
+        ] {
+            let token = &tokenize(literal).unwrap()[0];
+            assert_eq!(token.kind, TokenKind::Number(expected, NumericKind::Real));
+            assert_eq!(token.span.end, literal.len());
+        }
+        for invalid in ["1e+T", "2e311m", "1e9223372036854775807T"] {
+            assert_eq!(tokenize(invalid).unwrap_err()[0].code, "VAMS-LEX003");
+        }
     }
 
     #[test]

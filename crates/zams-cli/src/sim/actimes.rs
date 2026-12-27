@@ -19,7 +19,7 @@ use zams_cli::error_bars::{
 };
 use zams_cli::quote_json;
 use zams_solve::linear::Backend;
-use zams_solve::{Circuit, Node, Simulator};
+use zams_solve::{Circuit, Method, Node, Simulator};
 
 /// Upper bound on requested snapshots.
 pub(super) const MAX_ACTIMES: usize = 64;
@@ -34,6 +34,7 @@ const ALLOWED: &[&str] = &[
     "--temp",
     "--osdi",
     "--osdi-dir",
+    "--threads",
 ];
 
 fn usage(message: impl ToString) -> Box<dyn std::error::Error> {
@@ -140,6 +141,7 @@ fn max_abs(values: impl Iterator<Item = f64>) -> f64 {
 
 // Accepted (time, state) history retained for the drift estimates.
 struct History {
+    trap_steps: usize,
     points: Vec<(f64, Vec<f64>)>,
 }
 
@@ -194,15 +196,10 @@ fn settlement(
     history: &History,
     window: f64,
 ) -> Result<ActimesSettlement> {
-    let split = |a: &[f64], b: &[f64]| class_maxima(branches, a.iter().zip(b).map(|(x, y)| x - y));
     let (residual, dc) = sim
         .circuit
         .frozen_dc_recapture(sim.time, &sim.x, &Backend::Auto)?;
     let equilibrium_distance = max_abs(residual.into_iter());
-    let (mut dv, mut di) = match dc {
-        Some(dc) => split(&dc, &sim.x),
-        None => (f64::INFINITY, f64::INFINITY),
-    };
     let points = history.points.as_slice();
     let h1 = match points {
         [.., (t1, _), (t2, _)] => t2 - t1,
@@ -217,6 +214,44 @@ fn settlement(
         }
     };
     let current_floor = roundoff(max_i.max(max_kcl_flow(sim, branches, h1)?));
+    // With constant charge, the trapezoidal rule permits equal and
+    // opposite displacement currents at successive endpoints. Certify the
+    // alternating component per branch, against the independently solved
+    // DC value on *both* intervals. Retain all voltage and residual checks.
+    let mut ringing = BTreeSet::new();
+    if let (Some(bias), [(t0, a), (t1, b), (_, c)]) = (&dc, points) {
+        if history.trap_steps >= 2 {
+            let floor = current_floor * (h1.min(t1 - t0) / window).min(1.);
+            for &i in branches {
+                let [x, y, z] = [a[i], b[i], c[i]].map(|v| v - bias[i]);
+                if x.is_sign_positive() != y.is_sign_positive()
+                    && z.is_sign_positive() != y.is_sign_positive()
+                    && x.midpoint(y).abs() <= floor
+                    && y.midpoint(z).abs() <= floor
+                {
+                    ringing.insert(i);
+                }
+            }
+        }
+    }
+    let split = |a: &[f64], b: &[f64]| {
+        class_maxima(
+            branches,
+            a.iter().zip(b).enumerate().map(
+                |(i, (x, y))| {
+                    if ringing.contains(&i) {
+                        0.
+                    } else {
+                        x - y
+                    }
+                },
+            ),
+        )
+    };
+    let (mut dv, mut di) = match dc {
+        Some(dc) => split(&dc, &sim.x),
+        None => (f64::INFINITY, f64::INFINITY),
+    };
     let mut g2_growth = 0.;
     if let [earlier @ .., (t1, x1), (t2, x2)] = points {
         let (sv, si) = split(x2, x1);
@@ -305,10 +340,7 @@ impl<'a> SnapshotPass<'a> {
         for (flag, value) in flags {
             // `--json` reaches commands as `--json-out -`.
             let json_stdout = flag == "--json-out" && value == "-";
-            let allowed = ALLOWED.contains(&flag.as_str())
-                || flag == option
-                || json_stdout
-                || (stb && flag == "--threads");
+            let allowed = ALLOWED.contains(&flag.as_str()) || flag == option || json_stdout;
             if !allowed {
                 return Err(usage(format!("{option} cannot be combined with {flag}")));
             }
@@ -392,6 +424,7 @@ impl<'a> SnapshotPass<'a> {
         let mut sim = crate::sim::start_transient(&self.deck, circuit, config, &resistances)?;
         let jumps = crate::sim::prepare_transient(&mut sim, &self.deck, &resistances)?;
         let mut history = History {
+            trap_steps: 0,
             points: Vec::with_capacity(3),
         };
         history.push(sim.time, &sim.x);
@@ -406,6 +439,13 @@ impl<'a> SnapshotPass<'a> {
                     |_, _, _| Ok(()),
                 )?;
                 resistances.check_endpoint(&sim, &step)?;
+                if matches!(step.method, Method::SpiceTrap | Method::Trapezoidal)
+                    && *step.last == *sim.x
+                {
+                    history.trap_steps += 1;
+                } else {
+                    history.trap_steps = 0;
+                }
                 sim.recycle_step(step);
                 history.push(sim.time, &sim.x);
             }
@@ -424,13 +464,17 @@ impl<'a> SnapshotPass<'a> {
 
 pub(super) fn run(flags: BTreeMap<String, String>) -> Result<()> {
     let pass = SnapshotPass::load(&flags, "--actimes")?;
+    let workers = flags
+        .contains_key("--threads")
+        .then(|| crate::analysis::threads(&flags))
+        .transpose()?;
     let circuit = pass.deck.circuit()?;
     let outputs = outputs(&flags["--probe"], &circuit)?;
     let json = crate::outcome::json();
     let mut text = String::new();
     let mut snapshots = Vec::with_capacity(pass.times.len());
     let mut unsettled = Vec::new();
-    pass.visit(circuit, None, |sim, s, outcome| {
+    pass.visit(circuit, workers, |sim, s, outcome| {
         let t = sim.time;
         let settlement_json = settlement_json(&s);
         writeln!(
@@ -442,7 +486,7 @@ pub(super) fn run(flags: BTreeMap<String, String>) -> Result<()> {
             let points = sim.circuit.map_ac_frequencies_at_state(
                 &pass.frequencies,
                 (t, &sim.x),
-                20,
+                workers.unwrap_or(20),
                 &Backend::Auto,
                 |point| point,
             )?;

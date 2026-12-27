@@ -11,6 +11,39 @@ use std::{
 };
 use zams_solve::floquet::PhaseDiffusion;
 
+impl Table {
+    // A transverse perturbation decays by rho in one period. Compare the
+    // corresponding exponential rate in Hz with the entire requested band.
+    pub(crate) fn warn_phase_band(
+        &mut self,
+        f0: f64,
+        rho: f64,
+        offsets: &[f64],
+        band: Option<(f64, f64)>,
+    ) {
+        let decay = -rho.ln() / TAU * f0;
+        let high = offsets
+            .iter()
+            .copied()
+            .fold(band.map_or(0., |b| b.1), f64::max);
+        if high > decay {
+            self.phase_warning = Some(format!(
+                "Phase noise offset {high:e} Hz exceeds the slowest transverse Floquet decay rate ({decay:e} Hz). The near-carrier model includes mean charge dynamics for bias filtering. The zero-offset diffusion alone may not predict jitter. Check individual paths with hb --autonomous --pxf."
+            ));
+        }
+    }
+
+    pub(in crate::analysis) fn emit_phase_warning(&mut self) -> Result<()> {
+        if let Some(message) = self.phase_warning.take() {
+            if crate::outcome::json() {
+                crate::outcome::report().diagnostic("PHASE_NOISE_BAND", "warning", &message);
+            }
+            writeln!(std::io::stderr(), "warning: {message}")?;
+        }
+        Ok(())
+    }
+}
+
 fn offsets(deck: &LoadedDeck, flags: &Flags) -> Result<Vec<f64>> {
     let values = super::frequencies(deck, flags, "--pnoise", "hbnoise")?;
     if values.iter().any(|v| !v.is_finite() || *v < 0.) {
@@ -182,6 +215,12 @@ pub(super) fn run(
     let grid = offsets(deck, flags)?;
     let band =
         jitter_band(flags, &grid)?.filter(|_| !flicker || flags.contains_key("--jitter-band"));
+    table.warn_phase_band(
+        f0,
+        circuit.hb_auto_adjoint(&hb)?.transverse_radius,
+        &grid,
+        band,
+    );
     let model = if flicker {
         if band.is_some() || flags.contains_key("--allan") {
             circuit.hb_auto_frequency_noise(&hb)?
@@ -199,12 +238,22 @@ pub(super) fn run(
         c: model.h0 / 2.,
         f0_hz: f0,
     };
-    let period_jitter = noise.c.sqrt() / f0.sqrt();
+    let response = circuit.hb_phase_response(&hb)?;
+    let period_jitter = if let Some(r) = response.as_ref().filter(|_| !flicker) {
+        r.period_variance(false)?.0.sqrt()
+    } else {
+        noise.c.sqrt() / f0.sqrt()
+    };
     if !period_jitter.is_finite() {
         return Err("non-finite HB period jitter".into());
     }
     let limits = if let Some((lo, hi)) = band {
-        let rms = if flicker {
+        let rms = if let Some(r) = &response {
+            if lo == 0. || lo < PI * noise.c * f0 * f0 {
+                writeln!(table.diagnostics, "warning: jitter band lower limit {lo:e} Hz is below the oscillator linewidth; integrated SSB power includes the carrier core")?;
+            }
+            r.band_jitter(noise, lo, hi, flicker)?
+        } else if flicker {
             allan::jitter(&model, f0, lo, hi, &mut table.diagnostics)?
         } else {
             integrated_jitter(&noise, lo, hi, &mut table.diagnostics)?
@@ -227,14 +276,17 @@ pub(super) fn run(
     } else {
         vec![String::new()]
     };
-    let white = if !flicker && top > 0 {
+    let white = if !flicker && top > 0 && response.is_none() {
         circuit.hb_auto_white_parts(&hb)?
     } else {
         vec![]
     };
+    let native = (top > 0).then(|| lti::OsdiNoiseNames::new(deck));
     for df in grid {
         let (db, total, details, parts) = if flicker {
-            let (p, parts) = if top > 0 {
+            let (p, parts) = if let Some(r) = &response {
+                r.phase_noise_at(df, top > 0)?
+            } else if top > 0 {
                 circuit.hb_auto_pnoise_parts(&hb, df)?
             } else {
                 (circuit.hb_auto_pnoise_at(&hb, df)?, Vec::new())
@@ -246,32 +298,41 @@ pub(super) fn run(
                 parts,
             )
         } else {
-            let db = noise.l_dbc_per_hz(df)?;
+            let (db, parts) = if let Some(r) = &response {
+                r.white_noise_at(noise, df, top > 0)?
+            } else {
+                (noise.l_dbc_per_hz(df)?, Vec::new())
+            };
             (
                 db,
                 2. * 10_f64.powf(db / 10.),
                 format!("{},{period_jitter}", noise.c),
-                Vec::new(),
+                parts,
             )
         };
-        let ranks = if top > 0 {
+        let ranks = if let Some(native) = &native {
             let mut powers = std::collections::BTreeMap::new();
+            let density = if response.is_some() {
+                parts.iter().map(|p| p.power).sum()
+            } else {
+                model.h0
+            };
             for part in parts.iter().chain(&white) {
                 let name = typed
                     .as_ref()
                     .map_or(part.contributor.as_ref(), |t| t.label(&part.contributor));
                 let psd = if flicker {
                     part.power * (f0 / df).powi(2)
-                } else if model.h0 == 0. {
+                } else if density == 0. {
                     0.
                 } else {
-                    part.power / model.h0 * total
+                    part.power / density * total
                 };
                 *powers
                     .entry((deck.display_name(name), part.kind, part.sideband))
                     .or_default() += psd;
             }
-            ranking(powers, top, total, table.json)?
+            ranking(powers, top, total, table.json, native)?
         } else {
             vec![String::new()]
         };
@@ -298,6 +359,7 @@ fn ranking(
     top: usize,
     total: f64,
     json: bool,
+    native: &lti::OsdiNoiseNames<'_>,
 ) -> Result<Vec<String>> {
     let mut parts: Vec<_> = powers.into_iter().filter(|(_, p)| *p != 0.).collect();
     parts.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -318,7 +380,7 @@ fn ranking(
             format!(
                 ",{},{},{},{r},{power},{others}",
                 i + 1,
-                quoted(label, json),
+                quoted(&native.label(label), json),
                 quoted(kind, json)
             )
         })

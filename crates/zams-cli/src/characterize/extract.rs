@@ -132,6 +132,15 @@ fn elaborate(cards: &Cards, s: &Spec) -> Result<LoadedDeck> {
     Ok(deck)
 }
 
+pub(super) fn require_dc_start(deck: &LoadedDeck) -> Result<()> {
+    if !deck.ic.is_empty() {
+        return Err(Exit::Input.error(
+            "Liberty characterization requires DC initialization. Remove .ic cards from the netlist",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn prepare(s: &Spec, mode: PowerMode) -> Result<(Vec<Extracted>, Option<LoadedDeck>)> {
     let (cells, wrapper) = select(s).map_err(crate::outcome::input_source)?;
     // Elaborating the flat --power test bench is part of execution. Bare
@@ -146,6 +155,9 @@ pub(super) fn prepare(s: &Spec, mode: PowerMode) -> Result<(Vec<Extracted>, Opti
                 crate::outcome::input_source(error)
             }
         })?;
+    if let Some(deck) = &deck {
+        require_dc_start(deck)?;
+    }
     Ok((cells, deck))
 }
 
@@ -255,12 +267,12 @@ fn analyze(
     signals: &[&str],
     deck: &LoadedDeck,
 ) -> Result<(Vec<String>, String, u64)> {
+    require_dc_start(deck).map_err(|e| def.topology(e))?;
     if !deck.extra.is_empty()
         || !deck.typed.is_empty()
         || !deck.nports.is_empty()
         || !deck.rf.ports.is_empty()
         || !deck.rf.lines.is_empty()
-        || !deck.ic.is_empty()
         || !deck.capacitor_ic.is_empty()
         || deck.uic
     {

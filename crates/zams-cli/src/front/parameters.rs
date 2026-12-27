@@ -154,7 +154,8 @@ impl Literals {
 // is installed. Keep bare flags, numeric literals and keyword settings fast.
 fn literal_options(line: &SpiceLine, args: &str) -> Option<()> {
     let mut literal = true;
-    visit_options(line, &comma_fields(args).ok()?, |key, _, fields| {
+    let origin = line.source.as_ref();
+    visit_options(origin, &comma_fields(args).ok()?, |key, _, fields| {
         literal &= match fields {
             [_] => true,
             [_, "=", value] | [_, value] => {
@@ -181,7 +182,7 @@ fn literal_options(line: &SpiceLine, args: &str) -> Option<()> {
 // DC axes can become grid steps before the literal environment is installed.
 // Only the source names and LIST keyword are exempt from the numeric check.
 fn literal_dc(args: &str) -> Option<()> {
-    let fields = tokens(args).ok()?;
+    let fields = comma_fields(args).ok()?;
     let literals = |values: &[&str]| values.iter().all(|v| crate::expr::scalar(v).is_ok());
     let literal = match fields.as_slice() {
         [_, kind, values @ ..] if kind.eq_ignore_ascii_case("list") => {
@@ -205,7 +206,7 @@ pub(super) fn literal_table(cards: &Cards) -> Option<Arc<Env>> {
     if cards.rows.is_some()
         || cards.statistics.is_some()
         || cards.cosim_config.is_some()
-        || cards.sampled_source.is_some()
+        || !cards.sampled_sources.is_empty()
         || !cards
             .lines
             .iter()

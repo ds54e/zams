@@ -144,6 +144,7 @@ impl Output {
 
     fn commit(&mut self, point: Point) -> Result<()> {
         let mut table = point.table;
+        table.emit_phase_warning()?;
         self.stable_orbit |= table.stable_orbit;
         // A DC source sweep may have produced rows before its last solve failed.
         let partial = point
@@ -228,7 +229,9 @@ impl Output {
                 return Err("missing RAW plot".into());
             }
             for (dest, plot) in self.raw.iter_mut().zip(plots) {
-                dest.file.write_all(&plot.into_inner())?;
+                dest.file
+                    .write_all(&plot.into_inner())
+                    .map_err(crate::outcome::output)?;
             }
         }
         for path in &table.mc_files {
@@ -446,10 +449,12 @@ pub(super) fn run(
         None
     };
     let writer = crate::result_output()?;
-    let trials = (command == "mc")
-        .then(|| plan.template.scalar_points())
-        .transpose()?;
-    let count = trials
+    let points = match command {
+        "mc" => Some(plan.template.scalar_points()?),
+        "dc" if !super::dc_override(flags) => plan.template.parameter_starts()?,
+        _ => None,
+    };
+    let count = points
         .as_ref()
         .map_or_else(|| plan.template.point_count(), Vec::len);
     if count == 0 {
@@ -458,7 +463,14 @@ pub(super) fn run(
     if command == "mc" {
         super::mc::check_budget(flags, count)?;
     }
-    let (outer, inner) = worker_counts(count, budget);
+    // A rebuilt DC curve has one table per bias, but only independent
+    // curves can run in parallel. Keep the original table/run indices.
+    let rebuilt_dc =
+        command == "dc" && !flags.contains_key("--source") && plan.template.has_dc_curves();
+    let dc_curves = rebuilt_dc
+        .then(|| plan.template.scalar_points())
+        .transpose()?;
+    let (outer, inner) = worker_counts(dc_curves.as_ref().map_or(count, Vec::len), budget);
     if flags.contains_key("--parallel-dc") {
         writeln!(
             io::stderr(),
@@ -491,14 +503,24 @@ pub(super) fn run(
             .raw
             .push(raw::Destination::new(path).map_err(crate::outcome::output)?);
     }
-    let axes = if command == "mc" {
+    let axes = if matches!(command, "mc" | "dcmatch") {
         plan.template.scalar_axes()
     } else {
         plan.template.axes()
     };
-    let default_waveform =
-        count > 1 && !flags.contains_key("--probe") && requests.iter().any(raw::Request::all);
-    let point = |i, cache: &ModelCache| {
+    let default_waveform = count > 1
+        && points.is_none()
+        && !flags.contains_key("--probe")
+        && requests.iter().any(raw::Request::all);
+    let check_paths = |deck: &super::LoadedDeck| -> Result<()> {
+        for path in &paths {
+            if deck.inputs.contains(path) {
+                return Err(format!("output would overwrite input {}", path.display()).into());
+            }
+        }
+        Ok(())
+    };
+    let point = |i, cache: &ModelCache, history: &mut Option<Box<super::RebuiltDc>>| {
         let mut table = Table {
             run: i,
             requests: requests.clone(),
@@ -511,7 +533,7 @@ pub(super) fn run(
                 .then(PhaseCounters::default),
             ..Default::default()
         };
-        let i = trials.as_ref().map_or(i, |points| points[i]);
+        let i = points.as_ref().map_or(i, |points| points[i]);
         let ledger = crate::front::DrawLedger::default();
         let deck = if mismatch {
             plan.frozen_point(i, &ledger, cache)
@@ -521,11 +543,7 @@ pub(super) fn run(
             plan.point(i, cache)
         };
         let result = deck.and_then(|mut deck| {
-            for path in &paths {
-                if deck.inputs.contains(path) {
-                    return Err(format!("output would overwrite input {}", path.display()).into());
-                }
-            }
+            check_paths(&deck)?;
             // Device tables report the selected instances in binding order.
             // Other analyses report the loaded descriptors in library order.
             if !matches!(command, "op" | "gm-id")
@@ -556,18 +574,27 @@ pub(super) fn run(
                     plan.mismatch_probe(i)?
                 }
                 .to_owned();
-                super::dcmatch::run(
-                    &mut deck,
-                    ledger,
-                    super::dcmatch::Readout {
-                        probe: &probe,
-                        flags,
-                        command,
-                    },
-                    &mut table,
-                    inner,
-                    |side| plan.frozen_point(i, side, cache),
-                )
+                let readout = super::dcmatch::Readout {
+                    probe: &probe,
+                    flags,
+                    command,
+                };
+                if command == "dcmatch" {
+                    if super::temperature_axis(&deck)
+                        || deck
+                            .dc2
+                            .as_ref()
+                            .is_some_and(|axis| axis.source.eq_ignore_ascii_case("temp"))
+                    {
+                        return super::dcmatch::conditional_temperature(
+                            &deck, readout, &mut table, inner,
+                        );
+                    }
+                    table.rebuilt_dc = plan.template.rebuilt_dc_point(i, &deck.coordinates)?;
+                }
+                super::dcmatch::run(&mut deck, ledger, readout, &mut table, inner, |side| {
+                    plan.frozen_point(i, side, cache)
+                })
             } else if let Some(spool) = &spool {
                 table.mc_files = super::mc::run(plan, i, deck, flags, &mut table, spool)?;
                 Ok(())
@@ -577,21 +604,38 @@ pub(super) fn run(
                 super::envelope::run(&mut deck, flags, &mut table, inner, &mut rows)?;
                 Ok(rows.flush()?)
             } else {
-                if command == "dc"
-                    && !flags.contains_key("--source")
-                    && deck.measures.iter().any(|m| m.analysis == "dc")
-                {
-                    if let Some((axis, range)) = plan.template.dc_curve(i)? {
-                        table.dc_sample = Some(Box::new(super::DcSample {
-                            specs: std::mem::take(&mut deck.measures),
-                            at: deck.coordinates[axis],
-                            values: Vec::new(),
-                            offset: i - range.start,
-                            last: i + 1 == range.end,
-                        }));
+                if command == "dc" && points.is_some() {
+                    if let Some(curve) = plan.template.parameter_curve(i)? {
+                        return curve.table(deck, flags, &mut table, inner, &axes, |j| {
+                            let point = plan.point(j, cache)?;
+                            check_paths(&point)?;
+                            super::check_control_destinations(&point, flags)?;
+                            crate::soa::check_assertions(&point, crate::soa::Scope::Point(j))?;
+                            Ok(point)
+                        });
                     }
                 }
-                run_point(command, deck, flags, &mut table, inner)
+                let mut carry = false;
+                if rebuilt_dc {
+                    if let Some((axis, range)) = plan.template.dc_curve(i)? {
+                        carry = i + 1 < range.end;
+                        if range.len() > 1 {
+                            table.dc_continuation = Some(history.take().unwrap_or_default());
+                        }
+                        if deck.measures.iter().any(|m| m.analysis == "dc") {
+                            table.dc_sample = Some(Box::new(super::DcSample {
+                                specs: std::mem::take(&mut deck.measures),
+                                at: deck.coordinates[axis],
+                                values: Vec::new(),
+                                offset: i - range.start,
+                                last: !carry,
+                            }));
+                        }
+                    }
+                }
+                run_point(command, deck, flags, &mut table, inner)?;
+                *history = table.dc_continuation.take().filter(|_| carry);
+                Ok(())
             }
         });
         Point {
@@ -603,9 +647,10 @@ pub(super) fn run(
     };
 
     let result = if outer <= 1 {
-        (0..count).try_for_each(|i| output.commit(point(i, &plan.models)))
+        let mut history = None;
+        (0..count).try_for_each(|i| output.commit(point(i, &plan.models, &mut history)))
     } else {
-        run_parallel(count, outer, point, &mut output)
+        run_parallel(count, outer, dc_curves.as_deref(), point, &mut output)
     };
     if let Err(error) = result {
         if matches!(command, "op" | "dc")
@@ -627,22 +672,26 @@ pub(super) fn run(
 fn run_parallel(
     count: usize,
     workers: usize,
-    point: impl Fn(usize, &ModelCache) -> Point + Sync,
+    curves: Option<&[usize]>,
+    point: impl Fn(usize, &ModelCache, &mut Option<Box<super::RebuiltDc>>) -> Point + Sync,
     output: &mut Output,
 ) -> Result<()> {
     // Each worker owns a contiguous deck range and its cache. Only the
     // caller commits diagnostics, counters and rows, in deck order. A
     // failure can suppress later work, never an earlier diagnostic.
     let stop = AtomicUsize::new(count);
-    let batches = super::mc::trial_batches(count as u64, workers, |range| {
+    let tasks = curves.map_or(count, <[usize]>::len);
+    let boundary =
+        |i: u64| curves.map_or(i as usize, |v| v.get(i as usize).copied().unwrap_or(count));
+    let batches = super::mc::trial_batches(tasks as u64, workers, |range| {
         let cache = ModelCache::default();
         let mut points = Vec::new();
-        for index in range {
-            let index = index as usize;
+        let mut history = None;
+        for index in boundary(range.start)..boundary(range.end) {
             if index >= stop.load(Ordering::Relaxed) {
                 break;
             }
-            let result = point(index, &cache);
+            let result = point(index, &cache, &mut history);
             if result.error.is_some() {
                 stop.fetch_min(index, Ordering::Relaxed);
             }

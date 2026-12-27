@@ -1,0 +1,8 @@
+simulator lang=spectre
+parameters rl=1k
+v1 (in 0) vsource dc=1
+r1 (in out) resistor r=1k
+r2 (out 0) resistor r=rl
+op1 dc
+a1 alter param=rl value=3k
+op2 dc

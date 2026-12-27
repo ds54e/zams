@@ -1,0 +1,9 @@
+simulator lang=spectre
+vd (d 0) vsource dc=1
+vg (g 0) vsource dc=0
+n1 (d g 0 0) mod l=3u w=2u
+model mod binr {
+1: lmin=1u lmax=2u wmin=1u wmax=9u k=1m
+2: lmin=2u lmax=4u wmin=1u wmax=9u k=2m
+}
+op1 dc

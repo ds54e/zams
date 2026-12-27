@@ -13,6 +13,29 @@ pub fn is_bsim3(name: &str) -> bool {
         .any(|s| name.eq_ignore_ascii_case(s))
 }
 
+pub fn is_bsim4(name: &str) -> bool {
+    ["bsim4", "bsim4va", "bsim4_ecl"]
+        .iter()
+        .any(|s| name.eq_ignore_ascii_case(s))
+}
+
+/// SPICE applies the last instance TEMP and DTEMP before BSIM setup, even
+/// when the descriptor itself also declares a DTEMP parameter.
+pub fn take_bsim_temperature(params: &mut Vec<(String, f64)>, mut ambient_c: f64) -> f64 {
+    let mut delta = 0.;
+    params.retain(|(key, value)| {
+        if key.eq_ignore_ascii_case("temp") {
+            ambient_c = *value;
+        } else if key.eq_ignore_ascii_case("dtemp") {
+            delta = *value;
+        } else {
+            return true;
+        }
+        false
+    });
+    ambient_c + delta
+}
+
 fn bsim3_alias(key: &str) -> &str {
     match key {
         "$mfactor" => "m",

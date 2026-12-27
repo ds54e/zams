@@ -1,0 +1,4 @@
+{"schema_version":3,"structure":{"auto_connect":false,
+ "domains":{"io":{"vdd":"vdd","r_off":1000000000}},
+ "ports":{"d2a":[{"port":"q","node":"q","domain":"io"}],
+          "a2d":[{"port":"s","node":"s","domain":"io"}]}}}

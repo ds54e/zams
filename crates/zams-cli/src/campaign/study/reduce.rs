@@ -10,6 +10,25 @@ fn number(v: f64) -> String {
     }
 }
 
+// Only scalar probes (or calculations on them) read the final bias.
+// A .meas can refer to an entirely different part of the curve.
+fn sample_temp(t: &Test, point: &Location, name: &str) -> Option<f64> {
+    let temp = point.probe_temp?;
+    let input = t
+        .calc
+        .iter()
+        .find(|c| c.name == name)
+        .map_or(name, |c| &c.input);
+    t.capture
+        .iter()
+        .any(|c| c.name == input && c.kind == "scalar")
+        .then_some(temp)
+}
+
+fn sample_field(temp: Option<f64>) -> String {
+    temp.map_or_else(String::new, |v| format!(r#","sample_temp":{v}"#))
+}
+
 #[derive(Default, Clone)]
 struct Stats {
     trials: u64,
@@ -101,13 +120,25 @@ impl Stats {
     }
 }
 
+// A binding map check can fail after a successful capture. Keep those
+// measurements for individual specifications and downstream tests.
+fn has_capture(trial: &Trial) -> bool {
+    match trial.status {
+        TrialStatus::Ok => true,
+        TrialStatus::SolverFailed { .. } => false,
+        TrialStatus::AssertionFailed(_) | TrialStatus::AssertionUnknown(_) => {
+            !trial.metric_bits.is_empty()
+        }
+    }
+}
+
 pub(super) fn evaluate<'a>(
     test: &'a Test,
     grids: &Grids,
     trial: &Trial,
 ) -> Result<BTreeMap<&'a str, f64>> {
     let mut results = BTreeMap::new();
-    if trial.status != TrialStatus::Ok {
+    if !has_capture(trial) {
         return Ok(results);
     }
     let mut words = trial.metric_bits.as_slice();
@@ -170,20 +201,34 @@ pub(super) fn report(
         let mut stats = vec![Stats::default(); s.specs.len()];
         let (mut passed, mut failed, mut unresolved) = (0, 0, 0);
         let mut any_violation = false;
+        let mut cosim_checks = BTreeMap::new();
         for run in 0..s.runs {
             let mut data = BTreeMap::new();
             let (mut failure, mut missing, mut violation) = (false, false, false);
+            let mut joint = true;
             for (j, t) in s.tests.iter().enumerate() {
                 let trial = stored(&readers[j], indices[j], run)?;
+                joint &= trial.status == TrialStatus::Ok;
                 match &trial.status {
                     TrialStatus::Ok => {}
                     TrialStatus::SolverFailed { .. } => failure = true,
-                    TrialStatus::AssertionFailed(_) | TrialStatus::AssertionUnknown(_) => {
-                        super::super::report::assertion(trial, i, run, s.runs, Some(&t.name));
-                        if matches!(trial.status, TrialStatus::AssertionFailed(_)) {
-                            violation = true;
-                        } else {
-                            missing = true;
+                    TrialStatus::AssertionFailed(message)
+                    | TrialStatus::AssertionUnknown(message) => {
+                        super::super::report::assertion(
+                            trial,
+                            i,
+                            run,
+                            s.runs,
+                            Some((&t.name, &t.analysis)),
+                        );
+                        let violated = matches!(trial.status, TrialStatus::AssertionFailed(_));
+                        violation |= violated;
+                        missing |= !violated;
+                        if t.analysis == "cosim" {
+                            let status = if violated { "FAIL" } else { "INCONCLUSIVE" };
+                            *cosim_checks
+                                .entry((&t.name, status, message))
+                                .or_insert(0u64) += 1;
                         }
                     }
                 }
@@ -196,7 +241,7 @@ pub(super) fn report(
                 for (calc, stats) in t.calc.iter().zip(&mut metrics[j]) {
                     stats.sample(values.get(calc.name.as_str()).copied().unwrap_or(f64::NAN));
                 }
-                data.insert(&t.name, (trial.status == TrialStatus::Ok).then_some(values));
+                data.insert(&t.name, has_capture(trial).then_some(values));
             }
             // Each marginal uses its own observation. A missing result
             // elsewhere cannot erase a measured pass or violation.
@@ -209,16 +254,19 @@ pub(super) fn report(
                 };
                 overall[j].add(l, x);
                 let pass = stats[j].add(l, x);
+                joint &= pass;
                 violation |= x.is_finite() && !pass;
             }
             any_violation |= violation;
             failed += u64::from(failure);
             unresolved += u64::from(missing && !failure && !violation);
-            passed += u64::from(!failure && !missing && !violation);
+            // A missing diagnostic is still reported, but only the limits
+            // and mandatory trial statuses determine joint yield.
+            passed += u64::from(joint);
         }
         let verdict = if any_violation {
             crate::Exit::Fail
-        } else if passed < s.runs {
+        } else if passed < s.runs || unresolved != 0 {
             crate::Exit::Inconclusive
         } else {
             crate::Exit::Ok
@@ -233,7 +281,14 @@ pub(super) fn report(
             if worst[j].is_none_or(|old| score < old) {
                 worst[j] = Some(score)
             }
-            let summary = format!("{{{}}}", v.json(l));
+            let test = s
+                .tests
+                .iter()
+                .position(|t| t.name == l.test)
+                .ok_or("missing test")?;
+            let location = &snapshots[test].points[indices[test]];
+            let temp = sample_temp(&s.tests[test], location, &l.calc);
+            let summary = format!("{{{}{}}}", v.json(l), sample_field(temp));
             if crate::outcome::json() {
                 let fields = crate::machine::object(&summary)?;
                 let [lo, hi] = super::super::stop::interval(v.trials, v.passed, v.unresolved, 0.05);
@@ -244,14 +299,9 @@ pub(super) fn report(
                 } else {
                     "PASS"
                 };
-                let test = s
-                    .tests
-                    .iter()
-                    .position(|t| t.name == l.test)
-                    .ok_or("missing test")?;
                 let layout = match &layouts[test] {
                     None => "schematic",
-                    Some(path) => snapshots[test].points[indices[test]]
+                    Some(path) => location
                         .files
                         .iter()
                         .find(|(p, _)| p == path)
@@ -270,7 +320,7 @@ pub(super) fn report(
                     [
                         i.to_string(),
                         quote(&p.corner),
-                        p.temperature.to_string(),
+                        temp.unwrap_or(p.temperature).to_string(),
                         quote(&l.name),
                         cell(&crate::json_number(l.min)),
                         cell(&crate::json_number(l.max)),
@@ -302,13 +352,16 @@ pub(super) fn report(
             .tests
             .iter()
             .zip(metrics)
-            .flat_map(|(t, stats)| {
+            .enumerate()
+            .flat_map(|(j, (t, stats))| {
+                let location = &snapshots[j].points[indices[j]];
                 t.calc.iter().zip(stats).map(move |(c, m)| {
                     format!(
-                        r#"{{"test":{},"name":{},{}}}"#,
+                        r#"{{"test":{},"name":{},{}{}}}"#,
                         quoted(&t.name),
                         quoted(&c.name),
-                        m.summary()
+                        m.summary(),
+                        sample_field(sample_temp(t, location, &c.name))
                     )
                 })
             })
@@ -321,7 +374,21 @@ pub(super) fn report(
             "{i},{},{passed},{yield_rate},{failed},{unresolved}\n",
             s.runs
         ));
-        points.push(format!(r#"{{"point":{i},"coordinate":{key},"trials":{},"passed":{passed},"joint_yield":{yield_rate},"solver_failed":{failed},"unresolved":{unresolved},"metrics":[{metrics}],"specs":[{}]}}"#,s.runs,specs.join(",")));
+        let mut checks = String::new();
+        if !cosim_checks.is_empty() {
+            let rows = cosim_checks
+                .into_iter()
+                .map(|((test, status, reason), trials)| {
+                    format!(
+                        r#"{{"test":{},"status":"{status}","reason":{},"trials":{trials}}}"#,
+                        quoted(test),
+                        quoted(reason)
+                    )
+                })
+                .collect::<Vec<_>>();
+            checks = format!(r#","cosim_checks":[{}]"#, rows.join(","));
+        }
+        points.push(format!(r#"{{"point":{i},"coordinate":{key},"trials":{},"passed":{passed},"joint_yield":{yield_rate},"solver_failed":{failed},"unresolved":{unresolved},"metrics":[{metrics}],"specs":[{}]{checks}}}"#,s.runs,specs.join(",")));
     }
     let specs = overall
         .iter()

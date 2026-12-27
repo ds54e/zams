@@ -8,7 +8,7 @@ pub(super) fn has_uic(args: &str) -> bool {
 pub(crate) fn startup_directive(cmd: &str, args: &str) -> bool {
     cmd.eq_ignore_ascii_case(".ic")
         || cmd.eq_ignore_ascii_case(".nodeset")
-        || ((cmd.eq_ignore_ascii_case(".tran") || cmd.eq_ignore_ascii_case("tran"))
+        || (SpiceTemplate::spice_card_name(cmd, args).eq_ignore_ascii_case(".tran")
             && has_uic(args))
 }
 
@@ -30,7 +30,7 @@ pub(crate) fn passive_fields<'a>(
     cmd: &str,
     args: &'a str,
 ) -> Result<(Vec<&'a str>, Option<String>)> {
-    let mut fields = tokens(args).map_err(|e| {
+    let mut fields = comma_fields(args).map_err(|e| {
         if has_inline_ic(cmd, args) {
             format!("{cmd}: invalid ic assignment: {e}")
         } else {

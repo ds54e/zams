@@ -25,6 +25,14 @@ impl<'a> DrawKey<'a> {
             .field(&run.to_le_bytes())
     }
 
+    pub(crate) fn in_island(self, name: &str) -> Self {
+        if name.is_empty() {
+            self
+        } else {
+            self.named("island").named(name)
+        }
+    }
+
     pub(crate) fn uniform(mut self) -> f64 {
         crate::analysis::uniform(&mut self.0)
     }

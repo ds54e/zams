@@ -3,6 +3,7 @@ use super::{
     AdjointTape, CrossingSeed, DcMismatchDerivative, HalfStep, Measurement, Midpoint,
     TransientMismatch, TransientParameter,
 };
+use crate::api::AmsError::CrossingUnresolved;
 use crate::{error, voltage, Node, Quadratic, Result, GAMMA, GROUND};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,7 +136,7 @@ fn step_roots(p: Quadratic, middle: f64, right: f64, m: f64) -> Result<Vec<f64>>
     }
     if middle == 0. && right == 0. {
         if p.c == 0. {
-            return Err(error("grazing crossing on a flat interval"));
+            return Err(CrossingUnresolved("grazing crossing on a flat interval"));
         }
         return Ok(vec![m, 1.]);
     }
@@ -178,27 +179,90 @@ fn step_roots(p: Quadratic, middle: f64, right: f64, m: f64) -> Result<Vec<f64>>
 fn check_chord((h, slope): (f64, f64), (other_h, other): (f64, f64)) -> Result<()> {
     let correction = (other - slope) * (h / (h + other_h));
     if !correction.is_finite() || (other != 0. && correction.abs() >= 0.5 * slope.abs()) {
-        return Err(error(
+        return Err(CrossingUnresolved(
             "grazing threshold crossing (inconsistent adjacent slopes)",
         ));
     }
     Ok(())
 }
 
-// dg/du = h * dg/dt. Check resolution in both guard and physical units.
-fn checked_slew(slope: f64, h: f64, atol: f64) -> Result<f64> {
+// dg/du = h * dg/dt. A short step can have a tiny dg/du at full slew.
+fn checked_slew(slope: f64, h: f64) -> Result<f64> {
     let slew = slope / h;
-    if !slew.is_finite() || slew.abs() <= 1e-12 || slope.abs() <= 16. * atol {
-        return Err(error(
+    if !slew.is_finite() || slew.abs() <= 1e-12 {
+        return Err(CrossingUnresolved(
             "grazing crossing (near-zero slope or non-finite slew)",
         ));
     }
     Ok(slew)
 }
 
+// If the crossing step alone cannot establish 16 atol of swing, look for
+// 8 atol on either side along the same monotone edge. This only certifies
+// the edge. The time and reverse weights still use the original polynomial.
+#[derive(Clone, Copy, Default)]
+pub(super) struct CrossingSpan {
+    from: Option<f64>,
+    pending: Option<f64>,
+}
+
+impl CrossingSpan {
+    const GRAZING: crate::api::AmsError =
+        CrossingUnresolved("grazing crossing (insufficient monotone swing)");
+
+    fn observe(&mut self, p: Quadratic, right: f64) -> Result<()> {
+        let dv = right - p.c;
+        // The two endpoint derivatives are dv +/- a.
+        let turn = p.a.abs() >= dv.abs();
+        if let Some(level) = self.pending {
+            if turn || dv.signum() != level.signum() {
+                return Err(Self::GRAZING);
+            }
+            if right * level.signum() > level.abs() {
+                self.pending = None;
+            }
+        }
+        if turn {
+            // A later edge can use only the swing after this extremum.
+            self.from = Some(if p.a == 0. {
+                right
+            } else {
+                p.at(-p.b / (2. * p.a))
+            });
+        } else if self.from.is_none_or(|x| (p.c - x).signum() != dv.signum()) {
+            self.from = Some(p.c);
+        }
+        Ok(())
+    }
+
+    fn check(&mut self, p: Quadratic, right: f64, slope: f64, atol: f64) -> Result<()> {
+        if slope.abs() > 16. * atol {
+            return Ok(());
+        }
+        let sign = slope.signum();
+        let margin = 8. * atol;
+        if p.a.abs() >= 0.5 * (right - p.c).abs() || -sign * self.from.unwrap_or(p.c) <= margin {
+            return Err(Self::GRAZING);
+        }
+        if sign * right <= margin {
+            self.pending = Some(sign * margin);
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(&self) -> Result<()> {
+        if self.pending.is_some() {
+            return Err(Self::GRAZING);
+        }
+        Ok(())
+    }
+}
+
 fn check_corner(incoming: f64, outgoing: f64) -> Result<()> {
     if !outgoing.is_finite() || (incoming - outgoing).abs() > 1e-10 * incoming.abs() {
-        return Err(error("non-differentiable crossing at a waveform corner"));
+        return Err(CrossingUnresolved(
+            "non-differentiable crossing at a waveform corner",
+        ));
     }
     Ok(())
 }
@@ -216,6 +280,7 @@ impl Measurement {
         let m = midpoint.fraction();
         let h = b - a;
         let p = Quadratic::through(left, middle, right, m);
+        self.span.observe(p, right)?;
         if let Some(incoming) = self.knot_slope.take() {
             check_corner(incoming, p.b / h)?;
         }
@@ -241,19 +306,15 @@ impl Measurement {
             if !direction.matches(slope) {
                 continue;
             }
-            let slew = checked_slew(slope, h, atol)?;
-            if !dv.is_finite() || dv.abs() <= 16. * atol {
-                return Err(error(
-                    "grazing or non-finite threshold crossing (near-zero slope)",
-                ));
-            }
+            let slew = checked_slew(slope, h)?;
+            self.span.check(p, right, slope, atol)?;
             if matches!(midpoint, Midpoint::Chord) {
                 if let Some(adjacent) = previous {
                     check_chord(secant, adjacent)?;
                 }
             }
-            if p.a.abs() >= 0.5 * dv.abs() {
-                return Err(error(
+            if !dv.is_finite() || p.a.abs() >= 0.5 * dv.abs() {
+                return Err(CrossingUnresolved(
                     "grazing threshold crossing (inconsistent endpoint slopes)",
                 ));
             }
@@ -327,7 +388,7 @@ fn sign_change_rounding_across_stage_counts_once() {
 impl AdjointTape {
     /// Differentiate a simple crossing on the recorded, fixed mesh. Each step
     /// owns (start, end], so an endpoint uses the incoming slope exactly once.
-    /// A grazing crossing (|dg/dt| * h <= 16 * recorded atol) is ill-conditioned.
+    /// Short steps can establish guard resolution across a monotone edge.
     pub fn crossing_gradient(
         &self,
         crossing: &CrossingSpec,
@@ -418,6 +479,7 @@ impl AdjointTape {
         let mut start = 0;
         let mut left = guard(&self.biases[start].x);
         let mut previous = None;
+        let mut span = CrossingSpan::default();
         for (index, step) in self.steps.iter().enumerate() {
             let end = step.endpoint;
             let midpoint = self.dense[index].0;
@@ -425,17 +487,20 @@ impl AdjointTape {
             let middle = middle_guard(index);
             let right = guard(&self.biases[end].x);
             let p = Quadratic::through(left, middle, right, m);
+            span.observe(p, right)?;
             let dv = right - left;
             let secant = (step.h, dv / step.h);
             if matches!(midpoint, Midpoint::Chord) && left == 0. && right == 0. {
-                return Err(error(
+                return Err(CrossingUnresolved(
                     "grazing crossing on a flat chord (refine the mesh or use TR-BDF2 interior samples)",
                 ));
             }
             // A double root can round to a negative discriminant. Do not
             // silently jump over that contact to a later simple crossing.
             if p.a != 0. && p.grazing(self.atol) {
-                return Err(error("grazing crossing at a transient extremum"));
+                return Err(CrossingUnresolved(
+                    "grazing crossing at a transient extremum",
+                ));
             }
             for u in step_roots(p, middle, right, m)? {
                 if u == 0. && p.c == 0. {
@@ -445,7 +510,7 @@ impl AdjointTape {
                 if !spec.direction.matches(slope) {
                     continue;
                 }
-                let slew = checked_slew(slope, step.h, self.atol)?;
+                let slew = checked_slew(slope, step.h)?;
                 let next = self.steps.get(index + 1);
                 if u == 1. && right == 0. {
                     if let Some(next) = next {
@@ -457,7 +522,9 @@ impl AdjointTape {
                         );
                         let outgoing = q.b / next.h;
                         if !outgoing.is_finite() || outgoing.abs() <= 1e-12 {
-                            return Err(error("grazing crossing at transient boundary"));
+                            return Err(CrossingUnresolved(
+                                "grazing crossing at transient boundary",
+                            ));
                         }
                         // A shared turning contact is not an occurrence.
                         if outgoing.signum() != slope.signum() {
@@ -478,11 +545,25 @@ impl AdjointTape {
                 // A TR-BDF2 stage can resolve two simple roots even at equal
                 // endpoint voltages. For reconstructed midpoints reject turns
                 // and limited corrections just as in observe_crossing.
-                if !matches!(midpoint, Midpoint::TrBdf2)
-                    && (dv.abs() <= 16. * self.atol || p.a.abs() >= 0.5 * dv.abs())
-                {
-                    return Err(error("grazing crossing (inconsistent endpoint slopes)"));
+                if !matches!(midpoint, Midpoint::TrBdf2) && p.a.abs() >= 0.5 * dv.abs() {
+                    return Err(CrossingUnresolved(
+                        "grazing crossing (inconsistent endpoint slopes)",
+                    ));
                 }
+                let mut edge = span;
+                edge.check(p, right, slope, self.atol)?;
+                let mut last = right;
+                for i in index + 1..self.steps.len() {
+                    if edge.pending.is_none() {
+                        break;
+                    }
+                    let y = guard(&self.biases[self.steps[i].endpoint].x);
+                    let q =
+                        Quadratic::through(last, middle_guard(i), y, self.dense[i].0.fraction());
+                    edge.observe(q, y)?;
+                    last = y;
+                }
+                edge.finish()?;
                 remaining -= 1;
                 if remaining > 0 {
                     continue;
@@ -519,7 +600,7 @@ impl AdjointTape {
             start = end;
             left = right;
         }
-        Err(error("requested transient crossing not found"))
+        Err(CrossingUnresolved("requested transient crossing not found"))
     }
 
     fn scatter_crossing(
@@ -564,7 +645,9 @@ impl AdjointTape {
                 let stage = self.dense[index].1[node.0];
                 let flat = a == b && older.is_some_and(|k| self.biases[k].x[node.0] != a);
                 if (flat || stage != chord) && (stage == chord - limit || stage == chord + limit) {
-                    return Err(error("grazing crossing on a limited dense midpoint"));
+                    return Err(CrossingUnresolved(
+                        "grazing crossing on a limited dense midpoint",
+                    ));
                 }
             }
             if let Some(older) = older {

@@ -1,0 +1,5 @@
+`include "disciplines.vams"
+module quad(x,y); inout x,y; electrical x,y;
+parameter real w=6.283185307179586e6;
+analog begin V(x) <+ idt(-w*V(y),1.0); V(y) <+ idt(w*V(x),0.0); end
+endmodule

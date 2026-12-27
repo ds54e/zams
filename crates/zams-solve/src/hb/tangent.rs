@@ -57,6 +57,7 @@ impl Tangent {
         if !local.osdi_periodic_memoryless() {
             return Err(error("HB tangent requires memoryless OSDI instances"));
         }
+        local.hb_check_osdi_time(orbit.frequency_hz, |i| orbit.harmonics[0][i].re)?;
         local.hb_instantaneous();
         let system = System {
             drive_bin: 1,

@@ -96,7 +96,7 @@ fn floating_charge_components() -> Result<()> {
         q.add(b, a, -1.);
         q.add(b, b, 1.);
         q.freeze();
-        let groups = c.floating_charge_components(&q, &g, JumpCharge::fixed(&vec![0.; n]));
+        let groups = c.floating_charge_components(false, &q, &g, JumpCharge::fixed(&vec![0.; n]));
         // wl is driven, x has no pattern, z is a patterned zero row.
         assert_eq!(groups.last().unwrap().rows, [z]);
         assert_eq!(groups.len(), if shunt == 1. { 1 } else { 2 });

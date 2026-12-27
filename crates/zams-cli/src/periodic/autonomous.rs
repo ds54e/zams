@@ -4,13 +4,15 @@ use crate::{
     expr::scalar,
     Result,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use zams_solve::{
     floquet::{AutonomousOrbit, AutonomousShooting, Shooting},
     Circuit, Method, Node, Simulator, GROUND,
 };
 
 const SEED_RTOL: f64 = 0.02;
+const SETTLED_CYCLES: usize = 16;
+const SETTLED_RTOL: f64 = 1e-3;
 
 pub(crate) struct Options {
     pub probe: Probe,
@@ -18,7 +20,8 @@ pub(crate) struct Options {
     start: f64,
     max_newton: usize,
     workers: usize,
-    pub(crate) intervals: usize,
+    // Sensitivities and tuning curves can prescribe a common phase mesh.
+    pub(crate) intervals: Option<usize>,
 }
 
 pub(super) fn start(flags: &BTreeMap<String, String>) -> Result<f64> {
@@ -52,7 +55,7 @@ impl Options {
         Ok(Self {
             probe: Probe::parse(flags.get("--probe").or(card).ok_or("missing --probe")?)?,
             period,
-            intervals: 128,
+            intervals: None,
             start,
             workers: super::shooting_workers(flags)?,
             max_newton: flags
@@ -62,7 +65,9 @@ impl Options {
     }
 
     pub fn shoot(&self, deck: &LoadedDeck) -> Result<(AutonomousOrbit, Node)> {
-        self.shoot_circuit(deck, deck.circuit()?)
+        let (orbit, probe) = self.shoot_circuit(deck, deck.circuit()?)?;
+        orbit.require_stable()?;
+        Ok((orbit, probe))
     }
 
     pub(super) fn shoot_circuit(
@@ -96,33 +101,99 @@ impl Options {
             .period
             .filter(|p| (p - estimate).abs() <= SEED_RTOL * estimate)
             .unwrap_or(estimate);
+        // The published waveform has 2N intervals. Size it from the local
+        // period and the deck's maximum step, retaining the 128/256 floor.
+        let intervals = match self.intervals {
+            Some(n) => n,
+            None => {
+                let min = (0.5 * period.max(estimate) / sim.config.max_step).ceil() as usize;
+                min.max(128)
+                    .checked_next_power_of_two()
+                    .ok_or("autonomous shooting mesh size overflow")?
+            }
+        };
         // A refined tuning mesh also needs tighter closure, especially
         // for oscillators with slow amplitude restoration.
-        let precision = (128. / self.intervals as f64).powi(3).max(0.01);
-        let orbit = AutonomousOrbit::shoot(
-            &sim,
-            AutonomousShooting {
-                shooting: Shooting {
-                    period,
-                    max_newton: self.max_newton,
-                    atol: 1e-9 * precision,
-                    rtol: 2e-7 * precision,
-                },
-                probe,
-                v_cross: cross,
-                min_swing: swing * 0.25,
-                intervals: self.intervals,
-                mesh_rtol: 1e-3,
+        let precision = (128. / intervals as f64).powi(3).max(0.01);
+        let cfg = AutonomousShooting {
+            shooting: Shooting {
+                period,
+                max_newton: self.max_newton,
+                atol: 1e-9 * precision,
+                rtol: 2e-7 * precision,
             },
-        )?;
+            probe,
+            v_cross: cross,
+            min_swing: swing * 0.25,
+            intervals,
+            mesh_rtol: 1e-3,
+        };
+        // A stiff internal link can lose digits when GMRES propagates
+        // corrections scaled by very different endpoint voltages. Move
+        // toward uniform scaling only on that stall. Each retry tightens
+        // closure and repeats both meshes and the independent replay.
+        let relative = cfg.shooting.rtol;
+        let shoot = |v_cross| {
+            let mut cfg = AutonomousShooting { v_cross, ..cfg };
+            let mut result = AutonomousOrbit::shoot(&sim, cfg);
+            for rtol in [relative / 8., relative / 64., 0.] {
+                if !result.as_ref().is_err_and(gmres_stalled) {
+                    break;
+                }
+                cfg.shooting.rtol = rtol;
+                result = AutonomousOrbit::shoot(&sim, cfg);
+            }
+            result
+        };
+        let orbit = match shoot(cross) {
+            // The seed is the endpoint just after the rising crossing.
+            // Anchoring the section there eliminates the initial phase
+            // residual. Stay inside the measured swing, away from extrema.
+            Err(e) if gmres_stalled(&e) && (sim.x[probe.0] - cross).abs() < 0.1 * swing => {
+                shoot(sim.x[probe.0])?
+            }
+            result => result?,
+        };
         resistances.check_orbit(orbit.samples())?;
         Ok((orbit, probe))
     }
 }
 
-// Estimate a fixed mid-swing section from the preceding window. Grow the
-// window until two complete cycles agree in period and both extrema. This
-// forgets the startup impulse and retains constant storage for slow starts.
+fn gmres_stalled(e: &zams_api::AmsError) -> bool {
+    matches!(e, zams_api::AmsError::ProtocolViolation(s) if s == "periodic GMRES failed to converge")
+}
+
+struct Cycle {
+    period: f64,
+    low: f64,
+    high: f64,
+    section: Vec<f64>,
+}
+
+impl Cycle {
+    fn agrees(&self, other: &Self, rtol: f64) -> bool {
+        (self.period - other.period).abs() < rtol * self.period
+            && (self.low - other.low)
+                .abs()
+                .max((self.high - other.high).abs())
+                < rtol * (self.high - self.low)
+    }
+
+    fn settled(&self, other: &Self) -> bool {
+        // A single tank can plateau while the relative phase or the
+        // amplitude of a second tank still drifts. Compare the complete
+        // state at the same rising crossing, including branch currents.
+        self.agrees(other, SETTLED_RTOL)
+            && self
+                .section
+                .iter()
+                .zip(&other.section)
+                .all(|(&x, &y)| (x - y).abs() <= 1e-9 + SETTLED_RTOL * x.abs().max(y.abs()))
+    }
+}
+
+// Keep a fixed section while the DC level permits it. Compare each cycle
+// with the entire recent history so small per-cycle growth accumulates.
 fn seed(
     sim: &mut Simulator,
     probe: Node,
@@ -134,7 +205,7 @@ fn seed(
     let mut cycle_low = cross;
     let mut cycle_high = cross;
     let mut last_cross = None;
-    let mut previous: Option<(f64, f64, f64)> = None;
+    let mut recent = VecDeque::with_capacity(SETTLED_CYCLES);
     while sim.time < stop {
         let end = (sim.time + window).min(stop);
         let mut low = sim.x[probe.0];
@@ -149,23 +220,40 @@ fn seed(
             cycle_low = cycle_low.min(right);
             cycle_high = cycle_high.max(right);
             if left < cross && right >= cross {
-                let hit = step.time_at((cross - left) / (right - left));
+                let fraction = (cross - left) / (right - left);
+                let hit = step.time_at(fraction);
                 if let Some(last) = last_cross {
                     let period: f64 = hit - last;
                     let swing = cycle_high - cycle_low;
-                    if let Some((old_period, old_low, old_high)) = previous {
-                        if (period - old_period).abs() < SEED_RTOL * period
-                            && (old_low - cycle_low)
-                                .abs()
-                                .max((old_high - cycle_high).abs())
-                                < SEED_RTOL * swing
-                            && (cross - cycle_low).min(cycle_high - cross) > 0.15 * swing
-                            && swing > 8. * (1e-9 + 2e-7 * cross.abs())
-                        {
-                            return Ok((cross, period, swing));
-                        }
+                    let cycle = Cycle {
+                        period,
+                        low: cycle_low,
+                        high: cycle_high,
+                        section: step
+                            .first
+                            .iter()
+                            .zip(step.last.iter())
+                            .map(|(&a, &b)| a + fraction * (b - a))
+                            .collect(),
+                    };
+                    let settled = recent.len() == SETTLED_CYCLES
+                        && recent.iter().all(|old| cycle.settled(old));
+                    // For short decks use the last consistent pair when
+                    // there is no longer time to observe another cycle.
+                    let last_pair = stop - hit <= period
+                        && recent
+                            .back()
+                            .is_some_and(|old| cycle.agrees(old, SEED_RTOL));
+                    if (settled || last_pair)
+                        && (cross - cycle_low).min(cycle_high - cross) > 0.15 * swing
+                        && swing > 8. * (1e-9 + 2e-7 * cross.abs())
+                    {
+                        return Ok((cross, period, swing));
                     }
-                    previous = Some((period, cycle_low, cycle_high));
+                    if recent.len() == SETTLED_CYCLES {
+                        recent.pop_front();
+                    }
+                    recent.push_back(cycle);
                 }
                 last_cross = Some(hit);
                 cycle_low = cross;
@@ -179,7 +267,7 @@ fn seed(
             if next != cross {
                 cross = next;
                 last_cross = None;
-                previous = None;
+                recent.clear();
                 cycle_low = sim.x[probe.0];
                 cycle_high = cycle_low;
             }

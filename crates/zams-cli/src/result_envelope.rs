@@ -90,6 +90,10 @@ impl Report {
                     crate::quoted_list(columns)
                 )
                 .unwrap();
+                if run.analysis == "tran" {
+                    // A stdout-only transient retains just the preview samples.
+                    write!(out, r#","stream_count":{}"#, run.points).unwrap();
+                }
             }
             if run.analysis == "pss" {
                 out.push_str(r#","method":"hb""#);

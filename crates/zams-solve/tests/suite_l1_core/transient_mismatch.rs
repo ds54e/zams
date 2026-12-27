@@ -514,6 +514,40 @@ C2 out 0 5f"
 }
 
 #[test]
+fn adaptive_inductor_tape_reaches_the_exact_strobe_with_bounded_steps() -> Result<()> {
+    let c = parse_netlist(
+        "* driven choke
+Ibias 0 feed SIN(10m 1m 1meg)
+L1 feed ret 100u
+R1 ret 0 2",
+    )?;
+    let feed = c.node("feed").unwrap();
+    let step = 100e-12;
+    let stop = 1e-6;
+    let config = Config {
+        method: Method::TrBdf2,
+        initial_step: step,
+        max_step: step,
+        adaptive: true,
+        ..Default::default()
+    };
+    let mut sim = Simulator::new(c, config, vec![], true)?;
+    sim.jump()?;
+    let tape = AdjointTape::record(&mut sim, stop)?;
+    assert_eq!(sim.time, stop);
+    // Every second TR-BDF2 sample is an accepted step endpoint.
+    let mut previous = 0.;
+    for (time, _) in tape.samples().step_by(2).skip(1) {
+        assert!(time > previous && time - previous <= step);
+        previous = time;
+    }
+    assert_eq!(previous, stop);
+    let expected = 0.020 + 0.1 * std::f64::consts::TAU;
+    assert!((sim.voltage(feed) - expected).abs() < 1e-6);
+    Ok(())
+}
+
+#[test]
 fn tranmatch_inductive_jump_load_matches_same_grid_difference() -> Result<()> {
     let run = |osdi_workers| -> Result<_> {
         let measure = |r: f64, params: &[Param]| -> Result<_> {

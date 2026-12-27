@@ -836,6 +836,111 @@ dc1 dc param=vin start=0 stop=2 step=1";
 }
 
 #[test]
+fn issue_1343_spectre_dc_parameter_measures_one_curve() {
+    let divider = include_str!("../../../../tests/fixtures/issues/1343/m.scs");
+    let temp = include_str!("../../../../tests/fixtures/issues/1343/temp.scs");
+    for (text, at, expected, scale) in [
+        (divider, 1.5, 0.75, "param-sweep"),
+        (temp, 77., 1.5, "temp-sweep"),
+    ] {
+        let deck = Deck::new(&format!("{text}.meas dc mid find v(out) at={at}\n"));
+        for args in [
+            &["-o", "curve.raw"][..],
+            &["dc", "--raw-out", "curve.raw", "--threads", "4"],
+        ] {
+            let result = deck.output(args);
+            let log = if args[0] == "dc" {
+                String::from_utf8(result.stderr).unwrap()
+            } else {
+                String::from_utf8(result.stdout).unwrap()
+            };
+            assert!(result.status.success(), "{args:?}: {log}");
+            for (name, value) in [("span", 1.), ("mid", expected)] {
+                let readings = log
+                    .lines()
+                    .filter_map(|line| line.split_once(&format!("{name} = ")))
+                    .map(|(_, v)| v.parse::<f64>().unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(readings, [value], "{args:?}: {log}");
+            }
+            let bytes = fs::read(deck.0.with_file_name("curve.raw")).unwrap();
+            let raw = String::from_utf8_lossy(&bytes);
+            assert_eq!(raw.matches("Plotname:").count(), 1);
+            assert!(raw.contains("Plotname: DC transfer characteristic"));
+            assert!(
+                raw.contains("No. Points: 3 ") && raw.contains(scale),
+                "{raw}"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_1343_spectre_dc_parameter_keeps_switch_history() {
+    let text = include_str!("../../../../tests/fixtures/issues/1343/hyst.scs");
+    let deck = Deck::new(text);
+    let guarded = Deck::new(&text.replace(
+        "drive (in",
+        "if (vin > 0.6) { raux (q 0) resistor r=1k }\ndrive (in",
+    ));
+    deck.run(&["-o", "curve.csv"]);
+    guarded.run(&["-o", "curve.csv"]);
+    for csv in [
+        fs::read_to_string(deck.0.with_file_name("curve.csv")).unwrap(),
+        fs::read_to_string(guarded.0.with_file_name("curve.csv")).unwrap(),
+        deck.run(&["dc", "--probe", "v(out)", "--threads", "4"]),
+        deck.run(&["dc", "--parallel-dc", "off"]),
+    ] {
+        let values = column(&csv, "v(out)");
+        assert_eq!(values.len(), 5);
+        for (i, v) in values.into_iter().enumerate() {
+            let switch = if i < 3 { 1. } else { 1e9 };
+            close(v, 1000. / (1000. + switch), 1e-12);
+        }
+    }
+}
+
+#[test]
+fn issue_1343_spectre_dc_parameter_separates_corners_and_rebinds_guards() {
+    let hyst = include_str!("../../../../tests/fixtures/issues/1343/hyst.scs")
+        .replace("parameters vin=0", "parameters vin=0 gain=1")
+        .replace("dc=vin", "dc=vin*gain")
+        .replace("start=1 stop=0 step=-0.25", "values=[1 0.5 0 0.5 1 0.5]");
+    let deck = Deck::new(&format!(
+        "{hyst}simulator lang=spice\n.step param gain list 1 0.5\n"
+    ));
+    deck.run(&["-o", "corners.csv"]);
+    for csv in [
+        fs::read_to_string(deck.0.with_file_name("corners.csv")).unwrap(),
+        deck.run(&["dc", "--probe", "v(out)", "--threads", "4"]),
+    ] {
+        let on = column(&csv, "v(out)")
+            .into_iter()
+            .map(|v| v > 0.9)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            on,
+            [true, true, false, false, true, true, false, false, false, false, false, false],
+            "{csv}"
+        );
+    }
+
+    let divider = include_str!("../../../../tests/fixtures/issues/1343/m.scs").replace(
+        "R2 (out 0)",
+        "if (vin > 1) { R3 (out 0) resistor r=1k }\nR2 (out 0)",
+    );
+    let deck = Deck::new(&divider);
+    let log = deck.run(&[]);
+    assert_eq!(log.matches(".meas span").count(), 1, "{log}");
+    close(measure(&log, "span"), 2. / 3., 1e-8);
+    assert_eq!(deck.output(&["dc", "--start", "2"]).status.code(), Some(3));
+    let override_csv = deck.run(&[
+        "dc", "--source", "V1", "--start", "0", "--stop", "4", "--step", "2", "--probe", "v(out)",
+    ]);
+    assert_eq!(column(&override_csv, "v(out)"), [0., 1., 2.]);
+}
+
+#[test]
 fn pwl_file_repeat_delay() {
     for (wave, expected) in [
         (r#"PWL FILE="tri.txt" r=0"#, 0.75),
@@ -876,4 +981,69 @@ t1 tran stop=2.75u step=0.01u
     .unwrap();
     let csv = mixed.run(&["sim", "--probe", "v(a)"]);
     close(*column(&csv, "v(a)").last().unwrap(), 0.25, 1e-10);
+}
+
+#[test]
+fn issue_1347_spectre_escaped_pins_instances_and_save() {
+    let source = include_str!("../../../../tests/fixtures/issues/1347/bus.scs");
+    let deck = Deck::new(source);
+    deck.run(&["-o", "bus.csv"]);
+    let csv = fs::read_to_string(deck.0.with_file_name("bus.csv")).unwrap();
+    assert_eq!(csv, "v(q<1>),v(q<0>)\n0.5,0.25\n");
+    assert_eq!(column(&deck.run(&["op"]), "v(q<1>)"), [0.5]);
+    let compat = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .arg("compat")
+        .arg(&deck.0)
+        .output()
+        .unwrap();
+    assert!(compat.status.success(), "{compat:?}");
+
+    let deck = Deck::new(
+        r"simulator lang=spectre
+V\<1\> (d\[1\] 0) vsource dc=1
+R\<1\> (d\[1\] net\-1) resistor r=1k
+R2 (net\-1 net\+) resistor r=1k
+R3 (net\+ q\.bit) resistor r=1k
+R4 (q\.bit 0) resistor r=1k
+sweep1 dc dev=V\<1\> param=dc start=0 stop=1 step=1
+save net\-1 net\+ q\.bit V\<1\>:p
+",
+    );
+    deck.run(&["-o", "bits.csv"]);
+    let csv = fs::read_to_string(deck.0.with_file_name("bits.csv")).unwrap();
+    for (name, value) in [
+        ("v(net-1)", 0.75),
+        ("v(net+)", 0.5),
+        ("v(q%2ebit)", 0.25),
+        ("i(v<1>)", -0.00025),
+    ] {
+        let samples = column(&csv, name);
+        assert_eq!(samples[0], 0.);
+        close(samples[1], value, 1e-12);
+    }
+}
+
+#[test]
+fn issue_1347_literal_dot_does_not_bind_a_child_node() {
+    let deck = Deck::new(
+        r"simulator lang=spectre
+subckt divider i\.ref
+R1 (i\.ref bit) resistor r=1k
+R2 (bit 0) resistor r=1k
+ends divider
+subckt chain in
+q (in) divider
+R3 (in q\.bit) resistor r=3k
+R4 (q\.bit 0) resistor r=1k
+ends chain
+V1 (d 0) vsource dc=1
+X\.1 (d) chain
+dcOp dc
+save X\.1.q\.bit X\.1.q.bit
+",
+    );
+    deck.run(&["-o", "dots.csv"]);
+    let csv = fs::read_to_string(deck.0.with_file_name("dots.csv")).unwrap();
+    close(column(&csv, "v(x%2e1.q%2ebit)")[0], 0.25, 1e-12);
+    close(column(&csv, "v(x%2e1.q.bit)")[0], 0.5, 1e-12);
 }

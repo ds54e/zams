@@ -226,6 +226,14 @@ impl Mos1 {
         self.channel(b.u, b.vds)
     }
 
+    /// Drain-source path conductance at the intrinsic terminal voltages.
+    /// Use the channel secant even in saturation and its limit at zero Vds.
+    pub fn channel_conductance(&self, pins: &[f64; 4]) -> f64 {
+        let b = self.bias(pins);
+        let (id, _, gds) = self.channel(b.u, b.vds);
+        self.multiplier * if b.vds == 0. { gds } else { id / b.vds }
+    }
+
     fn white_power(&self, gm: f64) -> f64 {
         self.multiplier * (8. / 3.) * super::BOLTZMANN * self.kelvin() * gm.abs()
     }
@@ -316,6 +324,7 @@ impl Mos1 {
             oxide,
             index: 0,
             initial: None,
+            unloaded: false,
         });
         // The gate owns intrinsic storage. Keep overlaps on the channel
         // and register both stamps under the same sensitivity axes.
@@ -516,6 +525,7 @@ pub(crate) struct MeyerGate {
     pub oxide: Oxide,
     pub index: usize,
     initial: Option<[f64; 3]>,
+    pub unloaded: bool,
     pub nodes: [Node; 7],
     pub model: Mos1,
 }
@@ -702,6 +712,9 @@ impl DeviceEval for MeyerGate {
     fn checkpoint_fingerprint(&self) -> Option<u64> {
         let mut h = crate::fingerprint::Digest::new();
         h.bytes(b"MOS1 Meyer gate v2");
+        if self.unloaded {
+            h.bytes(b"unloaded drain");
+        }
         h.word(self.model.checkpoint_fingerprint()?);
         Some(h.0)
     }
@@ -746,15 +759,16 @@ impl DeviceEval for MeyerGate {
         }
         // When both overlaps vanish, pinch-off can remove the entire
         // dynamic load of a floating drain. Regularize only the transient
-        // D-S mode with one ppm of the oxide capacitance. The difference
+        // D-S mode. On an unloaded drain, one ppm leaves the fastest
+        // pole below the resolution of the private rates. The difference
         // of the two rates is C_ox W L dVds/dt, with no gate feedthrough.
         if p.tran && m.cgdo == 0. && m.cgso == 0. {
-            const FRACTION: f64 = 1e-6;
-            let current = FRACTION * (x[5] - x[4]);
+            let fraction = if self.unloaded { 5e-5 } else { 1e-6 };
+            let current = fraction * (x[5] - x[4]);
             for (i, sign) in [(0, 1.), (2, -1.)] {
                 out.f[i] += sign * current;
-                out.jf[7 * i + 5] += sign * FRACTION;
-                out.jf[7 * i + 4] -= sign * FRACTION;
+                out.jf[7 * i + 5] += sign * fraction;
+                out.jf[7 * i + 4] -= sign * fraction;
             }
         }
         EvalFlags::default()

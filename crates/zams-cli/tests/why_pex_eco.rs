@@ -623,3 +623,30 @@ Rload b 0 1k
     }
     assert!(matches!(s["additive"], Json::True));
 }
+
+#[test]
+fn why_pex_eco_uses_current_bias_for_every_step_and_waveform_for_tran() {
+    let c = Case::new(
+        "ECO divider
+I1 0 out dc 1m pulse(0 1m 1n 1n 1n 4n 8n)
+Rload out 0 1k
+.tran 1p 4n
+.meas tran sample find v(out) at=0.5n
+.end",
+    );
+    for (file, ohms) in [("old.spef", 1000), ("new.spef", 3000)] {
+        c.write(
+            file,
+            &format!(
+                "*SPEF\n*R_UNIT 1 OHM\n*C_UNIT 1 PF\n*D_NET out 0\n*RES\n1 out 0 {ohms}\n*END"
+            ),
+        );
+    }
+    for (spec, before, after) in [("v(out)", 0.5, 0.75), ("sample", 0., 0.)] {
+        let result = c.run(&[ECO, &["--spec", spec]].concat(), 0);
+        let s = &result["summary"];
+        assert_eq!(s["old_metric"].number(), before);
+        assert_eq!(s["new_metric"].number(), after);
+        assert_eq!(s["replay_all_metric"].number(), after);
+    }
+}

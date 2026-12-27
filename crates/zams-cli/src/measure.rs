@@ -1,8 +1,8 @@
 //! Streaming measurements over transient endpoints and DC/AC sweep points.
 pub(super) mod checkpoint;
 use crate::probe_core::{
-    dense_difference, interpolate, intersection, phase_near, ArcKind, Component, Direction,
-    Reduction, Signal, SignalArc, Window,
+    dense_difference, interpolate, intersection, level_equal, phase_near, ArcKind, Component,
+    Direction, Reduction, Signal, SignalArc, Window,
 };
 use crate::{deck::Probe, expr::Expr, Result};
 use zams_solve::{Circuit, DenseStep, Node, Quadratic, GROUND};
@@ -31,17 +31,17 @@ impl Measure {
 enum Kind {
     Param(Expr, Vec<String>),
     Find(Signal, f64),
-    FindWhen(Signal, Edge),
+    FindWhen(Signal, Edge, Option<Box<WhenRhs>>),
     Deriv(Signal, f64),
-    DerivWhen(Signal, Edge),
+    DerivWhen(Signal, Edge, Option<Box<WhenRhs>>),
     Window(Reduction, Signal, f64, f64),
     Supply(Supply),
     Delay(Trigger, Trigger),
     When(Edge, Option<Box<WhenRhs>>),
 }
 
-// The two streaming channels hold the left probe and the other probe
-// referenced by a transient WHEN expression. Evaluate before interpolation.
+// A WHEN expression may refer to its left operand and one more probe.
+// FIND and DERIV have an independent output probe.
 #[derive(Debug, PartialEq)]
 struct WhenRhs {
     signal: Option<Signal>,
@@ -97,7 +97,9 @@ impl WhenRhs {
 impl Kind {
     fn edges_mut(&mut self) -> impl Iterator<Item = &mut Edge> {
         match self {
-            Self::When(e, _) | Self::FindWhen(_, e) | Self::DerivWhen(_, e) => [Some(e), None],
+            Self::When(e, _) | Self::FindWhen(_, e, _) | Self::DerivWhen(_, e, _) => {
+                [Some(e), None]
+            }
             Self::Delay(a, b) => [a, b].map(|t| match t {
                 Trigger::Crossing(e) => Some(e),
                 Trigger::At(_) => None,
@@ -348,12 +350,45 @@ impl Measure {
     pub(crate) fn on_vectors(
         &self,
         axis: &[f64],
+        outer: &[f64],
         mut read: impl FnMut(&str, bool) -> Result<Vec<f64>>,
-    ) -> Result<f64> {
-        if matches!(self.kind, Kind::Param(..)) {
-            return Ok(self.accumulator().finish()?.1);
+        mut emit: impl FnMut(Option<f64>, MeasOutcome),
+    ) -> Result<()> {
+        if !outer.is_empty() && outer.len() != axis.len() {
+            return Err("outer sweep length differs from scale".into());
         }
-        let mut columns = [vec![], vec![]];
+        if let Kind::Param(expr, names) = &self.kind {
+            if outer.is_empty() {
+                emit(None, self.accumulator().finish().into());
+                return Ok(());
+            }
+            // Earlier measurements on this plot have one value per curve.
+            // A PARAM expression reads the corresponding entry of each.
+            let curves = outer.chunk_by(|a, b| a == b);
+            let count = curves.clone().count();
+            let columns = names
+                .iter()
+                .map(|name| read(name, false))
+                .collect::<Result<Vec<_>>>()?;
+            if columns.iter().any(|c| c.len() != count) {
+                return Err("PARAM requires one value per outer bias".into());
+            }
+            let mut inputs = vec![0.; columns.len()];
+            for (i, curve) in curves.enumerate() {
+                for (value, column) in inputs.iter_mut().zip(&columns) {
+                    *value = column[i];
+                }
+                let x = expr.value(&inputs, 0.);
+                let outcome = if x.is_finite() {
+                    MeasOutcome::Resolved(x)
+                } else {
+                    MeasOutcome::Unresolved(format!("measurement {} did not resolve", self.name))
+                };
+                emit(Some(curve[0]), outcome);
+            }
+            return Ok(());
+        }
+        let mut columns = [vec![], vec![], vec![]];
         for (column, signal) in columns.iter_mut().zip(self.signals()) {
             if let Some(signal) = signal {
                 let Probe::Voltage(key) = &signal.probe else {
@@ -365,18 +400,23 @@ impl Measure {
                 }
             }
         }
+        // Evaluate each operand once for the whole plot, but start a fresh
+        // window and crossing history at each change of the outer bias.
         let mut acc = self.accumulator();
         for (i, &t) in axis.iter().enumerate() {
-            acc.record(
-                t,
-                std::array::from_fn(|j| match columns[j].as_slice() {
-                    [] => 0.,
-                    [v] => *v,
-                    v => v[i],
-                }),
-            );
+            if i > 0 && outer.get(i) != outer.get(i - 1) {
+                emit(outer.get(i - 1).copied(), acc.finish().into());
+                acc = self.accumulator();
+            }
+            let probes = columns.each_ref().map(|column| match column.as_slice() {
+                [] => 0.,
+                [v] => *v,
+                v => v[i],
+            });
+            acc.record(t, self.project(t, probes));
         }
-        Ok(acc.finish()?.1)
+        emit(outer.last().copied(), acc.finish().into());
+        Ok(())
     }
 
     pub(crate) fn is_derivative(&self) -> bool {
@@ -501,6 +541,23 @@ impl Measure {
             }
             Ok(t)
         };
+        let when = |p: &str, level: &str, opts: &[&str]| -> Result<_> {
+            let mut fields = vec![p, "val", level];
+            fields.extend_from_slice(opts);
+            let mut rhs = None;
+            let edge = Edge::parse(&fields, &probe, "when", |clause, key, text| {
+                match value(clause, key, text) {
+                    Err(_) if *analysis != "ac" && key == "val" => {
+                        rhs = Some(Box::new(WhenRhs::parse(text, &probe(p)?, &probe, &|s| {
+                            value(clause, key, s)
+                        })?));
+                        Ok(0.)
+                    }
+                    result => result,
+                }
+            })?;
+            Ok((edge, rhs))
+        };
         let kind = match (*op, tail) {
             ("param", [source]) => {
                 // Fold deck parameters now, leaving only references to earlier
@@ -533,13 +590,11 @@ impl Measure {
             }
             ("deriv", [p, "at", t]) => Kind::Deriv(probe(p)?, coordinate("", "at", t)?),
             (op @ ("deriv" | "find"), [p, "when", q, level, opts @ ..]) => {
-                let mut fields = vec![*q, "val", *level];
-                fields.extend_from_slice(opts);
-                let edge = Edge::parse(&fields, &probe, "when", &value)?;
+                let (edge, rhs) = when(q, level, opts)?;
                 if op == "find" {
-                    Kind::FindWhen(probe(p)?, edge)
+                    Kind::FindWhen(probe(p)?, edge, rhs)
                 } else {
-                    Kind::DerivWhen(probe(p)?, edge)
+                    Kind::DerivWhen(probe(p)?, edge, rhs)
                 }
             }
             ("find", [p, "at", t]) => Kind::Find(probe(p)?, coordinate("", "at", t)?),
@@ -563,20 +618,7 @@ impl Measure {
                 )
             }
             ("when", [p, val, opts @ ..]) => {
-                let mut fields = vec![*p, "val", *val];
-                fields.extend_from_slice(opts);
-                let mut rhs = None;
-                let edge = Edge::parse(&fields, &probe, "when", |clause, key, text| {
-                    match value(clause, key, text) {
-                        Err(_) if *analysis == "tran" && key == "val" => {
-                            rhs = Some(Box::new(WhenRhs::parse(text, &probe(p)?, &probe, &|s| {
-                                value(clause, key, s)
-                            })?));
-                            Ok(0.)
-                        }
-                        result => result,
-                    }
-                })?;
+                let (edge, rhs) = when(p, val, opts)?;
                 Kind::When(edge, rhs)
             }
             (op, [p, opts @ ..]) => {
@@ -633,8 +675,8 @@ impl Measure {
     }
     pub(super) fn bind_names(&mut self, deck: &crate::deck::LoadedDeck) -> Result<()> {
         match &mut self.kind {
-            Kind::DerivWhen(p, _)
-            | Kind::FindWhen(p, _)
+            Kind::DerivWhen(p, _, _)
+            | Kind::FindWhen(p, _, _)
             | Kind::Find(p, _)
             | Kind::Deriv(p, _)
             | Kind::Window(_, p, _, _) => p.bind_names(deck)?,
@@ -644,28 +686,53 @@ impl Measure {
                 }
                 s.current.bind_names(deck)?;
             }
-            Kind::When(_, rhs) => {
-                if let Some(signal) = rhs.as_mut().and_then(|r| r.signal.as_mut()) {
-                    signal.bind_names(deck)?;
-                }
+            Kind::When(..) | Kind::Param(..) | Kind::Delay(..) => {}
+        }
+        if let Kind::When(_, Some(rhs))
+        | Kind::FindWhen(_, _, Some(rhs))
+        | Kind::DerivWhen(_, _, Some(rhs)) = &mut self.kind
+        {
+            if let Some(signal) = &mut rhs.signal {
+                signal.bind_names(deck)?;
             }
-            Kind::Param(..) | Kind::Delay(..) => {}
         }
         for edge in self.kind.edges_mut() {
             edge.probe.bind_names(deck)?;
         }
         Ok(())
     }
-    pub(crate) fn signals(&self) -> [Option<&Signal>; 2] {
+    pub(crate) fn signals(&self) -> [Option<&Signal>; 3] {
         let (p, q) = match &self.kind {
             Kind::Param(..) => (None, None),
-            Kind::DerivWhen(p, e) | Kind::FindWhen(p, e) => (Some(p), Some(&e.probe)),
+            Kind::DerivWhen(p, e, _) | Kind::FindWhen(p, e, _) => (Some(p), Some(&e.probe)),
             Kind::Find(p, _) | Kind::Deriv(p, _) | Kind::Window(_, p, _, _) => (Some(p), None),
             Kind::Delay(a, b) => (a.probe(), b.probe()),
             Kind::When(a, rhs) => (Some(&a.probe), rhs.as_ref().and_then(|r| r.signal.as_ref())),
             Kind::Supply(s) => (s.voltage.as_ref(), Some(&s.current)),
         };
-        [p, q]
+        [
+            p,
+            q,
+            self.output_condition().and_then(|rhs| rhs.signal.as_ref()),
+        ]
+    }
+
+    fn output_condition(&self) -> Option<&WhenRhs> {
+        match &self.kind {
+            Kind::FindWhen(_, _, rhs) | Kind::DerivWhen(_, _, rhs) => rhs.as_deref(),
+            _ => None,
+        }
+    }
+
+    // Reduce a moving trigger to a zero crossing before streaming the
+    // output and trigger through the ordinary two-channel interpolator.
+    // Halving both operands keeps opposite finite extremes representable.
+    pub(crate) fn project(&self, t: f64, [out, lhs, other]: [f64; 3]) -> [f64; 2] {
+        let Some(rhs) = self.output_condition() else {
+            return [out, lhs];
+        };
+        let target = rhs.expr.value(&[lhs, other], t);
+        [out, lhs * 0.5 - target * 0.5]
     }
 
     pub(crate) fn rail(name: &str, node: &str, reference: &str, branch: &str) -> [Self; 3] {
@@ -718,12 +785,12 @@ impl Measure {
     }
 
     pub fn start(&self, c: &Circuit) -> Result<Reading<'_>> {
-        let [p, q] = self.signals();
+        let [p, q, r] = self.signals();
         let resolve = |probe: Option<&Signal>| {
             probe.map_or(Ok((GROUND, GROUND, Component::Real)), |p| p.resolve(c))
         };
         Ok(Reading {
-            nodes: [resolve(p)?, resolve(q)?],
+            nodes: [resolve(p)?, resolve(q)?, resolve(r)?],
             prev_defined: [true; 2],
             accumulator: self.accumulator(),
         })
@@ -746,7 +813,7 @@ impl Measure {
     }
 }
 pub struct Reading<'a> {
-    nodes: [(Node, Node, Component); 2],
+    nodes: [(Node, Node, Component); 3],
     prev_defined: [bool; 2],
     accumulator: Accumulator<'a>,
 }
@@ -1056,11 +1123,16 @@ impl Reading<'_> {
     }
 
     fn curves(&self, step: &DenseStep) -> [Quadratic; 2] {
-        self.nodes.map(|(p, n, _)| {
-            let [first, stage, last] =
-                [0., step.middle, 1.].map(|u| dense_difference(step, (p, n), u));
-            Quadratic::through(first, stage, last, step.middle)
-        })
+        // Split a moving trigger at extrema of the difference, which can
+        // fall between extrema of the individual probes.
+        let [first, stage, last] = [0., step.middle, 1.].map(|u| {
+            self.accumulator.spec.project(
+                interpolate(step.start, step.end, u),
+                self.nodes
+                    .map(|(p, n, _)| dense_difference(step, (p, n), u)),
+            )
+        });
+        std::array::from_fn(|i| Quadratic::through(first[i], stage[i], last[i], step.middle))
     }
 
     pub(crate) fn aperture_energy(
@@ -1095,15 +1167,17 @@ impl Reading<'_> {
             return;
         }
         let nodes = self.nodes;
-        let signals = |u| nodes.map(|(p, n, _)| dense_difference(step, (p, n), u));
+        let spec = self.accumulator.spec;
+        let signals =
+            |u, t| spec.project(t, nodes.map(|(p, n, _)| dense_difference(step, (p, n), u)));
         if let Kind::Supply(s) = &self.accumulator.spec.kind {
             if let Some((dt, bounds)) = s.clip(t0, t1) {
                 self.dense_supply(s, step, dt, bounds.map(|f| interpolate(u0, u1, f)));
             }
-            self.accumulator.prev = Some((t1, signals(u1)));
+            self.accumulator.prev = Some((t1, signals(u1, t1)));
             return;
         }
-        let start = signals(u0);
+        let start = signals(u0, t0);
         let curves = self.curves(step);
         let acc = &mut self.accumulator;
         if u0 > 0.
@@ -1141,12 +1215,12 @@ impl Reading<'_> {
             }
             let time = interpolate(t0, t1, (end - u0) / (u1 - u0));
             let y = if end == u1 {
-                signals(end)
+                signals(end, time)
             } else {
                 curves.map(|q| q.at(end))
             };
             let arcs = std::array::from_fn(|i| SignalArc {
-                kind: ArcKind::Ordinary,
+                kind: ArcKind::DcOrTran,
                 t0: t,
                 t: time,
                 x: x[i],
@@ -1167,12 +1241,13 @@ impl Reading<'_> {
         at: zams_api::PhysTime,
         time: f64,
     ) -> Result<()> {
-        let mut values = [0.; 2];
+        let mut values = [0.; 3];
         // Transient measurements use real-valued node and branch differences.
         for (value, (p, n, _)) in values.iter_mut().zip(self.nodes) {
             *value =
                 bridge.group_voltage_at(group, at, p)? - bridge.group_voltage_at(group, at, n)?;
         }
+        let values = self.accumulator.spec.project(time, values);
         if matches!(self.accumulator.spec.kind, Kind::Supply(_)) {
             // Sealed endpoint samples carry no area, including post-event jumps.
             self.accumulator.prev = Some((time, values));
@@ -1201,13 +1276,13 @@ impl Reading<'_> {
             // stepping. Integrate that restart as h * I_end (backward Euler).
             // A PWL slope change projects a new current only in step.first,
             // which starts the outgoing chord even for a clipped window.
-            let first = self.values(|n| zams_solve::voltage(&step.first, n));
-            let last = self.values(|n| zams_solve::voltage(&step.last, n));
+            let first = self.values(step.start, |n| zams_solve::voltage(&step.first, n));
+            let last = self.values(step.end, |n| zams_solve::voltage(&step.last, n));
             let jumped = step.method == zams_solve::Method::BackwardEuler
                 && self.accumulator.prev.is_some_and(|(t, v)| {
                     t == step.start
                         && v != first
-                        && v != self.values(|n| zams_solve::voltage(settled, n))
+                        && v != self.values(step.start, |n| zams_solve::voltage(settled, n))
                 });
             let left = if jumped { last } else { first };
             self.record(step.start, left);
@@ -1215,14 +1290,14 @@ impl Reading<'_> {
             return;
         }
         for (time, state) in accepted_samples(step, sim) {
-            let mut values = self.values(|n| zams_solve::voltage(state, n));
+            let mut values = self.values(time, |n| zams_solve::voltage(state, n));
             if modulation_jump
                 && time == step.end
                 && std::ptr::eq(state, &*step.last)
                 && self.accumulator.spec.is_derivative()
             {
                 if let Some(start) = self.accumulator.prev {
-                    let settled = (time, self.values(|n| sim.voltage(n)));
+                    let settled = (time, self.values(time, |n| sim.voltage(n)));
                     snap_derivative_limit(start, &mut values, settled);
                 }
             }
@@ -1232,7 +1307,7 @@ impl Reading<'_> {
         }
     }
     pub fn sample(&mut self, t: f64, read: impl Fn(Node) -> f64) {
-        self.record(t, self.values(read));
+        self.record(t, self.values(t, read));
     }
     pub(crate) fn sample_rebuilt(&mut self, c: &Circuit, t: f64, x: &[f64]) -> Result<()> {
         self.nodes = self.accumulator.spec.start(c)?.nodes;
@@ -1240,11 +1315,13 @@ impl Reading<'_> {
         Ok(())
     }
 
-    pub(crate) fn values(&self, read: impl Fn(Node) -> f64) -> [f64; 2] {
-        self.nodes.map(|(p, n, _)| read(p) - read(n))
+    pub(crate) fn values(&self, t: f64, read: impl Fn(Node) -> f64) -> [f64; 2] {
+        self.accumulator
+            .spec
+            .project(t, self.nodes.map(|(p, n, _)| read(p) - read(n)))
     }
     pub fn ac_values(&self, read: impl Fn(Node) -> (f64, f64)) -> [Option<f64>; 2] {
-        self.nodes.map(|(p, n, c)| {
+        [self.nodes[0], self.nodes[1]].map(|(p, n, c)| {
             let (a, b) = read(p);
             let (c1, d) = read(n);
             let (re, im) = (a - c1, b - d);
@@ -1315,9 +1392,15 @@ impl Accumulator<'_> {
         // Missing or infinite signal bounds cannot rule out a bad sample.
         let mut overlaps = |index, a, b| {
             Ok(bounds(index)?.is_none_or(|(lo, hi)| {
-                !lo.is_finite()
-                    || !hi.is_finite()
-                    || (lo <= b && a <= hi && (index == 0 || lo < hi))
+                if !lo.is_finite() || !hi.is_finite() {
+                    return true;
+                }
+                if index == 0 {
+                    return lo <= b && a <= hi;
+                }
+                // Keep a block whose last sample can count as a
+                // plateau arrival even if it just misses the level.
+                lo < hi && (lo <= b || level_equal(lo, b)) && (a <= hi || level_equal(hi, a))
             }))
         };
         match &self.spec.kind {
@@ -1328,9 +1411,11 @@ impl Accumulator<'_> {
                 let (lo, hi) = self.deriv_at_bounds(*t);
                 overlaps(0, lo, hi)
             }
-            Kind::When(_, Some(_)) => Ok(true), // A moving threshold can cross a flat signal.
+            Kind::When(_, Some(_))
+            | Kind::FindWhen(_, _, Some(_))
+            | Kind::DerivWhen(_, _, Some(_)) => Ok(true), // A moving threshold can cross a flat signal.
             Kind::When(e, None) => overlaps(1, e.level, e.level),
-            Kind::DerivWhen(_, e) => {
+            Kind::DerivWhen(_, e, _) => {
                 // A jump at the selected crossing can start the next block,
                 // even if its trigger is flat throughout that block.
                 if let Some(hit) = self.edges[0] {
@@ -1340,7 +1425,7 @@ impl Accumulator<'_> {
                 }
                 overlaps(2, e.level, e.level)
             }
-            Kind::FindWhen(_, e) => overlaps(2, e.level, e.level),
+            Kind::FindWhen(_, e, _) => overlaps(2, e.level, e.level),
             Kind::Delay(a, b) => {
                 let mut hit = |index, t: &Trigger| match t {
                     Trigger::At(t) => overlaps(0, *t, *t),
@@ -1414,8 +1499,8 @@ impl Accumulator<'_> {
                 defined: [left[i], right[i]],
                 curvature: 0.,
             };
-            if self.spec.analysis == "dc" {
-                arc.kind = ArcKind::Dc;
+            if matches!(self.spec.analysis.as_str(), "dc" | "tran") {
+                arc.kind = ArcKind::DcOrTran;
             } else if arc.defined() && signals[i].is_some_and(|s| s.component == Component::Phase) {
                 // Carry the short arc across the entire trace, including
                 // edge thresholds. An undefined phasor starts a new chain.
@@ -1587,7 +1672,7 @@ impl Accumulator<'_> {
                     self.result = Some(hit);
                 }
             }
-            Kind::FindWhen(signal, e) => {
+            Kind::FindWhen(signal, e, _) => {
                 if let Some((hit, _)) = self.crossing(e, arcs[1], 1) {
                     // On a linear chord map the trigger straight to the output.
                     // Time cannot distinguish the two limits of a jump, and
@@ -1612,7 +1697,7 @@ impl Accumulator<'_> {
                     };
                 }
             }
-            Kind::DerivWhen(signal, e) => {
+            Kind::DerivWhen(signal, e, _) => {
                 if let Some((hit, residual)) = self.crossing(e, arcs[1], 1) {
                     // Only an actual endpoint can share a subsequent jump.
                     // An interior hit may round to the same timestamp.
@@ -1685,13 +1770,17 @@ impl Accumulator<'_> {
             Kind::When(edge, rhs) => (
                 format!(
                     "WHEN {}={}",
-                    edge.probe.label(),
+                    match &edge.probe.probe {
+                        // Control operands retain the complete expression.
+                        Probe::Voltage(key) if key.contains('(') => key.clone(),
+                        _ => edge.probe.label(),
+                    },
                     rhs.as_ref()
                         .map_or_else(|| edge.level.to_string(), |r| r.text.clone())
                 ),
                 "did not reach the requested crossing",
             ),
-            Kind::FindWhen(_, edge) => {
+            Kind::FindWhen(_, edge, _) => {
                 let reason = if self.counts[1] >= edge.count.unwrap_or(1) {
                     "is undefined at the requested crossing"
                 } else {
@@ -1709,7 +1798,7 @@ impl Accumulator<'_> {
                 };
                 (format!("DERIV AT={at}"), reason)
             }
-            Kind::DerivWhen(signal, edge) => {
+            Kind::DerivWhen(signal, edge, _) => {
                 let reason = if self.counts[1] < edge.count.unwrap_or(1) {
                     "did not reach the requested crossing"
                 } else if signal.component == Component::Phase {
@@ -1844,7 +1933,7 @@ fn start_readings<'a>(
         let mut reading = match circuit {
             Some(c) => spec.start(c)?,
             None => Reading {
-                nodes: [(GROUND, GROUND, Component::Real); 2],
+                nodes: [(GROUND, GROUND, Component::Real); 3],
                 prev_defined: [true; 2],
                 accumulator: spec.accumulator(),
             },
@@ -1874,37 +1963,46 @@ fn start_readings<'a>(
     }
     Ok(readings)
 }
+#[derive(Clone)]
 pub(crate) enum MeasOutcome {
     Resolved(f64),
     Unresolved(String),
+}
+
+impl From<Result<(&str, f64)>> for MeasOutcome {
+    fn from(result: Result<(&str, f64)>) -> Self {
+        match result {
+            Ok((_, x)) => Self::Resolved(x),
+            Err(e) => Self::Unresolved(e.to_string()),
+        }
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Measurements(Vec<(String, MeasOutcome)>);
 
 impl Measurements {
-    pub(crate) fn add(&mut self, name: String, x: f64) {
-        self.0.push((name, MeasOutcome::Resolved(x)));
+    pub(crate) fn add(&mut self, name: &str, mut value: MeasOutcome, coordinate: Option<&str>) {
+        let name = if let Some(coordinate) = coordinate {
+            if let MeasOutcome::Unresolved(reason) = &mut value {
+                *reason = format!("{coordinate}: {reason}");
+            }
+            format!("{name}@{coordinate}")
+        } else {
+            name.to_owned()
+        };
+        self.0.push((name, value));
     }
 
     pub fn record(&mut self, readings: &[Reading]) {
-        self.0.extend(readings.iter().map(|m| {
-            let outcome = match m.finish() {
-                Ok((_, v)) => MeasOutcome::Resolved(v),
-                Err(e) => MeasOutcome::Unresolved(e.to_string()),
-            };
-            (m.name().to_owned(), outcome)
-        }));
+        for m in readings {
+            self.add(m.name(), m.finish().into(), None);
+        }
     }
 
     pub fn record_slice(&mut self, readings: &[Reading], coordinate: &str) {
-        let start = self.0.len();
-        self.record(readings);
-        for (name, value) in &mut self.0[start..] {
-            *name = format!("{name}@{coordinate}");
-            if let MeasOutcome::Unresolved(reason) = value {
-                *reason = format!("{coordinate}: {reason}");
-            }
+        for m in readings {
+            self.add(m.name(), m.finish().into(), Some(coordinate));
         }
     }
 
@@ -1972,7 +2070,7 @@ pub(crate) fn status(unresolved: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe_core::{crossing_coordinate, dc_equal};
+    use crate::probe_core::crossing_coordinate;
 
     #[test]
     fn pulse_restart_point_samples_use_the_new_cycle_even_at_stop() -> Result<()> {
@@ -1997,12 +2095,19 @@ R1 x 0 1k
         let x = circuit.node("x").unwrap();
         let mut readings = start(&deck.measures, "tran", &circuit)?;
         let mut resets = Vec::new();
-        crate::sim::control::transient(&deck, circuit, &mut readings, |time, _, read| {
-            if time == 2e-9 || time == 4e-9 {
-                resets.push(read(x));
-            }
-            Ok(())
-        })?;
+        crate::sim::control::transient(
+            &deck,
+            circuit,
+            0,
+            &mut readings,
+            |_, _| Ok(()),
+            |time, _, read| {
+                if time == 2e-9 || time == 4e-9 {
+                    resets.push(read(x));
+                }
+                Ok(())
+            },
+        )?;
         assert_eq!(resets, [0., 0.]);
         assert_eq!(readings[0].finish()?.1, 1.);
         assert_eq!(readings[1].finish()?.1, 0.);
@@ -2673,6 +2778,8 @@ R1 x 0 1k
             ("when v(p,n)=0.75 cross=2", 0.75),
             ("trig v(p,n) val=0.75 rise=1 targ v(n) val=8 rise=1", 0.5),
             ("deriv v(p,n) when v(p,n)=0.75 fall=1", -2.),
+            ("find v(n) when v(p)='v(n)+0.75' rise=1", 4.),
+            ("deriv v(p,n) when v(p)='v(n)+0.75' fall=1", -2.),
             ("find v(p,n) at=0.375", 0.9375),
             ("deriv v(p,n) at=0.375", 1.),
             ("integ v(p,n) from=0.25 to=0.75", 11. / 24.),
@@ -2841,10 +2948,10 @@ R1 x 0 1k
                 "{op}"
             );
         }
-        assert!(!dc_equal(0., f64::from_bits(1)));
-        assert!(!dc_equal(f64::MAX, f64::INFINITY));
-        assert!(!dc_equal(1., f64::from_bits(1_f64.to_bits() + 5)));
-        assert!(dc_equal(-1., -above));
+        assert!(!level_equal(0., f64::from_bits(1)));
+        assert!(!level_equal(f64::MAX, f64::INFINITY));
+        assert!(!level_equal(1., f64::from_bits(1_f64.to_bits() + 5)));
+        assert!(level_equal(-1., -above));
         Ok(())
     }
 

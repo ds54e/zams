@@ -1,0 +1,14 @@
+simulator lang=spectre
+model nm mos1 type=n vto=0.5 kp=100u
+model pm mos1 type=p vto=-0.5 kp=50u
+subckt inv (i o v)
+Mp (o i v v) pm w=8u l=1u
+Mn (o i 0 0) nm w=4u l=1u
+Ro (o 0) resistor r=20k
+ends inv
+Vd (vdd 0) vsource dc=1.8
+V1 (a 0) vsource dc=0.9 mag=1
+Xa (a b vdd) inv
+Ra (b 0) resistor r=100k
+Xb (b c vdd) inv
+Rb (c 0) resistor r=100k

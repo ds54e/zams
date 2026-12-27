@@ -20,6 +20,13 @@ voltage_v and temp_c. Name and process are nonempty strings of at most 256 bytes
 Exit 0 if all pass, 1 for mismatch, 3 for invalid input. The first corner with the
 highest nonzero exit is worst_corner (null on success).
 Each file must contain one time_s run and one corresponding signal.
+Tube mode requires equal spans. --delta-t bounds the shift of the whole recording
+given by the difference in start times. With a common start, compare at zero shift.
+On identical time axes each sample pair must agree within --epsilon-v.
+Both directions can be covered even when alignment fails. Reason codes are PASS,
+TUBE_EXCEEDED (sample, coverage or metric limit), ORDER_VIOLATED (covered but
+misaligned on different axes), UNMATCHED_GLITCH, EVENT_COUNT_MISMATCH and
+TUBE_USAGE_INVALID.
 RNM uses zero-order hold. Matching steps share the edge, resolved analog ramps stay linear.
 Metrics-only compares period and RMS timing jitter within delta-t and the first three
 harmonic RMS voltages within epsilon-v. Supply at least three rising mid-swing crossings.";

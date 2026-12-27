@@ -1,0 +1,7 @@
+cell="DFF"
+netlist="dff.sp"
+vdd=1.8
+slews_ps=[60]
+loads_ff=[10]
+settle_ps=2000
+max_step_ps=5

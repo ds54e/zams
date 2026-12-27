@@ -520,6 +520,11 @@ pub(super) fn run_observed(
         return Err(EnvelopeError::UnsupportedHistory);
     }
     sim.with_isolated_replay(sim.snapshot()?.as_ref(), &mut None, |s| {
+        // Replay piecewise-linear cycles on the ordinary transient mesh when
+        // skipping is disabled. Nonlinear clamps still need charge refinement.
+        if cfg.max_skip_cycles >= MIN_SKIP_CYCLES || c.traits().nonlinear() {
+            s.prepare_clock_charge();
+        }
         Ok(cfg.follow(s, |sim, k, end, maps| {
             measure_cycle(sim, k, end, maps, &mut observe)
         }))

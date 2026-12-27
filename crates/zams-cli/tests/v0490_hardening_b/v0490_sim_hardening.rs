@@ -399,3 +399,72 @@ C1 in 0 1p
         }
     }
 }
+
+#[test]
+fn issue_1311_trap_displacement_current_is_distinct_from_real_drift() {
+    let b = Bench::new();
+    let amp = include_str!("../../../../tests/fixtures/issues/1311/amp.sp");
+    b.put("d.sp", amp);
+    let ac = |times, workers, code| {
+        b.run(
+            &[
+                "sim",
+                "d.sp",
+                "--probe",
+                "v(d)",
+                "--actimes",
+                times,
+                "--threads",
+                workers,
+            ],
+            code,
+        )
+        .stdout
+    };
+    let transient = ac("1.25n", "1", 5);
+    assert!(str::from_utf8(&transient)
+        .unwrap()
+        .contains("ACTIMES_UNSETTLED"));
+    let times = "50n,100n,200n,390n";
+    let settled = ac(times, "1", 0);
+    assert_eq!(settled, ac(times, "4", 0));
+    let out = str::from_utf8(&settled).unwrap();
+    assert_eq!(out.matches("reason_code=PASS").count(), 4);
+    let gains: Vec<f64> = out
+        .lines()
+        .filter(|row| row.starts_with("1e6,"))
+        .map(|row| row.split(',').nth(1).unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(gains.len(), 4);
+    assert!(gains.iter().all(|g| (g - 4.107480581006905).abs() < 1e-12));
+    let stage = amp.split_once(".ac").unwrap().0;
+    b.put(
+        "d.sp",
+        &LOOP
+            .replace("Iref 0 p dc 1m ac 1", stage)
+            .replace(".tran 1n 20n", ""),
+    );
+    let stb = |workers| {
+        b.run(
+            &[
+                "sim",
+                "d.sp",
+                "--stbtimes",
+                "50n,390n",
+                "--threads",
+                workers,
+            ],
+            0,
+        )
+        .stdout
+    };
+    let rows = stb("1");
+    assert_eq!(rows, stb("4"));
+    assert_eq!(
+        str::from_utf8(&rows)
+            .unwrap()
+            .matches("settled=true status=PASS")
+            .count(),
+        2
+    );
+}

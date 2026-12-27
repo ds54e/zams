@@ -205,7 +205,15 @@ fn ac_phasor((mag, phase): (f64, f64)) -> Complex64 {
 
 // Remove the AC clause, keeping the DC value or waveform for the time-domain solver.
 fn split_ac<'a>(args: &'a [&'a str]) -> (Vec<&'a str>, Option<&'a [&'a str]>) {
+    // Both readers stamp a source with no bias just like an explicit zero.
+    // A lone DC keyword is optional, but DC= still requires an operand.
+    if args.is_empty() {
+        return (vec!["0"], None);
+    }
     let bias_fields = |fields: &[&'a str]| {
+        if matches!(fields, [dc] if dc.eq_ignore_ascii_case("dc")) {
+            return vec!["0"];
+        }
         let mut bias = fields.to_vec();
         if matches!(fields,[dc,"=",..] if dc.eq_ignore_ascii_case("dc")) {
             bias.remove(1);
@@ -770,9 +778,10 @@ fn stamp_diode<'a>(
             return Err(error("diode OFF must be zero or one"));
         }
         copies *= instance.get("m").copied().unwrap_or(1.);
-        // M replicates the unit device. Only geometry and model parameters
-        // select the foundry current law and its reverse continuation.
-        let extended = instance.get("area").is_some_and(|&v| v != 1.)
+        // The compact Shockley law needs positive IS. Use the level-1
+        // junction law for pure breakdown clamps and junction capacitors.
+        let extended = card.value("is") == Some(0.)
+            || instance.get("area").is_some_and(|&v| v != 1.)
             || instance.contains_key("pj")
             || card
                 .numeric
@@ -1332,6 +1341,8 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             || !s.contains(['(', ')', ',', '='])
         {
             Cow::Borrowed(s)
+        } else if s.starts_with(['v', 'i']) && s.ends_with('=') {
+            return Err(error("missing independent source value after ="));
         } else {
             Cow::Owned(s.replace(['(', ')', ',', '='], " "))
         };
@@ -1500,6 +1511,16 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         }
         if w[0] == ".end" {
             break;
+        }
+        // A model name can also be a real terminal. Let the hierarchy
+        // reader check all connections only for this ambiguous short form.
+        if w[0].starts_with('d')
+            && hierarchy::bare_diode_node(&w[1..])
+                .and_then(|node| models.get(node))
+                .is_some_and(|model| model.model_type == "d")
+        {
+            let deck = hierarchy::parse_untitled(input)?;
+            return deck.check_output(deck.builtin_builder()?.build()?);
         }
         let parse = || -> Result<()> {
             if w[0] == ".nodeset" {
@@ -2084,8 +2105,9 @@ pub struct SpiceElement {
     pub name: String,
     pub nodes: Vec<String>,
     pub args: Vec<String>,
-    /// Parallel copies for J, Q, bare D, S, W, T, O and I. Current arguments already include this
-    /// factor, but replacement DC biases are expressed per copy.
+    /// Parallel copies for J, Q, bare D, S, W, T, O, I and scalar R. Current
+    /// and scalar resistance arguments already include this factor. A
+    /// replacement DC bias or nominal resistance is expressed per copy.
     pub multiplier: f64,
     /// Small-signal excitation of an independent voltage or current source.
     pub ac: Option<Complex64>,
@@ -2162,6 +2184,9 @@ pub struct SpiceDeck {
     /// alone do not identify the solve that will use it.
     pub series_branch_mode: crate::SeriesBranchMode,
     pub frequency_lines: bool,
+    /// Retain the charge derivative of scalar zero-farad cards when building
+    /// a sensitivity circuit. Ordinary simulations omit these open branches.
+    pub retain_zero_capacitance: bool,
     /// Select SPICE differential gate capacitances for level-one MOS cards.
     /// Library callers retain conservative charges unless they opt in.
     pub meyer_mos1: bool,
@@ -2170,6 +2195,9 @@ pub struct SpiceDeck {
     pub options: BTreeMap<String, String>,
     /// Qualified names in lexical key order. Mutable access detaches just that name.
     pub models: models::ModelTable,
+    /// Evaluated LMIN, LMAX, WMIN, WMAX by qualified model name. Front ends
+    /// can offer these selection bounds to descriptors that declare them.
+    pub model_bin_bounds: BTreeMap<String, [f64; 4]>,
     pub model_origins: BTreeMap<String, SourceLine>,
     pub option_origins: BTreeMap<String, SourceLine>,
     // Local simulator TNOM in Celsius, keyed by qualified OSDI model name.
@@ -2255,38 +2283,14 @@ pub fn parse_spice_file(path: impl AsRef<Path>) -> Result<SpiceDeck> {
     let path = path.as_ref();
     let src =
         std::fs::read_to_string(path).map_err(|e| error(format!("{}: {e}", path.display())))?;
-    parse_source(&src, path, path.parent().unwrap_or(Path::new(".")))
+    hierarchy::parse(&src, path, path.parent().unwrap_or(Path::new(".")))
 }
 pub fn parse_spice_str(src: &str, base_dir: Option<&Path>) -> Result<SpiceDeck> {
-    parse_source(
+    hierarchy::parse(
         src,
         Path::new("<input>"),
         base_dir.unwrap_or(Path::new(".")),
     )
-}
-
-fn dc_card(text: &str) -> bool {
-    text.split_whitespace()
-        .next()
-        .is_some_and(|s| s.eq_ignore_ascii_case(".dc") || s.eq_ignore_ascii_case("dc"))
-}
-
-fn parse_source(src: &str, path: &Path, dir: &Path) -> Result<SpiceDeck> {
-    let mut deck = hierarchy::parse(src, path, dir)?;
-    if deck.dc.is_some() || deck.dc_list.is_some() {
-        deck.dc_origin = src
-            .lines()
-            .enumerate()
-            .skip(1)
-            .take_while(|(_, l)| !l.trim().eq_ignore_ascii_case(".end"))
-            .filter(|(_, l)| dc_card(l))
-            .last()
-            .map(|(i, _)| SourceLine {
-                file: path.into(),
-                line: i + 1,
-            });
-    }
-    Ok(deck)
 }
 
 /// Parse title-free, continuation-folded cards from a front end, preserving
@@ -2298,14 +2302,7 @@ pub fn parse_spice_lines(lines: Vec<SpiceLine>) -> Result<SpiceDeck> {
 /// Bind extraction ports as literal root terminals even when their spelling
 /// coincides with a subcircuit path. Port names are ASCII case folded.
 pub fn parse_spice_lines_with_ports(lines: Vec<SpiceLine>, ports: &[String]) -> Result<SpiceDeck> {
-    let origin = lines
-        .iter()
-        .rev()
-        .find(|line| dc_card(&line.text))
-        .and_then(|line| line.source.clone());
-    let mut deck = hierarchy::single_point(SpiceTemplate::from_lines(lines)?, ports)?;
-    deck.dc_origin = origin;
-    Ok(deck)
+    hierarchy::single_point(SpiceTemplate::from_lines(lines)?, ports)
 }
 
 fn pairs<'a>(tokens: &'a [&'a str]) -> Result<impl Iterator<Item = (&'a str, &'a str)>> {
@@ -2554,9 +2551,11 @@ impl SpiceDeck {
     /// differentiating those inputs must compare `elements()` separately.
     pub fn same_non_element_state(&self, other: &Self) -> bool {
         self.series_branch_mode == other.series_branch_mode
+            && self.retain_zero_capacitance == other.retain_zero_capacitance
             && self.meyer_mos1 == other.meyer_mos1
             && self.options == other.options
             && self.models == other.models
+            && self.model_bin_bounds == other.model_bin_bounds
             && self.osdi_tnom == other.osdi_tnom
             && self.libraries == other.libraries
             && self.tran == other.tran
@@ -2600,6 +2599,7 @@ impl SpiceDeck {
             options: self.options.clone(),
             series_branch_mode: self.series_branch_mode,
             frequency_lines: self.frequency_lines,
+            retain_zero_capacitance: self.retain_zero_capacitance,
             meyer_mos1: self.meyer_mos1,
             tran: self.tran,
             elements: vec![element.clone()],
@@ -2680,7 +2680,19 @@ impl SpiceDeck {
             .ok_or_else(|| error(format!("missing model {model}")))?;
         let is_shift =
             |key: &str| key.eq_ignore_ascii_case("delvto") || key.eq_ignore_ascii_case("delvt0");
-        let mut total = 0.;
+        // MOS1 adds the card and instance shifts during stamping. Native
+        // descriptors inherit the card default only until the first instance
+        // assignment, including an explicit zero. Leave the shared card intact.
+        let additive = device.kind == 'm' && card.is_mos1();
+        let mut total = if additive {
+            0.
+        } else {
+            card.numeric
+                .iter()
+                .rev()
+                .find(|(key, _)| is_shift(key))
+                .map_or(0., |(_, value)| *value)
+        };
         let mut args = vec![model.clone()];
         let (pairs, rest) = params.as_chunks::<2>();
         if !rest.is_empty() {
@@ -2688,40 +2700,15 @@ impl SpiceDeck {
         }
         for [key, value] in pairs {
             if is_shift(key) {
-                total += number(value)?;
+                let shift = number(value)?;
+                total = if additive { total + shift } else { shift };
             } else {
                 args.extend([key.clone(), value.clone()]);
             }
         }
-        // Native instance overrides replace a model default. Fold the two
-        // scopes into one canonical override on a private card so siblings
-        // and subsequent increments never count the model shift twice.
-        let mut private = None;
-        if card.numeric.iter().any(|(key, _)| is_shift(key)) {
-            let mut aged = card.clone();
-            aged.numeric.retain(|(key, value)| {
-                if is_shift(key) {
-                    total += value;
-                    return false;
-                }
-                true
-            });
-            private = Some(aged);
-        }
         total += delta;
         if !total.is_finite() {
             return Err(error("nonfinite delvto"));
-        }
-        if let Some(aged) = private {
-            let mut name = format!("{model}__aged");
-            while self.models.contains_key(&name) {
-                name.push('_');
-            }
-            if let Some(&tnom) = self.osdi_tnom.get(model) {
-                self.osdi_tnom.insert(name.clone(), tnom);
-            }
-            self.models.insert(name.clone(), aged);
-            args[0] = name;
         }
         args.extend(["delvto".to_string(), total.to_string()]);
         self.elements_mut()[index].args = args;
@@ -2896,6 +2883,70 @@ impl SpiceDeck {
     }
     fn option(&self, k: &str, default: f64) -> Result<f64> {
         self.options.get(k).map_or(Ok(default), |v| number(v))
+    }
+
+    /// Evaluate a flattened JFET at its intrinsic D/G/S voltages, using the
+    /// same temperature corrections and channel law as the netlist stamp.
+    pub fn jfet_point(
+        &self,
+        element: &SpiceElement,
+        pins: [f64; 3],
+        caps: crate::TerminalCaps,
+    ) -> Result<crate::DevicePoint> {
+        let ('j', [model, args @ ..]) = (element.kind, element.args.as_slice()) else {
+            return Err(error("expected a JFET instance"));
+        };
+        let card = self
+            .models
+            .get(model)
+            .ok_or_else(|| error("missing JFET model"))?;
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let params = instance_values(&args, &["area", "temp", "dtemp", "off", "vds", "vgs"])?;
+        let temp = instance_temperature(&params, self.option("temp", 27.)?)?;
+        // Only the local channel is sampled here. No circuit rows are stamped.
+        let device = crate::device::jfet::Jfet::new(
+            [GROUND; 3],
+            card,
+            (
+                params.get("area").copied().unwrap_or(1.),
+                element.multiplier,
+            ),
+            (temp + 273.15, self.option("tnom", 27.)?),
+            self.option("gmin", CircuitBuilder::DEFAULT_GMIN)?,
+            || GROUND,
+        )?;
+        Ok(device.point(pins, caps))
+    }
+
+    /// Bind an expanded JFET's DC channel conductance as a function of its
+    /// [drain, gate, source] voltages. With RD or RS the external voltages
+    /// alone do not describe the intrinsic channel during a transient.
+    pub fn jfet_channel(&self, element: &SpiceElement) -> Result<impl Fn([f64; 3]) -> f64> {
+        let Some((model, args)) = element.args.split_first().filter(|_| element.kind == 'j') else {
+            return Err(error("expected a JFET instance"));
+        };
+        let card = self
+            .models
+            .get(model)
+            .ok_or_else(|| error("missing JFET model"))?;
+        if card.get("rd", 0.) > 0. || card.get("rs", 0.) > 0. {
+            return Err(error("JFET channel requires internal RD/RS voltages"));
+        }
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let params = instance_values(&args, &["area", "temp", "dtemp", "off", "vds", "vgs"])?;
+        let temp = instance_temperature(&params, self.option("temp", 27.)?)?;
+        let jf = crate::device::jfet::Jfet::new(
+            [Node(0), Node(1), Node(2)],
+            card,
+            (
+                params.get("area").copied().unwrap_or(1.),
+                element.multiplier,
+            ),
+            (temp + 273.15, self.option("tnom", 27.)?),
+            0.,
+            || GROUND,
+        )?;
+        Ok(move |bias| jf.channel_conductance(bias))
     }
 
     fn switch_parameters(
@@ -3184,6 +3235,11 @@ impl SpiceDeck {
                         } else {
                             b.resistor_with_source(p, n, value, loc)
                         }
+                        if element.multiplier != 1. {
+                            let m = element.multiplier;
+                            b.record_sens_resistor(name, value * m, m.recip());
+                            return Ok(());
+                        }
                     }
                     ('r', args) => {
                         return stamp_resistor(
@@ -3219,7 +3275,13 @@ impl SpiceDeck {
                             Some(v) => v,
                             None => stamp_number(c)?,
                         };
-                        let stamped = b.stamp_capacitor(p, n, c);
+                        // The model-capacitor path already retains an index
+                        // for zero effective C without stamping any storage.
+                        let stamped = if self.retain_zero_capacitance {
+                            b.semiconductor_capacitor(p, n, c)
+                        } else {
+                            b.stamp_capacitor(p, n, c)
+                        };
                         if let Some(ic) = cap_ic {
                             b.record_capacitor_ic(p, n, c, ic);
                         }
@@ -3441,6 +3503,24 @@ mod device_tests;
 mod frequency_tests {
     use super::*;
     use crate::api::AmsError;
+
+    #[test]
+    fn omitted_source_bias_is_zero_in_both_readers() -> Result<()> {
+        for suffix in ["", " DC", " ac", " dC ac 2"] {
+            let text = format!(
+                "* ammeter\nV1 in 0 2\nR1 in a 1k\nVm a b{suffix}\nR2 b 0 1k\nIm b 0{suffix}"
+            );
+            let deck = parse_spice_str(&text, None)?;
+            for c in [parse_netlist(&text)?, deck.builtin_builder()?.build()?] {
+                let x = c.dc(0., &crate::linear::Backend::Auto)?;
+                for name in ["a", "b"] {
+                    assert!((x[c.node(name).unwrap().0] - 1.).abs() < 1e-12);
+                }
+                assert!((x[c.branch("vm").unwrap().0] - 1e-3).abs() < 1e-15);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn ac_cards_identify_invalid_counts_and_frequency_fields() {

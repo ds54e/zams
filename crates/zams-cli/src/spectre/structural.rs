@@ -52,6 +52,7 @@ impl Conditions {
 // A sweep selects a nominal path per point. A trial can select another
 // path, including a different set of declarations and file-relative includes.
 pub(super) struct Replay {
+    invocation: crate::cards::Invocation,
     campaign: Option<Arc<crate::cards::CampaignSources>>,
     src: Arc<str>,
     file: PathBuf,
@@ -60,7 +61,7 @@ pub(super) struct Replay {
     plot_count: usize,
     allow_zero_width: bool,
     meter_native_lines: bool,
-    periodic_stb: bool,
+    force_waveform: bool,
     check_ie_invariance: bool,
     external: Option<Arc<views::Config>>,
     nominal_config: Option<Arc<views::Config>>,
@@ -105,6 +106,7 @@ impl Replay {
                 inputs,
                 conditions,
                 self.campaign.as_deref(),
+                self.invocation,
             )?;
             let runs = flat.control_runs(self.wanted.as_deref());
             // A statistical draw must fit the already scheduled sweep point.
@@ -128,7 +130,7 @@ impl Replay {
             analysis: self.wanted.clone(),
             cosim_config: super::merge_config(self.external.as_deref().cloned(), flat.amsd)?,
             meter_native_lines: self.meter_native_lines,
-            periodic_stb: self.periodic_stb,
+            force_waveform: self.force_waveform,
             check_ie_invariance: self.check_ie_invariance,
             ..Default::default()
         };
@@ -160,7 +162,8 @@ impl Replay {
         // truncation to the selected declarations. A changed law can make
         // the branch contradict its own guard.
         let defaults = layout.top_defaults()?;
-        let selected = Trial::new(&stats, trial.variation);
+        let mut selected = Trial::new(&stats, trial.variation);
+        selected.process_key = trial.process_key;
         selected.replay(|| {
             if select(&defaults, &selected, inputs)?.conditions.path != flat.conditions.path {
                 return Err("selected statistics change the structural condition".into());
@@ -197,6 +200,15 @@ pub(super) fn compile(
     runs: &[ControlRun],
     cards: &mut Cards,
 ) -> Result<()> {
+    // Bind overlays before selecting individual batch declarations. The VM
+    // can share a scripted template except when a DC parameter selects an arm.
+    let batch = cards.invocation.sequential
+        && (!cards.control.present
+            || flat
+                .lines
+                .iter()
+                .any(|l| matches!(sweep::inline_dc(l), Ok(Some(_)))));
+    let wanted = if batch { None } else { wanted };
     // A selected include or arm can supply its own amsd block. Always
     // merge it with the external config, never with the nominal block.
     let source = Source {
@@ -207,9 +219,17 @@ pub(super) fn compile(
         dir,
         wanted,
         alters: schedule(&flat.lines),
+        batch,
     };
     cards.cosim_config =
         super::merge_config(source.external.as_deref().cloned(), flat.amsd.take())?;
+    if cards.invocation.sequential && !batch {
+        for (analysis, origin, lines) in alter::batch_analyses(&flat.lines)? {
+            cards
+                .spectre_batch
+                .push(super::BatchAnalysis::shared(analysis.run, origin, &lines));
+        }
+    }
     if source.alters.is_empty() || runs.len() > 1 {
         source.compile_epoch(None, flat.lines, runs, &[], cards)
     } else {
@@ -235,6 +255,7 @@ struct Source<'a> {
     dir: &'a Path,
     wanted: Option<&'a str>,
     alters: Vec<(SourceLine, String)>,
+    batch: bool,
 }
 
 // Each plot contains only the grid points whose selected arm runs it.
@@ -254,7 +275,8 @@ fn validate_grid(
     let same_rows = match (&template.rows, rows) {
         (None, None) => true,
         (Some(a), Some(b)) => {
-            a.columns == b.columns
+            a.dc_parameter == b.dc_parameter
+                && a.columns == b.columns
                 && a.name == b.name
                 && a.rows.len() == b.rows.len()
                 && a.rows
@@ -279,60 +301,122 @@ impl Source<'_> {
         overrides: &[Line],
         cards: &mut Cards,
     ) -> Result<()> {
-        let (dir, wanted) = (self.dir, self.wanted);
-        let defaults = sweep::top_defaults(overrides)?;
-        let campaign = cards.preloaded.campaign.clone();
-        let allow_zero_width = cards.analysis.as_deref() == Some("dcmatch");
-        let select = |bindings, inputs: &mut _| -> Result<_> {
-            let mut flat = input::read_bound(
-                self.src,
-                self.path,
-                dir,
-                inputs,
-                bindings,
-                campaign.as_deref(),
-                false,
-            )?;
-            super::sampling::prepare_widths(&mut flat.lines, allow_zero_width)?;
-            let runs = flat.control_runs(wanted);
-            if runs.len() <= 1 {
-                flat.select_control(&runs, 0)?;
-            } else if epoch.is_some() {
-                return Err("multiple control runs cannot share an alter epoch".into());
-            }
-            if schedule(&flat.lines) != self.alters {
-                return Err("structural condition changes the alter schedule".into());
-            }
-            let path = flat.conditions.path.clone();
-            let amsd = flat.amsd.take();
-            let Some(index) = epoch else {
-                return Ok((path, Some(flat.lines), runs, amsd));
+        let bound = Epoch {
+            source: self,
+            index: epoch,
+            defaults: sweep::top_defaults(overrides)?,
+            runs,
+        };
+        let mut selection = None;
+        let lines = if overrides.is_empty() {
+            lines
+        } else {
+            let selected = selection.insert(bound.select(bound.defaults.clone(), cards)?);
+            let Some(lines) = selected.lines.take() else {
+                // The bound epoch has no analysis of the requested kind.
+                return Ok(());
             };
+            lines
+        };
+        if self.batch {
+            Template::batch_analyses(&lines, cards, |analysis, selected, point| {
+                bound.compile_grid(selected, selection.as_ref(), Some(analysis), point)
+            })?;
+            if epoch.is_some() || !cards.spectre_batch.is_empty() {
+                return Ok(());
+            }
+        }
+        bound.compile_grid(lines, selection.as_ref(), None, cards)
+    }
+}
+
+struct Epoch<'a> {
+    source: &'a Source<'a>,
+    index: Option<usize>,
+    defaults: BTreeMap<String, String>,
+    runs: &'a [ControlRun],
+}
+
+struct Selection {
+    path: Vec<bool>,
+    lines: Option<Vec<Line>>,
+    runs: Vec<ControlRun>,
+    amsd: Option<(String, SourceLine)>,
+}
+
+impl Epoch<'_> {
+    fn select(&self, bindings: BTreeMap<String, String>, cards: &mut Cards) -> Result<Selection> {
+        let source = self.source;
+        let mut flat = input::select(
+            source.src,
+            source.path,
+            source.dir,
+            &mut cards.inputs,
+            Conditions {
+                bindings,
+                ..Default::default()
+            },
+            cards.preloaded.campaign.as_deref(),
+            cards.invocation,
+        )?;
+        if cards.invocation.sequential && flat.control.program != cards.control.program {
+            return Err("structural condition changes the control program".into());
+        }
+        super::sampling::prepare_widths(
+            &mut flat.lines,
+            cards.analysis.as_deref() == Some("dcmatch"),
+        )?;
+        let runs = flat.control_runs(source.wanted);
+        if runs.len() <= 1 {
+            flat.select_control(&runs, 0)?;
+        } else if self.index.is_some() {
+            return Err("multiple control runs cannot share an alter epoch".into());
+        }
+        if schedule(&flat.lines) != source.alters {
+            return Err("structural condition changes the alter schedule".into());
+        }
+        let path = flat.conditions.path.clone();
+        let amsd = flat.amsd.take();
+        let lines = if let Some(index) = self.index {
             // Apply the same overlays to the newly selected declarations.
             let mut selected = None;
-            alter::epochs(flat, wanted, Some(index), |_, lines, changes| {
-                if sweep::top_defaults(changes)? != defaults {
+            alter::epochs(flat, source.wanted, Some(index), |_, lines, changes| {
+                if sweep::top_defaults(changes)? != self.defaults {
                     return Err("structural condition changes the alter parameters".into());
                 }
                 selected = Some(lines);
                 Ok(())
             })?;
-            Ok((path, selected, runs, amsd))
-        };
-        let (lines, selection) = if overrides.is_empty() {
-            (lines, None)
+            selected
         } else {
-            let (path, Some(selected), _, amsd) = select(defaults.clone(), &mut cards.inputs)?
-            else {
-                // The bound epoch has no analysis of the requested kind.
-                return Ok(());
-            };
-            (selected, Some((path, amsd)))
+            Some(flat.lines)
         };
+        Ok(Selection {
+            path,
+            lines,
+            runs,
+            amsd,
+        })
+    }
+
+    fn compile_grid(
+        &self,
+        lines: Vec<Line>,
+        selection: Option<&Selection>,
+        analysis: Option<alter::BatchAnalysis>,
+        cards: &mut Cards,
+    ) -> Result<()> {
+        let source = self.source;
+        let dir = source.dir;
+        let runs = self.runs;
+        let wanted = analysis.map(|a| a.kind).or(source.wanted);
+        let campaign = cards.preloaded.campaign.clone();
+        let invocation = cards.invocation;
+        let allow_zero_width = cards.analysis.as_deref() == Some("dcmatch");
         let mut src: Option<Arc<str>> = None;
         let mut compile =
             |lines, nominal, plot: Option<usize>, plot_count, cards: &mut Cards| -> Result<()> {
-                Template::read_lines(lines, dir, None, plot.or(epoch), wanted, true, cards)?;
+                Template::read_lines(lines, dir, None, plot.or(self.index), wanted, true, cards)?;
                 let Some(template) = cards.spectre.last_mut() else {
                     return Ok(());
                 };
@@ -343,17 +427,18 @@ impl Source<'_> {
                 let defaults = layout.top_defaults()?;
                 if stats.names().any(|k| defaults.contains_key(k)) {
                     layout.replay = Some(Box::new(Replay {
+                        invocation,
                         campaign: campaign.clone(),
-                        src: src.get_or_insert_with(|| Arc::from(self.src)).clone(),
-                        file: self.path.into(),
+                        src: src.get_or_insert_with(|| Arc::from(source.src)).clone(),
+                        file: source.path.into(),
                         wanted: wanted.map(str::to_owned),
                         plot,
                         plot_count,
                         allow_zero_width,
                         meter_native_lines: cards.meter_native_lines,
-                        periodic_stb: cards.periodic_stb,
+                        force_waveform: cards.force_waveform,
                         check_ie_invariance: cards.check_ie_invariance,
-                        external: self.external.clone(),
+                        external: source.external.clone(),
                         nominal_config: cards.cosim_config.clone().map(Arc::new),
                         nominal,
                         defaults,
@@ -362,14 +447,18 @@ impl Source<'_> {
                 Ok(())
             };
         let mut schedule_lines = lines.clone();
+        sweep::rebuild_dc(&mut schedule_lines, wanted)?;
         let (rows, _) = sweep::take(&mut schedule_lines, wanted, cards.use_waveform())?;
         let defs = sweep::top_defaults(&schedule_lines)?;
         let grid = sweep::inner_grid(&schedule_lines, &defs, rows.as_ref(), true)?;
         if rows.is_none() && grid.shape.axes().is_empty() {
-            let mut nominal = self.nominal.clone();
-            let previous = if let Some((path, amsd)) = selection {
-                nominal = path;
-                let config = super::merge_config(self.external.as_deref().cloned(), amsd)?;
+            let mut nominal = source.nominal.clone();
+            let previous = if let Some(selected) = selection {
+                nominal.clone_from(&selected.path);
+                let config = super::merge_config(
+                    source.external.as_deref().cloned(),
+                    selected.amsd.clone(),
+                )?;
                 if cards.check_ie_invariance {
                     check_branch_ie(cards.cosim_config.as_ref(), config.as_ref())?;
                 }
@@ -401,7 +490,7 @@ impl Source<'_> {
                 .map(|(name, value)| (name.clone(), value))
                 .collect();
             let mut select_prefix = |prefix: &BTreeMap<String, f64>| {
-                let mut active = defaults.clone();
+                let mut active = self.defaults.clone();
                 bind_coordinates(
                     &mut active,
                     prefix
@@ -409,18 +498,29 @@ impl Source<'_> {
                         .filter(|(k, _)| !grid.source_steps.contains(*k))
                         .map(|(k, &v)| (k, v)),
                 );
-                select(active, &mut cards.inputs)
+                self.select(active, cards)
             };
             let coordinates = grid.structural_coordinates(point % inner, bindings, |prefix| {
-                let (_, lines, _, _) = select_prefix(prefix)?;
+                let lines = select_prefix(prefix)?.lines;
                 let lines = lines.ok_or("structural condition changes the alter analyses")?;
                 sweep::top_defaults(&lines)
             })?;
-            let (path, lines, runs, amsd) = select_prefix(&coordinates)?;
+            let Selection {
+                path,
+                lines,
+                runs,
+                amsd,
+            } = select_prefix(&coordinates)?;
             let lines = lines.ok_or("structural condition changes the alter analyses")?;
             let indices = match paths.entry(path) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
+                    // Reapply the same declaration filter after a branch change.
+                    // In particular, two DC cards can have distinct sweep axes.
+                    let lines = match analysis {
+                        Some(a) => a.reselect(&lines)?,
+                        None => lines,
+                    };
                     cards.has_control_output |= runs.iter().any(ControlRun::has_output);
                     if runs.len() > 1 {
                         super::parameters::validate(&lines)?;
@@ -430,12 +530,12 @@ impl Source<'_> {
                         let mut branch = Cards {
                             sens_rc: cards.sens_rc.clone(),
                             cosim_config: super::merge_config(
-                                self.external.as_deref().cloned(),
+                                source.external.as_deref().cloned(),
                                 amsd.clone(),
                             )?,
                             meter_native_lines: cards.meter_native_lines,
                             analysis: cards.analysis.clone(),
-                            periodic_stb: cards.periodic_stb,
+                            force_waveform: cards.force_waveform,
                             check_ie_invariance: cards.check_ie_invariance,
                             ..Default::default()
                         };
@@ -453,11 +553,28 @@ impl Source<'_> {
                             runs.len().max(1),
                             &mut branch,
                         )?;
-                        let template = branch
+                        let mut template = branch
                             .spectre
                             .pop()
                             .ok_or("conditional sweep requires a Spectre circuit")?;
                         validate_grid(&template, &grid, rows.as_ref())?;
+                        // Independent batch points can save nodes local to each arm.
+                        // A single DC parameter curve must retain the same outputs.
+                        if let Some(a) =
+                            analysis.filter(|_| !rows.as_ref().is_some_and(|r| r.dc_parameter))
+                        {
+                            template.batch_saves = branch.saves.remove(a.kind).map(Box::new);
+                        } else if plots.is_empty() {
+                            if rows.as_ref().is_some_and(|r| r.dc_parameter) {
+                                cards.saves.extend(branch.saves);
+                            } else {
+                                cards.saves = branch.saves;
+                            }
+                        } else if branch.saves != cards.saves {
+                            return Err(
+                                "conditional output cards change across sweep points".into()
+                            );
+                        }
                         cards.inputs.append(&mut branch.inputs);
                         cards.view_errors.append(&mut branch.view_errors);
                         cards.statistics = cards.statistics.take().or(branch.statistics);
@@ -495,6 +612,27 @@ impl Source<'_> {
             first.grid_points = plot.grid_points;
             first.structural_coordinates = plot.coordinates;
             first.variants = variants.collect();
+            // Each inner corner can continue its own DC sweep if it keeps
+            // the same circuit and coordinates across all source biases.
+            if let Some(axis) = first.rows.as_mut().filter(|r| r.dc_operating_points) {
+                fn repeats<T: PartialEq>(
+                    values: impl Iterator<Item = T> + Clone,
+                    stride: usize,
+                ) -> bool {
+                    values.clone().skip(stride).zip(values).all(|(a, b)| a == b)
+                }
+                axis.dc_operating_points = !multiple
+                    && repeats(first.variant_by_point.iter(), inner)
+                    && repeats(
+                        first.structural_coordinates.iter().map(|x| x.to_bits()),
+                        inner * grid.shape.axes().len(),
+                    )
+                    && first.variants.iter().all(|variant| {
+                        variant
+                            .dc_source_rows()
+                            .is_some_and(|r| r.dc_source == axis.dc_source)
+                    });
+            }
             cards.spectre.push(first);
         }
         Ok(())
@@ -668,6 +806,7 @@ impl Branches {
                         if conditions.defaults.is_none() {
                             let mut defs = super::sweep::top_defaults(out)?;
                             defs.extend(conditions.bindings.clone());
+                            super::expression_temperatures(&mut defs, None);
                             conditions.defaults = Some(defs);
                         }
                         let value = crate::front::sweep_value(

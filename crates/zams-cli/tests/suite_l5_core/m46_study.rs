@@ -357,6 +357,133 @@ fn m46_oversized_lock_is_refused_before_any_campaign_opens() {
 }
 
 #[test]
+fn differential_dc_scalar_matches_last_level_and_replays() {
+    let f = Case::new();
+    f.write(
+        "bridge.sp",
+        include_str!("../../../../tests/fixtures/issues/1037/bridge.sp"),
+    );
+    let test = r#"{"name":"bridge","analysis":"dc","netlist":"bridge.sp",
+        "capture":[{"name":"x","probe":"v(out,ref)"},{"kind":"levels","name":"wave","probe":"v(out,ref)"}],
+        "calc":[{"name":"bias","op":"last","input":"x"},{"name":"end","op":"last","input":"wave"}]}"#;
+    let spec = r#"{"name":"delta","test":"bridge","calc":"bias","min":-0.1,"max":0.1}"#;
+    let report = f.run(&manifest(test, spec, 20), "out", 0);
+    let point = &report["points"].array()[0];
+    assert_eq!(point["passed"].number(), 20.);
+    assert_eq!(point["solver_failed"].number(), 0.);
+    let metrics = point["metrics"].array();
+    assert!(metrics[0]["sigma"].number() > 0.);
+    for field in ["mean", "sigma"] {
+        assert_eq!(metrics[0][field].number(), metrics[1][field].number());
+    }
+    let out = f.check(
+        &[
+            "study", "replay", "out", "--test", "bridge", "--point", "0", "--run", "17",
+        ],
+        0,
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("status=Ok"));
+}
+
+#[test]
+fn dc_temp_reports_final_probe_bias_and_preserves_the_study_join() {
+    let f = Case::new();
+    let deck = include_str!("../../../../tests/fixtures/issues/1060/dctemp.sp");
+    f.write("curve.sp", deck);
+    f.write("bias.sp", deck.replace(".dc temp -40 125 55", ".op"));
+    let expected = |temp: f64| 1. / (2. + 0.001 * (temp - 27.));
+    f.check(
+        &[
+            "study",
+            "mc",
+            "--analysis",
+            "dc",
+            "--netlist",
+            "curve.sp",
+            "--probe",
+            "v(out)",
+            "--runs",
+            "1",
+            "--seed",
+            "1",
+            "--campaign",
+            "mc",
+        ],
+        0,
+    );
+    let mc = json::parse(std::str::from_utf8(&f.bytes("mc/report.json")).unwrap());
+    let p = &mc["points"].array()[0];
+    assert_eq!(p["temperature"].number(), 125.);
+    assert!((p["metrics"].array()[0]["mean"].number() - expected(125.)).abs() < 1e-12);
+    assert!(String::from_utf8_lossy(&f.bytes("mc/report.csv")).contains("0,\"default\",125,"));
+
+    let tests = ["curve", "bias"].map(|name| {
+        format!(
+            r#"{{"name":"{name}","netlist":"{name}.sp","analysis":"dc",
+        "capture":["v(out)"],"calc":[{{"name":"bias","op":"last","input":"v(out)"}}]}}"#
+        )
+    });
+    let specs = r#"{"name":"hot","test":"curve","calc":"v(out)","min":0},
+        {"name":"cold","test":"bias","calc":"bias","min":0}"#;
+    let study = manifest(&tests.join(","), specs, 1).replace(r#""temps":[]"#, r#""temps":[-40]"#);
+    let initial = f.run(&study, "out", 0);
+    let again = f.check(&["study", "report", "out", "--json"], 0);
+    let doc = json::parse(std::str::from_utf8(&again.stdout).unwrap());
+    for report in [&initial, &doc["summary"]] {
+        let p = &report["points"].array()[0];
+        assert_eq!(p["coordinate"]["temp"].number(), -40.);
+        assert_eq!(p["specs"].array()[0]["sample_temp"].number(), 125.);
+        let metrics = p["metrics"].array();
+        assert_eq!(metrics[0]["sample_temp"].number(), 125.);
+        assert!((metrics[0]["mean"].number() - expected(125.)).abs() < 1e-12);
+        assert!((metrics[1]["mean"].number() - expected(-40.)).abs() < 1e-12);
+    }
+    let rows = doc["runs"].array()[0]["table"]["rows"].array();
+    assert_eq!(rows[0].at(2), 125.);
+    assert_eq!(rows[1].at(2), -40.);
+}
+
+#[test]
+fn optional_crossing_counts_as_unresolved_without_reducing_joint_yield() {
+    let f = Case::new();
+    let deck = include_str!("../../../../tests/fixtures/issues/1062/div.sp");
+    f.write("div.sp", deck);
+    let test = r#"{"name":"div","analysis":"tran","netlist":"div.sp",
+        "capture":[{"name":"pk","kind":"measure"},{"name":"t5","kind":"measure"}],
+        "calc":[{"name":"delay","op":"value","input":"t5"}]}"#;
+    let limit = r#"{"name":"peak","test":"div","calc":"pk","min":0.4}"#;
+    let study = manifest(test, limit, 100).replace(r#""seed":7"#, r#""seed":1"#);
+    let initial = f.run(&study, "out", 5);
+    let p = &initial["points"].array()[0];
+    assert_eq!(p["unresolved"].number(), 44.);
+    assert_eq!(p["passed"].number(), 100.);
+    assert_eq!(p["joint_yield"].number(), 1.);
+    assert_eq!(initial["overall"]["joint_yield"].number(), 1.);
+    f.write(
+        "limits.json",
+        r#"[{"name":"edge","test":"div","calc":"delay","min":0}]"#,
+    );
+    let rescore = f.check(&["study", "report", "out", "--specs", "limits.json"], 5);
+    let report = json::parse(std::str::from_utf8(&rescore.stdout).unwrap());
+    assert_eq!(report["overall"]["passed"].number(), 56.);
+    assert_eq!(
+        report["overall"]["specs"].array()[0]["unresolved"].number(),
+        44.
+    );
+
+    // At 27 C more crossings are absent, but all peaks pass. Only the
+    // colder point violates the upper limit.
+    f.write("div.sp", deck.replace("0.05*z)}", "0.05*z)} tc1=1m"));
+    let grid = study
+        .replace(r#""temps":[]"#, r#""temps":[-40,27]"#)
+        .replace(r#""min":0.4"#, r#""min":0.4,"max":0.53"#);
+    let report = f.run(&grid, "grid", 1);
+    assert_eq!(report["overall"]["worst_point"].number(), 0.);
+    assert_eq!(report["points"].array()[0]["passed"].number(), 86.);
+    assert_eq!(report["points"].array()[1]["passed"].number(), 100.);
+}
+
+#[test]
 fn study_preserves_marginal_results_when_another_calculator_is_unresolved() {
     let f = Case::new();
     f.write("a.sp", DECK.replace(".end\n", "Vnull off 0 0\n.end\n"));
@@ -444,6 +571,97 @@ Xdut draw out cell
         assert!(matches!(spec["cpk"], Json::Null));
         assert_eq!(spec["cpk_reason"].string(), reason);
     }
+}
+
+#[test]
+fn issue_1176_gain_index_selects_a_complex_sample_on_run_and_report() {
+    let f = Case::new();
+    f.write(
+        "rc.sp",
+        include_str!("../../../../tests/fixtures/issues/1176/rc.sp"),
+    );
+    let study = include_str!("../../../../tests/fixtures/issues/1176/study.json");
+    let initial = f.run(study, "out", 1);
+    let report = f.check(&["study", "report", "out"], 1);
+    for doc in [
+        initial,
+        json::parse(std::str::from_utf8(&report.stdout).unwrap()),
+    ] {
+        let metrics = doc["points"].array()[0]["metrics"].array();
+        assert!((metrics[1]["mean"].number() + 0.00017).abs() < 0.00001);
+        assert!((metrics[2]["mean"].number() - 0.99998).abs() < 0.00001);
+        assert!(metrics[3]["mean"].number() < -35.);
+    }
+
+    // At index 1, value selects the first imaginary word. Gain uses the
+    // second pair, which is neither the first nor the last sample.
+    let three = study
+        .replace(
+            r#""probe":"v(out)""#,
+            r#""probe":"v(out)","grid":[1000,100000,10000000]"#,
+        )
+        .replace(r#""index":0"#, r#""index":1"#);
+    let doc = f.run(&three, "middle", 1);
+    let metrics = doc["points"].array()[0]["metrics"].array();
+    assert!((metrics[0]["mean"].number() + 0.00628).abs() < 0.0001);
+    assert!((metrics[1]["mean"].number() + 1.445).abs() < 0.02);
+    assert!((metrics[2]["mean"].number() - 0.847).abs() < 0.003);
+    for op in ["db", "magnitude", "mean", "max", "min", "last"] {
+        let index = if matches!(op, "db" | "magnitude") {
+            3
+        } else {
+            1
+        };
+        let bad = three.replace(
+            r#""op":"db","input":"h","index":1"#,
+            &format!(r#""op":"{op}","input":"h","index":{index}"#),
+        );
+        f.write("study.json", bad);
+        let err = f.check(&["study", "run", "study.json", "--out", "bad"], 3);
+        assert!(String::from_utf8_lossy(&err.stderr).contains("index"));
+        assert!(!f.0.join("bad").exists());
+    }
+}
+
+#[test]
+fn issue_1176_real_gain_uses_the_absolute_value_at_the_index() {
+    let f = Case::new();
+    let deck = include_str!("../../../../tests/fixtures/issues/1190/d.sp")
+        .replace("Vin 0 1 0.5 V2 0 10 5", "Vin -1 2 1");
+    f.write("d.sp", deck);
+    for (op, expected) in [("magnitude", 0.5), ("db", 20. * 0.5_f64.log10())] {
+        let study = include_str!("../../../../tests/fixtures/issues/1190/s.json")
+            .replace(r#""op":"max""#, &format!(r#""op":"{op}","index":0"#));
+        let doc = f.run(&study, op, 0);
+        let metric = &doc["points"].array()[0]["metrics"].array()[0];
+        assert!((metric["mean"].number() - expected).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn issue_1190_nested_dc_requires_an_explicit_outer_step() {
+    let f = Case::new();
+    let deck = include_str!("../../../../tests/fixtures/issues/1190/d.sp");
+    let study = include_str!("../../../../tests/fixtures/issues/1190/s.json");
+    f.write("d.sp", deck);
+    for kind in ["levels", "scalar"] {
+        f.write("s.json", study.replace("levels", kind));
+        let err = f.check(&["study", "run", "s.json", "--out", "out"], 3);
+        let message = String::from_utf8(err.stderr).unwrap();
+        assert!(
+            message.contains("single sweep axis") && message.contains(".step"),
+            "{message}"
+        );
+        assert!(!f.0.join("out").exists());
+    }
+    f.write("d.sp", deck.replace(" V2 0 10 5", "\n.step V2 0 10 5"));
+    let report = f.run(study, "out", 1);
+    let peaks: Vec<_> = report["points"]
+        .array()
+        .iter()
+        .map(|p| p["metrics"].array()[0]["mean"].number())
+        .collect();
+    assert_eq!(peaks, [0.5, 3., 5.5]);
 }
 
 #[test]

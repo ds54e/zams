@@ -888,6 +888,7 @@ impl<'a> Circuit<'a> {
             adc: map.adc.as_ref().map(adc::Aperture::new),
             probes: scalar::bind(flags.get("--probe"), &groups, &labels, &rnm)?,
             groups: Vec::new(),
+            four: Vec::new(),
         };
         let mut ac_stb = ac_stb::bind(flags, &mut groups, &scalars, map, stop, mode, quantum)?;
         if mode == Mode::Event {
@@ -909,6 +910,9 @@ impl<'a> Circuit<'a> {
         let mut prepared = Vec::with_capacity(groups.len());
         for (i, (mut group, (_, deck, mut config))) in groups.into_iter().zip(decks).enumerate() {
             config.osdi_workers /= lanes;
+            for (name, pair) in group.observe_deck()? {
+                voltages.push((name, (i, pair)));
+            }
             let report_rows = flags
                 .contains_key("--islands")
                 .then(|| group.probes().collect::<Vec<_>>());
@@ -944,9 +948,12 @@ impl<'a> Circuit<'a> {
                 crate::measure::start(&deck.measures, "tran", &circuit)
                     .map_err(|e| TrialCircuitError(e.to_string()))?,
             );
-            if !scalars.groups[i].is_empty() {
-                crate::sim::limit_measurement_step(&mut config, &circuit);
-            }
+            scalars.four.push(crate::sim::configure_measurements(
+                deck,
+                &circuit,
+                quantum.measure_seconds(PhysTime::at(stop)),
+                &mut config,
+            )?);
             for (drive, &(owner, id)) in map
                 .d2a_real
                 .iter()
@@ -979,6 +986,7 @@ impl<'a> Circuit<'a> {
                 let pairs: Vec<_> = scalars.groups[i]
                     .iter()
                     .flat_map(crate::measure::Reading::probe_pairs)
+                    .chain(scalars.four[i].iter().map(crate::four::Reading::probe_pair))
                     .chain(scalars.probes.iter().filter_map(|(_, probe)| match probe {
                         scalar::Probe::Voltage(owner, pair) if *owner == i => Some(*pair),
                         _ => None,
@@ -1107,6 +1115,7 @@ impl<'a> Circuit<'a> {
             bridge.bind_group_pin(group, slot.try_into()?, 0, pin)?;
         }
         voltages.sort_by(|a, b| a.0.cmp(&b.0));
+        voltages.dedup();
         Ok(Self {
             island_report,
             capture: map.capture.is_some(),
@@ -1518,7 +1527,12 @@ impl<'a> Circuit<'a> {
         self.sample_seal()
     }
 
-    fn record(&self, wave: &mut xwf2::Writer<File>, mode: Mode) -> Result<()> {
+    fn record(
+        &self,
+        wave: &mut xwf2::Writer<File>,
+        mode: Mode,
+        before: Option<Vec<f64>>,
+    ) -> Result<()> {
         let tick = self.sealed;
         let at = PhysTime::at(tick);
         let time = match mode {
@@ -1541,6 +1555,12 @@ impl<'a> Circuit<'a> {
         );
         for value in self.rnm.values() {
             row.push(value?);
+        }
+        // Preserve both sides of a step at the same time. A capacitive pad
+        // can stay continuous while its digital driver changes immediately.
+        if let Some(mut left) = before.filter(|left| left[1..] != row[1..]) {
+            left[0] = time;
+            wave.row(&left)?;
         }
         wave.row(&row)?;
         Ok(())
@@ -1714,12 +1734,14 @@ fn configure(
     Ok(config)
 }
 
-const DECK_FLAGS: [&str; 8] = [
+const DECK_FLAGS: [&str; 10] = [
     "--set",
     "--temp",
     "--config",
     "--osdi",
     "--parasitics",
+    "--dspf",
+    "--collapse-shorts",
     "--param-seed",
     "--variation",
     "--noise-fmax",
@@ -1847,7 +1869,7 @@ fn read_map(
         include_dirs,
         |map, needs_ie| load(map, dir, needs_ie),
     )
-    .map_err(|e| format!("{}: {e}", connect.display()).into())
+    .map_err(|e| crate::outcome::context(connect.display().to_string(), e))
 }
 
 pub(crate) type NodeProbe = Box<dyn Fn(&str) -> Result<bool>>;
@@ -1895,8 +1917,30 @@ pub(crate) fn read_project<T: ProjectInputs>(
             .filter(|(key, _)| !key.contains('.'))
             .map(|(key, _)| key.trim().to_ascii_lowercase())
             .collect::<BTreeSet<_>>();
+        let sampled = flags.get("--source").filter(|_| {
+            flags
+                .get("--analysis")
+                .is_some_and(|analysis| analysis == "cosim")
+        });
+        let single = paths.len() == 1;
         for (name, path) in paths {
-            let cards = islands::load_inputs(&name, &path, map, deck_flags, &mut unmatched)?;
+            // Both SPICE and Spectre must lower a sampled waveform before
+            // building the deck. Preserve both possible readings of a dotted
+            // name until islands::address can check the actual sources.
+            let mut candidates = Vec::new();
+            if let Some(source) = sampled {
+                if name.is_empty() || single {
+                    candidates.push(source.as_str());
+                }
+                if let Some((island, local)) = source.split_once('.') {
+                    if island == name {
+                        candidates.push(local);
+                    }
+                }
+            }
+            let mut cards =
+                islands::load_inputs(&name, &path, map, deck_flags, &mut unmatched, &candidates)?;
+            cards.0.draw_island.clone_from(&name);
             let (input, config, has_node) = load(&name, cards, map, needs_probe)?;
             decks.insert(
                 name.clone(),
@@ -2201,10 +2245,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     if files.is_some() {
         session.check_wave_grid()?;
     }
-    let verify = flags.contains_key("--verify-timing");
-    if verify && (session.map.timing.is_empty() || session.map.timing_max_step.is_none()) {
-        return Err("--verify-timing requires checks and structure.timing_max_step_ps".into());
-    }
     let mut recording = CliRecording::new(&flags, save, profile, &session, files)?;
     let incremental = flags.contains_key("--incremental");
     let saving = recording.save.is_some() || incremental;
@@ -2222,41 +2262,30 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         crate::quoted(&session.map.structure_sha256),
     );
     crate::outcome::field("observe_sha256", crate::quoted(&session.map.observe_sha256));
-    if verify {
+    if flags.contains_key("--verify-timing") {
         let mut fine = flags.clone();
         fine.remove("--restore");
-        let trial =
-            session.bind_with_steps(&decks, &fine, false, 0, Some(&scalars.max_steps), None)?;
         let peer = session.prepare_sv(&fine, &include_dirs)?;
-        let reference = session.run(&peer, trial, None)?;
-        for check in &mut scalars.checks {
-            if let Some(other) = reference
-                .checks
-                .iter()
-                .find(|c| c.name == check.name && c.kind == check.kind && c.min.is_some())
-            {
-                if let Some((a, b)) = check.margin.zip(other.margin) {
-                    let uncertainty = (a - b).abs();
-                    check.uncertainty = Some(uncertainty);
-                    if !crate::outcome::json() {
-                        writeln!(
-                            crate::outcome::stdout(),
-                            "{}_uncertainty_s = {uncertainty:.17e}",
-                            check.name
-                        )?;
-                    }
-                    if a.abs() <= uncertainty {
-                        check.exit = crate::Exit::Inconclusive;
-                        check.reason = Some("slack within timing uncertainty".into());
-                    }
-                } else if check.margin != other.margin || check.exit != other.exit {
-                    check.exit = crate::Exit::Inconclusive;
-                    check.reason = Some("capture changed at half step".into());
+        session.verify_timing(&decks, &fine, &peer, &mut scalars)?;
+        if !crate::outcome::json() {
+            for check in scalars.timing_checks() {
+                if let Some(uncertainty) = check.uncertainty {
+                    writeln!(
+                        crate::outcome::stdout(),
+                        "{}_uncertainty_s = {uncertainty:.17e}",
+                        check.name
+                    )?;
                 }
             }
         }
     }
     scalars.verdicts(None);
+    let mut spectra = Vec::new();
+    for spectrum in &scalars.four {
+        if let Some(result) = spectrum.report(crate::outcome::json())? {
+            spectra.push(result);
+        }
+    }
     if crate::outcome::json() {
         let values = scalars
             .values
@@ -2264,9 +2293,14 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             .map(|(name, v)| format!("{}:{}", crate::quoted(name), crate::json_number(*v)))
             .collect::<Vec<_>>()
             .join(",");
+        let four = if spectra.is_empty() {
+            String::new()
+        } else {
+            format!(r#","four":[{}]"#, spectra.join(","))
+        };
         writeln!(
             crate::outcome::stdout(),
-            r#"{{"runs":[{{"results":{{{values}}}}}]}}"#
+            r#"{{"runs":[{{"results":{{{values}}}{four}}}]}}"#
         )?;
         Ok(())
     } else {
@@ -2364,6 +2398,11 @@ pub(crate) struct Session {
 
 impl Session {
     pub(crate) fn new(flags: &Flags, mut map: Map, end: f64, clock: Clock) -> Result<Self> {
+        if flags.contains_key("--verify-timing")
+            && (map.timing.is_empty() || map.timing_max_step.is_none())
+        {
+            return Err("--verify-timing requires checks and structure.timing_max_step_ps".into());
+        }
         let mode = match flags.get("--mode").map(String::as_str).unwrap_or("event") {
             "event" => Mode::Event,
             "sampled" => Mode::Sampled,
@@ -2433,6 +2472,11 @@ impl Session {
 
     pub(crate) fn for_decks(&self, decks: &mut [(String, LoadedDeck)]) -> Result<Self> {
         let (end, snapshots) = prepare_decks(decks, &self.map)?;
+        if decks.iter().any(|(_, deck)| !deck.four.is_empty()) {
+            return Err(crate::outcome::input(
+                ".four is unsupported in scalar-only cosim trials",
+            ));
+        }
         let mut session = self.clone();
         session.snapshots = snapshots.into();
         if session.end != end {
@@ -2684,10 +2728,10 @@ impl Session {
             fs::write(&package, source)?;
             sources.push(package.as_path());
         }
-        let dut = dir.0.join("dut.sv");
-        if let Some((index, text)) = lowered {
+        for (&index, text) in lowered {
+            let dut = dir.0.join(format!("dut-{index}.sv"));
             fs::write(&dut, text)?;
-            files[*index] = dut;
+            files[index] = dut;
         }
         sources.extend(files.iter().map(PathBuf::as_path));
         sources.push(&wrapper);
@@ -2760,6 +2804,39 @@ impl Session {
         result.unresolved(start..result.values.len());
         Ok(result)
     }
+
+    /// Refine this corner's accepted mesh without replacing its scalars or hashes.
+    pub(crate) fn verify_timing(
+        &self,
+        decks: &[(String, LoadedDeck)],
+        flags: &Flags,
+        runner: &PreparedSv,
+        coarse: &mut TrialResult,
+    ) -> Result<()> {
+        let trial = self.bind_with_steps(decks, flags, false, 0, Some(&coarse.max_steps), None)?;
+        let reference = self.run(runner, trial, None)?;
+        // The same bound map emits timing limits in declaration order on both runs.
+        if coarse.timing_count != reference.timing_count {
+            return Err("timing check count changed at half step".into());
+        }
+        for (check, other) in coarse.checks.iter_mut().zip(reference.timing_checks()) {
+            if check.name != other.name || check.kind != other.kind {
+                return Err(format!("missing timing check {} at half step", check.name).into());
+            }
+            if let Some((a, b)) = check.margin.zip(other.margin) {
+                let uncertainty = (a - b).abs();
+                check.uncertainty = Some(uncertainty);
+                if a.abs() <= uncertainty {
+                    check.exit = crate::Exit::Inconclusive;
+                    check.reason = Some("slack within timing uncertainty".into());
+                }
+            } else if check.margin != other.margin || check.exit != other.exit {
+                check.exit = crate::Exit::Inconclusive;
+                check.reason = Some("capture changed at half step".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 enum RecordingMode {
@@ -2815,7 +2892,10 @@ impl CliRecording {
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct TrialResult {
+    pub unresolved_scalars: bool,
     max_steps: Vec<f64>,
+    timing_count: usize,
+    four: Vec<crate::four::Spectrum>,
     pub checks: Vec<crate::outcome::Check>,
     pub counters: Option<PhaseCounters>,
     jitter: Option<jitter::Statistics>,
@@ -2825,13 +2905,18 @@ pub(crate) struct TrialResult {
 }
 
 impl TrialResult {
+    pub(crate) fn timing_checks(&self) -> &[crate::outcome::Check] {
+        &self.checks[..self.timing_count]
+    }
+
     pub(crate) fn verdicts(&self, point: Option<usize>) {
         for mut check in self.checks.iter().cloned() {
             check.point = point;
             if check.exit != crate::Exit::Ok {
+                let prefix = point.map_or_else(String::new, |p| format!("cosim sweep point {p}: "));
                 let _ = writeln!(
                     std::io::stderr(),
-                    "{}: {}{}",
+                    "{prefix}{}: {}{}",
                     check.name,
                     check.exit.status(true),
                     if check.binding { "" } else { " (report only)" }
@@ -2843,6 +2928,7 @@ impl TrialResult {
     fn unresolved(&mut self, range: std::ops::Range<usize>) {
         for (name, value) in &self.values[range] {
             if value.is_none() {
+                self.unresolved_scalars = true;
                 self.checks.push(crate::outcome::Check::new(
                     name,
                     "measurement",
@@ -2860,6 +2946,16 @@ pub(crate) struct Trial<'a> {
     circuit: Circuit<'a>,
     key: String,
     replay: Option<checkpoint::Replay>,
+}
+
+impl Trial<'_> {
+    pub(crate) fn uncertainty_labels(&self) -> impl Iterator<Item = String> + '_ {
+        self.circuit
+            .scalars
+            .timing
+            .iter()
+            .flat_map(timing::Check::uncertainty_labels)
+    }
 }
 
 impl Session {
@@ -2903,6 +2999,11 @@ impl Session {
         let mut inputs = Vec::new();
         let mut keys = Vec::new();
         for (name, deck) in decks {
+            if (save || replay.is_some()) && !deck.four.is_empty() {
+                return Err(crate::outcome::input(
+                    ".four is unsupported with cosim checkpoints or incremental replay",
+                ));
+            }
             let mut config = configure(deck, flags, end)?;
             if let Some(cap) = map.timing_max_step {
                 config.max_step = config.max_step.min(cap);
@@ -2921,9 +3022,7 @@ impl Session {
                     );
                 }
             }
-            config.white_noise_seed = config
-                .white_noise_seed
-                .map(|base| crate::sim::noise::trial_seed(base, run));
+            crate::sim::noise::seed_trial(&mut config, run);
             if named_islands {
                 config.white_noise_seed = config
                     .white_noise_seed
@@ -3076,11 +3175,17 @@ fn exchange(
     };
     let mut discard = std::io::sink();
     let mut stdout = crate::outcome::stdout();
+    let mut stderr = std::io::stderr();
     // Keep each attempt private so a divergent replay cannot leak output
     // into the retry, and a failed cold check never reports staged hashes.
     let mut staged = Vec::new();
     let out: &mut dyn Write = match recording.as_ref().map(|r| &r.mode) {
-        Some(RecordingMode::Stage(Some(_))) if !crate::outcome::json() => &mut staged,
+        Some(RecordingMode::Stage(Some(_))) => &mut staged,
+        // Only the scalar report belongs in the JSON command body. DUT
+        // bytes and optional island/profile reports can have any syntax.
+        Some(RecordingMode::Publish | RecordingMode::Stage(None)) if crate::outcome::json() => {
+            &mut stderr
+        }
         Some(RecordingMode::Publish | RecordingMode::Stage(_)) => &mut stdout,
         Some(RecordingMode::Verify) | None => &mut discard,
     };
@@ -3105,6 +3210,7 @@ fn exchange(
     // then match that exact tick. None denotes the final ACK.
     let mut allowed = Some(0..=0);
     let mut awaiting_drives = false;
+    let mut awaiting_cut_obs = false;
     let uniform = (!adaptive).then_some(period);
     if circuit.producers.len() > 1 {
         if let Some(period) = uniform {
@@ -3160,6 +3266,7 @@ fn exchange(
     let mut need_canary = map.udn != 0 && !session.vpi;
     let mut answer = String::with_capacity(map.input_width().max(21));
     let mut xezim_revision = false;
+    let mut messages = pipe::DutMessages::new(runner, scalar_only);
     // Incremental mode may discard a mismatched journal and retry cold.
     // A transport failure during the same replay must remain fatal.
     let divergence =
@@ -3210,6 +3317,7 @@ fn exchange(
                 b"\r\n" if whole_line => b"\r\n",
                 _ => {
                     out.write_all(bytes)?;
+                    messages.observe(bytes)?;
                     b""
                 }
             };
@@ -3231,7 +3339,14 @@ fn exchange(
         }
         if let Some(obs) = line.strip_prefix("ZAMS_COSIM_OBS ") {
             pending_blank = b"";
-            return observations.frame(obs, quantum.fs());
+            observations.frame(obs, quantum.fs())?;
+            if awaiting_cut_obs {
+                return Err(held::Detached.into());
+            }
+            return Ok(());
+        }
+        if awaiting_cut_obs {
+            return Err("missing final OBS frame".into());
         }
         if line.starts_with("ZAMS_COSIM_RUNNER_") {
             if handshake == 0 && line == offer {
@@ -3431,9 +3546,11 @@ fn exchange(
                 profile.switch(Phase::GridSealRecord);
                 let drift = ac_stb::drift(&circuit, SvTick(tick))?;
                 peak_history = peak_history.max(circuit.bridge.solver().max_history_len());
-                if let Some((row, events)) = interval.take() {
-                    circuit.commit_interval(SvTick(tick), &events, row, wave.as_mut(), uniform)?;
-                }
+                let before = if let Some((row, events)) = interval.take() {
+                    circuit.commit_interval(SvTick(tick), &events, row, wave.as_mut(), uniform)?
+                } else {
+                    None
+                };
                 circuit.seal(SvTick(tick))?;
                 circuit.check_feedback(SvTick(tick), &result)?;
                 if let Some(drift) = drift {
@@ -3441,7 +3558,7 @@ fn exchange(
                 }
                 if adaptive || tick.is_multiple_of(period) || tick == stop.0 {
                     if let Some(wave) = &mut wave {
-                        circuit.record(wave, mode)?;
+                        circuit.record(wave, mode, before)?;
                     }
                 }
                 result.deliver_next
@@ -3450,6 +3567,12 @@ fn exchange(
                 replay = None;
                 allowed = None;
                 ipc_exchanges += 1;
+                // The SV strobe precedes OBS, while DPI sends OBS first.
+                // Drain the cut's observation without granting another tick.
+                if observations.pending() {
+                    awaiting_cut_obs = true;
+                    return Ok(());
+                }
                 return Err(held::Detached.into());
             }
             let staged = save
@@ -3620,6 +3743,10 @@ fn exchange(
     } else {
         let drive_width = width(&map.d2a);
         let mut renewal = String::with_capacity(40);
+        // Keep stdin open until the peer has stopped at the cut. In
+        // particular, a DPI peer waiting for a grant treats EOF as a
+        // truncated reply. Sending a grant would run HDL past the cut.
+        let mut held_reply = None;
         pipe::exchange(runner, scalar_only, session, limit, |output, reply| {
             if external
                 && !matches!(&output,PeerOutput::Line(line) if line.starts_with("ZAMS_COSIM_OBS "))
@@ -3631,7 +3758,11 @@ fn exchange(
                     map.capture.is_some(),
                 )?;
             }
-            handle(output, reply)?;
+            handle(output, reply).inspect_err(|error| {
+                if error.is::<held::Detached>() {
+                    held_reply = reply.take();
+                }
+            })?;
             while let Some(tick) = pending_renewal.take() {
                 renewal.clear();
                 writeln!(renewal, "ZAMS_COSIM {tick} RENEW")?;
@@ -3640,6 +3771,9 @@ fn exchange(
             Ok(())
         })
     };
+    if result.is_err() {
+        messages.report_failure();
+    }
     let result = match result {
         Err(e) if e.is::<held::Detached>() => {
             held::advance(session, &mut circuit, wave.as_mut(), &mut log)
@@ -3696,6 +3830,12 @@ fn exchange(
             .iter()
             .flat_map(|t| t.verdicts(quantum))
             .collect();
+        let timing_count = checks.len();
+        // Timing columns include unrequested limits and quiet captures.
+        // Only the check verdict can distinguish them from unfinished checks.
+        let unresolved_scalars = checks
+            .iter()
+            .any(|c| c.binding && c.exit == crate::Exit::Inconclusive);
         circuit.power.report(&mut checks, map.report_only, out)?;
         if let Some(snapshots) = circuit.ac_stb.take().filter(|_| recording.is_some()) {
             snapshots.report(&mut checks, out)?;
@@ -3715,8 +3855,23 @@ fn exchange(
             check.reason = Some("more than 65536 raw observations in a frame".into());
             checks.push(check);
         }
+        let mut four = Vec::new();
+        if !floor_only {
+            for ((island, _), readings) in
+                decks.iter().zip(std::mem::take(&mut circuit.scalars.four))
+            {
+                for reading in readings {
+                    let mut spectrum = reading.finish_committed()?;
+                    spectrum.label = qualified(island, &spectrum.label);
+                    four.push(spectrum);
+                }
+            }
+        }
         let mut scalars = TrialResult {
+            unresolved_scalars,
             max_steps: std::mem::take(&mut circuit.scalars.max_steps),
+            timing_count,
+            four,
             checks,
             counters: starts.map(|starts| {
                 let mut counts = PhaseCounters::default();
@@ -3818,6 +3973,9 @@ fn exchange(
             "event_log_hash",
             crate::quoted(&format!("{:016x}", scalars.event_hash)),
         );
+        if let RecordingMode::Stage(Some(buffer)) = &mut recording.mode {
+            *buffer = staged;
+        }
         return Ok(scalars);
     }
     if map.udn != 0 {

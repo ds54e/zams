@@ -479,7 +479,8 @@ impl BoundLayout {
 pub(super) fn mos_wrapper(lines: &[&SpiceLine]) -> bool {
     let mut mos = false;
     for line in lines {
-        let cmd = normalize_noise(split(&line.text).0);
+        let (cmd, args) = split(&line.text);
+        let cmd = SpiceTemplate::spice_card_name(cmd, args);
         if cmd.starts_with(['m', 'M', 'n', 'N']) {
             mos = true;
         } else if !cmd.eq_ignore_ascii_case(".model") {
@@ -498,10 +499,13 @@ impl Expansion<'_> {
         definition: &mut Vec<SpiceLine>,
     ) -> Result<Option<f64>> {
         let caller = scope.path.rsplit_once('.').map_or("", |(parent, _)| parent);
+        // Instance edits are path-specific and cannot share a rendered body.
         if self.model_cache.is_none()
+            || self.device_edits.is_some()
             || !scope.view_path.is_empty()
             || self.pins.is_some()
             || !scope.alter_targets.is_empty()
+            || !scope.free_args.is_empty()
             || !child.children.is_empty()
             || child.used_random_draw
         {
@@ -756,10 +760,22 @@ Q3 c b 0 0 dut m=2",
         assert_eq!(q1["$mfactor"], 3.);
         assert!(!q1.contains_key("m"));
         let q2 = params("x1.nq2")?;
-        assert_eq!((q2["$mfactor"], q2["m"]), (6., 2.));
+        // Local area, explicit copies and inherited copies each enter once.
+        assert_eq!(q2["$mfactor"], 2. * 2. * 3.);
+        assert!(!q2.contains_key("m"));
         let q3 = params("nq3")?;
         assert_eq!(q3["m"], 2.);
         assert!(!q3.contains_key("$mfactor"));
+        // An invalid area must not be hidden by a second negative factor.
+        std::fs::write(
+            &path,
+            "VBIC\n.model dut npn level=9\nQ1 c b 0 0 dut area=-2 m=-2",
+        )?;
+        let error = elaborate(&path).expect_err("negative area").to_string();
+        assert!(
+            error.contains("VBIC area must be finite and positive"),
+            "{error}"
+        );
         Ok(())
     }
 

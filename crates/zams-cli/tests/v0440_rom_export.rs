@@ -304,7 +304,12 @@ fn worker_count_and_output_names_do_not_change_any_bytes() {
             serial.1 == parallel.1,
             "Touchstone differs at {workers} workers"
         );
-        assert_eq!(serial.2, parallel.2);
+        // Only the two requested artifact paths vary between certificates.
+        let expected = serial
+            .2
+            .replace("bus1.subckt", &format!("bus{workers}.subckt"))
+            .replace("bus1.s4p", &format!("bus{workers}.s4p"));
+        assert_eq!(expected, parallel.2);
     }
 }
 

@@ -2,6 +2,7 @@
 use super::{number, vcd, Result};
 use crate::{outcome, quoted, wave::raw::Destination, Exit};
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     io::{BufRead, BufReader, Write},
     path::Path,
@@ -248,12 +249,18 @@ pub(super) fn query(mut args: impl Iterator<Item = String>) -> Result<()> {
                 // Both vectors have the same width, including leading zeroes.
                 Some(old.cmp(&value))
             } else {
-                None
+                // Scalar four-state edges include departure from a known
+                // level and arrival at a known level. X to Z is neither.
+                match (old.as_str(), value.as_str()) {
+                    ("0", "x" | "z") | ("x" | "z", "1") => Some(Ordering::Less),
+                    ("1", "x" | "z") | ("x" | "z", "0") => Some(Ordering::Greater),
+                    _ => None,
+                }
             };
             let wanted = if edge == "rising" {
-                std::cmp::Ordering::Less
+                Ordering::Less
             } else {
-                std::cmp::Ordering::Greater
+                Ordering::Greater
             };
             if order != Some(wanted) {
                 continue;
@@ -275,7 +282,7 @@ pub(super) fn query(mut args: impl Iterator<Item = String>) -> Result<()> {
             name.clone()
         };
         writeln!(csv, "{time:.17e},{source},{field},{old},{value}").map_err(outcome::output)?;
-        if json && count < 20 {
+        if json && count < crate::machine::PREVIEW_ROWS {
             let old = if old.is_empty() {
                 "null".into()
             } else {

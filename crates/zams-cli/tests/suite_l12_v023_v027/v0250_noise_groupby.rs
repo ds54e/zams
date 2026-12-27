@@ -162,15 +162,21 @@ r1 in out 1k
 r2 out 0 1k
 .ends",
     );
-    for (flag, path, owner) in [
-        ("--parasitics", "rc.spef", "b"),
-        ("--dspf", "foo.dspf", "out"),
+    for (flag, path, owners) in [
+        ("--parasitics", "rc.spef", &["b"][..]),
+        ("--dspf", "foo.dspf", &["xa.out", "xb.out"]),
     ] {
         let out = c.run(&["noise", "d.sp", flag, path, "--group-by", "net"], 0);
         let groups = out["summary"]["groups"].array();
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[1]["group"].string(), owner);
-        assert!(groups[1]["integrated_psd"].number() > 0.);
+        assert_eq!(groups.len(), 1 + owners.len());
+        assert_eq!(groups[0]["group"].string(), "(devices)");
+        for &owner in owners {
+            let group = groups
+                .iter()
+                .find(|g| g["group"].string() == owner)
+                .unwrap();
+            assert!(group["integrated_psd"].number() > 0.);
+        }
     }
 }
 
@@ -234,7 +240,7 @@ r2 out 0 1k
     let out = c.run(&["noise", "d.sp", "--group-by", "net"], 0);
     let groups = out["summary"]["groups"].array();
     assert_eq!(groups.len(), 3);
-    for net in ["in", "out"] {
+    for net in ["xb.in", "xa.out"] {
         let group = groups.iter().find(|g| g["group"].string() == net).unwrap();
         assert!(group["integrated_psd"].number() > 0.);
     }
@@ -246,8 +252,8 @@ r2 out 0 1k
     for group in isolated["summary"]["groups"].array() {
         let power = group["integrated_psd"].number();
         match group["group"].string() {
-            "out" => assert_eq!(power, 0.),
-            "in" => assert!(power > 0.),
+            "xa.out" => assert_eq!(power, 0.),
+            "xb.in" => assert!(power > 0.),
             _ => (),
         }
     }
@@ -255,4 +261,51 @@ r2 out 0 1k
     let groups = public["summary"]["groups"].array();
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0]["group"].string(), "foo");
+}
+
+#[test]
+fn repeated_stitched_net_names_keep_each_instances_noise() {
+    let deck = include_str!("../../../../tests/fixtures/issues/1322/cells.sp");
+    let c = Case::new(deck);
+    c.write(
+        "wire.dspf",
+        include_str!("../../../../tests/fixtures/issues/1322/wire.dspf"),
+    );
+    let base = [
+        "noise", "d.sp", "--probe", "v(out)", "--source", "v1", "--start", "1k",
+    ];
+    let total = rows(&c.run(&base, 0))[0].at(1);
+    let grouped = [&base[..], &["--group-by", "net"]].concat();
+    let check = |args: &[&str]| {
+        let report = c.run(args, 0);
+        let groups = rows(&report);
+        assert_eq!(groups.len(), 5);
+        assert!(groups.iter().all(|row| row.at(1) == total));
+        let power = |net| {
+            groups
+                .iter()
+                .find(|row| row.array()[4].string() == net)
+                .unwrap()
+                .at(5)
+        };
+        // The second output reaches the probe with 0.1 times the voltage gain.
+        assert!((power("x1.b") / 1.55401e-18 - 1.).abs() < 1e-5);
+        assert!((power("x1.b") / power("x2.b") - 100.).abs() < 1e-8);
+        assert!((power("x1.a") / power("x2.a") - 100.).abs() < 1e-8);
+        assert!((groups.iter().map(|g| g.at(5)).sum::<f64>() - total).abs() < total * 1e-14);
+    };
+    check(&grouped);
+    let include = ".dspf_include \"wire.dspf\" cell=cell";
+    c.write("d.sp", &deck.replace(include, ""));
+    check(&[&grouped[..], &["--dspf", "wire.dspf"]].concat());
+    c.write(
+        "d.sp",
+        &deck.replace(include, &format!("{include} inst=x1\n{include} inst=x2")),
+    );
+    check(&grouped);
+    c.write("d.sp", &deck.replace("X1 in", "X.1 in"));
+    let dotted = c.run(&grouped, 0);
+    assert!(rows(&dotted)
+        .iter()
+        .any(|row| row.array()[4].string() == "x%2e1.b"));
 }

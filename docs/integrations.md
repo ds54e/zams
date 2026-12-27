@@ -58,6 +58,8 @@ For MOS1, BSIM and PSP devices, look for `i(@m1[id])`, `i(@m1[ig])`,
 prefix, for example `i(@m.x1.xm1.msky130_fd_pr__nfet_01v8[id])`.
 An explicit save of the same current adds only one column.
 
+Spectre `options currents=all` includes the same four MOS1 terminal currents in operating-point and DC sweep output. Use `save M1:d` or `save M1:1` to select the drain. Transient device saves include only the instantaneous drain current because the other terminal currents require charge history.
+
 A shared Xschem `.save` file can also request device outputs such as
 `@m1[gm]` in transient and AC plots. AC includes the DC operating point
 with zero imaginary part. Use `zams sim --netlist circuit.sp --raw-out x.raw`
@@ -80,6 +82,11 @@ MOS1 reports polarity-normalized terminal currents and `vgs`, `vds` and
 `vbs` as in ngspice. Its signed `vth` and `vdsat` include temperature and
 body bias.
 
+PSP103 uses the same polarity convention for saved `id` and `is`. These
+follow the drain and source pins in the netlist. Direct requests for `ide`
+and `ise` return the model's active drain and source values. When `sdint`
+is negative, the model has interchanged those terminals.
+
 For SPICE level 1 cards, the CLI uses Meyer differential gate capacitances
 when the model specifies `tox`. Overlap capacitances are additive. The
 explicit `cox` extension retains the Ward–Dutton charge model. Rust callers
@@ -95,8 +102,10 @@ With `.tran ... uic`, the first backward Euler step uses the average of
 the Meyer capacitances at the declared and solved biases. This accounts
 for charge transferred by ideal voltage sources at startup. When both
 `cgdo` and `cgso` are zero, transient analysis uses a numerical drain-source
-capacitance of one millionth of the total oxide capacitance to keep an
-unloaded drain solvable at pinch-off. AC uses the original partition.
+capacitance to keep the drain solvable at pinch-off. It is 50 parts per
+million of the total oxide capacitance when the drain has no linear path,
+linear storage or MOS1 gate load. Other drains use one part per million.
+AC uses the original partition.
 
 The Zams extension `@m1[region]` uses **0** for cutoff, **1** for linear,
 **2** for saturation and **3** for subthreshold. Below threshold, positive

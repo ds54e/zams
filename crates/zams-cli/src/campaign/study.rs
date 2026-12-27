@@ -403,6 +403,7 @@ fn prepare<'a>(
     let location = Location {
         corner: b.corner.name.clone(),
         temperature,
+        probe_temp: dc_probe_temperature(&plans[0], index)?,
         overrides,
         files: fp.input_hashes().to_vec(),
         libraries: libraries.len(),

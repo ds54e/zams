@@ -220,6 +220,352 @@ fn assertions_require_a_transient_in_op_dc_and_compat_813() {
 }
 
 #[test]
+fn waveform_limits_keep_the_dc_operating_point_1204() {
+    let b = Bench::new(
+        ".param code=0
+.subckt dv i o
+R1 i o {1k+code*100}
+R2 o 0 1k
+.ends
+V1 in 0 DC 1 AC 1 PULSE(1 2 1n 0.1n 0.1n 20n 40n)
+Xdut in o dv
+.tran 0.1n 10n
+.assert v(o) max=0.6",
+    );
+    b.write("trim.json", r#"{"deck":"a.sp","analysis":"op","probe":"v(o)","code_param":"code","code_min":0,"code_max":3,"target":0.5,"tol":0.01}"#);
+    b.write("faults.json", r#"{"deck":"a.sp","analysis":"op","probe":"v(o)","detect_delta":0.1,"faults":[{"name":"s","kind":"short_to_gnd","node":"o"}]}"#);
+    b.write("study.json", r#"{"schema":"zams.study/1","seed":1,"runs":2,"variation":"all","dut":"xdut","corners":[],"temps":[27],"sets":{},
+        "tests":[{"name":"bias","analysis":"dc","netlist":"a.sp","capture":["v(o)"],"calc":[]}],
+        "specs":[{"name":"positive","test":"bias","calc":"v(o)","min":0}]}"#);
+    for args in [
+        &["sim", "a.sp", "--probe", "v(o)"][..],
+        &["op", "a.sp"],
+        &["dc", "a.sp", "--probe", "v(o)"],
+        &["ac", "a.sp", "--probe", "v(o)", "--start", "1k"],
+        &[
+            "noise", "a.sp", "--probe", "v(o)", "--source", "V1", "--start", "1k",
+        ],
+        &[
+            "mc",
+            "a.sp",
+            "--analysis",
+            "op",
+            "--runs",
+            "2",
+            "--probe",
+            "v(o)",
+        ],
+        &[
+            "mc",
+            "a.sp",
+            "--analysis",
+            "dc",
+            "--runs",
+            "2",
+            "--probe",
+            "v(o)",
+        ],
+        &["study", "trim", "trim.json"],
+        &["study", "faults", "faults.json"],
+        &["study", "run", "study.json", "--out", "res"],
+    ] {
+        let (_, err) = b.run(args, 1);
+        assert!(err.contains("a.sp:10: .assert violated"), "{args:?} {err}");
+    }
+
+    // The bias alone would exceed the limit. The pulse stays below it.
+    let deck = b.read("a.sp");
+    b.write(
+        "a.sp",
+        &deck.replace("DC 1 AC 1 PULSE(1 2", "DC 5 AC 1 PULSE(0 1"),
+    );
+    let (csv, _) = b.run(&["dc", "a.sp", "--probe", "v(o)"], 0);
+    assert_eq!(csv, "v(o)\n2.5\n");
+    let (csv, _) = b.run(&["ac", "a.sp", "--probe", "v(o)", "--start", "1k"], 0);
+    assert!(csv.contains("1000,0.5,0,0.5,0"), "{csv}");
+
+    b.write("a.sp", &deck.replace(".tran", ".step V1 list 0 1\n.tran"));
+    let (csv, err) = b.run(&["dc", "a.sp", "--probe", "v(o)"], 1);
+    assert_eq!(csv, "v1,v(o)\n0,0\n1,0.5\n");
+    assert_eq!(err.matches(".assert violated").count(), 2, "{err}");
+}
+
+#[test]
+fn waveform_limits_follow_the_selected_source_1204() {
+    let b = Bench::new("");
+    b.write("drive.txt", "0 0\n1n 1\n");
+    for source in [
+        "V1 out 0 0 SIN(0 1 100meg)",
+        "V1 out 0 EXP(0 1 1n .1n 9n .1n) DC 0",
+        "V1 out 0 DC 0 PWL(0 0 1n 1)",
+        "V1 out 0 DC 0 PWL FILE=\"drive.txt\"",
+        "I1 0 out DC 0 PULSE(0 .5m 1n .1n .1n 20n 40n) m=2",
+    ] {
+        b.write(
+            "a.sp",
+            &format!("wave\n{source}\nR1 out 0 1k\n.tran .1n 10n\n.assert v(out) max=0.6\n.end\n"),
+        );
+        let (csv, err) = b.run(&["dc", "a.sp", "--probe", "v(out)"], 1);
+        assert_eq!(csv, "v(out)\n0\n");
+        assert!(err.contains(r#""violated":true"#), "{source}: {err}");
+    }
+}
+
+#[test]
+fn transient_noise_and_loop_search_enforce_limits_1236() {
+    let b = Bench::new(
+        "V1 in 0 PULSE(0 1 0 100p 100p 1u 2u) AC 1
+R1 in out 1k
+R2 out 0 1k
+C1 out 0 1p
+.assert v(out) max=0.1
+.tran 10p 5n
+.noise v(out) V1 dec 1 1k 10k",
+    );
+    let check = |args: &[&str]| {
+        let (text, err) = b.run(&[args, &["--json"]].concat(), 1);
+        assert!(err.contains(".assert violated"), "{err}");
+        let doc = json::parse(&text);
+        assert_eq!(doc["status"].string(), "FAIL");
+        let checks = doc["checks"].array();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0]["kind"].string(), "assert");
+        assert_eq!(checks[0]["status"].string(), "FAIL");
+        assert!(checks[0]["value"].number() > 0.49);
+    };
+    check(&["noise", "a.sp", "--probe", "v(out)", "--sample-phase", "4n"]);
+    check(&[
+        "noise",
+        "a.sp",
+        "--tdnoise",
+        "--probe",
+        "v(out)",
+        "--threshold",
+        ".25",
+        "--direction",
+        "rising",
+    ]);
+    b.write("a.sp", &b.read("a.sp").replace("max=0.1", "max=0.6"));
+    let (text, _) = b.run(
+        &[
+            "noise",
+            "a.sp",
+            "--probe",
+            "v(out)",
+            "--sample-phase",
+            "4n",
+            "--json",
+        ],
+        0,
+    );
+    assert_eq!(
+        json::parse(&text)["checks"].array()[0]["status"].string(),
+        "PASS"
+    );
+    b.write(
+        "loop.sp",
+        "loop
+Vin inp 0 DC 0 PULSE(0 1 5n 1n 1n 15u 30u)
+E1 x 0 inp fb 100
+R1 x y 1k
+Vx y fb 0
+C1 y 0 1n
+.assert v(fb) max=0.1
+.tran 10n 10u
+.stb Vx dec 10 1k 100meg
+.end",
+    );
+    check(&["stb", "loop.sp"]);
+    check(&["stb", "--loops", "--netlist", "loop.sp"]);
+}
+
+#[test]
+fn control_sweep_measurements_cannot_move_to_the_last_plot_862() {
+    for (kind, deck, first, second) in [
+        (
+            "dc",
+            "V1 a 0 0
+V2 b 0 0
+R1 a out 1k
+R2 b out 2k
+.control
+dc V1 0 1 0.5
+meas dc first find v(out) at=0.5
+dc V2 0 1 0.5
+meas dc second find v(out) at=0.5
+.endc",
+            1. / 3.,
+            1. / 6.,
+        ),
+        (
+            "ac",
+            "V1 a 0 AC 1
+R1 a out 1k
+C1 out 0 159.15494309p
+.control
+ac lin 3 1meg 3meg
+meas ac first max vm(out)
+ac lin 3 10meg 30meg
+meas ac second max vm(out)
+.endc",
+            1. / 2f64.sqrt(),
+            1. / 101f64.sqrt(),
+        ),
+    ] {
+        let b = Bench::new(deck);
+        for args in [&["a.sp"][..], &["-b", "a.sp"]] {
+            let (out, _) = b.run(args, 0);
+            for (name, value) in [("first", first), ("second", second)] {
+                let actual = scalar(&out, &format!("  .meas {name}"));
+                assert!((actual - value).abs() < 1e-8, "{out}");
+            }
+        }
+        let reject = |args: &[&str]| {
+            let (out, err) = b.run(args, 3);
+            assert!(out.is_empty() && !err.contains("first ="), "{out} {err}");
+            assert!(
+                err.contains(&format!("multiple .control {kind} sweeps")),
+                "{err}"
+            );
+        };
+        reject(&[kind, "a.sp", "--probe", "v(out)"]);
+        if kind == "dc" {
+            b.write(
+                "a.sp",
+                &b.read("a.sp")
+                    .replace("V1 a 0 0", ".param d=agauss(0,1u,1)\nV1 a 0 {d}"),
+            );
+        }
+        reject(&[
+            "mc",
+            "a.sp",
+            "--analysis",
+            kind,
+            "--runs",
+            "2",
+            "--seed",
+            "1",
+            "--probe",
+            "v(out)",
+        ]);
+    }
+
+    // The disabled block and the active AC sweep do not compete for the DC plot.
+    let b = Bench::new(
+        "V1 out 0 AC 1
+.if 0
+.control
+dc V1 0 1 0.5
+.endc
+.endif
+.control
+dc V1 0 2 1
+meas dc peak max v(out)
+ac lin 2 1k 2k
+.endc",
+    );
+    let (_, err) = b.run(&["dc", "a.sp", "--probe", "v(out)"], 0);
+    assert_eq!(scalar(&err, "peak"), 2.);
+}
+
+#[test]
+fn study_counts_binding_cosim_checks_once_per_trial_899() {
+    let b = Bench::new(
+        ".subckt load a b
+R1 a b 10k
+.ends
+Vdd vdd 0 1
+Vclk clk 0 PULSE(0 1 5n 0.1n 0.1n 4.9n 10n)
+Vd d 0 PULSE(0 1 4n 0.1n 0.1n 4.9n 10n)
+Xdut q 0 load
+.tran 20p 30n
+.meas tran qmax max v(q)",
+    );
+    let map = r#"{"schema_version":3,
+      "structure":{"settings":{"vdd":"vdd"},"timing_max_step_ps":20,
+        "ports":{"a2d":[{"port":"clk","node":"clk"},{"port":"d","node":"d"}],"d2a":[{"port":"q","node":"q"}]}},
+      "checks":{"setup_hold":[{"name":"cap","data":"d","clock":"clk","setup_ps":2000,"hold_ps":10}]}}"#;
+    b.dut(
+        "module dut(input wire clk, d, output reg q);
+  initial q = 0;
+  always @(posedge clk) q <= d;
+endmodule",
+        map,
+    );
+    let study = r#"{"schema":"zams.study/1","seed":1,"runs":2,"variation":"all","dut":"xdut","corners":[],"temps":[27],"sets":{},
+       "tests":[{"name":"t","netlist":"a.sp",
+         "analysis":{"kind":"cosim","top":"dut","connect":"map.json","sv":"dut.sv","digital_backend":"icarus"},
+         "capture":[{"name":"q","kind":"measure","probe":"qmax"}],"calc":[]}],
+       "specs":[{"name":"q high","test":"t","calc":"q","min":0.5}]}"#;
+    b.write("study.json", study);
+    let args = ["study", "run", "study.json", "--out", "res", "--json"];
+    for cmd in [
+        &args[..],
+        &[&args[..], &["--resume"]].concat(),
+        &["study", "report", "res", "--json"],
+    ] {
+        let (out, err) = b.run(cmd, 1);
+        let doc = json::parse(&out);
+        assert_eq!(doc["status"].string(), "FAIL");
+        for check in ["cap_physical_setup", "cap_wire_setup"] {
+            assert_eq!(err.matches(check).count(), 2, "{err}");
+        }
+        let report = json::parse(&b.read("res/report.json"));
+        let overall = &report["overall"];
+        assert_eq!(overall["joint_yield"].number(), 0.);
+        // The independent qmax measurement remains available.
+        assert_eq!(overall["specs"].array()[0]["passed"].number(), 2.);
+        let point = &report["points"].array()[0];
+        assert_eq!(point["solver_failed"].number(), 0.);
+        let checks = point["cosim_checks"].array();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0]["trials"].number(), 2.);
+        assert!(checks[0]["reason"].string().contains("cap_wire_setup"));
+    }
+
+    b.write(
+        "map.json",
+        &map.replace("\"name\":\"cap\"", "\"name\":\"cap\",\"report_only\":true"),
+    );
+    let (out, _) = b.run(&["study", "run", "study.json", "--out", "advisory"], 0);
+    assert_eq!(json::parse(&out)["overall"]["joint_yield"].number(), 1.);
+
+    b.write("map.json", map);
+    b.write(
+        "a.sp",
+        &b.read("a.sp")
+            .replace("PULSE(0 1 5n 0.1n 0.1n 4.9n 10n)", "0"),
+    );
+    b.write("study.json", &study.replace("0.5", "-1"));
+    let (out, err) = b.run(
+        &["study", "run", "study.json", "--out", "quiet", "--json"],
+        5,
+    );
+    let doc = json::parse(&out);
+    assert_eq!(doc["status"].string(), "INCONCLUSIVE");
+    assert_eq!(doc["summary"]["overall"]["joint_yield"].number(), 0.);
+    assert_eq!(
+        doc["summary"]["points"].array()[0]["unresolved"].number(),
+        2.
+    );
+    assert!(err.contains("cap_wire_setup: INCONCLUSIVE"), "{err}");
+    assert!(err.contains("no qualifying capture"), "{err}");
+
+    // A definite pulse-width violation takes priority over a missing clock.
+    b.write(
+        "map.json",
+        &map.replace(
+            r#""setup_hold":"#,
+            r#""pulse":[{"name":"wide","signal":"d","high_ps":7000,"low_ps":100}],"setup_hold":"#,
+        ),
+    );
+    let (out, err) = b.run(&["study", "run", "study.json", "--out", "mixed"], 1);
+    assert_eq!(json::parse(&out)["overall"]["joint_yield"].number(), 0.);
+    assert!(err.contains("cap_wire_setup: INCONCLUSIVE"), "{err}");
+    assert!(err.contains("wide_wire_high: FAIL"), "{err}");
+}
+
+#[test]
 fn campaign_persists_failed_assertions_and_high_sigma_counts_solved_trials_814() {
     let b = Bench::new(
         "V1 out 0 {agauss(1,0.1,1)}\nR1 out 0 1k\n.tran 1n 10n\n.assert v(out) max=1.15",
@@ -645,6 +991,19 @@ R1 out 0 1k
 #[cfg(unix)]
 fn packaged_names_win_on_path_with_unprefixed_fallback_829() {
     let b = logic();
+    // Sibling runners precede PATH. Keep both the built companions and
+    // the PATH stubs out of the directory containing the CLI.
+    let bin = b.0.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let zams = bin.join("zams");
+    // Keep the writable descriptor in the child so a concurrent fork
+    // cannot inherit it and make exec fail with ETXTBSY.
+    assert!(Command::new("cp")
+        .arg(env!("CARGO_BIN_EXE_zams"))
+        .arg(&zams)
+        .status()
+        .unwrap()
+        .success());
     for (backend, program, source) in [
         ("xezim", "xezim", "dut.sv"),
         ("veryl", "veryl-cosim", "dut.veryl"),
@@ -656,8 +1015,12 @@ fn packaged_names_win_on_path_with_unprefixed_fallback_829() {
                 &format!("#!/bin/sh\necho {name} > \"$PATH/selected\"\nexit 1\n"),
             )
             .unwrap();
-            let output = Command::new(env!("CARGO_BIN_EXE_zams"))
+            let output = Command::new(&zams)
                 .current_dir(&b.0)
+                .env_remove("ZAMS_DIGITAL_BIN")
+                .env_remove("ZAMS_VERYL_RUNNER")
+                .env_remove("ZAMS_SV_BIN")
+                .env_remove("XEZIM_BIN")
                 .env("PATH", &b.0)
                 .args([
                     "cosim",

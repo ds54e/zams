@@ -1,0 +1,9 @@
+*|DSPF 1.0
+.SUBCKT top out
+*|NET out 0
+*|I (R1:2 R1 2 O 0)
+*|I (D1:1 D1 1 I 0)
+*|I (R2:1 R2 1 I 0)
+Rlink R1:2 D1:1 1e-6
+Rm D1:1 R2:1 1
+.ENDS

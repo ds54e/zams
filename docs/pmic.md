@@ -11,6 +11,14 @@ zams stb --fra --period 1u --netlist scripts/pmic/feedback.sp --probe Vprobe --s
 zams study pmic scripts/pmic/study.json --threads 4 --json
 ```
 
+For `sim --fixed-clock` and `pss --poincare`, the default TR-BDF2 method
+subdivides a step when the estimated charge error at a discrete switch
+terminal exceeds tolerance. This can happen when a diode clamps a charged
+node faster than the gate drive changes. The clock period stays fixed.
+The `scaled_lte` column measures the error estimate for skipping cycles.
+It is zero on a single explicitly integrated cycle, even when the solver
+had to shorten steps within that cycle.
+
 ## Converter sensitivities
 
 Measure four cycles of the [smooth synchronous buck](../crates/zams-cli/examples/pmic_buck.sp) after startup.
@@ -88,6 +96,11 @@ increase it if numerical noise dominates.
 
 ## Event shooting
 
+If a converter changes conduction mode during startup, use `--startup 100u`
+with `stb --periodic` or `stb --fra --period T` to simulate the first 100 µs
+before shooting. The default is zero seconds. The first sweep frequency
+still comes from `--start` in Hz.
+
 Keep discontinuities away from the strobe. Resolve every dead-time gap and
 provide a freewheel path. Event shooting accepts simultaneous ideal clock
 edges. For two distinct state-dependent switch guards it checks the two
@@ -95,6 +108,12 @@ intermediate charge projections, guard rates and additivity of flow and
 output changes. An ambiguous order produces INCONCLUSIVE with a dead-time
 hint. A PAC drive that separates otherwise simultaneous clock edges can
 also require dead time.
+
+For circuits with linear charge storage, a capacitor can connect directly
+to an ideal supply or to either side of a zero-volt probe. At a switch event
+the solver uses the outgoing voltage slopes to recover the source currents.
+With nonlinear charge storage, a source constraint can still produce
+`singular jump projection`.
 
 The JSON Floquet check gives the modulus of the leading multiplier and
 records the signed complex value in `reason`. Growth beyond the mesh
@@ -134,6 +153,11 @@ Settling uses the last band entry and requires the final 10% of the
 observation window to be in regulation. Startup drop measures the largest
 decline from any earlier high. Foldback uses absolute current immediately
 before release. Recovery time starts at release.
+
+Startup and step tests grade circuit solutions at step boundaries and
+inside each step. The solver checks sinusoidal source extrema and uses
+interpolation to locate possible turning points, then solves for the
+values there. Reduce the maximum step to check convergence for narrow peaks.
 
 Use `v(p,n)*i(branch)` for product stress with `sim --soa`, `.soa` or
 `.assert`. Use a branch with the intended current orientation. The SOA

@@ -554,6 +554,11 @@ impl PassiveModel {
         // Beyond the last pole, bound the entire tail by the feedthrough
         // and the decreasing magnitudes of the individual pole terms.
         let direct = self.direct[0].abs() + self.direct[1].abs();
+        // With no poles this triangle bound covers every delay phase,
+        // including the unit-gain through at a lossless line's native Z.
+        if terms.is_empty() && direct <= 1. {
+            return Ok(());
+        }
         if direct >= 1. {
             return Err(failure());
         }

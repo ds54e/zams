@@ -51,8 +51,10 @@ Use --fund-band LO,HI to set the search band in Hz and --resonator Lm,Rm,Cm
 to name the series motional elements across the voltage probe.
 
 zams pss --pnoise --autonomous --netlist FILE --probe 'v(out)' --frequency DF[,DF...] [--top-k K]
-Autonomous PNoise reports SSB L(DF) in dBc/Hz at offsets in Hz, and full-band
-one-period RMS jitter sigma_dT in seconds (sqrt(c*T) without threshold noise). Devices are ranked by
+Autonomous PNoise reports SSB L(DF) in dBc/Hz at offsets in Hz and estimates
+one-period RMS jitter sigma_dT in seconds (sqrt(c*T) without threshold noise).
+Smooth shooting and HB use zero-offset phase sensitivity. Both warn about bias
+filtering and jitter error above the slowest transverse decay rate. Devices are ranked by
 their contributions to the integrated period variance (default K=5). coverage
 is the fraction of attributed variance shown. others_variance_s2 sums omitted
 devices (the full variance for totals alone). Zero variance has full coverage.
@@ -78,6 +80,8 @@ and --typed-vams FILE [--top MODULE] for a typed current law.
 Autonomous PSS finds a rising mid-swing crossing before the .tran stop time,
 then solves for the period using TR-BDF2. --start skips a startup prefix.
 A --period guess guides startup sampling and is refined from measured cycles.
+The .tran maximum step sizes the refined mesh (at least 256 intervals).
+Shooting rejects growing transverse Floquet modes.
 The waveform defaults to CSV on stdout. Frequency, peak-to-peak swing and amplitude
 (half the swing, in probe units) are on stderr.
 
@@ -158,6 +162,67 @@ fn center_currents(deck: &LoadedDeck, sim: &mut Simulator, output: Node) -> Resu
         *sim = Simulator::new(deck.finish_circuit(b)?, sim.config.clone(), vec![], true)?;
     }
     Ok(offset)
+}
+
+// On a driven orbit an ideal DC voltage constraint also fixes the voltage
+// in the homogeneous variational equations. Eliminate it from load laws
+// only for this analysis, and keep every possible small-signal drive live.
+pub(super) fn bind_fixed_load_controls(
+    deck: &mut LoadedDeck,
+    flags: &BTreeMap<String, String>,
+) -> Result<()> {
+    use crate::front::is_spice_ground;
+
+    if deck.extra.is_empty() {
+        return Ok(());
+    }
+    let Ok(drives) = flags
+        .get("--source")
+        .into_iter()
+        .chain(
+            deck.rf
+                .hb_readouts
+                .values()
+                .filter_map(|c| c.source.as_ref()),
+        )
+        .map(|s| deck.element_name(s))
+        .collect::<Result<Vec<_>>>()
+    else {
+        // Let the selected readout diagnose any unresolved source name.
+        return Ok(());
+    };
+    let mut fixed = BTreeMap::new();
+    for e in deck.elements().iter().filter(|e| e.kind == 'v') {
+        if drives.iter().any(|name| e.name.eq_ignore_ascii_case(name))
+            || e.ac.unwrap_or_default() != Complex64::default()
+            || deck.rf.pac_sources.contains_key(&e.name)
+        {
+            continue;
+        }
+        let Some(dc) = crate::deck::dc_source_value(&e.args) else {
+            continue;
+        };
+        let [p, n] = e.nodes.as_slice() else { continue };
+        if is_spice_ground(n) {
+            fixed.insert(p.clone(), dc);
+        } else if is_spice_ground(p) {
+            fixed.insert(n.clone(), -dc);
+        }
+    }
+    if fixed.is_empty() {
+        return Ok(());
+    }
+    let voltage = |name: &str| {
+        if is_spice_ground(name) {
+            Some(0.)
+        } else {
+            fixed.get(name).copied()
+        }
+    };
+    for (device, _) in &mut deck.extra {
+        device.bind_fixed_load(voltage)?;
+    }
+    Ok(())
 }
 
 pub(super) fn drive(
@@ -423,9 +488,11 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
                 crate::analysis::hb::period_estimate(&mut flags)?;
                 return crate::analysis::hb_pnoise(flags);
             }
+            let out = crate::result_output()?;
             let deck = load_deck(Path::new(get("--netlist")?), &flags)
                 .map_err(crate::outcome::input_source)?;
-            return crate::analysis::hb::pss(&deck, flags);
+            crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
+            return crate::analysis::hb::pss(&deck, flags, out);
         }
         Some("hb") if cmd == "pss" && !flags.contains_key("--period") => {
             return Err("pss --engine hb requires --autonomous or a forced nport --period".into());
@@ -459,14 +526,16 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         }
         return Err("harmonic balance options require --engine hb".into());
     }
+    let out = crate::result_output()?;
     if flags.contains_key("--autonomous") {
         if cmd == "pnoise" {
-            return phase_noise::run(&flags, crate::outcome::stdout());
+            return phase_noise::run(&flags, out);
         }
         let options = autonomous::Options::parse(&flags)?;
         let deck = load_transient_deck(Path::new(get("--netlist")?), &flags)
             .map_err(crate::outcome::input_source)?;
         require_dc_start(&deck, cmd)?;
+        crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
         let (orbit, output) = options.shoot(&deck).map_err(crate::outcome::execution)?;
         let swing = autonomous::swing(&orbit, output);
         writeln!(std::io::stderr(),
@@ -474,6 +543,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
             orbit.period, orbit.period.recip(), swing / 2., orbit.newton_iterations, orbit.closure_error
         )?;
         return write_pss(
+            out,
             &flags,
             options.probe.to_string(),
             orbit.samples().map(|(t, x)| (t, x[output.0])),
@@ -484,6 +554,8 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     let mut deck = load_forced_deck(Path::new(get("--netlist")?), &flags, cmd)
         .map_err(crate::outcome::input_source)?;
     require_dc_start(&deck, cmd)?;
+    crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
+    bind_fixed_load_controls(&mut deck, &flags)?;
     if !deck.nports.is_empty() {
         let k = deck.rf.hb.map_or(9, |(_, k)| k);
         flags
@@ -513,7 +585,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         crate::analysis::promote_pnoise_card(&mut deck);
         deck.line_domain = crate::mtline::Domain::Frequency;
         deck.base.frequency_lines = true;
-        return crate::analysis::line_pnoise(&deck, flags, period);
+        return crate::analysis::line_pnoise(&deck, flags, period, out);
     }
     if flags.contains_key("--top-k") && !flicker {
         return Err("--top-k requires autonomous or native-line PNoise".into());
@@ -583,7 +655,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
             response.strobe.im,
             response.error_estimate
         ));
-        return table.write(crate::outcome::stdout());
+        return table.write(out);
     }
     let orbit = shoot(&sim, period, &flags, &resistances).map_err(crate::outcome::execution)?;
     orbit.require_stable()?;
@@ -603,6 +675,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     }
     if cmd == "pss" {
         return write_pss(
+            out,
             &flags,
             probe.trim().to_ascii_lowercase().replace(' ', ""),
             orbit
@@ -680,10 +753,11 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
             }
         }
     }
-    table.write(crate::outcome::stdout())
+    table.write(out)
 }
 
 pub(crate) fn write_pss(
+    out: impl std::io::Write,
     flags: &BTreeMap<String, String>,
     label: String,
     samples: impl Iterator<Item = (f64, f64)>,
@@ -699,7 +773,7 @@ pub(crate) fn write_pss(
     for (time, value) in samples {
         table.row_fmt(format_args!("{time:.15e},{value:.15e}"));
     }
-    table.write(crate::outcome::stdout())
+    table.write(out)
 }
 
 pub(super) fn shooting_workers(flags: &BTreeMap<String, String>) -> Result<usize> {
@@ -872,11 +946,13 @@ fn event_pss(flags: &BTreeMap<String, String>, pnoise: bool) -> Result<()> {
             .then_some((GuardId::Switch(0), Logic::High))
     };
     let period = forced_period(flags.get("--period").ok_or("missing --period")?)?;
+    let mut out = crate::result_output()?;
     let deck = load_transient_deck(
         Path::new(flags.get("--netlist").ok_or("missing --netlist")?),
         flags,
     )
     .map_err(crate::outcome::input)?;
+    crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
     let mut config = forced_config(&deck, period, flags)?;
     // A hysteretic converter may have no DC switch word. The first
     // section landing establishes its post-jump state before shooting.
@@ -899,6 +975,7 @@ fn event_pss(flags: &BTreeMap<String, String>, pnoise: bool) -> Result<()> {
         .map_err(crate::outcome::execution)?;
     if hybrid {
         return hybrid::run(
+            out,
             &deck,
             flags,
             pnoise,
@@ -930,7 +1007,7 @@ fn event_pss(flags: &BTreeMap<String, String>, pnoise: bool) -> Result<()> {
         );
         let mut table = crate::analysis::Table::for_flags(flags)?;
         if !table.json {
-            writeln!(crate::outcome::stdout(),"# positive into electrical terminals, flow_j=sum_k integral(v_k f_k dt), charge_j=sum_k integral(v_k dq_k), total_j=flow_j+charge_j, avg_w=total_j/period_s")?;
+            writeln!(out,"# positive into electrical terminals, flow_j=sum_k integral(v_k f_k dt), charge_j=sum_k integral(v_k dq_k), total_j=flow_j+charge_j, avg_w=total_j/period_s")?;
         }
         table.columns(["instance", "flow_j", "charge_j", "total_j", "avg_w"].map(String::from))?;
         for row in a.rows {
@@ -945,12 +1022,13 @@ fn event_pss(flags: &BTreeMap<String, String>, pnoise: bool) -> Result<()> {
                 row.flow_j, row.charge_j, row.total_j, row.avg_w
             ));
         }
-        table.write(crate::outcome::stdout())
+        table.write(out)
     } else {
         let probe = flags.get("--probe").ok_or("missing --probe")?;
         let pair = deck.resolve_pair(probe, &sim.circuit)?;
         let start = orbit.coarse.samples().next().unwrap().0;
         write_pss(
+            out,
             flags,
             probe.clone(),
             orbit

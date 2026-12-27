@@ -299,3 +299,56 @@ fn rejects_unresolved_oscillation_and_duplicate_voltages() {
         .unwrap();
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("monotone"));
 }
+
+#[test]
+fn issue_974_pss_corner_diagnostics_preserve_input_solver_and_usage_codes() {
+    let dir = Bench(crate::test_dir::create("pss-exit"));
+    for (name, body) in [
+        ("bad", "R1 c"),
+        ("sing", "V2 c 0 2\nR1 c 0 1k"),
+        ("dead", "Rc c 0 1k\nL1 t 0 1u\nC1 t 0 1n\nR1 t 0 1k"),
+    ] {
+        fs::write(
+            dir.0.join(format!("{name}.sp")),
+            format!("corner\nVctrl c 0 1\n{body}\n.tran 1n 10u\n.end\n"),
+        )
+        .unwrap();
+    }
+    for engine in [&[][..], &["--engine", "hb", "--trim", "vcxo"]] {
+        for (name, volts, code, diagnostic) in [
+            ("absent", "1,1", 2, "USAGE"),
+            ("absent", "1,2", 3, "INPUT"),
+            ("bad", "1,2", 3, "INPUT"),
+            ("sing", "1,2", 4, "EXECUTION"),
+            ("dead", "1,2", 4, "EXECUTION"),
+        ] {
+            let out = cli(&dir.0)
+                .args([
+                    "study",
+                    "pss",
+                    "--corner",
+                    &format!("a={name}.sp"),
+                    "--probe",
+                    if name == "dead" { "v(t)" } else { "v(c)" },
+                    "--vctrl",
+                    volts,
+                    "--period",
+                    "200n",
+                    "--json",
+                ])
+                .args(engine)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(code), "{out:?}");
+            let json = crate::json::parse(std::str::from_utf8(&out.stdout).unwrap());
+            assert_eq!(json["exit_code"].number(), f64::from(code));
+            let error = &json["diagnostics"].array()[0];
+            assert_eq!(error["code"].string(), diagnostic);
+            let message = error["message"].string();
+            assert!(message.contains("corner a"), "{message}");
+            if code == 4 {
+                assert!(message.contains("Vctrl=1 V"), "{message}");
+            }
+        }
+    }
+}

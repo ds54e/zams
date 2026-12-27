@@ -210,6 +210,43 @@ impl Jfet {
         (c.gain * c.shape, c.gm, c.gd)
     }
 
+    pub(crate) fn point(
+        &self,
+        mut pins: [f64; 3],
+        caps: crate::TerminalCaps,
+    ) -> crate::DevicePoint {
+        // Use the conducting orientation for both derivatives. The charge
+        // matrix and reported terminal voltages stay in physical pin order.
+        let vds = self.sign * (pins[0] - pins[2]);
+        let reversed = vds < 0.;
+        if reversed {
+            pins.swap(0, 2);
+        }
+        let drive = self.sign * (pins[1] - pins[2]);
+        let vov = drive - self.vto;
+        let (_, gm, gd) = self.channel(&pins);
+        crate::DevicePoint {
+            caps,
+            gm: self.m * gm,
+            gds: self.m * gd,
+            reversed,
+            drive,
+            vov: Some(vov),
+            headroom: vds.abs() - vov.max(0.),
+        }
+    }
+
+    // Measure only the channel. The gate junctions and numerical shunts
+    // are not part of the drain-to-source drive.
+    pub(crate) fn channel_conductance(&self, bias: [f64; 3]) -> f64 {
+        let c = self.channel_law(&bias);
+        if c.v == 0. {
+            self.m * c.gd
+        } else {
+            self.m * c.gain * (c.shape / c.v).abs()
+        }
+    }
+
     #[inline]
     fn gate_junction(&self, v: f64, isat: f64) -> (f64, f64) {
         if v < -3. * self.vt {

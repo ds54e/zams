@@ -83,19 +83,69 @@ fn vector(h: &[Vec<Z>], mu: Z, seed: usize) -> Result<Vec<Z>> {
     Ok(x)
 }
 
-impl Monodromy {
-    fn product(&self, x: &[f64], transpose: bool) -> Result<Vec<f64>> {
-        if transpose {
-            self.apply_transpose(x)
-        } else {
-            self.apply(x)
+// Large event maps cannot be assembled for QR balancing. Estimate row
+// and column norms with the same deterministic probes in both directions.
+// The unit floor handles algebraic coordinates with zero columns.
+struct Balanced<'a> {
+    map: &'a Monodromy,
+    scale: Vec<f64>,
+}
+
+impl<'a> Balanced<'a> {
+    fn new(map: &'a Monodromy) -> Result<Self> {
+        let n = map.dimension();
+        let mut norms = vec![(1_f64, 1_f64); n];
+        for key in [0, 1] {
+            let x = seed(n, key);
+            let y = map.apply(&x)?;
+            let z = map.apply_transpose(&x)?;
+            for ((row, col), (a, b)) in norms.iter_mut().zip(y.into_iter().zip(z)) {
+                *row = row.max(a.abs());
+                *col = col.max(b.abs());
+            }
         }
+        // Keep the original iteration if roundoff is below the tolerance
+        // for a unit Ritz value. Otherwise use powers of two so applying
+        // the change of coordinates introduces no extra rounding.
+        let scale = if norms.iter().any(|&(r, c)| r.max(c) * f64::EPSILON > 1e-9) {
+            norms
+                .into_iter()
+                .map(|(r, c)| 2_f64.powi((0.5 * (r.log2() - c.log2())).round() as i32))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Self { map, scale })
+    }
+
+    fn product(&self, x: &[f64], transpose: bool) -> Result<Vec<f64>> {
+        // B = D^-1 M D, B^T = D M^T D^-1. Deflate in this same metric.
+        let scaled;
+        let v = if self.scale.is_empty() {
+            x
+        } else {
+            scaled = x
+                .iter()
+                .zip(&self.scale)
+                .map(|(&a, &d)| if transpose { a / d } else { a * d })
+                .collect::<Vec<_>>();
+            &scaled
+        };
+        let mut y = if transpose {
+            self.map.apply_transpose(v)?
+        } else {
+            self.map.apply(v)?
+        };
+        for (a, &d) in y.iter_mut().zip(&self.scale) {
+            *a = if transpose { *a * d } else { *a / d };
+        }
+        Ok(y)
     }
 
     // Power iteration on (B^k)' B^k, B=P Phi P after orthogonal
     // deflation. Normalize each step to avoid underflow in fast modes.
     fn remainder(&self, locked: &[Vec<f64>], transpose: bool) -> Result<f64> {
-        let mut v = seed(self.dimension(), 91 + u64::from(transpose));
+        let mut v = seed(self.map.dimension(), 91 + u64::from(transpose));
         project(&mut v, locked);
         normalize(&mut v);
         let mut estimate = 0.;
@@ -124,7 +174,7 @@ impl Monodromy {
     }
 
     fn direction(&self, transpose: bool) -> Result<(Vec<Z>, f64)> {
-        let n = self.dimension();
+        let n = self.map.dimension();
         let mut locked = vec![];
         let mut retained = vec![];
         let mut key = u64::from(transpose);
@@ -224,10 +274,13 @@ impl Monodromy {
             "unresolved critical event multipliers after thick restart",
         ))
     }
+}
 
+impl Monodromy {
     pub(super) fn clustered(&self) -> Result<(Vec<Z>, Option<f64>)> {
-        let (right, r) = self.direction(false)?;
-        let (mut left, l) = self.direction(true)?;
+        let balanced = Balanced::new(self)?;
+        let (right, r) = balanced.direction(false)?;
+        let (mut left, l) = balanced.direction(true)?;
         for z in right.iter().filter(|z| z.abs() >= CRITICAL) {
             let Some(i) = left
                 .iter()

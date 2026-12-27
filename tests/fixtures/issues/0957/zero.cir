@@ -1,0 +1,11 @@
+zero phasor
+V1 in 0 AC 1
+R1 in 0 1k
+V2 q 0 DC 1
+R2 q 0 1k
+.control
+ac lin 1 1k 1k
+print v(q)*v(q)
+print v(q)^2
+.endc
+.end

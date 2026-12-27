@@ -173,6 +173,90 @@ Ccontrolled pad 0 Q='1p*(x+i(vsense))'
 }
 
 #[test]
+fn issue_1339_jfet_oppoint_reports_the_worst_margin_before_the_mos_stage() {
+    let case = Case::new();
+    case.write(
+        "jm.sp",
+        include_str!("../../../../tests/fixtures/issues/1339/jm.sp"),
+    );
+    let args = ["op", "jm.sp", "--info", "oppoint", "--headroom-min", "0.2"];
+    let report = json::parse(&case.ok(&args));
+    let rows = report["rows"].array();
+    assert_eq!(rows.len(), 2);
+    let j = &rows[0];
+    assert_eq!(j["path"].string(), "j1");
+    assert_eq!(j["kind"].string(), "jfet");
+    assert_eq!(j["region"].number(), 1.);
+    assert!(matches!(j["reversed"], Json::False));
+    assert_eq!(j["vov"].number(), 2.);
+    assert!((j["headroom"].number() + 1.93734033).abs() < 1e-8);
+    assert!(j["status"].string().contains("below minimum"));
+    // Independent ngspice-47 operating point at the same bias.
+    assert!((j["gm"].number() - 0.000125398).abs() < 1e-9);
+    assert!((j["gds"].number() - 0.00387958).abs() < 1e-8);
+    assert_eq!(rows[1]["path"].string(), "m1");
+    let limited = json::parse(&case.ok(&[&args[..], &["--top-k", "1"]].concat()));
+    assert_eq!(limited["rows"].array().len(), 1);
+    assert_eq!(limited["rows"].array()[0]["path"].string(), "j1");
+}
+
+#[test]
+fn issue_1339_pjf_reverse_bias_temperature_and_cutoff_use_active_source() {
+    let case = Case::new();
+    case.write(
+        "j.sp",
+        "PJF with the drain and source interchanged
+Vd d 0 -0.5
+Voff off 0 3
+.model jp pjf vto=-2 vtotc=1m beta=1m cgd=1p cgs=2p tnom=27
+.subckt stage d
+J1 0 0 d jp area=2 m=3 temp=77
+.ends
+X1 d stage
+Joff d off 0 jp
+.end",
+    );
+    let report =
+        json::parse(&case.ok(&["op", "j.sp", "--info", "oppoint", "--headroom-min", "0.2"]));
+    let rows = report["rows"].array();
+    assert_eq!(rows.len(), 1);
+    let j = &rows[0];
+    assert_eq!(j["path"].string(), "x1.j1");
+    assert!(matches!(j["reversed"], Json::True));
+    assert!((j["vov"].number() - 1.95).abs() < 1e-12);
+    assert!((j["headroom"].number() + 1.45).abs() < 1e-12);
+    assert!((j["gm"].number() - 6e-3).abs() < 1e-12);
+    assert!((j["gds"].number() - 17.4e-3).abs() < 1e-12);
+    assert!(j["ft"].number() > 0.);
+    assert_eq!(j["caps"]["pins"].array().len(), 3);
+    assert_eq!(report["hierarchy"].array()[0]["worst"].string(), "x1.j1");
+    assert_eq!(report["cutoff"].array()[0]["path"].string(), "joff");
+}
+
+#[test]
+fn issue_1339_jfet_with_private_terminals_keeps_a_ranked_status_row() {
+    let case = Case::new();
+    case.write(
+        "series.sp",
+        "JFET terminal visibility
+Vd d 0 3
+.model j njf vto=-2
+.model js njf vto=-2 rd=30 rs=15
+J1 d 0 0 j
+J2 d 0 0 js
+.end",
+    );
+    let report = json::parse(&case.ok(&["op", "series.sp", "--info", "oppoint"]));
+    let rows = report["rows"].array();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["path"].string(), "j2");
+    assert!(matches!(rows[0]["headroom"], Json::Null));
+    assert!(rows[0]["status"].string().contains("RD/RS"));
+    assert_eq!(rows[1]["region"].number(), 2.);
+    assert_eq!(rows[1]["headroom"].number(), 1.);
+}
+
+#[test]
 fn captab_jfet_pairs_match_low_frequency_ac_in_both_directions() {
     let case = Case::new();
     for series in ["", "rd=30 rs=15"] {
@@ -600,4 +684,57 @@ Xlane entry load
         (worst["schematic"].number() + worst["delta"].number() + q.get(d, g)).abs()
             <= 1e-12 * scale
     );
+}
+
+#[test]
+fn issue_1270_off_psp_internal_conductance_retains_gate_capacitance() {
+    let path = crate::osdi_dir::osdi_dir().join("osdi/psp103.osdi");
+    if !path.is_file() {
+        return;
+    }
+    let case = Case::new();
+    let source = include_str!("../../../../tests/fixtures/issues/1270/psp.sp");
+    // Include a conducting instance without sharing the driven gate.
+    case.write(
+        "off.sp",
+        &source.replace(".op", "N2 d d 0 b nm w=1u l=0.13u\n.op"),
+    );
+    let run = |cmd, args: &[&str]| {
+        let solve = |threads| {
+            let mut options = vec![
+                cmd,
+                "off.sp",
+                "--osdi",
+                path.to_str().unwrap(),
+                "--threads",
+                threads,
+            ];
+            options.extend(args);
+            case.ok(&options)
+        };
+        let single = solve("1");
+        assert_eq!(single, solve("4"));
+        single
+    };
+    let ac = run("ac", &["--probe", "i(vg)"]);
+    assert_eq!(ac.lines().count(), 8);
+    for mode in ["captab", "oppoint"] {
+        let doc = json::parse(&run("op", &["--info", mode]));
+        let rows = doc["rows"]
+            .array()
+            .iter()
+            .chain(doc["cutoff"].array())
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 2);
+        let off = rows.iter().find(|r| r["path"].string() == "n1").unwrap();
+        conserved(off);
+        let cgg = off["caps"]["c"].at(5);
+        assert!((cgg - 3.024871879828185e-16).abs() < 1e-25);
+        for row in ac.lines().skip(1) {
+            let mut fields = row.split(',');
+            let f = fields.next().unwrap().parse::<f64>().unwrap();
+            let im = fields.nth(1).unwrap().parse::<f64>().unwrap();
+            assert!((cgg + im / (std::f64::consts::TAU * f)).abs() < 1e-27);
+        }
+    }
 }

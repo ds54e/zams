@@ -181,8 +181,9 @@ fn prepare(point: &NetlistPoint) -> Result<(Circuit, Vec<f64>, Vec<Column>, Load
             .parameters
             .get(&key)
             .ok_or_else(|| format!("unknown parameter {name}"))?;
+        let h = request.step(&deck, &key, x, &mut work);
         let column = request
-            .stencil_with(&deck, &key, x, &mut work, |side| {
+            .stencil_with(&deck, &key, x, h, &mut work, |side| {
                 fixed.retain(|(i, m)| side.measures.get(*i) == Some(m));
                 side.measures.clear();
             })?

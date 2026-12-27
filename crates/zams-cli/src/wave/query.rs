@@ -57,6 +57,9 @@ Indexed recordings may use .zwf or .xwf2.
                                                    Merge cosim voltages and four-state transitions at 1 fs
 
 Summary accepts inclusive --from and --to bounds. Use --json to include JSON errors.
+Export with --json requires --out FILE for the converted data.
+For scalar events, --edge counts both transitions in 0 to X/Z to 1 as rising
+and both transitions in 1 to X/Z to 0 as falling.
 --start SEC and --end SEC are inclusive. --run N selects a zero-based sweep run.
 Query and find default to run 0. Diff and CSV/RAW export default to all runs (one RAW plot per run).
 Multi-run CSV includes the zero-based run and sweep coordinates, even with --probe.
@@ -386,13 +389,34 @@ fn run_command(command: &str, args: impl Iterator<Item = String>) -> Result<()> 
         let bounds = r.run_rows(run)?;
         let brackets = rows.start.saturating_sub(1).max(bounds.start)
             ..rows.end.saturating_add(1).min(bounds.end);
-        writeln!(out, "row,time_s,direction")?;
+        let json = crate::outcome::json();
+        let full = json && !crate::outcome::report().json_files.is_empty();
+        let mut crossings = Vec::new();
+        let mut count = 0;
+        if !json {
+            writeln!(out, "row,time_s,direction")?;
+        }
         r.crossings(col, brackets, level, |row, time, rising| {
             if window.start.is_some_and(|s| time < s) || window.end.is_some_and(|e| time > e) {
                 return Ok(());
             }
-            writeln!(out, "{row},{time},{}", if rising { "rise" } else { "fall" })
+            let direction = if rising { "rise" } else { "fall" };
+            if !json {
+                return writeln!(out, "{row},{time},{direction}");
+            }
+            if full || count < crate::machine::PREVIEW_ROWS {
+                crossings.push(format!(r#"[{row},{},"{direction}"]"#, JsonNumber(time)));
+            }
+            count += 1;
+            Ok(())
         })?;
+        if json {
+            writeln!(
+                out,
+                r#"{{"analysis":"find","columns":["row","time_s","direction"],"rows":[{}],"stream_count":{count}}}"#,
+                crossings.join(",")
+            )?;
+        }
     } else if let Some(options) = comparison {
         let mut other = open_recording(get("--other")?)?;
         if r.run_count() != other.run_count() {
@@ -479,6 +503,13 @@ fn export(
     let dest = flags.get("--out").filter(|s| s.as_str() != "-");
     if is_fst && dest.is_none() {
         return Err("FST requires --out FILE.fst (stdout is unsupported)".into());
+    }
+    if command == "export" && crate::outcome::json() {
+        if dest.is_none() {
+            return Err(crate::Exit::Usage
+                .error("wave export --json requires --out FILE for the converted data"));
+        }
+        crate::outcome::field("format", crate::quoted(&flags["--format"]));
     }
     if is_fst && runs.end - runs.start != 1 {
         return Err("FST requires --run N for multi-run recordings".into());
@@ -611,12 +642,6 @@ fn export(
         w.flush()?;
         Ok(())
     };
-    if command == "export" && crate::outcome::json() {
-        crate::outcome::field("format", crate::quoted(&flags["--format"]));
-        if dest.is_none() {
-            return write(&mut io::sink());
-        }
-    }
     if let Some(dest) = dest {
         let dest = zams_cli::publish::regular_output_path(Path::new(dest))
             .map_err(crate::outcome::output)?;

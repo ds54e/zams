@@ -60,6 +60,33 @@ R3 c 0 1k
 }
 
 #[test]
+fn signed_exponents_group_powers_in_sources_and_keep_parameter_precedence() {
+    let deck = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/issues/1352/gauss.sp"
+    );
+    for (bias, chain) in [("bias=3", 64.), ("bias=-3", 1. / 64.)] {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .args(["op", deck, "--set", bias])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let csv = String::from_utf8(out.stdout).unwrap();
+        let reference = column(&csv, "v(p)");
+        close(reference[0], (-9_f64).exp());
+        for node in ["v(b)", "v(e)"] {
+            assert_eq!(column(&csv, node), reference, "{bias} {node}");
+        }
+        for node in ["v(named)", "v(literal)", "v(func)"] {
+            assert_eq!(column(&csv, node), [1. / 512.], "{bias} {node}");
+        }
+        assert_eq!(column(&csv, "v(plus)"), [512.]);
+        assert_eq!(column(&csv, "v(chain)"), [chain]);
+        assert_eq!(column(&csv, "v(param)"), [1. / 64.]);
+    }
+}
+
+#[test]
 fn sized_resistor_uses_sheet_before_model_default() {
     for (instance, r) in [
         ("rm w=2u l=20u", 1000.),

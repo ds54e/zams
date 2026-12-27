@@ -1,0 +1,8 @@
+simulator lang=spectre
+parameters rr=1k
+statistics { mismatch { vary rr dist=gauss std=10 } }
+V1 (in 0) vsource dc=1 mag=1
+R1 (in out) resistor r=rr tc1=0
+R2 (out 0) resistor r=2k
+ac1 ac start=1M stop=1M lin=1
+tran1 tran stop=1n

@@ -262,3 +262,110 @@ fn lumped_load_outranks_small_rc_nets_and_pairs_allow_spaces() {
     let pair = run(&c, "td < 50p", &["--pair", " A, B "], 0);
     assert_eq!(pair["summary"]["k"].number(), 1.);
 }
+
+#[test]
+fn ac_wire_ranks_and_pex_use_the_explicit_bias_even_with_a_pulse() {
+    let c = Case::new(
+        "diode divider
+V1 in 0 dc 2 ac 1 pulse(0 2 1n 1n 1n 5n 20n)
+R1 in out 1k
+D1 out 0 dm
+.model dm D is=1e-14
+.ac lin 2 1meg 2meg
+.meas ac gain find vm(out) at=1meg
+.end",
+    );
+    c.write(
+        "x.dspf",
+        "*|DSPF 1.3
+*|NET out 1p
+*|P (out O)
+*|I (R1:2 R1 2 B)
+*|I (D1:1 D1 1 B)
+R1 R1:2 out 500
+R2 out D1:1 10
+C1 out 0 1p",
+    );
+    let ac = c.run(
+        &["ac", "d.sp", "--parasitics", "x.dspf", "--probe", "v(out)"],
+        0,
+    );
+    let gain = ac["runs"].array()[0]["measurements"]["gain"].number();
+    assert!((gain - 0.02533).abs() < 1e-5);
+    for mode in ["none", "schur", "ticer"] {
+        let rank = c.run(
+            &[
+                "sens",
+                "d.sp",
+                "--spef",
+                "--parasitics",
+                "x.dspf",
+                "--probe",
+                "vm(out)",
+                "--start",
+                "1meg",
+                "--reduction",
+                mode,
+            ],
+            0,
+        );
+        let s = &rank["summary"];
+        assert!((s["value"].number() - gain).abs() < 1e-10);
+        let wire = &s["culprits"].array()[0];
+        assert_eq!(wire["segment"].string(), "R2");
+        assert!((wire["fractional_impact"].number() - 0.00645).abs() < 1e-5);
+    }
+    let spec = "gain > 0.5";
+    let why = c.run(
+        &["why", "d.sp", "--parasitics", "x.dspf", "--spec", spec],
+        1,
+    );
+    assert!((why["summary"]["value"].number() - gain).abs() < 1e-10);
+    let pex = run(&c, spec, &[], 0);
+    let s = &pex["summary"];
+    assert_eq!(s["verdict"].string(), "EXPLAINED");
+    assert!((s["m_full"].number() - gain).abs() < 1e-10);
+    assert_eq!(s["m_sch"].number(), s["m_joint"].number());
+    assert!(s["nets"].array()[0]["loo"].number() > 0.006);
+}
+
+#[test]
+fn pex_selects_the_source_by_metric_on_a_mixed_deck() {
+    let c = Case::new(
+        "divider
+V1 in 0 dc 1 pulse(0 1 1n 1n 1n 5n 20n)
+R1 in out 1k
+R2 out 0 1k
+.tran 1p 4n
+.meas tran early find v(out) at=0.5n
+.meas tran late find v(out) at=3n
+.end",
+    );
+    c.write(
+        "x.dspf",
+        "*|NET out 0
+*|P (out O)
+*|I (R1:2 R1 2 B)
+*|I (R2:1 R2 1 B)
+R1 R1:2 out 485
+R2 out R2:1 10",
+    );
+    let spec = "v(out) > 0.45";
+    let why = c.run(
+        &["why", "d.sp", "--parasitics", "x.dspf", "--spec", spec],
+        1,
+    );
+    let voltage = 1010. / 2495.;
+    assert!((why["summary"]["value"].number() - voltage).abs() < 1e-12);
+    for spec in [spec, "late > 0.45"] {
+        let result = run(&c, spec, &[], 0);
+        let s = &result["summary"];
+        assert_eq!(s["verdict"].string(), "EXPLAINED");
+        assert!((s["m_full"].number() - voltage).abs() < 1e-12);
+        assert!((s["m_sch"].number() - 0.5).abs() < 1e-12);
+    }
+    assert_eq!(
+        run(&c, "early < 0.01", &[], 0)["summary"]["m_full"].number(),
+        0.
+    );
+}

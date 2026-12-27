@@ -191,6 +191,177 @@ fn nominal_laws_and_singular_correlations() {
 }
 
 #[test]
+fn unused_crossing_preserves_corner_and_rare_event_estimates() {
+    let f = Fixture::new();
+    let deck = include_str!("../../../../tests/fixtures/issues/1055/ramp.sp");
+    let estimate = |name: &str, deck: &str| {
+        f.write("test.sp", deck);
+        let run = |command: &str, options: &[&str]| {
+            let mut args = vec![
+                "study",
+                command,
+                "--netlist",
+                "test.sp",
+                "--analysis",
+                "tran",
+                "--spec",
+                "pk < 0.6",
+                "--threads",
+                "4",
+            ];
+            args.extend_from_slice(options);
+            check(f.run(&args), true)
+        };
+        let corner = json::parse(&run("corner", &["--extract", "wcd"]));
+        let row = &corner["results"].array()[0];
+        assert_eq!(row["status"].string(), "PASS");
+        assert!((row["beta"].number() - 2.).abs() < 1e-8);
+        let wcc = json::parse(&run("corner", &["--extract", "wcc"]));
+        let worst = &wcc["results"].array()[0];
+        assert_eq!(worst["status"].string(), "PASS");
+        assert!((worst["value"].number() - 0.65).abs() < 1e-8);
+        run(
+            "mc",
+            &[
+                "--high-sigma",
+                "--seed",
+                "1",
+                "--runs",
+                "2000",
+                "--campaign",
+                name,
+            ],
+        );
+        let report = json::parse(&f.report(name));
+        let point = &report["points"].array()[0];
+        assert_eq!(point["status"].string(), "verified");
+        assert_eq!(point["solver_failures"].number(), 0.);
+        assert_eq!(point["p_hat"].number(), point["p_all_fail"].number());
+        (row["p_hat"].number(), point["p_hat"].number())
+    };
+    let peak_only = deck
+        .lines()
+        .filter(|s| !s.contains("late"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(estimate("peak", &peak_only), estimate("both", deck));
+}
+
+#[test]
+fn nonfinite_ac_measurement_affects_only_the_corner_that_needs_it() {
+    let f = Fixture::new();
+    f.write(
+        "test.sp",
+        include_str!("../../../../tests/fixtures/issues/1055/zero.sp"),
+    );
+    let mut args = vec![
+        "study",
+        "corner",
+        "--extract",
+        "wcc",
+        "--netlist",
+        "test.sp",
+        "--analysis",
+        "ac",
+    ];
+    args.extend(["--spec", "pk < 0.6", "--spec", "null_db > -10"]);
+    let out = f.run(&args);
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    let rows = doc["results"].array();
+    assert_eq!(rows[0]["status"].string(), "PASS");
+    assert!((rows[0]["value"].number() - 0.65).abs() < 1e-8);
+    assert_eq!(rows[1]["reason"].string(), "solver_failures");
+}
+
+#[test]
+fn invalid_crossing_options_are_rejected_before_sampling() {
+    let f = Fixture::new();
+    f.write(
+        "test.sp",
+        include_str!("../../../../tests/fixtures/issues/1061/rc.sp"),
+    );
+    for (command, mode) in [
+        ("corner", &["--extract", "wcd"][..]),
+        (
+            "mc",
+            &[
+                "--high-sigma",
+                "--campaign",
+                "camp",
+                "--runs",
+                "16",
+                "--seed",
+                "1",
+            ][..],
+        ),
+    ] {
+        for (analysis, options, expected) in [
+            ("dc", &["--direction", "rise"][..], "--direction"),
+            (
+                "tran",
+                &["--threshold", "abc"],
+                "--threshold requires a finite number",
+            ),
+            (
+                "tran",
+                &["--threshold", "0.5", "--direction", "rise"],
+                "--direction requires rising",
+            ),
+            (
+                "tran",
+                &["--threshold", "0.5", "--occurrence", "0"],
+                "--occurrence requires a positive",
+            ),
+            (
+                "tran",
+                &["--threshold", "0.5", "--trigger", "v(nosuch)"],
+                "unknown probe v(nosuch)",
+            ),
+            (
+                "tran",
+                &[
+                    "--threshold",
+                    "0.5",
+                    "--trigger",
+                    "v(in)",
+                    "--trigger-direction",
+                    "bad",
+                ],
+                "--trigger-direction requires rising",
+            ),
+            (
+                "tran",
+                &["--threshold", "0.5", "--trigger-occurrence", "2"],
+                "trigger options require --trigger",
+            ),
+        ] {
+            let mut args = vec![
+                "study",
+                command,
+                "--netlist",
+                "test.sp",
+                "--analysis",
+                analysis,
+                "--probe",
+                "v(out)",
+                "--spec",
+                "v(out) < 0.75n",
+            ];
+            args.extend_from_slice(mode);
+            args.extend_from_slice(options);
+            let out = f.run(&args);
+            assert_eq!(out.status.code(), Some(3), "{args:?} {out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(expected),
+                "{out:?}"
+            );
+            assert!(!f.0.join("camp").exists() && !f.0.join("corner.json").exists());
+        }
+    }
+}
+
+#[test]
 fn no_false_pass_when_failure_region_cannot_solve() {
     let f = Fixture::new();
     for (name, extra) in [
@@ -205,7 +376,13 @@ fn no_false_pass_when_failure_region_cannot_solve() {
         ),
     ] {
         f.write("test.sp",&format!("failure region\n.param x=agauss(0,1,1)\nV1 out 0 {{x}}\nR1 out 0 1k\n{extra}\n.end"));
-        let out = f.campaign(name, "4", "256", "v(out) < 6", HIGH);
+        // The missing crossing must be part of the specified event.
+        let spec = if name == "nan" {
+            "read < 6"
+        } else {
+            "v(out) < 6"
+        };
+        let out = f.campaign(name, "4", "256", spec, HIGH);
         if name == "singular" {
             assert_eq!(out.status.code(), Some(4), "{out:?}");
         }
@@ -674,7 +851,11 @@ fn off_axis_campaigns_never_verify_a_single_lobe() {
                     "--probe",
                     "v(out)",
                     "--spec",
-                    "v(out) < 6",
+                    if case == "nan" {
+                        "read < 6"
+                    } else {
+                        "v(out) < 6"
+                    },
                 ]),
                 false,
             );
@@ -804,7 +985,13 @@ fn native_aging_preserves_card_defaults_and_instance_aliases() {
         .status()
         .unwrap()
         .success());
-    for (model, instance) in [("delvto=0.3", ""), ("", "delvt0=0.3"), ("", "delvto=0.3")] {
+    for (model, instance) in [
+        ("delvto=0.3", ""),
+        ("", "delvt0=0.3"),
+        ("", "delvto=0.3"),
+        ("delvto=0.1", "delvt0=0.3"),
+        ("delvto=-0.1", "delvto=0.3"),
+    ] {
         let deck = MOS
             .replace("stress", "stress\npre_osdi \"native.osdi\"")
             .replace(
@@ -936,6 +1123,68 @@ fn transient_mc_checks_the_sampled_source_on_each_trial() {
         failed += usize::from(exceeds);
     }
     assert_eq!(failed, 2, "{csv}");
+}
+
+#[test]
+fn mandatory_assertions_reject_transient_noise_from_flags_and_cards() {
+    let f = Fixture::new();
+    let deck = include_str!("../../../../tests/fixtures/issues/1087/noise.sp");
+    for mode in [
+        &["sim"][..],
+        &[
+            "mc",
+            "--analysis",
+            "tran",
+            "--runs",
+            "3",
+            "--spec",
+            "vmax < 1",
+            "--min-yield",
+            "100",
+        ],
+    ] {
+        let mut args = mode.to_vec();
+        args.extend(["--netlist", "test.sp"]);
+        f.write("test.sp", deck);
+        check(f.run(&args), true);
+        let flagged = f.run(&[&args[..], &["--noise-fmax", "1g"]].concat());
+        f.write(
+            "test.sp",
+            &deck.replace(".assert", ".trannoise fmax=1g\n.assert"),
+        );
+        let card = f.run(&args);
+        for out in [flagged, card] {
+            assert!(
+                String::from_utf8_lossy(&out.stderr)
+                    .contains(".assert does not support transient noise"),
+                "{mode:?} {out:?}"
+            );
+            check(out, false);
+        }
+    }
+}
+
+#[test]
+fn mandatory_assertions_measure_the_cmin_circuit_in_both_directions() {
+    let f = Fixture::new();
+    let current = include_str!("../../../../tests/fixtures/issues/1195/current.sp");
+    let divider = include_str!("../../../../tests/fixtures/issues/1195/divider.sp");
+    for (deck, metric, exit, expected) in
+        [(current, "ipk", 1, -0.011), (divider, "vpk", 0, 0.4999875)]
+    {
+        f.write("test.sp", deck);
+        let out = f.run(&["sim", "--netlist", "test.sp", "--cmin", "1p", "--json"]);
+        assert_eq!(out.status.code(), Some(exit), "{out:?}");
+        let report = json::parse(&check(out, exit == 0));
+        let assertion = &report["checks"].array()[0];
+        assert_eq!(
+            assertion["status"].string(),
+            if exit == 0 { "PASS" } else { "FAIL" }
+        );
+        let peak = assertion["value"].number();
+        assert!((peak - expected).abs() < 1e-8, "{peak}");
+        assert!((peak - report["runs"].array()[0]["measurements"][metric].number()).abs() < 1e-12);
+    }
 }
 
 #[test]

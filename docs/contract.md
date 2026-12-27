@@ -19,6 +19,9 @@ commands such as `dc` accept either a positional filename or `--netlist FILE`.
 Quote probes and expressions in the shell. Results go to stdout unless directed
 to a file. Keep stderr separate for diagnostics.
 
+Golden CSV, stitched DSPF, RAW waveform imports, Liberty characterization
+specifications and EM limit files accept a leading UTF-8 byte order mark.
+
 | Command | Operation |
 | --- | --- |
 | `demo [--json]` | Run an internal divider and RC transient without a model installation. |
@@ -101,6 +104,22 @@ Read `runs[i].table.columns` as ordered name and unit pairs. The unit
 `degC` denotes Celsius, `1` denotes dimensionless and null means unknown.
 Keep null measurements distinct from zero. Stdout shows up to 20 runs and 20 rows per table, with failed points first when truncated. Read `total_rows` and
 `truncated` at the document and table levels before using a preview. Checks cover every point.
+In nested DC sweeps, `outer_value` (second source) precedes `inner_value`
+(first source) in both JSON and CSV.
+
+Unredirected `.control` `print` and `echo` output appears in `summary.console`
+in execution order, including line breaks. With CSV output and no JSON report,
+the same text goes to stderr. Missing console vectors produce a warning in
+`diagnostics` and on stderr.
+
+For `.assert` and `.soa`, `checks[].value` keeps the sign of the peak.
+An absolute limit sets `min` to the negative limit and `max` to the positive
+limit. Its margin is the limit minus the magnitude of the peak. Signed bounds
+use `value - min` or `max - value`. A negative margin indicates a violation.
+
+For a direct deck run, `-o all.json` includes the full `.tran` print grid.
+Each transient table starts with `time_s` and uses the same signal selection as CSV.
+Sweep coordinates stay in `runs[i].coordinates`.
 
 ### Command reports
 
@@ -121,9 +140,22 @@ yield denominator, including on campaign resume. Both `study run` and
 `study report` count assertion violations against joint yield. A `study mc`
 point with specified limits and zero joint yield fails the campaign.
 Any solver failure in `study mc` gives exit 4, even if other trials pass.
-An unresolved measurement gives exit 5 unless a higher-priority verdict applies.
+An invalid sampled device value or expression after nominal validation counts
+as a failed trial. The campaign publishes reports for the requested runs,
+including on resume. An unresolved measurement in ordinary `study mc` gives
+exit 5 unless a higher-priority verdict applies. In both `study mc` and
+`study run`, a missing diagnostic alone does not lower joint yield.
 
 For `op`, `dc`, `sim` and `wave query`, `--format json` and `--json-out FILE|-` also select this schema. A named JSON file contains the full result, including errors.
+
+With `--json`, `wave find`, `wave zoom` and `wave four DECK` return
+`runs[0].table`. An empty zoom window has zero samples and null bounds.
+`wave four FILE.zwf` reports harmonics in `summary`. For `wave export --json`,
+use `--out FILE` for the converted data. The report lists the file in `artifacts`.
+
+With `op --info`, the stdout report lists the saved inspection JSON in
+`artifacts`. The saved report excludes its own digest. For `sim`, each saved
+checkpoint and each sweep point's flight record has its own artifact entry.
 
 Use distinct paths when repeating `-o` or `--out`. Deck output formats
 include RAW, CSV, ZWF, FST, VCD, NPY and JSON. Plain CSV stdout and file tables
@@ -210,8 +242,15 @@ only to the core.
 ```
 
 All decks must have the same transient stop. An extracted net must bind in
-its own deck. Use global `--parasitics` only with one deck and no extraction
-in the map. Include the same extraction files when restoring a checkpoint.
+its own deck. Use global `--parasitics` or `--dspf` only with one deck and no
+extraction in the map. For DSPF device replacement across islands, put
+`.dspf_include` in each affected deck. Include the same extraction files when
+restoring a checkpoint.
+
+For `mc --analysis cosim`, the island name distinguishes local SPICE draws
+and Spectre mismatch draws, even when two islands use the same deck.
+Spectre process variation is shared across islands within each trial.
+Keep the island names, seed and trial number unchanged to replay a draw.
 
 The host distributes `--threads N` across independent islands first, then
 assigns each solver an equal share of the remaining capacity. For example,

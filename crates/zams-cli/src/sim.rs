@@ -61,7 +61,7 @@ With .option savecurrents, named branch currents supplement default or requested
                        at x(T). Requires .ac and --probe; prints one AC table per time.
                        Unsettled states exit 5 (ACTIMES_UNSETTLED) without an AC result;
                        invalid ranges exit 3 (ACTIMES_INVALID_RANGE).
-                       Combines only with --uic, --set, --param-seed, --temp, --osdi and --osdi-dir.
+                       Supports --threads, --uic, --set, --param-seed, --temp, --osdi and --osdi-dir.
   --stbtimes T1,T2,... Run the deck's .stb sweep at settled transient times using the same
                        time limits as --actimes. Use a single zero-volt probe in .stb or
                        override it with --probe NAME. Supports --threads. Unstable loops
@@ -637,13 +637,21 @@ struct RollingCache<'a> {
     root: &'a Path,
     store: PrefixCacheStore,
     inputs: PrefixInputs<'a>,
+    initial: zams_solve::Circuit,
+    max_step: f64,
     stop: f64,
     next: usize,
     saved: usize,
 }
 
 impl<'a> RollingCache<'a> {
-    fn new(root: &'a Path, deck: &LoadedDeck, extra: &'a [u8], stop: f64) -> Result<Self> {
+    fn new(
+        root: &'a Path,
+        deck: &LoadedDeck,
+        extra: &'a [u8],
+        stop: f64,
+        sim: &Simulator,
+    ) -> Result<Self> {
         let temperature = |key: &str| {
             deck.options
                 .get(key)
@@ -652,6 +660,8 @@ impl<'a> RollingCache<'a> {
         Ok(Self {
             root,
             store: PrefixCacheStore::new(root, CHECKPOINTS)?,
+            initial: sim.circuit.clone(),
+            max_step: sim.config.max_step,
             inputs: PrefixInputs {
                 dc: !deck.uic,
                 temperature: temperature("temp")?,
@@ -678,10 +688,12 @@ impl<'a> RollingCache<'a> {
     // The controller can split the interval immediately preceding a corner.
     // A moved nearby edge can therefore invalidate the mesh even though the
     // source values through the stored time have not changed.
-    fn lookahead(sim: &Simulator, time: f64) -> f64 {
-        sim.circuit
+    // Query the same initial schedule on save and lookup. Delayed arrivals
+    // queued by accepted steps belong to the checkpoint's line history.
+    fn lookahead(&self, time: f64) -> f64 {
+        self.initial
             .next_break(time)
-            .filter(|&edge| edge <= time + sim.config.max_step)
+            .filter(|&edge| edge <= time + self.max_step)
             .unwrap_or(f64::INFINITY)
     }
 
@@ -741,7 +753,7 @@ impl<'a> RollingCache<'a> {
                 continue;
             }
             let Some((trajectory, state, rows)) =
-                Self::load(&path, &key, time, Self::lookahead(sim, time), width)
+                Self::load(&path, &key, time, self.lookahead(time), width)
             else {
                 continue;
             };
@@ -831,7 +843,7 @@ impl<'a> RollingCache<'a> {
         let key = self.store.save(sim, &self.inputs)?;
         let mut bytes = Vec::with_capacity(rows.len() + state.len() + 160);
         bytes.extend(sim.time.to_le_bytes());
-        bytes.extend(Self::lookahead(sim, sim.time).to_le_bytes());
+        bytes.extend(self.lookahead(sim.time).to_le_bytes());
         bytes.extend(
             sim.trajectory_digest()
                 .ok_or("missing trajectory digest")?
@@ -1771,6 +1783,7 @@ fn run_with_output(
             || (crate::outcome::active() && !crate::outcome::report().csv_files.is_empty()));
     if let Some(mut options) = optimizations {
         options.prune_stubs = explicit_preset;
+        options.has_cmin = flags.contains_key("--cmin");
         if preset.mx_defaults() {
             // Lumping changes the circuit that auto inspects, so it needs
             // an explicit request.
@@ -1866,6 +1879,7 @@ fn run_with_output(
     };
     let mut probes = Vec::new();
     let mut recording = None;
+    let mut record_temperature = false;
     let csv_paths = if crate::outcome::active() {
         std::mem::take(&mut crate::outcome::report().csv_files)
     } else {
@@ -1920,7 +1934,6 @@ fn run_with_output(
             }
             preset.configure_deck(&mut deck, &flags)?;
             configure_accuracy(&mut deck, fast, preset.mx_defaults())?;
-            let assertion = crate::soa::assess(&deck, crate::soa::Scope::Point(point))?;
             let mut reduced_fmax = None;
             let stats = if optimize {
                 plan.template.take_optimizations(point)?
@@ -2039,6 +2052,11 @@ fn run_with_output(
             if let Some(start) = build_start {
                 timings.build = start.elapsed();
             }
+            // Replay on the same assembled circuit, including --cmin, with
+            // private solver state only when a mandatory monitor is present.
+            let assertion = crate::soa::assess_on(&deck, crate::soa::Scope::Point(point), || {
+                Ok(circuit.worker_clone()?)
+            })?;
             control::check_bindings(&cards, &deck, &circuit)?;
             let stage = raw.first().map(|dest| dest.stage.0.clone());
             // A sweep shares one CSV/XWF header. RAW computes its defaults from
@@ -2105,7 +2123,15 @@ fn run_with_output(
                         *label = format!("i({})", deck.probe_name(deck.element_name(name)?));
                     }
                 }
-                recording = Some((zams_cli::xwf2::Writer::new(file, &labels)?, stage, path));
+                // Add a recording coordinate without changing the CSV schema
+                // or promoting a fixed temperature to a simulation sweep.
+                record_temperature =
+                    !axes.iter().any(|k| k == "temp") && deck.wave_temperature()?.is_some();
+                let mut columns = labels.clone();
+                if record_temperature {
+                    columns.insert(0, "temp".into());
+                }
+                recording = Some((zams_cli::xwf2::Writer::new(file, &columns)?, stage, path));
             }
             let coords: Vec<_> = axes
                 .iter()
@@ -2268,6 +2294,7 @@ fn run_with_output(
             // trace intact until the image and measurement context are valid.
             let staged_trace = if flags.contains_key("--restart") {
                 flight
+                    .as_ref()
                     .map(|path| -> Result<_> {
                         let stage =
                             Scratch::in_dir(path.parent().ok_or("missing trace directory")?)
@@ -2277,7 +2304,7 @@ fn run_with_output(
                     })
                     .transpose()?
             } else {
-                config.flight_record_path = flight;
+                config.flight_record_path = flight.clone();
                 None
             };
             let resistances = deck.resistances(&circuit)?;
@@ -2292,20 +2319,32 @@ fn run_with_output(
             }
             crate::outcome::phase(crate::Exit::Exec);
             let ((mut sim, saved), initialization) = timed(profile, "initialization", || {
+                // The solver opens the trace inside initialization and reports
+                // creation failures as protocol errors, including on restart.
+                let init_error = |err: Box<dyn std::error::Error>| match err.downcast_ref() {
+                    Some(zams_api::AmsError::ProtocolViolation(msg))
+                        if msg.starts_with("flight record: ") =>
+                    {
+                        crate::outcome::output(err)
+                    }
+                    _ if flags.contains_key("--restart") => crate::outcome::input(err),
+                    _ => err,
+                };
                 if let Some(path) = flags.get("--restart") {
                     let path = Path::new(path);
                     config.osdi_workers =
                         restart_workers(path, solver_workers).map_err(crate::outcome::input)?;
-                    let (mut sim, context) = deck
-                        .restart(circuit, config, path)
-                        .map_err(crate::outcome::input)?;
+                    let (mut sim, context) =
+                        deck.restart(circuit, config, path).map_err(init_error)?;
                     if sim.config.osdi_workers != solver_workers {
                         sim.config.osdi_workers = solver_workers;
                         sim.circuit.set_osdi_workers(solver_workers);
                     }
                     Ok((sim, Some(context)))
                 } else {
-                    Ok((start_transient(&deck, circuit, config, &resistances)?, None))
+                    let sim = start_transient(&deck, circuit, config, &resistances)
+                        .map_err(init_error)?;
+                    Ok((sim, None))
                 }
             })?;
             if profile {
@@ -2356,6 +2395,7 @@ fn run_with_output(
                     &deck,
                     identity.as_bytes(),
                     stop,
+                    &sim,
                 )?)
             } else {
                 None
@@ -2392,7 +2432,7 @@ fn run_with_output(
             .map_err(crate::outcome::input)?;
             pending.save(&sim, &measurements)?;
             if let Some((stage, path)) = staged_trace {
-                publish::replace_regular(&stage.0.join("trace"), &path)
+                publish::replace_regular(&stage.0.join("trace"), path)
                     .map_err(crate::outcome::output)?;
             }
             let run_reference =
@@ -2413,15 +2453,7 @@ fn run_with_output(
                             }
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    ng_waveform(
-                        &deck,
-                        sim,
-                        &cards,
-                        lines,
-                        &expressions,
-                        flags.get("--osdi-dir").map(Path::new),
-                        times,
-                    )
+                    ng_waveform(&deck, sim, &cards, lines, &expressions, &flags, times)
                 };
             let compare = |time: f64, values: &[f64], expected: &[f64]| -> Result<()> {
                 for ((&value, &expected), probe) in values.iter().zip(expected).zip(&probes) {
@@ -2478,6 +2510,11 @@ fn run_with_output(
             if let Some((writer, _, _)) = &mut recording {
                 writer.start_run();
             }
+            let mut wave_row = if record_temperature {
+                vec![deck.wave_temperature()?.unwrap_or(27.)]
+            } else {
+                Vec::new()
+            };
             let mut pending_raw = Vec::<f64>::new();
             let trajectory: Result<()> = (|| {
                 let mut output = |row: &[f64], incoming: bool| -> Result<()> {
@@ -2515,7 +2552,14 @@ fn run_with_output(
                         csv.sample(&row[coords.len()..])?;
                     }
                     if let Some((writer, _, _)) = &mut recording {
-                        writer.row(row).map_err(crate::outcome::output)?;
+                        let samples = if record_temperature {
+                            wave_row.truncate(1);
+                            wave_row.extend_from_slice(row);
+                            &wave_row[..]
+                        } else {
+                            row
+                        };
+                        writer.row(samples).map_err(crate::outcome::output)?;
                     }
                     if let Some(plot) = &mut plot {
                         let sample = &row[coords.len()..];
@@ -2819,7 +2863,6 @@ fn run_with_output(
                 };
                 let ((), transient) =
                     timed(profile, "transient", || sim.with_mx_defect_governor(solve))?;
-                sim.finish_flight_record();
                 let SampleCursor {
                     mut row,
                     last_sample,
@@ -3062,35 +3105,8 @@ fn run_with_output(
                 if let Some(initial) = four_initial {
                     for r in four {
                         let s = sim.with_mx_defect_governor(|sim| r.finish(sim, &initial))?;
-                        writeln!(
-                            io::stderr(),
-                            ".four {} at {} Hz, THD = {:.10}%",
-                            s.label,
-                            s.hz,
-                            s.thd
-                        )?;
-                        let mut harmonics = Vec::new();
-                        for (k, hz, amplitude, phase) in s.harmonics() {
-                            writeln!(
-                                io::stderr(),
-                                "  {k} {hz:e} Hz  {amplitude:e}  {phase:e} deg"
-                            )?;
-                            if json.is_some() {
-                                harmonics.push(format!(r#"{{"harmonic":{k},"frequency_hz":{hz},"amplitude":{amplitude},"phase_deg":{phase}}}"#));
-                            }
-                        }
-                        if json.is_some() {
-                            spectra.push(format!(
-                        r#"{{"probe":{},"fundamental_hz":{},"thd_percent":{},"harmonics":[{}]}}"#,
-                        crate::quoted(&s.label),
-                        s.hz,
-                        if s.thd.is_nan() {
-                            "null".into()
-                        } else {
-                            s.thd.to_string()
-                        },
-                        harmonics.join(",")
-                    ));
+                        if let Some(result) = s.report(json.is_some())? {
+                            spectra.push(result);
                         }
                     }
                 }
@@ -3158,6 +3174,11 @@ fn run_with_output(
                 }
                 Ok(())
             })();
+            if let Some(path) = flight {
+                sim.finish_flight_record();
+                crate::outcome::artifact(&path, &path, trajectory.is_ok())
+                    .map_err(crate::outcome::output)?;
+            }
             if let Some(mut plot) = plot {
                 if !pending_raw.is_empty() {
                     plot.row(&pending_raw).map_err(crate::outcome::output)?;
@@ -3665,6 +3686,7 @@ pub(super) fn project_algebraic(deck: &LoadedDeck, sim: &Simulator) -> bool {
     use crate::devices::{Control, Extra};
     sim.config.white_noise_seed.is_none()
         && !sim.circuit.traits().nl_charge
+        && !sim.circuit.has_storage()
         && (sim.circuit.traits().nl_static || sim.circuit.max_source_frequency() > 0.)
         && deck.parasitics.is_none()
         && deck.typed.is_empty()
@@ -3688,18 +3710,59 @@ pub(super) fn project_algebraic(deck: &LoadedDeck, sim: &Simulator) -> bool {
         })
 }
 
+// EXP is continuous at both delays, so it needs ordinary breakpoints,
+// not the paired left/right samples used for modulation jumps. Use the
+// bound source arguments, including the SPICE defaults for omitted delays.
+fn ng_exp_corners(deck: &zams_solve::SpiceDeck, step: f64, stop: f64) -> Result<Vec<f64>> {
+    let mut corners = Vec::new();
+    for (_, args, _) in deck.source_cards() {
+        let args = match args {
+            [dc, _, rest @ ..] if dc == "dc" => rest,
+            args => args,
+        };
+        let [wave, _, _, timing @ ..] = args else {
+            continue;
+        };
+        if wave != "exp" {
+            continue;
+        }
+        let delay = |index: usize, default: f64| -> Result<f64> {
+            Ok(timing
+                .get(index)
+                .map(|s| crate::expr::scalar(s))
+                .transpose()?
+                .filter(|&t| t != 0.)
+                .unwrap_or(default))
+        };
+        let rise = delay(0, step)?;
+        let fall = delay(2, rise + step)?;
+        corners.extend([rise, fall].into_iter().filter(|&t| t < stop));
+    }
+    Ok(corners)
+}
+
 fn ng_waveform(
     deck: &crate::deck::LoadedDeck,
     sim: &Simulator,
     cards: &crate::cards::Cards,
     lines: &[zams_solve::SpiceLine],
     probes: &[String],
-    osdi_dir: Option<&Path>,
+    flags: &std::collections::BTreeMap<String, String>,
     accepted: &[(f64, bool)],
 ) -> Result<Reference<io::BufReader<fs::File>>> {
     let probe = probes.join(" ");
     let scratch = Scratch::new()?;
     let mut body = String::new();
+    // CMIN and CSHUNT both add capacitance to each named voltage node.
+    // ngspice takes just one effective CSHUNT, even across option cards.
+    let cmin = flags
+        .get("--cmin")
+        .map(|v| crate::number("--cmin", v))
+        .transpose()?;
+    let mut overrides = vec!["method", "maxord", "temp", "tnom"];
+    if cmin.is_some() {
+        overrides.push("cshunt");
+    }
     writeln!(body, "{}", cards.title)?;
     for line in lines {
         let (cmd, args) = crate::cards::split(&line.text);
@@ -3727,8 +3790,7 @@ fn ng_waveform(
         if matches!(cmd.as_str(), ".option" | ".options") {
             // Emit the selected point's global temperatures once. Local
             // nominal temperatures are already on the specialized models.
-            let (selected, rest) =
-                crate::front::take_options(args, &["method", "maxord", "temp", "tnom"])?;
+            let (selected, rest) = crate::front::take_options(args, &overrides)?;
             if !selected.is_empty() {
                 if !rest.is_empty() {
                     writeln!(body, "{cmd} {rest}")?;
@@ -3757,6 +3819,17 @@ fn ng_waveform(
     }
     if let Some(tnom) = deck.options.get("tnom") {
         writeln!(body, ".options tnom={}", crate::expr::scalar(tnom)?)?;
+    }
+    if let Some(cmin) = cmin {
+        let shunt = deck
+            .options
+            .get("cshunt")
+            .map_or(Ok(0.), |v| crate::expr::scalar(v))?;
+        let total = cmin + shunt;
+        if !total.is_finite() {
+            return Err("combined --cmin and cshunt capacitance overflow".into());
+        }
+        writeln!(body, ".options cshunt={total:e}")?;
     }
     if let Some(rc) = &deck.parasitics {
         let mut file = io::BufWriter::new(fs::File::create(scratch.0.join("parasitics.inc"))?);
@@ -3805,7 +3878,14 @@ fn ng_waveform(
         .iter()
         .flat_map(|&(l, _, r)| [l, r])
         .collect::<Vec<_>>();
-    for time in accepted.iter().map(|&(t, _)| t).chain(release) {
+    let corners = ng_exp_corners(deck, dt, stop)?;
+    let exp = !corners.is_empty();
+    for time in accepted
+        .iter()
+        .map(|&(t, _)| t)
+        .chain(release)
+        .chain(corners)
+    {
         let i = edges.partition_point(|&(_, _, right)| right < time);
         if time > 0. && time < stop && edges.get(i).is_none_or(|&(left, _, _)| time < left) {
             breaks.push(time);
@@ -3817,8 +3897,10 @@ fn ng_waveform(
     let behavioral = deck.extra.iter().any(|(device, _)| {
         matches!(device, crate::devices::Extra::Behavior { expr, .. } if !expr.independent(false))
     });
-    let print_grid =
-        accepted.is_empty() && edges.is_empty() && (behavioral || project_algebraic(deck, sim));
+    // EXP needs the grid even if another source has a discontinuity.
+    // sample_side still reads the two bracketing limits at such a jump.
+    let print_grid = accepted.is_empty()
+        && (exp || (edges.is_empty() && (behavioral || project_algebraic(deck, sim))));
     if print_grid || !breaks.is_empty() {
         let mut name = "i__zams_breaks".to_owned();
         let lower = body.to_ascii_lowercase();
@@ -3861,7 +3943,7 @@ fn ng_waveform(
         "set numdgt=17\nset wr_singlescale\ntran {dt:e} {stop:e} 0 {max:e}{startup}\nwrdata wave.dat {probe}\nquit\n.endc\n.end"
     )?;
     fs::write(scratch.0.join("verify.sp"), body)?;
-    let binary = ngspice_binary(osdi_dir)?;
+    let binary = ngspice_binary(flags.get("--osdi-dir").map(Path::new))?;
     let run = Command::new(&binary)
         .current_dir(&scratch.0)
         .args(["-b", "verify.sp"])

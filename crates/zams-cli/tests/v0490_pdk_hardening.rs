@@ -597,8 +597,9 @@ fn rc_certificate_has_sorted_summary_and_identical_bytes_at_one_and_four_threads
     )
     .unwrap();
     let export = |threads| {
-        let subckt = format!("wire-{threads}.subckt");
-        let s2p = format!("wire-{threads}.s2p");
+        // The certificate includes artifact paths. Vary only the thread count.
+        let subckt = "wire.subckt";
+        let s2p = "wire.s2p";
         let report = b.ok(&[
             "pdk",
             "rc",
@@ -607,16 +608,19 @@ fn rc_certificate_has_sorted_summary_and_identical_bytes_at_one_and_four_threads
             "--ports",
             "a,b",
             "--subckt-out",
-            &subckt,
+            subckt,
             "--touchstone-out",
-            &s2p,
+            s2p,
             "--threads",
             threads,
             "--json",
         ]);
         assert!(keys_in(&report, "summary").is_sorted());
         assert_eq!(json::parse(&report)["status"].string(), "PASS");
-        (report, b.text(&subckt), b.text(&s2p))
+        let result = (report, b.text(subckt), b.text(s2p));
+        fs::remove_file(b.0.join(subckt)).unwrap();
+        fs::remove_file(b.0.join(s2p)).unwrap();
+        result
     };
     assert_eq!(export("1"), export("4"));
 }

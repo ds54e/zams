@@ -117,6 +117,80 @@ fn verdicts_errors_and_overflowing_margins_match_the_process_exit() {
 }
 
 #[test]
+fn issue_1133_direct_orbit_verdicts_reach_stdout_and_saved_json() {
+    let b = Bench::new();
+    let check = |file: &str, code, status: &str, stability: &str, reason: &str| {
+        let preview = result(&b, &[file, "-o", "orbit.json"], code, status);
+        for doc in [parse(&preview), parse(&b.text("orbit.json"))] {
+            assert_eq!(doc["exit_code"].number(), f64::from(code));
+            assert_eq!(doc["status"].string(), status);
+            assert_eq!(doc["summary"]["stability"].string(), stability);
+            assert_eq!(doc["summary"]["reason_code"].string(), reason);
+            let diagnostics = doc["diagnostics"].array();
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0]["code"].string(), reason);
+            assert!(doc["runs"].array().is_empty());
+        }
+    };
+    let drive = "V1 in 0 SIN(0 1 1meg)\nR1 in out 1k\n.save v(out)";
+    // The affine charge has a stable orbit. A conditional with the same
+    // sampled values cannot certify a constant derivative on both arms.
+    let conditional = "C1 out 0 Q='if(x>0.8,2n*x,1n*x)'";
+    for (analysis, card) in [("hb", ".hb 1meg 5"), ("pss", ".pss fund=1meg harms=5")] {
+        b.deck(&format!("{drive}\nC1 out 0 Q='1n*x'\n{card}"));
+        let preview = result(&b, &["case.sp", "-o", "orbit.json"], 0, "PASS");
+        for doc in [parse(&preview), parse(&b.text("orbit.json"))] {
+            assert_eq!(doc["exit_code"].number(), 0.);
+            assert_eq!(doc["status"].string(), "PASS");
+            assert_eq!(doc["summary"]["stability"].string(), "STABLE");
+            assert!(doc["diagnostics"].array().is_empty());
+            let runs = doc["runs"].array();
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0]["analysis"].string(), analysis);
+        }
+        b.deck(&format!("{drive}\n{conditional}\n{card}"));
+        check(
+            "case.sp",
+            5,
+            "INCONCLUSIVE",
+            "UNKNOWN",
+            "StabilityUndecidable",
+        );
+        fs::write(
+            b.0.join("lc.scs"),
+            format!(
+                "simulator lang=spectre
+I1 (0 out) isource type=sine ampl=1m freq=1M
+C1 (out 0) capacitor c=1n
+L1 (out 0) inductor l=1u
+save out
+carrier {analysis} fund=1M harms=5\n"
+            ),
+        )
+        .unwrap();
+        check(
+            "lc.scs",
+            5,
+            "INCONCLUSIVE",
+            "UNKNOWN",
+            "StabilityUndecidable",
+        );
+    }
+    b.deck(&format!(
+        "{drive}\nC1 out 0 1n\nG1 out 0 out 0 -1.05m\n.hb 1meg 5"
+    ));
+    check("case.sp", 4, "ERROR", "UNSTABLE", "DRIVEN_ORBIT_UNSTABLE");
+
+    // A later inconclusive solve must leave the preceding analysis intact.
+    b.deck(&format!("{drive}\n{conditional}\n.op\n.hb 1meg 5"));
+    let report = parse(&result(&b, &["case.sp"], 5, "INCONCLUSIVE"));
+    let runs = report["runs"].array();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["analysis"].string(), "op");
+    assert_eq!(runs[0]["table"]["rows"].array().len(), 1);
+}
+
+#[test]
 fn seeded_trials_are_byte_identical_in_preview_and_full_report_across_workers() {
     let b = Bench::new();
     b.deck("V1 a 0 {agauss(1,0.2,1)}\nR1 a 0 1k\n.tran 1n 2n\n.assert v(a) max=1.1");

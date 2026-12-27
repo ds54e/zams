@@ -7,7 +7,7 @@ use celox::{
     AddrLookupError, DomainKind, Edge, EventHandle, PortTypeKind, RuntimeEvent, Severity,
     SignalRef, SimBackend, Simulator, VariableKind,
 };
-use std::process::ExitCode;
+use std::{io::Write, process::ExitCode};
 use zams_cosim_runner_core::{
     run_stdio, DigitalBackend, Direction, Edges, Logic, Port, Result, SignalEdge,
 };
@@ -185,21 +185,30 @@ impl<B: SimBackend> Celox<B> {
 
 fn check_runtime_events(events: Vec<RuntimeEvent>) -> Result<()> {
     for event in events {
-        match event {
+        // Reserve stdout for the transport, including when a DUT writes
+        // only part of a line or prints text that resembles a frame.
+        let message = match event {
             RuntimeEvent::Finish => return Err("design executed $finish".into()),
             RuntimeEvent::Stop => return Err("design executed $stop".into()),
             RuntimeEvent::Missed { count } => {
                 return Err(format!("missed {count} Celox runtime events").into())
             }
-            RuntimeEvent::Report(report) if report.severity == Severity::Fatal => {
-                return Err(String::from_utf8_lossy(&report.render())
-                    .into_owned()
-                    .into())
+            RuntimeEvent::Report(report) => {
+                let message = report.render();
+                if matches!(report.severity, Severity::Error | Severity::Fatal) {
+                    return Err(String::from_utf8_lossy(&message).into_owned().into());
+                }
+                message
             }
-            // HDL messages must never enter the stdio protocol.
-            RuntimeEvent::Display { .. } | RuntimeEvent::Write { .. } | RuntimeEvent::Report(_) => {
+            RuntimeEvent::Display { message } => message,
+            RuntimeEvent::Write { message } => {
+                std::io::stderr().write_all(&message)?;
+                continue;
             }
-        }
+        };
+        let mut stderr = std::io::stderr().lock();
+        stderr.write_all(&message)?;
+        stderr.write_all(b"\n")?;
     }
     Ok(())
 }

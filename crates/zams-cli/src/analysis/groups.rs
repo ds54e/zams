@@ -19,26 +19,27 @@ pub(crate) fn validate(flags: &Flags) -> Result<()> {
     Ok(())
 }
 
+fn stitched_net(deck: &LoadedDeck, name: &str) -> Option<String> {
+    let (parent, wire) = name.rsplit_once('.')?;
+    let i = wire
+        .strip_prefix("r__zams_parasitic_")?
+        .parse::<usize>()
+        .ok()?;
+    // Noise contributors can use the printed spelling of a literal dotted
+    // instance. Use the same canonical path as the instance-to-cell map.
+    let (path, cell) = deck.instance_cells.get_key_value(parent).or_else(|| {
+        let (path, _) = deck.element_name(name).ok()?.rsplit_once('.')?;
+        deck.instance_cells.get_key_value(path)
+    })?;
+    let owners = deck.stitched.wires.get(cell)?;
+    let (_, net) = owners[..owners.partition_point(|(start, _)| *start <= i)].last()?;
+    Some(format!("{path}.{}", zams_solve::escape_spice_name(net)))
+}
+
 pub(crate) fn key(deck: &LoadedDeck, mode: &str, name: &str) -> String {
-    let parent = name
-        .rsplit_once('.')
-        .map(|x| x.0)
-        .filter(|s| deck.instance_cells.contains_key(*s));
-    let cell = parent.map(|path| &deck.instance_cells[path]);
     if mode == "net" {
-        if let Some(owners) = cell.and_then(|m| deck.stitched.wires.get(m)) {
-            if let Some(i) = name
-                .rsplit('.')
-                .next()
-                .and_then(|s| s.strip_prefix("r__zams_parasitic_"))
-                .and_then(|s| s.parse::<usize>().ok())
-            {
-                if let Some((_, net)) =
-                    owners[..owners.partition_point(|(start, _)| *start <= i)].last()
-                {
-                    return net.clone();
-                }
-            }
+        if let Some(net) = stitched_net(deck, name) {
+            return net;
         }
         let idx = name
             .strip_prefix("resistor[")
@@ -60,11 +61,15 @@ pub(crate) fn key(deck: &LoadedDeck, mode: &str, name: &str) -> String {
             .unwrap_or("(devices)")
             .into();
     }
+    let parent = name
+        .rsplit_once('.')
+        .and_then(|(path, _)| deck.instance_cells.get_key_value(path));
     if mode == "subckt" {
-        cell.map(|master| deck.stitched.masters.get(master).unwrap_or(master).clone())
+        parent
+            .map(|(_, master)| deck.stitched.masters.get(master).unwrap_or(master).clone())
             .unwrap_or_else(|| "(top)".into())
     } else {
-        parent.unwrap_or(name).into()
+        parent.map_or(name, |(path, _)| path).into()
     }
 }
 

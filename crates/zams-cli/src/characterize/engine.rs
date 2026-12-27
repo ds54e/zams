@@ -129,6 +129,12 @@ impl<'a> Bench<'a> {
             b.capacitor(y, GROUND, self.spec.comp);
         }
         match fixture {
+            // The isolated plate of an ideal ammeter adds a charge
+            // constraint to the Gear solve. A grounded load has a known
+            // branch law, so measure it without perturbing the DFF.
+            Fixture::Load(load) if self.cell.template() == "DFF" => {
+                b.capacitor(y, GROUND, load);
+            }
             Fixture::Load(load) => {
                 let cap = b.private_node();
                 b.named_voltage("vmeter", y, cap, Source::Dc(0.), Default::default())?;
@@ -170,7 +176,7 @@ impl<'a> Bench<'a> {
     pub fn simulator(&self, c: Circuit, step: f64) -> Result<Simulator> {
         // DFF pass gates and capacitive PAD predrivers can make the outgoing
         // slope projection singular. Gear2 can restart with implicit Euler.
-        let config = Config {
+        let mut config = Config {
             backend: Backend::Sparse,
             reduced_newton: true,
             method: if matches!(self.cell.template(), "DFF" | "PAD") {
@@ -182,6 +188,12 @@ impl<'a> Bench<'a> {
             initial_step: step / 8.,
             ..Default::default()
         };
+        // Depleted body junctions can pass through zero net charge.
+        // Set the absolute Gear history budget (rtol * chgtol) to the
+        // charge at the voltage tolerance on the leakage fixture.
+        if self.cell.template() == "DFF" {
+            config.chgtol = Some(super::sequential::LEAKAGE_LOAD * config.atol / config.rtol);
+        }
         Ok(Simulator::new(c, config, vec![], true)?)
     }
 
@@ -194,16 +206,20 @@ impl<'a> Bench<'a> {
     ) -> Result<Trace> {
         let c = self.circuit(v, inputs, fixture)?;
         let Window {
-            start,
-            energy_from,
+            measure_from,
             mid,
             stop,
             step,
             pin,
+            ..
         } = window;
         let y = c.node(&self.cell.output.to_ascii_lowercase()).unwrap();
-        let meter = c.branch("vmeter");
-        let [_, energy, _] = Measure::rail_window("rail", "vdd", "0", "vrail", energy_from, stop);
+        let direct_load = match fixture {
+            Fixture::Load(load) if self.cell.template() == "DFF" => Some(load),
+            _ => None,
+        };
+        let meter = c.branch("vmeter").filter(|_| direct_load.is_none());
+        let [_, energy, _] = Measure::rail_window("rail", "vdd", "0", "vrail", measure_from, stop);
         let charge = |a, b| {
             let [q, _, _] = Measure::rail_window(
                 "gate",
@@ -215,7 +231,7 @@ impl<'a> Bench<'a> {
             );
             q
         };
-        let specs = [energy, charge(start, mid), charge(mid, stop)];
+        let specs = [energy, charge(measure_from, mid), charge(mid, stop)];
         let mut readings = specs
             .iter()
             .map(|m| m.start(&c))
@@ -223,13 +239,16 @@ impl<'a> Bench<'a> {
         let mut sim = self.simulator(c, step)?;
         let mut output = vec![];
         let mut current = vec![];
+        if direct_load.is_some() {
+            current.push((sim.time, 0.));
+        }
         let rail = sim.circuit.branch("vrail").unwrap();
         let mut initial_power = -v * sim.voltage(rail);
         let mut previous = 0.;
         loop {
-            if sim.time > previous && previous < energy_from {
+            if sim.time > previous && previous < measure_from {
                 let power = -v * sim.voltage(rail);
-                let fraction = ((energy_from - previous) / (sim.time - previous)).min(1.);
+                let fraction = ((measure_from - previous) / (sim.time - previous)).min(1.);
                 initial_power += fraction * (power - initial_power);
             }
             previous = sim.time;
@@ -243,7 +262,7 @@ impl<'a> Bench<'a> {
             if output.len() > 2_000_000 {
                 return Err("transient step budget exceeded".into());
             }
-            transient_step(
+            let (step, _) = transient_step(
                 &mut sim,
                 stop,
                 &[],
@@ -251,6 +270,16 @@ impl<'a> Bench<'a> {
                 &mut readings,
                 |_, _, _| Ok(()),
             )?;
+            if let Some(load) = direct_load {
+                // C dV/dt at the accepted endpoint. Differentiate the
+                // solver's dense quadratic in normalized time. On an
+                // Euler restart this reduces to the interval secant.
+                let v0 = step.first[y.0];
+                let dv = step.last[y.0] - v0;
+                let mid = (step.stage[y.0] - v0) / step.middle;
+                let slope = dv + (dv - mid) / (1. - step.middle);
+                current.push((step.end, load * slope / (step.end - step.start)));
+            }
         }
         sim.finish_transient()?;
         Ok(Trace {
@@ -265,8 +294,10 @@ impl<'a> Bench<'a> {
 
 #[derive(Clone, Copy)]
 pub struct Window {
+    /// Keep the conditioning history needed for capture and CCS checks.
     pub start: f64,
-    pub energy_from: f64,
+    /// Integrate rail energy and pin charge only for the measured edge.
+    pub measure_from: f64,
     pub mid: f64,
     pub stop: f64,
     pub step: f64,
@@ -277,7 +308,7 @@ impl Window {
     pub fn ramp(s: &Spec, ramp: f64, pin: usize) -> Self {
         Self {
             start: 0.,
-            energy_from: 0.,
+            measure_from: 0.,
             mid: ramp,
             stop: 1.5 * ramp + s.settle,
             step: s.step.min(ramp / 24.),

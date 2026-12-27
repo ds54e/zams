@@ -77,7 +77,7 @@ impl Bsim {
                 14. | 54. => Some(Self::Bsim4),
                 _ => None,
             },
-            "bsim4" | "bsim4va" | "bsim4_ecl" => Some(Self::Bsim4),
+            _ if zams_osdi::mos::is_bsim4(kind) => Some(Self::Bsim4),
             _ if zams_osdi::mos::is_bsim3(kind) => Some(Self::Bsim3),
             _ => None,
         }
@@ -257,7 +257,7 @@ impl CircuitBuilder {
         model: &[(String, f64)],
         mut instance: Vec<(String, f64)>,
         terminals: &[Node],
-        mut temp_c: f64,
+        temp_c: f64,
         tnom_c: Option<f64>,
     ) -> Result<()> {
         Bsim::Bsim4.check_terminals(terminals)?;
@@ -269,18 +269,7 @@ impl CircuitBuilder {
         }
         // Keep the two scopes separate. In particular an instance selector
         // must never hide an unsupported selector on the model.
-        let mut delta = 0.;
-        instance.retain(|(key, value)| {
-            if key.eq_ignore_ascii_case("temp") {
-                temp_c = *value;
-            } else if key.eq_ignore_ascii_case("dtemp") {
-                delta = *value;
-            } else {
-                return true;
-            }
-            false
-        });
-        temp_c += delta;
+        let temp_c = zams_osdi::mos::take_bsim_temperature(&mut instance, temp_c);
         let params = bsim4_soa::qualify_bsim4_soa(model, &instance, temp_c, tnom_c)
             .ok_or_else(|| missing_bsim4(descriptor))?;
         let mut digest = crate::fingerprint::Digest::new();
@@ -496,12 +485,31 @@ impl DeviceEval for Bsim4Device {
         }
         let n = self.nodes.len();
         for (i, rows) in self.lanes.iter().enumerate() {
+            // With gate and intrinsic bulk tied, their large opposite
+            // charges can bury the entire off-state channel charge. Stamp
+            // the other plates against that common terminal, per instance,
+            // before accumulating unrelated devices in the SIMD tile.
+            let common = rows[1];
+            let tied = common == rows[6];
             for (r, &row) in rows.iter().enumerate() {
                 out.f[row] += tile.current[r].lane(i) - tile.lr[r].lane(i);
-                out.q[row] += tile.charge[r].lane(i) - tile.lq[r].lane(i);
+                let return_plate = tied && row == common;
+                if !return_plate {
+                    let q = tile.charge[r].lane(i) - tile.lq[r].lane(i);
+                    out.q[row] += q;
+                    if tied {
+                        out.q[common] -= q;
+                    }
+                }
                 for (c, &col) in rows.iter().enumerate() {
                     out.jf[row * n + col] += tile.g[r][c].lane(i);
-                    out.jq[row * n + col] += tile.c[r][c].lane(i);
+                    if !return_plate {
+                        let cap = tile.c[r][c].lane(i);
+                        out.jq[row * n + col] += cap;
+                        if tied {
+                            out.jq[common * n + col] -= cap;
+                        }
+                    }
                 }
             }
         }
@@ -1452,7 +1460,8 @@ impl CircuitBuilder {
 
     /// Evaluate a configured geometry bin at a common descriptor-node bias.
     /// Rebuild with independent external terminals so deck ground and ties do
-    /// not discard individual charge rows. Unspecified probe voltages are zero.
+    /// not discard individual charge rows. Omitted terminals default to zero.
+    /// Solve unconstrained private rows and include their response in gm.
     pub fn bin_sample(
         &self,
         instance: usize,
@@ -1491,14 +1500,40 @@ impl CircuitBuilder {
                 )));
             }
         }
-        let volts: Vec<_> = volts.into_iter().map(Option::unwrap_or_default).collect();
         let (d, g) = (node(drain)?, node(gate)?);
         let rows = charges
             .iter()
             .map(|name| node(name))
             .collect::<Result<Vec<_>>>()?;
-        zams_osdi::binning::BinSample::at_bias(&mut arena, &volts, d, g, &rows)
-            .map_err(native_error)
+        let mut free: Vec<_> = volts
+            .iter()
+            .zip(&arena.scatter().slot_class)
+            .map(|(v, class)| v.is_none() && matches!(class, SlotClass::Internal | SlotClass::Flow))
+            .collect();
+        let mut volts: Vec<_> = volts.into_iter().map(Option::unwrap_or_default).collect();
+        if free.contains(&true) {
+            Native::solve_bias(&mut arena, &mut volts, &mut free, recipe.gmin, None)?;
+        }
+        let mut sample = zams_osdi::binning::BinSample::at_bias(&mut arena, &volts, d, g, &rows)
+            .map_err(native_error)?;
+        // A selected intrinsic drain or gate acts as a port for the partial
+        // derivative. Other unpinned internal nodes follow the gate through
+        // their KCL equations: Gii * dVi/dVg = -Gig.
+        let [drain, gate] = [d, g].map(|i| arena.scatter().node_mapping[i] as usize);
+        let slots: Vec<_> = (0..free.len())
+            .filter(|&i| free[i] && i != drain && i != gate)
+            .collect();
+        if !slots.is_empty() {
+            let out = arena
+                .eval(&volts, 0., abi::ANALYSIS_TRAN)
+                .map_err(native_error)?;
+            let jac = Native::bias_jacobian(&out);
+            let response = Native::internal_step(&jac, &slots, |i| -jac.get(i, gate))?;
+            for (&i, dv) in slots.iter().zip(response) {
+                sample.gm += jac.get(drain, i) * dv;
+            }
+        }
+        Ok(sample)
     }
 
     /// BSIM3v3 accepts level 8/49/53 or an explicit BSIM3 descriptor.
@@ -1671,7 +1706,7 @@ impl CircuitBuilder {
         let mapped;
         let terminals = if let Some((family, order)) = card.bsim {
             family.check_terminals(terminals)?;
-            let mut delta = 0.;
+            temperature = zams_osdi::mos::take_bsim_temperature(&mut instance, temp_c);
             instance.retain(|(k, v)| {
                 let lowercase;
                 let key = if k.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -1681,8 +1716,6 @@ impl CircuitBuilder {
                     k.as_str()
                 };
                 match key {
-                    "temp" => temperature = *v,
-                    "dtemp" => delta = *v,
                     // VA exposes these SPICE instance selectors at model scope.
                     // Include overrides in the immutable card key before lookup.
                     "rgatemod" | "rbodymod" | "geomod" | "trnqsmod" | "acnqsmod"
@@ -1709,7 +1742,6 @@ impl CircuitBuilder {
                 }
                 false
             });
-            temperature += delta;
             mapped = order.map(|i| terminals[i]);
             &mapped[..]
         } else {
@@ -2520,6 +2552,19 @@ impl Circuit {
             .find(|m| m.name.eq_ignore_ascii_case(&recipe.model))
     }
 
+    /// External D/G/S/B nodes as bound to the selected descriptor, before
+    /// circuit ties. An N card alone says nothing about terminal roles.
+    pub fn osdi_mos_terminals(&self, instance: usize) -> Option<[Node; 4]> {
+        let recipe = &self.core.recipes.get(instance)?.0;
+        let roles = recipe.library.mos_roles(&recipe.model).ok()?;
+        roles.dgsb.iter().all(|&i| i < recipe.terminals.len()).then(|| {
+            roles.dgsb.map(|i| match recipe.terminals[i] {
+                abi::GROUND => GROUND,
+                pin => Node(pin as usize),
+            })
+        })
+    }
+
     /// Observe a native instance at a converged time-zero operating point.
     /// Instances follow OSDI assembly order, including flattened subcircuits.
     /// For bsim4va without native outputs, signed terminal currents, voltages,
@@ -2531,7 +2576,18 @@ impl Circuit {
         x: &[f64],
         names: [&str; N],
     ) -> Result<[Option<f64>; N]> {
-        self.read_opvars(instance, x, names, true)
+        self.opvars_at(instance, x, 0., names)
+    }
+
+    /// Sample instantaneous operating-point outputs at the supplied print time.
+    pub fn opvars_at<const N: usize>(
+        &self,
+        instance: usize,
+        x: &[f64],
+        time: f64,
+        names: [&str; N],
+    ) -> Result<[Option<f64>; N]> {
+        self.read_opvars(instance, x, time, names, true)
     }
 
     /// Like dc_opvars, with nulls for non-finite optional scalar outputs.
@@ -2541,13 +2597,14 @@ impl Circuit {
         x: &[f64],
         names: [&str; N],
     ) -> Result<[Option<f64>; N]> {
-        self.read_opvars(instance, x, names, false)
+        self.read_opvars(instance, x, 0., names, false)
     }
 
     fn read_opvars<const N: usize>(
         &self,
         instance: usize,
         x: &[f64],
+        time: f64,
         names: [&str; N],
         strict: bool,
     ) -> Result<[Option<f64>; N]> {
@@ -2571,7 +2628,7 @@ impl Circuit {
             .map(|&row| x[row as usize])
             .collect();
         if strict {
-            arena.dc_opvars(&local, names)
+            arena.opvars_at(&local, time, names)
         } else {
             arena.info_opvars(&local, names)
         }
@@ -6502,9 +6559,9 @@ impl Circuit {
 impl Layout {
     fn from(arena: &OsdiArena) -> Self {
         let map = arena.scatter();
-        // A lone reactive derivative dQ_i/dx_i on a private state cannot
-        // transfer charge to another terminal. OpenVAF emits such absolute
-        // states for laplace_* operators. Preserve Q_i across a jump.
+        // A lone diagonal derivative on a private state, temperature or
+        // branch flow stores an absolute quantity (e.g. heat or flux).
+        // Preserve it across a jump, even when its initial value is zero.
         let mut column_entries = vec![0; arena.active_nodes()];
         for (&(_, col), reactive) in map.jacobian.iter().zip(arena.reactive_entries()) {
             if reactive && col != abi::GROUND {
@@ -6519,7 +6576,10 @@ impl Layout {
                 (reactive
                     && row == col
                     && col != abi::GROUND
-                    && map.slot_class[col as usize] == zams_osdi::SlotClass::Internal
+                    && matches!(
+                        map.slot_class[col as usize],
+                        SlotClass::Internal | SlotClass::Thermal | SlotClass::Flow
+                    )
                     && column_entries[col as usize] == 1)
                     .then_some(row)
             })
@@ -6638,6 +6698,18 @@ impl BoundLayout {
             .map(|&slot| self.rows[slot as usize])
     }
 
+    fn implicit_storage(&self) -> impl Iterator<Item = usize> + '_ {
+        self.layout.absolute_storage.iter().filter_map(|&slot| {
+            let k = slot as usize;
+            (self.layout.internal[k] && self.layout.names[k].starts_with("implicit_equation_"))
+                .then_some(k)
+        })
+    }
+
+    pub(super) fn has_implicit_storage(&self) -> bool {
+        self.implicit_storage().next().is_some()
+    }
+
     pub(super) fn entries(&self) -> impl ExactSizeIterator<Item = (Node, Node, bool)> + '_ {
         let node = |slot| {
             if slot == abi::GROUND {
@@ -6703,14 +6775,31 @@ impl BoundLayout {
             .iter()
             .any(|&slot| self.rows[slot as usize] == idx)
     }
-    pub(super) fn pattern(&self, pat: &mut Matrix, caps: &mut Vec<(Node, Node)>) {
+    pub(super) fn pattern(
+        &self,
+        pat: &mut Matrix,
+        caps: &mut Vec<(Node, Node)>,
+        heat_capacity: &[f64],
+    ) {
         for row in self.absolute_storage_rows() {
             caps.push((Node(row), GROUND));
+        }
+        // Electrical junctions can contribute dQ/dT in the same column.
+        // Preserve the heat balance even when that column is shared.
+        for &slot in &self.layout.thermal_slots {
+            let row = self.rows[slot as usize];
+            if heat_capacity[row] > 0. {
+                caps.push((Node(row), GROUND));
+            }
         }
         for (i, j, react) in self.entries() {
             if react {
                 stamp(pat, i, j, 1.);
-                caps.push((i, j));
+                // dQ/dT belongs in the Jacobian, but connecting it to the
+                // heat store would ground floating electrical junctions.
+                if !self.is_thermal_row(j.0) || heat_capacity[j.0] == 0. {
+                    caps.push((i, j));
+                }
             }
         }
     }
@@ -9822,7 +9911,8 @@ impl Native {
         let mut sampled = false;
         for (i, bound) in layouts.iter().enumerate() {
             let rows = bound.rows();
-            if rows.iter().all(|&row| x[row] == 0.) {
+            let biased = rows.iter().any(|&row| x[row] != 0.);
+            if !biased && !bound.has_implicit_storage() {
                 continue;
             }
             let arena = &mut pool.devices[i];
@@ -9830,16 +9920,19 @@ impl Native {
                 .iter()
                 .zip(&arena.scatter().slot_class)
                 .map(|(&row, class)| {
-                    !fixed[row] && matches!(class, SlotClass::Internal | SlotClass::Flow)
+                    biased && !fixed[row] && matches!(class, SlotClass::Internal | SlotClass::Flow)
                 })
                 .collect();
+            for k in bound.implicit_storage() {
+                free[k] = !fixed[rows[k]];
+            }
             if !free.contains(&true) {
                 continue;
             }
             sampled = true;
             let snapshot = needs_snapshot(arena).then(|| arena.snapshot_states());
             let mut bias: Vec<_> = rows.iter().map(|&row| x[row]).collect();
-            let result = Self::solve_bias(arena, &mut bias, &mut free, gmin);
+            let result = Self::solve_bias(arena, &mut bias, &mut free, gmin, Some(bound));
             if let Some(snapshot) = snapshot {
                 self.jacobian_generation.bump();
                 arena.restore(&snapshot).map_err(native_error)?;
@@ -9865,26 +9958,68 @@ impl Native {
         Ok(skipped)
     }
 
+    fn bias_jacobian(out: &zams_osdi::InstanceEvalOutput<'_>) -> Matrix {
+        let mut g = Matrix::new(out.f.len());
+        for k in out.scatter.active_jacobian_indices() {
+            let (r, c) = out.scatter.jacobian[k];
+            g.add(r as usize, c as usize, out.jr[k]);
+        }
+        g
+    }
+
+    // Held slots have zero correction. Solve the small free block with
+    // the same pivot checks as the circuit's dense solve.
+    fn internal_step(g: &Matrix, slots: &[usize], rhs: impl Fn(usize) -> f64) -> Result<Vec<f64>> {
+        let mut a = Matrix::new(slots.len());
+        for (i, &r) in slots.iter().enumerate() {
+            for (j, &c) in slots.iter().enumerate() {
+                a.add(i, j, g.get(r, c));
+            }
+        }
+        let rhs: Vec<_> = slots.iter().copied().map(rhs).collect();
+        Ok(crate::linear::solve(&a, &rhs, &Backend::Auto)?.0)
+    }
+
     fn solve_bias(
         arena: &mut OsdiArena,
         bias: &mut [f64],
         free: &mut [bool],
         gmin: f64,
+        startup: Option<&BoundLayout>,
     ) -> Result<()> {
         let n = bias.len();
+        // OpenVAF switches idt(x, ic) from the derivative equation to
+        // state - ic = 0 during the initial-condition evaluation.
+        let flags = if startup.is_some_and(BoundLayout::has_implicit_storage) {
+            abi::ANALYSIS_TRAN | abi::ANALYSIS_IC
+        } else {
+            abi::ANALYSIS_TRAN
+        };
         for iter in 0..50 {
             let out = arena
-                .eval_dae_with_gmin(bias, 0., abi::ANALYSIS_TRAN, gmin, true)
+                .eval_dae_with_gmin(bias, 0., flags, gmin, true)
                 .map_err(native_error)?;
-            let mut g = Matrix::new(n);
-            for k in out.scatter.active_jacobian_indices() {
-                let (r, c) = out.scatter.jacobian[k];
-                g.add(r as usize, c as usize, out.jr[k]);
-            }
-            if iter == 0 {
+            let g = Self::bias_jacobian(&out);
+            // Only a speculative startup seed may skip unreachable rows.
+            // A bin measurement must fail on a singular internal block.
+            if let (0, Some(bound)) = (iter, startup) {
                 // Reachability through the static Jacobian, after summing
                 // collapsed entries. A floating island has no bias to follow.
                 let mut held: Vec<_> = free.iter().map(|f| !f).collect();
+                if bound.has_implicit_storage() {
+                    // A constant initial value needs no path to a terminal.
+                    for k in bound.implicit_storage() {
+                        held[k] |= g.get(k, k) != 0.;
+                    }
+                    // The current of an ideal voltage output is determined
+                    // by the external load during the global jump.
+                    for &slot in &bound.layout.flow_slots {
+                        let k = slot as usize;
+                        if !(0..n).any(|i| free[i] && g.get(i, k) != 0.) {
+                            free[k] = false;
+                        }
+                    }
+                }
                 loop {
                     let mut changed = false;
                     for k in 0..n {
@@ -9905,18 +10040,8 @@ impl Native {
                 }
             }
 
-            // Held slots have zero correction. Solve the small free block
-            // with the same pivot checks as the circuit's dense solve.
             let slots: Vec<_> = (0..n).filter(|&k| free[k]).collect();
-            let mut a = Matrix::new(slots.len());
-            let mut rhs = Vec::with_capacity(slots.len());
-            for (i, &r) in slots.iter().enumerate() {
-                rhs.push(-out.f[r]);
-                for (j, &c) in slots.iter().enumerate() {
-                    a.add(i, j, g.get(r, c));
-                }
-            }
-            let (step, _) = crate::linear::solve(&a, &rhs, &Backend::Auto)?;
+            let step = Self::internal_step(&g, &slots, |i| -out.f[i])?;
             let dv = slots
                 .iter()
                 .zip(&step)

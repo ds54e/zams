@@ -1,4 +1,4 @@
-//! Token edits for the selected ANSI module only. Keep expressions in the DUT
+//! Token edits for portable pads. Keep expressions in the DUT
 //! so parameter values, delay controls and event scheduling stay in its scope.
 use super::{boundary, sv_name, Result};
 use std::fmt::Write;
@@ -8,6 +8,33 @@ type Edits<'a> = Vec<(&'a str, String)>;
 pub(super) fn replace<'a>(edits: &mut Edits<'a>, tokens: &[&'a str], text: String) {
     edits.push((tokens[0], text));
     edits.extend(tokens[1..].iter().map(|&token| (token, String::new())));
+}
+
+// Icarus parses uninstantiated library modules too. Substitute a plain net
+// only in unreachable modules. Active pads need real driver resolution.
+pub(super) fn unused_norton_ports(
+    src: &str,
+    reachable: &super::BTreeSet<&str>,
+) -> Result<Option<String>> {
+    let tokens = super::tokens(src);
+    let mut edits = Vec::new();
+    for (name, module) in super::hierarchy::modules(&tokens) {
+        if reachable.contains(name) {
+            continue;
+        }
+        let Some(module) = module else { continue };
+        for i in 0..module.len() {
+            let width = match &module[i..] {
+                ["inout", "norton_net" | "EEnet", ..] => 1,
+                ["inout", "zams_norton_pkg", ":", ":", "norton_net" | "EEnet", ..] => 4,
+                _ => continue,
+            };
+            replace(&mut edits, &module[i + 1..=i + width], "wire".into());
+        }
+    }
+    (!edits.is_empty())
+        .then(|| super::apply_edits(src, edits))
+        .transpose()
 }
 
 // Separate the drive net from the receiver. In particular the analog reply
@@ -200,8 +227,8 @@ mod tests {
     fn lower(src: &str, map: &str) -> Result<String> {
         let mut map = Map::parse(map)?;
         map.portable_udn = map.udn != 0;
-        let validated = validate_ports(&[src.into()], &tokens(src), false, "dut", &map)?;
-        Ok(validated.lowered.unwrap().1)
+        let mut validated = validate_ports(&[src.into()], &tokens(src), false, "dut", &map, true)?;
+        Ok(validated.lowered.remove(&0).unwrap())
     }
 
     #[test]

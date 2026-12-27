@@ -5589,6 +5589,22 @@ fn solve_constraints(
         }
         col_rows
     };
+    let residual = |x: &[f64]| {
+        let mut rows = original.clone();
+        for (row, rhs, _) in &mut rows {
+            // Accumulate both the product error and the addition error
+            // before solving for the correction in physical units.
+            let (mut hi, mut lo) = (*rhs, 0.);
+            for &(j, a) in row.iter() {
+                let product = -a * x[j];
+                let (sum, tail) = two_sum(hi, product);
+                hi = sum;
+                lo += tail + (-a).mul_add(x[j], -product);
+            }
+            *rhs = hi + lo;
+        }
+        rows
+    };
     let (x, retry) = if jump_kcl
         .as_ref()
         .is_some_and(|k| k.mode == JumpSolve::Refined)
@@ -5597,20 +5613,7 @@ fn solve_constraints(
         // femtofarad row. Use equilibrated pivots for all three solves.
         let mut x = equilibrated_jump(original.clone(), col_rows, required.end, false)?;
         for _ in 0..2 {
-            let mut residual = original.clone();
-            for (row, rhs, _) in &mut residual {
-                // Accumulate both the product error and the addition error
-                // before solving for the correction in physical units.
-                let (mut hi, mut lo) = (*rhs, 0.);
-                for &(j, a) in row.iter() {
-                    let product = -a * x[j];
-                    let (sum, tail) = two_sum(hi, product);
-                    hi = sum;
-                    lo += tail + (-a).mul_add(x[j], -product);
-                }
-                *rhs = hi + lo;
-            }
-            let correction = equilibrated_jump(residual, incidence(), required.end, false)?;
+            let correction = equilibrated_jump(residual(&x), incidence(), required.end, false)?;
             for (v, d) in x.iter_mut().zip(correction) {
                 *v += d;
             }
@@ -5624,7 +5627,7 @@ fn solve_constraints(
         let first_solve = eliminate(original.clone(), col_rows, required.clone(), false);
         let scaled =
             first_solve.is_err() && jump_kcl.is_some() && columns > ORDERED_CONSTRAINT_LIMIT;
-        let x = if scaled {
+        let mut x = if scaled {
             let recovered = equilibrated_jump(original.clone(), incidence(), required.end, false)?;
             // Intermediate tangents can have conflicting right-hand sides. Keep
             // the recovered pivot order until Newton requests verification.
@@ -5654,8 +5657,40 @@ fn solve_constraints(
         if !verify {
             return Ok(x);
         }
+        if jump_kcl.is_none() {
+            // In a transposed projection, cancellation between coupled fluxes
+            // can leave tiny nonzero multipliers in a homogeneous rate block.
+            // Refine only after both pivot orders failed verification. Keep
+            // the original free-variable gauge and recheck every original row.
+            for _ in 0..2 {
+                let delta = eliminate(residual(&x), incidence(), required.clone(), false)?;
+                for (v, d) in x.iter_mut().zip(delta) {
+                    *v += d;
+                }
+                if constraint_error(&original, &x) == 0. {
+                    return Ok(x);
+                }
+            }
+        }
         (x, retry.ok())
     };
+    // A small state system can cross the sparse ordering threshold when
+    // its rate columns are appended. Redundant gate-charge constraints
+    // may then pivot before an exact KVL row. Retry in state order and
+    // require every original equation to pass at its original tolerance.
+    if jump_kcl.is_some()
+        && columns > ORDERED_CONSTRAINT_LIMIT
+        && required.end <= ORDERED_CONSTRAINT_LIMIT
+    {
+        for retry in [false, true] {
+            if let Ok(y) = eliminate_ordered(original.clone(), incidence(), required.clone(), retry)
+            {
+                if constraint_error(&original, &y) == 0. {
+                    return Ok(y);
+                }
+            }
+        }
+    }
     // Verification in original units failed. Only native electrical KCL rows have an
     // absolute tolerance in amperes. Check all other rows as before.
     if let Some(kcl) = jump_kcl.filter(|kcl| !kcl.rows.is_empty()) {

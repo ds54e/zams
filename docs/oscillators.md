@@ -14,6 +14,21 @@ settle to a constant before shooting. With `--sens`, you can also use
 `.ic` and `.tran` with `uic` to seed a charged tank. Use `--start` to skip
 early crossings and `--period` to supply a period estimate in seconds.
 
+For autonomous PSS, allow enough startup time for the amplitude and mode
+to settle. Before ending startup early, shooting compares the period,
+both extrema and the circuit state at the rising crossing with the
+preceding 16 cycles. This catches changes in another tank while the
+probe amplitude appears steady. When less than one cycle remains, shooting
+can use the last consistent pair. The solver checks transverse Floquet
+stability before reporting the waveform. If several stable modes coexist,
+use `--start` to select a later part of the transient.
+
+The refined shooting mesh starts at 256 intervals per cycle and doubles
+until the estimated step fits the `.tran` maximum step. This defaults to
+the first `.tran` argument. Reduce the maximum step to check frequency
+convergence. A tuning sweep uses the finest required mesh across its
+voltage points so a mesh change cannot appear as a tuning shift.
+
 Bare `--sens` selects resistors, inductors, capacitors, DC sources and MOS1
 widths and lengths. To select individual device parameters, pass flattened
 names such as `--sens Vdd,Cload,Mn1.w,Mn1.l,Mn1.kp`. The adjoint holds the
@@ -51,6 +66,24 @@ Closely spaced crossings or crossings above that limit can go undetected.
 
 Use an autonomous HB card such as `.hb auto 50meg 7 v(tank)` or supply the probe, nominal frequency and harmonic order on the command line. Each trim point and Monte Carlo trial starts from its own DC operating point.
 
+The accepted oscillation frequency defaults to 0.9 through 1.1 times
+`--fund`. Set `--band LO,HI` to override that interval. For free-running
+HB, a small-signal resonance can seed an orbit even when the resonance is
+outside the interval. The extended search spans one quarter of the lower
+limit through four times the upper limit. The converged frequency must
+still be in the requested interval. If a single-ended probe sees a passive
+port, HB can try a differential peer while keeping the requested voltage
+as the amplitude and phase reference. Use an explicit `v(p,n)` probe to
+select the pair directly. If a higher harmonic order reveals an orbit
+after a single-ended startup search failed, Monte Carlo counts a solver
+failure at the requested order.
+
+Free-running HB rejects a detected unstable transverse mode. A plain
+spectrum can carry a `stability unverified` warning when the additional
+adjoint residual or timing normalization check is inconclusive. Increase
+the harmonic order or use `--cross-check` for an independent shooting check
+before relying on that spectrum.
+
 | Analysis | Options and interpretation |
 | --- | --- |
 | Temperature compensation | `study pss --corner TT=osc.sp --engine hb --trim tcxo --temp -40,0,25,85,125 --fit-order 3` fits ppm relative to `--ref-temp 25`. The reference is solved separately when absent. Use at least two more temperatures than the order. |
@@ -63,6 +96,27 @@ Use an autonomous HB card such as `.hb auto 50meg 7 v(tank)` or supply the probe
 The frequency uncertainty estimate projects the independent residual onto the timing adjoint and includes a floating-point floor. Trim requires at most one part per billion and one thousandth of the effective linewidth. Each DCO step also requires combined uncertainty at most 1% of the absolute endpoint LSB. Increase harmonic order to check convergence. The shooting cross-check uses both Richardson frequency and mesh error with a limit of `min(0.001, 0.1/Q_eff)`, where `Q_eff = pi / -ln(rho)` and rho is the largest transverse multiplier magnitude.
 
 For autonomous HB phase noise, `--top-k K` adds source and signed sideband ranks. Add the displayed parts and one copy of `others_psd` per offset. With `--flicker`, request `--jitter-band LO,HI` explicitly with positive LO. The near-carrier model retains each baseband power law and treats translated power as white. Integrated flicker phase variance above 0.1 rad² is rejected. Use `--allan TAU,...` for dimensionless fractional-frequency Allan deviation over averaging times in seconds spanning at least ten cycles. RAW contains one point per offset.
+
+Autonomous HB and smooth shooting evaluate the timing sensitivity at each
+offset, including with `--flicker`. The near-carrier approximation follows
+the mean charges and fluxes of the bias network while treating the carrier
+harmonics as quasi-static. A tuning capacitor can suppress the contribution
+of a bias resistor above its pole. A coupling capacitor can admit noise
+from a path that has no DC response. Smooth shooting uses up to 31
+harmonics of the verified orbit for this correction.
+
+`diffusion_s` describes long-term white noise. The white `sigma_dT_s`
+estimate integrates the fractional-frequency spectrum up to half the
+oscillation frequency. Shooting ranks devices by their shares of this
+one-period variance. HB integrates the phase spectrum over the requested
+jitter band. The Allan model uses the low-offset coefficients.
+
+Use offsets well below the carrier. Both engines warn above the slowest
+transverse decay rate, `-f0 ln(rho)/(2 pi)` in Hz, where other modes can
+also affect the carrier sidebands. Check individual bias paths with
+`hb --autonomous --pxf` and a zero-valued test source. A source with
+one-sided density S contributes `S * pm_mag² / 2` to the linear
+single-sideband level.
 
 ## Event shooting and cycle energy
 

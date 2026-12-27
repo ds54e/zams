@@ -210,9 +210,7 @@ impl<'a> ScalarRequest<'a> {
         let (mut config, _) =
             crate::sim::measurement_config(deck, &c, self.flags, stop).map_err(TrialInputError)?;
         config.osdi_workers = 1;
-        config.white_noise_seed = config
-            .white_noise_seed
-            .map(|base| crate::sim::noise::trial_seed(base, run));
+        crate::sim::noise::seed_trial(&mut config, run);
         fidelity.configure_steps(&mut config);
         let mut sim = crate::sim::start_transient(deck, c, config, &resistances)?;
         crate::measure::sample_state(measures, sim.time, &sim.x);
@@ -292,13 +290,12 @@ impl<'a> ScalarRequest<'a> {
         let mut probes = vec![None; nodes.len()];
         if let Some((plan, axis, range)) = &self.rebuilt {
             let cache = crate::deck::ModelCache::default();
+            let mut history = RebuiltDc::default();
             // Keep one draw across the curve. Rebind node indices at each
             // point because temperature guards can change device order.
             let mut sample = |point: &LoadedDeck, c: &mut Circuit, nodes: &[Node]| -> Result<()> {
                 let bias = bias.map(|(name, value)| point.source_bias(name, value));
-                let x = counted_dc(c, counters, |c| {
-                    point.resistances(c)?.operating_point(c, 0., None, bias)
-                })?;
+                let x = history.solve(point, c, bias, counters)?;
                 let at = point.coordinates[*axis];
                 for m in &mut measures {
                     m.sample_rebuilt(c, at, &x)?;

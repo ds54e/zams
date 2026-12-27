@@ -117,7 +117,7 @@ impl Circuit {
     /// Parseval's identity gives the relative RMS of *all* omitted drive
     /// harmonics, including those between very narrow pulse edges.
     pub fn check_channel_drive(&self, f0: f64, k: usize) -> Result<f64> {
-        super::driven_grid(self.core.has_behavioral_sources, f0, k, 1)?;
+        super::driven_grid(self.needs_fine_hb_grid(), f0, k, 1)?;
         let mut worst = 0_f64;
         for (_, _, source) in &self.core.sources {
             let (power, kept) = match source {

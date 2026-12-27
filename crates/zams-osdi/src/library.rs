@@ -423,6 +423,7 @@ pub(crate) struct Model {
     pub name: String,
     pub nodes: Vec<String>,
     pub node_class: Vec<SlotClass>,
+    pub voltage_residual: Vec<bool>,
     pub terminals: usize,
     pub jac: Vec<OsdiJacobianEntry>,
     pub pairs: Vec<OsdiNodePair>,
@@ -1407,6 +1408,7 @@ impl Model {
             let mut electrical = Vec::new();
             let mut charge_offsets = Vec::new();
             let mut node_class = Vec::new();
+            let mut voltage_residual = Vec::new();
             let descriptor_nodes = array(d.nodes, d.num_nodes, "nodes")?;
             for (i, n) in descriptor_nodes.iter().enumerate() {
                 let node_name = name(n.name)?;
@@ -1468,6 +1470,7 @@ impl Model {
                     );
                 nodes.push(node_name);
                 node_class.push(class);
+                voltage_residual.push(residual_units == Some(b"V"));
                 charge_offsets.push(n.react_residual_off);
                 electrical.push(
                     matches!(class, SlotClass::Terminal | SlotClass::Internal)
@@ -1701,6 +1704,7 @@ impl Model {
                 typed_noise: false,
                 nodes,
                 node_class,
+                voltage_residual,
                 terminals: d.num_terminals as usize,
                 jac,
                 pairs,

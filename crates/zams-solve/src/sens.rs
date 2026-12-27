@@ -78,6 +78,9 @@ impl Devices {
     pub(super) fn ordinary(&self) -> &[Entry] {
         self.all.get().unwrap_or(&self.other)
     }
+    pub(super) fn ordinary_mut(&mut self) -> &mut [Entry] {
+        self.all.get_mut().unwrap_or(&mut self.other)
+    }
     fn expanded(&self) -> &Vec<Entry> {
         if self.rc.is_empty() {
             return &self.other;
@@ -123,7 +126,7 @@ impl<'a> IntoIterator for &'a mut Devices {
     type IntoIter = std::slice::IterMut<'a, Entry>;
     fn into_iter(self) -> Self::IntoIter {
         self.expanded();
-        self.all.get_mut().unwrap_or(&mut self.other).iter_mut()
+        self.ordinary_mut().iter_mut()
     }
 }
 
@@ -2021,6 +2024,7 @@ impl Circuit {
                           nodes: &[Node],
                           entries: &[(usize, usize)],
                           integrable: bool,
+                          conserving: bool,
                           relative_step: f64,
                           eval: &mut dyn FnMut(&[f64]) -> Result<Jacobians>|
          -> Result<()> {
@@ -2037,6 +2041,14 @@ impl Circuit {
                 return Ok(());
             }
             let (g0, c0) = eval(&bias)?;
+            // Charge conservation can leave a small off-diagonal capacitance
+            // as a difference of much larger terminal contributions. Its mean
+            // cannot track the center below the device's rounding precision.
+            let charge_floor = if conserving {
+                8. * f64::EPSILON * c0.iter().map(|c| c.abs()).fold(0., f64::max)
+            } else {
+                0.
+            };
             // D_x is linear in x. For mixed units, difference each driven
             // coordinate independently so a small current verification step
             // cannot erase a voltage perturbation. For two terminals a nearly
@@ -2102,6 +2114,7 @@ impl Circuit {
                     })
                     .fold(f64::INFINITY, f64::min)
                     * relative_step;
+                let initial_step = step;
                 let mut sample = |step: f64| {
                     let at = bias
                         .iter()
@@ -2117,12 +2130,23 @@ impl Circuit {
                 let mut previous_extrapolated: Option<Vec<Z>> = None;
                 let mut verifying = false;
                 let mut offsets = vec![[0.; 2]; entries.len()];
+                const REFINEMENTS: usize = 32;
                 for refinement in 0.. {
-                    if refinement == 32 {
+                    // Retry a failed BSIM4 direction with the equivalent
+                    // column-referenced adjoint. Restart the entire stencil
+                    // so the two roundoff histories never mix.
+                    if refinement == REFINEMENTS && conserving {
+                        step = initial_step;
+                        offsets.fill([0.; 2]);
+                        previous = None;
+                        previous_extrapolated = None;
+                        verifying = false;
+                    } else if refinement == REFINEMENTS || refinement == 2 * REFINEMENTS {
                         return Err(error(
                             "nonlinear bias sensitivity difference did not converge",
                         ));
                     }
+                    let recenter = refinement >= REFINEMENTS;
                     let (gp, cp) = sample(step)?;
                     let (gm, cm) = sample(-step)?;
                     let mut estimate = vec![Z::default(); nodes.len()];
@@ -2130,35 +2154,44 @@ impl Circuit {
                     let mut stalled = false;
                     for (k, &(row, col)) in entries.iter().enumerate() {
                         // Native ground indices are outside the local vector.
-                        if row >= nodes.len() || col >= nodes.len() || nodes[col] == GROUND {
+                        if (row >= nodes.len() && !recenter)
+                            || col >= nodes.len()
+                            || nodes[col] == GROUND
+                        {
                             continue;
                         }
                         // Two saturated samples can give the same slope at
                         // every refinement. Their mean must also approach the
                         // bias Jacobian, normally with O(step²) error.
-                        for (old, (plus, minus, center)) in offsets[k]
-                            .iter_mut()
-                            .zip([(gp[k], gm[k], g0[k]), (cp[k], cm[k], c0[k])])
-                        {
+                        for (old, (plus, minus, center, floor)) in offsets[k].iter_mut().zip([
+                            (gp[k], gm[k], g0[k], 0.),
+                            (cp[k], cm[k], c0[k], charge_floor),
+                        ]) {
                             let offset = (0.5 * plus + 0.5 * minus - center).abs();
                             let scale = plus.abs().max(minus.abs()).max(center.abs());
-                            stalled |= offset > 1e-6 * scale && offset > 0.5 * *old;
+                            stalled |= offset > (1e-6 * scale).max(floor) && offset > 0.5 * *old;
                             *old = offset;
                         }
                         let dg = (gp[k] - gm[k]) / (2. * step);
                         let dc = (cp[k] - cm[k]) / (2. * step);
+                        // BSIM4 series conductances can bury the channel
+                        // derivative on the diagonal. Each electrical column
+                        // sums to zero, including ground. Reference the dual
+                        // to that column's node so its diagonal weight is zero.
+                        let adj = dual.get(row).copied().unwrap_or_default();
+                        let adj = if recenter { adj - dual[col] } else { adj };
                         let dy = Z::new(dg, reactive(hz, dc));
                         // Refining past the precision of the Jacobian can
                         // produce several identical zero differences. Track
                         // subtraction noise in the same units as the gradient.
                         let noise = (f64::EPSILON / step)
                             * Z::new(g0[k], reactive(hz, c0[k])).abs()
-                            * dual[row].abs();
+                            * adj.abs();
                         if integrable {
-                            estimate[col] -= dual[row] * dy;
+                            estimate[col] -= adj * dy;
                             roundoff[col] += noise;
                         } else {
-                            estimate[axis] -= dual[row] * dy * x[col];
+                            estimate[axis] -= adj * dy * x[col];
                             roundoff[axis] += noise * x[col].abs();
                         }
                     }
@@ -2273,6 +2306,7 @@ impl Circuit {
                 nodes,
                 &entries,
                 dev.ac_charge_integrable(),
+                false,
                 // Richardson extrapolation removes the leading quadratic
                 // error. Start wide enough to resolve weak curvature on a
                 // large linear Jacobian before refining the stencil.
@@ -2300,7 +2334,13 @@ impl Circuit {
         if self.traits().osdi {
             let workspace = self.workspace.lock().unwrap();
             let mut pool = workspace.native.as_ref().unwrap().pool.lock().unwrap();
-            for (layout, arena) in self.core.layouts.iter().zip(&mut pool.devices) {
+            for ((layout, arena), (recipe, _)) in self
+                .core
+                .layouts
+                .iter()
+                .zip(&mut pool.devices)
+                .zip(self.core.recipes.iter())
+            {
                 let nodes: Vec<_> = layout.rows().iter().copied().map(Node).collect();
                 let entries: Vec<_> = arena
                     .scatter()
@@ -2314,6 +2354,7 @@ impl Circuit {
                     &nodes,
                     &entries,
                     true,
+                    recipe.model.eq_ignore_ascii_case("bsim4_ecl"),
                     f64::EPSILON.powf(0.2),
                     &mut |at| {
                         if let Some(image) = &history {

@@ -57,6 +57,10 @@ impl OsdiArena {
 
     /// Override the default HiSIM_HV drain test ceiling with the card rating.
     pub fn qualify_with_hv_rating(&mut self, hv_rating: f64) -> Result<()> {
+        self.with_probe(|arena| arena.run_qualification(hv_rating))
+    }
+
+    fn run_qualification(&mut self, hv_rating: f64) -> Result<()> {
         if !hv_rating.is_finite() || hv_rating <= 0. {
             return Err(invalid("invalid HV rating"));
         }

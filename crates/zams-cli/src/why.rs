@@ -44,6 +44,7 @@ Inspect the circuit's structural pattern and ideal voltage laws at the observati
               analyses, defaulting to DC if none are present.
   --time      Observation time in seconds (default 0). Initial DC runs at time 0.
   --live      Run the selected solve and report the original driver lines on failure.
+              Select one deck point. Multiple .step or .temp points are refused.
               Transient runs from initialization to --time (default .tran stop).
               DC runs a deck's .dc sweep when --time is omitted.
               Jump advances to --time and projects the state across the jump.
@@ -194,7 +195,7 @@ fn evaluate(
         // Preserve UIC until the active analysis is known.
         plan.transient = cards.analysis.as_deref() != Some("dc");
         if plan.template.point_count() != 1 {
-            return Err("this command requires a single deck point".into());
+            return Err(live::single_point_error(cards));
         }
         let deck = plan.point(0, &cache)?;
         if !auto || cards.analysis.as_deref() == Some("dc") || deck.tran.is_some() {
@@ -494,6 +495,9 @@ fn inspect_deck(
     } else {
         deck.finish_circuit(builder)?
     };
+    if deck.elements().is_empty() && c.initial().is_empty() {
+        return Err(crate::outcome::input("deck contains no circuit elements"));
+    }
     if live {
         if report.doctor {
             if flags.contains_key("--threads") {
@@ -599,10 +603,6 @@ fn inspect_deck(
             }
         }
         return Ok(());
-    }
-
-    if deck.elements().is_empty() && c.initial().is_empty() {
-        return Err(crate::outcome::input("deck contains no circuit elements"));
     }
 
     // The charge-only projection omits currents recovered by differentiated

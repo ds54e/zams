@@ -34,6 +34,9 @@ struct Surface<'a> {
     sampling: &'a Sampling,
     metrics: &'a [String],
     limit: &'a Limit,
+    // A trial can have a valid metric and still fail a mandatory check.
+    // Publish one deterministic diagnostic after the parallel audit.
+    assertion: std::sync::Mutex<Option<(Exit, String)>>,
 }
 impl Surface<'_> {
     fn metric(&self, x: &[f64]) -> Search<f64> {
@@ -42,9 +45,26 @@ impl Surface<'_> {
             .point
             .injected(self.sampling, x, 0, self.metrics)
             .map_err(|_| SolverFailures)?;
-        Ok(f64::from_bits(
-            *trial.metric_bits.get(col).ok_or(SolverFailures)?,
-        ))
+        let verdict = match trial.status {
+            TrialStatus::Ok => None,
+            TrialStatus::SolverFailed { .. } => return Err(SolverFailures),
+            TrialStatus::AssertionFailed(message) => Some((Exit::Fail, message)),
+            TrialStatus::AssertionUnknown(message) => Some((Exit::Inconclusive, message)),
+        };
+        if let Some((exit, message)) = verdict {
+            let mut assertion = self.assertion.lock().unwrap();
+            if assertion.as_ref().is_none_or(|(old, text)| {
+                old.merge(exit) != *old || (*old == exit && message < *text)
+            }) {
+                *assertion = Some((exit, message));
+            }
+        }
+        trial
+            .metric_bits
+            .get(col)
+            .map(|&bits| f64::from_bits(bits))
+            .filter(|v| v.is_finite())
+            .ok_or(SolverFailures)
     }
     // A clipped response may put finite probability on the boundary.
     // Keep the continuous margin for optimization and score ties by spec.
@@ -302,11 +322,13 @@ impl Request {
                     sampling: &sampling,
                     metrics,
                     limit,
+                    assertion: Default::default(),
                 };
                 let mut x = vec![0.; labels.len()];
                 let mut exit = Exit::Ok;
                 let mut extra = String::new();
                 let mut reason = None;
+                let mut value = None;
                 if let Some(saved) = &saved {
                     let row = object(saved[rows.len()])?;
                     if row.get("fingerprint") != Some(&quoted(&fingerprint).as_str())
@@ -329,7 +351,12 @@ impl Request {
                     // or infer its verdict from a value on the WCD boundary.
                     exit = match row.get("status").copied() {
                         Some(r#""PASS""#) => Exit::Ok,
-                        Some(r#""FAIL""#) => Exit::Fail,
+                        Some(r#""FAIL""#) => {
+                            if let Some(token) = row.get("reason").filter(|&&s| s != "null") {
+                                reason = Some(Json::new(token, "reason").string()?);
+                            }
+                            Exit::Fail
+                        }
                         Some(r#""INCONCLUSIVE""#) => {
                             let token = row.get("reason").ok_or("missing corner reason")?;
                             reason = Some(Json::new(token, "reason").string()?);
@@ -342,15 +369,18 @@ impl Request {
                         if sampling.unsupported() {
                             return Err(UnsupportedDistribution);
                         }
+                        let nominal = surface.metric(&x)?;
+                        if self.mode == "wcd" && !limit.accepts(nominal) {
+                            exit = Exit::Fail;
+                        }
+                        if exit == Exit::Fail || surface.assertion.lock().unwrap().is_some() {
+                            value = Some(nominal);
+                            return Ok(());
+                        }
                         let proposal = Proposal::new(seed, x.len());
                         if self.mode == "wcc" {
                             x = surface.wcc(&proposal, self.radius)?;
                         } else {
-                            let nominal = surface.metric(&x)?;
-                            if !limit.accepts(nominal) {
-                                exit = Exit::Fail;
-                                return Ok(());
-                            }
                             x = surface.design_point(x.clone())?;
                             extra = surface.confirm(proposal, &x, seed, threads)?;
                         }
@@ -370,10 +400,17 @@ impl Request {
                     .map(|(k, v)| format!("{}:{v}", quoted(k)))
                     .collect::<Vec<_>>()
                     .join(",");
-                let value = surface.metric(&x).ok();
+                let value = value.or_else(|| surface.metric(&x).ok());
                 let (_, threshold, sign) = limit.axis();
                 let g = value.map(|v| sign * (v - threshold));
-                if saved.is_some() && exit != Exit::Inconclusive && !g.is_some_and(f64::is_finite) {
+                if let Some((status, message)) = surface.assertion.into_inner().unwrap() {
+                    writeln!(std::io::stderr(), "point {i} {spec}: {message}")?;
+                    exit = exit.merge(status);
+                    reason = Some(message);
+                } else if saved.is_some()
+                    && exit != Exit::Inconclusive
+                    && !g.is_some_and(f64::is_finite)
+                {
                     return Err(SolverFailures.label().into());
                 }
                 let mut check = outcome::Check::new(format!("{i} {spec}"), "corner", exit);

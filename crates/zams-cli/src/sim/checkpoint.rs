@@ -107,8 +107,19 @@ impl<'a> Pending<'a> {
         sim.save_analog_with_context(
             fs::File::create(&tmp).map_err(crate::outcome::output)?,
             &context,
-        )?;
+        )
+        .map_err(|err| match &err {
+            // Only the writer's I/O failures are publication errors. Image
+            // construction and solver validation retain their original class.
+            zams_api::AmsError::ProtocolViolation(msg)
+                if msg.starts_with("writing analog checkpoint: ") =>
+            {
+                crate::outcome::output(err)
+            }
+            _ => err.into(),
+        })?;
         zams_cli::publish::replace_regular(&tmp, path).map_err(crate::outcome::output)?;
+        crate::outcome::artifact(path, path, true).map_err(crate::outcome::output)?;
         let _ = writeln!(
             std::io::stderr(),
             "saved analog checkpoint at {:.17e} s",

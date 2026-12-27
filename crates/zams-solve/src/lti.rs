@@ -11,6 +11,8 @@ use crate::{error, Complex64 as Z, PowerLaw, Result};
 
 use std::sync::Arc;
 
+#[path = "lti/margins.rs"]
+mod margins;
 #[path = "port.rs"]
 mod port;
 pub use port::PortPoint;

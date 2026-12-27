@@ -2,10 +2,7 @@
 //! Fourier transform sqrt(S(t)) b(t)^T lambda(t) before taking powers.
 //! Squaring individual MNA rows or individual Jacobian bands loses cross terms.
 use super::*;
-use crate::{
-    periodic::noise::{self as devices, Contributor},
-    rf::NoiseChannel,
-};
+use crate::{deck::Contributor, periodic::noise as devices, rf::NoiseChannel};
 use std::collections::BTreeMap;
 use zams_solve::{
     floquet::{NoiseSource, NoiseSpectrum},
@@ -270,6 +267,86 @@ fn channel_powers(
     Ok(())
 }
 
+// A quiet input can have zero orbit residual and still mix noise from
+// outside the adjoint's -K..K bands. Check the flow and charge derivatives
+// separately on an odd grid independent of the HB collocation grid.
+fn check_conversion_energy(circuit: &Circuit, hb: &HarmonicBalance, tolerance: f64) -> Result<()> {
+    let traits = circuit.traits();
+    if !(traits.nl_static || traits.nl_charge || traits.osdi) || tolerance >= 1. {
+        return Ok(());
+    }
+    let k = hb.harmonics.len() - 1;
+    let n = 2 * hb.pnoise_sample_count() + 1;
+    let roots: Vec<_> = (0..n)
+        .map(|i| {
+            let (s, c) = (std::f64::consts::TAU * i as f64 / n as f64).sin_cos();
+            Z::new(c, s)
+        })
+        .collect();
+    let mut state = vec![0.; hb.harmonics[0].len()];
+    let mut reference: Option<[zams_solve::linear::Matrix; 2]> = None;
+    let mut traces = BTreeMap::new();
+    for i in 0..n {
+        for (v, dc) in state.iter_mut().zip(&hb.harmonics[0]) {
+            *v = dc.re;
+        }
+        for (h, band) in hb.harmonics.iter().enumerate().skip(1) {
+            let w = roots[i * h % n];
+            for (v, &z) in state.iter_mut().zip(band) {
+                *v += 2. * (w * z).re;
+            }
+        }
+        let (g, c) = circuit.transient_jacobians(0., &state)?;
+        let Some([g0, c0]) = &reference else {
+            reference = Some([g, c]);
+            continue;
+        };
+        // Store only changing entries. Include slots that vanish or first
+        // become nonzero away from phase zero.
+        for (kind, base, current) in [("G", g0, &g), ("C", c0, &c)] {
+            for row in 0..state.len() {
+                if base.row(row) == current.row(row) {
+                    continue;
+                }
+                for &(col, _) in base.row(row).iter().chain(current.row(row)) {
+                    let initial = base.get(row, col);
+                    let value = current.get(row, col);
+                    if value != initial {
+                        traces
+                            .entry((kind, row, col))
+                            .or_insert_with(|| vec![initial; n])[i] = value;
+                    }
+                }
+            }
+        }
+    }
+    for ((kind, row, col), mut trace) in traces {
+        // Normalize before squaring so both tiny capacitances and large
+        // transconductances can be tested using relative power.
+        let scale = trace.iter().map(|v| v.abs()).fold(0., f64::max);
+        for v in &mut trace {
+            *v /= scale;
+        }
+        let total = trace.iter().map(|v| v * v).sum::<f64>() / n as f64;
+        let mut kept = (trace.iter().sum::<f64>() / n as f64).powi(2);
+        for h in 1..=k {
+            let bin = trace
+                .iter()
+                .enumerate()
+                .fold(Z::default(), |sum, (i, &v)| sum + roots[i * h % n] * v);
+            kept += 2. * (bin.abs() / n as f64).powi(2);
+        }
+        // Allow for rounding in the Parseval subtraction at tight tolerances.
+        let omitted = (total - kept) / total;
+        if !omitted.is_finite() || omitted > tolerance + 8. * n as f64 * f64::EPSILON {
+            return Err(format!(
+                "HB noise sideband truncation (K={k}, {kind}[{row},{col}] conversion energy outside band={omitted:e}). Increase --harmonics"
+            ).into());
+        }
+    }
+    Ok(())
+}
+
 // The half-band fold retains the same orbit and adjoint. Cyclostationary
 // cross terms can make either fold larger, so check both directions.
 fn check_truncation(hz: f64, k: usize, full: f64, half: f64, tolerance: f64) -> Result<()> {
@@ -413,7 +490,7 @@ pub(super) fn run(
         return Err("--nf accepts ssb or dsb".into());
     }
     let mut channels = Vec::new();
-    let (mut b, typed) = deck.assemble(true, ranked.then_some(&mut channels))?;
+    let (mut b, typed) = deck.assemble(true, ranked.then_some(&mut channels), None)?;
     let (p, n) = parse_signal(deck, label)?.builder_nodes(&b)?;
     // A private readout row also handles differential voltage and branch currents.
     let output = b.aux_unknown();
@@ -452,8 +529,11 @@ pub(super) fn run(
         devices::load(deck, &mut circuit, typed)?
     };
     circuit.set_osdi_workers(workers);
-    let hb = table.orbit(&circuit, fund, k)?;
+    let hb = table
+        .orbit(&circuit, fund, k)
+        .map_err(super::driven_error)?;
     deck.resistances(&circuit)?.check_hb(&hb)?;
+    check_conversion_energy(&circuit, &hb, tolerance)?;
     let units = psd_units(label);
     let mut columns = vec!["frequency_hz", "output_psd", "units", "half_band_psd"];
     if source.is_some() {
@@ -608,7 +688,7 @@ pub(super) fn run(
                 total,
                 powers
                     .into_iter()
-                    .map(|((owner, _), v)| (super::super::groups::key(deck, mode, &owner.name), v)),
+                    .map(|((owner, _), v)| (owner.group(deck, mode), v)),
             );
             continue;
         }

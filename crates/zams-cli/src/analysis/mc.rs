@@ -93,7 +93,7 @@ impl Batches {
                 rows: std::slice::from_ref(row),
             })
             .collect();
-        raw::mc_multi_plot(file.path, &trials).map_err(crate::outcome::output)
+        file.publish(|path| raw::mc_multi_plot(path, &trials))
     }
 }
 
@@ -186,6 +186,7 @@ impl Writer<'_> {
         &mut self,
         draw: Option<f64>,
         values: &[Option<f64>],
+        unresolved: bool,
         fields: impl std::fmt::Display,
     ) -> std::result::Result<(), String> {
         // Record before the summary reduction. A failed run still occupies
@@ -197,7 +198,7 @@ impl Writer<'_> {
         let rows = match &mut self.report {
             Report::Rows(rows) => rows,
             Report::Summary(samples) => {
-                samples.record(draw, values);
+                samples.record(draw, values, unresolved);
                 return Ok(());
             }
         };
@@ -214,7 +215,7 @@ impl Writer<'_> {
         run: u64,
         draw: Option<f64>,
         result: Result<Vec<Option<f64>>>,
-        hashes: Option<[u64; 2]>,
+        cosim: Option<cosim::CompletedTrial>,
     ) -> std::result::Result<(), String> {
         let missing = self.table.missing();
         // A finite mean and sigma can still overflow on a particular trial.
@@ -243,18 +244,10 @@ impl Writer<'_> {
             .columns
             .get(1 + usize::from(draw.is_some()))
             .is_some_and(|key| key == "status");
-        let (status, values) = match result {
-            Ok(values) if !self.autonomous && values.contains(&None) => {
-                let mut check = crate::outcome::Check::new(
-                    "unresolved measurement",
-                    "measure",
-                    crate::Exit::Inconclusive,
-                );
-                check.point = Some(self.first_trial + run as usize);
-                crate::outcome::check(check);
-                ("unresolved", values)
-            }
-            Ok(values) => ("ok", values),
+        let solved = result.is_ok();
+        let verdict = cosim.as_ref().map_or(crate::Exit::Ok, |c| c.verdict);
+        let values = match result {
+            Ok(values) => values,
             Err(e) => {
                 if crate::orbit_diagnostic(&e.to_string()).is_some() {
                     return Err(format!("MC run {run}: {e}"));
@@ -282,8 +275,38 @@ impl Writer<'_> {
                 } else {
                     0
                 };
-                ("failed", vec![None; cells])
+                vec![None; cells]
             }
+        };
+        // A missing conditional column still counts even when a cosim
+        // trial has a verdict for every scalar it actually produced.
+        let unresolved = match &cosim {
+            Some(info) if solved => {
+                info.unresolved
+                    || self
+                        .positions
+                        .as_ref()
+                        .is_some_and(|p| p.len() < values.len())
+            }
+            _ => values.contains(&None),
+        };
+        // Binding map verdicts have already been recorded. Keep the
+        // scalar values and hashes of a completed run even on a failure.
+        let status = if !solved || verdict == crate::Exit::Fail {
+            "failed"
+        } else if verdict == crate::Exit::Inconclusive {
+            "unresolved"
+        } else if !self.autonomous && unresolved {
+            let mut check = crate::outcome::Check::new(
+                "unresolved measurement",
+                "measure",
+                crate::Exit::Inconclusive,
+            );
+            check.point = Some(self.first_trial + run as usize);
+            crate::outcome::check(check);
+            "unresolved"
+        } else {
+            "ok"
         };
         let width = self.table.columns.len();
         let quote = if self.table.json { "\"" } else { "" };
@@ -299,7 +322,7 @@ impl Writer<'_> {
             if status_column {
                 write!(out, ",{quote}{status}{quote}")?;
             }
-            if status == "failed" {
+            if !solved {
                 let written = 1 + usize::from(status_column) + usize::from(draw.is_some());
                 for _ in written..width {
                     write!(out, ",{missing}")?;
@@ -311,15 +334,15 @@ impl Writer<'_> {
                         None => write!(out, ",{missing}")?,
                     }
                 }
-                if let Some(pair) = hashes {
-                    for hash in pair {
+                if let Some(trial) = &cosim {
+                    for hash in trial.hashes {
                         write!(out, ",{quote}{hash:016x}{quote}")?;
                     }
                 }
             }
             Ok(())
         });
-        self.row(draw, &values, fields)
+        self.row(draw, &values, unresolved, fields)
     }
 }
 

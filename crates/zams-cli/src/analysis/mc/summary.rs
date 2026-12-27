@@ -126,7 +126,7 @@ impl Samples {
         }
     }
 
-    pub fn record(&mut self, draw: Option<f64>, values: &[Option<f64>]) {
+    pub fn record(&mut self, draw: Option<f64>, values: &[Option<f64>], unresolved: bool) {
         if let Some(draw) = draw {
             let column = self.source.get_or_insert_default();
             if draw.is_finite() {
@@ -143,7 +143,7 @@ impl Samples {
                 false
             }
         } else {
-            self.unresolved += u64::from(values.iter().any(|v| v.is_none_or(|x| !x.is_finite())));
+            self.unresolved += u64::from(unresolved);
             true
         };
         let mut all = eligible;

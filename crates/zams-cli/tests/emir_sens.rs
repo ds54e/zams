@@ -363,3 +363,125 @@ fn certified_pdn_and_sensitivities_share_the_dc_operating_point() {
         }
     }
 }
+
+#[test]
+fn issue_0889_rc_edge_refines_average_and_rms_where_charge_flows() {
+    let deck = include_str!("../../../tests/fixtures/issues/0889/rc.sp");
+    for (edge, reltol, avg, rms) in [
+        ("1.1n", "", 99.8, 1e6),
+        ("1.1n", "", 1e6, 2197.),
+        ("1.1n", ".option reltol=1e-5", 99.9, 1e6),
+        ("1n", ".option reltol=1e-3", 99.8, 1e6),
+    ] {
+        let f = Fixture::new(
+            &deck
+                .replace("1.1n", edge)
+                .replace(".end", &format!("{reltol}\n.end")),
+        );
+        fs::write(
+            f.0.join("grid.spef"),
+            include_str!("../../../tests/fixtures/issues/0889/rc.spef"),
+        )
+        .unwrap();
+        fs::write(
+            f.0.join("metal.toml"),
+            format!("[M1]\navg=\"{avg} A/m\"\nrms=\"{rms} A/m\"\npeak=\"1e6 A/m\"\n"),
+        )
+        .unwrap();
+        let report = parse(&f.run(
+            &[
+                "emir",
+                "test.sp",
+                "--spef",
+                "grid.spef",
+                "--pad",
+                "vdd",
+                "--limits",
+                "metal.toml",
+                "--threads",
+                "1",
+                "--json",
+            ],
+            1,
+        ));
+        let summary = &report["summary"];
+        assert!(matches!(summary["time_resolved"], Json::True));
+        let wire = &summary["segments"].array()[0];
+        assert_eq!(wire["status"].string(), "FAIL");
+        // C delta V / T is independent of ramp duration. For a linear
+        // ramp, integrate the squared exponential charging current on
+        // either side of the ramp end (tau = 1 ns, tr/tau = 0.1).
+        let expected_rms = if edge == "1n" {
+            (0.1_f64.powi(2) * 0.5e-3).sqrt()
+        } else {
+            ((0.1 + (-0.1_f64).exp_m1()) * 1e-3).sqrt()
+        };
+        assert!((wire["i_avg_a"].number() / 100e-6 - 1.).abs() < 5e-4);
+        assert!((wire["i_rms_a"].number() / expected_rms - 1.).abs() < 5e-4);
+    }
+}
+
+#[test]
+fn issue_0931_thermal_peak_controls_refinement_and_uncertainty() {
+    let deck = include_str!("../../../tests/fixtures/issues/0931/heat.sp");
+    for (step, limit, code) in [
+        ("50n", "10", 1),
+        ("10n", "10", 1),
+        ("1n", "10", 1),
+        ("0.1n", "10", 1),
+        ("50n", "10.267", 5),
+        ("50n", "11", 0),
+    ] {
+        let f = Fixture::new(&deck.replace("50n", step));
+        fs::write(
+            f.0.join("w.dspf"),
+            include_str!("../../../tests/fixtures/issues/0931/w.dspf"),
+        )
+        .unwrap();
+        fs::write(
+            f.0.join("metal.toml"),
+            "[M1]\navg=\"1e9 A/m\"\nrms=\"1e9 A/m\"\npeak=\"1e9 A/m\"\n",
+        )
+        .unwrap();
+        let report = parse(&f.run(
+            &[
+                "emir",
+                "test.sp",
+                "--dspf",
+                "w.dspf",
+                "--pad",
+                "vdd",
+                "--limits",
+                "metal.toml",
+                "--solver",
+                "amg",
+                "--self-heating",
+                "--rth-ambient",
+                "10",
+                "--max-delta-t",
+                limit,
+                "--threads",
+                "1",
+                "--json",
+            ],
+            code,
+        ));
+        let summary = &report["summary"];
+        let heating = &summary["self_heating"];
+        assert!(matches!(heating["converged"], Json::True));
+        assert_eq!(matches!(summary["time_resolved"], Json::True), code != 5);
+        assert_eq!(heating["violators"].array().len(), usize::from(code == 1));
+        assert!(heating["max_delta_t_k"].number() < 1.);
+        if code == 1 {
+            // The flat top alone, starting at ambient, reaches 10.013 K.
+            let p = 0.393_f64.powi(2) * 10.;
+            let g = 0.1 - 0.0039 * p;
+            let lower = -p / g * (-10. * g).exp_m1();
+            assert!(heating["peak_transient_delta_t_k"].number() > lower);
+            assert!(report["checks"]
+                .array()
+                .iter()
+                .any(|c| c["name"].string().ends_with(".delta_t")));
+        }
+    }
+}

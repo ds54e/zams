@@ -18,6 +18,13 @@ pub struct WireTrace {
     pub cancellation_a: f64,
 }
 impl Circuit {
+    /// Constant mutual flux uses a device charge stamp, but the same fixed
+    /// Jacobian proof used for LU reuse lets us refine it as a linear circuit.
+    pub fn emir_peak_refinement(&self) -> Option<&'static str> {
+        self.peak_refinement()
+            .filter(|_| !self.is_purely_linear_for_lu_reuse())
+    }
+
     /// Input order is extraction order, including parallel resistors.
     pub fn wire_traces(&self, edges: &[(Node, Node, f64)]) -> Vec<WireTrace> {
         let rows = self.stiff_currents();
@@ -59,7 +66,7 @@ impl Simulator {
     /// Dense samples can miss a nonlinear current spike between steps.
     /// Even with DC sources, stored charge can drive a transient.
     pub fn emir_time_resolved(&self) -> bool {
-        !self.circuit.traits().nonlinear()
+        self.circuit.emir_peak_refinement().is_none()
             && !self.circuit.has_opaque_time_law()
             && self
                 .circuit

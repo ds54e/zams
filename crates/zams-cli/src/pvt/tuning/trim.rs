@@ -1,5 +1,5 @@
 //! Every point starts with a fresh elaboration, DC bias and resonance search.
-use super::{derivative, scalar, Result};
+use super::{derivative, outcome, scalar, worker_error, Exit, Result};
 use crate::{analysis::hb::autonomous as hb, deck::load_deck};
 use std::{collections::BTreeMap, fmt::Write, path::Path, thread};
 type Flags = BTreeMap<String, String>;
@@ -57,7 +57,7 @@ struct Point {
     gain: f64,
 }
 fn point(file: &str, flags: &Flags, voltage: Option<f64>) -> Result<Point> {
-    let mut deck = load_deck(Path::new(file), flags)?;
+    let mut deck = load_deck(Path::new(file), flags).map_err(outcome::input_source)?;
     let source = if let Some(v) = voltage {
         let name = deck
             .element_name(flags.get("--source").map_or("Vctrl", String::as_str))?
@@ -74,10 +74,20 @@ fn point(file: &str, flags: &Flags, voltage: Option<f64>) -> Result<Point> {
     } else {
         None
     };
-    let circuit = deck.circuit()?;
-    let (_, orbit, _) = hb::solve(&deck, &circuit, flags, 1, &mut std::io::stderr())?;
-    let adj = circuit.hb_auto_adjoint(&orbit)?;
-    adj.check_frequency()?;
+    let circuit = deck.circuit().map_err(outcome::input_source)?;
+    let (_, orbit, _) =
+        hb::solve(&deck, &circuit, flags, 1, &mut std::io::stderr()).map_err(|e| {
+            // HB also validates the sweep options before entering the solver.
+            if e.is::<zams_api::AmsError>() {
+                outcome::execution(e)
+            } else {
+                e
+            }
+        })?;
+    let adj = circuit
+        .hb_auto_adjoint(&orbit)
+        .map_err(outcome::execution)?;
+    adj.check_frequency().map_err(outcome::execution)?;
     let gain = if let Some(s) = source {
         *adj.source_sensitivities
             .get(&s)
@@ -128,7 +138,8 @@ pub(super) fn curve(flags: &Flags, corner: &str, file: &str) -> Result<String> {
             let solve = |t: f64| {
                 let mut sample = flags.clone();
                 sample.insert("--temp".into(), t.to_string());
-                point(file, &sample, None).map_err(|e| format!("T={t}: {e}"))
+                point(file, &sample, None)
+                    .map_err(|e| outcome::classify(e.as_ref()).error(format!("T={t}: {e}")))
             };
             let points = temps
                 .iter()
@@ -141,7 +152,7 @@ pub(super) fn curve(flags: &Flags, corner: &str, file: &str) -> Result<String> {
                 solve(reference)?.hz
             };
             let ppm: Vec<_> = points.iter().map(|p| 1e6 * (p.hz - fref) / fref).collect();
-            let fit = fit(&temps, &ppm, order)?;
+            let fit = fit(&temps, &ppm, order).map_err(outcome::execution)?;
             for (((t, p), y), estimate) in temps.iter().zip(points).zip(ppm).zip(fit) {
                 writeln!(
                     rows,
@@ -161,17 +172,20 @@ pub(super) fn curve(flags: &Flags, corner: &str, file: &str) -> Result<String> {
             }
             let points = volts
                 .iter()
-                .map(|&v| point(file, flags, Some(v)))
+                .map(|&v| {
+                    point(file, flags, Some(v)).map_err(|e| {
+                        outcome::classify(e.as_ref()).error(format!("Vctrl={v} V: {e}"))
+                    })
+                })
                 .collect::<Result<Vec<_>>>()?;
             let hz: Vec<_> = points.iter().map(|p| p.hz).collect();
             for (i, p) in points.iter().enumerate() {
                 let slope = derivative(&volts, &hz, i);
                 if !slope.is_finite() || (slope - p.gain).abs() > 0.01 * p.gain.abs() {
-                    return Err(format!(
+                    return Err(Exit::Inconclusive.error(format!(
                         "unresolved VCXO derivative at {} V: adjoint {} vs {slope}",
                         volts[i], p.gain
-                    )
-                    .into());
+                    )));
                 }
                 writeln!(
                     rows,
@@ -209,30 +223,35 @@ pub(super) fn curve(flags: &Flags, corner: &str, file: &str) -> Result<String> {
                                         "--set".into(),
                                         &format!("{param}={code}"),
                                     )
-                                    .map_err(|e| e.to_string())?;
+                                    .map_err(|e| worker_error(format!("code {code}"), e))?;
                                     point(file, &sample, None)
-                                        .map_err(|e| format!("code {code}: {e}"))
+                                        .map_err(|e| worker_error(format!("code {code}"), e))
                                 })
-                                .collect::<std::result::Result<Vec<_>, String>>()
+                                .collect::<std::result::Result<Vec<_>, _>>()
                         })
                     })
                     .collect();
                 let mut points = Vec::with_capacity(codes.len());
                 for job in handles {
-                    points.extend(job.join().map_err(|_| "DCO worker panicked")??);
+                    points.extend(
+                        job.join()
+                            .map_err(|_| outcome::execution("DCO worker panicked"))?
+                            .map_err(|(exit, message)| exit.error(message))?,
+                    );
                 }
                 Ok(points)
             })?;
             let first = points[0].hz;
             let lsb = (points.last().unwrap().hz - first) / last as f64;
             if lsb == 0. || !lsb.is_finite() {
-                return Err("unresolved DCO endpoint LSB".into());
+                return Err(Exit::Inconclusive.error("unresolved DCO endpoint LSB"));
             }
             let mut monotone = true;
             for (pair, index) in points.windows(2).zip(codes.windows(2)) {
                 if index[1] == index[0] + 1 {
                     if pair[0].unc + pair[1].unc > 0.01 * lsb.abs() {
-                        return Err(format!("unresolved DCO step at code {}", index[1]).into());
+                        return Err(Exit::Inconclusive
+                            .error(format!("unresolved DCO step at code {}", index[1])));
                     }
                     monotone &= (pair[1].hz - pair[0].hz) / lsb > 0.;
                 }

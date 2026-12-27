@@ -1112,6 +1112,7 @@ impl Circuit {
         self.check_qp_band(&grid, [f1, f2])?;
         let (bias, tones) = self.hb_drives([f1, f2], lattice.orders())?;
         let (circuit, dc, dc_drive) = self.hb_bias(bias)?;
+        circuit.hb_check_osdi_time(f1.min(f2), |i| dc[i])?;
         let mut drive = vec![Vec::new(); grid.indices.len()];
         drive[0] = dc_drive.into_iter().map(|r| Z::new(r, 0.)).collect();
         for (axis, harmonics) in tones.into_iter().enumerate() {

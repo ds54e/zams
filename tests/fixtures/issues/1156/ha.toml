@@ -1,0 +1,9 @@
+netlist="cell.sp"
+slews_ps=[60]
+loads_ff=[5]
+[macro]
+name="HA"
+supplies=["vdd:1"]
+pins=["a:input:vdd","b:input:vdd","s:output:vdd","co:output:vdd"]
+states=["00","10","01","11"]
+arcs=["a:co:01"]

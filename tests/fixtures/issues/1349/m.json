@@ -1,0 +1,3 @@
+{"schema_version":3,"structure":{"settings":{"vdd":"vdd","rhi":1,"rlo":1},"timing_max_step_ps":500,
+ "ports":{"d2a":[{"port":"ck","node":"ck"}],"a2d":[{"port":"d","node":"d"}]}},
+ "checks":{"setup_hold":[{"name":"cap","data":"d","clock":"ck","setup_ps":116.41}]}}

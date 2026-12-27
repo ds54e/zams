@@ -5,8 +5,15 @@ use libloading::Library;
 use std::ffi::{CStr, c_char};
 use std::io::Write;
 
+// OSDI returns the simulator's opaque eval handle to the logger. Tag only
+// synthetic biases, even when another arena is solving with the same DSO.
+pub(crate) fn probe_handle() -> Data {
+    static PROBE: u8 = 0;
+    std::ptr::from_ref(&PROBE).cast_mut().cast()
+}
+
 unsafe extern "C" fn log(_handle: Data, msg: *mut c_char, level: u32) {
-    if msg.is_null() {
+    if msg.is_null() || _handle == probe_handle() {
         return;
     }
     // The native caller owns the message, including on formatting errors.

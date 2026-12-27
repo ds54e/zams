@@ -138,9 +138,10 @@ fn weak_adjacent_power_is_not_floored() {
 fn half_open_channels_odd_even_and_nyquist() {
     let power = std::array::from_fn::<_, 16, _>(|i| (i + 1) as f64);
     let even = aclr(&power, 1., 4., 6.).unwrap();
+    // Both neighbors end at Nyquist and share its single bin.
     assert_eq!(
         (even.lower_power, even.main_power, even.upper_power),
-        (10., 34., 58.)
+        (12., 36., 52.)
     );
     assert_eq!(even.worst_db(), even.upper_db);
     let odd = aclr(&power, 1., 3., 3.).unwrap();
@@ -148,6 +149,28 @@ fn half_open_channels_odd_even_and_nyquist() {
         (odd.lower_power, odd.main_power, odd.upper_power),
         (18., 27., 36.)
     );
+}
+
+#[test]
+fn even_width_splits_shared_edges_and_mirrors_adjacent_power() {
+    let mut power = [0.; 32];
+    power[16] = 100.;
+    for i in [12, 20] {
+        power[i] = 8.;
+    }
+    let symmetric = aclr(&power, 1., 8., 8.).unwrap();
+    assert_eq!(symmetric.main_power, 108.);
+    assert_eq!(symmetric.lower_power, 4.);
+    assert_eq!(symmetric.upper_power, 4.);
+    // One asymmetric outer edge must switch sides under conjugation.
+    power[28] = 2.;
+    let original = aclr(&power, 1., 8., 8.).unwrap();
+    power[1..].reverse();
+    let mirrored = aclr(&power, 1., 8., 8.).unwrap();
+    assert_eq!(original.upper_power, 5.);
+    assert_eq!(original.lower_power, mirrored.upper_power);
+    assert_eq!(original.upper_power, mirrored.lower_power);
+    assert_eq!(original.worst_db(), mirrored.worst_db());
 }
 
 #[test]
@@ -204,7 +227,7 @@ fn invalid_records_and_zero_denominators() {
     assert_eq!(am_am_pm(&[ONE; 2], &[ONE, ZERO]), Err(ZeroGain));
     assert_eq!(obw_99(&[0.; 8], 1.), Err(ZeroPower));
     assert_eq!(
-        aclr(&[1., 1., 1., 0., 0., 1., 1., 1.], 1., 2., 2.),
+        aclr(&[1., 1., 1., 0., 0., 0., 1., 1.], 1., 2., 2.),
         Err(ZeroMainPower)
     );
     assert_eq!(obw_99(&[1., -1.], 1.), Err(NegativePower));

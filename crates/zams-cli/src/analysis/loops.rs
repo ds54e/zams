@@ -5,14 +5,22 @@ use crate::devices::{BehaviorKind, Control, Extra};
 use crate::{json_number as num, outcome, quoted, Exit};
 use std::collections::BTreeSet;
 use zams_solve::SpiceElement;
-use zams_solve::{sparse_lu::CscPattern, FeedbackBias, GROUND};
+use zams_solve::{sparse_lu::CscPattern, FeedbackBias, Node, GROUND};
 
 #[derive(Clone, Copy)]
 struct Edge {
     from: usize,
     to: usize,
-    device: usize,
+    kind: char,
+    // Anonymous extraction links have no card in the deck to edit.
+    device: Option<usize>,
     pin: Option<usize>,
+}
+
+impl Edge {
+    fn control(self) -> Option<(usize, usize)> {
+        self.device.zip(self.pin)
+    }
 }
 
 fn find_cuts(
@@ -26,24 +34,25 @@ fn find_cuts(
     let mut mos1 = c.mos1_points(&bias.x);
     let mut channels = Vec::new();
     let mut edges = Vec::new();
+    let mut link = |from: Node, to: Node, kind, device, pin| {
+        if from == GROUND || to == GROUND || bias.pinned[from.0] || bias.pinned[to.0] {
+            return;
+        }
+        edges.push(Edge {
+            from: from.0,
+            to: to.0,
+            kind,
+            device,
+            pin,
+        });
+    };
     for (device, e) in devices.iter().enumerate() {
         let nodes: Vec<_> = e
             .nodes
             .iter()
             .map(|name| c.node(name).unwrap_or(GROUND))
             .collect();
-        let mut add = |i: usize, j: usize, pin: Option<usize>| {
-            let (from, to) = (nodes[i], nodes[j]);
-            if from == GROUND || to == GROUND || bias.pinned[from.0] || bias.pinned[to.0] {
-                return;
-            }
-            edges.push(Edge {
-                from: from.0,
-                to: to.0,
-                device,
-                pin,
-            });
-        };
+        let mut add = |i: usize, j: usize, pin| link(nodes[i], nodes[j], e.kind, Some(device), pin);
         // Test the individual stamp before summation. A feedback resistor
         // can cancel the entire forward transconductance in the Jacobian.
         let gm = match e.kind {
@@ -71,6 +80,23 @@ fn find_cuts(
             )
         };
         match e.kind {
+            kind if multiport(kind) => {
+                // A line or transformer can carry a signal even when both
+                // return terminals are grounded. A bidirectional tree suffices
+                // for reachability. Leave transmission and polarity to Tian.
+                let mut live = nodes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &v)| (v != GROUND && !bias.pinned[v.0]).then_some(i));
+                if let Some(first) = live.next() {
+                    for other in live {
+                        add(first, other, None);
+                        add(other, first, None);
+                    }
+                }
+            }
+            // Switches stamp a finite resistance between their first two
+            // terminals. The frozen control has no small-signal gain.
             kind if passive_link(kind) && nodes.len() >= 2 => {
                 add(0, 1, None);
                 add(1, 0, None);
@@ -86,7 +112,7 @@ fn find_cuts(
                 }
             }
             'n' if nodes.len() < 3 => skipped.push(unsupported("unsupported OSDI terminals")),
-            'm' | 'n' | 'q' if nodes.len() >= 3 => {
+            'm' | 'n' | 'j' | 'q' if nodes.len() >= 3 => {
                 // Intrinsic output conductance and source degeneration.
                 add(0, 2, None);
                 add(2, 0, None);
@@ -99,13 +125,26 @@ fn find_cuts(
             _ => (),
         }
     }
+    // Pin binding moves controls and outputs to separate extraction nodes.
+    // Follow the stamped impedances without merging nodes or stamping twice.
+    if let Some(rc) = &deck.parasitics {
+        let node = |name| {
+            c.node(name)
+                .ok_or_else(|| format!("unknown parasitic node {name}"))
+        };
+        for (kind, p, n) in rc.passive_links() {
+            let (p, n) = (node(p)?, node(n)?);
+            link(p, n, kind, None, None);
+            link(n, p, kind, None, None);
+        }
+    }
     // A passive return from drain to source can close a common-gate
     // loop even when the gate is AC ground. Exclude channel conductances
     // themselves so a differential pair does not invent a return path.
     let passive: Vec<_> = edges
         .iter()
         .copied()
-        .filter(|e| passive_link(devices[e.device].kind))
+        .filter(|e| passive_link(e.kind))
         .collect();
     let passive_nets = components(&passive, bias.x.len());
     for (device, d, s) in channels {
@@ -126,7 +165,7 @@ fn find_cuts(
         }
     }
     let mut feeds = passive;
-    feeds.retain(|e| !(devices[e.device].kind == 'c' && driven[e.from] && driven[e.to]));
+    feeds.retain(|e| !(e.kind == 'c' && driven[e.from] && driven[e.to]));
     let input_nets = components(&feeds, bias.x.len());
     Ok(cuts(edges, &input_nets, devices, c))
 }
@@ -170,8 +209,12 @@ fn interconnect(kind: char) -> bool {
     matches!(kind, 'r' | 'l' | 'v')
 }
 
+fn multiport(kind: char) -> bool {
+    matches!(kind, 't' | 'o' | 'k' | 'w' | 'y')
+}
+
 fn passive_link(kind: char) -> bool {
-    interconnect(kind) || matches!(kind, 'c' | 'd')
+    interconnect(kind) || multiport(kind) || matches!(kind, 'c' | 'd' | 's')
 }
 
 /// Move separate gate contacts to their shared feed. Keep each series
@@ -197,7 +240,7 @@ fn gate_port(
     let mut junction = None;
     let mut connected = BTreeSet::new();
     for e in edges {
-        if interconnect(devices[e.device].kind) && inputs.contains(&e.from) {
+        if interconnect(e.kind) && inputs.contains(&e.from) {
             if junction.replace(e.to).is_some_and(|other| other != e.to) {
                 return None;
             }
@@ -214,13 +257,19 @@ fn gate_port(
     let mut port = Vec::new();
     let mut remaining = Vec::new();
     for &e in edges {
-        let device = &devices[e.device];
-        if !passive_link(device.kind) {
+        if !passive_link(e.kind) {
             continue;
         }
         if e.from == feed && inputs.contains(&e.to) {
-            let pin = usize::from(c.node(&device.nodes[0])?.0 != feed);
-            port.push((e.device, pin));
+            // A common port must be movable in its entirety. An extracted
+            // contact cannot be split by editing a deck or extra terminal.
+            // A multiport edge represents a path, not a movable contact.
+            if multiport(e.kind) {
+                return None;
+            }
+            let device = e.device?;
+            let pin = usize::from(c.node(&devices[device].nodes[0])?.0 != feed);
+            port.push((device, pin));
         } else if !(e.to == feed && inputs.contains(&e.from)) {
             remaining.push(e);
         }
@@ -242,46 +291,50 @@ fn cuts(
     let mut result = Vec::new();
     let original = components(&edges, n);
     let mut groups = original.clone();
-    let mos = |e: &Edge| matches!(devices[e.device].kind, 'm' | 'n');
+    let mos = |e: &Edge| matches!(e.kind, 'm' | 'n' | 'j');
     // Prefer a gate sharing a VCVS input over the downstream buffered
     // gate, regardless of transistor order in the deck.
     let buffer_inputs: BTreeSet<_> = edges
         .iter()
-        .filter(|e| devices[e.device].kind == 'e' && original[e.from] == original[e.to])
+        .filter(|e| e.kind == 'e' && original[e.from] == original[e.to])
         .map(|e| e.from)
         .collect();
     edges.sort_by_key(|e| !(mos(e) && buffer_inputs.contains(&e.from)));
     // A control lies on a cycle iff its endpoints share an SCC.
-    while let Some(edge) = edges
+    while let Some((edge, control)) = edges
         .iter()
-        .find(|e| e.pin.is_some() && groups[e.from] == groups[e.to])
-        .copied()
+        .filter(|e| groups[e.from] == groups[e.to])
+        .find_map(|e| e.control().map(|control| (*e, control)))
     {
         let group = original[edge.from];
         let members = edges
             .iter()
             .filter(|e| groups[e.from] == groups[edge.from] && groups[e.to] == groups[edge.from])
-            .map(|e| e.device)
+            .filter_map(|e| e.device)
             .collect();
         // A shared control node is one physical port. Group active MOS
         // gates by their input network even when cascodes, capacitors
         // or separate loads split their drains.
-        let pin = edge.pin.unwrap();
         let mut parallel = BTreeSet::new();
         for other in &edges {
-            let Some(other_pin) = other.pin else { continue };
+            let Some(control) = other.control() else {
+                continue;
+            };
             if groups[other.from] != groups[other.to] {
                 continue;
             }
             if other.from == edge.from
                 || (mos(&edge) && mos(other) && input_nets[other.from] == input_nets[edge.from])
             {
-                parallel.insert((other.device, other_pin));
+                parallel.insert(control);
             }
         }
         let port = gate_port(devices, &parallel, &edges, c, n);
-        edges.retain(|e| e.pin.is_none_or(|pin| !parallel.contains(&(e.device, pin))));
-        let (device, pin) = port.as_ref().map_or((edge.device, pin), |p| p[0]);
+        edges.retain(|e| {
+            e.control()
+                .is_none_or(|control| !parallel.contains(&control))
+        });
+        let (device, pin) = port.as_ref().map_or(control, |p| p[0]);
         result.push(Cut {
             port,
             device,
@@ -298,6 +351,12 @@ fn cuts(
 // indices aligned with extra so each cut edits the corresponding terminals.
 fn terminals(deck: &LoadedDeck) -> Vec<SpiceElement> {
     let mut devices = deck.elements().to_vec();
+    let inductors: BTreeMap<_, _> = deck
+        .elements()
+        .iter()
+        .filter(|e| e.kind == 'l')
+        .map(|e| (e.name.as_str(), &e.nodes))
+        .collect();
     for (extra, location) in &deck.extra {
         let (kind, name, nodes) = match extra {
             Extra::Linear {
@@ -321,7 +380,7 @@ fn terminals(deck: &LoadedDeck) -> Vec<SpiceElement> {
             } => (if *voltage { 'h' } else { 'f' }, name.clone(), vec![]),
             Extra::Behavior {
                 name,
-                kind: BehaviorKind::Current | BehaviorKind::Voltage,
+                kind: BehaviorKind::Current | BehaviorKind::Voltage | BehaviorKind::Relay(_),
                 ..
             } => ('b', name.clone(), vec![]),
             Extra::Laplace {
@@ -330,6 +389,16 @@ fn terminals(deck: &LoadedDeck) -> Vec<SpiceElement> {
                 'a',
                 name.clone(),
                 vec![p.clone(), n.clone(), input[0].clone(), input[1].clone()],
+            ),
+            Extra::CurrentSwitch { name, pins, .. } => ('s', name.clone(), pins.to_vec()),
+            Extra::Mutual(name, a, b, k) if *k != 0. => (
+                'k',
+                name.clone(),
+                [a, b]
+                    .into_iter()
+                    .filter_map(|l| inductors.get(l.as_str()))
+                    .flat_map(|pins| pins.iter().cloned())
+                    .collect(),
             ),
             Extra::Mos1(pins, _, name, _) => ('m', name.clone(), pins.to_vec()),
             Extra::Resistor(name, pins, _) => ('r', name.clone(), pins.to_vec()),
@@ -340,6 +409,27 @@ fn terminals(deck: &LoadedDeck) -> Vec<SpiceElement> {
             name,
             nodes,
             location: location.clone(),
+            args: vec![],
+            ac: None,
+            multiplier: 1.,
+        });
+    }
+    // These are assembled after the deck and cannot be probe contacts.
+    for (kind, name, pins) in deck
+        .rf
+        .lines
+        .iter()
+        .map(|line| ('w', line.name.as_str(), line.pins.as_slice()))
+        .chain(deck.nports.iter().map(|port| {
+            let (name, pins) = port.terminals();
+            ('y', name, pins)
+        }))
+    {
+        devices.push(SpiceElement {
+            kind,
+            name: name.to_owned(),
+            nodes: pins.to_vec(),
+            location: None,
             args: vec![],
             ac: None,
             multiplier: 1.,
@@ -356,7 +446,7 @@ fn probe_circuit(deck: &mut LoadedDeck, cut: &Cut, name: &str) -> Result<Circuit
     let contacts = cut
         .port
         .as_ref()
-        .ok_or("parallel controls have no common probe port")?;
+        .ok_or("parallel controls have no common probe port on deck terminals")?;
     for &(i, pin) in contacts {
         if i < count {
             original = Some(modified.split_loop_pin(i, pin, &port)?);
@@ -376,7 +466,7 @@ fn probe_circuit(deck: &mut LoadedDeck, cut: &Cut, name: &str) -> Result<Circuit
             }
             Extra::Laplace { input, .. } => &mut input[pin - 2],
             Extra::Mos1(pins, ..) => &mut pins[pin],
-            Extra::Resistor(_, pins, _) => &mut pins[pin],
+            Extra::Resistor(_, pins, _) | Extra::CurrentSwitch { pins, .. } => &mut pins[pin],
             _ => unreachable!("only control edges can be cut"),
         }
     }
@@ -430,15 +520,7 @@ fn measure(
     }
     let sweep = |grid: &[f64]| test.stb_sweep_with_workers(grid, &name, workers, &Backend::Auto);
     let dc = sweep(&[0.]).ok().map(|p| p[0].return_ratio.re);
-    let mut margins = [None; 4];
-    lti::StabilityTrace::default().batch(hz, sweep, |_, row| {
-        for (entry, value) in margins.iter_mut().zip(&row[4..]) {
-            if entry.is_none() {
-                *entry = *value;
-            }
-        }
-    })?;
-    let [ug, pm, pc, gm] = margins.map(num);
+    let [ug, pm, pc, gm] = lti::StabilityTrace::lowest_margins(hz, sweep)?.map(num);
     Ok(format!(
         r#""dc_gain":{},"dc_gain_db":{},"unity_gain_hz":{ug},"phase_margin_deg":{pm},"phase_crossing_hz":{pc},"gain_margin_db":{gm}"#,
         num(dc),
@@ -446,7 +528,12 @@ fn measure(
     ))
 }
 
-pub(super) fn run(mut deck: LoadedDeck, flags: &Flags, workers: usize) -> Result<()> {
+pub(super) fn run(
+    mut deck: LoadedDeck,
+    flags: &Flags,
+    workers: usize,
+    mut out: impl Write,
+) -> Result<()> {
     for key in ["--periodic", "--diff-probes", "--probe", "--raw-out"] {
         if flags.contains_key(key) {
             return Err(format!("{key} conflicts with --loops").into());
@@ -480,10 +567,10 @@ pub(super) fn run(mut deck: LoadedDeck, flags: &Flags, workers: usize) -> Result
     for (id, cut) in cuts.iter().enumerate() {
         let e = &devices[cut.device];
         let pin = match (e.kind, cut.pin) {
-            ('m' | 'n', _) => "gate",
+            ('m' | 'n' | 'j', _) => "gate",
             ('q', _) => "base",
-            ('r' | 'l' | 'v' | 'd' | 'c', 0) => "positive",
-            ('r' | 'l' | 'v' | 'd' | 'c', _) => "negative",
+            ('r' | 'l' | 'v' | 'd' | 'c' | 's', 0) => "positive",
+            ('r' | 'l' | 'v' | 'd' | 'c' | 's', _) => "negative",
             (_, 2) => "control+",
             _ => "control-",
         };
@@ -522,7 +609,6 @@ pub(super) fn run(mut deck: LoadedDeck, flags: &Flags, workers: usize) -> Result
     if !skipped.is_empty() {
         outcome::report().record(Exit::Inconclusive, "some feedback loops were not analyzed");
     }
-    let mut out = outcome::stdout();
     if json {
         writeln!(
             out,

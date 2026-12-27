@@ -27,8 +27,12 @@ impl Filter {
             return Err("gain and gainfactor are mutually exclusive".into());
         }
         let gain = params.optional(if dc_gain { "gain" } else { "gainfactor" }, "1")?;
+        let (filter, mut args) = Self::operands(voltage, dc_gain, &gain, &numer, &denom)?;
+        if !voltage {
+            args.push_str(&params.multiplier()?);
+        }
         params.finish()?;
-        Self::operands(voltage, dc_gain, &gain, &numer, &denom)
+        Ok((filter, args))
     }
 
     pub(super) fn operands<T: AsRef<str>>(
@@ -83,7 +87,11 @@ impl Filter {
                 .iter()
                 .find(|[key, _]| matches!(key.as_str(), "m" | "$mfactor"))
             {
-                gain *= scalar(m)?;
+                let copies = scalar(m)?;
+                if !copies.is_finite() || copies <= 0. {
+                    return Err("instance multiplier m must be finite and positive".into());
+                }
+                gain *= copies;
             }
         }
         let transfer = Transfer::new(

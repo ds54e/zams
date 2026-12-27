@@ -1,0 +1,5 @@
+{"schema":"zams.study/1","seed":1,"runs":1,"dut":"xdut",
+ "tests":[{"name":"t","netlist":"d.sp","analysis":"dc",
+   "capture":[{"name":"c","kind":"levels","probe":"v(out)"}],
+   "calc":[{"name":"peak","op":"max","input":"c"}]}],
+ "specs":[{"name":"limit","test":"t","calc":"peak","max":1.0}]}

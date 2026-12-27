@@ -1,0 +1,13 @@
+simulator lang=spectre
+global 0
+subckt buf2 A\<1\> A\<0\> Y\<1\> Y\<0\>
+R1 (A\<1\> Y\<1\>) resistor r=1k
+R0 (A\<0\> Y\<0\>) resistor r=1k
+ends buf2
+V1 (d\<1\> 0) vsource dc=1
+V0 (d\<0\> 0) vsource dc=0.5
+I0 (d\<1\> d\<0\> q\<1\> q\<0\>) buf2
+RL1 (q\<1\> 0) resistor r=1k
+RL0 (q\<0\> 0) resistor r=1k
+dcOp dc
+save q\<1\> q\<0\>

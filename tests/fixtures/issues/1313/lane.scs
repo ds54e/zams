@@ -1,0 +1,14 @@
+simulator lang=spectre
+parameters p=0.5
+statistics {
+    process { vary p dist=gauss std=0.2 }
+    mismatch { vary delta dist=gauss std=0.1 }
+}
+subckt cell (x)
+  parameters delta=0
+  bias (x 0) vsource dc=delta
+ends cell
+inst (local) cell
+dc1 (shared 0) vsource dc=p
+r (q 0) resistor r=1k
+time tran stop=5p step=1p

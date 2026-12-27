@@ -231,11 +231,8 @@ impl Plan {
             .collect())
     }
 
-    fn transient(&self, deck: &mut LoadedDeck) -> Result<Vec<Check>> {
+    fn transient(&self, deck: &LoadedDeck) -> Result<Vec<Check>> {
         let (_, stop) = deck.tran.ok_or("PMIC transient requires .tran")?;
-        if self.kind == "soft_start" {
-            deck.uic = true;
-        }
         let c = deck.circuit()?;
         let r = deck.resistances(&c)?;
         let mut sim = crate::sim::start_transient(deck, c, deck.transient_config()?, &r)
@@ -323,9 +320,13 @@ impl Plan {
         let mut low = (first, sim.time);
         let mut high = low;
         let mut drop = (0., sim.time);
-        if self.kind == "soft_start" {
-            peak = (voltage_difference(&sim.x, current.unwrap()).abs(), sim.time);
+        let inrush = current.filter(|_| self.kind == "soft_start");
+        let mut probes = vec![pair];
+        if let Some(sense) = inrush {
+            probes.push(sense);
+            peak = (voltage_difference(&sim.x, sense).abs(), sim.time);
         }
+        let mut left = sim.snapshot()?;
         crate::sim::advance(
             &mut sim,
             deck,
@@ -334,11 +335,7 @@ impl Plan {
             &r,
             &mut [],
             |sim, step, _, _| {
-                for (t, x) in [
-                    (step.time_at(step.middle), step.stage.as_slice()),
-                    (step.end, &step.last[..]),
-                    (sim.time, &sim.x[..]),
-                ] {
+                let mut sample = |t, x: &[f64]| {
                     let v = voltage_difference(x, pair);
                     settling.sample(t, v);
                     if v < low.0 {
@@ -350,13 +347,18 @@ impl Plan {
                     if high.0 - v > drop.0 {
                         drop = (high.0 - v, t);
                     }
-                    if self.kind == "soft_start" {
-                        let i = voltage_difference(x, current.unwrap()).abs();
+                    if let Some(sense) = inrush {
+                        let i = voltage_difference(x, sense).abs();
                         if i > peak.0 {
                             peak = (i, t);
                         }
                     }
-                }
+                };
+                sample(step.start, &step.first);
+                sim.visit_peak_samples(&left, step, &probes, &mut sample)?;
+                sample(step.end, &step.last);
+                sample(sim.time, &sim.x);
+                left = sim.snapshot()?;
                 Ok(())
             },
         )?;
@@ -426,10 +428,30 @@ pub(super) fn run(path: &Path, args: &[String]) -> Result<ExitCode> {
         } else {
             crate::deck::load_transient_deck(&input, &flags)?
         };
+        if p.kind == "soft_start" {
+            deck.uic = true;
+        }
+        if let Some((failed, _)) = crate::soa::assess(&deck, crate::soa::Scope::Point(i))? {
+            // The individual metric limits may all pass. Keep the mandatory
+            // verdict visible in the text table as well as the JSON checks.
+            if !outcome::json() {
+                let exit = if failed {
+                    Exit::Fail
+                } else {
+                    Exit::Inconclusive
+                };
+                writeln!(
+                    outcome::stdout(),
+                    "{} {}.assert",
+                    exit.status(true),
+                    p.test.name
+                )?;
+            }
+        }
         let results = if p.kind == "psrr" {
             p.psrr(&deck, workers)?
         } else {
-            p.transient(&mut deck)?
+            p.transient(&deck)?
         };
         for mut check in results {
             check.point = Some(i);

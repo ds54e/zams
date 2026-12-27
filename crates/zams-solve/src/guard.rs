@@ -545,6 +545,16 @@ impl SsE2l {
         self.uvlo_rails()
             .is_some_and(|(dd, ss)| v(dd) - v(ss) < self.min_span)
     }
+    pub(crate) fn can_enter_x(&self) -> bool {
+        self.is_boundary_guard() && (self.policy == GuardPolicy::X || self.uvlo_rails().is_some())
+    }
+    pub(crate) fn same_sample(&self, before: &[f64], after: &[f64]) -> bool {
+        let sample = |x: &[f64]| {
+            let v = |node| voltage(x, node);
+            (self.guards(v), self.undervoltage(v))
+        };
+        sample(before) == sample(after)
+    }
     pub(crate) fn supply_surface(&self, s: &DenseStep) -> Option<(Quadratic, f64)> {
         let (dd, ss) = self.uvlo_rails()?;
         let margin = |u| (s.node_at(dd, u) - s.node_at(ss, u)) - self.min_span;

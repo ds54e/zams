@@ -1,6 +1,152 @@
 use super::{cell, success, Bench};
 use std::{f64::consts::TAU, path::PathBuf, process::Command};
 
+fn diagnostic(text: &str, name: &str) -> f64 {
+    text.split_whitespace()
+        .filter_map(|s| s.split_once('='))
+        .find(|&(key, _)| key == name)
+        .unwrap_or_else(|| panic!("missing {name} in {text}"))
+        .1
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn coefficient_and_charge_varactors_agree_on_stability_and_phase_noise() {
+    let bench = Bench::new();
+    let deck = include_str!("../../../../tests/fixtures/issues/1041/varactor.sp");
+    let measure = |deck: &str| {
+        let out = bench.analysis(
+            "hb",
+            "varactor.sp",
+            deck,
+            &[
+                "--autonomous",
+                "--probe",
+                "v(tank)",
+                "--fund",
+                "50meg",
+                "--harmonics",
+                "25",
+                "--cross-check",
+            ],
+        );
+        let diagnostics = String::from_utf8_lossy(&out.stderr).into_owned();
+        success(out);
+        assert!((diagnostic(&diagnostics, "floquet_phase_re") - 1.).abs() < 1e-6);
+        let radius = diagnostic(&diagnostics, "floquet_transverse_radius");
+        let noise = success(bench.analysis(
+            "pnoise",
+            "varactor.sp",
+            deck,
+            &[
+                "--autonomous",
+                "--probe",
+                "v(tank)",
+                "--period",
+                "20n",
+                "--frequency",
+                "10k",
+                "--top-k",
+                "0",
+            ],
+        ));
+        (radius, cell(&noise, 0, "l_dbc_per_hz"))
+    };
+    let (radius, level) = measure(deck);
+    let (reference, db) = measure(&deck.replace(
+        "C='10p*(1+0.05*v(tank))'",
+        "Q='10p*(v(tank)+0.025*v(tank)*v(tank))'",
+    ));
+    assert!((radius - 0.02456).abs() < 1e-4);
+    assert!((radius - reference).abs() < 1e-5);
+    assert!((level - db).abs() < 0.01, "{level} vs {db}");
+}
+
+#[test]
+fn plain_autonomous_readouts_reject_unstable_cycles() {
+    let bench = Bench::new();
+    let pair = include_str!("../../../../tests/fixtures/issues/1185/unstable.sp");
+    let hb = bench.analysis(
+        "hb",
+        "unstable.sp",
+        pair,
+        &[
+            "--autonomous",
+            "--probe",
+            "v(a)",
+            "--fund",
+            "4.25meg",
+            "--harmonics",
+            "9",
+            "--report",
+            "summary",
+        ],
+    );
+    // The undriven z mode stays exactly at zero during startup but a
+    // perturbation grows by exp(1e5 T) on every return to the section.
+    let hidden = include_str!("../../../../tests/fixtures/issues/1215/vdp.sp")
+        .replace(".end", "Cz z 0 1n\nGz z 0 z 0 -100u\n.end");
+    let pss = bench.analysis(
+        "pss",
+        "hidden.sp",
+        &hidden,
+        &["--autonomous", "--probe", "v(a)"],
+    );
+    for out in [hb, pss] {
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{error}");
+        assert!(error.contains("transverse Floquet"), "{error}");
+    }
+}
+
+fn shooting(bench: &Bench, deck: &str, probe: &str) -> (f64, f64, usize) {
+    let result = bench.analysis("pss", "osc.sp", deck, &["--autonomous", "--probe", probe]);
+    let diagnostics = String::from_utf8_lossy(&result.stderr).into_owned();
+    let intervals = success(result).lines().count() - 2;
+    (
+        diagnostic(&diagnostics, "f0_hz"),
+        diagnostic(&diagnostics, "swing_pp"),
+        intervals,
+    )
+}
+
+#[test]
+fn shooting_waits_for_growth_and_mode_selection() {
+    let bench = Bench::new();
+    let supply = include_str!("../../../../tests/fixtures/issues/1186/supply.sp");
+    let (_, swing, _) = shooting(&bench, supply, "v(a)");
+    assert!((swing - 2. * (4_f64 / 3.).sqrt()).abs() < 1e-3);
+    let coupled = include_str!("../../../../tests/fixtures/issues/1186/coupled.sp");
+    let quad = include_str!("../../../../tests/fixtures/issues/1185/quad.sp");
+    for probe in ["v(a)", "v(b)"] {
+        let (hz, swing, _) = shooting(&bench, coupled, probe);
+        assert!((hz - 5.0319e6).abs() < 500. && (swing - 3.0984).abs() < 1e-3);
+        let (hz, swing, _) = shooting(&bench, quad, probe);
+        assert!((hz - 5.0525e6).abs() < 500. && (swing - 5.017).abs() < 1e-3);
+    }
+}
+
+#[test]
+fn shooting_refines_the_return_map_with_the_transient_step() {
+    let bench = Bench::new();
+    let deck = include_str!("../../../../tests/fixtures/issues/1215/vdp.sp");
+    let (coarse, _, n) = shooting(&bench, deck, "v(a)");
+    let (fine, _, m) = shooting(&bench, &deck.replace("1n 10u", "0.1n 10u"), "v(a)");
+    // Compare against the independently converged HB frequency. The
+    // fixed 256-interval waveform was about 122 Hz low at every step.
+    let reference = 5_031_663.426;
+    assert!(m > n && 1. / (fine * m as f64) <= 1e-10);
+    assert!((fine - reference).abs() < (coarse - reference).abs() / 20.);
+    assert!((fine - reference).abs() < 3.);
+    let stiff = deck
+        .replace("-2m*", "-120m*")
+        .replace("+1m*", "+60m*")
+        .replace("1n 10u", "1n 10u 0 0.1n");
+    let (hz, _, _) = shooting(&bench, &stiff, "v(a)");
+    assert!((hz - 3_187_382.4).abs() < 10., "{hz}");
+}
+
 #[test]
 fn crystal_q_100000_cards_spectrum_and_pss() {
     // Butterworth–Van Dyke quartz resonator, 10 MHz series resonance.

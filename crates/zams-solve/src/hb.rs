@@ -571,6 +571,12 @@ fn verification_size(n: usize, behavioral: bool) -> usize {
 }
 
 impl Circuit {
+    // Typed analog laws flag unresolved peaks even when time invariant.
+    // Use the same grid for frequency bounds and the independent residual.
+    fn needs_fine_hb_grid(&self) -> bool {
+        self.core.has_behavioral_sources || self.has_opaque_time_law()
+    }
+
     /// White sources of named SPICE resistors in their assembled residual
     /// coordinates. The density is in A²/Hz for KCL and V²/Hz for KVL.
     pub fn named_resistor_noise(
@@ -653,7 +659,7 @@ impl Circuit {
     }
 
     fn hb_forcing(&self, f0: f64, k: usize) -> Result<()> {
-        driven_grid(self.core.has_behavioral_sources, f0, k, 1)?;
+        driven_grid(self.needs_fine_hb_grid(), f0, k, 1)?;
         self.hb_drives([f0], [k])?;
         Ok(())
     }
@@ -685,6 +691,72 @@ impl Circuit {
             || self.core.devices.iter().any(|d| !d.0.is_time_invariant())
         {
             return Err(error("harmonic balance requires explicit single-tone sources and time-invariant device laws"));
+        }
+        Ok(())
+    }
+
+    // The setup probes use nanosecond offsets, independent of the drive.
+    // On an isolated HB worker, hold each instance at the same bias across
+    // the verification mesh. Compare before scatter so opposite time-varying
+    // devices cannot cancel. Include a second cycle with a coprime grid.
+    fn hb_check_osdi_time(&self, hz: f64, bias: impl Fn(usize) -> f64) -> Result<()> {
+        use super::osdi::native_error;
+        use zams_osdi::abi::ANALYSIS_TRAN;
+
+        let w = self.workspace.lock().unwrap();
+        let Some(native) = &w.native else {
+            return Ok(());
+        };
+        let n = verification_size(MAX_COLLOCATION, false);
+        for arena in &mut native.pool.lock().unwrap().devices {
+            if !arena.stamp_may_depend_on_time() {
+                continue;
+            }
+            let local: Vec<_> = arena
+                .scatter()
+                .local_to_external
+                .iter()
+                .map(|&row| bias(row as usize))
+                .collect();
+            // Also exercise a nonzero terminal bias, as in the purity
+            // probes. Both I and dI/dV may vanish at the DC operating point.
+            let mut excited = vec![0.; local.len()];
+            for (i, &class) in arena.scatter().slot_class.iter().enumerate() {
+                if class == zams_osdi::SlotClass::Terminal {
+                    excited[i] = 0.05 / (1 + i) as f64;
+                }
+            }
+            let start = arena.snapshot();
+            let mut reference = Vec::new();
+            let mut sample = |local: &[f64], t: f64| -> Result<()> {
+                let stamp = arena
+                    .eval_with_gmin(local, t, ANALYSIS_TRAN, self.core.gmin)
+                    .map_err(native_error)?;
+                let words = [stamp.f, stamp.q, stamp.jr, stamp.jq]
+                    .into_iter()
+                    .flatten()
+                    .map(|v| v.to_bits())
+                    .chain([stamp.bound_step.map_or(u64::MAX, f64::to_bits)]);
+                if t == 0. {
+                    reference.clear();
+                    reference.extend(words);
+                } else if !words.eq(reference.iter().copied()) {
+                    return Err(error(format!("harmonic balance requires memoryless OSDI instances (time-dependent stamp at {t:e} s, use pss)")));
+                }
+                Ok(())
+            };
+            let result = [&local, &excited].into_iter().try_for_each(|at| {
+                sample(at, 0.)?;
+                for i in 1..=n {
+                    sample(at, (i as f64 / n as f64) / hz)?;
+                }
+                for i in 1..=n {
+                    sample(at, (1. + i as f64 / (n + 1) as f64) / hz)?;
+                }
+                Ok(())
+            });
+            arena.restore(&start).map_err(native_error)?;
+            result?;
         }
         Ok(())
     }
@@ -798,7 +870,7 @@ impl Circuit {
         division: usize,
         fundamental: &[Z],
     ) -> Result<(HarmonicBalance, usize)> {
-        driven_grid(self.core.has_behavioral_sources, f0, k, 1)?;
+        driven_grid(self.needs_fine_hb_grid(), f0, k, 1)?;
         if !(2..=k).contains(&division)
             || fundamental.len() != self.core.init.len()
             || fundamental.iter().any(|z| !z.is_finite())
@@ -862,9 +934,10 @@ impl Circuit {
                 "harmonic balance does not support {control}"
             )));
         }
-        let n = driven_grid(self.core.has_behavioral_sources, f0, k, oversampling)?;
+        let n = driven_grid(self.needs_fine_hb_grid(), f0, k, oversampling)?;
         let (bias, [drive]) = self.hb_drives([f0], [k])?;
         let (circuit, dc, dc_drive) = self.hb_bias(bias)?;
+        circuit.hb_check_osdi_time(f0, |i| dc[i])?;
         let waves = (0..=k)
             .map(|h| self.hb_wave_terms(h as f64 * f0))
             .collect::<Result<_>>()?;
@@ -1206,7 +1279,7 @@ impl PhaseSamples {
             circuit.hb_sample_phase(s, flow, charge, &mut self.scale[0])?;
             if mode != SampleMode::LineSearch {
                 let (g, c) = circuit.transient_jacobians(0., s)?;
-                self.update_scales(s, omega, ac_magnitudes, &g, &c)?;
+                self.update_scales(s, omega, ac_magnitudes, &circuit.core.q.lin, &g, &c)?;
                 if mode == SampleMode::Newton {
                     *slot = (g, c);
                 }
@@ -1270,9 +1343,16 @@ impl PhaseSamples {
                     }
                 }
             }
-            self.update_scales(s, omega, ac_magnitudes, &w.matrix, cap)?;
+            self.update_scales(s, omega, ac_magnitudes, &circuit.core.q.lin, &w.matrix, cap)?;
         } else {
-            self.update_scales(s, omega, ac_magnitudes, &w.matrix, &circuit.core.q.lin)?;
+            self.update_scales(
+                s,
+                omega,
+                ac_magnitudes,
+                &circuit.core.q.lin,
+                &w.matrix,
+                &circuit.core.q.lin,
+            )?;
         }
         if mode == SampleMode::Newton {
             slot.0.refresh_stamp(&w.matrix);
@@ -1285,6 +1365,7 @@ impl PhaseSamples {
         s: &[f64],
         omega: f64,
         ac_magnitudes: &[f64],
+        linear: &Matrix,
         g: &Matrix,
         c: &Matrix,
     ) -> Result<()> {
@@ -1311,6 +1392,23 @@ impl PhaseSamples {
             }
             *f_floor = f_floor.max(16. * f64::EPSILON * f);
             *q_floor = q_floor.max(16. * f64::EPSILON * q);
+            // Near cutoff a terminal charge can be the difference of much
+            // larger channel charges. When the strongly coupled pins are at
+            // zero, sum |Cij Vj| misses the rounding in that subtraction.
+            // Allow one epsilon of the nonlinear row norm times the largest
+            // voltage on that row. Exclude all linear loads and DC currents.
+            if c.len() > 1 && c != linear.row(i) {
+                let mut norm = 0.;
+                let mut voltage = 0_f64;
+                for &(j, cap) in c {
+                    let nonlinear = cap - linear.get(i, j);
+                    if nonlinear != 0. {
+                        norm += nonlinear.abs();
+                        voltage = voltage.max(s[j].abs());
+                    }
+                }
+                *q_floor = q_floor.max(f64::EPSILON * norm * voltage);
+            }
             scratch::row_ac(g, ac_magnitudes, flow_ac);
             scratch::row_ac(c, ac_magnitudes, charge_ac);
             for (index, ((peak, &f), &q)) in
@@ -1599,10 +1697,7 @@ impl DrivenSystem {
     // between the original mesh and its half-step shift. Inspect all bins so
     // short conduction pulses cannot fold solely into the retained band.
     fn verify(&self, x: &[Vec<Z>]) -> Result<()> {
-        let n = verification_size(
-            self.system.n,
-            self.system.workers[0].core.has_behavioral_sources,
-        );
+        let n = verification_size(self.system.n, self.system.workers[0].needs_fine_hb_grid());
         let mut check = Verification::default();
         self.verify_grid(x, n, &mut check)?;
         // Both radix-two grids fold multiples of n into DC, where even

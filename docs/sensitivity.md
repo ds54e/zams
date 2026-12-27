@@ -2,6 +2,30 @@
 
 `sens` reads `.sens V(out)` or `.sens I(branch)`. Append `AC DEC 10 1 1meg` for phasors. `--probe` overrides the objective. DC/AC axes include passive values, controlled gains, diode Is/Vt, source parameters and OSDI instance W/L in metres. `--top-k K` orders by absolute derivative and preserves signs.
 
+For Spectre decks, `sens --probe 'v(out)' --start 1k` follows sweeps and
+`alter` cases scheduled for AC. A DC probe follows the DC schedule.
+Explicit `.sens` cards select their own `alter` cases.
+
+Spectre relays expose `rclosed` and finite `ropen` in ohms. Both contacts
+contribute in the cubic transition between `vt1` and `vt2`. RF ports expose
+`dc` in volts and `z0` in ohms (`r` on a Spectre port). The reference
+impedance loads the circuit without contributing thermal noise.
+
+For a voltage-dependent resistor with zero DC drop, AC sensitivity
+uses the product rule for `I = V/R`. A continuous kink such as
+`abs(v(out,z))` at zero contributes the mean of its one-sided slopes.
+This also applies to `mismatch ac`.
+
+AC and transient tables retain scalar capacitors with a nominal value of
+0 F. A zero-farad capacitor in parallel with another capacitor has the
+same derivative. Connecting both pins to the same node gives a zero
+derivative. Transient tables include the gains of Spectre `vccs`, `vcvs`,
+`cccs` and `ccvs` sources and their SPICE equivalents.
+
+For SPICE R, C, L, F and G cards, the value and derivative refer to the nominal card value before parallel copies are merged. For example, `C1 out 0 1n m=3` reports a value of 1 nF. Changing that card by 1 pF changes the total capacitance by 3 pF. The derivative includes this factor and any scaling from enclosing subcircuit calls.
+
+For SPICE and Spectre decks, DC sensitivities report the resistor value and MOS1 `kp` per copy. The derivative includes the effect of all parallel copies specified by `m=`.
+
 ## Compact device sensitivities
 
 For a DC amplifier or bandgap reference, run
@@ -68,14 +92,23 @@ cell in lookup order with bounds Lmin, Lmax, Wmin, Wmax. At a shared edge,
 the derivative describes the selected model only. Avoid interpreting a
 central difference across a model change as a local slope.
 
+For a parameter whose nominal value is zero, Zams probes the elaborated
+device and model values to choose a difference step. The card map and
+any full simulation differences use the same step. A one-row `.data`
+table supplies the nominal values for its columns.
+
 If any use of a parameter lacks an adjoint derivative, the whole column
 uses central differences of the full simulation (`central_fd`). For example,
 a parameter shared by a resistor and a coupling coefficient or a transient
 stop time requires two additional forward solves. At a bin boundary, the
 fallback uses a second-order one-sided stencil within the selected cell
-(`interior_fd`). A missing measurement stops the command. The work record
-counts actual forward calls, reverse requests and card elaborations. FD is
-a subset of plain calls. Optional `--profile` adds elapsed nanoseconds for
+(`interior_fd`). A missing threshold crossing or loop metric stops
+`sens --design` with exit 5 (`INCONCLUSIVE`). The same status applies
+when `mismatch tran` cannot find a requested trigger or target crossing.
+
+The work record counts actual forward calls, reverse requests and card
+elaborations. FD is a subset of plain calls. Optional `--profile` adds
+elapsed nanoseconds for
 ordinary work, taped solves, transient reverse sweeps, card stencils and the DC, AC or noise
 solver portion of ordinary work.
 Timing fields vary between runs.
@@ -83,6 +116,8 @@ Timing fields vary between runs.
 ## Rank extracted wires
 
 Run `zams sens route.sp --spef --probe 'i(vsrc)' --top 10 --json` in the example directory. Both `sens` and `why` use one deck point and either `--parasitics FILE` or a single matching `.spef` or `.dspf` beside the deck.
+
+When a source specifies both a DC value and a waveform, wire rankings and DC or AC measurements in `why pex` use the DC value for bias. A transient measurement in `why pex` uses the waveform.
 
 Select the output with `.sens` or `--probe`. For AC use `--start 1meg` or the deck's sensitivity sweep. A `DEC N` sweep multiplies the start frequency by `10^(k/N)` for successive integers k from zero and stops before exceeding the final frequency. A bare voltage gives magnitude (gain for unit AC input). Use `vr(out)`, `vi(out)`, `vp(out)` or `vdb(out)` for real part, imaginary part, degrees or dB.
 
@@ -125,7 +160,9 @@ The SPICE level 1 MOS transient `.m` derivative includes channel current, gate a
 
 For SPICE level 1 MOS devices with `tox`, the CLI includes Meyer gate
 storage in the `.w`, `.l` and `.tox` derivatives for transient and AC
-analysis. Each row applies to one instance. The `.tox` derivative includes
+analysis. Driven `hb --sens` includes the Meyer charge in both geometry
+derivatives, `.w` and `.l`, at each requested harmonic.
+Each row applies to one instance. The `.tox` derivative includes
 changes in process-derived channel parameters. To check a transient
 derivative by finite differences, keep the time grid fixed and refine
 the step near transitions between operating regions.
@@ -153,8 +190,10 @@ Call `checkpoint_sens::checkpointed_objective_sensitivity` with
 `TransientObjective` supports terminal and differential voltages, samples,
 window integrals and averages, and the first simple threshold crossing.
 Samples and windows interpolate accepted endpoints linearly. Crossings
-use dense output for time and slope. Missing, grazing or ambiguous
-crossings fail. Refine the step if either endpoint slope differs from
+use dense output for time and slope. On short steps, the same monotone
+edge can establish more than eight absolute tolerances of swing on
+each side of the threshold. Missing, grazing or ambiguous crossings
+fail. Refine the step if either endpoint slope differs from
 the secant by at least 50%. Linear dense output checks adjacent steps
 for turns. Full tape and checkpoints reject UIC at time zero because
 parameters can affect initial charge projection.

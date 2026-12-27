@@ -59,7 +59,6 @@ pub(super) struct Grid<'a> {
 
 pub(super) struct Analysis {
     pub steps: Vec<DenseStep>,
-    heating: Option<SelfHeating>,
     workers: usize,
 }
 
@@ -144,12 +143,7 @@ struct Temperature {
 }
 
 impl Analysis {
-    pub fn new(
-        deck: &LoadedDeck,
-        circuit: &Circuit,
-        workers: usize,
-        heating: Option<SelfHeating>,
-    ) -> Result<Self> {
+    pub fn new(deck: &LoadedDeck, circuit: &Circuit, workers: usize) -> Result<Self> {
         if !circuit.is_purely_linear_for_lu_reuse()
             || !deck.extra.is_empty()
             || deck
@@ -167,15 +161,15 @@ impl Analysis {
         Ok(Self {
             steps: Vec::new(),
             workers,
-            heating,
         })
     }
 
     pub fn report(
         self,
         grid: Grid<'_>,
+        thermal: Option<(&SelfHeating, &amg::EmirSelfHeatingReport)>,
         out: &mut String,
-    ) -> Result<(Option<amg::EmirSelfHeatingReport>, String)> {
+    ) -> Result<String> {
         let Grid {
             circuit,
             pad,
@@ -225,11 +219,9 @@ impl Analysis {
                 direct: 0.,
             },
         ];
-        let (thermal, temperature) = self
-            .heating
-            .map(|h| grid.heat(h, initial, steps, &mut objectives, out))
-            .transpose()?
-            .unzip();
+        let temperature = thermal
+            .map(|(h, report)| grid.heat(h, report, &mut objectives))
+            .transpose()?;
 
         let (gradients, work) = emir_adjoint::grid_gradients(
             circuit,
@@ -248,7 +240,7 @@ impl Analysis {
                 .min()
                 .ok_or("unnamed IR hotspot")?
         };
-        let human = grid.render(
+        grid.render(
             out,
             Hotspots {
                 name,
@@ -259,8 +251,7 @@ impl Analysis {
                 gradients,
                 work,
             },
-        )?;
-        Ok((thermal, human))
+        )
     }
 }
 
@@ -277,41 +268,19 @@ struct Hotspots<'a> {
 impl Grid<'_> {
     fn heat(
         &self,
-        mut h: SelfHeating,
-        initial: &[f64],
-        steps: &[DenseStep],
+        h: &SelfHeating,
+        report: &amg::EmirSelfHeatingReport,
         objectives: &mut Vec<GridObjective>,
-        out: &mut String,
-    ) -> Result<(amg::EmirSelfHeatingReport, Temperature)> {
-        let (traces, pad) = (self.traces, self.pad);
-        // Supply the same signed samples as the forward AMG wire audit.
-        // TR-BDF2 interiors are real solves, unlike dense chord midpoints.
-        let mut sample = |time, x: &[f64]| {
-            h.samples.push((
-                time,
-                amg::Solution {
-                    voltage: Vec::new(),
-                    currents: traces.iter().map(|t| t.dc(x, pad).0).collect(),
-                    iterations: 0,
-                    relative_residual: 0.,
-                    relative_kcl: 0.,
-                },
-            ))
+    ) -> Result<Temperature> {
+        let count = if self.dc.is_some() {
+            1
+        } else {
+            h.samples.len()
         };
-        sample(0., initial);
-        for s in steps {
-            if s.method == Method::TrBdf2 {
-                sample(s.time_at(s.middle), &s.stage);
-            }
-            sample(s.end, &s.last);
-        }
-        let count = h.samples.len();
         let (rth, tcr) = (h.rth, h.tcr);
-        let report = h.report(self.wires.iter().map(|r| r.ohms), 1, out)?;
-        let maximum = |b: &amg::EmirBranchReport| b.delta_t_k.max(b.transient_peak_k.unwrap_or(0.));
-        let wire = largest(report.branches.iter().map(maximum))?;
-        let branch = super::thermal_branch(&report, wire)?;
-        let rise = maximum(branch);
+        let wire = largest(report.branches.iter().map(super::thermal_rise))?;
+        let branch = super::thermal_branch(report, wire)?;
+        let rise = super::thermal_rise(branch);
         let capacity = if rise > branch.delta_t_k {
             SelfHeating::CAPACITY
         } else {
@@ -331,16 +300,13 @@ impl Grid<'_> {
             weights: g.current,
             direct: g.r0,
         });
-        Ok((
-            report,
-            Temperature {
-                wire,
-                rise,
-                time: g.peak_time,
-                rth,
-                derivative: g.r_th,
-            },
-        ))
+        Ok(Temperature {
+            wire,
+            rise,
+            time: g.peak_time,
+            rth,
+            derivative: g.r_th,
+        })
     }
 
     fn render(&self, out: &mut String, hotspots: Hotspots<'_>) -> Result<String> {

@@ -1,14 +1,14 @@
 //! Static checks for cards that may never reach instance elaboration.
 use super::{front, split, Card};
 use crate::{
-    cards::Directive,
+    cards::{Analysis, Directive},
     deck::{LoadedDeck, Probe},
     expr::Expr,
     probe_core::Signal,
     Result,
 };
 use std::collections::BTreeSet;
-use zams_solve::{Circuit, SourceLine};
+use zams_solve::Circuit;
 
 #[derive(Default)]
 struct Scope {
@@ -110,25 +110,27 @@ impl Declarations {
         }
     }
 
-    // Alter edits top-level cards. Let can also refer to a prior binding or
+    // Alter can select an expanded instance. Let can refer to a prior binding or
     // measurement. Do not execute the program or open its output files.
     pub fn check_control(
         &self,
-        program: &[(SourceLine, String)],
+        program: &[(zams_solve::SourceLine, String)],
+        scheduled: &[Analysis],
         deck: &LoadedDeck,
         circuit: &Circuit,
     ) -> Result<()> {
         let mut bindings = BTreeSet::new();
         let mut strings = BTreeSet::new();
         let signals = std::cell::OnceCell::new();
-        let selected = || {
-            signals.get_or_init(|| {
+        let check = |key: &str, bindings: &BTreeSet<String>| {
+            let selected = signals.get_or_init(|| {
                 deck.saves
                     .selected(deck, circuit)
                     .into_iter()
                     .map(|s| s.to_ascii_lowercase())
                     .collect()
-            })
+            });
+            check_vector(key, bindings, selected, deck, circuit, scheduled)
         };
         for (origin, text) in program {
             let (cmd, args) = split(text);
@@ -157,11 +159,16 @@ impl Declarations {
                             && !strings.contains(key)
                             && key != "curplot"
                         {
-                            check_vector(key, &bindings, selected(), deck, circuit)
-                                .map_err(located)?;
+                            check(key, &bindings).map_err(located)?;
                         }
                     }
-                    if !target.contains('$') && !self.scopes[0].devices.contains(target) {
+                    if !target.contains('$')
+                        && !self.scopes[0].devices.contains(target)
+                        && !(target.contains('.')
+                            && deck.element_names().any(|name| {
+                                name.eq_ignore_ascii_case(crate::batch_plan::alter_path(target))
+                            }))
+                    {
                         return Err(located(format!("unknown alter target {target}").into()).into());
                     }
                 }
@@ -172,7 +179,7 @@ impl Declarations {
                     // Runtime string substitutions depend on loop and plot state.
                     if !rhs.contains('$') {
                         crate::batch_plan::check_expression(rhs, |key| {
-                            check_vector(unqualify(key), &bindings, selected(), deck, circuit)
+                            check(unqualify(key), &bindings)
                         })
                         .map_err(located)?;
                     }
@@ -183,7 +190,7 @@ impl Declarations {
                     let (_, vectors) = crate::cards::file_arg(&args).map_err(located)?;
                     if vectors != "all" && !vectors.contains('$') {
                         crate::batch_plan::check_vector_list(vectors, |key| {
-                            check_vector(unqualify(key), &bindings, selected(), deck, circuit)
+                            check(unqualify(key), &bindings)
                         })
                         .map_err(located)?;
                     }
@@ -487,21 +494,32 @@ fn check_vector(
     signals: &BTreeSet<String>,
     deck: &LoadedDeck,
     circuit: &Circuit,
+    batch: &[Analysis],
 ) -> Result<()> {
     if key.contains('@') {
         crate::analysis::op::Signals::bind(deck, circuit, &[], &[key])?;
         return Ok(());
     }
+    // Mixed batches bind one circuit per analysis. A program can refer to
+    // plots from any of them, including a later transient after an op.
+    let scheduled = |kind| batch.contains(&kind);
     let builtin = match key {
         "pi" | "j" | "v(0)" | "v(gnd)" => true,
-        "time" => deck.tran.is_some(),
-        "frequency" => deck.ac.is_some() || deck.noise.is_some() || deck.rf.sweep.is_some(),
+        "time" => deck.tran.is_some() || scheduled(Analysis::Tran),
+        "frequency" => {
+            deck.ac.is_some()
+                || deck.noise.is_some()
+                || deck.rf.sweep.is_some()
+                || scheduled(Analysis::Ac)
+                || scheduled(Analysis::Noise)
+                || scheduled(Analysis::Sp)
+        }
         "v-sweep" | "i-sweep" | "temp-sweep" | "temp" => {
-            deck.dc.is_some() || deck.dc_list.is_some()
+            deck.dc.is_some() || deck.dc_list.is_some() || scheduled(Analysis::Dc)
         }
         "outer_value" => deck.dc2.is_some(),
         "onoise_spectrum" | "inoise_spectrum" | "onoise_total" | "inoise_total" => {
-            deck.noise.is_some()
+            deck.noise.is_some() || scheduled(Analysis::Noise)
         }
         _ => false,
     };

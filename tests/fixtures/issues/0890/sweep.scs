@@ -1,0 +1,12 @@
+simulator lang=spectre
+parameters mode=1 rl=1k
+v1 (in 0) vsource dc=1
+r1 (in out) resistor r=1k
+r2 (out 0) resistor r=rl
+save out
+if (mode==1) {
+rz (in 0) resistor r=1k
+}
+s1 sweep param=rl values=[1k 3k] {
+op1 dc
+}

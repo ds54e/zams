@@ -300,6 +300,85 @@ write after.raw v(in)
 }
 
 #[test]
+fn invalid_draw_in_padded_chunk_counts_only_when_requested() {
+    let f = Fixture::new(include_str!(
+        "../../../../tests/fixtures/issues/1076/rare.sp"
+    ));
+    // The first bad draw is 2156, in the same chunk as the last good
+    // requested draw, 2146. Extending must reuse that complete chunk.
+    let run = |runs: &str, resume: bool, code| {
+        let mut args = vec![
+            "--probe",
+            "v(a)",
+            "--spec",
+            "v(a) < 0.4",
+            "--campaign",
+            "camp",
+            "--runs",
+            runs,
+        ];
+        if resume {
+            args.push("--resume");
+        }
+        study(&f, "mc", "1", &args, code)
+    };
+    let short = run("2147", false, 0);
+    let overall = &short["summary"]["overall"];
+    assert_eq!(overall["solver_failures"].number(), 0.);
+    assert_eq!(overall["metrics"].array()[0]["count"].number(), 2147.);
+    let full = run("5000", true, 4);
+    let overall = &full["summary"]["overall"];
+    assert_eq!(overall["solver_failures"].number(), 2.);
+    assert_eq!(overall["metrics"].array()[0]["count"].number(), 4998.);
+    close(overall["yield"].number(), 0.9726);
+    let files =
+        || ["report.json", "report.csv", "trials.zlg"].map(|name| f.bytes(&format!("camp/{name}")));
+    let saved = files();
+    run("5000", true, 4);
+    assert!(files() == saved);
+}
+
+#[test]
+fn invalid_sampled_device_is_local_to_one_transient_trial() {
+    let f = Fixture::new(include_str!(
+        "../../../../tests/fixtures/issues/1076/diode.sp"
+    ));
+    let mut args = vec!["study", "mc", "--netlist", "test.sp", "--analysis", "tran"];
+    args.extend([
+        "--probe",
+        "v(a)",
+        "--runs",
+        "16",
+        "--seed",
+        "1",
+        "--campaign",
+        "camp",
+    ]);
+    f.run(&args, 4);
+    let doc = parse(std::str::from_utf8(&f.bytes("camp/report.json")).unwrap());
+    assert_eq!(doc["overall"]["solver_failures"].number(), 1.);
+    assert_eq!(doc["overall"]["metrics"].array()[0]["count"].number(), 15.);
+}
+
+#[test]
+fn strict_gaussian_axis_tie_allows_wcd_and_importance_sampling() {
+    let f = Fixture::new(include_str!(
+        "../../../../tests/fixtures/issues/1077/sum.sp"
+    ));
+    let mut args = vec!["--probe", "v(o)", "--spec", "v(o) < 3", "--extract", "wcd"];
+    let doc = study(&f, "corner", "1", &args, 0);
+    let row = &doc["summary"]["results"].array()[0];
+    assert_eq!(row["status"].string(), "PASS");
+    close(row["beta"].number(), 3. / 1.36_f64.sqrt());
+    args.truncate(4);
+    args.extend(["--high-sigma", "--runs", "2048", "--campaign", "rare"]);
+    let doc = study(&f, "mc", "1", &args, 0);
+    let row = &doc["summary"]["points"].array()[0];
+    assert_eq!(row["status"].string(), "verified");
+    assert!((row["p_hat"].number() - 0.005049).abs() < 0.001);
+}
+
+#[test]
 fn campaign_missing_metrics_count_trials_and_preserve_verdict_priority() {
     let f = Fixture::new(
         "missing crossings

@@ -33,12 +33,15 @@ pub(crate) struct ControlState {
     pub present: bool,
     pub radians: bool,
     pub program: Vec<(SourceLine, String)>,
+    // Program offsets of .alter boundaries preceding sequential blocks.
+    pub alter_starts: Vec<usize>,
     started: bool,
     tainted: BTreeSet<String>,
     standalone: Option<usize>,
     pub bindings: Vec<(SourceLine, String, String)>,
     pub display: bool,
     card_count: usize,
+    sweeps: Vec<(&'static str, SourceLine)>,
     pub outputs: Vec<(usize, SourceLine, Output)>,
 }
 
@@ -52,6 +55,11 @@ impl ControlState {
         for (index, (card, origin)) in block.cards.iter().enumerate() {
             self.started |= block.first_run == Some(index);
             self.check_option(card, origin)?;
+            match split(card).0 {
+                ".dc" => self.sweeps.push(("dc", origin.clone())),
+                ".ac" => self.sweeps.push(("ac", origin.clone())),
+                _ => {}
+            }
         }
         for (_, _, output) in &block.outputs {
             if let Output::Set(settings) = output {
@@ -124,6 +132,22 @@ impl ControlState {
         Ok(())
     }
 
+    // The single-analysis reader stores one curve and one set of measures.
+    // Check the selected blocks together, including repeated includes.
+    pub(crate) fn check_sweep(&self, analysis: Option<&str>) -> Result<()> {
+        if let Some((kind, origin)) = self
+            .sweeps
+            .iter()
+            .filter(|(k, _)| Some(*k) == analysis)
+            .nth(1)
+        {
+            return Err(format!(
+                "{origin}: multiple .control {kind} sweeps require separate plots. Use zams DECK or zams -b DECK to run them in order"
+            ).into());
+        }
+        Ok(())
+    }
+
     // A standalone assignment with no display is a request to compute a
     // vector. Check only after all includes and blocks have been replayed.
     pub(super) fn finish(&self) -> Result<()> {
@@ -169,6 +193,13 @@ pub(crate) enum Directive {
     Reject,
 }
 impl Directive {
+    pub(crate) fn scheduled(self) -> bool {
+        matches!(
+            self,
+            Self::Execute(_) | Self::Run | Self::Measure | Self::Reject
+        )
+    }
+
     pub fn parse(name: &str) -> Self {
         use vocabulary::{Disposition, Scope};
         let name = lowercase(name.trim_start_matches('.'));
@@ -185,10 +216,12 @@ impl Directive {
     }
 
     pub fn line(text: &str) -> Self {
-        let (cmd, _) = split(text);
+        // ControlBlock::push has already dotted the analysis commands.
+        let (cmd, args) = split(text);
+        let cmd = zams_solve::SpiceTemplate::spice_card_name(cmd, args);
         if text == super::RUN {
             Self::Run
-        } else if cmd.starts_with('.') || analysis(cmd) {
+        } else if cmd.starts_with('.') {
             Self::parse(cmd)
         } else {
             Self::Configure
@@ -247,16 +280,6 @@ impl ControlBlock {
                 source: Some(source.clone()),
             });
         }
-    }
-
-    // Disk cache decoding and the mixed reader have no Cards instance here.
-    pub fn read<'a>(
-        lines: &mut impl Iterator<Item = (usize, &'a str)>,
-        opening: SourceLine,
-        args: &str,
-        dir: &Path,
-    ) -> Result<Self> {
-        Self::read_with_invocation(Invocation::default(), lines, opening, args, dir)
     }
 
     pub(crate) fn read_with_invocation<'a>(

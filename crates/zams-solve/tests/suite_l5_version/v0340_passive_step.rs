@@ -424,6 +424,35 @@ fn bit_peak_resolves_fast_ringing_and_ramp_corners() {
 }
 
 #[test]
+fn bit_peak_samples_fast_real_modes_without_relaxing_the_ringing_budget() {
+    // The leading edge is exp(-a*t) - exp(-2*a*t). Both exponentials
+    // have decayed before the first positive point on a 64-point grid.
+    let a = 1e7;
+    let k = StepKernel::new(
+        vec![
+            Mode::Real {
+                pole: -a,
+                residue: -a,
+            },
+            Mode::Real {
+                pole: -2. * a,
+                residue: 2. * a,
+            },
+        ],
+        0.,
+        0.,
+    )
+    .unwrap();
+    let (at, peak) = k.bit_peak(1., 0.).unwrap();
+    assert!((at * a - 2_f64.ln()).abs() < 1e-7, "{at}");
+    assert!((peak - 0.25).abs() < 1e-12, "{peak}");
+
+    let ringing = so_kernel(2e6, 1e-6);
+    let err = ringing.bit_peak(1., 0.).unwrap_err();
+    assert!(err.to_string().contains("sample budget"), "{err}");
+}
+
+#[test]
 fn bit_peak_centers_an_ideal_flat_top() {
     let k = StepKernel::new(vec![], 0.75, 2.).unwrap();
     for rise in [0., 0.125, 0.7, 1.5] {

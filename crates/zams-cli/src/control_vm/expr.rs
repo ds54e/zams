@@ -1,5 +1,5 @@
 //! Element-wise control expressions. Scalars broadcast, unrelated grids do not.
-use super::{Rc, Result, Scale, State};
+use super::{Rc, Result, Scale, State, Units};
 use std::io::Write as _;
 use zams_solve::{expr as core, Complex64 as Z};
 
@@ -78,6 +78,10 @@ impl Vector {
                 "-" => a - b,
                 "*" => a * b,
                 "/" => a / b,
+                // log(0) would put an infinity into the complex product.
+                _ if a == Z::default() && b.im == 0. && b.re > 0. && b.re.is_finite() => {
+                    Z::default()
+                }
                 _ => exp(log(a) * b),
             });
         }
@@ -87,11 +91,22 @@ impl Vector {
             scale,
         })
     }
-    fn unary(mut self, name: &str, radians: bool) -> Result<Self> {
-        // In .control, log is an alias for log10 on both real and complex vectors.
-        let name = if name == "log" { "log10" } else { name };
-        let to_angle = |x: f64| if radians { x } else { x.to_degrees() };
-        let from_angle = |x: f64| if radians { x } else { x.to_radians() };
+    fn unary(mut self, name: &str, units: Units) -> Result<Self> {
+        let name = if name == "log" { "ln" } else { name };
+        let phase = |x: f64| {
+            if units == Units::Radians {
+                x
+            } else {
+                x.to_degrees()
+            }
+        };
+        let from_angle = |x: f64| {
+            if units == Units::Degrees {
+                x.to_radians()
+            } else {
+                x
+            }
+        };
         match name {
             "+" => return Ok(self),
             "length" => return Ok(Self::scalar(self.data.len() as f64)),
@@ -194,6 +209,19 @@ impl Vector {
                         _ => sin / cos,
                     }
                 }
+                "sinh" | "cosh" | "tanh" if self.complex => {
+                    let (sin, cos) = z.im.sin_cos();
+                    match name {
+                        "sinh" => Z::new(x.sinh() * cos, x.cosh() * sin),
+                        "cosh" => Z::new(x.cosh() * cos, x.sinh() * sin),
+                        _ => {
+                            // Divide both parts by cosh(x) before taking the
+                            // quotient so tanh stays finite for large |x|.
+                            let t = x.tanh();
+                            Z::new(t * cos, sin) / Z::new(cos, t * sin)
+                        }
+                    }
+                }
                 "sqrt" if self.complex => Z::new(
                     ((z.abs() + x) * 0.5).sqrt(),
                     ((z.abs() - x) * 0.5).sqrt().copysign(z.im),
@@ -215,14 +243,16 @@ impl Vector {
                             }
                         }
                         previous = Some(angle);
-                        to_angle(angle + offset)
+                        phase(angle + offset)
                     }
-                    "ph" | "phase" | "arg" => to_angle(z.im.atan2(x)),
+                    "ph" | "phase" | "arg" => phase(z.im.atan2(x)),
                     _ => {
                         let f = scalar.ok_or_else(|| format!("unknown function {name}"))?;
                         match name {
                             "sin" | "cos" | "tan" => f(from_angle(x)),
-                            "asin" | "acos" | "atan" => to_angle(f(x)),
+                            "asin" | "acos" | "atan" if units == Units::Degrees => {
+                                f(x).to_degrees()
+                            }
                             _ => f(x),
                         }
                     }
@@ -231,7 +261,17 @@ impl Vector {
         }
         self.complex &= matches!(
             name,
-            "-" | "conj" | "exp" | "ln" | "sqrt" | "log10" | "sin" | "cos" | "tan"
+            "-" | "conj"
+                | "exp"
+                | "ln"
+                | "sqrt"
+                | "log10"
+                | "sin"
+                | "cos"
+                | "tan"
+                | "sinh"
+                | "cosh"
+                | "tanh"
         );
         Ok(self)
     }
@@ -336,6 +376,13 @@ impl State {
             match result {
                 Err(e) if console && e.is::<UnknownVector>() => {
                     let _ = writeln!(std::io::stderr(), "warning: {e}");
+                    if crate::outcome::json() {
+                        crate::outcome::report().diagnostic(
+                            "UNKNOWN_VECTOR",
+                            "warning",
+                            &e.to_string(),
+                        );
+                    }
                     // Only resume at a new operand, never inside a failed expression.
                     if parser.depth != 1
                         || parser
@@ -400,8 +447,11 @@ struct Parser<'a> {
     before_colon: bool,
 }
 impl Parser<'_> {
-    fn radians(&self) -> bool {
-        matches!(self.context, Context::Plot(state) if state.radians)
+    fn units(&self) -> Units {
+        match self.context {
+            Context::Plot(state) => state.units,
+            Context::Check(_) => Units::Native,
+        }
     }
     fn expect(&mut self, t: &str) -> Result<()> {
         if core::take(&mut self.s, t) {
@@ -416,7 +466,7 @@ impl Parser<'_> {
             return Err("control expression too deep".into());
         }
         let mut a = if let Some((op, prec)) = core::prefix(&mut self.s, min) {
-            self.expr(prec, active)?.unary(op, self.radians())?
+            self.expr(prec, active)?.unary(op, self.units())?
         } else {
             self.atom(active)?
         };
@@ -471,7 +521,7 @@ impl Parser<'_> {
             }
             Ok(Vector::scalar(0.))
         };
-        for axis in ["v-sweep", "i-sweep", "temp-sweep"] {
+        for axis in ["v-sweep", "i-sweep", "res-sweep", "temp-sweep"] {
             if core::take(&mut self.s, axis) {
                 return lookup(axis);
             }
@@ -508,7 +558,7 @@ impl Parser<'_> {
             .map_or(("", name), |(p, f)| (&name[..p.len() + 1], f));
         if matches!(
             func,
-            "v" | "i" | "vm" | "im" | "vp" | "ip" | "vi" | "ii" | "vr" | "ir" | "vdb" | "idb"
+            "v" | "i" | "vm" | "vp" | "ip" | "vi" | "ii" | "vr" | "ir" | "vdb" | "idb"
         ) {
             let (args, tail) = self
                 .s
@@ -524,7 +574,15 @@ impl Parser<'_> {
                 }
             };
             let v = if let Some((a, b)) = args.split_once(',') {
-                probe(a)?.binary("-", probe(b)?)?
+                // A deck may save just the differential waveform. Its two
+                // individual node voltages need not be present in the plot.
+                lookup(&format!(
+                    "{prefix}{}({},{})",
+                    &func[..1],
+                    a.trim(),
+                    b.trim()
+                ))
+                .or_else(|_| probe(a)?.binary("-", probe(b)?))?
             } else {
                 probe(args)?
             };
@@ -539,7 +597,7 @@ impl Parser<'_> {
                     "r" => "real",
                     _ => "db",
                 },
-                self.radians(),
+                self.units(),
             );
         }
         let first = self.expr(0, active)?;
@@ -549,7 +607,7 @@ impl Parser<'_> {
             }
             Vector::scalar(0.)
         } else if !core::take(&mut self.s, ",") {
-            first.unary(name, self.radians())?
+            first.unary(name, self.units())?
         } else if name == "if" {
             self.branches(first, ",", active)?
         } else if name == "limit" {
@@ -573,8 +631,10 @@ impl Parser<'_> {
 fn shared_scalar_expression_parity() -> Result<()> {
     use crate::expr::Expr;
     let control = State::new(true, &[]);
-    assert_eq!(control.scalar("log(10)")?, 1.);
-    assert_eq!(control.scalar("log(10+0*j)")?, 1.);
+    assert_eq!(control.scalar("log(10)")?, 10_f64.ln());
+    assert_eq!(control.scalar("log(10+0*j)")?, 10_f64.ln());
+    assert_eq!(control.scalar("imag(log(j))")?, std::f64::consts::FRAC_PI_2);
+    assert_eq!(control.scalar("log10(10)")?, 1.);
     let ln_e = format!("ln({})", std::f64::consts::E);
     assert_eq!(control.scalar(&ln_e)?, 1.);
     let cases = "

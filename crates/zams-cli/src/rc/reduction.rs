@@ -265,7 +265,7 @@ impl Network {
             .or_else(|| {
                 let divider = self.divider.unwrap_or('/');
                 let literal = if key.contains('\\') {
-                    super::dspf_record(&key, &mut None, 0, divider, None).into_owned()
+                    super::dspf_record(&key, &mut None, 0, divider, None, None).into_owned()
                 } else {
                     key.chars()
                         .map(|c| super::protected(c, divider).unwrap_or(c))
@@ -842,7 +842,7 @@ fn dspf_names_round_trip_before_comments() {
         for comment in [" $ trailing", "; trailing"] {
             let line = format!("{}{comment}", escape(name, '/'));
             assert_eq!(
-                super::dspf_record(&line, &mut None, 1, '/', None).trim(),
+                super::dspf_record(&line, &mut None, 1, '/', None, None).trim(),
                 name
             );
         }

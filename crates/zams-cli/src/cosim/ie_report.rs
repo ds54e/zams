@@ -598,7 +598,14 @@ impl Boundary<'_> {
             row.field("vdiff_low", low)?;
             row.field("vdiff_high", high)?;
         }
-        row.params(&port.electrical.ie)?;
+        let mut params = port.electrical.ie;
+        if matches!(self, Self::L2E(..)) {
+            // Shared cards can carry receiver delays. Report only the
+            // effective delays at this boundary, retaining the v1 fields.
+            params.tx = 0.;
+            params.tx_x = 0.;
+        }
+        row.params(&params)?;
         if let Some(scope) = port.instance() {
             row.word("instance", scope)?;
         }

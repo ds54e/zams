@@ -52,13 +52,15 @@ pub(super) fn advance(
         c.power.wire(&c.drives, &c.senses, &c.host.bits);
         let settled = c.settle_islands(PhysTime::at(tick), &[])?;
         c.observe(&settled, log)?;
-        if let Some(row) = row {
-            c.commit_interval(tick, &events, row, wave.as_deref_mut(), uniform)?;
-        }
+        let before = if let Some(row) = row {
+            c.commit_interval(tick, &events, row, wave.as_deref_mut(), uniform)?
+        } else {
+            None
+        };
         c.seal(tick)?;
         if session.adaptive || tick.0.is_multiple_of(session.period) || tick == session.stop {
             if let Some(writer) = wave.as_deref_mut() {
-                c.record(writer, session.mode)?;
+                c.record(writer, session.mode, before)?;
             }
         }
     }

@@ -1,0 +1,8 @@
+simulator lang=spectre
+V1 (a 0) vsource dc=1
+R1 (a b) resistor r=1k
+C1 (b 0) capacitor c=1p
+bias dc
+pulse tran stop=2n step=1n
+simulator lang=spice
+.assert v(b) max=2

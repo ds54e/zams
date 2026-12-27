@@ -90,6 +90,66 @@ arcs=["a:y:00"]"#;
 }
 
 #[test]
+fn issue_1161_macro_inputs_without_arcs_measure_charge() {
+    let dir = Case::new();
+    fs::write(
+        dir.0.join("nand.sp"),
+        include_str!("../../../../tests/fixtures/issues/1161/nand.sp"),
+    )
+    .unwrap();
+    let spec = include_str!("../../../../tests/fixtures/issues/1161/m.toml");
+    for (arcs, timing) in [(r#"["a:y:01"]"#, 1), ("[]", 0)] {
+        let (lib, report) = dir.run(&spec.replace(r#"["a:y:01"]"#, arcs), &[]);
+        assert!(report.contains(r#""warnings":[]"#), "{report}");
+        assert_eq!(lib.matches("timing ()").count(), timing);
+        assert_eq!(lib.matches("internal_power ()").count(), timing);
+        for pin in ["a", "b"] {
+            let block = lib.split_once(&format!("pin ({pin})")).unwrap().1;
+            let value = block
+                .lines()
+                .nth(1)
+                .unwrap()
+                .trim()
+                .strip_prefix("capacitance : ")
+                .unwrap()
+                .trim_end_matches(';')
+                .parse::<f64>()
+                .unwrap();
+            // A 1 V ramp transfers about 2.4 fC. The maximum over both
+            // edges and declared input states can differ by a few percent.
+            assert!((value - 0.0024).abs() < 0.00012, "{pin}: {value} pF");
+        }
+    }
+}
+
+#[test]
+fn issue_1161_leakage_only_macro_uses_declared_pairs_and_pin_rail() {
+    let dir = Case::new();
+    fs::write(
+        dir.0.join("rail.sp"),
+        "* no output pins\nR1 vdd 0 1k\nR2 aux 0 1k\nCa a 0 10f\nRa a 0 1meg\nCb b 0 20f\n.end\n",
+    )
+    .unwrap();
+    let spec = format!(
+        r#"{SPEC}
+pins=["a:input:aux","b:input:vdd"]
+states=["10","00"]
+arcs=[]"#
+    );
+    let (lib, report) = dir.run(&spec, &[]);
+    let cap = lib
+        .split_once("capacitance : ")
+        .unwrap()
+        .1
+        .split(';')
+        .next()
+        .unwrap();
+    assert!((cap.parse::<f64>().unwrap() - 0.01).abs() < 1e-10, "{lib}");
+    assert!(!lib.split_once("pin (b)").unwrap().1.contains("capacitance"));
+    assert!(report.contains("input b capacitance omitted"), "{report}");
+}
+
+#[test]
 fn macro_pin_charge_and_rail_energy_use_the_current_on_each_ramp_segment() {
     let dir = Case::new();
     // The isolated RC changes the adaptive mesh without loading a or vdd.
@@ -310,4 +370,34 @@ quit
         }
         assert!((total - reference).abs() < 0.03 * reference.abs());
     }
+}
+
+#[test]
+fn issue_940_macro_preserves_signed_delays_on_one_grid() {
+    let dir = Case::new();
+    fs::write(
+        dir.0.join("cell.sp"),
+        include_str!("../../../../tests/fixtures/issues/0940/cell.sp"),
+    )
+    .unwrap();
+    let spec = include_str!("../../../../tests/fixtures/issues/0940/macro.toml")
+        .replace("[200]", "[10,200]");
+    let (lib, _) = dir.run(&spec, &[]);
+    let table = lib
+        .split_once("cell_fall (delay)")
+        .unwrap()
+        .1
+        .split_once('}')
+        .unwrap()
+        .0;
+    let delays: Vec<f64> = table
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .map(|value| value.parse().unwrap())
+        .collect();
+    assert_eq!(delays.len(), 2);
+    // The slow edge trips the inverter before the input reaches 50%.
+    assert!((delays[0] - 0.000139).abs() < 1e-5, "{delays:?}");
+    assert!((delays[1] + 0.072515).abs() < 1e-4, "{delays:?}");
 }

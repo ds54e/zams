@@ -455,6 +455,18 @@ fn official_v4_abstime_outside_probe_window() {
         arena.eval(&[1., 0.], 3e-9, ANALYSIS_TRAN).unwrap().f,
         [0.002, -0.002]
     );
+    let before = arena.snapshot();
+    for (time, current) in [(3e-9, 0.002), (2e-9, 0.001), (4e-9, 0.002)] {
+        assert_eq!(
+            arena.opvars_at(&[1., 0.], time, ["current"]).unwrap(),
+            [Some(current)]
+        );
+        assert_eq!(arena.snapshot().epoch(), before.epoch());
+    }
+    assert_eq!(
+        arena.dc_opvars(&[1., 0.], ["current"]).unwrap(),
+        [Some(0.001)]
+    );
 }
 
 #[test]

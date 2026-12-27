@@ -14,6 +14,15 @@ pub struct Port {
     pub number: Option<usize>,
     pub z0: f64,
     pub dc: f64,
+    // Voltage-source ports retain their named drive outside SP sweeps.
+    pub source_ac: Option<PortDrive>,
+}
+
+// Retain the declared phase for sensitivity even at zero magnitude.
+// A DC-only voltage port has a named drive but no AC parameters.
+#[derive(Clone, Copy, PartialEq)]
+pub struct PortDrive {
+    pub polar: Option<(f64, f64)>,
 }
 
 impl Port {
@@ -90,6 +99,9 @@ pub struct Deck {
     pub resistor_kelvin: BTreeMap<String, f64>,
     pub resistor_noise: BTreeMap<String, zams_solve::ResistorNoise>,
     pub resistor_nominals: BTreeMap<String, (f64, f64)>,
+    // Flattened C/L and gain name -> (card value, d(stamp)/d(card)).
+    // Keep mismatch and design stencils in their effective stamp coordinates.
+    pub sensitivity_nominals: BTreeMap<String, (f64, f64)>,
     pub ports: Vec<Port>,
     pub lines: Vec<crate::mtline::Line>,
     /// Replace the second analyzed port with the HB solver's DC-blocked load.
@@ -210,6 +222,10 @@ impl Deck {
         }
         let mut unused = (1..=self.ports.len()).filter(|i| !numbers.contains(i));
         for p in &mut self.ports {
+            // SP drives each port independently of its AC phasor.
+            if use_sp_ports {
+                p.source_ac = None;
+            }
             if p.number.is_none() {
                 p.number = unused.next();
             }
@@ -226,7 +242,7 @@ impl Deck {
         Ok(())
     }
 
-    pub fn stamp(&self, builder: &mut CircuitBuilder) -> Result<()> {
+    pub fn stamp(&self, builder: &mut CircuitBuilder, sensitivity: bool) -> Result<()> {
         for (i, port) in self.ports.iter().enumerate() {
             // --rs and --rl may have replaced the card impedance.
             port.check_reference()?;
@@ -237,17 +253,56 @@ impl Deck {
                 }
                 continue;
             }
-            if i < self.analyzed_ports().len() {
+            let polar = port.source_ac.and_then(|drive| drive.polar);
+            let ac = polar.map_or_else(Default::default, |(mag, phase)| {
+                zams_solve::Complex64::unit_degrees(phase) * mag
+            });
+            if port.source_ac.is_some() && !sensitivity {
+                // Place the open-circuit drive behind the noiseless port
+                // impedance. This preserves named AC drives and DC sweeps.
+                let internal = builder.private_node();
+                let branch = builder.named_voltage(
+                    &port.name,
+                    internal,
+                    n,
+                    zams_solve::Source::Dc(port.dc),
+                    ac,
+                )?;
+                if let Some(origin) = &port.origin {
+                    builder.record_source_line(branch, origin.clone());
+                }
+                builder.rf_port(p, internal, port.z0, 0.)?;
+                continue;
+            }
+            if !sensitivity && i < self.analyzed_ports().len() {
                 builder
                     .rf_port(p, n, port.z0, port.dc)
                     .map_err(|e| format!("{}: {e}", port.name))?;
+                continue;
+            }
+            if p == n {
+                return Err(format!("{}: RF port requires distinct terminals", port.name).into());
+            }
+            if sensitivity {
+                // V(p,n) - Z0 * I = Vs. The branch form exposes the source
+                // and impedance parameters without adding thermal noise.
+                let row =
+                    builder.named_voltage(&port.name, p, n, zams_solve::Source::Dc(port.dc), ac)?;
+                if let Some(origin) = &port.origin {
+                    builder.record_source_line(row, origin.clone());
+                }
+                let branch = (row, zams_solve::GROUND);
+                builder.add_voltage_control(row, row, zams_solve::GROUND, port.z0)?;
+                builder.record_sens_source(&port.name, polar)?;
+                builder.record_sens_gain(
+                    &format!("{}.z0", port.name),
+                    branch,
+                    branch,
+                    port.z0,
+                    true,
+                )?;
             } else {
                 let current = port.dc / port.z0;
-                if p == n {
-                    return Err(
-                        format!("{}: RF port requires distinct terminals", port.name).into(),
-                    );
-                }
                 builder.resistor(p, n, port.z0);
                 builder.current(n, p, zams_solve::Source::Dc(current));
             }
@@ -635,6 +690,7 @@ pub fn spice_port(
             .map_err(|e| format!("{name}: RF port number: {e}"))?,
         z0: eval("z0", fields.z0).map_err(|e| format!("{name}: RF port z0: {e}"))?,
         dc: eval("dc", fields.dc).map_err(|e| format!("{name}: RF port dc: {e}"))?,
+        source_ac: None,
     })
 }
 

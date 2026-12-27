@@ -2487,6 +2487,33 @@ fn meas_counts_plateau_arrival_once_and_includes_a_jump_at_td() {
 }
 
 #[test]
+fn meas_pruning_retains_arrivals_just_below_a_plateau() {
+    let f = Fixture::new();
+    let mut w = f.writer("plateau", &["time_s", "v(clk)"]);
+    for (i, v) in [
+        0.,
+        1_f64.next_down(),
+        1_f64.next_down().next_down(),
+        0.,
+        1_f64.next_down(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        w.row(&[i as f64, v]).unwrap();
+    }
+    w.finish().unwrap();
+    let args = [
+        "meas",
+        "plateau",
+        "--meas",
+        ".meas tran edge when v(clk)=1 rise=2",
+    ];
+    let report = f.post(&args);
+    assert_eq!(report["measurements"]["edge"].number(), 4.);
+}
+
+#[test]
 fn sar_fft_256_matches_direct_dft_including_quantization_spurs() {
     let (f, codes) = sar_recording();
     let out = f.success(&[
@@ -2524,5 +2551,58 @@ fn sar_fft_256_matches_direct_dft_including_quantization_spurs() {
         let amp = bin["amplitude"].number();
         let error = (amp * phase.cos() - scale * re).hypot(amp * phase.sin() - scale * im);
         assert!(error < 1e-9, "bin {k}: complex error {error}");
+    }
+}
+
+#[test]
+fn issue_948_find_and_deriv_use_the_signal_difference_online_and_in_replay() {
+    check_accepted_measurements(
+        "moving threshold
+Va a 0 PWL(0 0 10n 2)
+Vb b 0 PWL(0 2 10n 0)
+Vc c 0 PWL(0 2 10n 6)
+.tran 100p 10n\n",
+        "v(a),v(b),v(c)",
+        &[
+            ("sample", "FIND v(a) WHEN v(a)=v(b)", 1.),
+            ("third", "FIND v(c) WHEN v(a)=v(b) RISE=1", 4.),
+            ("slope", "DERIV v(c) WHEN v(b)=v(a) FALL=LAST", 4e8),
+            ("scaled", "FIND v(c) WHEN v(a)='3*v(b)'", 5.),
+        ],
+    );
+}
+
+#[test]
+fn issue_983_meas_replays_fixed_temperature_per_run() {
+    let f = Fixture::new();
+    let card = ".meas tran trip when v(out)={temper/100}";
+    for (temperature, first) in [
+        (".temp 60", 600e-9),
+        (".options temp=60", 600e-9),
+        (".temp 60\n.alter\n.temp 85", 600e-9),
+        (".alter\n.temp 85", 270e-9),
+    ] {
+        let deck = format!("trip point\nV1 out 0 PWL(0 0 1u 1)\nR1 out 0 1k\n.tran 10n 1u\n.save v(out)\n{card}\n{temperature}\n.end");
+        let online = f.record_grid(&deck, "v(out)", "print");
+        fs::write(f.0.join("batch.sp"), &deck).unwrap();
+        let batch = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&f.0)
+            .args(["batch.sp", "-o", "batch.zwf"])
+            .output()
+            .unwrap();
+        assert!(batch.status.success(), "{batch:?}");
+        let runs = online["runs"].array();
+        assert_eq!(
+            runs.len(),
+            if temperature.contains(".alter") { 2 } else { 1 }
+        );
+        for (i, run) in runs.iter().enumerate() {
+            let post = f.post(&["meas", "a.xwf2", "--run", &i.to_string(), "--meas", card]);
+            let batch = f.post(&["meas", "batch.zwf", "--run", &i.to_string(), "--meas", card]);
+            let expected = [first, 850e-9][i];
+            for result in [run, &post, &batch] {
+                assert!((result["measurements"]["trip"].number() - expected).abs() < 1e-18);
+            }
+        }
     }
 }

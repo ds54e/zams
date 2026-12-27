@@ -7,7 +7,7 @@ pub(crate) use sens_rc::SensRc;
 mod trial;
 pub(crate) use trial::TrialCircuit;
 mod typed;
-use crate::{compile, source_text, Result};
+use crate::{compile, devices::Observer, source_text, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::{
@@ -197,51 +197,57 @@ impl LibraryRequest {
     }
 }
 
+// Keep the owner separate from the display text. A label can contain
+// dots or spell the name of an unrelated device or anonymous source.
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct Contributor {
+    pub name: String,
+    typed_instance: Option<String>,
+    explicit: bool,
+}
+
+impl Contributor {
+    pub fn element(name: String) -> Self {
+        Self {
+            name,
+            typed_instance: None,
+            explicit: false,
+        }
+    }
+
+    pub fn group(&self, deck: &LoadedDeck, mode: &str) -> String {
+        if let Some(path) = &self.typed_instance {
+            return match mode {
+                "instance" => path.clone(),
+                "subckt" => "(top)".into(),
+                _ => "(devices)".into(),
+            };
+        }
+        crate::analysis::groups::key(deck, mode, &self.name)
+    }
+}
+
 // Assembly index and contributor names for the bound typed device.
 pub(super) struct TypedNoise {
     pub index: usize,
     pub name: String,
-    labels: BTreeMap<String, String>,
+    pub contributors: BTreeMap<String, Contributor>,
 }
 
 impl TypedNoise {
     pub fn label<'a>(&'a self, source: &'a str) -> &'a str {
-        self.labels.get(source).map_or(source, String::as_str)
-    }
-
-    pub fn has_repeated_labels(&self) -> bool {
-        let mut seen = BTreeSet::new();
-        self.labels.values().any(|label| !seen.insert(label))
-    }
-
-    // Calls can drive different branches. Sum their transferred powers, keeping
-    // native and anonymous sources distinct even if a user copies their names.
-    pub fn combine(&self, contributors: &mut Vec<(Arc<str>, f64)>, k: usize) {
-        let mut totals = BTreeMap::new();
-        for (id, power) in contributors.iter() {
-            if let Some(label) = self.labels.get(id.as_ref()) {
-                *totals.entry(label).or_insert(0.) += power;
-            }
-        }
-        contributors.retain_mut(|(id, power)| {
-            let Some(label) = self.labels.get(id.as_ref()) else {
-                return true;
-            };
-            let Some(total) = totals.remove(label) else {
-                return false;
-            };
-            *power = total;
-            true
-        });
-        contributors.sort_by(|a, b| b.1.total_cmp(&a.1));
-        contributors.truncate(k);
+        self.contributors
+            .get(source)
+            .map_or(source, |owner| &owner.name)
     }
 }
 
 #[derive(PartialEq)]
 pub(super) struct DcList {
     pub source: String,
+    pub label: String,
     pub values: Vec<f64>,
+    pub parameter: bool,
 }
 
 pub(crate) enum TransientProbes {
@@ -267,6 +273,9 @@ pub(super) struct LoadedDeck {
     pub uic: bool,
     pub(super) line_domain: crate::mtline::Domain,
     pub rf: crate::rf::Deck,
+    // These describe the element arguments. Keep them out of the
+    // non-element state compared by design and optimization stencils.
+    pub sensitivity_nominals: BTreeMap<String, (f64, f64)>,
     pub(super) nports: Vec<crate::touchstone::Bound>,
     pub(crate) typed: Vec<(Arc<TypedLaw>, PathBuf)>,
     pub four: Vec<crate::four::Request>,
@@ -276,6 +285,7 @@ pub(super) struct LoadedDeck {
     pub(super) extra: Vec<crate::devices::LocatedExtra>,
     coupled_windings: BTreeMap<String, f64>,
     periodic_stb: bool,
+    linearize_sources: bool,
     pub parasitics: Option<Arc<crate::rc::Network>>,
     sens_rc: Option<Arc<SensRc>>,
     cache: Arc<Mutex<zams_solve::DeckModelCache>>,
@@ -291,7 +301,6 @@ pub(super) struct LoadedDeck {
     pub dc_list: Option<DcList>,
     pub standalone_dc_table: bool,
     current_multipliers: BTreeMap<String, f64>,
-    pub dc_values: Option<Arc<crate::rows::RowAxis>>,
 }
 impl std::ops::Deref for LoadedDeck {
     type Target = SpiceDeck;
@@ -384,7 +393,7 @@ impl ProbeIndex {
         }
         // Extra stamps can introduce terminals absent from primitive cards.
         for (device, _) in &deck.extra {
-            if let Some(name) = device.branch_name() {
+            if let Some(name) = device.branch_name().or_else(|| device.mos1_name()) {
                 index.branches.insert(name)?;
             }
             for pin in extra_pins(device) {
@@ -436,21 +445,52 @@ impl ProbePaths {
         key
     }
 
-    fn lookup<'a>(&'a self, name: &'a str) -> Result<&'a str> {
+    fn find(&self, name: &str) -> Result<Option<&str>> {
         let requested = crate::cards::lowercase(name);
         for arena in std::iter::once(&self.canonical).chain(self.shared.iter().map(Arc::as_ref)) {
             if let Some(&id) = arena.get(&requested) {
-                return Ok(arena.name(id));
+                return Ok(Some(arena.name(id)));
             }
         }
         if let Some(paths) = self.escaped.get(&Self::key(&requested)) {
-            return Ok(crate::spice_name(paths.iter(), &requested)?.unwrap_or(name));
+            return crate::spice_name(paths.iter(), &requested);
         }
-        Ok(name)
+        Ok(None)
+    }
+
+    fn lookup<'a>(&'a self, name: &'a str) -> Result<&'a str> {
+        Ok(self.find(name)?.unwrap_or(name))
+    }
+
+    // ngspice prefixes subcircuit sources with their type. Bind the path
+    // before inspecting the leaf, since literal dots can occur in either.
+    fn source_alias(&self, name: &str) -> Result<Option<&str>> {
+        let Some((kind @ ("v" | "V" | "i" | "I"), path)) = name.split_once('.') else {
+            return Ok(None);
+        };
+        if !path.starts_with(['x', 'X']) {
+            return Ok(None);
+        }
+        Ok(self.find(path)?.filter(|bound| {
+            bound.rsplit_once('.').is_some_and(|(_, source)| {
+                source
+                    .get(..1)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(kind))
+            })
+        }))
     }
 }
 
 impl LoadedDeck {
+    /// XWF2 keeps operating temperature alongside the other run coordinates.
+    /// An alter can introduce a temperature after the first run's header.
+    pub(crate) fn wave_temperature(&self) -> Result<Option<f64>> {
+        match self.options.get("temp") {
+            Some(v) => crate::expr::scalar(v).map(Some),
+            None => Ok(self.coordinates.contains_key("alter").then_some(27.)),
+        }
+    }
+
     /// The design pullback handles flat element arguments separately. Compare
     /// everything else that was bound from the parameter environment, excluding
     /// sweep coordinates, bin lookup dimensions, caches and library handles.
@@ -466,7 +506,6 @@ impl LoadedDeck {
             && self.rf == other.rf
             && self.grids == other.grids
             && self.dc_list == other.dc_list
-            && self.dc_values == other.dc_values
             && self.standalone_dc_table == other.standalone_dc_table
             && self.inputs == other.inputs
             && self.saves == other.saves
@@ -500,8 +539,13 @@ impl LoadedDeck {
         let extra = self
             .extra
             .iter()
-            .filter_map(|(device, _)| device.branch_name());
+            .filter_map(|(device, _)| device.branch_name().or_else(|| device.mos1_name()));
         self.elements().iter().map(|e| &e.name).chain(extra)
+    }
+    pub(crate) fn spectre_mos1_names(&self) -> impl Iterator<Item = &str> {
+        self.extra
+            .iter()
+            .filter_map(|(device, _)| device.mos1_name().map(String::as_str))
     }
     // Keep compact hierarchies intact for simple names. Only paths need
     // translation before the circuit's own node and branch lookups.
@@ -515,7 +559,12 @@ impl LoadedDeck {
         if !name.contains(['.', '%']) {
             return Ok(self.name(name));
         }
-        let public = self.probe_index()?.branches.lookup(name)?;
+        let branches = &self.probe_index()?.branches;
+        // A real element with the full spelling takes precedence.
+        let public = match branches.find(name)? {
+            Some(full) => full,
+            None => branches.source_alias(name)?.unwrap_or(name),
+        };
         Ok(self.name(public))
     }
     pub fn save_currents(&self) -> bool {
@@ -554,12 +603,12 @@ impl LoadedDeck {
             return saved;
         }
         let mut index = 0;
-        for e in self.elements() {
+        let ordinary = self.elements().iter().filter_map(|e| {
             if osdi_instance(self, e) {
                 let info = circuit.osdi_model_info(index);
                 index += 1;
                 if !info.is_some_and(crate::analysis::op::mos_outputs) {
-                    continue;
+                    return None;
                 }
             } else if e.kind != 'm'
                 || !e
@@ -568,8 +617,11 @@ impl LoadedDeck {
                     .and_then(|name| self.models.get(name))
                     .is_some_and(|card| card.is_mos1())
             {
-                continue;
+                return None;
             }
+            Some(e.name.as_str())
+        });
+        for name in ordinary.chain(self.spectre_mos1_names()) {
             if let Some(TransientProbes::Verify(inputs)) = &self.transient_probes {
                 if inputs
                     .get_or_init(|| crate::wave::raw::PublicState::new(self, circuit))
@@ -579,7 +631,7 @@ impl LoadedDeck {
                     break;
                 }
             }
-            let name = crate::analysis::op::raw_device_name(self, &e.name);
+            let name = crate::analysis::op::raw_device_name(self, name);
             for param in ["id", "ig", "is", "ib"] {
                 if !self.mos_current_available(param) {
                     continue;
@@ -641,6 +693,13 @@ impl LoadedDeck {
             .iter()
             .filter(|e| matches!(e.kind, 'v' | 'i'))
             .map(|e| (e.name.as_str(), e.kind == 'v', e.nodes.as_slice()))
+            .chain(
+                self.rf
+                    .ports
+                    .iter()
+                    .filter(|p| p.source_ac.is_some())
+                    .map(|p| (p.name.as_str(), true, p.pins.as_slice())),
+            )
             .chain(self.extra.iter().filter_map(|(extra, _)| match extra {
                 crate::devices::Extra::FileSource {
                     name,
@@ -733,6 +792,18 @@ impl LoadedDeck {
         self.op_bias.take();
         let name = self.element_name(name)?.to_owned();
         let (_, value) = self.source_bias(&name, value);
+        if let Some(port) = self
+            .rf
+            .ports
+            .iter_mut()
+            .find(|p| p.source_ac.is_some() && p.name.eq_ignore_ascii_case(&name))
+        {
+            if !value.is_finite() {
+                return Err("invalid DC source value".into());
+            }
+            port.dc = value;
+            return Ok(());
+        }
         for (extra, _) in &mut self.extra {
             if let crate::devices::Extra::FileSource {
                 name: source, dc, ..
@@ -753,6 +824,18 @@ impl LoadedDeck {
     /// feedback law can defeat a structurally possible match in the source IR.
     pub fn circuit(&self) -> Result<Circuit> {
         self.finish_circuit(self.builder()?)
+    }
+
+    pub fn assertion_circuit(&self) -> Result<Circuit> {
+        if self.transient_probes.is_some() || self.extra.is_empty() {
+            return self.circuit();
+        }
+        self.finish_circuit(self.observed_builder(Observer::Assertions)?)
+    }
+
+    pub fn sensitivity_circuit(&self) -> Result<Circuit> {
+        let (builder, _) = self.assemble(false, None, Some(Observer::Sensitivity))?;
+        self.finish_circuit(builder)
     }
 
     pub fn finish_circuit(&self, builder: zams_solve::CircuitBuilder) -> Result<Circuit> {
@@ -836,7 +919,7 @@ impl LoadedDeck {
     }
 
     pub fn builder(&self) -> Result<zams_solve::CircuitBuilder> {
-        Ok(self.assemble(false, None)?.0)
+        Ok(self.assemble(false, None, None)?.0)
     }
 
     pub fn builder_from(&self, base: &SpiceDeck) -> Result<zams_solve::CircuitBuilder> {
@@ -846,7 +929,7 @@ impl LoadedDeck {
     }
 
     pub fn noise_circuit(&self) -> Result<(Circuit, Option<TypedNoise>)> {
-        let (builder, noise) = self.assemble(true, None)?;
+        let (builder, noise) = self.assemble(true, None, None)?;
         Ok((self.finish_circuit(builder)?, noise))
     }
 
@@ -854,8 +937,9 @@ impl LoadedDeck {
         &self,
         capture_noise: bool,
         channels: Option<&mut Vec<crate::rf::NoiseChannel>>,
+        observer: Option<crate::devices::Observer<'_>>,
     ) -> Result<(zams_solve::CircuitBuilder, Option<TypedNoise>)> {
-        let mut builder = self.base_builder(&self.base, channels)?;
+        let mut builder = self.base_builder_with_observer(&self.base, channels, observer, false)?;
         // Check the selected point, after includes, guards and subcircuit expansion.
         // Ground-only elements need no unknowns, and a parameter measurement
         // can legitimately run without devices. Keep compact hierarchies lazy.
@@ -969,12 +1053,12 @@ impl LoadedDeck {
         &self,
         drives: &mut BTreeMap<Node, crate::devices::VoltageDrive>,
     ) -> Result<zams_solve::CircuitBuilder> {
-        let mut builder = self.base_builder_with_observer(
-            &self.base,
-            None,
-            Some(crate::devices::Observer::Drives(drives)),
-            false,
-        )?;
+        self.observed_builder(Observer::Drives(drives))
+    }
+
+    fn observed_builder(&self, observer: Observer<'_>) -> Result<zams_solve::CircuitBuilder> {
+        let mut builder =
+            self.base_builder_with_observer(&self.base, None, Some(observer), false)?;
         self.stamp_typed(&mut builder, false, false)?;
         Ok(builder)
     }
@@ -1034,6 +1118,7 @@ impl LoadedDeck {
                 | "__cli_nport"
                 | "__cli_laplace"
                 | "__cli_port"
+                | "__cli_relay"
                 | "bsimcmg_va"
                 | "bsimbulk"
                 | "bsimsoi_va"
@@ -1098,7 +1183,7 @@ impl LoadedDeck {
         &self,
         base: &SpiceDeck,
         mut channels: Option<&mut Vec<crate::rf::NoiseChannel>>,
-        observer: Option<crate::devices::Observer<'_>>,
+        observer: Option<Observer<'_>>,
         isolated_primitive: bool,
     ) -> Result<zams_solve::CircuitBuilder> {
         self.validate_models(base)?;
@@ -1109,7 +1194,10 @@ impl LoadedDeck {
         }
         b.set_resistor_nominals(&self.rf.resistor_nominals);
         b.set_resistor_noise(&self.rf.resistor_noise)?;
-        self.rf.stamp(&mut b)?;
+        self.rf.stamp(
+            &mut b,
+            matches!(observer, Some(crate::devices::Observer::Sensitivity)),
+        )?;
         for line in &self.rf.lines {
             line.stamp(&mut b, self.line_domain, channels.as_deref_mut())
                 .map_err(|e| {
@@ -1137,6 +1225,9 @@ impl LoadedDeck {
             .get("gmin")
             .map_or(Ok(0.), |v| crate::expr::scalar(v))?;
         let default_roff = if gmin > 0. { 1. / gmin } else { 1e12 };
+        if self.linearize_sources {
+            b.retain_source_derivatives();
+        }
         crate::devices::stamp(
             &self.coupled_windings,
             &self.extra,
@@ -1146,7 +1237,7 @@ impl LoadedDeck {
             &mut b,
             (
                 self.transient_probes.is_some()
-                    || matches!(observer, Some(crate::devices::Observer::Drives(_))),
+                    || matches!(observer, Some(Observer::Drives(_) | Observer::Assertions)),
                 observer,
             ),
         )?;
@@ -1206,18 +1297,34 @@ impl LoadedDeck {
                 b.record_charge_device(&path.to_string_lossy(), index, ports);
             }
             if capture_noise && !(ir.noise_rows().is_empty() && ir.flicker_rows().is_empty()) {
-                let mut labels = BTreeMap::new();
+                let name = path.display().to_string();
+                let mut contributors = BTreeMap::new();
                 for (kind, rows) in [("source", ir.noise_rows()), ("flicker", ir.flicker_rows())] {
                     for (j, row) in rows.iter().enumerate() {
-                        if let Some(label) = &row.label {
-                            labels.insert(format!("device[{index}].{kind}[{j}]"), label.clone());
-                        }
+                        let instance = if row.instance_path.is_empty() {
+                            &name
+                        } else {
+                            &row.instance_path
+                        };
+                        let label = match &row.label {
+                            Some(label) if row.instance_path.is_empty() => label.clone(),
+                            Some(label) => format!("{instance}.{label}"),
+                            None => instance.clone(),
+                        };
+                        contributors.insert(
+                            format!("device[{index}].{kind}[{j}]"),
+                            Contributor {
+                                name: label,
+                                typed_instance: Some(instance.clone()),
+                                explicit: row.label.is_some(),
+                            },
+                        );
                     }
                 }
                 noise = Some(TypedNoise {
                     index,
-                    name: path.display().to_string(),
-                    labels,
+                    name,
+                    contributors,
                 });
             }
         }
@@ -1231,7 +1338,7 @@ pub(super) fn load_deck(path: &Path, flags: &BTreeMap<String, String>) -> Result
 
 /// A standalone cosimulation uses the same die as trial zero of a batch.
 pub(super) fn load_cosim_deck(path: &Path, flags: &BTreeMap<String, String>) -> Result<LoadedDeck> {
-    let (cards, parasitics) = load_cosim_inputs(path, flags, false, Some("tran"))?;
+    let (cards, parasitics) = load_cosim_inputs(path, flags, None, &[])?;
     let plan = DeckPlan::new(&cards, flags, parasitics)?;
     if plan.template.point_count() != 1 {
         return Err(
@@ -1300,11 +1407,16 @@ pub(super) struct DeckPlan<'a> {
     deferred_sources: Option<Mutex<BTreeSet<PathBuf>>>,
     pub saves: crate::cards::SaveSet,
     pub template: crate::front::Template<'a>,
+    draw_island: &'a str,
     pub resample_params: bool,
     pub line_domain: crate::mtline::Domain,
     use_sp_ports: bool,
     standalone_dc_table: bool,
     pub(super) transient: bool,
+    linearize_sources: bool,
+    // A batch isolates each analysis. Its transient step owns assertion
+    // evaluation even when the current step has no transient window.
+    pub(super) batch_has_tran: bool,
     mismatch: &'a crate::spectre::MatchCard,
     statistics: Option<&'a crate::spectre::statistics::Statistics>,
     pub(super) variation: crate::spectre::statistics::Variation,
@@ -1324,24 +1436,39 @@ pub(super) fn load_inputs(
     meters: bool,
     analysis: Option<&str>,
 ) -> Result<Inputs> {
-    load_inputs_with(path, flags, meters, analysis, false, None)
+    load_inputs_with(path, flags, meters, analysis, InputMode::Standard)
+}
+
+pub(super) fn load_waveform_inputs(
+    path: &Path,
+    flags: &BTreeMap<String, String>,
+    analysis: &str,
+) -> Result<Inputs> {
+    load_inputs_with(path, flags, false, Some(analysis), InputMode::Waveform)
 }
 
 pub(crate) fn load_cosim_inputs(
     path: &Path,
     flags: &BTreeMap<String, String>,
-    meters: bool,
-    analysis: Option<&str>,
+    island: Option<&str>,
+    sampled: &[&str],
 ) -> Result<Inputs> {
-    load_inputs_with(path, flags, meters, analysis, true, None)
+    load_inputs_with(
+        path,
+        flags,
+        false,
+        Some("tran"),
+        InputMode::Cosim { island, sampled },
+    )
 }
 
-pub(crate) fn load_island_inputs(
-    path: &Path,
-    flags: &BTreeMap<String, String>,
-    name: &str,
-) -> Result<Inputs> {
-    load_inputs_with(path, flags, false, Some("tran"), true, Some(name))
+enum InputMode<'a> {
+    Standard,
+    Waveform,
+    Cosim {
+        island: Option<&'a str>,
+        sampled: &'a [&'a str],
+    },
 }
 
 fn load_inputs_with(
@@ -1349,13 +1476,18 @@ fn load_inputs_with(
     flags: &BTreeMap<String, String>,
     meters: bool,
     analysis: Option<&str>,
-    check_ie_invariance: bool,
-    island: Option<&str>,
+    mode: InputMode<'_>,
 ) -> Result<Inputs> {
     let periodic_stb = analysis == Some("stb") && flags.contains_key("--periodic");
-    let sampled = match flags.get("--analysis").map(String::as_str) {
+    let force_waveform = matches!(mode, InputMode::Waveform);
+    let check_ie_invariance = matches!(mode, InputMode::Cosim { .. });
+    let source = match flags.get("--analysis").map(String::as_str) {
         Some("tran" | "hb") => flags.get("--source").map(String::as_str),
         _ => None,
+    };
+    let (island, sampled) = match mode {
+        InputMode::Cosim { island, sampled } => (island, sampled),
+        _ => (None, source.as_slice()),
     };
     let (mut network, extraction, sens_rc) = if let Some(file) = flags.get("--parasitics") {
         let path = Path::new(file)
@@ -1363,9 +1495,11 @@ fn load_inputs_with(
             .map_err(|e| crate::outcome::context(format!("--parasitics {file}"), Box::new(e)))?;
         let mut rc = if let Some(name) = island {
             crate::rc::Network::load_island(&path, name)
-        } else if flags.contains_key("--spef") {
+        } else if flags.contains_key("--spef")
+            || flags.contains_key("--erc") && !flags.contains_key("--collapse-shorts")
+        {
             crate::rc::Network::load_wires(&path)
-        } else if analysis == Some("sens") {
+        } else if matches!(analysis, Some("sens" | "ac-sens")) {
             crate::rc::Network::load_for_sens(&path)
         } else {
             crate::rc::Network::load(&path)
@@ -1382,13 +1516,14 @@ fn load_inputs_with(
                 path,
                 analysis,
                 flags.get("--corner").map(Path::new),
+                force_waveform,
             );
         }
         crate::cards::Cards::load_with_options(
             path,
             meters,
             analysis,
-            periodic_stb,
+            periodic_stb || force_waveform,
             sampled,
             check_ie_invariance,
             sens_rc,
@@ -1633,12 +1768,12 @@ impl<'a> DeckPlan<'a> {
             .transpose()?
             .unwrap_or(0);
         let key = crate::front::DrawKey::new(seed, 0);
-        let build = |grid_key| {
+        let build = |grid_key: crate::front::DrawKey| {
             crate::front::Template::with_pins(
                 cards,
                 seed,
                 parasitics.clone().filter(|rc| rc.needs_binding()),
-                grid_key,
+                grid_key.in_island(&cards.draw_island),
             )
         };
         let template = match build(grid.map_or(key, |ledger| key.frozen(ledger))) {
@@ -1718,8 +1853,13 @@ impl<'a> DeckPlan<'a> {
             },
             saves: cards.saves_for(cards.analysis.as_deref().unwrap_or_default()),
             template,
+            draw_island: &cards.draw_island,
             line_domain: crate::mtline::Domain::Transient,
             transient: cards.analysis.as_deref() == Some("tran"),
+            linearize_sources: matches!(analysis, "sens" | "tranmatch")
+                || cards.invocation.command == Some("pac")
+                || flags.contains_key("--design"),
+            batch_has_tran: false,
             standalone_dc_table: cards.rows.as_ref().is_some_and(|r| r.standalone_dc_table),
             use_sp_ports: cards.analysis.as_deref() == Some("sp")
                 || (cards.analysis.as_deref() == Some("hb") && flags.contains_key("--sp")),
@@ -1923,10 +2063,20 @@ impl<'a> DeckPlan<'a> {
         params: &[(String, f64)],
     ) -> Result<LoadedDeck> {
         let spectre = self.template.spectre_at(index)?;
-        let dc_values = spectre.and_then(|t| t.dc_values.clone());
+        let dc_values = spectre.and_then(|t| t.dc_values.as_ref());
+        let saves = spectre
+            .and_then(|t| t.batch_saves.as_deref())
+            .unwrap_or(&self.saves);
         let stats = variation
             .zip(spectre.map_or(self.statistics, |t| t.statistics.as_deref()))
-            .map(|(v, s)| crate::spectre::statistics::Trial::new(s, v));
+            .map(|(v, s)| {
+                let mut trial = crate::spectre::statistics::Trial::new(s, v);
+                // Process variation is shared across the die. Only local
+                // expressions and mismatch use the island-qualified key.
+                trial.process_key = (!self.draw_island.is_empty()).then_some(key);
+                trial
+            });
+        let key = key.in_island(self.draw_island);
         let elaborate = || {
             let mut inputs = self.inputs.clone();
             let (sampled, coordinates) =
@@ -1965,7 +2115,7 @@ impl<'a> DeckPlan<'a> {
                     scoped_saves,
                     startup,
                 ),
-                coordinates,
+                mut coordinates,
             ),
             mut inputs,
         ) = match &stats {
@@ -2009,6 +2159,18 @@ impl<'a> DeckPlan<'a> {
             }
         }
         let mismatch = spectre.map_or(self.mismatch, |t| &t.mismatch);
+        // The first bias was needed for elaboration. The ordered list now
+        // supplies the scale and the solver advances it on one circuit.
+        if let Some(axis) = dc_values {
+            let label = axis.columns[0].clone();
+            coordinates.remove(&label);
+            dc_list = Some(DcList {
+                source: axis.dc_source.clone().ok_or("missing DC source")?,
+                label,
+                values: axis.rows.iter().map(|row| row[0]).collect(),
+                parameter: false,
+            });
+        }
         let spectre = sampled.as_ref().or(spectre);
         let osdi_start = self.flags.contains_key("--profile").then(Instant::now);
         #[cfg(feature = "embedded")]
@@ -2179,7 +2341,7 @@ impl<'a> DeckPlan<'a> {
             stitched: self.stitched.clone(),
             rc_range: Default::default(),
             saves: {
-                let mut saves = self.saves.clone();
+                let mut saves = saves.clone();
                 for (label, origin) in scoped_saves {
                     saves.insert(label, origin);
                 }
@@ -2191,12 +2353,13 @@ impl<'a> DeckPlan<'a> {
             dc_list: None,
             standalone_dc_table: self.standalone_dc_table,
             current_multipliers,
-            dc_values,
             line_domain: self.line_domain,
             nports,
+            sensitivity_nominals: std::mem::take(&mut rf.sensitivity_nominals),
             rf,
             coupled_windings: crate::devices::coupled_windings(&deck, &extra)?,
             periodic_stb: self.flags.contains_key("--periodic"),
+            linearize_sources: self.linearize_sources,
             typed: self
                 .typed
                 .clone()
@@ -2286,13 +2449,21 @@ impl<'a> DeckPlan<'a> {
                 .map_err(|e| crate::front::located_at(measure.origin.as_ref(), e))?;
         }
         loaded.measures = measures;
-        if loaded.tran.is_none() {
-            if let Some(m) = loaded.soa.iter().find(|m| m.assertion) {
+        if let Some(m) = loaded.soa.iter().find(|m| m.assertion) {
+            if loaded.tran.is_none() && !self.batch_has_tran {
                 return Err(crate::front::located_at(
                     m.origin.as_ref(),
                     format!(".assert {} requires .tran", m.probe),
                 )
                 .into());
+            }
+            // Command-line noise is absent from the deck options consulted
+            // by the deterministic SOA replay. Check each expanded point/draw.
+            if self.transient && self.flags.contains_key("--noise-fmax") {
+                return Err(crate::Exit::Input.error(crate::front::located_at(
+                    m.origin.as_ref(),
+                    ".assert does not support transient noise (--noise-fmax)",
+                )));
             }
         }
         Ok(loaded)

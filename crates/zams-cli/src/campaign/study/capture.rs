@@ -6,7 +6,55 @@ use crate::{
 };
 use zams_solve::linear::Backend;
 
+// Workers also simulate chunk padding. Persist the verdict alongside the
+// captures so only the ordered reduction publishes requested trials.
+fn cosim_status(checks: &[crate::outcome::Check]) -> TrialStatus {
+    use crate::Exit;
+    use std::fmt::Write as _;
+
+    let mut exit = Exit::Ok;
+    let mut message = String::new();
+    for check in checks.iter().filter(|c| c.binding && c.exit != Exit::Ok) {
+        exit = exit.merge(check.exit);
+        // The ledger uses a u16 byte count. Always merge the remaining
+        // verdicts, even when the diagnostic has filled its field.
+        if message.len() > u16::MAX as usize {
+            continue;
+        }
+        if !message.is_empty() {
+            message.push_str(", ");
+        }
+        write!(message, "{}: {}", check.name, check.exit.status(true)).unwrap();
+        if let Some(reason) = &check.reason {
+            write!(message, " ({reason})").unwrap();
+        }
+    }
+    if message.len() > u16::MAX as usize {
+        message.truncate(message.floor_char_boundary(u16::MAX as usize - 3));
+        message.push_str("...");
+    }
+    match exit {
+        Exit::Ok => TrialStatus::Ok,
+        Exit::Fail => TrialStatus::AssertionFailed(message),
+        Exit::Inconclusive => TrialStatus::AssertionUnknown(message),
+        _ => TrialStatus::SolverFailed {
+            code: exit as i32,
+            message,
+        },
+    }
+}
+
+fn check_dc_axis(deck: &LoadedDeck) -> Result<()> {
+    if deck.dc2.is_some() {
+        return Err(
+            "study DC captures require a single sweep axis. Use .step for the outer source".into(),
+        );
+    }
+    Ok(())
+}
+
 fn dc_grid(deck: &LoadedDeck) -> Result<Vec<f64>> {
+    check_dc_axis(deck)?;
     if let Some(list) = &deck.dc_list {
         Ok(list.values.clone())
     } else if let Some(axis) = &deck.dc {
@@ -80,6 +128,9 @@ impl Test {
 
     pub fn grids(&self, deck: &LoadedDeck) -> Result<Grids> {
         let a = self.analysis.as_str();
+        if a == "dc" && self.capture.iter().any(|c| c.kind != "device") {
+            check_dc_axis(deck)?;
+        }
         let circuit = deck.circuit()?;
         let mut grids = Vec::new();
         for c in &self.capture {
@@ -182,9 +233,6 @@ impl Test {
             }
             for calc in self.calc.iter().filter(|x| x.input == c.name) {
                 calc.validate(c, g)?;
-                if calc.index.is_some_and(|i| i >= width) {
-                    return Err("invalid sample index".into());
-                }
             }
         }
         Ok(total)
@@ -214,7 +262,14 @@ impl Job<'_> {
                 let mut options = flags.clone();
                 options.remove("--probe");
                 if kind == "scalar" {
-                    options.insert("--probe".into(), probe.clone());
+                    // Keep both terminals in one solve. The scalar DC path
+                    // rebinds each probe on every rebuilt sweep point.
+                    let (p, reference) = crate::deck::Probe::parse_pair(probe)?;
+                    let probes = match reference {
+                        Some(n) => format!("{p},v({n})"),
+                        None => p.to_string(),
+                    };
+                    options.insert("--probe".into(), probes);
                 }
                 let mut request = ScalarRequest::new(a, &deck, &options)?;
                 if a == "dc" {
@@ -223,15 +278,20 @@ impl Job<'_> {
                 let bound = request.bind(&deck, &c)?;
                 let names = request.labels(&deck);
                 let result = request.solve(&deck, c, bound, run, None, &mut None)?;
-                let i = if kind == "scalar" {
-                    0
+                let value = if kind == "scalar" {
+                    if request.probe_count() == 2 {
+                        result[0].zip(result[1]).map(|(p, n)| p - n)
+                    } else {
+                        result[0]
+                    }
                 } else {
-                    names
+                    let i = names
                         .iter()
                         .position(|n| n.eq_ignore_ascii_case(probe))
-                        .ok_or("missing measurement")?
+                        .ok_or("missing measurement")?;
+                    result[i]
                 };
-                values.push(result[i].unwrap_or(f64::NAN));
+                values.push(value.unwrap_or(f64::NAN));
                 continue;
             }
             match a {
@@ -267,6 +327,7 @@ impl Job<'_> {
                     let pair = deck.resolve_pair(probe, &c)?;
                     let (mut config, _) = crate::sim::measurement_config(&deck, &c, flags, stop)?;
                     config.osdi_workers = 1;
+                    crate::sim::noise::seed_trial(&mut config, run);
                     let mut sim = crate::sim::start_transient(&deck, c, config, &r)?;
                     let jumps = crate::sim::prepare_transient(&mut sim, &deck, &r)?;
                     if kind == "settling" {
@@ -406,7 +467,7 @@ impl Job<'_> {
                 Ok((name.clone(), deck))
             })
             .collect::<Result<Vec<_>>>()?;
-        let values = if let Some((settings, runner)) = &self.peer {
+        let (status, values) = if let Some((settings, runner)) = &self.peer {
             for (_, deck) in &decks {
                 crate::soa::reject_cosim_assertions(deck)
                     .map_err(crate::analysis::mc::TrialInputError)?;
@@ -420,10 +481,10 @@ impl Job<'_> {
             if !params.is_empty() && self.test.sweep(&deck)? != self.sweep {
                 return Err(crate::front::STUDY_GRID_CHANGED.into());
             }
-            self.analog(deck, run, &params)?
+            (TrialStatus::Ok, self.analog(deck, run, &params)?)
         };
         Ok(Trial {
-            status: TrialStatus::Ok,
+            status,
             metric_bits: values.into_iter().map(f64::to_bits).collect(),
         })
     }
@@ -434,7 +495,7 @@ impl Job<'_> {
         runner: &crate::digital::PreparedSv,
         mut decks: Vec<(String, LoadedDeck)>,
         run: u64,
-    ) -> Result<Vec<f64>> {
+    ) -> Result<(TrialStatus, Vec<f64>)> {
         let flags = &self.bench.corner.flags;
         let session = settings.for_decks(&mut decks)?;
         if session.end != settings.end {
@@ -442,7 +503,8 @@ impl Job<'_> {
         }
         let trial = session.bind(&decks, flags, false, run)?;
         let result = session.run(runner, trial, None)?;
-        self.test
+        let values = self
+            .test
             .capture
             .iter()
             .map(|c| {
@@ -456,7 +518,8 @@ impl Job<'_> {
                     .map(|(_, v)| v.unwrap_or(f64::NAN))
                     .ok_or_else(|| format!("unknown cosim scalar {}", c.probe).into())
             })
-            .collect()
+            .collect::<Result<_>>()?;
+        Ok((cosim_status(&result.checks), values))
     }
     pub fn trial(&self, run: u64) -> Result<Trial> {
         match self.simulate(run) {

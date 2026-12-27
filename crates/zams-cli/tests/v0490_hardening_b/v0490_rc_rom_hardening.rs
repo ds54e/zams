@@ -257,9 +257,11 @@ fn ticer_and_rom_outputs_are_byte_identical_at_one_and_four_threads() {
         ("link.spef", SPEF, "+ near far"),
         ("link.dspf", DSPF, "+ far near"),
     ] {
+        // The certificate includes absolute artifact paths. Keep the output
+        // directory fixed so the worker count is the only changing input.
+        let b = Bench::new();
+        fs::write(b.0.join(file), deck).unwrap();
         let run = |threads| {
-            let b = Bench::new();
-            fs::write(b.0.join(file), deck).unwrap();
             let args = [
                 "pdk",
                 "rc",

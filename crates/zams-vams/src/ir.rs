@@ -1213,9 +1213,7 @@ fn render_operand(
         }
         Expr::Call { name, args, span } => {
             let tolerance = scope.validate_call(name, args, *span)?;
-            if name == "analysis" {
-                kind = NumericKind::Integer;
-            }
+            let mut promoted = NumericKind::Integer;
             let rendered: Vec<String> = args
                 .iter()
                 .enumerate()
@@ -1238,11 +1236,26 @@ fn render_operand(
                     {
                         Ok(String::new()) // LRM null zeros argument.
                     } else {
-                        format_expr(a, node, scope)
+                        let operand = render_operand(a, node, scope)?;
+                        promoted = promoted.promote(operand.kind);
+                        Ok(operand.text)
                     }
                 })
                 .collect::<Result<_, _>>()?;
-            format!("{name}({})", rendered.join(", "))
+            let call = format!("{name}({})", rendered.join(", "));
+            if name == "analysis" {
+                kind = NumericKind::Integer;
+                call
+            } else {
+                kind = promoted.math_result(name);
+                // OpenVAF math calls can store a source integer as a real.
+                wide = kind == NumericKind::Integer;
+                if wide && name == "abs" {
+                    helpers.store(&call)
+                } else {
+                    call
+                }
+            }
         }
         Expr::Unary { op, expr, .. } => {
             let arg = render_operand(expr, node, scope)?;

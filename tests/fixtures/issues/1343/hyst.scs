@@ -1,0 +1,11 @@
+simulator lang=spectre
+parameters vin=0
+drive (in 0) vsource dc=vin
+supply (vdd 0) vsource dc=1
+simulator lang=spice
+S1 vdd out in 0 gate
+.model gate sw(ron=1 roff=1e9 vt=0.5 vh=0.2)
+R1 out 0 1k
+simulator lang=spectre
+save out
+d1 dc param=vin start=1 stop=0 step=-0.25

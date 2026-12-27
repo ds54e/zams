@@ -10,7 +10,7 @@ Linux builds (`x86_64`, `aarch64`) require `glibc 2.28+` (Ubuntu 20.04+, Debian 
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   bin_dir="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}"
-  tag=v0.58.0
+  tag=v0.58.1
   asset="zams-$tag-linux-$(uname -m).tar.gz"
   url="https://github.com/ds54e/zams/releases/download/$tag"
   (
@@ -26,10 +26,10 @@ Linux builds (`x86_64`, `aarch64`) require `glibc 2.28+` (Ubuntu 20.04+, Debian 
 
 If needed, run `export PATH="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}:$PATH"` or use the full binary path.
 
-- On Windows (`x86_64`), get `zams-v0.58.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.58.0). Verify with `Get-FileHash`, extract `zams.exe` and add its folder to `PATH`.
+- On Windows (`x86_64`), get `zams-v0.58.1-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.58.1). Verify with `Get-FileHash`, extract `zams.exe` and add its folder to `PATH`.
 - On Apple silicon, verify `zams-<tag>-macos-aarch64.tar.gz` (CLI only) against `SHA256SUMS` with `shasum -a 256` before extracting `zams`.
-- Build from source with `git clone --branch v0.58.0 https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`.
-- In GitHub Actions use [setup-zams](../.github/actions/setup-zams/action.yml) with `version: v0.58.0`.
+- Build from source with `git clone --branch v0.58.1 https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`.
+- In GitHub Actions use [setup-zams](../.github/actions/setup-zams/action.yml) with `version: v0.58.1`.
 
 ## Do this first
 
@@ -41,7 +41,7 @@ zams my_circuit.sp -o out.zwf   # .tran deck, no --probe needed
 zams sim --help
 ```
 
-Expect `zams 0.58.0` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check the command and mode first, for example `zams mismatch dc --help`. Offline, look up the matching section of the [help transcript](cli-help.txt).
+Expect `zams 0.58.1` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check the command and mode first, for example `zams mismatch dc --help`. Offline, look up the matching section of the [help transcript](cli-help.txt).
 
 `zams <deck>` and `zams sim` default to `--threads 1`. A bare deck accepts 1–20 workers. Adding `--preset` to a positional deck selects the `sim` command and its limits. `sim` accepts 1–256 or `auto` (up to 8 CPUs). Use `--profile` to see `sim threads=N`. Sweep and analysis commands such as `dc`, `ac` and `noise` default to 20 workers. Check each command’s help for limits.
 
@@ -245,6 +245,8 @@ For `sim`, `cx` has the tightest settings, followed by `ax`. The `mx` and `vx` p
 | `--preset vx` | Use the `mx` time and RC settings with reduced Newton and solver-managed OSDI dormancy. TRAL off | Evaluate clocked arrays and mostly idle logic |
 | Omitted (default) | Keep the deck topology and tolerances. Reduced Newton off, TRAL on where supported | Run the deck without preset optimizations |
 
+With `rshunt`, positive `cshunt` or `--cmin`, the simulator keeps every named node for its shunt. It skips floating capacitor stub pruning, MiM capacitor folding and inline TICER, even with an explicit `--rc-fmax`. A zero `cshunt` has no effect.
+
 Use `zams sim --netlist deck.sp --preset vx` or `zams deck.sp --preset vx` for a deterministic transient. A qualified BSIM4 or PSP103 device can sleep when every terminal and private voltage moves by at most 250 µV between accepted steps. During Newton iteration the voltages must stay within 125 µV of the native linearization. The solver predicts current and charge separately and balances electrical currents and charge transfers on the bulk or implicit ground return. A private block can reuse its factors only for the same Jacobian, integration coefficient and passive stamp.
 
 - With standard OpenVAF libraries, the solver skips sleeping devices and evaluates the remaining devices in descriptor order. It packs them into batches when the library supports batch evaluation.
@@ -296,7 +298,7 @@ files, for example `-o out.zwf -o out.json`. Stdout tables show up to 20 rows.
 
 ## Check manifest v2
 
-Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divider.sp) (without a checkout, fetch https://raw.githubusercontent.com/ds54e/zams/v0.58.0/crates/zams-cli/examples/divider.sp). Run `zams check --manifest cases.json --determinism-threads 1,4 --json`.
+Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divider.sp) (without a checkout, fetch https://raw.githubusercontent.com/ds54e/zams/v0.58.1/crates/zams-cli/examples/divider.sp). Run `zams check --manifest cases.json --determinism-threads 1,4 --json`.
 
 ```json
 {
@@ -320,7 +322,12 @@ Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divid
 | Grid | `strict` by default. `interpolate` or `pwl` uses both sets of breakpoints. The reference must cover the candidate |
 | Limits | Only tighten defaults. `max_abs_v` 0.002 V, current tolerance max(1 nA, 1% of reference) capped by optional `max_abs_a`, `max_abs_db` 0.1 dB, `max_abs_deg` 1° wrapped, `max_noise_pct` 1% |
 
-Use corresponding analysis CSV columns for references. For AC use full CSV or a probe with magnitude or magnitude_db and/or phase_deg. Noise uses PSD columns. For worker comparisons, `--determinism-threads 1,4` requires identical CSV hashes. A smoke run without assertions is COMPLETED. A violated assertion or an unresolved measurement with a manifest bound is FAIL. An undecidable assertion or missing comparison evidence can produce INCONCLUSIVE. In JSON, each FAIL or INCONCLUSIVE case includes a `diagnostics` array. For a measurement violation, `failed_measurement` gives the name, value and applicable bounds or target and tolerance. For simulation errors inspect `zams why --netlist circuit.sp --live`. Static `why` alone can report findings and still exit 0.
+Use corresponding analysis CSV columns for references. For DC, keep the sweep
+columns that `zams dc` writes before the probes, including names such as `temp`
+or `r1`. An unswept operating point has only probe columns. For AC use full
+CSV or a probe with magnitude or magnitude_db and/or phase_deg. Noise uses PSD columns.
+
+For worker comparisons, `--determinism-threads 1,4` requires identical CSV hashes. A smoke run without assertions is COMPLETED. A violated assertion or an unresolved measurement with a manifest bound is FAIL. An undecidable assertion or missing comparison evidence can produce INCONCLUSIVE. In JSON, each FAIL or INCONCLUSIVE case includes a `diagnostics` array. For a measurement violation, `failed_measurement` gives the name, value and applicable bounds or target and tolerance. For simulation errors inspect `zams why --netlist circuit.sp --live`. Static `why` alone can report findings and still exit 0.
 
 ## Diagnose convergence and check electrical rules
 
@@ -335,14 +342,18 @@ Newton can have no numerical rows.
 To try a transient shunt explicitly, use `zams sim circuit.sp --cmin 1f` or
 `zams why convergence circuit.sp --cmin 1f`. This adds 1 fF from each named
 electrical node to ground and changes the circuit. Look for `CMIN_ADDED` and
-`provenance.cmin` in JSON. The doctor never adds capacitance automatically.
+`provenance.cmin` in JSON. With `--verify-ngspice`, the reference deck adds
+this capacitance to the effective `cshunt` value. The doctor never adds capacitance automatically.
 Capacitors carry no DC current, so `op` and `dc` reject this option.
 
 Before a Monte Carlo run, use `zams check scope circuit.sp --json` to see which
 elements each draw changes. Select `--variation process`, `mismatch` or `both`
 (the default), and use `--seed N` to repeat a probe. Global SPICE parameters
 count as process draws and local draws as mismatch. The audit perturbs one
-draw at a time at each sweep point without solving the circuit. A passing
+draw at a time at each sweep point without solving the circuit. For a source
+with both a DC bias and a waveform, the audit uses the bias for `.op`, `.dc`
+and `.ac`, and the waveform for `.tran`. A draw counts once if any declared
+analysis uses it. A passing
 probe confirms an element change, but cannot guarantee a nonzero spread in
 a particular measurement. Check `summary.stat_scope` for counts and `checks`
 for affected elements or failure reasons. Exit 1 flags silent draws, broken
@@ -354,23 +365,37 @@ use DC connectivity, propagation of high levels through PMOS pull-ups and
 passive nets, and the 0.3 V body junction limit. When rail voltages alone
 cannot determine junction bias, ERC also tries an operating point. With
 `.tran`, `bulk_diode` also checks bias at accepted transient steps.
+With `--parasitics FILE`, ERC follows SPEF and DSPF resistors to device pins.
+
+`level_shifter` and the default `slew` swing use ground-referenced source
+highs. SIN and SFFM use offset plus absolute amplitude, EXP the higher
+level and AM the upper envelope. Use `--vdd` to set the swing for a
+specific domain or when a source has no finite high level.
 
 The other five rules need a completed `.tran`. ERC limits transient steps to
 half of `--t-min`. The three duration checks bracket changes on dense output
 and return INCONCLUSIVE if the run is shorter than `--t-min`.
 `dyn_highz` checks connectivity to a drive above `--g-min`.
+For built-in MOS devices it checks drain-to-source conduction separately
+from body junction leakage.
+For NJF and PJF devices, `floating_gate` follows the drain–source connection
+and `dyn_highz` tests the channel conductance at each sampled bias. If
+`RD` or `RS` hides the internal bias and the selected net has no other
+known drive, `dyn_highz` reports INCONCLUSIVE and names the JFET.
 `dyn_dcpath` follows currents above `--i-min` between rails, including
 through series voltage sources, controlled sources and transistor terminals.
 Unavailable current data makes the path checks inconclusive unless a known
 path already proves a violation.
 `dyn_floatdcpath` checks for a high-impedance gate controlling a device on
-such a path. `dyn_nodecap` checks capacitance at sampled biases. `slew`
+such a path. `dyn_nodecap` checks capacitance at sampled biases, including
+the terminal contributions of `C=`, `Q=` and `ddt` current laws. `slew`
 checks rising and falling 10–90% transitions against the specified swing.
-For edges that start inside the band or remain unfinished at the stop
-time, the observed duration is a lower bound. It fails if it exceeds
-`--slew-max` and otherwise leaves the rule inconclusive. If neither
-threshold is observed, ERC requires a monotone excursion of at least
-1% of the swing to distinguish a partial edge from small bias ripple.
+If an edge starts inside the band, returns through its entry threshold or
+remains unfinished at the stop time, the observed duration is a lower
+bound. It fails if it exceeds `--slew-max` and otherwise leaves the rule
+inconclusive. If neither threshold is observed, ERC requires a monotone
+excursion of at least 1% of the swing to distinguish a partial edge from
+small bias ripple.
 Use `--node out` to select a net for high impedance, capacitance and slew.
 See [check help](cli-help.txt) for units and defaults.
 
@@ -460,6 +485,8 @@ Start with [the RC example](netlists.md#standalone-rc-example). Windows are incl
 | `eye link.zwf --probe 'v(rx)' --ui 1e-9 --cdr pll` | NRZ eye and jitter JSON. Clock recovery needs at least 64 qualifying transitions |
 
 Query and find default to run 0. Diff and CSV/RAW export default to all runs. Specify a run for multi-run meas, four, fft or soa. For diagnostics see [limits](limits.md).
+
+`wave meas` evaluates `temper` in °C using the selected run's `temp` coordinate. Transient ZWF recordings preserve a specified temperature even for a single `.temp` or `.options temp=` value and across `.alter` runs. Recordings without a temperature coordinate use 27 °C.
 
 `wave fft` checks each selected timestamp interval against the supplied positive sample rate in Hz. It rejects nonuniform spacing and mismatched rates before emitting bins. For adaptive traces, use `wave four` or record on a uniform print grid. Select a power of two between 2 and 2²⁴ samples. A flat trace or a nonfinite sample produces a diagnostic. The JSON `bins` array runs from signed DC through Nyquist with peak amplitudes and cosine-reference phases in degrees.
 

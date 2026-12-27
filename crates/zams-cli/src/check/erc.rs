@@ -10,7 +10,10 @@ use std::{
     io::Write,
     path::Path,
 };
-use zams_solve::{voltage, Circuit, ConstraintAnalysis, DenseStep, MosType, SourceLine};
+use zams_solve::{
+    voltage, AnalyticWaveform, Circuit, ConstraintAnalysis, DenseStep, MosType, SourceLine,
+    TerminalCaps,
+};
 
 const RULES: [&str; 8] = [
     "floating_gate",
@@ -199,6 +202,72 @@ fn check_geometry(deck: &deck::LoadedDeck) -> Result<()> {
     Ok(())
 }
 
+// Read the bound waveform, including any explicit DC prefix, using the
+// same .tran defaults as the independent source stamp.
+fn analytic_levels(deck: &deck::LoadedDeck) -> Result<BTreeMap<&str, Option<f64>>> {
+    let (step, stop) = deck.tran.unwrap_or((1e-12, 1.));
+    let mut levels = BTreeMap::new();
+    for e in deck.elements().iter().filter(|e| e.kind == 'v') {
+        let Some(i) = e
+            .args
+            .iter()
+            .position(|a| matches!(a.as_str(), "sin" | "exp" | "sffm" | "am"))
+        else {
+            continue;
+        };
+        let params = e.args[i + 1..]
+            .iter()
+            .map(|v| crate::expr::scalar(v))
+            .collect::<Result<Vec<_>>>()?;
+        let wave = AnalyticWaveform::parse(&e.args[i], &params, step, stop)?;
+        levels.insert(e.name.as_str(), wave.high_level());
+    }
+    Ok(levels)
+}
+
+// Use the same terminal spellings and resistance values as the extraction
+// stamp. SPEF zero-ohm aliases have already been merged into the endpoints.
+struct Wire<'a> {
+    name: String,
+    loc: Option<SourceLine>,
+    pins: [&'a str; 2],
+    ohms: f64,
+}
+
+fn extracted_wires(deck: &deck::LoadedDeck) -> Result<Vec<Wire<'_>>> {
+    let Some(rc) = &deck.parasitics else {
+        return Ok(Vec::new());
+    };
+    let mut records = rc.wires.iter().flat_map(|map| {
+        let file = std::sync::Arc::<Path>::from(Path::new(&map.file));
+        map.records
+            .iter()
+            .filter(|r| r.kind == "R" && r.nominal_value > 0. && r.endpoints.0 != r.endpoints.1)
+            .map(move |r| (r, file.clone()))
+    });
+    let mut wires = Vec::new();
+    for (p, n, ohms) in rc.resistances().filter(|(p, n, _)| p != n) {
+        let (name, loc) = if rc.wires.is_some() && ohms != 0. {
+            let (r, file) = records.next().ok_or("missing extracted resistor record")?;
+            let line = usize::try_from(r.line)?;
+            (
+                format!("{}/{}", r.net_name, r.segment_id),
+                Some(SourceLine { file, line }),
+            )
+        } else {
+            // Collapsed wires and boundary ties have no unique source segment.
+            (format!("r__zams_parasitic_{}", wires.len()), None)
+        };
+        wires.push(Wire {
+            name,
+            loc,
+            pins: [p, n],
+            ohms,
+        });
+    }
+    Ok(wires)
+}
+
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     let Some(f) = crate::parse_flags_with_inputs(
         args,
@@ -298,9 +367,22 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         return Err("unknown ERC node".into());
     }
     c.set_osdi_workers(workers);
-    let parts = inventory::parts(&deck, Some(&c));
+    let wires = extracted_wires(&deck)?;
+    let mut parts = inventory::parts(&deck, Some(&c));
+    parts.extend(wires.iter().enumerate().map(|(i, w)| Part {
+        name: &w.name,
+        kind: 'r',
+        pins: w.pins.to_vec(),
+        loc: w.loc.as_ref(),
+        stamp: Stamp::Primitive(i),
+        value: Some(w.ohms),
+        mos: None,
+        law: None,
+    }));
+    let levels = analytic_levels(&deck)?;
     let mut rails = BTreeMap::from([("0", 0.)]);
     let mut domains = rails.clone();
+    let mut swing_known = true;
     let mut reversed = vec![];
     for p in &parts {
         if p.kind != 'v' {
@@ -312,7 +394,19 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         match *p.pins.as_slice() {
             [a, "0"] if a != "0" => {
                 rails.insert(a, v);
-                domains.insert(a, c.source_high(p.name).unwrap_or(v));
+                let high = levels
+                    .get(p.name)
+                    .copied()
+                    .unwrap_or_else(|| c.source_high(p.name).or(Some(v)));
+                if let Some(high) = high {
+                    domains.insert(a, high);
+                } else {
+                    report.missing(LEVEL, p, "a finite high level");
+                    if l.vdd == 0. {
+                        swing_known = false;
+                        report.missing(SLEW, p, "a finite high level");
+                    }
+                }
             }
             ["0", b] if b != "0" => {
                 rails.insert(b, -v);
@@ -324,7 +418,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
     }
     // Keep the established slew reference separate from reversed DC biases.
-    if l.vdd == 0. {
+    if l.vdd == 0. && swing_known {
         l.vdd = domains.values().copied().fold(0., f64::max);
     }
     domains.extend(reversed);
@@ -552,6 +646,7 @@ fn static_checks<'a>(
         }
         match p.kind {
             'v' | 'r' | 'l' | 'd' | 's' | 'w' | 'e' | 'h' => link(&mut graph, p.pins[0], p.pins[1]),
+            'j' if p.pins.len() == 3 => link(&mut graph, p.pins[0], p.pins[2]),
             'm' if p.pins.len() >= 4 => {
                 link(&mut graph, p.pins[0], p.pins[2]);
                 if p.mos.as_ref().is_some_and(|m| m.kind == MosType::Pmos) {
@@ -647,16 +742,41 @@ struct Monitor {
     transitions: BTreeMap<String, Transition>,
     series: BTreeMap<String, zams_solve::Node>,
 }
-// Use the same terminal reductions as info captab, so a private drain or
-// Meyer rate row contributes to the public pin. For charge laws outside
-// captab, use the complete transient Jacobian instead.
-fn node_caps(parts: &[Part], c: &Circuit, x: &[f64], t: f64) -> Result<Vec<f64>> {
-    if parts.iter().any(|p| {
-        matches!(p.stamp, Stamp::Bsim4(_)) || p.kind == 'd' || p.kind == 'c' && p.law.is_some()
-    }) {
-        return Ok(c.node_capacitances(t, x)?);
+// Sum after tying local terminals that connect to the same external node.
+fn add_caps(values: &mut [f64], caps: &TerminalCaps) {
+    for (i, &pin) in caps.nodes.iter().enumerate() {
+        if pin == zams_solve::GROUND {
+            continue;
+        }
+        for (j, &other) in caps.nodes.iter().enumerate() {
+            if pin == other {
+                values[pin.0] += caps.c[i * caps.nodes.len() + j];
+            }
+        }
     }
-    let mut values = vec![0.; x.len()];
+}
+
+fn node_caps(parts: &[Part], c: &Circuit, x: &[f64], t: f64) -> Result<Vec<f64>> {
+    // The full Jacobian includes direct Q stamps, but C= and behavioral
+    // ddt currents put their charge on private derivative rows. Refer those
+    // rows back to the public terminals with the same reduction as captab.
+    let full = parts
+        .iter()
+        .any(|p| matches!(p.stamp, Stamp::Bsim4(_)) || p.kind == 'd');
+    let mut values = if full {
+        c.node_capacitances(t, x)?
+    } else {
+        vec![0.; x.len()]
+    };
+    for (name, caps) in c.charge_caps(x, t) {
+        let caps = caps.map_err(|e| format!("{name}: {e}"))?;
+        if !full || caps.reduction == zams_solve::Reduction::Schur1 {
+            add_caps(&mut values, &caps);
+        }
+    }
+    if full {
+        return Ok(values);
+    }
     for &(p, n, cap) in c.fixed_capacitors() {
         if p != n {
             for pin in [p, n] {
@@ -684,16 +804,7 @@ fn node_caps(parts: &[Part], c: &Circuit, x: &[f64], t: f64) -> Result<Vec<f64>>
             _ => continue,
         };
         let caps = caps.map_err(|e| format!("{}: {e}", p.name))?;
-        for (i, &pin) in caps.nodes.iter().enumerate() {
-            if pin == zams_solve::GROUND {
-                continue;
-            }
-            for (j, &other) in caps.nodes.iter().enumerate() {
-                if pin == other {
-                    values[pin.0] += caps.c[i * caps.nodes.len() + j];
-                }
-            }
-        }
+        add_caps(&mut values, &caps);
     }
     Ok(values)
 }
@@ -830,8 +941,15 @@ impl Monitor {
             if p.pins.len() < 2 {
                 continue;
             }
+            if p.kind == 'n' && p.osdi().is_some() && p.pins.len() > 2 {
+                uncertain.extend(p.pins.iter().copied());
+                for i in HIGHZ..=FLOAT_PATH {
+                    out.missing(i, p, "terminal identity");
+                }
+                continue;
+            }
             let a = p.pins[0];
-            let b = if matches!(p.kind, 'm' | 'q') && p.pins.len() > 2 {
+            let b = if matches!(p.kind, 'm' | 'q' | 'j') && p.pins.len() > 2 {
                 p.pins[2]
             } else {
                 p.pins[1]
@@ -856,7 +974,7 @@ impl Monitor {
                     rails.extend([a, b]);
                     continue;
                 }
-            } else if !matches!(p.stamp, Stamp::Primitive(_))
+            } else if !matches!(p.stamp, Stamp::Primitive(_) | Stamp::Jfet(_))
                 && s.conductance.is_none_or(|g| !g.is_finite())
             {
                 uncertain.extend(p.pins.iter().copied());
@@ -864,7 +982,7 @@ impl Monitor {
                     out.missing(i, p, "terminal conductance");
                 }
                 continue;
-            } else if matches!(p.kind, 'm' | 'q' | 'd')
+            } else if matches!(p.kind, 'm' | 'q' | 'd' | 'j')
                 && s.conductance.is_none_or(|g| !g.is_finite())
             {
                 missing.push(p);
@@ -875,7 +993,7 @@ impl Monitor {
             // Positive terminal currents enter the element. Match each to
             // outgoing terminals, including base and body paths. Control
             // pins on a two-terminal source carry no output current.
-            let count = if matches!(p.kind, 'm' | 'q') {
+            let count = if matches!(p.kind, 'm' | 'q' | 'j') {
                 p.pins.len()
             } else {
                 2
@@ -918,7 +1036,11 @@ impl Monitor {
         if !missing.is_empty() {
             let selected = l.node.as_deref().map(|n| reach(&conducting, [n]));
             for p in missing {
-                for &n in p.pins.iter().filter(|n| !driven_nodes.contains(*n)) {
+                for (i, &n) in p.pins.iter().enumerate() {
+                    // An unknown D-S conductance cannot drive the gate.
+                    if (p.kind == 'j' && i == 1) || driven_nodes.contains(n) {
+                        continue;
+                    }
                     if selected.as_ref().is_none_or(|nodes| nodes.contains(n)) {
                         out.missing(HIGHZ, p, "terminal conductance");
                     }
@@ -1064,16 +1186,16 @@ impl Monitor {
                             },
                         );
                     } else if let Some(edge) = self.transitions.remove(name) {
-                        if edge.rising == rising {
-                            out.slew_interval(
-                                parts,
-                                name,
-                                edge.start,
-                                t,
-                                l.slew,
-                                edge.inferred_from.is_none(),
-                            );
-                        }
+                        // Returning through the entry threshold ends an
+                        // incomplete edge. Its elapsed time still bounds slew.
+                        out.slew_interval(
+                            parts,
+                            name,
+                            edge.start,
+                            t,
+                            l.slew,
+                            edge.rising == rising && edge.inferred_from.is_none(),
+                        );
                     }
                 }
             }

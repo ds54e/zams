@@ -1532,6 +1532,17 @@ impl Map {
             map.d2a_real.push(drive);
             map.a2d_real.push(sense);
         }
+        // Check pin-local overrides before appending bidirectional pads,
+        // whose shared binding also configures their receiver.
+        for port in &map.d2a {
+            if port.binding.settings.params.ie.sets_receiver_delay() {
+                return Err(format!(
+                    "d2a port {}: tx_ps and tx_x_ps require an a2d receiver",
+                    port.name
+                )
+                .into());
+            }
+        }
         for pin in split {
             let scalar = |name, load| {
                 let mut binding = pin.binding.clone();

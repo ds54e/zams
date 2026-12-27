@@ -1,0 +1,12 @@
+diode area
+.model dm d is=1e-14
+V1 a 0 0.6
+D1 a 0 dm 2
+.control
+op
+print i(v1)
+alter @d1[area] = 4
+op
+print i(v1)
+.endc
+.end

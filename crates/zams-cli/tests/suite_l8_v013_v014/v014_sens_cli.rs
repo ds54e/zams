@@ -470,7 +470,8 @@ Cload out 0 100f
 .sens v(out)
 .end";
     let dc = success(src, &[]);
-    assert!(dc.contains("\"mos1[0].w\","), "{dc}");
+    // Both analyses now use the instance name.
+    assert!(dc.contains("\"mstage.w\","), "{dc}");
     let tran = success(src, &["--checkpoints", "4", "--preset", "ax"]);
     assert!(tran.contains("\"mstage.m\",2,"), "{tran}");
     assert_eq!(

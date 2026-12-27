@@ -83,6 +83,7 @@ pub(super) struct ScalarSink<'a> {
     pub jitter: Option<jitter::Meter>,
     pub adc: Option<adc::Aperture>,
     pub groups: Vec<Vec<crate::measure::Reading<'a>>>,
+    pub four: Vec<Vec<crate::four::Reading>>,
     pub probes: Vec<(String, Probe)>,
 }
 
@@ -137,6 +138,7 @@ impl ScalarSink<'_> {
         !self.timing.is_empty()
             || self.jitter.is_some()
             || self.groups.iter().any(|g| !g.is_empty())
+            || self.four.iter().any(|g| !g.is_empty())
     }
 
     pub fn sample_segment(
@@ -152,6 +154,14 @@ impl ScalarSink<'_> {
         }
         for check in &mut self.timing {
             check.segment(group, segment);
+        }
+        for reading in &mut self.four[group] {
+            let bounds = [segment.start, segment.end];
+            reading.observe_interval(
+                segment.step,
+                bounds.map(|t| quantum.measure_seconds(t)),
+                bounds.map(|t| segment.fraction(t)),
+            );
         }
         let window = self.adc.as_ref().and_then(adc::Aperture::window);
         for measure in &mut self.groups[group] {

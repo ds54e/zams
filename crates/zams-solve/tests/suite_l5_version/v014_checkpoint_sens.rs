@@ -1020,3 +1020,58 @@ fn revolve_ten_thousand_steps_binomial_replay_and_storage() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn short_crossing_steps_use_the_monotone_swing_on_tape_and_checkpoints() -> Result<()> {
+    for (sign, direction) in [
+        (1., CrossingDirection::Rising),
+        (-1., CrossingDirection::Falling),
+    ] {
+        let c = parse_netlist(&format!(
+            "* 1 uV per accepted step at out\nV1 in 0 PWL(0 0 2n {}u)\nR1 in out 1k\nR2 out 0 1k",
+            sign * 64.
+        ))?;
+        let node = c.node("out").unwrap();
+        let make = || -> Result<_> {
+            let mut sim = simulator(c.clone(), 1, Method::TrBdf2, false)?;
+            sim.config.atol = 1e-6;
+            Ok(sim)
+        };
+        let tape = AdjointTape::record(&mut make()?, STOP)?;
+        let params = [TransientParameter::Primitive("r1".into())];
+        for level in [1.25, 16.25, 31.25] {
+            let threshold = sign * level * 1e-6;
+            let objective = TransientObjective::Crossing {
+                node,
+                threshold,
+                direction,
+            };
+            let edge = zams_solve::adjoint::CrossingSpec::new(node, threshold, direction);
+            let full = tape.crossing_gradient(&edge, &params, 1);
+            let replay = checkpointed_objective_sensitivity(
+                &mut make()?,
+                STOP,
+                objective,
+                &params,
+                CheckpointSchedule::new(2)?,
+            );
+            if level != 16.25 {
+                // A short unresolved edge cannot borrow swing beyond the interval.
+                assert!(full.unwrap_err().to_string().contains("grazing"));
+                assert!(replay.unwrap_err().to_string().contains("grazing"));
+                continue;
+            }
+            let full = full?;
+            let replay = replay?;
+            let time = level * H;
+            for (t, d) in [
+                (full.time, full.parameters[0].derivative),
+                (replay.value(), replay.gradients[0].derivative),
+            ] {
+                assert!((t / time - 1.).abs() < 1e-12);
+                assert!((d / (time / 2000.) - 1.).abs() < 1e-12);
+            }
+        }
+    }
+    Ok(())
+}

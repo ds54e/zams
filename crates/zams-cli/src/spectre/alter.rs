@@ -184,13 +184,32 @@ impl EpochScope {
     }
 }
 
+// A structural branch can change the number of devices preceding a card.
+// Identify a run by its position among the analyses of the bound epoch.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct BatchAnalysis {
+    pub run: crate::cards::Analysis,
+    pub kind: &'static str,
+    ordinal: usize,
+    count: usize,
+}
+
+impl BatchAnalysis {
+    pub(super) fn reselect(self, lines: &[Line]) -> Result<Vec<Line>> {
+        batch_analyses(lines)?
+            .nth(self.ordinal)
+            .filter(|(analysis, _, _)| *analysis == self)
+            .map(|(_, _, selected)| selected)
+            .ok_or_else(|| "structural condition changes the analysis schedule".into())
+    }
+}
+
 // Select exactly one declaration and its enclosing sweep. Keep declarations
 // and device cards in lexical order, including ones from selected sections.
 pub(super) fn batch_analyses(
     lines: &[Line],
-    mut emit: impl FnMut(crate::cards::Analysis, &'static str, Vec<Line>) -> Result<()>,
-) -> Result<()> {
-    use crate::cards::Directive;
+) -> Result<impl ExactSizeIterator<Item = (BatchAnalysis, &SourceLine, Vec<Line>)> + '_> {
+    use crate::cards::{Analysis, Directive};
     let mut scope = EpochScope {
         cells: top_masters(lines)?,
         ..Default::default()
@@ -198,6 +217,7 @@ pub(super) fn batch_analyses(
     let mut common = Vec::new();
     let mut selected = Vec::new();
     let mut opening = None;
+    let mut carrier = None;
     for (i, line) in lines.iter().enumerate() {
         let inside = scope.sweep.is_some();
         let card = scope.take_analysis(line)?;
@@ -210,11 +230,6 @@ pub(super) fn batch_analyses(
         } else if inside && scope.sweep.is_none() {
             opening = None;
         } else if let Some(kind) = analysis(line, &scope.cells) {
-            // Match analyses have their own CLI commands. Keep them out
-            // of the ordinary AC/DC batch, including its shared cards.
-            if matches!(kind, "acmatch" | "dcmatch" | "hbmatch") {
-                continue;
-            }
             let Directive::Execute(run) = Directive::parse(kind) else {
                 return Err(format!(
                     "{}: unsupported batch analysis {kind}, run separately",
@@ -222,37 +237,64 @@ pub(super) fn batch_analyses(
                 )
                 .into());
             };
-            selected.push((i, opening, kind, run));
+            if matches!(kind, "hb" | "pss") {
+                carrier = Some(i);
+            }
+            let dependency = matches!(kind, "pnoise" | "hbnoise" | "hbxf")
+                .then_some(carrier)
+                .flatten();
+            selected.push((i, opening, kind, run, dependency));
         }
     }
     if let Some((open, _)) = scope.sweep {
         return Err(format!("{open}: missing closing brace for sweep").into());
     }
-    let mut carrier = None;
-    for (i, opening, kind, run) in selected {
-        if matches!(kind, "hb" | "pss") {
-            carrier = Some(i);
+    // A Fourier request inherits the preceding transient and its sweep,
+    // or the first transient if the request precedes all of them.
+    let mut transient = selected
+        .iter()
+        .find_map(|&(i, sweep, _, run, _)| (run == Analysis::Tran).then_some((i, sweep)));
+    for (i, opening, kind, run, dependency) in &mut selected {
+        if *run == Analysis::Tran {
+            transient = Some((*i, *opening));
+        } else if *run == Analysis::Four {
+            let (tran, sweep) = transient
+                .ok_or_else(|| format!("{}: .four requires a .tran analysis", lines[*i].origin))?;
+            *opening = sweep;
+            *kind = "tran";
+            *dependency = Some(tran);
         }
-        let dependency = matches!(kind, "pnoise" | "hbnoise" | "hbxf")
-            .then_some(carrier)
-            .flatten();
-        let closing = opening
-            .and_then(|_| (i + 1..lines.len()).find(|&j| !lines[j].spice && lines[j].text == "}"));
-        let selected = lines
-            .iter()
-            .enumerate()
-            .filter(|(j, _)| {
-                common[*j]
-                    || Some(*j) == dependency
-                    || *j == i
-                    || Some(*j) == opening
-                    || Some(*j) == closing
-            })
-            .map(|(_, l)| l.clone())
-            .collect();
-        emit(run, kind, selected)?;
     }
-    Ok(())
+    let count = selected.len();
+    Ok(selected.into_iter().enumerate().map(
+        move |(ordinal, (i, opening, kind, run, dependency))| {
+            let closing = opening.and_then(|open| {
+                (open + 1..lines.len()).find(|&j| !lines[j].spice && lines[j].text == "}")
+            });
+            let selected = lines
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| {
+                    common[*j]
+                        || Some(*j) == dependency
+                        || *j == i
+                        || Some(*j) == opening
+                        || Some(*j) == closing
+                })
+                .map(|(_, l)| l.clone())
+                .collect();
+            (
+                BatchAnalysis {
+                    run,
+                    kind,
+                    ordinal,
+                    count,
+                },
+                &lines[i].origin,
+                selected,
+            )
+        },
+    ))
 }
 
 pub(super) fn epochs(
@@ -394,18 +436,20 @@ pub(super) fn epochs(
         return Err(format!("{open}: missing closing brace for sweep").into());
     }
     steps.push(step);
-    // A probe can request sensitivities at the scheduled DC bias points.
-    // Explicit sensitivity cards instead own their own epochs, even if a
-    // probe overrides their output.
-    let wanted = if wanted == Some("sens")
-        && !steps
-            .iter()
-            .flat_map(|step| &step.analyses)
-            .any(|line| analysis(line, &scope.cells) == Some("sens"))
-    {
-        Some("dc")
-    } else {
-        wanted
+    // Explicit sensitivity cards own their epochs, even with a probe
+    // override. Otherwise follow the analysis selected by the CLI.
+    let wanted = match wanted {
+        Some("sens" | "ac-sens")
+            if steps
+                .iter()
+                .flat_map(|step| &step.analyses)
+                .any(|line| analysis(line, &scope.cells) == Some("sens")) =>
+        {
+            Some("sens")
+        }
+        Some("sens") => Some("dc"),
+        Some("ac-sens") => Some("ac"),
+        other => other,
     };
     let base_analyses = steps
         .first()
@@ -482,8 +526,14 @@ pub(super) fn epochs(
             && !reselect
             && !analyses.iter().any(|l| {
                 wanted.is_none_or(|w| {
-                    let kind = analysis(l, &scope.cells);
-                    kind == Some(w) || (w == "envlp" && kind == Some("hb"))
+                    let Some(kind) = analysis(l, &scope.cells) else {
+                        return false;
+                    };
+                    // A bias point is classified as DC. Driven Spectre PSS
+                    // cards lower to the same carrier as HB.
+                    kind == w
+                        || matches!((w, kind), ("op", "dc") | ("envlp", "hb"))
+                        || (w == "hb" && kind == "pss" && !l.spice)
                 })
             })
         {
@@ -734,7 +784,7 @@ fn update(
         }
         // Inherited file operands keep resolving relative to their declaring card.
         let inherited_file = params.contains("file") && !patch.contains("file");
-        if matches!(target, Target::Model(..)) && !mtline {
+        if !mtline {
             // Apply the patch last, even when it uses another spelling of
             // an inherited OSDI parameter. Keep previous alters in order.
             params.0.retain(|k, _| !patch.contains(k));
@@ -753,16 +803,10 @@ fn update(
             };
             params.0.insert(key, value);
         }
-        // Replace existing arguments in place, then append newly introduced
-        // arguments in the order written in the altergroup.
-        let order;
+        // A device altergroup can itself contain aliases. Its own order
+        // determines which assignment wins, even for an existing key.
         let fields = if let Target::Device(_, Some(header)) = &target {
-            order = [
-                super::parameter_fields(args)?.as_ref(),
-                super::parameter_fields(header.args)?.as_ref(),
-            ]
-            .concat();
-            &order[..]
+            header.args
         } else {
             args
         };

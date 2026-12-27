@@ -875,3 +875,55 @@ fn connectmodule_high_and_low_defaults_are_independent() {
         }
     }
 }
+
+#[test]
+fn issue_1134_stiff_extracted_wires_at_diode_pins() {
+    let source = include_str!("../../../../tests/fixtures/issues/1134/d.sp");
+    let case = Case::new(source);
+    case.write(
+        "sweep.sp",
+        &source.replace(".op", ".dc V1 0.5 1 0.25\n.tran 1n 10n"),
+    );
+    for (name, extraction) in [
+        (
+            "p.spef",
+            include_str!("../../../../tests/fixtures/issues/1134/p.spef"),
+        ),
+        (
+            "p.dspf",
+            include_str!("../../../../tests/fixtures/issues/1134/p.dspf"),
+        ),
+    ] {
+        for r in ["1e-6", "1e-7"] {
+            case.write(name, &extraction.replace("1e-6", r));
+            let op = case.success(&["op", "dut.sp", "--parasitics", name]);
+            // R-card reference at the diode pin. Also check the tiny IR
+            // drop to distinguish a preserved link from a collapsed short.
+            let v = column(&op, "v(d1:1)");
+            assert!((v - 0.6603476595).abs() < 1e-9, "{op}");
+            let drop = column(&op, "v(r1:2)") - v;
+            assert!((drop + column(&op, "i(v1)") * r.parse::<f64>().unwrap()).abs() < 1e-15);
+            for mode in ["dc", "sim"] {
+                let csv = case.success(&[
+                    mode,
+                    "--netlist",
+                    "sweep.sp",
+                    "--parasitics",
+                    name,
+                    "--probe",
+                    "v(d1:1)",
+                ]);
+                let end = csv
+                    .lines()
+                    .last()
+                    .unwrap()
+                    .split(',')
+                    .next_back()
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap();
+                assert!((end - v).abs() < 1e-9, "{csv}");
+            }
+        }
+    }
+}

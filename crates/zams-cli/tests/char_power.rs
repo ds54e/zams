@@ -299,12 +299,17 @@ fn report_power(dir: &Case, points: &[StaPoint]) {
 fn characterize_cmos_energy_leakage_and_opensta_report_power() {
     let dir = Case::new();
     let (legacy, _) = dir.run(SPEC, &[]);
-    // SHA-256 of the entire unmodified ad40306 library for this fixture.
+    // Apart from declaring the default temperature, preserve every byte
+    // of the ad40306 library for this fixture.
+    let voltage = "  nom_voltage : 1.1;\n";
+    let corner = format!("{voltage}  nom_temperature : 27;\n");
+    assert!(legacy.contains(&corner));
     assert_eq!(
-        digest(&legacy),
+        digest(&legacy.replacen(&corner, voltage, 1)),
         "f2abee7be1c0cca0f5a0196d4a363f0fe42e88085f75dd59dd0c57e3d6e14909"
     );
     let (library, report) = dir.run(SPEC, &["--power"]);
+    assert!(library.contains("  nom_temperature : 27;"));
     let report = json::parse(&report);
     assert!(report["payload"]["max_cycle_relative_error"].number() <= 1e-6);
     assert!(library.contains("leakage_power_unit : \"1nW\";"));

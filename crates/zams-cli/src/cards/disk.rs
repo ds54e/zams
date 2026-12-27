@@ -151,7 +151,7 @@ impl BinStore {
 }
 
 impl CardCache {
-    pub(super) fn restore(&mut self, root: &IncludeTarget) -> Option<()> {
+    pub(super) fn restore(&mut self, root: &IncludeTarget, invocation: Invocation) -> Option<()> {
         let root_key = self.disk.identity(root)?;
         // The verified manifest checksum is also the tree key.
         let (manifest, key) = self.disk.read(&root_key, "deps")?;
@@ -202,7 +202,7 @@ impl CardCache {
             }
             validated.push((parent, origin.line, raw, child));
         }
-        let decoded = self.read_tree(&key, &targets)?;
+        let decoded = self.read_tree(&key, &targets, invocation)?;
         let mut validated = validated.into_iter();
         let mut parsed = Vec::new();
         for (index, (target, cards)) in targets.into_iter().zip(decoded).enumerate() {
@@ -240,7 +240,12 @@ impl CardCache {
     // Independent model files dominate a warm load. Overlap their full
     // byte hashes with tree verification and decoding. Only leaf files
     // remain. Decoded cards stay private until every digest has matched.
-    fn read_tree(&mut self, key: &str, targets: &[IncludeTarget]) -> Option<Vec<ParsedCards>> {
+    fn read_tree(
+        &mut self,
+        key: &str,
+        targets: &[IncludeTarget],
+        invocation: Invocation,
+    ) -> Option<Vec<ParsedCards>> {
         std::thread::scope(|scope| {
             let mut reads = BTreeMap::new();
             for (path, _) in targets {
@@ -277,7 +282,7 @@ impl CardCache {
                     }
                     pending.get(path)?
                 };
-                decoded.push(ParsedCards::decode(&mut input, path, src)?);
+                decoded.push(ParsedCards::decode(&mut input, path, src, invocation)?);
             }
             for (path, (worker, _)) in reads {
                 let (src, hash) = worker.join().ok()?.ok()?;
@@ -531,7 +536,12 @@ impl ParsedCards {
         Some(())
     }
 
-    fn decode(input: &mut Decoder, path: &Path, src: &Arc<String>) -> Option<Self> {
+    fn decode(
+        input: &mut Decoder,
+        path: &Path,
+        src: &Arc<String>,
+        invocation: Invocation,
+    ) -> Option<Self> {
         let file: Arc<Path> = path.into();
         let physical_lines = src.lines().count();
         let origin = |line: usize| {
@@ -635,9 +645,14 @@ impl ParsedCards {
                     if !cmd.eq_ignore_ascii_case(".control") {
                         return None;
                     }
-                    let block =
-                        ControlBlock::read(&mut source_lines, opening, args, path.parent()?)
-                            .ok()?;
+                    let block = ControlBlock::read_with_invocation(
+                        invocation,
+                        &mut source_lines,
+                        opening,
+                        args,
+                        path.parent()?,
+                    )
+                    .ok()?;
                     Action::Control(block, guarded)
                 }
                 3 => {
@@ -1147,7 +1162,7 @@ M1 d g 0 0 nch l=1u w=1u
             Some("tt".into()),
         );
         cache.source(&root.0)?;
-        cache.restore(&root).unwrap();
+        cache.restore(&root, Invocation::default()).unwrap();
         let parsed = cache.sections[&root].clone();
         fs::remove_file(fixture.pdk.0.join("mid.inc"))?;
         fs::remove_file(fixture.pdk.0.join("leaf.inc"))?;

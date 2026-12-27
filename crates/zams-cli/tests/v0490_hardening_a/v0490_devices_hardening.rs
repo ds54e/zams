@@ -69,7 +69,7 @@ fn missing_and_extra_operands_are_input_errors() {
         ("M1 in in 0 nm", "M1 in in 0 0 0 nm"),
         ("J1 in 0 jm", "J1 in 0 0 jm 1 2"),
         ("V1 out", "V1 out 0 1 2"),
-        ("I1 0 out", "I1 0 out 1m 2m"),
+        ("I1 0", "I1 0 out 1m 2m"),
         ("E1 out 0 in", "E1 out 0 (in 0 x) 2"),
         ("F1 0 out Vin", "F1 0 out Vin 2 3"),
         ("G1 0 out in 0", "G1 0 out in 0 1m 2m"),
@@ -84,6 +84,13 @@ fn missing_and_extra_operands_are_input_errors() {
         reject(&b, short, "");
         reject(&b, long, "");
     }
+    // Both terminals are required. Omitting the bias defaults to zero,
+    // while an explicit DC assignment still needs its value.
+    reject(&b, "I1 0 out DC=", "missing DC source value");
+    assert_eq!(
+        csv(&b, "I1 0 out\nRo out 0 1k", "dc", "v(out)", "1"),
+        "v(out)\n0\n"
+    );
 }
 
 #[test]

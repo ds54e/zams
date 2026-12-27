@@ -132,15 +132,15 @@ fn explicit_dc_and_sinedc_are_independent() {
         0.005,
     );
     check(&deck, "hbmatch", 0.5, 0.005);
-    // A capacitor holds the initial DC solution through the drive jump.
-    // Stop far before its 1 ns time constant to observe the t=0 limit.
+    // Stop well before the 1 ns time constant. The initial charge and
+    // its sensitivity must come from the waveform, including sinedc.
     let initial = deck.replace(
         "tran1 tran stop=1n",
         "C1 (out 0) capacitor c=2p\ntran1 tran stop=1f maxstep=0.1f",
     );
     let csv = report(&initial, "tranmatch", &[]);
-    assert!((field(&csv, "nominal") - 1.).abs() < 1e-6, "{csv}");
-    assert!(field(&csv, "sigma") < 1e-8, "{csv}");
+    assert!((field(&csv, "nominal") - 0.5).abs() < 1e-6, "{csv}");
+    near(field(&csv, "sigma"), 0.005);
 
     let deck = deck.replace("dc=2 sinedc=1.0+dv", "dc=2-2*dv sinedc=1.0");
     check(&deck, "dcmatch", 1., -0.01);
@@ -151,40 +151,65 @@ fn explicit_dc_and_sinedc_are_independent() {
 
 #[test]
 fn transient_retains_initial_charge_and_differentiates_the_drive() {
-    // Rth = 500 ohms, C = 2 pF. After one time constant the initial
-    // condition has weight 1/e and the constant drive has weight 1 - 1/e.
+    // Rth = 500 ohms, C = 2 pF. A cosine starts the capacitor at
+    // 0.55 V, with the offset draw already present in its initial charge.
     let deck = DIVIDER
-        .replace(SINE, "type=sine dc=2+2*dv sinedc=1-dv ampl=0 freq=1G")
+        .replace(
+            SINE,
+            "type=sine dc=2+2*dv sinedc=1-dv ampl=0.1 freq=1G sinephase=90",
+        )
         .replace(
             "tran1 tran stop=1n",
             "C1 (out 0) capacitor c=2p\ntran1 tran stop=1n maxstep=1p",
         );
     let csv = report(&deck, "tranmatch", &[]);
-    let decay = (-1_f64).exp();
-    assert!(
-        (field(&csv, "nominal") - 0.5 * (1. + decay)).abs() < 2e-6,
-        "{csv}"
-    );
-    assert!(
-        (field(&csv, "sensitivity") - 0.005 * (3. * decay - 1.)).abs() < 1e-7,
-        "{csv}"
-    );
+    let b2 = std::f64::consts::TAU.powi(2);
+    let at = |t: f64, cos| 0.5 + 0.05 * (cos + b2 * (-t).exp()) / (1. + b2);
+    assert!((field(&csv, "nominal") - at(1., 1.)).abs() < 2e-6, "{csv}");
+    near(field(&csv, "sensitivity"), -0.005);
 
-    // The halfway crossing occurs at tau * ln(2). At that instant
-    // dV/dz is 2.5 mV and dV/dt is -0.25 V/ns.
+    // At half a period, dV/dt = (0.45 V - V)/tau and dV/dz = -5 mV.
+    let threshold = at(0.5, -1.);
     let timing = report(
         &deck,
         "tranmatch",
-        &["--threshold", "0.75", "--direction", "falling"],
+        &[
+            "--threshold",
+            &threshold.to_string(),
+            "--direction",
+            "falling",
+        ],
     );
     assert!(
-        (field(&timing, "nominal") - 1e-9 * std::f64::consts::LN_2).abs() < 1e-15,
+        (field(&timing, "nominal") - 0.5e-9).abs() < 2e-15,
         "{timing}"
     );
+    let expected = 0.005e-9 / (0.45 - threshold);
     assert!(
-        (field(&timing, "sensitivity") - 1e-11).abs() < 1e-16,
+        (field(&timing, "sensitivity") - expected).abs() < 1e-15,
         "{timing}"
     );
+}
+
+#[test]
+fn issue_935_explicit_dc_does_not_inject_a_sine_startup_transient() {
+    let deck = include_str!("../../../../tests/fixtures/issues/0935/rc.sp");
+    let csv = report(deck, "tranmatch", &[]);
+    assert_eq!(csv, report(&deck.replace("DC 1 ", ""), "tranmatch", &[]));
+    // At two periods, V = -0.1 b (1 - exp(-2)) / (1 + b^2),
+    // b = omega RC. Differentiate in R with sigma_R = 10 ohms.
+    assert!((field(&csv, "nominal") + 0.0134216).abs() < 5e-7, "{csv}");
+    assert!(
+        (field(&csv, "sensitivity") - 0.00016960).abs() < 1e-8,
+        "{csv}"
+    );
+    let crossing = run(
+        deck,
+        "tranmatch",
+        &["--threshold", "0.5", "--direction", "falling"],
+    );
+    assert!(!crossing.status.success(), "{crossing:?}");
+    assert!(String::from_utf8_lossy(&crossing.stderr).contains("crossing not found"));
 }
 
 #[test]

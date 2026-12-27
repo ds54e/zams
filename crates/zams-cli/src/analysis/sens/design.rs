@@ -75,6 +75,7 @@ impl Request<'_> {
         // Keep the solver axes in those same effective ohms. Ordinary sens
         // restores nominal ohms here and includes the scale in its derivative.
         deck.rf.resistor_nominals.clear();
+        deck.retain_zero_capacitance = matches!(self.analysis, "ac" | "tran");
         if let Some(depth) = flags.get("--diffusion-depth") {
             let depth = scalar(depth)?;
             let sizes = deck
@@ -260,7 +261,9 @@ impl Request<'_> {
                     match obj {
                         Objective::Terminal(n) => voltage(&sim.x, n),
                         Objective::Differential { p, n } => voltage(&sim.x, p) - voltage(&sim.x, n),
-                        _ => hit.ok_or("no threshold crossing")?,
+                        _ => hit.ok_or_else(|| {
+                            crate::Exit::Inconclusive.error("no threshold crossing")
+                        })?,
                     },
                     Column::new(),
                 ))
@@ -294,10 +297,10 @@ impl Request<'_> {
                     .cloned()
                     .map(AcMismatchParameter::Primitive)
                     .collect();
-                c.stb_mismatch(&grid, probe, &params, &[vec![(0, 1.)]], None, backend)
+                c.stb_refined_margins(&grid, probe, &params, &[vec![(0, 1.)]], None, backend)
                     .map_err(crate::outcome::execution)?
             } else {
-                c.stb_values(&grid, probe, backend)
+                c.stb_refined_margins(&grid, probe, &[], &[], None, backend)
                     .map_err(crate::outcome::execution)?
             };
             if self.probes.contains(&"pm") {
@@ -314,7 +317,9 @@ impl Request<'_> {
                         _ => return Err("STB expects pm, ugbw or gm".into()),
                     }
                     .as_ref()
-                    .ok_or_else(|| format!("unresolved STB metric {name}"))?;
+                    .ok_or_else(|| {
+                        crate::Exit::Inconclusive.error(format!("unresolved STB metric {name}"))
+                    })?;
                     if m.derivatives.len() != report.parameters.len() {
                         return Err(format!("incomplete STB derivatives for {name}").into());
                     }
@@ -503,15 +508,92 @@ fn difference(a: &LoadedDeck, b: &LoadedDeck, span: f64) -> Option<Column> {
     (!d.is_empty()).then_some(d)
 }
 
+// A zero-valued offset has no intrinsic unit scale. Estimate it from the
+// largest fractional change it induces on a nonzero device or model field.
+// Include model cards even though their derivatives require forward solves.
+fn relative_change(base: &LoadedDeck, side: &LoadedDeck) -> f64 {
+    let mut largest = 0_f64;
+    let mut observe = |a: f64, b: f64| {
+        if a != 0. {
+            largest = largest.max(((b - a) / a).abs());
+        }
+    };
+    for (a, b) in base.elements().iter().zip(side.elements()) {
+        if a.name != b.name || a.kind != b.kind {
+            continue;
+        }
+        observe(a.multiplier, b.multiplier);
+        if let (Some(x), Some(y)) = (a.ac, b.ac) {
+            observe(x.abs(), y.abs());
+        }
+        for (x, y) in a.args.iter().zip(&b.args) {
+            if x != y {
+                if let (Ok(x), Ok(y)) = (scalar(x), scalar(y)) {
+                    observe(x, y);
+                }
+            }
+        }
+    }
+    for (name, a) in &base.models {
+        if let Some(b) = side.models.get(name) {
+            for ((k, x), (l, y)) in a.numeric.iter().zip(&b.numeric) {
+                if k == l {
+                    observe(*x, *y);
+                }
+            }
+        }
+    }
+    largest
+}
+
 impl Request<'_> {
-    fn stencil(
-        &self,
-        deck: &LoadedDeck,
-        name: &str,
-        x: f64,
-        work: &mut Work,
-    ) -> Result<Option<Column>> {
-        self.stencil_with(deck, name, x, work, |_| {})
+    fn step(&self, deck: &LoadedDeck, name: &str, x: f64, work: &mut Work) -> f64 {
+        const RELATIVE: f64 = 1e-5;
+        if x != 0. {
+            return x.abs() * RELATIVE;
+        }
+        // Probe by elaboration only. Either sign can be outside the model
+        // domain, and a small first probe can round away on a large card.
+        let start = Instant::now();
+        let mut h = RELATIVE;
+        for _ in 0..6 {
+            let change = [h, -h].into_iter().find_map(|y| {
+                work.stencil += 1;
+                let side = self.load(Some((name, y))).ok()?;
+                same_cell(deck, &side).then(|| relative_change(deck, &side))
+            });
+            let Some(change) = change else {
+                h *= 1e-3;
+                continue;
+            };
+            if change == 0. {
+                if (RELATIVE..RELATIVE.recip()).contains(&h) {
+                    h /= RELATIVE;
+                    continue;
+                }
+                // A zero card or unused variable supplies no relative scale.
+                h = h.min(RELATIVE);
+                break;
+            }
+            // Grow just enough to separate the cards from roundoff. For
+            // example, aiming for a full 1e-5 change in 100k + sin(x)
+            // would step by a radian and measure the wrong local slope.
+            let floor = f64::EPSILON.sqrt();
+            let target = if change < floor / 2. {
+                floor
+            } else if change > 10. * RELATIVE {
+                RELATIVE
+            } else {
+                break;
+            };
+            let next = h * (target / change);
+            if !next.is_normal() {
+                break;
+            }
+            h = next;
+        }
+        work.nanos[3] += start.elapsed().as_nanos();
+        h
     }
 
     // A caller that binds scalar measurements separately can check them
@@ -521,11 +603,11 @@ impl Request<'_> {
         deck: &LoadedDeck,
         name: &str,
         x: f64,
+        h: f64,
         work: &mut Work,
         mut prepare_side: impl FnMut(&mut LoadedDeck),
     ) -> Result<Option<Column>> {
         let start = Instant::now();
-        let h = step(x);
         let mut sides = Vec::new();
         for y in [x - h, x + h] {
             work.stencil += 1;
@@ -566,11 +648,11 @@ impl Request<'_> {
         &self,
         name: &str,
         x: f64,
+        h: f64,
         base: &LoadedDeck,
         nominal: &Metrics,
         work: &mut Work,
     ) -> Result<(&'static str, Vec<f64>)> {
-        let h = step(x);
         let mut sides = Vec::new();
         for y in [x - h, x + h] {
             match self.load(Some((name, y))) {
@@ -613,13 +695,6 @@ impl Request<'_> {
             }
             _ => Err("no local FD stencil in selected model bin".into()),
         }
-    }
-}
-fn step(x: f64) -> f64 {
-    if x == 0. {
-        1e-12
-    } else {
-        x.abs() * 1e-5
     }
 }
 fn numbers(values: impl IntoIterator<Item = f64>) -> String {
@@ -778,17 +853,22 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
             .parameters
             .get(&name)
             .ok_or_else(|| format!("unknown .param {name}"))?;
+        let h = if values_only {
+            0.
+        } else {
+            req.step(&deck, &name, x, work)
+        };
         let map = if values_only || deck.uic {
             None
         } else {
-            req.stencil(&deck, &name, x, work)?
+            req.stencil_with(&deck, &name, x, h, work, |_| {})?
         };
         if let Some(d) = &map {
             keys.extend(d.keys().cloned())
         } else if screening {
             return Err(format!("design screening requires an adjoint axis for {name}").into());
         }
-        variables.push((name, x, map));
+        variables.push((name, x, h, map));
     }
     let mut reason = String::new();
     let metrics = if screening {
@@ -814,7 +894,7 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
             numbers(g.iter().copied())
         )
     };
-    for (key, x, map) in variables {
+    for (key, x, h, map) in variables {
         let gradient = map.and_then(|m| {
             metrics
                 .iter()
@@ -830,7 +910,7 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
             _ if values_only => ("values", vec![]),
             Some(g) => ("adjoint", g),
             None if screening => return Err(format!("missing adjoint for {key}").into()),
-            None => req.fallback(&key, x, &deck, &metrics, work)?,
+            None => req.fallback(&key, x, h, &deck, &metrics, work)?,
         };
         if !g.iter().all(|d| d.is_finite()) {
             return Err(format!("nonfinite derivative {key}").into());

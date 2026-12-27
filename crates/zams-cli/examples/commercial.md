@@ -26,8 +26,10 @@ The carrier and transfer analysis can share an orbit. Periodic noise
 uses its own readout circuit. The report counts solves in `orbit_solves`.
 
 Spectre `save *` selects node voltages. Use `save drive:p` or `save drive:1`
-for a source current. Options include `save=selected|all|allpub`,
-`currents=all|none` and geometry `scale`. Positive, finite `pivrel` and
+for a source current. Both `options save=all` and `options save=allpub`
+include the default node voltages and source currents. Use `currents=none`
+with either mode to omit implicit currents. Other options include
+`save=selected`, `currents=all` and geometry `scale`. Positive, finite `pivrel` and
 `rforce` produce warnings. Behavioral sources accept `bsource v=` or
 `i=` expressions with voltage and current probes. For example,
 `b1 (out 0) bsource v=max(v(in), 1)` follows the input voltage above
@@ -37,6 +39,17 @@ between `vt1` and `vt2`. For binary stimuli use, for example,
 `type=prbs period=1n order=7 seed=1 nbits=127` on a source. The pattern
 repeats every `nbits` bits through the end of the transient. By default,
 the pattern spans one full sequence of 2ⁿ − 1 bits for order n.
+
+In a `simulator lang=spice` section, `.save`, `.print` and `.probe` select
+signals in deck order alongside Spectre `save` statements. A direct run
+executes the section's `.control` program. Use `run` to execute the deck's
+declared analyses or issue commands such as `tran 1n 2n` inside the block.
+
+You can use instance parameters in expressions for relay thresholds,
+switch resistances, PRBS timing and signal levels. With `parameters tb=1n hi=1.2`, use
+`type=prbs period=tb val1=hi rise=tb/100 fall=tb/100`.
+Use `m=2` for two parallel copies of a `vccs`, `cccs`, current-output
+`bsource`, `relay`, `svccs`, `tline` or `mtline`.
 
 ## HSPICE sweeps and checks
 

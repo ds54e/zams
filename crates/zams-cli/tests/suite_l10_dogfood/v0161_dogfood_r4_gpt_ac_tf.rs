@@ -316,31 +316,64 @@ fn tf_tiny_series_leads_preserve_remote_weak_returns() {
 
 #[test]
 fn coupled_inductor_m_scales_only_self_inductance() {
-    let deck = "* k
-V1 a 0 0 ac 1
-R1 a c 100
-L1 c 0 1m m=4
-L2 b 0 2m
-K1 L1 L2 0.4
-R2 b 0 100
-.ac lin 3 10k 30k
-.print ac v(b)
-.end
-";
+    let deck = include_str!("../../../../tests/fixtures/issues/0870/m4.sp");
     let c = Case::new(deck);
     let args = ["ac", "--netlist", "dut.sp", "--probe", "v(b)"];
     let winding = numeric_rows(&c.success(&args));
-    c.write("dut.sp", &deck.replace("1m m=4", "250u"));
+    let parallel = include_str!("../../../../tests/fixtures/issues/0870/four.sp");
+    c.write("dut.sp", parallel);
     let control = numeric_rows(&c.success(&args));
     assert_eq!((winding.len(), control.len()), (3, 3));
     for (row, reference) in winding.iter().zip(control) {
         close(row[1], reference[1], 1e-14);
         close(row[2], reference[2], 1e-14);
     }
-    close(winding[0][1], 0.09324253, 5e-8);
-    close(winding[0][2], 0.05501955, 5e-8);
-    close(winding[1][1], 0.12394951, 5e-8);
-    close(winding[1][2], 0.0147630562, 5e-9);
+    close(winding[0][1], 0.17559822152780746, 1e-14);
+    close(winding[0][2], 0.11538380380644235, 1e-14);
+
+    // The order of the K card and its winding references is immaterial.
+    let reversed = deck
+        .replace("K1 L1 L2 0.4\n", "")
+        .replace("L1 c", "K1 L2 L1 0.4\nL1 c");
+    c.write("dut.sp", &reversed);
+    assert_eq!(numeric_rows(&c.success(&args)), winding);
+
+    // Two copies of a pair with two parallel primary windings per pair.
+    c.write("dut.sp", &deck.replace("b 0 2m", "b 0 2m m=2"));
+    let pairs = numeric_rows(&c.success(&args));
+    c.write(
+        "dut.sp",
+        &deck
+            .replace("1m m=4", "500u m=2")
+            .replace("b 0 2m", "b 0 1m"),
+    );
+    let reduced = c.run(&args);
+    assert!(reduced.status.success());
+    assert!(String::from_utf8_lossy(&reduced.stderr).contains("mutual inductance unchanged"));
+    let reduced = numeric_rows(&String::from_utf8(reduced.stdout).unwrap());
+    assert_eq!(pairs.len(), reduced.len());
+    for (row, reference) in pairs.iter().zip(reduced) {
+        close(row[1], reference[1], 1e-14);
+        close(row[2], reference[2], 1e-14);
+    }
+    c.write("dut.sp", &deck.replace("0.4", "0.6"));
+    let invalid = c.run(&args);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("indefinite"));
+
+    let transient = |source: &str| {
+        let text = source
+            .replace("0 ac 1", "PULSE(0 1 0 1u 1u 50u 100u)")
+            .replace(".ac lin 3 10k 30k\n.print ac v(b)", ".tran 0.1u 20u");
+        c.write("dut.sp", &text);
+        numeric_rows(&c.success(&["sim", "--netlist", "dut.sp", "--probe", "v(b)"]))
+            .iter()
+            .map(|row| row[1])
+            .fold(0., f64::max)
+    };
+    let peak = transient(deck);
+    close(peak, 0.22873, 2e-4);
+    close(peak, transient(parallel), 2e-4);
 }
 
 #[test]

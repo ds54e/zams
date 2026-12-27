@@ -447,6 +447,7 @@ pub(super) fn source_inputs(
         "--xezim-bin",
         "--veryl-runner",
         "--parasitics",
+        "--dspf",
     ] {
         if let Some(path) = flags.get(key).and_then(|p| fs::canonicalize(p).ok()) {
             inputs.insert(path);

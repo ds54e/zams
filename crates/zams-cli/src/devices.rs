@@ -11,8 +11,8 @@ use std::sync::{
     Arc,
 };
 use zams_solve::{
-    CircuitBuilder, DeviceEval, EvalFlags, EvalPoint, LocalStamp, Mos1, MosType, Node,
-    NonlinearDiode, Source, SpiceDeck, GROUND,
+    CircuitBuilder, DeviceEval, EvalFlags, EvalPoint, LocalStamp, Mos1, Node, Source, SpiceDeck,
+    GROUND,
 };
 
 pub(crate) mod laplace;
@@ -34,15 +34,116 @@ pub type LocatedExtra = (Extra, Option<zams_solve::SourceLine>);
 #[derive(PartialEq)]
 pub struct SpectreMos1 {
     pub model: Mos1,
-    pub stamp_kp: f64,
     pub junctions: [f64; 2],
 }
 
-// Sensitivity binding reads the parallel-scaled KP from the instance.
 impl std::ops::Deref for SpectreMos1 {
     type Target = Mos1;
     fn deref(&self) -> &Mos1 {
         &self.model
+    }
+}
+
+#[derive(PartialEq)]
+pub struct Relay {
+    pub closed: f64,
+    pub open: f64,
+    position: Expr,
+    multiplier: f64,
+}
+
+impl Relay {
+    pub fn bind(
+        name: String,
+        pins: &[String],
+        [lo, hi]: [f64; 2],
+        [closed, open]: [f64; 2],
+        multiplier: f64,
+    ) -> Result<Extra> {
+        let [p, n, cp, cn] = pins else {
+            return Err("expected four relay terminals".into());
+        };
+        if !multiplier.is_finite() || multiplier <= 0. {
+            return Err(format!(
+                "{name}: multiplier m must be finite and positive, got {multiplier}"
+            )
+            .into());
+        }
+        let mut position = Expr::parse(&format!("min(1,max(0,(control-({lo}))/({})))", hi - lo))?;
+        position.bind(&mut |_| Ok(Expr::Voltage(cp.clone(), cn.clone())))?;
+        let relay = Self {
+            closed,
+            open,
+            position,
+            multiplier,
+        };
+        let conductance = relay.interpolate(
+            Expr::Number(open.recip()),
+            Expr::Number(closed.recip() - open.recip()),
+        );
+        let voltage = Expr::Voltage(p.clone(), n.clone());
+        let expr = relay.scaled(Self::product(voltage, conductance));
+        Ok(Extra::Behavior {
+            name,
+            p: p.clone(),
+            n: n.clone(),
+            kind: BehaviorKind::Relay(Box::new(relay)),
+            expr,
+            td: None,
+        })
+    }
+
+    fn product(a: Expr, b: Expr) -> Expr {
+        Expr::Op("*".into(), Box::new(a), Box::new(b))
+    }
+
+    // Keep the original cubic law and evaluation order, base + span*x*x*(3-2*x).
+    fn interpolate(&self, base: Expr, span: Expr) -> Expr {
+        let x = &self.position;
+        let quadratic = Self::product(Self::product(span, x.clone()), x.clone());
+        let twice = Self::product(Expr::Number(2.), x.clone());
+        let factor = Expr::Op("-".into(), Box::new(Expr::Number(3.)), Box::new(twice));
+        let weighted = Self::product(quadratic, factor);
+        Expr::Op("+".into(), Box::new(base), Box::new(weighted))
+    }
+
+    fn scaled(&self, value: Expr) -> Expr {
+        if self.multiplier == 1. {
+            value
+        } else {
+            Self::product(value, Expr::Number(self.multiplier))
+        }
+    }
+
+    fn sensitivity(
+        &self,
+        name: &str,
+        nodes: &mut Vec<Node>,
+        b: &mut CircuitBuilder,
+    ) -> Result<Expr> {
+        // Solve R * I = V(p,n) for each contact. Interpolating these two
+        // currents retains the control slope as well as both R derivatives.
+        let mut current = |axis: &str, r: f64| -> Result<Expr> {
+            if r == f64::INFINITY {
+                return Ok(Expr::Number(0.));
+            }
+            let i = b.aux_unknown();
+            b.vccs(i, GROUND, nodes[0], nodes[1], -1.);
+            b.vccs(i, GROUND, i, GROUND, r);
+            b.record_sens_gain(
+                &format!("{name}.{axis}"),
+                (i, GROUND),
+                (i, GROUND),
+                r,
+                false,
+            )?;
+            nodes.push(i);
+            Ok(Expr::Input(nodes.len() - 1))
+        };
+        let closed = current("rclosed", self.closed)?;
+        let open = current("ropen", self.open)?;
+        let span = Expr::Op("-".into(), Box::new(closed), Box::new(open.clone()));
+        Ok(self.scaled(self.interpolate(open, span)))
     }
 }
 
@@ -52,7 +153,10 @@ pub enum BehaviorKind {
     /// An internal voltage observable used only by a PAR measurement.
     Measurement,
     Current,
+    Relay(Box<Relay>),
     Charge,
+    /// L(x) * dI/dt, stamped as a voltage law with an explicit derivative.
+    Inductance,
     Flux,
     Resistance {
         noise: Option<zams_solve::ResistorNoise>,
@@ -204,6 +308,32 @@ fn source_pair<'a>(name: &str, text: &'a str, role: &str) -> Result<(&'a str, &'
     Ok((a, b, tail))
 }
 
+// Use the source reader's pin and option grammar for positional gain edits.
+pub(crate) fn replace_e_gain(name: &str, args: &str, value: &str) -> Result<String> {
+    use std::fmt::Write as _;
+    let (p, n, tail) = source_pair(name, args, "output")?;
+    let (law, td) = source_option(name, b'e', tail, "TD")?;
+    let law = law.trim();
+    if eg_value(law).is_some()
+        || poly::arguments(law).is_some()
+        || table::Card::recognize(law).is_some()
+        || laplace::Card::recognize(law)?.is_some()
+    {
+        return Err(
+            format!("unsupported alter target {name}: gain requires a linear E source").into(),
+        );
+    }
+    let (a, b, gain) = source_pair(name, law, "control")?;
+    if gain.is_empty() {
+        return Err(format!("{name}: missing gain").into());
+    }
+    let mut card = format!("{name} {p} {n} {a} {b} {value}");
+    if let Some(td) = td {
+        write!(card, " TD={td}")?;
+    }
+    Ok(card)
+}
+
 // Removing an option must not join fragments of a malformed expression.
 // Linear gains may follow options. A B or VALUE law starts at its '='.
 fn source_option<'a>(
@@ -252,7 +382,69 @@ fn scaled_gain(name: &str, gain: f64, scaled: f64) -> Result<f64> {
     Ok(scaled)
 }
 
+// Prove affinity from the complete law, before or after binding inputs.
+// Matching slopes at sampled phases cannot exclude an inactive nonlinear arm.
+fn affine_law(expr: &Expr) -> bool {
+    match expr {
+        Expr::Number(_) | Expr::Voltage(..) | Expr::Current(_) | Expr::Input(_) => true,
+        Expr::Neg(x) => affine_law(x),
+        Expr::Op(op, x, y) => match op.as_str() {
+            "+" | "-" => affine_law(x) && affine_law(y),
+            "*" => {
+                x.constant_value().is_ok() && affine_law(y)
+                    || y.constant_value().is_ok() && affine_law(x)
+            }
+            "/" => y.constant_value().is_ok_and(|v| v != 0.) && affine_law(x),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn affine_load(expr: &Expr, resistor: bool) -> bool {
+    if resistor {
+        // The actual current is (Vp - Vn) / R.
+        expr.constant_value().is_ok_and(|r| r > 0.)
+    } else {
+        affine_law(expr)
+    }
+}
+
 impl Extra {
+    pub(super) fn bind_fixed_load(&mut self, voltage: impl Fn(&str) -> Option<f64>) -> Result<()> {
+        let Self::Behavior {
+            kind,
+            expr,
+            td: None,
+            ..
+        } = self
+        else {
+            return Ok(());
+        };
+        let resistor = match kind {
+            BehaviorKind::Current | BehaviorKind::Charge => false,
+            BehaviorKind::Resistance { .. } => true,
+            _ => return Ok(()),
+        };
+        if affine_load(expr, resistor) {
+            return Ok(());
+        }
+        let mut candidate = expr.clone();
+        candidate.bind(&mut |input| {
+            if let Expr::Voltage(p, n) = input {
+                if let (Some(a), Some(b)) = (voltage(p), voltage(n)) {
+                    return Ok(Expr::Number(a - b));
+                }
+            }
+            Ok(input.clone())
+        })?;
+        // Leave the original control columns intact for all nonlinear laws.
+        if affine_load(&candidate, resistor) {
+            *expr = candidate;
+        }
+        Ok(())
+    }
+
     // Prove linearity structurally. Sampling the slope would mistake
     // saturating and piecewise laws for ideal parallel windings.
     fn linear_inductance(&self) -> Option<f64> {
@@ -301,6 +493,13 @@ impl Extra {
                 td: None,
                 ..
             } => expr.constant_value().ok(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn mos1_name(&self) -> Option<&String> {
+        match self {
+            Self::Mos1(_, _, name, _) => Some(name),
             _ => None,
         }
     }
@@ -361,13 +560,13 @@ impl Extra {
     }
 
     pub fn parse(
-        name: &str,
-        (cmd, args): (&str, &str),
+        (name, cmd, args): (&str, &str, &str),
         node: impl Fn(&str) -> String,
         branch: impl Fn(&str) -> String,
         probe: impl Fn(&Expr) -> Expr,
         value: impl Fn(&str) -> Result<f64>,
         coefficient: impl Fn(usize, &str) -> Result<f64>,
+        record_gain: impl FnOnce(f64, f64),
     ) -> Result<Self> {
         let kind = cmd
             .bytes()
@@ -599,15 +798,14 @@ impl Extra {
             }
             value(s).map_err(|e| format!("{name}: invalid gain: {e}").into())
         };
-        let (control, gain) = if matches!(kind, b'e' | b'g') {
+        let (control, gain, multiplier) = if matches!(kind, b'e' | b'g') {
             let (a, b, gain) = source_pair(name, tail, "control")?;
-            let gain = if kind == b'g' {
+            let (gain, multiplier) = if kind == b'g' {
                 let (gain, m) = source_option(name, kind, gain, "M")?;
                 let multiplier = m.map(multiplier_value).transpose()?.unwrap_or(1.);
-                let gain = parse_gain(gain.trim())?;
-                scaled_gain(name, gain, gain * multiplier)?
+                (parse_gain(gain.trim())?, multiplier)
             } else {
-                parse_gain(gain)?
+                (parse_gain(gain)?, 1.)
             };
             (
                 Control::Voltage {
@@ -616,6 +814,7 @@ impl Extra {
                     td,
                 },
                 gain,
+                multiplier,
             )
         } else {
             let (a, tail) = positional(tail);
@@ -623,9 +822,10 @@ impl Extra {
                 return Err(format!("{name}: expected a controlling branch").into());
             }
             let gain = parse_gain(tail)?;
-            let gain = scaled_gain(name, gain, gain * m.unwrap_or(1.))?;
-            (Control::Current(branch(a)), gain)
+            (Control::Current(branch(a)), gain, m.unwrap_or(1.))
         };
+        record_gain(gain, multiplier);
+        let gain = scaled_gain(name, gain, gain * multiplier)?;
         Ok(Self::Linear {
             name: name.into(),
             p,
@@ -817,87 +1017,6 @@ fn passive_rank(mut a: Vec<Vec<f64>>) -> Option<usize> {
     Some(n)
 }
 
-impl SpectreMos1 {
-    fn stamp(&self, b: &mut CircuitBuilder, terminals: [Node; 4], name: &str) {
-        let mut model = self.model.clone();
-        model.kp = self.stamp_kp;
-        model.terminals = terminals;
-        let [d, _, s, bulk] = terminals;
-        for (pin, cj) in [d, s].into_iter().zip(self.junctions) {
-            if cj == 0. {
-                continue;
-            }
-            let terminals = match model.kind {
-                MosType::Nmos => [bulk, pin],
-                MosType::Pmos => [pin, bulk],
-            };
-            // With IS and TT zero the diode only evaluates depletion charge.
-            // MOS1 owns leakage, GMIN and limiting on both diffusions.
-            let index = b.device(Box::new(JunctionCharge {
-                diode: NonlinearDiode {
-                    terminals,
-                    isat: 0.,
-                    vt: zams_solve::DiodeModel::default().vt,
-                    tt: 0.,
-                    cj,
-                    mj: model.mj,
-                    pb: model.pb,
-                },
-                copies: model.multiplier,
-            }));
-            b.record_charge_device(name, index, 2);
-        }
-        b.mos1(model);
-    }
-}
-
-// Use the solver's depletion law without adding a conducting diode. As in
-// SPICE, evaluate one junction before scaling its charge and capacitance.
-struct JunctionCharge {
-    diode: NonlinearDiode,
-    copies: f64,
-}
-
-impl DeviceEval for JunctionCharge {
-    fn nodes(&self) -> &[Node] {
-        &self.diode.terminals
-    }
-    fn is_time_invariant(&self) -> bool {
-        true
-    }
-    fn has_nonlinear_resist(&self) -> bool {
-        false
-    }
-    fn resist_entry(&self, _: usize, _: usize) -> bool {
-        false
-    }
-    fn has_nonlinear_charge(&self) -> bool {
-        true
-    }
-    fn noise_capability(&self) -> zams_solve::NoiseCapability {
-        zams_solve::NoiseCapability::WhiteOnly
-    }
-    fn white_noise_sources(&self, _: &[f64]) -> zams_solve::Result<Vec<(Node, Node, f64)>> {
-        Ok(Vec::new())
-    }
-    fn checkpoint_fingerprint(&self) -> Option<u64> {
-        let hash = self.diode.checkpoint_fingerprint()?;
-        Some(zams_solve::fnv1a(hash, &self.copies.to_le_bytes()))
-    }
-    fn hb_voltage_regions(&self, knots: &mut Vec<f64>) -> Option<[Node; 2]> {
-        self.diode.hb_voltage_regions(knots)
-    }
-    fn evaluate(&self, p: &EvalPoint<'_>, stamp: &mut LocalStamp) -> EvalFlags {
-        let flags = self.diode.evaluate(p, stamp);
-        if self.copies != 1. {
-            for value in stamp.q.iter_mut().chain(&mut stamp.jq) {
-                *value *= self.copies;
-            }
-        }
-        flags
-    }
-}
-
 // At a print time inside a step, a grounded ideal source fixes its node
 // exactly. Sample the bound controls, not a polynomial fit to the output.
 pub(crate) struct VoltageDrive {
@@ -919,9 +1038,31 @@ impl VoltageDrive {
 // diagnostics. The solver may consume the circuit or clone it for a sweep.
 pub(crate) type BehaviorChecks = Vec<(usize, Arc<AtomicBool>)>;
 
+// A constant mixed-language R= card and a live resistance law are
+// assembled in separate index spaces, even when they share the same pins.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum NoiseStamp {
+    Resistor(usize),
+    Device(usize),
+}
+
+impl NoiseStamp {
+    pub(crate) fn parse(id: &str) -> Option<Self> {
+        if let Some(i) = id.strip_prefix("resistor[") {
+            Some(Self::Resistor(i.strip_suffix(']')?.parse().ok()?))
+        } else {
+            let (i, _) = id.strip_prefix("device[")?.split_once("].")?;
+            Some(Self::Device(i.parse().ok()?))
+        }
+    }
+}
+
 pub(crate) enum Observer<'a> {
     Drives(&'a mut BTreeMap<Node, VoltageDrive>),
     Nonfinite(&'a mut BehaviorChecks),
+    Assertions,
+    Sensitivity,
+    ResistorNoise(&'a mut BTreeMap<NoiseStamp, String>),
 }
 
 pub fn stamp(
@@ -964,7 +1105,11 @@ pub fn stamp(
             let [p, n] = pins.each_ref().map(|s| b.node_at(s, location.as_ref()));
             let wave = Source::timed_pwl(points.to_vec(), *repeat, *delay)
                 .map_err(|e| format!("{name}: {e}"))?;
-            let wave = dc.map_or(wave, Source::Dc);
+            // File sources bypass the native reader's separate bias slot.
+            let wave = match (dc, &observer) {
+                (_, Some(Observer::Assertions)) | (None, _) => wave,
+                (Some(bias), _) => Source::Dc(*bias),
+            };
             if *voltage {
                 let id = b.named_voltage(name, p, n, wave, *ac)?;
                 if let Some(loc) = location {
@@ -993,7 +1138,11 @@ pub fn stamp(
             name,
             p,
             n,
-            kind: BehaviorKind::Voltage | BehaviorKind::Flux | BehaviorKind::Measurement,
+            kind:
+                BehaviorKind::Voltage
+                | BehaviorKind::Inductance
+                | BehaviorKind::Flux
+                | BehaviorKind::Measurement,
             ..
         } = e
         {
@@ -1021,13 +1170,18 @@ pub fn stamp(
         };
         match e {
             Extra::FileSource { .. } => (),
-            Extra::Resistor(_, pins, resistance) => {
+            Extra::Resistor(name, pins, resistance) => {
                 let [p, n] = pins.each_ref().map(|pin| b.node_at(pin, loc));
+                if let Some(Observer::ResistorNoise(owners)) = &mut observer {
+                    owners.insert(NoiseStamp::Resistor(b.resistor_count()), name.clone());
+                }
                 b.spice_resistor(p, n, *resistance);
             }
             Extra::Mos1(pins, instance, name, _) => {
                 let terminals = pins.each_ref().map(|n| b.node_at(n, loc));
-                instance.stamp(b, terminals, name);
+                let mut model = instance.model.clone();
+                model.terminals = terminals;
+                b.named_mos1_with_junctions(name, model, instance.junctions)?;
             }
             Extra::Nodeset(..) => (),
             Extra::CurrentSwitch {
@@ -1173,7 +1327,10 @@ pub fn stamp(
                 }
                 let voltage = matches!(
                     kind,
-                    BehaviorKind::Voltage | BehaviorKind::Flux | BehaviorKind::Measurement
+                    BehaviorKind::Voltage
+                        | BehaviorKind::Inductance
+                        | BehaviorKind::Flux
+                        | BehaviorKind::Measurement
                 );
                 let mut dynamic = matches!(kind, BehaviorKind::Charge | BehaviorKind::Flux);
                 let mut nodes = if voltage {
@@ -1182,6 +1339,16 @@ pub fn stamp(
                     vec![b.node_at(p, loc), b.node_at(n, loc)]
                 };
                 let delay = td.filter(|td| *td > 0.);
+                if transient
+                    && delay.is_none()
+                    && matches!(kind, BehaviorKind::Current)
+                    && expr.uses_time()
+                {
+                    if let Some(points) = crate::expr::knots::stepped_current(expr) {
+                        b.current(nodes[0], nodes[1], Source::Pwl(points));
+                        continue;
+                    }
+                }
                 // A law without electrical inputs still needs its own history.
                 if let Some(td) = delay.filter(|_| expr.independent(true)) {
                     let tap = b.delay_tap(td)?;
@@ -1192,7 +1359,14 @@ pub fn stamp(
                     }
                     nodes = vec![GROUND, tap.a];
                 }
-                let mut expr = expr.clone();
+                let mut expr = match kind {
+                    BehaviorKind::Relay(relay)
+                        if matches!(observer, Some(Observer::Sensitivity)) =>
+                    {
+                        relay.sensitivity(name, &mut nodes, b)?
+                    }
+                    _ => expr.clone(),
+                };
                 let mut delayed = BTreeMap::new();
                 expr.bind(&mut |e| {
                     let mut input = |id| {
@@ -1272,6 +1446,30 @@ pub fn stamp(
                     &mut derivatives,
                     transient && delay.is_none(),
                 );
+                if transient
+                    && matches!(kind, BehaviorKind::Voltage)
+                    && delay.is_none()
+                    && expr.is_continuous_expr()
+                {
+                    let mut thresholds = Vec::new();
+                    crate::expr::knots::thresholds(&expr, &mut thresholds, &mut Vec::new());
+                    if !thresholds.is_empty() {
+                        let mut ports = Vec::new();
+                        if thresholds
+                            .iter_mut()
+                            .all(|guard| collect_voltage_ports(guard, &nodes, &mut ports).is_some())
+                        {
+                            b.prescribed_slope_guards(&ports, slope_guards(thresholds));
+                        }
+                    }
+                }
+                if transient
+                    && matches!(kind, BehaviorKind::Voltage)
+                    && delay.is_none()
+                    && crate::expr::knots::discrete_levels(&expr)
+                {
+                    b.stepped_voltage(nodes[1])?;
+                }
                 if derivatives.is_empty()
                     && voltage
                     && !dynamic
@@ -1319,6 +1517,11 @@ pub fn stamp(
                     expr,
                     fingerprint,
                 }));
+                if let (Some(Observer::ResistorNoise(owners)), BehaviorKind::Resistance { .. }) =
+                    (&mut observer, kind)
+                {
+                    owners.insert(NoiseStamp::Device(device), name.clone());
+                }
                 if storage {
                     b.record_charge_device(name, device, ports);
                 }
@@ -1379,6 +1582,47 @@ struct PhysicalResistor {
     resistance_row: Option<usize>,
     kelvin: f64,
 }
+// Voltage references are bound as pairs of local inputs. Keep each
+// pair together so a floating voltage can have a prescribed derivative
+// even if neither terminal has a known voltage relative to ground.
+fn collect_voltage_ports(
+    expr: &mut Expr,
+    nodes: &[Node],
+    ports: &mut Vec<(Node, Node)>,
+) -> Option<()> {
+    match expr {
+        Expr::Op(op, a, b) => {
+            if let ("-", Expr::Input(p), Expr::Input(n)) = (op.as_str(), &**a, &**b) {
+                ports.push((nodes[*p], nodes[*n]));
+                *expr = Expr::Input(ports.len() - 1);
+            } else {
+                collect_voltage_ports(a, nodes, ports)?;
+                collect_voltage_ports(b, nodes, ports)?;
+            }
+        }
+        Expr::Neg(arg) | Expr::Table(_, arg) => collect_voltage_ports(arg, nodes, ports)?,
+        Expr::Call(name, args) if name != "ddt" => {
+            for arg in args {
+                collect_voltage_ports(arg, nodes, ports)?;
+            }
+        }
+        Expr::Time | Expr::Number(_) => (),
+        _ => return None,
+    }
+    Some(())
+}
+
+fn slope_guards(
+    thresholds: Vec<Expr>,
+) -> impl Iterator<Item = impl Fn(f64, &[f64], &[f64]) -> bool> {
+    thresholds.into_iter().map(|guard| {
+        move |t, values: &[f64], rates: &[f64]| {
+            let (value, rate) = guard.time_path(values, t, rates);
+            value > 0. || (value == 0. && rate >= 0.)
+        }
+    })
+}
+
 // A prescribed voltage is an algebraic constraint. Its exact derivative
 // is another drive, not a charge history to difference (or difference
 // twice). Retain the DAE stamp for live circuit states and for AC.
@@ -1387,32 +1631,6 @@ fn prescribed_derivative(
     b: &mut CircuitBuilder,
     nodes: &mut Vec<Node>,
 ) -> Option<Expr> {
-    // Voltage references are bound as pairs of local inputs. Keep each
-    // pair together so a floating voltage can have a prescribed derivative
-    // even if neither terminal has a known voltage relative to ground.
-    fn collect(expr: &mut Expr, nodes: &[Node], ports: &mut Vec<(Node, Node)>) -> Option<()> {
-        match expr {
-            Expr::Op(op, a, b) => {
-                if let ("-", Expr::Input(p), Expr::Input(n)) = (op.as_str(), &**a, &**b) {
-                    ports.push((nodes[*p], nodes[*n]));
-                    *expr = Expr::Input(ports.len() - 1);
-                } else {
-                    collect(a, nodes, ports)?;
-                    collect(b, nodes, ports)?;
-                }
-            }
-            Expr::Neg(arg) | Expr::Table(_, arg) => collect(arg, nodes, ports)?,
-            Expr::Call(name, args) if name != "ddt" => {
-                for arg in args {
-                    collect(arg, nodes, ports)?;
-                }
-            }
-            Expr::Time | Expr::Number(_) => (),
-            _ => return None,
-        }
-        Some(())
-    }
-
     let mut order = 1;
     while let Expr::Call(name, args) = arg {
         if name != "ddt" {
@@ -1423,23 +1641,17 @@ fn prescribed_derivative(
     }
     let mut law = arg.clone();
     let mut ports = Vec::new();
-    collect(&mut law, nodes, &mut ports)?;
+    collect_voltage_ports(&mut law, nodes, &mut ports)?;
     let y = if let Expr::Input(i) = law {
         let (p, n) = ports[i];
         b.prescribed_voltage_derivative(p, n, order)?
     } else if order == 1 {
         let mut thresholds = Vec::new();
         crate::expr::knots::thresholds(&law, &mut thresholds, &mut Vec::new());
-        let guards = thresholds.into_iter().map(|guard| {
-            move |t, values: &[f64], rates: &[f64]| {
-                let (value, rate) = guard.time_path(values, t, rates);
-                value > 0. || (value == 0. && rate >= 0.)
-            }
-        });
         b.prescribed_expression_derivative(
             &ports,
             move |t, values, rates| law.time_path(values, t, rates).1,
-            guards,
+            slope_guards(thresholds),
         )?
     } else {
         return None;
@@ -1511,6 +1723,27 @@ struct Behavior {
     fingerprint: u64,
 }
 impl DeviceEval for Behavior {
+    fn seed_uic(&self, state: &mut [f64]) {
+        if self.derivatives.is_empty() {
+            return;
+        }
+        // z holds the argument itself, including offsets and nonlinear terms.
+        // Leave y = dz/dt to the charge-constrained startup solve.
+        let bias: Vec<_> = self
+            .nodes
+            .iter()
+            .map(|&n| zams_solve::voltage(state, n))
+            .collect();
+        for (z, arg) in &self.derivatives {
+            state[self.nodes[*z].0] = arg.value(&bias, 0.);
+        }
+    }
+
+    fn has_constant_jacobian(&self) -> bool {
+        affine_load(&self.expr, self.resistor.is_some())
+            && self.derivatives.iter().all(|(_, arg)| affine_law(arg))
+    }
+
     fn resist_entry(&self, row: usize, col: usize) -> bool {
         // Only the two output equations receive current. Controls are
         // read-only. An output terminal is also a control only if the
@@ -1529,11 +1762,40 @@ impl DeviceEval for Behavior {
     }
 
     fn ac_jacobian_partial(&self, bias: &[f64], axis: usize, out: &mut LocalStamp) -> bool {
-        if self.resistor.is_some() {
-            return false;
-        }
         let n = bias.len();
         out.clear(n);
+        if let Some(resistor) = &self.resistor {
+            // At zero drop, I = V/R has no V * d²(1/R) term. Only
+            // first derivatives of R enter the centered bias derivative,
+            // even for an abs() control on a third node. Differencing the
+            // zero control column numerically can lose this limit.
+            if bias[0] != bias[1]
+                || resistor.resistance_row.is_some()
+                || !self.expr.is_continuous_expr()
+            {
+                return false;
+            }
+            let r = self.expr.value(bias, 0.);
+            if !r.is_finite() || r == 0. {
+                return false;
+            }
+            let dv = |i| f64::from(i == 0) - f64::from(i == 1);
+            let Some(dr) = self.expr.centered_partial(bias, axis) else {
+                return false;
+            };
+            for j in 0..n {
+                let Some(other) = self.expr.centered_partial(bias, j) else {
+                    return false;
+                };
+                let d = -(dv(axis) * other + dv(j) * dr) / r / r;
+                if !d.is_finite() {
+                    return false;
+                }
+                out.jf[j] = d;
+                out.jf[n + j] = -d;
+            }
+            return true;
+        }
         // Q and flux stamp C, so the adjoint applies jω to their curvature.
         // Each ddt adds z - arg = 0 and y - dz/dt = 0. Only the first
         // equation has curvature, even when the outer law is linear.

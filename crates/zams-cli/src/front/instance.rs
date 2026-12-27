@@ -267,6 +267,7 @@ pub(super) fn bipolar_instance(
     thermal: Option<&str>,
     seed: DrawKey,
     root_seed: DrawKey,
+    reference: bool,
 ) -> Result<Option<String>> {
     let (mut pos, mut defs) = device_header(args)?;
     let Some((index, model, declared)) = bipolar_model(&pos, frames) else {
@@ -287,13 +288,33 @@ pub(super) fn bipolar_instance(
         }
         defs.push(("area".into(), area));
     }
+    // VBIC 1.3 applies its own m to branch currents and then again to
+    // shot noise. Use the simulator multiplier for both area and copies,
+    // retaining separate draw keys until the two factors are evaluated.
+    let native_vbic = model.descriptor == "vbic13_4t" && !reference;
+    let multiplier = if native_vbic {
+        let mut copies = defs.iter_mut().filter(|(k, _)| k == "m" || k == "$mfactor");
+        if let Some((key, _)) = copies.next() {
+            if copies.next().is_some() {
+                return Err("duplicate bipolar multiplier m".into());
+            }
+            *key = "$mfactor".into();
+        }
+        "$mfactor"
+    } else {
+        "m"
+    };
     if let Some((_, area)) = defs.iter().rev().find(|(k, _)| k == "area") {
         let area = value(area, env, seed.named("area"))?;
+        // The model no longer sees area separately to check its range.
+        if native_vbic && (!area.is_finite() || area <= 0.) {
+            return Err(format!("{cmd}: VBIC area must be finite and positive").into());
+        }
         defs.retain(|(k, _)| k != "area");
-        if let Some((_, m)) = defs.iter_mut().rev().find(|(k, _)| k == "m") {
-            *m = (value(m, env, seed.named("m"))? * area).to_string();
+        if let Some((_, m)) = defs.iter_mut().rev().find(|(k, _)| k == multiplier) {
+            *m = (value(m, env, seed.named(multiplier))? * area).to_string();
         } else {
-            defs.push(("m".into(), area.to_string()));
+            defs.push((multiplier.into(), area.to_string()));
         }
     }
     if model.descriptor == "vbic13_4t" {

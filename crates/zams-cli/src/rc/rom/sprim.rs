@@ -73,8 +73,7 @@ impl Export<'_> {
         }
         if let Some(path) = dest {
             let digest = quoted(&hex(&sha256_bytes(text.as_bytes())));
-            publish(std::iter::once((path.clone(), text))).map_err(outcome::output)?;
-            outcome::artifact(&path, &path, true).map_err(outcome::output)?;
+            publish(std::iter::once((path, text))).map_err(outcome::output)?;
             outcome::field("touchstone_sha256", digest);
         }
         let states = full.states();

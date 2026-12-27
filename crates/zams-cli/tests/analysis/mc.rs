@@ -810,6 +810,82 @@ fn sampled_waveform_becomes_dc_without_changing_other_hb_drives() {
 }
 
 #[test]
+fn spectre_hb_sampling_changes_only_the_sine_offset() {
+    let d = Deck::new();
+    let source = [
+        "--source", "bias", "--mean", "1", "--sigma", ".1", "--probe", "v(c)",
+    ];
+    let flags = [&source[..], &["--harmonic", "0,1"]].concat();
+    for (device, resistance, scale) in [
+        ("(a 0) vsource", "r1 (a c) resistor r=1", 1.),
+        ("(0 c) isource m=2", "r1 (c 0) resistor r=1", 2.),
+    ] {
+        for bias in ["sinedc=3", "dc=2 sinedc=3"] {
+            d.write(&format!(
+                "simulator lang=spectre
+bias {device} type=sine {bias} ampl=1 freq=1M
+aux (b 0) vsource type=sine ampl=0.1 freq=1M
+{resistance}
+r2 (b c) resistor r=1
+r3 (c 0) resistor r=1
+h1 hb fund=1M harms=3"
+            ));
+            let csv = d.mc("hb", &flags);
+            for row in csv.lines().skip(1) {
+                let f = row.split(',').collect::<Vec<_>>();
+                let number = |i: usize| f[i].parse::<f64>().unwrap();
+                assert_eq!(f[2], "ok");
+                assert!((number(3) - scale * number(1) / 3.).abs() < 1e-12, "{row}");
+                assert!((number(8) - (scale + 0.1) / 6.).abs() < 1e-12, "{row}");
+            }
+        }
+    }
+    let deck = include_str!("../../../../tests/fixtures/issues/1257/sine.scs");
+    d.write(&deck.replace("type=sine ampl=0.1 freq=1M", "dc=0"));
+    let single = d.mc("hb", &source);
+    for row in single.lines().skip(1) {
+        let h1 = row.rsplit(',').next().unwrap().parse::<f64>().unwrap();
+        assert!((h1 - 1. / 6.).abs() < 1e-12, "{row}");
+    }
+    d.write(deck);
+    let limits = [
+        &source[..],
+        &["--spec", "h1_mag < 0.1", "--min-yield", "99"],
+    ]
+    .concat();
+    d.mc_report("hb", &limits, |out| {
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    });
+}
+
+#[test]
+fn spectre_hb_rejects_sampling_a_pulse_with_a_dc_bias() {
+    let d = Deck::new();
+    d.write(
+        "simulator lang=spectre
+bias (a 0) vsource type=pulse dc=1 val0=0 val1=1 rise=1n fall=1n width=0.4u period=1u
+r (a 0) resistor r=1k
+h1 hb fund=1M harms=3",
+    );
+    d.mc_report(
+        "hb",
+        &[
+            "--source", "bias", "--mean", "1", "--sigma", ".1", "--probe", "v(a)",
+        ],
+        |out| {
+            assert!(!out.status.success());
+            assert!(
+                String::from_utf8_lossy(&out.stderr)
+                    .contains("cannot sample DC offset of pulse source"),
+                "{out:?}"
+            );
+            String::from_utf8(out.stdout).unwrap()
+        },
+    );
+}
+
+#[test]
 fn sampling_the_only_hb_tone_leaves_just_the_dc_bin() {
     let d = Deck::new();
     d.write("single source\nV1 in 0 SIN(2 3 1k)\nR1 in 0 1k\n.hb fund=1k harmonics=2");

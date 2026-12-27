@@ -559,19 +559,11 @@ impl Bjt {
                 ))
             }
         };
+        // RBM defaults to RB at TNOM. Their independent temperature
+        // coefficients can reverse the nominal ordering away from TNOM.
+        let rbm = model.rbm.unwrap_or(model.rb);
+        model.rbm = Some(resistance(rbm / area, model.trm)?);
         model.rb = resistance(model.rb / area, model.trb)?;
-        if let Some(rbm) = model.rbm {
-            model.rbm = Some(resistance(rbm / area, model.trm)?);
-            model.check_base_resistance()?;
-        } else {
-            // Implicit RBM defaults to the area- and TRB-scaled RB. With
-            // IRB, apply TRM to that same default through zero.
-            model.rbm = Some(if model.irb != 0. {
-                resistance(model.rb, model.trm)?
-            } else {
-                model.rb
-            });
-        }
         model.rc = resistance(model.rc / area, model.trc)?;
         model.re = resistance(model.re / area, model.tre)?;
         let mut nodes = terminals.to_vec();

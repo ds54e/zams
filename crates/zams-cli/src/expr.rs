@@ -104,56 +104,7 @@ pub(super) fn decimal_bindings(rest: &str) -> Result<String> {
     normalize_literals(rest, false)
 }
 
-// Probe arguments are node or branch names, even when they look like quantities.
-fn identifier_or_probe_len(s: &str) -> usize {
-    let n = core::identifier_len(s);
-    let tail = s[n..].trim_start_matches([' ', '\t']);
-    const PROBES: &[&str] = &[
-        "v", "i", "vr", "vi", "vm", "vp", "vdb", "vph", "ir", "ii", "im", "ip", "idb", "iph",
-    ];
-    if !tail.starts_with('(') || !PROBES.iter().any(|name| s[..n].eq_ignore_ascii_case(name)) {
-        return n;
-    }
-    let mut depth = 0;
-    for (i, byte) in tail.bytes().enumerate() {
-        match byte {
-            b'(' => depth += 1,
-            b')' if depth == 1 => return s.len() - tail.len() + i + 1,
-            b')' => depth -= 1,
-            _ => (),
-        }
-    }
-    n
-}
-
-// Search expression operands without mistaking units, function names,
-// option keys or the nodes in V(...) and I(...) for parameters.
-pub(super) fn references_name(rest: &str, name: &str) -> bool {
-    name_offset(rest, name).is_some()
-}
-
-pub(super) fn name_offset(text: &str, name: &str) -> Option<usize> {
-    let mut rest = text;
-    while let Some(ch) = rest.chars().next() {
-        let n = if ch.is_ascii_digit() || ch == '.' {
-            numeric_token_len(rest)
-        } else if ch.is_ascii_alphabetic() || ch == '_' {
-            let n = identifier_or_probe_len(rest);
-            let tail = rest[n..].trim_start();
-            if rest[..n].eq_ignore_ascii_case(name)
-                && !tail.starts_with('(')
-                && (!tail.starts_with('=') || tail.starts_with("=="))
-            {
-                return Some(text.len() - rest.len());
-            }
-            n
-        } else {
-            ch.len_utf8()
-        };
-        rest = &rest[n..];
-    }
-    None
-}
+pub(super) use core::{identifier_or_probe_len, name_offset, references_name};
 
 pub(super) fn normalize_literals(mut rest: &str, preserve_scales: bool) -> Result<String> {
     use std::fmt::Write;
@@ -381,11 +332,16 @@ impl Expr {
         seed: Option<DrawKey>,
         number: NumberParser,
     ) -> Result<Self> {
-        Self::parse_law(s, seed, number, false)
+        Self::parse_law(s, seed, number, Law::Scalar)
     }
     /// Live laws retain the sign of pwr(). Only B sources accept ddt().
     pub(crate) fn parse_live(s: &str, allow_ddt: bool) -> Result<Self> {
-        Self::parse_law(&crate::front::live_powers(s)?, None, scalar, allow_ddt)
+        Self::parse_law(
+            &crate::front::live_powers(s)?,
+            None,
+            scalar,
+            Law::Live { allow_ddt },
+        )
     }
     pub(crate) fn per_copy_current(name: String, m: f64) -> Self {
         let current = Self::Current(name);
@@ -395,12 +351,7 @@ impl Expr {
             Self::Op("/".into(), Box::new(current), Box::new(Self::Number(m)))
         }
     }
-    fn parse_law(
-        s: &str,
-        seed: Option<DrawKey>,
-        number: NumberParser,
-        behavior: bool,
-    ) -> Result<Self> {
+    fn parse_law(s: &str, seed: Option<DrawKey>, number: NumberParser, law: Law) -> Result<Self> {
         let s = s.trim();
         let s = s
             .strip_prefix('\'')
@@ -408,7 +359,7 @@ impl Expr {
             .unwrap_or(s);
         let mut p = Parser {
             rest: s.trim(),
-            behavior,
+            law,
             seed,
             number,
             draw: 0,
@@ -637,6 +588,15 @@ impl Expr {
             return (self.value(x, time), 0.);
         }
         self.eval_path(x, time, 0., &|i| f64::from(i == col))
+    }
+
+    // At a continuous kink the centered stencil uses the mean of the
+    // incoming and outgoing slopes. In particular abs(0) contributes zero.
+    pub(crate) fn centered_partial(&self, x: &[f64], col: usize) -> Option<f64> {
+        let seed = |i| f64::from(i == col);
+        let slope = |side| self.eval_side(x, 0., 0., &seed, EvalMode::Derivative(side));
+        let d = slope(-1.)?.1.midpoint(slope(1.)?.1);
+        d.is_finite().then_some(d)
     }
 
     /// Forward time selects the outgoing branch at an exact tie.
@@ -1073,8 +1033,13 @@ impl std::fmt::Display for ExpressionTooDeep {
 
 impl std::error::Error for ExpressionTooDeep {}
 
+enum Law {
+    Scalar,
+    Live { allow_ddt: bool },
+}
+
 struct Parser<'a> {
-    behavior: bool,
+    law: Law,
     rest: &'a str,
     seed: Option<DrawKey<'a>>,
     number: NumberParser,
@@ -1101,7 +1066,14 @@ impl Parser<'_> {
     // tree height too, since left-associative operators grow it in a loop.
     fn expression(&mut self, prec: u8, remaining: usize) -> Result<(Expr, usize)> {
         let child = remaining.checked_sub(1).ok_or(ExpressionTooDeep)?;
-        let (mut a, mut height) = if let Some((op, min)) = core::prefix(&mut self.rest, prec) {
+        // In a live law a sign starts a new power chain even in an exponent.
+        // 2^-x^2 means 2^(-(x^2)). Parameters retain left-to-right grouping.
+        let prefix_min = match self.law {
+            Law::Live { .. } if self.rest.trim_start().starts_with(['+', '-']) => 0,
+            _ => prec,
+        };
+        let (mut a, mut height) = if let Some((op, min)) = core::prefix(&mut self.rest, prefix_min)
+        {
             let (arg, height) = self.expression(min, child)?;
             match op {
                 "+" => (arg, height),
@@ -1215,7 +1187,7 @@ impl Parser<'_> {
         if !core::take(&mut self.rest, ")")
             || !match (name.as_str(), args.len()) {
                 ("if" | "limit" | "agauss" | "gauss", 3) => true,
-                ("ddt", 1) => self.behavior,
+                ("ddt", 1) => matches!(self.law, Law::Live { allow_ddt: true }),
                 ("pwl", n) => n >= 5 && n % 2 == 1,
                 ("min" | "max", 2..) => true,
                 (_, 1) => core::unary(&name).is_some(),

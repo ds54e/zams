@@ -11,6 +11,26 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use zams_solve::{escape_spice_name, SpiceLine};
 
+// Tap node names stay literal. Only the terminal field selects a position.
+pub(super) const MOS_TERMINALS: [&[&str]; 4] = [
+    &["d", "drn", "drain"],
+    &["g", "gate"],
+    &["s", "src", "source"],
+    &["b", "bulk"],
+];
+
+fn named_terminal(kind: u8, term: &str) -> Option<usize> {
+    let labels: &[&str] = match kind {
+        b'm' | b'n' => return MOS_TERMINALS.iter().position(|names| names.contains(&term)),
+        b'j' => &["d", "g", "s"],
+        b'q' => &["c", "b", "e", "s"],
+        b'd' => &["a", "k"],
+        b'e' | b'g' | b's' => &["p", "n", "cp", "cn"],
+        _ => &["p", "n"],
+    };
+    labels.iter().position(|&n| n == term)
+}
+
 // Prefer the declared separator, then accept legacy slash paths.
 fn path_divider(name: &str, divider: char) -> Option<char> {
     if name.contains(divider) {
@@ -612,13 +632,9 @@ impl PinBindings<'_> {
                 {
                     fields.splice(..1, crate::front::grouped_fields(group, true)?);
                 }
-                if let Some(i) = fields
-                    .windows(2)
-                    .position(|w| w[0].eq_ignore_ascii_case("area") && w[1] == "=")
-                {
-                    fields.truncate(i);
-                }
-                match fields.as_slice() {
+                // Only positional operands can be a substrate, model or area.
+                // Named options may start with M even when AREA is present.
+                match crate::front::parameters::split_assignments(&fields).0 {
                     [_, _, _, _] => 3,
                     [_, _, _, model, area] if model_and_area(model, area) => 3,
                     [_, _, _, _, _] | [_, _, _, _, _, _] => 4,
@@ -697,19 +713,16 @@ impl PinBindings<'_> {
                 if matches.next().is_some() {
                     return Err(format!("ambiguous extraction pin {instance}:{term}").into());
                 }
-                first
+                // DSPF may identify X terminals by their one-based position.
+                // A numeric formal name still wins over a positional alias.
+                first.or_else(|| {
+                    term.parse::<usize>()
+                        .ok()?
+                        .checked_sub(1)
+                        .filter(|&i| i < formal.len())
+                })
             } else {
-                let labels: &[&str] = match kind {
-                    b'm' | b'n' => &["d", "g", "s", "b"],
-                    b'j' => &["d", "g", "s"],
-                    b'q' => &["c", "b", "e", "s"],
-                    b'd' => &["a", "k"],
-                    b'e' | b'g' | b's' => &["p", "n", "cp", "cn"],
-                    _ => &["p", "n"],
-                };
-                labels
-                    .iter()
-                    .position(|&n| n == term)
+                named_terminal(kind, term)
                     .or_else(|| match term {
                         "+" => Some(0),
                         "-" => Some(1),
@@ -727,8 +740,7 @@ impl PinBindings<'_> {
             }
             // SPICE resolves 0 and GND before formal substitution. Rewriting
             // such an actual would silently bypass the extracted return.
-            if formals.is_some()
-                && crate::front::is_spice_ground(term)
+            if formals.is_some_and(|ports| crate::front::is_spice_ground(&ports[index]))
                 && !crate::front::is_spice_ground(new)
             {
                 return Err(

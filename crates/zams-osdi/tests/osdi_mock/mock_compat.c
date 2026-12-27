@@ -225,6 +225,7 @@ static uint32_t eval_late(void *h, void *i, void *m, OsdiSimInfo *s) {
     uint32_t status = eval(h, i, m, s);
     if (s->abstime > 2e-9) {
         Instance *inst = i;
+        inst->op += 0.001;
         inst->f[0] += 0.001;
         inst->f[1] -= 0.001;
     }

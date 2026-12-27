@@ -106,7 +106,7 @@ pub(super) struct Step<'a> {
     pub(super) driven: &'a DrivenSystem,
     pub(super) previous: &'a [Vec<Z>],
     pub(super) older: &'a [Vec<Z>],
-    pub(super) last_drive_gain: f64,
+    pub(super) last_carrier: &'a [Z],
     pub(super) history: &'a ChargeHistory,
     // Slow derivative = alpha * (q[n] - q[n-1]) - beta * (q[n-1] - q[n-2]).
     pub(super) alpha: f64,
@@ -171,23 +171,21 @@ impl Step<'_> {
                 .fold(0., f64::max);
             e.scale[x.len()][row] = peak;
             if linear {
-                // A switched-off algebraic source may retain roundoff from
-                // the last active carrier. A storage row still has a BDF
-                // equation to resolve throughout the subsequent decay.
-                let switched_off = gain == 0.
-                    && self
-                        .driven
-                        .jacobian
-                        .1
-                        .row(row)
-                        .iter()
-                        .all(|&(_, c)| c == 0.);
-                let carrier_scale = if switched_off {
-                    peak.max((system.drive[0][row] * self.last_drive_gain).abs())
-                } else {
-                    peak
-                };
-                e.roundoff[row] = (32. * f64::EPSILON * carrier_scale, 0.);
+                e.roundoff[row] = (32. * f64::EPSILON * peak, 0.);
+            }
+            // After turn-off, the source and its termination can both round
+            // to zero. A control terminal can be marked nonlinear even if
+            // its own equation is algebraic. Bound cancellation in that
+            // row's units using the last driven fundamental. Keep storage
+            // rows relative to the live BDF terms throughout ring-down.
+            let (g, c) = &self.driven.jacobian;
+            if gain == 0. && c.row(row).iter().all(|&(_, v)| v == 0.) {
+                let active = g
+                    .row(row)
+                    .iter()
+                    .map(|&(j, v)| (self.last_carrier[j] * v).abs())
+                    .sum::<f64>();
+                e.roundoff[row].0 = e.roundoff[row].0.max(32. * f64::EPSILON * active);
             }
         }
         if e.residual.iter().flatten().any(|r| !r.is_finite())
@@ -275,14 +273,28 @@ impl HbNewton for Step<'_> {
         mode: SampleMode,
         grid: &mut PhaseGrid,
     ) -> Result<NewtonSample> {
-        let e = self.evaluate_into(x, gain, mode, grid)?;
+        const RTOL: f64 = 1e-11;
+        let mut e = self.evaluate_into(x, gain, mode, grid)?;
+        if mode == SampleMode::Newton {
+            // A DC correction smaller than an ulp of a biased terminal
+            // cannot change its stored charge. Allow for that subtraction
+            // only in the DC bin, independent of even a tiny AC drive.
+            for (row, &linear) in self.driven.devices.linear_rows.iter().enumerate() {
+                if linear {
+                    for &(j, cap) in self.driven.jacobian.1.row(row) {
+                        e.scale[0][row] +=
+                            (f64::EPSILON / RTOL) * self.alpha * (cap * x[0][j].re).abs();
+                    }
+                }
+            }
+        }
         let converged = mode == SampleMode::Newton
             && scaled_peak(
                 &e.residual,
                 &e.scale,
                 &e.roundoff,
                 self.driven.system.omega,
-                1e-11,
+                RTOL,
             ) <= 1.;
         grid.spare.scale = e.scale;
         grid.spare.roundoff = e.roundoff;
@@ -377,7 +389,7 @@ impl Circuit {
         unsupported: Option<&str>,
     ) -> Result<(Vec<HarmonicBalance>, EnvelopeWork)> {
         self.validate_lumped_envelope()?;
-        driven_grid(self.core.has_behavioral_sources, f0, k, 1)?;
+        driven_grid(self.needs_fine_hb_grid(), f0, k, 1)?;
         let inv_two_dt = 0.5 / dtau;
         if !(dtau.is_finite() && dtau > 0. && inv_two_dt <= f0 / 4.) {
             return Err(error(
@@ -403,7 +415,7 @@ impl Circuit {
             Some(ChargeHistory::stationary(
                 system,
                 &initial,
-                verification_size(system.n, self.core.has_behavioral_sources),
+                verification_size(system.n, self.needs_fine_hb_grid()),
             )?)
         } else {
             None
@@ -414,15 +426,12 @@ impl Circuit {
         let needs_history = driven.devices.linear_rows.contains(&false);
         let mut points = Vec::with_capacity(gains.len());
         points.push(point(initial));
-        let mut last_drive_gain = gains[0];
+        let mut last_active = 0;
         for (n, &gain) in gains.iter().enumerate().skip(1) {
-            if gain != 0. {
-                last_drive_gain = gain;
-            }
             let step = Step {
                 driven: &driven,
                 previous: &points[n - 1].harmonics,
-                last_drive_gain,
+                last_carrier: &points[last_active].harmonics[1],
                 older: &points[n.saturating_sub(2)].harmonics,
                 history: &history,
                 alpha: 3. * inv_two_dt,
@@ -443,6 +452,9 @@ impl Circuit {
                 history.advance_reusing(&mut scratch.matvec.grid.charge);
             }
             points.push(point(x));
+            if gain != 0. {
+                last_active = n;
+            }
         }
         let work = EnvelopeWork {
             outer_steps: points.len() - 1,
@@ -505,7 +517,7 @@ mod tests {
         let step = Step {
             driven: &driven,
             previous: &initial,
-            last_drive_gain: 0.,
+            last_carrier: &initial[1],
             older: &initial,
             history: &history,
             alpha: 0.75,

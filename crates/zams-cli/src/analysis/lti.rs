@@ -2,8 +2,9 @@ mod diff_stb;
 mod fra;
 mod recycle;
 use super::*;
+use crate::deck::{Contributor, TypedNoise};
+use crate::devices::NoiseStamp;
 use crate::probe_core::ac_value;
-use crate::{deck::TypedNoise, periodic::noise::Contributor};
 use raw::Sample::{Complex, Real};
 use std::{collections::BTreeSet, sync::Arc};
 use zams_solve::noise_adjoint::{NoiseAdjointOptions, NoiseQuadrature, SourceResistance};
@@ -29,13 +30,13 @@ fn write_noise(
     let rows: Vec<_> = samples.iter().map(|row| row.as_slice()).collect();
     let mut plot = raw::noise_plot("Zams noise", output.encoding, &[], &rows);
     plot.analysis = analysis;
-    raw::write_raw_plots_atomic(output.path, &[plot]).map_err(crate::outcome::output)
+    output.publish(|path| raw::write_raw_plots_atomic(path, &[plot]))
 }
 
 fn write_stb(output: RawOutput<'_>, points: &[[raw::Sample; 2]]) -> Result<()> {
     let rows: Vec<_> = points.iter().map(|row| row.as_slice()).collect();
     let plot = raw::stb_plot("Zams stability", output.encoding, &rows);
-    raw::write_raw_plots_atomic(output.path, &[plot]).map_err(crate::outcome::output)
+    output.publish(|path| raw::write_raw_plots_atomic(path, &[plot]))
 }
 
 pub(super) fn sweep_override(flags: &Flags) -> bool {
@@ -45,6 +46,17 @@ pub(super) fn sweep_override(flags: &Flags) -> bool {
 }
 
 pub(crate) fn prepare_sweep(deck: &LoadedDeck, command: &str, flags: &Flags) -> Result<Vec<f64>> {
+    // Keep SP's fixed DEC/OCT spacing when borrowing its sweep for AC.
+    let command = if command == "ac"
+        && deck.ac.is_none()
+        && deck.rf.sweep.is_some()
+        && !sweep_override(flags)
+        && deck.rf.ports.iter().any(|p| p.source_ac.is_some())
+    {
+        "sp"
+    } else {
+        command
+    };
     let (card, grid) = match command {
         "ac" => (deck.ac, "ac"),
         "xf" => deck
@@ -196,6 +208,54 @@ pub(super) fn stb_probe<'a>(deck: &'a LoadedDeck, flags: &'a Flags) -> Result<&'
         .ok_or_else(|| "missing STB probe".into())
 }
 
+// Native source indices count loaded instances in assembly order. Keep
+// descriptor names and indices distinct, even for equal powers on one device.
+pub(crate) struct OsdiNoiseNames<'a>(Vec<&'a str>);
+
+impl<'a> OsdiNoiseNames<'a> {
+    pub(crate) fn new(deck: &'a LoadedDeck) -> Self {
+        Self(
+            deck.elements()
+                .iter()
+                .filter(|e| crate::deck::osdi_instance(deck, e))
+                .map(|e| deck.display_name(&e.name))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn split<'b>(&self, id: &'b str) -> Option<(&'a str, &'b str)> {
+        let (index, source) = id.strip_prefix("osdi[")?.split_once("].")?;
+        Some((*self.0.get(index.parse::<usize>().ok()?)?, source))
+    }
+
+    pub(super) fn label<'b>(&self, id: &'b str) -> std::borrow::Cow<'b, str> {
+        match self.split(id) {
+            Some((name, source)) => format!("{name}.{source}").into(),
+            None => id.into(),
+        }
+    }
+}
+
+// Match frequency-domain assembly in LoadedDeck::base_builder_with_observer.
+// Lossless scalar O lines have a branch current instead of a wave channel.
+// Each remaining channel already combines all its correlated waves.
+fn channel_names(deck: &LoadedDeck, circuit: &Circuit) -> BTreeMap<Arc<str>, Contributor> {
+    deck.elements()
+        .iter()
+        .filter(|e| e.kind == 'o' && circuit.branch(&e.name).is_none())
+        .map(|e| e.name.as_str())
+        .chain(deck.rf.lines.iter().map(|line| line.name.as_str()))
+        .chain(deck.nports.iter().filter_map(|port| port.channel_name()))
+        .enumerate()
+        .map(|(i, name)| {
+            (
+                format!("channel[{i}]").into(),
+                Contributor::element(deck.display_name(name).to_owned()),
+            )
+        })
+        .collect()
+}
+
 // The ranked sweep exposes only devices with noise sources. Recover their
 // assembly order from the numeric IDs, skipping gaps from noiseless stamps
 // (e.g. TABLE capacitors and compact diode charge devices).
@@ -203,28 +263,27 @@ fn noise_names(
     deck: &LoadedDeck,
     circuit: &Circuit,
     typed: Option<&TypedNoise>,
+    owners: &BTreeMap<NoiseStamp, String>,
     sources: &[(Arc<str>, f64)],
 ) -> Result<BTreeMap<Arc<str>, Contributor>> {
-    let mut names = BTreeMap::new();
+    let mut names = channel_names(deck, circuit);
     let mut devices = BTreeMap::<usize, Vec<&Arc<str>>>::new();
     let mut resistors = BTreeSet::new();
     let mut named = BTreeSet::new();
     for (id, _) in sources {
-        if let Some(index) = id
-            .strip_prefix("device[")
-            .and_then(|s| s.split_once("]."))
-            .and_then(|(i, _)| i.parse::<usize>().ok())
-        {
-            if let Some(t) = typed.filter(|t| t.index == index) {
-                names.insert(id.clone(), Contributor::typed(t, id));
+        let stamp = NoiseStamp::parse(id);
+        if let Some(name) = stamp.and_then(|key| owners.get(&key)) {
+            names.insert(
+                id.clone(),
+                Contributor::element(deck.display_name(name).to_owned()),
+            );
+        } else if let Some(NoiseStamp::Device(index)) = stamp {
+            if let Some(owner) = typed.and_then(|t| t.contributors.get(id.as_ref())) {
+                names.insert(id.clone(), owner.clone());
             } else {
                 devices.entry(index).or_default().push(id);
             }
-        } else if let Some(index) = id
-            .strip_prefix("resistor[")
-            .and_then(|s| s.strip_suffix(']'))
-            .and_then(|i| i.parse::<usize>().ok())
-        {
+        } else if let Some(NoiseStamp::Resistor(index)) = stamp {
             resistors.insert(index);
         } else {
             named.insert(id.as_ref());
@@ -294,11 +353,10 @@ fn noise_names(
     Ok(names)
 }
 
-// Keep the first source ID for each element so equal powers retain their
-// original order. Explicit VAMS labels are combined separately by TypedNoise.
+// Combine transferred powers by owner before truncating. Keep the first
+// source ID for each owner so equal powers retain their original order.
 fn rank_noise(
     names: &BTreeMap<Arc<str>, Contributor>,
-    repeated: Option<&TypedNoise>,
     sources: &mut Vec<(Arc<str>, f64)>,
     k: usize,
 ) {
@@ -308,12 +366,12 @@ fn rank_noise(
     }
     let mut totals = BTreeMap::new();
     for (id, power) in sources.iter() {
-        if let Some(owner) = names.get(id).filter(|owner| !owner.explicit) {
+        if let Some(owner) = names.get(id) {
             *totals.entry(owner).or_insert(0.) += power;
         }
     }
     sources.retain_mut(|(id, power)| {
-        let Some(owner) = names.get(id).filter(|owner| !owner.explicit) else {
+        let Some(owner) = names.get(id) else {
             return true;
         };
         let Some(total) = totals.remove(owner) else {
@@ -322,12 +380,8 @@ fn rank_noise(
         *power = total;
         true
     });
-    if let Some(typed) = repeated {
-        typed.combine(sources, k);
-    } else {
-        sources.sort_by(|a, b| b.1.total_cmp(&a.1));
-        sources.truncate(k);
-    }
+    sources.sort_by(|a, b| b.1.total_cmp(&a.1));
+    sources.truncate(k);
 }
 
 pub(crate) fn noise_nodes(
@@ -387,11 +441,16 @@ pub(super) fn run(
         .map(|s| deck.element_name(s))
         .transpose()?;
     let mut excitation = None;
-    let (c, typed_noise) = if command == "noise"
-        && !flags.contains_key("--sens")
+    let mut owners = BTreeMap::new();
+    let (c, typed_noise) = if command == "noise" && flags.contains_key("--sens") {
+        (deck.sensitivity_circuit()?, None)
+    } else if command == "noise"
         && (flags.contains_key("--top-k") || flags.contains_key("--group-by"))
     {
-        deck.noise_circuit()?
+        // R= laws are stamped after the native devices, regardless of deck order.
+        let observer = crate::devices::Observer::ResistorNoise(&mut owners);
+        let (builder, typed) = deck.assemble(true, None, Some(observer))?;
+        (deck.finish_circuit(builder)?, typed)
     } else if command == "ac" && flags.contains_key("--recycle") {
         let (c, drive) = recycle::prepare(deck, source, &freqs)?;
         excitation = Some(drive);
@@ -571,29 +630,18 @@ pub(super) fn run(
                     &Backend::Auto,
                     |ids| {
                         let sources: Vec<_> = ids.iter().map(|id| (id.clone(), 0.)).collect();
-                        let names = noise_names(deck, &c, typed_noise.as_ref(), &sources)
+                        let names = noise_names(deck, &c, typed_noise.as_ref(), &owners, &sources)
                             .map_err(|e| e.to_string())?;
-                        let native: Vec<_> = deck
-                            .elements()
-                            .iter()
-                            .filter(|e| crate::deck::osdi_instance(deck, e))
-                            .collect();
+                        let native = OsdiNoiseNames::new(deck);
                         Ok(ids
                             .iter()
                             .map(|id| {
-                                let osdi = id
-                                    .strip_prefix("osdi[")
-                                    .and_then(|s| s.split_once(']'))
-                                    .and_then(|(i, _)| i.parse::<usize>().ok())
-                                    .and_then(|i| native.get(i));
-                                let name = osdi.map_or_else(
-                                    || {
-                                        names
-                                            .get(id)
-                                            .map_or_else(|| deck.display_name(id), |x| &x.name)
-                                    },
-                                    |e| deck.display_name(&e.name),
-                                );
+                                if let Some(owner) = names.get(id) {
+                                    return owner.group(deck, mode);
+                                }
+                                let name = native
+                                    .split(id)
+                                    .map_or_else(|| deck.display_name(id), |(name, _)| name);
                                 groups::key(deck, mode, name)
                             })
                             .collect())
@@ -627,6 +675,7 @@ pub(super) fn run(
                 // A group can win even if none of its sources is in the top K.
                 let group = k != 0
                     && (typed_noise.is_some()
+                        || !owners.is_empty()
                         || c.mos1_noise_indices().next().is_some()
                         || deck.elements().iter().any(|e| {
                             matches!(e.kind, 'q' | 'j' | 'd')
@@ -652,14 +701,18 @@ pub(super) fn run(
                 )?;
                 let names = if group {
                     let first = ranked.first().ok_or("empty ranked noise sweep")?;
-                    noise_names(deck, &c, typed_noise.as_ref(), &first.contributors)?
+                    noise_names(deck, &c, typed_noise.as_ref(), &owners, &first.contributors)?
+                } else if k != 0 {
+                    channel_names(deck, &c)
                 } else {
                     BTreeMap::new()
                 };
-                let repeated = typed_noise.as_ref().filter(|t| t.has_repeated_labels());
+                let native = OsdiNoiseNames::new(deck);
                 let mut samples = Vec::new();
                 for mut point in ranked {
-                    rank_noise(&names, repeated, &mut point.contributors, k);
+                    if group {
+                        rank_noise(&names, &mut point.contributors, k);
+                    }
                     let p = point.point;
                     if output_file.is_some() {
                         samples.push([p.frequency_hz, p.output_psd, p.input_psd]);
@@ -678,7 +731,7 @@ pub(super) fn run(
                         let label = names
                             .get(id)
                             .map_or_else(|| deck.display_name(id), |c| &c.name);
-                        let name = hb::quoted(label, table.json);
+                        let name = hb::quoted(&native.label(label), table.json);
                         table.row(&format!("{totals},{},{name},{power}", i + 1));
                     }
                 }
@@ -887,6 +940,29 @@ fn is_linear_mutual(deck: &LoadedDeck, circuit: &Circuit) -> bool {
         })
 }
 
+fn stb_simulator(
+    circuit: Circuit,
+    config: zams_solve::Config,
+    flags: &Flags,
+    resistances: &crate::devices::resistance::Resistances,
+) -> Result<zams_solve::Simulator> {
+    let startup = flags
+        .get("--startup")
+        .map_or(Ok(0.), |s| number("--startup", s))?;
+    if !startup.is_finite() || startup < 0. {
+        return Err("--startup must be nonnegative and finite".into());
+    }
+    let mut sim = resistances
+        .start(circuit, config, vec![])
+        .map_err(crate::outcome::execution)?;
+    if startup > 0. {
+        resistances
+            .advance(&mut sim, startup)
+            .map_err(crate::outcome::execution)?;
+    }
+    Ok(sim)
+}
+
 fn periodic_stb(
     deck: &LoadedDeck,
     flags: &Flags,
@@ -902,9 +978,7 @@ fn periodic_stb(
     }
     let circuit = circuit(deck)?;
     let resistances = deck.resistances(&circuit)?;
-    let sim = resistances
-        .start(circuit, config, vec![])
-        .map_err(crate::outcome::execution)?;
+    let sim = stb_simulator(circuit, config, flags, &resistances)?;
     let (points, multipliers) = if sim.circuit.has_discrete_switches() {
         let orbit = crate::periodic::shoot_event(&sim, period, flags, &resistances)?;
         let report = orbit
@@ -1022,6 +1096,10 @@ pub(super) struct StabilityTrace {
     last_point: Option<PhasePoint<1, ()>>,
 }
 
+// Subtracting the injection responses of a reciprocal bridge can leave
+// a gain of this order with an arbitrary phase.
+pub(super) const BRIDGE_ROUNDOFF: f64 = 8. * f64::EPSILON;
+
 fn needs_refinement(
     left: Complex64,
     quarter: Complex64,
@@ -1037,7 +1115,7 @@ fn needs_refinement(
     let (first, second) = (wrapped(b - a), wrapped(c - b));
     // Phase resets at zero. In reciprocal networks the difference of
     // the two injection responses can also be just roundoff.
-    const NOISE: f64 = 8. * f64::EPSILON;
+    const NOISE: f64 = BRIDGE_ROUNDOFF;
     const MAX_PHASE: f64 = 15_f64.to_radians();
     const SLOPE_TOLERANCE: f64 = 0.1_f64.to_radians();
     let steep = |p: f64, q: f64, step: f64| {
@@ -1074,7 +1152,11 @@ fn needs_refinement(
     if fraction > 0. && nearby.abs() > NOISE {
         let local = wrapped(nearby.im.atan2(nearby.re) - b);
         let predicted = (first + second) * fraction;
-        if (local - predicted).abs() > resolution.max(SLOPE_TOLERANCE * fraction) {
+        // On this short baseline an absolute error in the injection
+        // difference becomes a phase error inversely proportional to |T|.
+        // Bound the allowance by the quarter-point angular tolerance.
+        let local_noise = (f64::EPSILON.sqrt() / min_gain).min(SLOPE_TOLERANCE);
+        if (local - predicted).abs() > resolution.max(local_noise).max(SLOPE_TOLERANCE * fraction) {
             return true;
         }
     }
@@ -1261,6 +1343,26 @@ fn phase_batch<const N: usize, T: Copy>(
 }
 
 impl StabilityTrace {
+    /// Keep each minimum signed margin paired with its own crossing.
+    /// On ties retain the earlier crossing in the sweep.
+    pub(super) fn lowest_margins(
+        hz: &[f64],
+        sweep: impl FnMut(&[f64]) -> zams_solve::Result<Vec<zams_solve::StabilityPoint>>,
+    ) -> Result<[Option<f64>; 4]> {
+        let mut phase = (None, None);
+        let mut gain = (None, None);
+        Self::default().batch(hz, sweep, |_, row| {
+            let [.., unity, pm, crossing, gm] = row;
+            if pm.is_some_and(|m| phase.1.is_none_or(|best| m < best)) {
+                phase = (unity, pm);
+            }
+            if gm.is_some_and(|m| gain.1.is_none_or(|best| m < best)) {
+                gain = (crossing, gm);
+            }
+        })?;
+        Ok([phase.0, phase.1, gain.0, gain.1])
+    }
+
     pub(super) fn directed_batch(
         &mut self,
         circuit: &Circuit,

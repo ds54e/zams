@@ -1,0 +1,7 @@
+simulator lang=spectre
+vin (a 0) vsource dc=0
+simulator lang=spice
+R1 a 0 1k
+.temp 77
+.dc vin LIST {temper*0.01} 1
+.end

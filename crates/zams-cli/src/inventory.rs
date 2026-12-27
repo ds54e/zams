@@ -12,6 +12,7 @@ use zams_solve::{voltage, Circuit, MosType, SourceLine, SpiceElement};
 // particular neither OSDI nor the built-in BSIM4 evaluator owns a MOS1 slot.
 pub enum Stamp<'a> {
     Primitive(usize),
+    Jfet(Box<dyn Fn([f64; 3]) -> f64>),
     Osdi(usize),
     Bsim4(Rc<Bsim4Probe<'a>>),
 }
@@ -19,6 +20,7 @@ pub enum Stamp<'a> {
 pub struct Bsim4Probe<'a> {
     deck: &'a LoadedDeck,
     element: &'a SpiceElement,
+    kind: MosType,
     local: OnceCell<Option<Circuit>>,
 }
 
@@ -105,14 +107,23 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
     for e in deck.elements() {
         let (stamp, mos) = if deck.builtin_bsim4_instance(e) {
             // Share a four-terminal probe for identical expanded cards.
+            let mos = Mos::bsim4(deck, e);
             let probe = probes.entry(e.args.as_slice()).or_insert_with(|| {
                 Rc::new(Bsim4Probe {
                     deck,
                     element: e,
+                    kind: mos.kind,
                     local: OnceCell::new(),
                 })
             });
-            (Stamp::Bsim4(probe.clone()), Some(Mos::bsim4(deck, e)))
+            (Stamp::Bsim4(probe.clone()), Some(mos))
+        } else if e.kind == 'j' && c.is_some() {
+            // A device with private RD/RS rows has no external-only probe.
+            // Keep the ordinary missing-sample path for that case.
+            match deck.jfet_channel(e) {
+                Ok(channel) => (Stamp::Jfet(Box::new(channel)), None),
+                Err(_) => primitive(e.kind),
+            }
         } else if c.is_some() && osdi_instance(deck, e) {
             // Assembly order is authoritative. Probe aliases are for user
             // lookups and can collide with another element's spelling.
@@ -122,10 +133,26 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
         } else {
             primitive(e.kind)
         };
+        let mut pins: Vec<_> = e.nodes.iter().map(String::as_str).collect();
+        let mut kind = if mos.is_some() { 'm' } else { e.kind };
+        if let (Some(c), Stamp::Osdi(i), 'n') = (c, &stamp, kind) {
+            // Terminal currents are sampled in D/G/S/B order, independent
+            // of descriptor order. Keep tied pins separate until KCL.
+            if let Some(nodes) = c.osdi_mos_terminals(*i) {
+                let ordered = nodes
+                    .iter()
+                    .map(|&node| pins.iter().copied().find(|pin| c.node(pin) == Some(node)))
+                    .collect::<Option<Vec<_>>>();
+                if let Some(ordered) = ordered {
+                    kind = 'm';
+                    pins = ordered;
+                }
+            }
+        }
         parts.push(Part {
             name: &e.name,
-            kind: if mos.is_some() { 'm' } else { e.kind },
-            pins: e.nodes.iter().map(String::as_str).collect(),
+            kind,
+            pins,
             loc: e.location.as_ref(),
             stamp,
             mos,
@@ -145,10 +172,10 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
             } => (
                 name,
                 match kind {
-                    BehaviorKind::Current => 'b',
+                    BehaviorKind::Current | BehaviorKind::Relay(_) => 'b',
                     BehaviorKind::Voltage | BehaviorKind::Measurement => 'v',
                     BehaviorKind::Resistance { .. } => 'r',
-                    BehaviorKind::Flux => 'l',
+                    BehaviorKind::Inductance | BehaviorKind::Flux => 'l',
                     BehaviorKind::Charge => 'c',
                 },
                 vec![p, n],
@@ -286,11 +313,23 @@ impl Bsim4Probe<'_> {
         // Sample the resistive stamp, excluding displacement current. The solver
         // rejects four-pin replay if the model also needs private bias rows.
         let currents = probe.dc_residual(0., &pins).ok()?;
-        let vds = pins[0] - pins[2];
-        let conductance = if vds.abs() > 1e-12 {
-            Some((currents.first()? / vds).abs())
+        // Hold the active source, gate and bulk fixed. Subtract the source
+        // leakage at zero Vds so a junction current cannot drive the path.
+        let (d, s) = if (pins[0] < pins[2]) == (self.kind == MosType::Nmos) {
+            (2, 0)
         } else {
-            probe.jacobians(0., &pins).ok().map(|(g, _)| g.get(0, 0))
+            (0, 2)
+        };
+        let vds = pins[d] - pins[s];
+        let conductance = if vds.abs() > 1e-12 {
+            let mut zero = pins;
+            zero[d] = pins[s];
+            probe
+                .dc_residual(0., &zero)
+                .ok()
+                .map(|idle| (idle[s] - currents[s]) / vds)
+        } else {
+            probe.jacobians(0., &pins).ok().map(|(g, _)| -g.get(s, d))
         };
         Some(Sample {
             currents,
@@ -302,6 +341,10 @@ impl Bsim4Probe<'_> {
 pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec<Sample> {
     let controlled: BTreeMap<_, _> = c.controlled_currents(x).collect();
     let mos = c.mos_terminal_flows(x);
+    let channels: Vec<_> = c
+        .mos_models()
+        .map(|m| m.channel_conductance(&m.terminals.map(|node| voltage(x, node))))
+        .collect();
     let bjt = c.bipolar_flows(x);
     let read = |name: &str| c.node(name).map_or(0., |n| voltage(x, n));
     parts
@@ -325,6 +368,12 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
             };
             let index = match &p.stamp {
                 Stamp::Primitive(i) => *i,
+                Stamp::Jfet(channel) => {
+                    let [d, g, s] = p.pins.as_slice() else {
+                        return Sample::default();
+                    };
+                    return pair(None, Some(channel([*d, *g, *s].map(read))));
+                }
                 Stamp::Osdi(i) => {
                     let [id, ids, ig, is, ib, gds] = c
                         .info_opvars(*i, x, ["id", "ids", "ig", "is", "ib", "gds"])
@@ -346,25 +395,18 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
                 }
             };
             match p.kind {
-                'm' | 'q' => {
-                    let currents = if p.kind == 'm' {
-                        mos.get(index)
-                    } else {
-                        bjt.get(index)
-                    }
-                    .cloned()
-                    .unwrap_or_default();
+                'm' => Sample {
+                    currents: mos.get(index).cloned().unwrap_or_default(),
+                    conductance: channels.get(index).copied(),
+                },
+                'q' => {
+                    let currents = bjt.get(index).cloned().unwrap_or_default();
                     let [d, _, s, ..] = p.pins.as_slice() else {
                         return Sample::default();
                     };
                     let v = read(d) - read(s);
                     let conductance = if v.abs() > 1e-12 {
                         currents.first().map(|i| (i / v).abs())
-                    } else if p.kind == 'm' {
-                        c.mos1_points(x)
-                            .nth(index)
-                            .and_then(|p| p.ok())
-                            .map(|p| p.gds)
                     } else {
                         c.bjt_point(index, x).ok().map(|p| p.gds)
                     };

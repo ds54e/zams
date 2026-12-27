@@ -93,7 +93,13 @@ fn rank_json(result: Ranking, top: usize) -> String {
     format!(r#"{{{status},"devices":[{}]}}"#, rows.join(","))
 }
 
-pub(super) fn assertion(trial: &Trial, point: usize, run: u64, runs: u64, test: Option<&str>) {
+pub(super) fn assertion(
+    trial: &Trial,
+    point: usize,
+    run: u64,
+    runs: u64,
+    test: Option<(&str, &str)>,
+) {
     use crate::{outcome, Exit};
     let (exit, message) = match &trial.status {
         TrialStatus::AssertionFailed(message) => (Exit::Fail, message),
@@ -101,11 +107,17 @@ pub(super) fn assertion(trial: &Trial, point: usize, run: u64, runs: u64, test: 
         _ => return,
     };
     let mut name = format!("point {point}");
-    if let Some(test) = test {
+    if let Some((test, _)) = test {
         write!(name, " {test}").unwrap();
     }
     let _ = writeln!(std::io::stderr(), "{name} trial {run}: {message}");
-    let mut check = outcome::Check::new(format!("{name} .assert"), "assert", exit);
+    let mut check = if matches!(test, Some((_, "cosim"))) {
+        let mut check = outcome::Check::new(format!("{name} cosim"), "cosim", exit);
+        check.reason = Some(message.clone());
+        check
+    } else {
+        outcome::Check::new(format!("{name} .assert"), "assert", exit)
+    };
     check.point = Some(point * runs as usize + run as usize);
     outcome::check(check);
 }

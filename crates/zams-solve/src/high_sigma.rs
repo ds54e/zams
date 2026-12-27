@@ -274,8 +274,14 @@ impl Proposal {
                 result = Err(SolverFailures);
                 return;
             };
-            if failure && result.is_ok() && !self.centers.iter().any(|mu| dot(mu, z) >= dot(mu, mu))
-            {
+            // A strict limit can fail exactly on the plane. Allow roundoff
+            // in the projected center and the two dot products, without
+            // changing the event classification or the sampled probability.
+            let modeled = |mu: &[f64]| {
+                let boundary = dot(mu, mu);
+                dot(mu, z) >= boundary - 8. * f64::EPSILON * boundary
+            };
+            if failure && result.is_ok() && !self.centers.iter().any(|mu| modeled(mu)) {
                 result = Err(UnmodeledRegion);
             }
         };
@@ -440,6 +446,32 @@ mod tests {
             assert_eq!(e.reason, None, "{e:?}");
             let exact = if both { 2. * TAIL } else { TAIL };
             assert!((e.p / exact - 1.).abs() < 0.15, "{d} {e:?}");
+        }
+    }
+
+    #[test]
+    fn audit_distinguishes_rounded_axis_ties_from_unmodeled_failures() {
+        for radius in [3., 4.5, 6., 6.5] {
+            for sign in [-1., 1.] {
+                let mut proposal = Proposal::new(1, 2);
+                let normal = [0.6 * sign, sign];
+                let margin = |z: &[f64]| dot(&normal, z) - radius;
+                proposal.pilot_with_event(
+                    |z| Some(margin(z)),
+                    |z| Some(margin(z) >= 0.),
+                    |_| Some(normal.to_vec()),
+                );
+                assert_eq!(proposal.veto, None);
+                // Even a small real gap between the plane and the failed
+                // axis probe must still veto the estimate.
+                for v in &mut proposal.centers[0] {
+                    *v *= 1. + 1e-10;
+                }
+                assert_eq!(
+                    proposal.audit_event(&proposal.centers[0], |z| Some(margin(z) >= 0.)),
+                    Err(Reason::UnmodeledRegion)
+                );
+            }
         }
     }
 

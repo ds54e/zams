@@ -1,0 +1,13 @@
+`include "disciplines.vams"
+module bsim4(d, g, s, b);
+  inout d, g, s, b;
+  electrical d, g, s, b;
+  parameter integer type = 1;
+  (*type="instance"*) parameter real delvto = 0;
+  real vov;
+  analog begin
+    vov = V(g,s) - 0.4 - delvto;
+    if (vov > 0) I(d,s) <+ 1e-3*vov*vov;
+    I(b,s) <+ 1e-12*V(b,s);
+  end
+endmodule

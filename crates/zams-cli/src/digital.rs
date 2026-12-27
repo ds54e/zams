@@ -938,6 +938,11 @@ impl PreparedSv {
 }
 
 impl PreparedSv {
+    pub(super) fn is_icarus_harness(&self) -> bool {
+        // Only the two compiled SV harnesses take the stop-time plusarg.
+        self.harness_stop_fs.is_some() && !self.xezim
+    }
+
     pub(super) fn with_protocol(mut self, runner: impl HostProtocol + 'static) -> Self {
         self.program.runner = Some(std::sync::Arc::new(runner));
         self

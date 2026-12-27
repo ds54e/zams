@@ -1,5 +1,5 @@
 use super::{
-    engine::{sweep, Bench, Fixture, Window},
+    engine::{sweep, Bench, Fixture, Target, Window},
     oracle::crossing,
     Report, Result, Spec,
 };
@@ -148,16 +148,31 @@ pub fn generate(s: &Spec, name: &str) -> Result<Report> {
     {
         return Err("IBIS needs a lowercase ASCII .ibs filename up to 40 characters".into());
     }
+    // Bind one wrapper for the header, I-V tables and waveform sweeps.
+    let deck = s
+        .deck
+        .as_ref()
+        .map(|p| crate::deck::load_deck(p, &Default::default()))
+        .transpose()?;
+    let cell = Target {
+        deck: deck.as_ref(),
+        ..s.cells[0].into()
+    };
+    let temp = s.temperature(cell.deck)?;
     let mut report = Report::default();
+    if let Some(d) = cell.deck {
+        report.inputs.extend(d.inputs.iter().cloned());
+    }
     let out = &mut report.text;
     writeln!(out,"[IBIS Ver] 5.0\n[File Name] {name}\n[File Rev] 1.0\n[Component] zams_pad\n[Manufacturer] Zams\n[Package]\nR_pkg 0 0 0\nL_pkg 0 0 0\nC_pkg 0 0 0\n[Pin] signal_name model_name\n1 PAD PAD\n2 VDD POWER\n3 GND GND\n[Model] PAD\nModel_type 3-state\nPolarity Non-Inverting\nEnable Active-High\nVmeas = {}\nC_comp {}\n[Voltage Range] {}",dec(s.rails[0]/2.),columns(&[s.comp;3]),columns(&s.rails)).unwrap();
+    writeln!(out, "[Temperature Range] {}", columns(&[temp; 3])).unwrap();
     let mut axis: Vec<_> = (-33..=66)
         .map(|i| round(s.rails[2] * i as f64 / 33.))
         .collect();
     if let Some(given) = &s.bias {
         axis = given.iter().copied().map(round).collect();
     }
-    let (rows, n) = sweep(s, s.cells[0], &axis, |b, &x| iv(b, x))?;
+    let (rows, n) = sweep(s, cell, &axis, |b, &x| iv(b, x))?;
     report.fallbacks += n;
     let mut tables: [Table; 4] = Default::default();
     let mut sorted: Vec<_> = axis.into_iter().zip(rows).collect();
@@ -169,7 +184,7 @@ pub fn generate(s: &Spec, name: &str) -> Result<Report> {
     // Test both data states inside the rails where the protection
     // diodes should be off. A disabled output must suppress drive by
     // at least two orders of magnitude at each supply corner.
-    let (_, n) = sweep(s, s.cells[0], &s.rails, |b, &v| {
+    let (_, n) = sweep(s, cell, &s.rails, |b, &v| {
         for fraction in [0.25, 0.5, 0.75] {
             let bias = fraction * v;
             for data in [0, 1] {
@@ -221,7 +236,7 @@ pub fn generate(s: &Spec, name: &str) -> Result<Report> {
             }
         }
     }
-    let (traces, n) = sweep(s, s.cells[0], &jobs, |b, &(rise, rail, k)| {
+    let (traces, n) = sweep(s, cell, &jobs, |b, &(rise, rail, k)| {
         waveform(b, rise, rail, k)
     })?;
     report.fallbacks += n;

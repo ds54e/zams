@@ -1,7 +1,7 @@
 //! Fourier projections of the accepted trajectory over its last complete period.
 use crate::probe_core::{dense_difference, voltage_difference, Signal};
 use crate::Result;
-use std::f64::consts::TAU;
+use std::{f64::consts::TAU, io::Write};
 use zams_solve::{
     Circuit, Complex64 as Z, Config, DenseStep, Node, Quadratic, SimSnapshot, Simulator,
 };
@@ -215,6 +215,10 @@ impl Reading {
         })
     }
 
+    pub fn probe_pair(&self) -> [Node; 2] {
+        [self.nodes.0, self.nodes.1]
+    }
+
     pub fn check_restart(&self, time: f64) -> Result<()> {
         if time > self.start {
             return Err(format!(
@@ -228,17 +232,32 @@ impl Reading {
     }
 
     pub fn observe(&mut self, step: &DenseStep) {
-        let left = step.start.max(self.start);
-        if left >= step.end {
+        self.observe_interval(step, [step.start, step.end], [0., 1.]);
+    }
+
+    // A coupled solver can commit only part of a speculative step. Integrate
+    // exactly that interval, keeping the original dense polynomial's coordinates.
+    pub fn observe_interval(
+        &mut self,
+        step: &DenseStep,
+        [start, end]: [f64; 2],
+        [lo, hi]: [f64; 2],
+    ) {
+        let left = start.max(self.start);
+        if left >= end {
             return;
         }
         let h = step.end - step.start;
-        let u = (left - step.start) / h;
+        let u = if left == start {
+            lo
+        } else {
+            ((left - step.start) / h).clamp(lo, hi)
+        };
         let signal = |x| dense_difference(step, self.nodes, x);
         // A constant has zero projection at every nonzero integral harmonic.
         // Center first so a large DC bias cannot leak through the quadrature.
         let offset = *self.offset.get_or_insert_with(|| signal(u));
-        for u in [u, step.middle.max(u), 1.] {
+        for u in [u, step.middle.clamp(u, hi), hi] {
             let centered = signal(u) - offset;
             self.minimum = self.minimum.min(centered);
             self.maximum = self.maximum.max(centered);
@@ -251,14 +270,14 @@ impl Reading {
             signal(1.) - offset,
             step.middle,
         );
-        let (y0, y1) = (signal(u) - offset, signal(1.) - offset);
-        let width = (step.end - left) / self.span;
+        let (y0, y1) = (signal(u) - offset, signal(hi) - offset);
+        let width = (end - left) / self.span;
         let phase = (left - self.start) / self.span;
         // Slopes of the dense polynomial times the clipped interval length.
-        let dy0 = (1. - u) * (2. * poly.a * u + poly.b);
-        let dy1 = (1. - u) * (2. * poly.a + poly.b);
+        let dy0 = (hi - u) * (2. * poly.a * u + poly.b);
+        let dy1 = (hi - u) * (2. * poly.a * hi + poly.b);
         let left_root = unit(-TAU * phase);
-        let right_root = unit(-TAU * ((step.end - self.start) / self.span));
+        let right_root = unit(-TAU * ((end - self.start) / self.span));
         let integral = |k: usize, l: Z, r: Z| {
             // Hermite quadrature of y exp(-i wt), including the phase
             // derivative at both ends.
@@ -289,7 +308,7 @@ impl Reading {
                     let t = self.span.mul_add(fraction, self.start);
                     // The next interval owns its left endpoint. At a jump
                     // this selects the right limit for a coincident FFT bin.
-                    if t >= step.end {
+                    if t >= end {
                         break;
                     }
                     samples.push(Z::new(signal((t - step.start) / h) - offset, 0.));
@@ -299,6 +318,15 @@ impl Reading {
     }
 
     pub fn finish(self, sim: &mut Simulator, initial: &SimSnapshot) -> Result<Spectrum> {
+        self.project(Some((sim, initial)))
+    }
+
+    pub fn finish_committed(self) -> Result<Spectrum> {
+        // An independent analog replay would omit the digital feedback.
+        self.project(None)
+    }
+
+    fn project(self, replay: Option<(&mut Simulator, &SimSnapshot)>) -> Result<Spectrum> {
         let mut bins = match self.projection {
             Projection::Hermite(bins) => bins,
             Projection::Fft {
@@ -327,7 +355,9 @@ impl Reading {
         // sources were frozen. Use the observed trajectory for noisy runs.
         let dense = self.dense.sum * 2.;
         let mut excursion = self.maximum.max(-self.minimum);
-        if sim.config.noise_fmax.is_none() && excursion > 0. && dense.abs() <= 1e-6 * excursion {
+        if let Some((sim, initial)) = replay.filter(|(sim, _)| {
+            sim.config.noise_fmax.is_none() && excursion > 0. && dense.abs() <= 1e-6 * excursion
+        }) {
             let count = grid_length(
                 &sim.circuit,
                 self.harmonics,
@@ -365,7 +395,12 @@ impl Reading {
                 excursion = self.maximum * 0.5 - self.minimum * 0.5;
             }
         }
-        Spectrum::projected(self.label, self.hz, bins, excursion)
+        let spectrum = Spectrum::projected(self.label, self.hz, bins, excursion)?;
+        // A flat trace cannot satisfy a transient Fourier measurement.
+        if excursion == 0. {
+            spectrum.require_thd()?;
+        }
+        Ok(spectrum)
     }
 }
 
@@ -440,6 +475,7 @@ fn sampled_fundamental(
     Ok(bin.sum * (2. / count as f64))
 }
 
+#[derive(Debug, PartialEq)]
 pub(super) struct Spectrum {
     pub label: String,
     pub hz: f64,
@@ -472,7 +508,6 @@ impl Spectrum {
         if bins.len() < 2 {
             return Err("Fourier projection requires DC and a fundamental bin".into());
         }
-        // Only a missing carrier in a finite, varying signal may yield null THD.
         if hz <= 0. || !(hz * (bins.len() - 1) as f64).is_finite() {
             return Err("invalid Fourier frequency range".into());
         }
@@ -481,16 +516,9 @@ impl Spectrum {
         }
         let fundamental = bins[1].abs();
         let distortion = bins[2..].iter().fold(0_f64, |norm, z| norm.hypot(z.abs()));
-        // A flat trace has no AC spectrum. Otherwise retain all harmonics
-        // even when H1 is too small to define a distortion ratio.
+        // A missing carrier leaves THD undefined. Full HB/PSS spectra still
+        // have valid bins, including the DC bin of a constant supply.
         let undefined = !Self::resolved_carrier(fundamental, excursion);
-        if undefined && excursion == 0. {
-            return Err(format!(
-                "undefined THD for {} at {} Hz: zero fundamental or below numerical resolution",
-                label, hz
-            )
-            .into());
-        }
         let thd = if undefined {
             f64::NAN
         } else {
@@ -515,6 +543,31 @@ impl Spectrum {
             };
             (k, k as f64 * self.hz, amplitude, phase)
         })
+    }
+
+    pub fn report(&self, json: bool) -> Result<Option<String>> {
+        let mut out = std::io::stderr().lock();
+        writeln!(
+            out,
+            ".four {} at {} Hz, THD = {:.10}%",
+            self.label, self.hz, self.thd
+        )?;
+        let mut harmonics = Vec::new();
+        for (k, hz, amplitude, phase) in self.harmonics() {
+            writeln!(out, "  {k} {hz:e} Hz  {amplitude:e}  {phase:e} deg")?;
+            if json {
+                harmonics.push(format!(r#"{{"harmonic":{k},"frequency_hz":{hz},"amplitude":{amplitude},"phase_deg":{phase}}}"#));
+            }
+        }
+        Ok(json.then(|| {
+            format!(
+                r#"{{"probe":{},"fundamental_hz":{},"thd_percent":{},"harmonics":[{}]}}"#,
+                crate::quoted(&self.label),
+                self.hz,
+                crate::json_number(Some(self.thd)),
+                harmonics.join(",")
+            )
+        }))
     }
 }
 

@@ -50,6 +50,58 @@ struct Experiment<'a> {
     step: f64,
 }
 
+// On a long tone replay a crossing can round back to the accepted time.
+// Re-projecting on the old side of the guard then restores the old contact
+// on every retry. Only take a zero-time jump if the outgoing rate confirms
+// both direction and a crossing within one representable time increment.
+fn tone_step(sim: &mut Simulator, stop: f64) -> crate::Result<crate::DenseStep> {
+    let failure = match sim.step(stop) {
+        Ok((step, _)) => return Ok(step),
+        Err(crate::api::AmsError::ProtocolViolation(msg))
+            if sim.event_shooting && msg == "transient landing iteration limit" =>
+        {
+            msg
+        }
+        Err(e) => return Err(e),
+    };
+    let rates = sim.circuit.startup_rates(sim.time, &sim.x)?;
+    let ulp = sim.time.next_up() - sim.time;
+    let mut contacts = Vec::new();
+    for (i, sw) in sim.circuit.switches.iter().enumerate() {
+        let Some((p, n)) = sw.discrete_control() else {
+            continue;
+        };
+        let slope = crate::voltage(&rates, p) - crate::voltage(&rates, n);
+        let control = sim.voltage(p) - sim.voltage(n);
+        let level = sw.threshold + if sw.on { -sw.hysteresis } else { sw.hysteresis };
+        let resolution = slope.abs() * ulp;
+        if slope.is_finite()
+            && slope != 0.
+            && (slope > 0.) != sw.on
+            && (control - level).abs() <= resolution
+        {
+            contacts.push((i, sw.hysteresis, resolution));
+        }
+    }
+    if contacts.is_empty() {
+        return Err(error(failure));
+    }
+    // Hold complementary contacts together through the charge projection,
+    // then restore their physical hysteresis for the next step.
+    let seed = sim.jump_seed()?;
+    for &(i, hysteresis, resolution) in &contacts {
+        let sw = sim.circuit.runtime_switch_mut(i);
+        sw.on = !sw.on;
+        sw.hysteresis = (hysteresis + resolution).next_up();
+    }
+    let jump = sim.jump_from(&seed);
+    for (i, hysteresis, _) in contacts {
+        sim.circuit.runtime_switch_mut(i).hysteresis = hysteresis;
+    }
+    jump?;
+    sim.step(stop).map(|(step, _)| step)
+}
+
 impl Experiment<'_> {
     fn tone(&self, row: Node, amplitude: f64) -> Result<[Z; 5]> {
         let mut sim = self.sim.replay(self.mark)?;
@@ -64,13 +116,16 @@ impl Experiment<'_> {
             stop,
         )?;
         sim.circuit.add_test_tone(row, Source::Analytic(wave));
-        sim.advance(begin)?;
+        while sim.time < begin {
+            let step = tone_step(&mut sim, begin)?;
+            sim.recycle_step(step);
+        }
         let dc = self.ports.map(|p| crate::voltage(&sim.x, p));
         let mut sums = [Z::default(); 5];
         // Three-point Gauss integration of the dense output. Each step
         // ends at the left limit, including on an instantaneous jump.
         while sim.time < stop {
-            let (step, _) = sim.step(stop)?;
+            let step = tone_step(&mut sim, stop)?;
             let h = step.end - step.start;
             for (u, w) in [
                 (0.1127016653792583, 5.),

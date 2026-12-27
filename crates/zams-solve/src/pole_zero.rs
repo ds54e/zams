@@ -143,7 +143,14 @@ impl Circuit {
             };
             result.gain = (gain.is_finite() && gain != 0.).then_some(gain);
 
-            let grid = result.check_grid();
+            let samples = result.check_grid(|s| {
+                if constant {
+                    Z::new(gain, 0.)
+                } else {
+                    result.evaluate(s, sign, log_gain)
+                }
+            });
+            let grid = samples.map(|(hz, _)| hz);
             // Independent XF solves on the original (undeflated) stamps. Reuse
             // the operating point and symbolic analysis, including XF rounding.
             let xf = matrix.parallel_sweep(&grid, workers, |hz, lu, work| {
@@ -162,13 +169,7 @@ impl Circuit {
                 Ok(reference)
             })?;
             let mut worst = 0_f64;
-            for (hz, reference) in grid.into_iter().zip(xf) {
-                let s = Z::new(0., TAU * hz);
-                let actual = if constant {
-                    Z::new(gain, 0.)
-                } else {
-                    result.evaluate(s, sign, log_gain)
-                };
+            for ((hz, actual), reference) in samples.into_iter().zip(xf) {
                 if reference == Z::default() {
                     return Err(error(format!(
                         "pole-zero XF check found zero transfer at {hz} Hz"
@@ -214,7 +215,7 @@ fn check_passive_poles(poles: &mut [Z]) -> Result<()> {
 }
 
 impl PoleZero {
-    fn check_grid(&self) -> [f64; 3] {
+    fn check_grid(&self, transfer: impl Fn(Z) -> Z) -> [(f64, Z); 3] {
         let mut scales: Vec<_> = self
             .poles
             .iter()
@@ -235,14 +236,35 @@ impl PoleZero {
         // Leave room for the upper check frequency and its conversion back
         // to radians per second even for modes near the binary64 limit.
         let mid = mid.min(f64::MAX / 4.);
-        [low.min(mid) * 0.13, mid * 0.83, mid * 3.7].map(|mut w| {
+        let sample = |mut w: f64| {
             // Avoid sampling on imaginary-axis poles and transmission nulls.
             for &scale in &scales {
                 if (w - scale).abs() < 1e-4 * scale {
                     w = 1.001 * scale;
                 }
             }
-            w / TAU
+            let hz = w / TAU;
+            (hz, transfer(Z::new(0., TAU * hz)))
+        };
+        [low.min(mid) * 0.13, mid * 0.83, mid * 3.7].map(|w| {
+            let initial = sample(w);
+            // A long cascade can attenuate an XF sample below binary64
+            // precision. Choose a nearby octave from the root product alone,
+            // before any independent solve. Keep all three error checks.
+            if !initial.1.abs().is_normal() {
+                for octave in 1..=16 {
+                    let factor = 2_f64.powi(octave);
+                    for candidate in [w / factor, w * factor] {
+                        if candidate > 0. && candidate <= f64::MAX / 2. {
+                            let point = sample(candidate);
+                            if point.1.abs().is_normal() {
+                                return point;
+                            }
+                        }
+                    }
+                }
+            }
+            initial
         })
     }
 

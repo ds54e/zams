@@ -5,7 +5,158 @@ use std::{
     fs,
     process::{Command, Output},
 };
-use zams_solve::{passive::check_sample_causality, Complex64 as C};
+use zams_solve::{
+    passive::{check_sample_causality, touchstone64::parse_touchstone, PassiveModel},
+    Complex64 as C,
+};
+
+#[test]
+fn parallel_tank_round_trip_is_causal_on_linear_grids() {
+    let dir = test_dir::create("parallel-tank");
+    fs::write(
+        dir.join("tank.sp"),
+        "parallel RLC\nP1 a 0 port=1 z0=50\nR1 a 0 300\nL1 a 0 0.436n\nC1 a 0 11p\n.end\n",
+    )
+    .unwrap();
+    for points in ["51", "101", "111", "151", "201", "401"] {
+        let sweep = |deck, out| {
+            let result = Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&dir)
+                .args([
+                    "sp",
+                    "--netlist",
+                    deck,
+                    "--start",
+                    "100k",
+                    "--stop",
+                    "20g",
+                    "--scale",
+                    "lin",
+                    "--points",
+                    points,
+                    "--touchstone",
+                    out,
+                ])
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{points}: {result:?}");
+            parse_touchstone(&fs::read_to_string(dir.join(out)).unwrap(), Some(1)).unwrap()
+        };
+        let expected = sweep("tank.sp", "tank.s1p");
+        if matches!(points, "101" | "201") {
+            // Conjugating S11 keeps its magnitude and the same narrow
+            // resonance but reverses phase. It must still be rejected.
+            let (hz, reversed): (Vec<_>, Vec<_>) = expected
+                .samples()
+                .iter()
+                .map(|row| (row.freq_hz, row.s[0].conj()))
+                .unzip();
+            let err = check_sample_causality(&hz, &reversed, 1).unwrap_err();
+            assert!(err.to_string().contains("nport_noncausal"), "{err}");
+        }
+        for policy in ["strict", "clip"] {
+            fs::write(dir.join("rb.sp"), format!("read back\nP1 a 0 port=1 z0=50\nY1 a 0 nport file=\"tank.s1p\" passivity={policy}\n.end\n")).unwrap();
+            let got = sweep("rb.sp", "rb.s1p");
+            assert_eq!(got.samples().len(), expected.samples().len());
+            for (a, b) in got.samples().iter().zip(expected.samples()) {
+                assert!((a.s[0] - b.s[0]).abs() < 1e-10, "{points}: {a:?} {b:?}");
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn mismatched_lossless_lines_fit_across_grids_and_decimal_precision() {
+    let dir = test_dir::create("lossless-line");
+    fs::write(dir.join("rb.sp"), "line\nP1 a 0 port=1 z0=50\nP2 b 0 port=2 z0=50\nY1 a 0 b 0 nport file=\"line.s2p\"\n.end\n").unwrap();
+    for (z, td, points, digits) in [
+        (75., 0.3e-9, 401, 9),
+        (75., 0.3e-9, 402, 17),
+        (25., 0.3e-9, 401, 12),
+        (100., 0.3e-9, 1000, 17),
+        (75., 1e-9, 401, 17),
+    ] {
+        // Independent ABCD conversion of the lossless two-port.
+        let samples = |f: f64| {
+            let (s, c) = (std::f64::consts::TAU * f * td).sin_cos();
+            let denom = C::new(2. * c, s * (z / 50. + 50. / z));
+            let r = C::new(0., s * (z / 50. - 50. / z)) / denom;
+            let t = C::new(2., 0.) / denom;
+            [r, t, t, r]
+        };
+        let mut text = String::from("# Hz S RI R 50\n");
+        for i in 0..points {
+            let f = 5e6 + (5e9 - 5e6) * i as f64 / (points - 1) as f64;
+            write!(text, "{f}").unwrap();
+            for v in samples(f) {
+                write!(text, " {:.*e} {:.*e}", digits - 1, v.re, digits - 1, v.im).unwrap();
+            }
+            text.push('\n');
+        }
+        fs::write(dir.join("line.s2p"), text).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&dir)
+            .args([
+                "sp",
+                "--netlist",
+                "rb.sp",
+                "--start",
+                "5meg",
+                "--stop",
+                "5g",
+                "--scale",
+                "lin",
+                "--points",
+                "113",
+                "--touchstone",
+                "rb.s2p",
+            ])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{z} {points} {digits}: {result:?}");
+        let got =
+            parse_touchstone(&fs::read_to_string(dir.join("rb.s2p")).unwrap(), Some(2)).unwrap();
+        for row in got.samples() {
+            for (&actual, expected) in row.s.iter().zip(samples(row.freq_hz)) {
+                assert!((actual - expected).abs() < 1e-8, "{z} {points}: {row:?}");
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn lossless_line_step_and_ramp_include_repeated_reflections() {
+    let rho = 0.2;
+    let td = 0.3e-9;
+    let hz: Vec<_> = (0..=200).map(|i| i as f64 * 25e6).collect();
+    let data: Vec<_> = hz
+        .iter()
+        .flat_map(|&f| {
+            let (s, c) = (-std::f64::consts::TAU * f * td).sin_cos();
+            let x = C::new(c, s);
+            let one = C::new(1., 0.);
+            let denom = one - x * x * (rho * rho);
+            let r = (one - x * x) * rho / denom;
+            let t = x * (1. - rho * rho) / denom;
+            [r, t, t, r]
+        })
+        .collect();
+    let model = PassiveModel::fit(2, &hz, &data, 0, None).unwrap();
+    let reflected = model.step_kernel(0, 0).unwrap();
+    let sent = model.step_kernel(1, 0).unwrap();
+    assert_eq!(reflected.dc_gain(), 0.);
+    assert_eq!(sent.dc_gain(), 1.);
+    assert_eq!(sent.step(0.5 * td).unwrap(), 0.);
+    assert!((sent.step(1.5 * td).unwrap() - 0.96).abs() < 1e-12);
+    assert!((sent.step(3.5 * td).unwrap() - 0.9984).abs() < 1e-12);
+    assert!((sent.pulse(3.5 * td, td).unwrap() - 0.0384).abs() < 1e-12);
+    assert!((reflected.step(2.5 * td).unwrap() - 0.008).abs() < 1e-12);
+    assert!((sent.ramp(4. * td, 2. * td).unwrap() - 0.9792).abs() < 1e-12);
+    let ramp = reflected.ramp(5. * td, 5. * td).unwrap();
+    assert!((ramp - (2. * 0.2 + 2. * 0.008 + 0.00032) / 5.).abs() < 1e-12);
+}
 
 fn import(samples: &[C], policy: &str) -> Output {
     let dir = test_dir::create("m29-import");

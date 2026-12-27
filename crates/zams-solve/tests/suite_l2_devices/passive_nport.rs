@@ -67,6 +67,29 @@ fn positive_frequency_fit_and_loaded_ac_for_every_port_count() -> Result<()> {
 }
 
 #[test]
+fn flat_scattering_roundoff_does_not_create_a_transient_delay() -> Result<()> {
+    let hz = [1e7, 1e9, 2e9, 3e9, 4e9, 5e9];
+    let samples = [1e-18, -4e-18, 8e-16, -1e-16, 2e-16, -1e-15].map(|im| C::new(1. / 3., im));
+    let flat = PassiveModel::fit(1, &hz, &samples, 0, None)?;
+    assert_eq!(flat.delays(), &[0.]);
+    assert!((flat.scattering(0.)[0].re - 1. / 3.).abs() < 1e-14);
+
+    // Supplied reference planes are authoritative even below the fit tolerance.
+    let given = PassiveModel::fit(1, &hz, &samples, 0, Some(&[1e-26]))?;
+    assert_eq!(given.delays(), &[1e-26]);
+
+    // A real, short delay is measurable via the round trip in S11.
+    let delay = 1e-16;
+    let shifted = hz.map(|f| {
+        let (s, c) = (-2. * std::f64::consts::TAU * f * delay).sin_cos();
+        C::new(c / 3., s / 3.)
+    });
+    let fit = PassiveModel::fit(1, &hz, &shifted, 0, None)?;
+    assert!((fit.delays()[0] / delay - 1.).abs() < 1e-10);
+    Ok(())
+}
+
+#[test]
 fn explicit_dc_checks_imaginary_scattering_amplitude_by_port_pair() -> Result<()> {
     let hz = [0., 1.];
     let mut data = [C::new(0.1, 0.); 8];

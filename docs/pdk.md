@@ -183,6 +183,15 @@ omits the poly thermal noise that Zams includes.
 
 ## Qualification
 
+`zams pdk check-bin` compares the drain transconductance and selected charge
+rows just below and above a length or width boundary. Supply terminal voltages
+with `--bias d=1,g=0.8,s=0,b=0`. Omitted terminals default to zero. Zams
+solves for unpinned internal electrical nodes and includes their response to
+the gate voltage in the terminal transconductance. This can differ from the
+intrinsic `gm` reported by `op --devices` when the model includes series
+resistance. An explicit internal bias pins that node. Use `--drain di` to
+probe an intrinsic drain named `di`.
+
 The v0.12.0 three-PDK comparison passed **720/720** with zero skips against pinned ngspice-47 and 0 ULP between 1T and 4T. It measures simulator agreement. It provides no measured silicon or foundry sign-off.
 
 - [450 primitive cases](../crates/zams-cli/tests/suite_l7_v012/v012_pdk_matrix.rs) cover ten benches per kit × five process corners × −40, 27 and 125 °C. Supplies are 1.8 V, 3.3 V and 1.2 V respectively for SKY130, GF180MCU and SG13G2. [270 design cases](../crates/zams-cli/tests/suite_l7_v012/v012_public_designs.rs) complete the comparison.

@@ -192,7 +192,7 @@ fn resolve_includes(
     let mut conditions = front::MixedConditions::default();
     for line in lines {
         let (cmd, args) = cards::split(&line.text);
-        match conditions.select(&cards::lowercase(cmd), args, true)? {
+        match conditions.select(&cards::lowercase(cmd), args)? {
             front::MixedCard::Skip => continue,
             front::MixedCard::StartGuard => {
                 return Err(front::located(&line, "yield requires constant .if conditions").into());

@@ -12,6 +12,9 @@ pub(super) const SCALES: [f64; 3] = [2., 3., 4.];
 pub(super) struct Sampling {
     pub proposal: Proposal,
     pub scaled: bool,
+    // The importance sampler needs the joint event. Corner searches
+    // instead validate their own single metric in Surface::metric.
+    required: Vec<usize>,
     pub(super) sites: DrawSites,
     pub(super) keys: Vec<u64>,
     lower: Option<Vec<Vec<f64>>>,
@@ -56,6 +59,7 @@ impl Point<'_> {
         scaled: bool,
     ) -> Result<()> {
         let mut sampling = self.distribution(seed, scaled)?;
+        sampling.required = limits.iter().map(|limit| limit.axis().0).collect();
         let mut proposal = Proposal::new(seed, sampling.keys.len());
         if sampling.unsupported() {
             proposal.veto = Some(Reason::UnsupportedDistribution);
@@ -146,6 +150,7 @@ impl Point<'_> {
         };
         Ok(Sampling {
             proposal: Proposal::new(seed, keys.len()),
+            required: Vec::new(),
             keys,
             sites,
             lower,
@@ -200,9 +205,10 @@ impl Point<'_> {
         if ledger.sites() != sampling.sites {
             return Err("draw changed active sites or correlation".into());
         }
-        if trial
-            .metric_bits
+        if sampling
+            .required
             .iter()
+            .filter_map(|&column| trial.metric_bits.get(column))
             .any(|b| !f64::from_bits(*b).is_finite())
         {
             return Err("unresolved or non-finite scalar".into());

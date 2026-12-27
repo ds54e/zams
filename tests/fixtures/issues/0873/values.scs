@@ -1,0 +1,11 @@
+simulator lang=spectre
+drive (in 0) vsource dc=0
+supply (vdd 0) vsource dc=1
+simulator lang=spice
+S1 vdd out in 0 gate
+.model gate sw(ron=1 roff=1e9 vt=0.5 vh=0.2)
+R1 out 0 1k
+simulator lang=spectre
+sw sweep dev=drive param=dc values=[1 0.75 0.5 0.25 0] {
+bias dc
+}

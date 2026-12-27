@@ -625,6 +625,7 @@ impl Params {
             if value.trim().is_empty() {
                 return Err(format!("empty Spectre {key}").into());
             }
+            zams_solve::SpiceTemplate::unescape_spectre_names(value);
             if matches!(key, "input" | "iprobe" | "oprobe") {
                 crate::deck::probe::validate_name(value.trim(), key)?;
             }
@@ -679,6 +680,13 @@ impl Params {
             self.expr(key)
         } else {
             Ok(default.into())
+        }
+    }
+    pub(super) fn multiplier(&mut self) -> Result<String> {
+        if self.contains("m") {
+            Ok(format!(" m={}", self.expr("m")?))
+        } else {
+            Ok(String::new())
         }
     }
     fn pac_phasor(&mut self) -> Result<Option<String>> {
@@ -1008,7 +1016,7 @@ impl Declarations {
                     openings.push((name, &line.origin));
                     if line.spice {
                         crate::front::validate_subckt(args).map_err(at)?;
-                    } else if !super::parameters::valid_name(name) {
+                    } else if !zams_solve::SpiceTemplate::spectre_circuit_name(name) {
                         return Err(format!(
                             "{}: invalid Spectre subckt name {name:?}",
                             line.origin
@@ -1121,7 +1129,7 @@ impl Declarations {
                 _ => {
                     let mut bare = false;
                     let sweep = if line.spice {
-                        matches!(keyword.as_str(), "dc" | ".dc")
+                        keyword == ".dc"
                     } else if let [_, "dc", args @ ..] = words.as_slice() {
                         bare = super::parameter_fields(args).map_err(at)?.is_empty();
                         // An annotation-only operating point can accompany a sweep.
@@ -1156,7 +1164,7 @@ impl Declarations {
                     if !cells_only {
                         check_ground(n).map_err(at)?;
                     }
-                    if !super::parameters::valid_name(n) {
+                    if !zams_solve::SpiceTemplate::spectre_circuit_name(n) {
                         return Err(
                             format!("{}: unsupported Spectre node {n:?}", line.origin).into()
                         );
@@ -1309,7 +1317,7 @@ impl Declarations {
     pub(super) fn grid_name(&mut self, analysis: &str) -> String {
         self.unique_name(format!("__zams_{analysis}_grid"))
     }
-    fn name(&mut self, name: &str, kind: char) -> String {
+    pub(super) fn name(&mut self, name: &str, kind: char) -> String {
         let name = name.to_ascii_lowercase();
         if name.starts_with(kind) {
             return name;
@@ -1640,11 +1648,11 @@ impl Declarations {
                         let name = self.name(name, 'm');
                         spice(format!(
                             "{name} {nodes} {master} {}",
-                            Params::read(rest)?.render(false)?
+                            Params::render_pairs(Params::read(rest)?.in_order(rest)?, false)?
                         ))
                     }
                     Master::Mtline => {
-                        let params = super::mtline::operands(Params::read(rest)?.0)?;
+                        let params = super::mtline::instance(Params::read(rest)?)?;
                         self.device = Some(super::Device::Mtline);
                         spice(format!("{} {nodes} {master}{params}", self.name(name, 'n')))
                     }
@@ -2050,6 +2058,34 @@ impl Declarations {
             }
             [name, group, master, rest @ ..] if group.starts_with('(') && group.ends_with(')') => {
                 let pins = &group[1..group.len() - 1];
+                if *master == "relay" && !self.declared(index, master) {
+                    if pins.split_whitespace().count() != 4 {
+                        return Err("expected four relay pins".into());
+                    }
+                    let mut p = Params::read(rest)?;
+                    let mut get =
+                        |key, default| p.0.remove(key).map_or(Ok(default), |s| number(&s));
+                    let lo = get("vt1", 0.)?;
+                    let hi = get("vt2", lo + 1.)?;
+                    let open = get("ropen", f64::INFINITY)?;
+                    let closed = get("rclosed", 1.)?;
+                    let m = p.multiplier()?;
+                    p.finish()?;
+                    if lo == hi || open <= 0. || closed <= 0. {
+                        return Err("invalid relay thresholds or resistances".into());
+                    }
+                    // Retain the contact values and let native hierarchy
+                    // binding qualify all four pins and the instance name.
+                    let tag = self.grid_name("relay");
+                    self.grid_card = Some(format!(".model {tag} __cli_relay"));
+                    self.device = Some(super::Device::Relay {
+                        lo,
+                        hi,
+                        open,
+                        closed,
+                    });
+                    return spice(format!("{} {pins} {tag}{m}", self.name(name, 'n')));
+                }
                 if matches!(*master, "svcvs" | "svccs") {
                     let pins: Vec<_> = pin_names(pins).collect();
                     if pins.len() != 4 {
@@ -2072,11 +2108,7 @@ impl Declarations {
                         };
                         let value = params.expr(key)?;
                         let ic = params.expr("ic")?;
-                        let m = if params.contains("m") {
-                            format!(" m={}", params.expr("m")?)
-                        } else {
-                            String::new()
-                        };
+                        let m = params.multiplier()?;
                         params.finish()?;
                         return spice(format!(
                             "{} {pins} {value} ic={ic}{m}",
@@ -2106,7 +2138,7 @@ impl Declarations {
                 if *master == "mtline" {
                     let model = self.grid_name("mtline");
                     self.grid_card = Some(format!(".model {model} __cli_mtline"));
-                    let params = super::mtline::operands(Params::read(rest)?.0)?;
+                    let params = super::mtline::instance(Params::read(rest)?)?;
                     self.device = Some(super::Device::Mtline);
                     return spice(format!("{} {pins} {model}{params}", self.name(name, 'n')));
                 }
@@ -2130,8 +2162,12 @@ impl Declarations {
                     } else {
                         format!("TD={}", params.expr("td")?)
                     };
+                    let m = params.multiplier()?;
                     params.finish()?;
-                    return spice(format!("{} {pins} Z0={z0} {length}", self.name(name, 't')));
+                    return spice(format!(
+                        "{} {pins} Z0={z0} {length}{m}",
+                        self.name(name, 't')
+                    ));
                 }
                 if *master == "port" {
                     if pins.split_whitespace().count() != 2 {
@@ -2169,8 +2205,8 @@ impl Declarations {
                         p.0.get("type").map(String::as_str),
                         Some("sine" | "pulse" | "pwl" | "pwlfile" | "prbs")
                     );
-                let multiplier = if *master == "isource" && p.contains("m") {
-                    format!(" m={}", p.expr("m")?)
+                let multiplier = if *master == "isource" {
+                    p.multiplier()?
                 } else {
                     String::new()
                 };
@@ -2270,55 +2306,39 @@ impl Declarations {
     }
 }
 
-pub(super) fn behavior(text: &str, declared: impl Fn(&str) -> bool) -> Result<Option<String>> {
-    if !text.contains("bsource") && !text.contains("relay") {
+pub(super) fn behavior(
+    text: &str,
+    lower: impl FnOnce(&str, &str) -> Option<String>,
+) -> Result<Option<String>> {
+    if !text.contains("bsource") {
         return Ok(None);
     }
     let words = tokens(text)?;
-    let [name, group, master @ ("bsource" | "relay"), rest @ ..] = words.as_slice() else {
+    let [name, group, "bsource", rest @ ..] = words.as_slice() else {
         return Ok(None);
     };
-    if declared(master) {
+    let Some(name) = lower(name, "bsource") else {
         return Ok(None);
-    }
+    };
     let pins = group
         .trim_matches(['(', ')'])
         .split_whitespace()
         .collect::<Vec<_>>();
     let mut p = Params::read(rest)?;
-    let name = if name.starts_with(['b', 'B']) {
-        name.to_string()
+    let m = if p.contains("i") {
+        p.multiplier()?
     } else {
-        format!("B{name}")
+        String::new()
     };
-    let card = match (master.to_owned(), pins.as_slice()) {
-        ("bsource", [a, b]) => {
-            let kind = if p.contains("v") { "v" } else { "i" };
-            let expr = p.raw(kind)?;
-            let (expr, _) = behavior_expression(expr.trim_matches(['"', '\'', '{', '}']))?;
-            format!("{name} {a} {b} {kind}={{{expr}}}")
-        }
-        ("relay", [a, b, c, d]) => {
-            let mut get = |key, default| p.0.remove(key).map_or(Ok(default), |s| number(&s));
-            let lo = get("vt1", 0.)?;
-            let hi = get("vt2", lo + 1.)?;
-            let open = get("ropen", f64::INFINITY)?;
-            let closed = get("rclosed", 1.)?;
-            if lo == hi || open <= 0. || closed <= 0. {
-                return Err("invalid relay thresholds or resistances".into());
-            }
-            // Cubic conductance with zero derivative on both plateaus.
-            let x = format!("min(1,max(0,(v({c},{d})-({lo}))/({})))", hi - lo);
-            format!(
-                "{name} {a} {b} i={{v({a},{b})*({}+({})*({x})*({x})*(3-2*({x})))}}",
-                open.recip(),
-                closed.recip() - open.recip()
-            )
-        }
-        _ => return Err("expected two bsource pins or four relay pins".into()),
+    let [a, b] = pins.as_slice() else {
+        return Err("expected two bsource pins".into());
     };
+    let kind = if p.contains("v") { "v" } else { "i" };
+    let expr = p.raw(kind)?;
+    let (expr, _) = behavior_expression(expr.trim_matches(['"', '\'', '{', '}']))?;
+    let card = format!("{name} {a} {b} {kind}={{{expr}}}");
     p.finish()?;
-    Ok(Some(card))
+    Ok(Some(format!("{card}{m}")))
 }
 
 fn prbs(p: &mut Params) -> Result<String> {
@@ -2429,7 +2449,10 @@ Rload (3 0) resistor r=1",
         let point = circuit.operating_point(None, None, &zams_solve::linear::Backend::Auto)?;
         assert_eq!(point[circuit.node("2").unwrap().0], 6.);
         assert_eq!(point[circuit.node("3").unwrap().0], 3e6);
-        let card = behavior("b3 (4 0) bsource v={I(1M)*1M+V(!a)**2}", |_| false)?.unwrap();
+        let card = behavior("b3 (4 0) bsource v={I(1M)*1M+V(!a)**2}", |name, _| {
+            Some(name.into())
+        })?
+        .unwrap();
         assert_eq!(card, "b3 4 0 v={I(1M)*1e6+V(!a)**(2e0)}");
         Ok(())
     }

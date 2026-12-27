@@ -16,6 +16,11 @@ pub(super) fn normalize_losses(params: &mut BTreeMap<String, String>) -> Result<
     Ok(())
 }
 
+pub(super) fn instance(mut params: super::front::Params) -> Result<String> {
+    let m = params.multiplier()?;
+    Ok(format!("{}{m}", operands(params.0)?))
+}
+
 pub(super) fn operands(mut params: BTreeMap<String, String>) -> Result<String> {
     normalize_losses(&mut params)?;
     let mut text = String::new();
@@ -58,6 +63,9 @@ pub(super) fn bind(
         .or_else(|| instance.get("m"))
         .copied()
         .unwrap_or(1.);
+    if !multiplier.is_finite() || multiplier <= 0. {
+        return Err("instance multiplier m must be finite and positive".into());
+    }
     let length = get("len").ok_or("mtline requires len")?;
     let m = crate::mtline::dimension(get("n").unwrap_or(e.nodes.len() as f64 / 2. - 1.))?;
     if e.nodes.len() != 2 * (m + 1) {

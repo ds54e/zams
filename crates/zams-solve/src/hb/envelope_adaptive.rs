@@ -251,9 +251,9 @@ impl Circuit {
         if frame_limit == 0 || stop / opt.max_step > (frame_limit - 1) as f64 {
             return Err(budget_error());
         }
-        let mut last_drive_gain = gain.value(0.);
+        let mut last_active = 0;
         let (driven, initial, solves) =
-            self.initial_envelope(f0, k, last_drive_gain, unsupported)?;
+            self.initial_envelope(f0, k, gain.value(0.), unsupported)?;
         let system = &driven.system;
         let point = |harmonics| HarmonicBalance {
             frequency_hz: f0,
@@ -314,7 +314,7 @@ impl Circuit {
                 driven: &driven,
                 previous,
                 older: &trace.points[n.saturating_sub(1)].harmonics,
-                last_drive_gain,
+                last_carrier: &trace.points[last_active].harmonics[1],
                 history: &grids[0].charge,
                 alpha,
                 beta,
@@ -350,7 +350,7 @@ impl Circuit {
                         trace.points.push(point(x));
                         trace.work.outer_steps += 1;
                         if value != 0. {
-                            last_drive_gain = value;
+                            last_active = n + 1;
                         }
                         t = end;
                         smooth_steps = if landing { 0 } else { smooth_steps + 1 };

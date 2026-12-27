@@ -1,6 +1,42 @@
 use super::{column, Bench};
 
 #[test]
+fn icarus_parses_unused_norton_drivers_in_the_top_and_library_files() {
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "divider\nVdd vdd 0 1\nVen en 0 1\nRp pad 0 100\n.tran 10p 1n\n.end\n",
+    );
+    b.put("map.json", r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"en","node":"en"}],"io_udn":[{"port":"pad","node":"pad"}]}}}"#);
+    let head = "`timescale 1ps/1fs\nimport zams_norton_pkg::*;\n";
+    let top = "module sar(input logic en, inout norton_net pad);
+               assign pad = norton_thv(en, 1.0, 100.0); endmodule\n";
+    let other = "module unused(input logic en, inout norton_net pad);
+                 assign pad = norton_thv(en, 0.5, 50.0); endmodule\n";
+    let ee = other.replace("norton_net", "zams_norton_pkg::EEnet");
+    b.put("lib.sv", other);
+    b.put("sources.f", "lib.sv\n");
+    for (src, extra) in [
+        (format!("{head}{top}{other}"), &[][..]),
+        (format!("{head}{ee}{top}"), &[][..]),
+        (format!("{head}{top}"), &["-f", "sources.f"][..]),
+    ] {
+        b.put("dut.sv", &src);
+        let flags = [
+            "--digital-backend",
+            "icarus",
+            "--no-wave",
+            "--probe",
+            "v(pad)",
+        ];
+        let text = super::success(b.cosim("dut.sp", &[&flags[..], extra].concat()));
+        assert!(text.contains("v(pad) = 5.00000000000000000e-1"), "{text}");
+        assert_eq!(b.bytes("dut.sv"), src.as_bytes());
+        assert_eq!(b.bytes("lib.sv"), other.as_bytes());
+    }
+}
+
+#[test]
 fn raw_wire_separates_release_from_analog_readback() {
     let b = Bench::new();
     b.put(

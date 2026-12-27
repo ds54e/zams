@@ -1,0 +1,12 @@
+module res(inout electrical a,b);
+  parameter real r = 1k;
+  analog I(a,b) <+ V(a,b)/r + white_noise(4*1.380649e-23*$temperature/r, "thermal");
+endmodule
+module gm(inout electrical i,o);
+  analog I(o) <+ 2m*V(i) + white_noise(1e-22, "chan") + white_noise(3e-22, "gate");
+endmodule
+module top(inout electrical p,i,o);
+  res #(.r(1k)) r1(p,i);
+  res #(.r(9k)) r2(i,o);
+  gm g1(i,o);
+endmodule

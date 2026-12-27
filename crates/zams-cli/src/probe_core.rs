@@ -46,7 +46,7 @@ impl Probe {
                 None => name,
             }),
             Self::Current(name) => match deck {
-                Some(d) => circuit.branch(&d.current_probe_name(name)?),
+                Some(d) => circuit.branch(d.element_name(name)?),
                 None => circuit.branch(name),
             },
         }
@@ -55,24 +55,6 @@ impl Probe {
 }
 
 impl LoadedDeck {
-    // The solver accepts i(v.x1.vs) as well as i(x1.vs). The leading
-    // "v." isn't part of the instance path when resolving literal dots.
-    fn current_probe_name<'a>(&'a self, name: &'a str) -> Result<Cow<'a, str>> {
-        let direct = self.element_name(name)?;
-        // A real element with the full spelling takes precedence.
-        if direct.eq_ignore_ascii_case(name)
-            && name.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("v.x"))
-        {
-            let path = &name[2..];
-            let bound = self.element_name(path)?;
-            if !bound.eq_ignore_ascii_case(path) {
-                // Keep the prefix so the solver still requires a voltage source.
-                return Ok(Cow::Owned(format!("v.{bound}")));
-            }
-        }
-        Ok(Cow::Borrowed(direct))
-    }
-
     pub fn resolve(&self, probe: &Probe, circuit: &Circuit) -> Result<Node> {
         probe.resolve(circuit, Some(self))
     }
@@ -175,7 +157,7 @@ impl Signal {
         };
         match &mut self.probe {
             Probe::Device(_) => return Err("device vectors require .save".into()),
-            Probe::Current(name) => *name = deck.current_probe_name(name)?.into_owned(),
+            Probe::Current(name) => *name = deck.element_name(name)?.to_owned(),
             Probe::Voltage(name) => bind_node(name)?,
         }
         if let Some(n) = &mut self.negative {
@@ -369,7 +351,7 @@ pub(super) fn pulse_reset_sample<'a>(
 // cannot bound interpolation error, so project all rows together.
 pub(crate) enum PrintSample<'a> {
     State(Cow<'a, [f64]>),
-    Dense(&'a DenseStep, f64, f64),
+    Dense(&'a DenseStep, f64, f64, &'a [bool]),
 }
 
 impl<'a> PrintSample<'a> {
@@ -412,14 +394,16 @@ impl<'a> PrintSample<'a> {
             step,
             (time - step.start) / (step.end - step.start),
             time,
+            sim.circuit.algebraic_osdi_pins(),
         ))
     }
 
     pub(crate) fn node(&self, n: Node, drive: Option<(&VoltageDrive, &mut Vec<f64>)>) -> f64 {
         match self {
             Self::State(x) => zams_solve::voltage(x, n),
-            Self::Dense(step, u, time) => match drive {
+            Self::Dense(step, u, time, pins) => match drive {
                 Some((law, inputs)) => law.sample(step, *u, *time, inputs),
+                None if pins.get(n.0) == Some(&true) => step.bounded_node_at(n, *u),
                 None => step.node_at(n, *u),
             },
         }
@@ -682,12 +666,12 @@ impl WindowIntegral {
 #[derive(Clone, Copy)]
 pub(crate) enum ArcKind {
     Ordinary,
-    Dc,
+    DcOrTran,
 }
 
-// Allow a few rounding steps in a solved DC point. An absolute tolerance
+// Allow a few rounding steps in a DC or transient sample. An absolute tolerance
 // would erase small signals and a relative tolerance can underflow near zero.
-pub(crate) fn dc_equal(value: f64, level: f64) -> bool {
+pub(crate) fn level_equal(value: f64, level: f64) -> bool {
     value == level
         || (value.is_finite()
             && level.is_finite()
@@ -769,13 +753,13 @@ impl SignalArc {
 
     pub(crate) fn edge_level(self, level: f64) -> Option<f64> {
         match self.kind {
-            ArcKind::Dc => {
+            ArcKind::DcOrTran => {
                 // Count arrival at a plateau, never departure or chatter
                 // within it. Use the actual endpoint for both axes of FIND.
-                if !self.x.is_finite() || !self.y.is_finite() || dc_equal(self.x, level) {
+                if !self.x.is_finite() || !self.y.is_finite() || level_equal(self.x, level) {
                     return None;
                 }
-                Some(if dc_equal(self.y, level) {
+                Some(if level_equal(self.y, level) {
                     self.y
                 } else {
                     level

@@ -71,10 +71,7 @@ impl Timeline {
         let facts = self.physical_facts();
         let limit = self.natural_step_limit(from);
         let (dense, events) = Self::observed_step(&self.bindings, &mut self.sim, limit)?;
-        let at = self.physical(self.sim.time)?;
-        if at <= from {
-            return Err(error("step smaller than fixed-point resolution"));
-        }
+        let at = self.mesh_end(from, &dense)?;
         Ok(Ahead {
             from,
             at,

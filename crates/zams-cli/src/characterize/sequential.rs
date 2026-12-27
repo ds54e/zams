@@ -5,6 +5,8 @@ use super::{
 };
 use zams_solve::{linear::Backend, voltage, Circuit, Source};
 
+pub(super) const LEAKAGE_LOAD: f64 = 1e-15;
+
 fn step(b: &Bench, ramp: f64) -> f64 {
     let divisions = if b.cell.name == "DFF" { 40. } else { 20. };
     b.spec.step.min(ramp / divisions)
@@ -28,7 +30,7 @@ pub fn condition(b: &Bench, mask: usize, q: bool, ramp: f64) -> ([Source; 2], Wi
     };
     let w = Window {
         start: 2.25 * period,
-        energy_from: 2.25 * period,
+        measure_from: 2.25 * period,
         mid,
         stop: mid + ramp / 2. + b.spec.settle,
         step: step(b, ramp),
@@ -40,12 +42,13 @@ pub fn condition(b: &Bench, mask: usize, q: bool, ramp: f64) -> ([Source; 2], Wi
 pub fn settled(b: &mut Bench, mask: usize, q: bool) -> Result<(Circuit, Vec<f64>)> {
     let v = b.spec.rails[0];
     let (inputs, w) = condition(b, mask, q, 40e-12);
-    let c = b.circuit(v, &inputs, Fixture::Load(1e-15))?;
+    let c = b.circuit(v, &inputs, Fixture::Load(LEAKAGE_LOAD))?;
     let out = c.node("q").unwrap();
     let mut sim = b.simulator(c, w.step)?;
     sim.advance(w.stop)?;
     sim.finish_transient()?;
     // Remove displacement current without losing the selected stable branch.
+    sim.circuit.set_implicit_ptc(true);
     let x = sim
         .circuit
         .operating_point_at(sim.time, Some(&sim.x), None, &Backend::Sparse)?;
@@ -71,14 +74,19 @@ pub struct Capture {
 impl Capture {
     // First open the slave with opposite data. Even a perfectly symmetric
     // latch at its metastable DC solution is then initialized electrically.
-    fn trial(self, b: &mut Bench, probe: Option<(bool, i64)>) -> Result<(Trace, Window)> {
+    fn trial(
+        self,
+        b: &mut Bench,
+        probe: Option<(bool, i64)>,
+        settle: f64,
+    ) -> Result<(Trace, Window)> {
         let s = b.spec;
         let v = s.rails[0];
         let dr = s.ramp(self.data);
         let cr = s.ramp(self.clock);
         let period = (dr.max(cr) * 4.).max(s.settle * 0.5);
         let latch = b.cell.name == "LATCH";
-        let target = period * 4.;
+        let target = period * 4. + settle;
         let mut clk = b.edge(period, cr, v, true);
         clk.extend(b.edge(2. * period, cr, v, false));
         let mut d = b.edge(3. * period, dr, v, self.rise);
@@ -96,7 +104,8 @@ impl Capture {
         clk.extend(b.edge(target, cr, v, !latch || probe.is_none()));
         let window = Window {
             start: 2.25 * period,
-            energy_from: 3.5 * period,
+            // Exclude feedthrough from the data edge at three periods.
+            measure_from: 3.5 * period + settle,
             mid: target,
             stop: target + period + s.settle,
             step: step(b, cr.min(dr)),
@@ -111,8 +120,8 @@ impl Capture {
         Ok((trace, window))
     }
 
-    pub fn clock_arc(self, b: &mut Bench) -> Result<(Trace, Window)> {
-        let (mut t, w) = self.trial(b, None)?;
+    pub fn clock_arc(self, b: &mut Bench, settle: f64) -> Result<(Trace, Window)> {
+        let (mut t, w) = self.trial(b, None, settle)?;
         t.output.retain(|p| p.0 >= w.start);
         t.current.retain(|p| p.0 >= w.start);
         if !capture(&t.output, b.spec.rails[0], self.rise, w.mid, f64::INFINITY) {
@@ -122,14 +131,14 @@ impl Capture {
     }
 
     pub fn constraints(self, b: &mut Bench) -> Result<[i64; 2]> {
-        let (reference, w) = self.clock_arc(b)?;
+        let (reference, w) = self.clock_arc(b, 0.)?;
         let v = b.spec.rails[0];
         let c2q = crossing(&reference.output, v / 2., self.rise).unwrap() - w.mid;
         let safe = (w.mid / 8. * 1e15).floor() as i64;
         let mut edges = [0; 2];
         for (i, hold) in [false, true].into_iter().enumerate() {
             let mut probe = |tick| -> Result<bool> {
-                let (t, w) = self.trial(b, Some((hold, tick)))?;
+                let (t, w) = self.trial(b, Some((hold, tick)), 0.)?;
                 let start = t.output.partition_point(|p| p.0 < w.start);
                 Ok(capture(&t.output[start..], v, self.rise, w.mid, c2q))
             };
@@ -172,7 +181,7 @@ pub fn hidden(b: &Bench, pin: usize, before: usize, q: bool, ramp: f64) -> ([Sou
         [d, Source::Pwl(clk)],
         Window {
             start: 3.5 * p,
-            energy_from: 3.5 * p,
+            measure_from: 3.5 * p,
             mid: 4. * p,
             stop: 4. * p + ramp / 2. + b.spec.settle,
             step: step(b, ramp),
@@ -560,7 +569,7 @@ impl Capture {
             return Err("invalid DFF capture conditions".into());
         }
         let (reference, _) = sweep(spec, cell, &[()], |b, _| {
-            let (trace, w) = self.clock_arc(b)?;
+            let (trace, w) = self.clock_arc(b, 0.)?;
             let delay = crossing(&trace.output, spec.rails[0] / 2., self.rise)
                 .ok_or("missing reference Q crossing")?
                 - w.mid;
@@ -637,6 +646,95 @@ impl Capture {
 mod tests {
     use super::super::Spec;
     use super::*;
+
+    fn check_dff_leakage(issue: &str, library: Option<&std::path::Path>) -> Result<()> {
+        use super::super::{
+            engine::{sweep, Target},
+            extract,
+            power::PowerMode,
+        };
+        use std::{fs, path::Path};
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/issues")
+            .join(issue);
+        let path = dir.join("dff.toml");
+        let mut spec = Spec::parse(&fs::read_to_string(&path)?, &path, false)?;
+        let scratch = crate::Scratch::new()?;
+        if let Some(lib) = library {
+            let deck = scratch.0.join("dff.sp");
+            let src = fs::read_to_string(dir.join("dff.sp"))?;
+            fs::write(&deck, src.replace("bsim4_ecl.osdi", lib.to_str().unwrap()))?;
+            spec.deck = Some(deck);
+        }
+        let (_, wrapper) = extract::prepare(&spec, PowerMode::Legacy)?;
+        let cell = Target {
+            deck: wrapper.as_ref(),
+            ..spec.cells[0].into()
+        };
+        // At fixed D and CLK both stored bits must give distinct, balanced
+        // DC roots. Check the slave too, independent of the output driver.
+        let mut solve = |threads| -> Result<_> {
+            spec.threads = threads;
+            let jobs = [(0, false), (0, true), (1, false), (1, true)];
+            let (rows, _) = sweep(&spec, cell, &jobs, |b, &(mask, high)| {
+                let (c, x) = settled(b, mask, high)?;
+                let t = condition(b, mask, high, 40e-12).1.stop;
+                let q = voltage(&x, c.node("q").unwrap());
+                let slave = voltage(&x, c.node("s").unwrap());
+                let rail = -voltage(&x, c.branch("vrail").unwrap());
+                let target = if high { 1.8 } else { 0. };
+                // The transmission-gate cell has one inversion from S to Q.
+                let storage = if library.is_some() {
+                    target
+                } else {
+                    1.8 - target
+                };
+                assert!((q - target).abs() < 1e-7, "Q={q}");
+                assert!((slave - storage).abs() < 1e-6, "S={slave}");
+                assert!(rail > 0. && rail < 1e-7, "I={rail}");
+                for r in c.dc_residual(t, &x)? {
+                    assert!(r.abs() < 1e-10, "DC residual {r}");
+                }
+                let mut charge = 0.;
+                if mask == 0 {
+                    let capture = Capture {
+                        rise: high,
+                        data: spec.slews[0],
+                        clock: spec.slews[0],
+                        load: spec.loads[0],
+                    };
+                    let (trace, _) = capture.clock_arc(b, 0.)?;
+                    let dv = trace.output.last().unwrap().1 - trace.output[0].1;
+                    assert!(dv.abs() > 1.7 && (dv > 0.) == high);
+                    for pair in trace.current.windows(2) {
+                        let [(t0, i0), (t1, i1)] = [pair[0], pair[1]];
+                        charge += (t1 - t0) * (i0 + i1) / 2.;
+                    }
+                    let expected = capture.load * dv;
+                    assert!((charge - expected).abs() < 0.01 * expected.abs());
+                }
+                Ok([q, slave, rail, charge].map(f64::to_bits))
+            })?;
+            Ok(rows)
+        };
+        assert_eq!(solve(1)?, solve(4)?);
+        Ok(())
+    }
+
+    #[test]
+    fn issue_1308_clock_selected_osdi_state_survives_dc_release() -> Result<()> {
+        let lib = zams_cli::env_compat::osdi_dir(None)?.join("osdi/bsim4_ecl.osdi");
+        if !lib.is_file() {
+            return Ok(());
+        }
+        check_dff_leakage("1308", Some(&lib))
+    }
+
+    #[test]
+    fn issue_1328_body_resistance_gear_crosses_both_clock_edges() -> Result<()> {
+        check_dff_leakage("1328", None)
+    }
 
     fn measured(pass: bool) -> CaptureSample {
         CaptureSample {

@@ -26,7 +26,7 @@ mod loops;
 mod lti;
 mod lut;
 pub(crate) use lti::{ac_columns, fixed_grid, phasor_row};
-pub(crate) use lti::{noise_nodes, prepare_sweep};
+pub(crate) use lti::{noise_nodes, prepare_sweep, OsdiNoiseNames};
 mod mc;
 mod network_file;
 pub(super) mod op;
@@ -57,6 +57,14 @@ type Flags = BTreeMap<String, String>;
 struct RawOutput<'a> {
     path: &'a Path,
     encoding: raw::Encoding,
+}
+
+impl RawOutput<'_> {
+    fn publish(self, write: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<()> {
+        let path = crate::regular_output_path(self.path).map_err(crate::outcome::output)?;
+        write(&path).map_err(crate::outcome::output)?;
+        crate::outcome::artifact(&path, &path, true).map_err(crate::outcome::output)
+    }
 }
 
 // These builders publish a complete file. Never let independent deck
@@ -151,7 +159,8 @@ const AC_HELP: &str = "Linearize at the deck's DC operating point and solve its 
   --start HZ            First frequency (alone for a single frequency)
   --stop HZ --points N  Last frequency and total number of samples, endpoints included
   --scale lin|log       Linear or logarithmic spacing (default log)
-Without overrides, use the deck AC phasors and .ac frequency grid.";
+Without overrides, use the deck AC phasors and .ac frequency grid.
+With ngspice voltage ports and no .ac card, use the .sp grid.";
 const NOISE_HELP: &str =
     "Compute one-sided power spectra using .noise V(out[,ref]) input LIN|DEC|OCT count start stop.
   --tdnoise --probe V(out) --threshold V [--direction rising|falling|either] [--occurrence N]
@@ -181,6 +190,8 @@ const NOISE_HELP: &str =
 const STB_HELP: &str =
     "Measure directed double-injection loop gain using .stb Vprobe LIN|DEC|OCT count start stop.
   --loops              Find feedback paths and measure bidirectional Tian margins.
+                       Report the lowest phase and gain margins independently,
+                       each with its crossing frequency. Include extracted RC paths.
   --max-loops N        Limit automatic probes (default 32). Omitted loops exit 5.
   --tian               Use bidirectional gain with a manual probe.
   By default single-probe stb uses directed gain (Y12-Y21)/(Y11+Y22+2Y21).
@@ -208,6 +219,8 @@ const STB_HELP: &str =
                        report eight leading multipliers with residuals. If Arnoldi fails,
                        retry with the full spectrum through 512 unknowns.
                        --max-newton N sets the shooting iteration limit.
+  --startup SEC        Advance to the first shooting strobe for --periodic or
+                       --fra with --period (default 0). --start still selects Hz.
   --diff-probes Vp,Vn  Measure bidirectional Tian DM and CM gains (opposite mode closed).
                        Both zero-volt probes point from return to drive. For each mode,
                        T=(Y12+Y21)/(Y11+Y22) of its effective two-port. Conversion is the
@@ -228,10 +241,10 @@ HB takes one --probe v(p), v(p,n) or i(branch), --fund HZ and --harmonics K (or 
   --harmonic H,...      Distinct HB bins (default 1). Each gives normalized hN_real, hN_imag,
                        hN_mag and, for N >= 2, hN_hd_dbc relative to the fundamental.
                        HD is unresolved when the carrier is below numerical resolution.
-                       Sampling a SIN source changes its offset and preserves its tone.
+                       Sampling a SIN or Spectre type=sine source changes only its offset.
   --autonomous         Select free-running HB. Supply an HB card or --fund HZ,
-                       --harmonics K and --probe V(node). Optional --band LO,HI
-                       and --initial-amplitude V control the resonance search.
+                       --harmonics K and --probe V(node). Use --band LO,HI for the
+                       accepted frequency range and --initial-amplitude V for startup.
   --max-swing V        Maximum allowed half peak-to-peak voltage. osc_state is
                        0 ok, 1 no_start, 2 wrong_mode, 3 overdrive or 4 squegging.
                        Only state 0 contributes measurements or passes specs.
@@ -243,9 +256,12 @@ Combine --veryl with --sv or -f for mixed Veryl/SV on Celox. Filelist sources pr
 Select v(node[,ref]), d(port), r(port) with --probe. Each row includes .meas tran values, optional connect-map adc_spectrum and jitter metrics,
 and the committed trajectory and event log hashes.
 Use --digital-backend, --digital-bin, --mode, --tick, --max-step and --errpreset as in cosim.
+Named islands have independent local draws and share Spectre process variation.
+Binding cosim map checks can mark a row failed or unresolved independently of yield.
 Transient and cosim MC accept --noise-fmax, --noise-seed, --noise-flicker and --noise-scale as in sim.
 Each trial derives its noise seed from the base seed and run number. Run zero uses the base seed.
 Optionally sample a source using --source, --mean and --sigma. The DC sweep axis must be distinct.
+In tran and cosim, the draw replaces the selected waveform for the entire trial.
   --source NAME         Independent voltage or current source to vary
   --probe EXPR          v(node) or i(branch), comma-separated in op, dc, tran or ac
   --mean X --sigma S    Mean and standard deviation in volts or amperes
@@ -413,6 +429,7 @@ pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
         ),
         "xf" => (
             "Sweep unit-source gains using .xf V(out[,ref]) LIN|DEC|OCT count start stop.
+Without .xf, use the .ac frequency grid and any associated data sweep.
   --probe V(out[,ref])  Select the output voltage
   --start HZ [--stop HZ --points N --scale lin|log]  Override the frequency grid.
   --psrr VDD,VP,VN | --cmrr VP,VN   Summarize rejection in dB with --json
@@ -562,6 +579,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 "--drv-ref",
                 "--linearity-tol",
                 "--period",
+                "--startup",
                 "--method",
                 "--max-newton",
                 "--start",
@@ -917,6 +935,11 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
             return Err("--tian requires a single probe".into());
         }
         let fra = flags.contains_key("--fra");
+        if flags.contains_key("--startup")
+            && !(flags.contains_key("--periodic") || fra && flags.contains_key("--period"))
+        {
+            return Err("--startup requires --periodic or --fra with --period".into());
+        }
         if fra && (flags.contains_key("--periodic") || flags.contains_key("--loops")) {
             return Err("--fra cannot be combined with --periodic or --loops".into());
         }
@@ -1054,7 +1077,8 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
             flags.entry("--param-seed".into()).or_insert(seed);
         }
     }
-    let json = json_format(&flags)?;
+    // Only the deck form of wave four reaches the analysis table writer.
+    let json = json_format(&flags)? || (command == "four" && crate::outcome::json());
     // The Spectre deck may select noise or PXF after elaboration. Keep
     // the meters available for noise and hide them in the PXF source table.
     let possible_hb_noise = command == "hb"
@@ -1096,7 +1120,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         "tranmatch" | "four" | "fft" | "eye" => Some("tran"),
         "stbmatch" => Some("stb"),
         "envlp" => Some("envlp"),
-        "dc" | "ac" | "stb" | "sp" | "noise" | "tf" | "xf" | "pz" | "hb" => Some(command),
+        "dc" | "ac" | "stb" | "sp" | "noise" | "tf" | "xf" | "pz" | "hb" | "rf" => Some(command),
         _ => None,
     };
     crate::outcome::phase(crate::Exit::Input);
@@ -1112,7 +1136,13 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
                 .map_err(|e| crate::outcome::context(format!("--parasitics {file}"), e))?;
             let sens_rc = crate::deck::SensRc::from_network(&extraction, &mut rc).map(Into::into);
             let mut cards = crate::cards::Cards::load_with_options(
-                path, meters, analysis, false, None, false, sens_rc,
+                path,
+                meters,
+                analysis,
+                false,
+                &[],
+                false,
+                sens_rc,
             )?;
             crate::rc::stitch::substitute(&mut cards, &flags)?;
             rc.bind_ground(&extraction, &mut cards, None)?;
@@ -1124,10 +1154,29 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
             cards.inputs.insert(extraction);
             (cards, Some(rc.into()))
         } else {
-            crate::deck::load_inputs(path, &flags, meters, analysis)?
+            let inputs = crate::deck::load_inputs(path, &flags, meters, analysis)?;
+            if command == "dc"
+                && dc_override(&flags)
+                && inputs
+                    .0
+                    .spectre
+                    .iter()
+                    .any(|t| t.rows.as_ref().is_some_and(|r| r.dc_parameter))
+            {
+                // A source override replaces the entire inline scan. Bind
+                // structural guards at the nominal parameter value, which
+                // need not occur anywhere in the requested sweep.
+                let (mut nominal, rc) = crate::deck::load_inputs(path, &flags, meters, Some("op"))?;
+                nominal.analysis = Some("dc".into());
+                (nominal, rc)
+            } else {
+                inputs
+            }
         };
     cards.invocation.command = match command {
         "dc" => Some("dc"),
+        "dcmatch" => Some("dcmatch"),
+        "sens" => Some("sens"),
         "stbmatch" | "tranmatch" => Some("mismatch"),
         _ => None,
     };
@@ -1169,11 +1218,10 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         if plan.template.point_count() != 1 {
             return Err("transient noise adjoint requires a single deck point".into());
         }
-        return tdnoise::run(
-            plan.point(0, &Default::default())?,
-            &flags,
-            threads(&flags)?,
-        );
+        let deck = plan.point(0, &plan.models)?;
+        // Check the whole transient before sampling or adjusting the comparator.
+        crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
+        return tdnoise::run(deck, &flags, budget);
     }
     // Route stepped OP plots through the same ordered staging as DC.
     if command == "op" && plan.template.point_count() > 1 {
@@ -1200,12 +1248,14 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         if plan.template.point_count() != 1 {
             return Err("search requires a single deck point".into());
         }
+        let out = crate::result_output()?;
         let deck = plan.point(0, &plan.models)?;
+        crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
         crate::outcome::phase(crate::Exit::Usage);
         if flags.contains_key("--all-op") {
-            return all_op::run(&deck, &flags, dc_workers.unwrap());
+            return all_op::run(&deck, &flags, dc_workers.unwrap(), out);
         }
-        return loops::run(deck, &flags, budget);
+        return loops::run(deck, &flags, budget, out);
     }
     if flags.contains_key("--touchstone") && plan.template.point_count() != 1 {
         return Err("a Touchstone file requires a single deck point".into());
@@ -1242,7 +1292,12 @@ pub(super) fn promote_pnoise_card(deck: &mut LoadedDeck) {
 
 /// Delay and distributed channel history cannot be carried on a shooting
 /// orbit. Use the same frequency-domain fold as the HB readout for these decks.
-pub(super) fn line_pnoise(deck: &LoadedDeck, mut flags: Flags, period: f64) -> Result<()> {
+pub(super) fn line_pnoise(
+    deck: &LoadedDeck,
+    mut flags: Flags,
+    period: f64,
+    out: impl Write,
+) -> Result<()> {
     // The shooting start time has already been checked. In HB this flag
     // would request a frequency sweep and conflict with --frequency.
     flags.remove("--start");
@@ -1250,7 +1305,16 @@ pub(super) fn line_pnoise(deck: &LoadedDeck, mut flags: Flags, period: f64) -> R
     flags.insert("--fund".into(), period.recip().to_string());
     let mut table = Table::for_flags(&flags)?;
     hb::run(deck, &flags, &mut table, threads(&flags)?)?;
-    table.write(crate::outcome::stdout())
+    table.write(out)
+}
+
+fn check_control_destinations(deck: &LoadedDeck, flags: &Flags) -> Result<()> {
+    for (key, path) in flags {
+        if key.starts_with(CONTROL_DESTINATION) && deck.inputs.contains(Path::new(path)) {
+            return Err(format!(".control output would overwrite input {path}").into());
+        }
+    }
+    Ok(())
 }
 
 fn run_point(
@@ -1260,11 +1324,7 @@ fn run_point(
     table: &mut Table,
     frequency_workers: usize,
 ) -> Result<()> {
-    for (key, path) in flags {
-        if key.starts_with(CONTROL_DESTINATION) && deck.inputs.contains(Path::new(path)) {
-            return Err(format!(".control output would overwrite input {path}").into());
-        }
-    }
+    check_control_destinations(&deck, flags)?;
     if matches!(command, "four" | "fft") {
         return four_table(deck, flags, table, command == "fft");
     }
@@ -1274,6 +1334,15 @@ fn run_point(
             && deck.rf.hb_readouts.contains_key("pnoise")
         {
             promote_pnoise_card(&mut deck);
+        }
+        if !deck.rf.hb_autonomous
+            && !deck.rf.hb_readouts.contains_key("hbxf")
+            && !deck.rf.hb_readouts.contains_key("qpxf")
+            && !["--autonomous", "--sens", "--pxf", "--drive-amplitudes"]
+                .iter()
+                .any(|key| flags.contains_key(*key))
+        {
+            crate::periodic::bind_fixed_load_controls(&mut deck, flags)?;
         }
         return hb::run(&deck, flags, table, frequency_workers);
     }
@@ -1295,7 +1364,7 @@ fn run_point(
         if lti::sweep_override(flags) {
             deck.series_branch_mode = zams_solve::SeriesBranchMode::SmallSignal;
         }
-        return sens::run(&deck, flags, table, frequency_workers);
+        return sens::run(&mut deck, flags, table, frequency_workers);
     }
     if command == "tf" {
         return transfer_function(&deck, table);
@@ -1350,7 +1419,15 @@ fn run_point(
         if let Some(sweep) = &sweep {
             sweep.set_start(&mut deck)?;
         }
-        return op::table(&deck, command, flags, sweep, table, frequency_workers);
+        let circuit = dc_circuit(&deck, frequency_workers)?;
+        return op::table(
+            &deck,
+            command,
+            flags,
+            op::Bias::Solve(sweep),
+            table,
+            circuit,
+        );
     }
     unreachable!()
 }
@@ -1603,6 +1680,7 @@ pub(crate) struct Table {
     )>,
     counters: Option<PhaseCounters>,
     stb_warning: Option<String>,
+    phase_warning: Option<String>,
     fra_checks: Vec<crate::outcome::Check>,
     diagnostics: Vec<u8>,
     measurements: Vec<crate::measure::Measurements>,
@@ -1620,6 +1698,9 @@ pub(crate) struct Table {
     op_raw: Option<raw::Plots<std::io::Cursor<Vec<u8>>>>,
     mc_files: Vec<std::path::PathBuf>,
     dc_sample: Option<Box<DcSample>>,
+    // Outer and inner DC coordinates already bound by deck elaboration.
+    rebuilt_dc: [Option<f64>; 2],
+    dc_continuation: Option<Box<RebuiltDc>>,
 }
 impl Table {
     // Both RF adjoints keep the same parameter columns across their sweep.
@@ -1962,13 +2043,16 @@ impl SourceSweep {
     }
 }
 
-const NESTED_COLUMNS: [&str; 2] = ["outer_value", "inner_value"];
+pub(crate) const NESTED_COLUMNS: [&str; 2] = ["outer_value", "inner_value"];
 
-fn dc_sweep(deck: &LoadedDeck, flags: &Flags) -> Result<Option<SourceSweep>> {
-    if ["--source", "--start", "--stop", "--step"]
+fn dc_override(flags: &Flags) -> bool {
+    ["--source", "--start", "--stop", "--step"]
         .iter()
         .any(|k| flags.contains_key(*k))
-    {
+}
+
+fn dc_sweep(deck: &LoadedDeck, flags: &Flags) -> Result<Option<SourceSweep>> {
+    if dc_override(flags) {
         return SourceSweep::stepped(&DcSweep {
             source: deck.element_name(required(flags, "--source")?)?.into(),
             start: scalar(flags, "--start")?,
@@ -1977,18 +2061,10 @@ fn dc_sweep(deck: &LoadedDeck, flags: &Flags) -> Result<Option<SourceSweep>> {
         })
         .map(Some);
     }
-    if let Some(axis) = &deck.dc_values {
-        let source = axis.dc_source.as_deref().ok_or("missing DC source")?;
-        return Ok(Some(SourceSweep::Single {
-            source: deck.element_name(source)?.into(),
-            label: axis.columns[0].clone(),
-            values: axis.rows.iter().map(|row| row[0]).collect(),
-        }));
-    }
     if let Some(axis) = &deck.dc_list {
         return Ok(Some(SourceSweep::Single {
             source: axis.source.clone(),
-            label: "source_value".into(),
+            label: axis.label.clone(),
             values: axis.values.clone(),
         }));
     }
@@ -2113,7 +2189,7 @@ fn measure_dc_bias(
         let readings = crate::measure::start(&sample.specs, "dc", c)?;
         sample.values = readings
             .iter()
-            .map(|m| m.values(|n| zams_solve::voltage(x, n)))
+            .map(|m| m.values(sample.at, |n| zams_solve::voltage(x, n)))
             .collect();
         return Ok(());
     }
@@ -2224,7 +2300,7 @@ pub(crate) fn rebuild_grid(cards: &mut crate::cards::Cards) -> Result<Option<Str
         return Ok(None);
     };
     let line = &cards.lines[index];
-    let fields = crate::front::tokens(crate::cards::split(&line.text).1)?;
+    let fields = crate::front::comma_fields(crate::cards::split(&line.text).1)?;
     // Lower the outer coordinate first, preserving the original inner
     // sweep card for the plot scale and the measurement engine.
     let outer = if crate::front::mixed_dc_axes(&fields) {
@@ -2242,8 +2318,8 @@ pub(crate) fn rebuild_grid(cards: &mut crate::cards::Cards) -> Result<Option<Str
     };
     let line = &cards.lines[index];
     let args = crate::cards::split(&line.text).1;
-    let fields = crate::front::tokens(args)?;
-    let name = crate::cards::split(args).0.to_ascii_lowercase();
+    let fields = crate::front::comma_fields(args)?;
+    let name = crate::cards::positional(args).0.to_ascii_lowercase();
     if name != "temp" && !name.starts_with('r') {
         if let Some(outer) = outer {
             cards.insert_base(outer);
@@ -2284,18 +2360,240 @@ pub(crate) fn rebuild_grid(cards: &mut crate::cards::Cards) -> Result<Option<Str
     Ok(Some(name))
 }
 
+fn same_switches(a: &LoadedDeck, b: &LoadedDeck) -> bool {
+    fn switches(deck: &LoadedDeck) -> impl Iterator<Item = (char, &str, &[String], &[String])> {
+        deck.elements()
+            .iter()
+            .filter(|e| matches!(e.kind, 's' | 'w'))
+            .map(|e| {
+                (
+                    e.kind,
+                    e.name.as_str(),
+                    e.nodes.as_slice(),
+                    e.args.as_slice(),
+                )
+            })
+    }
+    switches(a).eq(switches(b))
+}
+
+impl crate::front::ParameterCurve<'_> {
+    // The row binder has already applied this value to every dependent
+    // expression. Keep the coordinate for plots without sweeping a source.
+    pub(crate) fn bind(&self, deck: &mut LoadedDeck) -> Result<()> {
+        let at = deck
+            .coordinates
+            .remove(self.axis)
+            .ok_or("missing DC coordinate")?;
+        deck.dc_list = Some(crate::deck::DcList {
+            source: self.axis.into(),
+            label: self.axis.into(),
+            values: vec![at],
+            parameter: true,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn run(
+        &self,
+        first: (&LoadedDeck, Circuit),
+        workers: usize,
+        counters: &mut Option<PhaseCounters>,
+        mut load: impl FnMut(usize) -> Result<LoadedDeck>,
+        mut emit: impl FnMut(f64, &[f64], Circuit, &LoadedDeck) -> Result<()>,
+    ) -> Result<()> {
+        let (root, mut circuit) = first;
+        let mut current = None;
+        let mut value = root.dc_list.as_ref().ok_or("missing DC parameter")?.values[0];
+        let mut guess = None;
+        let mut points = self.points.clone().skip(1);
+        loop {
+            let deck = current.as_ref().unwrap_or(root);
+            let resistances = deck.resistances(&circuit)?;
+            let x = counted_dc(&mut circuit, counters, |c| {
+                resistances.operating_point(c, 0., guess.as_deref(), None)
+            })
+            .map_err(|e| crate::outcome::execution(format!("dc {}={value}: {e}", self.axis)))?;
+            deck.check_swept_bias(&circuit, &x)?;
+            let switches = circuit.switch_state_snapshot();
+            emit(value, &x, circuit, deck)?;
+            let Some(i) = points.next() else { break };
+            let next = load(i)?;
+            value = *next
+                .coordinates
+                .get(self.axis)
+                .ok_or("missing DC coordinate")?;
+            circuit = dc_circuit(&next, workers)?;
+            // A guard may add or remove unrelated devices. The Newton
+            // vector needs the same topology, switch bits only need the
+            // same ordered switches and connections.
+            let same = deck.same_sweep_topology(&next);
+            if !switches.is_empty() && (same || same_switches(deck, &next)) {
+                circuit.seed_switch_state(&switches)?;
+            }
+            guess = (same && x.len() == circuit.initial().len()).then_some(x);
+            current = Some(next);
+        }
+        Ok(())
+    }
+
+    fn table(
+        &self,
+        mut deck: LoadedDeck,
+        flags: &Flags,
+        table: &mut Table,
+        workers: usize,
+        axes: &[String],
+        load: impl FnMut(usize) -> Result<LoadedDeck>,
+    ) -> Result<()> {
+        check_control_destinations(&deck, flags)?;
+        self.bind(&mut deck)?;
+        let c = dc_circuit(&deck, workers)?;
+        let mut readings = crate::measure::start(&deck.measures, "dc", &c)?;
+        let waveform = flags.contains_key("--probe") || !table.requests.is_empty();
+        let mut labels = Vec::new();
+        if waveform {
+            let (probes, _) =
+                table.waveform_probes(&deck, &c, flags, raw::Analysis::Dc(self.axis, None))?;
+            labels.extend(probes.iter().map(ToString::to_string));
+            table.columns(labels.iter().cloned())?;
+        }
+        let labels = labels.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut row = vec![0.; 1 + labels.len()];
+        let mut counters = table.counters.take();
+        self.run(
+            (&deck, c),
+            workers,
+            &mut counters,
+            load,
+            |at, x, c, point| {
+                for m in &mut readings {
+                    m.sample_rebuilt(&c, at, x)
+                        .map_err(crate::outcome::input_source)?;
+                }
+                if point.coordinates.contains_key(self.axis) {
+                    table.prefix = table.coordinate_prefix(axes, &point.coordinates);
+                }
+                if !waveform {
+                    return op::table(point, "dc", flags, op::Bias::Solved(x), table, c);
+                }
+                let signals = op::Signals::bind(point, &c, &[], &labels)?;
+                row[0] = at;
+                signals.sample(&c, x, &mut row[1..])?;
+                table.numeric_row(row[1..].iter().copied().map(Some));
+                if let Some(plot) = &mut table.raw {
+                    plot.row(&row)?;
+                }
+                Ok(())
+            },
+        )?;
+        table.counters = counters;
+        table.measure(&readings)
+    }
+}
+
+// A temperature or resistance sweep restamps the circuit at every bias.
+// Retain the accepted solution and settled switch bits for one curve only.
+// Conditional cards can change row and switch order even at the same size.
+#[derive(Default)]
+struct RebuiltDc {
+    solution: Vec<f64>,
+    voltages: Vec<(String, zams_solve::Node)>,
+    branches: Vec<(String, zams_solve::Node)>,
+    switches: BTreeMap<String, bool>,
+}
+
+impl RebuiltDc {
+    fn solve(
+        &mut self,
+        deck: &LoadedDeck,
+        c: &mut Circuit,
+        bias: Option<(&str, f64)>,
+        counters: &mut Option<PhaseCounters>,
+    ) -> Result<Vec<f64>> {
+        let mut initial = c.initial();
+        let same_rows = self.solution.len() == initial.len()
+            && c.named_voltages()
+                .eq(self.voltages.iter().map(|(s, n)| (s.as_str(), *n)))
+            && c.named_branches()
+                .eq(self.branches.iter().map(|(s, n)| (s.as_str(), *n)));
+        if !same_rows {
+            // New and private rows keep the freshly assembled initial values.
+            let nodes = self.voltages.iter().map(|(name, old)| (c.node(name), old));
+            let branches = self
+                .branches
+                .iter()
+                .map(|(name, old)| (c.branch(name), old));
+            for (row, &old) in nodes.chain(branches) {
+                if let Some(node) = row.filter(|&n| n != zams_solve::GROUND) {
+                    initial[node.0] = voltage(&self.solution, old);
+                }
+            }
+            self.voltages = c.named_voltages().map(|(s, n)| (s.to_owned(), n)).collect();
+            self.branches = c.named_branches().map(|(s, n)| (s.to_owned(), n)).collect();
+        }
+        let guess = if self.solution.is_empty() {
+            None
+        } else if same_rows {
+            Some(self.solution.as_slice())
+        } else {
+            Some(initial.as_slice())
+        };
+        if !self.switches.is_empty() {
+            let mut bits = c.switch_state_snapshot();
+            for (name, &on) in &self.switches {
+                if let Some(index) = c.switch_index(name) {
+                    bits[index] = on;
+                }
+            }
+            c.seed_switch_state(&bits)?;
+        }
+        let x = counted_dc(c, counters, |c| {
+            deck.resistances(c)?.operating_point(c, 0., guess, bias)
+        })?;
+        self.solution.clone_from(&x);
+        self.switches.clear();
+        let bits = c.switch_state_snapshot();
+        if !bits.is_empty() {
+            let names = deck
+                .elements()
+                .iter()
+                .filter(|e| matches!(e.kind, 's' | 'w'))
+                .map(|e| &e.name)
+                .chain(deck.extra.iter().filter_map(|(device, _)| match device {
+                    crate::devices::Extra::CurrentSwitch { name, .. } => Some(name),
+                    _ => None,
+                }));
+            for name in names {
+                if let Some(index) = c.switch_index(name) {
+                    self.switches.insert(name.clone(), bits[index]);
+                }
+            }
+        }
+        Ok(x)
+    }
+}
+
 pub(crate) fn rebuild_dc(
     plan: &DeckPlan,
     axis: &str,
     points: std::ops::Range<usize>,
+    trial: Option<u64>,
     workers: usize,
     mut emit: impl FnMut(f64, &[f64], &Circuit, &LoadedDeck) -> Result<()>,
 ) -> Result<()> {
+    let mut history = RebuiltDc::default();
     for i in points {
-        let deck = plan.point(i, &plan.models)?;
-        let value = deck.coordinates[axis];
+        let deck = match trial {
+            Some(run) => plan.point_for_run(i, run, &plan.models),
+            None => plan.point(i, &plan.models),
+        }
+        .map_err(crate::outcome::input_source)?;
+        let value = *deck.coordinates.get(axis).ok_or("missing DC coordinate")?;
         let mut c = dc_circuit(&deck, workers)?;
-        let x = dc_bias(&deck, &mut c, &mut None).map_err(|e| format!("dc {axis}={value}: {e}"))?;
+        let x = history
+            .solve(&deck, &mut c, None, &mut None)
+            .map_err(|e| format!("dc {axis}={value}: {e}"))?;
         emit(value, &x, &c, &deck)?;
     }
     Ok(())
@@ -2317,6 +2615,15 @@ fn dc_bias(
         resistances.operating_point(c, 0., None, None)
     })
     .map_err(crate::outcome::execution)
+}
+
+fn table_dc_bias(deck: &LoadedDeck, c: &mut Circuit, table: &mut Table) -> Result<Vec<f64>> {
+    match &mut table.dc_continuation {
+        Some(history) => history
+            .solve(deck, c, None, &mut table.counters)
+            .map_err(crate::outcome::execution),
+        None => dc_bias(deck, c, &mut table.counters),
+    }
 }
 
 fn dc(mut deck: LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) -> Result<()> {
@@ -2385,7 +2692,7 @@ fn dc(mut deck: LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) ->
     };
     match &sweep {
         None => {
-            let x = dc_bias(&deck, &mut c, &mut table.counters)?;
+            let x = table_dc_bias(&deck, &mut c, table)?;
             measure_dc_bias(&deck.measures, &c, &x, table)?;
             let mut row = nodes.iter().map(|n| n.voltage(&x)).collect::<Vec<_>>();
             emit(table, &mut row)
@@ -2632,6 +2939,7 @@ pub(crate) fn embedded(
             };
             *cache = table.orbit_cache.take().unwrap();
             result?;
+            table.emit_phase_warning()?;
         }
         _ => unreachable!(),
     }

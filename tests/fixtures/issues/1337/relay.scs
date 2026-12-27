@@ -1,0 +1,6 @@
+simulator lang=spectre
+V1 (in 0) vsource dc=1 mag=1
+Ra (in out) resistor r=1k
+Vc (c 0) vsource dc=2
+S1 (out 0 c 0) relay vt1=0 vt2=1 ropen=100k rclosed=100
+Co (out 0) capacitor c=10p

@@ -303,6 +303,16 @@ impl PeriodicOrbit {
     }
 }
 
+/// Offset-dependent phase response about a smooth, verified periodic orbit.
+pub struct PhaseResponse<'a> {
+    pub(crate) circuit: &'a crate::Circuit,
+    pub(crate) orbit: crate::HarmonicBalance,
+    pub(crate) decay_hz: f64,
+    pub(crate) timing: Vec<Complex64>,
+    pub(crate) charge: Vec<Vec<Complex64>>,
+    pub(crate) center: Vec<usize>,
+}
+
 mod arnoldi;
 mod krylov_schur;
 pub(crate) use arnoldi::{checked_multipliers, projected_values, Spectrum};

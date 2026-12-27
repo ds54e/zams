@@ -52,6 +52,51 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn dc_golden_round_trips_named_sweeps_and_stepped_operating_points() {
+    let dir = Fixture::new();
+    let deck = include_str!("../../../../tests/fixtures/issues/0867/divider.sp");
+    let args = [GOLDEN, &["--analysis", "dc"]].concat();
+    for (sweep, axes) in [
+        (".dc temp 0 100 50", "temp,"),
+        (".dc R1 1k 3k 1k", "r1,"),
+        (".dc R1 1k 3k 1k V1 0 1 1", "v1,r1,"),
+        (".step temp 0 100 50\n.op", "temp,"),
+        (".step R1 1k 3k 1k\n.op", "r1,"),
+        (".dc V1 0 1 0.5", "source_value,"),
+        (".op", ""),
+    ] {
+        dir.write("divider.sp", &deck.replace(".dc temp 0 100 50", sweep));
+        let output = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .arg("dc")
+            .args(DIRECT)
+            .args(["--probe", "v(out)"])
+            .current_dir(&dir.0)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{sweep} {output:?}");
+        let csv = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(csv.lines().next().unwrap(), format!("{axes}v(out)"));
+        dir.write("ref.csv", &csv);
+        for flags in [&[][..], &["--probe", "v(out)"], &["--grid-mode", "pwl"]] {
+            let text = dir.check(&[&args[..], flags].concat(), 0);
+            assert!(
+                text.starts_with("PASS divider max_abs_error=0e0V"),
+                "{sweep} {text}"
+            );
+        }
+        if axes == "v1,r1," {
+            dir.write("ref.csv", &csv.replace("r1,", "r2,"));
+            dir.check(&args, 5);
+            dir.write("ref.csv", &csv.replace("\n1,1000,", "\n2,1000,"));
+            dir.check(&args, 5);
+        } else if axes.is_empty() {
+            dir.write("ref.csv", &format!("#op,{csv}"));
+            dir.check(&args, 5);
+        }
+    }
+}
+
+#[test]
 fn half_milliamp_against_zero_fails_in_both_modes() {
     let dir = Fixture::new();
     dir.write("ref.csv", "time_s,I(Vin)\n1e-9,0\n2e-9,0\n");

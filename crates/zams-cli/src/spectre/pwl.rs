@@ -106,7 +106,7 @@ impl Files {
             }
             let diagnostic = || {
                 format!(
-                    "{}:{line}: expected a finite time/value pair with increasing nonnegative time",
+                    "{}:{line}: expected a finite time/value pair with nondecreasing nonnegative time",
                     path.display()
                 )
             };
@@ -123,7 +123,7 @@ impl Files {
             };
             let t = number(pair.0)?;
             let v = number(pair.1)?;
-            if t < 0. || points.last().is_some_and(|&(prev, _)| t <= prev) {
+            if t < 0. || points.last().is_some_and(|&(prev, _)| t < prev) {
                 return Err(diagnostic().into());
             }
             points.push((t, v));

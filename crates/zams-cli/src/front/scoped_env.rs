@@ -52,6 +52,10 @@ impl<T: Clone> ScopedEnv<T> {
         self.get(name).is_some()
     }
 
+    pub(super) fn inherited(&self, name: &str) -> Option<&T> {
+        self.0.parent.as_ref()?.get(name)
+    }
+
     pub(super) fn insert(&mut self, name: String, value: T) {
         Rc::make_mut(&mut self.0).local.insert(name, Some(value));
     }

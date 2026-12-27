@@ -68,6 +68,14 @@ impl NumericKind {
         }
     }
 
+    // Only these math functions preserve the promoted argument type.
+    pub(crate) fn math_result(self, name: &str) -> Self {
+        match name {
+            "abs" | "min" | "max" => self,
+            _ => Self::Real,
+        }
+    }
+
     pub(crate) fn unary(self, op: UnaryOp) -> Result<Self, &'static str> {
         match op {
             UnaryOp::BitNot if self != Self::Integer => {
@@ -368,16 +376,20 @@ fn fold<T: Copy + Into<Number>>(
         }
         Expr::Call { name, args, .. } => {
             let non_finite = |detail: String| invalid(format!("non-finite result — {detail}"));
-            let value = if name == "$vt" {
+            if name == "$vt" {
                 let [temperature] = args.as_slice() else {
                     return Err(invalid("$vt without a temperature is not constant".into()));
                 };
-                eval(temperature)?.value * super::eval::K_OVER_Q
+                (eval(temperature)?.value * super::eval::K_OVER_Q).into()
             } else if let Some(op) = super::BinaryMath::named(name) {
                 let [a, b] = args.as_slice() else {
                     return Err(invalid(arity(name, "two arguments", args.len())));
                 };
-                op.value(eval(a)?.value, eval(b)?.value)
+                let (a, b) = (eval(a)?, eval(b)?);
+                Number::new(
+                    op.value(a.value, b.value),
+                    a.kind.promote(b.kind).math_result(name),
+                )
             } else if name == "pow" {
                 let [a, b] = args.as_slice() else {
                     return Err(invalid(arity(name, "two arguments", args.len())));
@@ -387,21 +399,21 @@ fn fold<T: Copy + Into<Number>>(
                 if active && !value.is_finite() {
                     return Err(non_finite(power_domain_error(base, exponent)));
                 }
-                value
+                value.into()
             } else {
                 let op = Unary::math(name)
                     .ok_or_else(|| invalid("unsupported function in constant expression".into()))?;
                 let [a] = args.as_slice() else {
                     return Err(invalid(arity(name, "one argument", args.len())));
                 };
-                let x = eval(a)?.value;
-                let value = op.value(x);
+                let arg = eval(a)?;
+                let kind = arg.kind.math_result(name);
+                let value = op.for_kind(kind).value(arg.value);
                 if active && !value.is_finite() {
-                    return Err(non_finite(op.domain_error(x, value)));
+                    return Err(non_finite(op.domain_error(arg.value, value)));
                 }
-                value
-            };
-            value.into()
+                Number::new(value, kind)
+            }
         }
         Expr::Ternary {
             cond,
@@ -432,6 +444,67 @@ fn fold<T: Copy + Into<Number>>(
 mod tests {
     use super::IntegerOp;
     use crate::{compile_typed_vams, compile_vams};
+
+    #[test]
+    fn integer_math_preserves_kind_in_defaults_and_contributions() {
+        for (expr, expected) in [
+            ("max(n,2)/2", 2.),
+            ("min(n,7)/2", 2.),
+            ("abs(-n)/2", 2.),
+            ("min(-n,7)/2", -2.),
+            ("max(n,2)%2", 1.),
+            ("min(abs(-n),7)%2", 1.),
+            ("abs(-2147483648)", f64::from(i32::MIN)),
+            ("max(n,2.0)/2", 2.5),
+            ("min(7.0,n)/2", 2.5),
+            ("abs(-5.0)/2", 2.5),
+            ("hypot(3,4)/2", 2.5),
+            ("pow(n,1)/2", 2.5),
+        ] {
+            let src = format!(
+                "module m(inout electrical p);
+                 parameter integer n=5;
+                 parameter real k={expr};
+                 analog I(p) <+ k + ({expr}) * V(p); endmodule"
+            );
+            let flat = compile_vams(&src, &Default::default()).unwrap().analog_ir;
+            assert_eq!(flat.params["k"], expected, "{expr}");
+            let ir = compile_typed_vams(&src, &Default::default()).unwrap();
+            let row = &ir.evaluate(&[2.]).unwrap().branches[0];
+            assert_eq!(row.f, 3. * expected, "{expr}");
+            assert_eq!(row.df_dv, [expected], "{expr}");
+        }
+    }
+
+    #[test]
+    fn integer_math_uses_the_declared_type_of_a_runtime_variable() {
+        let src = "module m(inout electrical p);
+            integer n;
+            analog begin
+                n = V(p);
+                I(p) <+ max(abs(n),2)/2;
+                I(p) <+ min(n,7)%2;
+                I(p) <+ max(abs(n),2.0)/2;
+            end endmodule";
+        let mut opts = crate::ElaborateOptions::default();
+        opts.lint.strict_discontinuity = false;
+        let va = compile_vams(src, &opts)
+            .unwrap()
+            .analog_ir
+            .emit_openvaf_va();
+        assert!(
+            va.contains("m_$idiv0(max(") && va.contains("m_$imod0(min("),
+            "{va}"
+        );
+        let ir = compile_typed_vams(src, &opts).unwrap();
+        let rows = ir.evaluate(&[-5.]).unwrap().branches;
+        assert_eq!([rows[0].f, rows[1].f, rows[2].f], [2., -1., 2.5]);
+        let invalid = src.replace("min(n,7)%2", "min(n,7.0)%2");
+        let errors = compile_typed_vams(&invalid, &opts).unwrap_err();
+        assert!(errors[0]
+            .message
+            .contains("modulo requires integer operands"));
+    }
 
     #[test]
     fn integer_powers_and_division_use_signed_words_before_promotion() {

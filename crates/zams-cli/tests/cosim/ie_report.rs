@@ -114,6 +114,55 @@ fn v060_ie_report_json_and_amsd_agree_on_inheritance_and_boundary_order() {
 }
 
 #[test]
+fn issue_1003_receiver_delay_is_invalid_on_outputs_but_can_be_inherited() {
+    let b = Bench::new();
+    b.put("dut.sp", "driver\nVdd vdd 0 1\nR1 q 0 1k\n.tran 1p 10p");
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs\nmodule sar(input d,output q); assign q=d; endmodule",
+    );
+    let map = r#"{"schema_version":3,"structure":{
+        "settings":{"vdd":"vdd","tx_ps":2},
+        "rules":{"shared":{"tx_x_ps":3}},
+        "ports":{"d2a":[{"port":"q","node":"q","rule":"shared"}],
+                 "a2d":[{"port":"d","node":"vdd","rule":"shared"}]}}}"#;
+    let report = [
+        "cosim",
+        "--ie-report",
+        "--connect",
+        "map.json",
+        "--format",
+        "json",
+    ];
+    for field in ["tx_ps", "tx_x_ps"] {
+        for value in [0, 300] {
+            b.put(
+                "map.json",
+                &map.replacen(
+                    r#""port":"q""#,
+                    &format!(r#""port":"q","{field}":{value}"#),
+                    1,
+                ),
+            );
+            for output in [b.run(&report), b.cosim("dut.sp", &["--no-wave"])] {
+                let err = String::from_utf8_lossy(&output.stderr);
+                assert_eq!(output.status.code(), Some(3), "{err}");
+                assert!(err.contains("d2a port q") && err.contains(field), "{err}");
+            }
+        }
+    }
+    b.put("map.json", map);
+    let doc = json::parse(&success(b.run(&report)));
+    let pins = doc["boundaries"].array();
+    assert_eq!(pins[0]["kind"].string(), "L2E");
+    assert_eq!(pins[0]["tx_s"].number(), 0.);
+    assert_eq!(pins[0]["tx_x_s"].number(), 0.);
+    assert_eq!(pins[1]["kind"].string(), "E2L");
+    assert_eq!(pins[1]["tx_s"].number(), 2e-12);
+    assert_eq!(pins[1]["tx_x_s"].number(), 3e-12);
+}
+
+#[test]
 fn v060_ie_report_rejects_invalid_inherited_thresholds_before_output() {
     let b = Bench::new();
     b.put(

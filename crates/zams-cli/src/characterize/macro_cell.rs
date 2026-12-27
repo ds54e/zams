@@ -183,14 +183,12 @@ impl MacroSpec {
         deck: &LoadedDeck,
         state: usize,
         scale: f64,
-        drive: Option<(Arc, Source, f64)>,
+        drive: Option<(usize, Source)>,
+        load: Option<(usize, f64)>,
     ) -> Result<zams_solve::CircuitBuilder> {
         let mut base = deck.base.clone();
         base.options
             .insert("gmin".into(), (self.gmin * scale).to_string());
-        if let Some(t) = self.temp {
-            base.options.insert("temp".into(), t.to_string());
-        }
         let mut b = deck.builder_from(&base)?;
         for (i, (name, v)) in self.supplies.iter().enumerate() {
             let node = b
@@ -209,15 +207,13 @@ impl MacroSpec {
                 .existing_node(&p.name.to_ascii_lowercase())
                 .ok_or_else(|| Exit::Input.error(format!("missing pin {}", p.name)))?;
             if p.output {
-                if let Some((a, _, load)) = &drive {
-                    if a.output == i {
-                        b.capacitor(n, GROUND, *load);
-                    }
+                if let Some((_, value)) = load.filter(|&(output, _)| output == i) {
+                    b.capacitor(n, GROUND, value);
                 }
                 continue;
             }
             let source = match &drive {
-                Some((a, source, _)) if a.input == i => source.clone(),
+                Some((input, source)) if *input == i => source.clone(),
                 _ => Source::Dc(if self.states[state].as_bytes()[i] == b'1' {
                     self.supplies[p.rail].1
                 } else {
@@ -229,7 +225,7 @@ impl MacroSpec {
         Ok(b)
     }
     fn dc(&self, deck: &LoadedDeck, state: usize, scale: f64) -> Result<Dc> {
-        let mut c = self.builder(deck, state, scale, None)?.build()?;
+        let mut c = self.builder(deck, state, scale, None, None)?.build()?;
         let x = c.operating_point(None, None, &Backend::Sparse)?;
         let rails = self
             .supplies
@@ -287,37 +283,59 @@ pub(super) struct Model {
 struct Bench<'a> {
     s: &'a Spec,
     m: &'a MacroSpec,
-    deck: LoadedDeck,
+    deck: &'a LoadedDeck,
     pristine: Option<Circuit>,
     fallbacks: usize,
     dc: &'a [Dc],
 }
 impl Bench<'_> {
+    // Measure both edges of each declared single-input transition. Without
+    // an arc there is no designated output to load or characterize.
+    fn input_capacitance(
+        &mut self,
+        pin: usize,
+        states: &BTreeMap<&str, usize>,
+    ) -> Result<Option<f64>> {
+        let mut cap = None;
+        for (&bits, &low) in states {
+            if bits.as_bytes()[pin] != b'0' {
+                continue;
+            }
+            let mut end = bits.to_owned();
+            end.replace_range(pin..pin + 1, "1");
+            let Some(&high) = states.get(end.as_str()) else {
+                continue;
+            };
+            for pair in [(low, high), (high, low)] {
+                for &slew in &self.s.slews {
+                    let value = self.sample(pin, pair, slew, None, 1., 1.)?.cap;
+                    cap = Some(cap.map_or(value, |old| f64::max(old, value)));
+                }
+            }
+        }
+        Ok(cap)
+    }
+
     fn sample(
         &mut self,
-        a: Arc,
-        up: bool,
+        pin: usize,
+        (i, j): (usize, usize),
         slew: f64,
-        load: f64,
+        load: Option<(usize, f64)>,
         window: f64,
         refine: f64,
     ) -> Result<Sample> {
-        let (s, m, deck, dc) = (self.s, self.m, &self.deck, self.dc);
-        let (i, j) = if up {
-            (a.before, a.after)
-        } else {
-            (a.after, a.before)
-        };
-        let vin = m.supplies[m.pins[a.input].rail].1;
-        let vout = m.supplies[m.pins[a.output].rail].1;
+        let (s, m, deck, dc) = (self.s, self.m, self.deck, self.dc);
+        let up = m.states[i].as_bytes()[pin] == b'0';
+        let vin = m.supplies[m.pins[pin].rail].1;
         let mid = s.ramp(slew);
         let end = mid * 1.5 + s.settle * window;
         let step = s.step.min(mid / 40.) / refine;
         let source = Source::Pwl(engine::edge(s, mid, mid, vin, up));
-        let build = || m.builder(deck, i, 1., Some((a, source.clone(), load)));
-        let c = if s.cold {
+        let build = || m.builder(deck, i, 1., Some((pin, source.clone())), load);
+        let c = if s.cold || load.is_none() {
             build()?.build()?
-        } else if load == 0. {
+        } else if load.is_some_and(|(_, value)| value == 0.) {
             // A missing load capacitor must never seed the worker's layout.
             self.fallbacks += 1;
             build()?.build()?
@@ -335,14 +353,14 @@ impl Bench<'_> {
                 }
             }
         };
-        let y = c.node(&m.pins[a.output].name.to_ascii_lowercase()).unwrap();
+        let y = load.map(|(output, _)| c.node(&m.pins[output].name.to_ascii_lowercase()).unwrap());
         let rails = m
             .supplies
             .iter()
             .enumerate()
             .map(|(i, (_, v))| (c.branch(&format!("vpg{i}")).unwrap(), *v))
             .collect::<Vec<_>>();
-        let input = c.branch(&format!("vin{}", a.input)).unwrap();
+        let input = c.branch(&format!("vin{pin}")).unwrap();
         let mut sim = Simulator::new(
             c,
             Config {
@@ -355,11 +373,16 @@ impl Bench<'_> {
         )?;
         let mut energy = 0.;
         let mut charge = 0.;
-        let mut wave = vec![(0., sim.voltage(y))];
+        let mut wave = Vec::new();
+        let mut steps = 0;
+        if let Some(y) = y {
+            wave.push((0., sim.voltage(y)));
+        }
         while sim.time < end {
-            if wave.len() > 2_000_000 {
+            if steps >= 2_000_000 {
                 return Err("macro step budget exceeded".into());
             }
+            steps += 1;
             let (step, _) = sim.step(end)?;
             // At a ramp corner the outgoing displacement current can jump.
             // Integrate each accepted quadratic with its own one-sided limits.
@@ -367,20 +390,28 @@ impl Bench<'_> {
                 let i = |u| step.node_at(n, u);
                 (step.end - step.start) * (i(0.) + 4. * i(0.5) + i(1.)) / 6.
             };
-            energy -= rails.iter().map(|&(n, v)| v * integral(n)).sum::<f64>();
             charge -= integral(input);
-            wave.push((sim.time, sim.voltage(y)));
+            if let Some(y) = y {
+                energy -= rails.iter().map(|&(n, v)| v * integral(n)).sum::<f64>();
+                wave.push((sim.time, sim.voltage(y)));
+            }
         }
         sim.finish_transient()?;
-        charge -= dc[i].currents[a.input] * mid + dc[j].currents[a.input] * (end - mid);
-        energy -= dc[i].total * mid + dc[j].total * (end - mid);
-        let from = dc[i].levels[a.output];
-        let to = dc[j].levels[a.output];
+        charge -= dc[i].currents[pin] * mid + dc[j].currents[pin] * (end - mid);
         let mut point = Sample {
-            energy,
             cap: (charge / vin).abs(),
             ..Default::default()
         };
+        if !point.cap.is_finite() {
+            return Err("non-finite macro input capacitance".into());
+        }
+        let Some((output, load)) = load else {
+            return Ok(point);
+        };
+        point.energy = energy - (dc[i].total * mid + dc[j].total * (end - mid));
+        let vout = m.supplies[m.pins[output].rail].1;
+        let from = dc[i].levels[output];
+        let to = dc[j].levels[output];
         if (wave.last().unwrap().1 / vout - to).abs() > 0.01 {
             return Err(Exit::Inconclusive.error("unsettled macro output"));
         }
@@ -390,10 +421,8 @@ impl Bench<'_> {
             }
             let rise = to > from;
             let cross = |f: f64| crossing(&wave, vout * f, rise).ok_or("missing macro crossing");
+            // A low switching threshold can put the output midpoint first.
             point.delay = cross(0.5)? - mid;
-            if point.delay < 0. {
-                return Err(Exit::Input.error("negative macro delay"));
-            }
             point.slew = (cross(s.hi)? - cross(s.lo)?).abs() / s.derate;
             if rise {
                 point.energy -= load * vout * (wave.last().unwrap().1 - wave[0].1);
@@ -402,13 +431,19 @@ impl Bench<'_> {
         Ok(point)
     }
     fn point(&mut self, arc: Arc, up: bool, hidden: bool, slew: f64, load: f64) -> Result<Sample> {
+        let pair = if up {
+            (arc.before, arc.after)
+        } else {
+            (arc.after, arc.before)
+        };
         if !hidden {
-            return self.sample(arc, up, slew, load, 1., 1.);
+            return self.sample(arc.input, pair, slew, Some((arc.output, load)), 1., 1.);
         }
         let s = self.s;
         let v = self.m.supplies[self.m.pins[arc.input].rail].1;
         for refine in [1., 2.] {
-            let mut run = |load, w| self.sample(arc, up, slew, load, w, refine);
+            let mut run =
+                |load, w| self.sample(arc.input, pair, slew, Some((arc.output, load)), w, refine);
             let mut a = run(load, 1.)?;
             let b = run(*s.loads.last().unwrap(), 1.)?;
             let ext = run(load, 1.5)?;
@@ -422,7 +457,13 @@ impl Bench<'_> {
     }
 }
 
-fn model(s: &Spec, m: &MacroSpec, dc: &[Dc], arc: Arc) -> Result<(Model, usize)> {
+fn model(
+    s: &Spec,
+    m: &MacroSpec,
+    deck: &LoadedDeck,
+    dc: &[Dc],
+    arc: Arc,
+) -> Result<(Model, usize)> {
     let delta = dc[arc.after].levels[arc.output] - dc[arc.before].levels[arc.output];
     let hidden = delta.abs() <= 0.01;
     let loads = if hidden { &s.loads[..1] } else { &s.loads };
@@ -444,7 +485,7 @@ fn model(s: &Spec, m: &MacroSpec, dc: &[Dc], arc: Arc) -> Result<(Model, usize)>
                 s,
                 m,
                 dc,
-                deck: crate::deck::load_deck(s.deck.as_ref().unwrap(), &Default::default())?,
+                deck,
                 pristine: None,
                 fallbacks: 0,
             })
@@ -466,17 +507,23 @@ fn model(s: &Spec, m: &MacroSpec, dc: &[Dc], arc: Arc) -> Result<(Model, usize)>
 
 pub(super) fn generate(s: &Spec, m: &MacroSpec) -> Result<Report> {
     crate::outcome::phase(Exit::Input);
-    let deck = crate::deck::load_deck(s.deck.as_ref().unwrap(), &Default::default())?;
-    let temp = match m.temp {
-        Some(t) => t,
-        None => deck
-            .base
-            .options
-            .get("temp")
-            .map(|t| number(t))
-            .transpose()?
-            .unwrap_or(27.),
-    };
+    // Resistor coefficients and temper expressions bind during elaboration.
+    // Use the same elaborated deck for DC and every transient worker.
+    let mut flags = BTreeMap::new();
+    if let Some(t) = m.temp {
+        flags.insert("--temp".to_owned(), t.to_string());
+    }
+    let deck = crate::deck::load_deck(s.deck.as_ref().unwrap(), &flags)?;
+    super::extract::require_dc_start(&deck)?;
+    let temp = deck
+        .options
+        .get("temp")
+        .map(|t| number(t))
+        .transpose()?
+        .unwrap_or(27.);
+    if m.temp.is_some_and(|t| t != temp) {
+        return Err(Exit::Input.error("deck temperature conflicts with macro nom_temperature"));
+    }
     crate::outcome::phase(Exit::Exec);
     let mut report = Report::default();
     let mut dc = vec![];
@@ -509,7 +556,7 @@ pub(super) fn generate(s: &Spec, m: &MacroSpec) -> Result<Report> {
     }
     let mut models = vec![];
     for &a in &m.arcs {
-        let (model, n) = model(s, m, &dc, a)?;
+        let (model, n) = model(s, m, &deck, &dc, a)?;
         report.fallbacks += n;
         if model.hidden {
             for sample in model.samples.iter().flatten() {
@@ -523,6 +570,20 @@ pub(super) fn generate(s: &Spec, m: &MacroSpec) -> Result<Report> {
     if s.min_slack.is_some() && models.iter().all(|model| model.hidden) {
         return Err(Exit::Input.error("slack requires a switching arc"));
     }
+    let states = m
+        .states
+        .iter()
+        .enumerate()
+        .map(|(i, bits)| (bits.as_str(), i))
+        .collect();
+    let mut bench = Bench {
+        s,
+        m,
+        deck: &deck,
+        pristine: None,
+        fallbacks: 0,
+        dc: &dc,
+    };
     let mut out = liberty::library(s, &s.slews, &s.loads);
     writeln!(out, "  nom_temperature : {temp};\n  voltage_map (vss, 0);")?;
     for (name, v) in &m.supplies {
@@ -573,13 +634,24 @@ pub(super) fn generate(s: &Spec, m: &MacroSpec) -> Result<Report> {
                 }
             )?;
         } else if !p.output {
-            let cap = models
+            let measured = models
                 .iter()
                 .filter(|model| model.arc.input == i)
                 .flat_map(|model| model.samples.iter().flatten())
                 .map(|pt| pt.cap)
-                .fold(0., f64::max);
-            writeln!(out, "      capacitance : {:.14e};", cap * 1e12)?;
+                .reduce(f64::max);
+            let cap = match measured {
+                Some(cap) => Some(cap),
+                None => bench.input_capacitance(i, &states)?,
+            };
+            if let Some(cap) = cap {
+                writeln!(out, "      capacitance : {:.14e};", cap * 1e12)?;
+            } else {
+                report.warnings.push(format!(
+                    "macro {} input {} capacitance omitted because no declared state pair toggles only this pin",
+                    m.name, p.name
+                ));
+            }
         }
         for model in &models {
             let a = model.arc;

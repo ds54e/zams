@@ -246,6 +246,21 @@ impl Outcome {
     pub fn diagnostic_at(&mut self, code: &str, severity: &str, loc: Located<'_>, message: &str) {
         self.diagnostics.push(format!(r#"{{"code":{},"severity":{},"file":{},"line":{},"object":{},"t_s":{},"message":{},"hint":{}}}"#,quoted(code),quoted(severity), loc.file.map_or("null".into(),|p|quoted(&p.to_string_lossy())),loc.line.map_or("null".into(),|v|v.to_string()), loc.object.map_or("null".into(),quoted),crate::json_number(loc.t_s),quoted(message),loc.hint.map_or("null".into(),quoted)));
     }
+    pub fn record_orbit_error(&mut self, e: &(dyn std::error::Error + 'static)) -> bool {
+        let message = e.to_string();
+        let Some((stability, reason)) = crate::orbit_diagnostic(&message) else {
+            return false;
+        };
+        let exit = classify(e);
+        if !matches!(exit, Exit::Exec | Exit::Inconclusive) {
+            return false;
+        }
+        self.fields.insert("stability".into(), quoted(stability));
+        self.fields.insert("reason_code".into(), quoted(reason));
+        self.exit = self.exit.merge(exit);
+        self.diagnostic(reason, "error", &message);
+        true
+    }
     pub fn record_error(&mut self, e: &(dyn std::error::Error + 'static)) {
         if let Some(e) = e.downcast_ref::<CodedError>() {
             self.exit = self.exit.merge(e.exit);
@@ -350,7 +365,9 @@ pub fn classify(e: &(dyn std::error::Error + 'static)) -> Exit {
     while let Some(err) = cause {
         if matches!(
             err.downcast_ref::<zams_api::AmsError>(),
-            Some(zams_api::AmsError::NoiseUnresolved(_))
+            Some(
+                zams_api::AmsError::NoiseUnresolved(_) | zams_api::AmsError::CrossingUnresolved(_)
+            )
         ) {
             return Exit::Inconclusive;
         }

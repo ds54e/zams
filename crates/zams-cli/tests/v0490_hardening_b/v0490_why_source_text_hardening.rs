@@ -208,7 +208,7 @@ fn missing_non_regular_and_empty_inputs_cannot_report_success() {
         b.put("case.sp", text);
         let (_, err) = run(&b, &["why", "case.sp"], 3);
         assert!(err.contains("no circuit elements"));
-        let (out, _) = run(&b, &["why", "case.sp", "--live", "--json"], 4);
+        let (out, _) = run(&b, &["why", "case.sp", "--live", "--json"], 3);
         assert_eq!(parse(&out)["summary"]["status"].string(), "refusal");
     }
 }

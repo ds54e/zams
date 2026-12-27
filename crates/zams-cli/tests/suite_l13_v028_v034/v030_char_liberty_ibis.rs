@@ -298,6 +298,7 @@ fn emitted_ccs_matches_flat_transients_and_held_out_nldm() {
     let mut flat = records(&json);
     let mut midpoint = records(&held);
     assert_eq!(model.matches("  cell (").count(), 11);
+    assert_eq!(model.matches("nom_temperature : 27;").count(), 1);
     for block in model.split("  cell (").skip(1) {
         let name = block.split_once(')').unwrap().0;
         let cell = cells::cell(name).unwrap();
@@ -533,6 +534,7 @@ fn ibis_corners_resum_once_and_reproduce_both_fixtures() {
     let dir = Dir::new();
     let (model, json) = dir.run(true, "cell=\"PAD\"", 8, false);
     assert!(model.contains("[IBIS Ver] 5.0") && model.contains("C_comp 1.000000e-12"));
+    assert!(model.contains("[Temperature Range] 2.700000e1  2.700000e1  2.700000e1\n"));
     let tables = iv_tables(&model);
     let mut traces = records(&json).skip(tables[0].len());
     for (k, v) in [(1, 1.), (2, 0.9), (3, 1.1)] {
@@ -1024,4 +1026,166 @@ fn dff_short_slew_capture_and_constraints() {
             });
         }
     });
+}
+
+const BUFFER_MACRO: &str = r#"[macro]
+name="Buf"
+supplies=["vdd:1"]
+pins=["a:input:vdd","y:output:vdd"]
+states=["0","1"]
+arcs=["a:y:0"]"#;
+
+#[test]
+fn macro_nom_temperature_matches_deck_for_leakage_and_delay() {
+    let dir = Dir::new();
+    let path = dir.0.join("cell.sp");
+    let deck = include_str!("../fixtures/issues/1155/thermal.sp");
+    let spec = format!("netlist=\"cell.sp\"\nslews_ps=[20]\nloads_ff=[10]\n{BUFFER_MACRO}");
+    for (temp, original) in [(125., ""), (27., ".temp 125"), (125., ".options temp=27")] {
+        fs::write(&path, format!("* reference\n.temp {temp}\n{deck}")).unwrap();
+        let (reference, _) = dir.run(false, &spec, 1, true);
+        fs::write(&path, format!("* override\n{original}\n{deck}")).unwrap();
+        let (lib, _) = dir.run(false, &format!("{spec}\nnom_temperature={temp}"), 2, false);
+        let dt = temp - 27.;
+        let watts = 1e-5 / (1. + 0.01 * dt)
+            + 1e-5 / (1. + 0.0001 * dt * dt)
+            + 1. / (temp * 1000.)
+            + 1e-6 * temp;
+        assert_eq!(scalar(&lib, "nom_temperature : "), temp);
+        assert!((scalar(&lib, "cell_leakage_power : ") * 1e-9 - watts).abs() < 1e-16);
+        // The output resistor also changes both delays in the worker transients.
+        assert_eq!(lib, reference);
+    }
+}
+
+#[test]
+fn dff_clock_receiver_excludes_data_edge_and_its_leakage() {
+    let dir = Dir::new();
+    let dff = include_str!("../fixtures/issues/1276/dff.sp");
+    // Add 4 fF to both clock half-swings. The resistor makes the clock
+    // leakage depend on D, so its baseline must start after D settles too.
+    fs::write(
+        dir.0.join("dff.sp"),
+        format!("{dff}cc d clk 4f\nrcd d clk 200k\n.end\n"),
+    )
+    .unwrap();
+    let (lib, json) = dir.run(
+        false,
+        "cell=\"DFF\"\nnetlist=\"dff.sp\"\nslews_ps=[24]\nloads_ff=[7]",
+        4,
+        false,
+    );
+    // Independent 0.5 ps Gear integrals of -I(vclk) on the original cell,
+    // from 1.05 to 1.2 ns and 1.2 to 2.1 ns, divided by 0.5 V.
+    let check = |ff: f64, original: f64| {
+        assert!((ff - (original + 4.)).abs() < 0.02, "{ff} fF");
+    };
+    check(table(&lib, "receiver_capacitance1_rise")[0] * 1e3, 8.769);
+    check(table(&lib, "receiver_capacitance2_rise")[0] * 1e3, 7.456);
+    let mut measurements = records(&json);
+    for (c1, c2) in [(8.769, 7.456), (8.566, 12.890)] {
+        let raw = array(measurements.next().unwrap(), "\"raw\":[");
+        check(raw[9] * 1e15, c1);
+        check(raw[10] * 1e15, c2);
+    }
+}
+
+#[test]
+fn liberty_rejects_node_ic_before_publishing_cell_or_macro() {
+    let dir = Dir::new();
+    let deck = include_str!("../fixtures/issues/1277/buf.sp");
+    let input = dir.0.join("buf.sp");
+    let output = dir.0.join("cell.lib");
+    let grid = "netlist=\"buf.sp\"\nslews_ps=[20]\nloads_ff=[5]";
+    let cell = format!("{grid}\ncell=\"BUF\"\nvdd=1");
+    let mac = format!("{grid}\n{BUFFER_MACRO}");
+    fs::write(&input, deck.replace(".ic ", ".nodeset ")).unwrap();
+    let (prior, _) = dir.run(false, &cell, 1, false);
+    assert!((table(&prior, "fall_power")[0] - 0.007495).abs() < 1e-5);
+    fs::write(&input, deck).unwrap();
+    for (spec, power) in [(&cell, false), (&cell, true), (&mac, false)] {
+        let mut cmd = dir.command(false, spec);
+        if power {
+            cmd.arg("--power");
+        }
+        let result = cmd.output().unwrap();
+        assert_eq!(result.status.code(), Some(3), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stdout).contains(".ic"));
+        assert_eq!(fs::read_to_string(&output).unwrap(), prior);
+    }
+}
+
+#[test]
+fn liberty_and_ibis_state_the_simulated_temperature() {
+    let dir = Dir::new();
+    let inv = include_str!("../../../../tests/fixtures/issues/1171/inv.sp");
+    let pad = include_str!("../../../../tests/fixtures/issues/1310/pad.sp");
+    for (directive, temp) in [(".temp 125", 125.), (".options temp=-40", -40.), ("", 27.)] {
+        fs::write(dir.0.join("inv.sp"), inv.replace(".temp 125", directive)).unwrap();
+        let (lib, _) = dir.run(
+            false,
+            "cell=\"INV\"\nnetlist=\"inv.sp\"\nslews_ps=[40]\nloads_ff=[5]",
+            2,
+            false,
+        );
+        assert_eq!(lib.matches("nom_temperature").count(), 1);
+        assert_eq!(scalar(&lib, "nom_temperature : "), temp);
+
+        fs::write(dir.0.join("pad.sp"), pad.replace(".temp -40", directive)).unwrap();
+        let (ibs, _) = dir.run(true, "netlist=\"pad.sp\"\nslews_ps=[50]\nvdd=1.2", 2, false);
+        let header = ibs.split_once("[Pulldown]").unwrap().0;
+        assert_eq!(ibs.matches("[Temperature Range]").count(), 1);
+        assert!(header.ends_with(&format!(
+            "[Temperature Range] {temp:.6e}  {temp:.6e}  {temp:.6e}\n"
+        )));
+    }
+}
+
+#[test]
+fn tristate_dff_characterizes_with_weak_inversion_tail() {
+    let dir = Dir::new();
+    fs::write(
+        dir.0.join("dff.sp"),
+        include_str!("../../../../tests/fixtures/issues/1309/dff.sp"),
+    )
+    .unwrap();
+    let (lib, audit) = dir.run(
+        false,
+        include_str!("../../../../tests/fixtures/issues/1309/dff.toml"),
+        2,
+        false,
+    );
+    assert!(lib.contains("setup_rising") && lib.contains("hold_rising"));
+    let q = lib.split_once("pin (q)").unwrap().1;
+    for edge in ["rise", "fall"] {
+        assert!(table(q, &format!("cell_{edge}"))[0] > 0.);
+        assert!(table(q, &format!("{edge}_power"))[0] > 0.);
+    }
+    // Supply energy for the rising capture including the 10 fF load.
+    let rise = records(&audit)
+        .find(|r| r.contains("\"rise\":true"))
+        .unwrap();
+    let raw = array(rise, "\"raw\":[");
+    assert!((raw[6] / 139e-15 - 1.).abs() < 0.02, "{raw:?}");
+}
+
+#[test]
+fn tristate_dff_rejects_significant_data_energy_at_capture() {
+    let dir = Dir::new();
+    // The 5 ns RC on D still draws substantial rail power at the split.
+    let deck = include_str!("../../../../tests/fixtures/issues/1309/dff.sp")
+        .replace("\n.end\n", "\nRtail vdd tail 5k\nCtail tail d 1p\n.end\n");
+    fs::write(dir.0.join("dff.sp"), deck).unwrap();
+    let result = dir
+        .command(
+            false,
+            include_str!("../../../../tests/fixtures/issues/1309/dff.toml"),
+        )
+        .args(["--threads", "2"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&result.stderr)
+        .contains("unsettled data edge at clock energy boundary"));
+    assert!(!dir.0.join("cell.lib").exists());
 }
