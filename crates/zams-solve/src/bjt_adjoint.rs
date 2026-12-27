@@ -21,8 +21,9 @@
 //! The transport axes are IS, BF, BR, NF and NR. CJE, CJC, TF and AREA are
 //! reported even when defaulted. Other continuous fields (including VAF,
 //! VAR, RB, RC and RE) are reported when present and enabled. Discrete
-//! choices, TNOM and parallel-copy counts are fixed. Unsupported laws such
-//! as excess phase and current-dependent base resistance return errors.
+//! choices, TNOM and BJT parallel-copy counts are fixed. Linear elements
+//! must have unit multiplier after flattening. Unsupported laws such as
+//! excess phase and current-dependent base resistance return errors.
 
 use crate::expr::{number, stamp_number};
 use crate::linear::{parallel, Backend, Csc, Matrix};
@@ -592,8 +593,13 @@ impl Bipolar<'_> {
     }
 }
 
-// Keep the supported card set explicit. A device law present only in the
-// primal would silently corrupt both the explicit term and the bias pullback.
+// Each continuous field must have a two-step finite-difference case below.
+const MODEL_FIELDS: &[&str] = &[
+    "is", "bf", "br", "nf", "nr", "vaf", "var", "ikf", "ikr", "nkf", "ise", "isc", "ne", "nc",
+    "rb", "rc", "re", "cje", "cjc", "vje", "vjc", "mje", "mjc", "fc", "xcjc", "tf", "tr", "xtf",
+    "itf", "vtf", "iss", "ns", "cjs", "vjs", "mjs", "eg", "xti", "xtb",
+];
+
 fn transistor<'a>(
     deck: &'a SpiceDeck,
     element: &'a SpiceElement,
@@ -617,22 +623,18 @@ fn transistor<'a>(
     let mut nominal = builder.tnom.unwrap_or(27.);
     let mut params = BTreeMap::new();
     for (key, &value) in card.numeric.iter().map(|(k, v)| (k.as_str(), v)) {
-        model.set(key, value)?;
-        match key {
-            "level" | "dcap" => continue,
-            "tnom" => {
-                nominal = value;
-                continue;
+        // Pin the laws implemented by the Jet even if the primal gains new ones.
+        match (key, value) {
+            ("level", 1.) | ("dcap", 2.) => (),
+            ("tnom", _) => nominal = value,
+            _ if key == "subs" || MODEL_FIELDS.contains(&key) => {
+                if params.insert(key, value).is_some() {
+                    return Err(error(format!("repeated BJT field {name}.{key}")));
+                }
             }
-            "is" | "bf" | "br" | "nf" | "nr" | "vaf" | "var" | "ikf" | "ikr" | "nkf" | "ise"
-            | "isc" | "ne" | "nc" | "rb" | "rc" | "re" | "cje" | "cjc" | "vje" | "vjc" | "mje"
-            | "mjc" | "fc" | "xcjc" | "tf" | "tr" | "xtf" | "itf" | "vtf" | "iss" | "ns"
-            | "cjs" | "vjs" | "mjs" | "subs" | "eg" | "xti" | "xtb" => (),
             _ => return Err(error(format!("unsupported BJT adjoint field {name}.{key}"))),
         }
-        if params.insert(key, value).is_some() {
-            return Err(error(format!("repeated BJT field {name}.{key}")));
-        }
+        model.set(key, value)?;
     }
     for (key, value) in [
         ("is", 1e-16),
@@ -769,6 +771,13 @@ fn assemble<'a>(
         if !matches!(e.kind, 'r' | 'c' | 'l' | 'v' | 'i') {
             return Err(error(format!("unsupported BJT adjoint device {}", e.name)));
         }
+        // I cards retain M even though their flattened bias already includes it.
+        if e.multiplier != 1. {
+            return Err(error(format!(
+                "unsupported linear multiplier on {}",
+                e.name
+            )));
+        }
         let [p, n] = e.nodes.as_slice() else {
             return Err(error("expected two terminals"));
         };
@@ -876,7 +885,7 @@ fn factor_ac(g: &Matrix, c: &Matrix, hz: f64) -> Result<ComplexGpLu> {
             let j = pattern.row_idx[start..pattern.col_ptr[col + 1]]
                 .binary_search(&row)
                 .map_err(|_| error("missing BJT AC charge slot"))?;
-            values[start + j].im = (cap * hz) * TAU;
+            values[start + j].im += (cap * hz) * TAU;
         }
     }
     let mut lu = ComplexGpLu::analyze(&pattern)?;
@@ -1088,7 +1097,7 @@ fn operating_point(net: &mut Network, solves: &mut SolveCounts) -> Result<Vec<f6
 /// Vin base 0 0.85
 /// Rc vcc out 2k
 /// Re e 0 200
-/// Q1 out base e np
+/// Q1 out base e 0 np
 /// .model np npn(is=1e-16 bf=100 vaf=60 cjc=1p tf=50p)", None)?;
 /// let report = analyze(&deck, &Config {
 ///     input: "vin", output: ("out", "0"), collector: "q1",
@@ -1369,6 +1378,37 @@ Rf out bn {}
         }
     }
 
+    // Check every response component at h and h/2. Keep the finer difference
+    // for the fixed-bias comparison, and require a measurable AC perturbation.
+    fn check_two_steps(
+        g: &Gradient,
+        hz: f64,
+        fraction: f64,
+        deck: impl Fn(f64) -> String,
+        worst: &mut [[f64; 12]; 2],
+    ) -> Result<[f64; 12]> {
+        let name = &g.parameter;
+        let mut fd = [0.; 12];
+        for (step, errors) in worst.iter_mut().enumerate() {
+            let h = g.nominal * fraction / (step + 1) as f64;
+            let lo = oracle(&deck(-h), hz)?;
+            let hi = oracle(&deck(h), hz)?;
+            for (i, actual) in g.derivative.fields().into_iter().enumerate() {
+                fd[i] = (hi[i] - lo[i]) / (2. * h);
+                let err = relative(actual, fd[i]);
+                assert!(
+                    err <= 1e-6,
+                    "{name}, {}, h={h:e}, adj={actual:e}, FD={:e}, error={err:e}",
+                    METRICS[i],
+                    fd[i]
+                );
+                errors[i] = errors[i].max(err);
+            }
+            assert!(fd[0] != 0. || fd[1] != 0., "{name} has no gain signal");
+        }
+        Ok(fd)
+    }
+
     #[test]
     fn complementary_stage_two_step_rebiased_oracle() -> Result<()> {
         let cfg = config(1);
@@ -1392,33 +1432,25 @@ Rf out bn {}
                 Some((_, "bf" | "br" | "vaf" | "var" | "rb" | "rc" | "re")) => 4e-4,
                 _ => 5e-5,
             };
-            for (step, errors) in worst.iter_mut().enumerate() {
-                let h = g.nominal * fraction / (step + 1) as f64;
-                let lo = oracle(&stage(name, -h), cfg.frequency_hz)?;
-                let hi = oracle(&stage(name, h), cfg.frequency_hz)?;
-                for (i, actual) in g.derivative.fields().into_iter().enumerate() {
-                    let fd = (hi[i] - lo[i]) / (2. * h);
-                    let err = relative(actual, fd);
-                    assert!(
-                        err <= 1e-6,
-                        "{name}, {}, h={h:e}, adj={actual:e}, FD={fd:e}, error={err:e}",
-                        METRICS[i]
-                    );
-                    errors[i] = errors[i].max(err);
-                    if step == 1
-                        && i == 2
-                        && matches!(
-                            name,
-                            "n.is" | "p.is" | "n.bf" | "p.bf" | "n.vaf" | "p.vaf" | "rbias" | "rf"
-                        )
-                    {
-                        let fixed = (g.fixed_bias_gain / r.value.gain).re * (20. / LN_10);
-                        let omitted = relative(fixed, fd);
-                        assert!(omitted > 0.35);
-                        println!("{name} gain dB relative error fixed bias {omitted:.4e}, coupled {err:.4e}");
-                        ablations += 1;
-                    }
-                }
+            let fd = check_two_steps(
+                g,
+                cfg.frequency_hz,
+                fraction,
+                |h| stage(name, h),
+                &mut worst,
+            )?;
+            if matches!(
+                name,
+                "n.is" | "p.is" | "n.bf" | "p.bf" | "n.vaf" | "p.vaf" | "rbias" | "rf"
+            ) {
+                let fixed = (g.fixed_bias_gain / r.value.gain).re * (20. / LN_10);
+                let omitted = relative(fixed, fd[2]);
+                let err = relative(g.derivative.gain_db, fd[2]);
+                assert!(omitted > 0.35);
+                println!(
+                    "{name} gain dB relative error fixed bias {omitted:.4e}, coupled {err:.4e}"
+                );
+                ablations += 1;
             }
         }
         assert_eq!(ablations, 8);
@@ -1447,6 +1479,214 @@ Rf out bn {}
         assert_eq!(more.gradients.len(), 169);
         assert_eq!(r.solves, more.solves);
         println!("41 and 169 parameters {:?}", r.solves);
+        Ok(())
+    }
+
+    // Bias BE, BC and the selected substrate junction forward together.
+    // The non-unit area scales both roll-off currents and ITF, while the
+    // temperature offset activates the leakage and depletion scaling laws.
+    fn saturated_stage(subs: i32, key: &str, change: f64) -> String {
+        let p = |name, v| if key == name { v + change } else { v };
+        let vs = if subs == 1 { 0.43 } else { 0.285 };
+        let mut deck = format!(
+            ".options reltol=1e-10 abstol=1e-16 vntol=1e-12
+.temp 47
+Vin in 0 0.685 ac 1
+Vcc vcc 0 0.075
+Vsub sub 0 {vs}
+Rin in b 700
+Rc vcc out 560
+Rlead out mid 50
+Re e 0 280
+Qn mid b e sub n {} m=1.3
+.model n npn(level=1 dcap=2 tnom=32 subs={subs}",
+            p("area", 1.6)
+        );
+        for (field, value) in [
+            ("is", 1.5e-15),
+            ("bf", 62.),
+            ("br", 2.),
+            ("nf", 1.02),
+            ("nr", 1.075),
+            ("vaf", 5.),
+            ("var", 3.5),
+            ("ikf", 1e-4),
+            ("ikr", 4e-5),
+            ("nkf", 0.65),
+            ("ise", 1e-13),
+            ("isc", 1.5e-13),
+            ("ne", 1.4),
+            ("nc", 1.35),
+            ("rb", 125.),
+            ("rc", 40.),
+            ("re", 30.),
+            ("cje", 3e-12),
+            ("cjc", 2e-12),
+            ("vje", 0.78),
+            ("vjc", 0.71),
+            ("mje", 0.36),
+            ("mjc", 0.43),
+            ("fc", 0.48),
+            ("xcjc", 0.55),
+            ("tf", 6.5e-10),
+            ("tr", 1.6e-9),
+            ("xtf", 1.1),
+            ("itf", 7.5e-5),
+            ("vtf", 0.75),
+            ("iss", 3e-11),
+            ("ns", 1.28),
+            ("cjs", 3e-12),
+            ("vjs", 0.69),
+            ("mjs", 0.42),
+            ("eg", 1.11),
+            ("xti", 3.2),
+            ("xtb", 1.4),
+        ] {
+            write!(deck, " {field}={}", p(field, value)).unwrap();
+        }
+        deck.push_str(")\n");
+        deck
+    }
+
+    #[test]
+    fn every_model_field_and_area_two_step_oracle() -> Result<()> {
+        let cfg = config(1);
+        for subs in [1, -1] {
+            let deck = saturated_stage(subs, "", 0.);
+            let r = run(&deck, &cfg)?;
+            let nominal = oracle(&deck, cfg.frequency_hz)?;
+            for (i, v) in r.value.fields().into_iter().enumerate() {
+                assert!(
+                    relative(v, nominal[i]) < 1e-11,
+                    "subs={subs} {}",
+                    METRICS[i]
+                );
+            }
+            // LEVEL, DCAP, TNOM and SUBS select the operating law and stay fixed.
+            let model = r.gradients.iter().filter(|g| g.parameter.starts_with("n."));
+            assert_eq!(model.count(), MODEL_FIELDS.len());
+            let mut worst = [[0_f64; 12]; 2];
+            for field in MODEL_FIELDS.iter().copied().chain(["area"]) {
+                let prefix = if field == "area" { "qn" } else { "n" };
+                let name = format!("{prefix}.{field}");
+                let g = r
+                    .gradients
+                    .iter()
+                    .find(|g| g.parameter == name)
+                    .unwrap_or_else(|| panic!("missing gradient for {name}"));
+                let fraction = match field {
+                    "nf" | "nr" | "ne" | "nc" | "ns" => 1e-5,
+                    _ => 1e-4,
+                };
+                check_two_steps(
+                    g,
+                    cfg.frequency_hz,
+                    fraction,
+                    |h| saturated_stage(subs, field, h),
+                    &mut worst,
+                )?;
+            }
+            let [full, half] = worst.map(|errors| errors.into_iter().fold(0., f64::max));
+            println!(
+                "SUBS={subs}, {} model fields and AREA, worst relative errors h {full:.4e}, h/2 {half:.4e}",
+                MODEL_FIELDS.len()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn current_source_and_stiff_series_resistor_two_step_oracle() -> Result<()> {
+        // A low-impedance emitter makes the sub-microohm drop measurable.
+        // Both perturbations stay on the Vp - Vn - R I branch.
+        let variant = |key: &str, change: f64| {
+            let p = |name, v| if key == name { v + change } else { v };
+            format!(
+                ".options reltol=1e-10 abstol=1e-16 vntol=1e-12
+Vin in 0 0.71 ac 1
+Vcc vcc 0 2.5
+Rin in b 1
+Rc vcc out 2
+Rlead out mid 0.1
+Ibias b out dc {}
+Qn mid b e 0 n
+Rlink e x {}
+Re x 0 0.035
+.model n npn(is=1e-12 bf=40 vaf=8 ikf=1 tf=1.3n cje=1n cjc=1n)
+",
+                p("ibias.dc", 0.005),
+                p("rlink", 6e-7),
+            )
+        };
+        let cfg = config(1);
+        let deck = parse_spice_str(&format!("Stiff link\n{}", variant("", 0.)), None)?;
+        let (net, _) = assemble(&deck, cfg.output, Some(&cfg))?;
+        assert!(net
+            .linear
+            .iter()
+            .any(|e| e.name == "rlink" && matches!(e.law, LinearLaw::SeriesResistor)));
+        let r = analyze(&deck, &cfg)?;
+        let mut worst = [[0_f64; 12]; 2];
+        // Drawing from the base into the output and increasing emitter
+        // resistance both reduce collector current and raise Vout.
+        for (name, fraction) in [("ibias.dc", 1e-4), ("rlink", 0.25)] {
+            let g = r.gradients.iter().find(|g| g.parameter == name).unwrap();
+            assert!(
+                g.derivative.ic_dc < 0. && g.derivative.vout_dc > 0.,
+                "{name}"
+            );
+            check_two_steps(
+                g,
+                cfg.frequency_hz,
+                fraction,
+                |h| variant(name, h),
+                &mut worst,
+            )?;
+        }
+        let [full, half] = worst.map(|errors| errors.into_iter().fold(0., f64::max));
+        println!("Ibias and Rlink worst relative errors h {full:.4e}, h/2 {half:.4e}");
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_level_and_depletion_law_fail_closed() -> Result<()> {
+        // Mutate after parsing to exercise the adjoint's own model gate.
+        for (key, value) in [
+            ("level", 2.),
+            ("level", 1_f64.next_up()),
+            ("dcap", 1.),
+            ("dcap", 2_f64.next_down()),
+        ] {
+            let mut deck = parse_spice_str(&format!("Stage\n{}", stage("", 0.)), None)?;
+            deck.mutate_model("n", |card| card.numeric.push((key.into(), value)))?;
+            let err = analyze(&deck, &config(1)).unwrap_err();
+            assert!(
+                err.to_string().contains(&format!("adjoint field n.{key}")),
+                "{err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nonunit_linear_multiplier_fails_closed() {
+        let deck = stage("", 0.) + "Ibias bn out 1u m=2\n";
+        let err = run(&deck, &config(1)).unwrap_err();
+        assert!(
+            err.to_string().contains("linear multiplier on ibias"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn duplicate_charge_entries_sum_in_one_ac_slot() -> Result<()> {
+        // Bypass Matrix::add, which normally coalesces repeated stamps.
+        let g = Matrix::frozen_pattern(1, |_| &[(0, 1.)]);
+        let c = Matrix::frozen_pattern(1, |_| &[(0, 1.), (0, 1.)]);
+        let lu = factor_ac(&g, &c, 1. / TAU)?;
+        let mut x = [ONE];
+        lu.solve(&mut x, &mut [ZERO]);
+        assert!((x[0] * Z::new(1., 2.) - ONE).abs() < 1e-14);
         Ok(())
     }
 
