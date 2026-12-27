@@ -69,6 +69,7 @@ pub(crate) mod policy;
 mod postmortem;
 pub use postmortem::{FailureHistory, FAILURE_CAPACITY};
 pub mod emir;
+pub mod emir_adjoint;
 pub mod fra;
 pub mod power_fsm;
 pub mod profiling;
