@@ -6,7 +6,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 CLI = Path(sys.argv[1]).resolve()
-ROOT = Path(os.environ["ZAMS_OSDI_DIR"]).resolve()
+ROOT = Path(os.environ.get("ZAMS_OSDI_DIR") or os.environ["ROOT"]).resolve()
 
 
 def white_model():

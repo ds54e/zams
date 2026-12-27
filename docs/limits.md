@@ -227,12 +227,15 @@ The Berkeley BSIM4 adapter batches by default. For [qualification](pdk.md#qualif
   TNOIMOD=2. Use frequencies through `fmax/10` and keep `2π fmax τ <= 0.1`.
   The unclocked Wiener path refuses this pair. Crossing and terminal noise
   adjoints give exit 5 for this pair and require smooth TR-BDF2 intervals.
-- Chopper qualification failed. The 1 MHz ideal square-wave test agreed
-  within 0.1 dB at 1 and 10 kHz, including mesh halving. The SKY130
-  pass-transistor fixture exceeded the predicted flicker plus measured
-  white floor by 26.7 and 18.4 dB, outside the 0.5 dB tolerance.
-  SG13G2 returned a negative runtime PSD. The dedicated chopper mode is
-  omitted. Sampled RC noise met the separate 1% kT/C requirement.
+- For the 1 MHz chopper fixtures, use average readout at 1 and 10 kHz.
+  The ideal multiplier agrees with the square-wave fold within 0.1 dB.
+  Including both pass devices' flicker brings SKY130 within 0.035 dB of
+  the quasistatic ngspice reference on the 1 and 0.5 ns meshes.
+  SG13G2 qualification remains blocked. PSP103 reports a negative raw
+  flicker density under reverse bias even though the typed-law loader
+  returns positive powers. See the [reproduction and measurements](../crates/zams-cli/tests/v0300/CHOPPER.md).
+  There is no dedicated chopper mode. The 1% kT/C check applies separately
+  to integrated sampled RC noise.
 - Driven periodic noise totals default to white sources. Zams warns when
   excluding model flicker. Use `--flicker` or `flicker=yes` on `.pnoise` or
   `.hbnoise` to include it. With model flicker, HB supports totals only.
