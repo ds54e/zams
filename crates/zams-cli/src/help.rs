@@ -49,7 +49,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "opt",
-        "Optimize SPICE parameters with adjoint gradients, WCD or minimax PVT",
+        "Optimize SPICE parameters with adjoint gradients, WCD, minimax PVT, Pareto or multifidelity",
     ),
     ("check", "Check golden waveforms and determinism"),
     ("compat", "Check SPICE and Spectre dialect compatibility"),

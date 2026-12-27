@@ -866,3 +866,316 @@ R2 supply out 1k
         .string()
         .contains("budget"));
 }
+
+const PARETO_ARGS: &[&str] = &[
+    "opt",
+    "case.sp",
+    "--mode",
+    "pareto",
+    "--param",
+    "top=500:2k",
+    "--weights",
+    "9",
+    "--objective",
+    "-1.2*i(vdd);-v(out);v(out)>=350m",
+];
+
+#[test]
+fn pareto_replays_nondominated_power_voltage_frontier_and_dc_adjoints() {
+    let b = Case::new(DIVIDER);
+    let run = |n| {
+        b.run(
+            &[PARETO_ARGS, &["--threads", n, "--budget", "256", "--json"]].concat(),
+            0,
+        )
+    };
+    let raw = run("1");
+    assert_eq!(raw, run("4"));
+    let doc = parse(&raw);
+    assert_eq!(doc["status"].string(), "PASS");
+    let s = &doc["summary"];
+    assert_eq!(s["mode"].string(), "pareto");
+    assert_eq!(s["gradient_provenance"].string(), "dc_adjoint");
+    assert_eq!(s["adjoint_engine"].string(), "Circuit::dc_design");
+    assert!(matches!(s["converged"], Json::True));
+    let points = s["frontier"].array();
+    assert!((3..=9).contains(&points.len()), "{raw}");
+    assert_eq!(s["pareto_points"].number(), points.len() as f64);
+    assert_eq!(s["num_weights"].number(), 9.);
+    let calls = s["evaluations"].number();
+    assert!(calls > points.len() as f64 && calls <= 256.);
+    assert_eq!(calls, s["circuit_evaluations"].number());
+    assert!(s["endpoint_evals"].number() >= 3.);
+    assert_eq!(
+        calls,
+        s["endpoint_evals"].number() + s["sweep_evals"].number()
+    );
+    let dc = |r| b.dc(&["--set", &format!("top={r}")]);
+    let [v0, i0] = b.dc(&[]);
+    assert!((s["initial_objectives"].at(0) + 1.2 * i0).abs() < 1e-12);
+    assert!((s["initial_objectives"].at(1) + v0).abs() < 1e-9);
+    let mut pairs = Vec::new();
+    for p in points {
+        let r = p["parameters"]["top"].number();
+        assert!((500.0..=2000.).contains(&r));
+        let [v, i] = dc(r);
+        let power = p["objectives"].at(0);
+        let neg_v = p["objectives"].at(1);
+        assert!((power + 1.2 * i).abs() < 1e-12 && (neg_v + v).abs() < 1e-9);
+        let margin = p["constraint_margins"]["v(out)>=350m"].number();
+        assert!(margin >= 0. && (margin - (v - 0.35)).abs() < 1e-9);
+        let dp = p["gradients"].array()[0]["top"].number();
+        let dv = p["gradients"].array()[1]["top"].number();
+        assert!(dp < 0. && dv > 0.);
+        let alpha = &p["alpha"];
+        assert!((alpha.at(0) + alpha.at(1) - 1.).abs() < 1e-14);
+        assert!(p["kkt_residual"].number() <= 1e-10);
+        if r > 500. && r < 2000. {
+            // Differentiate independent primal solves at a 10 milliohm step.
+            let [vp, ip] = dc(r + 0.01);
+            let [vm, im] = dc(r - 0.01);
+            assert!((dp / (-1.2 * (ip - im) / 0.02) - 1.).abs() < 1e-6);
+            assert!((dv / (-(vp - vm) / 0.02) - 1.).abs() < 1e-6);
+            assert!((p["tradeoff"].number() - dv / dp).abs() < 1e-7);
+        }
+        pairs.push([power, neg_v]);
+    }
+    // Both coordinates are minimized. Increasing power must buy strictly
+    // higher voltage. Integrate the disjoint strips under the reported reference.
+    pairs.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    for pair in pairs.windows(2) {
+        assert!(pair[0][0] < pair[1][0] && pair[0][1] > pair[1][1]);
+    }
+    let first = pairs[0];
+    let last = pairs[pairs.len() - 1];
+    assert_eq!(s["objective"].number(), first[0]);
+    assert!(last[0] - first[0] > 1e-4 && first[1] - last[1] > 0.1);
+    for j in 0..2 {
+        assert_eq!(s["spread"].at(j), (last[j] - first[j]).abs());
+    }
+    let reference = &s["reference_point"];
+    let mut top = reference.at(1);
+    let mut area = 0.;
+    for [power, neg_v] in pairs {
+        assert!(reference.at(0) > power && top > neg_v);
+        area += (reference.at(0) - power) * (top - neg_v);
+        top = neg_v;
+    }
+    assert!(area > 0. && (s["hypervolume"].number() - area).abs() < 1e-15);
+    let text = b.run(PARETO_ARGS, 0);
+    assert_eq!(text.matches("pareto[").count(), points.len());
+    assert!(text.contains("hypervolume=") && text.contains("tradeoff="));
+    let capped = b.run(
+        &[
+            PARETO_ARGS,
+            &["--budget", &(calls - 1.).to_string(), "--json"],
+        ]
+        .concat(),
+        4,
+    );
+    assert!(parse(&capped)["diagnostics"].array()[0]["message"]
+        .string()
+        .contains("budget"));
+    println!(
+        "Pareto {} points, hypervolume {area}, {calls} DC solves, 1T = 4T",
+        points.len()
+    );
+}
+
+const EXTRACTED: &str = "* split resistor, series wiring and shunt load
+.param size=1.6
+Vdd rail 0 1.2
+Rwire rail mid 120
+Ra mid tap {250*size}
+Rb tap out {750*size}
+Rbot out 0 1k
+Rload out 0 9k
+.op
+.end
+";
+const SCHEMATIC: &str = "* schematic with a different default and primitive map
+.param size=1
+Vdd rail 0 1.2
+Rtop rail out {1k*size}
+Rbot out 0 1k
+.op
+.end
+";
+const MF_ARGS: &[&str] = &[
+    "opt",
+    "case.sp",
+    "--mode",
+    "multifidelity",
+    "--low-deck",
+    "schematic.sp",
+    "--param",
+    "size=0.4:2",
+    "--objective",
+    "v(out)=0.6;i(vdd)>=-800u",
+];
+
+#[test]
+fn multifidelity_corrects_schematic_and_certifies_extracted_design() {
+    let b = Case::new(EXTRACTED);
+    fs::write(b.0.join("schematic.sp"), SCHEMATIC).unwrap();
+    let run = |n| {
+        b.run(
+            &[MF_ARGS, &["--threads", n, "--budget", "20", "--json"]].concat(),
+            0,
+        )
+    };
+    let raw = run("1");
+    assert_eq!(raw, run("4"));
+    let doc = parse(&raw);
+    assert_eq!(doc["status"].string(), "PASS");
+    let s = &doc["summary"];
+    assert_eq!(s["mode"].string(), "multifidelity");
+    assert_eq!(s["gradient_provenance"].string(), "dc_adjoint");
+    assert_eq!(s["adjoint_engine"].string(), "Circuit::dc_design");
+    assert!(matches!(s["converged"], Json::True));
+    assert!(matches!(s["hf_certified"], Json::True));
+    assert!(s["kkt_residual"].number() <= 1e-7);
+    let high = s["hf_evals"].number();
+    let low = s["lf_evals"].number();
+    assert!((2.0..=20.).contains(&high) && high < low, "{raw}");
+    assert_eq!(s["evaluations"].number(), high);
+    assert_eq!(s["circuit_evaluations"].number(), high + low);
+    assert_eq!(
+        high,
+        1. + s["accepted_trials"].number() + s["rejected_trials"].number()
+    );
+    assert_eq!(s["hf_budget_reduction"].number(), 1. - high / low);
+    let [start, _] = b.dc(&[]);
+    let size = s["parameters"]["size"].number();
+    let [v, i] = b.dc(&["--set", &format!("size={size}")]);
+    // The true 900 ohm parallel load must match 120 + 1000*size.
+    // The uncorrected schematic instead reaches 0.6 V at size=1.
+    assert!((size - 0.78).abs() < 1e-6, "{raw}");
+    assert!((s["responses"]["v(out)"].number() - v).abs() < 1e-12);
+    assert!((s["responses"]["i(vdd)"].number() - i).abs() < 1e-12);
+    assert!((s["constraint_margins"]["i(vdd)>=-800u"].number() - (i + 8e-4)).abs() < 1e-12);
+    let f0 = s["initial_hf_objective"].number();
+    let f = s["hf_objective"].number();
+    assert_eq!(f0, s["initial_objective"].number());
+    assert_eq!(f, s["objective"].number());
+    assert!((f0 - (start - 0.6).powi(2)).abs() < 1e-12);
+    assert!((s["initial_lf_objective"].number() - (1.2_f64 / 2.6 - 0.6).powi(2)).abs() < 1e-12);
+    assert!(f < f0 && f < 1e-12 && (f - (v - 0.6).powi(2)).abs() < 1e-15);
+    let text = b.run(MF_ARGS, 0);
+    assert!(text.contains("hf_certified=true") && text.contains("hf_budget_reduction="));
+    assert!(text.contains(&format!("hf_evals={high}  lf_evals={low}")));
+    let capped = b.run(
+        &[MF_ARGS, &["--budget", &(high - 1.).to_string(), "--json"]].concat(),
+        4,
+    );
+    assert!(parse(&capped)["diagnostics"].array()[0]["message"]
+        .string()
+        .contains("budget"));
+    println!("Extracted objective {f0} -> {f}, size={size}, HF={high} LF={low}, 1T = 4T");
+}
+
+#[test]
+fn multifidelity_certifies_binding_limit_and_small_current_error_on_the_exact_deck() {
+    let b = Case::new(EXTRACTED);
+    fs::write(b.0.join("schematic.sp"), SCHEMATIC).unwrap();
+    for (objective, expected) in [
+        ("v(out)=0.7;v(out)<=0.55", 1.08 / 0.55 - 1.02),
+        ("i(vdd)=-600u", 0.98),
+    ] {
+        let args = [&MF_ARGS[..MF_ARGS.len() - 1], &[objective, "--json"]].concat();
+        let doc = parse(&b.run(&args, 0));
+        let s = &doc["summary"];
+        let size = s["parameters"]["size"].number();
+        assert!((size - expected).abs() < 1e-6);
+        assert!(matches!(s["hf_certified"], Json::True));
+        let [v, i] = b.dc(&["--set", &format!("size={size}")]);
+        if objective.starts_with('v') {
+            assert!((0.0..1e-7).contains(&(0.55 - v)));
+            assert!((s["hf_objective"].number() - (v - 0.7).powi(2)).abs() < 1e-12);
+        } else {
+            assert!((i + 600e-6).abs() < 1e-10);
+            assert!(s["hf_objective"].number() < 1e-20);
+        }
+    }
+}
+
+#[test]
+fn pareto_and_multifidelity_reject_invalid_specs_decks_and_budgets() {
+    let b = Case::new(EXTRACTED);
+    fs::write(b.0.join("schematic.sp"), SCHEMATIC).unwrap();
+    fs::write(b.0.join("tran.sp"), SCHEMATIC.replace(".op", ".tran 1n 2n")).unwrap();
+    fs::write(b.0.join("other.sp"), SCHEMATIC.replace("size", "other")).unwrap();
+    for (mode, objective, extra) in [
+        ("pareto", "-v(out)", &[][..]),
+        ("pareto", "v(out);v(out)", &[]),
+        ("pareto", "1;-v(out)", &[]),
+        ("pareto", "v(out);42", &[]),
+        ("pareto", "-i(vdd);-v(out);v(out)>=0.5;v(out)<=0.4", &[]),
+        ("pareto", "-i(vdd);-v(out);i(vdd)", &[]),
+        ("pareto", "-i(vdd);-v(out)", &["--weights", "2"]),
+        ("pareto", "-i(vdd);-v(out)", &["--budget", "0"]),
+        ("pareto", "-i(vdd);-v(out)", &["--low-deck", "schematic.sp"]),
+        ("pareto", "-i(vdd);-v(out)", &["--sigma", "3"]),
+        ("multifidelity", "v(out)", &[]),
+        ("multifidelity", "v(out)", &["--low-deck", "case.sp"]),
+        ("multifidelity", "v(out)", &["--low-deck", "tran.sp"]),
+        ("multifidelity", "v(out)", &["--low-deck", "other.sp"]),
+        (
+            "multifidelity",
+            "v(out)",
+            &["--low-deck", "schematic.sp", "--budget", "0"],
+        ),
+        ("multifidelity", "v(out)", &["--weights", "5"]),
+        (
+            "multifidelity",
+            "v(out)=NaN",
+            &["--low-deck", "schematic.sp"],
+        ),
+    ] {
+        let args = [
+            &[
+                "opt",
+                "case.sp",
+                "--mode",
+                mode,
+                "--param",
+                "size=0.4:2",
+                "--objective",
+                objective,
+                "--json",
+            ][..],
+            extra,
+        ]
+        .concat();
+        let raw = b.run(&args, 2);
+        let doc = parse(&raw);
+        assert_eq!(doc["status"].string(), "ERROR");
+        assert_eq!(doc["diagnostics"].array()[0]["code"].string(), "USAGE");
+        assert!(doc["runs"].array().is_empty());
+    }
+    for (args, reason) in [
+        (
+            [
+                &PARETO_ARGS[..4],
+                &["--param", "size=0.4:2", "--objective", "v(missing);-v(out)"],
+            ]
+            .concat(),
+            "missing",
+        ),
+        (
+            [&MF_ARGS[..MF_ARGS.len() - 1], &["1/(v(out)-v(out))"]].concat(),
+            "non-finite",
+        ),
+        ([MF_ARGS, &["--budget", "1"]].concat(), "budget"),
+    ] {
+        let fail = |n| b.run(&[args.as_slice(), &["--threads", n, "--json"]].concat(), 4);
+        let raw = fail("1");
+        assert_eq!(raw, fail("4"));
+        let doc = parse(&raw);
+        assert_eq!(doc["status"].string(), "ERROR");
+        assert!(doc["diagnostics"].array()[0]["message"]
+            .string()
+            .contains(reason));
+        assert!(matches!(&doc["summary"], Json::Object(fields) if fields.is_empty()));
+    }
+}

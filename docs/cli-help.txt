@@ -41,7 +41,7 @@ Variation:
   mc         Run seeded Monte Carlo trials
   mismatch   Estimate mismatch for dc, ac, tran, stb or hb
   study      Run corners, Monte Carlo campaigns or multi-test studies
-  opt        Optimize SPICE parameters with adjoint gradients, WCD or minimax PVT
+  opt        Optimize SPICE parameters with adjoint gradients, WCD, minimax PVT, Pareto or multifidelity
 
 Diagnostics:
   check      Check golden waveforms and determinism
@@ -1128,8 +1128,21 @@ Optimize one or more .param values using DC or terminal transient adjoints.
                         corners. Enforce all limits and require a KKT certificate.
   --corners GRID        Add minimax axes, e.g. 'p=0.9,1.1;vdd=1,1.2;temp=-40,85'.
                         Use .param names and temp in Celsius.
-  Use --mode without --method or :STDDEV. Both modes require DC decks.
+  --mode pareto         Minimize two DC expressions subject to optional limits.
+                        Use '-i(vdd);-v(out);v(out)>=0.3' for supply current
+                        versus output voltage. Require distinct endpoint optima.
+                        The summary selects the smallest first objective on the
+                        sampled front. KKT residuals cover box bounds only.
+  --weights N           Pareto simplex samples (at least 3, default 17).
+  --mode multifidelity  Size DECK using a corrected low-fidelity DC model.
+                        Require feasibility and a scaled KKT test on DECK.
+  --low-deck FILE       Required reduced deck for multifidelity. Use the same
+                        design parameters and probes in both decks.
+  Use --mode without --method or :STDDEV. All modes require DC decks.
   --budget N            At most N design evaluations, including backtracks.
+                        Pareto includes endpoint searches. Multifidelity counts
+                        high-fidelity solves (default 100) and reports savings
+                        versus verifying every low-fidelity evaluation.
   --threads auto|N      Workers for independent tasks (1 through 256, default 20).
   --json                Report parameters, responses, margins and convergence.
 
