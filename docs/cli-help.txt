@@ -17,7 +17,7 @@ Run zams pss --poincare [--power-breakdown] --help for event shooting and cycle 
 Circuit simulation:
   demo       Run a built-in RC transient and voltage divider
   sim        Simulate a transient or check limits with --soa
-  delta      Re-simulate a SPICE edit with verified partition reuse
+  delta      Re-simulate a SPICE edit or rank ECO and extracted RC sensitivities
   op         Inspect device operating points
   dc         Sweep DC bias or select --tf or --gm-id
   ac         Sweep frequency or select --xf or --pz
@@ -232,10 +232,27 @@ directory and cannot replace input files.
 
 === zams delta --help (exit=0) ===
 Usage: zams delta <base_deck> <edited_deck> [--threads auto|N] [--json]
+       zams delta <base_deck> <edited_deck> --sens --probe EXPR [--freq HZ] [--threads auto|N] [--json]
+       zams delta <deck> --pex-sens --probe EXPR --freq HZ [--pex-tag SPEC]... [--threads auto|N] [--json]
 Re-simulate a SPICE transient after an ECO. Verify reused partitions on
 the edited deck or run a full solve and report the fallback reason.
-  --threads auto|N  Workers for residual checks (1 through 256, default 1).
-  --json            Include the edited waveform preview, endpoints and digest.
+  --sens            Rank scalar R, C, L, E and G sensitivities in the edited
+                    deck by absolute impact. Keep topology and V/I drives fixed.
+                    Report Woodbury rank, fallback reason and derivatives of
+                    real and imaginary voltage, gain in dB and phase in radians.
+  --pex-sens        Rank extracted RC on a V/I, MOS1 or diode driver. Report
+                    net and directed coupling-pair budgets for AC magnitude.
+  --pex-tag SPEC    ELEMENT,NET,LAYER[,AGGRESSOR] for one R or C. Repeat to
+                    select the mesh. Unlisted RC stays in the driver. Without
+                    tags, use all RC and the first non-ground node before ':'
+                    as net. The second node of a floating C is the aggressor.
+  --probe EXPR      Sensitivity output v(node) or v(node,ref).
+  --freq HZ         Positive frequency using deck AC phasors (AC 1 for unit
+                    drive). Omit for signed DC voltage with --sens.
+                    Impact is nominal times d(voltage or AC magnitude)/dp.
+  --threads auto|N  Residual or adjoint workers (1 through 256, default 1).
+  --json            Emit waveform preview, endpoints and digest for transient
+                    or the full sensitivity ranking and solve details.
 
 === zams op --help (exit=0) ===
 Usage: zams op --netlist FILE [OPTIONS]

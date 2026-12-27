@@ -1,3 +1,6 @@
+#[path = "delta_sens.rs"]
+mod delta_sens;
+
 use crate::{
     analysis::Table,
     cards::{Cards, SaveSet},
@@ -10,20 +13,43 @@ use zams_solve::delta_netlist::{
 };
 
 const HELP: &str = "Usage: zams delta <base_deck> <edited_deck> [--threads auto|N] [--json]
+       zams delta <base_deck> <edited_deck> --sens --probe EXPR [--freq HZ] [--threads auto|N] [--json]
+       zams delta <deck> --pex-sens --probe EXPR --freq HZ [--pex-tag SPEC]... [--threads auto|N] [--json]
 Re-simulate a SPICE transient after an ECO. Verify reused partitions on
 the edited deck or run a full solve and report the fallback reason.
-  --threads auto|N  Workers for residual checks (1 through 256, default 1).
-  --json            Include the edited waveform preview, endpoints and digest.";
+  --sens            Rank scalar R, C, L, E and G sensitivities in the edited
+                    deck by absolute impact. Keep topology and V/I drives fixed.
+                    Report Woodbury rank, fallback reason and derivatives of
+                    real and imaginary voltage, gain in dB and phase in radians.
+  --pex-sens        Rank extracted RC on a V/I, MOS1 or diode driver. Report
+                    net and directed coupling-pair budgets for AC magnitude.
+  --pex-tag SPEC    ELEMENT,NET,LAYER[,AGGRESSOR] for one R or C. Repeat to
+                    select the mesh. Unlisted RC stays in the driver. Without
+                    tags, use all RC and the first non-ground node before ':'
+                    as net. The second node of a floating C is the aggressor.
+  --probe EXPR      Sensitivity output v(node) or v(node,ref).
+  --freq HZ         Positive frequency using deck AC phasors (AC 1 for unit
+                    drive). Omit for signed DC voltage with --sens.
+                    Impact is nominal times d(voltage or AC magnitude)/dp.
+  --threads auto|N  Residual or adjoint workers (1 through 256, default 1).
+  --json            Emit waveform preview, endpoints and digest for transient
+                    or the full sensitivity ranking and solve details.";
 
 pub fn run(args: &[String], mut out: impl Write) -> Result<()> {
     if matches!(args, [flag] if crate::help::is_help(flag)) {
         writeln!(out, "{HELP}")?;
         return Ok(());
     }
-    // The solve is serial. --threads partitions the independent residual checks.
-    // The shared argument parser already handles --json.
+    // Keep single-run provenance independent of the worker budget. The
+    // shared argument parser already handles --json.
     if outcome::json() {
         outcome::report().threads = Some(1);
+    }
+    if args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--sens" | "--pex-sens"))
+    {
+        return delta_sens::run(args, &mut out);
     }
     let (base, edited, cfg) = parse(args)?;
     outcome::phase(Exit::Input);

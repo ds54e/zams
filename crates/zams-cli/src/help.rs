@@ -16,7 +16,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("sim", "Simulate a transient or check limits with --soa"),
     (
         "delta",
-        "Re-simulate a SPICE edit with verified partition reuse",
+        "Re-simulate a SPICE edit or rank ECO and extracted RC sensitivities",
     ),
     ("op", "Inspect device operating points"),
     ("dc", "Sweep DC bias or select --tf or --gm-id"),
@@ -226,6 +226,7 @@ pub fn mode(command: &str, flag: &str) -> Option<&'static str> {
 // Help can skip switches and analysis modes with optional operands.
 fn can_stand_alone(command: &str, flag: &str) -> bool {
     (command == "rpc" && flag == "--stdio")
+        || (command == "delta" && matches!(flag, "--sens" | "--pex-sens"))
         || crate::sim::is_switch(flag)
         || matches!(
             flag,
