@@ -107,6 +107,10 @@ impl<'a> DrawKey<'a> {
         self.1.is_some_and(|l| l.latent.is_some())
     }
 
+    pub(crate) fn strict_widths(self) -> bool {
+        self.1.is_some_and(|l| l.strict_widths)
+    }
+
     pub(crate) fn latent_normal(self, x: f64, limit: f64, correlated: bool) -> f64 {
         use crate::spectre::statistics::normal;
         if !self.injected() || limit.is_infinite() {
@@ -160,6 +164,7 @@ pub(crate) struct ScopeAudit {
 pub(crate) struct DrawLedger {
     audit: Option<RefCell<ScopeAudit>>,
     latent: Option<BTreeMap<u64, f64>>,
+    strict_widths: bool,
     shift: BTreeMap<u64, f64>,
     names: RefCell<BTreeMap<u64, DrawName>>,
     sites: RefCell<DrawSites>,
@@ -182,6 +187,18 @@ impl DrawLedger {
             latent: Some(x),
             ..Self::default()
         }
+    }
+
+    /// Reliability searches require a nondegenerate distribution on every probe.
+    pub(crate) fn reliability(x: BTreeMap<u64, f64>) -> Self {
+        Self {
+            strict_widths: true,
+            ..Self::latent(x)
+        }
+    }
+
+    pub(crate) fn matches(&self, sites: &DrawSites) -> bool {
+        *self.sites.borrow() == *sites
     }
     pub(crate) fn coordinates(&self) -> Option<BTreeMap<u64, f64>> {
         self.latent.clone()

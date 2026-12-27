@@ -231,6 +231,15 @@ Optionally sample a source using --source, --mean and --sigma. The DC sweep axis
   --probe EXPR          v(node) or i(branch), comma-separated in op, dc, tran or ac
   --mean X --sigma S    Mean and standard deviation in volts or amperes
   --runs N              Number of trials, numbered from zero
+  --method ais|sorm     Estimate rare failure at OP or the final DC bias (cold start).
+                       Use gauss/agauss, Spectre statistics or --source with positive --sigma.
+                       Require a strictly passing nominal and a probe spec, e.g. --spec 'v(out) > 0.4'.
+                       AIS uses --runs N (N >= 2) for the union of failed specs. It reports p_fail,
+                       sigma, approximate 95% limits, effective sample sizes and variance reduction.
+                       SORM takes one spec. It reports FORM beta, Hohenbichler-Rackwitz probability
+                       and sigma, curvatures and the MPP in independent standard-normal coordinates.
+                       SORM needs no draws. Optional --runs N adds N draws per proposal for validation.
+                       Both report total DC solves. Omit --method for ordinary Monte Carlo.
   --raw-out FILE.raw    Write one SPICE3 plot per trial for one deck point (except cosim).
   --variation MODE      Spectre statistics to sample: all (default), process, or mismatch.
                        For SPICE Gaussian expressions, mismatch samples the keyed deck draws.
@@ -528,6 +537,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 "--mean",
                 "--sigma",
                 "--runs",
+                "--method",
                 "--noise-fmax",
                 "--noise-seed",
                 "--noise-flicker",
@@ -909,7 +919,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         None
     };
     if command == "mc" {
-        crate::limits::trials(1, count(&flags, "--runs")?)?;
+        mc::check_budget(&flags, 1)?;
         let auto = flags.contains_key("--autonomous");
         let analysis = flags
             .entry("--analysis".into())
@@ -1028,7 +1038,8 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     if command == "ac" && cards.control.radians {
         flags.insert("control-radians".into(), String::new());
     }
-    let grid = mismatch(command).then(crate::front::DrawLedger::default);
+    let grid = (mismatch(command) || (command == "mc" && flags.contains_key("--method")))
+        .then(crate::front::DrawLedger::default);
     let mut plan = DeckPlan::with_grid_ledger(&cards, &flags, parasitics, grid.as_ref(), command)?;
     if transient_noise {
         if plan.template.point_count() != 1 {
@@ -1455,6 +1466,7 @@ pub(crate) struct Table {
     screening_limit: Option<usize>,
     // Capture the final sweep point, the scalar used by MC probes.
     campaign_gradient: Option<Vec<f64>>,
+    bias_gradient: Option<dcmatch::BiasGradient>,
     campaign_rank: Option<(
         screening::campaign_rank::RankSpec,
         Option<screening::campaign_rank::Ranking>,

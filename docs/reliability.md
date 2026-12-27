@@ -19,6 +19,34 @@ The final fixed sample uses an independent stream, 10% nominal draws and 90% spl
 
 Resume requires the same proposal, method, specs and budget. Choose N before running. Repeatedly extending a run until its interval meets a target invalidates nominal coverage. With `--scaled-sigma`, N is divided among unweighted scales 2, 3 and 4. The fit uses `ln P = a + b ln s - c/s²`. A zero count can prevent a fit. Extrapolation always exits inconclusive.
 
+## AIS and SORM at a DC bias
+
+Use `mc --method ais` for adaptive importance sampling or `mc --method sorm` for a local second-order reliability estimate. Both start from a strictly passing nominal design and use DC mismatch sensitivities. The default analysis is OP. With `--analysis dc`, each draw starts cold at the final bias of a single sweep axis.
+
+```sh
+cat > divider.sp <<'SPICE'
+Diode-loaded divider
+.option temp=27 tnom=27 reltol=1e-10 abstol=1e-15 vntol=1e-12
+.param drive=agauss(0.9,0.05,1) mismatch=agauss(0,1,1)
+Vin in 0 {drive}
+Rtop in out {1000+6.25*mismatch*mismatch}
+Rbot out 0 1k
+Dload out 0 2.061153626686912e-13 0.025
+.op
+.end
+SPICE
+zams mc --netlist divider.sp --method ais --spec 'v(out) < 0.5' --runs 8192 --seed 34 --threads 4 --json
+zams mc --netlist divider.sp --method sorm --spec 'v(out) < 0.5' --threads 4 --json
+```
+
+At 0.5 V the diode draws 100 µA. Writing the two independent standard normals as X and Y, failure requires X ≥ 4 + 0.075 Y². Integrating the conditional Gaussian tail gives about 2.4704e-5, or 4.0584σ.
+
+Read one row per corner in `runs[0].table`. AIS finds one proposal center per spec and evaluates all limits on each sampled circuit. `p_fail` estimates the probability of any failure. `ci95_low` and `ci95_high` are approximate normal limits. `ess` measures all likelihood weights and `failure_ess` measures the failure contributions. `vrf` compares the estimated variance to crude MC at equal sample counts. A small failure ESS or a missed failure region can make the interval optimistic.
+
+SORM requires one spec and an isolated most probable point (MPP). `beta_form` is the distance to the MPP. `mpp` uses independent normal coordinates in `draw_labels` order, before applying correlation. `principal_curvatures` lists the signed curvatures of the failure boundary. `p_fail_sorm` and `sigma_sorm` use the Hohenbichler–Rackwitz correction. `p_fail_breitung` gives the other local approximation. Optional `--runs N` adds N adapted and N isotropic draws to check the approximation. Both methods include searches, paired DC solves and any sampling in `spice_solves`.
+
+Use voltage, differential voltage or branch-current probes in `--spec`. These methods require positive spreads and a positive definite correlation matrix. They reject changes to draw sites or correlations, unresolved solves, deck assertions, RAW output, `--phase-counters`, `--min-yield` and full trial reports. Omit `--method` for ordinary MC.
+
 ## Dynamic limits and aging
 
 Use `.assert v(g,s) 1.2` for an absolute limit, `.assert v(g,s) max=1.2` for a signed ceiling or `.assert v(g,s) min=-0.3` for a signed floor. `sim --soa` reports the resolved peak, time and verdict. Mandatory assertions exit nonzero on excess or unknown time resolution, including when a command-line probe overrides advisory `.soa` cards. This applies to each transient MC trial and to netlist runs with `wave four`, `wave fft`, `mismatch tran` and transient `sens` without `--design`. Transient `sens --design` skips `.assert` and warns on stderr. Run `sim --soa` separately to enforce limits.

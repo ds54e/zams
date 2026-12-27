@@ -38,7 +38,7 @@ Mixed-signal simulation and automation:
   rpc        Serve stateful JSON-RPC 2.0 over stdio
 
 Variation:
-  mc         Run seeded Monte Carlo trials
+  mc         Run seeded Monte Carlo trials or estimate rare failures with AIS or SORM
   mismatch   Estimate mismatch for dc, ac, tran, stb or hb
   study      Run corners, Monte Carlo campaigns or multi-test studies
   opt        Optimize SPICE parameters with adjoint gradients
@@ -1033,6 +1033,15 @@ Optionally sample a source using --source, --mean and --sigma. The DC sweep axis
   --probe EXPR          v(node) or i(branch), comma-separated in op, dc, tran or ac
   --mean X --sigma S    Mean and standard deviation in volts or amperes
   --runs N              Number of trials, numbered from zero
+  --method ais|sorm     Estimate rare failure at OP or the final DC bias (cold start).
+                       Use gauss/agauss, Spectre statistics or --source with positive --sigma.
+                       Require a strictly passing nominal and a probe spec, e.g. --spec 'v(out) > 0.4'.
+                       AIS uses --runs N (N >= 2) for the union of failed specs. It reports p_fail,
+                       sigma, approximate 95% limits, effective sample sizes and variance reduction.
+                       SORM takes one spec. It reports FORM beta, Hohenbichler-Rackwitz probability
+                       and sigma, curvatures and the MPP in independent standard-normal coordinates.
+                       SORM needs no draws. Optional --runs N adds N draws per proposal for validation.
+                       Both report total DC solves. Omit --method for ordinary Monte Carlo.
   --raw-out FILE.raw    Write one SPICE3 plot per trial for one deck point (except cosim).
   --variation MODE      Spectre statistics to sample: all (default), process, or mismatch.
                        For SPICE Gaussian expressions, mismatch samples the keyed deck draws.

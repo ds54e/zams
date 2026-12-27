@@ -1,4 +1,5 @@
 pub(super) mod cosim;
+mod high_sigma;
 #[cfg(test)]
 mod mfmc_tests;
 pub(super) mod scalar;
@@ -13,6 +14,13 @@ use zams_solve::mfmc::{FallbackReason, MfmcConfig};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::{fs::File, io::BufWriter, path::PathBuf};
+
+pub(super) fn check_budget(flags: &Flags, corners: usize) -> Result<()> {
+    if let Some(method) = flags.get("--method") {
+        return high_sigma::validate(method, flags, corners).map_err(crate::usage_error);
+    }
+    crate::limits::trials(corners, count(flags, "--runs")?)
+}
 
 pub(super) fn min_yield(flags: &Flags) -> Result<Option<f64>> {
     let Some(pct) = flags.get("--min-yield") else {
@@ -526,6 +534,9 @@ pub(super) fn schema_deck(
     flags: &Flags,
     cache: &crate::deck::ModelCache,
 ) -> Result<LoadedDeck> {
+    if flags.contains_key("--method") {
+        return plan.nominal_point(point, cache);
+    }
     plan.nominal_point(point, cache).or_else(|nominal_error| {
         (0..count(flags, "--runs")?)
             .find_map(|run| plan.point_for_run(point, run, cache).ok())
@@ -845,6 +856,10 @@ pub(super) fn run(
         {
             return Err(format!("MC --source {name} is also the .dc sweep axis").into());
         }
+    }
+    if let Some(method) = flags.get("--method") {
+        high_sigma::run(method, plan, point, flags, table, spool, &distribution)?;
+        return Ok(Vec::new());
     }
     if flags.contains_key(BUDGET_FLAG) {
         run_mfmc(plan, point, &deck, flags, table, spool, &distribution)?;

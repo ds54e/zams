@@ -3,12 +3,30 @@
 use super::{Result, Table};
 
 pub(in crate::analysis) struct Spec {
-    name: String,
+    pub(super) name: String,
     compare: fn(f64, f64) -> bool,
-    threshold: f64,
+    pub(super) threshold: f64,
 }
 
 impl Spec {
+    // Both reliability solvers use a positive margin on the passing side.
+    pub(super) fn sign(&self) -> f64 {
+        if (self.compare)(0., 1.) {
+            -1.
+        } else {
+            1.
+        }
+    }
+
+    pub(super) fn sample_margin(&self, value: f64) -> f64 {
+        // A draw exactly at an inclusive limit still passes the user's spec.
+        if value == self.threshold && (self.compare)(value, self.threshold) {
+            f64::MIN_POSITIVE
+        } else {
+            self.sign() * (value - self.threshold)
+        }
+    }
+
     pub fn parse(text: &str) -> Result<Self> {
         let invalid = || format!("invalid --spec {text:?}, expected 'measurement <|<=|>|>= value'");
         let mut parts = text.split_whitespace();
