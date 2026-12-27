@@ -1,5 +1,6 @@
 use super::*;
 use crate::{json_number, outcome, spectrum::Spectrum, Exit};
+use zams_cli::crossing_contract::{arrival, crossing_coordinate, linear_hit, Direction};
 use zams_solve::Complex64;
 
 pub(super) fn run(
@@ -56,21 +57,23 @@ pub(super) fn run(
     }
     if strobe {
         let v = number("--threshold", get("--threshold")?)?;
-        let rising = match get("--edge")? {
-            "rising" => true,
-            "falling" => false,
+        let direction = match get("--edge")? {
+            "rising" => Direction::Rise,
+            "falling" => Direction::Fall,
             _ => return Err("invalid --edge".into()),
         };
         let mut times = vec![];
         let mut values = vec![];
         for (i, p) in aux.windows(2).enumerate() {
-            if (p[0] >= v) != rising && (p[1] >= v) == rising {
+            if arrival(p[0], p[1], v) == Some(direction) {
                 if n == Some(values.len()) {
                     break;
                 }
-                let a = (v - p[0]) / (p[1] - p[0]);
-                times.push(t[i] + a * (t[i + 1] - t[i]));
-                values.push(y[i] + a * (y[i + 1] - y[i]));
+                times.push(linear_hit(t[i], t[i + 1], p[0], p[1], v).0);
+                if !y[i].is_finite() || !y[i + 1].is_finite() {
+                    return Err(Exit::Inconclusive.error("nonfinite conversion data"));
+                }
+                values.push(crossing_coordinate(y[i], y[i + 1], p[0], p[1], v));
             }
         }
         t = times;

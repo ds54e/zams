@@ -576,6 +576,8 @@ for cmd, names in nested.items():
 
 long_flag = re.compile(r"(?<![\w-])--[A-Za-z0-9][\w-]*")
 flags = {name: set(long_flag.findall(body)) for name, body in topics.items()}
+if not {"--align", "--ttol"} <= flags["wave --help"]:
+    fail("wave --help must expose diff alignment and timing tolerance")
 all_flags = set.union(*flags.values())
 global_flags = flags["--help"] & {"--json", "--out", "--help"}
 short_flags = set(re.findall(r"(?<![\w-])-[A-Za-z](?![\w-])", help_text))

@@ -3,6 +3,8 @@ use crate::{expr, number, quoted, Result, JSON_V1_PREFIX};
 use std::{io::Write, ops::Range};
 use zams_cli::numeric::{parse_scale, ParsedScale};
 
+mod aligned;
+
 #[derive(Clone, Copy, PartialEq)]
 enum Format {
     Compact,
@@ -15,7 +17,9 @@ pub(super) struct Options<'a> {
     format: Format,
     atol: f64,
     rtol: f64,
-    level: f64,
+    level: Option<f64>,
+    align: bool,
+    ttol: Option<f64>,
 }
 
 pub(super) fn tolerance(flags: &Flags, flag: &str) -> Result<f64> {
@@ -55,8 +59,12 @@ impl<'a> Options<'a> {
             level: flags
                 .get("--cross")
                 .map(|v| number("--cross", v))
-                .transpose()?
-                .unwrap_or(0.),
+                .transpose()?,
+            align: flags.contains_key("--align") || flags.contains_key("--ttol"),
+            ttol: flags
+                .contains_key("--ttol")
+                .then(|| tolerance(flags, "--ttol"))
+                .transpose()?,
         })
     }
 }
@@ -70,6 +78,16 @@ struct Crossings {
 }
 
 impl Crossings {
+    fn pair(&mut self, left: Option<(f64, bool)>, time: f64, rising: bool) {
+        self.right += 1;
+        match left {
+            Some((t, up)) if up == rising => {
+                self.peak = Some(self.peak.unwrap_or(0.).max((time - t).abs()));
+            }
+            _ => self.unmatched = true,
+        }
+    }
+
     fn observe_run(
         &mut self,
         left: &mut Recording,
@@ -88,13 +106,7 @@ impl Crossings {
         self.left += edges.len() as u64;
         let mut edges = edges.into_iter();
         right.crossings(columns.1, rows.1, level, |_, time, rising| {
-            self.right += 1;
-            match edges.next() {
-                Some((t, up)) if up == rising => {
-                    self.peak = Some(self.peak.unwrap_or(0.).max((time - t).abs()));
-                }
-                _ => self.unmatched = true,
-            }
+            self.pair(edges.next(), time, rising);
             Ok(())
         })?;
         self.unmatched |= edges.len() != 0;
@@ -106,6 +118,7 @@ impl Crossings {
 struct Errors {
     outside: u64,
     peak: f64,
+    relative: f64,
     at: Option<f64>,
     // Sum of squared errors normalized to the largest error seen so far.
     squares: f64,
@@ -115,34 +128,48 @@ struct Errors {
     spectral: Option<f64>,
 }
 impl Errors {
-    fn observe(&mut self, a: f64, b: f64, time: f64, atol: f64, rtol: f64) {
-        if a == b || a.to_bits() == b.to_bits() {
+    // Alignment can have two directional residuals per grid point. Count
+    // the point once and accumulate the worse absolute error for RMS.
+    fn observe<const N: usize>(
+        &mut self,
+        comparisons: [(f64, f64); N],
+        time: f64,
+        atol: f64,
+        rtol: f64,
+    ) {
+        let mut error = 0_f64;
+        let mut outside = false;
+        for (a, b) in comparisons {
+            if a == b || a.to_bits() == b.to_bits() {
+                continue;
+            }
+            if !a.is_finite() || !b.is_finite() {
+                error = f64::INFINITY;
+                outside = true;
+                continue;
+            }
+            let scale = a.abs().max(b.abs());
+            let delta = (a - b).abs();
+            if delta.is_finite() {
+                self.relative = self.relative.max(delta / scale);
+                outside |= delta > atol + rtol * scale;
+                error = error.max(if self.half { 0.5 * delta } else { delta });
+            } else {
+                let relative = (a / scale - b / scale).abs();
+                self.relative = self.relative.max(relative);
+                outside |= relative > atol / scale + rtol;
+                if !self.half {
+                    self.peak *= 0.5;
+                    error *= 0.5;
+                    self.half = true;
+                }
+                error = error.max((0.5 * a - 0.5 * b).abs());
+            }
+        }
+        self.outside += u64::from(outside);
+        if error == 0. {
             return;
         }
-        let finite = a.is_finite() && b.is_finite();
-        let error = if finite { (a - b).abs() } else { f64::INFINITY };
-        let scale = a.abs().max(b.abs());
-        let allowed = atol + rtol * scale;
-        let within = finite
-            && if error.is_finite() {
-                error <= allowed
-            } else {
-                (a / scale - b / scale).abs() <= atol / scale + rtol
-            };
-        self.outside += u64::from(!within);
-        if finite && error.is_infinite() && !self.half {
-            self.peak *= 0.5;
-            self.half = true;
-        }
-        let error = if finite && self.half {
-            if error.is_finite() {
-                error * 0.5
-            } else {
-                (0.5 * a - 0.5 * b).abs()
-            }
-        } else {
-            error
-        };
         if error > self.peak {
             self.squares *= (self.peak / error).powi(2);
             self.peak = error;
@@ -168,6 +195,7 @@ pub(super) fn compare(
         atol,
         rtol,
         level,
+        ..
     } = options;
     let times = [left.time_column()?, right.time_column()?];
     let mut cols = columns(left, probes)?;
@@ -196,6 +224,10 @@ pub(super) fn compare(
                 ..Errors::default()
             },
         ));
+    }
+    if options.align {
+        let samples = aligned::compare(left, right, runs, window, &mut pairs, &options)?;
+        return write_report(out, left.labels(), pairs, samples, options);
     }
     let mut samples = 0;
     for run in runs {
@@ -235,7 +267,7 @@ pub(super) fn compare(
                 let x = left.samples(*c, i..i + n)?;
                 let y = right.samples(*d, j..j + n)?;
                 for ((x, y), &t) in x.into_iter().zip(y).zip(time.as_ref().unwrap()) {
-                    errors.observe(x, y, t, atol, rtol);
+                    errors.observe([(x, y)], t, atol, rtol);
                 }
             }
             offset += n;
@@ -247,7 +279,7 @@ pub(super) fn compare(
                     right,
                     (*c, *d),
                     (a.clone(), b.clone()),
-                    level,
+                    level.unwrap_or(0.),
                 )?;
                 if let Some(peak) = errors.spectral {
                     errors.spectral =
@@ -275,16 +307,35 @@ fn write_report(
         atol,
         rtol,
         level,
+        align,
+        ttol,
         ..
     } = options;
     let json = format == Format::Json;
+    let ttol_s = ttol.unwrap_or(0.);
     if json {
         write!(
             out,
-            "{{{JSON_V1_PREFIX}\"atol\":{},\"rtol\":{},\"cross\":{},\"probes\":[",
+            "{{{JSON_V1_PREFIX}\"atol\":{},\"rtol\":{},",
             JsonNumber(atol),
             JsonNumber(rtol),
-            JsonNumber(level)
+        )?;
+        if align {
+            write!(
+                out,
+                "\"aligned_points\":{samples},\"ttol_s\":{},\"cross\":{},",
+                JsonNumber(ttol_s),
+                JsonNumber::optional(level),
+            )?;
+        } else {
+            write!(out, "\"cross\":{},", JsonNumber(level.unwrap_or(0.)))?;
+        }
+        write!(out, "\"probes\":[")?;
+    } else if align {
+        writeln!(
+            out,
+            "probe,aligned_points,mismatches,max_abs_err,max_rel_err,rms_err,worst_time,ttol_s,\
+             crossings_left,crossings_right,crossing_delta_s,timing_mismatch"
         )?;
     } else {
         write!(out, "probe,samples,mismatches,max_abs,rms,time_s")?;
@@ -310,10 +361,29 @@ fn write_report(
         let (peak, rms) = (errors.peak * units, rms * units);
         let crossings = errors.crossings;
         let shift = crossings.peak.filter(|_| !crossings.unmatched);
-        if json {
-            if i != 0 {
-                write!(out, ",")?;
-            }
+        let timing_mismatch =
+            ttol.is_some_and(|tol| crossings.unmatched || shift.is_some_and(|delta| delta > tol));
+        mismatch |= timing_mismatch;
+        if json && i != 0 {
+            write!(out, ",")?;
+        }
+        if align && json {
+            write!(
+                out,
+                "{{\"probe\":{},\"aligned_points\":{samples},\"mismatches\":{outside},\
+                 \"max_abs_err\":{},\"max_rel_err\":{},\"rms_err\":{},\"worst_time\":{},\
+                 \"crossings_left\":{},\"crossings_right\":{},\"crossing_delta_s\":{},\
+                 \"timing_mismatch\":{timing_mismatch}}}",
+                quoted(label),
+                JsonNumber(peak),
+                JsonNumber(errors.relative),
+                JsonNumber(rms),
+                JsonNumber::optional(errors.at),
+                crossings.left,
+                crossings.right,
+                JsonNumber::optional(shift),
+            )?;
+        } else if json {
             write!(
                 out,
                 "{{\"probe\":{},\"samples\":{samples},\"mismatches\":{outside},\
@@ -331,17 +401,26 @@ fn write_report(
             )?;
         } else {
             csv_field(out, label)?;
-            write!(out, ",{samples},{outside},{peak},{rms},")?;
+            write!(out, ",{samples},{outside},{peak},")?;
+            if align {
+                write!(out, "{},", errors.relative)?;
+            }
+            write!(out, "{rms},")?;
             if let Some(at) = errors.at {
                 write!(out, "{at}")?;
             }
-            if format == Format::Csv {
+            if align {
+                write!(out, ",{ttol_s}")?;
+            }
+            if align || format == Format::Csv {
                 write!(out, ",{},{},", crossings.left, crossings.right)?;
                 if let Some(delta) = shift {
                     write!(out, "{delta}")?;
                 }
                 write!(out, ",")?;
-                if let Some(delta) = errors.spectral {
+                if align {
+                    write!(out, "{timing_mismatch}")?;
+                } else if let Some(delta) = errors.spectral {
                     write!(out, "{delta}")?;
                 }
             }

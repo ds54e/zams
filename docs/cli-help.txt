@@ -1256,7 +1256,7 @@ Indexed recordings may use .zwf or .xwf2.
   query  FILE --probe A,B [--format csv|json] [--out FILE]
                                                    Read named signals, requiring samples
   diff   FILE OTHER [--probe A,B] [--atol N] [--rtol N] [--format csv|json] [--cross LEVEL]
-                                                   Compare corresponding samples
+         [--align] [--ttol SEC]                    Compare samples or align adaptive time grids
   zoom   FILE --probe LABEL --start SEC --end SEC  Summarize sample count, minimum and maximum
   find   FILE --probe LABEL --cross LEVEL          List interpolated threshold crossings
   eye    FILE --probe P[,N] --ui SEC [--phase SEC] [--threshold V] [--no-prune]
@@ -1298,8 +1298,16 @@ Recovery and target-BER analysis require at least 64 qualifying transitions.
 Height is measured half a UI after the edge. Width and jitter are in seconds, height in volts.
 The default threshold is mid-swing for one probe and zero for a differential pair.
 Use --wave-in FILE and --other FILE in place of positional input files.
-Output defaults to stdout. Diff requires equal time grids and defaults to zero tolerance.
-Diff defaults to compact CSV. Select --format to include crossing counts, maximum absolute
+Output defaults to stdout. By default diff requires equal grids and uses zero tolerance.
+With --align, diff linearly interpolates the union of knots and both ends of each run's
+overlap. Times must increase strictly and samples must be finite. No extrapolation.
+--ttol SEC (e.g. 10p) implies --align. At each point compare both ways against the closest
+amplitude within +/- SEC, clipped to the overlap. The larger error contributes to RMS.
+Both directions must meet --atol + --rtol times the larger absolute amplitude.
+--ttol also fails unmatched crossings or shifts over SEC, even with loose amplitude limits.
+Aligned diff reports the largest matched shift on the original grids. --cross defaults
+to the midpoint of the combined swing per run and probe. No arrivals give no shift.
+Without alignment, diff defaults to compact CSV. Select --format for crossing counts, maximum absolute
 crossing time shift (--cross defaults to 0) and maximum one-sided FFT amplitude change.
 Crossings must match in order and direction within each run. FFT uses sample order and
 requires a power of two samples (2 to 2^24) per nonempty run. Unavailable metrics are

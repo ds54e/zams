@@ -5,6 +5,8 @@ pub mod cosim {
     pub mod inproc;
 }
 pub mod cosim_config;
+#[doc(hidden)]
+pub mod crossing_contract;
 pub mod env_compat;
 pub mod error_bars;
 pub mod fst;
@@ -20,6 +22,9 @@ pub mod phase_counters;
 pub mod publish;
 pub mod rnm_check;
 pub mod rpc_core;
+// The embedded command graph already declares the shared scaling helpers.
+#[cfg(not(feature = "embedded"))]
+mod scaled;
 pub mod source_text;
 pub mod vams;
 pub mod xwf2;
