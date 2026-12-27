@@ -106,6 +106,15 @@ cargo test --offline --locked --manifest-path "$core" --workspace
 
 cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}" cargo test --offline --locked --workspace
+
+# Test the research solvers separately and keep them out of the default CLI.
+cli_features=$(cargo tree --offline --locked -e features -p zams-cli --format '{f}')
+if [[ $cli_features == *legacy-islands* ]]; then
+  echo "The default zams-cli build must not enable legacy-islands" >&2
+  exit 1
+fi
+RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}" cargo test --offline --locked -p zams-solve --features legacy-islands
+
 cargo build --offline --locked --workspace --release
 # Compare the complete byte stream. Command substitution strips trailing newlines.
 python3 - "$target_dir/release/zams" "$version" <<'PY'
