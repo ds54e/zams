@@ -31,13 +31,18 @@ impl Metric {
             (spec, None)
         };
         let name = name.to_ascii_lowercase();
-        if !deck
+        match deck
             .measures
             .iter()
-            .any(|m| m.name.eq_ignore_ascii_case(&name))
-            && !name.starts_with("v(")
+            .find(|m| m.name.eq_ignore_ascii_case(&name))
         {
-            return Err(format!("unknown --spec metric {name:?}").into());
+            None if !name.starts_with("v(") => {
+                return Err(Exit::Usage.error(format!("unknown --spec metric {name:?}")));
+            }
+            Some(m) if m.analysis == "dc" && deck.dc2.is_some() => {
+                return Err(Exit::Input.error("ECO DC measurements require a single sweep axis"));
+            }
+            _ => {}
         }
         Ok(Self { name, limit })
     }
@@ -114,9 +119,6 @@ impl Metric {
                 }
             }
             "dc" => {
-                if deck.dc2.is_some() {
-                    return Err("ECO DC measurements require a single sweep axis".into());
-                }
                 let mut sweep = |name: &str, values: &[f64]| {
                     analysis::single_dc(deck, &mut c, &r, name, values, &mut None, |at, x, _| {
                         measure::sample_state(&mut readings, at, x);
@@ -133,7 +135,11 @@ impl Metric {
                     measure::sample_state(&mut readings, 0., &bias);
                 }
             }
-            other => return Err(format!("unsupported ECO measurement analysis {other}").into()),
+            other => {
+                return Err(
+                    Exit::Input.error(format!("unsupported ECO measurement analysis {other}"))
+                );
+            }
         }
         measure::graded_values(&readings)
             .into_iter()

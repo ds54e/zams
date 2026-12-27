@@ -57,18 +57,26 @@ pub(super) fn publish(
     old: &Layout,
     new: &Layout,
     edits: &[Change],
-    values: &[f64],
+    replay: &[f64],
+    after: f64,
 ) -> Result<()> {
-    let before = values[0];
-    let after = values[values.len() - 1];
+    let before = replay[0];
+    let replay_all = replay[edits.len()];
     let total = after - before;
+    // The ordered steps telescope on the old host. Subtract the endpoints
+    // directly so rounding in per-net subtotals cannot create a residual.
+    let sum = replay_all - before;
+    let residual = after - replay_all;
+    if ![total, sum, residual].into_iter().all(f64::is_finite) {
+        return Err("unrepresentable ECO difference".into());
+    }
     let mut totals = BTreeMap::<&str, Delta>::new();
     let mut segments = Vec::new();
     for (i, edit) in edits.iter().enumerate() {
         let a = edit.old.map(|j| old.map.records[j].nominal_value);
         let b = edit.new.map(|j| new.map.records[j].nominal_value);
         let value = b.unwrap_or_default() - a.unwrap_or_default();
-        let change = values[i + 1] - values[i];
+        let change = replay[i + 1] - replay[i];
         // A mirrored coupling has already been deduplicated by the importer.
         // Charge it once to its owning D_NET, retaining the other plate by name.
         totals
@@ -93,8 +101,8 @@ pub(super) fn publish(
                 .map_or_else(|| "null".into(), |n| quoted(&n.to_ascii_lowercase())),
             status(a.is_some(), b.is_some()),
             i + 1,
-            values[i],
-            values[i + 1],
+            replay[i],
+            replay[i + 1],
             json_number(a),
             json_number(b),
             delta.fields()?,
@@ -120,12 +128,7 @@ pub(super) fn publish(
         );
         nets.push((name, delta.metric, fields));
     }
-    let sum = nets.iter().fold(0., |sum, (_, x, _)| sum + x);
-    let residual = total - sum;
-    if !residual.is_finite() {
-        return Err("unrepresentable ECO residual".into());
-    }
-    let scale = values.iter().map(|v| v.abs()).fold(0., f64::max);
+    let scale = replay.iter().map(|v| v.abs()).fold(after.abs(), f64::max);
     let tolerance = 64. * f64::EPSILON * scale;
     let additive = residual.abs() <= tolerance;
     let mut check = Check::new(
@@ -142,9 +145,9 @@ pub(super) fn publish(
     outcome::check(check);
     writeln!(
         outcome::stdout(),
-        r#"{{"mode":"eco","attribution":"ordered_replay","metric":{},"solves":{},"old_metric":{before},"new_metric":{after},"delta_metric":{total},"total_delta_metric":{total},"sum_attributed_delta":{sum},"residual":{residual},"additive":{additive},"nets":[{}],"segments":[{}]}}"#,
+        r#"{{"mode":"eco","attribution":"ordered_replay","metric":{},"solves":{},"old_metric":{before},"new_metric":{after},"replay_all_metric":{replay_all},"delta_metric":{total},"total_delta_metric":{total},"sum_attributed_delta":{sum},"residual":{residual},"additive":{additive},"nets":[{}],"segments":[{}]}}"#,
         quoted(metric),
-        values.len(),
+        replay.len() + 1,
         ranked(nets),
         ranked(segments)
     )?;

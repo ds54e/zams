@@ -87,6 +87,14 @@ fn coords(j: &Json) -> Vec<f64> {
     j.array().iter().map(Json::number).collect()
 }
 
+fn check<'a>(report: &'a Json, kind: &str) -> &'a Json {
+    report["checks"]
+        .array()
+        .iter()
+        .find(|row| row["kind"].string() == kind)
+        .unwrap()
+}
+
 #[test]
 fn why_pex_eco_delay_matches_live_solves_and_physical_terminals() {
     let c = Case::new(DELAY);
@@ -105,14 +113,18 @@ fn why_pex_eco_delay_matches_live_solves_and_physical_terminals() {
     assert_eq!(bytes, run(&c, "4"));
     let result = json::parse(std::str::from_utf8(&bytes).unwrap());
     let s = &result["summary"];
-    assert_eq!(s["solves"].number(), 3.);
+    assert_eq!(s["solves"].number(), 4.);
     assert_eq!(s["old_metric"].number(), old);
+    assert_eq!(s["replay_all_metric"].number(), new);
     assert_eq!(s["new_metric"].number(), new);
     for field in ["delta_metric", "total_delta_metric", "sum_attributed_delta"] {
         assert_eq!(s[field].number(), new - old);
     }
     assert_eq!(s["residual"].number(), 0.);
     assert!(matches!(s["additive"], Json::True));
+    let spec = check(&result, "spec");
+    assert_eq!(spec["status"].string(), "FAIL");
+    assert!(matches!(spec["binding"], Json::False));
     let nets = s["nets"].array();
     assert_eq!(
         nets.len(),
@@ -163,6 +175,7 @@ fn why_pex_eco_identical_files_are_exactly_zero() {
     c.write("old.spef", &route(100, 5));
     let result = c.run(&[&ECO[..6], &["old.spef"]].concat(), 0);
     let s = &result["summary"];
+    assert_eq!(s["solves"].number(), 2.);
     assert_eq!(
         s["old_metric"].number().to_bits(),
         s["new_metric"].number().to_bits()
@@ -172,6 +185,64 @@ fn why_pex_eco_identical_files_are_exactly_zero() {
     }
     assert!(s["nets"].array().is_empty());
     assert!(s["segments"].array().is_empty());
+}
+
+#[test]
+fn why_pex_eco_keeps_a_pin_rebinding_out_of_the_last_resistor_delta() {
+    let c = Case::new("divider\nVin in 0 1\nRfeed in out 1k\nRload out 0 1k\n.end");
+    let old = "*SPEF
+*R_UNIT 1 OHM
+*D_NET out 0
+*CONN
+*P out O
+*I Rload:1 I
+*RES
+1 out Rload:1 1000
+*END";
+    c.write("old.spef", old);
+    let unbound = old.replace("*I ", "*P ");
+    c.write("new.spef", &unbound.replace("1000", "2000"));
+    // On the old host the wire is in series with Rload. As a port its far
+    // end is unloaded, so the real new divider has just two 1 kohm arms.
+    let j = c.run(&[ECO, &["--spec", "v(out) >= 0.6"]].concat(), 5);
+    let s = &j["summary"];
+    let (before, replay, after) = (2. / 3., 0.75, 0.5);
+    assert_eq!(s["solves"].number(), 3.);
+    assert!((s["old_metric"].number() - before).abs() < 1e-14);
+    assert!((s["new_metric"].number() - after).abs() < 1e-14);
+    assert!((s["delta_metric"].number() - (after - before)).abs() < 1e-14);
+    assert!((s["sum_attributed_delta"].number() - (replay - before)).abs() < 1e-14);
+    assert!((s["residual"].number() - (after - replay)).abs() < 1e-14);
+    assert!(matches!(s["additive"], Json::False));
+    for group in ["nets", "segments"] {
+        let rows = s[group].array();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["delta_r"].number(), 1000.);
+        assert_eq!(
+            rows[0]["delta_metric"].number(),
+            s["sum_attributed_delta"].number()
+        );
+    }
+    let segment = &s["segments"].array()[0];
+    assert!((segment["metric_after"].number() - replay).abs() < 1e-14);
+    assert_eq!(
+        segment["metric_after"].number(),
+        s["replay_all_metric"].number()
+    );
+    let spec = check(&j, "spec");
+    assert_eq!(spec["value"].number(), s["new_metric"].number());
+    assert_eq!(spec["status"].string(), "FAIL");
+    let additivity = check(&j, "additivity");
+    assert_eq!(additivity["status"].string(), "INCONCLUSIVE");
+    assert_eq!(additivity["value"].number(), s["residual"].number().abs());
+
+    // With only the pin change, the entire measured delta is unmodeled.
+    c.write("new.spef", &unbound);
+    let j = c.run(&[ECO, &["--spec", "v(out)"]].concat(), 5);
+    let s = &j["summary"];
+    assert!(s["segments"].array().is_empty());
+    assert_eq!(s["sum_attributed_delta"].number(), 0.);
+    assert_eq!(s["residual"].number(), s["delta_metric"].number());
 }
 
 #[test]
@@ -193,6 +264,82 @@ fn why_pex_eco_rejects_missing_conflicting_and_unreadable_inputs() {
     reject(&ECO[3..], 3, "new.spef");
     c.write("new.spef", "*SPEF\n*D_NET b 0\n*RES\n1 b b:1 999");
     reject(&ECO[3..], 3, "new.spef");
+}
+
+fn write_cap_eco(c: &Case) {
+    for (name, cap) in [("old.spef", 1), ("new.spef", 2)] {
+        c.write(
+            name,
+            &format!("*SPEF\n*C_UNIT 1 PF\n*D_NET out {cap}\n*CAP\n1 out {cap}\n*END"),
+        );
+    }
+}
+
+fn reject_measurement(cards: &str, args: &[&str], code: i32, want: &str) {
+    let c = Case::new(&format!(
+        "divider\nV1 in 0 1\nV2 low 0 0\nR1 in out 1k\nR2 out low 1k\n{cards}\n.end"
+    ));
+    write_cap_eco(&c);
+    let j = c.run(&[ECO, args].concat(), code);
+    assert_eq!(j["status"].string(), "ERROR");
+    assert!(j["checks"].array().is_empty());
+    let diagnostic = &j["diagnostics"].array()[0];
+    assert_eq!(
+        diagnostic["code"].string(),
+        if code == 2 { "USAGE" } else { "INPUT" }
+    );
+    let message = diagnostic["message"].string();
+    assert!(message.contains(want), "{message}");
+}
+
+#[test]
+fn why_pex_eco_rejects_unknown_spec() {
+    reject_measurement(
+        ".dc V1 0 1 0.5\n.meas dc sample find v(out) at=1",
+        &["--spec", "missing"],
+        2,
+        "unknown --spec metric \"missing\"",
+    );
+}
+
+#[test]
+fn why_pex_eco_requires_spec_for_multiple_measurements() {
+    reject_measurement(
+        ".dc V1 0 1 0.5\n.meas dc first min v(out)\n.meas dc second max v(out)",
+        &[],
+        2,
+        "select one ECO measurement or voltage with --spec",
+    );
+}
+
+#[test]
+fn why_pex_eco_rejects_unsupported_measurement_analysis() {
+    reject_measurement(
+        ".meas noise sample find v(out) at=1",
+        &[],
+        3,
+        "expected .meas tran|dc|ac",
+    );
+}
+
+#[test]
+fn why_pex_eco_rejects_two_axis_dc() {
+    reject_measurement(
+        ".dc V1 0 1 0.5 V2 0 1 0.5\n.meas dc sample find v(out) at=1",
+        &[],
+        3,
+        "ECO DC measurements require a single sweep axis",
+    );
+}
+
+#[test]
+fn why_pex_eco_rejects_stepped_decks() {
+    reject_measurement(
+        ".param corner=1\n.step param corner list 1 2\n.dc V1 0 1 0.5\n.meas dc sample find v(out) at=1",
+        &[],
+        3,
+        "why pex requires a single deck point",
+    );
 }
 
 #[test]
@@ -273,12 +420,7 @@ fn why_pex_eco_added_removed_and_tied_segments_keep_their_own_sites() {
 #[test]
 fn why_pex_eco_ac_gain_matches_the_one_pole_response() {
     let c = Case::new("low-pass\nV1 in 0 0 ac 1\nR1 in out 1k\n.ac lin 2 100meg 200meg\n.meas ac gain find vm(out) at=100meg\n.end");
-    for (name, cap) in [("old", 1), ("new", 2)] {
-        c.write(
-            &format!("{name}.spef"),
-            &format!("*SPEF\n*C_UNIT 1 PF\n*D_NET out {cap}\n*CAP\n1 out {cap}\n*END"),
-        );
-    }
+    write_cap_eco(&c);
     let j = c.run(&[ECO, &["--spec", "gain > 0.75"]].concat(), 0);
     let s = &j["summary"];
     let gain = |pf| 1. / f64::hypot(1., std::f64::consts::TAU * 0.1 * pf);
@@ -286,6 +428,51 @@ fn why_pex_eco_ac_gain_matches_the_one_pole_response() {
     assert!((s["new_metric"].number() - gain(2.)).abs() < 1e-14);
     assert!((s["delta_metric"].number() - (gain(2.) - gain(1.))).abs() < 1e-14);
     assert_eq!(s["segments"].array()[0]["delta_c"].number(), 1e-12);
+}
+
+#[test]
+fn why_pex_eco_replays_biased_diode_ac_and_transient_against_live_solves() {
+    let c = Case::new(
+        "forward-biased diode
+V1 in 0 dc 0.8 ac 1 pulse(0.8 1 1n 10p 10p 3n 8n)
+D1 out 0 clamp
+.model clamp D(is=1e-14 n=1)
+.ac lin 2 100meg 200meg
+.meas ac gain find vm(out) at=100meg
+.tran 1p 2n
+.meas tran sample find v(out) at=1.1n
+.end",
+    );
+    for (name, r, cap) in [("old", 1000, 1), ("bridge", 2000, 1), ("new", 2000, 4)] {
+        c.write(
+            &format!("{name}.spef"),
+            &format!(
+                "*SPEF\n*R_UNIT 1 OHM\n*C_UNIT 1 PF\n*D_NET out {cap}\n*CAP\n2 out {cap}\n*RES\n1 in out {r}\n*END"
+            ),
+        );
+    }
+    for (analysis, spec) in [("ac", "gain"), ("sim", "sample")] {
+        let values = ["old.spef", "bridge.spef", "new.spef"].map(|file| {
+            let j = c.run(
+                &[analysis, "d.sp", "--parasitics", file, "--probe", "v(out)"],
+                0,
+            );
+            j["runs"].array()[0]["measurements"][spec].number()
+        });
+        assert!(values[0] > values[1] && values[1] > values[2]);
+        let j = c.run(&[ECO, &["--spec", spec]].concat(), 0);
+        let s = &j["summary"];
+        assert_eq!(s["old_metric"].number(), values[0]);
+        assert_eq!(s["new_metric"].number(), values[2]);
+        assert!(matches!(s["additive"], Json::True));
+        let segments = s["segments"].array();
+        assert_eq!(segments.len(), 2);
+        for segment in segments {
+            let step = segment["step"].number() as usize;
+            assert_eq!(segment["metric_before"].number(), values[step - 1]);
+            assert_eq!(segment["metric_after"].number(), values[step]);
+        }
+    }
 }
 
 #[test]

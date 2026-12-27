@@ -158,6 +158,10 @@ Run zams pss --poincare [--power-breakdown] --help for event shooting and cycle 
     text.push_str("\nRun zams COMMAND --help for arguments.\n\
         Decks print summaries and measurements. Repeat -o/--out for raw, fst, zwf, vcd, csv, npy or json.\n\
         With -b/--batch, -r overrides deck writes. The default is <deck-stem>.raw.\n\
+        In why pex ECO mode, residual = new_metric - replay_all_metric. Replay keeps the old pin bindings.\n\
+        A missed --spec limit alone exits 0. A residual outside tolerance exits 5.\n\
+        The command exits 2 for an unknown --spec name or for multiple .meas directives without --spec.\n\
+        Unsupported .meas analyses, two-axis DC measurements and multi-point decks exit 3.\n\
         Use hb --autonomous --fund-band LO,HI --resonator Lm,Rm,Cm for a crystal or MEMS series arm.\n\
         Use --raw-out FILE.raw with op, dc, sim, ac, noise, stb, sp, hb or non-cosim mc for SPICE3 binary output. Add --raw-ascii for text.");
     text

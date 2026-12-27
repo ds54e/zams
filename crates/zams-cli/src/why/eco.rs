@@ -80,17 +80,22 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         )
     };
     outcome::phase(Exit::Exec);
-    // Always solve both imports unchanged, even for an electrically empty diff.
-    let last = edits.len().max(1);
+    // Steps 0..=edits.len() share the old pin bindings. Keep the actual new
+    // import separate so a binding change cannot be charged to the last edit.
+    let after_step = edits.len() + 1;
     let solve = |step: usize| -> Result<f64> {
-        let plan = if step == last { &after } else { &before };
+        let (plan, cards) = if step == after_step {
+            (&after, &new_cards)
+        } else {
+            (&before, &old_cards)
+        };
         let mut deck = plan.point(0, &plan.models)?;
-        if old_cards.control.radians {
+        if cards.control.radians {
             for m in &mut deck.measures {
                 m.phase_radians();
             }
         }
-        let circuit = if step == 0 || step == last {
+        let circuit = if step == 0 || step == after_step {
             deck.circuit()?
         } else {
             diff::replay(&mut deck, &old, &new, &edits[..step])?
@@ -101,9 +106,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             .then_some(value)
             .ok_or_else(|| Exit::Inconclusive.error("non-finite ECO metric"))
     };
-    let values = evaluate(last + 1, workers, solve)?;
-    metric.check(values[last]);
-    report::publish(&metric.name, &old, &new, &edits, &values)
+    let values = evaluate(after_step + 1, workers, solve)?;
+    let replay = &values[..after_step];
+    let after_metric = values[after_step];
+    metric.check(after_metric);
+    report::publish(&metric.name, &old, &new, &edits, replay, after_metric)
 }
 
 // Commit results (and the first diagnostic) in replay order at every budget.
