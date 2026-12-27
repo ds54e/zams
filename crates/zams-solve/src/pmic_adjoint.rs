@@ -2,7 +2,7 @@
 //!
 //! The forward path is an ordinary [Simulator::step] loop. The reverse path
 //! holds that mesh and the source breakpoints fixed. It factors each implicit
-//! stage once for input power, load power, ripple and optional winding loss.
+//! stage once for input power, load power, mean voltage, ripple and optional winding loss.
 //! Efficiency is a quotient of the two averages. The number of reverse solves
 //! is independent of the number of requested parameters and tied extrema.
 //! Storage scales with the recorded states. Device contractions and output
@@ -40,6 +40,8 @@ pub struct PmicMetrics {
     pub p_in: f64,
     pub p_out: f64,
     pub eta: f64,
+    /// Signed mean load voltage, using the same clipped window as power.
+    pub v_out: f64,
     pub v_ripple_pp: f64,
     pub p_dcr: Option<f64>,
 }
@@ -60,6 +62,7 @@ pub struct PmicGradient {
     pub d_p_in: f64,
     pub d_p_out: f64,
     pub d_eta: f64,
+    pub d_v_out: f64,
     /// Uniform Clarke representative over the exact maxima and minima.
     /// Near ties are reported without biasing this derivative.
     pub d_v_ripple_pp: f64,
@@ -389,13 +392,13 @@ impl Tape {
             (&[peak], &[trough]) => RippleExtrema::Unique { peak, trough },
             _ => RippleExtrema::TieBundle { peaks, troughs },
         };
-        let mean = |power: &dyn Fn(&[f64]) -> f64| {
+        let mean = |value: &dyn Fn(&[f64]) -> f64| {
             compensated_sum(
                 endpoints
                     .iter()
                     .map(|&k| &stages[k])
                     .filter(|s| s.average != 0.)
-                    .map(|s| s.average * power(&s.x)),
+                    .map(|s| s.average * value(&s.x)),
             )
         };
         let p_in = mean(&|x| -ports.input.read(x) * x[ports.supply.0]);
@@ -404,15 +407,17 @@ impl Tape {
         }
         let p_out = mean(&|x| output.read(x).powi(2) / ports.load.resistance);
         let eta = p_out / p_in;
+        let v_out = mean(&|x| output.read(x));
         let p_dcr = ports.winding.map(|(b, r)| mean(&|x| x[b.0].powi(2) * r));
-        if !p_out.is_finite() || !eta.is_finite() || p_dcr.is_some_and(|p| !p.is_finite()) {
-            return Err(error("non-finite converter power or efficiency"));
+        if !all_finite(&[p_out, eta, v_out]) || p_dcr.is_some_and(|p| !p.is_finite()) {
+            return Err(error("non-finite converter measurement"));
         }
         Ok((
             PmicMetrics {
                 p_in,
                 p_out,
                 eta,
+                v_out,
                 v_ripple_pp: high - low,
                 p_dcr,
             },
@@ -424,7 +429,8 @@ impl Tape {
 const INPUT: usize = 0;
 const OUTPUT: usize = 1;
 const RIPPLE: usize = 2;
-const COPPER: usize = 3;
+const VOLTAGE: usize = 3;
+const COPPER: usize = 4;
 
 impl Ports {
     fn seed(&self, stage: &Stage, lane: usize, rhs: &mut [f64]) {
@@ -440,6 +446,7 @@ impl Ports {
                 .pins
                 .seed(rhs, 2. * w * self.load.pins.read(x) / self.load.resistance),
             RIPPLE => self.load.pins.seed(rhs, stage.ripple),
+            VOLTAGE => self.load.pins.seed(rhs, w),
             COPPER => {
                 if let Some((b, r)) = self.winding {
                     rhs[b.0] += 2. * w * r * x[b.0];
@@ -458,7 +465,7 @@ type Weights = Vec<(f64, f64)>;
 impl Tape {
     fn reverse(&self, c: &Circuit, ports: &Ports, dc: &(Matrix, Matrix)) -> Result<Vec<Weights>> {
         let n = dc.0.dim();
-        let lanes = if ports.winding.is_some() { 4 } else { 3 };
+        let lanes = COPPER + usize::from(ports.winding.is_some());
         // Row block zero is the DC residual. Block one holds the transient
         // history at the same state, possibly with different device laws.
         let mut weights = vec![vec![(0., 0.); n * (self.stages.len() + 1)]; lanes];
@@ -669,6 +676,7 @@ pub fn pmic_adjoint(
             d_p_in: 0.,
             d_p_out: 0.,
             d_eta: 0.,
+            d_v_out: 0.,
             d_v_ripple_pp: 0.,
             d_p_dcr: None,
         });
@@ -679,7 +687,7 @@ pub fn pmic_adjoint(
     let weights = tape.reverse(c, &ports, &dc)?;
     parallel(&mut gradients, sim.config.osdi_workers, 1, |_, gradient| {
         let name = &gradient.parameter;
-        let mut d = [0.; 4];
+        let mut d = [0.; COPPER + 1];
         for (i, w) in weights.iter().enumerate() {
             d[i] = contract(c, name, tape.samples(w))?.derivative;
         }
@@ -700,6 +708,7 @@ pub fn pmic_adjoint(
         gradient.d_p_in = d[INPUT];
         gradient.d_p_out = d[OUTPUT];
         gradient.d_eta = d_eta;
+        gradient.d_v_out = d[VOLTAGE];
         gradient.d_v_ripple_pp = d[RIPPLE];
         gradient.d_p_dcr = metrics.p_dcr.map(|_| d[COPPER]);
         Ok(())

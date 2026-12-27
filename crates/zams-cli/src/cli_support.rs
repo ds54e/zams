@@ -70,6 +70,8 @@ pub(crate) const DECK_GRAMMAR: DeckGrammar = DeckGrammar {
     commands: &[
         "sim",
         "emir",
+        "pmic",
+        "aging",
         "tran",
         "op",
         "dc",

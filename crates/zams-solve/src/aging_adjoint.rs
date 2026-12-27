@@ -60,6 +60,9 @@ pub struct Edge {
 pub enum Analysis {
     /// Stress at the initial operating point and measure a node voltage.
     Dc { output: Node },
+    /// Also differentiate the two shifts of one MOS1 (Block device index)
+    /// and the positive lifetime. All transistors still age together.
+    DcWithStress { output: Node, device: usize },
     /// Target time minus trigger time in seconds. None selects DC stress.
     Delay {
         trigger: Edge,
@@ -86,6 +89,7 @@ pub enum Parameter {
     /// DC value, pulse low/high, or PWL ordinates in zero-based order.
     SourceLevel(usize, usize),
     TemperatureK,
+    LifetimeS,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -113,6 +117,14 @@ pub struct Gradient {
     /// Shift derivative with the fresh stress waveform held fixed. Includes
     /// the explicit device and Arrhenius partials, omits only state feedback.
     pub frozen_stress_ablation: f64,
+    /// Derivatives of the selected device's shifts for DcWithStress.
+    pub stress: Option<StressGradient>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StressGradient {
+    pub delta_vth: f64,
+    pub delta_kp_over_kp: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -173,6 +185,9 @@ impl AgingResult {
         for g in &self.gradients {
             let m = g.derivative;
             numbers(&[g.nominal, m.fresh, m.eol, m.shift, g.frozen_stress_ablation]);
+            if let Some(s) = g.stress {
+                numbers(&[s.delta_vth, s.delta_kp_over_kp]);
+            }
         }
         let mut index = |i: usize| bytes.extend((i as u64).to_le_bytes());
         let s = self.solves;
@@ -205,6 +220,7 @@ impl AgingResult {
                 Capacitance(i) => [6, i, 0],
                 SourceLevel(i, j) => [7, i, j],
                 TemperatureK => [8, 0, 0],
+                LifetimeS => [9, 0, 0],
             };
             index(tag);
             index(device);
@@ -262,7 +278,7 @@ impl AgingLaw {
 impl Analysis {
     fn validate(self, nodes: usize) -> Result<()> {
         match self {
-            Self::Dc { output } if output.0 < nodes => Ok(()),
+            Self::Dc { output } | Self::DcWithStress { output, .. } if output.0 < nodes => Ok(()),
             Self::Delay {
                 trigger,
                 target,
@@ -421,7 +437,7 @@ fn record(
 ) -> Result<(Tape, Seed)> {
     counts.forward_runs += 1;
     let (h, stop, window) = match analysis {
-        Analysis::Dc { .. } => (1., 0., None),
+        Analysis::Dc { .. } | Analysis::DcWithStress { .. } => (1., 0., None),
         Analysis::Delay {
             step_s,
             stop_s,
@@ -452,7 +468,7 @@ fn record(
     }];
     let mut objectives = Vec::new();
     match analysis {
-        Analysis::Dc { output } => {
+        Analysis::Dc { output } | Analysis::DcWithStress { output, .. } => {
             let mut seed = vec![vec![0.; n]];
             seed[0][output.0] = 1.;
             return Ok((
@@ -955,16 +971,28 @@ impl Gradient {
             nominal,
             derivative: Metrics::new(fresh, frozen + feedback)?,
             frozen_stress_ablation,
+            stress: None,
         })
+    }
+
+    fn set_stress(&mut self, [delta_vth, delta_kp_over_kp]: [f64; 2]) -> Result<()> {
+        if !delta_vth.is_finite() || !delta_kp_over_kp.is_finite() {
+            return Err(error("non-finite aging stress gradient"));
+        }
+        self.stress = Some(StressGradient {
+            delta_vth,
+            delta_kp_over_kp,
+        });
+        Ok(())
     }
 }
 
 // Contract RC edges directly, with one lookup per stiff branch. Source knot
 // times stay fixed. Scatter PWL sensitivities onto the two active ordinates.
-fn linear_gradients(
+fn linear_gradients<const N: usize>(
     block: &Block,
-    sweeps: [(&Tape, &Weights); 3],
-    gradients: &mut Vec<Gradient>,
+    sweeps: [(&Tape, &Weights); N],
+    mut emit: impl FnMut(Parameter, f64, [f64; N]) -> Result<()>,
 ) -> Result<()> {
     let branches = sweeps.map(|(tape, _)| tape.circuit.stiff_currents());
     for (device, item) in block.devices.iter().enumerate() {
@@ -976,7 +1004,7 @@ fn linear_gradients(
                 } else {
                     Parameter::Capacitance(device)
                 };
-                let mut values = [0.; 3];
+                let mut values = [0.; N];
                 for (j, (tape, w)) in sweeps.into_iter().enumerate() {
                     let branch = branches[j].get(&(*p, *n, v.to_bits())).filter(|_| resistor);
                     for (s, row) in tape.samples.iter().zip(w) {
@@ -996,7 +1024,7 @@ fn linear_gradients(
                         };
                     }
                 }
-                gradients.push(Gradient::new(parameter, *v, values)?);
+                emit(parameter, *v, values)?;
             }
             Device::Voltage(p, n, src) | Device::Current(p, n, src) => {
                 let levels = match src {
@@ -1005,7 +1033,7 @@ fn linear_gradients(
                     Source::Pulse(pulse) => vec![pulse.lo, pulse.hi],
                     _ => return Err(error("unsupported aging waveform")),
                 };
-                let mut values = vec![[0.; 3]; levels.len()];
+                let mut values = vec![[0.; N]; levels.len()];
                 for (j, (tape, w)) in sweeps.into_iter().enumerate() {
                     let (plus, minus) = if matches!(item, Device::Voltage(..)) {
                         let branch = tape
@@ -1046,11 +1074,7 @@ fn linear_gradients(
                     }
                 }
                 for (k, (nominal, v)) in levels.into_iter().zip(values).enumerate() {
-                    gradients.push(Gradient::new(
-                        Parameter::SourceLevel(device, k),
-                        nominal,
-                        v,
-                    )?);
+                    emit(Parameter::SourceLevel(device, k), nominal, v)?;
                 }
             }
             _ => (),
@@ -1076,6 +1100,19 @@ pub fn aging_adjoint(
         return Err(error("aging requires 1 to 256 workers"));
     }
     let models = transistors(block, law.temperature_k)?;
+    let selected = if let Analysis::DcWithStress { device, .. } = analysis {
+        if law.lifetime_s <= 0. {
+            return Err(error("lifetime derivative requires a positive lifetime"));
+        }
+        Some(
+            models
+                .iter()
+                .position(|m| m.device == device)
+                .ok_or_else(|| error("aging stress device must be a MOS1"))?,
+        )
+    } else {
+        None
+    };
     let mut solves = SolveCounts::default();
     let (fresh, reference) = record(assemble(block, &models)?, analysis, workers, &mut solves)?;
     let mut aged_models = models.clone();
@@ -1093,16 +1130,47 @@ pub fn aging_adjoint(
     let [aged_w] = eol.reverse([objective], &mut solves)?;
     let aged = mos_gradients(&aged_models, &eol, &aged_w, workers)?;
     let (stress, explicit) = law.stress_pullback(&rates, &fresh, &models, &aged)?;
-    let [fresh_w, feedback_w] = fresh.reverse([reference, stress], &mut solves)?;
+    // Two unit objectives on the selected transistor share the fresh LU
+    // with the circuit objectives. The KP shift is a fraction of fresh KP.
+    let (fresh_w, feedback_w, shifts) = if let Some(i) = selected {
+        let mos = &models[i];
+        let seed = |axis, scale| {
+            let mut unit = [0.; 6];
+            unit[axis] = scale;
+            law.stress_pullback(&rates, &fresh, std::slice::from_ref(mos), &[unit])
+        };
+        let (bti, bti_direct) = seed(VTH, 1.)?;
+        let (hci, hci_direct) = seed(KP, mos.model.kp.recip())?;
+        let [base, feedback, bti_w, hci_w] =
+            fresh.reverse([reference, stress, bti, hci], &mut solves)?;
+        let partials = |weights: &Weights, direct: Local| -> Result<_> {
+            let mut local = mos_gradients(&models, &fresh, weights, workers)?;
+            for (v, d) in local[i].iter_mut().zip(direct) {
+                *v += d;
+            }
+            Ok(local)
+        };
+        let bti = partials(&bti_w, bti_direct[0])?;
+        let hci = partials(&hci_w, hci_direct[0])?;
+        (base, feedback, Some([(bti, bti_w), (hci, hci_w)]))
+    } else {
+        let [base, feedback] = fresh.reverse([reference, stress], &mut solves)?;
+        (base, feedback, None)
+    };
     let baseline = mos_gradients(&models, &fresh, &fresh_w, workers)?;
     let feedback = mos_gradients(&models, &fresh, &feedback_w, workers)?;
     let mut gradients = Vec::new();
     let mut temperature = [0.; 3];
+    let mut lifetime = 0.;
     for (i, mos) in models.iter().enumerate() {
         let (m, card, d) = (&mos.model, mos.card, mos.device);
         let budget = &mut degradation[i];
-        budget.impact =
-            aged[i][VTH] * budget.delta_vth + aged[i][KP] * m.kp * budget.delta_kp_over_kp;
+        let bti = aged[i][VTH] * budget.delta_vth;
+        let hci = aged[i][KP] * m.kp * budget.delta_kp_over_kp;
+        budget.impact = bti + hci;
+        // Fresh bias is independent of lifetime. Each EOL shift scales
+        // with its own power of time, including when a prefactor is zero.
+        lifetime += law.n * bti + law.n_hci * hci;
         if !budget.impact.is_finite() {
             return Err(error("non-finite aging attribution"));
         }
@@ -1124,7 +1192,7 @@ pub fn aging_adjoint(
             } else {
                 1.
             };
-            gradients.push(Gradient::new(
+            let mut gradient = Gradient::new(
                 axis,
                 nominal,
                 [
@@ -1132,22 +1200,52 @@ pub fn aging_adjoint(
                     (aged[i][k] * retained + explicit[i][k]) * chain,
                     feedback[i][k] * chain,
                 ],
-            )?);
+            )?;
+            if let Some(shifts) = &shifts {
+                gradient.set_stress(shifts.each_ref().map(|(g, _)| g[i][k] * chain))?;
+            }
+            gradients.push(gradient);
         }
         temperature[0] += baseline[i][TEMP];
         temperature[1] += aged[i][TEMP] + explicit[i][TEMP];
         temperature[2] += feedback[i][TEMP];
     }
-    gradients.push(Gradient::new(
-        Parameter::TemperatureK,
-        law.temperature_k,
-        temperature,
-    )?);
-    linear_gradients(
-        block,
-        [(&fresh, &fresh_w), (&eol, &aged_w), (&fresh, &feedback_w)],
-        &mut gradients,
-    )?;
+    let mut temp = Gradient::new(Parameter::TemperatureK, law.temperature_k, temperature)?;
+    let sweeps = [(&fresh, &fresh_w), (&eol, &aged_w), (&fresh, &feedback_w)];
+    if let (Some(i), Some(shifts)) = (selected, &shifts) {
+        temp.set_stress(
+            shifts
+                .each_ref()
+                .map(|(g, _)| g.iter().map(|v| v[TEMP]).sum()),
+        )?;
+        gradients.push(temp);
+        let t = law.lifetime_s;
+        let mut time = Gradient::new(Parameter::LifetimeS, t, [0., lifetime / t, 0.])?;
+        time.set_stress([
+            law.n * degradation[i].delta_vth / t,
+            law.n_hci * degradation[i].delta_kp_over_kp / t,
+        ])?;
+        gradients.push(time);
+        let all = [
+            sweeps[0],
+            sweeps[1],
+            sweeps[2],
+            (&fresh, &shifts[0].1),
+            (&fresh, &shifts[1].1),
+        ];
+        linear_gradients(block, all, |p, v, [a, b, c, dv, dk]| {
+            let mut g = Gradient::new(p, v, [a, b, c])?;
+            g.set_stress([dv, dk])?;
+            gradients.push(g);
+            Ok(())
+        })?;
+    } else {
+        gradients.push(temp);
+        linear_gradients(block, sweeps, |p, v, values| {
+            gradients.push(Gradient::new(p, v, values)?);
+            Ok(())
+        })?;
+    }
     let mut ranked: Vec<_> = degradation.iter().collect();
     ranked.sort_by(|a, b| b.impact.abs().total_cmp(&a.impact.abs()));
     let culprits = ranked.into_iter().map(|d| d.device).collect();
@@ -1538,6 +1636,7 @@ mod tests {
                 _ => unreachable!(),
             },
             TemperatureK => law.temperature_k += delta,
+            LifetimeS => law.lifetime_s += delta,
         }
     }
 

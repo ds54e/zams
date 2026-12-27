@@ -24,6 +24,8 @@ Circuit simulation:
   noise      Compute input and output noise spectra
   stb        Measure loop stability margins
   sens       Compute adjoint sensitivities
+  pmic       Check PMIC limits or rank converter sensitivities with --sens
+  aging      Compare fresh and aged devices or rank MOS1 sensitivities with --sens
   char       Characterize transistor cells for Liberty NLDM, CCS and IBIS v5
   emir       Check PDN wire currents, voltage drops and self-heating
 
@@ -471,6 +473,45 @@ Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
   --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
   --top MODULE          Select the top module in the typed VAMS source
+
+=== zams pmic --help (exit=0) ===
+Usage: zams pmic MANIFEST.json [--threads N] [--json]
+       zams pmic --sens --netlist FILE [OPTIONS] [--json]
+Without --sens, run the same checks as zams study pmic.
+With --sens, differentiate a smooth converter from DC on a fixed .tran mesh.
+  --source Vin --load Rload   Supply voltage source and load resistor (defaults shown)
+  --start T --stop T          Window in seconds (defaults to .tran start and stop)
+  --param NAME,...            Flattened R/L/C or smooth switch axis such as Shi.ron
+                              Repeat to select more. Defaults to all R/L/C and S.ron.
+  --metric NAME               Rank efficiency (default), v_out or v_ripple_pp
+  --set NAME=VALUE --temp C   Override a deck parameter or temperature
+  --threads auto|N            Workers for parameter derivatives (1..256, default 1)
+Use positive passive values, negative VH and finite source edges. No UIC or jumps.
+Efficiency is mean load power divided by mean delivered input power. v_out is
+the signed mean load voltage. Ripple uses accepted endpoints and averages exact
+ties. Rank by |p dmetric/dp|. Normalized is p dmetric/dp / metric, null at zero.
+
+=== zams aging --help (exit=0) ===
+Usage: zams aging --netlist FILE --aging LAW --thermal-history FILE [OPTIONS]
+       zams aging --sens --netlist FILE [OPTIONS] [--json]
+Without --sens, use the transient aging options of zams sim --soa.
+With --sens, age all MOS1 devices at one DC bias. Use linear R/C and DC V/I.
+  --probe 'v(out)'            Fresh and aged output voltage (default shown)
+  --device NAME               Report stress derivatives for this MOS1 (default first)
+  --lifetime S                Positive seconds (default 315576000, ten years)
+  --temp C --set NAME=VALUE   Override deck temperature or a SPICE parameter
+  --param NAME,...            Select axes (repeatable, default all). Use M.w, M.l,
+                              M.m, M.vto, M.kp, V.dc, I.dc, R, C, temperature_k,
+                              lifetime_s with flattened element names.
+  --metric NAME               Rank delta_metric (aged minus fresh, default), fresh,
+                              aged, delta_vth (BTI) or delta_kp_over_kp (HCI)
+  --threads auto|N            Workers for device derivatives (1..256, default 1)
+Illustrative law defaults use SI units and activation energy in eV.
+  --a-bti 0.045 --ea-ev 0.13 --gamma 2.3 --n 0.21
+  --a-hci 1 --vds-min 0.27 --beta 2.1 --n-hci 0.21
+Set either prefactor to zero to isolate a mechanism. Use calibrated coefficients
+for your devices. See docs/reliability.md for equations. Rank by |p dmetric/dp|.
+Normalized is p dmetric/dp / metric, null at zero.
 
 === zams char --help (exit=0) ===
 Usage: zams char --liberty SPEC.toml --out CELL.lib [OPTIONS]

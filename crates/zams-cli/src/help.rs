@@ -25,6 +25,14 @@ const COMMANDS: &[(&str, &str)] = &[
     ("stb", "Measure loop stability margins"),
     ("sens", "Compute adjoint sensitivities"),
     (
+        "pmic",
+        "Check PMIC limits or rank converter sensitivities with --sens",
+    ),
+    (
+        "aging",
+        "Compare fresh and aged devices or rank MOS1 sensitivities with --sens",
+    ),
+    (
         "char",
         "Characterize transistor cells for Liberty NLDM, CCS and IBIS v5",
     ),
@@ -226,6 +234,7 @@ pub fn mode(command: &str, flag: &str) -> Option<&'static str> {
 // Help can skip switches and analysis modes with optional operands.
 fn can_stand_alone(command: &str, flag: &str) -> bool {
     (command == "rpc" && flag == "--stdio")
+        || (matches!(command, "pmic" | "aging") && flag == "--sens")
         || crate::sim::is_switch(flag)
         || matches!(
             flag,

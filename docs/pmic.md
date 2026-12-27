@@ -11,6 +11,50 @@ zams stb --fra --period 1u --netlist scripts/pmic/feedback.sp --probe Vprobe --s
 zams study pmic scripts/pmic/study.json --threads 4 --json
 ```
 
+## Converter sensitivities
+
+Measure four cycles of the [smooth synchronous buck](../crates/zams-cli/examples/pmic_buck.sp) after startup.
+
+```sh
+zams pmic --sens --netlist crates/zams-cli/examples/pmic_buck.sp --source Vin --load Rload \
+  --start 16.127u --stop 20.127u --param L1,Cout,Resr,Shi.ron,Rload --threads 4 --json
+```
+
+The [boost converter](../crates/zams-cli/examples/pmic_boost.sp) uses the same
+window and parameter names. For the [LDO](../crates/zams-cli/examples/pmic_ldo.sp),
+rank the PMOS pass device and output network by mean output voltage.
+
+```sh
+zams pmic --sens --netlist crates/zams-cli/examples/pmic_ldo.sp --metric v_out \
+  --param Mpass.w,Mpass.kp,Resr,Cout,Rload
+```
+
+The solver starts at DC and uses fixed TR-BDF2 steps by default. An explicit
+integration method and maximum step in the deck take precedence. Choose a step
+that resolves each switching edge. Halve it to check convergence of input power
+and ripple. Both switching examples use 2 ns. Use positive passives, smooth
+switches with negative `VH` and continuous drive waveforms. The adjoint holds
+the accepted mesh fixed. Run decks with mandatory `.assert` checks through
+`zams sim --soa` separately. Both sensitivity commands reject these checks and
+startup overrides.
+
+`summary.efficiency` is mean load power divided by mean power delivered by
+the selected voltage source. `v_out` is the mean voltage in load pin order.
+Power and voltage averages include partial steps at the window boundaries.
+`v_ripple_pp` uses only accepted endpoints inside the window.
+If extrema tie, `ripple_tied` is true and the derivative
+averages the gradients of the tied maxima and minima separately.
+
+Use `--metric v_out` or `--metric v_ripple_pp` to change the ranking from
+efficiency. Each row of `summary.sensitivities` gives the nominal parameter
+`p`, its derivative `sensitivity = dy/dp` for the chosen metric `y`, and
+`normalized = p (dy/dp) / y` (null at zero). Rows descend by absolute
+`p (dy/dp)`. The `d_*` columns give derivatives of all three metrics.
+Each switch axis applies to one flattened instance, even for a shared model.
+Both sensitivity commands use `--threads` to partition independent derivative
+calculations. JSON records `provenance.threads = 1` for the single trajectory
+at each operating point, so the complete report is identical across budgets.
+
 ## Selecting a measurement
 
 Use a zero-volt series probe with its positive pin on the return side and

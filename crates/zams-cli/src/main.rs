@@ -44,6 +44,7 @@ mod parser_cases;
 mod pdk;
 mod periodic;
 mod personality;
+mod power;
 mod probe_core;
 mod pvt;
 mod rc;
@@ -149,6 +150,9 @@ fn run(writer: &mut Option<ReservedStdout>) -> Result<ExitCode> {
     help::normalize(&mut args)?;
     help::reject_retired(&args)?;
     if let [cmd, rest @ ..] = args.as_slice() {
+        if matches!(cmd.as_str(), "pmic" | "aging") {
+            return power::run(cmd, rest);
+        }
         if cmd == "rpc" {
             if let Some(workers) = rpc::prepare(rest, outcome::stdout())? {
                 // Only a valid session takes ownership. Plain stdio needs
