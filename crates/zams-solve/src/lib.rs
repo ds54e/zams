@@ -10,6 +10,7 @@ pub mod benchmarks;
 mod branch_pool;
 pub mod campaign_fork;
 pub mod btf_preorder;
+pub mod converter_adjoint;
 pub mod d1_speculative;
 pub mod dbeta;
 pub mod delta_adjoint;
