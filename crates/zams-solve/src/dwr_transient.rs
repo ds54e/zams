@@ -47,6 +47,9 @@ pub struct DwrTransientConfig {
 pub struct DwrRound {
     pub steps: usize,
     pub qoi_value: f64,
+    /// Signed correction to add to the computed QoI.
+    pub estimated_qoi_error: f64,
+    /// Sum of absolute indicators used for refinement and stopping.
     pub estimated_error: f64,
 }
 
@@ -56,15 +59,22 @@ pub struct DwrTransientReport {
     pub final_steps: usize,
     /// All accepted primal steps, including the initial and final meshes.
     pub total_steps_all_rounds: usize,
+    /// Complete reverse adjoint sweeps across all rounds.
+    pub adjoint_solves: usize,
     /// Accepted endpoints including zero and all intervening breakpoints.
     pub time_grid: Vec<f64>,
     pub indicators: Vec<DwrStepIndicator>,
     pub qoi_value: f64,
+    /// Estimated correction `J_ref - J_h`, the negative sum of signed indicators.
+    pub estimated_qoi_error: f64,
     /// Sum of absolute per-step pairings on the final mesh.
     pub estimated_error: f64,
-    /// Estimated error divided by the absolute difference from the reference.
+    /// Signed correction divided by `J_ref - J_h`.
     /// Absent without a reference or when the ratio is undefined.
-    pub effectivity_index: Option<f64>,
+    pub signed_effectivity_index: Option<f64>,
+    /// Sum of absolute indicators divided by `|J_ref - J_h|`.
+    /// Absent without a reference or when the ratio is undefined.
+    pub bound_ratio: Option<f64>,
     /// Lowercase SHA-256 chained across rounds, independent of workers and
     /// reference. Starting with 32 zero bytes, each round hashes the ASCII
     /// tag `zams.dwr-transient/1`, previous digest bytes, step count (u64),
@@ -80,6 +90,7 @@ pub enum DwrTransientError {
         rounds: usize,
         final_steps: usize,
         total_steps_all_rounds: usize,
+        adjoint_solves: usize,
         estimated_error: f64,
     },
     Uncertified(Uncertified),
@@ -226,10 +237,12 @@ fn audit(
         workers: sim.config.osdi_workers,
     };
     let report = estimator.estimate(sim, stop, objective)?;
-    if let DwrCertification::Uncertified(reason) = report.certification {
-        return Err(DwrTransientError::Uncertified(reason));
-    }
-    let indicators = report.step_contributions;
+    let indicators = match report.certification {
+        DwrCertification::Certified => report.step_contributions,
+        DwrCertification::Uncertified(reason) => {
+            return Err(DwrTransientError::Uncertified(reason))
+        }
+    };
     // Extra simulator landings are allowed. Each requested endpoint must
     // still occur exactly once, in order, on the recorded adjoint tape.
     let mut accepted = indicators.iter();
@@ -260,6 +273,8 @@ fn audit(
         qoi_value: report
             .qoi_value
             .ok_or_else(|| error("missing DWR objective"))?,
+        // The estimator reports J(recorded) - J(converged).
+        estimated_qoi_error: -report.estimated_qoi_error,
         estimated_error: budget.bound()?.ok_or_else(|| error("missing DWR bound"))?,
     };
     Ok((round, indicators, budget))
@@ -326,19 +341,26 @@ impl DwrTransientConfig {
             let DwrRound {
                 steps: final_steps,
                 qoi_value,
+                estimated_qoi_error,
                 estimated_error,
             } = round;
             total_steps_all_rounds = total_steps_all_rounds
                 .checked_add(final_steps)
                 .ok_or_else(|| error("DWR work count overflow"))?;
             rounds.push(round);
+            // Each certified audit performs one reverse sweep over its tape.
+            let adjoint_solves = rounds.len();
             digest = round_digest(&digest, round, &indicators);
             if estimated_error <= self.qoi_tol {
-                let effectivity_index = self
+                let reference_error = self
                     .reference_qoi
-                    .map(|r| (qoi_value - r).abs())
-                    .filter(|e| e.is_finite() && *e > 0.)
-                    .map(|e| estimated_error / e)
+                    .map(|r| r - qoi_value)
+                    .filter(|e| e.is_finite() && *e != 0.);
+                let signed_effectivity_index = reference_error
+                    .map(|e| estimated_qoi_error / e)
+                    .filter(|ratio| ratio.is_finite());
+                let bound_ratio = reference_error
+                    .map(|e| estimated_error / e.abs())
                     .filter(|ratio| ratio.is_finite());
                 let time_grid = std::iter::once(0.)
                     .chain(indicators.iter().map(|s| s.end))
@@ -347,11 +369,14 @@ impl DwrTransientConfig {
                     rounds,
                     final_steps,
                     total_steps_all_rounds,
+                    adjoint_solves,
                     time_grid,
                     indicators,
                     qoi_value,
+                    estimated_qoi_error,
                     estimated_error,
-                    effectivity_index,
+                    signed_effectivity_index,
+                    bound_ratio,
                     digest: portable_sha::hex(&digest),
                 });
             }
@@ -370,6 +395,7 @@ impl DwrTransientConfig {
                 rounds: rounds.len(),
                 final_steps,
                 total_steps_all_rounds,
+                adjoint_solves,
                 estimated_error,
             });
         }
@@ -448,20 +474,30 @@ Rleak out 0 2meg
         let goal = Terminal(c.node("out").unwrap());
         let (reference_steps, reference) = uniform(&c, 4096)?;
         let (_, check) = uniform(&c, 2048)?;
-        assert!((reference - check).abs() < 0.01 * TOL);
         let mesh = coarse();
         let cfg = DwrTransientConfig {
             reference_qoi: Some(reference),
             ..config(1)
         };
+        assert!((reference - check).abs() < 0.01 * cfg.qoi_tol);
         let report = cfg.run(&c, &mesh, goal)?;
-        let truth = (report.qoi_value - reference).abs();
-        let effectivity = report.effectivity_index.unwrap();
-        assert_eq!(effectivity, report.estimated_error / truth);
-        assert!(truth <= TOL && report.estimated_error <= TOL);
-        assert!((0.2..=5.).contains(&effectivity));
+        let reference_error = reference - report.qoi_value;
+        let truth = reference_error.abs();
+        let signed_effectivity_index = report.signed_effectivity_index.unwrap();
+        let bound_ratio = report.bound_ratio.unwrap();
+        assert_eq!(
+            report.estimated_qoi_error,
+            -report.indicators.iter().map(|s| s.signed).sum::<f64>()
+        );
+        assert_eq!(
+            signed_effectivity_index,
+            report.estimated_qoi_error / reference_error
+        );
+        assert_eq!(bound_ratio, report.estimated_error / truth);
+        assert!(truth <= cfg.qoi_tol && report.estimated_error <= cfg.qoi_tol);
         assert_eq!(report.final_steps, report.time_grid.len() - 1);
         assert_eq!(report.final_steps, report.indicators.len());
+        assert_eq!(report.adjoint_solves, report.rounds.len());
         assert_eq!(
             report.total_steps_all_rounds,
             report.rounds.iter().map(|r| r.steps).sum::<usize>()
@@ -474,11 +510,11 @@ Rleak out 0 2meg
                 .map(|s| s.signed.abs())
                 .sum::<f64>()
         );
-        assert!(report.rounds[0].estimated_error > TOL);
+        assert!(report.rounds[0].estimated_error > cfg.qoi_tol);
         assert!(report
             .rounds
             .windows(2)
-            .all(|p| p[0].steps < p[1].steps && p[0].estimated_error > TOL));
+            .all(|p| p[0].steps < p[1].steps && p[0].estimated_error > cfg.qoi_tol));
         for &t in &mesh {
             assert!(report.time_grid.contains(&t));
         }
@@ -500,7 +536,7 @@ Rleak out 0 2meg
         for per_tick in 1..=256 {
             let (n, v) = uniform(&c, per_tick)?;
             let err = (v - reference).abs();
-            if err <= TOL {
+            if err <= cfg.qoi_tol {
                 at_tol.get_or_insert((n, err));
             }
             if err <= truth {
@@ -508,19 +544,26 @@ Rleak out 0 2meg
                 break;
             }
         }
-        let (at_tol, tol_error) = at_tol.expect("uniform mesh meeting the tolerance");
+        let (uniform_at_tol, tol_error) = at_tol.expect("uniform mesh meeting the tolerance");
         let (matched, matched_error) = matched.expect("uniform mesh matching DWR accuracy");
-        let reduction = at_tol as f64 / report.final_steps as f64;
+        let final_reduction = uniform_at_tol as f64 / report.final_steps as f64;
+        let total_reduction = uniform_at_tol as f64 / report.total_steps_all_rounds as f64;
         eprintln!(
-            "detector J_ref={reference:.12} V ({reference_steps} steps), tol={TOL:e} V, \
-             DWR error={truth:e} V, estimate={:e} V, effectivity={effectivity:.4}, \
-             {} rounds, {} final steps, {} total, uniform {at_tol} steps at {tol_error:e} V ({reduction:.2}x), \
-             {matched} steps at matched error {matched_error:e} V",
-            report.estimated_error, report.rounds.len(), report.final_steps, report.total_steps_all_rounds,
+            "detector J_ref={reference:.12} V ({reference_steps} steps), qoi_tol={:e} V, \
+             J_ref - J_h={reference_error:e} V, correction={:e} V, bound={:e} V, \
+             signed_effectivity_index={signed_effectivity_index:.4}, bound_ratio={bound_ratio:.4}, \
+             {} rounds, adjoint_solves={}, uniform_at_tol={uniform_at_tol} steps ({tol_error:e} V), \
+             final_steps={} ({final_reduction:.2}x), total_steps_all_rounds={} ({total_reduction:.2}x), \
+             uniform at matched error {matched_error:e} V uses {matched} steps",
+            cfg.qoi_tol, report.estimated_qoi_error, report.estimated_error, report.rounds.len(),
+            report.adjoint_solves, report.final_steps, report.total_steps_all_rounds,
         );
-        assert!(truth <= tol_error && tol_error <= TOL);
+        assert!((0.2..=5.).contains(&signed_effectivity_index));
+        assert!((0.2..=5.).contains(&bound_ratio));
+        assert!(truth <= tol_error && tol_error <= cfg.qoi_tol);
         assert!(matched_error <= truth && matched_error >= 0.95 * truth);
-        assert!(reduction >= 2.5);
+        assert!(final_reduction >= 2.5);
+        assert!(total_reduction >= 2.5);
         assert!(2 * matched >= 5 * report.final_steps);
         Ok(())
     }
@@ -553,11 +596,25 @@ Rleak out 0 2meg
         let pilot = driver.run(&c, &grid, goal)?;
         assert_eq!(pilot.indicators, direct.step_contributions);
         assert_eq!(pilot.time_grid, grid);
+        assert_eq!(pilot.estimated_qoi_error, -direct.estimated_qoi_error);
         assert_eq!(pilot.estimated_error, bound);
         assert_eq!(pilot.total_steps_all_rounds, 128);
-        assert_eq!(pilot.effectivity_index, None);
+        assert_eq!(pilot.adjoint_solves, 1);
+        assert_eq!(pilot.signed_effectivity_index, None);
+        assert_eq!(pilot.bound_ratio, None);
+
+        // A reference opposite the predicted correction must expose a sign error.
+        driver.reference_qoi = Some(pilot.qoi_value - pilot.estimated_qoi_error);
+        let opposite = driver.run(&c, &grid, goal)?;
+        assert!(opposite.signed_effectivity_index.unwrap() < 0.);
+        assert!(opposite.bound_ratio.unwrap() > 0.);
+        assert_eq!(pilot.digest, opposite.digest);
+
         driver.reference_qoi = None;
-        assert_eq!(pilot.digest, driver.run(&c, &grid, goal)?.digest);
+        let without_reference = driver.run(&c, &grid, goal)?;
+        assert_eq!(without_reference.signed_effectivity_index, None);
+        assert_eq!(without_reference.bound_ratio, None);
+        assert_eq!(pilot.digest, without_reference.digest);
 
         // A signed sum would pass even though the absolute sum exceeds the goal.
         driver.qoi_tol = bound.next_down();
@@ -671,12 +728,24 @@ C1 out 0 0.32p
         assert_eq!(one.digest, four.digest);
         assert_eq!(one.final_steps, four.final_steps);
         assert_eq!(one.total_steps_all_rounds, four.total_steps_all_rounds);
+        assert_eq!(one.adjoint_solves, four.adjoint_solves);
         assert_eq!(one.qoi_value.to_bits(), four.qoi_value.to_bits());
+        assert_eq!(
+            one.estimated_qoi_error.to_bits(),
+            four.estimated_qoi_error.to_bits()
+        );
         assert_eq!(
             one.estimated_error.to_bits(),
             four.estimated_error.to_bits()
         );
-        let bits = |r: &DwrRound| (r.steps, r.qoi_value.to_bits(), r.estimated_error.to_bits());
+        let bits = |r: &DwrRound| {
+            (
+                r.steps,
+                r.qoi_value.to_bits(),
+                r.estimated_qoi_error.to_bits(),
+                r.estimated_error.to_bits(),
+            )
+        };
         assert!(one.rounds.iter().map(bits).eq(four.rounds.iter().map(bits)));
         let grid = |r: &DwrTransientReport| {
             r.time_grid
@@ -762,12 +831,14 @@ C1 out 0 0.32p
             rounds,
             final_steps,
             total_steps_all_rounds,
+            adjoint_solves,
             estimated_error,
         } = err
         else {
             panic!("expected exhaustion, got {err:?}")
         };
         assert_eq!(rounds, 2);
+        assert_eq!(adjoint_solves, 2);
         assert!(estimated_error > qoi_tol);
         // All four pulse corners fall between requested pilot points.
         assert_eq!(total_steps_all_rounds - final_steps, mesh.len() - 1 + 4);
