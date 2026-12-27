@@ -111,6 +111,7 @@ pub use names::NameArena;
 pub mod sparse_lu;
 pub mod sprim_rlc;
 pub(crate) mod surrogate;
+pub mod thermal_adjoint;
 pub mod ticer;
 pub mod tral;
 pub mod tree_fork;
