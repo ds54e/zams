@@ -63,7 +63,7 @@ impl<'a> Options<'a> {
             align: flags.contains_key("--align") || flags.contains_key("--ttol"),
             ttol: flags
                 .contains_key("--ttol")
-                .then(|| tolerance(flags, "--ttol"))
+                .then(|| tolerance(flags, "--ttol").map(f64::abs))
                 .transpose()?,
         })
     }

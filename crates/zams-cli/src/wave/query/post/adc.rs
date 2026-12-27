@@ -3,6 +3,14 @@ use crate::{json_number, outcome, spectrum::Spectrum, Exit};
 use zams_cli::crossing_contract::{arrival, crossing_coordinate, linear_hit, Direction};
 use zams_solve::Complex64;
 
+fn strobe_edge(prev: f64, next: f64, threshold: f64, direction: Direction) -> bool {
+    match direction {
+        Direction::Rise => arrival(prev, next, threshold) == Some(Direction::Rise),
+        // The ADC clock is high at equality, so a falling strobe leaves a plateau.
+        Direction::Fall => prev >= threshold && next < threshold,
+    }
+}
+
 pub(super) fn run(
     command: &str,
     flags: &Flags,
@@ -65,7 +73,7 @@ pub(super) fn run(
         let mut times = vec![];
         let mut values = vec![];
         for (i, p) in aux.windows(2).enumerate() {
-            if arrival(p[0], p[1], v) == Some(direction) {
+            if strobe_edge(p[0], p[1], v, direction) {
                 if n == Some(values.len()) {
                     break;
                 }
@@ -313,4 +321,18 @@ fn linearity(flags: &Flags, y: &[f64], x: &[f64], codes: usize) -> Result<()> {
         crate::JSON_V1_PREFIX
     )?;
     Ok(())
+}
+
+#[test]
+fn falling_strobe_requires_a_sample_below_threshold() {
+    let falls = |clock: &[f64], threshold| {
+        clock
+            .windows(2)
+            .enumerate()
+            .filter_map(|(i, p)| strobe_edge(p[0], p[1], threshold, Direction::Fall).then_some(i))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(falls(&[1., 0.5, 0.5, 0.], 0.5), [2]);
+    assert_eq!(falls(&[1., 0.5, 1., 0.], 0.5), [2]);
+    assert!(falls(&[1., 0., 1., 0.], 0.).is_empty());
 }
