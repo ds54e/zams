@@ -985,6 +985,22 @@ impl AdjointTape {
         self.biases.iter().map(|b| (b.t, b.x.as_ref()))
     }
 
+    fn half_step(&self, i: usize, parent: usize, alpha: f64, flow: f64) -> HalfStep<'_> {
+        let (_, x, tral) = &self.dense[i];
+        HalfStep {
+            step: i + 1,
+            tral,
+            history: History {
+                parent,
+                charge: alpha,
+                flow,
+            },
+            time: self.biases[parent].t + 0.5 * self.steps[i].h,
+            x,
+            lambda: vec![0.; self.injectable.len()],
+        }
+    }
+
     /// Value and parameter derivatives on the recorded grid. Crossings
     /// use the dense output of each accepted integration method.
     pub fn objective_gradient(
@@ -1030,33 +1046,9 @@ impl AdjointTape {
                 match kind {
                     Midpoint::TrBdf2 => rhs[k + 1][node.0] = weight,
                     Midpoint::Half { alpha, flow } => {
-                        let time = t + 0.5 * self.steps[i].h;
-                        let x = self.dense[i].1.as_slice();
-                        let tral = &self.dense[i].2;
-                        let mut matrices = self.circuit.transient_jacobians(time, x)?;
-                        tral.patch(&mut matrices);
-                        let (f, q) = matrices;
-                        let mut lambda = vec![0.; n];
-                        lambda[node.0] = weight;
-                        step_linearize(&f, &q, alpha, &[])?
-                            .solve_transpose(&mut lambda, &mut vec![0.; n]);
-                        if lambda.iter().any(|v| !v.is_finite()) {
-                            return Err(error("non-finite dense half-step adjoint"));
-                        }
-                        let history = History {
-                            parent: k,
-                            charge: alpha,
-                            flow,
-                        };
-                        history.pullback(&self.biases[k], &lambda, rhs[k]);
-                        half = Some(HalfStep {
-                            step: i + 1,
-                            tral,
-                            history,
-                            time,
-                            x,
-                            lambda,
-                        });
+                        let mut s = self.half_step(i, k, alpha, flow);
+                        s.lambda[node.0] = weight;
+                        half = Some(s);
                     }
                     _ => unreachable!(),
                 }
@@ -1065,7 +1057,7 @@ impl AdjointTape {
         }
         Ok((
             value,
-            self.derivatives_with_half(rhs, params, workers, half)?,
+            self.derivatives_with_halves(rhs, params, workers, half)?,
         ))
     }
 
@@ -1218,7 +1210,7 @@ impl AdjointTape {
         let rhs = storage
             .chunks_exact_mut(self.injectable.len().max(1))
             .collect();
-        self.derivatives_with_half(rhs, params, workers, None)
+        self.derivatives_with_halves(rhs, params, workers, None)
     }
 
     fn stage_output(&self, objective: &[Vec<f64>]) -> f64 {
@@ -1378,15 +1370,15 @@ impl AdjointTape {
         params: &[TransientParameter],
         workers: usize,
     ) -> Result<Vec<DcMismatchDerivative>> {
-        self.derivatives_with_half(objective, params, workers, None)
+        self.derivatives_with_halves(objective, params, workers, None)
     }
 
-    fn derivatives_with_half<R: AsMut<[f64]>>(
+    fn derivatives_with_halves<'a, R: AsMut<[f64]>>(
         &self,
-        objective: Vec<R>,
+        mut objective: Vec<R>,
         params: &[TransientParameter],
         workers: usize,
-        half: Option<HalfStep<'_>>,
+        halves: impl IntoIterator<Item = HalfStep<'a>>,
     ) -> Result<Vec<DcMismatchDerivative>> {
         use zams_osdi::abi::{ANALYSIS_DC, ANALYSIS_STATIC, ANALYSIS_TRAN};
         if workers == 0 {
@@ -1401,19 +1393,33 @@ impl AdjointTape {
         }
         let mut storage = vec![(0., 0.); n * self.biases.len()];
         let mut weights: Vec<_> = storage.chunks_exact_mut(n).collect();
-        let auxiliary = half.as_ref().map(|s| {
-            for (w, &l) in weights[s.history.parent].iter_mut().zip(&s.lambda) {
+        let mut pending = AnchorAdjoints::default();
+        let mut auxiliary = Vec::new();
+        // Independent dense solves have no children. Seed their anchors and
+        // left-endpoint history before reverse_weighted corrects each parent.
+        for mut s in halves {
+            let mut matrices = self.circuit.transient_jacobians(s.time, s.x)?;
+            s.tral.patch(&mut matrices);
+            let (f, q) = matrices;
+            step_linearize(&f, &q, s.history.charge, &[])?
+                .solve_transpose(&mut s.lambda, &mut vec![0.; n]);
+            if !crate::linear::all_finite(&s.lambda) {
+                return Err(error("non-finite dense half-step adjoint"));
+            }
+            let i = s.history.parent;
+            s.history
+                .pullback(&self.biases[i], &s.lambda, objective[i].as_mut());
+            for (w, &l) in weights[i].iter_mut().zip(&s.lambda) {
                 w.0 -= s.history.flow * l;
                 w.1 += s.history.charge * l;
             }
-            s.lambda
+            let residual = s
+                .lambda
                 .iter()
                 .map(|&l| (-l, -s.history.charge * l))
-                .collect::<Vec<_>>()
-        });
-        let mut pending = AnchorAdjoints::default();
-        if let Some((s, a)) = half.as_ref().zip(auxiliary.as_ref()) {
-            s.tral.propagate(s.step, a, &mut pending);
+                .collect::<Vec<_>>();
+            s.tral.propagate(s.step, &residual, &mut pending);
+            auxiliary.push((s, residual));
         }
         let mut affine = std::collections::BTreeMap::new();
         let native_params = params
@@ -1469,9 +1475,9 @@ impl AdjointTape {
         let pre = dc
             .zip(startup.as_ref())
             .map(|((_, x, ..), s)| (t, x, ANALYSIS_TRAN, s.pre_weights.as_slice()));
-        // Materialize the chronological view once. Every parameter sees
-        // the same half-step immediately after its parent, in the same order.
-        let mut samples = Vec::with_capacity(self.biases.len() + 3);
+        // Materialize the chronological view once, inserting each half-step
+        // immediately after its parent, regardless of the delay's sign.
+        let mut samples = Vec::with_capacity(self.biases.len() + 2 + auxiliary.len());
         samples.extend(dc.map(|s| (s, None)));
         samples.extend(pre.map(|s| (s, None)));
         for (i, ((t, x), w)) in self.samples().zip(weights).enumerate() {
@@ -1479,13 +1485,9 @@ impl AdjointTape {
                 .checked_sub(1)
                 .map(|k| (&self.stages[k].tral, affine.get(&i).map(Vec::as_slice)));
             samples.push(((t, x, ANALYSIS_TRAN, &*w), tral));
-            if let Some((s, a)) = half
-                .as_ref()
-                .zip(auxiliary.as_ref())
-                .filter(|(s, _)| s.history.parent == i)
-            {
+            for (s, residual) in auxiliary.iter().filter(|(s, _)| s.history.parent == i) {
                 samples.push((
-                    (s.time, s.x, ANALYSIS_TRAN, a.as_slice()),
+                    (s.time, s.x, ANALYSIS_TRAN, residual.as_slice()),
                     Some((s.tral, None)),
                 ));
             }
