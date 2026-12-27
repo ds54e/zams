@@ -65,6 +65,7 @@ pub mod linear;
 mod lumped;
 pub mod mfmc;
 pub mod mlmc_yield;
+pub mod multirate;
 mod netlist;
 mod noise;
 mod norton_ramp;
