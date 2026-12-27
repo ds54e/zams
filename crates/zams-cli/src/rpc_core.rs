@@ -40,7 +40,7 @@
 //! (-32001), missing decks (-32002), invalid decks (-32003), unknown
 //! snapshots (-32004) and unsupported operations (-32005).
 
-use crate::{cosim_config::reader::Json, portable_sha, quote_json};
+use crate::{cosim_config::reader::Json, pdk_install, quote_json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -813,7 +813,7 @@ fn waveform(c: &Circuit, analysis: &str, samples: &[(f64, Arc<[f64]>)]) -> Resul
             trajectory.extend_from_slice(&checked(value)?.to_le_bytes());
         }
     }
-    let digest = portable_sha::hex(&portable_sha::sha256_bytes(&trajectory));
+    let digest = pdk_install::hex(&pdk_install::sha256_bytes(&trajectory));
     drop(trajectory);
     let probes: BTreeMap<_, _> = c
         .named_voltages()

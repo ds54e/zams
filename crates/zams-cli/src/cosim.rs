@@ -19,6 +19,9 @@ mod incremental;
 mod io;
 mod islands;
 mod jitter;
+#[cfg(feature = "embedded")]
+mod layout;
+#[cfg(not(feature = "embedded"))]
 use zams_cli::cosim::inproc::layout;
 mod observe;
 mod output;

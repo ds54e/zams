@@ -1,9 +1,9 @@
-# Zams 0.43.0
+# Zams 0.44.0
 
 Run `zams <cmd> --help` first. For nested modes, also run the specific help, for example `zams mismatch dc --help`. Only when offline, read the [CLI help transcript](docs/cli-help.txt) one section at a time, starting at the matching `=== zams ...` heading.
 
-Expect `zams 0.43.0` from `zams --version`. Run `zams demo` for a 1 V divider and an RC transient without inputs.
-Without a clone, resolve relative paths under https://raw.githubusercontent.com/ds54e/zams/v0.43.0/ and follow links relative to each source file.
+Expect `zams 0.44.0` from `zams --version`. Run `zams demo` for a 1 V divider and an RC transient without inputs.
+Without a clone, resolve relative paths under https://raw.githubusercontent.com/ds54e/zams/v0.44.0/ and follow links relative to each source file.
 
 ## Guides
 
@@ -19,7 +19,7 @@ Without a clone, resolve relative paths under https://raw.githubusercontent.com/
 - [Models and PDKs](docs/pdk.md) — Use built-in BSIM4, export passive RC or stage and qualify a kit.
 - [Co-simulation](docs/cosim.md) — Connect HDL, map pins, choose a runner and restore a run.
 - [Co-simulation checks](docs/cosim-checks.md) — Set timing limits, observe RTL, inspect supply rails and sample AC or loop gain.
-- [Integrations](docs/integrations.md) — Use Xschem, CACE, GTKWave or Surfer.
+- [Integrations](docs/integrations.md) — Run SPICE from C or Python and use Xschem, CACE, GTKWave or Surfer.
 
 ## Reference
 
@@ -36,6 +36,7 @@ Without a clone, resolve relative paths under https://raw.githubusercontent.com/
 
 ## Common tasks
 
+- [Run SPICE in C or Python](docs/integrations.md#c-and-python-sessions) with the standalone `libzams` build and `pyzams`. Use the CLI for `.control`, Spectre and OSDI.
 - Try [parallel clock windows](docs/cli.md#parallel-clock-windows), [frozen AC](docs/schemas.md#frozen-state-ac-snapshots) or [loop stability](docs/schemas.md#frozen-state-loop-stability).
 - Measure [converter FFT, INL and DNL](docs/analyses.md#converter-measurements) or [eye width and jitter](docs/analyses.md#eye-measurements-and-clock-recovery). Grade a [fitted channel](docs/cli.md#grade-a-fitted-channel).
 - Check [sequential yield](docs/schemas.md#sequential-joint-yield), [center a design](docs/schemas.md#deck-driven-centering) or [compare waveforms across corners](docs/schemas.md#pvt-waveform-equivalence).

@@ -25,9 +25,9 @@ Look for a 1 V divider output and about 0.63 V on the capacitor after 1 µs. Nex
 
 ## Release scope
 
-Zams v0.43.0 is pre-1.0. CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
+Zams v0.44.0 is pre-1.0. CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
-The [release notes](.github/release-notes/v0.43.0.md) cover transient solver choices (`--sparse-lu-mode` and `--ordering-policy`), RF power sweeps, EM/IR self-heating and binary batches for co-simulation. The [changelog](CHANGELOG.md) covers earlier releases.
+You can now [run SPICE in memory from C or Python](docs/integrations.md#c-and-python-sessions) and reuse a parsed deck across parameter changes. The [release notes](.github/release-notes/v0.44.0.md) also cover transient forks, sparse solvers, yield estimates and two-tone harmonic balance in the Rust APIs. The [changelog](CHANGELOG.md) covers earlier releases.
 
 ## Benchmarks
 
@@ -56,7 +56,7 @@ Both presets match 5/5 ngspice ADC codes on each extraction. Full-RC maximum edg
 - [Models and PDKs](docs/pdk.md) — Use built-in BSIM4, export passive RC or stage and qualify a kit.
 - [Co-simulation](docs/cosim.md) — Connect HDL, map pins, choose a runner and restore a run.
 - [Co-simulation checks](docs/cosim-checks.md) — Set timing limits, observe RTL, inspect supply rails and sample AC or loop gain.
-- [Integrations](docs/integrations.md) — Use Xschem, CACE, GTKWave or Surfer.
+- [Integrations](docs/integrations.md) — Run SPICE from C or Python and use Xschem, CACE, GTKWave or Surfer.
 
 ## Reference
 
@@ -73,7 +73,7 @@ Both presets match 5/5 ngspice ADC codes on each extraction. Full-RC maximum edg
 
 ## Working with Zams
 
-For an agent, start with [llms.txt](llms.txt) or its [release copy](https://raw.githubusercontent.com/ds54e/zams/v0.43.0/llms.txt).
+For an agent, start with [llms.txt](llms.txt) or its [release copy](https://raw.githubusercontent.com/ds54e/zams/v0.44.0/llms.txt).
 See [Contributing](CONTRIBUTING.md) to report a problem or run the checks.
 
 Licensed under [Apache-2.0](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)

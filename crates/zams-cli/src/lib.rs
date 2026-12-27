@@ -1,6 +1,8 @@
 //! In-process bindings between elaborated Verilog-AMS connectmodules and the solver.
 pub mod campaign;
 pub mod connect;
+// The embedded build includes main.rs, which defines its own cosim and Result.
+#[cfg(not(feature = "embedded"))]
 pub mod cosim {
     pub mod inproc;
 }
@@ -34,12 +36,14 @@ pub mod xwf2;
 mod test_dir;
 
 // Crate-relative imports used by the shared V4 runner sources.
+#[cfg(not(feature = "embedded"))]
 use cosim::inproc::{
     layout, wire, wire_v4,
     wire_v4::{CheckpointV4, ProtocolCapabilities, PROTOCOL_V4},
     wire_v4_batch, FrameV4, LogicVector, NortonNet, PortValue, Result,
 };
 // pdk_install re-exports the same portable_sha.rs used by runner-core.
+#[cfg(not(feature = "embedded"))]
 use pdk_install as portable_sha;
 
 pub use json_envelope::JSON_V1_PREFIX;

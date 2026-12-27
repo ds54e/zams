@@ -166,6 +166,12 @@ The default stdio transport is `--wire-format hex`. Use `--wire-format binary-ba
 with Veryl, Celox or a compatible `cmd` runner. The host forwards the option
 to the runner. Both formats use the same layout handshake and checkpoints.
 
+With the default `zams-cli` features, Rust applications can implement
+`InProcDigitalHost` and exchange V4 frames through
+[`InProcBridge`](../crates/zams-cli/src/cosim/inproc.rs). Call
+`run_tick` when the next input depends on the reply. Use `run_batch` only
+when every input is known in advance. The Celox CLI backend still uses stdio.
+
 Stdio runners get 300 s for startup and port discovery. During simulation,
 complete frames, DUT output and forwarded stderr renew the 300 s idle budget.
 Protocol probes, writes and final EOF have 5 s deadlines.
@@ -404,9 +410,9 @@ Verilator separately.
 To install companion runners in GitHub Actions, set `cosim-runners`.
 
 ```yaml
-- uses: ds54e/zams/.github/actions/setup-zams@v0.43.0
+- uses: ds54e/zams/.github/actions/setup-zams@v0.44.0
   with:
-    version: v0.43.0
+    version: v0.44.0
     cosim-runners: 'true'
 ```
 

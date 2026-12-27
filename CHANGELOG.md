@@ -2,6 +2,16 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## 0.44.0 (2026-12-27)
+
+- **C and Python sessions.** The standalone [`libzams` C99 API and `pyzams` wrapper](tools/zams-capi/README.md) run OP, DC, transient and AC analyses in memory. Change parameters or temperature between runs and read results through zero-copy vector views.
+- **Transient solver APIs.** Fork an accepted startup with copy-on-write snapshots or stop early when a watch reaches a final verdict. Delta-ECO uses Merkle hashes and waveform relaxation to reuse unchanged blocks. A two-stage Rosenbrock-W integrator handles stiff systems with constant mass matrices.
+- **Sparse solves and devices.** The solver adds FP32 LU with FP64 iterative refinement, nested-dissection supernodal LU and Woodbury updates through rank 32. Flat device arrays support residual evaluation with or without the Jacobian. Subcircuits can share identical model data, and a reduced MOS model specializes 36 mode combinations.
+- **Yield and memory.** Multi-fidelity Monte Carlo estimates means with control variates. Danskin gradients rank design parameters by reliability-index sensitivity. Tests cover eight-lane sampling, OpenRAM-style 6T dormancy and a synthetic SRAM failure estimate near 4σ checked against four million brute-force draws.
+- **Power and interconnects.** The solver checks coupled RC reduction against full-network delays and crosstalk peaks, compares buck and LDO envelopes with switching cycles and measures transient droop and wire currents on RC power grids.
+- **RF and co-simulation.** Two-tone harmonic balance estimates IM3 and intercept points. A 128-port test checks sampled Touchstone passivity through 28 GHz. Rust digital hosts can exchange V4 frames in process.
+- **Verification.** [`zams-fair-bench`](tools/zams-fair-bench) adds seeded PEX meshes and ngspice pre-master-48 provenance. See the [release notes](.github/release-notes/v0.44.0.md) for examples and limits.
+
 ## 0.43.0 (2026-12-26)
 
 - **Transient solves.** `zams sim --sparse-lu-mode cross-stage|full|stale-lu-gmres` controls factor reuse. Choose `--ordering-policy amd|auto-pex|nd` independently. On eligible PEX networks, `auto-pex` selects nested dissection only when symbolic fill drops by more than 10% versus AMD. When the solver API speculatively skips Newton refactorization, its error bound covers a single linear solve. Check trajectory error separately.
