@@ -11,12 +11,8 @@ description = "In-process C ABI for Zams SPICE analyses"
 [lib]
 name = "zams"
 crate-type = ["cdylib"]
-path = "ffi/lib.rs"
 
 [dependencies]
-zams-cli = { path = "../../crates/zams-cli", features = ["embedded"] }
-
-[dev-dependencies]
 zams-api = { path = "../../crates/zams-api" }
 zams-solve = { path = "../../crates/zams-solve" }
 
@@ -24,3 +20,9 @@ zams-solve = { path = "../../crates/zams-solve" }
 panic = "unwind"
 lto = "thin"
 codegen-units = 1
+
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 32
+opt-level = 2

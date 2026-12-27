@@ -1,6 +1,9 @@
-"""Zero-copy ctypes bindings for libzams ABI 1. Set ZAMS_LIB before import."""
+"""Zero-copy ctypes bindings for libzams ABI 2. Set ZAMS_LIB before import."""
 
 import ctypes as _ct
+from dataclasses import dataclass as _dataclass
+import json as _json
+import math as _math
 import os as _os
 import sys as _sys
 import threading as _threading
@@ -11,7 +14,7 @@ try:
 except ImportError:
     _frombuffer = None
 
-ZAMS_ABI_VERSION = 1
+ZAMS_ABI_VERSION = 2
 ZAMS_OK = 0
 ZAMS_E_INVALID_ARG = 1
 ZAMS_E_UNSUPPORTED = 2
@@ -30,6 +33,61 @@ class ZamsError(RuntimeError):
 
 
 _double_p = _ct.POINTER(_ct.c_double)
+
+
+_u32, _u64, _size = _ct.c_uint32, _ct.c_uint64, _ct.c_size_t
+_f64, _text = _ct.c_double, _ct.c_char_p
+ZAMS_GROUND = _size(-1).value
+
+
+class _Noise(_ct.Structure):
+    _fields_ = [("struct_size", _size), ("noise_fmax", _f64), ("noise_seed", _u64),
+                ("noise_scale", _f64), ("noise_flicker", _u32)]
+
+
+class _Watch(_ct.Structure):
+    _fields_ = [("struct_size", _size), ("probe", _text), ("kind", _u32),
+                ("rising", _u32), ("level", _f64), ("after_t", _f64),
+                ("deadline", _f64), ("band", _f64), ("hold_duration", _f64)]
+
+
+class _Edit(_ct.Structure):
+    _fields_ = [("name", _text), ("value", _f64)]
+
+
+class _Mfmc(_ct.Structure):
+    _fields_ = [("struct_size", _size), ("seed", _u64), ("n_pilot", _size),
+                ("budget", _f64), ("rho_min", _f64), ("sigma", _double_p),
+                ("dimension", _size), ("tiers", _u32), ("threads", _u32)]
+
+
+class _Mpp(_ct.Structure):
+    _fields_ = [("struct_size", _size), ("design", _double_p), ("design_len", _size),
+                ("dimension", _size), ("start_radius", _f64), ("delta_beta_tol", _f64),
+                ("threads", _u32)]
+
+
+class _Device(_ct.Structure):
+    _fields_ = [("block", _size), ("p", _size), ("n", _size), ("kind", _u32),
+                ("values", _f64 * 7)]
+
+
+class _Port(_ct.Structure):
+    _fields_ = [("from_block", _size), ("from_node", _size), ("to_block", _size),
+                ("to_node", _size), ("value", _f64), ("reciprocal", _u32)]
+
+
+class _Graph(_ct.Structure):
+    _fields_ = [("struct_size", _size), ("nodes", _ct.POINTER(_size)),
+                ("block_count", _size), ("devices", _ct.POINTER(_Device)),
+                ("device_count", _size), ("ports", _ct.POINTER(_Port)),
+                ("port_count", _size)]
+
+
+_Measure = _ct.CFUNCTYPE(_ct.c_int32, _ct.c_void_p, _u32, _u64, _double_p, _size,
+                         _double_p, _double_p)
+_Margin = _ct.CFUNCTYPE(_ct.c_int32, _ct.c_void_p, _double_p, _size, _double_p, _size,
+                        _double_p, _double_p, _double_p)
 
 
 def _load():
@@ -64,6 +122,26 @@ def _load():
     bind("result_vector_view", status, handle, text, _ct.POINTER(_double_p),
          _ct.POINTER(size))
     bind("result_free", status, handle)
+    if bind("ground", size)() != ZAMS_GROUND:
+        raise ImportError("libzams ground sentinel mismatch")
+    sizeof = bind("abi_sizeof", size, _u32)
+    layouts = (_Noise, _Watch, _Edit, _Mfmc, _Mpp, _Graph, _Device, _Port)
+    for index, layout in enumerate(layouts, 1):
+        if sizeof(index) != _ct.sizeof(layout):
+            raise ImportError(f"libzams size mismatch for {layout.__name__}")
+    noise, watch = _ct.POINTER(_Noise), _ct.POINTER(_Watch)
+    bind("result_json", text, handle)
+    bind("session_run_tran_noise", status, handle, noise, out)
+    bind("session_run_watch", status, handle, watch, noise, out)
+    bind("session_snapshot", status, handle, _f64, _ct.POINTER(text), size, noise,
+         _ct.POINTER(_u64))
+    bind("snapshot_free", status, _u64)
+    outputs = (out, _ct.POINTER(_ct.c_char), size)
+    bind("snapshot_fork", status, _u64, _ct.POINTER(_Edit), size, watch, *outputs)
+    bind("mfmc", status, _ct.POINTER(_Mfmc), _Measure, handle, *outputs)
+    bind("danskin_mpp", status, _ct.POINTER(_Mpp), _Margin, handle, *outputs)
+    bind("delta_eco", status, _ct.POINTER(_Graph), _ct.POINTER(_Graph),
+         _f64, size, _u32, *outputs)
     return lib
 
 
@@ -92,10 +170,10 @@ def _release_if_set(release, handle):
 
 
 class _Owner:
-    def _init_handle(self, release):
+    def _init_handle(self, release, kind=_ct.c_void_p):
         # Arm cleanup before C writes the pointer, even if Python is interrupted
         # as the call returns. A failed call leaves this slot null.
-        self._handle = _ct.c_void_p()
+        self._handle = kind()
         self._finalizer = _weakref.finalize(self, _release_if_set, release, self._handle)
         # Daemon threads may still be in C and exit handlers may read views.
         self._finalizer.atexit = False
@@ -125,6 +203,14 @@ class ZamsResult(_Owner):
         h = self._handle
         return tuple(_lib.zams_result_vector_name(h, i).decode("utf-8")
                      for i in range(_lib.zams_result_vector_count(h)))
+
+    @property
+    def report(self):
+        """Return a detached dictionary, or None for an ordinary plot."""
+        raw = _lib.zams_result_json(self._handle)
+        if raw is None:
+            return None
+        return _json.loads(raw, parse_float=_finite, parse_constant=_finite)
 
     def vector(self, name):
         """Return a read-only float64 ndarray or a native double memoryview."""
@@ -202,10 +288,10 @@ class ZamsSession(_Owner):
     def set_temp(self, temp_c):
         self._call(_lib.zams_session_set_temp, _number(temp_c))
 
-    def _run(self, func):
+    def _run(self, func, *args):
         result = ZamsResult._empty()
         try:
-            self._call(func, _ct.byref(result._handle))
+            self._call(func, *args, _ct.byref(result._handle))
             return result
         except BaseException:
             # A traceback may retain the wrapper indefinitely.
@@ -218,8 +304,300 @@ class ZamsSession(_Owner):
     def run_dc(self):
         return self._run(_lib.zams_session_run_dc)
 
-    def run_tran(self):
-        return self._run(_lib.zams_session_run_tran)
+    def run_tran(self, *, noise_fmax=None, noise_seed=0, noise_scale=1.0,
+                 noise_flicker=False):
+        """Use the print grid by default. Typed noise returns accepted samples."""
+        if noise_fmax is None:
+            if (_uint(noise_seed) or _finite(noise_scale) != 1.0
+                    or _flag(noise_flicker)):
+                raise ZamsError(ZAMS_E_INVALID_ARG, "noise options require noise_fmax")
+            return self._run(_lib.zams_session_run_tran)
+        cfg = TransientNoise(noise_fmax, noise_seed, noise_scale, noise_flicker)
+        return self._run(_lib.zams_session_run_tran_noise, _noise(cfg))
+
+    def run_watch(self, watch, *, noise=None):
+        """Run from bias until irreversible failure or the transient stop."""
+        return self._run(_lib.zams_session_run_watch, _watch(watch), _noise(noise)).report
+
+    def snapshot(self, t_fork, editable=(), *, noise=None):
+        """Capture a COW prefix with optional editable R or DC I elements."""
+        names = _bounded(editable, 1024)
+        inputs = (_text * len(names))(*map(_string, names))
+        mark = object.__new__(ZamsSnapshot)
+        mark._init_handle(_lib.zams_snapshot_free, _u64)
+        try:
+            self._call(_lib.zams_session_snapshot, _finite(t_fork), inputs, len(inputs),
+                       _noise(noise), _ct.byref(mark._handle))
+            return mark
+        except BaseException:
+            mark._finalizer()
+            raise
 
     def run_ac(self):
         return self._run(_lib.zams_session_run_ac)
+
+
+def _finite(value):
+    v = _number(value)
+    if not _math.isfinite(v):
+        raise ZamsError(ZAMS_E_INVALID_ARG, "expected a finite number")
+    return v
+
+
+def _uint(value, maximum=2**64 - 1):
+    if type(value) is not int or not 0 <= value <= maximum:
+        raise ZamsError(ZAMS_E_INVALID_ARG, f"expected integer in [0, {maximum}]")
+    return value
+
+
+def _flag(value):
+    if type(value) is not bool:
+        raise ZamsError(ZAMS_E_INVALID_ARG, "expected a boolean")
+    return int(value)
+
+
+def _bounded(values, limit):
+    from itertools import islice
+    try:
+        if isinstance(values, (str, bytes)):
+            raise TypeError
+        items = tuple(islice(values, limit + 1))
+    except TypeError as exc:
+        raise ZamsError(ZAMS_E_INVALID_ARG, "expected a sequence") from exc
+    if len(items) > limit:
+        raise ZamsError(ZAMS_E_INVALID_ARG, f"sequence exceeds {limit} elements")
+    return items
+
+
+def _array(values):
+    items = _bounded(values, 4096)
+    return (_f64 * len(items))(*map(_finite, items))
+
+
+@_dataclass(frozen=True)
+class TransientNoise:
+    noise_fmax: float
+    noise_seed: int = 0
+    noise_scale: float = 1.0
+    noise_flicker: bool = False
+
+
+def _noise(cfg):
+    if cfg is None:
+        return None
+    if not isinstance(cfg, TransientNoise):
+        raise ZamsError(ZAMS_E_INVALID_ARG, "expected TransientNoise")
+    return _Noise(_ct.sizeof(_Noise), _finite(cfg.noise_fmax), _uint(cfg.noise_seed),
+                  _finite(cfg.noise_scale), _flag(cfg.noise_flicker))
+
+
+@_dataclass(frozen=True)
+class NoRailCollapse:
+    probe: str
+    min_voltage: float
+    after_t: float = 0.0
+
+
+@_dataclass(frozen=True)
+class MustCrossBy:
+    probe: str
+    threshold: float
+    deadline: float
+    rising: bool = True
+
+
+@_dataclass(frozen=True)
+class SettleWithinBy:
+    probe: str
+    target: float
+    band: float
+    hold_duration: float
+    deadline: float
+
+
+def _watch(spec):
+    size = _ct.sizeof(_Watch)
+    if isinstance(spec, NoRailCollapse):
+        return _Watch(size, _string(spec.probe), 1, 0, _finite(spec.min_voltage),
+                      after_t=_finite(spec.after_t))
+    if isinstance(spec, MustCrossBy):
+        return _Watch(size, _string(spec.probe), 2, _flag(spec.rising),
+                      _finite(spec.threshold), deadline=_finite(spec.deadline))
+    if isinstance(spec, SettleWithinBy):
+        return _Watch(size, _string(spec.probe), 3, 0, _finite(spec.target),
+                      deadline=_finite(spec.deadline), band=_finite(spec.band),
+                      hold_duration=_finite(spec.hold_duration))
+    raise ZamsError(ZAMS_E_INVALID_ARG, "expected a transient watch")
+
+
+def _result(func, *args):
+    # No borrowed session error. Even simultaneous calls on one snapshot
+    # own distinct output buffers for the entire time the GIL is released.
+    error = _ct.create_string_buffer(1024)
+    result = ZamsResult._empty()
+    try:
+        status = func(*args, _ct.byref(result._handle), error, len(error))
+        if status:
+            raise ZamsError(status, error.value.decode("utf-8"))
+        return result
+    except BaseException:
+        result._finalizer()
+        raise
+
+
+class ZamsSnapshot(_Owner):
+    """Reusable accepted prefix. Each branch has private solver storage."""
+
+    def __init__(self):
+        raise TypeError("use session.snapshot()")
+
+    def __enter__(self):
+        self._require_open()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+    def _require_open(self):
+        if not self._finalizer.alive:
+            raise ZamsError(ZAMS_E_INVALID_ARG, "snapshot is closed")
+
+    def close(self):
+        status = self._finalizer()
+        if status:
+            raise ZamsError(status, "cannot close snapshot")
+
+    def fork_result(self, params=None, *, watch=None):
+        """Return accepted time and voltage vectors with a .report dictionary."""
+        self._require_open()
+        if params is not None and not hasattr(params, "items"):
+            raise ZamsError(ZAMS_E_INVALID_ARG, "expected a parameter mapping")
+        pairs = () if params is None else _bounded(params.items(), 1024)
+        edits = (_Edit * len(pairs))(*(_Edit(_string(k), _finite(v)) for k, v in pairs))
+        predicate = None if watch is None else _watch(watch)
+        return _result(_lib.zams_snapshot_fork, self._handle, edits, len(edits), predicate)
+
+    def fork(self, params=None, *, watch=None):
+        """Apply absolute .param edits and return the suffix report."""
+        return self.fork_result(params, watch=watch).report
+
+    def fork_many(self, branches, *, watch=None, threads=1):
+        """Run independent edit mappings from this snapshot in input order."""
+        from concurrent.futures import ThreadPoolExecutor
+        self._require_open()
+        if not _uint(threads, 20):
+            raise ZamsError(ZAMS_E_INVALID_ARG, "expected 1..20 workers")
+        if threads == 1:
+            return [self.fork(p, watch=watch) for p in branches]
+        with ThreadPoolExecutor(threads) as pool:
+            return list(pool.map(lambda p: self.fork(p, watch=watch), branches))
+
+
+def _evaluate(native, config, signature, callback):
+    # ctypes would otherwise print a traceback and return an unspecified
+    # status. Keep the exception until every scoped native worker has joined.
+    errors = []
+
+    @signature
+    def invoke(_user, *args):
+        try:
+            callback(*args)
+            return 0
+        except BaseException as exc:
+            errors.append(exc)
+            return 1
+
+    try:
+        return _result(native, config, invoke, None).report
+    except ZamsError:
+        if errors:
+            raise errors[0] from None
+        raise
+
+
+def mfmc(evaluate, sigma, *, tiers=2, seed=0, n_pilot=32, budget=10000,
+         rho_min=0.9, threads=1):
+    """Estimate the oracle mean. evaluate(tier, sample_id, x) returns (value, cost)."""
+    if not callable(evaluate):
+        raise ZamsError(ZAMS_E_INVALID_ARG, "expected a measurement callback")
+    sigmas = _array(sigma)
+    cfg = _Mfmc(_ct.sizeof(_Mfmc), _uint(seed), _uint(n_pilot, 1_000_000),
+                _finite(budget), _finite(rho_min), sigmas, len(sigmas),
+                _uint(tiers, 16), _uint(threads, 20))
+
+    def measure(tier, sample, x, n, value, cost):
+        y, work = evaluate(tier, sample, tuple(x[:n]))
+        value[0], cost[0] = _finite(y), _finite(work)
+
+    return _evaluate(_lib.zams_mfmc, cfg, _Measure, measure)
+
+
+def danskin_mpp(limit_state, design, dimension, *, start_radius=6.0,
+                delta_beta_tol=1e-5, threads=1):
+    """Find the nearest failure. limit_state(u, p) returns (g, grad_u, grad_p)."""
+    if not callable(limit_state):
+        raise ZamsError(ZAMS_E_INVALID_ARG, "expected a limit-state callback")
+    params = _array(design)
+    cfg = _Mpp(_ct.sizeof(_Mpp), params, len(params), _uint(dimension, 128),
+               _finite(start_radius), _finite(delta_beta_tol), _uint(threads, 20))
+
+    def margin(u, nu, p, np, g, grad_u, grad_p):
+        value, du, dp = limit_state(tuple(u[:nu]), tuple(p[:np]))
+        g[0] = _finite(value)
+        for out, seq, n in ((grad_u, du, nu), (grad_p, dp, np)):
+            values = _bounded(seq, n)
+            if len(values) != n:
+                raise ZamsError(ZAMS_E_INVALID_ARG, "wrong gradient length")
+            for i, x in enumerate(values):
+                out[i] = _finite(x)
+
+    return _evaluate(_lib.zams_danskin_mpp, cfg, _Margin, margin)
+
+
+@_dataclass(frozen=True)
+class EcoGraph:
+    """Node counts, (kind, block, p, n, *values) and (src, pin, dst, pin, value, reciprocal)."""
+
+    nodes: tuple
+    devices: tuple
+    ports: tuple = ()
+
+
+def _device(row):
+    fields = _bounded(row, 11)
+    kinds = ("R", "C", "D", "I", "V", "IPULSE", "VPULSE")
+    if len(fields) < 5 or fields[0] not in kinds:
+        raise ZamsError(ZAMS_E_INVALID_ARG, "invalid ECO device")
+    name, block, p, n, *values = fields
+    kind = kinds.index(name) + 1
+    if len(values) != (1, 1, 2, 1, 1, 7, 7)[kind - 1]:
+        raise ZamsError(ZAMS_E_INVALID_ARG, f"wrong number of values for {name}")
+    return _Device(_uint(block, ZAMS_GROUND), _uint(p, ZAMS_GROUND),
+                   _uint(n, ZAMS_GROUND), kind, (_f64 * 7)(*map(_finite, values)))
+
+
+def _port(row):
+    fields = _bounded(row, 6)
+    if len(fields) != 6:
+        raise ZamsError(ZAMS_E_INVALID_ARG, "invalid ECO port")
+    return _Port(*(_uint(v, ZAMS_GROUND) for v in fields[:4]),
+                 _finite(fields[4]), _flag(fields[5]))
+
+
+def _graph(graph):
+    if not isinstance(graph, EcoGraph):
+        raise ZamsError(ZAMS_E_INVALID_ARG, "expected EcoGraph")
+    nodes = _bounded(graph.nodes, 2048)
+    devices = _bounded(graph.devices, 16384)
+    ports = _bounded(graph.ports, 16384)
+    # ctypes retains the backing arrays via the structure's pointer fields.
+    return _Graph(_ct.sizeof(_Graph),
+                  (_size * len(nodes))(*(_uint(n, 2048) for n in nodes)), len(nodes),
+                  (_Device * len(devices))(*map(_device, devices)), len(devices),
+                  (_Port * len(ports))(*map(_port, ports)), len(ports))
+
+
+def delta_eco(original, edited, *, step_s, steps, threads=1):
+    """Certify a Merkle delta run and compare it with a joined cold solve."""
+    return _result(_lib.zams_delta_eco, _graph(original), _graph(edited),
+                   _finite(step_s), _uint(steps, 1_000_000), _uint(threads, 20)).report

@@ -33,18 +33,7 @@ name = "zams-capi"
 version = "0.43.0"
 dependencies = [
  "zams-api",
- "zams-cli",
  "zams-solve",
-]
-
-[[package]]
-name = "zams-cli"
-version = "0.43.0"
-dependencies = [
- "zams-api",
- "zams-osdi",
- "zams-solve",
- "zams-vams",
 ]
 
 [[package]]
@@ -60,11 +49,4 @@ version = "0.43.0"
 dependencies = [
  "zams-api",
  "zams-osdi",
-]
-
-[[package]]
-name = "zams-vams"
-version = "0.43.0"
-dependencies = [
- "zams-api",
 ]

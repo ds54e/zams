@@ -1,9 +1,10 @@
 # libzams and pyzams
 
 Run SPICE analyses in the calling process. This standalone Cargo workspace
-uses the CLI's SPICE reader, scalar overrides, batch solver and numeric plot
-samplers. Each run builds a fresh circuit from the session's parsed cards.
-It never invokes a CLI process or publishes plots to disk.
+uses the public `zams-solve` and `zams-api` libraries. Sessions retain a
+parsed SPICE template. Ordinary plots rebuild a circuit for each point.
+Snapshot branches share one accepted transient prefix. Neither path invokes
+the CLI or writes plots to disk.
 
 ## Build on Linux
 
@@ -12,8 +13,8 @@ already cached. The companion lockfile pins the same three external crates.
 
 ```sh
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/tools/zams-capi/target}"
-cargo build --manifest-path tools/zams-capi/Cargo.toml --locked --offline --release
-export ZAMS_LIB="$CARGO_TARGET_DIR/release/libzams.so"
+cargo build --manifest-path tools/zams-capi/Cargo.toml --locked --offline --profile release-fast
+export ZAMS_LIB="$CARGO_TARGET_DIR/release-fast/libzams.so"
 export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
@@ -51,19 +52,120 @@ and inspect its `status` for the integer code from [zams.h](include/zams.h).
 - Supply UTF-8 SPICE with the usual title line and a self-contained circuit.
   `source_file(path)` also snapshots eager file-relative includes. A successful
   load clears edits. A failed load or edit leaves the previous state intact.
-- Use `set_param` on a named parameter and `set_temp` in degrees Celsius above
-  absolute zero. These apply the CLI's scalar `--set` and `--temp` semantics.
-  Compare against a fresh `zams deck.sp --threads N -o result.npy` using the
-  same build, edits, solver environment and worker budget (1–20).
+- Use `set_param` on a named root parameter and `set_temp` in degrees Celsius
+  above absolute zero. The solver elaborates dependent expressions for each
+  point. Choose a worker budget of 1–20.
 - `run_op()` can synthesize an operating point. For `run_dc()`, `run_tran()`
   and `run_ac()`, declare one matching card. Use `.save` to select signals.
   Inspect `result.names` for the exact labels. Time is `time_s`, a single
   DC sweep uses `source_value`, and AC returns `frequency_hz` plus separate
   `real(v(out))` and `imag(v(out))` columns. Multiple curves with the same
   schema include their sweep coordinates.
-- Sessions skip startup files and reject `.control` before execution. Use
-  the CLI for scripts, Spectre, deferred includes, file-backed waveforms,
-  external networks, OSDI or installed model engines. Use trusted inputs.
+- This interface accepts the solver's SPICE subset with simple voltage and
+  branch current probes. Sessions skip startup files and reject `.control`
+  before execution. Use the CLI for scripts, Spectre, `.lib`, deferred
+  includes, file-backed waveforms, external networks, OSDI, installed model
+  engines or CLI-specific probe expressions. Use trusted inputs.
+
+## Fork a transient and watch for failure
+
+```python
+from pyzams import MustCrossBy, ZamsSession
+
+with ZamsSession() as session:
+    session.source_text("""Switched load
+.param load=1k
+V1 in 0 pulse(0 1 1n 1n 1n 30n 50n)
+R1 in out 1k
+Rload out 0 {load}
+C1 out 0 1p
+.tran 0.1n 10n
+.end
+""")
+    mark = session.snapshot(2.5e-9, editable=["Rload"])
+    noisy = session.run_tran(noise_fmax=1e9, noise_seed=42,
+                             noise_scale=1.0, noise_flicker=False)
+    print(noisy.report["waveform_hash"])
+
+with mark:
+    watch = MustCrossBy("out", 0.6, deadline=4e-9)
+    edits = [{"load": r} for r in (500, 1000, 2000, 4000)]
+    for report in mark.fork_many(edits, watch=watch, threads=4):
+        print(report["passed"], report["abort_time"], report["violated_clause"])
+    branch = mark.fork_result(edits[-1])
+    print(branch.vector("v(out)")[-1], branch.report["prefix_steps"])
+```
+
+Use a single `.tran` point. The snapshot owns the bias and accepted state at
+`t_fork`, including charge and integration history. Declare the names of
+simple resistors and DC current sources that can change. They use Norton
+ports from the initial bias onward. Each edit mapping sets absolute root
+parameter values at the fork. Changes to undeclared devices, topology or
+analysis settings fail. Omit `editable` to replay the unchanged suffix.
+
+`session.run_watch(spec)` watches from bias. `mark.fork(params, watch=spec)`
+watches from the right limit at the fork. Both return dictionaries.
+`NoRailCollapse(probe, min_voltage, after_t)`, `MustCrossBy(probe, threshold,
+deadline, rising=True)` and `SettleWithinBy(probe, target, band,
+hold_duration, deadline)` use elapsed seconds and node names. The solver
+observes accepted endpoints and stops at irreversible failure. A failure at
+the horizon has `passed=false` and `aborted=false`. An early failure records
+absolute `abort_time` and the zero-based `violated_clause`. The waveform hash
+covers accepted times and all solution rows, including the initial sample.
+
+`fork_result()` and typed noise runs expose accepted time and voltage
+vectors, limited to 8 million values. Ordinary `run_tran()` keeps the print
+grid and accepts a legacy `.trannoise` card with `key=value` fields. On the
+new paths use only typed noise settings. Pass `noise=TransientNoise(...)`
+to `snapshot` or `run_watch`. A positive frequency in Hz sets the noise
+clock, with at most 10 million cells. The unsigned 64-bit seed and
+nonnegative scale are local to the call. Set `noise_flicker=True` to allow
+declared nonzero KF sources. An editable resistor cannot supply thermal
+noise, so noisy snapshots permit editable DC current sources only.
+
+## Estimation, failure modes and incremental circuits
+
+```python
+from pyzams import EcoGraph, ZAMS_GROUND, danskin_mpp, delta_eco, mfmc
+
+def measure(tier, sample_id, x):
+    return (x[0] + 0.05 * x[0]**2, 10) if tier == 0 else (x[0], 1)
+
+estimate = mfmc(measure, [1.0], seed=42, budget=2000, threads=4)
+print(estimate["mean"], estimate["variance"], estimate["ci95"])
+
+def margin(u, p):
+    return p[0] - u[0], [-1.0], [1.0]
+
+failure = danskin_mpp(margin, [6.0], dimension=1)
+print(failure["beta"], failure["u_star"], failure["smoothness"])
+
+def load(r):
+    return EcoGraph([1], [("I", 0, ZAMS_GROUND, 0, 1e-3),
+                          ("R", 0, 0, ZAMS_GROUND, r)])
+
+eco = delta_eco(load(1000), load(1100), step_s=1e-9, steps=10)
+print(eco["mode"], eco["cone_ratio"], eco["cert_hash"])
+```
+
+- MFMC pairs tiers by sample ID and excludes pilot draws from the estimate.
+  Supply finite values and positive deterministic costs. The budget and
+  budget divided by cost are capped at one million. `rho` covers the input tiers.
+  `alpha` and `samples` follow the retained `tiers`. An undefined speedup
+  becomes JSON null.
+- The MPP callback returns a safety margin and its partial derivatives with
+  respect to standard normal draws and design parameters. Positive means
+  safe. Check `active_modes` and `smoothness` before using a gradient.
+  `eval_count` includes every solver probe. Both analyses can invoke
+  callbacks concurrently. Python exceptions propagate after workers join.
+- `EcoGraph` takes node counts per block, devices and optional ports.
+  Write devices as `(kind, block, p, n, *values)`. Kinds are `R`, `C`, `D`,
+  `I`, `V`, `IPULSE` and `VPULSE`. Ports use
+  `(src_block, src_node, dst_block, dst_node, value, reciprocal)` with
+  directed transconductance or reciprocal resistance. See
+  [zams.h](include/zams.h) for SI units and allocation limits. The delta
+  run reuses certified blocks. A separate cold solve measures `peak_err_v`.
+  The certificate hash covers the edited graph, waveform and residuals.
 
 ## C ownership and verification
 
@@ -72,15 +174,25 @@ Include [zams.h](include/zams.h), link with `-lzams` and check
 session. Different sessions can run concurrently. On failure, copy the
 session error before the next call. The caller must pass valid buffers and
 live handles and release each successful result and session exactly once.
-Vector names and data belong to the result until `zams_result_free`.
+Vector names, data and the optional `zams_result_json` string belong to the
+result until `zams_result_free`.
 
-The [C99 example](tests/smoke.c) also checks that re-sourcing and closing a
-session do not invalidate existing borrows. Run the tests from the root with
-the environment above. The CLI is needed only for reference comparisons.
+ABI 2 retains the ABI 1 functions. Zero-initialize new configurations and
+set `struct_size` to the complete C size. Python checks the layouts and
+ground sentinel on import. Snapshot IDs remain valid independently of the
+source session. Give each concurrent fork its own result slot and error
+buffer. Free the ID once with `zams_snapshot_free`. In-flight calls keep
+their own reference. The library requires Rust panic unwinding and catches
+panics at the ABI boundary. Foreign callbacks must signal failure by return
+code and must never unwind through C.
+
+The [C99 smoke test](tests/smoke.c) checks borrow lifetimes. The
+[analysis tests](tests/analyses.c) exercise the new ABI. Run the tests from
+the root with the environment above. Only reference comparisons use the CLI.
 
 ```sh
-cargo test --manifest-path tools/zams-capi/Cargo.toml --locked --offline --release
+cargo test --manifest-path tools/zams-capi/Cargo.toml --locked --offline --profile release-fast
 cargo build --locked --offline --release -p zams-cli --bin zams
 tools/zams-capi/tests/check.sh
-ZAMS_BIN="$CARGO_TARGET_DIR/release/zams" python3 -m unittest python/test_pyzams.py
+ZAMS_BIN="$CARGO_TARGET_DIR/release/zams" python3 -m unittest discover -s python -p 'test_*.py' -v
 ```
