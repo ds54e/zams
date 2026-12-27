@@ -97,44 +97,39 @@ pub fn ip3(
     )
 }
 
+pub(crate) const IMD3_COLUMNS: [&str; 20] = [
+    "probe",
+    "side",
+    "carrier_hz",
+    "im3_hz",
+    "pin_dbm",
+    "fund_v",
+    "fund_dbm",
+    "im3_v",
+    "im3_dbm",
+    "gain_db",
+    "im3_dbc",
+    "iip3_dbm",
+    "oip3_dbm",
+    "worst_im3_dbc",
+    "im2_diff_dbc",
+    "blocker_gain_db",
+    "residual_inf",
+    "truncation_defect",
+    "im3_drift_db",
+    "converged",
+];
+
 pub fn imd3(
     table: &mut Table,
     probe: &str,
     report: &zams_solve::iip3_adjoint::QpIip3Report,
 ) -> Result<()> {
-    table.columns(
-        [
-            "probe",
-            "side",
-            "carrier_hz",
-            "im3_hz",
-            "pin_dbm",
-            "fund_v",
-            "fund_dbm",
-            "im3_v",
-            "im3_dbm",
-            "gain_db",
-            "im3_dbc",
-            "iip3_dbm",
-            "oip3_dbm",
-            "worst_im3_dbc",
-            "im2_diff_dbc",
-            "blocker_gain_db",
-            "residual_inf",
-            "truncation_defect",
-            "im3_drift_db",
-            "converged",
-        ]
-        .map(String::from),
-    )?;
     let m = report.metrics;
     let tones = report.orbit.frequencies_hz;
     let dbc = [0, 1].map(|i| m.im3_dbm[i] - m.fund_dbm[i]);
-    let probe = quoted(probe, table.json);
-    let missing = table.missing();
-    for (i, name) in ["lower", "upper"].into_iter().enumerate() {
-        let side = quoted(name, table.json);
-        let values = [
+    let rows = [0, 1].map(|i| {
+        [
             Some(tones[i]),
             Some(tones[i].mul_add(2., -tones[1 - i])),
             Some(m.input_dbm),
@@ -152,10 +147,16 @@ pub fn imd3(
             Some(report.residual_inf),
             Some(report.orbit.truncation_defect),
             Some(report.im3_drift_db[i]),
-        ];
-        if values.iter().flatten().any(|v| !v.is_finite()) {
-            return Err("non-finite IMD3 readout".into());
-        }
+        ]
+    });
+    if rows.iter().flatten().flatten().any(|v| !v.is_finite()) {
+        return Err("non-finite IMD3 readout".into());
+    }
+    table.columns(IMD3_COLUMNS.map(String::from))?;
+    let probe = quoted(probe, table.json);
+    let missing = table.missing();
+    for (name, values) in ["lower", "upper"].into_iter().zip(rows) {
+        let side = quoted(name, table.json);
         table.row_with(|out| {
             write!(out, "{probe},{side},").unwrap();
             super::super::write_numbers(out, values, missing);
@@ -172,6 +173,30 @@ mod tests {
     use crate::analysis::{run_point, threads};
     use std::path::Path;
     use zams_solve::Complex64 as Z;
+
+    #[test]
+    fn invalid_upper_imd3_readout_leaves_no_lower_row() -> Result<()> {
+        let deck = crate::deck::load_deck(Path::new("examples/rf_imd3.sp"), &Flags::new())?;
+        let circuit = deck.circuit()?;
+        let mut report = circuit.hb_imd3(
+            [1e9, 1.001e9],
+            zams_solve::QpLattice::Diamond { order: 5 },
+            (circuit.node("out").unwrap(), zams_solve::GROUND),
+            50.,
+            100.,
+        )?;
+        report.im3_drift_db[1] = f64::NAN;
+        for json in [false, true] {
+            let mut table = Table {
+                json,
+                ..Default::default()
+            };
+            let err = imd3(&mut table, "v(out)", &report).unwrap_err();
+            assert_eq!(err.to_string(), "non-finite IMD3 readout");
+            assert!(table.rows.is_empty());
+        }
+        Ok(())
+    }
 
     #[test]
     fn signed_zero_and_unavailable_distortion_fields() -> Result<()> {

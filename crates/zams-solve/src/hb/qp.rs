@@ -26,6 +26,18 @@ pub use limits::QpOptions;
 
 const LEGACY_SAMPLES: usize = 1024;
 
+// A bad bin or refinement must survive every subsequent finite sample
+// until the IMD3 residual check. f64::max would discard a lone NaN.
+fn worst_residual(worst: f64, value: f64) -> f64 {
+    if !value.is_finite() || !worst.is_finite() {
+        f64::NAN
+    } else if value > worst {
+        value
+    } else {
+        worst
+    }
+}
+
 /// Truncation in the integer Fourier indices of the two source phases.
 #[derive(Debug, Clone, Copy)]
 pub enum QpLattice {
@@ -821,7 +833,7 @@ impl QpSystem {
                 // Measure the retained equations on the independent phase
                 // grid before scaling or subtracting the roundoff floor.
                 let local = f[slot] + Z::new(0., fine.omega[i]) * q[slot];
-                residual_inf = residual_inf.max((local - rhs).abs());
+                residual_inf = worst_residual(residual_inf, (local - rhs).abs());
                 if !self.check_ac_row(i, row) {
                     continue;
                 }

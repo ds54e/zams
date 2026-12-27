@@ -1,5 +1,6 @@
 use super::{
-    Circuit, HbInputDiagnostic as Diagnostic, QpHarmonicBalance, QpLattice, QpOptions, Torus, Z,
+    worst_residual, Circuit, HbInputDiagnostic as Diagnostic, QpHarmonicBalance, QpLattice,
+    QpOptions, Torus, Z,
 };
 use crate::iip3_adjoint::{check_residual, Metrics, QpIip3Report};
 use crate::{Node, Result, Source, GROUND};
@@ -188,7 +189,7 @@ impl Circuit {
         let im3 = probe.map(|p| products(&orbit, p)).transpose()?;
         for other in solves {
             let (other, residual) = other?;
-            residual_inf = residual_inf.max(residual);
+            residual_inf = worst_residual(residual_inf, residual);
             if let (Some(probe), Some(base)) = (probe, im3) {
                 for (i, (a, b)) in base.into_iter().zip(products(&other, probe)?).enumerate() {
                     let drift = 20. * (a.log10() - b.log10()).abs();
@@ -295,6 +296,8 @@ impl Circuit {
             source_ohm,
             load_ohm,
         )?;
+        // Muting a tone changes the orbit. Require the single-tone solver's
+        // own Floquet check even though driven_qp accepted the full drive.
         let unblocked = quiet.harmonic_balance(lo, lattice.orders()[0].max(3))?;
         let at = |node: Node| {
             if node == GROUND {
@@ -353,4 +356,58 @@ impl Circuit {
 
         Ok((a, quiet))
     }
+}
+
+#[test]
+fn non_finite_residual_survives_bins_and_refinements() {
+    let finite = [1e-14, 3e-14, 2e-14].into_iter().fold(0., worst_residual);
+    assert_eq!(check_residual(finite).unwrap(), 3e-14);
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let grid = [finite, bad, finite].into_iter().fold(0., worst_residual);
+        assert!(grid.is_nan());
+        for grids in [[grid, finite], [finite, grid]] {
+            let worst = grids.into_iter().fold(0., worst_residual);
+            assert!(worst.is_nan());
+            assert!(check_residual(worst).is_err());
+        }
+    }
+}
+
+#[test]
+fn imd3_workers_reject_transient_controls_with_both_and_one_tone() -> Result<()> {
+    let hz = [1e6, 1.01e6];
+    let mut builder = crate::CircuitBuilder::new();
+    let [lo, input] = ["lo", "in"].map(|name| builder.node(name));
+    for ((p, n), f) in [(lo, GROUND), (input, lo)].into_iter().zip(hz) {
+        let wave = crate::AnalyticWaveform::parse("sin", &[0., 0.01, f], 1e-9, 1.)?;
+        builder.voltage(p, n, Source::Analytic(wave));
+    }
+    builder.resistor(input, GROUND, 50.);
+    let mut circuit = builder.build()?;
+    circuit.hb_transient_control = Some("transient noise");
+    let err = circuit
+        .hb_imd3(
+            hz,
+            QpLattice::Diamond { order: 3 },
+            (input, GROUND),
+            50.,
+            50.,
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("QP HB does not support transient noise"),
+        "{err}"
+    );
+
+    // The full-drive rejection above stops before the blocker solve.
+    let driven = circuit.worker_clone()?;
+    let (_, quiet) = driven.imd3_drive(hz)?;
+    let err = quiet.harmonic_balance(hz[0], 3).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("harmonic balance does not support transient noise"),
+        "{err}"
+    );
+    Ok(())
 }

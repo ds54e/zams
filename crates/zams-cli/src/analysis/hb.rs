@@ -16,12 +16,14 @@ pub(crate) use autonomous::period_estimate;
 use conversion::Orbit;
 use std::io::Write as _;
 use std::path::Path;
+pub(crate) use summary::IMD3_COLUMNS;
 use zams_solve::{Circuit, Complex64, HarmonicBalance, HbKrylov, Node, XfSource, GROUND};
 
 pub(super) const FLAGS: &[&str] = &[
     "-o",
     "--drive-amplitudes",
     "--drive-source",
+    "--imd3",
     "--hb-precond",
     "--sp",
     "--load-pull",
@@ -44,7 +46,6 @@ pub(super) const FLAGS: &[&str] = &[
     "--resonator",
     "--tones",
     "--fund2",
-    "--imd3",
     "--rs",
     "--rl",
     "--harmonics",
@@ -477,6 +478,34 @@ fn driven_stable() {
     ));
 }
 
+fn imd3_references(flags: &Flags, auto: bool, qp: bool) -> Result<Option<(f64, f64)>> {
+    let imd3 = flags.contains_key("--imd3");
+    let references = flags.contains_key("--rs") || flags.contains_key("--rl");
+    if auto && (imd3 || references) {
+        return Err(Usage.error("--imd3, --rs and --rl require driven two-tone HB"));
+    }
+    if !imd3 {
+        if references {
+            return Err(Usage.error("--rs and --rl require --imd3 for driven HB"));
+        }
+        return Ok(None);
+    }
+    if !qp {
+        return Err(Usage.error("--imd3 requires --tones F1,F2 or a two-tone HB grid"));
+    }
+    let impedance = |key| -> Result<f64> {
+        let Some(value) = flags.get(key) else {
+            return Ok(50.);
+        };
+        let value = crate::number(key, value).map_err(crate::usage_error)?;
+        if value <= 0. {
+            return Err(Usage.error(format!("{key} must be positive")));
+        }
+        Ok(value)
+    };
+    Ok(Some((impedance("--rs")?, impedance("--rl")?)))
+}
+
 pub(super) fn run(
     deck: &LoadedDeck,
     flags: &Flags,
@@ -507,6 +536,7 @@ fn analyze(deck: &LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) 
         match mode {
             None => Some("--sens"),
             Some("--pnoise") => mode,
+            Some("--imd3") => return Err(Usage.error("--imd3 cannot be combined with --sens")),
             _ => return Err("--sens can be used alone or with autonomous --pnoise".into()),
         }
     } else {
@@ -520,12 +550,8 @@ fn analyze(deck: &LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) 
     }
     let qp =
         flags.contains_key("--tones") || flags.contains_key("--fund2") || deck.rf.fund2.is_some();
-    if mode == Some("--imd3") && !qp {
-        return Err(Usage.error("--imd3 requires --tones F1,F2 or a two-tone HB grid"));
-    }
-    if mode != Some("--imd3") && (flags.contains_key("--rs") || flags.contains_key("--rl")) {
-        return Err(Usage.error("--rs and --rl require --imd3 for driven HB"));
-    }
+    let auto = flags.contains_key("--autonomous") || deck.rf.hb_autonomous;
+    let imd3 = imd3_references(flags, auto, qp)?;
     let summary = summary::requested(flags)?;
     if summary && (qp || mode.is_some_and(|m| m != "--spectrum")) {
         return Err("--report summary requires a single-tone HB spectrum".into());
@@ -568,7 +594,6 @@ fn analyze(deck: &LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) 
     if qp && card.is_none() && !flags.contains_key(mode) && matches!(mode, "--pac" | "--pxf") {
         return Err("use a qpac or qpxf readout with two-tone HB".into());
     }
-    let auto = flags.contains_key("--autonomous") || deck.rf.hb_autonomous;
     if amplitudes.is_some() && (auto || qp || mode != "--spectrum") {
         return Err(
             "--drive-amplitudes requires driven single-tone HB without other readouts".into(),
@@ -584,7 +609,7 @@ fn analyze(deck: &LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) 
         HbKrylov::Standard => mode != "--sp" && table.json && table.orbit_cache.is_none(),
         HbKrylov::GcroDr { .. } => true,
     });
-    table.stable_orbit = !auto;
+    table.stable_orbit = !auto && imd3.is_none();
     if !auto && (flags.contains_key("--fund-band") || flags.contains_key("--resonator")) {
         return Err("--fund-band and --resonator require autonomous HB".into());
     }
@@ -723,30 +748,18 @@ fn analyze(deck: &LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) 
     let orbit = if qp {
         let (first, second) = tones(deck, flags)?;
         let lattice = qp_lattice(deck, flags)?;
-        if mode == "--imd3" {
+        if let Some((rs, rl)) = imd3 {
             if !matches!(signal.probe, super::Probe::Voltage(_)) {
                 return Err(Usage.error("--imd3 requires a voltage --probe"));
             }
-            let impedance = |key| -> Result<f64> {
-                let value = flags.get(key).map_or(Ok(50.), |s| crate::number(key, s))?;
-                if value <= 0. {
-                    return Err(Usage.error(format!("{key} must be positive")));
-                }
-                Ok(value)
-            };
             let report = circuit
-                .hb_imd3(
-                    [first, second],
-                    lattice,
-                    (p, n),
-                    impedance("--rs")?,
-                    impedance("--rl")?,
-                )
+                .hb_imd3([first, second], lattice, (p, n), rs, rl)
                 .map_err(driven_error)?;
             let resistances = deck.resistances(&circuit)?;
             resistances.check_qp(&report.orbit)?;
             resistances.check_hb(&report.unblocked)?;
             summary::imd3(table, &label, &report)?;
+            table.stable_orbit = true;
             driven_stable();
             return Ok(());
         }

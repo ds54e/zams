@@ -192,7 +192,9 @@ Two-tone noise defaults to white noise, including at the beat frequency. Use `--
 
 For `rf --engine hb` IP3 choose at least two harmonics and avoid overlapping sidebands. For shooting avoid integral 2 F2 / F1.
 
-For `hb --imd3`, use one equal-peak SIN voltage source per tone and include the source and load networks in the deck. Use diamond order 3 or higher, or at least 2 on each box axis. The [MOS1 amplifier](../crates/zams-cli/examples/rf_imd3_mos.sp) uses `--tones 2.4g,2.424g --probe 'v(out)' --imd3 --rs 50 --rl 75`. Feedback circuits can require a Floquet check over the common period. Very close tones can exceed its mesh budget, in which case the command exits 5 without reporting intercepts.
+For `hb --imd3`, select a voltage with `--probe` and run the two-tone analysis separately from other readouts and drive sweeps. Match the two frequencies to equal-peak SIN voltage sources in the deck. The higher frequency must be less than twice the lower one so the lower IM3 product stays positive. Use diamond order 3 or higher, or at least 2 on each box axis. The power references `--rs` and `--rl` must be positive and finite. Each defaults to 50 Ω. Include the actual source and load networks in the deck.
+
+Run the [MOS1 amplifier](../crates/zams-cli/examples/rf_imd3_mos.sp) with `--tones 2.4g,2.424g --probe 'v(out)' --imd3 --rs 50 --rl 75`. Both the two-tone orbit and the blocker reference with the higher tone muted must pass stability checks before either intercept is reported. To exercise the common-period Floquet limit, change the `Vhi` frequency in a copy of the deck to `2.401g` and use `--tones 2.4g,2.401g`. The longer beat period exceeds the mesh budget. Expect exit 5, `UNKNOWN` stability and no intercept rows.
 
 ### Event shooting and cycle energy
 
