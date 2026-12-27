@@ -246,6 +246,17 @@ fn reduce(params: &Parameters, paths: &[Vec<Path>], index: usize) -> Result<Nois
 type Pair = (Node, Node);
 type Weights = (f64, f64);
 
+// Intrinsic white-noise partials precede the independent-copy multiplier.
+// The device calls the signed VTO derivative vth0.
+const MOS_NOISE_AXES: [&str; 5] = ["w", "l", "vth0", "kp", "lambda"];
+
+fn checked_mos_partials(dp: &[(&str, f64)]) -> Result<[f64; MOS_NOISE_AXES.len()]> {
+    if !dp.iter().map(|&(axis, _)| axis).eq(MOS_NOISE_AXES) {
+        return Err(error("unexpected MOS1 noise partial axes"));
+    }
+    Ok(std::array::from_fn(|i| dp[i].1))
+}
+
 fn difference(x: &[f64], (p, n): Pair) -> f64 {
     voltage(x, p) - voltage(x, n)
 }
@@ -355,7 +366,9 @@ impl Parameters {
             sources.push(labels.len());
             match source {
                 Source::Dc(v) => labels.push((format!("{name}.dc"), *v)),
-                Source::Pwl(points) if points.windows(2).all(|p| p[0].0 < p[1].0) => {
+                Source::Pwl(points)
+                    if !points.is_empty() && points.windows(2).all(|p| p[0].0 < p[1].0) =>
+                {
                     for (j, &(_, v)) in points.iter().enumerate() {
                         labels.push((format!("{name}.v[{j}]"), v));
                     }
@@ -391,9 +404,11 @@ impl Parameters {
             let name = mos_names[*i].ok_or_else(|| error("missing MOS1 sensitivity card"))?;
             let first = labels.len();
             let mut partials = Vec::new();
-            for axis in [
-                "w", "l", "vto", "kp", "lambda", "m", "cox", "cgdo", "cgso", "cgbo",
-            ] {
+            for axis in MOS_NOISE_AXES
+                .into_iter()
+                .chain(["m", "cox", "cgdo", "cgso", "cgbo"])
+            {
+                let axis = if axis == "vth0" { "vto" } else { axis };
                 let p = MosPartial::new(m, None, axis, m.multiplier)
                     .ok_or_else(|| error("unsupported MOS1 sensitivity"))?;
                 labels.push((format!("{name}.{axis}"), p.nominal));
@@ -561,6 +576,9 @@ fn record(
     let mut frames = Vec::new();
     while sim.time < stop {
         let freeze = sim.will_freeze_noise().then(|| sim.x.clone());
+        if frames.is_empty() && freeze.is_none() {
+            return Err(error("noise adjoint missing initial noise freeze"));
+        }
         let (step, events) = sim.step(stop)?;
         if step.method != Method::TrBdf2
             || step.end <= step.start
@@ -743,6 +761,9 @@ fn trial(
             params.noise(c, &sim.config, s.start, &pre, &mut lanes)?;
         }
     }
+    if lanes.iter().any(|lane| lane.held.iter().any(|&v| v != 0.)) {
+        return Err(error("unconsumed held noise adjoint after cell zero"));
+    }
 
     let (f, q) = c.jacobians(0., &dc)?;
     let lu = step_linearize(&f, &q, 0., c.dc_clamps())?;
@@ -854,6 +875,7 @@ impl Parameters {
             }
             let current = draw(nr + core.diodes.len() + i, psd);
             let (dx, dp) = m.noise_partials(&local, fmax, None)?;
+            let slopes = checked_mos_partials(&dp)?;
             let j = self.channels[i].0;
             for lane in &mut *lanes {
                 let gain = 0.5 * current * difference(&lane.held, (p, n));
@@ -861,11 +883,11 @@ impl Parameters {
                 for (pin, v) in m.terminals.into_iter().zip(dx) {
                     super::inject(&mut lane.rhs, pin, ds * v);
                 }
-                // noise_partials returns W, L, signed VTO, KP and lambda.
-                for (a, &(_, v)) in dp.iter().enumerate() {
+                for (a, v) in slopes.into_iter().enumerate() {
                     lane.path.amplitude[j + a] += ds * v;
                 }
-                lane.path.amplitude[j + 5] += gain / m.multiplier;
+                lane.path.amplitude[j + slopes.len()] += gain / m.multiplier;
+                // Mos1::white_power uses the instance temperature stored by apply_temperature.
                 lane.path.amplitude[self.temperature] += gain / (m.tnom.unwrap_or(27.) + 273.15);
             }
         }
@@ -890,6 +912,7 @@ mod tests {
     const STOP: f64 = 46. * DT;
     const SAMPLE: f64 = 24.375 * DT;
     const LEVEL: f64 = 0.474;
+    const FD_STEPS: [f64; 2] = [2e-5, 1e-5];
 
     fn config() -> Config {
         Config {
@@ -924,14 +947,74 @@ mod tests {
             .unwrap()
     }
 
+    fn mean_sigma(samples: &[f64]) -> (f64, f64) {
+        let count = samples.len() as f64;
+        let mean = samples.iter().sum::<f64>() / count;
+        let sigma = (samples.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / count).sqrt();
+        (mean, sigma)
+    }
+
+    #[test]
+    fn mos_noise_axes_reject_missing_extra_or_misnamed_partials() {
+        let mut dp = MOS_NOISE_AXES.map(|axis| (axis, 1.)).to_vec();
+        assert!(checked_mos_partials(&dp[..dp.len() - 1]).is_err());
+        dp.push(("tox", 1.));
+        assert!(checked_mos_partials(&dp).is_err());
+        dp.pop();
+        dp.swap(0, 1);
+        assert!(checked_mos_partials(&dp).is_err());
+        dp.swap(0, 1);
+        dp[2].0 = "vto";
+        assert!(checked_mos_partials(&dp).is_err());
+    }
+
+    #[test]
+    fn rejects_missing_first_freeze_and_empty_pwl() -> Result<()> {
+        let mut c = parse_netlist("R1 out 0 1k")?;
+        let node = c.node("out").unwrap();
+        let cfg = Config {
+            white_noise_seed: None,
+            noise_fmax: None,
+            ..config()
+        };
+        let mut sim = Simulator::new(c.clone(), cfg, vec![], true)?;
+        let objective = TransientObjective::Sample { node, time: DT };
+        assert!(matches!(record(&mut sim, DT, &[objective], 1),
+            Err(e) if e.to_string().contains("initial noise freeze")));
+
+        // Bypass the builder's waveform validation to exercise the adjoint guard.
+        c.add_test_tone(node, Source::Pwl(vec![]));
+        assert!(matches!(Parameters::new(&c),
+            Err(e) if e.to_string().contains("unsupported noise adjoint source")));
+        Ok(())
+    }
+
     #[test]
     fn algebraic_clock_edge_uses_the_new_draw_and_its_projection() -> Result<()> {
+        check_clock_edge(0.5 / DT, 1)
+    }
+
+    #[test]
+    fn non_dyadic_clock_replays_the_same_cell_when_division_rounds_down() -> Result<()> {
+        let fmax = 23.1e9;
+        let dt = 0.5 / fmax;
+        assert!(3. * dt / dt < 3.);
+        check_clock_edge(fmax, 3)
+    }
+
+    fn check_clock_edge(fmax: f64, cell: u64) -> Result<()> {
         let c = parse_netlist("R1 out 0 1k")?;
         let out = c.node("out").unwrap();
-        let cfg = config();
+        let dt = 0.5 / fmax;
+        let cfg = Config {
+            noise_fmax: Some(fmax),
+            initial_step: dt / 2.,
+            max_step: dt / 2.,
+            ..config()
+        };
         let request = NoiseStudy {
-            stop: 2. * DT,
-            sample: Some((out, DT)),
+            stop: (cell + 1) as f64 * dt,
+            sample: Some((out, cell as f64 * dt)),
             crossing: None,
             ..study(out, 1)
         };
@@ -945,19 +1028,77 @@ mod tests {
                     .for_noise_trial(i as u64)
                     .white_noise_seed
                     .unwrap();
-                let z = normal(mix(mix(seed ^ mix(1)) ^ mix(0)));
-                (4. * crate::device::BOLTZMANN * t.nominal * r.nominal / DT).sqrt()
+                let z = normal(mix(mix(seed ^ mix(cell)) ^ mix(0)));
+                (4. * crate::device::BOLTZMANN * t.nominal * r.nominal / dt).sqrt()
                     * cfg.noise_scale
                     * z
             })
             .collect();
-        let mean = samples.iter().sum::<f64>() / TRIALS as f64;
-        let sigma =
-            (samples.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / TRIALS as f64).sqrt();
+        let (mean, sigma) = mean_sigma(&samples);
         assert!((metric.mean - mean).abs() < 1e-12 * sigma);
         assert!((metric.sigma / sigma - 1.).abs() < 1e-12);
         assert!((r.derivative * r.nominal / sigma - 0.5).abs() < 1e-12);
         assert!((r.amplitude * r.nominal / sigma + 0.5).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn stiff_series_and_local_temperature_two_step_crn_central_differences() -> Result<()> {
+        let build = |[r, temp]: [f64; 2]| -> Result<_> {
+            let mut b = CircuitBuilder::new();
+            b.temp_c = Some(temp - 273.15);
+            let out = b.node("out");
+            b.series_resistor(out, GROUND, r, temp + 58.);
+            Ok((b.build()?, out))
+        };
+        let nominal = [5e-7, 300.15];
+        let (c, out) = build(nominal)?;
+        assert!(c.core.resistor_branches.contains_key(&0));
+        assert_eq!(c.core.resistor_temperatures[&0], 358.15);
+        let cfg = Config {
+            initial_step: DT,
+            max_step: DT,
+            ..config()
+        };
+        let request = NoiseStudy {
+            stop: DT,
+            sample: Some((out, DT)),
+            crossing: None,
+            normalization: Normalization::OneSided,
+            ..study(out, 1)
+        };
+        let metric = analyze(&c, &cfg, request)?.voltage.unwrap();
+        // The open-circuit KVL voltage is entirely the cell-zero draw.
+        let sigma = |p| -> Result<f64> {
+            let (c, out) = build(p)?;
+            let mut samples = Vec::with_capacity(TRIALS);
+            for i in 0..TRIALS {
+                let cfg = cfg.clone().for_noise_trial(i as u64);
+                let mut sim = Simulator::new(c.clone(), cfg, vec![], true)?;
+                let (s, _) = sim.step(DT)?;
+                assert_eq!(s.end, DT);
+                samples.push(s.last[out.0]);
+            }
+            Ok(mean_sigma(&samples).1)
+        };
+        assert!((metric.sigma / sigma(nominal)? - 1.).abs() < 1e-12);
+        for (j, name) in ["r[0]", "temperature_k"].into_iter().enumerate() {
+            let g = gradient(&metric, name);
+            assert_eq!(g.nominal, nominal[j]);
+            assert!(g.amplitude > 0.);
+            for fraction in FD_STEPS {
+                let h = nominal[j] * fraction;
+                let mut p = nominal;
+                p[j] += h;
+                let plus = sigma(p)?;
+                p[j] = nominal[j] - h;
+                let fd = (plus - sigma(p)?) / (2. * h);
+                let relative = ((g.derivative - fd) / fd).abs();
+                eprintln!("stiff {name} step={fraction:e} relative error {relative:e}");
+                assert!(relative <= 1e-6);
+                assert!(((g.amplitude - fd) / fd).abs() <= 1e-6);
+            }
+        }
         Ok(())
     }
 
@@ -994,7 +1135,7 @@ mod tests {
         Ok(())
     }
 
-    const AXES: [&str; 18] = [
+    const AXES: [&str; 20] = [
         "r[0]",
         "r[1]",
         "r[2]",
@@ -1013,10 +1154,12 @@ mod tests {
         "temperature_k",
         "d[0].cjo",
         "d[0].tt",
+        "mn.l",
+        "mn.m",
     ];
     const NOMINAL: [f64; AXES.len()] = [
         5e3, 25e3, 30e3, 10e-15, 8e-15, 4e-11, 0.052, 4e-6, 0.245, 2.5e-4, 0.12, 6e-6, -0.28, 0.74,
-        1., 300.15, 1e-15, 6e-12,
+        1., 358.15, 1e-15, 6e-12, 2e-6, 2.,
     ];
 
     // A ramp drives the gate RC of a CMOS threshold detector. Its load
@@ -1025,7 +1168,8 @@ mod tests {
     fn comparator(p: [f64; AXES.len()]) -> Result<(Circuit, Node)> {
         let mut b = CircuitBuilder::new();
         b.set_newton_tolerances(1e-12, 1e-19, 1e-15)?;
-        b.temp_c = Some(p[15] - 273.15);
+        let ambient = p[15] - 273.15;
+        b.temp_c = Some(ambient);
         let (vdd, input, gate, out) = (b.node("vdd"), b.node("in"), b.node("gate"), b.node("out"));
         b.named_voltage("vdd", vdd, GROUND, Source::Dc(p[14]), Default::default())?;
         let drive = Source::Pulse(PulseWaveform {
@@ -1050,16 +1194,22 @@ mod tests {
             ("mn", MosType::Nmos, GROUND, p[7], p[8], p[9], p[10]),
             ("mp", MosType::Pmos, vdd, p[11], -p[12], 1.6e-4, 0.08),
         ] {
+            // Shift both baths by the same increment, keeping MN 58 K cooler.
+            // Refer each card to its own operating temperature to hold its laws fixed.
+            let (temp, l, copies) = match kind {
+                MosType::Nmos => (ambient - 58., p[18], p[19]),
+                MosType::Pmos => (ambient, 1e-6, 1.),
+            };
             let mut m = Mos1::level1(kind, [out, gate, rail, rail]);
-            // Hold electrical coefficients fixed when varying the thermal bath.
-            m.tnom = b.temp_c;
+            m.tnom = Some(temp);
             m.isat = 0.;
             m.w = w;
-            m.l = 1e-6;
+            m.l = l;
+            m.multiplier = copies;
             m.kp = kp;
             m.vth = vth;
             m.lambda = lambda;
-            b.named_mos1(name, m);
+            b.named_mos1_at(name, m, temp, None, 0, [0; 2]);
         }
         Ok((b.build()?, out))
     }
@@ -1105,6 +1255,10 @@ mod tests {
     #[test]
     fn nonlinear_comparator_two_step_crn_central_differences() -> Result<()> {
         let (c, out) = comparator(NOMINAL)?;
+        let mn = &c.core.mos1_group[0].1;
+        assert_eq!(mn.tnom, Some(27.));
+        assert_eq!(c.core.temperature, 358.15);
+        assert_ne!(mn.multiplier, 1.);
         let result = analyze(&c, &config(), study(out, 4))?;
         let metrics = [result.voltage.unwrap(), result.jitter.unwrap()];
         let baseline = oracle(NOMINAL)?;
@@ -1115,7 +1269,7 @@ mod tests {
         let mut omitted = [0_f64; 2];
         for (j, name) in AXES.iter().enumerate() {
             let mut errors = [0_f64; 2];
-            for fraction in [2e-5, 1e-5] {
+            for fraction in FD_STEPS {
                 let h = NOMINAL[j].abs() * fraction;
                 let mut p = NOMINAL;
                 p[j] += h;
@@ -1132,6 +1286,19 @@ mod tests {
                     worst[i] = worst[i].max(relative);
                     if j == 0 {
                         omitted[i] = ((g.derivative - g.amplitude - fd) / fd).abs();
+                    }
+                    if matches!(*name, "mn.l" | "mn.m") {
+                        assert!(((g.derivative - g.amplitude - fd) / fd).abs() > 1e-5);
+                    }
+                    if *name == "temperature_k" {
+                        // S_MN scales with both M and T. Substitute the ambient
+                        // denominator for MN alone as a negative control.
+                        let copies = gradient(m, "mn.m");
+                        let wrong = g.derivative
+                            + copies.amplitude
+                                * copies.nominal
+                                * (1. / c.core.temperature - 1. / 300.15);
+                        assert!(((wrong - fd) / fd).abs() > 1e-5);
                     }
                 }
             }
