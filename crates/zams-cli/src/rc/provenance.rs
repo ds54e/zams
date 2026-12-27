@@ -1,9 +1,14 @@
 //! Keep extraction identity separate from solver names and stamp order.
 //! Only wire analyses and reduced DSPF export need this side table.
 mod archive;
+mod layout;
 use super::{reduction::escape, Import, Network};
 use crate::Result;
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    sync::Arc,
+};
 use zams_solve::{ticer::Pullback, Circuit, Node, GROUND};
 
 #[derive(Clone)]
@@ -19,6 +24,10 @@ pub(crate) struct ParasiticProvenance {
     pub nominal_value: f64,
     pub line: u64,
     pub endpoints: (u32, u32),
+    // Shorts and lumped pins can share a solver unknown but be at
+    // different physical sites. Keep the original terminal order.
+    pub source_nodes: (u32, u32),
+    aggressor_first: bool,
 }
 
 pub(crate) struct WireMap {
@@ -26,6 +35,7 @@ pub(crate) struct WireMap {
     history: Vec<Arc<archive::Stage>>,
     pub file: String,
     pub records: Vec<ParasiticProvenance>,
+    pub(super) coordinates: BTreeMap<u32, [f64; 2]>,
     pub reduction: Option<(Pullback, Vec<(u32, u32)>)>,
     pub(super) owner: String,
     raw_roots: HashMap<String, String>,
@@ -63,6 +73,7 @@ impl WireMap {
             history: Vec::new(),
             file: path.display().to_string(),
             records: Vec::new(),
+            coordinates: BTreeMap::new(),
             reduction: None,
             owner: String::new(),
             raw_roots: HashMap::new(),
@@ -115,6 +126,8 @@ impl WireMap {
             nominal_value: value,
             line,
             endpoints: (i, j),
+            source_nodes: (i, j),
+            aggressor_first: false,
         });
     }
 
@@ -174,6 +187,7 @@ impl WireMap {
             p.net_name = display.into_owned();
             if p.kind != "R" && Some(a) != ground && Some(b) != ground {
                 p.kind = "C_cc";
+                p.aggressor_first = escape(owner(j), divider).eq_ignore_ascii_case(&p.net_name);
                 p.aggressor_net = [j, i]
                     .into_iter()
                     .map(|id| escape(owner(id), divider).into_owned())
@@ -282,6 +296,9 @@ impl Network {
             .wires
             .as_ref()
             .ok_or("selection needs wire provenance")?;
+        if let Selection::Only(names) = which {
+            crate::why::pex_layout(map, names);
+        }
         // Wire reports and CLI selections use escaped names. Pins and the
         // electrical node arena retain the lexer's protected separators.
         let divider = self.divider.unwrap_or('/');

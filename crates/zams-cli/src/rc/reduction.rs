@@ -108,6 +108,27 @@ impl Dspf {
             .push(Annotation::Pin(index, fields));
     }
 
+    // Capture pin sites before short and lumped-pin resolution rewrites
+    // the electrical node IDs. The archive is authoritative for presence.
+    pub(super) fn spef_annotations(&mut self, n: &Network) {
+        for owner in &n.hierarchical_owners {
+            if n.names.contains_key(owner) {
+                self.begin(owner, "0");
+            }
+        }
+        for (i, pin) in n.pins.iter().enumerate() {
+            self.begin(&pin.net, "0");
+            let fields = match n.coordinates.get(n.names.name(pin.node)) {
+                Some([x, y]) => format!("B 0 {x} {y}"),
+                // Preserve the legacy v1 DSPF pin card. Never read its
+                // padding as a measurement.
+                None if n.coordinates.is_empty() => "B 0 0 0".into(),
+                None => "B".into(),
+            };
+            self.pin(i, fields);
+        }
+    }
+
     pub(super) fn branch(&mut self, branch: BranchId) {
         if self.current != 0 {
             self.groups[self.current].branches.push(branch);
@@ -654,19 +675,6 @@ fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
     }
     let mut n = Network::read(path, Import::Reduce(ports)).map_err(crate::outcome::input)?;
     let mut layout = n.dspf.take().unwrap();
-    // SPEF pins and private hierarchical owners also need one DSPF group
-    // per owner. They have no DSPF annotation payload to reproduce.
-    if layout.indices.is_empty() {
-        for owner in &n.hierarchical_owners {
-            if n.names.contains_key(owner) {
-                layout.begin(owner, "0");
-            }
-        }
-        for (i, pin) in n.pins.iter().enumerate() {
-            layout.begin(&pin.net, "0");
-            layout.pin(i, "B 0 0 0".into());
-        }
-    }
     let owners = (!layout.indices.is_empty()).then(|| Owners::collect(&mut layout, &n));
     // Ownership no longer refers to the input short indices.
     n.boundary_shorts.retain(|(p, n)| p != n);

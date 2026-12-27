@@ -10,7 +10,7 @@ pub(super) struct Stage {
     input: WireMap,
     tape: Pullback,
     // Output DSPF card order -> pair of input graph IDs.
-    pairs: Vec<(u32, u32)>,
+    pub(super) pairs: Vec<(u32, u32)>,
     eliminated: usize,
 }
 
@@ -88,19 +88,31 @@ impl WireMap {
                             .is_some_and(|g| net.names.get(g).is_some_and(|id| ports.contains(id)))
                 })
                 && self.records.len() == net.branch_count();
-            writeln!(
+            // v2 adds a sparse table of measured sites and the pre-alias
+            // terminal IDs. Keep coordinate-free v1 exports byte identical.
+            let located = !self.coordinates.is_empty();
+            let version = if located { "v2" } else { "v1" };
+            write!(
                 out,
-                "*%wire v1 {nodes} {} {fmax:e} {rtol:e} {} {} {}",
+                "*%wire {version} {nodes} {} {fmax:e} {rtol:e} {} {} {}",
                 ground.unwrap_or(u32::MAX),
                 fixed.len(),
                 self.records.len(),
                 encode(if local { "" } else { &self.file })
             )?;
+            if located {
+                write!(out, " {}", self.coordinates.len())?;
+            }
+            writeln!(out)?;
+            for (id, [x, y]) in &self.coordinates {
+                let name = encode(net.names.name(*id));
+                writeln!(out, "*%wire {id} {name} {x:e} {y:e}")?;
+            }
             for id in fixed {
                 writeln!(out, "*%wire {id}")?;
             }
             for p in &self.records {
-                writeln!(
+                write!(
                     out,
                     "*%wire {} {} {} {:e} {} {} {} {} {}",
                     p.kind,
@@ -113,6 +125,14 @@ impl WireMap {
                     encode(&p.layer),
                     encode(p.aggressor_net.as_deref().unwrap_or(""))
                 )?;
+                if located {
+                    write!(
+                        out,
+                        " {} {} {}",
+                        p.source_nodes.0, p.source_nodes.1, p.aggressor_first
+                    )?;
+                }
+                writeln!(out)?;
             }
         }
         // Newest stage first so a second reduction composes with the first.
@@ -122,13 +142,19 @@ impl WireMap {
         Ok(())
     }
 
-    pub(in crate::rc) fn restore(&mut self) -> Result<()> {
+    pub(in crate::rc) fn restore(&mut self, net: &Network) -> Result<()> {
         let archive = std::mem::take(&mut self.archive);
         let mut lines = archive.lines();
         while let Some(header) = lines.next() {
             let fields: Vec<_> = header.split_whitespace().collect();
-            let ["v1", n, ground, hz, tol, ports, count, path] = fields[..] else {
+            let [version, n, ground, hz, tol, ports, count, path, ref extra @ ..] = fields[..]
+            else {
                 return Err("bad wire header".into());
+            };
+            let points = match (version, extra) {
+                ("v1", []) => 0,
+                ("v2", [n]) => n.parse::<usize>()?,
+                _ => return Err("bad wire header".into()),
             };
             let nodes: usize = n.parse()?;
             if nodes > ticer::MAX_RECORDS {
@@ -139,6 +165,22 @@ impl WireMap {
             let file = decode(path)?;
             let mut input =
                 WireMap::new(Path::new(if file.is_empty() { &self.file } else { &file }));
+            for _ in 0..points {
+                let mut fields = lines
+                    .next()
+                    .ok_or("missing wire coordinates")?
+                    .split_whitespace();
+                let node: u32 = fields.next().ok_or("missing coordinate node")?.parse()?;
+                let name = decode(fields.next().ok_or("missing coordinate name")?)?;
+                let xy = super::super::spef_xy(fields)?;
+                if node as usize >= nodes || input.coordinates.insert(node, xy).is_some() {
+                    return Err("invalid wire coordinate node".into());
+                }
+                // Surviving ports can have different IDs after DSPF grouping.
+                if let Some(&id) = net.names.get(&name) {
+                    self.coordinates.insert(id, xy);
+                }
+            }
             let mut fixed = Vec::new();
             for _ in 0..ports.parse::<usize>()? {
                 fixed.push(lines.next().ok_or("missing port")?.parse()?);
@@ -150,12 +192,24 @@ impl WireMap {
                     .ok_or("missing wire")?
                     .split_whitespace()
                     .collect();
-                let [kind, i, j, value, line, segment, net, layer, other] = fields[..] else {
+                let [kind, i, j, value, line, segment, net, layer, other, ref extra @ ..] =
+                    fields[..]
+                else {
                     return Err("bad wire record".into());
                 };
                 let (i, j) = (i.parse::<u32>()?, j.parse::<u32>()?);
+                let (source_nodes, aggressor_first) = match (version, extra) {
+                    ("v1", []) => ((i, j), false),
+                    ("v2", [a, b, first]) => {
+                        ((a.parse::<u32>()?, b.parse::<u32>()?), first.parse()?)
+                    }
+                    _ => return Err("bad wire record".into()),
+                };
                 let value = value.parse::<f64>()?;
-                if i.max(j) as usize >= nodes || !value.is_finite() || value < 0. {
+                if i.max(j).max(source_nodes.0).max(source_nodes.1) as usize >= nodes
+                    || !value.is_finite()
+                    || value < 0.
+                {
                     return Err("invalid wire endpoints or nominal".into());
                 }
                 let kind = match kind {
@@ -167,6 +221,8 @@ impl WireMap {
                 input.records.push(ParasiticProvenance {
                     kind,
                     endpoints: (i, j),
+                    source_nodes,
+                    aggressor_first,
                     nominal_value: value,
                     line: line.parse()?,
                     segment_id: decode(segment)?,

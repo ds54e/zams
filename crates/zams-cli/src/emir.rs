@@ -1003,6 +1003,7 @@ fn analyze(
         num(Some(bounce))
     )?;
     for (idx, ((seg, (p, n)), trace)) in records.into_iter().zip(traces).enumerate() {
+        let location = map.segment_location(seg);
         let r = seg.nominal_value;
         let (avg, rms, peak, drop) = if !finite_positive(r) || p == n {
             (None, None, None, None)
@@ -1040,7 +1041,18 @@ fn analyze(
         if matches!(s, Status::Unknown | Status::Inconclusive) {
             *unresolved += 1;
         }
-        if crate::outcome::json() && s == Status::Fail {
+        if !crate::outcome::json() {
+            if let Some(text) = location.text() {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "EMIR {} {}/{} {text}",
+                    s.label(),
+                    seg.net_name,
+                    seg.segment_id
+                );
+            }
+        } else if s == Status::Fail {
+            let site = location.text();
             let rise = branch.map(|b| b.delta_t_k.max(b.transient_peak_k.unwrap_or(0.)));
             for (((metric, current), limit), delta) in ["avg", "rms", "peak"]
                 .into_iter()
@@ -1080,7 +1092,7 @@ fn analyze(
                         line: usize::try_from(seg.line).ok(),
                         object: Some(&object),
                         t_s: check.t_s,
-                        hint: None,
+                        hint: site.as_deref(),
                     },
                     &format!("{quantity} exceeds segment limit"),
                 );
@@ -1092,7 +1104,7 @@ fn analyze(
         }
         write!(
             out,
-            r#"{{"net":{},"segment_id":{},"line":{},"layer":{},"width_m":{},"length_m":{},"r_ohm":{},"i_avg_a":{},"i_rms_a":{},"i_peak_a":{},"v_drop_v":{},"delta_t_k":{},"status":"{}"}}"#,
+            r#"{{"net":{},"segment_id":{},"line":{},"layer":{},"width_m":{},"length_m":{},"r_ohm":{},"i_avg_a":{},"i_rms_a":{},"i_peak_a":{},"v_drop_v":{},"delta_t_k":{},"status":"{}",{},"nodes":{}}}"#,
             quoted(&seg.net_name),
             quoted(&seg.segment_id),
             seg.line,
@@ -1109,7 +1121,9 @@ fn analyze(
             num(peak),
             num(drop),
             num(dt),
-            s.label()
+            s.label(),
+            location.fields(),
+            rc.terminal_locations(seg)
         )?;
     }
     out.push_str("]}");

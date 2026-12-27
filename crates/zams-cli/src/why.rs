@@ -9,9 +9,11 @@ use std::path::Path;
 use zams_solve::{linear::Backend, Config, ConstraintAnalysis};
 
 mod doctor;
+mod layout;
 mod live;
 mod report;
 mod scan;
+pub(crate) use layout::pex_layout;
 
 type Flags = std::collections::BTreeMap<String, String>;
 type Parasitics = Option<std::sync::Arc<crate::rc::Network>>;
@@ -52,7 +54,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         return Ok(());
     }
     if args.first().is_some_and(|s| s == "pex") {
-        return crate::analysis::pex::run(args.into_iter().skip(1));
+        return layout::run(args.into_iter().skip(1));
     }
     if args.first().is_some_and(|s| s == "convergence") {
         return doctor::run(args.into_iter().skip(1).collect());
