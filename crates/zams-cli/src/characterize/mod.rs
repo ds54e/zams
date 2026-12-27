@@ -23,6 +23,7 @@ mod liberty;
 mod lvf;
 mod macro_cell;
 mod oracle;
+mod power;
 mod sequential;
 mod spec;
 mod spice;
@@ -56,6 +57,9 @@ Characterize flat transistor cells. See docs/analyses.md for the TOML fields.
   --lvf-avt A              Threshold Pelgrom coefficient in V um (default 0.003)
   --lvf-abeta A            Fractional beta coefficient in um (default 0.01)
   --lvf-rho R              Within-device Vth/beta correlation (default 0)
+  --power                  Use VDD-only leakage and full-swing internal energy for --liberty
+                           Set vdd in the cell spec. Subtract C*VDD^2 on output rise only
+  --power-unit 1nW|1uW     Leakage unit with --power (default 1nW, internal energy in pJ)
   --cold                   Build every point from scratch
   --sta-context FILE       Check macro slew, load and arrival from OpenSTA JSON
   --strict-external-check  Require a clean OpenSTA or ibischk5 validation";
@@ -90,6 +94,7 @@ struct Report {
     inputs: std::collections::BTreeSet<PathBuf>,
     extracted: Vec<String>,
     checks: Checks,
+    balance: power::Balance,
     models: Vec<macro_cell::Model>,
     leakage: Vec<f64>,
     sta: Vec<String>,
@@ -112,6 +117,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let (mut input, mut out, mut threads, mut format) = (None, None, 1, "text");
     let (mut cold, mut audit, mut strict) = (false, false, false);
     let mut lvf = lvf::Run::default();
+    let (mut power, mut power_unit) = (false, None);
     let mut context = None;
     let mut views = None;
     let mut tick = None;
@@ -143,6 +149,8 @@ pub fn run(args: &[String]) -> Result<()> {
             "--lvf-avt" => lvf.avt = Some(value()?.parse()?),
             "--lvf-abeta" => lvf.abeta = Some(value()?.parse()?),
             "--lvf-rho" => lvf.rho = Some(value()?.parse()?),
+            "--power" => power = true,
+            "--power-unit" => power_unit = Some(value()?),
             "--strict-external-check" => strict = true,
             _ => return Err(format!("unexpected char option {flag}").into()),
         }
@@ -150,6 +158,12 @@ pub fn run(args: &[String]) -> Result<()> {
     let (mode, path) = input.ok_or("choose --liberty, --ibis or --verify-views")?;
     let ibis = mode == "--ibis";
     let verify = mode == "--verify-views";
+    if power && mode != "--liberty" {
+        return Err("--power requires --liberty".into());
+    }
+    if power_unit.is_some() && !power {
+        return Err("--power-unit requires --power".into());
+    }
     if !(1..=256).contains(&threads)
         || !matches!(format, "json" | "text")
         || audit && (format != "json" || verify)
@@ -174,6 +188,11 @@ pub fn run(args: &[String]) -> Result<()> {
             return Err("subckt extraction and [[corners]] require --liberty".into());
         }
         lvf.validate(mode, &spec)?;
+        let power_mode = if power {
+            power::PowerMode::rail(&spec, &source, power_unit)?
+        } else {
+            power::PowerMode::Legacy
+        };
         if (spec.mac.is_some() && verify) || context.is_some() && spec.mac.is_none() {
             return Err("macro and STA context require --liberty [macro]".into());
         }
@@ -220,20 +239,19 @@ pub fn run(args: &[String]) -> Result<()> {
                 )],
             ));
         }
+        let options = Generation {
+            ibis,
+            strict,
+            power: power_mode,
+            json: format == "json",
+        };
         let mut inputs = std::collections::BTreeSet::from([fs::canonicalize(path)?]);
         let mut files = vec![];
         let mut summaries = vec![];
         let corners = std::mem::take(&mut spec.corners);
         if corners.is_empty() {
-            let (payload, report) = generate(
-                &spec,
-                ibis,
-                filename,
-                strict,
-                point,
-                &mut diagnostic,
-                &mut lvf,
-            )?;
+            let (payload, report) =
+                generate(&spec, &options, filename, point, &mut diagnostic, &mut lvf)?;
             if report.inputs.contains(&dest) {
                 return Err(Exit::Input.error("output overwrites netlist input"));
             }
@@ -249,7 +267,7 @@ pub fn run(args: &[String]) -> Result<()> {
             spec.corner = Some(corner);
             lvf.reset_audit();
             let (summary, mut report) =
-                generate(&spec, false, &file, strict, None, &mut diagnostic, &mut lvf)?;
+                generate(&spec, &options, &file, None, &mut diagnostic, &mut lvf)?;
             inputs.append(&mut report.inputs);
             summaries.push(summary);
             files.push((output, report));
@@ -334,20 +352,32 @@ pub fn run(args: &[String]) -> Result<()> {
     result.map(|_| ())
 }
 
+struct Generation {
+    ibis: bool,
+    strict: bool,
+    power: power::PowerMode,
+    json: bool,
+}
+
 fn generate(
     spec: &Spec,
-    ibis: bool,
+    options: &Generation,
     filename: &str,
-    strict: bool,
     point: Option<external::Context>,
     diagnostic: &mut String,
     lvf: &mut lvf::Run,
 ) -> Result<(String, Report)> {
+    let Generation {
+        ibis,
+        strict,
+        power,
+        json,
+    } = *options;
     let mut report = if ibis {
         ibis::generate(spec, filename)?
     } else {
         crate::outcome::phase(crate::Exit::Exec);
-        liberty::generate_with_lvf(spec, lvf)?
+        liberty::generate_with_options(spec, power, lvf)?
     };
     for warning in &report.warnings {
         let _ = writeln!(std::io::stderr(), "char: warning: {warning}");
@@ -400,6 +430,9 @@ fn generate(
         extra.push_str(&format!(r#""extracted":[{}],"#, report.extracted.join(",")));
     }
     extra.push_str(&lvf.json_field());
+    if power != power::PowerMode::Legacy && json {
+        extra.push_str(&report.balance.fields(&report.text));
+    }
     let payload = format!(
         r#"{{{extra}"energy_unit":"J","fallback_builds":{},"cold":{cold},"external_check":"{check}","warnings":[{}],"sta":[{}],"hidden":[{}],"pin_charges":[{}],"measurements":[{}]}}"#,
         report.fallbacks,

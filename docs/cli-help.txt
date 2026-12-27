@@ -496,6 +496,9 @@ Characterize flat transistor cells. See docs/analyses.md for the TOML fields.
   --threads N              Independent point workers (default 1)
   --format text|json       Report status or a zams.char/1 envelope
   --audit                  Include raw measurements in the JSON report
+  --power                  Use VDD-only leakage and full-swing internal energy for --liberty
+                           Set vdd in the cell spec. Subtract C*VDD^2 on output rise only
+  --power-unit 1nW|1uW     Leakage unit with --power (default 1nW, internal energy in pJ)
   --cold                   Build every point from scratch
   --sta-context FILE       Check macro slew, load and arrival from OpenSTA JSON
   --strict-external-check  Require a clean OpenSTA or ibischk5 validation

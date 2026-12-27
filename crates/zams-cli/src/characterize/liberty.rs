@@ -2,6 +2,7 @@ use super::{
     engine::{sweep, Bench, Fixture, Target, Trace, Wave, Window},
     lvf,
     oracle::crossing,
+    power::PowerMode,
     sequential::{self, Capture},
     verify::{Probe, Timing},
     Report, Result, Spec,
@@ -89,7 +90,7 @@ struct Leakage {
     gate: Vec<f64>,
 }
 
-fn leakage(b: &mut Bench, state: State) -> Result<Leakage> {
+fn leakage(b: &mut Bench, state: State, mode: PowerMode) -> Result<Leakage> {
     let v = b.spec.rails[0];
     let (c, x) = if let Some(q) = state.q {
         sequential::settled(b, state.mask, q)?
@@ -113,18 +114,20 @@ fn leakage(b: &mut Bench, state: State) -> Result<Leakage> {
     let gate: Vec<_> = (0..b.cell.pins.len())
         .map(|i| -zams_solve::voltage(&x, c.branch(&format!("vpin{i}")).unwrap()))
         .collect();
-    let rail = -v * zams_solve::voltage(&x, c.branch("vrail").unwrap());
-    // Retain total static power for combinational cells. The transient
-    // energy meter, however, only sees current delivered by vrail.
+    let rail = mode.dc_power(v, zams_solve::voltage(&x, c.branch("vrail").unwrap()))?;
+    // Legacy combinational leakage includes the input sources.
     let mut power = rail;
-    if state.q.is_none() {
+    if mode == PowerMode::Legacy && state.q.is_none() {
         for (i, current) in gate.iter().enumerate() {
             if state.mask & (1 << i) != 0 {
                 power += v * current;
             }
         }
     }
-    if !(power * 1e9).is_finite() || !rail.is_finite() || gate.iter().any(|i| !i.is_finite()) {
+    if !(power * mode.leakage_scale()).is_finite()
+        || !rail.is_finite()
+        || gate.iter().any(|i| !i.is_finite())
+    {
         return Err("non-finite Liberty leakage measurement".into());
     }
     Ok(Leakage {
@@ -145,6 +148,7 @@ struct Point {
     delay: f64,
     transition: f64,
     internal: f64,
+    supply: f64,
     cap: [f64; 2],
     reference: f64,
     current: Wave,
@@ -419,7 +423,7 @@ pub(super) fn timing(s: &Spec, j: Probe, output: &Wave, w: Window) -> Result<[f6
     Ok([delay, transition])
 }
 
-fn characterize(b: &mut Bench, j: Probe, leaks: &[Leakage]) -> Result<Point> {
+fn characterize(b: &mut Bench, j: Probe, leaks: &[Leakage], mode: PowerMode) -> Result<Point> {
     let s = b.spec;
     let v = s.rails[0];
     let seq = b.cell.sequential();
@@ -509,13 +513,7 @@ fn characterize(b: &mut Bench, j: Probe, leaks: &[Leakage]) -> Result<Point> {
     } else {
         dv
     };
-    let internal = t.energy
-        - leak
-        - if j.rise {
-            j.load * v * energy_swing
-        } else {
-            0.
-        };
+    let internal = mode.internal(s, j, &t, leak, energy_swing)?;
     check_point(delay, transition, internal)?;
     let audit = if s.audit {
         let raw = [
@@ -553,6 +551,7 @@ fn characterize(b: &mut Bench, j: Probe, leaks: &[Leakage]) -> Result<Point> {
         delay,
         transition,
         internal,
+        supply: t.energy - leak,
         cap,
         reference: w.mid,
         current,
@@ -569,13 +568,12 @@ pub(super) fn receiver_caps(spec: &Spec, probes: &[Probe]) -> Result<Vec<[f64; 2
     let mut s = spec.clone();
     s.step *= 0.5;
     let cell = s.cells[0];
-    let (leaks, _) = sweep(&s, cell, &states(cell.into()), |b, &m| leakage(b, m))?;
-    let (caps, _) = sweep(
-        &s,
-        cell,
-        probes,
-        |b, &p| Ok(characterize(b, p, &leaks)?.cap),
-    )?;
+    let (leaks, _) = sweep(&s, cell, &states(cell.into()), |b, &m| {
+        leakage(b, m, PowerMode::Legacy)
+    })?;
+    let (caps, _) = sweep(&s, cell, probes, |b, &p| {
+        Ok(characterize(b, p, &leaks, PowerMode::Legacy)?.cap)
+    })?;
     Ok(caps)
 }
 
@@ -664,7 +662,12 @@ fn constraints(
 }
 
 pub(super) fn library(s: &Spec, slews: &[f64], loads: &[f64]) -> String {
-    let mut out=format!("library (zams) {{\n  delay_model : table_lookup;\n  time_unit : \"1ns\";\n  voltage_unit : \"1V\";\n  current_unit : \"1mA\";\n  leakage_power_unit : \"1nW\";\n  capacitive_load_unit (1,pf);\n  nom_voltage : {};\n",s.rails[0]);
+    header(s, slews, loads, PowerMode::Legacy)
+}
+
+fn header(s: &Spec, slews: &[f64], loads: &[f64], mode: PowerMode) -> String {
+    let mut out = String::from("library (zams) {\n  delay_model : table_lookup;\n  time_unit : \"1ns\";\n  voltage_unit : \"1V\";\n  current_unit : \"1mA\";\n");
+    mode.header(&mut out, s);
     if let Some(corner) = &s.corner {
         writeln!(out, "  nom_temperature : {};", corner.temp_c).unwrap();
         writeln!(
@@ -765,10 +768,14 @@ fn check_macro(report: &Report) -> Result<()> {
 }
 
 pub fn generate(s: &Spec) -> Result<Report> {
-    generate_with_lvf(s, &mut lvf::Run::default())
+    generate_with_options(s, PowerMode::Legacy, &mut lvf::Run::default())
 }
 
-pub(super) fn generate_with_lvf(s: &Spec, variation: &mut lvf::Run) -> Result<Report> {
+pub(super) fn generate_with_options(
+    s: &Spec,
+    mode: PowerMode,
+    variation: &mut lvf::Run,
+) -> Result<Report> {
     let slews = sorted_axis(&s.slews, 1e9)?;
     let loads = sorted_axis(&s.loads, 1e12)?;
     if let Some(m) = &s.mac {
@@ -777,7 +784,7 @@ pub(super) fn generate_with_lvf(s: &Spec, variation: &mut lvf::Run) -> Result<Re
         return Ok(report);
     }
     let mut report = Report {
-        text: library(s, &slews, &loads),
+        text: header(s, &slews, &loads, mode),
         ..Default::default()
     };
     let (extracted, wrapper) = super::extract::prepare(s).map_err(crate::outcome::input_source)?;
@@ -811,9 +818,10 @@ pub(super) fn generate_with_lvf(s: &Spec, variation: &mut lvf::Run) -> Result<Re
         }
         let model = variation.model(s, c)?;
         let out = &mut report.text;
-        let (leaks, n) = sweep(s, c, &states(c), |b, &m| leakage(b, m))?;
+        let (leaks, n) = sweep(s, c, &states(c), |b, &m| leakage(b, m, mode))?;
         report.fallbacks += n;
-        let mean = leaks.iter().map(|l| l.power).sum::<f64>() * 1e9 / leaks.len() as f64;
+        let mean =
+            leaks.iter().map(|l| l.power).sum::<f64>() * mode.leakage_scale() / leaks.len() as f64;
         if !mean.is_finite() {
             return Err("non-finite Liberty cell leakage power".into());
         }
@@ -833,7 +841,7 @@ pub(super) fn generate_with_lvf(s: &Spec, variation: &mut lvf::Run) -> Result<Re
                 out,
                 "    leakage_power () {{ when : \"{}\"; value : {:.14e}; }}",
                 condition,
-                l.power * 1e9
+                l.power * mode.leakage_scale()
             )
             .unwrap();
         }
@@ -873,7 +881,7 @@ pub(super) fn generate_with_lvf(s: &Spec, variation: &mut lvf::Run) -> Result<Re
                 .into_iter()
                 .flat_map(|rise| Probe::grid(s, arc, rise))
                 .collect();
-            let (mut pts, n) = sweep(s, c, &jobs, |b, &j| characterize(b, j, &leaks))?;
+            let (mut pts, n) = sweep(s, c, &jobs, |b, &j| characterize(b, j, &leaks, mode))?;
             report.fallbacks += n;
             pts.sort_by(|p, q| {
                 q.job
@@ -891,6 +899,16 @@ pub(super) fn generate_with_lvf(s: &Spec, variation: &mut lvf::Run) -> Result<Re
                 charges[arc.pin].push((p.cap[0] + p.cap[1]) * 0.5 * s.rails[0]);
             }
             let halves = [&pts[..pts.len() / 2], &pts[pts.len() / 2..]];
+            if mode != PowerMode::Legacy {
+                for (rise, fall) in halves[0].iter().zip(halves[1]) {
+                    report.balance.cycle(
+                        s.rails[0],
+                        rise.job.load,
+                        rise.supply + fall.supply,
+                        [rise.internal, fall.internal],
+                    )?;
+                }
+            }
             let condition = when(c, arc.mask, Some(arc.pin));
             let mut attr = format!("related_pin : \"{}\";", c.pins[arc.pin]);
             let clock_arc = c.sequential() && arc.pin == 1;
