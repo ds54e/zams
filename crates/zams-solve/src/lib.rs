@@ -90,6 +90,7 @@ use norton_ramp::NortonRamp;
 pub mod parareal;
 pub mod passive;
 pub mod pod_deim;
+pub mod pex_adjoint;
 pub(crate) mod policy;
 mod postmortem;
 pub use postmortem::{FailureHistory, FAILURE_CAPACITY};
