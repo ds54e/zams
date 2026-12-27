@@ -158,7 +158,8 @@ jobs:
             --test v0390_rfic --test v0400_frozen_stb --test v0400_tral_pdk_general \
             --test v0430_deck_center --test v0440_rom_export \
             --test v0440_shared_tape_mc --test v0440_sim_windows --test v0460_cli_native_bsim4 \
-            --test v0490_hardening_b --test v0490_pdk_hardening
+            --test v0490_hardening_b --test v0490_pdk_hardening \
+            --test characterize_subckt --test rc_spef_xy --test transient_screening --test why_pex_eco
 
   cosim-runners:
     if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
@@ -397,6 +398,7 @@ jobs:
             --test v0390_rfic --test v0400_tral_pdk_general --test v0430_deck_center `
             --test v0440_rom_export --test v0440_shared_tape_mc --test v0440_sim_windows `
             --test v0460_cli_native_bsim4 `
+            --test characterize_subckt --test rc_spef_xy --test transient_screening --test why_pex_eco `
             -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test remaining workspace crates on Windows x64

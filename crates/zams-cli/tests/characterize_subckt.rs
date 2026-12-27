@@ -1,3 +1,6 @@
+#[path = "support/oracle.rs"]
+mod oracle;
+
 //! Exercise the public Liberty path including process selection and publication.
 #[path = "../../zams-solve/tests/support/json.rs"]
 mod json;
@@ -137,17 +140,15 @@ impl Fixture {
         }
         deck.push_str("quit\n.endc\n.end\n");
         fs::write(self.0.join("dc.sp"), deck).unwrap();
-        let out = match Command::new("ngspice")
+        let Some(ngspice) = oracle::ngspice() else {
+            eprintln!("ngspice unavailable, using native DC checks");
+            return;
+        };
+        let out = Command::new(ngspice)
             .current_dir(&self.0)
             .args(["-n", "-b", "dc.sp"])
             .output()
-        {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("ngspice unavailable, using native DC checks");
-                return;
-            }
-            result => result.unwrap(),
-        };
+            .unwrap();
         let log = String::from_utf8(out.stdout).unwrap();
         assert!(
             out.status.success(),

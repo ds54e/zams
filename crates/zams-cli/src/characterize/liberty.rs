@@ -561,7 +561,7 @@ pub(super) fn receiver_caps(spec: &Spec, probes: &[Probe]) -> Result<Vec<[f64; 2
     let mut s = spec.clone();
     s.step *= 0.5;
     let cell = s.cells[0];
-    let (leaks, _) = sweep(&s, cell, &states(cell), |b, &m| leakage(b, m))?;
+    let (leaks, _) = sweep(&s, cell, &states(cell.into()), |b, &m| leakage(b, m))?;
     let (caps, _) = sweep(
         &s,
         cell,
