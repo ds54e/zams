@@ -345,6 +345,8 @@ pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
                 "--points",
                 "--scale",
                 "--checkpoints",
+                "--top-k",
+                "--emit-ngspice",
                 "--analysis",
                 "--preset",
             ],
@@ -594,7 +596,11 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         } else {
             &[]
         },
-        if screening { &["--top-k"][..] } else { &[] },
+        if mismatch(command) {
+            &["--top-k"][..]
+        } else {
+            &[]
+        },
         if envelope && command == "rf" {
             &["--engine"][..]
         } else if envelope {
@@ -721,7 +727,9 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         if !envelope && matches!(command, "hb" | "rf") {
             writeln!(out, "{}", envelope::HELP)?;
         }
-        if screening {
+        if command == "sens" {
+            writeln!(out, "{}", crate::help::SENS_SCREENING_HELP)?;
+        } else if screening {
             writeln!(out, "  --top-k N             Show the N largest contributors per point in descending order.
                        Rank by absolute variance share for scalar mismatch, sensitivity
                        magnitude for complex mismatch, and derivative magnitude for sens.
@@ -1030,6 +1038,9 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     }
     let grid = mismatch(command).then(crate::front::DrawLedger::default);
     let mut plan = DeckPlan::with_grid_ledger(&cards, &flags, parasitics, grid.as_ref(), command)?;
+    if flags.contains_key("--emit-ngspice") {
+        sens::validate_export(&cards, plan.template.point_count())?;
+    }
     if transient_noise {
         if plan.template.point_count() != 1 {
             return Err("transient noise adjoint requires a single deck point".into());
