@@ -21,6 +21,104 @@ two output options sends `zams.fair-bench/1` JSON to stdout and Markdown to
 stderr. Only a successful exit publishes a valid comparison. Treat any nonzero
 exit as a failure. The first failing case stops the benchmark.
 
+## K1–K6 ABBA3 scoreboard
+
+The independent [scoreboard](k1_k6_scoreboard.py) uses the Python 3.9+
+standard library. Run from the repository root. Start by checking the pinned
+input files and the planned commands without running Git or either simulator.
+Use new paths for decks and reports.
+
+```sh
+board=tools/zams-fair-bench/k1_k6_scoreboard.py
+python3 "$board" --dry-run --threads 1,4,8 --deck-dir fixtures \
+  --out-json plan.json --out-md plan.md
+```
+
+For a version comparison on a quiet host, set `CANDIDATE` and `REFERENCE` to
+the two Zams executables. Use matching build profiles and keep CPU affinity
+and cache policy fixed. On EC2 the harness reads the instance type from DMI
+when available. You can also set `AWS_INSTANCE_TYPE`, `AWS_REGION` and
+`AWS_AVAILABILITY_ZONE` explicitly. It makes no metadata service requests.
+
+```sh
+python3 "$board" --zams-bin "$CANDIDATE" --baseline-bin "$REFERENCE" \
+  --pairs 3 --threads 1,4,8 --out-json board.json --out-md board.md
+python3 "$board" --zams-bin "$CANDIDATE" --baseline-bin ngspice \
+  --ngspice-mode klu --threads 1,4,8 --out-json klu.json --out-md klu.md
+```
+
+Omitting `--baseline-bin` runs the candidate on both sides for a smoke
+check. Ratios between identical binaries measure noise. Use `--cases K1,K4`
+to select workloads. The defaults are all six and `--threads 1,4`. For
+development set `CARGO_TARGET_DIR` to the directory containing
+`release-fast/zams` or set `ZAMS_BIN` to the executable. The following
+command then includes the live six-case test.
+
+```sh
+python3 -m unittest discover -s tools/zams-fair-bench -p 'test_*.py' -v
+```
+
+### Scoreboard workloads
+
+| Case | Native Zams work per A or B | Checks on every run |
+|---|---|---|
+| K1 | 64 × 64 PEX mesh with grounded and diagonal capacitances | Mid-grid and far-corner 0.5 V crossings in order, final settling |
+| K2 | 4 × 16 array of 6T cells, eight selected writes with seeded access-width variation | Initial DC operating point, differential writes, dormant columns and unselected row, latency from the bitline midpoint, fraction within 57.5 ps |
+| K3 | 1 MHz buck switch, freewheel diode and LC filter | Startup crossing, overshoot, last two cycles and final peak-to-peak ripple |
+| K4 | Coupled package inductors feeding 8 × 8 supply and return grids with nine pulsed sinks | Peak IR drop, ground bounce, differential rail loss and recovery |
+| K5 | Two-tone QPHB at 1 and 1.1 GHz followed by a passive two-port SP sweep | Gain and both IIP3/OIP3 intercepts against the matched cubic amplifier, all four complex S entries against the RC network equations |
+| K6 | Event-mode co-simulation with the included Python V4 clock buffer, a loaded pad and CMOS inverter | Initial state, all 20 clock, drive and receiver transitions, propagation delays and final voltage |
+
+K1 tests the observable response of a mesh eligible for solver optimization.
+The scoreboard makes no claim about which internal reduction ran. K2 reports
+an empirical yield on eight synthetic samples with seed 44. Native K6 needs
+a temporary directory that permits executing the Python peer. Its launch
+and handshake count toward the wall time.
+
+An ngspice baseline selects common transient decks on **both** sides. In
+this mode K5 measures the two-tone spectrum by a coherent DFT over the second
+10 ns beat and drives both directions of the passive two-port at 1 GHz.
+K6 drives the pad through 50 Ω and checks every inverted crossing. Compare
+timings only for matching analyses and deck hashes. Dry runs infer ngspice
+from the executable name. Live runs check the version banner. The optional
+`--ngspice-mode klu` requires confirmation in every solver log.
+
+### Scoreboard methodology
+
+Each `--pairs` unit is **A B B A** with A the baseline. Three blocks give
+six fresh processes per side and thread count (six two-process groups for
+native K5). There is no warmup or outlier removal. Each side runs in a new
+directory with `LC_ALL=C`, the requested OpenMP budget and dynamic teams
+disabled. Zams transients use `cx` and accepted steps. Timing includes
+ngspice control adaptation, process launch, simulation, output and exit.
+Grading happens outside the timer. The default `--timeout` is 120 seconds
+per A or B. The median of adjacent A/B ratios estimates speedup. Quartiles
+use linear interpolation at `(n−1)p`. The 95% percentile interval resamples
+whole ABBA blocks 4,096 times with seed 44. One block gives only the observed
+paired range. Short runs give limited evidence about timing noise.
+
+The first A is the fixed accuracy reference. For transients, the peak error
+over all probes uses linear interpolation on the union of both grids.
+Relative error divides by the largest absolute reference voltage. Peak
+limits in K1–K6 order are 1, 2, 5, 0.5, 1 and 1 mV. Additional limits are
+0.5 ps for delays and crossings, 1 ns for buck startup, 1 mV for voltage
+metrics, 0.05 dB for RF levels, 0.0005 per S component and exact yield.
+Metric relative errors divide by the larger absolute value, with zero for
+two zeros. Native K5 and K6 report the largest absolute metric error with
+its metric name and the largest relative metric error.
+
+Every repetition and thread count on each side must match its first result
+hash. The hash covers the transient grid and all binary64 taps, the RF
+metrics or the event log, trajectory hash and final voltage. A missing 1T
+or 4T row leaves the cross-thread check unmeasured. An error, timeout,
+invalid result or failed gate stops the suite before either report is
+published. Without output paths the harness sends the version 1 scoreboard
+JSON to stdout and Markdown to stderr. Read `schema` for the format ID.
+JSON retains exact child argument lists, wall samples in ns, output and
+binary hashes, versions and host information. The Git SHA describes the
+harness checkout. Optional `--zams-commit` and `--baseline-commit` identify
+declared source revisions for the executables. Retain the build logs.
+
 ## Selecting a suite
 
 `--suite core` is the default. It runs the original comparison on one user deck
