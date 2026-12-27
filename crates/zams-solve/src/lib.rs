@@ -4,6 +4,7 @@ pub mod ac_recycling;
 pub mod adjoint;
 pub mod aging;
 pub mod aging_adjoint;
+pub mod amg_pdn;
 pub mod analog_fom_adjoint;
 pub mod array_dormancy;
 #[cfg(feature = "legacy-islands")]
@@ -127,6 +128,7 @@ pub mod sorm_yield;
 pub use soa::{SoaPeak, SoaReading, SoaStress};
 mod names;
 pub use names::NameArena;
+pub mod sparse_ldlt;
 pub mod sparse_lu;
 pub mod sprim_rlc;
 pub mod sram_adjoint;

@@ -1,6 +1,13 @@
 //! Top-level command help and spelling suggestions.
 use std::fmt::Write;
 
+pub(crate) const EMIR_PDN_HELP: &str =
+    "  --pdn-solver direct|amg|ldlt  PDN wire solver (default direct). Choose separately from --solver.
+                   AMG-PCG and LDLT require a grounded resistive grid with DC current sources
+                   and ground-referenced voltage pads. A .tran must stay at DC equilibrium.
+                   Each explicit mode uses one solve worker. --threads also sets the budget
+                   for checking the scaled infinity-norm residual. certified covers the solve only.";
+
 pub(crate) const RAW_ASCII_HELP: &str =
     "  --raw-ascii           Write ASCII Values instead of the default binary data. Requires --raw-out.";
 

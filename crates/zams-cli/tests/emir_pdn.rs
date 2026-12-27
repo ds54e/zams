@@ -1,0 +1,278 @@
+//! Exercise the real SPICE/SPEF reader, wire report and machine envelope.
+#[path = "support/variation.rs"]
+mod support;
+
+use std::{fmt::Write, fs};
+use support::{
+    json::{parse, Json},
+    Fixture,
+};
+
+const SIDE: usize = 9;
+const N: usize = SIDE * SIDE;
+const WIRE: &[&str] = &[
+    "emir",
+    "--netlist",
+    "test.sp",
+    "--spef",
+    "grid.spef",
+    "--pad",
+    "north",
+    "--ground",
+    "ret",
+    "--limits",
+    "metal.toml",
+    "--rth-wire",
+    "30",
+    "--json",
+];
+
+fn load_ua(i: usize) -> usize {
+    1000 + (i * 341) % 1103
+}
+
+fn mesh() -> (Fixture, Vec<(usize, usize)>) {
+    // More than 64 free nodes so AMG actually coarsens. Reverse the second
+    // pad, use unequal pad contacts and keep the return in the SPICE deck.
+    let mut deck = String::from(
+        "Grid with shared return\nVnorth north 0 DC 1.2\nVsouth 0 south -1.2\nRreturn ret 0 0.125\n",
+    );
+    let mut spef = String::from(
+        "*SPEF\n*R_UNIT 1 OHM\n*C_UNIT 1 FF\n*D_NET north 0\n*RES\n1 north n0 0.275 W=1u L=10u layer=M1\n2 south n80 0.375 W=1u L=10u layer=M1\n",
+    );
+    let mut edges = vec![(N, 0), (N + 1, N - 1)];
+    for i in 0..N {
+        writeln!(deck, "I{i} n{i} ret {}u", load_ua(i)).unwrap();
+        for (step, r) in [(1, 0.625), (SIDE, 0.875)] {
+            if i < step || step == 1 && i.is_multiple_of(SIDE) {
+                continue;
+            }
+            let j = i - step;
+            edges.push((j, i));
+            writeln!(spef, "{} n{j} n{i} {r} W=1u L=10u layer=M1", edges.len()).unwrap();
+        }
+    }
+    deck.push_str(".tran 100p 1n\n.end\n");
+    spef.push_str("*END\n");
+    let f = Fixture::new(&deck);
+    fs::write(f.0.join("grid.spef"), spef).unwrap();
+    fs::write(
+        f.0.join("metal.toml"),
+        "[M1]\navg=\"100 mA/um\"\nrms=\"100 mA/um\"\npeak=\"100 mA/um\"\n",
+    )
+    .unwrap();
+    (f, edges)
+}
+
+fn close(a: f64, b: f64) {
+    assert!(
+        a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-10 * a.abs(),
+        "{a} vs {b}"
+    );
+}
+
+fn certificate(summary: &Json, mode: &str) {
+    assert_eq!(summary["pdn_solver"].string(), mode);
+    assert!(matches!(summary["certified"], Json::True));
+    assert!((0. ..=1e-12).contains(&summary["residual"].number()));
+    assert!(summary["iterations"].number() >= 1.);
+}
+
+fn voltages(segments: &[Json], edges: &[(usize, usize)]) -> Vec<f64> {
+    // The existing schema reports signed current and resistance. Walk from
+    // the two known pads, checking every redundant path and each load KCL.
+    let mut volts = vec![f64::NAN; N + 2];
+    volts[N..].fill(1.2);
+    let mut kcl = vec![0.; N + 2];
+    assert_eq!(segments.len(), edges.len());
+    for (wire, &(p, n)) in segments.iter().zip(edges) {
+        let i = wire["i_avg_a"].number();
+        let v = volts[p] - i * wire["r_ohm"].number();
+        if volts[n].is_nan() {
+            volts[n] = v;
+        }
+        close(volts[n], v);
+        close(
+            (1.2 - volts[p]).abs().max((1.2 - v).abs()),
+            wire["v_drop_v"].number(),
+        );
+        kcl[p] -= i;
+        kcl[n] += i;
+    }
+    for (j, &i) in kcl[..N].iter().enumerate() {
+        close(load_ua(j) as f64 * 1e-6, i);
+    }
+    volts
+}
+
+fn worst_drop(wires: &[Json]) -> f64 {
+    wires
+        .iter()
+        .map(|w| w["v_drop_v"].number())
+        .fold(0., f64::max)
+}
+
+fn hotspots(wires: &[Json]) -> Vec<&str> {
+    let mut ranked: Vec<_> = wires.iter().collect();
+    ranked.sort_by(|a, b| b["i_peak_a"].number().total_cmp(&a["i_peak_a"].number()));
+    ranked
+        .into_iter()
+        .take(8)
+        .map(|w| w["segment_id"].string())
+        .collect()
+}
+
+#[test]
+fn emir_pdn_grid_direct_amg_ldlt_parity() {
+    let (f, edges) = mesh();
+    let run = |mode: &str| {
+        let solve = |threads| {
+            f.run(
+                &[WIRE, &["--pdn-solver", mode, "--threads", threads]].concat(),
+                0,
+            )
+        };
+        let one = solve("1");
+        assert_eq!(one, solve("4"));
+        one
+    };
+    let direct = run("direct");
+    assert_eq!(direct, f.run(&[WIRE, &["--threads", "1"]].concat(), 0));
+    assert!(!direct.contains("pdn_solver"));
+    let reference = &parse(&direct)["summary"];
+    let wires = reference["segments"].array();
+    assert_eq!(wires.len(), 146);
+    let expected = voltages(wires, &edges);
+    close(
+        (0..N).map(load_ua).sum::<usize>() as f64 * 1e-6 * 0.125,
+        reference["ground_bounce_v"].number(),
+    );
+    for mode in ["amg", "ldlt"] {
+        let doc = parse(&run(mode));
+        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["status"].string(), "PASS");
+        let s = &doc["summary"];
+        certificate(s, mode);
+        if mode == "amg" {
+            assert!(s["iterations"].number() > 1.);
+        }
+        assert!(matches!(s["time_resolved"], Json::True));
+        close(
+            reference["ground_bounce_v"].number(),
+            s["ground_bounce_v"].number(),
+        );
+        let actual = s["segments"].array();
+        for (&a, b) in expected.iter().zip(voltages(actual, &edges)) {
+            close(a, b);
+        }
+        close(worst_drop(wires), worst_drop(actual));
+        assert_eq!(hotspots(wires), hotspots(actual));
+        for (a, b) in wires.iter().zip(actual) {
+            for key in ["net", "segment_id", "layer", "status"] {
+                assert_eq!(a[key].string(), b[key].string());
+            }
+            for key in ["i_avg_a", "i_rms_a", "i_peak_a", "v_drop_v", "delta_t_k"] {
+                close(a[key].number(), b[key].number());
+            }
+        }
+    }
+
+    let deck = String::from_utf8(f.bytes("test.sp")).unwrap();
+    fs::write(f.0.join("test.sp"), deck.replace(".tran 100p 1n", ".op")).unwrap();
+    for mode in ["direct", "amg", "ldlt"] {
+        let text = f.run(&[WIRE, &["--pdn-solver", mode]].concat(), 5);
+        let doc = parse(&text);
+        let s = &doc["summary"];
+        assert!(matches!(s["time_resolved"], Json::False));
+        if mode != "direct" {
+            certificate(s, mode);
+        }
+        let dc = s["segments"].array();
+        close(worst_drop(wires), worst_drop(dc));
+        for (&a, b) in expected.iter().zip(voltages(dc, &edges)) {
+            close(a, b);
+        }
+    }
+}
+
+#[test]
+fn emir_pdn_unequal_pads_and_dc_only_wire_verdict() {
+    let f = Fixture::new(
+        "Two rails\nVa top 0 1.2\nVb 0 bottom -0.9\nRfeed top tap 10\nIload tap 0 DC 3m\n.end\n",
+    );
+    fs::write(f.0.join("single.dspf"), "R1 tap bottom 20 W=2u layer=M1\n").unwrap();
+    for mode in ["direct", "amg", "ldlt"] {
+        let args = [
+            "emir",
+            "test.sp",
+            "--dspf",
+            "single.dspf",
+            "--pad",
+            "top",
+            "--ground",
+            "tap",
+            "--pdn-solver",
+            mode,
+        ];
+        let text = f.run(&args, 5);
+        let doc = parse(&text);
+        assert_eq!(doc["schema"].string(), "zams.emir/1");
+        assert_eq!(doc["status"].string(), "UNKNOWN");
+        let s = &doc["payload"];
+        if mode != "direct" {
+            certificate(s, mode);
+        }
+        close(1.08, s["ground_bounce_v"].number());
+        let wire = &s["segments"].array()[0];
+        close(0.009, wire["i_avg_a"].number());
+        close(0.3, wire["v_drop_v"].number());
+        assert!(matches!(wire["i_rms_a"], Json::Null));
+        assert!(matches!(wire["i_peak_a"], Json::Null));
+    }
+}
+
+#[test]
+fn emir_pdn_rejects_bad_options_and_unsupported_stamps() {
+    let (f, _) = mesh();
+    let reject = |options: &[&str], code, message: &str| {
+        let text = f.run(&[WIRE, &["--pdn-solver"], options].concat(), code);
+        let doc = parse(&text);
+        assert_eq!(doc["status"].string(), "ERROR", "{text}");
+        assert!(
+            doc["diagnostics"].array()[0]["message"]
+                .string()
+                .contains(message),
+            "{text}"
+        );
+        assert!(!text.contains("\"certified\":true") && !text.contains("\"segments\":"));
+    };
+    reject(&["invalid"], 2, "--pdn-solver");
+    reject(&["ldlt", "--solver", "amg"], 2, "--solver");
+    reject(&["amg", "--thermal-audit"], 2, "--thermal-audit");
+    for (extra, message) in [
+        ("D1 n0 0 dd\n.model dd d", "grounded linear RC"),
+        ("G1 n1 0 n2 0 1m", "grounded linear RC"),
+        ("L1 n3 0 1n", "grounded linear RC"),
+        ("Rfloat f1 f2 1", "floating"),
+        ("Rneg n0 n1 -10", "positive"),
+        ("Rp north n0 0.1\nRneg 0 n0 -0.5u", "auxiliary current rows"),
+        ("Rshort n0 n1 0", "auxiliary current rows"),
+        ("Vbad n1 n2 1", "grounded voltage pad"),
+        (
+            "Istep n3 ret pulse(1m 2m 0 1p 1p 2p 5p)\n.tran 1p 10p",
+            "grounded linear RC",
+        ),
+        (".ic V(n1)=1\n.tran 1p 10p", "initial conditions"),
+    ] {
+        fs::write(
+            f.0.join("test.sp"),
+            format!(
+                "Invalid grid\nVnorth north 0 1.2\nRreturn ret 0 1\nI1 n0 ret 1m\n{extra}\n.end\n"
+            ),
+        )
+        .unwrap();
+        for mode in ["amg", "ldlt"] {
+            reject(&[mode], 3, message);
+        }
+    }
+}
