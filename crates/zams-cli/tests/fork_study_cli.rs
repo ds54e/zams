@@ -51,14 +51,18 @@ impl Case {
         c
     }
 
-    fn call(&self, args: &[&str], code: i32) -> String {
+    fn output(&self, args: &[&str], code: i32) -> std::process::Output {
         let out = Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&self.0)
             .args(args)
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(code), "{args:?} {out:?}");
-        String::from_utf8(out.stdout).unwrap()
+        out
+    }
+
+    fn call(&self, args: &[&str], code: i32) -> String {
+        String::from_utf8(self.output(args, code).stdout).unwrap()
     }
 
     fn verified(&self, args: &[&str]) -> Json {
@@ -420,6 +424,21 @@ fn resumed_window_matches_every_fine_cold_endpoint() {
     assert!(samples.next().is_none());
     assert!(rows.first().unwrap().at(2).abs() < 1e-6);
     assert!(rows.last().unwrap().at(2) > 0.24);
+}
+
+#[test]
+fn zoom_help_uses_fork_only_with_a_deck() {
+    let c = Case::new();
+    let retired = c.output(&["zoom", "--help"], 2);
+    let err = String::from_utf8_lossy(&retired.stderr);
+    assert!(
+        err.contains("retired command") && err.contains("zams wave zoom"),
+        "{err}"
+    );
+    assert_eq!(
+        c.call(&["zoom", "adc.sp", "--help"], 0),
+        c.call(&["fork", "zoom", "--help"], 0)
+    );
 }
 
 #[test]

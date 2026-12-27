@@ -147,13 +147,12 @@ fn run(writer: &mut Option<ReservedStdout>) -> Result<ExitCode> {
     if batch_plan::handles(&args) {
         return batch_plan::run(&args);
     }
-    help::normalize(&mut args)?;
-    // Keep the retired --wave-in spelling and grouped wave zoom separate
-    // from the live-deck shorthand.
-    if matches!(args.as_slice(), [cmd, arg, ..] if cmd == "zoom" && (help::is_help(arg) || deck_name(arg)))
-    {
+    // Recognize the shorthand before help normalization drops the deck.
+    // Bare zoom --help still redirects to wave zoom.
+    if matches!(args.as_slice(), [cmd, arg, ..] if cmd == "zoom" && deck_name(arg)) {
         args.insert(0, "fork".into());
     }
+    help::normalize(&mut args)?;
     help::reject_retired(&args)?;
     if let [cmd, rest @ ..] = args.as_slice() {
         if cmd == "rpc" {
