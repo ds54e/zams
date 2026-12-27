@@ -507,3 +507,737 @@ fn pvt_reserves_vdd_even_without_a_supply_sweep() {
     assert_eq!(error["code"].string(), "USAGE");
     assert!(error["message"].string().contains("corner parameter vdd"));
 }
+
+const WCD_DECK: &str = "* divider with correlated resistance factors
+.param size=1.12 top=1 bot=1
+Vdd rail 0 1
+Rtop rail out {1k*size*top}
+Rbot out 0 {1k*bot}
+.op
+.end
+";
+const WCD_ARGS: &[&str] = &[
+    "opt",
+    "case.sp",
+    "--mode",
+    "wcd",
+    "--param",
+    "size=0.6:1.4",
+    "--objective",
+    "v(out)>=0.46;v(out)<=0.54",
+    "--sigma",
+    "6",
+    "--process",
+    "top,bot",
+    "--covariance",
+    "4e-4,2e-4;2e-4,4e-4",
+];
+
+#[test]
+fn wcd_centers_correlated_divider_and_replays_both_certified_boundaries() {
+    let b = Case::new(WCD_DECK);
+    let run = |n| b.run(&[WCD_ARGS, &["--threads", n, "--json"]].concat(), 0);
+    let raw = run("1");
+    assert_eq!(raw, run("4"));
+    let doc = parse(&raw);
+    assert_eq!(doc["status"].string(), "PASS");
+    let s = &doc["summary"];
+    assert_eq!(s["mode"].string(), "wcd");
+    assert_eq!(s["gradient_provenance"].string(), "dc_adjoint");
+    assert_eq!(s["adjoint_engine"].string(), "Circuit::dc_sensitivity");
+    assert!(matches!(s["converged"], Json::True), "{raw}");
+    let size = s["parameters"]["size"].number();
+    let start = s["initial_min_beta_sigma"].number();
+    let beta = s["min_beta_sigma"].number();
+    assert!(beta > start && beta > 6. && start < 6., "{raw}");
+    assert!((size - 1.).abs() < 1e-9);
+    assert!(s["min_tangent_curvature"].number() > 0.);
+    assert_eq!(s["objective"].number(), beta);
+    assert_eq!(s["initial_objective"].number(), start);
+    assert_eq!(s["constraint_margins"]["beta>=6"].number(), beta - 6.);
+    // The limit at V is the plane (1-V)*bot - V*size*top = 0.
+    // Its variance includes the off-diagonal covariance twice.
+    let distance = |v: f64, size: f64| {
+        let (a, b) = (v * size, 1. - v);
+        (b - a).abs() / (0.0004 * (a * a + b * b - a * b)).sqrt()
+    };
+    assert!((start - distance(0.46, 1.12)).abs() < 1e-8);
+    assert_eq!(s["wcp"].array().len(), 2);
+    for (p, v) in s["wcp"].array().iter().zip([0.46, 0.54]) {
+        let d = p["beta_sigma"].number();
+        assert!((d - distance(v, size)).abs() < 1e-8);
+        assert!((p["u"].at(0).hypot(p["u"].at(1)) - d).abs() < 1e-10);
+        assert!(p["kkt_residual"].number() <= 1e-10);
+        assert!(p["g"].number().abs() <= 1e-12);
+        assert!((p["min_tangent_curvature"].number() - 1.).abs() < 1e-7);
+        let slope = (distance(v, size + 1e-6) - distance(v, size - 1e-6)) / 2e-6;
+        assert!((p["gradient"]["size"].number() - slope).abs() < 1e-6);
+        let [replay, _] = b.dc(&[
+            "--set",
+            &format!("size={size}"),
+            "--set",
+            &format!("top={}", p["s"]["top"].number()),
+            "--set",
+            &format!("bot={}", p["s"]["bot"].number()),
+        ]);
+        assert!((v - replay).abs() < 1e-10);
+    }
+    let text = b.run(WCD_ARGS, 0);
+    assert_eq!(text.matches("wcp ").count(), 2);
+    assert!(text.contains("min_tangent_curvature=") && text.contains("param size="));
+    println!("WCD {start} -> {beta} sigma, size={size}, 1T = 4T");
+}
+
+const MINIMAX_DECK: &str = "* process and temperature dependent divider
+.param size=1.45 p=1 vdd=1
+.step param p list 0.9 1 1.1
+.step param vdd list 0.9 1 1.1
+.temp -40 25 90
+Vdd rail 0 {vdd}
+Rtop rail out {1k*size*p*(1+0.001*(temp-25))}
+Rbot out 0 1k
+.op
+.end
+";
+const MINIMAX_ARGS: &[&str] = &[
+    "opt",
+    "case.sp",
+    "--mode",
+    "minimax-pvt",
+    "--param",
+    "size=0.5:1.6",
+    "--objective",
+    "v(out)=0.5;v(out)>=0.2;i(vdd)>=-2m",
+];
+
+#[test]
+fn minimax_pvt_certifies_competing_extrema_on_all_27_dc_corners() {
+    let b = Case::new(MINIMAX_DECK);
+    let run = |n| b.run(&[MINIMAX_ARGS, &["--threads", n, "--json"]].concat(), 0);
+    let raw = run("1");
+    assert_eq!(raw, run("4"));
+    let doc = parse(&raw);
+    assert_eq!(doc["status"].string(), "PASS");
+    let s = &doc["summary"];
+    assert_eq!(s["mode"].string(), "minimax-pvt");
+    assert_eq!(s["adjoint_engine"].string(), "Circuit::dc_design");
+    assert!(matches!(s["converged"], Json::True));
+    let size = s["parameters"]["size"].number();
+    let start = s["initial_objective"].number();
+    let worst = s["objective"].number();
+    assert!(worst < start, "{raw}");
+    assert_eq!(s["corners_total"].number(), 27.);
+    assert_eq!(s["corners"].array().len(), 27);
+    let active = &s["active_objective_corners"];
+    assert_eq!(active.array().len(), 2, "{raw}");
+    assert_eq!([active.at(0), active.at(1)], [6., 20.]);
+    let mut baseline = 0_f64;
+    let mut primal = 0_f64;
+    let mut stationarity = 0.;
+    let mut total = 0.;
+    let mut min_v = f64::INFINITY;
+    for (i, row) in s["corners"].array().iter().enumerate() {
+        let coords = &row["coordinates"];
+        let p = [0.9, 1., 1.1][i / 9];
+        let rail = [0.9, 1., 1.1][(i / 3) % 3];
+        let temp = [-40., 25., 90.][i % 3];
+        assert_eq!(coords["p"].number(), p);
+        assert_eq!(coords["vdd"].number(), rail);
+        assert_eq!(coords["temp"].number(), temp);
+        let factor = p * (1. + 0.001 * (temp - 25.));
+        let v = rail / (1. + size * factor);
+        min_v = min_v.min(v);
+        let cost = (v - 0.5).powi(2);
+        baseline = baseline.max((rail / (1. + 1.45 * factor) - 0.5).powi(2));
+        primal = primal.max(cost);
+        assert!((row["objective"].number() - cost).abs() < 1e-12);
+        let weight = row["lambda"].number();
+        assert_eq!(weight > 0., matches!(i, 6 | 20));
+        total += weight;
+        stationarity -= weight * 2. * (v - 0.5) * rail * factor / (1. + size * factor).powi(2);
+    }
+    assert!((total - 1.).abs() < 1e-10);
+    assert!(stationarity.abs() <= 1e-7);
+    assert!((start - baseline).abs() < 1e-12 && (worst - primal).abs() < 1e-12);
+    assert!((s["constraint_margins"]["v(out)>=0.2"].number() - (min_v - 0.2)).abs() < 1e-12);
+    assert!(s["kkt_stationarity_residual"].number() <= 1e-7);
+    assert!(s["complementarity_residual"].number() <= 1e-9);
+    assert_eq!(s["max_constraint_violation"].number(), 0.);
+    let full = 27. * (1. + s["iterations"].number());
+    let saved = 1. - s["adjoint_evals"].number() / full;
+    assert!(saved > 0.5 && s["adjoint_pruning_ratio"].number() == saved);
+    assert_eq!(s["corner_evals"].number(), 27. * s["evaluations"].number());
+    // The same Cartesian product supplied on the command line has the
+    // same ordered corner report and canonical optimization digest.
+    let nominal = MINIMAX_DECK
+        .lines()
+        .filter(|s| !s.starts_with(".step") && !s.starts_with(".temp"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let inline = Case::new(&nominal).run(
+        &[
+            MINIMAX_ARGS,
+            &[
+                "--corners",
+                "p=0.9,1,1.1;vdd=0.9,1,1.1;temp=-40,25,90",
+                "--json",
+            ],
+        ]
+        .concat(),
+        0,
+    );
+    assert_eq!(
+        parse(&inline)["summary"]["sha256"].string(),
+        s["sha256"].string()
+    );
+    let text = b.run(MINIMAX_ARGS, 0);
+    assert!(text.contains("active corner[6]") && text.contains("active corner[20]"));
+    assert!(text.contains("kkt_stationarity_residual=") && text.contains("adjoint_pruning_ratio="));
+    println!("27 PVT corners, worst {start} -> {worst}, KKT {stationarity:e}, pruned {saved:.2}, 1T = 4T");
+}
+
+#[test]
+fn robust_opt_rejects_bad_covariance_empty_corners_and_conflicting_flags() {
+    let b = Case::new(WCD_DECK);
+    let wcd = &WCD_ARGS[..WCD_ARGS.len() - 1];
+    let no_matrix = &wcd[..wcd.len() - 1];
+    let no_process = &no_matrix[..no_matrix.len() - 2];
+    for (args, reason) in [
+        ([wcd, &["1,2;2,1"]].concat(), "positive definite"),
+        ([wcd, &["1,0;0.1,1"]].concat(), "asymmetric"),
+        ([wcd, &["1,0;0"]].concat(), "covariance"),
+        ([wcd, &["1,0;0,NaN"]].concat(), "covariance"),
+        (no_matrix.to_vec(), "--covariance"),
+        (no_process.to_vec(), "--process"),
+        (
+            [
+                no_process,
+                &["--process", "top,TOP", "--covariance", "1,0;0,1"],
+            ]
+            .concat(),
+            "repeated",
+        ),
+        (
+            [no_process, &["--process", "size", "--covariance", "1"]].concat(),
+            "distinct",
+        ),
+        ([WCD_ARGS, &["--method", "sqp"]].concat(), "--method"),
+        (MINIMAX_ARGS.to_vec(), "requires corners"),
+        ([MINIMAX_ARGS, &["--corners", "typo=1,2"]].concat(), "typo"),
+        (
+            [MINIMAX_ARGS, &["--corners", "temp=-300,0"]].concat(),
+            "temperature",
+        ),
+        (
+            [MINIMAX_ARGS, &["--corners", "top=1,2;TOP=0.9"]].concat(),
+            "duplicate",
+        ),
+        (
+            [MINIMAX_ARGS, &["--corners", "temp="]].concat(),
+            "--corners",
+        ),
+        (
+            [MINIMAX_ARGS, &["--corners", "size=0.9,1.1"]].concat(),
+            "swept parameter",
+        ),
+        ([MINIMAX_ARGS, &["--sigma", "6"]].concat(), "--sigma"),
+    ] {
+        let raw = b.run(&[args, vec!["--json"]].concat(), 2);
+        let doc = parse(&raw);
+        let diag = &doc["diagnostics"].array()[0];
+        assert_eq!(diag["code"].string(), "USAGE");
+        assert!(diag["message"].string().contains(reason), "{raw}");
+    }
+    let raw = b.run(&[WCD_ARGS, &["--budget", "1", "--json"]].concat(), 1);
+    let doc = parse(&raw);
+    assert_eq!(doc["status"].string(), "FAIL");
+    assert_eq!(doc["summary"]["evaluations"].number(), 1.);
+    assert!(matches!(doc["summary"]["converged"], Json::False));
+    let raw =
+        Case::new(MINIMAX_DECK).run(&[MINIMAX_ARGS, &["--budget", "1", "--json"]].concat(), 4);
+    assert!(parse(&raw)["diagnostics"].array()[0]["message"]
+        .string()
+        .contains("budget"));
+}
+
+#[test]
+fn wcd_curvature_matches_the_divider_with_correlated_supply_and_load() {
+    let b = Case::new(
+        "* source and load variation
+.param scale=1.15 supply=1 load=1
+Vdd rail 0 {supply}
+Rtop rail out {scale*1k}
+Rbot out 0 {1k*load}
+.op
+.end
+",
+    );
+    let run = |n| {
+        b.run(
+            &[
+                "opt",
+                "case.sp",
+                "--mode",
+                "wcd",
+                "--param",
+                "scale=0.7:1.4",
+                "--objective",
+                "v(out)>=0.44;v(out)<=0.56",
+                "--sigma",
+                "6",
+                "--process",
+                "supply,load",
+                "--covariance",
+                "1e-4,-2e-5;-2e-5,1e-4",
+                "--threads",
+                n,
+                "--json",
+            ],
+            0,
+        )
+    };
+    let raw = run("1");
+    assert_eq!(raw, run("4"));
+    let doc = parse(&raw);
+    let s = &doc["summary"];
+    assert!(s["initial_min_beta_sigma"].number() < 6. && s["min_beta_sigma"].number() > 6.);
+    assert_eq!(s["wcp"].array().len(), 2);
+    for (p, (v, sign)) in s["wcp"].array().iter().zip([(0.44, -1.), (0.56, 1.)]) {
+        // On the boundary q = supply*load - v*(scale+load) = 0 the
+        // positive divider denominator cancels from the curvature.
+        // Rotate L' grad(q) by 90 degrees, then map the unit tangent
+        // back with L. The only nonzero Hessian entries are cross terms.
+        let supply = p["s"]["supply"].number();
+        let load = p["s"]["load"].number();
+        let l22 = 0.000096_f64.sqrt();
+        let a = 0.01 * load - 0.002 * (supply - v);
+        let b = l22 * (supply - v);
+        let norm = a.hypot(b);
+        let ds = -0.01 * b / norm;
+        let dl = (0.002 * b + l22 * a) / norm;
+        let expected = 1. - sign * p["beta_sigma"].number() * 2. * ds * dl / norm;
+        assert!((expected - p["min_tangent_curvature"].number()).abs() < 1e-7);
+    }
+    assert!((0.89..0.90).contains(&s["min_tangent_curvature"].number()));
+}
+
+#[test]
+fn minimax_pvt_separates_a_binding_limit_from_the_worst_objective_and_counts_backtracks() {
+    let b = Case::new(
+        "* constrained summer
+.param x=0.1 vdd=1
+Vx in 0 {x}
+Vdd supply 0 {vdd}
+R1 in out 1k
+R2 supply out 1k
+.op
+.end
+",
+    );
+    let args = [
+        "opt",
+        "case.sp",
+        "--mode",
+        "minimax-pvt",
+        "--corners",
+        "vdd=0.9,1.1",
+        "--param",
+        "x=0:1",
+        "--objective",
+        "v(out)=0.9;v(out)<=0.75",
+        "--json",
+    ];
+    let doc = parse(&b.run(&args, 0));
+    let s = &doc["summary"];
+    // The high rail limits x to 0.4 V. The low rail sets the worst
+    // squared error (0.65 - 0.9)^2 even though its limit is slack.
+    assert!((s["parameters"]["x"].number() - 0.4).abs() < 1e-9);
+    assert!((s["objective"].number() - 0.0625).abs() < 1e-9);
+    assert_eq!(s["active_objective_corners"].array().len(), 1);
+    assert_eq!(s["active_objective_corners"].at(0), 0.);
+    assert!(s["constraint_margins"]["v(out)<=0.75"].number().abs() < 1e-9);
+    let linearizations = 1. + s["iterations"].number();
+    assert!(s["evaluations"].number() > linearizations);
+    let capped = b.run(
+        &[&args[..], &["--budget", &linearizations.to_string()]].concat(),
+        4,
+    );
+    assert!(parse(&capped)["diagnostics"].array()[0]["message"]
+        .string()
+        .contains("budget"));
+}
+
+const PARETO_ARGS: &[&str] = &[
+    "opt",
+    "case.sp",
+    "--mode",
+    "pareto",
+    "--param",
+    "top=500:2k",
+    "--weights",
+    "9",
+    "--objective",
+    "-1.2*i(vdd);-v(out);v(out)>=350m",
+];
+
+#[test]
+fn pareto_replays_nondominated_power_voltage_frontier_and_dc_adjoints() {
+    let b = Case::new(DIVIDER);
+    let run = |n| {
+        b.run(
+            &[PARETO_ARGS, &["--threads", n, "--budget", "256", "--json"]].concat(),
+            0,
+        )
+    };
+    let raw = run("1");
+    assert_eq!(raw, run("4"));
+    let doc = parse(&raw);
+    assert_eq!(doc["status"].string(), "PASS");
+    let s = &doc["summary"];
+    assert_eq!(s["mode"].string(), "pareto");
+    assert_eq!(s["gradient_provenance"].string(), "dc_adjoint");
+    assert_eq!(s["adjoint_engine"].string(), "Circuit::dc_design");
+    assert!(matches!(s["converged"], Json::True));
+    let points = s["frontier"].array();
+    assert!((3..=9).contains(&points.len()), "{raw}");
+    assert_eq!(s["pareto_points"].number(), points.len() as f64);
+    assert_eq!(s["num_weights"].number(), 9.);
+    let calls = s["evaluations"].number();
+    assert!(calls > points.len() as f64 && calls <= 256.);
+    assert_eq!(calls, s["circuit_evaluations"].number());
+    assert!(s["endpoint_evals"].number() >= 3.);
+    assert_eq!(
+        calls,
+        s["endpoint_evals"].number() + s["sweep_evals"].number()
+    );
+    let dc = |r| b.dc(&["--set", &format!("top={r}")]);
+    let [v0, i0] = b.dc(&[]);
+    assert!((s["initial_objectives"].at(0) + 1.2 * i0).abs() < 1e-12);
+    assert!((s["initial_objectives"].at(1) + v0).abs() < 1e-9);
+    let mut pairs = Vec::new();
+    for p in points {
+        let r = p["parameters"]["top"].number();
+        assert!((500.0..=2000.).contains(&r));
+        let [v, i] = dc(r);
+        let power = p["objectives"].at(0);
+        let neg_v = p["objectives"].at(1);
+        assert!((power + 1.2 * i).abs() < 1e-12 && (neg_v + v).abs() < 1e-9);
+        let margin = p["constraint_margins"]["v(out)>=350m"].number();
+        assert!(margin >= 0. && (margin - (v - 0.35)).abs() < 1e-9);
+        let dp = p["gradients"].array()[0]["top"].number();
+        let dv = p["gradients"].array()[1]["top"].number();
+        assert!(dp < 0. && dv > 0.);
+        let alpha = &p["alpha"];
+        assert!((alpha.at(0) + alpha.at(1) - 1.).abs() < 1e-14);
+        assert!(p["kkt_residual"].number() <= 1e-10);
+        if r > 500. && r < 2000. {
+            // Differentiate independent primal solves at a 10 milliohm step.
+            let [vp, ip] = dc(r + 0.01);
+            let [vm, im] = dc(r - 0.01);
+            assert!((dp / (-1.2 * (ip - im) / 0.02) - 1.).abs() < 1e-6);
+            assert!((dv / (-(vp - vm) / 0.02) - 1.).abs() < 1e-6);
+            assert!((p["tradeoff"].number() - dv / dp).abs() < 1e-7);
+        }
+        pairs.push([power, neg_v]);
+    }
+    // Both coordinates are minimized. Increasing power must buy strictly
+    // higher voltage. Integrate the disjoint strips under the reported reference.
+    pairs.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    for pair in pairs.windows(2) {
+        assert!(pair[0][0] < pair[1][0] && pair[0][1] > pair[1][1]);
+    }
+    let first = pairs[0];
+    let last = pairs[pairs.len() - 1];
+    assert_eq!(s["objective"].number(), first[0]);
+    assert!(last[0] - first[0] > 1e-4 && first[1] - last[1] > 0.1);
+    for j in 0..2 {
+        assert_eq!(s["spread"].at(j), (last[j] - first[j]).abs());
+    }
+    let reference = &s["reference_point"];
+    let mut top = reference.at(1);
+    let mut area = 0.;
+    for [power, neg_v] in pairs {
+        assert!(reference.at(0) > power && top > neg_v);
+        area += (reference.at(0) - power) * (top - neg_v);
+        top = neg_v;
+    }
+    assert!(area > 0. && (s["hypervolume"].number() - area).abs() < 1e-15);
+    let text = b.run(PARETO_ARGS, 0);
+    assert_eq!(text.matches("pareto[").count(), points.len());
+    assert!(text.contains("hypervolume=") && text.contains("tradeoff="));
+    let capped = b.run(
+        &[
+            PARETO_ARGS,
+            &["--budget", &(calls - 1.).to_string(), "--json"],
+        ]
+        .concat(),
+        4,
+    );
+    assert!(parse(&capped)["diagnostics"].array()[0]["message"]
+        .string()
+        .contains("budget"));
+    println!(
+        "Pareto {} points, hypervolume {area}, {calls} DC solves, 1T = 4T",
+        points.len()
+    );
+}
+
+// With nearly opposing current gradients, the middle point still admits
+// descent at the iteration limit. Both endpoints hit box bounds.
+fn pareto_currents(unit: f64) -> Json {
+    let start = 20_000. / unit;
+    let range = format!("{}:{}", 10_000. / unit, 30_000. / unit);
+    let b = Case::new(&format!(
+        "* independent resistor currents
+.param x={start} y={start}
+Vx a 0 1
+Vy b 0 1
+Rx a 0 {{{unit}*x}}
+Ry b 0 {{{unit}*y}}
+.op
+.end
+"
+    ));
+    let (x, y) = (format!("x={range}"), format!("y={range}"));
+    let args = [
+        &PARETO_ARGS[..4],
+        &["--param", &x, "--param", &y],
+        &["--objective", "-i(vx)-i(vy);i(vx)+0.999*i(vy)"],
+        &["--weights", "3", "--budget", "264", "--json"],
+    ]
+    .concat();
+    parse(&b.run(&args, 0))
+}
+
+#[test]
+fn pareto_kkt_is_invariant_to_resistor_units() {
+    let certificate = |unit| {
+        let doc = pareto_currents(unit);
+        let s = &doc["summary"];
+        (
+            matches!(s["converged"], Json::True),
+            s["max_kkt_residual"].number(),
+        )
+    };
+    // A power of two keeps the reparameterization exact in binary64.
+    assert_eq!(certificate(1.), certificate(2_f64.powi(20)));
+}
+
+#[test]
+fn pareto_rejects_nonstationary_high_resistance_point() {
+    let doc = pareto_currents(1.);
+    let s = &doc["summary"];
+    let p = &s["frontier"].array()[1];
+    let [a, b] = [0, 1].map(|i| {
+        let span = s["nadir"].at(i) - s["utopia"].at(i);
+        ["x", "y"].map(|name| {
+            let g = p["gradients"].array()[i][name].number();
+            assert!(g.abs() < 1e-7);
+            g * 20_000. / span
+        })
+    });
+    // At this interior point the residual is the distance from zero to
+    // the line segment joining the two normalized gradients.
+    let distance = (a[0] * b[1] - a[1] * b[0]).abs() / (a[0] - b[0]).hypot(a[1] - b[1]);
+    assert!(distance > 1e-7 && (p["kkt_residual"].number() - distance).abs() < 1e-12);
+    assert_eq!(s["max_kkt_residual"].number(), p["kkt_residual"].number());
+    assert!(matches!(s["converged"], Json::False));
+}
+
+const EXTRACTED: &str = "* split resistor, series wiring and shunt load
+.param size=1.6
+Vdd rail 0 1.2
+Rwire rail mid 120
+Ra mid tap {250*size}
+Rb tap out {750*size}
+Rbot out 0 1k
+Rload out 0 9k
+.op
+.end
+";
+const SCHEMATIC: &str = "* schematic with a different default and primitive map
+.param size=1
+Vdd rail 0 1.2
+Rtop rail out {1k*size}
+Rbot out 0 1k
+.op
+.end
+";
+const MF_ARGS: &[&str] = &[
+    "opt",
+    "case.sp",
+    "--mode",
+    "multifidelity",
+    "--low-deck",
+    "schematic.sp",
+    "--param",
+    "size=0.4:2",
+    "--objective",
+    "v(out)=0.6;i(vdd)>=-800u",
+];
+
+#[test]
+fn multifidelity_corrects_schematic_and_certifies_extracted_design() {
+    let b = Case::new(EXTRACTED);
+    fs::write(b.0.join("schematic.sp"), SCHEMATIC).unwrap();
+    let run = |n| {
+        b.run(
+            &[MF_ARGS, &["--threads", n, "--budget", "20", "--json"]].concat(),
+            0,
+        )
+    };
+    let raw = run("1");
+    assert_eq!(raw, run("4"));
+    let doc = parse(&raw);
+    assert_eq!(doc["status"].string(), "PASS");
+    let s = &doc["summary"];
+    assert_eq!(s["mode"].string(), "multifidelity");
+    assert_eq!(s["gradient_provenance"].string(), "dc_adjoint");
+    assert_eq!(s["adjoint_engine"].string(), "Circuit::dc_design");
+    assert!(matches!(s["converged"], Json::True));
+    assert!(matches!(s["hf_certified"], Json::True));
+    assert!(s["kkt_residual"].number() <= 1e-7);
+    let high = s["hf_evals"].number();
+    let low = s["lf_evals"].number();
+    assert!((2.0..=20.).contains(&high) && high < low, "{raw}");
+    assert_eq!(s["evaluations"].number(), high);
+    assert_eq!(s["circuit_evaluations"].number(), high + low);
+    assert_eq!(
+        high,
+        1. + s["accepted_trials"].number() + s["rejected_trials"].number()
+    );
+    assert_eq!(s["hf_budget_reduction"].number(), 1. - high / low);
+    let [start, _] = b.dc(&[]);
+    let size = s["parameters"]["size"].number();
+    let [v, i] = b.dc(&["--set", &format!("size={size}")]);
+    // The true 900 ohm parallel load must match 120 + 1000*size.
+    // The uncorrected schematic instead reaches 0.6 V at size=1.
+    assert!((size - 0.78).abs() < 1e-6, "{raw}");
+    assert!((s["responses"]["v(out)"].number() - v).abs() < 1e-12);
+    assert!((s["responses"]["i(vdd)"].number() - i).abs() < 1e-12);
+    assert!((s["constraint_margins"]["i(vdd)>=-800u"].number() - (i + 8e-4)).abs() < 1e-12);
+    let f0 = s["initial_hf_objective"].number();
+    let f = s["hf_objective"].number();
+    assert_eq!(f0, s["initial_objective"].number());
+    assert_eq!(f, s["objective"].number());
+    assert!((f0 - (start - 0.6).powi(2)).abs() < 1e-12);
+    assert!((s["initial_lf_objective"].number() - (1.2_f64 / 2.6 - 0.6).powi(2)).abs() < 1e-12);
+    assert!(f < f0 && f < 1e-12 && (f - (v - 0.6).powi(2)).abs() < 1e-15);
+    let text = b.run(MF_ARGS, 0);
+    assert!(text.contains("hf_certified=true") && text.contains("hf_budget_reduction="));
+    assert!(text.contains(&format!("hf_evals={high}  lf_evals={low}")));
+    let capped = b.run(
+        &[MF_ARGS, &["--budget", &(high - 1.).to_string(), "--json"]].concat(),
+        4,
+    );
+    assert!(parse(&capped)["diagnostics"].array()[0]["message"]
+        .string()
+        .contains("budget"));
+    println!("Extracted objective {f0} -> {f}, size={size}, HF={high} LF={low}, 1T = 4T");
+}
+
+#[test]
+fn multifidelity_certifies_binding_limit_and_small_current_error_on_the_exact_deck() {
+    let b = Case::new(EXTRACTED);
+    fs::write(b.0.join("schematic.sp"), SCHEMATIC).unwrap();
+    for (objective, expected) in [
+        ("v(out)=0.7;v(out)<=0.55", 1.08 / 0.55 - 1.02),
+        ("i(vdd)=-600u", 0.98),
+    ] {
+        let args = [&MF_ARGS[..MF_ARGS.len() - 1], &[objective, "--json"]].concat();
+        let doc = parse(&b.run(&args, 0));
+        let s = &doc["summary"];
+        let size = s["parameters"]["size"].number();
+        assert!((size - expected).abs() < 1e-6);
+        assert!(matches!(s["hf_certified"], Json::True));
+        let [v, i] = b.dc(&["--set", &format!("size={size}")]);
+        if objective.starts_with('v') {
+            assert!((0.0..1e-7).contains(&(0.55 - v)));
+            assert!((s["hf_objective"].number() - (v - 0.7).powi(2)).abs() < 1e-12);
+        } else {
+            assert!((i + 600e-6).abs() < 1e-10);
+            assert!(s["hf_objective"].number() < 1e-20);
+        }
+    }
+}
+
+#[test]
+fn pareto_and_multifidelity_reject_invalid_specs_decks_and_budgets() {
+    let b = Case::new(EXTRACTED);
+    fs::write(b.0.join("schematic.sp"), SCHEMATIC).unwrap();
+    fs::write(b.0.join("tran.sp"), SCHEMATIC.replace(".op", ".tran 1n 2n")).unwrap();
+    fs::write(b.0.join("other.sp"), SCHEMATIC.replace("size", "other")).unwrap();
+    for (mode, objective, extra) in [
+        ("pareto", "-v(out)", &[][..]),
+        ("pareto", "v(out);v(out)", &[]),
+        ("pareto", "1;-v(out)", &[]),
+        ("pareto", "v(out);42", &[]),
+        ("pareto", "-i(vdd);-v(out);v(out)>=0.5;v(out)<=0.4", &[]),
+        ("pareto", "-i(vdd);-v(out);i(vdd)", &[]),
+        ("pareto", "-i(vdd);-v(out)", &["--weights", "2"]),
+        ("pareto", "-i(vdd);-v(out)", &["--budget", "0"]),
+        ("pareto", "-i(vdd);-v(out)", &["--low-deck", "schematic.sp"]),
+        ("pareto", "-i(vdd);-v(out)", &["--sigma", "3"]),
+        ("multifidelity", "v(out)", &[]),
+        ("multifidelity", "v(out)", &["--low-deck", "case.sp"]),
+        ("multifidelity", "v(out)", &["--low-deck", "tran.sp"]),
+        ("multifidelity", "v(out)", &["--low-deck", "other.sp"]),
+        (
+            "multifidelity",
+            "v(out)",
+            &["--low-deck", "schematic.sp", "--budget", "0"],
+        ),
+        ("multifidelity", "v(out)", &["--weights", "5"]),
+        (
+            "multifidelity",
+            "v(out)=NaN",
+            &["--low-deck", "schematic.sp"],
+        ),
+    ] {
+        let args = [
+            &[
+                "opt",
+                "case.sp",
+                "--mode",
+                mode,
+                "--param",
+                "size=0.4:2",
+                "--objective",
+                objective,
+                "--json",
+            ][..],
+            extra,
+        ]
+        .concat();
+        let raw = b.run(&args, 2);
+        let doc = parse(&raw);
+        assert_eq!(doc["status"].string(), "ERROR");
+        assert_eq!(doc["diagnostics"].array()[0]["code"].string(), "USAGE");
+        assert!(doc["runs"].array().is_empty());
+    }
+    for (args, reason) in [
+        (
+            [
+                &PARETO_ARGS[..4],
+                &["--param", "size=0.4:2", "--objective", "v(missing);-v(out)"],
+            ]
+            .concat(),
+            "missing",
+        ),
+        (
+            [&MF_ARGS[..MF_ARGS.len() - 1], &["1/(v(out)-v(out))"]].concat(),
+            "non-finite",
+        ),
+        ([MF_ARGS, &["--budget", "1"]].concat(), "budget"),
+    ] {
+        let fail = |n| b.run(&[args.as_slice(), &["--threads", n, "--json"]].concat(), 4);
+        let raw = fail("1");
+        assert_eq!(raw, fail("4"));
+        let doc = parse(&raw);
+        assert_eq!(doc["status"].string(), "ERROR");
+        assert!(doc["diagnostics"].array()[0]["message"]
+            .string()
+            .contains(reason));
+        assert!(matches!(&doc["summary"], Json::Object(fields) if fields.is_empty()));
+    }
+}

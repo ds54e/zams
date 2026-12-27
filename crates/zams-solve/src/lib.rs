@@ -80,7 +80,9 @@ mod interface;
 pub mod ldo_adjoint;
 pub mod linear;
 mod lumped;
+pub mod mf_adjoint_opt;
 pub mod mfmc;
+pub mod minimax_pvt_adjoint;
 pub mod mlmc_yield;
 #[cfg(feature = "legacy-islands")]
 pub mod multirate;
@@ -93,6 +95,7 @@ pub mod osdi_adjoint;
 use norton_ramp::NortonRamp;
 #[cfg(feature = "legacy-islands")]
 pub mod parareal;
+pub mod pareto_adjoint;
 pub mod passive;
 pub mod pex_adjoint;
 pub mod pod_deim;
@@ -135,6 +138,7 @@ pub mod tral;
 pub mod tree_fork;
 pub mod vams;
 pub mod watch_abort;
+pub mod wcd_adjoint;
 pub mod wide_touchstone;
 pub mod window;
 
