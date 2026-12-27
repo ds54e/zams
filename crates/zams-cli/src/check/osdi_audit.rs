@@ -96,6 +96,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             )
         })?;
     let mut results = Vec::new();
+    let mut previous = None;
+    let mut temperature_invariant = true;
     for probe in &probes {
         let mut corners = grid(device.polarity * vdd);
         let measured = match probe {
@@ -106,8 +108,16 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             Ok((circuit, _)) => measure(circuit, &mut corners, workers).map_err(|e| e.to_string()),
         };
         match measured {
-            Ok(()) => grade_sweep(&mut corners),
+            Ok(bits) => {
+                // Compare complete sweeps, including the six FD probes per bias.
+                // An incomplete or inconsistent replay cannot establish invariance.
+                temperature_invariant &= corners.iter().all(|c| c.bit_exact)
+                    && previous.as_ref().is_none_or(|last| last == &bits);
+                previous = Some(bits);
+                grade_sweep(&mut corners);
+            }
             Err(reason) => {
+                temperature_invariant = false;
                 for c in &mut corners {
                     c.failures.push(reason.clone());
                 }
@@ -116,7 +126,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         results.push(corners);
     }
     grade_temperature(&temps, &mut results);
-    report(&device.instance, &device.descriptor, &temps, &results)
+    report(device, &temps, &results, temperature_invariant)
 }
 
 #[derive(PartialEq)]
@@ -311,7 +321,7 @@ fn grid(v: f64) -> Vec<Corner> {
     grid
 }
 
-fn measure(circuit: &Circuit, corners: &mut [Corner], workers: usize) -> Result<()> {
+fn measure(circuit: &Circuit, corners: &mut [Corner], workers: usize) -> Result<Vec<Vec<u64>>> {
     let mut rows = Vec::new();
     for c in corners.iter() {
         rows.push(c.bias);
@@ -350,7 +360,7 @@ fn measure(circuit: &Circuit, corners: &mut [Corner], workers: usize) -> Result<
     {
         corner.grade(samples, replay);
     }
-    Ok(())
+    Ok(primary.into_iter().map(|sample| sample.bits).collect())
 }
 
 impl Corner {
@@ -505,7 +515,14 @@ fn grade_temperature(temps: &[f64], results: &mut [Vec<Corner>]) {
     }
 }
 
-fn report(instance: &str, descriptor: &str, temps: &[f64], results: &[Vec<Corner>]) -> Result<()> {
+fn report(
+    device: &Device,
+    temps: &[f64],
+    results: &[Vec<Corner>],
+    temperature_invariant: bool,
+) -> Result<()> {
+    let instance = &device.instance;
+    let descriptor = &device.descriptor;
     outcome::field("instance", quoted(instance));
     outcome::field("descriptor", quoted(descriptor));
     outcome::field("determinism_threads", "[1,4]".into());
@@ -514,12 +531,25 @@ fn report(instance: &str, descriptor: &str, temps: &[f64], results: &[Vec<Corner
     outcome::field("fd_step_v", H.to_string());
     outcome::field("residual_tol", RESIDUAL_TOL.to_string());
     outcome::field("vdd", results[0][0].bias[1].abs().to_string());
+    outcome::field(
+        "temperature_invariant_warning",
+        temperature_invariant.to_string(),
+    );
     let mut temperatures = Vec::new();
     if !outcome::json() {
         writeln!(
             outcome::stdout(),
             "OSDI audit  {instance} ({descriptor})  1T vs 4T"
         )?;
+    }
+    if temperature_invariant {
+        let message = "OSDI operating points, residuals and Jacobians are bit-identical at all three temperatures. \
+                       The model may be temperature-independent or the temperature may not be reaching it.";
+        if outcome::json() {
+            outcome::report().diagnostic("OSDI_TEMPERATURE_INVARIANT", "warning", message);
+        } else {
+            writeln!(outcome::stdout(), "WARNING {message}")?;
+        }
     }
     for (&temp, corners) in temps.iter().zip(results) {
         let mut rows = Vec::new();
