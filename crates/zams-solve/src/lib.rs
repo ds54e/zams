@@ -26,6 +26,7 @@ mod circuit {
     pub mod checkpoint_sens;
     #[path = "circuit/dcop.rs"]
     mod dcop;
+    pub mod delta_ac;
     pub use dcop::{DcopCache, OrbitCache};
     #[path = "circuit/homotopy.rs"]
     mod homotopy;
