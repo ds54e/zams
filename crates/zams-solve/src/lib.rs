@@ -96,6 +96,7 @@ pub mod rosenbrock_w;
 pub mod saltation_adjoint;
 pub mod sar_zoom;
 pub mod six_sigma_e2e;
+pub mod schur_ddm;
 pub mod snap_fork;
 mod soa;
 mod solve_env;
