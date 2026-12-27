@@ -104,6 +104,7 @@ pub(crate) const DECK_GRAMMAR: DeckGrammar = DeckGrammar {
         "check-bin",
         "sp",
         "hb",
+        "osc",
         "pss",
         "pac",
         "pnoise",

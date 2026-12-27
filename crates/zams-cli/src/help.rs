@@ -93,6 +93,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "pss",
         "Solve periodic steady state or select --pac or --pnoise",
     ),
+    (
+        "osc",
+        "Solve a free-running oscillator or rank frequency sensitivities with --sens",
+    ),
     ("hb", "Solve harmonic balance and sideband analyses"),
     ("sp", "Compute scattering parameters"),
     ("cosim", "Run analog and digital simulation together"),
@@ -338,6 +342,7 @@ fn can_stand_alone(command: &str, flag: &str) -> bool {
             (command, flag),
             ("sim" | "tran", "--dwr-audit") | ("check", "--dwr")
         )
+        || (command == "osc" && flag == "--sens")
         || crate::sim::is_switch(flag)
         || matches!(
             flag,

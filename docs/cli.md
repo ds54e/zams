@@ -52,7 +52,7 @@ Single-analysis commands accept a positive integer in an ngspice `.control` line
 <a id="23-primary-commands"></a>
 <a id="26-primary-commands"></a>
 
-## 30 primary commands
+## 31 primary commands
 
 | Task | Commands and selectors | Contract |
 | --- | --- | --- |
@@ -61,6 +61,7 @@ Single-analysis commands accept a positive integer in an ngspice `.control` line
 | Re-simulate an ECO | `delta` | [Verified transient partition reuse](#sizing-edits-and-rpc) |
 | Linearize and drive | `ac` (`--xf`, `--pz`), `noise`, `stb`, `rf`, `pss` (`--pac`, `--pnoise`), `hb`, `sp` | [Analyses](analyses.md) |
 | Measure a fixed-clock eye on a deck | `eye` | [Eye measurements](analyses.md#eye-measurements-and-clock-recovery) |
+| Rank oscillator parameters | `osc` (`--sens`) | [Frequency adjoint and white phase noise](oscillators.md#oscillator-frequency-sensitivities) |
 | Characterize cells | `char` | [Liberty and IBIS](analyses.md#cell-characterization) |
 | Check PDN wires | `emir` | [EM and IR drop](analyses.md#em-and-ir-drop) |
 | Rank converter and aging sensitivities | `pmic --sens`, `aging --sens` | [Switching power](pmic.md#converter-sensitivities) and [MOS1 aging](reliability.md#mos1-aging-sensitivities) |

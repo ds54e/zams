@@ -429,7 +429,7 @@ fn every_public_parser_reports_usage_as_json() {
         assert!(!doc["diagnostics"].array().is_empty());
         count += 1;
     }
-    assert_eq!(count, 30);
+    assert_eq!(count, 31);
 }
 
 #[cfg(unix)]

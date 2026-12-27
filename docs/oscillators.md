@@ -1,5 +1,39 @@
 # Oscillators and event shooting
 
+## Oscillator frequency sensitivities
+
+Run the nonlinear LC example from the repository root.
+
+```sh
+zams osc crates/zams-cli/tests/analysis/leeson_rlc.sp --probe 'v(tank)' --sens C1,L1,Rloss --frequency 10k,100k --json
+```
+
+Without `--sens`, `osc` runs `pss --autonomous` and prints one period.
+Use a `.tran` step that resolves the oscillation. A startup pulse must
+settle to a constant before shooting. With `--sens`, you can also use
+`.ic` and `.tran` with `uic` to seed a charged tank. Use `--start` to skip
+early crossings and `--period` to supply a period estimate in seconds.
+
+Bare `--sens` selects resistors, inductors, capacitors, DC sources and MOS1
+widths and lengths. To select individual device parameters, pass flattened
+names such as `--sens Vdd,Cload,Mn1.w,Mn1.l,Mn1.kp`. The adjoint holds the
+rising voltage section fixed. In `summary.sensitivities`, `df0_dp` gives
+Hz per native parameter unit and `normalized` gives the signed fractional
+frequency change per fractional parameter change. Rows are ranked by its
+absolute value. For a nearly ideal LC tank, both L and C score near −0.5.
+
+The perturbation projection vector (PPV) gives nominal white timing
+diffusion in `diffusion_s` and one-period RMS jitter in `sigma_dT_s`.
+Use `--frequency` for nominal single-sideband phase noise at offsets in Hz.
+Zero noise yields a null dBc/Hz level in JSON. Only frequency and period
+are differentiated. The certificate reports mesh agreement, orbit closure,
+the neutral Floquet multiplier, its left eigenvector residual and the PPV
+normalization error. The solver compares grids with N and 2N phase
+intervals. If the isolated phase multiplier differs from one by more than
+10⁻⁶, it doubles N from 128 up to 2048. Use `--intervals N` to fix the two
+grids and reject an unresolved mode immediately. The orbit solve uses one
+worker. `--threads` controls independent parameter derivatives.
+
 ## Crystal and MEMS resonators
 
 For a 10 MHz crystal with a series motional arm across node x and ground, run

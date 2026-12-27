@@ -36,6 +36,7 @@ mod measure;
 mod mtline;
 mod native;
 mod opt;
+mod osc;
 mod outcome;
 mod spectrum;
 use outcome::Exit;
@@ -277,6 +278,7 @@ fn dispatch(args: Vec<String>) -> Result<()> {
         Some("yield" | "six-sigma") => yield_signoff::run(args),
         Some("char") => characterize::run(args.as_slice()),
         Some("opt") => opt::run(args.as_slice(), outcome::stdout()),
+        Some("osc") => osc::run(args.collect()),
         Some("delta") => delta::run(args.as_slice(), outcome::stdout()),
         Some("mismatch") => {
             if args.as_slice() != ["--help"] {

@@ -328,12 +328,17 @@ impl Mesh {
         // decay by more than the uncertainty in the neutral multiplier.
         let drift = (mu.re - 1.).abs();
         let tolerance = 8. * f64::EPSILON * self.steps.len() as f64;
-        if mu.im.abs() > 1e-9
-            || drift > 1e-6
-            || rest.iter().any(|z| z.abs() >= 1. - drift - tolerance)
-        {
+        if mu.im.abs() > 1e-9 || rest.iter().any(|z| z.abs() >= 1. - drift - tolerance) {
             return Err(error(format!(
                 "unresolved oscillator phase or unstable cycle, leading multiplier {mu:?}"
+            )));
+        }
+        // Only an isolated real mode with excessive drift is a candidate
+        // for automatic mesh refinement. Never relax the acceptance bound.
+        if drift > 1e-6 {
+            return Err(crate::api::AmsError::FloquetUnresolved(format!(
+                "oscillator phase multiplier {} differs from one by {drift:e}, refine the mesh",
+                mu.re
             )));
         }
         Ok(mu.re)

@@ -373,6 +373,7 @@ pub fn prepare(args: &mut Vec<String>) -> Result<()> {
                 | "eye"
                 | "sens"
                 | "rf"
+                | "osc"
                 | "pss"
                 | "hb"
                 | "sp"
