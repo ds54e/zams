@@ -118,6 +118,7 @@ Usage: zams <deck.sp> [--json] [-o FILE] [--threads N] (1..20, default 1)
 Usage: zams -b [-r FILE.raw] <deck.sp>
 Zams circuit and mixed-signal simulator
 Run zams pss --poincare [--power-breakdown] --help for event shooting and cycle energy.
+  --preset cx|ax|mx|vx  Select transient settings (vx enables OSDI dormancy)
   --accuracy fast  Loose SPICE-class charge floor (chgtol=1e-14, trtol=7 on cx/ax, not for timing signoff)
   --json         Emit one zams.result/2 document, except during an RPC session
   -h, --help     Show help

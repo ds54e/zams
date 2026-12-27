@@ -13,6 +13,8 @@ mod scatter;
 mod shadow;
 #[path = "osdi/tape.rs"]
 mod tape;
+#[path = "osdi/vx.rs"]
+mod vx;
 // Keep the adjoint's jump replay inside the circuit module so it can use
 // the forward solver's private workspace and derivative stamps.
 #[path = "adjoint/startup.rs"]
@@ -38,7 +40,7 @@ use zams_osdi::{
 fn bsim4_preset(mode: zams_api::AdapterMode) -> u32 {
     use zams_api::AdapterMode;
     match mode {
-        AdapterMode::Off => 0,
+        AdapterMode::Off | AdapterMode::Vx => 0,
         AdapterMode::Ax => abi::EVAL_BYPASS_AX,
         AdapterMode::Mx => abi::EVAL_BYPASS_MX,
     }
@@ -3512,6 +3514,7 @@ struct ReducedSummary {
     private_norm: f64,
     // Bit j marks an exact active Jacobian hit in this chunk.
     frozen_mask: u16,
+    wakes: u16,
     hits: u64,
     #[cfg(test)]
     rhs_mask: u16,
@@ -3525,6 +3528,7 @@ impl Default for ReducedSummary {
             bound_step: f64::INFINITY,
             private_norm: 0.,
             frozen_mask: 0,
+            wakes: 0,
             hits: 0,
             #[cfg(test)]
             rhs_mask: 0,
@@ -3566,6 +3570,7 @@ struct ReducedOutput {
     active_rhs: Vec<f64>,
     cache: Option<Box<PrivateCache>>,
     native_jac: bool,
+    vx_epoch: u64,
     limit_correction: bool,
     limited: bool,
     bound_step: Option<f64>,
@@ -4987,6 +4992,7 @@ impl ReducedDevicePlan {
         probe: Option<[f64; 3]>,
         mut history: Option<&mut ProbeBatch>,
         tangents: Option<TangentSlice<'a>>,
+        vx: Option<(u64, &'a mut [vx::Lane])>,
         hits: &mut u64,
         devs: &'a mut [Instance],
         dst: &mut [ReducedOutput],
@@ -5021,6 +5027,7 @@ impl ReducedDevicePlan {
         }
         if !MEASURE
             && gather.direct
+            && vx.is_none()
             && request.trial.is_none()
             && locked.is_none()
             && tangents.is_none()
@@ -5056,7 +5063,55 @@ impl ReducedDevicePlan {
         let mut reused = 0u32;
         let mut captured = 0u32;
         let mut waking = 0u32;
-        if let Some(mut cache) = tangents {
+        let mut unchanged = 0u32;
+        if let Some((generation, lanes)) = vx {
+            let mut misses = [const { None }; REDUCED_CHUNK];
+            let mut entries = [const { None }; REDUCED_CHUNK];
+            let mut mask = 0;
+            let rows = |j: usize| self.binding(first + j).iter().map(|&r| r as usize);
+            for (j, (lane, arena)) in lanes.iter_mut().zip(batch).enumerate() {
+                if lane.predict(rows(j), request) {
+                    // Same split G/C as this slot's last Jacobian. The Schur
+                    // worker also checks k and the passive block revision.
+                    if request.need_jacobian {
+                        if dst[j].vx_epoch == lane.epoch {
+                            unchanged |= 1 << j;
+                        }
+                        dst[j].vx_epoch = lane.epoch;
+                    }
+                    values[j] = Some(ReducedValues::Active(lane.output(arena)));
+                    *hits += 1;
+                } else {
+                    if let Some(history) = &mut history {
+                        history.miss(j, arena);
+                    }
+                    if request.need_jacobian {
+                        lane.epoch = generation;
+                        dst[j].vx_epoch = generation;
+                    }
+                    entries[j] = Some(lane);
+                    misses[j] = Some(arena);
+                    mask |= 1 << j;
+                }
+            }
+            if mask != 0 {
+                OsdiArena::eval_mapped_batch_indexed(
+                    OsdiArena::packed_lanes(&mut misses, mask),
+                    request.x,
+                    |j| self.binding(first + j),
+                    step.t,
+                    request.flags,
+                    step.gmin,
+                    request.mapped_stamp(),
+                    |j, out| {
+                        let (out, woke) = entries[j].take().unwrap().miss(rows(j), request, out);
+                        summary.wakes += u16::from(woke);
+                        values[j] = Some(ReducedValues::Active(out));
+                    },
+                )
+                .map_err(native_error)?;
+            }
+        } else if let Some(mut cache) = tangents {
             // Use packed boundary/private coordinates for both lookup
             // and capture. Batch misses across holes, retaining each
             // original descriptor position for ordered Schur assembly.
@@ -5302,7 +5357,9 @@ impl ReducedDevicePlan {
                 && matches!(out, ReducedValues::Active(_))
                 && (synthetic | reused) & (1 << j) == 0
                 && !slot.limited;
-            let bits = if native_jac
+            let bits = if unchanged & (1 << j) != 0 && slot.last_k_bits == step.k.to_bits() {
+                abi::RET_UNCHANGED_JAC
+            } else if native_jac
                 && prior_native
                 && same_reference
                 && slot.last_k_bits == step.k.to_bits()
@@ -5758,6 +5815,7 @@ impl ReducedDevicePlan {
         let mut probe_stats = None;
         let mut tangent = None;
         let mut tangent_stats = None;
+        let mut vx = None;
         let stage = arenas.stage.get();
         let key = [
             stage,
@@ -5850,7 +5908,20 @@ impl ReducedDevicePlan {
             {
                 devices = &mut native.devices;
             }
-            if reuse {
+            if native.reduced_newton
+                && trial.is_none()
+                && mode.analysis == Analysis::Tran
+                && mode.limit
+                && !mode.init
+                && !arenas.exact_step
+                && step.k > 0.
+                && native.vx.is_some()
+            {
+                vx = native
+                    .vx
+                    .as_mut()
+                    .map(|bank| (bank, &mut native.tral_stats));
+            } else if reuse {
                 bypass = native
                     .bypass
                     .as_mut()
@@ -5904,6 +5975,13 @@ impl ReducedDevicePlan {
             combined: None,
         };
         outputs.resize_with(self.devices.len(), ReducedOutput::default);
+        // An exact retry or initialization pass can replace the split
+        // tangent. Only a VX pool can own these generation keys.
+        if arenas.vx && need_jacobian && vx.is_none() {
+            for slot in outputs.iter_mut() {
+                slot.vx_epoch = 0;
+            }
+        }
         let workers = eval_workers(arenas.workers, self.devices.len());
         let chunk = REDUCED_CHUNK;
         scratch
@@ -5935,6 +6013,8 @@ impl ReducedDevicePlan {
         let mut history = scratch.probe_history.iter_mut();
         let mut strict = arenas.strict.chunks_mut(chunk);
         let mut instances = devices.chunks_mut(chunk);
+        let generation = arenas.generation;
+        let mut dormant = vx.as_mut().map(|(bank, _)| bank.lanes.chunks_mut(chunk));
         let mut shadow = if MEASURE {
             arenas.shadow.as_deref_mut()
         } else {
@@ -5972,6 +6052,10 @@ impl ReducedDevicePlan {
                         None
                     },
                     slab.as_mut().map(|cache| cache.take(batch.len())),
+                    dormant
+                        .as_mut()
+                        .and_then(Iterator::next)
+                        .map(|lanes| (generation, lanes)),
                     batch,
                     instances.next().unwrap_or_default(),
                     if need_slots {
@@ -6000,6 +6084,7 @@ impl ReducedDevicePlan {
                 counter,
                 history,
                 tangents,
+                lanes,
                 batch,
                 devices,
                 slots,
@@ -6049,6 +6134,7 @@ impl ReducedDevicePlan {
                     probe,
                     history,
                     tangents,
+                    lanes,
                     &mut local_hits,
                     devices,
                     dst,
@@ -6088,17 +6174,32 @@ impl ReducedDevicePlan {
             );
         }
         let fallback = fallback.into_inner().unwrap();
-        let hits = if tangent_stats.is_some() || probe_stats.is_some() || bypass.is_some() {
-            scratch
-                .summaries
-                .iter_mut()
-                .map(|s| std::mem::take(&mut s.hits))
-                .sum::<u64>()
+        let hits =
+            if tangent_stats.is_some() || probe_stats.is_some() || bypass.is_some() || vx.is_some()
+            {
+                scratch
+                    .summaries
+                    .iter_mut()
+                    .map(|s| std::mem::take(&mut s.hits))
+                    .sum::<u64>()
+            } else {
+                0
+            };
+        scratch.probe_anchor_hits = if vx.is_some() && !need_jacobian {
+            hits
         } else {
             0
         };
-        scratch.probe_anchor_hits = 0;
         scratch.probe_anchor_misses = 0;
+        if let Some((_, stats)) = vx {
+            stats.active_evals -= hits;
+            stats.latent_hits += hits;
+            stats.wake_events += scratch
+                .summaries
+                .iter()
+                .map(|s| u64::from(s.wakes))
+                .sum::<u64>();
+        }
         if let Some((stats, profile)) = tangent_stats {
             stats.active_evals -= hits;
             stats.latent_hits += hits;
@@ -6920,6 +7021,7 @@ pub(super) struct Arenas {
     shadow: Option<Box<shadow::Shadow>>,
     // Both reduced and full stamps use the same preset for this pool.
     bsim4_preset: u32,
+    vx: bool,
     // Suppress MX for the first step after an exact DC point.
     exact_step: bool,
     // Native counters follow the pool even when a retry restores history.
@@ -6985,6 +7087,7 @@ impl Arenas {
     pub(super) fn configured(devices: Vec<OsdiArena>, mode: zams_api::AdapterMode) -> Self {
         let mut arenas = Self::new(devices);
         arenas.bsim4_preset = bsim4_preset(mode);
+        arenas.vx = mode == zams_api::AdapterMode::Vx;
         arenas
     }
 
@@ -6992,6 +7095,7 @@ impl Arenas {
         Self {
             shadow: None,
             bsim4_preset: 0,
+            vx: false,
             exact_step: false,
             bsim4_hits: Bsim4Hits::default(),
             transient_profile: false,
@@ -7428,6 +7532,7 @@ impl Circuit {
                 .iter()
                 .any(|(r, _)| r.bypass || r.experimental_anchor)
                 && !self.has_adapter_bypass()
+                && self.adapter_mode != zams_api::AdapterMode::Vx
                 && !self.core.large_limiter_bank())
         {
             return Ok(());
@@ -7452,6 +7557,9 @@ impl Circuit {
     pub(crate) fn solver_policy(&self) -> Result<zams_api::SolverPolicy> {
         use zams_api::AdapterMode;
         let adapter = match self.with_adapter_bypass(|_, arenas| arenas.bsim4_preset) {
+            // VX owns its tangents in the solver and sends no native bypass
+            // flags. It still has a distinct trajectory and cache identity.
+            None if self.adapter_mode == AdapterMode::Vx => AdapterMode::Vx,
             None => AdapterMode::Off,
             Some(abi::EVAL_BYPASS_AX) => AdapterMode::Ax,
             Some(abi::EVAL_BYPASS_MX) => AdapterMode::Mx,
@@ -8574,12 +8682,18 @@ impl StrictDevice {
 enum BypassSlice<'a> {
     Tangent(TangentSlice<'a>),
     Strict(&'a mut [Option<StrictDevice>]),
+    Vx(&'a mut [vx::Lane]),
 }
 
 impl<'a> BypassSlice<'a> {
     fn take(&mut self, n: usize) -> Self {
         match self {
             Self::Tangent(s) => Self::Tangent(s.take(n)),
+            Self::Vx(s) => {
+                let (head, tail) = std::mem::take(s).split_at_mut(n);
+                *s = tail;
+                Self::Vx(head)
+            }
             Self::Strict(s) => {
                 let (head, tail) = std::mem::take(s).split_at_mut(n);
                 *s = tail;
@@ -8588,8 +8702,9 @@ impl<'a> BypassSlice<'a> {
         }
     }
 
-    fn matches(&self, d: &mut Instance, req: &DeviceEvaluation<'_>) -> bool {
+    fn matches(&mut self, d: &mut Instance, req: &DeviceEvaluation<'_>) -> bool {
         match self {
+            Self::Vx(s) => s[0].predict(d.slots.rows.iter().copied(), req),
             Self::Tangent(s) => s.matches(&mut d.local, d.slots.rows.iter().copied(), req),
             Self::Strict(s) => {
                 let hit = !req.need_jacobian
@@ -8605,22 +8720,24 @@ impl<'a> BypassSlice<'a> {
     }
 
     fn observe(
-        &mut self,
+        self,
         d: &Instance,
         req: &DeviceEvaluation<'_>,
-        out: &zams_osdi::InstanceEvalOutput<'_>,
-    ) -> bool {
-        match self {
-            Self::Tangent(s) => s.observe(d, d.slots.rows.iter().copied(), req, out),
+        out: zams_osdi::InstanceEvalOutput<'a>,
+    ) -> (zams_osdi::InstanceEvalOutput<'a>, bool) {
+        let checked = match self {
+            Self::Vx(s) => return s[0].miss(d.slots.rows.iter().copied(), req, out),
+            Self::Tangent(mut s) => s.observe(d, d.slots.rows.iter().copied(), req, &out),
             Self::Strict(s) => {
                 if req.need_jacobian {
                     if let Some(slot) = &mut s[0] {
-                        slot.capture(d.slots.rows.iter().map(|&p| req.x[p]), out);
+                        slot.capture(d.slots.rows.iter().map(|&p| req.x[p]), &out);
                     }
                 }
                 false
             }
-        }
+        };
+        (out, checked)
     }
 
     fn affine(
@@ -8631,6 +8748,7 @@ impl<'a> BypassSlice<'a> {
     ) -> zams_osdi::InstanceEvalOutput<'a> {
         match self {
             Self::Tangent(s) => s.affine(d, arena, req),
+            Self::Vx(s) => s[0].output(arena),
             Self::Strict(s) => s[0].as_ref().unwrap().output(arena),
         }
     }
@@ -9087,6 +9205,7 @@ pub(super) struct Native {
     outputs: Vec<EndpointOutput<'static>>,
     pub(super) refreshed_displaced: bool,
     bypass: Option<BypassCache>,
+    vx: Option<vx::Bank>,
     tral_tolerances: [f64; 3],
     trial: Option<TralTrial>,
     locked_trial: Option<Arc<LockedTrial>>,
@@ -9460,6 +9579,11 @@ impl Native {
         let bypass = core
             .osdi_bypass()
             .then(|| BypassCache::new(core, &arenas.devices));
+        let vx = if arenas.vx && bypass.is_none() && arenas.strict.is_empty() {
+            vx::Bank::new(core, &arenas.devices)
+        } else {
+            None
+        };
         drop(arenas);
         let linear_charge = jq_slots
             .iter()
@@ -9474,6 +9598,7 @@ impl Native {
             pool,
             jacobian_generation,
             bypass,
+            vx,
             tral_tolerances: core.tolerances,
             trial: None,
             locked_trial: None,
@@ -9540,6 +9665,12 @@ impl Native {
         self.tral_stats = totals;
         self.non_trial_passes = 0;
         self.reset_bypass();
+        if let Some(bank) = &mut self.vx {
+            bank.reset();
+            for lane in &mut bank.lanes {
+                lane.hits = 0;
+            }
+        }
         if let Some(cache) = &mut self.bypass {
             for slot in &mut cache.slots {
                 slot.hits = 0;
@@ -9560,6 +9691,7 @@ impl Native {
                 let s = self.arena_stats.get(i).copied().unwrap_or_default();
                 let hits = self.devices[i].strict_hits
                     + self.devices[i].probe_hits
+                    + self.vx.as_ref().map_or(0, |b| b.lanes[i].hits)
                     + self.bypass.as_ref().map_or(0, |b| b.slots[i].hits);
                 TralArenaStats {
                     active_evals: s.active_evals + self.non_trial_passes - hits,
@@ -9570,6 +9702,7 @@ impl Native {
     }
 
     pub(super) fn discard_trial(&mut self) {
+        self.wake_dormant();
         self.jacobian_generation.bump();
         self.reset_bypass();
         if self.trial.is_some() {
@@ -11074,6 +11207,22 @@ impl Native {
             }
             slab = Some(BypassSlice::Strict(&mut arenas.strict));
         }
+        let vx_sample = self.reduced_newton
+            && !exact
+            && trial.is_none()
+            && !mode.init
+            && !mode.limit
+            && !need_jacobian
+            && mode.analysis == Analysis::Tran
+            && matches!(form, StampForm::Absolute | StampForm::EndpointReplay)
+            && !arenas.exact_step
+            && self.vx.is_some();
+        if vx_sample {
+            slab = self
+                .vx
+                .as_mut()
+                .map(|bank| BypassSlice::Vx(&mut bank.lanes));
+        }
         let corrections = scatter::Corrections::default();
         let mut buffers = scatter::Buffers {
             corrections: &corrections,
@@ -11195,7 +11344,8 @@ impl Native {
                                     request.need_jacobian,
                                 )
                                 .map_err(native_error)?;
-                            checked += u64::from(entry.observe(d, &request, &out));
+                            let (out, check) = entry.observe(d, &request, out);
+                            checked += u64::from(check);
                             scatter(i, &out, local, &mut buffers);
                         }
                     } else if let Some(out) = request.evaluate(i, arena, d)? {
@@ -11210,6 +11360,9 @@ impl Native {
         }
         self.tral_stats.active_evals -= hits;
         self.tral_stats.latent_hits += hits;
+        if vx_sample {
+            self.tral_stats.wake_events += checked;
+        }
         if let Some(cache) = cache {
             if cache.checking != 0 {
                 cache.checking = checked;
@@ -17650,6 +17803,127 @@ mod tests {
             .chain(sim.accepted_osdi_states(0).unwrap())
             .map(|v| v.to_bits())
             .collect()
+    }
+
+    #[test]
+    fn vx_dormancy_bsim4_wake_is_worker_invariant() -> Result<()> {
+        let Some((path, _)) = bsim4_fixture() else {
+            return Ok(());
+        };
+        let run = |osdi_workers| -> Result<Vec<u64>> {
+            let h = 2f64.powi(-30);
+            let mut b = with_bsim4(CircuitBuilder::new(), &path)?;
+            let [d, g] = ["d", "g"].map(|name| b.node(name));
+            b.voltage(d, GROUND, Source::Dc(0.5));
+            b.voltage(
+                g,
+                GROUND,
+                Source::Pwl(vec![
+                    (0., 0.75),
+                    (4. * h, 0.75000006),
+                    (5. * h, 0.8),
+                    (9. * h, 0.8),
+                ]),
+            );
+            for _ in 0..129 {
+                b.add_osdi_instance(
+                    "bsim4_ecl",
+                    &[("rbodymod".into(), 1.)],
+                    &[],
+                    &[],
+                    &[d, g, GROUND, GROUND],
+                    27.,
+                )?;
+            }
+            let mut circuit = b.build()?;
+            circuit.set_adapter_mode(zams_api::AdapterMode::Vx)?;
+            let config = Config {
+                reduced_newton: true,
+                osdi_workers,
+                chord_depth: 2,
+                ..bsim4_config(h)
+            };
+            let mut sim = Simulator::new(circuit, config, vec![], true)?;
+            let mut waveform = vec![];
+            for step in 1..=9 {
+                sim.advance(f64::from(step) * h)?;
+                waveform.extend(bsim4_waveform_bits(&sim));
+            }
+            let stats = sim.tral_stats();
+            assert_eq!(sim.circuit.solver_policy()?.adapter, zams_api::AdapterMode::Vx);
+            assert!(stats.latent_hits > 0 && stats.wake_events > 0, "{stats:?}");
+            waveform.extend([stats.latent_hits, stats.wake_events]);
+            Ok(waveform)
+        };
+        let serial = run(1)?;
+        for workers in [2, 4, 8] {
+            assert_eq!(serial, run(workers)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vx_dormancy_private_block_requires_same_integration_coefficient() -> Result<()> {
+        let Some((path, _)) = bsim4_fixture() else {
+            return Ok(());
+        };
+        let mut b = with_bsim4(CircuitBuilder::new(), &path)?;
+        let nodes = ["d", "g", "s", "b"].map(|name| b.node(name));
+        b.add_osdi_instance(
+            "bsim4_ecl",
+            &[("rbodymod".into(), 1.), ("rsh".into(), 12.5)],
+            &[],
+            &[("nrd".into(), 0.75), ("nrs".into(), 1.25)],
+            &nodes,
+            27.,
+        )?;
+        let mut c = b.build()?;
+        c.set_adapter_mode(zams_api::AdapterMode::Vx)?;
+        let rows = c.core.layouts[0].rows();
+        assert_eq!(rows.len(), 9);
+        let blocks = [Some(PrivateDeviceBlock {
+            interior: &rows[4..],
+            boundary: &[0, 1, 2, 3],
+        })];
+        let mut red = vec![None; c.core.init.len()];
+        red[..4].copy_from_slice(&[Some(0), Some(1), Some(2), Some(3)]);
+        let kept: Vec<_> = red.iter().map(Option::is_some).collect();
+        let plan = ReducedDevicePlan::build(&c.core, &kept, &red, &blocks);
+        let x = vec![0.; c.core.init.len()];
+        c.accept_dormancy(&x, &x, None);
+        let mut w = c.workspace.lock().unwrap();
+        let n = w.native.as_mut().unwrap();
+        n.set_fast_residual(true);
+        let g: [f64; 25] = std::array::from_fn(|i| if i % 6 == 0 { 2. } else { 0. });
+        let private = [Some(PrivateStep {
+            x: &[0.; 5],
+            g_ii: &g,
+            c_ii: &[1e-15; 25],
+            sources: &[0.; 5],
+        })];
+        let step = |k| ReducedStep {
+            x: &[0.; 4],
+            private: &private,
+            t: 1e-9,
+            mode: EvalMode {
+                limit: true,
+                ..EvalMode::SAMPLE
+            },
+            gmin: c.core.gmin,
+            k,
+        };
+        let mut scratch = ReducedScratch::default();
+        let first = reduced_bits(&plan, &mut *n, &mut scratch, step(1e9))?;
+        let replay = reduced_bits(&plan, &mut *n, &mut scratch, step(1e9))?;
+        assert_eq!(first, replay);
+        assert_eq!(n.tral_stats.latent_hits, 1);
+        assert_eq!(n.pool.lock().unwrap().private_matrix_hits, 1);
+        // Same bias and split G/C, different G + kC. Rebuild the factors.
+        let changed = reduced_bits(&plan, &mut *n, &mut scratch, step(2e9))?;
+        assert_ne!(first, changed);
+        assert_eq!(n.tral_stats.latent_hits, 2);
+        assert_eq!(n.pool.lock().unwrap().private_matrix_hits, 1);
+        Ok(())
     }
 
     #[test]

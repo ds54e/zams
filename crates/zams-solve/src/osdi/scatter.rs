@@ -1271,7 +1271,7 @@ impl BatchPlan {
         // Keep stamps in device order, even when a later color retains
         // several tiles. Only the native lane list is compacted.
         for (k, (d, arena)) in devs.iter_mut().zip(native).enumerate() {
-            let entry = cache.take(1);
+            let mut entry = cache.take(1);
             if entry.matches(d, request) {
                 stamps.push(Stamp(Some(entry.affine(d, arena, request))));
             } else {
@@ -1297,8 +1297,9 @@ impl BatchPlan {
                     MappedStamp::Residual
                 },
                 |k, out| {
-                    let entry = entries[k].as_mut().unwrap();
-                    checked += u64::from(entry.observe(&devs[k], request, &out));
+                    let entry = entries[k].take().unwrap();
+                    let (out, check) = entry.observe(&devs[k], request, out);
+                    checked += u64::from(check);
                     stamps[k].0 = Some(out);
                 },
             )

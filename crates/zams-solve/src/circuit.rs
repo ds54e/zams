@@ -8537,6 +8537,13 @@ impl ReducedNewton {
                 probe_limits = (w.limited, self.scratch.has_limit_correction());
                 let norm = self.scaled_residual(circuit);
                 let before = frozen_norm.take();
+                if circuit.adapter_mode == zams_api::AdapterMode::Vx
+                    && before.is_some_and(|old| !norm.is_finite() || norm >= old)
+                {
+                    if let Some(native) = &mut w.native {
+                        native.wake_dormant();
+                    }
+                }
                 let probe = self
                     .frozen_correction(circuit, w, norm, before, previous_step, wakes)
                     .filter(|_| !entry_probe || self.coupling_accurate(k, core.tolerances));
@@ -8579,6 +8586,11 @@ impl ReducedNewton {
                         // The restored bias needs a fresh correction. Do not
                         // offer this delta for terminal reuse or seed another
                         // chord from the replacement factor in this stage.
+                        if circuit.adapter_mode == zams_api::AdapterMode::Vx {
+                            if let Some(native) = &mut w.native {
+                                native.wake_dormant();
+                            }
+                        }
                         frozen_failed = true;
                         smooth = false;
                         entry = None;
@@ -8702,16 +8714,27 @@ impl ReducedNewton {
             } else {
                 0.
             };
+            // With a fully dormant partition the existing LU is the exact
+            // live matrix. Require the same k, every CSC slot unchanged,
+            // no builtin writers and no device wake on this iteration.
+            let stationary = circuit.adapter_mode == zams_api::AdapterMode::Vx
+                && self.packed_only
+                && self.factored_current
+                && self.exact_native_stamp
+                && !woke
+                && !self.healthy_rank.is_empty();
             self.chord = terminal.is_some()
                 || (!refreshing
                     && eligible
-                    && if iter == 0 {
-                        entry.is_some()
-                    } else {
-                        !residual_chords
-                            && depth < circuit.chord_depth
-                            && norm < 0.01 * previous_norm
-                    });
+                    && (!woke || circuit.adapter_mode != zams_api::AdapterMode::Vx)
+                    && (stationary
+                        || if iter == 0 {
+                            entry.is_some()
+                        } else {
+                            !residual_chords
+                                && depth < circuit.chord_depth
+                                && norm < 0.01 * previous_norm
+                        }));
             // A chord is speculative. If it does not contract, solve again
             // at this same stamp without advancing the device limiters.
             if !self.chord && !reuse_linear {
@@ -8775,6 +8798,9 @@ impl ReducedNewton {
                 circuit.newton_damping(&self.x, &self.y, w, false)
             };
             let clean = eligible && !w.limited && alpha == 1. && step <= 0.01;
+            // A stationary LU is the live factor. Use the same contraction
+            // witness and wake check as a freshly factored Newton step.
+            let live_factor = !self.chord || stationary;
             // A terminal or damped correction cannot seed a residual
             // probe. Avoid scanning all private blocks in those cases.
             let norm = if residual_chords
@@ -8782,10 +8808,10 @@ impl ReducedNewton {
                 && !done
                 && !w.limited
                 && alpha == 1.
-                && (!self.chord || clean)
+                && (live_factor || clean)
             {
                 let scaled = self.scaled_residual(circuit);
-                if !self.chord && scaled.is_finite() && scaled > 0. {
+                if live_factor && scaled.is_finite() && scaled > 0. {
                     frozen_norm = Some(scaled);
                 }
                 scaled
@@ -8814,7 +8840,7 @@ impl ReducedNewton {
                 // TRAL predictions alone can seed probes, but newly active
                 // writers still need a live tangent before terminal SAMPLE.
                 if frozen_norm.is_some()
-                    && !self.chord
+                    && live_factor
                     && w.native.as_ref().is_some_and(|n| n.can_check_chord())
                 {
                     certificate = FactorCertificate::Pending(self.factor_generation(k, core.gmin));
@@ -8837,6 +8863,11 @@ impl ReducedNewton {
             drop(rank);
             let (balance, woke) = self.sample_endpoint(circuit, w, t, k, stage, false)?;
             let Some(balance) = balance else {
+                if circuit.adapter_mode == zams_api::AdapterMode::Vx {
+                    if let Some(native) = &mut w.native {
+                        native.wake_dormant();
+                    }
+                }
                 adaptive = false;
                 smooth = false;
                 self.healthy_rank.clear();
@@ -13872,6 +13903,15 @@ impl Circuit {
     ) -> Result<()> {
         let mut w = self.workspace.lock().unwrap();
         w.reduced_entry_image = None;
+        if !accepted_entry && self.adapter_mode == zams_api::AdapterMode::Vx {
+            if let Some(native) = &mut w.native {
+                if rejected {
+                    native.inner.reject_dormancy();
+                } else {
+                    native.inner.wake_dormant();
+                }
+            }
+        }
         if rejected {
             w.sparse.reject_linear_stage();
             if let Some(reduced) = &mut w.reduced {

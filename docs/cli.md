@@ -130,20 +130,25 @@ no reply. Close stdin to stop the server. See the [JSON contract](contract.md#ve
 
 ## Presets and accuracy
 
-For `sim`, the explicit presets run from tightest to loosest accuracy settings (`cx > ax > mx`). Use `cx` as the reference when qualifying a faster preset. Transient device latency (TRAL) can reuse earlier device evaluations.
+For `sim`, `cx` has the tightest settings, followed by `ax`. The `mx` and `vx` presets share time-step and tolerance defaults. Use `cx` as the reference when qualifying a faster preset. Transient device latency (TRAL) can reuse earlier device evaluations.
 
 | Transient preset | Defaults | Use |
 | --- | --- | --- |
 | `--preset cx` | Prune unobserved floating capacitor stubs. TRAL and reduced Newton off | Establish a reference trajectory |
 | `--preset ax` | Also fold parallel devices and use reduced Newton. TRAL off | Check timing at the deck tolerances |
 | `--preset mx` | Add SpiceTrap, liberal LTE, a `2.5e-4` reltol floor, 10 GHz TICER and certified TRAL where supported | Screen functionality, then verify critical edges with `ax` or `cx` |
+| `--preset vx` | Use the `mx` time and RC settings with reduced Newton and solver-managed OSDI dormancy. TRAL off | Evaluate clocked arrays and mostly idle logic |
 | Omitted (default) | Keep the deck topology and tolerances. Reduced Newton off, TRAL on where supported | Run the deck without preset optimizations |
+
+Use `zams sim --netlist deck.sp --preset vx` or `zams deck.sp --preset vx` for a deterministic transient. A qualified BSIM4 or PSP103 device can reuse a current and charge tangent when all terminal and private voltages move by at most 250 µV between accepted steps and stay within 125 µV of the native linearization during Newton iteration. The solver closes the sum of electrical currents and charge transfers on the bulk or implicit ground return. A private block can reuse its factors only with the same integration coefficient and passive stamp. A voltage excursion wakes the whole device. Failed contraction or KCL checks retire the cached tangents. The `--profile` report counts dormant evaluations and wake events. Qualify switching thresholds and floating-node voltages against `cx` before relying on this approximation.
+
+`vx` requires `--reduced-newton on` and `--tral off`. It excludes transient noise, checkpoint and incremental runs, clock windows and analysis snapshots. Other devices use their usual native evaluation.
 
 With adaptive reduced Newton and no noise, `mx` scales the step ceiling by six. It supports certified TRAL on planar BSIM4 and leaves TRAL off when the native bypass handles SKY130 or mixed OSDI devices. Its chord depth is 2 with `bsim4_ecl` devices and 1 otherwise. Explicit flags take precedence.
 
 For exploratory cx/ax runs `--accuracy fast` supplies `chgtol=1e-14` and `trtol=7` where the deck omits them. See [charge tolerance](limits.md#transient-charge-tolerance).
 
-`--reduced-newton` defaults to off with cx and on with ax and mx. With `auto`, the solver enables it if it can eliminate at least 2048 passive rows, at most a quarter of all rows remain, and every passive component fits the limits below. The decision is made once per sweep point and also sets the default for `--step-ladder`. In mx, `auto` skips capacitor lumping. The solver keeps passive components with more than 256 boundary terminals in the sparse system. For each remaining component, it estimates the cost of the dense boundary correction and three passes over the interior per boundary column. If any estimate exceeds 32 MiB, the solver skips reduced Newton and uses the full system. Reduced-Newton checkpoints and prefix-cache entries include this policy in their keys. Regenerate older reduced-Newton checkpoints before restarting with this version.
+`--reduced-newton` defaults to off with cx and on with ax, mx and vx. With `auto`, the solver enables it if it can eliminate at least 2048 passive rows, at most a quarter of all rows remain, and every passive component fits the limits below. The decision is made once per sweep point and also sets the default for `--step-ladder`. In mx, `auto` skips capacitor lumping. The solver keeps passive components with more than 256 boundary terminals in the sparse system. For each remaining component, it estimates the cost of the dense boundary correction and three passes over the interior per boundary column. If any estimate exceeds 32 MiB, the solver skips reduced Newton and uses the full system. Reduced-Newton checkpoints and prefix-cache entries include this policy in their keys. Regenerate older reduced-Newton checkpoints before restarting with this version.
 
 For eligible unobserved passive RC blocks, `mx` can evolve a certified block Lanczos model in modal coordinates. A probe on an interior node keeps that block in physical coordinates. Select probes before starting the transient and keep them consistent on restart. Recheck critical edges with `ax`. See the [five-conversion comparison](benchmarks.md#v0420-sky130-11-bit-sar-adc).
 
