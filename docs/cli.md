@@ -51,7 +51,7 @@ Single-analysis commands accept a positive integer in an ngspice `.control` line
 
 <a id="23-primary-commands"></a>
 
-## 26 primary commands
+## 27 primary commands
 
 | Task | Commands and selectors | Contract |
 | --- | --- | --- |
@@ -59,6 +59,7 @@ Single-analysis commands accept a positive integer in an ngspice `.control` line
 | Bias and time | `op`, `dc` (`--tf`, `--gm-id`), `sim` (`--soa`) | [Deck syntax and outputs](netlists.md) |
 | Re-simulate an ECO | `delta` | [Verified transient partition reuse](#sizing-edits-and-rpc) |
 | Linearize and drive | `ac` (`--xf`, `--pz`), `noise`, `stb`, `rf`, `pss` (`--pac`, `--pnoise`), `hb`, `sp` | [Analyses](analyses.md) |
+| Measure a fixed-clock eye on a deck | `eye` | [Eye measurements](analyses.md#eye-measurements-and-clock-recovery) |
 | Characterize cells | `char` | [Liberty and IBIS](analyses.md#cell-characterization) |
 | Check PDN wires | `emir` | [EM and IR drop](analyses.md#em-and-ir-drop) |
 | Vary parameters | `sens`, `mc`, `mismatch dc/ac/tran/stb/hb`, `study sim/pss/mc` | [Variation and yield](analyses.md#variation-and-yield) |

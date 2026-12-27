@@ -36,6 +36,7 @@ pub(crate) mod pz;
 mod screening;
 pub(super) mod sens;
 mod sp;
+mod stb_eye;
 mod sweep;
 pub(super) use sweep::qualify_axes;
 pub(crate) mod pex;
@@ -172,6 +173,13 @@ const STB_HELP: &str =
   --max-loops N        Limit automatic probes (default 32). Omitted loops exit 5.
   --tian               Use bidirectional gain with a manual probe.
   By default single-probe stb uses directed gain (Y12-Y21)/(Y11+Y22+2Y21).
+  --sens NAME[,NAME...]  Rank adjoint derivatives of phase and gain margins and both
+                       crossing frequencies instead of printing the sweep. Use flattened
+                       card parameters such as Cc,Rload,M6.w on one manual probe.
+                       Requires a stable loop and unique falling unity and -180 degree
+                       crossings on a DEC or OCT sweep. Log overrides set minimum density.
+                       Rank by absolute normalized impact (nominal times signed derivative).
+                       Incompatible with --loops, --fra, --periodic, --diff-probes and RAW.
   --probe Vprobe       Select a zero-volt source inserted in series with the loop
   --fra                Single-tone closed-loop FRA. Probe points from return to drive.
   --ret-ref NODE --drv-ref NODE  Kelvin references for voltage ratio (both default 0)
@@ -485,10 +493,22 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 "--touchstone-format",
             ],
         ),
+        "eye" => (
+            stb_eye::EYE_HELP,
+            &[
+                "--probe",
+                "--ui",
+                "--bits",
+                "--sample-phase",
+                "--threshold",
+                "--sens",
+            ],
+        ),
         "stb" => (
             STB_HELP,
             &[
                 "--probe",
+                "--sens",
                 "--diff-probes",
                 "--loops",
                 "--max-loops",
@@ -556,6 +576,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 | "pz"
                 | "noise"
                 | "stb"
+                | "eye"
                 | "sp"
                 | "tf"
                 | "hb"
@@ -729,6 +750,8 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         }
         if mismatch(command) {
             writeln!(out, "  --threads auto|N      Workers, 1 through 256. Parallelize sweep points first, then draw sites.")?;
+        } else if command == "eye" {
+            writeln!(out, "  --threads auto|N      Workers for deck points or adjoint parameters, 1 through 256 (default 20).")?;
         } else if command == "pz" {
             writeln!(out, "  --threads auto|N      Workers for deck points or independent solves, 1 through 256 (default 20).")?;
         } else if sweep_analysis && command != "dc" {
@@ -802,6 +825,21 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         return Err("--seeds and --max-ops require --all-op".into());
     }
     if command == "stb" {
+        if flags.contains_key("--sens")
+            && [
+                "--loops",
+                "--diff-probes",
+                "--periodic",
+                "--fra",
+                "--raw-out",
+            ]
+            .iter()
+            .any(|k| flags.contains_key(*k))
+        {
+            return Err(
+                "stb --sens requires one manual small-signal probe and CSV or JSON output".into(),
+            );
+        }
         if flags.contains_key("--max-loops") && !flags.contains_key("--loops") {
             return Err("--max-loops requires --loops".into());
         }
@@ -962,7 +1000,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         "noise" if transient_noise => Some("tran"),
         "sens" if transient_sens => Some("tran"),
         "sens" | "acmatch" | "dcmatch" | "hbmatch" => Some(command),
-        "tranmatch" | "four" | "fft" => Some("tran"),
+        "tranmatch" | "four" | "fft" | "eye" => Some("tran"),
         "stbmatch" => Some("stb"),
         "envlp" => Some("envlp"),
         "dc" | "ac" | "stb" | "sp" | "noise" | "tf" | "xf" | "pz" | "hb" => Some(command),
@@ -1052,7 +1090,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         }
     }
     let shooting = command == "rf" && flags.get("--engine").is_none_or(|s| s == "shooting");
-    if !matches!(command, "four" | "fft" | "tranmatch")
+    if !matches!(command, "four" | "fft" | "tranmatch" | "eye")
         && !shooting
         && !flags.contains_key("--periodic")
         && !flags.contains_key("--fra")
@@ -1146,6 +1184,12 @@ fn run_point(
         return large_signal::run(&mut deck, flags, table, frequency_workers);
     }
     let grid_workers = frequency_workers.min(FREQUENCY_CHUNKS);
+    if command == "stb" && flags.contains_key("--sens") {
+        return stb_eye::stb(&deck, flags, table, grid_workers);
+    }
+    if command == "eye" {
+        return stb_eye::eye(&deck, flags, table, frequency_workers);
+    }
     if command == "sp" {
         return sp::run(&deck, flags, table, grid_workers);
     }

@@ -23,6 +23,7 @@ Circuit simulation:
   ac         Sweep frequency or select --xf or --pz
   noise      Compute input and output noise spectra
   stb        Measure loop stability margins
+  eye        Measure a fixed-clock NRZ eye and rank sensitivities on a SPICE deck
   sens       Compute adjoint sensitivities
   char       Characterize transistor cells for Liberty NLDM, CCS and IBIS v5
   emir       Check PDN wire currents, voltage drops and self-heating
@@ -392,6 +393,13 @@ Measure directed double-injection loop gain using .stb Vprobe LIN|DEC|OCT count 
   --max-loops N        Limit automatic probes (default 32). Omitted loops exit 5.
   --tian               Use bidirectional gain with a manual probe.
   By default single-probe stb uses directed gain (Y12-Y21)/(Y11+Y22+2Y21).
+  --sens NAME[,NAME...]  Rank adjoint derivatives of phase and gain margins and both
+                       crossing frequencies instead of printing the sweep. Use flattened
+                       card parameters such as Cc,Rload,M6.w on one manual probe.
+                       Requires a stable loop and unique falling unity and -180 degree
+                       crossings on a DEC or OCT sweep. Log overrides set minimum density.
+                       Rank by absolute normalized impact (nominal times signed derivative).
+                       Incompatible with --loops, --fra, --periodic, --diff-probes and RAW.
   --probe Vprobe       Select a zero-volt source inserted in series with the loop
   --fra                Single-tone closed-loop FRA. Probe points from return to drive.
   --ret-ref NODE --drv-ref NODE  Kelvin references for voltage ratio (both default 0)
@@ -432,6 +440,33 @@ its frequency, with phase margin in degrees or gain margin in dB. Empty margins 
   --top MODULE          Select the top module in the typed VAMS source
   --raw-out FILE.raw    Write a SPICE3 plot for a single deck point.
   --raw-ascii           Write ASCII Values instead of the default binary data. Requires --raw-out.
+
+=== zams eye --help (exit=0) ===
+Usage: zams eye --netlist FILE [OPTIONS]
+Measure a labeled NRZ word from time zero on a DC-started TR-BDF2 .tran deck.
+  --probe V(node)      Single-ended received voltage. A bare node also works.
+  --ui SEC             Fixed unit interval. The .tran stop must cover the entire word.
+  --bits 010...        Expected received bits, one per UI, including repeated bits.
+  --threshold V        Fixed crossing threshold. Both rising and falling edges are required.
+  --sample-phase SEC   Strobe offset in [0, UI), default UI/2.
+  --sens NAME[,NAME...]  Rank signed adjoint derivatives for flattened card parameters
+                       such as Rterm,Cload,M1.w. The labels, clock and mesh stay fixed.
+                       Normalized impact is nominal times derivative. Rank by its maximum
+                       absolute value across tied branches, retaining every active pair.
+Report height in volts, width, peak-to-peak jitter and duty-cycle distortion in seconds.
+The two zero-based indices identify the limiting one/zero UIs for height or latest/earliest
+crossings for width and jitter. Duty-cycle distortion uses all crossings.
+Use zams wave eye for an existing recording.
+  --netlist FILE        Input SPICE deck (native model libraries must be trusted)
+  --temp C[,C...]       Override SPICE operating temperatures in Celsius.
+  --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
+  --param-seed N       Seed for Gaussian deck parameters (default 0)
+  --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
+  --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
+  --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
+  --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --threads auto|N      Workers for deck points or adjoint parameters, 1 through 256 (default 20).
 
 === zams sens --help (exit=0) ===
 Usage: zams sens --netlist FILE [OPTIONS]

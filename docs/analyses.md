@@ -160,6 +160,10 @@ Resistor `.noise` adds `KF * |I|^AF / f^EF` A²/Hz to Johnson noise per copy, di
 
 For directed `stb`, put the positive terminal of `Vprobe` on the return side and the negative terminal on the drive side. Positive DC loop gain denotes negative feedback. If the real part of the low-frequency gain is negative, check the probe orientation and feedback sign before using the reported margins.
 
+Run `zams stb crates/zams-cli/examples/stb_feedback.sp --sens C1,C3 --format json` on the [three-stage amplifier](../crates/zams-cli/examples/stb_feedback.sp). Add `--tian` for bidirectional gain. The adjoint refines the unity and −180° crossings and includes their motion and the change in DC bias. The log sweep must resolve one falling crossing of each kind. Unstable or marginal loops, ambiguous crossings and nonpositive margins fail the analysis.
+
+Both `stb --sens` and `eye --sens` take flattened card parameters. Each row gives the metric's `value`, the parameter's `nominal` value, its signed derivative `sensitivity` and their product `normalized`. For example, increasing a capacitor by 1% changes the metric by approximately `0.01 * normalized`. Each metric ranks parameters by absolute impact, retaining input order for ties. Use `--format json` for the full table or omit it for CSV.
+
 AC and noise multiply intrinsic BJT forward transport gain by `exp(-j * omega * TF * PTF * pi / 180)`. DC is unchanged. Transient and HB reject nonzero delay. AC and noise sensitivity, `mismatch ac` (including `--cmrr` and `--psrr`) and `mismatch stb` reject nonzero BJT `PTF`.
 
 Point both `--diff-probes Vp,Vn` from return to drive. Each mode is measured with the other closed.
@@ -244,6 +248,18 @@ zams mc --analysis dc --netlist divider.scs --probe 'v(out)' --runs 8 --seed 42 
 - [`study center plan.json --json`](schemas.md#deck-driven-centering) adjusts bounded deck parameters and verifies each candidate against corner limits.
 
 ## Eye measurements and clock recovery
+
+For the [terminated link](../crates/zams-cli/examples/eye_link.sp), measure a six-bit word at a fixed clock with
+
+```sh
+zams eye crates/zams-cli/examples/eye_link.sp --probe 'v(rx)' --ui 500p --bits 011010 --threshold 0.39 --sens Rdrv,Cload --format json
+```
+
+Omit `--sens` to print just the four measurements. The word starts at zero and the DC-started TR-BDF2 transient must cover every UI. At `--sample-phase` (default half a UI), height is the lowest labeled one minus the highest labeled zero. The solver interpolates the strobe between accepted endpoints and finds crossings using the intermediate stage too. Crossing phases start at the strobe. Their range gives peak-to-peak jitter, width is one UI minus that range, and duty-cycle distortion is mean rising phase minus mean falling phase.
+
+The adjoint holds the clock, bit labels, threshold and accepted time grid fixed. When several samples limit a metric, each active pair has its own row and the largest absolute impact sets the rank. The zero-based indices refer to the one and zero UIs for height or the latest and earliest crossing phases for timing. The crossing indices count events in time order, including ringing.
+
+For the [inverting CMOS driver and RLC link](../crates/zams-cli/examples/eye_cmos.sp), the bit labels describe the receiver after inversion. Run `zams eye crates/zams-cli/examples/eye_cmos.sp --probe rx --ui 128p --bits 011010 --threshold 0.39 --sample-phase 106p --sens Mn.w,Mn.vto` to compare NMOS width and threshold. Use the DC bias without UIC, voltage clamps or forced inductor currents.
 
 Run `zams wave eye link.zwf --probe 'v(rx)' --ui 1e-9 --cdr pll` for a 1 ns unit interval (UI). See [waveform commands](cli.md#waveforms) for related measurements.
 

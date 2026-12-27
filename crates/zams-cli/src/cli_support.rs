@@ -76,6 +76,7 @@ pub(crate) const DECK_GRAMMAR: DeckGrammar = DeckGrammar {
         "ac",
         "noise",
         "stb",
+        "eye",
         "sens",
         "rf",
         "mc",
