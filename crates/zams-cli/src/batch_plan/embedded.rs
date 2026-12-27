@@ -359,7 +359,7 @@ fn embedded_rejects_resolved_external_engines() -> Result<()> {
 
     // The parser requires a model for M1. Remove it after parsing to check
     // that the instance alone currently selects no engine.
-    deck.models.clear();
+    assert!(deck.models.remove("nch").is_some());
     assert!(crate::pdk::required_engines(&deck).is_empty());
     Ok(())
 }
