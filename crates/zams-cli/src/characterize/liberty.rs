@@ -555,6 +555,22 @@ fn flatten(w: &Wave) -> Vec<f64> {
     w.iter().flat_map(|&(t, v)| [t, v]).collect()
 }
 
+// Reintegrate the two input charge windows directly from the transistor
+// deck. This also works on replay, without an audit log or a regenerated lib.
+pub(super) fn receiver_caps(spec: &Spec, probes: &[Probe]) -> Result<Vec<[f64; 2]>> {
+    let mut s = spec.clone();
+    s.step *= 0.5;
+    let cell = s.cells[0];
+    let (leaks, _) = sweep(&s, cell, &states(cell), |b, &m| leakage(b, m))?;
+    let (caps, _) = sweep(
+        &s,
+        cell,
+        probes,
+        |b, &p| Ok(characterize(b, p, &leaks)?.cap),
+    )?;
+    Ok(caps)
+}
+
 fn numbers(v: impl Iterator<Item = f64>) -> String {
     v.map(|x| format!("{x:.14e}"))
         .collect::<Vec<_>>()
