@@ -529,6 +529,11 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
   --tcr 1/K        Self-heating resistance coefficient (default 0.0039)
   --rth-ambient K/W  Thermal resistance per wire to ambient (default 100)
   --max-delta-t K  Limit on steady and transient rise (default 10)
+  --sens           Rank original wires by adjoint impact on worst IR drop and peak |I|
+                   Linear RC from DC, no jumps. Use method=trbdf2 for interior peaks.
+                   With --self-heating, include the hottest steady or transient rise.
+                   --threads schedules independent adjoints, one worker per solve.
+  --thermal-sens   Shorthand for --self-heating --sens (also supports direct grids)
   --reduction none Preserve original segments (only supported mode)
   --peak-basis refined  Grade observed nonlinear peaks without certifying time resolution
   --json           Emit zams.result/2 with located segment checks

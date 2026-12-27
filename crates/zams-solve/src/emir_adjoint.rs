@@ -11,7 +11,7 @@
 
 use crate::adjoint::{check_adjoint_start, step_linearize, PencilLu};
 use crate::linear::{all_finite, parallel, Matrix};
-use crate::{error, voltage, Circuit, Method, Node, Result, Simulator, GAMMA, GROUND};
+use crate::{error, voltage, Circuit, DenseStep, Method, Node, Result, Simulator, GAMMA, GROUND};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -103,12 +103,12 @@ pub struct EmirReport {
 }
 
 impl Gradient {
-    fn new(derivatives: Vec<f64>, request: &EmirRequest<'_>) -> Result<Self> {
+    fn new(derivatives: Vec<f64>, parameters: &[Parameter], top_k: usize) -> Result<Self> {
         if !all_finite(&derivatives) {
             return Err(error("non-finite EM/IR derivative"));
         }
         let mut culprits = Vec::new();
-        for (i, &parameter) in request.parameters.iter().enumerate() {
+        for (i, &parameter) in parameters.iter().enumerate() {
             let nominal = match parameter {
                 Parameter::Wire { ohms, .. } => ohms,
                 Parameter::Decap { farads, .. } => farads,
@@ -129,9 +129,9 @@ impl Gradient {
                 .total_cmp(&a.fractional_impact.abs())
                 .then(a.parameter_index.cmp(&b.parameter_index))
         };
-        if request.top_k < culprits.len() {
-            culprits.select_nth_unstable_by(request.top_k, rank);
-            culprits.truncate(request.top_k);
+        if top_k < culprits.len() {
+            culprits.select_nth_unstable_by(top_k, rank);
+            culprits.truncate(top_k);
         }
         culprits.sort_unstable_by(rank);
         Ok(Self {
@@ -156,11 +156,28 @@ struct Wire {
 }
 
 impl Wire {
+    fn seed(self, di: f64, rhs: &mut [f64]) {
+        if let Some(row) = self.series {
+            rhs[row.0] = di;
+        } else {
+            seed_voltage(self.pins, di / self.ohms, rhs);
+        }
+    }
+
     fn current(self, x: &[f64]) -> f64 {
         match self.series {
             Some(row) => x[row.0],
             None => difference(x, self.pins) / self.ohms,
         }
+    }
+}
+
+fn seed_voltage((p, n): Pair, weight: f64, rhs: &mut [f64]) {
+    if p != GROUND {
+        rhs[p.0] += weight;
+    }
+    if n != GROUND {
+        rhs[n.0] -= weight;
     }
 }
 
@@ -349,11 +366,15 @@ struct Stage {
     older: usize,
 }
 
-fn record(sim: &mut Simulator, stop: f64) -> Result<Vec<Stage>> {
-    let circuit = sim.circuit.clone();
+fn record(
+    dc: Arc<[f64]>,
+    stop: f64,
+    steps: impl Iterator<Item = Result<DenseStep>>,
+) -> Result<Vec<Stage>> {
+    let dim = dc.len();
     let mut stages = vec![Stage {
-        time: sim.time,
-        x: sim.x.clone(),
+        time: 0.,
+        x: dc,
         step: Some(0),
         weight: 0.,
         alpha: 0.,
@@ -362,17 +383,13 @@ fn record(sim: &mut Simulator, stop: f64) -> Result<Vec<Stage>> {
         older: 0,
     }];
     let mut older = 0;
-    let mut k = 0;
-    while sim.time < stop {
+    for (k, step) in steps.enumerate() {
         let left = stages.len() - 1;
-        let (s, _) = sim.step(stop)?;
+        let s = step?;
         let h = s.end - s.start;
-        if !sim.circuit.same_devices(&circuit)
-            || sim.circuit.floating_jump.is_some()
-            || sim.circuit.active_spans().is_some()
-            || circuit.before_source_jump(s.start, s.end).is_some()
+        if s.start != stages[left].time
             || s.first != stages[left].x
-            || s.last != sim.x
+            || s.last.len() != dim
             || !(h.is_finite() && h > 0.)
             || !all_finite(&s.last)
         {
@@ -396,7 +413,7 @@ fn record(sim: &mut Simulator, stop: f64) -> Result<Vec<Stage>> {
             Method::TrBdf2 => {
                 let alpha = 2. / (GAMMA * h);
                 let w = 1. / (GAMMA * (2. - GAMMA));
-                if !all_finite(&s.stage) || s.stage.len() != sim.x.len() {
+                if !all_finite(&s.stage) || s.stage.len() != dim {
                     return Err(error("invalid EM/IR TR-BDF2 stage"));
                 }
                 stages.push(Stage {
@@ -415,11 +432,10 @@ fn record(sim: &mut Simulator, stop: f64) -> Result<Vec<Stage>> {
         if !alpha.is_finite() || !back.is_finite() {
             return Err(error("non-finite EM/IR history coefficient"));
         }
-        k += 1;
         stages.push(Stage {
             time: s.end,
             x: s.last,
-            step: Some(k),
+            step: Some(k + 1),
             weight: half_weight,
             alpha,
             flow,
@@ -500,17 +516,7 @@ impl Objective {
             Self::Drop { node, step, .. } if stage.step == Some(step) => rhs[node.0] = -1.,
             Self::Rms { wire, rms, .. } if stage.step.is_some() => {
                 let di = stage.weight * (wire.current(&stage.x) / rms);
-                if let Some(row) = wire.series {
-                    rhs[row.0] = di;
-                } else {
-                    let (p, n) = wire.pins;
-                    if p != GROUND {
-                        rhs[p.0] = di / wire.ohms;
-                    }
-                    if n != GROUND {
-                        rhs[n.0] = -di / wire.ohms;
-                    }
-                }
+                wire.seed(di, rhs);
             }
             _ => {}
         }
@@ -520,7 +526,6 @@ impl Objective {
 // One RHS per scalar output. Delaying the history products until reaching
 // their parent lets all RHS use the same unlimited transient Jacobians.
 struct Column {
-    objective: Objective,
     rhs: Vec<f64>,
     work: Vec<f64>,
     // Weights of F_x, Q_x and a Q_x contribution to the older endpoint.
@@ -529,27 +534,16 @@ struct Column {
 }
 
 impl Column {
-    fn new(objective: Objective, n: usize, parameters: usize) -> Self {
-        let mut derivatives = vec![0.; parameters];
-        if let Objective::Rms { index, wire, rms } = objective {
-            if wire.series.is_none() {
-                // At fixed voltages dI/dR = -I/R. The weighted norm therefore
-                // contributes -RMS/R exactly once, only on the measured wire.
-                derivatives[index] = -rms / wire.ohms;
-            }
-        }
+    fn new(n: usize, parameters: usize) -> Self {
         Self {
-            objective,
             rhs: vec![0.; n],
             work: vec![0.; n],
             history: vec![[0.; 3]; n],
-            derivatives,
+            derivatives: vec![0.; parameters],
         }
     }
 
-    fn seed(&mut self, stage: &Stage, g: &Matrix, q: &Matrix) {
-        self.rhs.fill(0.);
-        self.objective.seed(stage, &mut self.rhs);
+    fn add_history(&mut self, g: &Matrix, q: &Matrix) {
         for (i, &[flow, charge, _]) in self.history.iter().enumerate() {
             if flow != 0. {
                 for &(j, v) in g.row(i) {
@@ -612,25 +606,15 @@ impl Column {
     }
 }
 
-/// Advance a fresh DC-initialized simulator to stop (seconds), then
-/// differentiate on that exact trajectory. The simulator's worker count
-/// applies to independent objective columns. Smooth nonlinear loads and
-/// prescribed switching waveforms are supported. Topology changes, jump
-/// projections, stochastic stages and zero RMS fail closed. As with
-/// [crate::adjoint::AdjointTape::record], an error during recording can leave time advanced.
-pub fn analyze(sim: &mut Simulator, stop: f64, request: &EmirRequest<'_>) -> Result<EmirReport> {
-    validate(sim, stop, request)?;
-    // Sampling unlimited Jacobians must not disturb the forward Newton
-    // workspace, including the caches used if the caller continues the run.
-    let c = sim.circuit.worker_without_probes(&[])?;
-    let initial = c.transient_jacobians(sim.time, &sim.x)?;
-    let stamps = bind(&c, request.parameters, &initial.1)?;
-    let stages = record(sim, stop)?;
-    let (peak_ir_drop, objectives) = objectives(&stages, request, &stamps)?;
-    let mut columns: Vec<_> = objectives
-        .into_iter()
-        .map(|obj| Column::new(obj, sim.x.len(), stamps.len()))
-        .collect();
+fn reverse(
+    c: &Circuit,
+    initial: &(Matrix, Matrix),
+    stages: &[Stage],
+    stamps: &[Stamp],
+    workers: usize,
+    columns: &mut [Column],
+    seed: impl Fn(usize, usize, &mut Column) + Sync,
+) -> Result<Work> {
     let mut work = Work {
         accepted_steps: stages.iter().filter(|s| s.step.is_some()).count() - 1,
         recorded_stages: stages.len(),
@@ -644,7 +628,7 @@ pub fn analyze(sim: &mut Simulator, stop: f64, request: &EmirRequest<'_>) -> Res
         let previous = &stages[k.saturating_sub(1)];
         let sampled;
         let (g, q) = if fixed || k == 0 {
-            &initial
+            initial
         } else {
             sampled = c.transient_jacobians(stage.time, &stage.x)?;
             &sampled
@@ -662,8 +646,10 @@ pub fn analyze(sim: &mut Simulator, stop: f64, request: &EmirRequest<'_>) -> Res
             last_alpha = Some(stage.alpha);
             pool.factor(g, q, stage.alpha)?
         };
-        parallel(&mut columns, sim.config.osdi_workers, 1, |_, col| {
-            col.seed(stage, g, q);
+        parallel(columns, workers, 1, |j, col| {
+            col.rhs.fill(0.);
+            seed(j, k, col);
+            col.add_history(g, q);
             lu.solve_transpose(&mut col.rhs, &mut col.work);
             if !all_finite(&col.rhs) {
                 return Err(error("non-finite EM/IR adjoint"));
@@ -675,18 +661,178 @@ pub fn analyze(sim: &mut Simulator, stop: f64, request: &EmirRequest<'_>) -> Res
             } else {
                 col.propagate(stage, previous);
             }
-            col.contract(&stamps, stage, previous, &stages[stage.older]);
+            col.contract(stamps, stage, previous, &stages[stage.older]);
             Ok(())
         })?;
         work.reverse_stages += 1;
         work.transpose_solves += columns.len();
     }
 
+    Ok(work)
+}
+
+/// A scalar objective on an already measured grid. Weights are dJ/dV or
+/// dJ/dI in implicit stage order (DC, then TR-BDF2 interiors and endpoints).
+/// The current is positive from p to n. A Joule objective can also depend
+/// explicitly on the measured wire's resistance at fixed current.
+pub enum GridObjective {
+    Voltage {
+        p: Node,
+        n: Node,
+        weights: Vec<f64>,
+    },
+    Current {
+        index: usize,
+        weights: Vec<f64>,
+        direct: f64,
+    },
+}
+
+/// Differentiate a linear grid on the exact accepted mesh used for EM
+/// grading. An empty mesh selects DC. All outputs share one reverse pass.
+pub fn grid_gradients(
+    c: &Circuit,
+    dc: &[f64],
+    steps: Vec<DenseStep>,
+    parameters: &[Parameter],
+    outputs: &[GridObjective],
+    workers: usize,
+) -> Result<(Vec<Gradient>, Work)> {
+    c.check_wire_adjoint()?;
+    if workers == 0
+        || outputs.is_empty()
+        || parameters.is_empty()
+        || !c.is_purely_linear_for_lu_reuse()
+        || dc.len() != c.physical_unknowns()
+        || !all_finite(dc)
+        || !c.dc_clamps().is_empty()
+        || !steps.is_empty() && c.initial_source_jump()
+        || steps
+            .iter()
+            .any(|s| c.before_source_jump(s.start, s.end).is_some())
+    {
+        return Err(error(
+            "EM/IR grid adjoint requires linear stages from unclamped DC without jumps",
+        ));
+    }
+    let stop = steps.last().map_or(0., |s| s.end);
+    let stages = record(dc.into(), stop, steps.into_iter().map(Ok))?;
+    let initial = c.transient_jacobians(0., dc)?;
+    let stamps = bind(c, parameters, &initial.1)?;
+    let mut columns = Vec::with_capacity(outputs.len());
+    for output in outputs {
+        let mut col = Column::new(dc.len(), stamps.len());
+        let weights = match output {
+            GridObjective::Voltage { p, n, weights }
+                if p != n && [*p, *n].into_iter().all(|v| v == GROUND || potential(c, v)) =>
+            {
+                weights
+            }
+            GridObjective::Current {
+                index,
+                weights,
+                direct,
+            } if matches!(stamps.get(*index), Some(Stamp::Wire(_))) && direct.is_finite() => {
+                col.derivatives[*index] = *direct;
+                weights
+            }
+            _ => return Err(error("invalid EM/IR grid readout")),
+        };
+        if weights.len() != stages.len() || !all_finite(weights) {
+            return Err(error("invalid EM/IR grid weights"));
+        }
+        columns.push(col);
+    }
+    let work = reverse(
+        c,
+        &initial,
+        &stages,
+        &stamps,
+        workers,
+        &mut columns,
+        |j, k, col| match &outputs[j] {
+            GridObjective::Voltage { p, n, weights } => {
+                seed_voltage((*p, *n), weights[k], &mut col.rhs)
+            }
+            GridObjective::Current { index, weights, .. } => {
+                if let Stamp::Wire(wire) = stamps[*index] {
+                    let di = weights[k];
+                    wire.seed(di, &mut col.rhs);
+                    if wire.series.is_none() {
+                        col.derivatives[*index] -= di * wire.current(&stages[k].x) / wire.ohms;
+                    }
+                }
+            }
+        },
+    )?;
+    let gradients = columns
+        .into_iter()
+        .map(|col| Gradient::new(col.derivatives, parameters, parameters.len()))
+        .collect::<Result<_>>()?;
+    Ok((gradients, work))
+}
+
+/// Advance a fresh DC-initialized simulator to stop (seconds), then
+/// differentiate on that exact trajectory. The simulator's worker count
+/// applies to independent objective columns. Smooth nonlinear loads and
+/// prescribed switching waveforms are supported. Topology changes, jump
+/// projections, stochastic stages and zero RMS fail closed. As with
+/// [crate::adjoint::AdjointTape::record], an error during recording can leave time advanced.
+pub fn analyze(sim: &mut Simulator, stop: f64, request: &EmirRequest<'_>) -> Result<EmirReport> {
+    validate(sim, stop, request)?;
+    // Sampling unlimited Jacobians must not disturb the forward Newton
+    // workspace, including the caches used if the caller continues the run.
+    let c = sim.circuit.worker_without_probes(&[])?;
+    let initial = c.transient_jacobians(sim.time, &sim.x)?;
+    let stamps = bind(&c, request.parameters, &initial.1)?;
+    let circuit = sim.circuit.clone();
+    let dc = sim.x.clone();
+    let steps = std::iter::from_fn(|| {
+        (sim.time < stop).then(|| {
+            let (s, _) = sim.step(stop)?;
+            if !sim.circuit.same_devices(&circuit)
+                || sim.circuit.floating_jump.is_some()
+                || sim.circuit.active_spans().is_some()
+                || circuit.before_source_jump(s.start, s.end).is_some()
+                || s.last != sim.x
+            {
+                return Err(error(
+                    "EM/IR cannot differentiate a jump or invalid accepted state",
+                ));
+            }
+            Ok(s)
+        })
+    });
+    let stages = record(dc, stop, steps)?;
+    let (peak_ir_drop, objectives) = objectives(&stages, request, &stamps)?;
+    let mut columns: Vec<_> = objectives
+        .iter()
+        .map(|&obj| {
+            let mut col = Column::new(sim.x.len(), stamps.len());
+            if let Objective::Rms { index, wire, rms } = obj {
+                if wire.series.is_none() {
+                    // The explicit current term integrates to -RMS/R.
+                    col.derivatives[index] = -rms / wire.ohms;
+                }
+            }
+            col
+        })
+        .collect();
+    let work = reverse(
+        &c,
+        &initial,
+        &stages,
+        &stamps,
+        sim.config.osdi_workers,
+        &mut columns,
+        |j, k, col| objectives[j].seed(&stages[k], &mut col.rhs),
+    )?;
+
     let mut active = Vec::new();
     let mut wires = Vec::new();
-    for col in columns {
-        let gradient = Gradient::new(col.derivatives, request)?;
-        match col.objective {
+    for (obj, col) in objectives.into_iter().zip(columns) {
+        let gradient = Gradient::new(col.derivatives, request.parameters, request.top_k)?;
+        match obj {
             Objective::Drop {
                 node,
                 step,

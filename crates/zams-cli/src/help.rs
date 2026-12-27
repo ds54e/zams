@@ -8,6 +8,13 @@ pub(crate) const EMIR_PDN_HELP: &str =
                    Each explicit mode uses one solve worker. --threads also sets the budget
                    for checking the scaled infinity-norm residual. certified covers the solve only.";
 
+pub(crate) const EMIR_SENS: &str =
+    "  --sens           Rank original wires by adjoint impact on worst IR drop and peak |I|
+                   Linear RC from DC, no jumps. Use method=trbdf2 for interior peaks.
+                   With --self-heating, include the hottest steady or transient rise.
+                   --threads schedules independent adjoints, one worker per solve.
+  --thermal-sens   Shorthand for --self-heating --sens (also supports direct grids)";
+
 pub(crate) const RAW_ASCII_HELP: &str =
     "  --raw-ascii           Write ASCII Values instead of the default binary data. Requires --raw-out.";
 
