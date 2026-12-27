@@ -1,4 +1,7 @@
 //! Original-segment EM limits and Joule heating.
+#[path = "emir_pdn.rs"]
+mod pdn;
+
 use crate::{deck::LoadedDeck, json_number as num, quoted, Result};
 use std::io::Write as _;
 use std::sync::Arc;
@@ -614,10 +617,12 @@ impl Grid {
 
 fn analyze(
     flags: &Flags,
-    workers: usize,
+    budget: usize,
     unresolved: &mut usize,
     heating: Option<SelfHeating>,
 ) -> Result<(Status, String)> {
+    let pdn = pdn::Solver::select(flags)?;
+    let workers = pdn::solver_workers(flags, budget);
     let path = Path::new(
         flags
             .get("--netlist")
@@ -729,11 +734,14 @@ fn analyze(
         .iter()
         .map(|(r, (p, n))| (*p, *n, r.nominal_value))
         .collect();
-    if use_amg
+    if (use_amg || pdn.is_some())
         && edges
             .iter()
             .any(|(p, n, r)| p == n || !(r.is_finite() && *r > 0.))
     {
+        if pdn.is_some() {
+            return Err("--pdn-solver needs positive resistors with distinct ends".into());
+        }
         return Err(
             "AMG needs finite positive resistors with distinct ends. Check --parasitics".into(),
         );
@@ -777,7 +785,14 @@ fn analyze(
     let mut time_resolved = false;
     let mut dc = None;
     let mut grade_refined = false;
-    if let Some((_, stop)) = deck.tran {
+    if let Some(solver) = pdn {
+        let x = solver.solve(&deck, &c, budget, &mut out)?;
+        bounce = zams_solve::voltage(&x, ground).abs();
+        // With constant drives and DC initialization the whole trace is flat.
+        resolved = deck.tran.is_some();
+        time_resolved = resolved && pdn::resolved(&traces, &thresholds, &x, pad);
+        dc = Some(x);
+    } else if let Some((_, stop)) = deck.tran {
         crate::sim::noise::reject_unsupported(&deck, "emir")?;
         let mut config = deck.transient_config()?;
         config.osdi_workers = workers;
@@ -993,6 +1008,8 @@ fn analyze(
         }
         // gamma_dim measures a direct LU partition border.
         "null".to_owned()
+    } else if pdn.is_some() {
+        "null".to_owned()
     } else {
         gamma.to_string()
     };
@@ -1008,8 +1025,9 @@ fn analyze(
             (None, None, None, None)
         } else if let Some(x) = &dc {
             let (i, v) = trace.dc(x, pad);
-            uncertainty[idx][0] = trace.current_roundoff(x);
-            (Some(i), None, None, Some(v))
+            let magnitude = resolved.then_some(i.abs());
+            uncertainty[idx] = [trace.current_roundoff(x); 3];
+            (Some(i), magnitude, magnitude, Some(v))
         } else {
             let (i, rms) = trace.moments(deck.tran.unwrap().1);
             (Some(i), Some(rms), Some(trace.peak), Some(trace.drop_v))
@@ -1027,6 +1045,14 @@ fn analyze(
             for value in [avg, rms, peak, drop, dt].into_iter().flatten() {
                 amg_finite(value, "segment result")?;
             }
+        }
+        if pdn.is_some()
+            && [avg, drop, dt]
+                .into_iter()
+                .flatten()
+                .any(|v| !v.is_finite())
+        {
+            return Err(crate::Exit::Exec.error("--pdn-solver: non-finite segment result"));
         }
         let valid = (resolved || grade_refined)
             && drop.is_some_and(f64::is_finite)
@@ -1140,6 +1166,7 @@ pub(super) fn run(args: Vec<String>) -> Result<ExitCode> {
             "--tc1",
             "--threads",
             "--solver",
+            "--pdn-solver",
             "--self-heating",
             "--tcr",
             "--rth-ambient",
@@ -1168,6 +1195,7 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
   --osdi FILE      Load a trusted model library
   --threads N      Solver workers (default 20)
   --solver auto|direct|amg  Default auto. AMG uses grounded nodal RC, current sources and TR-BDF2
+{}
   --self-heating   Wire resistance feedback with --solver amg (1 nJ/K per transient wire)
                    violators lists zero-based segment indices in order of severity
                    converged covers the steady solve and all transient steps
@@ -1176,7 +1204,8 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
   --max-delta-t K  Limit on steady and transient rise (default 10)
   --reduction none Preserve original segments (only supported mode)
   --peak-basis refined  Grade observed nonlinear peaks without certifying time resolution
-  --json           Emit zams.result/2 with located segment checks"
+  --json           Emit zams.result/2 with located segment checks",
+            crate::help::EMIR_PDN_HELP
         )?;
         return Ok(ExitCode::SUCCESS);
     };
@@ -1191,10 +1220,14 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
     }
     flags.insert("--spef".into(), String::new());
     let heating = SelfHeating::parse(&flags)?;
-    let workers = crate::analysis::threads(&flags)?.min(20);
+    let budget = crate::analysis::threads(&flags)?.min(20);
+    let workers = pdn::solver_workers(&flags, budget);
+    if flags.contains_key("--pdn-solver") {
+        crate::outcome::report().threads = Some(workers);
+    }
     crate::outcome::phase(crate::Exit::Input);
     let mut unresolved = 0;
-    let result = analyze(&flags, workers, &mut unresolved, heating);
+    let result = analyze(&flags, budget, &mut unresolved, heating);
     let (status, payload) = result.unwrap_or_else(|e| {
         crate::outcome::report().record_error(e.as_ref());
         (

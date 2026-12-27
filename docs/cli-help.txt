@@ -501,6 +501,11 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
   --osdi FILE      Load a trusted model library
   --threads N      Solver workers (default 20)
   --solver auto|direct|amg  Default auto. AMG uses grounded nodal RC, current sources and TR-BDF2
+  --pdn-solver direct|amg|ldlt  PDN wire solver (default direct). Choose separately from --solver.
+                   AMG-PCG and LDLT require a grounded resistive grid with DC current sources
+                   and ground-referenced voltage pads. A .tran must stay at DC equilibrium.
+                   Each explicit mode uses one solve worker. --threads also sets the budget
+                   for checking the scaled infinity-norm residual. certified covers the solve only.
   --self-heating   Wire resistance feedback with --solver amg (1 nJ/K per transient wire)
                    violators lists zero-based segment indices in order of severity
                    converged covers the steady solve and all transient steps
