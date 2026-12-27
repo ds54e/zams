@@ -3,6 +3,7 @@
 pub mod adjoint;
 pub mod aging;
 pub mod analog_fom_adjoint;
+pub mod aging_adjoint;
 pub mod array_dormancy;
 #[doc(hidden)]
 pub mod benchmarks;
