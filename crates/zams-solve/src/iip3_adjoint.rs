@@ -1,11 +1,12 @@
 //! Single-level, per-tone intercepts and their coupled HB adjoints.
 //!
-//! The voltage SIN in the deck is a DC and phase template at the beat
+//! For [solve], the voltage SIN in the deck is a DC and phase template at the beat
 //! frequency. Its positive peak amplitude drives **each** of the two bins.
 //! Positive-frequency coefficients in [HarmonicBalance] are half phasors.
 //! Powers use peak²/(2 R), with fixed input and output reference impedances.
 //! Each side uses its adjacent carrier. These are finite-drive intercepts,
 //! without extrapolation to zero drive or an assumption of equal output gain.
+//! [Circuit::hb_imd3] uses two actual SIN sources and available input power.
 //!
 //! One sparse factorization of the full real HB Jacobian serves four real
 //! transpose solves. The power and intercept readouts are linear combinations
@@ -31,6 +32,13 @@ use zams_osdi::abi::ANALYSIS_TRAN;
 mod portable_sha;
 
 const RESIDUAL_LIMIT: f64 = 1e-12;
+
+pub(crate) fn check_residual(worst: f64) -> Result<f64> {
+    if !worst.is_finite() || worst > RESIDUAL_LIMIT {
+        return Err(error(format!("unconverged two-tone HB residual {worst:e}")));
+    }
+    Ok(worst)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Iip3Config<'a> {
@@ -61,6 +69,23 @@ pub struct Metrics {
 }
 
 impl Metrics {
+    pub(crate) fn from_peaks(
+        peaks: [f64; 4],
+        residual_inf: f64,
+        input_peak: f64,
+        input_ohm: f64,
+        load_ohm: f64,
+    ) -> Result<Self> {
+        if !resolved_im3(peaks, residual_inf) {
+            return Err(error("unresolved two-tone IM3 product"));
+        }
+        Self::new(
+            peaks,
+            peaks.map(|v| dbm(v, load_ohm)),
+            dbm(input_peak, input_ohm),
+        )
+    }
+
     // The intercepts are affine in dBm, so the same expression applies
     // both to values and to their directional derivatives.
     fn new([a, b, lo, hi]: [f64; 4], [fa, fb, pl, pu]: [f64; 4], input_dbm: f64) -> Result<Self> {
@@ -108,6 +133,24 @@ fn resolved_im3([a, b, lo, hi]: [f64; 4], residual_inf: f64) -> bool {
     [(lo, a), (hi, b)]
         .into_iter()
         .all(|(im3, fund)| im3 > floor && im3 > 1e-12 * fund)
+}
+
+/// Finite-drive intercepts on independent phase axes, ordered by increasing
+/// carrier frequency. The higher tone is muted for the blocker reference.
+#[derive(Debug)]
+pub struct QpIip3Report {
+    pub orbit: crate::QpHarmonicBalance,
+    pub unblocked: HarmonicBalance,
+    pub metrics: Metrics,
+    /// Largest retained |F + jωQ - drive| on the shifted verification grid
+    /// (KCL in A, KVL in V), including the refinement solves.
+    pub residual_inf: f64,
+    /// Maximum absolute IM3 level change on order and grid refinement.
+    pub im3_drift_db: [f64; 2],
+    /// Difference product relative to the lower carrier, if resolved.
+    pub im2_diff_dbc: Option<f64>,
+    /// Change in lower carrier gain due to the higher tone (loss < 0).
+    pub blocker_gain_db: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -412,10 +455,7 @@ impl Grid {
                 worst = worst.max(r.abs());
             }
         }
-        if worst > RESIDUAL_LIMIT {
-            return Err(error(format!("unconverged two-tone HB residual {worst:e}")));
-        }
-        Ok(worst)
+        check_residual(worst)
     }
 
     fn jacobian(&self, c: &Circuit, states: &[Vec<f64>]) -> Result<Matrix> {
@@ -664,17 +704,15 @@ pub fn solve(
     let grid = Grid::new(&orbit);
     let states = orbit.phase_states();
     let residual_inf = grid.residual(&c, &states, source, config.tones, drive.unit * drive.peak)?;
-    if !resolved_im3(peaks, residual_inf)
-        || result.im3_lo_dbc.is_none()
-        || result.im3_hi_dbc.is_none()
-        || !c.traits().nonlinear()
-    {
+    if result.im3_lo_dbc.is_none() || result.im3_hi_dbc.is_none() || !c.traits().nonlinear() {
         return Err(error("unresolved two-tone IM3 product"));
     }
-    let metrics = Metrics::new(
+    let metrics = Metrics::from_peaks(
         peaks,
-        peaks.map(|v| dbm(v, config.load_ohm)),
-        dbm(drive.peak, config.input_ohm),
+        residual_inf,
+        drive.peak,
+        config.input_ohm,
+        config.load_ohm,
     )?;
 
     let jacobian = grid.jacobian(&c, &states)?;

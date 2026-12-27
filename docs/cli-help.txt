@@ -912,6 +912,17 @@ Solve harmonic balance for --probe V(p[,n]) or I(branch), or use --sp with RF po
   --tones F1,F2   Two-tone spectrum on the |k1|+|k2| <= K lattice (default K=5).
                   --fund F1 --fund2 F2 is equivalent. An HB card may supply F1 and K (capped at 7 for two tones).
                   Report signed frequency and cosine-referenced peak phasors.
+  --imd3          With two tones and --probe V(p[,n]), report lower and upper IM3,
+                  gain and per-tone finite-drive IIP3/OIP3. Use one undamped SIN
+                  voltage source per tone, equal peak volts, and a positive lower
+                  product. Requires K >= 3 or both box limits >= 2.
+  --rs OHM --rl OHM  IMD3 power references only (default 50 each). Include actual
+                  source and load impedances in the deck. Input power is the
+                  available peak^2/(8*Rs), output power is probe peak^2/(2*Rl).
+                  Check retained residual <= 1e-12 and IM3 drift <= 0.1 dB at K+2
+                  and doubled grid density. Blocker gain change and difference IM2
+                  refer to the lower carrier. Unresolved IM2 is empty (JSON null).
+                  Threads split across deck points, then grids, with one worker per solve.
   --harmonics K   Highest single-tone harmonic, 1 through 31 (default 9 without a card).
   --harmonics K1,K2  Two-tone box with |k1| <= K1 and |k2| <= K2.
 SPICE .hb FUND K and Spectre hb fund=F harms=K select the analysis grid.

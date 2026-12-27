@@ -299,6 +299,7 @@ pub(crate) fn parse_flags_with_inputs(
                     | "--sweep"
                     | "--sp"
                     | "--spectrum"
+                    | "--imd3"
                     | "--high-sigma"
                     | "--auto-stop"
                     | "--scaled-sigma"

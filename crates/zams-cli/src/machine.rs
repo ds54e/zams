@@ -480,6 +480,18 @@ fn unit(label: &str) -> String {
     };
     quoted(unit)
 }
+
+fn imd3_unit(label: &str) -> String {
+    quoted(match label {
+        "im3_hz" => "Hz",
+        "fund_v" | "im3_v" => "V",
+        "fund_dbm" | "im3_dbm" => "dBm",
+        "im3_dbc" | "worst_im3_dbc" | "im2_diff_dbc" => "dBc",
+        "im3_drift_db" => "dB",
+        _ => return unit(label),
+    })
+}
+
 fn table(
     columns: &str,
     rows: &str,
@@ -488,10 +500,23 @@ fn table(
     report: &Outcome,
     stream_count: Option<usize>,
 ) -> Result<String> {
+    use crate::analysis::hb::IMD3_COLUMNS;
     let names = Json::new(columns, "columns").array(|j| j.string())?;
+    // Sweep coordinates precede the readout. Keep their units and those of
+    // other tables (including rf --ip3's im3_hz) independent of hb --imd3.
+    let start = names.len().saturating_sub(IMD3_COLUMNS.len());
+    let imd3 = names[start..] == IMD3_COLUMNS;
     let cols = names
         .iter()
-        .map(|s| format!(r#"{{"name":{},"unit":{}}}"#, quoted(s), unit(s)))
+        .enumerate()
+        .map(|(i, s)| {
+            let u = if imd3 && i >= start {
+                imd3_unit(s)
+            } else {
+                unit(s)
+            };
+            format!(r#"{{"name":{},"unit":{u}}}"#, quoted(s))
+        })
         .collect::<Vec<_>>()
         .join(",");
     let rows = array(rows)?;
@@ -906,6 +931,15 @@ fn explicit_units_do_not_guess_parameter_suffixes() {
         ("real_rad_s", Some("rad/s")),
         ("v(out)_count", None),
         ("gain_s", None),
+        ("im3_hz", None),
+        ("fund_v", None),
+        ("im3_v", None),
+        ("fund_dbm", None),
+        ("im3_dbm", None),
+        ("im3_dbc", None),
+        ("worst_im3_dbc", None),
+        ("im2_diff_dbc", None),
+        ("im3_drift_db", None),
         ("v(x.out)", Some("V")),
         ("temp", Some("degC")),
         ("f0_hz", Some("Hz")),

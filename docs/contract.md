@@ -83,7 +83,7 @@ errors are returned in the stream and EOF ends it without a summary.
 | Field | How to read it |
 | --- | --- |
 | `schema`, `command`, `status`, `exit_code` | Check the schema and compare the integer code with the process exit. |
-| `provenance` | Package version and solver worker count. MC uses one solver worker per independent trial. DWR audits set `threads` to null so the full report can be compared byte for byte across worker counts. For other modes exclude provenance when comparing thread counts. |
+| `provenance` | Package version and solver worker count. MC uses one solver worker per independent trial and `hb --imd3` uses one per independent grid. DWR audits set `threads` to null so the full report can be compared byte for byte across worker counts. For other modes exclude provenance when comparing thread counts. |
 | `summary` | Command-specific counts, observations and details, such as `cases` for check. |
 | `runs` | Analysis, zero-based index, coordinates, metrics and optional table. |
 | `checks` | Individual verdicts with a binding flag. An unavailable value or margin is null. |

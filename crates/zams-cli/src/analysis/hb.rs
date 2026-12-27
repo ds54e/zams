@@ -16,12 +16,14 @@ pub(crate) use autonomous::period_estimate;
 use conversion::Orbit;
 use std::io::Write as _;
 use std::path::Path;
+pub(crate) use summary::IMD3_COLUMNS;
 use zams_solve::{Circuit, Complex64, HarmonicBalance, HbKrylov, Node, XfSource, GROUND};
 
 pub(super) const FLAGS: &[&str] = &[
     "-o",
     "--drive-amplitudes",
     "--drive-source",
+    "--imd3",
     "--hb-precond",
     "--sp",
     "--load-pull",
@@ -44,6 +46,8 @@ pub(super) const FLAGS: &[&str] = &[
     "--resonator",
     "--tones",
     "--fund2",
+    "--rs",
+    "--rl",
     "--harmonics",
     "--pac",
     "--pxf",
@@ -142,6 +146,17 @@ pub(super) const HELP: &str = "Solve harmonic balance for --probe V(p[,n]) or I(
   --tones F1,F2   Two-tone spectrum on the |k1|+|k2| <= K lattice (default K=5).
                   --fund F1 --fund2 F2 is equivalent. An HB card may supply F1 and K (capped at 7 for two tones).
                   Report signed frequency and cosine-referenced peak phasors.
+  --imd3          With two tones and --probe V(p[,n]), report lower and upper IM3,
+                  gain and per-tone finite-drive IIP3/OIP3. Use one undamped SIN
+                  voltage source per tone, equal peak volts, and a positive lower
+                  product. Requires K >= 3 or both box limits >= 2.
+  --rs OHM --rl OHM  IMD3 power references only (default 50 each). Include actual
+                  source and load impedances in the deck. Input power is the
+                  available peak^2/(8*Rs), output power is probe peak^2/(2*Rl).
+                  Check retained residual <= 1e-12 and IM3 drift <= 0.1 dB at K+2
+                  and doubled grid density. Blocker gain change and difference IM2
+                  refer to the lower carrier. Unresolved IM2 is empty (JSON null).
+                  Threads split across deck points, then grids, with one worker per solve.
   --harmonics K   Highest single-tone harmonic, 1 through 31 (default 9 without a card).
   --harmonics K1,K2  Two-tone box with |k1| <= K1 and |k2| <= K2.
 SPICE .hb FUND K and Spectre hb fund=F harms=K select the analysis grid.
@@ -463,6 +478,34 @@ fn driven_stable() {
     ));
 }
 
+fn imd3_references(flags: &Flags, auto: bool, qp: bool) -> Result<Option<(f64, f64)>> {
+    let imd3 = flags.contains_key("--imd3");
+    let references = flags.contains_key("--rs") || flags.contains_key("--rl");
+    if auto && (imd3 || references) {
+        return Err(Usage.error("--imd3, --rs and --rl require driven two-tone HB"));
+    }
+    if !imd3 {
+        if references {
+            return Err(Usage.error("--rs and --rl require --imd3 for driven HB"));
+        }
+        return Ok(None);
+    }
+    if !qp {
+        return Err(Usage.error("--imd3 requires --tones F1,F2 or a two-tone HB grid"));
+    }
+    let impedance = |key| -> Result<f64> {
+        let Some(value) = flags.get(key) else {
+            return Ok(50.);
+        };
+        let value = crate::number(key, value).map_err(crate::usage_error)?;
+        if value <= 0. {
+            return Err(Usage.error(format!("{key} must be positive")));
+        }
+        Ok(value)
+    };
+    Ok(Some((impedance("--rs")?, impedance("--rl")?)))
+}
+
 pub(super) fn run(
     deck: &LoadedDeck,
     flags: &Flags,
@@ -479,17 +522,21 @@ pub(super) fn run(
 
 fn analyze(deck: &LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) -> Result<()> {
     let amplitudes = drive_amplitudes(flags)?;
-    let mut modes = ["--spectrum", "--pac", "--pxf", "--pnoise", "--sp"]
+    let mut modes = ["--spectrum", "--imd3", "--pac", "--pxf", "--pnoise", "--sp"]
         .into_iter()
         .filter(|m| flags.contains_key(*m));
     let mode = modes.next();
     if modes.next().is_some() {
+        if flags.contains_key("--imd3") {
+            return Err(Usage.error("--imd3 cannot be combined with another HB readout"));
+        }
         return Err("choose either --spectrum or --pac, --pxf, --pnoise, --sp exclusively".into());
     }
     let mode = if flags.contains_key("--sens") {
         match mode {
             None => Some("--sens"),
             Some("--pnoise") => mode,
+            Some("--imd3") => return Err(Usage.error("--imd3 cannot be combined with --sens")),
             _ => return Err("--sens can be used alone or with autonomous --pnoise".into()),
         }
     } else {
@@ -503,6 +550,8 @@ fn analyze(deck: &LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) 
     }
     let qp =
         flags.contains_key("--tones") || flags.contains_key("--fund2") || deck.rf.fund2.is_some();
+    let auto = flags.contains_key("--autonomous") || deck.rf.hb_autonomous;
+    let imd3 = imd3_references(flags, auto, qp)?;
     let summary = summary::requested(flags)?;
     if summary && (qp || mode.is_some_and(|m| m != "--spectrum")) {
         return Err("--report summary requires a single-tone HB spectrum".into());
@@ -545,7 +594,6 @@ fn analyze(deck: &LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) 
     if qp && card.is_none() && !flags.contains_key(mode) && matches!(mode, "--pac" | "--pxf") {
         return Err("use a qpac or qpxf readout with two-tone HB".into());
     }
-    let auto = flags.contains_key("--autonomous") || deck.rf.hb_autonomous;
     if amplitudes.is_some() && (auto || qp || mode != "--spectrum") {
         return Err(
             "--drive-amplitudes requires driven single-tone HB without other readouts".into(),
@@ -561,7 +609,7 @@ fn analyze(deck: &LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) 
         HbKrylov::Standard => mode != "--sp" && table.json && table.orbit_cache.is_none(),
         HbKrylov::GcroDr { .. } => true,
     });
-    table.stable_orbit = !auto;
+    table.stable_orbit = !auto && imd3.is_none();
     if !auto && (flags.contains_key("--fund-band") || flags.contains_key("--resonator")) {
         return Err("--fund-band and --resonator require autonomous HB".into());
     }
@@ -683,7 +731,7 @@ fn analyze(deck: &LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) 
     if flags.contains_key("--top-k") {
         return Err("--top-k requires HB PNoise".into());
     }
-    if matches!(mode, "--spectrum" | "--sens")
+    if matches!(mode, "--spectrum" | "--imd3" | "--sens")
         && (super::lti::sweep_override(flags)
             || ["--frequency", "--source", "--sideband"]
                 .iter()
@@ -699,8 +747,24 @@ fn analyze(deck: &LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) 
     circuit.set_osdi_workers(workers);
     let orbit = if qp {
         let (first, second) = tones(deck, flags)?;
+        let lattice = qp_lattice(deck, flags)?;
+        if let Some((rs, rl)) = imd3 {
+            if !matches!(signal.probe, super::Probe::Voltage(_)) {
+                return Err(Usage.error("--imd3 requires a voltage --probe"));
+            }
+            let report = circuit
+                .hb_imd3([first, second], lattice, (p, n), rs, rl)
+                .map_err(driven_error)?;
+            let resistances = deck.resistances(&circuit)?;
+            resistances.check_qp(&report.orbit)?;
+            resistances.check_hb(&report.unblocked)?;
+            summary::imd3(table, &label, &report)?;
+            table.stable_orbit = true;
+            driven_stable();
+            return Ok(());
+        }
         let quasiperiodic = circuit
-            .harmonic_balance_qp(first, second, qp_lattice(deck, flags)?)
+            .harmonic_balance_qp(first, second, lattice)
             .map_err(driven_error)?;
         deck.resistances(&circuit)?.check_qp(&quasiperiodic)?;
         if mode == "--spectrum" {

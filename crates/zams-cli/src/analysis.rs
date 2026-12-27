@@ -976,8 +976,10 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     }
     let budget = threads(&flags)?;
     if crate::outcome::json() {
-        // MC parallelizes trials, each with a single solver worker.
-        crate::outcome::report().threads = Some(if command == "mc" { 1 } else { budget });
+        // MC distributes trials and IMD3 distributes refinement grids.
+        // Both use one solver worker per independent solve.
+        let independent = command == "mc" || (command == "hb" && flags.contains_key("--imd3"));
+        crate::outcome::report().threads = Some(if independent { 1 } else { budget });
     }
     if command == "op" {
         flags.insert("info command".into(), "op".into());
@@ -1012,7 +1014,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     // the meters available for noise and hide them in the PXF source table.
     let possible_hb_noise = command == "hb"
         && (!flags.contains_key("--sens") || flags.contains_key("--pnoise"))
-        && !["--spectrum", "--pac", "--pxf", "--sp"]
+        && !["--spectrum", "--imd3", "--pac", "--pxf", "--sp"]
             .iter()
             .any(|k| flags.contains_key(*k));
     let transient_sens = command == "sens" && sens::validate_flags(&flags)?;
