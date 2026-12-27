@@ -78,6 +78,7 @@ pub mod ldo_adjoint;
 pub mod linear;
 mod lumped;
 pub mod mfmc;
+pub mod minimax_pvt_adjoint;
 pub mod mlmc_yield;
 pub mod multirate;
 mod netlist;
@@ -128,6 +129,7 @@ pub mod tral;
 pub mod tree_fork;
 pub mod vams;
 pub mod watch_abort;
+pub mod wcd_adjoint;
 pub mod wide_touchstone;
 pub mod window;
 

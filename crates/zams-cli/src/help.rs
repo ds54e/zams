@@ -47,7 +47,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "study",
         "Run corners, Monte Carlo campaigns or multi-test studies",
     ),
-    ("opt", "Optimize SPICE parameters with adjoint gradients"),
+    (
+        "opt",
+        "Optimize SPICE parameters with adjoint gradients, WCD or minimax PVT",
+    ),
     ("check", "Check golden waveforms and determinism"),
     ("compat", "Check SPICE and Spectre dialect compatibility"),
     (

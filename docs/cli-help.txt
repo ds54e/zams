@@ -41,7 +41,7 @@ Variation:
   mc         Run seeded Monte Carlo trials
   mismatch   Estimate mismatch for dc, ac, tran, stb or hb
   study      Run corners, Monte Carlo campaigns or multi-test studies
-  opt        Optimize SPICE parameters with adjoint gradients
+  opt        Optimize SPICE parameters with adjoint gradients, WCD or minimax PVT
 
 Diagnostics:
   check      Check golden waveforms and determinism
@@ -1114,8 +1114,21 @@ Optimize one or more .param values using DC or terminal transient adjoints.
   --method dbo|sqp|pvt  Explore then refine (default dbo), run local SQP,
                         or maximize a .tran voltage margin over .step/.temp
                         corners with .param vdd. For pvt use voltage limits only.
-  --sigma N             Maximize reliability index beta and check beta >= N.
-                        Give limits only and append :STDDEV to varying parameters.
+  --sigma N             Check beta >= N. With dbo or sqp, maximize beta using
+                        limits only and append :STDDEV to varying parameters.
+  --mode wcd            Center DC limits such as 'v(out)>=0.4;v(out)<=0.6'.
+                        Maximize the minimum signed distance in sigma. Use
+                        --sigma 6 for a six-sigma check (default threshold 0).
+  --process P,Q,...     WCD process parameters with means from the deck.
+                        Keep them distinct from --param. Each root must drive
+                        primitive values affinely with the other roots fixed.
+  --covariance MATRIX   Positive definite covariance in --process order and
+                        physical units, e.g. '4,1;1,9'. Both flags are required.
+  --mode minimax-pvt    Minimize the worst DC objective over .step/.temp
+                        corners. Enforce all limits and require a KKT certificate.
+  --corners GRID        Add minimax axes, e.g. 'p=0.9,1.1;vdd=1,1.2;temp=-40,85'.
+                        Use .param names and temp in Celsius.
+  Use --mode without --method or :STDDEV. Both modes require DC decks.
   --budget N            At most N design evaluations, including backtracks.
   --threads auto|N      Workers for independent tasks (1 through 256, default 20).
   --json                Report parameters, responses, margins and convergence.

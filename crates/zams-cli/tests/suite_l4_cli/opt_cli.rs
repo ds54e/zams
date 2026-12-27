@@ -507,3 +507,362 @@ fn pvt_reserves_vdd_even_without_a_supply_sweep() {
     assert_eq!(error["code"].string(), "USAGE");
     assert!(error["message"].string().contains("corner parameter vdd"));
 }
+
+const WCD_DECK: &str = "* divider with correlated resistance factors
+.param size=1.12 top=1 bot=1
+Vdd rail 0 1
+Rtop rail out {1k*size*top}
+Rbot out 0 {1k*bot}
+.op
+.end
+";
+const WCD_ARGS: &[&str] = &[
+    "opt",
+    "case.sp",
+    "--mode",
+    "wcd",
+    "--param",
+    "size=0.6:1.4",
+    "--objective",
+    "v(out)>=0.46;v(out)<=0.54",
+    "--sigma",
+    "6",
+    "--process",
+    "top,bot",
+    "--covariance",
+    "4e-4,2e-4;2e-4,4e-4",
+];
+
+#[test]
+fn wcd_centers_correlated_divider_and_replays_both_certified_boundaries() {
+    let b = Case::new(WCD_DECK);
+    let run = |n| b.run(&[WCD_ARGS, &["--threads", n, "--json"]].concat(), 0);
+    let raw = run("1");
+    assert_eq!(raw, run("4"));
+    let doc = parse(&raw);
+    assert_eq!(doc["status"].string(), "PASS");
+    let s = &doc["summary"];
+    assert_eq!(s["mode"].string(), "wcd");
+    assert_eq!(s["gradient_provenance"].string(), "dc_adjoint");
+    assert_eq!(s["adjoint_engine"].string(), "Circuit::dc_sensitivity");
+    assert!(matches!(s["converged"], Json::True), "{raw}");
+    let size = s["parameters"]["size"].number();
+    let start = s["initial_min_beta_sigma"].number();
+    let beta = s["min_beta_sigma"].number();
+    assert!(beta > start && beta > 6. && start < 6., "{raw}");
+    assert!((size - 1.).abs() < 1e-9);
+    assert!(s["min_tangent_curvature"].number() > 0.);
+    assert_eq!(s["objective"].number(), beta);
+    assert_eq!(s["initial_objective"].number(), start);
+    assert_eq!(s["constraint_margins"]["beta>=6"].number(), beta - 6.);
+    // The limit at V is the plane (1-V)*bot - V*size*top = 0.
+    // Its variance includes the off-diagonal covariance twice.
+    let distance = |v: f64, size: f64| {
+        let (a, b) = (v * size, 1. - v);
+        (b - a).abs() / (0.0004 * (a * a + b * b - a * b)).sqrt()
+    };
+    assert!((start - distance(0.46, 1.12)).abs() < 1e-8);
+    assert_eq!(s["wcp"].array().len(), 2);
+    for (p, v) in s["wcp"].array().iter().zip([0.46, 0.54]) {
+        let d = p["beta_sigma"].number();
+        assert!((d - distance(v, size)).abs() < 1e-8);
+        assert!((p["u"].at(0).hypot(p["u"].at(1)) - d).abs() < 1e-10);
+        assert!(p["kkt_residual"].number() <= 1e-10);
+        assert!(p["g"].number().abs() <= 1e-12);
+        assert!((p["min_tangent_curvature"].number() - 1.).abs() < 1e-7);
+        let slope = (distance(v, size + 1e-6) - distance(v, size - 1e-6)) / 2e-6;
+        assert!((p["gradient"]["size"].number() - slope).abs() < 1e-6);
+        let [replay, _] = b.dc(&[
+            "--set",
+            &format!("size={size}"),
+            "--set",
+            &format!("top={}", p["s"]["top"].number()),
+            "--set",
+            &format!("bot={}", p["s"]["bot"].number()),
+        ]);
+        assert!((v - replay).abs() < 1e-10);
+    }
+    let text = b.run(WCD_ARGS, 0);
+    assert_eq!(text.matches("wcp ").count(), 2);
+    assert!(text.contains("min_tangent_curvature=") && text.contains("param size="));
+    println!("WCD {start} -> {beta} sigma, size={size}, 1T = 4T");
+}
+
+const MINIMAX_DECK: &str = "* process and temperature dependent divider
+.param size=1.45 p=1 vdd=1
+.step param p list 0.9 1 1.1
+.step param vdd list 0.9 1 1.1
+.temp -40 25 90
+Vdd rail 0 {vdd}
+Rtop rail out {1k*size*p*(1+0.001*(temp-25))}
+Rbot out 0 1k
+.op
+.end
+";
+const MINIMAX_ARGS: &[&str] = &[
+    "opt",
+    "case.sp",
+    "--mode",
+    "minimax-pvt",
+    "--param",
+    "size=0.5:1.6",
+    "--objective",
+    "v(out)=0.5;v(out)>=0.2;i(vdd)>=-2m",
+];
+
+#[test]
+fn minimax_pvt_certifies_competing_extrema_on_all_27_dc_corners() {
+    let b = Case::new(MINIMAX_DECK);
+    let run = |n| b.run(&[MINIMAX_ARGS, &["--threads", n, "--json"]].concat(), 0);
+    let raw = run("1");
+    assert_eq!(raw, run("4"));
+    let doc = parse(&raw);
+    assert_eq!(doc["status"].string(), "PASS");
+    let s = &doc["summary"];
+    assert_eq!(s["mode"].string(), "minimax-pvt");
+    assert_eq!(s["adjoint_engine"].string(), "Circuit::dc_design");
+    assert!(matches!(s["converged"], Json::True));
+    let size = s["parameters"]["size"].number();
+    let start = s["initial_objective"].number();
+    let worst = s["objective"].number();
+    assert!(worst < start, "{raw}");
+    assert_eq!(s["corners_total"].number(), 27.);
+    assert_eq!(s["corners"].array().len(), 27);
+    let active = &s["active_objective_corners"];
+    assert_eq!(active.array().len(), 2, "{raw}");
+    assert_eq!([active.at(0), active.at(1)], [6., 20.]);
+    let mut baseline = 0_f64;
+    let mut primal = 0_f64;
+    let mut stationarity = 0.;
+    let mut total = 0.;
+    let mut min_v = f64::INFINITY;
+    for (i, row) in s["corners"].array().iter().enumerate() {
+        let coords = &row["coordinates"];
+        let p = [0.9, 1., 1.1][i / 9];
+        let rail = [0.9, 1., 1.1][(i / 3) % 3];
+        let temp = [-40., 25., 90.][i % 3];
+        assert_eq!(coords["p"].number(), p);
+        assert_eq!(coords["vdd"].number(), rail);
+        assert_eq!(coords["temp"].number(), temp);
+        let factor = p * (1. + 0.001 * (temp - 25.));
+        let v = rail / (1. + size * factor);
+        min_v = min_v.min(v);
+        let cost = (v - 0.5).powi(2);
+        baseline = baseline.max((rail / (1. + 1.45 * factor) - 0.5).powi(2));
+        primal = primal.max(cost);
+        assert!((row["objective"].number() - cost).abs() < 1e-12);
+        let weight = row["lambda"].number();
+        assert_eq!(weight > 0., matches!(i, 6 | 20));
+        total += weight;
+        stationarity -= weight * 2. * (v - 0.5) * rail * factor / (1. + size * factor).powi(2);
+    }
+    assert!((total - 1.).abs() < 1e-10);
+    assert!(stationarity.abs() <= 1e-7);
+    assert!((start - baseline).abs() < 1e-12 && (worst - primal).abs() < 1e-12);
+    assert!((s["constraint_margins"]["v(out)>=0.2"].number() - (min_v - 0.2)).abs() < 1e-12);
+    assert!(s["kkt_stationarity_residual"].number() <= 1e-7);
+    assert!(s["complementarity_residual"].number() <= 1e-9);
+    assert_eq!(s["max_constraint_violation"].number(), 0.);
+    let full = 27. * (1. + s["iterations"].number());
+    let saved = 1. - s["adjoint_evals"].number() / full;
+    assert!(saved > 0.5 && s["adjoint_pruning_ratio"].number() == saved);
+    assert_eq!(s["corner_evals"].number(), 27. * s["evaluations"].number());
+    // The same Cartesian product supplied on the command line has the
+    // same ordered corner report and canonical optimization digest.
+    let nominal = MINIMAX_DECK
+        .lines()
+        .filter(|s| !s.starts_with(".step") && !s.starts_with(".temp"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let inline = Case::new(&nominal).run(
+        &[
+            MINIMAX_ARGS,
+            &[
+                "--corners",
+                "p=0.9,1,1.1;vdd=0.9,1,1.1;temp=-40,25,90",
+                "--json",
+            ],
+        ]
+        .concat(),
+        0,
+    );
+    assert_eq!(
+        parse(&inline)["summary"]["sha256"].string(),
+        s["sha256"].string()
+    );
+    let text = b.run(MINIMAX_ARGS, 0);
+    assert!(text.contains("active corner[6]") && text.contains("active corner[20]"));
+    assert!(text.contains("kkt_stationarity_residual=") && text.contains("adjoint_pruning_ratio="));
+    println!("27 PVT corners, worst {start} -> {worst}, KKT {stationarity:e}, pruned {saved:.2}, 1T = 4T");
+}
+
+#[test]
+fn robust_opt_rejects_bad_covariance_empty_corners_and_conflicting_flags() {
+    let b = Case::new(WCD_DECK);
+    let wcd = &WCD_ARGS[..WCD_ARGS.len() - 1];
+    let no_matrix = &wcd[..wcd.len() - 1];
+    let no_process = &no_matrix[..no_matrix.len() - 2];
+    for (args, reason) in [
+        ([wcd, &["1,2;2,1"]].concat(), "positive definite"),
+        ([wcd, &["1,0;0.1,1"]].concat(), "asymmetric"),
+        ([wcd, &["1,0;0"]].concat(), "covariance"),
+        ([wcd, &["1,0;0,NaN"]].concat(), "covariance"),
+        (no_matrix.to_vec(), "--covariance"),
+        (no_process.to_vec(), "--process"),
+        (
+            [
+                no_process,
+                &["--process", "top,TOP", "--covariance", "1,0;0,1"],
+            ]
+            .concat(),
+            "repeated",
+        ),
+        (
+            [no_process, &["--process", "size", "--covariance", "1"]].concat(),
+            "distinct",
+        ),
+        ([WCD_ARGS, &["--method", "sqp"]].concat(), "--method"),
+        (MINIMAX_ARGS.to_vec(), "requires corners"),
+        ([MINIMAX_ARGS, &["--corners", "typo=1,2"]].concat(), "typo"),
+        (
+            [MINIMAX_ARGS, &["--corners", "temp=-300,0"]].concat(),
+            "temperature",
+        ),
+        (
+            [MINIMAX_ARGS, &["--corners", "top=1,2;TOP=0.9"]].concat(),
+            "duplicate",
+        ),
+        (
+            [MINIMAX_ARGS, &["--corners", "temp="]].concat(),
+            "--corners",
+        ),
+        (
+            [MINIMAX_ARGS, &["--corners", "size=0.9,1.1"]].concat(),
+            "swept parameter",
+        ),
+        ([MINIMAX_ARGS, &["--sigma", "6"]].concat(), "--sigma"),
+    ] {
+        let raw = b.run(&[args, vec!["--json"]].concat(), 2);
+        let doc = parse(&raw);
+        let diag = &doc["diagnostics"].array()[0];
+        assert_eq!(diag["code"].string(), "USAGE");
+        assert!(diag["message"].string().contains(reason), "{raw}");
+    }
+    let raw = b.run(&[WCD_ARGS, &["--budget", "1", "--json"]].concat(), 1);
+    let doc = parse(&raw);
+    assert_eq!(doc["status"].string(), "FAIL");
+    assert_eq!(doc["summary"]["evaluations"].number(), 1.);
+    assert!(matches!(doc["summary"]["converged"], Json::False));
+    let raw =
+        Case::new(MINIMAX_DECK).run(&[MINIMAX_ARGS, &["--budget", "1", "--json"]].concat(), 4);
+    assert!(parse(&raw)["diagnostics"].array()[0]["message"]
+        .string()
+        .contains("budget"));
+}
+
+#[test]
+fn wcd_curvature_matches_the_divider_with_correlated_supply_and_load() {
+    let b = Case::new(
+        "* source and load variation
+.param scale=1.15 supply=1 load=1
+Vdd rail 0 {supply}
+Rtop rail out {scale*1k}
+Rbot out 0 {1k*load}
+.op
+.end
+",
+    );
+    let run = |n| {
+        b.run(
+            &[
+                "opt",
+                "case.sp",
+                "--mode",
+                "wcd",
+                "--param",
+                "scale=0.7:1.4",
+                "--objective",
+                "v(out)>=0.44;v(out)<=0.56",
+                "--sigma",
+                "6",
+                "--process",
+                "supply,load",
+                "--covariance",
+                "1e-4,-2e-5;-2e-5,1e-4",
+                "--threads",
+                n,
+                "--json",
+            ],
+            0,
+        )
+    };
+    let raw = run("1");
+    assert_eq!(raw, run("4"));
+    let doc = parse(&raw);
+    let s = &doc["summary"];
+    assert!(s["initial_min_beta_sigma"].number() < 6. && s["min_beta_sigma"].number() > 6.);
+    assert_eq!(s["wcp"].array().len(), 2);
+    for (p, (v, sign)) in s["wcp"].array().iter().zip([(0.44, -1.), (0.56, 1.)]) {
+        // On the boundary q = supply*load - v*(scale+load) = 0 the
+        // positive divider denominator cancels from the curvature.
+        // Rotate L' grad(q) by 90 degrees, then map the unit tangent
+        // back with L. The only nonzero Hessian entries are cross terms.
+        let supply = p["s"]["supply"].number();
+        let load = p["s"]["load"].number();
+        let l22 = 0.000096_f64.sqrt();
+        let a = 0.01 * load - 0.002 * (supply - v);
+        let b = l22 * (supply - v);
+        let norm = a.hypot(b);
+        let ds = -0.01 * b / norm;
+        let dl = (0.002 * b + l22 * a) / norm;
+        let expected = 1. - sign * p["beta_sigma"].number() * 2. * ds * dl / norm;
+        assert!((expected - p["min_tangent_curvature"].number()).abs() < 1e-7);
+    }
+    assert!((0.89..0.90).contains(&s["min_tangent_curvature"].number()));
+}
+
+#[test]
+fn minimax_pvt_separates_a_binding_limit_from_the_worst_objective_and_counts_backtracks() {
+    let b = Case::new(
+        "* constrained summer
+.param x=0.1 vdd=1
+Vx in 0 {x}
+Vdd supply 0 {vdd}
+R1 in out 1k
+R2 supply out 1k
+.op
+.end
+",
+    );
+    let args = [
+        "opt",
+        "case.sp",
+        "--mode",
+        "minimax-pvt",
+        "--corners",
+        "vdd=0.9,1.1",
+        "--param",
+        "x=0:1",
+        "--objective",
+        "v(out)=0.9;v(out)<=0.75",
+        "--json",
+    ];
+    let doc = parse(&b.run(&args, 0));
+    let s = &doc["summary"];
+    // The high rail limits x to 0.4 V. The low rail sets the worst
+    // squared error (0.65 - 0.9)^2 even though its limit is slack.
+    assert!((s["parameters"]["x"].number() - 0.4).abs() < 1e-9);
+    assert!((s["objective"].number() - 0.0625).abs() < 1e-9);
+    assert_eq!(s["active_objective_corners"].array().len(), 1);
+    assert_eq!(s["active_objective_corners"].at(0), 0.);
+    assert!(s["constraint_margins"]["v(out)<=0.75"].number().abs() < 1e-9);
+    let linearizations = 1. + s["iterations"].number();
+    assert!(s["evaluations"].number() > linearizations);
+    let capped = b.run(
+        &[&args[..], &["--budget", &linearizations.to_string()]].concat(),
+        4,
+    );
+    assert!(parse(&capped)["diagnostics"].array()[0]["message"]
+        .string()
+        .contains("budget"));
+}

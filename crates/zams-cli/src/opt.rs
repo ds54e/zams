@@ -4,22 +4,27 @@
 //! With --sigma N, give limits alone and append :stddev to each independently
 //! varying NAME=LO:HI. With --method pvt, give one voltage limit or window
 //! and supply the corners with .step/.temp and a vdd parameter.
+//! The DC-only modes center correlated process limits (wcd) or minimize
+//! the maximum objective subject to every corner's limits (minimax-pvt).
 
 use crate::expr::{scalar, Expr};
 use crate::{cards, outcome, quoted, Exit, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use zams_api::AmsError;
 use zams_cli::pdk_install::{hex, sha256_bytes};
 use zams_solve::adjoint::danskin_mpp::{LimitState, MppConfig};
 use zams_solve::adjoint::{AdjointTape, TransientObjective, TransientParameter};
 use zams_solve::linear::Backend;
+use zams_solve::minimax_pvt_adjoint::{CornerResponse, MinimaxConfig};
 use zams_solve::opt_engine::{DesignOptimizer, Objective, OptimizeTarget};
 use zams_solve::pvt_opt::{PvtCorner, PvtOptions, PvtProblem, PvtSpec, PvtStop, PvtVariable};
+use zams_solve::wcd_adjoint::{self, DcParameter, Gaussian, SpecEval};
 use zams_solve::{
-    Circuit, CircuitBuilder, DcMismatchDerivative, Result as Solve, SensOutput, Simulator,
-    SpiceDeck, SpiceTemplate, GROUND,
+    voltage, Circuit, CircuitBuilder, DcMismatchDerivative, Result as Solve, SensOutput, Simulator,
+    SpiceDeck, SpiceLine, SpiceTemplate, GROUND,
 };
 
 const HELP: &str = "Usage: zams opt DECK --objective EXPR --param NAME=LO:HI[:STDDEV] [OPTIONS]
@@ -30,8 +35,21 @@ Optimize one or more .param values using DC or terminal transient adjoints.
   --method dbo|sqp|pvt  Explore then refine (default dbo), run local SQP,
                         or maximize a .tran voltage margin over .step/.temp
                         corners with .param vdd. For pvt use voltage limits only.
-  --sigma N             Maximize reliability index beta and check beta >= N.
-                        Give limits only and append :STDDEV to varying parameters.
+  --sigma N             Check beta >= N. With dbo or sqp, maximize beta using
+                        limits only and append :STDDEV to varying parameters.
+  --mode wcd            Center DC limits such as 'v(out)>=0.4;v(out)<=0.6'.
+                        Maximize the minimum signed distance in sigma. Use
+                        --sigma 6 for a six-sigma check (default threshold 0).
+  --process P,Q,...     WCD process parameters with means from the deck.
+                        Keep them distinct from --param. Each root must drive
+                        primitive values affinely with the other roots fixed.
+  --covariance MATRIX   Positive definite covariance in --process order and
+                        physical units, e.g. '4,1;1,9'. Both flags are required.
+  --mode minimax-pvt    Minimize the worst DC objective over .step/.temp
+                        corners. Enforce all limits and require a KKT certificate.
+  --corners GRID        Add minimax axes, e.g. 'p=0.9,1.1;vdd=1,1.2;temp=-40,85'.
+                        Use .param names and temp in Celsius.
+  Use --mode without --method or :STDDEV. Both modes require DC decks.
   --budget N            At most N design evaluations, including backtracks.
   --threads auto|N      Workers for independent tasks (1 through 256, default 20).
   --json                Report parameters, responses, margins and convergence.";
@@ -45,6 +63,10 @@ pub fn run(args: &[String], mut out: impl Write) -> Result<()> {
             "--objective",
             "--sigma",
             "--method",
+            "--mode",
+            "--process",
+            "--covariance",
+            "--corners",
             "--budget",
             "--threads",
             "--json",
@@ -66,9 +88,19 @@ pub fn run(args: &[String], mut out: impl Write) -> Result<()> {
     let path = flags
         .get("deck")
         .ok_or_else(|| Exit::Usage.error("missing SPICE deck for zams opt"))?;
-    let method = flags.get("--method").map_or("dbo", String::as_str);
-    if !matches!(method, "dbo" | "sqp" | "pvt") {
-        return Err(Exit::Usage.error("--method requires dbo, sqp or pvt"));
+    let method = match (flags.get("--mode"), flags.get("--method")) {
+        (Some(_), Some(_)) => return Err(Exit::Usage.error("use --mode without --method")),
+        (Some(mode), _) if matches!(mode.as_str(), "wcd" | "minimax-pvt") => mode.as_str(),
+        (Some(_), _) => return Err(Exit::Usage.error("--mode requires wcd or minimax-pvt")),
+        (_, Some(m)) if matches!(m.as_str(), "dbo" | "sqp" | "pvt") => m.as_str(),
+        (_, Some(_)) => return Err(Exit::Usage.error("--method requires dbo, sqp or pvt")),
+        _ => "dbo",
+    };
+    if method != "wcd" && (flags.contains_key("--process") || flags.contains_key("--covariance")) {
+        return Err(Exit::Usage.error("--process and --covariance require --mode wcd"));
+    }
+    if method != "minimax-pvt" && flags.contains_key("--corners") {
+        return Err(Exit::Usage.error("--corners requires --mode minimax-pvt"));
     }
     let workers = crate::analysis::threads(&flags)?;
     let budget = flags
@@ -86,16 +118,26 @@ pub fn run(args: &[String], mut out: impl Write) -> Result<()> {
         .map(|s| scalar(s))
         .transpose()
         .map_err(crate::usage_error)?;
-    if sigma.is_some_and(|s| !s.is_finite() || s <= 0. || method == "pvt") {
-        return Err(Exit::Usage.error("--sigma requires a positive target with dbo or sqp"));
+    if sigma.is_some_and(|s| s <= 0. || matches!(method, "pvt" | "minimax-pvt")) {
+        return Err(Exit::Usage.error(match method {
+            "minimax-pvt" => "--sigma is incompatible with --mode minimax-pvt",
+            "wcd" => "--sigma requires a positive target",
+            _ => "--sigma requires a positive target with dbo or sqp",
+        }));
     }
     let objective = flags
         .get("--objective")
         .ok_or_else(|| Exit::Usage.error("missing --objective EXPR"))?;
-    let spec =
-        Spec::parse(objective, sigma.is_some() || method == "pvt").map_err(crate::usage_error)?;
+    let spec = Spec::parse(
+        objective,
+        sigma.is_some() || matches!(method, "pvt" | "wcd"),
+    )
+    .map_err(crate::usage_error)?;
     let (mut variables, draws) = variables(&params).map_err(crate::usage_error)?;
-    if sigma.is_some() == draws.is_empty() {
+    if flags.contains_key("--mode") && !draws.is_empty() {
+        return Err(Exit::Usage.error("use --param NAME=LO:HI without :STDDEV with --mode"));
+    }
+    if method != "wcd" && sigma.is_some() == draws.is_empty() {
         return Err(Exit::Usage.error("use --sigma N with at least one --param NAME=LO:HI:STDDEV"));
     }
     let path = Path::new(path);
@@ -103,19 +145,31 @@ pub fn run(args: &[String], mut out: impl Write) -> Result<()> {
         return Err(Exit::Usage.error(format!("missing SPICE deck {}", path.display())));
     }
     outcome::phase(Exit::Input);
-    let template = load_template(path)?;
+    let template = load_template(path, flags.get("--corners").map(String::as_str))?;
     let base = template.point(0)?;
-    if template.grid().point_count() > 1 && method != "pvt" {
-        return Err(Exit::Usage.error("multiple deck points require --method pvt"));
+    let pvt = matches!(method, "pvt" | "minimax-pvt");
+    if template.grid().point_count() > 1 && !pvt {
+        return Err(
+            Exit::Usage.error("multiple deck points require --method pvt or --mode minimax-pvt")
+        );
+    }
+    if flags.contains_key("--mode") && base.tran.is_some() {
+        return Err(Exit::Usage.error(format!(
+            "--mode {method} requires a DC operating point, without .tran"
+        )));
+    }
+    if method == "minimax-pvt" && template.grid().axes().is_empty() {
+        return Err(
+            Exit::Usage.error("minimax-pvt requires corners from .step, .temp or --corners")
+        );
     }
     if base.dc.is_some() || base.dc_list.is_some() || base.tran_uic {
         return Err("opt requires a single operating point or a .tran without UIC".into());
     }
     let mut initial = Vec::new();
-    let mut axes = BTreeSet::new();
-    for v in &mut variables {
+    for v in &variables {
         let name = &v.parameter;
-        if method == "pvt" && matches!(name.as_str(), "vdd" | "temp") {
+        if pvt && matches!(name.as_str(), "vdd" | "temp") {
             return Err(Exit::Usage.error(format!("cannot optimize PVT corner parameter {name}")));
         }
         if template.grid().axes().iter().any(|(axis, _)| axis == name) {
@@ -127,12 +181,10 @@ pub fn run(args: &[String], mut out: impl Write) -> Result<()> {
             .ok_or_else(|| Exit::Usage.error(format!("unknown .param {name}")))?;
         let [lo, hi] = v.bounds;
         initial.push(x.clamp(lo, hi));
-        v.primitives = bindings(&template, 0, &base, v, x)?;
-        for (key, _) in &v.primitives {
-            if !axes.insert(key.clone()) {
-                return Err(Exit::Usage.error(format!("multiple parameters drive {key}")));
-            }
-        }
+    }
+    // WCD binds the design and process axes jointly at each physical point.
+    if method != "wcd" {
+        bind_variables(&template, 0, &base, &mut variables)?;
     }
     let problem = Problem {
         template,
@@ -141,7 +193,12 @@ pub fn run(args: &[String], mut out: impl Write) -> Result<()> {
         spec,
     };
     outcome::phase(Exit::Exec);
-    let result = if method == "pvt" {
+    let result = if method == "wcd" {
+        let process = Process::parse(&problem, &flags).map_err(crate::usage_error)?;
+        problem.wcd(&initial, &process, workers, budget, sigma.unwrap_or(0.))?
+    } else if method == "minimax-pvt" {
+        problem.minimax_pvt(&initial, workers, budget)?
+    } else if method == "pvt" {
         problem.pvt(&initial, workers, budget)?
     } else {
         let mut optimizer = DesignOptimizer::default();
@@ -171,7 +228,7 @@ pub fn run(args: &[String], mut out: impl Write) -> Result<()> {
 
 // Keep symbolic .param cards for repeated elaboration. The CLI reader
 // resolves includes and continuations and consumes .save/.print directives.
-fn load_template(path: &Path) -> Result<SpiceTemplate> {
+fn load_template(path: &Path, corners: Option<&str>) -> Result<SpiceTemplate> {
     let (cards, _) = crate::deck::load_inputs(path, &BTreeMap::new(), false, None)?;
     if cards.rows.is_some() {
         return Err("opt does not support data-table sweeps".into());
@@ -183,7 +240,60 @@ fn load_template(path: &Path) -> Result<SpiceTemplate> {
         }
         crate::front::normalize_spice_units(line)?;
     }
+    if let Some(grid) = corners {
+        lines.splice(..0, corner_axes(&lines, grid)?);
+    }
     Ok(SpiceTemplate::from_lines(lines)?)
+}
+
+// Use the deck's Cartesian iterator for both sources of corners. Check
+// names before creating .step cards, which could introduce an unused axis
+// for a misspelled parameter. Only finite numeric literals reach the cards.
+fn corner_axes(lines: &[SpiceLine], grid: &str) -> Result<Vec<SpiceLine>> {
+    let template = SpiceTemplate::from_stream(lines.iter().map(|l| (&l.text, l.source.clone())))?;
+    let mut seen: BTreeSet<_> = template
+        .grid()
+        .axes()
+        .iter()
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut axes = Vec::new();
+    let mut first = Vec::new();
+    for axis in grid.split(';') {
+        let bad = || Exit::Usage.error("expected --corners 'NAME=VALUE,...;temp=VALUE,...'");
+        let (name, values) = axis.split_once('=').ok_or_else(bad)?;
+        let name = name.trim().to_ascii_lowercase();
+        if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            return Err(bad());
+        }
+        if !seen.insert(name.clone()) {
+            return Err(Exit::Usage.error(format!("duplicate --corners axis {name}")));
+        }
+        let values = values
+            .split(',')
+            .map(|s| scalar(s.trim()).map_err(|_| bad()))
+            .collect::<Result<Vec<_>>>()?;
+        if name == "temp" && values.iter().any(|&v| v <= -273.15) {
+            return Err(Exit::Usage.error("invalid --corners temperature"));
+        }
+        let list = values
+            .iter()
+            .map(f64::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+        axes.push(SpiceLine {
+            text: format!(".step param {name} list {list}"),
+            source: None,
+        });
+        first.push((name, values[0]));
+    }
+    let edits: Vec<_> = first.iter().map(|(k, x)| (k.as_str(), *x)).collect();
+    template
+        .point_with_parameters(0, &edits)
+        .map_err(|e| Exit::Usage.error(format!("invalid --corners: {e}")))?;
+    Ok(axes)
 }
 
 type Draws = Vec<(usize, f64)>;
@@ -413,11 +523,168 @@ fn bindings(
         .collect()
 }
 
+fn bind_variables(
+    template: &SpiceTemplate,
+    point: usize,
+    base: &SpiceDeck,
+    variables: &mut [PvtVariable],
+) -> Result<()> {
+    let mut axes = BTreeSet::new();
+    for v in variables {
+        let x = *base
+            .parameters
+            .get(&v.parameter)
+            .ok_or_else(|| Exit::Usage.error(format!("unknown .param {}", v.parameter)))?;
+        v.primitives = bindings(template, point, base, v, x)?;
+        for (key, _) in &v.primitives {
+            if !axes.insert(key.clone()) {
+                return Err(Exit::Usage.error(format!("multiple parameters drive {key}")));
+            }
+        }
+    }
+    Ok(())
+}
+
 struct Problem {
     template: SpiceTemplate,
     base: SpiceDeck,
     variables: Vec<PvtVariable>,
     spec: Spec,
+}
+
+struct Process {
+    names: Vec<String>,
+    mean: Vec<f64>,
+    covariance: Vec<Vec<f64>>,
+    gaussian: Gaussian,
+}
+
+impl Process {
+    fn parse(problem: &Problem, flags: &BTreeMap<String, String>) -> Result<Self> {
+        let names = flags
+            .get("--process")
+            .ok_or("wcd requires --process NAME,...")?;
+        let matrix = flags
+            .get("--covariance")
+            .ok_or("wcd requires --covariance MATRIX")?;
+        let mut seen = BTreeSet::new();
+        let mut mean = Vec::new();
+        let mut axes = Vec::new();
+        for name in names.split(',').map(|s| s.trim().to_ascii_lowercase()) {
+            if name.is_empty() || !seen.insert(name.clone()) {
+                return Err(format!("empty or repeated --process parameter {name}").into());
+            }
+            if problem.variables.iter().any(|v| v.parameter == name)
+                || problem
+                    .template
+                    .grid()
+                    .axes()
+                    .iter()
+                    .any(|(axis, _)| axis == &name)
+            {
+                return Err(format!(
+                    "--process parameter {name} must be distinct from design and sweep axes"
+                )
+                .into());
+            }
+            mean.push(
+                *problem
+                    .base
+                    .parameters
+                    .get(&name)
+                    .ok_or_else(|| format!("unknown --process .param {name}"))?,
+            );
+            axes.push(name);
+        }
+        let covariance = matrix
+            .split(';')
+            .map(|row| {
+                row.split(',')
+                    .map(|s| scalar(s.trim()))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()
+            .map_err(|e| format!("invalid --covariance entry: {e}"))?;
+        let gaussian = Gaussian::new(&mean, &covariance)?;
+        Ok(Self {
+            names: axes,
+            mean,
+            covariance,
+            gaussian,
+        })
+    }
+}
+
+impl Problem {
+    // At fixed values of all other roots each primitive must be affine in
+    // this axis. Check a third elaboration halfway to the tag. This allows
+    // e.g. R = size * (1 + mismatch), with different partials at each WCP.
+    // Only the card map is probed. The circuit response uses one DC adjoint.
+    fn wcd_eval(&self, process: &Process, limit: &Limit, x: &[f64], s: &[f64]) -> Solve<SpecEval> {
+        let edits: Vec<_> = self
+            .variables
+            .iter()
+            .map(|v| v.parameter.as_str())
+            .chain(process.names.iter().map(String::as_str))
+            .zip(x.iter().chain(s).copied())
+            .collect();
+        let mut parameters = Vec::new();
+        let mut c = CircuitBuilder::new().build()?;
+        c.apply_parameters_with(&self.template, 0, &edits, &Default::default(), |deck, _| {
+            let mut probe = edits.clone();
+            for (i, &(name, value)) in edits.iter().enumerate() {
+                let [lo, hi] = if i < x.len() {
+                    self.variables[i].bounds
+                } else {
+                    let j = i - x.len();
+                    let sigma = process.covariance[j][j].sqrt();
+                    [process.mean[j] - sigma, process.mean[j] + sigma]
+                };
+                let tag = if value < lo.midpoint(hi) { hi } else { lo };
+                let bad = || invalid(format!("expected an affine primitive binding for {name}"));
+                probe[i].1 = tag;
+                let full = changes(deck, &self.template.point_with_parameters(0, &probe)?)?;
+                probe[i].1 = value.midpoint(tag);
+                let half = changes(deck, &self.template.point_with_parameters(0, &probe)?)?;
+                probe[i].1 = value;
+                if full.is_empty() || full.len() != half.len() {
+                    return Err(bad());
+                }
+                for (key, (a, b)) in full {
+                    let &(_, mid) = half.get(&key).ok_or_else(bad)?;
+                    let weight = (b - a) / (tag - value);
+                    if !weight.is_finite()
+                        || weight == 0.
+                        || (mid - a.midpoint(b)).abs() > 64. * f64::EPSILON * a.abs().max(b.abs())
+                    {
+                        return Err(bad());
+                    }
+                    let mut p = DcParameter {
+                        name: key,
+                        design: Vec::new(),
+                        process: Vec::new(),
+                    };
+                    if i < x.len() {
+                        p.design.push((i, weight));
+                    } else {
+                        p.process.push((i - x.len(), weight));
+                    }
+                    parameters.push(p);
+                }
+            }
+            Ok(())
+        })?;
+        c.set_osdi_workers(1);
+        SpecEval::dc(
+            &c,
+            self.spec.probes[limit.probe].resolve(&c)?,
+            &Backend::Auto,
+            limit.bound,
+            -limit.sign,
+            [x.len(), s.len()],
+            &parameters,
+        )
+    }
 }
 
 fn terminal(probe: &SensOutput, circuit: &Circuit) -> Solve<TransientObjective> {
@@ -460,11 +727,11 @@ impl Problem {
 
     // Fold each row of primitive adjoints into one column per root parameter.
     fn pullback(
-        &self,
+        variables: &[PvtVariable],
         x: &[f64],
         mut derivatives: impl Iterator<Item = DcMismatchDerivative>,
     ) -> Solve<Vec<f64>> {
-        self.variables
+        variables
             .iter()
             .zip(x)
             .map(|(v, x)| {
@@ -486,53 +753,84 @@ impl Problem {
             .collect()
     }
 
-    fn measure(&self, x: &[f64]) -> Solve<(Vec<f64>, Vec<Vec<f64>>)> {
-        let edits: Vec<_> = self
-            .variables
+    fn circuit(&self, point: usize, variables: &[PvtVariable], x: &[f64]) -> Solve<Circuit> {
+        let edits: Vec<_> = variables
             .iter()
             .zip(x)
             .map(|(v, x)| (v.parameter.as_str(), *x))
             .collect();
         let mut c = CircuitBuilder::new().build()?;
-        c.apply_parameters_with(&self.template, 0, &edits, &Default::default(), |deck, _| {
-            // Check joint edits too. A dependency invisible when varying
-            // one axis at a time must never silently lose a derivative.
-            let mut changed = changes(&self.base, deck)?;
-            for v in &self.variables {
-                for (key, _) in &v.primitives {
-                    changed.remove(key);
+        c.apply_parameters_with(
+            &self.template,
+            point,
+            &edits,
+            &Default::default(),
+            |deck, _| {
+                // Check joint edits too. A dependency invisible when varying
+                // one axis at a time must never silently lose a derivative.
+                let corner;
+                let base = if point == 0 {
+                    &self.base
+                } else {
+                    corner = self.template.point(point)?;
+                    &corner
+                };
+                let mut changed = changes(base, deck)?;
+                for v in variables {
+                    for (key, _) in &v.primitives {
+                        changed.remove(key);
+                    }
                 }
-            }
-            if !changed.is_empty() {
-                return Err(invalid("unmapped joint SPICE dependence"));
-            }
-            Ok(())
-        })?;
+                if !changed.is_empty() {
+                    return Err(invalid("unmapped joint SPICE dependence"));
+                }
+                Ok(())
+            },
+        )?;
         c.set_osdi_workers(1);
+        Ok(c)
+    }
+
+    fn measure(&self, x: &[f64]) -> Solve<(Vec<f64>, Vec<Vec<f64>>)> {
+        let c = self.circuit(0, &self.variables, x)?;
         let probes = &self.spec.probes;
-        let axes = self
-            .variables
-            .iter()
-            .flat_map(|v| v.primitives.iter().map(|(key, _)| key));
         if let Some((_, stop)) = self.base.tran {
             let objectives = probes
                 .iter()
                 .map(|p| terminal(p, &c))
                 .collect::<Solve<Vec<_>>>()?;
-            let params: Vec<_> = axes.cloned().map(TransientParameter::Primitive).collect();
+            let params: Vec<_> = self
+                .variables
+                .iter()
+                .flat_map(|v| {
+                    v.primitives
+                        .iter()
+                        .map(|(key, _)| TransientParameter::Primitive(key.clone()))
+                })
+                .collect();
             let mut sim = Simulator::new(c, self.base.transient_config()?, vec![], true)?;
             let tape = AdjointTape::record(&mut sim, stop)?;
             return objectives
                 .into_iter()
                 .map(|obj| {
                     let (y, d) = tape.objective_gradient(obj, &params, 1)?;
-                    Ok((y, self.pullback(x, d.into_iter())?))
+                    Ok((y, Self::pullback(&self.variables, x, d.into_iter())?))
                 })
                 .collect();
         }
+        self.dc_design(&c, &self.variables, x)
+    }
+
+    fn dc_design(
+        &self,
+        c: &Circuit,
+        variables: &[PvtVariable],
+        x: &[f64],
+    ) -> Solve<(Vec<f64>, Vec<Vec<f64>>)> {
+        let probes = &self.spec.probes;
         let pairs = probes
             .iter()
-            .map(|p| p.resolve(&c))
+            .map(|p| p.resolve(c))
             .collect::<Solve<Vec<_>>>()?;
         let table = c.dc_design(&pairs, &Backend::Auto)?;
         if table.points.len() != probes.len() {
@@ -547,7 +845,9 @@ impl Problem {
         if index.len() != table.parameters.len() {
             return Err(invalid("ambiguous DC adjoint columns"));
         }
-        let columns = axes
+        let columns = variables
+            .iter()
+            .flat_map(|v| v.primitives.iter().map(|(key, _)| key))
             .map(|k| {
                 index
                     .get(k)
@@ -566,7 +866,7 @@ impl Problem {
                     nominal: table.parameters[i].1,
                     derivative: point.derivatives[i].re,
                 });
-                Ok((point.output.re, self.pullback(x, d)?))
+                Ok((point.output.re, Self::pullback(variables, x, d)?))
             })
             .collect()
     }
@@ -581,9 +881,260 @@ struct Solution {
     evaluations: usize,
     circuit_evaluations: usize,
     converged: bool,
+    details: Details,
+}
+
+#[derive(Default)]
+struct Details {
+    fields: BTreeMap<String, String>,
+    lines: Vec<String>,
+}
+
+impl Details {
+    fn dc(mode: &str, engine: &str) -> Self {
+        Self {
+            fields: BTreeMap::from([
+                ("mode".into(), quoted(mode)),
+                ("gradient_provenance".into(), quoted("dc_adjoint")),
+                ("adjoint_engine".into(), quoted(engine)),
+            ]),
+            lines: vec![format!(
+                "gradient_provenance=dc_adjoint  adjoint_engine={engine}"
+            )],
+        }
+    }
 }
 
 impl Problem {
+    fn wcd(
+        &self,
+        initial: &[f64],
+        process: &Process,
+        workers: usize,
+        budget: usize,
+        target: f64,
+    ) -> Result<Solution> {
+        let calls = AtomicUsize::new(0);
+        let bounds: Vec<_> = self.variables.iter().map(|v| v.bounds).collect();
+        let result = wcd_adjoint::center_design(
+            &process.gaussian,
+            initial,
+            &bounds,
+            self.spec.limits.len(),
+            workers,
+            if budget == usize::MAX {
+                100
+            } else {
+                budget - 1
+            },
+            |i, x, s| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                self.wcd_eval(process, &self.spec.limits[i], x, s)
+            },
+        )?;
+        let beta = result.min_beta();
+        let curvature = result
+            .corners
+            .iter()
+            .map(|p| p.min_tangent_curvature)
+            .fold(f64::INFINITY, f64::min);
+        let mut details = Details::dc("wcd", "Circuit::dc_sensitivity");
+        details.lines.push(format!(
+            "initial_min_beta_sigma={}  min_beta_sigma={beta}  min_tangent_curvature={curvature}",
+            result.initial_min_beta
+        ));
+        let mut wcps = Vec::new();
+        for (limit, p) in self.spec.limits.iter().zip(&result.corners) {
+            let physical: BTreeMap<_, _> = process.names.iter().zip(&p.s).collect();
+            let gradient: BTreeMap<_, _> = self
+                .variables
+                .iter()
+                .map(|v| &v.parameter)
+                .zip(&p.gradient)
+                .collect();
+            wcps.push(object([
+                ("beta_sigma", p.beta.to_string()),
+                ("g", p.g.to_string()),
+                ("gradient", object(gradient)),
+                ("kkt_residual", p.kkt_residual.to_string()),
+                ("min_tangent_curvature", p.min_tangent_curvature.to_string()),
+                ("s", object(&physical)),
+                ("spec", quoted(&limit.label)),
+                ("u", array(&p.u)),
+            ]));
+            details.lines.push(format!(
+                "wcp {}  beta_sigma={}  s={}  kkt_residual={:e}  min_tangent_curvature={}",
+                limit.label,
+                p.beta,
+                object(physical),
+                p.kkt_residual,
+                p.min_tangent_curvature
+            ));
+        }
+        details.fields.extend([
+            (
+                "initial_min_beta_sigma".into(),
+                result.initial_min_beta.to_string(),
+            ),
+            ("min_beta_sigma".into(), beta.to_string()),
+            ("min_tangent_curvature".into(), curvature.to_string()),
+            (
+                "process".into(),
+                array(process.names.iter().map(|s| quoted(s))),
+            ),
+            (
+                "covariance".into(),
+                array(process.covariance.iter().map(array)),
+            ),
+            ("wcp".into(), array(wcps)),
+        ]);
+        Ok(Solution {
+            x: result.design,
+            initial_objective: result.initial_min_beta,
+            objective: beta,
+            responses: BTreeMap::from([("beta".into(), beta)]),
+            margins: BTreeMap::from([(format!("beta>={target}"), beta - target)]),
+            evaluations: 1 + result.trials,
+            circuit_evaluations: calls.into_inner(),
+            converged: result.stationary,
+            details,
+        })
+    }
+
+    fn minimax_pvt(&self, initial: &[f64], workers: usize, budget: usize) -> Result<Solution> {
+        let grid = self.template.grid();
+        crate::limits::points("minimax corners", grid.point_count())?;
+        let mut corners = Vec::with_capacity(grid.point_count());
+        for i in 0..grid.point_count() {
+            let mut vars = self.variables.clone();
+            if i != 0 {
+                // A swept process multiplier can change the scale of a
+                // shared design parameter. Check even the inactive corners.
+                let deck = self.template.point(i)?;
+                bind_variables(&self.template, i, &deck, &mut vars)?;
+            }
+            corners.push((i, vars));
+        }
+        let bounds: Vec<_> = self.variables.iter().map(|v| v.bounds.into()).collect();
+        let cost = self.spec.cost.as_ref().unwrap();
+        let limits = &self.spec.limits;
+        let config = MinimaxConfig {
+            workers,
+            max_evaluations: budget,
+            ..Default::default()
+        };
+        let report = config.solve(
+            &corners,
+            initial,
+            &bounds,
+            |(i, vars), x| {
+                // Backtracks and screened corners pay for a primal solve only.
+                let mut c = self.circuit(*i, vars, x)?;
+                let bias = c.operating_point(None, None, &Backend::Auto)?;
+                let y = self
+                    .spec
+                    .probes
+                    .iter()
+                    .map(|probe| {
+                        let (p, n) = probe.resolve(&c)?;
+                        Ok(voltage(&bias, p) - voltage(&bias, n))
+                    })
+                    .collect::<Solve<Vec<_>>>()?;
+                Ok(CornerResponse {
+                    objective: cost.value(&y, 0.),
+                    constraints: limits.iter().map(|l| -l.margin(&y)).collect(),
+                })
+            },
+            |(i, vars), x| {
+                let c = self.circuit(*i, vars, x)?;
+                let (y, dy) = self.dc_design(&c, vars, x)?;
+                Ok(CornerResponse {
+                    objective: (0..x.len())
+                        .map(|j| cost.eval_path(&y, 0., 0., &|k| dy[k][j]).1)
+                        .collect(),
+                    constraints: limits
+                        .iter()
+                        .map(|l| dy[l.probe].iter().map(|d| -l.sign * d).collect())
+                        .collect(),
+                })
+            },
+        )?;
+        // Compare with differentiating every corner at every accepted
+        // design, including the initial linearization, excluding backtracks.
+        let full = report.corners_total * (1 + report.iterations);
+        let pruned = 1. - report.adjoint_evals as f64 / full as f64;
+        let mut details = Details::dc("minimax-pvt", "Circuit::dc_design");
+        details.lines.push(format!(
+            "worst_corner_objective={}  initial={}  corners_total={}",
+            report.t, report.initial_t, report.corners_total
+        ));
+        details.lines.push(format!("active_objective_corners={:?}  kkt_stationarity_residual={:e}  adjoint_pruning_ratio={pruned}",
+            report.active_objective_corners, report.kkt_stationarity_residual));
+        let mut rows = Vec::new();
+        for (i, response) in report.responses.iter().enumerate() {
+            let coords = object(grid.coordinates(i)?);
+            rows.push(object([
+                ("coordinates", coords.clone()),
+                ("index", i.to_string()),
+                ("lambda", report.lambda[i].to_string()),
+                ("objective", response.objective.to_string()),
+            ]));
+            if report.active_objective_corners.binary_search(&i).is_ok() {
+                details.lines.push(format!(
+                    "active corner[{i}] {coords}  objective={}  lambda={}",
+                    response.objective, report.lambda[i]
+                ));
+            }
+        }
+        details.fields.extend([
+            (
+                "active_objective_corners".into(),
+                array(&report.active_objective_corners),
+            ),
+            ("adjoint_evals".into(), report.adjoint_evals.to_string()),
+            ("adjoint_pruning_ratio".into(), pruned.to_string()),
+            (
+                "complementarity_residual".into(),
+                report.complementarity_residual.to_string(),
+            ),
+            ("corner_evals".into(), report.corner_evals.to_string()),
+            ("corners".into(), array(rows)),
+            ("corners_total".into(), report.corners_total.to_string()),
+            ("iterations".into(), report.iterations.to_string()),
+            (
+                "kkt_stationarity_residual".into(),
+                report.kkt_stationarity_residual.to_string(),
+            ),
+            (
+                "max_constraint_violation".into(),
+                report.max_constraint_violation.to_string(),
+            ),
+        ]);
+        let margins = limits
+            .iter()
+            .enumerate()
+            .map(|(j, l)| {
+                let margin = report
+                    .responses
+                    .iter()
+                    .map(|row| -row.constraints[j])
+                    .fold(f64::INFINITY, f64::min);
+                (l.label.clone(), margin)
+            })
+            .collect();
+        Ok(Solution {
+            x: report.x,
+            initial_objective: report.initial_t,
+            objective: report.t,
+            responses: BTreeMap::new(),
+            margins,
+            evaluations: report.corner_evals / report.corners_total,
+            circuit_evaluations: report.corner_evals + report.adjoint_evals,
+            converged: true,
+            details,
+        })
+    }
+
     // Scale the objective once in unit-box coordinates. A continuous
     // penalty lets SQP approach a binding response from either side.
     fn merit(
@@ -730,6 +1281,7 @@ impl Problem {
             evaluations: report.evaluations,
             circuit_evaluations: report.circuit_evaluations,
             converged,
+            details: Details::default(),
         })
     }
 
@@ -790,6 +1342,7 @@ impl Problem {
             evaluations: r.evaluations,
             circuit_evaluations: r.circuit_evaluations,
             converged: r.converged,
+            details: Details::default(),
         })
     }
 
@@ -889,8 +1442,14 @@ impl Problem {
             evaluations: report.solves.forward / corners.len(),
             circuit_evaluations: report.solves.forward,
             converged: report.stop == PvtStop::Stationary,
+            details: Details::default(),
         })
     }
+}
+
+fn array<T: std::fmt::Display>(items: impl IntoIterator<Item = T>) -> String {
+    let rows = items.into_iter().map(|v| v.to_string()).collect::<Vec<_>>();
+    format!("[{}]", rows.join(","))
 }
 
 fn object<K: AsRef<str>, V: std::fmt::Display>(
@@ -947,7 +1506,7 @@ impl Solution {
         }
         // Canonical compact summary, lexical keys at every level, excluding
         // the digest itself and any environment or worker metadata.
-        let fields = BTreeMap::from([
+        let mut fields = BTreeMap::from([
             ("method".to_owned(), quoted(method)),
             ("expression".into(), quoted(expression)),
             ("parameters".into(), object(&parameters)),
@@ -965,6 +1524,7 @@ impl Solution {
             ),
             ("converged".into(), self.converged.to_string()),
         ]);
+        fields.extend(self.details.fields);
         let digest = hex(&sha256_bytes(object(&fields).as_bytes()));
         if outcome::json() {
             // Only independent candidate scores, MPP starts and corners
@@ -989,6 +1549,9 @@ impl Solution {
                 "opt {method}  objective={}  initial={}  converged={}",
                 self.objective, self.initial_objective, self.converged
             )?;
+            for line in self.details.lines {
+                writeln!(out, "{line}")?;
+            }
             for (name, x) in parameters {
                 writeln!(out, "param {name}={x}")?;
             }
@@ -1089,6 +1652,7 @@ fn non_finite_objectives_fail_before_publication() {
             evaluations: 1,
             circuit_evaluations: 1,
             converged: false,
+            details: Details::default(),
         };
         let mut out = Vec::new();
         let error = solution.write(&[], "sqp", "v(out)", &mut out).unwrap_err();
