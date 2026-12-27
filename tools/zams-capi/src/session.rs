@@ -5,9 +5,9 @@
 use crate::{
     ffi::builtin_builder,
     invalid, plot,
-    transient::{Input, Noise},
+    transient::{Input, Noise, Trace},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 use std::sync::Arc;
@@ -17,10 +17,18 @@ pub(crate) const MAX_SOURCE_BYTES: u64 = 1024 * 1024 * 1024;
 
 pub(crate) use zams_batch::embedded::{AnalysisKind, Columns, Error};
 
-enum Deck {
+struct Deck {
+    // Closed, title-normalized input for independent cold parsing. Includes
+    // are expanded before this snapshot is made, even on a cache hit.
+    source: String,
+    parsed: Parsed,
+}
+
+enum Parsed {
     Solver {
         template: Arc<SpiceTemplate>,
         saves: Vec<String>,
+        parameters: BTreeSet<String>,
     },
     Batch(Box<zams_batch::embedded::Deck>),
 }
@@ -79,15 +87,14 @@ fn cards(
         .split(['\n', '\r'])
         .enumerate()
     {
-        let line = line.split([';', '$']).next().unwrap().trim();
+        let line = line.split([';', '$']).next().unwrap_or_default().trim();
         if line.is_empty() || line.starts_with('*') {
             continue;
         }
         if line
             .split_whitespace()
             .next()
-            .unwrap()
-            .eq_ignore_ascii_case(".control")
+            .is_some_and(|cmd| cmd.eq_ignore_ascii_case(".control"))
         {
             return Err(Error::Unsupported(
                 ".control is unavailable in embedded sessions".into(),
@@ -151,6 +158,54 @@ pub(crate) fn point(
         .map_err(|e| Error::Parse(e.to_string()))
 }
 
+fn parameter_name(name: &str, value: f64) -> Result<String, Error> {
+    if name.is_empty() || !value.is_finite() || zams_solve::expr::identifier_len(name) != name.len()
+    {
+        return Err(invalid("expected parameter identifier and finite value"));
+    }
+    let name = name.to_ascii_lowercase();
+    if name == "temp" && value <= -273.15 {
+        return Err(invalid("invalid temperature"));
+    }
+    Ok(name)
+}
+
+fn compare(kind: AnalysisKind, actual: &Columns, cold: &Columns) -> Result<(), Error> {
+    let mismatch =
+        |detail: String| Error::Solve(format!("verify_cold {kind:?} mismatch: {detail}"));
+    if actual.len() != cold.len() {
+        return Err(mismatch(format!(
+            "{} columns, cold has {}",
+            actual.len(),
+            cold.len()
+        )));
+    }
+    for (index, ((name, values), (other, reference))) in actual.iter().zip(cold).enumerate() {
+        if name != other {
+            return Err(mismatch(format!(
+                "column {index} is {name:?}, cold has {other:?}"
+            )));
+        }
+        if values.len() != reference.len() {
+            return Err(mismatch(format!(
+                "{name:?} has {} rows, cold has {}",
+                values.len(),
+                reference.len()
+            )));
+        }
+        for (row, (a, b)) in values.iter().zip(reference).enumerate() {
+            if a.to_bits() != b.to_bits() {
+                return Err(mismatch(format!(
+                    "column {index} {name:?} row {row}: {:#018x}, cold {:#018x} (0 ULP required)",
+                    a.to_bits(),
+                    b.to_bits()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Session {
     pub fn new(threads: usize) -> Result<Self, Error> {
         if !(1..=20).contains(&threads) {
@@ -183,24 +238,36 @@ impl Session {
             &mut budget,
             &mut lines,
         )?;
-        let deck = if lines.iter().any(|line| {
-            let cmd = line.split_whitespace().next().unwrap();
-            cmd.eq_ignore_ascii_case(".sp") || cmd.eq_ignore_ascii_case(".noise")
+        // Build one compact copy, without a second deck-sized join buffer.
+        let bytes = lines.iter().map(|line| line.len() + 1).sum::<usize>();
+        let mut source = String::with_capacity("embedded\n.end".len() + bytes);
+        source.push_str("embedded\n");
+        for line in &lines {
+            source.push_str(line);
+            source.push('\n');
+        }
+        source.push_str(".end");
+        if self.deck.as_ref().is_some_and(|deck| deck.source == source) {
+            self.params.clear();
+            return Ok(());
+        }
+        let parsed = if lines.iter().any(|line| {
+            line.split_whitespace().next().is_some_and(|cmd| {
+                cmd.eq_ignore_ascii_case(".sp") || cmd.eq_ignore_ascii_case(".noise")
+            })
         }) {
-            // Includes have already been read under the shared input budget.
-            // Use this closed snapshot even if an include changes on disk.
-            let text = format!("embedded\n{}\n.end", lines.join("\n"));
-            let batch = zams_batch::embedded::Deck::parse_with_workers(&text, None, self.workers)?;
-            Deck::Batch(Box::new(batch))
+            let batch =
+                zams_batch::embedded::Deck::parse_with_workers(&source, None, self.workers)?;
+            Parsed::Batch(Box::new(batch))
         } else {
             Self::solver_deck(lines)?
         };
-        self.deck = Some(Arc::new(deck));
+        self.deck = Some(Arc::new(Deck { source, parsed }));
         self.params.clear();
         Ok(())
     }
 
-    fn solver_deck(mut lines: Vec<String>) -> Result<Deck, Error> {
+    fn solver_deck(mut lines: Vec<String>) -> Result<Parsed, Error> {
         let mut saves = vec![];
         let mut has_temp = false;
         let mut has_noise = false;
@@ -208,7 +275,10 @@ impl Session {
         // options, before applying the same checks as a typed noise call.
         for line in &mut lines {
             let mut fields = line.split_whitespace();
-            if !fields.next().unwrap().eq_ignore_ascii_case(".trannoise") {
+            if !fields
+                .next()
+                .is_some_and(|cmd| cmd.eq_ignore_ascii_case(".trannoise"))
+            {
                 continue;
             }
             if has_noise {
@@ -237,7 +307,12 @@ impl Session {
         }
         lines.retain(|line| {
             let mut words = line.split_whitespace();
-            match words.next().unwrap().to_ascii_lowercase().as_str() {
+            match words
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str()
+            {
                 ".save" | ".probe" | ".print" => {
                     saves.extend(words.map(str::to_ascii_lowercase));
                     false
@@ -267,21 +342,27 @@ impl Session {
             return Err(invalid("too many sweep points"));
         }
         let deck = template.point(0).map_err(|e| Error::Parse(e.to_string()))?;
-        if let Some(noise) = Noise::from_options(&deck)? {
+        Self::validate_point(&deck, &saves)?;
+        Ok(Parsed::Solver {
+            template: Arc::new(template),
+            saves,
+            parameters: deck.parameters.into_keys().collect(),
+        })
+    }
+
+    fn validate_point(deck: &SpiceDeck, saves: &[String]) -> Result<(), Error> {
+        if let Some(noise) = Noise::from_options(deck)? {
             let (_, stop) = deck.tran.ok_or_else(|| invalid("noise requires .tran"))?;
             let mut cfg = deck
                 .transient_config()
                 .map_err(|e| invalid(e.to_string()))?;
-            noise.apply(&deck, stop, &mut cfg)?;
+            noise.apply(deck, stop, &mut cfg)?;
         }
-        let circuit = builtin_builder(&deck)?
+        let circuit = builtin_builder(deck)?
             .build()
             .map_err(|e| Error::Parse(e.to_string()))?;
-        plot::probes(&circuit, &saves)?;
-        Ok(Deck::Solver {
-            template: Arc::new(template),
-            saves,
-        })
+        plot::probes(&circuit, saves)?;
+        Ok(())
     }
 
     pub fn source_file(&mut self, path: &str) -> Result<(), Error> {
@@ -304,24 +385,13 @@ impl Session {
 
     pub fn set_param(&mut self, name: &str, value: f64) -> Result<(), Error> {
         let deck = self.deck()?;
-        if !value.is_finite() || zams_solve::expr::identifier_len(name) != name.len() {
-            return Err(invalid("expected parameter identifier and finite value"));
-        }
-        let name = name.to_ascii_lowercase();
-        if name == "temp" && value <= -273.15 {
-            return Err(invalid("invalid temperature"));
-        }
-        match deck.as_ref() {
-            Deck::Batch(batch) => {
+        let name = parameter_name(name, value)?;
+        match &deck.parsed {
+            Parsed::Batch(batch) => {
                 batch.check_edits(&BTreeMap::from([(name.clone(), value)]), None)?;
             }
-            Deck::Solver { template, .. } => {
-                if !template
-                    .point(0)
-                    .map_err(|e| Error::Parse(e.to_string()))?
-                    .parameters
-                    .contains_key(&name)
-                {
+            Parsed::Solver { parameters, .. } => {
+                if !parameters.contains(&name) {
                     return Err(Error::Missing(format!("unknown parameter {name}")));
                 }
             }
@@ -339,14 +409,88 @@ impl Session {
         Ok(())
     }
 
+    pub fn patch_param(&mut self, name: &str, value: f64) -> Result<(), Error> {
+        self.patch_params(&[(name, value)])
+    }
+
+    /// Validate the final combination, never an intermediate edit. No live
+    /// circuit, solver state or partial override survives a failed patch.
+    pub fn patch_params(&mut self, edits: &[(&str, f64)]) -> Result<(), Error> {
+        let deck = self.deck()?;
+        if edits.is_empty() {
+            return Ok(());
+        }
+        let mut candidate = self.params.clone();
+        let mut seen = BTreeSet::new();
+        for &(name, value) in edits {
+            let key = parameter_name(name, value)?;
+            if !seen.insert(key.clone()) {
+                return Err(invalid(format!("duplicate parameter {name}")));
+            }
+            candidate.insert(key, value);
+        }
+        match &deck.parsed {
+            Parsed::Batch(batch) => {
+                let temp = candidate.remove("temp");
+                batch.validate_edits(self.workers, &candidate, temp)?;
+                if let Some(t) = temp {
+                    candidate.insert("temp".into(), t);
+                }
+            }
+            Parsed::Solver {
+                template,
+                saves,
+                parameters,
+            } => {
+                if let Some(name) = seen
+                    .iter()
+                    .find(|k| *k != "temp" && !parameters.contains(*k))
+                {
+                    return Err(Error::Missing(format!("unknown parameter {name}")));
+                }
+                for i in 0..template.grid().point_count() {
+                    Self::validate_point(&point(template, i, &candidate)?, saves)?;
+                }
+            }
+        }
+        self.params = candidate;
+        Ok(())
+    }
+
+    fn cold(&self) -> Result<Self, Error> {
+        let mut cold = Self::new(self.workers)?;
+        cold.source(&self.deck()?.source, None)?;
+        cold.params = self.params.clone();
+        Ok(cold)
+    }
+
+    pub fn eval(&self, kind: AnalysisKind, verify_cold: bool) -> Result<Columns, Error> {
+        let result = self.run(kind)?;
+        if verify_cold {
+            compare(kind, &result, &self.cold()?.run(kind)?)?;
+        }
+        Ok(result)
+    }
+
+    pub fn eval_tran_noise(&self, noise: Noise, verify_cold: bool) -> Result<Trace, Error> {
+        let trace = self.transient()?.run(Some(noise), None)?;
+        if verify_cold {
+            let cold = self.cold()?.transient()?.run(Some(noise), None)?;
+            compare(AnalysisKind::Tran, &trace.columns, &cold.columns)?;
+        }
+        Ok(trace)
+    }
+
     pub fn run(&self, kind: AnalysisKind) -> Result<Columns, Error> {
-        let (template, saves) = match self.deck()?.as_ref() {
-            Deck::Batch(batch) => {
+        let (template, saves) = match &self.deck()?.parsed {
+            Parsed::Batch(batch) => {
                 let mut params = self.params.clone();
                 let temp = params.remove("temp");
                 return batch.run(kind, self.workers, &params, temp);
             }
-            Deck::Solver { template, saves } => (template, saves),
+            Parsed::Solver {
+                template, saves, ..
+            } => (template, saves),
         };
         let grid = template.grid();
         let mut columns = vec![];
@@ -361,7 +505,7 @@ impl Session {
     }
 
     pub fn transient(&self) -> Result<Input, Error> {
-        let Deck::Solver { template, .. } = self.deck()?.as_ref() else {
+        let Parsed::Solver { template, .. } = &self.deck()?.parsed else {
             return Err(Error::Unsupported(
                 "typed transients require a deck without .sp or .noise".into(),
             ));
@@ -377,6 +521,117 @@ mod tests {
     fn sessions_can_move_between_threads() {
         fn send<T: Send>() {}
         send::<Session>();
+    }
+
+    #[test]
+    fn verification_rejects_one_ulp_before_publishing() -> Result<(), Error> {
+        let mut session = Session::new(1)?;
+        session.source("bias\nV1 x 0 1\nR1 x 0 1k\n.save v(x)\n.end", None)?;
+        // Simulate a stale parsed deck whose closed source differs by one ULP.
+        let deck = session
+            .deck
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .expect("unique source for fault injection");
+        deck.source = deck.source.replace("V1 x 0 1", "V1 x 0 1.0000000000000002");
+        assert_eq!(session.eval(AnalysisKind::Op, false)?[0].1, [1.]);
+        let err = session.eval(AnalysisKind::Op, true).unwrap_err();
+        assert!(matches!(err, Error::Solve(_)));
+        for detail in [
+            "verify_cold",
+            "v(x)",
+            "row 0",
+            "0x3ff0000000000000",
+            "0x3ff0000000000001",
+        ] {
+            assert!(err.to_string().contains(detail), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verification_checks_metadata_axes_and_signed_zero() {
+        let axis = ("frequency_hz".into(), vec![1., 2.]);
+        let signal = ("v(out)".into(), vec![0., 1.]);
+        let actual = vec![axis.clone(), signal.clone()];
+        for other in [
+            vec![axis.clone()],
+            vec![signal.clone(), axis.clone()],
+            vec![axis.clone(), ("v(out)".into(), vec![0.])],
+            vec![("frequency_hz".into(), vec![1., 2.1]), signal],
+            vec![axis, ("v(out)".into(), vec![-0., 1.])],
+        ] {
+            assert!(matches!(
+                compare(AnalysisKind::Ac, &actual, &other),
+                Err(Error::Solve(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn patch_validates_the_whole_transaction_before_commit() -> Result<(), Error> {
+        let mut session = Session::new(1)?;
+        session.source(
+            "divider\n.param a=3 b=2\nV1 in 0 1\nR1 in out {1k/(a-b)}\nR2 out 0 1k\n.save v(out)\n.end",
+            None,
+        )?;
+        session.patch_params(&[("a", 4.), ("temp", 35.)])?;
+        let previous = session.params.clone();
+        let before = session.eval(AnalysisKind::Op, true)?;
+        for edits in [
+            &[("a", 2.)][..],
+            &[("a", 5.), ("B", 5.)],
+            &[("A", 5.), ("a", 6.)],
+            &[("a", 6.), ("absent", 1.)],
+            &[("a", 7.), ("b", f64::NAN)],
+            &[("a", 8.), ("temp", -273.15)],
+        ] {
+            assert!(session.patch_params(edits).is_err());
+            assert_eq!(session.params, previous);
+            compare(AnalysisKind::Op, &before, &session.run(AnalysisKind::Op)?)?;
+        }
+        // The first edit alone would divide by zero.
+        session.patch_params(&[("A", 2.), ("b", 1.)])?;
+        assert_ne!(before, session.eval(AnalysisKind::Op, true)?);
+        Ok(())
+    }
+
+    #[test]
+    fn verified_patches_on_parsed_deck_hits_and_misses() -> Result<(), Error> {
+        use AnalysisKind::*;
+        let mut session = Session::new(1)?;
+        for (circuit, kinds) in [
+            (
+                "V1 in 0 dc 1 ac 1\nR1 in out {r}\nR2 out 0 1k\nC1 out 0 1n\n.save v(out)\n\
+                 .dc V1 0 1 0.5\n.ac lin 3 1k 3k\n.tran 1n 3n",
+                &[Op, Dc, Ac, Tran][..],
+            ),
+            (
+                "P1 a 0\nP2 b 0\nRa a 0 {r}\nRb b 0 {r}\nRs a b 37.5\n.sp lin 3 1k 3k 0",
+                &[Sp],
+            ),
+            (
+                "I1 0 out ac 1\nR1 out 0 {r}\n.noise v(out) I1 lin 3 1k 3k",
+                &[Noise],
+            ),
+        ] {
+            for step in 0..100 {
+                let source = format!("test\n  \n.param r={}\n{circuit}\n\n.end", 120 + step / 2);
+                let prev = session.deck.clone();
+                session.source(&source, None)?;
+                let deck = session.deck()?;
+                let hit = prev.is_some_and(|p| Arc::ptr_eq(&p, deck));
+                assert_eq!(hit, step % 2 == 1);
+                assert!(session.params.is_empty());
+                assert!(!Arc::ptr_eq(deck, session.cold()?.deck()?));
+                session.patch_param("R", 150. + f64::from(step) / 7.)?;
+                for &kind in kinds {
+                    let result = session.eval(kind, true)?;
+                    assert!(!result.is_empty() && result.iter().all(|(_, v)| !v.is_empty()));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

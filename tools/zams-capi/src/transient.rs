@@ -12,6 +12,7 @@ use zams_solve::{
     SpiceTemplate, FNV_OFFSET, GROUND,
 };
 
+#[derive(Clone, Copy)]
 pub struct Noise {
     pub fmax: f64,
     pub seed: u64,

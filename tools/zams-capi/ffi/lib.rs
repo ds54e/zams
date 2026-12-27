@@ -140,8 +140,8 @@ impl ZamsResult {
         RESULTS.insert(self).map(ptr::without_provenance_mut)
     }
 
-    fn new(session: &Session, kind: AnalysisKind) -> Result<Self, Error> {
-        Self::from_columns(session.run(kind)?, None)
+    fn new(session: &Session, kind: AnalysisKind, verify_cold: bool) -> Result<Self, Error> {
+        Self::from_columns(session.eval(kind, verify_cold)?, None)
     }
 
     fn from_columns(
@@ -277,6 +277,20 @@ pub unsafe extern "C" fn zams_session_set_param(
 }
 
 /// # Safety
+/// Supply an exclusive session and a terminated name, or nulls.
+#[no_mangle]
+pub unsafe extern "C" fn zams_session_patch_param(
+    p: *mut ZamsSession,
+    name: *const c_char,
+    value: f64,
+) -> i32 {
+    // SAFETY: name is borrowed only during the call.
+    guard(PANIC, || unsafe {
+        call(p, |s| s.patch_param(string(name)?, value))
+    })
+}
+
+/// # Safety
 /// A non-null session must be live and exclusively borrowed.
 #[no_mangle]
 pub unsafe extern "C" fn zams_session_set_temp(p: *mut ZamsSession, temp_c: f64) -> i32 {
@@ -314,7 +328,7 @@ macro_rules! run {
         pub unsafe extern "C" fn $name(p: *mut ZamsSession, out: *mut *mut ZamsResult) -> i32 {
             unsafe {
                 session_output(p, out, |s| {
-                    ZamsResult::new(s, AnalysisKind::$kind)?.register()
+                    ZamsResult::new(s, AnalysisKind::$kind, false)?.register()
                 })
             }
         }

@@ -67,6 +67,54 @@ and inspect its `status` for the integer code from [zams.h](include/zams.h).
   includes, file-backed waveforms, external networks, OSDI, installed model
   engines or CLI-specific probe expressions. Use trusted inputs.
 
+## Atomic patches and cold verification
+
+`patch_param(name, value)` and `patch_params(mapping)` validate a complete
+set of absolute overrides before committing it. A batch accepts up to 1024
+distinct, case-insensitive root names including `temp` in degrees Celsius.
+Values must be finite. Unknown names, duplicate names, invalid temperatures
+and failed elaboration leave all previous edits intact. Validation visits
+each sweep point. Convergence is checked when the analysis runs.
+
+```python
+from pyzams import ZamsSession
+
+with ZamsSession() as session:
+    session.source_text("""Divider
+.param top=1k bottom=2k
+V1 in 0 1
+R1 in out {top}
+R2 out 0 {bottom}
+.dc V1 0 1 0.1
+.save v(out)
+.end
+""")
+    session.patch_params({"bottom": 1500, "temp": 45})
+    for top in (900, 1100, 900):
+        session.patch_param("top", top)
+        print(session.run_dc(verify_cold=True).vector("v(out)")[-1])
+```
+
+`eval(analysis, verify_cold=True)` works for `op`, `dc`, `ac`, `tran`, `sp`
+and `noise`. The corresponding `run_*` methods and the `sp()` and `noise()`
+aliases accept the same flag. To verify every such call, set
+`verify_cold=True` on `ZamsSession` or `ZamsSessionPool`. Clones and borrowed
+callback sessions inherit that setting.
+
+The session retains the last expanded input and its parsed deck. Sourcing
+identical cards reuses that parse and clears edits. Each evaluation rebuilds
+the circuit from the current parameters, with no numerical state carried
+between runs. Verification independently reparses the in-memory input,
+replays the exact overrides and worker count, and solves again. This also
+works after included files disappear. Every column name, position, length
+and double bit pattern must match, including axes and signed zero. A mismatch
+raises `ZamsError` with `ZAMS_E_SOLVE` before any result is returned.
+
+The additive ABI 2 functions are `zams_session_patch_param`,
+`zams_session_patch_params` and `zams_session_eval`. The latter accepts a
+`ZAMS_ANALYSIS_*` code, a 0 or 1 verification flag and optional typed
+transient noise settings. See [zams.h](include/zams.h) for the signatures.
+
 ## Clone sessions and sweep in parallel
 
 `session.clone(threads=1)` shares the parsed deck and copies the current
@@ -109,6 +157,8 @@ of `ZamsTaskResult(index, result)` in input order. Exceptions propagate after
 outstanding work drains. The pool limits pending jobs to `max_in_flight`
 (default twice the worker count). The returned list retains all results.
 Use a context manager or `close()` to join threads and release sessions.
+Calling `close()`, `map()` or `run_sweep()` on the same pool from a callback
+or task iterator raises `RuntimeError` immediately.
 
 `workers * threads_per_worker` must fit within `os.cpu_count()`. Each session
 uses 1–20 threads. Only `isolation="thread"` is available. Process isolation

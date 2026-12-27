@@ -262,14 +262,40 @@ impl Deck {
         Ok(cards)
     }
 
-    pub fn check_edits(&self, params: &BTreeMap<String, f64>, temp: Option<f64>) -> Outcome<()> {
-        let cards = self.edited(params, temp, &mut BTreeMap::new())?;
+    fn checked_cards(
+        &self,
+        params: &BTreeMap<String, f64>,
+        temp: Option<f64>,
+        overrides: &mut BTreeMap<String, String>,
+    ) -> Outcome<Cards> {
+        let cards = self.edited(params, temp, overrides)?;
         if !params.is_empty() {
             let known = front::island_parameters(&cards, 0)?;
             if let Some(name) = params.keys().find(|k| !known.contains(*k)) {
                 return Err(Error::Missing(format!("unknown parameter {name:?}")));
             }
         }
+        Ok(cards)
+    }
+
+    pub fn check_edits(&self, params: &BTreeMap<String, f64>, temp: Option<f64>) -> Outcome<()> {
+        self.checked_cards(params, temp, &mut BTreeMap::new())?;
+        Ok(())
+    }
+
+    /// Validate the complete candidate, including dependencies selected by
+    /// conditionals at each point. Validation builds circuits without solving.
+    pub fn validate_edits(
+        &self,
+        workers: usize,
+        params: &BTreeMap<String, f64>,
+        temp: Option<f64>,
+    ) -> Outcome<()> {
+        let mut opts = options(workers)?;
+        opts.validate = true;
+        let cards = self.checked_cards(params, temp, &mut opts.overrides)?;
+        let mut plan = BatchPlan::build(cards, &opts)?;
+        plan.execute(&mut Report::new("batch"), &mut Vec::new())?;
         Ok(())
     }
 
@@ -340,6 +366,9 @@ fn op_card() -> SpiceLine {
 // Match the control VM's integrated noise. Each interval interpolates a
 // power law on log-log axes, with a linear fallback at zero.
 fn noise_power([lo, hi]: [f64; 2], a: f64, b: f64) -> f64 {
+    if hi == lo {
+        return 0.;
+    }
     if lo <= 0. || a <= 0. || b <= 0. || a == b {
         return (hi - lo) * a.midpoint(b);
     }
@@ -375,25 +404,43 @@ fn columns(plots: Vec<Plot>) -> Outcome<Columns> {
     let mut axes: Vec<_> = first.coordinates.keys().cloned().collect();
     let keys = axes.clone();
     crate::analysis::qualify_axes(&labels, &mut axes);
-    let count = plots.iter().map(|p| p.rows().len()).sum();
+    let mut count = 0;
+    for plot in &plots {
+        if column_names(plot) != labels || plot.coordinates.keys().ne(keys.iter()) {
+            return Err(Error::Unsupported("mixed plot schemas".into()));
+        }
+        // Plot::rows uses chunks_exact. Reject a partial final row before it
+        // can disappear, then check the expanded real/imag width before zip.
+        let width = plot.axes().len() + plot.labels.len();
+        if width == 0 || plot.samples.is_empty() || !plot.samples.len().is_multiple_of(width) {
+            return Err(Error::Solve("incomplete plot row".into()));
+        }
+        count += plot.samples.len() / width;
+    }
     let mut columns: Columns = axes
         .into_iter()
         .chain(labels.iter().cloned())
         .map(|name| (name, Vec::with_capacity(count)))
         .collect();
     for plot in plots {
-        if column_names(&plot) != labels || plot.coordinates.keys().ne(keys.iter()) {
-            return Err(Error::Unsupported("mixed plot schemas".into()));
-        }
+        let noise = matches!(plot.analysis, RawAnalysis::Noise { .. });
+        let expected = labels.len() - if noise { 2 } else { 0 };
         let coords: Vec<_> = plot.coordinates.values().copied().collect();
         let mut previous: Option<[f64; 3]> = None;
         let mut power = [0.; 2];
         plot.numeric_rows(|row| {
+            if row.len() != expected {
+                return Err(Error::Solve(format!(
+                    "plot column count mismatch: expected {expected}, got {}",
+                    row.len()
+                ))
+                .into());
+            }
             let mut vectors = columns.iter_mut();
             for (&value, (_, vector)) in coords.iter().chain(row).zip(&mut vectors) {
                 vector.push(value);
             }
-            if matches!(plot.analysis, RawAnalysis::Noise { .. }) {
+            if noise {
                 let &[hz, output, input] = row else {
                     return Err("invalid noise spectrum".into());
                 };
@@ -411,6 +458,40 @@ fn columns(plots: Vec<Plot>) -> Outcome<Columns> {
         })?;
     }
     Ok(columns)
+}
+
+#[test]
+fn embedded_rejects_malformed_sp_rows() {
+    use super::Sample::{Complex, Real};
+    let plot = |samples| Plot {
+        file: Default::default(),
+        kind: FileKind::Npy,
+        append: false,
+        title: String::new(),
+        analysis: RawAnalysis::Sp(1),
+        encoding: super::Encoding::Binary,
+        labels: vec!["s_1_1".into()],
+        nodes: vec![],
+        bias: None,
+        values: vec![],
+        coordinates: BTreeMap::new(),
+        samples,
+        data: None,
+        custom: None,
+    };
+    for samples in [
+        vec![Real(1.), Complex(2., 3.), Real(4.)],
+        vec![Real(1.), Real(2.)],
+        vec![Complex(1., 0.), Complex(2., 3.)],
+    ] {
+        assert!(matches!(columns(vec![plot(samples)]), Err(Error::Solve(_))));
+    }
+}
+
+#[test]
+fn embedded_repeated_frequency_adds_zero_noise_power() {
+    assert_eq!(noise_power([1e3, 1e3], 1e-18, 2e-18), 0.);
+    assert_eq!(noise_power([1e3, 1e3], 2e-18, 1e-18), 0.);
 }
 
 #[test]

@@ -9,6 +9,9 @@
         zams_session_source_file;
         zams_session_set_param;
         zams_session_set_temp;
+        zams_session_patch_param;
+        zams_session_patch_params;
+        zams_session_eval;
         zams_session_run_op;
         zams_session_run_dc;
         zams_session_run_tran;

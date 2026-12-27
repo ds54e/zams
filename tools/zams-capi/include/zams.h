@@ -116,6 +116,25 @@ typedef struct {
 typedef uint64_t ZamsSnapshot; /* opaque ID, zero is invalid */
 typedef struct { const char *name; double value; } ZamsEdit;
 
+/* Atomic absolute patches on a loaded deck. Names are case-insensitive
+ * root parameters or "temp" in degrees Celsius. Supply at most 1024 unique
+ * edits. A failed patch leaves every previous setting in force. */
+int32_t zams_session_patch_param(ZamsSession *session, const char *name, double value);
+int32_t zams_session_patch_params(ZamsSession *session, const ZamsEdit *edits, size_t count);
+
+#define ZAMS_ANALYSIS_OP    1
+#define ZAMS_ANALYSIS_DC    2
+#define ZAMS_ANALYSIS_AC    3
+#define ZAMS_ANALYSIS_TRAN  4
+#define ZAMS_ANALYSIS_SP    5
+#define ZAMS_ANALYSIS_NOISE 6
+/* Use a ZAMS_ANALYSIS_* code. Pass NULL for noise except for typed TRAN.
+ * With verify_cold=1, independently reparse the closed source and compare
+ * every output bit before returning. A mismatch returns ZAMS_E_SOLVE and
+ * clears *out. With verify_cold=0 this is the ordinary run. */
+int32_t zams_session_eval(ZamsSession *session, uint32_t analysis, uint32_t verify_cold,
+                          const ZamsNoise *noise, ZamsResult **out);
+
 /* Session ownership and error rules above apply here too. Supply a
  * self-contained .tran deck. Results include accepted time_s and all
  * named voltages plus a JSON report. Noise is optional except on the

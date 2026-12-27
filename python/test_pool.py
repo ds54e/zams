@@ -268,6 +268,47 @@ class PoolTests(unittest.TestCase):
             pool.map(lambda s, i: finished.append(i), check_submission())
         self.assertEqual(consumed, finished)
 
+    def test_same_pool_reentry_from_callbacks_and_iterators_raises(self):
+        with z.ZamsSessionPool(PAD, max_in_flight=1) as pool:
+            # Bound a regression so a missing guard fails the test instead of
+            # leaving a worker waiting forever on the submitter's lock.
+            lock = pool._lock
+
+            class BoundedLock:
+                def __enter__(self):
+                    if not lock.acquire(timeout=2):
+                        raise AssertionError("recursive pool lock acquisition")
+
+                def __exit__(self, *exc):
+                    lock.release()
+
+            pool._lock = BoundedLock()
+            for reenter in (pool.close, lambda: pool.map([]),
+                            lambda: pool.map(lambda s, i: i, []),
+                            lambda: pool.run_sweep([])):
+                def tasks():
+                    yield {"r": 130}
+                    reenter()
+
+                class ReenterOnIter:
+                    def __iter__(self):
+                        reenter()
+                        return iter(())
+
+                with self.assertRaisesRegex(RuntimeError, "re-entrant"):
+                    pool.map(lambda s, i: reenter(), [1])
+                with self.assertRaisesRegex(RuntimeError, "re-entrant"):
+                    pool.run_sweep(tasks(), analysis="sp")
+                with self.assertRaisesRegex(RuntimeError, "re-entrant"):
+                    pool.run_sweep(ReenterOnIter())
+                with self.assertRaisesRegex(RuntimeError, "re-entrant"):
+                    pool.map(lambda s, i: i, tasks())
+                # Both the submitting thread and the worker can be reused.
+                self.assertEqual(pool.map(lambda s, i: i, [3])[0].result, 3)
+            with z.ZamsSessionPool(PAD) as other:
+                row = pool.map(lambda s, i: other.run_sweep([{}], analysis="sp"), [1])[0]
+                self.assertAlmostEqual(row.result[0].result.vector("s_2_1_re")[0], .5)
+
     def test_file_snapshot_never_needs_original_includes(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "pad.sp"

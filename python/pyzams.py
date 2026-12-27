@@ -2,7 +2,7 @@
 
 import ctypes as _ct
 from concurrent import futures as _futures
-from contextlib import ExitStack as _ExitStack
+from contextlib import ExitStack as _ExitStack, contextmanager as _contextmanager
 from dataclasses import dataclass as _dataclass, field as _field
 import json as _json
 import math as _math
@@ -26,6 +26,8 @@ ZAMS_E_PARSE = 3
 ZAMS_E_SOLVE = 4
 ZAMS_E_PANIC = 5
 ZAMS_E_NOT_FOUND = 6
+
+_ANALYSES = {"op": 1, "dc": 2, "ac": 3, "tran": 4, "sp": 5, "noise": 6}
 
 
 class ZamsError(RuntimeError):
@@ -120,7 +122,7 @@ def _load():
     bind("session_source_file", status, handle, text)
     bind("session_set_param", status, handle, text, _ct.c_double)
     bind("session_set_temp", status, handle, _ct.c_double)
-    for mode in ("op", "dc", "tran", "ac", "sp", "noise"):
+    for mode in _ANALYSES:
         bind("session_run_" + mode, status, handle, out)
     bind("result_vector_count", size, handle)
     bind("result_vector_name", text, handle, size)
@@ -135,6 +137,11 @@ def _load():
         if sizeof(index) != _ct.sizeof(layout):
             raise ImportError(f"libzams size mismatch for {layout.__name__}")
     noise, watch = _ct.POINTER(_Noise), _ct.POINTER(_Watch)
+    # Older ABI 2 builds can still serve the original methods.
+    if hasattr(lib, "zams_session_eval"):
+        bind("session_eval", status, handle, _u32, _u32, noise, out)
+        bind("session_patch_param", status, handle, text, _f64)
+        bind("session_patch_params", status, handle, _ct.POINTER(_Edit), size)
     bind("result_json", text, handle)
     bind("session_run_tran_noise", status, handle, noise, out)
     bind("session_run_watch", status, handle, watch, noise, out)
@@ -151,6 +158,13 @@ def _load():
 
 
 _lib = _load()
+
+
+def _extension(name):
+    func = getattr(_lib, "zams_session_" + name, None)
+    if func is None:
+        raise ZamsError(ZAMS_E_UNSUPPORTED, f"libzams lacks session {name} support")
+    return func
 
 
 def _string(s):
@@ -237,22 +251,25 @@ class ZamsResult(_Owner):
 class ZamsSession(_Owner):
     """A reusable SPICE deck with its own 1..20 worker budget."""
 
-    def __init__(self, threads=1):
-        self._prepare(threads)
+    def __init__(self, threads=1, *, verify_cold=False):
+        self._prepare(threads, verify_cold)
         status = _lib.zams_session_open(threads, _ct.byref(self._handle))
         if status:
             raise ZamsError(status, "cannot open session")
 
-    def _prepare(self, threads):
+    def _prepare(self, threads, verify_cold):
         if type(threads) is not int or not 1 <= threads <= 20:
             raise ZamsError(ZAMS_E_INVALID_ARG, "expected 1..20 workers")
+        self._verify_cold = bool(_flag(verify_cold))
+        if self._verify_cold:
+            _extension("eval")
         self._lock = _threading.Lock()
         self._init_handle(_lib.zams_session_close)
 
     def clone(self, threads=1):
         """Share the loaded deck and copy current overrides into a new session."""
         child = object.__new__(ZamsSession)
-        child._prepare(threads)
+        child._prepare(threads, self._verify_cold)
         try:
             self._call(_lib.zams_session_clone, threads, _ct.byref(child._handle))
             return child
@@ -307,6 +324,15 @@ class ZamsSession(_Owner):
     def set_temp(self, temp_c):
         self._call(_lib.zams_session_set_temp, _number(temp_c))
 
+    def patch_param(self, name, value):
+        """Validate and commit one absolute root parameter or temperature."""
+        self._call(_extension("patch_param"), _string(name), _finite(value))
+
+    def patch_params(self, params):
+        """Commit a mapping of root parameters and optional temp atomically."""
+        edits = _edits(params)
+        self._call(_extension("patch_params"), edits, len(edits))
+
     def _run(self, func, *args):
         result = ZamsResult._empty()
         try:
@@ -317,22 +343,34 @@ class ZamsSession(_Owner):
             result._finalizer()
             raise
 
-    def run_op(self):
-        return self._run(_lib.zams_session_run_op)
+    def eval(self, analysis, *, verify_cold=False, noise=None):
+        """Run an analysis, optionally certifying every vector against a fresh parse."""
+        if analysis not in _ANALYSES:
+            raise ValueError(f"unknown analysis {analysis!r}")
+        if noise is not None and analysis != "tran":
+            raise ZamsError(ZAMS_E_INVALID_ARG, "transient noise requires tran")
+        if _flag(verify_cold) or self._verify_cold:
+            return self._run(_extension("eval"), _ANALYSES[analysis], 1, _noise(noise))
+        if noise is not None:
+            return self._run(_lib.zams_session_run_tran_noise, _noise(noise))
+        return self._run(getattr(_lib, "zams_session_run_" + analysis))
 
-    def run_dc(self):
-        return self._run(_lib.zams_session_run_dc)
+    def run_op(self, *, verify_cold=False):
+        return self.eval("op", verify_cold=verify_cold)
+
+    def run_dc(self, *, verify_cold=False):
+        return self.eval("dc", verify_cold=verify_cold)
 
     def run_tran(self, *, noise_fmax=None, noise_seed=0, noise_scale=1.0,
-                 noise_flicker=False):
+                 noise_flicker=False, verify_cold=False):
         """Use the print grid by default. Typed noise returns accepted samples."""
         if noise_fmax is None:
             if (_uint(noise_seed) or _finite(noise_scale) != 1.0
                     or _flag(noise_flicker)):
                 raise ZamsError(ZAMS_E_INVALID_ARG, "noise options require noise_fmax")
-            return self._run(_lib.zams_session_run_tran)
+            return self.eval("tran", verify_cold=verify_cold)
         cfg = TransientNoise(noise_fmax, noise_seed, noise_scale, noise_flicker)
-        return self._run(_lib.zams_session_run_tran_noise, _noise(cfg))
+        return self.eval("tran", verify_cold=verify_cold, noise=cfg)
 
     def run_watch(self, watch, *, noise=None):
         """Run from bias until irreversible failure or the transient stop."""
@@ -352,16 +390,19 @@ class ZamsSession(_Owner):
             mark._finalizer()
             raise
 
-    def run_ac(self):
-        return self._run(_lib.zams_session_run_ac)
+    def run_ac(self, *, verify_cold=False):
+        return self.eval("ac", verify_cold=verify_cold)
 
-    def sp(self):
+    def run_sp(self, *, verify_cold=False):
         """Return the .sp frequency grid and complex S/Y/Z matrix columns."""
-        return self._run(_lib.zams_session_run_sp)
+        return self.eval("sp", verify_cold=verify_cold)
 
-    def noise(self):
+    def run_noise(self, *, verify_cold=False):
         """Return .noise input/output PSDs and cumulative RMS noise."""
-        return self._run(_lib.zams_session_run_noise)
+        return self.eval("noise", verify_cold=verify_cold)
+
+    sp = run_sp
+    noise = run_noise
 
 
 @_dataclass(frozen=True)
@@ -382,10 +423,6 @@ class ZamsTaskResult(_typing.Generic[_T]):
 
     index: int
     result: _T
-
-
-_ANALYSES = {"op": "run_op", "dc": "run_dc", "ac": "run_ac", "tran": "run_tran",
-             "sp": "sp", "noise": "noise"}
 
 
 def _sweep_task(task, analysis):
@@ -436,11 +473,19 @@ class _PoolWorker:
         if func is not None:
             value = func(self.session, item)
         else:
-            for name, value in item.params.items():
-                self.session.set_param(name, value)
-            if item.temp is not None:
-                self.session.set_temp(item.temp)
-            value = getattr(self.session, _ANALYSES[item.analysis])()
+            if keys and hasattr(_lib, "zams_session_patch_params"):
+                params = dict(item.params)
+                if item.temp is not None:
+                    if "temp" in params:
+                        raise ZamsError(ZAMS_E_INVALID_ARG, "duplicate parameter temp")
+                    params["temp"] = item.temp
+                self.session.patch_params(params)
+            elif keys:  # Original ABI 2 library
+                for name, value in item.params.items():
+                    self.session.set_param(name, value)
+                if item.temp is not None:
+                    self.session.set_temp(item.temp)
+            value = self.session.eval(item.analysis)
         return ZamsTaskResult(index, value)
 
 
@@ -452,7 +497,7 @@ class ZamsSessionPool:
     """
 
     def __init__(self, deck_source, workers=1, threads_per_worker=1,
-                 isolation="thread", max_in_flight=None):
+                 isolation="thread", max_in_flight=None, *, verify_cold=False):
         if isolation == "process":
             raise NotImplementedError(
                 "process isolation over zams rpc --stdio is deferred to V13-3b")
@@ -470,9 +515,10 @@ class ZamsSessionPool:
             raise ValueError("max_in_flight must be a positive integer")
         self._limit = max_in_flight
         self._lock = _threading.Lock()
+        self._active = _threading.local()
         self._available = _queue.SimpleQueue()
         with _ExitStack() as stack:
-            template = stack.enter_context(ZamsSession(threads_per_worker))
+            template = stack.enter_context(ZamsSession(threads_per_worker, verify_cold=verify_cold))
             if isinstance(deck_source, str) and ("\n" in deck_source or "\r" in deck_source):
                 template.source_text(deck_source)
             else:
@@ -495,16 +541,28 @@ class ZamsSessionPool:
     def __exit__(self, exc_type, exc, tb):
         self.close()
 
+    @_contextmanager
+    def _guard(self):
+        # A submitting iterator owns the lock, and the submitter waits for
+        # every worker callback. Neither may wait for this same pool again.
+        if getattr(self._active, "busy", False):
+            raise RuntimeError("re-entrant call to the same session pool")
+        self._active.busy = True
+        try:
+            yield
+        finally:
+            self._active.busy = False
+
     def close(self):
         """Join outstanding calls before releasing any session handles."""
-        with self._lock:
+        with self._guard(), self._lock:
             if self._resources is not None:
                 self._resources.close()
                 self._resources = None
 
     def run_sweep(self, tasks, analysis="op") -> _typing.List[ZamsTaskResult[ZamsResult]]:
         """Run ZamsTask objects or mappings of params, temp and analysis in order."""
-        return self._collect(None, (_sweep_task(task, analysis) for task in tasks))
+        return self._collect(None, tasks, analysis)
 
     def map(self, func, iterable=None) -> _typing.List[ZamsTaskResult]:
         """Return ordered results for func(session, item), or pass tasks as in run_sweep."""
@@ -515,15 +573,16 @@ class ZamsSessionPool:
         return self._collect(func, iterable)
 
     def _run(self, index, func, item):
-        worker = self._available.get()
-        try:
-            return worker.run(index, func, item)
-        finally:
-            self._available.put(worker)
+        with self._guard():
+            worker = self._available.get()
+            try:
+                return worker.run(index, func, item)
+            finally:
+                self._available.put(worker)
 
-    def _collect(self, func, items):
+    def _collect(self, func, items, analysis=None):
         # Serialize callers so the submission bound applies across the pool.
-        with self._lock:
+        with self._guard(), self._lock:
             self._require_open()
             pending = set()
             results = []
@@ -537,6 +596,8 @@ class ZamsSessionPool:
 
             try:
                 for index, item in enumerate(items):
+                    if func is None:
+                        item = _sweep_task(item, analysis)
                     results.append(None)
                     pending.add(self._executor.submit(self._run, index, func, item))
                     if len(pending) == self._limit:
@@ -586,6 +647,13 @@ def _bounded(values, limit):
 def _array(values):
     items = _bounded(values, 4096)
     return (_f64 * len(items))(*map(_finite, items))
+
+
+def _edits(params):
+    if not hasattr(params, "items"):
+        raise ZamsError(ZAMS_E_INVALID_ARG, "expected a parameter mapping")
+    pairs = _bounded(params.items(), 1024)
+    return (_Edit * len(pairs))(*(_Edit(_string(k), _finite(v)) for k, v in pairs))
 
 
 @_dataclass(frozen=True)
@@ -684,10 +752,7 @@ class ZamsSnapshot(_Owner):
     def fork_result(self, params=None, *, watch=None):
         """Return accepted time and voltage vectors with a .report dictionary."""
         self._require_open()
-        if params is not None and not hasattr(params, "items"):
-            raise ZamsError(ZAMS_E_INVALID_ARG, "expected a parameter mapping")
-        pairs = () if params is None else _bounded(params.items(), 1024)
-        edits = (_Edit * len(pairs))(*(_Edit(_string(k), _finite(v)) for k, v in pairs))
+        edits = _edits({} if params is None else params)
         predicate = None if watch is None else _watch(watch)
         return _result(_lib.zams_snapshot_fork, self._handle, edits, len(edits), predicate)
 

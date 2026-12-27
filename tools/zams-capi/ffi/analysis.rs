@@ -1,8 +1,8 @@
 //! ABI 2. C callers own all input storage until the call (and its scoped
 //! workers) returns. See zams.h for alignment, array and callback contracts.
 use super::{
-    guard, session_output, status, string, valid, Handles, ZamsResult, ZamsSession, INVALID_ARG,
-    OK, PANIC, RESULTS,
+    call, guard, session_output, status, string, valid, AnalysisKind, Handles, ZamsResult,
+    ZamsSession, INVALID_ARG, OK, PANIC, RESULTS,
 };
 use crate::{
     invalid, reports,
@@ -234,6 +234,67 @@ pub unsafe extern "C" fn zams_result_json(result: *const ZamsResult) -> *const c
 
 static SNAPSHOTS: Handles<Snapshot> = Handles::new();
 
+// SAFETY: the array and each terminated name must remain readable for 'a.
+unsafe fn parameter_edits<'a>(edits: *const ZamsEdit, count: usize) -> Result<Vec<(&'a str, f64)>> {
+    unsafe {
+        array(edits, count, 1024)?
+            .iter()
+            .map(|e| Ok((string(e.name)?, e.value)))
+            .collect()
+    }
+}
+
+/// # Safety
+/// Supply an exclusive session and a readable array of named edits.
+#[no_mangle]
+pub unsafe extern "C" fn zams_session_patch_params(
+    session: *mut ZamsSession,
+    edits: *const ZamsEdit,
+    count: usize,
+) -> i32 {
+    guard(PANIC, || unsafe {
+        call(session, |s| s.patch_params(&parameter_edits(edits, count)?))
+    })
+}
+
+/// # Safety
+/// Supply an exclusive session, optional readable transient noise settings,
+/// and a disjoint writable result slot.
+#[no_mangle]
+pub unsafe extern "C" fn zams_session_eval(
+    session: *mut ZamsSession,
+    analysis: u32,
+    verify_cold: u32,
+    settings: *const ZamsNoise,
+    out: *mut *mut ZamsResult,
+) -> i32 {
+    unsafe {
+        session_output(session, out, |s| {
+            let kind = match analysis {
+                1 => AnalysisKind::Op,
+                2 => AnalysisKind::Dc,
+                3 => AnalysisKind::Ac,
+                4 => AnalysisKind::Tran,
+                5 => AnalysisKind::Sp,
+                6 => AnalysisKind::Noise,
+                _ => return Err(invalid("unknown analysis")),
+            };
+            if verify_cold > 1 {
+                return Err(invalid("verify_cold must be 0 or 1"));
+            }
+            let verify = verify_cold == 1;
+            if settings.is_null() {
+                ZamsResult::new(s, kind, verify)?.register()
+            } else if kind == AnalysisKind::Tran {
+                let noise = noise(settings)?.ok_or_else(|| invalid("missing transient noise"))?;
+                ZamsResult::trace(s.eval_tran_noise(noise, verify)?)?.register()
+            } else {
+                Err(invalid("transient noise requires a transient analysis"))
+            }
+        })
+    }
+}
+
 /// # Safety
 /// Supply an exclusive session, optional noise, an array of element names
 /// and a disjoint writable ID. Names are borrowed only during this call.
@@ -276,7 +337,7 @@ pub unsafe extern "C" fn zams_session_run_tran_noise(
     unsafe {
         session_output(session, out, |s| {
             let noise = noise(settings)?.ok_or_else(|| invalid("missing transient noise"))?;
-            ZamsResult::trace(s.transient()?.run(Some(noise), None)?)?.register()
+            ZamsResult::trace(s.eval_tran_noise(noise, false)?)?.register()
         })
     }
 }
@@ -361,10 +422,7 @@ pub unsafe extern "C" fn zams_snapshot_fork(
                 .ok()
                 .and_then(|key| SNAPSHOTS.get(key))
                 .ok_or_else(|| invalid("invalid or closed snapshot"))?;
-            let edits = array(edits, count, 1024)?
-                .iter()
-                .map(|e| Ok((string(e.name)?, e.value)))
-                .collect::<Result<Vec<_>>>()?;
+            let edits = parameter_edits(edits, count)?;
             let spec = if predicate.is_null() {
                 None
             } else {
