@@ -96,12 +96,24 @@ if (len(lock.splitlines()) != 65 or not lock.endswith("\n")
     fail(f"Cargo.lock must have 65 lines and only cfg-if, libloading, windows-link (got {external})")
 
 # Check Zams package pins without changing independent bridge or dependency versions.
+def check_lock_versions(path):
+    packages = parse_toml(read(path))["package"]
+    versions = [p["version"] for p in packages if p["name"].startswith("zams-")]
+    if set(versions) != {ver}:
+        fail(f"{path}: expected Zams package versions {ver}, got {versions}")
+    return packages
+
 for path in ("Cargo.lock", "tests_icarus_vpi/solver_bridge/Cargo.lock",
              "tools/zams-cosim-celox/Cargo.lock", "tools/zams-cosim-runner-core/Cargo.lock",
              "tools/zams-cosim-veryl/Cargo.lock", "tools/zams-fair-bench/Cargo.lock"):
-    versions = re.findall(r'^name = "zams-[^"]+"\nversion = "([^"]+)"', read(path), re.M)
-    if set(versions) != {ver}:
-        fail(f"{path}: expected Zams package versions {ver}, got {versions}")
+    check_lock_versions(path)
+
+capi_lock = Path("tools/zams-capi/Cargo.lock")
+if capi_lock.exists():
+    capi_external = {p["name"] for p in check_lock_versions(capi_lock) if "source" in p}
+    extra = capi_external - {name for name, _ in external}
+    if extra:
+        fail(f"{capi_lock}: unexpected external crates {sorted(extra)}")
 
 # README.md parity
 readme = open("README.md", encoding="utf-8").read()
@@ -180,10 +192,14 @@ for manifest in sorted(Path("tools").glob("*/Cargo.toml")):
         celox_rust = tool_rust
     elif tool_rust != rust:
         fail(f"{manifest}: expected Rust {rust}")
-    locked = parse_toml(read(manifest.with_name("Cargo.lock")))["package"]
+    # C-ABI dependencies are local paths. Only runners have family pins.
+    lockfile = manifest.with_name("Cargo.lock")
+    locked = [] if lockfile == capi_lock else parse_toml(read(lockfile))["package"]
     for crate, dep in tool.get("dependencies", {}).items():
         if isinstance(dep, dict) and "path" in dep:
             continue
+        if lockfile == capi_lock:
+            fail(f"{manifest}: expected a path dependency for {crate}")
         req = dep["version"] if isinstance(dep, dict) else dep
         family = crate.split("-")[0]
         versions = [p["version"] for p in locked if p["name"] == crate and "source" in p]
