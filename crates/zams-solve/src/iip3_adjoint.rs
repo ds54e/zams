@@ -100,6 +100,16 @@ fn dbm(peak: f64, ohm: f64) -> f64 {
     20. * peak.log10() + 10. * (500_f64.log10() - ohm.log10())
 }
 
+// Both the magnitude adjoint and the log-power slope divide by the bin
+// magnitude. Require a margin over the measured residual even for tiny RF
+// signals, and over roundoff relative to each adjacent carrier.
+fn resolved_im3([a, b, lo, hi]: [f64; 4], residual_inf: f64) -> bool {
+    let floor = 1e4 * residual_inf.max(1e-16);
+    [(lo, a), (hi, b)]
+        .into_iter()
+        .all(|(im3, fund)| im3 > floor && im3 > 1e-12 * fund)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Gradient {
     pub parameter: String,
@@ -199,14 +209,32 @@ struct Plan {
 }
 
 impl Plan {
+    fn add_axis(axes: &mut BTreeMap<String, Axis>, key: String, axis: Axis) -> Result<()> {
+        use std::collections::btree_map::Entry;
+        match axes.entry(key) {
+            Entry::Occupied(e) => Err(error(format!("ambiguous two-tone parameter {}", e.key()))),
+            Entry::Vacant(e) => {
+                e.insert(axis);
+                Ok(())
+            }
+        }
+    }
+
     fn bind(deck: &SpiceDeck, base_hz: f64) -> Result<Self> {
         let mut axes = BTreeMap::new();
+        let mut add = |key, axis| Self::add_axis(&mut axes, key, axis);
         let mut drive = None;
         let mut names = BTreeSet::new();
         for e in deck.elements() {
             let name = e.name.to_ascii_lowercase();
             if !names.insert(name.clone()) {
                 return Err(error(format!("ambiguous two-tone device {name}")));
+            }
+            // Reject any separate multiplier before binding even a subset.
+            // Elaboration already folds scalar R/L/C into effective values.
+            // Model-backed diodes and MOS1 carry copies on the device stamp.
+            if e.multiplier != 1. {
+                return Err(error(format!("unsupported two-tone multiplier on {name}")));
             }
             let model = e.args.first().and_then(|key| deck.models.get(key));
             let unsupported = || error(format!("unsupported two-tone device {name}"));
@@ -234,54 +262,51 @@ impl Plan {
                             .ok_or_else(|| error("invalid SIN at HB base frequency"))?,
                     });
                     let offset = format!("{name}.offset");
-                    axes.insert(offset.clone(), Axis::Primitive(offset));
-                    axes.insert(format!("{name}.amplitude"), Axis::Amplitude);
+                    add(offset.clone(), Axis::Primitive(offset))?;
+                    add(format!("{name}.amplitude"), Axis::Amplitude)?;
                 }
-                'v' | 'i'
-                    if e.multiplier == 1.
-                        && (e.args.len() == 1 || e.args.len() == 2 && e.args[0] == "dc") =>
-                {
-                    axes.insert(name.clone(), Axis::Primitive(name));
+                'v' | 'i' if e.args.len() == 1 || e.args.len() == 2 && e.args[0] == "dc" => {
+                    add(name.clone(), Axis::Primitive(name))?;
                 }
                 'r' | 'c' | 'l' if e.args.len() == 1 && model.is_none() => {
-                    axes.insert(name.clone(), Axis::Primitive(name));
+                    add(name.clone(), Axis::Primitive(name))?;
                 }
                 'd' => {
                     let value = |key| model?.numeric.iter().find(|(k, _)| k == key).map(|p| p.1);
                     let is = format!("{name}.is");
-                    axes.insert(is.clone(), Axis::Primitive(is));
+                    add(is.clone(), Axis::Primitive(is))?;
                     let vt = format!("{name}.vt");
                     if model.is_none() && e.args.len() == 2 {
-                        axes.insert(vt.clone(), Axis::Primitive(vt));
+                        add(vt.clone(), Axis::Primitive(vt))?;
                     } else {
-                        axes.insert(
+                        add(
                             format!("{name}.n"),
                             Axis::Emission {
                                 vt,
                                 n: value("n").unwrap_or(1.),
                             },
-                        );
+                        )?;
                     }
                     if value("cjo").is_some_and(|x| x > 0.) {
-                        axes.insert(
+                        add(
                             format!("{name}.cj0"),
                             Axis::Primitive(format!("{name}.cjo")),
-                        );
+                        )?;
                     }
                     if value("rs").is_some_and(|x| x > 0.) {
                         let rs = format!("{name}.rs");
-                        axes.insert(rs.clone(), Axis::Primitive(rs));
+                        add(rs.clone(), Axis::Primitive(rs))?;
                     }
                 }
                 'm' if model.is_some_and(|m| m.is_mos1()) && !deck.meyer_mos1 => {
                     for field in ["w", "l", "vto", "kp", "lambda"] {
-                        axes.insert(
+                        add(
                             format!("{name}.{field}"),
                             Axis::Mos {
                                 instance: name.clone(),
                                 field,
                             },
-                        );
+                        )?;
                     }
                 }
                 _ => return Err(unsupported()),
@@ -538,7 +563,7 @@ impl Axis {
                 let mos = c
                     .mos1_instance(instance)
                     .ok_or_else(|| error("missing MOS1 stamp"))?;
-                let partial = MosPartial::new(mos, None, field, 1.)
+                let partial = MosPartial::new(mos, None, field, mos.multiplier)
                     .ok_or_else(|| error("unsupported MOS1 partial"))?;
                 let rows = mos.terminals.map(|node| c.residual_row(node));
                 let mut stamp = LocalStamp::default();
@@ -568,6 +593,9 @@ impl Axis {
 /// (literal IS/VT pairs use .vt). MOS1 uses .w, .l, .vto, .kp, .lambda
 /// in intrinsic SI units at operating temperature, with signed VTO.
 /// Parameters belong to individual instances, including for shared models.
+/// Scalar passives and literal IS use their flattened values (`R/m`, `L/m`,
+/// `C*m`, `IS*m`). Model parameters are per copy. Separate multipliers on
+/// current sources and bare diodes are unsupported.
 /// The drive phase, frequencies and reference impedances are fixed.
 pub fn solve(
     template: &SpiceTemplate,
@@ -627,23 +655,28 @@ pub fn solve(
         .points
         .pop()
         .ok_or_else(|| error("missing two-tone HB orbit"))?;
-    if result.im3_lo_dbc.is_none() || result.im3_hi_dbc.is_none() || !c.traits().nonlinear() {
-        return Err(error("unresolved two-tone IM3 product"));
-    }
     let orbit = result.orbit;
     let [a, b] = config.tones;
     let bins = [a, b, 2 * a - b, 2 * b - a];
     let peaks = bins.map(|h| 2. * orbit.harmonics[h][output.0].abs());
+
+    c.scale_drive(0.);
+    let grid = Grid::new(&orbit);
+    let states = orbit.phase_states();
+    let residual_inf = grid.residual(&c, &states, source, config.tones, drive.unit * drive.peak)?;
+    if !resolved_im3(peaks, residual_inf)
+        || result.im3_lo_dbc.is_none()
+        || result.im3_hi_dbc.is_none()
+        || !c.traits().nonlinear()
+    {
+        return Err(error("unresolved two-tone IM3 product"));
+    }
     let metrics = Metrics::new(
         peaks,
         peaks.map(|v| dbm(v, config.load_ohm)),
         dbm(drive.peak, config.input_ohm),
     )?;
 
-    c.scale_drive(0.);
-    let grid = Grid::new(&orbit);
-    let states = orbit.phase_states();
-    let residual_inf = grid.residual(&c, &states, source, config.tones, drive.unit * drive.peak)?;
     let jacobian = grid.jacobian(&c, &states)?;
     let mut lu = LinearLu::factor(&jacobian, &Backend::Sparse, 1)?;
     work.factorizations += 1;
@@ -778,13 +811,12 @@ D1 out 0 clamp
 
     // Fresh circuits, cold Newton solves and independent readout equations.
     // No derivative, seed, or operating point comes from the adjoint path.
-    fn oracle(p: [f64; N]) -> Result<[f64; 13]> {
-        let c = crate::parse_netlist(&stage(p))?;
+    fn oracle(text: &str, input: f64) -> Result<[f64; 13]> {
+        let c = crate::parse_netlist(text)?;
         c.set_osdi_workers(1);
         let out = c.node("out").unwrap();
         let mut cfg = Circuit::hb_power_sweep_config(200e6, 31, c.branch("vrf").unwrap(), out);
         cfg.rtol = 1e-13;
-        let input = p[N - 1];
         let result = c.run_hb_two_tone_sweep_recycled(&[input], cfg.two_tone([5, 6]))?;
         let spectrum = &result.points[0].orbit.harmonics;
         let [a, b, x, y] = [5, 6, 4, 7].map(|h| 2. * spectrum[h][out.0].abs());
@@ -816,7 +848,68 @@ D1 out 0 clamp
         let single = solve(&deck, 0, CONFIG, &["m1.w"])?;
         assert_eq!(single.work, r.work);
         assert_eq!(single.gradients, [r.gradients[10].clone()]);
-        assert_eq!(r.gradients.len(), N);
+        check_fd(&r, NAMES, NOMINAL, |p| oracle(&stage(p), p[N - 1]))
+    }
+
+    #[test]
+    fn shared_pmos_and_diode_two_step_central_fd() -> Result<()> {
+        const DRIVE: f64 = 0.018;
+        let names = [
+            "d1.rs", "d1.is", "d1.n", "d1.cj0", "dlit.is", "dlit.vt", "ibias", "mp1.vto",
+            "mp2.vto", "mp1.w", "rd", "ld", "cout",
+        ];
+        let nominal = [
+            200., 1e-12, 1.2, 0.12e-12, 1e-13, 0.027, 0.35e-3, -0.38, -0.38, 9e-6, 800., 60e-9,
+            0.35e-12,
+        ];
+        let pair = |p: [f64; 13]| {
+            let [rs, isat, n, cj, lit_is, vt, bias, vto1, vto2, w, r, l, c] = p;
+            // DELVTO perturbs just one signed threshold on the shared card.
+            let (dv1, dv2) = (vto1 + 0.38, vto2 + 0.38);
+            // Invert m=2 folding so FD steps are in flattened SI units.
+            let (r, l, c, lit_is) = (2. * r, 2. * l, c / 2., lit_is / 2.);
+            format!(
+                "Vdd dd 0 1.2
+Vrf gate 0 SIN(0.39 {DRIVE} 200meg 0 0 23)
+Ibias 0 out DC {bias:e}
+Mp1 out gate dd dd shared w={w:e} l=1u m=2 delvto={dv1:e}
+Mp2 out gate dd dd shared w=12u l=1u delvto={dv2:e}
+.model shared PMOS(level=1 vto=-0.38 kp=200u lambda=0.23 cox=3m cgdo=0.5n cgso=0.4n)
+Rd load 0 {r:e} m=2
+Ld out load {l:e} m=2
+Cout out 0 {c:e} m=2
+D1 out 0 clamp m=2
+.model clamp D(is={isat:e} n={n:e} rs={rs:e} cj0={cj:e} vj=0.92 m=0.45 tt=8p)
+Dlit out 0 {lit_is:e} {vt:e} m=2"
+            )
+        };
+        let deck = template(&pair(nominal))?;
+        let r = solve(&deck, 0, CONFIG, &names)?;
+        check_fd(&r, names, nominal, |p| oracle(&pair(p), DRIVE))
+    }
+
+    fn check_fd<const M: usize>(
+        r: &Iip3Report,
+        names: [&str; M],
+        nominal: [f64; M],
+        readout: impl Fn([f64; M]) -> Result<[f64; 13]>,
+    ) -> Result<()> {
+        let metrics = [
+            "input_dbm",
+            "fund_v[0]",
+            "fund_v[1]",
+            "im3_v[0]",
+            "im3_v[1]",
+            "fund_dbm[0]",
+            "fund_dbm[1]",
+            "im3_dbm[0]",
+            "im3_dbm[1]",
+            "iip3_dbm[0]",
+            "iip3_dbm[1]",
+            "oip3_dbm[0]",
+            "oip3_dbm[1]",
+        ];
+        assert_eq!(r.gradients.len(), M);
         assert_eq!(r.work.hb_solves, 1);
         assert_eq!(r.work.factorizations, 1);
         assert_eq!(r.work.transpose_solves, 4);
@@ -824,46 +917,95 @@ D1 out 0 clamp
         assert!(r.residual_inf <= 1e-12);
         eprintln!(
             "{} parameters, {:?}, residual {:.4e}, {:?}",
-            N, r.work, r.residual_inf, r.metrics
+            M, r.work, r.residual_inf, r.metrics
         );
-        for (x, y) in r.metrics.values().zip(oracle(NOMINAL)?) {
+        for (x, y) in r.metrics.values().zip(readout(nominal)?) {
             assert!((x - y).abs() <= 1e-10 * y.abs(), "{x:e} vs {y:e}");
         }
-        let mut worst = [0_f64; 2];
+        let mut worst = [(f64::NEG_INFINITY, "", "", 0., 0., 0.); 2];
         for (i, g) in r.gradients.iter().enumerate() {
-            assert_eq!(g.parameter, NAMES[i]);
-            assert!((g.nominal / NOMINAL[i] - 1.).abs() < 1e-13);
+            assert_eq!(g.parameter, names[i]);
+            assert!((g.nominal / nominal[i] - 1.).abs() < 1e-13, "{g:?}");
             // Smaller fractional changes for parameters that strongly move
             // the junction bias. Always compare *both* raw central slopes.
-            let coarse = match NAMES[i] {
-                "vdd" | "vbias" | "m1.vto" | "d1.n" | "rd" | "m1.w" | "m1.l" | "m1.kp" => 3e-5,
+            let coarse = match names[i] {
+                "vdd" | "vbias" | "m1.vto" | "d1.n" | "rd" | "m1.w" | "m1.l" | "m1.kp"
+                | "dlit.vt" => 3e-5,
+                "mp1.vto" | "mp2.vto" | "mp1.w" | "ibias" => 1e-4,
                 "rin" | "cin" | "vrf.offset" | "vrf.amplitude" => 4e-4,
                 _ => 2e-4,
             };
             for (s, step) in [coarse, coarse * 0.5].into_iter().enumerate() {
-                let mut plus = NOMINAL;
-                let mut minus = NOMINAL;
+                let mut plus = nominal;
+                let mut minus = nominal;
                 plus[i] *= 1. + step;
                 minus[i] *= 1. - step;
-                let (high, low) = (oracle(plus)?, oracle(minus)?);
+                let (high, low) = (readout(plus)?, readout(minus)?);
                 for (j, actual) in g.derivative.values().enumerate() {
                     let fd = (high[j] - low[j]) / (plus[i] - minus[i]);
-                    if j == 0 && i != N - 1 {
+                    if j == 0 && names[i] != "vrf.amplitude" {
                         assert_eq!((actual, fd), (0., 0.));
                         continue;
                     }
                     let rel = ((actual - fd) / fd).abs();
                     assert!(
-                        rel <= 1e-6,
-                        "{} step {step:e} metric {j} adj {actual:e} fd {fd:e} rel {rel:e}",
-                        g.parameter
+                        rel.is_finite(),
+                        "{} {} adj {actual:e} fd {fd:e}",
+                        names[i],
+                        metrics[j]
                     );
-                    worst[s] = worst[s].max(rel);
+                    if rel > worst[s].0 {
+                        worst[s] = (rel, names[i], metrics[j], step, actual, fd);
+                    }
                 }
             }
         }
-        eprintln!("worst relative errors {worst:?}");
+        for (label, (rel, param, metric, step, adj, fd)) in ["h", "h/2"].into_iter().zip(worst) {
+            eprintln!(
+                "{M} parameters, {label} worst ({param}, {metric}) at fractional step {step:e}, \
+                 adj {adj:e} fd {fd:e} rel {rel:e}"
+            );
+        }
+        assert!(worst.iter().all(|w| w.0 <= 1e-6));
         Ok(())
+    }
+
+    #[test]
+    fn rejects_separate_multipliers_and_axis_collisions() -> Result<()> {
+        let text = stage(NOMINAL);
+        for extra in ["Iextra 0 out 10u m=2", "Dextra out 0 m=2"] {
+            let deck = template(&format!("{text}\n{extra}"))?;
+            let err = solve(&deck, 0, CONFIG, &["rd"]).unwrap_err();
+            assert!(err.to_string().contains("multiplier"), "{extra}: {err}");
+        }
+        let mut axes = BTreeMap::new();
+        Plan::add_axis(&mut axes, "vrf.amplitude".into(), Axis::Amplitude)?;
+        let err = Plan::add_axis(
+            &mut axes,
+            "vrf.amplitude".into(),
+            Axis::Primitive("vrf.amplitude".into()),
+        )
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("ambiguous two-tone parameter vrf.amplitude"));
+        assert!(matches!(axes["vrf.amplitude"], Axis::Amplitude));
+        Ok(())
+    }
+
+    #[test]
+    fn im3_must_clear_both_floors_on_each_side() {
+        for side in 0..2 {
+            for (fund, residual, floor) in [(0.01, 0., 1e-12), (0.01, 1e-13, 1e-9), (8., 0., 8e-12)]
+            {
+                let mut peaks = [0.01, 0.01, 1e-5, 1e-5];
+                peaks[side] = fund;
+                peaks[side + 2] = floor;
+                assert!(!resolved_im3(peaks, residual));
+                peaks[side + 2] *= 2.;
+                assert!(resolved_im3(peaks, residual));
+            }
+        }
     }
 
     #[test]
@@ -922,11 +1064,13 @@ D1 out 0 clamp
         ] {
             assert!(solve(&deck, 0, Iip3Config { tones, ..CONFIG }, &[]).is_err());
         }
-        let linear = template("Vrf in 0 sin(0 0.02 200meg)\nRin in out 50\nRload out 0 50")?;
-        assert!(solve(&linear, 0, CONFIG, &[])
-            .unwrap_err()
-            .to_string()
-            .contains("IM3"));
+        let linear = "Vrf in 0 sin(0 0.02 200meg)\nRin in out 50\nRload out 0 50";
+        // A nonlinear DC rail does not generate IM3 on the isolated RF path.
+        for rail in ["", "\nVdc rail 0 0.5\nDdc rail 0 1p 0.026"] {
+            let deck = template(&format!("{linear}{rail}"))?;
+            let err = solve(&deck, 0, CONFIG, &[]).unwrap_err();
+            assert!(err.to_string().contains("IM3"), "{rail}: {err}");
+        }
         let unsupported = template(&format!("{text}\nG1 out 0 gate 0 1m"))?;
         assert!(solve(&unsupported, 0, CONFIG, &["rd"])
             .unwrap_err()
