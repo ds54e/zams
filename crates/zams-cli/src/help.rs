@@ -11,6 +11,18 @@ By default, record named node voltages and branch currents, or just branch
 currents with .option savecurrents. Select signals with a comma-separated
 list such as --probe 'v(out),i(Vin)'.";
 
+pub(crate) const SENS_SCREENING_HELP: &str =
+    "  --top-k N             Show the N largest |value * derivative| terms per transient point.
+                       Break ties by parameter name. DC and AC rank by derivative magnitude.
+                       With --design, use one transient probe. Every axis must support the adjoint.
+  --emit-ngspice DIR    Rank one transient point and write four standalone verification decks
+                       and manifest.json in an existing writable directory. No overwrites.
+                       Requires two nonzero parameter values. Shift the first by +/-1% of its
+                       magnitude and the second by +1%. --top-k limits only the displayed rows.
+                       Use flat SPICE with scalar R/C/L, DC/PWL/PULSE/SIN sources and level-1
+                       MOS devices. Omit .control and external models. Use trap, gear or be.
+                       Use ngspice -b on each deck to measure the terminal voltage at tstop.";
+
 const COMMANDS: &[(&str, &str)] = &[
     ("demo", "Run a built-in RC transient and voltage divider"),
     ("sim", "Simulate a transient or check limits with --soa"),

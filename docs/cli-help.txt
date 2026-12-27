@@ -464,10 +464,16 @@ Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
-  --top-k N             Show the N largest contributors per point in descending order.
-                       Rank by absolute variance share for scalar mismatch, sensitivity
-                       magnitude for complex mismatch, and derivative magnitude for sens.
-                       Ties keep the original order. Totals include all draws.
+  --top-k N             Show the N largest |value * derivative| terms per transient point.
+                       Break ties by parameter name. DC and AC rank by derivative magnitude.
+                       With --design, use one transient probe. Every axis must support the adjoint.
+  --emit-ngspice DIR    Rank one transient point and write four standalone verification decks
+                       and manifest.json in an existing writable directory. No overwrites.
+                       Requires two nonzero parameter values. Shift the first by +/-1% of its
+                       magnitude and the second by +1%. --top-k limits only the displayed rows.
+                       Use flat SPICE with scalar R/C/L, DC/PWL/PULSE/SIN sources and level-1
+                       MOS devices. Omit .control and external models. Use trap, gear or be.
+                       Use ngspice -b on each deck to measure the terminal voltage at tstop.
   --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
   --top MODULE          Select the top module in the typed VAMS source

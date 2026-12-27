@@ -1,4 +1,5 @@
 pub(super) mod design;
+mod emit;
 use super::{circuit, hb, lti, Backend, Flags, LoadedDeck, Probe, Result, Table};
 use crate::devices::Extra;
 use std::collections::BTreeMap;
@@ -67,6 +68,12 @@ fn transient_request(flags: &Flags) -> Result<Option<Transient<'_>>> {
 // Validate before loading native libraries and choose the time-domain line model.
 pub(super) fn validate_flags(flags: &Flags) -> Result<bool> {
     let transient = transient_request(flags)?.is_some();
+    if flags.contains_key("--emit-ngspice") {
+        if !transient {
+            return Err("--emit-ngspice requires transient sensitivity".into());
+        }
+        emit::validate_flags(flags)?;
+    }
     match flags.get("--preset").map(String::as_str) {
         None => (),
         Some(_) if !transient => return Err("sens --preset requires transient sensitivity".into()),
@@ -77,6 +84,16 @@ pub(super) fn validate_flags(flags: &Flags) -> Result<bool> {
         _ => return Err("transient sens --preset requires cx or ax".into()),
     }
     Ok(transient)
+}
+
+pub(super) fn validate_export(cards: &crate::cards::Cards, points: usize) -> Result<()> {
+    if points != 1 {
+        return Err("--emit-ngspice requires a single transient deck point".into());
+    }
+    if !cards.spectre.is_empty() || cards.control.present {
+        return Err("--emit-ngspice requires SPICE input without .control".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn parameter_label(deck: &LoadedDeck, name: &str) -> String {
@@ -175,6 +192,7 @@ pub(super) fn run(
             table,
             workers,
             flags.get("--preset").is_some_and(|p| p == "ax"),
+            flags.get("--emit-ngspice").map(String::as_str),
         );
     }
     let result = solve(deck, &circuit(deck)?, flags, workers, ac)?;
@@ -339,12 +357,39 @@ fn transient_parameters(deck: &LoadedDeck, c: &Circuit) -> Result<TransientAxes>
     })
 }
 
+struct Contribution {
+    name: String,
+    nominal: f64,
+    derivative: f64,
+}
+
+impl Contribution {
+    fn score(&self) -> f64 {
+        (self.nominal * self.derivative).abs()
+    }
+}
+
+fn rank(rows: &mut [Contribution]) -> Result<()> {
+    for row in rows.iter() {
+        if !row.score().is_finite() {
+            return Err(format!("nonfinite transient contribution for {}", row.name).into());
+        }
+    }
+    rows.sort_unstable_by(|a, b| {
+        b.score()
+            .total_cmp(&a.score())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(())
+}
+
 fn transient(
     deck: &LoadedDeck,
     request: Transient<'_>,
     table: &mut Table,
     workers: usize,
     ax: bool,
+    emit_dir: Option<&str>,
 ) -> Result<()> {
     let (_, stop) = deck.tran.ok_or("transient sens requires a .tran card")?;
     if deck.uic {
@@ -442,9 +487,35 @@ fn transient(
     if gradients.len() != labels.len() {
         return Err("incomplete transient sensitivity result".into());
     }
-    let rows = labels.iter().zip(gradients);
-    for (name, d) in table.contributors(rows, |(_, d)| d.derivative.abs()) {
-        let label = hb::quoted(name, table.json);
+    let mut rows = labels
+        .into_iter()
+        .zip(gradients)
+        .map(|(name, d)| Contribution {
+            name,
+            nominal: d.nominal,
+            derivative: d.derivative,
+        });
+    let mut ranked = Vec::new();
+    if table.screening_limit.is_some() || emit_dir.is_some() {
+        ranked.extend(rows.by_ref());
+        rank(&mut ranked)?;
+    }
+    // Always use the full ranking for both perturbations, even with --top-k 1.
+    if let Some(dir) = emit_dir {
+        let node = deck
+            .elements()
+            .iter()
+            .flat_map(|e| &e.nodes)
+            .find(|name| sim.circuit.probe_node(name) == Some(output))
+            .ok_or("--emit-ngspice requires a SPICE voltage node")?;
+        emit::write(dir, deck, node, &ranked, None)?;
+    }
+    for d in ranked
+        .into_iter()
+        .chain(rows)
+        .take(table.screening_limit.unwrap_or(usize::MAX))
+    {
+        let label = hb::quoted(&d.name, table.json);
         let fields = [d.nominal, d.derivative]
             .into_iter()
             .chain(metadata.map(|_| used as f64));
