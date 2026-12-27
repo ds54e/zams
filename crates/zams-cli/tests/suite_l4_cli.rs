@@ -44,6 +44,8 @@ mod mc_noise;
 mod measure;
 #[path = "suite_l4_cli/opt_cli.rs"]
 mod opt_cli;
+#[path = "suite_l4_cli/osc.rs"]
+mod osc;
 #[path = "suite_l4_cli/periodic.rs"]
 mod periodic;
 #[path = "suite_l4_cli/rpc_stdio.rs"]

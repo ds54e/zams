@@ -37,6 +37,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "pss",
         "Solve periodic steady state or select --pac or --pnoise",
     ),
+    (
+        "osc",
+        "Solve a free-running oscillator or rank frequency sensitivities with --sens",
+    ),
     ("hb", "Solve harmonic balance and sideband analyses"),
     ("sp", "Compute scattering parameters"),
     ("cosim", "Run analog and digital simulation together"),
@@ -226,6 +230,7 @@ pub fn mode(command: &str, flag: &str) -> Option<&'static str> {
 // Help can skip switches and analysis modes with optional operands.
 fn can_stand_alone(command: &str, flag: &str) -> bool {
     (command == "rpc" && flag == "--stdio")
+        || (command == "osc" && flag == "--sens")
         || crate::sim::is_switch(flag)
         || matches!(
             flag,

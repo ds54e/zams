@@ -50,8 +50,9 @@ Single-analysis commands accept a positive integer in an ngspice `.control` line
 `zams sim --step-ladder sqrt2` uses two levels per octave and advances after three consecutive accepted steps with normalized error ≤0.28. Error checks and breakpoints still apply. Fixed linear circuits (including RLC networks and controlled or floating voltage sources) can reuse sparse LU for identical integration coefficients. Keep the policy on restart. The default follows `--reduced-newton`. Use `--step-ladder on` for eight levels per octave.
 
 <a id="23-primary-commands"></a>
+<a id="26-primary-commands"></a>
 
-## 26 primary commands
+## 27 primary commands
 
 | Task | Commands and selectors | Contract |
 | --- | --- | --- |
@@ -59,6 +60,7 @@ Single-analysis commands accept a positive integer in an ngspice `.control` line
 | Bias and time | `op`, `dc` (`--tf`, `--gm-id`), `sim` (`--soa`) | [Deck syntax and outputs](netlists.md) |
 | Re-simulate an ECO | `delta` | [Verified transient partition reuse](#sizing-edits-and-rpc) |
 | Linearize and drive | `ac` (`--xf`, `--pz`), `noise`, `stb`, `rf`, `pss` (`--pac`, `--pnoise`), `hb`, `sp` | [Analyses](analyses.md) |
+| Rank oscillator parameters | `osc` (`--sens`) | [Frequency adjoint and white phase noise](oscillators.md#oscillator-frequency-sensitivities) |
 | Characterize cells | `char` | [Liberty and IBIS](analyses.md#cell-characterization) |
 | Check PDN wires | `emir` | [EM and IR drop](analyses.md#em-and-ir-drop) |
 | Vary parameters | `sens`, `mc`, `mismatch dc/ac/tran/stb/hb`, `study sim/pss/mc` | [Variation and yield](analyses.md#variation-and-yield) |

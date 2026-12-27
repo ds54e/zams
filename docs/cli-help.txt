@@ -30,6 +30,7 @@ Circuit simulation:
 RF analysis:
   rf         Analyze compression, intercepts and load pull
   pss        Solve periodic steady state or select --pac or --pnoise
+  osc        Solve a free-running oscillator or rank frequency sensitivities with --sens
   hb         Solve harmonic balance and sideband analyses
   sp         Compute scattering parameters
 
@@ -706,6 +707,26 @@ The output sideband is HZ + K/T. PNoise uses
 thermal, diode and BJT shot, and typed white OSDI sources. Sampled output folds to [0, 1/(2T)].
 For T, O, W and Spectre mtline devices, forced time-average PNoise uses single-tone HB at 1/T.
 The HB card sets the order (default 9). --top-k ranks device/sideband pairs.
+
+=== zams osc --help (exit=0) ===
+Usage: zams osc --netlist FILE --probe 'v(out)' [--period GUESS] [--start SEC]
+       zams osc FILE --probe 'v(out)' --sens [NAME,...] [--frequency DF[,DF...]] [--json]
+Without --sens, run pss --autonomous and print one period of the waveform.
+Use a .tran startup. A startup pulse must finish before shooting. With --sens,
+.tran UIC may seed the oscillation from initial conditions. Both meshes must
+close on a nonzero rising-crossing orbit.
+  --sens             Rank R, L, C, DC sources and MOS1 W/L by |(p/f0) df0/dp|.
+  --sens NAME,...    Select flattened names, e.g. C1,L1,Rloss,Vdd,Mn.w,Mn.l,Mn.kp.
+                     Derivatives use native units and a fixed phase section.
+  --frequency DF,... Add nominal white SSB phase noise in dBc/Hz at offsets in Hz.
+  --intervals N      With --sens, fix the two grids at N and 2N phase intervals.
+                     By default N starts at 128 and doubles up to 2048 when
+                     the isolated phase multiplier needs further resolution.
+  --max-newton N     Limit shooting corrections per mesh (default 12).
+  --threads N        Workers for independent parameter derivatives (1..256).
+  --format json      Print the analysis object. --json wraps it in zams.result/2.
+With --sens, report frequency and period gradients, white timing diffusion,
+one-period RMS jitter and Floquet and PPV residuals. Noise levels are nominal.
 
 === zams hb --help (exit=0) ===
 Usage: zams hb --netlist FILE [OPTIONS]
