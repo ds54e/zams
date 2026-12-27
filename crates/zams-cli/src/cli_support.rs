@@ -278,6 +278,7 @@ pub(crate) fn parse_flags_with_inputs(
             || matches!(
                 flag.as_str(),
                 "--collapse-shorts"
+                    | "--adjoint"
                     | "--erc"
                     | "--values"
                     | "--raw-ascii"

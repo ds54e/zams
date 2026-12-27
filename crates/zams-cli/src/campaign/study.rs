@@ -44,7 +44,7 @@ const HELP: &str = "Usage: zams study run STUDY.json --out DIR [--resume] [--thr
        zams study branches MANIFEST --out DIR [--threads N] [--json]
        zams study pmic MANIFEST.json [--threads N] [--json]
        zams study rfic PLAN.json [--threads N] [--osdi FILE] [--json]
-       zams study center PLAN.json [--out FILE] [--json]
+       zams study center PLAN.json [--out FILE] [--json] [--adjoint]
        zams study power-fsm FSM.json [--out TIMELINE.ptl] [--json]
        zams study trim PLAN.json [--json]
        zams study sram PLAN.json [--json]
@@ -65,7 +65,11 @@ step and evaluation budgets. For a deck, supply one surface with spec_name
 Resolve targets.json relative to the plan and the deck relative to targets.json.
 Specify deck, analysis (op, dc, ac or tran), optional corners and specs with a
 metric (final probe or .meas name) and min, max or both. Each corner solve counts
-as one evaluation.
+as one evaluation. For SPICE decks, --adjoint supports final OP/DC probes,
+final AC magnitudes and fixed AC FIND measurements (real, imaginary, magnitude
+or dB). Other margins use finite differences. Read summary.center.gradient_provenance
+for the latest surfaces' methods, fallback reasons and total solve counts.
+Forward solves include finite differences and the bias or AC solves for adjoints.
 Power-fsm replays zams.power_fsm/1 rail samples (integer fs) through each domain's
 OFF/RAMP/ON/BROWNOUT machine, checks optional expected final states and can write
 the zams.ptl/1 state timeline. Inputs are regular files of at most 64 MiB.
@@ -703,10 +707,17 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
         return pmic::run(Path::new(input), rest);
     }
     if cmd == "center" {
-        crate::parse_flags(rest.iter().cloned(), &["--out"])?.ok_or(HELP)?;
+        let flags = crate::parse_flags_with_inputs(
+            args[1..].iter().cloned(),
+            &["--out", "--adjoint"],
+            |_, _| false,
+            |_| Ok("plan"),
+        )?
+        .ok_or(HELP)?;
+        let input = flags.get("plan").ok_or(HELP)?;
         crate::outcome::phase(crate::Exit::Input);
         check_center_bounds(Path::new(input)).map_err(|e| format!("{input}: {e}"))?;
-        return center_cli::run(Path::new(input), rest);
+        return center_cli::run(Path::new(input), &flags);
     }
     if cmd == "power-fsm" {
         let (input, rest) = match input.as_str() {
