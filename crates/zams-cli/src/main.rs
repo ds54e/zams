@@ -18,6 +18,7 @@ mod devices;
 mod digital;
 mod emir;
 mod expr;
+mod fork_study;
 mod four;
 #[cfg_attr(
     not(test),
@@ -147,6 +148,12 @@ fn run(writer: &mut Option<ReservedStdout>) -> Result<ExitCode> {
         return batch_plan::run(&args);
     }
     help::normalize(&mut args)?;
+    // Keep the retired --wave-in spelling and grouped wave zoom separate
+    // from the live-deck shorthand.
+    if matches!(args.as_slice(), [cmd, arg, ..] if cmd == "zoom" && (help::is_help(arg) || deck_name(arg)))
+    {
+        args.insert(0, "fork".into());
+    }
     help::reject_retired(&args)?;
     if let [cmd, rest @ ..] = args.as_slice() {
         if cmd == "rpc" {
@@ -262,6 +269,7 @@ fn dispatch(args: Vec<String>) -> Result<()> {
     let mut args = args.into_iter();
     match args.next().as_deref() {
         Some("demo") => demo::run(args.as_slice()),
+        Some("fork") => fork_study::run(args.as_slice()),
         Some("char") => characterize::run(args.as_slice()),
         Some("opt") => opt::run(args.as_slice(), outcome::stdout()),
         Some("delta") => delta::run(args.as_slice(), outcome::stdout()),

@@ -111,12 +111,21 @@ pub fn reject_retired(args: &[String]) -> crate::Result<()> {
     Ok(())
 }
 
+pub const FORK_USAGE: &str =
+    "Usage: zams fork campaign FILE.sp --at T --branch P=X[,Q=Y] ... [OPTIONS]
+Usage: zams fork tree FILE.sp --at T --branch NODE=G,I ... --at T2 --branch NODE=G,I[,RELEASE] ... [OPTIONS]
+Usage: zams fork zoom FILE.sp --from T --to END --step DT --probe 'v(OUT[,REF])' [OPTIONS]
+Fork options include --probe, --threads N, --verify-cold and --json.
+For SAR zoom add --inputs POS,NEG --vin V ... [--bits N] [--vref V] [--zoom-window V] [--lsb-bits N].";
+
 pub fn usage() -> String {
-    let mut text = String::from(
+    let mut text = format!(
         "Usage: zams COMMAND [OPTIONS]
 Usage: zams <deck.sp> [--json] [-o FILE] [--threads N] (1..20, default 1)
 Usage: zams -b [-r FILE.raw] <deck.sp>
+{FORK_USAGE}
 Zams circuit and mixed-signal simulator
+Run zams fork --help for checkpoint sweeps, cold verification and clocked SAR windows.
 Run zams pss --poincare [--power-breakdown] --help for event shooting and cycle energy.
   --accuracy fast  Loose SPICE-class charge floor (chgtol=1e-14, trtol=7 on cx/ax, not for timing signoff)
   --json         Emit one zams.result/2 document, except during an RPC session
@@ -187,7 +196,7 @@ pub fn normalize(args: &mut Vec<String>) -> crate::Result<()> {
         .map(String::as_str)
         .peekable();
     let mut topic = vec![cmd.clone()];
-    if matches!(cmd.as_str(), "wave" | "pdk" | "study" | "mismatch") {
+    if matches!(cmd.as_str(), "wave" | "pdk" | "study" | "mismatch" | "fork") {
         if let Some(mode) = operands.next_if(|s| !s.starts_with('-')) {
             topic.push(mode.into());
         }
