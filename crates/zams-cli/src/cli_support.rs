@@ -79,6 +79,8 @@ pub(crate) const DECK_GRAMMAR: DeckGrammar = DeckGrammar {
         "sens",
         "rf",
         "mc",
+        "yield",
+        "six-sigma",
         "why",
         "why convergence",
         "check --erc",

@@ -28,7 +28,14 @@ use crate::{
     error, CheckpointSchedule, Circuit, CircuitBuilder, Config, DcMismatchDerivative, Result,
     Simulator, SpiceDeck, SpiceTemplate, GROUND,
 };
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::BTreeMap,
+    ops::Range,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        OnceLock,
+    },
+};
 
 /// One independent standard normal per entry, in declaration order.
 #[derive(Clone, Copy, Debug)]
@@ -119,6 +126,10 @@ pub enum SixSigmaRegime {
 
 #[derive(Clone, Debug)]
 pub struct SixSigmaReport {
+    /// Objective at zero draw for the supplied design, before applying the spec.
+    pub nominal_value: f64,
+    /// Circuit evaluations across all MPP searches, curvature probes and IS draws.
+    pub spice_evaluations: usize,
     /// Includes the design ranking, Clarke generators and curvature diagnostics.
     /// FORM and SORM describe the closest mode even for a smooth window.
     /// Use `importance.p_union` for the failure probability of the whole spec.
@@ -133,6 +144,14 @@ pub struct SixSigmaReport {
     /// Empirical standard error of that mean, for comparison with FORM/SORM.
     /// The conservative interval in `importance` uses the prior weight bound.
     pub standard_error: f64,
+}
+
+// Local to one analysis, even when callers share the parsed deck. Only the
+// searches have variable cost. A successful IS run solves once per draw.
+#[derive(Default)]
+struct SearchStats {
+    nominal: OnceLock<f64>,
+    evaluations: AtomicUsize,
 }
 
 impl SixSigmaReport {
@@ -400,6 +419,7 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
         schedule: Option<CheckpointSchedule>,
     ) -> Result<LimitState> {
         self.evaluate_spec(self.spec, u, p, schedule)
+            .map(|(state, _)| state)
     }
 
     fn evaluate_spec(
@@ -408,7 +428,7 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
         u: &[f64],
         p: &[f64],
         schedule: Option<CheckpointSchedule>,
-    ) -> Result<LimitState> {
+    ) -> Result<(LimitState, f64)> {
         if u.len() != self.draws || p.len() != self.design.len() {
             return Err(error("incorrect SPICE draw or design dimension"));
         }
@@ -452,7 +472,7 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
             grad_p: Vec::new(),
         };
         if schedule.is_none() {
-            return Ok(state);
+            return Ok((state, value));
         }
         state.grad_u.resize(u.len(), 0.);
         state.grad_p.resize(p.len(), 0.);
@@ -477,7 +497,7 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
                 state.grad_p[i] = derivative * dp;
             }
         }
-        Ok(state)
+        Ok((state, value))
     }
 
     fn measure(
@@ -555,13 +575,24 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
 
     /// Re-solve the nearest point without spending the sampling budget.
     pub fn solve_mpp(&self, p: &[f64], config: &SixSigmaConfig) -> Result<MppReport> {
-        self.solve_spec(self.spec, p, config)
+        self.solve_spec(self.spec, p, config, &SearchStats::default())
     }
 
-    fn solve_spec(&self, spec: Spec, p: &[f64], config: &SixSigmaConfig) -> Result<MppReport> {
+    fn solve_spec(
+        &self,
+        spec: Spec,
+        p: &[f64],
+        config: &SixSigmaConfig,
+        stats: &SearchStats,
+    ) -> Result<MppReport> {
         let schedule = CheckpointSchedule::single_sweep(config.checkpoints)?;
         evaluate_with_grad_and_culprits(p, self.draws, &config.search, |u, p| {
-            self.evaluate_spec(spec, u, p, Some(schedule))
+            let (state, value) = self.evaluate_spec(spec, u, p, Some(schedule))?;
+            stats.evaluations.fetch_add(1, Ordering::Relaxed);
+            if u.iter().all(|&x| x == 0.) {
+                stats.nominal.get_or_init(|| value);
+            }
+            Ok(state)
         })
     }
 
@@ -570,6 +601,7 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
         p: &[f64],
         config: &SixSigmaConfig,
         mpp: &MppReport,
+        stats: &SearchStats,
     ) -> Result<(Proposal, Vec<f64>)> {
         const BETA_BAND: f64 = 2.;
         // All starts can favor the same branch of the window margin. Search
@@ -579,7 +611,7 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
             let mut sampling = config.clone();
             sampling.search.delta_beta_tol = BETA_BAND;
             for bound in [Spec::Lower(lower), Spec::Upper(upper)] {
-                edges.push(self.solve_spec(bound, p, &sampling)?);
+                edges.push(self.solve_spec(bound, p, &sampling, stats)?);
             }
         }
 
@@ -617,7 +649,8 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
     /// sigma of the closest mode share 7/8 in proportion to their FORM tails.
     /// The nominal mass is 1/8, so p/q is bounded by 8.
     pub fn analyze(&self, p: &[f64], config: &SixSigmaConfig) -> Result<SixSigmaReport> {
-        let mpp = self.solve_mpp(p, config)?;
+        let stats = SearchStats::default();
+        let mpp = self.solve_spec(self.spec, p, config, &stats)?;
         let mut variation_culprits: Vec<_> = mpp
             .grad_u_importance
             .iter()
@@ -633,7 +666,7 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
                 .then_with(|| a.parameter_index.cmp(&b.parameter_index))
         });
 
-        let (proposal, weights) = self.proposal(p, config, &mpp)?;
+        let (proposal, weights) = self.proposal(p, config, &mpp, &stats)?;
         let count = proposal.centers.len();
         let n = config.samples as f64;
         let sampling = MixtureIsConfig {
@@ -663,6 +696,11 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
         let standard_error =
             importance.p_union * ((n / importance.failure_ess - 1.).max(0.) / (n - 1.)).sqrt();
         Ok(SixSigmaReport {
+            nominal_value: stats
+                .nominal
+                .into_inner()
+                .ok_or_else(|| error("missing nominal SPICE evaluation"))?,
+            spice_evaluations: stats.evaluations.into_inner() + config.samples,
             mpp,
             variation_culprits,
             proposal_centers: proposal.centers,
@@ -797,7 +835,12 @@ R2 out 0 1k
         let proposal = |lower| {
             let analyzer = divider(Spec::Window { lower, upper: 0.65 })?;
             let p = analyzer.nominal_design();
-            analyzer.proposal(p, &cfg, &analyzer.solve_mpp(p, &cfg)?)
+            analyzer.proposal(
+                p,
+                &cfg,
+                &analyzer.solve_mpp(p, &cfg)?,
+                &SearchStats::default(),
+            )
         };
         let (inside, weights) = proposal(0.255)?;
         assert_eq!(inside.centers.len(), 2);

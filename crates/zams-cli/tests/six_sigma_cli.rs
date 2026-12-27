@@ -1,0 +1,289 @@
+//! Exercise the real SPICE solver through the public result/2 CLI.
+#[path = "../../zams-solve/tests/support/json.rs"]
+mod json;
+#[path = "support/test_dir.rs"]
+mod test_dir;
+
+use std::{fs, process::Command};
+
+const INVERTER: &str = "* Resistor-loaded MOS1 inverter
+.param vin=1 vt=0.5 width=1u
+.options gmin=0 reltol=1e-11 abstol=1e-16 vntol=1e-13
+Vdd rail 0 2
+Vin in 0 {vin}
+Rload rail out 1k
+M1 out in 0 0 nm w={width} l=1u
+.model nm nmos(level=1 vto={vt} kp=1m lambda=0 is=0)
+.op
+.end
+";
+
+fn run(deck: &str, command: &str, args: &[&str], code: i32) -> String {
+    let dir = test_dir::create("yield");
+    fs::write(dir.join("cell.sp"), deck).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&dir)
+        .args([command, "cell.sp"])
+        .args(args)
+        .output()
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(output.status.code(), Some(code), "{args:?} {output:?}");
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("panicked"),
+        "{output:?}"
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn nonlinear_mos1_tail_and_mpp_are_bit_exact_across_workers() {
+    // At nominal and at each boundary the MOS is saturated. With R*KP=1,
+    // Vout=2-(Vin-Vt)^2/2. Overdrive is 0.5 + 0.012*u0 - 0.016*u1,
+    // so its standard deviation is 20 mV and the MPP direction is (0.6,-0.8).
+    // The transfer is monotone, so the exact failure probability is Phi(-beta).
+    for (lower, beta, exact) in [
+        ("1.82595", 4.5, 3.397_673_124_730_054e-6),
+        ("1.82", 5., 2.866_515_718_791_933e-7),
+        ("1.8078", 6., 9.865_876_450_376_98e-10),
+    ] {
+        let estimate = |workers| {
+            run(
+                INVERTER,
+                "yield",
+                &[
+                    "--node",
+                    "out",
+                    "--vary",
+                    "vin=12m",
+                    "--vary",
+                    "vt=16m",
+                    "--lower",
+                    lower,
+                    "--target-sigma",
+                    "4.4",
+                    "--threads",
+                    workers,
+                    "--samples",
+                    "16384",
+                    "--seed",
+                    "63",
+                    "--json",
+                ],
+                0,
+            )
+        };
+        let one = estimate("1");
+        assert_eq!(one, estimate("4"));
+        let doc = json::parse(&one);
+        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["status"].string(), "PASS");
+        let s = &doc["summary"];
+        let p = s["p_fail"].number();
+        let sigma = s["sigma_equiv"].number();
+        let cov = s["cov"].number();
+        eprintln!("beta={beta} p_fail={p:e} exact={exact:e} sigma_equiv={sigma} CoV={cov}");
+        assert!((s["nominal_value"].number() - 1.875).abs() < 1e-10);
+        assert_eq!(s["variations"].array()[0]["name"].string(), "vin");
+        assert_eq!(s["variations"].array()[1]["name"].string(), "vt");
+        assert!((s["mpp"].at(0) - 0.6 * beta).abs() < 1e-9);
+        assert!((s["mpp"].at(1) + 0.8 * beta).abs() < 1e-9);
+        assert!((s["beta_form"].number() - beta).abs() < 1e-9);
+        for key in ["p_form", "p_sorm"] {
+            assert!((s[key].number() / exact - 1.).abs() < 1e-7);
+        }
+        assert!((p / exact - 1.).abs() < 0.03);
+        assert!((sigma - beta).abs() < 0.006);
+        assert!((0.0..0.03).contains(&cov));
+        assert!((s["standard_error"].number() / p - cov).abs() < 1e-14);
+        assert!(s["ci_low"].number() <= exact && exact <= s["ci_high"].number());
+        assert_eq!(s["samples"].number(), 16384.);
+        assert!(s["spice_evaluations"].number() > 16384.);
+        let check = &doc["checks"].array()[0];
+        assert_eq!(check["value"].number(), sigma);
+        assert_eq!(check["min"].number(), 4.4);
+    }
+}
+
+#[test]
+fn window_grades_the_sampled_union_and_counts_both_edge_searches() {
+    let deck = ".param supply=1
+Vin in 0 {supply}
+R1 in out 1k
+R2 out 0 1k
+.op
+.end";
+    let args = [
+        "--probe",
+        "v(out)",
+        "--lower",
+        "350m",
+        "--upper",
+        "655m",
+        "--vary",
+        "supply=0.1",
+        "--target-sigma",
+        "2.95",
+    ];
+    // The nearest boundary is 3 sigma away, but the two tails together miss
+    // the target. Each affine search has three starts and one step per start.
+    let mut machine = args.to_vec();
+    machine.push("--json");
+    let doc = json::parse(&run(deck, "six-sigma", &machine, 1));
+    assert_eq!(doc["status"].string(), "FAIL");
+    assert_eq!(doc["exit_code"].number(), 1.);
+    assert_eq!(doc["checks"].array()[0]["status"].string(), "FAIL");
+    let s = &doc["summary"];
+    assert_eq!(s["nominal_value"].number(), 0.5);
+    assert!((s["beta_form"].number() - 3.).abs() < 1e-9);
+    assert!((s["p_fail"].number() / 0.002_317_501 - 1.).abs() < 0.08);
+    assert!(s["sigma_equiv"].number() < 2.95);
+    assert_eq!(s["spice_evaluations"].number(), 4096. + 3. * 6.);
+    let text = run(deck, "yield", &args, 1);
+    for label in [
+        "FAIL",
+        "nominal",
+        "MPP (sigma)",
+        "supply=",
+        "beta_form=",
+        "p_fail=",
+        "sigma_equiv=",
+        "95% CI",
+        "CoV=",
+        "SPICE evaluations=4114",
+    ] {
+        assert!(text.contains(label), "{text}");
+    }
+}
+
+#[test]
+fn terminal_voltage_includes_the_step_and_lognormal_supply() {
+    let deck = "Voltage step relative to a lognormal supply
+.param supply=1
+Vdd rail 0 {supply}
+Vstep out rail PULSE(0 0.1 100p 100p 100p 5n 12n)
+Rload out 0 1k
+.tran 100p 2n
+.end";
+    let doc = json::parse(&run(
+        deck,
+        "yield",
+        &[
+            "--analysis",
+            "tran",
+            "--node",
+            "out",
+            "--lognormal",
+            "supply=0.05",
+            "--lower",
+            "900m",
+            "--samples",
+            "1024",
+            "--target-sigma",
+            "4",
+            "--json",
+        ],
+        0,
+    ));
+    let s = &doc["summary"];
+    // At 2 ns the output is exp(0.05*u) + 0.1 V.
+    assert!((s["nominal_value"].number() - 1.1).abs() < 1e-12);
+    assert!((s["mpp"].at(0) - 0.8_f64.ln() / 0.05).abs() < 1e-9);
+}
+
+#[test]
+fn bad_inputs_and_failed_spice_evaluations_withhold_the_certificate() {
+    let reject = |extra: &[&str], code, message: &str| {
+        let mut args = vec!["--node", "out", "--json"];
+        args.extend_from_slice(extra);
+        let text = run(INVERTER, "yield", &args, code);
+        let doc = json::parse(&text);
+        assert_eq!(doc["status"].string(), "ERROR");
+        assert!(doc["checks"].array().is_empty());
+        assert!(!text.contains("\"p_fail\""), "{text}");
+        assert!(
+            doc["diagnostics"].array()[0]["message"]
+                .string()
+                .contains(message),
+            "{text}"
+        );
+    };
+    for bad in ["0", "-1", "NaN", "inf", "1e999", "6sigma"] {
+        reject(
+            &["--vary", "vt=20m", "--lower", "1.82", "--target-sigma", bad],
+            2,
+            "--target-sigma",
+        );
+    }
+    reject(&["--lower", "1.82"], 2, "variation");
+    reject(&["--vary", "vt=20m"], 2, "--lower");
+    reject(&["--vary", "vt=20m", "--lower", "NaN"], 2, "--lower");
+    reject(&["--vary", "vt=20m", "--upper", "inf"], 2, "--upper");
+    reject(
+        &["--vary", "vt=20m", "--lower", "2", "--upper", "1"],
+        2,
+        "--lower",
+    );
+    reject(&["--vary", "vt=0", "--lower", "1.82"], 2, "--vary");
+    reject(&["--vary", "vt=NaN", "--lower", "1.82"], 2, "--vary");
+    reject(
+        &[
+            "--vary",
+            "vt=20m",
+            "--lognormal",
+            "VT=0.1",
+            "--lower",
+            "1.82",
+        ],
+        2,
+        "duplicate variation",
+    );
+    reject(
+        &["--vary", "vt=20m", "--lower", "1.82", "--threads", "0"],
+        2,
+        "--threads",
+    );
+    reject(
+        &["--vary", "vt=20m", "--lower", "1.82", "--samples", "0"],
+        2,
+        "--samples",
+    );
+    reject(&["--unknown"], 2, "unknown option");
+    reject(
+        &["--vary", "absent=20m", "--lower", "1.82"],
+        3,
+        "unknown SPICE parameter",
+    );
+    reject(
+        &["--vary", "vt=20m", "--lower", "1.9"],
+        4,
+        "strictly safe nominal",
+    );
+    reject(
+        &["--vary", "vt=20m", "--lower", "1.82", "--samples", "16"],
+        4,
+        "low_ess",
+    );
+    // The negative axis start already makes this device invalid.
+    reject(&["--vary", "width=250n", "--upper", "1.95"], 4, "MOS1 w");
+    // All starts through -6 sigma have positive width. Some importance
+    // draws around the -4 sigma MPP cross zero, invalidating the estimate.
+    reject(
+        &["--vary", "width=150n", "--upper", "1.95"],
+        4,
+        "SPICE importance sampling failed",
+    );
+
+    let nonconvergent = INVERTER.replace(".options", ".options itl1=1");
+    let text = run(
+        &nonconvergent,
+        "yield",
+        &[
+            "--node", "out", "--vary", "vt=20m", "--lower", "1.82", "--json",
+        ],
+        4,
+    );
+    assert!(text.contains("Newton iteration limit"), "{text}");
+    assert!(!text.contains("\"p_fail\""));
+    assert!(json::parse(&text)["checks"].array().is_empty());
+}

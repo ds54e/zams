@@ -116,7 +116,9 @@ pub fn usage() -> String {
         "Usage: zams COMMAND [OPTIONS]
 Usage: zams <deck.sp> [--json] [-o FILE] [--threads N] (1..20, default 1)
 Usage: zams -b [-r FILE.raw] <deck.sp>
+Usage: zams yield FILE.sp --node NODE --vary NAME=SD [--lower V] [--upper V] [--target-sigma N]
 Zams circuit and mixed-signal simulator
+Run zams yield --help (alias zams six-sigma) for rare-event SPICE yield checks.
 Run zams pss --poincare [--power-breakdown] --help for event shooting and cycle energy.
   --accuracy fast  Loose SPICE-class charge floor (chgtol=1e-14, trtol=7 on cx/ax, not for timing signoff)
   --json         Emit one zams.result/2 document, except during an RPC session
@@ -306,7 +308,7 @@ pub fn unknown(input: &str) -> String {
     let closest = COMMANDS
         .iter()
         .map(|&(name, _)| name)
-        .chain(["tran"])
+        .chain(["tran", "yield", "six-sigma"])
         .filter(|name| name.len().abs_diff(length) <= 2)
         .map(|name| (edit_distance(input, name), name))
         .filter(|&(distance, _)| distance <= 2)
