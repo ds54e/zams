@@ -10,7 +10,8 @@
 //! Use [HbDeltaCache::new] with a circuit whose device laws have checkpoint
 //! fingerprints. Pass each edited circuit and its requested frequency and
 //! order to [HbDeltaCache::solve]. The worker budget comes from the circuit.
-//! Updates touching over 32 real equation rows use the unmodified chord.
+//! Updates touching over 32 real equation rows or the full matrix use the
+//! unmodified chord. The receipt gives the required rank and effective limit.
 //! A change exceeding half an existing nonzero drive coefficient, including
 //! DC bias, starts a cold solve to avoid continuing across large excursions.
 
@@ -24,12 +25,6 @@ use crate::{
     Complex64 as Z, Node, Result, GROUND,
 };
 use std::{collections::BTreeSet, f64::consts::TAU, sync::Arc};
-
-// Share the portable implementation used by the power certificates.
-mod portable_sha {
-    include!("../../zams-cli/src/portable_sha.rs");
-}
-use portable_sha::{hex, sha256_bytes};
 
 type Hash = [u8; 32];
 type Spectrum = Vec<Vec<Z>>;
@@ -73,6 +68,23 @@ pub enum HbDeltaFallback {
     Evaluation = 8,
 }
 
+/// Outcome of the small Schur complement factorization for this edit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WoodburyStatus {
+    #[default]
+    None,
+    Applied {
+        rank: usize,
+    },
+    OverBudget {
+        needed_rank: usize,
+        limit: usize,
+    },
+    Rejected {
+        rank: usize,
+    },
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HbDeltaWork {
     pub chord_iterations: usize,
@@ -81,10 +93,13 @@ pub struct HbDeltaWork {
     /// Linear corrections reported by Circuit::harmonic_balance_counted.
     /// The cold solver uses Newton-GMRES with per-band preconditioners.
     pub cold_corrections: usize,
-    /// Numeric LU calls on the full real HB matrix during this edit.
+    /// Full real HB LUs during this edit. A cold fallback checks the new
+    /// coupled tangent, independently of the cold solver's per-band factors.
+    /// The original cache LU and small Woodbury systems are excluded.
     pub full_jacobian_factorizations: u64,
-    /// Number of distinct real equation rows in the Woodbury system.
+    /// Number of real rows in a successfully factored Woodbury system.
     pub woodbury_rank: usize,
+    pub woodbury_status: WoodburyStatus,
 }
 
 #[derive(Clone, Debug)]
@@ -112,16 +127,13 @@ pub struct HbDeltaCache {
 }
 
 impl HbDeltaCache {
-    /// Solve the baseline with the standard driven HB grid and cold checks.
+    /// Certify the baseline on the standard grid at the default delta tolerance.
     pub fn new(circuit: &Circuit, frequency_hz: f64, harmonics: usize) -> Result<Self> {
         let orbit = circuit.harmonic_balance(frequency_hz, harmonics)?;
         let system = Driven::new(circuit, frequency_hz, harmonics)?;
         let stamps = Stamps::new(circuit, frequency_hz, harmonics)?;
-        let baseline_residual = norm(&system.residual(&orbit)?)?;
-        let mut jacobian = system.jacobian(&orbit)?;
-        jacobian.freeze();
-        let mut lu = SparseFactor::analyze(&jacobian)?;
-        lu.factor(&jacobian)?;
+        let (baseline_residual, jacobian, lu) =
+            system.certified_tangent(&orbit, HbDeltaOptions::default().tolerance, "baseline")?;
         Ok(Self {
             orbit,
             stamps,
@@ -181,7 +193,6 @@ impl HbDeltaCache {
         let system = Driven::new(edited, frequency_hz, harmonics)?;
         let stamps = Stamps::new(edited, frequency_hz, harmonics)?;
         let mut work = HbDeltaWork::default();
-        let before = self.baseline_factorizations();
         let attempt = if frequency_hz != self.orbit.frequency_hz {
             Err(HbDeltaFallback::FrequencyChanged)
         } else if harmonics != self.orbit.harmonics.len() - 1 {
@@ -209,17 +220,12 @@ impl HbDeltaCache {
             Err(reason) => {
                 let (orbit, steps) = edited.harmonic_balance_counted(frequency_hz, harmonics)?;
                 work.cold_corrections = steps;
-                let residual = norm(&system.residual(&orbit)?)?;
-                if residual > options.tolerance {
-                    return Err(error(format!(
-                        "cold HB residual {residual:e} exceeds delta tolerance {:e}",
-                        options.tolerance
-                    )));
-                }
+                let (residual, _, lu) =
+                    system.certified_tangent(&orbit, options.tolerance, "cold")?;
+                work.full_jacobian_factorizations = lu.stats().factor_calls;
                 (orbit, HbDeltaMode::ColdFallback { reason }, residual)
             }
         };
-        work.full_jacobian_factorizations = self.baseline_factorizations() - before;
         let mut result = HbDeltaResult {
             orbit,
             mode,
@@ -239,7 +245,10 @@ impl HbDeltaCache {
         options: HbDeltaOptions,
         work: &mut HbDeltaWork,
     ) -> Result<std::result::Result<(HarmonicBalance, f64), HbDeltaFallback>> {
-        let delta = self.linear_update(system, stamps, work);
+        let (delta, rank) = match self.linear_update(system, stamps, work) {
+            Ok(update) => update,
+            Err(reason) => return Ok(Err(reason)),
+        };
         let mut scratch = vec![0.; self.jacobian.dim()];
         let solve = |b: &[f64], x: &mut [f64]| {
             x.copy_from_slice(b);
@@ -250,8 +259,13 @@ impl HbDeltaCache {
         let Ok(mut inverse) =
             Woodbury::factor(&self.jacobian, &delta, WoodburyConfig::default(), solve)
         else {
+            work.woodbury_status = WoodburyStatus::Rejected { rank };
             return Ok(Err(HbDeltaFallback::LinearSolve));
         };
+        if rank > 0 {
+            work.woodbury_rank = rank;
+            work.woodbury_status = WoodburyStatus::Applied { rank };
+        }
         let mut orbit = self.orbit.clone();
         loop {
             let residual = system.residual(&orbit)?;
@@ -286,49 +300,78 @@ impl HbDeltaCache {
         system: &Driven<'_>,
         stamps: &Stamps,
         work: &mut HbDeltaWork,
-    ) -> Vec<Triplet> {
+    ) -> std::result::Result<(Vec<Triplet>, usize), HbDeltaFallback> {
         let core = &system.circuit.core;
         let n = core.init.len();
+        let bands = system.drive.len();
+        let live = [&core.g, &core.q.lin];
+        if self.stamps.rows.len() != n
+            || stamps.rows.len() != n
+            || self.drive.len() != bands
+            || self.linear.iter().chain(live).any(|m| m.dim() != n)
+            || n.checked_mul(2 * bands - 1) != Some(self.jacobian.dim())
+        {
+            return Err(HbDeltaFallback::TopologyChanged);
+        }
+        // Never replace a coupled LU with an equally large dense Schur LU.
+        let limit = MAX_RANK.min(self.jacobian.dim().saturating_sub(1));
         let mut delta = Vec::new();
-        let mut rows = BTreeSet::new();
-        for (i, (old, new)) in self.stamps.rows.iter().zip(&stamps.rows).enumerate() {
-            if old == new {
+        let mut needed_rank = 0;
+        let mut touched = vec![false; bands];
+        for i in 0..n {
+            if self.stamps.rows[i] == stamps.rows[i] {
                 continue;
             }
-            for (p, live) in [&core.g, &core.q.lin].into_iter().enumerate() {
-                let base = &self.linear[p];
-                // Layout identity includes both ordered sparsity patterns.
-                for &(j, value) in live.row(i) {
-                    let change = value - base.get(i, j);
+            touched.fill(false);
+            for (p, matrix) in live.iter().enumerate() {
+                let (base, edited) = (self.linear[p].row(i), matrix.row(i));
+                if base.len() != edited.len() {
+                    return Err(HbDeltaFallback::TopologyChanged);
+                }
+                for (&(j, old), &(col, value)) in base.iter().zip(edited) {
+                    if j != col || j >= n {
+                        return Err(HbDeltaFallback::TopologyChanged);
+                    }
+                    let change = value - old;
                     if change == 0. {
                         continue;
                     }
-                    for h in p..system.drive.len() {
+                    for (h, seen) in touched.iter_mut().enumerate().skip(p) {
                         let gain = if p == 0 {
                             Z::new(change, 0.)
                         } else {
                             Z::new(0., system.omega * h as f64 * change)
                         };
+                        if gain == Z::default() {
+                            continue;
+                        }
+                        // Count each real row once across columns and G/C.
+                        // Keep counting after we stop expanding triplets.
+                        if !*seen {
+                            needed_rank += if h == 0 { 1 } else { 2 };
+                            *seen = true;
+                        }
+                        if needed_rank > limit {
+                            continue;
+                        }
                         stamp(n, (h, i), (h, j), gain, Z::default(), |r, c, v| {
-                            rows.insert(r);
                             delta.push((r, c, v));
                         });
-                    }
-                    // Beyond the small Schur budget retain the original chord.
-                    if rows.len() > MAX_RANK || rows.len() == self.jacobian.dim() {
-                        return Vec::new();
                     }
                 }
             }
         }
-        work.woodbury_rank = rows.len();
-        delta
+        if needed_rank > limit {
+            work.woodbury_status = WoodburyStatus::OverBudget { needed_rank, limit };
+            return Ok((Vec::new(), 0));
+        }
+        Ok((delta, needed_rank))
     }
 }
 
 impl HbDeltaResult {
     fn receipt(&self, baseline: &Hash, options: HbDeltaOptions) -> String {
-        let mut w = Encoder(b"zams/hb-delta/solution/v1".to_vec());
+        let mut w = Encoder(b"zams/hb-delta/solution/v2".to_vec());
         w.blob(baseline);
         w.blob(self.circuit_sha256.as_bytes());
         w.float(options.tolerance);
@@ -342,6 +385,15 @@ impl HbDeltaResult {
         w.word(self.work.cold_corrections as u64);
         w.word(self.work.full_jacobian_factorizations);
         w.word(self.work.woodbury_rank as u64);
+        let (status, rank, limit) = match self.work.woodbury_status {
+            WoodburyStatus::None => (0, 0, 0),
+            WoodburyStatus::Applied { rank } => (1, rank, 0),
+            WoodburyStatus::OverBudget { needed_rank, limit } => (2, needed_rank, limit),
+            WoodburyStatus::Rejected { rank } => (3, rank, 0),
+        };
+        w.word(status);
+        w.word(rank as u64);
+        w.word(limit as u64);
         w.float(self.residual_inf);
         w.float(self.orbit.frequency_hz);
         w.word(self.orbit.fft_size as u64);
@@ -403,17 +455,26 @@ impl Stamps {
         for &(a, b, p, n, gain) in &core.linear_branches {
             leaf(b'G', &[a, b, p, n], &[gain.to_bits()]);
         }
-        for d in &core.diodes {
-            leaf(
-                b'D',
-                &[d.p, d.n],
-                &[d.isat, d.vt, d.copies, d.gmin_cap].map(f64::to_bits),
-            );
-        }
-        for d in &core.devices {
-            let id =
+        let device_ids = core
+            .devices
+            .iter()
+            .map(|d| {
                 d.0.checkpoint_fingerprint()
-                    .ok_or_else(|| error("HB device has no fingerprint"))?;
+                    .ok_or_else(|| error("HB device has no fingerprint"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for d in &core.diodes {
+            // DiodeCharge owns the effective CJO, VJ, M, FC and TT. Bind
+            // its checkpoint identity to this diode, even for parallel pairs.
+            let mut data = [d.isat, d.vt, d.copies, d.gmin_cap]
+                .map(f64::to_bits)
+                .to_vec();
+            if let Some(i) = d.charge_device {
+                data.push(device_ids[i]);
+            }
+            leaf(b'D', &[d.p, d.n], &data);
+        }
+        for (d, id) in core.devices.iter().zip(device_ids) {
             leaf(b'X', d.0.nodes(), &[id]);
         }
         for (p, n, source) in &core.sources {
@@ -560,6 +621,15 @@ fn excitation(c: &Circuit, f0: f64, k: usize) -> Result<Spectrum> {
                 }
             }
             Source::Pulse(w) => {
+                // Like hb_drives, the single-tone pulse projection below puts
+                // the first pulse harmonic in bin one (one cycle per HB period).
+                let hz = w.period.recip();
+                if !hz.is_finite() || (hz - f0).abs() > 1e-12 * f0 {
+                    return Err(error(format!(
+                        "PULSE period {} s must match the HB period at {f0} Hz",
+                        w.period
+                    )));
+                }
                 // Integrate the two edges of the shorter of the high and
                 // low pulses, preserving the small complement of a wide pulse.
                 let mut pulse = *w;
@@ -832,12 +902,36 @@ impl<'a> Driven<'a> {
         self.balance(orbit, false)
     }
 
+    // Both independent HB starts must yield a regular coupled tangent.
+    // DrivenSystem::stationary in hb.rs only factors diagonal bands for
+    // Newton-GMRES. Those pivots cannot detect a singular mixing mode.
+    fn certified_tangent(
+        &self,
+        orbit: &HarmonicBalance,
+        tolerance: f64,
+        label: &str,
+    ) -> Result<(f64, Matrix, SparseFactor)> {
+        let peak = norm(&self.residual(orbit)?)?;
+        if peak > tolerance {
+            return Err(error(format!(
+                "{label} HB residual {peak:e} exceeds delta tolerance {tolerance:e}"
+            )));
+        }
+        self.verify(orbit)?;
+        let mut jacobian = self.jacobian(orbit)?;
+        jacobian.freeze();
+        let mut lu = SparseFactor::analyze(&jacobian)?;
+        lu.factor(&jacobian)?;
+        Ok((peak, jacobian, lu))
+    }
+
     fn balance(&self, orbit: &HarmonicBalance, verify: bool) -> Result<Spectrum> {
         let states = orbit.phase_states();
         let x = &orbit.harmonics;
         let n = states.len();
         let dim = x[0].len();
         let bands = if verify { n / 2 + 1 } else { x.len() };
+        let (g0, c0) = self.workers[0].transient_jacobians(0., &states[0])?;
         let samples = self.sample(&states, |c, s| {
             let (f, scale, _) = c.terminal_balance(0., s, DcTerms::CLEAN, true)?;
             let q = c.charges(s)?;
@@ -847,6 +941,13 @@ impl<'a> Driven<'a> {
                     .map(|i| {
                         let flow = g.row(i);
                         let charge = cap.row(i);
+                        // The direct AC shortcut depends on the entire row,
+                        // including columns absent at the reference phase.
+                        if self.linear_rows[i] && (flow != g0.row(i) || charge != c0.row(i)) {
+                            return Err(error(format!(
+                                "phase-dependent Jacobian on linear HB row {i}"
+                            )));
+                        }
                         let magnitude = |row: &[(usize, f64)]| {
                             row.iter().map(|&(j, a)| (a * s[j]).abs()).sum::<f64>()
                         };
@@ -859,15 +960,14 @@ impl<'a> Driven<'a> {
                             };
                             ac = ac.max(gain(flow) + self.omega * h as f64 * gain(charge));
                         }
-                        [scale[i], ac, magnitude(flow), magnitude(charge)]
+                        Ok([scale[i], ac, magnitude(flow), magnitude(charge)])
                     })
-                    .collect()
+                    .collect::<Result<_>>()?
             } else {
                 Vec::new()
             };
             Ok((f, q, scales))
         })?;
-        let (g, c) = self.workers[0].transient_jacobians(0., &states[0])?;
         let mut r = vec![vec![Z::default(); dim]; x.len()];
         let mut f = vec![Z::default(); n];
         let mut q = f.clone();
@@ -897,10 +997,10 @@ impl<'a> Driven<'a> {
                         // Evaluate linear AC equations directly, so a large
                         // bias cannot erase the weak tone on a KVL row.
                         value = Z::default() - drive;
-                        for &(j, a) in g.row(i) {
+                        for &(j, a) in g0.row(i) {
                             value += x[h][j] * a;
                         }
-                        for &(j, a) in c.row(i) {
+                        for &(j, a) in c0.row(i) {
                             value += x[h][j] * Z::new(0., omega * a);
                         }
                     } else {
@@ -958,11 +1058,97 @@ impl<'a> Driven<'a> {
             fine.fft_size = 2 * orbit.fft_size + 1;
             self.balance(&fine, true)?;
         }
-        // Preparing a PAC plan runs HB's driven Floquet stability gate on a
-        // caller-supplied orbit. No sideband linear solve is requested.
+        // In hb/pac.rs, prepare_hb_conversion checks driven Floquet stability
+        // and samples the mixing coefficients. Its LU prototype stays empty
+        // until set_center calls factor_into. Neither the Floquet step
+        // pencils nor the PAC plan factor the coupled real HB Jacobian.
         self.circuit.hb_pac_plan(orbit)?;
         Ok(())
     }
+}
+
+// FIPS 180-4 SHA-256. Use the same scalar compression as the portable
+// certificates, with just the in-memory byte slice interface needed here.
+fn sha256_bytes(bytes: &[u8]) -> Hash {
+    const INITIAL: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (i, bytes) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*bytes);
+        }
+        for i in 16..64 {
+            let x = w[i - 15];
+            let y = w[i - 2];
+            let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+            let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for (k, word) in K.into_iter().zip(w) {
+            let sum1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let choose = (e & f) ^ (!e & g);
+            let t1 = h
+                .wrapping_add(sum1)
+                .wrapping_add(choose)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            let sum0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let majority = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = sum0.wrapping_add(majority);
+            [a, b, c, d, e, f, g, h] = [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g];
+        }
+        for (slot, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+
+    let mut state = INITIAL;
+    let (blocks, tail) = bytes.as_chunks::<64>();
+    for block in blocks {
+        compress(&mut state, block);
+    }
+    let mut pad = [0; 64];
+    pad[..tail.len()].copy_from_slice(tail);
+    pad[tail.len()] = 0x80;
+    if tail.len() >= 56 {
+        compress(&mut state, &pad);
+        pad.fill(0);
+    }
+    pad[56..].copy_from_slice(&(bytes.len() as u64 * 8).to_be_bytes());
+    compress(&mut state, &pad);
+    let mut hash = [0; 32];
+    for (out, word) in hash.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        *out = word.to_be_bytes();
+    }
+    hash
+}
+
+fn hex(hash: &Hash) -> String {
+    use std::fmt::Write;
+    let mut text = String::with_capacity(64);
+    for byte in hash {
+        write!(text, "{byte:02x}").unwrap();
+    }
+    text
 }
 
 #[cfg(test)]
@@ -973,6 +1159,26 @@ mod tests {
     const F0: f64 = 1e9;
     const K: usize = 13;
 
+    #[test]
+    fn sha256_padding_and_multiple_blocks() {
+        for (input, digest) in [
+            (
+                &b"abc"[..],
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+            (
+                &[b'a'; 64],
+                "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb",
+            ),
+        ] {
+            assert_eq!(hex(&sha256_bytes(input)), digest);
+        }
+    }
+
     #[derive(Clone, Copy, Debug)]
     struct Amplifier {
         bias: f64,
@@ -980,6 +1186,7 @@ mod tests {
         matching: f64,
         load: f64,
         isat: f64,
+        cjo: f64,
         extra_load: bool,
     }
 
@@ -989,6 +1196,7 @@ mod tests {
         matching: 0.6e-12,
         load: 50.,
         isat: 1e-12,
+        cjo: 0.15e-12,
         extra_load: false,
     };
 
@@ -1014,7 +1222,7 @@ mod tests {
                 GROUND,
                 self.isat,
                 0.025,
-                DiodeCapacitance::new(0.15e-12, 0.9, 0.4, 0.6, 3e-12)?,
+                DiodeCapacitance::new(self.cjo, 0.9, 0.4, 0.6, 3e-12)?,
             );
             if self.extra_load {
                 b.resistor(out, GROUND, 2000.);
@@ -1091,6 +1299,28 @@ mod tests {
     }
 
     #[test]
+    fn diode_charge_changes_the_diode_leaf_and_circuit() -> Result<()> {
+        let c = BASE.build(1)?;
+        let cache = HbDeltaCache::new(&c, F0, K)?;
+        let edit = Amplifier {
+            cjo: 0.16e-12,
+            ..BASE
+        }
+        .build(1)?;
+        let stamps = Stamps::new(&edit, F0, K)?;
+        let diode = c.core.resistors.len()
+            + c.core.capacitors.len()
+            + c.core.inductors.len()
+            + c.core.linear_branches.len();
+        assert_eq!(stamps.layout, cache.stamps.layout);
+        assert_ne!(stamps.elements[diode], cache.element_fingerprints()[diode]);
+        let result = cache.solve(&edit, F0, K)?;
+        assert_eq!(result.mode, HbDeltaMode::WarmChordReuse);
+        assert_ne!(result.circuit_sha256, cache.circuit_sha256());
+        Ok(())
+    }
+
+    #[test]
     fn coupled_tangent_matches_phase_products() -> Result<()> {
         let c = BASE.build(1)?;
         let cache = HbDeltaCache::new(&c, F0, K)?;
@@ -1150,6 +1380,14 @@ mod tests {
             assert_eq!(result.work.full_jacobian_factorizations, 0);
             assert_eq!(result.work.cold_corrections, 0);
             assert_eq!(result.work.woodbury_rank, rank);
+            assert_eq!(
+                result.work.woodbury_status,
+                if rank == 0 {
+                    WoodburyStatus::None
+                } else {
+                    WoodburyStatus::Applied { rank }
+                }
+            );
             assert!(result.work.chord_iterations > 0 && steps > 0);
             assert!(result.work.baseline_solves >= rank + result.work.chord_iterations);
             assert_ne!(result.circuit_sha256, cache.circuit_sha256());
@@ -1215,6 +1453,7 @@ mod tests {
                 let result = cache.solve_with_options(&edit.build(workers)?, F0, k, opts)?;
                 if let Some(reason) = reason {
                     assert_eq!(result.mode, HbDeltaMode::ColdFallback { reason });
+                    assert_eq!(result.work.full_jacobian_factorizations, 1);
                     let (cold, steps) = edit.build(workers)?.harmonic_balance_counted(F0, k)?;
                     assert_eq!(result.work.cold_corrections, steps);
                     assert!(distance(&cold, &result.orbit) <= 1e-12);
@@ -1224,7 +1463,9 @@ mod tests {
                     }
                 } else {
                     assert_eq!(result.mode, HbDeltaMode::WarmChordReuse);
+                    assert_eq!(result.work.full_jacobian_factorizations, 0);
                 }
+                assert_eq!(cache.baseline_factorizations(), 1);
                 assert!(result.residual_inf <= opts.tolerance);
                 assert_eq!(result.certificate_sha256.len(), 64);
                 records.push((
@@ -1239,6 +1480,260 @@ mod tests {
             Ok((bits(cache.baseline()), cache.circuit_sha256(), records))
         };
         assert_eq!(run(1)?, run(4)?);
+        Ok(())
+    }
+
+    #[test]
+    fn pac_preparation_accepts_a_singular_coupled_tangent() -> Result<()> {
+        // Floating the unexcited resistor leaves the same balanced orbit
+        // but an undetermined common voltage in every harmonic.
+        let network = |anchored| -> Result<_> {
+            let mut b = CircuitBuilder::new();
+            let [rf, p, q] = ["rf", "p", "q"].map(|s| b.node(s));
+            let sin = AnalyticWaveform::parse("sin", &[0., 0.1, F0], 1e-12, 1.)?;
+            b.current(GROUND, rf, Source::Analytic(sin));
+            b.resistor(rf, GROUND, 1.);
+            b.resistor(p, q, 1.);
+            if anchored {
+                b.resistor(p, GROUND, 1.);
+            }
+            b.build()
+        };
+        let orbit = network(true)?.harmonic_balance(F0, 3)?;
+        let c = network(false)?;
+        let system = Driven::new(&c, F0, 3)?;
+        assert!(norm(&system.residual(&orbit)?)? <= 1e-12);
+        c.hb_pac_plan(&orbit)?;
+        system.verify(&orbit)?;
+        let mut jacobian = system.jacobian(&orbit)?;
+        jacobian.freeze();
+        let mut lu = SparseFactor::analyze(&jacobian)?;
+        assert!(lu.factor(&jacobian).is_err());
+        assert!(system.certified_tangent(&orbit, 1e-12, "cold").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn small_baseline_residual_still_requires_tangent_verification() -> Result<()> {
+        // A very weak parallel load hides the knee in the aggregate KCL,
+        // but the device's differential conductance is unresolved there.
+        let mut b = CircuitBuilder::new();
+        let rf = b.node("rf");
+        let sin = AnalyticWaveform::parse("sin", &[0., 0.1, F0], 1e-12, 1.)?;
+        b.voltage(rf, GROUND, Source::Analytic(sin));
+        b.resistor(rf, GROUND, 1.);
+        b.device(Box::new(crate::TabulatedPassive::resistor(
+            [rf, GROUND],
+            300.,
+            &[-1., 0.04, 0.08],
+            &[300.],
+            &[1e12, 1e12, 2e12],
+        )?));
+        let c = b.build()?;
+        let orbit = c.harmonic_balance(F0, 3)?;
+        assert!(norm(&Driven::new(&c, F0, 3)?.residual(&orbit)?)? <= 1e-12);
+        let verification = c.hb_pac_plan(&orbit).err().unwrap();
+        assert_eq!(HbDeltaCache::new(&c, F0, 3).err(), Some(verification));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_large_absolute_baseline_defect() -> Result<()> {
+        // The cold solver checks relative balance. A large excitation can
+        // satisfy that check while leaving an excessive absolute AC defect.
+        let mut b = CircuitBuilder::new();
+        let node = b.node("rf");
+        let sin = AnalyticWaveform::parse("sin", &[0., 1e6, F0], 1e-12, 1.)?;
+        b.current(GROUND, node, Source::Analytic(sin));
+        b.resistor(node, GROUND, 1.);
+        b.capacitor(node, GROUND, 3. / (TAU * F0));
+        let c = b.build()?;
+        let orbit = c.harmonic_balance(F0, 3)?;
+        assert!(norm(&Driven::new(&c, F0, 3)?.residual(&orbit)?)? > 1e-12);
+        let err = HbDeltaCache::new(&c, F0, 3).err().unwrap();
+        assert!(err.to_string().contains("baseline HB residual"), "{err}");
+        Ok(())
+    }
+
+    fn divider(hz: f64, peak: f64, series: f64, load: f64) -> Result<Circuit> {
+        let mut b = CircuitBuilder::new();
+        let [rf, out] = ["rf", "out"].map(|s| b.node(s));
+        let sin = AnalyticWaveform::parse("sin", &[0., peak, hz], 1e-12, 1.)?;
+        b.voltage(rf, GROUND, Source::Analytic(sin));
+        b.resistor(rf, out, series);
+        b.resistor(out, GROUND, load);
+        b.build()
+    }
+
+    #[test]
+    fn frequency_pivot_and_weak_drive_fallbacks() -> Result<()> {
+        use HbDeltaFallback::{FrequencyChanged, LinearSolve, Verification};
+        for (reason, hz, peak, series, load) in [
+            (FrequencyChanged, F0 * 1.1, 0.1, 50., 50.),
+            // The new series and shunt conductances are both tiny relative
+            // to the old series path, making a Schur pivot nearly zero.
+            (LinearSolve, F0, 0.1, 1e16, 1e16),
+            // The change is below one absolute epsilon, but fails the
+            // independent relative drive check for the unchanged orbit.
+            (Verification, F0, 1e-16, 50., 50.),
+        ] {
+            let cache = HbDeltaCache::new(&divider(F0, peak, 50., load)?, F0, 3)?;
+            let edited = divider(hz, peak * 1.1, series, load)?;
+            let result = cache.solve(&edited, hz, 3)?;
+            assert_eq!(result.mode, HbDeltaMode::ColdFallback { reason });
+            assert_eq!(result.work.full_jacobian_factorizations, 1);
+            let (reference, steps) = edited.harmonic_balance_counted(hz, 3)?;
+            assert_eq!(bits(&result.orbit), bits(&reference));
+            assert_eq!(result.work.cold_corrections, steps);
+            assert_eq!(result.work.chord_iterations, 0);
+            if reason == LinearSolve {
+                assert_eq!(
+                    result.work.woodbury_status,
+                    WoodburyStatus::Rejected { rank: 14 }
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn behavioral_domain_error_restarts_from_cold_bias() -> Result<()> {
+        // A memoryless behavioral current, defined only for v < headroom.
+        struct Load([Node; 2], f64);
+        impl crate::DeviceEval for Load {
+            fn nodes(&self) -> &[Node] {
+                &self.0
+            }
+            fn behavioral_source(&self) -> Option<&str> {
+                Some("Bload")
+            }
+            fn is_time_invariant(&self) -> bool {
+                true
+            }
+            fn checkpoint_fingerprint(&self) -> Option<u64> {
+                Some(self.1.to_bits())
+            }
+            fn has_nonlinear_resist(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_charge(&self) -> bool {
+                false
+            }
+            fn evaluate(
+                &self,
+                p: &crate::EvalPoint<'_>,
+                s: &mut crate::LocalStamp,
+            ) -> crate::EvalFlags {
+                let root = (self.1 - (p.x[0] - p.x[1])).sqrt();
+                let i = 1e-3 * (self.1.sqrt() - root);
+                let g = 0.5e-3 / root;
+                s.f.copy_from_slice(&[i, -i]);
+                s.jf.copy_from_slice(&[g, -g, -g, g]);
+                crate::EvalFlags::default()
+            }
+        }
+        let circuit = |bias, headroom| -> Result<_> {
+            let mut b = CircuitBuilder::new();
+            let n = b.node("rf");
+            let sin = AnalyticWaveform::parse("sin", &[bias, 0.002, F0], 1e-12, 1.)?;
+            b.voltage(n, GROUND, Source::Analytic(sin));
+            b.device(Box::new(Load([n, GROUND], headroom)));
+            b.build()
+        };
+        let base = circuit(0.2, 0.3)?;
+        let cache = HbDeltaCache::new(&base, F0, K)?;
+        let edit = circuit(0.13, 0.17)?;
+        let result = cache.solve(&edit, F0, K)?;
+        assert_eq!(
+            result.mode,
+            HbDeltaMode::ColdFallback {
+                reason: HbDeltaFallback::Evaluation
+            }
+        );
+        assert_eq!(result.work.baseline_solves, 0);
+        assert_eq!(result.work.full_jacobian_factorizations, 1);
+        assert_eq!(bits(&result.orbit), bits(&edit.harmonic_balance(F0, K)?));
+
+        // Simulate a contributor missed by the static row classification.
+        let mut system = Driven::new(&edit, F0, K)?;
+        system.linear_rows[edit.node("rf").unwrap().0] = true;
+        let err = system.verify(&result.orbit).unwrap_err();
+        assert!(
+            err.to_string().contains("phase-dependent Jacobian"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn linear_guard_also_checks_charge_only_variation() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let rf = b.node("rf");
+        let sin = AnalyticWaveform::parse("sin", &[0., 0.1, F0], 1e-12, 1.)?;
+        b.voltage(rf, GROUND, Source::Analytic(sin));
+        b.nonlinear_capacitor(crate::NonlinearCapacitor::new(rf, GROUND, 1e-12, 1e-12));
+        let c = b.build()?;
+        let orbit = c.harmonic_balance(F0, 3)?;
+        let mut system = Driven::new(&c, F0, 3)?;
+        system.verify(&orbit)?;
+        system.linear_rows[rf.0] = true;
+        let err = system.verify(&orbit).unwrap_err();
+        assert!(
+            err.to_string().contains("phase-dependent Jacobian"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn floating_edit_reports_all_rows_beyond_the_schur_budget() -> Result<()> {
+        let cache = HbDeltaCache::new(&divider(F0, 0.1, 50., 50.)?, F0, K)?;
+        let edit = divider(F0, 0.1, 51., 50.)?;
+        let mut result = cache.solve(&edit, F0, K)?;
+        assert_eq!(result.mode, HbDeltaMode::WarmChordReuse);
+        assert_eq!(
+            result.work.woodbury_status,
+            WoodburyStatus::OverBudget {
+                needed_rank: 2 * (2 * K + 1),
+                limit: MAX_RANK
+            }
+        );
+        assert_eq!(result.work.woodbury_rank, 0);
+        assert_eq!(result.work.full_jacobian_factorizations, 0);
+        assert_eq!(
+            result.work.baseline_solves,
+            result.work.chord_iterations + 1
+        );
+        assert!(distance(&edit.harmonic_balance(F0, K)?, &result.orbit) <= 1e-12);
+        result.work.woodbury_status = WoodburyStatus::None;
+        assert_ne!(
+            result.receipt(&cache.stamps.root, Default::default()),
+            result.certificate_sha256
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn linear_update_rejects_truncated_rows_and_dropped_columns() -> Result<()> {
+        let base = divider(F0, 0.1, 50., 50.)?;
+        let mut cache = HbDeltaCache::new(&base, F0, 3)?;
+        let edited = divider(F0, 0.1, 51., 50.)?;
+        let system = Driven::new(&edited, F0, 3)?;
+        let mut stamps = Stamps::new(&edited, F0, 3)?;
+        let rejected = |cache: &HbDeltaCache, stamps: &Stamps| {
+            assert_eq!(
+                cache.linear_update(&system, stamps, &mut HbDeltaWork::default()),
+                Err(HbDeltaFallback::TopologyChanged)
+            );
+        };
+        let last = stamps.rows.pop().unwrap();
+        rejected(&cache, &stamps);
+        stamps.rows.push(last);
+        // A baseline-only column must never silently disappear from ΔG.
+        cache.linear[0].add(1, 2, 1.);
+        rejected(&cache, &stamps);
+        cache.linear[0] = Matrix::new(1);
+        rejected(&cache, &stamps);
         Ok(())
     }
 
@@ -1271,6 +1766,26 @@ mod tests {
         let cold = amplifier(1.2e-9, 10.1e-6)?.harmonic_balance(F0, 7)?;
         assert!(distance(&cold, &result.orbit) <= 1e-11);
         assert!(norm(&direct(&edit, &result.orbit, None)?)? <= 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn pulse_projection_rejects_mismatched_period() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let rf = b.node("rf");
+        let pulse = crate::PulseWaveform::from_spice(
+            &[0., 0.1, 0., 1e-11, 1e-11, 0.4e-9, 1.25e-9],
+            1e-12,
+            1.,
+        )?;
+        b.voltage(rf, GROUND, Source::Pulse(pulse));
+        b.resistor(rf, GROUND, 50.);
+        let c = b.build()?;
+        let err = excitation(&c, F0, 3).unwrap_err();
+        assert!(err.to_string().contains("PULSE period"), "{err}");
+        assert!(HbDeltaCache::new(&c, F0, 3).is_err());
+        let cache = HbDeltaCache::new(&c, pulse.period.recip(), 3)?;
+        assert!(cache.solve(&c, F0, 3).is_err());
         Ok(())
     }
 
