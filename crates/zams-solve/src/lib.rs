@@ -9,6 +9,7 @@ pub mod array_dormancy;
 pub mod benchmarks;
 mod branch_pool;
 pub mod campaign_fork;
+pub mod btf_preorder;
 pub mod d1_speculative;
 pub mod dbeta;
 pub mod delta_adjoint;
