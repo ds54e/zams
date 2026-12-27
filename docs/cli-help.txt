@@ -42,6 +42,7 @@ Variation:
   mismatch   Estimate mismatch for dc, ac, tran, stb or hb
   study      Run corners, Monte Carlo campaigns or multi-test studies
   opt        Optimize SPICE parameters with adjoint gradients
+  fom        Rank parameter sensitivities for analog figures of merit
 
 Diagnostics:
   check      Check golden waveforms and determinism
@@ -51,9 +52,6 @@ Diagnostics:
 Waveforms and models:
   wave       Run wave summary, query, diff, import, export, four, fft or zoom on .zwf files
   pdk        Install, roll back or inspect models, run doctor, compile, check-bin or rc
-
-Run zams with a figure-of-merit mode to rank parameter sensitivities:
-  fom        analog|ldo|comparator|sram|converter FILE.sp [OPTIONS]
 
 Run zams COMMAND --help for arguments.
 Decks print summaries and measurements. Repeat -o/--out for raw, fst, zwf, vcd, csv, npy or json.

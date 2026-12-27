@@ -122,6 +122,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "Run corners, Monte Carlo campaigns or multi-test studies",
     ),
     ("opt", "Optimize SPICE parameters with adjoint gradients"),
+    (
+        "fom",
+        "Rank parameter sensitivities for analog figures of merit",
+    ),
     ("check", "Check golden waveforms and determinism"),
     ("compat", "Check SPICE and Spectre dialect compatibility"),
     (
@@ -135,10 +139,6 @@ const COMMANDS: &[(&str, &str)] = &[
     (
         "pdk",
         "Install, roll back or inspect models, run doctor, compile, check-bin or rc",
-    ),
-    (
-        "fom",
-        "analog|ldo|comparator|sram|converter FILE.sp [OPTIONS]",
     ),
 ];
 
@@ -210,7 +210,6 @@ Run zams pss --poincare [--power-breakdown] --help for event shooting and cycle 
             "mc" => Some("Variation"),
             "check" => Some("Diagnostics"),
             "wave" => Some("Waveforms and models"),
-            "fom" => Some("Run zams with a figure-of-merit mode to rank parameter sensitivities"),
             _ => None,
         };
         if let Some(group) = group {

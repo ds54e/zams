@@ -50,8 +50,9 @@ Single-analysis commands accept a positive integer in an ngspice `.control` line
 `zams sim --step-ladder sqrt2` uses two levels per octave and advances after three consecutive accepted steps with normalized error ≤0.28. Error checks and breakpoints still apply. Fixed linear circuits (including RLC networks and controlled or floating voltage sources) can reuse sparse LU for identical integration coefficients. Keep the policy on restart. The default follows `--reduced-newton`. Use `--step-ladder on` for eight levels per octave.
 
 <a id="23-primary-commands"></a>
+<a id="26-primary-commands"></a>
 
-## 26 primary commands
+## 27 primary commands
 
 | Task | Commands and selectors | Contract |
 | --- | --- | --- |
@@ -63,6 +64,7 @@ Single-analysis commands accept a positive integer in an ngspice `.control` line
 | Check PDN wires | `emir` | [EM and IR drop](analyses.md#em-and-ir-drop) |
 | Vary parameters | `sens`, `mc`, `mismatch dc/ac/tran/stb/hb`, `study sim/pss/mc` | [Variation and yield](analyses.md#variation-and-yield) |
 | Optimize a design | `opt` | [Adjoint sizing, yield targets and PVT margins](#sizing-edits-and-rpc) |
+| Rank parameter sensitivities | `fom analog/ldo/comparator/sram/converter` | [Analog figures of merit](#analog-figures-of-merit) |
 | Share Monte Carlo draws | `study` | [Study examples](../crates/zams-cli/examples/study.md) |
 | Couple domains | `cosim` | [HDL and pins](cosim.md) |
 | Serve agent requests | `rpc --stdio` | [Stateful JSON-RPC 2.0](#sizing-edits-and-rpc) |
@@ -75,6 +77,18 @@ Select one slash-separated mode. Most analyses accept `--netlist FILE`. Quote pr
 See the [current CLI and JSON reference](contract.md) and [agent JSON contracts](schemas.md) for `zams wave summary FILE.zwf --json` and `zams why DECK --live --json`.
 
 For [AC design gradients](sensitivity.md#design-sensitivities), `sens --design` accepts `--analysis ac --source Vin`. The deck's AC phasors still determine the excitation. For waveform comparisons across corners, `zams study --help` lists the required `equiv --pvt` tolerances.
+
+## Analog figures of merit
+
+Run `zams fom --help` to see the five modes and their deck requirements.
+For an amplifier with the default connections, use
+`zams fom analog amp.sp --param M1.w,Rload --json` to compare how transistor
+width and load resistance affect gain and offset. Omit `--param` to include
+all supported parameters.
+
+Each entry in `summary.metrics` ranks its `sensitivities` by decreasing
+`|p × dF/dp|`, where `p` is the nominal parameter value and `F` is the figure
+of merit. The `derivative` and `scaled` fields retain their signs.
 
 ## Sizing, edits and RPC
 
