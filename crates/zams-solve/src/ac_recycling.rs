@@ -1,0 +1,1124 @@
+//! Recycled right-preconditioned GMRES for the affine AC pencil G + jωC.
+//! Supply the two real matrices from [`crate::Circuit::ac_jacobians`] or
+//! aligned CSC stamps. Frequency-dependent overlays such as propagation
+//! delays are outside this pencil. All angular frequencies are in rad/s.
+//!
+//! Each band starts with its own pivoted LU. Forward and plain-transpose
+//! solves share that factor and keep separate harmonic Ritz spaces. Only
+//! a fresh residual in the original MNA equations can accept a solution.
+
+use crate::complex::ComplexSum;
+use crate::linear::Matrix;
+use crate::sparse_lu::{ComplexGpLu, CscPattern, SparseLuBackend};
+use crate::{error, BranchPool, Complex64 as Z, Result};
+
+#[expect(clippy::duplicate_mod, reason = "power_fsm keeps portable_sha private")]
+#[path = "../../zams-cli/src/portable_sha.rs"]
+mod portable_sha;
+
+type Vector = Vec<Z>;
+const BASIS: usize = 64;
+
+/// A single point in input order. Supply at least one right-hand side.
+/// A fixed excitation can borrow the same slice throughout the sweep.
+#[derive(Clone, Copy, Debug)]
+pub struct Frequency<'a> {
+    pub omega: f64,
+    pub forward: Option<&'a [Z]>,
+    pub transpose: Option<&'a [Z]>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SweepConfig {
+    /// Relative Euclidean residual tolerance in (0, 1).
+    pub tol: f64,
+    /// Number of contiguous points per independent band.
+    pub band_size: usize,
+    /// Maximum concurrent bands. The default runs the same bands serially.
+    pub workers: usize,
+    /// Refresh at the current frequency if either solve exceeds this many steps.
+    pub refresh_iters: usize,
+    /// Hard Arnoldi budget per direction, including restarts.
+    pub max_iters: usize,
+    /// Harmonic Ritz columns retained across restarts and frequencies (0 to 63).
+    /// Zero keeps the same previous-solution seed for ordinary GMRES.
+    pub recycle: usize,
+}
+
+impl Default for SweepConfig {
+    fn default() -> Self {
+        Self {
+            tol: 1e-12,
+            band_size: 25,
+            workers: 1,
+            refresh_iters: 80,
+            max_iters: 96,
+            recycle: 18,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Solution {
+    pub x: Vec<Z>,
+    /// A zero excitation has the exact zero solution and a reported error of zero.
+    pub relative_residual: f64,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct SweepPoint {
+    pub omega: f64,
+    pub forward: Option<Solution>,
+    pub transpose: Option<Solution>,
+    /// Successful numeric LU builds, including refactors and any growth retry.
+    pub lu_factorizations: usize,
+    /// Includes work discarded by a refresh or fallback.
+    pub krylov_iters: usize,
+    /// Directions that projected onto a nonempty space from a prior frequency.
+    pub recycled_subspace_hits: usize,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct SweepReport {
+    pub points: Vec<SweepPoint>,
+    pub total_frequencies: usize,
+    pub lu_factorizations: usize,
+    pub total_krylov_iters: usize,
+    pub recycled_subspace_hits: usize,
+    pub max_relative_residual: f64,
+    /// Canonical SHA-256 over ordered frequencies, work, residuals and phasors.
+    pub sha256: String,
+}
+
+/// A fixed sparse pattern and symbolic analysis shared by all bands.
+pub struct AcPencil {
+    pattern: CscPattern,
+    g: Vec<f64>,
+    c: Vec<f64>,
+    prototype: ComplexGpLu,
+}
+
+impl AcPencil {
+    /// Merge the sparsity patterns once, including charge-only coordinates.
+    pub fn new(g: &Matrix, c: &Matrix) -> Result<Self> {
+        if g.dim() != c.dim() {
+            return Err(error("AC Jacobian dimensions differ"));
+        }
+        let mut union = g.clone();
+        union.add_scaled(c, 1.);
+        let pattern = CscPattern::from_matrix(&union)?.pattern;
+        let mut flow = Vec::with_capacity(pattern.row_idx.len());
+        let mut charge = Vec::with_capacity(pattern.row_idx.len());
+        for (j, col) in pattern.col_ptr.windows(2).enumerate() {
+            for &i in &pattern.row_idx[col[0]..col[1]] {
+                flow.push(g.get(i, j));
+                charge.push(c.get(i, j));
+            }
+        }
+        Self::from_csc(pattern, flow, charge)
+    }
+
+    /// Both real arrays must follow the same CSC slot order as `pattern`.
+    pub fn from_csc(pattern: CscPattern, g: Vec<f64>, c: Vec<f64>) -> Result<Self> {
+        if pattern.n == 0 || g.len() != pattern.row_idx.len() || c.len() != g.len() {
+            return Err(error("invalid AC pencil dimensions"));
+        }
+        if g.iter().chain(&c).any(|x| !x.is_finite()) {
+            return Err(error("non-finite AC pencil"));
+        }
+        let prototype = ComplexGpLu::analyze(&pattern)?;
+        Ok(Self {
+            pattern,
+            g,
+            c,
+            prototype,
+        })
+    }
+
+    /// Solve in the supplied order. Band boundaries depend only on `band_size`.
+    /// An error at any point rejects the entire sweep.
+    pub fn sweep(&self, frequencies: &[Frequency<'_>], config: SweepConfig) -> Result<SweepReport> {
+        if frequencies.is_empty()
+            || config.band_size == 0
+            || config.workers == 0
+            || !(0. < config.tol && config.tol < 1.)
+            || config.max_iters == 0
+            || config.recycle >= BASIS
+        {
+            return Err(error("invalid recycled AC sweep configuration"));
+        }
+        for (index, f) in frequencies.iter().enumerate() {
+            if !f.omega.is_finite() || f.omega <= 0. {
+                return Err(error(format!(
+                    "invalid AC angular frequency at index {index}"
+                )));
+            }
+            if (f.forward.is_none() && f.transpose.is_none())
+                || [f.forward, f.transpose]
+                    .into_iter()
+                    .flatten()
+                    .any(|b| b.len() != self.pattern.n || !norm(b).is_finite())
+            {
+                return Err(error(format!("invalid AC excitation at index {index}")));
+            }
+        }
+        let bands = BranchPool::map_sweep(
+            frequencies.len().div_ceil(config.band_size),
+            config.workers,
+            || Ok(()),
+            |_, band| {
+                let start = band * config.band_size;
+                let end = start
+                    .saturating_add(config.band_size)
+                    .min(frequencies.len());
+                self.band(&frequencies[start..end], config)
+            },
+        )?;
+        Ok(SweepReport::collect(bands.into_iter().flatten().collect()))
+    }
+
+    fn band(&self, frequencies: &[Frequency<'_>], config: SweepConfig) -> Result<Vec<SweepPoint>> {
+        // Start from identical symbolic state even if the lane ran another band.
+        let mut lu = self.prototype.clone();
+        let mut scratch = vec![Z::default(); self.pattern.n];
+        let mut live = vec![Z::default(); self.g.len()];
+        let mut anchor = Vec::with_capacity(live.len());
+        let mut saved: [Vec<Vector>; 2] = Default::default();
+        let mut points: Vec<SweepPoint> = Vec::with_capacity(frequencies.len());
+        for f in frequencies {
+            for ((z, &g), &c) in live.iter_mut().zip(&self.g).zip(&self.c) {
+                *z = Z::new(g, c * f.omega);
+                if !z.is_finite() {
+                    return Err(error(format!("AC stamp overflow at {} rad/s", f.omega)));
+                }
+            }
+            let mut work = Work::default();
+            let mut lu_factorizations = 0;
+            let mut refresh = points.is_empty();
+            let seeds = points
+                .last()
+                .map_or([None, None], |p| [p.forward.as_ref(), p.transpose.as_ref()]);
+            // A retry replaces both solutions. Discard both recycle spaces
+            // when the anchor changes, retaining the work already spent.
+            let [forward, transpose] = 'attempt: loop {
+                if refresh {
+                    let before = lu.stats();
+                    lu.factor_frequency(&live)
+                        .map_err(|e| error(format!("AC anchor at {} rad/s: {e}", f.omega)))?;
+                    let after = lu.stats();
+                    lu_factorizations = ((after.factor_calls - before.factor_calls)
+                        + (after.refactor_calls - before.refactor_calls))
+                        as usize;
+                    anchor.clone_from(&live);
+                    saved = Default::default();
+                }
+                let mut solutions = [None, None];
+                for (side, rhs) in [f.forward, f.transpose].into_iter().enumerate() {
+                    let Some(b) = rhs else {
+                        saved[side].clear();
+                        continue;
+                    };
+                    let mut system = System {
+                        pattern: &self.pattern,
+                        values: &live,
+                        transpose: side == 1,
+                        lu: &lu,
+                        scratch: &mut scratch,
+                    };
+                    let solution = if refresh {
+                        system.direct(b, config.tol).ok_or_else(|| {
+                            error(format!("uncertified AC anchor at {} rad/s", f.omega))
+                        })?
+                    } else if let Some(s) =
+                        system.gmres(b, seeds[side], &anchor, &mut saved[side], config, &mut work)
+                    {
+                        s
+                    } else {
+                        refresh = true;
+                        continue 'attempt;
+                    };
+                    solutions[side] = Some(solution);
+                }
+                break solutions;
+            };
+            points.push(SweepPoint {
+                omega: f.omega,
+                forward,
+                transpose,
+                lu_factorizations,
+                krylov_iters: work.steps,
+                recycled_subspace_hits: work.hits,
+            });
+        }
+        Ok(points)
+    }
+}
+
+#[derive(Default)]
+struct Work {
+    steps: usize,
+    hits: usize,
+}
+
+impl SweepReport {
+    fn collect(points: Vec<SweepPoint>) -> Self {
+        // Hash each row separately to bound temporary storage for wide sweeps.
+        // Words are little endian, including both IEEE words of each phasor.
+        let mut digest = b"ac-recycling-v1".to_vec();
+        let mut row = Vec::new();
+        let mut max_relative_residual = 0_f64;
+        for p in &points {
+            row.clear();
+            row.extend(p.omega.to_le_bytes());
+            for count in [
+                p.lu_factorizations,
+                p.krylov_iters,
+                p.recycled_subspace_hits,
+            ] {
+                row.extend((count as u64).to_le_bytes());
+            }
+            for s in [&p.forward, &p.transpose] {
+                row.push(u8::from(s.is_some()));
+                if let Some(s) = s {
+                    max_relative_residual = max_relative_residual.max(s.relative_residual);
+                    row.extend(s.relative_residual.to_le_bytes());
+                    row.extend((s.x.len() as u64).to_le_bytes());
+                    for z in &s.x {
+                        row.extend(z.re.to_le_bytes());
+                        row.extend(z.im.to_le_bytes());
+                    }
+                }
+            }
+            digest.extend(portable_sha::sha256_bytes(&row));
+        }
+        Self {
+            total_frequencies: points.len(),
+            lu_factorizations: points.iter().map(|p| p.lu_factorizations).sum(),
+            total_krylov_iters: points.iter().map(|p| p.krylov_iters).sum(),
+            recycled_subspace_hits: points.iter().map(|p| p.recycled_subspace_hits).sum(),
+            max_relative_residual,
+            sha256: portable_sha::hex(&portable_sha::sha256_bytes(&digest)),
+            points,
+        }
+    }
+}
+
+fn norm(x: &[Z]) -> f64 {
+    let square = x.iter().map(|z| z.re * z.re + z.im * z.im).sum::<f64>();
+    if square.is_normal() || square.is_nan() {
+        square.sqrt()
+    } else {
+        // Preserve the residual test for very large and very small drives.
+        x.iter().fold(0_f64, |a, z| a.hypot(z.re).hypot(z.im))
+    }
+}
+
+fn dot(x: &[Z], y: &[Z]) -> Z {
+    x.iter()
+        .zip(y)
+        .fold(Z::default(), |s, (&x, &y)| s + x.conj() * y)
+}
+
+fn axpy(y: &mut [Z], a: Z, x: &[Z]) {
+    for (v, &u) in y.iter_mut().zip(x) {
+        *v += a * u;
+    }
+}
+
+fn divide(x: &mut [Z], d: f64) {
+    for z in x {
+        z.re /= d;
+        z.im /= d;
+    }
+}
+
+struct System<'a> {
+    pattern: &'a CscPattern,
+    values: &'a [Z],
+    transpose: bool,
+    lu: &'a ComplexGpLu,
+    scratch: &'a mut [Z],
+}
+
+// Paired columns in physical coordinates. Y U = Q with Qᴴ Q = I.
+struct Column {
+    u: Vector,
+    q: Vector,
+}
+
+// Add the projected correction to an iterate (+1), or subtract it
+// from a trial column (-1) to keep Y U = Q during orthogonalization.
+fn project(space: &[Column], x: &mut [Z], r: &mut [Z], sign: f64) {
+    for column in space {
+        let h = dot(&column.q, r);
+        axpy(r, h * -1., &column.q);
+        axpy(x, h * sign, &column.u);
+    }
+}
+
+impl System<'_> {
+    fn solve_anchor(&mut self, x: &mut [Z]) {
+        if self.transpose {
+            self.lu.solve_transpose(x, self.scratch);
+        } else {
+            self.lu.solve(x, self.scratch);
+        }
+    }
+
+    fn products(&self, values: &[Z], x: &[Z], mut add: impl FnMut(usize, Z, Z)) {
+        for (j, col) in self.pattern.col_ptr.windows(2).enumerate() {
+            let slots = col[0]..col[1];
+            for (&i, &v) in self.pattern.row_idx[slots.clone()]
+                .iter()
+                .zip(&values[slots])
+            {
+                // No conjugation in the circuit adjoint.
+                if self.transpose {
+                    add(j, v, x[i]);
+                } else {
+                    add(i, v, x[j]);
+                }
+            }
+        }
+    }
+
+    fn product(&self, values: &[Z], x: &[Z]) -> Vector {
+        let mut y = vec![Z::default(); x.len()];
+        self.products(values, x, |i, a, b| y[i] += a * b);
+        y
+    }
+
+    // Re-evaluate the *live* CSC equations, including the low words lost
+    // when capacitor and inductor currents cancel at a tank resonance.
+    fn residual(&self, b: &[Z], x: &[Z]) -> Vector {
+        let mut r: Vec<_> = b.iter().copied().map(ComplexSum::from).collect();
+        self.products(self.values, x, |i, a, v| r[i].add_product(a, v * -1.));
+        r.into_iter().map(ComplexSum::value).collect()
+    }
+
+    fn direct(&mut self, b: &[Z], tol: f64) -> Option<Solution> {
+        let scale = norm(b);
+        let mut x = vec![Z::default(); b.len()];
+        let mut r = b.to_vec();
+        for _ in 0..=3 {
+            self.solve_anchor(&mut r);
+            axpy(&mut x, Z::new(1., 0.), &r);
+            r = self.residual(b, &x);
+            let d = norm(&r);
+            let relative_residual = if scale == 0. && d == 0. {
+                0.
+            } else {
+                d / scale
+            };
+            if relative_residual <= tol {
+                return Some(Solution {
+                    x,
+                    relative_residual,
+                });
+            }
+        }
+        None
+    }
+
+    fn gmres(
+        &mut self,
+        b: &[Z],
+        seed: Option<&Solution>,
+        anchor: &[Z],
+        saved: &mut Vec<Vector>,
+        config: SweepConfig,
+        work: &mut Work,
+    ) -> Option<Solution> {
+        let scale = norm(b);
+        if scale == 0. {
+            return Some(Solution {
+                x: b.to_vec(),
+                relative_residual: 0.,
+            });
+        }
+        let mut x = seed.map_or_else(|| vec![Z::default(); b.len()], |s| s.x.clone());
+        let mut r = self.residual(b, &x);
+        let mut before = norm(&r);
+        if !before.is_finite() || before > scale {
+            x.fill(Z::default());
+            r.copy_from_slice(b);
+            before = scale;
+        }
+        let start = work.steps;
+        let width = BASIS.min(b.len());
+        let keep = config.recycle.min(width - 1);
+        while before / scale > config.tol {
+            let cycle_start = work.steps;
+            let mut space = self.refresh_space(std::mem::take(saved));
+            if work.steps == start && !space.is_empty() {
+                work.hits += 1;
+            }
+            for _ in 0..2 {
+                project(&space, &mut x, &mut r, 1.);
+            }
+            let mut beta = norm(&r);
+            if beta / scale > config.tol {
+                divide(&mut r, beta);
+                let mut v = r.clone();
+                while space.len() < width && work.steps - start < config.max_iters {
+                    work.steps += 1;
+                    let (cos, sin, breakdown) = self.arnoldi(&mut space, &mut v, &mut r)?;
+                    if work.steps - start > config.refresh_iters {
+                        return None;
+                    }
+                    axpy(&mut x, cos.conj() * beta, &space.last()?.u);
+                    beta *= sin;
+                    // Leave room for the discrepancy between the recursive
+                    // residual and the independent CSC check below.
+                    if breakdown || beta / scale <= 0.5 * config.tol {
+                        break;
+                    }
+                }
+            }
+            r = self.residual(b, &x);
+            let after = norm(&r);
+            if !after.is_finite()
+                || (after / scale > config.tol
+                    && (work.steps - start == config.max_iters
+                        || after >= before
+                        || work.steps == cycle_start))
+            {
+                return None;
+            }
+            *saved = self.harmonic(space, anchor, keep);
+            before = after;
+        }
+        Some(Solution {
+            x,
+            relative_residual: before / scale,
+        })
+    }
+
+    // The operator changed. Repeat QR on the new images, applying the
+    // inverse triangular transformation to the physical columns as well.
+    fn refresh_space(&self, saved: Vec<Vector>) -> Vec<Column> {
+        let mut space: Vec<Column> = Vec::with_capacity(BASIS);
+        for mut u in saved {
+            let mut q = self.product(self.values, &u);
+            let scale = norm(&q);
+            for _ in 0..2 {
+                project(&space, &mut u, &mut q, -1.);
+            }
+            let d = norm(&q);
+            if d.is_finite() && d > 64. * f64::EPSILON * scale {
+                divide(&mut q, d);
+                divide(&mut u, d);
+                if u.iter().all(|z| z.is_finite()) {
+                    space.push(Column { u, q });
+                }
+            }
+        }
+        space
+    }
+
+    // [Q, tail] spans the recycled images and all Arnoldi vectors so far.
+    // Orthogonalize Y P v twice in this rotated basis. For every Q component
+    // removed from the image, remove its U component from P v. The two-column
+    // unitary update then gives the next QR column and residual direction.
+    fn arnoldi(
+        &mut self,
+        space: &mut Vec<Column>,
+        v: &mut Vector,
+        tail: &mut [Z],
+    ) -> Option<(Z, f64, bool)> {
+        let mut u = std::mem::take(v);
+        self.solve_anchor(&mut u);
+        *v = self.product(self.values, &u);
+        let scale = norm(v);
+        let mut h = Z::default();
+        for _ in 0..2 {
+            project(space, &mut u, v, -1.);
+            let t = dot(tail, v);
+            h += t;
+            axpy(v, t * -1., tail);
+        }
+        let sub = norm(v);
+        let d = h.abs().hypot(sub);
+        let floor = 64. * f64::EPSILON * scale;
+        if !d.is_finite() || d <= floor {
+            return None;
+        }
+        let cos = Z::new(h.re / d, h.im / d);
+        let sin = sub / d;
+        divide(&mut u, d);
+        if sub != 0. {
+            divide(v, sub);
+        }
+        let mut q = Vec::with_capacity(v.len());
+        for (t, &w) in tail.iter_mut().zip(v.iter()) {
+            q.push(*t * cos + w * sin);
+            *t = *t * sin - w * cos.conj();
+        }
+        space.push(Column { u, q });
+        Some((cos, sin, sub <= floor))
+    }
+
+    // For B = Y Y_a^-1, the augmented search basis in right-preconditioned
+    // coordinates is V = Y_a U. Since B V = Q, harmonic orthogonality gives
+    // Qᴴ (Q z - θ V z) = 0, or (Qᴴ V) z = z / θ. This includes the old
+    // recycle columns without forming normal equations or a dense MNA matrix.
+    fn harmonic(&self, space: Vec<Column>, anchor: &[Z], keep: usize) -> Vec<Vector> {
+        if keep == 0 {
+            return Vec::new();
+        }
+        let m = space.len();
+        if m <= keep {
+            return space.into_iter().map(|col| col.u).collect();
+        }
+        let mut projected = vec![vec![Z::default(); m]; m];
+        for (j, col) in space.iter().enumerate() {
+            let v = self.product(anchor, &col.u);
+            for (row, test) in projected.iter_mut().zip(&space) {
+                row[j] = dot(&test.q, &v);
+            }
+        }
+        let Ok(mut roots) = crate::passive::eigen(projected.clone()) else {
+            // An unresolved small projection drops only the recycle space.
+            return Vec::new();
+        };
+        // A pole can be close to either the live shift or the anchor.
+        // Prioritize max(|θ - 1|, |1/θ - 1|) for outliers on either side.
+        roots.retain(|&z| z != Z::default());
+        let distance = |z: Z| (z - Z::new(1., 0.)).abs() / z.abs().min(1.);
+        roots.sort_by(|&a, &b| distance(b).total_cmp(&distance(a)));
+        roots
+            .into_iter()
+            .filter_map(|root| {
+                let weights = ritz_vector(&projected, root)?;
+                let mut u = vec![Z::default(); self.pattern.n];
+                for (col, a) in space.iter().zip(weights) {
+                    axpy(&mut u, a, &col.u);
+                }
+                Some(u)
+            })
+            .take(keep)
+            .collect()
+    }
+}
+
+// Complete pivoting on the tiny shifted projection. Leave the weakest
+// coordinate free and check the candidate against the original eigenproblem.
+fn ritz_vector(a: &[Vector], root: Z) -> Option<Vector> {
+    let n = a.len();
+    let mut t = a.to_vec();
+    let mut order: Vec<_> = (0..n).collect();
+    for (i, row) in t.iter_mut().enumerate() {
+        row[i] -= root;
+    }
+    for k in 0..n - 1 {
+        let (mut p, mut q, mut best) = (k, k, 0.);
+        for (i, row) in t.iter().enumerate().skip(k) {
+            for (j, z) in row.iter().enumerate().skip(k) {
+                let size = z.re.abs().max(z.im.abs());
+                if size > best {
+                    (p, q, best) = (i, j, size);
+                }
+            }
+        }
+        if best == 0. {
+            break;
+        }
+        t.swap(k, p);
+        order.swap(k, q);
+        for row in &mut t {
+            row.swap(k, q);
+        }
+        let (pivot, rest) = t[k..].split_first_mut()?;
+        for row in rest {
+            let factor = row[k] / pivot[k];
+            axpy(&mut row[k + 1..], factor * -1., &pivot[k + 1..]);
+        }
+    }
+    let mut v = vec![Z::default(); n];
+    v[order[n - 1]].re = 1.;
+    for i in (0..n - 1).rev() {
+        if t[i][i] != Z::default() {
+            let mut sum = Z::default();
+            for j in i + 1..n {
+                sum -= t[i][j] * v[order[j]];
+            }
+            v[order[i]] = sum / t[i][i];
+        }
+    }
+    for (row, &x) in a.iter().zip(&v) {
+        let mut defect = root * x;
+        let mut scale = root.abs();
+        for (&b, &y) in row.iter().zip(&v) {
+            defect -= b * y;
+            scale += b.abs() * y.abs();
+        }
+        if !defect.is_finite() || defect.abs() > 1e-8 * scale {
+            return None;
+        }
+    }
+    Some(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{linear::Backend, CircuitBuilder, Source, GROUND};
+
+    const PEAKS: [usize; 5] = [25, 62, 99, 136, 173];
+
+    fn omega(i: usize) -> f64 {
+        1e4 * 10_f64.powf(3. * i as f64 / 199.)
+    }
+
+    // Common input and summing output, five stagger-tuned banks, each
+    // with twenty capacitively and resistively coupled active LC stages.
+    // The branch current of every winding is a separate MNA unknown.
+    fn amplifier() -> Result<(Matrix, Matrix, Vector, Vector)> {
+        let mut builder = CircuitBuilder::new();
+        let input = builder.node("in");
+        let output = builder.node("out");
+        builder.resistor(input, GROUND, 1.);
+        builder.resistor(output, GROUND, 1.);
+        builder.resistor(output, input, 5e3);
+        builder.current(GROUND, input, Source::Dc(0.18));
+        builder.diode(input, GROUND, 1e-6, 0.026);
+        for peak in PEAKS {
+            let mut last = None;
+            for k in 0..20 {
+                let v = builder.node(&format!("tank_{peak}_{k}"));
+                let w = omega(peak) * (1. + 0.0003 * (k as f64 - 9.5));
+                builder.inductor(v, GROUND, 1. / w);
+                builder.capacitor(v, GROUND, 1. / w);
+                builder.resistor(v, GROUND, 120.);
+                builder.vccs(GROUND, v, input, GROUND, 0.12);
+                builder.vccs(GROUND, output, v, GROUND, 0.06);
+                if let Some(prev) = last {
+                    builder.resistor(prev, v, 400.);
+                    builder.capacitor(prev, v, 0.002 / w);
+                    builder.vccs(GROUND, v, prev, GROUND, 0.004);
+                }
+                last = Some(v);
+            }
+        }
+        let mut circuit = builder.build()?;
+        let bias = circuit.operating_point(None, None, &Backend::Auto)?;
+        let (g, c) = circuit.ac_jacobians(0., &bias)?;
+        assert!(g.dim() >= 200);
+        let mut b = vec![Z::default(); g.dim()];
+        let mut probe = b.clone();
+        b[input.0] = Z::new(1., -0.3);
+        probe[output.0] = Z::new(0.6, 0.8);
+        Ok((g, c, b, probe))
+    }
+
+    fn grid<'a>(b: &'a [Z], probe: &'a [Z]) -> Vec<Frequency<'a>> {
+        (0..200)
+            .map(|i| Frequency {
+                omega: omega(i),
+                forward: Some(b),
+                transpose: Some(probe),
+            })
+            .collect()
+    }
+
+    // Independently accumulate the two real Jacobians in row order.
+    fn check_residual(g: &Matrix, c: &Matrix, w: f64, transpose: bool, b: &[Z], x: &[Z]) -> f64 {
+        let mut y = vec![Z::default(); b.len()];
+        for (m, factor) in [(g, Z::new(1., 0.)), (c, Z::new(0., w))] {
+            for i in 0..m.dim() {
+                for &(j, a) in m.row(i) {
+                    let (row, col) = if transpose { (j, i) } else { (i, j) };
+                    y[row] += factor * a * x[col];
+                }
+            }
+        }
+        relative_error(&y, b)
+    }
+
+    fn relative_error(x: &[Z], reference: &[Z]) -> f64 {
+        assert_eq!(x.len(), reference.len());
+        let d = x
+            .iter()
+            .zip(reference)
+            .fold(0_f64, |s, (&x, &y)| s.hypot((x - y).abs()));
+        d / reference.iter().fold(0_f64, |s, y| s.hypot(y.abs()))
+    }
+
+    #[test]
+    fn resonant_amplifier_forward_and_transpose_against_200_fresh_lu() -> Result<()> {
+        let (g, c, b, probe) = amplifier()?;
+        let pencil = AcPencil::new(&g, &c)?;
+        let frequencies = grid(&b, &probe);
+        let config = SweepConfig::default();
+        let result = pencil.sweep(&frequencies, config)?;
+        let unrecycled = SweepConfig {
+            recycle: 0,
+            ..config
+        };
+        let plain = pencil.sweep(&frequencies, unrecycled)?;
+        let mut peaks = Vec::new();
+        let mut worst_error = 0_f64;
+        let mut worst_residual = 0_f64;
+        let mut scratch = vec![Z::default(); g.dim()];
+        let pattern = &pencil.pattern;
+        let symbolic = ComplexGpLu::analyze(pattern)?;
+        assert_eq!(result.points.len(), 200);
+        for (i, p) in result.points.iter().enumerate() {
+            assert_eq!(p.omega.to_bits(), omega(i).to_bits());
+            let mut values = Vec::new();
+            for (j, col) in pattern.col_ptr.windows(2).enumerate() {
+                for &r in &pattern.row_idx[col[0]..col[1]] {
+                    values.push(Z::new(g.get(r, j), c.get(r, j) * omega(i)));
+                }
+            }
+            let mut direct = symbolic.clone();
+            direct.factor(&values)?;
+            let forward = p.forward.as_ref().unwrap();
+            let adjoint = p.transpose.as_ref().unwrap();
+            let response =
+                |a: &[Z], x: &[Z]| a.iter().zip(x).fold(Z::default(), |s, (&a, &x)| s + a * x);
+            let gain = response(&probe, &forward.x);
+            let transposed_gain = response(&b, &adjoint.x);
+            assert!((gain - transposed_gain).abs() <= 1e-11 * (1. + gain.abs()));
+            peaks.push(gain.abs());
+            for (transpose, rhs, solution) in [(false, &b, forward), (true, &probe, adjoint)] {
+                let mut reference = rhs.clone();
+                if transpose {
+                    direct.solve_transpose(&mut reference, &mut scratch);
+                } else {
+                    direct.solve(&mut reference, &mut scratch);
+                }
+                let err = relative_error(&solution.x, &reference);
+                let residual = check_residual(&g, &c, p.omega, transpose, rhs, &solution.x);
+                assert!(
+                    err <= 1e-11,
+                    "point {i} transpose={transpose} error {err:e}"
+                );
+                assert!(
+                    residual <= 1e-12,
+                    "point {i} transpose={transpose} residual {residual:e}"
+                );
+                assert!(solution.relative_residual <= 1e-12);
+                worst_error = worst_error.max(err);
+                worst_residual = worst_residual.max(residual);
+            }
+        }
+        eprintln!("{} unknowns, 200 paired points, LU {} (plain {}), Arnoldi {} (plain {}), hits {}, max error {worst_error:e}, independent residual {worst_residual:e}, certified residual {:e}, SHA-256 {}",
+            g.dim(), result.lu_factorizations, plain.lu_factorizations, result.total_krylov_iters,
+            plain.total_krylov_iters, result.recycled_subspace_hits, result.max_relative_residual, result.sha256);
+        for i in PEAKS {
+            assert!(
+                peaks[i] > 4. * peaks[i - 1].max(peaks[i + 1]),
+                "peak {i}: {:?}",
+                &peaks[i - 1..=i + 1]
+            );
+        }
+        assert_eq!(result.total_frequencies, 200);
+        assert!((1..=20).contains(&result.lu_factorizations));
+        assert!(result.lu_factorizations <= plain.lu_factorizations);
+        assert!(result.max_relative_residual <= 1e-12);
+        assert!(result.recycled_subspace_hits > 0);
+        assert_eq!(plain.recycled_subspace_hits, 0);
+        assert!(result.total_krylov_iters > 0);
+        assert!(result.total_krylov_iters < plain.total_krylov_iters);
+
+        // Isolate deflation from adaptive placement. Restart both methods
+        // at the union of their anchors, excluding all failed trials.
+        let boundaries: Vec<_> = (0..frequencies.len())
+            .filter(|&i| result.points[i].lu_factorizations + plain.points[i].lu_factorizations > 0)
+            .chain([frequencies.len()])
+            .collect();
+        let (mut recycled_steps, mut plain_steps) = (0, 0);
+        for pair in boundaries.windows(2) {
+            let band = &frequencies[pair[0]..pair[1]];
+            let recycled = pencil.band(band, config)?;
+            let baseline = pencil.band(band, unrecycled)?;
+            for (i, (p, q)) in recycled.iter().zip(&baseline).enumerate() {
+                assert_eq!(p.lu_factorizations, usize::from(i == 0));
+                assert_eq!(q.lu_factorizations, p.lu_factorizations);
+                recycled_steps += p.krylov_iters;
+                plain_steps += q.krylov_iters;
+            }
+        }
+        eprintln!(
+            "{} common anchors, Arnoldi {recycled_steps} (plain {plain_steps})",
+            boundaries.len() - 1
+        );
+        assert!(recycled_steps < plain_steps);
+        Ok(())
+    }
+
+    #[test]
+    fn one_and_four_workers_are_bit_exact() -> Result<()> {
+        let (g, c, b, probe) = amplifier()?;
+        let frequencies = grid(&b, &probe);
+        let pencil = AcPencil::new(&g, &c)?;
+        let run = |workers| {
+            pencil.sweep(
+                &frequencies,
+                SweepConfig {
+                    workers,
+                    ..Default::default()
+                },
+            )
+        };
+        let one = run(1)?;
+        let four = run(4)?;
+        assert_eq!(one.sha256.len(), 64);
+        assert_eq!(one.total_frequencies, four.total_frequencies);
+        assert_eq!(one.sha256, four.sha256);
+        assert_eq!(one.lu_factorizations, four.lu_factorizations);
+        assert_eq!(one.total_krylov_iters, four.total_krylov_iters);
+        assert_eq!(one.recycled_subspace_hits, four.recycled_subspace_hits);
+        assert_eq!(
+            one.max_relative_residual.to_bits(),
+            four.max_relative_residual.to_bits()
+        );
+        assert_eq!(one.points.len(), four.points.len());
+        for (p, q) in one.points.iter().zip(&four.points) {
+            assert_eq!(p.omega.to_bits(), q.omega.to_bits());
+            assert_eq!(p.lu_factorizations, q.lu_factorizations);
+            assert_eq!(p.krylov_iters, q.krylov_iters);
+            assert_eq!(p.recycled_subspace_hits, q.recycled_subspace_hits);
+            for (s, t) in [(&p.forward, &q.forward), (&p.transpose, &q.transpose)] {
+                let (s, t) = (s.as_ref().unwrap(), t.as_ref().unwrap());
+                assert_eq!(s.relative_residual.to_bits(), t.relative_residual.to_bits());
+                let bits = |z: &Z| (z.re.to_bits(), z.im.to_bits());
+                assert!(s.x.iter().map(bits).eq(t.x.iter().map(bits)));
+            }
+        }
+        Ok(())
+    }
+
+    fn tank(loss: f64) -> Result<AcPencil> {
+        let mut g = Matrix::new(2);
+        let mut c = Matrix::new(2);
+        g.add(0, 0, loss);
+        g.add(0, 1, 1.);
+        g.add(1, 0, 1.);
+        c.add(0, 0, 1.);
+        c.add(1, 1, -1.);
+        AcPencil::new(&g, &c)
+    }
+
+    #[test]
+    fn harmonic_projection_recovers_a_slow_mode_in_a_complex_basis() -> Result<()> {
+        // The first preconditioned eigenvalue is near 0.1, the second near
+        // one. Mix their images by a unitary rotation with complex entries.
+        let pattern = CscPattern {
+            n: 2,
+            col_ptr: vec![0, 1, 2],
+            row_idx: vec![0, 1],
+        };
+        let anchor = [Z::new(1., 100.), Z::new(1., 0.1)];
+        let live = [Z::new(1., 10.), Z::new(1., 0.01)];
+        let mut lu = ComplexGpLu::analyze(&pattern)?;
+        lu.factor(&anchor)?;
+        let system = System {
+            pattern: &pattern,
+            values: &live,
+            transpose: false,
+            lu: &lu,
+            scratch: &mut [Z::default(); 2],
+        };
+        let a = std::f64::consts::FRAC_1_SQRT_2;
+        let (r, i) = (Z::new(a, 0.), Z::new(0., a));
+        let space = [vec![r, i], vec![i, r]]
+            .into_iter()
+            .map(|q| Column {
+                u: vec![q[0] / live[0], q[1] / live[1]],
+                q,
+            })
+            .collect();
+        let retained = system.harmonic(space, &anchor, 1);
+        assert_eq!(retained.len(), 1);
+        assert!(retained[0][1].abs() < 1e-12 * retained[0][0].abs());
+        Ok(())
+    }
+
+    #[test]
+    fn iteration_limit_and_refresh_reseed_both_directions_at_resonance() -> Result<()> {
+        let pencil = tank(0.005)?;
+        let drive = [Z::new(1., 0.), Z::default()];
+        let probe = [Z::default(), Z::new(0., 1.)];
+        let frequencies = [0.5, 1., 1. + 1e-10].map(|omega| Frequency {
+            omega,
+            forward: Some(&drive),
+            transpose: Some(&probe),
+        });
+        for (max_iters, refresh_iters, expected) in [(1, 8, 1), (8, 1, 2)] {
+            let report = pencil.sweep(
+                &frequencies,
+                SweepConfig {
+                    max_iters,
+                    refresh_iters,
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(report.lu_factorizations, 2);
+            let pole = &report.points[1];
+            assert_eq!(pole.lu_factorizations, 1);
+            assert_eq!(pole.krylov_iters, expected);
+            assert!((pole.forward.as_ref().unwrap().x[0] - Z::new(200., 0.)).abs() < 1e-10);
+            assert!((pole.transpose.as_ref().unwrap().x[0] - Z::new(200., 0.)).abs() < 1e-10);
+            assert_eq!(report.points[2].lu_factorizations, 0);
+            assert_eq!(report.points[2].krylov_iters, 2);
+            assert_eq!(report.total_krylov_iters, expected + 2);
+            assert!(report.max_relative_residual <= 1e-12);
+        }
+        // Hold the forward solution at [1, 0]. Only the transpose can
+        // exhaust the budget, and its retry must still use one shared LU.
+        let drives = frequencies.map(|f| [Z::new(0.005, f.omega), Z::new(1., 0.)]);
+        let paired: Vec<_> = frequencies
+            .iter()
+            .zip(&drives)
+            .map(|(f, b)| Frequency {
+                forward: Some(b),
+                ..*f
+            })
+            .collect();
+        let report = pencil.sweep(
+            &paired,
+            SweepConfig {
+                max_iters: 1,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(report.lu_factorizations, 2);
+        assert_eq!(report.points[1].lu_factorizations, 1);
+        assert_eq!(report.points[1].krylov_iters, 1);
+        assert_eq!(report.points[2].krylov_iters, 1);
+        // Remove the shunt loss. Both a singular first point and a failed
+        // iterative solve at the exact pole must reject the entire sweep.
+        let lossless = tank(0.)?;
+        assert!(lossless
+            .sweep(&frequencies[1..], Default::default())
+            .is_err());
+        assert!(lossless.sweep(&frequencies, Default::default()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_pencils_excitations_and_uncertified_direct_solutions_fail_closed() -> Result<()> {
+        let mut g = Matrix::new(1);
+        g.add(0, 0, 3.);
+        let c = Matrix::new(1);
+        let pencil = AcPencil::new(&g, &c)?;
+        assert!(AcPencil::new(&g, &Matrix::new(2)).is_err());
+        assert!(AcPencil::new(&c, &c).is_err());
+        let pattern = CscPattern {
+            n: 1,
+            col_ptr: vec![0, 1],
+            row_idx: vec![0],
+        };
+        assert!(AcPencil::from_csc(pattern.clone(), vec![1.], vec![]).is_err());
+        assert!(AcPencil::from_csc(pattern.clone(), vec![1.], vec![f64::NAN]).is_err());
+        assert!(AcPencil::from_csc(
+            CscPattern {
+                row_idx: vec![1],
+                ..pattern
+            },
+            vec![1.],
+            vec![1.]
+        )
+        .is_err());
+        let point = Frequency {
+            omega: 1.,
+            forward: Some(&[Z::new(1., 0.)]),
+            transpose: None,
+        };
+        let config = SweepConfig::default();
+        assert!(pencil.sweep(&[], config).is_err());
+        for omega in [0., -1., f64::NAN, f64::INFINITY] {
+            assert!(pencil
+                .sweep(&[point, Frequency { omega, ..point }], config)
+                .is_err());
+        }
+        for tol in [0., -1., f64::NAN, f64::INFINITY, 1e-25] {
+            // Even refinement cannot represent 1/3 to the last tolerance.
+            assert!(pencil
+                .sweep(&[point], SweepConfig { tol, ..config })
+                .is_err());
+        }
+        for forward in [
+            None,
+            Some([].as_slice()),
+            Some([Z::new(0., f64::NAN)].as_slice()),
+        ] {
+            assert!(pencil
+                .sweep(&[Frequency { forward, ..point }], config)
+                .is_err());
+        }
+        assert!(pencil
+            .sweep(
+                &[Frequency {
+                    transpose: Some(&[]),
+                    ..point
+                }],
+                config
+            )
+            .is_err());
+        for bad in [
+            SweepConfig {
+                band_size: 0,
+                ..config
+            },
+            SweepConfig {
+                workers: 0,
+                ..config
+            },
+            SweepConfig {
+                max_iters: 0,
+                ..config
+            },
+            SweepConfig {
+                recycle: BASIS,
+                ..config
+            },
+        ] {
+            assert!(pencil.sweep(&[point], bad).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn varying_rhs_and_single_direction_sweeps_keep_caller_order() -> Result<()> {
+        let mut g = Matrix::new(1);
+        let mut c = Matrix::new(1);
+        g.add(0, 0, 2.);
+        c.add(0, 0, 0.25);
+        let pencil = AcPencil::new(&g, &c)?;
+        let drives = [1., 2., 0., -3., 1.].map(|x| [Z::new(x, -x)]);
+        let mut inputs: Vec<_> = drives
+            .iter()
+            .enumerate()
+            .map(|(i, b)| Frequency {
+                omega: 10. - i as f64,
+                forward: None,
+                transpose: Some(b),
+            })
+            .collect();
+        let config = SweepConfig {
+            workers: 4,
+            band_size: 3,
+            ..Default::default()
+        };
+        let adjoint = pencil.sweep(&inputs, config)?;
+        for (point, f) in adjoint.points.iter().zip(&inputs) {
+            assert_eq!(point.omega.to_bits(), f.omega.to_bits());
+            assert!(point.forward.is_none());
+            let x = point.transpose.as_ref().unwrap().x[0];
+            assert!((x - f.transpose.unwrap()[0] / Z::new(2., f.omega * 0.25)).abs() <= 1e-12);
+        }
+        for f in &mut inputs {
+            f.forward = f.transpose.take();
+        }
+        let forward = pencil.sweep(&inputs, config)?;
+        assert_ne!(forward.sha256, adjoint.sha256);
+        for (p, q) in forward.points.iter().zip(&adjoint.points) {
+            assert_eq!(p.forward, q.transpose);
+            assert!(p.transpose.is_none());
+        }
+        Ok(())
+    }
+}

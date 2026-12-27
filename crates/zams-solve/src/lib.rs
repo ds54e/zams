@@ -1,5 +1,6 @@
 //! Charge-based DC, AC and mixed-signal transient solver. Times are seconds,
 //! potentials volts and terminal currents positive into the device.
+pub mod ac_recycling;
 pub mod adjoint;
 pub mod aging;
 pub mod aging_adjoint;
