@@ -4,7 +4,8 @@
 //! from each node to ground. Use [`DiodeCircuit::train`] with one or more
 //! full transients, or [`DiodeCircuit::reduce`] with paired snapshot columns.
 //! The reduced Newton solve uses only the rows of V at the interpolation
-//! indices. Lifting and the residual check happen once per converged step.
+//! indices. Once per converged step, lift the voltage, check the Galerkin
+//! defect and compare true and interpolated currents at disjoint nodes.
 //! All bases and snapshot arrays store one column per inner vector.
 
 use crate::circuit::JUNCTION_STEP;
@@ -166,6 +167,28 @@ fn deim_indices(u: &[Vec<f64>]) -> Result<Vec<usize>> {
     Ok(indices)
 }
 
+// Hold out the nodes with the largest peak interpolation errors on the
+// training snapshots. Stable sorting breaks ties in node order, even when
+// the snapshots have exactly m independent modes.
+fn deim_check_points(currents: &[Vec<f64>], p: &[usize], extension: &[Vec<f64>]) -> Vec<usize> {
+    const LIMIT: usize = 4;
+    let n = currents[0].len();
+    let mut nodes: Vec<_> = (0..n).filter(|i| !p.contains(i)).collect();
+    if nodes.len() > LIMIT {
+        let mut peak = vec![0_f64; n];
+        for f in currents {
+            let samples: Vec<_> = p.iter().map(|&i| f[i]).collect();
+            let interpolated = combine(extension, &samples);
+            for &i in &nodes {
+                peak[i] = peak[i].max((f[i] - interpolated[i]).abs());
+            }
+        }
+        nodes.sort_by(|&i, &j| peak[j].total_cmp(&peak[i]));
+        nodes.truncate(LIMIT);
+    }
+    nodes
+}
+
 // Factor once and solve against unit vectors. Reject A = PᵀU if its
 // infinity-norm condition number would cost more than half the mantissa.
 fn interpolation_inverse(a: &Matrix) -> Result<(Columns, f64)> {
@@ -239,11 +262,29 @@ pub enum PodDeimMode {
     FullFallback,
 }
 
+/// Cause of a full replay and zero-based index of the rejected drive sample.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fallback {
+    ReducedStep {
+        step: usize,
+    },
+    LiftOrGuard {
+        step: usize,
+    },
+    /// Either or both infinity norms exceeded the tolerance in amperes.
+    Residual {
+        step: usize,
+        galerkin: f64,
+        deim: f64,
+    },
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Work {
     /// Includes the final convergence check and any discarded reduced steps.
     pub newton_iterations: usize,
-    /// One evaluation returns both a current and its scalar conductance.
+    /// Diode evaluations in Newton and at the disjoint DEIM check points,
+    /// including work discarded on fallback. Each also returns a conductance.
     pub nonlinear_evals: usize,
 }
 
@@ -256,8 +297,12 @@ pub struct Trajectory {
     pub currents: Columns,
     /// Empty for a full solve or fallback.
     pub reduced_states: Columns,
-    /// Peak lifted DEIM residual in amperes, zero for a full solve.
+    /// Maximum of the lifted Galerkin defect and the DEIM current error at
+    /// disjoint check points (infinity norms in amperes). Includes the
+    /// rejected endpoint on residual fallback and is zero for a full solve.
     pub max_residual: f64,
+    /// Present only on full replay.
+    pub fallback: Option<Fallback>,
     pub work: Work,
 }
 
@@ -269,6 +314,7 @@ impl Trajectory {
             currents: Vec::new(),
             reduced_states: Vec::new(),
             max_residual: 0.,
+            fallback: None,
             work: Work::default(),
         }
     }
@@ -421,6 +467,7 @@ impl DiodeCircuit {
         let (inverse, condition) = interpolation_inverse(&sampled_matrix(&u, &p))?;
         // Columns of E = U (Pᵀ U)⁻¹ also lift sampled currents for the guard.
         let extension: Columns = inverse.iter().map(|q| combine(&u, q)).collect();
+        let check_points = deim_check_points(currents, &p, &extension);
         let w: Vec<Vec<f64>> = v
             .iter()
             .map(|q| extension.iter().map(|e| dot(q, e)).collect())
@@ -442,6 +489,7 @@ impl DiodeCircuit {
             v,
             u,
             p,
+            check_points,
             extension,
             condition,
             workers,
@@ -467,6 +515,7 @@ pub struct PodDeim<'a> {
     v: Columns,
     u: Columns,
     p: Vec<usize>,
+    check_points: Vec<usize>,
     extension: Columns,
     condition: f64,
     workers: usize,
@@ -613,6 +662,12 @@ impl PodDeim<'_> {
         &self.p
     }
 
+    /// Up to four zero-based nodes outside the interpolation set with the
+    /// largest peak training errors. Empty only for full interpolation.
+    pub fn check_points(&self) -> &[usize] {
+        &self.check_points
+    }
+
     /// Row-major W = Vᵀ U (Pᵀ U)⁻¹.
     pub fn weights(&self) -> &[Vec<f64>] {
         &self.sampled.w
@@ -623,12 +678,13 @@ impl PodDeim<'_> {
         self.condition
     }
 
-    /// Integrate in r coordinates. At each accepted endpoint check the
-    /// infinity norm of the lifted discrete KCL residual using interpolated
-    /// currents. This measures the defect outside the Galerkin subspace.
-    /// It is exact at sampled nodes and an indicator elsewhere. A defect
-    /// above `tol` amperes or a failed reduced Newton solve causes a full
-    /// replay, so the returned states never mix full and reduced histories.
+    /// Integrate in r coordinates. At each converged endpoint check the
+    /// lifted Galerkin defect (discrete KCL with interpolated currents)
+    /// and the true DEIM error f(Vy) − E Pᵀ f(Vy) at [`Self::check_points`].
+    /// The latter samples the interpolation error even when V spans the
+    /// full state space. It does not bound the error at unchecked nodes.
+    /// If either infinity norm exceeds `tol` amperes or a reduced solve,
+    /// lift or guard calculation fails, replay the entire drive at full order.
     pub fn simulate(&self, drive: Drive<'_>, tol: f64) -> Result<Trajectory> {
         let k = drive.coefficient()?;
         if !tol.is_finite() || tol <= 0. {
@@ -638,7 +694,7 @@ impl PodDeim<'_> {
         let mut guard = Stage::new(&self.circuit.linear, k, drive.method);
         let mut y = vec![0.; self.v.len()];
         let mut trace = Trajectory::new(PodDeimMode::Reduced);
-        for &u in drive.samples {
+        for (step, &u) in drive.samples.iter().enumerate() {
             let Ok(samples) = stage.step(
                 u,
                 &mut y,
@@ -646,21 +702,25 @@ impl PodDeim<'_> {
                 Some(&self.sampled),
                 &mut trace.work,
             ) else {
-                return self.fallback(drive, trace);
+                return self.fallback(drive, trace, Fallback::ReducedStep { step });
             };
-            let mut x = vec![0.; self.circuit.diodes.len()];
-            parallel(&mut x, self.workers, 32, |i, value| {
-                *value = self.v.iter().zip(&y).map(|(q, a)| q[i] * a).sum();
-                Ok(())
-            })?;
-            finite(&x)?;
-            let f = combine(&self.extension, &samples);
-            let residual = guard.residual(&x, &f, &guard.rhs(u)?)?;
-            trace.max_residual = trace.max_residual.max(norm_inf(&residual));
+            let Ok((x, galerkin, deim)) =
+                self.lift_and_check(&mut guard, u, &y, &samples, &mut trace.work)
+            else {
+                return self.fallback(drive, trace, Fallback::LiftOrGuard { step });
+            };
+            trace.max_residual = trace.max_residual.max(galerkin).max(deim);
             if trace.max_residual > tol {
-                return self.fallback(drive, trace);
+                return self.fallback(
+                    drive,
+                    trace,
+                    Fallback::Residual {
+                        step,
+                        galerkin,
+                        deim,
+                    },
+                );
             }
-            guard.accept(u, &x, &f)?;
             trace.states.push(x);
             trace.currents.push(samples);
             trace.reduced_states.push(y.clone());
@@ -668,7 +728,44 @@ impl PodDeim<'_> {
         Ok(trace)
     }
 
-    fn fallback(&self, drive: Drive<'_>, reduced: Trajectory) -> Result<Trajectory> {
+    fn lift_and_check(
+        &self,
+        guard: &mut Stage<'_>,
+        u: f64,
+        y: &[f64],
+        samples: &[f64],
+        work: &mut Work,
+    ) -> Result<(Vec<f64>, f64, f64)> {
+        let mut x = vec![0.; self.circuit.diodes.len()];
+        parallel(&mut x, self.workers, 32, |i, value| {
+            *value = self.v.iter().zip(y).map(|(q, a)| q[i] * a).sum();
+            Ok(())
+        })?;
+        finite(&x)?;
+        let f = combine(&self.extension, samples);
+        let galerkin = norm_inf(&guard.residual(&x, &f, &guard.rhs(u)?)?);
+        let mut deim = 0_f64;
+        for &i in &self.check_points {
+            let d = self.circuit.diodes[i];
+            let (_, current, _) = diode_tangent(x[i], d.isat, d.vt);
+            work.nonlinear_evals += 1;
+            let defect = (current - f[i]).abs();
+            if !defect.is_finite() {
+                return Err(error("non-finite DEIM check current"));
+            }
+            deim = deim.max(defect);
+        }
+        // Trapezoidal history must track the same interpolant as Newton.
+        guard.accept(u, &x, &f)?;
+        Ok((x, galerkin, deim))
+    }
+
+    fn fallback(
+        &self,
+        drive: Drive<'_>,
+        reduced: Trajectory,
+        cause: Fallback,
+    ) -> Result<Trajectory> {
         let (max_residual, iterations, evals) = (
             reduced.max_residual,
             reduced.work.newton_iterations,
@@ -678,6 +775,7 @@ impl PodDeim<'_> {
         drop(reduced);
         let mut full = self.circuit.full(drive)?;
         full.mode = PodDeimMode::FullFallback;
+        full.fallback = Some(cause);
         full.max_residual = max_residual;
         full.work.newton_iterations += iterations;
         full.work.nonlinear_evals += evals;
@@ -785,12 +883,19 @@ mod tests {
     fn ladder_128_unseen_pulse_generalization_and_hyper_reduction() -> Result<()> {
         let circuit = DiodeCircuit::ladder(N, 100., 1e-12, DIODE)?;
         let stimulus = pulse(0.76, 13);
-        for method in [Method::BackwardEuler, Method::Trapezoidal] {
+        for (method, name, output_bound, state_bound, relative_bound) in [
+            (Method::BackwardEuler, "BE", 2e-5, 3e-4, 4e-5),
+            (Method::Trapezoidal, "Trap", 3e-4, 5e-4, 4e-4),
+        ] {
             let model = train(&circuit, method, 1)?;
             let (v, u, p) = (model.state_basis(), model.current_basis(), model.indices());
             let (r, m) = (v.len(), u.len());
             assert_eq!((r, m, p.len()), (R, M, M));
-            assert!(r <= 14 && m <= 16 && 8 * r <= N && 8 * m <= N);
+            let checks = model.check_points();
+            assert_eq!(checks.len(), 4);
+            for (j, &node) in checks.iter().enumerate() {
+                assert!(node < N && !p.contains(&node) && !checks[..j].contains(&node));
+            }
             let (ev, eu) = (orthogonality(v), orthogonality(u));
             assert!(ev <= 1e-13 && eu <= 1e-13);
             let condition = model.interpolation_condition();
@@ -816,7 +921,6 @@ mod tests {
             assert_eq!(rom.mode, PodDeimMode::Reduced);
             assert_eq!(rom.states.len(), stimulus.len());
             assert_eq!(rom.reduced_states.len(), stimulus.len());
-            assert!(rom.max_residual > 0. && rom.max_residual <= TOL);
             let (mut output, mut state, mut energy, mut squared) = (0_f64, 0_f64, 0., 0.);
             for (x, y) in full.states.iter().zip(&rom.states) {
                 assert_eq!(y.len(), N);
@@ -828,16 +932,25 @@ mod tests {
             }
             let relative = (squared / energy).sqrt();
             let (nr, nf) = (rom.work.nonlinear_evals, full.work.nonlinear_evals);
+            let reduction_x = nf as f64 / nr as f64;
             eprintln!(
-                "{method:?} r={r} m={m} orthogonality=({ev:e}, {eu:e}) cond={condition:.3} \
-                output={output:e} max_state_l2={state:e} relative={relative:e} \
-                residual={:e} evaluations={nr}/{nf}",
+                "{name} output_err={output:e} state_l2_err={state:e} max_residual={:e} \
+                tol={TOL:e} evaluations={nr}/{nf} reduction_x={reduction_x}",
                 rom.max_residual
             );
-            assert!(output <= 1e-3 && state <= 1e-3 && relative <= 1e-3);
-            assert_eq!(nr, m * rom.work.newton_iterations);
+            assert!(output <= output_bound);
+            assert!(state <= state_bound);
+            assert!(rom.max_residual > 0. && rom.max_residual <= 3e-7);
+            assert!(
+                relative <= relative_bound,
+                "{name} relative error {relative:e}"
+            );
+            assert_eq!(
+                nr,
+                m * rom.work.newton_iterations + checks.len() * stimulus.len()
+            );
             assert_eq!(nf, N * full.work.newton_iterations);
-            assert!(nr > 0 && nr * N <= nf * m && 8 * nr <= nf);
+            assert!(9 * nr <= nf);
         }
         Ok(())
     }
@@ -881,11 +994,11 @@ mod tests {
         assert_eq!(a.work, b.work);
         assert_eq!(a.max_residual.to_bits(), b.max_residual.to_bits());
         assert_eq!(one.indices(), four.indices());
+        assert_eq!(one.check_points(), four.check_points());
         let left = certificate(&one, &a);
         let right = certificate(&four, &b);
         assert!(left == right);
         let digest = portable_sha::sha256_bytes(&left);
-        assert_eq!(digest, portable_sha::sha256_bytes(&right));
         eprintln!("1T == 4T SHA-256 {}", portable_sha::hex(&digest));
 
         for level in [-1., 1.3] {
@@ -906,6 +1019,75 @@ mod tests {
     }
 
     #[test]
+    fn full_state_basis_replays_on_deim_error_alone() -> Result<()> {
+        let n = 3;
+        let circuit = DiodeCircuit::ladder(n, 100., 1e-12, DIODE)?;
+        for method in [Method::BackwardEuler, Method::Trapezoidal] {
+            let training = drive(&[0.2, 0.5, 0.6, 0.4, 0.1], method);
+            let model = circuit.train(&[training], n, 1, 1)?;
+            let input = drive(&[0.1, 1.2], method);
+            let guarded = model.simulate(input, TOL)?;
+            let reference = circuit.full(input)?;
+            assert_eq!(guarded.mode, PodDeimMode::FullFallback);
+            let Some(Fallback::Residual {
+                step,
+                galerkin,
+                deim,
+            }) = guarded.fallback
+            else {
+                panic!("expected residual fallback, got {:?}", guarded.fallback);
+            };
+            assert_eq!(step, 1);
+            eprintln!("r=n={n} m=1 {method:?} step={step} galerkin={galerkin:e} deim={deim:e}");
+            assert!(galerkin < 1e-12 && deim > 100. * TOL);
+            assert_eq!(guarded.max_residual, deim);
+            assert_eq!(guarded.states, reference.states);
+            assert_eq!(guarded.currents, reference.currents);
+            // Retain the rejected endpoint with a loose tolerance and
+            // independently reconstruct the current error at every node.
+            let relaxed = model.simulate(input, 1.)?;
+            assert_eq!(relaxed.mode, PodDeimMode::Reduced);
+            let sample = relaxed.currents[step][0];
+            let peak = relaxed.states[step]
+                .iter()
+                .zip(&model.extension[0])
+                .map(|(x, e)| (DIODE.isat * (x / DIODE.vt).exp_m1() - e * sample).abs())
+                .fold(0., f64::max);
+            assert_eq!(deim, peak);
+            // One interpolation node per Newton iteration, all other nodes
+            // once per endpoint, including the rejected one.
+            let iterations = guarded.work.newton_iterations - reference.work.newton_iterations;
+            assert_eq!(
+                guarded.work.nonlinear_evals - reference.work.nonlinear_evals,
+                iterations + (step + 1) * (n - 1)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn non_finite_check_current_replays_at_full_order() -> Result<()> {
+        // Opposite source polarities. Training forward biases only node 0.
+        // Reversing the source drives the interpolated node 1 to 40 V,
+        // overflowing its true diode current. The full solve clamps it.
+        let mut g = Matrix::new(2);
+        g.add(0, 0, 0.01);
+        g.add(1, 1, 0.01);
+        let circuit = DiodeCircuit::new(g, Matrix::new(2), vec![0.001, -0.01], vec![DIODE; 2])?;
+        let training = drive(&[4., 7.], Method::BackwardEuler);
+        let model = circuit.train(&[training], 2, 1, 1)?;
+        assert_eq!(model.check_points(), [1]);
+        let input = drive(&[-40.], Method::BackwardEuler);
+        let guarded = model.simulate(input, TOL)?;
+        let reference = circuit.full(input)?;
+        assert_eq!(guarded.mode, PodDeimMode::FullFallback);
+        assert_eq!(guarded.fallback, Some(Fallback::LiftOrGuard { step: 0 }));
+        assert_eq!(guarded.states, reference.states);
+        assert_eq!(guarded.currents, reference.currents);
+        Ok(())
+    }
+
+    #[test]
     fn exact_modes_on_both_gram_shapes_and_greedy_residual_pivots() -> Result<()> {
         // XXᵀ has eigenvalues 16 and 4, with dominant vector (1, 1, 0)/√2.
         let mut x = vec![vec![3., 1., 0.], vec![1., 3., 0.]];
@@ -921,6 +1103,11 @@ mod tests {
         // changes the second maximum from node 2 to node 1.
         let u = [vec![2., 2., 1.], vec![-1., 3., -4.]];
         assert_eq!(deim_indices(&u)?, [0, 1]);
+        // Rank the non-pivots by peak error across both snapshots. The
+        // large current at node 1 is interpolated exactly.
+        let currents = [vec![1., 10., 2., 0., 0., 1.], vec![0., 0., 0., -3., 2., 0.]];
+        let extension = [vec![1., 10., 0., 0., 0., 0.]];
+        assert_eq!(deim_check_points(&currents, &[0], &extension), [3, 2, 4, 5]);
         Ok(())
     }
 
