@@ -964,7 +964,7 @@ Dclamp out 0 dlim
                 }
             }
         }
-        println!("V44 mx 1T and 4T waveform {V44:#018x}");
+        println!("V44 mx 1T and 4T waveform {:#018x}", expected.unwrap());
         Ok(())
     }
 
