@@ -822,6 +822,7 @@ impl AdjointTape {
     /// Fixed linear stages share factors for identical integration coefficients.
     /// A switch jump ends the smooth interval and yields an error.
     /// TRAL differentiates the accepted grid and sequence of affine anchors.
+    /// Uncertified TRAL rejects latent anchors at entry before advancing.
     /// Recording fails on a grazing radius, an ambiguous wake within a
     /// step, or a latent device whose anchor predates the recording.
     pub fn record(sim: &mut Simulator, strobe: f64) -> Result<Self> {

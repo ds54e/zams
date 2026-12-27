@@ -2758,6 +2758,13 @@ impl Simulator {
     pub fn passive_channel_energy(&self, id: crate::passive::ChannelId) -> f64 {
         self.circuit.channels[id.0].supplied_energy()
     }
+    pub(crate) fn has_latent_tral_anchor(&self) -> bool {
+        self.accepted
+            .tral
+            .as_ref()
+            .is_some_and(|image| image.anchors.iter().flatten().any(|a| a.step < image.step))
+    }
+
     pub(crate) fn active_tral_rows(&self) -> Vec<Node> {
         self.accepted
             .tral

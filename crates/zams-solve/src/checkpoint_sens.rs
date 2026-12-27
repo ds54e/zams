@@ -606,6 +606,13 @@ pub(crate) struct TralTrace {
 impl TralTrace {
     pub(crate) fn new(sim: &Simulator) -> Result<Self> {
         let c = &sim.circuit;
+        // The entry sample assumes native F/Q history. Even a synchronized
+        // first step can consume affine history without another latent hit.
+        if sim.time > 0. && c.tral.is_some_and(|cfg| !cfg.certify) && sim.has_latent_tral_anchor() {
+            return Err(error(
+                "adjoint cannot start with a latent TRAL anchor from before the interval",
+            ));
+        }
         let mut arenas = Vec::new();
         let mut exclusive_row = Vec::new();
         if c.tral_enabled() {
@@ -2052,6 +2059,7 @@ struct Pass {
 /// bypass and Newton chord reuse. Adaptive runs freeze the accepted path. DC
 /// startup with active `.ic` clamps is rejected before advancing. A
 /// mid-trajectory entry holds its state and pre-interval history fixed.
+/// Uncertified TRAL rejects latent anchors at entry before advancing.
 /// TRAL keeps the accepted grid and anchor path fixed. A grazing trust
 /// radius, unresolved wake or missing pre-interval anchor returns an error.
 ///
@@ -2488,20 +2496,57 @@ mod tests {
 #[cfg(test)]
 mod tral_adjoint {
     use super::*;
-    use crate::{adjoint::AdjointTape, CircuitBuilder, Config, TralConfig, FNV_OFFSET};
+    use crate::{
+        adjoint::AdjointTape, linear::Backend, CircuitBuilder, Config, TralConfig, FNV_OFFSET,
+    };
 
     const H: f64 = 1. / 131072.;
     const STOP: f64 = 24. * H;
+    const QCOEF: f64 = 1. / 1048576.;
     const VALUES: [f64; 5] = [470., 4e-7, 10e-6, 1e-6, 1e-12];
     const NAMES: [&str; 5] = ["r1", "c1", "m1.w", "m1.l", "d1.is"];
+    const METHODS: [Method; 5] = [
+        Method::TrBdf2,
+        Method::Gear2,
+        Method::BackwardEuler,
+        Method::Trapezoidal,
+        Method::SpiceTrap,
+    ];
 
-    fn circuit(
+    fn latency(certify: bool) -> TralConfig {
+        if certify {
+            // Refresh before the quadratic charge defect forces a mid-step wake.
+            return TralConfig {
+                certify: true,
+                max_latent_steps: 1,
+                ..Default::default()
+            };
+        }
+        TralConfig {
+            rho_v: 5., // 5 mV after full-Newton tolerance scaling.
+            max_latent_steps: 5,
+            ..Default::default()
+        }
+    }
+
+    fn circuit(values: [f64; 5], tral: bool, osdi_workers: usize) -> Result<(Simulator, Node)> {
+        quadratic_circuit(values, QCOEF, tral.then_some(latency(false)), osdi_workers)
+    }
+
+    fn quadratic_circuit(
         [r, c, w, l, is]: [f64; 5],
-        tral: bool,
+        qcoef: f64,
+        tral: Option<TralConfig>,
         osdi_workers: usize,
     ) -> Result<(Simulator, Node)> {
         let mut b = CircuitBuilder::with_mock_model("quadratic")?;
-        b.set_newton_tolerances(1e-10, 1e-16, 1e-13)?;
+        let backend = if tral.is_some_and(|cfg| cfg.certify) {
+            // The sparse factors certify the correction at standard tolerances.
+            Backend::Sparse
+        } else {
+            b.set_newton_tolerances(1e-10, 1e-16, 1e-13)?;
+            Backend::Auto
+        };
         let [vdd, gate, out] = ["vdd", "gate", "out"].map(|s| b.node(s));
         b.voltage(vdd, GROUND, Source::Dc(0.65));
         b.voltage(gate, GROUND, Source::Pwl(vec![(0., 0.78), (STOP, 1.07)]));
@@ -2520,17 +2565,21 @@ mod tral_adjoint {
         b.diode(out, GROUND, is, 0.026);
         b.record_sens_diode("d1", Default::default());
         // This nonlinear OSDI charge shares the measured node with all four devices.
-        b.add_osdi_instance("quadratic", &[], &[], &[], &[out, GROUND], 27.)?;
+        b.add_osdi_instance(
+            "quadratic",
+            &[("qcoef".into(), qcoef)],
+            &[],
+            &[],
+            &[out, GROUND],
+            27.,
+        )?;
         let config = Config {
+            backend,
             osdi_workers,
             adaptive: false,
             initial_step: H,
             max_step: H,
-            tral: tral.then_some(TralConfig {
-                rho_v: 5., // 5 mV after full-Newton tolerance scaling.
-                max_latent_steps: 5,
-                ..Default::default()
-            }),
+            tral,
             ..Default::default()
         };
         Ok((Simulator::new(b.build()?, config, vec![], true)?, out))
@@ -2561,6 +2610,41 @@ mod tral_adjoint {
         g.iter().fold(FNV_OFFSET, |hash, v| {
             crate::fnv1a(hash, &v.derivative.to_le_bytes())
         })
+    }
+
+    #[test]
+    fn rejects_latent_entry_before_advancing() -> Result<()> {
+        for method in METHODS {
+            let (mut sim, out) = circuit(VALUES, true, 1)?;
+            sim.config.method = method;
+            sim.step(STOP)?;
+            sim.step(STOP)?;
+            assert!(sim.tral_stats().latent_hits > 0 && sim.active_tral_rows().is_empty());
+            let start = sim.time;
+            // Landing directly on stop forces a native step. A longer
+            // interval would encounter the missing origin only after stepping.
+            let stop = start + H;
+            let schedule = CheckpointSchedule::new(1)?;
+            let err = AdjointTape::record(&mut sim, stop).err().unwrap();
+            assert!(err.to_string().contains("latent TRAL anchor"), "{err}");
+            assert_eq!(sim.time, start);
+            let err =
+                checkpointed_transient_sensitivity(&mut sim, stop, out, &[], schedule).unwrap_err();
+            assert!(err.to_string().contains("latent TRAL anchor"), "{err}");
+            assert_eq!(sim.time, start);
+
+            // Record the same grid from a native landing at the entry time.
+            let (mut reference, _) = circuit(VALUES, true, 1)?;
+            reference.config.method = method;
+            reference.advance(start)?;
+            let result =
+                checkpointed_transient_sensitivity(&mut reference, stop, out, &[], schedule)?;
+            let err = result
+                .replay_objective(sim, TransientObjective::Terminal(out))
+                .unwrap_err();
+            assert!(err.to_string().contains("latent TRAL anchor"), "{err}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -2676,13 +2760,7 @@ mod tral_adjoint {
 
     #[test]
     fn nonlinear_richardson() -> Result<()> {
-        for method in [
-            Method::TrBdf2,
-            Method::Gear2,
-            Method::BackwardEuler,
-            Method::Trapezoidal,
-            Method::SpiceTrap,
-        ] {
+        for method in METHODS {
             let (mut sim, out) = circuit(VALUES, true, 1)?;
             sim.config.method = method;
             let params = NAMES.map(|s| TransientParameter::Primitive(s.into()));
@@ -2717,6 +2795,78 @@ mod tral_adjoint {
                 assert_eq!(direct.to_bits(), segmented.to_bits());
                 assert!(rel(direct) <= 1e-5 && rel(segmented) <= 1e-5);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quadratic_osdi_parameter_matches_central_differences() -> Result<()> {
+        METHODS
+            .into_iter()
+            .try_for_each(|method| quadratic_gradient(method, false))
+    }
+
+    #[test]
+    fn certified_nonlinear_history_matches_central_differences() -> Result<()> {
+        METHODS
+            .into_iter()
+            .try_for_each(|method| quadratic_gradient(method, true))
+    }
+
+    fn quadratic_gradient(method: Method, certify: bool) -> Result<()> {
+        let build = |qcoef| -> Result<_> {
+            let (mut sim, out) = quadratic_circuit(VALUES, qcoef, Some(latency(certify)), 1)?;
+            sim.config.method = method;
+            Ok((sim, out))
+        };
+        let (mut sim, out) = build(QCOEF)?;
+        let params = [TransientParameter::Osdi(ScopedParam {
+            instance: 0,
+            name: "qcoef".into(),
+            scope: ParamScope::Model,
+            step: QCOEF * 1e-5,
+        })];
+        let objective = TransientObjective::Terminal(out);
+        let tape = AdjointTape::record(&mut sim, STOP)?;
+        let (value, g) = tape.objective_gradient(objective, &params, 1)?;
+        let (mut sim, _) = build(QCOEF)?;
+        let replay = checkpointed_transient_sensitivity(
+            &mut sim,
+            STOP,
+            out,
+            &params,
+            CheckpointSchedule::new(3)?,
+        )?;
+        assert!(sim.tral_stats().latent_hits > 0 && replay.replayed_steps > 0);
+        if certify {
+            assert!(sim.tral_stats().certify_evals > 0);
+            assert_eq!(sim.tral_stats().defect_wakes, 0);
+        }
+        assert_eq!(value.to_bits(), replay.voltage.to_bits());
+        assert_eq!(
+            g[0].derivative.to_bits(),
+            replay.gradients[0].derivative.to_bits()
+        );
+
+        // Rebuild and solve the perturbed devices independently of either tape.
+        let evaluate = |qcoef| -> Result<f64> {
+            let (mut sim, _) = build(qcoef)?;
+            sim.step(STOP)?;
+            sim.step(STOP)?;
+            assert!(sim.has_latent_tral_anchor());
+            sim.advance(STOP)?;
+            Ok(sim.voltage(out))
+        };
+        let difference = |h: f64| -> Result<f64> {
+            Ok((evaluate(QCOEF + h)? - evaluate(QCOEF - h)?) / (2. * h))
+        };
+        let coarse = difference(QCOEF * 2e-4)?;
+        let fine = difference(QCOEF * 1e-4)?;
+        let direct = g[0].derivative;
+        eprintln!("{method:?} certify={certify} qcoef h={coarse:.12e} h/2={fine:.12e} direct={direct:.12e}");
+        for fd in [coarse, fine] {
+            assert!(fd.is_finite() && fd != 0.);
+            assert!((direct / fd - 1.).abs() <= 1e-5);
         }
         Ok(())
     }
