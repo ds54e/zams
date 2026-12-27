@@ -117,8 +117,8 @@ fn ac_recycling_matches_every_amplifier_frequency_and_reuses_lu() {
     let backward = stats["max_backward_error"].number();
     eprintln!("241 frequencies, LU {lu}, recycled hits {hits}, worst relative error {worst:e}, max row backward error {backward:e}");
     assert_eq!(stats["frequencies"].number(), 241.);
-    assert!((1.0..=24.).contains(&lu));
-    assert!(hits > 120.);
+    assert!((1.0..=16.).contains(&lu));
+    assert!(hits >= 200.);
     assert!(backward > 0. && backward <= 1e-12);
 }
 
@@ -189,6 +189,42 @@ C1 out 0 4n
         let recycled = f.run(&[&args[..], &["--recycle"]].concat(), 0);
         compare_rows(&direct, &recycled, 37);
     }
+
+    // A named source replaces the entire three-copy phasor with 1 A.
+    // CSV contains just the table, so compare every printed bit of it.
+    let args = [
+        "ac", "test.sp", "--probe", "v(out)", "--source", "Ib", "--format", "csv",
+    ];
+    let direct = f.run(&args, 0);
+    assert_eq!(direct.lines().count(), 38);
+    assert_eq!(direct, f.run(&[&args[..], &["--recycle"]].concat(), 0));
+}
+
+#[test]
+fn ac_recycling_preserves_subcircuit_and_file_excitations() {
+    let f = Fixture::new(
+        "Hierarchical drives
+.subckt stage y
+Vin in 0 0 AC 0.8 27
+Rin in y 1k
+Itrim 0 y 0 AC 0.1m -45
+.ends stage
+X1 out stage
+Ifile 0 out PWL FILE='drive.txt' AC 0.2m 15
+Rload out 0 2k
+Cload out 0 1n
+.ac dec 12 1k 1meg
+.end
+",
+    );
+    std::fs::write(f.0.join("drive.txt"), "0 0\n1 0\n").unwrap();
+    let base = ["ac", "test.sp", "--probe", "v(out)", "--format", "json"];
+    for source in [&[][..], &["--source", "X1.Vin"], &["--source", "Ifile"]] {
+        let args = [&base[..], source].concat();
+        let direct = f.run(&args, 0);
+        let recycled = f.run(&[&args[..], &["--recycle"]].concat(), 0);
+        compare_rows(&direct, &recycled, 37);
+    }
 }
 
 #[test]
@@ -243,6 +279,33 @@ C1 out 0 1n
 }
 
 #[test]
+fn ac_recycling_is_rejected_outside_ac_sweeps() {
+    let f = Fixture::new(AMPLIFIER);
+    let check = |cmd: &[&str]| {
+        let args = [cmd, &["--recycle", "--json"]].concat();
+        let text = f.run(&args, 2);
+        let doc = parse(&text);
+        let diagnostic = &doc["diagnostics"].array()[0];
+        assert_eq!(diagnostic["code"].string(), "USAGE", "{text}");
+        assert!(
+            diagnostic["message"].string().contains("option --recycle"),
+            "{text}"
+        );
+        assert!(doc["runs"].array().is_empty(), "{text}");
+        assert!(doc["artifacts"].array().is_empty(), "{text}");
+    };
+    for cmd in [
+        "tran", "sim", "dc", "op", "noise", "mc", "stb", "sp", "hb", "rf", "sens", "pss",
+    ] {
+        check(&[cmd, "test.sp"]);
+    }
+    check(&["mc", "test.sp", "--analysis", "ac"]);
+    check(&["mismatch", "ac", "test.sp"]);
+    check(&["rpc", "--stdio"]);
+    check(&["test.sp"]);
+}
+
+#[test]
 fn ac_recycling_rejects_non_affine_stamps_and_invalid_requests() {
     let reject = |f: &Fixture, options: &[&str], code, message: &str| {
         let args = [
@@ -263,6 +326,22 @@ fn ac_recycling_rejects_non_affine_stamps_and_invalid_requests() {
     };
     for (device, reason) in [
         ("T1 in 0 out 0 z0=50 td=1n", "transmission lines"),
+        ("E1 out 0 in 0 2 TD=37p", "delay taps"),
+        ("G1 0 out VALUE={v(in)*1m} TD=1n", "delay taps"),
+        ("E1 out 0 LAPLACE in 0 1 / 1,1n", "LAPLACE"),
+        ("G1 0 out in 0 LAPLACE 1m / 1,1n", "LAPLACE"),
+        (
+            "O1 in 0 out 0 wire\n.model wire LTRA(len=1 r=10 l=250n c=100p)",
+            "scattering channels",
+        ),
+        (
+            "O1 in 0 out 0 wire\n.model wire MTL(len=1 r11=10 l11=250n c11=100p)",
+            "scattering channels",
+        ),
+        (
+            "W1 N=1 in 0 out 0 RLGCMODEL=wire L=0.1\n.model wire W MODELTYPE=RLGC N=1 Ro=10 Lo=250n Co=100p",
+            "scattering channels",
+        ),
         (
             "Q1 out in 0 fast\n.model fast npn(bf=100 tf=20p ptf=30)",
             "BJT PTF",
@@ -279,6 +358,54 @@ Rload out 0 50
         ));
         f.run(&["ac", "test.sp", "--probe", "v(out)"], 0);
         reject(&f, &["--recycle"], 3, reason);
+    }
+
+    let channel = Fixture::new(
+        "Scattering channel
+Vin in 0 AC 1
+Rin in out 50
+Yload out 0 nport file=\"load.s1p\"
+.ac lin 2 1meg 2meg
+.end
+",
+    );
+    std::fs::write(
+        channel.0.join("load.s1p"),
+        "# MHz S RI R 50\n0 .5 0\n1 .25 -.25\n2 .1 -.2\n",
+    )
+    .unwrap();
+    channel.run(&["ac", "test.sp", "--probe", "v(out)"], 0);
+    reject(&channel, &["--recycle"], 3, "scattering channels");
+
+    let typed =
+        Fixture::new("Typed filter\nVin in 0 AC 1\nR1 out 0 50\n.ac lin 2 1meg 2meg\n.end\n");
+    for (law, reason) in [
+        ("absdelay(V(in), 1n)", "delay taps"),
+        ("laplace_nd(V(in), {1}, {1,1n})", "LAPLACE"),
+    ] {
+        std::fs::write(
+            typed.0.join("filter.va"),
+            format!("module m(inout electrical in,out); analog I(out) <+ -{law}; endmodule"),
+        )
+        .unwrap();
+        let model = ["--typed-vams", "filter.va"];
+        typed.run(
+            &[&["ac", "test.sp", "--probe", "v(out)"][..], &model].concat(),
+            0,
+        );
+        reject(&typed, &[&["--recycle"][..], &model].concat(), 3, reason);
+    }
+
+    // The front end rejects frequency tables before building a circuit.
+    for law in [
+        "E1 out 0 FREQ {V(in)}=(0 1 0)",
+        "G1 out 0 FREQ(V(in))=(0 1 0)",
+        "B1 out 0 V=FREQ(V(in))=(0 1 0)",
+    ] {
+        let f = Fixture::new(&format!(
+            "Table\nVin in 0 AC 1\n{law}\nR1 out 0 50\n.ac lin 2 1meg 2meg\n.end\n"
+        ));
+        reject(&f, &["--recycle"], 3, "FREQ_TABLE_UNSUPPORTED");
     }
 
     // The native model can supply a phase stamp for direct AC, but it

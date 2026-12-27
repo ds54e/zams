@@ -10,9 +10,14 @@
 //! or unity, whichever is greater.
 
 use crate::complex::ComplexSum;
-use crate::linear::Matrix;
+use crate::linear::{two_sum, Backend, Matrix};
 use crate::sparse_lu::{ComplexGpLu, CscPattern, SparseLuBackend};
-use crate::{error, BranchPool, Complex64 as Z, Result};
+use crate::{
+    error, BranchPool, Circuit, CircuitBuilder, Complex64 as Z, Node, Result, Source, XfSource,
+    GROUND,
+};
+use std::collections::BTreeMap;
+use std::f64::consts::TAU;
 
 #[expect(clippy::duplicate_mod, reason = "power_fsm keeps portable_sha private")]
 #[path = "../../zams-cli/src/portable_sha.rs"]
@@ -20,6 +25,149 @@ mod portable_sha;
 
 type Vector = Vec<Z>;
 const BASIS: usize = 64;
+
+/// A forward drive bound to the independent sources in a circuit builder.
+/// The check uses the circuit's AC assembly at the same operating point as
+/// the sweep. Named unit drives only need the signed source rows.
+pub struct AcExcitation {
+    sources: BTreeMap<String, (Node, Node)>,
+    rows: BTreeMap<Node, Z>,
+    check_sum: bool,
+}
+
+impl AcExcitation {
+    /// Supply every independent source by lowercase name, including inactive
+    /// ones, with its positive and negative injection rows and total phasor.
+    /// Use a dedicated builder for the sweep. For deck phasors this installs
+    /// opposing AC currents for the null check in [Self::checked_rhs].
+    pub fn bind(
+        builder: &mut CircuitBuilder,
+        drives: BTreeMap<String, ((Node, Node), Z)>,
+        source: Option<&str>,
+    ) -> Result<Self> {
+        let mut sources = BTreeMap::new();
+        let mut sums = BTreeMap::<Node, (Z, Z)>::new();
+        let mut active = false;
+        for (name, ((p, n), ac)) in drives {
+            let value = match source {
+                Some(s) if s.eq_ignore_ascii_case(&name) => Z::new(1., 0.),
+                Some(_) => Z::default(),
+                None => ac,
+            };
+            sources.insert(name, (p, n));
+            if value == Z::default() {
+                continue;
+            }
+            active = true;
+            for (row, z) in [(p, value), (n, value * -1.)] {
+                if row != GROUND {
+                    let (hi, lo) = sums.entry(row).or_default();
+                    let (re, dr) = two_sum(hi.re, z.re);
+                    let (im, di) = two_sum(hi.im, z.im);
+                    *hi = Z::new(re, im);
+                    *lo += Z::new(dr, di);
+                }
+            }
+        }
+        let Some((last, _)) = sources.last_key_value().filter(|_| active) else {
+            return Err(error(match source {
+                Some(s) => format!("unknown independent source {s}"),
+                None => "AC sweep requires a nonzero AC excitation or a named unit source".into(),
+            }));
+        };
+
+        // Test the difference *before* solving, so a tiny missing drive is
+        // never masked by roundoff in Y x. The circuit sums in name order.
+        // Append -hi then -lo to each row. This cancels hi exactly, leaving -lo
+        // to cancel the circuit's final correction. These zero-DC injections
+        // add no unknowns, conductance, charge or load to the operating point.
+        let last = last.clone();
+        let mut rows = BTreeMap::new();
+        for (row, (hi, lo)) in sums {
+            let b = hi + lo;
+            if !b.is_finite() {
+                return Err(error("non-finite sum of AC excitations"));
+            }
+            rows.insert(row, b);
+            if source.is_none() {
+                for (i, z) in [hi, lo].into_iter().enumerate() {
+                    if z != Z::default() {
+                        let name = format!("{last}#check-{}-{i}", row.0);
+                        builder.named_current(&name, row, GROUND, Source::Dc(0.), z)?;
+                        sources.insert(name, (GROUND, row));
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            sources,
+            rows,
+            check_sum: source.is_none(),
+        })
+    }
+
+    /// Return the checked RHS and the number of independent factorizations
+    /// used by the check. Reject a missing carrier even if its net effect
+    /// would have cancelled with another source.
+    pub fn checked_rhs(self, circuit: &Circuit, bias: &[f64], hz: f64) -> Result<(Vec<Z>, usize)> {
+        if bias.len() != circuit.initial().len() {
+            return Err(error("invalid AC excitation bias dimension"));
+        }
+        let (carriers, stamps) = circuit.xf_drives();
+        let mut expected = self.sources;
+        // AC and XF share the same signed unit injections. Distinct nonzero
+        // row labels identify an unexpected return (ground has label zero).
+        // Mark the proposed endpoints in the other quadrature for polarity.
+        let mut probe: Vector = (1..=bias.len()).map(|i| Z::new(i as f64, 0.)).collect();
+        for (carrier, stamp) in carriers.iter().zip(stamps) {
+            let name = match carrier {
+                XfSource::Voltage(name) | XfSource::Current(name) => name,
+                XfSource::RfPort(_) => continue,
+            };
+            let (p, n) = expected
+                .remove(name)
+                .ok_or_else(|| error(format!("missing AC excitation for circuit source {name}")))?;
+            for (row, sign) in [(p, 1.), (n, -1.)] {
+                if row != GROUND {
+                    probe
+                        .get_mut(row.0)
+                        .ok_or_else(|| error("invalid AC source row"))?
+                        .im += sign;
+                }
+            }
+            let at = |row: Node| probe.get(row.0).copied().unwrap_or_default();
+            if stamp.project(&probe) != at(p) - at(n) {
+                return Err(error(format!("AC excitation row mismatch for {name}")));
+            }
+            for row in [p, n] {
+                if row != GROUND {
+                    probe[row.0].im = 0.;
+                }
+            }
+        }
+        if let Some((name, _)) = expected.first_key_value() {
+            return Err(error(format!("AC excitation {name} missing from circuit")));
+        }
+        if self.check_sum {
+            let zero = circuit.map_ac_frequencies_at_state(
+                &[hz],
+                (0., bias),
+                1,
+                &Backend::Auto,
+                |point| point.x.iter().all(|&x| x == Z::default()),
+            )?;
+            if zero != [true] {
+                return Err(error("AC excitation mismatch against circuit RHS"));
+            }
+        }
+        let mut rhs = probe;
+        rhs.fill(Z::default());
+        for (row, b) in self.rows {
+            rhs[row.0] = b;
+        }
+        Ok((rhs, usize::from(self.check_sum)))
+    }
+}
 
 /// A single point in input order. Supply at least one right-hand side.
 /// A fixed excitation can borrow the same slice throughout the sweep.
@@ -147,6 +295,29 @@ impl AcPencil {
     /// Solve in the supplied order. Band boundaries depend only on `band_size`.
     /// An error at any point rejects the entire sweep.
     pub fn sweep(&self, frequencies: &[Frequency<'_>], config: SweepConfig) -> Result<SweepReport> {
+        self.sweep_grid(frequencies, None, config)
+    }
+
+    /// Sweep a constant forward drive on a grid in Hz. Preserve the direct
+    /// LU stamp order (C * Hz) * 2π, including the first rounding.
+    pub fn sweep_hz(&self, hz: &[f64], rhs: &[Z], config: SweepConfig) -> Result<SweepReport> {
+        let grid: Vec<_> = hz
+            .iter()
+            .map(|&f| Frequency {
+                omega: TAU * f,
+                forward: Some(rhs),
+                transpose: None,
+            })
+            .collect();
+        self.sweep_grid(&grid, Some(hz), config)
+    }
+
+    fn sweep_grid(
+        &self,
+        frequencies: &[Frequency<'_>],
+        hz: Option<&[f64]>,
+        config: SweepConfig,
+    ) -> Result<SweepReport> {
         if frequencies.is_empty()
             || config.band_size == 0
             || config.workers == 0
@@ -183,13 +354,26 @@ impl AcPencil {
                 let end = start
                     .saturating_add(config.band_size)
                     .min(frequencies.len());
-                self.band(&frequencies[start..end], config)
+                let band = &frequencies[start..end];
+                match hz {
+                    Some(grid) => self.solve_band(band, Some(&grid[start..end]), config),
+                    None => self.band(band, config),
+                }
             },
         )?;
         Ok(SweepReport::collect(bands.into_iter().flatten().collect()))
     }
 
     fn band(&self, frequencies: &[Frequency<'_>], config: SweepConfig) -> Result<Vec<SweepPoint>> {
+        self.solve_band(frequencies, None, config)
+    }
+
+    fn solve_band(
+        &self,
+        frequencies: &[Frequency<'_>],
+        hz: Option<&[f64]>,
+        config: SweepConfig,
+    ) -> Result<Vec<SweepPoint>> {
         // Start from identical symbolic state even if the lane ran another band.
         let mut lu = self.prototype.clone();
         let mut scratch = vec![Z::default(); self.pattern.n];
@@ -197,9 +381,12 @@ impl AcPencil {
         let mut anchor = Vec::with_capacity(live.len());
         let mut saved: [Vec<Vector>; 2] = Default::default();
         let mut points: Vec<SweepPoint> = Vec::with_capacity(frequencies.len());
-        for f in frequencies {
+        for (i, f) in frequencies.iter().enumerate() {
             for ((z, &g), &c) in live.iter_mut().zip(&self.g).zip(&self.c) {
-                *z = Z::new(g, c * f.omega);
+                *z = Z::new(
+                    g,
+                    hz.map_or_else(|| c * f.omega, |grid| (c * grid[i]) * TAU),
+                );
                 if !z.is_finite() {
                     return Err(error(format!("AC stamp overflow at {} rad/s", f.omega)));
                 }
@@ -507,7 +694,13 @@ impl System<'_> {
                 backward_error: 0.,
             });
         }
-        let mut x = seed.map_or_else(|| vec![Z::default(); b.len()], |s| s.x.clone());
+        // A scalar system has no room for a recycled subspace. Use the
+        // live quotient as its trial and certify it like any other seed.
+        let mut x = if b.len() == 1 {
+            vec![b[0] / self.values[0]]
+        } else {
+            seed.map_or_else(|| vec![Z::default(); b.len()], |s| s.x.clone())
+        };
         let mut r = self.residual(b, &x);
         let mut before = norm(&r);
         if !before.is_finite() || before > scale {
@@ -594,11 +787,10 @@ impl System<'_> {
                     return None;
                 }
             }
-            // Near a cancellation (for example the input current of an
-            // unloaded RC at low frequency), even a roundoff-sized residual
-            // may swamp one displayed component. Require each component to
-            // contribute above that floor in at least one incident equation.
-            const FLOOR: f64 = 4. * f64::EPSILON / 1e-11;
+            // A row can still have a defect of tol * s. In at least one
+            // incident equation per quadrature, keep that budget (or the
+            // roundoff floor) within 1e-11 of the readout's contribution.
+            let floor = config.tol.max(4. * f64::EPSILON) / 1e-11;
             for &j in readouts {
                 let mut real = false;
                 let mut imag = false;
@@ -606,12 +798,12 @@ impl System<'_> {
                     let a = self.values[k];
                     let s = terms[self.pattern.row_idx[k]];
                     if a.re != 0. {
-                        real |= (a.re * x[j].re).abs() >= FLOOR * s.re;
-                        imag |= (a.re * x[j].im).abs() >= FLOOR * s.im;
+                        real |= (a.re * x[j].re).abs() >= floor * s.re;
+                        imag |= (a.re * x[j].im).abs() >= floor * s.im;
                     }
                     if a.im != 0. {
-                        real |= (a.im * x[j].re).abs() >= FLOOR * s.im;
-                        imag |= (a.im * x[j].im).abs() >= FLOOR * s.re;
+                        real |= (a.im * x[j].re).abs() >= floor * s.im;
+                        imag |= (a.im * x[j].im).abs() >= floor * s.re;
                     }
                 }
                 if !real || !imag {
@@ -793,6 +985,78 @@ mod tests {
     use crate::{linear::Backend, CircuitBuilder, Source, GROUND};
 
     const PEAKS: [usize; 5] = [25, 62, 99, 136, 173];
+
+    #[test]
+    fn excitation_checks_carriers_before_cancellation_and_the_full_direct_rhs() -> Result<()> {
+        let run = |omit_pair: bool, reverse: bool, mismatch: f64| {
+            let mut builder = CircuitBuilder::new();
+            let p = builder.node("p");
+            let n = builder.node("n");
+            builder.resistor(p, GROUND, 2.);
+            builder.resistor(n, GROUND, 4.);
+            let ac = Z::new(0.5, -0.25);
+            builder.named_current("Ia", n, p, Source::Dc(0.), ac)?;
+            builder.named_current("Ib", p, n, Source::Dc(0.), ac)?;
+            builder.named_current("Ic", GROUND, p, Source::Dc(0.), ac)?;
+            let mut drives = BTreeMap::from([("ic".into(), ((p, GROUND), ac))]);
+            if !omit_pair {
+                let rows = if reverse { (n, p) } else { (p, n) };
+                drives.insert("ia".into(), (rows, ac + Z::new(mismatch, 0.)));
+                drives.insert("ib".into(), ((n, p), ac));
+            }
+            let excitation = AcExcitation::bind(&mut builder, drives, None)?;
+            let circuit = builder.build()?;
+            excitation.checked_rhs(&circuit, &circuit.initial(), 1.)
+        };
+        let (rhs, checks) = run(false, false, 0.)?;
+        assert_eq!(rhs, [Z::new(0.5, -0.25), Z::default()]);
+        assert_eq!(checks, 1);
+        assert!(run(true, false, 0.).is_err());
+        assert!(run(false, true, 0.).is_err());
+        // One ULP on an active source is below the solve tolerance.
+        assert!(run(false, false, f64::EPSILON / 2.).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn readout_floor_tracks_the_permitted_row_defect() -> Result<()> {
+        // x0 + x1 = b0, 4 x1 = 4. The readout x0 = b0 - 1 contributes
+        // (b0 - 1)/(2 b0) of the row scale. Perturb b0 just inside the
+        // residual budget so that reusing the seed tests the floor itself.
+        let mut g = Matrix::new(2);
+        g.add(0, 0, 1.);
+        g.add(0, 1, 1.);
+        g.add(1, 1, 4.);
+        let pencil = AcPencil::new(&g, &Matrix::new(2))?;
+        for tol in [1e-14, 1e-12] {
+            for fraction in [1.01, 0.9] {
+                let share = fraction * tol / 1e-11;
+                let b0 = 1. / (1. - 2. * share);
+                let mut rhs = [[Z::new(2., b0), Z::new(4., 4.)]; 2];
+                rhs[1][0].im += 0.95 * tol * (2. * b0);
+                let grid = [0, 1].map(|i| Frequency {
+                    omega: 1. + i as f64,
+                    forward: Some(&rhs[i]),
+                    transpose: None,
+                });
+                let config = SweepConfig {
+                    tol,
+                    readouts: Some(&[0]),
+                    ..Default::default()
+                };
+                let report = pencil.sweep(&grid, config)?;
+                let point = &report.points[1];
+                let got = point.forward.as_ref().unwrap().x[0].im;
+                let exact = rhs[1][0].im - 1.;
+                assert!((got - exact).abs() <= 1e-11 * exact);
+                assert_eq!(point.lu_factorizations, usize::from(fraction < 1.));
+                if fraction > 1. {
+                    assert_eq!(point.krylov_iters, 0);
+                }
+            }
+        }
+        Ok(())
+    }
 
     fn omega(i: usize) -> f64 {
         1e4 * 10_f64.powf(3. * i as f64 / 199.)

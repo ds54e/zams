@@ -370,17 +370,22 @@ pub(super) fn run(
         }
         return diff_stb::run(deck, &freqs, pair, workers, table);
     }
-    let (c, typed_noise) = if command == "noise"
-        && (flags.contains_key("--top-k") || flags.contains_key("--group-by"))
-    {
-        deck.noise_circuit()?
-    } else {
-        (circuit(deck)?, None)
-    };
     let source = flags
         .get("--source")
         .map(|s| deck.element_name(s))
         .transpose()?;
+    let mut excitation = None;
+    let (c, typed_noise) = if command == "noise"
+        && (flags.contains_key("--top-k") || flags.contains_key("--group-by"))
+    {
+        deck.noise_circuit()?
+    } else if command == "ac" && flags.contains_key("--recycle") {
+        let (c, drive) = recycle::prepare(deck, source, &freqs)?;
+        excitation = Some(drive);
+        (c, None)
+    } else {
+        (circuit(deck)?, None)
+    };
     if let Some(name) = source {
         c.xf_source(name)?;
     }
@@ -399,7 +404,7 @@ pub(super) fn run(
                     crate::measure::ac_readings(&point, &measures),
                 )
             };
-            let points = if flags.contains_key("--recycle") {
+            let points = if let Some(excitation) = excitation {
                 let readouts: Vec<_> = nodes
                     .iter()
                     .map(|p| [p.0, p.1])
@@ -414,7 +419,7 @@ pub(super) fn run(
                     readouts: Some(&readouts),
                     ..Default::default()
                 };
-                recycle::sweep(deck, c, &freqs, source, config, table, project)?
+                recycle::sweep(deck, c, &freqs, excitation, config, table, project)?
             } else {
                 c.map_ac_frequencies(&freqs, source, workers, &Backend::Auto, project)
                     .map_err(crate::outcome::execution)?
