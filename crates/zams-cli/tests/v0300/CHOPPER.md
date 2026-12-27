@@ -1,10 +1,30 @@
 # Chopper noise qualification
 
-## Lane 4 handoff for w08-s8
+Both SKY130 and SG13G2 pass the 1 MHz chopper checks at 1 and 10 kHz
+with fixed drain–source polarity on each pass device. The largest total
+PSD errors against the ngspice-47 reference are −0.034019 dB for SKY130
+and −0.000415 dB for SG13G2.
 
-**SG13G2 is blocked at the PSP103 noise callback.** Reproduce from the
-repository root on Linux with the trusted signoff bundle. This probe uses
-one NMOS and no orbit, sideband summation or simulator noise code.
+## PSP103 drain–source orientation
+
+The upstream PSP103 model encodes drain–source orientation in its
+flicker coefficient. In `PSP103_module.include:1086-1088` (see the
+[source checksum](../../../../scripts/osdi-inputs.sha256)), `sigVds`
+starts at +1.0 and becomes −1.0 when `Vds < 0`. Line 1949 applies that
+sign to channel flicker.
+
+```verilog
+I(DI,SI) <+ flicker_noise(sigVds * MULT_i * Sfl, EF_i, "flicker");
+```
+
+Line 1954 uses the same sign for `flickeredge`. Lines 1973 and 2177
+export `sdint = sigVds` and `sfl = MULT_i * Sfl >= 0`. At 1 Hz the raw
+coefficient is therefore `sdint * sfl`. The typed-law loader in
+`crates/zams-osdi/src/arena.rs:2951-2952` uses its magnitude as the
+physical power.
+
+Run the [standalone probe](sg13_raw.c) from the repository root to
+check `load_noise` and `load_noise_params` before any simulator processing.
 
 ```sh
 ROOT="$HOME/zams-work/pdk_signoff_v045"
@@ -16,7 +36,7 @@ cc -std=c11 -O2 crates/zams-cli/tests/v0300/sg13_raw.c -ldl -lm -o "$tmp/sg13_ra
 
 The measured PSP103 SHA256 was
 `8234100d42604e8848c72149506b360ff39249c2d190ed4fb402f0d45e5aad48`.
-The [probe](sg13_raw.c) uses the TT card at 300.15 K and the fixture's
+The probe uses the TT card at 300.15 K and the fixture's
 0.5 µm by 0.13 µm transistor. It holds G and GP at 1.2 V and B at ground.
 The reverse case rounds the settled positive path's D and S voltages
 from 0.346986 and 0.655118 V. Swapping the pins isolates orientation.
@@ -26,44 +46,35 @@ from 0.346986 and 0.655118 V. Swapping the pins isolates orientation.
 | 0.655, 0.347 | +1 | 5.645253907835234e-17 | +5.645253907835234e-17 | +5.645253907835234e-17, 1 |
 | 0.347, 0.655 | −1 | 5.645253907835234e-17 | −5.645253907835234e-17 | −5.645253907835234e-17, 1 |
 
-The probe exits **5**. The signed value tracks SDINT × SFL. Branch
-orientation can change a coherent injection's sign. A scalar power
-spectral density must stay nonnegative.
+The probe exits **0** for these biases. It checks the raw sign against
+`sdint`, the magnitude against `sfl` and the signed coefficient against
+both `sdint * sfl` and the declared power at 1 Hz. The relative tolerance
+is 10⁻¹². The exponent must be finite. [pdk.py](pdk.py) propagates exit 5
+on a mismatch.
 
-1. At `39118252`, `crates/zams-osdi/src/arena.rs:2894` calls the native
-   OSDI 0.4 `load_noise`. Slot 1 (`flicker`) is already negative on return.
-   The separate `load_noise_params` at line 3200 returns the same sign.
-2. `arena.rs:2938-2953` reverses the sign of a negative typed flicker
-   density before the rejection at lines 2977–2980. This affects both
-   the 1 Hz sample (line 3190) and the spectrum tape (line 3033).
-   The pinned PSP103 bypasses the generic branch at
-   `crates/zams-osdi/src/noise.rs:247-250` via `arena.rs:3208`.
-3. `crates/zams-solve/src/osdi.rs:2125,2171-2172,2214-2235` reads the
-   converted values. The direct PNoise CLI therefore exits 0 here.
-   The raw-source check in [pdk.py](pdk.py) runs separately and fails
-   qualification even if every output bin is positive.
-
-Lane 4 should verify the pinned descriptor's orientation convention and
-keep the physical power and signed branch weights separate. Reject
-unexplained negative densities before conversion. Check both bias
-directions and a period crossing zero VDS, where the orientation matters
-for the coherent fold. The present probe deliberately reports the raw ABI
-value even if a host adapter changes.
+For each independent pass device, a constant sign cancels when the
+folded amplitude is squared. If `Vds` changes sign **within one switching
+period**, amplitudes at different phases can instead cancel each other.
+The remaining Lane 4 check is coherent folding of signed amplitudes in
+that case (`crates/zams-solve/src/osdi.rs:2214-2235`).
 
 ## Average spectra
 
 ```sh
 ROOT="$HOME/zams-work/pdk_signoff_v045" python3 crates/zams-cli/tests/v0300/pdk.py \
-  "$HOME/zams-work/fast-target/w07-s6/release-fast/zams"
+  "$HOME/zams-work/fast-target/w07-s4/release-fast/zams"
 ```
 
-These one-thread measurements used ngspice-47 and Zams 0.43.0 at
-`39118252` on Linux x86_64. The 1 ns, 0.5 ns and reference columns
-give output PSD in V²/Hz. Mesh change is 10 log10 of the 1 ns result
-divided by the 0.5 ns result. Both meshes must agree with the reference
-within 0.1 dB for the ideal deck and 0.5 dB for the pass FETs. The
-mesh limit is 0.1 dB for each component and total at both offsets.
-The SG13G2 spectra are diagnostic while the native check fails.
+These one-thread measurements used ngspice-47 and Zams 0.43.0
+(base `ad40306b`) on Linux x86_64. The 1 ns, 0.5 ns and reference columns
+give total output PSD in V²/Hz. Mesh change is 10 log10 of the 1 ns
+result divided by the 0.5 ns result.
+
+At both offsets, `chop()` asserts that each mesh agrees with the
+reference within 0.5 dB for **both SKY130 and SG13G2** and 0.1 dB for
+the ideal multiplier. The two meshes must agree within 0.1 dB. These
+limits apply to the total and separately to white noise, diode flicker
+and, for the pass devices, FET flicker.
 
 | Deck | Hz | 1 ns | 0.5 ns | Reference | 1 ns error (dB) | Mesh (dB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

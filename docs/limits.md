@@ -229,11 +229,15 @@ The Berkeley BSIM4 adapter batches by default. For [qualification](pdk.md#qualif
   adjoints give exit 5 for this pair and require smooth TR-BDF2 intervals.
 - For the 1 MHz chopper fixtures, use average readout at 1 and 10 kHz.
   The ideal multiplier agrees with the square-wave fold within 0.1 dB.
-  Including both pass devices' flicker brings SKY130 within 0.035 dB of
-  the quasistatic ngspice reference on the 1 and 0.5 ns meshes.
-  SG13G2 qualification remains blocked. PSP103 reports a negative raw
-  flicker density under reverse bias even though the typed-law loader
-  returns positive powers. See the [reproduction and measurements](../crates/zams-cli/tests/v0300/CHOPPER.md).
+  Both SKY130 and SG13G2 pass periodic-noise qualification with fixed
+  drain–source polarity on each pass device. Including pass-device flicker,
+  total PSD agrees with the quasistatic ngspice-47 reference within 0.04 dB
+  for SKY130 and 0.001 dB for SG13G2 on both the 1 ns and 0.5 ns meshes.
+  PSP103 encodes orientation in `sigVds * MULT_i * Sfl`. Zams uses the
+  magnitude for flicker power. These checks do not cover coherent
+  folding of signed amplitudes when a device's `Vds` crosses zero and
+  changes sign within one switching period. See the
+  [chopper measurements](../crates/zams-cli/tests/v0300/CHOPPER.md).
   There is no dedicated chopper mode. The 1% kT/C check applies separately
   to integrated sampled RC noise.
 - Driven periodic noise totals default to white sources. Zams warns when

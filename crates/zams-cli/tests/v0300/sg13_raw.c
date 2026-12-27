@@ -115,23 +115,33 @@ int main(int argc, char **argv) {
         printf("Vds=%+.3f sdint=%+.0f sfl=%.16e raw[1]=%+.16e power[1]=%+.16e EF=%g\n",
                vd - vs, sdint, sfl, raw[1], power[1], exponent[1]);
         fflush(stdout);
+        // The TT card disables flickeredge. Only channel flicker can be negative.
         for (unsigned i = 0; i < d->num_noise_src; i++) {
+            if (i == 1)
+                continue; // Checked against sdint and sfl below.
             if (!isfinite(raw[i]) || raw[i] < 0.) {
                 fprintf(stderr, "PSP103 source %u (%s) at 1 Hz has invalid raw PSD %.16e\n",
                         i, d->noise_sources[i].name, raw[i]);
                 status = 5;
             }
         }
-        // Other mechanisms can be silent. The on-channel flicker must be
-        // active at both biases and match its declared power at 1 Hz.
-        if (!(power[1] > 0.) || power[1] != raw[1] || !isfinite(exponent[1])) {
-            fprintf(stderr, "PSP103 source 1 has invalid flicker law K=%.16e EF=%g\n",
-                    power[1], exponent[1]);
+        // PSP103_module.include:1949 signs the 1 Hz coefficient with sigVds.
+        // Both biases are on. Scale the tolerance to SFL, which is about 6e-17.
+        const double expected = sdint * sfl;
+        const double tol = 1e-12 * sfl;
+        if (sdint != (vd < vs ? -1. : 1.) || !isfinite(sfl) || sfl <= 0. ||
+            !isfinite(raw[1]) || signbit(raw[1]) != signbit(sdint) ||
+            fabs(raw[1] - expected) > tol || fabs(fabs(raw[1]) - sfl) > tol ||
+            !isfinite(power[1]) || fabs(power[1] - raw[1]) > tol || !isfinite(exponent[1])) {
+            fprintf(stderr, "PSP103 flicker mismatch at Vds=%+.3f, expected sdint * sfl = %+.16e\n",
+                    vd - vs, expected);
             status = 5;
         }
     }
     free(inst);
     free(model);
     dlclose(lib);
+    if (!status)
+        puts("sg13_raw PASS: PSP103 raw[1] = sdint * sfl at 1 Hz for both Vds polarities");
     return status;
 }

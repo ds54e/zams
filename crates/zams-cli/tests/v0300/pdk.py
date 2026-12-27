@@ -217,8 +217,8 @@ def chop():
 
 
 def check_sg13_raw():
-    # The current typed-law loader changes negative signs before exposing
-    # densities. A positive folded spectrum alone cannot qualify this model.
+    # Check PSP103's signed 1 Hz coefficient against sdint * sfl at both
+    # polarities, independently of the typed-law loader and the folded PSD.
     subprocess.run(["cc", "-std=c11", "-O2", HERE / "sg13_raw.c", "-ldl", "-lm",
                     "-o", "sg13_raw"], check=True)
     sys.stdout.flush()
@@ -234,6 +234,7 @@ def qualify():
                "--osdi", ROOT / "osdi/psp103.osdi")
     chop()
     check_sg13_raw()
+    print("Chopper PNoise PASS for SKY130 and SG13G2 at 1 and 10 kHz on both meshes")
 
 
 if __name__ == "__main__":
