@@ -20,6 +20,7 @@ use zams_solve::{
 };
 
 mod erc;
+mod osdi_audit;
 mod si;
 mod si_channel;
 mod si_run;
@@ -41,6 +42,18 @@ const HELP: &str = r#"Usage: zams check --manifest FILE [--threads N] [--determi
                   [--determinism-threads 1,4] [--preset cx|ax|mx] [--json] [--osdi PATH]
 
 The two modes above accept --incremental --cache-dir DIR [--prefix-time SEC] [--verify-cold].
+
+       zams check --osdi-audit DECK [--osdi FILE] [--instance NAME] [--vdd V]
+                  [--temps -40,27,125] [--threads 1|4] [--json]
+  Isolate one four-terminal OSDI MOS (D G S B) from a SPICE deck. Use --instance
+  for multiple devices. Supply a trusted OSDI library here or in the deck.
+  Sweep 25 gate, drain, reverse and body biases per temperature (default VDD 1.2 V).
+  Give three increasing Celsius values. --threads selects which run is compared
+  first. Both 1 and 4 workers run and must agree bit for bit.
+  Require finite currents, charges and Jacobians, DC residual <= 1e-12, continuous
+  bias and temperature trends and D/S symmetry. Compare terminal gm/gds/gmb with
+  central differences (10 uV, 1 pS absolute + 0.1% relative). Check gds from both
+  common-mode invariance and the direct drain derivative. Exit 1 on audit failure.
 
        zams check scope DECK [--variation process|mismatch|both] [--seed N] [--json]
   Audit active element values and sibling draw sharing without solving the circuit.
@@ -2208,6 +2221,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let json = args.iter().any(|a| a == "--json");
     if args.first().is_some_and(|a| a == "si") {
         return si_run::run(args[1..].to_vec());
+    }
+    if let Some(i) = args.iter().position(|a| a == "--osdi-audit") {
+        let mut args = args;
+        args.remove(i);
+        return osdi_audit::run(args);
     }
     if args.iter().any(|a| a == "--erc") {
         return erc::run(args);

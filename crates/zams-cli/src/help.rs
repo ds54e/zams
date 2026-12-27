@@ -242,6 +242,7 @@ pub fn mode(command: &str, flag: &str) -> Option<&'static str> {
 // Help can skip switches and analysis modes with optional operands.
 fn can_stand_alone(command: &str, flag: &str) -> bool {
     (command == "rpc" && flag == "--stdio")
+        || (command == "check" && flag == "--osdi-audit")
         || crate::sim::is_switch(flag)
         || matches!(
             flag,
