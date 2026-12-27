@@ -5,12 +5,12 @@ depend on passing their checks. Plans can change and carry no dates.
 About 30% of capacity is reserved for fixes. The CLI, schemas and runner
 protocols may evolve before 1.0. No freeze is scheduled.
 
-## v0.45.0
+## v0.59.0
 
 Priorities include sharing immutable `k`-cache entries across clock windows
 and testing parallel windows on larger extracted ADCs. We also plan to
-evaluate surrogate predictions on live circuits and test dormancy beyond
-MOS1 6T SRAM arrays.
+evaluate surrogate predictions on live circuits and measure crossing
+shifts with [`vx` dormancy](cli.md#presets-and-accuracy) on more extracted designs.
 Default enablement depends on the [accuracy and timing checks](#under-evaluation).
 
 ## Under evaluation
@@ -29,8 +29,8 @@ We will consider enabling it when measurements meet all four criteria.
 **Opt-in multi-rate integration and FastSPICE.** Only `mx` and `vx` are
 candidates. The `ax` preset will keep its monolithic solve. Tests use
 refluxing to conserve charge across channel-connected components (`ΣΔQ≡0`).
-VX is available through the solver API. A future CLI preset would need
-to reject uncertified results.
+The `vx` preset already supports OSDI dormancy. Multi-rate integration
+remains experimental and requires separate certification.
 
 **Dormancy and parallel time windows.** Evaluation compares exact residuals,
 accepted restart states and serial transient references. Default enablement

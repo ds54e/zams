@@ -8,7 +8,7 @@ zams char --liberty cell.toml --out cell.lib --threads 8
 zams char --ibis pad.toml --out pad.ibs --format json
 ```
 
-Use a flat TOML file with one assignment per line, double-quoted names and
+Use a TOML file with one assignment per line, double-quoted names and
 single-line arrays. Set `cell = "INV"` to characterize one inverter. Set
 `cells` instead for a library. Unknown keys and duplicate grid points fail.
 
@@ -22,7 +22,13 @@ single-line arrays. Set `cell = "INV"` to characterize one inverter. Set
 | `vdd_min`, `vdd_max` | IBIS rails default to 90% and 110% of nominal. |
 | `c_comp_pf` | 1 pF shunt in the IBIS pad simulation and model |
 | `bias_v` | Optional IBIS voltage array spanning −Vmax through 2 × Vmax. The default has 100 equally spaced rows. |
-| `netlist` | Optional single-cell SPICE deck path relative to the spec. The default uses built-in MOS1 cells. |
+| `netlist` | Optional SPICE deck or cell library path relative to the spec. The default uses built-in MOS1 cells. |
+
+For a library of static CMOS `.subckt` definitions without top-level devices,
+select `subckt` or `subckts` for `--liberty`. Add a `[[corners]]` table per
+PVT point, with `name`, `vdd`, `temp_c` and optional `model` and `section`.
+For `--out std.lib` and a corner named `SS`, the output is `std.SS.lib`.
+See the [three-corner library](../tests/characterize_subckt/library.toml).
 
 To use a PDK, prepare a [trusted deck](../../../docs/pdk.md) with one top-level cell
 instance, power terminal `vdd`, ground `0` and the pins below. Leave supply,
@@ -188,8 +194,11 @@ of 5–15%, agreement with ngspice within 1%, and an unchanged NLDM control
 that responds to a separate table edit. A lumped load provides the
 `FALLBACK_NLDM` control. If OpenSTA falls back on the pi load, the report
 identifies this and the three-view gate still requires the NLDM checks.
-The probe covers driver current only. Receiver capacitance consumption
-remains unverified.
+Read `ccs_receiver.status` separately. On a two-stage inverter path, the
+OpenSTA 3.1.0 check increases each of four receiver capacitance tables by
+20% in turn and compares delay and slew with an unchanged control. A
+`NOT_CONSUMED` verdict means the edit produced no change at the report
+resolution. A passing view check alone does not establish receiver use.
 
 Missing tools, warnings from OpenSTA, incomplete measurements and
 mismatches give nonzero exits and preserve the previous report. Use

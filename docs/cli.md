@@ -10,7 +10,7 @@ Linux builds (`x86_64`, `aarch64`) require `glibc 2.28+` (Ubuntu 20.04+, Debian 
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   bin_dir="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}"
-  tag=v0.44.0
+  tag=v0.58.0
   asset="zams-$tag-linux-$(uname -m).tar.gz"
   url="https://github.com/ds54e/zams/releases/download/$tag"
   (
@@ -26,10 +26,10 @@ Linux builds (`x86_64`, `aarch64`) require `glibc 2.28+` (Ubuntu 20.04+, Debian 
 
 If needed, run `export PATH="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}:$PATH"` or use the full binary path.
 
-- On Windows (`x86_64`), get `zams-v0.44.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.44.0). Verify with `Get-FileHash`, extract `zams.exe` and add its folder to `PATH`.
+- On Windows (`x86_64`), get `zams-v0.58.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.58.0). Verify with `Get-FileHash`, extract `zams.exe` and add its folder to `PATH`.
 - On Apple silicon, verify `zams-<tag>-macos-aarch64.tar.gz` (CLI only) against `SHA256SUMS` with `shasum -a 256` before extracting `zams`.
-- Build from source with `git clone --branch v0.44.0 https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`.
-- In GitHub Actions use [setup-zams](../.github/actions/setup-zams/action.yml) with `version: v0.44.0`.
+- Build from source with `git clone --branch v0.58.0 https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`.
+- In GitHub Actions use [setup-zams](../.github/actions/setup-zams/action.yml) with `version: v0.58.0`.
 
 ## Do this first
 
@@ -41,9 +41,9 @@ zams my_circuit.sp -o out.zwf   # .tran deck, no --probe needed
 zams sim --help
 ```
 
-Expect `zams 0.44.0` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check the command and mode first, for example `zams mismatch dc --help`. Offline, look up the matching section of the [help transcript](cli-help.txt).
+Expect `zams 0.58.0` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check the command and mode first, for example `zams mismatch dc --help`. Offline, look up the matching section of the [help transcript](cli-help.txt).
 
-`zams <deck>` and `zams sim` default to `--threads 1`. A bare deck accepts 1–20 workers. `sim` accepts 1–256 or `auto` (up to 8 CPUs). Use `--profile` to see `sim threads=N`. Sweep and analysis commands such as `dc`, `ac` and `noise` default to 20 workers. Check each command’s help for limits.
+`zams <deck>` and `zams sim` default to `--threads 1`. A bare deck accepts 1–20 workers. Adding `--preset` to a positional deck selects the `sim` command and its limits. `sim` accepts 1–256 or `auto` (up to 8 CPUs). Use `--profile` to see `sim threads=N`. Sweep and analysis commands such as `dc`, `ac` and `noise` default to 20 workers. Check each command’s help for limits.
 
 Single-analysis commands accept a positive integer in an ngspice `.control` line such as `set num_threads=4` and keep the CLI worker budget. Batch execution applies the setting up to the available CPU count.
 
@@ -77,6 +77,10 @@ Single-analysis commands accept a positive integer in an ngspice `.control` line
 | Process recordings | `wave` | [Offline queries](#waveforms) |
 | Manage models and RC | `pdk install/rollback/doctor/inspect/compile/check-bin/rc` | [Model inputs](pdk.md) |
 
+For Liberty characterization, `zams char --liberty cells.toml --out cells.lib`
+accepts static CMOS `.subckt` definitions selected by `subckt` or `subckts`.
+Use `[[corners]]` for separate PVT libraries. See the [three-corner example](../crates/zams-cli/tests/characterize_subckt/library.toml).
+
 For rare-event yield checks, use `yield` or its alias `six-sigma`. Use `fork campaign` for alternative parameter values at a saved time, `fork tree` to branch at several times, or `fork zoom` to inspect a shorter interval. For model reduction, `rom` and `reduce` are aliases for `pdk rc` and accept `--method prima` or `--method pod-deim`.
 
 Select one slash-separated mode. Most analyses accept `--netlist FILE`. Quote probes such as `'v(out),i(Vin)'` to protect parentheses. Direct `zams circuit.sp` runs the deck analyses in order. Use `zams -b -r plots.raw circuit.sp` for batch output.
@@ -92,7 +96,7 @@ zams cert circuit.sp --probe out --preset ax --workers 1,4 --out proof.json
 zams cert circuit.sp --verify proof.json --json
 ```
 
-For one transient run, D0 compares two independent single-worker solves.
+Choose `cx` (default), `ax` or `mx` for `cert`. For one transient run, D0 compares two independent single-worker solves.
 D1 checks the same preset across the requested worker counts. Both compare
 every print time, node voltage and the first crossing time halfway between
 the minimum and maximum sampled voltages. A flat trace uses its first time.
@@ -147,10 +151,33 @@ The budget counts designs, including backtracks. A design may need multiple
 circuit evaluations for yield or corners. Check `summary.converged` separately
 from the pass or fail verdict on the limits.
 
+For DC decks, use `zams opt` with one of these `--mode` values. Omit
+`--method` and parameter standard deviations when selecting a mode.
+
+| Mode | Inputs and result |
+| --- | --- |
+| `wcd` | Supply `--process` and `--covariance` to maximize the minimum signed distance to the limits in standard deviations. |
+| `minimax-pvt` | Minimize the worst objective across `.step`, `.temp` or `--corners`. Check the active corners and stationarity residual. |
+| `pareto` | Give two objectives and use `--weights` to sample trade-offs. The summary selects the smallest first objective. |
+| `multifidelity` | Supply a reduced model with `--low-deck`. Zams checks feasibility and stationarity on the original deck. |
+
+For a [deck-driven centering plan](schemas.md#deck-driven-centering), use
+`zams study center plan.json --adjoint`. Check `summary.center.gradient_provenance`
+for the gradient method and any finite-difference fallback. To screen a
+fixed grid, use [`study sim --prune`](#worst-operating-point-on-a-pvt-grid).
+
 `delta` solves the base transient and checks whether it can reuse partitions
 for the edit on its backward Euler grid. Inspect `summary.certified` for
 verified reuse or `summary.fallback_reason` for a full solve. The waveform
 and `summary.endpoints` describe the edited deck in either case.
+Use `delta --sens` to rank scalar edits at DC or one AC frequency, or
+`delta --pex-sens` to rank extracted RC nets and coupling pairs at one frequency.
+
+Use `zams why pex block.sp --old-spef old.spef --new-spef new.spef --spec td`
+to rank edits by their effect on a measurement named `td`. Replay keeps
+the original pin bindings. A residual outside tolerance exits 5.
+For a separate transient sensitivity check, `sens --emit-ngspice DIR` writes
+a nominal deck, three perturbations and a manifest to an existing directory.
 
 Start `zams rpc --stdio` to work with an inline, self-contained SPICE deck.
 Send one JSON-RPC request or batch per line. Use the session ID returned by
@@ -269,7 +296,7 @@ files, for example `-o out.zwf -o out.json`. Stdout tables show up to 20 rows.
 
 ## Check manifest v2
 
-Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divider.sp) (without a checkout, fetch https://raw.githubusercontent.com/ds54e/zams/v0.44.0/crates/zams-cli/examples/divider.sp). Run `zams check --manifest cases.json --determinism-threads 1,4 --json`.
+Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divider.sp) (without a checkout, fetch https://raw.githubusercontent.com/ds54e/zams/v0.58.0/crates/zams-cli/examples/divider.sp). Run `zams check --manifest cases.json --determinism-threads 1,4 --json`.
 
 ```json
 {
@@ -424,6 +451,7 @@ Start with [the RC example](netlists.md#standalone-rc-example). Windows are incl
 | `zoom --wave-in out.zwf --probe 'v(out)' --start 0 --end 1u` | `samples,min,max`. An empty interval returns `0,,` |
 | `find out.zwf --probe 'v(out)' --cross 0.5` | Crossings linearly interpolated between stored samples. For timing, prefer deck `.meas tran` (accepted solver steps) or record with `sim --wave-grid accepted` |
 | `diff out.zwf ref.zwf --atol 1e-6 --rtol 0` | Equal grids required. Default tolerances zero. Explicit `--format json` adds crossing and spectral metrics |
+| `diff out.zwf ref.zwf --align --ttol 10p --atol 1e-6` | Compare adaptive grids over their overlap. Fail unmatched crossings or shifts over 10 ps, even if amplitudes pass. |
 | `export out.zwf --format raw --out out.raw` | Binary RAW per run. CSV also supported. FST needs a file and one run. Merge co-sim VCD/FST with `--events cosim.events` |
 | `meas out.zwf --meas '.meas tran peak MAX v(out)'` | Evaluate on stored samples |
 | `four tone.zwf --probe 'v(out)' --fundamental 1e6` | Last complete period |
