@@ -414,6 +414,27 @@ S1 out 0 out 0 360 2meg 0.6 {vh}
 }
 
 #[test]
+fn swcap_requires_complete_precharge() {
+    let deck = stage(STAGE);
+    let ic = deck.lines().find(|line| line.starts_with(".ic ")).unwrap();
+    let bench = support::Bench::new();
+    for omitted in [
+        ic,
+        "v(tap)=0.63",
+        "v(flying)=0.9",
+        "v(neg)=0.9",
+        "v(out)=0.9",
+    ] {
+        let modified = deck.replace(omitted, "");
+        bench.put("test.sp", &modified);
+        let output = bench.run(&["swcap", "test.sp", "--mode", "swcap"], 3);
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(err.contains("initial"), "omitted {omitted:?}, got {err}");
+        rejected(&modified, &["--mode", "swcap"], 3, "initial");
+    }
+}
+
+#[test]
 fn invalid_options_decks_and_unmodeled_devices_fail_closed() {
     let hard = contact(CONTACT);
     for (args, reason) in [
@@ -459,7 +480,17 @@ fn invalid_options_decks_and_unmodeled_devices_fail_closed() {
         ),
         (s.replace("Vcm mid 0 0.9", "Vcm mid 0 0.7"), "Vcm"),
         (s.replace("gmin=0", "gmin=1p"), "gmin=0"),
+        (s.replace("v(tap)=0.63", "v(tap)=0.9"), "initial voltage"),
+        (
+            s.replace("v(flying)=0.9", "v(flying)=0.4"),
+            "initial voltage",
+        ),
+        (s.replace("v(neg)=0.9", "v(neg)=0.4"), "initial voltage"),
         (s.replace("v(out)=0.9", "v(out)=0.4"), "initial voltage"),
+        (
+            s.replace("v(out)=0.9", "v(rail)=0.9"),
+            "unsupported initial",
+        ),
         (
             s.replace(".end", "Cextra out tap 5f\n.end"),
             "unexpected device",

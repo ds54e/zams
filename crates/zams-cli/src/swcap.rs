@@ -686,15 +686,23 @@ fn bind_stage(deck: &LoadedDeck, steps: usize) -> Result<Stage> {
     if !close(v_cm, vdd / 2.) {
         return Err("expected Vcm = Vdd/2".into());
     }
+    let mut missing = BTreeMap::from([(input, v_in), (cap, v_cm), (sum, v_cm), (out, v_cm)]);
     for (name, &value) in &deck.ic {
-        let expected = match circuit.node(name) {
-            Some(node) if node == input => v_in,
-            Some(node) if [cap, sum, out].contains(&node) => v_cm,
-            _ => return Err(format!("unsupported initial condition for {name}").into()),
-        };
+        let expected = circuit
+            .node(name)
+            .and_then(|node| missing.remove(&node))
+            .ok_or_else(|| format!("unsupported initial condition for {name}"))?;
         if !close(value, expected) {
             return Err(format!("expected initial voltage {expected} on {name}").into());
         }
+    }
+    if !missing.is_empty() {
+        let assignments = circuit
+            .named_nodes()
+            .filter_map(|(name, node)| missing.get(&node).map(|v| format!("v({name})={v}")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        return Err(format!("missing initial conditions (add .ic {assignments})").into());
     }
     let phi1 = clock(&mut parts, track, vdd, step, stop)?;
     let phi2 = clock(&mut parts, transfer, vdd, step, stop)?;
