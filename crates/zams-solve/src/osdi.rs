@@ -872,6 +872,33 @@ impl Circuit {
             .map(|(r, _)| Ok((r.build()?, self.core.gmin)))
     }
 
+    // Read the unassembled law from the replay arena at its current step
+    // origin. Restore private bytes and pending accepts even on probe failure.
+    pub(crate) fn probe_adjoint_osdi(
+        &self,
+        instance: usize,
+        x: &[f64],
+        time: f64,
+        flags: u32,
+        read: impl FnOnce(zams_osdi::InstanceEvalOutput<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let w = self.workspace.lock().unwrap();
+        let native = w.native.as_ref().ok_or_else(|| error("no OSDI instances"))?;
+        let mut pool = native.pool.lock().unwrap();
+        let arena = pool
+            .devices
+            .get_mut(instance)
+            .ok_or_else(|| error("missing OSDI probe instance"))?;
+        let saved = arena.snapshot();
+        let rows = self.core.layouts[instance].rows();
+        let result = arena
+            .eval_dae_mapped(x, rows, time, flags, self.core.gmin, true)
+            .map_err(native_error)
+            .and_then(read);
+        pool.restore(&[(instance, saved)])?;
+        result
+    }
+
     pub(crate) fn adjoint_osdi_pairs(
         &self,
         p: &crate::adjoint::ScopedParam,

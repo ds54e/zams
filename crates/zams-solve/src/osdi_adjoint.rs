@@ -7,6 +7,11 @@
 //! regenerating a discarded prefix. Only the current window needs matrices
 //! and local parameter partials.
 //!
+//! For a fixed grid and scalar objective, "O(1) linear solves" in the
+//! parameter count means one reverse sweep with one transpose solve per
+//! implicit stage and one for DC. Local stencil evaluations scale with the
+//! number of OSDI parameters. Checkpoint replay adds forward work.
+//!
 //! Limiter scratch may depend on voltage. Physical memory coupled to voltage
 //! must be represented by MNA unknowns. Opaque voltage-dependent updates have
 //! no state Jacobian in OSDI and cannot be differentiated by this interface.
@@ -27,8 +32,9 @@ const DC: u32 = ANALYSIS_DC | ANALYSIS_STATIC;
 /// Recording policy for one scalar objective.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Options<'a> {
-    /// None records a full tape. With B slots, retain at most B checkpoints
-    /// and one window of B accepted steps, plus scalar grid metadata.
+    /// `None` and [CheckpointSchedule::single_sweep] record a full tape
+    /// without replay. [CheckpointSchedule::new] with B slots retains at most
+    /// B checkpoints and one window of B steps, plus scalar grid metadata.
     pub schedule: Option<CheckpointSchedule>,
     /// Indices of audited OSDI accept callbacks whose history depends only
     /// on time, parameters and prior such history. An undeclared callback
@@ -171,15 +177,33 @@ impl Lane {
         })
     }
 
-    fn eval(&mut self, b: Bias<'_>, flags: u32) -> Result<Law> {
+    fn eval(&mut self, b: Bias<'_>, flags: u32, probe: Option<&Circuit>) -> Result<Law> {
         let out = self
             .arena
             .eval_dae_mapped(b.x, &self.rows, b.time, flags, self.gmin, true)
             .map_err(native_error)?;
+        // An accept callback can change the next law without registering
+        // any state. Compare all four local arrays before accepting or
+        // contracting the stencil, while both Jacobians are still borrowed.
+        if let Some(circuit) = probe {
+            circuit.probe_adjoint_osdi(self.instance, b.x, b.time, flags, |actual| {
+                if !same(out.f, actual.f)
+                    || !same(out.q, actual.q)
+                    || !same(out.jr, actual.jr)
+                    || !same(out.jq, actual.jq)
+                {
+                    return Err(error(format!(
+                        "OSDI shadow state diverged from simulator at instance {}, t={}",
+                        self.instance, b.time
+                    )));
+                }
+                Ok(())
+            })?;
+        }
         Law::read(out, self.instance, b.time)
     }
 
-    fn advance(&mut self, b: Bias<'_>) -> Result<()> {
+    fn advance(&mut self, b: Bias<'_>, probe: Option<&Circuit>) -> Result<()> {
         self.arena
             .set_transient_origin(b.origin)
             .map_err(native_error)?;
@@ -188,9 +212,9 @@ impl Lane {
         let limited = b
             .origin
             .is_some()
-            .then(|| self.eval(b, b.flags | ENABLE_LIM))
+            .then(|| self.eval(b, b.flags | ENABLE_LIM, None))
             .transpose()?;
-        self.law = self.eval(b, b.flags)?;
+        self.law = self.eval(b, b.flags, probe)?;
         if limited.is_some_and(|l| l.digest != self.law.digest) {
             return Err(error(format!(
                 "OSDI limiting changed the law at instance {}, t={}",
@@ -347,8 +371,10 @@ impl Bank {
         Ok(())
     }
 
-    fn advance(&mut self, b: Bias<'_>, digest: &mut u64) -> Result<Partials> {
-        parallel(&mut self.lanes, self.workers, 1, |_, lane| lane.advance(b))?;
+    fn advance(&mut self, circuit: &Circuit, b: Bias<'_>, digest: &mut u64) -> Result<Partials> {
+        parallel(&mut self.lanes, self.workers, 1, |i, lane| {
+            lane.advance(b, (i < self.devices).then_some(circuit))
+        })?;
         for l in &self.lanes[..self.devices] {
             word(digest, l.law.digest);
             numbers(digest, l.arena.state_slice());
@@ -384,7 +410,7 @@ struct Stage {
 impl Stage {
     fn sample(circuit: &Circuit, bank: &mut Bank, b: Bias<'_>, digest: &mut u64) -> Result<Self> {
         let x = b.x.clone();
-        let partials = bank.advance(b, digest)?;
+        let partials = bank.advance(circuit, b, digest)?;
         let (g, c) = if b.flags == DC {
             circuit.jacobians(b.time, &x)?
         } else {
@@ -421,6 +447,7 @@ struct Frame {
 
 #[derive(Clone, Copy)]
 struct Record {
+    prior: Option<f64>,
     start: f64,
     end: f64,
     method: Method,
@@ -532,6 +559,7 @@ impl Recorder {
         }
         Ok((
             Record {
+                prior,
                 start: step.start,
                 end: step.end,
                 method: step.method,
@@ -645,6 +673,12 @@ impl Reverse<'_> {
                     let prev = i
                         .checked_sub(1)
                         .ok_or_else(|| error("missing Gear history"))?;
+                    if r.prior.map(f64::to_bits) != Some(grid[prev].start.to_bits()) {
+                        return Err(error(format!(
+                            "Gear2 charge history mismatch at step {i}, t={}",
+                            r.end
+                        )));
+                    }
                     crate::integrate::gear_coefficients(h, r.start - grid[prev].start)
                 }
             };
@@ -769,6 +803,24 @@ struct Tape {
 }
 
 impl Tape {
+    fn width(schedule: Option<CheckpointSchedule>) -> Result<usize> {
+        let Some(schedule) = schedule else {
+            return Ok(usize::MAX);
+        };
+        let slots = schedule.max_checkpoints();
+        // The schedule exposes its budget but keeps the mode private.
+        // Compare both constructors in this build without parsing field
+        // names or assuming a layout. Reject an ambiguous representation.
+        let selected = format!("{schedule:?}");
+        let bounded = format!("{:?}", CheckpointSchedule::new(slots)?);
+        let direct = format!("{:?}", CheckpointSchedule::single_sweep(slots)?);
+        match (selected == bounded, selected == direct) {
+            (true, false) => Ok(slots),
+            (false, true) => Ok(usize::MAX),
+            _ => Err(error("ambiguous OSDI adjoint checkpoint schedule")),
+        }
+    }
+
     fn record(
         &mut self,
         recorder: &mut Recorder,
@@ -843,7 +895,8 @@ impl Tape {
                     let (r, frame) = recorder.step(replay, None)?;
                     sweep.result.replayed_steps += 1;
                     let original = self.grid[i];
-                    if r.start.to_bits() != original.start.to_bits()
+                    if r.prior.map(f64::to_bits) != original.prior.map(f64::to_bits)
+                        || r.start.to_bits() != original.start.to_bits()
                         || r.end.to_bits() != original.end.to_bits()
                         || r.method != original.method
                         || r.digest != original.digest
@@ -881,6 +934,7 @@ impl Tape {
 /// active limiters, opaque iteration history and delay laws are rejected.
 /// Uses the solver's exact replay policy (bypass off and chord depth one).
 /// The final accepted simulator state remains available after the sweep.
+/// A mid-run error leaves `sim` advanced to its last accepted forward point.
 pub fn transient_sensitivity(
     sim: &mut Simulator,
     stop: f64,
@@ -919,6 +973,7 @@ pub fn transient_sensitivity(
         ));
     }
     let n = sim.x.len();
+    let width = Tape::width(options.schedule)?;
     let mut objective = Measurement::new(objective, sim.time, stop, n)?;
     let (bank, gradients) = Bank::new(sim, params, options.bias_independent_accept)?;
     sim.prepare_adjoint_replay()?;
@@ -943,9 +998,7 @@ pub fn transient_sensitivity(
         grid: Vec::new(),
         marks: Vec::new(),
         window: Vec::new(),
-        width: options
-            .schedule
-            .map_or(usize::MAX, CheckpointSchedule::max_checkpoints),
+        width,
     };
     tape.record(&mut recorder, sim, &mut objective, &mut result)?;
     let mut sweep = Reverse {
@@ -1223,6 +1276,45 @@ mod tests {
     }
 
     #[test]
+    fn extra_shadow_accept_diverges_without_registered_states() -> Result<()> {
+        let (mut sim, _) = circuit(BASE, 1, Method::TrBdf2)?;
+        let (bank, _) = Bank::new(&sim, &parameters(), &[1])?;
+        sim.prepare_adjoint_replay()?;
+        let mut recorder = Recorder {
+            bank,
+            workspace: None,
+            stop: STOP,
+        };
+        let mut digest = FNV_OFFSET;
+        recorder.initial(&sim, &mut digest)?;
+
+        // Only step400's nominal shadow accepts this extra endpoint. Its
+        // hidden counter changes even though both state slices stay empty.
+        let h = sim.config.initial_step;
+        let shadow = &mut recorder.bank.lanes[1];
+        shadow.advance(
+            Bias {
+                time: h,
+                x: &sim.x,
+                flags: ANALYSIS_TRAN,
+                origin: Some(sim.time),
+                commit: true,
+            },
+            None,
+        )?;
+        assert!(shadow.arena.state_slice().is_empty());
+        assert!(sim.accepted_osdi_states(1).unwrap().is_empty());
+        let err = recorder.step(&mut sim, None).err().unwrap();
+        let expected = format!(
+            "shadow state diverged from simulator at instance 1, t={}",
+            GAMMA * h
+        );
+        assert!(err.to_string().contains(&expected), "{err}");
+        assert_eq!(sim.time, h);
+        Ok(())
+    }
+
+    #[test]
     fn rejects_undeclared_history_discrete_axes_and_limiter_transitions() -> Result<()> {
         let (mut sim, d) = circuit(BASE, 1, Method::BackwardEuler)?;
         let output = TransientObjective::Terminal(d);
@@ -1265,7 +1357,7 @@ mod tests {
             commit: true,
         };
         let mut digest = FNV_OFFSET;
-        let err = bank.advance(trial, &mut digest).unwrap_err();
+        let err = bank.advance(&sim.circuit, trial, &mut digest).unwrap_err();
         assert!(err.to_string().contains("limiting transition"), "{err}");
         Ok(())
     }
@@ -1311,6 +1403,12 @@ mod tests {
             Ok(result)
         };
         let tape = run(None)?;
+        let direct = run(Some(CheckpointSchedule::single_sweep(1)?))?;
+        compare(&tape, &direct);
+        assert_eq!(direct.reverse_sweeps, 1);
+        assert_eq!(direct.replayed_steps, 0);
+        assert_eq!(direct.peak_checkpoints, 0);
+        assert_eq!(direct.peak_buffered_steps, direct.forward_steps);
         let one = run(Some(CheckpointSchedule::new(1)?))?;
         compare(&tape, &one);
         assert_eq!(one.peak_checkpoints, 1);
