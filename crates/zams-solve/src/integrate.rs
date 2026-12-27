@@ -7760,6 +7760,11 @@ impl Simulator {
             // right limit for a jump and publish the post-accept snapshot.
             let endpoint = post.as_mut().map_or(&mut sample, |(accepted, _)| accepted);
             endpoint.circuit.native_accept(end, &mut endpoint.native)?;
+            endpoint.circuit.accept_dormancy(
+                &self.x,
+                &endpoint.x,
+                endpoint.truncation.as_deref(),
+            )?;
             fallbacks.accept();
             let native_corner = endpoint.circuit.native_events()
                 && endpoint

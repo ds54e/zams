@@ -17,6 +17,7 @@ Zams circuit and mixed-signal simulator
 Run zams yield --help (alias zams six-sigma) for rare-event SPICE yield checks.
 Run zams fork --help for checkpoint sweeps, cold verification and clocked SAR windows.
 Run zams pss --poincare [--power-breakdown] --help for event shooting and cycle energy.
+  --preset cx|ax|mx|vx  Select transient settings (vx enables OSDI dormancy)
   --accuracy fast  Loose SPICE-class charge floor (chgtol=1e-14, trtol=7 on cx/ax, not for timing signoff)
   --json         Emit one zams.result/2 document, except during an RPC session
   -h, --help     Show help
@@ -162,7 +163,7 @@ With .option savecurrents, named branch currents supplement default or requested
   --osdi-dir DIR       Select the OpenVAF / ngspice toolchain bundle
   --method METHOD      Override the transient method (trap, gear, be, trbdf2)
   --reltol VALUE       Override the relative tolerance for Newton and transient LTE
-  --accuracy fast      SPICE-class loose charge floor (chgtol=1e-14, trtol=7 on cx/ax; ignored on mx).
+  --accuracy fast      SPICE-class loose charge floor (chgtol=1e-14, trtol=7 on cx/ax, ignored on mx/vx).
                        Not for timing signoff or sub-10 fF nodes where edges can shift by tens of ps.
                        Explicit .options chgtol and trtol take precedence.
   --errpreset PRESET   Override .option errpreset (liberal 4x, moderate 1x, conservative 0.25x LTE budget)
@@ -198,8 +199,8 @@ With .option savecurrents, named branch currents supplement default or requested
 Native model paths in the deck and on the command line must point to trusted libraries.
 
 Transient solver options (omit on|off to enable a switch)
-  --preset cx|ax|mx        Explicit presets prune unobserved
-                           zero-current floating capacitor stubs. ax and mx also
+  --preset cx|ax|mx|vx     Explicit presets prune unobserved
+                           zero-current floating capacitor stubs. ax, mx and vx also
                            fold parallel devices and enable reduced Newton.
                            Explicit cx and ax default to TRAL off.
                            mx selects SpiceTrap, liberal LTE, reltol at least
@@ -210,6 +211,9 @@ Transient solver options (omit on|off to enable a switch)
                            planar BSIM4. Native bypass on SKY130 or mixed OSDI
                            banks disables it. Chord depth is 2 with bsim4_ecl
                            devices and 1 otherwise.
+                           vx uses mx time and RC settings with solver-managed
+                           OSDI dormancy. Requires --reduced-newton on and --tral off.
+                           Excludes noise, checkpoints and clock windows.
                            Explicit command-line flags take precedence.
   --sparse-lu-mode cross-stage|full|stale-lu-gmres
                            Select the sparse Newton policy after --preset.
@@ -224,13 +228,13 @@ Transient solver options (omit on|off to enable a switch)
                            auto-pex uses it only if it reduces symbolic fill
                            by more than 10% compared with AMD. JSON reports
                            the requested policy for auto-pex and nd.
-  --rc-fmax HZ             Apply TICER at a positive band edge (off unless mx)
+  --rc-fmax HZ             Apply TICER at a positive band edge (off unless mx or vx)
   --condense [on|off]      Condense linear RC chains and eligible device rows (default off)
   --reduced-newton [on|off|auto] Reduce passive and private rows and reuse factors on residual-only passes
-                           (default off, ax/mx on). auto enables it for large passive networks.
+                           (default off, ax/mx/vx on). auto enables it for large passive networks.
   --step-ladder [on|off|sqrt2] Round adaptive steps (defaults to --reduced-newton).
                            on uses eight levels per octave, sqrt2 uses two with delayed growth.
-  --chord-depth N          Reuse the Newton tangent for 1 to 4 chord updates (default 1, ax 3, mx as above)
+  --chord-depth N          Reuse the Newton tangent for 1 to 4 chord updates (default 1, ax 3, mx/vx as above)
   --tral [on|off]          Enable transient device latency (mx radius 250 uV).
                            With no preset, TRAL defaults to on where supported.
   --tral-certify [on|off]  Check residuals and charge defects (requires TRAL).

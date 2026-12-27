@@ -4,7 +4,7 @@
 #endif
 #define N 4
 #define T 4
-#ifdef BSIM3_CHARGE
+#if defined(BSIM3_CHARGE) || defined(VX_CHARGE)
 #define HAS_CHARGE 1
 #else
 #define HAS_CHARGE 0
@@ -16,6 +16,11 @@
 #define STATES 0
 #define BOUND X
 #include "device.h"
+
+#ifdef VX_CHARGE
+MOCK_EXPORT uint32_t ZAMS_OSDI_STATELESS_INSTANCE = 1;
+MOCK_EXPORT uint32_t ZAMS_OSDI_TIME_INDEPENDENT_STAMP = 1;
+#endif
 
 static char *node_names[] = {"d", "g", "s", "b"};
 static OsdiParamOpvar params[] = {
@@ -55,6 +60,11 @@ static uint32_t evaluate(Instance *i, Model *m, OsdiSimInfo *s) {
     (void)m;
     i->op = s->prev_solve[i->mapping[0]] - s->prev_solve[i->mapping[2]];
     branch(i->f, i->g, 0, 2, i->op, 1.);
+#ifdef VX_CHARGE
+    // Smooth MOS capacitor with a nonlinear gate-to-bulk charge in fC.
+    double v = s->prev_solve[i->mapping[1]] - s->prev_solve[i->mapping[3]];
+    branch(i->q, i->c, 1, 3, 1e-15 * v * (4. + v*v), 1e-15 * (4. + 3.*v*v));
+#endif
 #ifdef BSIM3_CHARGE
     // Analytic probe of BSIM3 qualification at the Vbs = 0 branch change.
     // Q is continuous, but its slope at equality belongs to the forward side.

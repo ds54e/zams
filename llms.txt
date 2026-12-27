@@ -48,7 +48,7 @@ Without a clone, resolve relative paths under https://raw.githubusercontent.com/
 - Use `yield` (alias `six-sigma`) for rare events and `fork campaign|tree|zoom` to branch from checkpoints. For RC reduction, `rom` and `reduce` are aliases for `pdk rc`.
 - Use [`fom` to rank parameter sensitivities for analog figures of merit](docs/cli.md#analog-figures-of-merit). Run `zams fom --help` for the five modes and their deck requirements.
 - `sens --design PARAM --analysis ac --source Vin --start 1meg` accepts the source name. Set the AC drive in the deck.
-- [Transient presets](docs/cli.md#presets-and-accuracy) by accuracy are `cx > ax > mx` (reference, timing, fast). Omitting `--preset` keeps device latency on where supported.
+- [Transient presets](docs/cli.md#presets-and-accuracy) by accuracy are `cx > ax > mx` (reference, timing, fast). The opt-in `vx` uses mx time and RC settings with OSDI dormancy. Omitting `--preset` keeps device latency on where supported.
 - `zams <deck>` and `sim` default to `--threads 1`. Sweep and analysis commands such as `dc`, `ac` and `noise` default to 20 workers. In `sim`, ngspice `.control` hints like `set num_threads=4` leave the CLI budget unchanged.
 - Use `mismatch dc`, `pdk compile`, `pdk rc`, `pdk check-bin`, `wave four`, `wave fft`, `wave soa`, `dc --gm-id`, `sim --soa`, `pss --pac` or `pss --pnoise`. Use `study sim|pss|mc` for corners and campaigns.
 - Run `zams deck.sp` with `--json` for measurements or `-o out.zwf`, `-o out.fst`, `-o out.raw` or `-o out.npy` for waves. Exit codes are 0 success, 1 failed check, 2 usage, 3 input, 4 execution, 5 inconclusive or unresolved, 6 publication.

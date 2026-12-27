@@ -81,6 +81,17 @@ use zams_solve::SpiceDeck;
 #[cfg(feature = "embedded")]
 pub use batch_plan::embedded;
 
+// A positional deck with an explicit transient preset uses the same
+// parser, output validation and publication rules as sim --netlist.
+fn transient_preset_alias(args: &mut Vec<String>) {
+    let Some(i) = args.iter().position(|a| a != "--json") else {
+        return;
+    };
+    if batch_plan::deck_name(&args[i]) && args[i + 1..].iter().any(|a| a == "--preset") {
+        args.splice(i..i, ["sim".into(), "--netlist".into()]);
+    }
+}
+
 fn run(writer: &mut Option<ReservedStdout>) -> Result<ExitCode> {
     let mut args = env_compat::arguments().map_err(|message| {
         // Empty operands are rejected before the command parser sees them.
@@ -122,6 +133,7 @@ fn run(writer: &mut Option<ReservedStdout>) -> Result<ExitCode> {
         det_cert::run(args)?;
         return Ok(ExitCode::SUCCESS);
     }
+    transient_preset_alias(&mut args);
     machine::prepare(&mut args)?;
     if let [cmd, path, digest, options @ ..] = args.as_slice() {
         if cmd == "__osdi-probe" && (options.is_empty() || options == ["--text"]) {
@@ -442,10 +454,11 @@ fn orbit_diagnostic(message: &str) -> Option<(&'static str, &'static str)> {
     allow(dead_code, reason = "only the executable enters main")
 )]
 fn main() -> ExitCode {
-    let args: Vec<_> = env::args_os()
+    let mut args: Vec<_> = env::args_os()
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
+    transient_preset_alias(&mut args);
     let (json, sim_csv) = machine::presentation_mode(&args);
     let (files, reports) = if personality::detected()
         || analysis::passive_step::handles(&args)

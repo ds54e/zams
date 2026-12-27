@@ -579,7 +579,7 @@ impl Lane<'_> {
 }
 
 impl Worker<'_> {
-    // With no synthetic lanes, consume V1's borrowed outputs at emission.
+    // Consume V1's borrowed outputs and VX predictions at emission.
     // A private pivot failure must still let later callbacks run because
     // a fatal model error takes precedence over a Newton retry.
     #[inline(never)]
@@ -595,105 +595,116 @@ impl Worker<'_> {
         lane_bits: &mut [u32; REDUCED_CHUNK],
         strict: &mut [Option<StrictDevice>],
         history: Option<&mut ProbeBatch>,
+        vx: Option<&mut [vx::Lane]>,
+        hits: &mut u64,
         dst: &mut [ReducedOutput],
         jac: &mut [DeviceSlopes],
         summary: &mut ReducedSummary,
     ) -> Result<()> {
-        if let Some(history) = history {
-            for (j, arena) in batch.iter().enumerate() {
-                history.miss(j, arena);
-            }
-        }
         let ops = self.ops;
         let binding = |j: usize| ops[j].binding();
         let jacobian = request.need_jacobian;
         let bypass = request.flags & (abi::EVAL_BYPASS_AX | abi::EVAL_BYPASS_MX) != 0;
         let mut assembly = Ok(());
-        OsdiArena::eval_batch_with_bits(
-            batch.iter_mut().enumerate(),
-            request.x,
-            binding,
-            step.t,
-            request.flags,
-            step.gmin,
-            request.mapped_stamp(),
-            |j, out, bits| {
-                lane_bits[j] = bits;
-                let slot = &mut dst[j];
-                let native = jacobian && bypass && !out.limited;
-                let bits = if native
-                    && slot.native_jac
-                    && same_reference
-                    && slot.last_k_bits == step.k.to_bits()
-                {
-                    bits
-                } else {
-                    0
-                };
-                if jacobian {
-                    slot.native_jac = native;
-                    slot.cache = None;
-                } else if let Some(cache) = slot.cache.as_mut().filter(|c| c.anchor.is_none()) {
-                    cache.rhs.clear();
-                    cache.reuse = Reuse::Matrix;
-                } else {
-                    slot.cache = None;
-                }
-                slot.limited = out.limited;
-                slot.bound_step = out.bound_step;
-                let value = ReducedValues::Active(out);
-                if assembly.is_ok() {
-                    // The packed pass already validated every 5x5 block.
-                    let b = private[j].as_ref().unwrap();
-                    let zero_rc = passives.zero_rc & (1 << j) != 0;
-                    let block = PrivateMatrix {
-                        x: b.x,
-                        sources: b.sources,
-                        zero_rc,
-                        rc: if zero_rc {
-                            &[0.; 25]
-                        } else {
-                            &passives.combined.as_chunks::<25>().0[j]
-                        },
-                        stamps: &[],
-                        revision: passives.revision,
-                    };
-                    assembly = self
-                        .assemble(
-                            j,
-                            &block,
-                            &[],
-                            step.k,
-                            &value,
-                            slot,
-                            &mut jac[j],
-                            bits,
-                            jacobian,
-                        )
-                        .map(|frozen| {
-                            if jacobian && frozen {
-                                summary.frozen_mask |= 1 << j;
-                            }
-                        });
-                }
-                summary.include(slot);
-                if let (Some(Some(device)), ReducedValues::Active(out)) =
-                    (strict.get_mut(j), &value)
-                {
-                    if !jacobian {
-                        device.invalidate_tangent();
+        let mut emit = |j: usize,
+                        out: zams_osdi::InstanceEvalOutput<'_>,
+                        bits,
+                        stamp: vx::Stamp| {
+            lane_bits[j] = bits;
+            let slot = &mut dst[j];
+            let native =
+                jacobian && bypass && !out.limited && matches!(stamp, vx::Stamp::Native(_));
+            let bits = if jacobian && stamp.record(slot) && slot.last_k_bits == step.k.to_bits() {
+                abi::RET_UNCHANGED_JAC
+            } else if native
+                && slot.native_jac
+                && same_reference
+                && slot.last_k_bits == step.k.to_bits()
+            {
+                bits
+            } else {
+                0
+            };
+            if jacobian {
+                slot.native_jac = native;
+                slot.cache = None;
+            } else if let Some(cache) = slot.cache.as_mut().filter(|c| c.anchor.is_none()) {
+                cache.rhs.clear();
+                cache.reuse = Reuse::Matrix;
+            } else {
+                slot.cache = None;
+            }
+            slot.limited = out.limited;
+            slot.bound_step = out.bound_step;
+            let value = ReducedValues::Active(out);
+            if assembly.is_ok() {
+                // The packed pass already validated every 5x5 block.
+                let b = private[j].as_ref().unwrap();
+                let zero_rc = passives.zero_rc & (1 << j) != 0;
+                let block = PrivateMatrix {
+                    x: b.x,
+                    sources: b.sources,
+                    zero_rc,
+                    rc: if zero_rc {
+                        &[0.; 25]
                     } else {
-                        let pins = binding(j).iter().map(|&r| request.x[r as usize]);
-                        if assembly.is_ok() {
-                            device.capture_checked(pins, out, slot.limit_correction);
-                        } else {
-                            device.capture(pins, out);
+                        &passives.combined.as_chunks::<25>().0[j]
+                    },
+                    stamps: &[],
+                    revision: passives.revision,
+                };
+                assembly = self
+                    .assemble(
+                        j,
+                        &block,
+                        &[],
+                        step.k,
+                        &value,
+                        slot,
+                        &mut jac[j],
+                        bits,
+                        jacobian,
+                    )
+                    .map(|frozen| {
+                        if jacobian && frozen {
+                            summary.frozen_mask |= 1 << j;
                         }
+                    });
+            }
+            summary.include(slot);
+            if let (Some(Some(device)), ReducedValues::Active(out)) = (strict.get_mut(j), &value) {
+                if !jacobian {
+                    device.invalidate_tangent();
+                } else {
+                    let pins = binding(j).iter().map(|&r| request.x[r as usize]);
+                    if assembly.is_ok() {
+                        device.capture_checked(pins, out, slot.limit_correction);
+                    } else {
+                        device.capture(pins, out);
                     }
                 }
-            },
-        )
-        .map_err(native_error)?;
+            }
+        };
+        if let Some(lanes) = vx {
+            (*hits, summary.wakes) = vx::evaluate(lanes, batch, request, binding, history, emit)?;
+        } else {
+            if let Some(history) = history {
+                for (j, arena) in batch.iter().enumerate() {
+                    history.miss(j, arena);
+                }
+            }
+            OsdiArena::eval_batch_with_bits(
+                batch.iter_mut().enumerate(),
+                request.x,
+                binding,
+                step.t,
+                request.flags,
+                step.gmin,
+                request.mapped_stamp(),
+                |j, out, bits| emit(j, out, bits, vx::Stamp::Native(0)),
+            )
+            .map_err(native_error)?;
+        }
         assembly
     }
 }

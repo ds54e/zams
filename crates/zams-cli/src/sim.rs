@@ -108,7 +108,7 @@ With .option savecurrents, named branch currents supplement default or requested
   --osdi-dir DIR       Select the OpenVAF / ngspice toolchain bundle
   --method METHOD      Override the transient method (trap, gear, be, trbdf2)
   --reltol VALUE       Override the relative tolerance for Newton and transient LTE
-  --accuracy fast      SPICE-class loose charge floor (chgtol=1e-14, trtol=7 on cx/ax; ignored on mx).
+  --accuracy fast      SPICE-class loose charge floor (chgtol=1e-14, trtol=7 on cx/ax, ignored on mx/vx).
                        Not for timing signoff or sub-10 fF nodes where edges can shift by tens of ps.
                        Explicit .options chgtol and trtol take precedence.
   --errpreset PRESET   Override .option errpreset (liberal 4x, moderate 1x, conservative 0.25x LTE budget)
@@ -144,8 +144,8 @@ With .option savecurrents, named branch currents supplement default or requested
 Native model paths in the deck and on the command line must point to trusted libraries.
 
 Transient solver options (omit on|off to enable a switch)
-  --preset cx|ax|mx        Explicit presets prune unobserved
-                           zero-current floating capacitor stubs. ax and mx also
+  --preset cx|ax|mx|vx     Explicit presets prune unobserved
+                           zero-current floating capacitor stubs. ax, mx and vx also
                            fold parallel devices and enable reduced Newton.
                            Explicit cx and ax default to TRAL off.
                            mx selects SpiceTrap, liberal LTE, reltol at least
@@ -156,6 +156,9 @@ Transient solver options (omit on|off to enable a switch)
                            planar BSIM4. Native bypass on SKY130 or mixed OSDI
                            banks disables it. Chord depth is 2 with bsim4_ecl
                            devices and 1 otherwise.
+                           vx uses mx time and RC settings with solver-managed
+                           OSDI dormancy. Requires --reduced-newton on and --tral off.
+                           Excludes noise, checkpoints and clock windows.
                            Explicit command-line flags take precedence.
   --sparse-lu-mode cross-stage|full|stale-lu-gmres
                            Select the sparse Newton policy after --preset.
@@ -170,13 +173,13 @@ Transient solver options (omit on|off to enable a switch)
                            auto-pex uses it only if it reduces symbolic fill
                            by more than 10% compared with AMD. JSON reports
                            the requested policy for auto-pex and nd.
-  --rc-fmax HZ             Apply TICER at a positive band edge (off unless mx)
+  --rc-fmax HZ             Apply TICER at a positive band edge (off unless mx or vx)
   --condense [on|off]      Condense linear RC chains and eligible device rows (default off)
   --reduced-newton [on|off|auto] Reduce passive and private rows and reuse factors on residual-only passes
-                           (default off, ax/mx on). auto enables it for large passive networks.
+                           (default off, ax/mx/vx on). auto enables it for large passive networks.
   --step-ladder [on|off|sqrt2] Round adaptive steps (defaults to --reduced-newton).
                            on uses eight levels per octave, sqrt2 uses two with delayed growth.
-  --chord-depth N          Reuse the Newton tangent for 1 to 4 chord updates (default 1, ax 3, mx as above)
+  --chord-depth N          Reuse the Newton tangent for 1 to 4 chord updates (default 1, ax 3, mx/vx as above)
   --tral [on|off]          Enable transient device latency (mx radius 250 uV).
                            With no preset, TRAL defaults to on where supported.
   --tral-certify [on|off]  Check residuals and charge defects (requires TRAL).
@@ -339,6 +342,7 @@ enum Preset {
     Cx,
     Ax,
     Mx,
+    Vx,
 }
 
 pub(super) fn configure_accuracy(
@@ -387,11 +391,15 @@ pub(super) fn configure_accuracy(
 }
 
 impl Preset {
+    fn mx_defaults(self) -> bool {
+        matches!(self, Self::Mx | Self::Vx)
+    }
+
     fn v_bypass(self) -> f64 {
         match self {
             Self::Cx => 0.,
             Self::Ax => 1e-6,
-            Self::Mx => 1e-4,
+            Self::Mx | Self::Vx => 1e-4,
         }
     }
 
@@ -403,7 +411,7 @@ impl Preset {
         // Request the native batch threshold before building the circuit.
         // Leave cx's exact default and checkpoint options untouched. The
         // independent TRAL radius and Newton tolerances are not substitutes.
-        if self != Self::Cx {
+        if self.v_bypass() != 0. {
             deck.options
                 .insert("v_bypass".into(), format!("{:e}", self.v_bypass()));
         }
@@ -418,7 +426,7 @@ impl Preset {
                 deck.options.insert(key.into(), value.clone());
             }
         }
-        if self == Self::Mx && !flags.contains_key("--reltol") {
+        if self.mx_defaults() && !flags.contains_key("--reltol") {
             let rtol = deck.transient_config()?.rtol;
             if !rtol.is_finite() || rtol <= 0. {
                 return Err("invalid Newton tolerance".into());
@@ -461,9 +469,33 @@ fn apply_preset(
         None | Some("cx") => Preset::Cx,
         Some("ax") => Preset::Ax,
         Some("mx") => Preset::Mx,
-        _ => return Err("--preset requires cx, ax or mx".into()),
+        Some("vx") => Preset::Vx,
+        _ => return Err("--preset requires cx, ax, mx or vx".into()),
     };
-    let mx = preset == Preset::Mx;
+    if preset == Preset::Vx {
+        for key in [
+            "--restart",
+            "--save-state",
+            "--incremental",
+            "--noise-fmax",
+            "--noise-seed",
+            "--noise-flicker",
+            "--noise-scale",
+        ] {
+            if flags.contains_key(key) {
+                return Err(format!("--preset vx is incompatible with {key}").into());
+            }
+        }
+        if crate::on_off(flags, "--tral")? == Some(true)
+            || crate::on_off(flags, "--tral-certify")? == Some(true)
+        {
+            return Err("--preset vx requires --tral off".into());
+        }
+        if flags.contains_key("--reduced-newton") && reduced_mode(flags)? != ReducedMode::On {
+            return Err("--preset vx requires --reduced-newton on".into());
+        }
+    }
+    let mx = preset.mx_defaults();
     let mut tral = TralConfig::default();
     if preset != Preset::Cx {
         if mx {
@@ -1513,6 +1545,22 @@ fn run_with_output(
         }
     }
     let (solver_env, _) = check_solver_environment()?;
+    if flags.get("--preset").is_some_and(|p| p == "vx") {
+        if clock_period.is_some()
+            || ["--fixed-clock", "--actimes", "--stbtimes"]
+                .iter()
+                .any(|k| flags.contains_key(*k))
+        {
+            return Err(
+                "--preset vx requires a serial transient without clock windows or snapshots".into(),
+            );
+        }
+        if solver_env.osdi_bypass || solver_env.experimental_anchor {
+            return Err(
+                "--preset vx is incompatible with experimental bypass or anchor overrides".into(),
+            );
+        }
+    }
     if flags.contains_key("--fixed-clock") {
         if clock_period.is_some() {
             return Err("--fixed-clock cannot be combined with --clock-period".into());
@@ -1723,7 +1771,7 @@ fn run_with_output(
             || (crate::outcome::active() && !crate::outcome::report().csv_files.is_empty()));
     if let Some(mut options) = optimizations {
         options.prune_stubs = explicit_preset;
-        if preset == Preset::Mx {
+        if preset.mx_defaults() {
             // Lumping changes the circuit that auto inspects, so it needs
             // an explicit request.
             options.enable_mx_lumping(reduced_newton, profile);
@@ -1860,15 +1908,18 @@ fn run_with_output(
                 .info
                 .as_ref()
                 .is_some_and(|r| r.kind == crate::analysis::info::Kind::Captab)
-                && (preset == Preset::Mx || fmax.is_some())
+                && (preset.mx_defaults() || fmax.is_some())
             {
                 return Err("captab cannot use mx or --rc-fmax".into());
             }
             if let Some(bars) = &error_bars {
                 bars.check_names(&deck)?;
             }
+            if preset == Preset::Vx {
+                noise::reject_unsupported(&deck, "--preset vx")?;
+            }
             preset.configure_deck(&mut deck, &flags)?;
-            configure_accuracy(&mut deck, fast, preset == Preset::Mx)?;
+            configure_accuracy(&mut deck, fast, preset.mx_defaults())?;
             let assertion = crate::soa::assess(&deck, crate::soa::Scope::Point(point))?;
             let mut reduced_fmax = None;
             let stats = if optimize {
@@ -1982,7 +2033,7 @@ fn run_with_output(
                     bandwidth_warned = true;
                 }
             }
-            if preset == Preset::Mx {
+            if preset.mx_defaults() {
                 circuit.tighten_initial_dc();
             }
             if let Some(start) = build_start {
@@ -2094,6 +2145,7 @@ fn run_with_output(
                 Preset::Cx => zams_api::AdapterMode::Off,
                 Preset::Ax => zams_api::AdapterMode::Ax,
                 Preset::Mx => zams_api::AdapterMode::Mx,
+                Preset::Vx => zams_api::AdapterMode::Vx,
             })?;
             config.reduced_newton = reduced_mode.resolve(&circuit);
             circuit.set_reduced_preset(preset.configure_steps(&mut config, solver_env));
@@ -2129,18 +2181,19 @@ fn run_with_output(
                 config.step_ladder_policy = zams_solve::StepLadder::Sqrt2;
             }
             // Chord depth follows the assembled adapter independently of latency.
-            let bsim4_mx = preset == Preset::Mx
+            let bsim4_mx = preset.mx_defaults()
                 && (0..)
                     .map_while(|i| circuit.osdi_model_info(i))
                     .any(|model| model.name.eq_ignore_ascii_case("bsim4_ecl"));
             config.chord_depth =
                 chord_depth.unwrap_or(if bsim4_mx { 2 } else { config.chord_depth });
-            let adapter_bypass = bsim4_mx && uses_mx_bypass(&deck, &circuit)?;
+            let adapter_bypass =
+                preset == Preset::Mx && bsim4_mx && uses_mx_bypass(&deck, &circuit)?;
             let default_tral = supports_tral
                 && match preset {
                     // Preserve the implicit legacy default when no preset was requested.
                     Preset::Cx => !explicit_preset,
-                    Preset::Ax => false,
+                    Preset::Ax | Preset::Vx => false,
                     Preset::Mx => !adapter_bypass,
                 };
             config.tral = requested_tral
@@ -2166,7 +2219,7 @@ fn run_with_output(
                     let mut reference =
                         crate::analysis::info::reference(&flags, point, true, extracted)?;
                     preset.configure_deck(&mut reference, &flags)?;
-                    configure_accuracy(&mut reference, fast, preset == Preset::Mx)?;
+                    configure_accuracy(&mut reference, fast, preset.mx_defaults())?;
                     Ok(reference)
                 };
                 let full = (fold || pruned).then(|| load(true)).transpose()?;
@@ -2849,7 +2902,7 @@ fn run_with_output(
                 r.ring_repeat_same_row, r.ring_retry_h_ratio_sum / r.ring_gear_retries.max(1) as f64,
                 r.ring_retry_newton_iters, r.ring_retry_refactors, r.predicted_gear, r.ring_seeded,
             )?;
-                    if preset == Preset::Mx {
+                    if preset.mx_defaults() {
                         let [le1, to4, to16, to64, gt64] = r.ring_arrivals;
                         writeln!(io::stderr(),
                     "profile mx_crossings ring_arrival_le1={le1} ring_arrival_1_4={to4} ring_arrival_4_16={to16} ring_arrival_16_64={to64} ring_arrival_gt64={gt64} ring_soft_damps={}",
@@ -2900,7 +2953,7 @@ fn run_with_output(
                         // Native backends publish their own in_c_bypass_hits and
                         // in_c_cutoff_hits on the timing read when available.
                         let stats = sim.circuit.newton_timing();
-                        if preset != Preset::Cx {
+                        if preset.v_bypass() != 0. {
                             writeln!(
                                 io::stderr(),
                                 "profile requested_v_bypass={:e}",
@@ -2908,6 +2961,14 @@ fn run_with_output(
                             )?;
                         }
                         let latency = sim.tral_stats();
+                        if preset == Preset::Vx {
+                            writeln!(
+                                io::stderr(),
+                                "profile vx dormant_evals={} wake_events={}",
+                                latency.latent_hits,
+                                latency.wake_events
+                            )?;
+                        }
                         let reduced = if sim.config.reduced_newton {
                             " reduced_newton=true"
                         } else {
@@ -4263,7 +4324,12 @@ mod tests {
             "bypass\nR1 a 0 1k\n.option reltol=1e-4\n.tran 10p 1u\n.end\n",
             None,
         )?;
-        for (preset, expected) in [(Preset::Cx, 0.), (Preset::Ax, 1e-6), (Preset::Mx, 1e-4)] {
+        for (preset, expected) in [
+            (Preset::Cx, 0.),
+            (Preset::Ax, 1e-6),
+            (Preset::Mx, 1e-4),
+            (Preset::Vx, 1e-4),
+        ] {
             let mut deck = original.clone();
             preset.configure_deck(&mut deck, &Default::default())?;
             if preset == Preset::Cx {
@@ -4275,7 +4341,7 @@ mod tests {
                 .map(|s| s.parse::<f64>())
                 .transpose()?;
             assert_eq!(requested.unwrap_or(0.), expected);
-            let rtol = if preset == Preset::Mx { 2.5e-4 } else { 1e-4 };
+            let rtol = if preset.mx_defaults() { 2.5e-4 } else { 1e-4 };
             assert_eq!(deck.transient_config()?.rtol, rtol);
         }
         Ok(())

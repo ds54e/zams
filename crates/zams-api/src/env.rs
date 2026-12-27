@@ -40,6 +40,8 @@ pub enum AdapterMode {
     Off,
     Ax,
     Mx,
+    /// Solver-managed transient dormancy with split current and charge stamps.
+    Vx,
 }
 
 /// Bind the process inputs and the policies actually negotiated with OSDI.
@@ -92,6 +94,7 @@ impl SolverPolicy {
                 AdapterMode::Off => 0,
                 AdapterMode::Ax => 1,
                 AdapterMode::Mx => 2,
+                AdapterMode::Vx => 3,
             },
         ] {
             word(bits);
