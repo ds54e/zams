@@ -65,6 +65,7 @@ mod fingerprint;
 pub mod floquet;
 mod guard;
 pub mod high_sigma;
+pub mod high_sigma_ais;
 mod integrate;
 mod interface;
 pub mod linear;
