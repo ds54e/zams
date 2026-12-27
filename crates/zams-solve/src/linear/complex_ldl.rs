@@ -49,6 +49,16 @@ impl ComplexSymPlan {
         col_ptr: &[usize],
         row_idx: &[usize],
     ) -> Result<Arc<ComplexSymPlan>, FactorError> {
+        Self::build_interior_capped(n, col_ptr, row_idx, usize::MAX)
+    }
+
+    /// Decline excessive fill before allocating either copy of the strict L pattern.
+    pub(crate) fn build_interior_capped(
+        n: usize,
+        col_ptr: &[usize],
+        row_idx: &[usize],
+        max_strict_l_nnz: usize,
+    ) -> Result<Arc<ComplexSymPlan>, FactorError> {
         if col_ptr.len().checked_sub(1) != Some(n) {
             return Err(FactorError::DimMismatch);
         }
@@ -83,6 +93,7 @@ impl ComplexSymPlan {
 
         // Pass 2: per-column counts of `L` via etree-reach walk.
         let mut l_counts = vec![0usize; n];
+        let mut strict_l_nnz = 0usize;
         let mut flag = ancestor;
         flag.fill(UNMARKED);
         for k in 0..n {
@@ -93,6 +104,10 @@ impl ComplexSymPlan {
                     continue;
                 }
                 while flag[i] != k {
+                    strict_l_nnz = strict_l_nnz.saturating_add(1);
+                    if strict_l_nnz > max_strict_l_nnz {
+                        return Err(FactorError::BackendUnavailable);
+                    }
                     l_counts[i] += 1;
                     flag[i] = k;
                     if parent[i] == NO_PARENT {
@@ -481,5 +496,87 @@ impl NumericFactor<Complex64> for ComplexSymLdlFactor {
     }
     fn solve_multi(&self, rhss: &mut [&mut [Complex64]]) -> Result<(), FactorError> {
         self.plan.apply_multi(&self.ws, rhss)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linear::Backend;
+    use crate::sparse_lu::{ComplexGpLu, SparseLuBackend};
+    use crate::{parse_netlist, Circuit, Result};
+
+    // Eliminating n0 makes the loads a clique. A chain off the last load
+    // contributes exactly one more strict L entry per link.
+    fn rc_star(loads: usize, links: usize) -> Result<Circuit> {
+        let mut deck = String::from("I1 0 n0 AC 1\n");
+        for i in 1..=loads + links {
+            let j = if i <= loads { 0 } else { i - 1 };
+            deck += &format!("R{i} n{j} n{i} 1k\nRg{i} n{i} 0 10k\nC{i} n{i} 0 1p\n");
+        }
+        parse_netlist(&deck)
+    }
+
+    #[test]
+    fn ac_fill_cap_is_inclusive_and_leaves_interior_builds_uncapped() -> Result<()> {
+        // 4096 vs 4097, then either side of the eight-times-input budget.
+        for (loads, links, admitted) in [
+            (90, 1, true),
+            (90, 2, false),
+            (100, 100, false),
+            (100, 120, true),
+        ] {
+            let view = rc_star(loads, links)?.inspect_operating_point(&Backend::Auto)?;
+            let (a, _, _) = view.ac_pencil().unwrap();
+            let full = ComplexSymPlan::build_interior(a.n, &a.col_ptr, &a.row_idx).unwrap();
+            assert_eq!(full.factor_nnz(), loads * (loads + 1) / 2 + links);
+            assert_eq!(view.complex_sym_plan().is_some(), admitted);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ac_sweep_matches_lu_on_stars_and_keeps_the_32_node_cutoff() -> Result<()> {
+        let grid = [0., 1e3, 1e6, 1e9];
+        let bits = |z: &Complex64| [z.re.to_bits(), z.im.to_bits()];
+        for (loads, links) in [(1, 30), (1, 31), (1, 999), (1000, 0), (2000, 0)] {
+            let c = rc_star(loads, links)?;
+            let view = c.inspect_operating_point(&Backend::Auto)?;
+            let (a, g, cap) = view.ac_pencil().unwrap();
+            assert_eq!(a.n, loads + links + 1);
+            assert_eq!(c.inspect_node_index("n0"), Some(0));
+            assert_eq!(view.complex_sym_plan().is_some(), loads == 1);
+            let sweep =
+                |workers| c.map_ac_frequencies(&grid, None, workers, &Backend::Auto, |p| p.x);
+            let one = sweep(1)?;
+            let four = sweep(4)?;
+            let mut lu = ComplexGpLu::analyze(a)?;
+            for (k, &hz) in grid.iter().enumerate() {
+                let single = c.ac_solve_symmetric(hz, None, &Backend::Auto)?;
+                assert_eq!(single.is_some(), loads == 1);
+                let expected = if loads == 1 && a.n > 32 {
+                    single.unwrap().x
+                } else {
+                    // The LU stamp rounds C*f before multiplying by tau.
+                    let values: Vec<_> = g
+                        .iter()
+                        .zip(cap)
+                        .map(|(&g, &c)| Complex64::new(g, c * hz * std::f64::consts::TAU))
+                        .collect();
+                    lu.factor(&values)?;
+                    let mut x = vec![Complex64::default(); a.n];
+                    x[0] = Complex64::new(1., 0.);
+                    lu.solve(&mut x, &mut vec![Complex64::default(); a.n]);
+                    x
+                };
+                for actual in [&one[k], &four[k]] {
+                    assert!(
+                        actual.iter().map(bits).eq(expected.iter().map(bits)),
+                        "{loads} loads, {links} links, {hz} Hz"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }

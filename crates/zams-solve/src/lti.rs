@@ -510,8 +510,11 @@ impl FrozenMatrix {
         if !self.is_complex_symmetric_candidate() {
             return None;
         }
-        ComplexSymPlan::build_interior(self.pattern.n, &self.pattern.col_ptr, &self.pattern.row_idx)
-            .ok()
+        // Eliminating a rail first can turn its loads into a clique. Budget
+        // strict L against all input CSC slots, including both triangles.
+        let a = &self.pattern;
+        let cap = a.row_idx.len().saturating_mul(8).max(4096);
+        ComplexSymPlan::build_interior_capped(a.n, &a.col_ptr, &a.row_idx, cap).ok()
     }
 
     /// Fail-closed factor + solve of `A(hz) · x = rhs` via

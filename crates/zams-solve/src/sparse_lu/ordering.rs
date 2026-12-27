@@ -790,6 +790,8 @@ pub(super) struct MatchingScratch {
     touched: Vec<usize>,
     queue: BinaryHeap<Reverse<Distance>>,
     scanned: Vec<usize>,
+    #[cfg(test)]
+    search_edges: usize,
 }
 
 // Clamp only when the dual itself exceeds the representable scale range.
@@ -803,7 +805,7 @@ pub(super) fn dual_scale(log: f64) -> f64 {
 /// structural slots but cannot be part of a numeric matching.
 pub(super) fn weighted(a: &CscPattern, values: &[f64]) -> Option<Assignment> {
     let mut scratch = MatchingScratch::default();
-    assign(a, values, &mut scratch, true)?;
+    assign::<true>(a, values, &mut scratch, true)?;
     Some(scratch.assignment)
 }
 
@@ -816,10 +818,10 @@ pub(super) fn weighted_into(
     // buffers on the first solve so switching paths does not allocate.
     // The parent array is sized last among the per-row buffers.
     let ready = scratch.parent.len() >= a.n && scratch.costs.capacity() >= values.len();
-    assign(a, values, scratch, ready)
+    assign::<true>(a, values, scratch, ready)
 }
 
-fn assign(
+fn assign<const EARLY_EXIT: bool>(
     a: &CscPattern,
     values: &[f64],
     scratch: &mut MatchingScratch,
@@ -841,6 +843,8 @@ fn assign(
         touched,
         queue,
         scanned,
+        #[cfg(test)]
+        search_edges,
     } = scratch;
     if values.len() != a.row_idx.len() {
         return None;
@@ -931,13 +935,23 @@ fn assign(
     touched.clear();
     queue.clear();
     scanned.clear();
+    let mut first_free = 0;
     for root in 0..n {
         if rows[root] != NONE {
             continue;
         }
+        // An unmatched root guarantees a free row. Augmenting only removes
+        // rows from the free set, so this cursor advances at most n times.
+        while EARLY_EXIT && owner[first_free] != NONE {
+            first_free += 1;
+        }
         let (mut col, mut length) = (root, 0.);
-        let free = loop {
+        let free = 'search: loop {
             for s in a.column(col) {
+                #[cfg(test)]
+                {
+                    *search_edges += 1;
+                }
                 let i = a.row_idx[s];
                 let alt = length + (costs[s] - u[col] - v[i]).max(0.);
                 if alt < dist[i] {
@@ -946,6 +960,12 @@ fn assign(
                     }
                     dist[i] = alt;
                     parent[i] = col;
+                    // Distances start at +0 and add nonnegative costs. No
+                    // free row can win this tie, and skipped dual deltas are zero.
+                    if EARLY_EXIT && i == first_free && alt == 0. {
+                        length = 0.;
+                        break 'search i;
+                    }
                     queue.push(Reverse(Distance(alt, i)));
                 }
             }
@@ -1299,6 +1319,94 @@ mod tests {
             .iter()
             .copied()
             .eq((2..n).step_by(4)));
+    }
+
+    // Keep the original heap search as the reference, with both shortcuts off.
+    fn check_assignment(a: &CscPattern, values: &[f64], scratch: &mut MatchingScratch) -> usize {
+        let mut reference = MatchingScratch::default();
+        assign::<false>(a, values, &mut reference, false).unwrap();
+        weighted_into(a, values, scratch).unwrap();
+        let got = &scratch.assignment;
+        let expected = reference.assignment;
+        assert_eq!(got.rows, expected.rows);
+        for (actual, want) in [
+            (&got.col_scale, &expected.col_scale),
+            (&got.row_scale, &expected.row_scale),
+        ] {
+            assert_eq!(actual.len(), want.len());
+            for (x, y) in actual.iter().zip(want) {
+                assert_eq!(x.to_bits(), y.to_bits());
+            }
+        }
+        assert!(
+            scratch.queue.is_empty() && scratch.scanned.is_empty() && scratch.touched.is_empty()
+        );
+        assert!(scratch.dist.iter().all(|d| d.is_infinite()));
+        reference.search_edges
+    }
+
+    #[test]
+    fn zero_distance_stops_rescanning_inductor_ladder_prefixes() {
+        for stages in [1000, 4000] {
+            // Grounded voltage source, alternating 1-ohm resistors and
+            // inductors at DC, then a resistively terminated output.
+            let n = 3 * stages;
+            let mut a = CscPattern {
+                n,
+                col_ptr: vec![0],
+                row_idx: Vec::new(),
+            };
+            let mut values = Vec::new();
+            let mut column = |entries: &[(usize, f64)]| {
+                for &(row, value) in entries {
+                    a.row_idx.push(row);
+                    values.push(value);
+                }
+                a.col_ptr.push(values.len());
+            };
+            column(&[(0, 1.), (1, 1.), (2, -1.)]);
+            column(&[(0, 1.)]);
+            for k in 1..stages {
+                let i = 3 * k;
+                column(&[(i - 3, -1.), (i - 1, 1.), (i + 1, 1.)]);
+                column(&[(i, 1.), (i + 1, -1.), (i + 2, -1.)]);
+                column(&[(i - 1, 1.), (i, -1.), (i + 1, -0.)]);
+            }
+            column(&[(n - 3, -1.), (n - 1, 2.)]);
+            let mut scratch = MatchingScratch::default();
+            let full = check_assignment(&a, &values, &mut scratch);
+            assert!(full >= 4 * stages * stages);
+            assert!(scratch.search_edges <= 6 * stages);
+        }
+    }
+
+    #[test]
+    fn zero_distance_preserves_free_ties_and_nonzero_duals_after_failure() {
+        let a = CscPattern {
+            n: 4,
+            col_ptr: vec![0, 4, 8, 12, 16],
+            row_idx: [0, 1, 2, 3].repeat(4),
+        };
+        let mut scratch = MatchingScratch::default();
+        // Column 0 exposes free row 3 before column 1 exposes row 2 at
+        // the same distance. Neither sign of a zero stamp is a usable edge.
+        let tied = [
+            2., -0., 0., -2., -0., -4., 4., 0., 1., -1., -0., 0., 0.5, -0.5, 0., -0.,
+        ];
+        check_assignment(&a, &tied, &mut scratch);
+        assert_eq!(scratch.assignment.rows, [3, 2, 1, 0]);
+        // Two columns compete for row 0. Leave an unfinished search behind.
+        let singular = [
+            1., 0., 0., 0., 1., 0., 0., 0., 0., 1., 1., 0., 0., 0., 0., 1.,
+        ];
+        assert!(weighted_into(&a, &singular, &mut scratch).is_none());
+        // Row 2 is first reached at ln(8), then improved to ln(2).
+        let positive = [
+            1., 0., 0.125, -0., 0., 1., 1., 0., 1., 0.5, 0., 0., 0., 0., 0., 1.,
+        ];
+        check_assignment(&a, &positive, &mut scratch);
+        assert_eq!(scratch.assignment.rows, [0, 2, 1, 3]);
+        check_assignment(&a, &tied, &mut scratch);
     }
 
     #[test]
