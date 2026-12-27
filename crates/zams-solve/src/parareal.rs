@@ -64,6 +64,8 @@ pub struct PararealRun {
     /// One absolute jump per returned slab. A serial continuation has no jumps.
     pub slab_defects: Vec<f64>,
     /// Maximum absolute algebraic KCL/KVL residual at the slab boundaries.
+    /// On fallback this is diagnostic only and may exceed the row tolerance.
+    /// An unavailable measurement on fallback is reported as infinity.
     pub max_algebraic_residual: f64,
     /// Ideal fine-only efficiency relative to one serial fine solve,
     /// N / (workers * sum(ceil(sweep_jobs / workers))). Assumes equal slab
@@ -108,6 +110,9 @@ impl PararealConfig {
             .n_slabs
             .checked_mul(self.fine_steps)
             .ok_or_else(|| error("Parareal mesh size overflow"))?;
+        if count as u64 > 1_u64 << 53 {
+            return Err(error("Parareal mesh indices exceed exact f64 range"));
+        }
         let h = self.t_end / count as f64;
         let last = self.time(count - 1, self.fine_steps);
         let stage = last + GAMMA * (self.t_end - last);
@@ -157,12 +162,25 @@ impl PararealConfig {
     }
 }
 
-fn algebraic_residual(circuit: &Circuit, t: f64, x: &[f64]) -> Result<f64> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResidualMode {
+    Certify,
+    Measure,
+}
+
+fn algebraic_residual(circuit: &Circuit, t: f64, x: &[f64], mode: ResidualMode) -> Result<f64> {
     let flow = circuit.flow(t, x)?;
-    let [_, abstol, vntol] = circuit.newton_tolerances();
+    let [_, _, vntol] = circuit.newton_tolerances();
     let mut peak = 0_f64;
-    let mut check = |r: f64, tol: f64| {
-        if !r.is_finite() || r.abs() > tol {
+    let mut check = |row: usize, r: f64| {
+        let tol = if circuit.source_branch(row) {
+            vntol
+        } else {
+            // For KCL rows flow_atol delegates to Newton's residual_atol,
+            // including the power tolerance on thermal nodes.
+            circuit.flow_atol(row)
+        };
+        if !r.is_finite() || (mode == ResidualMode::Certify && r.abs() > tol) {
             return Err(error(format!(
                 "Parareal algebraic residual {r:e} at {t:e} s exceeds {tol:e}"
             )));
@@ -172,20 +190,13 @@ fn algebraic_residual(circuit: &Circuit, t: f64, x: &[f64]) -> Result<f64> {
     };
     for (i, &r) in flow.iter().enumerate() {
         if !circuit.differential(i) {
-            check(
-                r,
-                if circuit.source_branch(i) {
-                    vntol
-                } else {
-                    abstol
-                },
-            )?;
+            check(i, r)?;
         }
     }
     // A floating capacitor component has one algebraic common-mode KCL
     // even though each of its individual plate rows carries charge.
     for group in circuit.floating_charge_groups() {
-        check(group.iter().map(|&i| flow[i]).sum(), abstol)?;
+        check(group[0], group.iter().map(|&i| flow[i]).sum())?;
     }
     Ok(peak)
 }
@@ -334,7 +345,7 @@ impl Solver {
         Ok(samples)
     }
 
-    fn check_boundaries(&self, samples: &[Sample]) -> Result<f64> {
+    fn boundary_residual(&self, samples: &[Sample], mode: ResidualMode) -> Result<f64> {
         let mut peak = 0_f64;
         let mut it = samples.iter();
         for n in 0..=self.cfg.n_slabs {
@@ -342,7 +353,7 @@ impl Solver {
             let (_, x) = it
                 .find(|(t, _)| *t == time)
                 .ok_or_else(|| error("missing Parareal boundary"))?;
-            peak = peak.max(algebraic_residual(&self.template.circuit, time, x)?);
+            peak = peak.max(algebraic_residual(&self.template.circuit, time, x, mode)?);
         }
         Ok(peak)
     }
@@ -403,7 +414,7 @@ pub fn run_parareal(circuit: &Circuit, cfg: PararealConfig) -> Result<PararealRu
     let trial = solver
         .solve(root, &mut history)
         .and_then(|(samples, defects)| {
-            let residual = solver.check_boundaries(&samples)?;
+            let residual = solver.boundary_residual(&samples, ResidualMode::Certify)?;
             Ok((samples, defects, residual))
         });
     match trial {
@@ -423,11 +434,16 @@ pub fn run_parareal(circuit: &Circuit, cfg: PararealConfig) -> Result<PararealRu
         }
         Err(e) => {
             let samples = solver.serial()?;
+            // Newton already accepted the serial steps. Only the parallel
+            // trajectory needs the additional absolute residual gate.
+            let max_algebraic_residual = solver
+                .boundary_residual(&samples, ResidualMode::Measure)
+                .unwrap_or(f64::INFINITY);
             Ok(PararealRun {
                 mode: PararealMode::SequentialFallback {
                     reason: e.to_string(),
                 },
-                max_algebraic_residual: solver.check_boundaries(&samples)?,
+                max_algebraic_residual,
                 samples,
                 history,
                 slab_defects: vec![0.; cfg.n_slabs],
@@ -616,6 +632,56 @@ mod tests {
     }
 
     #[test]
+    fn boundary_residual_falls_back_to_exact_serial_waveform() -> Result<()> {
+        let cfg = PararealConfig {
+            n_slabs: 4,
+            coarse_steps: 1,
+            fine_steps: 8,
+            tol: 1e-2,
+            ..plan()
+        };
+        // No f64 voltage makes 3 * V round to 0.9 A. Newton accepts the
+        // roundoff, but it exceeds the absolute boundary tolerance.
+        let mut b = CircuitBuilder::new();
+        b.set_newton_tolerances(1e-3, 1e-18, 1e-6)?;
+        let [input, out] = ["in", "out"].map(|s| b.node(s));
+        b.current(GROUND, input, Source::Pwl(vec![(0., 0.), (cfg.t_end, 0.9)]));
+        b.resistor(input, GROUND, 1. / 3.);
+        b.vccs(GROUND, out, input, GROUND, 1e-3);
+        b.resistor(out, GROUND, 1e3);
+        b.capacitor(out, GROUND, 1e-12);
+        let c = b.build()?;
+        let run = run_parareal(&c, cfg)?;
+        assert!(
+            matches!(&run.mode, PararealMode::SequentialFallback { reason }
+            if reason.contains("algebraic residual"))
+        );
+        assert_eq!(run.history.last().unwrap().frozen_slabs, cfg.n_slabs);
+        assert_eq!(run.slab_defects, vec![0.; cfg.n_slabs]);
+        let serial = reference(&c, cfg)?;
+        assert_same(&run.samples, &serial);
+        let mut peak = 0_f64;
+        for (t, x) in serial.iter().step_by(cfg.fine_steps) {
+            peak = peak.max(c.flow(*t, x)?[input.0].abs());
+        }
+        assert!(peak > c.current_tolerance());
+        assert_eq!(run.max_algebraic_residual, peak);
+        Ok(())
+    }
+
+    #[test]
+    fn thermal_boundary_uses_newton_power_tolerance() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let die = b.thermal_node("die");
+        b.rth(die, GROUND, 1.)?;
+        let c = b.build()?;
+        let certify = |rise| algebraic_residual(&c, 0., &[rise], ResidualMode::Certify);
+        assert_eq!(certify(1e-10)?, 1e-10);
+        assert!(certify(1e-8).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn stiff_rlc_noncontraction_fallback_and_exact_prefix() -> Result<()> {
         // Lightly damped LC mode plus a fast shunt RC. A single coarse
         // step spans most of a cycle, losing the phase of the fine solve.
@@ -682,6 +748,14 @@ mod tests {
     fn invalid_mesh_and_hidden_history_fail_closed() -> Result<()> {
         let (c, _) = inverter()?;
         let p = plan();
+        // The last stage is representable, but earlier indices alias.
+        let aliased = PararealConfig {
+            t_end: 1.,
+            n_slabs: (1 << 27) - 1,
+            fine_steps: (1 << 26) + 1,
+            ..p
+        };
+        assert!(aliased.validate().is_err());
         for cfg in [
             PararealConfig { n_slabs: 0, ..p },
             PararealConfig {
