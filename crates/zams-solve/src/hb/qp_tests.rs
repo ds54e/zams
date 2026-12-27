@@ -1480,6 +1480,55 @@ fn qp_preconditioner_parallel_substitution_matches_serial_lu_bits() -> Result<()
 }
 
 #[test]
+fn imd3_differential_intercepts_and_unblocked_gain() -> Result<()> {
+    let mut builder = CircuitBuilder::new();
+    let [mid, input, out] = ["mid", "in", "out"].map(|s| builder.node(s));
+    let peak = 0.05_f64;
+    for (p, n, hz, phase) in [(mid, GROUND, F2, 27.), (input, mid, F1, 73.)] {
+        let w = AnalyticWaveform::parse("sin", &[0., peak, hz, 0., 0., phase], 1e-9, 1.)?;
+        builder.voltage(p, n, Source::Analytic(w));
+    }
+    // V(out,in) = x + A3 x³. Each carrier has three times its adjacent
+    // IM3 contribution, falling to one when the other tone is muted.
+    builder.resistor(out, GROUND, 1.);
+    builder.vccs(GROUND, out, input, GROUND, 2.);
+    builder.device(Box::new(Cubic {
+        nodes: [input, out],
+        charge: 0.,
+    }));
+    let c = builder.build()?;
+    let im3 = 0.75 * A3 * peak.powi(3);
+    let carrier = peak + 3. * im3;
+    let gap = 10. * (carrier / im3).log10();
+    let pin = 10. * (125. * peak * peak / 40.).log10();
+    let pout = 10. * (500. * carrier * carrier / 75.).log10();
+    for lattice in [
+        DIAMOND,
+        QpLattice::Box {
+            k1_max: 4,
+            k2_max: 3,
+        },
+    ] {
+        let report = c.hb_imd3([F2, F1], lattice, (out, input), 40., 75.)?;
+        assert_eq!(report.orbit.frequencies_hz, [F1, F2]);
+        assert_eq!(report.im2_diff_dbc, None);
+        assert!(report.residual_inf < 1e-12);
+        let change = 20. * (carrier / (peak + im3)).log10();
+        assert!((report.blocker_gain_db - change).abs() < 1e-10);
+        for i in 0..2 {
+            assert!((report.metrics.iip3_dbm[i] - pin - gap).abs() < 1e-9);
+            assert!((report.metrics.oip3_dbm[i] - pout - gap).abs() < 1e-9);
+            assert!(report.im3_drift_db[i] < 1e-9);
+        }
+    }
+    let (current, _, node) = mixer(A, 0., false)?;
+    assert!(current
+        .hb_imd3([F1, F2], DIAMOND, (node, GROUND), 50., 50.)
+        .is_err());
+    Ok(())
+}
+
+#[test]
 fn phased_equal_tones_have_symmetric_im3_and_input_intercept() -> Result<()> {
     // Unit terminations give y = G x + A3 x³. Extrapolate the linear
     // fundamental and cubic IM3 in peak volts at each of two input levels.

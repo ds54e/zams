@@ -175,6 +175,7 @@ With a 1 MHz LO, `zams hb --netlist rf_mixer.sp --probe 'v(out)' --pac 100k` giv
 | HB power sweep | Use `--drive-amplitudes` with increasing positive peak voltages and `--drive-source` to select the SIN source. The [diode amplifier example](../.github/release-notes/v0.43.0.md#rf-power-sweeps) reports gain, HD2, HD3, THD and input P1dB in peak volts |
 | P1dB | `rf --netlist amp.sp --f1 1e9 --rs 50 --rl 50 --p1db`. Bracket port 2 compression with `--start-dbm`, `--stop-dbm` and `--step-db`. Add `--engine qphb --fund2 1.01e9` to compare single-tone and equal-power two-tone drive |
 | IP3 | Use `--ip3 1.01e9` with the same ports. Shooting (default) and HB report F1. QPHB checks both IM3 sides to 0.1 dB at K+2 and double grid density, then extrapolates IIP3 to zero drive. IP3 alone supports `--report summary` |
+| Two-tone IMD3 | Run `zams hb rf_imd3.sp --tones 1g,1.001g --probe 'v(out)' --imd3 --rs 50 --rl 100 --format json` on the [diode mixer](../crates/zams-cli/examples/rf_imd3.sp). Each row pairs a carrier with its adjacent IM3 product. Add half their dB separation to available input power or carrier output power for finite-drive IIP3 or OIP3. Repeat with `--set vpk=707.945784u` for a 3 dB input drop and check for a 9 dB drop at both products. |
 | QPNOISE | `hb --tones 1e6,1.1e6 --probe 'v(out)' --pnoise 1003,2003` reports total output PSD. Requires a stable common period within the mesh budget. Avoid DC translations with `--flicker` |
 | Load-pull | `rf --engine hb --load-pull '0;0.4;-0.4' --pin-dbm 0` needs a DC bias path (tuner open at DC). Distinguish accepted and available power |
 | SP | `zams sp --netlist ports.sp` with `P1 in 0 port=1 z0=50 dc=0` and `.sp DEC 10 1meg 1gig`. For pumped ports use `rf --engine hb --hot-s --pin-dbm P` |
@@ -189,7 +190,9 @@ Driven HB, QPHB, forced PSS and PAC reject growing Floquet modes. Proven unstabl
 
 Two-tone noise defaults to white noise, including at the beat frequency. Use `--flicker` to include flicker away from DC translations. An independent oversampled grid checks for omitted conversion energy. Increase the harmonic order if the check reports truncation.
 
-For HB IP3 choose at least two harmonics and avoid overlapping sidebands. For shooting avoid integral 2 F2 / F1.
+For `rf --engine hb` IP3 choose at least two harmonics and avoid overlapping sidebands. For shooting avoid integral 2 F2 / F1.
+
+For `hb --imd3`, use one equal-peak SIN voltage source per tone and include the source and load networks in the deck. Use diamond order 3 or higher, or at least 2 on each box axis. The [MOS1 amplifier](../crates/zams-cli/examples/rf_imd3_mos.sp) uses `--tones 2.4g,2.424g --probe 'v(out)' --imd3 --rs 50 --rl 75`. Feedback circuits can require a Floquet check over the common period. Very close tones can exceed its mesh budget, in which case the command exits 5 without reporting intercepts.
 
 ### Event shooting and cycle energy
 

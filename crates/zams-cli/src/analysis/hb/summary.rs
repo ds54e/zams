@@ -97,6 +97,75 @@ pub fn ip3(
     )
 }
 
+pub fn imd3(
+    table: &mut Table,
+    probe: &str,
+    report: &zams_solve::iip3_adjoint::QpIip3Report,
+) -> Result<()> {
+    table.columns(
+        [
+            "probe",
+            "side",
+            "carrier_hz",
+            "im3_hz",
+            "pin_dbm",
+            "fund_v",
+            "fund_dbm",
+            "im3_v",
+            "im3_dbm",
+            "gain_db",
+            "im3_dbc",
+            "iip3_dbm",
+            "oip3_dbm",
+            "worst_im3_dbc",
+            "im2_diff_dbc",
+            "blocker_gain_db",
+            "residual_inf",
+            "truncation_defect",
+            "im3_drift_db",
+            "converged",
+        ]
+        .map(String::from),
+    )?;
+    let m = report.metrics;
+    let tones = report.orbit.frequencies_hz;
+    let dbc = [0, 1].map(|i| m.im3_dbm[i] - m.fund_dbm[i]);
+    let probe = quoted(probe, table.json);
+    let missing = table.missing();
+    for (i, name) in ["lower", "upper"].into_iter().enumerate() {
+        let side = quoted(name, table.json);
+        let values = [
+            Some(tones[i]),
+            Some(tones[i].mul_add(2., -tones[1 - i])),
+            Some(m.input_dbm),
+            Some(m.fund_v[i]),
+            Some(m.fund_dbm[i]),
+            Some(m.im3_v[i]),
+            Some(m.im3_dbm[i]),
+            Some(m.fund_dbm[i] - m.input_dbm),
+            Some(dbc[i]),
+            Some(m.iip3_dbm[i]),
+            Some(m.oip3_dbm[i]),
+            Some(dbc[0].max(dbc[1])),
+            report.im2_diff_dbc,
+            Some(report.blocker_gain_db),
+            Some(report.residual_inf),
+            Some(report.orbit.truncation_defect),
+            Some(report.im3_drift_db[i]),
+        ];
+        if values.iter().flatten().any(|v| !v.is_finite()) {
+            return Err("non-finite IMD3 readout".into());
+        }
+        table.row_with(|out| {
+            write!(out, "{probe},{side},").unwrap();
+            super::super::write_numbers(out, values, missing);
+            // The solver only returns a report after all checks pass.
+            out.push_str(",true");
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

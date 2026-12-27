@@ -739,7 +739,7 @@ impl QpSystem {
         }
     }
 
-    fn verify(&self, x: &[Vec<Z>], hz: [f64; 2]) -> Result<f64> {
+    fn verify(&self, x: &[Vec<Z>], hz: [f64; 2]) -> Result<(f64, f64)> {
         let fine = self.grid.verification_grid();
         let [n1, n2] = fine.size;
         let mut shifted = x.to_vec();
@@ -787,6 +787,7 @@ impl QpSystem {
             }
         };
         let mut peak = 0_f64;
+        let mut residual_inf = 0_f64;
         let mut worst = (0, 0, 0);
         // Reuse the released synthesis tile's allowance (one spectrum per
         // unknown, capped at 256) plus the original pair of streaming buffers
@@ -817,10 +818,13 @@ impl QpSystem {
                 let rhs = forcing[i][row].0 * rotations[i];
                 expected[slot] = rhs;
                 expected[fine.slot(-a, -b)] = rhs.conj();
+                // Measure the retained equations on the independent phase
+                // grid before scaling or subtracting the roundoff floor.
+                let local = f[slot] + Z::new(0., fine.omega[i]) * q[slot];
+                residual_inf = residual_inf.max((local - rhs).abs());
                 if !self.check_ac_row(i, row) {
                     continue;
                 }
-                let local = f[slot] + Z::new(0., fine.omega[i]) * q[slot];
                 let (r, scale) =
                     self.ac_balance(i, row, &x[i], local * rotations[i].conj(), forcing[i][row])?;
                 // Unforced bins can vanish by symmetry. Normalize those
@@ -881,7 +885,7 @@ impl QpSystem {
             self.grid
                 .check_inputs(x, &self.grid.synthesize(x), inputs, &driven)?;
         }
-        Ok(peak)
+        Ok((peak, residual_inf))
     }
 }
 
@@ -1083,6 +1087,7 @@ impl Circuit {
             }
         };
         self.solve_on_grid([f1, f2], lattice, grid, worker_limit)
+            .map(|(orbit, _)| orbit)
     }
 
     fn solve_on_grid(
@@ -1091,7 +1096,7 @@ impl Circuit {
         lattice: QpLattice,
         mut grid: Torus,
         worker_limit: usize,
-    ) -> Result<QpHarmonicBalance> {
+    ) -> Result<(QpHarmonicBalance, f64)> {
         self.check_qp_band(&grid, [f1, f2])?;
         let (bias, tones) = self.hb_drives([f1, f2], lattice.orders())?;
         let (circuit, dc, dc_drive) = self.hb_bias(bias)?;
@@ -1150,14 +1155,15 @@ impl Circuit {
             x[1..].clone_from_slice(&system.drive[1..]);
             blocks.solve_bands(1, &mut x[1..], &mut Vec::new(), super::Operator::Forward);
         }
-        let truncation_defect = system.verify(&x, [f1, f2])?;
-        Ok(QpHarmonicBalance {
+        let (truncation_defect, residual_inf) = system.verify(&x, [f1, f2])?;
+        let orbit = QpHarmonicBalance {
             frequencies_hz: [f1, f2],
             fft_size: system.grid.size,
             truncation_defect,
             indices: system.grid.indices,
             harmonics: x,
-        })
+        };
+        Ok((orbit, residual_inf))
     }
 }
 

@@ -254,6 +254,7 @@ fn can_stand_alone(command: &str, flag: &str) -> bool {
                 | "--sweep"
                 | "--sp"
                 | "--spectrum"
+                | "--imd3"
                 | "--no-clobber"
                 | "--no-wave"
                 | "--profile"

@@ -447,10 +447,10 @@ fn unit(label: &str) -> String {
         "frequency" | "freq" | "frequency_hz" | "unity_gain_hz" | "phase_crossing_hz"
         | "carrier_hz" | "f0_hz" | "f1_hz" | "f2_hz" | "fundamental_hz" | "input_hz"
         | "output_hz" | "input_signed_hz" | "output_signed_hz" | "jitter_hi_hz"
-        | "jitter_lo_hz" | "offset_hz" | "pump_hz" => "Hz",
+        | "jitter_lo_hz" | "offset_hz" | "pump_hz" | "im3_hz" => "Hz",
         "gm_s" | "gds_s" if label.ends_with("_S") => "S",
         "gm_over_id_per_v" => "1/V",
-        "vth_v" | "vdsat_v" => "V",
+        "vth_v" | "vdsat_v" | "fund_v" | "im3_v" => "V",
         "cgg_f" => "F",
         "rn_ohm" => "ohm",
         "id_a" => "A",
@@ -464,9 +464,11 @@ fn unit(label: &str) -> String {
         | "nfmin_db"
         | "sigma_db"
         | "iq_gain_db"
+        | "im3_drift_db"
         | "blocker_gain_db"
         | "blocker_compression_db" => "dB",
-        "input_dbm" | "pin_dbm" | "iip3_dbm" | "oip3_dbm" => "dBm",
+        "im3_dbc" | "worst_im3_dbc" | "im2_diff_dbc" => "dBc",
+        "input_dbm" | "pin_dbm" | "iip3_dbm" | "oip3_dbm" | "fund_dbm" | "im3_dbm" => "dBm",
         "p_avail_w" | "p_dc_w" | "p_in_w" | "p_out_hb_w" | "p_out_pred_w" | "p_out_w" | "avg_w" => {
             "W"
         }
