@@ -7,10 +7,11 @@
 //!
 //! At F(u,p) = 0, form q_k = -h_iᵀ A_{u_k} x_j from device curvature.
 //! With F_uᵀ λ = q the derivative is 2(-h_iᵀ A_p x_j - λᵀ F_p).
-//! Each frequency needs one complex factorization, N forward and N transpose
-//! solves for N ports. Nonlinear circuits additionally use two real transpose
-//! solves per entry, sharing one DC factorization over the grid. Only local
-//! contractions and result storage scale with the number of parameters.
+//! Each distinct frequency needs one complex factorization, N forward and N
+//! transpose solves for N ports. With bias curvature, the real and imaginary
+//! parts of q for each ordered port pair require `2*N^2` real DC transpose
+//! solves per frequency in total. They share one DC factorization across the
+//! grid. Only local contractions and storage scale with the parameter count.
 
 use super::sens::{difference, Device};
 use super::{lti, voltage, Circuit, CircuitBuilder, Diode, Node, RfPort, Source, GROUND};
@@ -313,7 +314,7 @@ fn builder_parameters(circuit: &Circuit) -> Result<Vec<(String, Device)>> {
     let mut sources = vec![false; core.sources.len()];
     let mut gains = 0;
     let mut gates = 0;
-    for (_, device) in &core.sens_devices {
+    for (name, device) in &core.sens_devices {
         match *device {
             Device::Resistor(i, ..) | Device::DiodeSeries(i, _) => r[i] = true,
             Device::Capacitor(i) => c[i] = true,
@@ -321,7 +322,14 @@ fn builder_parameters(circuit: &Circuit) -> Result<Vec<(String, Device)>> {
             Device::Diode { index, .. } => d[index] = true,
             Device::Source { index, .. } => sources[index] = true,
             Device::Gain { .. } => gains += 1,
-            Device::Mos1(_, ref gate, _) => gates += usize::from(gate.is_some()),
+            Device::Mos1(ref mos, ref gate, ..) => {
+                // A multiplier column would also need the instance's series
+                // resistances and separately stamped junction charges.
+                if mos.multiplier != 1. {
+                    return Err(error(format!("unsupported RF MOS1 multiplier on {name}")));
+                }
+                gates += usize::from(gate.is_some());
+            }
             Device::Mutual { .. } => (),
             Device::Switch(_) | Device::Osdi(_) => {
                 return Err(error("unsupported RF sensitivity device"))
@@ -441,7 +449,9 @@ impl Partials {
         }
         for (name, device) in devices {
             match device {
-                Device::Mos1(mos, gate, _) => result.mos(circuit, u, name, mos, gate.as_deref())?,
+                Device::Mos1(mos, gate, ..) => {
+                    result.mos(circuit, u, name, mos, gate.as_deref())?
+                }
                 Device::Diode { index, cap } => {
                     result.diode(circuit, u, name, &circuit.core.diodes[*index], *cap)?
                 }
@@ -652,6 +662,8 @@ impl Partials {
                 self.local_parameter(circuit, p, &gate.nodes, &stamp);
             }
         }
+        // Only the stored threshold needs conversion. Both the channel
+        // (vth0) and Meyer gate (vto) already differentiate signed VTO.
         let sign = if mos.kind == MosType::Nmos { 1. } else { -1. };
         for (axis, value) in [
             ("vto", sign * mos.vth),
@@ -847,12 +859,12 @@ impl Circuit {
     /// Differentiate the complete scattering matrix of the registered RF
     /// ports. Port references, Norton biases and ordinary AC drives are fixed.
     /// Frequencies are positive Hz in caller order, including repeats.
-    /// The worker budget (1 through 20) schedules independent frequencies.
+    /// The worker budget schedules independent frequencies.
     ///
     /// Columns include R, C, L, mutual and registered controlled gains,
-    /// DC sources, MOS1 geometry and signed VTO, KP and lambda at operating
-    /// temperature, and ordinary junction parameters. Unnamed components
-    /// use zero-based assembly indices. Use [`CircuitBuilder::named_diode`]
+    /// DC sources, unit-multiplier MOS1 geometry, signed VTO, KP and lambda
+    /// at operating temperature, Meyer TOX and ordinary junction parameters.
+    /// Unnamed components use zero-based assembly indices. Use [`CircuitBuilder::named_diode`]
     /// for junctions with charge. Unsupported device laws return errors.
     pub fn sparam_adjoint(
         &self,
@@ -874,9 +886,19 @@ impl Circuit {
             || frequencies.is_empty()
             || frequencies.iter().any(|hz| !hz.is_finite() || *hz <= 0.)
         {
-            return Err(error(
-                "RF adjoint requires positive finite frequencies and 1 through 20 workers",
-            ));
+            return Err(error(format!(
+                "RF adjoint requires positive finite frequencies and 1 through {} workers",
+                lti::SWEEP_CHUNKS
+            )));
+        }
+        // Foundry paths are recorded as instances even without a named card.
+        if self
+            .core
+            .diode_instances
+            .iter()
+            .any(|d| matches!(d, super::DiodeInstance::Foundry { .. }))
+        {
+            return Err(error("unsupported foundry diode for RF sensitivity"));
         }
         self.check_full_sensitivity()?;
         self.check_ac_sensitivity_devices()?;
@@ -890,7 +912,7 @@ impl Circuit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{NonlinearCapacitor, PortPoint};
+    use crate::{device::Oxide, FoundryDiodeModel, NonlinearCapacitor, PortPoint};
     use Metric::*;
 
     const GRID: [f64; 5] = [1.8e9, 2.3e9, 2.4e9, 2.7e9, 2.8e9];
@@ -931,7 +953,7 @@ mod tests {
     // Common-source MOS1 LNA. A forward-biased junction loads the gate
     // divider. RF feedback across both matching networks makes even the
     // lossless matching elements affect K and the forward/reverse ratio.
-    fn lna(p: Design, extra: usize) -> Result<Circuit> {
+    fn lna_builder(p: Design, extra: usize) -> Result<CircuitBuilder> {
         let mut b = CircuitBuilder::new();
         b.set_newton_tolerances(1e-12, 1e-16, 1e-14)?;
         let [input, output, vdd, g, d, s, a, bypass, deg] =
@@ -989,7 +1011,11 @@ mod tests {
         for _ in 0..extra {
             b.capacitor(g, d, 1e-16);
         }
-        b.build()
+        Ok(b)
+    }
+
+    fn lna(p: Design, extra: usize) -> Result<Circuit> {
+        lna_builder(p, extra)?.build()
     }
 
     // Independent oracle. Rebuild all devices, settle the operating point
@@ -1021,6 +1047,158 @@ mod tests {
             .iter()
             .position(|(n, _)| n == name)
             .unwrap()
+    }
+
+    fn check_two_step_s<const N: usize>(
+        c: &Circuit,
+        axes: [(&str, f64); N],
+        build: impl Fn([f64; N]) -> Result<Circuit>,
+    ) -> Result<()> {
+        let p = axes.map(|(_, v)| v);
+        let table = c.sparam_adjoint(&GRID, 1, &Backend::Sparse)?;
+        let sample = |v| build(v)?.port_sweep_with_workers(&GRID, 1, &Backend::Sparse);
+        for step in [3e-5, 1.5e-5] {
+            let mut worst = 0_f64;
+            for (axis, (name, value)) in axes.into_iter().enumerate() {
+                let col = column(&table, name);
+                assert_eq!(table.parameters[col].1, value);
+                let (mut high, mut low) = (p, p);
+                high[axis] += value.abs() * step;
+                low[axis] -= value.abs() * step;
+                let span = high[axis] - low[axis];
+                let (plus, minus) = (sample(high)?, sample(low)?);
+                for (k, point) in table.points.iter().enumerate() {
+                    for i in 0..2 {
+                        for j in 0..2 {
+                            let fd = (plus[k].s[i][j] - minus[k].s[i][j]) * span.recip();
+                            let adj = point.derivatives[i][j][col];
+                            let rel = (adj - fd).abs() / fd.abs();
+                            assert!(rel <= 1e-6, "{name} S[{i}][{j}] {} Hz step {step:e} rel {rel:e} {adj:?} vs {fd:?}", point.frequency_hz);
+                            worst = worst.max(rel);
+                        }
+                    }
+                }
+            }
+            eprintln!("{N} axes at step {step:e}, worst relative error for S {worst:.3e}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cmos_meyer_signed_vto_and_oxide_two_step_oracle() -> Result<()> {
+        let axes = [
+            ("mn.w", 80e-6),
+            ("mn.l", 0.32e-6),
+            ("mn.vto", 0.4),
+            ("mn.kp", 240e-6),
+            ("mn.lambda", 0.11),
+            ("mn.tox", 4e-9),
+            ("mp.w", 160e-6),
+            ("mp.l", 0.32e-6),
+            ("mp.vto", -0.42),
+            ("mp.kp", 120e-6),
+            ("mp.lambda", 0.09),
+            ("mp.tox", 5e-9),
+        ];
+        // Bias each transistor in triode in turn. Both Cgd and Cgs then
+        // depend on the drain voltage established by the other transistor.
+        for bias in [0.7, 0.9] {
+            let build = |p: [f64; 12]| -> Result<_> {
+                let mut b = CircuitBuilder::new();
+                b.set_newton_tolerances(1e-12, 1e-16, 1e-14)?;
+                let [g, d, out, vdd] = ["g", "d", "out", "vdd"].map(|n| b.node(n));
+                b.rf_port(g, GROUND, 65., bias)?;
+                b.rf_port(out, GROUND, 50., 0.)?;
+                b.capacitor(d, out, 4e-12);
+                b.named_voltage("vdd", vdd, GROUND, Source::Dc(1.6), Z::default())?;
+                let devices = [
+                    ("mn", MosType::Nmos, GROUND, 1.),
+                    ("mp", MosType::Pmos, vdd, -1.),
+                ];
+                for ((name, kind, rail, sign), &[w, l, vto, kp, lambda, tox]) in
+                    devices.into_iter().zip(p.as_chunks::<6>().0)
+                {
+                    let mut m = Mos1::level1(kind, [d, g, rail, rail]);
+                    m.w = w;
+                    m.l = l;
+                    m.vth = sign * vto;
+                    m.kp = kp;
+                    m.lambda = lambda;
+                    m.cgdo = 0.17e-9;
+                    m.cgso = 0.35e-9;
+                    m.cox = 3.9 * 8.854214871e-12 / tox;
+                    let gate = m.stamp_meyer(
+                        &mut b,
+                        27.,
+                        Oxide {
+                            tox,
+                            ..Default::default()
+                        },
+                    )?;
+                    b.named_mos1_at(name, m, 27., Some(gate), 0, [0; 2]);
+                }
+                b.build()
+            };
+            let c = build(axes.map(|(_, v)| v))?;
+            let u = c.dc(0., &Backend::Sparse)?;
+            let drain = voltage(&u, c.node("d").unwrap());
+            if bias == 0.7 {
+                assert!((bias + 0.42..1.6).contains(&drain));
+            } else {
+                assert!((0. ..bias - 0.4).contains(&drain));
+            }
+            check_two_step_s(&c, axes, build)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reverse_biased_lna_varactor_two_step_oracle() -> Result<()> {
+        let axes = [
+            ("d2.cjo", 0.55e-12),
+            ("d2.vj", 0.72),
+            ("d2.m", 0.44),
+            ("d2.is", 2e-6),
+            ("d2.vt", 0.026),
+            ("d2.tt", 500e-12),
+            ("vtune.dc", 0.12),
+        ];
+        let build = |[cjo, vj, m, isat, vt, tt, tune]: [f64; 7]| -> Result<_> {
+            let mut b = lna_builder(AXES.map(|(_, v)| v), 0)?;
+            let input = b.node("in");
+            let cathode = b.node("tune");
+            b.named_voltage("vtune", cathode, GROUND, Source::Dc(tune), Z::default())?;
+            // Match the reader's single-junction LEVEL=1 path. Non-unit
+            // area and temperature scaling exercise nominal card derivatives.
+            let process = FoundryDiodeModel {
+                area: 2.,
+                ..Default::default()
+            };
+            let (temp, nominal) = (310.15, 300.15);
+            let emission = vt / (crate::device::BOLTZMANN * nominal / 1.602176634e-19);
+            let capacitance = DiodeCapacitance::new(cjo, vj, m, 0.5, tt)?;
+            b.temperature_scaled_diode(
+                input,
+                cathode,
+                DiodeModel {
+                    isat,
+                    vt,
+                    capacitance,
+                    foundry: Some(process),
+                    ..Default::default()
+                },
+                (temp, nominal),
+                process.log_saturation_scale(temp, nominal, emission),
+                1.,
+            )?;
+            b.record_sens_diode("d2", capacitance);
+            b.build()
+        };
+        let c = build(axes.map(|(_, v)| v))?;
+        let d = &c.core.diodes[1];
+        let (v, _, _) = d.operating_point(&c.dc(0., &Backend::Sparse)?);
+        assert!(d.level_one && v < -3. * d.vt);
+        check_two_step_s(&c, axes, build)
     }
 
     #[test]
@@ -1255,7 +1433,7 @@ mod tests {
             let a = b.node("a");
             b.set_newton_tolerances(1e-12, 1e-16, 1e-14)?;
             b.current(GROUND, a, Source::Dc(current));
-            b.rf_port(a, GROUND, 50., 0.5)?;
+            b.rf_port(a, GROUND, 65., 0.7)?;
             b.diode(a, GROUND, 1e-12, 0.026);
             b.build()
         };
@@ -1295,6 +1473,12 @@ mod tests {
         for (freq, workers) in [(&[][..], 1), (&[0.], 1), (&[f64::NAN], 1), (&GRID, 0)] {
             assert!(c.sparam_adjoint(freq, workers, &Backend::Sparse).is_err());
         }
+        let err = c
+            .sparam_adjoint(&GRID, lti::SWEEP_CHUNKS + 1, &Backend::Sparse)
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains(&format!("1 through {} workers", lti::SWEEP_CHUNKS)));
         let table = c.sparam_adjoint(&GRID, 1, &Backend::Sparse)?;
         let point = &table.points[0];
         assert_eq!(point.s[0][0], Z::default());
@@ -1314,6 +1498,35 @@ mod tests {
             .sparam_adjoint(&GRID, 1, &Backend::Sparse)
             .unwrap_err();
         assert!(err.to_string().contains("unsupported"));
+        let mut b = CircuitBuilder::new();
+        let a = b.node("a");
+        b.rf_port(a, GROUND, 50., 0.)?;
+        b.diode_model(
+            a,
+            GROUND,
+            DiodeModel {
+                foundry: Some(FoundryDiodeModel::default()),
+                ..Default::default()
+            },
+        )?;
+        let err = b
+            .build()?
+            .sparam_adjoint(&GRID, 1, &Backend::Sparse)
+            .unwrap_err();
+        assert!(err.to_string().contains("unsupported foundry diode"));
+        let mut b = CircuitBuilder::new();
+        let a = b.node("a");
+        b.rf_port(a, GROUND, 50., 0.7)?;
+        let mut mos = Mos1::new(MosType::Nmos, a, a, GROUND, GROUND);
+        mos.multiplier = 2.;
+        b.named_mos1("m1", mos);
+        let err = b
+            .build()?
+            .sparam_adjoint(&GRID, 1, &Backend::Sparse)
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("unsupported RF MOS1 multiplier on m1"));
         Ok(())
     }
 }
