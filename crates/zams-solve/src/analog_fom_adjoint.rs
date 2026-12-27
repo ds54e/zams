@@ -17,7 +17,7 @@ use crate::{
     error, parse_netlist, parse_spice_str, voltage, BranchPool, Circuit, Complex64 as Z,
     DeviceEval, EvalPoint, LocalStamp, Mos1, MosType, Node, Result, SpiceElement, XfSource, GROUND,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::{LN_10, TAU};
 
 /// Four distinct independent voltage source names and a voltage node.
@@ -347,12 +347,13 @@ fn prepare(netlist: &str, ports: Ports<'_>) -> Result<(Circuit, Drives, Vec<f64>
     }
     let x = circuit.operating_point(None, None, &Backend::Sparse)?;
     let mut tape = Tape::default();
-    let mut models = circuit.transient_mos1_instances().zip(circuit.mos_models());
+    let mut instances = circuit.transient_mos1_instances();
+    let mut models = circuit.mos_models();
     for e in deck.elements() {
         match e.kind {
             'm' => {
-                let Some(((name, false), m)) = models.next() else {
-                    return Err(error("missing intrinsic MOS1 model"));
+                let (Some((name, false)), Some(m)) = (instances.next(), models.next()) else {
+                    return Err(error("missing intrinsic MOS1 instance or model"));
                 };
                 if !name.eq_ignore_ascii_case(&e.name) {
                     return Err(error("inconsistent MOS1 assembly order"));
@@ -364,8 +365,8 @@ fn prepare(netlist: &str, ports: Ports<'_>) -> Result<(Circuit, Drives, Vec<f64>
         }
     }
 
-    if models.count() != 0 {
-        return Err(error("unbound MOS1 instance"));
+    if instances.count() != 0 || models.count() != 0 {
+        return Err(error("unbound MOS1 instance or model"));
     }
     Ok((circuit, drives, x, tape))
 }
@@ -497,17 +498,26 @@ fn transfers(
     omega: f64,
     workers: usize,
 ) -> Result<Vec<Transfer>> {
-    // The circuit reserves every charge slot in the flow pattern.
+    // Merge the sorted rows, requiring every charge slot to be reserved
+    // in the flow pattern, even where the conductance itself is zero.
     let map = CscPattern::from_matrix(g)?;
     let n = g.dim();
+    if c.dim() != n {
+        return Err(error("amplifier Jacobian dimension mismatch"));
+    }
     let mut y = vec![Z::default(); g.nnz()];
-    let entries = (0..n).flat_map(|i| {
-        g.row(i)
-            .iter()
-            .map(move |&(j, conductance)| Z::new(conductance, omega * c.get(i, j)))
-    });
-    for (slot, value) in map.csr_to_csc.into_iter().zip(entries) {
-        y[slot] = value;
+    let mut slots = map.csr_to_csc.into_iter();
+    for i in 0..n {
+        let mut charge = c.row(i).iter().peekable();
+        for (&(j, conductance), slot) in g.row(i).iter().zip(&mut slots) {
+            let cap = charge.next_if(|e| e.0 == j).map_or(0., |e| e.1);
+            y[slot] = Z::new(conductance, omega * cap);
+        }
+        if let Some(&(j, _)) = charge.next() {
+            return Err(error(format!(
+                "amplifier charge slot ({i}, {j}) outside flow pattern"
+            )));
+        }
     }
     let mut lu = ComplexGpLu::analyze(&map.pattern)?;
     lu.factor_frequency(&y)?;
@@ -703,6 +713,7 @@ struct Direction<'a> {
     x: &'a [f64],
     u: &'a [f64],
     tangent: &'a [f64],
+    flow: HashMap<(usize, usize), f64>,
     changes: Vec<Change>,
 }
 
@@ -730,6 +741,9 @@ impl Direction<'_> {
         }
         for (row, sign) in pins.into_iter().zip([1., -1.]) {
             if row != GROUND {
+                if q >= self.x.len() && d.v != 0. {
+                    *self.flow.entry((q - self.x.len(), row.0)).or_default() += sign * d.v;
+                }
                 self.changes.push(Change {
                     row: row.0,
                     q,
@@ -768,24 +782,23 @@ impl Direction<'_> {
             let ds = (vd - vs).scale(sign);
             let bs = (vb - vs).scale(sign);
             let root = Mixed::constant(m.phi.sqrt());
-            // MOS1 continues sqrt(phi - Vbs) along its tangent in forward bias.
+            // Match MOS1's threshold rounding before subtracting near cutoff.
+            // Forward bias continues sqrt(phi - Vbs) along its tangent.
             let (body, slope) = if bs.v <= 0. {
                 let body = (Mixed::constant(m.phi) - bs).sqrt();
                 (body, body.inv().scale(0.5 * m.gamma))
-            } else if bs.v < 2. * m.phi {
-                (
-                    root - bs.scale(0.5 / root.v),
-                    Mixed::constant(0.5 * m.gamma / root.v),
-                )
             } else {
-                (Mixed::default(), Mixed::default())
+                let body = (root.v - 0.5 * bs.v / root.v).max(0.);
+                let slope = if body > 0. { 0.5 / root.v } else { 0. };
+                (bs.map(body, -slope, 0.), Mixed::constant(m.gamma * slope))
             };
             let w = self.param(base, m.w);
             let il = self.param(base + 1, m.l).inv();
             let vto = self.param(base + 2, sign * m.vth);
             let kp = self.param(base + 3, m.kp);
             let lambda = self.param(base + 4, m.lambda);
-            let over = (vg - vs - vto).scale(sign) - (body - root).scale(m.gamma);
+            let threshold = vto.scale(sign) + (body - root).scale(m.gamma);
+            let over = (vg - vs).scale(sign) - threshold;
             let drop = if bias < vds { over } else { ds };
             let shape = drop * (over - drop.scale(0.5));
             let modulation = Mixed::constant(1.) + lambda * ds;
@@ -836,6 +849,28 @@ impl Direction<'_> {
         }
         Ok(())
     }
+
+    // Mixed.v must reproduce the device evaluator's F_p before its
+    // higher derivatives can be trusted. Allow only product roundoff.
+    // Match by row since inverse operation swaps drain and source.
+    fn checked_changes(mut self, tape: &Tape) -> Result<Vec<Change>> {
+        for f in &tape.flow {
+            let value = self.flow.remove(&(f.p, f.row)).unwrap_or_default();
+            if !value.is_finite()
+                || !f.df.is_finite()
+                || (value - f.df).abs() > 64. * f64::EPSILON * f.df.abs()
+            {
+                return Err(error(format!(
+                    "inconsistent first-order stamp for {} at row {}",
+                    tape.parameters[f.p].0, f.row
+                )));
+            }
+        }
+        if !self.flow.is_empty() {
+            return Err(error("unexpected first-order stamp in offset Hessian"));
+        }
+        Ok(self.changes)
+    }
 }
 
 impl Offset {
@@ -853,6 +888,7 @@ impl Offset {
             x,
             u: &self.u,
             tangent: &tangent,
+            flow: HashMap::with_capacity(tape.flow.len()),
             changes: Vec::new(),
         };
         for r in &tape.resistors {
@@ -862,12 +898,13 @@ impl Offset {
             direction.mos(*p, model)?;
         }
 
+        let changes = direction.checked_changes(tape)?;
         let mut du = vec![0.; n];
         let mut dk = vec![0.; n];
         // Last P entries will already include -mᵀ D(F_p).
         let mut dpartial = vec![0.; n + v.len()];
         let mut ddy = vec![0.; v.len()];
-        for d in direction.changes {
+        for d in changes {
             dpartial[d.q] -= self.k[d.row] * d.dgu + self.m[d.row] * d.df;
             if d.q < n {
                 du[d.row] -= d.df * self.u[d.q];
@@ -1062,14 +1099,30 @@ mod tests {
         text
     }
 
-    fn five(v: &Figures) -> [f64; 5] {
-        [v.av0_db, v.cmrr_db, v.psrr_pos_db, v.psrr_neg_db, v.v_os]
+    fn metrics(v: &Figures) -> [f64; 15] {
+        [
+            v.av0_db,
+            v.cmrr_db,
+            v.psrr_pos_db,
+            v.psrr_neg_db,
+            v.v_os,
+            v.a_dm_dc,
+            v.output_offset,
+            v.a_dm.re,
+            v.a_dm.im,
+            v.a_cm.re,
+            v.a_cm.im,
+            v.a_vdd.re,
+            v.a_vdd.im,
+            v.a_vss.re,
+            v.a_vss.im,
+        ]
     }
 
     // Independent ordinary AC solves, with a fresh OP for each perturbed
     // deck. Drive the two inputs together to resolve small common-mode
     // gains without subtracting two large single-ended measurements.
-    fn oracle(text: &str, hz: f64) -> Result<[f64; 5]> {
+    fn oracle(text: &str, hz: f64) -> Result<Figures> {
         let inputs = |vp: &str, vn: &str| {
             parse_netlist(&text.replace("ac 2 37", vp).replace("Vn in 0 0", vn))
         };
@@ -1081,14 +1134,24 @@ mod tests {
             c.map_ac_frequencies_ref(&[0., hz], source, 1, &Backend::Sparse, |point| point.x[out])
         };
         let dm = measure(&c, None)?;
-        let a = dm[1].abs();
-        Ok([
-            20. * a.log10(),
-            20. * (a / measure(&cm, None)?[1].abs()).log10(),
-            20. * (a / measure(&c, Some("vdd"))?[1].abs()).log10(),
-            20. * (a / measure(&c, Some("vss"))?[1].abs()).log10(),
-            (x[out] - REFERENCE) / dm[0].re,
-        ])
+        let a_dm = dm[1];
+        let a_cm = measure(&cm, None)?[1];
+        let a_vdd = measure(&c, Some("vdd"))?[1];
+        let a_vss = measure(&c, Some("vss"))?[1];
+        let a = a_dm.abs();
+        Ok(Figures {
+            a_dm,
+            a_cm,
+            a_vdd,
+            a_vss,
+            av0_db: 20. * a.log10(),
+            cmrr_db: 20. * (a / a_cm.abs()).log10(),
+            psrr_pos_db: 20. * (a / a_vdd.abs()).log10(),
+            psrr_neg_db: 20. * (a / a_vss.abs()).log10(),
+            a_dm_dc: dm[0].re,
+            output_offset: x[out] - REFERENCE,
+            v_os: (x[out] - REFERENCE) / dm[0].re,
+        })
     }
 
     fn relative(adjoint: f64, fd: f64) -> f64 {
@@ -1106,12 +1169,12 @@ mod tests {
         plus: &str,
         minus: &str,
         h: f64,
-        worst: &mut [f64; 5],
+        worst: &mut [f64; 15],
     ) -> Result<f64> {
-        let hi = oracle(plus, hz)?;
-        let lo = oracle(minus, hz)?;
-        let fd: [f64; 5] = std::array::from_fn(|i| (hi[i] - lo[i]) / (2. * h));
-        for (i, d) in five(&column.derivative).into_iter().enumerate() {
+        let hi = metrics(&oracle(plus, hz)?);
+        let lo = metrics(&oracle(minus, hz)?);
+        let fd: [f64; 15] = std::array::from_fn(|i| (hi[i] - lo[i]) / (2. * h));
+        for (i, d) in metrics(&column.derivative).into_iter().enumerate() {
             let name = &column.name;
             // A pure output shunt cancels identically from both ratios
             // when the other end is on the unexcited negative rail.
@@ -1146,16 +1209,26 @@ mod tests {
         tape.flow.clear();
         let frozen = transfers(&tape, &dc, &drives, &g, &cap, TAU * HZ, 1)?;
         let mut ablation = 0_f64;
-        let mut worst = [0_f64; 5];
-        let mut low_worst = [0_f64; 5];
+        let mut worst = [0_f64; 15];
+        let mut low_worst = [0_f64; 15];
         let mut low_count = 0;
         let low = [
             (100., analyze(&text, PORTS, 100., REFERENCE, &[], 1)?),
             (40e3, analyze(&text, PORTS, 40e3, REFERENCE, &[], 1)?),
         ];
+        // Re-evaluate the entire budget, including new areas and V_os
+        // gradients, on both sides of every published parameter.
+        let sigma = |s: &str| -> Result<_> {
+            Ok(analyze(s, PORTS, HZ, REFERENCE, MISMATCH, 1)?
+                .budget
+                .unwrap()
+                .sigma)
+        };
+        let budget = report.budget.as_ref().unwrap();
+        assert_eq!(budget.derivatives.len(), report.gradients.len());
         let mut sigma_error = 0_f64;
         let mut count = 0;
-        let mut sizing = 0;
+        let mut capacitors = 0;
         for (p, column) in report.gradients.iter().enumerate() {
             let name = &column.name;
             let nominal = column.nominal;
@@ -1173,7 +1246,7 @@ mod tests {
             } else if name.ends_with(".vto") {
                 2e-6
             } else {
-                6e-6
+                4e-6
             };
             for ratio in [step, step / 2.] {
                 let h = nominal.abs() * ratio;
@@ -1189,71 +1262,130 @@ mod tests {
                     let direct = (20. / LN_10) * (frozen[0].derivatives[p] / frozen[0].value).re;
                     ablation = relative(direct, fd_gain);
                 }
-                if size {
-                    // Re-evaluate the entire budget, including new areas
-                    // and new V_os gradients, at each sizing perturbation.
-                    let sigma = |s: &str| -> Result<_> {
-                        Ok(analyze(s, PORTS, HZ, REFERENCE, MISMATCH, 1)?
-                            .budget
-                            .unwrap()
-                            .sigma)
-                    };
-                    let fd = (sigma(&plus)? - sigma(&minus)?) / (2. * h);
-                    let d = report.budget.as_ref().unwrap().derivatives[p];
-                    let err = relative(d, fd);
-                    if err > 1e-6 {
-                        println!(
-                            "failed {name} sigma h={h:e} adjoint={d:e}, FD={fd:e}, rel={err:e}"
-                        );
-                    }
-                    sigma_error = sigma_error.max(err);
+                let fd = (sigma(&plus)? - sigma(&minus)?) / (2. * h);
+                let d = budget.derivatives[p];
+                if name.starts_with('c') {
+                    assert_eq!((d, fd), (0., 0.), "{name} sigma at h={h:e}");
+                } else {
+                    assert_ne!(fd, 0., "unresolved {name} sigma at h={h:e}");
                 }
+                let err = relative(d, fd);
+                assert!(
+                    err <= 1e-6,
+                    "{name} sigma h={h:e} adjoint={d:e}, FD={fd:e}, rel={err:e}"
+                );
+                sigma_error = sigma_error.max(err);
             }
             count += usize::from(name != "cl");
-            sizing += usize::from(size);
+            capacitors += usize::from(name.starts_with('c'));
         }
         for hz in [0., 100., 40e3, HZ] {
             let f = analyze(&text, PORTS, hz, REFERENCE, &[], 1)?.values;
             if hz == 0. {
                 assert!(relative(f.a_dm.re, f.a_dm_dc) < 1e-12);
             }
-            for (value, reference) in five(&f).into_iter().zip(oracle(&text, hz)?) {
-                assert!(relative(value, reference) < 1e-9);
+            let expected = metrics(&oracle(&text, hz)?);
+            for (i, value) in metrics(&f).into_iter().enumerate() {
+                let reference = expected[i];
+                assert!(
+                    relative(value, reference) < 1e-9,
+                    "{hz} Hz, metric {i}, {value:e} vs {reference:e}"
+                );
             }
             assert_eq!(f.v_os, report.values.v_os);
             println!("{hz:e} Hz, gain={:.5} dB, CMRR={:.5} dB, PSRR+={:.5} dB, PSRR-={:.5} dB, V_os={:.6e} V",f.av0_db,f.cmrr_db,f.psrr_pos_db,f.psrr_neg_db,f.v_os);
         }
-        println!("Two central steps, maximum relative errors [gain, CMRR, PSRR+, PSRR-, V_os]");
+        println!("Two central steps, maximum relative errors [gain, CMRR, PSRR+, PSRR-, V_os, DC gain, output offset, (re, im) for DM, CM, VDD, VSS]");
         println!("100 Hz and 40 kHz ({low_count} axes): {low_worst:?}");
         println!("8 MHz ({count} complete axes plus CL with two exact nulls): {worst:?}");
-        println!("sigma gradient ({sizing} W/L axes) max relative error {sigma_error:e}, frozen-bias gain error {ablation:e}");
+        println!("sigma gradient ({} axes including {capacitors} exact zeros) max relative error {sigma_error:e}, frozen-bias gain error {ablation:e}", budget.derivatives.len());
         assert_eq!(count, 40);
         assert_eq!(low_count, 17);
-        assert_eq!(sizing, 14);
+        assert_eq!(budget.derivatives.len(), 41);
+        assert_eq!(capacitors, 3);
         assert!(ablation > 0.5);
-        assert!(worst.iter().all(|&e| e <= 1e-6) && sigma_error <= 1e-6);
+        assert!(worst.iter().chain(&low_worst).all(|&e| e <= 1e-6) && sigma_error <= 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn triode_junction_two_step_hessian_product() -> Result<()> {
+        // Move all channel parameters and the three bias resistors together.
+        // The source and bulk are both free to move under either excitation.
+        let nominal = [10e-6, 1e-6, 0.42, 125e-6, 0.12, 1200., 500., 1500.];
+        let direction = [2e-6, -0.3e-6, 0.07, 45e-6, -0.05, 300., -120., 400.];
+        let fixture = |t: f64| {
+            let [w, l, vto, kp, lambda, rd, rs, rb] =
+                std::array::from_fn(|i| nominal[i] + t * direction[i]);
+            format!(
+                "Vdd dd 0 0.52\nVss ss 0 0\nVp ip 0 1\nVn in 0 0.32\n\
+                 M1 out ip src bulk dev m=2 w={w:e} l={l:e}\n\
+                 .model dev nmos(level=1 vto={vto:e} kp={kp:e} lambda={lambda:e} gamma=0.25 is=2n)\n\
+                 Rd out dd {rd:e}\nRs src ss {rs:e}\nRb bulk in {rb:e}\n"
+            )
+        };
+        let (c, drives, x, mut tape) = prepare(&fixture(0.), PORTS)?;
+        assert_eq!(tape.parameters.len(), nominal.len());
+        let m = &tape.transistors[0].1;
+        let local = m.terminals.map(|node| voltage(&x, node));
+        let (_, _, over, ds) = m.op_bias(&local);
+        assert!(ds > 0. && ds < over, "Vds={ds}, overdrive={over}");
+        assert_eq!(m.multiplier, 2.);
+        let (g, _) = c.ac_jacobians(0., &x)?;
+        let dc = crate::adjoint::factor(&g)?;
+        let offset = Offset::solve(&tape, &dc, &drives, &x, REFERENCE)?;
+        let mut active = false;
+        m.dc_junctions(&mut |a, b, isat, vt| {
+            let bias = voltage(&x, a) - voltage(&x, b);
+            if a != b && isat > 0. && bias > -3. * vt && bias > 0. {
+                assert_ne!(voltage(&offset.u, a), voltage(&offset.u, b));
+                active = true;
+            }
+        });
+        assert!(active);
+        let product = offset.hessian_product(&tape, &dc, &x, &direction)?;
+        assert_eq!(product.len(), nominal.len());
+        let shifted = |t| analyze(&fixture(t), PORTS, HZ, REFERENCE, &[], 1);
+        let mut worst = 0_f64;
+        for h in [1e-4, 5e-5] {
+            let hi = shifted(h)?;
+            let lo = shifted(-h)?;
+            for (p, &d) in product.iter().enumerate() {
+                let name = &tape.parameters[p].0;
+                let fd =
+                    (hi.gradients[p].derivative.v_os - lo.gradients[p].derivative.v_os) / (2. * h);
+                let err = relative(d, fd);
+                assert!(
+                    err <= 1e-6,
+                    "{name} HVP h={h:e}, adjoint={d:e}, FD={fd:e}, rel={err:e}"
+                );
+                worst = worst.max(err);
+            }
+        }
+        println!("Triode m=2 junction HVP, two steps, max relative error {worst:e}");
+
+        // Check both physical rows of each parameter, one fault at a time.
+        let reject = |tape: &Tape| {
+            offset
+                .hessian_product(tape, &dc, &x, &direction)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(tape.flow.len(), 2 * nominal.len());
+        for i in 0..tape.flow.len() {
+            tape.flow[i].df *= -1.;
+            let err = reject(&tape);
+            assert!(err.contains("inconsistent first-order stamp"), "{err}");
+            tape.flow[i].df *= -1.;
+        }
+        tape.flow.remove(0);
+        let err = reject(&tape);
+        assert!(err.contains("unexpected first-order stamp"), "{err}");
         Ok(())
     }
 
     fn bits(v: &Figures) -> [u64; 15] {
-        [
-            v.a_dm.re,
-            v.a_dm.im,
-            v.a_cm.re,
-            v.a_cm.im,
-            v.a_vdd.re,
-            v.a_vdd.im,
-            v.a_vss.re,
-            v.a_vss.im,
-            v.av0_db,
-            v.cmrr_db,
-            v.psrr_pos_db,
-            v.psrr_neg_db,
-            v.a_dm_dc,
-            v.output_offset,
-            v.v_os,
-        ]
-        .map(f64::to_bits)
+        metrics(v).map(f64::to_bits)
     }
 
     #[test]
@@ -1368,6 +1500,10 @@ mod tests {
             (passive.replace("Rdd out dd", "Rdd out 0"), "VDD"),
             (passive.replace("Rss out ss", "Rss out 0"), "VSS"),
             (format!("{passive}L1 out 0 1u\n"), "unsupported"),
+            (
+                format!("{passive}rP out dd 10k\n"),
+                "duplicate amplifier element",
+            ),
         ] {
             let e = run(&s, PORTS).unwrap_err();
             assert!(e.to_string().contains(reason), "{e}");
@@ -1400,6 +1536,34 @@ mod tests {
         ] {
             assert!(analyze(passive, PORTS, HZ, 0., &[entry], 1).is_err());
         }
+        let duplicate = [("Rp", Spread::Fixed(1.)), ("rp", Spread::Fixed(2.))];
+        let err = analyze(passive, PORTS, HZ, REFERENCE, &duplicate, 1).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate mismatch parameter"),
+            "{err}"
+        );
+        let err = analyze(
+            &text,
+            PORTS,
+            HZ,
+            REFERENCE,
+            &[("cl", Spread::Fixed(1e-13))],
+            1,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("zero input offset variance"),
+            "{err}"
+        );
+
+        let (c, drives, x, tape) = prepare(passive, PORTS)?;
+        let (g, mut cap) = c.ac_jacobians(0., &x)?;
+        let dc = crate::adjoint::factor(&g)?;
+        cap.add(drives.out, drives.branches[0], 1e-12);
+        let err = transfers(&tape, &dc, &drives, &g, &cap, TAU * HZ, 1)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("outside flow pattern"), "{err}");
         Ok(())
     }
 }
