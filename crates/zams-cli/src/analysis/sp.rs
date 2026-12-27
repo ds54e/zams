@@ -3,7 +3,7 @@ use super::{circuit, lti::prepare_sweep, Backend, Flags, LoadedDeck, Result, Tab
 use crate::front::located_at;
 use crate::scaled::{scale, Scaled};
 use crate::wave::raw::{self, Sample};
-use zams_solve::{Complex64 as Z, PortPoint, Source};
+use zams_solve::{Complex64 as Z, PortPoint};
 
 pub(super) const HELP: &str = "Sweep differential power-wave ports at the deck's DC bias.
   --p1db or --ip3 F2 selects a large-signal power sweep (see zams rf --help).
@@ -257,7 +257,9 @@ fn covariance_determinant(p: &PortPoint) -> Scaled {
 
 // A unit Norton test current drives each input in turn. The named AC drive
 // suppresses all deck AC phasors and needs no noise models or noise adjoints.
+#[cfg(test)]
 fn scattering(deck: &LoadedDeck, grid: &[f64], workers: usize) -> Result<Vec<PortPoint>> {
+    use zams_solve::Source;
     let mut builder = deck.builder()?;
     let mut ports = Vec::new();
     for (i, port) in deck.rf.analyzed_ports().iter().enumerate() {
@@ -377,7 +379,12 @@ pub(super) fn run(
             .into_iter()
             .unzip()
     } else {
-        (scattering(deck, &grid, workers)?, Vec::new())
+        let c = circuit(deck)?;
+        deck.resistances(&c)?.check_implicit_dc(&c)?;
+        let points = c
+            .port_sweep_scattering(&grid, workers, &Backend::Auto)
+            .map_err(crate::outcome::execution)?;
+        (points, Vec::new())
     };
     if points.len() != grid.len() {
         return Err("incomplete SP frequency sweep".into());
@@ -486,6 +493,35 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multiport_matches_independent_ac_drives() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("ports.sp");
+        let network = "ports\nIac a 0 ac 42\nRa a b 41\nRb b c 89\nRc c d 17\nRd d 0 57\nC1 a d 1p";
+        let ports = ["P1 a 0 z0=37", "P2 b 0", "P3 c 0 z0=75", "P4 d 0"];
+        let flags = Flags::new();
+        for n in [1, 3, 4] {
+            let list = ports[..n].join("\n");
+            std::fs::write(&path, format!("{network}\n{list}\n.sp lin 3 1meg 3meg"))?;
+            let deck = crate::deck::load_deck(&path, &flags)?;
+            let mut table = Table {
+                waveform_rows: Some(Vec::new()),
+                ..Table::default()
+            };
+            run(&deck, &flags, &mut table, 4)?;
+            let mut values = table.waveform_rows.unwrap().into_iter().map(Option::unwrap);
+            for p in scattering(&deck, &[1e6, 2e6, 3e6], 4)? {
+                assert_eq!(values.next(), Some(p.frequency_hz));
+                for s in p.s.into_iter().flatten() {
+                    let actual = Z::new(values.next().unwrap(), values.next().unwrap());
+                    assert!((actual - s).abs() <= 1e-12 * s.abs().max(1.));
+                }
+            }
+            assert_eq!(values.next(), None);
+        }
+        Ok(())
+    }
 
     fn noise(p: &PortPoint, z0: f64) -> [f64; 5] {
         super::noise(p, z0, complement(p.s[0][0]))

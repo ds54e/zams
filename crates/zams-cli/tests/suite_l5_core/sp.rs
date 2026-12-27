@@ -374,6 +374,41 @@ fn invalid_ports_and_conflicting_touchstone_outputs_fail_before_writing() {
 }
 
 #[test]
+fn four_port_sp_matches_batch_raw_bits_and_rejects_noise() {
+    let b = Bench::new();
+    let deck = "four ports\nP1 a 0 z0=37\nP2 b 0\nP3 c 0 z0=75\nP4 d 0 z0=60\n\
+                Ra a b 41\nRb b c 89\nRc c d 17\nRd d 0 57\nG1 c 0 a 0 0.02\nC1 a d 1p\n\
+                .sp lin 3 1meg 3meg";
+    let sp = csv(&success(b.run("four.sp", deck, &[])));
+    success(
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&b.0)
+            .args(["-b", "-r", "four.raw", "four.sp"])
+            .output()
+            .unwrap(),
+    );
+    let raw = fs::read(b.0.join("four.raw")).unwrap();
+    let start = raw.windows(8).position(|s| s == b"Binary:\n").unwrap() + 8;
+    let header = std::str::from_utf8(&raw[..start]).unwrap();
+    assert!(header.contains("y_4_4") && header.contains("z_4_4"));
+    // Complex frequency followed by row-major S, Y and Z.
+    assert_eq!(raw.len() - start, sp.len() * 49 * 16);
+    for (row, words) in sp.iter().zip(raw[start..].as_chunks::<8>().0.chunks(98)) {
+        assert_eq!(row.len(), 33);
+        assert_eq!(row[0].to_le_bytes(), words[0]);
+        for (x, y) in row[1..].iter().zip(&words[2..34]) {
+            assert_eq!(x.to_le_bytes(), *y);
+        }
+    }
+    let out = b.run("four.sp", &format!("{deck} 1"), &[]);
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("exactly two analyzed RF ports")
+    );
+    assert!(!b.run("four.sp", deck, &["--noise"]).status.success());
+}
+
+#[test]
 fn spectre_port_list_selects_and_orders_a_terminated_subnetwork() {
     let bench = Bench::new();
     let network = "simulator lang=spectre

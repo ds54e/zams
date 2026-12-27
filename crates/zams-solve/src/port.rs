@@ -7,6 +7,7 @@ use super::{
 use crate::error;
 use crate::linear::Backend;
 use crate::sparse_lu::NoiseAdjointScratch;
+use std::iter::empty;
 
 type Matrix = Vec<Vec<Z>>;
 
@@ -105,22 +106,25 @@ struct PortScratch {
 }
 
 impl PortScratch {
-    fn new(circuit: &Circuit, dim: usize) -> Self {
+    fn new(circuit: &Circuit, dim: usize, adjoints: bool) -> Self {
         let ports = &circuit.core.rf_ports;
         let n = ports.len();
+        let outputs = if adjoints { n } else { 0 };
         Self {
             roots: ports.iter().map(|p| p.z0.sqrt()).collect(),
             inv_roots: ports.iter().map(|p| p.inv_root()).collect(),
             rhs: vec![Z::default(); dim],
             panel: Vec::new(),
             noise: AdjointWork::default(),
-            adjoints: vec![vec![ComplexSum::default(); dim]; n],
+            adjoints: (0..outputs)
+                .map(|_| vec![ComplexSum::default(); dim])
+                .collect(),
             v: zeros(n),
             current: zeros(n),
             elimination: zeros(n),
             inv_v: zeros(n),
-            b: vec![Z::default(); n],
-            isc: vec![Z::default(); n],
+            b: vec![Z::default(); outputs],
+            isc: vec![Z::default(); outputs],
         }
     }
 }
@@ -417,9 +421,61 @@ struct PortSlots {
 }
 
 impl PortScratch {
+    // On growth, solve all rows so each correction can scatter b - A x.
+    // Keep both stamp and solution words through the differential readout.
+    fn solve_refined(&mut self, c: &Circuit, matrix: &FrozenMatrix, factors: &mut Factors<'_>) {
+        let ports = &c.core.rf_ports;
+        let mut x = vec![ComplexSum::default(); self.rhs.len()];
+        let mut r = x.clone();
+        let mut delta = self.rhs.clone();
+        for (j, port) in ports.iter().enumerate() {
+            let (p, n) = (c.residual_row(port.p), c.residual_row(port.n));
+            self.rhs.fill(Z::default());
+            inject(&mut self.rhs, p, n, 1.);
+            delta.copy_from_slice(&self.rhs);
+            x.fill(ComplexSum::default());
+            for pass in 0..=3 {
+                factors.solve(&mut delta);
+                let mut converged = true;
+                for (v, &d) in x.iter_mut().zip(&delta) {
+                    converged &= d.abs() <= f64::EPSILON * v.value().abs();
+                    v.add(d);
+                }
+                if converged || pass == 3 {
+                    break;
+                }
+                for (sum, &b) in r.iter_mut().zip(&self.rhs) {
+                    *sum = b.into();
+                }
+                for (k, col) in matrix.pattern.col_ptr.windows(2).enumerate() {
+                    let (input, slots) = match factors {
+                        Factors::Planned(plan, ..) => {
+                            let col = &plan.columns[k];
+                            (col.input, col.stamps.clone())
+                        }
+                        Factors::Pivoted(_) => (k, col[0]..col[1]),
+                    };
+                    for &(i, a, low) in &self.noise.residuals[slots] {
+                        r[i].add_scaled(x[input], a);
+                        if low != 0. {
+                            r[i].add_scaled(x[input], Z::new(0., low));
+                        }
+                    }
+                }
+                for (d, sum) in delta.iter_mut().zip(&r) {
+                    *d = sum.value();
+                }
+            }
+            for (i, out) in ports.iter().enumerate() {
+                let drop = noise_weight(&x, out.p).difference(noise_weight(&x, out.n));
+                self.v[i][j] = (drop * self.inv_roots[j]) * self.inv_roots[i];
+            }
+        }
+    }
+
     // Only the unrefined, uncompressed plan can use both traversals.
     // Leave the tail and any point requiring correction to the scalar solver.
-    fn solve_panels(
+    fn solve_panels<const NOISE: bool>(
         &mut self,
         plan: &FixedLuPlan,
         f: &FixedFactors,
@@ -438,7 +494,8 @@ impl PortScratch {
             let start = group * WIDTH;
             x.fill(PanelRow::default());
             for (j, port) in ports.iter().enumerate() {
-                inject(x, j, port.drive, self.inv_roots[start + j]);
+                let gain = if NOISE { self.inv_roots[start + j] } else { 1. };
+                inject(x, j, port.drive, gain);
             }
             x[dim] = PanelRow::default(); // ground
             for &k in columns {
@@ -457,8 +514,14 @@ impl PortScratch {
             for (i, port) in slots.iter().enumerate() {
                 let [p, n] = port.voltage;
                 for j in 0..WIDTH {
-                    self.v[i][start + j] = (x[p].get(j) - x[n].get(j)) * self.inv_roots[i];
+                    let drop = x[p].get(j) - x[n].get(j);
+                    let drive = self.inv_roots[start + j];
+                    let normalized = if NOISE { drop } else { drop * drive };
+                    self.v[i][start + j] = normalized * self.inv_roots[i];
                 }
+            }
+            if !NOISE {
+                continue;
             }
             x.fill(PanelRow::default());
             for (j, port) in ports.iter().enumerate() {
@@ -511,6 +574,16 @@ impl<'a> PortSweep<'a> {
         frequencies: &[f64],
         workers: usize,
     ) -> Result<Self> {
+        Self::build(c, matrix, frequencies, workers, true)
+    }
+
+    fn build(
+        c: &Circuit,
+        matrix: &'a FrozenMatrix,
+        frequencies: &[f64],
+        workers: usize,
+        adjoints: bool,
+    ) -> Result<Self> {
         if !(1..=SWEEP_CHUNKS).contains(&workers) {
             return Err(error("frequency sweep requires 1..=20 workers"));
         }
@@ -533,7 +606,7 @@ impl<'a> PortSweep<'a> {
                 }
             }
             columns = port_columns(plan, &terminals);
-            if share_branches(plan, &terminals) {
+            if share_branches(plan, &terminals) && adjoints {
                 adjoint = Some(PortAdjoint::new(plan));
             } else if c.core.rf_ports.len() >= WIDTH {
                 let dim = plan.columns.len();
@@ -552,8 +625,9 @@ impl<'a> PortSweep<'a> {
                 }
             }
         }
+        let dim = matrix.pattern.n;
         let lanes = (0..workers.min(frequencies.len()))
-            .map(|_| (sweep.lane(), PortScratch::new(c, matrix.pattern.n)))
+            .map(|_| (sweep.lane(), PortScratch::new(c, dim, adjoints)))
             .collect();
         Ok(Self {
             sweep,
@@ -762,6 +836,29 @@ impl Circuit {
         self.port_sweep_noise(frequencies, workers, false, backend)
     }
 
+    /// Sweep S and the nonsingular Y/Z representations with one shared set
+    /// of factors per frequency. No noise is evaluated (empty c_b, no c_y).
+    pub fn port_sweep_scattering(
+        &self,
+        frequencies: &[f64],
+        workers: usize,
+        backend: &Backend,
+    ) -> Result<Vec<PortPoint>> {
+        if self.core.rf_ports.is_empty() || frequencies.is_empty() {
+            return Err(error("RF sweep requires ports and frequencies"));
+        }
+        if frequencies.iter().any(|f| !f.is_normal() || *f < 0.) {
+            return Err(error("RF sweep requires positive finite frequencies"));
+        }
+        self.with_lti(backend, |c, _, matrix| {
+            let mut sweep = PortSweep::build(c, &matrix, frequencies, workers, false)?;
+            sweep.run(frequencies, |scratch, _, hz, factors| {
+                c.port_point::<false, false>(hz, scratch, factors, empty(), empty())
+                    .map(|(point, _)| point)
+            })
+        })
+    }
+
     /// Opt in to native BSIM4 and junction flicker. As in ngspice-47 .sp,
     /// explicit Verilog-A and behavioral noise injections always apply.
     pub fn port_sweep_noise(
@@ -945,14 +1042,15 @@ impl Circuit {
         scratch.noise.residuals.clear();
         let mut refine_all = false;
         let mut batched = 0;
-        if NOISE {
+        if NOISE || n >= WIDTH {
             match &factors {
                 Factors::Planned(plan, f, _) => {
                     let plan = adjoint.map_or(*plan, |a| &a.plan);
+                    // This prepares only the growth check and residual coefficients.
                     plan.prepare_adjoint(f, hz, false, &mut scratch.noise);
                     refine_all = !scratch.noise.residuals.is_empty();
                     if !MARGINS && !refine_all && !slots.is_empty() {
-                        batched = scratch.solve_panels(plan, f, columns, slots);
+                        batched = scratch.solve_panels::<NOISE>(plan, f, columns, slots);
                     }
                 }
                 Factors::Pivoted(lane) if n >= WIDTH => {
@@ -960,9 +1058,21 @@ impl Circuit {
                         .lu
                         .noise_factor(matrix.noise_tails(hz))
                         .needs_refinement();
+                    if !NOISE && refine_all {
+                        scratch
+                            .noise
+                            .residuals
+                            .extend(matrix.noise_tails(hz).enumerate().map(|(k, tail)| {
+                                (matrix.pattern.row_idx[k], lane.values[k] * -1., -tail.im)
+                            }));
+                    }
                 }
                 _ => {}
             }
+        }
+        if !NOISE && refine_all {
+            scratch.solve_refined(self, matrix, &mut factors);
+            batched = n;
         }
         let PortScratch {
             roots,
@@ -1074,30 +1184,39 @@ impl Circuit {
                 s[i][j] = v[i][j] - current[i][j];
             }
         }
+        // Only the noiseless two-port stability sweep needs S alone.
+        let want_yz = NOISE || !MARGINS;
+        let (y, z) = if want_yz {
+            elimination.clone_from(v);
+            let y = inverse(elimination, inv_v, 0.).then(|| parameter(current, inv_v, inv_roots));
+            // Consume current after Y, preserving inv_v for optional noise.
+            let z = inverse(current, elimination, 1.).then(|| parameter(v, elimination, roots));
+            (y, z)
+        } else {
+            (None, None)
+        };
         if !NOISE {
-            if s.iter().flatten().any(|z| !z.is_finite()) {
+            if [Some(&s), y.as_ref(), z.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|m| m.iter().flatten().any(|z| !z.is_finite()))
+            {
                 return Err(error(format!("non-finite RF port response at {hz} Hz")));
             }
             return Ok((
                 PortPoint {
                     frequency_hz: hz,
                     s,
-                    y: None,
-                    z: None,
+                    y,
+                    z,
                     c_b: Vec::new(),
                     c_y: None,
                 },
                 margins,
             ));
         }
-        elimination.clone_from(v);
-        let has_y = inverse(elimination, inv_v, 0.);
-        let y = has_y.then(|| parameter(current, inv_v, inv_roots));
-        // Current is consumed only after forming Y. The elimination buffer
-        // can now hold its inverse, while inv_v is still needed for noise.
-        let z = inverse(current, elimination, 1.).then(|| parameter(v, elimination, roots));
         let mut c_b = zeros(n);
-        let mut c_y = has_y.then(|| zeros(n));
+        let mut c_y = y.is_some().then(|| zeros(n));
         let mut sources = sources.fuse();
         if let Some(c) = &mut c_y {
             match n {
@@ -1220,6 +1339,61 @@ mod tests {
             }
         }
         words
+    }
+
+    #[test]
+    fn scattering_panels_match_scalar_near_reflection_and_noise_sweep() -> Result<()> {
+        for n in [4, 8] {
+            let mut b = CircuitBuilder::new();
+            let mut prev = GROUND;
+            for i in 0..40 {
+                let p = b.private_node();
+                if i % (40 / n) == 0 {
+                    b.rf_port(p, GROUND, 37. + i as f64, 0.)?;
+                }
+                b.resistor(p, prev, if i == 0 { 1e-5 } else { 11. });
+                b.capacitor(p, GROUND, 1e-12);
+                if i == 30 {
+                    b.capacitor(p, prev, 2e-9);
+                }
+                prev = p;
+            }
+            let c = b.build()?;
+            let grid = [1e6, 1e8, 1e7].repeat(SWEEP_CHUNKS);
+            // A short grid forces scalar solves with the same pivot history.
+            let scalar = c.port_sweep_scattering(&grid[..3], 1, &Backend::Auto)?;
+            assert!(scalar[0].s[0][0].abs() > 0.999999);
+            // A floating capacitor triggers refinement at high f only.
+            c.with_lti(&Backend::Auto, |c, _, matrix| {
+                let mut sweep = PortSweep::build(c, &matrix, &grid, 1, false)?;
+                sweep.run(&[1e11, 1e6], |w, i, hz, f| {
+                    assert!(matches!(f.factors, Factors::Planned(..)));
+                    let (p, _) = c.port_point::<false, false>(hz, w, f, empty(), empty())?;
+                    assert_eq!(w.noise.residuals.is_empty(), i == 1);
+                    assert_eq!(w.panel.is_empty(), i == 0);
+                    Ok(p)
+                })
+            })?;
+            let reference = c.port_sweep_with_workers(&grid, 1, &Backend::Auto)?;
+            for workers in [1, 4, 20] {
+                let points = c.port_sweep_scattering(&grid, workers, &Backend::Auto)?;
+                assert_eq!(points.len(), grid.len());
+                for (k, (p, q)) in points.iter().zip(&reference).enumerate() {
+                    assert_eq!(point_bits(p), point_bits(&scalar[k % 3]));
+                    assert!(p.c_b.is_empty() && p.c_y.is_none());
+                    for (a, b) in [
+                        (&p.s, &q.s),
+                        (p.y.as_ref().unwrap(), q.y.as_ref().unwrap()),
+                        (p.z.as_ref().unwrap(), q.z.as_ref().unwrap()),
+                    ] {
+                        for (&u, &v) in a.iter().flatten().zip(b.iter().flatten()) {
+                            assert!((u - v).abs() <= 1e-12 * v.abs().max(1.), "{u:?} vs {v:?}");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     // Independent allocating path for built-in sources and passive channels.

@@ -1645,7 +1645,7 @@ fn solve<'a>(
             }
             let freqs = crate::analysis::prepare_sweep(deck, "sp", &BTreeMap::new())?;
             deck.resistances(&circuit)?.check_implicit_dc(&circuit)?;
-            let points = circuit.port_sweep_with_workers(&freqs, workers, &Backend::Auto)?;
+            let points = circuit.port_sweep_scattering(&freqs, workers, &Backend::Auto)?;
             run.points = points.len();
             // An open circuit may have no Z matrix. Publish a representation
             // only when the conversion exists across the entire grid.
