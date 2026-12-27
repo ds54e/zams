@@ -7,6 +7,7 @@ pub mod aging_adjoint;
 pub mod array_dormancy;
 #[doc(hidden)]
 pub mod benchmarks;
+pub mod bjt_adjoint;
 mod branch_pool;
 pub mod campaign_fork;
 pub mod btf_preorder;
