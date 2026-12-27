@@ -328,6 +328,7 @@ impl<'a, const D: usize> Grid<'a, D> {
 struct Search<'a, const D: usize> {
     spec: &'a CornerSpec,
     output: usize,
+    enclosed: bool,
     anchors: Vec<AdjointProbe<D>>,
     scores: Vec<CornerScore>,
     top: Vec<VerifiedCorner>,
@@ -346,6 +347,7 @@ impl<'a, const D: usize> Search<'a, D> {
         Ok(Self {
             spec,
             output,
+            enclosed: false,
             anchors: Vec::new(),
             scores: vec![
                 CornerScore {
@@ -500,6 +502,7 @@ impl<'a, const D: usize> Search<'a, D> {
                 ]);
             }
         }
+        self.enclosed = true;
         Ok(())
     }
 
@@ -517,25 +520,34 @@ impl<'a, const D: usize> Search<'a, D> {
         Ok(())
     }
 
-    fn risk(&self, id: usize, safety: f64) -> f64 {
-        let score = self.scores[id];
-        match score.interval {
-            Some([lo, hi]) => match self.spec.direction {
-                Direction::Maximize => hi,
-                Direction::Minimize => -lo,
-            },
-            None => self.spec.direction.risk(score.prediction) + safety * score.delta,
+    // Empirical scores can rank a batch, but only a curvature bound or
+    // independent enclosures can prove dominance or a passing threshold.
+    fn certified_risk(&self, id: usize) -> Option<f64> {
+        if self.spec.bound.is_none() && !self.enclosed {
+            return None;
         }
+        let [lo, hi] = self.scores[id].interval?;
+        Some(match self.spec.direction {
+            Direction::Maximize => hi,
+            Direction::Minimize => -lo,
+        })
+    }
+
+    fn risk(&self, id: usize, safety: f64) -> f64 {
+        self.certified_risk(id).unwrap_or_else(|| {
+            let score = self.scores[id];
+            self.spec.direction.risk(score.prediction) + safety * score.delta
+        })
     }
 
     fn dominated(&self, id: usize, config: &AdjointCornerPruner) -> bool {
-        self.scores[id].interval.is_some()
-            && self.top.len() == config.top_k
-            && self.risk(id, config.safety)
-                < self.spec.direction.risk(self.top[config.top_k - 1].value)
+        self.top.len() == config.top_k
+            && self.certified_risk(id).is_some_and(|risk| {
+                risk < self.spec.direction.risk(self.top[config.top_k - 1].value)
+            })
     }
 
-    fn finish(self, safety: f64) -> SpecReport<D> {
+    fn finish(self) -> SpecReport<D> {
         let worst = self.top[0];
         let passed = self.spec.threshold.and_then(|threshold| {
             let direction = self.spec.direction;
@@ -548,7 +560,7 @@ impl<'a, const D: usize> Search<'a, D> {
                 .iter()
                 .enumerate()
                 .all(|(i, s)| {
-                    s.exact.is_some() || (s.interval.is_some() && self.risk(i, safety) <= limit)
+                    s.exact.is_some() || self.certified_risk(i).is_some_and(|risk| risk <= limit)
                 })
                 .then_some(true)
         });
@@ -601,6 +613,9 @@ impl AdjointCornerPruner {
         enclosures: &[Option<[f64; 2]>],
         build: impl Fn(usize) -> Result<Circuit> + Sync,
     ) -> Result<PruningReport<1>> {
+        if !self.safety.is_finite() || self.safety < 1. {
+            return Err(error("corner safety must be finite and at least one"));
+        }
         if self.extra_anchors != 0
             || spec.bound.is_some()
             || enclosures.len() != points.len()
@@ -780,10 +795,7 @@ impl AdjointCornerPruner {
             adjoint_solves,
             verified_sequence,
             pruned_ids,
-            specs: searches
-                .into_iter()
-                .map(|s| s.finish(self.safety))
-                .collect(),
+            specs: searches.into_iter().map(Search::finish).collect(),
             sha256: String::new(),
         };
         report.sha256 = report.digest(points, &axes, specs, self);
@@ -1156,6 +1168,69 @@ R3 mid 0 10k"
             safety: 1.1,
             workers: 1,
         }
+    }
+
+    #[test]
+    fn enclosed_screen_rejects_shrinking_or_nonfinite_safety_before_solving() {
+        let spec = CornerSpec {
+            bound: None,
+            ..limiter_spec()
+        };
+        for safety in [1_f64.next_down(), 0., -1., f64::NAN, f64::INFINITY] {
+            let config = AdjointCornerPruner {
+                nominal: 0,
+                extra_anchors: 0,
+                safety,
+                ..limiter_config()
+            };
+            let result = config.screen_enclosed(
+                &[[0.1], [0.2]],
+                "vin",
+                &spec,
+                &[None, Some([0., 0.2])],
+                |_| panic!("unexpected solve"),
+            );
+            assert!(result.unwrap_err().to_string().contains("safety"));
+        }
+    }
+
+    #[test]
+    fn empirical_intervals_cannot_prune_or_certify_a_pass() -> Result<()> {
+        let spec = CornerSpec {
+            bound: None,
+            ..limiter_spec()
+        };
+        let config = AdjointCornerPruner {
+            nominal: 1,
+            extra_anchors: 0,
+            max_evals: 1,
+            ..limiter_config()
+        };
+        let points = [[0.1], [0.2]];
+        let report = config.screen(
+            &points,
+            [Axis::Primitive("vin.dc")],
+            std::slice::from_ref(&spec),
+            limiter,
+        )?;
+        assert_eq!(report.status, ScreenStatus::BudgetLimited);
+        assert_eq!(report.pruned_corners, 0);
+        assert_eq!(report.specs[0].passed, None);
+
+        // Even if empirical ranking starts storing intervals, a strict
+        // predicted loss alone must never authorize a skip.
+        let grid = Grid::new(&points)?;
+        let mut search = Search::new(&spec, 0, points.len())?;
+        let anchor = Sample {
+            value: 0.1,
+            gradient: Some([0.5]),
+        };
+        search.observe(&grid, 1, &anchor, &config)?;
+        search.refresh_empirical(&grid, config.safety)?;
+        search.scores[0].interval = Some([0.04, 0.06]);
+        assert!(!search.dominated(0, &config));
+        assert_eq!(search.finish().passed, None);
+        Ok(())
     }
 
     #[test]

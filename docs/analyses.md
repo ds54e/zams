@@ -255,15 +255,24 @@ zams study sim --analysis op --corner lot=divider.sp --probe 'v(out)' \
   --prune --source Vdd --json -o grid.json
 ```
 
-Each named deck has a separate grid. Zams solves every point at a minimum
-or maximum of any varying axis. The first such point supplies a DC adjoint
-for the selected independent voltage source (default first DC voltage
-source). For grounded RC networks with sufficient conductance to fixed
-rails, Kirchhoff's current law bounds the error of the voltage prediction
-at each interior point. `--prune-safety` scales the error radius by a
-finite factor of at least one. Ties, overlapping intervals and points
-without an enclosure, including nonlinear diode and MOS points, always
-receive cold solves. The guarantee covers the specified grid only.
+Each named deck has a separate grid. With `--prune`, Zams solves every
+point at a minimum or maximum of any varying axis. The first such point
+supplies a DC adjoint for the selected independent voltage source (default
+first DC voltage source). The source can stay fixed while other parameters
+or temperature vary. Both OP modes require static built-in SPICE devices.
+They reject OSDI and switch decks.
+
+For grounded RC networks with sufficient conductance to fixed rails,
+Kirchhoff's current law bounds the voltage prediction error at each
+interior point. The bound includes `rshunt` conductance. Junction `gmin`
+adds no conductance to this passive network. `--prune-safety` scales the
+error radius by a finite factor of at least one.
+
+Zams solves a point directly if it has a negative resistance, a diode or
+MOS device, an `.ic` or `.nodeset` hint, or a `reltol`, `abstol` or `vntol`
+above the solver default. Ties, overlapping intervals and other points
+without an enclosure also receive cold solves. The guarantee covers the
+specified grid only.
 
 `summary.worst_corner` identifies the first winning point in input order.
 `summary.worst_value` comes from a solve. `summary.certified_bound` is the

@@ -177,9 +177,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
         }
     }
-    if corners.is_empty() {
-        return Err("study requires at least one --corner".into());
-    }
     // Bound the Cartesian product before replicating common options per corner.
     let mut temperatures = 0usize;
     let mut points = corners.len();
@@ -205,10 +202,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
         })
         .collect();
-    if analysis == "sim" && (prune || corners[0].value("--analysis") == Some("op")) {
+    let first = corners
+        .first()
+        .ok_or("study requires at least one --corner")?;
+    check_output_paths(&analysis, &corners)?;
+    if analysis == "sim" && (prune || first.value("--analysis") == Some("op")) {
         return pruning::run(&corners, jobs, prune);
     }
-    check_output_paths(&analysis, &corners)?;
     let jobs = jobs.unwrap_or_else(|| thread::available_parallelism().map_or(1, usize::from));
     if analysis == "pss" {
         return tuning::run(&corners, jobs);
@@ -248,7 +248,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 .output()
         }
     };
-    let profile = corners[0].value("--profile").is_some();
+    let profile = first.value("--profile").is_some();
     let grouped = json && (crate::outcome::json() || !profile || corners.len() != 1);
     let mut legacy = Vec::new();
     if grouped {
@@ -290,7 +290,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     .transpose()
                     .map_err(|e| format!("corner {name}: {e}"))?;
                 if grouped {
-                    if name != &corners[0].name {
+                    if name != &first.name {
                         write!(crate::outcome::stdout(), ",")?;
                     }
                     print_corner(name, report, summary.and_then(|s| s.runs))?;
@@ -465,12 +465,12 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
     // suppresses .control writers. Preserve normal per-corner diagnostics
     // when there is no file to protect.
     if outputs.paths.is_empty()
-        && corners[0].value("--flight-record").is_none()
-        && (analysis != "sim"
-            || corners[0].value("--probe").is_some()
-            || corners
-                .iter()
-                .all(|c| matches!(Path::new(&c.file).try_exists(), Ok(false))))
+        && corners.iter().all(|c| {
+            c.value("--flight-record").is_none()
+                && (analysis != "sim"
+                    || c.value("--probe").is_some()
+                    || matches!(Path::new(&c.file).try_exists(), Ok(false)))
+        })
     {
         return Ok(());
     }

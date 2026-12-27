@@ -13,7 +13,7 @@ use std::{
 use zams_solve::{
     corner_pruning::{AdjointCornerPruner, CornerSpec, Direction, ScreenStatus},
     linear::Backend,
-    voltage, ActiveStampSummary, BranchPool, Circuit, SensOutput, GROUND,
+    voltage, ActiveStampSummary, BranchPool, Circuit, CircuitBuilder, SensOutput, GROUND,
 };
 
 type Flags = BTreeMap<String, String>;
@@ -58,19 +58,44 @@ fn options(corner: &Corner, prune: bool) -> Result<Flags> {
 // Bound an accepted OP including the residual permitted by dc_converged.
 // The conductances below are actual stamps, after model, option, temperature
 // and parameter substitution. Unknown stamp families require an exact solve.
-fn enclosure(deck: &LoadedDeck, c: &Circuit, output: &SensOutput) -> Option<[f64; 2]> {
+fn enclosure(
+    deck: &LoadedDeck,
+    c: &Circuit,
+    output: &SensOutput,
+    defaults: [f64; 3],
+) -> Option<[f64; 2]> {
+    // Compare effective tolerances after all deck overrides.
+    let tolerances = c.newton_tolerances();
+    if tolerances
+        .into_iter()
+        .zip(defaults)
+        .any(|(active, default)| !active.is_finite() || active > default)
+    {
+        return None;
+    }
     let (p, n) = output.resolve(c).ok()?;
     let network = c.passive_linear_decomposition();
     let mut rails = BTreeMap::new();
     let mut branches = BTreeSet::new();
     let mut peak = 1.0_f64;
-    for e in deck.elements().iter().filter(|e| e.kind == 'v') {
-        let v = dc_source_value(&e.args)?;
+    for e in deck
+        .elements()
+        .iter()
+        .filter(|e| matches!(e.kind, 'v' | 'r'))
+    {
         let a = c.probe_node(&e.nodes[0])?;
         let b = c.probe_node(&e.nodes[1])?;
+        // A self-connected resistor has no triplets to check for passivity.
+        if a == b {
+            return None;
+        }
+        if e.kind == 'r' {
+            continue;
+        }
+        let v = dc_source_value(&e.args)?;
         let (node, value) = match (a, b) {
-            (node, GROUND) if node != GROUND => (node, v),
-            (GROUND, node) if node != GROUND => (node, -v),
+            (node, GROUND) => (node, v),
+            (GROUND, node) => (node, -v),
             _ => return None,
         };
         if rails.insert(node.0, value).is_some() {
@@ -89,25 +114,38 @@ fn enclosure(deck: &LoadedDeck, c: &Circuit, output: &SensOutput) -> Option<[f64
         return None;
     }
     let mut rows = vec![(0., 0.); c.initial().len()];
-    for &(i, j, g) in &network.g_lin {
-        if !g.is_normal() || (i == j) != (g > 0.) || branches.contains(&i) || branches.contains(&j)
-        {
+    // Exclude auxiliary KVL rows (including tiny signed R cards). Only
+    // the independent supply branches may be non-voltage unknowns.
+    if c.named_voltages().count() + branches.len() != rows.len() {
+        return None;
+    }
+    // g_lin preserves individual stamps, including RSHUNT. Check each
+    // before accumulation so parallel positive and negative R cannot cancel.
+    // GMIN applies to junctions, excluded above. Clean OP has no continuation shunt.
+    for &(i, j, stamp) in &network.g_lin {
+        let g = if i == j { stamp } else { -stamp };
+        if !g.is_normal() || g <= 0. || branches.contains(&i) || branches.contains(&j) {
             return None;
         }
         if i == j {
             rows[i].0 += g;
         } else if !rails.contains_key(&j) {
-            rows[i].1 -= g;
+            rows[i].1 += g;
         }
     }
 
     // Let M bound all node magnitudes. At each free node with diagonal G,
-    // |G v - sum(g_j v_j)| <= A + 1e-5 G M. The DC test allows at most
-    // max(abstol,1e-9) + 1e-6 sum |I| and sum |I| <= 2 G M. The slack
+    // |G v - sum(g_j v_j)| <= A + 1e-5 G M. Regardless of RELTOL,
+    // dc_converged allows ABSTOL + 1e-10 sum |I| or the roundoff cap
+    // 1e-9 + 1e-6 sum |I|, with sum |I| <= 2 G M. The slack
     // covers binary64 sums/products (at most 10^6 terms), KVL and rounding.
     // Require at least 10% direct conductance to fixed rails. At the largest
     // excursion E beyond the rails this gives .1 E <= A/G + 1e-5 (peak+E).
-    let absolute = 2. * c.newton_tolerances()[1].max(1e-9);
+    let [_, abstol, vntol] = tolerances;
+    let absolute = 2. * abstol.max(1e-9);
+    // A grounded source satisfies |v - V| <= min(VNTOL, 1e-12)
+    // + 1e-10 (|v| + |V|). Allow for both magnitudes and rounding.
+    let rail_error = 2. * vntol.min(1e-12) + 1e-9 * peak;
     let mut drop = 0_f64;
     for (i, &(g, free)) in rows.iter().enumerate() {
         if rails.contains_key(&i) || branches.contains(&i) {
@@ -130,7 +168,7 @@ fn enclosure(deck: &LoadedDeck, c: &Circuit, output: &SensOutput) -> Option<[f64
             return (0., 0.);
         }
         if let Some(&v) = rails.get(&node.0) {
-            return (v, 1e-8 * peak);
+            return (v, rail_error);
         }
         let (g, free) = rows[node.0];
         let mut drive = 0.;
@@ -162,7 +200,9 @@ fn load(plan: &DeckPlan<'_>, id: usize) -> Result<LoadedDeck> {
         || d.stb.is_some()
         || d.sens.is_some()
         || !d.four.is_empty()
-        || !d.extra.is_empty()
+        || d.extra
+            .iter()
+            .any(|(device, _)| !matches!(device, crate::devices::Extra::Nodeset(..)))
         || !d.libraries.is_empty()
         || !d.typed.is_empty()
         || !d.nports.is_empty()
@@ -246,6 +286,7 @@ fn sweep(
             .name
             .clone()
     };
+    let defaults = CircuitBuilder::new().newton_tolerances();
     let prepare = |id: usize| -> Result<_> {
         let d = load(plan, id)?;
         let v = d
@@ -254,14 +295,19 @@ fn sweep(
             .find(|e| e.name == source && e.kind == 'v')
             .and_then(|e| dc_source_value(&e.args))
             .ok_or_else(|| format!("expected DC voltage source {source} at point {id}"))?;
+        // The front end can store .nodeset in extra or in the base deck.
+        // Preserve both kinds of hints on the cold solve.
         let bound = if boundary(&points[id])
+            || !d.ic.is_empty()
+            || !d.nodeset.is_empty()
+            || !d.extra.is_empty()
             || d.elements()
                 .iter()
                 .any(|e| !matches!(e.kind, 'r' | 'c' | 'v'))
         {
             None
         } else {
-            enclosure(&d, &d.circuit()?, &spec.output)
+            enclosure(&d, &d.circuit()?, &spec.output, defaults)
         };
         Ok(([v], bound))
     };
@@ -399,7 +445,7 @@ pub(super) fn run(corners: &[Corner], jobs: Option<usize>, prune: bool) -> Resul
         .iter()
         .map(|c| options(c, prune))
         .collect::<Result<Vec<_>>>()?;
-    let first = &all[0];
+    let first = all.first().ok_or("study requires at least one --corner")?;
     let probe = first
         .get("--probe")
         .ok_or("study sim OP requires --probe v(node[,ref])")?;
