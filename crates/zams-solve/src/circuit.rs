@@ -5110,7 +5110,7 @@ impl TralBlockActivityStats {
 // A passive row can fail without implicating any affine stamp. Leave
 // unrelated anchors intact and let the caller handle a balance miss.
 fn wake_failed_rows(native: &mut Native, rows: &[bool]) -> bool {
-    native.wake_latent_on_rows(Some(rows))
+    native.wake_dormant_rows(rows, None) || native.wake_latent_on_rows(Some(rows))
 }
 
 // Keep the true stage entry at zero. A restamp after one or many wakes
@@ -8078,7 +8078,7 @@ impl ReducedNewton {
         let native = w.native.as_ref()?;
         if w.limited
             || self.scratch.has_limit_correction()
-            || native.tral_stats.wake_events != wakes
+            || native.chord_wakes() != wakes
             || !norm.is_finite()
             || match previous_norm {
                 Some(before) => norm > 0.35 * before || !native.can_probe_reduced(&self.scratch),
@@ -8156,10 +8156,22 @@ impl ReducedNewton {
         let native = w.native.as_ref().unwrap();
         // restore_probe owns the inputs of every native miss. SAMPLE may
         // also write limiters on lanes skipped by the probe.
-        let skipped = (self.scratch.probe_anchor_hits != 0 || native.has_latent())
+        // VX SAMPLE already saves the complete input history before any
+        // native miss. Reuse it for rollback instead of taking a second
+        // copy and displacing the accepted snapshot from the pool.
+        let vx_rollback = self.scratch.probe_anchor_hits != 0 && native.has_dormancy();
+        let skipped = (!vx_rollback && (self.scratch.probe_anchor_hits != 0 || native.has_latent()))
             .then(|| native.pool.lock().unwrap().native_snapshot());
         self.advance(1., true);
         let balance = match self.sample_endpoint(circuit, w, t, k, stage, true) {
+            Ok((None, _)) if vx_rollback => {
+                w.native
+                    .as_ref()
+                    .unwrap()
+                    .restore_sample_inputs()
+                    .map_err(|e| ReducedFailure::Nonconverged.or_fatal(e))?;
+                None
+            }
             Ok((balance, _)) => balance,
             // The expansion precedes every device callback. The live tangent
             // moves to another boundary, whose interior may still resolve.
@@ -8503,7 +8515,7 @@ impl ReducedNewton {
         let mut smooth = chords;
         let mut progress = PivotProgress::default();
         let mut stalled = 0;
-        let mut wakes = w.native.as_ref().map_or(0, |n| n.tral_stats.wake_events);
+        let mut wakes = w.native.as_ref().map_or(0, |n| n.chord_wakes());
         for iter in 0..100 {
             let start = Instant::now();
             w.newton_scratch.limited_nr.total_nr_iterations += 1;
@@ -8537,11 +8549,22 @@ impl ReducedNewton {
                 probe_limits = (w.limited, self.scratch.has_limit_correction());
                 let norm = self.scaled_residual(circuit);
                 let before = frozen_norm.take();
-                if circuit.adapter_mode == zams_api::AdapterMode::Vx
-                    && before.is_some_and(|old| !norm.is_finite() || norm >= old)
-                {
-                    if let Some(native) = &mut w.native {
-                        native.wake_dormant();
+                if let Some(old) = before.filter(|&old| !norm.is_finite() || norm >= old) {
+                    if let Some(native) = w.native.as_mut().filter(|n| n.has_dormancy()) {
+                        // Retire only writers whose scaled row failed to contract.
+                        // The packed RHS excludes private rows, checked separately.
+                        let rows = &mut w.newton_scratch.wake_rows;
+                        rows.clear();
+                        rows.resize(guess.len(), false);
+                        let mut start = 0;
+                        for &(end, scale) in &self.residual_scales {
+                            for i in start..end {
+                                let v = self.rhs[i].abs() / scale;
+                                rows[self.boundary[i]] = !v.is_finite() || v >= old;
+                            }
+                            start = end;
+                        }
+                        native.wake_dormant_rows(rows, Some((&self.scratch, old)));
                     }
                 }
                 let probe = self
@@ -8586,11 +8609,6 @@ impl ReducedNewton {
                         // The restored bias needs a fresh correction. Do not
                         // offer this delta for terminal reuse or seed another
                         // chord from the replacement factor in this stage.
-                        if circuit.adapter_mode == zams_api::AdapterMode::Vx {
-                            if let Some(native) = &mut w.native {
-                                native.wake_dormant();
-                            }
-                        }
                         frozen_failed = true;
                         smooth = false;
                         entry = None;
@@ -8652,9 +8670,9 @@ impl ReducedNewton {
             let limited = probe_limits.0 || w.limited;
             let correction = probe_limits.1 || self.scratch.has_limit_correction();
             w.newton_scratch.limited_nr.record_limits(limited, correction);
-            // Count a selective balance wake or a trust-region exit once
-            // on the first stamp that incorporates the new native laws.
-            let current = w.native.as_ref().map_or(0, |n| n.tral_stats.wake_events);
+            // VX restamps ordinary motion in place. A failed residual or
+            // a TRAL wake revokes the chord on the first replacement stamp.
+            let current = w.native.as_ref().map_or(0, |n| n.chord_wakes());
             let woke = current != wakes;
             adaptive &=
                 !woke && !w.limited && !self.scratch.has_limit_correction() && !frozen_failed;
@@ -8714,9 +8732,9 @@ impl ReducedNewton {
             } else {
                 0.
             };
-            // With a fully dormant partition the existing LU is the exact
-            // live matrix. Require the same k, every CSC slot unchanged,
-            // no builtin writers and no device wake on this iteration.
+            // A moving device can still produce the same Jacobian. Require
+            // the same k, every CSC slot unchanged, no builtin writers and
+            // no failed-row wake before reusing the existing LU.
             let stationary = circuit.adapter_mode == zams_api::AdapterMode::Vx
                 && self.packed_only
                 && self.factored_current
@@ -8863,11 +8881,6 @@ impl ReducedNewton {
             drop(rank);
             let (balance, woke) = self.sample_endpoint(circuit, w, t, k, stage, false)?;
             let Some(balance) = balance else {
-                if circuit.adapter_mode == zams_api::AdapterMode::Vx {
-                    if let Some(native) = &mut w.native {
-                        native.wake_dormant();
-                    }
-                }
                 adaptive = false;
                 smooth = false;
                 self.healthy_rank.clear();
@@ -9062,7 +9075,7 @@ impl Circuit {
             all_rows(y.len(), w.workers, |i| !failed(i, w))?
         };
         if !balanced {
-            let woke = if native.is_some_and(|n| n.has_latent()) {
+            let woke = if native.is_some_and(|n| n.has_latent() || n.has_dormancy()) {
                 // A failed absolute sample can wake more than one device.
                 // Retain the row mask for the next retry on this workspace.
                 let mut rows = std::mem::take(&mut w.newton_scratch.wake_rows);

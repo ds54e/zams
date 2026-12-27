@@ -16,10 +16,17 @@ const RADIUS: f64 = 125e-6;
 
 pub(super) struct Bank {
     pub(super) lanes: Vec<Lane>,
+    // Epochs are local to a descriptor in this bank. A different workspace
+    // can share the arena pool but must not inherit these keys.
+    pub(super) owner: Arc<()>,
+    // A cold stage retry evaluates all native laws. Keep the last accepted
+    // anchors separate from the failed stage until acceptance or rollback.
+    pub(super) retry: bool,
 }
 
 impl Bank {
     pub(super) fn new(core: &Core, devices: &[OsdiArena]) -> Option<Self> {
+        let mut offset = 0;
         let lanes: Vec<_> = devices
             .iter()
             .enumerate()
@@ -52,6 +59,8 @@ impl Bank {
                     a.active_nodes()
                 };
                 let mut lane = Lane::new(eligible, reference);
+                lane.offset = offset;
+                offset += core.layouts[i].rows.len();
                 if eligible && psp {
                     // NOI and the auxiliary branch equation are absolute.
                     // Test their motion but do not sum them into bulk KCL.
@@ -65,10 +74,15 @@ impl Bank {
                 lane
             })
             .collect();
-        lanes.iter().any(|d| d.eligible).then_some(Self { lanes })
+        lanes.iter().any(|d| d.eligible).then_some(Self {
+            lanes,
+            owner: Arc::default(),
+            retry: false,
+        })
     }
 
     pub(super) fn reset(&mut self) {
+        self.retry = false;
         for lane in &mut self.lanes {
             lane.quiet = false;
             lane.valid = false;
@@ -76,13 +90,58 @@ impl Bank {
         }
     }
 
-    fn accept(&mut self, core: &Core, before: &[f64], after: &[f64], charge: &[f64]) {
-        let mut tail = charge;
-        for (lane, layout) in self.lanes.iter_mut().zip(core.layouts.iter()) {
-            let (q, rest) = tail.split_at(layout.rows.len());
-            tail = rest;
+    pub(super) fn rollback(&mut self) {
+        self.retry = false;
+        for lane in &mut self.lanes {
+            lane.valid &= lane.committed;
+            lane.asleep &= lane.valid;
+        }
+    }
+
+    fn wake_rows<'a>(
+        &mut self,
+        slots: impl Iterator<Item = &'a InstanceSlots>,
+        rows: &[bool],
+        private: Option<(&ReducedScratch, f64)>,
+        abstol: f64,
+    ) -> u64 {
+        let mut wakes = 0;
+        for (i, (lane, device)) in self.lanes.iter_mut().zip(slots).enumerate() {
+            // Each eliminated block belongs to exactly one writer. Its
+            // pre-elimination norm covers the rows missing from the Schur RHS.
+            if lane.valid
+                && (device.touches(rows)
+                    || private.is_some_and(|(scratch, old)| {
+                        let norm = scratch.outputs[i].private_norm / abstol;
+                        !norm.is_finite() || norm >= old
+                    }))
+            {
+                wakes += u64::from(lane.asleep);
+                lane.asleep = false;
+                lane.valid = false;
+                lane.quiet = false;
+            }
+        }
+        wakes
+    }
+
+    fn accept(
+        &mut self,
+        core: &Core,
+        before: &[f64],
+        after: &[f64],
+        charge: &[f64],
+        workers: usize,
+    ) -> Result<()> {
+        self.retry = false;
+        let layouts = &core.layouts;
+        crate::linear::parallel(&mut self.lanes, workers, JOB, |i, lane| {
             if lane.eligible {
-                lane.accepted[..q.len()].copy_from_slice(q);
+                let layout = &layouts[i];
+                let n = layout.rows.len();
+                if lane.reference != n {
+                    lane.accepted[..n].copy_from_slice(&charge[lane.offset..lane.offset + n]);
+                }
                 lane.quiet = true;
                 for (i, &row) in layout.rows.iter().enumerate() {
                     let x = after[row];
@@ -92,15 +151,23 @@ impl Bank {
                 }
                 lane.valid &= lane.quiet;
                 lane.asleep &= lane.valid;
+                lane.committed = lane.valid;
             }
-        }
+            Ok(())
+        })?;
+        Ok(())
     }
 }
 
 impl Circuit {
-    pub(crate) fn accept_dormancy(&self, before: &[f64], after: &[f64], storage: Option<&[f64]>) {
+    pub(crate) fn accept_dormancy(
+        &self,
+        before: &[f64],
+        after: &[f64],
+        storage: Option<&[f64]>,
+    ) -> Result<()> {
         if self.adapter_mode != zams_api::AdapterMode::Vx {
-            return;
+            return Ok(());
         }
         let mut w = self.workspace.lock().unwrap();
         if let Some(native) = w.native.as_mut().map(|n| &mut n.inner) {
@@ -109,32 +176,140 @@ impl Circuit {
                     .and_then(|q| q.get(after.len()..))
                     .filter(|q| q.len() == native.local_charge.len())
                     .unwrap_or(&native.local_charge);
-                bank.accept(&self.core, before, after, local);
+                bank.accept(&self.core, before, after, local, native.workers)?;
             }
         }
+        Ok(())
     }
 }
 
 impl Native {
-    // Keep only the voltage/charge history on a cut. Any subsequent
-    // anchor must be rebuilt by a native call at the retry bias.
+    // A cut discards speculative captures. An untouched tangent that was
+    // valid at acceptance still refers to the same bias and charge history.
     pub(in crate::circuit) fn reject_dormancy(&mut self) {
         if let Some(bank) = &mut self.vx {
-            for lane in &mut bank.lanes {
-                lane.valid = false;
-                lane.asleep = false;
-            }
+            bank.rollback();
         }
     }
 
-    // A failed contraction or changed solver image cannot authorize another
-    // speculative solve before the next accepted step.
     pub(in crate::circuit) fn wake_dormant(&mut self) {
         if let Some(bank) = &mut self.vx {
             self.tral_stats.wake_events += bank.lanes.iter().filter(|l| l.asleep).count() as u64;
             bank.reset();
         }
     }
+
+    pub(in crate::circuit) fn restore_sample_inputs(&self) -> Result<()> {
+        self.pool.lock().unwrap().restore(&self.residual_history)
+    }
+
+    pub(in crate::circuit) fn has_dormancy(&self) -> bool {
+        self.vx.as_ref().is_some_and(|bank| !bank.retry)
+    }
+
+    // Ordinary pin motion produces a fresh native stamp in the same pass.
+    // Only a failed residual invalidates a VX chord's contraction witness.
+    pub(in crate::circuit) fn chord_wakes(&self) -> u64 {
+        if self.vx.is_some() && self.trial.is_none() {
+            self.tral_stats.defect_wakes
+        } else {
+            self.tral_stats.wake_events
+        }
+    }
+
+    pub(in crate::circuit) fn wake_dormant_rows(
+        &mut self,
+        rows: &[bool],
+        private: Option<(&ReducedScratch, f64)>,
+    ) -> bool {
+        let Some(bank) = &mut self.vx else {
+            return false;
+        };
+        let wakes = bank.wake_rows(
+            self.devices.iter().map(|d| d.slots.as_ref()),
+            rows,
+            private,
+            self.tral_tolerances[1],
+        );
+        if wakes == 0 {
+            return false;
+        }
+        self.tral_stats.wake_events += wakes;
+        self.tral_stats.defect_wakes += 1;
+        self.generation = None;
+        self.endpoint_generation = None;
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Stamp {
+    Native(u64),
+    Predicted(u64),
+}
+
+impl Stamp {
+    // A residual updates F/Q only. Its local factors still belong to the
+    // previous Jacobian, even if the residual retired its anchor.
+    pub(super) fn record(self, slot: &mut ReducedOutput) -> bool {
+        let same = matches!(self, Self::Predicted(epoch) if epoch != 0 && epoch == slot.vx_epoch);
+        slot.vx_epoch = match self {
+            Self::Native(epoch) | Self::Predicted(epoch) => epoch,
+        };
+        same
+    }
+}
+
+// Emit complete hits without entering the adapter. Pack all remaining
+// lanes into one native batch, preserving their descriptor indices, limiter
+// snapshots and the adapter's own Jacobian residency bits.
+pub(super) fn evaluate<'a, 'r>(
+    lanes: &'a mut [Lane],
+    batch: &'a mut [OsdiArena],
+    request: &DeviceEvaluation<'_>,
+    binding: impl Fn(usize) -> &'r [u32],
+    mut history: Option<&mut ProbeBatch>,
+    mut emit: impl FnMut(usize, InstanceEvalOutput<'a>, u32, Stamp),
+) -> Result<(u64, u16)> {
+    let mut misses = [const { None }; REDUCED_CHUNK];
+    let mut entries = [const { None }; REDUCED_CHUNK];
+    let mut mask = 0;
+    let mut wakes = 0;
+    let rows = |j| binding(j).iter().map(|&r| r as usize);
+    let count = lanes.len();
+    for (j, (lane, arena)) in lanes.iter_mut().zip(batch).enumerate() {
+        if lane.predict(rows(j), request) {
+            emit(j, lane.output(arena), 0, Stamp::Predicted(lane.vx_epoch));
+        } else {
+            if let Some(history) = &mut history {
+                history.miss(j, arena);
+            }
+            entries[j] = Some(lane);
+            misses[j] = Some(arena);
+            mask |= 1u32 << j;
+        }
+    }
+    let hits = count - mask.count_ones() as usize;
+    if mask != 0 {
+        OsdiArena::eval_batch_with_bits(
+            OsdiArena::packed_lanes(&mut misses, mask),
+            request.x,
+            &binding,
+            request.t,
+            request.flags,
+            request.gmin,
+            request.mapped_stamp(),
+            |j, out, bits| {
+                let lane = entries[j].take().unwrap();
+                // Never rebase a Rust tangent on a native Taylor prediction.
+                let (out, woke, epoch) = lane.observe(rows(j), request, out, bits);
+                wakes += u16::from(woke);
+                emit(j, out, bits, Stamp::Native(epoch));
+            },
+        )
+        .map_err(native_error)?;
+    }
+    Ok((hits as u64, wakes))
 }
 
 struct Term {
@@ -150,15 +325,16 @@ pub(super) struct Lane {
     valid: bool,
     asleep: bool,
     reference: usize,
+    offset: usize,
     electrical: u16,
     gmin: u64,
-    // A generation names one captured tangent, even across scratch swaps.
-    pub(super) epoch: u64,
+    // Never rewind on a wake, retry, reset or limiter image restore.
+    vx_epoch: u64,
+    committed: bool,
     pub(super) hits: u64,
     bias: Rows,
     x0: Rows,
-    f0: Rows,
-    q0: Rows,
+    anchor: [[f64; 2]; MAX_ROWS],
     accepted: Rows,
     f: Rows,
     q: Rows,
@@ -171,17 +347,18 @@ impl Lane {
         Self {
             eligible,
             reference,
+            offset: 0,
             electrical: u16::MAX,
             quiet: false,
             valid: false,
             asleep: false,
             gmin: 0,
-            epoch: 0,
+            vx_epoch: 0,
+            committed: false,
             hits: 0,
             bias: ZERO,
             x0: ZERO,
-            f0: ZERO,
-            q0: ZERO,
+            anchor: [[0.; 2]; MAX_ROWS],
             accepted: ZERO,
             f: ZERO,
             q: ZERO,
@@ -191,6 +368,9 @@ impl Lane {
     }
 
     fn close(&mut self, n: usize) {
+        if self.reference == n {
+            return;
+        }
         close_transfer(
             &mut self.f[..n],
             &mut self.q[..n],
@@ -218,14 +398,20 @@ impl Lane {
                 return false;
             }
         }
-        self.f = self.f0;
-        self.q = self.q0;
+        // The two products share the same displacement and descriptor
+        // order. Keep the pair together through the entire dot product.
+        let mut values = self.anchor;
         if moved {
             for term in &self.terms {
                 let v = dx[term.col as usize];
-                self.f[term.row as usize] += term.g * v;
-                self.q[term.row as usize] += term.c * v;
+                let row = &mut values[term.row as usize];
+                row[0] += term.g * v;
+                row[1] += term.c * v;
             }
+        }
+        for (i, [f, q]) in values.into_iter().enumerate() {
+            self.f[i] = f;
+            self.q[i] = q;
         }
         self.close(n);
         self.hits += 1;
@@ -255,13 +441,24 @@ impl Lane {
         request: &DeviceEvaluation<'_>,
         out: InstanceEvalOutput<'a>,
     ) -> (InstanceEvalOutput<'a>, bool) {
+        let (out, woke, _) = self.observe(rows, request, out, 0);
+        (out, woke)
+    }
+
+    fn observe<'a>(
+        &'a mut self,
+        rows: impl Iterator<Item = usize>,
+        request: &DeviceEvaluation<'_>,
+        out: InstanceEvalOutput<'a>,
+        bits: u32,
+    ) -> (InstanceEvalOutput<'a>, bool, u64) {
         let woke = std::mem::take(&mut self.asleep);
         self.valid = false;
         if woke {
             self.quiet = false;
         }
         if !self.eligible {
-            return (out, false);
+            return (out, false, 0);
         }
         let clean = !out.limited
             && out.bound_step.is_none()
@@ -274,14 +471,15 @@ impl Lane {
             self.quiet = false;
         }
         let n = out.f.len();
-        if self.reference == n && !(self.quiet && request.need_jacobian) {
+        let capture = self.quiet && request.need_jacobian && bits & abi::RET_ANCHOR_HIT == 0;
+        if self.reference == n && !capture {
             // With a grounded return the live rows are already independent.
-            return (out, woke);
+            return (out, woke, 0);
         }
         self.f[..n].copy_from_slice(out.f);
         self.q[..n].copy_from_slice(out.q);
         self.close(n);
-        if self.quiet && request.need_jacobian {
+        if capture {
             self.gmin = request.gmin.to_bits();
             // An extrapolated first iterate may be far from a quiet
             // accepted history. Never use that excursion as a sleep anchor.
@@ -290,9 +488,13 @@ impl Lane {
                 self.quiet &= (self.x0[i] - self.bias[i]).abs() <= RADIUS;
             }
         }
-        if self.quiet && request.need_jacobian {
-            self.f0 = self.f;
-            self.q0 = self.q;
+        if capture && self.quiet {
+            self.vx_epoch = self
+                .vx_epoch
+                .checked_add(1)
+                .expect("VX anchor epoch exhausted");
+            self.committed = false;
+            self.anchor = std::array::from_fn(|i| [self.f[i], self.q[i]]);
             self.jac.clear();
             self.jac.extend_from_slice(out.jr);
             self.jac.extend_from_slice(out.jq);
@@ -318,6 +520,7 @@ impl Lane {
                 ..out
             },
             woke,
+            if self.valid { self.vx_epoch } else { 0 },
         )
     }
 }
@@ -403,6 +606,99 @@ mod tests {
     }
 
     #[test]
+    fn vx_dormancy_recapture_cannot_reuse_a_stale_private_jacobian() {
+        let mut bank = Bank {
+            lanes: vec![Lane::new(true, 4)],
+            owner: Arc::default(),
+            retry: false,
+        };
+        let map = zams_osdi::ScatterMap::default();
+        let capture = |lane: &mut Lane, slope: f64, bits| {
+            lane.quiet = true;
+            let zero = &[0.; 4];
+            let jr = [slope];
+            lane.observe(
+                0..4,
+                &request(zero),
+                InstanceEvalOutput {
+                    scatter: &map,
+                    f: zero,
+                    q: zero,
+                    jr: &jr,
+                    jq: &[0.],
+                    lim_rhs_resist: zero,
+                    lim_rhs_react: zero,
+                    limited: false,
+                    bound_step: None,
+                },
+                bits,
+            )
+            .2
+        };
+        let mut slot = ReducedOutput::default();
+        let first = capture(&mut bank.lanes[0], 1., 0);
+        assert_ne!(first, 0);
+        assert!(!Stamp::Native(first).record(&mut slot));
+        assert!(Stamp::Predicted(first).record(&mut slot));
+        // A stateless restore can leave the arena generation unchanged.
+        // Another scratch captures a different slope at the same voltage.
+        bank.reset();
+        assert_eq!(capture(&mut bank.lanes[0], 2., abi::RET_ANCHOR_HIT), 0);
+        let next = capture(&mut bank.lanes[0], 3., 0);
+        assert!(next > first);
+        assert_eq!(bank.lanes[0].jac[0], 3.);
+        assert!(!Stamp::Predicted(next).record(&mut slot));
+        assert!(Stamp::Predicted(next).record(&mut slot));
+    }
+
+    #[test]
+    fn vx_dormancy_wakes_only_failed_flow_charge_and_private_writers() {
+        let slots: Vec<_> = (0..5)
+            .map(|i| InstanceSlots {
+                rows: vec![i].into(),
+                charge_rows: vec![Node(5 + i)],
+                static_slots: vec![],
+                charge_slots: vec![],
+                columns: vec![],
+            })
+            .collect();
+        let mut bank = Bank {
+            lanes: (0..5)
+                .map(|i| {
+                    let mut lane = Lane::new(true, 4);
+                    lane.asleep = true;
+                    lane.valid = true;
+                    lane.committed = i != 4;
+                    lane.quiet = true;
+                    lane
+                })
+                .collect(),
+            owner: Arc::default(),
+            retry: false,
+        };
+        let mut rows = [false; 10];
+        rows[0] = true;
+        rows[6] = true;
+        let mut scratch = ReducedScratch::default();
+        scratch.outputs.resize_with(5, ReducedOutput::default);
+        scratch.outputs[2].private_norm = 4e-12;
+        scratch.outputs[3].private_norm = 3e-12;
+        assert_eq!(
+            bank.wake_rows(slots.iter(), &rows, Some((&scratch, 4.)), 1e-12),
+            3
+        );
+        assert!(bank.lanes[..3]
+            .iter()
+            .all(|l| !l.valid && !l.quiet && !l.asleep));
+        assert!(bank.lanes[3..]
+            .iter()
+            .all(|l| l.valid && l.quiet && l.asleep));
+        bank.rollback();
+        assert!(bank.lanes[3].valid && bank.lanes[3].quiet && bank.lanes[3].asleep);
+        assert!(!bank.lanes[4].valid);
+    }
+
+    #[test]
     fn vx_dormancy_guard_includes_drift_gmin_and_nonfinite_bias() {
         let mut lane = Lane::new(true, 4);
         lane.valid = true;
@@ -413,7 +709,11 @@ mod tests {
         let mut req = request(&[0.; 4]);
         req.gmin = 1e-9;
         assert!(!lane.predict(0..4, &req));
-        let mut bank = Bank { lanes: vec![lane] };
+        let mut bank = Bank {
+            lanes: vec![lane],
+            owner: Arc::default(),
+            retry: false,
+        };
         bank.reset();
         assert!(!bank.lanes[0].predict(0..4, &request(&[0.; 4])));
     }

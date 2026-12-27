@@ -140,7 +140,7 @@ jobs:
           cargo test --offline --locked -p zams-cli --lib --bins \
             --test suite_l3_frontend --test suite_l4_cli --test suite_l5_core --test suite_l6_pdk \
             --test suite_l7_v012 --test suite_l8_v013_v014 \
-            --test cosim --test workflow --test v012_cosim_fst_vectors --test v0270_fst_surfer \
+            --test cosim --test workflow --test preset_vx_dormancy --test v012_cosim_fst_vectors --test v0270_fst_surfer \
             --test v013_cross_backend_parity --test v013_runner_v2_host --test v0380_cosim_power \
             --test v0420_cosim_isolation --test v0430_cosim_stb \
             --test v0490_acmi_bench_report --test v0490_hardening_a
@@ -365,7 +365,7 @@ jobs:
           cargo test --offline --locked -p zams-cli --lib --bins `
             --test suite_l3_frontend --test suite_l4_cli --test suite_l5_core --test suite_l6_pdk `
             --test suite_l7_v012 --test suite_l8_v013_v014 `
-            --test cosim --test workflow --test v012_cosim_fst_vectors --test v0270_fst_surfer `
+            --test cosim --test workflow --test preset_vx_dormancy --test v012_cosim_fst_vectors --test v0270_fst_surfer `
             --test v013_cross_backend_parity --test v013_runner_v2_host --test v0380_cosim_power `
             --test v0420_cosim_isolation --test v0430_cosim_stb `
             --test v0490_acmi_bench_report --test v0490_hardening_a `

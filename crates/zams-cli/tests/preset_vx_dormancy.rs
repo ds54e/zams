@@ -1,5 +1,5 @@
-//! End-to-end transient preset checks. No external PDK for the parser,
-//! guard or BASE0 trajectory checks. The native test uses the local bundle.
+//! End-to-end transient checks, including a portable nonlinear OSDI capacitor.
+//! Only the additional Berkeley BSIM4 cases need the external model bundle.
 #[allow(dead_code)]
 #[path = "../../zams-osdi/tests/support/native.rs"]
 mod fixture;
@@ -50,6 +50,17 @@ fn success(out: Output) -> (String, String) {
     let log = String::from_utf8(out.stderr).unwrap();
     assert!(out.status.success(), "{log}");
     (String::from_utf8(out.stdout).unwrap(), log)
+}
+
+fn samples(s: &str) -> Vec<Vec<f64>> {
+    s.lines()
+        .skip(1)
+        .map(|row| {
+            row.split(',')
+                .map(|v| v.parse::<f64>().unwrap())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>()
 }
 
 #[test]
@@ -166,16 +177,6 @@ Roff top 0 1e24
         );
         assert_eq!(wave, other);
     }
-    let samples = |s: &str| {
-        s.lines()
-            .skip(1)
-            .map(|row| {
-                row.split(',')
-                    .map(|v| v.parse::<f64>().unwrap())
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>()
-    };
     let actual = samples(&wave);
     assert_eq!(actual.len(), 560);
     assert!(actual.iter().any(|r| r[1] < 0.2) && actual.iter().any(|r| r[1] > 1.1));
@@ -198,4 +199,131 @@ Roff top 0 1e24
             }
         }
     }
+}
+
+// Gate and return are separate floating plates. All MOS terminals belong to
+// this island. No unrelated transistor can contribute to the wake counters.
+// The driver resistor makes the DAC plate a reducible passive row.
+fn floating_plates(cells: usize, stop: &str) -> String {
+    let mut deck = format!(
+        "Floating MOS plates
+.model nch bsim4_ecl type=1
+Vdac in 0 PWL(0 0 1n 80u 1.5n 1.2 2.5n 1.20008)
+.tran 10p {stop} 0 0.5p uic
+.save v(dac0) v(top0) v(bot0)
+"
+    );
+    for i in 0..cells {
+        writeln!(
+            deck,
+            "Nsw{i} bot{i} top{i} bot{i} bot{i} nch w=10u l=1u
+Rdrv{i} in dac{i} 10k
+C0x{i} top{i} dac{i} 8f
+C1x{i} top{i} 0 2f
+C2x{i} bot{i} 0 6f
+R0x{i} top{i} 0 1e24
+R1x{i} bot{i} 0 1e24"
+        )
+        .unwrap();
+    }
+    deck.push_str(".end\n");
+    deck
+}
+
+fn activity(log: &str) -> (u64, u64) {
+    assert_eq!(field(log, "reduced_newton_active="), "true", "{log}");
+    (
+        field(log, "dormant_evals=").parse().unwrap(),
+        field(log, "wake_events=").parse().unwrap(),
+    )
+}
+
+fn check_mos_plate(lib: &Path, mock: bool) {
+    let dir = fixture::build_dir();
+    let simulate = |p, n| success(run(&dir, p, n, &["--osdi", lib.to_str().unwrap()]));
+    // Use one MOSFET for time-local evidence. The slow ramps stay within
+    // the anchor radius, separated by a large edge and RC settling.
+    let prefix = |stop| {
+        fs::write(dir.join("dut.sp"), floating_plates(1, stop)).unwrap();
+        simulate("vx", 1)
+    };
+    let (early, early_wakes) = activity(&prefix("1n").1);
+    let (edge, wakes) = activity(&prefix("1.7n").1);
+    let (wave, log) = prefix("2.5n");
+    let (hits, total_wakes) = activity(&log);
+    assert!(
+        early > 0 && wakes > early_wakes && total_wakes >= wakes && hits > edge,
+        "{log}"
+    );
+    let actual = samples(&wave);
+    assert_eq!(actual.len(), 250);
+    assert!(actual.last().unwrap()[2] > 0.6 && actual.last().unwrap()[3] > 0.3);
+    for row in &actual {
+        let (dac, gate, bulk) = (row[1], row[2], row[3]);
+        // UIC starts uncharged. Gate charge redistributes between plates
+        // and cancels in their sum. Both bleeds lose < 1e-32 C in 2.5 ns.
+        let top = 8. * (gate - dac) + 2. * gate;
+        let bottom = 6. * bulk;
+        assert!(((top + bottom) * 1e-15).abs() < 5e-27, "{row:?}");
+        if mock {
+            // Also check each plate independently using the fixture's
+            // nonlinear gate charge in fC, including during wake-up.
+            let v = gate - bulk;
+            let qg = v * (4. + v * v);
+            assert!(
+                (top + qg).abs() < 1e-6 && (bottom - qg).abs() < 1e-6,
+                "{row:?}"
+            );
+        }
+    }
+    for (preset, tol) in [("mx", 1e-6), ("cx", 5e-5)] {
+        let reference = samples(&simulate(preset, 1).0);
+        assert_eq!(actual.len(), reference.len());
+        for (row, want) in actual.iter().zip(reference) {
+            assert_eq!(row[0].to_bits(), want[0].to_bits());
+            for i in 1..4 {
+                assert!((row[i] - want[i]).abs() < tol, "{preset} {row:?} {want:?}");
+            }
+        }
+    }
+    // Cross the parallel dispatch threshold and include a partial batch.
+    fs::write(dir.join("dut.sp"), floating_plates(129, "2.5n")).unwrap();
+    let (serial, log) = simulate("vx", 1);
+    let (hits, wakes) = activity(&log);
+    assert!(hits > 0 && wakes > 0, "{log}");
+    for n in [2, 4, 8] {
+        let (other, profile) = simulate("vx", n);
+        assert_eq!(activity(&profile), (hits, wakes));
+        assert_eq!(
+            field(&profile, "trajectory_hash="),
+            field(&log, "trajectory_hash=")
+        );
+        assert_eq!(other, serial);
+    }
+}
+
+#[test]
+fn mock_osdi_floating_gate_conserves_charge_through_sleep_wake_sleep() {
+    let dir = fixture::build_dir();
+    let lib = dir.join("mos.osdi");
+    fixture::compile(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_bsim.c"),
+        &lib,
+        &[
+            "-DMODEL_NAME=\"bsim4_ecl\"",
+            "-DREAL_VERSION",
+            "-DVX_CHARGE",
+        ],
+    );
+    check_mos_plate(&lib, true);
+}
+
+#[test]
+fn bsim4_floating_gate_conserves_charge_through_sleep_wake_sleep() {
+    let lib = osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+    if !lib.is_file() {
+        eprintln!("optional native test needs {}", lib.display());
+        return;
+    }
+    check_mos_plate(&lib, false);
 }

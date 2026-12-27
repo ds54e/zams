@@ -912,9 +912,11 @@ impl Flat {
             }
             inject(dst.charge, q, out.q[k]);
             if request.mode.limit {
-                dst.corrections.add(&mut dst.lim[row], out.lim_rhs_resist[k]);
+                dst.corrections
+                    .add(&mut dst.lim[row], out.lim_rhs_resist[k]);
                 if q != GROUND {
-                    dst.corrections.add(&mut dst.qlim[q.0], out.lim_rhs_react[k]);
+                    dst.corrections
+                        .add(&mut dst.qlim[q.0], out.lim_rhs_react[k]);
                 }
             }
         }
@@ -1082,7 +1084,7 @@ pub(super) struct Workspace {
     tiles: Vec<AlignedTile>,
     outputs: Vec<EvalStamps<'static>>,
     endpoint_flow: Vec<f64>,
-    endpoint_status: Vec<(bool, f64)>,
+    endpoint_status: Vec<(bool, f64, u64, u16)>,
 }
 
 #[cfg(test)]
@@ -1842,7 +1844,7 @@ impl Colors {
         Workspace {
             endpoint_flow: vec![0.; self.endpoint.as_ref().map_or(0, |p| p.len)],
             endpoint_status: self.endpoint.as_ref().map_or_else(Vec::new, |_| {
-                vec![(false, f64::INFINITY); count.div_ceil(EVAL_DEVICES)]
+                vec![(false, f64::INFINITY, 0, 0); count.div_ceil(EVAL_DEVICES)]
             }),
             tiles: self
                 .batches
@@ -1917,7 +1919,7 @@ impl Colors {
         }
     }
 
-    // An all-native endpoint can consume each borrowed result immediately.
+    // The endpoint tape consumes native and dormant outputs immediately.
     // No output reference crosses a worker boundary. The shared row sums
     // wait for all callbacks, including the last partial job, to succeed.
     #[allow(clippy::too_many_arguments)]
@@ -1925,6 +1927,7 @@ impl Colors {
         &self,
         plan: &tape::Endpoint,
         arenas: &mut [OsdiArena],
+        vx: Option<&mut [vx::Lane]>,
         counters: Option<(Bsim4Pass, &mut [Bsim4Batch])>,
         workspace: &mut Workspace,
         charge: &mut [f64],
@@ -1935,6 +1938,7 @@ impl Colors {
         let mut counters = counters
             .into_iter()
             .flat_map(|(pass, batches)| batches.iter_mut().map(move |batch| (pass, batch)));
+        let mut lanes = vx.unwrap_or_default().chunks_mut(EVAL_DEVICES);
         let mut flows = workspace.endpoint_flow.as_mut_slice();
         let mut charges = &mut *charge;
         let jobs = arenas
@@ -1951,51 +1955,79 @@ impl Colors {
                 flows = rest;
                 let (q, rest) = std::mem::take(&mut charges).split_at_mut(n);
                 charges = rest;
-                (native, batch, offsets, counters.next(), status, f, q)
+                (
+                    native,
+                    batch,
+                    offsets,
+                    counters.next(),
+                    status,
+                    f,
+                    q,
+                    lanes.next(),
+                )
             });
         eval_jobs(
             jobs,
             workers,
-            |(native, batch, offsets, counter, status, f, q)| {
+            |(native, batch, offsets, counter, status, f, q, lanes)| {
                 if let Some((pass, counter)) = counter {
                     counter.begin(pass, native);
                 }
                 let mut limited = false;
                 let mut bound = f64::INFINITY;
-                let bindings = offsets.windows(2).map(|p| &batch.voltage[p[0][0]..p[1][0]]);
-                let mut pos = 0;
-                OsdiArena::eval_mapped_batch(
-                    native,
-                    request.x,
-                    bindings,
-                    request.t,
-                    request.flags,
-                    request.bias(),
-                    request.mapped_stamp(),
-                    |out| {
-                        let end = pos + out.f.len();
-                        f[pos..end].copy_from_slice(out.f);
-                        q[pos..end].copy_from_slice(out.q);
-                        pos = end;
-                        limited |= out.limited;
-                        if let Some(h) = out.bound_step {
-                            bound = bound.min(h);
-                        }
-                    },
-                )
-                .map_err(native_error)?;
-                *status = (limited, bound);
+                let mut store = |pos: usize, out: zams_osdi::InstanceEvalOutput<'_>| {
+                    let end = pos + out.f.len();
+                    f[pos..end].copy_from_slice(out.f);
+                    q[pos..end].copy_from_slice(out.q);
+                    limited |= out.limited;
+                    if let Some(h) = out.bound_step {
+                        bound = bound.min(h);
+                    }
+                };
+                let (hits, wakes) = if let Some(lanes) = lanes {
+                    vx::evaluate(
+                        lanes,
+                        native,
+                        request,
+                        |j| &batch.voltage[offsets[j][0]..offsets[j + 1][0]],
+                        None,
+                        |j, out, _, _| store(offsets[j][0] - offsets[0][0], out),
+                    )?
+                } else {
+                    let bindings = offsets.windows(2).map(|p| &batch.voltage[p[0][0]..p[1][0]]);
+                    let mut pos = 0;
+                    OsdiArena::eval_mapped_batch(
+                        native,
+                        request.x,
+                        bindings,
+                        request.t,
+                        request.flags,
+                        request.bias(),
+                        request.mapped_stamp(),
+                        |out| {
+                            let n = out.f.len();
+                            store(pos, out);
+                            pos += n;
+                        },
+                    )
+                    .map_err(native_error)?;
+                    (0, 0)
+                };
+                *status = (limited, bound, hits, wakes);
                 Ok(())
             },
         )?;
         plan.run(&workspace.endpoint_flow, charge, buffers, workers)?;
         let mut limited = false;
         let mut bound = f64::INFINITY;
-        for &(l, h) in &workspace.endpoint_status {
+        let (mut hits, mut wakes) = (0, 0);
+        for &(l, h, predicted, woke) in &workspace.endpoint_status {
             limited |= l;
             bound = bound.min(h);
+            hits += predicted;
+            wakes += u64::from(woke);
         }
-        Ok((limited, bound, 0, 0))
+        Ok((limited, bound, hits, wakes))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2019,11 +2051,15 @@ impl Colors {
                 && !request.need_jacobian
                 && !request.latent
                 && request.trial.is_none()
-                && bypass.is_none()
+                && matches!(bypass, None | Some(BypassSlice::Vx(_)))
                 && taylor.is_none()
         }) {
+            let vx = match bypass {
+                Some(BypassSlice::Vx(lanes)) => Some(lanes),
+                _ => None,
+            };
             return self.sample(
-                plan, arenas, counters, workspace, charge, buffers, workers, request,
+                plan, arenas, vx, counters, workspace, charge, buffers, workers, request,
             );
         }
         let corrections = buffers.corrections;

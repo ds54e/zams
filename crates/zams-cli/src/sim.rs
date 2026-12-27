@@ -396,9 +396,9 @@ impl Preset {
 
     fn v_bypass(self) -> f64 {
         match self {
-            Self::Cx | Self::Vx => 0.,
+            Self::Cx => 0.,
             Self::Ax => 1e-6,
-            Self::Mx => 1e-4,
+            Self::Mx | Self::Vx => 1e-4,
         }
     }
 
@@ -4318,7 +4318,12 @@ mod tests {
             "bypass\nR1 a 0 1k\n.option reltol=1e-4\n.tran 10p 1u\n.end\n",
             None,
         )?;
-        for (preset, expected) in [(Preset::Cx, 0.), (Preset::Ax, 1e-6), (Preset::Mx, 1e-4)] {
+        for (preset, expected) in [
+            (Preset::Cx, 0.),
+            (Preset::Ax, 1e-6),
+            (Preset::Mx, 1e-4),
+            (Preset::Vx, 1e-4),
+        ] {
             let mut deck = original.clone();
             preset.configure_deck(&mut deck, &Default::default())?;
             if preset == Preset::Cx {
@@ -4330,7 +4335,7 @@ mod tests {
                 .map(|s| s.parse::<f64>())
                 .transpose()?;
             assert_eq!(requested.unwrap_or(0.), expected);
-            let rtol = if preset == Preset::Mx { 2.5e-4 } else { 1e-4 };
+            let rtol = if preset.mx_defaults() { 2.5e-4 } else { 1e-4 };
             assert_eq!(deck.transient_config()?.rtol, rtol);
         }
         Ok(())

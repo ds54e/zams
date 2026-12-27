@@ -40,9 +40,9 @@ use zams_osdi::{
 fn bsim4_preset(mode: zams_api::AdapterMode) -> u32 {
     use zams_api::AdapterMode;
     match mode {
-        AdapterMode::Off | AdapterMode::Vx => 0,
+        AdapterMode::Off => 0,
         AdapterMode::Ax => abi::EVAL_BYPASS_AX,
-        AdapterMode::Mx => abi::EVAL_BYPASS_MX,
+        AdapterMode::Mx | AdapterMode::Vx => abi::EVAL_BYPASS_MX,
     }
 }
 
@@ -3861,6 +3861,7 @@ pub(super) struct ReducedScratch {
     outputs: Vec<ReducedOutput>,
     passives: Vec<PassiveChunk>,
     private_owner: std::sync::Weak<JacobianGeneration>,
+    vx_owner: std::sync::Weak<()>,
     jacobian_generation: u64,
     summaries: Vec<ReducedSummary>,
     scatter: scatter::ScatterCache,
@@ -4992,7 +4993,7 @@ impl ReducedDevicePlan {
         probe: Option<[f64; 3]>,
         mut history: Option<&mut ProbeBatch>,
         tangents: Option<TangentSlice<'a>>,
-        vx: Option<(u64, &'a mut [vx::Lane])>,
+        vx: Option<&'a mut [vx::Lane]>,
         hits: &mut u64,
         devs: &'a mut [Instance],
         dst: &mut [ReducedOutput],
@@ -5027,7 +5028,6 @@ impl ReducedDevicePlan {
         }
         if !MEASURE
             && gather.direct
-            && vx.is_none()
             && request.trial.is_none()
             && locked.is_none()
             && tangents.is_none()
@@ -5044,6 +5044,8 @@ impl ReducedDevicePlan {
                 lane_bits,
                 strict,
                 history,
+                vx,
+                hits,
                 dst,
                 jac,
                 summary,
@@ -5064,53 +5066,22 @@ impl ReducedDevicePlan {
         let mut captured = 0u32;
         let mut waking = 0u32;
         let mut unchanged = 0u32;
-        if let Some((generation, lanes)) = vx {
-            let mut misses = [const { None }; REDUCED_CHUNK];
-            let mut entries = [const { None }; REDUCED_CHUNK];
-            let mut mask = 0;
-            let rows = |j: usize| self.binding(first + j).iter().map(|&r| r as usize);
-            for (j, (lane, arena)) in lanes.iter_mut().zip(batch).enumerate() {
-                if lane.predict(rows(j), request) {
-                    // Same split G/C as this slot's last Jacobian. The Schur
-                    // worker also checks k and the passive block revision.
+        if let Some(lanes) = vx {
+            (*hits, summary.wakes) = vx::evaluate(
+                lanes, batch, request, |j| self.binding(first + j), history,
+                |j, out, bits, stamp| {
+                    lane_bits[j] = bits;
                     if request.need_jacobian {
-                        if dst[j].vx_epoch == lane.epoch {
+                        if stamp.record(&mut dst[j]) {
                             unchanged |= 1 << j;
                         }
-                        dst[j].vx_epoch = lane.epoch;
+                        if matches!(stamp, vx::Stamp::Predicted(_)) {
+                            synthetic |= 1 << j;
+                        }
                     }
-                    values[j] = Some(ReducedValues::Active(lane.output(arena)));
-                    *hits += 1;
-                } else {
-                    if let Some(history) = &mut history {
-                        history.miss(j, arena);
-                    }
-                    if request.need_jacobian {
-                        lane.epoch = generation;
-                        dst[j].vx_epoch = generation;
-                    }
-                    entries[j] = Some(lane);
-                    misses[j] = Some(arena);
-                    mask |= 1 << j;
-                }
-            }
-            if mask != 0 {
-                OsdiArena::eval_mapped_batch_indexed(
-                    OsdiArena::packed_lanes(&mut misses, mask),
-                    request.x,
-                    |j| self.binding(first + j),
-                    step.t,
-                    request.flags,
-                    step.gmin,
-                    request.mapped_stamp(),
-                    |j, out| {
-                        let (out, woke) = entries[j].take().unwrap().miss(rows(j), request, out);
-                        summary.wakes += u16::from(woke);
-                        values[j] = Some(ReducedValues::Active(out));
-                    },
-                )
-                .map_err(native_error)?;
-            }
+                    values[j] = Some(ReducedValues::Active(out));
+                },
+            )?;
         } else if let Some(mut cache) = tangents {
             // Use packed boundary/private coordinates for both lookup
             // and capture. Batch misses across holes, retaining each
@@ -5816,6 +5787,7 @@ impl ReducedDevicePlan {
         let mut tangent = None;
         let mut tangent_stats = None;
         let mut vx = None;
+        let mut vx_retry = false;
         let stage = arenas.stage.get();
         let key = [
             stage,
@@ -5908,6 +5880,7 @@ impl ReducedDevicePlan {
             {
                 devices = &mut native.devices;
             }
+            vx_retry = native.vx.as_ref().is_some_and(|bank| bank.retry);
             if native.reduced_newton
                 && trial.is_none()
                 && mode.analysis == Analysis::Tran
@@ -5915,6 +5888,7 @@ impl ReducedDevicePlan {
                 && !mode.init
                 && !arenas.exact_step
                 && step.k > 0.
+                && !vx_retry
                 && native.vx.is_some()
             {
                 vx = native
@@ -5936,7 +5910,7 @@ impl ReducedDevicePlan {
             mode,
             arenas.bsim4_preset,
             arenas.exact(arenas.taylor_sample_stage == Some(stage)),
-            false,
+            vx_retry,
         );
         let pass = (flags & (abi::EVAL_BYPASS_AX | abi::EVAL_BYPASS_MX) != 0)
             .then(|| arenas.bsim4_pass(need_jacobian, measured));
@@ -5977,9 +5951,13 @@ impl ReducedDevicePlan {
         outputs.resize_with(self.devices.len(), ReducedOutput::default);
         // An exact retry or initialization pass can replace the split
         // tangent. Only a VX pool can own these generation keys.
-        if arenas.vx && need_jacobian && vx.is_none() {
-            for slot in outputs.iter_mut() {
-                slot.vx_epoch = 0;
+        if arenas.vx && need_jacobian {
+            let owner = vx.as_ref().map(|(bank, _)| &bank.owner);
+            if owner.is_none_or(|key| scratch.vx_owner.as_ptr() != Arc::as_ptr(key)) {
+                scratch.vx_owner = owner.map(Arc::downgrade).unwrap_or_default();
+                for slot in outputs.iter_mut() {
+                    slot.vx_epoch = 0;
+                }
             }
         }
         let workers = eval_workers(arenas.workers, self.devices.len());
@@ -6013,7 +5991,6 @@ impl ReducedDevicePlan {
         let mut history = scratch.probe_history.iter_mut();
         let mut strict = arenas.strict.chunks_mut(chunk);
         let mut instances = devices.chunks_mut(chunk);
-        let generation = arenas.generation;
         let mut dormant = vx.as_mut().map(|(bank, _)| bank.lanes.chunks_mut(chunk));
         let mut shadow = if MEASURE {
             arenas.shadow.as_deref_mut()
@@ -6052,10 +6029,7 @@ impl ReducedDevicePlan {
                         None
                     },
                     slab.as_mut().map(|cache| cache.take(batch.len())),
-                    dormant
-                        .as_mut()
-                        .and_then(Iterator::next)
-                        .map(|lanes| (generation, lanes)),
+                    dormant.as_mut().and_then(Iterator::next),
                     batch,
                     instances.next().unwrap_or_default(),
                     if need_slots {
@@ -6115,8 +6089,18 @@ impl ReducedDevicePlan {
                     let current =
                         passives.prepare(blocks(i), passive_generation, step.k, fixed_passives);
                     if current && refresh_jacobian {
-                        // Retire active and affine keys while keeping the packed G + kC.
-                        passives.invalidate_factors();
+                        if lanes.is_some() {
+                            // Only a bank-owned split tangent can outlive a
+                            // limiter rollback. Recheck the epoch at emission.
+                            for slot in &mut *dst {
+                                slot.native_jac = false;
+                                if slot.vx_epoch == 0 {
+                                    slot.active_revision = 0;
+                                }
+                            }
+                        } else {
+                            passives.invalidate_factors();
+                        }
                     }
                 }
                 let result = Self::evaluate_chunk::<MEASURE>(
@@ -7086,8 +7070,12 @@ impl Arenas {
 
     pub(super) fn configured(devices: Vec<OsdiArena>, mode: zams_api::AdapterMode) -> Self {
         let mut arenas = Self::new(devices);
-        arenas.bsim4_preset = bsim4_preset(mode);
         arenas.vx = mode == zams_api::AdapterMode::Vx;
+        // A batch callback alone does not guarantee a native MX anchor.
+        // Leave the indexed OpenVAF path and its finger replay intact.
+        if !arenas.vx || arenas.devices.iter().any(OsdiArena::has_mx_hot) {
+            arenas.bsim4_preset = bsim4_preset(mode);
+        }
         arenas
     }
 
@@ -7298,7 +7286,7 @@ impl Arenas {
         // Even a small limiter image touches a separate arena per device.
         // On large BSIM4 banks reuse the evaluation workers for these
         // ordered, disjoint refreshes. Initial capture keeps its witness.
-        let (lanes, grain) = if self.small_state_bank && self.bsim4_preset != 0 {
+        let (lanes, grain) = if self.small_state_bank && (self.bsim4_preset != 0 || self.vx) {
             (
                 workers_for(self.workers, images.len(), JOB),
                 4 * REDUCED_CHUNK,
@@ -7557,9 +7545,8 @@ impl Circuit {
     pub(crate) fn solver_policy(&self) -> Result<zams_api::SolverPolicy> {
         use zams_api::AdapterMode;
         let adapter = match self.with_adapter_bypass(|_, arenas| arenas.bsim4_preset) {
-            // VX owns its tangents in the solver and sends no native bypass
-            // flags. It still has a distinct trajectory and cache identity.
-            None if self.adapter_mode == AdapterMode::Vx => AdapterMode::Vx,
+            // Sharing a native MX policy does not share the VX trajectory.
+            _ if self.adapter_mode == AdapterMode::Vx => AdapterMode::Vx,
             None => AdapterMode::Off,
             Some(abi::EVAL_BYPASS_AX) => AdapterMode::Ax,
             Some(abi::EVAL_BYPASS_MX) => AdapterMode::Mx,
@@ -9702,7 +9689,10 @@ impl Native {
     }
 
     pub(super) fn discard_trial(&mut self) {
-        self.wake_dormant();
+        if let Some(bank) = &mut self.vx {
+            bank.rollback();
+            bank.retry = true;
+        }
         self.jacobian_generation.bump();
         self.reset_bypass();
         if self.trial.is_some() {
@@ -11158,7 +11148,7 @@ impl Native {
             mode,
             arenas.bsim4_preset,
             arenas.exact(exact || reduced_replay),
-            retry,
+            retry || self.vx.as_ref().is_some_and(|bank| bank.retry),
         );
         let mut counter_pass = None;
         if flags & (abi::EVAL_BYPASS_AX | abi::EVAL_BYPASS_MX) != 0 {
@@ -11216,7 +11206,7 @@ impl Native {
             && mode.analysis == Analysis::Tran
             && matches!(form, StampForm::Absolute | StampForm::EndpointReplay)
             && !arenas.exact_step
-            && self.vx.is_some();
+            && self.vx.as_ref().is_some_and(|bank| !bank.retry);
         if vx_sample {
             slab = self
                 .vx
@@ -11783,6 +11773,7 @@ mod tests {
         assert_eq!(bsim4_preset(AdapterMode::default()), 0);
         assert_eq!(bsim4_preset(AdapterMode::Ax), abi::EVAL_BYPASS_AX);
         assert_eq!(bsim4_preset(AdapterMode::Mx), abi::EVAL_BYPASS_MX);
+        assert_eq!(bsim4_preset(AdapterMode::Vx), abi::EVAL_BYPASS_MX);
     }
 
     #[test]
@@ -17890,7 +17881,7 @@ mod tests {
         let kept: Vec<_> = red.iter().map(Option::is_some).collect();
         let plan = ReducedDevicePlan::build(&c.core, &kept, &red, &blocks);
         let x = vec![0.; c.core.init.len()];
-        c.accept_dormancy(&x, &x, None);
+        c.accept_dormancy(&x, &x, None)?;
         let mut w = c.workspace.lock().unwrap();
         let n = w.native.as_mut().unwrap();
         n.set_fast_residual(true);

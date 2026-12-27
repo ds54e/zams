@@ -2621,6 +2621,11 @@ impl OsdiArena {
             .is_some_and(|id| Arc::ptr_eq(id, &saved.owner))
     }
 
+    /// The batch adapter negotiated overwrite and the host MX reference layout.
+    pub fn has_mx_hot(&self) -> bool {
+        self.lib.mx_hot && self.is_berkeley_bsim4()
+    }
+
     /// The adapter explicitly declares an initialized, pointer-free reference.
     pub fn has_mx_bypass_layout(&self) -> bool {
         self.lib.bypass_words != 0
