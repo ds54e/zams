@@ -217,6 +217,7 @@ pub struct Outcome {
     pub artifacts: Vec<String>,
     pub fields: std::collections::BTreeMap<String, String>,
     pub provenance: std::collections::BTreeMap<String, String>,
+    /// None withholds the worker count for a worker-independent report.
     pub threads: Option<usize>,
     pub body: Vec<u8>,
     pub sim_csv: bool,
@@ -294,7 +295,7 @@ pub fn start(json: bool, threads: Option<usize>) {
         json,
         phase: Mutex::new(Exit::Usage),
         report: Mutex::new(Outcome {
-            threads,
+            threads: Some(threads.unwrap_or(1)),
             ..Default::default()
         }),
     });

@@ -15,6 +15,20 @@ pub(crate) const EMIR_SENS: &str =
                    --threads schedules independent adjoints, one worker per solve.
   --thermal-sens   Shorthand for --self-heating --sens (also supports direct grids)";
 
+pub(crate) const DWR_HELP: &str = "Transient goal error (standalone audit)
+  zams sim --dwr-audit DECK --probe 'v(out)' --dwr-tol VOLTS [OPTIONS]
+  zams check --dwr DECK --probe 'v(out)' --dwr-tol VOLTS [OPTIONS]
+  Use one terminal voltage v(NODE[,REF]) at tstop and a positive absolute tolerance.
+  Start TR-BDF2 at DC bias on the finer of .tran tstep and tmax. Omit UIC,
+  initial conditions, transient noise, behavioral resistors and sweeps.
+  --dwr-max-rounds N   Limit adjoint solves, including the coarse mesh (default 12).
+  --threads auto|N     Worker budget from 1 through 256 (default 1).
+  --json               Report the audit in summary with provenance.threads set to null.
+  eta_dwr estimates the correction to the refined voltage. Effectivity divides it
+  by the change on a finer replay (null for zero change). Both the sum of absolute
+  indicators and the replay difference must meet tolerance. This estimates time
+  discretization error only. An uncertified path or exhausted budget exits 5.";
+
 pub(crate) const RAW_ASCII_HELP: &str =
     "  --raw-ascii           Write ASCII Values instead of the default binary data. Requires --raw-out.";
 
@@ -320,6 +334,10 @@ fn can_stand_alone(command: &str, flag: &str) -> bool {
         || (command == "ac" && flag == "--recycle")
         || (command == "study" && flag == "--prune")
         || (matches!(command, "pmic" | "aging") && flag == "--sens")
+        || matches!(
+            (command, flag),
+            ("sim" | "tran", "--dwr-audit") | ("check", "--dwr")
+        )
         || crate::sim::is_switch(flag)
         || matches!(
             flag,

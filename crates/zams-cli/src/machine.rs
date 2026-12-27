@@ -691,7 +691,7 @@ pub fn render(command: &str, body: &str, r: &Outcome, bounded: bool) -> Result<S
         r.exit.status(checked),
         r.exit as u8,
         zams_cli::json_envelope::PACKAGE_VERSION,
-        r.threads.unwrap_or(1),
+        r.threads.map_or_else(|| "null".into(), |n| n.to_string()),
         runs.join(","),
         r.diagnostics.join(","),
         r.artifacts.join(",")
