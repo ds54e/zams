@@ -60,6 +60,7 @@ pub struct AisConfig<'a> {
     pub correlation: Option<&'a [Vec<f64>]>,
     /// Absolute probability of drawing from the nominal distribution, in (0,1).
     /// None disables the defensive component and its finite-sample bound.
+    /// With None, at least one mode must have `scale >= 1.0`.
     pub defensive_weight: Option<f64>,
 }
 
@@ -354,6 +355,12 @@ impl Mixture {
         if covered.contains(&false) || prev != GRID {
             return Err(error("missing AIS specification or probability mass"));
         }
+        // A component at least as wide as the target ensures a finite second moment.
+        if nominal == 0 && !shifted.iter().any(|c| c.scale >= 1.) {
+            return Err(error(
+                "AIS without a defensive component requires at least one mode with scale >= 1.0",
+            ));
+        }
         Ok(Self { nominal, shifted })
     }
 
@@ -396,7 +403,9 @@ impl Mixture {
         }
         let w = (-log_ratio).exp();
         if !w.is_normal() {
-            return Err(error("unrepresentable AIS likelihood ratio"));
+            return Err(error(
+                "AIS likelihood ratio underflow or overflow (check for extreme sigma or scale)",
+            ));
         }
         Ok(w)
     }
@@ -435,6 +444,7 @@ impl<'a> AisConfig<'a> {
     /// counts as one failure. Both callbacks see z, including correlation.
     ///
     /// The fixed-budget probability estimator is unbiased under IID sampling.
+    /// The 8.57σ Box-Muller grid cap omits `< d * 1e-17` of one-sided noise mass, negligible below 8σ.
     /// Solver errors, no observed failures or undefined diagnostics withhold the
     /// report. Never discard unresolved points or reseed until a run succeeds.
     pub fn estimate<M: AsRef<[f64]>>(
@@ -1046,6 +1056,19 @@ mod tests {
             defensive_weight: Some(1.),
             ..base
         });
+        for scale in [0.5, 0.7, 1_f64.next_down()] {
+            let pair = [Mode { scale, ..modes[0] }, modes[0]];
+            let mut cfg = AisConfig {
+                modes: &pair[..1],
+                defensive_weight: Some(0.25),
+                ..base
+            };
+            assert!(Mixture::new(&cfg, 1, 2).is_ok());
+            cfg.defensive_weight = None;
+            invalid(cfg);
+            cfg.modes = &pair;
+            assert!(Mixture::new(&cfg, 1, 2).is_ok());
+        }
         for matrix in [
             vec![vec![1.]],
             vec![vec![1., 0.3], vec![0.2, 1.]],
