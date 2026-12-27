@@ -25,6 +25,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("stb", "Measure loop stability margins"),
     ("sens", "Compute adjoint sensitivities"),
     (
+        "swcap",
+        "Differentiate switched transients and CMOS charge transfer",
+    ),
+    (
         "char",
         "Characterize transistor cells for Liberty NLDM, CCS and IBIS v5",
     ),
@@ -318,6 +322,48 @@ pub fn unknown(input: &str) -> String {
         None => format!("unknown subcommand {input:?} (see --help)"),
     }
 }
+
+pub const SWCAP: &str = "Usage: zams swcap FILE.sp [--mode saltation|swcap] [OPTIONS]
+  --netlist FILE        Alternative to the positional SPICE deck. Supply one .tran point.
+  --set NAME=VALUE      Override a deck parameter before elaboration.
+  --param NAME[,NAME...]  Select independent axes (repeatable, case insensitive).
+  --threads N           Use 1..20 workers for reverse columns (default 1).
+  --json                Write zams.result/2 with metrics and sensitivities in summary.
+Rank by |parameter times derivative| for the selected objective. All values use SI units.
+The single forward trajectory sets provenance. Column workers leave every byte unchanged.
+
+Saltation (default)
+  --objective 'v(out)'  Terminal voltage (default), event:N (1-based time) or duty:S1.
+  --eps-grazing RATE    Minimum crossing speed in V/s (default 1e-7).
+  --startup dc|charge   Use DC (default) or project charge and flux from .ic node
+                        voltages and inductor ic= values. Omit .tran UIC.
+Use voltage-controlled S devices with DC or continuous piecewise-linear drives.
+Defaults include flattened R/C/L and S1.ron, S1.roff, S1.vt, S1.vh (omit zero VH).
+Use method=trbdf2 (default), be or trap. Free steps use .tran TMAX
+or TSTEP and move with isolated switch landings up to the next corner or stop.
+Grazing, sliding, chattering and ambiguous landings have no reported derivative.
+
+Switched capacitor (--mode swcap)
+  --objective NAME      v_out_transfer (default), v_track_err, v_pedestal, gain,
+                        gain_error, q_load, v_n_rms or total_error_rss.
+  --steps-per-span N    Backward Euler subdivisions per clock span (1..65536, default 16).
+Use a single inverting MOS1 stage. Names are free. Wire Vin through Rin to input,
+Cs from cap to ground, Cf from sum to out and Cload from out to ground.
+Use DC Vin, Vdd and Vcm = Vdd/2. Drive out via Rout from Eamp driver cm cm sum A
+or use Gamp out cm sum cm {A/Rout} and return Rout to cm. Precharge input to Vin
+and cap, sum and out to Vcm. Gain is (Vout - Vcm)/(Vin - Vcm) and q_load is
+the charge delivered to Cload since precharge.
+Connect two complementary MOS1 pairs with drains at cap, sources at input then sum,
+N/P bodies at ground/Vdd, is=0 gmin=0 and common positive cox, cgdo, cgso.
+Use PWL or PULSE gates from ground, PMOS clocks equal to Vdd minus NMOS clocks.
+Track rises from zero at t=0 and falls at SampleTime. After dead time, transfer
+rises at HoldTime and stays high through .tran TSTOP. Use equal swings and slews.
+All stage axes are selected by default. Wn, Wp scale the track widths and all
+linked widths. TransferRatio and DummyRatio scale both polarities relative to track.
+The optional dummy has both ends at cap and reversed track clocks.
+Other axes are Cs, Cf, Cload, Rin, Rout, Gain, Vin, Vdd, Ln, Lp, VtoN, VtoP,
+KpN, KpP, LambdaN, LambdaP, Cox, Cgd, Cgs, ClockSwing, EdgeSlope, SampleTime,
+HoldTime, TransferTime and Temperature (kelvin for sampling noise).";
 
 pub const INSTALL: &str =
     "Usage: zams pdk install (--from-archive FILE | --url URL | --offline) (--sha256 HEX | --sums FILE --sig FILE) [--dest DIR] [--cache-dir DIR]

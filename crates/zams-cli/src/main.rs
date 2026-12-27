@@ -55,6 +55,7 @@ mod scaled;
 mod sim;
 mod soa;
 mod spectre;
+mod swcap;
 mod touchstone;
 #[path = "bin/bench/vacask/deck.rs"]
 mod vacask_deck;
@@ -262,6 +263,7 @@ fn dispatch(args: Vec<String>) -> Result<()> {
     let mut args = args.into_iter();
     match args.next().as_deref() {
         Some("demo") => demo::run(args.as_slice()),
+        Some("swcap") => swcap::run(args),
         Some("char") => characterize::run(args.as_slice()),
         Some("opt") => opt::run(args.as_slice(), outcome::stdout()),
         Some("delta") => delta::run(args.as_slice(), outcome::stdout()),

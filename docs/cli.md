@@ -50,8 +50,9 @@ Single-analysis commands accept a positive integer in an ngspice `.control` line
 `zams sim --step-ladder sqrt2` uses two levels per octave and advances after three consecutive accepted steps with normalized error ≤0.28. Error checks and breakpoints still apply. Fixed linear circuits (including RLC networks and controlled or floating voltage sources) can reuse sparse LU for identical integration coefficients. Keep the policy on restart. The default follows `--reduced-newton`. Use `--step-ladder on` for eight levels per octave.
 
 <a id="23-primary-commands"></a>
+<a id="26-primary-commands"></a>
 
-## 26 primary commands
+## 27 primary commands
 
 | Task | Commands and selectors | Contract |
 | --- | --- | --- |
@@ -62,6 +63,7 @@ Single-analysis commands accept a positive integer in an ngspice `.control` line
 | Characterize cells | `char` | [Liberty and IBIS](analyses.md#cell-characterization) |
 | Check PDN wires | `emir` | [EM and IR drop](analyses.md#em-and-ir-drop) |
 | Vary parameters | `sens`, `mc`, `mismatch dc/ac/tran/stb/hb`, `study sim/pss/mc` | [Variation and yield](analyses.md#variation-and-yield) |
+| Differentiate switched circuits | `swcap` (`--mode saltation` or `--mode swcap`) | Switch crossings and two-phase MOS1 charge transfer. See `zams swcap --help` for the supported topology. |
 | Optimize a design | `opt` | [Adjoint sizing, yield targets and PVT margins](#sizing-edits-and-rpc) |
 | Share Monte Carlo draws | `study` | [Study examples](../crates/zams-cli/examples/study.md) |
 | Couple domains | `cosim` | [HDL and pins](cosim.md) |
