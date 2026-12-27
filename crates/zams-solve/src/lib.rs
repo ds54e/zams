@@ -13,6 +13,7 @@ mod branch_pool;
 pub mod btf_preorder;
 pub mod campaign_fork;
 pub mod converter_adjoint;
+pub mod corner_pruning;
 pub mod d1_speculative;
 pub mod dbeta;
 pub mod delta_adjoint;
