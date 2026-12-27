@@ -21,6 +21,7 @@ pub mod delta_eco;
 pub mod delta_netlist;
 pub use branch_pool::BranchPool;
 mod bridge;
+pub mod comparator_adjoint;
 pub mod flight;
 pub use checkpoint_sens::{
     checkpointed_transient_sensitivity, CheckpointSchedule, CheckpointSensitivity,
