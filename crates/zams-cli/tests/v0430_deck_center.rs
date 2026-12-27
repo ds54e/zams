@@ -476,7 +476,11 @@ fn ordinary_linearized_surfaces_can_still_have_deck_labels() {
 
 mod adjoint_center {
     use super::*;
-    use std::fmt::Write;
+    use std::{fmt::Write, path::Path};
+    use zams_cli::campaign::center::{
+        Budget, CenterFreeze, CenterReport, Failure, MetricGradient, NetlistGradientProvider,
+        NetlistGradients, NetlistPoint, TrustRegionStepper,
+    };
 
     fn document(text: &str) -> &str {
         field(field(text, "summary"), "center")
@@ -484,6 +488,134 @@ mod adjoint_center {
 
     fn provenance(text: &str) -> &str {
         field(document(text), "gradient_provenance")
+    }
+
+    #[test]
+    fn adjoint_rejects_a_linearized_plan_without_publishing() {
+        let case = Case::new();
+        case.plan(0.5, 0., 1.);
+        let path = case.0.join("design/plan.json");
+        let plan = fs::read_to_string(&path)
+            .unwrap()
+            .replace("deck:bench/targets.json", "gain")
+            .replace(r#""gradient":[0]"#, r#""gradient":[1]"#);
+        fs::write(path, plan).unwrap();
+        case.run(0, &[]);
+        let out = case.run(3, &["--adjoint", "--out", "result.json"]);
+        assert_eq!(field(&out, "status"), r#""ERROR""#);
+        let diagnostic = list(&out, "diagnostics")[0];
+        assert_eq!(field(diagnostic, "code"), r#""INPUT""#);
+        assert!(field(diagnostic, "message").contains("INVALID_DECK_OBJECTIVES"));
+        assert!(!case.0.join("result.json").exists());
+    }
+
+    enum Stub {
+        Metric(f64, &'static [f64]),
+        MissingRow,
+        OverBudget,
+        Exhausted,
+    }
+
+    impl NetlistGradientProvider for Stub {
+        fn gradients(&self, point: NetlistPoint<'_>, remaining: u64) -> Option<NetlistGradients> {
+            assert_eq!(point.metrics, ["v(y)"]);
+            assert_eq!(point.design, [1000.]);
+            assert_eq!(remaining, 3);
+            let rows = match self {
+                Self::Metric(value, gradient) => vec![Ok(MetricGradient {
+                    value: *value,
+                    gradient: gradient.to_vec(),
+                })],
+                Self::MissingRow => vec![],
+                Self::OverBudget => vec![Err("unavailable".into())],
+                Self::Exhausted => return None,
+            };
+            Some(NetlistGradients {
+                rows,
+                forward_solves: if matches!(self, Self::OverBudget) {
+                    remaining + 1
+                } else {
+                    1
+                },
+                adjoint_solves: 1,
+            })
+        }
+    }
+
+    fn run_with_stub(provider: &Stub) -> Result<CenterReport, Failure> {
+        let case = Case::new();
+        // Opposed limits keep the divider at the interior linearization.
+        case.targets("dc", r#"{"metric":"v(y)","min":0.25,"max":0.75}"#);
+        let stepper = TrustRegionStepper {
+            wcc: false,
+            freeze: CenterFreeze {
+                deck_sha256: String::new(),
+                spec_sha256: String::new(),
+                osdi_manifest_sha256: String::new(),
+                pdk_bundle_sha256: String::new(),
+                seed: 0,
+                budget: Budget {
+                    max_steps: 1,
+                    max_evals: 4,
+                    ..Default::default()
+                },
+                radius: 0.25,
+                radius_min: 0.001,
+                design_axes: vec!["rt".into()],
+                initial: vec![1000.],
+                grid_step: vec![0.],
+                bounds: vec![(500., 2500.)],
+            },
+        };
+        stepper.run_deck_with_provider(
+            Path::new(env!("CARGO_BIN_EXE_zams")),
+            &case.0.join("design/bench/targets.json"),
+            provider,
+        )
+    }
+
+    #[test]
+    fn inconsistent_provider_metrics_use_verified_differences_for_both_sides() {
+        for (stub, reason) in [
+            (
+                Stub::Metric(0.6, &[1.]),
+                "adjoint and measured values disagree",
+            ),
+            (Stub::Metric(0.5, &[]), "incomplete parameter gradient"),
+            (
+                Stub::Metric(0.5, &[f64::NAN]),
+                "nonfinite normalized gradient",
+            ),
+            (
+                Stub::Metric(0.5, &[f64::MAX]),
+                "nonfinite normalized gradient",
+            ),
+        ] {
+            let doc = run_with_stub(&stub).unwrap().json();
+            let work = field(&doc, "gradient_provenance");
+            assert_eq!(number(work, "forward_solves"), 4.);
+            assert_eq!(number(work, "fd_solves"), 2.);
+            let methods = list(work, "margins");
+            assert_eq!(methods.len(), 2);
+            for method in methods {
+                assert_eq!(field(method, "method"), r#""fd_fallback""#);
+                assert_eq!(field(method, "reason"), format!(r#""{reason}""#));
+            }
+            let surfaces = list(&doc, "surfaces");
+            close(vector(surfaces[0], "gradient")[0], -0.5, 1e-8);
+            close(vector(surfaces[1], "gradient")[0], 0.5, 1e-8);
+        }
+    }
+
+    #[test]
+    fn invalid_provider_batches_fail_closed_and_exhaustion_preserves_low_budget() {
+        for stub in [Stub::MissingRow, Stub::OverBudget] {
+            assert_eq!(run_with_stub(&stub).unwrap_err(), Failure::DeckSolve);
+        }
+        assert_eq!(
+            run_with_stub(&Stub::Exhausted).unwrap_err(),
+            Failure::LowBudget
+        );
     }
 
     // A MOS1 width and fifteen independently parameterized series resistors.
@@ -520,26 +652,31 @@ mod adjoint_center {
         (case, axes, initial, bounds)
     }
 
-    #[test]
-    fn sixteen_physical_derivatives_match_independent_dc_differences_in_box_units() {
-        let (case, axes, initial, bounds) = mos_case();
+    fn check_probe_gradients(
+        case: &Case,
+        analysis: &str,
+        probe: &str,
+        axes: &[String],
+        initial: &[f64],
+        bounds: &[[f64; 2]],
+    ) -> Vec<f64> {
         let solve = |change: Option<(&str, f64)>| {
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
             cmd.current_dir(&case.0).args([
                 "mc",
                 "design/bench/divider.sp",
                 "--analysis",
-                "dc",
+                analysis,
                 "--runs",
                 "1",
                 "--probe",
-                "v(n15)",
+                probe,
                 "--format",
                 "json",
                 "--threads",
                 "1",
             ]);
-            for (name, &start) in axes.iter().zip(&initial) {
+            for (name, &start) in axes.iter().zip(initial) {
                 let x = change
                     .filter(|(axis, _)| axis == name)
                     .map_or(start, |(_, x)| x);
@@ -553,15 +690,15 @@ mod adjoint_center {
             );
             let text = String::from_utf8(out.stdout).unwrap();
             let row = list(&text, "rows")[0];
-            Json::new(row, "dc point").array(token).unwrap()[2]
+            Json::new(row, "probe point").array(token).unwrap()[2]
                 .parse::<f64>()
                 .unwrap()
         };
         // Opposed active limits keep this linearization at the interior point.
         let y = solve(None);
         case.targets(
-            "dc",
-            &format!(r#"{{"metric":"v(n15)","min":{y},"max":{y},"scale":0.25}}"#),
+            analysis,
+            &format!(r#"{{"metric":"{probe}","min":{y},"max":{y},"scale":0.25}}"#),
         );
         let out = case.run(0, &["--adjoint"]);
         let work = provenance(&out);
@@ -571,7 +708,8 @@ mod adjoint_center {
         let surfaces = list(document(&out), "surfaces");
         let lower = vector(surfaces[0], "gradient");
         let upper = vector(surfaces[1], "gradient");
-        assert_eq!(lower.len(), 16);
+        assert_eq!(lower.len(), axes.len());
+        assert_eq!(upper.len(), axes.len());
         for (i, name) in axes.iter().enumerate() {
             let span = bounds[i][1] - bounds[i][0];
             let h = span * 1e-4;
@@ -582,9 +720,65 @@ mod adjoint_center {
             close(lower[i], g, 1e-8 + 1e-3 * g.abs());
             close(upper[i], -g, 1e-8 + 1e-3 * g.abs());
         }
+        lower
+    }
+
+    #[test]
+    fn sixteen_physical_derivatives_match_independent_dc_differences_in_box_units() {
+        let (case, axes, initial, bounds) = mos_case();
+        let lower = check_probe_gradients(&case, "dc", "v(n15)", &axes, &initial, &bounds);
+        assert_eq!(lower.len(), 16);
         // Saturation current is 5 uA through 60 kohm at W = 5 um.
         close(lower[0], -60000. * 9e-6 / 0.25, 1e-6);
         close(lower[1], -5e-6 * 9900. / 0.25, 1e-6);
+    }
+
+    fn check_rt_gradient(analysis: &str, deck: &str) -> f64 {
+        let case = Case::new();
+        case.plan(1000., 500., 2500.);
+        case.write("divider.sp", deck);
+        check_probe_gradients(
+            &case,
+            analysis,
+            "v(y)",
+            &["rt".into()],
+            &[1000.],
+            &[[500., 2500.]],
+        )[0]
+    }
+
+    #[test]
+    fn dc_sweep_drops_only_the_source_term_of_a_shared_design_axis() {
+        let gradient = check_rt_gradient(
+            "dc",
+            "* Shared source and resistor parameter
+.param rt=1k
+Vin in 0 {0.2+rt/1k}
+Rhigh in y {rt}
+Rlow y 0 1k
+.dc Vin 0 1.1 0.25
+.end",
+        );
+        // The last applied bias is 1 V. Keeping Vin.dc would flip the sign.
+        close(gradient, -0.5 / 0.25, 1e-9);
+    }
+
+    #[test]
+    fn ac_mos1_gain_matches_differences_through_the_moving_bias() {
+        check_rt_gradient(
+            "ac",
+            "* Source degeneration changes the bias and the small-signal gain
+.param rt=1k
+Vdd supply 0 1.8
+Vg gate 0 0.8 ac 1
+Rd supply y 10k
+Rs s 0 {rt}
+Cl y 0 1n
+.model nch nmos level=1 kp=50u vto=0.4 lambda=0.04
+M1 y gate s 0 nch w=10u l=1u
+.ac lin 2 1k 10k
+.end",
+        );
     }
 
     #[test]
@@ -717,6 +911,27 @@ mod adjoint_center {
             (gradient(1e4) + gradient(1e5)) / 2.,
             1e-10,
         );
+    }
+
+    #[test]
+    fn design_dependent_sweep_bounds_use_differences_on_the_moving_grid() {
+        let case = Case::new();
+        for (analysis, fixed, moving) in [
+            ("dc", ".dc Vtest 0 1 0.1", ".dc Vdd 0 {rt/1k} {rt/2k}"),
+            ("ac", ".ac dec 3 1k 100k", ".ac lin 2 1k {rt*100}"),
+        ] {
+            case.write("divider.sp", &DIVIDER.replace(fixed, moving));
+            case.targets(analysis, r#"{"metric":"v(y)","min":0.1}"#);
+            let fd = case.run(0, &[]);
+            let out = case.run(0, &["--adjoint"]);
+            assert_eq!(report(&out), report(&fd));
+            let work = provenance(&out);
+            assert_eq!(number(work, "adjoint_solves"), 0.);
+            assert!(number(work, "fd_solves") > 0.);
+            let method = list(work, "margins")[0];
+            assert_eq!(field(method, "method"), r#""fd_fallback""#);
+            assert!(field(method, "reason").contains("rt"));
+        }
     }
 
     #[test]

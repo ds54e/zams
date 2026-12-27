@@ -431,6 +431,18 @@ struct Point {
     worst: f64,
 }
 
+// Both the Jacobian and the trace require a nonempty, rectangular set of margins.
+fn margin_width(rows: usize, corners: usize) -> Result<usize, Failure> {
+    if corners == 0 {
+        return Err(Failure::SolverFailures);
+    }
+    let width = rows / corners;
+    if width == 0 || width * corners != rows {
+        return Err(Failure::SolverFailures);
+    }
+    Ok(width)
+}
+
 impl Point {
     fn new(p: &Objectives, x: &[f64], values: Vec<Vec<f64>>) -> Result<Self, Failure> {
         let mut margins = vec![];
@@ -565,13 +577,13 @@ impl Runner<'_> {
                 ..Default::default()
             })
             .collect();
+        let width = margin_width(rows.len(), self.plan.corners.len())?;
         let fallback = match self.provider {
             Some(provider) => self.adjoint_rows(provider, at, &mut rows)?,
             None => vec![true; rows.len()],
         };
         // All FD rows at a corner share each physical perturbation. Skip
         // corners whose rows were fully supplied by the provider.
-        let width = rows.len() / self.plan.corners.len();
         let mut corners = vec![];
         let mut missing = vec![];
         for (k, mask) in fallback.chunks_exact(width).enumerate() {
@@ -642,7 +654,7 @@ impl Runner<'_> {
         let initial_beta = point.worst;
         let mut radius = f.radius;
         let mut steps = 0;
-        let mut trace = vec![point.record(self.plan, steps, radius, 0., 0., true)];
+        let mut trace = vec![point.record(self.plan, steps, radius, 0., 0., true)?];
         let mut model = vec![];
         let reason = loop {
             if radius < f.radius_min {
@@ -683,7 +695,7 @@ impl Runner<'_> {
                     .iter()
                     .zip(&checked.margins)
                     .all(|(&old, &new)| new >= old.min(0.));
-            trace.push(checked.record(self.plan, steps, radius, predicted, gain, accept));
+            trace.push(checked.record(self.plan, steps, radius, predicted, gain, accept)?);
             if accept {
                 finite(checked.worst - initial_beta)?;
                 point = checked;
@@ -727,20 +739,20 @@ impl Point {
         predicted: f64,
         gain: f64,
         accepted: bool,
-    ) -> String {
-        let width = self.margins.len() / p.corners.len();
+    ) -> Result<String, Failure> {
+        let width = margin_width(self.margins.len(), p.corners.len())?;
         let corners = p.corners.iter().zip(&self.values).zip(self.margins.chunks_exact(width))
             .map(|((corner, values), margins)| {
                 let worst = margins.iter().copied().fold(f64::INFINITY, f64::min);
                 format!(r#"{{"name":{},"values":{values:?},"margins":{margins:?},"worst_margin":{worst:?}}}"#, quote_json(&corner.name))
             }).collect::<Vec<_>>().join(",");
-        format!(
+        Ok(format!(
             concat!(
                 r#"{{"iteration":{},"radius":{:?},"parameters":{:?},"corners":[{}],"#,
                 r#""worst_margin":{:?},"predicted_gain":{:?},"verified_gain":{:?},"accepted":{}}}"#
             ),
             iteration, radius, self.design, corners, self.worst, predicted, gain, accepted
-        )
+        ))
     }
 }
 
@@ -837,6 +849,18 @@ impl super::TrustRegionStepper {
     /// hold minimum signed margins. These do not estimate statistical yield.
     pub fn run_deck(&self, zams: &Path, objectives: &Path) -> Result<super::CenterReport, Failure> {
         self.run_file(zams, objectives, None, None)
+    }
+
+    /// Like [`Self::run_deck`], with physical derivatives supplied by `provider`.
+    /// The executable still measures each corner and supplies finite differences
+    /// for unavailable or inconsistent gradients.
+    pub fn run_deck_with_provider(
+        &self,
+        zams: &Path,
+        objectives: &Path,
+        provider: &dyn NetlistGradientProvider,
+    ) -> Result<super::CenterReport, Failure> {
+        self.run_file(zams, objectives, None, Some(provider))
     }
 
     fn run_file(
@@ -942,4 +966,17 @@ pub(super) fn referenced(
             .map_err(|_| Failure::DeckSolve)
             .and_then(|exe| stepper.run_file(&exe, &path, plan.output, plan.gradients)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn margin_width_rejects_empty_or_incomplete_corners() {
+        for (rows, corners) in [(1, 0), (0, 1), (1, 2), (3, 2)] {
+            assert_eq!(margin_width(rows, corners), Err(Failure::SolverFailures));
+        }
+        assert_eq!(margin_width(6, 2), Ok(3));
+    }
 }
