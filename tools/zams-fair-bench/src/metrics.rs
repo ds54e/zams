@@ -115,6 +115,13 @@ impl<'a> Cursor<'a> {
     }
 }
 
+// Compare voltages on the same 100 clock edges even if a solver takes
+// additional intermediate steps. A different time grid alone is insufficient.
+pub(crate) fn clocked_samples(wave: &Wave) -> Result<Vec<f64>> {
+    let mut out = Cursor::new(wave, 1)?;
+    (1..=100).map(|i| out.at(f64::from(i) * 10e-12)).collect()
+}
+
 fn voltage(golden: &Wave, candidate: &Wave, column: usize) -> Result<Accuracy> {
     let (first, last) = golden.endpoints()?;
     let (a0, a1) = (first[0], last[0]);

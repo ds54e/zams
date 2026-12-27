@@ -16,6 +16,7 @@ pub use plan::{Plan, HELP};
 pub use report::{MeasurementOrigin, PatchProvenance, Provenance, Report};
 
 use adapter::Profile;
+use k7::Noise;
 use metrics::{compare, Accuracy};
 use plan::{Adapter, Signals};
 use std::{
@@ -36,9 +37,35 @@ struct Row {
     resistor_draw_s: Vec<Option<f64>>,
     output_sha256: Option<String>,
     trajectory_hash: Option<u64>,
+    s21: Option<k7::Gain>,
+    clocked_v: Option<Vec<f64>>,
+    flicker_peak_uv: Option<f64>,
     profiles: Vec<Profile>,
     ratios: Vec<f64>,
     accuracy: Accuracy,
+}
+
+impl Row {
+    // Check modes of the same case and tier, in either selection order.
+    fn check_noise(&mut self, other: &mut Self) -> Result<()> {
+        if self.output_sha256 == other.output_sha256 {
+            return Err("identical output across noise modes".into());
+        }
+        if let (Some(a), Some(b)) = (&self.clocked_v, &other.clocked_v) {
+            let peak_uv = a
+                .iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0., f64::max)
+                * 1e6;
+            if peak_uv <= 1. {
+                return Err(format!("clocked KF change produced only {peak_uv} µV peak").into());
+            }
+            self.flicker_peak_uv = Some(peak_uv);
+            other.flicker_peak_uv = Some(peak_uv);
+        }
+        Ok(())
+    }
 }
 
 // Each measured comparison gets its own adjacent reference run. When the
@@ -167,13 +194,12 @@ impl Plan {
             binaries.insert(case.name.as_str(), binary.clone());
             plan.cases[i].path = path.to_str().ok_or("invalid executable path")?.into();
         }
-        let mut boards = Vec::new();
-        let mut noise_outputs = std::collections::BTreeSet::new();
+        let mut boards: Vec<(Signals, Vec<Row>)> = Vec::new();
         let mut deltas = Vec::new();
         for signals in workloads {
             let name = signals.workload.spec().0;
             plan.signals = signals;
-            let rows = plan.run_workload().map_err(|e| {
+            let mut rows = plan.run_workload().map_err(|e| {
                 if self.suite == "core" {
                     e
                 } else {
@@ -181,13 +207,13 @@ impl Plan {
                 }
             })?;
             if let Workload::K7c(tier, _) = plan.signals.workload {
-                for (i, row) in rows.iter().enumerate() {
-                    if !noise_outputs.insert((tier.side(), i, row.output_sha256.clone())) {
-                        return Err(format!(
-                            "{name} FAIL: identical output across noise modes for {}",
-                            self.cases[i].name
-                        )
-                        .into());
+                for (signals, previous) in &mut boards {
+                    if !matches!(signals.workload, Workload::K7c(t, _) if t == tier) {
+                        continue;
+                    }
+                    for ((case, row), prior) in self.cases.iter().zip(&mut rows).zip(previous) {
+                        row.check_noise(prior)
+                            .map_err(|e| format!("{name} FAIL: {}: {e}", case.name))?;
                     }
                 }
             }
@@ -279,6 +305,13 @@ impl Plan {
                 if !self.k7.is_empty() && row.output_sha256.is_none() {
                     row.output_sha256 = Some(measurement.wave.digest());
                     row.trajectory_hash = measurement.wave.trajectory_hash;
+                    row.s21 = measurement.wave.s21;
+                    if matches!(
+                        self.signals.workload,
+                        Workload::K7c(_, Noise::ClockedWhite | Noise::Clocked)
+                    ) {
+                        row.clocked_v = Some(metrics::clocked_samples(&measurement.wave)?);
+                    }
                 }
                 let accuracy = gate.check(self, i, measurement.wave).map_err(context)?;
                 row.accuracy.include(accuracy);

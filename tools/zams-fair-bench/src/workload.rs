@@ -59,6 +59,7 @@ impl Workload {
                 let id = match mode {
                     Noise::Noiseless => tier_id!("k7c_noiseless", t),
                     Noise::Wiener => tier_id!("k7c_wiener", t),
+                    Noise::ClockedWhite => tier_id!("k7c_clocked_white", t),
                     Noise::Clocked => tier_id!("k7c_clocked", t),
                 };
                 (id, 0.6, 1e-9)

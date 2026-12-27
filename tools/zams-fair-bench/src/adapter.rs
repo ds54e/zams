@@ -309,7 +309,7 @@ pub(crate) fn measure(plan: &Plan, case: &Case) -> Result<Measurement> {
     .filter(|s| *s > 0.);
     let resistor_draw_s = if matches!(
         plan.signals.workload,
-        Workload::K7c(_, Noise::Clocked | Noise::Wiener)
+        Workload::K7c(_, noise) if noise != Noise::Noiseless
     ) {
         let draw = phase_seconds(stderr.lines(), "serial_resistor_draw_s=")?;
         if draw.is_some_and(|s| solve_only_s.is_none_or(|total| total < s)) {

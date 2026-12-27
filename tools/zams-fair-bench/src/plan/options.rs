@@ -10,8 +10,8 @@ zams-fair-bench [--netlist DECK] ADAPTER... [OPTIONS]
                               four-port SP, two-port LNA noise or CMOS transient
   --mesh-tiers LIST           smoke,schematic,medium,large (K7 default smoke,
                               pex_mesh default schematic,medium,large)
-  --k7c-modes LIST            noiseless (default),wiener,clocked. See README for
-                              the solver command for seeded MOS1 transient noise
+  --k7c-modes LIST            noiseless (default),wiener,clocked-white,clocked
+                              See README for the MOS1 solver command and KF check
   --seed N                    Unsigned 64-bit mesh seed (default 44)
   --reltol R --abstol A       Matched mesh tolerances (default 1e-5 and 1e-13)
   --zams EXE                  Run Zams sim with --wave-grid accepted, or sp for K7a/b

@@ -9,6 +9,7 @@ mod tests;
 pub enum Noise {
     Noiseless,
     Wiener,
+    ClockedWhite,
     Clocked,
 }
 
@@ -18,6 +19,7 @@ impl Noise {
         match self {
             Self::Noiseless => &[],
             Self::Wiener => &["--noise-seed", "44"],
+            Self::ClockedWhite => &["--noise-seed", "44", "--noise-fmax", "5e10"],
             Self::Clocked => &[
                 "--noise-seed",
                 "44",
@@ -122,7 +124,7 @@ pub fn trannoise(tier: Tier, noise: Noise) -> String {
 Va ia 0 pulse(0 1.2 100p 60p 60p 2n 4n)
 Vb ib 0 pulse(0 1.2 150p 60p 60p 2n 4n)
 ";
-    // The Wiener solver requires white-only model declarations.
+    // Both clocked runs use the same white draws. Only Clocked enables MOS1 1/f.
     let kf = if noise == Noise::Clocked {
         "1e-25"
     } else {
@@ -200,10 +202,18 @@ pub(crate) fn rf_columns(workload: Workload) -> Vec<String> {
     names
 }
 
-pub(crate) fn check_rf(workload: Workload, wave: &crate::Wave) -> crate::Result<()> {
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Gain {
+    pub midband: f64,
+    pub peak: f64,
+    pub peak_hz: f64,
+}
+
+pub(crate) fn check_rf(workload: Workload, wave: &crate::Wave) -> crate::Result<Option<Gain>> {
     if wave.rows().len() != POINTS {
         return Err(format!("expected {POINTS} SP frequencies").into());
     }
+    let mut gain = Gain::default();
     for (i, row) in wave.rows().enumerate() {
         let expected = START_HZ * (STOP_HZ / START_HZ).powf(i as f64 / (POINTS - 1) as f64);
         if (row[0] / expected - 1.).abs() > 1e-12 {
@@ -225,8 +235,18 @@ pub(crate) fn check_rf(workload: Workload, wave: &crate::Wave) -> crate::Result<
                 return Err("missing differential transmission or coupling".into());
             }
         } else {
-            if i == 0 && row[5].hypot(row[6]) <= 1. {
-                return Err("expected LNA forward gain at the start of the sweep".into());
+            // The 100 pF DC blocks attenuate the low end. Use the upper
+            // center sample of the log grid and find the peak over all rows.
+            let s21 = row[5].hypot(row[6]);
+            if !s21.is_finite() {
+                return Err("non-finite LNA forward gain".into());
+            }
+            if i == POINTS / 2 {
+                gain.midband = s21;
+            }
+            if s21 > gain.peak {
+                gain.peak = s21;
+                gain.peak_hz = row[0];
             }
             let [nf, nfmin, rn, re, im] = row[9..14] else {
                 unreachable!()
@@ -236,5 +256,15 @@ pub(crate) fn check_rf(workload: Workload, wave: &crate::Wave) -> crate::Result<
             }
         }
     }
-    Ok(())
+    if matches!(workload, Workload::K7b(_)) {
+        if gain.peak <= 1. || gain.midband <= 1. {
+            return Err(format!(
+                "expected LNA |S21| > 1 at mid-band and peak, got {} and {}",
+                gain.midband, gain.peak
+            )
+            .into());
+        }
+        return Ok(Some(gain));
+    }
+    Ok(None)
 }

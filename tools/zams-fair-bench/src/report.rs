@@ -204,7 +204,7 @@ impl Report<'_> {
         };
         let rf = signals.workload.rf();
         let accuracy = if rf {
-            object(&[
+            let mut grid = vec![
                 ("frequencies", crate::k7::POINTS.to_string()),
                 (
                     "columns",
@@ -213,7 +213,15 @@ impl Report<'_> {
                 ("start_hz", crate::k7::START_HZ.to_string()),
                 ("stop_hz", crate::k7::STOP_HZ.to_string()),
                 ("scale", quote("log")),
-            ])
+            ];
+            if let Some(gain) = row.s21 {
+                grid.extend([
+                    ("s21_midband", gain.midband.to_string()),
+                    ("s21_peak", gain.peak.to_string()),
+                    ("s21_peak_hz", gain.peak_hz.to_string()),
+                ]);
+            }
+            object(&grid)
         } else {
             object(&[
                 ("max_abs_mv", a.peak_mv.to_string()),
@@ -282,6 +290,9 @@ impl Report<'_> {
         }
         if let Workload::K7c(_, noise) = signals.workload {
             let share = row.draw_pct();
+            if let Some(peak) = row.flicker_peak_uv {
+                fields.push(("flicker_peak_uv", peak.to_string()));
+            }
             fields.extend([
                 ("noise_args", array(noise.args().iter().map(|s| quote(s)))),
                 (

@@ -147,6 +147,16 @@ impl Report<'_> {
         let probe = signals.probe.replace('|', "\\|").replace('`', "&#96;");
         if p.rf() {
             writeln!(out, "{probe}.\n").unwrap();
+            if let Some(gain) = rows[p.reference].s21 {
+                writeln!(
+                    out,
+                    "Mid-band |S21| {:.9}, peak |S21| {:.9} at {:.6} MHz.\n",
+                    gain.midband,
+                    gain.peak,
+                    gain.peak_hz / 1e6
+                )
+                .unwrap();
+            }
             out.push_str("| Case | Threads | Runs | Median ms | IQR ms | Paired × | Bit parity | Gate |\n|---|---:|---:|---:|---:|---:|---|---|\n");
         } else {
             writeln!(
@@ -206,6 +216,14 @@ impl Report<'_> {
             if !noise.args().is_empty() {
                 writeln!(out, "\nNoise options `{}`. V13-2 requires serial resistor draws to take at least 10% of solve time.\n", noise.args().join(" ")).unwrap();
                 for (case, row) in p.cases.iter().zip(rows) {
+                    if let Some(peak) = row.flicker_peak_uv {
+                        writeln!(
+                            out,
+                            "- {} peak clocked KF difference {peak:.3} µV",
+                            case.name
+                        )
+                        .unwrap();
+                    }
                     let result = row.draw_pct().map_or_else(
                         || "unavailable".into(),
                         |pct| {

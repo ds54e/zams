@@ -76,7 +76,7 @@ fn trannoise_scales_the_same_cmos_and_rc_network_for_each_mode() {
             assert_eq!(r, 57_793);
         }
         let mut reference = None;
-        for noise in [Noiseless, Wiener, Clocked] {
+        for noise in [Noiseless, Wiener, ClockedWhite, Clocked] {
             let deck = check_deck(
                 Workload::K7c(tier, noise),
                 r,
@@ -91,6 +91,8 @@ fn trannoise_scales_the_same_cmos_and_rc_network_for_each_mode() {
             assert_eq!(reference.get_or_insert_with(|| body.clone()), &body);
         }
     }
+    assert_eq!(ClockedWhite.args(), &Clocked.args()[..4]);
+    assert_eq!(&Clocked.args()[4..], ["--noise-flicker"]);
     assert_eq!(
         sha256::digest(trannoise(Tier::Smoke, Clocked).as_bytes()),
         "2536330a61f4505d3b46ebf63a50fd8a452bf80958f272fd28e2112231d59c1f"

@@ -219,15 +219,19 @@ impl Plan {
                 }
                 "--mesh-tiers" => tiers = options::tiers(&next()?)?,
                 "--k7c-modes" => {
-                    noise = selection(&next()?, &["noiseless", "wiener", "clocked"])?
-                        .iter()
-                        .map(|m| match m.as_str() {
-                            "noiseless" => Noise::Noiseless,
-                            "wiener" => Noise::Wiener,
-                            "clocked" => Noise::Clocked,
-                            _ => unreachable!(),
-                        })
-                        .collect();
+                    noise = selection(
+                        &next()?,
+                        &["noiseless", "wiener", "clocked-white", "clocked"],
+                    )?
+                    .iter()
+                    .map(|m| match m.as_str() {
+                        "noiseless" => Noise::Noiseless,
+                        "wiener" => Noise::Wiener,
+                        "clocked-white" => Noise::ClockedWhite,
+                        "clocked" => Noise::Clocked,
+                        _ => unreachable!(),
+                    })
+                    .collect();
                 }
                 "--seed" => mesh.seed = next()?.parse()?,
                 "--reltol" => mesh.reltol = options::positive(&next()?, &flag)?,

@@ -245,7 +245,7 @@ Zams executable. The last command exercises the noiseless transient.
 
 ```sh
 "$bench" --suite k7a --zams zams --threads 1,4 --runs 1
-"$bench" --suite k7b --zams zams --threads 1,4 --runs 1
+"$bench" --suite k7b --mesh-tiers smoke,large --zams zams --threads 1,4 --runs 1
 "$bench" --suite k7c --zams zams --threads 1,4 --runs 1 --profile
 ```
 
@@ -255,9 +255,13 @@ and coupling, and checks all 16 single-ended and 16 mixed-mode complex entries.
 **K7b** connects two 50 Ω ports through DC blocks to a biased NMOS cascode
 with a PMOS load. The final positional `1` on the `.sp` card enables noise
 in Zams 0.43.0. This release rejects both `noise=1` and `sp --noise`.
-The harness checks forward gain, NF, NFmin, Rn and complex Gamma_opt
-(SOpt). These exercise the covariance calculation. The CSV exposes the
-derived parameters and stability metrics, without the internal Cy matrix.
+Each 100 pF DC block has about 159 Ω reactance at 10 MHz. The harness
+requires `|S21| > 1` at mid-band (zero-based sample 100, about 456 MHz)
+and at the peak over all 200 points. Markdown prints both magnitudes and
+the peak frequency. JSON records `s21_midband`, `s21_peak` and `s21_peak_hz`
+under `accuracy`. The harness also checks NF, NFmin, Rn and complex Gamma_opt
+(SOpt). The CSV exposes these derived parameters and stability metrics,
+without the internal Cy matrix.
 
 The RF adapter requests `--start 10000000 --stop 20000000000 --points 200
 --scale log`. A standalone `.sp dec 60 10meg 21g` card also yields 200 points,
@@ -287,12 +291,13 @@ separately from the within-run bit checks.
 on a distributed supply. The last receiver must fall through 0.6 V once in
 1 ns. In the first 80 ps the receiver swing must exceed 1 µV for a noisy
 run and stay at or below 1 µV for the noiseless run. The harness requires
-different traces across modes. Select `--k7c-modes noiseless,wiener,clocked` or any
-subset. The default is `noiseless`, with `cx` for native Zams.
+different traces across modes. Select
+`--k7c-modes noiseless,wiener,clocked-white,clocked` or any subset.
+The default is `noiseless`, with `cx` for native Zams.
 
 Zams 0.43.0 accepts the noiseless MOS1 deck in `sim`. Its CLI requires
 a noise clock for seeded runs and rejects MOS1 transient noise. Use the
-[external solver example](K7.md) to run all three modes with the same
+[external solver example](K7.md) to run all four modes with the same
 solver build. K7c appends `Noise::args()` after the usual `DECK OUTPUT THREADS`
 arguments for `--command`. It applies bit parity to every command case and
 repeat within each mode and tier. Keep the executable and settings fixed.
@@ -304,7 +309,15 @@ or changed hash within a parity group fails the comparison.
 |---|---|---|
 | noiseless | none | KF = 0 |
 | wiener | `--noise-seed 44` | KF = 0, unclocked SpiceTrap Wiener increments |
+| clocked-white | `--noise-seed 44 --noise-fmax 5e10` | KF = 0, white currents held for 10 ps |
 | clocked | `--noise-seed 44 --noise-fmax 5e10 --noise-flicker` | KF = 1e-25, AF = 1, white and 1/f currents held for 10 ps |
+
+Select both `clocked-white` and `clocked` to check the effect of MOS1 KF
+at the same seed and clock. For each case and tier, the harness compares
+`v(out)` at the 100 clock boundaries from 10 ps through 1 ns, using linear
+interpolation between samples. The peak absolute difference must exceed
+1 µV. Both rows report this difference as `flicker_peak_uv`. A single
+clocked mode runs independently and omits the paired check.
 
 For the **V13-2 profile gate**, an instrumented solver can emit one
 `serial_resistor_draw_s=SECONDS` line on stderr for each noisy solve.

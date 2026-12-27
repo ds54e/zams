@@ -8,6 +8,7 @@ use std::str;
 pub(crate) struct Wave {
     pub input_columns: usize,
     pub trajectory_hash: Option<u64>,
+    pub s21: Option<crate::k7::Gain>,
     // Row major in contract order. RF tables retain every numeric column.
     data: Vec<f64>,
     width: usize,
@@ -20,13 +21,14 @@ impl Wave {
             width,
             data: vec![],
             trajectory_hash: None,
+            s21: None,
         }
     }
 
     pub fn parse(bytes: &[u8], signals: &Signals) -> Result<Self> {
         if signals.workload.rf() {
-            let wave = csv(str::from_utf8(bytes)?, signals)?;
-            crate::k7::check_rf(signals.workload, &wave)?;
+            let mut wave = csv(str::from_utf8(bytes)?, signals)?;
+            wave.s21 = crate::k7::check_rf(signals.workload, &wave)?;
             return Ok(wave);
         }
         let wave = if bytes.starts_with(b"Title:") {
