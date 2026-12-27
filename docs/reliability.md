@@ -97,6 +97,40 @@ Read the level arrays in coarse-to-fine order. The first term is the coarse outp
 
 `weak_error` is the absolute last mean correction, with sampling error `weak_error_se`. A `weak_error_within_se` of 0 means the correction exceeds the total sampling error. Check a tighter fine model if discretization matters. This diagnostic gives no bound on remaining bias. `estimated_speedup` compares work at equal sampling error using the fine pilot variance and mean cost. It includes all MLMC work and is undefined at zero estimated variance. Small pilots can make this comparison noisy.
 
+## MOS1 aging sensitivities
+
+Measure the change in output voltage of a [PMOS amplifier](../crates/zams-cli/examples/aging_mos1.sp)
+after ten years at one DC bias.
+
+```sh
+zams aging --sens --netlist crates/zams-cli/examples/aging_mos1.sp --probe 'v(out)' \
+  --device Mtop --lifetime 315576000 --param Mtop.w,Mtop.l,Vgate.dc,lifetime_s --json
+```
+
+Use built-in level-one MOS devices at a common nominal temperature, linear
+R/C and independent DC supplies. The solver ages every transistor together.
+`--device` selects which transistor's stress derivatives appear in the report.
+The operating temperature comes from `--temp` or the deck in Celsius.
+The law uses kelvin, seconds, amperes, volts and eV. The defaults are
+illustrative. Supply coefficients calibrated for the process and stress range.
+
+With `S(x) = ln(1 + exp(x))`, time `t` and polarity-normalized threshold `Vth`,
+the fresh DC operating point determines both shifts.
+
+* BTI adds `delta_vth = A_bti exp(-Ea/(kB T)) t^n S(|Vgs| - Vth)^gamma`.
+  This makes signed PMOS VTO more negative under NBTI.
+* HCI changes mobility by `delta_kp_over_kp = -A_hci t^n_hci |Id| S(|Vds| - Vds_min)^beta`.
+  The aged KP must remain positive.
+
+`summary.delta_metric` is `aged - fresh` in volts after a new operating point
+solve. `summary.degradation` lists both shifts and the aged VTO and KP for each
+device. Sensitivities propagate the effect of geometry and bias on fresh
+stress. Use `--metric delta_vth` or `--metric delta_kp_over_kp` to rank by
+the selected device's shift. The [ranking and normalization](pmic.md#converter-sensitivities)
+also apply here. MOS axes are per instance and use effective SI dimensions
+and nominal card values. Use the transient SOA workflow below for a thermal
+history or a time-dependent drive.
+
 ## Dynamic limits and aging
 
 Use `.assert v(g,s) 1.2` for an absolute limit, `.assert v(g,s) max=1.2` for a signed ceiling or `.assert v(g,s) min=-0.3` for a signed floor. `sim --soa` reports the resolved peak, time and verdict. Mandatory assertions exit nonzero on excess or unknown time resolution, including when a command-line probe overrides advisory `.soa` cards. This applies to each transient MC trial and to netlist runs with `wave four`, `wave fft`, `mismatch tran` and transient `sens` without `--design`. Transient `sens --design` skips `.assert` and warns on stderr. Run `sim --soa` separately to enforce limits.

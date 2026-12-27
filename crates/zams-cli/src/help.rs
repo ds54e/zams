@@ -59,6 +59,14 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     ("sens", "Compute adjoint sensitivities"),
     (
+        "pmic",
+        "Check PMIC limits or rank converter sensitivities with --sens",
+    ),
+    (
+        "aging",
+        "Compare fresh and aged devices or rank MOS1 sensitivities with --sens",
+    ),
+    (
         "char",
         "Characterize transistor cells for Liberty NLDM, CCS and IBIS v5",
     ),
@@ -311,6 +319,7 @@ fn can_stand_alone(command: &str, flag: &str) -> bool {
         || (command == "char" && matches!(flag, "--power" | "--lvf"))
         || (command == "ac" && flag == "--recycle")
         || (command == "study" && flag == "--prune")
+        || (matches!(command, "pmic" | "aging") && flag == "--sens")
         || crate::sim::is_switch(flag)
         || matches!(
             flag,

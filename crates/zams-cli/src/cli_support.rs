@@ -72,6 +72,8 @@ pub(crate) const DECK_GRAMMAR: DeckGrammar = DeckGrammar {
         "rom",
         "reduce",
         "emir",
+        "pmic",
+        "aging",
         "tran",
         "op",
         "dc",

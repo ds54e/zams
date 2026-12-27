@@ -52,7 +52,7 @@ Single-analysis commands accept a positive integer in an ngspice `.control` line
 <a id="23-primary-commands"></a>
 <a id="26-primary-commands"></a>
 
-## 28 primary commands
+## 30 primary commands
 
 | Task | Commands and selectors | Contract |
 | --- | --- | --- |
@@ -63,6 +63,7 @@ Single-analysis commands accept a positive integer in an ngspice `.control` line
 | Measure a fixed-clock eye on a deck | `eye` | [Eye measurements](analyses.md#eye-measurements-and-clock-recovery) |
 | Characterize cells | `char` | [Liberty and IBIS](analyses.md#cell-characterization) |
 | Check PDN wires | `emir` | [EM and IR drop](analyses.md#em-and-ir-drop) |
+| Rank converter and aging sensitivities | `pmic --sens`, `aging --sens` | [Switching power](pmic.md#converter-sensitivities) and [MOS1 aging](reliability.md#mos1-aging-sensitivities) |
 | Vary parameters | `sens`, `mc`, `mismatch dc/ac/tran/stb/hb`, `study sim/pss/mc` | [Variation and yield](analyses.md#variation-and-yield) |
 | Optimize a design | `opt` | [Adjoint sizing, yield targets and PVT margins](#sizing-edits-and-rpc) |
 | Share Monte Carlo draws | `study` | [Study examples](../crates/zams-cli/examples/study.md) |
