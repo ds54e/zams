@@ -52,7 +52,7 @@ Single-analysis commands accept a positive integer in an ngspice `.control` line
 <a id="23-primary-commands"></a>
 <a id="26-primary-commands"></a>
 
-## 31 primary commands
+## 32 primary commands
 
 | Task | Commands and selectors | Contract |
 | --- | --- | --- |
@@ -67,6 +67,7 @@ Single-analysis commands accept a positive integer in an ngspice `.control` line
 | Rank converter and aging sensitivities | `pmic --sens`, `aging --sens` | [Switching power](pmic.md#converter-sensitivities) and [MOS1 aging](reliability.md#mos1-aging-sensitivities) |
 | Vary parameters | `sens`, `mc`, `mismatch dc/ac/tran/stb/hb`, `study sim/pss/mc` | [Variation and yield](analyses.md#variation-and-yield) |
 | Optimize a design | `opt` | [Adjoint sizing, yield targets and PVT margins](#sizing-edits-and-rpc) |
+| Rank parameter sensitivities | `fom analog/ldo/comparator/sram/converter` | [Analog figures of merit](#analog-figures-of-merit) |
 | Share Monte Carlo draws | `study` | [Study examples](../crates/zams-cli/examples/study.md) |
 | Couple domains | `cosim` | [HDL and pins](cosim.md) |
 | Serve agent requests | `rpc --stdio` | [Stateful JSON-RPC 2.0](#sizing-edits-and-rpc) |
@@ -99,6 +100,18 @@ a preset and makes no accuracy claim across presets.
 `--verify` reruns the saved probe, preset and worker set. It checks the
 executable and deck digests, ISA tier and sample bits. A mismatch exits 1.
 Use `--thread-set 1,2,4` to include additional worker counts.
+
+## Analog figures of merit
+
+Run `zams fom --help` to see the five modes and their deck requirements.
+For an amplifier with the default connections, use
+`zams fom analog amp.sp --param M1.w,Rload --json` to compare how transistor
+width and load resistance affect gain and offset. Omit `--param` to include
+all supported parameters.
+
+Each entry in `summary.metrics` ranks its `sensitivities` by decreasing
+`|p × dF/dp|`, where `p` is the nominal parameter value and `F` is the figure
+of merit. The `derivative` and `scaled` fields retain their signs.
 
 ## Sizing, edits and RPC
 

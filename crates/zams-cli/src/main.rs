@@ -1,3 +1,4 @@
+mod analog_fom;
 mod analysis;
 mod batch_plan;
 mod cards;
@@ -283,6 +284,7 @@ fn dispatch(args: Vec<String>) -> Result<()> {
         Some("demo") => demo::run(args.as_slice()),
         Some("yield" | "six-sigma") => yield_signoff::run(args),
         Some("fork") => fork_study::run(args.as_slice()),
+        Some("fom") => analog_fom::run(args.as_slice()),
         Some("char") => characterize::run(args.as_slice()),
         Some("opt") => opt::run(args.as_slice(), outcome::stdout()),
         Some("osc") => osc::run(args.collect()),

@@ -7,7 +7,7 @@ fn help_groups_the_commands_in_six_domains() {
     let groups: Vec<_> = help
         .split("\n\n")
         .skip(1)
-        .take_while(|group| !group.starts_with("Run zams"))
+        .take_while(|group| !group.starts_with("Run zams COMMAND --help"))
         .collect();
     assert_eq!(groups.len(), 6);
     let mut seen = BTreeSet::new();
@@ -16,22 +16,26 @@ fn help_groups_the_commands_in_six_domains() {
         .zip(["sim", "rf", "cosim", "mc", "check", "wave"])
     {
         let mut lines = group.lines();
-        assert!(lines.next().unwrap().ends_with(':'));
+        let heading = lines.next().unwrap();
+        assert!(heading.ends_with(':'));
         let names: Vec<_> = lines
             .map(|line| line.split_whitespace().next().unwrap())
             .collect();
         assert!(names.contains(&command));
         for name in names {
+            if name == "fom" {
+                assert_eq!(heading, "Variation:");
+            }
             assert!(seen.insert(name), "duplicate command {name}");
         }
     }
-    assert_eq!(seen.len(), 31);
+    assert_eq!(seen.len(), 32);
     assert!(seen.contains("cert"));
     assert!(seen.contains("eye"));
     assert!(seen.contains("pmic") && seen.contains("aging"));
     assert!(seen.contains("osc") && success(&["osc", "--help"]).contains("--sens"));
     assert!(seen.contains("opt") && seen.contains("rpc") && seen.contains("delta"));
-    assert!(seen.contains("study"));
+    assert!(seen.contains("study") && seen.contains("fom"));
     assert!(success(&["study", "--help"]).contains("study replay"));
     assert!(seen.contains("char"));
     assert!(seen.contains("emir"));

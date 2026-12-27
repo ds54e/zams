@@ -29,6 +29,80 @@ pub(crate) const DWR_HELP: &str = "Transient goal error (standalone audit)
   indicators and the replay difference must meet tolerance. This estimates time
   discretization error only. An uncertified path or exhausted budget exits 5.";
 
+pub const FOM: &str = "Usage: zams fom analog|ldo|comparator|sram|converter FILE.sp [OPTIONS]
+Use a titled SPICE deck with built-in models. Values accept SPICE scales.
+  --param NAME,...   Select physical parameters by flattened name (repeatable).
+                     Defaults to all supported axes. MOS1 fields are .w, .l,
+                     .vto (signed), .kp and .lambda at operating temperature.
+  --threads N        1..20 workers for independent solves (default 1).
+  --json             Write summary.mode and summary.metrics in zams.result/2.
+Each metric ranks signed derivatives by descending |nominal * derivative|.
+Tied extrema retain every active branch. Provenance records the single
+reduction thread, independent of the worker budget.
+Run zams fom MODE --help for the deck connections and measurement options.";
+
+pub const FOM_ANALOG: &str = "zams fom analog FILE.sp [--freq HZ] [--reference V] [--band LO,HI]
+  --input-pos Vp --input-neg Vn --vdd Vdd --vss Vss --output out
+Use four distinct voltage sources and a single-ended output (defaults shown).
+The self-contained deck may contain R, C, V, I and intrinsic MOS1 cards.
+DC gain and offsets use a 0 V reference by default. Gain, CMRR and both PSRR
+values use --freq (default DC). Select R, C or MOS1 parameters.
+Add --band in Hz to measure UGF and phase margin for unity feedback with
+the DC gain polarity removed. Bracket one falling crossing from the passband.";
+
+pub const FOM_LDO: &str = "zams fom ldo FILE.sp [--supply Vin] [--load Iload] [--output out]
+  --freq HZ,...          PSRR and output impedance (default 1k,1meg).
+  --load-step T:A,...    Absolute seconds and additional load current per step
+                         (default 10n:1m,20n:1m,30n:1m).
+  --dropout VOUT,LO,HI   Solve Vin - VOUT at a fixed minimum output voltage.
+                         Bracket the rising grounded supply crossing in volts.
+  --loop-probe Vloop     Tian loop UGF, phase and gain margins. Orient a zero-V
+                         probe from return to drive. Use --band LO,HI in Hz
+                         (default 100,1g) spanning unity and -180 deg crossings.
+Use R, C, conservative MOS1 and DC sources. The load sinks from output to
+ground. Line and load slopes are signed. Select R, C, sources or MOS1 axes.
+LDO also accepts .cox, .cgdo, .cgso and .cgbo for charge sensitivities.";
+
+pub const FOM_COMPARATOR: &str =
+    "zams fom comparator FILE.sp [--dt 1p] [--steps 115] [--threshold 0.26]
+  --nodes vdd,clk,vp,vn,ip,in,op,on,dp,dn,tail   Node order and defaults.
+  --bracket -0.12,0.12   Differential offset bracket in volts.
+  --rise 70p             Rise time for a 0 V clock. Alternatively supply a
+                         two-point PWL ramp from (0,0) to (rise,VDD).
+Use a StrongARM cell with grounded voltage sources on vdd, clk, vp and vn.
+Each side p/n has R from vp to ip, C from ip to dp and op, and grounded C
+on ip, dp and op (swap p for n on the other side). Add grounded C on tail.
+NMOS D/G/S triples are dp/ip/tail, dn/in/tail, op/on/dp, on/op/dn and
+tail/clk/0. PMOS pull up op and on from opposite gates and reset op, on,
+dp and dn from clk. Tie bodies to rails. Use channel-only MOS1.
+Select MOS1, R, C, the supply source (including clock amplitude) or vcm
+(shift both inputs equally).
+Delay is relative to half clock. Kickback measures peak displacement of ip.";
+
+pub const FOM_SRAM: &str = "zams fom sram FILE.sp [--points 129] [--nodes vdd,q,qb,wl,bl,blb]
+Use a grounded VDD source and two cross-coupled channel-only MOS1 inverters
+with bodies tied to rails. Access NMOS D/G/S/B are q/wl/bl/0 and qb/wl/blb/0.
+WL, BL and BLB may have grounded DC rail sources. The solver drives these
+ports for hold/read SNM, read current and falling-BL write margin.
+Select MOS1 fields or the supply source. --nodes lists names in the order shown.";
+
+pub const FOM_CONVERTER: &str =
+    "zams fom converter FILE.sp [--kind dac|adc] [--output out] [--output-neg 0]
+  --bits N      1..12 bits, inferred from binary sources V0,V1,... (LSB first).
+  --high V      Logic high for binary drives (default 1 V, low 0 V).
+  --drive SOURCE=LEVEL,...   Instead of binary drives, repeat for each DC
+                             source with one level per code in ascending order.
+Use a voltage-output MOS1/RC DAC (default) or ADC threshold ladder. Code 0 sets the
+lower edge for ADC, codes 1..2^N-1 give increasing transition voltages.
+INL and DNL use the endpoint fit. SINAD and ENOB integrate a full-scale
+sine through the static staircase and exclude dynamic noise and jitter.
+Select R, fixed DC sources or MOS1 axes. Digital drives stay fixed.
+  --settle SUPPLY,INPUT,TRIGGER,START,TARGET,BAND
+Also measure final band entry, slew and delay on the original single-ended
+deck with a smooth input transition and .tran STEP STOP (fixed TR-BDF2).
+Give the DC supply source, trigger node and four levels in volts. BAND is
+the half-width around TARGET. Use R, MOS1 or supply parameters for this run.";
+
 pub(crate) const RAW_ASCII_HELP: &str =
     "  --raw-ascii           Write ASCII Values instead of the default binary data. Requires --raw-out.";
 
@@ -119,6 +193,10 @@ const COMMANDS: &[(&str, &str)] = &[
     (
         "opt",
         "Optimize SPICE parameters with adjoint gradients, WCD, minimax PVT, Pareto or multifidelity",
+    ),
+    (
+        "fom",
+        "Rank parameter sensitivities for analog figures of merit",
     ),
     ("check", "Check golden waveforms and determinism"),
     (
@@ -309,7 +387,10 @@ pub fn normalize(args: &mut Vec<String>) -> crate::Result<()> {
         .map(String::as_str)
         .peekable();
     let mut topic = vec![cmd.clone()];
-    if matches!(cmd.as_str(), "wave" | "pdk" | "study" | "mismatch" | "fork") {
+    if matches!(
+        cmd.as_str(),
+        "wave" | "pdk" | "study" | "mismatch" | "fork" | "fom"
+    ) {
         if let Some(mode) = operands.next_if(|s| !s.starts_with('-')) {
             topic.push(mode.into());
         }

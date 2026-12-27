@@ -44,7 +44,8 @@ Without a clone, resolve relative paths under https://raw.githubusercontent.com/
 
 ## Invocation rules
 
-- The [CLI](docs/cli.md#31-primary-commands) has 31 commands. Use [`cert` for transient repeatability](docs/cli.md#certify-transient-repeatability) and [`opt` for sizing, `delta` for transient edits and `rpc --stdio` for JSON-RPC sessions](docs/cli.md#sizing-edits-and-rpc).
+- The [CLI](docs/cli.md#32-primary-commands) has 32 commands. Use [`cert` for transient repeatability](docs/cli.md#certify-transient-repeatability) and [`opt` for sizing, `delta` for transient edits and `rpc --stdio` for JSON-RPC sessions](docs/cli.md#sizing-edits-and-rpc).
+- Use [`fom` to rank parameter sensitivities for analog figures of merit](docs/cli.md#analog-figures-of-merit). Run `zams fom --help` for the five modes and their deck requirements.
 - `sens --design PARAM --analysis ac --source Vin --start 1meg` accepts the source name. Set the AC drive in the deck.
 - [Transient presets](docs/cli.md#presets-and-accuracy) by accuracy are `cx > ax > mx` (reference, timing, fast). Omitting `--preset` keeps device latency on where supported.
 - `zams <deck>` and `sim` default to `--threads 1`. Sweep and analysis commands such as `dc`, `ac` and `noise` default to 20 workers. In `sim`, ngspice `.control` hints like `set num_threads=4` leave the CLI budget unchanged.

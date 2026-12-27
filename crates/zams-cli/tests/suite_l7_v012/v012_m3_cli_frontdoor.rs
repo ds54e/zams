@@ -98,7 +98,7 @@ fn public_help_is_exact_and_works_before_or_after_operands() {
         [
             "demo", "sim", "delta", "op", "dc", "ac", "noise", "stb", "eye", "sens", "pmic",
             "aging", "char", "emir", "rf", "pss", "osc", "hb", "sp", "cosim", "rpc", "mc",
-            "mismatch", "study", "opt", "check", "cert", "compat", "why", "wave", "pdk"
+            "mismatch", "study", "opt", "fom", "check", "cert", "compat", "why", "wave", "pdk"
         ]
     );
     let sim = b.run(&["sim", "--help"]);
