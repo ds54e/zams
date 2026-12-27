@@ -850,7 +850,7 @@ impl Circuit {
         if frequencies.iter().any(|f| !f.is_normal() || *f < 0.) {
             return Err(error("RF sweep requires positive finite frequencies"));
         }
-        self.with_lti(backend, |c, _, matrix| {
+        self.with_phase_sweep(backend, |c, _, matrix| {
             let mut sweep = PortSweep::build(c, &matrix, frequencies, workers, false)?;
             sweep.run(frequencies, |scratch, _, hz, factors| {
                 c.port_point::<false, false>(hz, scratch, factors, empty(), empty())
@@ -1341,54 +1341,86 @@ mod tests {
         words
     }
 
+    fn scattering_ladder(n: usize, shunt: f64) -> Result<Circuit> {
+        let mut b = CircuitBuilder::new();
+        let mut prev = GROUND;
+        for i in 0..40 {
+            let p = b.private_node();
+            if i % (40 / n) == 0 {
+                b.rf_port(p, GROUND, 37. + i as f64, 0.)?;
+            }
+            b.resistor(p, prev, if i == 0 { shunt } else { 11. });
+            b.capacitor(p, GROUND, 1e-12);
+            if i == 30 {
+                b.capacitor(p, prev, 2e-9);
+            }
+            prev = p;
+        }
+        b.build()
+    }
+
+    fn network_entries(p: &PortPoint) -> impl Iterator<Item = Z> + '_ {
+        p.s.iter()
+            .chain(p.y.as_ref().unwrap())
+            .chain(p.z.as_ref().unwrap())
+            .flatten()
+            .copied()
+    }
+
+    #[test]
+    fn scattering_refines_planned_and_pivoted_drives() -> Result<()> {
+        let short = [1e11, 1e8];
+        let grid = short.repeat(SWEEP_CHUNKS);
+        for n in [4, 5, 8] {
+            // A 50 ohm shunt keeps Y11 small enough for an absolute 1e-12 check.
+            let c = scattering_ladder(n, 50.)?;
+            for (freqs, pivoted) in [(short.as_slice(), true), (grid.as_slice(), false)] {
+                let points = c.port_sweep_scattering(freqs, 1, &Backend::Auto)?;
+                let reference = c.port_sweep_with_workers(freqs, 1, &Backend::Auto)?;
+                assert_eq!(points.len(), freqs.len());
+                assert_eq!(reference.len(), freqs.len());
+                for (p, q) in points.iter().zip(&reference) {
+                    assert_eq!(p.frequency_hz, q.frequency_hz);
+                    assert!(p.c_b.is_empty() && p.c_y.is_none());
+                    for (u, v) in network_entries(p).zip(network_entries(q)) {
+                        assert!((u - v).abs() <= 1e-12, "{u:?} vs {v:?}");
+                    }
+                }
+                // The floating capacitor triggers refinement only at 100 GHz.
+                c.with_phase_sweep(&Backend::Auto, |c, _, matrix| {
+                    let mut sweep = PortSweep::build(c, &matrix, freqs, 1, false)?;
+                    sweep.run(&short, |w, i, hz, f| {
+                        assert_eq!(matches!(f.factors, Factors::Pivoted(_)), pivoted);
+                        let (p, _) = c.port_point::<false, false>(hz, w, f, empty(), empty())?;
+                        assert_eq!(w.noise.residuals.is_empty(), i == 1);
+                        assert_eq!(w.panel.is_empty(), pivoted || i == 0);
+                        assert_eq!(point_bits(&p), point_bits(&points[i]));
+                        Ok(())
+                    })
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn scattering_panels_match_scalar_near_reflection_and_noise_sweep() -> Result<()> {
-        for n in [4, 8] {
-            let mut b = CircuitBuilder::new();
-            let mut prev = GROUND;
-            for i in 0..40 {
-                let p = b.private_node();
-                if i % (40 / n) == 0 {
-                    b.rf_port(p, GROUND, 37. + i as f64, 0.)?;
-                }
-                b.resistor(p, prev, if i == 0 { 1e-5 } else { 11. });
-                b.capacitor(p, GROUND, 1e-12);
-                if i == 30 {
-                    b.capacitor(p, prev, 2e-9);
-                }
-                prev = p;
-            }
-            let c = b.build()?;
-            let grid = [1e6, 1e8, 1e7].repeat(SWEEP_CHUNKS);
+        for n in [4, 5, 8] {
+            let c = scattering_ladder(n, 1e-5)?;
+            let short = [1e6, 1e8, 1e7, 1e11];
+            let grid = short.repeat(SWEEP_CHUNKS);
             // A short grid forces scalar solves with the same pivot history.
-            let scalar = c.port_sweep_scattering(&grid[..3], 1, &Backend::Auto)?;
+            let scalar = c.port_sweep_scattering(&short, 1, &Backend::Auto)?;
             assert!(scalar[0].s[0][0].abs() > 0.999999);
-            // A floating capacitor triggers refinement at high f only.
-            c.with_lti(&Backend::Auto, |c, _, matrix| {
-                let mut sweep = PortSweep::build(c, &matrix, &grid, 1, false)?;
-                sweep.run(&[1e11, 1e6], |w, i, hz, f| {
-                    assert!(matches!(f.factors, Factors::Planned(..)));
-                    let (p, _) = c.port_point::<false, false>(hz, w, f, empty(), empty())?;
-                    assert_eq!(w.noise.residuals.is_empty(), i == 1);
-                    assert_eq!(w.panel.is_empty(), i == 0);
-                    Ok(p)
-                })
-            })?;
             let reference = c.port_sweep_with_workers(&grid, 1, &Backend::Auto)?;
             for workers in [1, 4, 20] {
                 let points = c.port_sweep_scattering(&grid, workers, &Backend::Auto)?;
                 assert_eq!(points.len(), grid.len());
                 for (k, (p, q)) in points.iter().zip(&reference).enumerate() {
-                    assert_eq!(point_bits(p), point_bits(&scalar[k % 3]));
+                    assert_eq!(point_bits(p), point_bits(&scalar[k % short.len()]));
                     assert!(p.c_b.is_empty() && p.c_y.is_none());
-                    for (a, b) in [
-                        (&p.s, &q.s),
-                        (p.y.as_ref().unwrap(), q.y.as_ref().unwrap()),
-                        (p.z.as_ref().unwrap(), q.z.as_ref().unwrap()),
-                    ] {
-                        for (&u, &v) in a.iter().flatten().zip(b.iter().flatten()) {
-                            assert!((u - v).abs() <= 1e-12 * v.abs().max(1.), "{u:?} vs {v:?}");
-                        }
+                    for (u, v) in network_entries(p).zip(network_entries(q)) {
+                        assert!((u - v).abs() <= 1e-12 * v.abs().max(1.), "{u:?} vs {v:?}");
                     }
                 }
             }
