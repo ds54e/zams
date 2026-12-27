@@ -1913,6 +1913,10 @@ impl Circuit {
     pub(crate) fn hash_noise_sources(&self, hash: &mut crate::fingerprint::Digest) {
         hash.numbers(&[self.core.temperature]);
         hash.word(self.core.resistors.len() as u64);
+        if !self.core.resistor_noise_streams.is_empty() {
+            hash.bytes(b"TICER resistor streams");
+            hash.words(&self.core.resistor_noise_streams);
+        }
         for (&i, m) in &self.core.resistor_models {
             hash.bytes(b"resistor noise");
             hash.words(&[i as u64, m.enabled as u64]);
@@ -2308,6 +2312,15 @@ impl Circuit {
         Ok(power)
     }
 
+    // Resistor laws form the prefix of transient_device_noise's flicker list.
+    pub(crate) fn ticer_flicker_streams(&self) -> impl Iterator<Item = u64> + '_ {
+        self.core
+            .resistor_models
+            .iter()
+            .filter(|(_, model)| model.kf != 0.)
+            .filter_map(|(&i, _)| self.core.resistor_noise_streams.get(i).copied())
+    }
+
     pub(crate) fn transient_device_noise(
         &self,
         bias: &[f64],
@@ -2396,7 +2409,13 @@ impl Circuit {
             if self.residual_row(p) == self.residual_row(n) {
                 continue;
             }
-            let value = draw(2 * i as u64, density);
+            let stream = self
+                .core
+                .resistor_noise_streams
+                .get(i)
+                .copied()
+                .unwrap_or(2 * i as u64);
+            let value = draw(stream, density);
             add(p, value);
             add(n, -value);
         }

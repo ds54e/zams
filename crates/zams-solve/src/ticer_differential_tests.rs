@@ -169,6 +169,7 @@ fn baseline(input: &[Edge], fixed: &[bool], ground: Option<u32>, threads: usize)
         block_eliminated: local,
         edges,
         eliminated,
+        rejected_clamps: 0,
         delta_y,
     }
 }
@@ -235,7 +236,7 @@ fn signed_zero_sums_and_exact_fill_cutoff() {
             None,
             &mut actual,
             &spokes[..len],
-            None,
+            &mut PivotChecks::default(),
         )
         .is_some();
         assert_eq!(

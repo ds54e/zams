@@ -91,7 +91,7 @@ pub(crate) static ROWS: &[Row] = vocabulary! {
         "savecurrents", "temp", "tnom", "scale", "reltol", "epsmin", "inilim", "abstol",
         "vntol", "gmin", "rshunt", "cshunt", "defw", "itl1", "method", "errpreset", "trtol",
         "chgtol", "switch", "trannoise_fmax", "trannoise_seed", "trannoise_scale",
-        "trannoise_flicker", "parhier"
+        "trannoise_flicker", "trannoise_ticer", "parhier"
     ];
     Spice Option BareFlag => ["savecurrent"];
     Spice Option Advisory => [

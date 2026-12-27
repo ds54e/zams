@@ -442,6 +442,7 @@ impl NoiseCell {
         }
         let laws = clock.laws;
         let mut banks = Vec::with_capacity(laws.len());
+        let mut resistor_streams = circuit.ticer_flicker_streams();
         for (i, (p, n, law)) in laws.into_iter().enumerate() {
             if !law.pwr.is_finite() || law.pwr < 0. {
                 return Err(unresolved("invalid transient flicker power"));
@@ -456,7 +457,8 @@ impl NoiseCell {
             };
             // Separate namespace from white draws. Keep zero-power and
             // shorted descriptors in the stream order across bias changes.
-            let stream = mix(mix(draw_seed ^ 0x464c_4943_4b45_5231) ^ mix(i as u64));
+            let source = resistor_streams.next().unwrap_or(i as u64);
+            let stream = mix(mix(draw_seed ^ 0x464c_4943_4b45_5231) ^ mix(source));
             let value =
                 bank.sample(stream, index, held.map(|cell| cell.index)) * law.pwr.sqrt() * scale;
             banks.push(bank);

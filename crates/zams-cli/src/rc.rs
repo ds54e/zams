@@ -129,6 +129,8 @@ pub struct Network {
     boundary_shorts: Vec<(u32, u32)>,
     resistors: Vec<(u32, u32, f64)>,
     capacitors: Vec<(u32, u32, f64)>,
+    // Enable identity-based streams only when a noise reduction is installed.
+    noise_ticer: bool,
 }
 fn find(parent: &mut [u32], mut id: u32) -> u32 {
     while parent[id as usize] != id {
@@ -265,6 +267,9 @@ impl Network {
         }
         for &(p, n, r) in &self.resistors {
             b.resistor(nodes[p as usize], nodes[n as usize], r);
+        }
+        if self.noise_ticer {
+            b.bind_ticer_noise_streams(start);
         }
         for &(p, n, c) in &self.capacitors {
             if c != 0. {

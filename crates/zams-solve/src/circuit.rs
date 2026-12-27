@@ -1364,6 +1364,7 @@ pub struct CircuitBuilder {
     g: Vec<(Node, Node, f64)>,
     sens_devices: sens::Devices,
     resistors: Vec<(Node, Node, f64)>,
+    resistor_noise_streams: Vec<u64>,
     pub(crate) series_branch_mode: SeriesBranchMode,
     // (resistor, linear branch, first conductance triplet) for small floating links.
     stiff_links: Vec<(usize, usize, usize)>,
@@ -1650,6 +1651,54 @@ impl CircuitBuilder {
     pub fn resistor_count(&self) -> usize {
         self.resistors.len()
     }
+
+    /// Bind streams only after a transient-noise TICER replacement. Surviving
+    /// cards retain their qualified identity. The reduced graph has exactly
+    /// one conductance per unordered pair of qualified terminal names.
+    pub fn bind_ticer_noise_streams(&mut self, mesh_start: usize) {
+        fn stream(domain: &[u8], names: &[&str], suffix: &[u64]) -> u64 {
+            let mut id = crate::fingerprint::Digest::new();
+            id.bytes(domain);
+            for name in names {
+                id.bytes(name.as_bytes());
+            }
+            id.words(suffix);
+            // Keep the low even counters for other primitive devices and
+            // the odd counters for descriptor sources.
+            (crate::noise::mix(id.0) | (1 << 63)) & !1
+        }
+
+        let mut keys = vec![0; self.resistors.len()];
+        for (name, device) in &self.sens_devices {
+            if let sens::Device::Resistor(i, ..) = device {
+                keys[*i] = stream(b"card", &[name], &[]);
+            }
+        }
+        let mut names = vec![""; self.init.len()];
+        for (name, &node) in self.names.iter() {
+            names[node.0] = name;
+        }
+        let terminal = |n: Node| if n == GROUND { "0" } else { names[n.0] };
+        let mut copies = BTreeMap::new();
+        for (i, &(p, n, r)) in self.resistors.iter().enumerate() {
+            if keys[i] != 0 {
+                continue;
+            }
+            let (a, b) = (terminal(p), terminal(n));
+            let pair = [a.min(b), a.max(b)];
+            keys[i] = if i >= mesh_start {
+                stream(b"mesh", &pair, &[])
+            } else {
+                // Unnamed device-internal stamps may have identical parallel
+                // copies. Number only the copies of that same branch.
+                let copy = copies.entry((pair, r.to_bits())).or_insert(0);
+                *copy += 1;
+                stream(b"internal", &pair, &[r.to_bits(), *copy])
+            };
+        }
+        self.resistor_noise_streams = keys;
+    }
+
     pub fn resistor(&mut self, p: Node, n: Node, r: f64) {
         self.resistor_with_source(p, n, r, None);
     }
@@ -3605,6 +3654,7 @@ impl CircuitBuilder {
             init: self.init,
             sens_devices: self.sens_devices,
             resistors: self.resistors,
+            resistor_noise_streams: self.resistor_noise_streams,
             die: self.die,
             resistor_branches: self.resistor_branches,
             resistor_temperatures: self.resistor_temperatures,
@@ -4132,6 +4182,7 @@ struct DeviceLaws {
     dc_chords: Vec<Node>,
     numerical_shunts: std::ops::Range<usize>,
     resistors: Vec<(Node, Node, f64)>,
+    resistor_noise_streams: Vec<u64>,
     resistor_branches: BTreeMap<usize, Node>,
     resistor_temperatures: BTreeMap<usize, f64>,
     resistor_models: BTreeMap<usize, crate::ResistorNoise>,

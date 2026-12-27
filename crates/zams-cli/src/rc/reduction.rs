@@ -293,6 +293,7 @@ impl Network {
         protected: &HashSet<&str>,
         fmax: f64,
         workers: usize,
+        rejected_clamps: Option<&mut usize>,
     ) -> Result<Option<(Self, usize)>> {
         let mut net = Self::default();
         if let Some(rc) = extraction {
@@ -331,7 +332,7 @@ impl Network {
             let b = net.intern(&e.nodes[1])?;
             net.add(e.kind == 'r', a, b, value)?;
         }
-        net.reduce_for_stamp(protected, fmax, workers)
+        net.reduce_for_stamp(protected, fmax, workers, rejected_clamps)
     }
 
     fn reduce_for_stamp(
@@ -339,8 +340,10 @@ impl Network {
         protected: &HashSet<&str>,
         fmax: f64,
         workers: usize,
+        rejected_clamps: Option<&mut usize>,
     ) -> Result<Option<(Self, usize)>> {
-        let count = self.apply_reduction(protected, fmax, workers)?;
+        self.noise_ticer = rejected_clamps.is_some();
+        let count = self.reduce_graph(protected, fmax, workers, rejected_clamps)?;
         Ok((count > 0).then_some((self, count)))
     }
 
@@ -349,6 +352,16 @@ impl Network {
         protected: &HashSet<&str>,
         fmax: f64,
         workers: usize,
+    ) -> Result<usize> {
+        self.reduce_graph(protected, fmax, workers, None)
+    }
+
+    fn reduce_graph(
+        &mut self,
+        protected: &HashSet<&str>,
+        fmax: f64,
+        workers: usize,
+        rejected_clamps: Option<&mut usize>,
     ) -> Result<usize> {
         let mut fixed = std::mem::take(&mut self.ports);
         let mut sum_g = vec![0.; self.names.len()];
@@ -381,7 +394,7 @@ impl Network {
             return Ok(0);
         }
         let ports: Vec<_> = fixed.into_iter().collect();
-        let (result, pullback) = if self.wires.is_some() {
+        let (result, pullback) = if self.wires.is_some() && rejected_clamps.is_none() {
             let (result, tape) = zams_solve::ticer::reduce_with_pullback(
                 self.names.len(),
                 &edges,
@@ -393,6 +406,11 @@ impl Network {
             )?;
             (result, Some(tape))
         } else {
+            let reduce = if rejected_clamps.is_some() {
+                zams_solve::ticer::reduce_for_noise
+            } else {
+                reduce
+            };
             (
                 reduce(
                     self.names.len(),
@@ -406,6 +424,9 @@ impl Network {
                 None,
             )
         };
+        if let Some(rejected) = rejected_clamps {
+            *rejected = result.rejected_clamps;
+        }
         if result.eliminated == 0 {
             return Ok(0);
         }
@@ -841,7 +862,7 @@ mod tests {
         net.add(false, topn, probe, 1e-12)?;
         net.add(false, topn, gnd, 1e-12)?;
         let fixed = HashSet::from(["probe"]);
-        let (reduced, count) = net.reduce_for_stamp(&fixed, 1e6, 1)?.unwrap();
+        let (reduced, count) = net.reduce_for_stamp(&fixed, 1e6, 1, None)?.unwrap();
         assert_eq!(count, 1);
         let live: BTreeSet<_> = reduced
             .resistors

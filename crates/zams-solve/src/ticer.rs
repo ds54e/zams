@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{error, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod check;
 mod pullback;
@@ -149,6 +149,8 @@ pub struct Reduction {
     pub block_eliminated: usize,
     pub edges: Vec<Edge>,
     pub eliminated: usize,
+    /// Distinct pivots refused for negative mutual capacitance in noise mode.
+    pub rejected_clamps: usize,
     /// (Hz, max-entry |Delta Y| in siemens, worst row-relative max-entry error).
     /// Above 512 signal ports these are estimates from 16 fixed probes.
     pub delta_y: [(f64, f64, f64); 4],
@@ -363,6 +365,13 @@ fn exact_product(a: f64, b: f64) -> (i32, f64, f64) {
     }
 }
 
+#[derive(Default)]
+struct PivotChecks<'a> {
+    star: Option<Star<'a>>,
+    // A block pivot can be revisited in the merged graph or a stricter retry.
+    rejected_clamps: Option<BTreeSet<u32>>,
+}
+
 fn eliminate(
     graph: &mut Graph,
     k: u32,
@@ -370,7 +379,7 @@ fn eliminate(
     reference: Option<(u32, &[bool])>,
     spare_edges: &mut usize,
     star: &[(u32, Branch)],
-    guard: Option<&mut Star<'_>>,
+    checks: &mut PivotChecks<'_>,
 ) -> Option<(f64, u32)> {
     let mut clamped = 0;
     let star_len = star.len();
@@ -406,7 +415,7 @@ fn eliminate(
     // mutual is wj^2 ci + wi^2 cj >= 0. Require full port verification
     // for clipping these mixed arms, whose errors can accumulate on a
     // shared rail in a probed multiport. A third signal is never ground.
-    let allow_parallel_c = star_len == 3 && guard.is_none();
+    let allow_parallel_c = star_len == 3 && checks.star.is_none();
     let shunt = if matches!(rule, PivotRule::MaxTau(_))
         && matches!(star_len, 3 | 4)
         && star
@@ -467,6 +476,12 @@ fn eliminate(
             };
             if shunt > 0. && next_c < 0. && next_c.is_finite() {
                 clamped |= 1 << used;
+                // Clipping changes the dissipative port response over the
+                // noise band. Reject before committing any of the mesh.
+                if let Some(rejected) = &mut checks.rejected_clamps {
+                    rejected.insert(k);
+                    return None;
+                }
                 next_c = 0.;
             }
             if !next_g.is_finite()
@@ -524,7 +539,7 @@ fn eliminate(
             return None;
         }
     }
-    if let Some(check) = guard {
+    if let Some(check) = &mut checks.star {
         if !check.accept(graph, ground, star, &updates[..used]) {
             check.rejected = true;
             return None;
@@ -552,6 +567,7 @@ fn eliminate(
 #[derive(Default)]
 struct Sweep {
     pivots: Vec<Pivot>,
+    rejected_clamps: BTreeSet<u32>,
     rejected_star: bool,
     max_pivot_error: f64,
     count: usize,
@@ -561,6 +577,7 @@ struct Sweep {
 impl Sweep {
     fn merge(&mut self, other: Self) {
         self.pivots.extend(other.pivots);
+        self.rejected_clamps.extend(other.rejected_clamps);
         self.count += other.count;
         self.rejected_star |= other.rejected_star;
         self.max_tau = self.max_tau.max(other.max_tau);
@@ -568,7 +585,7 @@ impl Sweep {
     }
 }
 
-fn sweep<const TRACE: bool>(
+fn sweep<const TRACE: bool, const NOISE: bool>(
     graph: &mut Graph,
     protected: &[bool],
     rule: PivotRule,
@@ -576,7 +593,10 @@ fn sweep<const TRACE: bool>(
     external: usize,
     diagonals: Option<&Diagonals>,
 ) -> Sweep {
-    let mut guard = diagonals.map(Star::new);
+    let mut checks = PivotChecks {
+        star: diagonals.map(Star::new),
+        rejected_clamps: NOISE.then(BTreeSet::new),
+    };
     // FIFO within each degree, including stale entries. Each local node
     // queues once at startup and can cause at most MAX_STAR further pushes
     // when eliminated. All buckets share one append-only queue arena.
@@ -621,7 +641,7 @@ fn sweep<const TRACE: bool>(
             ground.map(|id| (id, protected)),
             &mut spare_edges,
             star,
-            guard.as_mut(),
+            &mut checks,
         ) {
             if TRACE {
                 result.pivots.push(Pivot {
@@ -644,7 +664,8 @@ fn sweep<const TRACE: bool>(
             }
         }
     }
-    if let Some(check) = guard {
+    result.rejected_clamps = checks.rejected_clamps.unwrap_or_default();
+    if let Some(check) = checks.star {
         result.rejected_star = check.rejected;
         result.max_pivot_error = check.max_relative_error;
     }
@@ -680,7 +701,21 @@ pub fn reduce(
     rtol: f64,
     threads: usize,
 ) -> Result<Reduction> {
-    Ok(reduce_impl::<false>(nodes, input, ports, ground, fmax, rtol, threads)?.0)
+    Ok(reduce_impl::<false, false>(nodes, input, ports, ground, fmax, rtol, threads)?.0)
+}
+
+/// Inline transient-noise reduction at the caller's guarded band edge.
+/// Reject every star that would require clipping a negative mutual C.
+pub fn reduce_for_noise(
+    nodes: usize,
+    input: &[Edge],
+    ports: &[u32],
+    ground: Option<u32>,
+    fmax: f64,
+    rtol: f64,
+    threads: usize,
+) -> Result<Reduction> {
+    Ok(reduce_impl::<false, true>(nodes, input, ports, ground, fmax, rtol, threads)?.0)
 }
 
 /// Retain the accepted elimination path for reverse-mode differentiation.
@@ -694,10 +729,10 @@ pub fn reduce_with_pullback(
     rtol: f64,
     threads: usize,
 ) -> Result<(Reduction, Pullback)> {
-    reduce_impl::<true>(nodes, input, ports, ground, fmax, rtol, threads)
+    reduce_impl::<true, false>(nodes, input, ports, ground, fmax, rtol, threads)
 }
 
-fn reduce_impl<const TRACE: bool>(
+fn reduce_impl<const TRACE: bool, const NOISE: bool>(
     nodes: usize,
     input: &[Edge],
     ports: &[u32],
@@ -746,10 +781,12 @@ fn reduce_impl<const TRACE: bool>(
     let mut original_order = check::Order::default();
     let (blocks, boundary) = partition(input, &fixed)?;
     let resistive = input.iter().all(|&(_, _, b)| b.c == 0.);
+    let mut rejected_clamps = BTreeSet::new();
     'retry: while attempts > 0 {
         attempts -= 1;
         let (edges, block_eliminated, total) =
-            candidate::<TRACE>(&blocks, &boundary, &fixed, rule, ground, threads, limit)?;
+            candidate::<TRACE, NOISE>(&blocks, &boundary, &fixed, rule, ground, threads, limit)?;
+        rejected_clamps.extend(total.rejected_clamps);
         let eliminated = total.count;
         // Keep the input verbatim and skip verification of an unchanged network.
         if eliminated == 0 && !total.rejected_star && matches!(rule, PivotRule::MaxTau(_)) {
@@ -825,6 +862,7 @@ fn reduce_impl<const TRACE: bool>(
                 block_eliminated,
                 edges,
                 eliminated,
+                rejected_clamps: rejected_clamps.len(),
                 delta_y,
             },
             Pullback {
@@ -843,6 +881,7 @@ fn reduce_impl<const TRACE: bool>(
             block_eliminated: 0,
             edges: input.to_vec(),
             eliminated: 0,
+            rejected_clamps: rejected_clamps.len(),
             delta_y: factors.map(|factor| (fmax * factor, 0., 0.)),
         },
         Pullback::default(),
@@ -903,7 +942,7 @@ fn partition(input: &[Edge], fixed: &[bool]) -> Result<(Vec<Block>, Vec<bool>)> 
     Ok((blocks, boundary))
 }
 
-fn candidate<const TRACE: bool>(
+fn candidate<const TRACE: bool, const NOISE: bool>(
     blocks: &[Block],
     boundary: &[bool],
     fixed: &[bool],
@@ -935,7 +974,7 @@ fn candidate<const TRACE: bool>(
         for &edge in &block.input {
             graph.accumulate(edge)?;
         }
-        *result = sweep::<TRACE>(
+        *result = sweep::<TRACE, NOISE>(
             graph,
             boundary,
             rule,
@@ -959,7 +998,7 @@ fn candidate<const TRACE: bool>(
     }
     let merged = limit.map(|l| l.diagonals(fixed.len(), graph.edges()));
     let local = total.count;
-    total.merge(sweep::<TRACE>(
+    total.merge(sweep::<TRACE, NOISE>(
         &mut graph,
         fixed,
         rule,
@@ -1049,6 +1088,67 @@ mod grounded_tee {
             r.edges.len()
         );
         r
+    }
+
+    #[test]
+    fn noise_refuses_clipping_in_both_sweeps_and_counts_each_pivot_once() {
+        let input = [resistor(1, 3, 1.), resistor(2, 3, 1.), shunt(3, 1.)];
+        let ports = [1, 2];
+        let ordinary = reduce(4, &input, &ports, Some(0), FMAX, RTOL, 1).unwrap();
+        assert_eq!((ordinary.eliminated, ordinary.rejected_clamps), (1, 0));
+        for workers in [1, 4] {
+            let r = reduce_for_noise(4, &input, &ports, Some(0), FMAX, RTOL, workers).unwrap();
+            assert_eq!((r.eliminated, r.rejected_clamps), (0, 1));
+            assert_eq!(r.edges, input);
+            // Existing mutual C can absorb the negative first-order term.
+            let mut covered = input.to_vec();
+            covered.push((1, 2, Branch { g: 0., c: FF }));
+            let r = reduce_for_noise(4, &covered, &ports, Some(0), FMAX, RTOL, workers).unwrap();
+            assert_eq!((r.eliminated, r.rejected_clamps), (1, 0));
+            assert_eq!(r.edges.last().unwrap().2.c, FF - 0.25 * FF);
+        }
+    }
+
+    #[test]
+    fn ticer_noise_streams_follow_cards_and_mesh_pairs_across_reordering() -> Result<()> {
+        use crate::{CircuitBuilder, GROUND};
+        let streams = |reverse: bool, noise: bool| -> Result<Vec<u64>> {
+            let mut b = CircuitBuilder::default();
+            for name in if reverse {
+                ["x.r2", "x.r1"]
+            } else {
+                ["x.r1", "x.r2"]
+            } {
+                let p = b.node("a");
+                b.resistor(p, GROUND, 10.);
+                b.record_sens_resistor(name, 10., 1.);
+            }
+            for (p, n) in if reverse {
+                [("bc", "a"), ("c", "ab")]
+            } else {
+                [("ab", "c"), ("a", "bc")]
+            } {
+                let (p, n) = (b.node(p), b.node(n));
+                b.resistor(p, n, 10.);
+            }
+            if noise {
+                b.bind_ticer_noise_streams(2);
+            }
+            let c = b.build()?;
+            let x = c.initial();
+            let keys = std::cell::RefCell::new(Vec::new());
+            c.scatter_white_noise(0., &x, &[], None, &mut x.clone(), |key, _| {
+                keys.borrow_mut().push(key);
+                0.
+            })?;
+            Ok(keys.into_inner())
+        };
+        assert_eq!(streams(false, false)?, [0, 2, 4, 6]);
+        let keys = streams(false, true)?;
+        assert!(keys.iter().all(|key| key & 1 == 0));
+        assert_eq!(keys.iter().collect::<BTreeSet<_>>().len(), 4);
+        assert_eq!(streams(true, true)?, [keys[1], keys[0], keys[3], keys[2]]);
+        Ok(())
     }
 
     #[test]

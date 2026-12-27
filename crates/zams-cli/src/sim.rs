@@ -1738,7 +1738,8 @@ fn run_with_output(
                 || implicit_waveform
                 || (!requests.is_empty() && !explicit_probes),
         );
-        if flags.contains_key("--noise-fmax") || plan.typed_ir().is_some() {
+        options.configure_noise(&flags);
+        if plan.typed_ir().is_some() {
             options.preserve_all();
         }
         plan.template.enable_optimizations(options)?;
@@ -1869,6 +1870,7 @@ fn run_with_output(
                 Default::default()
             };
             let pruned = stats.floating_stubs != 0;
+            let noise_ticer = stats.noise.as_ref().map(|n| (n, stats.eliminated));
             if fold && verbose {
                 writeln!(io::stderr(),
                 "fold_count={} cap_mim={}->{} mos_fold_count={} parallel_caps={} floating_stubs={}",
@@ -1880,7 +1882,7 @@ fn run_with_output(
                 stats.floating_stubs
             )?;
             }
-            if let Some(hz) = fmax {
+            if let Some(hz) = stats.noise.as_ref().map(|n| n.noise_f_cut).or(fmax) {
                 if stats.eliminated > 0 {
                     reduced_fmax = Some(hz);
                 } else if flags.contains_key("--rc-fmax") && !ticer_notice_emitted {
@@ -1902,6 +1904,14 @@ fn run_with_output(
                         stats.branches.0,
                         stats.branches.1
                     )?;
+                    if let Some(n) = &stats.noise {
+                        writeln!(
+                            io::stderr(),
+                            "ticer noise_guard={} noise_f_cut={:e} protected_temperature={} protected_noise={} protected_disabled={} protected_flicker={} protected_nominal={} rejected_clamps={}",
+                            n.noise_guard, n.noise_f_cut, n.protected_temperature, n.protected_noise,
+                            n.protected_disabled, n.protected_flicker, n.protected_nominal, n.rejected_clamps
+                        )?;
+                    }
                 }
             }
             for warning in deck.osdi_warnings(true) {
@@ -3045,6 +3055,20 @@ fn run_with_output(
                             sim.config.noise_fmax.unwrap(),
                             sim.config.white_noise_seed.unwrap(),
                             sim.config.noise_scale
+                        )?;
+                    }
+                    if let Some((n, count)) = noise_ticer {
+                        write!(
+                            metadata,
+                            r#","ticer":{{"reduction_count":{count},"noise_guard":"{}","noise_f_cut":{},"protected_temperature":{},"protected_noise":{},"protected_disabled":{},"protected_flicker":{},"protected_nominal":{},"rejected_clamps":{}}}"#,
+                            n.noise_guard,
+                            n.noise_f_cut,
+                            n.protected_temperature,
+                            n.protected_noise,
+                            n.protected_disabled,
+                            n.protected_flicker,
+                            n.protected_nominal,
+                            n.rejected_clamps
                         )?;
                     }
                     let schema = if axes.is_empty() {

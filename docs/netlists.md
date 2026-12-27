@@ -153,13 +153,17 @@ Transients start at DC by default. `.ic V(out)=1` clamps a node during initializ
 
 `.option`, `.options` and their keys ignore case. Separate settings with spaces or commas. The last active value wins, except scalar `.temp` overrides `.options temp=`. For example, `.option trannoise_fmax=1Meg TRANNOISE_FLICKER` enables flicker and a later `.OPTIONS trannoise_flicker=off` disables it.
 
+Transient noise keeps the full RC network by default. To opt in to inline TICER, add `.options trannoise_ticer=1` and pass an explicit `--rc-fmax` to `zams sim`. The implicit `mx` cutoff alone leaves the network intact. For example, `.trannoise fmax=500Meg` with `--rc-fmax 1G` checks the reduction through 5 GHz. The noise band edge stays at 500 MHz. The cutoff is the larger of the requested RC band edge and ten times the noise band edge.
+
+The noise pass preserves saved nodes and both terminals of resistors with local temperatures, custom noise or nominal scaling. It skips device folding, coupling lumping, stub pruning and any pivot requiring negative mutual capacitance clipping. Saving all nodes disables reduction. Use `--verbose` or the `ticer` object in `--json-out` to check `noise_f_cut` in Hz, `noise_guard`, protection counts and rejected pivots. A reduced network uses independent noise streams keyed by branch identity, so compare noise power across topologies. With zero eliminations the original streams remain in use.
+
 Sources accept `DC 5 AC 1` or `DC=5 AC=1`. Probe hierarchical source current with `i(x1.v9)` or `i(v.x1.v9)`.
 
 Inductance must be finite and positive. At DC and 0 Hz parallel windings divide current at zero flux difference. Uncoupled 1 mH and 2 mH windings carrying 3 A total take 2 A and 1 A respectively. For other inductor loops the winding that closes the loop in assembly order carries zero current. Transient and nonzero-frequency solves retain all flux terms. Add winding resistances for a physical DC split.
 
 Diode `IBV=0` uses unshifted `BV` onset and saturation current scaling. Omitted `IBV` defaults to 1 mA. Without `BV`, breakdown is inactive.
 
-Built-in resistors accept only isothermal `sw_et=0`. Set `isnoisy=0` to disable Johnson and flicker noise. Like ngspice, Zams warns about and ignores the SKY130 voltage coefficients `p2`, `q2`, `p3`, `q3`.
+Built-in resistors accept only isothermal `sw_et=0`. Set `isnoisy=0` on the model or `noisy=0` on a resistor to disable Johnson and flicker noise. Like ngspice, Zams warns about and ignores the SKY130 voltage coefficients `p2`, `q2`, `p3`, `q3`.
 
 Magic PEX shunts such as `C65 top_c0.n1 VSUBS -1.04934f` retain their sign if the linear capacitance matrix on free nodes is positive semidefinite within roundoff. Ground paths through ideal independent voltage sources or zero-ohm jumpers fix nodes. MOS bias charge and diode `TT * GMIN` charge cannot offset negative shunts.
 
