@@ -21,7 +21,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("op", "Inspect device operating points"),
     ("dc", "Sweep DC bias or select --tf or --gm-id"),
     ("ac", "Sweep frequency or select --xf or --pz"),
-    ("noise", "Compute input and output noise spectra"),
+    (
+        "noise",
+        "Compute noise spectra or use --sens for noise figure sensitivities",
+    ),
     ("stb", "Measure loop stability margins"),
     ("sens", "Compute adjoint sensitivities"),
     (
@@ -38,7 +41,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "Solve periodic steady state or select --pac or --pnoise",
     ),
     ("hb", "Solve harmonic balance and sideband analyses"),
-    ("sp", "Compute scattering parameters"),
+    (
+        "sp",
+        "Compute scattering parameters or their sensitivities with --sens",
+    ),
     ("cosim", "Run analog and digital simulation together"),
     ("rpc", "Serve stateful JSON-RPC 2.0 over stdio"),
     ("mc", "Run seeded Monte Carlo trials"),
@@ -226,6 +232,7 @@ pub fn mode(command: &str, flag: &str) -> Option<&'static str> {
 // Help can skip switches and analysis modes with optional operands.
 fn can_stand_alone(command: &str, flag: &str) -> bool {
     (command == "rpc" && flag == "--stdio")
+        || (matches!(command, "sp" | "noise") && flag == "--sens")
         || crate::sim::is_switch(flag)
         || matches!(
             flag,

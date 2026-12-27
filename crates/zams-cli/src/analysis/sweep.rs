@@ -425,8 +425,12 @@ pub(super) fn run(
 ) -> Result<()> {
     let mismatch = super::mismatch(command);
     let screening = mismatch || command == "sens";
-    let screening_limit = if screening && flags.contains_key("--top-k") {
+    let rf_sens = matches!(command, "sp" | "noise") && flags.contains_key("--sens");
+    let screening_limit = if (screening || rf_sens) && flags.contains_key("--top-k") {
         Some(usize::try_from(super::count(flags, "--top-k")?)?)
+    } else if rf_sens {
+        // RF derivative tables are always ranked, even without a row limit.
+        Some(usize::MAX)
     } else {
         None
     };

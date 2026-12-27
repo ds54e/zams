@@ -158,6 +158,14 @@ const NOISE_HELP: &str =
             [--clock Vclk --held V --input V(in) --next-sample SEC]
   Transient modes use a .tran deck and accept --flicker [--noise-fmax HZ].
   --probe V(out[,ref])  Override the output voltage (output PSD in V²/Hz)
+  --sens               Differentiate output PSD and noise figure (dB) at each frequency.
+                       Rank flattened R, C, L, MOS1 W/L and other supported parameters
+                       by absolute d(NF_dB)/dp in SI units. --top-k limits this ranking.
+  --rs OHM|NAME        With --sens, use a fixed resistance (default 50 ohms at circuit
+                       temperature) or a named resistor including its temperature and
+                       reference derivative. Use 4kTR for voltage and 4kT/R for current.
+                       Omit --group-by, --modal-cert and RAW output. Use --format json
+                       for all rows. --json records one solver worker per frequency.
   --modal-cert         Use certified modal RC reduction for total frequency-domain noise.
                        Omit --group-by and --top-k. Ineligible circuits and uncertified
                        frequencies use full solves. --json reports modes, certified points,
@@ -459,6 +467,8 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         "noise" => (
             NOISE_HELP,
             &[
+                "--sens",
+                "--rs",
                 "--modal-cert",
                 "--probe",
                 "--source",
@@ -476,6 +486,8 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         "sp" => (
             sp::HELP,
             &[
+                "--sens",
+                "--top-k",
                 "--start",
                 "--stop",
                 "--points",
@@ -655,11 +667,18 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
     ]
     .concat();
     let mut args = args;
-    if command == "op" {
+    // These are switches only for the indicated commands. In particular,
+    // --sens still takes an operand in the periodic analyses.
+    let switch = match command {
+        "op" => Some("--devices"),
+        "sp" | "noise" => Some("--sens"),
+        _ => None,
+    };
+    if let Some(switch) = switch {
         args = args
             .into_iter()
             .flat_map(|arg| {
-                let on = (arg == "--devices").then(|| "on".to_owned());
+                let on = (arg == switch).then(|| "on".to_owned());
                 std::iter::once(arg).chain(on)
             })
             .collect();
@@ -880,6 +899,25 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     if command == "hb" {
         hb::preconditioner(&flags)?;
     }
+    let rf_sens = matches!(command, "sp" | "noise") && flags.contains_key("--sens");
+    if rf_sens {
+        for flag in [
+            "--mixed-mode",
+            "--touchstone",
+            "--touchstone-format",
+            "--raw-out",
+            "--modal-cert",
+            "--group-by",
+        ] {
+            if flags.contains_key(flag) {
+                return Err(format!("{command} --sens cannot be combined with {flag}").into());
+            }
+        }
+    } else if command == "noise" && flags.contains_key("--rs") {
+        return Err("noise --rs requires --sens".into());
+    } else if command == "sp" && flags.contains_key("--top-k") {
+        return Err("sp --top-k requires --sens".into());
+    }
     if flags.contains_key("--modal-cert")
         && (flags.contains_key("--top-k") || flags.contains_key("--group-by"))
     {
@@ -895,8 +933,13 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     }
     let budget = threads(&flags)?;
     if crate::outcome::json() {
-        // MC parallelizes trials, each with a single solver worker.
-        crate::outcome::report().threads = Some(if command == "mc" { 1 } else { budget });
+        // MC parallelizes trials and RF adjoints parallelize frequencies.
+        // Each individual solve uses one worker in either case.
+        crate::outcome::report().threads = Some(if command == "mc" || rf_sens {
+            1
+        } else {
+            budget
+        });
     }
     if command == "op" {
         flags.insert("info command".into(), "op".into());
@@ -1480,6 +1523,29 @@ pub(crate) struct Table {
     dc_sample: Option<Box<DcSample>>,
 }
 impl Table {
+    // Both RF adjoints keep the same parameter columns across their sweep.
+    // Quote the label and preserve its nominal value once per column.
+    fn rf_parameter_fields(
+        &self,
+        deck: &LoadedDeck,
+        parameters: &[(String, f64)],
+    ) -> Result<Vec<String>> {
+        if parameters.is_empty() {
+            return Err("--sens requires at least one differentiable device parameter".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        parameters
+            .iter()
+            .map(|(name, nominal)| {
+                let name = deck.display_name(name);
+                if !nominal.is_finite() || !seen.insert(name.to_ascii_lowercase()) {
+                    return Err(format!("invalid or ambiguous RF parameter {name}").into());
+                }
+                Ok(format!("{},{nominal}", hb::quoted(name, self.json)))
+            })
+            .collect()
+    }
+
     fn measure(&mut self, readings: &[crate::measure::Reading]) -> Result<()> {
         if !readings.is_empty() {
             let mut outcomes = crate::measure::Measurements::default();
