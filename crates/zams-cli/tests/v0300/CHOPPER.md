@@ -27,7 +27,7 @@ Run the [standalone probe](sg13_raw.c) from the repository root to
 check `load_noise` and `load_noise_params` before any simulator processing.
 
 ```sh
-ROOT="$HOME/zams-work/pdk_signoff_v045"
+ROOT="/path/to/pdk_signoff"
 (cd "$ROOT" && sha256sum --quiet -c SHA256SUMS.txt)
 tmp=$(mktemp -d)
 cc -std=c11 -O2 crates/zams-cli/tests/v0300/sg13_raw.c -ldl -lm -o "$tmp/sg13_raw"
@@ -55,14 +55,14 @@ on a mismatch.
 For each independent pass device, a constant sign cancels when the
 folded amplitude is squared. If `Vds` changes sign **within one switching
 period**, amplitudes at different phases can instead cancel each other.
-The remaining Lane 4 check is coherent folding of signed amplitudes in
+The remaining transient solver core check is coherent folding of signed amplitudes in
 that case (`crates/zams-solve/src/osdi.rs:2214-2235`).
 
 ## Average spectra
 
 ```sh
-ROOT="$HOME/zams-work/pdk_signoff_v045" python3 crates/zams-cli/tests/v0300/pdk.py \
-  "$HOME/zams-work/fast-target/w07-s4/release-fast/zams"
+ROOT="/path/to/pdk_signoff" python3 crates/zams-cli/tests/v0300/pdk.py \
+  "target/release/zams"
 ```
 
 These one-thread measurements used ngspice-47 and Zams 0.43.0

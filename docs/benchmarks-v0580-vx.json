@@ -1,0 +1,813 @@
+{
+  "schema": "zams.benchmarks-vx/1",
+  "release": "v0.58.0",
+  "release_commit": "20fc98b797028f789a87fd44643f55b99cb638d7",
+  "binary_sha256": "2ac6f0a23740172765ec30cde0166154d24c3d75e15817ddb4f89dfa16a96e04",
+  "note": "AWS EC2 c8a.2xlarge (AMD EPYC 9R45, 8 threads, ABBA3) official CP4 measurement of --preset vx vs --preset mx on Zams v0.58.0, plus legacy CX/AX/MX 0-ULP parity, VX 1T/4T/8T determinism, and K7a/K7b verification.",
+  "cpu_model": "AMD EPYC 9R45",
+  "versions": {
+    "base0": "zams 0.43.0",
+    "p2b": "zams 0.58.0"
+  },
+  "abba3_mx_vs_vx": {
+    "sky130_sar_v045_8t": {
+      "mx_runs_s": [
+        32.427387627,
+        33.27909767599999,
+        32.427477167999996
+      ],
+      "vx_runs_s": [
+        20.35277617499999,
+        20.404307343,
+        20.404261583999983
+      ],
+      "mx_median_s": 32.427477167999996,
+      "vx_median_s": 20.404261583999983,
+      "speedup_mx_over_vx": 1.5892502178774275,
+      "pair_speedups": [
+        1.5932660659252802,
+        1.6309839445452619,
+        1.5892502178774275
+      ],
+      "spread_mx_pct": 2.626507281425127,
+      "spread_vx_pct": 0.2525510065035591,
+      "mx_repeats_identical": true,
+      "vx_repeats_identical": true,
+      "mx_csv_sha256": "fcdc5eff118b4f40776eedc5510b8920e63efb47ea368df2cc556bb5e8a09e22",
+      "vx_csv_sha256": "b2b1fba0984b522f0a88ece9fbc481be67e4fa84395fcb4a6654f9ceedae721b",
+      "accuracy": {
+        "rows": 19532,
+        "cols": 12,
+        "peak_diff_v": 0.5430212142653034,
+        "rms_diff_v": 0.0033504932896077006,
+        "sar_codes_mx": [
+          947,
+          1097,
+          1243,
+          1383,
+          1512
+        ],
+        "sar_codes_vx": [
+          947,
+          1097,
+          1243,
+          1383,
+          1512
+        ],
+        "sar_codes_exact": true,
+        "sar_max_strobe_diff_v": 1.1835365592238745e-05
+      },
+      "profile": {
+        "mx": {
+          "trajectory_hash": "d4ff7e048f2250c3",
+          "accepted": "15914",
+          "rejected": "1862",
+          "newton_iterations": "82094",
+          "chord_solves": "47410",
+          "sparse_refactors": "34473"
+        },
+        "vx": {
+          "trajectory_hash": "16fcf990a6efb42d",
+          "accepted": "15881",
+          "rejected": "1872",
+          "newton_iterations": "82039",
+          "chord_solves": "47411",
+          "sparse_refactors": "34463",
+          "dormant_evals": "105532637",
+          "wake_events": "1485167"
+        }
+      }
+    },
+    "sg13g2_sram_psp103_8t": {
+      "mx_runs_s": [
+        1.6684338709999906,
+        1.7182223770000178,
+        1.668362538999986
+      ],
+      "vx_runs_s": [
+        1.065711967000027,
+        1.0660070509999855,
+        1.0663201020000201
+      ],
+      "mx_median_s": 1.6684338709999906,
+      "vx_median_s": 1.0660070509999855,
+      "speedup_mx_over_vx": 1.565124610981596,
+      "pair_speedups": [
+        1.5655579768862147,
+        1.611830217622117,
+        1.5645982251209165
+      ],
+      "spread_mx_pct": 2.9884215890527175,
+      "spread_vx_pct": 0.05704793410349914,
+      "mx_repeats_identical": true,
+      "vx_repeats_identical": true,
+      "mx_csv_sha256": "99fc489281351d5ff502f09f6dbca56bf1a5e6a12f469a8bdbd022dd37a304fd",
+      "vx_csv_sha256": "8a36a2a53acbf3970489506edd71059e23401a14689efcf1f07fb8469a2f127b",
+      "accuracy": {
+        "rows": 2050,
+        "cols": 9,
+        "peak_diff_v": 1.2218854497752623e-08,
+        "rms_diff_v": 1.2850891123102835e-09
+      },
+      "profile": {
+        "mx": {
+          "trajectory_hash": "c897eecfcccc35c5",
+          "accepted": "827",
+          "rejected": "0",
+          "newton_iterations": "1885",
+          "chord_solves": "58",
+          "sparse_refactors": "1826"
+        },
+        "vx": {
+          "trajectory_hash": "af5e1b7bd749a477",
+          "accepted": "827",
+          "rejected": "0",
+          "newton_iterations": "1954",
+          "chord_solves": "862",
+          "sparse_refactors": "1091",
+          "dormant_evals": "3346964",
+          "wake_events": "113452"
+        }
+      }
+    },
+    "sky130_logic_v045_8t": {
+      "mx_runs_s": [
+        0.8653093649999732,
+        0.8150255970000444,
+        0.8151564070000177
+      ],
+      "vx_runs_s": [
+        0.4644238879999989,
+        0.4644373780000137,
+        0.4643902290000028
+      ],
+      "mx_median_s": 0.8151564070000177,
+      "vx_median_s": 0.4644238879999989,
+      "speedup_mx_over_vx": 1.7551991360961596,
+      "pair_speedups": [
+        1.8631887535465774,
+        1.754866502153107,
+        1.7553263529151746
+      ],
+      "spread_mx_pct": 6.168603665275215,
+      "spread_vx_pct": 0.010152147903921854,
+      "mx_repeats_identical": true,
+      "vx_repeats_identical": true,
+      "mx_csv_sha256": "6262ebcedba6400dfa7227ca22bc070e4cabf8c822a949435a71b97dc0de81d8",
+      "vx_csv_sha256": "e499d9d76dbc078dbeaaafe364e34b2ef4332b3a44309188d0bf000ce29587bd",
+      "accuracy": {
+        "rows": 1200,
+        "cols": 7,
+        "peak_diff_v": 2.801347107617147e-07,
+        "rms_diff_v": 1.3235872913169959e-08
+      },
+      "profile": {
+        "mx": {
+          "trajectory_hash": "24c1d07d0a1b742e",
+          "accepted": "607",
+          "rejected": "0",
+          "newton_iterations": "2404",
+          "chord_solves": "1608",
+          "sparse_refactors": "795"
+        },
+        "vx": {
+          "trajectory_hash": "cf54731a3c517549",
+          "accepted": "607",
+          "rejected": "0",
+          "newton_iterations": "2347",
+          "chord_solves": "1560",
+          "sparse_refactors": "786",
+          "dormant_evals": "3584987",
+          "wake_events": "24580"
+        }
+      }
+    },
+    "sky130_sar_v40_simd_8t": {
+      "mx_runs_s": [
+        17.495496494999998,
+        16.996601795999993,
+        17.144932132999998
+      ],
+      "vx_runs_s": [
+        15.947516006,
+        16.44689463200001,
+        16.143771578999974
+      ],
+      "mx_median_s": 17.144932132999998,
+      "vx_median_s": 16.143771578999974,
+      "speedup_mx_over_vx": 1.0620152824326594,
+      "pair_speedups": [
+        1.0970671851602214,
+        1.0334231583712126,
+        1.0620152824326594
+      ],
+      "spread_mx_pct": 2.909866864038199,
+      "spread_vx_pct": 3.0933206875251344,
+      "mx_repeats_identical": true,
+      "vx_repeats_identical": true,
+      "mx_csv_sha256": "9127b380f235a2b8b904eaf4a46aae3909978dffac509e0425522332dc16f4a4",
+      "vx_csv_sha256": "6ffdf1c828c9baa1e6e9bf1a7090a36aa91e2da6d2f1143c1c23c276ee94f8ba",
+      "accuracy": {
+        "rows": 19532,
+        "cols": 12,
+        "peak_diff_v": 0.4033786319362703,
+        "rms_diff_v": 0.0020851022406666708,
+        "sar_codes_mx": [
+          947,
+          1097,
+          1243,
+          1383,
+          1512
+        ],
+        "sar_codes_vx": [
+          947,
+          1097,
+          1243,
+          1383,
+          1512
+        ],
+        "sar_codes_exact": true,
+        "sar_max_strobe_diff_v": 8.640248344793378e-06
+      },
+      "profile": {
+        "mx": {
+          "trajectory_hash": "7b467f4aa3e2c2dd",
+          "accepted": "15886",
+          "rejected": "1918",
+          "newton_iterations": "82139",
+          "chord_solves": "47414",
+          "sparse_refactors": "34459"
+        },
+        "vx": {
+          "trajectory_hash": "60bec361acbf1e98",
+          "accepted": "15889",
+          "rejected": "1931",
+          "newton_iterations": "82249",
+          "chord_solves": "47558",
+          "sparse_refactors": "34493",
+          "dormant_evals": "97962922",
+          "wake_events": "1286356"
+        }
+      }
+    }
+  },
+  "legacy_0ulp_parity": {
+    "sram_cx": {
+      "identical": true,
+      "base0_sha256": "81cef6c8782168e9b022d34d15939c476b0a54f4f5fbec32902cce45ca0a5baa",
+      "p2b_sha256": "81cef6c8782168e9b022d34d15939c476b0a54f4f5fbec32902cce45ca0a5baa"
+    },
+    "sram_ax": {
+      "identical": true,
+      "base0_sha256": "7c0aa36b275b515b7214b411a7691731e1857c2c81bba0cc38c3d0ed42100a22",
+      "p2b_sha256": "7c0aa36b275b515b7214b411a7691731e1857c2c81bba0cc38c3d0ed42100a22"
+    },
+    "sram_mx": {
+      "identical": true,
+      "base0_sha256": "99fc489281351d5ff502f09f6dbca56bf1a5e6a12f469a8bdbd022dd37a304fd",
+      "p2b_sha256": "99fc489281351d5ff502f09f6dbca56bf1a5e6a12f469a8bdbd022dd37a304fd"
+    },
+    "sar_v40_mx": {
+      "identical": true,
+      "base0_sha256": "9127b380f235a2b8b904eaf4a46aae3909978dffac509e0425522332dc16f4a4",
+      "p2b_sha256": "9127b380f235a2b8b904eaf4a46aae3909978dffac509e0425522332dc16f4a4"
+    },
+    "sar_v045_mx": {
+      "identical": true,
+      "base0_sha256": "fcdc5eff118b4f40776eedc5510b8920e63efb47ea368df2cc556bb5e8a09e22",
+      "p2b_sha256": "fcdc5eff118b4f40776eedc5510b8920e63efb47ea368df2cc556bb5e8a09e22"
+    }
+  },
+  "vx_thread_determinism": {
+    "sg13g2_sram_psp103": {
+      "all_equal": true,
+      "shas": {
+        "1t": "8a36a2a53acbf3970489506edd71059e23401a14689efcf1f07fb8469a2f127b",
+        "4t": "8a36a2a53acbf3970489506edd71059e23401a14689efcf1f07fb8469a2f127b",
+        "8t": "8a36a2a53acbf3970489506edd71059e23401a14689efcf1f07fb8469a2f127b"
+      }
+    },
+    "sky130_logic_v045": {
+      "all_equal": true,
+      "shas": {
+        "1t": "e499d9d76dbc078dbeaaafe364e34b2ef4332b3a44309188d0bf000ce29587bd",
+        "4t": "e499d9d76dbc078dbeaaafe364e34b2ef4332b3a44309188d0bf000ce29587bd",
+        "8t": "e499d9d76dbc078dbeaaafe364e34b2ef4332b3a44309188d0bf000ce29587bd"
+      }
+    },
+    "sky130_sar_v045": {
+      "all_equal": true,
+      "shas": {
+        "4t": "b2b1fba0984b522f0a88ece9fbc481be67e4fa84395fcb4a6654f9ceedae721b",
+        "8t": "b2b1fba0984b522f0a88ece9fbc481be67e4fa84395fcb4a6654f9ceedae721b"
+      }
+    }
+  },
+  "k7_verification": {
+    "k7a": {
+      "schema": "zams.fair-bench/1",
+      "reference": "sp-1t",
+      "reference_threads": 1,
+      "netlist": null,
+      "timing_scope": "End-to-end wall time includes setup, parsing, model load, elaboration, solve, output and teardown.",
+      "rms_method": null,
+      "runs_per_pair": 4,
+      "order": [
+        [
+          "sp-1t",
+          "sp-4t"
+        ],
+        [
+          "sp-1t",
+          "sp-8t"
+        ],
+        [
+          "sp-8t",
+          "sp-1t"
+        ],
+        [
+          "sp-4t",
+          "sp-1t"
+        ],
+        [
+          "sp-1t",
+          "sp-4t"
+        ],
+        [
+          "sp-1t",
+          "sp-8t"
+        ],
+        [
+          "sp-8t",
+          "sp-1t"
+        ],
+        [
+          "sp-4t",
+          "sp-1t"
+        ]
+      ],
+      "profile": false,
+      "osdi_override": null,
+      "probe": null,
+      "threshold_v": null,
+      "code": null,
+      "bits": [],
+      "limits": null,
+      "suite": "k7a",
+      "host": {
+        "os": "linux",
+        "arch": "x86_64",
+        "cpu_model": "AMD EPYC 9R45",
+        "available_parallelism": "8",
+        "aws_instance_type": "c8a.2xlarge"
+      },
+      "results": [
+        {
+          "name": "sp-1t",
+          "adapter": "zams",
+          "mode": "sp",
+          "source": "zams v0.58.0",
+          "threads": 1,
+          "wall_ns": [
+            9277936,
+            8720774,
+            8664534,
+            8690014,
+            8646594,
+            8592054,
+            8665184,
+            8594463
+          ],
+          "wall_ms": {
+            "median": 8.664859,
+            "q1": 8.63356125,
+            "q3": 8.697704,
+            "iqr": 0.06414275000000025
+          },
+          "paired_speedup": null,
+          "startup_timings": [],
+          "accuracy": {
+            "frequencies": 200,
+            "columns": 65,
+            "start_hz": 10000000,
+            "stop_hz": 20000000000,
+            "scale": "log"
+          },
+          "workload": "k7a_smoke",
+          "probe": "S and mixed-mode S",
+          "threshold_v": null,
+          "accuracy_gate": "PASS",
+          "binary_sha256": "2ac6f0a23740172765ec30cde0166154d24c3d75e15817ddb4f89dfa16a96e04",
+          "provenance": {
+            "engine_version": "zams 0.58.0",
+            "engine_commit": null,
+            "applied_patches": [],
+            "origin": {
+              "kind": "measured_local"
+            }
+          },
+          "solve_only_s": null,
+          "e2e_s": 0.008664859,
+          "solve_only_source": null,
+          "solve_only_samples_s": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ],
+          "bit_parity": "1/4/8T match",
+          "deck_sha256": "533e8802665c473f85c479ce2dbd91f256afbc827c59b66e44ed50f58fb03e48",
+          "output_sha256": "900b6663d4460fe0bfca1940416398bdf056f3a19f9612b61bb394b31c522bf8"
+        },
+        {
+          "name": "sp-4t",
+          "adapter": "zams",
+          "mode": "sp",
+          "source": "zams v0.58.0",
+          "threads": 4,
+          "wall_ns": [
+            4203296,
+            4162136,
+            4109326,
+            4150117
+          ],
+          "wall_ms": {
+            "median": 4.156126499999999,
+            "q1": 4.13991925,
+            "q3": 4.172426,
+            "iqr": 0.032506749999999585
+          },
+          "paired_speedup": {
+            "median": 2.096006424604109,
+            "q1": 2.0836293615645856,
+            "q3": 2.1299294581687027,
+            "iqr": 0.04630009660411716
+          },
+          "startup_timings": [],
+          "accuracy": {
+            "frequencies": 200,
+            "columns": 65,
+            "start_hz": 10000000,
+            "stop_hz": 20000000000,
+            "scale": "log"
+          },
+          "workload": "k7a_smoke",
+          "probe": "S and mixed-mode S",
+          "threshold_v": null,
+          "accuracy_gate": "PASS",
+          "binary_sha256": "2ac6f0a23740172765ec30cde0166154d24c3d75e15817ddb4f89dfa16a96e04",
+          "provenance": {
+            "engine_version": "zams 0.58.0",
+            "engine_commit": null,
+            "applied_patches": [],
+            "origin": {
+              "kind": "measured_local"
+            }
+          },
+          "solve_only_s": null,
+          "e2e_s": 0.0041561265,
+          "solve_only_source": null,
+          "solve_only_samples_s": [
+            null,
+            null,
+            null,
+            null
+          ],
+          "bit_parity": "1/4/8T match",
+          "deck_sha256": "533e8802665c473f85c479ce2dbd91f256afbc827c59b66e44ed50f58fb03e48",
+          "output_sha256": "900b6663d4460fe0bfca1940416398bdf056f3a19f9612b61bb394b31c522bf8"
+        },
+        {
+          "name": "sp-8t",
+          "adapter": "zams",
+          "mode": "sp",
+          "source": "zams v0.58.0",
+          "threads": 8,
+          "wall_ns": [
+            3639534,
+            4204996,
+            3495504,
+            3517434
+          ],
+          "wall_ms": {
+            "median": 3.5784839999999996,
+            "q1": 3.5119515,
+            "q3": 3.7808995,
+            "iqr": 0.26894799999999996
+          },
+          "paired_speedup": {
+            "median": 2.427076938061298,
+            "q1": 2.312226150199126,
+            "q3": 2.4593965231046697,
+            "iqr": 0.1471703729055438
+          },
+          "startup_timings": [],
+          "accuracy": {
+            "frequencies": 200,
+            "columns": 65,
+            "start_hz": 10000000,
+            "stop_hz": 20000000000,
+            "scale": "log"
+          },
+          "workload": "k7a_smoke",
+          "probe": "S and mixed-mode S",
+          "threshold_v": null,
+          "accuracy_gate": "PASS",
+          "binary_sha256": "2ac6f0a23740172765ec30cde0166154d24c3d75e15817ddb4f89dfa16a96e04",
+          "provenance": {
+            "engine_version": "zams 0.58.0",
+            "engine_commit": null,
+            "applied_patches": [],
+            "origin": {
+              "kind": "measured_local"
+            }
+          },
+          "solve_only_s": null,
+          "e2e_s": 0.003578484,
+          "solve_only_source": null,
+          "solve_only_samples_s": [
+            null,
+            null,
+            null,
+            null
+          ],
+          "bit_parity": "1/4/8T match",
+          "deck_sha256": "533e8802665c473f85c479ce2dbd91f256afbc827c59b66e44ed50f58fb03e48",
+          "output_sha256": "900b6663d4460fe0bfca1940416398bdf056f3a19f9612b61bb394b31c522bf8"
+        }
+      ]
+    },
+    "k7b": {
+      "schema": "zams.fair-bench/1",
+      "reference": "sp-1t",
+      "reference_threads": 1,
+      "netlist": null,
+      "timing_scope": "End-to-end wall time includes setup, parsing, model load, elaboration, solve, output and teardown.",
+      "rms_method": null,
+      "runs_per_pair": 4,
+      "order": [
+        [
+          "sp-1t",
+          "sp-4t"
+        ],
+        [
+          "sp-1t",
+          "sp-8t"
+        ],
+        [
+          "sp-8t",
+          "sp-1t"
+        ],
+        [
+          "sp-4t",
+          "sp-1t"
+        ],
+        [
+          "sp-1t",
+          "sp-4t"
+        ],
+        [
+          "sp-1t",
+          "sp-8t"
+        ],
+        [
+          "sp-8t",
+          "sp-1t"
+        ],
+        [
+          "sp-4t",
+          "sp-1t"
+        ]
+      ],
+      "profile": false,
+      "osdi_override": null,
+      "probe": null,
+      "threshold_v": null,
+      "code": null,
+      "bits": [],
+      "limits": null,
+      "suite": "k7b",
+      "host": {
+        "os": "linux",
+        "arch": "x86_64",
+        "cpu_model": "AMD EPYC 9R45",
+        "available_parallelism": "8",
+        "aws_instance_type": "c8a.2xlarge"
+      },
+      "results": [
+        {
+          "name": "sp-1t",
+          "adapter": "zams",
+          "mode": "sp",
+          "source": "zams v0.58.0",
+          "threads": 1,
+          "wall_ns": [
+            7816841,
+            7304848,
+            7284548,
+            7403919,
+            7229929,
+            7207068,
+            7198838,
+            7199239
+          ],
+          "wall_ms": {
+            "median": 7.2572385,
+            "q1": 7.205110749999999,
+            "q3": 7.329615749999999,
+            "iqr": 0.12450500000000009
+          },
+          "paired_speedup": null,
+          "startup_timings": [],
+          "accuracy": {
+            "frequencies": 200,
+            "columns": 18,
+            "start_hz": 10000000,
+            "stop_hz": 20000000000,
+            "scale": "log",
+            "s21_midband": 1.7903670759209664,
+            "s21_peak": 1.7903670759209664,
+            "s21_peak_hz": 455836443.04362625
+          },
+          "workload": "k7b_smoke",
+          "probe": "S, noise and stability",
+          "threshold_v": null,
+          "accuracy_gate": "PASS",
+          "binary_sha256": "2ac6f0a23740172765ec30cde0166154d24c3d75e15817ddb4f89dfa16a96e04",
+          "provenance": {
+            "engine_version": "zams 0.58.0",
+            "engine_commit": null,
+            "applied_patches": [],
+            "origin": {
+              "kind": "measured_local"
+            }
+          },
+          "solve_only_s": null,
+          "e2e_s": 0.0072572385,
+          "solve_only_source": null,
+          "solve_only_samples_s": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ],
+          "bit_parity": "1/4/8T match",
+          "deck_sha256": "7d63c6359df7bec72272eca5322b7ec52eab14a49e21c3b3adb115285d6a3a3d",
+          "output_sha256": "388d33d220a48a9caf4b07783153f4a4cb30f422d45073335264ad32d5002f16"
+        },
+        {
+          "name": "sp-4t",
+          "adapter": "zams",
+          "mode": "sp",
+          "source": "zams v0.58.0",
+          "threads": 4,
+          "wall_ns": [
+            3659694,
+            3679964,
+            3660315,
+            3634194
+          ],
+          "wall_ms": {
+            "median": 3.6600045,
+            "q1": 3.6533189999999998,
+            "q3": 3.66522725,
+            "iqr": 0.011908250000000287
+          },
+          "paired_speedup": {
+            "median": 1.9964634326875519,
+            "q1": 1.9795346139282388,
+            "q3": 2.0429475159345176,
+            "iqr": 0.0634129020062788
+          },
+          "startup_timings": [],
+          "accuracy": {
+            "frequencies": 200,
+            "columns": 18,
+            "start_hz": 10000000,
+            "stop_hz": 20000000000,
+            "scale": "log",
+            "s21_midband": 1.7903670759209664,
+            "s21_peak": 1.7903670759209664,
+            "s21_peak_hz": 455836443.04362625
+          },
+          "workload": "k7b_smoke",
+          "probe": "S, noise and stability",
+          "threshold_v": null,
+          "accuracy_gate": "PASS",
+          "binary_sha256": "2ac6f0a23740172765ec30cde0166154d24c3d75e15817ddb4f89dfa16a96e04",
+          "provenance": {
+            "engine_version": "zams 0.58.0",
+            "engine_commit": null,
+            "applied_patches": [],
+            "origin": {
+              "kind": "measured_local"
+            }
+          },
+          "solve_only_s": null,
+          "e2e_s": 0.0036600045,
+          "solve_only_source": null,
+          "solve_only_samples_s": [
+            null,
+            null,
+            null,
+            null
+          ],
+          "bit_parity": "1/4/8T match",
+          "deck_sha256": "7d63c6359df7bec72272eca5322b7ec52eab14a49e21c3b3adb115285d6a3a3d",
+          "output_sha256": "388d33d220a48a9caf4b07783153f4a4cb30f422d45073335264ad32d5002f16"
+        },
+        {
+          "name": "sp-8t",
+          "adapter": "zams",
+          "mode": "sp",
+          "source": "zams v0.58.0",
+          "threads": 8,
+          "wall_ns": [
+            3184162,
+            3102743,
+            3122552,
+            3068152
+          ],
+          "wall_ms": {
+            "median": 3.1126474999999996,
+            "q1": 3.0940952499999996,
+            "q3": 3.1379544999999998,
+            "iqr": 0.04385925000000013
+          },
+          "paired_speedup": {
+            "median": 2.3271902764855863,
+            "q1": 2.304582221546995,
+            "q3": 2.3466772549946437,
+            "iqr": 0.042095033447648866
+          },
+          "startup_timings": [],
+          "accuracy": {
+            "frequencies": 200,
+            "columns": 18,
+            "start_hz": 10000000,
+            "stop_hz": 20000000000,
+            "scale": "log",
+            "s21_midband": 1.7903670759209664,
+            "s21_peak": 1.7903670759209664,
+            "s21_peak_hz": 455836443.04362625
+          },
+          "workload": "k7b_smoke",
+          "probe": "S, noise and stability",
+          "threshold_v": null,
+          "accuracy_gate": "PASS",
+          "binary_sha256": "2ac6f0a23740172765ec30cde0166154d24c3d75e15817ddb4f89dfa16a96e04",
+          "provenance": {
+            "engine_version": "zams 0.58.0",
+            "engine_commit": null,
+            "applied_patches": [],
+            "origin": {
+              "kind": "measured_local"
+            }
+          },
+          "solve_only_s": null,
+          "e2e_s": 0.0031126475,
+          "solve_only_source": null,
+          "solve_only_samples_s": [
+            null,
+            null,
+            null,
+            null
+          ],
+          "bit_parity": "1/4/8T match",
+          "deck_sha256": "7d63c6359df7bec72272eca5322b7ec52eab14a49e21c3b3adb115285d6a3a3d",
+          "output_sha256": "388d33d220a48a9caf4b07783153f4a4cb30f422d45073335264ad32d5002f16"
+        }
+      ]
+    }
+  },
+  "hard_kill_gate": {
+    "verdict": "PASS",
+    "real_osdi_ge_130x_count": 3,
+    "v40_simd_non_regression": true,
+    "legacy_0ulp_all_pass": true,
+    "vx_thread_det_all_pass": true,
+    "sar_5_codes_exact": true
+  },
+  "aws": {
+    "run_id": "zams-p2bvx-20261227T093349Z-6c7d08",
+    "instance_id": "i-068398519b6154217",
+    "instance_type": "c8a.2xlarge",
+    "ami_id": "ami-07fdaa95eb85dd108",
+    "az": "ap-northeast-1a",
+    "region": "ap-northeast-1",
+    "label": "cp4-v0580-20fc98b7",
+    "sha256": {
+      "base0": "b3c75a0448cd81dff0ab0de59f09a25dbe75eda8be4afcd94addd6dd555ae098",
+      "p2b": "2ac6f0a23740172765ec30cde0166154d24c3d75e15817ddb4f89dfa16a96e04",
+      "fair_bench": "a1a2454e11533e4a2a5bdfcfe19ae234124f70a9807038b1d689b00ccf1459fc"
+    }
+  }
+}
