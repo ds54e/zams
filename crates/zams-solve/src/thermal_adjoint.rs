@@ -537,7 +537,9 @@ impl ThermalSolution<'_> {
                     && row_scale.is_finite()
                     && system.residual[i].abs() <= 64. * f64::EPSILON * row_scale
             }) {
-                if x[n..].iter().any(|&t| t < 0.)
+                // Stiff TR-BDF2 cooling can undershoot ambient, and a gate
+                // change holds that rise. linearize checks absolute temperature.
+                if (matches!(rule, Rule::Dc | Rule::Euler { .. }) && x[n..].iter().any(|&t| t < 0.))
                     || system.jac.backward_error(&dx, &system.residual) > 1e-10
                 {
                     return Err(error("unphysical or unresolved coupled equilibrium"));
@@ -1072,7 +1074,12 @@ mod tests {
         })
     }
 
-    fn reference(s: &ThermalSpec, steps: &[PulseStep], method: Option<Method>) -> [f64; 4] {
+    fn reference(
+        s: &ThermalSpec,
+        steps: &[PulseStep],
+        method: Option<Method>,
+        sample: usize,
+    ) -> [f64; 4] {
         let g = [0, 1, 2].map(|i| 1. / s.r_th[i].value);
         let c = [0, 1, 2].map(|i| s.c_th[i].value);
         let power = |t, drive: &[f64]| electrical(s, drive, t).map(|(i, _)| i * s.vdd);
@@ -1103,7 +1110,7 @@ mod tests {
             |a: [f64; 3], t: [f64; 2]| [0, 1].map(|i| a[i] * t[i] + a[2] * (t[i] - t[1 - i]));
         let mut t = [0.; 2];
         let mut peak = 0_f64;
-        let mut hot = [0.; 4];
+        let mut result = [0.; 4];
         for (k, step) in steps.iter().enumerate() {
             let drive = &step.drive;
             let q = apply(c, t);
@@ -1127,12 +1134,12 @@ mod tests {
                 );
             }
             peak = peak.max(t[0]).max(t[1]);
-            if k + 1 == HOT_SAMPLE {
-                hot = read(t, drive, peak);
+            if k + 1 == sample {
+                result = read(t, drive, peak);
             }
         }
-        hot[3] = s.t_amb + peak;
-        hot
+        result[3] = s.t_amb + peak;
+        result
     }
 
     fn relative(got: f64, expected: f64) -> f64 {
@@ -1157,10 +1164,30 @@ mod tests {
             ),
         };
         let report = solution.sensitivities(&metrics(sample), 4)?;
+        for r in &report.sensitivities {
+            assert_eq!(r.reverse_solves, solves);
+        }
+        let peak = &report.sensitivities[3].active_peaks;
+        assert_eq!(peak.len(), 1);
+        assert_eq!((peak[0].sample, peak[0].device), (sample, 0));
+        check_central_fd(&solution, steps, method, sample, &report);
+        Ok(report)
+    }
+
+    fn check_central_fd(
+        solution: &ThermalSolution<'_>,
+        steps: &[PulseStep],
+        method: Option<Method>,
+        sample: usize,
+        report: &ThermalReport,
+    ) {
+        let s = solution.spec;
         let params = solution.parameters();
         assert_eq!(params.len(), 31);
-        let values = reference(s, steps, method);
-        for (r, expected) in report.sensitivities.iter().zip(values) {
+        let values = reference(s, steps, method, sample);
+        for (i, r) in report.sensitivities.iter().enumerate() {
+            assert_eq!(r.metric, metrics(sample)[i]);
+            let expected = values[i];
             assert!(
                 relative(r.value, expected) < 1e-12,
                 "{:?} {} vs {expected}",
@@ -1168,11 +1195,7 @@ mod tests {
                 r.value
             );
             assert_eq!(r.gradient.len(), params.len());
-            assert_eq!(r.reverse_solves, solves);
         }
-        let peak = &report.sensitivities[3].active_peaks;
-        assert_eq!(peak.len(), 1);
-        assert_eq!((peak[0].sample, peak[0].device), (sample, 0));
         for fraction in [5e-5, 2.5e-5] {
             let mut worst = 0_f64;
             for (&p, &x) in &params {
@@ -1180,7 +1203,7 @@ mod tests {
                 let [plus, minus] = [h, -h].map(|delta| {
                     let mut trial = s.clone();
                     perturb(&mut trial, p, delta);
-                    reference(&trial, steps, method)
+                    reference(&trial, steps, method, sample)
                 });
                 for (i, r) in report.sensitivities.iter().enumerate() {
                     let fd = (plus[i] - minus[i]) / (2. * h);
@@ -1194,9 +1217,10 @@ mod tests {
                     worst = worst.max(err);
                 }
             }
-            println!("{method:?} at h/p={fraction:e}, 31 axes x 4 metrics, max relative error {worst:e}, {solves} transpose solves/metric");
+            let count = report.sensitivities.len();
+            let solves = report.sensitivities[0].reverse_solves;
+            println!("{method:?} at h/p={fraction:e}, 31 axes x {count} metrics, max relative error {worst:e}, {solves} transpose solves/metric");
         }
-        Ok(report)
     }
 
     #[test]
@@ -1209,6 +1233,26 @@ mod tests {
             let pulse = certify(&s, &steps, Some(m))?;
             assert!(pulse.sensitivities[0].value < dc.sensitivities[0].value);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn stiff_tr_bdf2_cooldown_two_step_central_fd() -> Result<()> {
+        let mut s = driver();
+        // Each thermal RC pair has a time constant near 3 ms.
+        s.c_th = network(220e-6, 270e-6, 500e-6);
+        let steps = [1., 0.].map(|gate| PulseStep {
+            dt: 0.1,
+            drive: vec![gate; 2],
+        });
+        let method = Method::TrBdf2;
+        let sol = s.transient(&steps, method)?;
+        let metric = Metric::DeltaT { sample: 2, node: 0 };
+        let report = sol.sensitivities(&[metric], 1)?;
+        let rise = report.sensitivities[0].value;
+        assert!(rise < 0. && s.t_amb + rise > 0.);
+        println!("TR-BDF2 cooldown endpoint rise {rise} K");
+        check_central_fd(&sol, &steps, Some(method), 2, &report);
         Ok(())
     }
 
