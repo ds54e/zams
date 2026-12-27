@@ -4,9 +4,14 @@
 //! slots. A column points to the column owning each of its incident rows.
 //! Tarjan emits sinks first, so every inter-component entry is above the
 //! block diagonal. Only diagonal blocks enter the numeric factorizations.
+//!
+//! HELIX already uses BTF internally. [`BtfPlan`] exposes the decomposition
+//! independently of LU and reports the exact structural rank on failure.
+//! [`BtfLu`] reuses the plan, factors and couplings for ordinary and transpose
+//! solves. A 1×1 block needs only a scalar reciprocal, with no HELIX setup.
 
-use crate::linear::{all_finite, check_live_rank, parallel_batches, Matrix};
-use crate::sparse_lu::{CscPattern, HelixLu};
+use crate::linear::{all_finite, check_live_rank, parallel_batches, rank_threshold, Matrix};
+use crate::sparse_lu::{max_abs, CscPattern, HelixLu};
 use crate::{api::AmsError, error};
 use std::fmt;
 
@@ -61,27 +66,31 @@ struct Columns {
 
 impl Columns {
     fn from_csc(a: &CscPattern) -> Result<Self> {
-        if a.n.checked_add(1) != Some(a.col_ptr.len())
-            || a.col_ptr.first() != Some(&0)
-            || a.col_ptr.last() != Some(&a.row_idx.len())
-            || a.col_ptr.windows(2).any(|p| p[0] > p[1])
+        Self::new(
+            a.n,
+            a.col_ptr.clone(),
+            a.row_idx.iter().copied().zip(0..).collect(),
+        )
+    }
+
+    fn new(n: usize, ptr: Vec<usize>, mut entries: Vec<(usize, usize)>) -> Result<Self> {
+        if n.checked_add(1) != Some(ptr.len())
+            || ptr.first() != Some(&0)
+            || ptr.last() != Some(&entries.len())
+            || ptr.windows(2).any(|p| p[0] > p[1])
         {
             return Err(BtfError::InvalidPattern);
         }
-        let mut entries: Vec<_> = a.row_idx.iter().copied().zip(0..).collect();
-        for p in a.col_ptr.windows(2) {
+        for p in ptr.windows(2) {
             let column = &mut entries[p[0]..p[1]];
             column.sort_unstable();
-            if column.last().is_some_and(|&(i, _)| i >= a.n)
+            if column.last().is_some_and(|&(i, _)| i >= n)
                 || column.windows(2).any(|w| w[0].0 == w[1].0)
             {
                 return Err(BtfError::InvalidPattern);
             }
         }
-        Ok(Self {
-            ptr: a.col_ptr.clone(),
-            entries,
-        })
+        Ok(Self { ptr, entries })
     }
 
     fn column(&self, j: usize) -> &[(usize, usize)] {
@@ -223,6 +232,8 @@ impl BtfPlan {
 /// their own diagonal, and inter-block couplings are stored separately.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BtfStats {
+    /// Successful symbolic rebuilds after the initial factorization.
+    pub rebuilds: u64,
     pub num_blocks: usize,
     pub max_block_size: usize,
     pub singletons: usize,
@@ -236,6 +247,7 @@ struct SparseBlock {
     slots: Vec<usize>,
     values: Vec<f64>,
     lu: HelixLu,
+    inner_workers: usize,
     rank_work: Vec<f64>,
 }
 
@@ -245,10 +257,18 @@ enum Block {
 }
 
 impl Block {
-    fn update(&mut self, values: &[f64]) -> crate::Result<()> {
+    fn uses_inner_workers(&self) -> bool {
+        matches!(self, Self::Sparse(b) if b.inner_workers > 1)
+    }
+
+    fn update(&mut self, values: &[f64], pivot_limit: f64) -> crate::Result<()> {
         match self {
             Self::Singleton { slot, reciprocal } => {
-                *reciprocal = values[*slot].recip();
+                let pivot = values[*slot];
+                if pivot.abs() <= pivot_limit {
+                    return Err(error("numerically singular BTF singleton"));
+                }
+                *reciprocal = pivot.recip();
                 if !reciprocal.is_finite() {
                     return Err(error("singular or overflowing BTF singleton"));
                 }
@@ -298,8 +318,8 @@ struct Coupling {
 }
 
 /// Reusable real factorization. All solves take and return original coordinates.
-/// The worker budget applies to independent numeric blocks, or to HELIX
-/// itself when the matrix is irreducible. Substitution has a fixed order.
+/// Small blocks share the worker budget. Larger blocks use it inside HELIX.
+/// Block substitution has a fixed order.
 pub struct BtfLu {
     input: Columns,
     active: Vec<bool>,
@@ -308,6 +328,7 @@ pub struct BtfLu {
     off_ptr: Vec<usize>,
     off: Vec<Coupling>,
     workers: usize,
+    rebuilds: u64,
     valid: bool,
 }
 
@@ -321,7 +342,8 @@ impl BtfLu {
         Self::build(Columns::from_csc(a)?, values, workers)
     }
 
-    /// Factor a CSR stamp. Subsequent refactors take the same CSR slot order.
+    /// CSR columns may be unsorted. Duplicate coordinates are rejected.
+    /// Subsequent refactors take the same CSR slot order.
     pub fn factor_csr(
         n: usize,
         row_ptr: &[usize],
@@ -335,10 +357,7 @@ impl BtfLu {
         for (src, dst) in map.csr_to_csc.into_iter().enumerate() {
             entries[dst] = (map.pattern.row_idx[dst], src);
         }
-        let input = Columns {
-            ptr: map.pattern.col_ptr,
-            entries,
-        };
+        let input = Columns::new(n, map.pattern.col_ptr, entries)?;
         Self::build(input, values, workers)
     }
 
@@ -352,7 +371,6 @@ impl BtfLu {
         let mut off = Vec::new();
         let mut off_ptr = Vec::with_capacity(position.len() + 1);
         off_ptr.push(0);
-        let inner_workers = if plan.num_blocks() == 1 { workers } else { 1 };
         for bounds in plan.block_ptr.windows(2) {
             let (start, end) = (bounds[0], bounds[1]);
             let n = end - start;
@@ -399,6 +417,7 @@ impl BtfLu {
                     row_idx,
                 };
                 let local: Vec<_> = slots.iter().map(|&s| values[s]).collect();
+                let inner_workers = if n >= 32 { workers } else { 1 };
                 let lu =
                     HelixLu::analyze(&pattern, &local, inner_workers).map_err(BtfError::Numeric)?;
                 blocks.push(Block::Sparse(Box::new(SparseBlock {
@@ -406,6 +425,7 @@ impl BtfLu {
                     slots,
                     values: local,
                     lu,
+                    inner_workers,
                     rank_work: vec![0.; 2 * n],
                 })));
             }
@@ -418,6 +438,7 @@ impl BtfLu {
             off_ptr,
             off,
             workers,
+            rebuilds: 0,
             valid: false,
         };
         factor.update(values)?;
@@ -425,8 +446,19 @@ impl BtfLu {
     }
 
     fn update(&mut self, values: &[f64]) -> Result<()> {
-        parallel_batches(&mut self.blocks, self.workers, |b| b.update(values))
-            .map_err(BtfError::Numeric)?;
+        // Match HELIX's pivot_warning_threshold. A singleton has no other
+        // pivot candidate, so measure roundoff against the current stamp.
+        let pivot_tol = 4. * rank_threshold(self.plan.col_perm.len());
+        let pivot_limit = pivot_tol * max_abs(0., values.iter().copied());
+        // Keep each multi-worker HELIX call outside the pool it dispatches
+        // to. Contiguous runs of small blocks can still update in parallel.
+        for batch in self
+            .blocks
+            .chunk_by_mut(|a, b| !a.uses_inner_workers() && !b.uses_inner_workers())
+        {
+            parallel_batches(batch, self.workers, |b| b.update(values, pivot_limit))
+                .map_err(BtfError::Numeric)?;
+        }
         for entry in &mut self.off {
             entry.value = values[entry.slot];
         }
@@ -446,7 +478,9 @@ impl BtfLu {
             .copied()
             .ne(values.iter().map(|&v| v != 0.))
         {
-            *self = Self::build(self.input.clone(), values, self.workers)?;
+            let mut next = Self::build(self.input.clone(), values, self.workers)?;
+            next.rebuilds = self.rebuilds + 1;
+            *self = next;
             return Ok(());
         }
         self.update(values)
@@ -458,6 +492,7 @@ impl BtfLu {
 
     pub fn stats(&self) -> BtfStats {
         let mut stats = BtfStats {
+            rebuilds: self.rebuilds,
             num_blocks: self.plan.num_blocks(),
             max_block_size: self.plan.max_block_size(),
             nnz_off_block: self.off.len(),
@@ -620,31 +655,41 @@ mod tests {
         (b, c)
     }
 
-    fn relative(actual: &[f64], expected: &[f64]) -> f64 {
-        assert_eq!(actual.len(), expected.len());
-        assert!(all_finite(actual) && all_finite(expected));
-        let norm = |v: &[f64]| v.iter().map(|x| x.abs()).fold(0., f64::max);
-        let diff = actual
-            .iter()
-            .zip(expected)
-            .map(|(x, y)| (x - y).abs())
-            .fold(0., f64::max);
-        diff / norm(expected)
+    fn norm(v: &[f64]) -> f64 {
+        max_abs(0., v.iter().copied())
     }
 
-    // Multiply the original row stamps without using any BTF slot maps.
-    fn residual(a: &Matrix, x: &[f64], b: &[f64], transpose: bool) -> f64 {
+    fn difference(actual: &[f64], expected: &[f64]) -> f64 {
+        assert_eq!(actual.len(), expected.len());
+        assert!(all_finite(actual) && all_finite(expected));
+        max_abs(0., actual.iter().zip(expected).map(|(x, y)| x - y))
+    }
+
+    fn relative(actual: &[f64], expected: &[f64]) -> f64 {
+        difference(actual, expected) / norm(expected)
+    }
+
+    // Check the residual on the original stamps and return the normwise
+    // backward error. For Aᵀ the induced infinity norm uses A's column sums.
+    fn backward_error(a: &Matrix, x: &[f64], b: &[f64], transpose: bool) -> f64 {
         let mut product = vec![0.; a.dim()];
+        let mut sums = vec![0.; a.dim()];
         for i in 0..a.dim() {
             for &(j, v) in a.row(i) {
-                if transpose {
-                    product[j] += v * x[i];
-                } else {
-                    product[i] += v * x[j];
-                }
+                let (row, col) = if transpose { (j, i) } else { (i, j) };
+                product[row] += v * x[col];
+                sums[row] += v.abs();
             }
         }
-        relative(&product, b)
+        let residual = difference(&product, b);
+        let rhs = norm(b);
+        assert!(residual <= 1e-13 * rhs, "residual={residual:e} rhs={rhs:e}");
+        let scale = norm(&sums) * norm(x) + rhs;
+        if scale == 0. {
+            0.
+        } else {
+            residual / scale
+        }
     }
 
     fn certify_order(a: &Matrix, p: &BtfPlan) -> usize {
@@ -672,37 +717,8 @@ mod tests {
         below
     }
 
-    // HELIX already uses BTF internally. For an independent monolithic
-    // baseline actually eliminate A in input column order with partial row
-    // pivoting. Count nonzeros of the combined factors, excluding unit L.
-    fn monolithic_nnz(a: &Matrix) -> usize {
-        let n = a.dim();
-        let mut lu = vec![vec![0_f64; n]; n];
-        for (i, row) in lu.iter_mut().enumerate() {
-            for &(j, v) in a.row(i) {
-                row[j] = v;
-            }
-        }
-        for k in 0..n {
-            let pivot = (k..n)
-                .max_by(|&i, &j| lu[i][k].abs().total_cmp(&lu[j][k].abs()))
-                .unwrap();
-            lu.swap(k, pivot);
-            let (top, below) = lu.split_at_mut(k + 1);
-            let upper = &top[k];
-            assert!(upper[k].is_finite() && upper[k] != 0.);
-            for row in below.iter_mut().filter(|row| row[k] != 0.) {
-                row[k] /= upper[k];
-                for j in k + 1..n {
-                    row[j] -= row[k] * upper[j];
-                }
-            }
-        }
-        lu.iter().flatten().filter(|&&v| v != 0.).count()
-    }
-
     #[test]
-    fn pipeline_mna_matches_full_helix_and_reduces_fill() {
+    fn pipeline_mna_matches_full_helix_factors_and_solves() {
         let a = pipeline(0.25);
         let (pattern, values) = csc(&a);
         let (b, c) = drives();
@@ -727,16 +743,19 @@ mod tests {
         let mut work = vec![0.; N];
         full.solve(&mut x_ref, &mut work);
         full.solve_transpose(&mut y_ref, &mut work);
-        let rx = residual(&a, &x, &b, false);
-        let ry = residual(&a, &y, &c, true);
+        let rx = backward_error(&a, &x, &b, false);
+        let ry = backward_error(&a, &y, &c, true);
         let ex = relative(&x, &x_ref);
         let ey = relative(&y, &y_ref);
-        let combined = stats.nnz_l + stats.nnz_u - N + stats.nnz_off_block;
-        let baseline = monolithic_nnz(&a);
-        println!("n={N} {stats:?} lower_block_nnz={lower_block_nnz} BTF_with_couplings={combined} monolithic={baseline}");
-        println!("relative infinity norms Ax={rx:e} ATy={ry:e} x_error={ex:e} y_error={ey:e}");
+        // Include couplings and count the shared diagonal once on both sides.
+        let full_stats = full.stats();
+        let btf_nnz = stats.nnz_l + stats.nnz_u + stats.nnz_off_block - N;
+        let full_nnz = full_stats.nnz_l + full_stats.nnz_u + full_stats.nnz_off_block - N;
+        println!("n={N} lower_block_nnz={lower_block_nnz} BTF nnz={btf_nnz} {stats:?}");
+        println!("HELIX (internal BTF) nnz={full_nnz} {full_stats:?}");
+        println!("backward error Ax={rx:e} ATy={ry:e} relative error x={ex:e} y={ey:e}");
         assert!([rx, ry, ex, ey].iter().all(|&v| v <= 1e-13));
-        assert!(combined * 5 < baseline);
+        assert_eq!(btf_nnz, full_nnz);
     }
 
     fn bias_sweep(workers: usize) -> (BtfPlan, Vec<u64>, String) {
@@ -762,6 +781,7 @@ mod tests {
             assert_eq!(next.col_ptr, pattern.col_ptr);
             assert_eq!(next.row_idx, pattern.row_idx);
             lu.refactor(&values).unwrap();
+            assert_eq!(lu.stats().rebuilds, 0);
             assert_eq!(lu.plan(), &original);
             assert_eq!(addresses(&lu), initial);
             for block in &lu.blocks {
@@ -773,8 +793,8 @@ mod tests {
             let x = lu.solve(&b).unwrap();
             let y = lu.solve_transpose(&c).unwrap();
             peak = peak
-                .max(residual(&a, &x, &b, false))
-                .max(residual(&a, &y, &c, true));
+                .max(backward_error(&a, &x, &b, false))
+                .max(backward_error(&a, &y, &c, true));
             solutions.extend(x.into_iter().chain(y).map(f64::to_bits));
         }
         let mut transcript = Vec::new();
@@ -788,7 +808,7 @@ mod tests {
             transcript.extend_from_slice(&word.to_le_bytes());
         }
         let digest = portable_sha::hex(&portable_sha::sha256_bytes(&transcript));
-        println!("{workers}T 5 refactors peak_residual={peak:e} sha256={digest}");
+        println!("{workers}T 5 refactors peak_backward_error={peak:e} sha256={digest}");
         assert!(peak <= 1e-13);
         (original, solutions, digest)
     }
@@ -800,6 +820,55 @@ mod tests {
         assert_eq!(serial, parallel);
         assert_eq!(bits, other_bits);
         assert_eq!(digest, other_digest);
+    }
+
+    #[test]
+    fn grounded_source_keeps_parallel_mesh_solves_bit_exact() {
+        // Clamp one corner of a shunted resistor mesh with an ideal source.
+        // The remaining mesh exceeds HELIX's compact and serial panel limits.
+        const SIDE: usize = 96;
+        let branch = SIDE * SIDE;
+        let mut a = Matrix::new(branch + 1);
+        for i in 0..branch {
+            a.add(i, i, 0.5);
+            for (present, stride) in [(i % SIDE != 0, 1), (i >= SIDE, SIDE)] {
+                if present {
+                    let j = i - stride;
+                    a.add(i, i, 1.);
+                    a.add(j, j, 1.);
+                    a.add(i, j, -1.);
+                    a.add(j, i, -1.);
+                }
+            }
+        }
+        a.add(0, branch, 1.);
+        a.add(branch, 0, 1.);
+        let (pattern, values) = csc(&a);
+        let b: Vec<_> = (0..a.dim()).map(|i| (i % 23) as f64 / 23. - 0.5).collect();
+        let run = |workers| {
+            let lu = BtfLu::factor_with_workers(&pattern, &values, workers).unwrap();
+            let stats = lu.stats();
+            assert_eq!(stats.num_blocks, 3);
+            assert_eq!(stats.singletons, 2);
+            assert_eq!(stats.max_block_size, branch - 1);
+            assert!(stats.nnz_l + stats.nnz_u - a.dim() > 65_536);
+            for block in &lu.blocks {
+                if let Block::Sparse(s) = block {
+                    assert_eq!(s.inner_workers, workers);
+                    assert!(!s.lu.is_compact());
+                }
+            }
+            let x = lu.solve(&b).unwrap();
+            let y = lu.solve_transpose(&b).unwrap();
+            assert!(backward_error(&a, &x, &b, false) <= 1e-13);
+            assert!(backward_error(&a, &y, &b, true) <= 1e-13);
+            (lu.plan, x, y)
+        };
+        let (plan, x, y) = run(1);
+        let (parallel, x4, y4) = run(4);
+        assert_eq!(plan, parallel);
+        assert!(crate::sparse_lu::same_stamp(&x, &x4));
+        assert!(crate::sparse_lu::same_stamp(&y, &y4));
     }
 
     #[test]
@@ -853,6 +922,20 @@ mod tests {
             }
             let p = plan.unwrap();
             assert_eq!(certify_order(&a, &p), 0);
+            // In a three-vertex graph every reachable pair has a simple
+            // path of at most two edges. Check each block independently.
+            let edge = |u: usize, v: usize| a.get(p.row_perm[v], p.col_perm[u]) != 0.;
+            for pair in p.block_ptr.windows(2) {
+                let nodes = pair[0]..pair[1];
+                for u in nodes.clone() {
+                    for v in nodes.clone() {
+                        assert!(
+                            edge(u, v) || nodes.clone().any(|k| edge(u, k) && edge(k, v)),
+                            "mask={mask:09b} missing path {u} -> {v}"
+                        );
+                    }
+                }
+            }
             // Give every perfect support a well-conditioned numeric example.
             for (&i, &j) in p.row_perm.iter().zip(&p.col_perm) {
                 a.add(i, j, 0.875);
@@ -860,8 +943,8 @@ mod tests {
             let (_, values) = csc(&a);
             let lu = BtfLu::factor(&pattern, &values).unwrap();
             let b = [0.25, 2., -3.];
-            assert!(residual(&a, &lu.solve(&b).unwrap(), &b, false) <= 1e-13);
-            assert!(residual(&a, &lu.solve_transpose(&b).unwrap(), &b, true) <= 1e-13);
+            assert!(backward_error(&a, &lu.solve(&b).unwrap(), &b, false) <= 1e-13);
+            assert!(backward_error(&a, &lu.solve_transpose(&b).unwrap(), &b, true) <= 1e-13);
         }
     }
 
@@ -905,12 +988,14 @@ mod tests {
             assert_eq!(f.solve_transpose(&[8., 8.]).unwrap(), [1., 2.]);
         }
         lu.refactor(&[3., 0., -1., 2.]).unwrap();
+        assert_eq!(lu.stats().rebuilds, 0);
         assert_eq!(lu.solve(&[6., 0.]).unwrap(), [1., 2.]);
         assert_eq!(lu.solve_transpose(&[4., 1.]).unwrap(), [1., 2.]);
 
         let good = [1., 3., 3., 1.];
         lu.refactor(&good).unwrap();
         assert_eq!(lu.stats().max_block_size, 2);
+        assert_eq!(lu.stats().rebuilds, 1);
         assert!(matches!(lu.refactor(&[1.; 4]), Err(BtfError::Numeric(_))));
         assert_eq!(lu.solve(&[0.; 2]), Err(BtfError::Unfactored));
         assert_eq!(lu.solve_transpose(&[0.; 2]), Err(BtfError::Unfactored));
@@ -921,9 +1006,57 @@ mod tests {
             Err(BtfError::StructuralRankDeficient { rank: 1, n: 2 })
         );
         assert_eq!(lu.solve(&[0.; 2]), Err(BtfError::Unfactored));
+        assert_eq!(lu.stats().rebuilds, 1);
         lu.refactor(&[0., 1., 2., 0.]).unwrap();
+        assert_eq!(lu.stats().rebuilds, 2);
         assert_eq!(lu.stats().singletons, 2);
         assert_eq!(lu.solve(&[1., 4.]).unwrap(), [1., 2.]);
+    }
+
+    #[test]
+    fn singleton_rejects_roundoff_relative_to_the_live_stamp() {
+        let a = CscPattern {
+            n: 2,
+            col_ptr: vec![0, 1, 3],
+            row_idx: vec![0, 0, 1],
+        };
+        // The largest entry is an off-block coupling. The pivot at the
+        // threshold has a finite reciprocal but must still be rejected.
+        let limit = 4. * rank_threshold(2) * 2.;
+        for pivot in [-limit, f64::EPSILON] {
+            assert!(matches!(
+                BtfLu::factor(&a, &[1., 2., pivot]),
+                Err(BtfError::Numeric(_))
+            ));
+        }
+        let mut lu = BtfLu::factor(&a, &[1., 2., limit.next_up()]).unwrap();
+        assert!(matches!(
+            lu.refactor(&[1., 4., limit.next_up()]),
+            Err(BtfError::Numeric(_))
+        ));
+        assert_eq!(lu.solve(&[0.; 2]), Err(BtfError::Unfactored));
+        assert_eq!(lu.solve_transpose(&[0.; 2]), Err(BtfError::Unfactored));
+        lu.refactor(&[1e-20, 2e-20, 1e-20]).unwrap();
+        assert_eq!(lu.stats().rebuilds, 0);
+    }
+
+    #[test]
+    fn invalid_csr_patterns_fail_closed() {
+        let invalid: &[(&[usize], &[usize])] = &[
+            (&[0, 3, 4], &[0, 1, 0, 1]), // duplicate, even in a reserved zero slot
+            (&[0, 1, 2], &[0, 2]),       // out-of-range column
+            (&[0, 2], &[0, 1]),          // missing offset
+            (&[1, 1, 2], &[0, 1]),       // nonzero start
+            (&[0, 3, 2], &[0, 1]),       // decreasing offsets
+            (&[0, 1, 1], &[0, 1]),       // unclaimed slot
+        ];
+        for &(ptr, index) in invalid {
+            let values = [1., 1., 0., 2.];
+            assert_eq!(
+                BtfLu::factor_csr(2, ptr, index, &values[..index.len()], 1).err(),
+                Some(BtfError::InvalidPattern)
+            );
+        }
     }
 
     #[test]
