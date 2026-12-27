@@ -1,5 +1,8 @@
 //! Differentiate SPICE top-level parameters. Card differences require elaboration
 //! only. A missing column invalidates the entire pullback for that variable.
+#[path = "netlist.rs"]
+pub(crate) mod netlist;
+
 use super::*;
 use crate::{deck::load_single_deck, expr::scalar, quoted};
 use std::io::Write as _;
@@ -500,6 +503,19 @@ impl Request<'_> {
         x: f64,
         work: &mut Work,
     ) -> Result<Option<Column>> {
+        self.stencil_with(deck, name, x, work, |_| {})
+    }
+
+    // A caller that binds scalar measurements separately can check them
+    // per readout before comparing the circuit cards on each eligible side.
+    fn stencil_with(
+        &self,
+        deck: &LoadedDeck,
+        name: &str,
+        x: f64,
+        work: &mut Work,
+        mut prepare_side: impl FnMut(&mut LoadedDeck),
+    ) -> Result<Option<Column>> {
         let start = Instant::now();
         let h = step(x);
         let mut sides = Vec::new();
@@ -507,6 +523,8 @@ impl Request<'_> {
             work.stencil += 1;
             if let Ok(other) = self.load(Some((name, y))) {
                 if same_cell(deck, &other) {
+                    let mut other = other;
+                    prepare_side(&mut other);
                     sides.push((y, other))
                 }
             }

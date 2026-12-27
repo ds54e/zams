@@ -17,6 +17,45 @@ use std::{
 
 type Input<T> = Result<T, Box<dyn std::error::Error>>;
 
+/// One operating condition. Design variables and fixed overrides are disjoint.
+/// Metrics are final probes or named measurements in caller order.
+pub struct NetlistPoint<'a> {
+    pub deck: &'a Path,
+    pub analysis: &'a str,
+    pub seed: u64,
+    pub temp_c: Option<f64>,
+    pub params: &'a BTreeMap<String, f64>,
+    pub axes: &'a [String],
+    pub design: &'a [f64],
+    pub metrics: &'a [&'a str],
+}
+
+/// Absolute derivatives in physical units, before applying limits, scales
+/// or optimizer coordinates. The value identifies the differentiated state.
+pub struct MetricGradient {
+    pub value: f64,
+    pub gradient: Vec<f64>,
+}
+
+pub struct NetlistGradients {
+    /// One complete row or an explicit reason for unavailability per metric.
+    pub rows: Vec<Result<MetricGradient, String>>,
+    pub forward_solves: u64,
+    pub adjoint_solves: u64,
+}
+
+/// Batch readouts at one design and corner. Return None only on exhaustion
+/// of the forward budget. Card elaborations consume no circuit solves.
+pub trait NetlistGradientProvider: Sync {
+    fn gradients(&self, point: NetlistPoint<'_>, max_forwards: u64) -> Option<NetlistGradients>;
+}
+
+pub struct DeckPlan<'a> {
+    pub path: &'a Path,
+    pub output: Option<&'a Path>,
+    pub gradients: Option<&'a dyn NetlistGradientProvider>,
+}
+
 #[derive(Default)]
 struct Corner {
     name: String,
@@ -294,6 +333,8 @@ struct Runner<'a> {
     plan: &'a Objectives,
     probes: String,
     used: u64,
+    provider: Option<&'a dyn NetlistGradientProvider>,
+    provenance: GradientProvenance,
 }
 
 impl Runner<'_> {
@@ -346,15 +387,19 @@ impl Runner<'_> {
     }
 
     fn sample(&mut self, x: &[f64]) -> Result<Point, Failure> {
+        self.sample_corners(x, &self.plan.corners.iter().collect::<Vec<_>>())
+    }
+
+    fn sample_corners(&mut self, x: &[f64], corners: &[&Corner]) -> Result<Point, Failure> {
         let p = self.plan;
         // Reserve a complete set of corners before starting any solve.
-        let cost = p.corners.len() as u64;
+        let cost = corners.len() as u64;
         if cost > self.f.budget.max_evals - self.used {
             return Err(Failure::LowBudget);
         }
         self.used += cost;
-        let mut values = Vec::with_capacity(p.corners.len());
-        for batch in p.corners.chunks(p.threads) {
+        let mut values = Vec::with_capacity(corners.len());
+        for batch in corners.chunks(p.threads) {
             if let [c] = batch {
                 values.push(self.solve(c, x)?);
                 continue;
@@ -410,6 +455,103 @@ impl Point {
 }
 
 impl Runner<'_> {
+    fn adjoint_rows(
+        &mut self,
+        provider: &dyn NetlistGradientProvider,
+        at: &Point,
+        rows: &mut [CenterSurface],
+    ) -> Result<Vec<bool>, Failure> {
+        let p = self.plan;
+        let metrics: Vec<_> = p.specs.iter().map(|s| s.metric.as_str()).collect();
+        let mut fallback = Vec::with_capacity(rows.len());
+        let mut methods = Vec::with_capacity(rows.len());
+        for (corner, values) in p.corners.iter().zip(&at.values) {
+            let remaining = self.f.budget.max_evals - self.used;
+            let result = if p.spectre {
+                NetlistGradients {
+                    rows: metrics
+                        .iter()
+                        .map(|_| Err("Spectre parameter overlay".into()))
+                        .collect(),
+                    forward_solves: 0,
+                    adjoint_solves: 0,
+                }
+            } else {
+                provider
+                    .gradients(
+                        NetlistPoint {
+                            deck: &p.deck,
+                            analysis: &p.analysis,
+                            seed: self.f.seed,
+                            temp_c: corner.temp_c,
+                            params: &corner.params,
+                            axes: &self.f.design_axes,
+                            design: &at.design,
+                            metrics: &metrics,
+                        },
+                        remaining,
+                    )
+                    .ok_or(Failure::LowBudget)?
+            };
+            if result.rows.len() != metrics.len() || result.forward_solves > remaining {
+                return Err(Failure::SolverFailures);
+            }
+            self.used += result.forward_solves;
+            self.provenance.adjoint_solves += result.adjoint_solves;
+            for ((s, &value), metric) in p.specs.iter().zip(values).zip(result.rows) {
+                // A sweep can reach a different branch than a cold bias solve.
+                // Only differentiate the value the scalar runner verified.
+                let normalized = metric.and_then(|m| {
+                    if !m.value.is_finite() || (m.value - value).abs() > 1e-10 + 1e-8 * value.abs()
+                    {
+                        return Err("adjoint and measured values disagree".into());
+                    }
+                    if m.gradient.len() != self.f.bounds.len() {
+                        return Err("incomplete parameter gradient".into());
+                    }
+                    // x = lo + u * span. Match the FD denominator (r-l)/span.
+                    m.gradient
+                        .iter()
+                        .zip(&self.f.bounds)
+                        .map(|(&g, &(lo, hi))| {
+                            finite(g * (hi - lo) / s.scale)
+                                .map_err(|_| "nonfinite normalized gradient".to_owned())
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                });
+                for (side, sign) in s
+                    .min
+                    .map(|_| ("min", 1.))
+                    .into_iter()
+                    .chain(s.max.map(|_| ("max", -1.)))
+                {
+                    let row = &mut rows[fallback.len()];
+                    row.spec_name.clone_from(&s.metric);
+                    let method = match &normalized {
+                        Ok(g) => {
+                            for (v, &d) in row.gradient.iter_mut().zip(g) {
+                                *v = sign * d;
+                            }
+                            r#""method":"adjoint""#.to_owned()
+                        }
+                        Err(why) => {
+                            format!(r#""method":"fd_fallback","reason":{}"#, quote_json(why))
+                        }
+                    };
+                    fallback.push(normalized.is_err());
+                    methods.push(format!(
+                        r#"{{"surface_id":{},"corner":{},"metric":{},"side":"{side}",{method}}}"#,
+                        row.surface_id,
+                        quote_json(&corner.name),
+                        quote_json(&s.metric)
+                    ));
+                }
+            }
+        }
+        self.provenance.record(at, methods);
+        Ok(fallback)
+    }
+
     fn jacobian(&mut self, at: &Point) -> Result<Vec<CenterSurface>, Failure> {
         let n = at.design.len();
         let mut rows: Vec<_> = at
@@ -423,6 +565,44 @@ impl Runner<'_> {
                 ..Default::default()
             })
             .collect();
+        let fallback = match self.provider {
+            Some(provider) => self.adjoint_rows(provider, at, &mut rows)?,
+            None => vec![true; rows.len()],
+        };
+        // All FD rows at a corner share each physical perturbation. Skip
+        // corners whose rows were fully supplied by the provider.
+        let width = rows.len() / self.plan.corners.len();
+        let mut corners = vec![];
+        let mut missing = vec![];
+        for (k, mask) in fallback.chunks_exact(width).enumerate() {
+            let offset = corners.len() * width;
+            if mask.contains(&true) {
+                corners.push(&self.plan.corners[k]);
+                for (j, &fd) in mask.iter().enumerate() {
+                    if fd {
+                        missing.push((k * width + j, offset + j));
+                    }
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let before = self.used;
+            self.differences(at, &mut rows, &corners, &missing)?;
+            self.provenance.fd_solves += self.used - before;
+        }
+        if self.provider.is_some() {
+            self.provenance.surfaces.clone_from(&rows);
+        }
+        Ok(rows)
+    }
+
+    fn differences(
+        &mut self,
+        at: &Point,
+        rows: &mut [CenterSurface],
+        corners: &[&Corner],
+        missing: &[(usize, usize)],
+    ) -> Result<(), Failure> {
         for (i, &x) in at.design.iter().enumerate() {
             let (lo, hi) = self.f.bounds[i];
             let span = hi - lo;
@@ -439,7 +619,7 @@ impl Runner<'_> {
             let mut probe = |v| {
                 let mut trial = at.design.clone();
                 trial[i] = v;
-                self.sample(&trial)
+                self.sample_corners(&trial, corners)
             };
             let left = (l != x).then(|| probe(l)).transpose()?;
             let right = (r != x).then(|| probe(r)).transpose()?;
@@ -447,13 +627,13 @@ impl Runner<'_> {
             if dx <= 0. {
                 return Err(Failure::NoGradient);
             }
-            let a = left.as_ref().unwrap_or(at);
-            let b = right.as_ref().unwrap_or(at);
-            for (row, (minus, plus)) in rows.iter_mut().zip(a.margins.iter().zip(&b.margins)) {
-                row.gradient[i] = finite((plus - minus) / dx)?;
+            for &(row, sample) in missing {
+                let margin =
+                    |p: &Option<Point>| p.as_ref().map_or(at.margins[row], |p| p.margins[sample]);
+                rows[row].gradient[i] = finite((margin(&right) - margin(&left)) / dx)?;
             }
         }
-        Ok(rows)
+        Ok(())
     }
 
     fn optimize(&mut self) -> Result<super::CenterReport, Failure> {
@@ -532,6 +712,7 @@ impl Runner<'_> {
                 reason,
                 objectives: self.plan.description(),
                 trace,
+                provenance: self.provider.map(|_| std::mem::take(&mut self.provenance)),
             }),
         })
     }
@@ -563,14 +744,65 @@ impl Point {
     }
 }
 
+#[derive(Debug, Default)]
+struct GradientProvenance {
+    adjoint_solves: u64,
+    fd_solves: u64,
+    parameters: Vec<f64>,
+    surfaces: Vec<CenterSurface>,
+    margins: Vec<String>,
+    previous: Vec<String>,
+}
+
+impl GradientProvenance {
+    fn record(&mut self, at: &Point, methods: Vec<String>) {
+        // Retain transitions, e.g. a magnitude kink on an earlier iteration.
+        if !self.margins.is_empty() && self.margins != methods {
+            self.previous.push(format!(
+                r#"{{"parameters":{:?},"margins":[{}]}}"#,
+                self.parameters,
+                self.margins.join(",")
+            ));
+        }
+        self.parameters.clone_from(&at.design);
+        self.margins = methods;
+    }
+}
+
 #[derive(Debug)]
 pub struct DeckTrace {
     reason: &'static str,
     objectives: String,
     trace: Vec<String>,
+    provenance: Option<GradientProvenance>,
 }
 
 impl DeckTrace {
+    pub(super) fn gradients(&self, forward_solves: u64) -> String {
+        let Some(p) = &self.provenance else {
+            return String::new();
+        };
+        let surfaces = p
+            .surfaces
+            .iter()
+            .map(CenterSurface::json)
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            concat!(
+                r#","surfaces":[{}],"gradient_provenance":{{"forward_solves":{},"#,
+                r#""adjoint_solves":{},"fd_solves":{},"parameters":{:?},"margins":[{}],"previous":[{}]}}"#
+            ),
+            surfaces,
+            forward_solves,
+            p.adjoint_solves,
+            p.fd_solves,
+            p.parameters,
+            p.margins.join(","),
+            p.previous.join(",")
+        )
+    }
+
     pub(super) fn fields(&self, report: &super::CenterReport) -> String {
         format!(
             concat!(
@@ -604,7 +836,7 @@ impl super::TrustRegionStepper {
     /// min-then-max order, omitting absent limits. The legacy beta fields
     /// hold minimum signed margins. These do not estimate statistical yield.
     pub fn run_deck(&self, zams: &Path, objectives: &Path) -> Result<super::CenterReport, Failure> {
-        self.run_file(zams, objectives, None)
+        self.run_file(zams, objectives, None, None)
     }
 
     fn run_file(
@@ -612,6 +844,7 @@ impl super::TrustRegionStepper {
         zams: &Path,
         path: &Path,
         output: Option<&Path>,
+        provider: Option<&dyn NetlistGradientProvider>,
     ) -> Result<super::CenterReport, Failure> {
         let f = &self.freeze;
         self.validate(&f.initial)?;
@@ -673,6 +906,8 @@ impl super::TrustRegionStepper {
             plan: &plan,
             probes,
             used: 0,
+            provider,
+            provenance: GradientProvenance::default(),
         };
         let report = runner.optimize().map_err(|why| match why {
             Failure::NonFinite => Failure::DeckUnresolved,
@@ -686,12 +921,10 @@ impl super::TrustRegionStepper {
     }
 }
 
-// The study parser passes only a frozen model to the library. Resolve an
-// explicit deck reference only for the study center command. Library callers
-// supply the executable and both paths directly through run_deck.
 pub(super) fn referenced(
     stepper: &super::TrustRegionStepper,
     surfaces: &[CenterSurface],
+    plan: &DeckPlan<'_>,
 ) -> Option<Result<super::CenterReport, Failure>> {
     // Only the complete, zero-valued reference shape opts in. A legacy
     // linearized surface may have an arbitrary label, even a deck: prefix.
@@ -700,22 +933,13 @@ pub(super) fn referenced(
     if s.surface_id != 0 || s.beta != 0. || s.gradient.iter().any(|&x| x != 0.) {
         return None;
     }
-    let mut args = std::env::args_os().skip(1).filter(|a| a != "--json");
-    if args.next()? != "study" || args.next()? != "center" {
-        return None;
-    }
     if reference.is_empty() {
         return Some(Err(Failure::DeckInput));
     }
-    let plan = PathBuf::from(args.next()?);
-    let path = plan.parent()?.join(reference);
-    let output = args
-        .find(|s| s == "--out")
-        .and_then(|_| args.next())
-        .map(PathBuf::from);
+    let path = plan.path.parent()?.join(reference);
     Some(
         std::env::current_exe()
             .map_err(|_| Failure::DeckSolve)
-            .and_then(|exe| stepper.run_file(&exe, &path, output.as_deref())),
+            .and_then(|exe| stepper.run_file(&exe, &path, plan.output, plan.gradients)),
     )
 }

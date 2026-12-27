@@ -7,7 +7,9 @@ mod deck;
 mod minimax;
 mod spectre;
 pub use analysis::*;
-pub use deck::DeckTrace;
+pub use deck::{
+    DeckPlan, DeckTrace, MetricGradient, NetlistGradientProvider, NetlistGradients, NetlistPoint,
+};
 use Failure::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,7 +249,7 @@ impl CenterReport {
             concat!(
                 r#"{{"schema":"zams.corner/1","center":{{"schema_version":{},"design_axes":[{}],"#,
                 r#""initial":{:?},"final":{:?},"grid_step":{:?},"initial_beta":{:?},"final_beta":{:?},"#,
-                r#""steps_used":{},"evals_used":{},"radius_final":{:?},"freeze_sha256":{},"exit":{},"improved":{}{}}}}}"#
+                r#""steps_used":{},"evals_used":{},"radius_final":{:?},"freeze_sha256":{},"exit":{},"improved":{}{}}}{}}}"#
             ),
             self.schema_version,
             axes,
@@ -264,7 +266,10 @@ impl CenterReport {
             self.improved,
             self.deck
                 .as_ref()
-                .map_or_else(String::new, |d| d.fields(self))
+                .map_or_else(String::new, |d| d.fields(self)),
+            self.deck
+                .as_ref()
+                .map_or_else(String::new, |d| d.gradients(self.evals_used))
         )
     }
     pub fn write(&self, mut out: impl std::io::Write) -> Result<(), Failure> {
@@ -329,12 +334,26 @@ impl TrustRegionStepper {
     }
 
     pub fn run(&self, o: &mut impl CenterOracle) -> Result<CenterReport, Failure> {
+        self.run_plan(o, None)
+    }
+
+    /// Resolve a deck reference only when given the plan that contains it.
+    pub fn run_plan(
+        &self,
+        o: &mut impl CenterOracle,
+        plan: Option<DeckPlan<'_>>,
+    ) -> Result<CenterReport, Failure> {
         let f = &self.freeze;
         self.validate(&f.initial)?;
         let mut used = 0;
         let (beta, surfaces) = self.sample(o, &f.initial, &mut used)?;
-        if let Some(result) = deck::referenced(self, &surfaces) {
-            return result;
+        if let Some(plan) = plan {
+            if let Some(result) = deck::referenced(self, &surfaces, &plan) {
+                return result;
+            }
+            if plan.gradients.is_some() {
+                return Err(Failure::DeckInput);
+            }
         }
         self.advance(
             o,
