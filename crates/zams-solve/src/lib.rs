@@ -5,6 +5,7 @@ pub mod aging;
 pub mod aging_adjoint;
 pub mod analog_fom_adjoint;
 pub mod array_dormancy;
+pub mod batch_soa;
 #[doc(hidden)]
 pub mod benchmarks;
 pub mod bjt_adjoint;
