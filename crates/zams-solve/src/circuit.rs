@@ -14,9 +14,10 @@ pub use hb::{
     EnvelopeWork, GcroDr, GcroError, HarmonicBalance, HbAdjoint, HbCrossNoisePoint,
     HbFrequencyNoise, HbInputDiagnostic, HbKrylov, HbMismatch, HbMismatchParameter,
     HbMismatchPoint, HbNewtonDiagnostic, HbNewtonFailure, HbNoisePart, HbNoisePoint, HbPacPlan,
-    HbPacStats, HbPhaseNoisePoint, HbPowerPoint, HbPowerSweepConfig, HbPowerSweepReport, HbSpBand,
-    HbSpFullPoint, HbSpPlan, HbSpPoint, HotPortPoint, KrylovWork, LoadPullPoint, QpHarmonicBalance,
-    QpLattice, QpOptions, ResonatorPoint, ResonatorReport,
+    HbPacStats, HbPhaseNoisePoint, HbPnoiseAdjoint, HbPnoiseGradient, HbPowerPoint,
+    HbPowerSweepConfig, HbPowerSweepReport, HbRfAdjoint, HbRfGradient, HbSpBand, HbSpFullPoint,
+    HbSpPlan, HbSpPoint, HotPortPoint, KrylovWork, LoadPullPoint, QpHarmonicBalance, QpLattice,
+    QpOptions, ResonatorPoint, ResonatorReport,
 };
 #[path = "lti.rs"]
 mod lti;

@@ -141,19 +141,19 @@ impl Circuit {
         load: &str,
     ) -> Result<HbRfAdjoint> {
         let k = self.adjoint_order(orbit)?;
-        let (name, i, nominal) = self
-            .core
-            .sens_devices
-            .iter()
-            .find_map(|(name, d)| {
-                if let Device::Resistor(i, nominal, _) = *d {
-                    if name.eq_ignore_ascii_case(load) {
-                        return Some((name, i, nominal));
-                    }
-                }
-                None
-            })
+        let mut loads = self.core.sens_devices.iter().filter_map(|(name, d)| {
+            let Device::Resistor(i, nominal, _) = *d else {
+                return None;
+            };
+            name.eq_ignore_ascii_case(load)
+                .then_some((name, i, nominal))
+        });
+        let (name, i, nominal) = loads
+            .next()
             .ok_or_else(|| error(format!("unknown HB power load {load}")))?;
+        if loads.next().is_some() {
+            return Err(error(format!("ambiguous HB power load {load}")));
+        }
         let (p, n, r) = self.core.resistors[i];
         if !(1..=k).contains(&harmonic) || p == n || r <= 0. || !r.is_finite() {
             return Err(error(
@@ -475,6 +475,10 @@ impl Circuit {
         for (axis, nominal) in process {
             cols.push(format!("{name}.{axis}"), nominal)?;
         }
+        let tox = cols.rows.len();
+        if let Some(gate) = gate {
+            cols.push(format!("{name}.tox"), gate.oxide.tox)?;
+        }
         let mut stamp = LocalStamp::default();
         let mut local = Vec::new();
         let mut q = LocalStamp::default();
@@ -516,9 +520,14 @@ impl Circuit {
                 }
                 projection.local(self, col, i, &mos.terminals, &stamp);
             }
+            if let Some(gate) = gate {
+                gate.partial("tox", x, &mut stamp);
+                projection.local(self, &mut cols.rows[tox], i, &gate.nodes, &stamp);
+            }
             if noise.is_some() {
                 let rows = self.rf_rows((mos.terminals[0], mos.terminals[2]));
-                for (axis, ds) in mos.noise_partials(&bias, 1., None)?.1 {
+                let oxide = gate.map(|g| &g.oxide);
+                for (axis, ds) in mos.noise_partials(&bias, 1., oxide)?.1 {
                     projection.density(cols.get_mut(&format!("{name}.{axis}"))?, i, rows, ds);
                 }
             }
@@ -613,12 +622,22 @@ impl Circuit {
                     .accumulate([dot(w), noise.map_or(0., |a| dot(&a.t))]);
                 Ok(())
             };
+            let unsupported = |kind: &str| {
+                let analysis = if noise.is_some() {
+                    "autonomous"
+                } else {
+                    "driven"
+                };
+                HbInputDiagnostic::UnsupportedAdjointSource.error(format_args!(
+                    "unsupported {kind} source {name} for {analysis} HB adjoint"
+                ))
+            };
             match source {
                 Source::Dc(dc) => source_column("dc", dc / scale, 0, Z::new(scale, 0.))?,
                 Source::Analytic(wave) if noise.is_none() => {
                     let sin = wave
                         .hb_sin_parameters(orbit.frequency_hz)
-                        .ok_or_else(|| error("missing HB source waveform derivative"))?;
+                        .ok_or_else(|| unsupported("non-SIN analytic"))?;
                     source_column("offset", sin.offset / scale, 0, Z::new(scale, 0.))?;
                     if let Some(unit) = sin.unit_tone {
                         let unit = self.hb_sin_quadratures((p, n), unit, sin.phase_degrees);
@@ -631,7 +650,9 @@ impl Circuit {
                         )?;
                     }
                 }
-                _ => {}
+                Source::Analytic(_) => return Err(unsupported("analytic")),
+                Source::Pulse(_) => return Err(unsupported("PULSE")),
+                Source::Pwl(_) | Source::RepeatingPwl(_) => return Err(unsupported("PWL")),
             }
         }
         Ok(cols)
@@ -835,6 +856,7 @@ impl Circuit {
         let nr = self.core.resistors.len();
         let nd = self.core.diodes.len();
         let mut labels = Vec::new();
+        let mut oxides = vec![None; self.core.mos1_group.len()];
         for (i, (state, w)) in grid.x.iter().zip(&grid.w).enumerate() {
             let sources = self.noise_at_bias(state, (i == 0).then_some(&mut labels))?;
             if sources.len() != nr + nd + self.core.mos1_group.len() {
@@ -844,13 +866,14 @@ impl Circuit {
                 // BiasNoise names generic device slots. Report the corresponding
                 // MOS instance when the builder registered a channel.
                 for (name, device) in &self.core.sens_devices {
-                    if let Device::Mos1(_, _, stamps) = device {
+                    if let Device::Mos1(_, gate, stamps) = device {
                         let j = self
                             .core
                             .mos1_group
                             .binary_search_by_key(&stamps.channel, |(j, _)| *j)
                             .map_err(|_| error("missing HB MOS1 channel"))?;
                         labels[nr + nd + j] = name.as_str().into();
+                        oxides[j] = gate.as_ref().map(|g| &g.oxide);
                     }
                 }
             }
@@ -869,12 +892,12 @@ impl Circuit {
                 *parts.entry(labels[j].to_string()).or_default() +=
                     0.5 * gain * gain * density / n as f64;
             }
-            for (_, m) in &self.core.mos1_group {
+            for ((_, m), &oxide) in self.core.mos1_group.iter().zip(&oxides) {
                 let local = m.terminals.map(|node| voltage(state, node));
                 m.check_ac_bias(&local)?;
                 let rows = self.rf_rows((m.terminals[0], m.terminals[2]));
                 let weight = 0.5 * delta(w, rows).powi(2) / c;
-                let (bias, _) = m.noise_partials(&local, 1., None)?;
+                let (bias, _) = m.noise_partials(&local, 1., oxide)?;
                 for (node, ds) in m.terminals.into_iter().zip(bias) {
                     add(&mut dx[i], (node, GROUND), weight * ds);
                 }
@@ -897,6 +920,7 @@ impl Circuit {
     // this derivative, especially near a weakly damped amplitude mode.
     fn subtract_curvature(
         &self,
+        gates: &[Option<&crate::Mos1>],
         x: &[f64],
         w: &[f64],
         rate: &[f64],
@@ -914,12 +938,22 @@ impl Circuit {
             );
         }
         let mut stamp = LocalStamp::default();
-        for dev in &self.core.devices {
+        for (dev, gate) in self.core.devices.iter().zip(gates) {
             let dev = &*dev.0;
             if dev.has_constant_jacobian()
                 || !(dev.has_nonlinear_resist() || dev.has_nonlinear_charge())
             {
                 continue;
+            }
+            if let Some(m) = gate {
+                // In accumulation or saturation the Meyer fractions are
+                // constant, so even nonzero gate rates have zero curvature.
+                // Use the same 25 mV saturation floor as meyer_partition.
+                let u = m.overdrive(x);
+                let vds = delta(x, (m.terminals[0], m.terminals[2])).abs();
+                if u < -m.phi || u > 0. && vds > u.max(0.025) {
+                    continue;
+                }
             }
             let nodes = dev.nodes();
             if let &[p, n] = nodes {
@@ -1010,6 +1044,12 @@ impl Circuit {
         let direction = unpack(&solution, dim);
         let y = sample(&direction);
 
+        let mut gates = vec![None; self.core.devices.len()];
+        for (_, device) in self.core.sens_devices.ordinary() {
+            if let Device::Mos1(_, Some(gate), _) = device {
+                gates[gate.index] = Some(&gate.model);
+            }
+        }
         // <v_dot, Q> = -1 from the PPV normalization.
         let mut d_eta = -eta;
         for (i, (_, cap)) in jac.iter().enumerate() {
@@ -1020,7 +1060,7 @@ impl Circuit {
                     d_eta += v * a * y[i][col] / n as f64;
                 }
             }
-            self.subtract_curvature(&grid.x[i], &grid.w[i], rate, &y[i], &mut dx[i])?;
+            self.subtract_curvature(&gates, &grid.x[i], &grid.w[i], rate, &y[i], &mut dx[i])?;
         }
         let mut rhs = project(&dx);
         for x in &mut rhs[dim..] {
@@ -1193,9 +1233,35 @@ mod tests {
         "vin.amplitude",
     ];
 
+    fn add_mos1(
+        b: &mut CircuitBuilder,
+        name: &str,
+        mut m: Mos1,
+        tox: Option<f64>,
+        derived_kp: bool,
+    ) -> Result<()> {
+        let Some(tox) = tox else {
+            b.named_mos1(name, m);
+            return Ok(());
+        };
+        m.cox = 3.9 * 8.854214871e-12 / tox;
+        if derived_kp {
+            m.kp = 0.03 * m.cox;
+        }
+        let oxide = crate::device::Oxide {
+            tox,
+            derived_kp,
+            ..Default::default()
+        };
+        let gate = m.stamp_meyer(b, 27., oxide)?;
+        b.named_mos1_at(name, m, 27., Some(gate), 0, [0; 2]);
+        Ok(())
+    }
+
     fn amplifier(
         [rs, l, c, rl, is, vt, cjo, w, length, vth, amp]: [f64; 11],
         workers: usize,
+        tox: Option<f64>,
     ) -> Result<(Circuit, HarmonicBalance, Node, Node)> {
         let mut b = CircuitBuilder::new();
         let [input, a, g, out, supply, bias] =
@@ -1217,7 +1283,8 @@ mod tests {
         m.w = w;
         m.l = length;
         m.vth = vth;
-        b.named_mos1("m1", m);
+        // Hold KP fixed so only the Meyer charge moves with TOX.
+        add_mos1(&mut b, "m1", m, tox, false)?;
         let cap = DiodeCapacitance::new(cjo, 1.35, 0.5, 0.5, 3e-11)?;
         b.diode_with_capacitance(out, bias, is, vt, cap);
         b.record_sens_diode("d1", cap);
@@ -1229,7 +1296,7 @@ mod tests {
 
     #[test]
     fn nonlinear_amplifier_power_hd3_and_conversion() -> Result<()> {
-        let (circuit, hb, out, input) = amplifier(RF, 1)?;
+        let (circuit, hb, out, input) = amplifier(RF, 1, None)?;
         let power = circuit.hb_harmonic_power_adjoint(&hb, 1, "rl")?;
         let hd3 = circuit.hb_hd3_adjoint(&hb, (out, GROUND))?;
         let gain =
@@ -1252,7 +1319,7 @@ mod tests {
         for (j, name) in RF_NAMES.into_iter().enumerate() {
             let reference = richardson(RF, j, 1e-3, |p| {
                 solves += 1;
-                Ok(read(&amplifier(p, 1)?.1, p[3]))
+                Ok(read(&amplifier(p, 1, None)?.1, p[3]))
             })?;
             for (result, fd) in results.iter().zip(reference) {
                 let col = result.gradients.iter().find(|g| g.name == name).unwrap();
@@ -1261,6 +1328,21 @@ mod tests {
             }
         }
         assert_eq!(solves, 2 * 2 * RF.len());
+        Ok(())
+    }
+
+    #[test]
+    fn meyer_gate_tox_power() -> Result<()> {
+        let tox = 10e-9;
+        let (c, x, _, _) = amplifier(RF, 1, Some(tox))?;
+        let power = c.hb_harmonic_power_adjoint(&x, 1, "RL")?;
+        let g = power.gradients.iter().find(|g| g.name == "m1.tox").unwrap();
+        assert_eq!(g.nominal, tox);
+        let [dp] = richardson([tox], 0, 1e-3, |[t]| {
+            let (_, x, out, _) = amplifier(RF, 1, Some(t))?;
+            Ok([2. * x.harmonics[1][out.0].norm2() / RF[3]])
+        })?;
+        certify("m1.tox power", g.derivative, dp, 1e-5);
         Ok(())
     }
 
@@ -1280,7 +1362,7 @@ mod tests {
     fn loaded_oscillator(
         [l, c, r, gm, vb, is, vt, cjo]: [f64; 8],
         workers: usize,
-        width: Option<f64>,
+        load: Option<(f64, Option<f64>)>,
     ) -> Result<(Circuit, HarmonicBalance)> {
         let mut b = CircuitBuilder::new();
         let tank = b.node("tank");
@@ -1297,7 +1379,7 @@ mod tests {
         let cap = DiodeCapacitance::new(cjo, 1.25, 0.5, 0.5, 25e-12)?;
         b.diode_with_capacitance(tank, bias, is, vt, cap);
         b.record_sens_diode("dlim", cap);
-        if let Some(width) = width {
+        if let Some((width, tox)) = load {
             // A level-shifted channel loads the tank. The gate swing
             // modulates gm and hence its channel noise throughout the cycle.
             let gate = b.node("gate");
@@ -1306,7 +1388,8 @@ mod tests {
             b.voltage(drain, tank, Source::Dc(1.3));
             let mut m = Mos1::new(MosType::Nmos, drain, gate, GROUND, GROUND);
             m.w = width;
-            b.named_mos1("mload", m);
+            // Derive KP from mobility so TOX also moves the white channel PSD.
+            add_mos1(&mut b, "mload", m, tox, true)?;
         }
         let circuit = b.build()?;
         circuit.set_osdi_workers(workers);
@@ -1373,7 +1456,7 @@ mod tests {
     #[test]
     fn cyclostationary_mos_channel_noise() -> Result<()> {
         let w = 7e-6;
-        let (c, x) = loaded_oscillator(TANK, 1, Some(w))?;
+        let (c, x) = loaded_oscillator(TANK, 1, Some((w, None)))?;
         let report = c.hb_pnoise_adjoint(&x, OFFSET)?;
         assert!(report
             .contributors
@@ -1385,11 +1468,34 @@ mod tests {
             .find(|g| g.name == "mload.w")
             .unwrap();
         let [df, dl] = richardson([w], 0, 1e-3, |[width]| {
-            let (c, x) = loaded_oscillator(TANK, 1, Some(width))?;
+            let (c, x) = loaded_oscillator(TANK, 1, Some((width, None)))?;
             Ok([x.frequency_hz, c.hb_auto_pnoise(&x)?.l_dbc_per_hz(OFFSET)?])
         })?;
         certify("mload.w frequency", g.df0_dp, df, 1e-4);
         certify("mload.w SSB", g.dl_dbc_per_hz_dp, dl, 1e-4);
+        Ok(())
+    }
+
+    #[test]
+    fn meyer_gate_tox_phase_noise() -> Result<()> {
+        let tox = 10e-9;
+        let solve = |t| loaded_oscillator(TANK, 1, Some((7e-6, Some(t))));
+        let (c, x) = solve(tox)?;
+        let report = c.hb_pnoise_adjoint(&x, OFFSET)?;
+        let g = report
+            .gradients
+            .iter()
+            .find(|g| g.name == "mload.tox")
+            .unwrap();
+        assert_eq!(g.nominal, tox);
+        let [df, dc, dl] = richardson([tox], 0, 1e-3, |[t]| {
+            let (c, x) = solve(t)?;
+            let noise = c.hb_auto_pnoise(&x)?;
+            Ok([x.frequency_hz, noise.c, noise.l_dbc_per_hz(OFFSET)?])
+        })?;
+        certify("mload.tox frequency", g.df0_dp, df, 1e-4);
+        certify("mload.tox diffusion", g.dc_dp, dc, 1e-4);
+        certify("mload.tox SSB", g.dl_dbc_per_hz_dp, dl, 1e-4);
         Ok(())
     }
 
@@ -1422,7 +1528,7 @@ mod tests {
     fn one_and_four_workers_are_word_exact() -> Result<()> {
         let run = |workers| -> Result<_> {
             // Independent builds and solves prevent cache hits across runs.
-            let (amp, x, out, input) = amplifier(RF, workers)?;
+            let (amp, x, out, input) = amplifier(RF, workers, None)?;
             let driven = [
                 amp.hb_harmonic_power_adjoint(&x, 1, "rl")?,
                 amp.hb_hd3_adjoint(&x, (out, GROUND))?,
@@ -1462,8 +1568,34 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_loads_and_unsupported_named_drives_are_refused() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let out = b.node("out");
+        for name in ["rl", "RL", "rs"] {
+            b.resistor(out, GROUND, 1000.);
+            b.record_sens_primitive(name, 'r', None);
+        }
+        let pulse = crate::PulseWaveform::from_spice(&[0., 1e-3, 0., 0.1, 0.1, 0.4, 1.], 0.01, 2.)?;
+        b.named_current("idrive", GROUND, out, Source::Pulse(pulse), Z::default())?;
+        let c = b.build()?;
+        let x = c.harmonic_balance(1., 3)?;
+        let err = c.hb_harmonic_power_adjoint(&x, 1, "rl").unwrap_err();
+        assert!(
+            err.to_string().contains("ambiguous HB power load rl"),
+            "{err}"
+        );
+        let err = c.hb_harmonic_power_adjoint(&x, 1, "rs").unwrap_err();
+        assert_eq!(
+            HbInputDiagnostic::from_error(&err),
+            Some(HbInputDiagnostic::UnsupportedAdjointSource)
+        );
+        assert!(err.to_string().contains("idrive"), "{err}");
+        Ok(())
+    }
+
+    #[test]
     fn edited_orbits_invalid_offsets_and_dc_are_refused() -> Result<()> {
-        let (amp, mut x, out, _) = amplifier(RF, 1)?;
+        let (amp, mut x, out, _) = amplifier(RF, 1, None)?;
         x.harmonics[1][out.0].re += 0.1;
         assert!(amp.hb_harmonic_power_adjoint(&x, 1, "rl").is_err());
         assert!(amp.hb_hd3_adjoint(&x, (out, GROUND)).is_err());
