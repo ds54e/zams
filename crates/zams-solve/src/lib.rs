@@ -2,15 +2,15 @@
 //! potentials volts and terminal currents positive into the device.
 pub mod adjoint;
 pub mod aging;
-pub mod analog_fom_adjoint;
 pub mod aging_adjoint;
+pub mod analog_fom_adjoint;
 pub mod array_dormancy;
 #[doc(hidden)]
 pub mod benchmarks;
 pub mod bjt_adjoint;
 mod branch_pool;
-pub mod campaign_fork;
 pub mod btf_preorder;
+pub mod campaign_fork;
 pub mod converter_adjoint;
 pub mod d1_speculative;
 pub mod dbeta;
@@ -39,13 +39,13 @@ mod circuit {
     mod homotopy;
     pub mod incremental_cache;
     pub mod mx_adjoint;
-    pub mod uic_adjoint;
-    pub mod stb_adjoint;
-    pub mod sparam_adjoint;
     pub mod noise_adjoint;
-    pub mod settling_adjoint;
     pub mod pll_adjoint;
+    pub mod settling_adjoint;
+    pub mod sparam_adjoint;
+    pub mod stb_adjoint;
     pub mod trannoise_adjoint;
+    pub mod uic_adjoint;
 }
 mod complex;
 mod waveform;
@@ -99,8 +99,8 @@ pub mod qmc_sobol;
 pub mod rosenbrock_w;
 pub mod saltation_adjoint;
 pub mod sar_zoom;
-pub mod six_sigma_e2e;
 pub mod schur_ddm;
+pub mod six_sigma_e2e;
 pub mod snap_fork;
 mod soa;
 mod solve_env;
