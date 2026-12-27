@@ -1,4 +1,6 @@
-//! Snapshot POD and discrete empirical interpolation for diode-loaded RC networks.
+//! Snapshot POD and discrete empirical interpolation for nonlinear circuits.
+//! [SnapshotBasis] also supports externally collected transient snapshots
+//! and multi-terminal device laws with a different current and voltage rank.
 //!
 //! The nodal equations are C x' + G x + f(x) = b u, with a Shockley diode
 //! from each node to ground. Use [`DiodeCircuit::train`] with one or more
@@ -58,6 +60,14 @@ fn transpose(columns: &[Vec<f64>]) -> Columns {
 // relative snapshot energies even for very small currents. Each dot product
 // is owned by one worker and accumulated in input order.
 fn pod(snapshots: &[Vec<f64>], n: usize, rank: usize, workers: usize) -> Result<Columns> {
+    let basis = pod_up_to(snapshots, n, rank, workers)?;
+    if basis.len() != rank {
+        return Err(error("rank-deficient POD snapshots"));
+    }
+    Ok(basis)
+}
+
+fn pod_up_to(snapshots: &[Vec<f64>], n: usize, rank: usize, workers: usize) -> Result<Columns> {
     let count = snapshots.len();
     let dim = count.min(n);
     if rank == 0 || rank > dim || workers == 0 {
@@ -104,8 +114,11 @@ fn pod(snapshots: &[Vec<f64>], n: usize, rank: usize, workers: usize) -> Result<
     let mut basis = Columns::with_capacity(rank);
     for &i in &order[..rank] {
         let lambda = gram[i][i];
-        if !lambda.is_finite() || lambda <= cutoff || lambda <= 0. {
+        if !lambda.is_finite() {
             return Err(error("rank-deficient POD snapshots"));
+        }
+        if lambda <= cutoff || lambda <= 0. {
+            break;
         }
         let mut v = if count < n {
             combine(&data, &vectors[i])
@@ -217,6 +230,71 @@ fn interpolation_inverse(a: &Matrix) -> Result<(Columns, f64)> {
         return Err(error("ill-conditioned DEIM interpolation matrix"));
     }
     Ok((inverse, condition))
+}
+
+fn interpolation(u: &[Vec<f64>]) -> Result<(Vec<usize>, Columns, f64)> {
+    let p = deim_indices(u)?;
+    let (inverse, condition) = interpolation_inverse(&sampled_matrix(u, &p))?;
+    let extension: Columns = inverse.iter().map(|q| combine(u, q)).collect();
+    for column in &extension {
+        finite(column)?;
+    }
+    Ok((p, extension, condition))
+}
+
+/// Projection and sampling operators for an externally assembled circuit.
+#[derive(Debug)]
+pub struct SnapshotBasis {
+    /// Orthonormal voltage columns V.
+    pub states: Columns,
+    /// Zero-based rows in greedy interpolation order.
+    pub indices: Vec<usize>,
+    /// Columns of E = U (Pᵀ U)⁻¹, mapping samples to all nonlinear rows.
+    pub extension: Columns,
+    /// Rows of Vᵀ E, mapping samples directly to the reduced balance.
+    pub weights: Columns,
+    pub interpolation_condition: f64,
+}
+
+impl SnapshotBasis {
+    /// Fit exactly `order` voltage modes. Retain up to `max_samples` nonlinear
+    /// modes, since only a subset of nodes may carry nonlinear currents.
+    /// Both ensembles have the same row order. The latter can also include
+    /// separately scaled nonlinear charge snapshots for implicit stepping.
+    pub fn fit(
+        states: &[Vec<f64>],
+        nonlinear: &[Vec<f64>],
+        order: usize,
+        max_samples: usize,
+        workers: usize,
+    ) -> Result<Self> {
+        let n = states.first().map_or(0, Vec::len);
+        let states = pod(states, n, order, workers)?;
+        let limit = max_samples.min(n).min(nonlinear.len());
+        let u = pod_up_to(nonlinear, n, limit, workers)?;
+        if u.is_empty() {
+            return Err(error("rank-deficient nonlinear snapshots"));
+        }
+        let (indices, extension, interpolation_condition) = interpolation(&u)?;
+        let weights = sampling_weights(&states, &extension)?;
+        Ok(Self {
+            states,
+            indices,
+            extension,
+            weights,
+            interpolation_condition,
+        })
+    }
+}
+
+fn sampling_weights(v: &[Vec<f64>], extension: &[Vec<f64>]) -> Result<Columns> {
+    v.iter()
+        .map(|q| {
+            let row: Vec<_> = extension.iter().map(|e| dot(q, e)).collect();
+            finite(&row)?;
+            Ok(row)
+        })
+        .collect()
 }
 
 /// A grounded diode with saturation current in amperes and effective thermal
@@ -463,18 +541,9 @@ impl DiodeCircuit {
         let n = self.diodes.len();
         let v = pod(states, n, r, workers)?;
         let u = pod(currents, n, m, workers)?;
-        let p = deim_indices(&u)?;
-        let (inverse, condition) = interpolation_inverse(&sampled_matrix(&u, &p))?;
-        // Columns of E = U (Pᵀ U)⁻¹ also lift sampled currents for the guard.
-        let extension: Columns = inverse.iter().map(|q| combine(&u, q)).collect();
+        let (p, extension, condition) = interpolation(&u)?;
         let check_points = deim_check_points(currents, &p, &extension);
-        let w: Vec<Vec<f64>> = v
-            .iter()
-            .map(|q| extension.iter().map(|e| dot(q, e)).collect())
-            .collect();
-        for row in &w {
-            finite(row)?;
-        }
+        let w = sampling_weights(&v, &extension)?;
         let sampled = Sampling {
             v: p.iter()
                 .map(|&i| v.iter().map(|q| q[i]).collect())

@@ -186,6 +186,7 @@ Run zams pss --poincare [--power-breakdown] --help for event shooting and cycle 
         writeln!(text, "  {name:<10} {description}").unwrap();
     }
     text.push_str("\nRun zams COMMAND --help for arguments.\n\
+        Use zams rom or zams reduce for pdk rc, including --method prima or pod-deim.\n\
         Decks print summaries and measurements. Repeat -o/--out for raw, fst, zwf, vcd, csv, npy or json.\n\
         With -b/--batch, -r overrides deck writes. The default is <deck-stem>.raw.\n\
         In why pex ECO mode, residual = new_metric - replay_all_metric. Replay keeps the old pin bindings.\n\
@@ -196,6 +197,36 @@ Run zams pss --poincare [--power-breakdown] --help for event shooting and cycle 
         Use --raw-out FILE.raw with op, dc, sim, ac, noise, stb, sp, hb or non-cosim mc for SPICE3 binary output. Add --raw-ascii for text.");
     text
 }
+
+pub const ROM: &str = "SPICE model order reduction
+  zams rom FILE.sp --method prima --order Q --ports A,B,... [--fmax HZ]
+  zams rom FILE.sp --method pod-deim --order Q
+  zams pdk rc --netlist FILE.sp --method prima|pod-deim --order Q [OPTIONS]
+
+The rom and reduce aliases accept FILE.sp or --netlist FILE.sp. Omitting
+--method selects the existing pdk rc modes above. For either method, start
+the SPICE file with a title. Choose --order from 1 through the full dimension.
+Use --threads 1..20 (default 1) for independent jobs. Each solve uses one
+worker. Save the certificate with --json -o FILE.json.
+
+PRIMA uses 1 to 64 distinct common-ground ports on a passive RC or RLC deck.
+Remove all sources. Order counts MNA voltages and branch currents. Block
+Arnoldi can stop early at an invariant subspace. The reduced conductance's
+symmetric part and the storage matrix must be positive semidefinite.
+Compare full and reduced port impedances at 121 log-spaced frequencies
+from fmax/1e6 through --fmax (default .ac stop or 1G). The maximum relative
+Frobenius error must meet --rtol (default 1e-4, may be tightened).
+Passing reports include row-major g_r, c_r and b_r for
+Z(s) = B_r^T (G_r + s C_r)^-1 B_r. The AC check covers the sampled points.
+
+POD-DEIM uses accepted .tran snapshots of RC circuits with diodes or MOS1,
+independent currents and grounded voltage sources. Order counts free node
+voltages. Private device nodes and extra branch currents are unsupported.
+The requested modes must capture at least 99.9% of the squared voltage norm.
+Replay the drive on the accepted grid. Both the relative voltage L2 error
+and relative DEIM current L2 error must meet --rtol (default 0.05).
+JSON lists final voltages in state_nodes order, zero-based DEIM indices
+and peak interpolation error in amperes. DEIM uses up to Q+1 modes.";
 
 pub fn is_help(arg: &str) -> bool {
     matches!(arg, "--help" | "-h")
