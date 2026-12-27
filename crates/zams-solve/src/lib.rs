@@ -75,6 +75,7 @@ pub mod fra;
 pub mod pmic_adjoint;
 pub mod power_fsm;
 pub mod ppv_adjoint;
+pub mod prima_mor;
 pub mod profiling;
 pub mod prove;
 pub mod pvt_opt;
