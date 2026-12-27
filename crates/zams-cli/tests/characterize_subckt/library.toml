@@ -1,0 +1,28 @@
+# Run from this directory with zams char --liberty library.toml --out std.lib --format json
+netlist = "cells.sp"
+subckts = ["AND2", "AND3", "AOI21", "AOI22", "BUF", "INVX4", "MAJ3", "MUX2", "NAND3", "NAND4", "NOR3", "NOR4", "OAI21", "OAI22", "OR2", "OR3", "XNOR2", "XOR2"]
+slews_ps = [10, 40]
+loads_ff = [3, 5]
+max_step_ps = 3
+settle_ps = 165
+
+[[corners]]
+name = "SS"
+vdd = 0.9
+temp_c = 125
+model = "models.sp"
+section = "ss"
+
+[[corners]]
+name = "TT"
+vdd = 1.0
+temp_c = 25
+model = "models.sp"
+section = "tt"
+
+[[corners]]
+name = "FF"
+vdd = 1.1
+temp_c = -40
+model = "models.sp"
+section = "ff"

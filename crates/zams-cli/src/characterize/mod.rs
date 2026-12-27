@@ -1,7 +1,23 @@
+//! For a bare SPICE library, select a single `subckt` or list `subckts`.
+//! Each optional corner writes `<stem>.<name>.lib` beside the --out path.
+//! Paths are relative to the spec. Omit section to include a whole model
+//! file, or omit both model and section for a self-contained netlist.
+//!
+//! ```toml
+//! netlist = "cells.sp"
+//! subckts = ["INVX4", "NAND4"]
+//! [[corners]]
+//! name = "SS"
+//! vdd = 0.9
+//! temp_c = 125
+//! model = "models.sp"
+//! section = "ss"
+//! ```
 use std::io::Write as _;
 mod cells;
 mod engine;
 mod external;
+mod extract;
 mod ibis;
 mod liberty;
 mod macro_cell;
@@ -15,7 +31,10 @@ mod verify;
 use crate::{Exit, Result};
 pub(super) use oracle::segment_crossing;
 pub(super) use spec::Spec;
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 use zams_cli::{
     json_envelope::Status,
     publish::{regular_output_path, write_atomic_synced},
@@ -61,6 +80,8 @@ impl Checks {
 }
 #[derive(Default)]
 struct Report {
+    inputs: std::collections::BTreeSet<PathBuf>,
+    extracted: Vec<String>,
     checks: Checks,
     models: Vec<macro_cell::Model>,
     leakage: Vec<f64>,
@@ -135,6 +156,9 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut diagnostic = String::new();
     let result = (|| -> Result<_> {
         let mut spec = Spec::parse(&source, Path::new(path), ibis)?;
+        if verify && (!spec.corners.is_empty() || !spec.subckts.is_empty()) {
+            return Err("subckt extraction and [[corners]] require --liberty".into());
+        }
         if (spec.mac.is_some() && verify) || context.is_some() && spec.mac.is_none() {
             return Err("macro and STA context require --liberty [macro]".into());
         }
@@ -171,56 +195,46 @@ pub fn run(args: &[String]) -> Result<()> {
             let (text, ccs) = verify::check(&spec, views, &dest)?;
             return Ok((
                 text.clone(),
-                Report {
-                    text,
-                    ccs: Some(ccs),
-                    ..Default::default()
-                },
+                vec![(
+                    dest.clone(),
+                    Report {
+                        text,
+                        ccs: Some(ccs),
+                        ..Default::default()
+                    },
+                )],
             ));
         }
-        let mut report = if ibis {
-            ibis::generate(&spec, filename)?
-        } else {
-            crate::outcome::phase(crate::Exit::Exec);
-            liberty::generate(&spec)?
-        };
-        for warning in &report.warnings {
-            let _ = writeln!(std::io::stderr(), "char: warning: {warning}");
-        }
-        let check =
-            match external::validate(&report.text, ibis, filename, strict || point.is_some()) {
-                Ok(tool) => tool,
-                Err(e) if crate::outcome::classify(e.as_ref()) == Exit::Inconclusive => {
-                    report.checks.check(Exit::Inconclusive, e.to_string());
-                    "NOT_CHECKED"
-                }
-                Err(e) => return Err(e),
-            };
-        if let Some(m) = &spec.mac {
-            if check != "NOT_CHECKED" {
-                external::recompute(&spec, m, &mut report, check, point)?;
+        let mut inputs = std::collections::BTreeSet::from([fs::canonicalize(path)?]);
+        let mut files = vec![];
+        let mut summaries = vec![];
+        let corners = std::mem::take(&mut spec.corners);
+        if corners.is_empty() {
+            let (payload, report) =
+                generate(&spec, ibis, filename, strict, point, &mut diagnostic)?;
+            if report.inputs.contains(&dest) {
+                return Err(Exit::Input.error("output overwrites netlist input"));
             }
+            return Ok((payload, vec![(dest.clone(), report)]));
         }
-        if report.checks.exit != Exit::Ok {
-            diagnostic = format!(
-                r#""measurements":[{}],"sta":[{}],"hidden":[{}],"external_check":"{check}","#,
-                report.audit.join(","),
-                report.sta.join(","),
-                report.hidden.join(",")
-            );
-            return Err(report.checks.exit.error(report.checks.messages.join(", ")));
+        let stem = filename.strip_suffix(".lib").unwrap_or(filename);
+        for corner in corners {
+            let file = format!("{stem}.{}.lib", corner.name);
+            let output =
+                regular_output_path(&dest.with_file_name(&file)).map_err(crate::outcome::output)?;
+            spec.rails = [corner.vdd; 3];
+            diagnostic = format!(r#""corner":"{}","#, corner.name);
+            spec.corner = Some(corner);
+            let (summary, mut report) =
+                generate(&spec, false, &file, strict, None, &mut diagnostic)?;
+            inputs.append(&mut report.inputs);
+            summaries.push(summary);
+            files.push((output, report));
         }
-
-        let payload = format!(
-            r#"{{"energy_unit":"J","fallback_builds":{},"cold":{cold},"external_check":"{check}","warnings":[{}],"sta":[{}],"hidden":[{}],"pin_charges":[{}],"measurements":[{}]}}"#,
-            report.fallbacks,
-            crate::quoted_list(&report.warnings),
-            report.sta.join(","),
-            report.hidden.join(","),
-            report.pin_charges.join(","),
-            report.audit.join(",")
-        );
-        Ok((payload, report))
+        if files.iter().any(|(path, _)| inputs.contains(path)) {
+            return Err(Exit::Input.error("corner output overwrites input"));
+        }
+        Ok((format!(r#"{{"corners":[{}]}}"#, summaries.join(",")), files))
     })();
     let json = if format == "json" {
         let error;
@@ -232,6 +246,13 @@ pub fn run(args: &[String]) -> Result<()> {
                 } else {
                     ""
                 };
+                if let Some(detail) = e.downcast_ref::<crate::outcome::CodedError>() {
+                    diagnostic.push_str(&format!(
+                        r#""code":{},"object":{},"#,
+                        crate::quoted(detail.code),
+                        crate::quoted(&detail.object)
+                    ));
+                }
                 error = format!(
                     r#"{{{field}{diagnostic}"error":{}}}"#,
                     crate::quoted(&e.to_string())
@@ -261,29 +282,131 @@ pub fn run(args: &[String]) -> Result<()> {
     } else {
         None
     };
-    if let Ok((_, report)) = &result {
-        write_atomic_synced(&dest, report.text.as_bytes()).map_err(crate::outcome::output)?;
-        crate::outcome::artifact(&dest, &dest, true).map_err(crate::outcome::output)?;
+    if let Ok((_, files)) = &result {
+        publish(files).map_err(crate::outcome::output)?;
     }
     if let Some(json) = json {
         writeln!(crate::outcome::stdout(), "{json}")?;
-    } else if let Ok((_, report)) = &result {
-        if let Some(ccs) = report.ccs {
-            writeln!(
-                crate::outcome::stdout(),
-                "PASS ccs: {ccs} (nominal rail)\nWrote {}",
-                dest.display()
-            )?;
-        } else {
-            writeln!(
-                crate::outcome::stdout(),
-                "Wrote {} ({} fallback builds)",
-                dest.display(),
-                report.fallbacks
-            )?;
+    } else if let Ok((_, files)) = &result {
+        for (file, report) in files {
+            if let Some(ccs) = report.ccs {
+                writeln!(
+                    crate::outcome::stdout(),
+                    "PASS ccs: {ccs} (nominal rail)\nWrote {}",
+                    file.display()
+                )?;
+            } else {
+                writeln!(
+                    crate::outcome::stdout(),
+                    "Wrote {} ({} fallback builds)",
+                    file.display(),
+                    report.fallbacks
+                )?;
+            }
         }
     } else if verify {
         let _ = writeln!(std::io::stderr(), "ccs: ERROR");
     }
     result.map(|_| ())
+}
+
+fn generate(
+    spec: &Spec,
+    ibis: bool,
+    filename: &str,
+    strict: bool,
+    point: Option<external::Context>,
+    diagnostic: &mut String,
+) -> Result<(String, Report)> {
+    let mut report = if ibis {
+        ibis::generate(spec, filename)?
+    } else {
+        crate::outcome::phase(crate::Exit::Exec);
+        liberty::generate(spec)?
+    };
+    for warning in &report.warnings {
+        let _ = writeln!(std::io::stderr(), "char: warning: {warning}");
+    }
+    let check = match external::validate(&report.text, ibis, filename, strict || point.is_some()) {
+        Ok(tool) => tool,
+        Err(e) if crate::outcome::classify(e.as_ref()) == Exit::Inconclusive => {
+            report.checks.check(Exit::Inconclusive, e.to_string());
+            "NOT_CHECKED"
+        }
+        Err(e) => return Err(e),
+    };
+    if let Some(m) = &spec.mac {
+        if check != "NOT_CHECKED" {
+            external::recompute(spec, m, &mut report, check, point)?;
+        }
+    }
+    if report.checks.exit != Exit::Ok {
+        diagnostic.push_str(&format!(
+            r#""measurements":[{}],"sta":[{}],"hidden":[{}],"external_check":"{check}","#,
+            report.audit.join(","),
+            report.sta.join(","),
+            report.hidden.join(",")
+        ));
+        return Err(report.checks.exit.error(report.checks.messages.join(", ")));
+    }
+
+    let cold = spec.cold;
+    let mut extra = String::new();
+    if let Some(c) = &spec.corner {
+        let model = c
+            .model
+            .as_ref()
+            .map_or_else(|| "null".into(), |p| crate::quoted(&p.to_string_lossy()));
+        let section = c
+            .section
+            .as_deref()
+            .map_or_else(|| "null".into(), crate::quoted);
+        extra = format!(
+            r#""name":"{}","vdd":{},"temp_c":{},"model":{model},"section":{section},"artifact":{},"timing_points":{},"max_delay_ps":{},"#,
+            c.name,
+            c.vdd,
+            c.temp_c,
+            crate::quoted(filename),
+            report.grid.len(),
+            crate::json_number(report.grid.iter().map(|t| t.delay).reduce(f64::max))
+        );
+    }
+    if !report.extracted.is_empty() {
+        extra.push_str(&format!(r#""extracted":[{}],"#, report.extracted.join(",")));
+    }
+    let payload = format!(
+        r#"{{{extra}"energy_unit":"J","fallback_builds":{},"cold":{cold},"external_check":"{check}","warnings":[{}],"sta":[{}],"hidden":[{}],"pin_charges":[{}],"measurements":[{}]}}"#,
+        report.fallbacks,
+        crate::quoted_list(&report.warnings),
+        report.sta.join(","),
+        report.hidden.join(","),
+        report.pin_charges.join(","),
+        report.audit.join(",")
+    );
+    Ok((payload, report))
+}
+
+// Verify every corner before publishing the first. The shared batch writer
+// rolls back earlier renames if a later destination cannot be committed.
+fn publish(files: &[(PathBuf, Report)]) -> Result<()> {
+    if let [(path, report)] = files {
+        write_atomic_synced(path, report.text.as_bytes())?;
+    } else {
+        let mut staged = Vec::new();
+        for (path, report) in files {
+            let mut out = crate::wave::raw::Destination::new(path.clone())?;
+            out.file.write_all(report.text.as_bytes())?;
+            staged.push((path.clone(), out));
+        }
+        crate::batch_plan::publish_staged(staged, |path| {
+            if regular_output_path(path)? != path {
+                return Err("corner output path changed".into());
+            }
+            Ok(())
+        })?;
+    }
+    for (path, _) in files {
+        crate::outcome::artifact(path, path, true)?;
+    }
+    Ok(())
 }

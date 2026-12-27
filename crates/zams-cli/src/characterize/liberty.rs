@@ -1,6 +1,5 @@
 use super::{
-    cells::Cell,
-    engine::{sweep, Bench, Fixture, Trace, Wave, Window},
+    engine::{sweep, Bench, Fixture, Target, Trace, Wave, Window},
     oracle::crossing,
     sequential::{self, Capture},
     verify::{Probe, Timing},
@@ -15,14 +14,15 @@ pub(super) struct Arc {
     pub mask: usize,
     pub positive: bool,
 }
-pub(super) fn arcs(c: Cell) -> Vec<Arc> {
+pub(super) fn arcs<'a>(c: impl Into<Target<'a>>) -> Vec<Arc> {
+    let c = c.into();
     if c.sequential() {
         let mut arcs = vec![Arc {
             pin: 1,
             mask: 0,
             positive: true,
         }];
-        if c.name == "LATCH" {
+        if c.template() == "LATCH" {
             arcs.push(Arc {
                 pin: 0,
                 mask: 2,
@@ -35,11 +35,11 @@ pub(super) fn arcs(c: Cell) -> Vec<Arc> {
     for pin in 0..c.pins.len() {
         for mask in 0..1 << c.pins.len() {
             let other = mask | (1 << pin);
-            if (c.logic)(mask) != (c.logic)(other) && (c.name != "PAD" || mask == 2) {
+            if c.logic(mask) != c.logic(other) && (c.template() != "PAD" || mask == 2) {
                 arcs.push(Arc {
                     pin,
                     mask,
-                    positive: (c.logic)(other),
+                    positive: c.logic(other),
                 });
             }
         }
@@ -47,7 +47,8 @@ pub(super) fn arcs(c: Cell) -> Vec<Arc> {
     arcs
 }
 
-pub(super) fn when(c: Cell, mask: usize, skip: Option<usize>) -> String {
+pub(super) fn when<'a>(c: impl Into<Target<'a>>, mask: usize, skip: Option<usize>) -> String {
+    let c = c.into();
     c.pins
         .iter()
         .enumerate()
@@ -63,12 +64,12 @@ struct State {
     q: Option<bool>,
 }
 
-fn states(c: Cell) -> Vec<State> {
+fn states(c: Target<'_>) -> Vec<State> {
     let mut states = vec![];
     for mask in 0..1 << c.pins.len() {
         if c.sequential() {
             for q in [false, true] {
-                if c.name != "LATCH" || mask & 2 == 0 || q == (mask & 1 != 0) {
+                if c.template() != "LATCH" || mask & 2 == 0 || q == (mask & 1 != 0) {
                     states.push(State { mask, q: Some(q) });
                 }
             }
@@ -83,6 +84,7 @@ struct Leakage {
     state: State,
     power: f64,
     rail: f64,
+    output: f64,
     gate: Vec<f64>,
 }
 
@@ -96,6 +98,17 @@ fn leakage(b: &mut Bench, state: State) -> Result<Leakage> {
         let x = c.operating_point(None, None, &Backend::Sparse)?;
         (c, x)
     };
+    let output = zams_solve::voltage(&x, c.node(&b.cell.output.to_ascii_lowercase()).unwrap());
+    if b.cell.reference.is_none() {
+        let expected = if b.cell.logic(state.mask) { v } else { 0. };
+        if !output.is_finite() || (output - expected).abs() > 0.01 * v {
+            return Err(format!(
+                "DC truth mismatch at {} for input mask {}: {output} V, expected {expected} V",
+                b.cell.output, state.mask
+            )
+            .into());
+        }
+    }
     let gate: Vec<_> = (0..b.cell.pins.len())
         .map(|i| -zams_solve::voltage(&x, c.branch(&format!("vpin{i}")).unwrap()))
         .collect();
@@ -117,6 +130,7 @@ fn leakage(b: &mut Bench, state: State) -> Result<Leakage> {
         state,
         power,
         rail,
+        output,
         gate,
     })
 }
@@ -255,7 +269,7 @@ struct Hidden {
     edges: [bool; 2],
 }
 
-fn hidden_arcs(c: Cell) -> Vec<Hidden> {
+fn hidden_arcs(c: Target<'_>) -> Vec<Hidden> {
     let mut arcs = vec![];
     for State { mask, q } in states(c) {
         for pin in 0..c.pins.len() {
@@ -266,15 +280,15 @@ fn hidden_arcs(c: Cell) -> Vec<Hidden> {
             let mut edges = [true; 2];
             if let Some(q) = q {
                 let capture = pin == 1 && q != (mask & 1 != 0);
-                if c.name == "LATCH" && (capture || pin == 0 && mask & 2 != 0) {
+                if c.template() == "LATCH" && (capture || pin == 0 && mask & 2 != 0) {
                     continue;
                 }
                 edges[0] = !capture;
-            } else if c.name == "PAD" {
+            } else if c.template() == "PAD" {
                 if pin != 0 || mask != 0 {
                     continue;
                 }
-            } else if (c.logic)(mask) != (c.logic)(mask | bit) {
+            } else if c.logic(mask) != c.logic(mask | bit) {
                 continue;
             }
             arcs.push(Hidden {
@@ -347,7 +361,7 @@ fn hidden_energy(
 // DFF data and PAD enable have no propagation arc.
 fn extra_charge(b: &mut Bench, pin: usize, slew: f64, load: f64, leaks: &[Leakage]) -> Result<f64> {
     let v = b.spec.rails[0];
-    let (t, w, before, after) = if b.cell.name == "DFF" {
+    let (t, w, before, after) = if b.cell.template() == "DFF" {
         let (inputs, w) = sequential::condition(b, 1, false, b.spec.ramp(slew));
         let t = b.transient(v, &inputs, Fixture::Load(load), w)?;
         (
@@ -567,7 +581,13 @@ fn vector(out: &mut String, p: &Point) {
     writeln!(out,"          vector (ccs) {{\n            reference_time : {:.14e};\n            index_1 (\"{:.14e}\");\n            index_2 (\"{:.14e}\");\n            index_3 (\"{}\");\n            values (\"{}\");\n          }}",p.reference*1e9,p.job.slew*1e9,p.job.load*1e12,numbers(p.current.iter().map(|p|p.0*1e9)),numbers(p.current.iter().map(|p|p.1*1e3))).unwrap();
 }
 
-fn constraints(out: &mut String, s: &Spec, c: Cell, load: f64, slews: &[f64]) -> Result<usize> {
+fn constraints(
+    out: &mut String,
+    s: &Spec,
+    c: Target<'_>,
+    load: f64,
+    slews: &[f64],
+) -> Result<usize> {
     let mut jobs = vec![];
     for rise in [true, false] {
         for &data in slews {
@@ -582,7 +602,7 @@ fn constraints(out: &mut String, s: &Spec, c: Cell, load: f64, slews: &[f64]) ->
         }
     }
     let (edges, n) = sweep(s, c, &jobs, |b, j| j.constraints(b))?;
-    let sense = if c.name == "LATCH" {
+    let sense = if c.template() == "LATCH" {
         "falling"
     } else {
         "rising"
@@ -617,6 +637,16 @@ fn constraints(out: &mut String, s: &Spec, c: Cell, load: f64, slews: &[f64]) ->
 
 pub(super) fn library(s: &Spec, slews: &[f64], loads: &[f64]) -> String {
     let mut out=format!("library (zams) {{\n  delay_model : table_lookup;\n  time_unit : \"1ns\";\n  voltage_unit : \"1V\";\n  current_unit : \"1mA\";\n  leakage_power_unit : \"1nW\";\n  capacitive_load_unit (1,pf);\n  nom_voltage : {};\n",s.rails[0]);
+    if let Some(corner) = &s.corner {
+        writeln!(out, "  nom_temperature : {};", corner.temp_c).unwrap();
+        writeln!(
+            out,
+            "  operating_conditions ({}) {{ voltage : {}; temperature : {}; }}",
+            corner.name, corner.vdd, corner.temp_c
+        )
+        .unwrap();
+        writeln!(out, "  default_operating_conditions : {};", corner.name).unwrap();
+    }
     if s.mac.is_none() {
         writeln!(out, "  voltage_map (VDD, {});", s.rails[0]).unwrap();
     }
@@ -718,7 +748,35 @@ pub fn generate(s: &Spec) -> Result<Report> {
         text: library(s, &slews, &loads),
         ..Default::default()
     };
-    for &c in &s.cells {
+    let (extracted, wrapper) = super::extract::prepare(s).map_err(crate::outcome::input_source)?;
+    let inputs: Vec<Vec<_>> = extracted
+        .iter()
+        .map(|x| x.pins.iter().map(String::as_str).collect())
+        .collect();
+    let mut targets = Vec::new();
+    if extracted.is_empty() {
+        for &c in &s.cells {
+            targets.push(Target {
+                deck: wrapper.as_ref(),
+                ..c.into()
+            });
+        }
+    }
+    for (x, pins) in extracted.iter().zip(&inputs) {
+        targets.push(Target {
+            name: &x.name,
+            output: &x.output,
+            pins,
+            function: &x.function,
+            truth: x.truth,
+            reference: None,
+            deck: Some(&x.deck),
+        });
+    }
+    for c in targets {
+        if let Some(deck) = c.deck {
+            report.inputs.extend(deck.inputs.iter().cloned());
+        }
         let out = &mut report.text;
         let (leaks, n) = sweep(s, c, &states(c), |b, &m| leakage(b, m))?;
         report.fallbacks += n;
@@ -746,7 +804,7 @@ pub fn generate(s: &Spec) -> Result<Report> {
             )
             .unwrap();
         }
-        match c.name {
+        match c.template() {
             "DFF" => {
                 out.push_str("    ff (iq, iqn) { clocked_on : \"clk\"; next_state : \"d\"; }\n")
             }
@@ -759,14 +817,25 @@ pub fn generate(s: &Spec) -> Result<Report> {
         writeln!(
             out,
             "    pin ({}) {{ direction : output; function : \"{}\";",
-            c.output(),
-            c.function
+            c.output, c.function
         )
         .unwrap();
-        if c.name == "PAD" {
+        if c.template() == "PAD" {
             out.push_str("      three_state : \"!en\";\n");
         }
-        for arc in arcs(c) {
+        let arcs = arcs(c);
+        if c.reference.is_none() {
+            let truth: Vec<_> = leaks
+                .iter()
+                .map(|l| u8::from(c.logic(l.state.mask)))
+                .collect();
+            let dc: Vec<_> = leaks.iter().map(|l| l.output).collect();
+            report.extracted.push(format!(
+                r#"{{"cell":"{}","inputs":[{}],"output":"{}","function":"{}","truth":{truth:?},"dc_v":{dc:?},"timing_groups":{}}}"#,
+                c.name, crate::quoted_list(c.pins), c.output, c.function, arcs.len()
+            ));
+        }
+        for arc in arcs {
             let jobs: Vec<_> = [true, false]
                 .into_iter()
                 .flat_map(|rise| Probe::grid(s, arc, rise))
@@ -805,7 +874,7 @@ pub fn generate(s: &Spec) -> Result<Report> {
             writeln!(out, "      timing () {{ {attr} timing_sense : {sense};").unwrap();
             if clock_arc {
                 out.push_str("        timing_type : rising_edge;\n");
-            } else if c.name == "LATCH" {
+            } else if c.template() == "LATCH" {
                 out.push_str("        timing_type : combinational;\n");
             }
             for (i, edge) in ["rise", "fall"].into_iter().enumerate() {
@@ -872,6 +941,7 @@ pub fn generate(s: &Spec) -> Result<Report> {
             }
         }
         let out = &mut report.text;
+        let hidden = hidden_arcs(c);
         for (i, &pin) in c.pins.iter().enumerate() {
             if charges[i].is_empty() {
                 let (q, n) = sweep(s, c, &[i], |b, &pin| {
@@ -894,15 +964,35 @@ pub fn generate(s: &Spec) -> Result<Report> {
             }
             writeln!(out, "    pin ({pin}) {{ direction : input;").unwrap();
             writeln!(out, "      capacitance : {cap:.14e};").unwrap();
-            if pin == "clk" {
+            if c.sequential() && pin == "clk" {
                 out.push_str("      clock : true;\n");
             }
-            for h in hidden_arcs(c).into_iter().filter(|h| h.pin == i) {
+            let mut passive = hidden.iter().copied().filter(|h| h.pin == i).peekable();
+            // Some SPICE models specify no input storage. There is then no
+            // charge scale for certifying tiny passive supply energies. Never
+            // publish unverified power or skip a requested hidden-power limit.
+            if c.reference.is_none()
+                && cap == 0.
+                && s.max_hidden.is_none()
+                && passive.peek().is_some()
+            {
+                report.warnings.push(format!(
+                    "{} {pin}: zero input charge, hidden power not_characterized",
+                    c.name
+                ));
+                out.push_str("    }\n");
+                continue;
+            }
+            for h in passive {
                 let mut condition = when(c, h.mask, Some(i));
                 if let Some(q) = h.q {
                     condition.push_str(if q { " & iq" } else { " & !iq" });
                 }
-                writeln!(out, "      internal_power () {{ when : \"{condition}\";").unwrap();
+                if condition.is_empty() {
+                    out.push_str("      internal_power () {\n");
+                } else {
+                    writeln!(out, "      internal_power () {{ when : \"{condition}\";").unwrap();
+                }
                 for (k, name) in ["rise_power", "fall_power"].into_iter().enumerate() {
                     let (values, n) = sweep(s, c, &slews, |b, &slew| {
                         if !h.edges[k] {
@@ -929,12 +1019,12 @@ pub fn generate(s: &Spec) -> Result<Report> {
                 }
                 out.push_str("      }\n");
             }
-            if c.name == "PAD" && pin == "en" {
+            if c.template() == "PAD" && pin == "en" {
                 report
                     .warnings
                     .push("PAD en three-state power not_characterized".into());
             }
-            if pin == "d" {
+            if c.sequential() && pin == "d" {
                 report.fallbacks += constraints(out, s, c, *loads.last().unwrap(), &slews)?;
             }
             out.push_str("    }\n");
