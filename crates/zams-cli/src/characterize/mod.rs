@@ -6,6 +6,7 @@ mod ibis;
 mod liberty;
 mod macro_cell;
 mod oracle;
+mod power;
 mod sequential;
 mod spec;
 mod spice;
@@ -30,6 +31,9 @@ Characterize flat transistor cells. See docs/analyses.md for the TOML fields.
   --threads N              Independent point workers (default 1)
   --format text|json       Report status or a zams.char/1 envelope
   --audit                  Include raw measurements in the JSON report
+  --power                  Use VDD-only leakage and full-swing internal energy for --liberty
+                           Set vdd in the cell spec. Subtract C*VDD^2 on output rise only
+  --power-unit 1nW|1uW     Leakage unit with --power (default 1nW, internal energy in pJ)
   --cold                   Build every point from scratch
   --sta-context FILE       Check macro slew, load and arrival from OpenSTA JSON
   --strict-external-check  Require a clean OpenSTA or ibischk5 validation";
@@ -62,6 +66,7 @@ impl Checks {
 #[derive(Default)]
 struct Report {
     checks: Checks,
+    balance: power::Balance,
     models: Vec<macro_cell::Model>,
     leakage: Vec<f64>,
     sta: Vec<String>,
@@ -83,6 +88,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut args = args.iter().map(String::as_str);
     let (mut input, mut out, mut threads, mut format) = (None, None, 1, "text");
     let (mut cold, mut audit, mut strict) = (false, false, false);
+    let (mut power, mut power_unit) = (false, None);
     let mut context = None;
     let mut views = None;
     let mut tick = None;
@@ -108,6 +114,8 @@ pub fn run(args: &[String]) -> Result<()> {
             "--format" => format = value()?,
             "--cold" => cold = true,
             "--audit" => audit = true,
+            "--power" => power = true,
+            "--power-unit" => power_unit = Some(value()?),
             "--strict-external-check" => strict = true,
             _ => return Err(format!("unexpected char option {flag}").into()),
         }
@@ -115,6 +123,12 @@ pub fn run(args: &[String]) -> Result<()> {
     let (mode, path) = input.ok_or("choose --liberty, --ibis or --verify-views")?;
     let ibis = mode == "--ibis";
     let verify = mode == "--verify-views";
+    if power && mode != "--liberty" {
+        return Err("--power requires --liberty".into());
+    }
+    if power_unit.is_some() && !power {
+        return Err("--power-unit requires --power".into());
+    }
     if !(1..=256).contains(&threads)
         || !matches!(format, "json" | "text")
         || audit && (format != "json" || verify)
@@ -135,6 +149,11 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut diagnostic = String::new();
     let result = (|| -> Result<_> {
         let mut spec = Spec::parse(&source, Path::new(path), ibis)?;
+        let power_mode = if power {
+            power::PowerMode::rail(&spec, &source, power_unit)?
+        } else {
+            power::PowerMode::Legacy
+        };
         if (spec.mac.is_some() && verify) || context.is_some() && spec.mac.is_none() {
             return Err("macro and STA context require --liberty [macro]".into());
         }
@@ -182,7 +201,7 @@ pub fn run(args: &[String]) -> Result<()> {
             ibis::generate(&spec, filename)?
         } else {
             crate::outcome::phase(crate::Exit::Exec);
-            liberty::generate(&spec)?
+            liberty::generate_with_power(&spec, power_mode)?
         };
         for warning in &report.warnings {
             let _ = writeln!(std::io::stderr(), "char: warning: {warning}");
@@ -211,8 +230,13 @@ pub fn run(args: &[String]) -> Result<()> {
             return Err(report.checks.exit.error(report.checks.messages.join(", ")));
         }
 
+        let power_fields = if power && format == "json" {
+            report.balance.fields(&report.text)
+        } else {
+            String::new()
+        };
         let payload = format!(
-            r#"{{"energy_unit":"J","fallback_builds":{},"cold":{cold},"external_check":"{check}","warnings":[{}],"sta":[{}],"hidden":[{}],"pin_charges":[{}],"measurements":[{}]}}"#,
+            r#"{{"energy_unit":"J",{power_fields}"fallback_builds":{},"cold":{cold},"external_check":"{check}","warnings":[{}],"sta":[{}],"hidden":[{}],"pin_charges":[{}],"measurements":[{}]}}"#,
             report.fallbacks,
             crate::quoted_list(&report.warnings),
             report.sta.join(","),
