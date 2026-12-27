@@ -19,6 +19,7 @@ mod devices;
 mod digital;
 mod emir;
 mod expr;
+mod fork_study;
 mod four;
 #[cfg_attr(
     not(test),
@@ -156,6 +157,11 @@ fn run(writer: &mut Option<ReservedStdout>) -> Result<ExitCode> {
     if batch_plan::handles(&args) {
         return batch_plan::run(&args);
     }
+    // Recognize the shorthand before help normalization drops the deck.
+    // Bare zoom --help still redirects to wave zoom.
+    if matches!(args.as_slice(), [cmd, arg, ..] if cmd == "zoom" && deck_name(arg)) {
+        args.insert(0, "fork".into());
+    }
     help::normalize(&mut args)?;
     help::reject_retired(&args)?;
     if let [cmd, rest @ ..] = args.as_slice() {
@@ -276,6 +282,7 @@ fn dispatch(args: Vec<String>) -> Result<()> {
     match args.next().as_deref() {
         Some("demo") => demo::run(args.as_slice()),
         Some("yield" | "six-sigma") => yield_signoff::run(args),
+        Some("fork") => fork_study::run(args.as_slice()),
         Some("char") => characterize::run(args.as_slice()),
         Some("opt") => opt::run(args.as_slice(), outcome::stdout()),
         Some("osc") => osc::run(args.collect()),

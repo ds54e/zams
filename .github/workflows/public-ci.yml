@@ -139,13 +139,16 @@ jobs:
         run: |
           cargo test --offline --locked -p zams-cli --lib --bins \
             --test suite_l3_frontend --test suite_l4_cli --test suite_l5_core --test suite_l6_pdk \
-            --test suite_l7_v012 --test suite_l8_v013_v014 --test determinism_cert_cli \
+            --test suite_l7_v012 --test suite_l8_v013_v014 \
             --test cosim --test workflow --test v012_cosim_fst_vectors --test v0270_fst_surfer \
             --test v013_cross_backend_parity --test v013_runner_v2_host --test v0380_cosim_power \
             --test v0420_cosim_isolation --test v0430_cosim_stb \
-            --test char_lvf --test char_power --test emir_pdn \
-            --test emir_pdn_scaling --test emir_sens --test pdk_char_opensta_signoff \
-            --test six_sigma_cli \
+            --test ac_recycling --test char_lvf --test char_power \
+            --test delta_pex_adjoint_cli --test determinism_cert_cli --test dwr_transient_cli \
+            --test emir_pdn --test emir_pdn_scaling --test emir_sens \
+            --test fork_study_cli --test pdk_char_opensta_signoff --test pmic_aging_adjoint \
+            --test pvt_pruning --test rom_methods --test six_sigma_cli \
+            --test sp_noise_sens --test stb_eye_adjoint \
             --test v0490_acmi_bench_report --test v0490_hardening_a
           cargo test --offline --locked -p zams-cli --doc
       - name: Test zams-cli (cli-1)
@@ -368,13 +371,16 @@ jobs:
         run: |
           cargo test --offline --locked -p zams-cli --lib --bins `
             --test suite_l3_frontend --test suite_l4_cli --test suite_l5_core --test suite_l6_pdk `
-            --test suite_l7_v012 --test suite_l8_v013_v014 --test determinism_cert_cli `
+            --test suite_l7_v012 --test suite_l8_v013_v014 `
             --test cosim --test workflow --test v012_cosim_fst_vectors --test v0270_fst_surfer `
             --test v013_cross_backend_parity --test v013_runner_v2_host --test v0380_cosim_power `
             --test v0420_cosim_isolation --test v0430_cosim_stb `
-            --test char_lvf --test char_power --test emir_pdn `
-            --test emir_pdn_scaling --test emir_sens --test pdk_char_opensta_signoff `
-            --test six_sigma_cli `
+            --test ac_recycling --test char_lvf --test char_power `
+            --test delta_pex_adjoint_cli --test determinism_cert_cli --test dwr_transient_cli `
+            --test emir_pdn --test emir_pdn_scaling --test emir_sens `
+            --test fork_study_cli --test pdk_char_opensta_signoff --test pmic_aging_adjoint `
+            --test pvt_pruning --test rom_methods --test six_sigma_cli `
+            --test sp_noise_sens --test stb_eye_adjoint `
             --test v0490_acmi_bench_report --test v0490_hardening_a `
             -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
