@@ -17,7 +17,8 @@ def git(*args):
 
 # NULs keep a keyword in one commit from matching an issue in the next.
 messages = git('log', base+'..HEAD', '--format=%B', '-z')
-closing = re.search(r'(?i)\b(?:fixes|closes|resolves)\s+#\d+', messages)
+closing = re.search(r'(?i)\b(?:fix(?:e[ds])?|close[ds]?|resolve[ds]?):?\s+'
+                    r'(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\d+', messages)
 if closing:
     sys.exit(f'commit message would auto-close an issue: {closing[0]}')
 
@@ -31,9 +32,9 @@ if pathlib.Path('Cargo.lock').read_text() != expected:
 # Count raw identifiers and test templates such as fn $name() as well.
 tests = re.compile(r'#\s*\[\s*test\s*\]\s*(?:#\[[^\n]*?\]\s*)*'
                    r'(?:pub(?:\([^)]*\))?\s+)?fn\s+((?:r#|\$)?\w+)')
-shared = r'\bZAMS_\w*|\bthread_local\s*!'
+shared = r'\bZAMS_\w*|\bthread_local\s*!|\bdebug_assert\w*\s*!'
 core = re.compile(shared + r'|\bunsafe\b|\bextern\s+"C"')
-ffi = re.compile(shared + r'|\bdebug_assert\s*!')
+ffi = re.compile(shared)
 
 def rust_changes():
     # Treat moves as deletion plus addition so neither the old tests nor the
@@ -52,10 +53,10 @@ for status, path in rust_changes():
     missing = Counter(tests.findall(before)) - Counter(tests.findall(after))
     if missing:
         sys.exit(f'{path} lost tests {missing}')
-    if path.startswith('crates/') and '/src/' in path:
-        restricted = core
-    elif path.startswith('tools/zams-capi/'):
+    if path.startswith(('tools/zams-capi/src/', 'tools/zams-capi/ffi/')):
         restricted = ffi
+    elif '/src/' in path or path.startswith('tools/zams-capi/'):
+        restricted = core
     else:
         continue
     added = Counter(restricted.findall(after)) - Counter(restricted.findall(before))

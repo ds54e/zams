@@ -12,7 +12,9 @@ import subprocess
 import sys
 
 
-SRC = "crates/zams-solve/src/"
+SOLVE = "crates/zams-solve/"
+MANIFEST = SOLVE + "Cargo.toml"
+SRC = SOLVE + "src/"
 LIB = SRC + "lib.rs"
 CORE = {
     "circuit.rs", "window.rs", "integrate.rs", "checkpoint.rs", "tral.rs",
@@ -181,16 +183,29 @@ def graph(files, changed, ref=None):
     return roots, blocks
 
 
+def uses_solver_lib():
+    # The graph starts at src/lib.rs. Other Cargo targets have independent paths.
+    try:
+        import tomllib
+    except ModuleNotFoundError as error:
+        raise ValueError(f"checking edits to {MANIFEST} requires Python 3.11 or newer") from error
+    lib = tomllib.loads(Path(MANIFEST).read_text(encoding="utf-8")).get("lib", {})
+    return isinstance(lib, dict) and lib.get("path") in (None, "src/lib.rs")
+
+
 def violations(base):
     old, new = changes(base)
-    if not old and not new:
-        return set()
     files = set(paths("ls-tree", "-r", "--name-only", "-z", base))
     before, old_blocks = graph(files, old, base)
+    if not old_blocks:
+        raise ValueError(f"no mod circuit in base {LIB}")
     after, new_blocks = graph((files - old) | new, new)
     blocked = (old & before) | (new & after)
     if old_blocks != new_blocks:
         blocked.add(LIB)
+    if MANIFEST in old or MANIFEST in new:
+        if MANIFEST not in new or not uses_solver_lib():
+            blocked.add(MANIFEST)
     return blocked
 
 
@@ -200,6 +215,7 @@ def main():
     parser.add_argument("--allow-lane4", action="store_true", help="permit Lane 4 changes")
     args = parser.parse_args()
     if args.allow_lane4:
+        print("Lane 4 lock BYPASSED (--allow-lane4)", file=sys.stderr)
         return 0
     os.chdir(os.fsdecode(git("rev-parse", "--show-toplevel")).rstrip("\n"))
     base = git("rev-parse", "--verify", "--end-of-options", args.base_ref + "^{commit}").decode().strip()
