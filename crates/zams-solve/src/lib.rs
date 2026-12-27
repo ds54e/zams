@@ -83,6 +83,7 @@ pub mod six_sigma_e2e;
 pub mod snap_fork;
 mod soa;
 mod solve_env;
+pub mod sorm_yield;
 pub use soa::{SoaPeak, SoaReading, SoaStress};
 mod names;
 pub use names::NameArena;
