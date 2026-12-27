@@ -20,6 +20,7 @@ mod external;
 mod extract;
 mod ibis;
 mod liberty;
+mod lvf;
 mod macro_cell;
 mod oracle;
 mod sequential;
@@ -49,6 +50,12 @@ Characterize flat transistor cells. See docs/analyses.md for the TOML fields.
   --threads N              Independent point workers (default 1)
   --format text|json       Report status or a zams.char/1 envelope
   --audit                  Include raw measurements in the JSON report
+  --lvf                    Add MOS1 early/late delay and transition sigma tables
+  --lvf-mc N               Also audit each LVF point with N SPICE draws (N >= 1000)
+  --lvf-seed N             Seed for --lvf-mc (default 1)
+  --lvf-avt A              Threshold Pelgrom coefficient in V um (default 0.003)
+  --lvf-abeta A            Fractional beta coefficient in um (default 0.01)
+  --lvf-rho R              Within-device Vth/beta correlation (default 0)
   --cold                   Build every point from scratch
   --sta-context FILE       Check macro slew, load and arrival from OpenSTA JSON
   --strict-external-check  Require a clean OpenSTA or ibischk5 validation";
@@ -104,6 +111,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut args = args.iter().map(String::as_str);
     let (mut input, mut out, mut threads, mut format) = (None, None, 1, "text");
     let (mut cold, mut audit, mut strict) = (false, false, false);
+    let mut lvf = lvf::Run::default();
     let mut context = None;
     let mut views = None;
     let mut tick = None;
@@ -129,6 +137,12 @@ pub fn run(args: &[String]) -> Result<()> {
             "--format" => format = value()?,
             "--cold" => cold = true,
             "--audit" => audit = true,
+            "--lvf" => lvf.enabled = true,
+            "--lvf-mc" => lvf.samples = Some(value()?.parse()?),
+            "--lvf-seed" => lvf.seed = Some(value()?.parse()?),
+            "--lvf-avt" => lvf.avt = Some(value()?.parse()?),
+            "--lvf-abeta" => lvf.abeta = Some(value()?.parse()?),
+            "--lvf-rho" => lvf.rho = Some(value()?.parse()?),
             "--strict-external-check" => strict = true,
             _ => return Err(format!("unexpected char option {flag}").into()),
         }
@@ -159,6 +173,7 @@ pub fn run(args: &[String]) -> Result<()> {
         if verify && (!spec.corners.is_empty() || !spec.subckts.is_empty()) {
             return Err("subckt extraction and [[corners]] require --liberty".into());
         }
+        lvf.validate(mode, &spec)?;
         if (spec.mac.is_some() && verify) || context.is_some() && spec.mac.is_none() {
             return Err("macro and STA context require --liberty [macro]".into());
         }
@@ -210,8 +225,15 @@ pub fn run(args: &[String]) -> Result<()> {
         let mut summaries = vec![];
         let corners = std::mem::take(&mut spec.corners);
         if corners.is_empty() {
-            let (payload, report) =
-                generate(&spec, ibis, filename, strict, point, &mut diagnostic)?;
+            let (payload, report) = generate(
+                &spec,
+                ibis,
+                filename,
+                strict,
+                point,
+                &mut diagnostic,
+                &mut lvf,
+            )?;
             if report.inputs.contains(&dest) {
                 return Err(Exit::Input.error("output overwrites netlist input"));
             }
@@ -225,8 +247,9 @@ pub fn run(args: &[String]) -> Result<()> {
             spec.rails = [corner.vdd; 3];
             diagnostic = format!(r#""corner":"{}","#, corner.name);
             spec.corner = Some(corner);
+            lvf.reset_audit();
             let (summary, mut report) =
-                generate(&spec, false, &file, strict, None, &mut diagnostic)?;
+                generate(&spec, false, &file, strict, None, &mut diagnostic, &mut lvf)?;
             inputs.append(&mut report.inputs);
             summaries.push(summary);
             files.push((output, report));
@@ -254,7 +277,8 @@ pub fn run(args: &[String]) -> Result<()> {
                     ));
                 }
                 error = format!(
-                    r#"{{{field}{diagnostic}"error":{}}}"#,
+                    r#"{{{field}{diagnostic}{}"error":{}}}"#,
+                    lvf.json_field(),
                     crate::quoted(&e.to_string())
                 );
                 let status = if !verify {
@@ -317,12 +341,13 @@ fn generate(
     strict: bool,
     point: Option<external::Context>,
     diagnostic: &mut String,
+    lvf: &mut lvf::Run,
 ) -> Result<(String, Report)> {
     let mut report = if ibis {
         ibis::generate(spec, filename)?
     } else {
         crate::outcome::phase(crate::Exit::Exec);
-        liberty::generate(spec)?
+        liberty::generate_with_lvf(spec, lvf)?
     };
     for warning in &report.warnings {
         let _ = writeln!(std::io::stderr(), "char: warning: {warning}");
@@ -374,6 +399,7 @@ fn generate(
     if !report.extracted.is_empty() {
         extra.push_str(&format!(r#""extracted":[{}],"#, report.extracted.join(",")));
     }
+    extra.push_str(&lvf.json_field());
     let payload = format!(
         r#"{{{extra}"energy_unit":"J","fallback_builds":{},"cold":{cold},"external_check":"{check}","warnings":[{}],"sta":[{}],"hidden":[{}],"pin_charges":[{}],"measurements":[{}]}}"#,
         report.fallbacks,

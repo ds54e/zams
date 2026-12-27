@@ -1,5 +1,6 @@
 use super::{
     engine::{sweep, Bench, Fixture, Target, Trace, Wave, Window},
+    lvf,
     oracle::crossing,
     sequential::{self, Capture},
     verify::{Probe, Timing},
@@ -404,6 +405,20 @@ fn check_point(delay: f64, transition: f64, energy: f64) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn timing(s: &Spec, j: Probe, output: &Wave, w: Window) -> Result<[f64; 2]> {
+    check_wave(output, 1.)?;
+    let v = s.rails[0];
+    let dv = output.last().unwrap().1 - output[0].1;
+    let swing = if j.rise { dv } else { -dv };
+    if !(0.99 * v..=1.01 * v).contains(&swing) {
+        return Err(format!("incomplete output swing {dv} V").into());
+    }
+    let cross = |f| crossing(output, v * f, j.rise).ok_or("missing output crossing");
+    let delay = cross(0.5)? - w.mid;
+    let transition = (cross(s.hi)? - cross(s.lo)?).abs() / s.derate;
+    Ok([delay, transition])
+}
+
 fn characterize(b: &mut Bench, j: Probe, leaks: &[Leakage]) -> Result<Point> {
     let s = b.spec;
     let v = s.rails[0];
@@ -420,15 +435,8 @@ fn characterize(b: &mut Bench, j: Probe, leaks: &[Leakage]) -> Result<Point> {
     } else {
         combinational(b, j)?
     };
-    check_wave(&t.output, 1.)?;
+    let [delay, transition] = timing(s, j, &t.output, w)?;
     let dv = t.output.last().unwrap().1 - t.output[0].1;
-    let swing = if j.rise { dv } else { -dv };
-    if !(0.99 * v..=1.01 * v).contains(&swing) {
-        return Err(format!("incomplete output swing {dv} V").into());
-    }
-    let cross = |f| crossing(&t.output, v * f, j.rise).ok_or("missing output crossing");
-    let delay = cross(0.5)? - w.mid;
-    let transition = (cross(s.hi)? - cross(s.lo)?).abs() / s.derate;
     let input_rise = clock_arc || j.input_rise();
     let (before, after) = if clock_arc {
         // Clock always rises, with data held at the target output.
@@ -584,13 +592,17 @@ pub(super) fn table(
     cols: usize,
     values: impl Iterator<Item = f64>,
 ) {
+    let rows = table_rows(cols, values);
+    writeln!(out, "        {kind} ({template}) {{ values ({rows}); }}").unwrap();
+}
+
+fn table_rows(cols: usize, values: impl Iterator<Item = f64>) -> String {
     let values: Vec<_> = values.collect();
-    let rows = values
+    values
         .chunks(cols)
         .map(|r| format!("\"{}\"", numbers(r.iter().copied())))
         .collect::<Vec<_>>()
-        .join(", \\\n          ");
-    writeln!(out, "        {kind} ({template}) {{ values ({rows}); }}").unwrap();
+        .join(", \\\n          ")
 }
 
 fn vector(out: &mut String, p: &Point) {
@@ -753,6 +765,10 @@ fn check_macro(report: &Report) -> Result<()> {
 }
 
 pub fn generate(s: &Spec) -> Result<Report> {
+    generate_with_lvf(s, &mut lvf::Run::default())
+}
+
+pub(super) fn generate_with_lvf(s: &Spec, variation: &mut lvf::Run) -> Result<Report> {
     let slews = sorted_axis(&s.slews, 1e9)?;
     let loads = sorted_axis(&s.loads, 1e12)?;
     if let Some(m) = &s.mac {
@@ -793,6 +809,7 @@ pub fn generate(s: &Spec) -> Result<Report> {
         if let Some(deck) = c.deck {
             report.inputs.extend(deck.inputs.iter().cloned());
         }
+        let model = variation.model(s, c)?;
         let out = &mut report.text;
         let (leaks, n) = sweep(s, c, &states(c), |b, &m| leakage(b, m))?;
         report.fallbacks += n;
@@ -922,6 +939,20 @@ pub fn generate(s: &Spec) -> Result<Report> {
                     cols,
                     grid.iter().map(|p| p.transition * 1e9),
                 );
+                if let Some(model) = &model {
+                    let points = grid.iter().map(|p| (p.job, [p.delay, p.transition]));
+                    let sigma = variation.grid(s, model, points)?;
+                    // A centered first-order Gaussian has identical one-sided sigmas.
+                    for (k, kind) in [format!("cell_{edge}"), format!("{edge}_transition")]
+                        .iter()
+                        .enumerate()
+                    {
+                        let rows = table_rows(cols, sigma.iter().map(|pair| pair[k] * 1e9));
+                        for side in ["early", "late"] {
+                            writeln!(out, "        ocv_sigma_{kind} (delay) {{ sigma_type : {side}; values ({rows}); }}").unwrap();
+                        }
+                    }
+                }
                 if !clock_arc || i == 0 {
                     for k in 0..2 {
                         table(
