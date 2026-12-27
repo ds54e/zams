@@ -49,6 +49,7 @@ mod pvt;
 mod rc;
 mod result_envelope;
 mod rf;
+mod rom;
 mod rows;
 mod rpc;
 mod scaled;
@@ -310,7 +311,7 @@ fn dispatch(args: Vec<String>) -> Result<()> {
         ) => analysis::run(cmd, args.collect()),
         Some("cosim") => cosim::run(args.collect()),
         Some(cmd @ ("pss" | "pac" | "pnoise")) => periodic::run(cmd, args.collect()),
-        Some("rc") => rc::run(args.collect()),
+        Some("rc" | "rom" | "reduce") => rom::run(args.collect()),
         Some("why") => why::run(args.collect()),
         Some("sim" | "tran") => sim::run(args.collect()),
         Some("wave") => wave::run(args.collect()),

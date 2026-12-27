@@ -69,6 +69,8 @@ pub(crate) struct DeckGrammar {
 pub(crate) const DECK_GRAMMAR: DeckGrammar = DeckGrammar {
     commands: &[
         "sim",
+        "rom",
+        "reduce",
         "emir",
         "tran",
         "op",

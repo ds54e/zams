@@ -53,6 +53,7 @@ Waveforms and models:
   pdk        Install, roll back or inspect models, run doctor, compile, check-bin or rc
 
 Run zams COMMAND --help for arguments.
+Use zams rom or zams reduce for pdk rc, including --method prima or pod-deim.
 Decks print summaries and measurements. Repeat -o/--out for raw, fst, zwf, vcd, csv, npy or json.
 With -b/--batch, -r overrides deck writes. The default is <deck-stem>.raw.
 Use hb --autonomous --fund-band LO,HI --resonator Lm,Rm,Cm for a crystal or MEMS series arm.
@@ -1591,6 +1592,36 @@ Report full and reduced state counts, passivity and peak S gain. Check 101
 equally spaced frequencies from DC to fmax and optionally save their S matrices.
 The relative Frobenius error of the terminated port impedance must be at most
 --rtol (default 1e-4) at each sample. This is a sampled check only.
+
+SPICE model order reduction
+  zams rom FILE.sp --method prima --order Q --ports A,B,... [--fmax HZ]
+  zams rom FILE.sp --method pod-deim --order Q
+  zams pdk rc --netlist FILE.sp --method prima|pod-deim --order Q [OPTIONS]
+
+The rom and reduce aliases accept FILE.sp or --netlist FILE.sp. Omitting
+--method selects the existing pdk rc modes above. For either method, start
+the SPICE file with a title. Choose --order from 1 through the full dimension.
+Use --threads 1..20 (default 1) for independent jobs. Each solve uses one
+worker. Save the certificate with --json -o FILE.json.
+
+PRIMA uses 1 to 64 distinct common-ground ports on a passive RC or RLC deck.
+Remove all sources. Order counts MNA voltages and branch currents. Block
+Arnoldi can stop early at an invariant subspace. The reduced conductance's
+symmetric part and the storage matrix must be positive semidefinite.
+Compare full and reduced port impedances at 121 log-spaced frequencies
+from fmax/1e6 through --fmax (default .ac stop or 1G). The maximum relative
+Frobenius error must meet --rtol (default 1e-4, may be tightened).
+Passing reports include row-major g_r, c_r and b_r for
+Z(s) = B_r^T (G_r + s C_r)^-1 B_r. The AC check covers the sampled points.
+
+POD-DEIM uses accepted .tran snapshots of RC circuits with diodes or MOS1,
+independent currents and grounded voltage sources. Order counts free node
+voltages. Private device nodes and extra branch currents are unsupported.
+The requested modes must capture at least 99.9% of the squared voltage norm.
+Replay the drive on the accepted grid. Both the relative voltage L2 error
+and relative DEIM current L2 error must meet --rtol (default 0.05).
+JSON lists final voltages in state_nodes order, zero-based DEIM indices
+and peak interpolation error in amperes. DEIM uses up to Q+1 modes.
 
 === zams study sim --help (exit=0) ===
 Usage: zams study sim --corner NAME=FILE.sp [--corner NAME=FILE.sp ...] [--jobs N] [OPTIONS]
