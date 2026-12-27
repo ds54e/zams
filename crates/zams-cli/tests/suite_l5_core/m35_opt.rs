@@ -369,15 +369,18 @@ fn twelve_circuit_fe_benchmark() {
     let ratios = [0, 1, 2].map(|i| median(rows.iter().map(|r| r.1[i]).collect()));
     let ship = closed >= 10 && ratios.iter().all(|&r| r >= 5.);
     println!("gate {closed}/12 medians {ratios:?} ship={ship}");
-    let help = std::process::Command::new(env!("CARGO_BIN_EXE_zams"))
-        .arg("--help")
-        .output()
-        .unwrap();
-    let registered = String::from_utf8(help.stdout)
+    assert!(closed >= 10, "only {closed}/12 circuits closed");
+    let zams = || std::process::Command::new(env!("CARGO_BIN_EXE_zams"));
+    let help = zams().arg("--help").output().unwrap();
+    let opt = std::str::from_utf8(&help.stdout)
         .unwrap()
         .lines()
-        .any(|line| line.split_whitespace().next() == Some("opt"));
-    assert_eq!(registered, ship);
+        .find(|line| line.split_whitespace().next() == Some("opt"))
+        .expect("opt missing from --help");
+    assert_eq!(opt.contains("reserved stub"), !ship, "{opt}");
+    let out = zams().arg("opt").output().unwrap();
+    let stub = String::from_utf8_lossy(&out.stderr).contains("opt engine wiring is in progress");
+    assert_eq!(stub && out.status.code() == Some(2), !ship, "{out:?}");
 }
 
 fn design(deck: &Temp, args: &[&str]) -> (Reading, String) {
