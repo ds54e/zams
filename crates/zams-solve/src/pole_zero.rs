@@ -468,7 +468,19 @@ fn deflate(rows: &mut [Row], index: &mut Deflation, kind: Pencil) -> Result<Lead
     loop {
         while let Some(i) = order.iter().position(|&id| rows[id].c.is_empty()) {
             let mut constraint = std::mem::take(&mut rows[order.remove(i)].g);
-            let (j, pivot) = largest(&constraint).ok_or_else(singular)?;
+            // On equal pivots eliminate a variable absent from C first.
+            // Substituting for a storage node can mix a tiny wire capacitor
+            // into a much larger stamp and lose fast modes to cancellation.
+            let stored = |j: &usize| candidates[*j].iter().any(|&id| rows[id].c.contains_key(j));
+            let (&j, &pivot) = constraint
+                .iter()
+                .max_by(|a, b| {
+                    a.1.value
+                        .abs()
+                        .total_cmp(&b.1.value.abs())
+                        .then_with(|| stored(b.0).cmp(&stored(a.0)))
+                })
+                .ok_or_else(singular)?;
             let pos = position(columns, j)?;
             columns.remove(pos);
             lead.multiply(if (i + pos) % 2 == 0 {

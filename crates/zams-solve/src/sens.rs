@@ -2474,6 +2474,38 @@ Rquiet x 0 {quiet}"
     }
 
     #[test]
+    fn noise_sensitivity_at_zero_resistance_uses_series_voltage_noise() -> Result<()> {
+        let four_kt = 4. * crate::device::BOLTZMANN * 300.15;
+        for (jumper, slope) in [
+            ("0", four_kt),
+            ("0 temp=77 m=2", 4. * crate::device::BOLTZMANN * 350.15 / 2.),
+            ("quiet r=0", 0.),
+        ] {
+            let c = parse_netlist(&format!(
+                "V1 a 0 AC 1\nR1 a b 1k\nRJ b o {jumper}\nR2 o 0 3k\n.model quiet R(isnoisy=0)"
+            ))?;
+            let out = (c.node("o").unwrap(), GROUND);
+            let table = c.noise_sensitivity(&[1e3], out, None, &Backend::Auto)?;
+            let point = &table.points[0];
+            // At RJ = 0 the transfer derivatives of R1 and R2 noise cancel.
+            // The jumper's own voltage noise sees a gain of 3/4.
+            for (name, expected) in [
+                ("r1", four_kt * 9. / 16.),
+                ("rj", slope * 9. / 16.),
+                ("r2", four_kt / 16.),
+            ] {
+                let j = table.parameters.iter().position(|p| p.0 == name).unwrap();
+                let d = point.derivatives[j];
+                assert!(
+                    (d - Z::new(expected, 0.)).abs() < 1e-14 * four_kt,
+                    "{name} {d:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ac_zero_weight_does_not_hide_an_overflowing_solution() -> Result<()> {
         let c = parse_netlist("I1 0 a AC 1e308\nR1 a 0 10\nR2 b 0 1")?;
         let err = c

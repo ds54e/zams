@@ -116,6 +116,25 @@ impl Circuit {
                 }
                 for (name, device) in &c.core.sens_devices {
                     match device {
+                        Device::Resistor(i, 0., scale) => {
+                            // At a short the density vanishes. Its right
+                            // derivative still drives the KVL row with
+                            // 4 kT times the card-to-branch resistance scale.
+                            if c.core.resistor_models.get(i).is_some_and(|m| !m.enabled) {
+                                continue;
+                            }
+                            let row = c.core.resistor_branches[i];
+                            let kelvin = c
+                                .core
+                                .resistor_temperatures
+                                .get(i)
+                                .copied()
+                                .unwrap_or(c.core.temperature);
+                            let j = index[name.as_str()];
+                            derivatives[j].re += weight(row, GROUND)
+                                * crate::device::thermal_noise(kelvin, 1.)
+                                * scale;
+                        }
                         Device::Resistor(i, ..) | Device::DiodeSeries(i, _) => {
                             let (p, n, s) = c.resistor_noise(*i);
                             let sign = if c.core.resistor_branches.contains_key(i) {

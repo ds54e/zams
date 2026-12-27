@@ -384,6 +384,29 @@ fn independent_tiny_capacitor_is_a_finite_mode() -> Result<()> {
 }
 
 #[test]
+fn amplifier_wire_keeps_fast_zeros_in_both_node_orders() -> Result<()> {
+    // Roots of the system and bordered determinants with exact card values.
+    // At high frequency the gain tends to -gm1 Rc / (1 - gm1 Rc).
+    let poles = [-2.039989607831e18, -3.916586134171e11, -5.006391270433e8];
+    let zeros = [-1.207313142101e19, -9.999999699000e8, 3.313142200573e16];
+    for stage in [
+        "G2 a 0 g2 0 1m\nRa a b 100\nCb b 0 5f",
+        "Cb b 0 5f\nRa a b 100\nG2 a 0 g2 0 1m",
+    ] {
+        oracle(
+            &format!(
+                "G1 g2 0 in out 1m\nRz g2 z 2k\nCc z out 1p\n{stage}\n\
+                 Rb b c 5m\nC2 c 0 0.1f\nRc c out 1m"
+            ),
+            &poles.map(|p| Z::new(p, 0.)),
+            &zeros.map(|z| Z::new(z, 0.)),
+            -1. / 999999.,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
 fn first_order_transfers_preserve_schema_v1_rounding() -> Result<()> {
     // Match the exact schema_v1 rows selected by the CLI contract test.
     let legacy = cfg!(all(
