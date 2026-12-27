@@ -48,6 +48,7 @@ mod driver_breaks;
 pub mod dwr_controller;
 pub mod envelope;
 pub mod expr;
+pub mod eye_adjoint;
 mod fingerprint;
 pub mod floquet;
 mod guard;
