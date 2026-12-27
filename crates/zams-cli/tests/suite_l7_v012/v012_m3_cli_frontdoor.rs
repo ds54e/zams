@@ -97,7 +97,7 @@ fn public_help_is_exact_and_works_before_or_after_operands() {
         commands,
         [
             "demo", "sim", "delta", "op", "dc", "ac", "noise", "stb", "eye", "sens", "pmic",
-            "aging", "char", "emir", "rf", "pss", "osc", "hb", "sp", "cosim", "rpc", "mc",
+            "aging", "swcap", "char", "emir", "rf", "pss", "osc", "hb", "sp", "cosim", "rpc", "mc",
             "mismatch", "study", "opt", "fom", "check", "cert", "compat", "why", "wave", "pdk"
         ]
     );

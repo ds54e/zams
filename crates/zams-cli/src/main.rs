@@ -61,6 +61,7 @@ mod scaled;
 mod sim;
 mod soa;
 mod spectre;
+mod swcap;
 mod touchstone;
 #[path = "bin/bench/vacask/deck.rs"]
 mod vacask_deck;
@@ -285,6 +286,7 @@ fn dispatch(args: Vec<String>) -> Result<()> {
         Some("yield" | "six-sigma") => yield_signoff::run(args),
         Some("fork") => fork_study::run(args.as_slice()),
         Some("fom") => analog_fom::run(args.as_slice()),
+        Some("swcap") => swcap::run(args),
         Some("char") => characterize::run(args.as_slice()),
         Some("opt") => opt::run(args.as_slice(), outcome::stdout()),
         Some("osc") => osc::run(args.collect()),

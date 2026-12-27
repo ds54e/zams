@@ -52,7 +52,7 @@ Single-analysis commands accept a positive integer in an ngspice `.control` line
 <a id="23-primary-commands"></a>
 <a id="26-primary-commands"></a>
 
-## 32 primary commands
+## 33 primary commands
 
 | Task | Commands and selectors | Contract |
 | --- | --- | --- |
@@ -66,6 +66,7 @@ Single-analysis commands accept a positive integer in an ngspice `.control` line
 | Check PDN wires | `emir` | [EM and IR drop](analyses.md#em-and-ir-drop) |
 | Rank converter and aging sensitivities | `pmic --sens`, `aging --sens` | [Switching power](pmic.md#converter-sensitivities) and [MOS1 aging](reliability.md#mos1-aging-sensitivities) |
 | Vary parameters | `sens`, `mc`, `mismatch dc/ac/tran/stb/hb`, `study sim/pss/mc` | [Variation and yield](analyses.md#variation-and-yield) |
+| Differentiate switched circuits | `swcap` (`--mode saltation` or `--mode swcap`) | Switch crossings and two-phase MOS1 charge transfer. See `zams swcap --help` for the supported topology. |
 | Optimize a design | `opt` | [Adjoint sizing, yield targets and PVT margins](#sizing-edits-and-rpc) |
 | Rank parameter sensitivities | `fom analog/ldo/comparator/sram/converter` | [Analog figures of merit](#analog-figures-of-merit) |
 | Share Monte Carlo draws | `study` | [Study examples](../crates/zams-cli/examples/study.md) |

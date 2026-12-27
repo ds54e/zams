@@ -29,11 +29,12 @@ fn help_groups_the_commands_in_six_domains() {
             assert!(seen.insert(name), "duplicate command {name}");
         }
     }
-    assert_eq!(seen.len(), 32);
+    assert_eq!(seen.len(), 33);
     assert!(seen.contains("cert"));
     assert!(seen.contains("eye"));
     assert!(seen.contains("pmic") && seen.contains("aging"));
     assert!(seen.contains("osc") && success(&["osc", "--help"]).contains("--sens"));
+    assert!(seen.contains("swcap"));
     assert!(seen.contains("opt") && seen.contains("rpc") && seen.contains("delta"));
     assert!(seen.contains("study") && seen.contains("fom"));
     assert!(success(&["study", "--help"]).contains("study replay"));
