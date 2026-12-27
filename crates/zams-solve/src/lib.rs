@@ -60,6 +60,7 @@ mod disk_io;
 pub(crate) mod dormancy;
 mod driver_breaks;
 pub mod dwr_controller;
+pub mod dwr_transient;
 pub mod envelope;
 pub mod expr;
 pub mod eye_adjoint;
