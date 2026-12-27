@@ -78,6 +78,7 @@ pub mod ppv_adjoint;
 pub mod profiling;
 pub mod prove;
 pub mod pvt_opt;
+pub mod qmc_sobol;
 pub mod rosenbrock_w;
 pub mod saltation_adjoint;
 pub mod sar_zoom;
