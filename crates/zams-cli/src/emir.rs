@@ -7,6 +7,9 @@ use zams_cli::json_envelope::Status;
 use zams_solve::emir::amg::Solution;
 use zams_solve::{emir::amg, linear::Backend, Circuit, Config, DenseStep, Method, GAMMA, GROUND};
 
+#[path = "emir_sens.rs"]
+mod sens;
+
 type Flags = BTreeMap<String, String>;
 type Limits = BTreeMap<String, [Option<f64>; 3]>;
 
@@ -303,6 +306,8 @@ struct SelfHeating {
 }
 
 impl SelfHeating {
+    const CAPACITY: f64 = 1e-9;
+
     fn parse(flags: &Flags) -> Result<Option<Self>> {
         let enabled = flags.contains_key("--self-heating");
         let option = ["--self-heating", "--tcr", "--rth-ambient", "--max-delta-t"];
@@ -311,7 +316,7 @@ impl SelfHeating {
         };
         let usage = crate::Exit::Usage;
         let amg = flags.get("--solver").is_some_and(|s| s == "amg");
-        if !amg || flags.contains_key("--thermal-audit") {
+        if !amg && !flags.contains_key("--sens") || flags.contains_key("--thermal-audit") {
             return Err(usage.error(format!(
                 "{key} requires --solver amg without --thermal-audit"
             )));
@@ -346,7 +351,7 @@ impl SelfHeating {
     }
 
     fn report(
-        mut self,
+        &mut self,
         resistances: impl Iterator<Item = f64>,
         workers: usize,
         out: &mut String,
@@ -379,7 +384,7 @@ impl SelfHeating {
         let ambient = u32::try_from(wires.len())?;
         let shunt = zams_solve::ticer::Branch {
             g: self.rth.recip(),
-            c: if transient { 1e-9 } else { 0. },
+            c: if transient { Self::CAPACITY } else { 0. },
         };
         let thermal: Vec<_> = (0..ambient).map(|i| (i, ambient, shunt)).collect();
         let report = amg::analyze_emir_self_heating(&wires, &self.samples, &thermal, workers)
@@ -616,7 +621,7 @@ fn analyze(
     flags: &Flags,
     workers: usize,
     unresolved: &mut usize,
-    heating: Option<SelfHeating>,
+    mut heating: Option<SelfHeating>,
 ) -> Result<(Status, String)> {
     let path = Path::new(
         flags
@@ -668,6 +673,14 @@ fn analyze(
     builder.probe_stiff_links();
     builder.wire_tc1(tc)?;
     let mut c = deck.finish_circuit(builder)?;
+    let thermal_limit = heating.as_ref().map(|h| h.limit);
+    let mut adjoint = if flags.contains_key("--sens") {
+        Some(sens::Analysis::new(&deck, &c, workers, heating.take())?)
+    } else {
+        None
+    };
+    // Independent adjoint outputs share each serial factorization.
+    let workers = if adjoint.is_some() { 1 } else { workers };
     c.set_osdi_workers(workers);
     let mut grid = use_amg
         .then(|| Grid::new(&deck, &c, workers, biases))
@@ -708,7 +721,6 @@ fn analyze(
     if records.is_empty() {
         return Err("no resistor records".into());
     }
-    let thermal_limit = heating.as_ref().map(|h| h.limit);
     if let (Some(g), Some(mut h)) = (&mut grid, heating) {
         h.wires = deck
             .rc_range
@@ -827,6 +839,9 @@ fn analyze(
         // condition across all meshes, including discontinuity limits.
         let mut constant = c.max_source_frequency() == 0.;
         for level in 0..=7 {
+            if let Some(a) = &mut adjoint {
+                a.steps.clear();
+            }
             let mut sim;
             let mut engine = if let Some((g, x)) = &mut initial {
                 if let Some(h) = &mut g.heating {
@@ -903,6 +918,12 @@ fn analyze(
                     amg_finite(peak, "ground bounce voltage")?;
                 }
                 bounce = bounce.max(peak);
+                if let Some(a) = &mut adjoint {
+                    if step.last != *right {
+                        return Err("--sens cannot differentiate a source jump".into());
+                    }
+                    a.steps.push(step);
+                }
             }
             if let Some((result, fine)) = replay {
                 for (coarse, refined) in traces.iter_mut().zip(fine) {
@@ -987,7 +1008,7 @@ fn analyze(
             r#""solver":"amg","amg_stats":{{"v_cycles":{},"max_relative_residual":{}}},"#,
             g.cycles, g.residual
         )?;
-        if let Some(h) = g.heating {
+        if let Some(mut h) = g.heating {
             let resistances = records.iter().map(|(r, _)| r.nominal_value);
             thermal = Some(h.report(resistances, workers, &mut out)?);
         }
@@ -996,6 +1017,26 @@ fn analyze(
     } else {
         gamma.to_string()
     };
+    let mut human = String::new();
+    if let Some(a) = adjoint {
+        let grid = sens::Grid {
+            circuit: &c,
+            pad,
+            wires: records
+                .iter()
+                .map(|(r, pins)| sens::Wire {
+                    pins: *pins,
+                    net: &r.net_name,
+                    id: &r.segment_id,
+                    width: r.width_m,
+                    ohms: r.nominal_value,
+                })
+                .collect(),
+            traces: &traces,
+            dc: dc.as_deref(),
+        };
+        (thermal, human) = a.report(grid, &mut out)?;
+    }
     write!(
         out,
         r#""file":{},"gamma_dim":{gamma},"time_resolved":{time_resolved},"ground_bounce_v":{},"segments":["#,
@@ -1113,6 +1154,9 @@ fn analyze(
         )?;
     }
     out.push_str("]}");
+    if !human.is_empty() {
+        return Ok((status, human));
+    }
     Ok((status, out))
 }
 
@@ -1124,7 +1168,8 @@ pub(super) fn run(args: Vec<String>) -> Result<ExitCode> {
     });
     let args = args.flat_map(|arg| {
         // The shared parser expects an operand for command-local switches.
-        let value = (arg == "--self-heating").then(|| "on".into());
+        let value = matches!(arg.as_str(), "--self-heating" | "--sens" | "--thermal-sens")
+            .then(|| "on".into());
         std::iter::once(arg).chain(value)
     });
     let Some(mut flags) = crate::parse_flags(
@@ -1141,6 +1186,8 @@ pub(super) fn run(args: Vec<String>) -> Result<ExitCode> {
             "--threads",
             "--solver",
             "--self-heating",
+            "--sens",
+            "--thermal-sens",
             "--tcr",
             "--rth-ambient",
             "--max-delta-t",
@@ -1174,9 +1221,11 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
   --tcr 1/K        Self-heating resistance coefficient (default 0.0039)
   --rth-ambient K/W  Thermal resistance per wire to ambient (default 100)
   --max-delta-t K  Limit on steady and transient rise (default 10)
+{}
   --reduction none Preserve original segments (only supported mode)
   --peak-basis refined  Grade observed nonlinear peaks without certifying time resolution
-  --json           Emit zams.result/2 with located segment checks"
+  --json           Emit zams.result/2 with located segment checks",
+            crate::help::EMIR_SENS
         )?;
         return Ok(ExitCode::SUCCESS);
     };
@@ -1190,20 +1239,28 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
         return Err("--peak-basis requires refined".into());
     }
     flags.insert("--spef".into(), String::new());
+    sens::options(&mut flags)?;
     let heating = SelfHeating::parse(&flags)?;
     let workers = crate::analysis::threads(&flags)?.min(20);
     crate::outcome::phase(crate::Exit::Input);
     let mut unresolved = 0;
     let result = analyze(&flags, workers, &mut unresolved, heating);
-    let (status, payload) = result.unwrap_or_else(|e| {
-        crate::outcome::report().record_error(e.as_ref());
-        (
-            Status::Unknown,
-            format!(r#"{{"reason":{}}}"#, quoted(&e.to_string())),
-        )
-    });
-    let report =
-        crate::deterministic_report("zams.emir/1", "emir", None, workers, status, &payload)?;
+    let (status, payload) = if flags.contains_key("--sens") {
+        result?
+    } else {
+        result.unwrap_or_else(|e| {
+            crate::outcome::report().record_error(e.as_ref());
+            (
+                Status::Unknown,
+                format!(r#"{{"reason":{}}}"#, quoted(&e.to_string())),
+            )
+        })
+    };
+    let report = if flags.contains_key("--sens") && !crate::outcome::json() {
+        format!("EM/IR checks {}\n{payload}", status.label())
+    } else {
+        crate::deterministic_report("zams.emir/1", "emir", None, workers, status, &payload)?
+    };
     writeln!(crate::outcome::stdout(), "{report}")?;
     let mut aggregate = crate::outcome::Check::new(
         "emir",

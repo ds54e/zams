@@ -1,6 +1,13 @@
 //! Top-level command help and spelling suggestions.
 use std::fmt::Write;
 
+pub(crate) const EMIR_SENS: &str =
+    "  --sens           Rank original wires by adjoint impact on worst IR drop and peak |I|
+                   Linear RC from DC, no jumps. Use method=trbdf2 for interior peaks.
+                   With --self-heating, include the hottest steady or transient rise.
+                   --threads schedules independent adjoints, one worker per solve.
+  --thermal-sens   Shorthand for --self-heating --sens (also supports direct grids)";
+
 pub(crate) const RAW_ASCII_HELP: &str =
     "  --raw-ascii           Write ASCII Values instead of the default binary data. Requires --raw-out.";
 

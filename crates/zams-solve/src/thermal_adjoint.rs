@@ -663,7 +663,19 @@ impl ThermalSolution<'_> {
         }
         p
     }
+}
 
+// The thermal network and its factored stages also support prescribed
+// Joule loads. Those stages have no MOS rows and return the adjoints of
+// the heat injections to the electrical solve.
+struct ReverseTape<'a> {
+    tape: &'a [Stage],
+    devices: &'a [PowerStage],
+    r_th: &'a [ThermalEdge],
+    c_th: &'a [ThermalEdge],
+}
+
+impl ReverseTape<'_> {
     // Subtract lambda^T d(GT - P). The TR left endpoint also needs
     // this flow's state derivative in its adjoint right-hand side.
     fn pull_heat(
@@ -676,7 +688,7 @@ impl ThermalSolution<'_> {
         let stage = &self.tape[k];
         let n = stage.devices.len();
         for (i, b) in stage.devices.iter().enumerate() {
-            let j = self.spec.devices[i].junction;
+            let j = self.devices[i].junction;
             for &(p, _, d) in &b.parameters {
                 *gradient.entry(p).or_default() -= lambda[j] * d.heat;
             }
@@ -685,7 +697,7 @@ impl ThermalSolution<'_> {
                 r[n + j] -= lambda[j] * b.dt.heat;
             }
         }
-        for (i, &r) in self.spec.r_th.iter().enumerate() {
+        for (i, &r) in self.r_th.iter().enumerate() {
             let weight = r.drop(lambda) / r.value;
             *gradient.entry(Parameter::RTh(i)).or_default() +=
                 weight * (r.drop(&stage.sample.delta_t) / r.value);
@@ -695,6 +707,62 @@ impl ThermalSolution<'_> {
         }
     }
 
+    fn sweep(
+        &self,
+        seed: Vec<f64>,
+        gradient: &mut Gradient,
+        mut power_seed: impl FnMut(usize, &[f64]),
+    ) -> Result<usize> {
+        let dim = seed.len();
+        let n = self.devices.len();
+        let end = self.tape.len() - 1;
+        let mut rhs = vec![vec![0.; dim]; end];
+        rhs.push(seed);
+        let mut work = vec![0.; dim];
+        let mut solves = 0;
+        for k in (0..=end).rev() {
+            let stage = &self.tape[k];
+            let mut lambda = rhs.pop().unwrap();
+            stage.lu.solve_transpose(&mut lambda, &mut work);
+            solves += 1;
+            if !all_finite(&lambda) {
+                return Err(error("non-finite coupled adjoint"));
+            }
+            for (b, &l) in stage.devices.iter().zip(&lambda) {
+                for &(p, _, d) in &b.parameters {
+                    *gradient.entry(p).or_default() -= l * d.kcl;
+                }
+            }
+            let thermal = &lambda[n..];
+            if let Rule::Hold(parent) = stage.rule {
+                if let Some(p) = parent {
+                    for (dst, l) in rhs[p][n..].iter_mut().zip(thermal) {
+                        *dst += l;
+                    }
+                }
+                continue;
+            }
+            power_seed(k, thermal);
+            self.pull_heat(k, thermal, gradient, None);
+            if let Rule::Tr { left, .. } = stage.rule {
+                self.pull_heat(left, thermal, gradient, Some(&mut rhs[left]));
+            }
+            for (i, &c) in self.c_th.iter().enumerate() {
+                let l = c.drop(thermal);
+                *gradient.entry(Parameter::CTh(i)).or_default() -= l * c.drop(&stage.rate);
+                for (p, weight) in stage.rule.history() {
+                    c.inject(&mut rhs[p][n..], weight * c.value * l);
+                }
+            }
+        }
+        if gradient.values().any(|g| !g.is_finite()) {
+            return Err(error("non-finite electro-thermal gradient"));
+        }
+        Ok(solves)
+    }
+}
+
+impl ThermalSolution<'_> {
     // J_k^T lambda_k = g_xk - sum_{l>k} (dF_l/dx_k)^T lambda_l
     // dg/dp = g_p - sum_k lambda_k^T dF_k/dp.
     fn reverse(&self, metric: Metric, parameters: &Gradient) -> Result<(f64, Gradient, usize)> {
@@ -730,47 +798,13 @@ impl ThermalSolution<'_> {
                 target.sample.delta_t[axis - n]
             }
         };
-        let mut rhs = vec![vec![0.; dim]; end];
-        rhs.push(seed);
-        let mut work = vec![0.; dim];
-        let mut solves = 0;
-        for k in (0..=end).rev() {
-            let stage = &self.tape[k];
-            let mut lambda = rhs.pop().unwrap();
-            stage.lu.solve_transpose(&mut lambda, &mut work);
-            solves += 1;
-            if !all_finite(&lambda) {
-                return Err(error("non-finite coupled adjoint"));
-            }
-            for (b, &l) in stage.devices.iter().zip(&lambda) {
-                for &(p, _, d) in &b.parameters {
-                    *gradient.entry(p).or_default() -= l * d.kcl;
-                }
-            }
-            let thermal = &lambda[n..];
-            if let Rule::Hold(parent) = stage.rule {
-                if let Some(p) = parent {
-                    for (dst, l) in rhs[p][n..].iter_mut().zip(thermal) {
-                        *dst += l;
-                    }
-                }
-                continue;
-            }
-            self.pull_heat(k, thermal, &mut gradient, None);
-            if let Rule::Tr { left, .. } = stage.rule {
-                self.pull_heat(left, thermal, &mut gradient, Some(&mut rhs[left]));
-            }
-            for (i, &c) in self.spec.c_th.iter().enumerate() {
-                let l = c.drop(thermal);
-                *gradient.entry(Parameter::CTh(i)).or_default() -= l * c.drop(&stage.rate);
-                for (p, weight) in stage.rule.history() {
-                    c.inject(&mut rhs[p][n..], weight * c.value * l);
-                }
-            }
+        let solves = ReverseTape {
+            tape: &self.tape[..=end],
+            devices: &self.spec.devices,
+            r_th: &self.spec.r_th,
+            c_th: &self.spec.c_th,
         }
-        if gradient.values().any(|g| !g.is_finite()) {
-            return Err(error("non-finite electro-thermal gradient"));
-        }
+        .sweep(seed, &mut gradient, |_, _| {})?;
         Ok((value, gradient, solves))
     }
 
@@ -921,6 +955,164 @@ impl ThermalSolution<'_> {
         }
         portable_sha::hex(&portable_sha::sha256_bytes(&bytes))
     }
+}
+
+/// Pullback of a wire rise to the shunt, cold wire resistance at fixed
+/// current, and each signed electrical sample. The latter must be composed
+/// with the electrical adjoint to include current redistribution.
+pub struct JouleGradient {
+    pub rise: f64,
+    pub peak_time: Option<f64>,
+    pub r_th: f64,
+    pub r0: f64,
+    pub current: Vec<f64>,
+}
+
+/// One independent wire-to-ambient branch of the EM/IR heating model.
+/// With zero capacity use the steady full-window mean square. Otherwise
+/// differentiate the highest backward Euler endpoint starting from ambient.
+/// Samples are (seconds, amperes), including DC at zero.
+pub fn joule_adjoint(
+    samples: &[(f64, f64)],
+    r0: f64,
+    tcr: f64,
+    r_th: f64,
+    c_th: f64,
+) -> Result<JouleGradient> {
+    if samples.is_empty()
+        || samples[0].0 != 0.
+        || !positive(r0)
+        || !positive(r_th)
+        || !tcr.is_finite()
+        || tcr < 0.
+        || !c_th.is_finite()
+        || c_th < 0.
+        || samples
+            .iter()
+            .any(|&(t, i)| !t.is_finite() || !i.is_finite())
+        || samples.windows(2).any(|s| s[0].0 >= s[1].0)
+        || c_th > 0. && samples.len() < 2
+    {
+        return Err(error("invalid Joule adjoint samples or thermal parameters"));
+    }
+    let edge = |value| ThermalEdge {
+        a: 0,
+        b: None,
+        value,
+    };
+    let duration = samples[samples.len() - 1].0;
+    let transient = c_th > 0.;
+    let mut tape = Vec::new();
+    let mut peak = 0;
+    let mut previous = 0.;
+    let mut advance = |time, rule: Rule, square: f64| -> Result<()> {
+        // (G + C/h - alpha_R R0 <I²>) T = R0 <I²> + C/h T_prev
+        let history = c_th * rule.alpha();
+        let power = square * r0;
+        let mut jac = Matrix::new(1);
+        let (pivot, rise) = if matches!(rule, Rule::Hold(_)) {
+            (1., 0.)
+        } else {
+            let pivot = r_th.recip() + history - tcr * power;
+            (pivot, (power + history * previous) / pivot)
+        };
+        if !positive(pivot) || !rise.is_finite() || rise < 0. {
+            return Err(error("thermal runaway or non-finite Joule adjoint"));
+        }
+        jac.add(0, 0, pivot);
+        let stage = Stage {
+            sample: Sample {
+                time,
+                delta_t: vec![rise],
+                power: vec![power * (1. + tcr * rise)],
+                i_load: vec![],
+                v_out: vec![],
+            },
+            rule,
+            lu: adjoint::factor(&jac)?.into_stored(),
+            devices: vec![],
+            flow: vec![],
+            rate: vec![rule.alpha() * (rise - previous)],
+        };
+        previous = rise;
+        tape.push(stage);
+        if rise > tape[peak].sample.delta_t[0] {
+            peak = tape.len() - 1;
+        }
+        Ok(())
+    };
+    let mut mean = 0.;
+    let mut tail = 0.;
+    if transient {
+        advance(0., Rule::Hold(None), 0.)?;
+    }
+    for (left, pair) in samples.windows(2).enumerate() {
+        let [(t, a), (end, b)] = [pair[0], pair[1]];
+        let dt = end - t;
+        let q = 0.5 * (a * a + b * b);
+        if transient {
+            advance(
+                end,
+                Rule::Euler {
+                    left,
+                    alpha: dt.recip(),
+                },
+                q,
+            )?;
+        } else {
+            (mean, tail) = crate::linear::two_sum(mean, (dt / duration) * q + tail);
+        }
+    }
+    if !transient {
+        if samples.len() == 1 {
+            mean = samples[0].1 * samples[0].1;
+        }
+        advance(0., Rule::Dc, mean)?;
+    }
+    let mut current = vec![0.; samples.len()];
+    let mut direct = 0.;
+    let mut gradient = Gradient::new();
+    ReverseTape {
+        tape: &tape[..=peak],
+        devices: &[],
+        r_th: &[edge(r_th)],
+        c_th: &[edge(c_th)],
+    }
+    .sweep(vec![1.], &mut gradient, |k, lambda| {
+        let sample = &tape[k].sample;
+        direct += lambda[0] * sample.power[0] / r0;
+        let scale = lambda[0] * r0 * (1. + tcr * sample.delta_t[0]);
+        if samples.len() == 1 {
+            current[0] = 2. * scale * samples[0].1;
+        } else {
+            let intervals = if transient {
+                k - 1..k
+            } else {
+                0..samples.len() - 1
+            };
+            for i in intervals {
+                let (t, a) = samples[i];
+                let (end, b) = samples[i + 1];
+                let weight = if transient {
+                    scale
+                } else {
+                    scale * ((end - t) / duration)
+                };
+                current[i] += weight * a;
+                current[i + 1] += weight * b;
+            }
+        }
+    })?;
+    if !direct.is_finite() || !all_finite(&current) || !gradient.contains_key(&Parameter::RTh(0)) {
+        return Err(error("undefined or non-finite Joule gradient"));
+    }
+    Ok(JouleGradient {
+        rise: tape[peak].sample.delta_t[0],
+        peak_time: transient.then_some(tape[peak].sample.time),
+        r_th: gradient[&Parameter::RTh(0)],
+        r0: direct,
+        current,
+    })
 }
 
 #[cfg(test)]

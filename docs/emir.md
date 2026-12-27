@@ -64,6 +64,23 @@ With complete limits, `--peak-basis refined` grades average and RMS integrated o
 
 Add `--self-heating` to `--solver amg` to model resistance feedback from the wire current history. Set `--tcr` in 1/K and `--rth-ambient` in K/W. The default `--max-delta-t 10` limits both steady and peak transient temperature rise to 10 K. With `--json`, inspect `summary.self_heating` for both maxima and the zero-based indices of violating segments. Run `--thermal-audit` separately with `auto` or `direct`.
 
+## Rank wires by hotspot sensitivity
+
+Use the opening example without the one-way heating options.
+
+```sh
+zams emir supply.sp --spef supply.spef --pad vdd --limits metal.toml --sens
+zams emir supply.sp --spef supply.spef --pad vdd --limits metal.toml --self-heating --sens --json
+```
+
+`--sens` prints up to ten wires per objective. With `--json`, read all wires under `summary.sensitivities`. The `ir_drop` objective measures the largest absolute voltage difference from the pad to a wire terminal, including changes in pad voltage. The `em` objective measures the largest absolute segment current. Its `d_i_seg_a_per_ohm` retains the orientation of the original segment at the peak. The existing limit checks still determine the exit code, including exit 5 for unresolved DC checks.
+
+Each list ranks wires by decreasing magnitude of `fractional_impact`, the signed derivative times the wire resistance. A positive value means lowering resistance helps. For a small 1% resistance reduction, multiply the impact by −0.01 to estimate the change. Width derivatives per metre assume resistance varies inversely with width and are null when width is unavailable. At ties the report uses the first active segment in extraction order, then terminal and time. Its gradient describes that active choice.
+
+`--thermal-sens` is short for `--self-heating --sens`. Both direct and AMG grids can use this combination. The `temperature` objective selects the hotter of the steady and transient rises. Its electrical derivatives include current redistribution and resistance feedback. The shared `--rth-ambient` derivative is `d_t_max_d_rth_w` in K/(K/W). Only the active wire's independent shunt contributes. For the opening example, the drop derivative is 0.001 V/Ω and the rise is about 0.001 K at the default 100 K/W.
+
+Use unreduced linear RC grids with independent sources, starting at DC without jumps or initial conditions. The adjoint holds accepted times fixed. Use `.option method=trbdf2` for peaks inside a step. Each solve uses one worker and `--threads` schedules independent adjoint outputs. Run native device audits and one-way heating estimates separately.
+
 ## DC thermal audit
 
 ```sh
