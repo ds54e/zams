@@ -149,7 +149,7 @@ unsafe fn config<'a, T>(p: *const T) -> Result<&'a T> {
 
 // SAFETY: p points to n initialized, contiguous elements throughout the call.
 // The bound is applied before constructing any slice or allocating storage.
-unsafe fn array<'a, T>(p: *const T, n: usize, max: usize) -> Result<&'a [T]> {
+pub(crate) unsafe fn array<'a, T>(p: *const T, n: usize, max: usize) -> Result<&'a [T]> {
     if n == 0 {
         return Ok(&[]);
     }

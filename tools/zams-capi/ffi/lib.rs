@@ -95,7 +95,7 @@ fn valid<T>(p: *const T) -> bool {
 }
 
 // SAFETY: a non-null name must be readable through the terminating byte.
-unsafe fn string<'a>(p: *const c_char) -> Result<&'a str, Error> {
+pub(super) unsafe fn string<'a>(p: *const c_char) -> Result<&'a str, Error> {
     if !p.is_null() {
         // SAFETY: borrowed only for this call under the C string contract.
         if let Ok(s) = unsafe { CStr::from_ptr(p) }.to_str() {
@@ -136,7 +136,7 @@ impl ZamsSession {
 }
 
 impl ZamsResult {
-    fn register(self) -> crate::Result<*mut Self> {
+    pub(super) fn register(self) -> crate::Result<*mut Self> {
         RESULTS.insert(self).map(ptr::without_provenance_mut)
     }
 
@@ -144,7 +144,7 @@ impl ZamsResult {
         Self::from_columns(session.eval(kind, verify_cold)?, None)
     }
 
-    fn from_columns(
+    pub(super) fn from_columns(
         columns: Vec<(String, Vec<f64>)>,
         report: Option<String>,
     ) -> Result<Self, Error> {
@@ -299,7 +299,7 @@ pub unsafe extern "C" fn zams_session_set_temp(p: *mut ZamsSession, temp_c: f64)
 
 // SAFETY: supply a disjoint writable handle slot or null. Both opaque
 // pointer handles and snapshot IDs have an invalid zero default.
-unsafe fn session_output<T: Default>(
+pub(super) unsafe fn session_output<T: Default>(
     p: *const ZamsSession,
     out: *mut T,
     run: impl FnOnce(&Session) -> crate::Result<T>,
@@ -322,18 +322,27 @@ unsafe fn session_output<T: Default>(
 
 macro_rules! run {
     ($name:ident, $kind:ident) => {
+        run!($name, |s| ZamsResult::new(s, AnalysisKind::$kind, false));
+    };
+    ($name:ident, |$s:ident $(, $arg:ident: $ty:ty)*| $result:expr) => {
         /// # Safety
-        /// Supply an exclusive session and a disjoint writable output slot, or nulls.
+        /// Supply a serialized session, readable inputs as specified in zams.h
+        /// and a disjoint writable output slot, or nulls.
         #[no_mangle]
-        pub unsafe extern "C" fn $name(p: *mut ZamsSession, out: *mut *mut ZamsResult) -> i32 {
+        pub unsafe extern "C" fn $name(
+            p: *mut $crate::ffi::ZamsSession,
+            $($arg: $ty,)*
+            out: *mut *mut $crate::ffi::ZamsResult,
+        ) -> i32 {
+            // SAFETY: session_output checks the handle and output slot. All
+            // input borrows end before the owned result is registered.
             unsafe {
-                session_output(p, out, |s| {
-                    ZamsResult::new(s, AnalysisKind::$kind, false)?.register()
-                })
+                $crate::ffi::session_output(p, out, |$s| ($result)?.register())
             }
         }
     };
 }
+pub(super) use run;
 
 run!(zams_session_run_op, Op);
 run!(zams_session_run_dc, Dc);
@@ -460,3 +469,4 @@ pub(crate) fn builtin_builder(
 
 #[path = "analysis.rs"]
 mod analysis;
+pub(super) use analysis::array;

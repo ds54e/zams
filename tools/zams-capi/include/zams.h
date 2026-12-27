@@ -135,6 +135,16 @@ int32_t zams_session_patch_params(ZamsSession *session, const ZamsEdit *edits, s
 int32_t zams_session_eval(ZamsSession *session, uint32_t analysis, uint32_t verify_cold,
                           const ZamsNoise *noise, ZamsResult **out);
 
+/* One DC adjoint at the current operating point. Pass a node, "v(node)"
+ * or "v(node,ref)" and up to 1024 unique case-insensitive parameter names.
+ * NULL, 0 selects every flattened solver parameter in declaration order.
+ * An explicit list also accepts supported root .param bindings (see README).
+ * Results use the requested spelling and order. Each named vector contains
+ * [nominal parameter value, dV/dp, (p/V)*dV/dp]. At V=0 the normalized
+ * entry is absent (length 2). Release with zams_result_free. */
+int32_t zams_session_op_sens(ZamsSession *session, const char *probe,
+                             const char *const *params, size_t count, ZamsResult **out);
+
 /* Session ownership and error rules above apply here too. Supply a
  * self-contained .tran deck. Results include accepted time_s and all
  * named voltages plus a JSON report. Noise is optional except on the

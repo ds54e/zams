@@ -164,6 +164,79 @@ or task iterator raises `RuntimeError` immediately.
 uses 1–20 threads. Only `isolation="thread"` is available. Process isolation
 over `zams rpc --stdio` is deferred to V13-3b.
 
+## Sweep one analysis over parameter sets
+
+`pool.sweep_params(param_sets, analysis="op", verify_cold=False)` takes an
+iterable of nonempty parameter mappings. It returns a list of `ZamsResult`
+plots in input order. The shortcuts are `sweep_op`, `sweep_dc`, `sweep_ac`,
+`sweep_tran`, `sweep_sp` and `sweep_noise`. Each takes the same mappings and
+verification flag. Use `run_sweep` for mixed analyses and indexed task results.
+
+```python
+from pyzams import ZamsSessionPool
+
+divider = """Divider
+.param top=1k bottom=2k
+V1 in 0 1
+R1 in out {top}
+R2 out 0 {bottom}
+.save v(out)
+.end
+"""
+points = [{"top": 1000 + i * 10} for i in range(64)]
+with ZamsSessionPool(divider, workers=2, threads_per_worker=2) as pool:
+    plots = pool.sweep_op(points, verify_cold=True)
+print([plot.vector("v(out)")[0] for plot in plots])
+```
+
+Each mapping is copied before the iterator advances. All keys are literal
+parameter names, including `analysis` and `params`. Use `temp` for temperature.
+Workers call libzams through ctypes with the GIL released. Each point commits
+one atomic patch on a clean clone and releases the clone on success or error.
+Only cold verification reparses the deck. A failed patch or solve raises
+`ZamsError` with the zero-based point index and the original status. Outstanding
+work drains before the exception reaches the caller. The same pool can be
+used again. The submission limit and re-entry guard also apply to these calls.
+
+## Operating point sensitivities
+
+One DC adjoint computes the signed derivatives of a node voltage at the
+current session settings. Pass a node name, `v(node)` or `v(node,ref)`.
+The probe need not appear in `.save`. For the divider above, setting equal
+resistors gives 0.5 V and a normalized top-resistor sensitivity of −0.5.
+
+```python
+from pyzams import ZamsSession
+
+with ZamsSession() as session:
+    session.source_text(divider)
+    session.patch_param("top", 2000)
+    rows = session.op_sens("v(out)", params=["top", "bottom", "v1.dc"])
+print(rows["top"])  # nominal, sensitivity and normalized
+```
+
+Omit `params` to get all flattened solver axes in card order, such as `r1`,
+`v1.dc`, `m1.w` and `m1.l`. MOS1 dimensions use metres. An explicit sequence
+of 1–1024 distinct case-insensitive names preserves request spelling and
+order. A root parameter takes precedence over a same-named element in an
+explicit selection. The result is a detached dictionary. Each entry gives
+the nominal parameter value, `sensitivity` in volts per parameter unit, and
+`normalized` equal to `p * sensitivity / V` or `None` at zero volts.
+
+Use one deck point without `.sp` or `.noise`. A `.dc` card can be present.
+The derivative is taken at the nominal bias with current edits applied.
+On flat decks, explicit root parameters can drive plain R/C/L values,
+independent DC sources, E/G gains and MOS1 W/L. Group expressions containing
+spaces and use arithmetic with `+`, `-`, `*` and `/`. The chain rule sums
+all uses. Unsupported mappings, including use in another parameter definition,
+model cards, temperature derivatives and subcircuit bindings, fail the entire
+request. Flattened axes remain available independently of this mapping.
+
+In C, call `zams_session_op_sens` with a counted name array or `NULL, 0` for
+all flattened axes. Each result vector is named for one parameter and holds
+the same three numbers in order. A zero probe voltage gives two numbers.
+Keep the result alive while using any views and call `zams_result_free` once.
+
 ## Frequency-domain ports and noise
 
 - `session.sp()` runs a single `.sp` card. Read `frequency_hz` and pairs such
@@ -298,8 +371,12 @@ panics at the ABI boundary. Foreign callbacks must signal failure by return
 code and must never unwind through C.
 
 The [C99 smoke test](tests/smoke.c) checks borrow lifetimes. The
-[analysis tests](tests/analyses.c) and [RF tests](tests/rf_pool.c) exercise
-the ABI and clone isolation. Run the tests from
+[analysis tests](tests/analyses.c), [RF tests](tests/rf_pool.c) and
+[adjoint tests](tests/op_sens.c) exercise the ABI and clone isolation.
+The [Python certification tests](../../python/test_batch_sens.py) compare
+every output bit across 64 points and the 1×4, 2×2 and 4×1 worker splits on
+hosts with four CPUs. They check MOS1 derivatives against central differences
+with relative step `1e-5` and relative error limit `1e-6`. Run the tests from
 the root with the environment above. Only reference comparisons use the CLI.
 
 ```sh

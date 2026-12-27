@@ -142,6 +142,8 @@ def _load():
         bind("session_eval", status, handle, _u32, _u32, noise, out)
         bind("session_patch_param", status, handle, text, _f64)
         bind("session_patch_params", status, handle, _ct.POINTER(_Edit), size)
+    if hasattr(lib, "zams_session_op_sens"):
+        bind("session_op_sens", status, handle, text, _ct.POINTER(text), size, out)
     bind("result_json", text, handle)
     bind("session_run_tran_noise", status, handle, noise, out)
     bind("session_run_watch", status, handle, watch, noise, out)
@@ -358,6 +360,29 @@ class ZamsSession(_Owner):
     def run_op(self, *, verify_cold=False):
         return self.eval("op", verify_cold=verify_cold)
 
+    def op_sens(self, probe, params=None):
+        """Return signed OP derivatives in request order, or all flattened axes.
+
+        Use a node name, v(node) or v(node,ref). Each entry holds the nominal
+        parameter, dV/dp and (p/V)*dV/dp (None when V is zero).
+        """
+        names = None
+        if params is not None:
+            keys = _bounded(params, 1024)
+            if not keys:
+                raise ZamsError(ZAMS_E_INVALID_ARG, "expected at least one parameter")
+            names = (_text * len(keys))(*map(_string, keys))
+        result = self._run(_extension("op_sens"), _string(probe), names,
+                           0 if names is None else len(names))
+        rows = {}
+        for name in result.names:
+            values = tuple(map(float, result.vector(name)))
+            if len(values) not in (2, 3) or not all(map(_math.isfinite, values)):
+                raise ZamsError(ZAMS_E_SOLVE, "invalid OP sensitivity result")
+            rows[name] = {"nominal": values[0], "sensitivity": values[1],
+                          "normalized": values[2] if len(values) == 3 else None}
+        return rows
+
     def run_dc(self, *, verify_cold=False):
         return self.eval("dc", verify_cold=verify_cold)
 
@@ -563,6 +588,61 @@ class ZamsSessionPool:
     def run_sweep(self, tasks, analysis="op") -> _typing.List[ZamsTaskResult[ZamsResult]]:
         """Run ZamsTask objects or mappings of params, temp and analysis in order."""
         return self._collect(None, tasks, analysis)
+
+    def sweep_params(self, param_sets, analysis="op", *, verify_cold=False) -> _typing.List[ZamsResult]:
+        """Run absolute parameter mappings and return independent plots in input order.
+
+        Each point uses an isolated clone of the original deck. Parameter
+        names are literal, including temp in Celsius. Cold checking is additive
+        to the pool setting. Errors abort the batch after outstanding work drains.
+        """
+        if not isinstance(analysis, str) or analysis not in _ANALYSES:
+            raise ValueError(f"unknown analysis {analysis!r}")
+        _flag(verify_cold)
+        patch = _extension("patch_params")
+
+        def points():
+            # Snapshot keys and numeric values before advancing a generator
+            # that may reuse the same mapping for its next point.
+            for index, params in enumerate(param_sets):
+                try:
+                    edits = _edits(params)
+                    if not edits:
+                        raise ZamsError(ZAMS_E_INVALID_ARG, "empty parameter set")
+                except ZamsError as exc:
+                    raise ZamsError(exc.status, f"point {index}: {exc}") from exc
+                yield index, edits
+
+        def run(session, point):
+            index, edits = point
+            # _PoolWorker gives callbacks a clean session and replaces it on
+            # next use. Release it here even if patching or solving fails.
+            with session:
+                try:
+                    session._call(patch, edits, len(edits))
+                    return session.eval(analysis, verify_cold=verify_cold)
+                except ZamsError as exc:
+                    raise ZamsError(exc.status, f"point {index}: {exc}") from exc
+
+        return [row.result for row in self.map(run, points())]
+
+    def sweep_op(self, param_sets, *, verify_cold=False):
+        return self.sweep_params(param_sets, "op", verify_cold=verify_cold)
+
+    def sweep_dc(self, param_sets, *, verify_cold=False):
+        return self.sweep_params(param_sets, "dc", verify_cold=verify_cold)
+
+    def sweep_ac(self, param_sets, *, verify_cold=False):
+        return self.sweep_params(param_sets, "ac", verify_cold=verify_cold)
+
+    def sweep_tran(self, param_sets, *, verify_cold=False):
+        return self.sweep_params(param_sets, "tran", verify_cold=verify_cold)
+
+    def sweep_sp(self, param_sets, *, verify_cold=False):
+        return self.sweep_params(param_sets, "sp", verify_cold=verify_cold)
+
+    def sweep_noise(self, param_sets, *, verify_cold=False):
+        return self.sweep_params(param_sets, "noise", verify_cold=verify_cold)
 
     def map(self, func, iterable=None) -> _typing.List[ZamsTaskResult]:
         """Return ordered results for func(session, item), or pass tasks as in run_sweep."""

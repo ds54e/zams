@@ -4,7 +4,7 @@
 
 use crate::{
     ffi::builtin_builder,
-    invalid, plot,
+    invalid, plot, sensitivity,
     transient::{Input, Noise, Trace},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -479,6 +479,22 @@ impl Session {
             compare(AnalysisKind::Tran, &trace.columns, &cold.columns)?;
         }
         Ok(trace)
+    }
+
+    pub fn op_sens(&self, probe: &str, names: &[&str]) -> Result<Columns, Error> {
+        let deck = self.deck()?;
+        let Parsed::Solver { template, .. } = &deck.parsed else {
+            return Err(Error::Unsupported(
+                "OP sensitivity requires a deck without .sp or .noise".into(),
+            ));
+        };
+        if template.grid().point_count() != 1 {
+            return Err(Error::Unsupported(
+                "OP sensitivity requires a single deck point".into(),
+            ));
+        }
+        let bias = point(template, 0, &self.params)?;
+        sensitivity::op(&bias, &deck.source, self.workers, probe, names)
     }
 
     pub fn run(&self, kind: AnalysisKind) -> Result<Columns, Error> {

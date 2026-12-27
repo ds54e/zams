@@ -13,6 +13,7 @@
         zams_session_patch_params;
         zams_session_eval;
         zams_session_run_op;
+        zams_session_op_sens;
         zams_session_run_dc;
         zams_session_run_tran;
         zams_session_run_ac;
