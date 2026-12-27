@@ -863,6 +863,27 @@ impl std::ops::Deref for Circuit {
 }
 
 impl Circuit {
+    // Independent images must be owned by the arenas that will restore them.
+    // Expose only fresh evaluations of the immutable cards, never the live pool.
+    pub(crate) fn adjoint_osdi_cards(&self) -> impl Iterator<Item = Result<(OsdiArena, f64)>> + '_ {
+        self.core
+            .recipes
+            .iter()
+            .map(|(r, _)| Ok((r.build()?, self.core.gmin)))
+    }
+
+    pub(crate) fn adjoint_osdi_pairs(
+        &self,
+        p: &crate::adjoint::ScopedParam,
+    ) -> Result<(f64, [crate::osdi_adjoint::Pair; 2])> {
+        let s = self.mismatch_stencil::<true>(p)?;
+        let pairs = [
+            s.fine,
+            s.coarse.ok_or_else(|| error("missing coarse OSDI pair"))?,
+        ];
+        Ok((s.value, pairs.map(|p| (p.span, [p.plus, p.minus]))))
+    }
+
     // A trial may use multiple workspaces for the same arena pool. Invalidate
     // all cached samples when the time origin changes, even at identical bias.
     pub(crate) fn native_step_origin(&mut self, origin: Option<f64>) -> Result<()> {
@@ -11513,6 +11534,15 @@ mod qualification_tests;
 #[cfg(test)]
 #[path = "osdi/tral_tests.rs"]
 mod tral_tests;
+
+#[cfg(test)]
+impl CircuitBuilder {
+    pub(crate) fn mock_osdi_library(name: &str) -> Result<Arc<OsdiLibrary>> {
+        Ok(tests::delayed_resistor(name)?.libraries.loaded[0]
+            .library
+            .clone())
+    }
+}
 
 #[cfg(test)]
 mod tests {
