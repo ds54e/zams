@@ -69,6 +69,7 @@ pub mod fra;
 pub mod power_fsm;
 pub mod profiling;
 pub mod prove;
+pub mod pvt_opt;
 pub mod rosenbrock_w;
 pub mod sar_zoom;
 pub mod six_sigma_e2e;
