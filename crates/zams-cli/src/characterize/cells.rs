@@ -61,6 +61,7 @@ struct Cmos<'a> {
     b: &'a mut CircuitBuilder,
     vdd: Node,
     name: &'static str,
+    temp_c: Option<f64>,
 }
 
 impl Cmos<'_> {
@@ -83,6 +84,9 @@ impl Cmos<'_> {
             m.cgdo = 0.;
             m.cgso = 0.;
             self.b.capacitor(g, GROUND, strength * 0.4e-15);
+        }
+        if let Some(t) = self.temp_c {
+            m = m.at_temperature(t);
         }
         self.b.mos1(m);
     }
@@ -131,6 +135,10 @@ impl Cmos<'_> {
 }
 
 pub fn stamp(b: &mut CircuitBuilder, cell: Cell) {
+    stamp_at(b, cell, None)
+}
+
+pub fn stamp_at(b: &mut CircuitBuilder, cell: Cell, temp_c: Option<f64>) {
     let vdd = b.node("vdd");
     let y = b.node(cell.output());
     let mut pins: Vec<_> = cell.pins.iter().map(|p| b.node(p)).collect();
@@ -147,6 +155,7 @@ pub fn stamp(b: &mut CircuitBuilder, cell: Cell) {
         b,
         vdd,
         name: cell.name,
+        temp_c,
     };
     match cell.name {
         "INV" => m.inv(a, y),

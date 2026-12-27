@@ -1,7 +1,4 @@
-use super::{
-    cells::{self, Cell},
-    Result, Spec,
-};
+use super::{cells, Result, Spec};
 use crate::{
     deck::{load_deck, LoadedDeck},
     measure::{transient_step, Measure, Projection},
@@ -9,6 +6,46 @@ use crate::{
 use zams_solve::{
     linear::Backend, Circuit, CircuitBuilder, Config, Method, Simulator, Source, GROUND,
 };
+
+// A borrowed view keeps both the built-in pin contracts and elaborated
+// circuits alive for exactly the duration of a scoped sweep.
+#[derive(Clone, Copy)]
+pub(super) struct Target<'a> {
+    pub name: &'a str,
+    pub pins: &'a [&'a str],
+    pub output: &'a str,
+    pub function: &'a str,
+    pub truth: u64,
+    pub reference: Option<cells::Cell>,
+    pub deck: Option<&'a LoadedDeck>,
+}
+
+impl From<cells::Cell> for Target<'_> {
+    fn from(c: cells::Cell) -> Self {
+        let truth = (0..1 << c.pins.len()).fold(0, |t, i| t | (u64::from((c.logic)(i)) << i));
+        Self {
+            name: c.name,
+            pins: c.pins,
+            output: c.output(),
+            function: c.function,
+            truth,
+            reference: Some(c),
+            deck: None,
+        }
+    }
+}
+
+impl Target<'_> {
+    pub fn logic(self, mask: usize) -> bool {
+        self.truth & (1 << mask) != 0
+    }
+    pub fn sequential(self) -> bool {
+        self.reference.is_some_and(cells::Cell::sequential)
+    }
+    pub fn template(self) -> &'static str {
+        self.reference.map_or("", |c| c.name)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub enum Fixture {
@@ -19,7 +56,7 @@ pub enum Fixture {
 
 pub struct Bench<'a> {
     pub spec: &'a Spec,
-    pub cell: Cell,
+    pub(super) cell: Target<'a>,
     deck: Option<LoadedDeck>,
     pristine: Option<Circuit>,
     pub fallbacks: usize,
@@ -35,10 +72,11 @@ pub struct Trace {
 }
 
 impl<'a> Bench<'a> {
-    fn new(spec: &'a Spec, cell: Cell) -> Result<Self> {
+    fn new(spec: &'a Spec, cell: Target<'a>) -> Result<Self> {
         let deck = spec
             .deck
             .as_ref()
+            .filter(|_| cell.deck.is_none())
             .map(|p| load_deck(p, &Default::default()))
             .transpose()?;
         Ok(Self {
@@ -58,19 +96,24 @@ impl<'a> Bench<'a> {
         edge(self.spec, mid, ramp, v, rise)
     }
     fn builder(&self, v: f64, inputs: &[Source], fixture: Fixture) -> Result<CircuitBuilder> {
-        let mut b = if let Some(d) = &self.deck {
+        let mut b = if let Some(d) = self.cell.deck.or(self.deck.as_ref()) {
             d.builder()?
         } else {
             let mut b = CircuitBuilder::new();
-            cells::stamp(&mut b, self.cell);
+            let reference = self.cell.reference.ok_or("missing subcircuit deck")?;
+            if let Some(corner) = &self.spec.corner {
+                cells::stamp_at(&mut b, reference, Some(corner.temp_c));
+            } else {
+                cells::stamp(&mut b, reference);
+            }
             b
         };
         let node = |b: &CircuitBuilder, p: &str| {
-            b.existing_node(p)
+            b.existing_node(&p.to_ascii_lowercase())
                 .ok_or_else(|| format!("missing cell terminal {p}"))
         };
         let supply = node(&b, "vdd")?;
-        let y = node(&b, self.cell.output())?;
+        let y = node(&b, self.cell.output)?;
         b.named_voltage("vrail", supply, GROUND, Source::Dc(v), Default::default())?;
         for (i, (pin, s)) in self.cell.pins.iter().zip(inputs).enumerate() {
             let n = node(&b, pin)?;
@@ -82,7 +125,7 @@ impl<'a> Bench<'a> {
                 Default::default(),
             )?;
         }
-        if self.cell.name == "PAD" {
+        if self.cell.template() == "PAD" {
             b.capacitor(y, GROUND, self.spec.comp);
         }
         match fixture {
@@ -130,7 +173,7 @@ impl<'a> Bench<'a> {
         let config = Config {
             backend: Backend::Sparse,
             reduced_newton: true,
-            method: if matches!(self.cell.name, "DFF" | "PAD") {
+            method: if matches!(self.cell.template(), "DFF" | "PAD") {
                 Method::Gear2
             } else {
                 Method::TrBdf2
@@ -158,13 +201,13 @@ impl<'a> Bench<'a> {
             step,
             pin,
         } = window;
-        let y = c.node(self.cell.output()).unwrap();
+        let y = c.node(&self.cell.output.to_ascii_lowercase()).unwrap();
         let meter = c.branch("vmeter");
         let [_, energy, _] = Measure::rail_window("rail", "vdd", "0", "vrail", energy_from, stop);
         let charge = |a, b| {
             let [q, _, _] = Measure::rail_window(
                 "gate",
-                self.cell.pins[pin],
+                &self.cell.pins[pin].to_ascii_lowercase(),
                 "0",
                 &format!("vpin{pin}"),
                 a,
@@ -245,12 +288,13 @@ impl Window {
 
 // One topology per queue, with each bench confined to its worker for the
 // lifetime of the queue. Restore submission order even on a failed solve.
-pub fn sweep<T: Sync, U: Send>(
+pub(super) fn sweep<'a, T: Sync, U: Send>(
     spec: &Spec,
-    cell: Cell,
+    cell: impl Into<Target<'a>>,
     jobs: &[T],
     solve: impl Fn(&mut Bench, &T) -> Result<U> + Sync,
 ) -> Result<(Vec<U>, usize)> {
+    let cell = cell.into();
     sweep_with(
         spec,
         cell.name,
