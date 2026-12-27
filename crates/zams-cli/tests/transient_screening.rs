@@ -86,6 +86,7 @@ fn verify(src: &str, stop: f64, expected: [&str; 2]) -> Fixture {
     let report = run("1");
     assert_eq!(report, run("4"));
     let manifest = cross_check(&f, stop, expected);
+    check_primitive_work(&manifest);
     let params = manifest["parameters"].array();
     let table = parse(&report);
     let rows = table["rows"].array();
@@ -106,6 +107,15 @@ fn verify(src: &str, stop: f64, expected: [&str; 2]) -> Fixture {
         );
     }
     f
+}
+
+fn check_primitive_work(manifest: &Json) {
+    assert_eq!(manifest["axes"].string(), "primitive");
+    let steps = manifest["forward_steps"].number();
+    let stages = manifest["reverse_stages"].number();
+    assert!(steps > 1.);
+    assert_eq!(stages, steps);
+    assert_eq!(manifest["reverse_passes"].number(), stages / steps);
 }
 
 fn cross_check(f: &Fixture, stop: f64, expected: [&str; 2]) -> Json {
@@ -173,6 +183,95 @@ fn normalized_rc_ranking_and_independent_fd() {
 }
 
 #[test]
+fn top_k_without_export_keeps_fixed_switch_support() {
+    let f = Fixture::new(
+        "* closed switch\nV1 in 0 2\nS1 in out in 0 sw1\nR1 out 0 1\n.model sw1 sw(ron=1 vt=.5)\n.sens v(out)\n.tran 1n 10n\n.end",
+    );
+    let ranked = f.run(
+        &["sens", "test.sp", "--analysis", "tran", "--top-k", "1"],
+        0,
+    );
+    assert_eq!(ranked.lines().nth(1), Some(r#""v1.dc",2,0.5"#));
+}
+
+#[test]
+fn pulse_drives_an_rlc_network_with_ground_aliases() {
+    let src = RC
+        .replace(
+            "0 PWL(0 0 2n 1)",
+            "Gnd PULSE(0 1 200p 150p 120p 1200p 2500p)",
+        )
+        .replace("R1 in", "L1 in pre 100n\nR1 pre");
+    let f = verify(&src, 2e-9, ["c2", "r1"]);
+    let nominal = fs::read_to_string(f.0.join("1").join(FILES[0])).unwrap();
+    assert!(nominal.contains("vin in 0 pulse("));
+    assert!(!nominal.contains("gnd"));
+}
+
+#[test]
+fn gear_sinusoid_perturbs_only_the_offset() {
+    let src = RC
+        .replace("PWL(0 0 2n 1)", "SIN(.8 .4 150meg 200p 1meg 30)")
+        .replace("method=trap", "method=gear");
+    let f = verify(&src, 2e-9, ["vin.offset", "c2"]);
+    let read = |file: &str| fs::read_to_string(f.0.join("1").join(file)).unwrap();
+    let nominal = read(FILES[0]);
+    assert!(nominal.contains(".options method=gear"));
+    for (file, offset) in [(FILES[1], 0.808), (FILES[2], 0.792)] {
+        assert_eq!(
+            read(file),
+            nominal.replace("sin(8e-1 ", &format!("sin({offset:e} "))
+        );
+    }
+}
+
+#[test]
+fn backward_euler_exports_first_order_gear() {
+    let src = RC
+        .replace(
+            "method=trap reltol=1e-8 vntol=1e-12",
+            "method=be maxord=2 reltol=1e-5 vntol=1e-8",
+        )
+        .replace(".tran 2p", ".tran .5p");
+    let f = verify(&src, 2e-9, ["c2", "r2"]);
+    let nominal = fs::read_to_string(f.0.join("1").join(FILES[0])).unwrap();
+    assert!(nominal.contains(".options method=gear maxord=1\n"));
+    assert_eq!(nominal.matches("maxord=").count(), 1);
+}
+
+#[test]
+fn mos1_temperature_geometry_junctions_and_series_resistances() {
+    let src = "* NMOS with explicit temperature and diffusion geometry
+Vdd vdd 0 PWL(0 1.2 4n 1.2)
+Vsig gate 0 PWL(0 .56 4n .96)
+Rload vdd out 2k
+M1 out gate 0 0 n1 w=10u l=1u m=2 ad=5p as=6p pd=12u ps=13u nrd=2 nrs=3
+Cload out 0 .4p
+.model n1 nmos(level=1 vt0=.42 kp=120u lambda=.02 gamma=.4 phi=.6 is=2e-14 js=1e-8
++ tox=15n cgso=2e-10 cgdo=1e-10 cgbo=2e-11 cj=1e-4 cjsw=1e-10 mj=.4 mjsw=.35
++ pb=.8 fc=.45 rsh=3 tnom=45 kf=2e-26 af=1.1)
+.temp 45
+.tran 2p 2n
+.options method=trap reltol=1e-8 vntol=1e-12
+.end
+";
+    let f = verify(src, 2e-9, ["m1.vto", "m1.l"]);
+    let nominal = fs::read_to_string(f.0.join("1").join(FILES[0])).unwrap();
+    assert!(nominal.contains(".temp 4.5e1\n"));
+    assert!(nominal.contains(" vto=4.2e-1"));
+
+    // Explicit side resistances and capacitances override RSH and CJ.
+    let overrides = src
+        .replace("rsh=3", "rd=5 rs=4 cbd=3f cbs=4f")
+        .replace("nrs=3", "nrs=3 temp=45")
+        .replace(".temp 45", ".temp 68");
+    let f = verify(&overrides, 2e-9, ["m1.vto", "m1.l"]);
+    let nominal = fs::read_to_string(f.0.join("1").join(FILES[0])).unwrap();
+    assert!(nominal.contains(" temp=4.5e1"));
+    assert!(nominal.contains(".temp 6.8e1\n"));
+}
+
+#[test]
 fn dual_ldo_measures_the_exact_terminal_time_after_many_small_steps() {
     // At 320 ps ngspice can finish a few ulps early and exit successfully
     // without printing a result for a FIND exactly at the analysis endpoint.
@@ -206,6 +305,26 @@ fn name_breaks_exact_ties_even_when_display_truncates() {
     let f = Fixture::new(
         "* divider\nVd in 0 1\nRz in out 1k\nRa out 0 1k\n.tran 20p 2n\n.sens v(out)\n.end",
     );
+    let ranked = parse(&f.run(
+        &[
+            "sens",
+            "test.sp",
+            "--analysis",
+            "tran",
+            "--checkpoints",
+            "4",
+            "--top-k",
+            "3",
+            "--format",
+            "json",
+        ],
+        0,
+    ));
+    let rows = ranked["rows"].array();
+    let score = |row: &Json| (row.at(1) * row.at(2)).abs();
+    assert_eq!(score(&rows[1]).to_bits(), score(&rows[2]).to_bits());
+    assert_eq!(rows[1].array()[0].string(), "ra");
+    assert_eq!(rows[2].array()[0].string(), "rz");
     let csv = f.run(
         &[
             "sens",
@@ -224,7 +343,12 @@ fn name_breaks_exact_ties_even_when_display_truncates() {
     assert_eq!(csv.lines().count(), 2);
     assert!(csv.contains("\"vd.dc\""));
     let manifest = parse(&fs::read_to_string(f.0.join("manifest.json")).unwrap());
+    check_primitive_work(&manifest);
     assert_eq!(manifest["parameters"].array()[1]["name"].string(), "ra");
+    assert_eq!(
+        manifest["parameters"].array()[1]["contribution"].number(),
+        score(&rows[1])
+    );
 }
 
 fn rejected(f: &Fixture, dir: &str, extra: &[&str], code: i32, reason: &str) {
@@ -240,6 +364,109 @@ fn rejected(f: &Fixture, dir: &str, extra: &[&str], code: i32, reason: &str) {
         "{output:?}"
     );
     assert!(output.stdout.is_empty(), "{output:?}");
+}
+
+#[test]
+fn export_rejects_initial_conditions_and_unmodeled_temperatures() {
+    for (src, reason) in [
+        (RC.replace(".tran", ".ic V(out)=0\n.tran"), ".ic"),
+        (RC.replace(".tran 2p 2n", ".tran 2p 2n UIC"), "UIC"),
+        (RC.replace("1.2k", "1.2k temp=47"), "temperature"),
+        (
+            RC.replace(".tran", ".step temp list 40\n.tran"),
+            "temperature",
+        ),
+    ] {
+        let f = Fixture::new(&src);
+        rejected(&f, ".", &["--analysis", "tran"], 3, reason);
+        assert_eq!(fs::read_dir(&f.0).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn export_requires_a_single_ended_voltage_and_no_sweep_or_ax() {
+    let f = Fixture::new(RC);
+    for expr in ["v(out,mid)", "V(out,0)", "I(Vin)", "tran(v(out,mid))"] {
+        rejected(
+            &f,
+            ".",
+            &["--analysis", "tran", "--probe", expr],
+            3,
+            "single-ended V(node)",
+        );
+    }
+    for expr in ["v(out,mid)", "i(vin)"] {
+        let card = Fixture::new(&RC.replace(".sens V(out)", &format!(".sens {expr}")));
+        rejected(
+            &card,
+            ".",
+            &["--analysis", "tran"],
+            3,
+            "single-ended V(node)",
+        );
+    }
+    for (flag, value) in [
+        ("--start", "1"),
+        ("--stop", "2"),
+        ("--points", "1"),
+        ("--scale", "lin"),
+        ("--preset", "ax"),
+    ] {
+        rejected(&f, ".", &["--analysis", "tran", flag, value], 2, flag);
+    }
+    assert_eq!(fs::read_dir(&f.0).unwrap().count(), 1);
+}
+
+#[test]
+fn sensitivity_flags_do_not_leak_to_other_analyses() {
+    let f = Fixture::new(RC);
+    let unknown = |command: &str, flag: &str, value: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&f.0)
+            .args(command.split_whitespace())
+            .args(["test.sp", flag, value])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{command} {flag} {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(&format!("unknown option {flag}")),
+            "{command} {out:?}"
+        );
+        assert!(out.stdout.is_empty());
+    };
+    for command in [
+        "sim",
+        "tran",
+        "ac",
+        "ac --xf",
+        "ac --pz",
+        "dc",
+        "dc --gm-id",
+        "dc --tf",
+        "stb",
+        "sp",
+        "mc",
+        "wave four",
+        "wave fft",
+    ] {
+        unknown(command, "--emit-ngspice", ".");
+        unknown(command, "--top-k", "2");
+    }
+    for command in [
+        "op",
+        "noise",
+        "hb",
+        "rf",
+        "pss",
+        "mismatch dc",
+        "mismatch ac",
+        "mismatch tran",
+        "mismatch stb",
+        "mismatch hb",
+    ] {
+        unknown(command, "--emit-ngspice", ".");
+    }
+    assert_eq!(fs::read_dir(&f.0).unwrap().count(), 1);
 }
 
 #[test]
@@ -325,6 +552,11 @@ fn shared_design_parameter_moves_every_bound_card_with_one_reverse_pass() {
         let work = &report["payload"]["work"];
         assert_eq!(work["taped"].number(), 1.);
         assert_eq!(work["adjoints"].number(), 1.);
+        let manifest = parse(&fs::read_to_string(f.0.join(dir).join("manifest.json")).unwrap());
+        assert_eq!(
+            manifest["reverse_passes"].number(),
+            work["adjoints"].number()
+        );
         assert_eq!(work["plain"].number(), 0.);
         assert_eq!(work["fd"].number(), 0.);
         let displayed = report["payload"]["parameters"].array();
@@ -373,7 +605,7 @@ fn no_design_fallback_and_no_nonstandard_mos_model_export() {
 
 #[test]
 fn standalone_nominal_resolves_include_and_cli_override() {
-    let f = Fixture::new(&RC.replace("R1 in mid {drive}", ".include arm.inc"));
+    let f = Fixture::new(&RC.replace("R1 in mid {drive}", ".include arm.inc\n.temp 30"));
     fs::write(f.0.join("arm.inc"), "R1 in mid {drive}\n").unwrap();
     fs::create_dir(f.0.join("independent")).unwrap();
     let csv = f.run(
@@ -384,6 +616,8 @@ fn standalone_nominal_resolves_include_and_cli_override() {
             "tran",
             "--set",
             "drive=800",
+            "--temp",
+            "65",
             "--emit-ngspice",
             "independent",
         ],
@@ -393,6 +627,8 @@ fn standalone_nominal_resolves_include_and_cli_override() {
     let dir = f.0.join("independent");
     let nominal = fs::read_to_string(dir.join(FILES[0])).unwrap();
     assert!(nominal.contains("r1 in mid 8e2"));
+    assert!(nominal.contains(".temp 6.5e1\n"));
+    assert_eq!(nominal.matches(".temp ").count(), 1);
     assert!(!nominal.contains(".include") && !nominal.contains(".param"));
     let adjoint = f.run(
         &[
@@ -402,6 +638,8 @@ fn standalone_nominal_resolves_include_and_cli_override() {
             "tran",
             "--set",
             "drive=800",
+            "--temp",
+            "65",
             "--top-k",
             "4",
         ],

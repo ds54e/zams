@@ -383,6 +383,26 @@ fn rank(rows: &mut [Contribution]) -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn rank_breaks_bit_identical_contributions_by_name() -> Result<()> {
+    let mut rows = [
+        Contribution {
+            name: "rz".into(),
+            nominal: 2.,
+            derivative: -0.125,
+        },
+        Contribution {
+            name: "ra".into(),
+            nominal: 1.,
+            derivative: 0.25,
+        },
+    ];
+    assert_eq!(rows[0].score().to_bits(), rows[1].score().to_bits());
+    rank(&mut rows)?;
+    assert_eq!(rows.map(|row| row.name), ["ra", "rz"]);
+    Ok(())
+}
+
 fn transient(
     deck: &LoadedDeck,
     request: Transient<'_>,
@@ -411,6 +431,18 @@ fn transient(
     }
     c.set_osdi_workers(workers);
     let card = deck.sens.as_ref().map(|s| &s.output);
+    let export = emit_dir
+        .map(|dir| -> Result<_> {
+            let node = match (request.probe, card) {
+                (Some(expr), _) => emit::voltage_node(expr)?,
+                (None, Some(SensOutput::Voltage(node, reference))) if reference == "0" => {
+                    node.clone()
+                }
+                _ => return Err("--emit-ngspice requires a single-ended V(node) probe".into()),
+            };
+            Ok((dir, node))
+        })
+        .transpose()?;
     let (output, reference) = match (request.probe, card) {
         (Some(expr), _) if expr.trim_start().starts_with(['v', 'V']) => {
             deck.resolve_pair(expr, &c)?
@@ -444,17 +476,25 @@ fn transient(
     if params.is_empty() {
         return Err("no supported transient sensitivity parameters".into());
     }
-    let has_mos1 = c.transient_mos1_names().next().is_some();
+    let screening = table.screening_limit.is_some() || export.is_some();
+    // Export needs the terminal solver's stage counts. Use the same solver
+    // for --top-k alone where supported. Smooth fixed switches, for example,
+    // can still be ranked on the general tape but cannot be replayed.
+    let terminal = request.schedule.is_some()
+        || c.transient_mos1_names().next().is_some()
+        || export.is_some()
+        || (screening && c.check_checkpointed_adjoint().is_ok());
     let mut sim = deck
         .resistances(&c)?
         .start(c, config, vec![])
         .map_err(crate::outcome::execution)?;
-    let (gradients, used) = if request.schedule.is_some() || has_mos1 {
-        // MOS1 model axes use the terminal adjoint's own full-tape path
-        // (all accepted stages retained, no checkpoint replay).
-        let schedule = request
+    let (gradients, used, counters) = if terminal {
+        let mut schedule = request
             .schedule
             .unwrap_or(CheckpointSchedule::new(usize::MAX)?);
+        if screening {
+            schedule = CheckpointSchedule::single_sweep(schedule.max_checkpoints())?;
+        }
         let result = checkpointed_transient_sensitivity_with_mos1(
             &mut sim, stop, output, &params, schedule, &mos1,
         )
@@ -462,6 +502,10 @@ fn transient(
         (
             result.gradients,
             request.schedule.map_or(0, |_| result.peak_checkpoints),
+            Some(emit::Axes::Primitive {
+                forward_steps: result.forward_steps,
+                reverse_stages: result.reverse_stages,
+            }),
         )
     } else {
         let tape = AdjointTape::record(&mut sim, stop).map_err(crate::outcome::execution)?;
@@ -474,6 +518,7 @@ fn transient(
             tape.stage_gradient(&objective, &params, workers)
                 .map_err(crate::outcome::execution)?,
             0,
+            None,
         )
     };
     // The number of accepted steps (and thus the peak) can vary by sweep point.
@@ -496,19 +541,14 @@ fn transient(
             derivative: d.derivative,
         });
     let mut ranked = Vec::new();
-    if table.screening_limit.is_some() || emit_dir.is_some() {
+    if screening {
         ranked.extend(rows.by_ref());
         rank(&mut ranked)?;
     }
     // Always use the full ranking for both perturbations, even with --top-k 1.
-    if let Some(dir) = emit_dir {
-        let node = deck
-            .elements()
-            .iter()
-            .flat_map(|e| &e.nodes)
-            .find(|name| sim.circuit.probe_node(name) == Some(output))
-            .ok_or("--emit-ngspice requires a SPICE voltage node")?;
-        emit::write(dir, deck, node, &ranked, None)?;
+    if let Some((dir, node)) = export {
+        let axes = counters.ok_or("--emit-ngspice requires reverse stage counts")?;
+        emit::write(dir, deck, &node, &ranked, axes)?;
     }
     for d in ranked
         .into_iter()

@@ -13,15 +13,19 @@ list such as --probe 'v(out),i(Vin)'.";
 
 pub(crate) const SENS_SCREENING_HELP: &str =
     "  --top-k N             Show the N largest |value * derivative| terms per transient point.
-                       Break ties by parameter name. DC and AC rank by derivative magnitude.
-                       With --design, use one transient probe. Every axis must support the adjoint.
-  --emit-ngspice DIR    Rank one transient point and write four standalone verification decks
+                       Break ties by ascending parameter name. DC and AC rank by derivative
+                       magnitude. With --design, use one transient probe and only adjoint axes.
+  --emit-ngspice DIR    For one transient point and a single-ended V(node), write four decks
                        and manifest.json in an existing writable directory. No overwrites.
-                       Requires two nonzero parameter values. Shift the first by +/-1% of its
-                       magnitude and the second by +1%. --top-k limits only the displayed rows.
+                       Even without --top-k, output all rows in descending |value * derivative|
+                       order, then by ascending name. --top-k limits only the displayed rows.
+                       The first two values must be nonzero. Write the nominal deck, then
+                       shift rank 1 by +1% and -1% of its magnitude and rank 2 by +1% of its own.
                        Use flat SPICE with scalar R/C/L, DC/PWL/PULSE/SIN sources and level-1
-                       MOS devices. Omit .control and external models. Use trap, gear or be.
-                       Use ngspice -b on each deck to measure the terminal voltage at tstop.";
+                       MOS devices. Use trap, gear or be and DC startup without .ic or UIC.
+                       A single .temp or --temp is supported. Omit resistor temperatures,
+                       .control, external models, frequency sweeps and --preset ax.
+                       Run ngspice -b on each deck to measure the terminal voltage at tstop.";
 
 const COMMANDS: &[(&str, &str)] = &[
     ("demo", "Run a built-in RC transient and voltage divider"),

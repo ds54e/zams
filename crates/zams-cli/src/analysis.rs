@@ -345,6 +345,7 @@ pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
                 "--points",
                 "--scale",
                 "--checkpoints",
+                "--top-k",
                 "--emit-ngspice",
                 "--analysis",
                 "--preset",
@@ -595,7 +596,11 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         } else {
             &[]
         },
-        if screening { &["--top-k"][..] } else { &[] },
+        if mismatch(command) {
+            &["--top-k"][..]
+        } else {
+            &[]
+        },
         if envelope && command == "rf" {
             &["--engine"][..]
         } else if envelope {

@@ -725,12 +725,7 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
         );
     }
     let export = emit_dir
-        .map(|dir| -> Result<_> {
-            let (Probe::Voltage(node), None) = Probe::parse_pair(probe)? else {
-                return Err("--emit-ngspice requires a V(node) probe".into());
-            };
-            Ok((dir, node))
-        })
+        .map(|dir| emit::voltage_node(probe).map(|node| (dir, node)))
         .transpose()?;
     work.nanos[0] = start.elapsed().as_nanos();
     // Only the requested design point is subject to deck limits. Perturbed
@@ -823,10 +818,13 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
             return Err(format!("nonfinite derivative {key}").into());
         }
         if screening {
+            let &[derivative] = g.as_slice() else {
+                return Err(format!("expected one transient derivative for {key}").into());
+            };
             ranked.push(Contribution {
                 name: key,
                 nominal: x,
-                derivative: g[0],
+                derivative,
             });
         } else {
             columns.push(column(&key, x, mode, &g));
@@ -902,12 +900,9 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
     if let Some((dir, node)) = export {
         // Re-elaborate the changed cards only. A shared parameter can change
         // several stamps and must move all of them together in each deck.
-        emit::write(
-            dir,
-            &deck,
-            &node,
-            &ranked,
-            Some(&|key, x| {
+        let axes = emit::Axes::Design {
+            adjoints: work.reverse,
+            rebind: &|key, x| {
                 let other = req.load(Some((key, x)))?;
                 if !same_cell(&deck, &other) || difference(&deck, &other, 1.).is_none() {
                     return Err(format!(
@@ -916,8 +911,9 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
                     .into());
                 }
                 Ok(other)
-            }),
-        )?;
+            },
+        };
+        emit::write(dir, &deck, &node, &ranked, axes)?;
     }
     writeln!(crate::outcome::stdout(), "{report}")?;
     Ok(())

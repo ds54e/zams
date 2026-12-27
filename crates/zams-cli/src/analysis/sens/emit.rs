@@ -1,6 +1,6 @@
 //! Standalone transient checks. Only serialize resolved numeric stamps, never
 //! copy input text, external files, control commands or a simulator's state.
-use super::{Contribution, Flags, LoadedDeck, Result};
+use super::{Contribution, Flags, LoadedDeck, Probe, Result};
 use crate::{expr::scalar, outcome, quoted, Scratch};
 use std::{fmt::Write as _, fs, ops::Range, path::Path};
 use zams_solve::SpiceElement;
@@ -15,10 +15,23 @@ const FILES: [&str; 5] = [
 const FRACTION: f64 = 0.01;
 
 pub(super) fn validate_flags(flags: &Flags) -> Result<()> {
-    for flag in ["--osdi", "--typed-vams", "--parasitics", "--dspf"] {
+    for flag in [
+        "--osdi",
+        "--typed-vams",
+        "--parasitics",
+        "--dspf",
+        "--collapse-shorts",
+        "--start",
+        "--stop",
+        "--points",
+        "--scale",
+    ] {
         if flags.contains_key(flag) {
             return Err(format!("--emit-ngspice does not support {flag}").into());
         }
+    }
+    if flags.get("--preset").is_some_and(|p| p == "ax") {
+        return Err("--emit-ngspice does not support --preset ax".into());
     }
     let dir = Path::new(&flags["--emit-ngspice"]);
     let meta = fs::symlink_metadata(dir).map_err(|e| output_error(dir, e))?;
@@ -34,6 +47,13 @@ pub(super) fn validate_flags(flags: &Flags) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub(super) fn voltage_node(probe: &str) -> Result<String> {
+    let (Probe::Voltage(node), None) = Probe::parse_pair(probe)? else {
+        return Err("--emit-ngspice requires a single-ended V(node) probe".into());
+    };
+    Ok(node)
 }
 
 fn output_error(path: &Path, e: impl std::fmt::Display) -> Box<dyn std::error::Error> {
@@ -179,6 +199,17 @@ impl Spice<'_> {
     }
 
     fn render(&mut self, deck: &LoadedDeck, node: &str) -> Result<()> {
+        if deck.uic || deck.tran_uic || !deck.ic.is_empty() {
+            return Err("DC initialization without .ic or UIC is required".into());
+        }
+        // Global .temp and --temp resolve to options. Individual resistor
+        // temperatures and swept coordinates must not disappear on export.
+        if !deck.rf.resistor_kelvin.is_empty()
+            || deck.coordinates.contains_key("temp")
+            || deck.coordinates.contains_key("temper")
+        {
+            return Err("unsupported resistor or swept temperature".into());
+        }
         if !deck.extra.is_empty()
             || !deck.libraries.is_empty()
             || !deck.typed.is_empty()
@@ -186,6 +217,7 @@ impl Spice<'_> {
             || !deck.nports.is_empty()
             || !deck.rf.lines.is_empty()
             || !deck.rf.ports.is_empty()
+            || !deck.rf.resistor_noise.is_empty()
             || !deck.rf.resistor_nominals.is_empty()
             || !deck.nodeset.is_empty()
             || !deck.capacitor_ic.is_empty()
@@ -210,6 +242,11 @@ impl Spice<'_> {
             }
             write!(self.text, "{} ", e.name)?;
             for pin in &e.nodes {
+                let pin = if pin.eq_ignore_ascii_case("gnd") {
+                    "0"
+                } else {
+                    pin
+                };
                 identifier(pin)?;
                 write!(self.text, "{pin} ")?;
             }
@@ -223,6 +260,10 @@ impl Spice<'_> {
             }
             self.text.push('\n');
         }
+        let backward_euler = deck
+            .options
+            .get("method")
+            .is_some_and(|m| m.eq_ignore_ascii_case("be"));
         for (key, value) in &deck.options {
             match key.as_str() {
                 "method" => match value.to_ascii_lowercase().as_str() {
@@ -231,7 +272,13 @@ impl Spice<'_> {
                     _ => return Err(format!("unsupported transient method {value}").into()),
                 },
                 "temp" => writeln!(self.text, ".temp {:e}", scalar(value)?)?,
-                "tnom" | "gmin" | "reltol" | "abstol" | "vntol" | "chgtol" | "trtol" | "maxord" => {
+                // The effective first-order override is already in method=be.
+                "maxord" if backward_euler => continue,
+                "maxord" => {
+                    let order = crate::integer::<u8>(value)?;
+                    writeln!(self.text, ".options maxord={order}")?;
+                }
+                "tnom" | "gmin" | "reltol" | "abstol" | "vntol" | "chgtol" | "trtol" => {
                     writeln!(self.text, ".options {key}={:e}", scalar(value)?)?
                 }
                 _ => return Err(format!("unsupported SPICE option {key}").into()),
@@ -260,18 +307,113 @@ impl Spice<'_> {
     }
 }
 
+#[test]
+fn renderer_rejects_dc_clamps_and_uic_independently_of_the_solver() -> Result<()> {
+    let dir = Scratch::new()?;
+    let path = dir.0.join("startup.sp");
+    fs::write(
+        &path,
+        "* startup\nV1 out 0 1\nR1 out 0 1k\n.tran 1n 2n\n.end\n",
+    )?;
+    let mut deck = crate::deck::load_deck(&path, &Flags::new())?;
+    let render = |deck: &LoadedDeck| {
+        Spice {
+            text: String::new(),
+            parameters: &[],
+            spans: [None, None],
+        }
+        .render(deck, "out")
+    };
+    render(&deck)?;
+    deck.uic = true;
+    assert!(render(&deck).is_err());
+    deck.uic = false;
+    deck.ic.insert("out".into(), 0.);
+    assert!(render(&deck).is_err());
+    Ok(())
+}
+
 type Rebind<'a> = dyn Fn(&str, f64) -> Result<LoadedDeck> + 'a;
+
+pub(super) enum Axes<'a> {
+    Primitive {
+        forward_steps: usize,
+        reverse_stages: usize,
+    },
+    Design {
+        adjoints: usize,
+        rebind: &'a Rebind<'a>,
+    },
+}
+
+impl Axes<'_> {
+    fn reverse_passes(&self) -> Result<usize> {
+        let passes = match *self {
+            // A terminal objective on trap, Gear or Euler has one implicit
+            // stage per accepted step. Check the remainder before dividing.
+            Self::Primitive {
+                forward_steps,
+                reverse_stages,
+            } => {
+                if forward_steps == 0 || !reverse_stages.is_multiple_of(forward_steps) {
+                    return Err("--emit-ngspice requires a complete reverse sweep".into());
+                }
+                reverse_stages / forward_steps
+            }
+            Self::Design { adjoints, .. } => adjoints,
+        };
+        if passes != 1 {
+            return Err(format!("--emit-ngspice requires one reverse pass, got {passes}").into());
+        }
+        Ok(passes)
+    }
+}
+
+#[test]
+fn export_requires_exactly_one_complete_reverse_sweep() {
+    let primitive = |forward_steps, reverse_stages| {
+        Axes::Primitive {
+            forward_steps,
+            reverse_stages,
+        }
+        .reverse_passes()
+    };
+    assert_eq!(primitive(7, 7).unwrap(), 1);
+    for (steps, stages) in [(0, 0), (7, 0), (7, 6), (7, 8), (7, 14)] {
+        assert!(primitive(steps, stages).is_err());
+    }
+    for adjoints in [0, 2] {
+        let axes = Axes::Design {
+            adjoints,
+            rebind: &|_, _| unreachable!(),
+        };
+        assert!(axes.reverse_passes().is_err());
+    }
+}
 
 pub(super) fn write(
     dir: &str,
     deck: &LoadedDeck,
     node: &str,
     rows: &[Contribution],
-    rebind: Option<&Rebind<'_>>,
+    axes: Axes<'_>,
 ) -> Result<()> {
     let (_, stop) = deck.tran.ok_or("missing .tran")?;
     let [first, second, ..] = rows else {
         return Err("--emit-ngspice requires at least two transient parameters".into());
+    };
+    let (kind, rebind, counters) = match axes {
+        Axes::Primitive {
+            forward_steps,
+            reverse_stages,
+        } => (
+            "primitive",
+            None,
+            format!(
+                "\n  \"forward_steps\": {forward_steps},\n  \"reverse_stages\": {reverse_stages},"
+            ),
+        ),
+        Axes::Design { rebind, .. } => ("design", Some(rebind), String::new()),
     };
     let render = |deck: &LoadedDeck| -> Result<_> {
         let mut spice = Spice {
@@ -285,6 +427,7 @@ pub(super) fn write(
         Ok(spice)
     };
     let spice = render(deck)?;
+    let reverse_passes = axes.reverse_passes()?;
     let delta = [first, second].map(|p| FRACTION * p.nominal.abs());
     let mut parameters = Vec::new();
     for (i, p) in rows[..2].iter().enumerate() {
@@ -334,11 +477,6 @@ pub(super) fn write(
             r#"for f in {plus} {minus}; do ngspice -b "$f" || exit 1; done | awk -v span={span:e} '$1=="target" && $2=="=" {{m[++n]=$3}} END {{if(n!=2) exit 1; printf "%.17g\n",(m[1]-m[2])/span}}'"#
         ))
     };
-    let axes = if rebind.is_some() {
-        "design"
-    } else {
-        "primitive"
-    };
     let manifest = format!(
         r#"{{
   "schema_version": 1,
@@ -346,8 +484,8 @@ pub(super) fn write(
   "probe": "v({node})",
   "time_s": {stop},
   "measure": "target",
-  "axes": "{axes}",
-  "reverse_passes": 1,
+  "axes": "{kind}",{counters}
+  "reverse_passes": {reverse_passes},
   "ranking": "abs(p * dM/dp) descending, name ascending",
   "relative_step": {FRACTION},
   "parameters": [
