@@ -2459,7 +2459,7 @@ fn add_tline<'a>(
     name: &str,
     loc: Option<&SourceLine>,
 ) -> Result<()> {
-    let (mut z0, mut td, mut f, mut nl) = (None, None, None, None);
+    let (mut z0, mut td, mut f, mut nl, mut m) = (None, None, None, None, None);
     for field in opts {
         let (key, value) = field?;
         let field = match key {
@@ -2467,6 +2467,7 @@ fn add_tline<'a>(
             "td" => &mut td,
             "f" => &mut f,
             "nl" => &mut nl,
+            "m" => &mut m,
             _ => return Err(error(format!("unknown Tline parameter {key}"))),
         };
         // The builder checks Z0 and TD after multiplier scaling and F/NL conversion.
@@ -2485,14 +2486,18 @@ fn add_tline<'a>(
         (None, Some(freq), length) => length.unwrap_or(0.25) / freq,
         _ => return Err(error("Tline requires TD or F with optional NL")),
     };
-    let [i1, i2] = b.tline(crate::Tline {
-        p1,
-        n1,
-        p2,
-        n2,
-        z0: z0 / copies,
-        td,
-    })?;
+    let copies = hierarchy::combined_multiplier(copies, m.unwrap_or(1.))?;
+    let [i1, i2] = b.tline_with_copies(
+        crate::Tline {
+            p1,
+            n1,
+            p2,
+            n2,
+            z0,
+            td,
+        },
+        copies,
+    )?;
     b.branches.insert(name.to_owned(), i1);
     if let Some(loc) = loc {
         b.record_source_line(i2, loc.clone());

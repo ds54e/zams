@@ -107,6 +107,20 @@ For BSIM4 and PSP103 the [transient parameter selector](../crates/zams-solve/src
 
 ## Rust solver adjoints
 
+For a lossless transmission line, `Circuit::dc_sensitivity` and
+`Circuit::ac_sensitivity` report `t1.z0` in ohms and `t1.td` in seconds.
+Both derivatives are zero at DC, where the line is an ideal connection.
+With `T1 near 0 out 0 Z0=50 TD=1n m=2`, the solver uses 25 Ω and reports
+the derivative per ohm of the 50 Ω card value, holding `m` fixed.
+
+For a smooth transient starting at DC, call
+`Simulator::tline_transient_sensitivity(stop, "t1.z0")` to differentiate
+the final voltages and branch currents on the accepted time grid.
+This method rejects `TRAL=on` and `--preset mx`. Line delay sensitivity
+(`t1.td`) is DC/AC-only. Changing the delay moves arrival breakpoints
+across interpolation knots, so the transient method rejects `t1.td`
+before advancing time.
+
 Call `checkpoint_sens::checkpointed_objective_sensitivity` with
 `CheckpointSchedule::single_sweep(budget)` for fixed or adaptive runs.
 `TransientObjective` supports terminal and differential voltages, samples,

@@ -306,8 +306,10 @@ impl CircuitBuilder {
                     'j' => (&mut self.sens_devices.jfets, self.jfets.len()),
                     _ => (&mut self.sens_devices.tlines, self.tlines.len()),
                 };
-                names.resize_with(count - 1, String::new);
-                names.push(name.into());
+                if let Some(index) = count.checked_sub(1) {
+                    names.resize_with(index, String::new);
+                    names.push(name.into());
+                }
                 return;
             }
             's' | 'w' => Device::Switch(self.switches.len() - 1),
@@ -1238,7 +1240,7 @@ impl Circuit {
         // The ideal DC through constraint contains neither Z0 nor TD.
         for (i, line) in self.core.tlines.iter().enumerate() {
             let name = self.tline_name(i);
-            let z0 = parts.label(&format!("{name}.z0"), line.spec.z0);
+            let z0 = parts.label(&format!("{name}.z0"), line.spec.z0 * line.copies);
             let td = parts.label(&format!("{name}.td"), line.spec.td);
             if ac {
                 parts.lines.push((i, [z0, td]));
@@ -1791,7 +1793,8 @@ impl Circuit {
     /// Source DC columns differentiate the operating point with the AC
     /// phasor held fixed. MOS1 geometry is in meters.
     /// Built-in diodes with nonzero CJO expose cjo, vj and m columns.
-    /// Lossless lines expose z0 in ohms and td in seconds.
+    /// Lossless lines expose the card Z0 in ohms (before parallel scaling)
+    /// and TD in seconds.
     /// Stateless frequency sweeps use up to 20 workers from
     /// [`Circuit::set_osdi_workers`].
     pub fn ac_sensitivity(
@@ -2354,6 +2357,17 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
     use std::thread::{self, ThreadId};
+
+    #[test]
+    fn skipped_primitives_do_not_reserve_device_names() {
+        let mut b = CircuitBuilder::new();
+        for kind in ['q', 'j', 't'] {
+            b.record_sens_primitive("skipped", kind, None);
+        }
+        assert!(b.sens_devices.bjts.is_empty());
+        assert!(b.sens_devices.jfets.is_empty());
+        assert!(b.sens_devices.tlines.is_empty());
+    }
 
     #[test]
     fn mixed_device_adjoints_match_rebiased_central_differences() -> Result<()> {

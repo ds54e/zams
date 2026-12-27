@@ -472,6 +472,73 @@ Cl out 0 4p
     }
 
     #[test]
+    fn checkpointed_adjoint_source_follower_vto_sensitivity() -> Result<()> {
+        use crate::adjoint::{AdjointTape, TransientObjective, TransientParameter};
+        use crate::checkpoint_sens::{checkpointed_transient_sensitivity, CheckpointSchedule};
+        use crate::{parse_netlist, Config, Simulator};
+
+        const VTO: f64 = -1.6;
+        const OFFSET: f64 = 0.2;
+        const STOP: f64 = 5.1e-9;
+        let start = |vto: f64, offset: f64| {
+            let c = parse_netlist(&format!(
+                ".options gmin=0 reltol=1e-10 abstol=1e-15 vntol=1e-12
+Vdd d 0 5
+Vin g 0 SIN({offset} 0.18 35meg)
+J1 d g out jmod
+Rs out 0 1.5k
+Cl out 0 4p
+.model jmod NJF(VTO={vto} BETA=1.2m LAMBDA=0.05 IS=0 RD=15 RS=10)"
+            ))?;
+            let config = Config {
+                initial_step: 2e-10,
+                max_step: 2e-10,
+                adaptive: false,
+                ..Config::default()
+            };
+            Simulator::new(c, config, vec![], true)
+        };
+        let mut sim = start(VTO, OFFSET)?;
+        let out = sim.circuit.node("out").unwrap();
+        let objective = TransientObjective::Terminal(out);
+        // The checkpoint catalog accepts source offsets. With B=1 and no
+        // gate leakage or junction charge, Vin and VTO enter only as
+        // Vin - VTO, including at the initial DC solve.
+        let result = checkpointed_transient_sensitivity(
+            &mut sim,
+            STOP,
+            out,
+            &[TransientParameter::Primitive("vin.offset".into())],
+            CheckpointSchedule::single_sweep(4)?,
+        )?;
+        assert!(result.replayed_steps > 0 && result.peak_checkpoints <= 4);
+        let checkpointed = -result.gradients[0].derivative;
+        let tape = AdjointTape::record(&mut start(VTO, OFFSET)?, STOP)?;
+        let (_, full) = tape.objective_gradient(
+            objective,
+            &[TransientParameter::Primitive("j1.vto".into())],
+            1,
+        )?;
+        assert!((checkpointed - full[0].derivative).abs() <= 1e-12);
+        let sample = |vto, offset| result.replay_objective(start(vto, offset)?, objective);
+        for h in [2e-4, 1e-4] {
+            let dvto = (sample(VTO + h, OFFSET)? - sample(VTO - h, OFFSET)?) / (2. * h);
+            let dvin = (sample(VTO, OFFSET + h)? - sample(VTO, OFFSET - h)?) / (2. * h);
+            for (name, fd, analytic) in [
+                ("j1.vto", dvto, checkpointed),
+                ("vin.offset", dvin, result.gradients[0].derivative),
+            ] {
+                let relative = ((analytic - fd) / fd).abs();
+                assert!(
+                    relative <= 1e-6,
+                    "{name} h={h} adjoint={analytic} fd={fd} rel={relative}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn reversed_pjf_linear_region_sensitivity() -> Result<()> {
         super::super::sensitivity::certify_transistor(
             [

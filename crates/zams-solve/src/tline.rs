@@ -23,7 +23,9 @@ pub struct Tline {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Line {
+    // The branch currents sum all parallel copies, so spec.z0 is Z0 / copies.
     pub spec: Tline,
+    pub copies: f64,
     internal: bool,
     pub currents: [Node; 2],
 }
@@ -73,6 +75,11 @@ impl CircuitBuilder {
 
     /// Connect a differential lossless line and return its two port-current unknowns.
     pub fn tline(&mut self, spec: Tline) -> Result<[Node; 2]> {
+        self.tline_with_copies(spec, 1.)
+    }
+
+    pub(crate) fn tline_with_copies(&mut self, mut spec: Tline, copies: f64) -> Result<[Node; 2]> {
+        spec.z0 /= copies;
         let Tline {
             p1,
             n1,
@@ -103,6 +110,7 @@ impl CircuitBuilder {
         }
         self.tlines.push(Line {
             spec,
+            copies,
             currents,
             internal: false,
         });
@@ -172,7 +180,7 @@ impl Line {
             dz += h[row] * (x[row] + phase * other);
             dt += h[row] * (phase * wave) * Z::new(0., -hz) * TAU;
         }
-        [dz, dt]
+        [Z::new(dz.re / self.copies, dz.im / self.copies), dt]
     }
 }
 
@@ -691,6 +699,8 @@ mod tests {
         for (args, reason) in [
             ("Z0=0 TD=1n", "TLINE-Z0"),
             ("Z0=50 TD=-1n", "TLINE-TD"),
+            ("Z0=50 TD=1n m=0", "instance multiplier"),
+            ("Z0=50 TD=1n m=2 m=3", "repeated Tline parameter m"),
             ("Z0=50 TD=1e999", "td=1e999"),
             ("Z0=50 NL=1e200 F=1e-200", "TLINE-TD"),
         ] {
