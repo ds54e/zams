@@ -2,10 +2,11 @@
 use super::lti::SWEEP_CHUNKS;
 use super::osdi::{ArenaRecipe, InstanceBinding};
 use super::{voltage, Circuit, CircuitBuilder, DcTerms, Equation, EvalMode, Node, Source, GROUND};
-use crate::device::DiodeCapacitance;
+use crate::device::{DiodeCapacitance, TransistorSensitivity};
 use crate::linear::{rank_threshold, row_divisor, Backend, Csc, Matrix};
 use crate::sparse_lu::{inverse_norm_1, CscPattern, GpLu, SparseLuBackend};
 use crate::{adjoint::factor, error, Complex64 as Z, Result};
+use std::borrow::Cow;
 use std::f64::consts::TAU;
 use zams_osdi::{abi, OsdiArena, OsdiError, ParamScope};
 
@@ -49,6 +50,11 @@ pub(super) struct Devices {
     names: String,
     rc: Vec<(usize, usize, Passive)>,
     all: std::sync::OnceLock<Vec<Entry>>,
+    // The device objects already live in typed Core arrays. Keep only the
+    // flattened names, indexed in the same assembly order as those arrays.
+    bjts: Vec<String>,
+    jfets: Vec<String>,
+    tlines: Vec<String>,
 }
 impl Devices {
     pub(super) fn reserve(&mut self, n: usize) {
@@ -118,6 +124,13 @@ impl<'a> IntoIterator for &'a mut Devices {
     fn into_iter(self) -> Self::IntoIter {
         self.expanded();
         self.all.get_mut().unwrap_or(&mut self.other).iter_mut()
+    }
+}
+
+fn card_name<'a>(names: &'a [String], kind: &str, index: usize) -> Cow<'a, str> {
+    match names.get(index) {
+        Some(name) if !name.is_empty() => Cow::Borrowed(name),
+        _ => Cow::Owned(format!("{kind}[{index}]")),
     }
 }
 
@@ -287,6 +300,16 @@ impl CircuitBuilder {
                     .passive(name, Passive::C(self.capacitors.len() - 1))
             }
             'l' => Device::Inductor(self.inductors.len() - 1),
+            'q' | 'j' | 't' => {
+                let (names, count) = match kind {
+                    'q' => (&mut self.sens_devices.bjts, self.bjts.len()),
+                    'j' => (&mut self.sens_devices.jfets, self.jfets.len()),
+                    _ => (&mut self.sens_devices.tlines, self.tlines.len()),
+                };
+                names.resize_with(count - 1, String::new);
+                names.push(name.into());
+                return;
+            }
             's' | 'w' => Device::Switch(self.switches.len() - 1),
             'm' | 'n' => {
                 let Some(InstanceBinding::Osdi(index)) = self.libraries.last_instance else {
@@ -402,6 +425,8 @@ use dc_rhs::DcRhs;
 pub(super) struct Partials {
     pub(super) labels: Vec<(String, f64)>,
     pub(super) stamps: Vec<Stamp>,
+    // Branin propagation depends on frequency and cannot be folded into G+sC.
+    lines: Vec<(usize, [usize; 2])>,
 }
 pub(super) struct Stamp {
     pub(super) param: usize,
@@ -1157,8 +1182,76 @@ impl Circuit {
         Ok(())
     }
 
+    fn transistors(&self) -> impl Iterator<Item = (Cow<'_, str>, &dyn TransistorSensitivity)> {
+        let names = &self.core.sens_devices;
+        self.core
+            .bjts
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                (
+                    card_name(&names.bjts, "bjt", i),
+                    b.as_ref() as &dyn TransistorSensitivity,
+                )
+            })
+            .chain(self.core.jfets.iter().enumerate().map(|(i, j)| {
+                (
+                    card_name(&names.jfets, "jfet", i),
+                    j.as_ref() as &dyn TransistorSensitivity,
+                )
+            }))
+    }
+
+    pub(super) fn tline_name(&self, index: usize) -> Cow<'_, str> {
+        card_name(&self.core.sens_devices.tlines, "tline", index)
+    }
+
+    fn transistor_partials(
+        &self,
+        bias: &[f64],
+        parts: &mut Partials,
+        wants: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        let mut stamp = crate::LocalStamp::default();
+        let mut local = Vec::new();
+        let mut rows = Vec::new();
+        for (name, transistor) in self.transistors() {
+            local.clear();
+            rows.clear();
+            for &node in transistor.nodes() {
+                local.push(voltage(bias, node));
+                rows.push(self.residual_row(node));
+            }
+            for (axis, nominal) in transistor.parameters() {
+                let label = format!("{name}.{axis}");
+                if wants(&label) {
+                    transistor.partial(axis, &local, &mut stamp)?;
+                    let j = parts.label(&label, nominal);
+                    parts.device_stamp(j, &rows, &stamp, false);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn line_partials(&self, parts: &mut Partials, ac: bool) {
+        // The ideal DC through constraint contains neither Z0 nor TD.
+        for (i, line) in self.core.tlines.iter().enumerate() {
+            let name = self.tline_name(i);
+            let z0 = parts.label(&format!("{name}.z0"), line.spec.z0);
+            let td = parts.label(&format!("{name}.td"), line.spec.td);
+            if ac {
+                parts.lines.push((i, [z0, td]));
+            }
+        }
+    }
+
     fn sens_partials(&self, bias: &[f64], ac: bool) -> Result<Partials> {
         let mut parts = self.collect_partials(bias, ac, self.core.sens_devices.iter())?;
+        if !ac {
+            self.transistor_partials(bias, &mut parts, |_| true)?;
+        }
+        self.line_partials(&mut parts, ac);
         self.thermal_partials(bias, &mut parts)?;
         if parts.labels.is_empty() {
             return Err(error("no supported named sensitivity parameters"));
@@ -1423,10 +1516,17 @@ impl Circuit {
     }
 
     fn sens_selector(&self, output: Pair) -> Result<Vec<f64>> {
-        self.check_wire_adjoint()?;
+        // The STB frequency derivative and noise projections have no
+        // propagation term. Only the DC and phasor paths below include it.
         if !self.core.tlines.is_empty() {
-            return Err(error("Tline parameter sensitivity is unsupported"));
+            return Err(error("unsupported Tline sensitivity in this analysis"));
         }
+        self.dc_ac_selector(output)
+    }
+
+    fn dc_ac_selector(&self, output: Pair) -> Result<Vec<f64>> {
+        self.check_wire_adjoint()?;
+        self.check_lossless_lines()?;
         if !self.core.delay_taps.is_empty() {
             return Err(error(
                 "transport delay (TD) parameter sensitivity is unsupported",
@@ -1448,6 +1548,23 @@ impl Circuit {
     // Mismatch validates its explicit axes separately and still uses every
     // fixed device's Jacobian and bias dependence.
     pub(super) fn check_full_sensitivity(&self) -> Result<()> {
+        if !self.core.tlines.is_empty() {
+            return Err(error("unsupported Tline sensitivity in this analysis"));
+        }
+        self.check_table_sensitivity(true)
+    }
+
+    fn check_table_sensitivity(&self, ac: bool) -> Result<()> {
+        if ac && !self.core.bjts.is_empty() {
+            return Err(error(
+                "BJT small-signal parameter sensitivity is unsupported",
+            ));
+        }
+        if ac && !self.core.jfets.is_empty() {
+            return Err(error(
+                "JFET small-signal parameter sensitivity is unsupported",
+            ));
+        }
         self.check_wire_adjoint()?;
         self.reject_osdi_delay()?;
         for device in &self.core.devices {
@@ -1497,7 +1614,7 @@ impl Circuit {
         backend: &Backend,
         solve: impl FnOnce(&Matrix, &[f64], Option<Vec<f64>>, Vec<f64>) -> Result<(Vec<f64>, Vec<f64>)>,
     ) -> Result<(Vec<f64>, Vec<f64>)> {
-        let lambda = self.sens_selector(output)?;
+        let lambda = self.dc_ac_selector(output)?;
         let bias = if self.traits().nonlinear() || !self.switches.is_empty() {
             Some(
                 self.operating_point(None, None, backend)
@@ -1546,11 +1663,14 @@ impl Circuit {
     /// point for a voltage pair or a branch-current row paired with ground.
     /// Inline sources expose the explicit DC bias or, when omitted, the
     /// waveform value at time zero. MOS1 geometry is in meters.
+    /// BJT and JFET coordinates are per instance in model-card units.
+    /// Disabled Early terms and absent series branches have no column.
+    /// Both Z0 and TD have zero derivative in the lossless DC through.
     /// Linear circuits share one LU for primal and adjoint.
     /// Returns an error for a numerically rank-deficient DC Jacobian or
     /// an unrepresentable derivative, even at a zero-output bias.
     pub fn dc_sensitivity(&self, output: Pair, backend: &Backend) -> Result<SensitivityTable> {
-        self.check_full_sensitivity()?;
+        self.check_table_sensitivity(false)?;
         self.with_sweep_state(|c| {
             let (x, h) = c.dc_adjoint(output, backend)?;
             let parts = c.sens_partials(&x, false)?;
@@ -1601,14 +1721,14 @@ impl Circuit {
 
     /// One DC bias and one factorization for all requested readouts.
     pub fn dc_design(&self, outputs: &[Pair], backend: &Backend) -> Result<SensitivityTable> {
-        self.check_full_sensitivity()?;
+        self.check_table_sensitivity(false)?;
         let (&first, rest) = outputs
             .split_first()
             .ok_or_else(|| error("missing DC output"))?;
         self.with_sweep_state(|c| {
             let mut extra = rest
                 .iter()
-                .map(|&p| c.sens_selector(p))
+                .map(|&p| c.dc_ac_selector(p))
                 .collect::<Result<Vec<_>>>()?;
             let (workers, _) = c.sens_workers(outputs.len());
             let (x, h) = c.dc_adjoint_with(first, backend, |a, b, bias, v| {
@@ -1637,7 +1757,7 @@ impl Circuit {
         outputs: &[Pair],
         backend: &Backend,
     ) -> Result<SensitivityTable> {
-        self.check_full_sensitivity()?;
+        self.check_table_sensitivity(true)?;
         let (&first, rest) = outputs
             .split_first()
             .ok_or_else(|| error("missing AC output"))?;
@@ -1671,6 +1791,7 @@ impl Circuit {
     /// Source DC columns differentiate the operating point with the AC
     /// phasor held fixed. MOS1 geometry is in meters.
     /// Built-in diodes with nonzero CJO expose cjo, vj and m columns.
+    /// Lossless lines expose z0 in ohms and td in seconds.
     /// Stateless frequency sweeps use up to 20 workers from
     /// [`Circuit::set_osdi_workers`].
     pub fn ac_sensitivity(
@@ -1680,7 +1801,7 @@ impl Circuit {
         backend: &Backend,
     ) -> Result<SensitivityTable> {
         let path = self.ac_experiment(output, self.ac_rhs(None)?)?;
-        self.check_full_sensitivity()?;
+        self.check_table_sensitivity(true)?;
         let result = self.ac_experiments(
             frequencies,
             backend,
@@ -1720,7 +1841,7 @@ impl Circuit {
     fn ac_experiment(&self, output: Pair, rhs: Vec<Z>) -> Result<AcExperiment> {
         self.check_ac_sensitivity_devices()?;
         let selector = self
-            .sens_selector(output)?
+            .dc_ac_selector(output)?
             .into_iter()
             .map(|v| Z::new(v, 0.))
             .collect();
@@ -1796,6 +1917,11 @@ impl Circuit {
                             if dc.is_some() {
                                 derivatives[s.param] += s.ac_bias(&dual.gradient);
                             }
+                        }
+                        for &(i, [z0, td]) in &parts.lines {
+                            let [dz, dt] = c.core.tlines[i].ac_partials(hz, x, h);
+                            derivatives[z0] += dz;
+                            derivatives[td] += dt;
                         }
                         let point = point(Some(hz), difference(x, path.output), derivatives)?;
                         project(hz, point, h)

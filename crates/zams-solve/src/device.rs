@@ -21,6 +21,9 @@ pub mod soa_residual_split;
 mod tabulated;
 pub use tabulated::TabulatedPassive;
 
+mod sensitivity;
+pub(crate) use sensitivity::TransistorSensitivity;
+
 /// Fixed mutual flux law on two winding current rows.
 pub struct Mutual(pub [Node; 2], pub f64);
 impl DeviceEval for Mutual {

@@ -337,6 +337,27 @@ impl BjtModel {
     }
 }
 
+// Keep model-card units through temperature, area and parallel scaling.
+#[derive(Clone, Debug)]
+struct Nominal {
+    isat: f64,
+    bf: f64,
+    br: f64,
+    series: [f64; 3],
+    explicit_rbm: bool,
+}
+
+struct BaseCharge {
+    constant_qb: bool,
+    early: f64,
+    early_slope: f64,
+    q2: f64,
+    root: f64,
+    denominator: f64,
+    rolloff: f64,
+    inv_qb: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Bjt {
     nodes: Vec<Node>,
@@ -353,6 +374,7 @@ pub struct Bjt {
     multiplier: f64,
     kind: BjtType,
     model: BjtModel,
+    nominal: Nominal,
     vt: f64,
 }
 
@@ -410,6 +432,13 @@ impl Bjt {
         mut allocate: impl FnMut() -> Node,
     ) -> Result<Self> {
         model.check_base_resistance()?;
+        let nominal = Nominal {
+            isat: model.isat,
+            bf: model.bf,
+            br: model.br,
+            series: [model.rc, model.rb, model.re],
+            explicit_rbm: model.rbm.is_some(),
+        };
         if !(model.tf * model.ptf.to_radians()).is_finite() {
             return Err(error("non-finite BJT TF * PTF excess delay"));
         }
@@ -584,6 +613,7 @@ impl Bjt {
             multiplier: 1.,
             kind,
             model,
+            nominal,
             vt,
         })
     }
@@ -616,28 +646,9 @@ impl Bjt {
         ]
     }
 
-    fn stamp_intrinsic(&self, x: &[f64], out: &mut LocalStamp) -> (f64, f64, f64) {
-        let n = self.nodes.len();
-        // Avoid four dynamic clears on the common fixed-size, reused stamp.
-        if n == 4
-            && out.f.len() == 4
-            && out.q.len() == 4
-            && out.jf.len() == 16
-            && out.jq.len() == 16
-        {
-            out.dq_dt.clear();
-            out.f[3] = 0.;
-            out.q.fill(0.);
-            out.jf.fill(0.);
-            out.jq.fill(0.);
-        } else {
-            out.clear(n);
-        }
+    #[inline]
+    fn base_charge(&self, vbe: f64, vbc: f64, ifwd: f64, irev: f64) -> BaseCharge {
         let m = &self.model;
-        let [vbe, vbc] = self.junctions(x);
-        let (ifwd, gf, ile, gle) = self.be.at(vbe);
-        let (irev, gr, ilc, glc) = self.bc.at(vbc);
-
         // 1/qb = (1 - Vbc/VAF - Vbe/VAR) / ((1 + sqrt(1 + 4*q2))/2).
         // Use the reciprocal form to avoid a pole at a zero Early denominator.
         let constant_qb = self.constant_qb
@@ -676,6 +687,79 @@ impl Bjt {
         };
         let rolloff = 0.5 * (1. + root);
         let inv_qb = early / rolloff;
+        BaseCharge {
+            constant_qb,
+            early,
+            early_slope,
+            q2,
+            root,
+            denominator,
+            rolloff,
+            inv_qb,
+        }
+    }
+
+    // Effective TF, d(TF * If)/dIf and dTF/dVbc.
+    #[inline]
+    fn transit_time(&self, vbe: f64, vbc: f64, ifwd: f64) -> (f64, f64, f64) {
+        let m = &self.model;
+        if m.xtf != 0. && vbe > 0. {
+            let slope = self.transit_slope;
+            let ratio = if m.itf == 0. {
+                1.
+            } else {
+                ifwd / (ifwd + m.itf)
+            };
+            let extra = m.tf * m.xtf * (vbc * slope).exp() * ratio * ratio;
+            // The voltage exponential can overflow before multiplication
+            // by a small transit time. Keep all finite products unchanged.
+            let extra = if extra.is_finite() {
+                extra
+            } else {
+                (m.tf.ln() + m.xtf.ln() + vbc * slope + 2. * ratio.ln()).exp()
+            };
+            (
+                m.tf + extra,
+                m.tf + extra * (3. - 2. * ratio),
+                extra * slope,
+            )
+        } else {
+            (m.tf, m.tf, 0.)
+        }
+    }
+
+    fn stamp_intrinsic(&self, x: &[f64], out: &mut LocalStamp) -> (f64, f64, f64) {
+        let n = self.nodes.len();
+        // Avoid four dynamic clears on the common fixed-size, reused stamp.
+        if n == 4
+            && out.f.len() == 4
+            && out.q.len() == 4
+            && out.jf.len() == 16
+            && out.jq.len() == 16
+        {
+            out.dq_dt.clear();
+            out.f[3] = 0.;
+            out.q.fill(0.);
+            out.jf.fill(0.);
+            out.jq.fill(0.);
+        } else {
+            out.clear(n);
+        }
+        let m = &self.model;
+        let [vbe, vbc] = self.junctions(x);
+        let (ifwd, gf, ile, gle) = self.be.at(vbe);
+        let (irev, gr, ilc, glc) = self.bc.at(vbc);
+
+        let BaseCharge {
+            constant_qb,
+            early,
+            early_slope,
+            root,
+            denominator,
+            rolloff,
+            inv_qb,
+            ..
+        } = self.base_charge(vbe, vbc, ifwd, irev);
         let injection = (ifwd - irev) / rolloff;
         let transport = injection * early;
         // d(rolloff)/d(q2) is 1/root on the positive square-root branch.
@@ -736,29 +820,7 @@ impl Bjt {
             if m.tf != 0. {
                 // Use the same inverse base charge on both sides of zero bias.
                 // Transit-time bias correction and its two partials.
-                let (tf, d_forward, d_reverse) = if m.xtf != 0. && vbe > 0. {
-                    let slope = self.transit_slope;
-                    let ratio = if m.itf == 0. {
-                        1.
-                    } else {
-                        ifwd / (ifwd + m.itf)
-                    };
-                    let extra = m.tf * m.xtf * (vbc * slope).exp() * ratio * ratio;
-                    // The voltage exponential can overflow before multiplication
-                    // by a small transit time. Keep all finite products unchanged.
-                    let extra = if extra.is_finite() {
-                        extra
-                    } else {
-                        (m.tf.ln() + m.xtf.ln() + vbc * slope + 2. * ratio.ln()).exp()
-                    };
-                    (
-                        m.tf + extra,
-                        m.tf + extra * (3. - 2. * ratio),
-                        extra * slope,
-                    )
-                } else {
-                    (m.tf, m.tf, 0.)
-                };
+                let (tf, d_forward, d_reverse) = self.transit_time(vbe, vbc, ifwd);
                 let qf = tf * ifwd / rolloff;
                 let feedback = if root > 0. {
                     qf * inv_qb / denominator
@@ -1006,6 +1068,131 @@ fn crowding(ratio: f64) -> (f64, f64) {
     )
 }
 
+impl super::TransistorSensitivity for Bjt {
+    fn parameters(&self) -> Vec<(&'static str, f64)> {
+        let p = &self.nominal;
+        let mut axes = vec![("is", p.isat), ("bf", p.bf), ("br", p.br)];
+        // VAF=0 disables the Early term. A missing prime node changes
+        // topology at R=0, so neither limit is a regular card coordinate.
+        if self.model.vaf.is_finite() {
+            axes.push(("vaf", self.model.vaf));
+        }
+        for (i, name) in ["rc", "rb", "re"].into_iter().enumerate() {
+            if self.external[i] != i {
+                axes.push((name, p.series[i]));
+            }
+        }
+        axes
+    }
+
+    fn partial(&self, axis: &str, x: &[f64], out: &mut LocalStamp) -> Result<()> {
+        out.clear(self.nodes.len());
+        let m = &self.model;
+        let p = &self.nominal;
+        let sign = self.kind.sign();
+        let [vbe, vbc] = self.junctions(x);
+        let (ifwd, _, ile, _) = self.be.at(vbe);
+        let (irev, _, ilc, _) = self.bc.at(vbc);
+        let q = self.base_charge(vbe, vbc, ifwd, irev);
+        // Both transport junctions scale with the same card IS, even
+        // though BC has a second area factor. ISE and ISC are independent.
+        let (df, dr) = if axis == "is" {
+            (ifwd / p.isat, irev / p.isat)
+        } else {
+            (0., 0.)
+        };
+        let dbe = if axis == "bf" {
+            -ifwd / m.bf / p.bf
+        } else {
+            df / m.bf
+        };
+        let dbc = if axis == "br" {
+            -irev / m.br / p.br
+        } else {
+            dr / m.br
+        };
+        let de = if axis == "vaf" {
+            q.early_slope * (vbc / m.vaf) / m.vaf
+        } else {
+            0.
+        };
+        if axis == "is" && 1. + 4. * q.q2 == 0. {
+            return Err(error("non-differentiable BJT roll-off at zero root"));
+        }
+        let droll = if q.root > 0. && axis == "is" {
+            (df / m.ikf + dr / m.ikr) / q.denominator
+        } else {
+            0.
+        };
+        let dinv = (de - q.inv_qb * droll) / q.rolloff;
+        let dt = (df - dr) * q.inv_qb + (ifwd - irev) * dinv;
+        out.f[0] = sign * (dt - dbc);
+        out.f[1] = sign * (dbe + dbc);
+        out.f[2] = -sign * (dt + dbe);
+
+        // Only the diffusion charges depend directly on these parameters.
+        if m.tf != 0. || m.tr != 0. {
+            let dqe = if m.tf != 0. {
+                let (tf, d_forward, _) = self.transit_time(vbe, vbc, ifwd);
+                d_forward * df * q.inv_qb + tf * ifwd * dinv
+            } else {
+                0.
+            };
+            let dqc = m.tr * dr;
+            out.q[0] = -sign * dqc;
+            out.q[1] = sign * (dqe + dqc);
+            out.q[2] = -sign * dqe;
+        }
+
+        for (pin, (name, r)) in [("rc", m.rc), ("rb", m.rb), ("re", m.re)]
+            .into_iter()
+            .enumerate()
+        {
+            let ext = self.external[pin];
+            if ext == pin {
+                continue;
+            }
+            let dr = if axis == name { r / p.series[pin] } else { 0. };
+            let (r, dr) = if pin == 1 && (p.explicit_rbm || m.rbm != Some(m.rb)) {
+                let rbm = m.rbm.unwrap_or(r);
+                let span = r - rbm;
+                // With implicit RBM, both endpoints track RB, including TRM.
+                let dmin = if !p.explicit_rbm && axis == "rb" {
+                    rbm / p.series[1]
+                } else {
+                    0.
+                };
+                let (weight, dw) = if m.irb != 0. {
+                    let ib = (ifwd / m.bf + ile) + (irev / m.br + ilc);
+                    let ratio = ib / m.irb;
+                    if ratio == 1e-9 && span != 0. && dbe + dbc != 0. {
+                        return Err(error("non-differentiable BJT base crowding floor"));
+                    }
+                    let (w, slope) = crowding(ratio);
+                    (
+                        w,
+                        if slope == 0. {
+                            0.
+                        } else {
+                            slope * (dbe + dbc) / ib
+                        },
+                    )
+                } else {
+                    (q.inv_qb, dinv)
+                };
+                (rbm + span * weight, dmin + (dr - dmin) * weight + span * dw)
+            } else {
+                (r, dr)
+            };
+            let di = -(x[ext] - x[pin]) / r * (dr / r);
+            out.f[ext] += di;
+            out.f[pin] -= di;
+        }
+        out.scale(self.multiplier);
+        Ok(())
+    }
+}
+
 impl DeviceEval for Bjt {
     fn noise_capability(&self) -> crate::NoiseCapability {
         if self.model.kf == 0. {
@@ -1070,10 +1257,6 @@ impl DeviceEval for Bjt {
             ]);
         }
         Some(h.0)
-    }
-
-    fn check_sensitivity(&self) -> Result<()> {
-        Err(error("BJT parameter sensitivity is unsupported"))
     }
 
     fn check_ac_sensitivity(&self) -> Result<()> {
@@ -1224,6 +1407,55 @@ mod tests {
         let scale: f64 = out.q.iter().map(|q| q.abs()).sum();
         assert!(out.q.iter().sum::<f64>().abs() <= 4. * f64::EPSILON * scale);
         Ok(out)
+    }
+
+    #[test]
+    fn common_emitter_dc_and_transient_sensitivity() -> Result<()> {
+        super::super::sensitivity::certify_transistor(
+            [
+                ("q1.is", 2e-16),
+                ("q1.bf", 110.),
+                ("q1.vaf", 48.),
+                ("q1.rb", 36.),
+                ("q1.rc", 25.),
+                ("q1.re", 9.),
+            ],
+            |[isat, bf, vaf, rb, rc, re]| {
+                format!(
+                    "Vcc vcc 0 5
+Vb base 0 SIN(0.82 0.045 35meg)
+Rb base b 2k
+Rc vcc out 1.8k
+Re e 0 210
+Cload out 0 3p
+Q1 out b e 0 qmod 1.2 m=1.5
+.model qmod NPN(IS={isat} BF={bf} VAF={vaf} RB={rb} RC={rc} RE={re} RBM=6 IRB=15u IKF=3m CJE=1p CJC=0.4p TF=450p XTF=0.7 VTF=4 ITF=0.4m)"
+                )
+            },
+        )
+    }
+
+    #[test]
+    fn reverse_pnp_sensitivity_includes_reverse_charge_and_scaled_beta() -> Result<()> {
+        super::super::sensitivity::certify_transistor(
+            [
+                ("qrev.is", 1.4e-16),
+                ("qrev.br", 9.),
+                ("qrev.vaf", 32.),
+                ("qrev.rb", 60.),
+            ],
+            |[isat, br, vaf, rb]| {
+                format!(
+                    "Vs v 0 -4.5
+Vdrive in 0 SIN(-0.77 0.035 27meg)
+Rin in b 1k
+Rload v out 2k
+Rbias c 0 170
+Qrev c b out 0 m 1.5 m=1.3
+.model m PNP(TNOM=14 IS={isat} BR={br} VAF={vaf} RB={rb} RBM=15 TRB1=0.002 XTB=0.8 IKR=2m NKF=0.65 CJC=1p TR=350p)"
+                )
+            },
+        )
     }
 
     #[test]

@@ -10,7 +10,9 @@ pub enum DcMismatchParameter {
     Osdi(ScopedParam),
     /// Case-insensitive flattened R, L or controlled gain name, MOS1
     /// .w, .l, .vth0 (signed), .kp, .lambda, .tox, diode
-    /// .rs, .is or .vt, switch .ron or .roff, or source .dc.
+    /// .rs, .is or .vt, switch .ron or .roff, source .dc, BJT .is, .bf,
+    /// .br, active .vaf/.rb/.rc/.re, JFET .vto, .beta, .lambda or .is,
+    /// or lossless line .z0 or .td (both zero at DC).
     /// An independent DC source also accepts its bare element name.
     Primitive(String),
 }
@@ -354,6 +356,10 @@ impl Circuit {
             }
         });
         let mut parts = self.collect_partials(bias, false, devices)?;
+        self.transistor_partials(bias, &mut parts, |label| {
+            names.contains_key(&label.to_ascii_lowercase())
+        })?;
+        self.line_partials(&mut parts, false);
         process.route_rows(self);
         if names.keys().any(|name| self.thermal_axis(name).is_some()) {
             self.thermal_partials(bias, &mut parts)?;

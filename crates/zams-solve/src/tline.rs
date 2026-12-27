@@ -2,6 +2,8 @@
 //! Both branch currents of a two-port point into the line.
 #[path = "tline/checkpoint.rs"]
 mod checkpoint;
+#[path = "tline/sensitivity.rs"]
+mod sensitivity;
 #[path = "tline/window.rs"]
 mod window;
 use super::*;
@@ -147,6 +149,30 @@ impl Line {
             let (p, n) = self.ports()[k];
             voltage(x, p) - voltage(x, n) + self.spec.z0 * x[self.currents[k].0]
         })
+    }
+
+    // Contract -h^T dF for V_k - Z0 I_k - exp(-jω TD)(V_j + Z0 I_j).
+    // Match the phase evaluation order in the forward frequency sweep.
+    pub(super) fn ac_partials(
+        &self,
+        hz: f64,
+        x: &[crate::Complex64],
+        h: &[crate::Complex64],
+    ) -> [crate::Complex64; 2] {
+        use crate::Complex64 as Z;
+        use std::f64::consts::TAU;
+        let (sin, cos) = (-(hz * self.spec.td) * TAU).sin_cos();
+        let phase = Z::new(cos, sin);
+        let mut dz = Z::default();
+        let mut dt = Z::default();
+        for k in 0..2 {
+            let row = self.currents[k].0;
+            let other = x[self.currents[1 - k].0];
+            let wave = sens::difference(x, self.ports()[1 - k]) + other * self.spec.z0;
+            dz += h[row] * (x[row] + phase * other);
+            dt += h[row] * (phase * wave) * Z::new(0., -hz) * TAU;
+        }
+        [dz, dt]
     }
 }
 
