@@ -1,0 +1,352 @@
+//! Exercise the real deck loader and compare to independent, re-biased sweeps.
+#[path = "support/wave_a.rs"]
+mod wave_a;
+use wave_a::{
+    json::{parse, Json},
+    Fixture,
+};
+
+const MATCHING: &str = include_str!("sp_noise_sens/matching.sp");
+const AMPLIFIER: &str = include_str!("sp_noise_sens/amplifier.sp");
+
+fn sweep(f: &Fixture, command: &str, flags: &[&str]) -> Json {
+    parse(&f.run(
+        &[&[command, "test.sp", "--format", "json"][..], flags].concat(),
+        0,
+    ))
+}
+
+fn adjoint(f: &Fixture, command: &str, options: &[&str]) -> Json {
+    let run = |threads, format: &[&str]| {
+        let base = [command, "--sens", "test.sp", "--threads", threads];
+        f.run(&[base.as_slice(), options, format].concat(), 0)
+    };
+    let full = run("1", &["--format", "json"]);
+    assert_eq!(full, run("4", &["--format", "json"]));
+    // The result/2 preview, including its provenance, must also agree.
+    let report = run("1", &["--json"]);
+    assert_eq!(report, run("4", &["--json"]));
+    let doc = parse(&report);
+    let table = &doc["runs"].array()[0]["table"];
+    let result = parse(&full);
+    assert_eq!(
+        table["total_rows"].number() as usize,
+        result["rows"].array().len()
+    );
+    result
+}
+
+// Ordinary CLI solves on both sides. No adjoint output enters the oracle.
+fn perturbed(f: &Fixture, cmd: &str, key: &str, value: f64) -> (Json, Json, f64) {
+    let h = value * 1e-5;
+    let run = |x| sweep(f, cmd, &["--set", &format!("{key}={x:e}")]);
+    (run(value + h), run(value - h), h)
+}
+
+fn near(actual: f64, expected: f64, tol: f64) {
+    let error = ((actual - expected) / expected).abs();
+    assert!(
+        error <= tol,
+        "{actual:e} != {expected:e}, relative error {error:e}"
+    );
+}
+
+fn check_ranking(rows: &[Json], rank: usize, derivative: usize) {
+    let mut previous = f64::INFINITY;
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row.at(rank), (i + 1) as f64);
+        let score = row.at(derivative).abs();
+        assert!(score.is_finite() && score <= previous);
+        previous = score;
+    }
+}
+
+#[test]
+fn s11_and_s21_match_complex_and_magnitude_differences() {
+    let f = Fixture::new(MATCHING);
+    let report = adjoint(&f, "sp", &[]);
+    let nominal = sweep(&f, "sp", &[]);
+    let rows = report["rows"].array();
+    let grid = nominal["rows"].array();
+    assert_eq!(grid.len(), 5);
+    let n = rows.len() / (grid.len() * 4);
+    assert!(n >= 15);
+    assert_eq!(rows.len(), grid.len() * 4 * n);
+    for (group, chunk) in rows.chunks_exact(n).enumerate() {
+        check_ranking(chunk, 5, 10);
+        let ordinary = &grid[group / 4];
+        let entry = group % 4;
+        for row in chunk {
+            assert_eq!(row.at(0), ordinary.at(0));
+            assert_eq!(row.array()[1].string(), ["s11", "s12", "s21", "s22"][entry]);
+            let (re, im) = (ordinary.at(1 + 2 * entry), ordinary.at(2 + 2 * entry));
+            near(row.at(2), re, 1e-9);
+            near(row.at(3), im, 1e-9);
+            near(row.at(4), re.hypot(im), 1e-9);
+        }
+    }
+    for (label, key, value) in [
+        ("rd", "rch", 135.),
+        ("lg", "lgval", 6e-9),
+        ("ci", "cinval", 3.3e-12),
+        ("m1.w", "wid", 210e-6),
+        ("m1.l", "len", 0.25e-6),
+    ] {
+        let (plus, minus, h) = perturbed(&f, "sp", key, value);
+        for (i, (a, b)) in plus["rows"]
+            .array()
+            .iter()
+            .zip(minus["rows"].array())
+            .enumerate()
+        {
+            for entry in [0, 2] {
+                let start = (4 * i + entry) * n;
+                let row = rows[start..start + n]
+                    .iter()
+                    .find(|row| row.array()[6].string() == label)
+                    .unwrap();
+                near(row.at(7), value, 1e-14);
+                let j = 1 + 2 * entry;
+                let magnitude = |x: &Json| x.at(j).hypot(x.at(j + 1));
+                near(row.at(8), (a.at(j) - b.at(j)) / (2. * h), 1e-4);
+                near(row.at(9), (a.at(j + 1) - b.at(j + 1)) / (2. * h), 1e-4);
+                near(row.at(10), (magnitude(a) - magnitude(b)) / (2. * h), 1e-4);
+            }
+        }
+    }
+}
+
+#[test]
+fn noise_figure_and_output_psd_match_rebiased_amplifier() {
+    let f = Fixture::new(AMPLIFIER);
+    let report = adjoint(&f, "noise", &["--rs", "Rs"]);
+    let nominal = sweep(&f, "noise", &[]);
+    let rows = report["rows"].array();
+    let grid = nominal["rows"].array();
+    assert_eq!(grid.len(), 5);
+    let n = rows.len() / grid.len();
+    assert!(n >= 12);
+    assert_eq!(rows.len(), grid.len() * n);
+    // The independent noise command supplies input PSD for a voltage drive.
+    let nf = |x: &Json, r: f64| 10. * (x.at(2) / (4. * 1.380649e-23 * 300.15 * r)).log10();
+    for (chunk, ordinary) in rows.chunks_exact(n).zip(grid) {
+        check_ranking(chunk, 3, 7);
+        for row in chunk {
+            assert_eq!(row.at(0), ordinary.at(0));
+            near(row.at(1), ordinary.at(1), 1e-9);
+            near(row.at(2), nf(ordinary, 50.), 1e-9);
+        }
+    }
+    for (label, key, value) in [
+        ("rs", "rsrc", 50.),
+        ("rload", "rch", 1200.),
+        ("cin", "cinval", 3e-12),
+        ("ldeg", "ldval", 15e-9),
+        ("m1.w", "wid", 55e-6),
+        ("m1.l", "len", 0.5e-6),
+    ] {
+        let (plus, minus, h) = perturbed(&f, "noise", key, value);
+        let dr = if label == "rs" { h } else { 0. };
+        for ((a, b), chunk) in plus["rows"]
+            .array()
+            .iter()
+            .zip(minus["rows"].array())
+            .zip(rows.chunks_exact(n))
+        {
+            let row = chunk
+                .iter()
+                .find(|row| row.array()[4].string() == label)
+                .unwrap();
+            near(row.at(5), value, 1e-14);
+            near(row.at(6), (a.at(1) - b.at(1)) / (2. * h), 1e-4);
+            near(
+                row.at(7),
+                (nf(a, 50. + dr) - nf(b, 50. - dr)) / (2. * h),
+                1e-4,
+            );
+        }
+    }
+}
+
+#[test]
+fn norton_drive_distinguishes_fixed_and_tracking_noise_reference() {
+    let f = Fixture::new(
+        "* Norton source\nIin 0 in dc 0 ac 2\nRs in 0 75\n.noise v(in) Iin lin 1 1g 1g\n",
+    );
+    let fixed = sweep(&f, "noise", &["--sens"]);
+    let tracked = sweep(&f, "noise", &["--sens", "--rs", "Rs"]);
+    let resistor = |doc: &Json| {
+        doc["rows"]
+            .array()
+            .iter()
+            .position(|r| r.array()[4].string() == "rs")
+            .unwrap()
+    };
+    let row = &fixed["rows"].array()[resistor(&fixed)];
+    near(row.at(2), 10. * (50_f64 / 75.).log10(), 1e-12);
+    near(row.at(6), 4. * 1.380649e-23 * 300.15, 1e-12);
+    near(row.at(7), -10. / (std::f64::consts::LN_10 * 75.), 1e-12);
+    let row = &tracked["rows"].array()[resistor(&tracked)];
+    assert!(row.at(2).abs() < 1e-12 && row.at(7).abs() < 1e-12);
+}
+
+#[test]
+fn exact_match_keeps_complex_derivative_and_marks_undefined_magnitude() {
+    let f = Fixture::new("* Exact match\nP1 p 0 port=1 z0=1\nRsh p 0 1\n.sp lin 1 1g 1g\n");
+    assert_eq!(
+        f.run(&["sp", "test.sp"], 0),
+        "frequency_hz,s11_re,s11_im\n1000000000,0,0\n"
+    );
+    let report = sweep(&f, "sp", &["--sens"]);
+    let row = &report["rows"].array()[0];
+    assert_eq!(row.at(4), 0.);
+    assert_eq!(row.at(8), 0.5);
+    assert_eq!(row.at(9), 0.);
+    assert!(matches!(row.array()[10], Json::Null));
+    assert!(f
+        .run(&["sp", "test.sp", "--sens"], 0)
+        .ends_with(",0.5,0,\n"));
+}
+
+#[test]
+fn csv_ranks_and_frequency_overrides_apply_per_entry_and_deck_point() {
+    for (cmd, deck, entries, heading) in [
+        (
+            "sp",
+            MATCHING,
+            4,
+            "frequency_hz,entry,s_re,s_im,s_mag,rank,parameter,nominal,d_s_re,d_s_im,d_s_mag",
+        ),
+        (
+            "noise",
+            AMPLIFIER,
+            1,
+            "frequency_hz,output_psd,nf_db,rank,parameter,nominal,d_output_psd,d_nf_db",
+        ),
+    ] {
+        let f = Fixture::new(deck);
+        let text = f.run(
+            &[cmd, "test.sp", "--sens", "--start", "2g", "--top-k", "2"],
+            0,
+        );
+        assert_eq!(text.lines().next(), Some(heading));
+        assert_eq!(text.lines().count(), 1 + entries * 2);
+        let stepped = adjoint(
+            &f,
+            cmd,
+            &["--top-k", "1", "--start", "2g", "--set", "rch=120,150"],
+        );
+        let rows = stepped["rows"].array();
+        assert_eq!(rows.len(), 2 * entries);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.at(0), if i < entries { 120. } else { 150. });
+            assert_eq!(row.at(1), 2e9);
+            assert_eq!(row.at(if cmd == "sp" { 6 } else { 4 }), 1.);
+        }
+    }
+}
+
+fn reject(f: &Fixture, cmd: &str, flags: &[&str], code: i32, reason: &str) {
+    let report = f.run(&[&[cmd, "test.sp", "--json"][..], flags].concat(), code);
+    let doc = parse(&report);
+    assert_eq!(doc["exit_code"].number(), code as f64);
+    assert!(doc["runs"].array().is_empty(), "{report}");
+    assert!(report.contains(reason), "{report}");
+}
+
+#[test]
+fn incompatible_modes_fail_before_publishing_results() {
+    let f = Fixture::new(MATCHING);
+    for (cmd, flags, reason) in [
+        ("sp", &["--sens", "--mixed-mode"][..], "--mixed-mode"),
+        ("sp", &["--sens", "--touchstone", "bad.s2p"], "--touchstone"),
+        ("sp", &["--top-k", "2"], "requires --sens"),
+        ("sp", &["--sens", "--sens"], "repeated option"),
+        ("noise", &["--sens", "--group-by", "net"], "--group-by"),
+        ("noise", &["--sens", "--modal-cert"], "--modal-cert"),
+        ("noise", &["--sens", "--tdnoise"], "--sens"),
+        ("noise", &["--sens", "--raw-out", "bad.raw"], "--raw-out"),
+        ("noise", &["--rs", "50"], "requires --sens"),
+    ] {
+        reject(&f, cmd, flags, 2, reason);
+    }
+    assert!(!f.0.join("bad.s2p").exists() && !f.0.join("bad.raw").exists());
+}
+
+#[test]
+fn invalid_decks_and_undefined_noise_figure_fail_closed() {
+    let f = Fixture::new(AMPLIFIER);
+    reject(
+        &f,
+        "noise",
+        &["--sens", "--rs", "0"],
+        3,
+        "positive source resistance",
+    );
+    reject(
+        &f,
+        "noise",
+        &["--sens", "--rs", "Missing"],
+        4,
+        "unknown noise reference resistor",
+    );
+    reject(
+        &f,
+        "noise",
+        &["--sens", "--probe", "v(out,out)"],
+        4,
+        "distinct",
+    );
+    reject(
+        &f,
+        "sp",
+        &["--sens", "--start", "1g"],
+        3,
+        "at least one RF port",
+    );
+    let f = Fixture::new(
+        "* Isolated output\nVin in 0 ac 1\nR1 out 0 50\n.noise v(out) Vin lin 1 1g 1g\n",
+    );
+    reject(&f, "noise", &["--sens"], 4, "transfer gain");
+    let f = Fixture::new(&MATCHING.replace("W={wid}", "M=2 W={wid}"));
+    reject(&f, "sp", &["--sens"], 4, "multiplier");
+}
+
+#[test]
+fn three_ports_preserve_number_order_and_stable_sensitivity_ties() {
+    // Identical parallel branches give equal slopes for every ordered wave.
+    let f = Fixture::new(
+        "* Three port tap
+P3 c 0 port=3 z0=75
+P1 a 0 port=1 z0=50
+P2 b 0 port=2 z0=60
+Rfirst a b 30
+Rsecond a b 30
+Rtap b c 90
+Cload c 0 1p
+.sp lin 23 200meg 2g
+",
+    );
+    let report = adjoint(&f, "sp", &[]);
+    let nominal = sweep(&f, "sp", &[]);
+    let rows = report["rows"].array();
+    assert_eq!(rows.len(), 23 * 9 * 4);
+    for (group, chunk) in rows.as_chunks::<4>().0.iter().enumerate() {
+        let entry = group % 9;
+        let ordinary = &nominal["rows"].array()[group / 9];
+        let name = format!("s{}{}", entry / 3 + 1, entry % 3 + 1);
+        assert_eq!(chunk[0].array()[1].string(), name);
+        assert!((chunk[0].at(2) - ordinary.at(1 + 2 * entry)).abs() < 1e-12);
+        assert!((chunk[0].at(3) - ordinary.at(2 + 2 * entry)).abs() < 1e-12);
+        let position = |label| {
+            chunk
+                .iter()
+                .position(|row| row.array()[6].string() == label)
+                .unwrap()
+        };
+        let first = position("rfirst");
+        let second = position("rsecond");
+        assert!(first < second);
+        assert_eq!(chunk[first].at(10), chunk[second].at(10));
+    }
+}

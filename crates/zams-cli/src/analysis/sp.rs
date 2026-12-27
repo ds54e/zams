@@ -12,6 +12,14 @@ pub(super) const HELP: &str = "Sweep differential power-wave ports at the deck's
   P1 (p n) port num=1 r=50 dc=0       Spectre port
   analysis sp start=1M stop=1G dec=5  Spectre frequency sweep
   --start HZ [--stop HZ --points N --scale lin|log]  Override the card
+  --sens               Report complex Sij (output i, input j), magnitude and their
+                       adjoint derivatives for flattened R, C, L, MOS1 W/L and other
+                       supported parameters. Port impedances and biases stay fixed.
+  --top-k N            With --sens, limit each entry and frequency to N parameters
+                       ranked by absolute d|Sij|/dp in SI units. At zero magnitude
+                       this derivative is null (empty in CSV) and rank uses |dSij/dp|.
+                       Omit mixed mode, Touchstone and RAW output. Use --format json
+                       for all rows. --json records one solver worker per frequency.
   --mixed-mode          Include differential/common waves for adjacent pairs in port order
   --touchstone FILE.sNp               Write network data for a single deck point
   --touchstone-format RI|MA|DB        Rectangular (default), magnitude or dB with degrees
@@ -327,6 +335,72 @@ pub(super) fn two_port_sweep(
         .map_err(crate::outcome::execution)
 }
 
+fn entry_name(i: usize, j: usize, ports: usize) -> String {
+    let separator = if ports > 9 { "_" } else { "" };
+    format!("s{i}{separator}{j}")
+}
+
+fn sensitivities(deck: &LoadedDeck, grid: &[f64], workers: usize, table: &mut Table) -> Result<()> {
+    if deck.rf.mixed_mode {
+        return Err("sp --sens does not support a mixed-mode sweep".into());
+    }
+    let c = circuit(deck)?;
+    deck.resistances(&c)?.check_implicit_dc(&c)?;
+    let sweep = c
+        .sparam_adjoint(grid, workers, &Backend::Auto)
+        .map_err(crate::outcome::execution)?;
+    let labels = table.rf_parameter_fields(deck, &sweep.parameters)?;
+    table.columns(
+        [
+            "frequency_hz",
+            "entry",
+            "s_re",
+            "s_im",
+            "s_mag",
+            "rank",
+            "parameter",
+            "nominal",
+            "d_s_re",
+            "d_s_im",
+            "d_s_mag",
+        ]
+        .map(String::from),
+    )?;
+    for point in sweep.points {
+        let hz = point.frequency_hz;
+        for (i, row) in point.s.iter().enumerate() {
+            for (j, &s) in row.iter().enumerate() {
+                let entry = super::hb::quoted(&entry_name(i + 1, j + 1, point.s.len()), table.json);
+                let mag = s.abs();
+                if !mag.is_finite() {
+                    return Err(format!("non-finite S magnitude at {hz} Hz").into());
+                }
+                // Project dS onto the unit phasor. Normalizing first avoids
+                // squaring a tiny response or dividing by zero at a null.
+                let unit = (mag != 0.).then(|| Z::new(s.re / mag, s.im / mag));
+                let rows = labels
+                    .iter()
+                    .zip(&point.derivatives[i][j])
+                    .map(|(label, &ds)| {
+                        let dm = unit.map(|u| u.re.mul_add(ds.re, u.im * ds.im));
+                        (label, ds, dm)
+                    });
+                let ranked = table.contributors(rows, |(_, ds, dm)| dm.unwrap_or_else(|| ds.abs()));
+                for (rank, (label, ds, dm)) in ranked.enumerate() {
+                    if dm.is_some_and(|v| !v.is_finite()) {
+                        return Err(format!("non-finite S magnitude derivative at {hz} Hz").into());
+                    }
+                    table.screening_row(
+                        format_args!("{hz},{entry},{},{},{mag},{},{label}", s.re, s.im, rank + 1),
+                        [Some(ds.re), Some(ds.im), dm],
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn run(
     deck: &LoadedDeck,
     flags: &Flags,
@@ -352,6 +426,9 @@ pub(super) fn run(
             format!("SP noise requires exactly two analyzed RF ports, got {n}"),
         )
         .into());
+    }
+    if flags.contains_key("--sens") {
+        return sensitivities(deck, &grid, workers, table);
     }
     let mixed = deck.rf.mixed_mode || flags.contains_key("--mixed-mode");
     let (pairs, unpaired) = ports.as_chunks::<2>();
@@ -392,11 +469,7 @@ pub(super) fn run(
     let mut columns = vec!["frequency_hz".to_owned()];
     for i in 1..=n {
         for j in 1..=n {
-            let name = if n > 9 {
-                format!("s{i}_{j}")
-            } else {
-                format!("s{i}{j}")
-            };
+            let name = entry_name(i, j, n);
             columns.extend([format!("{name}_re"), format!("{name}_im")]);
         }
     }

@@ -65,7 +65,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("op", "Inspect device operating points"),
     ("dc", "Sweep DC bias or select --tf or --gm-id"),
     ("ac", "Sweep frequency or select --xf or --pz"),
-    ("noise", "Compute input and output noise spectra"),
+    (
+        "noise",
+        "Compute noise spectra or use --sens for noise figure sensitivities",
+    ),
     ("stb", "Measure loop stability margins"),
     (
         "eye",
@@ -98,7 +101,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "Solve a free-running oscillator or rank frequency sensitivities with --sens",
     ),
     ("hb", "Solve harmonic balance and sideband analyses"),
-    ("sp", "Compute scattering parameters"),
+    (
+        "sp",
+        "Compute scattering parameters or their sensitivities with --sens",
+    ),
     ("cosim", "Run analog and digital simulation together"),
     ("rpc", "Serve stateful JSON-RPC 2.0 over stdio"),
     (
@@ -343,6 +349,7 @@ fn can_stand_alone(command: &str, flag: &str) -> bool {
             ("sim" | "tran", "--dwr-audit") | ("check", "--dwr")
         )
         || (command == "osc" && flag == "--sens")
+        || (matches!(command, "sp" | "noise") && flag == "--sens")
         || crate::sim::is_switch(flag)
         || matches!(
             flag,

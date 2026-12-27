@@ -23,7 +23,7 @@ Circuit simulation:
   op         Inspect device operating points
   dc         Sweep DC bias or select --tf or --gm-id
   ac         Sweep frequency or select --xf or --pz
-  noise      Compute input and output noise spectra
+  noise      Compute noise spectra or use --sens for noise figure sensitivities
   stb        Measure loop stability margins
   eye        Measure a fixed-clock NRZ eye and rank sensitivities on a SPICE deck
   sens       Compute adjoint sensitivities
@@ -37,7 +37,7 @@ RF analysis:
   pss        Solve periodic steady state or select --pac or --pnoise
   osc        Solve a free-running oscillator or rank frequency sensitivities with --sens
   hb         Solve harmonic balance and sideband analyses
-  sp         Compute scattering parameters
+  sp         Compute scattering parameters or their sensitivities with --sens
 
 Mixed-signal simulation and automation:
   cosim      Run analog and digital simulation together
@@ -391,6 +391,14 @@ Compute one-sided power spectra using .noise V(out[,ref]) input LIN|DEC|OCT coun
             [--clock Vclk --held V --input V(in) --next-sample SEC]
   Transient modes use a .tran deck and accept --flicker [--noise-fmax HZ].
   --probe V(out[,ref])  Override the output voltage (output PSD in V²/Hz)
+  --sens               Differentiate output PSD and noise figure (dB) at each frequency.
+                       Rank flattened R, C, L, MOS1 W/L and other supported parameters
+                       by absolute d(NF_dB)/dp in SI units. --top-k limits this ranking.
+  --rs OHM|NAME        With --sens, use a fixed resistance (default 50 ohms at circuit
+                       temperature) or a named resistor including its temperature and
+                       reference derivative. Use 4kTR for voltage and 4kT/R for current.
+                       Omit --group-by, --modal-cert and RAW output. Use --format json
+                       for all rows. --json records one solver worker per frequency.
   --modal-cert         Use certified modal RC reduction for total frequency-domain noise.
                        Omit --group-by and --top-k. Ineligible circuits and uncertified
                        frequencies use full solves. --json reports modes, certified points,
@@ -1042,6 +1050,14 @@ Sweep differential power-wave ports at the deck's DC bias.
   P1 (p n) port num=1 r=50 dc=0       Spectre port
   analysis sp start=1M stop=1G dec=5  Spectre frequency sweep
   --start HZ [--stop HZ --points N --scale lin|log]  Override the card
+  --sens               Report complex Sij (output i, input j), magnitude and their
+                       adjoint derivatives for flattened R, C, L, MOS1 W/L and other
+                       supported parameters. Port impedances and biases stay fixed.
+  --top-k N            With --sens, limit each entry and frequency to N parameters
+                       ranked by absolute d|Sij|/dp in SI units. At zero magnitude
+                       this derivative is null (empty in CSV) and rank uses |dSij/dp|.
+                       Omit mixed mode, Touchstone and RAW output. Use --format json
+                       for all rows. --json records one solver worker per frequency.
   --mixed-mode          Include differential/common waves for adjacent pairs in port order
   --touchstone FILE.sNp               Write network data for a single deck point
   --touchstone-format RI|MA|DB        Rectangular (default), magnitude or dB with degrees

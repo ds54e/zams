@@ -6,6 +6,7 @@ use crate::probe_core::ac_value;
 use crate::{deck::TypedNoise, periodic::noise::Contributor};
 use raw::Sample::{Complex, Real};
 use std::{collections::BTreeSet, sync::Arc};
+use zams_solve::noise_adjoint::{NoiseAdjointOptions, NoiseQuadrature, SourceResistance};
 use zams_solve::{ac_recycling::SweepConfig, AcSweep, Complex64, Node, GROUND};
 
 fn noise_error(e: zams_api::AmsError) -> Box<dyn std::error::Error> {
@@ -342,6 +343,17 @@ pub(crate) fn noise_nodes(
     Ok((node(&output.0)?, node(&output.1)?))
 }
 
+fn noise_reference<'a>(deck: &'a LoadedDeck, flags: &'a Flags) -> Result<SourceResistance<'a>> {
+    let Some(value) = flags.get("--rs") else {
+        return Ok(SourceResistance::Fixed(50.));
+    };
+    match number("--rs", value) {
+        Ok(r) if r > 0. => Ok(SourceResistance::Fixed(r)),
+        Ok(_) => Err("--rs requires a positive source resistance".into()),
+        Err(_) => Ok(SourceResistance::Resistor(deck.element_name(value)?)),
+    }
+}
+
 pub(super) fn run(
     command: &str,
     deck: &LoadedDeck,
@@ -376,6 +388,7 @@ pub(super) fn run(
         .transpose()?;
     let mut excitation = None;
     let (c, typed_noise) = if command == "noise"
+        && !flags.contains_key("--sens")
         && (flags.contains_key("--top-k") || flags.contains_key("--group-by"))
     {
         deck.noise_circuit()?
@@ -510,6 +523,45 @@ pub(super) fn run(
                 .as_ref()
                 .filter(|_| !flags.contains_key("--probe"));
             let output = noise_nodes(&c, &(p, n), origin)?;
+            if flags.contains_key("--sens") {
+                let options = NoiseAdjointOptions {
+                    source,
+                    resistance: noise_reference(deck, flags)?,
+                    quadrature: NoiseQuadrature::PowerLaw,
+                    workers,
+                };
+                let sweep = c
+                    .noise_adjoint(&freqs, output, options, &Backend::Auto)
+                    .map_err(noise_error)?;
+                let labels = table.rf_parameter_fields(deck, &sweep.parameters)?;
+                table.columns(
+                    [
+                        "frequency_hz",
+                        "output_psd",
+                        "nf_db",
+                        "rank",
+                        "parameter",
+                        "nominal",
+                        "d_output_psd",
+                        "d_nf_db",
+                    ]
+                    .map(String::from),
+                )?;
+                for point in sweep.points {
+                    let base = table.screening_fields(
+                        [point.frequency_hz, point.output_psd, point.nf_db].map(Some),
+                    );
+                    let rows = labels.iter().zip(point.d_output_psd).zip(point.d_nf_db);
+                    let ranked = table.contributors(rows, |(_, d_nf)| *d_nf);
+                    for (rank, ((label, d_psd), d_nf)) in ranked.enumerate() {
+                        table.screening_row(
+                            format_args!("{base},{},{label}", rank + 1),
+                            [Some(d_psd), Some(d_nf)],
+                        );
+                    }
+                }
+                return Ok(());
+            }
             if let Some(mode) = flags.get("--group-by") {
                 let ranked = c.grouped_noise_sweep(
                     &freqs,
