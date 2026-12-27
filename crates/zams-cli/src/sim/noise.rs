@@ -27,7 +27,11 @@ pub(crate) fn spice_options(
             return Err(format!("unsupported .trannoise parameter {key}").into());
         }
         let raw = words.join(" ");
-        let val = if key == "flicker" {
+        let val = if key == "fmax" && raw.eq_ignore_ascii_case("auto") {
+            // Preserve the keyword for the same scoped ambiguity check as
+            // .options trannoise_fmax. Braced names still go through bind.
+            raw
+        } else if key == "flicker" {
             u8::from(crate::rf::flicker_switch(&raw)?).to_string()
         } else if key == "seed" {
             // Match .options and --noise-seed without rounding a scaled
@@ -157,12 +161,35 @@ impl LoadedDeck {
         .unwrap_or(false))
     }
 
+    pub(super) fn auto_noise_fmax(&self, flags: &Map) -> bool {
+        [
+            flags.get("--noise-fmax"),
+            self.options.get("trannoise_fmax"),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|v| v.eq_ignore_ascii_case("auto"))
+    }
+
     pub(crate) fn transient_noise_settings(&self, flags: &Map, stop: f64) -> Result<Config> {
         // This path consumes the noise settings before returning the configuration.
         let mut config = self.base.transient_config()?;
+        // Use only the validated, explicit TMAX. The effective max_step can
+        // come from TSTEP or change later under a preset or measurement.
+        let auto = if self.auto_noise_fmax(flags) {
+            let tmax = self
+                .tran_max_step()
+                .ok_or("noise fmax auto requires an explicit .tran tmax")?;
+            Some(0.25 / tmax)
+        } else {
+            None
+        };
         crate::limits::transient(config.max_step, stop)?;
         let options = &self.options;
-        let fmax = setting(flags, options, "fmax", scalar)?;
+        let fmax = setting(flags, options, "fmax", |v| match auto {
+            Some(hz) if v.eq_ignore_ascii_case("auto") => Ok(hz),
+            _ => scalar(v),
+        })?;
         let seed = setting(flags, options, "seed", |v| Ok(crate::integer::<u64>(v)?))?;
         let scale = setting(flags, options, "scale", scalar)?;
         let Some(fmax) = fmax else {
@@ -176,7 +203,7 @@ impl LoadedDeck {
             return Ok(config);
         };
         let scale = scale.unwrap_or(1.);
-        if fmax <= 0. || !(0.5 / fmax).is_finite() {
+        if !fmax.is_finite() || fmax <= 0. || !(0.5 / fmax).is_finite() {
             return Err("noise fmax must define a finite positive cell width".into());
         }
         if fmax * stop > 5_000_000. {
@@ -196,5 +223,125 @@ impl LoadedDeck {
             .collect();
         config.noise_scale = scale;
         Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{machine::object, sim::run_with_output, Result, Scratch};
+    use std::{fs, io};
+
+    const RC: &str = "thermal RC\nR1 out 0 1k\nC1 out 0 1p\n.tran 100p 2n";
+
+    fn simulate(deck: &str, options: &str) -> Result<(Vec<u8>, String)> {
+        let dir = Scratch::new()?;
+        let netlist = dir.0.join("noise.sp");
+        let json = dir.0.join("run.json");
+        let wave = dir.0.join("run.zwf");
+        fs::write(&netlist, deck)?;
+        let mut args = vec![
+            "--netlist".into(),
+            netlist.display().to_string(),
+            "--probe".into(),
+            "v(out)".into(),
+            "--wave-grid".into(),
+            "accepted".into(),
+            "--wave-out".into(),
+            wave.display().to_string(),
+            "--json-out".into(),
+            json.display().to_string(),
+        ];
+        args.extend(options.split_whitespace().map(str::to_owned));
+        run_with_output(args, || Ok(Box::new(io::sink())))?;
+        Ok((fs::read(wave)?, fs::read_to_string(json)?))
+    }
+
+    #[test]
+    fn auto_fmax_replays_numeric_noise_at_every_accepted_step() -> Result<()> {
+        let deck = format!("{RC} 0 37p");
+        let hz = 0.25_f64 / 37e-12;
+        let (reference, report) = simulate(&deck, &format!("--noise-fmax {hz:e}"))?;
+        let explicit = object(&report)?;
+        assert_eq!(explicit["noise_fmax_source"], r#""explicit""#);
+        assert_eq!(explicit["cell_limited_steps"], "27");
+        for (card, args) in [
+            ("", "--noise-fmax AuTo"),
+            (".trannoise fmax=AUTO", ""),
+            (".options trannoise_fmax=auto", ""),
+        ] {
+            let (wave, report) = simulate(&format!("{deck}\n{card}"), args)?;
+            let run = object(&report)?;
+            assert_eq!(run["noise_fmax_source"], r#""auto""#);
+            assert_eq!(run["trannoise"], explicit["trannoise"]);
+            let resolved = object(run["trannoise"])?["fmax_hz"].parse::<f64>()?;
+            assert_eq!(resolved.to_bits(), hz.to_bits());
+            assert_eq!(run["cell_limited_steps"], explicit["cell_limited_steps"]);
+            assert!(wave == reference, "{card} {args}");
+        }
+        let (quiet, report) = simulate(&deck, "")?;
+        assert!(quiet != reference);
+        let run = object(&report)?;
+        for key in ["trannoise", "noise_fmax_source", "cell_limited_steps"] {
+            assert!(!run.contains_key(key));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn auto_fmax_requires_explicit_tmax_and_obeys_cell_limit() {
+        let missing = "noise fmax auto requires an explicit .tran tmax";
+        for (suffix, flags, expected) in [
+            ("", "--noise-fmax auto", missing),
+            ("\n.trannoise fmax=auto", "", missing),
+            (" 0\n.options trannoise_fmax=auto", "", missing),
+            (" 0 5e-17", "--noise-fmax auto", "1e7 cells"),
+            (" 0 37p", "--noise-seed 42", "require a noise fmax"),
+            (
+                " 0 37p\n.trannoise fmax=auto",
+                "--noise-fmax 1g",
+                "conflicts",
+            ),
+        ] {
+            let err = simulate(&format!("{RC}{suffix}"), flags).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn spice_auto_parameter_requires_braces_for_noise_fmax() -> Result<()> {
+        for card in [".trannoise fmax", ".options trannoise_fmax"] {
+            let local = ".subckt load x\nR2 x 0 1k\n.param AUTO=1e9";
+            for deck in [
+                format!("{RC} 0 37p\n{card}=AuTo\n.param AUTO=1e9"),
+                format!("{RC} 0 37p\n{local}\n{card}=AuTo\n.ends\nX1 out load"),
+            ] {
+                let err = simulate(&deck, "").unwrap_err();
+                assert!(err.to_string().contains("ambiguous"), "{err}");
+                let (_, report) = simulate(&deck.replace("AuTo", "{auto}"), "")?;
+                let run = object(&report)?;
+                assert_eq!(run["noise_fmax_source"], r#""explicit""#);
+                assert_eq!(object(run["trannoise"])?["fmax_hz"], "1000000000");
+            }
+            // A parameter in an instantiated child is invisible at the root.
+            let deck = format!("{RC} 0 37p\n{local}\n.ends\nX1 out load\n{card}=auto");
+            let (_, report) = simulate(&deck, "")?;
+            assert_eq!(object(&report)?["noise_fmax_source"], r#""auto""#);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spectre_noisefmax_auto_remains_a_parameter_expression() -> Result<()> {
+        let deck = "simulator lang=spectre\nparameters auto=1G\nR1 (out 0) resistor r=1k\nt tran step=100p stop=2n maxstep=37p noisefmax=auto";
+        let (_, report) = simulate(deck, "")?;
+        let run = object(&report)?;
+        assert_eq!(run["noise_fmax_source"], r#""explicit""#);
+        assert_eq!(object(run["trannoise"])?["fmax_hz"], "1000000000");
+        let err = simulate(&deck.replace("parameters auto=1G\n", ""), "").unwrap_err();
+        assert!(
+            err.to_string().contains("undefined parameter auto"),
+            "{err}"
+        );
+        Ok(())
     }
 }

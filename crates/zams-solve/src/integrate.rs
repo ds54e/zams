@@ -479,6 +479,9 @@ pub struct Stats {
     pub limited_nr: crate::LimitedNrTelemetry,
     pub failures: crate::FailureHistory,
     pub accepted: u64,
+    /// Accepted steps ending at a noise cell boundary since initialization
+    /// or disk restart. This diagnostic is not persisted to disk.
+    pub cell_limited_steps: u64,
     pub rejected: u64,
     pub lte_rejected: u64,
     pub rejection_reasons: RejectionReasons,
@@ -8040,6 +8043,7 @@ impl Simulator {
                 self.controller.next_h = floor;
             }
             if end == cell_end {
+                self.stats.cell_limited_steps += 1;
                 self.controller.freeze_next_cell = true;
                 self.controller
                     .cut_history(self.config.method == Method::Trapezoidal);

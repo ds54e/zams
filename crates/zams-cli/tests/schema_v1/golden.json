@@ -99,7 +99,8 @@
       "json": {
         "schema_version": 1, "tstop": 8e-6, "t_last": 8e-6, "tral_enabled": false,
         "latent_hits": 0, "active_evals": 0,
-        "trannoise": {"flicker": true, "fmax_hz": 500000, "seed": 31, "scale": 1}
+        "trannoise": {"flicker": true, "fmax_hz": 500000, "seed": 31, "scale": 1},
+        "noise_fmax_source": "explicit", "cell_limited_steps": 8
       },
       "waveform": {
         "columns": ["time_s", "v(tank)"],

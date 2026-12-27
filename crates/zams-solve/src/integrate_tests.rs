@@ -52,6 +52,37 @@ fn uic_escape_requires_convergence_and_a_strict_4096_fold_cut() {
 }
 
 #[test]
+fn noise_cell_limited_steps_count_only_accepted_boundaries() -> Result<()> {
+    let width = 2_f64.powi(-32);
+    let stop = 8.5 * width;
+    let run = |noisy: bool, step| -> Result<_> {
+        let config = Config {
+            white_noise_seed: noisy.then_some(173),
+            noise_fmax: noisy.then_some(0.5 / width),
+            method: Method::BackwardEuler,
+            adaptive: false,
+            initial_step: step,
+            max_step: step,
+            ..Default::default()
+        };
+        let circuit = crate::parse_netlist("R1 out 0 1k\nC1 out 0 100p")?;
+        let mut sim = Simulator::new(circuit, config, vec![], true)?;
+        let mut trace = Vec::new();
+        while sim.time < stop {
+            sim.step(stop)?;
+            trace.push((sim.time.to_bits(), sim.x[0].to_bits()));
+        }
+        Ok((trace, sim.stats.cell_limited_steps))
+    };
+    let (clamped, count) = run(true, 4. * width)?;
+    assert_eq!(count, 8);
+    assert_eq!(clamped.len(), 9); // The last half cell ends at tstop.
+    assert_eq!(clamped, run(true, width)?.0);
+    assert_eq!(run(false, 4. * width)?.1, 0);
+    Ok(())
+}
+
+#[test]
 fn uic_escape_preserves_held_noise_and_cell_boundary() -> Result<()> {
     let h = 2_f64.powi(-30);
     let config = Config {

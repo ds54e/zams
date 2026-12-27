@@ -78,10 +78,11 @@ With .option savecurrents, named branch currents supplement default or requested
   --save-at SEC        Save at the first accepted endpoint at or after SEC
   --restart FILE       Resume an analog checkpoint and emit samples strictly after it
   --restore FILE       Alias for --restart
-  --noise-fmax HZ      Hold one noise current per 1/(2*fmax) seconds (up to 1e7 cells)
+  --noise-fmax HZ|auto Hold one noise current per 1/(2*fmax) seconds (up to 1e7 cells).
+                       auto uses 0.25 / TMAX Hz and requires an explicit TMAX on .tran.
   --noise-seed N       Unsigned 64-bit transient noise seed (default 0)
   --noise-scale K      Nonnegative current amplitude multiplier (default 1)
-  .trannoise fmax=HZ [seed=N] [scale=K] or Spectre tran noisefmax=HZ [noiseseed=N] [noisescale=K]
+  .trannoise fmax=HZ|auto [seed=N] [scale=K] or Spectre tran noisefmax=HZ [noiseseed=N] [noisescale=K]
   --noise-flicker      Include 1/f currents from causal Lorentzian banks (0 <= exponent < 2).
                        Use .trannoise flicker=yes or Spectre tran noiseflicker=yes with fmax.
                        Sources include diode KF, typed flicker_noise, pinned PSP103 (swgeo=1),
@@ -3048,13 +3049,18 @@ fn run_with_output(
                             r#","assertion_failure":{{"resolved":{resolved},"soa":{soa}}}"#
                         )?;
                     }
-                    if flicker {
+                    if let Some(fmax) = sim.config.noise_fmax {
+                        let source = if deck.auto_noise_fmax(&flags) {
+                            "auto"
+                        } else {
+                            "explicit"
+                        };
                         write!(
                             metadata,
-                            r#","trannoise":{{"flicker":true,"fmax_hz":{},"seed":{},"scale":{}}}"#,
-                            sim.config.noise_fmax.unwrap(),
+                            r#","trannoise":{{"flicker":{flicker},"fmax_hz":{fmax},"seed":{},"scale":{}}},"noise_fmax_source":"{source}","cell_limited_steps":{}"#,
                             sim.config.white_noise_seed.unwrap(),
-                            sim.config.noise_scale
+                            sim.config.noise_scale,
+                            sim.stats.cell_limited_steps
                         )?;
                     }
                     if let Some((n, count)) = noise_ticer {

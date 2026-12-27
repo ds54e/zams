@@ -2956,6 +2956,11 @@ impl SpiceDeck {
         })
     }
 
+    /// Explicit TMAX from the selected .tran card, before any TSTEP fallback.
+    pub fn tran_max_step(&self) -> Option<f64> {
+        self.tran_max_step
+    }
+
     pub fn transient_config(&self) -> Result<crate::Config> {
         let (step, stop) = self.tran.ok_or_else(|| error("missing .tran"))?;
         validate_tran_window(step, stop, self.tran_start, self.tran_max_step)?;

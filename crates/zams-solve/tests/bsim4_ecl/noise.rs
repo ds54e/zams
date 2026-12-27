@@ -201,6 +201,19 @@ fn bsim4_ecl_forward_reverse_ngspice47_1t_20t_zero_ulp(
     Ok(())
 }
 
+#[test]
+fn bsim4_ecl_nondefault_keta_noise_matches_ngspice47(
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let Some(lib) = library() else { return Ok(()) };
+    let root = osdi_dir::osdi_dir().canonicalize()?;
+    let bench = scratch_bench(&root, "ecl-noise-keta")?;
+    let pair = PAIR
+        .replace("version=4.5", "version=4.83")
+        .replace("tnoimod=0 fnoimod=0", "tnoimod=1 fnoimod=1 keta=-0.12");
+    bench.verify(&pair, ["ma", "mb"], &lib, 0.005)?;
+    Ok(())
+}
+
 const SKY_LOD: &str = "pdk_models/sky130-models/models/parameters/lod.spice";
 
 fn sky130_available() -> std::io::Result<bool> {

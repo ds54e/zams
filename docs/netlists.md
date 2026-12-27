@@ -156,6 +156,18 @@ Transients start at DC by default. `.ic V(out)=1` clamps a node during initializ
 Transient noise keeps the full RC network by default. To opt in to inline TICER, add `.options trannoise_ticer=1` and pass an explicit `--rc-fmax` to `zams sim`. The implicit `mx` cutoff alone leaves the network intact. For example, `.trannoise fmax=500Meg` with `--rc-fmax 1G` checks the reduction through 5 GHz. The noise band edge stays at 500 MHz. The cutoff is the larger of the requested RC band edge and ten times the noise band edge.
 
 The noise pass preserves saved nodes and both terminals of resistors with local temperatures, custom noise or nominal scaling. It skips device folding, coupling lumping, stub pruning and any pivot requiring negative mutual capacitance clipping. Saving all nodes disables reduction. Use `--verbose` or the `ticer` object in `--json-out` to check `noise_f_cut` in Hz, `noise_guard`, protection counts and rejected pivots. A reduced network uses independent noise streams keyed by branch identity, so compare noise power across topologies. With zero eliminations the original streams remain in use.
+For transient noise, `sim --noise-fmax auto`, `.trannoise fmax=auto` and
+`.options trannoise_fmax=auto` use `0.25 / TMAX` Hz. Give an explicit positive
+finite TMAX as the fourth time on `.tran`. For example, `.tran 100p 8n 0 50p`
+selects 5 GHz with `auto`. Omitting the bandwidth leaves noise off and is an
+error if other noise settings are present. If a SPICE parameter named `auto`
+is in scope, use `{auto}` for its value or rename it to use the keyword.
+Spectre `tran noisefmax` always takes a number or expression.
+
+With noise enabled, `sim --json-out FILE`
+reports `trannoise.fmax_hz`, `noise_fmax_source` (`auto` or `explicit`) and
+`cell_limited_steps` per run. The counter includes accepted steps that end
+on a noise cell boundary since initialization or disk restart.
 
 Sources accept `DC 5 AC 1` or `DC=5 AC=1`. Probe hierarchical source current with `i(x1.v9)` or `i(v.x1.v9)`.
 
