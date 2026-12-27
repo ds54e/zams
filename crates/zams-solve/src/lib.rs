@@ -33,6 +33,7 @@ mod circuit {
     pub mod incremental_cache;
     pub mod mx_adjoint;
     pub mod uic_adjoint;
+    pub mod stb_adjoint;
 }
 mod complex;
 mod waveform;
