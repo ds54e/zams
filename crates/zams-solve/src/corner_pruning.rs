@@ -4,7 +4,8 @@
 //! nominal point and additional anchors need transpose solves, one per distinct
 //! readout, independent of the number of process axes.
 //!
-//! Certification is conditional on a supplied [CurvatureBound]. A maximum
+//! Certification needs a supplied [CurvatureBound] or independent per-point
+//! enclosures (see [AdjointCornerPruner::screen_enclosed]). A maximum
 //! residual observed at a finite set of anchors cannot prove a bound elsewhere.
 //! Without one the same search ranks candidates but must verify every point
 //! before claiming completion. The certificate covers the requested worst
@@ -327,6 +328,7 @@ impl<'a, const D: usize> Grid<'a, D> {
 struct Search<'a, const D: usize> {
     spec: &'a CornerSpec,
     output: usize,
+    enclosed: bool,
     anchors: Vec<AdjointProbe<D>>,
     scores: Vec<CornerScore>,
     top: Vec<VerifiedCorner>,
@@ -345,6 +347,7 @@ impl<'a, const D: usize> Search<'a, D> {
         Ok(Self {
             spec,
             output,
+            enclosed: false,
             anchors: Vec::new(),
             scores: vec![
                 CornerScore {
@@ -482,6 +485,27 @@ impl<'a, const D: usize> Search<'a, D> {
         Ok(())
     }
 
+    // Bound the adjoint remainder on the finite grid, without inferring
+    // curvature from observations. Even an arbitrarily poor tangent can only
+    // widen the independently supplied enclosure. Round away from the center.
+    fn enclose(&mut self, grid: &Grid<D>, bounds: &[Option<[f64; 2]>], safety: f64) -> Result<()> {
+        let a = &self.anchors[0];
+        for (id, (score, bound)) in self.scores.iter_mut().zip(bounds).enumerate() {
+            let prediction = grid.predict(id, a.corner_id, a.value, &a.gradient)?;
+            score.prediction = prediction;
+            if let Some([lo, hi]) = *bound {
+                score.delta = finite((prediction - lo).max(hi - prediction).next_up())?;
+                let radius = (safety * score.delta).next_up();
+                score.interval = Some([
+                    finite((prediction - radius).next_down())?,
+                    finite((prediction + radius).next_up())?,
+                ]);
+            }
+        }
+        self.enclosed = true;
+        Ok(())
+    }
+
     fn refresh_empirical(&mut self, grid: &Grid<D>, safety: f64) -> Result<()> {
         if self.spec.bound.is_none() {
             for id in 0..self.scores.len() {
@@ -496,25 +520,34 @@ impl<'a, const D: usize> Search<'a, D> {
         Ok(())
     }
 
-    fn risk(&self, id: usize, safety: f64) -> f64 {
-        let score = self.scores[id];
-        match score.interval {
-            Some([lo, hi]) => match self.spec.direction {
-                Direction::Maximize => hi,
-                Direction::Minimize => -lo,
-            },
-            None => self.spec.direction.risk(score.prediction) + safety * score.delta,
+    // Empirical scores can rank a batch, but only a curvature bound or
+    // independent enclosures can prove dominance or a passing threshold.
+    fn certified_risk(&self, id: usize) -> Option<f64> {
+        if self.spec.bound.is_none() && !self.enclosed {
+            return None;
         }
+        let [lo, hi] = self.scores[id].interval?;
+        Some(match self.spec.direction {
+            Direction::Maximize => hi,
+            Direction::Minimize => -lo,
+        })
+    }
+
+    fn risk(&self, id: usize, safety: f64) -> f64 {
+        self.certified_risk(id).unwrap_or_else(|| {
+            let score = self.scores[id];
+            self.spec.direction.risk(score.prediction) + safety * score.delta
+        })
     }
 
     fn dominated(&self, id: usize, config: &AdjointCornerPruner) -> bool {
-        self.spec.bound.is_some()
-            && self.top.len() == config.top_k
-            && self.risk(id, config.safety)
-                < self.spec.direction.risk(self.top[config.top_k - 1].value)
+        self.top.len() == config.top_k
+            && self.certified_risk(id).is_some_and(|risk| {
+                risk < self.spec.direction.risk(self.top[config.top_k - 1].value)
+            })
     }
 
-    fn finish(self, safety: f64) -> SpecReport<D> {
+    fn finish(self) -> SpecReport<D> {
         let worst = self.top[0];
         let passed = self.spec.threshold.and_then(|threshold| {
             let direction = self.spec.direction;
@@ -527,7 +560,7 @@ impl<'a, const D: usize> Search<'a, D> {
                 .iter()
                 .enumerate()
                 .all(|(i, s)| {
-                    s.exact.is_some() || (s.interval.is_some() && self.risk(i, safety) <= limit)
+                    s.exact.is_some() || self.certified_risk(i).is_some_and(|risk| risk <= limit)
                 })
                 .then_some(true)
         });
@@ -555,6 +588,91 @@ impl AdjointCornerPruner {
         axes: [Axis<'_>; D],
         specs: &[CornerSpec],
         build: impl Fn(&[f64; D]) -> Result<Circuit> + Sync,
+    ) -> Result<PruningReport<D>> {
+        self.search(points, axes, specs, None, |id, outputs, probe| {
+            let p = &points[id];
+            evaluate(build(p)?, p, &axes, outputs, probe)
+        })
+    }
+
+    /// Screen an indexed grid with independently certified voltage or current
+    /// enclosures. The coordinates here are the DC voltage of one independent
+    /// source. Other parameters may change arbitrarily provided the caller
+    /// bounds the *whole* response at each index, including numerical error.
+    /// None mandates a cold solve, e.g. on every face of a PVT box.
+    ///
+    /// Keep one anchor. A source voltage enters its KVL row with unit loading,
+    /// so the corresponding entry of the DC adjoint is the source derivative.
+    /// Use the same cold OP for its value as for every other point, including
+    /// linear decks where dc_design can use a differently scaled primal LU.
+    pub fn screen_enclosed(
+        &self,
+        points: &[[f64; 1]],
+        source: &str,
+        spec: &CornerSpec,
+        enclosures: &[Option<[f64; 2]>],
+        build: impl Fn(usize) -> Result<Circuit> + Sync,
+    ) -> Result<PruningReport<1>> {
+        if !self.safety.is_finite() || self.safety < 1. {
+            return Err(error("corner safety must be finite and at least one"));
+        }
+        if self.extra_anchors != 0
+            || spec.bound.is_some()
+            || enclosures.len() != points.len()
+            || enclosures
+                .iter()
+                .flatten()
+                .any(|&[lo, hi]| !lo.is_finite() || !hi.is_finite() || lo > hi)
+        {
+            return Err(error("invalid corner enclosures or anchor configuration"));
+        }
+        let axis = format!("{source}.dc");
+        self.search(
+            points,
+            [Axis::Primitive(&axis)],
+            std::slice::from_ref(spec),
+            Some(enclosures),
+            |id, _, probe| {
+                let mut circuit = build(id)?;
+                if circuit.has_discrete_switches() || circuit.traits().osdi {
+                    return Err(error("corner screening requires smooth built-in devices"));
+                }
+                circuit.set_osdi_workers(1);
+                let (p, n) = spec.output.resolve(&circuit)?;
+                let bias = circuit.operating_point(None, None, &Backend::Auto)?;
+                let value = finite(voltage(&bias, p) - voltage(&bias, n))?;
+                if !probe {
+                    return Ok(vec![Sample {
+                        value,
+                        gradient: None,
+                    }]);
+                }
+                let branch = circuit
+                    .branch(source)
+                    .ok_or_else(|| error("unknown DC voltage source"))?;
+                let (matrix, _) = circuit.jacobians(0., &bias)?;
+                let mut selector = vec![0.; bias.len()];
+                for (node, sign) in [(p, 1.), (n, -1.)] {
+                    if node != crate::GROUND {
+                        selector[node.0] += sign;
+                    }
+                }
+                let adjoint = crate::linear::solve_transpose(&matrix, &selector, &Backend::Sparse)?;
+                Ok(vec![Sample {
+                    value,
+                    gradient: Some([finite(adjoint[branch.0])?]),
+                }])
+            },
+        )
+    }
+
+    fn search<const D: usize>(
+        &self,
+        points: &[[f64; D]],
+        axes: [Axis<'_>; D],
+        specs: &[CornerSpec],
+        enclosures: Option<&[Option<[f64; 2]>]>,
+        sample: impl Fn(usize, &[&SensOutput], bool) -> Result<Vec<Sample<D>>> + Sync,
     ) -> Result<PruningReport<D>> {
         let grid = Grid::new(points)?;
         let n = points.len();
@@ -594,22 +712,30 @@ impl AdjointCornerPruner {
                 batch.len(),
                 self.workers,
                 || Ok(()),
-                |_, i| {
-                    let p = &points[batch[i]];
-                    evaluate(build(p)?, p, &axes, &outputs, probe)
-                },
+                |_, i| sample(batch[i], &outputs, probe),
             )?;
             if probe {
                 adjoint_solves += batch.len() * outputs.len();
             }
             for (&id, rows) in batch.iter().zip(samples) {
+                if let Some([lo, hi]) = enclosures.and_then(|bounds| bounds[id]) {
+                    if !(lo..=hi).contains(&rows[0].value) {
+                        return Err(error(format!("corner enclosure contradicted at {id}")));
+                    }
+                }
                 for search in &mut searches {
                     search.observe(&grid, id, &rows[search.output], self)?;
                 }
                 verified_sequence.push(id);
             }
-            for search in &mut searches {
-                search.refresh_empirical(&grid, self.safety)?;
+            if let Some(bounds) = enclosures {
+                if probe {
+                    searches[0].enclose(&grid, bounds, self.safety)?;
+                }
+            } else {
+                for search in &mut searches {
+                    search.refresh_empirical(&grid, self.safety)?;
+                }
             }
             // Intersections only shrink and the verified Kth incumbent only
             // improves. A strict loss for every spec is therefore permanent.
@@ -626,6 +752,22 @@ impl AdjointCornerPruner {
             let budget = self.max_evals - verified_sequence.len();
             if pending.is_empty() || budget == 0 {
                 break;
+            }
+            // Verify mandatory points first. This also establishes the
+            // boundary incumbent before admitting any interior batch.
+            if let Some(bounds) = enclosures {
+                if probe {
+                    probe = false;
+                    batch = pending
+                        .iter()
+                        .copied()
+                        .filter(|&i| bounds[i].is_none())
+                        .take(budget)
+                        .collect();
+                    if !batch.is_empty() {
+                        continue;
+                    }
+                }
             }
             probe = verified_sequence.len() == 1 && self.extra_anchors > 0;
             let size = if probe {
@@ -653,10 +795,7 @@ impl AdjointCornerPruner {
             adjoint_solves,
             verified_sequence,
             pruned_ids,
-            specs: searches
-                .into_iter()
-                .map(|s| s.finish(self.safety))
-                .collect(),
+            specs: searches.into_iter().map(Search::finish).collect(),
             sha256: String::new(),
         };
         report.sha256 = report.digest(points, &axes, specs, self);
@@ -1029,6 +1168,120 @@ R3 mid 0 10k"
             safety: 1.1,
             workers: 1,
         }
+    }
+
+    #[test]
+    fn enclosed_screen_rejects_shrinking_or_nonfinite_safety_before_solving() {
+        let spec = CornerSpec {
+            bound: None,
+            ..limiter_spec()
+        };
+        for safety in [1_f64.next_down(), 0., -1., f64::NAN, f64::INFINITY] {
+            let config = AdjointCornerPruner {
+                nominal: 0,
+                extra_anchors: 0,
+                safety,
+                ..limiter_config()
+            };
+            let result = config.screen_enclosed(
+                &[[0.1], [0.2]],
+                "vin",
+                &spec,
+                &[None, Some([0., 0.2])],
+                |_| panic!("unexpected solve"),
+            );
+            assert!(result.unwrap_err().to_string().contains("safety"));
+        }
+    }
+
+    #[test]
+    fn empirical_intervals_cannot_prune_or_certify_a_pass() -> Result<()> {
+        let spec = CornerSpec {
+            bound: None,
+            ..limiter_spec()
+        };
+        let config = AdjointCornerPruner {
+            nominal: 1,
+            extra_anchors: 0,
+            max_evals: 1,
+            ..limiter_config()
+        };
+        let points = [[0.1], [0.2]];
+        let report = config.screen(
+            &points,
+            [Axis::Primitive("vin.dc")],
+            std::slice::from_ref(&spec),
+            limiter,
+        )?;
+        assert_eq!(report.status, ScreenStatus::BudgetLimited);
+        assert_eq!(report.pruned_corners, 0);
+        assert_eq!(report.specs[0].passed, None);
+
+        // Even if empirical ranking starts storing intervals, a strict
+        // predicted loss alone must never authorize a skip.
+        let grid = Grid::new(&points)?;
+        let mut search = Search::new(&spec, 0, points.len())?;
+        let anchor = Sample {
+            value: 0.1,
+            gradient: Some([0.5]),
+        };
+        search.observe(&grid, 1, &anchor, &config)?;
+        search.refresh_empirical(&grid, config.safety)?;
+        search.scores[0].interval = Some([0.04, 0.06]);
+        assert!(!search.dominated(0, &config));
+        assert_eq!(search.finish().passed, None);
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_enclosures_force_boundaries_and_touching_intervals() -> Result<()> {
+        let points = [[1.], [1.1], [1.2], [1.3], [1.4]];
+        let config = AdjointCornerPruner {
+            nominal: 0,
+            extra_anchors: 0,
+            safety: 1.,
+            workers: 4,
+            ..limiter_config()
+        };
+        let spec = CornerSpec {
+            output: SensOutput::Voltage("out".into(), "0".into()),
+            direction: Direction::Maximize,
+            threshold: None,
+            bound: None,
+        };
+        let builds = AtomicUsize::new(0);
+        let run = |bounds: &[Option<[f64; 2]>]| {
+            config.screen_enclosed(&points, "vin", &spec, bounds, |id| {
+                builds.fetch_add(1, Ordering::Relaxed);
+                parse_netlist(&format!(
+                    "Vin in 0 {}\nR1 in out 1k\nR2 out 0 1k",
+                    points[id][0]
+                ))
+            })
+        };
+        let mut bounds = [
+            None,
+            Some([0.54, 0.56]),
+            Some([0.59, 0.7]),
+            Some([0.64, 0.66]),
+            None,
+        ];
+        let report = run(&bounds)?;
+        assert_eq!(report.status, ScreenStatus::CertifiedComplete);
+        assert_eq!(report.verified_sequence, [0, 4, 2]);
+        assert_eq!(report.pruned_ids, [1, 3]);
+        assert_eq!(builds.load(Ordering::Relaxed), report.exact_spice_evals);
+        assert_eq!(report.specs[0].worst_corner_id, 4);
+        assert!(run(&bounds[..4]).is_err());
+        bounds[2] = Some([0.6, f64::NAN]);
+        assert!(run(&bounds).is_err());
+        assert_eq!(builds.load(Ordering::Relaxed), 3);
+        bounds[2] = Some([0.61, 0.71]);
+        assert!(run(&bounds)
+            .unwrap_err()
+            .to_string()
+            .contains("contradicted"));
+        Ok(())
     }
 
     #[test]

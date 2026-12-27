@@ -275,6 +275,7 @@ fn can_stand_alone(command: &str, flag: &str) -> bool {
         || (command == "check" && flag == "--osdi-audit")
         || (command == "char" && matches!(flag, "--power" | "--lvf"))
         || (command == "ac" && flag == "--recycle")
+        || (command == "study" && flag == "--prune")
         || crate::sim::is_switch(flag)
         || matches!(
             flag,
