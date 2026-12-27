@@ -17,6 +17,9 @@ use crate::{
 };
 
 /// One labeled symbol per UI, starting at the simulator's entry time.
+/// Fold crossings into one UI starting at the sampling strobe. The earliest
+/// and latest phases bound a single transition band, including any ringing.
+/// A crossing within `tie_tol_s` of either end closes the eye at the strobe.
 /// The two absolute tie tolerances have different physical units.
 #[derive(Clone, Copy, Debug)]
 pub struct EyeSpec<'a> {
@@ -34,7 +37,9 @@ pub struct EyeSpec<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct EyeCrossing {
     pub time_s: f64,
+    /// Seconds since the preceding sampling strobe, modulo one UI.
     pub phase_s: f64,
+    /// Zero-based UI containing the crossing, measured from the tape start.
     pub ui: usize,
     pub direction: CrossingDirection,
 }
@@ -118,9 +123,9 @@ impl EyeMetric {
         })
     }
 
-    fn width(&self, ui_s: f64) -> Self {
+    fn width(&self, width_s: f64) -> Self {
         let mut width = self.clone();
-        width.value = ui_s - self.value;
+        width.value = width_s;
         let branches = match &mut width.gradient {
             EyeGradient::Smooth(branch) => std::slice::from_mut(branch),
             EyeGradient::TieBundle(branches) => branches.as_mut_slice(),
@@ -138,7 +143,8 @@ impl EyeMetric {
 pub struct EyeReport {
     /// Volts.
     pub eye_height: EyeMetric,
-    /// Seconds.
+    /// Crossing-free interval containing the strobe, in seconds. Its width
+    /// is one UI minus the span of the single band of strobe-relative phases.
     pub eye_width: EyeMetric,
     /// Peak-to-peak deterministic jitter in seconds.
     pub peak_to_peak_jitter: EyeMetric,
@@ -253,6 +259,9 @@ type Sample<'a> = (f64, &'a [f64]);
 
 impl EyeSpec<'_> {
     fn height(&self, samples: &[Sample<'_>]) -> Result<Extremes> {
+        if samples.len() < 3 {
+            return Err(error("eye height requires a complete TR-BDF2 step"));
+        }
         let mut ones = Vec::new();
         let mut zeros = Vec::new();
         let mut left = 0;
@@ -354,12 +363,18 @@ impl EyeSpec<'_> {
                 let time_s = if u == 1. { end } else { t + u * h };
                 let delta = time_s - samples[0].0;
                 let ui = (delta / self.ui_s).floor();
-                let phase_s = delta.rem_euclid(self.ui_s);
-                if phase_s == 0.
-                    || phase_s >= self.ui_s
-                    || delta == (delta / self.ui_s).round() * self.ui_s
+                let from_strobe = delta - self.t_sample_offset;
+                let phase_s = from_strobe.rem_euclid(self.ui_s);
+                // A rounded strobe time can have a nonzero remainder even
+                // when it coincides exactly with the sampled instant.
+                let nearest = (from_strobe / self.ui_s).round();
+                if phase_s <= self.tie_tol_s
+                    || phase_s >= self.ui_s - self.tie_tol_s
+                    || time_s == samples[0].0 + nearest * self.ui_s + self.t_sample_offset
                 {
-                    return Err(error("non-differentiable eye crossing at a UI wrap"));
+                    return Err(error(
+                        "closed eye: invalid width (crossing within strobe tolerance)",
+                    ));
                 }
                 let direction = if slope > 0. {
                     CrossingDirection::Rising
@@ -521,7 +536,8 @@ impl EyeTape {
         }
         let distortion = sums[0] / rising as f64 - sums[1] / falling as f64;
         let jitter = Extremes::select(phases.clone(), phases, spec.tie_tol_s, false);
-        if jitter.value >= spec.ui_s || !distortion.is_finite() {
+        let width_s = spec.ui_s - jitter.value;
+        if !width_s.is_finite() || width_s <= 0. || !distortion.is_finite() {
             return Err(error("closed eye: invalid width or duty-cycle distortion"));
         }
         let mut goals = vec![dcd];
@@ -546,7 +562,7 @@ impl EyeTape {
         })?;
         Ok(EyeReport {
             eye_height,
-            eye_width: peak_to_peak_jitter.width(spec.ui_s),
+            eye_width: peak_to_peak_jitter.width(width_s),
             peak_to_peak_jitter,
             dcd,
             crossings,
@@ -567,10 +583,9 @@ impl EyeTape {
         if !axis.eq_ignore_ascii_case("vto") && !axis.eq_ignore_ascii_case("vth0") {
             return Ok(None);
         }
-        let mos = self
-            .circuit
-            .mos1_instance(device)
-            .ok_or_else(|| error(format!("unknown MOS1 threshold {name}")))?;
+        let Some(mos) = self.circuit.mos1_instance(device) else {
+            return Ok(None);
+        };
         if mos.meyer_cox != 0. || self.projected {
             return Err(error(
                 "eye VTO requires intrinsic MOS1 charge and DC or fixed entry",
@@ -578,7 +593,8 @@ impl EyeTape {
         }
         Ok(Some(ThresholdAxis {
             index,
-            partial: MosPartial::new(mos, None, "vto", 1.).unwrap(),
+            partial: MosPartial::new(mos, None, "vto", 1.)
+                .ok_or_else(|| error(format!("unsupported MOS1 threshold {name}")))?,
             rows: mos.terminals.map(|node| self.circuit.residual_row(node)),
         }))
     }
@@ -904,7 +920,11 @@ D1 n4 0 dm
                         a = mid
                     }
                 }
-                let phase = s.time_at(a.midpoint(b)) % UI;
+                // Unwrap into the UI ending at the strobe.
+                let mut phase = s.time_at(a.midpoint(b)) % UI;
+                if phase >= spec.t_sample_offset {
+                    phase -= UI;
+                }
                 if rising {
                     rises.push(phase)
                 } else {
@@ -1083,13 +1103,14 @@ D1 n4 0 dm
 
     // Opposed transconductors cancel exactly. Varying either one separates
     // the nominally identical UIs with analytically known signed slopes.
-    fn pattern(wave: &str, workers: usize) -> Result<(Simulator, EyeSpec<'static>)> {
+    fn pattern(wave: &str, bias: f64, workers: usize) -> Result<(Simulator, EyeSpec<'static>)> {
         let c = parse_netlist(&format!(
             "* alternating symbols
 Vdata data 0 PWL({wave})
 Vaux aux 0 PWL(0 0 1.75 0 2 1 2.75 1 3 -2)
 G1 0 out aux 0 1
 G2 out 0 aux 0 1
+Itrim.vto 0 out {bias}
 Rcopy data out 1"
         ))?;
         let spec = EyeSpec {
@@ -1105,9 +1126,81 @@ Rcopy data out 1"
     }
 
     #[test]
+    fn crossings_straddling_ui_boundary_use_strobe_phase() -> Result<()> {
+        let run = |bias| {
+            let (mut sim, mut spec) = pattern(
+                "0 0 .875 0 1.125 1 1.875 1 2.125 0 2.875 0 3.125 1 3.875 1 4.125 0",
+                bias,
+                1,
+            )?;
+            spec.bits = &[false, true, false, true];
+            // A dotted current source name must use the ordinary stage gradient.
+            let params = [TransientParameter::Primitive("itrim.vto".into())];
+            eye_adjoint(&mut sim, &spec, &params, 1)
+        };
+        let report = run(0.)?;
+        let times = [0.96875, 2.03125, 2.96875];
+        let phases = [0.34375, 0.40625, 0.34375];
+        assert_eq!(report.crossings.len(), times.len());
+        for (i, edge) in report.crossings.iter().enumerate() {
+            assert_eq!(edge.time_s, times[i]);
+            assert_eq!(edge.phase_s, phases[i]);
+        }
+        assert_eq!(report.peak_to_peak_jitter.value, 0.0625);
+        assert_eq!(report.eye_width.value, 0.9375);
+        assert_eq!(report.dcd.value, -0.0625);
+
+        // A uniform voltage shift advances both tied rises and delays the
+        // fall by 1/4 s per amp through the one-ohm resistor.
+        let h = 1. / 1024.;
+        let plus = run(h)?;
+        let minus = run(-h)?;
+        for (i, expected) in [(1, -0.5), (2, 0.5)] {
+            let metric = metrics(&report)[i];
+            let fd = (metrics(&plus)[i].value - metrics(&minus)[i].value) / (2. * h);
+            assert!((fd - expected).abs() < 1e-12);
+            assert_eq!(metric.gradient.branches().len(), 2);
+            for branch in metric.gradient.branches() {
+                assert!((branch.parameters[0].derivative - fd).abs() < 1e-12);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn crossing_at_or_within_strobe_tolerance_closes_width() -> Result<()> {
+        // The fall at 0.625 leaves positive sampled height on both sides.
+        let (mut sim, mut spec) = pattern(
+            "0 0 .125 0 .375 1 .5 1 .75 0 2.125 0 2.375 1 3.125 1 3.375 0",
+            0.,
+            1,
+        )?;
+        spec.v_th = 0.5;
+        let tape = EyeTape::record(&mut sim, 4.)?;
+        for offset in [0.625, 0.59375, 0.65625] {
+            spec.t_sample_offset = offset;
+            spec.tie_tol_s = (offset - 0.625).abs();
+            let err = tape.gradient(&spec, &[], 1).unwrap_err();
+            assert!(
+                err.to_string().contains("closed eye: invalid width"),
+                "{err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn height_needs_a_complete_step() -> Result<()> {
+        let (sim, mut spec) = pattern(SYMMETRIC, 0., 1)?;
+        spec.t_sample_offset = 0.;
+        assert!(spec.height(&[(sim.time, &sim.x)]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn clarke_bundle_contains_every_active_pair() -> Result<()> {
         let run = |workers| {
-            let (mut sim, spec) = pattern(SYMMETRIC, workers)?;
+            let (mut sim, spec) = pattern(SYMMETRIC, 0., workers)?;
             let params = ["g1", "g2"].map(|s| TransientParameter::Primitive(s.into()));
             eye_adjoint(&mut sim, &spec, &params, workers)
         };
@@ -1155,18 +1248,18 @@ Rcopy data out 1"
     fn ringing_and_near_ties_on_one_tape() -> Result<()> {
         use crate::adjoint::TransientObjective;
         // Four rises and three falls. The latest and earliest edges are
-        // both rising, and two of the UIs have more than one crossing.
+        // both falling, and two of the UIs have more than one crossing.
         let (mut sim, mut spec) = pattern(
-            "0 0 .125 0 .375 1 .75 1 .875 0 1.0625 0 1.3125 1 1.5 0 2.125 0 2.375 .985 3.125 .985 3.375 .005 3.75 .005 4 1", 1)?;
+            "0 0 .125 0 .375 1 .75 1 .875 0 1.0625 0 1.3125 1 1.5 0 2.125 0 2.375 .985 3.125 .985 3.375 .005 3.75 .005 4 1", 0., 1)?;
         let eye = EyeTape::record(&mut sim, 4.)?;
-        let params = [TransientParameter::Primitive("g1".into())];
+        let params = ["g1", "itrim.vto"].map(|s| TransientParameter::Primitive(s.into()));
         let r = eye.gradient(&spec, &params, 1)?;
         assert_eq!(r.crossings.len(), 7);
-        let slope = |m: &EyeMetric| {
+        let slope = |m: &EyeMetric, i: usize| {
             let EyeGradient::Smooth(g) = &m.gradient else {
                 panic!("unexpected tie")
             };
-            g.parameters[0].derivative
+            g.parameters[i].derivative
         };
         let sample = |ui: f64| -> Result<_> {
             let s = TransientObjective::Sample {
@@ -1175,15 +1268,15 @@ Rcopy data out 1"
             };
             Ok(eye.tape().objective_gradient(s, &params, 1)?.1[0].derivative)
         };
-        assert_eq!(slope(&r.eye_height), sample(2.)? - sample(3.)?);
+        assert_eq!(slope(&r.eye_height, 0), sample(2.)? - sample(3.)?);
         let edge = |occurrence| CrossingSpec {
             occurrence,
             ..CrossingSpec::new(spec.node, spec.v_th, CrossingDirection::Either)
         };
-        let delay = eye.tape().delay_gradient(&edge(3), &edge(7), &params, 1)?;
+        let delay = eye.tape().delay_gradient(&edge(2), &edge(4), &params, 1)?;
         assert_eq!(
-            slope(&r.peak_to_peak_jitter),
-            delay.parameters[0].derivative
+            slope(&r.peak_to_peak_jitter, 1),
+            delay.parameters[1].derivative
         );
         let mut dcd = 0.;
         for (i, event) in r.crossings.iter().enumerate() {
@@ -1191,7 +1284,7 @@ Rcopy data out 1"
             assert_eq!(event.time_s.to_bits(), g.time.to_bits());
             dcd += g.parameters[0].derivative / if i % 2 == 0 { 4. } else { -3. };
         }
-        assert!((slope(&r.dcd) - dcd).abs() < 1e-14);
+        assert!((slope(&r.dcd, 0) - dcd).abs() < 1e-14);
 
         spec.tie_tol_v = 0.02;
         spec.tie_tol_s = 0.02;
@@ -1207,7 +1300,7 @@ Rcopy data out 1"
     #[test]
     fn closed_missing_grazing_and_phase_wrap_fail_closed() -> Result<()> {
         let rejected = |wave, threshold, offset, reason: &str| -> Result<()> {
-            let (mut sim, mut spec) = pattern(wave, 1)?;
+            let (mut sim, mut spec) = pattern(wave, 0., 1)?;
             spec.v_th = threshold;
             spec.t_sample_offset = offset;
             let err = eye_adjoint(&mut sim, &spec, &[], 1).unwrap_err();
@@ -1218,12 +1311,16 @@ Rcopy data out 1"
         rejected(SYMMETRIC, 0.375, 0.25, "height")?;
         rejected(SYMMETRIC, 1.5, 0.625, "missing")?;
         rejected("0 0 .125 0 .375 1 .75 1 .875 .375 1 .375 1.125 1 1.375 0 2.125 0 2.375 1 3.125 1 3.375 0", 0.375, 0.625, "grazing")?;
-        rejected(
+        // An edge exactly on a UI boundary is safe away from the strobe.
+        let (mut sim, mut spec) = pattern(
             "0 0 .125 0 .375 1 .875 1 1.125 0 2.125 0 2.375 1 3.125 1 3.375 0",
-            0.5,
-            0.625,
-            "wrap",
+            0.,
+            1,
         )?;
+        spec.v_th = 0.5;
+        let report = eye_adjoint(&mut sim, &spec, &[], 1)?;
+        assert_eq!(report.crossings[1].time_s, 1.);
+        assert_eq!(report.crossings[1].phase_s, 0.375);
         Ok(())
     }
 }
