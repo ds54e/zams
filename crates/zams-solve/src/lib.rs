@@ -73,6 +73,7 @@ pub mod profiling;
 pub mod prove;
 pub mod pvt_opt;
 pub mod rosenbrock_w;
+pub mod saltation_adjoint;
 pub mod sar_zoom;
 pub mod six_sigma_e2e;
 pub mod snap_fork;
