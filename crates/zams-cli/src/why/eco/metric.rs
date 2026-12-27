@@ -1,0 +1,146 @@
+//! Evaluate a scalar on each complete circuit, including intermediate ECOs.
+//! Start all readings together so PARAM expressions see their predecessors.
+use super::{Flags, LoadedDeck, Result};
+use crate::{
+    analysis, measure,
+    outcome::{self, Check},
+    probe_core::voltage_difference,
+    sim, Exit,
+};
+use zams_solve::{linear::Backend, Circuit};
+
+pub(super) struct Metric {
+    pub name: String,
+    limit: Option<(String, f64)>,
+}
+
+impl Metric {
+    pub fn select(deck: &LoadedDeck, flags: &Flags) -> Result<Self> {
+        let spec = match (flags.get("--spec"), deck.measures.as_slice()) {
+            (Some(spec), _) => spec.trim(),
+            (None, [m]) => &m.name,
+            _ => return Err(Exit::Usage.error("select one ECO measurement or voltage with --spec")),
+        };
+        let (name, limit) = if let Some(i) = spec.find(['<', '>']) {
+            let (name, rest) = spec.split_at(i);
+            let (op, value) = rest.split_at(if rest[1..].starts_with('=') { 2 } else { 1 });
+            let limit =
+                crate::expr::measurement_scalar(value.trim()).map_err(crate::usage_error)?;
+            (name.trim(), Some((op.to_owned(), limit)))
+        } else {
+            (spec, None)
+        };
+        let name = name.to_ascii_lowercase();
+        if !deck
+            .measures
+            .iter()
+            .any(|m| m.name.eq_ignore_ascii_case(&name))
+            && !name.starts_with("v(")
+        {
+            return Err(format!("unknown --spec metric {name:?}").into());
+        }
+        Ok(Self { name, limit })
+    }
+
+    pub fn check(&self, value: f64) {
+        let Some((op, limit)) = &self.limit else {
+            return;
+        };
+        let pass = match op.as_str() {
+            "<" => value < *limit,
+            "<=" => value <= *limit,
+            ">" => value > *limit,
+            _ => value >= *limit,
+        };
+        let mut check = Check::new(
+            format!("{} {op} {limit}", self.name),
+            "spec",
+            if pass { Exit::Ok } else { Exit::Fail },
+        );
+        check.binding = false;
+        check.value = Some(value);
+        if op.starts_with('<') {
+            check.max = Some(*limit);
+        } else {
+            check.min = Some(*limit);
+        }
+        outcome::check(check);
+    }
+
+    pub fn solve(&self, deck: &LoadedDeck, mut c: Circuit, flags: &Flags) -> Result<f64> {
+        let r = deck.resistances(&c)?;
+        let Some(m) = deck
+            .measures
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(&self.name))
+        else {
+            let pair = deck.resolve_pair(&self.name, &c)?;
+            let bias = r.operating_point(&mut c, 0., None, None)?;
+            deck.check_swept_bias(&c, &bias)?;
+            return Ok(voltage_difference(&bias, pair));
+        };
+        let mut readings = measure::start(&deck.measures, &m.analysis, &c)?;
+        match m.analysis.as_str() {
+            "tran" => {
+                let stop = deck.tran.ok_or("missing .tran")?.1;
+                let (mut config, _) = sim::measurement_config(deck, &c, flags, stop)?;
+                config.osdi_workers = 1;
+                let mut sim = sim::start_transient(deck, c, config, &r)?;
+                measure::sample_state(&mut readings, sim.time, &sim.x);
+                let jumps = sim::prepare_transient(&mut sim, deck, &r)?;
+                sim::advance(
+                    &mut sim,
+                    deck,
+                    stop,
+                    &jumps,
+                    &r,
+                    &mut readings,
+                    |_, _, _, _| Ok(()),
+                )?;
+            }
+            "ac" => {
+                r.check_implicit_dc(&c)?;
+                let grid = analysis::prepare_sweep(deck, "ac", flags)?;
+                for batch in grid.chunks(32) {
+                    let samples =
+                        c.map_ac_frequencies_ref(batch, None, 1, &Backend::Auto, |p| {
+                            measure::ac_readings(p, &readings)
+                        })?;
+                    for (&hz, values) in batch.iter().zip(samples) {
+                        for (reading, value) in readings.iter_mut().zip(values) {
+                            reading.record_ac(hz, value);
+                        }
+                    }
+                }
+            }
+            "dc" => {
+                if deck.dc2.is_some() {
+                    return Err("ECO DC measurements require a single sweep axis".into());
+                }
+                let mut sweep = |name: &str, values: &[f64]| {
+                    analysis::single_dc(deck, &mut c, &r, name, values, &mut None, |at, x, _| {
+                        measure::sample_state(&mut readings, at, x);
+                        Ok(())
+                    })
+                };
+                if let Some(list) = &deck.dc_list {
+                    sweep(&list.source, &list.values)?;
+                } else if let Some(axis) = &deck.dc {
+                    crate::limits::dc(axis, None)?;
+                    sweep(&axis.source, &axis.values()?)?;
+                } else {
+                    let bias = r.operating_point(&mut c, 0., None, None)?;
+                    measure::sample_state(&mut readings, 0., &bias);
+                }
+            }
+            other => return Err(format!("unsupported ECO measurement analysis {other}").into()),
+        }
+        measure::graded_values(&readings)
+            .into_iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(&self.name))
+            .and_then(|(_, value)| value)
+            .ok_or_else(|| {
+                Exit::Inconclusive.error(format!("unresolved ECO measurement {}", self.name))
+            })
+    }
+}

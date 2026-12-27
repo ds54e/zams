@@ -68,7 +68,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("compat", "Check SPICE and Spectre dialect compatibility"),
     (
         "why",
-        "Explain circuit faults or run live diagnostics with --live --json",
+        "Explain faults with --live --json or compare ECO parasitics with why pex",
     ),
     (
         "wave",

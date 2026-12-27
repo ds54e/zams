@@ -46,7 +46,7 @@ Variation:
 Diagnostics:
   check      Check golden waveforms and determinism
   compat     Check SPICE and Spectre dialect compatibility
-  why        Explain circuit faults or run live diagnostics with --live --json
+  why        Explain faults with --live --json or compare ECO parasitics with why pex
 
 Waveforms and models:
   wave       Run wave summary, query, diff, import, export, four, fft or zoom on .zwf files
@@ -1257,6 +1257,13 @@ Usage: zams why --netlist FILE [--analysis dc|initial-dc|tran|jump] [--time SEC]
   pex         Diagnose a .meas, settling, UGBW, PM, GM or f_0 limit with paired extractions.
               Settling uses --probe EXPR, --initial V, --target V, --bits N and --start SEC.
               For f_0, select --engine hb or shooting.
+       zams why pex DECK --old-spef OLD --new-spef NEW [--spec EXPR] [--threads N] [--json]
+  ECO         Supply both SPEFs together without --parasitics. Select a DC, AC or transient
+              measurement or a DC voltage with --spec 'td < 50p', --spec td or --spec 'v(out)'.
+              A sole .meas is implicit. Each signed step includes interactions with earlier
+              edits. Rank changed nets and segments by absolute metric change.
+              Report delta_r in ohms and delta_c (ground) and delta_cc (coupling) in farads.
+              --threads sets the number of concurrent single-worker solves.
        zams why convergence DECK [--analysis dc|tran] [--threads N] [--cmin F] [--json]
   convergence  Rank failed residuals and source discontinuities and trace recovery.
                --cmin explicitly adds shunt capacitance in transient only.

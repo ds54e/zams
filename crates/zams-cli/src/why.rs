@@ -9,6 +9,7 @@ use std::path::Path;
 use zams_solve::{linear::Backend, Config, ConstraintAnalysis};
 
 mod doctor;
+mod eco;
 mod layout;
 mod live;
 mod report;
@@ -23,6 +24,13 @@ const HELP: &str = "Usage: zams why --netlist FILE [--analysis dc|initial-dc|tra
   pex         Diagnose a .meas, settling, UGBW, PM, GM or f_0 limit with paired extractions.
               Settling uses --probe EXPR, --initial V, --target V, --bits N and --start SEC.
               For f_0, select --engine hb or shooting.
+       zams why pex DECK --old-spef OLD --new-spef NEW [--spec EXPR] [--threads N] [--json]
+  ECO         Supply both SPEFs together without --parasitics. Select a DC, AC or transient
+              measurement or a DC voltage with --spec 'td < 50p', --spec td or --spec 'v(out)'.
+              A sole .meas is implicit. Each signed step includes interactions with earlier
+              edits. Rank changed nets and segments by absolute metric change.
+              Report delta_r in ohms and delta_c (ground) and delta_cc (coupling) in farads.
+              --threads sets the number of concurrent single-worker solves.
        zams why convergence DECK [--analysis dc|tran] [--threads N] [--cmin F] [--json]
   convergence  Rank failed residuals and source discontinuities and trace recovery.
                --cmin explicitly adds shunt capacitance in transient only.
@@ -54,6 +62,12 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         return Ok(());
     }
     if args.first().is_some_and(|s| s == "pex") {
+        if args
+            .iter()
+            .any(|a| matches!(a.as_str(), "--old-spef" | "--new-spef"))
+        {
+            return eco::run(args);
+        }
         return layout::run(args.into_iter().skip(1));
     }
     if args.first().is_some_and(|s| s == "convergence") {
