@@ -6,7 +6,7 @@ use super::{
 };
 use std::{collections::BTreeSet, fmt::Write, fs, path::Path};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Timing {
     pub delay: f64,
     pub slew: f64,
@@ -231,6 +231,7 @@ pub(super) fn check(
                 .into(),
         );
     }
+    external::require_sta()?;
     let probes = probes(&s);
     let mut checks = Checks::default();
     let mut files = Vec::new();
@@ -259,13 +260,22 @@ pub(super) fn check(
         files.extend([(libname, lib), (svname, model)]);
     }
     s.rails = spec.rails;
-    let interior: Vec<_> = probes.into_iter().filter(|p| !p.grid).collect();
+    let (grid, interior): (Vec<_>, Vec<_>) = probes.into_iter().partition(|p| p.grid);
     let (reference, _) = spice::measure(&s, &interior, true)?;
     let (ccs, pi) = external::consumption(&s, &files[0].1, &interior, Some(&reference))?;
     let (_, lumped) = external::consumption(&s, &files[0].1, &interior, None)?;
     if ccs != "CONSUMED" {
         eprintln!("OpenSTA did not consume nominal-rail CCS");
     }
+    let (rx, receiver) = external::receiver::check(&s, &files[0].1, &grid)?;
+    // Keep the existing driver verdict in the JSON. The CLI's short
+    // text summary must also disclose the separate receiver result.
+    let summary = match (ccs, rx) {
+        ("CONSUMED", "CONSUMED") => "CONSUMED (driver and receiver)",
+        ("CONSUMED", _) => "CONSUMED (driver), receiver NOT_CONSUMED",
+        (_, "CONSUMED") => "FALLBACK_NLDM (driver), receiver CONSUMED",
+        _ => "FALLBACK_NLDM (driver), receiver NOT_CONSUMED",
+    };
     if let Some(dir) = views.filter(|_| replay.is_none()) {
         let parent = dir
             .parent()
@@ -279,10 +289,10 @@ pub(super) fn check(
     }
     Ok((
         format!(
-            r#"{{"status":"PASS","timing_met":true,"ccs":"{ccs}","ccs_rail":"nominal","pi":{pi},"lumped":{lumped},"pin_cap":[{}],"measurements":[{}]}}"#,
+            r#"{{"status":"PASS","timing_met":true,"ccs":"{ccs}","ccs_rail":"nominal","pi":{pi},"lumped":{lumped},"ccs_receiver":{receiver},"pin_cap":[{}],"measurements":[{}]}}"#,
             checks.pins.join(","),
             checks.rows.join(",")
         ),
-        ccs,
+        summary,
     ))
 }

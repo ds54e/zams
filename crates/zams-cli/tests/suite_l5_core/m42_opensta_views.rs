@@ -172,6 +172,131 @@ fn ccs_only_perturbation_moves_ccs_ceff_but_not_dmp() {
 }
 
 #[test]
+fn external_opensta_ccs_receiver_310() {
+    if !live() {
+        return;
+    }
+    let b = Bench::new("INV");
+    let out = b
+        .command("4")
+        .arg("--strict-external-check")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let prior = b.read("report.json");
+    let report = json::parse(&prior);
+    let rx = &report["ccs_receiver"];
+    assert_eq!(rx["opensta"].string(), "3.1.0");
+    assert_eq!(rx["pin"].string(), "u_rx/a");
+    let pin = rx["pin_ff"].number();
+    let wire = rx["near_ff"].number() + rx["far_ff"].number();
+    assert!(rx["r_ohm"].number() > 0. && pin / (wire + pin) >= 0.3);
+    assert_eq!(rx["edit_pct"].number(), 20.);
+    assert_eq!(rx["noise_floor_ps"].number(), 0.0001);
+    assert_eq!(rx["view_spice"]["samples"].number(), 16.);
+    let baseline = rx["baseline"].array();
+    assert_eq!(baseline.len(), 6);
+    for row in baseline {
+        let delay = row["delay_error_pct"].number();
+        let slew = row["slew_error_pct"].number();
+        assert!(delay <= 1. && slew <= 2.);
+        let ccs = &row["ccs_ceff_ps"];
+        for (field, error) in [("delay", delay), ("slew", slew)] {
+            let reference = row["spice_ps"][field].number();
+            let actual = 100. * (ccs[field].number() / reference - 1.).abs();
+            assert!((actual - error).abs() < 1e-10);
+        }
+        if row["pin"].string() == "u_drv/y" {
+            let ratio = row["current_edit_ps"]["delay"].number() / ccs["delay"].number();
+            assert!((0.85..0.95).contains(&ratio));
+        }
+        println!(
+            "{} {} CCS delay {:.4} ps slew {:.4} ps, SPICE error {:.5}% / {:.5}%",
+            row["edge"].string(),
+            row["pin"].string(),
+            ccs["delay"].number(),
+            ccs["slew"].number(),
+            delay,
+            slew
+        );
+    }
+    let status = rx["status"].string();
+    let edits = rx["perturbations"].array();
+    assert_eq!(edits.len(), 4);
+    for (row, name) in edits.iter().zip([
+        "receiver_capacitance1_rise",
+        "receiver_capacitance1_fall",
+        "receiver_capacitance2_rise",
+        "receiver_capacitance2_fall",
+    ]) {
+        assert_eq!(row["table"].string(), name);
+        assert!(row["cap_error_pct"].number() <= 2.);
+        let moved = &row["receiver_edit_ps"];
+        let dmp = &row["dmp_receiver_edit_ps"];
+        println!(
+            "{name} +20% receiver_edit_ps (delay/slew) {:+.4}/{:+.4} ps, DMP {:.4}/{:.4} ps, direct SPICE {:.6} fF",
+            moved["delay"].number(), moved["slew"].number(), dmp["delay"].number(), dmp["slew"].number(), row["spice_ff"].number()
+        );
+        for field in ["delay", "slew"] {
+            assert_eq!(dmp[field].number(), 0.);
+            match status {
+                "CONSUMED" => assert!(moved[field].number() > 0.001),
+                "NOT_CONSUMED" => assert_eq!(moved[field].number(), 0.),
+                _ => panic!("invalid receiver verdict {status}"),
+            }
+        }
+    }
+    println!(
+        "OpenSTA 3.1.0 CCS receiver {status}, {:.3}% receiver load",
+        100. * pin / (wire + pin)
+    );
+
+    // Seed a serialized receiver-only fault. The driver timing and
+    // scalar pin capacitance checks cannot catch this on a fallback.
+    let file = b.0.join("views/cell-100.lib");
+    let mut lib = fs::read_to_string(&file).unwrap();
+    let field = "receiver_capacitance2_fall (delay) { values (\"";
+    let start = lib.find(field).unwrap() + field.len();
+    let end = start + lib[start..].find(',').unwrap();
+    let value = lib[start..end].parse::<f64>().unwrap();
+    lib.replace_range(start..end, &format!("{:.14e}", value * 1.2));
+    fs::write(file, lib).unwrap();
+    let error = b.fails(b.command("4").output().unwrap(), "FAIL");
+    assert!(
+        error.contains("receiver_capacitance2_fall SPICE mismatch"),
+        "{error}"
+    );
+    assert_eq!(prior, b.read("report.json"));
+}
+
+#[test]
+fn external_receiver_strict_version_fails_closed() {
+    let b = Bench::new("INV");
+    fs::write(b.0.join("report.json"), "prior").unwrap();
+    let strict = || {
+        b.command("1")
+            .arg("--strict-external-check")
+            .env("PATH", &b.0)
+            .output()
+            .unwrap()
+    };
+    b.fails(strict(), "INCONCLUSIVE");
+    let shim = b.0.join("sta");
+    fs::write(&shim, "#!/bin/sh\necho 3.0.0\n").unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let wrong = strict();
+    let json = json::parse(std::str::from_utf8(&wrong.stdout).unwrap());
+    assert_eq!(json["payload"]["ccs"].string(), "ERROR");
+    assert!(b.fails(wrong, "FAIL").contains("required OpenSTA 3.1.0"));
+    assert_eq!(b.read("report.json"), "prior");
+    assert!(!b.0.join("views").exists());
+}
+
+#[test]
 fn xor2_ccs_tail_at_15ps_18ff() {
     if !live() {
         return;
