@@ -273,8 +273,24 @@ fn landing(
     eps: f64,
 ) -> Result<Option<SwitchEvent>> {
     let mut event = None;
+    let after = &sim.circuit;
+    let detached = !Arc::ptr_eq(&before.switches, &after.switches);
+    let law = |s: &Switch| {
+        let pins = (s.p, s.n, s.control);
+        (pins, s.ron, s.roff, s.threshold, s.hysteresis)
+    };
+    if before.switches.len() != after.switches.len() {
+        return Err(SaltationError::AmbiguousEvent);
+    }
     for (index, s) in before.switches.iter().enumerate() {
+        let post = &after.switches[index];
+        if detached && law(s) != law(post) {
+            return Err(SaltationError::AmbiguousEvent);
+        }
         if s.discrete_control().is_none() {
+            if s.on != post.on {
+                return Err(SaltationError::AmbiguousEvent);
+            }
             continue;
         }
         let level = threshold(s);
@@ -283,7 +299,6 @@ fn landing(
         if poly.grazing(sim.config.atol) {
             return Err(SaltationError::GrazingEvent);
         }
-        let post = &sim.circuit.switches[index];
         if s.on == post.on {
             continue;
         }
@@ -317,7 +332,20 @@ fn landing(
             on: post.on,
         });
     }
-    if event.is_none() && !before.same_devices(&sim.circuit) {
+    let same = if event.is_some() {
+        // same_devices compares Arc identities. The isolated flip above
+        // detaches the switch array, and settle_events also takes a mutable
+        // borrow of the channel array even when there are no channels.
+        let mut expected = before.clone();
+        expected.switches = after.switches.clone();
+        if expected.channels.is_empty() && after.channels.is_empty() {
+            expected.channels = after.channels.clone();
+        }
+        expected.same_devices(after)
+    } else {
+        before.same_devices(after)
+    };
+    if !same {
         return Err(SaltationError::AmbiguousEvent);
     }
     Ok(event)
@@ -325,10 +353,16 @@ fn landing(
 
 impl SwitchTape {
     /// Advance the unmodified simulator to `stop`. Supports backward Euler,
-    /// trapezoidal and TR-BDF2 steps. Hard switches require time-independent
+    /// trapezoidal, SpiceTrap and TR-BDF2 steps. Gear2 steps, including
+    /// SpiceTrap damping, are unsupported. Hard switches require time-independent
     /// device laws with DC or continuous piecewise-linear forcing. The rate
     /// tolerance is in control units per second. Events separated by no more
     /// than the simulator's minimum step are unresolved.
+    ///
+    /// Gradients hold the accepted free step widths and methods fixed, even
+    /// with adaptive stepping. They differentiate crossing times and translate
+    /// subsequent free steps up to the next prescribed breakpoint or `stop`.
+    /// They exclude derivatives of the step controller and retry decisions.
     pub fn record(sim: &mut Simulator, stop: f64, eps_grazing: f64) -> Result<Self> {
         adjoint::check_adjoint_start(sim)?;
         let c = &sim.circuit;
@@ -645,6 +679,9 @@ impl SwitchTape {
     ) -> crate::Result<DcMismatchDerivative> {
         let c = &self.modes[0];
         let s = &c.switches[index];
+        if s.hysteresis < 0. && s.control.is_none() {
+            return Err(crate::error("missing smooth switch control"));
+        }
         let nominal = match axis {
             "vt" => s.threshold,
             "vh" => s.hysteresis,
@@ -759,13 +796,22 @@ fn projection<'a>(
     for (w, &l) in post.weights.iter_mut().zip(lambda.iter()) {
         w.0 = -l;
     }
-    for i in differential {
+    for &i in &differential {
         post.weights[i] = (0., -lambda[i]);
         pre.weights[i].1 = lambda[i];
     }
+    // jump_linearization replaces the first plate's charge equation by
+    // summed KCL. Its flow multiplier applies to every plate in the group.
     for group in post.c.floating_charge_groups() {
-        for &i in group {
-            post.weights[i].0 = -lambda[group[0]];
+        let Some((&sum, plates)) = group.split_first() else {
+            return Err(AmsError::FloatingChargeGroupAdjoint.into());
+        };
+        let is_charge = |i| differential.binary_search(i).is_ok();
+        if is_charge(&sum) || !plates.iter().all(is_charge) {
+            return Err(AmsError::FloatingChargeGroupAdjoint.into());
+        }
+        for &i in plates {
+            post.weights[i].0 = -lambda[sum];
         }
     }
     let time = post.weights.iter().zip(slope).map(|(w, s)| w.0 * s).sum();
@@ -828,6 +874,8 @@ impl<'a> LinearStep<'a> {
         let alpha = match s.method {
             Method::BackwardEuler => 1. / h,
             Method::TrBdf2 => 2. / (GAMMA * h),
+            // SpiceTrap resamples -F after a jump and tags its Euler
+            // restarts as BackwardEuler on the accepted dense step.
             Method::Trapezoidal | Method::SpiceTrap => 2. / h,
             Method::Gear2 => {
                 return Err(SaltationError::Invalid(
@@ -1146,7 +1194,7 @@ C1 out 0 3n
             };
             let mut sim = build(p);
             let out = sim.circuit.node("out").unwrap();
-            let tape = SwitchTape::record(&mut sim, stop, 1e-7)?;
+            let mut tape = SwitchTape::record(&mut sim, stop, 1e-7)?;
             assert!(tape.events().is_empty());
             let objective = Objective::Terminal(out);
             let (value, g) = tape.gradient(objective, &axes, 4)?;
@@ -1169,7 +1217,80 @@ C1 out 0 3n
             for (a, e) in actual.iter().zip(expected) {
                 assert!((a.derivative / e.derivative - 1.).abs() < 1e-12);
             }
+
+            tape.modes[0].switch_mut(0).control = None;
+            assert_eq!(
+                tape.gradient(objective, &axes, 4).err(),
+                Some(crate::error("missing smooth switch control").into())
+            );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn landing_rejects_a_coincident_device_change() -> Result<()> {
+        let mut sim = relaxation([0.6, 0.12, 1200., 1e-9]);
+        let before = sim.circuit.clone();
+        let step = loop {
+            let (step, _) = sim.step(1e-6)?;
+            if before.switches[0].on != sim.circuit.switches[0].on {
+                break step;
+            }
+            assert!(sim.time < 1e-6);
+        };
+        assert!(landing(&before, &step, &sim, 1e-6)?.is_some());
+        let mut retuned = before.clone();
+        retuned.switch_mut(0).ron *= 2.;
+        assert_eq!(
+            landing(&retuned, &step, &sim, 1e-6),
+            Err(SaltationError::AmbiguousEvent)
+        );
+        let out = sim.circuit.node("out").unwrap();
+        sim.circuit.add_test_tone(out, crate::Source::Dc(1e-6));
+        assert_eq!(
+            landing(&before, &step, &sim, 1e-6),
+            Err(SaltationError::AmbiguousEvent)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn floating_capacitor_reset_uses_summed_kcl_and_one_charge_row() -> Result<()> {
+        let p = [120., 8000., 3e-9];
+        let build = |[ron, roff, cap]: [f64; 3]| {
+            simulator(
+                &format!(
+                    "Vin in 0 1.8
+Vctrl ctrl 0 PWL(0 0 1u 1)
+R1 out 0 1k
+C1 out plate {cap:e}
+R2 plate 0 1k
+S1 in plate ctrl 0 {ron:e} {roff:e} 0.47 0.094
+.option switch=conductance"
+                ),
+                25e-9,
+                true,
+                1,
+            )
+        };
+        let stop = 0.853e-6;
+        let mut sim = build(p);
+        let tape = SwitchTape::record(&mut sim, stop, 1e-6)?;
+        assert_eq!(tape.events().len(), 1);
+        let c = &sim.circuit;
+        let [out, plate] = ["out", "plate"].map(|name| c.node(name).unwrap());
+        assert_eq!(c.floating_charge_groups(), &[vec![out.0, plate.0]]);
+        let right = &tape.steps.iter().find(|s| s.mode == 1).unwrap().dense;
+        let (jump, differential) = c.jump_linearization(right.start, &right.first)?;
+        let (g, q) = c.transient_jacobians(right.start, &right.first)?;
+        assert_eq!(differential, [plate.0]);
+        for j in 0..right.first.len() {
+            assert_eq!(jump.get(out.0, j), g.get(out.0, j) + g.get(plate.0, j));
+            assert_eq!(jump.get(plate.0, j), q.get(plate.0, j));
+        }
+        let axes = ["S1.ron", "S1.roff", "C1"];
+        let (_, gradient) = tape.gradient(Objective::Terminal(out), &axes, 1)?;
+        certify(axes, p, &gradient, |v| forward(build(v), stop).output);
         Ok(())
     }
 
@@ -1276,8 +1397,8 @@ R1 out 0 100",
         let p = [120., 8000., 0.47, 0.094];
         let axes = ["S1.ron", "S1.roff", "S1.vt", "S1.vh"];
         let stop = 1.853e-6;
-        for method in [Method::BackwardEuler, Method::Trapezoidal, Method::TrBdf2] {
-            let build = |[ron, roff, vt, vh]: [f64; 4]| {
+        for form in ["conductance", "branch"] {
+            let build = |[ron, roff, vt, vh]: [f64; 4], method| {
                 let mut sim = simulator(
                     &format!(
                         "Vin in 0 1.8
@@ -1285,7 +1406,7 @@ Vctrl ctrl 0 PWL(0 0 1u 1 2u 0)
 S1 in out ctrl 0 {ron:e} {roff:e} {vt:e} {vh:e}
 R1 out 0 1k
 C1 out 0 3n
-.option switch=conductance"
+.option switch={form}"
                     ),
                     25e-9,
                     true,
@@ -1294,13 +1415,31 @@ C1 out 0 3n
                 sim.config.method = method;
                 sim
             };
-            let mut sim = build(p);
-            let out = sim.circuit.node("out").unwrap();
-            let tape = SwitchTape::record(&mut sim, stop, 1e-6)?;
-            assert_eq!(tape.events().len(), 2);
-            let (_, g) = tape.gradient(Objective::Terminal(out), &axes, 1)?;
-            println!("driven switch {method:?}");
-            certify(axes, p, &g, |v| forward(build(v), stop).output);
+            for method in [
+                Method::BackwardEuler,
+                Method::Trapezoidal,
+                Method::SpiceTrap,
+                Method::TrBdf2,
+            ] {
+                let mut sim = build(p, method);
+                assert_eq!(sim.circuit.branch("S1").is_some(), form == "branch");
+                let out = sim.circuit.node("out").unwrap();
+                let tape = SwitchTape::record(&mut sim, stop, 1e-6)?;
+                assert_eq!(tape.events().len(), 2);
+                if method == Method::SpiceTrap {
+                    for pair in tape.steps.windows(2).filter(|pair| pair[0].landing) {
+                        assert_eq!(pair[0].dense.method, Method::SpiceTrap);
+                        assert_eq!(pair[1].dense.method, Method::BackwardEuler);
+                    }
+                }
+                let (_, g) = tape.gradient(Objective::Terminal(out), &axes, 1)?;
+                println!("driven switch {form} {method:?}");
+                certify(axes, p, &g, |v| {
+                    let y = forward(build(v, method), stop);
+                    assert!(matches!(y.edges.as_slice(), [(true, _), (false, _)]));
+                    y.output
+                });
+            }
         }
         Ok(())
     }
