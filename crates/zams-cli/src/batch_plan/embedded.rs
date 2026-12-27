@@ -1,6 +1,8 @@
 //! In-process SPICE batch execution. Keep parsed cards, never a live circuit,
 //! operating point, control VM, CLI invocation or output destination.
-use super::{Analysis, BatchPlan, Cards, Directive, Exit, FileKind, Options, Plot, Report};
+use super::{
+    Analysis, BatchPlan, Cards, Directive, Exit, FileKind, Options, Plot, RawAnalysis, Report,
+};
 use crate::{cards, deck::apply_overrides, front, source_text, Result};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -12,6 +14,8 @@ pub enum AnalysisKind {
     Dc,
     Tran,
     Ac,
+    Sp,
+    Noise,
 }
 
 #[derive(Debug)]
@@ -67,7 +71,7 @@ pub(crate) fn check_source(text: &str, file: bool) -> Result<()> {
         }
         if matches!(
             cards::lowercase(cmd).as_ref(),
-            "simulator" | "pre_osdi" | ".dspf_include" | ".vec"
+            "simulator" | "pre_osdi" | ".dspf_include" | ".vec" | ".lib"
         ) || (!file && (cards::is_include(cmd) || cards::is_bare_include(cmd, args)))
         {
             return Err(Error::Unsupported(format!("unsupported embedded input: {cmd}")).into());
@@ -85,6 +89,12 @@ pub(crate) fn check_dependencies(deck: &zams_solve::SpiceDeck, rf: &crate::rf::D
     {
         return Err(
             Error::Unsupported("external models and networks require the CLI".into()).into(),
+        );
+    }
+    // Match the batch solver's restriction during validation as well.
+    if rf.mixed_mode || rf.noise == Some(true) {
+        return Err(
+            Error::Unsupported("use zams sp for mixed-mode and noise parameters".into()).into(),
         );
     }
     Ok(())
@@ -154,11 +164,18 @@ impl Deck {
             || plan.steps.iter().any(|s| {
                 !matches!(
                     s.analysis,
-                    Analysis::Op | Analysis::Dc | Analysis::Tran | Analysis::Ac
+                    Analysis::Op
+                        | Analysis::Dc
+                        | Analysis::Tran
+                        | Analysis::Ac
+                        | Analysis::Sp
+                        | Analysis::Noise
                 )
             })
         {
-            return Err(Error::Unsupported("expected .op, .dc, .tran or .ac".into()));
+            return Err(Error::Unsupported(
+                "expected .op, .dc, .tran, .ac, .sp or .noise".into(),
+            ));
         }
         plan.execute(&mut Report::new("batch"), &mut Vec::new())?;
         Ok(deck)
@@ -269,6 +286,8 @@ impl Deck {
             AnalysisKind::Dc => Analysis::Dc,
             AnalysisKind::Tran => Analysis::Tran,
             AnalysisKind::Ac => Analysis::Ac,
+            AnalysisKind::Sp => Analysis::Sp,
+            AnalysisKind::Noise => Analysis::Noise,
         };
         let mut cards = self.edited(params, temp, &mut opts.overrides)?;
         if kind == Analysis::Op
@@ -318,11 +337,41 @@ fn op_card() -> SpiceLine {
     }
 }
 
+// Match the control VM's integrated noise. Each interval interpolates a
+// power law on log-log axes, with a linear fallback at zero.
+fn noise_power([lo, hi]: [f64; 2], a: f64, b: f64) -> f64 {
+    if lo <= 0. || a <= 0. || b <= 0. || a == b {
+        return (hi - lo) * a.midpoint(b);
+    }
+    let ratio = (hi / lo).ln();
+    let exponent = 1. + (b / a).ln() / ratio;
+    if exponent.abs() < 1e-10 {
+        a * lo * ratio
+    } else {
+        a * lo * (exponent * ratio).exp_m1() / exponent
+    }
+}
+
+fn column_names(plot: &Plot) -> Vec<String> {
+    if matches!(plot.analysis, RawAnalysis::Sp(_)) {
+        let mut names = vec!["frequency_hz".into()];
+        for label in &plot.labels {
+            names.extend([format!("{label}_re"), format!("{label}_im")]);
+        }
+        return names;
+    }
+    let mut labels = plot.columns();
+    if matches!(plot.analysis, RawAnalysis::Noise { .. }) {
+        labels.extend(["onoise_total".into(), "inoise_total".into()]);
+    }
+    labels
+}
+
 fn columns(plots: Vec<Plot>) -> Outcome<Columns> {
     let first = plots
         .first()
         .ok_or_else(|| Error::Solve("no samples".into()))?;
-    let labels = first.columns();
+    let labels = column_names(first);
     let mut axes: Vec<_> = first.coordinates.keys().cloned().collect();
     let keys = axes.clone();
     crate::analysis::qualify_axes(&labels, &mut axes);
@@ -333,13 +382,30 @@ fn columns(plots: Vec<Plot>) -> Outcome<Columns> {
         .map(|name| (name, Vec::with_capacity(count)))
         .collect();
     for plot in plots {
-        if plot.columns() != labels || plot.coordinates.keys().ne(keys.iter()) {
+        if column_names(&plot) != labels || plot.coordinates.keys().ne(keys.iter()) {
             return Err(Error::Unsupported("mixed plot schemas".into()));
         }
         let coords: Vec<_> = plot.coordinates.values().copied().collect();
+        let mut previous: Option<[f64; 3]> = None;
+        let mut power = [0.; 2];
         plot.numeric_rows(|row| {
-            for ((_, vector), &value) in columns.iter_mut().zip(coords.iter().chain(row)) {
+            let mut vectors = columns.iter_mut();
+            for (&value, (_, vector)) in coords.iter().chain(row).zip(&mut vectors) {
                 vector.push(value);
+            }
+            if matches!(plot.analysis, RawAnalysis::Noise { .. }) {
+                let &[hz, output, input] = row else {
+                    return Err("invalid noise spectrum".into());
+                };
+                if let Some([lo, a, b]) = previous {
+                    power[0] += noise_power([lo, hz], a, output);
+                    power[1] += noise_power([lo, hz], b, input);
+                }
+                previous = Some([hz, output, input]);
+                // Cumulative RMS starts afresh at each sweep point.
+                for ((_, vector), total) in vectors.zip(power) {
+                    vector.push(total.sqrt());
+                }
             }
             Ok(())
         })?;
@@ -359,7 +425,70 @@ fn embedded_rejects_resolved_external_engines() -> Result<()> {
 
     // The parser requires a model for M1. Remove it after parsing to check
     // that the instance alone currently selects no engine.
-    deck.models.clear();
+    assert!(deck.models.remove("nch").is_some());
     assert!(crate::pdk::required_engines(&deck).is_empty());
+    Ok(())
+}
+
+#[test]
+fn embedded_rf_refuses_external_inputs_before_loading() -> Result<()> {
+    for (kind, cards) in [
+        (AnalysisKind::Sp, "P1 a 0\nP2 b 0\n.sp lin 3 1k 3k 0"),
+        (
+            AnalysisKind::Noise,
+            "V1 a 0 ac 1\n.noise v(b) V1 lin 3 1k 3k",
+        ),
+    ] {
+        let deck =
+            |extra: &str| format!("RF\n.param ext=0\nRa a b 50\nRb b 0 50\n{extra}\n{cards}\n.end");
+        for path in [None, Some(Path::new("rf.sp"))] {
+            assert!(matches!(
+                Deck::parse(&deck(".lib absent.lib tt"), path),
+                Err(Error::Unsupported(_))
+            ));
+        }
+        let model = "M1 b a 0 0 nch l=1u w=2u\n.model nch nmos level=54";
+        assert!(matches!(
+            Deck::parse(&deck(model), None),
+            Err(Error::Unsupported(_))
+        ));
+        let network = ".if (ext>0)\nYload b 0 nport file=\"absent.s1p\"\n.endif";
+        let parsed = Deck::parse(&deck(network), None)?;
+        assert!(matches!(
+            parsed.run(kind, 1, &BTreeMap::from([("ext".into(), 1.)]), None),
+            Err(Error::Unsupported(_))
+        ));
+        parsed.run(kind, 1, &BTreeMap::new(), None)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn embedded_integrates_each_noise_curve_independently() -> Result<()> {
+    let deck = Deck::parse(
+        "noise\n.param r=1k\nI1 0 out ac 1\nR1 out 0 {r}\n.step param r list 1k 2k\n.noise v(out) I1 lin 3 1k 3k\n.end",
+        None,
+    )?;
+    let columns: BTreeMap<_, _> = deck
+        .run(AnalysisKind::Noise, 1, &BTreeMap::new(), None)?
+        .into_iter()
+        .collect();
+    assert_eq!(
+        columns["frequency_hz"],
+        [1000., 2000., 3000., 1000., 2000., 3000.]
+    );
+    for (spectrum, integrated) in [
+        ("output_psd", "onoise_total"),
+        ("input_psd", "inoise_total"),
+    ] {
+        for start in [0, 3] {
+            assert_eq!(columns[integrated][start], 0.);
+            let rms = (2000. * columns[spectrum][start]).sqrt();
+            assert!(rms > 0.);
+            assert_eq!(columns[integrated][start + 2], rms);
+        }
+    }
+    // Unit 1/f noise integrates to ln(f2/f1).
+    assert_eq!(noise_power([1., 10.], 1., 0.1), 10f64.ln());
     Ok(())
 }

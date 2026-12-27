@@ -5,9 +5,9 @@ cd "$(dirname "$0")/.."
 lib=${ZAMS_LIB:?Set ZAMS_LIB to the absolute path of libzams.so}
 work=$(mktemp -d "${TMPDIR:-/tmp}/zw.XXXXXXXXXX")
 export TMPDIR="$work" CLAUDE_CODE_TMPDIR="$work"
-trap 'rm -f -- "${work:?}/smoke" "$work/analyses" && rmdir -- "$work"' EXIT
+trap 'rm -f -- "${work:?}/smoke" "$work/analyses" "$work/rf_pool" && rmdir -- "$work"' EXIT
 
-for test in smoke analyses; do
+for test in smoke analyses rf_pool; do
     cc -std=c99 -Wall -Wextra -Werror -pedantic -Iinclude "tests/$test.c" \
         "$lib" -Wl,-rpath,"$(dirname "$lib")" -o "$work/$test"
     "$work/$test"

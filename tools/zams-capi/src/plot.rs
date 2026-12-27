@@ -4,7 +4,7 @@ use crate::{
     invalid,
     session::{AnalysisKind, Columns},
     solve,
-    transient::Noise,
+    transient::Noise as TransientNoise,
     Error, Result,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,16 +68,18 @@ pub fn append(
     workers: usize,
 ) -> Result<()> {
     use AnalysisKind::*;
-    let mut circuit = builtin_builder(deck)?.build().map_err(solve)?;
-    circuit.set_osdi_workers(workers);
-    let probes = probes(&circuit, saves)?;
     let names: &[&str] = match kind {
         Op => &[],
         Dc if deck.dc2.is_some() => &["outer_value", "inner_value"],
         Dc => &["source_value"],
         Tran => &["time_s"],
         Ac => &["frequency_hz"],
+        Sp => return Err(Error::Missing("missing .sp analysis".into())),
+        Noise => return Err(Error::Missing("missing .noise analysis".into())),
     };
+    let mut circuit = builtin_builder(deck)?.build().map_err(solve)?;
+    circuit.set_osdi_workers(workers);
+    let probes = probes(&circuit, saves)?;
     let mut labels: Vec<_> = axes.keys().cloned().collect();
     labels.extend(names.iter().map(|s| s.to_string()));
     for (name, _, _) in &probes {
@@ -102,6 +104,7 @@ pub fn append(
         }
     };
     match kind {
+        Sp | Noise => unreachable!(),
         Op => {
             let x = circuit
                 .operating_point(None, None, &Backend::Auto)
@@ -176,7 +179,7 @@ pub fn append(
             cfg.osdi_workers = workers;
             cfg.spd_ldlt = circuit.sparse_rc_candidate();
             cfg.tral = Some(Default::default());
-            if let Some(noise) = Noise::from_options(deck)? {
+            if let Some(noise) = TransientNoise::from_options(deck)? {
                 noise.apply(deck, stop, &mut cfg)?;
             }
             let mut sim = Simulator::new(circuit, cfg, vec![], !deck.tran_uic).map_err(solve)?;

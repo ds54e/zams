@@ -1,12 +1,16 @@
 """Zero-copy ctypes bindings for libzams ABI 2. Set ZAMS_LIB before import."""
 
 import ctypes as _ct
-from dataclasses import dataclass as _dataclass
+from concurrent import futures as _futures
+from contextlib import ExitStack as _ExitStack
+from dataclasses import dataclass as _dataclass, field as _field
 import json as _json
 import math as _math
 import os as _os
+import queue as _queue
 import sys as _sys
 import threading as _threading
+import typing as _typing
 import weakref as _weakref
 
 try:
@@ -109,13 +113,14 @@ def _load():
     status, handle, size = _ct.c_int32, _ct.c_void_p, _ct.c_size_t
     out, text = _ct.POINTER(handle), _ct.c_char_p
     bind("session_open", status, _ct.c_uint32, out)
+    bind("session_clone", status, handle, size, out)
     bind("session_close", status, handle)
     bind("last_error", text, handle)
     bind("session_source_text", status, handle, text, size)
     bind("session_source_file", status, handle, text)
     bind("session_set_param", status, handle, text, _ct.c_double)
     bind("session_set_temp", status, handle, _ct.c_double)
-    for mode in ("op", "dc", "tran", "ac"):
+    for mode in ("op", "dc", "tran", "ac", "sp", "noise"):
         bind("session_run_" + mode, status, handle, out)
     bind("result_vector_count", size, handle)
     bind("result_vector_name", text, handle, size)
@@ -233,13 +238,27 @@ class ZamsSession(_Owner):
     """A reusable SPICE deck with its own 1..20 worker budget."""
 
     def __init__(self, threads=1):
+        self._prepare(threads)
+        status = _lib.zams_session_open(threads, _ct.byref(self._handle))
+        if status:
+            raise ZamsError(status, "cannot open session")
+
+    def _prepare(self, threads):
         if type(threads) is not int or not 1 <= threads <= 20:
             raise ZamsError(ZAMS_E_INVALID_ARG, "expected 1..20 workers")
         self._lock = _threading.Lock()
         self._init_handle(_lib.zams_session_close)
-        status = _lib.zams_session_open(threads, _ct.byref(self._handle))
-        if status:
-            raise ZamsError(status, "cannot open session")
+
+    def clone(self, threads=1):
+        """Share the loaded deck and copy current overrides into a new session."""
+        child = object.__new__(ZamsSession)
+        child._prepare(threads)
+        try:
+            self._call(_lib.zams_session_clone, threads, _ct.byref(child._handle))
+            return child
+        except BaseException:
+            child._finalizer()
+            raise
 
     def __enter__(self):
         self._require_open()
@@ -335,6 +354,201 @@ class ZamsSession(_Owner):
 
     def run_ac(self):
         return self._run(_lib.zams_session_run_ac)
+
+    def sp(self):
+        """Return the .sp frequency grid and complex S/Y/Z matrix columns."""
+        return self._run(_lib.zams_session_run_sp)
+
+    def noise(self):
+        """Return .noise input/output PSDs and cumulative RMS noise."""
+        return self._run(_lib.zams_session_run_noise)
+
+
+@_dataclass(frozen=True)
+class ZamsTask:
+    """One analysis with absolute edits relative to the original deck."""
+
+    analysis: str = "op"
+    params: _typing.Mapping[str, float] = _field(default_factory=dict)
+    temp: _typing.Optional[float] = None
+
+
+_T = _typing.TypeVar("_T")
+
+
+@_dataclass(frozen=True)
+class ZamsTaskResult(_typing.Generic[_T]):
+    """The zero-based input position and its independently owned result."""
+
+    index: int
+    result: _T
+
+
+_ANALYSES = {"op": "run_op", "dc": "run_dc", "ac": "run_ac", "tran": "run_tran",
+             "sp": "sp", "noise": "noise"}
+
+
+def _sweep_task(task, analysis):
+    # Snapshot mappings on the submitting thread. A producer may reuse a dict.
+    if isinstance(task, ZamsTask):
+        return ZamsTask(task.analysis, dict(task.params), task.temp)
+    if not isinstance(task, _typing.Mapping):
+        raise TypeError("expected a ZamsTask or a parameter mapping")
+    fields = dict(task)
+    analysis = fields.pop("analysis", analysis)
+    temp = fields.pop("temp", None)
+    if "params" in fields:
+        params = dict(fields.pop("params"))
+        if fields:
+            raise ValueError(f"unknown task fields: {list(fields)}")
+    else:
+        params = fields
+    return ZamsTask(analysis, params, temp)
+
+
+class _PoolWorker:
+    def __init__(self, template, threads):
+        self.template = template
+        self.threads = threads
+        self.session = template.clone(threads)
+        self.edits = set()
+
+    def close(self):
+        self.session.close()
+
+    def run(self, index, func, item):
+        if func is None:
+            if item.analysis not in _ANALYSES:
+                raise ValueError(f"unknown analysis {item.analysis!r}")
+            keys = set(item.params)
+            if item.temp is not None:
+                keys.add("temp")
+        else:
+            # A user callback may even replace its deck.
+            keys = None
+
+        # Reuse a handle only when this task overwrites every previous edit.
+        # Remember possible edits before calling C, including partial failures.
+        if self.edits is None or not self.edits.issubset(keys or ()):
+            previous, self.session = self.session, self.template.clone(self.threads)
+            previous.close()
+        self.edits = keys
+        if func is not None:
+            value = func(self.session, item)
+        else:
+            for name, value in item.params.items():
+                self.session.set_param(name, value)
+            if item.temp is not None:
+                self.session.set_temp(item.temp)
+            value = getattr(self.session, _ANALYSES[item.analysis])()
+        return ZamsTaskResult(index, value)
+
+
+class ZamsSessionPool:
+    """Bounded, ordered sweeps over one SPICE string or file path.
+
+    Each task starts with the original deck settings. Results and their views
+    outlive the pool. Use a context manager or close() to join the workers.
+    """
+
+    def __init__(self, deck_source, workers=1, threads_per_worker=1,
+                 isolation="thread", max_in_flight=None):
+        if isolation == "process":
+            raise NotImplementedError(
+                "process isolation over zams rpc --stdio is deferred to V13-3b")
+        if isolation != "thread":
+            raise ValueError("isolation must be 'thread' or 'process'")
+        if type(workers) is not int or workers < 1:
+            raise ValueError("workers must be a positive integer")
+        if type(threads_per_worker) is not int or not 1 <= threads_per_worker <= 20:
+            raise ValueError("threads_per_worker must be an integer in 1..20")
+        if workers * threads_per_worker > (_os.cpu_count() or 1):
+            raise ValueError("workers * threads_per_worker exceeds os.cpu_count()")
+        if max_in_flight is None:
+            max_in_flight = 2 * workers
+        if type(max_in_flight) is not int or max_in_flight < 1:
+            raise ValueError("max_in_flight must be a positive integer")
+        self._limit = max_in_flight
+        self._lock = _threading.Lock()
+        self._available = _queue.SimpleQueue()
+        with _ExitStack() as stack:
+            template = stack.enter_context(ZamsSession(threads_per_worker))
+            if isinstance(deck_source, str) and ("\n" in deck_source or "\r" in deck_source):
+                template.source_text(deck_source)
+            else:
+                template.source_file(deck_source)
+            for _ in range(workers):
+                worker = _PoolWorker(template, threads_per_worker)
+                stack.callback(worker.close)
+                self._available.put(worker)
+            self._executor = stack.enter_context(_futures.ThreadPoolExecutor(workers))
+            self._resources = stack.pop_all()
+
+    def _require_open(self):
+        if self._resources is None:
+            raise RuntimeError("session pool is closed")
+
+    def __enter__(self):
+        self._require_open()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+    def close(self):
+        """Join outstanding calls before releasing any session handles."""
+        with self._lock:
+            if self._resources is not None:
+                self._resources.close()
+                self._resources = None
+
+    def run_sweep(self, tasks, analysis="op") -> _typing.List[ZamsTaskResult[ZamsResult]]:
+        """Run ZamsTask objects or mappings of params, temp and analysis in order."""
+        return self._collect(None, (_sweep_task(task, analysis) for task in tasks))
+
+    def map(self, func, iterable=None) -> _typing.List[ZamsTaskResult]:
+        """Return ordered results for func(session, item), or pass tasks as in run_sweep."""
+        if iterable is None:
+            return self.run_sweep(func)
+        if not callable(func):
+            raise TypeError("expected a function of (session, item)")
+        return self._collect(func, iterable)
+
+    def _run(self, index, func, item):
+        worker = self._available.get()
+        try:
+            return worker.run(index, func, item)
+        finally:
+            self._available.put(worker)
+
+    def _collect(self, func, items):
+        # Serialize callers so the submission bound applies across the pool.
+        with self._lock:
+            self._require_open()
+            pending = set()
+            results = []
+
+            def collect_ready():
+                done, _ = _futures.wait(pending, return_when=_futures.FIRST_COMPLETED)
+                pending.difference_update(done)
+                for future in done:
+                    row = future.result()
+                    results[row.index] = row
+
+            try:
+                for index, item in enumerate(items):
+                    results.append(None)
+                    pending.add(self._executor.submit(self._run, index, func, item))
+                    if len(pending) == self._limit:
+                        collect_ready()
+                while pending:
+                    collect_ready()
+            finally:
+                for future in pending:
+                    future.cancel()
+                if pending:
+                    _futures.wait(pending)
+            return results
 
 
 def _finite(value):

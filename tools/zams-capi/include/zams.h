@@ -25,9 +25,13 @@ uint32_t zams_abi_version(void);
 /* Calls on a single session must be serialized, including error access
  * and close. Independent sessions may run concurrently. Use 1..20 workers.
  * Pass live handles and disjoint, aligned output storage. Null arguments
- * are invalid. Failed open/run calls clear the supplied output handle.
+ * are invalid. Failed open/clone/run calls clear the supplied output handle.
  * All strings are UTF-8 and NUL-terminated except the counted text input. */
 int32_t zams_session_open(uint32_t threads, ZamsSession **out);
+/* Share the loaded immutable deck, copy all current edits and choose a new
+ * 1..20 worker budget. Clone updates the source's last error. Close each
+ * session independently, in any order. */
+int32_t zams_session_clone(const ZamsSession *src, size_t threads, ZamsSession **out);
 int32_t zams_session_close(ZamsSession *session);
 
 /* Borrowed until the next mutating session call or close. Empty on success,
@@ -48,6 +52,12 @@ int32_t zams_session_run_op(ZamsSession *session, ZamsResult **out);
 int32_t zams_session_run_dc(ZamsSession *session, ZamsResult **out);
 int32_t zams_session_run_tran(ZamsSession *session, ZamsResult **out);
 int32_t zams_session_run_ac(ZamsSession *session, ZamsResult **out);
+/* SP returns frequency_hz and complex s_1_1_re, s_1_1_im, ... pairs.
+ * Y and Z matrices follow when defined on the whole frequency grid.
+ * Noise returns frequency_hz, output_psd, input_psd, onoise_total and
+ * inoise_total. Totals are cumulative RMS from each sweep's first point. */
+int32_t zams_session_run_sp(ZamsSession *session, ZamsResult **out);
+int32_t zams_session_run_noise(ZamsSession *session, ZamsResult **out);
 
 /* Names follow the CLI numeric columns, including time_s, source_value,
  * frequency_hz and real(...)/imag(...). Indices start at zero. A null

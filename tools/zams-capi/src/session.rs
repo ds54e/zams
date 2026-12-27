@@ -15,46 +15,20 @@ use zams_solve::{SpiceDeck, SpiceTemplate};
 
 pub(crate) const MAX_SOURCE_BYTES: u64 = 1024 * 1024 * 1024;
 
-#[derive(Debug)]
-pub(crate) enum Error {
-    Invalid(String),
-    Unsupported(String),
-    Parse(String),
-    Solve(String),
-    Missing(String),
-}
+pub(crate) use zams_batch::embedded::{AnalysisKind, Columns, Error};
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Invalid(s)
-            | Self::Unsupported(s)
-            | Self::Parse(s)
-            | Self::Solve(s)
-            | Self::Missing(s) => f.write_str(s),
-        }
-    }
-}
-impl std::error::Error for Error {}
-
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum AnalysisKind {
-    Op,
-    Dc,
-    Tran,
-    Ac,
-}
-
-pub(crate) type Columns = Vec<(String, Vec<f64>)>;
-
-struct Deck {
-    template: Arc<SpiceTemplate>,
-    saves: Vec<String>,
+enum Deck {
+    Solver {
+        template: Arc<SpiceTemplate>,
+        saves: Vec<String>,
+    },
+    Batch(Box<zams_batch::embedded::Deck>),
 }
 
 pub(crate) struct Session {
     workers: usize,
-    deck: Option<Deck>,
+    deck: Option<Arc<Deck>>,
+    // The solver treats temperature as a parameter named "temp".
     params: BTreeMap<String, f64>,
 }
 
@@ -149,7 +123,7 @@ fn cards(
                 cards(&include, path.parent(), depth + 1, budget, out)?;
             }
             ".lib" | "pre_osdi" | ".dspf_include" | ".vec" | "include" | "simulator"
-            | ".control" | ".noise" | ".sens" | ".tf" | ".stb" | ".four" => {
+            | ".control" | ".sens" | ".tf" | ".stb" | ".four" => {
                 return Err(Error::Unsupported(format!(
                     "unsupported embedded input: {cmd}"
                 )))
@@ -178,15 +152,22 @@ pub(crate) fn point(
 }
 
 impl Session {
-    pub fn new(threads: u32) -> Result<Self, Error> {
+    pub fn new(threads: usize) -> Result<Self, Error> {
         if !(1..=20).contains(&threads) {
             return Err(invalid("expected 1..20 workers"));
         }
         Ok(Self {
-            workers: threads as usize,
+            workers: threads,
             deck: None,
             params: BTreeMap::new(),
         })
+    }
+
+    pub fn clone_with_workers(&self, threads: usize) -> Result<Self, Error> {
+        let mut copy = Self::new(threads)?;
+        copy.deck = Some(Arc::clone(self.deck()?));
+        copy.params = self.params.clone();
+        Ok(copy)
     }
 
     pub fn source(&mut self, text: &str, path: Option<&Path>) -> Result<(), Error> {
@@ -202,6 +183,24 @@ impl Session {
             &mut budget,
             &mut lines,
         )?;
+        let deck = if lines.iter().any(|line| {
+            let cmd = line.split_whitespace().next().unwrap();
+            cmd.eq_ignore_ascii_case(".sp") || cmd.eq_ignore_ascii_case(".noise")
+        }) {
+            // Includes have already been read under the shared input budget.
+            // Use this closed snapshot even if an include changes on disk.
+            let text = format!("embedded\n{}\n.end", lines.join("\n"));
+            let batch = zams_batch::embedded::Deck::parse_with_workers(&text, None, self.workers)?;
+            Deck::Batch(Box::new(batch))
+        } else {
+            Self::solver_deck(lines)?
+        };
+        self.deck = Some(Arc::new(deck));
+        self.params.clear();
+        Ok(())
+    }
+
+    fn solver_deck(mut lines: Vec<String>) -> Result<Deck, Error> {
         let mut saves = vec![];
         let mut has_temp = false;
         let mut has_noise = false;
@@ -279,12 +278,10 @@ impl Session {
             .build()
             .map_err(|e| Error::Parse(e.to_string()))?;
         plot::probes(&circuit, &saves)?;
-        self.deck = Some(Deck {
+        Ok(Deck::Solver {
             template: Arc::new(template),
             saves,
-        });
-        self.params.clear();
-        Ok(())
+        })
     }
 
     pub fn source_file(&mut self, path: &str) -> Result<(), Error> {
@@ -299,14 +296,14 @@ impl Session {
         self.source(&text, Some(path))
     }
 
-    fn deck(&self) -> Result<&Deck, Error> {
+    fn deck(&self) -> Result<&Arc<Deck>, Error> {
         self.deck
             .as_ref()
             .ok_or_else(|| invalid("source a deck first"))
     }
 
     pub fn set_param(&mut self, name: &str, value: f64) -> Result<(), Error> {
-        let template = &self.deck()?.template;
+        let deck = self.deck()?;
         if !value.is_finite() || zams_solve::expr::identifier_len(name) != name.len() {
             return Err(invalid("expected parameter identifier and finite value"));
         }
@@ -314,13 +311,20 @@ impl Session {
         if name == "temp" && value <= -273.15 {
             return Err(invalid("invalid temperature"));
         }
-        if !template
-            .point(0)
-            .map_err(|e| Error::Parse(e.to_string()))?
-            .parameters
-            .contains_key(&name)
-        {
-            return Err(Error::Missing(format!("unknown parameter {name}")));
+        match deck.as_ref() {
+            Deck::Batch(batch) => {
+                batch.check_edits(&BTreeMap::from([(name.clone(), value)]), None)?;
+            }
+            Deck::Solver { template, .. } => {
+                if !template
+                    .point(0)
+                    .map_err(|e| Error::Parse(e.to_string()))?
+                    .parameters
+                    .contains_key(&name)
+                {
+                    return Err(Error::Missing(format!("unknown parameter {name}")));
+                }
+            }
         }
         self.params.insert(name, value);
         Ok(())
@@ -336,25 +340,33 @@ impl Session {
     }
 
     pub fn run(&self, kind: AnalysisKind) -> Result<Columns, Error> {
-        let deck = self.deck()?;
-        let grid = deck.template.grid();
+        let (template, saves) = match self.deck()?.as_ref() {
+            Deck::Batch(batch) => {
+                let mut params = self.params.clone();
+                let temp = params.remove("temp");
+                return batch.run(kind, self.workers, &params, temp);
+            }
+            Deck::Solver { template, saves } => (template, saves),
+        };
+        let grid = template.grid();
         let mut columns = vec![];
         for i in 0..grid.point_count() {
-            let d = point(&deck.template, i, &self.params)?;
+            let d = point(template, i, &self.params)?;
             let axes = grid
                 .coordinates(i)
                 .map_err(|e| Error::Parse(e.to_string()))?;
-            plot::append(&mut columns, &d, &deck.saves, axes, kind, self.workers)?;
+            plot::append(&mut columns, &d, saves, axes, kind, self.workers)?;
         }
         Ok(columns)
     }
 
     pub fn transient(&self) -> Result<Input, Error> {
-        Input::new(
-            self.deck()?.template.clone(),
-            self.params.clone(),
-            self.workers,
-        )
+        let Deck::Solver { template, .. } = self.deck()?.as_ref() else {
+            return Err(Error::Unsupported(
+                "typed transients require a deck without .sp or .noise".into(),
+            ));
+        };
+        Input::new(template.clone(), self.params.clone(), self.workers)
     }
 }
 #[cfg(test)]
@@ -365,6 +377,72 @@ mod tests {
     fn sessions_can_move_between_threads() {
         fn send<T: Send>() {}
         send::<Session>();
+    }
+
+    #[test]
+    fn clones_share_only_the_loaded_deck() -> Result<(), Error> {
+        let mut parent = Session::new(1)?;
+        assert!(matches!(
+            parent.clone_with_workers(1),
+            Err(Error::Invalid(_))
+        ));
+        parent.source(
+            "divider\n.param top=1k\nV1 in 0 2\nR1 in out {top*(1+0.01*(temper-27))}\nR2 out 0 1k\n.save v(out)\n.end",
+            None,
+        )?;
+        parent.set_param("top", 2000.)?;
+        parent.set_temp(37.)?;
+        let mut a = parent.clone_with_workers(2)?;
+        let b = parent.clone_with_workers(4)?;
+        assert_eq!((parent.workers, a.workers, b.workers), (1, 2, 4));
+        assert!(Arc::ptr_eq(parent.deck()?, a.deck()?));
+        assert!(Arc::ptr_eq(a.deck()?, b.deck()?));
+        let read =
+            |s: &Session| -> Result<u64, Error> { Ok(s.run(AnalysisKind::Op)?[0].1[0].to_bits()) };
+        let before = read(&parent)?;
+        assert_eq!(before, read(&a)?);
+        assert_eq!(before, read(&b)?);
+        a.set_param("top", 3000.)?;
+        let changed = read(&a)?;
+        assert_ne!(before, changed);
+        a.set_temp(-10.)?;
+        assert_ne!(changed, read(&a)?);
+        assert_eq!(before, read(&parent)?);
+        drop(parent);
+        assert_eq!(before, read(&b)?);
+        Ok(())
+    }
+
+    #[test]
+    fn rf_clone_reuses_validated_cards_across_budgets() -> Result<(), Error> {
+        let mut parent = Session::new(1)?;
+        parent.source(
+            "pad\nP1 a 0\nP2 b 0\nRa a 0 150\nRb b 0 150\nRs a b 37.5\n.sp lin 257 1k 1meg 0\n.end",
+            None,
+        )?;
+        for invalid in [0, 21, usize::MAX] {
+            assert!(matches!(
+                parent.clone_with_workers(invalid),
+                Err(Error::Invalid(_))
+            ));
+        }
+        let one = parent.run(AnalysisKind::Sp)?;
+        assert_eq!(one.len(), 25);
+        for workers in [2, 4] {
+            let child = parent.clone_with_workers(workers)?;
+            assert!(Arc::ptr_eq(parent.deck()?, child.deck()?));
+            let other = child.run(AnalysisKind::Sp)?;
+            assert_eq!(other.len(), one.len());
+            for ((x, a), (y, b)) in one.iter().zip(other) {
+                assert_eq!(*x, y);
+                assert!(a
+                    .iter()
+                    .copied()
+                    .map(f64::to_bits)
+                    .eq(b.into_iter().map(f64::to_bits)));
+            }
+        }
+        Ok(())
     }
 
     #[test]

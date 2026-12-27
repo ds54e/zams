@@ -107,7 +107,7 @@ unsafe fn string<'a>(p: *const c_char) -> Result<&'a str, Error> {
     Err(Error::Invalid("expected a nonempty UTF-8 string".into()))
 }
 
-fn call(p: *mut ZamsSession, f: impl FnOnce(&mut Session) -> Result<(), Error>) -> i32 {
+fn call(p: *const ZamsSession, f: impl FnOnce(&mut Session) -> Result<(), Error>) -> i32 {
     let Some(handle) = SESSIONS.get(p.addr()) else {
         return INVALID_ARG;
     };
@@ -122,6 +122,16 @@ fn call(p: *mut ZamsSession, f: impl FnOnce(&mut Session) -> Result<(), Error>) 
             session.error = Some(CString::new(error.to_string().replace('\0', "\\0")).unwrap());
             status(&error)
         }
+    }
+}
+
+impl ZamsSession {
+    fn register(engine: Session) -> crate::Result<*mut Self> {
+        let session = Mutex::new(Self {
+            engine,
+            error: Some(CString::default()),
+        });
+        SESSIONS.insert(session).map(ptr::without_provenance_mut)
     }
 }
 
@@ -169,20 +179,30 @@ pub unsafe extern "C" fn zams_session_open(threads: u32, out: *mut *mut ZamsSess
         }
         // SAFETY: write, without reading the caller's uninitialized slot.
         unsafe { out.write(ptr::null_mut()) };
-        let Ok(engine) = Session::new(threads) else {
-            return INVALID_ARG;
-        };
-        let session = Mutex::new(ZamsSession {
-            engine,
-            error: Some(CString::default()),
-        });
-        let Ok(id) = SESSIONS.insert(session) else {
-            return SOLVE;
+        let session = match Session::new(threads as usize).and_then(ZamsSession::register) {
+            Ok(session) => session,
+            Err(error) => return status(&error),
         };
         // SAFETY: the checked slot belongs to the caller.
-        unsafe { out.write(ptr::without_provenance_mut(id)) };
+        unsafe { out.write(session) };
         OK
     })
+}
+
+/// # Safety
+/// Supply a serialized session and a disjoint writable output slot, or nulls.
+#[no_mangle]
+pub unsafe extern "C" fn zams_session_clone(
+    src: *const ZamsSession,
+    threads: usize,
+    out: *mut *mut ZamsSession,
+) -> i32 {
+    // SAFETY: session_output initializes and transfers the checked handle slot.
+    unsafe {
+        session_output(src, out, |s| {
+            ZamsSession::register(s.clone_with_workers(threads)?)
+        })
+    }
 }
 
 /// # Safety
@@ -266,7 +286,7 @@ pub unsafe extern "C" fn zams_session_set_temp(p: *mut ZamsSession, temp_c: f64)
 // SAFETY: supply a disjoint writable handle slot or null. Both opaque
 // pointer handles and snapshot IDs have an invalid zero default.
 unsafe fn session_output<T: Default>(
-    p: *mut ZamsSession,
+    p: *const ZamsSession,
     out: *mut T,
     run: impl FnOnce(&Session) -> crate::Result<T>,
 ) -> i32 {
@@ -305,6 +325,8 @@ run!(zams_session_run_op, Op);
 run!(zams_session_run_dc, Dc);
 run!(zams_session_run_tran, Tran);
 run!(zams_session_run_ac, Ac);
+run!(zams_session_run_sp, Sp);
+run!(zams_session_run_noise, Noise);
 
 /// # Safety
 /// Non-null result must be live throughout this call.

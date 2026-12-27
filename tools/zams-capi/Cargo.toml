@@ -13,6 +13,7 @@ name = "zams"
 crate-type = ["cdylib"]
 
 [dependencies]
+zams-batch = { path = "batch" }
 zams-api = { path = "../../crates/zams-api" }
 zams-solve = { path = "../../crates/zams-solve" }
 

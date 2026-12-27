@@ -1,10 +1,10 @@
 # libzams and pyzams
 
 Run SPICE analyses in the calling process. This standalone Cargo workspace
-uses the public `zams-solve` and `zams-api` libraries. Sessions retain a
-parsed SPICE template. Ordinary plots rebuild a circuit for each point.
-Snapshot branches share one accepted transient prefix. Neither path invokes
-the CLI or writes plots to disk.
+uses the solver libraries and compiles the CLI batch planner as the local
+`zams-batch` library for decks with `.sp` or `.noise`. Sessions retain
+parsed input and rebuild a circuit for each point. Snapshot branches share
+one accepted transient prefix. All these operations run in memory.
 
 ## Build on Linux
 
@@ -66,6 +66,67 @@ and inspect its `status` for the integer code from [zams.h](include/zams.h).
   before execution. Use the CLI for scripts, Spectre, `.lib`, deferred
   includes, file-backed waveforms, external networks, OSDI, installed model
   engines or CLI-specific probe expressions. Use trusted inputs.
+
+## Clone sessions and sweep in parallel
+
+`session.clone(threads=1)` shares the parsed deck and copies the current
+parameter and temperature settings. The parent and its clones can run,
+change decks and close independently. In C, pass the loaded session, the
+new worker count and an empty handle slot to `zams_session_clone`.
+
+```python
+from pyzams import ZamsSessionPool, ZamsTask
+
+pad = """Matched attenuator
+.param r=150
+P1 a 0
+P2 b 0
+Ra a 0 {r}
+Rb b 0 {r}
+Rs a b 37.5
+.sp lin 5 1k 5k 0
+.end
+"""
+tasks = [ZamsTask("sp", {"r": r}) for r in (130, 150, 170)]
+with ZamsSessionPool(pad, workers=2, threads_per_worker=1, max_in_flight=4) as pool:
+    rows = pool.run_sweep(tasks)
+for row in rows:
+    print(row.index, row.result.vector("s_2_1_re")[0])
+```
+
+Pass a multiline SPICE string or a file path. The pool loads one template,
+then clones it once per worker. Each task starts with the original deck
+settings. If a task omits a previous edit, the worker takes a fresh clone
+without reading or parsing the deck. Use `ZamsTask(analysis, params, temp)`,
+a mapping with those fields or plain parameter mappings and a common
+`analysis=` argument to `run_sweep`. Analyses are `op` (default), `dc`,
+`tran`, `ac`, `sp` and `noise`. Temperature is in degrees Celsius.
+
+`map(tasks)` also accepts sweep tasks. For custom work, use
+`map(function, items)` with a function that takes a borrowed session and
+one item. Use the session only inside the callback. Both APIs return a list
+of `ZamsTaskResult(index, result)` in input order. Exceptions propagate after
+outstanding work drains. The pool limits pending jobs to `max_in_flight`
+(default twice the worker count). The returned list retains all results.
+Use a context manager or `close()` to join threads and release sessions.
+
+`workers * threads_per_worker` must fit within `os.cpu_count()`. Each session
+uses 1–20 threads. Only `isolation="thread"` is available. Process isolation
+over `zams rpc --stdio` is deferred to V13-3b.
+
+## Frequency-domain ports and noise
+
+- `session.sp()` runs a single `.sp` card. Read `frequency_hz` and pairs such
+  as `s_2_1_re` and `s_2_1_im` for the transmission from port 1 to port 2.
+  Y and Z use the same numbering and appear when the conversion exists at
+  every frequency. Batch SP rejects mixed mode and explicit SP noise parameters.
+- `session.noise()` runs a single `.noise` card. It returns `frequency_hz`,
+  `output_psd` and `input_psd` plus cumulative RMS `onoise_total` and
+  `inoise_total`. Integration starts at zero at the first frequency of each
+  curve and uses power-law interpolation between positive samples.
+- Both use the embedded batch dependency checks after parameter substitution
+  at every point. Keep typed transient noise, watches and snapshots on decks
+  without `.sp` or `.noise`.
 
 ## Fork a transient and watch for failure
 
@@ -187,11 +248,13 @@ panics at the ABI boundary. Foreign callbacks must signal failure by return
 code and must never unwind through C.
 
 The [C99 smoke test](tests/smoke.c) checks borrow lifetimes. The
-[analysis tests](tests/analyses.c) exercise the new ABI. Run the tests from
+[analysis tests](tests/analyses.c) and [RF tests](tests/rf_pool.c) exercise
+the ABI and clone isolation. Run the tests from
 the root with the environment above. Only reference comparisons use the CLI.
 
 ```sh
 cargo test --manifest-path tools/zams-capi/Cargo.toml --locked --offline --profile release-fast
+cargo test --manifest-path tools/zams-capi/Cargo.toml --locked --offline --profile release-fast -p zams-batch --lib batch_plan::embedded::
 cargo build --locked --offline --release -p zams-cli --bin zams
 tools/zams-capi/tests/check.sh
 ZAMS_BIN="$CARGO_TARGET_DIR/release/zams" python3 -m unittest discover -s python -p 'test_*.py' -v

@@ -2,6 +2,7 @@
     global:
         zams_abi_version;
         zams_session_open;
+        zams_session_clone;
         zams_session_close;
         zams_last_error;
         zams_session_source_text;
@@ -12,6 +13,8 @@
         zams_session_run_dc;
         zams_session_run_tran;
         zams_session_run_ac;
+        zams_session_run_sp;
+        zams_session_run_noise;
         zams_result_vector_count;
         zams_result_vector_name;
         zams_result_vector_view;
