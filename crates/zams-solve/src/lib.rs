@@ -30,6 +30,7 @@ mod circuit {
     mod dcop;
     pub mod delta_ac;
     pub use dcop::{DcopCache, OrbitCache};
+    pub mod delta_hb;
     #[path = "circuit/homotopy.rs"]
     mod homotopy;
     pub mod incremental_cache;
