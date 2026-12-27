@@ -72,6 +72,7 @@ pub mod opt_engine;
 pub mod oscillator;
 pub mod osdi_adjoint;
 use norton_ramp::NortonRamp;
+pub mod parareal;
 pub mod passive;
 pub(crate) mod policy;
 mod postmortem;
