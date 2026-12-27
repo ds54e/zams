@@ -19,10 +19,24 @@ M1 out in 0 0 nm w={width} l=1u
 ";
 
 fn run(deck: &str, command: &str, args: &[&str], code: i32) -> String {
+    run_with_files(deck, &[], command, args, code)
+}
+
+fn run_with_files(
+    deck: &str,
+    files: &[(&str, &str)],
+    command: &str,
+    args: &[&str],
+    code: i32,
+) -> String {
     let dir = test_dir::create("yield");
     fs::write(dir.join("cell.sp"), deck).unwrap();
+    for (name, contents) in files {
+        fs::write(dir.join(name), contents).unwrap();
+    }
     let output = Command::new(env!("CARGO_BIN_EXE_zams"))
         .current_dir(&dir)
+        .env("XDG_CACHE_HOME", dir.join("cache"))
         .args([command, "cell.sp"])
         .args(args)
         .output()
@@ -34,6 +48,80 @@ fn run(deck: &str, command: &str, args: &[&str], code: i32) -> String {
         "{output:?}"
     );
     String::from_utf8(output.stdout).unwrap()
+}
+
+fn inverter_args(probe: &str) -> [&str; 11] {
+    [
+        "--probe",
+        probe,
+        "--vary",
+        "vt=20m",
+        "--lower",
+        "1.82",
+        "--samples",
+        "512",
+        "--target-sigma",
+        "4.4",
+        "--json",
+    ]
+}
+
+#[test]
+fn explicit_ground_matches_implicit_ground_and_rejects_differential_probes() {
+    let probe = |label, code| run(INVERTER, "yield", &inverter_args(label), code);
+    assert_eq!(probe("v(out,0)", 0), probe("v(out)", 0));
+    assert!(probe("v(out,in)", 2).contains("single node voltage to ground"));
+}
+
+#[test]
+fn model_files_preserve_symbolic_bindings_and_reject_selected_random_draws() {
+    let model = INVERTER
+        .lines()
+        .find(|line| line.starts_with(".model"))
+        .unwrap();
+    let args = inverter_args("v(out)");
+    let inline = run(INVERTER, "yield", &args, 0);
+    let library = ".lib tt
+.include 'model.inc'
+.endl
+.lib ss
+.param noise=agauss(0,1,1)
+.endl";
+    let files = [("model.inc", model), ("corners.lib", library)];
+    for directive in [
+        ".include 'model.inc'",
+        ".lib corners.lib TT",
+        ".if 1\n.lib corners.lib tt\n.else\n.include missing.inc\n.endif",
+    ] {
+        let deck = INVERTER.replace(model, directive);
+        assert_eq!(run_with_files(&deck, &files, "yield", &args, 0), inline);
+    }
+    let random_corner = INVERTER.replace(model, ".lib corners.lib ss");
+    let text = run_with_files(&random_corner, &files, "yield", &args, 3);
+    assert!(text.contains("random variations"), "{text}");
+
+    let deck = INVERTER.replace(model, ".if 1\n.include model.inc\n.endif");
+    for draw in ["agauss(1m,1u,1)", "GaUsS(1m,0.1,1)", "mc(1m,0.1)"] {
+        let contents = model.replace("kp=1m", &format!("kp={{{draw}}}"));
+        let text = run_with_files(&deck, &[("model.inc", &contents)], "yield", &args, 3);
+        assert!(text.contains("random variations"), "{text}");
+        assert!(!text.contains("\"p_fail\""), "{text}");
+    }
+}
+
+#[test]
+fn yield_help_distinguishes_the_two_probability_intervals() {
+    let help = run(INVERTER, "yield", &["--help"], 0);
+    for label in [
+        "empirical 95% CI",
+        "normal approximation",
+        "empirical_ci_low",
+        "empirical_ci_high",
+        "conservative 95% Chernoff bound",
+        "ci_low and ci_high",
+    ] {
+        assert!(help.contains(label), "{help}");
+    }
 }
 
 #[test]
@@ -82,7 +170,13 @@ fn nonlinear_mos1_tail_and_mpp_are_bit_exact_across_workers() {
         let p = s["p_fail"].number();
         let sigma = s["sigma_equiv"].number();
         let cov = s["cov"].number();
-        eprintln!("beta={beta} p_fail={p:e} exact={exact:e} sigma_equiv={sigma} CoV={cov}");
+        let low = s["empirical_ci_low"].number();
+        let high = s["empirical_ci_high"].number();
+        eprintln!(
+            "beta={beta} p_fail={p:e} exact={exact:e} sigma_equiv={sigma} CoV={cov} \
+             empirical 95% CI=[{low:e}, {high:e}] relative width={:.2}%",
+            100. * (high - low) / exact
+        );
         assert!((s["nominal_value"].number() - 1.875).abs() < 1e-10);
         assert_eq!(s["variations"].array()[0]["name"].string(), "vin");
         assert_eq!(s["variations"].array()[1]["name"].string(), "vt");
@@ -95,8 +189,17 @@ fn nonlinear_mos1_tail_and_mpp_are_bit_exact_across_workers() {
         assert!((p / exact - 1.).abs() < 0.03);
         assert!((sigma - beta).abs() < 0.006);
         assert!((0.0..0.03).contains(&cov));
-        assert!((s["standard_error"].number() / p - cov).abs() < 1e-14);
+        let se = s["standard_error"].number();
+        assert!((se / p - cov).abs() < 1e-14);
+        assert_eq!(s["confidence_level"].number(), 0.95);
+        assert_eq!(s["ci_method"].string(), "chernoff");
         assert!(s["ci_low"].number() <= exact && exact <= s["ci_high"].number());
+        assert!(s["ci_low"].number() < low && high < s["ci_high"].number());
+        assert_eq!(s["empirical_ci_method"].string(), "normal_approximation");
+        assert_eq!(low, p - 1.96 * se);
+        assert_eq!(high, p + 1.96 * se);
+        assert!(low > 0. && low <= exact && exact <= high);
+        assert!((high - low) / exact < 0.25);
         assert_eq!(s["samples"].number(), 16384.);
         assert!(s["spice_evaluations"].number() > 16384.);
         let check = &doc["checks"].array()[0];
@@ -148,7 +251,8 @@ R2 out 0 1k
         "beta_form=",
         "p_fail=",
         "sigma_equiv=",
-        "95% CI",
+        "empirical 95% CI (normal approximation)",
+        "conservative 95% CI (Chernoff)",
         "CoV=",
         "SPICE evaluations=4114",
     ] {

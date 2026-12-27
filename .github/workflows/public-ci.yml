@@ -142,7 +142,7 @@ jobs:
             --test suite_l7_v012 --test suite_l8_v013_v014 \
             --test cosim --test workflow --test v012_cosim_fst_vectors --test v0270_fst_surfer \
             --test v013_cross_backend_parity --test v013_runner_v2_host --test v0380_cosim_power \
-            --test v0420_cosim_isolation --test v0430_cosim_stb \
+            --test v0420_cosim_isolation --test v0430_cosim_stb --test six_sigma_cli \
             --test v0490_acmi_bench_report --test v0490_hardening_a
           cargo test --offline --locked -p zams-cli --doc
       - name: Test zams-cli (cli-1)
@@ -367,7 +367,7 @@ jobs:
             --test suite_l7_v012 --test suite_l8_v013_v014 `
             --test cosim --test workflow --test v012_cosim_fst_vectors --test v0270_fst_surfer `
             --test v013_cross_backend_parity --test v013_runner_v2_host --test v0380_cosim_power `
-            --test v0420_cosim_isolation --test v0430_cosim_stb `
+            --test v0420_cosim_isolation --test v0430_cosim_stb --test six_sigma_cli `
             --test v0490_acmi_bench_report --test v0490_hardening_a `
             -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
