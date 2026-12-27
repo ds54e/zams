@@ -25,7 +25,11 @@ to a file. Keep stderr separate for diagnostics.
 | `DECK` | Execute deck analyses and control statements in order. Print summaries and measurements. Select RAW, CSV, JSON, ZWF, FST, VCD or NPY by the extension of `-o` / `--out`. |
 | `-b` / `--batch` | Batch RAW output defaults to the deck stem plus `.raw`. An explicit `-r` overrides deck writes. |
 | `sim`, `op`, `dc`, `ac` | Run a transient, operating point, DC sweep or frequency sweep. Use `sim --soa`, `dc --tf`, `dc --gm-id`, `ac --xf` or `ac --pz` for the corresponding specialized analysis. |
+| `delta BASE EDITED` | Re-simulate a transient edit with verified partition reuse or a full solve. |
+| `opt DECK --objective EXPR --param NAME=LO:HI` | Size parameters with adjoint gradients. Check `summary.evaluations`, `summary.circuit_evaluations` and `summary.converged`. |
+| `rpc --stdio` | Serve [line-delimited JSON-RPC 2.0 requests](cli.md#sizing-edits-and-rpc) until EOF. |
 | `noise`, `stb`, `sens`, `sp` | Compute noise spectra, stability margins, sensitivities or S-parameters. |
+| `eye` | Measure a [fixed-clock NRZ eye](analyses.md#eye-measurements-and-clock-recovery) on a transient deck. Both `eye` and `stb` accept `--sens NAME[,NAME...]` for ranked card derivatives. |
 | `sp step` | Fit Touchstone data and sample the response of one scattering entry to a step, ramp or pulse. |
 | `char` | Generate Liberty or IBIS models with `--liberty` or `--ibis`. Use `--verify-views` to check timing views. |
 | `emir` | Check extracted wire currents, IR drop and self-heating against limits, or run `--thermal-audit` for DC power balance. |
@@ -68,14 +72,18 @@ Inspect the individual checks even after a failure.
 
 ## Versioned JSON schemas
 
-Pass `--json` to any command for one UTF-8 `zams.result/2` document on
+Pass `--json` for one UTF-8 `zams.result/2` document on
 stdout, including on errors. Keep stderr separate. A closed output pipe
 returns 6 and cannot receive the document.
+
+For `rpc --stdio`, `--json` applies only to CLI errors before startup.
+Once the server starts, stdout carries only JSON-RPC replies. Protocol
+errors are returned in the stream and EOF ends it without a summary.
 
 | Field | How to read it |
 | --- | --- |
 | `schema`, `command`, `status`, `exit_code` | Check the schema and compare the integer code with the process exit. |
-| `provenance` | Package version and solver worker count. MC uses one solver worker per independent trial. Exclude provenance when comparing thread counts. |
+| `provenance` | Package version and solver worker count. MC uses one solver worker per independent trial and `hb --imd3` uses one per independent grid. DWR audits set `threads` to null so the full report can be compared byte for byte across worker counts. For other modes exclude provenance when comparing thread counts. |
 | `summary` | Command-specific counts, observations and details, such as `cases` for check. |
 | `runs` | Analysis, zero-based index, coordinates, metrics and optional table. |
 | `checks` | Individual verdicts with a binding flag. An unavailable value or margin is null. |
@@ -95,6 +103,18 @@ Keep null measurements distinct from zero. Stdout shows up to 20 runs and 20 row
 `truncated` at the document and table levels before using a preview. Checks cover every point.
 
 ### Command reports
+
+`sim --dwr-audit` and `check --dwr` audit one voltage at the end of a transient.
+In `summary`, add `eta_dwr` to `refined_goal` for the corrected estimate in volts.
+`certified_bound` sums absolute step indicators, so cancellation cannot pass the
+check. Both this estimate and the absolute difference between `reference_goal`
+and `refined_goal` must be within `tolerance`. This checks time discretization
+under converged nonlinear solves. It gives no rigorous bound on the true error.
+
+`effectivity_index` divides the signed correction by `reference_goal - refined_goal`.
+`bound_ratio` divides the bound by the absolute difference. Both are null for
+zero difference. The finer forward replay uses `reference_steps` additional steps
+outside `total_steps_all_rounds`. Exit 5 withholds the certificate.
 
 A violated `.assert` fails its Monte Carlo trial. The trial stays in the
 yield denominator, including on campaign resume. Both `study run` and

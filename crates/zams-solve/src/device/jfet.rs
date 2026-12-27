@@ -14,7 +14,29 @@ fn potential_shift(t: f64) -> f64 {
 }
 
 #[derive(Debug)]
+struct Nominal {
+    vto: f64,
+    beta: f64,
+    isat: f64,
+    beta_scale: f64,
+    isat_scale: f64,
+    cubic_slope: f64,
+}
+
+struct Channel {
+    v: f64,
+    a: f64,
+    b: f64,
+    delta: f64,
+    shape: f64,
+    gain: f64,
+    gm: f64,
+    gd: f64,
+}
+
+#[derive(Debug)]
 pub(crate) struct Jfet {
+    nominal: Nominal,
     nodes: Vec<Node>,
     series: Vec<(usize, usize, f64)>,
     sign: f64,
@@ -66,18 +88,18 @@ impl Jfet {
         let vt = KQ * t * get("n", 1.);
         let ratio = t / tn;
         let dt = t - tn;
-        let isat = get("is", 1e-14)
-            * area
-            * exp((ratio - 1.) * get("eg", 1.11) / vt + get("xti", 0.) * log(ratio));
+        let is0 = get("is", 1e-14);
+        let is_temp = exp((ratio - 1.) * get("eg", 1.11) / vt + get("xti", 0.) * log(ratio));
+        let isat = is0 * area * is_temp;
         let v0 = get("vto", -2.);
         let vto = v0 + dt * get("vtotc", -get("tcv", 0.));
-        let beta = area
-            * get("beta", 1e-4)
-            * exp(if given("betatce") {
-                log(1.01) * dt * get("betatce", 0.)
-            } else {
-                log(ratio) * get("bex", 0.)
-            });
+        let beta0 = get("beta", 1e-4);
+        let beta_temp = exp(if given("betatce") {
+            log(1.01) * dt * get("betatce", 0.)
+        } else {
+            log(ratio) * get("bex", 0.)
+        });
+        let beta = area * beta0 * beta_temp;
         let p = get("pb", 1.);
         let p0 = (p - potential_shift(tn)) * REF / tn;
         let pb = p0 * t / REF + potential_shift(t);
@@ -112,6 +134,14 @@ impl Jfet {
             }
         }
         Ok(Self {
+            nominal: Nominal {
+                vto: v0,
+                beta: beta0,
+                isat: is0,
+                beta_scale: area * beta_temp,
+                isat_scale: area * is_temp,
+                cubic_slope: if b == 1. { 0. } else { cubic / (p - v0) },
+            },
             nodes: pins,
             series,
             sign: match card.model_type.as_str() {
@@ -141,7 +171,7 @@ impl Jfet {
     // Subtract the channel charge polynomials at the two ends. Above
     // pinch-off the downstream contribution and its derivative vanish.
     #[inline]
-    fn channel(&self, x: &[f64]) -> (f64, f64, f64) {
+    fn channel_law(&self, x: &[f64]) -> Channel {
         let v = self.sign * (x[0] - x[2]);
         let u = self.sign * (x[1] - x[2]) - self.vto;
         let a = u.max(0.);
@@ -162,19 +192,40 @@ impl Jfet {
             )
         };
         let gd = gd + self.beta * self.lambda * v.signum() * shape;
-        (gain * shape, gm, gd)
+        Channel {
+            v,
+            a,
+            b,
+            delta,
+            shape,
+            gain,
+            gm,
+            gd,
+        }
     }
-    fn gate(&self, v: f64) -> (f64, f64) {
-        let (i, g) = if v < -3. * self.vt {
+
+    #[inline]
+    fn channel(&self, x: &[f64]) -> (f64, f64, f64) {
+        let c = self.channel_law(x);
+        (c.gain * c.shape, c.gm, c.gd)
+    }
+
+    #[inline]
+    fn gate_junction(&self, v: f64, isat: f64) -> (f64, f64) {
+        if v < -3. * self.vt {
             let a = 3. * self.vt / (std::f64::consts::E * v);
-            let d = self.isat * a * a * a;
-            (-self.isat - d, 3. * d / v)
-        } else if v == 0. && self.isat > 0. {
-            (self.isat * v, self.isat / self.vt)
+            let d = isat * a * a * a;
+            (-isat - d, 3. * d / v)
+        } else if v == 0. && isat > 0. {
+            (isat * v, isat / self.vt)
         } else {
-            let (_, i, g) = super::diode_charge::diode_tangent_math::<true>(v, self.isat, self.vt);
+            let (_, i, g) = super::diode_charge::diode_tangent_math::<true>(v, isat, self.vt);
             (i, g)
-        };
+        }
+    }
+
+    fn gate(&self, v: f64) -> (f64, f64) {
+        let (i, g) = self.gate_junction(v, self.isat);
         (i + self.gmin * v, g + self.gmin)
     }
 
@@ -207,6 +258,50 @@ impl Jfet {
     }
 }
 
+impl super::TransistorSensitivity for Jfet {
+    fn parameters(&self) -> Vec<(&'static str, f64)> {
+        let p = &self.nominal;
+        vec![
+            ("vto", p.vto),
+            ("beta", p.beta),
+            ("lambda", self.lambda),
+            ("is", p.isat),
+        ]
+    }
+
+    fn partial(&self, axis: &str, x: &[f64], out: &mut LocalStamp) -> Result<()> {
+        out.clear(self.nodes.len());
+        let p = &self.nominal;
+        let scale = self.m * self.sign;
+        if axis == "is" {
+            // Gate leakage is linear in IS on both sides of -3 VT. GMIN
+            // and depletion charge are independent of this parameter.
+            for j in [0, 2] {
+                let v = self.sign * (x[1] - x[j]);
+                let di = scale * self.gate_junction(v, p.isat_scale).0;
+                out.f[1] += di;
+                out.f[j] -= di;
+            }
+        } else {
+            let c = self.channel_law(x);
+            let di = match axis {
+                // Both overdrives move by -dVTO. The cubic coefficient
+                // also depends on the unscaled PB - VTO on the model card.
+                "vto" if self.b == 1. => -c.gm,
+                "vto" => {
+                    -c.gm + c.gain * c.delta * p.cubic_slope * (c.a * c.a + c.a * c.b + c.b * c.b)
+                }
+                "beta" => p.beta_scale * (1. + self.lambda * c.v.abs()) * c.shape,
+                "lambda" => self.beta * c.v.abs() * c.shape,
+                _ => return Err(error("unknown JFET parameter")),
+            };
+            out.f[0] = scale * di;
+            out.f[2] = -out.f[0];
+        }
+        Ok(())
+    }
+}
+
 impl DeviceEval for Jfet {
     fn nodes(&self) -> &[Node] {
         &self.nodes
@@ -214,14 +309,8 @@ impl DeviceEval for Jfet {
     fn is_time_invariant(&self) -> bool {
         true
     }
-    fn supports_adjoint(&self) -> bool {
-        false
-    }
-    fn check_sensitivity(&self) -> Result<()> {
-        Err(error("JFET sensitivity is unsupported"))
-    }
     fn check_ac_sensitivity(&self) -> Result<()> {
-        self.check_sensitivity()
+        Err(error("JFET small-signal sensitivity is unsupported"))
     }
     fn has_nonlinear_resist(&self) -> bool {
         true
@@ -361,9 +450,128 @@ mod tests {
     use super::*;
 
     #[test]
+    fn source_follower_dc_and_transient_sensitivity() -> Result<()> {
+        super::super::sensitivity::certify_transistor(
+            [
+                ("j1.vto", -1.6),
+                ("j1.beta", 1.2e-3),
+                ("j1.lambda", 0.05),
+                ("j1.is", 2e-7),
+            ],
+            |[vto, beta, lambda, isat]| {
+                format!(
+                    "Vdd d 0 5
+Vin g 0 SIN(0.2 0.18 35meg)
+J1 d g out jmod area=1.3 m=1.5 temp=42
+Rs out 0 1.5k
+Cl out 0 4p
+.model jmod NJF(VTO={vto} BETA={beta} LAMBDA={lambda} IS={isat} B=0.77 VTOTC=2m BEX=-0.5 RD=15 RS=10 CGS=3p CGD=1p)"
+                )
+            },
+        )
+    }
+
+    #[test]
+    fn checkpointed_adjoint_source_follower_vto_sensitivity() -> Result<()> {
+        use crate::adjoint::{AdjointTape, TransientObjective, TransientParameter};
+        use crate::checkpoint_sens::{checkpointed_transient_sensitivity, CheckpointSchedule};
+        use crate::{parse_netlist, Config, Simulator};
+
+        const VTO: f64 = -1.6;
+        const OFFSET: f64 = 0.2;
+        const STOP: f64 = 5.1e-9;
+        let start = |vto: f64, offset: f64| {
+            let c = parse_netlist(&format!(
+                ".options gmin=0 reltol=1e-10 abstol=1e-15 vntol=1e-12
+Vdd d 0 5
+Vin g 0 SIN({offset} 0.18 35meg)
+J1 d g out jmod
+Rs out 0 1.5k
+Cl out 0 4p
+.model jmod NJF(VTO={vto} BETA=1.2m LAMBDA=0.05 IS=0 RD=15 RS=10)"
+            ))?;
+            let config = Config {
+                initial_step: 2e-10,
+                max_step: 2e-10,
+                adaptive: false,
+                ..Config::default()
+            };
+            Simulator::new(c, config, vec![], true)
+        };
+        let mut sim = start(VTO, OFFSET)?;
+        let out = sim.circuit.node("out").unwrap();
+        let objective = TransientObjective::Terminal(out);
+        // The checkpoint catalog accepts source offsets. With B=1 and no
+        // gate leakage or junction charge, Vin and VTO enter only as
+        // Vin - VTO, including at the initial DC solve.
+        let result = checkpointed_transient_sensitivity(
+            &mut sim,
+            STOP,
+            out,
+            &[TransientParameter::Primitive("vin.offset".into())],
+            CheckpointSchedule::single_sweep(4)?,
+        )?;
+        assert!(result.replayed_steps > 0 && result.peak_checkpoints <= 4);
+        let checkpointed = -result.gradients[0].derivative;
+        let tape = AdjointTape::record(&mut start(VTO, OFFSET)?, STOP)?;
+        let (_, full) = tape.objective_gradient(
+            objective,
+            &[TransientParameter::Primitive("j1.vto".into())],
+            1,
+        )?;
+        assert!((checkpointed - full[0].derivative).abs() <= 1e-12);
+        let sample = |vto, offset| result.replay_objective(start(vto, offset)?, objective);
+        for h in [2e-4, 1e-4] {
+            let dvto = (sample(VTO + h, OFFSET)? - sample(VTO - h, OFFSET)?) / (2. * h);
+            let dvin = (sample(VTO, OFFSET + h)? - sample(VTO, OFFSET - h)?) / (2. * h);
+            for (name, fd, analytic) in [
+                ("j1.vto", dvto, checkpointed),
+                ("vin.offset", dvin, result.gradients[0].derivative),
+            ] {
+                let relative = ((analytic - fd) / fd).abs();
+                assert!(
+                    relative <= 1e-6,
+                    "{name} h={h} adjoint={analytic} fd={fd} rel={relative}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reversed_pjf_linear_region_sensitivity() -> Result<()> {
+        super::super::sensitivity::certify_transistor(
+            [
+                ("j2.vto", -1.6),
+                ("j2.beta", 1.2e-3),
+                ("j2.lambda", 0.07),
+                ("j2.is", 1e-6),
+            ],
+            |[vto, beta, lambda, isat]| {
+                format!(
+                    "Vdd d 0 -0.75
+Vin g 0 SIN(-0.2 0.1 35meg)
+J2 out g d pj
+Rs out 0 1.5k
+Cl out 0 4p
+.model pj PJF(VTO={vto} BETA={beta} LAMBDA={lambda} IS={isat} CGS=3p CGD=1p)"
+                )
+            },
+        )
+    }
+
+    #[test]
     fn flicker_noise_uses_pure_channel_current() {
         let nodes: Vec<Node> = (0..3).map(Node).collect();
         let j = Jfet {
+            nominal: Nominal {
+                vto: -2.,
+                beta: 1e-4,
+                isat: 1e-14,
+                beta_scale: 1.,
+                isat_scale: 1.,
+                cubic_slope: 0.,
+            },
             nodes: nodes.clone(),
             series: vec![],
             sign: 1.,

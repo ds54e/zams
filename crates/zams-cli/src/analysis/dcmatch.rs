@@ -452,6 +452,14 @@ pub(super) struct Projection {
     pub correlation: Option<Vec<Vec<f64>>>,
 }
 
+/// One cold bias and its derivatives in the deck's standardized draw order.
+#[derive(Default)]
+pub(super) struct BiasGradient {
+    pub value: f64,
+    pub sensitivities: Vec<f64>,
+    pub solves: usize,
+}
+
 // A draw vector s has variance ||L^T s||² for correlation R = L L^T.
 // Transform after merging the paired and analytic columns to preserve
 // cancellations even for perfectly correlated draws.
@@ -657,7 +665,8 @@ pub(super) fn run(
     let startup = command == "tranmatch" && deck.elements().iter().any(|e| combined_sine(&e.args));
     // Native DC axes live inside a deck point. Clamp the swept sources on
     // both sides of every draw so their original cards contribute no loading.
-    let dc = if command == "dcmatch" {
+    // A caller requesting one bias has already set all source values.
+    let dc = if command == "dcmatch" && table.bias_gradient.is_none() {
         dc_sweep(deck, flags)?
     } else {
         None
@@ -736,7 +745,11 @@ pub(super) fn run(
             for key in ids {
                 *z.entry(key).or_default() += delta;
             }
-            DrawLedger::latent(z)
+            if table.bias_gradient.is_some() {
+                DrawLedger::reliability(z)
+            } else {
+                DrawLedger::latent(z)
+            }
         } else {
             DrawLedger::batch(ids, delta)
         };
@@ -1328,6 +1341,13 @@ fn scalar_rows(
     variance: f64,
     factors: impl Iterator<Item = (f64, f64)>,
 ) -> Result<()> {
+    if let Some(bias) = &mut table.bias_gradient {
+        bias.value = nominal;
+        bias.sensitivities = factors.take(draws.labels.len()).map(|(s, _)| s).collect();
+        // The adjoint shares the nominal solve. Only paired axes solve both sides.
+        bias.solves = 1 + 2 * draws.paired.len();
+        return Ok(());
+    }
     if let Some(gradient) = &mut table.campaign_gradient {
         let signed: Vec<_> = factors.take(draws.labels.len()).map(|(s, _)| s).collect();
         *gradient = components(&signed, draws.lower.as_deref());

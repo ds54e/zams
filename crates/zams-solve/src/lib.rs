@@ -1,16 +1,32 @@
 //! Charge-based DC, AC and mixed-signal transient solver. Times are seconds,
 //! potentials volts and terminal currents positive into the device.
+pub mod ac_recycling;
 pub mod adjoint;
 pub mod aging;
+pub mod aging_adjoint;
+pub mod amg_pdn;
+pub mod analog_fom_adjoint;
 pub mod array_dormancy;
+#[cfg(feature = "legacy-islands")]
+pub mod batch_soa;
 #[doc(hidden)]
 pub mod benchmarks;
+pub mod bjt_adjoint;
 mod branch_pool;
+#[cfg(feature = "legacy-islands")]
+pub mod btf_preorder;
+pub mod campaign_fork;
+pub mod converter_adjoint;
+pub mod corner_pruning;
+#[cfg(feature = "legacy-islands")]
 pub mod d1_speculative;
 pub mod dbeta;
+pub mod delta_adjoint;
 pub mod delta_eco;
+pub mod delta_netlist;
 pub use branch_pool::BranchPool;
 mod bridge;
+pub mod comparator_adjoint;
 pub mod flight;
 pub use checkpoint_sens::{
     checkpointed_transient_sensitivity, CheckpointSchedule, CheckpointSensitivity,
@@ -24,10 +40,20 @@ mod circuit {
     pub mod checkpoint_sens;
     #[path = "circuit/dcop.rs"]
     mod dcop;
+    pub mod delta_ac;
     pub use dcop::{DcopCache, OrbitCache};
+    pub mod delta_hb;
     #[path = "circuit/homotopy.rs"]
     mod homotopy;
     pub mod incremental_cache;
+    pub mod mx_adjoint;
+    pub mod noise_adjoint;
+    pub mod pll_adjoint;
+    pub mod settling_adjoint;
+    pub mod sparam_adjoint;
+    pub mod stb_adjoint;
+    pub mod trannoise_adjoint;
+    pub mod uic_adjoint;
 }
 mod complex;
 mod waveform;
@@ -39,46 +65,82 @@ pub mod device;
 mod disk_io;
 pub(crate) mod dormancy;
 mod driver_breaks;
+pub mod dwr_controller;
+pub mod dwr_transient;
 pub mod envelope;
 pub mod expr;
+pub mod eye_adjoint;
 mod fingerprint;
 pub mod floquet;
 mod guard;
 pub mod high_sigma;
+pub mod high_sigma_ais;
+pub mod iip3_adjoint;
 mod integrate;
 mod interface;
+pub mod ldo_adjoint;
 pub mod linear;
 mod lumped;
+pub mod mf_adjoint_opt;
 pub mod mfmc;
+pub mod minimax_pvt_adjoint;
+pub mod mlmc_yield;
+#[cfg(feature = "legacy-islands")]
+pub mod multirate;
 mod netlist;
 mod noise;
 mod norton_ramp;
+pub mod opt_engine;
 pub mod oscillator;
+pub mod osdi_adjoint;
 use norton_ramp::NortonRamp;
+#[cfg(feature = "legacy-islands")]
+pub mod parareal;
+pub mod pareto_adjoint;
 pub mod passive;
+pub mod pex_adjoint;
+pub mod pod_deim;
 pub(crate) mod policy;
 mod postmortem;
 pub use postmortem::{FailureHistory, FAILURE_CAPACITY};
 pub mod emir;
+pub mod emir_adjoint;
 pub mod fra;
+pub mod pmic_adjoint;
 pub mod power_fsm;
+pub mod ppv_adjoint;
+pub mod prima_mor;
 pub mod profiling;
 pub mod prove;
+pub mod pvt_opt;
+pub mod qmc_sobol;
+#[cfg(feature = "legacy-islands")]
 pub mod rosenbrock_w;
+pub mod saltation_adjoint;
 pub mod sar_zoom;
+#[cfg(feature = "legacy-islands")]
+pub mod schur_ddm;
+pub mod six_sigma_e2e;
 pub mod snap_fork;
 mod soa;
 mod solve_env;
+pub mod sorm_yield;
 pub use soa::{SoaPeak, SoaReading, SoaStress};
 mod names;
 pub use names::NameArena;
+pub mod sparse_ldlt;
 pub mod sparse_lu;
 pub mod sprim_rlc;
+pub mod sram_adjoint;
 pub(crate) mod surrogate;
+pub mod swcap_adjoint;
+pub mod thermal_adjoint;
 pub mod ticer;
 pub mod tral;
+pub mod tree_fork;
 pub mod vams;
 pub mod watch_abort;
+pub mod wcd_adjoint;
 pub mod wide_touchstone;
 pub mod window;
 
@@ -96,6 +158,7 @@ mod native;
 mod osdi_dir;
 pub use bridge::*;
 pub use ccc_plan::{CapEdge, CccPartition, CccPlan, CccStats, PartitionId};
+pub use circuit::noise_adjoint::*;
 pub use circuit::*;
 pub use device::*;
 pub use guard::*;

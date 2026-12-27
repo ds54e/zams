@@ -54,6 +54,9 @@ mod pac;
 pub use pac::{HbPacPlan, HbPacStats};
 #[path = "hb/pnoise.rs"]
 mod pnoise;
+#[path = "hb/pnoise_adjoint.rs"]
+mod pnoise_adjoint;
+pub use pnoise_adjoint::{HbPnoiseAdjoint, HbPnoiseGradient, HbRfAdjoint, HbRfGradient};
 #[path = "hb/qp.rs"]
 mod qp;
 #[path = "hb/sensitivity.rs"]
@@ -93,6 +96,7 @@ pub enum HbInputDiagnostic {
     InvalidOversampling,
     SampleLimit,
     EmptyExcitation,
+    UnsupportedAdjointSource,
     NoiseSingularity,
     NoiseTruncation,
     ToneCount,
@@ -128,6 +132,7 @@ impl HbInputDiagnostic {
             "NoiseTruncation" => Some(Self::NoiseTruncation),
             "NoiseSingularity" => Some(Self::NoiseSingularity),
             "EmptyExcitation" => Some(Self::EmptyExcitation),
+            "UnsupportedAdjointSource" => Some(Self::UnsupportedAdjointSource),
             _ => None,
         }
     }

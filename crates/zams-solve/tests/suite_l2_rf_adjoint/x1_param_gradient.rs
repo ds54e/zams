@@ -12,17 +12,22 @@ fn tral_is_rejected_before_recording() {
     let mut b = CircuitBuilder::new();
     let n = b.node("n");
     b.resistor(n, GROUND, 1000.);
-    let cfg = Config {
-        tral: Some(TralConfig::default()),
-        ..Config::default()
+    b.current(GROUND, n, Source::Pwl(vec![(0., 0.), (1e-9, 1e-3)]));
+    let circuit = b.build().unwrap();
+    // Without OSDI devices, requesting TRAL leaves every tape sample unchanged.
+    let record = |tral| {
+        let cfg = Config {
+            tral,
+            ..Config::default()
+        };
+        let mut sim = Simulator::new(circuit.clone(), cfg, vec![], true).unwrap();
+        let tape = AdjointTape::record(&mut sim, 1e-9).unwrap();
+        assert_eq!(sim.time, 1e-9);
+        tape.samples()
+            .map(|(t, x)| (t.to_bits(), x[n.0].to_bits()))
+            .collect::<Vec<_>>()
     };
-    let mut sim = Simulator::new(b.build().unwrap(), cfg, vec![], true).unwrap();
-    assert!(AdjointTape::record(&mut sim, 1e-9)
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("TRAL=on"));
-    assert_eq!(sim.time, 0.);
+    assert_eq!(record(Some(TralConfig::default())), record(None));
 }
 
 fn simulate(path: &Path, text: &str, workers: usize) -> Simulator {

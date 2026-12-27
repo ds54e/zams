@@ -4,13 +4,17 @@ use crate::{pex_mesh::Tier, MeasurementOrigin, Provenance, Result};
 pub const HELP: &str = "\
 zams-fair-bench [--netlist DECK] ADAPTER... [OPTIONS]
 
-  --suite core|commercial|v0430-engines|all|pex_mesh
+  --suite core|commercial|v0430-engines|all|pex_mesh|k7a|k7b|k7c
                               Core input (default), five commercial decks,
-                              three engine decks, all nine, or seeded RC meshes
-  --mesh-tiers LIST           pex_mesh only (default schematic,medium,large, also smoke)
+                              three engine decks, all nine, seeded RC meshes,
+                              four-port SP, two-port LNA noise or CMOS transient
+  --mesh-tiers LIST           smoke,schematic,medium,large (K7 default smoke,
+                              pex_mesh default schematic,medium,large)
+  --k7c-modes LIST            noiseless (default),wiener,clocked-white,clocked
+                              See README for the MOS1 solver command and KF check
   --seed N                    Unsigned 64-bit mesh seed (default 44)
   --reltol R --abstol A       Matched mesh tolerances (default 1e-5 and 1e-13)
-  --zams EXE                  Run Zams sim with --wave-grid accepted
+  --zams EXE                  Run Zams sim with --wave-grid accepted, or sp for K7a/b
   --zams-commit SHA           Optional full Zams git commit
   --zams-sparse-lu-mode cross-stage|full|stale-lu-gmres
                               Pass --sparse-lu-mode to every Zams run
@@ -47,7 +51,9 @@ zams-fair-bench [--netlist DECK] ADAPTER... [OPTIONS]
   --markdown-out FILE         Markdown leaderboard (alias --markdown, default stderr)
 
 Commands and imports are repeatable. Timed core cases require --netlist.
-Built-in decks use v(out) and deck-specific levels. Include v(bounce) for
+K7a/b require --zams, use sp-1t etc. and compare all 200 RF rows bit for bit.
+K7c defaults to cx with --zams. Noise arguments follow THREADS for --command.
+Built-in transients use v(out) and deck-specific levels. Include v(bounce) for
 power_grid_emir_mesh. Multi-deck --csv paths must include {workload}.
 Case names include worker counts, e.g. cx-1t, mx-8t, ngspice-klu-4t.
 Every e2e_s includes setup, parsing, model load, solve, output and teardown.

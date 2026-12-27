@@ -5,6 +5,44 @@
 #include <stdio.h>
 #include <string.h>
 
+static void patches(ZamsSession *s)
+{
+    const ZamsEdit good[] = {{"r", 1000}, {"TEMP", 45}};
+    const ZamsEdit bad[] = {{"R", 2000}, {"missing", 1}};
+    const ZamsEdit duplicate[] = {{"r", 2000}, {"R", 3000}};
+    const ZamsEdit malformed[] = {{"r", 2000}, {NULL, 1}};
+    const double *data;
+    size_t count;
+    ZamsResult *result = NULL;
+    ZamsNoise noise = {0};
+    assert(zams_session_patch_params(s, NULL, 0) == ZAMS_OK);
+    assert(zams_session_patch_param(s, "R", 3000) == ZAMS_OK);
+    assert(zams_session_patch_params(s, bad, 2) == ZAMS_E_NOT_FOUND);
+    assert(strstr(zams_last_error(s), "missing"));
+    assert(zams_session_patch_params(s, duplicate, 2) == ZAMS_E_INVALID_ARG);
+    assert(zams_session_patch_params(s, malformed, 2) == ZAMS_E_INVALID_ARG);
+    assert(zams_session_patch_params(s, NULL, 1) == ZAMS_E_INVALID_ARG);
+    assert(zams_session_patch_params(s, good, SIZE_MAX) == ZAMS_E_INVALID_ARG);
+    assert(zams_session_patch_param(s, NULL, 0) == ZAMS_E_INVALID_ARG);
+    assert(zams_session_patch_param(s, "r", NAN) == ZAMS_E_INVALID_ARG);
+    assert(zams_session_eval(s, ZAMS_ANALYSIS_OP, 1, NULL, &result) == ZAMS_OK);
+    assert(zams_result_vector_view(result, "v(out)", &data, &count) == ZAMS_OK);
+    assert(count == 1 && fabs(data[0] - 0.5) < 1e-12);
+    assert(zams_session_patch_params(s, good, 2) == ZAMS_OK);
+    assert(zams_result_free(result) == ZAMS_OK);
+    assert(zams_session_eval(s, ZAMS_ANALYSIS_OP, 0, NULL, &result) == ZAMS_OK);
+    assert(zams_result_vector_view(result, "v(out)", &data, &count) == ZAMS_OK);
+    assert(count == 1 && fabs(data[0] - 1.0) < 1e-12);
+    assert(zams_result_free(result) == ZAMS_OK);
+    assert(zams_session_eval(s, ZAMS_ANALYSIS_AC, 2, NULL, &result) == ZAMS_E_INVALID_ARG);
+    assert(!result && strstr(zams_last_error(s), "verify_cold"));
+    assert(zams_session_eval(s, 0, 1, NULL, &result) == ZAMS_E_INVALID_ARG && !result);
+    assert(zams_session_eval(s, ZAMS_ANALYSIS_OP, 1, &noise, &result) == ZAMS_E_INVALID_ARG);
+    assert(zams_session_eval(s, ZAMS_ANALYSIS_OP, 1, NULL, NULL) == ZAMS_E_INVALID_ARG);
+    assert(zams_session_eval(s, ZAMS_ANALYSIS_SP, 1, NULL, &result) == ZAMS_E_NOT_FOUND);
+    assert(!result);
+}
+
 int main(void)
 {
     static const char deck[] =
@@ -55,6 +93,7 @@ int main(void)
     assert(len == 2 && fabs(other[1] - 0.25) < 1e-12);
     assert(zams_result_free(run) == ZAMS_OK);
     assert(zams_session_source_text(s, deck, sizeof deck - 1) == ZAMS_OK);
+    patches(s);
     assert(zams_session_close(s) == ZAMS_OK);
     assert(strcmp(name, "v(out)") == 0 && fabs(out[0] - 1.0) < 1e-12);
     assert(zams_result_free(op) == ZAMS_OK);

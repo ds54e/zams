@@ -1,9 +1,9 @@
-# Zams 0.44.0
+# Zams 0.58.0
 
 Run `zams <cmd> --help` first. For nested modes, also run the specific help, for example `zams mismatch dc --help`. Only when offline, read the [CLI help transcript](docs/cli-help.txt) one section at a time, starting at the matching `=== zams ...` heading.
 
-Expect `zams 0.44.0` from `zams --version`. Run `zams demo` for a 1 V divider and an RC transient without inputs.
-Without a clone, resolve relative paths under https://raw.githubusercontent.com/ds54e/zams/v0.44.0/ and follow links relative to each source file.
+Expect `zams 0.58.0` from `zams --version`. Run `zams demo` for a 1 V divider and an RC transient without inputs.
+Without a clone, resolve relative paths under https://raw.githubusercontent.com/ds54e/zams/v0.58.0/ and follow links relative to each source file.
 
 ## Guides
 
@@ -36,7 +36,8 @@ Without a clone, resolve relative paths under https://raw.githubusercontent.com/
 
 ## Common tasks
 
-- [Run SPICE in C or Python](docs/integrations.md#c-and-python-sessions) with the standalone `libzams` build and `pyzams`. Use the CLI for `.control`, Spectre and OSDI.
+- [Run SPICE in C or Python](tools/zams-capi/README.md) with `libzams` and `pyzams`. Use `ZamsSessionPool` for sweeps and `verify_cold=True` for bitwise checks. Use the CLI for `.control`, Spectre and OSDI.
+- Compare extractions with `why pex DECK --old-spef OLD --new-spef NEW`, align traces with `wave diff A B --ttol 10p` and size over DC corners with `opt --mode minimax-pvt`.
 - Try [parallel clock windows](docs/cli.md#parallel-clock-windows), [frozen AC](docs/schemas.md#frozen-state-ac-snapshots) or [loop stability](docs/schemas.md#frozen-state-loop-stability).
 - Measure [converter FFT, INL and DNL](docs/analyses.md#converter-measurements) or [eye width and jitter](docs/analyses.md#eye-measurements-and-clock-recovery). Grade a [fitted channel](docs/cli.md#grade-a-fitted-channel).
 - Check [sequential yield](docs/schemas.md#sequential-joint-yield), [center a design](docs/schemas.md#deck-driven-centering) or [compare waveforms across corners](docs/schemas.md#pvt-waveform-equivalence).
@@ -45,15 +46,18 @@ Without a clone, resolve relative paths under https://raw.githubusercontent.com/
 
 ## Invocation rules
 
-- See [all 23 commands](docs/cli.md#23-primary-commands), including `char` and `emir`. `sens --design PARAM --analysis ac --source Vin --start 1meg` accepts the source name. Set the AC drive in the deck.
-- [Transient presets](docs/cli.md#presets-and-accuracy) by accuracy are `cx > ax > mx` (reference, timing, fast). Omitting `--preset` keeps device latency on where supported.
+- The [CLI](docs/cli.md#33-primary-commands) has 33 primary commands. Use [`cert` for transient repeatability](docs/cli.md#certify-transient-repeatability), `swcap` for switched-circuit adjoints and [`opt` for sizing, `delta` for transient edits and `rpc --stdio` for JSON-RPC sessions](docs/cli.md#sizing-edits-and-rpc).
+- Use `yield` (alias `six-sigma`) for rare events and `fork campaign|tree|zoom` to branch from checkpoints. For RC reduction, `rom` and `reduce` are aliases for `pdk rc`.
+- Use [`fom` to rank parameter sensitivities for analog figures of merit](docs/cli.md#analog-figures-of-merit). Run `zams fom --help` for the five modes and their deck requirements.
+- `sens --design PARAM --analysis ac --source Vin --start 1meg` accepts the source name. Set the AC drive in the deck.
+- [Transient presets](docs/cli.md#presets-and-accuracy) include `cx` (reference), `ax` (timing) and `mx` (fast). Opt in with `--preset vx` for `mx` time and RC settings plus OSDI dormancy. The default keeps device latency on where supported.
 - `zams <deck>` and `sim` default to `--threads 1`. Sweep and analysis commands such as `dc`, `ac` and `noise` default to 20 workers. In `sim`, ngspice `.control` hints like `set num_threads=4` leave the CLI budget unchanged.
 - Use `mismatch dc`, `pdk compile`, `pdk rc`, `pdk check-bin`, `wave four`, `wave fft`, `wave soa`, `dc --gm-id`, `sim --soa`, `pss --pac` or `pss --pnoise`. Use `study sim|pss|mc` for corners and campaigns.
 - Run `zams deck.sp` with `--json` for measurements or `-o out.zwf`, `-o out.fst`, `-o out.raw` or `-o out.npy` for waves. Exit codes are 0 success, 1 failed check, 2 usage, 3 input, 4 execution, 5 inconclusive or unresolved, 6 publication.
 - For `sim --wave-out` or `--verify-ngspice`, pass `--probe 'v(out)'` unless `.print`, `.save` or `.probe` selects signals. `.meas` alone selects none.
 - `check` exits 0 for PASS or COMPLETED (smoke only), 1 FAIL, 2 usage, 3 input, 5 INCONCLUSIVE. Inspect status. `--manifest` requires `"schema_version": 2`.
 - `pins.json` requires `"schema_version":3`, or 4 for [snapshots and supply rails](docs/cosim-checks.md#map-v4). Use `structure.ports`, `structure.settings`, `observe`, `checks` and `report`. Use `wave query --events FILE.events --observe FILE.observe` to merge boundary and passive RTL logs.
-- Use `--json` on every command for one [zams.result/2](docs/contract.md) document, even on failure. Read `status`, `exit_code`, `checks`, `diagnostics` and `runs[].table`. Stdout shows up to 20 rows per table. Repeat `-o` for full deck outputs. CSV stdout is complete.
+- Use `--json` for one [zams.result/2](docs/contract.md) document, even on failure. An active `rpc --stdio` stream always carries only JSON-RPC replies. Read `status`, `exit_code`, `checks`, `diagnostics` and `runs[].table`. Stdout shows up to 20 rows per table. Repeat `-o` for full deck outputs. CSV stdout is complete.
 - Co-simulation timing limits bind when supplied. Set `report_only` per check for observation. Recordings survive failed limits. See [check rules](docs/cosim-checks.md).
 - Stdio co-simulation allows 300 s for startup and a renewable 300 s simulation idle budget. Probes, writes and final EOF have 5 s deadlines. The standalone Celox 0.19.0 companion uses Rust 1.100.1.
 - `wave query FILE.zwf` errors on empty windows. `wave zoom --wave-in FILE.zwf` accepts them and emits `samples,min,max`. For crossings prefer `.meas tran` on accepted steps. `wave find` interpolates stored samples. Use `sim --wave-grid accepted` to store solver steps.

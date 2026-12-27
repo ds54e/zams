@@ -1556,7 +1556,14 @@ fn card(
                             | "trtol"
                             | "chgtol"
                     );
-                    if matches!(key.as_str(), "method" | "errpreset" | "switch") {
+                    if key == "trannoise_fmax" && v.eq_ignore_ascii_case("auto") {
+                        if scope.values.contains_key("auto") {
+                            return Err(error(
+                                "noise fmax auto is ambiguous with parameter auto. Use {auto} for its value or rename the parameter",
+                            ));
+                        }
+                        v
+                    } else if matches!(key.as_str(), "method" | "errpreset" | "switch") {
                         v
                     } else {
                         match numeric_text(&v, scope) {

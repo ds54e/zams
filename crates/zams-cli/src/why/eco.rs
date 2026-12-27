@@ -1,0 +1,149 @@
+//! Measure the signed effect of applying each SPEF edit. The order fixes
+//! ownership of nonlinear interactions, and successive differences telescope.
+mod diff;
+mod metric;
+mod report;
+
+use super::{Flags, LoadedDeck, Result};
+use crate::{
+    deck::{load_inputs, DeckPlan},
+    outcome, parse_flags_with_inputs,
+    rc::Network,
+    Exit,
+};
+use diff::Layout;
+use metric::Metric;
+use std::path::Path;
+
+pub(super) fn run(args: Vec<String>) -> Result<()> {
+    if let Some(flag) = args
+        .iter()
+        .find(|a| matches!(a.as_str(), "--parasitics" | "--spef" | "--dspf"))
+    {
+        return Err(format!("cannot combine {flag} with --old-spef and --new-spef").into());
+    }
+    let Some(mut flags) = parse_flags_with_inputs(
+        args.into_iter().skip(1),
+        &[
+            "--netlist",
+            "--old-spef",
+            "--new-spef",
+            "--spec",
+            "--threads",
+            "--json",
+            "--osdi",
+            "--param-seed",
+            "--temp",
+            "--set",
+        ],
+        |_, _| false,
+        |_| Ok("--netlist"),
+    )?
+    else {
+        return Ok(());
+    };
+    let (Some(old_path), Some(new_path)) = (flags.remove("--old-spef"), flags.remove("--new-spef"))
+    else {
+        return Err("--old-spef and --new-spef must be supplied together".into());
+    };
+    let workers = crate::analysis::threads(&flags)?;
+    // Parallelism is across independent circuits. As in MC, provenance
+    // records the number of solver workers for each individual circuit.
+    flags.insert("--threads".into(), "1".into());
+    if outcome::json() {
+        outcome::report().threads = Some(1);
+    }
+    let path = Path::new(flags.get("--netlist").ok_or("missing --netlist")?);
+    outcome::phase(Exit::Input);
+    let load = |flag: &str, file: String| -> Result<_> {
+        let mut options = flags.clone();
+        options.insert("--spef".into(), String::new());
+        options.insert("--parasitics".into(), file);
+        let (cards, network) = load_inputs(path, &options, false, None)
+            .map_err(|e| outcome::context(flag.into(), e))?;
+        Ok((cards, network.ok_or("missing SPEF extraction")?))
+    };
+    let (old_cards, old_rc) = load("--old-spef", old_path)?;
+    let (new_cards, new_rc) = load("--new-spef", new_path)?;
+    let old = Layout::new(&old_rc)?;
+    let new = Layout::new(&new_rc)?;
+    let before = DeckPlan::new(&old_cards, &flags, Some(old_rc.clone()))?;
+    let after = DeckPlan::new(&new_cards, &flags, Some(new_rc.clone()))?;
+    if before.template.point_count() != 1 || after.template.point_count() != 1 {
+        return Err("why pex requires a single deck point".into());
+    }
+    let (metric, edits) = {
+        let host = before.point(0, &before.models)?;
+        (
+            Metric::select(&host, &flags)?,
+            diff::changes(&old, &new, &host)?,
+        )
+    };
+    outcome::phase(Exit::Exec);
+    // Steps 0..=edits.len() share the old pin bindings. Keep the actual new
+    // import separate so a binding change cannot be charged to the last edit.
+    let after_step = edits.len() + 1;
+    let solve = |step: usize| -> Result<f64> {
+        let (plan, cards) = if step == after_step {
+            (&after, &new_cards)
+        } else {
+            (&before, &old_cards)
+        };
+        let mut deck = plan.point(0, &plan.models)?;
+        if cards.control.radians {
+            for m in &mut deck.measures {
+                m.phase_radians();
+            }
+        }
+        let circuit = if step == 0 || step == after_step {
+            deck.circuit()?
+        } else {
+            diff::replay(&mut deck, &old, &new, &edits[..step])?
+        };
+        let value = metric.solve(&deck, circuit, &flags)?;
+        value
+            .is_finite()
+            .then_some(value)
+            .ok_or_else(|| Exit::Inconclusive.error("non-finite ECO metric"))
+    };
+    let values = evaluate(after_step + 1, workers, solve)?;
+    let replay = &values[..after_step];
+    let after_metric = values[after_step];
+    metric.check(after_metric);
+    report::publish(&metric.name, &old, &new, &edits, replay, after_metric)
+}
+
+// Commit results (and the first diagnostic) in replay order at every budget.
+fn evaluate(
+    count: usize,
+    workers: usize,
+    solve: impl Fn(usize) -> Result<f64> + Sync,
+) -> Result<Vec<f64>> {
+    let mut values = vec![0.; count];
+    std::thread::scope(|scope| -> Result<()> {
+        let size = count.div_ceil(workers);
+        let mut jobs = Vec::new();
+        for (i, chunk) in values.chunks_mut(size).enumerate() {
+            let solve = &solve;
+            jobs.push(scope.spawn(move || {
+                for (j, value) in chunk.iter_mut().enumerate() {
+                    let step = i * size + j;
+                    *value = solve(step).map_err(|e| {
+                        (
+                            outcome::classify(e.as_ref()),
+                            format!("ECO solve {step}: {e}"),
+                        )
+                    })?;
+                }
+                Ok::<_, (Exit, String)>(())
+            }));
+        }
+        for job in jobs {
+            job.join()
+                .map_err(|_| "ECO solver worker failed")?
+                .map_err(|(exit, message)| exit.error(message))?;
+        }
+        Ok(())
+    })?;
+    Ok(values)
+}

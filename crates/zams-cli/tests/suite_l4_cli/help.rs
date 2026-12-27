@@ -7,7 +7,7 @@ fn help_groups_the_commands_in_six_domains() {
     let groups: Vec<_> = help
         .split("\n\n")
         .skip(1)
-        .take_while(|group| !group.starts_with("Run zams"))
+        .take_while(|group| !group.starts_with("Run zams COMMAND --help"))
         .collect();
     assert_eq!(groups.len(), 6);
     let mut seen = BTreeSet::new();
@@ -16,17 +16,27 @@ fn help_groups_the_commands_in_six_domains() {
         .zip(["sim", "rf", "cosim", "mc", "check", "wave"])
     {
         let mut lines = group.lines();
-        assert!(lines.next().unwrap().ends_with(':'));
+        let heading = lines.next().unwrap();
+        assert!(heading.ends_with(':'));
         let names: Vec<_> = lines
             .map(|line| line.split_whitespace().next().unwrap())
             .collect();
         assert!(names.contains(&command));
         for name in names {
+            if name == "fom" {
+                assert_eq!(heading, "Variation:");
+            }
             assert!(seen.insert(name), "duplicate command {name}");
         }
     }
-    assert_eq!(seen.len(), 23);
-    assert!(seen.contains("study"));
+    assert_eq!(seen.len(), 33);
+    assert!(seen.contains("cert"));
+    assert!(seen.contains("eye"));
+    assert!(seen.contains("pmic") && seen.contains("aging"));
+    assert!(seen.contains("osc") && success(&["osc", "--help"]).contains("--sens"));
+    assert!(seen.contains("swcap"));
+    assert!(seen.contains("opt") && seen.contains("rpc") && seen.contains("delta"));
+    assert!(seen.contains("study") && seen.contains("fom"));
     assert!(success(&["study", "--help"]).contains("study replay"));
     assert!(seen.contains("char"));
     assert!(seen.contains("emir"));
@@ -49,6 +59,67 @@ fn help_groups_the_commands_in_six_domains() {
     }
     assert_eq!(success(&["tran", "--help"]), success(&["sim", "--help"]));
     assert_eq!(help, success(&["-h"]));
+}
+
+#[test]
+fn rpc_stdio_switch_takes_no_operand_before_help() {
+    assert_eq!(
+        success(&["rpc", "--stdio", "--threads", "2", "--help"]),
+        success(&["rpc", "--help"])
+    );
+    failure(&["demo", "--stdio", "--help"]);
+}
+
+#[test]
+fn reserved_commands_accept_help_after_operands() {
+    assert_eq!(
+        success(&["delta", "base.sp", "edited.sp", "--help"]),
+        success(&["delta", "--help"])
+    );
+    assert_eq!(
+        success(&["opt", "--objective", "gain", "--param", "width", "--help"]),
+        success(&["opt", "--help"])
+    );
+}
+
+fn assert_usage_error(args: &[&str], message: &str) {
+    let out = invoke(args);
+    let command = args[0];
+    let exit_code = 2;
+    assert_eq!(out.status.code(), Some(exit_code), "{args:?} {out:?}");
+    let report = crate::json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    assert_eq!(report["schema"].string(), "zams.result/2");
+    assert_eq!(report["command"].string(), command);
+    assert_eq!(report["status"].string(), "ERROR");
+    assert_eq!(report["exit_code"].number(), f64::from(exit_code));
+    assert!(report["runs"].array().is_empty());
+    let diagnostic = &report["diagnostics"].array()[0];
+    assert_eq!(diagnostic["code"].string(), "USAGE");
+    assert_eq!(diagnostic["message"].string(), message);
+}
+
+#[test]
+fn opt_json_reports_unavailable_engine() {
+    assert_usage_error(
+        &["opt", "--objective", "gain", "--param", "width", "--json"],
+        "missing SPICE deck for zams opt",
+    );
+}
+
+#[test]
+fn rpc_json_reports_unavailable_engine() {
+    assert_usage_error(&["rpc", "--json"], "zams rpc requires --stdio");
+    assert!(success(&["rpc", "--stdio", "--json"]).is_empty());
+}
+
+#[test]
+fn delta_json_reports_unavailable_engine() {
+    let message = "expected a SPICE file at a.sp";
+    assert_usage_error(&["delta", "a.sp", "b.sp", "--json"], message);
+    assert_eq!(
+        failure(&["delta", "a.sp", "b.sp"]),
+        format!("zams: {message}\n")
+    );
 }
 
 #[test]
@@ -305,4 +376,29 @@ fn malformed_corner_diagnostics_are_identical_at_both_thread_budgets() {
                     zams: failed corners: cold, hot\n";
     assert_eq!(run("1"), expected);
     assert_eq!(run("20"), expected);
+}
+
+#[test]
+fn command_local_switches_preserve_help_and_grouped_modes() {
+    for (cmd, flags) in [
+        ("char", &["--lvf", "--power"][..]),
+        ("emir", &["--sens", "--self-heating"]),
+        ("emir", &["--thermal-sens"]),
+        ("delta", &["--pex-sens"]),
+        ("ac", &["--recycle"]),
+        ("hb", &["--imd3"]),
+        ("sp", &["--sens"]),
+        ("noise", &["--sens"]),
+        ("pmic", &["--sens"]),
+        ("aging", &["--sens"]),
+        ("osc", &["--sens"]),
+    ] {
+        let args = [&[cmd][..], flags, &["--help"]].concat();
+        assert_eq!(success(&args), success(&[cmd, "--help"]), "{args:?}");
+    }
+    for (cmd, alias) in [("yield", "six-sigma"), ("rom", "reduce")] {
+        assert_eq!(success(&[cmd, "--help"]), success(&[alias, "--help"]));
+    }
+    assert!(success(&["fork", "tree", "--help"]).contains("--branch"));
+    assert!(success(&["fom", "ldo", "--help"]).contains("--dropout"));
 }

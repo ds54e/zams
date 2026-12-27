@@ -1,0 +1,375 @@
+//! Black-box oscillator adjoint checks against independent waveform solves.
+use crate::json::{parse, Json};
+use std::{
+    f64::consts::TAU,
+    fs,
+    path::PathBuf,
+    process::{Command, Output},
+};
+
+const TANK: &str = include_str!("../analysis/leeson_rlc.sp");
+
+struct Deck(PathBuf);
+impl Deck {
+    fn new(text: &str) -> Self {
+        let deck = Self(crate::test_dir::create("osc-ppv"));
+        deck.write(text);
+        deck
+    }
+
+    fn write(&self, text: &str) {
+        fs::write(self.0.join("osc.sp"), text).unwrap();
+    }
+
+    fn run(&self, args: &[&str], ok: bool) -> Output {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ok, "{args:?} {out:?}");
+        out
+    }
+
+    // Read a fresh, coarser PSS waveform without calling the PPV path or
+    // using the adjoint's nominal frequency, period estimate or phase.
+    fn pss(&self, probe: &str) -> Output {
+        self.run(&["pss", "osc.sp", "--autonomous", "--probe", probe], true)
+    }
+
+    fn frequency(&self, probe: &str) -> f64 {
+        let csv = String::from_utf8(self.pss(probe).stdout).unwrap();
+        let mut times = csv
+            .lines()
+            .skip(1)
+            .map(|row| row.split_once(',').unwrap().0.parse::<f64>().unwrap());
+        let start = times.next().unwrap();
+        1. / (times.last().unwrap() - start)
+    }
+
+    // Independent time-domain oracle. Let the tank settle, then time twenty
+    // cycles with the trapezoidal integrator and no periodic shooting.
+    fn tank_frequency(&self, text: &str) -> f64 {
+        self.write(&text.replace(
+            ".tran 200p 400n",
+            ".tran 40p 600n 0 40p\n.meas tran t1 WHEN v(tank)=0 RISE=8\n.meas tran t2 WHEN v(tank)=0 RISE=28",
+        ));
+        let out = self.run(&["sim", "osc.sp", "--method", "trap", "--json"], true);
+        let doc = parse(std::str::from_utf8(&out.stdout).unwrap());
+        let times = &doc["runs"].array()[0]["measurements"];
+        20. / (times["t2"].number() - times["t1"].number())
+    }
+}
+impl Drop for Deck {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn parameter<'a>(summary: &'a Json, name: &str) -> &'a Json {
+    summary["sensitivities"]
+        .array()
+        .iter()
+        .find(|row| row["parameter"].string().eq_ignore_ascii_case(name))
+        .unwrap_or_else(|| panic!("missing {name} in {summary:?}"))
+}
+
+#[test]
+fn nonlinear_lc_ppv_matches_central_differences_and_tank_scaling() {
+    let deck = Deck::new(TANK);
+    let adjoint = |threads| {
+        deck.run(
+            &[
+                "osc",
+                "osc.sp",
+                "--sens",
+                "--probe",
+                "v(tank)",
+                "--frequency",
+                "10k,100k",
+                "--threads",
+                threads,
+                "--json",
+            ],
+            true,
+        )
+        .stdout
+    };
+    let bytes = adjoint("1");
+    assert_eq!(bytes, adjoint("4"));
+    let doc = parse(std::str::from_utf8(&bytes).unwrap());
+    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["command"].string(), "osc");
+    let summary = &doc["summary"];
+    let hz = summary["f0_hz"].number();
+    let theory = 1. / (TAU * (50e-9_f64 * 200e-12).sqrt());
+    assert!((hz / theory - 1.).abs() < 1e-4);
+    let cert = &summary["certificate"];
+    assert!(matches!(cert["converged"], Json::True));
+    assert!(cert["scaled_closure"].number() <= 1.);
+    assert!(cert["mesh_relative_error"].number() <= 1e-3);
+    assert!((cert["phase_multiplier"].number() - 1.).abs() <= 1e-6);
+    assert!(cert["floquet_residual"].number() <= 1e-9);
+    assert!(cert["normalization_error"].number() <= 1e-9);
+    let c = summary["diffusion_s"].number();
+    assert!(c > 0. && (summary["sigma_dT_s"].number().powi(2) * hz / c - 1.).abs() < 1e-12);
+    let noise = summary["phase_noise"].array();
+    assert_eq!(noise.len(), 2);
+    // Two uncorrelated resistors in parallel and a 0.7 V peak sinusoid.
+    for (row, offset) in noise.iter().zip([1e4, 1e5]) {
+        let exact =
+            10. * (1.380649e-23 * 300.15 / (4e3 * (200e-12 * 0.7 * TAU * offset).powi(2))).log10();
+        assert_eq!(row["offset_hz"].number(), offset);
+        assert!((row["l_dbc_per_hz"].number() - exact).abs() < 0.1);
+    }
+    let mut previous = f64::INFINITY;
+    for (i, row) in summary["sensitivities"].array().iter().enumerate() {
+        let norm = row["normalized"].number();
+        assert_eq!(row["rank"].number(), (i + 1) as f64);
+        assert!(norm.abs() <= previous);
+        previous = norm.abs();
+    }
+    assert_eq!(parameter(summary, "Rloss")["nominal"].number(), 6000.);
+    for (name, token, p) in [("C1", "200p", 200e-12), ("L1", "50n", 50e-9)] {
+        let row = parameter(summary, name);
+        let df = row["df0_dp"].number();
+        let step = p * 1e-4;
+        let solve = |value: f64| {
+            deck.tank_frequency(&TANK.replace(&format!(" {token}\n"), &format!(" {value:e}\n")))
+        };
+        let fd = (solve(p + step) - solve(p - step)) / (2. * step);
+        let scaling = -hz / (2. * p);
+        eprintln!(
+            "{name} df0_dp={df:e} fd={fd:e} scaling={scaling:e} rel_fd={:e}",
+            (df / fd - 1.).abs()
+        );
+        assert!((row["nominal"].number() / p - 1.).abs() < 1e-12);
+        assert!((df / fd - 1.).abs() <= 1e-3);
+        assert!((df / scaling - 1.).abs() <= 1e-3);
+        assert!((row["normalized"].number() - p * df / hz).abs() < 1e-12);
+        assert!((row["dt_dp"].number() * hz * hz / df + 1.).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn osc_preserves_autonomous_waveform_and_offers_human_ranking() {
+    let deck = Deck::new(TANK);
+    let pss = deck.pss("v(tank)");
+    let osc = deck.run(&["osc", "osc.sp", "--probe", "v(tank)"], true);
+    assert_eq!(osc.stdout, pss.stdout);
+    assert_eq!(osc.stderr, pss.stderr);
+    let output = deck.run(
+        &[
+            "osc",
+            "--sens",
+            "L1,C1",
+            "--netlist",
+            "osc.sp",
+            "--probe",
+            "v(tank)",
+        ],
+        true,
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    for field in [
+        "f0_hz=",
+        "PPV converged",
+        "df0_dp",
+        "normalized",
+        "L1",
+        "C1",
+    ] {
+        assert!(text.contains(field), "{text}");
+    }
+    assert!(!text.contains("rloss"));
+}
+
+#[test]
+fn osc_cubic_tank_starts_from_stored_charge() {
+    let deck = Deck::new(
+        "Cubic sustaining current
+L1 tank 0 50n
+C1 tank 0 200p
+Rloss tank 0 4k
+Blimit tank 0 I=-2.25m*v(tank)+2.6666666666666666m*v(tank)*v(tank)*v(tank)
+.ic v(tank)=1
+.tran 200p 4u uic
+.end
+",
+    );
+    let out = deck.run(
+        &["osc", "--sens", "osc.sp", "--probe", "v(tank)", "--json"],
+        true,
+    );
+    let doc = parse(std::str::from_utf8(&out.stdout).unwrap());
+    for name in ["C1", "L1"] {
+        let row = parameter(&doc["summary"], name);
+        assert!((row["normalized"].number() + 0.5).abs() < 5e-4);
+    }
+}
+
+#[test]
+fn cross_coupled_mos_lc_tank_loss_and_bias() {
+    let source = "Cross-coupled differential MOS1 LC oscillator
+Vdd rail 0 1.5
+Itail tail 0 100u
+Rxy x y 8k
+Lx x rail 100n
+Ly y rail 100n
+Cx x 0 10p
+Cy y 0 10p
+Rx x rail 20k
+Ry y rail 20k
+.model switch_n nmos level=1 vto=0.5 kp=200u lambda=0
+Mx x y tail 0 switch_n w=5u l=1u
+My y x tail 0 switch_n w=5u l=1u
+Ikick y x PWL(0 0 10p 0 20p 20m 110p 20m 120p 0)
+.tran 40p 800n
+.end
+";
+    let deck = Deck::new(source);
+    let out = deck.run(
+        &[
+            "osc", "osc.sp", "--probe", "v(x)", "--sens", "--period", "6.28n", "--start", "100n",
+            "--format", "json",
+        ],
+        true,
+    );
+    let result = parse(std::str::from_utf8(&out.stdout).unwrap());
+    // Each side of the differential tank contributes half the LC elasticity.
+    for name in ["Lx", "Ly", "Cx", "Cy"] {
+        assert!((parameter(&result, name)["normalized"].number() + 0.25).abs() < 1e-4);
+    }
+    for (name, nominal) in [
+        ("Lx", 100e-9),
+        ("Cx", 10e-12),
+        ("Rxy", 8e3),
+        ("Itail", 100e-6),
+    ] {
+        let card = source.lines().find(|line| line.starts_with(name)).unwrap();
+        let (pins, _) = card.rsplit_once(' ').unwrap();
+        let solve = |p: f64| {
+            deck.write(&source.replace(card, &format!("{pins} {p:e}")));
+            deck.frequency("v(x)")
+        };
+        let h = nominal * 1e-4;
+        let fd = (solve(nominal + h) - solve(nominal - h)) / (2. * h);
+        let df = parameter(&result, name)["df0_dp"].number();
+        assert!(
+            (df / fd - 1.).abs() <= 1e-3,
+            "{name} adjoint={df:e} fd={fd:e}"
+        );
+    }
+}
+
+#[test]
+fn osc_mos1_ring_bias_and_geometry() {
+    let ring = "CMOS ring with a finite startup impulse
+Vdd rail 0 1.8
+.model na nmos level=1 vto=0.43 kp=205u lambda=0.03 cox=1m cgdo=0.2n
+.model pa pmos level=1 vto=-0.46 kp=103u lambda=0.04 cox=1m cgso=0.3n
+.model nb nmos level=1 vto=0.45 kp=200u lambda=0.02 cox=1m
+.model pb pmos level=1 vto=-0.45 kp=100u lambda=0.02 cox=1m
+Mn1 x z 0 0 na w=2.1u l=1.05u
+Mp1 x z rail rail pb w=4u l=1u
+Mn2 y x 0 0 nb w=2u l=1u
+Mp2 y x rail rail pa w=3.9u l=1u
+Mn3 z y 0 0 nb w=2u l=1u
+Mp3 z y rail rail pb w=4u l=1u
+R1 x 0 22k
+Cload x 0 80f
+Cy y 0 75f
+Cz z 0 85f
+Ikick 0 x PWL(0 0 10p 0 20p 300u 100p 300u 110p 0)
+.tran 10p 40n
+.end
+";
+    let deck = Deck::new(ring);
+    let coarse = deck.run(
+        &[
+            "osc",
+            "osc.sp",
+            "--sens",
+            "--probe",
+            "v(x)",
+            "--intervals",
+            "128",
+        ],
+        false,
+    );
+    assert!(String::from_utf8_lossy(&coarse.stderr).contains("phase multiplier"));
+    assert!(coarse.stdout.is_empty());
+    let output = deck.run(
+        &[
+            "osc",
+            "--sens",
+            "Vdd,Mn1.w,Mn1.l,Mp2.kp,Cload",
+            "--netlist",
+            "osc.sp",
+            "--probe",
+            "v(x)",
+            "--format",
+            "json",
+        ],
+        true,
+    );
+    let result = parse(std::str::from_utf8(&output.stdout).unwrap());
+    assert!(result["certificate"]["ppv_samples"].number() > 256.);
+    assert_eq!(result["sensitivities"].array().len(), 5);
+    for (name, p) in [
+        ("Vdd", 1.8),
+        ("Mn1.w", 2.1e-6),
+        ("Mn1.l", 1.05e-6),
+        ("Mp2.kp", 103e-6),
+        ("Cload", 80e-15),
+    ] {
+        let row = parameter(&result, name);
+        assert!((row["nominal"].number() / p - 1.).abs() < 1e-10);
+        assert!(row["normalized"].number().abs() > 0.001);
+    }
+    let h = 2.1e-6 * 1e-3;
+    let solve = |w: f64| {
+        deck.write(&ring.replace("w=2.1u", &format!("w={w:e}")));
+        deck.frequency("v(x)")
+    };
+    let fd = (solve(2.1e-6 + h) - solve(2.1e-6 - h)) / (2. * h);
+    let df = parameter(&result, "Mn1.w")["df0_dp"].number();
+    eprintln!(
+        "Mn1.w df0_dp={df:e} fd={fd:e} rel_fd={:e}",
+        (df / fd - 1.).abs()
+    );
+    assert!((df / fd - 1.).abs() < 1e-3);
+}
+
+#[test]
+fn osc_rejects_dc_invalid_flags_and_unavailable_derivatives() {
+    let deck = Deck::new("DC only\nVdc out 0 1\nR1 out 0 1k\n.tran 1n 100n\n.end\n");
+    let fail = |args: &[&str], reason: &str| {
+        let mut cmd = vec!["osc", "--netlist", "osc.sp", "--sens"];
+        cmd.extend_from_slice(args);
+        cmd.push("--json");
+        let out = deck.run(&cmd, false);
+        let doc = parse(std::str::from_utf8(&out.stdout).unwrap());
+        assert!(doc["exit_code"].number() > 0.);
+        assert!(
+            doc["diagnostics"].array()[0]["message"]
+                .string()
+                .contains(reason),
+            "{doc:?}"
+        );
+        assert!(doc["runs"].array().is_empty());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("df0_dp"));
+    };
+    fail(&["--probe", "v(out)"], "no resolved periodic");
+    fail(&["--probe", "v(out)", "--bogus"], "unknown option");
+    fail(&["--probe", "v(out)", "--threads", "0"], "--threads");
+    fail(&["--probe", "v(out)", "--intervals", "1"], "--intervals");
+    fail(&["--probe", "v(out)", "--frequency", "-1"], "nonnegative");
+    fail(&["R1,r1", "--probe", "v(out)"], "distinct");
+    deck.write("Bias without transient\nVdc out 0 1\nR1 out 0 1k\n.end\n");
+    fail(&["--probe", "v(out)"], "missing .tran");
+    deck.write("Forced cycle\nV1 out 0 SIN(0 1 1meg)\nR1 out 0 1k\n.tran 10n 10u\n.end\n");
+    fail(&["--probe", "v(out)"], "unforced");
+    deck.write(TANK);
+    fail(&["Cmissing", "--probe", "v(tank)"], "Cmissing");
+}

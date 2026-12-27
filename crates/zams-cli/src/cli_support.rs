@@ -69,16 +69,23 @@ pub(crate) struct DeckGrammar {
 pub(crate) const DECK_GRAMMAR: DeckGrammar = DeckGrammar {
     commands: &[
         "sim",
+        "rom",
+        "reduce",
         "emir",
+        "pmic",
+        "aging",
         "tran",
         "op",
         "dc",
         "ac",
         "noise",
         "stb",
+        "eye",
         "sens",
         "rf",
         "mc",
+        "yield",
+        "six-sigma",
         "why",
         "why convergence",
         "check --erc",
@@ -97,6 +104,7 @@ pub(crate) const DECK_GRAMMAR: DeckGrammar = DeckGrammar {
         "check-bin",
         "sp",
         "hb",
+        "osc",
         "pss",
         "pac",
         "pnoise",
@@ -278,6 +286,7 @@ pub(crate) fn parse_flags_with_inputs(
             || matches!(
                 flag.as_str(),
                 "--collapse-shorts"
+                    | "--adjoint"
                     | "--erc"
                     | "--values"
                     | "--raw-ascii"
@@ -291,6 +300,7 @@ pub(crate) fn parse_flags_with_inputs(
                     | "--sweep"
                     | "--sp"
                     | "--spectrum"
+                    | "--imd3"
                     | "--high-sigma"
                     | "--auto-stop"
                     | "--scaled-sigma"
@@ -307,6 +317,7 @@ pub(crate) fn parse_flags_with_inputs(
                     | "--all-op"
                     | "--loops"
                     | "--tian"
+                    | "--recycle"
                     | "--modal-cert"
                     | "--fra"
                     | "--flicker"
@@ -320,6 +331,7 @@ pub(crate) fn parse_flags_with_inputs(
                     | "--verify-ngspice"
                     | "--live"
                     | "--no-prune"
+                    | "--align"
                     | "--bins"
                     | "--tdnoise"
                     | "--comparator"

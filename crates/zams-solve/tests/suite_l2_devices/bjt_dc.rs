@@ -388,16 +388,30 @@ fn shot_noise_at_clamped_junctions_matches_terminal_currents() -> Result<()> {
 fn sensitivity_reports_unsupported_bjt_in_a_mixed_deck() -> Result<()> {
     let circuit = spice("* sensitivity\nV1 v 0 1 AC 1\nR1 v b 1k\nQ1 b b 0 m\n.model m NPN")?;
     let output = (circuit.node("b").unwrap(), GROUND);
-    for result in [
-        circuit.dc_sensitivity(output, &Backend::Auto),
-        circuit.ac_sensitivity(&[1e3], output, &Backend::Auto),
-    ] {
-        let message = result.unwrap_err().to_string();
-        assert!(
-            message.contains("BJT") && message.contains("unsupported"),
-            "{message}"
-        );
-    }
+    let dc = circuit.dc_sensitivity(output, &Backend::Auto)?;
+    let derivative = |key| {
+        let i = dc
+            .parameters
+            .iter()
+            .position(|(name, _)| name == key)
+            .unwrap();
+        dc.points[0].derivatives[i].re
+    };
+    assert!(derivative("q1.is") < 0.);
+    assert!(derivative("q1.bf") > 0.);
+    assert!(!dc
+        .parameters
+        .iter()
+        .any(|(name, _)| matches!(name.as_str(), "q1.vaf" | "q1.rb" | "q1.rc" | "q1.re")));
+    // A full AC table also needs the mixed parameter/bias derivatives.
+    let message = circuit
+        .ac_sensitivity(&[1e3], output, &Backend::Auto)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("BJT") && message.contains("unsupported"),
+        "{message}"
+    );
     Ok(())
 }
 

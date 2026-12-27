@@ -21,6 +21,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -88,21 +89,44 @@ if package_version != ver:
     fail(f"Cargo version {package_version} != VERSION {ver}")
 ver_tuple = tuple(int(x) for x in ver.split("."))
 
+# Check Zams package pins without changing independent bridge or dependency versions.
+def check_lock_versions(path):
+    if not Path(path).is_file():
+        fail(f"{path}: missing required lockfile")
+    packages = parse_toml(read(path))["package"]
+    versions = [p["version"] for p in packages if p["name"].startswith("zams-")]
+    if set(versions) != {ver}:
+        fail(f"{path}: expected Zams package versions {ver}, got {versions}")
+    return packages
+
+def external_pins(packages):
+    return Counter((p["name"], p["version"], p["source"], p.get("checksum"))
+                   for p in packages if "source" in p)
+
 # Keep the root dependency budget independent of the optional runner workspaces.
+root_pins = external_pins(check_lock_versions("Cargo.lock"))
+external = sorted(pin[:2] for pin in root_pins.elements())
 lock = read("Cargo.lock")
-external = sorted((p["name"], p["version"]) for p in parse_toml(lock)["package"] if "source" in p)
 if (len(lock.splitlines()) != 65 or not lock.endswith("\n")
         or [n for n, _ in external] != ["cfg-if", "libloading", "windows-link"]):
     fail(f"Cargo.lock must have 65 lines and only cfg-if, libloading, windows-link (got {external})")
 
-# Check Zams package pins without changing independent bridge or dependency versions.
-for path in ("Cargo.lock", "tests_icarus_vpi/solver_bridge/Cargo.lock",
-             "tools/zams-capi/Cargo.lock", "tools/zams-cosim-celox/Cargo.lock",
-             "tools/zams-cosim-runner-core/Cargo.lock", "tools/zams-cosim-veryl/Cargo.lock",
-             "tools/zams-fair-bench/Cargo.lock"):
-    versions = re.findall(r'^name = "zams-[^"]+"\nversion = "([^"]+)"', read(path), re.M)
-    if set(versions) != {ver}:
-        fail(f"{path}: expected Zams package versions {ver}, got {versions}")
+for path in ("tests_icarus_vpi/solver_bridge/Cargo.lock",
+             "tools/zams-cosim-celox/Cargo.lock", "tools/zams-cosim-runner-core/Cargo.lock",
+             "tools/zams-cosim-veryl/Cargo.lock", "tools/zams-fair-bench/Cargo.lock"):
+    check_lock_versions(path)
+
+# Each external pin may occur at most as often as it does in the root lock.
+capi_lock = Path("tools/zams-capi/Cargo.lock")
+extra = external_pins(check_lock_versions(capi_lock)) - root_pins
+if extra:
+    names = sorted({pin[0] for pin in extra})
+    fail(f"{capi_lock}: unexpected external crates {names} (duplicate or mismatched Cargo.lock pin)")
+
+capi_manifest = capi_lock.with_name("Cargo.toml")
+for crate, dep in parse_toml(read(capi_manifest)).get("dependencies", {}).items():
+    if not isinstance(dep, dict) or "path" not in dep:
+        fail(f"{capi_manifest}: expected a path dependency for {crate}")
 
 # README.md parity
 readme = open("README.md", encoding="utf-8").read()
@@ -181,6 +205,9 @@ for manifest in sorted(Path("tools").glob("*/Cargo.toml")):
         celox_rust = tool_rust
     elif tool_rust != rust:
         fail(f"{manifest}: expected Rust {rust}")
+    # C-ABI paths and pins were checked against the root lock above.
+    if manifest == capi_manifest:
+        continue
     locked = parse_toml(read(manifest.with_name("Cargo.lock")))["package"]
     for crate, dep in tool.get("dependencies", {}).items():
         if isinstance(dep, dict) and "path" in dep:
@@ -230,7 +257,7 @@ for i in range(len(parsed) - 1):
     if parsed[i] <= parsed[i + 1]:
         fail(f"CHANGELOG.md headings not strictly descending: {headings}")
 REQUIRED = set("""
-0.44.0 0.43.0 0.42.0
+0.58.0 0.44.0 0.43.0 0.42.0
 0.41.0 0.40.0 0.39.0 0.38.0 0.37.0 0.36.0 0.35.0 0.34.0 0.33.0 0.32.0 0.31.1 0.31.0 0.30.0 0.28.0 0.26.0 0.24.0 0.23.0 0.22.0 0.21.0 0.20.0 0.19.0 0.18.0 0.17.0 0.16.0 0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
 0.7.0 0.6.2 0.6.1 0.6.0 0.5.2 0.5.1 0.5.0 0.4.3 0.4.2 0.4.1 0.4.0 0.3.0 0.2.0
 """.split())
@@ -577,6 +604,8 @@ for cmd, names in nested.items():
 
 long_flag = re.compile(r"(?<![\w-])--[A-Za-z0-9][\w-]*")
 flags = {name: set(long_flag.findall(body)) for name, body in topics.items()}
+if not {"--align", "--ttol"} <= flags["wave --help"]:
+    fail("wave --help must expose diff alignment and timing tolerance")
 all_flags = set.union(*flags.values())
 global_flags = flags["--help"] & {"--json", "--out", "--help"}
 short_flags = set(re.findall(r"(?<![\w-])-[A-Za-z](?![\w-])", help_text))

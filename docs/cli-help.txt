@@ -1,57 +1,81 @@
-# Zams v0.44.0 Verbatim CLI Help (Generated from release binary)
+# Zams v0.58.0 Verbatim CLI Help (Generated from release binary)
 
 === zams --version (exit=0) ===
-zams 0.44.0
+zams 0.58.0
 
 === zams --help (exit=0) ===
 Usage: zams COMMAND [OPTIONS]
 Usage: zams <deck.sp> [--json] [-o FILE] [--threads N] (1..20, default 1)
 Usage: zams -b [-r FILE.raw] <deck.sp>
+Usage: zams yield FILE.sp --node NODE --vary NAME=SD [--lower V] [--upper V] [--target-sigma N]
+Usage: zams fork campaign FILE.sp --at T --branch P=X[,Q=Y] ... [OPTIONS]
+Usage: zams fork tree FILE.sp --at T --branch NODE=G,I ... --at T2 --branch NODE=G,I[,RELEASE] ... [OPTIONS]
+Usage: zams fork zoom FILE.sp --from T --to END --step DT --probe 'v(OUT[,REF])' [OPTIONS]
+Fork options include --probe, --threads N, --verify-cold and --json.
+For SAR zoom add --inputs POS,NEG --vin V ... [--bits N] [--vref V] [--zoom-window V] [--lsb-bits N].
 Zams circuit and mixed-signal simulator
+Run zams yield --help (alias zams six-sigma) for rare-event SPICE yield checks.
+Run zams fork --help for checkpoint sweeps, cold verification and clocked SAR windows.
 Run zams pss --poincare [--power-breakdown] --help for event shooting and cycle energy.
+  --preset cx|ax|mx|vx  Select transient settings (vx enables OSDI dormancy)
   --accuracy fast  Loose SPICE-class charge floor (chgtol=1e-14, trtol=7 on cx/ax, not for timing signoff)
-  --json         Emit one zams.result/2 document, including on errors
+  --json         Emit one zams.result/2 document, except during an RPC session
   -h, --help     Show help
   -V, --version  Print the Zams version
 
 Circuit simulation:
   demo       Run a built-in RC transient and voltage divider
   sim        Simulate a transient or check limits with --soa
+  delta      Re-simulate a SPICE edit or rank ECO and extracted RC sensitivities
   op         Inspect device operating points
   dc         Sweep DC bias or select --tf or --gm-id
   ac         Sweep frequency or select --xf or --pz
-  noise      Compute input and output noise spectra
+  noise      Compute noise spectra or use --sens for noise figure sensitivities
   stb        Measure loop stability margins
+  eye        Measure a fixed-clock NRZ eye and rank sensitivities on a SPICE deck
   sens       Compute adjoint sensitivities
+  pmic       Check PMIC limits or rank converter sensitivities with --sens
+  aging      Compare fresh and aged devices or rank MOS1 sensitivities with --sens
+  swcap      Differentiate switched transients and CMOS charge transfer
   char       Characterize transistor cells for Liberty NLDM, CCS and IBIS v5
   emir       Check PDN wire currents, voltage drops and self-heating
 
 RF analysis:
   rf         Analyze compression, intercepts and load pull
   pss        Solve periodic steady state or select --pac or --pnoise
+  osc        Solve a free-running oscillator or rank frequency sensitivities with --sens
   hb         Solve harmonic balance and sideband analyses
-  sp         Compute scattering parameters
+  sp         Compute scattering parameters or their sensitivities with --sens
 
-Mixed-signal simulation:
+Mixed-signal simulation and automation:
   cosim      Run analog and digital simulation together
+  rpc        Serve stateful JSON-RPC 2.0 over stdio
 
 Variation:
-  mc         Run seeded Monte Carlo trials
+  mc         Run Monte Carlo trials, QMC or MLMC, or estimate rare failures with AIS or SORM
   mismatch   Estimate mismatch for dc, ac, tran, stb or hb
   study      Run corners, Monte Carlo campaigns or multi-test studies
+  opt        Optimize SPICE parameters with adjoint gradients, WCD, minimax PVT, Pareto or multifidelity
+  fom        Rank parameter sensitivities for analog figures of merit
 
 Diagnostics:
   check      Check golden waveforms and determinism
+  cert       Certify bit-exact transient repeatability across workers
   compat     Check SPICE and Spectre dialect compatibility
-  why        Explain circuit faults or run live diagnostics with --live --json
+  why        Explain faults with --live --json or compare ECO parasitics with why pex
 
 Waveforms and models:
   wave       Run wave summary, query, diff, import, export, four, fft or zoom on .zwf files
   pdk        Install, roll back or inspect models, run doctor, compile, check-bin or rc
 
 Run zams COMMAND --help for arguments.
+Use zams rom or zams reduce for pdk rc, including --method prima or pod-deim.
 Decks print summaries and measurements. Repeat -o/--out for raw, fst, zwf, vcd, csv, npy or json.
 With -b/--batch, -r overrides deck writes. The default is <deck-stem>.raw.
+In why pex ECO mode, residual = new_metric - replay_all_metric. Replay keeps the old pin bindings.
+A missed --spec limit alone exits 0. A residual outside tolerance exits 5.
+The command exits 2 for an unknown --spec name or for multiple .meas directives without --spec.
+Unsupported .meas analyses, two-axis DC measurements and multi-point decks exit 3.
 Use hb --autonomous --fund-band LO,HI --resonator Lm,Rm,Cm for a crystal or MEMS series arm.
 Use --raw-out FILE.raw with op, dc, sim, ac, noise, stb, sp, hb or non-cosim mc for SPICE3 binary output. Add --raw-ascii for text.
 
@@ -110,10 +134,11 @@ With .option savecurrents, named branch currents supplement default or requested
   --save-at SEC        Save at the first accepted endpoint at or after SEC
   --restart FILE       Resume an analog checkpoint and emit samples strictly after it
   --restore FILE       Alias for --restart
-  --noise-fmax HZ      Hold one noise current per 1/(2*fmax) seconds (up to 1e7 cells)
+  --noise-fmax HZ|auto Hold one noise current per 1/(2*fmax) seconds (up to 1e7 cells).
+                       auto uses 0.25 / TMAX Hz and requires an explicit TMAX on .tran.
   --noise-seed N       Unsigned 64-bit transient noise seed (default 0)
   --noise-scale K      Nonnegative current amplitude multiplier (default 1)
-  .trannoise fmax=HZ [seed=N] [scale=K] or Spectre tran noisefmax=HZ [noiseseed=N] [noisescale=K]
+  .trannoise fmax=HZ|auto [seed=N] [scale=K] or Spectre tran noisefmax=HZ [noiseseed=N] [noisescale=K]
   --noise-flicker      Include 1/f currents from causal Lorentzian banks (0 <= exponent < 2).
                        Use .trannoise flicker=yes or Spectre tran noiseflicker=yes with fmax.
                        Sources include diode KF, typed flicker_noise, pinned PSP103 (swgeo=1),
@@ -138,7 +163,7 @@ With .option savecurrents, named branch currents supplement default or requested
   --osdi-dir DIR       Select the OpenVAF / ngspice toolchain bundle
   --method METHOD      Override the transient method (trap, gear, be, trbdf2)
   --reltol VALUE       Override the relative tolerance for Newton and transient LTE
-  --accuracy fast      SPICE-class loose charge floor (chgtol=1e-14, trtol=7 on cx/ax; ignored on mx).
+  --accuracy fast      SPICE-class loose charge floor (chgtol=1e-14, trtol=7 on cx/ax, ignored on mx/vx).
                        Not for timing signoff or sub-10 fF nodes where edges can shift by tens of ps.
                        Explicit .options chgtol and trtol take precedence.
   --errpreset PRESET   Override .option errpreset (liberal 4x, moderate 1x, conservative 0.25x LTE budget)
@@ -174,8 +199,8 @@ With .option savecurrents, named branch currents supplement default or requested
 Native model paths in the deck and on the command line must point to trusted libraries.
 
 Transient solver options (omit on|off to enable a switch)
-  --preset cx|ax|mx        Explicit presets prune unobserved
-                           zero-current floating capacitor stubs. ax and mx also
+  --preset cx|ax|mx|vx     Explicit presets prune unobserved
+                           zero-current floating capacitor stubs. ax, mx and vx also
                            fold parallel devices and enable reduced Newton.
                            Explicit cx and ax default to TRAL off.
                            mx selects SpiceTrap, liberal LTE, reltol at least
@@ -186,6 +211,9 @@ Transient solver options (omit on|off to enable a switch)
                            planar BSIM4. Native bypass on SKY130 or mixed OSDI
                            banks disables it. Chord depth is 2 with bsim4_ecl
                            devices and 1 otherwise.
+                           vx uses mx time and RC settings with solver-managed
+                           OSDI dormancy. Requires --reduced-newton on and --tral off.
+                           Excludes noise, checkpoints and clock windows.
                            Explicit command-line flags take precedence.
   --sparse-lu-mode cross-stage|full|stale-lu-gmres
                            Select the sparse Newton policy after --preset.
@@ -200,13 +228,13 @@ Transient solver options (omit on|off to enable a switch)
                            auto-pex uses it only if it reduces symbolic fill
                            by more than 10% compared with AMD. JSON reports
                            the requested policy for auto-pex and nd.
-  --rc-fmax HZ             Apply TICER at a positive band edge (off unless mx)
+  --rc-fmax HZ             Apply TICER at a positive band edge (off unless mx or vx)
   --condense [on|off]      Condense linear RC chains and eligible device rows (default off)
   --reduced-newton [on|off|auto] Reduce passive and private rows and reuse factors on residual-only passes
-                           (default off, ax/mx on). auto enables it for large passive networks.
+                           (default off, ax/mx/vx on). auto enables it for large passive networks.
   --step-ladder [on|off|sqrt2] Round adaptive steps (defaults to --reduced-newton).
                            on uses eight levels per octave, sqrt2 uses two with delayed growth.
-  --chord-depth N          Reuse the Newton tangent for 1 to 4 chord updates (default 1, ax 3, mx as above)
+  --chord-depth N          Reuse the Newton tangent for 1 to 4 chord updates (default 1, ax 3, mx/vx as above)
   --tral [on|off]          Enable transient device latency (mx radius 250 uV).
                            With no preset, TRAL defaults to on where supported.
   --tral-certify [on|off]  Check residuals and charge defects (requires TRAL).
@@ -225,6 +253,44 @@ binary SPICE3 by default (set filetype=ascii for ASCII). wrdata FILE VECTORS
 writes a whitespace-separated table. Deck commands write only within the working
 directory and cannot replace input files.
 --wave-grid selects the samples for both --raw-out and --wave-out.
+
+Transient goal error (standalone audit)
+  zams sim --dwr-audit DECK --probe 'v(out)' --dwr-tol VOLTS [OPTIONS]
+  zams check --dwr DECK --probe 'v(out)' --dwr-tol VOLTS [OPTIONS]
+  Use one terminal voltage v(NODE[,REF]) at tstop and a positive absolute tolerance.
+  Start TR-BDF2 at DC bias on the finer of .tran tstep and tmax. Omit UIC,
+  initial conditions, transient noise, behavioral resistors and sweeps.
+  --dwr-max-rounds N   Limit adjoint solves, including the coarse mesh (default 12).
+  --threads auto|N     Worker budget from 1 through 256 (default 1).
+  --json               Report the audit in summary with provenance.threads set to null.
+  eta_dwr estimates the correction to the refined voltage. Effectivity divides it
+  by the change on a finer replay (null for zero change). Both the sum of absolute
+  indicators and the replay difference must meet tolerance. This estimates time
+  discretization error only. An uncertified path or exhausted budget exits 5.
+
+=== zams delta --help (exit=0) ===
+Usage: zams delta <base_deck> <edited_deck> [--threads auto|N] [--json]
+       zams delta <base_deck> <edited_deck> --sens --probe EXPR [--freq HZ] [--threads auto|N] [--json]
+       zams delta <deck> --pex-sens --probe EXPR --freq HZ [--pex-tag SPEC]... [--threads auto|N] [--json]
+Re-simulate a SPICE transient after an ECO. Verify reused partitions on
+the edited deck or run a full solve and report the fallback reason.
+  --sens            Rank scalar R, C, L, E and G sensitivities in the edited
+                    deck by absolute impact. Keep topology and V/I drives fixed.
+                    Report Woodbury rank, fallback reason and derivatives of
+                    real and imaginary voltage, gain in dB and phase in radians.
+  --pex-sens        Rank extracted RC on a V/I, MOS1 or diode driver. Report
+                    net and directed coupling-pair budgets for AC magnitude.
+  --pex-tag SPEC    ELEMENT,NET,LAYER[,AGGRESSOR] for one R or C. Repeat to
+                    select the mesh. Unlisted RC stays in the driver. Without
+                    tags, use all RC and the first non-ground node before ':'
+                    as net. The second node of a floating C is the aggressor.
+  --probe EXPR      Sensitivity output v(node) or v(node,ref).
+  --freq HZ         Positive frequency using deck AC phasors (AC 1 for unit
+                    drive). Omit for signed DC voltage with --sens.
+                    Impact is nominal times d(voltage or AC magnitude)/dp.
+  --threads auto|N  Residual or adjoint workers (1 through 256, default 1).
+  --json            Emit waveform preview, endpoints and digest for transient
+                    or the full sensitivity ranking and solve details.
 
 === zams op --help (exit=0) ===
 Usage: zams op --netlist FILE [OPTIONS]
@@ -311,6 +377,9 @@ Usage: zams ac --netlist FILE [OPTIONS]
 Linearize at the deck's DC operating point and solve its AC phasors.
   --probe EXPR          Select v(node) or i(branch) (required unless using --raw-out)
   --source NAME         Apply a unit AC phasor (1 V or 1 A, zero phase)
+  --recycle             Reuse LU factors and Krylov vectors across positive frequencies.
+                        Requires a fixed G + jωC model without delays or scattering.
+                        JSON reports LU counts, hits and row errors in summary.ac_recycling.
   --start HZ            First frequency (alone for a single frequency)
   --stop HZ --points N  Last frequency and total number of samples, endpoints included
   --scale lin|log       Linear or logarithmic spacing (default log)
@@ -351,6 +420,14 @@ Compute one-sided power spectra using .noise V(out[,ref]) input LIN|DEC|OCT coun
             [--clock Vclk --held V --input V(in) --next-sample SEC]
   Transient modes use a .tran deck and accept --flicker [--noise-fmax HZ].
   --probe V(out[,ref])  Override the output voltage (output PSD in V²/Hz)
+  --sens               Differentiate output PSD and noise figure (dB) at each frequency.
+                       Rank flattened R, C, L, MOS1 W/L and other supported parameters
+                       by absolute d(NF_dB)/dp in SI units. --top-k limits this ranking.
+  --rs OHM|NAME        With --sens, use a fixed resistance (default 50 ohms at circuit
+                       temperature) or a named resistor including its temperature and
+                       reference derivative. Use 4kTR for voltage and 4kT/R for current.
+                       Omit --group-by, --modal-cert and RAW output. Use --format json
+                       for all rows. --json records one solver worker per frequency.
   --modal-cert         Use certified modal RC reduction for total frequency-domain noise.
                        Omit --group-by and --top-k. Ineligible circuits and uncertified
                        frequencies use full solves. --json reports modes, certified points,
@@ -381,6 +458,13 @@ Measure directed double-injection loop gain using .stb Vprobe LIN|DEC|OCT count 
   --max-loops N        Limit automatic probes (default 32). Omitted loops exit 5.
   --tian               Use bidirectional gain with a manual probe.
   By default single-probe stb uses directed gain (Y12-Y21)/(Y11+Y22+2Y21).
+  --sens NAME[,NAME...]  Rank adjoint derivatives of phase and gain margins and both
+                       crossing frequencies instead of printing the sweep. Use flattened
+                       card parameters such as Cc,Rload,M6.w on one manual probe.
+                       Requires a stable loop and unique falling unity and -180 degree
+                       crossings on a DEC or OCT sweep. Log overrides set minimum density.
+                       Rank by absolute normalized impact (nominal times signed derivative).
+                       Incompatible with --loops, --fra, --periodic, --diff-probes and RAW.
   --probe Vprobe       Select a zero-volt source inserted in series with the loop
   --fra                Single-tone closed-loop FRA. Probe points from return to drive.
   --ret-ref NODE --drv-ref NODE  Kelvin references for voltage ratio (both default 0)
@@ -422,6 +506,33 @@ its frequency, with phase margin in degrees or gain margin in dB. Empty margins 
   --raw-out FILE.raw    Write a SPICE3 plot for a single deck point.
   --raw-ascii           Write ASCII Values instead of the default binary data. Requires --raw-out.
 
+=== zams eye --help (exit=0) ===
+Usage: zams eye --netlist FILE [OPTIONS]
+Measure a labeled NRZ word from time zero on a DC-started TR-BDF2 .tran deck.
+  --probe V(node)      Single-ended received voltage. A bare node also works.
+  --ui SEC             Fixed unit interval. The .tran stop must cover the entire word.
+  --bits 010...        Expected received bits, one per UI, including repeated bits.
+  --threshold V        Fixed crossing threshold. Both rising and falling edges are required.
+  --sample-phase SEC   Strobe offset in [0, UI), default UI/2.
+  --sens NAME[,NAME...]  Rank signed adjoint derivatives for flattened card parameters
+                       such as Rterm,Cload,M1.w. The labels, clock and mesh stay fixed.
+                       Normalized impact is nominal times derivative. Rank by its maximum
+                       absolute value across tied branches, retaining every active pair.
+Report height in volts, width, peak-to-peak jitter and duty-cycle distortion in seconds.
+The two zero-based indices identify the limiting one/zero UIs for height or latest/earliest
+crossings for width and jitter. Duty-cycle distortion uses all crossings.
+Use zams wave eye for an existing recording.
+  --netlist FILE        Input SPICE deck (native model libraries must be trusted)
+  --temp C[,C...]       Override SPICE operating temperatures in Celsius.
+  --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
+  --param-seed N       Seed for Gaussian deck parameters (default 0)
+  --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
+  --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
+  --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
+  --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --threads auto|N      Workers for deck points or adjoint parameters, 1 through 256 (default 20).
+
 === zams sens --help (exit=0) ===
 Usage: zams sens --netlist FILE [OPTIONS]
 Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
@@ -444,6 +555,14 @@ Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
   --checkpoints N or --probe 'tran(V(out),checkpoints=N)' bounds saved states (N >= 1).
   Transient axes include MOS1 W/L/M, VTO, KP and charge coefficients, and continuous
   OSDI instance geometry and multipliers. Use --preset cx or ax for smooth circuits.
+  --compact bjt         DC voltage adjoint for level-one NPN/PNP, linear R/C/L and DC V/I.
+                       Use --param np.is,np.bf,q1.area for shared model and instance derivatives.
+  --compact osdi        Final voltage adjoint on the accepted .tran grid, including DC startup.
+                       Use --osdi FILE and optionally --checkpoints N. Requires smooth replay.
+                       Use --param m1.w,m1.l,nch.vth0 for geometry and explicit real model fields.
+  Both modes take --probe 'V(out[,ref])' or .sens V(out[,ref]). No AC sweep or noise.
+  Omit --param for all BJT axes or OSDI W/L. Request other geometry and multipliers by name.
+  Read parameter, value, signed derivative and output_v with --format csv or --format json.
   --netlist FILE        Input SPICE deck (native model libraries must be trusted)
   --temp C[,C...]       Override SPICE operating temperatures in Celsius.
   --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
@@ -453,13 +572,105 @@ Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
-  --top-k N             Show the N largest contributors per point in descending order.
-                       Rank by absolute variance share for scalar mismatch, sensitivity
-                       magnitude for complex mismatch, and derivative magnitude for sens.
-                       Ties keep the original order. Totals include all draws.
+  --top-k N             Show the N largest |value * derivative| terms per transient point.
+                       Break ties by ascending parameter name. DC and AC rank by derivative
+                       magnitude. With --design, use one transient probe and only adjoint axes.
+  --emit-ngspice DIR    For one transient point and a single-ended V(node), write four decks
+                       and manifest.json in an existing writable directory. No overwrites.
+                       Even without --top-k, output all rows in descending |value * derivative|
+                       order, then by ascending name. --top-k limits only the displayed rows.
+                       The first two values must be nonzero. Write the nominal deck, then
+                       shift rank 1 by +1% and -1% of its magnitude and rank 2 by +1% of its own.
+                       Use flat SPICE with scalar R/C/L, DC/PWL/PULSE/SIN sources and level-1
+                       MOS devices. Use trap, gear or be and DC startup without .ic or UIC.
+                       A single .temp or --temp is supported. Omit resistor temperatures,
+                       .control, external models, frequency sweeps and --preset ax.
+                       Run ngspice -b on each deck to measure the terminal voltage at tstop.
   --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
   --top MODULE          Select the top module in the typed VAMS source
+
+=== zams pmic --help (exit=0) ===
+Usage: zams pmic MANIFEST.json [--threads N] [--json]
+       zams pmic --sens --netlist FILE [OPTIONS] [--json]
+Without --sens, run the same checks as zams study pmic.
+With --sens, differentiate a smooth converter from DC on a fixed .tran mesh.
+  --source Vin --load Rload   Supply voltage source and load resistor (defaults shown)
+  --start T --stop T          Window in seconds (defaults to .tran start and stop)
+  --param NAME,...            Flattened R/L/C or smooth switch axis such as Shi.ron
+                              Repeat to select more. Defaults to all R/L/C and S.ron.
+  --metric NAME               Rank efficiency (default), v_out or v_ripple_pp
+  --set NAME=VALUE --temp C   Override a deck parameter or temperature
+  --threads auto|N            Workers for parameter derivatives (1..256, default 1)
+Use positive passive values, negative VH and finite source edges. No UIC or jumps.
+Efficiency is mean load power divided by mean delivered input power. v_out is
+the signed mean load voltage. Ripple uses accepted endpoints and averages exact
+ties. Rank by |p dmetric/dp|. Normalized is p dmetric/dp / metric, null at zero.
+
+=== zams aging --help (exit=0) ===
+Usage: zams aging --netlist FILE --aging LAW --thermal-history FILE [OPTIONS]
+       zams aging --sens --netlist FILE [OPTIONS] [--json]
+Without --sens, use the transient aging options of zams sim --soa.
+With --sens, age all MOS1 devices at one DC bias. Use linear R/C and DC V/I.
+  --probe 'v(out)'            Fresh and aged output voltage (default shown)
+  --device NAME               Report stress derivatives for this MOS1 (default first)
+  --lifetime S                Positive seconds (default 315576000, ten years)
+  --temp C --set NAME=VALUE   Override deck temperature or a SPICE parameter
+  --param NAME,...            Select axes (repeatable, default all). Use M.w, M.l,
+                              M.m, M.vto, M.kp, V.dc, I.dc, R, C, temperature_k,
+                              lifetime_s with flattened element names.
+  --metric NAME               Rank delta_metric (aged minus fresh, default), fresh,
+                              aged, delta_vth (BTI) or delta_kp_over_kp (HCI)
+  --threads auto|N            Workers for device derivatives (1..256, default 1)
+Illustrative law defaults use SI units and activation energy in eV.
+  --a-bti 0.045 --ea-ev 0.13 --gamma 2.3 --n 0.21
+  --a-hci 1 --vds-min 0.27 --beta 2.1 --n-hci 0.21
+Set either prefactor to zero to isolate a mechanism. Use calibrated coefficients
+for your devices. See docs/reliability.md for equations. Rank by |p dmetric/dp|.
+Normalized is p dmetric/dp / metric, null at zero.
+
+=== zams swcap --help (exit=0) ===
+Usage: zams swcap FILE.sp [--mode saltation|swcap] [OPTIONS]
+  --netlist FILE        Alternative to the positional SPICE deck. Supply one .tran point.
+  --set NAME=VALUE      Override a deck parameter before elaboration.
+  --param NAME[,NAME...]  Select independent axes (repeatable, case insensitive).
+  --threads N           Use 1..20 workers for reverse columns (default 1).
+  --json                Write zams.result/2 with metrics and sensitivities in summary.
+Rank by |parameter times derivative| for the selected objective. All values use SI units.
+The single forward trajectory sets provenance. Column workers leave every byte unchanged.
+
+Saltation (default)
+  --objective 'v(out)'  Terminal voltage (default), event:N (1-based time) or duty:S1.
+  --eps-grazing RATE    Minimum crossing speed in V/s (default 1e-7).
+  --startup dc|charge   Use DC (default) or project charge and flux from .ic node
+                        voltages and inductor ic= values. Omit .tran UIC.
+Use voltage-controlled S devices with DC or continuous piecewise-linear drives.
+Defaults include flattened R/C/L and S1.ron, S1.roff, S1.vt, S1.vh (omit zero VH).
+Use method=trbdf2 (default), be or trap. Free steps use .tran TMAX
+or TSTEP and move with isolated switch landings up to the next corner or stop.
+Grazing, sliding, chattering and ambiguous landings have no reported derivative.
+
+Switched capacitor (--mode swcap)
+  --objective NAME      v_out_transfer (default), v_track_err, v_pedestal, gain,
+                        gain_error, q_load, v_n_rms or total_error_rss.
+  --steps-per-span N    Backward Euler subdivisions per clock span (1..65536, default 16).
+Use a single inverting MOS1 stage. Names are free. Wire Vin through Rin to input,
+Cs from cap to ground, Cf from sum to out and Cload from out to ground.
+Use DC Vin, Vdd and Vcm = Vdd/2. Drive out via Rout from Eamp driver cm cm sum A
+or use Gamp out cm sum cm {A/Rout} and return Rout to cm. Precharge input to Vin
+and cap, sum and out to Vcm. Gain is (Vout - Vcm)/(Vin - Vcm) and q_load is
+the charge delivered to Cload since precharge.
+Connect two complementary MOS1 pairs with drains at cap, sources at input then sum,
+N/P bodies at ground/Vdd, is=0 gmin=0 and common positive cox, cgdo, cgso.
+Use PWL or PULSE gates from ground, PMOS clocks equal to Vdd minus NMOS clocks.
+Track rises from zero at t=0 and falls at SampleTime. After dead time, transfer
+rises at HoldTime and stays high through .tran TSTOP. Use equal swings and slews.
+All stage axes are selected by default. Wn, Wp scale the track widths and all
+linked widths. TransferRatio and DummyRatio scale both polarities relative to track.
+The optional dummy has both ends at cap and reversed track clocks.
+Other axes are Cs, Cf, Cload, Rin, Rout, Gain, Vin, Vdd, Ln, Lp, VtoN, VtoP,
+KpN, KpP, LambdaN, LambdaP, Cox, Cgd, Cgs, ClockSwing, EdgeSlope, SampleTime,
+HoldTime, TransferTime and Temperature (kelvin for sampling noise).
 
 === zams char --help (exit=0) ===
 Usage: zams char --liberty SPEC.toml --out CELL.lib [OPTIONS]
@@ -471,6 +682,15 @@ Characterize flat transistor cells. See docs/analyses.md for the TOML fields.
   --threads N              Independent point workers (default 1)
   --format text|json       Report status or a zams.char/1 envelope
   --audit                  Include raw measurements in the JSON report
+  --lvf                    Add MOS1 early/late delay and transition sigma tables
+  --lvf-mc N               Also audit each LVF point with N SPICE draws (N >= 1000)
+  --lvf-seed N             Seed for --lvf-mc (default 1)
+  --lvf-avt A              Threshold Pelgrom coefficient in V um (default 0.003)
+  --lvf-abeta A            Fractional beta coefficient in um (default 0.01)
+  --lvf-rho R              Within-device Vth/beta correlation (default 0)
+  --power                  Use VDD-only leakage and full-swing internal energy for --liberty
+                           Set vdd in the cell spec. Subtract C*VDD^2 on output rise only
+  --power-unit 1nW|1uW     Leakage unit with --power (default 1nW, internal energy in pJ)
   --cold                   Build every point from scratch
   --sta-context FILE       Check macro slew, load and arrival from OpenSTA JSON
   --strict-external-check  Require a clean OpenSTA or ibischk5 validation
@@ -490,12 +710,22 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
   --osdi FILE      Load a trusted model library
   --threads N      Solver workers (default 20)
   --solver auto|direct|amg  Default auto. AMG uses grounded nodal RC, current sources and TR-BDF2
+  --pdn-solver direct|amg|ldlt  PDN wire solver (default direct). Choose separately from --solver.
+                   AMG-PCG and LDLT require a grounded resistive grid with DC current sources
+                   and ground-referenced voltage pads. A .tran must stay at DC equilibrium.
+                   Each explicit mode uses one solve worker. --threads also sets the budget
+                   for checking the scaled infinity-norm residual. certified covers the solve only.
   --self-heating   Wire resistance feedback with --solver amg (1 nJ/K per transient wire)
                    violators lists zero-based segment indices in order of severity
                    converged covers the steady solve and all transient steps
   --tcr 1/K        Self-heating resistance coefficient (default 0.0039)
   --rth-ambient K/W  Thermal resistance per wire to ambient (default 100)
   --max-delta-t K  Limit on steady and transient rise (default 10)
+  --sens           Rank original wires by adjoint impact on worst IR drop and peak |I|
+                   Linear RC from DC, no jumps. Use method=trbdf2 for interior peaks.
+                   With --self-heating, include the hottest steady or transient rise.
+                   --threads schedules independent adjoints, one worker per solve.
+  --thermal-sens   Shorthand for --self-heating --sens (also supports direct grids)
   --reduction none Preserve original segments (only supported mode)
   --peak-basis refined  Grade observed nonlinear peaks without certifying time resolution
   --json           Emit zams.result/2 with located segment checks
@@ -696,6 +926,26 @@ thermal, diode and BJT shot, and typed white OSDI sources. Sampled output folds 
 For T, O, W and Spectre mtline devices, forced time-average PNoise uses single-tone HB at 1/T.
 The HB card sets the order (default 9). --top-k ranks device/sideband pairs.
 
+=== zams osc --help (exit=0) ===
+Usage: zams osc --netlist FILE --probe 'v(out)' [--period GUESS] [--start SEC]
+       zams osc FILE --probe 'v(out)' --sens [NAME,...] [--frequency DF[,DF...]] [--json]
+Without --sens, run pss --autonomous and print one period of the waveform.
+Use a .tran startup. A startup pulse must finish before shooting. With --sens,
+.tran UIC may seed the oscillation from initial conditions. Both meshes must
+close on a nonzero rising-crossing orbit.
+  --sens             Rank R, L, C, DC sources and MOS1 W/L by |(p/f0) df0/dp|.
+  --sens NAME,...    Select flattened names, e.g. C1,L1,Rloss,Vdd,Mn.w,Mn.l,Mn.kp.
+                     Derivatives use native units and a fixed phase section.
+  --frequency DF,... Add nominal white SSB phase noise in dBc/Hz at offsets in Hz.
+  --intervals N      With --sens, fix the two grids at N and 2N phase intervals.
+                     By default N starts at 128 and doubles up to 2048 when
+                     the isolated phase multiplier needs further resolution.
+  --max-newton N     Limit shooting corrections per mesh (default 12).
+  --threads N        Workers for independent parameter derivatives (1..256).
+  --format json      Print the analysis object. --json wraps it in zams.result/2.
+With --sens, report frequency and period gradients, white timing diffusion,
+one-period RMS jitter and Floquet and PPV residuals. Noise levels are nominal.
+
 === zams hb --help (exit=0) ===
 Usage: zams hb --netlist FILE [OPTIONS]
 Solve harmonic balance for --probe V(p[,n]) or I(branch), or use --sp with RF ports.
@@ -777,6 +1027,17 @@ Solve harmonic balance for --probe V(p[,n]) or I(branch), or use --sp with RF po
   --tones F1,F2   Two-tone spectrum on the |k1|+|k2| <= K lattice (default K=5).
                   --fund F1 --fund2 F2 is equivalent. An HB card may supply F1 and K (capped at 7 for two tones).
                   Report signed frequency and cosine-referenced peak phasors.
+  --imd3          With two tones and --probe V(p[,n]), report lower and upper IM3,
+                  gain and per-tone finite-drive IIP3/OIP3. Use one undamped SIN
+                  voltage source per tone, equal peak volts, and a positive lower
+                  product. Requires K >= 3 or both box limits >= 2.
+  --rs OHM --rl OHM  IMD3 power references only (default 50 each). Include actual
+                  source and load impedances in the deck. Input power is the
+                  available peak^2/(8*Rs), output power is probe peak^2/(2*Rl).
+                  Check retained residual <= 1e-12 and IM3 drift <= 0.1 dB at K+2
+                  and doubled grid density. Blocker gain change and difference IM2
+                  refer to the lower carrier. Unresolved IM2 is empty (JSON null).
+                  Threads split across deck points, then grids, with one worker per solve.
   --harmonics K   Highest single-tone harmonic, 1 through 31 (default 9 without a card).
   --harmonics K1,K2  Two-tone box with |k1| <= K1 and |k2| <= K2.
 SPICE .hb FUND K and Spectre hb fund=F harms=K select the analysis grid.
@@ -875,6 +1136,14 @@ Sweep differential power-wave ports at the deck's DC bias.
   P1 (p n) port num=1 r=50 dc=0       Spectre port
   analysis sp start=1M stop=1G dec=5  Spectre frequency sweep
   --start HZ [--stop HZ --points N --scale lin|log]  Override the card
+  --sens               Report complex Sij (output i, input j), magnitude and their
+                       adjoint derivatives for flattened R, C, L, MOS1 W/L and other
+                       supported parameters. Port impedances and biases stay fixed.
+  --top-k N            With --sens, limit each entry and frequency to N parameters
+                       ranked by absolute d|Sij|/dp in SI units. At zero magnitude
+                       this derivative is null (empty in CSV) and rank uses |dSij/dp|.
+                       Omit mixed mode, Touchstone and RAW output. Use --format json
+                       for all rows. --json records one solver worker per frequency.
   --mixed-mode          Include differential/common waves for adjacent pairs in port order
   --touchstone FILE.sNp               Write network data for a single deck point
   --touchstone-format RI|MA|DB        Rectangular (default), magnitude or dB with degrees
@@ -978,6 +1247,15 @@ Analog simulation and reporting
   --noise-fmax HZ  --noise-flicker  --noise-seed N  --noise-scale GAIN
   --osdi FILE (repeatable)  --parasitics FILE  --param-seed N  --variation all|process|mismatch
 
+=== zams rpc --help (exit=0) ===
+Usage: zams rpc --stdio [--threads auto|N] [--json]
+Serve stateful JSON-RPC 2.0 over stdin and stdout until EOF.
+Send one request or batch per line. Start with session.open, then
+session.load_deck and sim.run. Replies are flushed after each line.
+  --threads auto|N  Session workers (1 through 256, default 1, auto up to 8).
+  --json            Report CLI errors as zams.result/2 before startup.
+                    An active stream contains only JSON-RPC replies.
+
 === zams mc --help (exit=0) ===
 Usage: zams mc --netlist FILE [OPTIONS]
 Sample independent realizations of the deck parameters.
@@ -1013,6 +1291,28 @@ Optionally sample a source using --source, --mean and --sigma. The DC sweep axis
   --probe EXPR          v(node) or i(branch), comma-separated in op, dc, tran or ac
   --mean X --sigma S    Mean and standard deviation in volts or amperes
   --runs N              Number of trials, numbered from zero
+  --method ais|sorm     Estimate rare failure at OP or the final DC bias (cold start).
+                       Use gauss/agauss, Spectre statistics or --source with positive --sigma.
+                       Require a strictly passing nominal and a probe spec, e.g. --spec 'v(out) > 0.4'.
+                       AIS uses --runs N (N >= 2) for the union of failed specs. It reports p_fail,
+                       sigma, approximate 95% limits, effective sample sizes and variance reduction.
+                       SORM takes one spec. It reports FORM beta, Hohenbichler-Rackwitz probability
+                       and sigma, curvatures and the MPP in independent standard-normal coordinates.
+                       SORM needs no draws. Optional --runs N adds N draws per proposal for validation.
+                       Both report total DC solves. Omit --method for ordinary Monte Carlo.
+  --method qmc|mlmc     Estimate one mean at OP, the final cold DC bias or the end of a transient.
+                       Select one --probe or a single .meas tran. Use Gaussian deck parameters,
+                       Spectre statistics or --source with positive --sigma. Any failed draw aborts.
+  --replicates R        QMC uses R independent scrambled Sobol nets (default 8, minimum 2).
+                       Split --runs N evenly, with a power of two >= 2 points per net.
+                       Reports replicate standard error, percentiles and variance reduction vs MC.
+                       One optional --spec adds a failure probability and its standard error.
+  --levels L            MLMC uses 2 to 6 levels (default 3). Each refinement divides the
+                       transient maximum step or DC Newton tolerances by four to the deck limits.
+  --pilot P             MLMC planning draws per level (default 8, minimum 4). --runs N budgets
+                       N nominal fine solves including calibration and pilot. Actual work varies.
+                       Reports level counts and variances, total SE, last correction and speedup.
+                       QMC and MLMC produce summary rows only and exclude transient noise.
   --raw-out FILE.raw    Write one SPICE3 plot per trial for one deck point (except cosim).
   --variation MODE      Spectre statistics to sample: all (default), process, or mismatch.
                        For SPICE Gaussian expressions, mismatch samples the keyed deck draws.
@@ -1055,7 +1355,7 @@ Usage: zams study run STUDY.json --out DIR [--resume] [--threads N]
        zams study branches MANIFEST --out DIR [--threads N] [--json]
        zams study pmic MANIFEST.json [--threads N] [--json]
        zams study rfic PLAN.json [--threads N] [--osdi FILE] [--json]
-       zams study center PLAN.json [--out FILE] [--json]
+       zams study center PLAN.json [--out FILE] [--json] [--adjoint]
        zams study power-fsm FSM.json [--out TIMELINE.ptl] [--json]
        zams study trim PLAN.json [--json]
        zams study sram PLAN.json [--json]
@@ -1076,7 +1376,11 @@ step and evaluation budgets. For a deck, supply one surface with spec_name
 Resolve targets.json relative to the plan and the deck relative to targets.json.
 Specify deck, analysis (op, dc, ac or tran), optional corners and specs with a
 metric (final probe or .meas name) and min, max or both. Each corner solve counts
-as one evaluation.
+as one evaluation. For SPICE decks, --adjoint supports final OP/DC probes,
+final AC magnitudes and fixed AC FIND measurements (real, imaginary, magnitude
+or dB). Other margins use finite differences. Read summary.center.gradient_provenance
+for the latest surfaces' methods, fallback reasons and total solve counts.
+Forward solves include finite differences and the bias or AC solves for adjoints.
 Power-fsm replays zams.power_fsm/1 rail samples (integer fs) through each domain's
 OFF/RAMP/ON/BROWNOUT machine, checks optional expected final states and can write
 the zams.ptl/1 state timeline. Inputs are regular files of at most 64 MiB.
@@ -1085,6 +1389,47 @@ Exit 0 for pass, 1 for failed specs, 2 for usage, 3 for input and 5 for unresolv
 Use study sim|pss|mc --help for corners and campaigns.
 See zams study corner --help for WCD and WCC extraction or replay.
 
+=== zams opt --help (exit=0) ===
+Usage: zams opt DECK --objective EXPR --param NAME=LO:HI[:STDDEV] [OPTIONS]
+Optimize one or more .param values using DC or terminal transient adjoints.
+  --param NAME=LO:HI    Repeat for each bounded parameter. Use SPICE units.
+  --objective EXPR      Minimize an expression or squared target error, e.g.
+                        'v(out)=0.6;i(vdd)>=-1m'. Transients use voltages only.
+  --method dbo|sqp|pvt  Explore then refine (default dbo), run local SQP,
+                        or maximize a .tran voltage margin over .step/.temp
+                        corners with .param vdd. For pvt use voltage limits only.
+  --sigma N             Check beta >= N. With dbo or sqp, maximize beta using
+                        limits only and append :STDDEV to varying parameters.
+  --mode wcd            Center DC limits such as 'v(out)>=0.4;v(out)<=0.6'.
+                        Maximize the minimum signed distance in sigma. Use
+                        --sigma 6 for a six-sigma check (default threshold 0).
+  --process P,Q,...     WCD process parameters with means from the deck.
+                        Keep them distinct from --param. Each root must drive
+                        primitive values affinely with the other roots fixed.
+  --covariance MATRIX   Positive definite covariance in --process order and
+                        physical units, e.g. '4,1;1,9'. Both flags are required.
+  --mode minimax-pvt    Minimize the worst DC objective over .step/.temp
+                        corners. Enforce all limits and require a KKT certificate.
+  --corners GRID        Add minimax axes, e.g. 'p=0.9,1.1;vdd=1,1.2;temp=-40,85'.
+                        Use .param names and temp in Celsius.
+  --mode pareto         Minimize two DC expressions subject to optional limits.
+                        Use '-i(vdd);-v(out);v(out)>=0.3' for supply current
+                        versus output voltage. Require distinct endpoint optima.
+                        The summary selects the smallest first objective on the
+                        sampled front. KKT residuals cover box bounds only.
+  --weights N           Pareto simplex samples (at least 3, default 17).
+  --mode multifidelity  Size DECK using a corrected low-fidelity DC model.
+                        Require feasibility and a scaled KKT test on DECK.
+  --low-deck FILE       Required reduced deck for multifidelity. Use the same
+                        design parameters and probes in both decks.
+  Use --mode without --method or :STDDEV. All modes require DC decks.
+  --budget N            At most N design evaluations, including backtracks.
+                        Pareto includes endpoint searches. Multifidelity counts
+                        high-fidelity solves (default 100) and reports savings
+                        versus verifying every low-fidelity evaluation.
+  --threads auto|N      Workers for independent tasks (1 through 256, default 20).
+  --json                Report parameters, responses, margins and convergence.
+
 === zams check --help (exit=0) ===
 Usage: zams check --manifest FILE [--threads N] [--determinism-threads 1,4] [--json] [--osdi PATH]
        zams check --netlist FILE [--analysis tran|dc|ac|noise] [--probe EXPR] [--golden-csv FILE]
@@ -1092,6 +1437,18 @@ Usage: zams check --manifest FILE [--threads N] [--determinism-threads 1,4] [--j
                   [--determinism-threads 1,4] [--preset cx|ax|mx] [--json] [--osdi PATH]
 
 The two modes above accept --incremental --cache-dir DIR [--prefix-time SEC] [--verify-cold].
+
+       zams check --osdi-audit DECK [--osdi FILE] [--instance NAME] [--vdd V]
+                  [--temps -40,27,125] [--threads 1|4] [--json]
+  Isolate one four-terminal OSDI MOS (D G S B) from a SPICE deck. Use --instance
+  for multiple devices. Supply a trusted OSDI library here or in the deck.
+  Sweep 25 gate, drain, reverse and body biases per temperature (default VDD 1.2 V).
+  Give three increasing Celsius values. --threads selects which run is compared
+  first. Both 1 and 4 workers run and must agree bit for bit.
+  Require finite currents, charges and Jacobians, DC residual <= 1e-12, continuous
+  bias and temperature trends and D/S symmetry. Compare terminal gm/gds/gmb with
+  central differences (10 uV, 1 pS absolute + 0.1% relative). Check gds from both
+  common-mode invariance and the direct drain derivative. Exit 1 on audit failure.
 
        zams check scope DECK [--variation process|mismatch|both] [--seed N] [--json]
   Audit active element values and sibling draw sharing without solving the circuit.
@@ -1183,6 +1540,39 @@ COMPLETED (exit 0) means a clean smoke run without assertions. PASS (exit 0)
 requires a successful golden, meas bound, determinism or cold check.
 Exit 1 for any FAIL, 2 for usage errors, 5 for INCONCLUSIVE (missing evidence).
 
+Transient goal error (standalone audit)
+  zams sim --dwr-audit DECK --probe 'v(out)' --dwr-tol VOLTS [OPTIONS]
+  zams check --dwr DECK --probe 'v(out)' --dwr-tol VOLTS [OPTIONS]
+  Use one terminal voltage v(NODE[,REF]) at tstop and a positive absolute tolerance.
+  Start TR-BDF2 at DC bias on the finer of .tran tstep and tmax. Omit UIC,
+  initial conditions, transient noise, behavioral resistors and sweeps.
+  --dwr-max-rounds N   Limit adjoint solves, including the coarse mesh (default 12).
+  --threads auto|N     Worker budget from 1 through 256 (default 1).
+  --json               Report the audit in summary with provenance.threads set to null.
+  eta_dwr estimates the correction to the refined voltage. Effectivity divides it
+  by the change on a finer replay (null for zero change). Both the sum of absolute
+  indicators and the replay difference must meet tolerance. This estimates time
+  discretization error only. An uncertified path or exhausted budget exits 5.
+
+=== zams cert --help (exit=0) ===
+Usage: zams cert FILE.sp --probe NODE [--preset cx|ax|mx] [--workers 1,4] [--out FILE] [--json]
+       zams cert FILE.sp --verify FILE [--json]
+Alias: zams check --cert FILE.sp [OPTIONS]
+Certify one transient voltage on the .tran print grid. D0 repeats the 1-worker
+solve. D1 compares worker counts in the same binary. Both require zero ULP
+across times, voltages and the first midrange crossing time (first sample
+for a flat signal). Signed zeros differ. No cross-preset accuracy claim.
+  --probe NODE          Select one node, e.g. out or 'v(out)'.
+  --preset cx|ax|mx     Use this sim preset for every solve (default cx).
+  --workers LIST        Distinct counts from 1 through 256 including 1 and
+                        at least one other count (default 1,4).
+  --thread-set LIST     Alias for --workers, e.g. 1,2,4.
+  --out FILE            Save a passing JSON certificate with binary64 bits.
+  --verify FILE         Repeat the saved settings and compare all bits and
+                        SHA-256 digests. Explicit settings must match.
+  --json                Report checks and digests in zams.result/2.
+Exit 1 on mismatch, 2 on usage errors and 3 on invalid input.
+
 === zams compat --help (exit=0) ===
 Usage: zams compat DECK [--json] [--analysis MODE] [--typed-vams FILE] [--top MODULE]
 Use --analysis to select one analysis, with --fund, --period, --start, --harmonics or --method as needed.
@@ -1196,6 +1586,13 @@ Usage: zams why --netlist FILE [--analysis dc|initial-dc|tran|jump] [--time SEC]
   pex         Diagnose a .meas, settling, UGBW, PM, GM or f_0 limit with paired extractions.
               Settling uses --probe EXPR, --initial V, --target V, --bits N and --start SEC.
               For f_0, select --engine hb or shooting.
+       zams why pex DECK --old-spef OLD --new-spef NEW [--spec EXPR] [--threads N] [--json]
+  ECO         Supply both SPEFs together without --parasitics. Select a DC, AC or transient
+              measurement or a DC voltage with --spec 'td < 50p', --spec td or --spec 'v(out)'.
+              A sole .meas is implicit. Each signed step includes interactions with earlier
+              edits. Rank changed nets and segments by absolute metric change.
+              Report delta_r in ohms and delta_c (ground) and delta_cc (coupling) in farads.
+              --threads sets the number of concurrent single-worker solves.
        zams why convergence DECK [--analysis dc|tran] [--threads N] [--cmin F] [--json]
   convergence  Rank failed residuals and source discontinuities and trace recovery.
                --cmin explicitly adds shunt capacitance in transient only.
@@ -1235,7 +1632,7 @@ Indexed recordings may use .zwf or .xwf2.
   query  FILE --probe A,B [--format csv|json] [--out FILE]
                                                    Read named signals, requiring samples
   diff   FILE OTHER [--probe A,B] [--atol N] [--rtol N] [--format csv|json] [--cross LEVEL]
-                                                   Compare corresponding samples
+         [--align] [--ttol SEC]                    Compare samples or align adaptive time grids
   zoom   FILE --probe LABEL --start SEC --end SEC  Summarize sample count, minimum and maximum
   find   FILE --probe LABEL --cross LEVEL          List interpolated threshold crossings
   eye    FILE --probe P[,N] --ui SEC [--phase SEC] [--threshold V] [--no-prune]
@@ -1277,8 +1674,16 @@ Recovery and target-BER analysis require at least 64 qualifying transitions.
 Height is measured half a UI after the edge. Width and jitter are in seconds, height in volts.
 The default threshold is mid-swing for one probe and zero for a differential pair.
 Use --wave-in FILE and --other FILE in place of positional input files.
-Output defaults to stdout. Diff requires equal time grids and defaults to zero tolerance.
-Diff defaults to compact CSV. Select --format to include crossing counts, maximum absolute
+Output defaults to stdout. By default diff requires equal grids and uses zero tolerance.
+With --align, diff linearly interpolates the union of knots and both ends of each run's
+overlap. Times must increase strictly and samples must be finite. No extrapolation.
+--ttol SEC (e.g. 10p) implies --align. At each point compare both ways against the closest
+amplitude within +/- SEC, clipped to the overlap. The larger error contributes to RMS.
+Both directions must meet --atol + --rtol times the larger absolute amplitude.
+--ttol also fails unmatched crossings or shifts over SEC, even with loose amplitude limits.
+Aligned diff reports the largest matched shift on the original grids. --cross defaults
+to the midpoint of the combined swing per run and probe. No arrivals give no shift.
+Without alignment, diff defaults to compact CSV. Select --format for crossing counts, maximum absolute
 crossing time shift (--cross defaults to 0) and maximum one-sided FFT amplitude change.
 Crossings must match in order and direction within each run. FFT uses sample order and
 requires a power of two samples (2 to 2^24) per nonempty run. Unavailable metrics are
@@ -1298,6 +1703,79 @@ Usage: zams pdk install (--from-archive FILE | --url URL | --offline) (--sha256 
        zams pdk install {sky130,gf180mcu,sg13g2} (--from-archive FILE | --offline) [--sha256 HEX]
 Use a trusted digest. Host archives probe engines. Portable card archives load no code.
 Use --offline to reverify cached signatures with gpgv, or supply a trusted --sha256 digest.
+
+=== zams fom --help (exit=0) ===
+Usage: zams fom analog|ldo|comparator|sram|converter FILE.sp [OPTIONS]
+Use a titled SPICE deck with built-in models. Values accept SPICE scales.
+  --param NAME,...   Select physical parameters by flattened name (repeatable).
+                     Defaults to all supported axes. MOS1 fields are .w, .l,
+                     .vto (signed), .kp and .lambda at operating temperature.
+  --threads N        1..20 workers for independent solves (default 1).
+  --json             Write summary.mode and summary.metrics in zams.result/2.
+Each metric ranks signed derivatives by descending |nominal * derivative|.
+Tied extrema retain every active branch. Provenance records the single
+reduction thread, independent of the worker budget.
+Run zams fom MODE --help for the deck connections and measurement options.
+
+zams fom analog FILE.sp [--freq HZ] [--reference V] [--band LO,HI]
+  --input-pos Vp --input-neg Vn --vdd Vdd --vss Vss --output out
+Use four distinct voltage sources and a single-ended output (defaults shown).
+The self-contained deck may contain R, C, V, I and intrinsic MOS1 cards.
+DC gain and offsets use a 0 V reference by default. Gain, CMRR and both PSRR
+values use --freq (default DC). Select R, C or MOS1 parameters.
+Add --band in Hz to measure UGF and phase margin for unity feedback with
+the DC gain polarity removed. Bracket one falling crossing from the passband.
+
+zams fom ldo FILE.sp [--supply Vin] [--load Iload] [--output out]
+  --freq HZ,...          PSRR and output impedance (default 1k,1meg).
+  --load-step T:A,...    Absolute seconds and additional load current per step
+                         (default 10n:1m,20n:1m,30n:1m).
+  --dropout VOUT,LO,HI   Solve Vin - VOUT at a fixed minimum output voltage.
+                         Bracket the rising grounded supply crossing in volts.
+  --loop-probe Vloop     Tian loop UGF, phase and gain margins. Orient a zero-V
+                         probe from return to drive. Use --band LO,HI in Hz
+                         (default 100,1g) spanning unity and -180 deg crossings.
+Use R, C, conservative MOS1 and DC sources. The load sinks from output to
+ground. Line and load slopes are signed. Select R, C, sources or MOS1 axes.
+LDO also accepts .cox, .cgdo, .cgso and .cgbo for charge sensitivities.
+
+zams fom comparator FILE.sp [--dt 1p] [--steps 115] [--threshold 0.26]
+  --nodes vdd,clk,vp,vn,ip,in,op,on,dp,dn,tail   Node order and defaults.
+  --bracket -0.12,0.12   Differential offset bracket in volts.
+  --rise 70p             Rise time for a 0 V clock. Alternatively supply a
+                         two-point PWL ramp from (0,0) to (rise,VDD).
+Use a StrongARM cell with grounded voltage sources on vdd, clk, vp and vn.
+Each side p/n has R from vp to ip, C from ip to dp and op, and grounded C
+on ip, dp and op (swap p for n on the other side). Add grounded C on tail.
+NMOS D/G/S triples are dp/ip/tail, dn/in/tail, op/on/dp, on/op/dn and
+tail/clk/0. PMOS pull up op and on from opposite gates and reset op, on,
+dp and dn from clk. Tie bodies to rails. Use channel-only MOS1.
+Select MOS1, R, C, the supply source (including clock amplitude) or vcm
+(shift both inputs equally).
+Delay is relative to half clock. Kickback measures peak displacement of ip.
+
+zams fom sram FILE.sp [--points 129] [--nodes vdd,q,qb,wl,bl,blb]
+Use a grounded VDD source and two cross-coupled channel-only MOS1 inverters
+with bodies tied to rails. Access NMOS D/G/S/B are q/wl/bl/0 and qb/wl/blb/0.
+WL, BL and BLB may have grounded DC rail sources. The solver drives these
+ports for hold/read SNM, read current and falling-BL write margin.
+Select MOS1 fields or the supply source. --nodes lists names in the order shown.
+
+zams fom converter FILE.sp [--kind dac|adc] [--output out] [--output-neg 0]
+  --bits N      1..12 bits, inferred from binary sources V0,V1,... (LSB first).
+  --high V      Logic high for binary drives (default 1 V, low 0 V).
+  --drive SOURCE=LEVEL,...   Instead of binary drives, repeat for each DC
+                             source with one level per code in ascending order.
+Use a voltage-output MOS1/RC DAC (default) or ADC threshold ladder. Code 0 sets the
+lower edge for ADC, codes 1..2^N-1 give increasing transition voltages.
+INL and DNL use the endpoint fit. SINAD and ENOB integrate a full-scale
+sine through the static staircase and exclude dynamic noise and jitter.
+Select R, fixed DC sources or MOS1 axes. Digital drives stay fixed.
+  --settle SUPPLY,INPUT,TRIGGER,START,TARGET,BAND
+Also measure final band entry, slew and delay on the original single-ended
+deck with a smooth input transition and .tran STEP STOP (fixed TR-BDF2).
+Give the DC supply source, trigger node and four levels in volts. BAND is
+the half-width around TARGET. Use R, MOS1 or supply parameters for this run.
 
 === zams cosim --help map (exit=0) ===
 Connection-map schema for zams cosim --connect MAP.json
@@ -1557,6 +2035,36 @@ equally spaced frequencies from DC to fmax and optionally save their S matrices.
 The relative Frobenius error of the terminated port impedance must be at most
 --rtol (default 1e-4) at each sample. This is a sampled check only.
 
+SPICE model order reduction
+  zams rom FILE.sp --method prima --order Q --ports A,B,... [--fmax HZ]
+  zams rom FILE.sp --method pod-deim --order Q
+  zams pdk rc --netlist FILE.sp --method prima|pod-deim --order Q [OPTIONS]
+
+The rom and reduce aliases accept FILE.sp or --netlist FILE.sp. Omitting
+--method selects the existing pdk rc modes above. For either method, start
+the SPICE file with a title. Choose --order from 1 through the full dimension.
+Use --threads 1..20 (default 1) for independent jobs. Each solve uses one
+worker. Save the certificate with --json -o FILE.json.
+
+PRIMA uses 1 to 64 distinct common-ground ports on a passive RC or RLC deck.
+Remove all sources. Order counts MNA voltages and branch currents. Block
+Arnoldi can stop early at an invariant subspace. The reduced conductance's
+symmetric part and the storage matrix must be positive semidefinite.
+Compare full and reduced port impedances at 121 log-spaced frequencies
+from fmax/1e6 through --fmax (default .ac stop or 1G). The maximum relative
+Frobenius error must meet --rtol (default 1e-4, may be tightened).
+Passing reports include row-major g_r, c_r and b_r for
+Z(s) = B_r^T (G_r + s C_r)^-1 B_r. The AC check covers the sampled points.
+
+POD-DEIM uses accepted .tran snapshots of RC circuits with diodes or MOS1,
+independent currents and grounded voltage sources. Order counts free node
+voltages. Private device nodes and extra branch currents are unsupported.
+The requested modes must capture at least 99.9% of the squared voltage norm.
+Replay the drive on the accepted grid. Both the relative voltage L2 error
+and relative DEIM current L2 error must meet --rtol (default 0.05).
+JSON lists final voltages in state_nodes order, zero-based DEIM indices
+and peak interpolation error in amperes. DEIM uses up to Q+1 modes.
+
 === zams study sim --help (exit=0) ===
 Usage: zams study sim --corner NAME=FILE.sp [--corner NAME=FILE.sp ...] [--jobs N] [OPTIONS]
        zams study mc --netlist FILE --analysis dc|ac|tran --runs N --seed N --campaign DIR [OPTIONS]
@@ -1585,6 +2093,14 @@ For cold HB trim use study pss --engine hb --trim tcxo|vcxo|dco with --probe,
 --temp C[,C...] overrides SPICE temperature in Celsius (repeat or comma-separate).
 --set NAME=VALUE overrides a SPICE parameter. Repeat for other names.
 For sim, use comma-separated values to sweep, e.g. --temp -40,27,125 --set vdd=1.6,1.8.
+For a cold operating-point sweep use study sim --analysis op --probe 'v(out)'
+  [--worst max|min] [--prune [--source Vdd] [--prune-safety F]] [--json].
+  --prune selects OP and screens each named grid using a boundary adjoint
+  and conservative DC voltage intervals for grounded passive RC networks.
+  The first DC voltage source is the default. F pads the radius (>=1, default 1).
+  Every face, tie and unbounded point is solved. Smooth nonlinear decks run
+  exhaustively. Default worst is max. Use -o FILE.json for all point records.
+  --threads limits parallel points. Each cold solve uses one solver thread.
 For shooting pss, supply scalar overrides and use --vctrl for the voltage sweep. Remaining options
 are passed to the analysis. Results are grouped in the supplied corner order.
 Use {corner} in output paths. Each file must be distinct from all other
@@ -1640,6 +2156,14 @@ For cold HB trim use study pss --engine hb --trim tcxo|vcxo|dco with --probe,
 --temp C[,C...] overrides SPICE temperature in Celsius (repeat or comma-separate).
 --set NAME=VALUE overrides a SPICE parameter. Repeat for other names.
 For sim, use comma-separated values to sweep, e.g. --temp -40,27,125 --set vdd=1.6,1.8.
+For a cold operating-point sweep use study sim --analysis op --probe 'v(out)'
+  [--worst max|min] [--prune [--source Vdd] [--prune-safety F]] [--json].
+  --prune selects OP and screens each named grid using a boundary adjoint
+  and conservative DC voltage intervals for grounded passive RC networks.
+  The first DC voltage source is the default. F pads the radius (>=1, default 1).
+  Every face, tie and unbounded point is solved. Smooth nonlinear decks run
+  exhaustively. Default worst is max. Use -o FILE.json for all point records.
+  --threads limits parallel points. Each cold solve uses one solver thread.
 For shooting pss, supply scalar overrides and use --vctrl for the voltage sweep. Remaining options
 are passed to the analysis. Results are grouped in the supplied corner order.
 Use {corner} in output paths. Each file must be distinct from all other

@@ -115,6 +115,13 @@ impl<'a> Cursor<'a> {
     }
 }
 
+// Compare voltages on the same 100 clock edges even if a solver takes
+// additional intermediate steps. A different time grid alone is insufficient.
+pub(crate) fn clocked_samples(wave: &Wave) -> Result<Vec<f64>> {
+    let mut out = Cursor::new(wave, 1)?;
+    (1..=100).map(|i| out.at(f64::from(i) * 10e-12)).collect()
+}
+
 fn voltage(golden: &Wave, candidate: &Wave, column: usize) -> Result<Accuracy> {
     let (first, last) = golden.endpoints()?;
     let (a0, a1) = (first[0], last[0]);
@@ -217,6 +224,14 @@ fn domain(kind: Workload, wave: &Wave, edges: &[Edge]) -> Result<Option<GridPeak
     let edge = edges.first().map_or(0., |e| e.time);
     let valid = match kind {
         Core => unreachable!(),
+        K7a(_) | K7b(_) => return Err("expected an RF table".into()),
+        K7c(_, noise) => {
+            // Before either input moves, a noisy run must have a visible
+            // noise floor. Catch wrappers which silently ignore noise flags.
+            let (a, b) = window(0., 80e-12);
+            let noisy = noise != crate::k7::Noise::Noiseless;
+            n == 1 && first[1] > 1.1 && last[1].abs() < 0.05 && hi < 1.35 && (b - a > 1e-6) == noisy
+        }
         Mesh => {
             let (a, b) = window(6e-9, last[0]);
             n == 2 && (0.94..0.965).contains(&lo) && hi < 1.005 && a > 0.998 && b < 1.002

@@ -136,6 +136,7 @@ impl Workspace {
             floating_groups: Vec::new(),
             sparse: Default::default(),
             lu_calls: (0, 0),
+            other_factorizations: 0,
             #[cfg(test)]
             full_newton: false,
             #[cfg(test)]

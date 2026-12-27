@@ -367,17 +367,24 @@ fn twelve_circuit_fe_benchmark() {
     }
     let closed = rows.iter().filter(|r| r.2).count();
     let ratios = [0, 1, 2].map(|i| median(rows.iter().map(|r| r.1[i]).collect()));
-    let ship = closed >= 10 && ratios.iter().all(|&r| r >= 5.);
-    println!("gate {closed}/12 medians {ratios:?} ship={ship}");
-    let help = std::process::Command::new(env!("CARGO_BIN_EXE_zams"))
-        .arg("--help")
-        .output()
-        .unwrap();
-    let registered = String::from_utf8(help.stdout)
+    let meets_speed_target = ratios.iter().all(|&r| r >= 5.);
+    println!("gate {closed}/12 medians {ratios:?} meets_speed_target={meets_speed_target}");
+    assert!(closed >= 10, "only {closed}/12 circuits closed");
+    let zams = || std::process::Command::new(env!("CARGO_BIN_EXE_zams"));
+    let help = zams().arg("--help").output().unwrap();
+    let opt = std::str::from_utf8(&help.stdout)
         .unwrap()
         .lines()
-        .any(|line| line.split_whitespace().next() == Some("opt"));
-    assert_eq!(registered, ship);
+        .find(|line| line.split_whitespace().next() == Some("opt"))
+        .expect("opt missing from --help");
+    assert!(opt.contains("adjoint gradients"), "{opt}");
+    let out = zams().arg("opt").output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("missing SPICE deck"),
+        "{out:?}"
+    );
 }
 
 fn design(deck: &Temp, args: &[&str]) -> (Reading, String) {

@@ -862,16 +862,23 @@ impl Expr {
             Self::Call(name, args) => {
                 let (a, d) = eval(&args[0])?;
                 match name.as_str() {
-                    "gauss" | "agauss" => {
+                    "gauss" | "agauss" | "strict_gauss" | "strict_agauss" => {
                         let (variation, dv) = eval(&args[1])?;
                         let (sigma, ds) = eval(&args[2])?;
                         if sigma <= 0. || variation <= 0. {
+                            if name.starts_with("strict_") {
+                                return None;
+                            }
                             return Some((a, d));
                         }
                         // The draw is fixed at parse time. Only the relative
                         // spread in gauss scales with the nominal value.
                         let draw = eval(&args[3])?.0;
-                        let (scale, dscale) = if name == "gauss" { (a, d) } else { (1., 0.) };
+                        let (scale, dscale) = if matches!(name.as_str(), "gauss" | "strict_gauss") {
+                            (a, d)
+                        } else {
+                            (1., 0.)
+                        };
                         let spread = scale * variation / sigma;
                         let dspread = (dscale * variation + scale * dv - spread * ds) / sigma;
                         (a + spread * draw, d + dspread * draw)
@@ -1224,6 +1231,11 @@ impl Parser<'_> {
                 .ok_or("statistical draws require a parameter expression")?;
             args.push(Expr::Number(seed.gaussian(self.draw)));
             self.draw += 1;
+            // Width and sigma can refer to names resolved only after parsing.
+            // Ordinary MC retains SPICE's disabled-draw convention.
+            if seed.strict_widths() {
+                return Ok((Expr::Call(format!("strict_{name}"), args), height + 1));
+            }
         }
         if name == "pow" || name == "pwr" {
             let exponent = args.pop().unwrap();

@@ -1,0 +1,368 @@
+"""Run the charter gates against real diffs in disposable Git repositories."""
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+ROOT = SCRIPTS.parent
+SOLVE = "crates/zams-solve/src/"
+LIB = SOLVE + "lib.rs"
+CAPI = "tools/zams-capi/"
+DEBUG_ASSERTS = ("debug_assert!(ok)", "debug_assert_eq!(a, b)", "debug_assert_ne!(a, b)")
+
+
+class GateTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name)
+        # A caller's Git hook may export a work tree or index of its own.
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.git("init", "--quiet")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("config", "user.name", "Gate test")
+        self.git("config", "commit.gpgsign", "false")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.repo, env=self.env, text=True).strip()
+
+    def commit(self, message="Baseline"):
+        self.git("add", "-A")
+        self.git("commit", "--quiet", "--allow-empty", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def write(self, path, text):
+        target = self.repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+    def copy(self, path):
+        target = self.repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / path, target)
+
+    def check(self, *args, error=None):
+        proc = subprocess.run(args, cwd=self.repo, env=self.env, capture_output=True,
+                              text=True, timeout=30)
+        self.assertEqual(proc.returncode, 1 if error else 0, proc.stdout + proc.stderr)
+        if error:
+            self.assertIn(error, proc.stderr)
+        return proc.stderr
+
+
+class Invariants(GateTest):
+    def setUp(self):
+        super().setUp()
+        self.copy("Cargo.lock")
+        self.copy("VERSION")
+
+    def invariants(self, base, error=None):
+        return self.check(SCRIPTS / "check_invariants.sh", base, error=error)
+
+    def test_core_tokens_and_scope(self):
+        paths = ("crates/demo/src/nested/file.rs", "tools/runner/src/lib.rs",
+                 "tests_icarus_vpi/solver_bridge/src/lib.rs", CAPI + "build.rs",
+                 CAPI + "batch/src/lib.rs")
+        existing = "unsafe fn existing() {}\n"
+        for path in paths:
+            self.write(path, existing)
+        base = self.commit()
+        for path in paths:
+            for token in ("unsafe", 'extern "C"', '"ZAMS_CONFIG"', "thread_local!", *DEBUG_ASSERTS):
+                with self.subTest(path=path, token=token):
+                    self.write(path, existing + token)
+                    self.invariants(base, error=path + " added restricted tokens")
+            self.write(path, existing + "fn safe() {}")
+        self.write("crates/demo/tests/fixture.rs", 'pub unsafe extern "C" fn probe() {}')
+        self.git("add", "-A")
+        self.invariants(base)
+
+    def test_c_abi_exports_and_existing_constants(self):
+        path = CAPI + "ffi/api.rs"
+        constant = "const ZAMS_GROUND: usize = 0;\n"
+        self.write(path, constant)
+        base = self.commit()
+        export = 'pub unsafe extern "C" fn zams_entry() {}\n'
+        self.write(path, constant + export)
+        self.write(CAPI + "src/lib.rs", export)
+        self.commit("Add C exports")
+        self.invariants(base)
+
+    def test_c_abi_restricted_tokens(self):
+        base = self.commit()
+        for path in (CAPI + "src/lib.rs", CAPI + "ffi/exports.rs"):
+            for token in ('std::env::var("ZAMS_TEMP")', "thread_local! {}", *DEBUG_ASSERTS):
+                with self.subTest(path=path, token=token):
+                    self.write(path, token)
+                    self.git("add", path)
+                    self.invariants(base, error=path + " added restricted tokens")
+            self.write(path, "")
+
+    def test_untracked_rust_source(self):
+        base = self.commit()
+        path = CAPI + "src/new\nmodule.rs"
+        self.write(path, 'fn get() { let _ = option_env!("ZAMS_OPTION"); }')
+        self.invariants(base, error=path)
+
+    def test_lost_and_renamed_tests_in_every_tree(self):
+        test = "#[test]\n#[ignore]\npub fn keep_me() {}\n"
+        for path in (CAPI + "src/lib.rs", CAPI + "ffi/unit.rs", "other/test suite.rs"):
+            with self.subTest(path=path):
+                self.write(path, test)
+                base = self.commit()
+                self.write(path, test.replace("keep_me", "other_name"))
+                self.invariants(base, error="keep_me")
+                (self.repo / path).unlink()
+                self.invariants(base, error=path + " lost tests")
+
+    def test_rename_does_not_hide_test_loss(self):
+        path = CAPI + "ffi/unit.rs"
+        self.write(path, "#[test] fn original() {}\n" + "// filler\n" * 10)
+        base = self.commit()
+        self.git("mv", path, "new.rs")
+        self.write("new.rs", "#[test] fn replacement() {}\n" + "// filler\n" * 10)
+        self.invariants(base, error="original")
+
+    def test_preserves_templates_raw_identifiers_and_duplicate_names(self):
+        path = "tests/suite.rs"
+        declarations = [
+            "macro_rules! case { ($name:ident) => { #[test] fn $name() {} } }",
+            "#[test] fn r#type() {}",
+            "mod one { #[test] fn same() {} }",
+            "mod two { #[test] fn same() {} }",
+        ]
+        self.write(path, "\n".join(declarations))
+        base = self.commit()
+        for lost in declarations:
+            with self.subTest(lost=lost):
+                self.write(path, "\n".join(d for d in declarations if d != lost))
+                self.invariants(base, error="lost tests")
+
+    def test_whole_commit_range_including_bodies(self):
+        for phrase in ("Fixes #123", "CLOSES  #9", "reSolves\t#21", "Fix #1",
+                       "fixed: Org-1/repo.v2_3#42", "Close: #2", "closed org/repo#3",
+                       "resolve #4", "RESOLVED: #5"):
+            with self.subTest(phrase=phrase):
+                base = self.commit()
+                self.commit("Subject\n\nBody " + phrase)
+                self.commit("Later clean commit")
+                self.invariants(base, error=phrase)
+
+    def test_no_match_outside_range_or_across_messages(self):
+        base = self.commit("Fixes #1")
+        self.commit("#22 is still open")
+        self.commit("Fixes")
+        self.commit("Refs #42 and prefixes #111")
+        self.invariants(base)
+
+
+class DocsLock(GateTest):
+    def setUp(self):
+        super().setUp()
+        # Supply the inputs to the version gate, without changing the checkout.
+        for path in ("scripts/check_docs.sh", "Cargo.toml", "VERSION", "Cargo.lock",
+                     "crates/zams-cli/Cargo.toml", "crates/zams-cli/src/cosim/map/schema.rs",
+                     "docs/cosim-checks.md", "tests_icarus_vpi/solver_bridge/Cargo.lock",
+                     CAPI + "Cargo.toml"):
+            self.copy(path)
+        for path in (ROOT / "tools").glob("*/Cargo.lock"):
+            self.copy(path.relative_to(ROOT))
+
+    def test_rejects_stale_zams_packages_and_new_external_crates(self):
+        capi = CAPI + "Cargo.lock"
+        lock = (ROOT / capi).read_text()
+        version = (ROOT / "VERSION").read_text()
+        self.write(capi, lock.replace(f'version = "{version}"', 'version = "0.0.0"', 1))
+        self.check("./scripts/check_docs.sh", error=capi + ": expected Zams package versions")
+        self.write(capi, lock + '\n[[package]]\nname = "extra"\nversion = "1.0.0"\n'
+                   'source = "registry+https://example.invalid"\n')
+        self.check("./scripts/check_docs.sh", error=capi + ": unexpected external crates ['extra']")
+
+    def test_requires_capi_lock(self):
+        capi = CAPI + "Cargo.lock"
+        (self.repo / capi).unlink()
+        self.check("./scripts/check_docs.sh", error=capi + ": missing required lockfile")
+
+    def test_rejects_changed_or_duplicate_external_pins(self):
+        capi = CAPI + "Cargo.lock"
+        lock = (self.repo / capi).read_text()
+        error = capi + ": unexpected external crates"
+        for field, value in (("version", "99.0.0"), ("source", "git+https://example.invalid/repo"),
+                             ("checksum", "0" * 64), ("checksum", None)):
+            with self.subTest(field=field, value=value):
+                line = next(s for s in lock.splitlines() if s.startswith(f'{field} = "'))
+                changed = f'{field} = "{value}"' if value else ""
+                self.write(capi, lock.replace(line, changed, 1))
+                self.check("./scripts/check_docs.sh", error=error)
+        first_package = lock.split("[[package]]", 2)[1]
+        self.write(capi, lock + "\n[[package]]" + first_package)
+        self.check("./scripts/check_docs.sh", error=error)
+
+    def test_rejects_non_path_capi_dependency(self):
+        manifest = CAPI + "Cargo.toml"
+        text = (self.repo / manifest).read_text()
+        self.write(manifest, text.replace("[dependencies]", '[dependencies]\nextra = "1"'))
+        self.check("./scripts/check_docs.sh", error=manifest + ": expected a path dependency for extra")
+
+
+class Lane4(GateTest):
+    def setUp(self):
+        super().setUp()
+        self.write(LIB, "mod circuit {}\n")
+
+    def lock(self, base, *blocked, allow=False):
+        args = ["--allow-lane4"] if allow else []
+        stderr = self.check(sys.executable, SCRIPTS / "check_lane4_lock.py", base, *args,
+                            error="Lane 4 protected paths" if blocked else None)
+        if blocked:
+            self.assertEqual(stderr.split("\n", 1)[1], "\n".join(sorted(blocked)) + "\n")
+        if allow:
+            self.assertIn("Lane 4 lock BYPASSED (--allow-lane4)", stderr)
+
+    def test_base_requires_top_level_circuit_even_on_clean_diff(self):
+        self.write(LIB, "// mod circuit {}\nmod outside { mod circuit {} }\n")
+        base = self.commit()
+        for state in ("clean", "added"):
+            with self.subTest(state=state):
+                if state == "added":
+                    self.write(LIB, "mod circuit {}\n")
+                self.check(sys.executable, SCRIPTS / "check_lane4_lock.py", base,
+                           error="Lane 4 lock failed: no mod circuit in base " + LIB)
+
+    def test_solver_library_target(self):
+        manifest = "crates/zams-solve/Cargo.toml"
+        package = '[package]\nname = "zams-solve"\n'
+        self.write(manifest, package)
+        base = self.commit()
+        self.write(manifest, package + '[[test]]\npath = "tests/overlay.rs"\n')
+        self.lock(base)
+        self.write(manifest, package + '[lib]\npath = "src/lib.rs"\n')
+        self.lock(base)
+        for redirected in (package + "[lib]\npath = 'src/alternate.rs'\n",
+                           'lib.path = "src/alternate.rs"\n' + package):
+            with self.subTest(redirected=redirected):
+                self.write(manifest, redirected)
+                self.lock(base, manifest)
+        (self.repo / manifest).unlink()
+        self.lock(base, manifest)
+
+    def test_direct_edits_deletes_additions_and_override(self):
+        paths = [SOLVE + name for name in (
+            "circuit.rs", "window.rs", "integrate.rs", "checkpoint.rs", "tral.rs",
+            "dormancy.rs", "array_dormancy.rs", "driver_breaks.rs", "osdi.rs",
+            "noise.rs", "circuit_components.rs", "tral_checkpoint.rs", "sparse_lu.rs",
+            "sparse_lu_tests.rs", "sparse_lu/nested/lu.rs", "condense/deep/solver.rs",
+            "ccc/plan.rs", "osdi/mismatch.rs",
+        )] + ["crates/zams-osdi/Cargo.toml", "crates/zams-cli/src/sim/windows.rs"]
+        for path in paths:
+            self.write(path, "// original")
+        base = self.commit()
+        self.lock(base)
+        for path in paths:
+            self.write(path, "// changed")
+        (self.repo / paths[0]).unlink()
+        added = "crates/zams-osdi/tests/sample.dat"
+        self.write(added, "fixture")
+        self.git("add", added)
+        self.lock(base, *paths, added)
+        self.lock(base, allow=True)
+
+    def test_renames_in_both_directions_with_unusual_names(self):
+        old = SOLVE + "ccc/old\tfile.rs"
+        new = SOLVE + "ccc/new\nfile.rs"
+        self.write(old, "// outward")
+        self.write("unlocked file.rs", "// inward")
+        base = self.commit()
+        self.git("mv", old, "moved.rs")
+        self.git("mv", "unlocked file.rs", new)
+        self.assertEqual(self.git("diff", "--name-status", "-M", "-z", base).count("R100"), 2)
+        self.lock(base, old, new)
+
+    def test_recursive_module_path_and_include_closure(self):
+        self.write(LIB, '''
+            #[path = ""]
+            mod circuit {
+                pub(crate) mod /* ordinary module */ first;
+                #[path = /* override */ "custom/selected.rs"] pub mod other;
+                include!("circuit.rs");
+                mod inline { pub mod leaf; }
+            }
+        ''')
+        files = {
+            "first.rs": "mod nested;",
+            "first/nested/mod.rs": "pub(super) mod leaf;",
+            "first/nested/leaf.rs": "",
+            "custom/selected.rs": '#[path = "../linked.rs"] mod link;',
+            "linked.rs": 'include! { /* fragment */ r#"pieces/part.inc"# }',
+            "pieces/part.inc": 'include!("../linked.rs");',
+            "circuit.rs": "mod from_include;",
+            "from_include.rs": "",
+            "inline/leaf.rs": "",
+            "checkpoint.rs": '#[path="saved.rs"] mod saved;',
+            "saved.rs": "",
+        }
+        for name, body in files.items():
+            self.write(SOLVE + name, body)
+        base = self.commit()
+        for name, body in files.items():
+            self.write(SOLVE + name, body + "\n// edited")
+        self.lock(base, *(SOLVE + name for name in files))
+
+    def test_new_untracked_closure_member(self):
+        self.write(LIB, '#[path = ""] mod circuit { mod extra; }')
+        base = self.commit()
+        self.write(SOLVE + "extra.rs", "fn extra() {}")
+        self.lock(base, SOLVE + "extra.rs")
+
+    def test_removed_and_added_edges_in_circuit_block(self):
+        self.write(LIB, "mod circuit { mod old; }\n")
+        old, new = SOLVE + "circuit/old.rs", SOLVE + "circuit/new.rs"
+        self.write(old, "// preserved")
+        base = self.commit()
+        self.git("mv", old, new)
+        self.write(LIB, "mod circuit { mod new; }\n")
+        self.commit("Move module")
+        self.lock(base, LIB, old, new)
+
+    def test_circuit_block_only(self):
+        self.write(LIB, "mod circuit { fn f() {} }")
+        base = self.commit()
+        self.write(LIB, "mod circuit { fn added() {} }")
+        self.lock(base, LIB)
+
+    def test_clean_diff_outside_circuit(self):
+        lib = '''
+            pub mod outside;
+            #[path = ""]
+            mod circuit {
+                // mod commented;
+                /* /* nested */ include!("ignored.rs"); */
+                const TEXT: &str = r#"} mod decoy; {"#;
+                fn nested() { if true {} }
+                pub mod member;
+            }
+            mod after;
+        '''
+        self.write(LIB, lib)
+        self.write(SOLVE + "member.rs", "")
+        base = self.commit()
+        self.write(LIB, lib + "\npub mod extra;\n")
+        for name in ("outside", "commented", "ignored", "decoy", "after", "extra",
+                     "osdi_adjoint", "passive/noise", "nested/sparse_lu"):
+            self.write(SOLVE + name + ".rs", "// unrelated")
+        self.write("crates/zams-osdi-extra/src/lib.rs", "")
+        self.write("crates/zams-cli/src/sim/other.rs", "")
+        self.git("add", "-A")
+        self.lock(base)
+        self.write(SOLVE + "member.rs", "// protected")
+        self.lock(base, SOLVE + "member.rs")
+
+
+if __name__ == "__main__":
+    unittest.main()

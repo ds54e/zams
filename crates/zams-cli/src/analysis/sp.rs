@@ -3,7 +3,7 @@ use super::{circuit, lti::prepare_sweep, Backend, Flags, LoadedDeck, Result, Tab
 use crate::front::located_at;
 use crate::scaled::{scale, Scaled};
 use crate::wave::raw::{self, Sample};
-use zams_solve::{Complex64 as Z, PortPoint, Source};
+use zams_solve::{Complex64 as Z, PortPoint};
 
 pub(super) const HELP: &str = "Sweep differential power-wave ports at the deck's DC bias.
   --p1db or --ip3 F2 selects a large-signal power sweep (see zams rf --help).
@@ -12,6 +12,14 @@ pub(super) const HELP: &str = "Sweep differential power-wave ports at the deck's
   P1 (p n) port num=1 r=50 dc=0       Spectre port
   analysis sp start=1M stop=1G dec=5  Spectre frequency sweep
   --start HZ [--stop HZ --points N --scale lin|log]  Override the card
+  --sens               Report complex Sij (output i, input j), magnitude and their
+                       adjoint derivatives for flattened R, C, L, MOS1 W/L and other
+                       supported parameters. Port impedances and biases stay fixed.
+  --top-k N            With --sens, limit each entry and frequency to N parameters
+                       ranked by absolute d|Sij|/dp in SI units. At zero magnitude
+                       this derivative is null (empty in CSV) and rank uses |dSij/dp|.
+                       Omit mixed mode, Touchstone and RAW output. Use --format json
+                       for all rows. --json records one solver worker per frequency.
   --mixed-mode          Include differential/common waves for adjacent pairs in port order
   --touchstone FILE.sNp               Write network data for a single deck point
   --touchstone-format RI|MA|DB        Rectangular (default), magnitude or dB with degrees
@@ -257,7 +265,9 @@ fn covariance_determinant(p: &PortPoint) -> Scaled {
 
 // A unit Norton test current drives each input in turn. The named AC drive
 // suppresses all deck AC phasors and needs no noise models or noise adjoints.
+#[cfg(test)]
 fn scattering(deck: &LoadedDeck, grid: &[f64], workers: usize) -> Result<Vec<PortPoint>> {
+    use zams_solve::Source;
     let mut builder = deck.builder()?;
     let mut ports = Vec::new();
     for (i, port) in deck.rf.analyzed_ports().iter().enumerate() {
@@ -325,6 +335,72 @@ pub(super) fn two_port_sweep(
         .map_err(crate::outcome::execution)
 }
 
+fn entry_name(i: usize, j: usize, ports: usize) -> String {
+    let separator = if ports > 9 { "_" } else { "" };
+    format!("s{i}{separator}{j}")
+}
+
+fn sensitivities(deck: &LoadedDeck, grid: &[f64], workers: usize, table: &mut Table) -> Result<()> {
+    if deck.rf.mixed_mode {
+        return Err("sp --sens does not support a mixed-mode sweep".into());
+    }
+    let c = circuit(deck)?;
+    deck.resistances(&c)?.check_implicit_dc(&c)?;
+    let sweep = c
+        .sparam_adjoint(grid, workers, &Backend::Auto)
+        .map_err(crate::outcome::execution)?;
+    let labels = table.rf_parameter_fields(deck, &sweep.parameters)?;
+    table.columns(
+        [
+            "frequency_hz",
+            "entry",
+            "s_re",
+            "s_im",
+            "s_mag",
+            "rank",
+            "parameter",
+            "nominal",
+            "d_s_re",
+            "d_s_im",
+            "d_s_mag",
+        ]
+        .map(String::from),
+    )?;
+    for point in sweep.points {
+        let hz = point.frequency_hz;
+        for (i, row) in point.s.iter().enumerate() {
+            for (j, &s) in row.iter().enumerate() {
+                let entry = super::hb::quoted(&entry_name(i + 1, j + 1, point.s.len()), table.json);
+                let mag = s.abs();
+                if !mag.is_finite() {
+                    return Err(format!("non-finite S magnitude at {hz} Hz").into());
+                }
+                // Project dS onto the unit phasor. Normalizing first avoids
+                // squaring a tiny response or dividing by zero at a null.
+                let unit = (mag != 0.).then(|| Z::new(s.re / mag, s.im / mag));
+                let rows = labels
+                    .iter()
+                    .zip(&point.derivatives[i][j])
+                    .map(|(label, &ds)| {
+                        let dm = unit.map(|u| u.re.mul_add(ds.re, u.im * ds.im));
+                        (label, ds, dm)
+                    });
+                let ranked = table.contributors(rows, |(_, ds, dm)| dm.unwrap_or_else(|| ds.abs()));
+                for (rank, (label, ds, dm)) in ranked.enumerate() {
+                    if dm.is_some_and(|v| !v.is_finite()) {
+                        return Err(format!("non-finite S magnitude derivative at {hz} Hz").into());
+                    }
+                    table.screening_row(
+                        format_args!("{hz},{entry},{},{},{mag},{},{label}", s.re, s.im, rank + 1),
+                        [Some(ds.re), Some(ds.im), dm],
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn run(
     deck: &LoadedDeck,
     flags: &Flags,
@@ -350,6 +426,9 @@ pub(super) fn run(
             format!("SP noise requires exactly two analyzed RF ports, got {n}"),
         )
         .into());
+    }
+    if flags.contains_key("--sens") {
+        return sensitivities(deck, &grid, workers, table);
     }
     let mixed = deck.rf.mixed_mode || flags.contains_key("--mixed-mode");
     let (pairs, unpaired) = ports.as_chunks::<2>();
@@ -377,7 +456,12 @@ pub(super) fn run(
             .into_iter()
             .unzip()
     } else {
-        (scattering(deck, &grid, workers)?, Vec::new())
+        let c = circuit(deck)?;
+        deck.resistances(&c)?.check_implicit_dc(&c)?;
+        let points = c
+            .port_sweep_scattering(&grid, workers, &Backend::Auto)
+            .map_err(crate::outcome::execution)?;
+        (points, Vec::new())
     };
     if points.len() != grid.len() {
         return Err("incomplete SP frequency sweep".into());
@@ -385,11 +469,7 @@ pub(super) fn run(
     let mut columns = vec!["frequency_hz".to_owned()];
     for i in 1..=n {
         for j in 1..=n {
-            let name = if n > 9 {
-                format!("s{i}_{j}")
-            } else {
-                format!("s{i}{j}")
-            };
+            let name = entry_name(i, j, n);
             columns.extend([format!("{name}_re"), format!("{name}_im")]);
         }
     }
@@ -486,6 +566,35 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multiport_matches_independent_ac_drives() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("ports.sp");
+        let network = "ports\nIac a 0 ac 42\nRa a b 41\nRb b c 89\nRc c d 17\nRd d 0 57\nC1 a d 1p";
+        let ports = ["P1 a 0 z0=37", "P2 b 0", "P3 c 0 z0=75", "P4 d 0"];
+        let flags = Flags::new();
+        for n in [1, 3, 4] {
+            let list = ports[..n].join("\n");
+            std::fs::write(&path, format!("{network}\n{list}\n.sp lin 3 1meg 3meg"))?;
+            let deck = crate::deck::load_deck(&path, &flags)?;
+            let mut table = Table {
+                waveform_rows: Some(Vec::new()),
+                ..Table::default()
+            };
+            run(&deck, &flags, &mut table, 4)?;
+            let mut values = table.waveform_rows.unwrap().into_iter().map(Option::unwrap);
+            for p in scattering(&deck, &[1e6, 2e6, 3e6], 4)? {
+                assert_eq!(values.next(), Some(p.frequency_hz));
+                for s in p.s.into_iter().flatten() {
+                    let actual = Z::new(values.next().unwrap(), values.next().unwrap());
+                    assert!((actual - s).abs() <= 1e-12 * s.abs().max(1.));
+                }
+            }
+            assert_eq!(values.next(), None);
+        }
+        Ok(())
+    }
 
     fn noise(p: &PortPoint, z0: f64) -> [f64; 5] {
         super::noise(p, z0, complement(p.s[0][0]))

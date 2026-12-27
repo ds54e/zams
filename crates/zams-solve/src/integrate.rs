@@ -479,6 +479,9 @@ pub struct Stats {
     pub limited_nr: crate::LimitedNrTelemetry,
     pub failures: crate::FailureHistory,
     pub accepted: u64,
+    /// Accepted steps ending at a noise cell boundary since initialization
+    /// or disk restart. This diagnostic is not persisted to disk.
+    pub cell_limited_steps: u64,
     pub rejected: u64,
     pub lte_rejected: u64,
     pub rejection_reasons: RejectionReasons,
@@ -2758,6 +2761,13 @@ impl Simulator {
     pub fn passive_channel_energy(&self, id: crate::passive::ChannelId) -> f64 {
         self.circuit.channels[id.0].supplied_energy()
     }
+    pub(crate) fn has_latent_tral_anchor(&self) -> bool {
+        self.accepted
+            .tral
+            .as_ref()
+            .is_some_and(|image| image.anchors.iter().flatten().any(|a| a.step < image.step))
+    }
+
     pub(crate) fn active_tral_rows(&self) -> Vec<Node> {
         self.accepted
             .tral
@@ -7750,6 +7760,11 @@ impl Simulator {
             // right limit for a jump and publish the post-accept snapshot.
             let endpoint = post.as_mut().map_or(&mut sample, |(accepted, _)| accepted);
             endpoint.circuit.native_accept(end, &mut endpoint.native)?;
+            endpoint.circuit.accept_dormancy(
+                &self.x,
+                &endpoint.x,
+                endpoint.truncation.as_deref(),
+            )?;
             fallbacks.accept();
             let native_corner = endpoint.circuit.native_events()
                 && endpoint
@@ -8033,6 +8048,7 @@ impl Simulator {
                 self.controller.next_h = floor;
             }
             if end == cell_end {
+                self.stats.cell_limited_steps += 1;
                 self.controller.freeze_next_cell = true;
                 self.controller
                     .cut_history(self.config.method == Method::Trapezoidal);

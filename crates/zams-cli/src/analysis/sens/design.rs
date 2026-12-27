@@ -1,5 +1,8 @@
 //! Differentiate SPICE top-level parameters. Card differences require elaboration
 //! only. A missing column invalidates the entire pullback for that variable.
+#[path = "netlist.rs"]
+pub(crate) mod netlist;
+
 use super::*;
 use crate::{deck::load_single_deck, expr::scalar, quoted};
 use std::io::Write as _;
@@ -59,7 +62,15 @@ impl Request<'_> {
         }
         // Select the same source clauses as the corresponding standalone
         // analysis on every load, including overrides and stencil points.
-        let mut deck = load_single_deck(self.path, &flags, false, Some(self.analysis))?;
+        let mut deck = if flags.contains_key("--emit-ngspice") {
+            let (cards, parasitics) =
+                crate::deck::load_inputs(self.path, &flags, false, Some("tran"))?;
+            let plan = crate::deck::DeckPlan::new(&cards, &flags, parasitics)?;
+            validate_export(&cards, plan.template.point_count())?;
+            plan.point(0, &plan.models)?
+        } else {
+            load_single_deck(self.path, &flags, false, Some(self.analysis))?
+        };
         // The card stencil differentiates the already scaled R arguments.
         // Keep the solver axes in those same effective ohms. Ordinary sens
         // restores nominal ohms here and includes the scale in its derivative.
@@ -500,6 +511,19 @@ impl Request<'_> {
         x: f64,
         work: &mut Work,
     ) -> Result<Option<Column>> {
+        self.stencil_with(deck, name, x, work, |_| {})
+    }
+
+    // A caller that binds scalar measurements separately can check them
+    // per readout before comparing the circuit cards on each eligible side.
+    fn stencil_with(
+        &self,
+        deck: &LoadedDeck,
+        name: &str,
+        x: f64,
+        work: &mut Work,
+        mut prepare_side: impl FnMut(&mut LoadedDeck),
+    ) -> Result<Option<Column>> {
         let start = Instant::now();
         let h = step(x);
         let mut sides = Vec::new();
@@ -507,6 +531,8 @@ impl Request<'_> {
             work.stencil += 1;
             if let Ok(other) = self.load(Some((name, y))) {
                 if same_cell(deck, &other) {
+                    let mut other = other;
+                    prepare_side(&mut other);
                     sides.push((y, other))
                 }
             }
@@ -614,6 +640,8 @@ pub(crate) fn run(mut args: Vec<String>) -> Result<()> {
         args,
         &[
             "--design",
+            "--top-k",
+            "--emit-ngspice",
             "--netlist",
             "--analysis",
             "--start",
@@ -669,6 +697,19 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
         probes: Vec::new(),
     };
     let values_only = flags.contains_key("--values");
+    let emit_dir = flags.get("--emit-ngspice");
+    let screening = emit_dir.is_some() || flags.contains_key("--top-k");
+    if screening && (req.analysis != "tran" || values_only) {
+        return Err("design screening requires --analysis tran without --values".into());
+    }
+    let limit = if flags.contains_key("--top-k") {
+        usize::try_from(super::super::count(flags, "--top-k")?)?
+    } else {
+        usize::MAX
+    };
+    if emit_dir.is_some() {
+        emit::validate_flags(flags)?;
+    }
     if flags.contains_key("--source") && !matches!(req.analysis, "ac" | "noise") {
         return Err("--source requires --analysis ac or noise for design sensitivity".into());
     }
@@ -696,6 +737,14 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
     };
     req.probes = probe.split(';').map(str::trim).collect();
     super::super::distinct_probes(flags, &req.probes)?;
+    if screening && (req.probes.len() != 1 || deck.uic || !deck.ic.is_empty()) {
+        return Err(
+            "design screening requires a single transient probe and DC initialization".into(),
+        );
+    }
+    let export = emit_dir
+        .map(|dir| emit::voltage_node(probe).map(|node| (dir, node)))
+        .transpose()?;
     work.nanos[0] = start.elapsed().as_nanos();
     // Only the requested design point is subject to deck limits. Perturbed
     // points are internal to the derivative calculation.
@@ -736,11 +785,19 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
         };
         if let Some(d) = &map {
             keys.extend(d.keys().cloned())
+        } else if screening {
+            return Err(format!("design screening requires an adjoint axis for {name}").into());
         }
         variables.push((name, x, map));
     }
     let mut reason = String::new();
-    let metrics = if keys.is_empty() {
+    let metrics = if screening {
+        // A screen must never silently use the design path's per-variable FD fallback.
+        if keys.is_empty() {
+            return Err("no supported transient design parameters".into());
+        }
+        req.solve(&deck, Some(&keys), work)?
+    } else if keys.is_empty() {
         req.solve(&deck, None, work)?
     } else {
         req.solve(&deck, Some(&keys), work).or_else(|e| {
@@ -749,6 +806,14 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
         })?
     };
     let mut columns = Vec::new();
+    let mut ranked = Vec::new();
+    let column = |key: &str, x: f64, mode: &str, g: &[f64]| {
+        format!(
+            r#"{{"name":{},"value":{x},"method":"{mode}","derivatives":[{}]}}"#,
+            quoted(key),
+            numbers(g.iter().copied())
+        )
+    };
     for (key, x, map) in variables {
         let gradient = map.and_then(|m| {
             metrics
@@ -764,16 +829,33 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
         let (mode, g) = match gradient {
             _ if values_only => ("values", vec![]),
             Some(g) => ("adjoint", g),
+            None if screening => return Err(format!("missing adjoint for {key}").into()),
             None => req.fallback(&key, x, &deck, &metrics, work)?,
         };
         if !g.iter().all(|d| d.is_finite()) {
             return Err(format!("nonfinite derivative {key}").into());
         }
-        columns.push(format!(
-            r#"{{"name":{},"value":{x},"method":"{mode}","derivatives":[{}]}}"#,
-            quoted(&key),
-            numbers(g)
-        ));
+        if screening {
+            let &[derivative] = g.as_slice() else {
+                return Err(format!("expected one transient derivative for {key}").into());
+            };
+            ranked.push(Contribution {
+                name: key,
+                nominal: x,
+                derivative,
+            });
+        } else {
+            columns.push(column(&key, x, mode, &g));
+        }
+    }
+    if screening {
+        rank(&mut ranked)?;
+        columns.extend(
+            ranked
+                .iter()
+                .take(limit)
+                .map(|p| column(&p.name, p.nominal, "adjoint", &[p.derivative])),
+        );
     }
     let bins = deck
         .selected_cells
@@ -833,6 +915,24 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
         Status::Unknown,
         &payload,
     )?;
+    if let Some((dir, node)) = export {
+        // Re-elaborate the changed cards only. A shared parameter can change
+        // several stamps and must move all of them together in each deck.
+        let axes = emit::Axes::Design {
+            adjoints: work.reverse,
+            rebind: &|key, x| {
+                let other = req.load(Some((key, x)))?;
+                if !same_cell(&deck, &other) || difference(&deck, &other, 1.).is_none() {
+                    return Err(format!(
+                        "--emit-ngspice cannot isolate the design change for {key}"
+                    )
+                    .into());
+                }
+                Ok(other)
+            },
+        };
+        emit::write(dir, &deck, &node, &ranked, axes)?;
+    }
     writeln!(crate::outcome::stdout(), "{report}")?;
     Ok(())
 }

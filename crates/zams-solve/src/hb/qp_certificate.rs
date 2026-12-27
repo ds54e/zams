@@ -1,7 +1,9 @@
 use super::{
-    Circuit, HbInputDiagnostic as Diagnostic, QpHarmonicBalance, QpLattice, QpOptions, Torus, Z,
+    worst_residual, Circuit, HbInputDiagnostic as Diagnostic, QpHarmonicBalance, QpLattice,
+    QpOptions, Torus, Z,
 };
-use crate::{Node, Result, GROUND};
+use crate::iip3_adjoint::{check_residual, Metrics, QpIip3Report};
+use crate::{Node, Result, Source, GROUND};
 use std::sync::{Arc, Weak};
 
 /// Immutable solution of the original lattice, checked against independent
@@ -12,6 +14,8 @@ pub struct CertifiedQp {
     channels: Weak<[crate::passive::Channel]>,
     orbit: QpHarmonicBalance,
     im3: Option<[f64; 2]>,
+    im3_drift_db: [f64; 2],
+    residual_inf: f64,
 }
 
 impl CertifiedQp {
@@ -49,18 +53,20 @@ impl CertifiedQp {
     }
 }
 
-fn products(orbit: &QpHarmonicBalance, (p, n): (Node, Node)) -> Result<[f64; 2]> {
-    let amplitude = |(a, b)| {
-        let at = |node| {
-            if node == GROUND {
-                Some(Z::default())
-            } else {
-                orbit.coefficient(a, b, node)
-            }
-        };
-        Some((at(p)? - at(n)?).abs())
+fn magnitude(orbit: &QpHarmonicBalance, (p, n): (Node, Node), (a, b): (i32, i32)) -> Option<f64> {
+    let at = |node| {
+        if node == GROUND {
+            Some(Z::default())
+        } else {
+            orbit.coefficient(a, b, node)
+        }
     };
-    let [a, b, x, y] = [(1, 0), (0, 1), (2, -1), (-1, 2)].map(|k| amplitude(k).unwrap_or_default());
+    Some((at(p)? - at(n)?).abs())
+}
+
+fn products(orbit: &QpHarmonicBalance, probe: (Node, Node)) -> Result<[f64; 2]> {
+    let [a, b, x, y] =
+        [(1, 0), (0, 1), (2, -1), (-1, 2)].map(|k| magnitude(orbit, probe, k).unwrap_or_default());
     let floor = a.max(b) * 1e-12;
     if [a, b, x, y].iter().any(|v| !v.is_finite() || *v <= floor) {
         return Err(Diagnostic::UnresolvedIm3
@@ -86,7 +92,7 @@ impl Circuit {
     /// Certify an orbit for conversion noise, including the zero-second-tone
     /// limit where there can be no IM3 claim.
     pub fn certify_qp(&self, f1: f64, f2: f64, lattice: QpLattice) -> Result<CertifiedQp> {
-        self.refine_qp([f1, f2], lattice, None)
+        self.refine_qp([f1, f2], lattice, None, 1)
     }
 
     /// Require both IM3 products to be resolved and stable to 0.1 dB.
@@ -97,7 +103,7 @@ impl Circuit {
         lattice: QpLattice,
         probe: impl Into<(Node, Node)>,
     ) -> Result<CertifiedQp> {
-        self.refine_qp([f1, f2], lattice, Some(probe.into()))
+        self.refine_qp([f1, f2], lattice, Some(probe.into()), 1)
     }
 
     fn refine_qp(
@@ -105,6 +111,7 @@ impl Circuit {
         hz: [f64; 2],
         lattice: QpLattice,
         probe: Option<(Node, Node)>,
+        grid_workers: usize,
     ) -> Result<CertifiedQp> {
         let [f1, f2] = hz;
         if let Some(control) = self.hb_transient_control {
@@ -142,10 +149,38 @@ impl Circuit {
             grid.refined = true;
             plans.push((shape, grid, workers));
         }
-        let mut solves = plans
-            .into_iter()
-            .map(|(shape, grid, workers)| self.solve_on_grid(hz, shape, grid, workers));
-        let orbit = solves.next().unwrap()?;
+        // IMD3 distributes whole grids. Each solve creates its own biased
+        // worker. Fall back to streaming if concurrent grids could exceed
+        // the shared memory budget. Consume errors in verification order.
+        let lanes = grid_workers.clamp(1, plans.len());
+        let per_lane = QpOptions {
+            max_bytes: options.max_bytes / lanes,
+            ..options
+        };
+        let mut completed = Vec::new();
+        if lanes > 1
+            && plans
+                .iter()
+                .all(|(shape, grid, _)| per_lane.check_size(self, *shape, grid.size, true).is_ok())
+        {
+            completed = crate::BranchPool::map_sweep(
+                plans.len(),
+                lanes,
+                || Ok(()),
+                |_, i| {
+                    let (shape, grid, workers) = &plans[i];
+                    Ok(self.solve_on_grid(hz, *shape, grid.clone(), *workers))
+                },
+            )?;
+            plans.clear();
+        }
+        let mut solves = completed.into_iter().chain(
+            plans
+                .into_iter()
+                .map(|(shape, grid, workers)| self.solve_on_grid(hz, shape, grid, workers)),
+        );
+        let (orbit, mut residual_inf) = solves.next().unwrap()?;
+        let mut im3_drift_db = [0_f64; 2];
         // Only the original lattice supplies the reported products. The
         // other solves measure truncation error. Noise has its own strict gate.
         if probe.is_some() {
@@ -153,10 +188,12 @@ impl Circuit {
         }
         let im3 = probe.map(|p| products(&orbit, p)).transpose()?;
         for other in solves {
-            let other = other?;
+            let (other, residual) = other?;
+            residual_inf = worst_residual(residual_inf, residual);
             if let (Some(probe), Some(base)) = (probe, im3) {
                 for (i, (a, b)) in base.into_iter().zip(products(&other, probe)?).enumerate() {
                     let drift = 20. * (a.log10() - b.log10()).abs();
+                    im3_drift_db[i] = im3_drift_db[i].max(drift);
                     if drift > 0.1 {
                         return Err(Diagnostic::Im3Drift.error(format!(
                             "QP IM3 side {} drift {drift} dB exceeds 0.1 dB",
@@ -188,6 +225,189 @@ impl Circuit {
             channels: Arc::downgrade(&self.channels),
             orbit,
             im3,
+            im3_drift_db,
+            residual_inf,
         })
     }
+
+    /// Two equal open-circuit SIN voltage peaks drive the assembled circuit.
+    /// The reference impedances in ohms only define power readouts. Keep the
+    /// complete network and both DC offsets when muting the higher tone.
+    /// The circuit's worker budget is split across independent grids.
+    pub fn hb_imd3(
+        &self,
+        mut hz: [f64; 2],
+        mut lattice: QpLattice,
+        probe: (Node, Node),
+        source_ohm: f64,
+        load_ohm: f64,
+    ) -> Result<QpIip3Report> {
+        if hz[0] > hz[1] {
+            hz.swap(0, 1);
+            if let QpLattice::Box { k1_max, k2_max } = &mut lattice {
+                std::mem::swap(k1_max, k2_max);
+            }
+        }
+        let [lo, hi] = hz;
+        if !lo.is_finite() || !hi.is_finite() || lo <= 0. || lo == hi || hi >= 2. * lo {
+            return Err(Diagnostic::InvalidFrequency
+                .error("IMD3 requires distinct positive tones with a positive lower product"));
+        }
+        if match lattice {
+            QpLattice::Diamond { order } => order < 3,
+            QpLattice::Box { k1_max, k2_max } => k1_max.min(k2_max) < 2,
+        } {
+            return Err(Diagnostic::InvalidHarmonics
+                .error("IMD3 requires diamond order >= 3 or both box limits >= 2"));
+        }
+        if [source_ohm, load_ohm]
+            .iter()
+            .any(|r| !r.is_finite() || *r <= 0.)
+        {
+            return Err(crate::error(
+                "IMD3 requires positive finite reference impedances",
+            ));
+        }
+        if probe.0 == probe.1
+            || [probe.0, probe.1]
+                .iter()
+                .any(|&node| node != GROUND && self.core.current_rows.get(node.0) != Some(&false))
+        {
+            return Err(crate::error(
+                "IMD3 requires a differential or single-ended voltage",
+            ));
+        }
+
+        let grid_workers = self.workspace.lock().unwrap().workers;
+        let driven = self.worker_clone()?;
+        driven.set_osdi_workers(1);
+        let (open_peak, quiet) = driven.imd3_drive(hz)?;
+        let cert = driven.refine_qp(hz, lattice, Some(probe), grid_workers)?;
+        let residual_inf = check_residual(cert.residual_inf)?;
+        let [x, y] = cert.im3()?;
+        let [first, second, difference] = [(1, 0), (0, 1), (1, -1)]
+            .map(|key| magnitude(&cert.orbit, probe, key).unwrap_or_default());
+        // Thevenin available input power is Vopen²/(8 Rs). Each normalized
+        // AC coefficient is half the peak across the output reference.
+        let metrics = Metrics::from_peaks(
+            [first, second, x, y].map(|v| 2. * v),
+            residual_inf,
+            0.5 * open_peak,
+            source_ohm,
+            load_ohm,
+        )?;
+        // Muting a tone changes the orbit. Require the single-tone solver's
+        // own Floquet check even though driven_qp accepted the full drive.
+        let unblocked = quiet.harmonic_balance(lo, lattice.orders()[0].max(3))?;
+        let at = |node: Node| {
+            if node == GROUND {
+                Z::default()
+            } else {
+                unblocked.harmonics[1][node.0]
+            }
+        };
+        let reference = (at(probe.0) - at(probe.1)).abs();
+        let floor = 1e-12 * first.max(second);
+        if !reference.is_finite() || reference <= floor {
+            return Err(Diagnostic::UnresolvedIm3.error("unresolved unblocked IMD3 carrier"));
+        }
+        let dbc = |v: f64| 20. * (v.log10() - first.log10());
+        Ok(QpIip3Report {
+            orbit: cert.orbit,
+            unblocked,
+            metrics,
+            residual_inf,
+            im3_drift_db: cert.im3_drift_db,
+            im2_diff_dbc: (difference > floor).then(|| dbc(difference)),
+            blocker_gain_db: -dbc(reference),
+        })
+    }
+
+    fn imd3_drive(&self, hz: [f64; 2]) -> Result<(f64, Circuit)> {
+        let invalid_drive = || {
+            Diagnostic::ToneCount.error(
+                "IMD3 requires one active SIN voltage source per tone with equal peak amplitudes",
+            )
+        };
+        let mut peaks = [0.; 2];
+        let mut quiet = self.worker_clone()?;
+        for (index, (p, n, source)) in self.core.sources.iter().enumerate() {
+            let w = match source {
+                Source::Dc(_) => continue,
+                Source::Analytic(w) => w,
+                _ => return Err(invalid_drive()),
+            };
+            let (axis, bias, amplitude) = w.hb_tone(&hz).map_err(|_| invalid_drive())?;
+            if amplitude == Z::default() {
+                continue;
+            }
+            if *n != GROUND || *p == GROUND || !self.source_branch(p.0) || peaks[axis] != 0. {
+                return Err(invalid_drive());
+            }
+            peaks[axis] = 2. * amplitude.abs();
+            if axis == 1 {
+                quiet.edit_sources()[index].2 = Source::Dc(bias);
+            }
+        }
+        let [a, b] = peaks;
+        if a == 0. || b == 0. || (a - b).abs() > 64. * f64::EPSILON * a.max(b) {
+            return Err(invalid_drive());
+        }
+
+        Ok((a, quiet))
+    }
+}
+
+#[test]
+fn non_finite_residual_survives_bins_and_refinements() {
+    let finite = [1e-14, 3e-14, 2e-14].into_iter().fold(0., worst_residual);
+    assert_eq!(check_residual(finite).unwrap(), 3e-14);
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let grid = [finite, bad, finite].into_iter().fold(0., worst_residual);
+        assert!(grid.is_nan());
+        for grids in [[grid, finite], [finite, grid]] {
+            let worst = grids.into_iter().fold(0., worst_residual);
+            assert!(worst.is_nan());
+            assert!(check_residual(worst).is_err());
+        }
+    }
+}
+
+#[test]
+fn imd3_workers_reject_transient_controls_with_both_and_one_tone() -> Result<()> {
+    let hz = [1e6, 1.01e6];
+    let mut builder = crate::CircuitBuilder::new();
+    let [lo, input] = ["lo", "in"].map(|name| builder.node(name));
+    for ((p, n), f) in [(lo, GROUND), (input, lo)].into_iter().zip(hz) {
+        let wave = crate::AnalyticWaveform::parse("sin", &[0., 0.01, f], 1e-9, 1.)?;
+        builder.voltage(p, n, Source::Analytic(wave));
+    }
+    builder.resistor(input, GROUND, 50.);
+    let mut circuit = builder.build()?;
+    circuit.hb_transient_control = Some("transient noise");
+    let err = circuit
+        .hb_imd3(
+            hz,
+            QpLattice::Diamond { order: 3 },
+            (input, GROUND),
+            50.,
+            50.,
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("QP HB does not support transient noise"),
+        "{err}"
+    );
+
+    // The full-drive rejection above stops before the blocker solve.
+    let driven = circuit.worker_clone()?;
+    let (_, quiet) = driven.imd3_drive(hz)?;
+    let err = quiet.harmonic_balance(hz[0], 3).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("harmonic balance does not support transient noise"),
+        "{err}"
+    );
+    Ok(())
 }

@@ -2,6 +2,8 @@
 //! Both branch currents of a two-port point into the line.
 #[path = "tline/checkpoint.rs"]
 mod checkpoint;
+#[path = "tline/sensitivity.rs"]
+mod sensitivity;
 #[path = "tline/window.rs"]
 mod window;
 use super::*;
@@ -21,7 +23,9 @@ pub struct Tline {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Line {
+    // The branch currents sum all parallel copies, so spec.z0 is Z0 / copies.
     pub spec: Tline,
+    pub copies: f64,
     internal: bool,
     pub currents: [Node; 2],
 }
@@ -71,6 +75,11 @@ impl CircuitBuilder {
 
     /// Connect a differential lossless line and return its two port-current unknowns.
     pub fn tline(&mut self, spec: Tline) -> Result<[Node; 2]> {
+        self.tline_with_copies(spec, 1.)
+    }
+
+    pub(crate) fn tline_with_copies(&mut self, mut spec: Tline, copies: f64) -> Result<[Node; 2]> {
+        spec.z0 /= copies;
         let Tline {
             p1,
             n1,
@@ -101,6 +110,7 @@ impl CircuitBuilder {
         }
         self.tlines.push(Line {
             spec,
+            copies,
             currents,
             internal: false,
         });
@@ -147,6 +157,30 @@ impl Line {
             let (p, n) = self.ports()[k];
             voltage(x, p) - voltage(x, n) + self.spec.z0 * x[self.currents[k].0]
         })
+    }
+
+    // Contract -h^T dF for V_k - Z0 I_k - exp(-jω TD)(V_j + Z0 I_j).
+    // Match the phase evaluation order in the forward frequency sweep.
+    pub(super) fn ac_partials(
+        &self,
+        hz: f64,
+        x: &[crate::Complex64],
+        h: &[crate::Complex64],
+    ) -> [crate::Complex64; 2] {
+        use crate::Complex64 as Z;
+        use std::f64::consts::TAU;
+        let (sin, cos) = (-(hz * self.spec.td) * TAU).sin_cos();
+        let phase = Z::new(cos, sin);
+        let mut dz = Z::default();
+        let mut dt = Z::default();
+        for k in 0..2 {
+            let row = self.currents[k].0;
+            let other = x[self.currents[1 - k].0];
+            let wave = sens::difference(x, self.ports()[1 - k]) + other * self.spec.z0;
+            dz += h[row] * (x[row] + phase * other);
+            dt += h[row] * (phase * wave) * Z::new(0., -hz) * TAU;
+        }
+        [Z::new(dz.re / self.copies, dz.im / self.copies), dt]
     }
 }
 
@@ -665,6 +699,8 @@ mod tests {
         for (args, reason) in [
             ("Z0=0 TD=1n", "TLINE-Z0"),
             ("Z0=50 TD=-1n", "TLINE-TD"),
+            ("Z0=50 TD=1n m=0", "instance multiplier"),
+            ("Z0=50 TD=1n m=2 m=3", "repeated Tline parameter m"),
             ("Z0=50 TD=1e999", "td=1e999"),
             ("Z0=50 NL=1e200 F=1e-200", "TLINE-TD"),
         ] {

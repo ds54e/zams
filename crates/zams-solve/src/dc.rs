@@ -1910,7 +1910,9 @@ impl Circuit {
                             run(&worker, next + offset, &stops[offset], start, terms).map(
                                 |(root, steps)| {
                                     let w = worker.workspace.lock().unwrap();
-                                    (root, steps, w.dc_stats.iterations, w.lu_calls)
+                                    let (factors, refactors) = w.lu_calls;
+                                    let calls = (factors, refactors, w.other_factorizations);
+                                    (root, steps, w.dc_stats.iterations, calls)
                                 },
                             )
                         });
@@ -1960,7 +1962,7 @@ impl Circuit {
                                         root,
                                         steps,
                                         0,
-                                        (0, 0),
+                                        (0, 0, 0),
                                     ))
                                 }
                                 Err(e) if is_fatal_osdi_error(&e) => return Err(e),
@@ -1976,7 +1978,8 @@ impl Circuit {
                             trace.attempts.push(item);
                         }
                     }
-                    if let Some((root, steps, iterations, (factors, refactors))) = candidate {
+                    if let Some((root, steps, iterations, (factors, refactors, other))) = candidate
+                    {
                         let mut w = self.workspace.lock().unwrap();
                         w.dc_stats.steps = steps;
                         w.dc_stats.stage = index % 5 + 1;
@@ -1986,6 +1989,7 @@ impl Circuit {
                         // caller's workspace has already counted its work.
                         w.lu_calls.0 += factors;
                         w.lu_calls.1 += refactors;
+                        w.other_factorizations += other;
                         return Ok(root);
                     }
                 }

@@ -124,6 +124,12 @@ impl Models {
                 "tc1r" if resistor => "tc1",
                 "tc2r" if resistor => "tc2",
                 "r" if resistor => "r",
+                "noisy" if resistor => {
+                    let value = scope.value(&expr, instance_key.named("noisy"))?;
+                    binary_flag(value)?;
+                    model.insert("isnoisy".into(), value);
+                    continue;
+                }
                 k @ ("l" | "w" | "scale" | "m" | "tc1" | "tc2") => k,
                 _ => {
                     return Err(format!(

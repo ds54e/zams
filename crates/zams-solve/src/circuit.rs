@@ -14,9 +14,10 @@ pub use hb::{
     EnvelopeWork, GcroDr, GcroError, HarmonicBalance, HbAdjoint, HbCrossNoisePoint,
     HbFrequencyNoise, HbInputDiagnostic, HbKrylov, HbMismatch, HbMismatchParameter,
     HbMismatchPoint, HbNewtonDiagnostic, HbNewtonFailure, HbNoisePart, HbNoisePoint, HbPacPlan,
-    HbPacStats, HbPhaseNoisePoint, HbPowerPoint, HbPowerSweepConfig, HbPowerSweepReport, HbSpBand,
-    HbSpFullPoint, HbSpPlan, HbSpPoint, HotPortPoint, KrylovWork, LoadPullPoint, QpHarmonicBalance,
-    QpLattice, QpOptions, ResonatorPoint, ResonatorReport,
+    HbPacStats, HbPhaseNoisePoint, HbPnoiseAdjoint, HbPnoiseGradient, HbPowerPoint,
+    HbPowerSweepConfig, HbPowerSweepReport, HbRfAdjoint, HbRfGradient, HbSpBand, HbSpFullPoint,
+    HbSpPlan, HbSpPoint, HotPortPoint, KrylovWork, LoadPullPoint, QpHarmonicBalance, QpLattice,
+    QpOptions, ResonatorPoint, ResonatorReport,
 };
 #[path = "lti.rs"]
 mod lti;
@@ -1363,6 +1364,7 @@ pub struct CircuitBuilder {
     g: Vec<(Node, Node, f64)>,
     sens_devices: sens::Devices,
     resistors: Vec<(Node, Node, f64)>,
+    resistor_noise_streams: Vec<u64>,
     pub(crate) series_branch_mode: SeriesBranchMode,
     // (resistor, linear branch, first conductance triplet) for small floating links.
     stiff_links: Vec<(usize, usize, usize)>,
@@ -1402,6 +1404,22 @@ pub struct CircuitBuilder {
     diffusion_nodes: Vec<Node>,
     charge_atol: BTreeMap<Node, f64>,
 }
+
+// Keep the resistor prefix of the transient laws and its keys in stamp order.
+fn flicker_resistors(
+    models: &BTreeMap<usize, crate::ResistorNoise>,
+) -> impl Iterator<Item = usize> + '_ {
+    models
+        .iter()
+        .filter_map(|(&i, m)| (m.enabled && m.kf != 0.).then_some(i))
+}
+
+// White resistor keys are even. Flicker has its own draw namespace, so
+// the adjacent odd key is free there even for circuits with OSDI sources.
+fn ticer_flicker_key(white: u64) -> u64 {
+    white | 1
+}
+
 // A qualified path wins. Within that path the final node identifier may
 // itself contain literal dots or percent signs.
 fn resolve_probe(names: &crate::names::Nodes, name: &str) -> Option<Node> {
@@ -1473,6 +1491,11 @@ impl CircuitBuilder {
         }
         self.sim_limits = Some([epsmin, ini_lim]);
         Ok(())
+    }
+
+    /// Effective Newton tolerances before assembly, in RELTOL, ABSTOL, VNTOL order.
+    pub fn newton_tolerances(&self) -> [f64; 3] {
+        self.tolerances.unwrap_or(Self::DEFAULT_NEWTON_TOLERANCES)
     }
 
     pub fn set_newton_tolerances(&mut self, reltol: f64, abstol: f64, vntol: f64) -> Result<()> {
@@ -1644,6 +1667,67 @@ impl CircuitBuilder {
     pub fn resistor_count(&self) -> usize {
         self.resistors.len()
     }
+
+    /// Bind streams only after a transient-noise TICER replacement. Surviving
+    /// cards retain their qualified identity. The reduced graph has exactly
+    /// one conductance per unordered pair of qualified terminal names.
+    pub fn bind_ticer_noise_streams(&mut self, mesh_start: usize) -> Result<()> {
+        fn stream(domain: &[u8], names: &[&str], suffix: &[u64]) -> u64 {
+            let mut id = crate::fingerprint::Digest::new();
+            id.bytes(domain);
+            for name in names {
+                id.bytes(name.as_bytes());
+            }
+            id.words(suffix);
+            // Keep the low even counters for other primitive devices and
+            // the odd counters for descriptor sources.
+            (crate::noise::mix(id.0) | (1 << 63)) & !1
+        }
+
+        let mut keys = vec![0; self.resistors.len()];
+        for (name, device) in &self.sens_devices {
+            if let sens::Device::Resistor(i, ..) = device {
+                keys[*i] = stream(b"card", &[name], &[]);
+            }
+        }
+        let mut names = vec![""; self.init.len()];
+        for (name, &node) in self.names.iter() {
+            names[node.0] = name;
+        }
+        let terminal = |n: Node| if n == GROUND { "0" } else { names[n.0] };
+        let mut copies = BTreeMap::new();
+        for (i, &(p, n, r)) in self.resistors.iter().enumerate() {
+            if keys[i] != 0 {
+                continue;
+            }
+            let (a, b) = (terminal(p), terminal(n));
+            let pair = [a.min(b), a.max(b)];
+            keys[i] = if i >= mesh_start {
+                stream(b"mesh", &pair, &[])
+            } else {
+                // Unnamed device-internal stamps may have identical parallel
+                // copies. Number only the copies of that same branch.
+                let copy = copies.entry((pair, r.to_bits())).or_insert(0);
+                *copy += 1;
+                stream(b"internal", &pair, &[r.to_bits(), *copy])
+            };
+        }
+        // Check the final counters, including any collisions after masking.
+        // Preserve stamp order in the table used for scattering.
+        let mut sorted = Vec::with_capacity(keys.len() + self.resistor_models.len());
+        sorted.extend_from_slice(&keys);
+        sorted.extend(flicker_resistors(&self.resistor_models).map(|i| ticer_flicker_key(keys[i])));
+        sorted.sort_unstable();
+        if let Some(pair) = sorted.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(error(format!(
+                "duplicate TICER noise stream key {:#x}",
+                pair[0]
+            )));
+        }
+        self.resistor_noise_streams = keys;
+        Ok(())
+    }
+
     pub fn resistor(&mut self, p: Node, n: Node, r: f64) {
         self.resistor_with_source(p, n, r, None);
     }
@@ -3599,6 +3683,7 @@ impl CircuitBuilder {
             init: self.init,
             sens_devices: self.sens_devices,
             resistors: self.resistors,
+            resistor_noise_streams: self.resistor_noise_streams,
             die: self.die,
             resistor_branches: self.resistor_branches,
             resistor_temperatures: self.resistor_temperatures,
@@ -4126,6 +4211,7 @@ struct DeviceLaws {
     dc_chords: Vec<Node>,
     numerical_shunts: std::ops::Range<usize>,
     resistors: Vec<(Node, Node, f64)>,
+    resistor_noise_streams: Vec<u64>,
     resistor_branches: BTreeMap<usize, Node>,
     resistor_temperatures: BTreeMap<usize, f64>,
     resistor_models: BTreeMap<usize, crate::ResistorNoise>,
@@ -5024,7 +5110,7 @@ impl TralBlockActivityStats {
 // A passive row can fail without implicating any affine stamp. Leave
 // unrelated anchors intact and let the caller handle a balance miss.
 fn wake_failed_rows(native: &mut Native, rows: &[bool]) -> bool {
-    native.wake_latent_on_rows(Some(rows))
+    native.wake_dormant_rows(rows, None) || native.wake_latent_on_rows(Some(rows))
 }
 
 // Keep the true stage entry at zero. A restamp after one or many wakes
@@ -7992,7 +8078,7 @@ impl ReducedNewton {
         let native = w.native.as_ref()?;
         if w.limited
             || self.scratch.has_limit_correction()
-            || native.tral_stats.wake_events != wakes
+            || native.chord_wakes() != wakes
             || !norm.is_finite()
             || match previous_norm {
                 Some(before) => norm > 0.35 * before || !native.can_probe_reduced(&self.scratch),
@@ -8070,10 +8156,22 @@ impl ReducedNewton {
         let native = w.native.as_ref().unwrap();
         // restore_probe owns the inputs of every native miss. SAMPLE may
         // also write limiters on lanes skipped by the probe.
-        let skipped = (self.scratch.probe_anchor_hits != 0 || native.has_latent())
+        // VX SAMPLE already saves the complete input history before any
+        // native miss. Reuse it for rollback instead of taking a second
+        // copy and displacing the accepted snapshot from the pool.
+        let vx_rollback = self.scratch.probe_anchor_hits != 0 && native.has_dormancy();
+        let skipped = (!vx_rollback && (self.scratch.probe_anchor_hits != 0 || native.has_latent()))
             .then(|| native.pool.lock().unwrap().native_snapshot());
         self.advance(1., true);
         let balance = match self.sample_endpoint(circuit, w, t, k, stage, true) {
+            Ok((None, _)) if vx_rollback => {
+                w.native
+                    .as_ref()
+                    .unwrap()
+                    .restore_sample_inputs()
+                    .map_err(|e| ReducedFailure::Nonconverged.or_fatal(e))?;
+                None
+            }
             Ok((balance, _)) => balance,
             // The expansion precedes every device callback. The live tangent
             // moves to another boundary, whose interior may still resolve.
@@ -8417,7 +8515,7 @@ impl ReducedNewton {
         let mut smooth = chords;
         let mut progress = PivotProgress::default();
         let mut stalled = 0;
-        let mut wakes = w.native.as_ref().map_or(0, |n| n.tral_stats.wake_events);
+        let mut wakes = w.native.as_ref().map_or(0, |n| n.chord_wakes());
         for iter in 0..100 {
             let start = Instant::now();
             w.newton_scratch.limited_nr.total_nr_iterations += 1;
@@ -8451,6 +8549,24 @@ impl ReducedNewton {
                 probe_limits = (w.limited, self.scratch.has_limit_correction());
                 let norm = self.scaled_residual(circuit);
                 let before = frozen_norm.take();
+                if let Some(old) = before.filter(|&old| !norm.is_finite() || norm >= old) {
+                    if let Some(native) = w.native.as_mut().filter(|n| n.has_dormancy()) {
+                        // Retire only writers whose scaled row failed to contract.
+                        // The packed RHS excludes private rows, checked separately.
+                        let rows = &mut w.newton_scratch.wake_rows;
+                        rows.clear();
+                        rows.resize(guess.len(), false);
+                        let mut start = 0;
+                        for &(end, scale) in &self.residual_scales {
+                            for i in start..end {
+                                let v = self.rhs[i].abs() / scale;
+                                rows[self.boundary[i]] = !v.is_finite() || v >= old;
+                            }
+                            start = end;
+                        }
+                        native.wake_dormant_rows(rows, Some((&self.scratch, old)));
+                    }
+                }
                 let probe = self
                     .frozen_correction(circuit, w, norm, before, previous_step, wakes)
                     .filter(|_| !entry_probe || self.coupling_accurate(k, core.tolerances));
@@ -8554,9 +8670,9 @@ impl ReducedNewton {
             let limited = probe_limits.0 || w.limited;
             let correction = probe_limits.1 || self.scratch.has_limit_correction();
             w.newton_scratch.limited_nr.record_limits(limited, correction);
-            // Count a selective balance wake or a trust-region exit once
-            // on the first stamp that incorporates the new native laws.
-            let current = w.native.as_ref().map_or(0, |n| n.tral_stats.wake_events);
+            // VX restamps ordinary motion in place. A failed residual or
+            // a TRAL wake revokes the chord on the first replacement stamp.
+            let current = w.native.as_ref().map_or(0, |n| n.chord_wakes());
             let woke = current != wakes;
             adaptive &=
                 !woke && !w.limited && !self.scratch.has_limit_correction() && !frozen_failed;
@@ -8616,16 +8732,27 @@ impl ReducedNewton {
             } else {
                 0.
             };
+            // A moving device can still produce the same Jacobian. Require
+            // the same k, every CSC slot unchanged, no builtin writers and
+            // no failed-row wake before reusing the existing LU.
+            let stationary = circuit.adapter_mode == zams_api::AdapterMode::Vx
+                && self.packed_only
+                && self.factored_current
+                && self.exact_native_stamp
+                && !woke
+                && !self.healthy_rank.is_empty();
             self.chord = terminal.is_some()
                 || (!refreshing
                     && eligible
-                    && if iter == 0 {
-                        entry.is_some()
-                    } else {
-                        !residual_chords
-                            && depth < circuit.chord_depth
-                            && norm < 0.01 * previous_norm
-                    });
+                    && (!woke || circuit.adapter_mode != zams_api::AdapterMode::Vx)
+                    && (stationary
+                        || if iter == 0 {
+                            entry.is_some()
+                        } else {
+                            !residual_chords
+                                && depth < circuit.chord_depth
+                                && norm < 0.01 * previous_norm
+                        }));
             // A chord is speculative. If it does not contract, solve again
             // at this same stamp without advancing the device limiters.
             if !self.chord && !reuse_linear {
@@ -8689,6 +8816,9 @@ impl ReducedNewton {
                 circuit.newton_damping(&self.x, &self.y, w, false)
             };
             let clean = eligible && !w.limited && alpha == 1. && step <= 0.01;
+            // A stationary LU is the live factor. Use the same contraction
+            // witness and wake check as a freshly factored Newton step.
+            let live_factor = !self.chord || stationary;
             // A terminal or damped correction cannot seed a residual
             // probe. Avoid scanning all private blocks in those cases.
             let norm = if residual_chords
@@ -8696,10 +8826,10 @@ impl ReducedNewton {
                 && !done
                 && !w.limited
                 && alpha == 1.
-                && (!self.chord || clean)
+                && (live_factor || clean)
             {
                 let scaled = self.scaled_residual(circuit);
-                if !self.chord && scaled.is_finite() && scaled > 0. {
+                if live_factor && scaled.is_finite() && scaled > 0. {
                     frozen_norm = Some(scaled);
                 }
                 scaled
@@ -8728,7 +8858,7 @@ impl ReducedNewton {
                 // TRAL predictions alone can seed probes, but newly active
                 // writers still need a live tangent before terminal SAMPLE.
                 if frozen_norm.is_some()
-                    && !self.chord
+                    && live_factor
                     && w.native.as_ref().is_some_and(|n| n.can_check_chord())
                 {
                     certificate = FactorCertificate::Pending(self.factor_generation(k, core.gmin));
@@ -8945,7 +9075,7 @@ impl Circuit {
             all_rows(y.len(), w.workers, |i| !failed(i, w))?
         };
         if !balanced {
-            let woke = if native.is_some_and(|n| n.has_latent()) {
+            let woke = if native.is_some_and(|n| n.has_latent() || n.has_dormancy()) {
                 // A failed absolute sample can wake more than one device.
                 // Retain the row mask for the next retry on this workspace.
                 let mut rows = std::mem::take(&mut w.newton_scratch.wake_rows);
@@ -10490,6 +10620,7 @@ struct Workspace {
     floating_groups: Vec<Vec<usize>>,
     sparse: FactorCaches,
     lu_calls: (u64, u64),
+    other_factorizations: u64,
     #[cfg(test)]
     full_newton: bool,
     #[cfg(test)]
@@ -11046,6 +11177,7 @@ impl Workspace {
             floating_groups: Vec::new(),
             sparse: FactorCaches::default(),
             lu_calls: (0, 0),
+            other_factorizations: 0,
             #[cfg(test)]
             full_newton: false,
             #[cfg(test)]
@@ -12591,6 +12723,11 @@ impl Workspace {
         let _stage = crate::profiling::Stage::Solve.enter();
         let fact = factors.as_mut().unwrap();
         let dense = fact.is_dense();
+        // Dense nonlinear DC reuses the storage but refactors the tangent.
+        // A shared linear stage with an existing factor only solves a new RHS.
+        if dense && (fresh || (nonlinear && matches!(eq, Equation::Dc(_)))) {
+            self.other_factorizations += 1;
+        }
         // For non-native digital bridges the drive/rollback schedule must
         // not change the arithmetic of a later dense solve. Reuse the exact
         // numeric retry only when the same driven stamp fails its check.
@@ -13779,6 +13916,15 @@ impl Circuit {
     ) -> Result<()> {
         let mut w = self.workspace.lock().unwrap();
         w.reduced_entry_image = None;
+        if !accepted_entry && self.adapter_mode == zams_api::AdapterMode::Vx {
+            if let Some(native) = &mut w.native {
+                if rejected {
+                    native.inner.reject_dormancy();
+                } else {
+                    native.inner.wake_dormant();
+                }
+            }
+        }
         if rejected {
             w.sparse.reject_linear_stage();
             if let Some(reduced) = &mut w.reduced {
@@ -16743,6 +16889,13 @@ impl Circuit {
         self.workspace.lock().unwrap().lu_calls
     }
 
+    /// Numeric work for MC budgets under automatic backend selection. Include
+    /// dense LU and RC LDLᵀ builds without changing the sparse phase counters.
+    pub fn factorization_calls(&self) -> u64 {
+        let w = self.workspace.lock().unwrap();
+        w.lu_calls.0 + w.lu_calls.1 + w.other_factorizations
+    }
+
     // Transfer trial work once per step, independently of profile collection.
     pub(crate) fn collect_limited_nr(&self, total: &mut LimitedNrTelemetry) {
         let mut w = self.workspace.lock().unwrap();
@@ -17690,6 +17843,8 @@ impl Circuit {
             let Some(mut metrics) = w.matrix.dominant_step(&w.rhs, &mut y) else {
                 break;
             };
+            // This small MOS path factors and eliminates the RHS together.
+            w.other_factorizations += 1;
             metrics.assembly = factor.duration_since(start);
             w.timing.lu_factor_time += factor.elapsed().saturating_sub(metrics.rail_solve);
             w.timing.lu_solve_time += metrics.rail_solve;

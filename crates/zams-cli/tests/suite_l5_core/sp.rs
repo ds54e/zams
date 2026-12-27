@@ -2,6 +2,8 @@
 mod analysis_command;
 #[path = "../../../zams-solve/tests/support/json.rs"]
 mod json;
+#[path = "../../../zams-osdi/tests/support/native.rs"]
+mod native;
 #[path = "../support/test_dir.rs"]
 mod test_dir;
 
@@ -371,6 +373,92 @@ fn invalid_ports_and_conflicting_touchstone_outputs_fail_before_writing() {
         );
         assert!(!bench.0.join("dut.s2p").exists());
     }
+}
+
+#[test]
+fn three_port_osdi_absdelay_matches_ac_drives() {
+    let b = Bench::new();
+    native::compile(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../zams-osdi/tests/osdi_mock/mock_compat.c"),
+        &b.0.join("delay.osdi"),
+        &[
+            "-DSTRIDE=400",
+            "-DCONTRACT",
+            "-DCONTRACT_DELAY",
+            "-DAC_DELAY",
+        ],
+    );
+    let deck = "OSDI delay\nP1 a 0\nP2 b 0\nP3 c 0\nR1 a b 41\nR2 b c 89\n\
+                .model delayed resistor_2\nN1 b 0 delayed\n\
+                I1 0 a AC 1\nI2 0 b AC 1\nI3 0 c AC 1\n\
+                .ac lin 3 1G 3G\n.sp lin 3 1G 3G";
+    let sp = csv(&success(b.run("delay.sp", deck, &["--osdi", "delay.osdi"])));
+    assert_eq!(sp.len(), 3);
+    // The mock's 250 ps delay reverses the sign of Im(S11) from 1 to 3 GHz.
+    assert!(sp[0][2] < -1e-3 && sp[2][2] > 1e-3);
+    for (j, drive) in ["I1", "I2", "I3"].iter().enumerate() {
+        let ac = csv(&success(b.analysis(
+            "ac",
+            "delay.sp",
+            deck,
+            &[
+                "--osdi",
+                "delay.osdi",
+                "--source",
+                drive,
+                "--probe",
+                "v(a),v(b),v(c)",
+            ],
+        )));
+        assert_eq!(ac.len(), sp.len());
+        for (s, v) in sp.iter().zip(ac) {
+            assert_eq!(s[0], v[0]);
+            // Unit current into each 50 ohm termination gives Sij = 2 Vi / 50 - δij.
+            for i in 0..3 {
+                let k = 1 + 2 * (3 * i + j);
+                let re = 2. * v[1 + 4 * i] / 50. - f64::from(i == j);
+                let im = 2. * v[2 + 4 * i] / 50.;
+                let error = (s[k] - re).hypot(s[k + 1] - im);
+                assert!(error <= 1e-12, "S[{i},{j}] error {error} at {} Hz", s[0]);
+            }
+        }
+    }
+}
+
+#[test]
+fn four_port_sp_matches_batch_raw_bits_and_rejects_noise() {
+    let b = Bench::new();
+    let deck = "four ports\nP1 a 0 z0=37\nP2 b 0\nP3 c 0 z0=75\nP4 d 0 z0=60\n\
+                Ra a b 41\nRb b c 89\nRc c d 17\nRd d 0 57\nG1 c 0 a 0 0.02\nC1 a d 1p\n\
+                .sp lin 3 1meg 3meg";
+    let sp = csv(&success(b.run("four.sp", deck, &[])));
+    success(
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&b.0)
+            .args(["-b", "-r", "four.raw", "four.sp"])
+            .output()
+            .unwrap(),
+    );
+    let raw = fs::read(b.0.join("four.raw")).unwrap();
+    let start = raw.windows(8).position(|s| s == b"Binary:\n").unwrap() + 8;
+    let header = std::str::from_utf8(&raw[..start]).unwrap();
+    assert!(header.contains("y_4_4") && header.contains("z_4_4"));
+    // Complex frequency followed by row-major S, Y and Z.
+    assert_eq!(raw.len() - start, sp.len() * 49 * 16);
+    for (row, words) in sp.iter().zip(raw[start..].as_chunks::<8>().0.chunks(98)) {
+        assert_eq!(row.len(), 33);
+        assert_eq!(row[0].to_le_bytes(), words[0]);
+        for (x, y) in row[1..].iter().zip(&words[2..34]) {
+            assert_eq!(x.to_le_bytes(), *y);
+        }
+    }
+    let out = b.run("four.sp", &format!("{deck} 1"), &[]);
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("exactly two analyzed RF ports")
+    );
+    assert!(!b.run("four.sp", deck, &["--noise"]).status.success());
 }
 
 #[test]

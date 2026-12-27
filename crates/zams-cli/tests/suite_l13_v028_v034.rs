@@ -34,6 +34,9 @@ mod v0290_wcc_wcd_blame;
 #[path = "suite_l13_v028_v034/v0300_all_osdi_trannoise.rs"]
 mod v0300_all_osdi_trannoise;
 
+#[path = "suite_l13_v028_v034/v0300_chopper_pnoise.rs"]
+mod v0300_chopper_pnoise;
+
 #[path = "suite_l13_v028_v034/v0300_tdnoise_comparator_pll.rs"]
 mod v0300_tdnoise_comparator_pll;
 

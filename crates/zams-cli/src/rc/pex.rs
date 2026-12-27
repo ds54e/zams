@@ -43,7 +43,7 @@ fn parsed(mesh: &Mesh) -> Result<CircuitBuilder> {
         }
     }
     let mut builder = CircuitBuilder::new();
-    net.stamp(&mut builder);
+    net.stamp(&mut builder)?;
     Ok(builder)
 }
 
@@ -194,7 +194,7 @@ fn audiodac(w: usize, enabled: bool) -> Result<(zams_solve::Simulator, zams_solv
     // network directly, leaving undriven neighbor pins unloaded.
     let mut builder = deck.builder()?;
     let network = Network::load(std::path::Path::new(&spef))?;
-    network.stamp(&mut builder);
+    network.stamp(&mut builder)?;
     let c = deck.finish_circuit(builder)?;
     let probe = c.node("clkbuf_0_clk_i:a").ok_or("missing receiver")?;
     let sim = Simulator::new(

@@ -19,6 +19,118 @@ The final fixed sample uses an independent stream, 10% nominal draws and 90% spl
 
 Resume requires the same proposal, method, specs and budget. Choose N before running. Repeatedly extending a run until its interval meets a target invalidates nominal coverage. With `--scaled-sigma`, N is divided among unweighted scales 2, 3 and 4. The fit uses `ln P = a + b ln s - c/s²`. A zero count can prevent a fit. Extrapolation always exits inconclusive.
 
+## AIS and SORM at a DC bias
+
+Use `mc --method ais` for adaptive importance sampling or `mc --method sorm` for a local second-order reliability estimate. Both start from a strictly passing nominal design and use DC mismatch sensitivities. The default analysis is OP. With `--analysis dc`, each draw starts cold at the final bias of a single sweep axis.
+
+```sh
+cat > divider.sp <<'SPICE'
+Diode-loaded divider
+.option temp=27 tnom=27 reltol=1e-10 abstol=1e-15 vntol=1e-12
+.param drive=agauss(0.9,0.05,1) mismatch=agauss(0,1,1)
+Vin in 0 {drive}
+Rtop in out {1000+6.25*mismatch*mismatch}
+Rbot out 0 1k
+Dload out 0 2.061153626686912e-13 0.025
+.op
+.end
+SPICE
+zams mc --netlist divider.sp --method ais --spec 'v(out) < 0.5' --runs 8192 --seed 34 --threads 4 --json
+zams mc --netlist divider.sp --method sorm --spec 'v(out) < 0.5' --threads 4 --json
+```
+
+At 0.5 V the diode draws 100 µA. Writing the two independent standard normals as X and Y, failure requires X ≥ 4 + 0.075 Y². Integrating the conditional Gaussian tail gives about 2.4704e-5, or 4.0584σ.
+
+Read one row per corner in `runs[0].table`. AIS finds one proposal center per spec and evaluates all limits on each sampled circuit. `p_fail` estimates the probability of any failure. `ci95_low` and `ci95_high` are approximate normal limits. `ess` measures all likelihood weights and `failure_ess` measures the failure contributions. `vrf` compares the estimated variance to crude MC at equal sample counts. A small failure ESS or a missed failure region can make the interval optimistic.
+
+SORM requires one spec and an isolated most probable point (MPP). `beta_form` is the distance to the MPP. `mpp` uses independent normal coordinates in `draw_labels` order, before applying correlation. `principal_curvatures` lists the signed curvatures of the failure boundary. `p_fail_sorm` and `sigma_sorm` use the Hohenbichler–Rackwitz correction. `p_fail_breitung` gives the other local approximation. Optional `--runs N` adds N adapted and N isotropic draws to check the approximation. Both methods include searches, paired DC solves and any sampling in `spice_solves`.
+
+Use voltage, differential voltage or branch-current probes in `--spec`. These methods require positive spreads and a positive definite correlation matrix. They reject changes to draw sites or correlations, unresolved solves, deck assertions, RAW output, `--phase-counters`, `--min-yield` and full trial reports. Omit `--method` for ordinary MC.
+
+## Randomized Sobol and multilevel Monte Carlo
+
+Use `mc --method qmc` or `mc --method mlmc` to estimate one scalar mean per corner. Select a voltage, differential voltage or branch current with `--probe`. The default is OP. With `--analysis dc` each draw starts cold at the final bias of one sweep axis. With `--analysis tran` the probe is read at the stop time. Omit the probe to use a single `.meas tran` instead.
+
+Both methods replay `gauss` and `agauss` expressions, Spectre statistics and optional independent `--source` variation with `--mean` and positive `--sigma`. Keep the draw sites and correlations fixed. A failed elaboration, failed solve, missing measurement or non-finite result aborts the run without a partial estimate. Use CSV or `--json` for one summary row per corner. These methods exclude full trial reports, RAW output, transient noise, deck assertions, `--phase-counters` and `--min-yield`.
+
+### Scrambled Sobol nets
+
+Use the [diode divider above](#ais-and-sorm-at-a-dc-bias) to estimate the output distribution and the probability of reaching 0.46 V.
+
+```sh
+zams mc --netlist divider.sp --method qmc --runs 1024 --replicates 8 --seed 34 --threads 4 --spec 'v(out) < 0.46' --json
+```
+
+`--runs N` is the total number of SPICE solves. QMC divides it evenly across `--replicates R` independent Owen scrambles (default 8, minimum 2). Each net needs at least two points and its size must be a power of two. This example uses 128 points per net. The solver supports up to 64 independent coordinates.
+
+`standard_error` is the sample standard deviation of the replicate means divided by √R. The pooled `p05`, `p50` and `p95` use the ordinary MC summary interpolation. `p99` is the observation of rank ⌈0.99 N⌉ in sorted order. One optional `--spec` supplies the metric and adds `p_fail` and its replicate error `p_fail_se`. Zero observed failures can miss a rare tail.
+
+`mc_standard_error` estimates the error of an ordinary MC mean with the same solve count. Its square is the pooled population variance plus the squared replicate error, divided by N. This accounts for dependence within each net. `vrf` is the squared ratio of the MC and QMC standard errors. A value above one favors QMC. A zero denominator leaves the ratio empty in CSV and null in JSON.
+
+### Multilevel estimates
+
+This inverter has independent threshold variations. The three levels cap transient steps at 32 ps, 8 ps and 2 ps. Each solve retains the deck's integration method, adaptive step control and stop time.
+
+```sh
+cat > inverter.sp <<'SPICE'
+Loaded CMOS inverter
+.param vtn=agauss(0.4,0.025,1) vtp=agauss(-0.4,0.02,1)
+Vdd vdd 0 1.2
+Vin in 0 PWL(0 0 80p 1.2)
+Mn out in 0 0 nch W=2u L=1u
+Mp out in vdd vdd pch W=4u L=1u
+.model nch nmos level=1 vto={vtn} kp=100u lambda=0.02
+.model pch pmos level=1 vto={vtp} kp=50u lambda=0.02
+Cload out 0 40f
+.options method=trbdf2 reltol=1e-4 abstol=1e-12 vntol=1e-6
+.tran 2p 450p
+.end
+SPICE
+zams mc --netlist inverter.sp --method mlmc --analysis tran --probe 'v(out)' --runs 192 --levels 3 --pilot 24 --seed 91 --threads 4 --json
+```
+
+`--levels` counts all models from coarse to fine (2 through 6, default 3). Each refinement divides the transient maximum step or the OP/DC Newton tolerances (`reltol`, `abstol`, `vntol`) by four. The finest settings come from the deck. Keep the step limit and relative tolerance fixed across draws. DC relative tolerances must stay below one. Some circuits converge to identical values at several levels. Their corrections have zero variance and the extra solves can cost more than ordinary MC.
+
+`--runs N` budgets the work of N nominal fine solves. Work counts accepted transient steps or DC iterations (at least one per solve). One nominal fine solve calibrates the budget. A separate pilot of `--pilot P` draws per level (default 8, minimum 4) estimates variances and costs for allocation. The budget must also cover at least two fresh draws per level. Draw-dependent costs can change the realized work. `total_cost` and `spice_solves` include calibration, the pilot and both solves in each pair.
+
+Read the level arrays in coarse-to-fine order. The first term is the coarse output. Each subsequent term is the difference of adjacent models on the same parameter draw. The sum of `level_means` estimates the finest model's expectation. Only fresh draws contribute to these means. The squared `standard_error` is the sum of each `level_variances` entry divided by its `level_samples` count. The approximate 95% interval covers sampling uncertainty.
+
+`weak_error` is the absolute last mean correction, with sampling error `weak_error_se`. A `weak_error_within_se` of 0 means the correction exceeds the total sampling error. Check a tighter fine model if discretization matters. This diagnostic gives no bound on remaining bias. `estimated_speedup` compares work at equal sampling error using the fine pilot variance and mean cost. It includes all MLMC work and is undefined at zero estimated variance. Small pilots can make this comparison noisy.
+
+## MOS1 aging sensitivities
+
+Measure the change in output voltage of a [PMOS amplifier](../crates/zams-cli/examples/aging_mos1.sp)
+after ten years at one DC bias.
+
+```sh
+zams aging --sens --netlist crates/zams-cli/examples/aging_mos1.sp --probe 'v(out)' \
+  --device Mtop --lifetime 315576000 --param Mtop.w,Mtop.l,Vgate.dc,lifetime_s --json
+```
+
+Use built-in level-one MOS devices at a common nominal temperature, linear
+R/C and independent DC supplies. The solver ages every transistor together.
+`--device` selects which transistor's stress derivatives appear in the report.
+The operating temperature comes from `--temp` or the deck in Celsius.
+The law uses kelvin, seconds, amperes, volts and eV. The defaults are
+illustrative. Supply coefficients calibrated for the process and stress range.
+
+With `S(x) = ln(1 + exp(x))`, time `t` and polarity-normalized threshold `Vth`,
+the fresh DC operating point determines both shifts.
+
+* BTI adds `delta_vth = A_bti exp(-Ea/(kB T)) t^n S(|Vgs| - Vth)^gamma`.
+  This makes signed PMOS VTO more negative under NBTI.
+* HCI changes mobility by `delta_kp_over_kp = -A_hci t^n_hci |Id| S(|Vds| - Vds_min)^beta`.
+  The aged KP must remain positive.
+
+`summary.delta_metric` is `aged - fresh` in volts after a new operating point
+solve. `summary.degradation` lists both shifts and the aged VTO and KP for each
+device. Sensitivities propagate the effect of geometry and bias on fresh
+stress. Use `--metric delta_vth` or `--metric delta_kp_over_kp` to rank by
+the selected device's shift. The [ranking and normalization](pmic.md#converter-sensitivities)
+also apply here. MOS axes are per instance and use effective SI dimensions
+and nominal card values. Use the transient SOA workflow below for a thermal
+history or a time-dependent drive.
+
 ## Dynamic limits and aging
 
 Use `.assert v(g,s) 1.2` for an absolute limit, `.assert v(g,s) max=1.2` for a signed ceiling or `.assert v(g,s) min=-0.3` for a signed floor. `sim --soa` reports the resolved peak, time and verdict. Mandatory assertions exit nonzero on excess or unknown time resolution, including when a command-line probe overrides advisory `.soa` cards. This applies to each transient MC trial and to netlist runs with `wave four`, `wave fft`, `mismatch tran` and transient `sens` without `--design`. Transient `sens --design` skips `.assert` and warns on stderr. Run `sim --soa` separately to enforce limits.

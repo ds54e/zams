@@ -3,7 +3,7 @@ resolver = "2"
 
 [package]
 name = "zams-capi"
-version = "0.44.0"
+version = "0.58.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "In-process C ABI for Zams SPICE analyses"
@@ -11,12 +11,9 @@ description = "In-process C ABI for Zams SPICE analyses"
 [lib]
 name = "zams"
 crate-type = ["cdylib"]
-path = "ffi/lib.rs"
 
 [dependencies]
-zams-cli = { path = "../../crates/zams-cli", features = ["embedded"] }
-
-[dev-dependencies]
+zams-batch = { path = "batch" }
 zams-api = { path = "../../crates/zams-api" }
 zams-solve = { path = "../../crates/zams-solve" }
 
@@ -24,3 +21,9 @@ zams-solve = { path = "../../crates/zams-solve" }
 panic = "unwind"
 lto = "thin"
 codegen-units = 1
+
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 32
+opt-level = 2

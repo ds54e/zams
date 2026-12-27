@@ -129,6 +129,26 @@ fn object(entries: &[(&str, String)]) -> String {
 }
 
 impl Row {
+    // Only timed, attributed draws can open the V13-2 gate. Take the
+    // median of within-run shares, never a difference of solver timings.
+    fn draw_pct(&self) -> Option<f64> {
+        if self.resistor_draw_s.len() != self.wall_ns.len()
+            || self.solve_only_s.len() != self.wall_ns.len()
+            || self.resistor_draw_s.contains(&None)
+            || self.solve_only_s.contains(&None)
+        {
+            return None;
+        }
+        Stats::of(
+            self.resistor_draw_s
+                .iter()
+                .flatten()
+                .zip(self.solve_only_s.iter().flatten())
+                .map(|(draw, solve)| draw / solve * 100.),
+        )
+        .map(|s| s.median)
+    }
+
     fn e2e_s(&self) -> Option<f64> {
         Stats::of(self.wall_ns.iter().map(|&n| n as f64)).map(|stats| stats.median / 1e9)
     }
@@ -155,7 +175,7 @@ impl Row {
 
 impl Report<'_> {
     fn parity(&self, case: &Case) -> Option<String> {
-        if !case.adapter.native() {
+        if !case.adapter.native() && self.plan.suite != "k7c" {
             return None;
         }
         let threads: Vec<_> = self
@@ -182,16 +202,38 @@ impl Report<'_> {
             Adapter::Command => "wrapper solve_only_s",
             Adapter::Import => "",
         };
-        let accuracy = object(&[
-            ("max_abs_mv", a.peak_mv.to_string()),
-            ("rms_mv", a.rms_mv.to_string()),
-            ("crossings", a.crossings.to_string()),
-            (
-                "max_crossing_ps",
-                optional(a.crossing_ps.map(|v| v.to_string())),
-            ),
-            ("codes", optional(row.codes().as_deref().map(quote))),
-        ]);
+        let rf = signals.workload.rf();
+        let accuracy = if rf {
+            let mut grid = vec![
+                ("frequencies", crate::k7::POINTS.to_string()),
+                (
+                    "columns",
+                    crate::k7::rf_columns(signals.workload).len().to_string(),
+                ),
+                ("start_hz", crate::k7::START_HZ.to_string()),
+                ("stop_hz", crate::k7::STOP_HZ.to_string()),
+                ("scale", quote("log")),
+            ];
+            if let Some(gain) = row.s21 {
+                grid.extend([
+                    ("s21_midband", gain.midband.to_string()),
+                    ("s21_peak", gain.peak.to_string()),
+                    ("s21_peak_hz", gain.peak_hz.to_string()),
+                ]);
+            }
+            object(&grid)
+        } else {
+            object(&[
+                ("max_abs_mv", a.peak_mv.to_string()),
+                ("rms_mv", a.rms_mv.to_string()),
+                ("crossings", a.crossings.to_string()),
+                (
+                    "max_crossing_ps",
+                    optional(a.crossing_ps.map(|v| v.to_string())),
+                ),
+                ("codes", optional(row.codes().as_deref().map(quote))),
+            ])
+        };
         let profiles = array(row.profiles.iter().map(|profile| {
             let fields: Vec<_> = STAGES
                 .iter()
@@ -213,7 +255,10 @@ impl Report<'_> {
             ("accuracy", accuracy),
             ("workload", quote(signals.workload.spec().0)),
             ("probe", quote(&signals.probe)),
-            ("threshold_v", signals.threshold.to_string()),
+            (
+                "threshold_v",
+                optional((!rf).then(|| signals.threshold.to_string())),
+            ),
             ("accuracy_gate", quote(a.gate(&self.plan.limits))),
             ("binary_sha256", optional(binary.map(|b| quote(&b.sha256)))),
             ("provenance", optional(binary.map(|b| b.provenance.json()))),
@@ -239,6 +284,37 @@ impl Report<'_> {
         ];
         if let Some(hash) = &signals.deck_sha256 {
             fields.push(("deck_sha256", quote(hash)));
+        }
+        if let Some(hash) = &row.output_sha256 {
+            fields.push(("output_sha256", quote(hash)));
+        }
+        if let Workload::K7c(_, noise) = signals.workload {
+            let share = row.draw_pct();
+            if let Some(peak) = row.flicker_peak_uv {
+                fields.push(("flicker_peak_uv", peak.to_string()));
+            }
+            fields.extend([
+                ("noise_args", array(noise.args().iter().map(|s| quote(s)))),
+                (
+                    "trajectory_hash",
+                    optional(
+                        row.trajectory_hash
+                            .map(|hash| quote(&format!("{hash:016x}"))),
+                    ),
+                ),
+                (
+                    "serial_resistor_draw_s",
+                    array(row.resistor_draw_s.iter().copied().map(seconds)),
+                ),
+                (
+                    "serial_resistor_draw_pct",
+                    optional(share.map(|x| x.to_string())),
+                ),
+                (
+                    "v13_2_gate",
+                    optional(share.map(|x| (x >= 10.).to_string())),
+                ),
+            ]);
         }
         if let Workload::PexMesh(mesh) = signals.workload {
             let tight = mesh.tight();
@@ -302,16 +378,25 @@ impl Report<'_> {
             ("reference_threads", reference.threads.to_string()),
             ("netlist", optional(p.netlist.as_deref().map(quote))),
             ("timing_scope", quote(SCOPE)),
-            ("rms_method", quote("time-weighted piecewise linear")),
+            (
+                "rms_method",
+                optional((!p.rf()).then(|| quote("time-weighted piecewise linear"))),
+            ),
             ("runs_per_pair", p.runs.to_string()),
             ("order", array(order)),
             ("profile", p.profile.to_string()),
             ("osdi_override", optional(p.osdi.as_deref().map(quote))),
-            ("probe", quote(&p.signals.probe)),
-            ("threshold_v", p.signals.threshold.to_string()),
+            (
+                "probe",
+                optional((!p.rf()).then(|| quote(&p.signals.probe))),
+            ),
+            (
+                "threshold_v",
+                optional((!p.rf()).then(|| p.signals.threshold.to_string())),
+            ),
             ("code", optional(p.signals.code.as_deref().map(quote))),
             ("bits", array(p.signals.bits.iter().map(|s| quote(s)))),
-            ("limits", budgets),
+            ("limits", optional((!p.rf()).then_some(budgets))),
             ("suite", quote(&p.suite)),
             ("host", object(&host)),
         ];

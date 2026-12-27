@@ -1,4 +1,5 @@
 use crate::{
+    k7::Noise,
     pex_mesh::{Mesh, Tier},
     workload::Workload,
     Provenance, Result,
@@ -86,13 +87,22 @@ impl Signals {
                 Some(crate::sha256::digest(mesh.deck().as_bytes())),
                 Some(crate::sha256::digest(mesh.tight().deck().as_bytes())),
             ),
+            Workload::K7a(_) | Workload::K7b(_) | Workload::K7c(..) => (
+                Some(crate::sha256::digest(workload.deck().as_bytes())),
+                None,
+            ),
             _ => (workload.deck_sha256().map(String::from), None),
         };
         Self {
             workload,
             deck_sha256,
             reference_sha256,
-            probe: "v(out)".into(),
+            probe: match workload {
+                Workload::K7a(_) => "S and mixed-mode S",
+                Workload::K7b(_) => "S, noise and stability",
+                _ => "v(out)",
+            }
+            .into(),
             threshold: workload.spec().1,
             code: None,
             bits: vec![],
@@ -119,6 +129,7 @@ pub(crate) struct Limits {
 pub struct Plan {
     pub(crate) suite: String,
     pub(crate) meshes: Vec<Mesh>,
+    pub(crate) k7: Vec<Workload>,
     pub(crate) cases: Vec<Case>,
     pub(crate) published: Vec<Published>,
     pub(crate) zams_commit: Option<String>,
@@ -139,6 +150,10 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub(crate) fn rf(&self) -> bool {
+        matches!(self.suite.as_str(), "k7a" | "k7b")
+    }
+
     pub(crate) fn has_core(&self) -> bool {
         matches!(self.suite.as_str(), "core" | "all")
     }
@@ -147,6 +162,7 @@ impl Plan {
         let mut plan = Plan {
             suite: "core".into(),
             meshes: Vec::new(),
+            k7: Vec::new(),
             cases: Vec::new(),
             published: Vec::new(),
             zams_commit: None,
@@ -170,6 +186,7 @@ impl Plan {
         let mut ngspice = Vec::new();
         let mut mesh = Mesh::default();
         let mut tiers = vec![Tier::Schematic, Tier::Medium, Tier::Large];
+        let mut noise = vec![Noise::Noiseless];
         let mut threads = vec![1, 4, 8];
         let mut ng_threads = None;
         let mut presets = vec!["cx".to_owned(), "ax".to_owned(), "mx".to_owned()];
@@ -194,8 +211,28 @@ impl Plan {
                     .ok_or_else(|| format!("missing value for {flag}"))
             };
             match flag.as_str() {
-                "--suite" => plan.suite = next()?,
+                "--suite" => {
+                    plan.suite = next()?;
+                    if matches!(plan.suite.as_str(), "K7a" | "K7b" | "K7c") {
+                        plan.suite.make_ascii_lowercase();
+                    }
+                }
                 "--mesh-tiers" => tiers = options::tiers(&next()?)?,
+                "--k7c-modes" => {
+                    noise = selection(
+                        &next()?,
+                        &["noiseless", "wiener", "clocked-white", "clocked"],
+                    )?
+                    .iter()
+                    .map(|m| match m.as_str() {
+                        "noiseless" => Noise::Noiseless,
+                        "wiener" => Noise::Wiener,
+                        "clocked-white" => Noise::ClockedWhite,
+                        "clocked" => Noise::Clocked,
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                }
                 "--seed" => mesh.seed = next()?.parse()?,
                 "--reltol" => mesh.reltol = options::positive(&next()?, &flag)?,
                 "--abstol" => mesh.abstol = options::positive(&next()?, &flag)?,
@@ -259,11 +296,69 @@ impl Plan {
         if plan.max_regression_pct.is_some() && plan.baseline_json.is_none() {
             return Err("--max-regression-pct requires --baseline-json".into());
         }
-        if !matches!(
+        if seen.contains("--k7c-modes") && plan.suite != "k7c" {
+            return Err("--k7c-modes requires --suite k7c".into());
+        }
+        let rf = plan.rf();
+        if rf || plan.suite == "k7c" {
+            if !seen.contains("--mesh-tiers") {
+                tiers = vec![Tier::Smoke];
+            }
+            if !ngspice.is_empty()
+                || external
+                    .iter()
+                    .any(|c| matches!(c.adapter, Adapter::Import))
+                || plan.osdi.is_some()
+            {
+                return Err("K7 requires a PDK-free Zams run or K7c commands".into());
+            }
+            if rf {
+                if zams.is_none() || !external.is_empty() {
+                    return Err("K7 RF requires --zams only".into());
+                }
+                for flag in [
+                    "--profile",
+                    "--presets",
+                    "--zams-sparse-lu-mode",
+                    "--probe",
+                    "--max-mv",
+                    "--rms-mv",
+                    "--max-ps",
+                ] {
+                    if seen.contains(flag) {
+                        return Err(format!("{flag} does not apply to SP sweeps").into());
+                    }
+                }
+                presets = vec!["sp".into()];
+            } else if zams.is_some() {
+                if !external.is_empty() {
+                    return Err("choose --zams or --command for K7c".into());
+                }
+                if !seen.contains("--presets") {
+                    presets = vec!["cx".into()];
+                }
+            }
+            for &tier in &tiers {
+                match plan.suite.as_str() {
+                    "k7a" => plan.k7.push(Workload::K7a(tier)),
+                    "k7b" => plan.k7.push(Workload::K7b(tier)),
+                    _ => plan
+                        .k7
+                        .extend(noise.iter().map(|&m| Workload::K7c(tier, m))),
+                }
+            }
+            // All K7c tiers share the same receiver threshold.
+            if let Some(first) = plan.k7.first() {
+                plan.signals.threshold = first.spec().1;
+            }
+        } else if !matches!(
             plan.suite.as_str(),
             "core" | "commercial" | "v0430-engines" | "all" | "pex_mesh"
         ) {
-            return Err("expected --suite core, commercial, v0430-engines, all or pex_mesh".into());
+            return Err(
+                "expected --suite core, commercial, v0430-engines, all, pex_mesh, k7a, k7b or k7c"
+                    .into(),
+            );
         }
         if plan.suite == "pex_mesh" {
             if zams.is_none() {
@@ -280,9 +375,10 @@ impl Plan {
                 plan.limits.peak_mv = 1.;
             }
             plan.limits.crossing_ps.get_or_insert(1.);
-        } else if ["--mesh-tiers", "--seed", "--reltol", "--abstol"]
-            .iter()
-            .any(|f| seen.contains(*f))
+        } else if (plan.k7.is_empty() && seen.contains("--mesh-tiers"))
+            || ["--seed", "--reltol", "--abstol"]
+                .iter()
+                .any(|f| seen.contains(*f))
         {
             return Err("mesh options require --suite pex_mesh".into());
         }
@@ -408,6 +504,7 @@ impl Plan {
                 .iter()
                 .position(|c| c.name == label)
                 .ok_or_else(|| format!("unknown reference {label}"))?,
+            None if rf => plan.cases.iter().position(|c| c.threads == 1).unwrap_or(0),
             None => plan
                 .cases
                 .iter()

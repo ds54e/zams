@@ -308,6 +308,8 @@ pub(super) struct TransientOptions {
     lump_caps: bool,
     profile_lumping: bool,
     fmax: Option<f64>,
+    explicit_rc_fmax: bool,
+    cli_noise_fmax: Option<String>,
     workers: usize,
     extraction: Option<Arc<crate::rc::Network>>,
     outputs: Observations,
@@ -328,6 +330,37 @@ pub(super) struct OptimizationStats {
     pub eliminated: usize,
     pub branches: (usize, usize),
     pub network: Option<crate::rc::Network>,
+    pub noise: Option<NoiseReductionStats>,
+}
+
+#[derive(Default)]
+pub(super) struct NoiseReductionStats {
+    pub noise_guard: &'static str,
+    pub noise_f_cut: f64,
+    pub protected_temperature: usize,
+    pub protected_noise: usize,
+    pub protected_disabled: usize,
+    pub protected_flicker: usize,
+    pub protected_nominal: usize,
+    pub rejected_clamps: usize,
+}
+
+impl NoiseReductionStats {
+    // Only ambient, ordinary Johnson sources can move into the passive
+    // network. Count all applicable reasons, even on an already probed card.
+    fn noise_exact(&mut self, rf: &crate::rf::Deck, name: &str) -> bool {
+        let temperature = rf.resistor_kelvin.contains_key(name);
+        let noise = rf.resistor_noise.get(name);
+        let nominal = rf.resistor_nominals.contains_key(name);
+        self.protected_temperature += usize::from(temperature);
+        self.protected_nominal += usize::from(nominal);
+        if let Some(model) = noise {
+            self.protected_noise += 1;
+            self.protected_disabled += usize::from(!model.enabled);
+            self.protected_flicker += usize::from(model.kf != 0.);
+        }
+        !temperature && noise.is_none() && !nominal
+    }
 }
 
 impl TransientOptions {
@@ -343,11 +376,54 @@ impl TransientOptions {
             lump_caps: false,
             profile_lumping: false,
             fmax,
+            explicit_rc_fmax: false,
+            cli_noise_fmax: None,
             workers,
             extraction,
             outputs: Observations::default(),
             result: Default::default(),
         }
+    }
+
+    pub fn configure_noise(&mut self, flags: &BTreeMap<String, String>) {
+        // The mx preset supplies an implicit fmax. A noise point needs an
+        // explicit request in addition to the per-point deck opt-in.
+        self.explicit_rc_fmax = flags.contains_key("--rc-fmax");
+        self.cli_noise_fmax = flags.get("--noise-fmax").cloned();
+    }
+
+    fn noise_ticer(&self, deck: &SpiceDeck) -> Option<NoiseReductionStats> {
+        let rc_fmax = self.fmax?;
+        if !self.explicit_rc_fmax || !option_bool(deck.options.get("trannoise_ticer")?)? {
+            return None;
+        }
+        // Check the bound point, since a sweep can change the noise band.
+        // As in noise_config, two supplied values must agree numerically.
+        // Leave invalid or conflicting settings to the usual noise validator.
+        let cli = self.cli_noise_fmax.as_deref();
+        let card = deck.options.get("trannoise_fmax").map(String::as_str);
+        let noise_fmax = crate::expr::scalar(cli.or(card)?).ok()?;
+        if !(noise_fmax > 0. && noise_fmax.is_finite()) {
+            return None;
+        }
+        if let (Some(_), Some(value)) = (cli, card) {
+            if crate::expr::scalar(value).ok()? != noise_fmax {
+                return None;
+            }
+        }
+        let f_cut = rc_fmax.max(10. * noise_fmax);
+        if !(std::f64::consts::TAU * f_cut).is_finite() {
+            return None;
+        }
+        Some(NoiseReductionStats {
+            noise_guard: if f_cut > rc_fmax {
+                "raised_cutoff"
+            } else {
+                "rc_fmax"
+            },
+            noise_f_cut: f_cut,
+            ..Default::default()
+        })
     }
 
     pub fn enable_mx_lumping(&mut self, reduced_newton: bool, profile: bool) {
@@ -513,10 +589,7 @@ impl Observations {
         self.all |= deck.noise.is_some()
             || deck.sens.is_some()
             || !rf.hb_readouts.is_empty()
-            || deck
-                .options
-                .keys()
-                .any(|k| k.starts_with("trannoise_") || k == "savecurrents");
+            || deck.options.contains_key("savecurrents");
         self.nodes
             .extend(deck.ic.keys().chain(deck.nodeset.keys()).cloned());
         for signal in measures.iter().flat_map(Measure::signals).flatten() {
@@ -628,6 +701,11 @@ struct PassiveScan<'a> {
     protected: HashSet<&'a str>,
     probes: Option<HashSet<&'a str>>,
     has_resistors: bool,
+}
+
+enum PassiveMode<'a> {
+    Standard { fold: bool },
+    Noise(&'a crate::rf::Deck, &'a mut NoiseReductionStats),
 }
 
 // Nominal BSIM4 pin loads for the MX budget only. The PEX capacitors
@@ -1280,14 +1358,16 @@ impl BoundLayout {
         deck: &'a SpiceDeck,
         indices: &HashMap<String, usize>,
         startup: &Startup,
-        fold: bool,
+        mut mode: PassiveMode<'_>,
         globals: &'a BTreeSet<String>,
     ) -> PassiveScan<'a> {
         // Prefix queries are finished. Use borrowed terminal names for
         // membership only, never to choose stamp or accumulation order.
         // Coupling budgets exclude probes and MiM pins. Stub pruning and
         // TICER also protect all ports and surviving non-RC terminals.
-        let mut probes = options.lump_caps.then(|| {
+        let protect_ic = !matches!(mode, PassiveMode::Standard { fold: false });
+        let lump = options.lump_caps && matches!(mode, PassiveMode::Standard { .. });
+        let mut probes = lump.then(|| {
             self.outputs
                 .nodes
                 .iter()
@@ -1322,6 +1402,12 @@ impl BoundLayout {
             }
         }
         for e in deck.elements() {
+            if let PassiveMode::Noise(rf, stats) = &mut mode {
+                if e.kind == 'r' && !stats.noise_exact(rf, &e.name) {
+                    protected.extend(e.nodes.iter().map(String::as_str));
+                    continue;
+                }
+            }
             if let Some(probes) = &mut probes {
                 if options.outputs.observes_current(&e.name) {
                     probes.extend(e.nodes.iter().map(String::as_str));
@@ -1332,10 +1418,10 @@ impl BoundLayout {
                 && e.nodes.len() == 2
                 && e.args.len() == 1
                 && !self.mim.contains_key(path)
-                && !(options.lump_caps && e.kind == 'c' && e.name.contains("mim"))
+                && !(lump && e.kind == 'c' && e.name.contains("mim"))
                 && !deck.models.contains_key(&e.args[0])
                 && !startup.capacitors.contains_key(&e.name)
-                && !(fold && deck.capacitor_ic.contains_key(&e.name))
+                && !(protect_ic && deck.capacitor_ic.contains_key(&e.name))
                 && !options.outputs.currents.contains(&e.name)
                 && (options.outputs.currents.is_empty()
                     || !e.name.contains('%')
@@ -1750,7 +1836,7 @@ impl BoundLayout {
         &mut self,
         options: &TransientOptions,
         deck: &SpiceDeck,
-        router: &ModelRouter,
+        (router, rf): (&ModelRouter, &crate::rf::Deck),
         lines: &mut Vec<SpiceLine>,
         startup: &mut Startup,
         parse: impl FnOnce(Vec<SpiceLine>) -> Result<SpiceDeck>,
@@ -1763,12 +1849,26 @@ impl BoundLayout {
         if options.outputs.all || self.outputs.all {
             return Ok((stats, None));
         }
+        // A noise setting vetoes topology changes unless this point opts in.
+        // Save-all and other observation constraints always take precedence.
+        if options.cli_noise_fmax.is_some()
+            || deck
+                .options
+                .keys()
+                .any(|k| k.starts_with("trannoise_") && k != "trannoise_ticer")
+        {
+            let Some(noise) = options.noise_ticer(deck) else {
+                return Ok((stats, None));
+            };
+            stats.noise = Some(noise);
+        }
+        let fmax = stats.noise.as_ref().map(|n| n.noise_f_cut).or(options.fmax);
         self.outputs
             .nodes
             .extend(options.outputs.nodes.iter().cloned());
-        // Every preset may drop an exact zero-current capacitor stub. Only
-        // folding presets merge, fold MOS or MiM cards.
-        let mut prune = !self.mismatch
+        // Under noise, even mx may only reduce the eligible RC graph.
+        let mut prune = stats.noise.is_none()
+            && !self.mismatch
             && deck.ic.is_empty()
             && !deck
                 .parameters
@@ -1787,7 +1887,7 @@ impl BoundLayout {
         // index and the exact MiM body comparisons.
         let parallel = options.workers > 1 && lines.len() >= PARALLEL_LAYOUT_MIN;
         let indices = std::thread::scope(|scope| {
-            if parallel && (fold || prune || options.fmax.is_some()) {
+            if parallel && (fold || prune || fmax.is_some()) {
                 scope.spawn(|| deck.elements());
             }
             let mut stack = vec![("", 0)];
@@ -1843,7 +1943,7 @@ impl BoundLayout {
         let Some(indices) = indices else {
             return Ok((stats, None));
         };
-        if fold || prune || options.fmax.is_some() {
+        if fold || prune || fmax.is_some() {
             let globals = global_nodes(lines);
             // MOS folding writes only M cards. Classify the original bound
             // terminals concurrently, including those of folded instances.
@@ -1863,7 +1963,11 @@ impl BoundLayout {
                         fold_mos();
                     }
                 }
-                self.scan_passives(options, deck, &indices, startup, fold, &globals)
+                let mode = match &mut stats.noise {
+                    Some(noise) => PassiveMode::Noise(rf, noise),
+                    None => PassiveMode::Standard { fold },
+                };
+                self.scan_passives(options, deck, &indices, startup, mode, &globals)
             });
             if fold || prune {
                 // A separately stamped extraction can connect an apparent
@@ -1877,7 +1981,7 @@ impl BoundLayout {
                     (prune && extraction.is_none()).then_some(&protected),
                 );
             }
-            let Some(fmax) = options.fmax else {
+            let Some(fmax) = fmax else {
                 return Ok((stats, None));
             };
             let shunts = if let Some(probes) = probes.filter(|_| fold) {
@@ -1893,6 +1997,7 @@ impl BoundLayout {
                 Self::insert_shunts(lines, shunts);
                 return Ok((stats, None));
             }
+            let rejected_clamps = stats.noise.as_mut().map(|n| &mut n.rejected_clamps);
             let reduce = |workers| {
                 crate::rc::Network::inline_reduction(
                     extraction,
@@ -1900,6 +2005,7 @@ impl BoundLayout {
                     &protected,
                     fmax,
                     workers,
+                    rejected_clamps,
                 )
             };
             // On large inline networks the reduced deck is independent of
@@ -2051,6 +2157,13 @@ fn binary_flag(x: f64) -> Result<bool> {
 }
 
 fn has_front_flag(cmd: &str, args: &str) -> bool {
+    if cmd.starts_with(['r', 'R']) {
+        return args.contains('=')
+            && args.to_ascii_lowercase().contains("noisy")
+            && comma_fields(args).is_ok_and(|fields| {
+                assignment_keys(&fields).any(|(_, k)| k.eq_ignore_ascii_case("noisy"))
+            });
+    }
     let options = cmd.eq_ignore_ascii_case(".option") || cmd.eq_ignore_ascii_case(".options");
     (options || cmd.starts_with(['m', 'M', 'n', 'N']))
         && args
@@ -2183,6 +2296,14 @@ fn record_warning(warnings: &std::sync::Mutex<BTreeSet<String>>, warning: String
     }
 }
 
+fn option_bool(value: &str) -> Option<bool> {
+    match lowercase(value).as_ref() {
+        "true" | "on" | "yes" | "1" => Some(true),
+        "false" | "off" | "no" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 fn resolve_options(deck: &mut SpiceDeck, cards: &Cards) -> Result<()> {
     // After selection and lowering the solver's BTreeMap holds the last
     // setting for each lowercase name. Report each once, in name order.
@@ -2210,16 +2331,12 @@ fn resolve_options(deck: &mut SpiceDeck, cards: &Cards) -> Result<()> {
                 Ok(_) => continue,
                 Err(e) => e.to_string(),
             },
-            "savecurrents" => match value.to_ascii_lowercase().as_str() {
-                "true" | "on" | "yes" | "1" => {
-                    *value = "true".into();
+            "savecurrents" | "trannoise_ticer" => match option_bool(value) {
+                Some(enabled) => {
+                    *value = enabled.to_string();
                     continue;
                 }
-                "false" | "off" | "no" | "0" => {
-                    *value = "false".into();
-                    continue;
-                }
-                _ => format!("invalid .options savecurrents={value}: expected a boolean (true/false, on/off, yes/no or 1/0)"),
+                None => format!("invalid .options {name}={value}: expected a boolean (true/false, on/off, yes/no or 1/0)"),
             },
             "maxord" => match crate::integer::<u8>(value) {
                 Ok(order @ 1..=2) => {
@@ -2243,6 +2360,9 @@ fn resolve_options(deck: &mut SpiceDeck, cards: &Cards) -> Result<()> {
     if !diagnostics.is_empty() {
         return Err(format!("invalid SPICE options\n{}", diagnostics.join("\n")).into());
     }
+    // The topology pass already consumed this setting. By itself it must
+    // never request a transient noise analysis.
+    deck.options.remove("trannoise_ticer");
     // Output encoding and plot compression are presentation controls.
     // Zams always emits uncompressed samples in the selected CLI format.
     for key in ["post", "probe", "ingold", "plotwinsize", "accurate"] {
@@ -4110,7 +4230,7 @@ impl<'a> Template<'a> {
                     let (stats, reduced) = layout.optimize(
                         options,
                         &bound,
-                        &data.router,
+                        (&data.router, &data.rf),
                         &mut out,
                         &mut data.startup,
                         |lines| parse(lines, data.root_params.clone()),
@@ -8961,6 +9081,16 @@ impl<'a> Expansion<'a> {
             if !m.is_finite() || m <= 0. {
                 return Err(format!("{cmd}: m must be finite and positive").into());
             }
+            if kind == "r" {
+                if let Some(expr) = params.remove("noisy") {
+                    if !binary_flag(number(&expr, "noisy")?)? {
+                        self.passives.noise.insert(
+                            scope.name(&cmd),
+                            resistor::Noise::disabled(m * scope.multiplier, line),
+                        );
+                    }
+                }
+            }
             if let Some(key) = params.keys().next() {
                 return Err(format!(
                     "unsupported {cmd} parameter {key}{}",
@@ -11718,6 +11848,9 @@ mod router_tests;
 
 #[cfg(test)]
 mod transient_optimization_tests;
+
+#[cfg(test)]
+mod trannoise_ticer_tests;
 
 #[cfg(test)]
 mod parameter_diagnostics;

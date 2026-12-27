@@ -25,9 +25,11 @@ Look for a 1 V divider output and about 0.63 V on the capacitor after 1 µs. Nex
 
 ## Release scope
 
-Zams v0.44.0 is pre-1.0. CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
+Zams v0.58.0 is pre-1.0. CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
-You can now [run SPICE in memory from C or Python](docs/integrations.md#c-and-python-sessions) and reuse a parsed deck across parameter changes. The [release notes](.github/release-notes/v0.44.0.md) also cover transient forks, sparse solvers, yield estimates and two-tone harmonic balance in the Rust APIs. The [changelog](CHANGELOG.md) covers earlier releases.
+Use [`--preset vx`](docs/cli.md#presets-and-accuracy) to skip idle OSDI devices while conserving charge. On a 23.7k-node full-RC SKY130 SAR (standard BSIM4 OSDI, 8 threads, [raw data](docs/benchmarks-v0580-vx.json)), `vx` ran 1.589× as fast as `mx` and matched all five codes. The largest crossing shift was 68.6 ps. Check critical edges against `cx`.
+
+[Optimize across corners](docs/cli.md#sizing-edits-and-rpc), compare SPEF revisions, characterize CMOS cells or [sweep cloned C and Python sessions](tools/zams-capi/README.md#clone-sessions-and-sweep-in-parallel). See the [release notes](.github/release-notes/v0.58.0.md) for measurements and limits and the [changelog](CHANGELOG.md) for release history.
 
 ## Benchmarks
 
@@ -73,7 +75,7 @@ Both presets match 5/5 ngspice ADC codes on each extraction. Full-RC maximum edg
 
 ## Working with Zams
 
-For an agent, start with [llms.txt](llms.txt) or its [release copy](https://raw.githubusercontent.com/ds54e/zams/v0.44.0/llms.txt).
+For an agent, start with [llms.txt](llms.txt) or its [release copy](https://raw.githubusercontent.com/ds54e/zams/v0.58.0/llms.txt).
 See [Contributing](CONTRIBUTING.md) to report a problem or run the checks.
 
 Licensed under [Apache-2.0](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)

@@ -2,6 +2,33 @@
 
 `sens` reads `.sens V(out)` or `.sens I(branch)`. Append `AC DEC 10 1 1meg` for phasors. `--probe` overrides the objective. DC/AC axes include passive values, controlled gains, diode Is/Vt, source parameters and OSDI instance W/L in metres. `--top-k K` orders by absolute derivative and preserves signs.
 
+## Compact device sensitivities
+
+For a DC amplifier or bandgap reference, run
+`zams sens amp.sp --compact bjt --probe 'v(out)' --param np.is,np.bf,q1.area --format json`.
+The adjoint differentiates the operating point of level-one NPN and PNP
+devices with linear R/C/L elements and independent DC sources. Changing
+`np.bf` affects every transistor using model `np`. Changing `q1.area` affects
+only Q1. Omit `--param` for all supported axes, including source biases.
+
+For a smooth transient with a trusted native library, run
+`zams sens stage.sp --compact osdi --osdi bsim4_ecl.osdi --probe 'v(out)' --param m1.w,m1.l,nch.vth0 --checkpoints 4 --format json`.
+The objective is the final voltage at the stop time on the `.tran` card.
+The reverse sweep includes DC initialization and holds accepted times fixed.
+The solver estimates local device partials at two step sizes and contracts
+them with the circuit adjoint. It rejects unresolved partials and unsupported
+device history. Omit `--checkpoints` to retain every stage. The default axes
+are instance W and L. Use `--param` to select other continuous geometry,
+multipliers or explicit real model fields. Each model derivative includes
+all instances using that card.
+
+Both modes accept `.sens V(out[,ref])` or a voltage probe override and require
+an unclamped DC start. Each row gives the flattened parameter name, its
+nominal value, the signed voltage derivative per parameter unit and the
+nominal `output_v`. For example, a width derivative is in V/m. Use
+`--format json` for a table that is byte-identical across worker counts.
+The `--json` result envelope also records the requested thread count.
+
 ## Design sensitivities
 
 For a single SPICE point with top-level parameters, use
@@ -106,6 +133,20 @@ the step near transitions between operating regions.
 For BSIM4 and PSP103 the [transient parameter selector](../crates/zams-solve/src/checkpoint_sens.rs) uses positive finite real instance coordinates supported by the descriptor. Candidates are `w`, `l`, `m`, `$mfactor`, `mult` and explicitly set `nf`, `ad`, `as`, `pd`, `ps`, `nrd`, `nrs`, `sa`, `sb`, `sd`. Aliases share a column. Integer-only BSIM4 `nf` is excluded. This covers continuous geometry and multipliers on replayable devices. Check the reported rows before assuming an axis exists. Use cx/ax without UIC or startup clamps. See [checkpoint limits](limits.md#incremental-simulation-and-checkpoint-limits).
 
 ## Rust solver adjoints
+
+For a lossless transmission line, `Circuit::dc_sensitivity` and
+`Circuit::ac_sensitivity` report `t1.z0` in ohms and `t1.td` in seconds.
+Both derivatives are zero at DC, where the line is an ideal connection.
+With `T1 near 0 out 0 Z0=50 TD=1n m=2`, the solver uses 25 Ω and reports
+the derivative per ohm of the 50 Ω card value, holding `m` fixed.
+
+For a smooth transient starting at DC, call
+`Simulator::tline_transient_sensitivity(stop, "t1.z0")` to differentiate
+the final voltages and branch currents on the accepted time grid.
+This method rejects `TRAL=on` and `--preset mx`. Line delay sensitivity
+(`t1.td`) is DC/AC-only. Changing the delay moves arrival breakpoints
+across interpolation knots, so the transient method rejects `t1.td`
+before advancing time.
 
 Call `checkpoint_sens::checkpointed_objective_sensitivity` with
 `CheckpointSchedule::single_sweep(budget)` for fixed or adaptive runs.

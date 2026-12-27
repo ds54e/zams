@@ -273,7 +273,7 @@ impl CompiledWatch {
 
     // Only the solver adapter may present both limits of a discontinuity.
     // Seal the horizon after all its instantaneous transitions.
-    fn record(&mut self, time: f64, state: &[f64], close: bool) -> Result<WatchVerdict> {
+    pub(crate) fn record(&mut self, time: f64, state: &[f64], close: bool) -> Result<WatchVerdict> {
         let start = self.time.unwrap_or(0.);
         if !(start..=self.t_stop).contains(&time) || (self.time.is_none() && time != 0.) {
             return Err(error("invalid watch timestamp or missing initial bias"));

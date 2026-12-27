@@ -1,15 +1,21 @@
 //! Implicit differentiation of threshold times on the recorded dense trajectory.
 use super::{
-    AdjointTape, CrossingSeed, DcMismatchDerivative, Measurement, Midpoint, TransientMismatch,
-    TransientParameter,
+    AdjointTape, CrossingSeed, DcMismatchDerivative, HalfStep, Measurement, Midpoint,
+    TransientMismatch, TransientParameter,
 };
-use crate::{error, voltage, Method, Node, Quadratic, Result, GAMMA, GROUND};
+use crate::{error, voltage, Node, Quadratic, Result, GAMMA, GROUND};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CrossingDirection {
     Rising,
     Falling,
     Either,
+}
+
+impl CrossingDirection {
+    fn matches(self, slope: f64) -> bool {
+        !matches!(self, Self::Rising if slope < 0.) && !matches!(self, Self::Falling if slope > 0.)
+    }
 }
 
 /// A fixed affine guard g = sum(weight * voltage) - threshold.
@@ -23,10 +29,12 @@ pub struct CrossingSpec {
     pub occurrence: usize,
 }
 
-pub(super) struct CrossingPoint {
+pub(super) struct CrossingPoint<'a> {
     pub time: f64,
     /// Time shift whose linearized voltage reaches the local extremum.
     pub headroom_s: f64,
+    // Independent dense solves are not stages of the time-stepping recurrence.
+    half: Option<HalfStep<'a>>,
 }
 
 impl CrossingSpec {
@@ -71,6 +79,51 @@ fn lagrange(u: f64, m: f64) -> [f64; 3] {
         u * (u - 1.) / (m * (m - 1.)),
         u * (u - m) / (1. - m),
     ]
+}
+
+impl Midpoint {
+    fn fraction(self) -> f64 {
+        if matches!(self, Self::TrBdf2) {
+            GAMMA
+        } else {
+            0.5
+        }
+    }
+
+    // Differentiate the very same polynomial at fixed u. Only a true
+    // implicit stage retains an independent middle weight.
+    fn crossing_seed(self, a: f64, b: f64, u: f64, scale: f64) -> Result<CrossingSeed> {
+        let mut weights = lagrange(u, self.fraction()).map(|w| scale * w);
+        let mut older = None;
+        let mid = weights[1];
+        match self {
+            Self::Chord => {
+                weights = [weights[0] + 0.5 * mid, 0., weights[2] + 0.5 * mid];
+            }
+            Self::History(t) => {
+                // correct_midpoint subtracts a scaled difference of
+                // consecutive secants, including on nonuniform meshes.
+                let h = b - a;
+                let k = 0.25 * h / (b - t);
+                let back = k * h / (a - t);
+                older = Some((t, -mid * back));
+                weights[0] += mid * (0.5 + k + back);
+                weights[1] = 0.;
+                weights[2] += mid * (0.5 - k);
+            }
+            Self::TrBdf2 | Self::Half { .. } => {}
+        }
+        if weights.iter().any(|w| !w.is_finite()) || older.is_some_and(|(_, w)| !w.is_finite()) {
+            return Err(error("non-finite crossing weight"));
+        }
+        Ok(CrossingSeed {
+            start: a,
+            end: b,
+            weights,
+            older,
+            midpoint: self,
+        })
+    }
 }
 
 // Keep exact sample zeros at their recorded fractions. In particular,
@@ -124,10 +177,28 @@ fn step_roots(p: Quadratic, middle: f64, right: f64, m: f64) -> Result<Vec<f64>>
 // the adjacent endpoints, allowing for the two different step lengths.
 fn check_chord((h, slope): (f64, f64), (other_h, other): (f64, f64)) -> Result<()> {
     let correction = (other - slope) * (h / (h + other_h));
-    if other != 0. && correction.abs() >= 0.5 * slope.abs() {
+    if !correction.is_finite() || (other != 0. && correction.abs() >= 0.5 * slope.abs()) {
         return Err(error(
             "grazing threshold crossing (inconsistent adjacent slopes)",
         ));
+    }
+    Ok(())
+}
+
+// dg/du = h * dg/dt. Check resolution in both guard and physical units.
+fn checked_slew(slope: f64, h: f64, atol: f64) -> Result<f64> {
+    let slew = slope / h;
+    if !slew.is_finite() || slew.abs() <= 1e-12 || slope.abs() <= 16. * atol {
+        return Err(error(
+            "grazing crossing (near-zero slope or non-finite slew)",
+        ));
+    }
+    Ok(slew)
+}
+
+fn check_corner(incoming: f64, outgoing: f64) -> Result<()> {
+    if !outgoing.is_finite() || (incoming - outgoing).abs() > 1e-10 * incoming.abs() {
+        return Err(error("non-differentiable crossing at a waveform corner"));
     }
     Ok(())
 }
@@ -142,18 +213,11 @@ impl Measurement {
         direction: CrossingDirection,
         atol: f64,
     ) -> Result<()> {
-        let m = if matches!(midpoint, Midpoint::TrBdf2) {
-            GAMMA
-        } else {
-            0.5
-        };
+        let m = midpoint.fraction();
         let h = b - a;
         let p = Quadratic::through(left, middle, right, m);
         if let Some(incoming) = self.knot_slope.take() {
-            let outgoing = p.b / h;
-            if !outgoing.is_finite() || (incoming - outgoing).abs() > 1e-10 * incoming.abs() {
-                return Err(error("non-differentiable crossing at a waveform corner"));
-            }
+            check_corner(incoming, p.b / h)?;
         }
         let dv = right - left;
         let secant = (h, dv / h);
@@ -174,17 +238,11 @@ impl Measurement {
             // from the secant by +/- p.a. A turn or at least 50%
             // variation makes the bracket unreliable near an extremum.
             let slope = 2. * p.a * u + p.b;
-            if (direction == CrossingDirection::Rising && slope < 0.)
-                || (direction == CrossingDirection::Falling && slope > 0.)
-            {
+            if !direction.matches(slope) {
                 continue;
             }
-            if !(slope / h).is_finite()
-                || slope.abs() <= 16. * atol
-                || (slope / h).abs() <= 1e-12
-                || !dv.is_finite()
-                || dv.abs() <= 16. * atol
-            {
+            let slew = checked_slew(slope, h, atol)?;
+            if !dv.is_finite() || dv.abs() <= 16. * atol {
                 return Err(error(
                     "grazing or non-finite threshold crossing (near-zero slope)",
                 ));
@@ -200,41 +258,10 @@ impl Measurement {
                 ));
             }
             if u == 1. && right == 0. {
-                self.knot_slope = Some(slope / h);
+                self.knot_slope = Some(slew);
             }
             self.value = if u == 1. { b } else { a + u * h };
-            // Differentiate the very same polynomial at fixed u.
-            let mut weights = lagrange(u, m).map(|w| (-h / slope) * w);
-            let mut older = None;
-            let mid = weights[1];
-            match midpoint {
-                Midpoint::Chord => {
-                    weights = [weights[0] + 0.5 * mid, 0., weights[2] + 0.5 * mid];
-                }
-                Midpoint::History(t) => {
-                    // correct_midpoint subtracts a scaled difference
-                    // of consecutive secants. A limited correction has
-                    // a zero endpoint slope and was rejected above.
-                    let k = 0.25 * h / (b - t);
-                    let back = k * h / (a - t);
-                    older = Some((t, -mid * back));
-                    weights[0] += mid * (0.5 + k + back);
-                    weights[1] = 0.;
-                    weights[2] += mid * (0.5 - k);
-                }
-                Midpoint::TrBdf2 | Midpoint::Half { .. } => {}
-            }
-            if weights.iter().any(|w| !w.is_finite()) || older.is_some_and(|(_, w)| !w.is_finite())
-            {
-                return Err(error("non-finite crossing weight"));
-            }
-            self.crossing = Some(CrossingSeed {
-                start: a,
-                end: b,
-                weights,
-                older,
-                midpoint,
-            });
+            self.crossing = Some(midpoint.crossing_seed(a, b, u, -h / slope)?);
             break;
         }
         Ok(())
@@ -243,7 +270,7 @@ impl Measurement {
 
 #[test]
 fn inductive_feed_inherits_bias_at_first_step_trigger() -> Result<()> {
-    use crate::{parse_netlist, Config, Simulator};
+    use crate::{parse_netlist, Config, Method, Simulator};
     let c = parse_netlist(
         "* forced current with a biased return
 Iin 0 feed PWL(0 0 10n -1m)
@@ -298,7 +325,7 @@ fn sign_change_rounding_across_stage_counts_once() {
 }
 
 impl AdjointTape {
-    /// Differentiate a simple crossing on a fixed TR-BDF2 mesh. Each step
+    /// Differentiate a simple crossing on the recorded, fixed mesh. Each step
     /// owns (start, end], so an endpoint uses the incoming slope exactly once.
     /// A grazing crossing (|dg/dt| * h <= 16 * recorded atol) is ill-conditioned.
     pub fn crossing_gradient(
@@ -330,14 +357,30 @@ impl AdjointTape {
         workers: usize,
     ) -> Result<TimingSensitivity> {
         let mut rhs = vec![vec![0.; self.injectable.len()]; self.biases.len()];
-        let mut time = self.seed_crossing(target, 1., &mut rhs)?.time;
-        if let Some(trigger) = trigger {
-            time -= self.seed_crossing(trigger, -1., &mut rhs)?.time;
+        let target = self.seed_crossing(target, 1., &mut rhs)?;
+        let trigger = trigger
+            .map(|spec| self.seed_crossing(spec, -1., &mut rhs))
+            .transpose()?;
+        let time = target.time - trigger.as_ref().map_or(0., |p| p.time);
+        if params.is_empty() && workers > 0 {
+            return Ok(TimingSensitivity {
+                time,
+                parameters: Vec::new(),
+            });
         }
-        Ok(TimingSensitivity {
-            time,
-            parameters: self.derivatives(rhs, params, workers)?,
-        })
+        // Combine the signed seeds before factoring a shared half-step.
+        let (half, extra) = match (target.half, trigger.and_then(|p| p.half)) {
+            (Some(mut a), Some(b)) if a.step == b.step => {
+                for (x, y) in a.lambda.iter_mut().zip(b.lambda) {
+                    *x += y;
+                }
+                (Some(a), None)
+            }
+            pair => pair,
+        };
+        let parameters =
+            self.derivatives_with_halves(rhs, params, workers, half.into_iter().chain(extra))?;
+        Ok(TimingSensitivity { time, parameters })
     }
 
     pub(super) fn seed_crossing(
@@ -345,7 +388,7 @@ impl AdjointTape {
         spec: &CrossingSpec,
         sign: f64,
         rhs: &mut [Vec<f64>],
-    ) -> Result<CrossingPoint> {
+    ) -> Result<CrossingPoint<'_>> {
         if spec.occurrence == 0
             || !spec.threshold.is_finite()
             || spec.terms.is_empty()
@@ -356,55 +399,89 @@ impl AdjointTape {
         {
             return Err(error("invalid crossing specification"));
         }
-        let guard = |i: usize| {
+        let guard = |x: &[f64]| {
             spec.terms
                 .iter()
-                .map(|&(n, w)| w * voltage(&self.biases[i].x, n))
+                .map(|&(n, w)| w * voltage(x, n))
                 .sum::<f64>()
                 - spec.threshold
         };
-        let mut remaining = spec.occurrence;
-        let mut left = guard(0);
-        for (index, step) in self.steps.iter().enumerate() {
-            if step.method != Method::TrBdf2 {
-                return Err(error("crossing sensitivity requires TR-BDF2"));
+        let middle_guard = |i: usize| {
+            let (kind, stage, _) = &self.dense[i];
+            if matches!(kind, Midpoint::TrBdf2) {
+                guard(&self.biases[self.steps[i].endpoint - 1].x)
+            } else {
+                guard(stage)
             }
+        };
+        let mut remaining = spec.occurrence;
+        let mut start = 0;
+        let mut left = guard(&self.biases[start].x);
+        let mut previous = None;
+        for (index, step) in self.steps.iter().enumerate() {
             let end = step.endpoint;
-            let middle = guard(end - 1);
-            let right = guard(end);
-            let p = Quadratic::through(left, middle, right, GAMMA);
-            left = right;
-            for u in step_roots(p, middle, right, GAMMA)? {
+            let midpoint = self.dense[index].0;
+            let m = midpoint.fraction();
+            let middle = middle_guard(index);
+            let right = guard(&self.biases[end].x);
+            let p = Quadratic::through(left, middle, right, m);
+            let dv = right - left;
+            let secant = (step.h, dv / step.h);
+            if matches!(midpoint, Midpoint::Chord) && left == 0. && right == 0. {
+                return Err(error(
+                    "grazing crossing on a flat chord (refine the mesh or use TR-BDF2 interior samples)",
+                ));
+            }
+            // A double root can round to a negative discriminant. Do not
+            // silently jump over that contact to a later simple crossing.
+            if p.a != 0. && p.grazing(self.atol) {
+                return Err(error("grazing crossing at a transient extremum"));
+            }
+            for u in step_roots(p, middle, right, m)? {
                 if u == 0. && p.c == 0. {
                     continue;
                 }
-                // dg/du = h * dg/dt. Test in guard units before dividing.
                 let slope = 2. * p.a * u + p.b;
-                if (spec.direction == CrossingDirection::Rising && slope < 0.)
-                    || (spec.direction == CrossingDirection::Falling && slope > 0.)
-                {
+                if !spec.direction.matches(slope) {
                     continue;
                 }
-                if !slope.is_finite() || slope.abs() <= 16. * self.atol {
-                    return Err(error("grazing crossing in transient sensitivity"));
-                }
+                let slew = checked_slew(slope, step.h, self.atol)?;
+                let next = self.steps.get(index + 1);
                 if u == 1. && right == 0. {
-                    if let Some(next) = self.steps.get(index + 1) {
-                        if next.method != Method::TrBdf2 {
-                            return Err(error("crossing sensitivity requires TR-BDF2"));
-                        }
-                        // The outgoing polynomial starts at zero. Its first
-                        // nonzero coefficient gives the sign just after the join.
-                        let j = next.endpoint;
-                        let q = Quadratic::through(0., guard(j - 1), guard(j), GAMMA);
-                        let outgoing = if q.b != 0. { q.b } else { q.a };
-                        if !outgoing.is_finite() || outgoing == 0. {
+                    if let Some(next) = next {
+                        let q = Quadratic::through(
+                            0.,
+                            middle_guard(index + 1),
+                            guard(&self.biases[next.endpoint].x),
+                            self.dense[index + 1].0.fraction(),
+                        );
+                        let outgoing = q.b / next.h;
+                        if !outgoing.is_finite() || outgoing.abs() <= 1e-12 {
                             return Err(error("grazing crossing at transient boundary"));
                         }
+                        // A shared turning contact is not an occurrence.
                         if outgoing.signum() != slope.signum() {
                             continue;
                         }
+                        check_corner(slew, outgoing)?;
                     }
+                }
+                if matches!(midpoint, Midpoint::Chord) {
+                    if let Some(adjacent) = previous {
+                        check_chord(secant, adjacent)?;
+                    }
+                    if let Some(next) = next {
+                        let dv = guard(&self.biases[next.endpoint].x) - right;
+                        check_chord(secant, (next.h, dv / next.h))?;
+                    }
+                }
+                // A TR-BDF2 stage can resolve two simple roots even at equal
+                // endpoint voltages. For reconstructed midpoints reject turns
+                // and limited corrections just as in observe_crossing.
+                if !matches!(midpoint, Midpoint::TrBdf2)
+                    && (dv.abs() <= 16. * self.atol || p.a.abs() >= 0.5 * dv.abs())
+                {
+                    return Err(error("grazing crossing (inconsistent endpoint slopes)"));
                 }
                 remaining -= 1;
                 if remaining > 0 {
@@ -412,21 +489,17 @@ impl AdjointTape {
                 }
                 // dt/dx_j = -L_j(u) * dg/dx / (dg/dt). Accumulate even
                 // when both crossings use the same step or share an endpoint.
-                let scale = -sign * step.h / slope;
-                for (row, basis) in rhs[end - 2..=end].iter_mut().zip(lagrange(u, GAMMA)) {
-                    for &(node, weight) in &spec.terms {
-                        if node != GROUND {
-                            row[node.0] += scale * basis * weight;
-                            if !row[node.0].is_finite() {
-                                return Err(error("non-finite crossing weight"));
-                            }
-                        }
-                    }
-                }
+                let seed = midpoint.crossing_seed(
+                    self.biases[start].t,
+                    self.biases[end].t,
+                    u,
+                    -sign * step.h / slope,
+                )?;
+                let half = self.scatter_crossing(index, spec, seed, rhs)?;
                 let time = if u == 1. {
                     self.biases[end].t
                 } else {
-                    self.biases[end - 2].t + u * step.h
+                    self.biases[start].t + u * step.h
                 };
                 // Around the root, g(u+d) = slope*d + a*d². The voltage
                 // headroom to its vertex is slope²/(4|a|). Divide by the
@@ -436,9 +509,502 @@ impl AdjointTape {
                 } else {
                     0.25 * step.h * (slope / p.a).abs()
                 };
-                return Ok(CrossingPoint { time, headroom_s });
+                return Ok(CrossingPoint {
+                    time,
+                    headroom_s,
+                    half,
+                });
             }
+            previous = Some(secant);
+            start = end;
+            left = right;
         }
         Err(error("requested transient crossing not found"))
+    }
+
+    fn scatter_crossing(
+        &self,
+        index: usize,
+        spec: &CrossingSpec,
+        seed: CrossingSeed,
+        rhs: &mut [Vec<f64>],
+    ) -> Result<Option<HalfStep<'_>>> {
+        let add = |row: &mut [f64], scale: f64| -> Result<()> {
+            for &(node, weight) in &spec.terms {
+                if node != GROUND {
+                    row[node.0] += scale * weight;
+                    if !row[node.0].is_finite() {
+                        return Err(error("non-finite crossing weight"));
+                    }
+                }
+            }
+            Ok(())
+        };
+        let start_of = |i: usize| self.steps[..i].last().map_or(0, |s| s.endpoint);
+        let end = self.steps[index].endpoint;
+        let start = start_of(index);
+        let [left, mid, right] = seed.weights;
+        add(&mut rhs[start], left)?;
+        add(&mut rhs[end], right)?;
+        // History before the tape is fixed. The previous accepted endpoint
+        // can itself follow a TR-BDF2 stage, so count steps, not samples.
+        if let Some((_, w)) = seed.older {
+            let older = index.checked_sub(1).map(start_of);
+            // correct_midpoint limits each row separately. A moving
+            // reference can hide a clipped row in an otherwise smooth
+            // guard. Its unrestricted history weights would be wrong.
+            for &(node, weight) in &spec.terms {
+                if node == GROUND || weight == 0. || w == 0. {
+                    continue;
+                }
+                let a = self.biases[start].x[node.0];
+                let b = self.biases[end].x[node.0];
+                let chord = 0.5 * (a + b);
+                let limit = 0.25 * (b - a).abs();
+                let stage = self.dense[index].1[node.0];
+                let flat = a == b && older.is_some_and(|k| self.biases[k].x[node.0] != a);
+                if (flat || stage != chord) && (stage == chord - limit || stage == chord + limit) {
+                    return Err(error("grazing crossing on a limited dense midpoint"));
+                }
+            }
+            if let Some(older) = older {
+                add(&mut rhs[older], w)?;
+            }
+        }
+        match seed.midpoint {
+            Midpoint::TrBdf2 => add(&mut rhs[end - 1], mid)?,
+            Midpoint::Half { alpha, flow } if mid != 0. => {
+                let mut half = self.half_step(index, start, alpha, flow);
+                add(&mut half.lambda, mid)?;
+                return Ok(Some(half));
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{brent, parse_netlist, Config, Method, Simulator};
+
+    const METHODS: [Method; 5] = [
+        Method::TrBdf2,
+        Method::BackwardEuler,
+        Method::Trapezoidal,
+        Method::SpiceTrap,
+        Method::Gear2,
+    ];
+    const STOP: f64 = 0.84e-9;
+    const NOMINAL: [f64; 5] = [16e-6, 1e-14, 2000., 90e-15, 650.];
+    const AXES: [&str; 5] = ["m1.w", "d1.is", "r1", "c1", "rg"];
+
+    fn grids() -> impl Iterator<Item = (Method, bool)> {
+        // Adaptive Euler solves a half-step and adaptive SpiceTrap uses
+        // history. Their fixed-step variants both interpolate chords.
+        METHODS
+            .into_iter()
+            .map(|m| (m, false))
+            .chain([(Method::BackwardEuler, true), (Method::SpiceTrap, true)])
+    }
+
+    fn inverter(
+        [width, saturation, load, cap, gate]: [f64; 5],
+        method: Method,
+        adaptive: bool,
+        osdi_workers: usize,
+    ) -> Result<Simulator> {
+        let c = parse_netlist(&format!(
+            "* Diode-clamped NMOS inverter with an RC input
+Vdd dd 0 1.2
+Vin in 0 PWL(0 0 0.65n 1.2)
+Rg in g {gate}
+Cg g 0 100f
+M1 out g 0 0 n W={width} L=1u
+.model n NMOS(level=1 kp=130u vto=0.36 lambda=0.04)
+D1 out 0 {saturation} 0.026
+R1 dd out {load}
+C1 out 0 {cap}"
+        ))?;
+        Simulator::new(
+            c,
+            Config {
+                method,
+                adaptive,
+                initial_step: 12e-12,
+                max_step: 12e-12,
+                atol: if adaptive { 1e-9 } else { 1e-13 },
+                rtol: if adaptive { 2e-4 } else { 1e-10 },
+                osdi_workers,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )
+    }
+
+    fn timings(tape: &AdjointTape, workers: usize) -> Result<[TimingSensitivity; 2]> {
+        let node = |name| tape.circuit.node(name).unwrap();
+        let trigger = CrossingSpec::new(node("g"), 0.54, CrossingDirection::Rising);
+        let mut target = CrossingSpec::new(node("out"), 0., CrossingDirection::Falling);
+        target.terms.push((node("dd"), -0.3));
+        let params = AXES.map(|name| TransientParameter::Primitive(name.into()));
+        Ok([
+            tape.crossing_gradient(&target, &params, workers)?,
+            tape.delay_gradient(&trigger, &target, &params, workers)?,
+        ])
+    }
+
+    #[test]
+    fn inverter_crossing_and_delay_richardson() -> Result<()> {
+        for (method, adaptive) in grids() {
+            let tape = AdjointTape::record(&mut inverter(NOMINAL, method, adaptive, 1)?, STOP)?;
+            let result = timings(&tape, 1)?;
+            // Rebuild and rebias each perturbation. Freeze the accepted stencils
+            // and independently bracket both edges on the forward dense output.
+            let forward = |values| -> Result<_> {
+                let mut sim = inverter(values, method, adaptive, 1)?;
+                let gate = sim.circuit.node("g").unwrap();
+                let out = sim.circuit.node("out").unwrap();
+                let dd = sim.circuit.node("dd").unwrap();
+                let mut trigger = None;
+                for step in &tape.steps {
+                    let end = tape.biases[step.endpoint].t;
+                    let s = sim.frozen_adjoint_step(end, step.method)?;
+                    let rising = |u| s.node_at(gate, u) - 0.54;
+                    let falling = |u| s.node_at(out, u) - 0.3 * s.node_at(dd, u);
+                    if rising(0.) < 0. && rising(1.) >= 0. {
+                        let nominal = result[0].time - result[1].time;
+                        assert!(
+                            s.start < nominal && nominal < s.end,
+                            "{method:?} changed trigger bracket"
+                        );
+                        trigger = Some(s.time_at(brent(0., 1., 1e-14, rising)?));
+                    }
+                    if falling(0.) > 0. && falling(1.) <= 0. {
+                        let nominal = result[0].time;
+                        assert!(
+                            s.start < nominal && nominal < s.end,
+                            "{method:?} changed target bracket, nominal {nominal:e} vs {:e}..{:e}",
+                            s.start,
+                            s.end
+                        );
+                        let time = s.time_at(brent(0., 1., 1e-14, falling)?);
+                        return Ok([time, time - trigger.expect("input crosses first")]);
+                    }
+                }
+                panic!("{method:?} missed the output edge")
+            };
+            for (s, reference) in result.iter().zip(forward(NOMINAL)?) {
+                assert!(
+                    (s.time / reference - 1.).abs() < 1e-9,
+                    "{method:?} {} vs {reference}",
+                    s.time
+                );
+            }
+            let mut worst = 0_f64;
+            for (i, name) in AXES.iter().enumerate() {
+                let central = |h: f64| -> Result<_> {
+                    let mut hi = NOMINAL;
+                    let mut lo = NOMINAL;
+                    hi[i] += h;
+                    lo[i] -= h;
+                    let (p, m) = (forward(hi)?, forward(lo)?);
+                    Ok([0, 1].map(|j| (p[j] - m[j]) / (hi[i] - lo[i])))
+                };
+                // Stay on the same polynomial even on the short adaptive steps.
+                let h = NOMINAL[i] * if adaptive { 1e-5 } else { 1e-3 };
+                let (coarse, fine) = (central(h)?, central(0.5 * h)?);
+                for (j, s) in result.iter().enumerate() {
+                    let fd = (4. * fine[j] - coarse[j]) / 3.;
+                    let adj = s.parameters[i].derivative;
+                    let relative = ((adj - fd) / fd).abs();
+                    assert!(
+                        relative <= 1e-6,
+                        "{method:?} {name} [{j}] {adj:e} vs {fd:e}, error {relative:e}"
+                    );
+                    worst = worst.max(relative);
+                }
+            }
+            eprintln!(
+                "{method:?} adaptive={adaptive} inverter worst Richardson relative error {worst:e}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tral_nonlinear_crossing_and_delay_central_differences() -> Result<()> {
+        for (method, adaptive) in grids() {
+            for certify in [false, true] {
+                check_tral_edges(method, adaptive, certify)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_tral_edges(method: Method, adaptive: bool, certify: bool) -> Result<()> {
+        use crate::adjoint::{ParamScope, ScopedParam};
+        use crate::{linear::Backend, CircuitBuilder, Source, TralConfig};
+
+        const H: f64 = 1. / 131072.;
+        const END: f64 = 24. * H;
+        const R: f64 = 256.;
+        const Q: f64 = 1. / 1048576.;
+        let case = format!("{method:?} adaptive={adaptive} certify={certify}");
+        let params = [
+            TransientParameter::Primitive("r1".into()),
+            TransientParameter::Osdi(ScopedParam {
+                instance: 0,
+                name: "qcoef".into(),
+                scope: ParamScope::Model,
+                step: Q * 1e-3,
+            }),
+        ];
+        let build = |[r, qcoef]: [f64; 2]| -> Result<_> {
+            // The only storage is the native Q(v) = qcoef * v².
+            let mut b = CircuitBuilder::with_mock_model("quadratic")?;
+            // Resolve the Gear predictor's first correction on native
+            // steps. Keep the ramp small enough to certify latent ones.
+            b.set_newton_tolerances(5e-6, 1e-14, 1e-10)?;
+            let input = b.node("in");
+            let out = b.node("out");
+            b.voltage(input, GROUND, Source::Pwl(vec![(0., 1.), (END, 1.01)]));
+            b.resistor(input, out, r);
+            b.record_sens_primitive("r1", 'r', None);
+            b.resistor(out, GROUND, R);
+            b.add_osdi_instance(
+                "quadratic",
+                &[("qcoef".into(), qcoef)],
+                &[],
+                &[],
+                &[out, GROUND],
+                27.,
+            )?;
+            let config = Config {
+                method,
+                adaptive,
+                backend: Backend::Sparse,
+                initial_step: H,
+                max_step: H,
+                rtol: 1e-3,
+                tral: Some(TralConfig {
+                    certify,
+                    rho_v: 5e-3,
+                    max_latent_steps: if certify { 1 } else { 5 },
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            Ok((Simulator::new(b.build()?, config, vec![], true)?, out))
+        };
+        let (mut sim, out) = build([R, Q])?;
+        let tape = AdjointTape::record(&mut sim, END)?;
+        assert!(sim.tral_stats().latent_hits > 0);
+        if certify {
+            assert!(sim.tral_stats().certify_evals > 0);
+            assert_eq!(sim.tral_stats().defect_wakes, 0);
+        }
+        // Fix both levels inside distinct latent steps. Trap and
+        // adaptive Euler then require two independent affine solves.
+        let [trigger, target] = [9, 15].map(|i| {
+            let start = tape.steps[i - 1].endpoint;
+            let end = tape.steps[i].endpoint;
+            assert_eq!(tape.steps[i].method, method);
+            assert!(!tape.stages[end - 1].tral.is_empty(), "{case}");
+            if method == Method::Trapezoidal || (method == Method::BackwardEuler && adaptive) {
+                assert!(matches!(tape.dense[i].0, Midpoint::Half { .. }), "{case}");
+                assert!(!tape.dense[i].2.is_empty(), "{case}");
+                if !certify {
+                    // The parent also needs the affine history correction.
+                    assert!(!tape.stages[start - 1].tral.is_empty(), "{case}");
+                }
+            }
+            let left = tape.biases[start].x[out.0];
+            let right = tape.biases[end].x[out.0];
+            CrossingSpec::new(out, 0.5 * (left + right), CrossingDirection::Rising)
+        });
+        let results = [
+            tape.crossing_gradient(&target, &params, 1)?,
+            tape.delay_gradient(&trigger, &target, &params, 1)?,
+        ];
+        // Rebuild and rebias each perturbation. Ordinary steps must
+        // keep the same mesh and anchors up to both bracketed roots.
+        let forward = |values| -> Result<_> {
+            let (mut sim, out) = build(values)?;
+            let mut steps = tape.steps.iter();
+            let mut edge = |level: f64, nominal: f64| -> Result<f64> {
+                for step in steps.by_ref() {
+                    let (s, _) = sim.step(END)?;
+                    assert_eq!(s.end, tape.biases[step.endpoint].t);
+                    assert_eq!(s.method, step.method);
+                    assert_eq!(
+                        sim.has_latent_tral_anchor(),
+                        !tape.stages[step.endpoint - 1].tral.is_empty()
+                    );
+                    let guard = |u| s.node_at(out, u) - level;
+                    if guard(0.) < 0. && guard(1.) > 0. {
+                        assert!(s.start < nominal && nominal < s.end);
+                        return Ok(s.time_at(brent(0., 1., 1e-14, guard)?));
+                    }
+                }
+                panic!("{case} missed crossing at {level:e}")
+            };
+            let start = edge(trigger.threshold, results[0].time - results[1].time)?;
+            let end = edge(target.threshold, results[0].time)?;
+            Ok([end, end - start])
+        };
+        for (result, time) in results.iter().zip(forward([R, Q])?) {
+            assert!((result.time / time - 1.).abs() <= 1e-9, "{case}");
+        }
+        let mut worst = 0_f64;
+        // R also shifts the DC bias, so it needs a smaller relative step.
+        for (i, h) in [R * 5e-7, Q * 2e-4].into_iter().enumerate() {
+            for delta in [h, 0.5 * h] {
+                let mut hi = [R, Q];
+                let mut lo = hi;
+                hi[i] += delta;
+                lo[i] -= delta;
+                let (p, m) = (forward(hi)?, forward(lo)?);
+                for (j, result) in results.iter().enumerate() {
+                    let fd = (p[j] - m[j]) / (hi[i] - lo[i]);
+                    let adj = result.parameters[i].derivative;
+                    let rel = ((adj - fd) / fd).abs();
+                    let axis = ["r1", "qcoef"][i];
+                    let measure = ["crossing", "delay"][j];
+                    assert!(
+                        rel <= 1e-6,
+                        "{case} {measure} {axis} h={delta:e} {adj:e} vs {fd:e}, error {rel:e}"
+                    );
+                    worst = worst.max(rel);
+                }
+            }
+        }
+        eprintln!("{case} worst TRAL relative error {worst:e}");
+        Ok(())
+    }
+
+    fn bits(results: &[TimingSensitivity; 2]) -> Vec<u64> {
+        results
+            .iter()
+            .flat_map(|s| std::iter::once(s.time).chain(s.parameters.iter().map(|p| p.derivative)))
+            .map(f64::to_bits)
+            .collect()
+    }
+
+    #[test]
+    fn crossing_and_delay_zero_ulp() -> Result<()> {
+        for (method, adaptive) in grids() {
+            let run = |workers| {
+                let tape =
+                    AdjointTape::record(&mut inverter(NOMINAL, method, adaptive, workers)?, STOP)?;
+                timings(&tape, workers).map(|s| bits(&s))
+            };
+            let serial = run(1)?;
+            if method == Method::TrBdf2 {
+                // Recorded at 03f21441, time then AXES for each objective.
+                assert_eq!(
+                    serial,
+                    [
+                        0x3e09e637ecdc4697,
+                        0xbf0051aa54afb12d,
+                        0xc0790394226dcbac,
+                        0xbd4c608f17287829,
+                        0x4091251954140e60,
+                        0x3d43c190cf342a9c,
+                        0x3dfb3fe2f56130be,
+                        0xbf0051aa54afb12d,
+                        0xc0790394226dcbac,
+                        0xbd4c608f17287829,
+                        0x4091251954140e60,
+                        0x3d27ffcf0a2230b9,
+                    ]
+                );
+            }
+            assert_eq!(serial, run(4)?, "{method:?} adaptive={adaptive}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_edges_share_one_step_and_track_the_reference() -> Result<()> {
+        let c = parse_netlist("Vin in 0 PWL(0 0 4 4 8 0 12 4)\nVref ref 0 0.5")?;
+        let edge = |weight| CrossingSpec {
+            terms: vec![
+                (c.node("in").unwrap(), 1.),
+                (c.node("ref").unwrap(), weight),
+            ],
+            threshold: 1.,
+            direction: CrossingDirection::Rising,
+            occurrence: 2,
+        };
+        let params = [TransientParameter::Primitive("vref".into())];
+        for method in METHODS {
+            let config = Config {
+                method,
+                adaptive: false,
+                initial_step: 1.,
+                max_step: 1.,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c.clone(), config, vec![], true)?;
+            let tape = AdjointTape::record(&mut sim, 12.)?;
+            // Both edges lie on [9, 10]. The ramp rises by one volt per second.
+            let target = tape.crossing_gradient(&edge(-1.), &params, 1)?;
+            let delay = tape.delay_gradient(&edge(-0.5), &edge(-1.), &params, 1)?;
+            assert!((target.time - 9.5).abs() < 1e-13, "{method:?}");
+            assert!((delay.time - 0.25).abs() < 1e-13, "{method:?}");
+            assert!(
+                (delay.parameters[0].derivative - 0.5).abs() < 1e-13,
+                "{method:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn grazing_and_corner_guards() -> Result<()> {
+        let record = |c, method, stop| {
+            let config = Config {
+                method,
+                adaptive: false,
+                initial_step: 1.,
+                max_step: 1.,
+                ..Default::default()
+            };
+            AdjointTape::record(&mut Simulator::new(c, config, vec![], true)?, stop)
+        };
+        let c = parse_netlist(
+            "* Flat interval, unresolved slew, sharp corner and turning contact
+Vflat flat 0 1
+Vslow slow 0 PWL(0 0 2 2e-10)
+Vkink kink 0 PWL(0 0 1 1 2 3)
+Vturn turn 0 PWL(0 0 1 1 2 0)",
+        )?;
+        for method in METHODS {
+            let tape = record(c.clone(), method, 2.)?;
+            for (name, threshold, reason) in [
+                ("flat", 1., "grazing"),
+                ("slow", 5e-11, "grazing"),
+                ("kink", 1., "corner"),
+                ("turn", 1., "not found"),
+            ] {
+                let edge =
+                    CrossingSpec::new(c.node(name).unwrap(), threshold, CrossingDirection::Either);
+                let err = tape.crossing_gradient(&edge, &[], 1).unwrap_err();
+                assert!(err.to_string().contains(reason), "{method:?} {name} {err}");
+            }
+        }
+        // Integrating the ramp gives v(t) = (t - 1/2)^2. The two
+        // endpoints are clear of the threshold but the vertex touches it.
+        let c = parse_netlist("C1 out 0 1\nI1 0 out PWL(0 -1 1 1)\n.ic v(out)=0.25")?;
+        let tangent = CrossingSpec::new(c.node("out").unwrap(), 0., CrossingDirection::Either);
+        for method in [Method::TrBdf2, Method::Trapezoidal] {
+            let tape = record(c.clone(), method, 1.)?;
+            let err = tape.crossing_gradient(&tangent, &[], 1).unwrap_err();
+            assert!(err.to_string().contains("grazing"), "{method:?} {err}");
+        }
+        Ok(())
     }
 }

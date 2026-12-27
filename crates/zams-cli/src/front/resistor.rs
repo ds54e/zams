@@ -47,6 +47,7 @@ pub(super) fn model_field(field: &str) -> Result<&str> {
         "dlr" => "dl",
         "w" => "defw",
         "r" => "res",
+        "noisy" => "isnoisy",
         "rsh" | "res" | "dw" | "dl" | "defw" | "tc1" | "tc2" | "tnom" => field,
         _ if NOISE_FIELDS.contains(&field) || VOLTAGE_COEFFICIENTS.contains(&field) => field,
         _ => return Err(format!("unsupported resistor model parameter {field}").into()),
@@ -64,6 +65,16 @@ pub(super) struct Noise {
 }
 
 impl Noise {
+    pub fn disabled(copies: f64, device: &SpiceLine) -> Self {
+        Self {
+            model: Env::from([("isnoisy".into(), 0.)]),
+            length: None,
+            width: None,
+            copies,
+            origin: device.source.clone(),
+        }
+    }
+
     pub fn bind(model: &Env, instance: &Env, copies: f64, device: &SpiceLine) -> Option<Self> {
         NOISE_FIELDS
             .iter()

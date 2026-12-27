@@ -8,6 +8,8 @@ mod partition;
 pub(crate) use partition::partition_candidate;
 mod transpose;
 mod weak_partition;
+use crate::sparse_lu::mixed_precision::{PxConfig, PxFactor};
+pub use crate::sparse_lu::mixed_precision::{PxDecision, PxFallback, PxReport};
 pub use crate::sparse_lu::ordering::{OrderingPolicy, OrderingSelection};
 use crate::sparse_lu::{CscPattern, HelixLu, LuStats, RefactorStatus};
 use crate::{error, Result};
@@ -2361,6 +2363,124 @@ impl From<&Matrix> for Csc {
             row_indices,
             values,
         }
+    }
+}
+
+/// Precision of a reusable sparse factor. Existing LU entry points always use FP64.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrecisionPolicy {
+    #[default]
+    Fp64,
+    /// Equilibrated FP32 triangular solves with certification in the original FP64 equations.
+    MixedPx,
+}
+
+/// One decision per successful mixed solve, in forward/transpose call order.
+/// The caller can append each stamp's log to its checkpoint in that same order.
+pub type PxDecisionLog = Vec<PxDecision>;
+
+enum SparseFactors<'a> {
+    Rows(Box<LinearLu<'a>>),
+    Columns(Box<CscLu<'a>>),
+    Mixed(Box<PxFactor<'a>>),
+}
+
+/// Forward and adjoint actions on one immutable sparse stamp. Only MixedPx
+/// records decisions. Rejected RHSs do not advance the replay log.
+pub struct SparseLinearSolver<'a> {
+    factors: SparseFactors<'a>,
+    log: PxDecisionLog,
+    last: Option<PxReport>,
+}
+
+impl<'a> SparseLinearSolver<'a> {
+    /// Factor an assembled MNA matrix. The default uses the same sparse
+    /// backend, pivots and residual checks as [`LinearLu::factor`].
+    pub fn factor(matrix: &'a Matrix, workers: usize, policy: PrecisionPolicy) -> Result<Self> {
+        let factors = match policy {
+            PrecisionPolicy::Fp64 => SparseFactors::Rows(Box::new(LinearLu::factor(
+                matrix,
+                &Backend::Sparse,
+                workers,
+            )?)),
+            PrecisionPolicy::MixedPx => {
+                if !matrix.columns_in_bounds() {
+                    return Err(error("matrix column out of bounds"));
+                }
+                SparseFactors::Mixed(Box::new(PxFactor::from_matrix(matrix, workers)?))
+            }
+        };
+        Ok(Self::new(factors))
+    }
+
+    /// Borrow the original CSC slots directly for repeated RHSs.
+    pub fn factor_csc(
+        pattern: &'a CscPattern,
+        values: &'a [f64],
+        workers: usize,
+        policy: PrecisionPolicy,
+    ) -> Result<Self> {
+        let factors = match policy {
+            PrecisionPolicy::Fp64 => {
+                SparseFactors::Columns(Box::new(LinearLu::factor_csc_with_ordering_policy(
+                    pattern,
+                    values,
+                    workers,
+                    OrderingPolicy::default(),
+                )?))
+            }
+            PrecisionPolicy::MixedPx => SparseFactors::Mixed(Box::new(PxFactor::factor(
+                pattern,
+                values,
+                PxConfig {
+                    workers,
+                    ..PxConfig::default()
+                },
+            )?)),
+        };
+        Ok(Self::new(factors))
+    }
+
+    fn new(factors: SparseFactors<'a>) -> Self {
+        Self {
+            factors,
+            log: Vec::new(),
+            last: None,
+        }
+    }
+
+    pub fn solve(&mut self, b: &[f64]) -> Result<Vec<f64>> {
+        self.solve_system(b, false)
+    }
+
+    pub fn solve_transpose(&mut self, b: &[f64]) -> Result<Vec<f64>> {
+        self.solve_system(b, true)
+    }
+
+    fn solve_system(&mut self, b: &[f64], transpose: bool) -> Result<Vec<f64>> {
+        let (x, report) = match (&mut self.factors, transpose) {
+            (SparseFactors::Rows(lu), false) => return lu.solve(b),
+            (SparseFactors::Rows(lu), true) => return lu.solve_transpose(b),
+            (SparseFactors::Columns(lu), _) => return lu.solve_checked(b, transpose),
+            (SparseFactors::Mixed(lu), false) => lu.solve(b)?,
+            (SparseFactors::Mixed(lu), true) => lu.solve_transpose(b)?,
+        };
+        self.log.push(report.decision);
+        self.last = Some(report);
+        Ok(x)
+    }
+
+    pub fn decision_log(&self) -> &[PxDecision] {
+        &self.log
+    }
+
+    pub fn take_decision_log(&mut self) -> PxDecisionLog {
+        std::mem::take(&mut self.log)
+    }
+
+    /// Certificate for the last successful mixed solve in either orientation.
+    pub fn last_px_report(&self) -> Option<PxReport> {
+        self.last
     }
 }
 
@@ -6138,6 +6258,172 @@ fn constraint_back_substitution(
 #[cfg(test)]
 #[path = "linear_worker_tests.rs"]
 mod worker_tests;
+
+#[cfg(test)]
+mod precision_tests {
+    use super::*;
+    use crate::sparse_lu::{max_abs, same_stamp};
+    use crate::{CircuitBuilder, Config, Method, Mos1, MosType, Simulator, Source, GROUND};
+    use PrecisionPolicy::{Fp64, MixedPx};
+    use PxDecision::{FallbackFp64, GmresIr, Ir};
+
+    #[test]
+    fn default_csc_matches_existing_lu_and_only_mixed_logs_rhs_decisions() -> Result<()> {
+        assert_eq!(PrecisionPolicy::default(), Fp64);
+        let (p, a) = CscPattern::try_from_triplets::<true>(
+            2,
+            &[(0, 0, 3.1), (0, 1, 0.47), (1, 0, -2.), (1, 1, 1.3)],
+        )?;
+        let mut baseline =
+            LinearLu::factor_csc_with_ordering_policy(&p, &a, 1, OrderingPolicy::default())?;
+        let mut solver = SparseLinearSolver::factor_csc(&p, &a, 1, PrecisionPolicy::default())?;
+        let b = [-2.5, 3.7];
+        assert!(same_stamp(&solver.solve(&b)?, &baseline.solve(&b)?));
+        assert!(same_stamp(
+            &solver.solve_transpose(&b)?,
+            &baseline.solve_transpose(&b)?
+        ));
+        assert!(solver.decision_log().is_empty());
+        assert_eq!(solver.last_px_report(), None);
+
+        let b: Vec<_> = (0..14).map(|i| 2_f64.powi(980 - 150 * i)).collect();
+        let mut a = Matrix::new(b.len());
+        for i in 0..b.len() {
+            a.add(i, i, 1.);
+        }
+        let mut px = SparseLinearSolver::factor(&a, 1, MixedPx)?;
+        let unit = vec![1.; b.len()];
+        assert_eq!(px.solve(&unit)?, unit);
+        assert!(px.solve_transpose(&[]).is_err());
+        assert_eq!(px.solve_transpose(&b)?, b);
+        assert!(px.solve(&vec![f64::NAN; b.len()]).is_err());
+        assert_eq!(px.solve_transpose(&unit)?, unit);
+        let expected = [Ir, FallbackFp64(PxFallback::ResidualGate), Ir];
+        assert_eq!(px.decision_log(), expected);
+        assert_eq!(px.take_decision_log(), expected);
+        assert!(px.decision_log().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_px_nonlinear_mna_sequence_certifies_forward_and_adjoint() -> Result<()> {
+        // A switching CMOS inverter drives a diode and a distributed RC load.
+        // The supply feed and the feedback path span seven conductance decades.
+        let mut builder = CircuitBuilder::new();
+        let rail = builder.node("rail");
+        let vdd = builder.node("vdd");
+        let gate = builder.node("in");
+        let out = builder.node("out");
+        builder.voltage(rail, GROUND, Source::Dc(1.1));
+        builder.voltage(
+            gate,
+            GROUND,
+            Source::Pwl(vec![(0., 0.1), (6e-10, 1.), (1.2e-9, 0.1)]),
+        );
+        builder.resistor(rail, vdd, 1.);
+        builder.mos1(Mos1::new(MosType::Pmos, out, gate, vdd, vdd));
+        builder.mos1(Mos1::new(MosType::Nmos, out, gate, GROUND, GROUND));
+        let mut tap = out;
+        for i in 0..32 {
+            let node = builder.node(&format!("tap{i}"));
+            builder.resistor(tap, node, 2e3 * (1 + i % 4) as f64);
+            builder.capacitor(node, GROUND, 1e-14);
+            if i == 0 {
+                builder.diode(node, GROUND, 1e-14, 0.026);
+            }
+            tap = node;
+        }
+        builder.resistor(tap, out, 1e7);
+        let config = Config {
+            backend: Backend::Sparse,
+            method: Method::BackwardEuler,
+            adaptive: false,
+            initial_step: 2.5e-11,
+            max_step: 2.5e-11,
+            ..Config::default()
+        };
+        let mut sim = Simulator::new(builder.build()?, config, vec![], true)?;
+        let mut trace = PxDecisionLog::new();
+        let mut worst_error = [0_f64; 2];
+        let mut worst_relative = [0_f64; 2];
+        let mut gain = (f64::INFINITY, f64::NEG_INFINITY);
+        for _ in 0..48 {
+            let (step, _) = sim.step(1.3e-9)?;
+            // First backward Euler Newton correction from the preceding
+            // accepted state. At this predictor the charge difference is zero.
+            let (mut a, c) = sim.circuit.transient_jacobians(step.end, &step.first)?;
+            let gm = a.get(out.0, gate.0);
+            gain = (gain.0.min(gm), gain.1.max(gm));
+            let ratio = (a.get(rail.0, vdd.0) / a.get(tap.0, out.0)).abs();
+            assert!(ratio.is_finite() && ratio >= 1e6);
+            a.add_scaled(&c, 1. / (step.end - step.start));
+            let mut rhs = sim.circuit.flow(step.end, &step.first)?;
+            for v in &mut rhs {
+                *v = -*v;
+            }
+            let mut selector = vec![0.; a.dim()];
+            selector[tap.0] = 1.;
+            let at = a.transpose()?;
+            let mut baseline = LinearLu::factor(&a, &Backend::Sparse, 1)?;
+            let mut fp64 = SparseLinearSolver::factor(&a, 1, PrecisionPolicy::default())?;
+            let mut px = SparseLinearSolver::factor(&a, 1, MixedPx)?;
+            let mut replay = SparseLinearSolver::factor(&a, 8, MixedPx)?;
+            for (i, (op, b)) in [(&a, &rhs), (&at, &selector)].into_iter().enumerate() {
+                let (reference, direct, x, repeated) = if i == 0 {
+                    (
+                        baseline.solve(b)?,
+                        fp64.solve(b)?,
+                        px.solve(b)?,
+                        replay.solve(b)?,
+                    )
+                } else {
+                    (
+                        baseline.solve_transpose(b)?,
+                        fp64.solve_transpose(b)?,
+                        px.solve_transpose(b)?,
+                        replay.solve_transpose(b)?,
+                    )
+                };
+                assert!(same_stamp(&reference, &direct));
+                assert!(same_stamp(&x, &repeated));
+                let report = px.last_px_report().unwrap();
+                assert_eq!(report, replay.last_px_report().unwrap());
+                assert_eq!(px.decision_log()[i], report.decision);
+                let omega = op.backward_error(&x, b);
+                let delta = max_abs(0., x.iter().zip(&direct).map(|(x, y)| x - y));
+                let relative = delta / max_abs(0., direct.into_iter());
+                worst_error[i] = worst_error[i].max(omega).max(report.omega);
+                worst_relative[i] = worst_relative[i].max(relative);
+                assert!(
+                    omega <= 1e-12 && report.omega <= 1e-12 && relative <= 1e-12,
+                    "t={} transpose={} {report:?} omega={omega:e} relative={relative:e}",
+                    step.end,
+                    i == 1
+                );
+            }
+            assert!(fp64.decision_log().is_empty());
+            assert_eq!(px.decision_log(), replay.decision_log());
+            trace.extend(px.take_decision_log());
+        }
+        assert!(gain.1 - gain.0 > 1e-5);
+        let (steps, tail) = trace.as_chunks::<2>();
+        assert!(tail.is_empty());
+        assert_eq!(steps.len(), 48);
+        assert!(trace.iter().all(|d| matches!(d, Ir | GmresIr)));
+        for i in 0..2 {
+            let count = |decision| steps.iter().filter(|pair| pair[i] == decision).count();
+            eprintln!(
+                "MNA transpose={} IR={} GMRES-IR={} steps=48 max omega={:e} max relative={:e}",
+                i == 1,
+                count(Ir),
+                count(GmresIr),
+                worst_error[i],
+                worst_relative[i]
+            );
+        }
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod ordering_tests {

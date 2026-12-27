@@ -1,0 +1,22 @@
+[package]
+name = "zams-batch"
+version = "0.58.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+# Compile the command modules in their own crate, as for the zams binary.
+# The ordinary zams-cli library provides the distinct cosim::inproc module.
+[lib]
+path = "../../../crates/zams-cli/src/main.rs"
+
+[features]
+default = ["embedded"]
+embedded = []
+
+[dependencies]
+zams-api = { path = "../../../crates/zams-api" }
+zams-cli = { path = "../../../crates/zams-cli" }
+zams-osdi = { path = "../../../crates/zams-osdi" }
+zams-solve = { path = "../../../crates/zams-solve" }
+zams-vams = { path = "../../../crates/zams-vams" }

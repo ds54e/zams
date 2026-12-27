@@ -160,6 +160,10 @@ Resistor `.noise` adds `KF * |I|^AF / f^EF` A²/Hz to Johnson noise per copy, di
 
 For directed `stb`, put the positive terminal of `Vprobe` on the return side and the negative terminal on the drive side. Positive DC loop gain denotes negative feedback. If the real part of the low-frequency gain is negative, check the probe orientation and feedback sign before using the reported margins.
 
+Run `zams stb crates/zams-cli/examples/stb_feedback.sp --sens C1,C3 --format json` on the [three-stage amplifier](../crates/zams-cli/examples/stb_feedback.sp). Add `--tian` for bidirectional gain. The adjoint refines the unity and −180° crossings and includes their motion and the change in DC bias. The log sweep must resolve one falling crossing of each kind. Unstable or marginal loops, ambiguous crossings and nonpositive margins fail the analysis.
+
+Both `stb --sens` and `eye --sens` take flattened card parameters. Each row gives the metric's `value`, the parameter's `nominal` value, its signed derivative `sensitivity` and their product `normalized`. For example, increasing a capacitor by 1% changes the metric by approximately `0.01 * normalized`. Each metric ranks parameters by absolute impact, retaining input order for ties. Use `--format json` for the full table or omit it for CSV.
+
 AC and noise multiply intrinsic BJT forward transport gain by `exp(-j * omega * TF * PTF * pi / 180)`. DC is unchanged. Transient and HB reject nonzero delay. AC and noise sensitivity, `mismatch ac` (including `--cmrr` and `--psrr`) and `mismatch stb` reject nonzero BJT `PTF`.
 
 Point both `--diff-probes Vp,Vn` from return to drive. Each mode is measured with the other closed.
@@ -175,6 +179,7 @@ With a 1 MHz LO, `zams hb --netlist rf_mixer.sp --probe 'v(out)' --pac 100k` giv
 | HB power sweep | Use `--drive-amplitudes` with increasing positive peak voltages and `--drive-source` to select the SIN source. The [diode amplifier example](../.github/release-notes/v0.43.0.md#rf-power-sweeps) reports gain, HD2, HD3, THD and input P1dB in peak volts |
 | P1dB | `rf --netlist amp.sp --f1 1e9 --rs 50 --rl 50 --p1db`. Bracket port 2 compression with `--start-dbm`, `--stop-dbm` and `--step-db`. Add `--engine qphb --fund2 1.01e9` to compare single-tone and equal-power two-tone drive |
 | IP3 | Use `--ip3 1.01e9` with the same ports. Shooting (default) and HB report F1. QPHB checks both IM3 sides to 0.1 dB at K+2 and double grid density, then extrapolates IIP3 to zero drive. IP3 alone supports `--report summary` |
+| Two-tone IMD3 | Run `zams hb rf_imd3.sp --tones 1g,1.001g --probe 'v(out)' --imd3 --rs 50 --rl 100 --format json` on the [diode mixer](../crates/zams-cli/examples/rf_imd3.sp). Each row pairs a carrier with its adjacent IM3 product. Add half their dB separation to available input power or carrier output power for finite-drive IIP3 or OIP3. Repeat with `--set vpk=707.945784u` for a 3 dB input drop and check for a 9 dB drop at both products. |
 | QPNOISE | `hb --tones 1e6,1.1e6 --probe 'v(out)' --pnoise 1003,2003` reports total output PSD. Requires a stable common period within the mesh budget. Avoid DC translations with `--flicker` |
 | Load-pull | `rf --engine hb --load-pull '0;0.4;-0.4' --pin-dbm 0` needs a DC bias path (tuner open at DC). Distinguish accepted and available power |
 | SP | `zams sp --netlist ports.sp` with `P1 in 0 port=1 z0=50 dc=0` and `.sp DEC 10 1meg 1gig`. For pumped ports use `rf --engine hb --hot-s --pin-dbm P` |
@@ -189,7 +194,11 @@ Driven HB, QPHB, forced PSS and PAC reject growing Floquet modes. Proven unstabl
 
 Two-tone noise defaults to white noise, including at the beat frequency. Use `--flicker` to include flicker away from DC translations. An independent oversampled grid checks for omitted conversion energy. Increase the harmonic order if the check reports truncation.
 
-For HB IP3 choose at least two harmonics and avoid overlapping sidebands. For shooting avoid integral 2 F2 / F1.
+For `rf --engine hb` IP3 choose at least two harmonics and avoid overlapping sidebands. For shooting avoid integral 2 F2 / F1.
+
+For `hb --imd3`, select a voltage with `--probe` and run the two-tone analysis separately from other readouts and drive sweeps. Match the two frequencies to equal-peak SIN voltage sources in the deck. The higher frequency must be less than twice the lower one so the lower IM3 product stays positive. Use diamond order 3 or higher, or at least 2 on each box axis. The power references `--rs` and `--rl` must be positive and finite. Each defaults to 50 Ω. Include the actual source and load networks in the deck.
+
+Run the [MOS1 amplifier](../crates/zams-cli/examples/rf_imd3_mos.sp) with `--tones 2.4g,2.424g --probe 'v(out)' --imd3 --rs 50 --rl 75`. Both the two-tone orbit and the blocker reference with the higher tone muted must pass stability checks before either intercept is reported. To exercise the common-period Floquet limit, change the `Vhi` frequency in a copy of the deck to `2.401g` and use `--tones 2.4g,2.401g`. The longer beat period exceeds the mesh budget. Expect exit 5, `UNKNOWN` stability and no intercept rows.
 
 ### Event shooting and cycle energy
 
@@ -243,7 +252,26 @@ zams mc --analysis dc --netlist divider.scs --probe 'v(out)' --runs 8 --seed 42 
 - For compatible `study sim` grids and seeded draws, workers share the execution tape and symbolic LU plan. Each point starts cold. Changes to circuit structure trigger a rebuild.
 - [`study center plan.json --json`](schemas.md#deck-driven-centering) adjusts bounded deck parameters and verifies each candidate against corner limits.
 
+### Worst operating point on a PVT grid
+
+Use `study sim --analysis op` on static SPICE decks and choose `--worst min`
+or `--worst max`. Add `--prune` to skip interior points whose voltage bounds
+exclude them from the worst case. The [27-point example](cli.md#worst-operating-point-on-a-pvt-grid)
+shows which points require cold solves and how to read the certified bound.
+
 ## Eye measurements and clock recovery
+
+For the [terminated link](../crates/zams-cli/examples/eye_link.sp), measure a six-bit word at a fixed clock with
+
+```sh
+zams eye crates/zams-cli/examples/eye_link.sp --probe 'v(rx)' --ui 500p --bits 011010 --threshold 0.39 --sens Rdrv,Cload --format json
+```
+
+Omit `--sens` to print just the four measurements. The word starts at zero and the DC-started TR-BDF2 transient must cover every UI. At `--sample-phase` (default half a UI), height is the lowest labeled one minus the highest labeled zero. The solver interpolates the strobe between accepted endpoints and finds crossings using the intermediate stage too. Crossing phases start at the strobe. Their range gives peak-to-peak jitter, width is one UI minus that range, and duty-cycle distortion is mean rising phase minus mean falling phase.
+
+The adjoint holds the clock, bit labels, threshold and accepted time grid fixed. When several samples limit a metric, each active pair has its own row and the largest absolute impact sets the rank. The zero-based indices refer to the one and zero UIs for height or the latest and earliest crossing phases for timing. The crossing indices count events in time order, including ringing.
+
+For the [inverting CMOS driver and RLC link](../crates/zams-cli/examples/eye_cmos.sp), the bit labels describe the receiver after inversion. Run `zams eye crates/zams-cli/examples/eye_cmos.sp --probe rx --ui 128p --bits 011010 --threshold 0.39 --sample-phase 106p --sens Mn.w,Mn.vto` to compare NMOS width and threshold. Use the DC bias without UIC, voltage clamps or forced inductor currents.
 
 Run `zams wave eye link.zwf --probe 'v(rx)' --ui 1e-9 --cdr pll` for a 1 ns unit interval (UI). See [waveform commands](cli.md#waveforms) for related measurements.
 

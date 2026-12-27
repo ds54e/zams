@@ -287,8 +287,16 @@ impl Output {
                 crate::outcome::field("groups", format!("[{summaries}]"));
             }
         }
+        // Standalone AC --format json writes the complete table directly,
+        // bypassing the result/2 envelope that normally carries summaries.
+        let mut ac_recycling = None;
         for (key, values) in self.summaries {
-            crate::outcome::field(key, format!("[{}]", values.join(",")));
+            let rows = format!("[{}]", values.join(","));
+            if key == "ac_recycling" && !crate::outcome::json() {
+                ac_recycling = Some(rows);
+            } else {
+                crate::outcome::field(key, rows);
+            }
         }
         qualify_axes(&self.columns, &mut axes);
         let mut out = io::BufWriter::new(writer);
@@ -347,6 +355,9 @@ impl Output {
         }
         if json {
             out.write_all(b"]")?;
+            if let Some(stats) = ac_recycling {
+                write!(out, r#","summary":{{"ac_recycling":{stats}}}"#)?;
+            }
             if self.stable_orbit {
                 out.write_all(br#","stability":"STABLE","reason_code":null"#)?;
             }
@@ -425,8 +436,12 @@ pub(super) fn run(
 ) -> Result<()> {
     let mismatch = super::mismatch(command);
     let screening = mismatch || command == "sens";
-    let screening_limit = if screening && flags.contains_key("--top-k") {
+    let rf_sens = matches!(command, "sp" | "noise") && flags.contains_key("--sens");
+    let screening_limit = if (screening || rf_sens) && flags.contains_key("--top-k") {
         Some(usize::try_from(super::count(flags, "--top-k")?)?)
+    } else if rf_sens {
+        // RF derivative tables are always ranked, even without a row limit.
+        Some(usize::MAX)
     } else {
         None
     };
@@ -441,7 +456,7 @@ pub(super) fn run(
         return Err(format!("empty {command} sweep").into());
     }
     if command == "mc" {
-        crate::limits::trials(count, super::count(flags, "--runs")?)?;
+        super::mc::check_budget(flags, count)?;
     }
     let (outer, inner) = worker_counts(count, budget);
     if flags.contains_key("--parallel-dc") {

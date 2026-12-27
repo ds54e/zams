@@ -391,13 +391,43 @@ fn line_rejects_dc_and_ac_sensitivity_in_a_mixed_deck() -> Result<()> {
     )?;
     let circuit = unsafe { deck.build_circuit() }?;
     let output = (circuit.node("out").unwrap(), GROUND);
+    let dc = circuit.dc_sensitivity(output, &Backend::Auto)?;
+    let ac = circuit.ac_sensitivity(&[1e6], output, &Backend::Auto)?;
+    for key in ["t1.z0", "t1.td"] {
+        let find = |table: &zams_solve::SensitivityTable| {
+            table
+                .parameters
+                .iter()
+                .position(|(name, _)| name == key)
+                .unwrap()
+        };
+        assert_eq!(dc.points[0].derivatives[find(&dc)], Complex64::default());
+        assert!(ac.points[0].derivatives[find(&ac)].abs() > 0.);
+    }
+
+    // A separate transport tap still precludes a complete parameter table.
+    let mut b = CircuitBuilder::new();
+    let (a, z) = (b.node("a"), b.node("z"));
+    b.voltage(a, GROUND, Source::Dc(1.));
+    b.tline(Tline {
+        p1: a,
+        n1: GROUND,
+        p2: z,
+        n2: GROUND,
+        z0: 50.,
+        td: 1e-9,
+    })?;
+    b.resistor(z, GROUND, 50.);
+    let tap = b.delay_tap(2e-9)?;
+    b.vccs(tap.a, GROUND, z, GROUND, -1.);
+    let mixed = b.build()?;
     for result in [
-        circuit.dc_sensitivity(output, &Backend::Auto),
-        circuit.ac_sensitivity(&[1e6], output, &Backend::Auto),
+        mixed.dc_sensitivity((tap.y, GROUND), &Backend::Auto),
+        mixed.ac_sensitivity(&[1e6], (tap.y, GROUND), &Backend::Auto),
     ] {
         let message = result.unwrap_err().to_string();
         assert!(
-            message.contains("Tline") && message.contains("unsupported"),
+            message.contains("(TD)") && message.contains("unsupported"),
             "{message}"
         );
     }

@@ -1,9 +1,5 @@
-#[cfg(feature = "embedded")]
-use crate::probe_core::edge;
-#[cfg(not(feature = "embedded"))]
-#[path = "../probe_core/edge.rs"]
-mod edge;
 use super::{invalid, Bounds, Reader, Result};
+use crate::crossing_contract::{arrival, linear_hit, Direction};
 use std::io::{Read, Seek};
 use std::ops::Range;
 
@@ -62,26 +58,15 @@ impl<R: Read + Seek> Reader<R> {
                     if !a.is_finite() || !b.is_finite() {
                         continue;
                     }
-                    let Some(direction) = edge::arrival(a, b, level) else {
+                    let Some(direction) = arrival(a, b, level) else {
                         continue;
                     };
                     if times.is_none() {
                         times = Some(self.samples(time, scan.clone())?);
                     }
                     let t = times.as_ref().unwrap();
-                    let f = edge::fraction(a, b, level);
-                    let at = if b == level {
-                        t[i + 1]
-                    } else if (t[i + 1] - t[i]).is_finite() {
-                        (t[i + 1] - t[i]).mul_add(f, t[i])
-                    } else {
-                        (1. - f) * t[i] + f * t[i + 1]
-                    };
-                    emit(
-                        scan.start + i as u64 + 1,
-                        at,
-                        direction == edge::Direction::Rise,
-                    )?;
+                    let (at, _) = linear_hit(t[i], t[i + 1], a, b, level);
+                    emit(scan.start + i as u64 + 1, at, direction == Direction::Rise)?;
                 }
             }
             previous = bounds;

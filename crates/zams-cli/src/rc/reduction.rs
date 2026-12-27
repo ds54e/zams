@@ -108,6 +108,27 @@ impl Dspf {
             .push(Annotation::Pin(index, fields));
     }
 
+    // Capture pin sites before short and lumped-pin resolution rewrites
+    // the electrical node IDs. The archive is authoritative for presence.
+    pub(super) fn spef_annotations(&mut self, n: &Network) {
+        for owner in &n.hierarchical_owners {
+            if n.names.contains_key(owner) {
+                self.begin(owner, "0");
+            }
+        }
+        for (i, pin) in n.pins.iter().enumerate() {
+            self.begin(&pin.net, "0");
+            let fields = match n.coordinates.get(n.names.name(pin.node)) {
+                Some([x, y]) => format!("B 0 {x} {y}"),
+                // Preserve the legacy v1 DSPF pin card. Never read its
+                // padding as a measurement.
+                None if n.coordinates.is_empty() => "B 0 0 0".into(),
+                None => "B".into(),
+            };
+            self.pin(i, fields);
+        }
+    }
+
     pub(super) fn branch(&mut self, branch: BranchId) {
         if self.current != 0 {
             self.groups[self.current].branches.push(branch);
@@ -293,6 +314,7 @@ impl Network {
         protected: &HashSet<&str>,
         fmax: f64,
         workers: usize,
+        rejected_clamps: Option<&mut usize>,
     ) -> Result<Option<(Self, usize)>> {
         let mut net = Self::default();
         if let Some(rc) = extraction {
@@ -302,6 +324,7 @@ impl Network {
                 .map(|name| net.intern(name))
                 .collect::<Result<Vec<_>>>()?;
             let id = |i: u32| ids[i as usize];
+            net.wires = rc.wires.as_ref().map(|map| map.for_inline(&ids));
             net.ports.extend(rc.ports.iter().copied().map(id));
             for pin in &rc.pins {
                 net.ports.insert(id(pin.node));
@@ -331,7 +354,7 @@ impl Network {
             let b = net.intern(&e.nodes[1])?;
             net.add(e.kind == 'r', a, b, value)?;
         }
-        net.reduce_for_stamp(protected, fmax, workers)
+        net.reduce_for_stamp(protected, fmax, workers, rejected_clamps)
     }
 
     fn reduce_for_stamp(
@@ -339,8 +362,10 @@ impl Network {
         protected: &HashSet<&str>,
         fmax: f64,
         workers: usize,
+        rejected_clamps: Option<&mut usize>,
     ) -> Result<Option<(Self, usize)>> {
-        let count = self.apply_reduction(protected, fmax, workers)?;
+        self.noise_ticer = rejected_clamps.is_some();
+        let count = self.reduce_graph(protected, fmax, workers, rejected_clamps)?;
         Ok((count > 0).then_some((self, count)))
     }
 
@@ -349,6 +374,16 @@ impl Network {
         protected: &HashSet<&str>,
         fmax: f64,
         workers: usize,
+    ) -> Result<usize> {
+        self.reduce_graph(protected, fmax, workers, None)
+    }
+
+    fn reduce_graph(
+        &mut self,
+        protected: &HashSet<&str>,
+        fmax: f64,
+        workers: usize,
+        rejected_clamps: Option<&mut usize>,
     ) -> Result<usize> {
         let mut fixed = std::mem::take(&mut self.ports);
         let mut sum_g = vec![0.; self.names.len()];
@@ -364,6 +399,9 @@ impl Network {
         for &(a, b, c) in &self.capacitors {
             if a != b && c > 0. {
                 edges.push((a, b, Branch { g: 0., c }));
+            } else if c == 0. && self.wires.is_some() {
+                // Preserve a wire tangent even when there is no forward stamp.
+                fixed.extend([a, b]);
             }
         }
         let ground = self.names.get("0").copied();
@@ -382,7 +420,12 @@ impl Network {
         }
         let ports: Vec<_> = fixed.into_iter().collect();
         let (result, pullback) = if self.wires.is_some() {
-            let (result, tape) = zams_solve::ticer::reduce_with_pullback(
+            let reduce = if rejected_clamps.is_some() {
+                zams_solve::ticer::reduce_for_noise_with_pullback
+            } else {
+                zams_solve::ticer::reduce_with_pullback
+            };
+            let (result, tape) = reduce(
                 self.names.len(),
                 &edges,
                 &ports,
@@ -393,6 +436,11 @@ impl Network {
             )?;
             (result, Some(tape))
         } else {
+            let reduce = if rejected_clamps.is_some() {
+                zams_solve::ticer::reduce_for_noise
+            } else {
+                reduce
+            };
             (
                 reduce(
                     self.names.len(),
@@ -406,6 +454,9 @@ impl Network {
                 None,
             )
         };
+        if let Some(rejected) = rejected_clamps {
+            *rejected = result.rejected_clamps;
+        }
         if result.eliminated == 0 {
             return Ok(0);
         }
@@ -624,19 +675,6 @@ fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
     }
     let mut n = Network::read(path, Import::Reduce(ports)).map_err(crate::outcome::input)?;
     let mut layout = n.dspf.take().unwrap();
-    // SPEF pins and private hierarchical owners also need one DSPF group
-    // per owner. They have no DSPF annotation payload to reproduce.
-    if layout.indices.is_empty() {
-        for owner in &n.hierarchical_owners {
-            if n.names.contains_key(owner) {
-                layout.begin(owner, "0");
-            }
-        }
-        for (i, pin) in n.pins.iter().enumerate() {
-            layout.begin(&pin.net, "0");
-            layout.pin(i, "B 0 0 0".into());
-        }
-    }
     let owners = (!layout.indices.is_empty()).then(|| Owners::collect(&mut layout, &n));
     // Ownership no longer refers to the input short indices.
     n.boundary_shorts.retain(|(p, n)| p != n);
@@ -841,7 +879,7 @@ mod tests {
         net.add(false, topn, probe, 1e-12)?;
         net.add(false, topn, gnd, 1e-12)?;
         let fixed = HashSet::from(["probe"]);
-        let (reduced, count) = net.reduce_for_stamp(&fixed, 1e6, 1)?.unwrap();
+        let (reduced, count) = net.reduce_for_stamp(&fixed, 1e6, 1, None)?.unwrap();
         assert_eq!(count, 1);
         let live: BTreeSet<_> = reduced
             .resistors

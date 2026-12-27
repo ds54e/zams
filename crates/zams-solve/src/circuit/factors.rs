@@ -743,6 +743,7 @@ impl Workspace {
         };
         let slot = self.sparse.linear.current_mut();
         slot.spd = plan.factor(a, std::mem::take(&mut slot.spd_storage));
+        self.other_factorizations += u64::from(slot.spd.is_some());
         self.timing.lu_factor_time += start.elapsed();
         let start = Instant::now();
         let result = self.sparse.linear.current().spd.as_ref()?.solve(

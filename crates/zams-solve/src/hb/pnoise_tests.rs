@@ -1424,6 +1424,45 @@ fn shoot_noise(c: Circuit, workers: usize, steps: f64) -> Result<ForcedOrbit> {
 }
 
 #[test]
+fn negative_source_psd_cannot_hide_under_a_positive_pnoise_floor() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let out = b.node("out");
+    b.resistor(out, GROUND, 1.);
+    b.current(GROUND, out, tone(0., 1., 0.)?);
+    let c = b.build()?;
+    let hb = c.harmonic_balance(F0, 1)?;
+    let mesh = shoot_noise(c.clone(), 1, 32.)?;
+    for flicker in [false, true] {
+        let sources = |t: f64, _: &[f64]| {
+            let pwr = if t > T / 2. { -1e-20 } else { 1e-20 };
+            let spectrum = if flicker {
+                NoiseSpectrum::PowerLaw(PowerLaw { pwr, exp: 1. })
+            } else {
+                NoiseSpectrum::White(pwr)
+            };
+            Ok(vec![
+                NoiseSource::between(out, GROUND, NoiseSpectrum::White(1e-12)),
+                NoiseSource::between(out, GROUND, spectrum),
+            ])
+        };
+        let hz = F0 / 4.;
+        let reason = if flicker {
+            "1/f power-law density"
+        } else {
+            "white noise density"
+        };
+        for err in [
+            c.hb_pnoise(&hb, hz, out, sources).unwrap_err(),
+            mesh.pnoise(hz, out, NoiseReadout::TimeAverage, sources)
+                .unwrap_err(),
+        ] {
+            assert!(err.to_string().contains(reason), "{err}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn sampled_white_noise_detects_singular_signed_capacitance() -> Result<()> {
     for caps in ["Ca a 0 1p\nCn a 0 -1p", "Cab a b -1p\nCa a 0 2p\nCb b 0 2p"] {
         let circuit = crate::parse_netlist(&format!("Ra a 0 1k\nRb b 0 1k\n{caps}"))?;

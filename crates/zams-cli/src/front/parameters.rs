@@ -166,6 +166,7 @@ fn literal_options(line: &SpiceLine, args: &str) -> Option<()> {
                         | "parhier"
                         | "savecurrents"
                         | "trannoise_flicker"
+                        | "trannoise_ticer"
                 );
                 (keyword && identifier(value)) || crate::expr::scalar(value).is_ok()
             }

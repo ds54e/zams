@@ -112,6 +112,9 @@ pub struct Network {
     labels: Option<DspfLabels>,
     pub(crate) wires: Option<WireMap>,
     names: std::sync::Arc<zams_solve::NameArena>,
+    // Keep metadata-only *N declarations out of the electrical name arena.
+    // Wire imports move sites with live IDs into the provenance index.
+    coordinates: HashMap<String, [f64; 2]>,
     ports: BTreeSet<u32>,
     hierarchical_owners: BTreeSet<String>,
     formal_ports: Option<Vec<u32>>,
@@ -129,6 +132,8 @@ pub struct Network {
     boundary_shorts: Vec<(u32, u32)>,
     resistors: Vec<(u32, u32, f64)>,
     capacitors: Vec<(u32, u32, f64)>,
+    // Enable identity-based streams only when a noise reduction is installed.
+    noise_ticer: bool,
 }
 fn find(parent: &mut [u32], mut id: u32) -> u32 {
     while parent[id as usize] != id {
@@ -226,7 +231,7 @@ impl Network {
             && self.circuit_names() == other.circuit_names()
     }
 
-    pub fn stamp(&self, b: &mut CircuitBuilder) -> std::ops::Range<usize> {
+    pub fn stamp(&self, b: &mut CircuitBuilder) -> Result<std::ops::Range<usize>> {
         let start = b.resistor_count();
         b.reserve_rc(
             self.names.len(),
@@ -266,12 +271,15 @@ impl Network {
         for &(p, n, r) in &self.resistors {
             b.resistor(nodes[p as usize], nodes[n as usize], r);
         }
+        if self.noise_ticer {
+            b.bind_ticer_noise_streams(start)?;
+        }
         for &(p, n, c) in &self.capacitors {
             if c != 0. {
                 b.capacitor(nodes[p as usize], nodes[n as usize], c);
             }
         }
-        start..b.resistor_count()
+        Ok(start..b.resistor_count())
     }
     pub(crate) fn take_dspf_branches(&mut self) -> Option<impl Iterator<Item = DspfBranch<'_>>> {
         let labels = self.labels.take()?;
@@ -462,6 +470,7 @@ impl Network {
                         + net.dspf.as_ref().map_or(0, |d| d.records)
                         + net.hierarchical_owners.len()
                         + spef_state.names.len()
+                        + net.coordinates.len()
                         + spef_state.shorts.len()
                         > zams_solve::ticer::MAX_RECORDS)
             {
@@ -760,6 +769,10 @@ impl Network {
             net.add_reduction_ports(ports)?;
         }
         if spef {
+            if let Some(mut layout) = net.dspf.take() {
+                layout.spef_annotations(&net);
+                net.dspf = Some(layout);
+            }
             spef_state.match_couplings(&mut net);
             spef_state.merge_shorts(&mut net);
             net.resolve_aliases(true);
@@ -782,9 +795,17 @@ impl Network {
             net.index_detached_roots();
         }
         if let Some(mut map) = net.wires.take() {
+            net.coordinates.retain(|name, xy| {
+                if let Some(&node) = net.names.get(name) {
+                    map.coordinates.insert(node, *xy);
+                    return false;
+                }
+                true
+            });
+            net.coordinates.shrink_to_fit();
             map.finish(&net, spef_state.delimiter.unwrap_or(':'));
             if !reduction {
-                map.restore()
+                map.restore(&net)
                     .map_err(|e| format!("{}: invalid wire provenance: {e}", path.display()))?;
             }
             net.wires = Some(map);
@@ -1832,6 +1853,9 @@ enum Section {
 struct Spef {
     inside_net: bool,
     owner: String,
+    // *C is a separate card, potentially after other pin attributes. Do
+    // not intern *N names here: that would change electrical node order.
+    coordinate_node: String,
     cap_total: f64,
     cap_sum: f64,
     divider: Option<char>,
@@ -1908,6 +1932,22 @@ fn spef_direction(direction: Option<&str>) -> Result<()> {
     } else {
         Err("expected SPEF pin direction I, O or B".into())
     }
+}
+
+fn spef_xy<'a>(mut fields: impl Iterator<Item = &'a str>) -> Result<[f64; 2]> {
+    let error = "expected two finite SPEF coordinates";
+    let mut next = || {
+        fields
+            .next()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .ok_or(error)
+    };
+    let xy = [next()?, next()?];
+    if fields.next().is_some() {
+        return Err(error.into());
+    }
+    Ok(xy)
 }
 
 impl Spef {
@@ -2141,16 +2181,30 @@ impl Spef {
             "*CAP" => self.section = Section::Cap,
             "*RES" => self.section = Section::Res,
             "*CONN" if !self.inside_net => return Err("*CONN outside *D_NET".into()),
-            "*CONN" => self.section = Section::Conn,
-            "*PORTS" => self.section = Section::Ports,
+            "*CONN" | "*PORTS" => {
+                self.coordinate_node.clear();
+                self.section = if cmd == "*CONN" {
+                    Section::Conn
+                } else {
+                    Section::Ports
+                };
+            }
             "*DEFINE" | "*POWER_NETS" | "*GROUND_NETS" => {
                 self.section = Section::Metadata;
             }
             // These attributes are metadata, but a truncated card must not
             // swallow malformed records before the next section keyword.
             "*C" if matches!(self.section, Section::Conn | Section::Ports) => {
-                if w.len() != 2 || !w.all(|s| s.parse::<f64>().is_ok_and(f64::is_finite)) {
-                    return Err("expected two finite SPEF coordinates".into());
+                let xy = spef_xy(w)?;
+                if self.coordinate_node.is_empty() {
+                    return Err("SPEF coordinates without a node".into());
+                }
+                // A local *CONN location takes precedence over *PORTS.
+                // A missing *C never erases a previously declared point.
+                let name = std::mem::take(&mut self.coordinate_node);
+                let bytes = name.len();
+                if net.coordinates.insert(name, xy).is_none() {
+                    net.name_bytes = net.name_bytes.saturating_add(bytes);
                 }
             }
             "*L" if matches!(self.section, Section::Conn | Section::Ports) => {
@@ -2204,13 +2258,19 @@ impl Spef {
                 if w.next().is_some() {
                     return Err(format!("unexpected SPEF {cmd} fields").into());
                 }
+                net.names.name(node).clone_into(&mut self.coordinate_node);
             }
             "*I" | "*P" => return Err(format!("{cmd} outside SPEF *CONN").into()),
             "*N" if self.section == Section::Conn => {
-                self.name(w.next().ok_or("missing SPEF coordinate node")?, scratch)?;
+                let name = self.name(w.next().ok_or("missing SPEF coordinate node")?, scratch)?;
                 if w.next().is_some() {
                     return Err("unexpected SPEF coordinate node fields".into());
                 }
+                let mut node = name.to_ascii_lowercase();
+                if node == "gnd" {
+                    node = "0".into();
+                }
+                self.coordinate_node = node;
             }
             _ if self.section == Section::Ports && !spef_keyword(cmd) => {
                 let id = net.id(self.name(cmd, scratch)?)?;
@@ -2218,6 +2278,7 @@ impl Spef {
                 if !net.ports.insert(id) {
                     return Err(format!("duplicate SPEF port {cmd}").into());
                 }
+                net.names.name(id).clone_into(&mut self.coordinate_node);
             }
             _ if self.section == Section::Names
                 && cmd
@@ -2889,7 +2950,7 @@ with /* markers */" /* ignore " and // */
             assert_eq!(net.ports, BTreeSet::from([input]));
             assert_eq!(pin_fields(&net), [(input, "rload", "p", "in")]);
             let mut builder = CircuitBuilder::new();
-            net.stamp(&mut builder);
+            net.stamp(&mut builder)?;
             builder.build()?;
         }
         Ok(())
@@ -2917,7 +2978,7 @@ with /* markers */" /* ignore " and // */
         builder.voltage(input, GROUND, Source::Dc(2.));
         builder.resistor(out, ret, 1000.);
         builder.resistor(ret, GROUND, 1000.);
-        net.stamp(&mut builder);
+        net.stamp(&mut builder)?;
         let circuit = builder.build()?;
         assert!(circuit.node("mid").is_none());
         circuit.set_osdi_workers(1);

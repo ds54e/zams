@@ -125,6 +125,10 @@ impl ScopedValues {
             .is_some_and(|frame| !frame.tainted.is_empty())
     }
 
+    pub(super) fn contains_key(&self, name: &str) -> bool {
+        self.lookup(name, &mut false).is_some()
+    }
+
     // Follow the same shadowing rules for provenance as for the value.
     fn lookup(&self, name: &str, tainted: &mut bool) -> Option<f64> {
         let mut next = self.0.as_deref();

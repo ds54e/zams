@@ -1,11 +1,30 @@
 pub(super) mod cosim;
+mod high_sigma;
+#[cfg(test)]
+mod mfmc_tests;
+mod sampling;
 pub(super) mod scalar;
 pub(super) mod summary;
 use super::*;
 use scalar::ScalarRequest;
+use zams_cli::mfmc_driver::{
+    CompletedSample, Fidelity, MfmcCircuitDriver, MfmcOutcome, BUDGET_FLAG,
+};
+use zams_solve::mfmc::{FallbackReason, MfmcConfig};
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::{fs::File, io::BufWriter, path::PathBuf};
+
+pub(super) fn check_budget(flags: &Flags, corners: usize) -> Result<()> {
+    if let Some(method) = sampling::Method::parse(flags).map_err(crate::usage_error)? {
+        return crate::limits::trials(corners, method.runs).map_err(crate::usage_error);
+    }
+    if let Some(method) = flags.get("--method") {
+        return high_sigma::validate(method, flags, corners).map_err(crate::usage_error);
+    }
+    crate::limits::trials(corners, count(flags, "--runs")?)
+}
 
 pub(super) fn min_yield(flags: &Flags) -> Result<Option<f64>> {
     let Some(pct) = flags.get("--min-yield") else {
@@ -90,6 +109,25 @@ impl std::fmt::Display for TrialInputError {
 }
 
 impl std::error::Error for TrialInputError {}
+
+fn source_error(
+    die: &LoadedDeck,
+    name: &str,
+    value: f64,
+    error: Box<dyn std::error::Error>,
+) -> Box<dyn std::error::Error> {
+    // A finite draw can overflow after applying M. Keep numerical failures
+    // distinct from a sampled branch losing its independent source.
+    if !value.is_finite()
+        || die
+            .current_multiplier(name)
+            .is_some_and(|m| !(m * value).is_finite())
+    {
+        error
+    } else {
+        Box::new(TrialInputError(error))
+    }
+}
 
 enum Report {
     Rows(BufWriter<File>),
@@ -500,6 +538,9 @@ pub(super) fn schema_deck(
     flags: &Flags,
     cache: &crate::deck::ModelCache,
 ) -> Result<LoadedDeck> {
+    if flags.contains_key("--method") {
+        return plan.nominal_point(point, cache);
+    }
     plan.nominal_point(point, cache).or_else(|nominal_error| {
         (0..count(flags, "--runs")?)
             .find_map(|run| plan.point_for_run(point, run, cache).ok())
@@ -516,6 +557,266 @@ fn mc_columns(table: &mut Table, mut columns: Vec<String>) -> Result<()> {
         }
     }
     table.columns(columns)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Baseline {
+    tolerances: [f64; 3],
+    preset: zams_solve::ErrPreset,
+    method: zams_solve::Method,
+}
+
+fn trial_exit(error: &(dyn std::error::Error + 'static)) -> crate::Exit {
+    use crate::{outcome, Exit};
+    if error.is::<TrialInputError>() {
+        return Exit::Input;
+    }
+    // Untyped numerical errors must not inherit the deck loader's phase.
+    // Keep explicit assertion, noise and other coded verdicts.
+    match outcome::classify(error) {
+        Exit::Input | Exit::Usage
+            if !error.is::<outcome::CliError>() && !error.is::<outcome::CodedError>() =>
+        {
+            Exit::Exec
+        }
+        code => code,
+    }
+}
+
+// zams mc --analysis tran --runs N --mfmc-budget B uses N paired
+// pilot draws and a budget of B numeric factorizations per corner. Only the solver
+// decides which fresh draws to use, including on a plain MC fallback.
+fn run_mfmc(
+    plan: &DeckPlan,
+    point: usize,
+    deck: &LoadedDeck,
+    flags: &Flags,
+    table: &mut Table,
+    spool: &Spool,
+    distribution: &Distribution,
+) -> Result<()> {
+    if required(flags, "--analysis")? != "tran" {
+        return Err("--mfmc-budget requires --analysis tran".into());
+    }
+    if spool.raw || !spool.specs.is_empty() || flags.get("--report").is_some_and(|v| v == "full") {
+        return Err(
+            "MFMC estimates one mean and cannot supply RAW, spec or full trial rows".into(),
+        );
+    }
+    let request = ScalarRequest::new("tran", deck, flags)?;
+    let labels = request.labels(deck);
+    let [label] = labels.as_slice() else {
+        return Err("MFMC requires exactly one probe or .meas tran".into());
+    };
+    let pilot = usize::try_from(count(flags, "--runs")?)?;
+    if pilot < 2 {
+        return Err("MFMC requires --runs of at least 2 for the paired pilot".into());
+    }
+    let budget = count(flags, BUDGET_FLAG)? as f64;
+    let driver = MfmcCircuitDriver {
+        config: MfmcConfig {
+            workers: spool.workers,
+            seed: distribution.seed,
+            ..MfmcConfig::new(pilot, budget)
+        },
+    };
+    // Publish counters only with a complete row, even on a late failure.
+    let totals = table
+        .counters
+        .as_ref()
+        .map(|_| Mutex::new(PhaseCounters::default()));
+    let baseline = OnceLock::new();
+    let varies = AtomicBool::new(false);
+    let solve = |tier: Fidelity, id| -> Result<_> {
+        // Use the ordinary MC counters for deck, source and transient noise.
+        // Each tier gets an independent solver workspace, even for paired IDs.
+        let mut die = plan
+            .point_for_run(point, id, &plan.models)
+            .map_err(TrialInputError)?;
+        if let Some(((name, _, _), value)) = distribution.source.as_ref().zip(distribution.draw(id))
+        {
+            die.set_dc_source(name, value)
+                .map_err(|e| source_error(&die, name, value, e))?;
+        }
+        if request.labels(&die) != labels {
+            return Err(TrialInputError("MFMC draw changed the measurement".into()).into());
+        }
+        let (_, stop) = die
+            .tran
+            .ok_or_else(|| TrialInputError("missing .tran".into()))?;
+        crate::soa::check_assertions(&die, crate::soa::Scope::Trial(id as usize))?;
+        let mut builder = die.builder()?;
+        tier.configure_builder(&mut builder)?;
+        let circuit = die.finish_circuit(builder)?;
+        let (nodes, mut readings) = request.bind(&die, &circuit).map_err(TrialInputError)?;
+        let mut counters = totals.as_ref().map(|_| PhaseCounters::default());
+        let sim = request.transient(&die, circuit, &mut readings, id, &mut counters, tier)?;
+        if tier == Fidelity::Reference {
+            let actual = Baseline {
+                tolerances: sim.circuit.newton_tolerances(),
+                preset: sim.config.errpreset,
+                method: sim.config.method,
+            };
+            // Conditional options can change across draws. Never present one
+            // worker's settings as the baseline for the entire corner.
+            if baseline.get_or_init(|| actual) != &actual {
+                varies.store(true, Ordering::Relaxed);
+            }
+        }
+        if let (Some(totals), Some(counts)) = (&totals, counters) {
+            totals.lock().unwrap().merge(counts);
+        }
+        let value = match (nodes.as_slice(), readings.as_slice()) {
+            ([node], []) => Some(sim.voltage(*node)),
+            ([], [reading]) => reading.value(),
+            _ => return Err("unexpected MFMC scalar count".into()),
+        };
+        Ok(CompletedSample::new(&sim, stop, value)?)
+    };
+    // The solver adds tier/sample context through its AmsError interface.
+    // Save the CLI verdict before crossing it. BranchPool reports the lowest
+    // failing absolute ID in the failing batch, regardless of worker order.
+    let failure = Mutex::new(None);
+    let outcome = driver
+        .estimate(&[], |tier, id, _| {
+            solve(tier, id).map_err(|e| {
+                let mut first = failure.lock().unwrap();
+                if first.is_none_or(|(previous, _)| id < previous) {
+                    *first = Some((id, trial_exit(e.as_ref())));
+                }
+                match e.downcast::<zams_api::AmsError>() {
+                    Ok(solver) => *solver,
+                    Err(other) => zams_api::AmsError::ProtocolViolation(other.to_string()),
+                }
+            })
+        })
+        .map_err(|e| {
+            let exit = failure
+                .into_inner()
+                .unwrap()
+                .map_or(crate::Exit::Exec, |(_, exit)| exit);
+            exit.error(e)
+        })?;
+    write_mfmc(
+        table,
+        label,
+        pilot,
+        &outcome,
+        baseline.into_inner().filter(|_| !varies.into_inner()),
+    )?;
+    if let (Some(counts), Some(totals)) = (&mut table.counters, totals) {
+        counts.merge(totals.into_inner().unwrap());
+    }
+    Ok(())
+}
+
+fn write_mfmc(
+    table: &mut Table,
+    label: &str,
+    pilot: usize,
+    outcome: &MfmcOutcome,
+    baseline: Option<Baseline>,
+) -> Result<()> {
+    let json = table.json;
+    let missing = table.missing();
+    let (mode, reason) = match outcome {
+        MfmcOutcome::MultiFidelity(_) => ("mfmc", missing.to_owned()),
+        MfmcOutcome::StandardMcFallback { reason, .. } => {
+            let diagnostic = match reason {
+                FallbackReason::LowCorrelation {
+                    best_abs_rho,
+                    rho_min,
+                } => format!("pilot |rho| {best_abs_rho} below {rho_min}"),
+                FallbackReason::ConstantOracle => "constant reference in pilot".into(),
+                FallbackReason::ConstantControls => "constant control in pilot".into(),
+                FallbackReason::NoControl => "no control model".into(),
+                FallbackReason::NoFeasibleHierarchy => "no feasible control allocation".into(),
+                FallbackReason::InsufficientBudget => "insufficient control budget".into(),
+                FallbackReason::InsufficientGain { expected_speedup } => {
+                    format!("insufficient expected gain of {expected_speedup}x")
+                }
+            };
+            ("standard_mc_fallback", hb::quoted(&diagnostic, json))
+        }
+    };
+    let r = outcome.report();
+    let control = r.allocation.get(1);
+    let rho = r
+        .pilot
+        .get(1)
+        .filter(|p| r.pilot[0].variance > 0. && p.variance > 0. && p.rho.is_finite())
+        .map(|p| p.rho);
+    table.columns(
+        [
+            "metric",
+            "mode",
+            "fallback_reason",
+            "pilot_pairs",
+            "high_samples",
+            "low_samples",
+            "pilot_rho",
+            "alpha",
+            "mean",
+            "standard_error",
+            "ci95_low",
+            "ci95_high",
+            "pilot_lu",
+            "total_lu",
+            "estimated_speedup",
+            "baseline_fidelity",
+            "baseline_reltol",
+            "baseline_abstol",
+            "baseline_vntol",
+            "baseline_errpreset",
+            "baseline_method",
+        ]
+        .map(String::from),
+    )?;
+    table.row_with(|out| {
+        write!(
+            out,
+            "{},{},{reason},{pilot},{},{},",
+            hb::quoted(label, json),
+            hb::quoted(mode, json),
+            r.allocation[0].samples,
+            control.map_or(0, |a| a.samples)
+        )
+        .unwrap();
+        write_numbers(
+            out,
+            [
+                rho,
+                control.map(|a| a.alpha),
+                Some(r.mean),
+                Some(r.standard_error),
+                Some(r.ci95[0]),
+                Some(r.ci95[1]),
+                Some(r.pilot_cost),
+                Some(r.total_cost),
+                r.speedup,
+            ],
+            missing,
+        );
+        if let Some(base) = baseline {
+            write!(out, ",{},", hb::quoted("ordinary_mc", json)).unwrap();
+            write_numbers(out, base.tolerances.map(Some), missing);
+            write!(
+                out,
+                ",{},{}",
+                hb::quoted(&format!("{:?}", base.preset).to_ascii_lowercase(), json),
+                hb::quoted(&format!("{:?}", base.method), json)
+            )
+            .unwrap();
+        } else {
+            write!(
+                out,
+                ",{},{missing},{missing},{missing},{missing},{missing}",
+                hb::quoted("ordinary_mc_per_draw", json)
+            )
+            .unwrap();
+        }
+    });
+    Ok(())
 }
 
 pub(super) fn run(
@@ -537,15 +838,11 @@ pub(super) fn run(
         return Err("MC --raw-out requires a single deck point".into());
     }
     let analysis = flags.get("--analysis").map_or("op", String::as_str);
-    let distribution = Distribution::new(flags)?;
-    let source = distribution
-        .source
-        .as_ref()
-        .map(|(s, _, _)| deck.element_name(s).map(str::to_owned))
-        .transpose()?;
+    let mut distribution = Distribution::new(flags)?;
     // A device row is already bound before the trial, even for probe-only
     // MC. Compare resolved source identities, not synthesized column names.
-    if let Some(name) = &source {
+    if let Some((name, _, _)) = &mut distribution.source {
+        *name = deck.element_name(name)?.to_owned();
         // The DC setter also accepts the temperature sweep pseudo-source.
         // MC requires a real independent source on the schema deck.
         if !deck.has_dc_source(name)? {
@@ -564,13 +861,29 @@ pub(super) fn run(
             return Err(format!("MC --source {name} is also the .dc sweep axis").into());
         }
     }
+    if let Some(method) = sampling::Method::parse(flags)? {
+        method.run(plan, point, flags, table, spool, &distribution)?;
+        return Ok(Vec::new());
+    }
+    if let Some(method) = flags.get("--method") {
+        high_sigma::run(method, plan, point, flags, table, spool, &distribution)?;
+        return Ok(Vec::new());
+    }
+    if flags.contains_key(BUDGET_FLAG) {
+        run_mfmc(plan, point, &deck, flags, table, spool, &distribution)?;
+        return Ok(Vec::new());
+    }
+    let source = distribution
+        .source
+        .as_ref()
+        .map(|(name, _, _)| name.as_str());
     let axes = plan.template.scalar_axes();
     let runs = count(flags, "--runs")?;
     let mut columns = vec!["run".into()];
     if source.is_some() {
         columns.push("source_value".into());
     }
-    let sampled = |i| source.as_deref().zip(distribution.draw(i));
+    let sampled = |i| source.zip(distribution.draw(i));
     let mut request = ScalarRequest::new(analysis, &deck, flags)?;
     if analysis == "dc" {
         request.dc_grid(plan, point, &[])?;
@@ -607,7 +920,7 @@ pub(super) fn run(
         }
         die.set_dc_source(name, value)
     };
-    if let Some(name) = &source {
+    if let Some(name) = source {
         set_sample(&mut deck, name, 0.)?;
     }
     let unswept = |d: &LoadedDeck| {
@@ -674,17 +987,8 @@ pub(super) fn run(
                     batch.trial_prefix =
                         Some(batch.table.coordinate_prefix(&axes, &die.coordinates));
                     if let Some((name, value)) = draw {
-                        if let Err(e) = set_sample(&mut die, name, value) {
-                            // A finite draw can overflow after applying M. Count
-                            // this just as the fixed-deck bias override does.
-                            if die
-                                .current_multiplier(name)
-                                .is_some_and(|m| !(m * value).is_finite())
-                            {
-                                return Err(e);
-                            }
-                            return Err(TrialInputError(e).into());
-                        }
+                        set_sample(&mut die, name, value)
+                            .map_err(|e| source_error(&die, name, value, e))?;
                     }
                     crate::soa::check_assertions(&die, scope)?;
                     if analysis == "dc" {
@@ -788,6 +1092,74 @@ pub(super) fn trial_batches<T: Send>(
 mod tests {
     use super::*;
     use crate::deck::load_deck;
+
+    #[test]
+    fn mfmc_driver_uses_keyed_deck_draws_and_requires_resolved_measurements() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("fall.sp");
+        let discharge = "NMOS discharge
+.param vt=agauss(0.4,0.02,1)
+Vin in 0 PWL(0 0 80p 1.2)
+Vdd vdd 0 1.2
+Rload vdd out 100k
+Mn out in 0 0 nch W=2u L=1u
+.model nch nmos level=1 vto={vt} kp=100u lambda=0.02
+Cload out 0 40f
+.tran 2p 800p
+.meas tran fall when v(out)=0.6 fall=1
+.end";
+        let run_case = |workers, text: &str| -> Result<_> {
+            std::fs::write(&path, text)?;
+            let flags = Flags::from([
+                ("--analysis".into(), "tran".into()),
+                ("--param-seed".into(), "44".into()),
+                ("--runs".into(), "8".into()),
+                (BUDGET_FLAG.into(), "50000".into()),
+            ]);
+            let (cards, rc) = crate::deck::load_inputs(&path, &flags, false, Some("tran"))?;
+            let plan = DeckPlan::new(&cards, &flags, rc)?;
+            let spool = Spool::new(workers, &flags)?;
+            let mut table = Table {
+                json: true,
+                ..Default::default()
+            };
+            run(
+                &plan,
+                0,
+                plan.nominal_point(0, &plan.models)?,
+                &flags,
+                &mut table,
+                &spool,
+            )?;
+            Ok(table.rows)
+        };
+        let row = run_case(1, discharge)?;
+        assert!(row.starts_with(r#"["fall","mfmc",null,8,"#), "{row}");
+        assert_eq!(row, run_case(4, discharge)?);
+        let error = run_case(4, &discharge.replace("=0.6", "=2"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unresolved MFMC measurement"));
+
+        // A single coarse Euler step sees only the end of the ramp. The
+        // fine trace is dominated by variation at its independent start.
+        let ramp = "NMOS ramp
+.param vfirst=agauss(1.0,0.07,1) vlast=agauss(1.0,0.005,1)
+Vin in 0 PWL(0 {vfirst} 40p {vlast})
+Vdd vdd 0 1.2
+Rload vdd out 100k
+Mn out in 0 0 nch W=2u L=1u
+.model nch nmos level=1 vto=0.4 kp=100u lambda=0.02
+Cload out 0 40f
+.ic v(out)=1.2
+.tran 2p 40p uic
+.meas tran final_out find v(out) at=40p
+.end";
+        let fallback = run_case(4, ramp)?;
+        assert!(fallback.starts_with(r#"["final_out","standard_mc_fallback","pilot |rho|"#));
+        assert!(fallback.contains("below 0.9"));
+        Ok(())
+    }
 
     #[test]
     fn raw_trials_follow_inverter_draws_across_worker_ranges() -> Result<()> {

@@ -28,6 +28,8 @@ mod autonomous_pnoise;
 mod autonomous_pss;
 #[path = "suite_l4_cli/comparator.rs"]
 mod comparator;
+#[path = "suite_l4_cli/delta_cli.rs"]
+mod delta_cli;
 #[path = "suite_l4_cli/four.rs"]
 mod four;
 #[path = "suite_l4_cli/help.rs"]
@@ -40,8 +42,14 @@ mod large_signal;
 mod mc_noise;
 #[path = "suite_l4_cli/measure.rs"]
 mod measure;
+#[path = "suite_l4_cli/opt_cli.rs"]
+mod opt_cli;
+#[path = "suite_l4_cli/osc.rs"]
+mod osc;
 #[path = "suite_l4_cli/periodic.rs"]
 mod periodic;
+#[path = "suite_l4_cli/rpc_stdio.rs"]
+mod rpc_stdio;
 #[path = "suite_l4_cli/v041_smoke.rs"]
 mod v041_smoke;
 #[path = "suite_l4_cli/why.rs"]

@@ -1,4 +1,6 @@
 //! Nonlinear backward-Euler replays on a three-dimensional extracted RC grid.
+#![cfg(feature = "legacy-islands")]
+
 use std::time::{Duration, Instant};
 use zams_solve::{
     d1_speculative::{D1Config, D1Outcome, D1Report, D1SpeculativeController, D1Stats, D1Step},

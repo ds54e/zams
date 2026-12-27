@@ -856,7 +856,7 @@ mod tests {
         let net = Network::load(&path)?;
         let mut builder = zams_solve::CircuitBuilder::new();
         let terminal = builder.node("rload%2e1");
-        net.stamp(&mut builder);
+        net.stamp(&mut builder)?;
         let c = builder.build()?;
         assert_eq!(c.probe_node("rload.1"), Some(terminal));
         assert_eq!(c.node("rload.1"), None);

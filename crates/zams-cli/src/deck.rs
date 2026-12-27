@@ -1152,7 +1152,7 @@ impl LoadedDeck {
         )?;
         if let Some(rc) = &self.parasitics {
             rc.check_remaining_nodes(&b)?;
-            let range = rc.stamp(&mut b);
+            let range = rc.stamp(&mut b)?;
             let _ = self.rc_range.set(range);
         }
         if let Some(rc) = &self.sens_rc {

@@ -320,10 +320,7 @@ impl Edge {
             self.delay,
             self.to,
         )?;
-        *count = count.saturating_add(1);
-        self.count
-            .is_none_or(|n| n == *count)
-            .then_some((hit, residual))
+        zams_cli::crossing_contract::select_occurrence(count, self.count).then_some((hit, residual))
     }
 }
 impl Measure {

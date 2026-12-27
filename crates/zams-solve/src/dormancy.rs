@@ -7,11 +7,54 @@
 //! coefficients and the device's share of the row tolerance. The caller owns
 //! integration history and must wake before changing the law or limiter.
 //! No Jacobian secant from a finite trace establishes a certificate.
-#![cfg_attr(not(test), expect(dead_code, reason = "no transient driver hook yet"))]
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "certificate-based partition API is exercised in tests"
+    )
+)]
 
 use crate::{error, LocalStamp, Result};
 
 type Voltages<const N: usize = 4> = [f64; N];
+
+/// Sum the independent rows in local device order, with the return path
+/// last. A grounded return is implicit in MNA (reference == q.len()).
+/// Close the *transfer* separately: subtracting two rounded absolute sums
+/// loses the low bits of a small transfer on top of a large standing charge.
+#[inline]
+pub(crate) fn close_transfer(
+    f: &mut [f64],
+    q: &mut [f64],
+    previous: &[f64],
+    reference: usize,
+    electrical: u16,
+) -> (f64, f64, f64) {
+    let mut flow = 0.;
+    let mut charge = 0.;
+    let mut change = 0.;
+    for i in 0..q.len() {
+        if i != reference && electrical & (1 << i) != 0 {
+            flow += f[i];
+            charge += q[i];
+            change += q[i] - previous[i];
+        }
+    }
+    let dq = -change;
+    if reference < q.len() {
+        f[reference] = -flow;
+        // Rebase against the independently closed absolute charge when
+        // rounding the addition would accumulate a history error.
+        let next = previous[reference] + dq;
+        q[reference] = if (next + charge).abs() <= f64::EPSILON * charge.abs() {
+            next
+        } else {
+            -charge
+        };
+    }
+    (-flow, -charge, dq)
+}
 
 /// Coefficients of Q_n, Q_{n-1}, Q_{n-2}. Use the actual integration
 /// stencil, including the unequal-step coefficients for variable BDF2.
@@ -643,6 +686,52 @@ impl<const N: usize> DormancyManager<N> {
 mod tests {
     use super::*;
     use crate::{DeviceEval, EvalPoint, Mos1, MosType, Node};
+
+    #[test]
+    fn vx_dormancy_auxiliary_equations_do_not_enter_terminal_balance() {
+        let mut f = [1., -2., 4., 7., -8., 1e6, -1e5];
+        let mut q = [3., 1., 2., 9., 7., 8e5, 5e4];
+        let prev = [1., 2., 3., -10., 4., 0., 0.];
+        // The last two rows represent an absolute noise drive and a branch.
+        let ret = close_transfer(&mut f, &mut q, &prev, 3, 0b11111);
+        assert_eq!(ret, (5., -13., -3.));
+        assert_eq!(f[..5].iter().sum::<f64>(), 0.);
+        assert_eq!(q[..5].iter().sum::<f64>(), 0.);
+        assert_eq!(&f[5..], &[1e6, -1e5]);
+        assert_eq!(&q[5..], &[8e5, 5e4]);
+    }
+
+    #[test]
+    fn vx_dormancy_transfer_closes_across_repeated_wakes() {
+        for n in [4, 9] {
+            for reference in [3, n] {
+                let mut old = vec![0.; n];
+                for step in 0..4096 {
+                    // A tiny drift between large, nonlinear wake transfers.
+                    let bias = f64::from(step / 31) + f64::from(step % 31) * 1e-8;
+                    let mut q: Vec<_> = (0..n).map(|i| (bias + i as f64).sin() * 1e-12).collect();
+                    let mut f: Vec<_> = q.iter().map(|v| v * 1e7).collect();
+                    let (current, charge, delta) =
+                        close_transfer(&mut f, &mut q, &old, reference, u16::MAX);
+                    let independent = || (0..n).filter(|&i| i != reference);
+                    assert_eq!(independent().map(|i| f[i]).sum::<f64>() + current, 0.);
+                    assert_eq!(independent().map(|i| q[i]).sum::<f64>() + charge, 0.);
+                    assert_eq!(
+                        independent().map(|i| q[i] - old[i]).sum::<f64>() + delta,
+                        0.
+                    );
+                    if reference < n {
+                        assert_eq!(f[reference], current);
+                        assert!((q[reference] - charge).abs() <= f64::EPSILON * charge.abs());
+                        let roundoff =
+                            q.iter().chain(&old).map(|v| v.abs()).sum::<f64>() * f64::EPSILON;
+                        assert!(((q[reference] - old[reference]) - delta).abs() <= 4. * roundoff);
+                    }
+                    old = q;
+                }
+            }
+        }
+    }
 
     fn config(mode: DormancyMode) -> DormancyConfig {
         DormancyConfig {

@@ -211,8 +211,7 @@ fn success(r: &CenterReport) -> Check {
     c
 }
 
-pub(super) fn run(input: &Path, args: &[String]) -> Result<ExitCode> {
-    let flags = crate::parse_flags(args.iter().cloned(), &["--out"])?.ok_or(HELP)?;
+pub(super) fn run(input: &Path, flags: &Flags) -> Result<ExitCode> {
     outcome::phase(Exit::Input);
     let plan = read_plan(input).map_err(|e| format!("{}: {e}", input.display()))?;
     let output = if let Some(out) = flags.get("--out").map(Path::new) {
@@ -231,7 +230,14 @@ pub(super) fn run(input: &Path, args: &[String]) -> Result<ExitCode> {
         wcc: plan.wcc,
     };
     outcome::phase(Exit::Exec);
-    let check = match stepper.run(&mut Surrogate { plan: &plan }) {
+    let deck = zams_cli::campaign::center::DeckPlan {
+        path: input,
+        output: output.as_ref().map(|(out, _)| *out),
+        gradients: flags
+            .contains_key("--adjoint")
+            .then_some(&crate::analysis::sens::design::netlist::DesignAdjoint),
+    };
+    let check = match stepper.run_plan(&mut Surrogate { plan: &plan }, Some(deck)) {
         Ok(report) => {
             if let Some((out, dest)) = output {
                 let mut bytes = Vec::new();

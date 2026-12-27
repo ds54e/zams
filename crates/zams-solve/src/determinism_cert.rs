@@ -119,15 +119,6 @@ pub fn certify(
 ) -> CertReport {
     use CertViolation::*;
     use DeterminismClass::*;
-    let mut report = CertReport {
-        verdict: CertVerdict::Pass,
-        max_ulp_diff: 0,
-        max_reference_waveform_ulp: 0,
-        max_waveform_abs_error: 0.,
-        max_waveform_relative_error: 0.,
-        worst_timepoint: None,
-        max_spec_delta: 0.,
-    };
     let mut violations = Vec::new();
     if class == D2BoundedBudget {
         violations.push(UnsupportedClass);
@@ -156,7 +147,54 @@ pub fn certify(
     {
         violations.push(WrongPreset);
     }
-    if d1
+    compare(class, runs, references, d1.then_some(reltol), violations)
+}
+
+/// Check repeatability within one preset, without claiming accuracy against cx.
+/// D0 compares independent single-worker runs. D1 includes a single-worker
+/// baseline and at least one other worker count from the same binary and ISA.
+/// The fixed qualification matrix and accuracy budgets remain in [`certify`].
+pub fn certify_reproducibility(class: DeterminismClass, runs: &[CertRun<'_>]) -> CertReport {
+    use CertViolation::*;
+    use DeterminismClass::*;
+    let mut violations = Vec::new();
+    let valid_threads = match class {
+        D0StrictZeroUlp => runs.len() >= 2 && runs.iter().all(|r| r.threads == 1),
+        D1SameBinaryCrossThread => {
+            runs.iter().any(|r| r.threads == 1) && runs.iter().any(|r| r.threads > 1)
+        }
+        D2BoundedBudget => {
+            violations.push(UnsupportedClass);
+            false
+        }
+    };
+    if !valid_threads {
+        violations.push(InvalidThreadSet);
+    }
+    if runs.iter().any(|r| r.preset != runs[0].preset) {
+        violations.push(WrongPreset);
+    }
+    compare(class, runs, &[], None, violations)
+}
+
+fn compare(
+    class: DeterminismClass,
+    runs: &[CertRun<'_>],
+    references: &[CertRun<'_>],
+    accuracy_reltol: Option<f64>,
+    mut violations: Vec<CertViolation>,
+) -> CertReport {
+    use CertViolation::*;
+    let mut report = CertReport {
+        verdict: CertVerdict::Pass,
+        max_ulp_diff: 0,
+        max_reference_waveform_ulp: 0,
+        max_waveform_abs_error: 0.,
+        max_waveform_relative_error: 0.,
+        worst_timepoint: None,
+        max_spec_delta: 0.,
+    };
+    if class == DeterminismClass::D1SameBinaryCrossThread
         && runs
             .iter()
             .any(|r| r.binary_id != runs[0].binary_id || r.isa != runs[0].isa)
@@ -179,7 +217,9 @@ pub fn certify(
         return report;
     }
 
-    let strict = runs.iter().chain(references.iter().filter(|_| !d1));
+    let strict = runs
+        .iter()
+        .chain(references.iter().filter(|_| accuracy_reltol.is_none()));
     let times = runs[0].times;
     if runs
         .iter()
@@ -224,11 +264,13 @@ pub fn certify(
             }
         }
     }
-    if d1 && report.max_waveform_relative_error > 10. * reltol {
-        violations.push(WaveformBudget);
-    }
-    if d1 && spec_failed {
-        violations.push(SpecBudget);
+    if let Some(reltol) = accuracy_reltol {
+        if report.max_waveform_relative_error > 10. * reltol {
+            violations.push(WaveformBudget);
+        }
+        if spec_failed {
+            violations.push(SpecBudget);
+        }
     }
     if !violations.is_empty() {
         report.verdict = CertVerdict::Fail(violations);

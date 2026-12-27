@@ -10,7 +10,7 @@ Linux builds (`x86_64`, `aarch64`) require `glibc 2.28+` (Ubuntu 20.04+, Debian 
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   bin_dir="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}"
-  tag=v0.44.0
+  tag=v0.58.0
   asset="zams-$tag-linux-$(uname -m).tar.gz"
   url="https://github.com/ds54e/zams/releases/download/$tag"
   (
@@ -26,10 +26,10 @@ Linux builds (`x86_64`, `aarch64`) require `glibc 2.28+` (Ubuntu 20.04+, Debian 
 
 If needed, run `export PATH="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}:$PATH"` or use the full binary path.
 
-- On Windows (`x86_64`), get `zams-v0.44.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.44.0). Verify with `Get-FileHash`, extract `zams.exe` and add its folder to `PATH`.
+- On Windows (`x86_64`), get `zams-v0.58.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.58.0). Verify with `Get-FileHash`, extract `zams.exe` and add its folder to `PATH`.
 - On Apple silicon, verify `zams-<tag>-macos-aarch64.tar.gz` (CLI only) against `SHA256SUMS` with `shasum -a 256` before extracting `zams`.
-- Build from source with `git clone --branch v0.44.0 https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`.
-- In GitHub Actions use [setup-zams](../.github/actions/setup-zams/action.yml) with `version: v0.44.0`.
+- Build from source with `git clone --branch v0.58.0 https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`.
+- In GitHub Actions use [setup-zams](../.github/actions/setup-zams/action.yml) with `version: v0.58.0`.
 
 ## Do this first
 
@@ -41,29 +41,47 @@ zams my_circuit.sp -o out.zwf   # .tran deck, no --probe needed
 zams sim --help
 ```
 
-Expect `zams 0.44.0` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check the command and mode first, for example `zams mismatch dc --help`. Offline, look up the matching section of the [help transcript](cli-help.txt).
+Expect `zams 0.58.0` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check the command and mode first, for example `zams mismatch dc --help`. Offline, look up the matching section of the [help transcript](cli-help.txt).
 
-`zams <deck>` and `zams sim` default to `--threads 1`. A bare deck accepts 1–20 workers. `sim` accepts 1–256 or `auto` (up to 8 CPUs). Use `--profile` to see `sim threads=N`. Sweep and analysis commands such as `dc`, `ac` and `noise` default to 20 workers. Check each command’s help for limits.
+`zams <deck>` and `zams sim` default to `--threads 1`. A bare deck accepts 1–20 workers. Adding `--preset` to a positional deck selects the `sim` command and its limits. `sim` accepts 1–256 or `auto` (up to 8 CPUs). Use `--profile` to see `sim threads=N`. Sweep and analysis commands such as `dc`, `ac` and `noise` default to 20 workers. Check each command’s help for limits.
 
 Single-analysis commands accept a positive integer in an ngspice `.control` line such as `set num_threads=4` and keep the CLI worker budget. Batch execution applies the setting up to the available CPU count.
 
 `zams sim --step-ladder sqrt2` uses two levels per octave and advances after three consecutive accepted steps with normalized error ≤0.28. Error checks and breakpoints still apply. Fixed linear circuits (including RLC networks and controlled or floating voltage sources) can reuse sparse LU for identical integration coefficients. Keep the policy on restart. The default follows `--reduced-newton`. Use `--step-ladder on` for eight levels per octave.
 
-## 23 primary commands
+<a id="23-primary-commands"></a>
+<a id="26-primary-commands"></a>
+
+## 33 primary commands
 
 | Task | Commands and selectors | Contract |
 | --- | --- | --- |
 | Verify installation | `demo` | In-memory divider and RC |
 | Bias and time | `op`, `dc` (`--tf`, `--gm-id`), `sim` (`--soa`) | [Deck syntax and outputs](netlists.md) |
+| Re-simulate an ECO | `delta` | [Verified transient partition reuse](#sizing-edits-and-rpc) |
 | Linearize and drive | `ac` (`--xf`, `--pz`), `noise`, `stb`, `rf`, `pss` (`--pac`, `--pnoise`), `hb`, `sp` | [Analyses](analyses.md) |
-| Characterize cells | `char` | [Liberty and IBIS](analyses.md#cell-characterization) |
-| Check PDN wires | `emir` | [EM and IR drop](analyses.md#em-and-ir-drop) |
+| Measure a fixed-clock eye on a deck | `eye` | [Eye measurements](analyses.md#eye-measurements-and-clock-recovery) |
+| Rank oscillator parameters | `osc` (`--sens`) | [Frequency adjoint and white phase noise](oscillators.md#oscillator-frequency-sensitivities) |
+| Characterize cells | `char` (`--lvf`, `--lvf-mc`, `--power`) | [Liberty and IBIS](analyses.md#cell-characterization) |
+| Check PDN wires | `emir` (`--pdn-solver`, `--sens`, `--thermal-sens`) | [EM and IR drop](analyses.md#em-and-ir-drop) |
+| Rank converter and aging sensitivities | `pmic --sens`, `aging --sens` | [Switching power](pmic.md#converter-sensitivities) and [MOS1 aging](reliability.md#mos1-aging-sensitivities) |
 | Vary parameters | `sens`, `mc`, `mismatch dc/ac/tran/stb/hb`, `study sim/pss/mc` | [Variation and yield](analyses.md#variation-and-yield) |
+| Differentiate switched circuits | `swcap` (`--mode saltation` or `--mode swcap`) | Switch crossings and two-phase MOS1 charge transfer. See `zams swcap --help` for the supported topology. |
+| Optimize a design | `opt` | [Adjoint sizing, yield targets and PVT margins](#sizing-edits-and-rpc) |
+| Rank parameter sensitivities | `fom analog/ldo/comparator/sram/converter` | [Analog figures of merit](#analog-figures-of-merit) |
 | Share Monte Carlo draws | `study` | [Study examples](../crates/zams-cli/examples/study.md) |
 | Couple domains | `cosim` | [HDL and pins](cosim.md) |
+| Serve agent requests | `rpc --stdio` | [Stateful JSON-RPC 2.0](#sizing-edits-and-rpc) |
 | Diagnose and compare | `compat`, `why`, `check` | [Dialect compatibility](netlists.md#deck-compatibility), static inspection, live solve, reference comparison |
+| Certify repeatability | `cert` | [Bit-exact transient replay](#certify-transient-repeatability) |
 | Process recordings | `wave` | [Offline queries](#waveforms) |
 | Manage models and RC | `pdk install/rollback/doctor/inspect/compile/check-bin/rc` | [Model inputs](pdk.md) |
+
+For Liberty characterization, `zams char --liberty cells.toml --out cells.lib`
+accepts static CMOS `.subckt` definitions selected by `subckt` or `subckts`.
+Use `[[corners]]` for separate PVT libraries. See the [three-corner example](../crates/zams-cli/tests/characterize_subckt/library.toml).
+
+For rare-event yield checks, use `yield` or its alias `six-sigma`. Use `fork campaign` for alternative parameter values at a saved time, `fork tree` to branch at several times, or `fork zoom` to inspect a shorter interval. For model reduction, `rom` and `reduce` are aliases for `pdk rc` and accept `--method prima` or `--method pod-deim`.
 
 Select one slash-separated mode. Most analyses accept `--netlist FILE`. Quote probes such as `'v(out),i(Vin)'` to protect parentheses. Direct `zams circuit.sp` runs the deck analyses in order. Use `zams -b -r plots.raw circuit.sp` for batch output.
 
@@ -71,22 +89,176 @@ See the [current CLI and JSON reference](contract.md) and [agent JSON contracts]
 
 For [AC design gradients](sensitivity.md#design-sensitivities), `sens --design` accepts `--analysis ac --source Vin`. The deck's AC phasors still determine the excitation. For waveform comparisons across corners, `zams study --help` lists the required `equiv --pvt` tolerances.
 
+## Certify transient repeatability
+
+```sh
+zams cert circuit.sp --probe out --preset ax --workers 1,4 --out proof.json
+zams cert circuit.sp --verify proof.json --json
+```
+
+Choose `cx` (default), `ax` or `mx` for `cert`. For one transient run, D0 compares two independent single-worker solves.
+D1 checks the same preset across the requested worker counts. Both compare
+every print time, node voltage and the first crossing time halfway between
+the minimum and maximum sampled voltages. A flat trace uses its first time.
+The comparison distinguishes signed zeros. It measures repeatability within
+a preset and makes no accuracy claim across presets.
+
+`--out` saves a passing certificate with the exact binary64 samples.
+`--verify` reruns the saved probe, preset and worker set. It checks the
+executable and deck digests, ISA tier and sample bits. A mismatch exits 1.
+Use `--thread-set 1,2,4` to include additional worker counts.
+
+## Analog figures of merit
+
+Run `zams fom --help` to see the five modes and their deck requirements.
+For an amplifier with the default connections, use
+`zams fom analog amp.sp --param M1.w,Rload --json` to compare how transistor
+width and load resistance affect gain and offset. Omit `--param` to include
+all supported parameters.
+
+Each entry in `summary.metrics` ranks its `sensitivities` by decreasing
+`|p × dF/dp|`, where `p` is the nominal parameter value and `F` is the figure
+of merit. The `derivative` and `scaled` fields retain their signs.
+
+## Sizing, edits and RPC
+
+Use `opt` to minimize a DC or terminal transient expression. Repeat `--param`
+for each bounded root parameter. The example targets 0.6 V at the end of
+the transient and checks a 0.55 V lower limit.
+
+```sh
+cat > base.sp <<'SPICE'
+* Divider
+.param top=2k
+V1 rail 0 1.2
+R1 rail out {top}
+R2 out 0 1k
+.tran 1n 4n
+.save v(out)
+.end
+SPICE
+zams opt base.sp --param top=500:3k --objective 'v(out)=0.6;v(out)>=0.55' --budget 64 --json
+sed 's/top=2k/top=1k/' base.sp > edited.sp
+zams delta base.sp edited.sp --json
+```
+
+The default `--method dbo` explores the parameter box before local SQP
+refinement. Select `--method sqp` for local steps alone. For `--sigma N`,
+give only limits and append `:STDDEV` to each independently varying parameter.
+Start inside the limits. For `--method pvt`, give a single terminal voltage
+limit or window and specify `.param vdd` and the transient corners in the deck.
+The budget counts designs, including backtracks. A design may need multiple
+circuit evaluations for yield or corners. Check `summary.converged` separately
+from the pass or fail verdict on the limits.
+
+For DC decks, use `zams opt` with one of these `--mode` values. Omit
+`--method` and parameter standard deviations when selecting a mode.
+
+| Mode | Inputs and result |
+| --- | --- |
+| `wcd` | Supply `--process` and `--covariance` to maximize the minimum signed distance to the limits in standard deviations. |
+| `minimax-pvt` | Minimize the worst objective across `.step`, `.temp` or `--corners`. Check the active corners and stationarity residual. |
+| `pareto` | Give two objectives and use `--weights` to sample trade-offs. The summary selects the smallest first objective. |
+| `multifidelity` | Supply a reduced model with `--low-deck`. Zams checks feasibility and stationarity on the original deck. |
+
+For a [deck-driven centering plan](schemas.md#deck-driven-centering), use
+`zams study center plan.json --adjoint`. Check `summary.center.gradient_provenance`
+for the gradient method and any finite-difference fallback. To screen a
+fixed grid, use [`study sim --prune`](#worst-operating-point-on-a-pvt-grid).
+
+`delta` solves the base transient and checks whether it can reuse partitions
+for the edit on its backward Euler grid. Inspect `summary.certified` for
+verified reuse or `summary.fallback_reason` for a full solve. The waveform
+and `summary.endpoints` describe the edited deck in either case.
+Use `delta --sens` to rank scalar edits at DC or one AC frequency, or
+`delta --pex-sens` to rank extracted RC nets and coupling pairs at one frequency.
+
+Use `zams why pex block.sp --old-spef old.spef --new-spef new.spef --spec td`
+to rank edits by their effect on a measurement named `td`. Replay keeps
+the original pin bindings. A residual outside tolerance exits 5.
+For a separate transient sensitivity check, `sens --emit-ngspice DIR` writes
+a nominal deck, three perturbations and a manifest to an existing directory.
+
+Start `zams rpc --stdio` to work with an inline, self-contained SPICE deck.
+Send one JSON-RPC request or batch per line. Use the session ID returned by
+`session.open` in subsequent calls. A fresh server starts at 1.
+
+```sh
+zams rpc --stdio <<'RPC'
+{"jsonrpc":"2.0","id":1,"method":"session.open"}
+{"jsonrpc":"2.0","id":2,"method":"session.load_deck","params":{"session":1,"deck":"V1 in 0 1\nR1 in out 1k\nR2 out 0 1k\n.op"}}
+{"jsonrpc":"2.0","id":3,"method":"sim.run","params":{"session":1,"analysis":"op"}}
+{"jsonrpc":"2.0","id":4,"method":"session.close","params":{"session":1}}
+RPC
+```
+
+Each reply is flushed before the next line is read. Notifications receive
+no reply. Close stdin to stop the server. See the [JSON contract](contract.md#versioned-json-schemas).
+
+## Worst operating point on a PVT grid
+
+For a static SPICE deck with parameters `proc` and `supply`, find the
+largest `v(out)` across all 27 points. Omit `--prune` for exhaustive cold
+operating points, or use `--worst min` for the smallest voltage.
+
+```sh
+zams study sim --analysis op --corner lot=divider.sp --probe 'v(out)' \
+  --set proc=0.98,1,1.02 --set supply=1,1.2,1.4 --temp 0,27,54 \
+  --prune --source Vdd --json -o grid.json
+```
+
+Each named deck has a separate grid. With `--prune`, Zams solves every
+point at a minimum or maximum of any varying axis. The first such point
+supplies a DC adjoint for the selected independent voltage source (default
+first DC voltage source). The source can stay fixed while other parameters
+or temperature vary. Both OP modes require static built-in SPICE devices.
+They reject OSDI and switch decks.
+
+For grounded RC networks with sufficient conductance to fixed rails,
+Kirchhoff's current law bounds the voltage prediction error at each
+interior point. The bound includes `rshunt` conductance. Junction `gmin`
+adds no conductance to this passive network. `--prune-safety` scales the
+error radius by a finite factor of at least one.
+
+Zams solves a point directly if it has a negative resistance, a diode or
+MOS device, an `.ic` or `.nodeset` hint, or a `reltol`, `abstol` or `vntol`
+above the solver default. Ties, overlapping intervals and other points
+without an enclosure also receive cold solves. The guarantee covers the
+specified grid only.
+
+`summary.worst_corner` identifies the first winning point in input order.
+`summary.worst_value` comes from a solve. `summary.certified_bound` is the
+largest skipped upper endpoint for a maximum or the smallest skipped lower
+endpoint for a minimum. It is null when all points were solved. The complete
+file includes each point's coordinates, value and interval. A skipped point
+has `pruned: true` and a null value.
+
 ## Presets and accuracy
 
-For `sim`, the explicit presets run from tightest to loosest accuracy settings (`cx > ax > mx`). Use `cx` as the reference when qualifying a faster preset. Transient device latency (TRAL) can reuse earlier device evaluations.
+For `sim`, `cx` has the tightest settings, followed by `ax`. The `mx` and `vx` presets share time-step and tolerance defaults. Use `cx` as the reference when qualifying a faster preset. Transient device latency (TRAL) can reuse earlier device evaluations.
 
 | Transient preset | Defaults | Use |
 | --- | --- | --- |
 | `--preset cx` | Prune unobserved floating capacitor stubs. TRAL and reduced Newton off | Establish a reference trajectory |
 | `--preset ax` | Also fold parallel devices and use reduced Newton. TRAL off | Check timing at the deck tolerances |
 | `--preset mx` | Add SpiceTrap, liberal LTE, a `2.5e-4` reltol floor, 10 GHz TICER and certified TRAL where supported | Screen functionality, then verify critical edges with `ax` or `cx` |
+| `--preset vx` | Use the `mx` time and RC settings with reduced Newton and solver-managed OSDI dormancy. TRAL off | Evaluate clocked arrays and mostly idle logic |
 | Omitted (default) | Keep the deck topology and tolerances. Reduced Newton off, TRAL on where supported | Run the deck without preset optimizations |
+
+Use `zams sim --netlist deck.sp --preset vx` or `zams deck.sp --preset vx` for a deterministic transient. A qualified BSIM4 or PSP103 device can sleep when every terminal and private voltage moves by at most 250 µV between accepted steps. During Newton iteration the voltages must stay within 125 µV of the native linearization. The solver predicts current and charge separately and balances electrical currents and charge transfers on the bulk or implicit ground return. A private block can reuse its factors only for the same Jacobian, integration coefficient and passive stamp.
+
+- With standard OpenVAF libraries, the solver skips sleeping devices and evaluates the remaining devices in descriptor order. It packs them into batches when the library supports batch evaluation.
+- With a batch SIMD BSIM4 adapter that provides the MX hot path, `vx` also requests the native `mx` bypass threshold of 100 µV. Active devices retain native fast residuals and fused stamping where supported. A native prediction cannot seed another solver tangent. Batches that sleep entirely skip the native call. Savings on partially active batches depend on the adapter and circuit.
+
+A voltage excursion wakes the device. Failed contraction and current-balance checks wake devices that write to failing rows, including private rows. A rejected step discards speculative tangents. A cold stage retry evaluates all devices. Use `--profile` to distinguish solver skips (`dormant_evals`) and wakes (`wake_events`) from native bypass hits (`in_c_bypass_hits`). Qualify switching thresholds and floating-node voltages against `cx` before relying on this approximation.
+
+`vx` requires `--reduced-newton on` and `--tral off`. It excludes transient noise, checkpoint and incremental runs, clock windows and analysis snapshots. Other devices use their usual native evaluation.
 
 With adaptive reduced Newton and no noise, `mx` scales the step ceiling by six. It supports certified TRAL on planar BSIM4 and leaves TRAL off when the native bypass handles SKY130 or mixed OSDI devices. Its chord depth is 2 with `bsim4_ecl` devices and 1 otherwise. Explicit flags take precedence.
 
 For exploratory cx/ax runs `--accuracy fast` supplies `chgtol=1e-14` and `trtol=7` where the deck omits them. See [charge tolerance](limits.md#transient-charge-tolerance).
 
-`--reduced-newton` defaults to off with cx and on with ax and mx. With `auto`, the solver enables it if it can eliminate at least 2048 passive rows, at most a quarter of all rows remain, and every passive component fits the limits below. The decision is made once per sweep point and also sets the default for `--step-ladder`. In mx, `auto` skips capacitor lumping. The solver keeps passive components with more than 256 boundary terminals in the sparse system. For each remaining component, it estimates the cost of the dense boundary correction and three passes over the interior per boundary column. If any estimate exceeds 32 MiB, the solver skips reduced Newton and uses the full system. Reduced-Newton checkpoints and prefix-cache entries include this policy in their keys. Regenerate older reduced-Newton checkpoints before restarting with this version.
+`--reduced-newton` defaults to off with cx and on with ax, mx and vx. With `auto`, the solver enables it if it can eliminate at least 2048 passive rows, at most a quarter of all rows remain, and every passive component fits the limits below. The decision is made once per sweep point and also sets the default for `--step-ladder`. In mx, `auto` skips capacitor lumping. The solver keeps passive components with more than 256 boundary terminals in the sparse system. For each remaining component, it estimates the cost of the dense boundary correction and three passes over the interior per boundary column. If any estimate exceeds 32 MiB, the solver skips reduced Newton and uses the full system. Reduced-Newton checkpoints and prefix-cache entries include this policy in their keys. Regenerate older reduced-Newton checkpoints before restarting with this version.
 
 For eligible unobserved passive RC blocks, `mx` can evolve a certified block Lanczos model in modal coordinates. A probe on an interior node keeps that block in physical coordinates. Select probes before starting the transient and keep them consistent on restart. Recheck critical edges with `ax`. See the [five-conversion comparison](benchmarks.md#v0420-sky130-11-bit-sar-adc).
 
@@ -124,7 +296,7 @@ files, for example `-o out.zwf -o out.json`. Stdout tables show up to 20 rows.
 
 ## Check manifest v2
 
-Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divider.sp) (without a checkout, fetch https://raw.githubusercontent.com/ds54e/zams/v0.44.0/crates/zams-cli/examples/divider.sp). Run `zams check --manifest cases.json --determinism-threads 1,4 --json`.
+Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divider.sp) (without a checkout, fetch https://raw.githubusercontent.com/ds54e/zams/v0.58.0/crates/zams-cli/examples/divider.sp). Run `zams check --manifest cases.json --determinism-threads 1,4 --json`.
 
 ```json
 {
@@ -279,6 +451,7 @@ Start with [the RC example](netlists.md#standalone-rc-example). Windows are incl
 | `zoom --wave-in out.zwf --probe 'v(out)' --start 0 --end 1u` | `samples,min,max`. An empty interval returns `0,,` |
 | `find out.zwf --probe 'v(out)' --cross 0.5` | Crossings linearly interpolated between stored samples. For timing, prefer deck `.meas tran` (accepted solver steps) or record with `sim --wave-grid accepted` |
 | `diff out.zwf ref.zwf --atol 1e-6 --rtol 0` | Equal grids required. Default tolerances zero. Explicit `--format json` adds crossing and spectral metrics |
+| `diff out.zwf ref.zwf --align --ttol 10p --atol 1e-6` | Compare adaptive grids over their overlap. Fail unmatched crossings or shifts over 10 ps, even if amplitudes pass. |
 | `export out.zwf --format raw --out out.raw` | Binary RAW per run. CSV also supported. FST needs a file and one run. Merge co-sim VCD/FST with `--events cosim.events` |
 | `meas out.zwf --meas '.meas tran peak MAX v(out)'` | Evaluate on stored samples |
 | `four tone.zwf --probe 'v(out)' --fundamental 1e6` | Last complete period |

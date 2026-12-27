@@ -414,6 +414,346 @@ Rref out ref 1k
     assert_eq!(sources, ["va", "vz"]);
 }
 
+const MIXER: &str = include_str!("../../examples/rf_imd3.sp");
+const MOS1: &str = include_str!("../../examples/rf_imd3_mos.sp");
+
+fn field<'a>(table: &'a Json, row: usize, key: &str) -> &'a Json {
+    let i = table["columns"]
+        .array()
+        .iter()
+        .position(|v| v.string() == key)
+        .unwrap();
+    &table["rows"].array()[row].array()[i]
+}
+
+// Independent steady-state reference. Solve the Shockley junction KCL at
+// uniform times over one 1 MHz beat, then apply the exact buffered RC response
+// to five bins of the direct Fourier sum. No HB or simulator calls.
+fn mixer_reference(peak: f64, upper: bool) -> [f64; 5] {
+    use std::f64::consts::TAU;
+    const N: usize = 65536;
+    let vt = 1.380649e-23 * 300.15 / 1.602176634e-19;
+    let bins = [1000, 1001, 999, 1002, 1];
+    let mut sums = [(0_f64, 0_f64); 5];
+    for j in 0..N {
+        let angle = |k: usize| TAU * ((k * j) % N) as f64 / N as f64;
+        let mut drive = 0.55 + peak * (angle(1000) + 15_f64.to_radians()).sin();
+        if upper {
+            drive += peak * (angle(1001) + 70_f64.to_radians()).sin();
+        }
+        let mut v = 0.51_f64;
+        for _ in 0..6 {
+            let current = 1e-12 * (v / vt).exp();
+            let kcl = (v - drive) / 50. + v / 1000. + current - 1e-12;
+            v -= kcl / (0.021 + current / vt);
+        }
+        for ((re, im), k) in sums.iter_mut().zip(bins) {
+            let (s, c) = angle(k).sin_cos();
+            *re += (v - 0.51) * c;
+            *im -= (v - 0.51) * s;
+        }
+    }
+    std::array::from_fn(|i| {
+        let (re, im) = sums[i];
+        let omega = TAU * bins[i] as f64 * 1e6;
+        let peak_out = 2. * re.hypot(im) / N as f64 * 3. / 1.75_f64.hypot(omega * 75. * 5e-12);
+        10. * (1000. * peak_out.powi(2) / 200.).log10()
+    })
+}
+
+#[test]
+fn hb_imd3_two_tone_diode_matches_beat_dft_and_cubic_slope() {
+    let d = Deck::new(MIXER);
+    let mut previous = None;
+    for delta_db in [0., -3.] {
+        let peak = 1e-3 * 10_f64.powf(delta_db / 20.);
+        let drive = format!("vpk={peak}");
+        let options = [
+            "--imd3",
+            "--tones",
+            "1g,1.001g",
+            "--probe",
+            "v(out)",
+            "--rs",
+            "50",
+            "--rl",
+            "100",
+            "--set",
+            &drive,
+        ];
+        let (_, doc) = d.parity(&options);
+        let args = [&["hb", "--json"][..], &options].concat();
+        let one = d.run(&args, "1", 0);
+        assert_eq!(one, d.run(&args, "4", 0));
+        let result = json::parse(&one.0);
+        assert_eq!(result["status"].string(), "PASS");
+        let columns = result["runs"].array()[0]["table"]["columns"].array();
+        for (name, unit) in [
+            ("im3_hz", "Hz"),
+            ("fund_v", "V"),
+            ("im3_v", "V"),
+            ("fund_dbm", "dBm"),
+            ("im3_dbm", "dBm"),
+            ("im3_dbc", "dBc"),
+            ("worst_im3_dbc", "dBc"),
+            ("im2_diff_dbc", "dBc"),
+            ("im3_drift_db", "dB"),
+        ] {
+            let column = columns.iter().find(|c| c["name"].string() == name).unwrap();
+            assert_eq!(column["unit"].string(), unit, "{name}");
+        }
+        assert_eq!(doc["stability"].string(), "STABLE");
+        let rows = doc["rows"].array();
+        assert_eq!(rows.len(), 2);
+        let reference = mixer_reference(peak, true);
+        let pin = 10. * (1000. * peak.powi(2) / (8. * 50.)).log10();
+        let unblocked = mixer_reference(peak, false)[0];
+        let mut levels = [[0.; 3]; 2];
+        for (i, side) in ["lower", "upper"].into_iter().enumerate() {
+            let val = |key| field(&doc, i, key).number();
+            assert_eq!(field(&doc, i, "side").string(), side);
+            assert_eq!(val("carrier_hz"), [1e9, 1.001e9][i]);
+            assert_eq!(val("im3_hz"), [999e6, 1.002e9][i]);
+            assert!(matches!(field(&doc, i, "converged"), Json::True));
+            assert!((0. ..=1e-12).contains(&val("residual_inf")));
+            assert!((0. ..=1e-6).contains(&val("truncation_defect")));
+            assert!((0. ..=0.1).contains(&val("im3_drift_db")));
+            let fund = reference[i];
+            let im3 = reference[i + 2];
+            let half_gap = (fund - im3) / 2.;
+            for (key, expected) in [
+                ("pin_dbm", pin),
+                ("fund_dbm", fund),
+                ("im3_dbm", im3),
+                ("im3_dbc", im3 - fund),
+                ("gain_db", fund - pin),
+                ("iip3_dbm", pin + half_gap),
+                ("oip3_dbm", fund + half_gap),
+                ("im2_diff_dbc", reference[4] - reference[0]),
+                (
+                    "worst_im3_dbc",
+                    (reference[2] - reference[0]).max(reference[3] - reference[1]),
+                ),
+            ] {
+                assert!(
+                    (val(key) - expected).abs() <= 1e-4,
+                    "{side} {key} {expected} {doc:?}"
+                );
+            }
+            assert!((val("blocker_gain_db") - (reference[0] - unblocked)).abs() < 1e-6);
+            levels[i] = [val("fund_dbm"), val("im3_dbm"), val("iip3_dbm")];
+        }
+        if let Some(stronger) = previous.replace(levels) {
+            for ([f, p, ip], [f0, p0, ip0]) in levels.into_iter().zip(stronger) {
+                assert!((f - f0 + 3.).abs() < 0.001);
+                assert!((p - p0 + 9.).abs() < 0.01);
+                assert!((ip - ip0).abs() <= 0.05);
+            }
+        }
+    }
+}
+
+#[test]
+fn rf_ip3_summary_keeps_its_original_json_units() {
+    let d = Deck::new(include_str!("../sp/cubic.sp"));
+    let base = ["rf", "--engine", "hb", "--rs", "40", "--rl", "80"];
+    let ip3 = ["--f1", "1.025meg", "--ip3", "1meg", "--report", "summary"];
+    let doc = d.report(&[&base[..], &ip3].concat(), 0);
+    let columns = doc["runs"].array()[0]["table"]["columns"].array();
+    assert_eq!(columns[3]["name"].string(), "im3_hz");
+    assert!(matches!(columns[3]["unit"], Json::Null));
+}
+
+#[test]
+fn hb_imd3_mos1_stage_agrees_with_signed_spectrum() {
+    let d = Deck::new(MOS1);
+    let base = ["hb", "--probe", "v(out)", "--format", "json"];
+    let raw = [&base[..], &["--tones", "2.4g,2.424g"]].concat();
+    let spectrum = json::parse(&d.run(&raw, "1", 0).0);
+    // Reverse the requested axes. The legacy spectrum represents the upper
+    // product by its conjugate at a negative signed frequency.
+    let args = [
+        &base[..],
+        &[
+            "--fund", "2.424g", "--fund2", "2.4g", "--imd3", "--rl", "75",
+        ],
+    ]
+    .concat();
+    let one = d.run(&args, "1", 0);
+    assert_eq!(one, d.run(&args, "4", 0));
+    let table = json::parse(&one.0);
+    let drive = format!("peak={}", 5e-3 * 10_f64.powf(-3. / 20.));
+    let reduced = [&args[..], &["--set", &drive]].concat();
+    let weak = json::parse(&d.run(&reduced, "1", 0).0);
+    for (i, fund, product) in [(0, 2.4e9, 2.376e9), (1, 2.424e9, -2.448e9)] {
+        for (key, hz) in [("fund_v", fund), ("im3_v", product)] {
+            let row = (0..spectrum["rows"].array().len())
+                .find(|&r| field(&spectrum, r, "frequency_hz").number() == hz)
+                .unwrap();
+            let peak = field(&spectrum, row, "amplitude").number();
+            assert!((field(&table, i, key).number() / peak - 1.).abs() < 1e-7);
+        }
+        assert_eq!(field(&table, i, "im3_hz").number(), product.abs());
+        assert!(field(&table, i, "blocker_gain_db").number() < 0.);
+        let change = |key| field(&weak, i, key).number() - field(&table, i, key).number();
+        assert!((change("fund_dbm") + 3.).abs() < 0.001);
+        assert!((change("im3_dbm") + 9.).abs() <= 0.1);
+        assert!(change("iip3_dbm").abs() <= 0.05);
+    }
+}
+
+#[test]
+fn hb_imd3_mos1_unresolved_floquet_publishes_neither_intercept() {
+    // Match the source to the requested 1 MHz spacing. With the example's
+    // original 2.424 GHz source the drive check would reject the deck first.
+    let d = Deck::new(&MOS1.replace("2.424g", "2.401g"));
+    let args = [
+        "hb",
+        "--tones",
+        "2.4g,2.401g",
+        "--probe",
+        "v(out)",
+        "--imd3",
+    ];
+    let json_args = [&args[..], &["--json"]].concat();
+    let one = d.run(&json_args, "1", 5);
+    assert_eq!(one, d.run(&json_args, "4", 5));
+    assert!(!one.0.contains(r#""STABLE""#));
+    let doc = json::parse(&one.0);
+    assert_eq!(doc["exit_code"].number(), 5.);
+    assert_eq!(doc["status"].string(), "INCONCLUSIVE");
+    assert_eq!(doc["summary"]["stability"].string(), "UNKNOWN");
+    assert_eq!(
+        doc["summary"]["reason_code"].string(),
+        "StabilityUndecidable"
+    );
+    assert!(doc["diagnostics"].array()[0]["message"]
+        .string()
+        .contains("common-period mesh budget"));
+    assert!(doc["checks"].array().is_empty());
+    assert_eq!(doc["runs"].array().len(), 1);
+    assert!(doc["runs"].array()[0]["table"]["rows"].array().is_empty());
+    assert!(d.run(&args, "1", 5).0.is_empty());
+}
+
+#[test]
+fn hb_imd3_rejects_an_unstable_muted_tone_reference() {
+    // The test capacitor sees +0.5 mS on average with both tones, but
+    // -0.5 mS when Vhi is muted. Only the blocker reference grows.
+    let d = Deck::new(
+        "A mode stabilized by the upper drive
+Vlo mix 0 SIN(0 1 1meg)
+Vhi in mix SIN(0 1 1.025meg)
+Bout out 0 V=v(in)+0.01*v(in)^3
+Ctest mode 0 1n
+Btest mode 0 I=(2m*v(in,mix)^2-0.5m)*v(mode)
+.end",
+    );
+    let base = ["hb", "--tones", "1meg,1.025meg", "--probe", "v(out)"];
+    let full = d.report(&base, 0);
+    assert_eq!(full["runs"].array()[0]["stability"].string(), "STABLE");
+    let doc = d.report(&[&base[..], &["--imd3"]].concat(), 4);
+    assert_eq!(doc["summary"]["stability"].string(), "UNSTABLE");
+    assert_eq!(
+        doc["summary"]["reason_code"].string(),
+        "DRIVEN_ORBIT_UNSTABLE"
+    );
+    assert!(doc["checks"].array().is_empty());
+    assert!(doc["runs"].array()[0]["table"]["rows"].array().is_empty());
+}
+
+#[test]
+fn hb_imd3_rejects_bad_grids_drives_and_unresolved_products() {
+    let d = Deck::new(MIXER);
+    let args = ["hb", "--imd3", "--probe", "v(out)", "--tones"];
+    for pair in ["0,1.001g", "-1g,1.001g", "1g,0", "1g,-1", "1g,1g"] {
+        d.reject(&[&args[..], &[pair]].concat(), 3, "InvalidFrequency");
+    }
+    for pair in ["1g,2g", "2.1g,1g"] {
+        d.reject(&[&args[..], &[pair]].concat(), 3, "positive lower product");
+    }
+    let valid = [&args[..], &["1g,1.001g"]].concat();
+    for order in ["0", "2", "1,3", "3,0"] {
+        d.reject(
+            &[&valid[..], &["--harmonics", order]].concat(),
+            3,
+            "InvalidHarmonics",
+        );
+    }
+    for flag in ["--rs", "--rl"] {
+        d.reject(&[&valid[..], &[flag, "0"]].concat(), 2, "positive");
+        d.reject(&[&valid[..], &[flag, "NaN"]].concat(), 2, "finite number");
+    }
+    d.reject(
+        &[&valid[..], &["--spectrum"]].concat(),
+        2,
+        "another HB readout",
+    );
+    for invalid in ["0", "2m"] {
+        Deck::new(&MIXER.replace("{vpk} 1.001G", &format!("{invalid} 1.001G"))).reject(
+            &valid,
+            3,
+            "SIN voltage source",
+        );
+    }
+    Deck::new(&MIXER.replace("D1 d 0 DM", "Rd d 0 1k")).reject(&valid, 4, "UnresolvedIm3");
+}
+
+#[test]
+fn hb_imd3_requires_exclusive_driven_two_tone_voltage_readout() {
+    let d = Deck::new(MIXER);
+    let base = ["hb", "--tones", "1g,1.001g"];
+    d.reject(
+        &["hb", "--imd3", "--probe", "v(out)"],
+        2,
+        "requires --tones",
+    );
+    for flag in ["--rs", "--rl"] {
+        d.reject(
+            &[&base[..], &["--probe", "v(out)", flag, "50"]].concat(),
+            2,
+            "require --imd3",
+        );
+    }
+    for (options, reason) in [
+        (["--probe", "i(v1)"], "voltage --probe"),
+        (
+            ["--sens", "v(out)"],
+            "--imd3 cannot be combined with --sens",
+        ),
+        (
+            ["--drive-amplitudes", "1m,2m"],
+            "--drive-amplitudes is incompatible with --imd3",
+        ),
+    ] {
+        d.reject(&[&base[..], &["--imd3"], &options].concat(), 2, reason);
+    }
+
+    let auto = Deck::new(&DIVIDER.replace(".hb 1k 3", ".hb auto 1k 3 v(out)"));
+    for flags in [
+        &["--imd3", "--tones", "1k,1.1k"][..],
+        &["--rs", "50"],
+        &["--rl", "50"],
+    ] {
+        d.reject(
+            &[&["hb", "--autonomous"][..], flags].concat(),
+            2,
+            "require driven two-tone HB",
+        );
+        auto.reject(
+            &[&["hb"][..], flags].concat(),
+            2,
+            "require driven two-tone HB",
+        );
+    }
+    let dc = Deck::new("DC only\nV1 out 0 1\nR1 out 0 50\n.end");
+    dc.reject(
+        &[&base[..], &["--imd3", "--probe", "v(out)"]].concat(),
+        3,
+        "SIN voltage source",
+    );
+}
+
 #[test]
 fn undefined_distortion_and_zero_conversion_gain_are_json_nulls() {
     let triangle = Deck::new(

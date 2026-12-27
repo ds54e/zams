@@ -5,11 +5,13 @@ cd "$(dirname "$0")/.."
 lib=${ZAMS_LIB:?Set ZAMS_LIB to the absolute path of libzams.so}
 work=$(mktemp -d "${TMPDIR:-/tmp}/zw.XXXXXXXXXX")
 export TMPDIR="$work" CLAUDE_CODE_TMPDIR="$work"
-trap 'rm -f -- "${work:?}/smoke" && rmdir -- "$work"' EXIT
+trap 'rm -f -- "${work:?}/smoke" "$work/analyses" "$work/rf_pool" "$work/op_sens" && rmdir -- "$work"' EXIT
 
-cc -std=c99 -Wall -Wextra -Werror -pedantic -Iinclude tests/smoke.c \
-    "$lib" -Wl,-rpath,"$(dirname "$lib")" -o "$work/smoke"
-"$work/smoke"
+for test in smoke analyses rf_pool op_sens; do
+    cc -std=c99 -Wall -Wextra -Werror -pedantic -Iinclude "tests/$test.c" \
+        "$lib" -Wl,-rpath,"$(dirname "$lib")" -o "$work/$test"
+    "$work/$test"
+done
 
 python3 - "$lib" <<'PY'
 import pathlib
@@ -19,6 +21,8 @@ import sys
 
 header = pathlib.Path("include/zams.h").read_text()
 expected = set(re.findall(r"\b(zams_\w+)\s*\(", header))
+if "zams_session_op_sens" not in expected:
+    sys.exit("missing ABI 2 OP sensitivity declaration")
 symbols = subprocess.check_output(
     ["nm", "-D", "--defined-only", sys.argv[1]], text=True
 )

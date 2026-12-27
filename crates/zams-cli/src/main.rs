@@ -1,3 +1,4 @@
+mod analog_fom;
 mod analysis;
 mod batch_plan;
 mod cards;
@@ -11,12 +12,15 @@ mod compat;
 mod compile;
 mod cosim;
 mod deck;
+mod delta;
 mod demo;
+mod det_cert;
 mod devices;
 #[expect(dead_code, reason = "cosim uses only the harness-driven SV protocol")]
 mod digital;
 mod emir;
 mod expr;
+mod fork_study;
 mod four;
 #[cfg_attr(
     not(test),
@@ -33,6 +37,8 @@ mod machine;
 mod measure;
 mod mtline;
 mod native;
+mod opt;
+mod osc;
 mod outcome;
 mod spectrum;
 use outcome::Exit;
@@ -42,21 +48,26 @@ mod parser_cases;
 mod pdk;
 mod periodic;
 mod personality;
+mod power;
 mod probe_core;
 mod pvt;
 mod rc;
 mod result_envelope;
 mod rf;
+mod rom;
 mod rows;
+mod rpc;
 mod scaled;
 mod sim;
 mod soa;
 mod spectre;
+mod swcap;
 mod touchstone;
 #[path = "bin/bench/vacask/deck.rs"]
 mod vacask_deck;
 mod wave;
 mod why;
+mod yield_signoff;
 
 use cli_support::*;
 use std::io::{self, Write as _};
@@ -70,7 +81,18 @@ use zams_solve::SpiceDeck;
 #[cfg(feature = "embedded")]
 pub use batch_plan::embedded;
 
-fn run() -> Result<ExitCode> {
+// A positional deck with an explicit transient preset uses the same
+// parser, output validation and publication rules as sim --netlist.
+fn transient_preset_alias(args: &mut Vec<String>) {
+    let Some(i) = args.iter().position(|a| a != "--json") else {
+        return;
+    };
+    if batch_plan::deck_name(&args[i]) && args[i + 1..].iter().any(|a| a == "--preset") {
+        args.splice(i..i, ["sim".into(), "--netlist".into()]);
+    }
+}
+
+fn run(writer: &mut Option<ReservedStdout>) -> Result<ExitCode> {
     let mut args = env_compat::arguments().map_err(|message| {
         // Empty operands are rejected before the command parser sees them.
         let mut args = env::args_os().skip(1);
@@ -106,6 +128,12 @@ fn run() -> Result<ExitCode> {
         analysis::passive_step::run(&args)?;
         return Ok(ExitCode::SUCCESS);
     }
+    // cert owns --out, including when the certificate has a .json suffix.
+    if det_cert::handles(&args) {
+        det_cert::run(args)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    transient_preset_alias(&mut args);
     machine::prepare(&mut args)?;
     if let [cmd, path, digest, options @ ..] = args.as_slice() {
         if cmd == "__osdi-probe" && (options.is_empty() || options == ["--text"]) {
@@ -143,9 +171,29 @@ fn run() -> Result<ExitCode> {
     if batch_plan::handles(&args) {
         return batch_plan::run(&args);
     }
+    // Recognize the shorthand before help normalization drops the deck.
+    // Bare zoom --help still redirects to wave zoom.
+    if matches!(args.as_slice(), [cmd, arg, ..] if cmd == "zoom" && deck_name(arg)) {
+        args.insert(0, "fork".into());
+    }
     help::normalize(&mut args)?;
     help::reject_retired(&args)?;
     if let [cmd, rest @ ..] = args.as_slice() {
+        if matches!(cmd.as_str(), "pmic" | "aging") {
+            return power::run(cmd, rest);
+        }
+        if cmd == "rpc" {
+            if let Some(workers) = rpc::prepare(rest, outcome::stdout())? {
+                // Only a valid session takes ownership. Plain stdio needs
+                // the same isolation as a stream opened with --json.
+                let stream = writer
+                    .take()
+                    .map_or_else(reserve_stdout, Ok)
+                    .map_err(outcome::output)?;
+                rpc::serve(stream, workers)?;
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
         if cmd == "study" {
             if rest
                 .first()
@@ -247,7 +295,14 @@ fn dispatch(args: Vec<String>) -> Result<()> {
     let mut args = args.into_iter();
     match args.next().as_deref() {
         Some("demo") => demo::run(args.as_slice()),
+        Some("yield" | "six-sigma") => yield_signoff::run(args),
+        Some("fork") => fork_study::run(args.as_slice()),
+        Some("fom") => analog_fom::run(args.as_slice()),
+        Some("swcap") => swcap::run(args),
         Some("char") => characterize::run(args.as_slice()),
+        Some("opt") => opt::run(args.as_slice(), outcome::stdout()),
+        Some("osc") => osc::run(args.collect()),
+        Some("delta") => delta::run(args.as_slice(), outcome::stdout()),
         Some("mismatch") => {
             if args.as_slice() != ["--help"] {
                 return Err("expected mismatch dc|ac|tran|stb|hb (see mismatch --help)".into());
@@ -289,11 +344,11 @@ fn dispatch(args: Vec<String>) -> Result<()> {
         Some(
             cmd @ ("hb" | "four" | "fft" | "dc" | "tf" | "xf" | "pz" | "ac" | "acmatch" | "dcmatch"
             | "hbmatch" | "tranmatch" | "stbmatch" | "sens" | "noise" | "stb" | "sp" | "rf"
-            | "mc" | "op" | "gm-id"),
+            | "eye" | "mc" | "op" | "gm-id"),
         ) => analysis::run(cmd, args.collect()),
         Some("cosim") => cosim::run(args.collect()),
         Some(cmd @ ("pss" | "pac" | "pnoise")) => periodic::run(cmd, args.collect()),
-        Some("rc") => rc::run(args.collect()),
+        Some("rc" | "rom" | "reduce") => rom::run(args.collect()),
         Some("why") => why::run(args.collect()),
         Some("sim" | "tran") => sim::run(args.collect()),
         Some("wave") => wave::run(args.collect()),
@@ -318,26 +373,38 @@ fn dispatch(args: Vec<String>) -> Result<()> {
 // A CLI process runs one command. Reserve stdout for the result writer
 // before any worker can load a native model.
 // OSDI display callbacks (and native stdio at process exit) then go to stderr.
-#[cfg(unix)]
-fn reserve_stdout() -> io::Result<std::fs::File> {
-    use std::io::Write as _;
-    use std::os::fd::{AsFd, AsRawFd};
+#[cfg(any(unix, windows))]
+type ReservedStdout = std::fs::File;
+
+#[cfg(any(unix, windows))]
+fn reserve_stdout() -> io::Result<ReservedStdout> {
+    #[cfg(unix)]
+    use std::os::fd::AsFd;
+    #[cfg(windows)]
+    use std::os::windows::io::AsHandle;
     unsafe extern "C" {
+        #[cfg_attr(windows, link_name = "_dup2")]
         fn dup2(oldfd: i32, newfd: i32) -> i32;
     }
     let stdout = io::stdout();
     stdout.lock().flush()?;
+    #[cfg(unix)]
     let result = stdout.as_fd().try_clone_to_owned()?;
-    // SAFETY: both descriptors are live standard streams. dup2 atomically
-    // replaces fd 1 while the owned duplicate keeps the result stream open.
-    if unsafe { dup2(io::stderr().as_raw_fd(), stdout.as_raw_fd()) } == -1 {
+    #[cfg(windows)]
+    let result = stdout.as_handle().try_clone_to_owned()?;
+    // SAFETY: 2 and 1 are the standard error and output descriptors on
+    // POSIX and the Windows CRT. The owned duplicate survives redirection.
+    if unsafe { dup2(2, 1) } == -1 {
         return Err(io::Error::last_os_error());
     }
     Ok(result.into())
 }
 
-#[cfg(not(unix))]
-fn reserve_stdout() -> io::Result<io::Stdout> {
+#[cfg(not(any(unix, windows)))]
+type ReservedStdout = io::Stdout;
+
+#[cfg(not(any(unix, windows)))]
+fn reserve_stdout() -> io::Result<ReservedStdout> {
     Ok(io::stdout())
 }
 
@@ -387,12 +454,16 @@ fn orbit_diagnostic(message: &str) -> Option<(&'static str, &'static str)> {
     allow(dead_code, reason = "only the executable enters main")
 )]
 fn main() -> ExitCode {
-    let args: Vec<_> = env::args_os()
+    let mut args: Vec<_> = env::args_os()
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
+    transient_preset_alias(&mut args);
     let (json, sim_csv) = machine::presentation_mode(&args);
-    let (files, reports) = if personality::detected() || analysis::passive_step::handles(&args) {
+    let (files, reports) = if personality::detected()
+        || analysis::passive_step::handles(&args)
+        || det_cert::handles(&args)
+    {
         (false, Vec::new())
     } else {
         machine::capture_files(&args)
@@ -419,7 +490,9 @@ fn main() -> ExitCode {
             .find(|a| *a != "--json")
             .map_or("zams", String::as_str)
     };
-    match std::panic::catch_unwind(run) {
+    // Taking the writer transfers the stream permanently, even if RPC
+    // unwinds. Until that point it remains available for usage errors.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut writer))) {
         Ok(Ok(code)) => {
             let mut r = outcome::report();
             if code != ExitCode::SUCCESS {
@@ -454,7 +527,7 @@ fn main() -> ExitCode {
             outcome::report().internal_failure();
         }
     }
-    if outcome::json() {
+    if outcome::json() && (sim_csv || writer.is_some()) {
         let doc = machine::finish(command);
         if let Some(out) = writer.as_mut().filter(|_| json) {
             if let Err(e) = writeln!(out, "{doc}").and_then(|_| out.flush()) {

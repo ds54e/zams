@@ -162,6 +162,37 @@ impl Circuit {
                         derivative += contract(w, rows, -1., 0.);
                     }
                     value
+                } else if let Some((device, axis)) = unique(
+                    self.transistors().filter_map(|(name, device)| {
+                        let (base, axis) = key.rsplit_once('.')?;
+                        name.eq_ignore_ascii_case(base).then_some((device, axis))
+                    }),
+                    name,
+                )? {
+                    let (_, nominal) = device
+                        .parameters()
+                        .into_iter()
+                        .find(|&(key, _)| key == axis)
+                        .ok_or_else(unknown)?;
+                    let nodes = device.nodes();
+                    let mut local = vec![0.; nodes.len()];
+                    let mut stamp = crate::LocalStamp::default();
+                    for (i, (_, x, flags, w)) in samples.enumerate() {
+                        // A projected inductive startup can prepend a rate
+                        // probe. A nonlinear partial cannot be evaluated at dx/dt.
+                        if i != 0 && flags & abi::ANALYSIS_DC != 0 {
+                            return Err(error("unsupported transistor sensitivity through a startup slope projection"));
+                        }
+                        for (v, &node) in local.iter_mut().zip(nodes) {
+                            *v = voltage(x, node);
+                        }
+                        device.partial(axis, &local, &mut stamp)?;
+                        for (i, &node) in nodes.iter().enumerate() {
+                            let (wf, wq) = weight(w, self.residual_row(node));
+                            derivative += wf * stamp.f[i] + wq * stamp.q[i];
+                        }
+                    }
+                    nominal
                 } else if let Some((mos, gate, axis)) = unique(
                     self.core.sens_devices.iter().filter_map(|(name, dev)| {
                         let Device::Mos1(mos, gate, ..) = dev else {

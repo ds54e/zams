@@ -36,6 +36,7 @@ pub(crate) mod pz;
 mod screening;
 pub(super) mod sens;
 mod sp;
+mod stb_eye;
 mod sweep;
 pub(super) use sweep::qualify_axes;
 pub(crate) mod pex;
@@ -144,6 +145,9 @@ Tabulate gm/|Id| and operating-point variables over the deck's .dc sweep.
 const AC_HELP: &str = "Linearize at the deck's DC operating point and solve its AC phasors.
   --probe EXPR          Select v(node) or i(branch) (required unless using --raw-out)
   --source NAME         Apply a unit AC phasor (1 V or 1 A, zero phase)
+  --recycle             Reuse LU factors and Krylov vectors across positive frequencies.
+                        Requires a fixed G + jωC model without delays or scattering.
+                        JSON reports LU counts, hits and row errors in summary.ac_recycling.
   --start HZ            First frequency (alone for a single frequency)
   --stop HZ --points N  Last frequency and total number of samples, endpoints included
   --scale lin|log       Linear or logarithmic spacing (default log)
@@ -158,6 +162,14 @@ const NOISE_HELP: &str =
             [--clock Vclk --held V --input V(in) --next-sample SEC]
   Transient modes use a .tran deck and accept --flicker [--noise-fmax HZ].
   --probe V(out[,ref])  Override the output voltage (output PSD in V²/Hz)
+  --sens               Differentiate output PSD and noise figure (dB) at each frequency.
+                       Rank flattened R, C, L, MOS1 W/L and other supported parameters
+                       by absolute d(NF_dB)/dp in SI units. --top-k limits this ranking.
+  --rs OHM|NAME        With --sens, use a fixed resistance (default 50 ohms at circuit
+                       temperature) or a named resistor including its temperature and
+                       reference derivative. Use 4kTR for voltage and 4kT/R for current.
+                       Omit --group-by, --modal-cert and RAW output. Use --format json
+                       for all rows. --json records one solver worker per frequency.
   --modal-cert         Use certified modal RC reduction for total frequency-domain noise.
                        Omit --group-by and --top-k. Ineligible circuits and uncertified
                        frequencies use full solves. --json reports modes, certified points,
@@ -172,6 +184,13 @@ const STB_HELP: &str =
   --max-loops N        Limit automatic probes (default 32). Omitted loops exit 5.
   --tian               Use bidirectional gain with a manual probe.
   By default single-probe stb uses directed gain (Y12-Y21)/(Y11+Y22+2Y21).
+  --sens NAME[,NAME...]  Rank adjoint derivatives of phase and gain margins and both
+                       crossing frequencies instead of printing the sweep. Use flattened
+                       card parameters such as Cc,Rload,M6.w on one manual probe.
+                       Requires a stable loop and unique falling unity and -180 degree
+                       crossings on a DEC or OCT sweep. Log overrides set minimum density.
+                       Rank by absolute normalized impact (nominal times signed derivative).
+                       Incompatible with --loops, --fra, --periodic, --diff-probes and RAW.
   --probe Vprobe       Select a zero-volt source inserted in series with the loop
   --fra                Single-tone closed-loop FRA. Probe points from return to drive.
   --ret-ref NODE --drv-ref NODE  Kelvin references for voltage ratio (both default 0)
@@ -231,6 +250,28 @@ Optionally sample a source using --source, --mean and --sigma. The DC sweep axis
   --probe EXPR          v(node) or i(branch), comma-separated in op, dc, tran or ac
   --mean X --sigma S    Mean and standard deviation in volts or amperes
   --runs N              Number of trials, numbered from zero
+  --method ais|sorm     Estimate rare failure at OP or the final DC bias (cold start).
+                       Use gauss/agauss, Spectre statistics or --source with positive --sigma.
+                       Require a strictly passing nominal and a probe spec, e.g. --spec 'v(out) > 0.4'.
+                       AIS uses --runs N (N >= 2) for the union of failed specs. It reports p_fail,
+                       sigma, approximate 95% limits, effective sample sizes and variance reduction.
+                       SORM takes one spec. It reports FORM beta, Hohenbichler-Rackwitz probability
+                       and sigma, curvatures and the MPP in independent standard-normal coordinates.
+                       SORM needs no draws. Optional --runs N adds N draws per proposal for validation.
+                       Both report total DC solves. Omit --method for ordinary Monte Carlo.
+  --method qmc|mlmc     Estimate one mean at OP, the final cold DC bias or the end of a transient.
+                       Select one --probe or a single .meas tran. Use Gaussian deck parameters,
+                       Spectre statistics or --source with positive --sigma. Any failed draw aborts.
+  --replicates R        QMC uses R independent scrambled Sobol nets (default 8, minimum 2).
+                       Split --runs N evenly, with a power of two >= 2 points per net.
+                       Reports replicate standard error, percentiles and variance reduction vs MC.
+                       One optional --spec adds a failure probability and its standard error.
+  --levels L            MLMC uses 2 to 6 levels (default 3). Each refinement divides the
+                       transient maximum step or DC Newton tolerances by four to the deck limits.
+  --pilot P             MLMC planning draws per level (default 8, minimum 4). --runs N budgets
+                       N nominal fine solves including calibration and pilot. Actual work varies.
+                       Reports level counts and variances, total SE, last correction and speedup.
+                       QMC and MLMC produce summary rows only and exclude transient noise.
   --raw-out FILE.raw    Write one SPICE3 plot per trial for one deck point (except cosim).
   --variation MODE      Spectre statistics to sample: all (default), process, or mismatch.
                        For SPICE Gaussian expressions, mismatch samples the keyed deck draws.
@@ -340,11 +381,15 @@ pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
   OSDI instance geometry and multipliers. Use --preset cx or ax for smooth circuits.",
             &[
                 "--probe",
+                "--compact",
+                "--param",
                 "--start",
                 "--stop",
                 "--points",
                 "--scale",
                 "--checkpoints",
+                "--top-k",
+                "--emit-ngspice",
                 "--analysis",
                 "--preset",
             ],
@@ -459,6 +504,8 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         "noise" => (
             NOISE_HELP,
             &[
+                "--sens",
+                "--rs",
                 "--modal-cert",
                 "--probe",
                 "--source",
@@ -476,6 +523,8 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         "sp" => (
             sp::HELP,
             &[
+                "--sens",
+                "--top-k",
                 "--start",
                 "--stop",
                 "--points",
@@ -485,10 +534,22 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 "--touchstone-format",
             ],
         ),
+        "eye" => (
+            stb_eye::EYE_HELP,
+            &[
+                "--probe",
+                "--ui",
+                "--bits",
+                "--sample-phase",
+                "--threshold",
+                "--sens",
+            ],
+        ),
         "stb" => (
             STB_HELP,
             &[
                 "--probe",
+                "--sens",
                 "--diff-probes",
                 "--loops",
                 "--max-loops",
@@ -512,7 +573,13 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         "ac" => (
             AC_HELP,
             &[
-                "--probe", "--source", "--start", "--stop", "--points", "--scale",
+                "--probe",
+                "--source",
+                "--recycle",
+                "--start",
+                "--stop",
+                "--points",
+                "--scale",
             ],
         ),
         "mc" => (
@@ -528,6 +595,10 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 "--mean",
                 "--sigma",
                 "--runs",
+                "--method",
+                "--replicates",
+                "--levels",
+                "--pilot",
                 "--noise-fmax",
                 "--noise-seed",
                 "--noise-flicker",
@@ -556,6 +627,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 | "pz"
                 | "noise"
                 | "stb"
+                | "eye"
                 | "sp"
                 | "tf"
                 | "hb"
@@ -594,7 +666,11 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         } else {
             &[]
         },
-        if screening { &["--top-k"][..] } else { &[] },
+        if mismatch(command) {
+            &["--top-k"][..]
+        } else {
+            &[]
+        },
         if envelope && command == "rf" {
             &["--engine"][..]
         } else if envelope {
@@ -646,7 +722,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
             &[]
         },
         if command == "mc" && !mc_cosim {
-            &["-o"][..]
+            &["-o", zams_cli::mfmc_driver::BUDGET_FLAG][..]
         } else {
             &[]
         },
@@ -655,11 +731,18 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
     ]
     .concat();
     let mut args = args;
-    if command == "op" {
+    // These are switches only for the indicated commands. In particular,
+    // --sens still takes an operand in the periodic analyses.
+    let switch = match command {
+        "op" => Some("--devices"),
+        "sp" | "noise" => Some("--sens"),
+        _ => None,
+    };
+    if let Some(switch) = switch {
         args = args
             .into_iter()
             .flat_map(|arg| {
-                let on = (arg == "--devices").then(|| "on".to_owned());
+                let on = (arg == switch).then(|| "on".to_owned());
                 std::iter::once(arg).chain(on)
             })
             .collect();
@@ -701,7 +784,11 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
             let invocation = crate::help::invocation(command);
             writeln!(out, "Usage: zams {invocation} --netlist FILE [OPTIONS]")?;
         }
-        writeln!(out, "{help}\n{COMMON_HELP}")?;
+        writeln!(out, "{help}")?;
+        if command == "sens" {
+            writeln!(out, "{}", crate::help::COMPACT_SENS_HELP)?;
+        }
+        writeln!(out, "{COMMON_HELP}")?;
         if command == "op" {
             writeln!(out,"  --info oppoint|captab  Write zams.info/1 JSON with device margins or terminal capacitances
   --headroom-min V     Flag margins below V (oppoint)
@@ -721,7 +808,9 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         if !envelope && matches!(command, "hb" | "rf") {
             writeln!(out, "{}", envelope::HELP)?;
         }
-        if screening {
+        if command == "sens" {
+            writeln!(out, "{}", crate::help::SENS_SCREENING_HELP)?;
+        } else if screening {
             writeln!(out, "  --top-k N             Show the N largest contributors per point in descending order.
                        Rank by absolute variance share for scalar mismatch, sensitivity
                        magnitude for complex mismatch, and derivative magnitude for sens.
@@ -729,6 +818,8 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         }
         if mismatch(command) {
             writeln!(out, "  --threads auto|N      Workers, 1 through 256. Parallelize sweep points first, then draw sites.")?;
+        } else if command == "eye" {
+            writeln!(out, "  --threads auto|N      Workers for deck points or adjoint parameters, 1 through 256 (default 20).")?;
         } else if command == "pz" {
             writeln!(out, "  --threads auto|N      Workers for deck points or independent solves, 1 through 256 (default 20).")?;
         } else if sweep_analysis && command != "dc" {
@@ -802,6 +893,21 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         return Err("--seeds and --max-ops require --all-op".into());
     }
     if command == "stb" {
+        if flags.contains_key("--sens")
+            && [
+                "--loops",
+                "--diff-probes",
+                "--periodic",
+                "--fra",
+                "--raw-out",
+            ]
+            .iter()
+            .any(|k| flags.contains_key(*k))
+        {
+            return Err(
+                "stb --sens requires one manual small-signal probe and CSV or JSON output".into(),
+            );
+        }
         if flags.contains_key("--max-loops") && !flags.contains_key("--loops") {
             return Err("--max-loops requires --loops".into());
         }
@@ -880,6 +986,25 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     if command == "hb" {
         hb::preconditioner(&flags)?;
     }
+    let rf_sens = matches!(command, "sp" | "noise") && flags.contains_key("--sens");
+    if rf_sens {
+        for flag in [
+            "--mixed-mode",
+            "--touchstone",
+            "--touchstone-format",
+            "--raw-out",
+            "--modal-cert",
+            "--group-by",
+        ] {
+            if flags.contains_key(flag) {
+                return Err(format!("{command} --sens cannot be combined with {flag}").into());
+            }
+        }
+    } else if command == "noise" && flags.contains_key("--rs") {
+        return Err("noise --rs requires --sens".into());
+    } else if command == "sp" && flags.contains_key("--top-k") {
+        return Err("unknown option --top-k for an sp sweep (ranking requires --sens)".into());
+    }
     if flags.contains_key("--modal-cert")
         && (flags.contains_key("--top-k") || flags.contains_key("--group-by"))
     {
@@ -895,8 +1020,11 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     }
     let budget = threads(&flags)?;
     if crate::outcome::json() {
-        // MC parallelizes trials, each with a single solver worker.
-        crate::outcome::report().threads = Some(if command == "mc" { 1 } else { budget });
+        // Trials, adjoint frequencies and IMD3 refinement grids run independently.
+        // Each underlying solve uses a single worker.
+        let independent =
+            command == "mc" || rf_sens || (command == "hb" && flags.contains_key("--imd3"));
+        crate::outcome::report().threads = Some(if independent { 1 } else { budget });
     }
     if command == "op" {
         flags.insert("info command".into(), "op".into());
@@ -909,7 +1037,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         None
     };
     if command == "mc" {
-        crate::limits::trials(1, count(&flags, "--runs")?)?;
+        mc::check_budget(&flags, 1)?;
         let auto = flags.contains_key("--autonomous");
         let analysis = flags
             .entry("--analysis".into())
@@ -931,10 +1059,13 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     // the meters available for noise and hide them in the PXF source table.
     let possible_hb_noise = command == "hb"
         && (!flags.contains_key("--sens") || flags.contains_key("--pnoise"))
-        && !["--spectrum", "--pac", "--pxf", "--sp"]
+        && !["--spectrum", "--imd3", "--pac", "--pxf", "--sp"]
             .iter()
             .any(|k| flags.contains_key(*k));
-    let transient_sens = command == "sens" && sens::validate_flags(&flags)?;
+    let sens_analysis = (command == "sens")
+        .then(|| sens::validate_flags(&flags))
+        .transpose()?;
+    let transient_sens = sens_analysis == Some("tran");
     let mc_analysis = flags
         .get("--analysis")
         .filter(|_| command == "mc")
@@ -960,9 +1091,9 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         "op" => Some("op"),
         "gm-id" => Some("dc"),
         "noise" if transient_noise => Some("tran"),
-        "sens" if transient_sens => Some("tran"),
-        "sens" | "acmatch" | "dcmatch" | "hbmatch" => Some(command),
-        "tranmatch" | "four" | "fft" => Some("tran"),
+        "sens" => sens_analysis,
+        "acmatch" | "dcmatch" | "hbmatch" => Some(command),
+        "tranmatch" | "four" | "fft" | "eye" => Some("tran"),
         "stbmatch" => Some("stb"),
         "envlp" => Some("envlp"),
         "dc" | "ac" | "stb" | "sp" | "noise" | "tf" | "xf" | "pz" | "hb" => Some(command),
@@ -1028,8 +1159,12 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     if command == "ac" && cards.control.radians {
         flags.insert("control-radians".into(), String::new());
     }
-    let grid = mismatch(command).then(crate::front::DrawLedger::default);
+    let grid = (mismatch(command) || (command == "mc" && flags.contains_key("--method")))
+        .then(crate::front::DrawLedger::default);
     let mut plan = DeckPlan::with_grid_ledger(&cards, &flags, parasitics, grid.as_ref(), command)?;
+    if flags.contains_key("--emit-ngspice") {
+        sens::validate_export(&cards, plan.template.point_count())?;
+    }
     if transient_noise {
         if plan.template.point_count() != 1 {
             return Err("transient noise adjoint requires a single deck point".into());
@@ -1052,7 +1187,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         }
     }
     let shooting = command == "rf" && flags.get("--engine").is_none_or(|s| s == "shooting");
-    if !matches!(command, "four" | "fft" | "tranmatch")
+    if !matches!(command, "four" | "fft" | "tranmatch" | "eye")
         && !shooting
         && !flags.contains_key("--periodic")
         && !flags.contains_key("--fra")
@@ -1146,6 +1281,12 @@ fn run_point(
         return large_signal::run(&mut deck, flags, table, frequency_workers);
     }
     let grid_workers = frequency_workers.min(FREQUENCY_CHUNKS);
+    if command == "stb" && flags.contains_key("--sens") {
+        return stb_eye::stb(&deck, flags, table, grid_workers);
+    }
+    if command == "eye" {
+        return stb_eye::eye(&deck, flags, table, frequency_workers);
+    }
     if command == "sp" {
         return sp::run(&deck, flags, table, grid_workers);
     }
@@ -1455,6 +1596,7 @@ pub(crate) struct Table {
     screening_limit: Option<usize>,
     // Capture the final sweep point, the scalar used by MC probes.
     campaign_gradient: Option<Vec<f64>>,
+    bias_gradient: Option<dcmatch::BiasGradient>,
     campaign_rank: Option<(
         screening::campaign_rank::RankSpec,
         Option<screening::campaign_rank::Ranking>,
@@ -1480,6 +1622,29 @@ pub(crate) struct Table {
     dc_sample: Option<Box<DcSample>>,
 }
 impl Table {
+    // Both RF adjoints keep the same parameter columns across their sweep.
+    // Quote the label and preserve its nominal value once per column.
+    fn rf_parameter_fields(
+        &self,
+        deck: &LoadedDeck,
+        parameters: &[(String, f64)],
+    ) -> Result<Vec<String>> {
+        if parameters.is_empty() {
+            return Err("--sens requires at least one differentiable device parameter".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        parameters
+            .iter()
+            .map(|(name, nominal)| {
+                let name = deck.display_name(name);
+                if !nominal.is_finite() || !seen.insert(name.to_ascii_lowercase()) {
+                    return Err(format!("invalid or ambiguous RF parameter {name}").into());
+                }
+                Ok(format!("{},{nominal}", hb::quoted(name, self.json)))
+            })
+            .collect()
+    }
+
     fn measure(&mut self, readings: &[crate::measure::Reading]) -> Result<()> {
         if !readings.is_empty() {
             let mut outcomes = crate::measure::Measurements::default();
@@ -2342,7 +2507,7 @@ const MAX_THREADS: usize = 256;
 // can still run more independent deck points or parameter draws.
 const FREQUENCY_CHUNKS: usize = 20;
 
-fn worker_count(key: &str, value: &str) -> Result<usize> {
+pub(super) fn worker_count(key: &str, value: &str) -> Result<usize> {
     if value == "auto" {
         return Ok(std::thread::available_parallelism().map_or(1, |n| n.get().min(8)));
     }

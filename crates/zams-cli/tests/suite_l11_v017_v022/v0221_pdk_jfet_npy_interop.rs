@@ -301,9 +301,13 @@ fn jfet_operating_point_multiplicity_and_validation() {
         DEVICE.replace("J1 d g 0 jj", "J1 d g 0 jj area=2 m=6")
     ));
     assert_eq!(values(&b), sub);
-    assert!(b
-        .error(&["sens", "--netlist", "case.sp", "--probe", "v(d)"])
-        .contains("JFET"));
+    let sens = b.ok(&["sens", "--netlist", "case.sp", "--probe", "v(d)"]);
+    for param in ["j1.vto", "j1.beta", "j1.lambda", "j1.is"] {
+        assert!(
+            sens.contains(param),
+            "missing JFET sensitivity {param}: {sens}"
+        );
+    }
     for params in ["level=2", "bad=1", "beta=1 beta=2", "rd=-1"] {
         b.deck(&format!(
             "Vd d 0 1\nJ1 d 0 0 jj\n.model jj njf({params})\n.op"

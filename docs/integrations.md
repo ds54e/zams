@@ -240,7 +240,9 @@ The default scopes are `cosim.analog` and `cosim.digital`. Use `--trace-layout f
 ## C and Python sessions
 
 Use [libzams and pyzams](../tools/zams-capi/README.md) to load SPICE once,
-change parameters or temperature, and run OP, DC, transient and AC analyses
-in memory. The [C99 header](../tools/zams-capi/include/zams.h) defines
+change parameters or temperature, and run OP, DC, transient, AC, S-parameter
+and noise analyses in memory. Clone a session with `zams_session_clone` or
+use `ZamsSessionPool` for parallel sweeps. Set `verify_cold=True` to compare
+each result bit for bit with a fresh parse and solve. The [C99 header](../tools/zams-capi/include/zams.h) defines
 handle ownership and status codes. The [Python wrapper](../python/pyzams.py)
 returns read-only vector views that remain valid after the session closes.

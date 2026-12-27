@@ -1,3 +1,4 @@
+mod pruning;
 mod shared;
 mod tuning;
 use crate::{output_path, Result};
@@ -35,6 +36,14 @@ For cold HB trim use study pss --engine hb --trim tcxo|vcxo|dco with --probe,
 --temp C[,C...] overrides SPICE temperature in Celsius (repeat or comma-separate).
 --set NAME=VALUE overrides a SPICE parameter. Repeat for other names.
 For sim, use comma-separated values to sweep, e.g. --temp -40,27,125 --set vdd=1.6,1.8.
+For a cold operating-point sweep use study sim --analysis op --probe 'v(out)'
+  [--worst max|min] [--prune [--source Vdd] [--prune-safety F]] [--json].
+  --prune selects OP and screens each named grid using a boundary adjoint
+  and conservative DC voltage intervals for grounded passive RC networks.
+  The first DC voltage source is the default. F pads the radius (>=1, default 1).
+  Every face, tie and unbounded point is solved. Smooth nonlinear decks run
+  exhaustively. Default worst is max. Use -o FILE.json for all point records.
+  --threads limits parallel points. Each cold solve uses one solver thread.
 For shooting pss, supply scalar overrides and use --vctrl for the voltage sweep. Remaining options
 are passed to the analysis. Results are grouped in the supplied corner order.
 Use {corner} in output paths. Each file must be distinct from all other
@@ -110,11 +119,17 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         return Ok(());
     }
     let mut jobs = None;
+    let mut prune = false;
     let mut corners = Vec::new();
     let mut names = BTreeSet::new();
     let mut common = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--prune" if analysis == "sim" => {
+                if std::mem::replace(&mut prune, true) {
+                    return Err("duplicate --prune".into());
+                }
+            }
             "--corner" => {
                 let val = args.next().ok_or("missing --corner NAME=FILE.sp")?;
                 corners.push(parse_corner(&val, &mut names)?);
@@ -162,9 +177,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
         }
     }
-    if corners.is_empty() {
-        return Err("study requires at least one --corner".into());
-    }
     // Bound the Cartesian product before replicating common options per corner.
     let mut temperatures = 0usize;
     let mut points = corners.len();
@@ -190,7 +202,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
         })
         .collect();
+    let first = corners
+        .first()
+        .ok_or("study requires at least one --corner")?;
     check_output_paths(&analysis, &corners)?;
+    if analysis == "sim" && (prune || first.value("--analysis") == Some("op")) {
+        return pruning::run(&corners, jobs, prune);
+    }
     let jobs = jobs.unwrap_or_else(|| thread::available_parallelism().map_or(1, usize::from));
     if analysis == "pss" {
         return tuning::run(&corners, jobs);
@@ -230,7 +248,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 .output()
         }
     };
-    let profile = corners[0].value("--profile").is_some();
+    let profile = first.value("--profile").is_some();
     let grouped = json && (crate::outcome::json() || !profile || corners.len() != 1);
     let mut legacy = Vec::new();
     if grouped {
@@ -272,7 +290,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     .transpose()
                     .map_err(|e| format!("corner {name}: {e}"))?;
                 if grouped {
-                    if name != &corners[0].name {
+                    if name != &first.name {
                         write!(crate::outcome::stdout(), ",")?;
                     }
                     print_corner(name, report, summary.and_then(|s| s.runs))?;
@@ -447,12 +465,12 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
     // suppresses .control writers. Preserve normal per-corner diagnostics
     // when there is no file to protect.
     if outputs.paths.is_empty()
-        && corners[0].value("--flight-record").is_none()
-        && (analysis != "sim"
-            || corners[0].value("--probe").is_some()
-            || corners
-                .iter()
-                .all(|c| matches!(Path::new(&c.file).try_exists(), Ok(false))))
+        && corners.iter().all(|c| {
+            c.value("--flight-record").is_none()
+                && (analysis != "sim"
+                    || c.value("--probe").is_some()
+                    || matches!(Path::new(&c.file).try_exists(), Ok(false)))
+        })
     {
         return Ok(());
     }
