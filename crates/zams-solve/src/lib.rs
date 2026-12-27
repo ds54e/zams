@@ -31,6 +31,7 @@ mod circuit {
     #[path = "circuit/homotopy.rs"]
     mod homotopy;
     pub mod incremental_cache;
+    pub mod mx_adjoint;
 }
 mod complex;
 mod waveform;
