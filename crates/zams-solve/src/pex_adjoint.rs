@@ -20,7 +20,10 @@ use crate::{
     CheckpointSchedule, Circuit, CircuitBuilder, Complex64, Config, DcMismatchDerivative, Node,
     Result, Simulator, GROUND,
 };
-use std::{collections::BTreeMap, f64::consts::TAU};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    f64::consts::TAU,
+};
 
 #[expect(
     clippy::duplicate_mod,
@@ -260,6 +263,15 @@ impl PexCircuit {
         {
             return Err(error("unsupported device in PEX driver"));
         }
+        // For supported drivers the audit lists exactly the MOS1 and Diode
+        // owners in sens_devices. Only run its DC solve when a dotted name
+        // could collide with a diode, and share the lookup across all edges.
+        let mut nonlinear_owners = BTreeSet::new();
+        if active.diodes != 0 && elements.iter().any(|e| e.name.contains('.')) {
+            for device in circuit.thermal_audit(&Backend::Auto)? {
+                nonlinear_owners.insert(device.instance.to_ascii_lowercase());
+            }
+        }
         for edge in elements {
             let (p, n) = edge.terminals;
             if [p, n]
@@ -268,15 +280,16 @@ impl PexCircuit {
             {
                 return Err(error(format!("non-voltage PEX terminal for {}", edge.name)));
             }
-            // The transient parameter catalog also recognizes source, MOS
-            // and thermal axes. Never silently attribute one of those to RC.
+            // The transient catalog resolves source, MOS1, diode and
+            // thermal axes before RC primitives.
             let key = edge.name.to_ascii_lowercase();
             if key.starts_with("rth[")
                 || key.starts_with("p_inj[")
                 || circuit.source_bias(&key, 0., false).is_some()
                 || key.rsplit_once('.').is_some_and(|(owner, _)| {
                     circuit.source_bias(owner, 0., false).is_some()
-                        || circuit.mos1_instance(owner).is_some()
+                        || nonlinear_owners.contains(owner)
+                        || (active.diodes == 0 && circuit.mos1_instance(owner).is_some())
                 })
             {
                 return Err(error(format!("ambiguous PEX element {}", edge.name)));
@@ -1351,6 +1364,45 @@ mod tests {
         }
         assert!(pex.bandwidth(output, reference, pole, 1).is_err());
         assert!(pex.bandwidth(output, pole, reference, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn named_diode_owners_cannot_shadow_pex_timing_parameters() -> Result<()> {
+        let measure = |diode: &str, name: &str, delay: bool| {
+            let mut mesh = Mesh::new(2)?;
+            let (drive, out) = (mesh.drive, mesh.out);
+            mesh.driver.diode(GROUND, out, 1e-14, 0.026);
+            mesh.driver.record_sens_diode(diode, Default::default());
+            mesh.edges[0].name = name.into();
+            mesh.tags[0].element_name = name.into();
+            let pex = mesh.build()?;
+            if delay {
+                pex.delay(
+                    config(1),
+                    STOP,
+                    &CrossingSpec::new(drive, 0.83, Falling),
+                    &CrossingSpec::new(out, LEVEL, Falling),
+                )
+            } else {
+                pex.transient(config(1), STOP, crossing(out), 32)
+            }
+        };
+        for delay in [false, true] {
+            measure("D1", "D10.is", delay)?;
+            for (diode, name) in [
+                ("D1", "D1.is"),
+                ("D1", "D1.vt"),
+                ("d1", "D1.VT"),
+                ("D1", "d1.rs"),
+                ("D1", "mos1[0].w"),
+            ] {
+                assert_eq!(
+                    measure(diode, name, delay).unwrap_err(),
+                    error(format!("ambiguous PEX element {name}"))
+                );
+            }
+        }
         Ok(())
     }
 
