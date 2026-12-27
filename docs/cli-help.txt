@@ -455,6 +455,14 @@ Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
   --checkpoints N or --probe 'tran(V(out),checkpoints=N)' bounds saved states (N >= 1).
   Transient axes include MOS1 W/L/M, VTO, KP and charge coefficients, and continuous
   OSDI instance geometry and multipliers. Use --preset cx or ax for smooth circuits.
+  --compact bjt         DC voltage adjoint for level-one NPN/PNP, linear R/C/L and DC V/I.
+                       Use --param np.is,np.bf,q1.area for shared model and instance derivatives.
+  --compact osdi        Final voltage adjoint on the accepted .tran grid, including DC startup.
+                       Use --osdi FILE and optionally --checkpoints N. Requires smooth replay.
+                       Use --param m1.w,m1.l,nch.vth0 for geometry and explicit real model fields.
+  Both modes take --probe 'V(out[,ref])' or .sens V(out[,ref]). No AC sweep or noise.
+  Omit --param for all BJT axes or OSDI W/L. Request other geometry and multipliers by name.
+  Read parameter, value, signed derivative and output_v with --format csv or --format json.
   --netlist FILE        Input SPICE deck (native model libraries must be trusted)
   --temp C[,C...]       Override SPICE operating temperatures in Celsius.
   --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).

@@ -1,0 +1,343 @@
+//! Compare complete compact sensitivity tables with independently re-elaborated
+//! DC points and forward transients. Only the two PDK cases need external files.
+#![forbid(unsafe_code)]
+
+#[allow(dead_code)]
+#[path = "support/cold_cli.rs"]
+mod cold_cli;
+#[path = "../../zams-solve/tests/support/json.rs"]
+mod json;
+#[allow(dead_code)]
+#[path = "../../zams-osdi/tests/support/native.rs"]
+mod native;
+
+use cold_cli::Bench;
+use std::path::{Path, PathBuf};
+
+const BANDGAP: &str = ".options reltol=1e-10 abstol=1e-16 vntol=1e-12
+.temp 52
+.param isn=1e-16 isp=5e-16 betan=150 betap=90 area2=8
+Vcc vcc 0 3.3
+Rstart vcc bg 500k
+Q1 bg bg tail 0 n 1
+Q2 ctrl bg e2 0 n {area2}
+Rd e2 tail 540
+Rt tail 0 2400
+Q3 ctrl ctrl vcc vcc p
+Q4 bg ctrl vcc vcc p
+.model n npn(is={isn} bf={betan} vaf=100 eg=1.11 xtb=1.4)
+.model p pnp(is={isp} bf={betap} vaf=80)
+.nodeset v(bg)=1.2 v(ctrl)=2.6 v(tail)=0.55 v(e2)=0.61
+.sens v(bg)";
+
+// Each MOS has its own internal drain and limiter state. Mode 4 changes
+// the channel law at the DC/TRAN boundary. Both devices use the same model.
+const MOS: &str = ".options method=trbdf2 reltol=1e-9 abstol=1e-15 vntol=1e-13
+.param width=1.2u length=1u dv=0.025
+Vdd dd 0 1.05
+Vin in 0 pwl(0 0.6 1 0.77)
+Rd dd out 350
+Rg in g 160
+Cd out 0 1m
+Cg g 0 0.7m
+N1 out g 0 0 nch w={width} l={length} rd=17 stateful_mode=4
+N2 out g 0 0 nch w=0.5u l=1u rd=21 stateful_mode=4
+.model nch mos4 delvto={dv}
+.tran 0.001953125 1
+.sens v(out)";
+
+fn native_fixture(name: &str, deck: &str) -> Bench {
+    let b = Bench::new();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../zams-osdi/tests/osdi_mock/mock_{name}.c"));
+    native::compile(&source, &b.0.join(format!("{name}.osdi")), &[]);
+    b.deck(deck);
+    b
+}
+
+fn table(b: &Bench, args: &[&str]) -> json::Json {
+    let run = |threads| {
+        let mut flags = vec!["sens", "case.sp", "--format", "json", "--threads", threads];
+        flags.extend(args);
+        b.ok(&flags)
+    };
+    let one = run("1");
+    assert_eq!(one, run("4"));
+    json::parse(&one)
+}
+
+// The oracle goes through a separate invocation of dc or sim for each sign,
+// including fresh device setup, bias and adaptive time integration.
+fn certify(b: &Bench, library: Option<&Path>, axes: &[(&str, &str, f64)]) -> f64 {
+    let names = axes.iter().map(|a| a.0).collect::<Vec<_>>().join(",");
+    let (mode, command, probe) = if library.is_some() {
+        ("osdi", "sim", "v(out)")
+    } else {
+        ("bjt", "dc", "v(bg)")
+    };
+    let mut args = vec!["--compact", mode, "--param", &names];
+    let mut forward = vec![command, "case.sp", "--probe", probe, "--threads", "1"];
+    if let Some(lib) = library {
+        let load = ["--osdi", lib.to_str().unwrap()];
+        args.extend(load);
+        forward.extend(load);
+    }
+    let report = table(b, &args);
+    let columns = report["columns"]
+        .array()
+        .iter()
+        .map(json::Json::string)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        &columns[..4],
+        ["parameter", "value", "derivative", "output_v"]
+    );
+    let rows = report["rows"].array();
+    assert_eq!(rows.len(), axes.len());
+    if library.is_some() {
+        args.extend(["--analysis", "tran", "--checkpoints", "4"]);
+        let bounded = table(b, &args);
+        let replay = bounded["rows"].array();
+        assert_eq!(rows.len(), replay.len());
+        for (a, b) in rows.iter().zip(replay) {
+            assert_eq!(a.array()[0].string(), b.array()[0].string());
+            for i in 1..=3 {
+                assert_eq!(a.at(i).to_bits(), b.at(i).to_bits());
+            }
+            assert_eq!(a.at(4), 0.);
+            assert!((1.0..=4.0).contains(&b.at(4)));
+        }
+    }
+    let solve = |change: Option<String>| {
+        let mut flags = forward.clone();
+        if let Some(set) = &change {
+            flags.extend(["--set", set.as_str()]);
+        }
+        let csv = b.ok(&flags);
+        let last = csv.lines().last().unwrap();
+        last.rsplit(',').next().unwrap().parse::<f64>().unwrap()
+    };
+    let output = solve(None);
+    for &(key, param, value) in axes {
+        let row = rows.iter().find(|r| r.array()[0].string() == key).unwrap();
+        assert!((row.at(1) / value - 1.).abs() < 1e-12);
+        assert!((row.at(3) - output).abs() < 1e-6);
+        for fraction in [1e-4, 5e-5] {
+            let hi = value + value.abs() * fraction;
+            let lo = value - value.abs() * fraction;
+            let fd = (solve(Some(format!("{param}={hi:e}")))
+                - solve(Some(format!("{param}={lo:e}"))))
+                / (hi - lo);
+            let d = row.at(2);
+            let error = ((d - fd) / fd).abs();
+            eprintln!(
+                "{mode} {key} h/|p|={fraction:e} adjoint={d:e} central={fd:e} relative={error:e}"
+            );
+            assert!(
+                fd.is_finite() && fd != 0. && error <= 1e-4,
+                "{key}: {d} vs {fd}"
+            );
+        }
+    }
+    output
+}
+
+#[test]
+fn bandgap_shared_npn_pnp_and_instance_area() {
+    let b = Bench::new();
+    b.deck(BANDGAP);
+    certify(
+        &b,
+        None,
+        &[
+            ("n.is", "isn", 1e-16),
+            ("n.bf", "betan", 150.),
+            ("p.is", "isp", 5e-16),
+            ("p.bf", "betap", 90.),
+            ("q2.area", "area2", 8.),
+        ],
+    );
+    let diff = table(
+        &b,
+        &[
+            "--compact",
+            "bjt",
+            "--analysis",
+            "dc",
+            "--probe",
+            "V(bg,tail)",
+            "--param",
+            "N.IS,Q2.AREA",
+            "--top-k",
+            "1",
+        ],
+    );
+    let rows = diff["rows"].array();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].array()[0].string(), "n.is");
+    let csv = b.ok(&["dc", "case.sp", "--probe", "v(bg),v(tail)"]);
+    let (bg, tail) = csv.lines().last().unwrap().split_once(',').unwrap();
+    let voltage = bg.parse::<f64>().unwrap() - tail.parse::<f64>().unwrap();
+    assert!((rows[0].at(3) - voltage).abs() < 1e-10);
+    let sweep = table(
+        &b,
+        &["--compact", "bjt", "--temp", "27,52", "--param", "n.is"],
+    );
+    let points = sweep["rows"].array();
+    assert_eq!(points.len(), 2);
+    assert_eq!([points[0].at(0), points[1].at(0)], [27., 52.]);
+    assert_ne!(points[0].at(3), points[1].at(3));
+    assert!(b.error(&["sens", "case.sp"]).contains("BJT_UNSUPPORTED"));
+}
+
+#[test]
+fn native_geometry_shared_model_and_checkpoint_replay() {
+    let b = native_fixture("mos4", MOS);
+    let output = certify(
+        &b,
+        Some(Path::new("mos4.osdi")),
+        &[
+            ("n1.w", "width", 1.2e-6),
+            ("n1.l", "length", 1e-6),
+            ("nch.delvto", "dv", 0.025),
+        ],
+    );
+    let args = [
+        "--compact",
+        "osdi",
+        "--osdi",
+        "mos4.osdi",
+        "--probe",
+        "v(out,dd)",
+    ];
+    let full = table(&b, &args);
+    assert_eq!(full["rows"].array().len(), 4);
+    let diff = full["rows"].array()[0].at(3);
+    assert!((diff - (output - 1.05)).abs() < 1e-6);
+}
+
+#[test]
+fn memoryless_native_worker_replays_caller_checkpoints() {
+    let b = native_fixture(
+        "resistor",
+        ".options method=trbdf2 reltol=1e-9 abstol=1e-15 vntol=1e-13
+.param native_r=2000
+.model load resistor r={native_r}
+Vin in 0 pwl(0 1 1m 1.2)
+Rd in out 1k
+Nload out 0 load
+Cd out 0 1u
+.tran 3.90625u 1m
+.sens v(out)",
+    );
+    certify(
+        &b,
+        Some(Path::new("resistor.osdi")),
+        &[("load.r", "native_r", 2000.)],
+    );
+}
+
+fn installed_model(file: &str) -> Option<PathBuf> {
+    zams_cli::env_compat::osdi_dir(None)
+        .ok()
+        .into_iter()
+        .chain(
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join("zams-work/pdk_signoff_v045")),
+        )
+        .map(|dir| dir.join("osdi").join(file))
+        .find(|p| p.is_file())
+}
+
+fn native_stage(file: &str, model: &str, field: &str, value: f64) {
+    let Some(library) = installed_model(file) else {
+        eprintln!("optional library {file} absent");
+        return;
+    };
+    eprintln!("testing {}", library.display());
+    let b = Bench::new();
+    b.deck(&format!(
+        ".options method=trbdf2 reltol=1e-9 abstol=1e-15 vntol=1e-13
+.param width=2u length=0.5u vt={value}
+Vdd dd 0 1.5
+Vin g 0 pwl(0 0.65 1n 0.83)
+Rd dd out 3k
+Cd out 0 100f
+N1 out g 0 0 nch w={{width}} l={{length}}
+.model nch {model} type=1 {field}={{vt}}
+.tran 3.90625p 1n
+.sens v(out)"
+    ));
+    certify(
+        &b,
+        Some(&library),
+        &[
+            ("n1.w", "width", 2e-6),
+            ("n1.l", "length", 0.5e-6),
+            (&format!("nch.{field}"), "vt", value),
+        ],
+    );
+}
+
+#[test]
+fn bsim4_ecl_stage() {
+    native_stage(
+        "bsim4_ecl.osdi",
+        "bsim4_ecl k1=0.53 k2=-0.0186",
+        "vth0",
+        0.45,
+    );
+}
+
+#[test]
+fn psp103_stage() {
+    native_stage("psp103.osdi", "psp103va", "vfbo", -0.94);
+}
+
+#[test]
+fn reject_invalid_axes_probes_and_modes_without_partial_output() {
+    let b = native_fixture("mos4", MOS);
+    let reject = |args: &[&str]| {
+        let mut flags = vec!["sens", "case.sp", "--format", "json"];
+        flags.extend(args);
+        let out = b.run(&flags, false);
+        assert!(out.stdout.is_empty(), "{out:?}");
+        let msg = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            !msg.is_empty() && !msg.contains("panicked"),
+            "{flags:?} {msg}"
+        );
+    };
+    for arg in [
+        ["--param", "n1.w,n1.bad"],
+        ["--param", "n1.stateful_mode"],
+        ["--param", "nch.bad"],
+        ["--param", "n1.w,N1.W"],
+        ["--param", "n1.w,"],
+        ["--probe", "v(absent)"],
+        ["--probe", "i(vdd)"],
+        ["--probe", "v(out,out)"],
+        ["--analysis", "dc"],
+        ["--preset", "mx"],
+        ["--checkpoints", "0"],
+    ] {
+        reject(&["--compact", "osdi", "--osdi", "mos4.osdi", arg[0], arg[1]]);
+    }
+    b.deck(&MOS.replace("1\n.sens", "1 uic\n.sens"));
+    reject(&["--compact", "osdi", "--osdi", "mos4.osdi"]);
+    b.deck(BANDGAP);
+    for arg in [
+        ["--param", "n.is,q2.bf"],
+        ["--probe", "v(bg,absent)"],
+        ["--probe", "v(bg,)"],
+        ["--analysis", "tran"],
+        ["--analysis", "noise"],
+        ["--start", "10k"],
+        ["--checkpoints", "2"],
+    ] {
+        reject(&["--compact", "bjt", arg[0], arg[1]]);
+    }
+    reject(&["--compact", "unknown"]);
+    reject(&["--compact", "osdi"]);
+    b.deck(&BANDGAP.replace(".sens v(bg)", ".sens v(bg) AC LIN 2 1 10"));
+    reject(&["--compact", "bjt"]);
+}

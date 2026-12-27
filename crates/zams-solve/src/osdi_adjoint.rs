@@ -871,19 +871,22 @@ impl Tape {
         if end == 0 {
             return Ok(());
         }
-        let entry = self.marks[0].sim.clone();
-        sim.with_isolated_replay(&entry, &mut None, |replay| {
-            while end > 0 {
-                while self.marks.last().is_some_and(|m| m.index >= end) {
-                    self.marks.pop();
-                }
-                let mark = self
-                    .marks
-                    .last()
-                    .ok_or_else(|| error("missing shadow checkpoint"))?;
-                replay.restore(&mark.sim)?;
-                recorder.bank.restore(&mark.shadows)?;
-                let start = mark.index;
+        // A memoryless native worker has its own topology identity. Start
+        // each window through the isolated replay API instead of restoring
+        // a caller-owned mark directly on that worker. Reuse its scratch.
+        let mut workspace = None;
+        while end > 0 {
+            while self.marks.last().is_some_and(|m| m.index >= end) {
+                self.marks.pop();
+            }
+            let mark = self
+                .marks
+                .last()
+                .ok_or_else(|| error("missing shadow checkpoint"))?;
+            recorder.bank.restore(&mark.shadows)?;
+            let start = mark.index;
+            let state = mark.sim.clone();
+            sim.with_isolated_replay(&state, &mut workspace, |replay| {
                 let mut next = next_mark(start, end, self.width, self.width + 1 - self.marks.len());
                 for i in start..end {
                     if i == next {
@@ -918,9 +921,10 @@ impl Tape {
                     end,
                     &mut self.window,
                 )?;
-            }
-            Ok(())
-        })
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 }
 

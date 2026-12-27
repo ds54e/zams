@@ -1,3 +1,4 @@
+mod compact;
 pub(super) mod design;
 use super::{circuit, hb, lti, Backend, Flags, LoadedDeck, Probe, Result, Table};
 use crate::devices::Extra;
@@ -64,8 +65,11 @@ fn transient_request(flags: &Flags) -> Result<Option<Transient<'_>>> {
     }))
 }
 
-// Validate before loading native libraries and choose the time-domain line model.
-pub(super) fn validate_flags(flags: &Flags) -> Result<bool> {
+// Validate before loading native libraries and select the deck's analysis domain.
+pub(super) fn validate_flags(flags: &Flags) -> Result<&'static str> {
+    if let Some(request) = compact::Request::parse(flags)? {
+        return Ok(request.analysis());
+    }
     let transient = transient_request(flags)?.is_some();
     match flags.get("--preset").map(String::as_str) {
         None => (),
@@ -76,7 +80,7 @@ pub(super) fn validate_flags(flags: &Flags) -> Result<bool> {
         }
         _ => return Err("transient sens --preset requires cx or ax".into()),
     }
-    Ok(transient)
+    Ok(if transient { "tran" } else { "sens" })
 }
 
 pub(crate) fn parameter_label(deck: &LoadedDeck, name: &str) -> String {
@@ -162,6 +166,9 @@ pub(super) fn run(
     table: &mut Table,
     workers: usize,
 ) -> Result<()> {
+    if let Some(request) = compact::Request::parse(flags)? {
+        return request.run(deck, table, workers);
+    }
     let ac = flags.get("--analysis").is_some_and(|a| a == "noise")
         || deck.sens.as_ref().and_then(|s| s.sweep).is_some()
         || lti::sweep_override(flags);
@@ -339,6 +346,25 @@ fn transient_parameters(deck: &LoadedDeck, c: &Circuit) -> Result<TransientAxes>
     })
 }
 
+fn transient_config(deck: &LoadedDeck, workers: usize, ax: bool) -> Result<zams_solve::Config> {
+    let mut config = deck.transient_config()?;
+    // Euler and the multistep methods need the forward controller's
+    // ramp limit and LTE refinement at source corners.
+    if !matches!(
+        config.method,
+        zams_solve::Method::SpiceTrap
+            | zams_solve::Method::Gear2
+            | zams_solve::Method::BackwardEuler
+    ) {
+        config.adaptive = false;
+        config.initial_step = config.max_step;
+    }
+    config.osdi_workers = workers;
+    config.reduced_newton = ax;
+    config.reduced_step_control = ax;
+    Ok(config)
+}
+
 fn transient(
     deck: &LoadedDeck,
     request: Transient<'_>,
@@ -376,21 +402,7 @@ fn transient(
     if output == GROUND || reference != GROUND {
         return Err("transient sens requires a non-ground V(node) referenced to ground".into());
     }
-    let mut config = deck.transient_config()?;
-    // Euler and the multistep methods need the forward controller's
-    // ramp limit and LTE refinement at source corners.
-    if !matches!(
-        config.method,
-        zams_solve::Method::SpiceTrap
-            | zams_solve::Method::Gear2
-            | zams_solve::Method::BackwardEuler
-    ) {
-        config.adaptive = false;
-        config.initial_step = config.max_step;
-    }
-    config.osdi_workers = workers;
-    config.reduced_newton = ax;
-    config.reduced_step_control = ax;
+    let config = transient_config(deck, workers, ax)?;
     let TransientAxes {
         labels,
         params,

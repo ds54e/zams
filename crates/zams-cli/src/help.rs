@@ -4,6 +4,16 @@ use std::fmt::Write;
 pub(crate) const RAW_ASCII_HELP: &str =
     "  --raw-ascii           Write ASCII Values instead of the default binary data. Requires --raw-out.";
 
+pub(crate) const COMPACT_SENS_HELP: &str =
+    "  --compact bjt         DC voltage adjoint for level-one NPN/PNP, linear R/C/L and DC V/I.
+                       Use --param np.is,np.bf,q1.area for shared model and instance derivatives.
+  --compact osdi        Final voltage adjoint on the accepted .tran grid, including DC startup.
+                       Use --osdi FILE and optionally --checkpoints N. Requires smooth replay.
+                       Use --param m1.w,m1.l,nch.vth0 for geometry and explicit real model fields.
+  Both modes take --probe 'V(out[,ref])' or .sens V(out[,ref]). No AC sweep or noise.
+  Omit --param for all BJT axes or OSDI W/L. Request other geometry and multipliers by name.
+  Read parameter, value, signed derivative and output_v with --format csv or --format json.";
+
 pub(crate) const RAW_HELP: &str = "SPICE3 raw output
   --raw-out FILE.raw    Write one plot per run in .step order (binary by default).
   --raw-ascii           Write an ASCII Values section. Requires --raw-out.
