@@ -45,6 +45,7 @@ Variation:
 
 Diagnostics:
   check      Check golden waveforms and determinism
+  cert       Certify bit-exact transient repeatability across workers
   compat     Check SPICE and Spectre dialect compatibility
   why        Explain circuit faults or run live diagnostics with --live --json
 
@@ -1217,6 +1218,25 @@ Example JSON manifest
 COMPLETED (exit 0) means a clean smoke run without assertions. PASS (exit 0)
 requires a successful golden, meas bound, determinism or cold check.
 Exit 1 for any FAIL, 2 for usage errors, 5 for INCONCLUSIVE (missing evidence).
+
+=== zams cert --help (exit=0) ===
+Usage: zams cert FILE.sp --probe NODE [--preset cx|ax|mx] [--workers 1,4] [--out FILE] [--json]
+       zams cert FILE.sp --verify FILE [--json]
+Alias: zams check --cert FILE.sp [OPTIONS]
+Certify one transient voltage on the .tran print grid. D0 repeats the 1-worker
+solve. D1 compares worker counts in the same binary. Both require zero ULP
+across times, voltages and the first midrange crossing time (first sample
+for a flat signal). Signed zeros differ. No cross-preset accuracy claim.
+  --probe NODE          Select one node, e.g. out or 'v(out)'.
+  --preset cx|ax|mx     Use this sim preset for every solve (default cx).
+  --workers LIST        Distinct counts from 1 through 256 including 1 and
+                        at least one other count (default 1,4).
+  --thread-set LIST     Alias for --workers, e.g. 1,2,4.
+  --out FILE            Save a passing JSON certificate with binary64 bits.
+  --verify FILE         Repeat the saved settings and compare all bits and
+                        SHA-256 digests. Explicit settings must match.
+  --json                Report checks and digests in zams.result/2.
+Exit 1 on mismatch, 2 on usage errors and 3 on invalid input.
 
 === zams compat --help (exit=0) ===
 Usage: zams compat DECK [--json] [--analysis MODE] [--typed-vams FILE] [--top MODULE]

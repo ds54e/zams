@@ -13,6 +13,7 @@ mod cosim;
 mod deck;
 mod delta;
 mod demo;
+mod det_cert;
 mod devices;
 #[expect(dead_code, reason = "cosim uses only the harness-driven SV protocol")]
 mod digital;
@@ -107,6 +108,11 @@ fn run(writer: &mut Option<ReservedStdout>) -> Result<ExitCode> {
     // Touchstone step responses own their CSV and collision checks.
     if analysis::passive_step::handles(&args) {
         analysis::passive_step::run(&args)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    // cert owns --out, including when the certificate has a .json suffix.
+    if det_cert::handles(&args) {
+        det_cert::run(args)?;
         return Ok(ExitCode::SUCCESS);
     }
     machine::prepare(&mut args)?;
@@ -421,7 +427,10 @@ fn main() -> ExitCode {
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     let (json, sim_csv) = machine::presentation_mode(&args);
-    let (files, reports) = if personality::detected() || analysis::passive_step::handles(&args) {
+    let (files, reports) = if personality::detected()
+        || analysis::passive_step::handles(&args)
+        || det_cert::handles(&args)
+    {
         (false, Vec::new())
     } else {
         machine::capture_files(&args)

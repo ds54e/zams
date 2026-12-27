@@ -50,8 +50,9 @@ Single-analysis commands accept a positive integer in an ngspice `.control` line
 `zams sim --step-ladder sqrt2` uses two levels per octave and advances after three consecutive accepted steps with normalized error ≤0.28. Error checks and breakpoints still apply. Fixed linear circuits (including RLC networks and controlled or floating voltage sources) can reuse sparse LU for identical integration coefficients. Keep the policy on restart. The default follows `--reduced-newton`. Use `--step-ladder on` for eight levels per octave.
 
 <a id="23-primary-commands"></a>
+<a id="26-primary-commands"></a>
 
-## 26 primary commands
+## 27 primary commands
 
 | Task | Commands and selectors | Contract |
 | --- | --- | --- |
@@ -67,6 +68,7 @@ Single-analysis commands accept a positive integer in an ngspice `.control` line
 | Couple domains | `cosim` | [HDL and pins](cosim.md) |
 | Serve agent requests | `rpc --stdio` | [Stateful JSON-RPC 2.0](#sizing-edits-and-rpc) |
 | Diagnose and compare | `compat`, `why`, `check` | [Dialect compatibility](netlists.md#deck-compatibility), static inspection, live solve, reference comparison |
+| Certify repeatability | `cert` | [Bit-exact transient replay](#certify-transient-repeatability) |
 | Process recordings | `wave` | [Offline queries](#waveforms) |
 | Manage models and RC | `pdk install/rollback/doctor/inspect/compile/check-bin/rc` | [Model inputs](pdk.md) |
 
@@ -75,6 +77,25 @@ Select one slash-separated mode. Most analyses accept `--netlist FILE`. Quote pr
 See the [current CLI and JSON reference](contract.md) and [agent JSON contracts](schemas.md) for `zams wave summary FILE.zwf --json` and `zams why DECK --live --json`.
 
 For [AC design gradients](sensitivity.md#design-sensitivities), `sens --design` accepts `--analysis ac --source Vin`. The deck's AC phasors still determine the excitation. For waveform comparisons across corners, `zams study --help` lists the required `equiv --pvt` tolerances.
+
+## Certify transient repeatability
+
+```sh
+zams cert circuit.sp --probe out --preset ax --workers 1,4 --out proof.json
+zams cert circuit.sp --verify proof.json --json
+```
+
+For one transient run, D0 compares two independent single-worker solves.
+D1 checks the same preset across the requested worker counts. Both compare
+every print time, node voltage and the first crossing time halfway between
+the minimum and maximum sampled voltages. A flat trace uses its first time.
+The comparison distinguishes signed zeros. It measures repeatability within
+a preset and makes no accuracy claim across presets.
+
+`--out` saves a passing certificate with the exact binary64 samples.
+`--verify` reruns the saved probe, preset and worker set. It checks the
+executable and deck digests, ISA tier and sample bits. A mismatch exits 1.
+Use `--thread-set 1,2,4` to include additional worker counts.
 
 ## Sizing, edits and RPC
 
