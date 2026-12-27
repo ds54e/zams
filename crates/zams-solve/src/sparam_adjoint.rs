@@ -338,8 +338,7 @@ fn builder_parameters(circuit: &Circuit) -> Result<Vec<(String, Device)>> {
     }
     // A fixed opaque law may shift the bias and the AC matrix. Refuse it
     // even if the caller only plans to inspect a passive column.
-    if core.devices.len()
-        != core.mos1_group.len() + core.diode_charge_count + core.mutual_count + gates
+    if core.devices.len() != core.mos1_group.len() + core.diode_charge_count + gates
         || gains != core.controlled_sources
         || circuit.traits().osdi
         || !circuit.switches.is_empty()

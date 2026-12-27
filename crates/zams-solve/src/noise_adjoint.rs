@@ -131,8 +131,7 @@ impl Circuit {
             || !self.switches.is_empty()
             || !core.tlines.is_empty()
             || !core.delay_taps.is_empty()
-            || core.devices.len()
-                != core.diode_charge_count + core.mos1_group.len() + gates + core.mutual_count
+            || core.devices.len() != core.diode_charge_count + core.mos1_group.len() + gates
             || core.resistor_models.values().any(|m| m.kf != 0.)
             || core.diodes.iter().any(|d| d.breakdown.is_some())
         {

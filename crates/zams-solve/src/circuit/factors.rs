@@ -42,7 +42,6 @@ pub(super) struct FactorCaches {
     // Bordered factors have their own reload map, not a single CSC.
     pub(super) partition_lu: Option<Box<CachedNewtonLu>>,
     pub(super) linear_hits: u64,
-    pub(super) mutual_key: Option<LinearKey>,
     linear: LinearSlots,
     spd_work: Vec<f64>,
     stale: Option<Box<StaleLu>>,
@@ -206,7 +205,6 @@ impl FactorCaches {
     }
 
     fn clear_shared_factors(&mut self) {
-        self.mutual_key = None;
         self.cached_schur = None;
         self.linear_lu = None;
     }

@@ -3681,3 +3681,95 @@ fn large_rc_mesh_dc() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn issue_1354_cold_osdi_ptc_after_portfolio_exhaustion() -> Result<()> {
+    // A flat cutoff region defeats both the initial tangent and the
+    // residual-decrease test. Limit ordinary iterations to expose the
+    // fallback, including its unshunted final Newton solve.
+    let mut b = CircuitBuilder::with_mock_resistor_model(true)?;
+    let p = b.node("p");
+    // A native limiter with tied pins exercises rollback without
+    // introducing another conductance into this one-port characteristic.
+    b.add_osdi_instance("limiter", &[], &[], &[], &[p, p], 27.)?;
+    b.itl1 = Some(1);
+    b.device(Box::new(Polynomial {
+        node: [p],
+        law: |x| if x < 4. { (-1e-3, 0.) } else { (x - 4.001, 1.) },
+    }));
+    let c = b.build()?;
+    let run = |workers| -> Result<_> {
+        let c = c.worker_clone()?;
+        c.set_osdi_workers(workers);
+        let x = c.dc(0., &Backend::Auto)?;
+        let stats = c.dc_stats();
+        assert!(stats.candidates.iter().all(|l| l.attempts > 0));
+        assert_eq!(stats.stage, 7);
+        assert!(stats.portfolio_index.is_none());
+        assert_eq!(x[p.0], 4.001);
+        assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+        Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+    };
+    assert_eq!(run(1)?, run(4)?);
+    let warm = c.dc_op(0., &c.initial(), &Backend::Auto).unwrap_err();
+    assert!(
+        matches!(warm, AmsError::ProtocolViolation(s) if s.starts_with("DC portfolio exhausted"))
+    );
+    Ok(())
+}
+
+#[test]
+fn issue_1354_failed_ptc_preserves_error_and_native_history() -> Result<()> {
+    for (model, name) in [("limiter", "limiter"), ("limit_history", "resistor")] {
+        let mut b = CircuitBuilder::with_mock_model(model)?;
+        let p = b.node("p");
+        b.add_osdi_instance(name, &[], &[], &[], &[p, p], 27.)?;
+        b.itl1 = Some(1);
+        b.device(Box::new(Polynomial {
+            node: [p],
+            law: |_| (-1e-3, 0.),
+        }));
+        let c = b.build()?;
+        // A warm attempt stops at the original portfolio boundary.
+        // Recreate the normal history restore there. For replayable
+        // limiters it restores state words but leaves voltage scratch.
+        let control = c.worker_clone()?;
+        let history = control.native_snapshot();
+        let original = control
+            .dc_op(0., &control.initial(), &Backend::Auto)
+            .unwrap_err();
+        control.native_restore(&history)?;
+        let entry = control.sweep_snapshot().unwrap();
+        let failure = c.dc(0., &Backend::Auto).unwrap_err();
+        assert_eq!(failure.to_string(), original.to_string());
+        assert!(matches!(failure, AmsError::ProtocolViolation(s)
+            if s.starts_with("DC portfolio exhausted") && s.contains("Gmin stepping")));
+        let after = c.sweep_snapshot().unwrap();
+        assert_eq!(after[0].1.epoch(), entry[0].1.epoch());
+        assert_eq!(after[0].1.prev_solve(), entry[0].1.prev_solve(), "{model}");
+        assert_eq!(after[0].1.state_values(), entry[0].1.state_values());
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_1354_implicit_step_shunts_private_potentials() -> Result<()> {
+    let mut b = CircuitBuilder::with_mock_model("series2")?;
+    let p = b.node("p");
+    b.voltage(p, GROUND, Source::Dc(1.));
+    b.add_osdi_instance("series", &[], &[], &[], &[p, GROUND], 27.)?;
+    let internal = b.arenas[0].scatter().external_node(2).unwrap() as usize;
+    let c = b.build()?;
+    assert!(!c.core.gmin_nodes.contains(&Node(internal)));
+    let stop = AtomicBool::new(false);
+    let search = search(&c, &stop);
+    let old = c.initial();
+    let q = c.charges(&old)?;
+    let h = 1e-10;
+    let (trial, q1, _) = search.implicit_step(&old, &q, h)?;
+    let (r, _) = search.sample(&trial)?;
+    let shunt = 1e-12 * (trial[internal] - old[internal]) / h;
+    assert!(shunt.abs() > 1e-10);
+    assert!((r[internal] + (q1[internal] - q[internal]) / h + shunt).abs() < 1e-12);
+    Ok(())
+}

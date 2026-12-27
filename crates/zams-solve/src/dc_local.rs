@@ -463,6 +463,7 @@ impl Mesh {
 
 #[derive(Default)]
 struct Incidence {
+    full: bool,
     branches: Vec<usize>,
     sources: Vec<usize>,
     diodes: Vec<usize>,
@@ -482,9 +483,6 @@ pub(super) struct Plan {
 impl Plan {
     pub(super) fn new(c: &Circuit, terms: DcTerms, blocks: &Blocks) -> Option<Self> {
         let core = &c.core;
-        // Only built-in MOS1, BJT and standard diode laws (including their
-        // charge callbacks). Each such registration accounts for one device.
-        // An opaque DeviceEval may have state or damping beyond its stencil.
         // Small nested sweeps reuse BlockScratch across biases. Keep their
         // allocation-free block solves instead of building a plan per point.
         if !c.dc_block_local
@@ -492,7 +490,6 @@ impl Plan {
             || !terms.clean()
             || core.traits.osdi
             || core.stateful
-            || core.has_behavioral_sources
             || !core.layouts.is_empty()
             || !core.temperature_rows.is_empty()
             || !core.shorts.is_empty()
@@ -500,17 +497,16 @@ impl Plan {
             || !core.ports.is_empty()
             || !core.norton_ports.is_empty()
             || !core.delay_taps.is_empty()
-            || !core.tlines.is_empty()
             || !c.channels.is_empty()
-            || !c.switches.is_empty()
             || !c.drivers.is_empty()
             || !c.transitions.is_empty()
             || core.devices.len()
-                != core.bjts.len() + c.mos1_devices().count() + core.diode_charge_count
-            || core
-                .sens_devices
-                .iter()
-                .any(|(_, d)| matches!(d, sens::Device::Mutual { .. }))
+                != core.bjts.len()
+                    + core.mos1_group.len()
+                    + core.diode_charge_count
+                    + core.jfets.len()
+                    + core.external_devices.len()
+                    + c.switches.iter().filter(|s| s.hysteresis < 0.).count()
         {
             return None;
         }
@@ -526,6 +522,57 @@ impl Plan {
                 col_owner[col] = id;
             }
         }
+        // A partial sample can overwrite scale on other rows. Mark both
+        // writers and readers of laws that need a full stamp, including
+        // branch-current controls and private JFET series terminals.
+        let mut full = |rows: &[Node], cols: &[Node]| {
+            for id in rows
+                .iter()
+                .filter_map(|n| row_owner.get(n.0))
+                .chain(cols.iter().filter_map(|n| col_owner.get(n.0)))
+            {
+                incidence[*id].full = true;
+            }
+        };
+        for &i in &core.external_devices {
+            let dev = &core.devices[i].0;
+            let pins = dev.nodes();
+            // A replayable B law writes only the first two terminals.
+            // Treat every pin of an opaque callback as both input and
+            // output. Without a declared stencil its reach is unknown.
+            if pins.is_empty() {
+                return None;
+            }
+            let rows =
+                if dev.behavioral_source().is_some() && dev.checkpoint_fingerprint().is_some() {
+                    pins.get(..2)?
+                } else {
+                    pins
+                };
+            full(rows, pins);
+        }
+        for jf in &core.jfets {
+            full(jf.nodes(), jf.nodes());
+        }
+        for (i, sw) in c.switches.iter().enumerate() {
+            let branch = core.switch_branches.get(&i).copied().unwrap_or(GROUND);
+            let pins = [sw.p, sw.n, branch];
+            full(&pins, &pins);
+            if let Some((p, n)) = sw.control {
+                full(&[], &[p, n]);
+            }
+        }
+        for line in &core.tlines {
+            let [a, b] = line.currents;
+            let s = line.spec;
+            let pins = [s.p1, s.n1, s.p2, s.n2, a, b];
+            full(&pins, &pins);
+        }
+        if incidence.iter().all(|block| block.full) {
+            return None;
+        }
+        // Static K contributes only to Q. Any parallel winding constraint
+        // is already represented by ordinary linear branches at DC.
         let mut bind =
             |index, rows: &[Node], cols: &[Node], list: fn(&mut Incidence) -> &mut Vec<usize>| {
                 let writers = rows.iter().filter_map(|n| row_owner.get(n.0));
@@ -566,6 +613,10 @@ impl Plan {
         })
     }
 
+    pub(super) fn local(&self, id: usize) -> bool {
+        !self.incidence[id].full
+    }
+
     pub(super) fn excursion(&self, id: usize, local: &[usize], correction: &[f64]) -> f64 {
         self.incidence[id]
             .voltage_steps
@@ -585,7 +636,11 @@ impl Plan {
         let list = &self.incidence[id];
         let diodes = list.diodes.iter().map(|&i| &c.core.diodes[i]);
         let alpha = Circuit::diode_damping_for(x, y, diodes);
-        c.device_damping(x, y, w, alpha, &list.damping)
+        let alpha = c.device_damping(x, y, w, alpha, &list.damping);
+        // An external limiter may shorten even a zero terminal update.
+        // Its own columns always run on the full path, so no local list
+        // above can already have visited it.
+        c.device_damping(x, y, w, alpha, &c.core.external_devices)
     }
 
     // Raw SCC tangents and physical flow both use DC_MODE, with no limiting
@@ -805,5 +860,134 @@ fn rejects_overflow_on_another_blocks_row() -> Result<()> {
     x[input.0] = 1e308;
     assert!(plan.sample(&search, 0, &blocks[0], &x, &mut flow).is_err());
     assert!(search.sample_into(&x, &mut flow).is_err());
+    Ok(())
+}
+
+#[test]
+fn issue_1131_mixed_chain_matches_full_dc_at_linear_cost() -> Result<()> {
+    struct Square([Node; 3], bool);
+    impl DeviceEval for Square {
+        fn behavioral_source(&self) -> Option<&str> {
+            Some("Bz z 0 V=V(a)^2")
+        }
+        fn checkpoint_fingerprint(&self) -> Option<u64> {
+            self.1.then_some(1)
+        }
+        fn nodes(&self) -> &[Node] {
+            &self.0
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn resist_entry(&self, row: usize, col: usize) -> bool {
+            row < 2 && col == 2
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> crate::EvalFlags {
+            s.f[0] = p.x[2] * p.x[2];
+            s.f[1] = -s.f[0];
+            s.jf[2] = 2. * p.x[2];
+            s.jf[5] = -s.jf[2];
+            Default::default()
+        }
+    }
+
+    let models = crate::parse_spice_str("JFET\n.model nj njf(vto=-1 beta=1m rd=2 rs=1)", None)?;
+    for extra in ["B", "opaque", "switch", "smooth", "T", "K", "JFET"] {
+        let mut previous = 0;
+        for (stages, coupled) in [(50, false), (100, false), (200, false), (50, true)] {
+            let mut b = CircuitBuilder::new();
+            let rail = b.node("vdd");
+            let input = b.node("a");
+            b.voltage(rail, GROUND, Source::Dc(1.2));
+            b.voltage(input, GROUND, Source::Dc(0.1));
+            let mut gate = input;
+            let mut tap = input;
+            for k in 0..stages {
+                let drain = b.private_node();
+                b.mos1(Mos1::new(crate::MosType::Pmos, drain, gate, rail, rail));
+                b.mos1(Mos1::new(crate::MosType::Nmos, drain, gate, GROUND, GROUND));
+                gate = drain;
+                if coupled && k == 20 {
+                    tap = gate;
+                }
+            }
+            let z = b.node("z");
+            b.resistor(z, GROUND, 1e3);
+            match extra {
+                "B" | "opaque" => {
+                    let branch = b.dependent_voltage("bz", z, GROUND)?;
+                    b.device(Box::new(Square([GROUND, branch, tap], extra == "B")));
+                }
+                "switch" | "smooth" => {
+                    b.branch_switch(Switch {
+                        p: z,
+                        n: rail,
+                        control: Some((tap, GROUND)),
+                        ron: 1e3,
+                        roff: 1e8,
+                        threshold: 0.6,
+                        hysteresis: if extra == "smooth" { -0.1 } else { 0.1 },
+                        on: false,
+                    });
+                }
+                "T" => {
+                    b.tline(Tline {
+                        p1: tap,
+                        n1: GROUND,
+                        p2: z,
+                        n2: GROUND,
+                        z0: 50.,
+                        td: 1e-9,
+                    })?;
+                }
+                "K" => {
+                    let p = b.private_node();
+                    let q = b.private_node();
+                    b.resistor(tap, p, 1e3);
+                    b.resistor(q, GROUND, 1e3);
+                    let a = b.inductor(p, GROUND, 1e-6);
+                    let d = b.inductor(q, z, 2e-6);
+                    b.mutual_inductance("k1", (a, d), (1e-6, 2e-6), 0.5);
+                }
+                _ => {
+                    b.current(GROUND, z, Source::Dc(1e-5));
+                    b.netlist_jfet([z, GROUND, tap], &models.models["nj"], &[], 1., (27., 27.))?;
+                }
+            }
+            let c = b.build()?;
+            let solve = |local, workers| -> Result<_> {
+                let mut c = c.worker_clone()?;
+                c.set_dc_block_local(local);
+                c.set_osdi_workers(workers);
+                let x = c.dc(0., &Backend::Auto)?;
+                let stats = c.dc_stats();
+                assert_eq!(stats.stage, 0);
+                assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+                Ok((
+                    x.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+                    stats.scc_local_blocks,
+                    stats.scc_device_evals,
+                ))
+            };
+            let full = solve(false, 1)?;
+            let local = solve(true, 1)?;
+            assert!(
+                local.1 >= stages - 1 && local.2 < 100 * stages && local.2 < full.2,
+                "{extra} with {stages} stages and coupled={coupled}: {} blocks, {} evaluations vs {}",
+                local.1, local.2, full.2
+            );
+            if !coupled {
+                if previous != 0 {
+                    assert!(local.2 <= 2 * previous + 16, "{extra} with {stages} stages");
+                }
+                previous = local.2;
+            }
+            assert_eq!(local.0, full.0);
+            assert_eq!(solve(true, 4)?, local);
+        }
+    }
     Ok(())
 }

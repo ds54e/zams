@@ -372,7 +372,7 @@ impl Point<'_> {
                     // polynomial. Interpolating v independently breaks the
                     // constitutive law between stages and creates false loss.
                     let terminal = (v(p) - v(n)) * v(b);
-                    if core.mutual_count == 0 {
+                    if !core.coupled_windings {
                         let current = self.polys[b.0];
                         winding_terminals += dt * terminal;
                         let rate =

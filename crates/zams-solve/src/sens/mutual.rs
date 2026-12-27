@@ -130,6 +130,37 @@ mod tests {
         (b, rows)
     }
 
+    #[test]
+    fn static_mutual_flux_restamps_through_zero() -> crate::Result<()> {
+        let pair = |k| {
+            let (mut b, [p, s]) = windings();
+            b.mutual_inductance("k1", (p, s), (1., 1.), k);
+            (b, p, s)
+        };
+        let (b, p, s) = pair(0.);
+        let mut c = b.build()?;
+        for k in [1., 1_f64.next_down(), -0.5, 0., -1.] {
+            c = pair(k).0.restamp(c)?;
+            assert!(!c.traits().nonlinear() && c.core.devices.is_empty());
+            assert!(c.is_purely_linear_for_lu_reuse());
+            let mut x = c.initial();
+            x[p.0] = 1.;
+            x[s.0] = -1.;
+            for workers in [1, 4] {
+                c.set_osdi_workers(workers);
+                let q = c.charges(&x)?;
+                assert_eq!(q[p.0].to_bits(), (k - 1.).to_bits());
+                assert_eq!(q[s.0].to_bits(), (1. - k).to_bits());
+                let (_, jac) = c.transient_jacobians(0., &x)?;
+                for (i, j) in [(p.0, s.0), (s.0, p.0)] {
+                    assert_eq!(c.core.q.lin.get(i, j), -k);
+                    assert_eq!(jac.get(i, j), -k);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn rejected(b: CircuitBuilder, code: &str) -> String {
         let Err(AmsError::ProtocolViolation(message)) = b.build() else {
             panic!("expected {code} at build")

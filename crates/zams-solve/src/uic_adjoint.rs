@@ -85,7 +85,7 @@ pub fn objective_sensitivity(
     }
     if !core.layouts.is_empty()
         || circuit.has_meyer_gates()
-        || core.devices.len() != core.mos1_group.len() + core.diode_charge_count + core.mutual_count
+        || core.devices.len() != core.mos1_group.len() + core.diode_charge_count
         || core.controlled_sources != 0
         || core.has_behavioral_sources
         || !core.smooth.is_empty()

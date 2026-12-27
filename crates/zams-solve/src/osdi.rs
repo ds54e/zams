@@ -18755,6 +18755,80 @@ mod tests {
         assert!(!tangent.valid);
     }
 
+    #[test]
+    fn issue_1354_resistive_pmos_feeds() -> Result<()> {
+        let Some((path, _)) = bsim4_fixture() else {
+            return Ok(());
+        };
+        let mut b = with_bsim4(CircuitBuilder::new(), &path)?;
+        let dd = b.node("dd");
+        let input = b.node("in");
+        b.voltage(dd, GROUND, Source::Dc(1.8));
+        b.voltage(
+            input,
+            GROUND,
+            Source::Pwl(vec![(0., 0.), (50e-12, 0.), (90e-12, 1.8)]),
+        );
+        let mut outputs = Vec::new();
+        for _ in 0..100 {
+            let local = b.private_node();
+            let out = b.private_node();
+            b.resistor(dd, local, 0.1);
+            for (sign, source) in [(-1., local), (1., GROUND)] {
+                b.add_osdi_instance(
+                    "bsim4_ecl",
+                    &[
+                        ("type".into(), sign),
+                        ("vth0".into(), sign * 0.5),
+                        ("k1".into(), 0.53),
+                        ("k2".into(), -0.0186),
+                    ],
+                    &[],
+                    &[("l".into(), 160e-9), ("w".into(), 1.1e-6)],
+                    &[out, input, source, source],
+                    27.,
+                )?;
+            }
+            b.capacitor(out, GROUND, 4e-15);
+            outputs.push(out);
+        }
+        let c = b.build()?;
+        let run = |osdi_workers| -> Result<_> {
+            let mut sim = Simulator::new(
+                c.worker_clone()?,
+                Config {
+                    osdi_workers,
+                    initial_step: 1e-13,
+                    max_step: 1e-11,
+                    ..Default::default()
+                },
+                vec![],
+                true,
+            )?;
+            assert!((sim.x[outputs[0].0] - 1.8).abs() < 5e-9);
+            assert!(sim.circuit.rail_rows.is_none());
+            let (first, _) = sim.step(3e-10)?;
+            for out in &outputs {
+                assert!((first.last[out.0] - 1.8).abs() < 5e-9);
+            }
+            assert!(sim.circuit.rail_rows.is_some());
+            assert!(sim.circuit.start_transient(false)?.rail_rows.is_none());
+            let mut falling = None;
+            while sim.time < 3e-10 {
+                let (step, _) = sim.step(3e-10)?;
+                if falling.is_none() && step.last[outputs[0].0] < 0.9 {
+                    falling = Some((step.start, step.end));
+                }
+            }
+            let (start, end) = falling.expect("missing falling edge");
+            assert!(start < 97e-12 && end > 95e-12);
+            assert!(outputs.iter().all(|out| sim.x[out.0].abs() < 1e-6));
+            Ok(sim.trajectory_digest().unwrap())
+        };
+        assert_eq!(run(1)?, run(4)?);
+        Ok(())
+    }
+
     fn bsim4_anchor_builder(path: &Path) -> Result<CircuitBuilder> {
         with_bsim4(anchor_builder(), path)
     }

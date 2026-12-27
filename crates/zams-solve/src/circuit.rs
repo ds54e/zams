@@ -688,16 +688,26 @@ fn assemble_linear<const CHARGE: bool>(
     dim: usize,
     entries: Vec<(Node, Node, f64)>,
 ) -> Result<Matrix> {
+    assemble_entries::<CHARGE>(dim, entries, std::iter::empty())
+}
+
+fn assemble_entries<const CHARGE: bool>(
+    dim: usize,
+    entries: Vec<(Node, Node, f64)>,
+    structural: impl Iterator<Item = (Node, Node, f64)>,
+) -> Result<Matrix> {
     let kind = if CHARGE { "capacitance" } else { "conductance" };
     // CSC of the transpose gives Matrix its sorted rows. Only capacitance
     // uses compensation. Conductance must match successive Matrix::add.
     let triplets = entries
         .into_iter()
-        .filter_map(|(i, j, v)| {
+        .map(|term| (term, false))
+        .chain(structural.map(|term| (term, true)))
+        .filter_map(|((i, j, v), keep_zero)| {
             if (i != GROUND && i.0 >= dim) || (j != GROUND && j.0 >= dim) || !v.is_finite() {
                 return Some(Err(error(invalid_matrix_entry(kind, i, j, v, dim))));
             }
-            (i != GROUND && j != GROUND && v != 0.).then_some(Ok((j.0, i.0, v)))
+            (i != GROUND && j != GROUND && (v != 0. || keep_zero)).then_some(Ok((j.0, i.0, v)))
         })
         .collect::<Result<Vec<_>>>()?;
     if triplets.is_empty() {
@@ -1382,7 +1392,7 @@ pub struct CircuitBuilder {
     // Optional DC operating bias of an otherwise time-varying source.
     source_bias: Vec<Option<f64>>,
     diode_charge_count: usize,
-    mutual_count: usize,
+    external_devices: Vec<usize>,
     windings: Vec<(Node, Node, f64)>,
     nport_origin: Option<(String, SourceLine)>,
     diodes: Vec<Diode>,
@@ -2139,8 +2149,8 @@ impl CircuitBuilder {
         Ok(branch)
     }
 
-    /// Bind a K card to two inductor branches. Keep the existing flux
-    /// callback and charge summation order for bit-exact transient replay.
+    /// Bind a K card to two winding currents. Validate all pairs before
+    /// adding the symmetric off-diagonal terms to the linear flux matrix.
     pub fn mutual_inductance(
         &mut self,
         name: &str,
@@ -2828,6 +2838,7 @@ impl CircuitBuilder {
     }
     pub fn device(&mut self, d: Box<dyn DeviceEval>) -> usize {
         // An external law can override damping independently of its Jacobian.
+        self.external_devices.push(self.devices.len());
         self.register_device(None, d.into(), true)
     }
     pub(crate) fn register_diode_charge(&mut self, charge: DiodeCharge) {
@@ -3140,6 +3151,12 @@ impl CircuitBuilder {
         self.assemble(Some(circuit))
     }
 
+    fn mutual_flux(windings: &[(Node, Node, f64)]) -> impl Iterator<Item = (Node, Node, f64)> + '_ {
+        windings
+            .iter()
+            .flat_map(|&(a, b, m)| [(a, b, -m), (b, a, -m)])
+    }
+
     // Subtract the oriented tree KVL from each parallel chord. The result
     // is d(phi_chord - sign*phi_tree)/dt = 0. Integrate once, preserving the
     // initial flux difference under UIC and using zero otherwise. For every
@@ -3163,19 +3180,16 @@ impl CircuitBuilder {
                 );
             }
         }
-        let mut flux = BTreeMap::<Node, Vec<(Node, f64)>>::new();
-        for (a, b, m) in std::mem::take(&mut self.windings) {
-            if loops.is_empty() {
-                self.device(Box::new(crate::device::Mutual([a, b], m)));
-                self.mutual_count += 1;
-            } else {
-                self.q.extend([(a, b, -m), (b, a, -m)]);
-            }
-        }
         if loops.is_empty() {
             return Ok(loops);
         }
-        for &(row, col, q) in &self.q {
+        let mut flux = BTreeMap::<Node, Vec<(Node, f64)>>::new();
+        for (row, col, q) in self
+            .q
+            .iter()
+            .copied()
+            .chain(Self::mutual_flux(&self.windings))
+        {
             flux.entry(row).or_default().push((col, -q));
         }
         self.g.retain(|(row, ..)| !loops.contains_key(row));
@@ -3287,6 +3301,7 @@ impl CircuitBuilder {
         self.stamp_stiff_links();
         self.constrain_jumper_loops();
         let flux_loops = self.constrain_parallel_flux()?;
+        let coupled_windings = !self.windings.is_empty();
         // Integrated flux already fixes the current split on these chords.
         dc_chords.retain(|row| !flux_loops.contains_key(row));
         self.ground_idle_thermal_ports();
@@ -3431,7 +3446,11 @@ impl CircuitBuilder {
             border: port_border.into_iter().collect(),
             num_workers: 1,
         });
-        let q = assemble_linear::<true>(dim, self.q)?;
+        // A declared K=0 still owns both slots when restamped through zero.
+        // Integrated chord equations already include their mutual flux.
+        let flux =
+            Self::mutual_flux(&self.windings).filter(|(row, ..)| !flux_loops.contains_key(row));
+        let q = assemble_entries::<true>(dim, self.q, flux)?;
         let mut pat = Matrix::frozen_pattern(dim, |i| q.row(i));
         let layouts = osdi::BoundLayout::collect(&self.arenas);
         let native = !layouts.is_empty();
@@ -3703,7 +3722,9 @@ impl CircuitBuilder {
                 .collect(),
             prediction_topology,
             dc_prediction: prediction_topology && osdi::predictable_models(&self.libraries.recipes),
-            passive_rlc: self.tlines.is_empty()
+            // The local ringing screen counts only diagonal magnetic energy.
+            passive_rlc: !coupled_windings
+                && self.tlines.is_empty()
                 && self.delay_taps.is_empty()
                 && self.channels.is_empty()
                 && self.controlled_sources == 0
@@ -3734,7 +3755,8 @@ impl CircuitBuilder {
                 .any(|a| a.module_flags() & zams_osdi::abi::MODULEFLAG_FINAL_STEP != 0),
             osdi_absdelay: self.arenas.iter().any(zams_osdi::OsdiArena::has_absdelay),
             diode_charge_count: self.diode_charge_count,
-            mutual_count: self.mutual_count,
+            external_devices: self.external_devices,
+            coupled_windings,
             only_diode_charges: self.devices.len() == self.diode_charge_count,
             pure_osdi_transient: osdi::pure_osdi_transient(&self.arenas, stateful),
             replayable_limiters: circuit_probe::replayable_limiters(&self.arenas),
@@ -3989,6 +4011,7 @@ impl CircuitBuilder {
             implicit_ptc: false,
             latch_scc: false,
             dc_block_local: true,
+            rail_rows: None,
             line_history,
             active_clamps: None,
             tight_initial_dc: false,
@@ -4276,7 +4299,8 @@ struct DeviceLaws {
     osdi_absdelay: bool,
     osdi_final_step: bool,
     diode_charge_count: usize,
-    mutual_count: usize,
+    external_devices: Vec<usize>,
+    coupled_windings: bool,
     only_diode_charges: bool,
     pure_osdi_transient: bool,
     replayable_limiters: bool,
@@ -4514,6 +4538,7 @@ pub struct Circuit {
     pub(crate) implicit_ptc: bool,
     pub(crate) latch_scc: bool,
     dc_block_local: bool,
+    pub(crate) rail_rows: Option<Arc<[usize]>>,
     adapter_mode: zams_api::AdapterMode,
     pub(crate) reduced_preset: Option<ReducedPreset>,
     modal_rc: Option<Arc<ModalReduction>>,
@@ -14587,9 +14612,8 @@ impl Circuit {
     }
     /// Whether a transient Jacobian depends only on the fixed G and C
     /// stamps and the integration coefficient. Independent source waveforms
-    /// (including PWL) change only the RHS. R/L/C and linear controlled
-    /// sources are already bound into G and C. Only the built-in K law
-    /// can contribute a device callback with a known fixed Jacobian.
+    /// (including PWL) change only the RHS. R/L/C/K and linear controlled
+    /// sources are already bound into G and C.
     pub fn is_purely_linear_for_lu_reuse(&self) -> bool {
         let c = &self.core;
         // Never infer constancy from a DeviceEval's nonlinear flags. Even
@@ -14598,7 +14622,7 @@ impl Circuit {
             && !c.traits.osdi
             && !c.has_behavioral_sources
             && !c.stateful
-            && c.devices.len() == c.mutual_count
+            && c.devices.is_empty()
             && c.diodes.is_empty()
             && c.diode_instances.is_empty()
             && c.bjts.is_empty()
@@ -15204,6 +15228,49 @@ impl Circuit {
             driven
         })[i]
     }
+    // On a stiff supply, the assembled diagonal times Vdd can cancel
+    // thousands of amps of off-diagonal terms down to a leakage current.
+    // After ordinary cutbacks fail, evaluate those algebraic rows in
+    // branch order, using the same voltage differences as unlimited KCL.
+    pub(crate) fn retry_rail_rows(&mut self) -> bool {
+        if self.rail_rows.is_some()
+            || !self.traits().osdi
+            || self.evolution.is_some()
+            || !self.core.shorts.is_empty()
+            || !self.core.devices.is_empty()
+            || !self.core.smooth.is_empty()
+        {
+            return false;
+        }
+        let mut rows = vec![false; self.core.init.len()];
+        for (law, _) in self.startup_voltage_sources() {
+            let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
+            if let Some((pin, _)) = circuit_components::grounded_rail(p, n) {
+                rows[pin.0] = !self.trap_storage(pin.0);
+            }
+        }
+        // Only rows completely determined by non-native flow can be
+        // rebuilt without disturbing the current limiter linearization.
+        for &i in self.core.layouts.iter().flat_map(|l| l.rows()) {
+            rows[i] = false;
+        }
+        let mut rails = Vec::new();
+        for &(p, n, _) in &self.core.resistors {
+            if p != GROUND && n != GROUND {
+                for pin in [p, n] {
+                    if std::mem::take(&mut rows[pin.0]) {
+                        rails.push(pin.0);
+                    }
+                }
+            }
+        }
+        if rails.is_empty() {
+            return false;
+        }
+        self.rail_rows = Some(rails.into());
+        true
+    }
+
     fn voltage_source_roundoff(&self, w: &Workspace, i: usize, y: &[f64]) -> Option<f64> {
         self.voltage_source_pins(i)?
             .into_iter()
@@ -15903,8 +15970,8 @@ impl Circuit {
             .map(crate::AnalyticWaveform::max_frequency)
             .fold(self.device_tone_frequency(), f64::max)
     }
-    // Mutual flux is a device charge on branch currents. It does not
-    // make the nodal capacitance nonlinear at a voltage source corner.
+    // Device flux on branch currents does not make the nodal
+    // capacitance nonlinear at a voltage source corner.
     pub(crate) fn nonlinear_nodal_charge(&self) -> bool {
         self.traits().osdi
             || (self.traits().nl_charge
@@ -18150,7 +18217,10 @@ impl Circuit {
         backend: &Backend,
         factors: &mut Option<Factorization>,
     ) -> std::result::Result<(Vec<f64>, StageReport), StageFailure> {
-        if self.reduced_newton && !matches!(backend, Backend::Schur { .. }) {
+        if self.reduced_newton
+            && self.rail_rows.is_none()
+            && !matches!(backend, Backend::Schur { .. })
+        {
             if let Some(stage) = self.reduced_stage(t, guess, c, history)? {
                 *factors = None;
                 return Ok(stage);
@@ -18307,10 +18377,10 @@ impl Circuit {
             _ => backend,
         };
         let nonlinear = self.traits().nonlinear();
-        let (linear_key, mutual_key) = if auxiliary {
-            (None, None)
+        let linear_key = if auxiliary {
+            None
         } else {
-            (w.prepare_linear_stage(self, eq, plan), w.sparse.mutual_key.take())
+            w.prepare_linear_stage(self, eq, plan)
         };
         // UIC source impulses replace nodal charge constraints with KVL
         // and any floating supernode totals. Recover finite branch currents
@@ -18388,6 +18458,7 @@ impl Circuit {
             Retry,
         }
         let can_modify = direct
+            && self.rail_rows.is_none()
             && self.drivers.is_empty()
             && matches!(eq, Equation::Transient(k, _) if k > 0. && k.is_finite())
             && w.floating.is_none()
@@ -18565,31 +18636,10 @@ impl Circuit {
                 };
                 // A chord replaces the residual but keeps the previous
                 // tangent. Either can require an unlimited defect check.
-                let mut reused_flux = false;
                 let inline_bypass = if !modified {
                     let before = bypass.then(|| w.native.as_ref().unwrap().tral_stats.latent_hits);
                     w.direct_csc = direct;
-                    // K cards use Newton corrections even though their flux
-                    // derivative is fixed. Preserve the delta arithmetic and
-                    // convergence checks, skipping just the CSC writes.
-                    let fixed_flux = iter == 0
-                        && direct
-                        && !self.condense
-                        && w.sparse.full_direct_solved
-                        && mutual_key
-                            .as_ref()
-                            .zip(linear_key.as_ref())
-                            .is_some_and(|(old, key)| old.matches(key))
-                        && w.same_constant_devices(self);
-                    if fixed_flux {
-                        w.stamp_sources(self, t, stamp);
-                        w.evaluate_devices(&self.core, t, x, w.workers, false)?;
-                        w.limited = w.stamp_direct::<false>(&self.core, t, x, stamp, None)?;
-                        reused_flux = !w.limited;
-                    }
-                    if !reused_flux {
-                        w.stamp_newton(self, t, x, stamp, arenas.as_deref_mut(), delta);
-                    }
+                    w.stamp_newton(self, t, x, stamp, arenas.as_deref_mut(), delta);
                     w.jacobian_displaced = w.used_probe_jacobian
                         && w.jacobian_cache
                             .as_ref()
@@ -18603,6 +18653,13 @@ impl Circuit {
                 let used_bypass = inline_bypass || w.used_probe_residual || w.jacobian_displaced;
                 if let Some(e) = w.native_error.take() {
                     return Err(e.into());
+                }
+                if let (Some(rows), Equation::Transient(_, history)) = (&self.rail_rows, eq) {
+                    let flow = &mut w.newton_scratch.flow;
+                    self.physical_flow_into(t, x, eq.perturb(), true, None, None, flow);
+                    for &i in rows.iter() {
+                        w.rhs[i] = history.get(i).copied().unwrap_or(0.) - flow.r[i];
+                    }
                 }
                 // A declined probe is restamped at x from the original
                 // limiter history. Read that stamp once, before an unlimited
@@ -18689,20 +18746,6 @@ impl Circuit {
                         Metrics::default(),
                     )),
                     (_, Some(solution)) => Ok(solution),
-                    (_, None) if reused_flux => {
-                        let Equation::Transient(k, _) = eq else { unreachable!() };
-                        let policy = eq.rank_policy(true, w.interior_full_newton, Some(iter));
-                        let mut y = w.newton_scratch.take_iterate();
-                        if let Some(result) = w.direct_solve(k, &mut y, policy) {
-                            result.map(|mut metrics| {
-                                metrics.reused_factor = true;
-                                (y, metrics)
-                            })
-                        } else {
-                            w.newton_scratch.recycle(y);
-                            w.solve_iteration(eq, plan, iter, true, self.sparse_lu_mode, factors)
-                        }
-                    }
                     (_, None) => {
                         // A singular trial invalidates the numeric factors.
                         // On rollback start a new pivot search, retaining the
@@ -18812,9 +18855,6 @@ impl Circuit {
                 }
                 if !modified {
                     metrics.assembly = assembly;
-                }
-                if reused_flux && metrics.reused_factor {
-                    w.sparse.linear_hits += 1;
                 }
                 metrics.reused_factor |= reused;
                 if metrics.rail_row_nnz == 0 {
@@ -19511,9 +19551,7 @@ impl Circuit {
             w.newton_scratch.limited_nr.total_refactors += w.lu_calls.1 - before_refactors;
         }
         if let (Some(key), Ok((_, metrics))) = (linear_key, &result) {
-            if nonlinear && direct && !self.condense && w.sparse.full_direct_solved {
-                w.sparse.mutual_key = Some(key);
-            } else if !nonlinear && !w.sparse.has_linear_stamp() && !metrics.sparse_fallback {
+            if !nonlinear && !w.sparse.has_linear_stamp() && !metrics.sparse_fallback {
                 w.remember_linear_stage(key, eq, self.linear_capacity);
             }
         }

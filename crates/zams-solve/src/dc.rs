@@ -1863,7 +1863,7 @@ impl Circuit {
                         let seed = search.pta(guess, 1e-10)?;
                         search.newton(&seed, terms)
                     }),
-                    7 => self.record_stage("implicit_ptc", || search.implicit_ptc(guess)),
+                    7 => self.record_stage("implicit_ptc", || search.implicit_ptc(guess, false)),
                     // Weakly conducting internal nodes may still need
                     // regularization. Start at the release end of the
                     // ladder to avoid overwhelming the latch feedback.
@@ -2074,7 +2074,7 @@ impl Circuit {
                     let recovery =
                         DcSearch::with_history(self, t, backend, terms, stop, history.clone());
                     let result = if stage == 7 {
-                        self.record_stage("implicit_ptc", || recovery.implicit_ptc(guess))
+                        self.record_stage("implicit_ptc", || recovery.implicit_ptc(guess, false))
                     } else {
                         self.record_stage("latch_scc", || recovery.latch_scc(guess))
                     };
@@ -2088,6 +2088,47 @@ impl Circuit {
                             return Ok(root);
                         }
                         _ => (),
+                    }
+                }
+                // The original search still owns the cold flag. Leave
+                // warm starts, swept biases and explicit recovery alone.
+                if !self.implicit_ptc
+                    && self.traits().osdi
+                    && search.terms.cold_init
+                    && terms.clean()
+                    && terms.swept.is_none()
+                    && terms.swept2.is_none()
+                    && matches!(terms.pass, DcPass::Standard)
+                {
+                    search.resume()?;
+                    // Even a stateless limiter can update prev_solve. Save
+                    // every arena here, after the existing lanes have failed.
+                    let recovery = DcSearch::with_history(
+                        self,
+                        t,
+                        backend,
+                        terms,
+                        stop,
+                        self.sweep_snapshot(),
+                    );
+                    let result = self.record_stage("implicit_ptc", || {
+                        let root = recovery.implicit_ptc(guess, true)?;
+                        recovery.resume()?;
+                        if !self.dc_balanced(t, &root, terms)? {
+                            return Err(error("implicit PTC failed the unshunted residual check"));
+                        }
+                        Ok(root)
+                    });
+                    recovery.resume()?;
+                    match result {
+                        Err(e) if is_fatal_osdi_error(&e) => return Err(e),
+                        Ok(root) => {
+                            let mut w = self.workspace.lock().unwrap();
+                            w.dc_stats.stage = 7;
+                            w.dc_stats.portfolio_index = None;
+                            return Ok(root);
+                        }
+                        _ => (), // Keep the original exhaustion diagnostic.
                     }
                 }
             }
@@ -2967,6 +3008,9 @@ impl<'a> DcSearch<'a> {
                 for &(col, v) in cap.row(i) {
                     j.add(i, col, v / h);
                 }
+                // Unlike the ordinary Gmin ladder, this moving shunt also
+                // covers private OSDI potentials (e.g. GP), never flow or
+                // temperature rows. It vanishes at a stationary bias.
                 if c.core.dc_voltage_rows.binary_search(&i).is_ok()
                     && c.core.representative(Node(i)) == Node(i)
                 {
@@ -3022,7 +3066,7 @@ impl<'a> DcSearch<'a> {
             && self.terms.swept2.is_none()
     }
 
-    fn implicit_ptc(&self, seed: &[f64]) -> Result<Vec<f64>> {
+    fn implicit_ptc(&self, seed: &[f64], require_rank: bool) -> Result<Vec<f64>> {
         let mut x = seed.to_vec();
         let mut q = self.circuit.charges_at(self.t, &x)?;
         let mut h = 1e-10;
@@ -3051,6 +3095,11 @@ impl<'a> DcSearch<'a> {
                     };
                     if let Some(root) = root {
                         let j = self.tangent(&root)?;
+                        // An automatic recovery must have full rank even
+                        // after the pseudo-time diagonal has been removed.
+                        if require_rank {
+                            crate::linear::check_live_rank(&j)?;
+                        }
                         if !self.stable_feedback(&j) {
                             return Err(error("unstable differential mode after PTC"));
                         }
@@ -3191,11 +3240,17 @@ impl<'a> DcSearch<'a> {
         local.clear();
         local.resize(x.len(), usize::MAX);
         seed.clone_into(trial);
+        let mut partial = false;
         for (id, block) in blocks.iter().enumerate() {
+            let mut plan = plan.as_mut().filter(|p| p.local(id));
             if let Some(plan) = &mut plan {
                 plan.sample(self, id, block, x, flow)?;
                 c.workspace.lock().unwrap().dc_stats.scc_local_blocks += 1;
+            } else if partial {
+                // A local trial leaves only its own residual rows live.
+                full_sample(x, flow)?;
             }
+            partial = plan.is_some();
             let mut cached: Option<Factorization> = None;
             check_stop(self.stop)?;
             for (k, &(_, j)) in block.iter().enumerate() {

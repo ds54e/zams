@@ -199,6 +199,7 @@ impl Circuit {
             self.transitions.clone_from(&inputs.transitions);
             self.norton_drives.clone_from(&inputs.norton_drives);
         }
+        self.rail_rows = None;
         self.active_clamps = None;
         self.source_limit = SourceLimit::Normal;
         self.trapped_flux.clear();

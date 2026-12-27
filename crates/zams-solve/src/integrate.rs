@@ -6606,12 +6606,16 @@ impl Simulator {
         }
         let prior_rejected = self.stats.rejected;
         let mut scratch = std::mem::take(&mut self.scratch);
+        let had_rail_rows = self.circuit.rail_rows.is_some();
         let mut result = self.step_locked(limit, next_break, report, &mut scratch);
         self.scratch = scratch;
         self.circuit.collect_limited_nr(&mut self.stats.limited_nr);
         self.circuit.native_exact_step(false);
         self.circuit.native_step_origin(None)?;
         if let Err(cause) = &mut result {
+            if !had_rail_rows {
+                self.circuit.rail_rows = None;
+            }
             self.circuit.clear_stage_tangent();
             self.circuit.restore_rejected_trial(&self.accepted.native)?;
             if self.stats.rejected > prior_rejected {
@@ -7078,6 +7082,7 @@ impl Simulator {
             largest: 0.,
             escaped: false,
         });
+        let first_end = end;
         'retry: for attempt in 0..128 {
             // Release any rejected device image before the next arena write.
             let rejected_image = scratch.endpoint.native.take().is_some();
@@ -7256,21 +7261,37 @@ impl Simulator {
                         && !retry_bias;
                     let retry_end =
                         self.time + self.config.retry_step(h * 0.25).max(self.config.min_step);
-                    if crate::circuit::is_fatal_osdi_error(&e.cause)
+                    // Retry the original interval only after the normal
+                    // Newton path would have returned a terminal error.
+                    let exhausted = !retry_bias
+                        && !retry_euler
+                        && (h <= self.config.min_step
+                            || retry_end <= self.time
+                            || retry_end >= end);
+                    let retry_rails = (exhausted || !self.config.adaptive)
+                        && attempt < 127
+                        // A few minimum steps can pass before the same
+                        // cancellation stalls the initial interval.
+                        && !self.config.uic
+                        && self.time < self.config.initial_step
+                        && !lte_rejected
+                        && matches!(&e.cause, crate::api::AmsError::ProtocolViolation(msg) if msg == "Newton iteration limit")
+                        && e.newton_time.is_some()
+                        && self.circuit.retry_rail_rows();
+                    if retry_rails {
+                        end = first_end;
+                        bracket = None;
+                        prediction = Prediction::Off;
+                    } else if crate::circuit::is_fatal_osdi_error(&e.cause)
                         || !self.config.adaptive
-                        || (!retry_bias
-                            && !retry_euler
-                            && (h <= self.config.min_step
-                                || retry_end <= self.time
-                                || retry_end >= end))
+                        || exhausted
                         || attempt == 127
                     {
                         return Err(self
                             .stats
                             .failures
                             .attach(&self.circuit, e.diagnose(&self.circuit)));
-                    }
-                    if retry_bias {
+                    } else if retry_bias {
                         prediction = Prediction::Off;
                     } else if retry_euler {
                         method = Method::Gear2;
