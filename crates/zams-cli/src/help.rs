@@ -278,6 +278,7 @@ fn can_stand_alone(command: &str, flag: &str) -> bool {
                 | "--verify-ngspice"
                 | "--live"
                 | "--no-prune"
+                | "--align"
                 | "--bins"
                 | "--tdnoise"
                 | "--comparator"

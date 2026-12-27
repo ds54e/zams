@@ -320,6 +320,7 @@ pub(crate) fn parse_flags_with_inputs(
                     | "--verify-ngspice"
                     | "--live"
                     | "--no-prune"
+                    | "--align"
                     | "--bins"
                     | "--tdnoise"
                     | "--comparator"

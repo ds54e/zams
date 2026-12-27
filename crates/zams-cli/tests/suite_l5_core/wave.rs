@@ -567,6 +567,259 @@ fn diff_extreme_opposite_values_can_have_finite_rms() {
     assert!(!run.status.success() && String::from_utf8_lossy(&run.stderr).contains("empty"));
 }
 
+impl Fixture {
+    fn diff_json(&self, args: &[&str], code: i32) -> json::Json {
+        let out = self.run(&[&["diff"][..], args, &["--format", "json"]].concat());
+        assert_eq!(out.status.code(), Some(code), "{args:?} {out:?}");
+        json::parse(std::str::from_utf8(&out.stdout).unwrap())
+    }
+
+    fn trace(&self, name: &str, samples: &[[f64; 2]]) {
+        let mut w = self.writer(name, &["time_s", "v(x)"]);
+        for row in samples {
+            w.row(row).unwrap();
+        }
+        w.finish().unwrap();
+    }
+}
+
+#[test]
+fn aligned_diff_on_accepted_rc_grids_discriminates_five_picoseconds() {
+    let f = Fixture::new();
+    let simulate = |name: &str, delay: u32, maxstep: u32, threads: &str| {
+        // The RC load controls adaptive stepping. Its PWL driver gives an
+        // exact independent edge time even on two different accepted grids.
+        let deck = format!(
+            "RC edge\nVdrive in 0 PWL(0 0 {delay}p 0 {}p 1 300p 1)\n\
+             R1 in out 1k\nC1 out 0 15f\n.tran 1p 300p 0 {maxstep}p\n\
+             .meas tran arrival WHEN v(in)=0.5 rise=1\n.end\n",
+            delay + 20
+        );
+        let netlist = format!("{name}.sp");
+        fs::write(f.0.join(&netlist), deck).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&f.0)
+            .args([
+                "sim",
+                "--netlist",
+                &netlist,
+                "--probe",
+                "v(in),v(out)",
+                "--wave-grid",
+                "accepted",
+                "--wave-out",
+                name,
+                "--threads",
+                threads,
+                "--json-out",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        let hit = report["runs"].array()[0]["measurements"]["arrival"].number();
+        assert!((hit - f64::from(delay + 10) * 1e-12).abs() < 1e-24);
+        hit
+    };
+    let original = simulate("a.zwf", 100, 7, "1");
+    assert_eq!(original, simulate("a4.zwf", 100, 7, "4"));
+    f.success(&["diff", "a.zwf", "a4.zwf"]);
+    simulate("b.zwf", 100, 11, "4");
+    let shifted = simulate("c.zwf", 105, 11, "4");
+    let strict = f.run(&["diff", "a.zwf", "b.zwf", "--probe", "v(in)"]);
+    assert_eq!(strict.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&strict.stderr).contains("time grids differ"));
+    let same = f.diff_json(&["a.zwf", "b.zwf", "--align", "--atol", "50u"], 0);
+    let load = &same["probes"].array()[1];
+    assert_eq!(load["probe"].string(), "v(out)");
+    assert!(load["max_abs_err"].number() < 50e-6);
+    assert!(load["rms_err"].number() < 10e-6);
+    let probe = &same["probes"].array()[0];
+    assert!(probe["aligned_points"].number() > 2.);
+    assert!(probe["max_abs_err"].number() < 1e-14);
+    assert!(probe["rms_err"].number() < 1e-14);
+    assert!(probe["crossing_delta_s"].number() < 1e-24);
+    for (tol, seconds, code) in [("10p", 1e-11, 0), ("1p", 1e-12, 1)] {
+        let result = f.diff_json(
+            &[
+                "a.zwf", "c.zwf", "--probe", "v(in)", "--align", "--ttol", tol, "--cross", "500m",
+            ],
+            code,
+        );
+        assert_eq!(result["ttol_s"].number(), seconds);
+        let load = f.diff_json(
+            &[
+                "a.zwf", "c.zwf", "--probe", "v(out)", "--ttol", tol, "--atol", "10u", "--cross",
+                "500m",
+            ],
+            code,
+        );
+        let load_edge = &load["probes"].array()[0];
+        assert!((load_edge["crossing_delta_s"].number() - 5e-12).abs() < 1e-15);
+        assert_eq!(load_edge["mismatches"].number() > 0., code == 1);
+        let edge = &result["probes"].array()[0];
+        let delta = edge["crossing_delta_s"].number();
+        assert_eq!(delta, shifted - original);
+        assert!((delta - 5e-12).abs() < 1e-24);
+        assert_eq!(edge["crossings_left"].number(), 1.);
+        assert_eq!(edge["crossings_right"].number(), 1.);
+        assert_eq!(
+            matches!(edge["timing_mismatch"], json::Json::True),
+            code == 1
+        );
+        assert_eq!(edge["mismatches"].number() > 0., code == 1);
+        if code == 0 {
+            assert_eq!(edge["max_abs_err"].number(), 0.);
+        } else {
+            assert!((edge["max_abs_err"].number() - 0.2).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn aligned_diff_interpolates_clipped_union_and_searches_continuous_windows() {
+    let f = Fixture::new();
+    f.trace("a", &[[0., 0.], [2., 2.], [4., 4.]]);
+    f.trace("b", &[[1., 1.], [3., 3.], [5., 5.]]);
+    for (lo, hi, n) in [("0", "5", 4.), ("1.5", "3.5", 4.), ("2.25", "2.75", 2.)] {
+        let report = f.diff_json(&["a", "b", "--align", "--start", lo, "--end", hi], 0);
+        let probe = &report["probes"].array()[0];
+        assert_eq!(probe["aligned_points"].number(), n);
+        assert_eq!(probe["max_abs_err"].number(), 0.);
+        assert_eq!(probe["crossing_delta_s"].number(), 0.);
+    }
+    // A flat top slides by one second. A match at an interpolated window
+    // cut must succeed even if there is no recorded sample there.
+    f.trace("c", &[[0., 0.], [1., 1.], [2., 2.], [5., 2.]]);
+    f.trace("d", &[[0., 0.], [1., 0.], [3., 2.], [5., 2.]]);
+    let csv = f.success(&["diff", "c", "d", "--ttol", "1"]);
+    assert_eq!(String::from_utf8(csv).unwrap(),
+        "probe,aligned_points,mismatches,max_abs_err,max_rel_err,rms_err,worst_time,ttol_s,crossings_left,crossings_right,crossing_delta_s,timing_mismatch\nv(x),5,0,0,0,0,,1,1,1,1,false\n");
+    let report = f.diff_json(&["c", "d", "--ttol", "0.5", "--atol", "2"], 1);
+    let probe = &report["probes"].array()[0];
+    assert_eq!(probe["mismatches"].number(), 0.);
+    assert!(matches!(probe["timing_mismatch"], json::Json::True));
+}
+
+#[test]
+fn aligned_diff_retains_amplitude_and_unmatched_edges_in_either_direction() {
+    let f = Fixture::new();
+    f.trace("a", &[[0., 0.], [1., 1.], [2., 0.]]);
+    f.trace("b", &[[0., 0.], [0.5, 0.], [1., 2.], [1.5, 0.], [2., 0.]]);
+    for (a, b) in [("a", "b"), ("b", "a")] {
+        let report = f.diff_json(&[a, b, "--align", "--ttol", "2", "--cross", "0.5"], 1);
+        let probe = &report["probes"].array()[0];
+        assert_eq!(probe["mismatches"].number(), 1.);
+        assert_eq!(probe["max_abs_err"].number(), 1.);
+        assert_eq!(probe["max_rel_err"].number(), 0.5);
+        assert_eq!(probe["rms_err"].number(), 0.2_f64.sqrt());
+        assert_eq!(probe["worst_time"].number(), 1.);
+        assert!(matches!(probe["timing_mismatch"], json::Json::False));
+        f.success(&[
+            "diff", a, b, "--ttol", "2", "--cross", "0.5", "--rtol", "0.5",
+        ]);
+    }
+    // The automatic level is 1 V. The first pulse only touches it. The
+    // second arrives twice, so amplitude tolerance alone cannot pass it.
+    let hit = f.diff_json(&["a", "b", "--ttol", "2", "--rtol", "0.5"], 1);
+    let probe = &hit["probes"].array()[0];
+    assert_eq!(probe["mismatches"].number(), 0.);
+    assert_eq!(probe["crossings_left"].number(), 1.);
+    assert_eq!(probe["crossings_right"].number(), 2.);
+    assert!(matches!(probe["timing_mismatch"], json::Json::True));
+    f.trace("flat", &[[0., 0.], [2., 0.]]);
+    let report = f.diff_json(&["flat", "a", "--ttol", "2", "--atol", "1"], 1);
+    let probe = &report["probes"].array()[0];
+    assert!(matches!(probe["crossing_delta_s"], json::Json::Null));
+    assert!(matches!(probe["timing_mismatch"], json::Json::True));
+    let report = f.diff_json(&["flat", "flat", "--align"], 0);
+    assert!(matches!(
+        report["probes"].array()[0]["crossing_delta_s"],
+        json::Json::Null
+    ));
+}
+
+#[test]
+fn aligned_diff_pairs_only_like_directions_within_the_selected_run() {
+    let f = Fixture::new();
+    for (name, sign) in [("a", 1.), ("b", -1.)] {
+        let mut w = f.writer(name, &["time_s", "v(x)"]);
+        for slope in [1., sign, -sign] {
+            w.start_run();
+            w.row(&[0., -slope]).unwrap();
+            w.row(&[1., slope]).unwrap();
+        }
+        w.finish().unwrap();
+    }
+    let report = f.diff_json(&["a", "b", "--ttol", "1"], 1);
+    let probe = &report["probes"].array()[0];
+    assert_eq!(probe["aligned_points"].number(), 6.);
+    assert_eq!(probe["mismatches"].number(), 0.);
+    assert_eq!(probe["crossings_left"].number(), 3.);
+    assert_eq!(probe["crossings_right"].number(), 3.);
+    assert!(matches!(probe["crossing_delta_s"], json::Json::Null));
+    assert!(matches!(probe["timing_mismatch"], json::Json::True));
+    let report = f.diff_json(&["a", "b", "--ttol", "0", "--run", "0"], 0);
+    let probe = &report["probes"].array()[0];
+    assert_eq!(probe["aligned_points"].number(), 2.);
+    assert_eq!(probe["crossing_delta_s"].number(), 0.);
+}
+
+#[test]
+fn find_meas_and_aligned_diff_share_an_underflowing_interpolation_weight() {
+    let f = Fixture::new();
+    // The true weight is about 1e-600, but the hit at 1e-300 is representable.
+    f.trace("a", &[[0., -1e-300], [1e300, 1e300]]);
+    f.trace("b", &[[0., -2e-300], [1e300, 1e300]]);
+    let time = |name| {
+        let find = f.success(&["find", name, "--probe", "v(x)", "--cross", "0"]);
+        let find = std::str::from_utf8(&find).unwrap().lines().nth(1).unwrap();
+        let time: f64 = find.split(',').nth(1).unwrap().parse().unwrap();
+        let meas = f.post(&["meas", name, "--meas", "tran edge when v(x)=0 rise=1"]);
+        assert_eq!(time, meas["measurements"]["edge"].number());
+        time
+    };
+    let (a, b) = (time("a"), time("b"));
+    assert!(a > 0. && b > a);
+    let report = f.diff_json(
+        &["a", "b", "--align", "--cross", "0", "--atol", "1e-290"],
+        0,
+    );
+    assert_eq!(
+        report["probes"].array()[0]["crossing_delta_s"].number(),
+        b - a
+    );
+}
+
+#[test]
+fn aligned_diff_rejects_bad_tolerance_time_support_and_nonfinite_data() {
+    let f = Fixture::new();
+    f.trace("ok", &[[0., 0.], [1., 1.]]);
+    for tol in ["-1p", "-1e-500", "NaN", "inf", "-inf", "1e308k", "10oops"] {
+        let out = f.run(&["diff", "ok", "ok", "--align", "--ttol", tol]);
+        assert_eq!(out.status.code(), Some(2), "{tol} {out:?}");
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--ttol"));
+    }
+    for (samples, diagnostic) in [
+        ([[0., 0.], [0., 1.]], "strictly increasing"),
+        ([[1., 0.], [2., 1.]], "overlap"),
+        ([[2., 0.], [3., 1.]], "overlap"),
+        ([[0., 0.], [1., f64::NAN]], "non-finite"),
+        ([[0., f64::INFINITY], [1., 1.]], "non-finite"),
+    ] {
+        f.trace("bad", &samples);
+        let out = f.run(&["diff", "ok", "bad", "--align", "--ttol", "10"]);
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(diagnostic),
+            "{out:?}"
+        );
+    }
+}
+
 #[path = "../../../zams-solve/tests/support/json.rs"]
 #[allow(dead_code)]
 mod json;
