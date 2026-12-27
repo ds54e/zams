@@ -4,6 +4,8 @@ use std::{fs, path::PathBuf, process::Command};
 
 #[path = "mc/high_sigma.rs"]
 mod high_sigma;
+#[path = "mc/sampling.rs"]
+mod sampling;
 
 struct Deck(PathBuf);
 

@@ -2,6 +2,7 @@ pub(super) mod cosim;
 mod high_sigma;
 #[cfg(test)]
 mod mfmc_tests;
+mod sampling;
 pub(super) mod scalar;
 pub(super) mod summary;
 use super::*;
@@ -16,6 +17,9 @@ use std::sync::{Mutex, OnceLock};
 use std::{fs::File, io::BufWriter, path::PathBuf};
 
 pub(super) fn check_budget(flags: &Flags, corners: usize) -> Result<()> {
+    if let Some(method) = sampling::Method::parse(flags).map_err(crate::usage_error)? {
+        return crate::limits::trials(corners, method.runs).map_err(crate::usage_error);
+    }
     if let Some(method) = flags.get("--method") {
         return high_sigma::validate(method, flags, corners).map_err(crate::usage_error);
     }
@@ -856,6 +860,10 @@ pub(super) fn run(
         {
             return Err(format!("MC --source {name} is also the .dc sweep axis").into());
         }
+    }
+    if let Some(method) = sampling::Method::parse(flags)? {
+        method.run(plan, point, flags, table, spool, &distribution)?;
+        return Ok(Vec::new());
     }
     if let Some(method) = flags.get("--method") {
         high_sigma::run(method, plan, point, flags, table, spool, &distribution)?;

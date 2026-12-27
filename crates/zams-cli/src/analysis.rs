@@ -240,6 +240,19 @@ Optionally sample a source using --source, --mean and --sigma. The DC sweep axis
                        and sigma, curvatures and the MPP in independent standard-normal coordinates.
                        SORM needs no draws. Optional --runs N adds N draws per proposal for validation.
                        Both report total DC solves. Omit --method for ordinary Monte Carlo.
+  --method qmc|mlmc     Estimate one mean at OP, the final cold DC bias or the end of a transient.
+                       Select one --probe or a single .meas tran. Use Gaussian deck parameters,
+                       Spectre statistics or --source with positive --sigma. Any failed draw aborts.
+  --replicates R        QMC uses R independent scrambled Sobol nets (default 8, minimum 2).
+                       Split --runs N evenly, with a power of two >= 2 points per net.
+                       Reports replicate standard error, percentiles and variance reduction vs MC.
+                       One optional --spec adds a failure probability and its standard error.
+  --levels L            MLMC uses 2 to 6 levels (default 3). Each refinement divides the
+                       transient maximum step or DC Newton tolerances by four to the deck limits.
+  --pilot P             MLMC planning draws per level (default 8, minimum 4). --runs N budgets
+                       N nominal fine solves including calibration and pilot. Actual work varies.
+                       Reports level counts and variances, total SE, last correction and speedup.
+                       QMC and MLMC produce summary rows only and exclude transient noise.
   --raw-out FILE.raw    Write one SPICE3 plot per trial for one deck point (except cosim).
   --variation MODE      Spectre statistics to sample: all (default), process, or mismatch.
                        For SPICE Gaussian expressions, mismatch samples the keyed deck draws.
@@ -538,6 +551,9 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 "--sigma",
                 "--runs",
                 "--method",
+                "--replicates",
+                "--levels",
+                "--pilot",
                 "--noise-fmax",
                 "--noise-seed",
                 "--noise-flicker",

@@ -43,7 +43,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("rpc", "Serve stateful JSON-RPC 2.0 over stdio"),
     (
         "mc",
-        "Run seeded Monte Carlo trials or estimate rare failures with AIS or SORM",
+        "Run Monte Carlo trials, QMC or MLMC, or estimate rare failures with AIS or SORM",
     ),
     ("mismatch", "Estimate mismatch for dc, ac, tran, stb or hb"),
     (
