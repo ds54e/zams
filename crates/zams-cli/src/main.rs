@@ -1,3 +1,4 @@
+mod analog_fom;
 mod analysis;
 mod batch_plan;
 mod cards;
@@ -262,6 +263,7 @@ fn dispatch(args: Vec<String>) -> Result<()> {
     let mut args = args.into_iter();
     match args.next().as_deref() {
         Some("demo") => demo::run(args.as_slice()),
+        Some("fom") => analog_fom::run(args.as_slice()),
         Some("char") => characterize::run(args.as_slice()),
         Some("opt") => opt::run(args.as_slice(), outcome::stdout()),
         Some("delta") => delta::run(args.as_slice(), outcome::stdout()),
