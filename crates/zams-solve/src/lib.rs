@@ -41,6 +41,7 @@ mod circuit {
     pub mod noise_adjoint;
     pub mod settling_adjoint;
     pub mod pll_adjoint;
+    pub mod trannoise_adjoint;
 }
 mod complex;
 mod waveform;
