@@ -224,6 +224,97 @@ the verdict stays null above 17 µV. An absent timing basis has no comparison.
 The library helper `CpuRegimeGate::evaluate(gap_x, worst_rms_uv)` uses
 unrounded inputs in these units.
 
+### K7 RF and transient noise
+
+The three PDK-free suites are opt-in. Each accepts the same comma-separated
+`--mesh-tiers` as `pex_mesh`, defaulting to `smoke`. The library exports
+`k7::coupled(tier)`, `k7::lna(tier)` and `k7::trannoise(tier, noise)`.
+Use `pex_mesh::Tier` and `k7::Noise`. All three generators stitch three
+metal layers with staggered vias, ground capacitances, lateral coupling
+and vertical coupling across the dielectric.
+
+| Tier | Sections per RF track | K7a resistors | K7b resistors | K7c resistors | K7c MOS1 devices |
+|---|---:|---:|---:|---:|---:|
+| smoke | 4 | 34 | 36 | 71 | 8 |
+| schematic | 16 | 118 | 120 | 547 | 24 |
+| medium | 128 | 902 | 904 | 3,697 | 64 |
+| large | 1,024 | 7,174 | 7,176 | 57,793 | 256 |
+
+From the repository root, use the bench binary built above and a matching
+Zams executable. The last command exercises the noiseless transient.
+
+```sh
+"$bench" --suite k7a --zams zams --threads 1,4 --runs 1
+"$bench" --suite k7b --zams zams --threads 1,4 --runs 1
+"$bench" --suite k7c --zams zams --threads 1,4 --runs 1 --profile
+```
+
+**K7a** drives four 50 Ω ports. P1/P2 and P3/P4 form the near and far
+pairs. The harness runs `sp --mixed-mode`, verifies differential transmission
+and coupling, and checks all 16 single-ended and 16 mixed-mode complex entries.
+**K7b** connects two 50 Ω ports through DC blocks to a biased NMOS cascode
+with a PMOS load. The final positional `1` on the `.sp` card enables noise
+in Zams 0.43.0. This release rejects both `noise=1` and `sp --noise`.
+The harness checks forward gain, NF, NFmin, Rn and complex Gamma_opt
+(SOpt). These exercise the covariance calculation. The CSV exposes the
+derived parameters and stability metrics, without the internal Cy matrix.
+
+The RF adapter requests `--start 10000000 --stop 20000000000 --points 200
+--scale log`. A standalone `.sp dec 60 10meg 21g` card also yields 200 points,
+ending near 20.73 GHz because DEC specifies points per decade. For identical
+endpoints use the adapter settings. The harness checks every frequency,
+column and finite binary64 value, including signed zeros, across workers
+and repeats. RF uses `sp-1t` as the default reference when available, then
+the first selected thread count. Transient presets, profiling and voltage
+budgets do not apply. RF accuracy records the grid and table width. Voltage
+and timing-error deltas are null.
+
+For a V13-1 comparison on an eight-thread host such as c8a.2xlarge, run the
+same suite, tier and worker counts on both binaries. Repeat with `k7b` and
+distinct report paths. Each report includes deck and executable SHA-256
+digests. K7 `output_sha256` hashes the checked row-major values as little-endian
+binary64, including frequency or time. Compare these hashes across versions
+separately from the within-run bit checks.
+
+```sh
+"$bench" --suite k7a --mesh-tiers large --threads 1,8 --runs 4 \
+  --zams "$BEFORE" --json k7a-before.json
+"$bench" --suite k7a --mesh-tiers large --threads 1,8 --runs 4 \
+  --zams "$AFTER" --baseline-json k7a-before.json --json k7a-after.json
+```
+
+**K7c** drives pairs of coupled traces with staggered CMOS inverter inputs
+on a distributed supply. The last receiver must fall through 0.6 V once in
+1 ns. In the first 80 ps the receiver swing must exceed 1 µV for a noisy
+run and stay at or below 1 µV for the noiseless run. The harness requires
+different traces across modes. Select `--k7c-modes noiseless,wiener,clocked` or any
+subset. The default is `noiseless`, with `cx` for native Zams.
+
+Zams 0.43.0 accepts the noiseless MOS1 deck in `sim`. Its CLI requires
+a noise clock for seeded runs and rejects MOS1 transient noise. Use the
+[external solver example](K7.md) to run all three modes with the same
+solver build. K7c appends `Noise::args()` after the usual `DECK OUTPUT THREADS`
+arguments for `--command`. It applies bit parity to every command case and
+repeat within each mode and tier. Keep the executable and settings fixed.
+Native profiled runs and the example also check the 16-hex-digit
+`trajectory_hash` over all accepted solver states and jumps. A missing
+or changed hash within a parity group fails the comparison.
+
+| Mode | Additional arguments | MOS1 model |
+|---|---|---|
+| noiseless | none | KF = 0 |
+| wiener | `--noise-seed 44` | KF = 0, unclocked SpiceTrap Wiener increments |
+| clocked | `--noise-seed 44 --noise-fmax 5e10 --noise-flicker` | KF = 1e-25, AF = 1, white and 1/f currents held for 10 ps |
+
+For the **V13-2 profile gate**, an instrumented solver can emit one
+`serial_resistor_draw_s=SECONDS` line on stderr for each noisy solve.
+Measure only serial resistor draws inside the reported solve phase. Include
+`solve_only_s=SECONDS` for a command or use native `--profile` startup timings.
+The JSON records the samples, the median of per-run percentages and
+`v13_2_gate`, true at or above 10%. Missing attribution leaves the gate null.
+The stock solver reports no separate resistor timer. Subtracting noiseless
+wall time would include other changes in stepping and device evaluation.
+
 ### Existing generated workloads
 
 | Workload | Crossing level | What the harness checks on every trace, including the reference |
@@ -247,7 +338,7 @@ the loaded corner opposite the pads. Reports give the worst drop from 1 V
 (`ir_drop_mv`) and maximum return voltage (`ground_bounce_mv`). Peak and RMS
 errors each take the worse of the two rails. Crossings use `v(out)`.
 
-All generated decks measure `v(out)`. Each trace must cover zero through the
+All generated transient decks measure `v(out)`. Each trace must cover zero through the
 specified stop time and stay between −0.1 V and 3.5 V throughout the run.
 The maximum sample gap is 8 ns for the mixer, 100 ns for
 the buck, 20 ps for 3D RC and PEX meshes, 30 ps for the power grid, 5 ps for the RF bus
@@ -381,7 +472,7 @@ All timed cases for a workload use the same deck. The harness passes arguments d
 and sets `LC_ALL=C` and `OMP_NUM_THREADS` for each child. Use trusted decks,
 binaries and model libraries.
 
-* `--zams EXE` runs `sim` with an explicit preset and thread count, selected
+* Outside K7a and K7b, `--zams EXE` runs `sim` with an explicit preset and thread count, selected
   voltage probes, `--wave-grid accepted` and binary `--raw-out`. Use
   `--osdi-override FILE` to pass a library via `--osdi FILE` to Zams only.
   `--profile` instruments **every measured Zams run**. Its five `startup_timings`
@@ -396,6 +487,7 @@ binaries and model libraries.
   thread overrides. Native output must contain only time and the requested
   signals. Remove additional saves such as `.save all`.
 * `--command gpu 8 ./run-gpu` calls `./run-gpu DECK OUTPUT 8` for each timing.
+  K7c appends the selected noise arguments.
   The two paths are absolute. The wrapper must launch a full simulation, wait
   for completion, write a fresh CSV or RAW file to OUTPUT and propagate failure.
   Include initialization, model load, transfers and export in the wrapper.
@@ -409,7 +501,7 @@ binaries and model libraries.
 
 ## Accuracy contract
 
-Use unquoted numeric CSV with a header such as `time_s,v(out),code`, or one
+For transients use unquoted numeric CSV with a header such as `time_s,v(out),code`, or one
 real SPICE3 transient RAW plot (ASCII Values or native-endian, point-major
 binary64 Binary). Time is in seconds (`time` or `time_s`) and voltage in volts.
 Signal lookup ignores ASCII case. All columns must be finite. Supply at least

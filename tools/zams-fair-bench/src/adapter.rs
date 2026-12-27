@@ -1,4 +1,5 @@
 use crate::{
+    k7::{Noise, POINTS, START_HZ, STOP_HZ},
     plan::{Adapter, Case, Plan},
     wave::Wave,
     Result, Workload,
@@ -80,6 +81,7 @@ pub(crate) struct Measurement {
     pub wave: Wave,
     pub wall_ns: u64,
     pub solve_only_s: Option<f64>,
+    pub resistor_draw_s: Option<f64>,
     pub profile: Option<Profile>,
 }
 
@@ -94,7 +96,7 @@ fn phase_seconds<'a>(lines: impl Iterator<Item = &'a str>, key: &str) -> Result<
     if !seconds.is_finite() || seconds < 0. || values.next().is_some() {
         return Err(format!("invalid or ambiguous {key} timing").into());
     }
-    Ok((seconds > 0.).then_some(seconds))
+    Ok(Some(seconds))
 }
 
 fn ngspice(
@@ -168,6 +170,25 @@ pub(crate) fn measure(plan: &Plan, case: &Case) -> Result<Measurement> {
     // Include ngspice's deck adaptation and the entire child through output and exit.
     let start = Instant::now();
     match &case.adapter {
+        Adapter::Zams(_) if plan.signals.workload.rf() => {
+            cmd.args(["sp", "--netlist"]).arg(&deck).args([
+                "--threads",
+                &threads,
+                "--format",
+                "csv",
+                "--start",
+                &START_HZ.to_string(),
+                "--stop",
+                &STOP_HZ.to_string(),
+                "--points",
+                &POINTS.to_string(),
+                "--scale",
+                "log",
+            ]);
+            if matches!(plan.signals.workload, Workload::K7a(_)) {
+                cmd.arg("--mixed-mode");
+            }
+        }
         Adapter::Zams(preset) => {
             cmd.args(["sim", "--netlist"])
                 .arg(&deck)
@@ -210,6 +231,9 @@ pub(crate) fn measure(plan: &Plan, case: &Case) -> Result<Measurement> {
             cmd.arg(&deck).arg(&output).arg(&threads);
         }
         Adapter::Import => return Err("imports have no wall time".into()),
+    }
+    if let Workload::K7c(_, noise) = plan.signals.workload {
+        cmd.args(noise.args());
     }
     let child = cmd
         .output()
@@ -277,16 +301,51 @@ pub(crate) fn measure(plan: &Plan, case: &Case) -> Result<Measurement> {
         None
     };
     let solve_only_s = match case.adapter {
-        Adapter::Zams(_) => profile
-            .map(|[_, _, _, _, solve_ns]| solve_ns as f64 / 1e9)
-            .filter(|s| *s > 0.),
+        Adapter::Zams(_) => profile.map(|[_, _, _, _, solve_ns]| solve_ns as f64 / 1e9),
         Adapter::Ngspice(..) => phase_seconds(log, "Transient analysis time =")?,
         Adapter::Command => phase_seconds(stderr.lines(), "solve_only_s=")?,
         Adapter::Import => unreachable!(),
+    }
+    .filter(|s| *s > 0.);
+    let resistor_draw_s = if matches!(
+        plan.signals.workload,
+        Workload::K7c(_, Noise::Clocked | Noise::Wiener)
+    ) {
+        let draw = phase_seconds(stderr.lines(), "serial_resistor_draw_s=")?;
+        if draw.is_some_and(|s| solve_only_s.is_none_or(|total| total < s)) {
+            return Err("serial resistor draw requires a covering solve time".into());
+        }
+        draw
+    } else {
+        None
     };
-    let data = fs::read(output).map_err(|e| format!("reading fresh waveform: {e}"))?;
-    let wave = Wave::parse(&data, &plan.signals)?;
-    if case.adapter.native() && wave.input_columns != probes.len() + 1 {
+    let data = if plan.signals.workload.rf() {
+        child.stdout
+    } else {
+        fs::read(output).map_err(|e| format!("reading fresh waveform: {e}"))?
+    };
+    let mut wave = Wave::parse(&data, &plan.signals)?;
+    if matches!(plan.signals.workload, Workload::K7c(..)) {
+        for value in stderr
+            .split_whitespace()
+            .filter_map(|s| s.strip_prefix("trajectory_hash="))
+        {
+            if wave.trajectory_hash.is_some()
+                || value.len() != 16
+                || !value.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err("invalid or duplicate trajectory_hash".into());
+            }
+            wave.trajectory_hash = Some(u64::from_str_radix(value, 16)?);
+        }
+        if plan.profile && wave.trajectory_hash.is_none() {
+            return Err("missing profiled K7c trajectory_hash".into());
+        }
+    }
+    if !plan.signals.workload.rf()
+        && case.adapter.native()
+        && wave.input_columns != probes.len() + 1
+    {
         return Err(format!(
             "expected {} output columns, got {}. Check extra .save or .probe directives",
             probes.len() + 1,
@@ -298,6 +357,7 @@ pub(crate) fn measure(plan: &Plan, case: &Case) -> Result<Measurement> {
         wave,
         wall_ns,
         solve_only_s,
+        resistor_draw_s,
         profile,
     })
 }

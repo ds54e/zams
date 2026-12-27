@@ -1,7 +1,8 @@
-//! Paired transient benchmarks. A report exists only after every run passes.
+//! Paired transient and RF benchmarks. A report exists only after every run passes.
 
 mod adapter;
 mod cpu_regime;
+pub mod k7;
 mod metrics;
 pub mod pex_mesh;
 mod plan;
@@ -32,6 +33,9 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct Row {
     wall_ns: Vec<u64>,
     solve_only_s: Vec<Option<f64>>,
+    resistor_draw_s: Vec<Option<f64>>,
+    output_sha256: Option<String>,
+    trajectory_hash: Option<u64>,
     profiles: Vec<Profile>,
     ratios: Vec<f64>,
     accuracy: Accuracy,
@@ -87,7 +91,7 @@ impl<'a> Gate<'a> {
     fn check(&mut self, plan: &'a Plan, index: usize, wave: Wave) -> Result<Accuracy> {
         let case = &plan.cases[index];
         let wave = Rc::new(wave);
-        if case.adapter.native() {
+        if case.adapter.native() || matches!(plan.signals.workload, Workload::K7c(..)) {
             let (origin, baseline) = self
                 .by_mode
                 .entry(&case.adapter)
@@ -103,6 +107,11 @@ impl<'a> Gate<'a> {
             }
         }
         let golden = self.golden.as_ref().ok_or("missing golden waveform")?;
+        if plan.signals.workload.rf() {
+            // All RF cases share the same adapter. The bit check above covers
+            // the complete frequency table, including derived quantities.
+            return Ok(Accuracy::default());
+        }
         compare(
             self.tight_cx.as_ref().unwrap_or(golden),
             &wave,
@@ -129,6 +138,7 @@ impl Plan {
                 .iter()
                 .map(|&mesh| Signals::new(Workload::PexMesh(mesh))),
         );
+        jobs.extend(self.k7.iter().copied().map(Signals::new));
         jobs
     }
 
@@ -158,6 +168,7 @@ impl Plan {
             plan.cases[i].path = path.to_str().ok_or("invalid executable path")?.into();
         }
         let mut boards = Vec::new();
+        let mut noise_outputs = std::collections::BTreeSet::new();
         let mut deltas = Vec::new();
         for signals in workloads {
             let name = signals.workload.spec().0;
@@ -169,6 +180,17 @@ impl Plan {
                     format!("{name} FAIL: {e}").into()
                 }
             })?;
+            if let Workload::K7c(tier, _) = plan.signals.workload {
+                for (i, row) in rows.iter().enumerate() {
+                    if !noise_outputs.insert((tier.side(), i, row.output_sha256.clone())) {
+                        return Err(format!(
+                            "{name} FAIL: identical output across noise modes for {}",
+                            self.cases[i].name
+                        )
+                        .into());
+                    }
+                }
+            }
             if let Some(previous) = &baseline {
                 deltas.extend(previous.compare(self, name, &rows)?);
             }
@@ -254,10 +276,17 @@ impl Plan {
                 let row = &mut rows[i];
                 let context = |e| format!("{} run {}: {e}", case.name, row.wall_ns.len() + 1);
                 let measurement = adapter::measure(self, case).map_err(context)?;
+                if !self.k7.is_empty() && row.output_sha256.is_none() {
+                    row.output_sha256 = Some(measurement.wave.digest());
+                    row.trajectory_hash = measurement.wave.trajectory_hash;
+                }
                 let accuracy = gate.check(self, i, measurement.wave).map_err(context)?;
                 row.accuracy.include(accuracy);
                 row.wall_ns.push(measurement.wall_ns);
                 row.solve_only_s.push(measurement.solve_only_s);
+                if matches!(self.signals.workload, Workload::K7c(..)) {
+                    row.resistor_draw_s.push(measurement.resistor_draw_s);
+                }
                 row.profiles.extend(measurement.profile);
             }
             if let [a, b] = group[..] {

@@ -525,4 +525,6 @@ cat gold > "$2"
 
 mod baseline;
 mod commercial;
+#[cfg(unix)]
+mod k7;
 mod pre48;

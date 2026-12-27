@@ -78,7 +78,7 @@ impl<'a> Delta<'a> {
         })
     }
 
-    fn json(&self) -> String {
+    fn json(&self, rf: bool) -> String {
         let timed = |metric: fn(&Timing) -> f64| {
             optional(self.timing.as_ref().map(|t| metric(t).to_string()))
         };
@@ -89,8 +89,14 @@ impl<'a> Delta<'a> {
             ("current_median_ms", timed(|t| t.current_ms)),
             ("speedup_pct", timed(|t| t.speedup_pct)),
             ("regression_pct", timed(|t| t.regression_pct)),
-            ("max_abs_mv_delta", self.peak_mv.to_string()),
-            ("rms_mv_delta", self.rms_mv.to_string()),
+            (
+                "max_abs_mv_delta",
+                optional((!rf).then(|| self.peak_mv.to_string())),
+            ),
+            (
+                "rms_mv_delta",
+                optional((!rf).then(|| self.rms_mv.to_string())),
+            ),
             (
                 "max_crossing_ps_delta",
                 optional(self.crossing_ps.map(|v| v.to_string())),
@@ -116,9 +122,12 @@ impl Report<'_> {
             ),
             (
                 "max_accuracy_delta_mv",
-                self.max_accuracy_delta_mv().to_string(),
+                optional((!self.plan.rf()).then(|| self.max_accuracy_delta_mv().to_string())),
             ),
-            ("rows", array(self.deltas.iter().map(Delta::json))),
+            (
+                "rows",
+                array(self.deltas.iter().map(|d| d.json(self.plan.rf()))),
+            ),
         ])
     }
 }

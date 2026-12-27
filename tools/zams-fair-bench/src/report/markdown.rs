@@ -4,7 +4,8 @@ impl Report<'_> {
     pub fn markdown(&self) -> String {
         let p = self.plan;
         let reference = &p.cases[p.reference];
-        let mut out = format!("# Transient comparison\n\nReference **{} ({}T)**. {SCOPE} Thread counts are requested or declared.\n\n",
+        let analysis = if p.rf() { "RF" } else { "Transient" };
+        let mut out = format!("# {analysis} comparison\n\nReference **{} ({}T)**. {SCOPE} Thread counts are requested or declared.\n\n",
             reference.name, reference.threads);
         if p.profile {
             out.push_str("Zams wall times include profiling.\n\n");
@@ -13,7 +14,12 @@ impl Report<'_> {
             out.push_str("Imported waveforms are accuracy-only.\n\n");
         }
         writeln!(out, "Suite `{}`.\n", p.suite).unwrap();
-        out.push_str("Paired × is the median reference/candidate time ratio. Errors are worst across runs. RMS is time-weighted. Δ is the largest absolute crossing shift.\n\n");
+        out.push_str("Paired × is the median reference/candidate time ratio. ");
+        if p.rf() {
+            out.push_str("All 200 log-spaced frequencies from 10 MHz to 20 GHz and every result column must match bit for bit.\n\n");
+        } else {
+            out.push_str("Errors are worst across runs. RMS is time-weighted. Δ is the largest absolute crossing shift.\n\n");
+        }
         if let Some(mode) = &p.zams_sparse_lu_mode {
             writeln!(out, "- zams_sparse_lu_mode `{mode}`").unwrap();
         }
@@ -97,14 +103,18 @@ impl Report<'_> {
         if let Some(max) = self.plan.max_regression_pct {
             writeln!(out, "All timed rows passed the {max}% regression limit.").unwrap();
         }
-        writeln!(
-            out,
-            "Largest absolute change in peak error was {} mV.\n",
-            display_error(self.max_accuracy_delta_mv())
-        )
-        .unwrap();
-        out.push_str("| Workload | Case | A ms | B ms | Speedup % | Regression % | Δ max mV | Δ RMS mV | Δ max ps |\n\
+        if self.plan.rf() {
+            out.push_str("| Workload | Case | A ms | B ms | Speedup % | Regression % |\n|---|---|---:|---:|---:|---:|\n");
+        } else {
+            writeln!(
+                out,
+                "Largest absolute change in peak error was {} mV.\n",
+                display_error(self.max_accuracy_delta_mv())
+            )
+            .unwrap();
+            out.push_str("| Workload | Case | A ms | B ms | Speedup % | Regression % | Δ max mV | Δ RMS mV | Δ max ps |\n\
                       |---|---|---:|---:|---:|---:|---:|---:|---:|\n");
+        }
         for d in &self.deltas {
             let timing = d.timing.as_ref().map_or_else(
                 || "— | — | — | —".into(),
@@ -115,6 +125,10 @@ impl Report<'_> {
                     )
                 },
             );
+            if self.plan.rf() {
+                writeln!(out, "| {} | {} | {timing} |", d.workload, d.name).unwrap();
+                continue;
+            }
             writeln!(
                 out,
                 "| {} | {} | {timing} | {} | {} | {} |",
@@ -131,17 +145,22 @@ impl Report<'_> {
     fn table(&self, out: &mut String, signals: &Signals, rows: &[Row]) {
         let p = self.plan;
         let probe = signals.probe.replace('|', "\\|").replace('`', "&#96;");
-        writeln!(
-            out,
-            "Probe `{probe}` at {} V. Limits are {} mV peak, {} mV RMS and {} ps.\n",
-            signals.threshold,
-            p.limits.peak_mv,
-            p.limits.rms_mv,
-            p.limits.crossing_ps.unwrap_or_default()
-        )
-        .unwrap();
-        out.push_str("| Case | Threads | Runs | Median ms | IQR ms | Paired × | Max mV | RMS mV | Max Δ ps | Codes | Bit parity | Gate | solve_only_s | e2e_s |\n\
+        if p.rf() {
+            writeln!(out, "{probe}.\n").unwrap();
+            out.push_str("| Case | Threads | Runs | Median ms | IQR ms | Paired × | Bit parity | Gate |\n|---|---:|---:|---:|---:|---:|---|---|\n");
+        } else {
+            writeln!(
+                out,
+                "Probe `{probe}` at {} V. Limits are {} mV peak, {} mV RMS and {} ps.\n",
+                signals.threshold,
+                p.limits.peak_mv,
+                p.limits.rms_mv,
+                p.limits.crossing_ps.unwrap_or_default()
+            )
+            .unwrap();
+            out.push_str("| Case | Threads | Runs | Median ms | IQR ms | Paired × | Max mV | RMS mV | Max Δ ps | Codes | Bit parity | Gate | solve_only_s | e2e_s |\n\
                       |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---:|\n");
+        }
         for (case, row) in p.cases.iter().zip(rows) {
             let wall = row.wall().map_or_else(
                 || "— | —".into(),
@@ -152,6 +171,18 @@ impl Report<'_> {
                 .map_or_else(|| "—".into(), |s| format!("{:.3}", s.median));
             let a = row.accuracy;
             let gate = a.gate(&p.limits);
+            if p.rf() {
+                writeln!(
+                    out,
+                    "| {} | {} | {} | {wall} | {ratio} | {} | {gate} |",
+                    case.name,
+                    case.threads,
+                    row.wall_ns.len(),
+                    self.parity(case).as_deref().unwrap_or("—")
+                )
+                .unwrap();
+                continue;
+            }
             let ps = a.crossing_ps.map_or_else(|| "—".into(), display_error);
             let name = match case.adapter {
                 Adapter::Import => format!("{} (import)", case.name),
@@ -170,6 +201,23 @@ impl Report<'_> {
                 display_seconds(row.e2e_s())
             )
             .unwrap();
+        }
+        if let Workload::K7c(_, noise) = signals.workload {
+            if !noise.args().is_empty() {
+                writeln!(out, "\nNoise options `{}`. V13-2 requires serial resistor draws to take at least 10% of solve time.\n", noise.args().join(" ")).unwrap();
+                for (case, row) in p.cases.iter().zip(rows) {
+                    let result = row.draw_pct().map_or_else(
+                        || "unavailable".into(),
+                        |pct| {
+                            format!(
+                                "{pct:.3}% ({})",
+                                if pct >= 10. { "met" } else { "below threshold" }
+                            )
+                        },
+                    );
+                    writeln!(out, "- {} measured share {result}", case.name).unwrap();
+                }
+            }
         }
         if signals.workload == crate::Workload::Grid {
             out.push_str("\nPeak and RMS errors include both `v(out)` and `v(bounce)`.\n\n");

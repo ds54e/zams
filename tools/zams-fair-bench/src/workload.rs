@@ -1,4 +1,4 @@
-use crate::pex_mesh;
+use crate::{k7, k7::Noise, pex_mesh, pex_mesh::Tier};
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -13,6 +13,9 @@ pub(crate) enum Workload {
     PexMesh(pex_mesh::Mesh),
     Grid,
     RfBus,
+    K7a(Tier),
+    K7b(Tier),
+    K7c(Tier, Noise),
 }
 
 use Workload::*;
@@ -20,7 +23,23 @@ use Workload::*;
 pub(crate) const COMMERCIAL: [Workload; 5] = [Mesh, Sram, Buck, Mixer, Bus];
 pub(crate) const ENGINES: [Workload; 3] = [Pex, Grid, RfBus];
 
+// Keep workload keys static for the report and baseline maps.
+macro_rules! tier_id {
+    ($name:literal, $tier:expr) => {
+        match $tier {
+            Tier::Smoke => concat!($name, "_smoke"),
+            Tier::Schematic => concat!($name, "_schematic"),
+            Tier::Medium => concat!($name, "_medium"),
+            Tier::Large => concat!($name, "_large"),
+        }
+    };
+}
+
 impl Workload {
+    pub fn rf(self) -> bool {
+        matches!(self, K7a(_) | K7b(_))
+    }
+
     // Stable deck ID, crossing level (V), transient stop (s).
     pub fn spec(self) -> (&'static str, f64, f64) {
         match self {
@@ -34,6 +53,16 @@ impl Workload {
             PexMesh(mesh) => (mesh.tier.id(), 0.5, 2e-9),
             Grid => ("power_grid_emir_mesh", 0.98, 4e-9),
             RfBus => ("rf_coupled_rlc_bus", 0.5, 3e-9),
+            K7a(t) => (tier_id!("k7a", t), 0., 0.),
+            K7b(t) => (tier_id!("k7b", t), 0., 0.),
+            K7c(t, mode) => {
+                let id = match mode {
+                    Noise::Noiseless => tier_id!("k7c_noiseless", t),
+                    Noise::Wiener => tier_id!("k7c_wiener", t),
+                    Noise::Clocked => tier_id!("k7c_clocked", t),
+                };
+                (id, 0.6, 1e-9)
+            }
         }
     }
 
@@ -52,6 +81,9 @@ impl Workload {
         let step = match self {
             Core => unreachable!(),
             PexMesh(mesh) => return mesh.deck(),
+            K7a(t) => return k7::coupled(t),
+            K7b(t) => return k7::lna(t),
+            K7c(t, noise) => return k7::trannoise(t, noise),
             Mesh => {
                 s.push_str("Vdd src 0 1\nRfeed src n0 0.1\n");
                 for i in 0..1024 {

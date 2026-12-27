@@ -139,8 +139,13 @@ impl Sample {
         {
             return Err("adapter, mode or thread count mismatch".into());
         }
-        if row.string("probe")? != signals.probe || row.number("threshold_v")? != signals.threshold
-        {
+        let rf = signals.workload.rf();
+        let threshold = if rf {
+            Json::Null
+        } else {
+            Json::Number(signals.threshold)
+        };
+        if row.string("probe")? != signals.probe || row.get("threshold_v")? != &threshold {
             return Err("probe or threshold mismatch".into());
         }
         if let Some(hash) = &signals.deck_sha256 {
@@ -169,6 +174,33 @@ impl Sample {
             }
         };
         let accuracy = row.get("accuracy")?;
+        if rf {
+            if accuracy.number("frequencies")? != crate::k7::POINTS as f64
+                || accuracy.number("start_hz")? != crate::k7::START_HZ
+                || accuracy.number("stop_hz")? != crate::k7::STOP_HZ
+                || accuracy.string("scale")? != "log"
+                || accuracy.number("columns")?
+                    != crate::k7::rf_columns(signals.workload).len() as f64
+            {
+                return Err("SP grid or columns changed".into());
+            }
+            return Ok(Self {
+                median_ms,
+                peak_mv: 0.,
+                rms_mv: 0.,
+                crossing_ps: None,
+            });
+        }
+        if let crate::Workload::K7c(_, mode) = signals.workload {
+            let args = mode
+                .args()
+                .iter()
+                .map(|arg| Json::String(arg.to_string()))
+                .collect();
+            if row.get("noise_args")? != &Json::Array(args) {
+                return Err("transient noise settings changed".into());
+            }
+        }
         let error = |key| -> Result<f64> {
             let value = accuracy.number(key)?;
             if value < 0. {

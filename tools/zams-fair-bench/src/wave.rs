@@ -1,4 +1,4 @@
-//! One real transient. Parse all columns, even those outside the accuracy contract,
+//! One real transient or RF table. Parse all columns, even those outside the accuracy contract,
 //! so invalid samples cannot disappear during projection.
 
 use crate::{plan::Signals, Result};
@@ -7,13 +7,28 @@ use std::str;
 #[derive(Debug)]
 pub(crate) struct Wave {
     pub input_columns: usize,
-    // Row major in contract order. Time, probe, then grid return or digital signals.
+    pub trajectory_hash: Option<u64>,
+    // Row major in contract order. RF tables retain every numeric column.
     data: Vec<f64>,
     width: usize,
 }
 
 impl Wave {
+    fn new(input_columns: usize, width: usize) -> Self {
+        Self {
+            input_columns,
+            width,
+            data: vec![],
+            trajectory_hash: None,
+        }
+    }
+
     pub fn parse(bytes: &[u8], signals: &Signals) -> Result<Self> {
+        if signals.workload.rf() {
+            let wave = csv(str::from_utf8(bytes)?, signals)?;
+            crate::k7::check_rf(signals.workload, &wave)?;
+            return Ok(wave);
+        }
         let wave = if bytes.starts_with(b"Title:") {
             raw(bytes, signals)?
         } else {
@@ -49,21 +64,23 @@ impl Wave {
 
     #[cfg(test)]
     pub fn empty() -> Self {
-        Self {
-            input_columns: 2,
-            data: vec![],
-            width: 2,
-        }
+        Self::new(2, 2)
     }
 
     pub fn identical(&self, other: &Self) -> bool {
         self.width == other.width
+            && self.trajectory_hash == other.trajectory_hash
             && self.data.len() == other.data.len()
             && self
                 .data
                 .iter()
                 .zip(&other.data)
                 .all(|(a, b)| a.to_bits() == b.to_bits())
+    }
+
+    pub fn digest(&self) -> String {
+        let bytes: Vec<_> = self.data.iter().flat_map(|x| x.to_le_bytes()).collect();
+        crate::sha256::digest(&bytes)
     }
 }
 
@@ -74,6 +91,15 @@ struct Projection {
 
 impl Projection {
     fn new(names: &[&str], signals: &Signals) -> Result<Self> {
+        if signals.workload.rf() {
+            if names != crate::k7::rf_columns(signals.workload) {
+                return Err("missing or unexpected SP columns".into());
+            }
+            return Ok(Self {
+                columns: (0..names.len()).collect(),
+                wave: Wave::new(names.len(), names.len()),
+            });
+        }
         let mut index = std::collections::BTreeMap::new();
         for (i, name) in names.iter().enumerate() {
             let key = if name.eq_ignore_ascii_case("time_s") {
@@ -95,11 +121,7 @@ impl Projection {
             }
             columns.push(column);
         }
-        let wave = Wave {
-            input_columns: names.len(),
-            data: vec![],
-            width: columns.len(),
-        };
+        let wave = Wave::new(names.len(), columns.len());
         Ok(Self { columns, wave })
     }
 
