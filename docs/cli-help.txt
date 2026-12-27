@@ -1620,6 +1620,14 @@ For cold HB trim use study pss --engine hb --trim tcxo|vcxo|dco with --probe,
 --temp C[,C...] overrides SPICE temperature in Celsius (repeat or comma-separate).
 --set NAME=VALUE overrides a SPICE parameter. Repeat for other names.
 For sim, use comma-separated values to sweep, e.g. --temp -40,27,125 --set vdd=1.6,1.8.
+For a cold operating-point sweep use study sim --analysis op --probe 'v(out)'
+  [--worst max|min] [--prune [--source Vdd] [--prune-safety F]] [--json].
+  --prune selects OP and screens each named grid using a boundary adjoint
+  and conservative DC voltage intervals for grounded passive RC networks.
+  The first DC voltage source is the default. F pads the radius (>=1, default 1).
+  Every face, tie and unbounded point is solved. Smooth nonlinear decks run
+  exhaustively. Default worst is max. Use -o FILE.json for all point records.
+  --threads limits parallel points. Each cold solve uses one solver thread.
 For shooting pss, supply scalar overrides and use --vctrl for the voltage sweep. Remaining options
 are passed to the analysis. Results are grouped in the supplied corner order.
 Use {corner} in output paths. Each file must be distinct from all other
@@ -1675,6 +1683,14 @@ For cold HB trim use study pss --engine hb --trim tcxo|vcxo|dco with --probe,
 --temp C[,C...] overrides SPICE temperature in Celsius (repeat or comma-separate).
 --set NAME=VALUE overrides a SPICE parameter. Repeat for other names.
 For sim, use comma-separated values to sweep, e.g. --temp -40,27,125 --set vdd=1.6,1.8.
+For a cold operating-point sweep use study sim --analysis op --probe 'v(out)'
+  [--worst max|min] [--prune [--source Vdd] [--prune-safety F]] [--json].
+  --prune selects OP and screens each named grid using a boundary adjoint
+  and conservative DC voltage intervals for grounded passive RC networks.
+  The first DC voltage source is the default. F pads the radius (>=1, default 1).
+  Every face, tie and unbounded point is solved. Smooth nonlinear decks run
+  exhaustively. Default worst is max. Use -o FILE.json for all point records.
+  --threads limits parallel points. Each cold solve uses one solver thread.
 For shooting pss, supply scalar overrides and use --vctrl for the voltage sweep. Remaining options
 are passed to the analysis. Results are grouped in the supplied corner order.
 Use {corner} in output paths. Each file must be distinct from all other

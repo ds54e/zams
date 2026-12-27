@@ -243,6 +243,35 @@ zams mc --analysis dc --netlist divider.scs --probe 'v(out)' --runs 8 --seed 42 
 - For compatible `study sim` grids and seeded draws, workers share the execution tape and symbolic LU plan. Each point starts cold. Changes to circuit structure trigger a rebuild.
 - [`study center plan.json --json`](schemas.md#deck-driven-centering) adjusts bounded deck parameters and verifies each candidate against corner limits.
 
+### Worst operating point on a PVT grid
+
+For a static SPICE deck with parameters `proc` and `supply`, find the
+largest `v(out)` across all 27 points. Omit `--prune` for exhaustive cold
+operating points, or use `--worst min` for the smallest voltage.
+
+```sh
+zams study sim --analysis op --corner lot=divider.sp --probe 'v(out)' \
+  --set proc=0.98,1,1.02 --set supply=1,1.2,1.4 --temp 0,27,54 \
+  --prune --source Vdd --json -o grid.json
+```
+
+Each named deck has a separate grid. Zams solves every point at a minimum
+or maximum of any varying axis. The first such point supplies a DC adjoint
+for the selected independent voltage source (default first DC voltage
+source). For grounded RC networks with sufficient conductance to fixed
+rails, Kirchhoff's current law bounds the error of the voltage prediction
+at each interior point. `--prune-safety` scales the error radius by a
+finite factor of at least one. Ties, overlapping intervals and points
+without an enclosure, including nonlinear diode and MOS points, always
+receive cold solves. The guarantee covers the specified grid only.
+
+`summary.worst_corner` identifies the first winning point in input order.
+`summary.worst_value` comes from a solve. `summary.certified_bound` is the
+largest skipped upper endpoint for a maximum or the smallest skipped lower
+endpoint for a minimum. It is null when all points were solved. The complete
+file includes each point's coordinates, value and interval. A skipped point
+has `pruned: true` and a null value.
+
 ## Eye measurements and clock recovery
 
 Run `zams wave eye link.zwf --probe 'v(rx)' --ui 1e-9 --cdr pll` for a 1 ns unit interval (UI). See [waveform commands](cli.md#waveforms) for related measurements.
