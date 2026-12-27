@@ -54,6 +54,7 @@ mod pac;
 pub use pac::{HbPacPlan, HbPacStats};
 #[path = "hb/pnoise.rs"]
 mod pnoise;
+#[path = "hb/pnoise_adjoint.rs"] pub mod pnoise_adjoint;
 #[path = "hb/qp.rs"]
 mod qp;
 #[path = "hb/sensitivity.rs"]
