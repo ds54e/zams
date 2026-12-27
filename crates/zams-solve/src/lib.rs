@@ -113,6 +113,7 @@ mod names;
 pub use names::NameArena;
 pub mod sparse_lu;
 pub mod sprim_rlc;
+pub mod sram_adjoint;
 pub(crate) mod surrogate;
 pub mod thermal_adjoint;
 pub mod ticer;
