@@ -69,6 +69,7 @@ pub mod floquet;
 mod guard;
 pub mod high_sigma;
 pub mod high_sigma_ais;
+pub mod iip3_adjoint;
 mod integrate;
 mod interface;
 pub mod ldo_adjoint;
