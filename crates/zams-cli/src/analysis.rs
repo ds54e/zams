@@ -381,6 +381,8 @@ pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
   OSDI instance geometry and multipliers. Use --preset cx or ax for smooth circuits.",
             &[
                 "--probe",
+                "--compact",
+                "--param",
                 "--start",
                 "--stop",
                 "--points",
@@ -782,7 +784,11 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
             let invocation = crate::help::invocation(command);
             writeln!(out, "Usage: zams {invocation} --netlist FILE [OPTIONS]")?;
         }
-        writeln!(out, "{help}\n{COMMON_HELP}")?;
+        writeln!(out, "{help}")?;
+        if command == "sens" {
+            writeln!(out, "{}", crate::help::COMPACT_SENS_HELP)?;
+        }
+        writeln!(out, "{COMMON_HELP}")?;
         if command == "op" {
             writeln!(out,"  --info oppoint|captab  Write zams.info/1 JSON with device margins or terminal capacitances
   --headroom-min V     Flag margins below V (oppoint)
@@ -1056,7 +1062,10 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         && !["--spectrum", "--imd3", "--pac", "--pxf", "--sp"]
             .iter()
             .any(|k| flags.contains_key(*k));
-    let transient_sens = command == "sens" && sens::validate_flags(&flags)?;
+    let sens_analysis = (command == "sens")
+        .then(|| sens::validate_flags(&flags))
+        .transpose()?;
+    let transient_sens = sens_analysis == Some("tran");
     let mc_analysis = flags
         .get("--analysis")
         .filter(|_| command == "mc")
@@ -1082,8 +1091,8 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         "op" => Some("op"),
         "gm-id" => Some("dc"),
         "noise" if transient_noise => Some("tran"),
-        "sens" if transient_sens => Some("tran"),
-        "sens" | "acmatch" | "dcmatch" | "hbmatch" => Some(command),
+        "sens" => sens_analysis,
+        "acmatch" | "dcmatch" | "hbmatch" => Some(command),
         "tranmatch" | "four" | "fft" | "eye" => Some("tran"),
         "stbmatch" => Some("stb"),
         "envlp" => Some("envlp"),
