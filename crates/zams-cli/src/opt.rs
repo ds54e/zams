@@ -1096,7 +1096,11 @@ impl Problem {
         };
         let utopia = [0, 1].map(|i| a.objectives[i].min(b.objectives[i]));
         let nadir = [0, 1].map(|i| a.objectives[i].max(b.objectives[i]));
-        let ref_point = [0, 1].map(|i| nadir[i] + 0.1 * (nadir[i] - utopia[i]));
+        let spans = [0, 1].map(|i| nadir[i] - utopia[i]);
+        if spans.iter().any(|&s| !s.is_finite() || s <= 0.) {
+            return Err(Exit::Exec.error("invalid Pareto objective span"));
+        }
+        let ref_point = [0, 1].map(|i| nadir[i] + 0.1 * spans[i]);
         let config = ParetoConfig {
             workers,
             num_weights: weights,
@@ -1106,6 +1110,22 @@ impl Problem {
             ..Default::default()
         };
         let front = pareto_adjoint::optimize(initial, &bounds, &config, evaluate)?;
+        // Certify in the sweep's unit box and normalized objectives. Keep the
+        // original multipliers and tradeoff for the physical gradients below.
+        let unit_bounds = vec![[0., 1.]; bounds.len()];
+        let mut residuals = Vec::with_capacity(front.pareto_points);
+        for p in &front.points {
+            let [a, b] = [0, 1].map(|i| {
+                let mut gradient = self.scaled(&p.gradients[i]);
+                for g in &mut gradient {
+                    *g /= spans[i];
+                }
+                gradient
+            });
+            let kkt = pareto_adjoint::projected_kkt(&self.unit(&p.design), &unit_bounds, [&a, &b])?;
+            residuals.push(kkt.residual);
+        }
+        let max_kkt_residual = residuals.iter().copied().fold(0., f64::max);
         let endpoint_evals = 1 + extremes.total_spice_evals;
         let sweep_evals = front.total_spice_evals;
         let best = front
@@ -1138,10 +1158,10 @@ impl Problem {
             front.hypervolume,
             array(ref_point),
             array(spread),
-            front.max_kkt_residual
+            max_kkt_residual
         ));
         let mut rows = Vec::new();
-        for p in &front.points {
+        for (p, residual) in front.points.iter().zip(residuals) {
             let parameters = self.named(&p.design);
             // A vertical tangent has no finite slope. Keep alpha so the
             // direction remains available without emitting invalid JSON.
@@ -1158,7 +1178,7 @@ impl Problem {
                     array(p.gradients.iter().map(|g| self.named(g))),
                 ),
                 ("index", p.index.to_string()),
-                ("kkt_residual", p.kkt.residual.to_string()),
+                ("kkt_residual", residual.to_string()),
                 ("objectives", array(p.objectives)),
                 ("parameters", parameters.clone()),
                 ("tradeoff", slope),
@@ -1171,7 +1191,7 @@ impl Problem {
                 array(p.objectives),
                 array(p.weights),
                 p.kkt.tradeoff,
-                p.kkt.residual
+                residual
             ));
         }
         let initial_objectives = [0, 1].map(|i| start.objectives[i].value);
@@ -1180,10 +1200,7 @@ impl Problem {
             ("frontier".into(), array(rows)),
             ("hypervolume".into(), front.hypervolume.to_string()),
             ("initial_objectives".into(), array(initial_objectives)),
-            (
-                "max_kkt_residual".into(),
-                front.max_kkt_residual.to_string(),
-            ),
+            ("max_kkt_residual".into(), max_kkt_residual.to_string()),
             ("nadir".into(), array(nadir)),
             ("num_weights".into(), weights.to_string()),
             ("objectives".into(), array(best.objectives)),
@@ -1203,7 +1220,7 @@ impl Problem {
             circuit_evaluations: endpoint_evals + sweep_evals,
             // This is the box-projected first-order residual. Response
             // inequalities are checked for feasibility by the sweep.
-            converged: front.max_kkt_residual <= 1e-7,
+            converged: max_kkt_residual <= 1e-7,
             details,
         })
     }

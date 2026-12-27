@@ -982,6 +982,68 @@ fn pareto_replays_nondominated_power_voltage_frontier_and_dc_adjoints() {
     );
 }
 
+// With nearly opposing current gradients, the middle point still admits
+// descent at the iteration limit. Both endpoints hit box bounds.
+fn pareto_currents(unit: f64) -> Json {
+    let start = 20_000. / unit;
+    let range = format!("{}:{}", 10_000. / unit, 30_000. / unit);
+    let b = Case::new(&format!(
+        "* independent resistor currents
+.param x={start} y={start}
+Vx a 0 1
+Vy b 0 1
+Rx a 0 {{{unit}*x}}
+Ry b 0 {{{unit}*y}}
+.op
+.end
+"
+    ));
+    let (x, y) = (format!("x={range}"), format!("y={range}"));
+    let args = [
+        &PARETO_ARGS[..4],
+        &["--param", &x, "--param", &y],
+        &["--objective", "-i(vx)-i(vy);i(vx)+0.999*i(vy)"],
+        &["--weights", "3", "--budget", "264", "--json"],
+    ]
+    .concat();
+    parse(&b.run(&args, 0))
+}
+
+#[test]
+fn pareto_kkt_is_invariant_to_resistor_units() {
+    let certificate = |unit| {
+        let doc = pareto_currents(unit);
+        let s = &doc["summary"];
+        (
+            matches!(s["converged"], Json::True),
+            s["max_kkt_residual"].number(),
+        )
+    };
+    // A power of two keeps the reparameterization exact in binary64.
+    assert_eq!(certificate(1.), certificate(2_f64.powi(20)));
+}
+
+#[test]
+fn pareto_rejects_nonstationary_high_resistance_point() {
+    let doc = pareto_currents(1.);
+    let s = &doc["summary"];
+    let p = &s["frontier"].array()[1];
+    let [a, b] = [0, 1].map(|i| {
+        let span = s["nadir"].at(i) - s["utopia"].at(i);
+        ["x", "y"].map(|name| {
+            let g = p["gradients"].array()[i][name].number();
+            assert!(g.abs() < 1e-7);
+            g * 20_000. / span
+        })
+    });
+    // At this interior point the residual is the distance from zero to
+    // the line segment joining the two normalized gradients.
+    let distance = (a[0] * b[1] - a[1] * b[0]).abs() / (a[0] - b[0]).hypot(a[1] - b[1]);
+    assert!(distance > 1e-7 && (p["kkt_residual"].number() - distance).abs() < 1e-12);
+    assert_eq!(s["max_kkt_residual"].number(), p["kkt_residual"].number());
+    assert!(matches!(s["converged"], Json::False));
+}
+
 const EXTRACTED: &str = "* split resistor, series wiring and shunt load
 .param size=1.6
 Vdd rail 0 1.2
