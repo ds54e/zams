@@ -85,6 +85,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "Optimize SPICE parameters with adjoint gradients, WCD, minimax PVT, Pareto or multifidelity",
     ),
     ("check", "Check golden waveforms and determinism"),
+    (
+        "cert",
+        "Certify bit-exact transient repeatability across workers",
+    ),
     ("compat", "Check SPICE and Spectre dialect compatibility"),
     (
         "why",
