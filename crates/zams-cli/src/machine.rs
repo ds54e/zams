@@ -132,6 +132,7 @@ fn conflicts(args: &[String], skip: Option<usize>, reserved: impl Fn(&Path) -> b
                         | "--save-state"
                         | "--profile-phase0"
                         | "--touchstone"
+                        | "--lyrdb"
                         | "--wave-in"
                         | "--restart"
                         | "--restore"

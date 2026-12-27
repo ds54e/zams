@@ -1,5 +1,7 @@
 //! Paired parasitic counterfactuals. A solve is one complete metric
 //! evaluation, including any frequency grid or orbit refinement.
+pub(crate) mod budget;
+
 use super::{campaign, hb, lti, mc::scalar::ScalarRequest, DeckPlan, Flags, LoadedDeck, Result};
 use crate::{
     cards::Cards,

@@ -58,11 +58,25 @@ Inspect the circuit's structural pattern and ideal voltage laws at the observati
 Static inspection exits successfully after reporting its findings. A failed live solve exits nonzero.";
 
 pub(super) fn run(args: Vec<String>) -> Result<()> {
+    let pex = args.first().is_some_and(|s| s == "pex");
     if args.iter().any(|a| crate::help::is_help(a)) {
         writeln!(crate::outcome::stdout(), "{HELP}")?;
+        if pex {
+            writeln!(
+                crate::outcome::stdout(),
+                "{}",
+                crate::analysis::pex::budget::HELP
+            )?;
+        }
         return Ok(());
     }
-    if args.first().is_some_and(|s| s == "pex") {
+    if pex {
+        if args
+            .iter()
+            .any(|a| matches!(a.as_str(), "--budget" | "--lyrdb"))
+        {
+            return crate::analysis::pex::budget::run(args);
+        }
         if args
             .iter()
             .any(|a| matches!(a.as_str(), "--old-spef" | "--new-spef"))

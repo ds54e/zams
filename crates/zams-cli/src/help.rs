@@ -402,6 +402,9 @@ pub fn normalize(args: &mut Vec<String>) -> crate::Result<()> {
         .map(String::as_str)
         .peekable();
     let mut topic = vec![cmd.clone()];
+    if cmd == "why" && operands.next_if(|s| *s == "pex").is_some() {
+        topic.push("pex".into());
+    }
     if matches!(
         cmd.as_str(),
         "wave" | "pdk" | "study" | "mismatch" | "fork" | "fom"
@@ -446,6 +449,7 @@ fn can_stand_alone(command: &str, flag: &str) -> bool {
     matches!(
         (command, flag),
         ("rpc", "--stdio")
+            | ("why", "--budget")
             | ("check", "--osdi-audit" | "--dwr")
             | ("char", "--power" | "--lvf")
             | ("ac", "--recycle")

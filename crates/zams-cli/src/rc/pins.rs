@@ -19,7 +19,7 @@ pub(super) const MOS_TERMINALS: [&[&str]; 4] = [
     &["b", "bulk"],
 ];
 
-fn named_terminal(kind: u8, term: &str) -> Option<usize> {
+pub(super) fn named_terminal(kind: u8, term: &str) -> Option<usize> {
     let labels: &[&str] = match kind {
         b'm' | b'n' => return MOS_TERMINALS.iter().position(|names| names.contains(&term)),
         b'j' => &["d", "g", "s"],

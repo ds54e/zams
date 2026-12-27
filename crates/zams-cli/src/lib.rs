@@ -20,6 +20,7 @@ pub mod numeric;
 mod paths;
 pub mod pdk_cards;
 pub mod pdk_install;
+pub mod pex_budget;
 pub mod phase_counters;
 pub mod publish;
 pub mod rnm_check;

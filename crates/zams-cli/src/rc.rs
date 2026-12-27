@@ -1,5 +1,6 @@
 //! Streaming RC-only DSPF and IEEE SPEF import. Node names are interned
 //! once, including expanded SPEF name-map references.
+mod budget;
 #[cfg(test)]
 mod pex;
 mod pins;
@@ -1410,6 +1411,8 @@ fn dspf(s: &str, state: &mut DspfState, net: &mut Network, line: u64) -> Result<
             });
         } else if !state.ports.insert(id) {
             return Err(format!("duplicate DSPF port {name}").into());
+        } else if let Some(map) = &mut net.wires {
+            map.port_owners.push((id, map.owner.clone(), line));
         }
         if let Some(layout) = &mut net.dspf {
             let fields = fields.collect::<Vec<_>>().join(" ");
@@ -2374,6 +2377,9 @@ impl Spef {
                     }
                 } else if !self.port_connections.insert(node) {
                     return Err(format!("duplicate SPEF port connection {raw_pin}").into());
+                } else if let Some(map) = &mut net.wires {
+                    map.port_owners
+                        .push((node, self.owner.clone(), fields[0].1));
                 }
                 spef_direction(w.next())?;
                 if w.next().is_some() {

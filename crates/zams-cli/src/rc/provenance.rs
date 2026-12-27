@@ -35,6 +35,9 @@ pub(crate) struct WireMap {
     history: Vec<Arc<archive::Stage>>,
     pub file: String,
     pub records: Vec<ParasiticProvenance>,
+    // Original *P / *|P node, expanded net owner and source line, before
+    // alias folding can hide a mismatched port from the budget check.
+    pub(super) port_owners: Vec<(u32, String, u64)>,
     pub(super) coordinates: BTreeMap<u32, [f64; 2]>,
     pub reduction: Option<(Pullback, Vec<(u32, u32)>)>,
     pub(super) owner: String,
@@ -73,6 +76,7 @@ impl WireMap {
             history: Vec::new(),
             file: path.display().to_string(),
             records: Vec::new(),
+            port_owners: Vec::new(),
             coordinates: BTreeMap::new(),
             reduction: None,
             owner: String::new(),
