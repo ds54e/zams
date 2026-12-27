@@ -69,6 +69,9 @@ fn transient_request(flags: &Flags) -> Result<Option<Transient<'_>>> {
 // Validate before loading native libraries and select the deck's analysis domain.
 pub(super) fn validate_flags(flags: &Flags) -> Result<&'static str> {
     if let Some(request) = compact::Request::parse(flags)? {
+        if flags.contains_key("--emit-ngspice") {
+            return Err("--emit-ngspice does not support --compact".into());
+        }
         return Ok(request.analysis());
     }
     let transient = transient_request(flags)?.is_some();

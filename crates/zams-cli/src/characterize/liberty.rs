@@ -787,7 +787,7 @@ pub(super) fn generate_with_options(
         text: header(s, &slews, &loads, mode),
         ..Default::default()
     };
-    let (extracted, wrapper) = super::extract::prepare(s).map_err(crate::outcome::input_source)?;
+    let (extracted, wrapper) = super::extract::prepare(s, mode)?;
     let inputs: Vec<Vec<_>> = extracted
         .iter()
         .map(|x| x.pins.iter().map(String::as_str).collect())

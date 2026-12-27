@@ -62,8 +62,8 @@ Single-analysis commands accept a positive integer in an ngspice `.control` line
 | Linearize and drive | `ac` (`--xf`, `--pz`), `noise`, `stb`, `rf`, `pss` (`--pac`, `--pnoise`), `hb`, `sp` | [Analyses](analyses.md) |
 | Measure a fixed-clock eye on a deck | `eye` | [Eye measurements](analyses.md#eye-measurements-and-clock-recovery) |
 | Rank oscillator parameters | `osc` (`--sens`) | [Frequency adjoint and white phase noise](oscillators.md#oscillator-frequency-sensitivities) |
-| Characterize cells | `char` | [Liberty and IBIS](analyses.md#cell-characterization) |
-| Check PDN wires | `emir` | [EM and IR drop](analyses.md#em-and-ir-drop) |
+| Characterize cells | `char` (`--lvf`, `--lvf-mc`, `--power`) | [Liberty and IBIS](analyses.md#cell-characterization) |
+| Check PDN wires | `emir` (`--pdn-solver`, `--sens`, `--thermal-sens`) | [EM and IR drop](analyses.md#em-and-ir-drop) |
 | Rank converter and aging sensitivities | `pmic --sens`, `aging --sens` | [Switching power](pmic.md#converter-sensitivities) and [MOS1 aging](reliability.md#mos1-aging-sensitivities) |
 | Vary parameters | `sens`, `mc`, `mismatch dc/ac/tran/stb/hb`, `study sim/pss/mc` | [Variation and yield](analyses.md#variation-and-yield) |
 | Differentiate switched circuits | `swcap` (`--mode saltation` or `--mode swcap`) | Switch crossings and two-phase MOS1 charge transfer. See `zams swcap --help` for the supported topology. |
@@ -76,6 +76,8 @@ Single-analysis commands accept a positive integer in an ngspice `.control` line
 | Certify repeatability | `cert` | [Bit-exact transient replay](#certify-transient-repeatability) |
 | Process recordings | `wave` | [Offline queries](#waveforms) |
 | Manage models and RC | `pdk install/rollback/doctor/inspect/compile/check-bin/rc` | [Model inputs](pdk.md) |
+
+For rare-event yield checks, use `yield` or its alias `six-sigma`. Use `fork campaign` for alternative parameter values at a saved time, `fork tree` to branch at several times, or `fork zoom` to inspect a shorter interval. For model reduction, `rom` and `reduce` are aliases for `pdk rc` and accept `--method prima` or `--method pod-deim`.
 
 Select one slash-separated mode. Most analyses accept `--netlist FILE`. Quote probes such as `'v(out),i(Vin)'` to protect parentheses. Direct `zams circuit.sp` runs the deck analyses in order. Use `zams -b -r plots.raw circuit.sp` for batch output.
 
@@ -165,6 +167,44 @@ RPC
 
 Each reply is flushed before the next line is read. Notifications receive
 no reply. Close stdin to stop the server. See the [JSON contract](contract.md#versioned-json-schemas).
+
+## Worst operating point on a PVT grid
+
+For a static SPICE deck with parameters `proc` and `supply`, find the
+largest `v(out)` across all 27 points. Omit `--prune` for exhaustive cold
+operating points, or use `--worst min` for the smallest voltage.
+
+```sh
+zams study sim --analysis op --corner lot=divider.sp --probe 'v(out)' \
+  --set proc=0.98,1,1.02 --set supply=1,1.2,1.4 --temp 0,27,54 \
+  --prune --source Vdd --json -o grid.json
+```
+
+Each named deck has a separate grid. With `--prune`, Zams solves every
+point at a minimum or maximum of any varying axis. The first such point
+supplies a DC adjoint for the selected independent voltage source (default
+first DC voltage source). The source can stay fixed while other parameters
+or temperature vary. Both OP modes require static built-in SPICE devices.
+They reject OSDI and switch decks.
+
+For grounded RC networks with sufficient conductance to fixed rails,
+Kirchhoff's current law bounds the voltage prediction error at each
+interior point. The bound includes `rshunt` conductance. Junction `gmin`
+adds no conductance to this passive network. `--prune-safety` scales the
+error radius by a finite factor of at least one.
+
+Zams solves a point directly if it has a negative resistance, a diode or
+MOS device, an `.ic` or `.nodeset` hint, or a `reltol`, `abstol` or `vntol`
+above the solver default. Ties, overlapping intervals and other points
+without an enclosure also receive cold solves. The guarantee covers the
+specified grid only.
+
+`summary.worst_corner` identifies the first winning point in input order.
+`summary.worst_value` comes from a solve. `summary.certified_bound` is the
+largest skipped upper endpoint for a maximum or the smallest skipped lower
+endpoint for a minimum. It is null when all points were solved. The complete
+file includes each point's coordinates, value and interval. A skipped point
+has `pruned: true` and a null value.
 
 ## Presets and accuracy
 

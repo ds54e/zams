@@ -1003,7 +1003,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     } else if command == "noise" && flags.contains_key("--rs") {
         return Err("noise --rs requires --sens".into());
     } else if command == "sp" && flags.contains_key("--top-k") {
-        return Err("sp --top-k requires --sens".into());
+        return Err("unknown option --top-k for an sp sweep (ranking requires --sens)".into());
     }
     if flags.contains_key("--modal-cert")
         && (flags.contains_key("--top-k") || flags.contains_key("--group-by"))

@@ -2,6 +2,9 @@
 //! and compare each serialized number with independent transient statistics.
 #[path = "support/cold_cli.rs"]
 mod cold_cli;
+#[allow(dead_code)]
+#[path = "support/oracle.rs"]
+mod oracle;
 
 use cold_cli::Bench;
 use std::{collections::BTreeMap, fs, process::Command};
@@ -52,7 +55,7 @@ fn audited(
     slews: &[f64],
     loads: &[f64],
 ) -> (String, String) {
-    let sta = Command::new("sta").arg("-version").output().ok();
+    let sta = oracle::sta();
     let mut args = vec![
         "char",
         "--liberty",
@@ -69,7 +72,8 @@ fn audited(
         "--threads",
         workers,
     ];
-    if let Some(version) = &sta {
+    if let Some(program) = &sta {
+        let version = Command::new(program).arg("-version").output().unwrap();
         assert!(version.status.success());
         assert_eq!(String::from_utf8_lossy(&version.stdout).trim(), "3.1.0");
         args.push("--strict-external-check");
@@ -77,10 +81,13 @@ fn audited(
     let report = b.ok(&args);
     let lib = b.text("cell.lib");
     let payload = fields(fields(&report)["payload"]);
-    if sta.is_some() {
+    if let Some(program) = sta {
         // The CLI's strict validator runs read_liberty on these bytes, checks
         // the loaded library and cell count, and rejects warnings and errors.
-        assert_eq!(payload["external_check"], r#""sta""#);
+        assert_eq!(
+            payload["external_check"],
+            format!(r#""{}""#, program.display())
+        );
         println!("OpenSTA 3.1.0 read_liberty passed with {workers} worker(s)");
     } else {
         eprintln!("sta absent from PATH, skipping live OpenSTA assertion");
@@ -280,4 +287,63 @@ fn lvf_rejects_bad_covariance_and_never_publishes_a_failed_draw() {
     assert_eq!(lvf["valid_samples"], "0");
     assert_eq!(lvf["failed_samples"], "1");
     assert_eq!(b.text("cell.lib"), "prior");
+}
+
+#[test]
+fn lvf_and_power_use_each_corners_own_voltage_and_audit() {
+    let b = Bench::new();
+    fs::write(
+        b.0.join("cell.toml"),
+        r#"cell = "INV"
+slews_ps = [18]
+loads_ff = [5]
+settle_ps = 200
+[[corners]]
+name = "TT"
+vdd = 1.0
+temp_c = 27
+[[corners]]
+name = "FF"
+vdd = 1.1
+temp_c = 10
+"#,
+    )
+    .unwrap();
+    let text = b.ok(&[
+        "char",
+        "--liberty",
+        "cell.toml",
+        "--out",
+        "cell.lib",
+        "--lvf",
+        "--power",
+        "--power-unit",
+        "1uW",
+        "--format",
+        "json",
+    ]);
+    let payload = fields(fields(&text)["payload"]);
+    let corners = Json::new(payload["corners"], "corner reports")
+        .array(|j| {
+            let start = j.rest();
+            j.skip_value(16)?;
+            Ok(fields(&start[..start.len() - j.rest().len()]))
+        })
+        .unwrap();
+    assert_eq!(corners.len(), 2);
+    for (corner, (name, vdd)) in corners.iter().zip([("TT", 1.), ("FF", 1.1)]) {
+        let lib = b.text(&format!("cell.{name}.lib"));
+        assert_eq!(lib.matches("default_operating_conditions").count(), 1);
+        assert!(lib.contains(&format!("default_operating_conditions : {name};")));
+        assert!(lib.contains(&format!("nom_voltage : {vdd};")));
+        assert!(lib.contains(r#"leakage_power_unit : "1uW";"#));
+        assert_eq!(lib.matches("ocv_sigma_").count(), 8);
+        let audit = fields(corner["lvf"]);
+        assert_eq!(audit["points"].matches("delay_sigma_s").count(), 2);
+        let digest = zams_cli::pdk_install::sha256_bytes(lib.as_bytes());
+        assert_eq!(
+            corner["liberty_sha256"].trim_matches('"'),
+            zams_cli::pdk_install::hex(&digest)
+        );
+    }
 }

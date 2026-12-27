@@ -318,6 +318,7 @@ fn reject_invalid_axes_probes_and_modes_without_partial_output() {
         ["--probe", "v(out,out)"],
         ["--analysis", "dc"],
         ["--preset", "mx"],
+        ["--emit-ngspice", "."],
         ["--checkpoints", "0"],
     ] {
         reject(&["--compact", "osdi", "--osdi", "mos4.osdi", arg[0], arg[1]]);
@@ -327,6 +328,7 @@ fn reject_invalid_axes_probes_and_modes_without_partial_output() {
     b.deck(BANDGAP);
     for arg in [
         ["--param", "n.is,q2.bf"],
+        ["--emit-ngspice", "."],
         ["--probe", "v(bg,absent)"],
         ["--probe", "v(bg,)"],
         ["--analysis", "tran"],

@@ -1,7 +1,8 @@
+//! Exercise the public Liberty path including process selection and publication.
+#[allow(dead_code)]
 #[path = "support/oracle.rs"]
 mod oracle;
 
-//! Exercise the public Liberty path including process selection and publication.
 #[path = "../../zams-solve/tests/support/json.rs"]
 mod json;
 #[path = "support/test_dir.rs"]

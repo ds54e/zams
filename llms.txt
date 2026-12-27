@@ -44,7 +44,8 @@ Without a clone, resolve relative paths under https://raw.githubusercontent.com/
 
 ## Invocation rules
 
-- The [CLI](docs/cli.md#33-primary-commands) has 33 commands. Use [`cert` for transient repeatability](docs/cli.md#certify-transient-repeatability), `swcap` for switched-circuit adjoints and [`opt` for sizing, `delta` for transient edits and `rpc --stdio` for JSON-RPC sessions](docs/cli.md#sizing-edits-and-rpc).
+- The [CLI](docs/cli.md#33-primary-commands) has 33 primary commands. Use [`cert` for transient repeatability](docs/cli.md#certify-transient-repeatability), `swcap` for switched-circuit adjoints and [`opt` for sizing, `delta` for transient edits and `rpc --stdio` for JSON-RPC sessions](docs/cli.md#sizing-edits-and-rpc).
+- Use `yield` (alias `six-sigma`) for rare events and `fork campaign|tree|zoom` to branch from checkpoints. For RC reduction, `rom` and `reduce` are aliases for `pdk rc`.
 - Use [`fom` to rank parameter sensitivities for analog figures of merit](docs/cli.md#analog-figures-of-merit). Run `zams fom --help` for the five modes and their deck requirements.
 - `sens --design PARAM --analysis ac --source Vin --start 1meg` accepts the source name. Set the AC drive in the deck.
 - [Transient presets](docs/cli.md#presets-and-accuracy) by accuracy are `cx > ax > mx` (reference, timing, fast). Omitting `--preset` keeps device latency on where supported.

@@ -442,20 +442,21 @@ pub fn mode(command: &str, flag: &str) -> Option<&'static str> {
 
 // Help can skip switches and analysis modes with optional operands.
 fn can_stand_alone(command: &str, flag: &str) -> bool {
-    (command == "rpc" && flag == "--stdio")
-        || (command == "check" && flag == "--osdi-audit")
-        || (command == "char" && matches!(flag, "--power" | "--lvf"))
-        || (command == "ac" && flag == "--recycle")
-        || (command == "study" && flag == "--prune")
-        || (matches!(command, "pmic" | "aging") && flag == "--sens")
-        || matches!(
-            (command, flag),
-            ("sim" | "tran", "--dwr-audit") | ("check", "--dwr")
-        )
-        || (command == "osc" && flag == "--sens")
-        || (matches!(command, "sp" | "noise") && flag == "--sens")
-        || (command == "delta" && matches!(flag, "--sens" | "--pex-sens"))
-        || crate::sim::is_switch(flag)
+    matches!(
+        (command, flag),
+        ("rpc", "--stdio")
+            | ("check", "--osdi-audit" | "--dwr")
+            | ("char", "--power" | "--lvf")
+            | ("ac", "--recycle")
+            | ("study", "--prune")
+            | ("sim" | "tran", "--dwr-audit")
+            | ("pmic" | "aging" | "osc" | "sp" | "noise", "--sens")
+            | (
+                "emir",
+                "--sens" | "--thermal-sens" | "--self-heating" | "--thermal-audit"
+            )
+            | ("delta", "--sens" | "--pex-sens")
+    ) || crate::sim::is_switch(flag)
         || matches!(
             flag,
             "--collapse-shorts"

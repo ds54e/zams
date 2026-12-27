@@ -339,3 +339,27 @@ fn emir_sens_rejects_bad_options_and_unsupported_decks() {
         assert_eq!(parse(&text)["status"].string(), "ERROR");
     }
 }
+
+#[test]
+fn certified_pdn_and_sensitivities_share_the_dc_operating_point() {
+    let f = fixture("Supply\nVpad pad 0 1\nIload load 0 120m\nItap tap 0 10m\n.end\n");
+    let direct = adjoint(&f, &["--pdn-solver", "direct", "--self-heating"], 5);
+    for solver in ["amg", "ldlt"] {
+        let report = adjoint(&f, &["--pdn-solver", solver, "--self-heating"], 5);
+        let summary = &report["summary"];
+        assert_eq!(summary["pdn_solver"].string(), solver);
+        assert!(matches!(summary["certified"], Json::True));
+        for (metric, key) in [
+            ("ir_drop", "d_ir_drop_v_per_ohm"),
+            ("em", "d_i_peak_a_per_ohm"),
+            ("temperature", "d_t_max_k_per_ohm"),
+        ] {
+            for i in 0..R.len() {
+                close(
+                    row(&summary["sensitivities"][metric], i)[key].number(),
+                    row(&direct["summary"]["sensitivities"][metric], i)[key].number(),
+                );
+            }
+        }
+    }
+}

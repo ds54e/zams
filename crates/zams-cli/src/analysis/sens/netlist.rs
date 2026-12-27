@@ -3,11 +3,11 @@
 //! elaboration only. Each bias/frequency shares one solve across readouts.
 use super::{circuit, lti, Backend, Column, Flags, LoadedDeck, Node, Request, Result, Work};
 use crate::probe_core::Component;
-use zams_cli::crossing_contract::fraction;
 use std::collections::BTreeMap;
 use zams_cli::campaign::center::{
     MetricGradient, NetlistGradientProvider, NetlistGradients, NetlistPoint,
 };
+use zams_cli::crossing_contract::fraction;
 use zams_solve::{Circuit, Complex64, SensitivityPoint};
 
 pub(crate) struct DesignAdjoint;

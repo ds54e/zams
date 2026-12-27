@@ -1,7 +1,7 @@
 //! Static CMOS extraction from the same expanded devices used for timing.
 //! A bit in a u64 represents one complete primary-input assignment. Bit i
 //! of the assignment is the i-th input in the formal terminal list.
-use super::{spec::identifier, Result, Spec};
+use super::{power::PowerMode, spec::identifier, Result, Spec};
 use crate::{
     cards::{split, Cards, Include},
     deck::{apply_overrides, load_inputs, DeckPlan, LoadedDeck},
@@ -132,15 +132,32 @@ fn elaborate(cards: &Cards, s: &Spec) -> Result<LoadedDeck> {
     Ok(deck)
 }
 
+pub(super) fn prepare(s: &Spec, mode: PowerMode) -> Result<(Vec<Extracted>, Option<LoadedDeck>)> {
+    let (cells, wrapper) = select(s).map_err(crate::outcome::input_source)?;
+    // Elaborating the flat --power test bench is part of execution. Bare
+    // subcircuit extraction and corner selection are input validation.
+    let deck = wrapper
+        .map(|cards| elaborate(&cards, s))
+        .transpose()
+        .map_err(|error| {
+            if mode != PowerMode::Legacy && s.corner.is_none() {
+                crate::outcome::execution(error)
+            } else {
+                crate::outcome::input_source(error)
+            }
+        })?;
+    Ok((cells, deck))
+}
+
 // A legacy named cell with a top-level wrapper retains its pin contract.
 // A bare definition (including one named like a template) is always extracted.
-pub(super) fn prepare(s: &Spec) -> Result<(Vec<Extracted>, Option<LoadedDeck>)> {
+fn select(s: &Spec) -> Result<(Vec<Extracted>, Option<Cards>)> {
     if s.deck.is_none() {
         return Ok(Default::default());
     }
     let mut cards = cards(s)?;
     if s.subckts.is_empty() && !cards.spectre.is_empty() {
-        return Ok((vec![], Some(elaborate(&cards, s)?)));
+        return Ok((vec![], Some(cards)));
     }
     let mut roots = BTreeMap::new();
     let mut duplicates = BTreeSet::new();
@@ -169,7 +186,7 @@ pub(super) fn prepare(s: &Spec) -> Result<(Vec<Extracted>, Option<LoadedDeck>)> 
     if s.subckts.is_empty()
         && (wrapper || !roots.contains_key(&s.cells[0].name.to_ascii_lowercase()))
     {
-        return Ok((vec![], Some(elaborate(&cards, s)?)));
+        return Ok((vec![], Some(cards)));
     }
     let mut extracted = vec![];
     for name in s

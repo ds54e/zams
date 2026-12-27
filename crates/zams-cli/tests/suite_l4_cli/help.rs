@@ -377,3 +377,28 @@ fn malformed_corner_diagnostics_are_identical_at_both_thread_budgets() {
     assert_eq!(run("1"), expected);
     assert_eq!(run("20"), expected);
 }
+
+#[test]
+fn command_local_switches_preserve_help_and_grouped_modes() {
+    for (cmd, flags) in [
+        ("char", &["--lvf", "--power"][..]),
+        ("emir", &["--sens", "--self-heating"]),
+        ("emir", &["--thermal-sens"]),
+        ("delta", &["--pex-sens"]),
+        ("ac", &["--recycle"]),
+        ("hb", &["--imd3"]),
+        ("sp", &["--sens"]),
+        ("noise", &["--sens"]),
+        ("pmic", &["--sens"]),
+        ("aging", &["--sens"]),
+        ("osc", &["--sens"]),
+    ] {
+        let args = [&[cmd][..], flags, &["--help"]].concat();
+        assert_eq!(success(&args), success(&[cmd, "--help"]), "{args:?}");
+    }
+    for (cmd, alias) in [("yield", "six-sigma"), ("rom", "reduce")] {
+        assert_eq!(success(&[cmd, "--help"]), success(&[alias, "--help"]));
+    }
+    assert!(success(&["fork", "tree", "--help"]).contains("--branch"));
+    assert!(success(&["fom", "ldo", "--help"]).contains("--dropout"));
+}

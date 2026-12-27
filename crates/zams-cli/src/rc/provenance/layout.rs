@@ -314,7 +314,7 @@ dark I black O
         let mut reference = Network::load_wires(&path)?;
         let matrices = |network: &Network| -> Result<_> {
             let mut builder = zams_solve::CircuitBuilder::new();
-            network.stamp(&mut builder);
+            network.stamp(&mut builder)?;
             let circuit = builder.build()?;
             let (g, c) = circuit.jacobians(0., &circuit.initial())?;
             Ok([g, c].map(|matrix| {
