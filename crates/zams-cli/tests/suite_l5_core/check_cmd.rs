@@ -890,3 +890,214 @@ xb b cell delta={agauss(0,2,1)}
     let text = dir.check(&["scope", "redraw.sp"], 0);
     assert!(!text.contains("shadowed"), "{text}");
 }
+
+#[path = "../../../zams-osdi/tests/support/native.rs"]
+mod native;
+
+fn audit_mos() -> Fixture {
+    let dir = Fixture::new();
+    let source =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_mos4.c");
+    native::compile(&source, &dir.0.join("mos.osdi"), &[]);
+    dir.write(
+        "mos.sp",
+        "OSDI qualification
+.temp 99
+.model bin mos4
+.subckt cell d g
+M1 d g 0 0 bin rd=10 w={1u*(1+(temper-27)*0.001)} l=1u
+.ends
+X1 out in cell
+Rload out 0 10
+Vg in 0 0
+M2 out in 0 0 bin rd=0
+.end",
+    );
+    dir
+}
+
+#[test]
+fn osdi_audit_uses_bound_temperature_and_private_nodes_at_both_worker_counts() {
+    let dir = audit_mos();
+    let run = |threads| {
+        dir.check(
+            &[
+                "--osdi-audit",
+                "mos.sp",
+                "--instance",
+                "X1.M1",
+                "--osdi",
+                "mos.osdi",
+                "--threads",
+                threads,
+                "--json",
+            ],
+            0,
+        )
+    };
+    let first = run("1");
+    assert_eq!(
+        first,
+        run("4").replacen(r#""threads":4"#, r#""threads":1"#, 1)
+    );
+    let doc = json::parse(&first);
+    assert_eq!(doc["status"].string(), "PASS");
+    let summary = &doc["summary"];
+    assert_eq!(summary["instance"].string(), "x1.m1");
+    assert_eq!(summary["corner_count"].number(), 75.);
+    assert_eq!(summary["failed_corners"].number(), 0.);
+    assert_eq!(doc["checks"].array().len(), 75);
+    let temperatures = summary["temperatures"].array();
+    assert_eq!(temperatures.len(), 3);
+    for (t, temp) in temperatures.iter().zip([-40., 27., 125.]) {
+        assert_eq!(t["temp_c"].number(), temp);
+        assert_eq!(t["status"].string(), "PASS");
+        assert!(matches!(t["bit_exact"], Json::True));
+        assert_eq!(t["non_finite_count"].number(), 0.);
+        assert!(t["max_residual"].number() <= summary["residual_tol"].number());
+        let rows = t["corners"].array();
+        assert_eq!(rows.len(), 25);
+        let row = |name| rows.iter().find(|r| r["name"].string() == name).unwrap();
+        assert_eq!(row("cutoff")["vgs"].number(), 0.);
+        assert!(row("subthreshold")["vgs"].number() < 0.4);
+        assert!(row("linear")["vds"].number() < 0.1);
+        assert!(row("body_bias")["vbs"].number() < 0.);
+        assert!(row("reverse")["id_a"].number() < 0.);
+        let scale = 1. + (temp - 27.) * 0.001;
+        let sat = row("saturation");
+        assert_eq!(sat["vds"].number(), 1.2);
+        assert!((sat["id_a"].number() - 0.0032 * scale).abs() < 1e-12);
+        assert!((sat["gm"].number() - 0.008 * scale).abs() < 1e-12);
+        for c in rows {
+            assert_eq!(c["status"].string(), "PASS");
+            assert!(matches!(c["bit_exact"], Json::True));
+            for (analytic, fd) in [("gm", "fd_gm"), ("gds", "fd_gds"), ("gmb", "fd_gmb")] {
+                let (a, b) = (c[analytic].number(), c[fd].number());
+                assert!((a - b).abs() <= 1e-12 + 1e-3 * a.abs().max(b.abs()));
+            }
+        }
+    }
+    let text = dir.check(
+        &[
+            "--osdi-audit",
+            "--netlist",
+            "mos.sp",
+            "--osdi",
+            "mos.osdi",
+            "--instance",
+            "m2",
+            "--temps",
+            "-10,30,85",
+        ],
+        0,
+    );
+    for expected in [
+        "-10 C",
+        "30 C",
+        "85 C",
+        "PASS overall",
+        "max_jac_rel_err=",
+        "failed_corners=0",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+#[test]
+fn osdi_audit_rejects_temperature_spike_without_losing_other_corners() {
+    let dir = audit_mos();
+    dir.write(
+        "spike.sp",
+        "OSDI temperature spike
+pre_osdi mos.osdi
+.model bin mos4
+M1 d g 0 0 bin rd=0 w={temper==27 ? 2u : 1u} l=1u
+.end",
+    );
+    let report = dir.check(&["--osdi-audit", "spike.sp", "--json"], 1);
+    let doc = json::parse(&report);
+    assert_eq!(doc["status"].string(), "FAIL");
+    assert!(!report.contains("INCONCLUSIVE"));
+    let summary = &doc["summary"];
+    assert_eq!(summary["corner_count"].number(), 75.);
+    let temps = summary["temperatures"].array();
+    assert_eq!(temps[0]["status"].string(), "PASS");
+    assert_eq!(temps[1]["status"].string(), "FAIL");
+    assert_eq!(temps[2]["status"].string(), "PASS");
+    assert!(report.contains("non-monotone temperature shift"));
+    assert!(summary["failed_corners"].number() > 0.);
+    assert_eq!(
+        summary["failed_corners"].number(),
+        temps[1]["failed_corners"].number()
+    );
+}
+
+#[test]
+fn osdi_audit_fails_closed_for_invalid_or_missing_inputs() {
+    let dir = Fixture::new();
+    dir.write(
+        "mos.sp",
+        "native only\n.model n nmos level=1\nM1 d g 0 0 n\n.end",
+    );
+    for temps in [
+        "NaN,27,125",
+        "-40,27,inf",
+        "-273.15,27,125",
+        "-40,27",
+        "-40,-40,125",
+        "125,27,-40",
+        "-40,27,125,140",
+    ] {
+        dir.reject(&["--osdi-audit", "mos.sp", "--temps", temps, "--json"]);
+    }
+    dir.reject(&["--osdi-audit", "mos.sp", "--vdd", "NaN", "--json"]);
+    for flags in [&[][..], &["--osdi", "missing.osdi"][..]] {
+        let report = dir.check(&[&["--osdi-audit", "mos.sp", "--json"], flags].concat(), 1);
+        assert_eq!(json::parse(&report)["status"].string(), "FAIL");
+    }
+}
+
+#[test]
+fn osdi_audit_rejects_non_finite_model_charge_and_keeps_json_valid() {
+    let dir = Fixture::new();
+    let source = include_str!("../pdk/router_model.c")
+        .replace("HAS_CHARGE 0", "HAS_CHARGE 1")
+        .replace(
+            "i->op = g * v;",
+            "i->op = g * v; if (v > 1.1) i->q[0] = NAN;",
+        );
+    dir.write("bad_charge.c", &format!("#include <math.h>\n{source}"));
+    native::compile(
+        &dir.0.join("bad_charge.c"),
+        &dir.0.join("bad_charge.osdi"),
+        &[r#"-DMODEL_NAME="bad_charge""#],
+    );
+    dir.write(
+        "bad.sp",
+        "non-finite charge\n.model bin bad_charge\nM1 d g 0 0 bin\n.end",
+    );
+    let report = dir.check(
+        &[
+            "--osdi-audit",
+            "bad.sp",
+            "--osdi",
+            "bad_charge.osdi",
+            "--json",
+        ],
+        1,
+    );
+    let doc = json::parse(&report);
+    assert_eq!(doc["status"].string(), "FAIL");
+    let summary = &doc["summary"];
+    assert_eq!(summary["failed_corners"].number(), 42.);
+    // High Vds occurs at the eleven gate points and three body points.
+    // The failed DAE charge evaluation counts once per distinct sample.
+    assert_eq!(summary["non_finite_count"].number(), 3. * 14. * 7.);
+    for t in summary["temperatures"].array() {
+        let c = &t["corners"].array()[0];
+        assert_eq!(c["status"].string(), "FAIL");
+        assert_eq!(c["non_finite_count"].number(), 7.);
+        assert!(matches!(c["max_jac_rel_err"], Json::Null));
+        assert!(matches!(t["bit_exact"], Json::False));
+    }
+}
