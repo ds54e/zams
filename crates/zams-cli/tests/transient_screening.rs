@@ -182,6 +182,48 @@ fn normalized_rc_ranking_and_independent_fd() {
     assert_eq!(names, [r#""c2""#, r#""r2""#, r#""r1""#, r#""c1""#]);
 }
 
+fn transient_report(f: &Fixture, extra: &[&str]) -> Json {
+    let args = ["sens", "test.sp", "--analysis", "tran", "--format", "json"];
+    parse(&f.run(&[&args[..], extra].concat(), 0))
+}
+
+fn score(row: &Json) -> f64 {
+    (row.at(1) * row.at(2)).abs()
+}
+
+#[test]
+fn top_k_alone_only_reorders_transient_sensitivities() {
+    let f = Fixture::new(RC);
+    let plain = transient_report(&f, &[]);
+    let ranked = transient_report(&f, &["--top-k", "4"]);
+    let mut expected: Vec<_> = plain["rows"].array().iter().collect();
+    expected.sort_by(|a, b| score(b).total_cmp(&score(a)));
+    let rows = ranked["rows"].array();
+    assert_eq!((expected.len(), rows.len()), (4, 4));
+    for (before, after) in expected.into_iter().zip(rows) {
+        let name = before.array()[0].string();
+        assert_eq!(after.array()[0].string(), name);
+        assert_eq!(after.at(1), before.at(1), "{name}");
+        // The two adjoints accumulate the same terms in opposite orders.
+        for (a, b) in [(before.at(2), after.at(2)), (score(before), score(after))] {
+            assert!((a - b).abs() <= 1e-13 * a.abs(), "{name}: {a} vs {b}");
+        }
+    }
+}
+
+#[test]
+fn top_k_respects_the_checkpoint_budget() {
+    let f = Fixture::new(RC);
+    let report = transient_report(&f, &["--checkpoints", "4", "--top-k", "2"]);
+    assert_eq!(report["columns"].array()[3].string(), "checkpoints_used");
+    let rows = report["rows"].array();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        let peak_checkpoints = row.at(3);
+        assert!(peak_checkpoints > 0. && peak_checkpoints <= 4., "{row:?}");
+    }
+}
+
 #[test]
 fn top_k_without_export_keeps_fixed_switch_support() {
     let f = Fixture::new(
@@ -305,23 +347,8 @@ fn name_breaks_exact_ties_even_when_display_truncates() {
     let f = Fixture::new(
         "* divider\nVd in 0 1\nRz in out 1k\nRa out 0 1k\n.tran 20p 2n\n.sens v(out)\n.end",
     );
-    let ranked = parse(&f.run(
-        &[
-            "sens",
-            "test.sp",
-            "--analysis",
-            "tran",
-            "--checkpoints",
-            "4",
-            "--top-k",
-            "3",
-            "--format",
-            "json",
-        ],
-        0,
-    ));
+    let ranked = transient_report(&f, &["--checkpoints", "4", "--top-k", "3"]);
     let rows = ranked["rows"].array();
-    let score = |row: &Json| (row.at(1) * row.at(2)).abs();
     assert_eq!(score(&rows[1]).to_bits(), score(&rows[2]).to_bits());
     assert_eq!(rows[1].array()[0].string(), "ra");
     assert_eq!(rows[2].array()[0].string(), "rz");
@@ -415,6 +442,49 @@ fn export_requires_a_single_ended_voltage_and_no_sweep_or_ax() {
         rejected(&f, ".", &["--analysis", "tran", flag, value], 2, flag);
     }
     assert_eq!(fs::read_dir(&f.0).unwrap().count(), 1);
+}
+
+#[test]
+fn documented_non_sens_commands_accept_top_k() {
+    let ranked = |command: &str, deck: &str| {
+        let mut args: Vec<_> = command.split_whitespace().collect();
+        args.extend(["--netlist", "test.sp", "--format", "json", "--top-k", "1"]);
+        parse(&Fixture::new(deck).run(&args, 0))
+    };
+    let op = ranked("op --info captab", RC);
+    assert_eq!(op["summary"]["pairs"].array().len(), 1);
+
+    let mixer = "* two-port mixer
+P1 in 0 port=1
+P2 out 0 port=2
+Vlo lo 0 SIN(0 1 1meg)
+Bmix mid 0 V=v(in)*v(lo)
+R1 mid out 50
+.hb 1meg 2
+.end";
+    let divider = include_str!("schema_v1/divider.sp");
+    for (command, deck, points) in [
+        ("noise", include_str!("schema_v1/linear.sp"), 1),
+        ("hb --pnoise 100k --probe v(out)", mixer, 1),
+        (
+            "pss --pnoise --engine hb --frequency 100k --probe v(out)",
+            mixer,
+            1,
+        ),
+        (
+            "rf --nf ssb --engine hb --frequency 100k --ref-sideband -1",
+            mixer,
+            1,
+        ),
+        ("mismatch dc --probe v(out)", divider, 1),
+        ("mismatch ac", include_str!("../examples/acmatch.scs"), 3),
+        ("mismatch tran --probe v(out) --threshold .125", divider, 1),
+        ("mismatch stb", include_str!("schema_v1/feedback.sp"), 3),
+        ("mismatch hb", include_str!("../examples/hbmatch.scs"), 3),
+    ] {
+        let report = ranked(command, deck);
+        assert_eq!(report["rows"].array().len(), points, "{command}");
+    }
 }
 
 #[test]
