@@ -68,6 +68,7 @@ pub mod high_sigma;
 pub mod high_sigma_ais;
 mod integrate;
 mod interface;
+pub mod ldo_adjoint;
 pub mod linear;
 mod lumped;
 pub mod mfmc;
