@@ -21,8 +21,8 @@ use super::{
 use crate::{
     device::{shot_noise, thermal_noise, MeyerGate},
     error,
-    linear::{parallel, Backend, Csc, Matrix},
-    sparse_lu::{CscPattern, HelixLu},
+    linear::{parallel_jobs, Backend, Csc, Matrix},
+    sparse_lu::{CscPattern, HelixLu, Symbolic},
     Complex64 as Z, LocalStamp, Mos1, MosType, Result,
 };
 use std::{collections::BTreeMap, f64::consts::TAU, sync::Arc};
@@ -91,9 +91,14 @@ impl Circuit {
     /// Frequencies must be positive, finite and strictly increasing. A single
     /// spot has zero bandwidth and returns zero RMS and RMS derivatives.
     ///
-    /// Columns cover named R/C/L, controlled gains, DC drives, diode IS and
-    /// series resistance, and intrinsic MOS1 W/L, signed VTO, KP, lambda and
-    /// Meyer TOX where present. MOS1 values are at operating temperature.
+    /// Columns cover named R/C/L and mutual coupling, controlled-source gains,
+    /// constant voltage and current drives (`.dc`), and Shockley diode `.is`
+    /// and `.rs` (when present). Diode KF and AF are fixed coefficients of
+    /// the bias-dependent flicker noise.
+    ///
+    /// Intrinsic MOS1 columns are `.w`, `.l`, signed VTO (`.vth0`), `.kp`
+    /// and `.lambda` at operating temperature. A Meyer gate adds `.tox`,
+    /// including the change in KP when derived from mobility and TOX.
     /// The reference is a unit excitation independent of AC card magnitude
     /// and phase. Both the AC and DC derivatives use analytic device stamps.
     pub fn noise_adjoint(
@@ -126,7 +131,8 @@ impl Circuit {
             || !self.switches.is_empty()
             || !core.tlines.is_empty()
             || !core.delay_taps.is_empty()
-            || core.devices.len() != core.diode_charge_count + core.mos1_group.len() + gates
+            || core.devices.len()
+                != core.diode_charge_count + core.mos1_group.len() + gates + core.mutual_count
             || core.resistor_models.values().any(|m| m.kf != 0.)
             || core.diodes.iter().any(|d| d.breakdown.is_some())
         {
@@ -139,7 +145,7 @@ impl Circuit {
             let bias = c.operating_point(None, None, backend)?;
             let model = Model::new(c, &bias)?;
             let reference = model.reference(c, options.resistance, norton)?;
-            let ac = Admittance::new(c.ac_jacobians(0., &bias)?);
+            let ac = Admittance::new(c.ac_jacobians(0., &bias)?)?;
             let dc = c
                 .traits()
                 .nonlinear()
@@ -156,15 +162,8 @@ impl Circuit {
                     )
                 })
                 .transpose()?;
-            let mut points: Vec<_> = frequencies
-                .iter()
-                .map(|_| NoiseAdjointPoint::default())
-                .collect();
-            parallel(&mut points, options.workers, 1, |i, point| {
-                let hz = frequencies[i];
-                let lu = ac.factor(hz)?;
-                *point = model.spot(hz, &lu, dc.as_ref(), &selector, drive, reference)?;
-                Ok(())
+            let points = ac.sweep(frequencies, options.workers, |hz, lu| {
+                model.spot(hz, lu, dc.as_ref(), &selector, drive, reference)
             })?;
             let (vn_rms, d_vn_rms) = integrate(&points, options.quadrature)?;
             Ok(NoiseAdjoint {
@@ -181,7 +180,7 @@ impl Circuit {
 // solve the two complex columns in one pass. Its real transpose represents
 // Yᴴ. Freeze the pattern and the C slots once for the entire sweep.
 struct Admittance {
-    pattern: CscPattern,
+    plan: Arc<Symbolic>,
     values: Vec<f64>,
     reactive: Vec<(usize, f64)>,
 }
@@ -193,7 +192,7 @@ fn factor(pattern: &CscPattern, values: &[f64]) -> Result<HelixLu> {
 }
 
 impl Admittance {
-    fn new((g, c): (Matrix, Matrix)) -> Self {
+    fn new((g, c): (Matrix, Matrix)) -> Result<Self> {
         let n = g.dim();
         let (g, c) = (Csc::from(&g), Csc::from(&c));
         let mut col_ptr = vec![0];
@@ -219,23 +218,43 @@ impl Admittance {
                 col_ptr.push(values.len());
             }
         }
-        Self {
-            pattern: CscPattern {
+        Ok(Self {
+            plan: HelixLu::newton_plan(&CscPattern {
                 n: 2 * n,
                 col_ptr,
                 row_idx,
-            },
+            })?,
             values,
             reactive,
-        }
+        })
     }
 
-    fn factor(&self, hz: f64) -> Result<HelixLu> {
-        let mut values = self.values.clone();
-        for &(i, c) in &self.reactive {
-            values[i] = c * hz * TAU;
-        }
-        factor(&self.pattern, &values).map_err(|e| error(format!("noise at {hz} Hz: {e}")))
+    fn sweep(
+        &self,
+        frequencies: &[f64],
+        workers: usize,
+        spot: impl Fn(f64, &HelixLu) -> Result<NoiseAdjointPoint> + Sync,
+    ) -> Result<Vec<NoiseAdjointPoint>> {
+        let mut points = Vec::new();
+        points.resize_with(frequencies.len(), NoiseAdjointPoint::default);
+        let size = frequencies.len().div_ceil(workers);
+        let jobs = frequencies.chunks(size).zip(points.chunks_mut(size));
+        parallel_jobs(jobs, workers, |(grid, chunk)| {
+            // Share the symbolic schedule. Each worker owns the numeric
+            // storage and factors each frequency with independent pivoting.
+            let mut lu = HelixLu::from_newton_plan(self.plan.clone(), 1);
+            let mut values = self.values.clone();
+            for (&hz, point) in grid.iter().zip(chunk) {
+                for &(i, c) in &self.reactive {
+                    values[i] = c * hz * TAU;
+                }
+                lu.factor(&values)
+                    .map_err(|e| error(format!("noise at {hz} Hz: {e}")))?;
+                *point = spot(hz, &lu)?;
+            }
+            Ok(())
+        })?;
+        Ok(points)
     }
 }
 
@@ -351,6 +370,9 @@ impl<'a> Model<'a> {
             }
         }
         model.sources = c.noise_at_bias(bias, Some(&mut model.labels))?;
+        if model.labels.len() != model.sources.len() {
+            return Err(error("noise source and label counts differ"));
+        }
         for d in &c.core.diodes {
             let (v, current, g) = d.operating_point(bias);
             let pins = (d.p, d.n);
@@ -376,6 +398,11 @@ impl<'a> Model<'a> {
         let mut local = LocalStamp::default();
         for device in &c.core.devices {
             let dev = device.0.as_ref();
+            // Mutual flux is linear. Its L and K derivatives are already
+            // in hb_linear_partials and there is no bias curvature.
+            if dev.has_constant_jacobian() {
+                continue;
+            }
             let nodes = dev.nodes();
             let x = super::terminal_bias(dev, bias);
             if let &[p, n] = nodes {
@@ -404,15 +431,12 @@ impl<'a> Model<'a> {
         for (name, device) in devices {
             match device {
                 Device::Resistor(i, ..) | Device::DiodeSeries(i, _) => {
-                    let j = columns[name];
-                    // A KVL branch carries a voltage source proportional to R.
-                    // Ordinary current sources are proportional to 1/R.
-                    let sign = if c.core.resistor_branches.contains_key(i) {
-                        1.
-                    } else {
-                        -1.
-                    };
-                    model.thermal.push((*i, j, sign / model.parameters[j].1));
+                    model.add_thermal(
+                        &columns,
+                        name,
+                        *i,
+                        c.core.resistor_branches.contains_key(i),
+                    )?;
                 }
                 Device::Diode { index, cap } => {
                     // Without avalanche both the current and conductance
@@ -437,16 +461,23 @@ impl<'a> Model<'a> {
                         columns: BTreeMap::new(),
                         rows: rows(c, (mos.terminals[0], mos.terminals[2])),
                     };
-                    let mut add = |axis, nominal, stamp: &mut LocalStamp| {
+                    let mut add = |axis, nominal, channel_stamp: Option<&LocalStamp>| {
                         let j = model.parameters.len();
                         channel.columns.insert(axis, j);
                         model.parameters.push((format!("{name}.{axis}"), nominal));
-                        if axis != "tox" {
+                        if let Some(stamp) = channel_stamp {
                             model.local_stamp(c, Axis::Parameter(j), &mos.terminals, stamp);
                         }
-                        if let Some(gate) = gate {
-                            gate.partial(if axis == "vth0" { "vto" } else { axis }, bias, stamp);
-                            model.local_stamp(c, Axis::Parameter(j), &gate.nodes, stamp);
+                        if let Some(gate) = gate
+                            .as_ref()
+                            .filter(|_| matches!(axis, "w" | "l" | "vth0" | "tox"))
+                        {
+                            // The seven-node gate owns the entire TOX partial,
+                            // including dKP/dTOX when KP is derived from U0.
+                            let mut stamp = LocalStamp::default();
+                            let key = if axis == "vth0" { "vto" } else { axis };
+                            gate.partial(key, bias, &mut stamp);
+                            model.local_stamp(c, Axis::Parameter(j), &gate.nodes, &stamp);
                         }
                     };
                     for (axis, nominal, partial) in mos.geometry_partials() {
@@ -461,7 +492,7 @@ impl<'a> Model<'a> {
                             &mut Vec::new(),
                             &mut local,
                         );
-                        add(axis, nominal, &mut local);
+                        add(axis, nominal, Some(&local));
                     }
                     let vto = if mos.kind == MosType::Nmos {
                         mos.vth
@@ -470,10 +501,10 @@ impl<'a> Model<'a> {
                     };
                     for (axis, nominal) in [("vth0", vto), ("kp", mos.kp), ("lambda", mos.lambda)] {
                         mos.process_stamp(&x, axis, &mut local);
-                        add(axis, nominal, &mut local);
+                        add(axis, nominal, Some(&local));
                     }
                     if let Some(gate) = gate {
-                        add("tox", gate.oxide.tox, &mut local);
+                        add("tox", gate.oxide.tox, None);
                     }
                     model.channels.push(channel);
                 }
@@ -489,6 +520,31 @@ impl<'a> Model<'a> {
             }
         }
         Ok(model)
+    }
+
+    fn add_thermal(
+        &mut self,
+        columns: &BTreeMap<String, usize>,
+        name: &str,
+        i: usize,
+        kvl: bool,
+    ) -> Result<()> {
+        let j = columns
+            .get(name)
+            .copied()
+            .ok_or_else(|| error(format!("missing noise parameter column for {name}")))?;
+        // Validate the resistor prefix of noise_at_bias before using its
+        // indices for the unsorted powers at every frequency.
+        let label = self.labels.get(i).map(AsRef::as_ref);
+        if label != Some(name) {
+            return Err(error(format!(
+                "noise source label mismatch at index {i}: expected {name}, got {label:?}"
+            )));
+        }
+        // KVL voltage noise is proportional to R, KCL current noise to 1/R.
+        let sign = if kvl { 1. } else { -1. };
+        self.thermal.push((i, j, sign / self.parameters[j].1));
+        Ok(())
     }
 
     fn stamp(&mut self, axis: Axis, rows: Pair, control: Pair, g: f64, c: f64) {
@@ -572,7 +628,12 @@ impl<'a> Model<'a> {
         grad: &mut Gradient,
     ) -> Result<()> {
         for &(i, j, slope) in &self.thermal {
-            grad.direct[j] += slope * power[i].1;
+            let name = &self.parameters[j].0;
+            let (_, psd) = power
+                .get(i)
+                .filter(|(label, _)| label.as_ref() == name)
+                .ok_or_else(|| error(format!("missing or misplaced noise power for {name}")))?;
+            grad.direct[j] += slope * psd;
         }
         for d in &self.junctions {
             let weight = difference(h, d.rows).norm2();
@@ -782,7 +843,7 @@ fn integrate(points: &[NoiseAdjointPoint], rule: NoiseQuadrature) -> Result<(f64
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parse_netlist;
+    use crate::{parse_netlist, CircuitBuilder, Source};
 
     const N: usize = 16;
     const NAMES: [&str; N] = [
@@ -848,10 +909,9 @@ D1 drain 0 detector
     // Independent full re-elaboration and DC solve on each side. Only
     // noise_sweep supplies the two port spectra. Integrate their values
     // directly, without calling the derivative quadrature.
-    fn oracle(p: [f64; N]) -> Result<Measurements> {
-        let c = lna(p)?;
+    fn oracle(c: Circuit, source: &str, reference: f64) -> Result<Measurements> {
         let output = (c.node("out").unwrap(), GROUND);
-        let points = c.noise_sweep(&GRID, output, "vin", &BACKEND)?;
+        let points = c.noise_sweep(&GRID, output, source, &BACKEND)?;
         let mut variance = [0.; 3];
         for pair in points.windows(2) {
             let (f, g) = (pair[0].frequency_hz, pair[1].frequency_hz);
@@ -863,7 +923,6 @@ D1 drain 0 detector
             variance[1] += 0.5 * (g - f) * (a + b);
             variance[2] += 0.5 * span * (f * a + g * b);
         }
-        let reference = 4. * 1.380649e-23 * 300.15 * p[0];
         let spots = points
             .iter()
             .map(|pt| (pt.output_psd, 10. * (pt.input_psd / reference).log10()))
@@ -879,12 +938,22 @@ D1 drain 0 detector
         ((adjoint - expected) / expected).abs()
     }
 
-    #[test]
-    fn rebiased_lna_two_central_steps_and_frozen_bias_ablation() -> Result<()> {
-        let mut c = lna(NOMINAL)?;
+    const FOUR_KT: f64 = 4. * 1.380649e-23 * 300.15;
+
+    fn certify<const P: usize>(
+        names: [&str; P],
+        values: [f64; P],
+        build: impl Fn([f64; P]) -> Result<Circuit>,
+        options: NoiseAdjointOptions<'_>,
+        reference: impl Fn([f64; P]) -> f64,
+        frozen: Option<&NoiseAdjointPoint>,
+    ) -> Result<()> {
+        let c = build(values)?;
         let output = (c.node("out").unwrap(), GROUND);
-        let table = c.noise_adjoint(&GRID, output, OPTIONS, &BACKEND)?;
-        let nominal = oracle(NOMINAL)?;
+        let table = c.noise_adjoint(&GRID, output, options, &BACKEND)?;
+        assert_eq!(table.points.len(), GRID.len());
+        let measure = |p| oracle(build(p)?, options.source, reference(p));
+        let nominal = measure(values)?;
         let rms = [
             (table.vn_rms, table.d_vn_rms.clone()),
             integrate(&table.points, NoiseQuadrature::Trapezoid)?,
@@ -897,44 +966,42 @@ D1 drain 0 detector
             assert!(relative(pt.output_psd, psd) < 1e-11);
             assert!(relative(pt.nf_db, nf) < 1e-11);
         }
-        let bias = c.operating_point(None, None, &BACKEND)?;
-        let model = Model::new(&c, &bias)?;
-        let reference = model.reference(&c, OPTIONS.resistance, false)?;
-        let hz = GRID[2];
-        let frozen = model.spot(
-            hz,
-            &Admittance::new(c.ac_jacobians(0., &bias)?).factor(hz)?,
-            None,
-            &c.sens_output(output)?,
-            c.drive_rows("vin")?,
-            reference,
-        )?;
-        assert_eq!(table.parameters.len(), N);
+        assert_eq!(table.parameters.len(), P, "{:?}", table.parameters);
         let mut worst = 0_f64;
-        for (i, name) in NAMES.iter().enumerate() {
+        for (i, name) in names.iter().enumerate() {
             let j = table
                 .parameters
                 .iter()
                 .position(|(key, _)| key == name)
                 .unwrap();
-            assert!(relative(table.parameters[j].1, NOMINAL[i]) < 1e-13);
+            assert!(relative(table.parameters[j].1, values[i]) < 1e-13);
+            let compare = |actual, expected| {
+                if name.ends_with(".dc") && !c.traits().nonlinear() {
+                    assert_eq!((actual, expected), (0., 0.));
+                    0.
+                } else {
+                    relative(actual, expected)
+                }
+            };
             let mut max_error = [0_f64; 3];
             for step in [2e-5, 1e-5] {
-                let (mut lo, mut hi) = (NOMINAL, NOMINAL);
+                let (mut lo, mut hi) = (values, values);
                 lo[i] *= 1. - step;
                 hi[i] *= 1. + step;
                 let width = hi[i] - lo[i];
-                let (minus, plus) = (oracle(lo)?, oracle(hi)?);
+                let (minus, plus) = (measure(lo)?, measure(hi)?);
                 for (k, (_, grad)) in rms.iter().enumerate() {
                     let fd = (plus.rms[k] - minus.rms[k]) / width;
-                    max_error[0] = max_error[0].max(relative(grad[j], fd));
+                    max_error[0] = max_error[0].max(compare(grad[j], fd));
                 }
                 for (k, pt) in table.points.iter().enumerate() {
                     let ds = (plus.spots[k].0 - minus.spots[k].0) / width;
                     let dn = (plus.spots[k].1 - minus.spots[k].1) / width;
-                    max_error[1] = max_error[1].max(relative(pt.d_output_psd[j], ds));
-                    max_error[2] = max_error[2].max(relative(pt.d_nf_db[j], dn));
-                    if k == 2 && matches!(*name, "vin.dc" | "m1.kp" | "m1.vth0" | "rload") {
+                    max_error[1] = max_error[1].max(compare(pt.d_output_psd[j], ds));
+                    max_error[2] = max_error[2].max(compare(pt.d_nf_db[j], dn));
+                    if let Some(frozen) = frozen.filter(|_| {
+                        k == 2 && matches!(*name, "vin.dc" | "m1.kp" | "m1.vth0" | "rload")
+                    }) {
                         let omitted = relative(frozen.d_nf_db[j], dn);
                         assert!(omitted > 0.5, "{name} frozen NF error {omitted:e}");
                         println!(
@@ -948,6 +1015,236 @@ D1 drain 0 detector
             worst = max_error.into_iter().fold(worst, f64::max);
         }
         assert!(worst <= 1e-6, "worst error {worst:e}");
+        Ok(())
+    }
+
+    #[test]
+    fn rebiased_lna_two_central_steps_and_frozen_bias_ablation() -> Result<()> {
+        let mut c = lna(NOMINAL)?;
+        let output = (c.node("out").unwrap(), GROUND);
+        let bias = c.operating_point(None, None, &BACKEND)?;
+        let model = Model::new(&c, &bias)?;
+        let reference = model.reference(&c, OPTIONS.resistance, false)?;
+        let selector = c.sens_output(output)?;
+        let drive = c.drive_rows("vin")?;
+        let frozen =
+            Admittance::new(c.ac_jacobians(0., &bias)?)?.sweep(&[GRID[2]], 1, |hz, lu| {
+                model.spot(hz, lu, None, &selector, drive, reference)
+            })?;
+        certify(
+            NAMES,
+            NOMINAL,
+            lna,
+            OPTIONS,
+            |p| FOUR_KT * p[0],
+            frozen.first(),
+        )
+    }
+
+    #[test]
+    fn meyer_triode_charge_tox_and_signed_pmos_threshold_two_steps() -> Result<()> {
+        use crate::device::Oxide;
+
+        const TOX: f64 = 10e-9;
+        const KP: f64 = 400. * 1e-4 * (3.9 * 8.854214871e-12 / TOX);
+        for (kind, sign, derived_kp, nlev) in [("PMOS", -1., false, 0), ("NMOS", 1., true, 2)] {
+            let build = |[rs, rl, vin, vdd, w, l, vt, kp, lambda, tox]: [f64; 10]| {
+                // Use the parser's KP and Cox defaults. Perturb mobility to
+                // move KP at nominal TOX, keeping mobility fixed for d/dTOX.
+                let process = if derived_kp {
+                    format!("u0={}", 400. * kp / KP)
+                } else {
+                    format!("kp={kp}")
+                };
+                let card = parse_netlist(&format!(
+                    "M1 out gate 0 0 ch W={w} L={l}
+.model ch {kind}(level=1 vto={vt} {process} tox={tox} lambda={lambda} kf=8e-23 af=1.1 nlev={nlev})"
+                ))?;
+                let mut m = card.mos1_instance("m1").unwrap().clone();
+                let mut b = CircuitBuilder::new();
+                let [input, gate, dd, out] = ["in", "gate", "dd", "out"].map(|s| b.node(s));
+                for (name, pin, v) in [("vin", input, vin), ("vdd", dd, vdd)] {
+                    b.named_voltage(name, pin, GROUND, Source::Dc(v), Z::default())?;
+                    b.record_sens_source(name, None)?;
+                }
+                for (name, p, n, r) in [("rs", input, gate, rs), ("rl", dd, out, rl)] {
+                    b.resistor(p, n, r);
+                    b.record_sens_resistor(name, r, 1.);
+                }
+                m.terminals = [out, gate, GROUND, GROUND];
+                let oxide = Oxide {
+                    tox,
+                    derived_kp,
+                    ..Oxide::default()
+                };
+                let rates = m.stamp_meyer(&mut b, 27., oxide)?;
+                b.named_mos1_at("m1", m, 27., Some(rates), 0, [0; 2]);
+                b.build()
+            };
+            let values = [
+                1100.,
+                720.,
+                sign * 1.1,
+                sign * 0.75,
+                40e-6,
+                1.5e-6,
+                sign * 0.44,
+                KP,
+                0.08,
+                TOX,
+            ];
+            // In triode both gate fractions vary with the DC terminal voltages.
+            let c = build(values)?;
+            let x = c.dc(0., &BACKEND)?;
+            let vd = sign * x[c.node("out").unwrap().0];
+            assert!(vd > 0. && vd < sign * (values[2] - values[6]));
+            certify(
+                [
+                    "rs",
+                    "rl",
+                    "vin.dc",
+                    "vdd.dc",
+                    "m1.w",
+                    "m1.l",
+                    "m1.vth0",
+                    "m1.kp",
+                    "m1.lambda",
+                    "m1.tox",
+                ],
+                values,
+                build,
+                OPTIONS,
+                |p| FOUR_KT * p[0],
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nonlinear_norton_diode_series_flicker_and_controlled_gains_two_steps() -> Result<()> {
+        // The diode sees both gains and the DC drive. A nonunit AF makes
+        // its flicker slope distinct from the shot-noise slope.
+        let build = |[rs, i, e, g, rl, r, is]: [f64; 7]| {
+            parse_netlist(&format!(
+                "Iin 0 in DC {i} AC 2m
+Rs in 0 {rs}
+E1 boost 0 in 0 {e}
+G1 0 out in 0 {g}
+Rl boost out {rl}
+D1 out 0 det area=2
+.model det D(is={is} n=1.3 rs={r} cjo=0.4p tt=0.1n kf=2e-10 af=1.35)"
+            ))
+        };
+        for resistance in [
+            SourceResistance::Fixed(350.),
+            SourceResistance::Resistor("Rs"),
+        ] {
+            certify(
+                ["rs", "iin.dc", "e1", "g1", "rl", "d1.rs", "d1.is"],
+                [400., 1.4e-3, 1.5, 1.3e-3, 200., 75., 5e-14],
+                build,
+                NoiseAdjointOptions {
+                    source: "iin",
+                    resistance,
+                    ..OPTIONS
+                },
+                |p| {
+                    FOUR_KT
+                        / match resistance {
+                            SourceResistance::Fixed(r) => r,
+                            SourceResistance::Resistor(_) => p[0],
+                        }
+                },
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kvl_resistors_have_positive_voltage_noise_slope_two_steps() -> Result<()> {
+        certify(
+            ["rs", "rl", "vin.dc"],
+            [6e-7, 4e-7, 0.8],
+            |[rs, rl, v]| {
+                let c = parse_netlist(&format!("Vin in 0 {v}\nRs in out {rs}\nRl out 0 {rl}"))?;
+                assert_eq!(c.core.resistor_branches.len(), 2);
+                Ok(c)
+            },
+            OPTIONS,
+            |p| FOUR_KT * p[0],
+            None,
+        )
+    }
+
+    #[test]
+    fn coupled_windings_and_current_controlled_gains_two_steps() -> Result<()> {
+        certify(
+            ["rs", "rl", "rp", "l1", "l2", "k1", "f1", "h1"],
+            [110., 95., 145., 100e-9, 130e-9, 0.4, 0.25, 30.],
+            |[rs, rl, rp, l1, l2, k, f, h]| {
+                let mut b = CircuitBuilder::new();
+                let [input, a, p, s, out] = ["in", "a", "p", "s", "out"].map(|name| b.node(name));
+                let drive = b.named_voltage("vin", input, GROUND, Source::Dc(0.), Z::default())?;
+                for (name, x, y, r) in [
+                    ("rs", input, a, rs),
+                    ("rl", out, GROUND, rl),
+                    ("rp", p, GROUND, rp),
+                ] {
+                    b.resistor(x, y, r);
+                    b.record_sens_resistor(name, r, 1.);
+                }
+                let primary = b.named_inductor("l1", a, p, l1)?;
+                b.record_sens_primitive("l1", 'l', None);
+                let secondary = b.named_inductor("l2", out, s, l2)?;
+                b.record_sens_primitive("l2", 'l', None);
+                b.mutual_inductance("k1", (primary, secondary), (l1, l2), k);
+                b.vccs(out, GROUND, drive, GROUND, f);
+                b.record_sens_gain("f1", (out, GROUND), (drive, GROUND), f, false)?;
+                let row = b.vcvs(s, GROUND, drive, GROUND, h);
+                b.record_sens_gain("h1", (row, GROUND), (drive, GROUND), h, true)?;
+                b.build()
+            },
+            OPTIONS,
+            |p| FOUR_KT * p[0],
+            None,
+        )
+    }
+
+    #[test]
+    fn missing_thermal_columns_and_permuted_labels_return_errors() -> Result<()> {
+        let mut model = Model {
+            labels: vec!["d1.rs".into(), "rs".into()],
+            parameters: vec![("rs".into(), 50.), ("d1.rs".into(), 2.)],
+            ..Model::default()
+        };
+        let columns = BTreeMap::from([("rs".into(), 0), ("d1.rs".into(), 1)]);
+        for (i, name) in ["rs", "d1.rs"].into_iter().enumerate() {
+            let err = model
+                .add_thermal(&BTreeMap::new(), name, i, false)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("missing noise parameter column"),
+                "{err}"
+            );
+            for index in [i, 2] {
+                let err = model.add_thermal(&columns, name, index, false).unwrap_err();
+                assert!(err.to_string().contains("label mismatch"), "{err}");
+            }
+        }
+        assert!(model.thermal.is_empty());
+        model.labels.swap(0, 1);
+        model.add_thermal(&columns, "rs", 0, false)?;
+        let reversed = [("d1.rs".into(), 1.), ("rs".into(), 2.)];
+        let mut grad = Gradient {
+            direct: vec![0.; 2],
+            bias: vec![],
+        };
+        let err = model
+            .source_partials(GRID[0], &[], &reversed, &mut grad)
+            .unwrap_err();
+        assert!(err.to_string().contains("misplaced noise power"), "{err}");
         Ok(())
     }
 
@@ -1014,6 +1311,18 @@ D1 drain 0 detector
             let output = (c.node("out").unwrap(), GROUND);
             let options = NoiseAdjointOptions { source, ..OPTIONS };
             let table = c.noise_adjoint(&[1., 101.], output, options, &BACKEND)?;
+            let single = c.noise_adjoint(
+                &[1.],
+                output,
+                NoiseAdjointOptions {
+                    resistance: SourceResistance::Fixed(50.),
+                    ..options
+                },
+                &BACKEND,
+            )?;
+            assert_eq!(single.vn_rms, 0.);
+            assert_eq!(single.d_vn_rms, vec![0.; table.parameters.len()]);
+            assert_eq!(single.points[0].nf_db, table.points[0].nf_db);
             let four_kt = 4. * 1.380649e-23 * 300.15;
             let pt = &table.points[0];
             assert!(relative(table.vn_rms, (four_kt * 25. * 100_f64).sqrt()) < 1e-12);

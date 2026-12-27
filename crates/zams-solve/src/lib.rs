@@ -118,6 +118,7 @@ mod native;
 mod osdi_dir;
 pub use bridge::*;
 pub use ccc_plan::{CapEdge, CccPartition, CccPlan, CccStats, PartitionId};
+pub use circuit::noise_adjoint::*;
 pub use circuit::*;
 pub use device::*;
 pub use guard::*;
