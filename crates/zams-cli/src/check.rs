@@ -2201,7 +2201,11 @@ fn execute(plan: Plan) -> Result<Status> {
 
 // Keep check-specific exit codes here,
 // after execute has flushed the report and dropped all scratch/cache state.
-pub(super) fn run(args: Vec<String>) -> Result<()> {
+pub(super) fn run(mut args: Vec<String>) -> Result<()> {
+    if let Some(i) = args.iter().position(|a| a == "--dwr") {
+        args.remove(i);
+        return sim::dwr::run(args, "--json");
+    }
     if args.first().is_some_and(|s| s == "scope") {
         return stat_scope::run(args.into_iter().skip(1));
     }
@@ -2218,7 +2222,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let plan = match parse(args) {
         Ok(Some(plan)) => plan,
         Ok(None) => {
-            writeln!(io::stdout(), "{HELP}")?;
+            writeln!(io::stdout(), "{HELP}\n\n{}", crate::help::DWR_HELP)?;
             return Ok(());
         }
         Err(e) if e.is::<io::Error>() => return crate::input_error("check", e, json),

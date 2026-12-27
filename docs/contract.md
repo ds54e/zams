@@ -82,7 +82,7 @@ errors are returned in the stream and EOF ends it without a summary.
 | Field | How to read it |
 | --- | --- |
 | `schema`, `command`, `status`, `exit_code` | Check the schema and compare the integer code with the process exit. |
-| `provenance` | Package version and solver worker count. MC uses one solver worker per independent trial. Exclude provenance when comparing thread counts. |
+| `provenance` | Package version and solver worker count. MC uses one solver worker per independent trial. DWR audits set `threads` to null so the full report can be compared byte for byte across worker counts. For other modes exclude provenance when comparing thread counts. |
 | `summary` | Command-specific counts, observations and details, such as `cases` for check. |
 | `runs` | Analysis, zero-based index, coordinates, metrics and optional table. |
 | `checks` | Individual verdicts with a binding flag. An unavailable value or margin is null. |
@@ -102,6 +102,18 @@ Keep null measurements distinct from zero. Stdout shows up to 20 runs and 20 row
 `truncated` at the document and table levels before using a preview. Checks cover every point.
 
 ### Command reports
+
+`sim --dwr-audit` and `check --dwr` audit one voltage at the end of a transient.
+In `summary`, add `eta_dwr` to `refined_goal` for the corrected estimate in volts.
+`certified_bound` sums absolute step indicators, so cancellation cannot pass the
+check. Both this estimate and the absolute difference between `reference_goal`
+and `refined_goal` must be within `tolerance`. This checks time discretization
+under converged nonlinear solves. It gives no rigorous bound on the true error.
+
+`effectivity_index` divides the signed correction by `reference_goal - refined_goal`.
+`bound_ratio` divides the bound by the absolute difference. Both are null for
+zero difference. The finer forward replay uses `reference_steps` additional steps
+outside `total_steps_all_rounds`. Exit 5 withholds the certificate.
 
 A violated `.assert` fails its Monte Carlo trial. The trial stays in the
 yield denominator, including on campaign resume. Both `study run` and

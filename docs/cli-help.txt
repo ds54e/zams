@@ -230,6 +230,20 @@ writes a whitespace-separated table. Deck commands write only within the working
 directory and cannot replace input files.
 --wave-grid selects the samples for both --raw-out and --wave-out.
 
+Transient goal error (standalone audit)
+  zams sim --dwr-audit DECK --probe 'v(out)' --dwr-tol VOLTS [OPTIONS]
+  zams check --dwr DECK --probe 'v(out)' --dwr-tol VOLTS [OPTIONS]
+  Use one terminal voltage v(NODE[,REF]) at tstop and a positive absolute tolerance.
+  Start TR-BDF2 at DC bias on the finer of .tran tstep and tmax. Omit UIC,
+  initial conditions, transient noise, behavioral resistors and sweeps.
+  --dwr-max-rounds N   Limit adjoint solves, including the coarse mesh (default 12).
+  --threads auto|N     Worker budget from 1 through 256 (default 1).
+  --json               Report the audit in summary with provenance.threads set to null.
+  eta_dwr estimates the correction to the refined voltage. Effectivity divides it
+  by the change on a finer replay (null for zero change). Both the sum of absolute
+  indicators and the replay difference must meet tolerance. This estimates time
+  discretization error only. An uncertified path or exhausted budget exits 5.
+
 === zams delta --help (exit=0) ===
 Usage: zams delta <base_deck> <edited_deck> [--threads auto|N] [--json]
 Re-simulate a SPICE transient after an ECO. Verify reused partitions on
@@ -1217,6 +1231,20 @@ Example JSON manifest
 COMPLETED (exit 0) means a clean smoke run without assertions. PASS (exit 0)
 requires a successful golden, meas bound, determinism or cold check.
 Exit 1 for any FAIL, 2 for usage errors, 5 for INCONCLUSIVE (missing evidence).
+
+Transient goal error (standalone audit)
+  zams sim --dwr-audit DECK --probe 'v(out)' --dwr-tol VOLTS [OPTIONS]
+  zams check --dwr DECK --probe 'v(out)' --dwr-tol VOLTS [OPTIONS]
+  Use one terminal voltage v(NODE[,REF]) at tstop and a positive absolute tolerance.
+  Start TR-BDF2 at DC bias on the finer of .tran tstep and tmax. Omit UIC,
+  initial conditions, transient noise, behavioral resistors and sweeps.
+  --dwr-max-rounds N   Limit adjoint solves, including the coarse mesh (default 12).
+  --threads auto|N     Worker budget from 1 through 256 (default 1).
+  --json               Report the audit in summary with provenance.threads set to null.
+  eta_dwr estimates the correction to the refined voltage. Effectivity divides it
+  by the change on a finer replay (null for zero change). Both the sum of absolute
+  indicators and the replay difference must meet tolerance. This estimates time
+  discretization error only. An uncertified path or exhausted budget exits 5.
 
 === zams compat --help (exit=0) ===
 Usage: zams compat DECK [--json] [--analysis MODE] [--typed-vams FILE] [--top MODULE]

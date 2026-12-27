@@ -1,6 +1,7 @@
 mod actimes;
 mod checkpoint;
 pub(crate) mod control;
+pub(crate) mod dwr;
 mod fixed_clock;
 pub(crate) mod noise;
 #[cfg(test)]
@@ -1475,7 +1476,11 @@ mod rc_startup {
     }
 }
 
-pub(super) fn run(args: Vec<String>) -> Result<()> {
+pub(super) fn run(mut args: Vec<String>) -> Result<()> {
+    if let Some(i) = args.iter().position(|a| a == "--dwr-audit") {
+        args.remove(i);
+        return dwr::run(args, "--json-out");
+    }
     run_with_output(args, crate::result_output)
 }
 
@@ -1489,7 +1494,8 @@ fn run_with_output(
         writeln!(io::stdout(), "{}", control::HELP)?;
         writeln!(
             io::stdout(),
-            "--wave-grid selects the samples for both --raw-out and --wave-out."
+            "--wave-grid selects the samples for both --raw-out and --wave-out.\n\n{}",
+            crate::help::DWR_HELP
         )?;
         return Ok(());
     };
