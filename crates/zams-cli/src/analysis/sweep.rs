@@ -441,7 +441,7 @@ pub(super) fn run(
         return Err(format!("empty {command} sweep").into());
     }
     if command == "mc" {
-        crate::limits::trials(count, super::count(flags, "--runs")?)?;
+        super::mc::check_budget(flags, count)?;
     }
     let (outer, inner) = worker_counts(count, budget);
     if flags.contains_key("--parallel-dc") {

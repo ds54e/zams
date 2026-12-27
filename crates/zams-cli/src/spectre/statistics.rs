@@ -378,6 +378,9 @@ impl Vary {
             (true, Dist::Gauss | Dist::Unif) => nominal.abs() * (width / 100.),
             (false, _) => width,
         };
+        if key.strict_widths() && !(width.is_finite() && width > 0.) {
+            return Err("high-sigma statistics require finite positive width".into());
+        }
 
         let x = match self.dist {
             Dist::Unif => {

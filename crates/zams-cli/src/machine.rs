@@ -713,6 +713,11 @@ fn csv(text: &str) -> Result<String> {
                 } else {
                     out.push_str(&s);
                 }
+            } else if token.starts_with('[') {
+                // Vector cells (e.g. SORM shifts) occupy one CSV column.
+                out.push('"');
+                out.push_str(&token.replace('"', "\"\""));
+                out.push('"');
             } else if token != "null" {
                 out.push_str(token);
             }

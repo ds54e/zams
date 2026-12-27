@@ -71,7 +71,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("sp", "Compute scattering parameters"),
     ("cosim", "Run analog and digital simulation together"),
     ("rpc", "Serve stateful JSON-RPC 2.0 over stdio"),
-    ("mc", "Run seeded Monte Carlo trials"),
+    (
+        "mc",
+        "Run Monte Carlo trials, QMC or MLMC, or estimate rare failures with AIS or SORM",
+    ),
     ("mismatch", "Estimate mismatch for dc, ac, tran, stb or hb"),
     (
         "study",
