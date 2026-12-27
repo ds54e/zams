@@ -6,15 +6,18 @@ pub mod aging;
 pub mod aging_adjoint;
 pub mod analog_fom_adjoint;
 pub mod array_dormancy;
+#[cfg(feature = "legacy-islands")]
 pub mod batch_soa;
 #[doc(hidden)]
 pub mod benchmarks;
 pub mod bjt_adjoint;
 mod branch_pool;
+#[cfg(feature = "legacy-islands")]
 pub mod btf_preorder;
 pub mod campaign_fork;
 pub mod converter_adjoint;
 pub mod corner_pruning;
+#[cfg(feature = "legacy-islands")]
 pub mod d1_speculative;
 pub mod dbeta;
 pub mod delta_adjoint;
@@ -79,6 +82,7 @@ pub mod linear;
 mod lumped;
 pub mod mfmc;
 pub mod mlmc_yield;
+#[cfg(feature = "legacy-islands")]
 pub mod multirate;
 mod netlist;
 mod noise;
@@ -87,6 +91,7 @@ pub mod opt_engine;
 pub mod oscillator;
 pub mod osdi_adjoint;
 use norton_ramp::NortonRamp;
+#[cfg(feature = "legacy-islands")]
 pub mod parareal;
 pub mod passive;
 pub mod pex_adjoint;
@@ -105,9 +110,11 @@ pub mod profiling;
 pub mod prove;
 pub mod pvt_opt;
 pub mod qmc_sobol;
+#[cfg(feature = "legacy-islands")]
 pub mod rosenbrock_w;
 pub mod saltation_adjoint;
 pub mod sar_zoom;
+#[cfg(feature = "legacy-islands")]
 pub mod schur_ddm;
 pub mod six_sigma_e2e;
 pub mod snap_fork;

@@ -6,6 +6,8 @@ edition = "2021"
 license = "Apache-2.0 AND ECL-2.0"
 
 [features]
+# Include standalone research solvers and their regression tests.
+legacy-islands = []
 # Collect solver sub-phases and events inside StageTimings::measure.
 profiling-counters = []
 # Compare every indexed driver breakpoint query with the original linear scan.
