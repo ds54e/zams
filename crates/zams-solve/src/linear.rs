@@ -1695,11 +1695,33 @@ fn check_reference(
         // The entire scaled RHS is subnormal. Lift both maxima by the
         // same power of two before dividing so their ratio is meaningful.
         const LIFT: f64 = f64::from_bits(2046 << 52);
+        const HALF_ULP: f64 = (f64::from_bits(1) * LIFT) * 0.5;
         let mut rhs = 0_f64;
         let mut residual = 0_f64;
         for (i, row) in live.rows().enumerate() {
             let d = row_divisor(row.iter().map(|&(_, a)| a.abs()).fold(0., f64::max));
-            rhs = rhs.max((b[i].abs() * LIFT) / d);
+            let lifted_b = b[i] * LIFT;
+            rhs = rhs.max(lifted_b.abs() / d);
+            if r[i].is_subnormal() {
+                // Lift before multiplying to recover bits lost in tiny
+                // products. Only rounding each unknown to the 2^-1074
+                // grid remains, at most half a quantum times |a| per term.
+                let mut sum = lifted_b;
+                let mut tail = 0.;
+                let mut subnormal_floor = 0.;
+                for &(j, a) in row {
+                    subtract_product(&mut sum, &mut tail, a, x[j] * LIFT);
+                    if x[j].abs() < f64::MIN_POSITIVE {
+                        subnormal_floor += a.abs() * HALF_ULP;
+                    }
+                }
+                // Keep the bound local to this row. A driven row must
+                // still resolve at least one significant bit of its RHS.
+                let err = (sum + tail).abs();
+                if err <= subnormal_floor && (b[i] == 0. || 2. * err < lifted_b.abs()) {
+                    continue;
+                }
+            }
             residual = residual.max((r[i].abs() * LIFT) / d);
         }
         if residual > RELATIVE_LIMIT * rhs {
@@ -7411,5 +7433,202 @@ mod backward_error_tests {
             assert!(exceeds(1., [0.; 2], bad));
             assert!(a.backward_error_exceeds(&[1.], &[0.; 2], &[0.; 2], bad));
         }
+    }
+}
+
+#[cfg(test)]
+mod subnormal_tests {
+    use super::*;
+    use crate::{Circuit, CircuitBuilder, Config, Method, Node, Simulator, GROUND};
+
+    fn verify(a: &Matrix, b: &[f64; 2], x: &[f64; 2]) -> Result<[f64; 2]> {
+        let mut r = [0.; 2];
+        check_reference(
+            a,
+            b,
+            x,
+            &mut r,
+            &[Reference::Ordinary; 2],
+            true,
+            RankPolicy::Strict,
+            1,
+        )?;
+        Ok(r)
+    }
+
+    #[test]
+    fn rounded_rl_current_passes_the_scaled_residual_check() -> Result<()> {
+        // After the pulse, eliminate the grounded source. At h = 1 ns
+        // the trap companion has 2L/h = 2000 ohms. In units of 2^-1074
+        // the exact voltage and current are 31000/3 and -31/3.
+        let mut a = Matrix::new(2);
+        a.replace_row(0, vec![(0, 0.001), (1, 1.)]);
+        a.replace_row(1, vec![(0, 1.), (1, -2000.)]);
+        let q = f64::from_bits(1);
+        let b = [0., 31000. * q];
+        let x = [10333. * q, -10. * q];
+        assert_eq!(verify(&a, &b, &x)?, [0., 667. * q]);
+        let err = verify(&a, &b, &[x[0], -11. * q]).unwrap_err();
+        assert!(err.to_string().contains("scaled residual check"));
+        Ok(())
+    }
+
+    #[test]
+    fn lifted_products_recover_a_subnormal_kcl_balance() -> Result<()> {
+        // Each product in the first row rounds to zero before summation.
+        let mut a = Matrix::new(2);
+        a.replace_row(0, vec![(0, 0.5), (1, 0.5)]);
+        a.add(1, 1, 1.);
+        let q = f64::from_bits(1);
+        assert_eq!(verify(&a, &[q, q], &[q, q])?, [q, 0.]);
+        Ok(())
+    }
+
+    #[test]
+    fn subnormal_roundoff_cannot_hide_bad_rows_or_rank_loss() {
+        let q = f64::from_bits(1);
+        let mut a = Matrix::new(2);
+        a.add(0, 0, 1.);
+        a.add(1, 1, 0.001);
+        // The small coefficient in row 1 cannot give the identity row
+        // any extra allowance. Its product is exact even at one quantum.
+        let err = verify(&a, &[10. * q, 0.], &[9. * q, 0.]).unwrap_err();
+        assert!(err.to_string().contains("scaled residual check"));
+        let err = verify(&a, &[1., 0.], &[0.99, 0.]).unwrap_err();
+        assert!(err.to_string().contains("backward error check"));
+
+        // Both rows are within the rounding bound, but not independent.
+        for i in 0..2 {
+            a.replace_row(i, vec![(0, 1.), (1, -2000.)]);
+        }
+        let err = verify(&a, &[31000. * q; 2], &[10333. * q, -10. * q]).unwrap_err();
+        assert!(err.to_string().contains("singular matrix block"));
+    }
+
+    // Compare every accepted time and every unknown, including signed zeros.
+    fn decay_trace(
+        circuit: &Circuit,
+        probe: Node,
+        step: f64,
+        stop: f64,
+        method: Method,
+        ax: bool,
+    ) -> Result<Vec<f64>> {
+        let mut runs = Vec::new();
+        for osdi_workers in [1, 4, 8] {
+            let mut c = circuit.worker_clone()?;
+            if ax {
+                c.set_reduced_preset(Some(crate::ReducedPreset::Ax));
+            }
+            let config = Config {
+                method,
+                osdi_workers,
+                initial_step: step * 0.01,
+                max_step: step,
+                atol: CircuitBuilder::DEFAULT_NEWTON_TOLERANCES[2],
+                reduced_newton: ax,
+                reduced_step_control: ax,
+                step_ladder: ax,
+                chord_depth: if ax { 3 } else { 1 },
+                ..Config::default()
+            };
+            runs.push(Simulator::new(c, config, vec![], true)?);
+        }
+        let mut trace = Vec::new();
+        while runs[0].time < stop {
+            for sim in &mut runs {
+                sim.step(stop)?;
+            }
+            let first = &runs[0];
+            assert!(all_finite(&first.x));
+            for sim in &runs[1..] {
+                assert_eq!(sim.time.to_bits(), first.time.to_bits());
+                assert!(sim
+                    .x
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .eq(first.x.iter().map(|v| v.to_bits())));
+            }
+            trace.push(first.voltage(probe));
+        }
+        assert_eq!(runs[0].time, stop);
+        Ok(trace)
+    }
+
+    #[test]
+    fn rl_pulse_decay_across_integrators() -> Result<()> {
+        let c = crate::parse_netlist("V1 a 0 PULSE(0 1 0 1n 1n 10n)\nR1 a b 1k\nL1 b 0 1u")?;
+        let l1 = c.branch("l1").unwrap();
+        for (method, ax) in [
+            (Method::SpiceTrap, false), // default and cx
+            (Method::SpiceTrap, true),
+            (Method::Gear2, false),
+            (Method::BackwardEuler, false),
+            (Method::TrBdf2, false),
+        ] {
+            let current = decay_trace(&c, l1, 1e-9, 1e-6, method, ax)?;
+            let peak = current.iter().copied().fold(0., f64::max);
+            assert!((peak - 1e-3).abs() < 1e-7);
+            assert!(current.last().unwrap().abs() < 1e-300);
+            if method == Method::SpiceTrap {
+                assert!(current.iter().any(|v| v.is_subnormal()));
+                assert_eq!(*current.last().unwrap(), 0.);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cccs_and_poly_vcvs_return_to_zero_without_storage() -> Result<()> {
+        use crate::{DeviceEval, EvalFlags, EvalPoint, LocalStamp, PulseWaveform, Source};
+
+        // The CLI expands EP ep 0 POLY(2) a 0 b 0 0 .3 .2 .1 into
+        // this voltage law and its two control derivatives.
+        struct Poly([Node; 3]);
+        impl DeviceEval for Poly {
+            fn nodes(&self) -> &[Node] {
+                &self.0
+            }
+            fn is_time_invariant(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_resist(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_charge(&self) -> bool {
+                false
+            }
+            fn resist_entry(&self, row: usize, col: usize) -> bool {
+                row == 0 && col != 0
+            }
+            fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+                let (a, b) = (p.x[1], p.x[2]);
+                s.f[0] = -(0.3 * a + (0.2 * b + 0.1 * (a * a)));
+                s.jf[1] = -(0.3 + 0.2 * a);
+                s.jf[2] = -0.2;
+                EvalFlags::default()
+            }
+        }
+
+        let mut builder = CircuitBuilder::new();
+        let a = builder.node("a");
+        let pulse =
+            PulseWaveform::from_spice(&[0., 1., 1e-6, 0.1e-6, 0.2e-6, 2e-6, 5e-6], 50e-9, 10e-6)?;
+        let v1 = builder.voltage(a, GROUND, Source::Pulse(pulse));
+        let [c, b, d, e, ep] = ["c", "b", "d", "e", "ep"].map(|n| builder.node(n));
+        builder.resistor(c, b, 100.);
+        builder.resistor(d, c, 1000.);
+        builder.resistor(e, d, 100.);
+        builder.resistor(e, GROUND, 10000.);
+        builder.vccs(e, GROUND, v1, GROUND, 0.1); // F1 e 0 V1 0.1
+        let row = builder.dependent_voltage("ep", ep, GROUND)?;
+        builder.device(Box::new(Poly([row, a, b])));
+        builder.resistor(ep, e, 1000.);
+        let circuit = builder.build()?;
+        let trace = decay_trace(&circuit, ep, 50e-9, 10e-6, Method::SpiceTrap, false)?;
+        let peak = trace.iter().copied().fold(0., f64::max);
+        assert!((peak - 22. / 45.).abs() < 1e-12);
+        assert!(trace.last().unwrap().abs() < f64::MIN_POSITIVE);
+        Ok(())
     }
 }
