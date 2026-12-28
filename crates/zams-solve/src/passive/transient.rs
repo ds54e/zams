@@ -465,23 +465,22 @@ impl PassiveModel {
             .then_some(2. * td)
     }
 
-    // Both directions of a matched reciprocal two-port see the same
-    // total delay, even when the reference planes split it unequally.
-    // The entire flight can precede the rational core.
+    // With no reflection, both transmissions carry exp(-s (td1 + td2)).
+    // Factor out that flight even when S12 and S21 differ. Interpolating
+    // the launch before the filter keeps the received wave continuous on
+    // step refinement, including at a nonlinear termination.
     fn filtered_flight(&self) -> Option<f64> {
-        let [0., forward, reverse, 0.] = self.direct[..] else {
+        let [0., _, _, 0.] = self.direct[..] else {
             return None;
         };
         let td = self.delays[0] + self.delays[1];
-        (forward == reverse
-            && td.is_finite()
+        (td.is_finite()
             && !self.modes.is_empty()
             && self.delayed_nport()
-            && self.modes.iter().all(|m| {
-                m.residue[0] == C::default()
-                    && m.residue[3] == C::default()
-                    && m.residue[1] == m.residue[2]
-            }))
+            && self
+                .modes
+                .iter()
+                .all(|m| m.residue[0] == C::default() && m.residue[3] == C::default()))
         .then_some(td)
     }
 
@@ -3181,6 +3180,25 @@ mod tests {
     }
 
     #[test]
+    fn one_way_pole_retains_midpoint_curvature_under_refinement() -> Result<()> {
+        let mode = crate::passive::Mode {
+            pole: C::new(-2., 0.),
+            residue: [0., 0., 0.5, 0.].map(|v| C::new(v, 0.)).to_vec(),
+        };
+        let mut channel = delayed_channel(vec![0.25, 0.75], vec![0.; 4], vec![mode])?;
+        accept_waves(&mut channel, 1., &[1., 0.])?;
+        // The unit ramp just reached the pole. Trapezoidal integration
+        // of y' = t - 2y gives y(h) = h² / (2 + 2h) from this point.
+        let y = |h: f64| h * h / (2. + 2. * h);
+        for h in [0.5, 0.25, 0.125] {
+            let (excursion, shift) = midpoint(&channel, h, 1);
+            assert!((excursion - (y(h / 2.) - y(h) / 2.)).abs() < 1e-15);
+            assert_eq!(shift, 0.);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn midpoint_keeps_a_short_bipolar_excursion_on_one_active_path() -> Result<()> {
         const CELL: f64 = 1. / 16.;
         // Only S21 is active. The other ports merely add distinct delays.
@@ -3256,7 +3274,9 @@ mod tests {
             pole: C::new(-8., 0.),
             residue: [0., 0., 0.5, 0.].map(|v| C::new(v, 0.)).to_vec(),
         };
-        let mut channel = delayed_channel(vec![1., 0.5 * H], vec![0.; 4], vec![mode])?;
+        // S11 has a different flight time from S21, keeping the two delay
+        // planes separate without changing the observed transmission.
+        let mut channel = delayed_channel(vec![1., 0.5 * H], vec![0.25, 0., 0., 0.], vec![mode])?;
         // Launch a step that enters the core at 2 + 0.75 H.
         let edge = 1. + 0.75 * H;
         for k in 1..=32 {

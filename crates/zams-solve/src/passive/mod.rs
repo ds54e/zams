@@ -30,6 +30,8 @@ mod linalg;
 mod modal_bound;
 pub(crate) use linalg::{eigen, eigen_block, eigen_blocks};
 mod noise;
+#[cfg(test)]
+mod nonlinear_load;
 mod passivity;
 pub use passivity::clip_scattering;
 pub(crate) use passivity::sigma;
