@@ -6408,7 +6408,7 @@ impl Markowitz {
             let columns = minimum_degrees(&mut self.col_heap, |n, j| {
                 self.active_col[j] && self.col_deg[j] == n
             });
-            return columns
+            let (_, j, id, v) = columns
                 .filter_map(|j| {
                     self.col_rows[j]
                         .iter()
@@ -6423,8 +6423,26 @@ impl Markowitz {
                                 .then_with(|| (b.0, b.2).cmp(&(a.0, a.2)))
                         })
                 })
-                .min_by_key(|&(score, j, id, _)| (score, j, id))
-                .map(|(_, j, id, v)| (id, j, v));
+                .min_by_key(|&(score, j, id, _)| (score, j, id))?;
+            // A weak rate pivot can mix a large current into a small KCL
+            // row. A singleton column updates no other row, so keep it.
+            // For a shared column, try a rook pivot in the same row.
+            // Check tied maxima in column order and avoid dense hubs.
+            let peak = self.row_max[id];
+            if self.col_deg[j] > 1 && peak.is_finite() && v.abs() < 0.1 * peak {
+                if let Some(&(k, a)) = rows[id].0.iter().find(|&&(k, a)| {
+                    a.abs() == peak
+                        && self.active_col[k]
+                        && self.col_deg[k] <= 4 * self.col_deg[j]
+                        && self.col_rows[k]
+                            .iter()
+                            .filter_map(|&r| self.entry(rows, r, k))
+                            .all(|w| w.abs() <= peak)
+                }) {
+                    return Some((id, k, a));
+                }
+            }
+            return Some((id, j, v));
         }
 
         let row_ids = minimum_degrees(&mut self.row_heap, |n, id| {
@@ -6659,6 +6677,165 @@ mod jump_tests;
 #[cfg(test)]
 #[path = "linear_worker_tests.rs"]
 mod worker_tests;
+
+#[cfg(test)]
+mod markowitz_jump_tests {
+    use super::*;
+
+    // Two charge constraints set voltages near 1 V and 1 nV. Eliminating
+    // their shared rate first mixes a 1 mA current into a 1 pA KCL row.
+    fn gate_jump(n: usize, verify: bool, charge: f64) -> Result<[f64; 3]> {
+        let mut equations = vec![
+            (
+                BTreeMap::from([(0, 1e-15), (1, -1e-15)]),
+                9.99999999e-16,
+                0.,
+            ),
+            (BTreeMap::from([(0, 1e-15), (1, 1e-15)]), charge, 0.),
+            (BTreeMap::from([(0, 1e-3), (n, 1e-15)]), 1e-3, 0.),
+            (BTreeMap::from([(1, 1e-3), (n, 5e-16)]), 1e-12, 0.),
+        ];
+        equations.extend((2..n).map(|i| (BTreeMap::from([(i, 1.)]), 0., 0.)));
+        let x = jump_state_and_rates(
+            equations,
+            n,
+            verify,
+            &[2, 3],
+            1e-20,
+            1e-6,
+            JumpSolve::Strict,
+        )?;
+        Ok([x[0], x[1], x[n]])
+    }
+
+    #[test]
+    fn small_kcl_matches_ordered_jump_before_and_after_verification() -> Result<()> {
+        let charge = 1.000000001e-15;
+        let reference = gate_jump(32, true, charge)?;
+        assert!((1e-3 * reference[1] + 5e-16 * reference[2] - 1e-12).abs() < 2e-22);
+        // Cross the sparse cutoff, then the limit for the ordered fallback.
+        for n in [33, 65] {
+            for verify in [false, true] {
+                assert_eq!(gate_jump(n, verify, charge)?, reference);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retry_keeps_separate_rate_columns_for_grounded_capacitors() -> Result<()> {
+        let n = 2;
+        let equations = vec![
+            (BTreeMap::from([(0, 1e-15)]), 1e-15, 0.),
+            (BTreeMap::from([(1, 1e-15)]), 1e-24, 0.),
+            (
+                BTreeMap::from([(0, 1e-3), (1, 2e-3), (n, 1e-15)]),
+                1e-3 + 2e-12,
+                0.,
+            ),
+            (BTreeMap::from([(1, 1e-3), (n + 1, 1e-15)]), 1e-12, 0.),
+        ];
+        let (mut rows, col_rows) = compact_constraints(equations, 2 * n);
+        let mut state = Markowitz::new(&rows, col_rows);
+        state.retry = true;
+        // Start after the initial singleton pass. Charge rows that become
+        // singletons during a retry compete with the two rate columns.
+        state.singletons_row.clear();
+        let pivots = state.eliminate(&mut rows)?;
+        let x = constraint_back_substitution(&rows, &pivots, vec![vec![]; 2 * n], 0..n)?;
+        // The resistor alone should carry 1 pA. A spurious capacitor
+        // current can mask most of its error in the full KCL residual.
+        let imbalance = 1e-3_f64.mul_add(x[1], -1e-12);
+        let residual = imbalance + 1e-15 * x[n + 1];
+        assert!(imbalance.abs() < 1e-27, "resistor imbalance {imbalance:e}");
+        assert!(residual.abs() < 1e-27, "small KCL residual {residual:e}");
+        Ok(())
+    }
+
+    #[test]
+    fn retry_tries_both_tied_conductances() {
+        // The rate column has the lowest fill score. Only the negative
+        // conductance in its pivot row is also a column maximum.
+        let pivot = |a, active| {
+            let equations = vec![
+                (BTreeMap::from([(0, 1.), (1, a), (2, 1e-12)]), 0., 0.),
+                (BTreeMap::from([(0, 2.), (1, -0.5), (2, 5e-13)]), 0., 0.),
+                (BTreeMap::from([(0, 1.), (1, 0.5)]), 0., 0.),
+            ];
+            let (rows, col_rows) = compact_constraints(equations, 3);
+            let mut state = Markowitz::new(&rows, col_rows);
+            state.retry = true;
+            state.active_col[1] = active;
+            state.select(&rows)
+        };
+        assert_eq!(pivot(-1., true), Some((0, 1, -1.)));
+        assert_eq!(pivot(-1., false), Some((0, 2, 1e-12)));
+        assert_eq!(pivot(f64::NEG_INFINITY, true), Some((0, 2, 1e-12)));
+    }
+
+    #[test]
+    fn sparse_retry_rejects_conflicting_gate_charge() {
+        assert_eq!(
+            gate_jump(65, true, 1.1e-15).unwrap_err(),
+            error("incompatible charge and algebraic constraints")
+        );
+    }
+
+    #[test]
+    fn switch_jump_with_tight_kcl_preserves_static_mos_chain() -> Result<()> {
+        use crate::{parse_netlist, Config, Method, Simulator};
+        use std::fmt::Write;
+
+        // 58 stages put even the state block beyond the ordered fallback.
+        // Tight ABSTOL exposes cancellation otherwise masked by the KCL floor.
+        let mut deck = String::from(
+            "* Switch jump alongside a static MOS chain
+             .options abstol=1e-20
+             .model nn nmos level=1 vto=0.4 kp=100u cgso=1e-10 cgdo=1e-10
+             .model pp pmos level=1 vto=-0.4 kp=100u cgso=1e-10 cgdo=1e-10
+             VDD vdd 0 1.2\nVI n0 0 0\n",
+        );
+        for i in 0..58 {
+            let j = i + 1;
+            writeln!(deck, "MP{i} n{j} n{i} vdd vdd pp w=2u l=0.2u").unwrap();
+            writeln!(deck, "MN{i} n{j} n{i} 0 0 nn w=1u l=0.2u").unwrap();
+        }
+        deck.push_str(
+            ".model sw sw vt=0.5 vh=0 ron=100 roff=1e6
+             VE e 0 pulse(1 0 2n 10p 10p 20n 50n)
+             SF vdd f e 0 sw\nRF f 0 10k",
+        );
+        let circuit = parse_netlist(&deck)?;
+        assert_eq!(circuit.current_tolerance(), 1e-20);
+        let f = circuit.node("f").unwrap();
+        let out = circuit.node("n58").unwrap();
+        let run = |osdi_workers| -> Result<_> {
+            let config = Config {
+                method: Method::SpiceTrap,
+                initial_step: 5e-13,
+                max_step: 50e-12,
+                osdi_workers,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(circuit.clone(), config, vec![], true)?;
+            let initial = sim.voltage(out);
+            let mut trace = Vec::new();
+            while sim.time < 5e-9 {
+                let (step, _) = sim.step(5e-9)?;
+                sim.recycle_step(step);
+                trace.push(sim.time.to_bits());
+                trace.extend(sim.x.iter().map(|v| v.to_bits()));
+            }
+            assert!((sim.voltage(out) - initial).abs() < 1e-9);
+            assert!((sim.voltage(f) - 1.2 / 101.).abs() < 1e-15);
+            Ok((sim.trajectory_digest().unwrap(), trace))
+        };
+        let reference = run(1)?;
+        assert_eq!(run(4)?, reference);
+        assert_eq!(run(8)?, reference);
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod precision_tests {
