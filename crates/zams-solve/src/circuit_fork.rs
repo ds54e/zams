@@ -26,6 +26,7 @@ impl Workspace {
             moves: p.moves.clone(),
             differential: p.differential.clone(),
             summed: p.summed.clone(),
+            terminals: p.terminals.clone(),
             perfect_couplings: p.perfect_couplings.clone(),
         };
         // reload_dynamic may have replaced G with a previous step's drive.

@@ -1765,9 +1765,9 @@ impl CircuitBuilder {
         }
         let limit = match self.series_branch_mode {
             SeriesBranchMode::SmallSignal => 1e-3,
-            // At 1 S an ulp on the diagonal already exceeds 1e-4 of
-            // the default 1 pS junction shunt. Screen the terminals below.
-            SeriesBranchMode::Standard => 1.,
+            // Across a floating supply even 0.1 S can lose picoampere
+            // returns at line voltages. Screen the terminals below.
+            SeriesBranchMode::Standard => 10.,
             SeriesBranchMode::Dc => 1e-6,
         };
         if r <= limit && p != GROUND && n != GROUND && self.valid_port_pair(p, n) {
@@ -1902,12 +1902,19 @@ impl CircuitBuilder {
         // current explicit so G*V cancellation cannot swamp leakage.
         // Match both intrinsic RS and an equivalent external R card.
         let mut blocking = std::collections::BTreeSet::new();
-        if self.series_branch_mode == SeriesBranchMode::Standard
-            && (!self.inductors.is_empty() || !self.switches.is_empty())
-        {
+        let mut floating = std::collections::BTreeSet::new();
+        if self.series_branch_mode == SeriesBranchMode::Standard && !self.diodes.is_empty() {
             for d in &self.diodes {
-                if d.area > 0. && d.charge_device.is_none() {
+                if d.area > 0. && (d.charge_device.is_none() || d.diffusion_only) {
                     blocking.extend([d.p, d.n]);
+                }
+            }
+            // In a bridge the source can float when both legs turn off.
+            // A link on the opposite source terminal sees the same weak
+            // common-mode return, even without line inductance.
+            for &[p, n] in self.voltage_terminals.as_chunks::<2>().0 {
+                if p != GROUND && n != GROUND && (blocking.contains(&p) || blocking.contains(&n)) {
+                    floating.extend([p, n]);
                 }
             }
         }
@@ -1915,10 +1922,16 @@ impl CircuitBuilder {
             let (p, n, r) = self.resistors[index];
             let promote = match &weak {
                 Some(links) => self.probe_stiff_links || links[term],
-                None if r <= 1e-6 => {
+                None if r <= 1e-6 || self.series_branch_mode != SeriesBranchMode::Standard => {
                     self.probe_stiff_links || terminals.contains(&p) || terminals.contains(&n)
                 }
-                None => blocking.contains(&p) || blocking.contains(&n),
+                None => {
+                    floating.contains(&p)
+                        || floating.contains(&n)
+                        || r <= 1.
+                            && (!self.inductors.is_empty() || !self.switches.is_empty())
+                            && (blocking.contains(&p) || blocking.contains(&n))
+                }
             };
             if !promote {
                 continue;
@@ -3602,11 +3615,14 @@ impl CircuitBuilder {
         {
             return Err(error("invalid charge corner"));
         }
-        // A floating source imposes a voltage difference. If the return
-        // path is inductive, the derivative of the capacitor component's
-        // summed KCL constrains the winding rates at a jump.
+        // The connection list is part of the checkpoint layout. Keep
+        // the original source anchors when there is no charge or flux.
+        let algebraic = self.caps.is_empty() && self.inductors.is_empty();
+        // A floating source fixes only a difference. Preserve summed
+        // capacitor KCL even for a resistive return, which can disappear
+        // next to C/h long before a leakage path actually vanishes.
         for &[p, n] in self.voltage_terminals.as_chunks::<2>().0 {
-            if self.inductors.is_empty() || p == GROUND || n == GROUND {
+            if algebraic || p == GROUND || n == GROUND {
                 self.caps.extend([(p, GROUND), (n, GROUND)]);
             }
         }
@@ -4260,6 +4276,7 @@ pub(crate) struct HistoryLte {
 struct NumericalPlans {
     spd: std::sync::OnceLock<Result<Option<Arc<crate::sparse_lu::ldl::Plan>>>>,
     current_tone: std::sync::OnceLock<bool>,
+    project_floating: std::sync::OnceLock<bool>,
     prescribed_plates: std::sync::OnceLock<Vec<PrescribedPlate>>,
     feedthrough: std::sync::OnceLock<Vec<Feedthrough>>,
     capacitive_drives: std::sync::OnceLock<Vec<usize>>,
@@ -4273,7 +4290,7 @@ struct NumericalPlans {
     nodeset_clamps: std::sync::OnceLock<Vec<(Node, f64)>>,
     dc_blocks: std::sync::OnceLock<Result<Arc<dc::Blocks>>>,
     newton_plan: std::sync::OnceLock<Result<crate::linear::NewtonPlan>>,
-    ordered_plans: [std::sync::OnceLock<Arc<factors::NewtonSlot>>; 2],
+    ordered_plans: [std::sync::OnceLock<Arc<factors::NewtonSlot>>; 3],
     condense_plan: std::sync::OnceLock<Option<Arc<condense::Plan>>>,
     tral_condense_plan: std::sync::OnceLock<Option<Arc<condense::Plan>>>,
     tral_chord_columns: std::sync::OnceLock<bool>,
@@ -4452,6 +4469,40 @@ impl std::ops::DerefMut for Core {
 }
 
 impl Core {
+    // A nonlinear device elsewhere does not change the charge balance
+    // of a floating linear capacitor network.
+    fn projects_floating_kcl(&self) -> bool {
+        if self.groups.is_empty() || !self.traits.nonlinear() {
+            return !self.groups.is_empty();
+        }
+        *self.plans.project_floating.get_or_init(|| {
+            if self.traits.osdi
+                || self.traits.nl_charge
+                    && self.groups.iter().flatten().any(|&i| self.q.kind[i] != StorageKind::Linear)
+            {
+                return false;
+            }
+            // An undriven RC island with a shunt on every plate has no
+            // external current to recover. Keep its local rows so a remote
+            // diode does not prevent passive block elimination.
+            let plate = |v: Node| v != GROUND && self.q.floating_plate[v.0];
+            !self.only_diode_charges
+                || self.traits.smooth_src
+                || !self.switch_initial_on.is_empty()
+                || !self.norton_ports.is_empty()
+                || !self.ports.is_empty()
+                || self.report_rail.is_some()
+                || !self.shorts.is_empty()
+                || !self.ic_nodes.is_empty()
+                || !self.capacitor_ic.is_empty()
+                || self.sources.iter().any(|&(p, n, _)| plate(p) || plate(n))
+                || self.diodes.iter().any(|d| plate(d.p) || plate(d.n))
+                || self.groups.iter().flatten().any(|&i| {
+                    self.init[i] != 0. || !matches!(self.g.row(i), [(j, g)] if *j == i && *g > 0.)
+                })
+        })
+    }
+
     fn prepare_history_caps(&mut self, counts: &[usize]) {
         // A single grounded capacitor has the same charge and tolerance
         // as its diagonal LTE row. Keep just that row, unless a device,
@@ -6578,7 +6629,6 @@ impl ReducedNewton {
             || !circuit.drivers.is_empty()
             || !core.norton_ports.is_empty()
             || circuit.has_delay_history()
-            || circuit.projects_floating_kcl()
         {
             return Err("unsupported_elements");
         }
@@ -10077,7 +10127,7 @@ fn summed_kcl(group: &[usize], values: &[f64], tails: &[f64]) -> f64 {
 
 // A floating capacitor component retains one summed KCL row. Jump
 // equations replace differential rows with specified charges, while
-// linear transient equations retain their ordinary G + kC rows.
+// transient equations retain their ordinary G + kC rows.
 #[derive(Debug)]
 struct Projection {
     matrix: Matrix,
@@ -10085,6 +10135,8 @@ struct Projection {
     moves: Vec<(usize, usize)>,
     differential: Vec<usize>,
     summed: Vec<bool>,
+    // Algebraic terminal KCL added to the floating transient rows.
+    terminals: Vec<(usize, usize)>,
     // Primary and secondary KVL rows and the signed turns ratio.
     perfect_couplings: Vec<(usize, usize, f64)>,
 }
@@ -10103,6 +10155,27 @@ impl Projection {
         }
         let mut differential = vec![];
         let mut rows = vec![];
+        // Include the other end of a floating source when it stores no
+        // charge. Its own KCL stays in the system. Cancelling the source
+        // current here exposes the return before numerical elimination.
+        let mut terminals = Vec::new();
+        if transient && core.shorts.is_empty() {
+            for law in core.kvl.iter().filter(|law| law.is_voltage_source) {
+                let (_, _, p, n, _) = core.linear_branches[law.voltage_term];
+                if p == GROUND || n == GROUND {
+                    continue;
+                }
+                for (plate, pin) in [(p.0, n.0), (n.0, p.0)] {
+                    if let Some(d) =
+                        dest[plate].filter(|&d| summed[d] && core.q.pat.row_is_empty(pin))
+                    {
+                        terminals.push((pin, d));
+                    }
+                }
+            }
+            terminals.sort_unstable();
+            terminals.dedup();
+        }
         for (i, target) in dest.into_iter().enumerate() {
             if let Some(d) = target {
                 rows.push((i, d));
@@ -10117,6 +10190,7 @@ impl Projection {
                 }
             }
         }
+        rows.extend_from_slice(&terminals);
         let pattern = if !transient && core.groups.is_empty() {
             // Without floating components each jump row comes entirely
             // from either the charge pattern or the static equations.
@@ -10176,6 +10250,7 @@ impl Projection {
             moves,
             differential,
             summed,
+            terminals,
             perfect_couplings,
         }
     }
@@ -11162,7 +11237,7 @@ impl Workspace {
         let projection = Projection::new(&pattern, core, false);
         // Keep the extra summed-row slots out of the DC and small-signal
         // patterns. Even structural zeros can change sparse pivot order.
-        let floating = (!core.traits.nonlinear() && !core.groups.is_empty())
+        let floating = core.projects_floating_kcl()
             .then(|| Projection::new(&pattern, core, true));
         let prepared = core
             .devices
@@ -11854,7 +11929,14 @@ impl Workspace {
             }
             self.dc_reduced = !self.dc_leaves.is_empty() || !self.dc_contacts.is_empty();
         }
-        if delta {
+        // Sum the static coefficients before multiplying by x. Summing
+        // rounded G*x terms can move an otherwise isolated return by mV.
+        let project_delta = delta
+            && self.shorts.is_empty()
+            && matches!(eq, Equation::Transient(k, _) if k != 0.);
+        if let Some(floating) = self.floating.as_mut().filter(|_| project_delta) {
+            floating.stamp_matrix(entries, 0.);
+        } else if delta {
             for &(i, j, slot) in &self.linear_terms {
                 self.rhs[i] -= entries[slot].1 * x[j];
             }
@@ -12040,14 +12122,57 @@ impl Workspace {
                 }
             }
             Equation::Transient(c, history) => {
+                let scatter_charge = |entries: &mut [(usize, f64)], rhs: &mut [f64]| {
+                    for (dev, d) in devices.iter().zip(&self.prepared) {
+                        if dev.0.has_nonlinear_charge() {
+                            d.scatter(
+                                &d.rows,
+                                &d.jq,
+                                &d.out.q,
+                                delta,
+                                &d.out.jq,
+                                c,
+                                entries,
+                                rhs,
+                            );
+                        }
+                    }
+                };
                 if let Some(floating) = self.floating.as_mut().filter(|_| c != 0.) {
-                    floating.stamp_matrix(entries, c);
-                    // The history uses the same summed and differential rows
-                    // as the projected matrix (see project_floating_history).
+                    // Fold external injections before rounding either KCL.
+                    for &(pin, d) in &floating.terminals {
+                        let value = self.rhs[pin];
+                        let tail = self.injection_tails.0[pin];
+                        self.injection_tails.add(&mut self.rhs, Node(d), value);
+                        self.injection_tails.add(&mut self.rhs, Node(d), tail);
+                    }
                     self.injection_tails
                         .project(&mut self.rhs, &circuit.core.groups);
+                    if project_delta {
+                        for (i, b) in self.rhs.iter_mut().enumerate() {
+                            for &(j, g) in floating.matrix.row(i) {
+                                *b -= g * x[j];
+                            }
+                        }
+                    }
+                    // Any device charge here lies outside the summed rows.
+                    // Scatter on the original slots before moving G + kC.
+                    if circuit.core.traits.nl_charge {
+                        scatter_charge(entries, &mut self.rhs);
+                    }
+                    floating.stamp_matrix(entries, c);
+                    if delta {
+                        for &i in &floating.differential {
+                            circuit.core.q.subtract_linear(i, x, c, &mut self.rhs[i]);
+                        }
+                    }
                     for (b, h) in self.rhs.iter_mut().zip(history) {
                         *b += h;
+                    }
+                    for &(pin, d) in &floating.terminals {
+                        if let Some(h) = history.get(pin) {
+                            self.rhs[d] += h;
+                        }
                     }
                     return;
                 }
@@ -12112,20 +12237,7 @@ impl Workspace {
                             }
                         }
                     } else {
-                        for (dev, d) in circuit.core.devices.iter().zip(&self.prepared) {
-                            if dev.0.has_nonlinear_charge() {
-                                d.scatter(
-                                    &d.rows,
-                                    &d.jq,
-                                    &d.out.q,
-                                    delta,
-                                    &d.out.jq,
-                                    c,
-                                    entries,
-                                    &mut self.rhs,
-                                );
-                            }
-                        }
+                        scatter_charge(entries, &mut self.rhs);
                     }
                 }
                 if c != 0. {
@@ -13661,7 +13773,7 @@ impl Circuit {
     }
 
     pub(crate) fn projects_floating_kcl(&self) -> bool {
-        !self.traits().nonlinear() && !self.core.groups.is_empty()
+        self.core.projects_floating_kcl()
     }
 
     // Every internal capacitor contributes equal and opposite currents.
@@ -13669,7 +13781,7 @@ impl Circuit {
     // rounded terminal histories can leave a spurious common-mode current.
     // External injections survive once, without a trapezoidal weight.
     pub(crate) fn project_floating_history(&self, history: &mut [f64], current: &[f64]) {
-        if self.projects_floating_kcl() {
+        if !history.is_empty() && self.projects_floating_kcl() {
             for group in &self.core.groups {
                 history[group[0]] = if current.is_empty() {
                     0.
@@ -14250,6 +14362,9 @@ impl Circuit {
     /// must be large, dominate the matrix and fit the border budget everywhere.
     /// Call this after selecting the adapter mode.
     pub(crate) fn favors_reduced_newton(&self) -> bool {
+        if self.projects_floating_kcl() {
+            return false;
+        }
         let w = self.workspace.lock().unwrap();
         let mut shape = None;
         // A discarded plan is the only complete eligibility check. The
@@ -18384,7 +18499,10 @@ impl Circuit {
         backend: &Backend,
         factors: &mut Option<Factorization>,
     ) -> std::result::Result<(Vec<f64>, StageReport), StageFailure> {
+        // Reduced Newton consumes physical row histories. Only the stage
+        // dispatcher receives a history with a summed KCL row in its place.
         if self.reduced_newton
+            && !self.projects_floating_kcl()
             && self.rail_rows.is_none()
             && !matches!(backend, Backend::Schur { .. })
         {
@@ -18494,7 +18612,10 @@ impl Circuit {
         stop: &AtomicBool,
     ) -> std::result::Result<(Vec<f64>, StageReport), StageFailure> {
         let mut w = self.workspace.lock().unwrap();
-        let ordered = self.ordering_policy != crate::OrderingPolicy::AmdDefault;
+        // A projected nonlinear transient and DC can have different
+        // sparse patterns even under the default ordering.
+        let ordered = self.ordering_policy != crate::OrderingPolicy::AmdDefault
+            || (self.traits().nonlinear() && w.floating.is_some());
         if (ordered || w.sparse.ordered.is_some()) && w.sparse.select_ordering(self) {
             w.stage_tangent = None;
             *factors = None;
@@ -18559,6 +18680,7 @@ impl Circuit {
             _ => (eq, None),
         };
         let fixed_sparse = w.use_cached_sparse(&w.matrix, plan, nonlinear, false)
+            && !(w.floating.is_some() && eq.positive_transient())
             && !requires_numeric_dispatch(plan, &w.matrix)
             && !(auxiliary && matches!(eq, Equation::Transient(..)));
         if fixed_sparse && !matches!(eq, Equation::Jump(..)) {
@@ -20455,6 +20577,7 @@ impl Circuit {
             }
             (r, rhs, floor)
         };
+        let winding = |i| self.source_branch(i) && self.differential(i);
         // Linearize the conserved quantity itself: sum both the charge
         // Jacobian and the nonlinear offset in stable node order.
         let charge_equation = |rows: &[usize]| {
@@ -20503,6 +20626,21 @@ impl Circuit {
             } else {
                 if !target.released(i) {
                     let mut charge = charge_equation(&[i]);
+                    if winding(i) && self.core.passive_rlc && self.core.shorts.is_empty() {
+                        // At a node incident only on windings and current
+                        // sources the voltage rate is free. Use its column
+                        // for the voltage impulse in integrated KVL,
+                        // -L i+ + (impulse_p - impulse_n) = -L i-. The
+                        // differentiated KCL still sets the finite voltage.
+                        for &(j, sign) in g.row(i) {
+                            if !self.source_branch(j)
+                                && !self.differential(j)
+                                && g.row(j).iter().all(|&(k, _)| winding(k))
+                            {
+                                charge.0.insert(n + j, sign);
+                            }
+                        }
+                    }
                     if native.is_some() && target.mode == JumpSolve::Refined && !self.core.thermal[i] {
                         charge.2 = charge.2.max(self.jump_charge_floor(&q, i));
                     }

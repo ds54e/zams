@@ -498,7 +498,7 @@ fn capacitor_ramp_ledger() -> Result<()> {
     Ok(())
 }
 
-fn check_power_diode(text: &str, check: impl Fn(&mut Simulator) -> Result<()>) -> Result<()> {
+fn check_transient_methods(text: &str, check: impl Fn(&mut Simulator) -> Result<()>) -> Result<()> {
     let deck = parse_spice_str(text, None)?;
     for method in [
         Method::SpiceTrap,
@@ -538,8 +538,225 @@ fn check_output(sim: &Simulator, v: f64, expected: f64, tol: f64, be_tol: f64) {
 }
 
 #[test]
+fn isolated_output_preserves_its_only_return() -> Result<()> {
+    let pulse = "E1 s g p 0 1\nVp p 0 PULSE(0 12 1u 50n 50n 5u 10u)";
+    for (drive, isolation, extra, return_v, expected) in [
+        ("V1 s g 12", "100meg", "", 0., 1200. / 100.1),
+        (pulse, "1g", "", 0., 0.637442),
+        // Exercise delta Newton and a real 1 nA return through 100 Mohm.
+        (
+            pulse,
+            "100meg",
+            "D2 y 0 dd\nR9 y 0 10k\n.model dd d(is=1e-14)\nIret 0 s 1n",
+            0.1,
+            0.637442,
+        ),
+    ] {
+        check_transient_methods(
+            &format!(
+                "Isolated output
+{drive}
+Rs s o 0.1
+Co o g 10u
+Rl o g 100
+Riso g 0 {isolation}
+{extra}
+.tran 10n 30u"
+            ),
+            |sim| {
+                let [o, g] = ["o", "g"].map(|v| sim.circuit.node(v).unwrap());
+                while sim.time < 29e-6 {
+                    sim.step(29e-6)?;
+                    assert!(
+                        (sim.voltage(g) - return_v).abs() < 1e-9,
+                        "return at {} s",
+                        sim.time
+                    );
+                }
+                check_output(sim, sim.voltage(o) - return_v, expected, 1e-4, 0.01);
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn floating_dividers_keep_summed_kcl_with_a_separate_diode() -> Result<()> {
+    // Separate input rails give the summed row an extra sparse column.
+    let deck = parse_spice_str(
+        "Isolated storage
+V1 in 0 5
+V2 rail 0 5
+R1 in a 1G
+R2 a 0 1G
+R3 rail b 1G
+R4 b 0 1G
+Cf a b 2.2u
+D2 y 0 dd
+R9 y 0 10k
+I2 0 y PULSE(0 10u 100n 1n 1n 2u 5u)
+.model dd d(is=1e-14 cjo=10p)
+.tran 1n 1u",
+        None,
+    )?;
+    let run = |osdi_workers| -> Result<_> {
+        let config = Config {
+            osdi_workers,
+            backend: linear::Backend::Sparse,
+            ..deck.transient_config()?
+        };
+        let mut sim = configured_simulator(&deck, config)?;
+        // The separate junction must still charge on its own 100 ns scale.
+        sim.advance(180e-9)?;
+        assert!((0.05..0.06).contains(&sim.voltage(sim.circuit.node("y").unwrap())));
+        sim.advance(1e-6)?;
+        for name in ["a", "b"] {
+            assert!((sim.voltage(sim.circuit.node(name).unwrap()) - 2.5).abs() < 1e-10);
+        }
+        Ok((
+            sim.trajectory_hash,
+            sim.x.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        ))
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
+fn inductive_cut_obeys_the_outgoing_current() -> Result<()> {
+    for (source, startup, edge) in [("PWL(0 0 10n 0 10n 1m)", "", 10e-9), ("1m", "uic", 0.)] {
+        check_transient_methods(
+            &format!(
+                "Current-driven winding
+I1 0 a {source}
+L1 a b 1u
+R1 b 0 10
+.tran 1n 60n {startup}"
+            ),
+            |sim| {
+                let [a, b] = ["a", "b"].map(|v| sim.circuit.node(v).unwrap());
+                let i = sim.circuit.branch("l1").unwrap();
+                if edge != 0. {
+                    sim.advance(9e-9)?;
+                    assert_eq!(sim.voltage(i), 0.);
+                    sim.advance(edge)?;
+                }
+                // The voltage impulse is over at the right limit.
+                assert!((sim.voltage(i) - 1e-3).abs() < 1e-14);
+                assert!((sim.voltage(a) - sim.voltage(b)).abs() < 1e-12);
+                sim.advance(20e-9)?;
+                assert!((sim.voltage(b) - 0.01).abs() < 1e-12);
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn series_inductors_conserve_oriented_flux_at_uic() -> Result<()> {
+    for (pins, sign) in [("m 0", 1.), ("0 m", -1.)] {
+        check_transient_methods(
+            &format!(
+                "Series flux
+L1 a m 1u ic=3m
+L2 {pins} 2u
+R1 a 0 10
+.tran 1n 200n uic"
+            ),
+            |sim| {
+                let i = |name| sim.voltage(sim.circuit.branch(name).unwrap());
+                // (1 uH * 3 mA + 2 uH * 0 A) / 3 uH = 1 mA.
+                assert!((i("l1") - 1e-3).abs() < 1e-14);
+                assert!((i("l2") - sign * 1e-3).abs() < 1e-14);
+                sim.advance(50e-9)?;
+                let v = sim.voltage(sim.circuit.node("a").unwrap());
+                check_output(sim, v, -0.01 * (-50_f64 / 300.).exp(), 1e-7, 3e-6);
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+// Bound the work on a regression to sub-femtosecond steps at turn-off.
+fn advance_rectifier(sim: &mut Simulator, stop: f64) -> Result<()> {
+    while sim.time < stop {
+        assert!(sim.stats.accepted < 80_000, "stalled at {} s", sim.time);
+        sim.step(stop)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn power_diode_isolated_bridge_crosses_zero_current() -> Result<()> {
+    // The inductive references are from ngspice-47. For the resistive
+    // bridge, a 2 us maximum step gives 13.15421 V.
+    for (line, reference) in [
+        ("Rs s x 0.1\nLs x a 100u", 13.2314),
+        ("Rs s x 0.1\nLs x a 1m", 15.1112),
+        ("Rs s a 0.1", 13.15421),
+    ] {
+        check_transient_methods(
+            &format!(
+                "Isolated bridge
+Vac s n sin(0 17 50)
+{line}
+D1 a p dm
+D2 n p dm
+D3 0 a dm
+D4 0 n dm
+C1 p 0 470u
+R1 p 0 50
+.model dm d(is=1e-9)
+.tran 20u 60m"
+            ),
+            |sim| {
+                advance_rectifier(sim, 59.9e-3)?;
+                check_output(
+                    sim,
+                    sim.voltage(sim.circuit.node("p").unwrap()),
+                    reference,
+                    0.002,
+                    0.03,
+                );
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn power_diode_half_wave_with_only_diffusion_charge() -> Result<()> {
+    check_transient_methods(
+        "Half-wave rectifier
+Vin in 0 SIN(0 17 50)
+L1 in a 100u
+D1 a out dm
+C1 out 0 470u
+R1 out 0 50
+.model dm d(is=1e-9 rs=1m tt=1n)
+.tran 20u 19m",
+        |sim| {
+            let out = sim.circuit.node("out").unwrap();
+            let winding = sim.circuit.branch("l1").unwrap();
+            advance_rectifier(sim, 10e-3)?;
+            let peak = sim.voltage(out);
+            assert!(peak > 13. && sim.voltage(winding).abs() < 2e-9);
+            advance_rectifier(sim, 19e-3)?;
+            // During blocking only the 50 ohm load discharges the 470 uF capacitor.
+            let ratio = sim.voltage(out) / peak;
+            assert!((ratio - (-9_f64 / 23.5).exp()).abs() < 2e-4, "{ratio}");
+            Ok(())
+        },
+    )
+}
+
+#[test]
 fn power_diode_turnoff_preserves_rc_decay() -> Result<()> {
-    check_power_diode(
+    check_transient_methods(
         "Inductive rectifier
 Vin in 0 pulse(0 5 1u 1n 1n 1 2)
 L1 in a 10u
@@ -566,7 +783,7 @@ R1 out 0 100
 #[test]
 fn power_diode_blocking_clamp_releases_to_divider() -> Result<()> {
     for (diode, rs) in [("D1 sw in dm", 0.02), ("R1 sw j 0.02\nD1 j in dm", 0.)] {
-        check_power_diode(
+        check_transient_methods(
             &format!(
                 "Switched divider
 Vin in 0 5
@@ -595,7 +812,7 @@ S1 sw 0 g 0 sm
 #[test]
 fn power_diode_switch_with_only_diffusion_charge() -> Result<()> {
     for ron in [1., 0.001] {
-        check_power_diode(
+        check_transient_methods(
             &format!(
                 "Switched reverse-biased diode
 V1 in 0 5
@@ -623,7 +840,7 @@ D1 0 a dm
 
 #[test]
 fn power_diode_synchronous_buck_crosses_dead_time() -> Result<()> {
-    check_power_diode(
+    check_transient_methods(
         "Synchronous buck with body diodes
 Vin in 0 12
 Vh gh 0 pulse(0 5 20n 5n 5n 400n 1u)
@@ -662,7 +879,7 @@ fn average_output(sim: &mut Simulator, start: f64, stop: f64) -> Result<f64> {
 
 #[test]
 fn power_diode_half_wave_rectifier_repeats_turnoff() -> Result<()> {
-    check_power_diode(
+    check_transient_methods(
         "Half-wave rectifier with source inductance
 Vin in 0 SIN(0 12 50k)
 L1 in a 1u
@@ -681,7 +898,7 @@ R1 out 0 20
 
 #[test]
 fn power_diode_buck_recovers_diffusion_charge() -> Result<()> {
-    check_power_diode(
+    check_transient_methods(
         "Buck converter with diffusion charge
 Vin in 0 5
 Vg g 0 PULSE(0 1 0 10n 10n 0.5u 1u)

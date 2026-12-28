@@ -5240,7 +5240,10 @@ impl Simulator {
         let replay = !c.drivers.is_empty() && !c.traits().osdi;
         // Fill the whole flat RHS in one pass. Only non-storage rows can
         // need the KCL correction, even when a storage charge is exactly zero.
-        let algebraic = if spice && !wiener {
+        // A floating KCL sum can include an algebraic source terminal.
+        // Its roundoff residual is not an injection into the weak return.
+        let projected_tr = method == Method::TrBdf2 && c.projects_floating_kcl();
+        let algebraic = if (spice || projected_tr) && !wiener {
             let cache = &mut scratch.algebraic;
             let (_, rows) = match cache {
                 Some(entry) if Arc::ptr_eq(&entry.0, &c.topology) => entry,

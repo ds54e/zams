@@ -14,8 +14,8 @@ use std::sync::{Arc, Weak};
 
 pub(super) type NewtonSlot = std::sync::OnceLock<Result<crate::linear::NewtonPlan>>;
 
-// Only opt-in workspaces need a separate normal AMD factor for DC. The
-// positive transient factor always lives in sparse[0], Jump in sparse[1].
+// A distinct transient ordering or projected pattern needs a separate AMD
+// factor for DC. The positive transient factor lives in sparse[0], Jump in sparse[1].
 #[derive(Debug)]
 pub(super) struct OrderedFactors {
     policy: OrderingPolicy,
@@ -71,6 +71,9 @@ impl FactorCaches {
         use OrderingPolicy::*;
         let policy = circuit.ordering_policy;
         let shared = match policy {
+            AmdDefault if circuit.traits().nonlinear() && circuit.projects_floating_kcl() => {
+                Some(2)
+            }
             AmdDefault => None,
             NestedDissection => Some(0),
             AutoPex => Some(1),
