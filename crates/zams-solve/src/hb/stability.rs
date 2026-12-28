@@ -1152,6 +1152,7 @@ fn multipliers(
     let mut bound = vec![vec![0_f64; groups]; groups];
     let mut directly_contractive = true;
     let mut blocks = ChargeBlocks::new(n);
+    // One scratch must accumulate both wave transfers across the entire mesh.
     let workers = if ports.is_empty() { workers } else { 1 };
     // Charge maps cost less than full step workspaces. Use spare capacity
     // for contiguous phases per lane, leaving serial and wave solves streamed.
@@ -1889,8 +1890,8 @@ fn publish_for(analysis: &str, result: Assessment<()>) -> Result<()> {
 // For a junction the incremental energy C(t) u²/2 has derivative
 // u d(Cu)/dt - C'(t) u²/2. Bound the worst loss of damping between
 // samples using the Fourier voltage and slew envelopes. Without avalanche
-// the conductance increases with voltage, as does dC/dV up to the
-// depletion knee (constant beyond it) plus the diffusion term.
+// the conductance increases with voltage. The depletion contribution to
+// dC/dV increases up to the depletion knee and stays constant beyond it.
 fn junction_damping(c: &Circuit, orbit: &HarmonicBalance, load: &mut Matrix) -> bool {
     let mut counted = 0;
     for d in &c.core.diodes {
@@ -1911,12 +1912,20 @@ fn junction_damping(c: &Circuit, orbit: &HarmonicBalance, load: &mut Matrix) -> 
             slew += h as f64 * peak;
         }
         slew *= super::TAU * orbit.frequency_hz;
-        if d.breakdown.is_some() || d.level_one && dc - swing < -3. * d.vt {
+        if d.breakdown.is_some() {
             return false;
         }
-        let Some(curvature) = c.core.devices[index].0.ac_charge_curvature(dc + swing) else {
+        let Some(mut curvature) = c.core.devices[index].0.ac_charge_curvature(dc + swing) else {
             return false;
         };
+        // Below -3 VT, level-one leakage gives G proportional to V^-4.
+        // G is continuous, but G' (and hence the TT contribution) peaks
+        // just below the join at 4/3 of its right limit. Both branches
+        // increase separately, so only a crossing needs this factor.
+        let join = -3. * d.vt;
+        if d.level_one && dc - swing < join && dc + swing >= join {
+            curvature *= 4. / 3.;
+        }
         let lower = d.tangent(dc - swing).2 - 0.5 * slew * curvature;
         if !lower.is_finite() || curvature < 0. {
             return false;

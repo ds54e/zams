@@ -109,17 +109,27 @@ fn charge_step(
     step: &mut [Vec<Z>],
     ports: &[WavePort],
 ) -> Result<bool> {
-    let mut launches = false;
-    for (j, &row) in rows.iter().enumerate() {
+    let mut solve = |row: usize, rhs: &mut [f64]| {
         rhs.fill(0.);
         rhs[row] = scale;
         lu.solve(rhs, work);
-        launches |= ports
+        ports
             .iter()
-            .any(|port| port.launch.iter().any(|(node, _)| rhs[node.0] != 0.));
+            .any(|port| port.launch.iter().any(|(node, _)| rhs[node.0] != 0.))
+    };
+    let mut launches = false;
+    for (j, &row) in rows.iter().enumerate() {
+        launches |= solve(row, rhs);
         for (out, &r) in step.iter_mut().zip(rows) {
             out[j].re = c.row(r).iter().map(|&(col, v)| v * rhs[col]).sum();
         }
+    }
+    // A fixed capacitor outside a reduced charge map can still launch a
+    // wave. Probe every nonzero C row not already solved for the map.
+    if !ports.is_empty() && !launches {
+        launches = (0..c.dim()).any(|row| {
+            c.row(row).iter().any(|&(_, v)| v != 0.) && !rows.contains(&row) && solve(row, rhs)
+        });
     }
     if step.iter().flatten().any(|z| !z.is_finite()) {
         return Err(error("non-finite HB PNoise variational step"));

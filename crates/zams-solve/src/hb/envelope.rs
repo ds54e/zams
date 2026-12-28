@@ -480,6 +480,24 @@ mod tests {
     use crate::{AnalyticWaveform, CircuitBuilder, NonlinearCapacitor};
 
     #[test]
+    fn clamped_arm_current_does_not_shift_charge_history_between_phases() -> Result<()> {
+        let c = crate::parse_netlist("I1 0 x SIN(0 1 1)\nR1 x 0 1\nC1 x 0 1")?;
+        let (driven, mut x) = c.driven_hb(1., 1, None)?;
+        // The extra spectral coordinate carries arm current, never charge.
+        for band in &mut x {
+            band.push(Z::default());
+        }
+        let mut history = ChargeHistory::stationary(&driven.system, &x, 4)?;
+        x[0][0].re = 4.;
+        x[1][0] = Z::new(0.5, -1.);
+        x[1][1].re = 7.;
+        history.advance(charge_samples(&driven.system, &x, 4)?);
+        // A 1 F capacitor sees 4 + cos(theta) + 2 sin(theta).
+        assert_eq!(history.difference, [[5.], [6.], [3.], [2.]]);
+        Ok(())
+    }
+
+    #[test]
     fn missing_envelope_charge_slot_is_an_error() {
         let mut g = Matrix::new(2);
         g.add(1, 1, 1.);

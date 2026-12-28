@@ -831,13 +831,60 @@ impl crate::DeviceEval for TanhGm {
 
 #[test]
 fn pierce_slow_bias_tracks_the_thermal_seed_to_saturation() -> Result<()> {
+    let run = |threads| -> Result<_> {
+        let point = pierce(threads, 1e6, 0.)?;
+        let r = point.report.unwrap();
+        let f = point.orbit.frequency_hz;
+        assert!(r.coupled && r.one_minus_mu2 > 0.);
+        // Independent 31-harmonic operating point.
+        assert!((f - 10_009_855.949).abs() < 0.01);
+        assert!((r.arm_current_a - 2.2314e-3).abs() < 1e-7);
+        assert!((-r.neg_r_start_ohm / r.esr_ohm - 3.114).abs() < 1e-3);
+        // Carrier RK4 at 1024 steps per 100 ns from the thermal arm
+        // current alone. Interpolate |I| peaks to 10% and 90% of
+        // 2.231402 mA. Doubling from 512 moved both by < 0.5 ns.
+        assert!((r.t_start_s - 3.919204e-3).abs() < 60e-9);
+        assert!((r.t_90_s - 5.422273e-3).abs() < 60e-9);
+        Ok([f, r.arm_current_a, r.t_start_s, r.t_90_s, r.mu2_abs].map(f64::to_bits))
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+// A square-law current from the gate to ground rectifies the drain swing.
+struct Rectifier([Node; 2], f64);
+
+impl crate::DeviceEval for Rectifier {
+    fn nodes(&self) -> &[Node] {
+        &self.0
+    }
+    fn is_time_invariant(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_resist(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_charge(&self) -> bool {
+        false
+    }
+    fn evaluate(&self, p: &crate::EvalPoint<'_>, s: &mut crate::LocalStamp) -> crate::EvalFlags {
+        s.f[1] = self.1 * p.x[0].powi(2);
+        s.jf[2] = 2. * self.1 * p.x[0];
+        crate::EvalFlags::default()
+    }
+}
+
+fn pierce(threads: usize, rg: f64, rectifier: f64) -> Result<crate::ResonatorPoint> {
     let build = |arm: bool| -> Result<_> {
         let mut b = CircuitBuilder::new();
         let [d, g] = ["d", "g"].map(|s| b.node(s));
         b.inductor(d, GROUND, 1e-3);
         b.resistor(d, GROUND, 20e3);
         b.device(Box::new(TanhGm([g, d, GROUND], 0.15e-3, 2.)));
-        b.resistor(g, GROUND, 1e6);
+        b.resistor(g, GROUND, rg);
+        if rectifier != 0. {
+            b.device(Box::new(Rectifier([d, g], rectifier)));
+        }
         for v in [g, d] {
             b.capacitor(v, GROUND, 20e-12);
         }
@@ -850,7 +897,9 @@ fn pierce_slow_bias_tracks_the_thermal_seed_to_saturation() -> Result<()> {
             b.capacitor(z, g, 0.02533e-12);
             pins = [[d, a], [a, z], [z, g]];
         }
-        Ok((b.build()?, pins))
+        let c = b.build()?;
+        c.set_osdi_workers(threads);
+        Ok((c, pins))
     };
     let (full, pins) = build(true)?;
     let open = build(false)?.0;
@@ -860,25 +909,33 @@ fn pierce_slow_bias_tracks_the_thermal_seed_to_saturation() -> Result<()> {
         harmonics: 22,
         initial_amplitude: 0.02,
     };
-    let run = |threads| -> Result<_> {
-        full.set_osdi_workers(threads);
-        open.set_osdi_workers(threads);
-        let point = full.harmonic_balance_resonator(&open, options, pins, true)?;
-        let r = point.report.unwrap();
-        let f = point.orbit.frequency_hz;
-        assert!(r.coupled && r.one_minus_mu2 > 0.);
-        // Independent 31-harmonic operating point.
-        assert!((f - 10_009_855.949).abs() < 0.01);
-        assert!((r.arm_current_a - 2.2314e-3).abs() < 1e-7);
-        assert!((-r.neg_r_start_ohm / r.esr_ohm - 3.114).abs() < 1e-3);
-        // Carrier RK4 with 256 steps/cycle, initially only the arm
-        // current at the thermal seed. Interpolate successive |I| peaks.
-        // Halving the step from 128 moved each crossing by < 0.4 us.
-        assert!((r.t_start_s - 3.919208e-3).abs() < 1e-6);
-        assert!((r.t_90_s - 5.422286e-3).abs() < 1e-6);
-        Ok([f, r.arm_current_a, r.t_start_s, r.t_90_s, r.mu2_abs].map(f64::to_bits))
-    };
-    assert_eq!(run(1)?, run(4)?);
+    full.harmonic_balance_resonator(&open, options, pins, true)
+}
+
+#[test]
+fn pierce_rectified_gate_bias_tracks_slow_and_fast_startup() -> Result<()> {
+    // Same carrier RK4 reference, using the indicated final arm currents.
+    // Refining from 512 to 1024 steps per 100 ns moved each time by < 1 ns.
+    for (rg, coupled, current, t10, t90) in [
+        (1e6, true, 2.222947e-3, 3.917967e-3, 5.416341e-3),
+        (1e5, false, 2.055379e-3, 4.114536e-3, 5.623247e-3),
+    ] {
+        let run = |threads| -> Result<_> {
+            let point = pierce(threads, rg, 0.1 / rg)?;
+            let r = point.report.unwrap();
+            let h = &point.orbit.harmonics;
+            // The drain inductor shorts DC. Gate KCL gives Vg = -0.1 <Vd²>.
+            let bias = h[0][1].re;
+            let mean_square = 2. * h[1..].iter().map(|v| v[0].norm2()).sum::<f64>();
+            assert!(bias < -0.01 && (bias + 0.1 * mean_square).abs() < 1e-10);
+            assert_eq!(r.coupled, coupled);
+            assert!((r.arm_current_a - current).abs() < 1e-9);
+            assert!((r.t_start_s - t10).abs() < 60e-9);
+            assert!((r.t_90_s - t90).abs() < 60e-9);
+            Ok([bias, r.arm_current_a, r.t_start_s, r.t_90_s].map(f64::to_bits))
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
     Ok(())
 }
 
@@ -886,7 +943,7 @@ fn pierce_slow_bias_tracks_the_thermal_seed_to_saturation() -> Result<()> {
 fn unilateral_dense_current_preserves_both_rc_poles() -> Result<()> {
     use crate::floquet::{ForcedOrbit, NoiseReadout, NoiseSource, NoiseSpectrum, Shooting};
     use crate::{Config, Method, Simulator};
-    let run = |threads, cg, cl| -> Result<_> {
+    let stage = |cg, cl| -> Result<_> {
         let mut b = CircuitBuilder::new();
         let [s, input, out] = ["s", "in", "out"].map(|name| b.node(name));
         let wave = AnalyticWaveform::parse("sin", &[0., 0.2, 1e6], 1e-9, 1e-6)?;
@@ -899,6 +956,34 @@ fn unilateral_dense_current_preserves_both_rc_poles() -> Result<()> {
             }
         }
         b.device(Box::new(TanhGm([input, out, GROUND], 1e-3, 1.)));
+        Ok((b, out))
+    };
+    let shoot = |c, threads| -> Result<_> {
+        let sim = Simulator::new(
+            c,
+            Config {
+                method: Method::TrBdf2,
+                initial_step: 1e-9,
+                max_step: 1e-9,
+                adaptive: false,
+                osdi_workers: threads,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        ForcedOrbit::shoot(
+            &sim,
+            Shooting {
+                period: 1e-6,
+                max_newton: 10,
+                atol: 1e-9,
+                rtol: 1e-7,
+            },
+        )
+    };
+    let run = |threads, cg, cl| -> Result<_> {
+        let (b, out) = stage(cg, cl)?;
         let c = b.build()?;
         c.set_osdi_workers(threads);
         let hb = c.harmonic_balance(1e6, 5)?;
@@ -914,28 +999,7 @@ fn unilateral_dense_current_preserves_both_rc_poles() -> Result<()> {
             )])
         };
         let hb_psd = c.hb_pnoise(&hb, 1e5, out, noise)?.output_psd;
-        let sim = Simulator::new(
-            c,
-            Config {
-                method: Method::TrBdf2,
-                initial_step: 1e-9,
-                max_step: 1e-9,
-                adaptive: false,
-                osdi_workers: threads,
-                ..Default::default()
-            },
-            vec![],
-            true,
-        )?;
-        let orbit = ForcedOrbit::shoot(
-            &sim,
-            Shooting {
-                period: 1e-6,
-                max_newton: 10,
-                atol: 1e-9,
-                rtol: 1e-7,
-            },
-        )?;
+        let orbit = shoot(c, threads)?;
         orbit.require_stable()?;
         let pss_psd = orbit.pnoise(1e5, out, NoiseReadout::TimeAverage, noise)?;
         // White current injected after the mixer sees just the output RC.
@@ -951,6 +1015,18 @@ fn unilateral_dense_current_preserves_both_rc_poles() -> Result<()> {
     };
     for (cg, cl) in [(true, true), (true, false), (false, true)] {
         assert_eq!(run(1, cg, cl)?, run(4, cg, cl)?);
+    }
+    for threads in [1, 4] {
+        let (mut b, out) = stage(true, true)?;
+        // The varying gm is unilateral. The output pole is +10^6 /s.
+        b.vccs(out, GROUND, out, GROUND, -1.01e-3);
+        let c = b.build()?;
+        c.set_osdi_workers(threads);
+        let hb = c.harmonic_balance(1e6, 5).unwrap_err();
+        let pss = shoot(c, threads)?.require_stable().unwrap_err();
+        for err in [hb, pss] {
+            assert!(err.to_string().contains("unstable orbit"), "{err}");
+        }
     }
     Ok(())
 }
@@ -1043,18 +1119,74 @@ fn wave_driven_rc_can_be_downstream_but_must_decay() -> Result<()> {
 
     // Common-source stage in saturation, zero channel length modulation.
     // The line and gate resistor divide the drive by 1.05. Only gm(t)
-    // varies, leaving the output pole at -1/(1k * 10p).
-    let mos = crate::parse_netlist(&format!(
-        "{line}
-        Vdd vdd 0 1.5
-        Rd vdd b 1k
-        M1 b z 0 0 nm w=10u l=1u
-        .model nm nmos(level=1 vto=0.4 kp=100u)
-        Cl b 0 10p"
-    ))?;
-    let peak = 2. * mos.harmonic_balance(1e6, 9)?.harmonics[1][mos.node("b").unwrap().0].abs();
-    let expected = (0.6 / 1.05 - 0.4) * 0.05 / 1.05 / 1f64.hypot(std::f64::consts::TAU * 1e-2);
-    assert!((peak - expected).abs() < 1e-8, "{peak} vs {expected}");
+    // varies. With MJ=0 the drain junction adds CBD directly to Cl.
+    let stage = |model: &str| {
+        format!(
+            "{line}
+            Vdd vdd 0 1.5
+            Rd vdd b 1k
+            M1 b z 0 0 nm w=10u l=1u
+            .model nm nmos(level=1 vto=0.4 kp=100u {model})
+            Cl b 0 10p"
+        )
+    };
+    for (model, tau) in [("", 10e-9), ("cbd=10p mj=0", 20e-9)] {
+        let run = |threads| -> Result<_> {
+            let mos = crate::parse_netlist(&stage(model))?;
+            mos.set_osdi_workers(threads);
+            let hb = mos.harmonic_balance(1e6, 9)?;
+            let peak = 2. * hb.harmonics[1][mos.node("b").unwrap().0].abs();
+            let expected =
+                (0.6 / 1.05 - 0.4) * 0.05 / 1.05 / 1f64.hypot(std::f64::consts::TAU * 1e6 * tau);
+            assert!((peak - expected).abs() < 1e-8, "{peak} vs {expected}");
+            Ok(hb)
+        };
+        assert!(same_orbit(&run(1)?, &run(4)?));
+    }
+    for threads in [1, 4] {
+        // Gate-drain overlap lets stored charge launch a wave back onto the line.
+        let feedback = crate::parse_netlist(&stage("cgdo=100p"))?;
+        feedback.set_osdi_workers(threads);
+        let err = feedback.harmonic_balance(1e6, 9).unwrap_err();
+        assert!(err.to_string().contains("dynamic wave feedback"), "{err}");
+
+        // With 20 pF and 1 mH, -0.4 uS net gives poles near +1e4 ± 7.07e6j.
+        // Backward Euler hides this growth on the initial grids. Once sampled
+        // gm is identified as unilateral the fixed output block must still fail.
+        let mos = crate::parse_netlist(&format!(
+            "{}\nLr b vdd 1m\nGbad b vdd b vdd -1.0004m",
+            stage("cbd=10p mj=0")
+        ))?;
+        mos.set_osdi_workers(threads);
+        let err = mos.harmonic_balance(1e6, 9).unwrap_err();
+        assert!(err.to_string().contains("unstable orbit"), "{err}");
+    }
+    Ok(())
+}
+
+#[test]
+fn static_line_charge_with_negative_conductance_refuses_mos_orbit() -> Result<()> {
+    // At DC the source contributes 10 mS to z, less than the 15 mS
+    // negative conductance. Disconnecting the waves hides this growth.
+    let run = |threads| -> Result<_> {
+        let c = crate::parse_netlist(
+            "V1 s 0 SIN(-0.3 0.05 1meg)
+            Rs s a 100
+            T1 a 0 z 0 z0=50 td=10n
+            Cz z 0 1n
+            Gneg z 0 z 0 -15m
+            Vdd vdd 0 1.5
+            Rd vdd b 1k
+            M1 b z 0 0 nm w=10u l=1u
+            .model nm nmos(level=1 vto=0.4 kp=100u)
+            Cl b 0 10p",
+        )?;
+        c.set_osdi_workers(threads);
+        let err = c.harmonic_balance(1e6, 9).unwrap_err().to_string();
+        assert!(err.contains("dynamic wave feedback"), "{err}");
+        Ok(err)
+    };
+    assert_eq!(run(1)?, run(4)?);
     Ok(())
 }
 
@@ -1084,23 +1216,64 @@ fn fast_junction_modulation_can_exhaust_wave_damping() -> Result<()> {
 }
 
 #[test]
+fn reverse_level_one_junction_bounds_both_sides_of_the_leakage_join() -> Result<()> {
+    let line = "Rs s a 50
+        T1 a 0 b 0 z0=50 td=10n
+        Rb b 0 1k
+        D1 b 0 dm";
+    let run = |threads| -> Result<_> {
+        let c = crate::parse_netlist(&format!(
+            "V1 s 0 SIN(-0.5 0.05 1meg)\n{line}\n.model dm d(level=1 is=1p cjo=10p)"
+        ))?;
+        assert!(c.core.diodes[0].level_one);
+        c.set_osdi_workers(threads);
+        c.harmonic_balance(1e6, 9)
+    };
+    assert!(same_orbit(&run(1)?, &run(4)?));
+
+    let c = crate::parse_netlist(&format!(
+        "V1 s 0 0\n{line}\n.model dm d(level=1 is=1m tt=1n)"
+    ))?;
+    let b = c.node("b").unwrap().0;
+    let vt = c.core.diodes[0].vt;
+    let (_, cap) = c.transient_jacobians(0., &c.initial())?;
+    let ports = wave_ports(&c)?;
+    let mut orbit = HarmonicBalance {
+        frequency_hz: 1e6,
+        harmonics: vec![vec![Z::default(); cap.dim()]; 2],
+        fft_size: 16,
+    };
+    orbit.harmonics[0][b].re = -3. * vt;
+    orbit.harmonics[1][b].re = 0.025 * vt;
+    assert!(dissipative_wave_load(&c, &cap, &ports, &orbit));
+    // At 8 GHz the upper endpoint alone costs 2.54 mS, below the
+    // 2.80 mS available. The left limit at -3 VT costs 3.23 mS.
+    orbit.frequency_hz = 8e9;
+    assert!(!dissipative_wave_load(&c, &cap, &ports, &orbit));
+    Ok(())
+}
+
+#[test]
 fn charge_and_wave_can_form_a_loop_across_phases() -> Result<()> {
     let ports = [WavePort {
         input: Node(1),
         launch: vec![(Node(1), 0.5)],
         group: 0,
     }];
-    let mut step = StepScratch::new(2, 1, 1);
     let (mut g, mut cap) = identity_pencil(2);
     cap.replace_row(1, vec![]);
     let mut forward = g.clone();
     forward.add(0, 1, 1.);
-    step.driven(&(forward, cap.clone()), &[0], &ports, 2., 2.)?;
     // At this phase only the reverse path exists. Stored charge
     // carries the excitation from the preceding phase into the wave.
     g.add(1, 0, 1.);
-    let err = step.driven(&(g, cap), &[0], &ports, 2., 2.).unwrap_err();
-    assert!(err.to_string().contains("dynamic wave feedback"));
+    let samples = [(forward, cap.clone()), (g, cap)];
+    for rows in [&[0][..], &[]] {
+        for threads in [1, 4] {
+            let err = multipliers(&samples, rows, 1., &ports, None, false, threads).unwrap_err();
+            assert!(err.to_string().contains("dynamic wave feedback"), "{err}");
+        }
+    }
     Ok(())
 }
 
