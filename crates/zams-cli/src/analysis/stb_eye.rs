@@ -1,6 +1,8 @@
 //! Ranked card derivatives on the same deck points as the other analyses.
 use super::{lti, required, scalar, Backend, Flags, LoadedDeck, Probe, Result, Table};
-use std::collections::BTreeSet;
+use crate::devices::Extra;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use zams_solve::adjoint::TransientParameter;
 use zams_solve::eye_adjoint::{eye_adjoint, Active, EyeSpec};
 use zams_solve::stb_adjoint::{LoopGain, MarginGradient};
@@ -22,17 +24,49 @@ The two zero-based indices identify the limiting one/zero UIs for height or late
 crossings for width and jitter. Duty-cycle distortion uses all crossings.
 Use zams wave eye for an existing recording.";
 
-// Keep the requested public spelling, even if a deck alias or MOS threshold
-// suffix is translated to a different name internally.
+// The solver differentiates the assembled stamp. Keep the requested name
+// and the chain rule back to one card, including inherited multiplicity.
+struct Card<'a> {
+    name: &'a str,
+    nominal: Option<f64>,
+    scale: f64,
+}
+
+impl Card<'_> {
+    fn gradient(&self, effective: f64, derivative: f64) -> Result<[f64; 3]> {
+        let nominal = self.nominal.unwrap_or(effective / self.scale);
+        let sensitivity = derivative * self.scale;
+        let normalized = nominal * sensitivity;
+        if !normalized.is_finite() {
+            return Err(format!("non-finite normalized sensitivity for {}", self.name).into());
+        }
+        Ok([nominal, sensitivity, normalized])
+    }
+}
+
 fn parameters<'a, T>(
     deck: &LoadedDeck,
     flags: &'a Flags,
     primitive: impl Fn(String) -> T,
-) -> Result<(Vec<&'a str>, Vec<T>)> {
+) -> Result<(Vec<Card<'a>>, Vec<T>)> {
     let mut seen = BTreeSet::new();
-    let mut names = Vec::new();
+    let mut cards = Vec::new();
     let mut params = Vec::new();
     if let Some(list) = flags.get("--sens") {
+        let mut copies: BTreeMap<_, _> = deck
+            .elements()
+            .iter()
+            .filter(|e| matches!(e.kind, 'i' | 's' | 'w') && e.multiplier != 1.)
+            .map(|e| (e.name.as_str(), e.multiplier))
+            .collect();
+        for (extra, _) in &deck.extra {
+            if let Extra::CurrentSwitch {
+                name, multiplier, ..
+            } = extra
+            {
+                copies.insert(name, *multiplier);
+            }
+        }
         for name in list.split(',').map(str::trim) {
             crate::deck::probe::validate_name(name, "--sens parameter")?;
             let mut key = deck.element_name(name)?.to_ascii_lowercase();
@@ -48,11 +82,33 @@ fn parameters<'a, T>(
             if !seen.insert(identity) {
                 return Err(format!("duplicate --sens parameter {name}").into());
             }
-            names.push(name);
+            // R and MOS derivatives already include their copies in the
+            // solver. C, L and controlled sources have explicit card axes.
+            let (nominal, scale) =
+                if let Some(&(value, scale)) = deck.sensitivity_nominals.get(&key) {
+                    (Some(value), scale)
+                } else {
+                    let (device, axis) = key.rsplit_once('.').unwrap_or((&key, ""));
+                    let current = |source: &str| {
+                        deck.current_multiplier(source)
+                            .or_else(|| copies.get(source).copied())
+                    };
+                    let scale = match axis {
+                        "dc" | "acmag" | "offset" => current(device),
+                        "ron" | "roff" => copies.get(device).map(|m| m.recip()),
+                        _ => current(&key),
+                    };
+                    (None, scale.unwrap_or(1.))
+                };
+            cards.push(Card {
+                name,
+                nominal,
+                scale,
+            });
             params.push(primitive(key));
         }
     }
-    Ok((names, params))
+    Ok((cards, params))
 }
 
 const COLUMNS: [&str; 7] = [
@@ -112,7 +168,7 @@ pub(super) fn stb(
     } else {
         LoopGain::Middlebrook
     };
-    let (names, params) = parameters(deck, flags, AcMismatchParameter::Primitive)?;
+    let (cards, params) = parameters(deck, flags, AcMismatchParameter::Primitive)?;
     let circuit = deck.circuit()?;
     circuit.validate_stb_probe(&spec.probe)?;
     deck.resistances(&circuit)?.check_implicit_dc(&circuit)?;
@@ -136,24 +192,69 @@ pub(super) fn stb(
         ),
     ];
     for (label, value, derivative) in metrics {
-        let mut rows = Vec::with_capacity(names.len());
-        for (name, gradient) in names.iter().zip(&report.gradients) {
-            let sensitivity = derivative(gradient);
-            let normalized = gradient.nominal * sensitivity;
-            if !normalized.is_finite() {
-                return Err(format!("non-finite normalized {label} sensitivity for {name}").into());
-            }
-            rows.push((name, gradient.nominal, sensitivity, normalized));
+        let mut rows = Vec::with_capacity(cards.len());
+        for (card, gradient) in cards.iter().zip(&report.gradients) {
+            rows.push((
+                card.name,
+                card.gradient(gradient.nominal, derivative(gradient))?,
+            ));
         }
-        rows.sort_by(|a, b| b.3.abs().total_cmp(&a.3.abs()));
-        for (i, (name, nominal, sensitivity, normalized)) in rows.into_iter().enumerate() {
+        rows.sort_by(|a, b| b.1[2].abs().total_cmp(&a.1[2].abs()));
+        for (i, (name, fields)) in rows.into_iter().enumerate() {
             table.screening_row(
                 format_args!(r#""{label}",{value},{},"{name}""#, i + 1),
-                [nominal, sensitivity, normalized].map(Some),
+                fields.map(Some),
             );
         }
     }
     Ok(())
+}
+
+// EyeTape retains two biases and their factorizations per accepted step,
+// even for value-only measurements. Count the adaptive steps without a
+// tape first, keeping a single snapshot of the original DC initialization.
+fn check_eye_mesh(sim: &mut zams_solve::Simulator, end: f64, table: &mut Table) -> Result<()> {
+    let limit = 65_536.min(524_288 / sim.x.len());
+    let too_large = || format!("eye exceeds the adjoint tape limit of {limit} steps");
+    if end / sim.config.max_step > (limit as f64).next_up() {
+        return Err(too_large().into());
+    }
+    let dc = sim.snapshot()?;
+    loop {
+        for _ in 0..limit {
+            if sim.time >= end {
+                break;
+            }
+            let (step, _) = sim.step(end)?;
+            sim.recycle_step(step);
+        }
+        let fits = sim.time >= end;
+        sim.restore(&dc)?;
+        if fits {
+            return Ok(());
+        }
+        // Very tight Newton tolerances can make the algebraic interpolation
+        // test alone consume millions of steps. Keep explicit TRTol binding.
+        let trtol = (1e-6 / sim.config.rtol).min(1e-8 / sim.config.atol);
+        if sim.config.trtol.is_some() || !trtol.is_finite() || trtol <= 1. {
+            return Err(too_large().into());
+        }
+        sim.config.trtol = Some(trtol);
+        writeln!(
+            table.diagnostics,
+            "warning: {} at default trtol, retrying with trtol={trtol}",
+            too_large()
+        )?;
+        if table.json {
+            table.summaries.push((
+                "eye_lte_retry",
+                format!(
+                    r#"{{"point":{},"step_limit":{limit},"trtol":{trtol}}}"#,
+                    table.run
+                ),
+            ));
+        }
+    }
 }
 
 pub(super) fn eye(
@@ -202,7 +303,14 @@ pub(super) fn eye(
         return Err("eye requires TR-BDF2 integration".into());
     }
     let (name, reference) = crate::deck::voltage_terminals(required(flags, "--probe")?)?;
-    let circuit = deck.circuit()?;
+    // Land on the labeled strobes so parameter perturbations cannot move
+    // the endpoint interpolation interval through a limiting sample.
+    let mut builder = deck.builder()?;
+    let strobes = (0..bits.len())
+        .map(|i| (i as f64 * ui_s + t_sample_offset, 0.))
+        .collect();
+    builder.current(GROUND, GROUND, zams_solve::Source::Pwl(strobes));
+    let circuit = deck.finish_circuit(builder)?;
     let node = deck.resolve(&Probe::Voltage(name.to_ascii_lowercase()), &circuit)?;
     if node == GROUND || reference.is_some() {
         return Err("eye requires a single non-ground voltage probe".into());
@@ -216,15 +324,17 @@ pub(super) fn eye(
         tie_tol_v: 0.,
         tie_tol_s: 0.,
     };
-    let (names, params) = parameters(deck, flags, TransientParameter::Primitive)?;
+    let (cards, params) = parameters(deck, flags, TransientParameter::Primitive)?;
     // Keep the DC bias on the tape, including for RLC channels. Projecting
     // a forced inductor current would invalidate the MOS threshold pullback.
     let mut config = deck.transient_config()?;
     config.method = zams_solve::Method::TrBdf2;
-    config.adaptive = false;
-    config.initial_step = config.max_step;
+    // TSTEP is the print interval. Seed the LTE controller from TMAX.
+    config.max_step = deck.tran_max_step().unwrap_or(stop / 50.);
+    config.initial_step = (0.01 * config.max_step).max(config.min_step);
     config.osdi_workers = workers;
     let mut sim = deck.resistances(&circuit)?.start(circuit, config, vec![])?;
+    check_eye_mesh(&mut sim, end, table)?;
     let report = eye_adjoint(&mut sim, &spec, &params, workers)?;
     let metrics = [
         ("eye_height_v", &report.eye_height),
@@ -232,7 +342,7 @@ pub(super) fn eye(
         ("peak_to_peak_jitter_s", &report.peak_to_peak_jitter),
         ("dcd_s", &report.dcd),
     ];
-    if names.is_empty() {
+    if cards.is_empty() {
         return table.numeric(
             metrics.map(|(label, _)| label.to_string()),
             &[metrics.map(|(_, metric)| metric.value)],
@@ -245,8 +355,18 @@ pub(super) fn eye(
             .map(String::from),
     )?;
     for (label, metric) in metrics {
-        for (i, culprit) in metric.culprits.iter().enumerate() {
-            let index = culprit.parameter_index;
+        let mut ranks = Vec::with_capacity(cards.len());
+        for (index, card) in cards.iter().enumerate() {
+            let mut score = 0_f64;
+            for branch in metric.gradient.branches() {
+                let p = branch.parameters[index];
+                score = score.max(card.gradient(p.nominal, p.derivative)?[2].abs());
+            }
+            ranks.push((index, score));
+        }
+        ranks.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (i, (index, _)) in ranks.into_iter().enumerate() {
+            let card = &cards[index];
             for branch in metric.gradient.branches() {
                 let pair = match branch.active {
                     Active::Height { one_ui, zero_ui } => [one_ui, zero_ui].map(|x| Some(x as f64)),
@@ -256,12 +376,12 @@ pub(super) fn eye(
                     Active::AllCrossings => [None; 2],
                 };
                 let p = branch.parameters[index];
-                let impact = p.nominal * p.derivative;
+                let [nominal, sensitivity, impact] = card.gradient(p.nominal, p.derivative)?;
                 table.screening_row(
-                    format_args!(r#""{label}",{},{},"{}""#, metric.value, i + 1, names[index]),
+                    format_args!(r#""{label}",{},{},"{}""#, metric.value, i + 1, card.name),
                     [
-                        Some(p.nominal),
-                        Some(p.derivative),
+                        Some(nominal),
+                        Some(sensitivity),
                         Some(impact),
                         pair[0],
                         pair[1],

@@ -32,6 +32,56 @@ fn load_ua(i: usize) -> usize {
 }
 
 #[test]
+fn emir_uses_nominal_spice_draws_for_wire_and_assertion() {
+    let deck = "rail
+.param drive=1
+V1 vdd 0 {drive}
+Iload load 0 1m
+Rload load 0 1meg
+.tran 1n 10n
+.assert v(load) min=0.98
+.end";
+    let f = Fixture::new(deck);
+    fs::write(
+        f.0.join("grid.spef"),
+        "*SPEF\n*R_UNIT 1 OHM\n*C_UNIT 1 FF\n*D_NET vdd 0\n*RES\n1 vdd load 10 W=1u L=10u layer=M1\n*END\n",
+    ).unwrap();
+    fs::write(
+        f.0.join("metal.toml"),
+        "[M1]\navg=\"100 mA/um\"\nrms=\"100 mA/um\"\npeak=\"100 mA/um\"\n",
+    )
+    .unwrap();
+    let run = |n: &str| {
+        f.run(
+            &[
+                "emir",
+                "--netlist",
+                "test.sp",
+                "--spef",
+                "grid.spef",
+                "--pad",
+                "vdd",
+                "--limits",
+                "metal.toml",
+                "--threads",
+                n,
+                "--json",
+            ],
+            0,
+        )
+        .replacen(&format!(r#""threads":{n}"#), r#""threads":1"#, 1)
+    };
+    let nominal = run("1");
+    let varied = deck
+        .replace("drive=1", "drive=agauss(1,0.1,1)")
+        .replace("0 1m\n", "0 {AGAUSS(1m,0.1m)}\n");
+    fs::write(f.0.join("test.sp"), varied).unwrap();
+    for n in ["1", "4", "8"] {
+        assert_eq!(nominal, run(n));
+    }
+}
+
+#[test]
 fn passing_wires_cannot_override_a_deck_assertion() {
     let deck = "rail\nV1 vdd 0 1\nIload load 0 1m\nRload load 0 1meg\n.tran 1n 10n\n.assert v(load) max=0.5\n.end\n";
     let f = Fixture::new(deck);

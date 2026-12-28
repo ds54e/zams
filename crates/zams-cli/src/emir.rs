@@ -2,6 +2,7 @@
 #[path = "emir_pdn.rs"]
 mod pdn;
 
+use crate::analysis::campaign::study::nominal_power_point;
 use crate::{deck::LoadedDeck, json_number as num, quoted, Result};
 use std::io::Write as _;
 use std::sync::Arc;
@@ -206,22 +207,15 @@ fn waveform(args: &[String]) -> Option<(&str, &[String])> {
 // in OP mode for DC wire checks, the thermal audit and AMG startup checks.
 // Only a combined analysis needs both bindings. They share the extraction.
 fn emir_deck(path: &Path, flags: &Flags, amg: bool) -> Result<(LoadedDeck, Option<LoadedDeck>)> {
-    let (mut cards, rc) = crate::deck::load_inputs(path, flags, false, None)?;
-    let bind = |cards: &crate::cards::Cards| {
-        let plan = crate::deck::DeckPlan::new(cards, flags, rc.clone())?;
-        if plan.template.point_count() != 1 {
-            return Err("this command requires a single deck point".into());
-        }
-        plan.point(0, &plan.models)
-    };
-    let deck = bind(&cards)?;
+    let mut inputs = crate::deck::load_inputs(path, flags, false, None)?;
+    let deck = nominal_power_point(&mut inputs, flags)?;
     if (deck.tran.is_none() || amg || flags.contains_key("--thermal-audit"))
         && deck
             .source_cards()
             .any(|(_, args, _)| waveform(args).is_some())
     {
-        cards.analysis = Some("op".into());
-        let dc = bind(&cards)?;
+        inputs.0.analysis = Some("op".into());
+        let dc = nominal_power_point(&mut inputs, flags)?;
         if deck.tran.is_none() || deck.parasitics.is_none() {
             return Ok((dc, None));
         }

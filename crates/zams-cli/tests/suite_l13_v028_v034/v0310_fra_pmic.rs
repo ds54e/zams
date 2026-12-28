@@ -732,6 +732,36 @@ fn power_fsm_timeline_limits_apply_only_with_output() {
 }
 
 #[test]
+fn study_pmic_uses_nominal_draws_for_transient_and_ac() {
+    let b = Bench::new("nominal");
+    b.put(
+        "plan.json",
+        r#"{"schema":"zams.pmic/1","tests":[
+        {"name":"rail","netlist":"supply.sp","kind":"soa",
+         "devices":[{"name":"load","voltage":"v(out)","max_v":0.55}]},
+        {"name":"gain","netlist":"supply.sp","kind":"psrr","source":"Vin",
+         "probe":"v(out)","frequencies":[1000],"limits":{"min_db":6}}]}"#,
+    );
+    let deck = "Divider
+.param drive=1
+Vin in 0 {drive} AC 1
+R1 in out 1k
+R2 out 0 1k
+.tran 1n 10n
+.end";
+    b.put("supply.sp", deck);
+    let run = |n| b.run(&["study", "pmic", "plan.json", "--threads", n], 0);
+    let nominal = run("1");
+    let varied = deck
+        .replace("drive=1", "drive=agauss(max(1,0),0.1)")
+        .replace("in out 1k", "in out {agauss(1k,100,3)}");
+    b.put("supply.sp", &varied);
+    for n in ["1", "4", "8"] {
+        assert_eq!(nominal, run(n));
+    }
+}
+
+#[test]
 fn pmic_and_shooting_publish_binding_assertions() {
     let b = Bench::new("assertions");
     b.put("plan.json", r#"{"schema":"zams.pmic/1","tests":[

@@ -26,6 +26,105 @@ const EYE: &[&str] = &[
     "--threshold",
     "0.39",
 ];
+const RC: &str = "Unit ramp driving a 100 ps RC
+.option reltol=1e-6 vntol=1e-9
+Vtx in 0 PWL(0 0 1n 0 1.1n 1 2n 1 2.1n 0 3n 0 3.1n 1)
+R1 in rx 1k
+C1 rx 0 100f
+.tran 400p 4n
+.end";
+const RC_EYE: &[&str] = &[
+    "eye",
+    "test.sp",
+    "--probe",
+    "rx",
+    "--ui",
+    "1n",
+    "--bits",
+    "0101",
+    "--threshold",
+    ".45",
+];
+
+fn across_threads(deck: &str, args: &[&str]) -> String {
+    let f = Fixture::new(deck);
+    let run = |n| f.run(&[args, &["--format", "json", "--threads", n]].concat(), 0);
+    let one = run("1");
+    for n in ["4", "8"] {
+        assert_eq!(one, run(n));
+    }
+    one
+}
+
+#[test]
+fn eye_uses_lte_independently_of_the_print_grid() {
+    // At k time constants after the start of a one-tau unit ramp.
+    let ramp = |k: f64| 1. - (1. - (-1_f64).exp()) * (1. - k).exp();
+    let height = 2. * ramp(5.) - ramp(15.);
+    for tmax in ["", " 0 1p"] {
+        let coarse = RC.replace("4n\n", &format!("4n{tmax}\n"));
+        let fine = coarse.replace("400p", "1p");
+        let values = across_threads(&coarse, RC_EYE);
+        assert_eq!(values, across_threads(&fine, RC_EYE));
+        let actual = json::parse(&values)["rows"].array()[0].at(0);
+        assert!((actual - height).abs() < 1e-6, "{actual} vs {height}");
+        let args = [RC_EYE, &["--sens", "R1,C1"]].concat();
+        assert_eq!(across_threads(&coarse, &args), across_threads(&fine, &args));
+    }
+    let tiny = Fixture::new(&RC.replace("4n\n", "4n 0 1f\n"));
+    rejected(
+        &tiny,
+        &[RC_EYE, &["--sens", "C1"]].concat(),
+        3,
+        "tape limit",
+    );
+}
+
+fn check_copies(args: &[&str], deck: &str, card: &str) {
+    let (name, value) = card.split_once(' ').unwrap();
+    let parallel = (1..=4)
+        .map(|i| format!("{name}{i} {value}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let list = (1..=4)
+        .map(|i| format!("{name}{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let run = |cards: &str, names: &str| {
+        let src = deck.replace(card, cards);
+        json::parse(&across_threads(&src, &[args, &["--sens", names]].concat()))
+    };
+    let single = run(&format!("{card} m=4"), name);
+    let copies = run(&parallel, &list);
+    assert_eq!(single["rows"].array().len(), 4);
+    for row in single["rows"].array() {
+        let group = copies["rows"]
+            .array()
+            .iter()
+            .filter(|r| r.array()[0].string() == row.array()[0].string())
+            .collect::<Vec<_>>();
+        assert_eq!(group.len(), 4);
+        assert_eq!(row.at(1), group[0].at(1));
+        assert_eq!(row.at(4), group[0].at(4));
+        for i in [5, 6] {
+            assert_eq!(row.at(i), group.iter().map(|r| r.at(i)).sum::<f64>());
+        }
+    }
+}
+
+#[test]
+fn eye_and_stb_sens_refer_to_one_card_for_parallel_devices() {
+    check_copies(RC_EYE, &RC.replace("100f", "25f"), "C1 rx 0 25f");
+    check_copies(
+        RC_EYE,
+        &RC.replace(".tran", "I1 0 rx 1u\n.tran"),
+        "I1 0 rx 1u",
+    );
+    let amp = AMP.replace("{load}", "25p");
+    for args in [&["stb", "test.sp"][..], &["stb", "test.sp", "--tian"]] {
+        check_copies(args, &amp, "C3 out 0 25p");
+    }
+}
 
 fn forward(fixture: &Fixture, args: &[&str], key: &str, value: f64) -> BTreeMap<String, f64> {
     let set = format!("{key}={value:e}");

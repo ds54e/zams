@@ -280,6 +280,41 @@ fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
     Ok(benches)
 }
 
+// EM/IR and PMIC have no sampling context. Keep the ordinary expression
+// evaluator (including validation of the spread) and freeze draws at zero.
+pub(crate) fn nominal_power_point(
+    (cards, rc): &mut crate::deck::Inputs,
+    flags: &Flags,
+) -> Result<crate::deck::LoadedDeck> {
+    // The SPICE evaluator takes a spread and a sigma divisor. In the
+    // two-argument form the spread already represents one sigma.
+    for line in &mut cards.lines {
+        let (cmd, args) = crate::cards::split(&line.text);
+        if crate::cards::is_include(cmd) {
+            continue;
+        }
+        let mut ends = Vec::new();
+        for (name, rest) in crate::front::function_sites(args) {
+            if name.eq_ignore_ascii_case("agauss") {
+                if let Ok((fields, tail)) = crate::front::function_arguments(name, rest) {
+                    if fields.len() == 2 {
+                        ends.push(line.text.len() - tail.len() - 1);
+                    }
+                }
+            }
+        }
+        ends.sort_unstable();
+        for end in ends.into_iter().rev() {
+            line.text.insert_str(end, ",1");
+        }
+    }
+    let plan = DeckPlan::new(cards, flags, rc.clone())?;
+    if plan.template.point_count() != 1 {
+        return Err("this command requires a single deck point".into());
+    }
+    plan.nominal_point(0, &plan.models)
+}
+
 // Validate at the deck's own default when the manifest gives no nominal.
 fn keep_defaults(cards: &mut crate::cards::Cards, t: &Test) {
     for set in &mut cards.sets {
@@ -410,6 +445,9 @@ fn prepare<'a>(
     };
     let peer = if let Some(settings) = &b.session {
         let session = settings.for_decks(&mut decks)?;
+        // The nominal probes and the compiled harness must use the same
+        // packed port bounds, including the direction of the LSB-first map.
+        session.prepare_vector_labels(flags, &[])?;
         session.bind(&decks, flags, false, 0)?;
         let runner = session.prepare_sv(flags, &[])?;
         Some((session, runner))

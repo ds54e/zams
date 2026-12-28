@@ -424,11 +424,9 @@ pub(super) fn run(path: &Path, args: &[String]) -> Result<ExitCode> {
             .parent()
             .unwrap_or(Path::new("."))
             .join(&p.test.netlist);
-        let mut deck = if p.test.analysis == "ac" {
-            crate::deck::load_deck(&input, &flags)?
-        } else {
-            crate::deck::load_transient_deck(&input, &flags)?
-        };
+        let analysis = (p.test.analysis != "ac").then_some("tran");
+        let mut inputs = crate::deck::load_inputs(&input, &flags, false, analysis)?;
+        let mut deck = nominal_power_point(&mut inputs, &flags)?;
         if p.kind == "soft_start" {
             deck.uic = true;
         }

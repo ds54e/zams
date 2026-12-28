@@ -352,6 +352,51 @@ Eamp out 0 p 0 -10
 }
 
 #[test]
+fn study_run_binds_digital_probes_to_declared_packed_indices() {
+    let f = Case::new();
+    f.write("pad.sp", DECK.replace("Rpad", "Rq q 0 1k\nRpad"));
+    f.write(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"sample_ps":50,
+        "ports":{"d2a":[{"port":"d","nodes":["pad","q"]}]}}}"#,
+    );
+    for (left, right) in [(5, 4), (4, 5)] {
+        f.write(
+            "driver.sv",
+            format!("`timescale 1ps/1ps\nmodule driver(output wire [{left}:{right}] d);\nassign d=2'b10;\nendmodule\n"),
+        );
+        let study = manifest(
+            r#"{"name":"pad","netlist":"pad.sp","analysis":{"kind":"cosim","top":"driver",
+                "sv":"driver.sv","connect":"map.json","mode":"sampled","digital_backend":"icarus"},
+                "capture":["d(d[4])","d(d[5])"]}"#,
+            &format!(
+                r#"{{"name":"high","test":"pad","calc":"d(d[{left}])","min":1}},
+                        {{"name":"low","test":"pad","calc":"d(d[{right}])","max":0}}"#
+            ),
+            1,
+        );
+        f.write("study.json", &study);
+        let mut reference = None;
+        for n in ["1", "4", "8"] {
+            let dir = format!("packed-{left}-{n}");
+            let report = f.check(
+                &["study", "run", "study.json", "--out", &dir, "--threads", n],
+                0,
+            );
+            let result = (report.stdout, records(&f.ledgers(&dir, "pad")[1]));
+            assert_eq!(reference.get_or_insert_with(|| result.clone()), &result);
+        }
+        for index in [0, 3, 6] {
+            let probe = format!("d(d[{index}])");
+            f.write("study.json", study.replace("d(d[4])", &probe));
+            let err = f.check(&["study", "run", "study.json", "--out", "bad"], 3);
+            assert!(String::from_utf8_lossy(&err.stderr).contains(&probe));
+            assert!(!f.0.join("bad").exists());
+        }
+    }
+}
+
+#[test]
 fn study_resume_rediscovers_map_and_parameterized_memory_inputs() {
     let f = Case::new();
     f.write(
