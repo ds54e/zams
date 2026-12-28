@@ -426,6 +426,15 @@ impl Mesh {
             if !pex || pins > n / 2 {
                 return None;
             }
+            // At transient startup, full Newton can retain the partition
+            // for the first step. The reduced factor belongs to DC alone.
+            if c.run_inputs.is_some()
+                && search.terms.cold_init
+                && crate::linear::partition_candidate(search.backend, &core.g)
+                && !c.projects_floating_kcl()
+            {
+                return None;
+            }
             split_wide_nets(&core.g, &mut keep);
         } else if !grid {
             return None;
@@ -997,6 +1006,69 @@ impl Plan {
         }
         Ok(())
     }
+}
+
+#[test]
+fn wide_dc_mesh_yields_to_the_transient_partition() -> Result<()> {
+    use crate::{Config, Method, Simulator};
+
+    // Align the strips with partition blocks so only the rail is shared.
+    // Load one more pin than the small mesh allows.
+    let n = crate::policy::PARTITION_MIN_N;
+    let mut b = CircuitBuilder::new();
+    let rail = b.private_node();
+    b.current(GROUND, rail, Source::Pwl(vec![(0., 0.5), (1e-9, 1.)]));
+    b.resistor(rail, GROUND, 1.);
+    for (strip, start) in (1..n).step_by(128).enumerate() {
+        let mut end = rail;
+        for _ in 0..128.min(n - start) {
+            let next = b.private_node();
+            b.resistor(end, next, 10.);
+            b.capacitor(next, GROUND, 1e-14);
+            end = next;
+        }
+        b.resistor(end, GROUND, 1e4);
+        if strip <= SMALL_BOUNDARY {
+            b.diode(end, GROUND, 1e-14, 0.026);
+        }
+    }
+    let c = b.build()?;
+    let stop = AtomicBool::new(false);
+    let terms = DcTerms {
+        cold_init: true,
+        ..DcTerms::CLEAN
+    };
+    let path = DcSearch::new(&c, 0., &Backend::Auto, terms, &stop);
+    assert!(Mesh::new(&path, &c.initial()).is_some());
+
+    let run = |workers| -> Result<_> {
+        let config = Config {
+            method: Method::BackwardEuler,
+            adaptive: false,
+            osdi_workers: workers,
+            ..Config::default()
+        };
+        let mut sim = Simulator::new(c.clone(), config, vec![], true)?;
+        let mut bits = sim.x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let updates = {
+            let w = sim.circuit.workspace.lock().unwrap();
+            assert!(w.sparse.partition_lu.is_some());
+            assert_eq!(w.lu_calls.0, 1);
+            w.lu_calls.1
+        };
+        sim.step(1e-9)?;
+        assert_eq!(sim.stats.last_linear.gamma_dim, 1);
+        assert!(!sim.stats.last_linear.sparse_fallback);
+        let (after, refactors) = sim.circuit.sparse_calls();
+        assert_eq!(after, 1);
+        assert!(refactors > updates);
+        bits.extend(sim.x.iter().map(|v| v.to_bits()));
+        Ok(bits)
+    };
+    let expected = run(1)?;
+    assert_eq!(run(4)?, expected);
+    assert_eq!(run(8)?, expected);
+    Ok(())
 }
 
 #[test]
