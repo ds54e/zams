@@ -493,6 +493,12 @@ impl GminTrial {
 
 impl Matrix {
     pub(crate) fn gmin_trial(&self, rhs: &[f64], delta: &[f64], healthy: bool) -> bool {
+        // A quiescent string can present the same DC tangent at every
+        // time step. A homogeneous correction is unique if the live stamp
+        // independently certifies positive pivots all the way to ground.
+        if !healthy && rhs.iter().chain(delta).all(|&v| v == 0.) && self.grounded_series() {
+            return true;
+        }
         GMIN_TRIAL.with_borrow_mut(|slot| {
             let Some(trial) = slot else { return false };
             if !std::ptr::eq(trial.matrix, self) {
@@ -505,6 +511,47 @@ impl Matrix {
             *slot = None;
             false
         })
+    }
+
+    // A single reciprocal path is tridiagonal in traversal order. Require
+    // resolved references at both ends and certify positive LDL pivots
+    // without dividing by the tiny coupling between adjacent RS pairs.
+    #[cold]
+    fn grounded_series(&self) -> bool {
+        let n = self.dim();
+        let links = |i, prev| {
+            self.row(i)
+                .iter()
+                .copied()
+                .filter(move |&(j, g)| i != j && prev != j && g != 0.)
+        };
+        let Some(mut i) = (0..n).find(|&i| links(i, n).count() == 1) else {
+            return false;
+        };
+        let mut prev = n;
+        let mut pivot = self.get(i, i);
+        for k in 1..n {
+            let mut row = links(i, prev);
+            let Some((j, v)) = row.next() else {
+                return false;
+            };
+            if row.next().is_some() || v >= 0. || self.get(j, i) != v {
+                return false;
+            }
+            let d = self.get(j, j);
+            let anchored = |g: f64| g + v > f64::EPSILON.sqrt() * g;
+            if !d.is_finite() || (k == 1 && !anchored(pivot)) || (k + 1 == n && !anchored(d)) {
+                return false;
+            }
+            // Round the multiplier up and d - v²/pivot down to retain a
+            // lower bound even when the subtraction cancels.
+            pivot = (-v / pivot).next_up().mul_add(v, d).next_down();
+            if pivot <= 0. || !pivot.is_finite() {
+                return false;
+            }
+            (prev, i) = (i, j);
+        }
+        links(i, prev).next().is_none()
     }
 }
 
@@ -908,6 +955,7 @@ impl Circuit {
             alpha = alpha.min(radius / size);
         }
         let history = arenas.as_ref().map(|p| p.snapshots()).unwrap_or_default();
+        let native_limited = w.native.as_ref().is_some_and(|n| n.limited);
         // Unlimited merit samples are speculative. Preserve the device limiter's
         // post-Newton history, including on errors or a rejected line search.
         let mut sample = |v: &[f64], flow: &mut FlowScratch| -> Result<()> {
@@ -928,6 +976,13 @@ impl Circuit {
         let result = (|| {
             let flow = &mut w.newton_scratch.flow;
             sample(x, flow)?;
+            // A cold limiter can pull an already balanced block solution
+            // away from its root. Keep x while its limiter history catches
+            // up. Newton still needs an unlimited step and a physical check.
+            if native_limited && self.search_balanced(&flow.r, &flow.scale) {
+                trial.copy_from_slice(x);
+                return Ok(radius);
+            }
             let initial = norm(&flow.r);
             // Only native models adapt the trust radius using F(x) + alpha Jd.
             let r = &mut w.newton_scratch.native_rows;
@@ -1922,6 +1977,11 @@ impl Circuit {
             return direct;
         };
         self.native_restore(history)?;
+        if !self.traits().osdi && self.core.diodes.iter().any(|d| d.series_resistor.is_some()) {
+            if let Some(root) = search.diode_access(seed.unwrap_or(guess))? {
+                return Ok(root);
+            }
+        }
         let seeded = seed.is_some();
         if !self.traits().nonlinear() {
             return Err(self.diagnose_dc_failure(t, terms, cause));
@@ -2463,6 +2523,53 @@ impl<'a> DcSearch<'a> {
     fn resume(&self) -> Result<()> {
         check_stop(self.stop)?;
         self.circuit.native_restore(&self.history)
+    }
+
+    // At cutoff the RS stamp can dwarf both junction conductances on a
+    // shared terminal. Sum the terminal and private KCLs for the correction,
+    // retaining the private equation for the drop. Use physical currents
+    // throughout, since even the rounded diagonal can perturb the weak mode.
+    #[cold]
+    fn diode_access(&self, seed: &[f64]) -> Result<Option<Vec<f64>>> {
+        let c = self.circuit;
+        let mut x = seed.to_vec();
+        let mut w = c.workspace.lock().unwrap();
+        w.mode = DC_MODE;
+        for _ in 0..c.core.itl1 {
+            check_stop(self.stop)?;
+            w.stamp(c, self.t, &x, Equation::Dc(self.terms));
+            if w.native_error.take().is_some() || w.limited {
+                break;
+            }
+            let balanced = c.dc_converged(self.t, &x, self.terms, &mut w, ResidualCheck::Standard);
+            let pairs = c.core.diodes.iter().filter_map(|d| {
+                let (p, j, _) = c.core.resistors[d.series_resistor?];
+                (p != GROUND).then_some((j.0, p.0))
+            });
+            let Some((mut trial, _)) =
+                solve_access_kcl(&w.matrix, &w.newton_scratch.flow.r, pairs, self.backend)
+            else {
+                break;
+            };
+            w.dc_stats.iterations += 1;
+            for (d, &v) in trial.iter_mut().zip(&x) {
+                *d = corrected(v, *d);
+            }
+            if !crate::linear::all_finite(&trial) {
+                break;
+            }
+            if balanced && c.small_update(&x, &trial) {
+                return Ok(Some(x));
+            }
+            let alpha = c.newton_damping(&x, &trial, &mut w, false);
+            if alpha != 1. {
+                for (v, &old) in trial.iter_mut().zip(&x) {
+                    *v = old + alpha * (*v - old);
+                }
+            }
+            x = trial;
+        }
+        Ok(None)
     }
 
     // Only cold, multiply connected meshes with replayable DC loads.

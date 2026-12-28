@@ -1779,6 +1779,141 @@ fn shunted_source_ladder_crosses_cutoff_and_removes_the_shunt() -> Result<()> {
 }
 
 #[test]
+fn series_diode_dc_resolves_weak_junctions() -> Result<()> {
+    for (count, rs, bias) in [
+        (4, 1., 0.),
+        (8, 10., 0.),
+        (4, 0.001, 0.),
+        (4, 1., -1.),
+        (4, 0.2, -3.),
+        (4, 0.001, -2.),
+    ] {
+        let mut b = CircuitBuilder::new();
+        b.set_netlist_gmin(1e-12)?;
+        let mut prev = GROUND;
+        if bias != 0. {
+            prev = b.node("rail");
+            b.voltage(prev, GROUND, Source::Dc(bias));
+        }
+        let diode = DiodeModel {
+            rs,
+            ..Default::default()
+        };
+        let mut nodes = Vec::new();
+        for i in 0..count {
+            let next = b.node(&format!("n{i}"));
+            b.diode_model(prev, next, diode)?;
+            nodes.push(next);
+            prev = next;
+        }
+        b.resistor(prev, GROUND, 1e3);
+        let c = b.build()?;
+        for backend in [Backend::Auto, Backend::Sparse] {
+            let run = |workers| -> Result<_> {
+                let c = c.worker_clone()?;
+                c.set_osdi_workers(workers);
+                let x = c.dc(0., &backend)?;
+                assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+                if bias == 0. {
+                    assert!(x.iter().all(|&v| v == 0.));
+                } else {
+                    // Identical junctions carry the same reverse current.
+                    // A residual below ABSTOL alone cannot certify this division.
+                    let drop = (x[prev.0] - bias) / count as f64;
+                    for (i, node) in nodes.iter().enumerate() {
+                        assert!(
+                            (x[node.0] - bias - (i + 1) as f64 * drop).abs() < 1e-9,
+                            "{x:?}"
+                        );
+                    }
+                    let current = diode.isat * (-drop / diode.vt).exp_m1() - 1e-12 * drop;
+                    assert!((x[prev.0] - 1e3 * current).abs() < 1e-14);
+                }
+                Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+            };
+            assert_eq!(run(1)?, run(4)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn series_diode_zero_residual_still_requires_a_dc_path() -> Result<()> {
+    let string = ".model d1 d(is=1e-14 rs=1)
+D1 0 b d1
+D2 b c d1
+D3 c d d1
+D4 d out d1";
+    let c = crate::parse_netlist(&format!("{string}\nRL out 0 1k"))?;
+    let x = c.dc(0., &Backend::Auto)?;
+    // The capacitor-free transient sees this same tangent.
+    let (step, _) = c.stage(1e-6, &x, 1e6, &x, &Backend::Auto)?;
+    assert_eq!(step, x);
+
+    let floating = string.replace("D1 0", "D1 a");
+    let c = crate::parse_netlist(&format!("{floating}\nC1 a 0 100n\nC2 out 0 100n"))?;
+    assert!(c.dc_residual(0., &c.initial())?.iter().all(|&r| r == 0.));
+    let err = c.dc(0., &Backend::Auto).unwrap_err();
+    assert!(err.to_string().contains("no DC path to ground"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn homogeneous_series_check_requires_positive_pivots_and_both_references() {
+    let mut a = Matrix::new(3);
+    a.replace_row(0, vec![(0, 2.), (1, -1.)]);
+    a.replace_row(1, vec![(0, -1.), (1, 2.), (2, -1.)]);
+    a.replace_row(2, vec![(1, -1.), (2, 2.)]);
+    let zeros = [0.; 3];
+    assert!(a.gmin_trial(&zeros, &zeros, false));
+    assert!(!a.gmin_trial(&[0., 1e-30, 0.], &zeros, false));
+    assert!(!a.gmin_trial(&zeros, &[0., 1e-30, 0.], false));
+    a.add(2, 2, -1.);
+    assert!(!a.gmin_trial(&zeros, &zeros, false));
+    a.add(2, 2, 1.);
+    // Both ends are grounded, but the center row is now dependent.
+    a.add(1, 1, -1.);
+    assert!(!a.gmin_trial(&zeros, &zeros, false));
+}
+
+#[test]
+fn series_diode_multiplier_starts_at_zero_bias() -> Result<()> {
+    let c = crate::parse_netlist(
+        ".temp 27
+.model d1 d(is=1e-14 rs=1)
+V1 a 0 SIN(0 10 10k)
+C1 a n1 100n
+D1 0 n1 d1
+D2 n1 n2 d1
+C2 n2 0 100n
+C3 n1 n3 100n
+D3 n2 n3 d1
+D4 n3 out d1
+C4 n2 out 100n
+RL out 0 1meg",
+    )?;
+    let out = c.node("out").unwrap();
+    let settings = crate::parse_spice_str("Multiplier\n.tran 1u 3m", None)?.transient_config()?;
+    let run = |osdi_workers| -> Result<_> {
+        let config = crate::Config {
+            osdi_workers,
+            // Match the source sampling limit for .meas tran.
+            max_step: (256. * c.max_source_frequency()).recip(),
+            observe_trajectory_hash: true,
+            ..settings.clone()
+        };
+        let mut sim = crate::Simulator::new(c.worker_clone()?, config, vec![], true)?;
+        assert!(sim.x.iter().all(|&v| v == 0.));
+        sim.advance(3e-3)?;
+        // The ngspice-47 reference at 3 ms is 36.86 V.
+        assert!((sim.x[out.0] - 36.86).abs() < 0.05, "{:?}", sim.x);
+        Ok((sim.x[out.0].to_bits(), sim.trajectory_hash))
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
 fn source_ramp_crosses_a_flat_diode_string_at_swept_bias() -> Result<()> {
     let mut b = CircuitBuilder::new();
     let mid = b.node("mid");
@@ -2009,6 +2144,39 @@ I1 b 0 50f
         assert!((x[grounded.node("b").unwrap().0] + 5e-5).abs() < 1e-12);
         let bits = x.into_iter().map(f64::to_bits).collect::<Vec<_>>();
         assert_eq!(reference.get_or_insert_with(|| bits.clone()), &bits);
+    }
+    Ok(())
+}
+
+#[test]
+fn pnjlim_diode_dc_matches_unlimited_load_line() -> Result<()> {
+    let path = std::path::Path::new("diode");
+    let mut cache = DeckModelCache::default();
+    cache.register_library(path, &CircuitBuilder::mock_osdi_library("diode")?);
+    for (bias, rs) in [(0.9, 1.), (5., 10.), (48., 0.1)] {
+        let mut b = CircuitBuilder::new();
+        cache.attach_registered(&mut b, path)?;
+        let rail = b.node("rail");
+        let out = b.node("out");
+        b.add_osdi_instance("diode", &[], &[], &[], &[out, GROUND], 27.)?;
+        b.voltage(rail, GROUND, Source::Dc(bias));
+        b.resistor(rail, out, rs);
+        let c = b.build()?;
+        let run = |workers| -> Result<_> {
+            let c = c.worker_clone()?;
+            c.set_osdi_workers(workers);
+            let x = c.dc(0., &Backend::Auto)?;
+            // The unlimited block seed already balances. Cold limiter
+            // initialization must not send it through the recovery portfolio.
+            assert_eq!(c.dc_stats().stage, 0);
+            let v = x[out.0];
+            let current = (bias - v) / rs;
+            assert!(0. < v && v < bias);
+            assert!((1e-12 * (v / 0.026).exp_m1() - current).abs() < 1e-10 * current);
+            assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+            Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(4)?);
     }
     Ok(())
 }
