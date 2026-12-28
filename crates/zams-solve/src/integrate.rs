@@ -6343,13 +6343,20 @@ impl Simulator {
                     }
                     let qdot = dense_rate.as_deref().unwrap_or(&qdot);
                     let limit_bias = self.limit_dc_bias();
+                    let continuous_winding = |i| {
+                        t > 0.
+                            && !corner
+                            && !switched
+                            && c.has_mutual_flux(i)
+                            && c.inductor_branches().any(|b| b.0 == i)
+                    };
                     let startup = |rows: Range<usize>| {
                         rows.map(row)
                             .filter(|&i| {
                                 c.has_charge_storage(i)
                                     && (check_differential
                                         || !c.differential(i)
-                                        || startup_trap
+                                        || (startup_trap && !continuous_winding(i))
                                         || (switched && qdot[i].abs() > fe[i].abs()))
                             })
                             .map(|i| {
