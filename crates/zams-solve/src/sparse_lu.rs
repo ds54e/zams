@@ -994,6 +994,10 @@ mod scalar {
         fn abs(self) -> f64;
         fn is_finite(self) -> bool;
         fn same_bits(self, other: Self) -> bool;
+        // A rounded single-precision trial must defer to the FP64 stamp.
+        fn shunt_pivot(_lu: &mut super::GilbertPeierls<Self>, _k: usize) -> Option<Self> {
+            None
+        }
         /// Return the column maximum and pivot ratio for an acceptable locked pivot.
         fn fixed_pivot(self, lower: impl Iterator<Item = Self>) -> Option<(f64, f64)>;
     }
@@ -1009,6 +1013,9 @@ mod scalar {
         }
         fn same_bits(self, other: Self) -> bool {
             self.to_bits() == other.to_bits()
+        }
+        fn shunt_pivot(lu: &mut super::GpLu, k: usize) -> Option<Self> {
+            lu.shunt_pivot(k)
         }
         #[inline]
         fn fixed_pivot(self, lower: impl Iterator<Item = Self>) -> Option<(f64, f64)> {
@@ -1199,7 +1206,8 @@ pub struct GilbertPeierls<T> {
     u: Columns<T>, // entries in pivot coordinates, in DFS triangular-solve order
     u_diag: Vec<T>,
     pivot_ratio: Vec<f64>,
-    // A locked, off-diagonal pivot may no longer be the fresh-factor choice.
+    // Revisit locked off-diagonals at stage entry and recovered shunt
+    // pivots on every update, including within a Newton stage.
     check_pivot: Vec<bool>,
     lower_changed: Vec<bool>,
     x: Vec<T>,
@@ -1273,6 +1281,86 @@ pub(crate) fn inverse_norm_1(probe: &mut [f64], mut solve: impl FnMut(&mut [f64]
 }
 
 impl GpLu {
+    // Eliminating a series contact can add a resolved shunt to a much
+    // larger C/h and round it away. On the last pivot of a reciprocal
+    // component, U * 1 has just the diagonal left in this row. Evaluate
+    // it as (L^-T e_k)^T (A * 1), keeping shunts separate from branches.
+    #[cold]
+    fn shunt_pivot(&mut self, k: usize) -> Option<f64> {
+        let pivot = self.weighted_shunt(k);
+        // Restore the scatter even when a check rejected the candidate.
+        self.x.fill(0.);
+        pivot
+    }
+
+    fn weighted_shunt(&mut self, k: usize) -> Option<f64> {
+        // The failed column left the scatter empty. Follow only paths to
+        // k, so a ground in an unrelated block cannot supply this pivot.
+        let w = &mut self.x;
+        w[k] = 1.;
+        for j in (0..k).rev() {
+            // An earlier off-diagonal pivot may have consumed row k.
+            if self.row_perm[j] == k {
+                return None;
+            }
+            let mut weight = 0.;
+            for &(i, l) in self.l.column(j) {
+                weight -= l * w[i];
+            }
+            if weight != 0. && (self.row_perm[j] != j || weight < 0.) {
+                return None;
+            }
+            w[j] = weight;
+        }
+
+        // Require a closed, symmetrically ordered, diagonally dominant
+        // network with exact branch sums and shunt differences in the
+        // assembled matrix.
+        let a = &self.symbolic.ordered;
+        let mut pivot = 0.;
+        for (j, &weight) in w[..=k].iter().enumerate() {
+            if weight == 0. {
+                continue;
+            }
+            if self.symbolic.original_row[j] != self.symbolic.col_perm[j] {
+                return None;
+            }
+            let mut diagonal = 0.;
+            let mut branches = 0.;
+            for s in a.column(j) {
+                let i = a.row_idx[s];
+                let v = self.values[s];
+                if i == j {
+                    diagonal = v;
+                } else if v != 0. {
+                    let reverse = a.row_idx[a.column(i)].binary_search(&j).ok()?;
+                    if v > 0. || w[i] == 0. || self.values[a.col_ptr[i] + reverse] != v {
+                        return None;
+                    }
+                    let (sum, low) = crate::linear::two_sum(branches, -v);
+                    if low != 0. {
+                        return None;
+                    }
+                    branches = sum;
+                }
+            }
+            let (shunt, low) = crate::linear::two_sum(diagonal, -branches);
+            if low != 0. || shunt < 0. {
+                return None;
+            }
+            // Parallel stamps can round differently on the diagonal and
+            // off-diagonals. Allow for about 1,000 stamps per node. The
+            // weakest return in the sweep (1e-9 S on 1000 S) is still
+            // about 4500 * EPS relative to the diagonal.
+            if shunt > 0. && shunt <= 1024. * f64::EPSILON * diagonal {
+                return None;
+            }
+            pivot += weight * shunt;
+        }
+        // A subnormal pivot can overflow a solve even for a unit RHS.
+        (pivot > 0. && pivot.is_normal()).then_some(pivot)
+    }
+
     fn factor_fresh_loaded(&mut self) -> Result<()> {
         if !self.valid {
             return self.factor_loaded();
@@ -1343,7 +1431,9 @@ impl GpLu {
         for k in 0..self.symbolic.ordered.n {
             // Compare the fully assembled matrix, so integration coefficient
             // changes, wakeups, and speculative branches are all visible.
-            let mut dirty = iter == 0 && self.check_pivot[k];
+            // A recovered diagonal depends on the original shunts even
+            // when an intervening L multiplier rounded to the same value.
+            let mut dirty = self.check_pivot[k] && (iter == 0 || self.row_perm[k] == k);
             let range = self.symbolic.ordered.column(k);
             let start = range.start;
             for (offset, old) in self.values[range].iter_mut().enumerate() {
@@ -1608,6 +1698,13 @@ impl<T: Scalar> GilbertPeierls<T> {
                     best = i;
                     max = magnitude;
                 }
+            }
+        }
+        if max == 0. && best == k {
+            if let Some(diag) = T::shunt_pivot(self, k) {
+                self.x[k] = diag;
+                self.check_pivot[k] = true;
+                max = diag.abs();
             }
         }
         if max == 0. {
@@ -2468,6 +2565,182 @@ impl<T: Scalar> GilbertPeierls<T> {
 #[cfg(test)]
 #[path = "sparse_lu_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod shunt_tests {
+    use super::*;
+
+    #[test]
+    fn stamping_roundoff_cannot_ground_a_floating_island() -> Result<()> {
+        // The parallel stamps straddle the 0.75 S stamp on the second
+        // diagonal, but accumulate together on the off-diagonal.
+        let mut entries = Vec::new();
+        for (i, j, g) in [(0, 1, 0.3), (1, 2, 0.75), (0, 1, 0.9), (2, 3, 4.)] {
+            entries.extend([(i, i, g), (j, j, g), (i, j, -g), (j, i, -g)]);
+        }
+        let (p, a) = CscPattern::try_from_triplets::<false>(4, &entries)?;
+        assert_eq!(a[3] - 1.95, f64::EPSILON);
+        let mut lu = GpLu::analyze(&p)?;
+        let err = lu.factor(&a).unwrap_err();
+        assert!(err.to_string().contains("singular sparse pivot"), "{err}");
+        assert_eq!(lu.x, [0.; 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_stamps_cannot_ground_a_floating_island() -> Result<()> {
+        let mut entries = Vec::new();
+        let mut stamp = |i, j, g: f64| {
+            entries.extend([(i, i, g), (j, j, g), (i, j, -g), (j, i, -g)]);
+        };
+        stamp(1, 2, 1024.);
+        for _ in 0..64 {
+            stamp(0, 1, 1. + 5. * 2_f64.powi(-45));
+        }
+        stamp(2, 3, 65536.);
+        let (p, a) = CscPattern::try_from_triplets::<false>(4, &entries)?;
+        // Only the diagonal at node 1 accumulates the small stamps on top of 1024 S.
+        assert_eq!(a[p.column(1)].iter().sum::<f64>(), 24. * 2_f64.powi(-42));
+        let mut lu = GpLu::analyze(&p)?;
+        let err = lu.factor(&a).unwrap_err();
+        assert!(err.to_string().contains("singular sparse pivot"), "{err}");
+        assert_eq!(lu.x, [0.; 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn floating_gate_cannot_reuse_the_drain_pivot() -> Result<()> {
+        let (gm, gd) = (0.01, 0.001);
+        let (p, a) = CscPattern::try_from_triplets::<true>(
+            2,
+            &[(0, 0, 0.), (0, 1, 0.), (1, 0, gm), (1, 1, gd)],
+        )?;
+        let mut lu = GpLu::analyze(&p)?;
+        let err = lu.factor(&a).unwrap_err();
+        assert!(err.to_string().contains("singular sparse pivot"), "{err}");
+        assert_eq!(lu.row_perm[0], 1);
+        // The search already skips used rows. Check recovery independently.
+        assert_eq!(lu.shunt_pivot(1), None);
+        assert_eq!(lu.x, [0.; 2]);
+        Ok(())
+    }
+
+    fn chain(g: f64, c: f64, shunt: f64) -> (CscPattern, [f64; 7]) {
+        let pattern = CscPattern {
+            n: 3,
+            col_ptr: vec![0, 2, 5, 7],
+            row_idx: vec![0, 1, 0, 1, 2, 1, 2],
+        };
+        (pattern, [g + shunt, -g, -g, g + c, -c, -c, c])
+    }
+
+    #[test]
+    fn subnormal_recovered_pivot_is_rejected() -> Result<()> {
+        let g = f64::MIN_POSITIVE;
+        // Clear the stamping guard so recovery reaches the is_normal check.
+        let (p, a) = chain(g, g * 2_f64.powi(25), 4096. * f64::EPSILON * g);
+        let mut lu = GpLu::analyze(&p)?;
+        let err = lu.factor(&a).unwrap_err();
+        assert!(err.to_string().contains("singular sparse pivot"), "{err}");
+        Ok(())
+    }
+
+    fn check_against_fresh(lu: &GpLu, p: &CscPattern, a: &[f64]) -> Result<()> {
+        let mut fresh = GpLu::analyze(p)?;
+        fresh.factor(a)?;
+        assert!(same_stamp(&lu.u_diag, &fresh.u_diag));
+        let solve = |lu: &GpLu| {
+            let mut x = [1., -2., 3.];
+            let mut y = x;
+            lu.solve(&mut x, &mut [0.; 3]);
+            lu.solve_transpose(&mut y, &mut [0.; 3]);
+            (x.map(f64::to_bits), y.map(f64::to_bits))
+        };
+        assert_eq!(solve(lu), solve(&fresh));
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_shunt_leaves_clean_scratch_for_refactor() -> Result<()> {
+        // The inexact branch sum 0.1 + 0.7 rejects recovery mid-scan.
+        let (p, mut a) = chain(0.1, 0.7, 0.);
+        let mut lu = GpLu::analyze(&p)?;
+        let err = lu.factor(&a).unwrap_err();
+        assert!(err.to_string().contains("singular sparse pivot"), "{err}");
+        assert_eq!(lu.x, [0.; 3]);
+
+        // Reinstall a valid factor before using the locked-pivot update.
+        a[0] += 1.;
+        lu.factor(&a)?;
+        check_against_fresh(&lu, &p, &a)?;
+        a[0] += 1.;
+        assert_eq!(lu.refactor(&a)?, RefactorStatus::Reused);
+        check_against_fresh(&lu, &p, &a)
+    }
+
+    #[test]
+    fn positive_shunt_update_matches_fresh_factor() -> Result<()> {
+        let (p, mut a) = chain(10., 2_f64.powi(25), 1e-9);
+        let mut lu = GpLu::analyze(&p)?;
+        let source = inverse(&lu.symbolic.scatter);
+        lu.factor(&a)?;
+        let previous = lu.u_diag[2];
+        a[0] = 10. + 2e-9;
+        lu.update_stage(1, |s| a[source[s]])?;
+        assert_ne!(lu.u_diag[2], previous);
+        check_against_fresh(&lu, &p, &a)
+    }
+
+    #[test]
+    fn grounded_chain_sweep_recovers_the_reference_voltage() -> Result<()> {
+        // All 100 shunts survive stamping but disappear in the Schur update.
+        for g in [1., 4., 10., 100., 1000.] {
+            for shunt in [1e-9, 3e-9, 1e-8, 3e-8, 1e-7] {
+                for power in 30..=33 {
+                    let (p, a) = chain(g, 2_f64.powi(power), shunt);
+                    let mut lu = GpLu::analyze(&p)?;
+                    lu.factor(&a)?;
+                    assert!(lu.check_pivot[2]);
+                    // Inject the stamped shunt current for exactly 1 V.
+                    let mut x = [a[0] - g, 0., 0.];
+                    lu.solve(&mut x, &mut [0.; 3]);
+                    assert_eq!(x, [1.; 3], "g={g} shunt={shunt} C/h=2^{power}");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn refactor_rechecks_a_series_return_even_with_unchanged_multipliers() -> Result<()> {
+    // An unrelated grounded node precedes the contact and capacitor.
+    let pattern = CscPattern {
+        n: 4,
+        col_ptr: vec![0, 1, 3, 6, 8],
+        row_idx: vec![0, 1, 2, 1, 2, 3, 2, 3],
+    };
+    let c = 2_f64.powi(25);
+    let mut values = [1., 10., -10., -10., c + 10., -c, -c, c];
+    let mut lu = GpLu::analyze(&pattern)?;
+    let source = inverse(&lu.symbolic.scatter);
+    for iter in [0, 1] {
+        values[1] = 10. + 1e-9;
+        lu.factor(&values)?;
+        // Inject exactly the current that holds all three nodes at 1 V.
+        let mut x = [0., values[1] - 10., 0., 0.];
+        lu.solve(&mut x, &mut [0.; 4]);
+        assert_eq!(x, [0., 1., 1., 1.]);
+
+        // Opening the return leaves the last multiplier at -1.
+        values[1] = 10.;
+        let err = lu.update_stage(iter, |s| values[source[s]]).unwrap_err();
+        assert!(err.to_string().contains("singular sparse pivot"), "{err}");
+        assert!(!lu.valid);
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 #[test]

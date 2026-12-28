@@ -1052,6 +1052,43 @@ mod tests {
     }
 
     #[test]
+    fn fp64_fallback_preserves_a_return_lost_during_elimination() -> Result<()> {
+        // A 1 Gohm return at the far end of a 0.1 ohm link. The shunt
+        // survives stamping, but disappears when the first Schur update
+        // puts it on the same diagonal as the capacitor's C/h.
+        let c = 2_f64.powi(25);
+        let entries = [
+            (0, 0, 10. + 1e-9),
+            (0, 1, -10.),
+            (1, 0, -10.),
+            (1, 1, c + 10.),
+            (1, 2, -c),
+            (2, 1, -c),
+            (2, 2, c),
+        ];
+        let (p, mut a) = CscPattern::try_from_triplets::<true>(3, &entries)?;
+        let b = [-10., 9., 1.];
+        let px = PxFactor::factor(&p, &a, PxConfig::default())?;
+        assert_eq!(px.factor_decision(), FallbackFp64(SmallPivot));
+        for (x, report) in [px.solve(&b)?, px.solve_transpose(&b)?] {
+            assert_eq!(x, [0., 1., 1. + 1. / c]);
+            assert_eq!(report.omega, 0.);
+        }
+        a[0] = 10.;
+        assert!(PxFactor::factor(&p, &a, PxConfig::default()).is_err());
+
+        // Give each of eight 1024-row verifier chunks recovered pivots.
+        let blocks = (8 * 1024_usize).div_ceil(3);
+        let mut batch = Vec::new();
+        for k in 0..blocks {
+            batch.extend(entries.map(|(i, j, v)| (3 * k + i, 3 * k + j, v)));
+        }
+        let (p, a) = CscPattern::try_from_triplets::<true>(3 * blocks, &batch)?;
+        check_worker_replay(&p, &a, &b.repeat(blocks), FallbackFp64(SmallPivot))?;
+        Ok(())
+    }
+
+    #[test]
     fn asymmetric_weak_ground_screens_columns_of_the_solved_operator() -> Result<()> {
         // A one-way VCCS couples a weakly grounded pair to a voltage source.
         // Only the columns of A leave the pair isolated. The live rank check
