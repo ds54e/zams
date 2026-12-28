@@ -1255,6 +1255,12 @@ impl Circuit {
         stop: &AtomicBool,
     ) -> Result<Vec<f64>> {
         self.validate_dc_guess(x, "Newton")?;
+        if self.core.passive_rlc && self.core.kvl.len() >= DENSE_MAX {
+            check_stop(stop)?;
+            if let Some(root) = dc_local::passive_branches(self, t, x, backend, terms) {
+                return Ok(root);
+            }
+        }
         self.newton(t, x, Equation::Dc(terms), backend, &mut None, stop)
             .map(|v| v.0)
             .map_err(|e| e.cause)
@@ -3511,17 +3517,18 @@ impl<'a> DcSearch<'a> {
         local.clear();
         local.resize(x.len(), usize::MAX);
         trial.clone_from(x);
-        let mut partial = false;
+        let mut full_flow = true;
         for (id, block) in blocks.iter().enumerate() {
             let mut plan = plan.as_mut().filter(|p| p.local(id));
             if let Some(plan) = &mut plan {
                 plan.sample(self, id, block, x, flow)?;
                 c.workspace.lock().unwrap().dc_stats.scc_local_blocks += 1;
-            } else if partial {
-                // A local trial leaves only its own residual rows live.
+            } else if !full_flow {
+                // A local trial refreshed only its own residual and reused
+                // other rows' scales as scratch. Resample at the accepted x.
                 full_sample(x, flow)?;
             }
-            partial = plan.is_some();
+            full_flow = plan.is_none();
             let mut cached: Option<Factorization> = None;
             check_stop(self.stop)?;
             for (k, &(_, j)) in block.iter().enumerate() {

@@ -7,11 +7,11 @@
 //! wrong answer; this file performs the strictly symmetric factorisation
 //! `A = P L D Lᵀ Pᵀ` with **no conjugation anywhere**.
 //!
-//! Identity ordering, deterministic by construction, zero randomness and
-//! fail-closed on isotropic complex zero pivots so the outer solver can
-//! cleanly fall back to unsymmetric complex LU.
+//! Keep low-fill input orders and use deterministic minimum degree otherwise.
+//! Isotropic complex zero pivots still fall back to unsymmetric complex LU.
 
 use super::factor_trait::{FactorError, NumericFactor, SymbolicFactor};
+use crate::sparse_lu::{ordering, CscPattern};
 use crate::Complex64;
 use std::sync::Arc;
 
@@ -30,6 +30,9 @@ const UNMARKED: usize = usize::MAX;
 #[derive(Debug)]
 pub struct ComplexSymPlan {
     n: usize,
+    // Elimination column and CSC slot to caller coordinates.
+    order: Vec<usize>,
+    sources: Vec<usize>,
     a_col_ptr: Vec<usize>,
     a_row_idx: Vec<usize>,
     reach_ptr: Vec<usize>,
@@ -74,50 +77,58 @@ impl ComplexSymPlan {
             }
         }
 
-        // Pass 1: elimination tree via Davis path compression.
-        let mut parent = vec![NO_PARENT; n];
-        let mut ancestor = vec![NO_PARENT; n];
-        for k in 0..n {
-            for &r in &row_idx[col_ptr[k]..col_ptr[k + 1]] {
-                let mut i = r;
-                while i != NO_PARENT && i < k {
-                    let next = ancestor[i];
-                    ancestor[i] = k;
-                    if next == NO_PARENT {
-                        parent[i] = k;
-                    }
-                    i = next;
-                }
+        // Bound the natural-order probe by the input size. A ladder or
+        // already well ordered mesh keeps its arithmetic schedule. Stop a
+        // rail-first clique before allocating any of its triangular storage.
+        let mut order: Vec<_> = (0..n).collect();
+        let mut sources: Vec<_> = (0..row_idx.len()).collect();
+        let mut a = CscPattern {
+            n,
+            col_ptr: col_ptr.to_vec(),
+            row_idx: row_idx.to_vec(),
+        };
+        let budget = row_idx.len().min(max_strict_l_nnz);
+        let (parent, mut l_counts) = if let Some(tree) = Self::counts(&a, budget) {
+            tree
+        } else {
+            order = ordering::amd(&a, &order);
+            let mut inverse = vec![0; n];
+            for (k, &j) in order.iter().enumerate() {
+                inverse[j] = k;
             }
-        }
-
-        // Pass 2: per-column counts of `L` via etree-reach walk.
-        let mut l_counts = vec![0usize; n];
-        let mut strict_l_nnz = 0usize;
-        let mut flag = ancestor;
-        flag.fill(UNMARKED);
-        for k in 0..n {
-            flag[k] = k;
-            for &r in &row_idx[col_ptr[k]..col_ptr[k + 1]] {
-                let mut i = r;
-                if i >= k {
-                    continue;
-                }
-                while flag[i] != k {
-                    strict_l_nnz = strict_l_nnz.saturating_add(1);
-                    if strict_l_nnz > max_strict_l_nnz {
-                        return Err(FactorError::BackendUnavailable);
+            // Only the original upper triangle supplies numeric values.
+            // Keep each entry on its original side, even when the edge
+            // reverses. Retain the lower slots for finite and scale checks.
+            let entries = (0..n).flat_map(|j| {
+                let inv = &inverse;
+                (col_ptr[j]..col_ptr[j + 1]).map(move |p| {
+                    let i = row_idx[p];
+                    let (r, c) = (inv[i], inv[j]);
+                    if (i < j) == (r < c) {
+                        (r, c, p)
+                    } else {
+                        (c, r, p)
                     }
-                    l_counts[i] += 1;
-                    flag[i] = k;
-                    if parent[i] == NO_PARENT {
-                        break;
-                    }
-                    i = parent[i];
-                }
+                })
+            });
+            a.col_ptr.fill(0);
+            for (_, c, _) in entries.clone() {
+                a.col_ptr[c + 1] += 1;
             }
-        }
-
+            for k in 0..n {
+                a.col_ptr[k + 1] += a.col_ptr[k];
+            }
+            let mut next = a.col_ptr[..n].to_vec();
+            for (r, c, p) in entries {
+                a.row_idx[next[c]] = r;
+                sources[next[c]] = p;
+                next[c] += 1;
+            }
+            Self::counts(&a, max_strict_l_nnz).ok_or(FactorError::BackendUnavailable)?
+        };
+        let CscPattern {
+            col_ptr, row_idx, ..
+        } = a;
         let mut l_col_ptr = vec![0usize; n + 1];
         for j in 0..n {
             l_col_ptr[j + 1] = l_col_ptr[j] + l_counts[j];
@@ -127,9 +138,9 @@ impl ComplexSymPlan {
         // Pass 3: fill row indices via the same walk. Monotonic `k` keeps
         // each column of `L` in strictly ascending row order.
         let mut l_row_idx = vec![0usize; nnz];
-        flag.fill(UNMARKED);
+        let mut flag = vec![UNMARKED; n];
+        l_counts.fill(0);
         let mut lnz = l_counts;
-        lnz.fill(0);
         let mut reach_ptr = vec![0; n + 1];
         let mut reach = Vec::with_capacity(nnz);
         for k in 0..n {
@@ -161,13 +172,60 @@ impl ComplexSymPlan {
 
         Ok(Arc::new(ComplexSymPlan {
             n,
-            a_col_ptr: col_ptr.to_vec(),
-            a_row_idx: row_idx.to_vec(),
+            order,
+            sources,
+            a_col_ptr: col_ptr,
+            a_row_idx: row_idx,
             reach_ptr,
             reach,
             l_col_ptr,
             l_row_idx,
         }))
+    }
+
+    fn counts(a: &CscPattern, mut budget: usize) -> Option<(Vec<usize>, Vec<usize>)> {
+        let (n, col_ptr, row_idx) = (a.n, &a.col_ptr, &a.row_idx);
+        // Pass 1: elimination tree via Davis path compression.
+        let mut parent = vec![NO_PARENT; n];
+        let mut ancestor = vec![NO_PARENT; n];
+        for k in 0..n {
+            for &r in &row_idx[col_ptr[k]..col_ptr[k + 1]] {
+                let mut i = r;
+                while i != NO_PARENT && i < k {
+                    let next = ancestor[i];
+                    ancestor[i] = k;
+                    if next == NO_PARENT {
+                        parent[i] = k;
+                    }
+                    i = next;
+                }
+            }
+        }
+
+        // Pass 2: per-column counts of `L` via etree-reach walk.
+        let mut l_counts = vec![0usize; n];
+        let mut flag = ancestor;
+        flag.fill(UNMARKED);
+        for k in 0..n {
+            flag[k] = k;
+            for &r in &row_idx[col_ptr[k]..col_ptr[k + 1]] {
+                let mut i = r;
+                if i >= k {
+                    continue;
+                }
+                while flag[i] != k {
+                    budget = budget.checked_sub(1)?;
+                    l_counts[i] += 1;
+                    flag[i] = k;
+                    if parent[i] == NO_PARENT {
+                        break;
+                    }
+                    i = parent[i];
+                }
+            }
+        }
+
+        Some((parent, l_counts))
     }
 
     #[inline]
@@ -246,9 +304,8 @@ impl ComplexLdlWorkspace {
 }
 
 impl ComplexSymPlan {
-    /// Numeric factorisation. `values[p]` corresponds to the entry at
-    /// row `a_row_idx[p]`, column `k` where
-    /// `a_col_ptr[k] <= p < a_col_ptr[k+1]`. Zero heap allocations.
+    /// Numeric factorisation in the caller's original CSC value order.
+    /// Zero heap allocations.
     pub fn factor_into(
         self: &Arc<ComplexSymPlan>,
         values: &[Complex64],
@@ -280,15 +337,17 @@ impl ComplexSymPlan {
         for k in 0..n {
             let mut largest = ws.col_max[k];
             for p in self.a_col_ptr[k]..self.a_col_ptr[k + 1] {
-                let v = values[p];
+                let v = values[self.sources[p]];
+                let i = self.a_row_idx[p];
                 // Nonnegative IEEE encodings sort by magnitude, with every
                 // infinity and NaN above all finite components.
                 let size = v.re.abs().to_bits().max(v.im.abs().to_bits());
                 if size >= f64::INFINITY.to_bits() {
-                    return Err(FactorError::NonFinite { col: k });
+                    let (r, c) = (self.order[i], self.order[k]);
+                    let col = if i < k { r.max(c) } else { r.min(c) };
+                    return Err(FactorError::NonFinite { col });
                 }
                 largest = largest.max(size);
-                let i = self.a_row_idx[p];
                 ws.col_max[i] = ws.col_max[i].max(size);
             }
             ws.col_max[k] = largest;
@@ -301,7 +360,7 @@ impl ComplexSymPlan {
             let mut diag = zero;
             for p in self.a_col_ptr[k]..self.a_col_ptr[k + 1] {
                 let row = self.a_row_idx[p];
-                let v = values[p];
+                let v = values[self.sources[p]];
                 if row == k {
                     diag += v;
                 } else if row < k {
@@ -330,20 +389,18 @@ impl ComplexSymPlan {
             }
 
             // --- fail-closed complex pivot check ----------------------
+            let col = self.order[k];
             if !d.re.is_finite() || !d.im.is_finite() {
-                return Err(FactorError::NonFinite { col: k });
+                return Err(FactorError::NonFinite { col });
             }
             let d_norm = d.abs();
             if d_norm == 0.0 {
-                return Err(FactorError::SingularPivot { col: k, pivot: 0.0 });
+                return Err(FactorError::SingularPivot { col, pivot: 0.0 });
             }
             // `d_max` alone accepts any nonzero first pivot, however small it
             // is against the off-diagonal entries it has to eliminate.
             if d_norm < PIVOT_TOL * d_max.max(f64::from_bits(ws.col_max[k])) {
-                return Err(FactorError::SingularPivot {
-                    col: k,
-                    pivot: d_norm,
-                });
+                return Err(FactorError::SingularPivot { col, pivot: d_norm });
             }
             if d_norm > d_max {
                 d_max = d_norm;
@@ -354,7 +411,7 @@ impl ComplexSymPlan {
             let d_inv = Complex64::new(1.0, 0.0) / d;
             // The reciprocal of a subnormal pivot can overflow.
             if !d_inv.is_finite() {
-                return Err(FactorError::NonFinite { col: k });
+                return Err(FactorError::NonFinite { col });
             }
             ws.d_inv[k] = d_inv;
         }
@@ -413,27 +470,27 @@ fn solve_single(
     let n = plan.n;
     // Forward substitution: L y = b, L unit lower.
     for i in 0..n {
-        let xi = rhs[i];
+        let xi = rhs[plan.order[i]];
         for p in plan.l_col_ptr[i]..plan.l_col_ptr[i + 1] {
             let r = plan.l_row_idx[p];
             let lv = ws.l_val[p];
-            rhs[r] -= lv * xi;
+            rhs[plan.order[r]] -= lv * xi;
         }
         // Later columns touch only larger indices.
-        rhs[i] = xi * ws.d_inv[i];
+        rhs[plan.order[i]] = xi * ws.d_inv[i];
     }
     // Backward substitution: Lᵀ z = y (NO conjugation — complex symmetric).
     for i in (0..n).rev() {
-        let mut xi = rhs[i];
+        let mut xi = rhs[plan.order[i]];
         for p in plan.l_col_ptr[i]..plan.l_col_ptr[i + 1] {
             let r = plan.l_row_idx[p];
             let lv = ws.l_val[p];
-            xi -= lv * rhs[r];
+            xi -= lv * rhs[plan.order[r]];
         }
         if !xi.is_finite() {
-            return Err(FactorError::NonFinite { col: i });
+            return Err(FactorError::NonFinite { col: plan.order[i] });
         }
-        rhs[i] = xi;
+        rhs[plan.order[i]] = xi;
     }
     Ok(())
 }
@@ -528,9 +585,25 @@ mod tests {
         ] {
             let view = rc_star(loads, links)?.inspect_operating_point(&Backend::Auto)?;
             let (a, _, _) = view.ac_pencil().unwrap();
+            // Check the natural reach separately. AMD avoids the clique, so
+            // even a star that exceeded the cap can now use the AC plan.
+            let (_, natural) = ComplexSymPlan::counts(a, usize::MAX).unwrap();
+            assert_eq!(
+                natural.iter().sum::<usize>(),
+                loads * (loads + 1) / 2 + links
+            );
+            let cap = a.row_idx.len().saturating_mul(8).max(4096);
+            assert_eq!(ComplexSymPlan::counts(a, cap).is_some(), admitted);
             let full = ComplexSymPlan::build_interior(a.n, &a.col_ptr, &a.row_idx).unwrap();
-            assert_eq!(full.factor_nnz(), loads * (loads + 1) / 2 + links);
-            assert_eq!(view.complex_sym_plan().is_some(), admitted);
+            assert_eq!(full.factor_nnz(), loads + links);
+            assert_eq!(
+                view.complex_sym_plan().unwrap().factor_nnz(),
+                full.factor_nnz()
+            );
+            let capped =
+                |limit| ComplexSymPlan::build_interior_capped(a.n, &a.col_ptr, &a.row_idx, limit);
+            assert!(capped(full.factor_nnz()).is_ok());
+            assert!(capped(full.factor_nnz() - 1).is_err());
         }
         Ok(())
     }
@@ -545,17 +618,16 @@ mod tests {
             let (a, g, cap) = view.ac_pencil().unwrap();
             assert_eq!(a.n, loads + links + 1);
             assert_eq!(c.inspect_node_index("n0"), Some(0));
-            assert_eq!(view.complex_sym_plan().is_some(), loads == 1);
+            assert_eq!(view.complex_sym_plan().unwrap().factor_nnz(), a.n - 1);
             let sweep =
                 |workers| c.map_ac_frequencies(&grid, None, workers, &Backend::Auto, |p| p.x);
             let one = sweep(1)?;
             let four = sweep(4)?;
             let mut lu = ComplexGpLu::analyze(a)?;
             for (k, &hz) in grid.iter().enumerate() {
-                let single = c.ac_solve_symmetric(hz, None, &Backend::Auto)?;
-                assert_eq!(single.is_some(), loads == 1);
+                let single = c.ac_solve_symmetric(hz, None, &Backend::Auto)?.unwrap();
                 let expected = if loads == 1 && a.n > 32 {
-                    single.unwrap().x
+                    single.x
                 } else {
                     // The LU stamp rounds C*f before multiplying by tau.
                     let values: Vec<_> = g
@@ -567,7 +639,16 @@ mod tests {
                     let mut x = vec![Complex64::default(); a.n];
                     x[0] = Complex64::new(1., 0.);
                     lu.solve(&mut x, &mut vec![Complex64::default(); a.n]);
-                    x
+                    if a.n <= 32 {
+                        x
+                    } else {
+                        // Reordered stars use LDL. Check against pivoted LU,
+                        // then require bitwise agreement with the single solve.
+                        for (&v, &reference) in single.x.iter().zip(&x) {
+                            assert!((v - reference).abs() <= 1e-12 * reference.abs());
+                        }
+                        single.x
+                    }
                 };
                 for actual in [&one[k], &four[k]] {
                     assert!(
@@ -579,4 +660,42 @@ mod tests {
         }
         Ok(())
     }
+}
+
+#[test]
+fn permuted_upper_triangle_preserves_duplicate_slots_and_rhs_order() -> crate::Result<()> {
+    const N: usize = 64;
+    let z = Complex64::new;
+    let mut cols = vec![0, 1];
+    let mut rows = vec![0];
+    let mut values = vec![z(N as f64, 0.)];
+    for j in 1..N {
+        rows.extend([0, 0, j]);
+        values.extend([z(-0.25, 0.), z(-0.75, 0.), z(2., j as f64 / N as f64)]);
+        cols.push(rows.len());
+    }
+    let plan = ComplexSymPlan::build_interior(N, &cols, &rows).unwrap();
+    assert_eq!(plan.factor_nnz(), N - 1);
+    let run = |workers| -> crate::Result<_> {
+        let mut results = vec![Vec::new(); 4];
+        super::parallel(&mut results, workers, 1, |k, bits| {
+            let x = |j: usize| z(j as f64 / N as f64, k as f64);
+            let mut rhs = vec![values[0] * x(0)];
+            for j in 1..N {
+                rhs[0] -= x(j);
+                rhs.push(values[3 * j] * x(j) - x(0));
+            }
+            let mut ws = ComplexLdlWorkspace::new(&plan);
+            plan.factor_into(&values, &mut ws).unwrap();
+            plan.apply_into(&ws, &mut rhs).unwrap();
+            for (j, v) in rhs.into_iter().enumerate() {
+                assert!((v - x(j)).abs() < 1e-13);
+                bits.push([v.re.to_bits(), v.im.to_bits()]);
+            }
+            Ok(())
+        })?;
+        Ok(results)
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
 }

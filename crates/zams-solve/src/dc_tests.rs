@@ -1347,6 +1347,104 @@ fn scc_solves_in_dependency_order_despite_reverse_node_order() -> Result<()> {
 }
 
 #[test]
+fn mixed_scc_keeps_inverter_work_linear_across_a_full_stamp() -> Result<()> {
+    // The CLI's behavioral voltage source is a terminal law on the KVL row.
+    struct Square([Node; 3]);
+    impl DeviceEval for Square {
+        fn nodes(&self) -> &[Node] {
+            &self.0
+        }
+        fn behavioral_source(&self) -> Option<&str> {
+            Some("Bz z 0 V=v(gate)^2")
+        }
+        fn checkpoint_fingerprint(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn resist_entry(&self, row: usize, col: usize) -> bool {
+            row < 2 && col == 2
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> crate::EvalFlags {
+            s.f[0] = p.x[2] * p.x[2];
+            s.f[1] = -s.f[0];
+            s.jf[2] = 2. * p.x[2];
+            s.jf[5] = -s.jf[2];
+            Default::default()
+        }
+    }
+
+    let mut previous = None;
+    for stages in [63, 127] {
+        let mut b = CircuitBuilder::new();
+        let vdd = b.node("vdd");
+        b.voltage(vdd, GROUND, Source::Dc(1.2));
+        let mut gate = GROUND;
+        for _ in 0..stages {
+            let out = b.private_node();
+            b.mos1(Mos1::new(crate::MosType::Nmos, out, gate, GROUND, GROUND));
+            b.mos1(Mos1::new(crate::MosType::Pmos, out, gate, vdd, vdd));
+            gate = out;
+        }
+        let z = b.node("z");
+        let branch = b.dependent_voltage("bz", z, GROUND)?;
+        b.device(Box::new(Square([GROUND, branch, gate])));
+        // A full block must see the newly accepted upstream voltage.
+        let load = b.node("load");
+        b.tline(Tline {
+            p1: z,
+            n1: GROUND,
+            p2: load,
+            n2: GROUND,
+            z0: 50.,
+            td: 1e-9,
+        })?;
+        b.branch_switch(Switch {
+            p: load,
+            n: GROUND,
+            control: None,
+            ron: 100.,
+            roff: 1e9,
+            threshold: 0.,
+            hysteresis: 0.,
+            on: true,
+        });
+        let c = b.build()?;
+        let run = |local, workers| -> Result<_> {
+            let mut c = c.worker_clone()?;
+            c.set_dc_block_local(local);
+            c.set_osdi_workers(workers);
+            let x = c.dc(0., &Backend::Auto)?;
+            assert!((x[load.0] - 1.44).abs() < 1e-7);
+            assert!((x[branch.0] + x[gate.0].powi(2) / 100.).abs() < 1e-12);
+            let stats = c.dc_stats();
+            if local {
+                assert!(stats.scc_local_blocks >= stages);
+                assert!(stats.scc_local_blocks < c.dc_blocks()?.len());
+            }
+            Ok((
+                x.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+                stats.scc_device_evals,
+            ))
+        };
+        let serial = run(true, 1)?;
+        assert_eq!(serial, run(true, 4)?);
+        let full = run(false, 1)?;
+        assert_eq!(serial.0, full.0);
+        assert!(serial.1 * 4 < full.1);
+        if let Some(small) = previous {
+            assert!(serial.1 <= 3 * small);
+        }
+        previous = Some(serial.1);
+    }
+    Ok(())
+}
+
+#[test]
 fn matched_inverter_chain_at_midrail() -> Result<()> {
     for (count, supply, lambda) in [(6, 2., 0.02), (8, 1.5, 0.01), (10, 2., 0.02)] {
         let mut deck = format!(

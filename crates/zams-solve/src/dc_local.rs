@@ -6,6 +6,73 @@ const AMG_MIN_ROWS: usize = 4096;
 const AMG_TOL: f64 = 1e-12;
 const AMG_ITERATIONS: usize = 128;
 
+pub(super) fn passive_branches(
+    c: &Circuit,
+    t: f64,
+    guess: &[f64],
+    backend: &Backend,
+    terms: DcTerms,
+) -> Option<Vec<f64>> {
+    let core = &c.core;
+    if !terms.clean()
+        || !c.is_purely_linear_for_lu_reuse()
+        || !core.dc_chords.is_empty()
+        || c.doctor.is_some()
+        || !matches!(backend, Backend::Auto | Backend::Sparse)
+    {
+        return None;
+    }
+
+    let mut w = c.workspace.lock().unwrap();
+    w.mode = DC_MODE;
+    w.stamp(c, t, guess, Equation::Dc(terms));
+    if w.native_error.take().is_some() {
+        return None;
+    }
+    let (a, rhs, mut lu) = branch_factor(core, &w)?;
+    w.lu_calls.0 += lu.sparse_numeric()?.stats().factor_calls;
+    let (x, _) = lu.solve_checked_into(&a, &rhs, Vec::new()).ok()?;
+    // Only the equations moved. Check physical currents and voltages on
+    // the original stamp before accepting, otherwise retry ordinary LU.
+    if !c.dc_converged(t, &x, terms, &mut w, ResidualCheck::Strict) {
+        return None;
+    }
+    w.dc_stats.iterations += 1;
+    Some(x)
+}
+
+// On an RLC line the greedy weighted match consumes the resistor diagonals
+// before the ideal branch columns. Each unmatched current can then search
+// the whole line. Pair each KVL row with a distinct terminal's KCL row
+// first, so structural LU starts with a complete diagonal in one pass.
+fn branch_factor(core: &Core, w: &Workspace) -> Option<(Matrix, Vec<f64>, Factorization)> {
+    let _phase = crate::profiling::Stage::Factor.enter();
+    let mut rows: Vec<_> = (0..w.matrix.dim()).collect();
+    for law in &core.kvl {
+        let (_, _, p, n, _) = core.linear_branches[law.voltage_term];
+        let pin = [p, n]
+            .into_iter()
+            .find(|&v| v != GROUND && rows[v.0] == v.0)?;
+        rows.swap(law.row.0, pin.0);
+    }
+    let mut a = Matrix::new(rows.len());
+    let mut rhs = Vec::with_capacity(rows.len());
+    for (i, &row) in rows.iter().enumerate() {
+        if w.matrix.get(row, i) == 0. {
+            return None;
+        }
+        // Capacitors are open. Omit their slots from the elimination graph.
+        for &(j, g) in w.matrix.row(row) {
+            a.add(i, j, g);
+        }
+        rhs.push(w.rhs[row]);
+    }
+    a.freeze();
+    let mut lu = Factorization::symbolic_sparse(&a, w.workers, &Default::default()).ok()?;
+    lu.sparse_numeric()?.factor(&a).ok()?;
+    Some((a, rhs, lu))
+}
+
 // Both mesh solvers use full, unlimited stamps. A fingerprint declares
 // a memoryless law (including native BSIM4 tiles). For OSDI require
 // history-independent samples and, for state, replayable limiters.
@@ -483,6 +550,7 @@ pub(super) struct Plan {
 impl Plan {
     pub(super) fn new(c: &Circuit, terms: DcTerms, blocks: &Blocks) -> Option<Self> {
         let core = &c.core;
+        // Native arena history and continuation terms require a global stamp.
         // Small nested sweeps reuse BlockScratch across biases. Keep their
         // allocation-free block solves instead of building a plan per point.
         if !c.dc_block_local
@@ -491,22 +559,6 @@ impl Plan {
             || core.traits.osdi
             || core.stateful
             || !core.layouts.is_empty()
-            || !core.temperature_rows.is_empty()
-            || !core.shorts.is_empty()
-            || !core.smooth.is_empty()
-            || !core.ports.is_empty()
-            || !core.norton_ports.is_empty()
-            || !core.delay_taps.is_empty()
-            || !c.channels.is_empty()
-            || !c.drivers.is_empty()
-            || !c.transitions.is_empty()
-            || core.devices.len()
-                != core.bjts.len()
-                    + core.mos1_group.len()
-                    + core.diode_charge_count
-                    + core.jfets.len()
-                    + core.external_devices.len()
-                    + c.switches.iter().filter(|s| s.hysteresis < 0.).count()
         {
             return None;
         }
@@ -522,51 +574,84 @@ impl Plan {
                 col_owner[col] = id;
             }
         }
-        // A partial sample can overwrite scale on other rows. Mark both
-        // writers and readers of laws that need a full stamp, including
-        // branch-current controls and private JFET series terminals.
-        let mut full = |rows: &[Node], cols: &[Node]| {
-            for id in rows
-                .iter()
-                .filter_map(|n| row_owner.get(n.0))
-                .chain(cols.iter().filter_map(|n| col_owner.get(n.0)))
-            {
-                incidence[*id].full = true;
+        // A fingerprint declares a memoryless terminal law. Other callbacks
+        // and stamps outside rc.base need full assembly at their pins only.
+        let mut full = |pin: Node| {
+            if pin != GROUND {
+                incidence[row_owner[pin.0]].full = true;
+                incidence[col_owner[pin.0]].full = true;
             }
         };
-        for &i in &core.external_devices {
-            let dev = &core.devices[i].0;
-            let pins = dev.nodes();
-            // A replayable B law writes only the first two terminals.
-            // Treat every pin of an opaque callback as both input and
-            // output. Without a declared stencil its reach is unknown.
-            if pins.is_empty() {
-                return None;
+        for Device(d) in &core.devices {
+            if d.checkpoint_fingerprint().is_none() {
+                // Without a declared stencil an opaque callback can reach any row.
+                if d.nodes().is_empty() {
+                    return None;
+                }
+                d.nodes().iter().copied().for_each(&mut full);
             }
-            let rows =
-                if dev.behavioral_source().is_some() && dev.checkpoint_fingerprint().is_some() {
-                    pins.get(..2)?
-                } else {
-                    pins
-                };
-            full(rows, pins);
         }
+        // Include private JFET series terminals and the ports of line
+        // chords even when a redundant DC voltage equation was dropped.
         for jf in &core.jfets {
-            full(jf.nodes(), jf.nodes());
+            jf.nodes().iter().copied().for_each(&mut full);
         }
-        for (i, sw) in c.switches.iter().enumerate() {
-            let branch = core.switch_branches.get(&i).copied().unwrap_or(GROUND);
-            let pins = [sw.p, sw.n, branch];
-            full(&pins, &pins);
-            if let Some((p, n)) = sw.control {
-                full(&[], &[p, n]);
-            }
+        for &(p, n) in &core.shorts {
+            full(p);
+            full(n);
+        }
+        for &i in &core.temperature_rows {
+            full(Node(i));
+        }
+        for SmoothCurrent(p, n, _) in &core.smooth {
+            full(*p);
+            full(*n);
+        }
+        for tr in c.transitions.iter() {
+            full(tr.branch);
+        }
+        for port in &core.ports {
+            full(port.dd);
+            full(port.ss);
+            port.currents.into_iter().for_each(&mut full);
+        }
+        for port in &core.norton_ports {
+            full(port.node);
+            full(port.return_node);
+        }
+        for tap in &core.delay_taps {
+            full(tap.a);
+            full(tap.y);
         }
         for line in &core.tlines {
             let [a, b] = line.currents;
             let s = line.spec;
-            let pins = [s.p1, s.n1, s.p2, s.n2, a, b];
-            full(&pins, &pins);
+            [s.p1, s.n1, s.p2, s.n2, a, b]
+                .into_iter()
+                .for_each(&mut full);
+        }
+        for channel in c.channels.iter() {
+            channel.waves.iter().copied().for_each(&mut full);
+        }
+        for sw in c.switches.iter() {
+            full(sw.p);
+            full(sw.n);
+        }
+        core.switch_branches.values().copied().for_each(&mut full);
+        for d in c.drivers.iter() {
+            full(d.pad);
+            full(d.vdd);
+            full(d.vss);
+        }
+        // Control voltages are read but never written by the switch.
+        for sw in c.switches.iter() {
+            if let Some((p, n)) = sw.control {
+                for pin in [p, n] {
+                    if pin != GROUND {
+                        incidence[col_owner[pin.0]].full = true;
+                    }
+                }
+            }
         }
         if incidence.iter().all(|block| block.full) {
             return None;
@@ -578,6 +663,9 @@ impl Plan {
                 let writers = rows.iter().filter_map(|n| row_owner.get(n.0));
                 let readers = cols.iter().filter_map(|n| col_owner.get(n.0));
                 for &id in writers.chain(readers) {
+                    if incidence[id].full {
+                        continue;
+                    }
                     let indices = list(&mut incidence[id]);
                     // A device can have repeated pins and multiple roles in a
                     // block. Appending once in card order also preserves ties.
@@ -600,7 +688,10 @@ impl Plan {
             bind(i, d.0.nodes(), d.0.nodes(), |l| &mut l.devices);
         }
         for &i in &core.damping_devices {
-            bind(i, &[], core.devices[i].0.nodes(), |l| &mut l.damping);
+            // External limiters run once per trial, even for an unchanged pin.
+            if core.external_devices.binary_search(&i).is_err() {
+                bind(i, &[], core.devices[i].0.nodes(), |l| &mut l.damping);
+            }
         }
         for &col in &core.nonlinear_voltage_rows {
             let id = col_owner[col];
@@ -638,8 +729,7 @@ impl Plan {
         let alpha = Circuit::diode_damping_for(x, y, diodes);
         let alpha = c.device_damping(x, y, w, alpha, &list.damping);
         // An external limiter may shorten even a zero terminal update.
-        // Its own columns always run on the full path, so no local list
-        // above can already have visited it.
+        // These devices were excluded from the local damping lists.
         c.device_damping(x, y, w, alpha, &c.core.external_devices)
     }
 
@@ -776,6 +866,54 @@ impl Plan {
         }
         Ok(())
     }
+}
+
+#[test]
+fn series_inductors_and_ammeters_have_a_complete_match_and_linear_fill() -> Result<()> {
+    for inductor in [true, false] {
+        for sections in [256, 8000] {
+            let mut b = CircuitBuilder::new();
+            let mut end = b.private_node();
+            let drive = b.named_voltage("v1", end, GROUND, Source::Dc(1.), Default::default())?;
+            let mut currents = Vec::new();
+            for _ in 0..sections {
+                let mid = b.private_node();
+                b.resistor(end, mid, 1.);
+                end = b.private_node();
+                currents.push(if inductor {
+                    b.inductor(mid, end, 1e-9)
+                } else {
+                    b.voltage(mid, end, Source::Dc(0.))
+                });
+                b.capacitor(end, GROUND, 1e-15);
+            }
+            b.resistor(end, GROUND, 50.);
+            let c = b.build()?;
+            let run = |workers| -> Result<_> {
+                let c = c.worker_clone()?;
+                c.set_osdi_workers(workers);
+                let x = c.dc(0., &Backend::Auto)?;
+                let current = 1. / (50. + sections as f64);
+                assert!((x[end.0] - 50. * current).abs() < 1e-11);
+                assert!((x[drive.0] + current).abs() < 1e-12);
+                assert!(currents.iter().all(|i| (x[i.0] - current).abs() < 1e-12));
+                assert_eq!(c.sparse_calls(), (1, 0));
+                let (a, _, mut lu) = branch_factor(&c.core, &c.workspace.lock().unwrap()).unwrap();
+                assert!((0..a.dim()).all(|i| a.get(i, i) != 0.));
+                let work = lu.sparse_numeric().unwrap().stats();
+                assert!(work.nnz_l + work.nnz_u + work.nnz_off_block <= 6 * a.dim());
+                let mut bits = x.into_iter().map(f64::to_bits).collect::<Vec<_>>();
+                for p in c.dc_sweep_values("v1", &[1., -0.5], &Backend::Auto)? {
+                    assert!((p.x[end.0] - 50. * current * p.value).abs() < 1e-11);
+                    bits.extend(p.x.into_iter().map(f64::to_bits));
+                }
+                assert_eq!(c.sparse_calls(), (3, 0));
+                Ok(bits)
+            };
+            assert_eq!(run(1)?, run(4)?);
+        }
+    }
+    Ok(())
 }
 
 #[test]

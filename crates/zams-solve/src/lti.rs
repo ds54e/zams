@@ -4226,6 +4226,55 @@ mod tests {
     }
 
     #[test]
+    fn complex_ldl_rail_first_has_linear_fill_and_bit_exact_ac() -> Result<()> {
+        const LOADS: usize = 4000;
+        let grid = [1e6, 2e6, 4e6, 8e6];
+        for ideal in [true, false] {
+            let mut b = CircuitBuilder::new();
+            let rail = b.node("rail");
+            if ideal {
+                b.named_voltage("v1", rail, GROUND, Source::Dc(1.), ONE)?;
+            } else {
+                // A 1 ohm Norton drive also exercises the reordered numeric
+                // LDL path without the ideal source's zero diagonal.
+                b.named_current("i1", GROUND, rail, Source::Dc(1.), ONE)?;
+                b.resistor(rail, GROUND, 1.);
+            }
+            for _ in 0..LOADS {
+                let node = b.private_node();
+                b.resistor(rail, node, 1000.);
+                b.capacitor(node, GROUND, 1e-12);
+            }
+            let c = b.build()?;
+            let rhs = c.ac_rhs(None)?;
+            c.with_lti(&Backend::Auto, |_, _, matrix| {
+                let plan = matrix.complex_sym_plan().unwrap();
+                assert_eq!(plan.factor_nnz(), plan.dim() - 1);
+                if !ideal {
+                    assert!(matrix.try_ldl_ac_sweep(&grid, &rhs, 1, &|_| ())?.is_some());
+                }
+                Ok(())
+            })?;
+            let run = |workers| {
+                c.set_osdi_workers(workers);
+                c.map_ac_frequencies(&grid, None, workers, &Backend::Auto, |p| {
+                    let r = 1000. + if ideal { 0. } else { LOADS as f64 };
+                    let expected =
+                        ONE / Z::new(1., std::f64::consts::TAU * p.frequency_hz * r * 1e-12);
+                    for &v in &p.x[p.x.len() - LOADS..] {
+                        assert!((v - expected).abs() < 1e-12, "{v:?} vs {expected:?}");
+                    }
+                    p.x.iter()
+                        .map(|z| [z.re.to_bits(), z.im.to_bits()])
+                        .collect::<Vec<_>>()
+                })
+            };
+            assert_eq!(run(1)?, run(4)?);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ldl_sweep_over_its_buffer_budget_keeps_every_bit() -> Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let mut deck = String::from("I1 0 n0 AC 1\n");
