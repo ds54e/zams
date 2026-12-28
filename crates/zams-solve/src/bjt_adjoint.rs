@@ -389,6 +389,7 @@ struct Bipolar<'a> {
     sign: f64,
     multiplier: f64,
     kelvin: f64,
+    tracks_ambient: bool,
     nominal: f64,
 }
 
@@ -467,8 +468,8 @@ impl Bipolar<'_> {
         let area = param("area", 1.);
         let temperature = Jet {
             v: self.kelvin,
-            d: f64::from(seed == Seed::Temperature),
-            ac: if matches!(f.direction, Direction::Thermal { .. }) {
+            d: f64::from(self.tracks_ambient && seed == Seed::Temperature),
+            ac: if self.tracks_ambient && matches!(f.direction, Direction::Thermal { .. }) {
                 [ONE, ZERO]
             } else {
                 [ZERO; 2]
@@ -606,11 +607,13 @@ fn transistor<'a>(
     pins: [Node; 4],
     builder: &mut CircuitBuilder,
 ) -> Result<Bipolar<'a>> {
-    let (name, area) = match element.args.as_slice() {
-        [name] => (name, 1.),
-        [name, a] => (name, number(a)?),
-        _ => return Err(error("expected Q model [area]")),
-    };
+    let (name, args) = element
+        .args
+        .split_first()
+        .ok_or_else(|| error("expected Q model"))?;
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let (area, kelvin, tracks_ambient) =
+        crate::netlist::bjt_instance(&args, builder.temp_c.unwrap_or(27.))?;
     let card = deck
         .models
         .get(name)
@@ -649,7 +652,6 @@ fn transistor<'a>(
         params.entry(key).or_insert(value);
     }
     params.insert("area", area);
-    let kelvin = builder.temp_c.unwrap_or(27.) + 273.15;
     model.set("tnom", nominal)?;
     let q = Bjt::with_prime_nodes(kind, pins, model, kelvin, area, || builder.private_node())?;
     let result = Bipolar {
@@ -661,6 +663,7 @@ fn transistor<'a>(
         sign: q.polarity(),
         multiplier: element.multiplier,
         kelvin,
+        tracks_ambient,
         nominal: nominal + 273.15,
     };
     builder.netlist_bjt(q, element.multiplier)?;
@@ -1726,6 +1729,42 @@ Q4 bg ctrl vcc vcc p
         let mut c = parse_netlist(&bandgap(t, key, delta))?;
         let dc = c.operating_point(None, None, &Backend::Sparse)?;
         Ok(dc[c.node("bg").unwrap().0])
+    }
+
+    #[test]
+    fn bjt_dtemp_tracks_ambient_but_absolute_temp_holds_the_junction_fixed() -> Result<()> {
+        let run = |ambient, local| {
+            let deck = parse_spice_str(
+                &format!(
+                    "Tied BJT
+.temp {ambient}
+I1 0 b 1m
+Q1 b b 0 qm 2 {local}
+.model qm npn(is=1f bf=90)"
+                ),
+                None,
+            )?;
+            reference(&deck, ("b", "0"))
+        };
+        let hot = run(52, "")?;
+        let offset = run(27, "dtemp=25")?;
+        let fixed = run(27, "temp=52 dtemp=10")?;
+        assert_ne!(hot.value.dv_bg_dt, 0.);
+        assert_eq!(offset.value.v_bg_dc.to_bits(), hot.value.v_bg_dc.to_bits());
+        assert_eq!(fixed.value.v_bg_dc.to_bits(), hot.value.v_bg_dc.to_bits());
+        assert_eq!(
+            offset.value.dv_bg_dt.to_bits(),
+            hot.value.dv_bg_dt.to_bits()
+        );
+        assert_eq!(fixed.value.dv_bg_dt, 0.);
+        for (key, (_, expected)) in hot.gradients {
+            assert_eq!(
+                offset.gradients[&key].1.dv_bg_dt.to_bits(),
+                expected.dv_bg_dt.to_bits()
+            );
+            assert_eq!(fixed.gradients[&key].1.dv_bg_dt, 0.);
+        }
+        Ok(())
     }
 
     #[test]

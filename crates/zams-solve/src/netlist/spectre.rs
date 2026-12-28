@@ -852,8 +852,8 @@ fn lower<'a>(
                 }
                 Some(Master::Builtin(kind)) => {
                     let allowed: &[&str] = match kind {
-                        b'j' => &["area", "m", "temp", "dtemp"],
-                        b'd' | b'q' => &["area", "m"],
+                        b'j' | b'q' => &["area", "m", "temp", "dtemp"],
+                        b'd' => &["area", "m"],
                         b'c' => &[
                             "c", "cap", "l", "w", "scale", "m", "dtemp", "tc1", "tc2", "tnom",
                         ],

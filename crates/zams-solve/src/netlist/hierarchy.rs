@@ -2427,12 +2427,6 @@ fn primitive(
     let (expanded, grouped) = instance_fields(kind, w)?;
     let mut w = expanded.as_ref();
     let mut m = scope.multiplier;
-    // Keep Q multiplicity separate from its physical junction area.
-    let q_fields;
-    if kind == b'q' {
-        (q_fields, m) = super::bjt_fields(w, m, |v| scope.num(v))?;
-        w = &q_fields;
-    }
     if kind == b'f' {
         // The controlling branch already sums the inherited parallel copies.
         // Only a multiplier on the F instance itself scales its gain.
@@ -2744,19 +2738,18 @@ fn primitive(
             e.extend(params);
             m = copies;
         }
-        (b'q', [model, area] | [model, _, "=", area]) => {
+        (b'q', [model, rest @ ..]) => {
             e.push(scope.model(model)?.into());
-            e.push(
-                numeric_text(area, scope)
-                    .map_err(|e| super::parameter_error("BJT area", area, e))?,
-            );
+            let (params, copies) = super::bjt_args(rest, m, |v| scope.num(v))?;
+            e.extend(params);
+            m = copies;
         }
         (b's', [model, state])
             if state.eq_ignore_ascii_case("on") || state.eq_ignore_ascii_case("off") =>
         {
             e.extend([scope.model(model)?.into(), state.to_ascii_lowercase()]);
         }
-        (b's' | b'd' | b'q' | b'o', [model]) => {
+        (b's' | b'd' | b'o', [model]) => {
             e.push(scope.model(model)?.into());
         }
         (b'v' | b'i', [wave, rest @ ..]) if wave.eq_ignore_ascii_case("pwl") => {

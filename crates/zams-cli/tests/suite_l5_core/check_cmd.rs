@@ -1057,6 +1057,8 @@ fn osdi_audit_rejects_wrong_gate_stamp_with_valid_dc_solution() {
     assert_eq!(doc["exit_code"].number(), 1.);
     assert_eq!(doc["status"].string(), "FAIL");
     let summary = &doc["summary"];
+    assert!(matches!(summary["certified"], Json::False));
+    assert!(matches!(summary["fd_verified"], Json::False));
     assert_eq!(summary["corner_count"].number(), 75.);
     assert!(summary["failed_corners"].number() > 0.);
     assert_eq!(summary["non_finite_count"].number(), 0.);
@@ -1093,6 +1095,66 @@ fn compile_thermal_mos(source: &str) -> Fixture {
     dir.write("thermal.c", source);
     native::compile(&dir.0.join("thermal.c"), &dir.0.join("mos.osdi"), &[]);
     dir
+}
+
+#[test]
+fn osdi_audit_certifies_tiny_gate_current_and_rejects_every_bad_stamp() {
+    // The MOS channel is identical in every case. Only the gate-body branch
+    // changes. Even a sign reversal is well inside a fixed 1 pS allowance.
+    for (current, stamp, valid) in [
+        ("1e-18", "1e-18", true),
+        ("1e-18", "0.", false),
+        ("1e-18", "-1e-18", false),
+        ("1e-18", "1.01e-18", false),
+        ("0.", "0.", false),
+    ] {
+        let mos = MOS4.replace("stateful_mode", "igbmod").replace(
+            "i->f[drain]+=i->op;",
+            &format!("branch(i->f,i->g,1,3,{current}*(v[1]-v[3]),{stamp}); i->f[drain]+=i->op;"),
+        );
+        let dir = compile_thermal_mos(&mos);
+        dir.write(
+            "leak.sp",
+            "Gate leakage
+pre_osdi mos.osdi
+.model bin mos4 igbmod=1
+M1 d g 0 0 bin rd=0
+.end",
+        );
+        let report = dir.check(&["--osdi-audit", "leak.sp", "--json"], i32::from(!valid));
+        let doc = json::parse(&report);
+        let summary = &doc["summary"];
+        assert!(matches!(summary["igbmod_enabled"], Json::True));
+        assert_eq!(summary["fd_steps_v"].array().len(), 3);
+        assert!(matches!(summary["bit_exact"], Json::True));
+        assert_eq!(
+            summary["failed_corners"].number(),
+            if valid { 0. } else { 75. }
+        );
+        assert_eq!(matches!(summary["certified"], Json::True), valid);
+        for temp in summary["temperatures"].array() {
+            assert_eq!(matches!(temp["certified"], Json::True), valid);
+            for row in temp["corners"].array() {
+                assert_eq!(matches!(row["fd_verified"], Json::True), valid);
+                assert_eq!(matches!(row["certified"], Json::True), valid);
+                assert_eq!(row["status"].string(), if valid { "PASS" } else { "FAIL" });
+                if current == "0." {
+                    assert!(row["failures"]
+                        .array()
+                        .iter()
+                        .any(|e| e.string().contains("igbmod")));
+                } else {
+                    assert!((row["fd_dig_dvb"].number() + 1e-18).abs() < 1e-27);
+                    if !valid {
+                        assert!(row["failures"]
+                            .array()
+                            .iter()
+                            .any(|e| e.string() == "dIg/dVb differs from central FD"));
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -1379,11 +1441,14 @@ fn osdi_audit_rejects_non_finite_model_charge_and_keeps_json_valid() {
     assert_eq!(summary["failed_corners"].number(), 42.);
     // High Vds occurs at the eleven gate points and three body points.
     // The failed DAE charge evaluation counts once per distinct sample.
-    assert_eq!(summary["non_finite_count"].number(), 3. * 14. * 7.);
+    let samples = 1. + 6. * summary["fd_steps_v"].array().len() as f64;
+    assert!(matches!(summary["certified"], Json::False));
+    assert_eq!(summary["non_finite_count"].number(), 3. * 14. * samples);
     for t in summary["temperatures"].array() {
         let c = &t["corners"].array()[0];
         assert_eq!(c["status"].string(), "FAIL");
-        assert_eq!(c["non_finite_count"].number(), 7.);
+        assert_eq!(c["non_finite_count"].number(), samples);
+        assert!(matches!(c["fd_verified"], Json::False));
         assert!(matches!(c["max_jac_rel_err"], Json::Null));
         assert!(matches!(t["bit_exact"], Json::False));
     }

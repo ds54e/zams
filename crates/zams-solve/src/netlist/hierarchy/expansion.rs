@@ -422,7 +422,9 @@ impl Compiler {
                 let q_with_area = elements
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, (e, _))| (e.kind == 'q' && e.args.len() == 2).then_some(i))
+                    .filter_map(|(i, (e, _))| {
+                        (e.kind == 'q' && e.args.len().is_multiple_of(2)).then_some(i)
+                    })
                     .collect();
                 let template = match self.templates.entry((start, q_with_area)) {
                     std::collections::hash_map::Entry::Occupied(e) => *e.get(),

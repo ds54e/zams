@@ -899,3 +899,162 @@ Q1 c 0 0 qm {area} m={copies}
     }
     Ok(())
 }
+
+#[test]
+fn bjt_dtemp_matches_absolute_temperature_in_all_analyses_zero_ulp() -> Result<()> {
+    fn measure(c: Circuit, workers: usize) -> Result<[Vec<u64>; 4]> {
+        let vc = c.branch("vc").unwrap();
+        let backend = &Backend::Sparse;
+        let freqs: Vec<_> = (1..=32).map(|k| k as f64 * 1e6).collect();
+        let ac = c.map_ac_frequencies(&freqs, None, workers, backend, |p| {
+            let i = p.x[vc.0];
+            [i.re, i.im]
+        })?;
+        let noise = c.noise_sweep_with_workers(&freqs, (vc, GROUND), "vb", workers, backend)?;
+        // Run independent DC and transient solves on every lane, including
+        // eight distinct points when using the largest worker count.
+        let biases: Vec<_> = (0..8).map(|k| [1. + 0.1 * k as f64]).collect();
+        let traces = c.map_source_sweep(["vc"], &biases, workers, |c, _| {
+            let mut c = c.clone();
+            let op = c.operating_point(None, None, backend)?;
+            let mut sim = Simulator::new(
+                c,
+                Config {
+                    method: Method::BackwardEuler,
+                    initial_step: 1e-10,
+                    max_step: 1e-10,
+                    adaptive: false,
+                    ..Default::default()
+                },
+                vec![],
+                true,
+            )?;
+            let mut trace = Vec::new();
+            for k in 1..=20 {
+                sim.advance(k as f64 * 1e-10)?;
+                trace.push(sim.voltage(vc));
+            }
+            assert_ne!(trace[0], trace[15]);
+            Ok((op, trace))
+        })?;
+        let values = [
+            traces
+                .iter()
+                .flat_map(|(op, _)| op.iter().copied())
+                .collect::<Vec<_>>(),
+            ac.into_iter().flatten().collect(),
+            noise
+                .into_iter()
+                .flat_map(|p| [p.output_psd, p.input_psd])
+                .collect(),
+            traces.into_iter().flat_map(|(_, trace)| trace).collect(),
+        ];
+        Ok(values.map(|v| {
+            assert!(v.iter().all(|x| x.is_finite()) && v.iter().any(|&x| x != 0.));
+            v.into_iter().map(f64::to_bits).collect()
+        }))
+    }
+
+    for build in [parse_netlist as fn(&str) -> Result<Circuit>, spice] {
+        let run = |ambient, local, workers| {
+            measure(
+                build(&format!(
+                    "* heated transistor
+.temp {ambient}
+.options tnom=20
+VC c 0 1
+VB b 0 PULSE(.59 .63 .5n .5n .5n 2n 5n) AC 1
+Q1 c b 0 qm 2 {local} m=3
+.model qm npn(is=1f bf=90 rb=75 rc=8 re=2 trb1=1m vaf=60 cje=1p cjc=2p tf=.5n)"
+                ))?,
+                workers,
+            )
+        };
+        let hot = run(52, "", 1)?;
+        for (heated, cold) in hot.iter().zip(run(27, "", 1)?) {
+            assert_ne!(*heated, cold);
+        }
+        assert_eq!(hot, run(27, "temp=52", 1)?);
+        for workers in [1, 4, 8] {
+            assert_eq!(hot, run(27, "dtemp=+25", workers)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bjt_temperature_precedence_validation_and_local_scope() -> Result<()> {
+    for build in [parse_netlist as fn(&str) -> Result<Circuit>, spice] {
+        let current = |local: &str| -> Result<_> {
+            let mut c = build(&format!(
+                "* PNP
+.param rise=25
+.temp 27
+Vc c 0 -1
+Vb b 0 -.61
+Q1 (c b 0 0) qm m=2 {local} area=3
+.model qm pnp(is=1f)"
+            ))?;
+            Ok(
+                c.operating_point(None, None, &Backend::Sparse)?[c.branch("vc").unwrap().0]
+                    .to_bits(),
+            )
+        };
+        let hot = current("temp=52")?;
+        assert_ne!(hot, current("")?);
+        for local in ["DTEMP={rise}", "temp=52 dtemp=10", "dtemp=-25 TEMP=52"] {
+            assert_eq!(hot, current(local)?, "{local}");
+        }
+        for bad in [
+            "dtemp=-300.15",
+            "dtemp=-301",
+            "temp=-273.15",
+            "temp=inf",
+            "dtemp=NaN",
+            "dtemp=1e999",
+            "dtemp=1 DTEMP=2",
+            "temp=25 TEMP=52",
+            "dtemp=1 bogus=2",
+        ] {
+            assert!(current(bad).is_err(), "{bad}");
+        }
+    }
+    let mut c = spice(
+        "* scoped temperature
+.model qm npn
+.subckt cell c b rise=0
+Q1 c b 0 qm dtemp={rise}
+.ends
+X1 c1 b cell rise=25
+X2 c2 b cell
+Q3 c3 b 0 qm temp=52
+Q4 c4 b 0 qm
+Vb b 0 .63
+V1 c1 0 1
+V2 c2 0 1
+V3 c3 0 1
+V4 c4 0 1",
+    )?;
+    let op = c.operating_point(None, None, &Backend::Sparse)?;
+    let [hot, cold, absolute, ambient] =
+        ["v1", "v2", "v3", "v4"].map(|v| op[c.branch(v).unwrap().0].to_bits());
+    assert_eq!(hot, absolute);
+    assert_eq!(cold, ambient);
+    assert_ne!(hot, cold);
+
+    let mut scs = spice(
+        "simulator lang=spectre
+hot (c1 b 0) qm dtemp=20 + 5
+reference (c2 b 0) qm temp=52
+simulator lang=spice
+.model qm npn
+Vb b 0 .63
+V1 c1 0 1
+V2 c2 0 1",
+    )?;
+    let op = scs.operating_point(None, None, &Backend::Sparse)?;
+    for v in ["v1", "v2"] {
+        assert_eq!(hot, op[scs.branch(v).unwrap().0].to_bits());
+    }
+    Ok(())
+}

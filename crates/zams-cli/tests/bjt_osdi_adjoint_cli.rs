@@ -201,6 +201,39 @@ fn certify(b: &Bench, library: Option<&Path>, axes: &[(&str, &str, f64)]) -> f64
 }
 
 #[test]
+fn bjt_dtemp_in_language_selected_spice_matches_absolute_temp_at_all_worker_counts() {
+    let b = Bench::new();
+    // Select SPICE explicitly so the mixed-language reader binds the Q card.
+    let deck = "simulator lang=spice
+.temp 27
+Vcc vdd 0 1.8
+Rload vdd c 1k
+Vb b 0 PULSE(.59 .63 .5n .5n .5n 2n 5n) AC 1
+Q1 c b 0 qm dtemp=+25
+.model qm npn(is=1f bf=90 rb=75 rc=8 re=2 trb1=1m vaf=60 cje=1p cjc=2p tf=.5n)
+.op
+.ac lin 32 1meg 32meg
+.noise v(c) Vb lin 32 1meg 32meg
+.tran .1n 2n
+.end";
+    for mode in ["dc", "ac", "noise", "sim"] {
+        let run = |local: &str, threads: &str| {
+            std::fs::write(b.0.join("case.sp"), deck.replace("dtemp=+25", local)).unwrap();
+            let mut args = vec![mode, "case.sp", "--threads", threads];
+            if mode != "noise" {
+                args.extend(["--probe", "v(c)"]);
+            }
+            b.ok(&args)
+        };
+        let hot = run("temp=52", "1");
+        assert_ne!(hot, run("", "1"), "{mode}");
+        for threads in ["1", "4", "8"] {
+            assert_eq!(hot, run("dtemp=+25", threads), "{mode} {threads}T");
+        }
+    }
+}
+
+#[test]
 fn bandgap_shared_npn_pnp_and_instance_area() {
     let b = Bench::new();
     b.deck(BANDGAP);

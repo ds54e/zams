@@ -19,7 +19,8 @@
 //! follow the same convention. C denotes C_inf. For wideband dielectric
 //! loss specify FLO, FHI (Hz) and DCij = Cij(0) - Cij(infinity).
 //! M accepts four terminals and an explicit NMOS/PMOS level 1 card or a native model.
-//! Q accepts C B E [S] model [area | area=value] [m=value] for a level-1 NPN or PNP.
+//! Q accepts C B E [S] model [area | area=value] [m=value] [temp=value] [dtemp=value]
+//! for a level-1 NPN or PNP. An explicit TEMP overrides DTEMP.
 //! L accepts an optional IC=current, positive from the first pin to the second.
 use crate::{
     error, AcScale, AcSweep, Bjt, BjtModel, BjtType, Circuit, CircuitBuilder, Complex64,
@@ -1004,24 +1005,44 @@ fn jfet_args(
     Ok((args, m))
 }
 
-// Strip M before resolving the optional substrate and positional AREA.
-fn bjt_fields<'a>(
-    fields: &[&'a str],
-    inherited: f64,
-    scalar: impl Fn(&str) -> Result<f64>,
-) -> Result<(Vec<&'a str>, f64)> {
-    let mut fields = fields.to_vec();
-    let mut m = inherited;
-    if let Some(i) = fields
-        .windows(3)
-        .position(|w| w[0].eq_ignore_ascii_case("m") && w[1] == "=")
-    {
-        let value = fields[i + 2];
-        let local = scalar(value).map_err(|e| parameter_error("BJT m", value, e))?;
-        m = hierarchy::combined_multiplier(m, local)?;
-        fields.drain(i..i + 3);
+// Keep the optional AREA positional in the flattened deck, followed by
+// temperature pairs. Resolve DTEMP against the deck temperature at setup.
+fn bjt_args(
+    mut fields: &[&str],
+    mut m: f64,
+    eval: impl Fn(&str) -> Result<f64>,
+) -> Result<(Vec<String>, f64)> {
+    let mut args = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    while !fields.is_empty() {
+        let (key, value, rest) = match fields {
+            [key, "=", value, rest @ ..] => (key.to_ascii_lowercase(), *value, rest),
+            [value, rest @ ..] if !seen.contains("area") => ("area".into(), *value, rest),
+            _ => return Err(error("invalid BJT instance parameters")),
+        };
+        if !seen.insert(key.clone()) {
+            return Err(error(format!("duplicate BJT parameter {key}")));
+        }
+        let scalar = eval(value).map_err(|e| parameter_error(&format!("BJT {key}"), value, e))?;
+        match key.as_str() {
+            "m" => m = hierarchy::combined_multiplier(m, scalar)?,
+            "area" => args.insert(0, scalar.to_string()),
+            "temp" | "dtemp" => args.extend([key, scalar.to_string()]),
+            _ => return Err(error(format!("unsupported BJT instance parameter {key}"))),
+        }
+        fields = rest;
     }
-    Ok((fields, m))
+    Ok((args, m))
+}
+
+// AREA, junction temperature in kelvin, and whether it follows ambient.
+// Both the ordinary stamp and the bipolar adjoint consume the same fields.
+pub(crate) fn bjt_instance(args: &[&str], ambient: f64) -> Result<(f64, f64, bool)> {
+    let (area, fields) = args.split_at(args.len() % 2);
+    let area = area.first().map_or(Ok(1.), |v| number(v))?;
+    let params = instance_values(fields, &["temp", "dtemp"])?;
+    let temp = instance_temperature(&params, ambient)?;
+    Ok((area, temp + 273.15, !params.contains_key("temp")))
 }
 
 fn bjt_pin_count(
@@ -1030,10 +1051,15 @@ fn bjt_pin_count(
     known_model: impl Fn(&str) -> bool,
     numeric: impl Fn(&str) -> bool,
 ) -> Result<usize> {
-    if let [positional @ .., key, "=", _] = fields {
-        if !key.eq_ignore_ascii_case("area") {
-            return Err(error(format!("unsupported BJT instance parameter {key}")));
-        }
+    let end = fields
+        .windows(2)
+        .position(|w| w[1] == "=")
+        .unwrap_or(fields.len());
+    let (positional, named) = fields.split_at(end);
+    if named
+        .windows(2)
+        .any(|w| w[0].eq_ignore_ascii_case("area") && w[1] == "=")
+    {
         let pins = positional.len().saturating_sub(1);
         if matches!(pins, 3 | 4) && grouped.is_none_or(|count| count == pins) {
             return Ok(pins);
@@ -1042,6 +1068,7 @@ fn bjt_pin_count(
             "expected Q collector base emitter [substrate] model area=value",
         ));
     }
+    let fields = positional;
     if let Some(pins) = grouped {
         if matches!(pins, 3 | 4) && matches!(fields.len().checked_sub(pins), Some(1 | 2)) {
             return Ok(pins);
@@ -1953,17 +1980,16 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                     b.netlist_jfet([p, n, s], card, &refs, m, (temp, tnom))?;
                 }
                 (b'q', _) => {
-                    let (fields, multiplier) = bjt_fields(&w[1..], 1., eval)?;
+                    let fields = &w[1..];
                     let pins = bjt_pin_count(
-                        &fields,
+                        fields,
                         grouped,
                         |s| models.contains_key(s),
                         |s| eval(s).is_ok(),
                     )?;
                     let model = fields[pins];
-                    let area = fields[pins + 1..].last().map_or(Ok(1.), |s| {
-                        eval(s).map_err(|e| parameter_error("BJT area", s, e))
-                    })?;
+                    let (params, multiplier) = bjt_args(&fields[pins + 1..], 1., eval)?;
+                    let args = params.iter().map(String::as_str).collect::<Vec<_>>();
                     let e = b.node_at(fields[2], Some(&location));
                     let sub = if pins == 4 {
                         b.node_at(fields[3], Some(&location))
@@ -1973,7 +1999,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                     let card = models
                         .get(model)
                         .ok_or_else(|| error(format!("unknown BJT model {model}")))?;
-                    let device = card.bjt(&mut b, [p, n, e, sub], temp + 273.15, tnom, area)?;
+                    let device = card.bjt(&mut b, [p, n, e, sub], tnom, &args)?;
                     b.netlist_bjt(device, multiplier)?;
                 }
                 (b'd', args) => {
@@ -2293,10 +2319,10 @@ impl ModelCard {
         &self,
         builder: &mut CircuitBuilder,
         nodes: [crate::Node; 4],
-        kelvin: f64,
         tnom: f64,
-        area: f64,
+        args: &[&str],
     ) -> Result<Bjt> {
+        let (area, kelvin, _) = bjt_instance(args, builder.temp_c.unwrap_or(27.))?;
         let kind = BjtType::from_model(&self.model_type)
             .ok_or_else(|| error("expected NPN or PNP model"))?;
         let mut model = self.bjt_model()?;
@@ -3632,7 +3658,7 @@ impl SpiceDeck {
                         )
                         .map_err(|e| located(loc, e))?;
                     }
-                    ('q', [model, args @ ..]) if args.len() <= 1 => {
+                    ('q', [model, args @ ..]) => {
                         let card = self
                             .models
                             .get(model)
@@ -3640,13 +3666,7 @@ impl SpiceDeck {
                         let e = element.nodes[2];
                         let sub = element.nodes[3];
                         let device = card
-                            .bjt(
-                                b,
-                                [p, n, e, sub],
-                                temp + 273.15,
-                                tnom,
-                                args.first().map_or(Ok(1.), |v| number(v))?,
-                            )
+                            .bjt(b, [p, n, e, sub], tnom, args)
                             .map_err(|e| located(loc, e))?;
                         b.netlist_bjt(device, element.multiplier)
                             .map_err(|e| located(loc, e))?;
