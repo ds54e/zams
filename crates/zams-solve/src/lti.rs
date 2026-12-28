@@ -298,6 +298,7 @@ impl TailIndex {
 pub(super) struct FrozenMatrix {
     symbolic: crate::sparse_lu::ComplexSymbolicCache,
     pattern: CscPattern,
+    current_rows: Vec<bool>,
     conductance: Vec<f64>,
     capacitance: Vec<f64>,
     cap_entries: Vec<usize>,
@@ -441,6 +442,7 @@ impl FrozenMatrix {
         Ok(Self {
             symbolic: Default::default(),
             pattern,
+            current_rows: circuit.core.current_rows.clone(),
             conductance,
             capacitance,
             cap_entries,
@@ -523,7 +525,8 @@ impl FrozenMatrix {
         // strict L against all input CSC slots, including both triangles.
         let a = &self.pattern;
         let cap = a.row_idx.len().saturating_mul(8).max(4096);
-        ComplexSymPlan::build_interior_capped(a.n, &a.col_ptr, &a.row_idx, cap).ok()
+        ComplexSymPlan::build_with_branches(a.n, &a.col_ptr, &a.row_idx, &self.current_rows, cap)
+            .ok()
     }
 
     /// Fail-closed factor + solve of `A(hz) · x = rhs` via
@@ -531,11 +534,7 @@ impl FrozenMatrix {
     /// symmetric path is not applicable or hit a singular / non-finite
     /// pivot so the caller can retry with the general complex LU; the
     /// numeric contract matches `ComplexGpLu` to within `< 1e-13`.
-    pub(super) fn try_symmetric_complex_solve(
-        &self,
-        hz: f64,
-        rhs: &[Z],
-    ) -> Result<Option<Vec<Z>>> {
+    pub(super) fn try_symmetric_complex_solve(&self, hz: f64, rhs: &[Z]) -> Result<Option<Vec<Z>>> {
         if !hz.is_finite() || hz < 0. {
             return Err(error("frequency must be finite and nonnegative"));
         }
@@ -553,22 +552,27 @@ impl FrozenMatrix {
             .map(|(&g, &c)| Z::new(g, c * omega))
             .collect();
         let mut ws = ComplexLdlWorkspace::new(&plan);
-        if plan.factor_into(&values, &mut ws).is_err() {
-            return Ok(None);
-        }
-        // Same stability gate as the sweep: no pivot search means a large
-        // multiplier amplifies rounding error the LU would have avoided.
-        if ws.max_multiplier() > LDL_SWEEP_MAX_MULTIPLIER {
-            return Ok(None);
-        }
-        let mut x = rhs.to_vec();
-        if plan.apply_into(&ws, &mut x).is_err() {
-            return Ok(None);
-        }
-        if !x.iter().all(|z| z.is_finite()) {
-            return Ok(None);
-        }
-        Ok(Some(x))
+        let mut x = vec![Z::default(); rhs.len()];
+        Ok(self
+            .solve_ldl(&plan, &mut ws, &values, rhs, &mut x)
+            .then_some(x))
+    }
+
+    fn solve_ldl(
+        &self,
+        plan: &Arc<ComplexSymPlan>,
+        ws: &mut ComplexLdlWorkspace,
+        values: &[Z],
+        rhs: &[Z],
+        x: &mut [Z],
+    ) -> bool {
+        x.copy_from_slice(rhs);
+        plan.factor_into(values, ws).is_ok()
+            && ws.max_multiplier() <= LDL_SWEEP_MAX_MULTIPLIER
+            && plan.apply_into(ws, x).is_ok()
+            // Check every original MNA equation after undoing scaling and permutation.
+            && certified_residual(&self.pattern, values, x, rhs, false)
+                .is_ok_and(|error| error <= 1e-12)
     }
 
     // Plain transpose contraction with the very same C used to factor G+jωC.
@@ -773,11 +777,7 @@ impl FrozenMatrix {
             {
                 *out = Z::new(g, c * omega);
             }
-            x.copy_from_slice(rhs);
-            plan.factor_into(values, ws).is_ok()
-                && ws.max_multiplier() <= LDL_SWEEP_MAX_MULTIPLIER
-                && plan.apply_into(ws, x).is_ok()
-                && x.iter().all(|z| z.is_finite())
+            self.solve_ldl(&plan, ws, values, rhs, x)
         };
         parallel(&mut rows, lanes, 1, |lane_idx, lane| {
             let grid = grid(lane_idx);
@@ -786,7 +786,12 @@ impl FrozenMatrix {
             for (i, &hz) in grid.iter().enumerate() {
                 let row = if buffered { i * n } else { 0 };
                 if fallback.load(Ordering::Relaxed)
-                    || !solve(&mut lane.ws, &mut lane.values, hz, &mut lane.solved[row..row + n])
+                    || !solve(
+                        &mut lane.ws,
+                        &mut lane.values,
+                        hz,
+                        &mut lane.solved[row..row + n],
+                    )
                 {
                     fallback.store(true, Ordering::Relaxed);
                     return Ok(());
@@ -813,9 +818,7 @@ impl FrozenMatrix {
                 // it ever not repeat, earlier points of this lane are already
                 // projected, so solve just this one with a fresh complex LU
                 // rather than abort the sweep or project any point twice.
-                if !buffered
-                    && !(solve(&mut lane.ws, &mut lane.values, hz, x) && replays(hz))
-                {
+                if !buffered && !(solve(&mut lane.ws, &mut lane.values, hz, x) && replays(hz)) {
                     let mut lu = self.lane(self.symbolic.workspace(&self.pattern)?);
                     self.factor_at(&mut lu, hz)?;
                     x.copy_from_slice(rhs);
@@ -2563,7 +2566,10 @@ impl Circuit {
         let rhs = self.ac_rhs(source)?;
         self.with_lti(backend, |_, _, matrix| {
             if let Some(x) = matrix.try_symmetric_complex_solve(hz, &rhs)? {
-                Ok(Some(AcPoint { frequency_hz: hz, x }))
+                Ok(Some(AcPoint {
+                    frequency_hz: hz,
+                    x,
+                }))
             } else {
                 Ok(None)
             }
@@ -3528,7 +3534,9 @@ impl Circuit {
         })
     }
 
-    pub(crate) fn passive_loop(&self)->bool { self.core.passive_rlc }
+    pub(crate) fn passive_loop(&self) -> bool {
+        self.core.passive_rlc
+    }
     pub(crate) fn pinned_supplies(&self, dim: usize) -> Vec<bool> {
         // The small-signal voltage at an ideal grounded supply is zero.
         // Its KCL only determines the supply current. Keep the connection
@@ -4228,12 +4236,13 @@ mod tests {
     #[test]
     fn complex_ldl_rail_first_has_linear_fill_and_bit_exact_ac() -> Result<()> {
         const LOADS: usize = 4000;
-        let grid = [1e6, 2e6, 4e6, 8e6];
+        let grid = [0., 1., 1e6, 2e6, 4e6, 8e6];
         for ideal in [true, false] {
             let mut b = CircuitBuilder::new();
-            let rail = b.node("rail");
+            let rail = b.node("vdd");
             if ideal {
-                b.named_voltage("v1", rail, GROUND, Source::Dc(1.), ONE)?;
+                // V1 vdd 0 DC 1 AC 1
+                b.named_voltage("V1", rail, GROUND, Source::Dc(1.), ONE)?;
             } else {
                 // A 1 ohm Norton drive also exercises the reordered numeric
                 // LDL path without the ideal source's zero diagonal.
@@ -4250,14 +4259,19 @@ mod tests {
             c.with_lti(&Backend::Auto, |_, _, matrix| {
                 let plan = matrix.complex_sym_plan().unwrap();
                 assert_eq!(plan.factor_nnz(), plan.dim() - 1);
-                if !ideal {
-                    assert!(matrix.try_ldl_ac_sweep(&grid, &rhs, 1, &|_| ())?.is_some());
+                for workers in [1, 4] {
+                    matrix
+                        .try_ldl_ac_sweep(&grid, &rhs, workers, &|_| ())?
+                        .expect("direct LDL");
                 }
                 Ok(())
             })?;
             let run = |workers| {
                 c.set_osdi_workers(workers);
                 c.map_ac_frequencies(&grid, None, workers, &Backend::Auto, |p| {
+                    if ideal {
+                        assert_eq!(p.x[rail.0], ONE);
+                    }
                     let r = 1000. + if ideal { 0. } else { LOADS as f64 };
                     let expected =
                         ONE / Z::new(1., std::f64::consts::TAU * p.frequency_hz * r * 1e-12);
@@ -4272,6 +4286,68 @@ mod tests {
             assert_eq!(run(1)?, run(4)?);
         }
         Ok(())
+    }
+
+    #[test]
+    fn complex_ldl_low_frequency_inductors_match_pivoted_lu() -> Result<()> {
+        let grid = [1., 2., 4., 8.];
+        // Bridge weakly loaded rails, then short a rail to ground through
+        // a reversed winding. Both have unit incidence against ~6 nΩ at 1 Hz.
+        for (windings, rails) in [("L1 a b 1n\nL2 b c 1n", "abc"), ("L1 0 a 1n", "a")] {
+            let mut deck = format!("I1 0 a AC 1\n{windings}\n");
+            for rail in rails.chars() {
+                deck += &format!("R{rail} {rail} 0 1k\n");
+                for i in 0..64 {
+                    deck += &format!("R{rail}{i} {rail} {rail}{i} 1k\nC{rail}{i} {rail}{i} 0 1p\n");
+                }
+            }
+            let c = parse_netlist(&deck)?;
+            let rhs = c.ac_rhs(None)?;
+            c.with_lti(&Backend::Auto, |_, _, matrix| {
+                let lu = matrix.parallel_sweep(&grid, 1, |_, lu, work| {
+                    let mut x = rhs.clone();
+                    lu.solve(&mut x, work);
+                    Ok(x)
+                })?;
+                let run = |workers| -> Result<_> {
+                    let points = matrix
+                        .try_ldl_ac_sweep(&grid, &rhs, workers, &|p| p.x.clone())?
+                        .expect("direct LDL");
+                    for (a, b) in points.iter().flatten().zip(lu.iter().flatten()) {
+                        assert!((*a - *b).abs() <= 1e-12 * b.abs(), "{a:?} vs {b:?}");
+                    }
+                    Ok(points
+                        .into_iter()
+                        .flatten()
+                        .map(|z| [z.re.to_bits(), z.im.to_bits()])
+                        .collect::<Vec<_>>())
+                };
+                assert_eq!(run(1)?, run(4)?);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn complex_ldl_rejects_finite_solution_with_bad_original_residual() -> Result<()> {
+        // The rail pivot is 8 S. Its voltage rounds to zero, so every
+        // solution entry is finite but the original rail KCL has 100% error.
+        let mut b = CircuitBuilder::new();
+        let rail = b.node("rail");
+        b.resistor(rail, GROUND, 0.125);
+        for _ in 0..64 {
+            let tap = b.private_node();
+            b.resistor(rail, tap, 1.);
+        }
+        let c = b.build()?;
+        c.with_lti(&Backend::Auto, |_, _, matrix| {
+            let mut rhs = vec![Z::default(); matrix.pattern.n];
+            rhs[rail.0].re = f64::from_bits(1);
+            let project = |_: &mut AcPoint| -> () { panic!("projected an invalid solution") };
+            assert!(matrix.try_ldl_ac_sweep(&[1.], &rhs, 1, &project)?.is_none());
+            Ok(())
+        })
     }
 
     #[test]
@@ -4295,7 +4371,9 @@ mod tests {
                         // Callers may take the storage.
                         let x = std::mem::take(&mut p.x);
                         let bits = x.iter().flat_map(|z| [z.re.to_bits(), z.im.to_bits()]);
-                        std::iter::once(p.frequency_hz.to_bits()).chain(bits).collect()
+                        std::iter::once(p.frequency_hz.to_bits())
+                            .chain(bits)
+                            .collect()
                     })?
                     .expect("LDL applies");
                 assert_eq!(calls.into_inner(), grid.len());
@@ -4358,9 +4436,11 @@ mod tests {
         c.with_lti(&Backend::Auto, |_, _, matrix| {
             for budget in [usize::MAX, 0] {
                 for workers in [1, 4] {
-                    let project = |_: &mut AcPoint| -> () { panic!("projected before the grid passed") };
+                    let project =
+                        |_: &mut AcPoint| -> () { panic!("projected before the grid passed") };
                     let grid = [1e6, 2e6, 3e6, 1e-20];
-                    let points = matrix.ldl_ac_sweep_within(budget, &grid, &rhs, workers, &project)?;
+                    let points =
+                        matrix.ldl_ac_sweep_within(budget, &grid, &rhs, workers, &project)?;
                     assert!(points.is_none());
                 }
             }
@@ -4434,7 +4514,10 @@ mod tests {
             Ok(())
         })?;
         for hz in test_grid() {
-            assert!(c.ac_solve_symmetric(hz, None, &Backend::Auto)?.is_none(), "{hz} Hz");
+            assert!(
+                c.ac_solve_symmetric(hz, None, &Backend::Auto)?.is_none(),
+                "{hz} Hz"
+            );
         }
         // A stable passive ladder still takes the fast path.
         let mut deck = String::from("I1 0 n0 AC 1\n");

@@ -7,7 +7,8 @@
 //! wrong answer; this file performs the strictly symmetric factorisation
 //! `A = P L D Lᵀ Pᵀ` with **no conjugation anywhere**.
 //!
-//! Keep low-fill input orders and use deterministic minimum degree otherwise.
+//! Keep low-fill input orders and use deterministic minimum degree otherwise,
+//! deferring MNA branch currents until after the terminal voltages.
 //! Isotropic complex zero pivots still fall back to unsymmetric complex LU.
 
 use super::factor_trait::{FactorError, NumericFactor, SymbolicFactor};
@@ -30,6 +31,8 @@ const UNMARKED: usize = usize::MAX;
 #[derive(Debug)]
 pub struct ComplexSymPlan {
     n: usize,
+    // First branch in an AMD-ordered MNA matrix, or n for unscaled plans.
+    first_branch: usize,
     // Elimination column and CSC slot to caller coordinates.
     order: Vec<usize>,
     sources: Vec<usize>,
@@ -52,17 +55,19 @@ impl ComplexSymPlan {
         col_ptr: &[usize],
         row_idx: &[usize],
     ) -> Result<Arc<ComplexSymPlan>, FactorError> {
-        Self::build_interior_capped(n, col_ptr, row_idx, usize::MAX)
+        Self::build_with_branches(n, col_ptr, row_idx, &[], usize::MAX)
     }
 
-    /// Decline excessive fill before allocating either copy of the strict L pattern.
-    pub(crate) fn build_interior_capped(
+    pub(crate) fn build_with_branches(
         n: usize,
         col_ptr: &[usize],
         row_idx: &[usize],
+        current_rows: &[bool],
         max_strict_l_nnz: usize,
     ) -> Result<Arc<ComplexSymPlan>, FactorError> {
-        if col_ptr.len().checked_sub(1) != Some(n) {
+        if col_ptr.len().checked_sub(1) != Some(n)
+            || (!current_rows.is_empty() && current_rows.len() != n)
+        {
             return Err(FactorError::DimMismatch);
         }
         if col_ptr[n] != row_idx.len() {
@@ -81,6 +86,7 @@ impl ComplexSymPlan {
         // already well ordered mesh keeps its arithmetic schedule. Stop a
         // rail-first clique before allocating any of its triangular storage.
         let mut order: Vec<_> = (0..n).collect();
+        let mut first_branch = n;
         let mut sources: Vec<_> = (0..row_idx.len()).collect();
         let mut a = CscPattern {
             n,
@@ -92,6 +98,27 @@ impl ComplexSymPlan {
             tree
         } else {
             order = ordering::amd(&a, &order);
+            // A KVL row has low degree but a zero or -jωL diagonal. Keep
+            // AMD order within each block, eliminating terminal voltages
+            // before branch currents so incidence entries update the pivot.
+            if !current_rows.is_empty() {
+                order.sort_by_key(|&j| current_rows[j]);
+                first_branch = order.partition_point(|&j| !current_rows[j]);
+                // AMD may break the last degree-one tie in favour of the
+                // rail. Leave a lone grounded branch beside its terminal
+                // for a 2x2 pivot, preserving AMD order on the other nodes.
+                if first_branch + 1 == n {
+                    let j = order[first_branch];
+                    let mut pins = row_idx[col_ptr[j]..col_ptr[j + 1]]
+                        .iter()
+                        .copied()
+                        .filter(|&i| i != j);
+                    if let (Some(pin), None) = (pins.next(), pins.next()) {
+                        let at = order.iter().position(|&i| i == pin).unwrap();
+                        order[at..first_branch].rotate_left(1);
+                    }
+                }
+            }
             let mut inverse = vec![0; n];
             for (k, &j) in order.iter().enumerate() {
                 inverse[j] = k;
@@ -172,6 +199,7 @@ impl ComplexSymPlan {
 
         Ok(Arc::new(ComplexSymPlan {
             n,
+            first_branch,
             order,
             sources,
             a_col_ptr: col_ptr,
@@ -261,6 +289,9 @@ impl SymbolicFactor<Complex64> for ComplexSymPlan {
 pub struct ComplexLdlWorkspace {
     l_val: Vec<Complex64>,
     d_inv: Vec<Complex64>,
+    branch_scale: Vec<f64>,
+    // Upper triangle of the inverse of a final 2x2 terminal/branch pivot.
+    terminal_pair: Option<[Complex64; 3]>,
     y: Vec<Complex64>,
     /// Bits of each column's largest absolute component.
     col_max: Vec<u64>,
@@ -275,6 +306,8 @@ impl ComplexLdlWorkspace {
         Self {
             l_val: vec![Complex64::default(); plan.factor_nnz()],
             d_inv: vec![Complex64::default(); plan.n],
+            branch_scale: vec![1.; plan.n - plan.first_branch],
+            terminal_pair: None,
             y: vec![Complex64::default(); plan.n],
             col_max: vec![0; plan.n],
             lnz: vec![0; plan.n],
@@ -314,11 +347,13 @@ impl ComplexSymPlan {
         // Invalidate first: no early return may leave stale factors usable.
         let previous = ws.factored.take();
         ws.max_multiplier = 0.0;
+        ws.terminal_pair = None;
         if values.len() != self.a_col_ptr[self.n] {
             return Err(FactorError::DimMismatch);
         }
         if ws.l_val.len() != self.l_col_ptr[self.n]
             || ws.d_inv.len() != self.n
+            || ws.branch_scale.len() != self.n - self.first_branch
             || ws.y.len() != self.n
             || ws.col_max.len() != self.n
             || ws.lnz.len() != self.n
@@ -356,11 +391,32 @@ impl ComplexSymPlan {
         let mut d_max: f64 = 0.0;
 
         for k in 0..n {
+            // Equilibrate the deferred KVL block by symmetric scaling S A S.
+            // Use the effective terminal impedances, available only after
+            // eliminating the nodes. Otherwise a 1 mS load alone makes the
+            // unit incidence multiplier 1000 and trips the LU stability gate.
+            let entries = self.a_col_ptr[k]..self.a_col_ptr[k + 1];
+            if k >= self.first_branch {
+                let mut peak = 1_f64;
+                for p in entries.clone() {
+                    let i = self.a_row_idx[p];
+                    if i < self.first_branch {
+                        peak = peak.max((values[self.sources[p]] * ws.d_inv[i]).abs());
+                    }
+                }
+                ws.branch_scale[k - self.first_branch] = peak.recip();
+            }
             // Scatter the upper triangle in input order, including duplicates.
             let mut diag = zero;
-            for p in self.a_col_ptr[k]..self.a_col_ptr[k + 1] {
+            for p in entries {
                 let row = self.a_row_idx[p];
-                let v = values[self.sources[p]];
+                let mut v = values[self.sources[p]];
+                if k >= self.first_branch && row <= k {
+                    v = v * ws.branch_scale[k - self.first_branch];
+                    if row >= self.first_branch {
+                        v = v * ws.branch_scale[row - self.first_branch];
+                    }
+                }
                 if row == k {
                     diag += v;
                 } else if row < k {
@@ -392,6 +448,34 @@ impl ComplexSymPlan {
             let col = self.order[k];
             if !d.re.is_finite() || !d.im.is_finite() {
                 return Err(FactorError::NonFinite { col });
+            }
+            // A rail and its sole remaining grounded branch form the block
+            // [d, ±1; ±1, z]. When the unit incidence dominates, its inverse
+            // avoids dividing by a vanishing rail admittance or recovering
+            // a tiny inductor voltage by subtraction in the backsolve.
+            if k + 2 == n
+                && self.first_branch == k + 1
+                && self.reach[self.reach_ptr[k + 1]..] == [k]
+            {
+                let (mut link, mut branch) = (zero, zero);
+                for p in self.a_col_ptr[k + 1]..self.a_col_ptr[n] {
+                    if self.a_row_idx[p] == k {
+                        link += values[self.sources[p]];
+                    } else {
+                        branch += values[self.sources[p]];
+                    }
+                }
+                let product = d * branch;
+                if link.im == 0. && link.re.abs() == 1. && product.abs() <= 0.5 {
+                    let det = product - Complex64::new(1., 0.);
+                    let inverse = [branch / det, (link * -1.) / det, d / det];
+                    if !inverse.iter().all(|v| v.is_finite()) {
+                        return Err(FactorError::NonFinite { col });
+                    }
+                    ws.terminal_pair = Some(inverse);
+                    ws.branch_scale[0] = 1.;
+                    break;
+                }
             }
             let d_norm = d.abs();
             if d_norm == 0.0 {
@@ -467,7 +551,18 @@ fn solve_single(
     ws: &ComplexLdlWorkspace,
     rhs: &mut [Complex64],
 ) -> Result<(), FactorError> {
-    let n = plan.n;
+    let n = if ws.terminal_pair.is_some() {
+        plan.n - 2
+    } else {
+        plan.n
+    };
+    // (S A S) y = S b, x = S y.
+    let scale_branches = |rhs: &mut [Complex64]| {
+        for (&j, &scale) in plan.order[plan.first_branch..].iter().zip(&ws.branch_scale) {
+            rhs[j] = rhs[j] * scale;
+        }
+    };
+    scale_branches(rhs);
     // Forward substitution: L y = b, L unit lower.
     for i in 0..n {
         let xi = rhs[plan.order[i]];
@@ -478,6 +573,15 @@ fn solve_single(
         }
         // Later columns touch only larger indices.
         rhs[plan.order[i]] = xi * ws.d_inv[i];
+    }
+    if let Some([a, b, c]) = ws.terminal_pair {
+        let (rail, branch) = (plan.order[n], plan.order[n + 1]);
+        let (p, q) = (rhs[rail], rhs[branch]);
+        rhs[rail] = a * p + b * q;
+        rhs[branch] = b * p + c * q;
+        if !rhs[rail].is_finite() || !rhs[branch].is_finite() {
+            return Err(FactorError::NonFinite { col: branch });
+        }
     }
     // Backward substitution: Lᵀ z = y (NO conjugation — complex symmetric).
     for i in (0..n).rev() {
@@ -492,6 +596,7 @@ fn solve_single(
         }
         rhs[plan.order[i]] = xi;
     }
+    scale_branches(rhs);
     Ok(())
 }
 
@@ -600,8 +705,9 @@ mod tests {
                 view.complex_sym_plan().unwrap().factor_nnz(),
                 full.factor_nnz()
             );
-            let capped =
-                |limit| ComplexSymPlan::build_interior_capped(a.n, &a.col_ptr, &a.row_idx, limit);
+            let capped = |limit| {
+                ComplexSymPlan::build_with_branches(a.n, &a.col_ptr, &a.row_idx, &[], limit)
+            };
             assert!(capped(full.factor_nnz()).is_ok());
             assert!(capped(full.factor_nnz() - 1).is_err());
         }
@@ -610,45 +716,51 @@ mod tests {
 
     #[test]
     fn ac_sweep_matches_lu_on_stars_and_keeps_the_32_node_cutoff() -> Result<()> {
-        let grid = [0., 1e3, 1e6, 1e9];
+        let grid: &[f64] = &[0., 1e3, 1e6, 1e9];
         let bits = |z: &Complex64| [z.re.to_bits(), z.im.to_bits()];
-        for (loads, links) in [(1, 30), (1, 31), (1, 999), (1000, 0), (2000, 0)] {
+        for (loads, links, grid) in [
+            (1, 30, grid),
+            (1, 31, grid),
+            (1, 999, &grid[..3]),
+            (1, 999, grid),
+            (1000, 0, grid),
+            (2000, 0, grid),
+        ] {
             let c = rc_star(loads, links)?;
             let view = c.inspect_operating_point(&Backend::Auto)?;
             let (a, g, cap) = view.ac_pencil().unwrap();
             assert_eq!(a.n, loads + links + 1);
             assert_eq!(c.inspect_node_index("n0"), Some(0));
             assert_eq!(view.complex_sym_plan().unwrap().factor_nnz(), a.n - 1);
+            // At 1 GHz the long ladder's tail underflows. A failed residual
+            // check sends the whole sweep to LU, including its DC point.
+            let fallback = links == 999 && grid.contains(&1e9);
             let sweep =
-                |workers| c.map_ac_frequencies(&grid, None, workers, &Backend::Auto, |p| p.x);
+                |workers| c.map_ac_frequencies(grid, None, workers, &Backend::Auto, |p| p.x);
             let one = sweep(1)?;
             let four = sweep(4)?;
             let mut lu = ComplexGpLu::analyze(a)?;
             for (k, &hz) in grid.iter().enumerate() {
-                let single = c.ac_solve_symmetric(hz, None, &Backend::Auto)?.unwrap();
-                let expected = if loads == 1 && a.n > 32 {
-                    single.x
+                let single = c.ac_solve_symmetric(hz, None, &Backend::Auto)?;
+                assert_eq!(single.is_none(), links == 999 && hz == 1e9);
+                // The LU stamp rounds C*f before multiplying by tau.
+                let values: Vec<_> = g
+                    .iter()
+                    .zip(cap)
+                    .map(|(&g, &c)| Complex64::new(g, c * hz * std::f64::consts::TAU))
+                    .collect();
+                lu.factor(&values)?;
+                let mut x = vec![Complex64::default(); a.n];
+                x[0] = Complex64::new(1., 0.);
+                lu.solve(&mut x, &mut vec![Complex64::default(); a.n]);
+                let expected = if a.n <= 32 || fallback {
+                    x
                 } else {
-                    // The LU stamp rounds C*f before multiplying by tau.
-                    let values: Vec<_> = g
-                        .iter()
-                        .zip(cap)
-                        .map(|(&g, &c)| Complex64::new(g, c * hz * std::f64::consts::TAU))
-                        .collect();
-                    lu.factor(&values)?;
-                    let mut x = vec![Complex64::default(); a.n];
-                    x[0] = Complex64::new(1., 0.);
-                    lu.solve(&mut x, &mut vec![Complex64::default(); a.n]);
-                    if a.n <= 32 {
-                        x
-                    } else {
-                        // Reordered stars use LDL. Check against pivoted LU,
-                        // then require bitwise agreement with the single solve.
-                        for (&v, &reference) in single.x.iter().zip(&x) {
-                            assert!((v - reference).abs() <= 1e-12 * reference.abs());
-                        }
-                        single.x
+                    let single = single.unwrap();
+                    for (&v, &reference) in single.x.iter().zip(&x) {
+                        assert!((v - reference).abs() <= 1e-12 * reference.abs());
                     }
+                    single.x
                 };
                 for actual in [&one[k], &four[k]] {
                     assert!(
