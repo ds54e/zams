@@ -35,12 +35,13 @@ pub enum SprimError {
     SingularShift(f64),
     SingularFrequency(f64),
     Reciprocity { omega: f64, defect: f64, limit: f64 },
-    Numerical,
+    Numerical(String),
 }
 
 impl std::fmt::Display for SprimError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Numerical(detail) => write!(f, "SPRIM numerical failure in {detail}"),
             Self::Reciprocity { omega, defect, limit } => write!(
                 f,
                 "SPRIM impedance reciprocity check failed at {:e} Hz (defect {defect:e}, limit {limit:e})",
@@ -198,7 +199,7 @@ fn project(a: &Matrix, left: &Columns, right: &Columns, symmetric: bool) -> Resu
 
 // Return the nonnegative diagonal and columns of Q for X = Q Λ Qᵀ.
 // Bound roundoff by the spectral radius of this block in its own units.
-fn psd_modes(x: &Matrix) -> Result<(Matrix, Columns)> {
+fn psd_modes(x: &Matrix, block: &str) -> Result<(Matrix, Columns)> {
     let n = x.dim();
     let mut h = vec![vec![0.; n]; n];
     for (i, row) in h.iter_mut().enumerate() {
@@ -206,7 +207,11 @@ fn psd_modes(x: &Matrix) -> Result<(Matrix, Columns)> {
             row[j] = value;
         }
     }
-    let q = symmetric_jacobi(&mut h).ok_or(Numerical)?;
+    let q = symmetric_jacobi(&mut h).ok_or_else(|| {
+        Numerical(format!(
+            "projected {block} Jacobi eigensolve (did not converge)"
+        ))
+    })?;
     let scale = (0..n).map(|i| h[i][i].abs()).fold(0., f64::max);
     let roundoff = 64. * f64::EPSILON * n as f64 * scale;
     let mut diagonal = Matrix::new(n);
@@ -332,7 +337,7 @@ impl Rlc {
             lu.solve(b, &mut vec![0.; self.states()]);
             Ok(())
         })
-        .map_err(|_| Numerical)?;
+        .map_err(|err| Numerical(format!("Krylov block solve ({err})")))?;
         Ok(block)
     }
 
@@ -396,7 +401,40 @@ impl Rlc {
             e,
             b_v: self.project_ports(v)?,
         };
-        Ok(dc.sweep(&[0.])?.remove(0))
+        Ok(dc.coupled_sweep(&[0.], true)?.remove(0))
+    }
+
+    // On a fine line the smooth port voltages dissipate very little power,
+    // while a voltage across a single segment sees a large conductance.
+    // Rotating both into the C eigenbasis can bury the former in roundoff.
+    // Equilibrate the diagonal of Vᵀ(G + sC)V at the largest real shift
+    // before mixing the columns. Bound the scaling for null directions.
+    // This is a change of coordinates only, with no loading or deflation.
+    fn equilibrate_voltage(&self, v: &mut Columns, shift: f64) -> Result<()> {
+        let energy: Vec<_> = v
+            .iter()
+            .map(|u| {
+                let quadratic =
+                    |a: &Matrix| a.product_rows(u).zip(u).map(|(x, y)| x * y).sum::<f64>();
+                quadratic(&self.g) + shift * quadratic(&self.c)
+            })
+            .collect();
+        finite(&energy)?;
+        let max = energy.iter().copied().fold(0., f64::max);
+        let min = energy
+            .iter()
+            .copied()
+            .fold(max, f64::min)
+            .max(max * f64::EPSILON.sqrt());
+        if min > 0. {
+            for (u, d) in v.iter_mut().zip(energy) {
+                let scale = (min / d.max(min)).sqrt();
+                for x in u {
+                    *x *= scale;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Each (nonnegative real shift, positive block count) generates a
@@ -445,16 +483,17 @@ impl Rlc {
             }
         }
         if v.is_empty() {
-            return Err(Numerical);
+            return Err(Numerical("Krylov projection (empty voltage basis)".into()));
         }
         // Evaluate the zero-shift interpolation in its original coordinates.
         // Mixing the DC voltage with high-conductance directions in the C
         // eigenspace can lose the last digits of an open port's impedance.
         let dc = (!j.is_empty() && points.iter().any(|&(s, _)| s == 0.))
             .then(|| self.projected_dc(&v, &j));
+        self.equilibrate_voltage(&mut v, points.iter().map(|p| p.0).fold(0., f64::max))?;
         // Keep every voltage direction, including the nullspace of C.
         // Using V Q_c for G, E and Bv leaves C exactly diagonal.
-        let (c, q) = psd_modes(&project(&self.c, &v, &v, true)?)?;
+        let (c, q) = psd_modes(&project(&self.c, &v, &v, true)?, "C")?;
         v = q
             .iter()
             .map(|column| {
@@ -468,7 +507,7 @@ impl Rlc {
             })
             .collect();
         // Reconstruct Q_g Λ_g Q_gᵀ in the same voltage coordinates.
-        let (d, q) = psd_modes(&project(&self.g, &v, &v, true)?)?;
+        let (d, q) = psd_modes(&project(&self.g, &v, &v, true)?, "G")?;
         let qt: Columns = (0..q.len())
             .map(|i| q.iter().map(|u| u[i]).collect())
             .collect();
@@ -536,7 +575,8 @@ impl Rlc {
         for i in &mut pattern.row_idx {
             *i = perm[*i];
         }
-        let mut lu = ComplexGpLu::analyze(&pattern).map_err(|_| Numerical)?;
+        let mut lu = ComplexGpLu::analyze(&pattern)
+            .map_err(|err| Numerical(format!("coupled MNA symbolic analysis ({err})")))?;
         let mut a = stamps.clone();
         let mut work = vec![Z::default(); self.states()];
         let mut rhs = work.clone();
@@ -604,20 +644,33 @@ impl Rlc {
     }
 }
 
-fn eigen_bounds(n: usize, entry: impl Fn(usize, usize) -> Z) -> Result<(f64, f64)> {
+fn eigen_bounds(block: &str, n: usize, entry: impl Fn(usize, usize) -> Z) -> Result<(f64, f64)> {
     let a = (0..n)
         .map(|i| (0..n).map(|j| entry(i, j)).collect())
         .collect();
-    let roots = crate::passive::eigen(a).map_err(|_| Numerical)?;
+    let roots = crate::passive::eigen(a)
+        .map_err(|err| Numerical(format!("{block} eigenvalue check ({err})")))?;
     let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
     for z in roots {
         if !z.is_finite() {
-            return Err(Numerical);
+            return Err(Numerical(format!(
+                "{block} eigenvalue check (nonfinite root)"
+            )));
         }
         min = min.min(z.re);
         max = max.max(z.re);
     }
     Ok((min, max))
+}
+
+// Frobenius norms of Z and Z - Zᵀ, using both independent port readouts.
+fn impedance_norms(z: &[Z], p: usize) -> (f64, f64) {
+    let (mut norm, mut defect) = (0_f64, 0_f64);
+    for (k, &x) in z.iter().enumerate() {
+        norm = norm.hypot(x.abs());
+        defect = defect.hypot((x - z[k % p * p + k / p]).abs());
+    }
+    (norm, defect)
 }
 
 impl SprimModel {
@@ -724,8 +777,11 @@ impl SprimModel {
                 return Err(NonFinite);
             }
             if sensitivity > 0. {
-                let norm = impedance.iter().fold(0_f64, |s, z| s.hypot(z.abs()));
-                if f64::EPSILON * sensitivity > 1e-12 * norm {
+                // Diagonal sensitivity can miss elimination error. If the
+                // two directions disagree beyond readout roundoff, refine
+                // both independently. A genuine skew still reaches certify.
+                let (norm, defect) = impedance_norms(&impedance, p);
+                if f64::EPSILON * sensitivity > 1e-12 * norm || defect > 16. * f64::EPSILON * norm {
                     coupled.push(out.len());
                     out.push(Vec::new());
                     continue;
@@ -762,15 +818,16 @@ impl SprimModel {
         if p != full.b_v.len() {
             return Err(Dimensions);
         }
-        let bounds = |m: &Matrix| eigen_bounds(m.dim(), |i, j| Z::new(m.get(i, j), 0.));
-        let (min_eig_g, max_eig_g) = bounds(&a.g)?;
+        let bounds =
+            |block, m: &Matrix| eigen_bounds(block, m.dim(), |i, j| Z::new(m.get(i, j), 0.));
+        let (min_eig_g, max_eig_g) = bounds("reduced G", &a.g)?;
         let mut cert = SprimCertificate {
             min_eig_g,
-            min_eig_c: bounds(&a.c)?.0,
+            min_eig_c: bounds("reduced C", &a.c)?.0,
             min_eig_l: if a.l.dim() == 0 {
                 f64::INFINITY
             } else {
-                bounds(&a.l)?.0
+                bounds("reduced L", &a.l)?.0
             },
             min_passivity_margin: f64::INFINITY,
             max_reciprocity_defect: 0.,
@@ -783,20 +840,22 @@ impl SprimModel {
             .iter()
             .zip(self.sweep(omega)?.into_iter().zip(full.sweep(omega)?))
         {
-            let (margin, _) = eigen_bounds(p, |i, j| (z[i * p + j] + z[j * p + i].conj()) * 0.5)?;
+            let (margin, _) = eigen_bounds("Hermitian port impedance", p, |i, j| {
+                (z[i * p + j] + z[j * p + i].conj()) * 0.5
+            })?;
             cert.min_passivity_margin = cert.min_passivity_margin.min(margin);
-            let mut defect = 0_f64;
-            let mut z_norm = 0_f64;
+            let (z_norm, defect) = impedance_norms(&z, p);
             let mut delta = 0_f64;
             let mut norm = 0_f64;
-            for (k, (&x, &target)) in z.iter().zip(&r).enumerate() {
-                defect = defect.hypot((x - z[k % p * p + k / p]).abs());
-                z_norm = z_norm.hypot(x.abs());
+            for (&x, &target) in z.iter().zip(&r) {
                 delta = delta.hypot((x - target).abs());
                 norm = norm.hypot(target.abs());
             }
             if !z_norm.is_finite() || !norm.is_finite() || !defect.is_finite() {
-                return Err(Numerical);
+                return Err(Numerical(format!(
+                    "impedance norms at {:e} Hz (reduced {z_norm:e}, full {norm:e}, reciprocity defect {defect:e})",
+                    w / std::f64::consts::TAU
+                )));
             }
             if margin < -eps * z_norm {
                 return Err(NotPassive("port transfer"));
@@ -810,7 +869,10 @@ impl SprimModel {
                 });
             }
             if delta != 0. && !(delta / norm).is_finite() {
-                return Err(Numerical);
+                return Err(Numerical(format!(
+                    "relative impedance error at {:e} Hz (difference {delta:e}, full norm {norm:e})",
+                    w / std::f64::consts::TAU
+                )));
             }
             cert.max_reciprocity_defect = cert.max_reciprocity_defect.max(defect);
             if delta != 0. {
@@ -820,6 +882,9 @@ impl SprimModel {
         Ok(cert)
     }
 }
+
+#[cfg(test)]
+mod segmented;
 
 #[cfg(test)]
 mod tests {
@@ -1051,11 +1116,11 @@ mod tests {
                 a.add(1, 0, coupling);
                 a
             };
-            let (d, _) = psd_modes(&pair(scale * (1. + 8. * f64::EPSILON)))?;
+            let (d, _) = psd_modes(&pair(scale * (1. + 8. * f64::EPSILON)), "C")?;
             assert_eq!(d.nnz(), 1);
             assert!(((d.get(0, 0) + d.get(1, 1)) / scale - 2.).abs() < 1e-14);
             assert_eq!(
-                psd_modes(&pair(scale * (1. + 512. * f64::EPSILON))).unwrap_err(),
+                psd_modes(&pair(scale * (1. + 512. * f64::EPSILON)), "C").unwrap_err(),
                 NotPassive("projection")
             );
         }
@@ -1139,7 +1204,7 @@ mod tests {
             Z::new(0., -2.),
             Z::new(1., 0.),
         ];
-        assert!((eigen_bounds(2, |i, j| h[2 * i + j]).unwrap().0 + 1.).abs() < 1e-14);
+        assert!((eigen_bounds("H", 2, |i, j| h[2 * i + j]).unwrap().0 + 1.).abs() < 1e-14);
     }
 
     #[test]
