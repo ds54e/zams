@@ -4500,7 +4500,7 @@ struct NumericalPlans {
     exp_projection: std::sync::OnceLock<Vec<(f64, f64)>>,
     charge_branches: std::sync::OnceLock<Vec<bool>>,
     weak_floating_return: std::sync::OnceLock<bool>,
-    rail_conductance: std::sync::OnceLock<BTreeMap<usize, f64>>,
+    rail_feeds: std::sync::OnceLock<BTreeMap<usize, Vec<(usize, f64)>>>,
     diode_plates: std::sync::OnceLock<BTreeMap<usize, Vec<usize>>>,
     algebraic_osdi_pins: std::sync::OnceLock<Vec<bool>>,
     history_lte: std::sync::OnceLock<HistoryLte>,
@@ -10064,6 +10064,8 @@ impl BalanceScreen<'_> {
 }
 
 enum FlowRequest<'a> {
+    // Only the supply rows without device stamps will be consumed.
+    Rails,
     Charge(
         &'a mut [f64],
         Option<(BalanceScreen<'a>, &'a mut [f64])>,
@@ -15759,26 +15761,21 @@ impl Circuit {
             driven
         })[i]
     }
-    // At an ideal supply the conductance diagonal times Vdd can cancel
-    // thousands of amps down to leakage. Only count actual resistive feeds,
-    // excluding explicit branch currents and native limiter rows.
-    fn rail_conductance(&self) -> &BTreeMap<usize, f64> {
-        self.core.plans.rail_conductance.get_or_init(|| {
-            let mut rails = BTreeMap::new();
-            for (law, _) in self.startup_voltage_sources() {
-                let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
-                if let Some((pin, _)) = circuit_components::grounded_rail(p, n) {
-                    if !self.trap_storage(pin.0) {
-                        rails.insert(pin.0, 0.);
-                    }
-                }
-            }
-            for &i in self.core.layouts.iter().flat_map(|l| l.rows()) {
-                rails.remove(&i);
-            }
-            if rails.is_empty() {
+    // Independent sources fix the rail even through a series ammeter.
+    // Do not extend the allowance to floating sources or free KCL rows.
+    fn rail_feeds(&self) -> &BTreeMap<usize, Vec<(usize, f64)>> {
+        self.core.plans.rail_feeds.get_or_init(|| {
+            let mut rails = BTreeMap::<usize, Vec<_>>::new();
+            if self.core.resistors.is_empty() || self.core.kvl.is_empty() {
                 return rails;
             }
+            let ground = self.core.init.len();
+            let mut fixed = circuit_components::Components::new(ground + 1);
+            for (law, _) in self.startup_voltage_sources() {
+                let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
+                fixed.join(p.0.min(ground), n.0.min(ground));
+            }
+            let reference = fixed.root(ground);
             for (index, &(p, n, r)) in self.core.resistors.iter().enumerate() {
                 if p == GROUND
                     || n == GROUND
@@ -15788,49 +15785,76 @@ impl Circuit {
                 {
                     continue;
                 }
-                for pin in [p, n] {
-                    if let Some(g) = rails.get_mut(&pin.0) {
-                        *g += r.recip();
+                for (pin, pad) in [(p, n), (n, p)] {
+                    if fixed.root(pin.0) == reference
+                        && !self.source_branch(pin.0)
+                        && !self.core.thermal[pin.0]
+                        && (!self.trap_storage(pin.0) || self.startup_rc(pin.0).is_some())
+                    {
+                        rails.entry(pin.0).or_default().push((pad.0, r.recip()));
                     }
                 }
             }
-            rails.retain(|_, g| *g > 0.);
+            // A branch-order retry must leave every device stamp intact,
+            // including any limiting corrections on its terminals.
+            for &i in self.core.layouts.iter().flat_map(|l| l.rows()) {
+                rails.remove(&i);
+            }
+            for pin in self.core.devices.iter().flat_map(|d| d.0.nodes()) {
+                rails.remove(&pin.0);
+            }
             rails
         })
     }
 
     fn rail_roundoff(&self, i: usize, y: &[f64]) -> Option<f64> {
-        if !self.traits().osdi || self.evolution.is_some() || !self.core.shorts.is_empty() {
+        if self.evolution.is_some() || !self.core.shorts.is_empty() || !y[i].is_finite() {
             return None;
         }
-        let floor = 8. * f64::EPSILON * y[i].abs() * self.rail_conductance().get(&i)?;
-        floor.is_finite().then_some(floor)
+        // G*Vi and -G*Vj cancel only for like-signed voltages. Count the
+        // common part of each pair in card order. RELTOL already covers
+        // the load current. A tap at zero contributes nothing.
+        let mut cancelled = 0.;
+        for &(j, g) in self.rail_feeds().get(&i)? {
+            if !y[j].is_finite() {
+                return None;
+            }
+            if y[i].is_sign_positive() == y[j].is_sign_positive() {
+                cancelled += g * y[i].abs().min(y[j].abs());
+            }
+        }
+        let floor = 8. * f64::EPSILON * cancelled;
+        (floor.is_finite() && floor > 0.).then_some(floor)
     }
 
-    // A retry can only activate once. If any DC bias exhausts ABSTOL,
-    // include supplies that ramp later too. Otherwise defer the retry.
+    // Include quiet algebraic rails that can ramp later. A grounded linear
+    // capacitor also permits branch-order evaluation, but only switch that
+    // row when its own resistive cancellation already exhausts ABSTOL.
     pub(crate) fn retry_rail_rows(&mut self, bias: Option<&[f64]>) -> bool {
         if self.rail_rows.is_some()
-            || !self.traits().osdi
+            || !self.traits().nonlinear()
             || self.evolution.is_some()
             || !self.core.shorts.is_empty()
-            || !self.core.devices.is_empty()
             || !self.core.smooth.is_empty()
         {
             return false;
         }
-        let rails = self.rail_conductance();
-        if rails.is_empty()
-            || bias.is_some_and(|x| {
-                !rails.keys().any(|&i| {
-                    self.rail_roundoff(i, x)
-                        .is_some_and(|f| f > self.current_tolerance())
-                })
-            })
-        {
+        let mut rows = Vec::new();
+        let mut retry = bias.is_none();
+        for &i in self.rail_feeds().keys() {
+            let stiff = bias.is_some_and(|x| {
+                self.rail_roundoff(i, x)
+                    .is_some_and(|f| f > self.current_tolerance())
+            });
+            retry |= stiff;
+            if stiff || !self.trap_storage(i) {
+                rows.push(i);
+            }
+        }
+        if !retry || rows.is_empty() {
             return false;
         }
-        self.rail_rows = Some(rails.keys().copied().collect());
+        self.rail_rows = Some(rows.into());
         true
     }
 
@@ -15855,15 +15879,10 @@ impl Circuit {
         y: &[f64],
         allow_charge: bool,
     ) -> Option<f64> {
-        let pins = self.voltage_source_pins(i)?;
-        if let Some((pin, _)) = circuit_components::grounded_rail(pins[0], pins[1]) {
-            if !self.differential(pin.0) {
-                return self.rail_roundoff(pin.0, y);
-            }
-        }
-        pins.into_iter()
-            .filter(|&row| allow_charge && row != GROUND && self.differential(row.0))
-            .filter_map(|row| w.transient_roundoff(row.0, y, &self.core, None))
+        self.voltage_source_pins(i)?
+            .into_iter()
+            .filter(|&row| row != GROUND && (allow_charge || !self.differential(row.0)))
+            .filter_map(|row| self.balance_roundoff(w, row.0, y, None))
             .reduce(f64::max)
     }
     #[inline]
@@ -18100,7 +18119,12 @@ impl Circuit {
         }
         let mut prepared = None;
         let mut screen = None;
+        let mut devices = self.core.devices.as_slice();
         let (mask, mut charge, jump, linear) = match request {
+            Some(FlowRequest::Rails) => {
+                devices = &[];
+                (None, None, None, x)
+            }
             Some(FlowRequest::Charge(q, check, budget)) => {
                 // Built-in reduced endpoints also own a worker budget, even
                 // when there is no native device bank.
@@ -18369,7 +18393,7 @@ impl Circuit {
             && !mos.is_empty()
             && mos.len() + self.core.diode_charge_count == self.core.devices.len();
         let mut channels = mos.iter().peekable();
-        for (index, dev) in self.core.devices.iter().enumerate() {
+        for (index, dev) in devices.iter().enumerate() {
             if mask.is_some()
                 && !dev
                     .0
@@ -19373,11 +19397,24 @@ impl Circuit {
                 if let Some(e) = w.native_error.take() {
                     return Err(e.into());
                 }
-                if let (Some(rows), Equation::Transient(_, history)) = (&self.rail_rows, eq) {
+                if let (Some(rows), Equation::Transient(k, history)) = (&self.rail_rows, eq) {
                     let flow = &mut w.newton_scratch.flow;
-                    self.physical_flow_into(t, x, eq.perturb(), true, None, None, flow);
+                    self.physical_flow_into(
+                        t,
+                        x,
+                        eq.perturb(),
+                        true,
+                        None,
+                        Some(FlowRequest::Rails),
+                        flow,
+                    );
                     for &i in rows.iter() {
-                        w.rhs[i] = history.get(i).copied().unwrap_or(0.) - flow.r[i];
+                        // Cancel the same rounded k*Q against history as in KCL.
+                        let mut h = history.get(i).copied().unwrap_or(0.);
+                        if self.differential(i) {
+                            h -= k * self.core.q.linear_row(i, x);
+                        }
+                        w.rhs[i] = h - flow.r[i];
                     }
                 }
                 // A declined probe is restamped at x from the original
@@ -19675,7 +19712,7 @@ impl Circuit {
                         if small(i, a - b, *b) {
                             return true;
                         }
-                        // A grounded source carries its resistive rail's
+                        // A voltage source carries its resistive rail's
                         // cancellation error. Keep the existing k*Q allowance
                         // for reduced Newton and repeated full TRAL iterations.
                         if transient && self.source_branch(i) {
@@ -22580,6 +22617,189 @@ mod reduced_stage_tests {
                 assert_eq!(balance.is_some(), h == atol, "row {i}, history {h}");
             }
             history[i] = 0.;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn issue_1354_resistive_rail_cancellation() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let dd = b.node("dd");
+        for _ in 0..100 {
+            let pad = b.private_node();
+            b.resistor(dd, pad, 0.1);
+            b.resistor(pad, GROUND, 1.8e12);
+        }
+        let supply = b.voltage(dd, GROUND, Source::Dc(1.8));
+        let c = b.build()?;
+        assert!(!c.differential(dd.0));
+        let (y, _) = c.stage(1e-13, &c.initial(), 1e13, &[], &Backend::Sparse)?;
+        assert!((y[dd.0] - 1.8).abs() < 1e-12);
+
+        // The rounded pad voltages and their branch currents balance, but
+        // the assembled row subtracts 100 nearly equal terms from 1800 A.
+        let pad_voltage = 1.8 - 1e-13;
+        let mut x = vec![pad_voltage; y.len()];
+        x[dd.0] = 1.8;
+        x[supply.0] = -1000. * (1.8 - pad_voltage);
+        let residual = c
+            .core
+            .g
+            .row(dd.0)
+            .iter()
+            .map(|&(j, g)| g * x[j])
+            .sum::<f64>();
+        let [rtol, atol, _] = c.newton_tolerances();
+        let tolerance = atol + rtol * 2. * x[supply.0].abs();
+        assert!(residual.abs() > tolerance);
+        assert!(c.dc_residual(0., &x)?[dd.0].abs() < atol);
+        let w = c.workspace.lock().unwrap();
+        let floor = c.balance_roundoff(&w, dd.0, &x, None).unwrap();
+        assert_eq!(
+            c.voltage_source_roundoff(&w, supply.0, &x, false),
+            Some(floor)
+        );
+        assert!(residual.abs() <= tolerance + floor);
+        assert!(floor <= 8. * f64::EPSILON * 1800.);
+        Ok(())
+    }
+
+    #[test]
+    fn issue_1354_metered_supply_with_osdi_leakage() -> Result<()> {
+        // A 1 nV drop across each 1 kOhm mock draws about 1 pA per tap.
+        // A zero-volt ammeter in the return preserves the ideal 1.8 V rail.
+        let mut b = CircuitBuilder::with_mock_resistor()?;
+        let [dd, meter, bias] = ["dd", "meter", "bias"].map(|s| b.node(s));
+        b.voltage(meter, GROUND, Source::Dc(0.));
+        let supply = b.voltage(dd, meter, Source::Dc(1.8));
+        b.voltage(bias, GROUND, Source::Dc(1.8 - 1e-9));
+        for _ in 0..100 {
+            let pad = b.private_node();
+            b.resistor(dd, pad, 0.1);
+            b.add_osdi_instance("resistor", &[], &[], &[], &[pad, bias], 25.)?;
+        }
+        let c = b.build()?;
+        let mut reference = None;
+        for osdi_workers in [1, 4, 8] {
+            let config = crate::Config {
+                osdi_workers,
+                initial_step: 1e-13,
+                max_step: 1e-11,
+                ..Default::default()
+            };
+            let mut sim = crate::Simulator::new(c.worker_clone()?, config, vec![], true)?;
+            sim.step(3e-10)?;
+            assert!((sim.x[supply.0] + 1e-10).abs() < 1e-12);
+            let bits = sim.x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(reference.get_or_insert_with(|| bits.clone()), &bits);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn issue_1354_rail_retry_preserves_shunt_charge() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_resistor()?;
+        let [dd, pad] = ["dd", "pad"].map(|s| b.node(s));
+        let supply = b.voltage(dd, GROUND, Source::Dc(1.8));
+        b.resistor(dd, pad, 1e-3);
+        b.capacitor(dd, GROUND, 1e-15);
+        b.add_osdi_instance("resistor", &[], &[], &[], &[pad, GROUND], 25.)?;
+        let mut c = b.build()?;
+        let x = c.dc(0., &Backend::Auto)?;
+        assert!(c.retry_rail_rows(Some(&x)));
+
+        // A 0.1 V change in 1 ps draws 100 uA in addition to the DC load.
+        let mut history = vec![0.; x.len()];
+        history[dd.0] = 1e12 * 1e-15 * 1.7;
+        let (y, _) = c.stage(1e-12, &x, 1e12, &history, &Backend::Sparse)?;
+        let change = y[supply.0] - x[supply.0];
+        assert!((change + 100e-6).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn issue_1354_uncancelled_rail_rejects_bad_kcl() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_resistor()?;
+        // Resolve a few pA even with a 1.8 kA load.
+        b.set_newton_tolerances(1e-16, 1e-12, 1e-6)?;
+        let [dd, pad, sense] = ["dd", "pad", "sense"].map(|s| b.node(s));
+        let supply = b.voltage(dd, GROUND, Source::Dc(1.8));
+        let sink = b.voltage(pad, GROUND, Source::Dc(0.));
+        b.resistor(dd, pad, 1e-3);
+        b.add_osdi_instance("resistor", &[], &[], &[], &[sense, GROUND], 25.)?;
+        let c = b.build()?;
+        let mut y = c.initial();
+        y[dd.0] = 1.8;
+        y[supply.0] = -1800.;
+        y[sink.0] = 1800.;
+        let mut w = c.workspace.lock().unwrap();
+        w.native
+            .as_mut()
+            .unwrap()
+            .eval(0., &y, EvalMode::SAMPLE, c.core.gmin, false)?;
+        assert!(c.voltage_source_roundoff(&w, supply.0, &y, false).is_none());
+        for error in [0., 3e-12] {
+            y[supply.0] = -1800. + error;
+            let balanced = c.native_balanced(
+                0.,
+                &y,
+                Equation::Transient(1., &[]),
+                &mut w,
+                &mut None,
+                JumpSolve::Strict,
+            )?;
+            assert_eq!(balanced, error == 0.);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn issue_1354_builtin_inverters_with_resistive_feeds() -> Result<()> {
+        use crate::{parse_netlist, Config, Method, Simulator};
+        use std::fmt::Write;
+
+        for (nmos, pmos, tf) in [
+            ("level=1 vto=.5 kp=120u", "level=1 vto=-.5 kp=60u", 85e-12),
+            (
+                "level=54 vth0=.5 k1=.53 k2=-.0186",
+                "level=54 vth0=-.5 k1=.53 k2=-.0186",
+                96e-12,
+            ),
+        ] {
+            let mut deck = format!(
+                ".model mn nmos {nmos}\n.model mp pmos {pmos}\n\
+                 Vdd dd 0 1.8\nVin in 0 PWL(0 0 50p 0 90p 1.8)\n"
+            );
+            for k in 1..=100 {
+                writeln!(
+                    deck,
+                    "R{k} dd d{k} 0.1\n\
+                    Mp{k} o{k} in d{k} d{k} mp l=160n w=1.1u\n\
+                    Mn{k} o{k} in 0 0 mn l=160n w=1.1u\nC{k} o{k} 0 4f"
+                )
+                .unwrap();
+            }
+            let c = parse_netlist(&deck)?;
+            assert!(!c.traits().osdi && !c.differential(c.node("dd").unwrap().0));
+            let out = c.node("o1").unwrap();
+            for method in [Method::SpiceTrap, Method::BackwardEuler] {
+                let config = Config {
+                    method,
+                    initial_step: 1e-13,
+                    max_step: 1e-11,
+                    ..Default::default()
+                };
+                let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
+                let mut falling = None;
+                while sim.time < 3e-10 {
+                    let (step, _) = sim.step(3e-10)?;
+                    let (a, b) = (step.first[out.0], step.last[out.0]);
+                    if a > 0.9 && b <= 0.9 {
+                        falling = Some(step.start + (step.end - step.start) * (a - 0.9) / (a - b));
+                    }
+                }
+                assert!((falling.unwrap() - tf).abs() < 1e-12, "{nmos} {method:?}");
+            }
         }
         Ok(())
     }
