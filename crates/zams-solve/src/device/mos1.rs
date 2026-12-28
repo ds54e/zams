@@ -30,6 +30,18 @@ fn depletion(v: f64, c0: f64, m: f64, pb: f64, fc: f64) -> (f64, f64) {
 const K_OVER_Q: f64 = 1.38064852e-23 / 1.6021766208e-19;
 const MEYER_MIN_VDSAT: f64 = 0.025;
 
+fn bandgap(t: f64) -> f64 {
+    1.16 - 7.02e-4 * t * t / (t + 1108.)
+}
+
+fn surface_potential(phi: f64, nominal: f64, t: f64) -> f64 {
+    if nominal == t {
+        return phi;
+    }
+    let ratio = t / nominal;
+    ratio * (phi - bandgap(nominal)) + bandgap(t) - 3. * (K_OVER_Q * t) * ratio.ln()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MosType {
     Nmos,
@@ -181,12 +193,11 @@ impl Mos1 {
         let nominal = self.kelvin();
         let t = temp_c + 273.15;
         if t != nominal {
-            let eg = |t: f64| 1.16 - 7.02e-4 * t * t / (t + 1108.);
             let ratio = t / nominal;
             let vt = K_OVER_Q * t;
             // Eliminate the common 300.15 K reference from the two built-in
             // potential shifts. Only the bandgap term in VTO changes polarity.
-            let phi = ratio * (self.phi - eg(nominal)) + eg(t) - 3. * vt * ratio.ln();
+            let phi = surface_potential(self.phi, nominal, t);
             // Use SPICE's 0.1 V floor for derived surface potentials if the
             // temperature shift leaves the square root and charge laws undefined.
             let phi = if phi <= 0. { 0.1 } else { phi };
@@ -195,10 +206,11 @@ impl Mos1 {
             } else {
                 self.gamma * (phi.sqrt() - self.phi.sqrt())
             };
-            self.vth += 0.5 * (self.sign() * (eg(nominal) - eg(t)) + phi - self.phi) + body;
+            self.vth +=
+                0.5 * (self.sign() * (bandgap(nominal) - bandgap(t)) + phi - self.phi) + body;
             self.phi = phi;
             self.kp /= ratio * ratio.sqrt();
-            let scale = (eg(nominal) / (K_OVER_Q * nominal) - eg(t) / vt).exp();
+            let scale = (bandgap(nominal) / (K_OVER_Q * nominal) - bandgap(t) / vt).exp();
             self.isat *= scale;
             self.js *= scale;
         }
@@ -373,6 +385,18 @@ impl Mos1 {
         self.meyer_partition(overdrive, vds).map(|(f, _, _)| f * c)
     }
 
+    // At zero body bias, a change in Vsb moves the threshold by b times
+    // that change, and the gate-bulk to channel overdrive gap by 1 + b.
+    // Use the reference-temperature partition b/(1+b) so the only moving
+    // charge coordinates are the two endpoint overdrives and the phi ramp.
+    fn depletion_fraction(&self) -> f64 {
+        if self.gamma == 0. {
+            return 0.;
+        }
+        let phi = surface_potential(self.phi, self.kelvin(), 300.15);
+        self.gamma / (self.gamma + 2. * phi.max(0.).sqrt())
+    }
+
     // Integrate the depletion and inversion ramps and differentiate the same
     // terminal charges for transient, AC and periodic small-signal analysis.
     fn gate_charge<const JAC: bool>(
@@ -396,28 +420,19 @@ impl Mos1 {
 
         // Smooth the change of active source, with no offset at Vds = 0.
         // The weights are the partials of the smooth maximum w.r.t. u and v.
-        let (u_dep, ws, wd, shift, wd0) = if self.gamma == 0. {
-            (sign * (x[1] - x[3]) - b.von, 0., 0., 0., 0.)
+        let bulk = sign * (x[1] - x[3]) - self.vth;
+        let (u_dep, ws, wd) = if self.gamma == 0. {
+            (bulk, 0., 0.)
         } else if self.phi > 0. {
             let span = (u - v).hypot(MEYER_MIN_VDSAT);
             let skew = (u - v) / span;
             let dep = 0.5 * (u + v + span - MEYER_MIN_VDSAT);
-            // The depletion charge at inversion moves by Cox times the
-            // body-induced threshold shift. Use the same smooth maximum
-            // with zero body effect to obtain that reference and its slope.
-            let span0 = b.vds.hypot(MEYER_MIN_VDSAT);
-            let unbiased =
-                sign * (x[1] - x[source]) - self.vth + 0.5 * (span0 - b.vds - MEYER_MIN_VDSAT);
-            (
-                dep,
-                0.5 * (1. + skew),
-                0.5 * (1. - skew),
-                unbiased - dep,
-                0.5 * (1. - b.vds / span0),
-            )
+            (dep, 0.5 * (1. + skew), 0.5 * (1. - skew))
         } else {
-            (u, 1., 0., b.von - self.vth, 0.)
+            (u, 1., 0.)
         };
+        let fraction = self.depletion_fraction();
+        let shift = fraction * (bulk - u_dep);
         // Round the positive part of the overdrive only near threshold.
         // Return its value, voltage slope and derivative w.r.t. half-width.
         // A constant offset in strong inversion would leave residual charge
@@ -451,14 +466,13 @@ impl Mos1 {
             if self.gamma == 0. {
                 pair(jq, 1, 3, cap);
             } else {
-                // Only the unused fraction of Cox couples the body to
-                // the gate. Its sign must oppose the gate derivative.
-                let rest = c - cap;
+                let direct = c * fraction;
+                let rest = direct - cap;
                 for (col, value) in [
                     (1, cap),
-                    (drain, rest * wd * (1. + body_d) - c * wd0),
-                    (source, rest * ws * (1. + body_s) - c * (1. - wd0)),
-                    (3, -rest * (ws * body_s + wd * body_d)),
+                    (drain, rest * wd * (1. + body_d)),
+                    (source, rest * ws * (1. + body_s)),
+                    (3, -direct - rest * (ws * body_s + wd * body_d)),
                 ] {
                     jq[4 + col] += value;
                     jq[12 + col] -= value;

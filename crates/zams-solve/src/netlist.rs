@@ -3869,6 +3869,11 @@ mod geometry_tests {
                             let mut x = c.initial();
                             x[a] = 0.45;
                             assert_eq!(c.dc_residual(0., &x).unwrap()[a], 0.);
+                            let err = c.check_startup_rows().unwrap_err().to_string();
+                            assert!(
+                                err.contains("diode area=0 leaves a without an equation"),
+                                "{err}"
+                            );
                         } else {
                             check_error(result, key);
                         }

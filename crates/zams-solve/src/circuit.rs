@@ -4393,12 +4393,12 @@ pub(crate) struct HistoryLte {
 struct NumericalPlans {
     spd: std::sync::OnceLock<Result<Option<Arc<crate::sparse_lu::ldl::Plan>>>>,
     current_tone: std::sync::OnceLock<bool>,
-    project_floating: std::sync::OnceLock<bool>,
     prescribed_plates: std::sync::OnceLock<Vec<PrescribedPlate>>,
     feedthrough: std::sync::OnceLock<Vec<Feedthrough>>,
     capacitive_drives: std::sync::OnceLock<Vec<usize>>,
     exp_projection: std::sync::OnceLock<Vec<(f64, f64)>>,
     charge_branches: std::sync::OnceLock<Vec<bool>>,
+    weak_floating_return: std::sync::OnceLock<bool>,
     rail_conductance: std::sync::OnceLock<BTreeMap<usize, f64>>,
     diode_plates: std::sync::OnceLock<BTreeMap<usize, Vec<usize>>>,
     algebraic_osdi_pins: std::sync::OnceLock<Vec<bool>>,
@@ -4592,34 +4592,34 @@ impl Core {
     // A nonlinear device elsewhere does not change the charge balance
     // of a floating linear capacitor network.
     fn projects_floating_kcl(&self) -> bool {
-        if self.groups.is_empty() || !self.traits.nonlinear() {
-            return !self.groups.is_empty();
+        if self.groups.is_empty() || self.traits.osdi {
+            return false;
         }
-        *self.plans.project_floating.get_or_init(|| {
-            if self.traits.osdi
-                || self.traits.nl_charge
-                    && self.groups.iter().flatten().any(|&i| self.q.kind[i] != StorageKind::Linear)
+        if !self.traits.nonlinear() {
+            return true;
+        }
+        *self.plans.weak_floating_return.get_or_init(|| {
+            if self
+                .groups
+                .iter()
+                .flatten()
+                .any(|&i| self.q.kind[i] != StorageKind::Linear)
             {
                 return false;
             }
-            // An undriven RC island with a shunt on every plate has no
-            // external current to recover. Keep its local rows so a remote
-            // diode does not prevent passive block elimination.
-            let plate = |v: Node| v != GROUND && self.q.floating_plate[v.0];
-            !self.only_diode_charges
-                || self.traits.smooth_src
-                || !self.switch_initial_on.is_empty()
-                || !self.norton_ports.is_empty()
-                || !self.ports.is_empty()
-                || self.report_rail.is_some()
-                || !self.shorts.is_empty()
-                || !self.ic_nodes.is_empty()
-                || !self.capacitor_ic.is_empty()
-                || self.sources.iter().any(|&(p, n, _)| plate(p) || plate(n))
-                || self.diodes.iter().any(|d| plate(d.p) || plate(d.n))
-                || self.groups.iter().flatten().any(|&i| {
-                    self.init[i] != 0. || !matches!(self.g.row(i), [(j, g)] if *j == i && *g > 0.)
-                })
+            // Delta Newton and passive elimination can retain the individual
+            // plate equations when every plate has a strong resistive return.
+            // A drop of VNTOL across a weak link can hide inside ABSTOL.
+            let [_, abstol, vntol] = self.tolerances;
+            let ground = self.init.len();
+            let mut paths = circuit_components::Components::new(ground + 1);
+            for &(p, n, r) in &self.resistors {
+                if r > 0. && r * abstol < vntol {
+                    paths.join(p.0.min(ground), n.0.min(ground));
+                }
+            }
+            let root = paths.root(ground);
+            self.groups.iter().flatten().any(|&i| paths.root(i) != root)
         })
     }
 
@@ -11085,7 +11085,19 @@ impl ContactStencils {
                 }
             })
             .collect();
-        let pn: Vec<_> = core.diodes.iter().map(|d| stencil(d.p, d.n, d.n)).collect();
+        // Keep the probe and scatter indices, but an absent junction
+        // cannot supply an equation for an otherwise isolated terminal.
+        let pn = core
+            .diodes
+            .iter()
+            .map(|d| {
+                if d.area == 0. {
+                    [(GROUND, GROUND); 4]
+                } else {
+                    stencil(d.p, d.n, d.n)
+                }
+            })
+            .collect();
         Self {
             drivers: ds,
             switches: sw,
@@ -14532,6 +14544,19 @@ impl Circuit {
     }
     pub(crate) fn check_startup_rows(&self) -> Result<()> {
         if let Some(i) = self.workspace.lock().unwrap().empty_transient_row {
+            // A zero-area junction is a valid open circuit for residual and
+            // probe queries. Only a solve needs an equation at its terminal.
+            if self
+                .core
+                .diodes
+                .iter()
+                .any(|d| d.area == 0. && (d.p.0 == i || d.n.0 == i))
+            {
+                return Err(error(format!(
+                    "transient initialization: diode area=0 leaves {} without an equation",
+                    self.diagnostic_row_name(i)
+                )));
+            }
             return Err(error(format!(
                 "transient initialization: {} has no capacitance or algebraic equation",
                 self.diagnostic_row_name(i)
@@ -21974,6 +21999,33 @@ mod decomposition_tests;
 #[cfg(test)]
 mod reduced_stage_tests {
     use super::*;
+
+    #[test]
+    fn floating_plates_with_zero_history_preserve_strong_and_weak_returns() -> Result<()> {
+        for (r, projected) in [(1., false), (1e9, true)] {
+            let mut b = CircuitBuilder::new();
+            let [p, n, d] = ["p", "n", "d"].map(|name| b.node(name));
+            b.diode(d, GROUND, 1e-14, 0.026);
+            b.capacitor(p, n, 1.);
+            for pin in [p, n] {
+                b.resistor(pin, GROUND, r);
+                b.current(GROUND, pin, Source::Dc(1. / r));
+            }
+            let c = b.build()?;
+            assert_eq!(c.projects_floating_kcl(), projected);
+            let run = |threads| -> Result<_> {
+                let c = c.worker_clone()?;
+                c.set_osdi_workers(threads);
+                let (x, _) = c.stage(1., &c.initial(), 1., &[], &Backend::Sparse)?;
+                for pin in [p, n] {
+                    assert!((x[pin.0] - 1.).abs() < 1e-12);
+                }
+                Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+            };
+            assert_eq!(run(1)?, run(4)?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn packed_boundary_uses_separate_delta_including_partial_tiles() {

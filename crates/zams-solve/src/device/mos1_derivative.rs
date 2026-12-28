@@ -219,25 +219,20 @@ impl Mos1 {
     }
 
     fn depletion_overdrive(&self, ch: &Channel, x: &[f64]) -> (Jet, Jet) {
-        let Channel { s, u, v, vds, .. } = *ch;
-        let gate = |pin: usize| {
-            let mut z = Jet::constant(self.sign() * (x[1] - x[pin]) - self.vth);
-            z.g[1] = self.sign();
-            z.g[pin] = -self.sign();
-            z.dx = z.g[ch.axis];
-            z
-        };
+        let Channel { u, v, .. } = *ch;
+        let mut bulk = Jet::constant(self.sign() * (x[1] - x[3]) - self.vth);
+        bulk.g[1] = self.sign();
+        bulk.g[3] = -self.sign();
+        bulk.dx = bulk.g[ch.axis];
         if self.gamma == 0. {
-            (gate(3), Jet::default())
+            (bulk, Jet::default())
         } else {
-            let span = |diff: Jet| {
-                let r = diff.v.hypot(MEYER_MIN_VDSAT);
-                diff.map(r, diff.v / r, MEYER_MIN_VDSAT.powi(2) / r.powi(3))
-            };
+            let diff = u - v;
+            let r = diff.v.hypot(MEYER_MIN_VDSAT);
+            let span = diff.map(r, diff.v / r, MEYER_MIN_VDSAT.powi(2) / r.powi(3));
             let width = Jet::constant(MEYER_MIN_VDSAT);
-            let dep = (u + v + span(u - v) - width).scale(0.5);
-            let unbiased = gate(s) + (span(vds) - vds - width).scale(0.5);
-            (dep, unbiased - dep)
+            let dep = (u + v + span - width).scale(0.5);
+            (dep, (bulk - dep).scale(self.depletion_fraction()))
         }
     }
 
