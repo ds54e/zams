@@ -2477,9 +2477,10 @@ impl FrozenSteps {
 }
 
 // A fast pair can lose more to TR-BDF2 damping than to physical loss.
-// Aim for half a radian on the initial propagation mesh. Reuse each
-// frozen factor for up to four substeps and double the phase grid as
-// before. This is only a sizing hint, never a stability certificate.
+// Aim for half a radian on the initial propagation mesh. A fixed substep
+// cap can leave the log radius dominated by numerical loss even on the
+// last refinements. Reuse each frozen factor up to the dense work limit.
+// This is only a sizing hint, never a stability certificate.
 fn ringing_substeps(samples: &[Jacobian], f0: f64) -> usize {
     let rows = charge_rows(samples);
     if rows.len() < 2 {
@@ -2495,7 +2496,7 @@ fn ringing_substeps(samples: &[Jacobian], f0: f64) -> usize {
     let Ok(Some(omega)) = dense_frequency(&samples[0], &rows, h, true) else {
         return 1;
     };
-    (2. * omega * h).ceil().clamp(1., limit.min(4) as f64) as usize
+    (2. * omega * h).ceil().clamp(1., limit as f64) as usize
 }
 
 // Scale the entire fundamental matrix, preserving the eigenvectors. Compare

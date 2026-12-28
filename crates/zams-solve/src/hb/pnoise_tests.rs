@@ -274,16 +274,20 @@ fn coupled_filter_uses_constant_poles_even_with_weak_damping() -> Result<()> {
     Ok(())
 }
 
+fn esd_driver(r: f64, nh: usize, mhz: usize) -> Result<Circuit> {
+    crate::parse_netlist(&format!(
+        "V1 in 0 SIN(-1 0.1 {mhz}meg)
+         R1 in a {r}
+         L1 a out {nh}n
+         D1 out 0 esd
+         .model esd d(is=1e-14 cjo=5p vj=0.7 m=0.5 tnom=27)"
+    ))
+}
+
 #[test]
 fn package_inductance_and_reverse_biased_diode_decay() -> Result<()> {
     let run = |workers, r, nh, mhz| -> Result<_> {
-        let c = crate::parse_netlist(&format!(
-            "V1 in 0 SIN(-1 0.1 {mhz}meg)
-             R1 in a {r}
-             L1 a out {nh}n
-             D1 out 0 esd
-             .model esd d(is=1e-14 cjo=5p vj=0.7 m=0.5 tnom=27)"
-        ))?;
+        let c = esd_driver(r, nh, mhz)?;
         let out = c.node("out").unwrap();
         c.set_osdi_workers(workers);
         let hz = mhz as f64 * 1e6;
@@ -293,15 +297,21 @@ fn package_inductance_and_reverse_biased_diode_decay() -> Result<()> {
             .hb_model_noise(&hb, 1e5, [(out, GROUND); 2], false)?
             .output_psd[0][0]
             .re;
-        close(noise, 4. * KB * TEMP * r as f64, 1e-5);
-        let pac = c.hb_pac(&hb, 1e5, &c.ac_rhs(Some("v1"))?)?[9][out.0];
+        close(noise, 4. * KB * TEMP * r, 1e-5);
+        let rhs = c.ac_rhs(Some("v1"))?;
+        let pac = c.hb_pac(&hb, 1e5, &rhs)?[9][out.0];
         let xf = c.hb_pxf(&hb, 1e5, (out, GROUND))?.points[9].gains[0];
         assert!((pac - xf).abs() < 1e-10);
         close(pac.abs(), 1., 1e-6);
         let orbit = shoot_fixed(c, workers, 1. / hz, 1e-3 / hz, 10)?;
-        let mut bits = [noise, pac.re, pac.im, xf.re, xf.im]
-            .map(f64::to_bits)
-            .to_vec();
+        let response = orbit.pac(1e5, &rhs, out, 0)?;
+        let psd = orbit.model_noise(1e5, (out, GROUND), NoiseReadout::TimeAverage, false)?;
+        assert!((response.sideband - pac).abs() < 1e-7);
+        close(psd, noise, 1e-6);
+        let mut bits = periodic_bits(&hb, &orbit, &[noise, psd]);
+        for z in [pac, xf, response.sideband, response.strobe] {
+            bits.extend([z.re.to_bits(), z.im.to_bits()]);
+        }
         if mhz == 20 {
             close(amplitudes[0], 0.1000499, 1e-5);
             close(amplitudes[1], 6.14e-6, 0.002);
@@ -312,11 +322,50 @@ fn package_inductance_and_reverse_biased_diode_decay() -> Result<()> {
             bits.push(radius.to_bits());
         }
         bits.extend(amplitudes.map(f64::to_bits));
-        bits.extend(orbit.samples().map(|(_, x)| x[out.0].to_bits()));
         Ok(bits)
     };
-    for (r, nh, mhz) in [(10, 10, 20), (5, 20, 1), (1, 20, 1), (2, 20, 1)] {
+    for (r, nh, mhz) in [
+        (10., 10, 20),
+        (5., 20, 1),
+        (1., 20, 1),
+        (2., 20, 1),
+        // Still exp(-25), but about 1,250 rotations per drive period.
+        (0.25, 5, 1),
+    ] {
         assert_eq!(run(1, r, nh, mhz)?, run(4, r, nh, mhz)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn package_inductance_cannot_hide_negative_damping() -> Result<()> {
+    use crate::circuit::HbInputDiagnostic;
+
+    // At 20 MHz, -RT/(2L) gives log radii +0.25 and +2.5e-6.
+    // At 1 MHz, numerical damping can hide growth even on the last grid.
+    for (r, nh, mhz) in [(-0.1, 10, 20), (-1e-6, 10, 20), (-1e-6, 5, 1)] {
+        let run = |workers| -> Result<_> {
+            let c = esd_driver(r, nh, mhz)?;
+            c.set_osdi_workers(workers);
+            let hz = mhz as f64 * 1e6;
+            let errors = [
+                c.harmonic_balance(hz, 9).unwrap_err(),
+                shoot_fixed(c, workers, 1. / hz, 1e-3 / hz, 10)
+                    .err()
+                    .unwrap(),
+            ];
+            for err in &errors {
+                assert!(
+                    err.to_string().contains("unstable orbit")
+                        || r == -1e-6
+                            && HbInputDiagnostic::from_error(err)
+                                == Some(HbInputDiagnostic::StabilityUndecidable),
+                    "{err}"
+                );
+            }
+            Ok(errors)
+        };
+        assert_eq!(run(1)?, run(4)?);
     }
     Ok(())
 }

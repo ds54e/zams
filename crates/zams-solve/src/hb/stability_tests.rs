@@ -127,10 +127,10 @@ fn cross_coupled_meyer_pair_rejects_the_unstable_symmetric_orbit() -> Result<()>
 // A commuting, periodically modulated rotation has exact log radius
 // equal to the mean growth. Its backward Euler damping is O(1/N).
 fn rotation(count: usize, growth: f64) -> Vec<Jacobian> {
-    modulated_rotation(count, growth, 0.001)
+    modulated_rotation(count, growth, 0.001, 1.)
 }
 
-fn modulated_rotation(count: usize, growth: f64, amplitude: f64) -> Vec<Jacobian> {
+fn modulated_rotation(count: usize, growth: f64, amplitude: f64, omega: f64) -> Vec<Jacobian> {
     (0..count)
         .map(|j| {
             let mut g = Matrix::new(2);
@@ -140,8 +140,8 @@ fn modulated_rotation(count: usize, growth: f64, amplitude: f64) -> Vec<Jacobian
                 g.add(i, i, -rate);
                 c.add(i, i, 1.);
             }
-            g.add(1, 0, 1.);
-            g.add(0, 1, -1.);
+            g.add(1, 0, omega);
+            g.add(0, 1, -omega);
             (g, c)
         })
         .collect()
@@ -164,12 +164,26 @@ fn frozen_step_batches_replay_every_phase_in_order() {
 }
 
 #[test]
+fn fast_rotation_recovers_physical_log_decay() {
+    // Like the fast package/diode pair, but commuting at every phase so
+    // the exact log radius is the integral of the growth rate, -25.
+    let mesh = |n| modulated_rotation(n, -25., 0.001, 7900.);
+    let substeps = ringing_substeps(&mesh(256), 1.);
+    let samples = mesh(1024);
+    let radius = |workers| {
+        let (log_r, resolved) = log_radius(&samples, 1., &[None; 2], None, true, workers, substeps)
+            .unwrap()
+            .unwrap();
+        // At most 1/8 radian per substep after two mesh doublings.
+        assert!(resolved && (log_r + 25.).abs() < 0.02, "{log_r}");
+        log_r.to_bits()
+    };
+    assert_eq!(radius(1), radius(4));
+}
+
+#[test]
 fn faster_propagation_keeps_the_frozen_growth_screen() {
-    let mut samples = rotation(64, 1.);
-    for (g, _) in &mut samples {
-        g.add(1, 0, 49.);
-        g.add(0, 1, -49.);
-    }
+    let samples = modulated_rotation(64, 1., 0.001, 50.);
     // The growing pair rotates 50/64 radians per sample. Two substeps
     // bring it below half a radian only on the propagation mesh.
     let substeps = ringing_substeps(&samples, 1.);
@@ -185,7 +199,7 @@ fn faster_propagation_keeps_the_frozen_growth_screen() {
 
 #[test]
 fn smooth_small_signal_driven_rotation_decays() -> Result<()> {
-    let mesh = |n| modulated_rotation(n, -1., 0.0004);
+    let mesh = |n| modulated_rotation(n, -1., 0.0004, 1.);
     certify(
         &mesh(64),
         &mesh(32),
