@@ -50,6 +50,43 @@ fn three_latch_roots_and_binding_count() {
 }
 
 #[test]
+fn ideal_throughs_preserve_divider_and_latch_stability() {
+    for drive in [
+        "Vdd dd 0 1.8",
+        "Vdd a 0 1.8\nT1 a 0 dd 0 z0=50 td=1n",
+        "Vdd a 0 1.8\nT1 a 0 b 0 z0=50 td=1n\nT2 b 0 dd 0 z0=50 td=1n",
+        // A parallel line closes a cycle without imposing another voltage constraint.
+        "Vdd a 0 1.8\nT1 a 0 dd 0 z0=50 td=1n\nT2 a 0 dd 0 z0=50 td=1n",
+    ] {
+        let divider = format!("divider\n{drive}\nR1 dd out 1k\nR2 out 0 1k\n.end");
+        let latch = LATCH.replace("Vdd dd 0 1.8", drive);
+        for (deck, node, expected) in [
+            (&divider, "out", &[(0.9, 1.)][..]),
+            (&latch, "q", &[(0., 1.), (0.9, -1.), (1.8, 1.)][..]),
+        ] {
+            let report = Case::new(deck).identical(&["dc", "--all-op"], 0);
+            let roots = report["summary"]["operating_points"].array();
+            assert_eq!(roots.len(), expected.len(), "{deck}");
+            for &(v, sign) in expected {
+                let root = roots
+                    .iter()
+                    .find(|r| (r["voltages"][node].number() - v).abs() < 1e-6)
+                    .expect("missing DC root");
+                assert_eq!(root["jacobian_sign"].number(), sign, "{deck}");
+                assert_eq!(
+                    root["stability"].string(),
+                    if sign < 0. {
+                        "unstable"
+                    } else {
+                        "not_excluded"
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn startup_dead_zone_and_conducting_mirror() {
     // With beta2/beta1=4, I*R = Vov/2 and I = beta1*Vov^2/2.
     // The two branches draw 10 uA total, apart from the 1 Gohm bleeders.

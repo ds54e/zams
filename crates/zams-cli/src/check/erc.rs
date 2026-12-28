@@ -356,6 +356,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         deck::load_deck(path, &f)?
     };
     check_geometry(&deck)?;
+    crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
     let c = deck.circuit()?;
     if c.initial().is_empty() {
         return Err("ERC requires circuit elements".into());
@@ -369,6 +370,27 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     c.set_osdi_workers(workers);
     let wires = extracted_wires(&deck)?;
     let mut parts = inventory::parts(&deck, Some(&c));
+    // Only the ideal LTRA realization exposes a line branch. W-lines live
+    // outside the primitive inventory ('w' there is a current switch).
+    for p in &mut parts {
+        if p.kind == 'o' && c.branch(p.name).is_some() {
+            p.kind = 't';
+        }
+    }
+    parts.extend(deck.rf.lines.iter().enumerate().map(|(i, line)| Part {
+        name: &line.name,
+        kind: if line.pins.len() == 4 && !line.lossy() {
+            't'
+        } else {
+            'o'
+        },
+        pins: line.pins.iter().map(String::as_str).collect(),
+        loc: line.origin.as_ref(),
+        stamp: Stamp::Primitive(i),
+        value: None,
+        mos: None,
+        law: None,
+    }));
     parts.extend(wires.iter().enumerate().map(|(i, w)| Part {
         name: &w.name,
         kind: 'r',
@@ -505,7 +527,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             outcome::field("max_step", crate::json_number(Some(config.max_step)));
             let resistance = deck.resistances(&c)?;
             let mut sim = crate::sim::start_transient(&deck, c, config, &resistance)?;
-            let mut monitor = Monitor::new(&parts, &sim.circuit);
+            let mut monitor = Monitor::new(&parts, &sim.circuit, &l, &mut report);
             monitor.observe(&parts, &sim, None, &l, &mut report)?;
             while sim.time < stop {
                 let (step, _) = sim.step(stop)?;
@@ -631,6 +653,40 @@ fn uncertain_current(p: &Part) -> bool {
     p.kind == 'b' && p.law.is_some_and(|e| !e.independent(true))
 }
 
+// At DC an ideal line imposes V(a,b) = V(c,d). Cancel common
+// terminals before adding a wire. Joining each port to its own return
+// would give even an open-ended line a spurious path to ground.
+fn through<'a>(p: &Part<'a>) -> Option<(&'a str, &'a str)> {
+    match (p.kind, p.pins.as_slice()) {
+        ('t', &[a, b, c, d]) if b == d => Some((a, c)),
+        ('t', &[a, b, c, d]) if a == c => Some((b, d)),
+        ('t', &[a, b, c, d]) if a == b => Some((c, d)),
+        ('t', &[a, b, c, d]) if c == d => Some((a, b)),
+        _ => None,
+    }
+}
+
+// With separate returns the differential constraint determines the
+// fourth potential once the other three have paths to a reference.
+// Propagate through cascades without shorting the two return networks.
+fn driven<'a>(graph: &Graph<'a>, unresolved: &[&Part<'a>]) -> BTreeSet<&'a str> {
+    let mut nodes = reach(graph, ["0"]);
+    loop {
+        let before = nodes.len();
+        for line in unresolved.iter().filter(|p| p.kind == 't') {
+            let mut open = line.pins.iter().copied().filter(|n| !nodes.contains(n));
+            if let Some(pin) = open.next() {
+                if open.all(|n| n == pin) {
+                    nodes.extend(reach(graph, [pin]));
+                }
+            }
+        }
+        if nodes.len() == before {
+            return nodes;
+        }
+    }
+}
+
 fn static_checks<'a>(
     parts: &[Part<'a>],
     c: &Circuit,
@@ -640,6 +696,7 @@ fn static_checks<'a>(
 ) {
     let mut graph = Graph::new();
     let mut drivers = vec![];
+    let mut unresolved = Vec::new();
     for p in parts {
         if p.osdi().is_some() {
             out.missing(LEVEL, p, "PMOS threshold");
@@ -652,6 +709,15 @@ fn static_checks<'a>(
             continue;
         }
         match p.kind {
+            't' | 'o' => {
+                if let Some((a, b)) = through(p) {
+                    link(&mut graph, a, b);
+                    drivers.extend([(a, b), (b, a)]);
+                } else {
+                    unresolved.push(p);
+                }
+            }
+            'b' if uncertain_current(p) => unresolved.push(p),
             'v' | 'r' | 'l' | 'd' | 's' | 'w' | 'e' | 'h' => link(&mut graph, p.pins[0], p.pins[1]),
             'g' if p.value.is_some_and(|g| g > 0.) => link(&mut graph, p.pins[0], p.pins[1]),
             'j' if p.pins.len() == 3 => link(&mut graph, p.pins[0], p.pins[2]),
@@ -672,10 +738,10 @@ fn static_checks<'a>(
             drivers.extend([(p.pins[0], p.pins[1]), (p.pins[1], p.pins[0])]);
         }
     }
-    let grounded = reach(&graph, ["0"]);
-    // Keep the law's identity even when a passive net separates it from the gate.
+    let grounded = driven(&graph, &unresolved);
+    // Keep the device identity even when a passive net separates it from the gate.
     let mut uncertain = BTreeMap::new();
-    for p in parts.iter().filter(|p| uncertain_current(p)) {
+    for p in unresolved {
         for &pin in &p.pins {
             if !grounded.contains(pin) && !uncertain.contains_key(pin) {
                 for node in reach(&graph, [pin]) {
@@ -704,7 +770,12 @@ fn static_checks<'a>(
         let gate = p.pins[1];
         if !grounded.contains(gate) || floating.contains(&gate) {
             if let Some(source) = uncertain.get(gate) {
-                out.missing(GATE, source, "a known DC path through a behavioral law");
+                let path = if uncertain_current(source) {
+                    "a known DC path through a behavioral law"
+                } else {
+                    "a known DC path through the line"
+                };
+                out.missing(GATE, source, path);
             } else {
                 out.fail(GATE, p.name, p.loc, 0., (0., [1., f64::INFINITY], "path"));
             }
@@ -750,6 +821,7 @@ struct Monitor {
     since: BTreeMap<(usize, String), f64>,
     transitions: BTreeMap<String, Transition>,
     series: BTreeMap<String, zams_solve::Node>,
+    distributed: BTreeSet<zams_solve::Node>,
 }
 // Sum after tying local terminals that connect to the same external node.
 fn add_caps(values: &mut [f64], caps: &TerminalCaps) {
@@ -831,7 +903,7 @@ impl Limits {
 }
 
 impl Monitor {
-    fn new(parts: &[Part], c: &Circuit) -> Self {
+    fn new(parts: &[Part], c: &Circuit, l: &Limits, out: &mut Report) -> Self {
         // Stiff branches solve directly for current. In particular a
         // jumper's zero voltage drop cannot recover its current via V/R.
         let series = parts
@@ -845,8 +917,29 @@ impl Monitor {
                 Some((p.name.to_owned(), row))
             })
             .collect();
+        // A distributed line has no lumped terminal charge stamp. The
+        // known capacitance on each selected pin is only a lower bound.
+        let mut distributed = BTreeSet::new();
+        for p in parts.iter().filter(|p| matches!(p.kind, 't' | 'o')) {
+            // A near-end branch sample alone cannot establish the
+            // direction or magnitude of the far-end current.
+            out.missing(PATH, p, "both port currents");
+            out.missing(FLOAT_PATH, p, "both port currents");
+            if out.rules.contains_key(&CAP) {
+                for &pin in &p.pins {
+                    if let Some(node) = c
+                        .node(pin)
+                        .filter(|&n| n != zams_solve::GROUND && l.selected(pin))
+                    {
+                        out.missing(CAP, p, "a lumped equivalent for distributed capacitance");
+                        distributed.insert(node);
+                    }
+                }
+            }
+        }
         Self {
             series,
+            distributed,
             ..Self::default()
         }
     }
@@ -870,7 +963,9 @@ impl Monitor {
                         let value = caps[node.0];
                         if !value.is_finite() {
                             out.unknown(CAP, &format!("No finite capacitance on {name}"))
-                        } else if value < l.cap[0] || value > l.cap[1] {
+                        } else if value > l.cap[1]
+                            || (value < l.cap[0] && !self.distributed.contains(&node))
+                        {
                             out.fail(CAP, name, origin(parts, name), t, (value, l.cap, "F"));
                         }
                     }
@@ -948,6 +1043,14 @@ impl Monitor {
         let mut paths = vec![];
         for (p, mut s) in parts.iter().zip(inventory::sample(parts, c, x, t, true)) {
             if p.pins.len() < 2 {
+                continue;
+            }
+            if matches!(p.kind, 't' | 'o') {
+                if let Some((a, b)) = through(p) {
+                    link(&mut conducting, a, b);
+                } else {
+                    missing.push(p);
+                }
                 continue;
             }
             if p.kind == 'n' && p.osdi().is_some() && p.pins.len() > 2 {
@@ -1039,7 +1142,7 @@ impl Monitor {
                 }
             }
         }
-        let driven_nodes = reach(&conducting, ["0"]);
+        let driven_nodes = driven(&conducting, &missing);
         // An unknown incremental conductance is not proof of high impedance.
         // Keep a known drive or an unrelated --node selection conclusive.
         if !missing.is_empty() {

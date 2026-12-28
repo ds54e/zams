@@ -120,6 +120,87 @@ fn tian_matches_reversed_hand_probes_and_analytic_poles() {
 }
 
 #[test]
+fn behavioral_passives_and_mos_capacitor_close_the_three_pole_loop() {
+    for (device, path) in [
+        ("rfb", "Rfb out fb r={1k+v(out,fb)}"),
+        ("cfb", "Cfb out fb q={1n*v(out,fb)}"),
+        ("lfb", "Lfb out fb l={1u*(1+v(out,fb)^2)}"),
+        ("mfb", "Mfb out fb out out n w=1u l=1u\n.model n nmos level=1 vto=.4 kp=100u cgdo=500u cgso=500u"),
+    ] {
+        let deck = UNSTABLE.replace("Rfb out fb 1k", &format!("Rbias fb 0 100k\n{path}"));
+        let r = Case::new(&deck).identical(&["stb", "--loops"], 0);
+        assert!(r["summary"]["not_analyzed"].array().is_empty());
+        let loops = r["summary"]["loops"].array();
+        assert_eq!(loops.len(), 1, "{path}");
+        assert!(loops[0]["members"].array().iter().any(|m| m.string() == device));
+        let pm = loops[0]["phase_margin_deg"].number();
+        // The capacitive paths also have a low-frequency crossing. Compare
+        // the worst margin to an explicit break at the first stage input.
+        let manual = deck.replace("a 0 fb 0", "a 0 cut 0")
+            .replace(".ac", "Vp fb cut 0\n.stb Vp");
+        let csv = Case::new(&manual).cli(&["stb", "--tian", "test.sp"], 0);
+        let hand = csv.lines().skip(1)
+            .filter_map(|s| s.split(',').nth(6)?.parse::<f64>().ok())
+            .min_by(f64::total_cmp).unwrap();
+        assert!(pm < -70. && (pm - hand).abs() < 1e-8, "{path}: {pm} vs {hand}");
+    }
+}
+
+#[test]
+fn remote_control_in_a_passive_law_is_disclosed() {
+    let deck = UNSTABLE.replace("Rfb out fb 1k", "Rfb out fb r={1k+v(a)}");
+    let r = Case::new(&deck).identical(&["stb", "--loops"], 5);
+    let skipped = r["summary"]["not_analyzed"].array();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["device"].string(), "rfb");
+    assert!(skipped[0]["reason"].string().contains("behavioral"));
+}
+
+fn check_gate_drain_return(case: &Case, mos: &str, coupling: &str) {
+    let deck = UNSTABLE
+        .replace("Rfb out fb 1k", &format!("Rbias fb ref 100k\n{mos}"))
+        .replace("G1 a 0 fb 0", "G1 a 0 fb ref")
+        .replace("R3 out 0 1k", "Vdd dd 0 1.8\nR3 out dd 1k");
+    for bias in ["0", "0.8"] {
+        let deck = deck.replace(".ac", &format!("Vref ref 0 {bias}\n.ac"));
+        let file = case.0.join("test.sp");
+        std::fs::write(&file, &deck).unwrap();
+        let doc = case.identical(&["stb", "--loops"], 5);
+        let skipped = doc["summary"]["not_analyzed"].array();
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0]["device"].string(), "mfb");
+        assert!(skipped[0]["reason"].string().contains(coupling));
+
+        // The channel alone does not close an external return path.
+        let open = deck.replace("G1 a 0 fb ref", "G1 a 0 ref ref");
+        std::fs::write(&file, &open).unwrap();
+        let doc = case.report(&["stb", "--loops"], 0);
+        assert!(doc["summary"]["loops"].array().is_empty());
+
+        // A measured gate loop already includes the device's charge stamp.
+        let closed = open.replace("Rbias fb ref 100k", "Ereturn fb ref out dd -.1");
+        std::fs::write(&file, closed).unwrap();
+        let doc = case.report(&["stb", "--loops"], 0);
+        assert_eq!(doc["summary"]["loops"].array().len(), 1);
+    }
+}
+
+#[test]
+fn bsim4_gate_drain_feedback_is_disclosed() {
+    let case = Case::new(UNSTABLE);
+    check_gate_drain_return(
+        &case,
+        "Mfb out fb 0 0 n w=100u l=1u\n.model n nmos level=54 vth0=.5 k1=.53 k2=-.0186 cgdo=10n",
+        "gate-drain",
+    );
+    check_gate_drain_return(
+        &case,
+        "Mfb 0 fb out 0 n w=100u l=1u\n.model n nmos level=54 vth0=.5 k1=.53 k2=-.0186 cgso=10n",
+        "gate-source",
+    );
+}
+
+#[test]
 fn nested_remains_closed_and_limits_disclose_skipped_loops() {
     let c = Case::new(NESTED);
     let r = c.identical(&["stb", "--loops", "--max-loops", "1"], 5);
@@ -443,6 +524,11 @@ C1 out 0 1p
     assert!(n > 1.);
     std::fs::write(c.0.join("test.sp"), deck.replace("N1 ", "M1 ")).unwrap();
     assert_eq!(n, gain());
+    check_gate_drain_return(
+        &c,
+        "pre_osdi \"mos4.osdi\"\nMfb out fb 0 0 n w=1u l=1u\n.model n mos4",
+        "gate-drain",
+    );
 }
 
 fn gate_resistors(r: &str) -> String {

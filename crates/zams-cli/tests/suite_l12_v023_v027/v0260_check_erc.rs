@@ -170,6 +170,126 @@ fn dyn_nodecap() {
     );
 }
 #[test]
+fn ideal_line_carries_a_drive_but_does_not_supply_one() {
+    let rule = [
+        "check",
+        "--erc",
+        "test.sp",
+        "--rules",
+        "floating_gate,dyn_highz",
+    ];
+    for (drive, reference, init, exit) in [
+        ("Vin a 0 1", "0", "", 0),
+        ("Vin a 0 1\nVref r 0 0.1", "r", "", 0),
+        ("", "0", "uic", 1),
+    ] {
+        // UIC gives the open line a trajectory without a singular DC solve.
+        let f = Fixture::new(&format!(
+            "gate\nVdd dd 0 1\n{drive}\nT1 a 0 b {reference} z0=50 td=1n
+Mgate dd b 0 0 n w=1u l=1u
+.model n nmos level=1 vto=.4
+.tran 100p 3n {init}\n.end"
+        ));
+        let doc = f.deterministic(&rule, exit);
+        for rule in ["floating_gate", "dyn_highz"] {
+            let check = doc["checks"]
+                .array()
+                .iter()
+                .find(|c| c["name"].string() == rule)
+                .unwrap();
+            assert_eq!(
+                check["status"].string(),
+                if exit == 0 { "PASS" } else { "FAIL" }
+            );
+        }
+    }
+}
+
+#[test]
+fn distributed_line_capacitance_requires_a_terminal_model() {
+    // TD/Z0 and length times C each give 20 pF of distributed capacitance.
+    for line in [
+        "T1 a 0 b 0 z0=50 td=1n",
+        "O1 a 0 b 0 wire\n.model wire LTRA(len=1 l=50n c=20p)",
+        "W1 N=1 a 0 b 0 RLGCMODEL=wire L=1\n.model wire W MODELTYPE=RLGC N=1 Lo=50n Co=20p",
+    ] {
+        let body = format!("Vin a 0 1\n{line}\nRload b 0 1k\n{CLEAN}");
+        for opts in [
+            &["--cap-max", "5p"][..],
+            &["--node", "b", "--cap-max", "5p"][..],
+        ] {
+            let doc = check("dyn_nodecap", &body, opts, 5);
+            assert!(doc["checks"].array()[0]["reason"]
+                .string()
+                .contains("distributed capacitance"));
+        }
+        check(
+            "dyn_nodecap",
+            &body,
+            &["--node", "out", "--cap-max", "5p"],
+            0,
+        );
+        // A line can supply missing capacitance but cannot undo an excess.
+        let limits = ["--node", "b", "--cap-min", "1p", "--cap-max", "5p"];
+        for (cap, exit) in [("0.5p", 5), ("5p", 5), ("6p", 1)] {
+            let deck = format!("{body}\nCload b 0 {cap}");
+            check("dyn_nodecap", &deck, &limits, exit);
+        }
+    }
+}
+
+#[test]
+fn violated_assertion_keeps_the_erc_violation() {
+    let f = Fixture::new(&format!(
+        "assertion\nVDD vdd 0 1\n{CLEAN}\n.assert v(out) max=0.7\n.tran 100p 3n\n.end"
+    ));
+    let doc = f.deterministic(
+        &[
+            "check",
+            "--erc",
+            "test.sp",
+            "--rules",
+            "dyn_nodecap",
+            "--cap-max",
+            "0.5p",
+        ],
+        1,
+    );
+    for kind in ["assert", "dyn_nodecap"] {
+        assert!(doc["checks"]
+            .array()
+            .iter()
+            .any(|c| { c["kind"].string() == kind && c["status"].string() == "FAIL" }));
+    }
+}
+
+#[test]
+fn deck_assertions_bind_with_default_and_static_erc_rules() {
+    for (limit, exit) in [("0.7", 1), ("1.1", 0)] {
+        let f = Fixture::new(&format!(
+            "assertion\nVDD vdd 0 1\n{CLEAN}\n.assert v(out) max={limit}\n.tran 100p 3n\n.end"
+        ));
+        for args in [
+            &["check", "--erc", "test.sp"][..],
+            &["check", "--erc", "test.sp", "--rules", "floating_gate"][..],
+        ] {
+            let doc = f.deterministic(args, exit);
+            let assertion = doc["checks"]
+                .array()
+                .iter()
+                .find(|c| c["kind"].string() == "assert")
+                .unwrap();
+            assert_eq!(assertion["name"].string(), "v(out)");
+            assert_eq!(
+                assertion["status"].string(),
+                if exit == 0 { "PASS" } else { "FAIL" }
+            );
+            assert!(matches!(assertion["binding"], Json::True));
+        }
+    }
+}
+
+#[test]
 fn slew() {
     oracle(
         "slew",

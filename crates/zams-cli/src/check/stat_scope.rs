@@ -323,6 +323,8 @@ enum Device<'a> {
         Option<&'a zams_solve::ModelCard>,
     ),
     Extra(&'a crate::devices::Extra),
+    Line(&'a crate::mtline::Line),
+    Port(&'a crate::rf::Port),
 }
 
 impl PartialEq for Device<'_> {
@@ -340,6 +342,8 @@ impl PartialEq for Device<'_> {
                     })
             }
             (Self::Extra(a), Self::Extra(b)) => a == b,
+            (Self::Line(a), Self::Line(b)) => a == b,
+            (Self::Port(a), Self::Port(b)) => a == b,
             _ => false,
         }
     }
@@ -357,7 +361,7 @@ impl Device<'_> {
             }
             Device::Primitive(_, multiplier, ..) => *multiplier,
             Device::Extra(crate::devices::Extra::Mos1(_, mos, ..)) => mos.multiplier,
-            Device::Extra(_) => 1.,
+            Device::Extra(_) | Device::Line(_) | Device::Port(_) => 1.,
         }
     }
 }
@@ -401,6 +405,14 @@ fn devices(deck: &LoadedDeck) -> BTreeMap<&str, Device<'_>> {
             },
         };
         result.insert(deck.probe_name(name), Device::Extra(extra));
+    }
+    // A bound W-line already contains its length and the per-unit-length
+    // matrices of its referenced model, including parallel scaling.
+    for line in &deck.rf.lines {
+        result.insert(deck.probe_name(&line.name), Device::Line(line));
+    }
+    for port in &deck.rf.ports {
+        result.insert(deck.probe_name(&port.name), Device::Port(port));
     }
     result
 }

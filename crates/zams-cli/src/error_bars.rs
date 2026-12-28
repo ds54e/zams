@@ -1,8 +1,8 @@
 //! Bilateral error-bars ladder for v0.35.0 T2 and the G2 shared unsettled witness.
 //!
 //! The ladder halves `reltol` and `max_step` each rung, bounded below by `1e-12 * |v|`.
-//! Verdicts are expressed with three stable status slugs that never include the
-//! Red-Team P1-7 forbidden vocabulary.
+//! Convergence is an estimate. Four endpoints alone cannot rule out exact
+//! aliasing of a resonant waveform.
 
 pub const STATUS_VERIFIED: &str = "verified";
 pub const STATUS_FAIL_VERIFIED: &str = "fail_verified";
@@ -214,29 +214,105 @@ fn floor_for(reltol_k: f64, v_last: f64, abstol: f64) -> f64 {
     raw.max(RELTOL_FLOOR_COEF * v_last.abs())
 }
 
-fn richardson(values: &[f64]) -> Option<(f64, f64)> {
-    let n = values.len();
-    if n < 3 {
+fn richardson(values: &[f64], span: f64) -> Option<(f64, f64)> {
+    let &[.., a, b, c, d] = values else {
+        return None;
+    };
+    // On a halved grid the ratio of successive differences tends to
+    // 2^(-order). Require two consistent estimates in the same direction.
+    // Near first order, slow phase drift in a ringing waveform can look
+    // deceptively regular. Very high apparent orders suggest cancellation.
+    let step = d - c;
+    let previous = c - b;
+    let ratios = [previous / (b - a), step / previous];
+    // Subtracting a common bias can round a boundary ratio either way.
+    let slack = f64::EPSILON.sqrt();
+    if !ratios
+        .iter()
+        .all(|r| (0.125 - slack..=0.4 + slack).contains(r))
+    {
         return None;
     }
-    let step = values[n - 1] - values[n - 2];
-    let previous = values[n - 2] - values[n - 3];
-    if !previous.is_finite() || previous == 0.0 {
+    let [prior, ratio] = ratios;
+    let slow = prior.max(ratio);
+    let fast = prior.min(ratio);
+    if slow > 1.25 * fast {
         return None;
     }
-    // Extrapolate only when successive corrections shrink in the same
-    // direction. A reversal can look like rapid convergence in magnitude.
-    let ratio = step / previous;
-    if !(0.0..0.5).contains(&ratio) {
-        return None;
-    }
+    // The last three readings predict every coarser difference. If the
+    // discrepancy exceeds the remaining correction, bracket the whole
+    // excursion. Differences exclude any DC offset shared by the rungs.
     let correction = step * ratio / (1.0 - ratio);
-    let extrap = values[n - 1] + correction;
-    let err = correction.abs();
+    let mut predicted = previous;
+    let mut geometric = true;
+    for pair in values[..values.len() - 2].windows(2).rev() {
+        predicted /= ratio;
+        let residual = (pair[1] - pair[0]) - predicted;
+        if !residual.is_finite() || residual.abs() > correction.abs() {
+            return None;
+        }
+        geometric &= residual == 0.;
+    }
+    let extrap = d + correction;
+    let second_order = values
+        .windows(3)
+        .all(|v| ((v[1] - v[0]) - 4. * (v[2] - v[1])).abs() <= correction.abs());
+    let err = if geometric {
+        correction.abs()
+    } else if second_order && values.len() >= 5 {
+        // Phase drift can mimic second order through h/8. Only narrow
+        // the bar once h/16 also fits the trend across the whole ladder.
+        (d - b + correction).abs()
+    } else if second_order || (ratio - 0.25).abs() <= (prior - 0.25).abs() + slack {
+        // Keep the whole excursion through the extrapolate and allow
+        // the same distance again for a reversal.
+        2. * (span + correction.abs())
+    } else {
+        return None;
+    };
     if !extrap.is_finite() || !err.is_finite() {
         return None;
     }
     Some((extrap, err))
+}
+
+fn bracket(
+    values: &[f64],
+    floor: f64,
+    coarse_floor: f64,
+    (lo, hi): (f64, f64),
+) -> (f64, f64, bool) {
+    let &[.., a, b] = values else {
+        return (values[0], values[0], false);
+    };
+    // Both final steps must agree at the finest tolerance. Earlier rungs
+    // can be less precise, but keep the full range even for a flat tail.
+    let span = hi - lo;
+    let flat_tail = (b - a).abs() <= floor
+        && (values.len() == 2 || (a - values[values.len() - 3]).abs() <= floor);
+    if flat_tail && (values.len() < 4 || span <= coarse_floor) {
+        return (lo, hi, true);
+    }
+    if let &[.., x, y, _, _] = values {
+        let previous = a - y;
+        let ratio = (b - a) / previous;
+        // A tight cluster can settle faster than the order window above,
+        // even after an early reversal. Require at least half the significant
+        // digits implied by the floor to agree across the *whole* ladder,
+        // and a final contraction of at least eightfold. Keep the entire
+        // excursion plus another full span on each side, without extrapolating.
+        if span <= floor.sqrt() * b.abs().sqrt()
+            && previous.abs() < (y - x).abs()
+            && ratio > 0.
+            && ratio <= 0.125
+        {
+            return (lo - span, hi + span, true);
+        }
+        if flat_tail || (ratio > 0. && ratio < 1.) {
+            return (lo, hi, false);
+        }
+    }
+    (a.min(b), a.max(b), false)
 }
 
 pub fn grade_bilateral(
@@ -292,19 +368,18 @@ pub fn grade_bilateral(
     let v_last = rung_values[depth - 1];
     let reltol_k = config.reltol_at(depth - 1);
     let floor = floor_for(reltol_k, v_last, config.abstol);
+    let (min, max) = rung_values
+        .iter()
+        .fold((v_last, v_last), |(lo, hi), &v| (lo.min(v), hi.max(v)));
 
-    let (lo, hi, converged, richardson_used) = if let Some((extrap, err)) = richardson(rung_values)
-    {
-        (extrap - err, extrap + err, true, true)
-    } else if depth >= 2 {
-        let a = rung_values[depth - 2];
-        let b = rung_values[depth - 1];
-        // A flat trace needs no extrapolation. Otherwise a one-sided drift
-        // can leave the limiting value outside the last two readings.
-        (a.min(b), a.max(b), (b - a).abs() <= floor, false)
-    } else {
-        (v_last, v_last, false, false)
-    };
+    let (lo, hi, converged, richardson_used) =
+        if let Some((extrap, err)) = richardson(rung_values, max - min) {
+            (extrap - err, extrap + err, true, true)
+        } else {
+            let coarse_floor = floor_for(config.reltol0, rung_values[0], config.abstol);
+            let (lo, hi, converged) = bracket(rung_values, floor, coarse_floor, (min, max));
+            (lo, hi, converged, false)
+        };
 
     let lo = lo - floor;
     let hi = hi + floor;

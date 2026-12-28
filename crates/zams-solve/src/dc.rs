@@ -1323,7 +1323,16 @@ impl Circuit {
         }
         drop(w);
         let sign = crate::sparse_lu::determinant_sign(&self.jacobians(0., x)?.0).unwrap_or(0);
-        Ok(if self.core.kvl.len().is_multiple_of(2) {
+        // Of the two line rows, only V1 - V2 = 0 adds a KVL constraint.
+        // I1 + I2 = 0 has a positive pivot, as does the replacement I1 = 0
+        // on a redundant through (see Line::dc_terms).
+        let throughs = self
+            .core
+            .tlines
+            .iter()
+            .filter(|line| !line.dc_chord)
+            .count();
+        Ok(if (self.core.kvl.len() + throughs).is_multiple_of(2) {
             sign
         } else {
             -sign

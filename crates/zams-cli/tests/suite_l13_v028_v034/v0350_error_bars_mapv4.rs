@@ -142,11 +142,14 @@ fn grade_diverged_on_infinity() {
 fn richardson_used_when_monotone_contracting() {
     // |v_k - v_{k-1}| should be < 0.5 * |v_{k-1} - v_{k-2}|.
     // 1.0, 1.1, 1.14, 1.155: diffs 0.1, 0.04, 0.015 -> 0.015 < 0.5*0.04=0.02 yes
-    let rungs = [1.0, 1.1, 1.14, 1.155];
-    let out = grade_bilateral(&rungs, &default_config(), &Limit::AtMost(2.0), false);
-    let s = out.spread.expect("spread present");
-    assert!(s.converged, "expected converged, got {s:?}");
-    assert!(s.richardson_used);
+    for dc in [0., 5., 12.] {
+        let rungs = [1.0, 1.1, 1.14, 1.155].map(|v| v + dc);
+        let out = grade_bilateral(&rungs, &default_config(), &Limit::AtMost(2.0 + dc), false);
+        assert_eq!(out.exit_code, 0, "{out:?}");
+        let s = out.spread.expect("spread present");
+        assert!(s.converged, "expected converged, got {s:?}");
+        assert!(s.richardson_used);
+    }
 }
 
 #[test]
@@ -670,6 +673,250 @@ fn sim_error_bars_pass_brackets_the_analytic_value() {
         number(metric, "value")
     });
     assert!(doc.contains(r#""kind":"error_bars""#));
+}
+
+#[test]
+fn sim_error_bars_reject_underresolved_ringing_and_bound_the_resolved_endpoint() {
+    let bench = Bench::new("ringing");
+    let ring = "Series RLC
+V1 in 0 PWL(0 0 1n 1)
+R1 in a 1.6
+L1 a out 10u
+C1 out 0 1n
+.tran 200n 14329.1755n
+.meas tran vend FIND v(out) AT=14329.1755n
+.end";
+    // Average the unit step response over the 1 ns input ramp.
+    let alpha = 1.6 / (2. * 10e-6);
+    let omega = (1.0_f64 / (10e-6 * 1e-9) - alpha * alpha).sqrt();
+    let integral = |t: f64| {
+        let (sin, cos) = (omega * t).sin_cos();
+        (-alpha * t).exp() * ((omega - alpha * alpha / omega) * sin - 2. * alpha * cos)
+            / (omega * omega + alpha * alpha)
+    };
+    let stop = 14329.1755e-9;
+    let exact = 1. - (integral(stop) - integral(stop - 1e-9)) / 1e-9;
+    assert!((exact - 0.89650009).abs() < 1e-8);
+    for dc in [0., 5., 12.] {
+        let ring = ring.replace("PWL(0 0 1n 1)", &format!("PWL(0 {dc} 1n {})", dc + 1.));
+        let exact = exact + dc;
+        // The 5 ns ladder crosses the limit on its first rung. Keep that
+        // excursion until the h/16 solve confirms the apparent order.
+        for (step, depth, op, exit) in [
+            ("200n", 4, ">=", 5),
+            ("200n", 4, "<=", 5),
+            ("5n", 4, "<=", 5),
+            ("5n", 4, ">=", 5),
+            ("5n", 5, "<=", 0),
+            ("5n", 5, ">=", 1),
+        ] {
+            let deck = ring.replace("200n", step);
+            let spec = format!("vend {op} {}", dc + 0.905);
+            let mut baseline = None;
+            for threads in ["1", "4", "8"] {
+                let mut args = vec!["--error-bars", &spec, "--threads", threads, "--json"];
+                if depth == 5 {
+                    args.extend(["--error-bars-depth", "5"]);
+                }
+                let (code, doc, err) = bench.sim(&deck, &args);
+                assert_eq!(code, exit, "{doc} {err}");
+                let bar = error_bars(&doc);
+                assert_eq!(baseline.get_or_insert_with(|| bar.to_owned()), bar);
+                assert_eq!(number(bar, "depth"), f64::from(depth));
+                if exit == 5 {
+                    assert!(bar.contains(r#""status":"inconclusive_spread""#));
+                }
+                if step == "200n" {
+                    assert!(bar.contains(r#""converged":false,"depth":4"#));
+                } else {
+                    assert!(bar.contains(r#""estimator":"richardson","converged":true"#));
+                    assert!(
+                        number(bar, "lo") <= exact && exact <= number(bar, "hi"),
+                        "{bar}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn richardson_needs_consistent_orders_and_more_than_one_small_change() {
+    for values in [
+        [1.5, 1., 1.25, 1.3125],    // reversal
+        [0., 1., 1.375, 1.46875],   // order change
+        [0., 1., 1.25, 1.25],       // isolated plateau
+        [0., 1., 1.25, 1.25000001], // cancellation
+    ] {
+        let out = grade_bilateral(&values, &default_config(), &Limit::AtMost(2.), false);
+        assert_eq!(out.exit_code, 5, "{values:?}");
+        assert!(!out.spread.unwrap().converged);
+    }
+}
+
+#[test]
+fn near_quadratic_ratios_can_still_hide_a_phase_error() {
+    // Sampled series RLC endpoint with a 42.928 ps ramp at 675.728 ns.
+    // Ratios of 0.244 and 0.251 agree closely, but the analytic endpoint
+    // lies on the opposite side of the final sample from the extrapolate.
+    let rungs = [
+        0.9877542073535204,
+        0.9847100937935757,
+        0.9839672698585183,
+        0.9837804926204043,
+    ];
+    let exact = 0.9846023183464693;
+    let result = grade_bilateral(&rungs, &default_config(), &Limit::AtMost(0.9842), false);
+    assert_eq!(result.exit_code, 5);
+    let spread = result.spread.unwrap();
+    assert!(spread.lo <= exact && exact <= spread.hi);
+}
+
+#[test]
+fn consistent_ratios_with_a_large_lc_excursion_are_inconclusive() {
+    // Lossless series LC step response at ωT ≈ 428.630, starting at ωh ≈ 1.0016.
+    // The true endpoint is 0.80417, well above the apparent limit near 0.31.
+    // Even a floor covering both final differences must not mask this span.
+    let loose = LadderConfig {
+        abstol: 0.11,
+        ..default_config()
+    };
+    for (rungs, threshold) in [
+        ([0.96802, 0.44206, 0.33633, 0.31421], 0.5),
+        ([5.96802, 5.44206, 5.33633, 5.31421], 5.5),
+        ([12.96802, 12.44206, 12.33633, 12.31421], 12.5),
+    ] {
+        for cfg in [default_config(), loose] {
+            for limit in [Limit::AtMost(threshold), Limit::AtLeast(threshold)] {
+                let out = grade_bilateral(&rungs, &cfg, &limit, false);
+                assert_eq!(out.exit_code, 5, "{limit:?} {out:?}");
+                assert_eq!(out.reason_code, "LADDER_NOT_CONVERGED");
+                assert_eq!(out.status, Some(ErrorBarStatus::InconclusiveSpread));
+                let spread = out.spread.unwrap();
+                assert!(!spread.richardson_used && !spread.converged);
+                assert!(spread.lo <= rungs[3] && spread.hi >= rungs[0], "{spread:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn aliased_lc_step_can_mimic_second_order_at_every_refinement() {
+    // Lossless LC step after 457 coarse steps at ωh = 0.979157. Both
+    // ratios are near 1/4, yet the true endpoint is about 0.799171 V.
+    let exact = 1. - (457. * 0.979157_f64).cos();
+    for dc in [0., 5., 12.] {
+        let rungs = [0.861415, 0.441193, 0.337012, 0.311393].map(|v| v + dc);
+        for limit in [Limit::AtMost(dc + 0.5), Limit::AtLeast(dc + 0.5)] {
+            let out = grade_bilateral(&rungs, &default_config(), &limit, false);
+            assert_eq!(out.exit_code, 5, "{limit:?} {out:?}");
+            assert_eq!(out.status, Some(ErrorBarStatus::InconclusiveSpread));
+            let spread = out.spread.unwrap();
+            assert!(
+                spread.lo <= exact + dc && exact + dc <= spread.hi,
+                "{spread:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn flat_tail_keeps_the_coarse_excursion_in_the_bracket() {
+    // The final two changes fit the fine floor (1.5 µV), and the whole
+    // ladder fits the coarse floor (12 µV). Only the first rung crosses.
+    let rungs = [12.000010, 12.000001, 12., 12.];
+    for limit in [Limit::AtMost(12.000005), Limit::AtLeast(12.000005)] {
+        let out = grade_bilateral(&rungs, &default_config(), &limit, false);
+        assert_eq!(out.exit_code, 5, "{out:?}");
+        let spread = out.spread.unwrap();
+        assert!(spread.converged && !spread.richardson_used);
+        assert!(spread.lo <= rungs[3] && spread.hi >= rungs[0]);
+    }
+}
+
+#[test]
+fn rapidly_contracting_cluster_can_settle_below_the_fine_floor() {
+    let rungs = [12.0001, 12.000001, 12.0000001, 12.];
+    let out = grade_bilateral(&rungs, &default_config(), &Limit::AtMost(12.001), false);
+    assert_eq!(out.exit_code, 0, "{out:?}");
+    let spread = out.spread.unwrap();
+    assert!(spread.converged && !spread.richardson_used);
+    assert!(spread.lo <= rungs[3] && spread.hi >= rungs[0]);
+}
+
+#[test]
+fn richardson_checks_the_excursion_before_the_last_four_rungs() {
+    // The last four readings alone follow an exact quadratic error law.
+    let cfg = LadderConfig {
+        depth: 5,
+        ..default_config()
+    };
+    let rungs = [-2., -1., -1.0625, -1.078125, -1.08203125];
+    let out = grade_bilateral(&rungs, &cfg, &Limit::AtMost(0.), false);
+    assert_eq!(out.exit_code, 5, "{out:?}");
+    assert!(!out.spread.unwrap().richardson_used);
+}
+
+#[test]
+fn high_q_stop_time_sweep_bounds_converged_trapezoidal_endpoints() {
+    use zams_solve::Complex64;
+
+    // Normalize the damped angular frequency to one. For a series RLC step
+    // the decaying mode has pole p = -α + i and initial coefficient 1 - iα.
+    // Trapezoidal integration advances it by (1 + ph/2) / (1 - ph/2).
+    for (alpha, h) in [(0., 2.), (0., 1.0016), (0.001, 1.), (0.001, 0.05)] {
+        let cfg = LadderConfig {
+            max_step0: h,
+            ..default_config()
+        };
+        let advance = |dt: f64| {
+            let one = Complex64::new(1., 0.);
+            let half = Complex64::new(-alpha, 1.) * (dt * 0.5);
+            (one + half) / (one - half)
+        };
+        let mut mode = [Complex64::new(1., -alpha); 4];
+        let mut steps = [0.; 4];
+        let offsets = [0., 5., 12.];
+        let mut verified = [0; 3];
+        for i in 200..=50_000 {
+            let t = f64::from(i) * 0.01;
+            // Keep each grid fixed. Shorten only the step landing on t.
+            let rungs: [f64; 4] = std::array::from_fn(|k| {
+                let dt = cfg.max_step_at(k);
+                while (steps[k] + 1.) * dt <= t {
+                    mode[k] = mode[k] * advance(dt);
+                    steps[k] += 1.;
+                }
+                1. - (mode[k] * advance(t - steps[k] * dt)).re
+            });
+            let exact = 1. - (-alpha * t).exp() * (t.cos() + alpha * t.sin());
+            for (dc, count) in offsets.into_iter().zip(&mut verified) {
+                let rungs = rungs.map(|v| v + dc);
+                let exact = exact + dc;
+                let threshold = 1. + dc;
+                for (limit, miss) in [
+                    (Limit::AtMost(threshold), exact > threshold),
+                    (Limit::AtLeast(threshold), exact < threshold),
+                ] {
+                    let out = grade_bilateral(&rungs, &cfg, &limit, false);
+                    let spread = out.spread.unwrap();
+                    if spread.converged {
+                        assert!(
+                            spread.lo <= exact && exact <= spread.hi,
+                            "α={alpha} h={h} t={t} dc={dc} exact={exact} {rungs:?} {spread:?}"
+                        );
+                    }
+                    if out.exit_code != 5 {
+                        assert_eq!(out.exit_code, i32::from(miss), "{out:?}");
+                        *count += 1;
+                    }
+                }
+            }
+        }
+        for (dc, count) in offsets.into_iter().zip(verified) {
+            assert!(count > 0, "α={alpha} h={h} dc={dc}");
+        }
+    }
 }
 
 #[test]

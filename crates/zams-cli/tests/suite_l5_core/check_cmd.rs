@@ -792,6 +792,69 @@ fn stat_scope_reports_shared_process_and_independent_mismatch() {
 }
 
 #[test]
+fn stat_scope_tracks_bound_w_line_parameters_and_ports() {
+    let dir = Fixture::new();
+    let model = ".model wire W MODELTYPE=RLGC N=1 Lo=50n Co=20p";
+    let line = "W1 N=1 a 0 b 0 RLGCMODEL=wire L=1";
+    for (device, cards) in [
+        ("w1", format!("{model}\n{line}").replace("L=1", "L={d}")),
+        ("w1", format!("{model}\n{line}").replace("20p", "{20p*d}")),
+        ("p1", "P1 a 0 port=1 z0={50*d}".into()),
+        ("p1", "P1 a 0 port=1 z0=50 dc={d}".into()),
+    ] {
+        dir.write(
+            "rf.sp",
+            &format!("rf\n.param d=agauss(1,.01,1)\n{cards}\n.end\n"),
+        );
+        let report = json::parse(&dir.check(&["scope", "rf.sp", "--json"], 0));
+        assert_eq!(report["checks"].array()[0]["object"].string(), device);
+    }
+    let unused = ".model other W MODELTYPE=RLGC N=1 Lo=50n Co={20p*d}";
+    dir.write(
+        "unused.sp",
+        &format!("rf\n.param d=agauss(1,.01,1)\n{model}\n{unused}\n{line}\n.end\n"),
+    );
+    assert!(dir
+        .check(&["scope", "unused.sp"], 1)
+        .contains("unused or shadowed"));
+}
+
+#[test]
+fn stat_scope_checks_w_line_siblings_even_with_another_live_use() {
+    let dir = Fixture::new();
+    let pair = "pair
+.model wire W MODELTYPE=RLGC N=1 Lo=50n Co=20p
+.subckt cell a b params: d=agauss(1,.01,1)
+W1 N=1 a 0 b 0 RLGCMODEL=wire L={d}
+.ends
+xa x y cell
+xb m n cell
+.end
+";
+    dir.write("pair.sp", pair);
+    let doc = json::parse(&dir.check(&["scope", "pair.sp", "--json"], 0));
+    assert_eq!(doc["summary"]["stat_scope"]["active_sites"].number(), 2.);
+    assert_eq!(doc["checks"].array().len(), 2);
+    for (check, name) in doc["checks"].array().iter().zip(["xa.w1", "xb.w1"]) {
+        assert_eq!(check["kind"].string(), "mismatch");
+        assert_eq!(check["object"].string(), name);
+    }
+    let partial = pair
+        .replace(" params: d=agauss(1,.01,1)", "")
+        .replace(
+            ".subckt",
+            ".param d=agauss(1,.01,1)\nRcheck z 0 {1k*d}\n.subckt",
+        )
+        .replace("xb m n cell", "xb m n cell d=1");
+    dir.write("partial.sp", &partial);
+    let msg = dir.check(&["scope", "partial.sp"], 1);
+    assert!(
+        msg.contains("process draw reaches xa.w1 but is shadowed at xb.w1"),
+        "{msg}"
+    );
+}
+
+#[test]
 fn stat_scope_ignores_sign_changes_on_a_zeroed_draw() {
     let dir = Fixture::new();
     dir.write(
