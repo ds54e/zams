@@ -73,7 +73,7 @@ impl OsdiArena {
         let model = self.model();
         model.name.eq_ignore_ascii_case("bsim4_ecl")
             || (model.name.eq_ignore_ascii_case("bsim4va")
-                && (self.lib.explicit_residuals || model.params.contains_key("corl_d")))
+                && (self.lib.explicit_residuals || model.outputs.contains_key("corl_d")))
     }
 
     pub(super) fn drain_gate(&mut self) -> Result<Option<crate::DrainGate>> {
@@ -240,11 +240,7 @@ impl OsdiArena {
         self.model().name.eq_ignore_ascii_case("bsim4va")
             && self.model().terminals == 4
             && self.node_names() == NODES
-            && !self
-                .model()
-                .params
-                .values()
-                .any(|p| p.flags & PARA_KIND_MASK == PARA_KIND_OPVAR)
+            && self.model().outputs.is_empty()
     }
 }
 

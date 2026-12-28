@@ -1440,10 +1440,7 @@ impl InstanceBuilder {
         } else if scope == ParamScope::Model
             && name.eq_ignore_ascii_case("level")
             && value == 103.6
-            && matches!(
-                self.0.model().name.as_str(),
-                "PSP103VA" | "PSP103TVA" | "PSPNQS103VA"
-            )
+            && crate::mos::is_psp103(&self.0.model().name)
         {
             // SG13G2 cards use the PSP release number. The descriptor's
             // integer LEVEL denotes the model family, as in the SPICE router.
@@ -1581,6 +1578,32 @@ impl InstanceBuilder {
     }
     pub fn get_string_param(&mut self, scope: ParamScope, name: &str) -> Result<String> {
         self.0.get_string_param(scope, name)
+    }
+
+    // A required parameter can make the synthetic card fail setup, abort
+    // evaluation or divide by zero. No certificate is issued on failure.
+    // Keep rejecting ABI, derivative, conservation and noise defects here.
+    pub(crate) fn probe_defaults(
+        mut self,
+        terminals: &[u32],
+        cache: &QualificationCache,
+    ) -> Result<()> {
+        self.0.probing = true;
+        let first = terminals.len() as u32;
+        let probe = if cache.disk_enabled() {
+            self.setup_cached(300.15, terminals, first, 300.15, 1e-12, cache)
+        } else {
+            self.setup(300.15, terminals, first)
+        };
+        match probe {
+            Ok(_)
+            | Err(
+                OsdiError::SetupFailed { .. }
+                | OsdiError::EvalFailed { .. }
+                | OsdiError::NonFiniteStamp { .. },
+            ) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Connected terminals are in descriptor order. Pass GROUND for a grounded
@@ -1734,7 +1757,7 @@ impl InstanceBuilder {
                                 (*out).flags = INIT_HIDDEN_STATE;
                             }
                             (m.setup_instance)(
-                                ptr::null_mut(),
+                                a.callback_handle(),
                                 inst,
                                 model,
                                 temperature,
@@ -1890,7 +1913,7 @@ impl OsdiArena {
                 // SAFETY: The builder owns this model exclusively. Both parameter and status
                 // records live through the synchronous callback.
                 setup_status("model", 0, |out| unsafe {
-                    (self.model().setup_model)(ptr::null_mut(), model, paras, out)
+                    (self.model().setup_model)(self.callback_handle(), model, paras, out)
                 })
             },
         )?;
@@ -1913,6 +1936,21 @@ impl OsdiArena {
     fn full_report(&mut self) -> Result<PurityReport> {
         self.qualify()?;
         PurityReport::probe(self, 1e-9)
+    }
+
+    fn nonfinite_stamp(&self, reason: impl Into<String>) -> OsdiError {
+        OsdiError::NonFiniteStamp {
+            model: self.model().name.clone(),
+            reason: reason.into(),
+        }
+    }
+
+    fn callback_handle(&self) -> Data {
+        if self.probing {
+            crate::limiter::probe_handle()
+        } else {
+            ptr::null_mut()
+        }
     }
 
     pub(crate) fn with_probe<T>(
@@ -2261,10 +2299,7 @@ impl OsdiArena {
             return Err(OsdiError::UnknownParam(name.into()));
         };
         let kind = p.flags & PARA_KIND_MASK;
-        if kind == PARA_KIND_OPVAR
-            || (kind == PARA_KIND_MODEL && scope == ParamScope::Instance)
-            || p.len != 0
-        {
+        if (kind == PARA_KIND_MODEL && scope == ParamScope::Instance) || p.len != 0 {
             return Err(OsdiError::UnsupportedFeature(format!(
                 "scope or scalar type for {name}"
             )));
@@ -2335,12 +2370,14 @@ impl OsdiArena {
             return self.bsim4_opvars(&v, 0., [name])?[0]
                 .ok_or_else(|| OsdiError::UnknownParam(name.into()));
         }
-        let p = *self
-            .model()
-            .params
-            .get(&name.to_ascii_lowercase())
-            .ok_or_else(|| OsdiError::UnknownParam(name.into()))?;
-        if p.flags & PARA_KIND_MASK != PARA_KIND_OPVAR || p.len != 0 {
+        let key = name.to_ascii_lowercase();
+        let Some(&p) = self.model().outputs.get(&key) else {
+            if self.model().psp_pins {
+                return self.psp_pin_current(&key);
+            }
+            return Err(OsdiError::UnknownParam(name.into()));
+        };
+        if p.len != 0 {
             return Err(OsdiError::UnsupportedFeature(format!(
                 "expected scalar opvar {name}"
             )));
@@ -2369,18 +2406,20 @@ impl OsdiArena {
         v: &[f64],
         names: [&str; N],
     ) -> Result<[Option<f64>; N]> {
-        self.opvars_at(v, 0., names)
+        self.read_opvars(v, None, names, true)
     }
 
     /// Instantaneous operating-point outputs at a frozen bias and sample time.
     /// Keep static evaluation semantics and restore the device after the read.
+    /// PSP103 pin saves follow the model polarity convention. Use `dc_opvars`
+    /// for signed physical pin currents from the DC stamp.
     pub fn opvars_at<const N: usize>(
         &mut self,
         v: &[f64],
         time: f64,
         names: [&str; N],
     ) -> Result<[Option<f64>; N]> {
-        self.read_opvars(v, time, names, true)
+        self.read_opvars(v, Some(time), names, true)
     }
 
     /// The inspector treats unavailable and non-finite scalar outputs alike.
@@ -2390,31 +2429,30 @@ impl OsdiArena {
         v: &[f64],
         names: [&str; N],
     ) -> Result<[Option<f64>; N]> {
-        self.read_opvars(v, 0., names, false)
+        self.read_opvars(v, None, names, false)
     }
 
     fn read_opvars<const N: usize>(
         &mut self,
         v: &[f64],
-        time: f64,
+        print_time: Option<f64>,
         names: [&str; N],
         strict: bool,
     ) -> Result<[Option<f64>; N]> {
+        let time = print_time.unwrap_or(0.);
         if self.bsim4_without_outputs() {
             return self.bsim4_opvars(v, time, names);
         }
         if opvars::vbic_layout(&self.model().name, self.node_names()) {
             return self.vbic_opvars(v, time, names);
         }
-        let pins = ["id", "ig", "is", "ib"];
-        let currents = if names.iter().any(|name| {
-            pins.contains(name)
-                && !self
-                    .model()
-                    .params
-                    .get(*name)
-                    .is_some_and(|p| p.flags & PARA_KIND_MASK == PARA_KIND_OPVAR)
-        }) && self.lib.mos_roles(&self.model().name).is_ok()
+        let pins = crate::mos::PIN_CURRENTS;
+        let psp = print_time.is_some() && self.model().psp_pins;
+        let currents = if !psp
+            && names
+                .iter()
+                .any(|name| pins.contains(name) && !self.model().outputs.contains_key(*name))
+            && self.lib.mos_roles(&self.model().name).is_ok()
         {
             Some(self.mos_currents(v, time)?)
         } else {
@@ -2425,11 +2463,8 @@ impl OsdiArena {
             self.eval(v, time, ANALYSIS_DC | ANALYSIS_STATIC)?;
             let mut values = [None; N];
             for (dst, name) in values.iter_mut().zip(names) {
-                if self
-                    .model()
-                    .params
-                    .get(&name.to_ascii_lowercase())
-                    .is_some_and(|p| p.flags & PARA_KIND_MASK == PARA_KIND_OPVAR)
+                let key = name.to_ascii_lowercase();
+                if self.model().outputs.contains_key(&key) || (psp && pins.contains(&key.as_str()))
                 {
                     let value = self.get_opvar(name)?;
                     if value.is_finite() {
@@ -4484,12 +4519,12 @@ impl OsdiArena {
                         },
                         dt,
                     };
-                    let handle = if self.probing {
-                        crate::limiter::probe_handle()
-                    } else {
-                        ptr::null_mut()
-                    };
-                    (m.eval)(handle, inst, model, (&raw mut info).cast::<OsdiSimInfo>())
+                    (m.eval)(
+                        self.callback_handle(),
+                        inst,
+                        model,
+                        (&raw mut info).cast::<OsdiSimInfo>(),
+                    )
                 },
             );
             Self::check_return(ret)?;
@@ -5068,6 +5103,59 @@ mod setup_tests {
         static LIB: OnceLock<Arc<OsdiLibrary>> = OnceLock::new();
         let lib = LIB.get_or_init(|| setup_fixture(&[]).unwrap());
         lib.instance("resistor").unwrap()
+    }
+
+    #[test]
+    fn required_parameters_are_checked_on_the_configured_card() -> Result<()> {
+        let lib = setup_fixture(&["-DVERSION_04", "-DREQUIRED_R"])?;
+        let cache = QualificationCache::default();
+        let setup =
+            |b: InstanceBuilder| b.setup_cached(300.15, &[0, GROUND], 1, 300.15, 1e-12, &cache);
+        assert!(matches!(
+            setup(lib.instance("resistor")?),
+            Err(OsdiError::SetupFailed {
+                stage: "instance",
+                ..
+            })
+        ));
+        assert!(matches!(
+            setup(lib.instance("unguarded")?),
+            Err(OsdiError::NonFiniteStamp { .. })
+        ));
+        assert_eq!(cache.report_count(), 0);
+        for name in ["good", "resistor", "unguarded"] {
+            let mut b = lib.instance(name)?;
+            if name != "good" {
+                b.set_param_numeric(ParamScope::Model, "r", 1000.)?;
+            }
+            assert_eq!(setup(b)?.eval(&[1.], 0., ANALYSIS_DC)?.f, [0.001]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn case_folded_opvars_and_inputs_keep_independent_aliases() -> Result<()> {
+        use ParamScope::*;
+        let lib = setup_fixture(&["-DCASE_COLLISION", "-DSIGMA_PROBE"])?;
+        assert_eq!(lib.model_info().next().unwrap().opvars[0].name, "r");
+        assert_eq!(lib.parameter_scope("resistor", "r"), Some(Model));
+        assert_eq!(lib.parameter_id("resistor", "Resistance"), Some(1));
+        assert_eq!(lib.parameter_scope("resistor", "SIGMA"), Some(Instance));
+        let mut b = lib.instance("resistor")?;
+        b.set_param_numeric(Model, "R", 500.)?;
+        b.set_real_param(Instance, "sigma", 7.)?;
+        assert!(b.set_real_param(Instance, "r", 1.).is_err());
+        assert!(b.set_real_param(Model, "amps", 1.).is_err());
+        let mut a = b.setup(300.15, &[0, GROUND], 1)?;
+        assert_eq!(a.get_real_param(Model, "resistance")?, 500.);
+        assert_eq!(a.get_real_param(Instance, "SIGMA")?, 7.);
+        assert_eq!(a.eval(&[1.], 0., ANALYSIS_DC)?.f, [0.002]);
+        assert_eq!(a.get_opvar("r")?, 0.002);
+        assert_eq!(
+            a.dc_opvars(&[2.], ["R", "resistance", "sigma", "amps"])?,
+            [Some(0.004); 4]
+        );
+        Ok(())
     }
 
     #[test]

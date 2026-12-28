@@ -22,12 +22,18 @@ static void report_errors(const char *label, OsdiInitInfo *out) {
 
 static void model_errors(void *h, void *m, OsdiSimParas *p, OsdiInitInfo *out) {
     setup_model(h, m, p, out);
+#ifdef REQUIRED_R
+    if (!((Model *)m)->r_given) ((Model *)m)->r = 0.;
+#endif
     report_errors(((Model *)m)->label, out);
 }
 
 static void instance_errors(void *h, void *i, void *m, double temp, uint32_t nt,
                             OsdiSimParas *p, OsdiInitInfo *out) {
     setup_instance(h, i, m, temp, nt, p, out);
+#ifdef REQUIRED_R
+    if (!((Model *)m)->r_given) out->flags = EVAL_RET_FLAG_FATAL;
+#endif
     Instance *inst = i;
     inst->collapsed = !strcmp(inst->label, "short");
     report_errors(inst->label, out);
@@ -35,7 +41,7 @@ static void instance_errors(void *h, void *i, void *m, double temp, uint32_t nt,
 
 MOCK_EXPORT uint32_t OSDI_VERSION_MAJOR = 0, OSDI_VERSION_MINOR = OSDI_VERSION_MINOR_CURR;
 MOCK_EXPORT uint32_t OSDI_DESCRIPTOR_SIZE = sizeof(OsdiDescriptor), OSDI_NUM_DESCRIPTORS = 1;
-MOCK_EXPORT OsdiDescriptor OSDI_DESCRIPTORS[1];
+MOCK_EXPORT OsdiDescriptor OSDI_DESCRIPTORS[3];
 
 MOCK_INIT(descriptor_init) {
     OSDI_DESCRIPTORS[0] = make_descriptor();
@@ -46,4 +52,18 @@ MOCK_INIT(descriptor_init) {
 #endif
     OSDI_DESCRIPTORS[0].setup_model = model_errors;
     OSDI_DESCRIPTORS[0].setup_instance = instance_errors;
+#ifdef REQUIRED_R
+    // Same zero default without the guard, then an independent usable model.
+    OSDI_NUM_DESCRIPTORS = 3;
+    OSDI_DESCRIPTORS[1] = OSDI_DESCRIPTORS[0];
+    OSDI_DESCRIPTORS[1].name = "unguarded";
+    OSDI_DESCRIPTORS[1].setup_instance = setup_instance;
+    OSDI_DESCRIPTORS[2] = make_descriptor();
+    OSDI_DESCRIPTORS[2].name = "good";
+#endif
+#ifdef CASE_COLLISION
+    static char *names[] = {"r", "Resistance", "SIGMA", "amps"};
+    params[3].name = names;
+    params[3].num_alias = 3;
+#endif
 }

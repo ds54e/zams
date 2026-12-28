@@ -474,7 +474,7 @@ impl OsdiArena {
         let mut columns = vec![Vec::new(); n];
         for ((&(r, c), &g), &cap) in out.scatter.jacobian.iter().zip(out.jr).zip(out.jq) {
             if !g.is_finite() || !cap.is_finite() {
-                return Err(invalid(format!("nonfinite Jacobian slot ({r}, {c})")));
+                return Err(self.nonfinite_stamp(format!("nonfinite Jacobian slot ({r}, {c})")));
             }
             if c != GROUND {
                 columns[c as usize].push((row_of(r), [g, cap]));
@@ -493,7 +493,7 @@ impl OsdiArena {
         let noise_rhs = self.noise_rhs_columns(analysis & ANALYSIS_STATIC == 0);
         let nominal = [false, true].map(|reactive| self.residual_with_ground(reactive).to_vec());
         if nominal.iter().flatten().any(|v| !v.is_finite()) {
-            return Err(invalid("nonfinite residual at qualification bias"));
+            return Err(self.nonfinite_stamp("nonfinite residual at qualification bias"));
         }
         self.check_total_charge(charge_rows)?;
         let mut trial = bias.to_vec();

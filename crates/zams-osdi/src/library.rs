@@ -371,7 +371,7 @@ impl std::fmt::Display for AbiVersion {
     }
 }
 
-/// One declared output, independent of aliases and of any particular bias.
+/// One operating-point output, independent of any particular bias.
 #[derive(Debug)]
 pub struct OpvarInfo {
     pub name: String,
@@ -430,6 +430,8 @@ pub(crate) struct Model {
     pub jac: Vec<OsdiJacobianEntry>,
     pub pairs: Vec<OsdiNodePair>,
     pub params: HashMap<String, Parameter>,
+    pub outputs: HashMap<String, Parameter>,
+    pub psp_pins: bool,
     opvars: Vec<OpvarInfo>,
     unsupported_extensions: Vec<&'static str>,
     pub strings: Vec<Parameter>,
@@ -847,9 +849,9 @@ impl OsdiLibrary {
         self.sha256() == Some(PSP103_SHA256) && descriptor.eq_ignore_ascii_case("PSP103VA")
     }
 
-    /// Load native code, validate its metadata and qualify every default model at
-    /// 300.15 K with distinct terminals. Configured instances can run full
-    /// qualification or use a post-setup qualification cache.
+    /// Load native code, validate its metadata and probe default models at
+    /// 300.15 K with distinct terminals. A model may require card settings
+    /// before it can run. Configured instances must pass qualification.
     /// On Linux, loading a new image from a canonical path requires readable
     /// `/proc/self/maps` to verify that its mapping matches the hashed file.
     /// The paired Linux BSIM4 build selects its digest-bound v3 companion
@@ -1215,18 +1217,7 @@ impl OsdiLibrary {
                 };
                 let terminals: Vec<_> = (0..count as u32).collect();
                 let builder = InstanceBuilder::allocate(&library, &[id])?.pop().unwrap();
-                if cache.disk_enabled() {
-                    builder.setup_cached(
-                        300.15,
-                        &terminals,
-                        terminals.len() as u32,
-                        300.15,
-                        1e-12,
-                        &cache,
-                    )?;
-                } else {
-                    builder.setup(300.15, &terminals, terminals.len() as u32)?;
-                }
+                builder.probe_defaults(&terminals, &cache)?;
             }
             if let Some(entry) = &mut entry {
                 entry.resident = Arc::downgrade(library.digest.as_ref().unwrap());
@@ -1643,6 +1634,7 @@ impl Model {
                 .checked_add(d.num_opvars)
                 .ok_or_else(|| invalid("parameter count overflow"))?;
             let mut params = HashMap::new();
+            let mut outputs = HashMap::new();
             let mut opvars = Vec::new();
             let mut strings = Vec::new();
             let mut non_real_instance_params = Vec::new();
@@ -1677,8 +1669,14 @@ impl Model {
                 )?;
                 for (alias, n) in names.iter().enumerate() {
                     let key = name(*n)?;
-                    params.insert(key.to_ascii_lowercase(), par);
-                    if alias == 0 && p.flags & PARA_KIND_MASK == PARA_KIND_OPVAR {
+                    // SPICE folds case, so a Verilog-A input R and output r
+                    // need independent lookups, including their aliases.
+                    if p.flags & PARA_KIND_MASK != PARA_KIND_OPVAR {
+                        params.insert(key.to_ascii_lowercase(), par);
+                        continue;
+                    }
+                    outputs.insert(key.to_ascii_lowercase(), par);
+                    if alias == 0 {
                         // Missing or invalid optional text must not disqualify a model.
                         let text = |ptr| name(ptr).ok().filter(|s| !s.trim().is_empty());
                         opvars.push(OpvarInfo {
@@ -1687,6 +1685,25 @@ impl Model {
                             description: text(p.description),
                         });
                     }
+                }
+            }
+            // Publish distinct pin names so a saved terminal current and a
+            // native per-copy output can be requested in the same sample.
+            let psp_pins = crate::mos::is_psp103(&model_name)
+                && params.contains_key("$mfactor")
+                && ["sdint", "ide", "ige", "ise", "ibe"]
+                    .iter()
+                    .all(|&name| outputs.contains_key(name))
+                && crate::mos::PIN_CURRENTS
+                    .iter()
+                    .all(|&name| !outputs.contains_key(name));
+            if psp_pins {
+                for name in crate::mos::PIN_CURRENTS {
+                    opvars.push(OpvarInfo {
+                        name: name.into(),
+                        units: Some("A".into()),
+                        description: Some("PSP103 terminal current including multiplicity".into()),
+                    });
                 }
             }
             if crate::arena::opvars::vbic_layout(&model_name, &nodes) {
@@ -1719,6 +1736,8 @@ impl Model {
                 jac,
                 pairs,
                 params,
+                outputs,
+                psp_pins,
                 opvars,
                 unsupported_extensions: Vec::new(),
                 strings,

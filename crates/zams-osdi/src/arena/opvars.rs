@@ -60,6 +60,28 @@ impl OsdiArena {
         result
     }
 
+    // PSP reports active-channel order and already includes its own MULT.
+    // Only the simulator multiplier is missing from each pin output.
+    pub(super) fn psp_pin_current(&mut self, pin: &str) -> Result<f64> {
+        let native = match pin {
+            "ig" => "ige",
+            "ib" => "ibe",
+            "id" | "is" => {
+                let sdint = self.get_opvar("sdint")?;
+                if !sdint.is_finite() {
+                    return Err(invalid("non-finite opvar sdint"));
+                }
+                match (pin, sdint < 0.) {
+                    ("id", false) | ("is", true) => "ide",
+                    _ => "ise",
+                }
+            }
+            _ => return Err(OsdiError::UnknownParam(pin.into())),
+        };
+        let copies = self.get_real_param(ParamScope::Instance, "$mfactor")?;
+        Ok(self.get_opvar(native)? * copies)
+    }
+
     pub(super) fn mos_currents(&mut self, bias: &[f64], time: f64) -> Result<[f64; 4]> {
         let roles = self.lib.mos_roles(&self.model().name)?;
         self.separate_pins(bias, |a, v| {

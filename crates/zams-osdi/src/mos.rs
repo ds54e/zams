@@ -16,6 +16,8 @@ pub const BSIM3_DESCRIPTORS: &[&str] = &[
     BSIM3V32,
 ];
 
+pub(crate) const PIN_CURRENTS: [&str; 4] = ["id", "ig", "is", "ib"];
+
 pub fn is_bsim3(name: &str) -> bool {
     BSIM3_DESCRIPTORS
         .iter()
@@ -24,6 +26,12 @@ pub fn is_bsim3(name: &str) -> bool {
 
 pub fn is_bsim4(name: &str) -> bool {
     ["bsim4", "bsim4va", "bsim4_ecl"]
+        .iter()
+        .any(|s| name.eq_ignore_ascii_case(s))
+}
+
+pub fn is_psp103(name: &str) -> bool {
+    ["PSP103VA", "PSP103TVA", "PSPNQS103VA"]
         .iter()
         .any(|s| name.eq_ignore_ascii_case(s))
 }

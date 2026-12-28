@@ -21,6 +21,10 @@ pub enum OsdiError {
         model: String,
         reason: String,
     },
+    NonFiniteStamp {
+        model: String,
+        reason: String,
+    },
     UnknownModel(String),
     UnknownParam(String),
     InvalidIntegerParam {

@@ -2611,10 +2611,11 @@ impl Circuit {
         x: &[f64],
         names: [&str; N],
     ) -> Result<[Option<f64>; N]> {
-        self.opvars_at(instance, x, 0., names)
+        self.read_opvars(instance, x, None, names, true)
     }
 
     /// Sample instantaneous operating-point outputs at the supplied print time.
+    /// PSP103 pin saves include all copies and follow the model polarity convention.
     pub fn opvars_at<const N: usize>(
         &self,
         instance: usize,
@@ -2622,7 +2623,7 @@ impl Circuit {
         time: f64,
         names: [&str; N],
     ) -> Result<[Option<f64>; N]> {
-        self.read_opvars(instance, x, time, names, true)
+        self.read_opvars(instance, x, Some(time), names, true)
     }
 
     /// Like dc_opvars, with nulls for non-finite optional scalar outputs.
@@ -2632,14 +2633,14 @@ impl Circuit {
         x: &[f64],
         names: [&str; N],
     ) -> Result<[Option<f64>; N]> {
-        self.read_opvars(instance, x, 0., names, false)
+        self.read_opvars(instance, x, None, names, false)
     }
 
     fn read_opvars<const N: usize>(
         &self,
         instance: usize,
         x: &[f64],
-        time: f64,
+        print_time: Option<f64>,
         names: [&str; N],
         strict: bool,
     ) -> Result<[Option<f64>; N]> {
@@ -2662,8 +2663,10 @@ impl Circuit {
             .iter()
             .map(|&row| x[row as usize])
             .collect();
-        if strict {
+        if let Some(time) = print_time {
             arena.opvars_at(&local, time, names)
+        } else if strict {
+            arena.dc_opvars(&local, names)
         } else {
             arena.info_opvars(&local, names)
         }
@@ -2676,12 +2679,6 @@ impl Circuit {
             .get(instance)
             .map(|(recipe, _)| recipe.model.as_ref())
             .ok_or_else(|| error("unknown OSDI instance index"))
-    }
-
-    fn psp103(model: &str) -> bool {
-        ["PSP103VA", "PSP103TVA", "PSPNQS103VA"]
-            .iter()
-            .any(|name| model.eq_ignore_ascii_case(name))
     }
 
     // Read the configured scalar so aliases and inherited X multipliers
@@ -2714,7 +2711,7 @@ impl Circuit {
     pub fn osdi_width_multiplier(&self, instance: usize) -> Result<f64> {
         let model = self.op_model(instance)?;
         let m = self.instance_factor(instance, "$mfactor")?;
-        if Self::psp103(model) {
+        if zams_osdi::mos::is_psp103(model) {
             Ok(m * self.instance_factor(instance, "mult")?)
         } else if m == 0. && model.eq_ignore_ascii_case("bsim4_ecl") {
             // Berkeley leaves an unspecified M input slot at zero. Explicit
@@ -2729,7 +2726,7 @@ impl Circuit {
     /// VBIC already include them, as do terminal currents and AC stamps.
     pub fn osdi_opvar_scale(&self, instance: usize) -> Result<f64> {
         let model = self.op_model(instance)?;
-        if Self::psp103(model)
+        if zams_osdi::mos::is_psp103(model)
             || ["bsimbulk", "bsimcmg_va", "bsimsoi_va", "bjt505_va"]
                 .iter()
                 .any(|name| model.eq_ignore_ascii_case(name))
@@ -2745,7 +2742,7 @@ impl Circuit {
     /// Other models use their native region code. With |Id| <= abstol the
     /// gm/|Id| ratio is unresolved.
     pub fn mos_operating_point(&self, instance: usize, x: &[f64]) -> Result<MosOperatingPoint> {
-        let psp = Self::psp103(self.op_model(instance)?);
+        let psp = zams_osdi::mos::is_psp103(self.op_model(instance)?);
         let scale = self.osdi_opvar_scale(instance)?;
         let [gm, gds, vth, vdsat, cgg, id, region, vgt, vsat] = self.dc_opvars(
             instance,
@@ -12059,7 +12056,7 @@ mod tests {
         let source =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_bsim.c");
         crate::native::compile(&source, &path, &[r#"-DMODEL_NAME="bsim3v32""#]);
-        let mut with_v32 = with_bsim(CircuitBuilder::new(), &path)?;
+        let mut with_v32 = with_osdi_fixture(CircuitBuilder::new(), &path)?;
         let mut without_v32 = CircuitBuilder::new();
         let v33_cards = [
             "nmos level=49",
@@ -18057,7 +18054,7 @@ mod tests {
         };
         let run = |osdi_workers| -> Result<Vec<u64>> {
             let h = 2f64.powi(-30);
-            let mut b = with_bsim(CircuitBuilder::new(), &path)?;
+            let mut b = with_osdi_fixture(CircuitBuilder::new(), &path)?;
             let [d, g] = ["d", "g"].map(|name| b.node(name));
             b.voltage(d, GROUND, Source::Dc(0.5));
             b.voltage(
@@ -18112,7 +18109,7 @@ mod tests {
         let Some((path, _)) = bsim4_fixture() else {
             return Ok(());
         };
-        let mut b = with_bsim(CircuitBuilder::new(), &path)?;
+        let mut b = with_osdi_fixture(CircuitBuilder::new(), &path)?;
         let nodes = ["d", "g", "s", "b"].map(|name| b.node(name));
         b.add_osdi_instance(
             "bsim4_ecl",
@@ -18889,7 +18886,7 @@ mod tests {
         let Some((path, _)) = bsim4_fixture() else {
             return Ok(());
         };
-        let mut b = with_bsim(CircuitBuilder::new(), &path)?;
+        let mut b = with_osdi_fixture(CircuitBuilder::new(), &path)?;
         let dd = b.node("dd");
         let input = b.node("in");
         b.voltage(dd, GROUND, Source::Dc(1.8));
@@ -18959,13 +18956,73 @@ mod tests {
     }
 
     fn bsim4_anchor_builder(path: &Path) -> Result<CircuitBuilder> {
-        with_bsim(anchor_builder(), path)
+        with_osdi_fixture(anchor_builder(), path)
     }
 
-    fn with_bsim(mut b: CircuitBuilder, path: &Path) -> Result<CircuitBuilder> {
-        // SAFETY: callers supply the repository's BSIM mock or the pinned Berkeley fixture.
+    fn with_osdi_fixture(mut b: CircuitBuilder, path: &Path) -> Result<CircuitBuilder> {
+        // SAFETY: these tests use the repository BSIM mock and trusted Berkeley and PSP103 fixtures.
         unsafe { b.load_osdi_library(path)? };
         Ok(b)
+    }
+
+    #[test]
+    fn psp103_saved_pin_currents_include_all_copies_once() -> Result<()> {
+        let path = crate::osdi_dir::osdi_dir().join("osdi/psp103.osdi");
+        if !path.is_file() {
+            return Ok(());
+        }
+        let run = |threads| -> Result<_> {
+            let mut bits = Vec::new();
+            for (m, mult, vd) in [(1., 3., 1.), (3., 1., 1.), (6., 2., -0.5)] {
+                let mut b = with_osdi_fixture(CircuitBuilder::new(), &path)?;
+                let [d, g] = ["d", "g"].map(|name| b.node(name));
+                let supply = b.voltage(d, GROUND, Source::Dc(vd));
+                let gate = b.voltage(g, GROUND, Source::Dc(1.2));
+                b.add_osdi_instance(
+                    "psp103va",
+                    &[
+                        ("type".into(), 1.),
+                        ("swigate".into(), 1.),
+                        ("iginvlw".into(), 1e5),
+                        ("swimpact".into(), 1.),
+                    ],
+                    &[],
+                    &[
+                        ("w".into(), 2e-6),
+                        ("l".into(), 0.3e-6),
+                        ("m".into(), m),
+                        ("mult".into(), mult),
+                    ],
+                    &[d, g, GROUND, GROUND],
+                    27.,
+                )?;
+                let c = b.build()?;
+                c.set_osdi_workers(threads);
+                let x = c.dc(0., &Backend::Auto)?;
+                let names = ["id", "ig", "is", "ib", "ide", "ige", "ise", "ibe", "sdint"];
+                let info = c.osdi_model_info(0).unwrap();
+                for name in names {
+                    assert!(info.opvars.iter().any(|o| o.name == name));
+                }
+                let sample = c.opvars_at(0, &x, 0., names)?.map(Option::unwrap);
+                let [id, ig, is, ib, ide, ige, ise, ibe, sdint] = sample;
+                let raw = c
+                    .dc_opvars(0, &x, ["ide", "ige", "ise", "ibe"])?
+                    .map(Option::unwrap);
+                assert_eq!(raw, [ide, ige, ise, ibe]);
+                assert_eq!(sdint < 0., vd < 0.);
+                let (d, s) = if vd < 0. { (ise, ide) } else { (ide, ise) };
+                assert_eq!([id, ig, is, ib], [d, ige, s, ibe].map(|i| i * m));
+                assert!(ig != 0. && ib != 0.);
+                assert!((ig + x[gate.0]).abs() < 1e-18);
+                assert!((id + x[supply.0]).abs() < 2e-11, "{sample:?}");
+                assert_eq!(c.mos_operating_point(0, &x)?.id, Some(ide * m));
+                bits.extend(x.into_iter().chain(sample).map(f64::to_bits));
+            }
+            Ok(bits)
+        };
+        assert_eq!(run(1)?, run(4)?);
+        Ok(())
     }
 
     // Run the same cells against the optional library here so the integration
@@ -18988,7 +19045,7 @@ mod tests {
             };
             for sky in [false, true] {
                 for kind in CELLS {
-                    let loaded = || super::with_bsim(CircuitBuilder::new(), &path);
+                    let loaded = || super::with_osdi_fixture(CircuitBuilder::new(), &path);
                     let live = cell(loaded()?, sky, kind)?;
                     assert!(live.osdi_model_info(0).is_some());
                     let mut b = loaded()?;

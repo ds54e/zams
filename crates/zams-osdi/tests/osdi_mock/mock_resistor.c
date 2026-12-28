@@ -19,7 +19,7 @@ static char *node_names[]={"c","b","e","s","dt"};
 #define T 2
 static char *node_names[]={"p","n"};
 #endif
-#if defined(MISSING_CHARGE_RETURN) || defined(CONSTANT_CHARGE)
+#if defined(MISSING_CHARGE_RETURN) || defined(CONSTANT_CHARGE) || defined(REQUIRED_R)
 #define HAS_CHARGE 1
 #else
 #define HAS_CHARGE 0
@@ -155,6 +155,10 @@ static uint32_t evaluate(Instance *i,Model *m,OsdiSimInfo *s) {
     }
 #endif
     branch(i->f,i->g,0,1,i->op,g);
+#ifdef REQUIRED_R
+    // Both DC and transient qualification must handle an unset divisor.
+    branch(i->q,i->c,0,1,1e-12*i->op,1e-12*g);
+#endif
 #ifdef COLORED_FLOW
     // Negative fixtures replace the physical flow dependence in row 0.
 #ifdef WRONG_FLOW_FD
