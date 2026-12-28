@@ -95,16 +95,7 @@ impl PeriodicOrbit {
         // A switch can transfer the full inductor current to a tiny junction
         // capacitance. If a Newton stage fails, bisect locally and replay the
         // entire grid so every correction and tangent sees the same cuts.
-        let mut solve = |factor| -> Result<_> {
-            let mut cuts = Vec::new();
-            loop {
-                let before = cuts.len();
-                let result = attempt(factor, &mut cuts)?;
-                if cuts.len() == before {
-                    return result;
-                }
-            }
-        };
+        let mut solve = |factor| solve_with_cuts(|cuts| attempt(factor, cuts));
         // Refine both grids together. A local RHP mode only limits h,
         // never the verdict on the full cycle.
         let mut factor = 1.;
@@ -226,10 +217,34 @@ fn stability(coarse: &[Complex64], fine: &[Complex64], steps: usize, damping: f6
 }
 
 type GridSolution = (PeriodicOrbit, Vec<Complex64>, Option<CellTape>, Option<f64>);
+const MAX_CUTS: usize = 64;
+
+// Only retry a failed grid with new cuts. A rejected Newton trial may
+// have requested a split even though a later trial closed on this grid.
+fn solve_with_cuts<T>(
+    mut attempt: impl FnMut(&mut Vec<f64>) -> crate::Result<Result<T>>,
+) -> Result<T> {
+    let mut cuts = Vec::new();
+    loop {
+        let before = cuts.len();
+        let result = attempt(&mut cuts)?;
+        if before == MAX_CUTS {
+            return result.map_err(|e| {
+                error(format!(
+                    "{e} (event shooting cut limit reached after {MAX_CUTS} bisections)"
+                ))
+                .into()
+            });
+        }
+        if result.is_ok() || cuts.len() == before {
+            return result;
+        }
+    }
+}
 
 fn split_step(s: &Simulator, end: f64, cuts: &mut Vec<f64>, err: &crate::api::AmsError) {
     if s.stats.failures.is_empty()
-        || cuts.len() >= 64
+        || cuts.len() >= MAX_CUTS
         || crate::circuit::is_fatal_osdi_error(err)
         || s.circuit.switched_storage().next().is_none()
         || !s.circuit.traits().nonlinear()
@@ -437,4 +452,40 @@ fn shoot_grid(
         }
     }
     Err(failure)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cut_from_a_rejected_trial_does_not_discard_a_closed_grid() {
+        let result = solve_with_cuts(|cuts| {
+            assert!(cuts.is_empty(), "replayed a converged grid");
+            cuts.push(0.5);
+            Ok(Ok(()))
+        });
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn the_last_cut_is_tried_before_reporting_the_limit() {
+        for converges in [false, true] {
+            let result = solve_with_cuts(|cuts| {
+                if cuts.len() < MAX_CUTS {
+                    cuts.push(cuts.len() as f64);
+                } else if converges {
+                    return Ok(Ok(()));
+                }
+                Ok(Err(error("stage failed").into()))
+            });
+            if converges {
+                result.unwrap();
+            } else {
+                let message = result.unwrap_err().to_string();
+                assert!(message.contains("stage failed"));
+                assert!(message.contains("cut limit reached after 64 bisections"));
+            }
+        }
+    }
 }

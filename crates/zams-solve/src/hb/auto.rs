@@ -1731,6 +1731,37 @@ mod tests {
 
     #[test]
     fn hb_kick_precedes_seeded_shooting_and_floquet() -> std::result::Result<(), CellError> {
+        let end = 110e-12;
+        let kick = Source::Pwl(vec![(0., 0.), (10e-12, 1e-3), (100e-12, 1e-3), (end, 0.)]);
+        check_seeded_startup(kick, end, None)
+    }
+
+    #[test]
+    fn seeded_shooting_starts_after_a_single_pulse() -> std::result::Result<(), CellError> {
+        let pulse = crate::PulseWaveform {
+            lo: 0.,
+            hi: 1e-3,
+            delay: 0.,
+            rise: 10e-12,
+            width: 80e-12,
+            fall: 10e-12,
+            period: 1e-9,
+        };
+        check_seeded_startup(pulse.single_shot()?, 100e-12, None)
+    }
+
+    #[test]
+    fn seeded_shooting_holds_the_final_supply_voltage() -> std::result::Result<(), CellError> {
+        let end = 200e-12;
+        let ramp = Source::Pwl(vec![(0., 0.), (100e-12, 1.2), (end, 1.2)]);
+        check_seeded_startup(ramp, end, Some(1.2))
+    }
+
+    fn check_seeded_startup(
+        source: Source,
+        end: f64,
+        supply_voltage: Option<f64>,
+    ) -> std::result::Result<(), CellError> {
         use crate::floquet::{
             AutonomousOrbit, AutonomousShooting, Boundary, PeriodicOrbit, Shooting, WarmStart,
         };
@@ -1738,14 +1769,16 @@ mod tests {
         let v = b.node("tank");
         b.inductor(v, GROUND, 10e-9);
         b.capacitor(v, GROUND, 10e-12);
-        b.resistor(v, GROUND, 200.);
+        let rail = if supply_voltage.is_some() {
+            let rail = b.node("vdd");
+            b.voltage(rail, GROUND, source);
+            rail
+        } else {
+            b.current(GROUND, v, source);
+            GROUND
+        };
+        b.resistor(v, rail, 200.);
         b.device(Box::new(Cubic(v, -0.01, 0.003)));
-        let end = 110e-12;
-        b.current(
-            GROUND,
-            v,
-            Source::Pwl(vec![(0., 0.), (10e-12, 1e-3), (100e-12, 1e-3), (end, 0.)]),
-        );
         let circuit = b.build()?;
         let hb = circuit.harmonic_balance_auto(AutoHb {
             probe: (v, GROUND),
@@ -1786,6 +1819,14 @@ mod tests {
             assert!((shot.period / period - 1.).abs() < 3e-6);
             let (start, x) = shot.samples().next().unwrap();
             assert_eq!(start, end);
+            if let Some(voltage) = supply_voltage {
+                assert!(shot.samples().all(|(_, x)| x[rail.0] == voltage));
+            }
+            // A valid orbit seed cannot turn a running sine into a startup source.
+            let sine = crate::AnalyticWaveform::parse("sin", &[0., 1e-3, 1e9], 1e-12, period)?;
+            sim.circuit.add_test_tone(v, Source::Analytic(sine));
+            let err = AutonomousOrbit::shoot(&sim, cfg).unwrap_err();
+            assert!(err.to_string().contains("requires unforced"), "{err}");
             let h = shot.period / 1024.;
             sim.config.initial_step = h;
             sim.config.max_step = h + 2048. * f64::EPSILON * shot.period;
@@ -1800,17 +1841,23 @@ mod tests {
                     rtol: 1e-6,
                 },
             )?;
+            assert_eq!(orbit.samples().next().unwrap().0, end);
             let map = orbit.monodromy(Boundary::Periodic)?;
-            let mu = map.top_multipliers(2)?;
+            let mu = map.top_multipliers(map.dimension())?;
             assert!((mu[0].re - 1.).abs() < 1e-5 && mu[1].abs() < 0.9);
-            Ok([
-                shot.period,
-                shot.closure_error,
-                orbit.closure_error,
-                mu[0].re,
-                mu[1].re,
-            ]
-            .map(f64::to_bits))
+            let mut bits = vec![
+                shot.period.to_bits(),
+                shot.closure_error.to_bits(),
+                orbit.closure_error.to_bits(),
+            ];
+            for m in mu {
+                bits.extend([m.re.to_bits(), m.im.to_bits()]);
+            }
+            for (t, x) in shot.samples().chain(orbit.samples()) {
+                bits.push(t.to_bits());
+                bits.extend(x.iter().map(|v| v.to_bits()));
+            }
+            Ok(bits)
         };
         assert_eq!(run(1)?, run(4)?);
         Ok(())

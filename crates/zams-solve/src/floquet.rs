@@ -189,7 +189,10 @@ pub struct PeriodicOrbit {
 impl PeriodicOrbit {
     /// Start at a phase where external sources repeat. For DC and phase-shifted
     /// PULSE sources alone, an incomplete initial cycle counts as one warm-up
-    /// period. A supplied autonomous orbit seed on a fixed TR-BDF2 mesh
+    /// period. For driven circuits, advance past any other delayed startup
+    /// before calling this method.
+    ///
+    /// A supplied autonomous orbit seed on a fixed TR-BDF2 mesh
     /// starts at the end of the same finite startup waveforms accepted by HB.
     pub fn settle(sim: &mut Simulator, config: WarmStart) -> Result<Self> {
         Self::settle_clocked(sim, config, &[], |_, _| vec![])
@@ -367,6 +370,17 @@ fn seeded_start(sim: &Simulator) -> crate::Result<Option<f64>> {
 
 /// A verified free-running orbit on the refined mesh.
 pub struct AutonomousOrbit(shooting::AutonomousOrbit);
+
+impl std::fmt::Debug for AutonomousOrbit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AutonomousOrbit")
+            .field("period", &self.period)
+            .field("coarse_period", &self.coarse_period)
+            .field("newton_iterations", &self.newton_iterations)
+            .field("closure_error", &self.closure_error)
+            .finish_non_exhaustive()
+    }
+}
 
 impl AutonomousOrbit {
     /// Shoot from a rising section, preserving the caller's state and startup sources.

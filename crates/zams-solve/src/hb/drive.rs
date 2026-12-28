@@ -565,12 +565,15 @@ impl Circuit {
                 continue;
             };
             let wrap = p.reset_level(p.end()).is_some();
-            // Equivalent decimal clocks can differ by an ulp. Avoid a
-            // final C/dt stamp over that gap on the private replay.
+            // A whole number of decimal clock cycles can miss the strobe
+            // by an ulp. Avoid a final C/dt stamp over that gap on replay.
+            let cycles = (period / p.period).round().max(1.);
+            let aligned = period / cycles;
             let align = p.points[p.repeat].0 == 0.
-                && p.period != period
-                && (p.period - period).abs() <= 8. * f64::EPSILON * period
-                && p.points[p.points.len() - 2].0 < period;
+                && p.period * cycles != period
+                && aligned * cycles == period
+                && (p.period - aligned).abs() <= 8. * f64::EPSILON * aligned
+                && p.points[p.points.len() - 2].0 < aligned;
             if !(wrap || align)
                 || p.points
                     .windows(2)
@@ -593,8 +596,8 @@ impl Circuit {
                 let Source::RepeatingPwl(p) = &mut laws.sources[i].2 else {
                     unreachable!()
                 };
-                p.period = period;
-                p.points.last_mut().unwrap().0 = period;
+                p.period = aligned;
+                p.points.last_mut().unwrap().0 = aligned;
             }
         }
     }
@@ -904,12 +907,13 @@ mod tests {
                 b.named_voltage("VS", p, n, Source::Dc(dc), Z::default())
             };
             let (p, n, other, gain) = match load {
-                "wrap" | "repeat" => {
+                "wrap" | "half" | "half_rounded" | "repeat" => {
                     let end = 10e-6_f64.next_down();
-                    let knots = if load == "wrap" {
-                        vec![(0., 0.), (end, 1.)]
-                    } else {
-                        vec![(0., 0.), (1e-6, 1.), (1e-6, 1.), (end, 0.)]
+                    let knots = match load {
+                        "wrap" => vec![(0., 0.), (end, 1.)],
+                        "half" => vec![(0., 0.), (5e-6, 1.)],
+                        "half_rounded" => vec![(0., 0.), (0.5 * end, 1.)],
+                        _ => vec![(0., 0.), (1e-6, 1.), (1e-6, 1.), (end, 0.)],
                     };
                     let pwl = Source::timed_pwl(knots, Some(0.), 0.).unwrap();
                     b.named_voltage("V2", c, GROUND, pwl, Z::default())?;
@@ -983,6 +987,18 @@ mod tests {
                         assert!((x[c.0] - level).abs() < 1e-12, "{us} {x:?}");
                     }
                 }
+                if matches!(load, "half" | "half_rounded") {
+                    // The sawtooth resets inside the orbit as well as at the
+                    // strobe. Check the exact outgoing level on every mesh.
+                    for t in [0., 5e-6, 10e-6] {
+                        let (_, x) = samples.iter().find(|(time, _)| *time == t).unwrap();
+                        assert_eq!(x[c.0], 0., "sawtooth at {t:e}");
+                    }
+                    for &(t, x) in &samples {
+                        let level = (t % 5e-6) / 5e-6;
+                        assert!((x[c.0] - level).abs() <= 8. * f64::EPSILON, "{t:e} {x:?}");
+                    }
+                }
                 for (t, x) in samples {
                     bits.push(t.to_bits());
                     bits.extend(x.iter().map(|v| v.to_bits()));
@@ -996,7 +1012,15 @@ mod tests {
             Ok(bits)
         };
         for load in [
-            "supply", "series", "buffer", "cascade", "sense", "wrap", "repeat",
+            "supply",
+            "series",
+            "buffer",
+            "cascade",
+            "sense",
+            "wrap",
+            "half",
+            "half_rounded",
+            "repeat",
         ] {
             assert_eq!(run(load, 1)?, run(load, 4)?);
         }
