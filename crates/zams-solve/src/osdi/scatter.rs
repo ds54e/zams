@@ -1163,6 +1163,7 @@ impl<'a> From<&'a mut [f64]> for Output<'a> {
     }
 }
 pub(super) struct Buffers<'a> {
+    pub seeded: bool,
     pub corrections: &'a Corrections,
     pub flow: &'a mut [f64],
     pub lim: &'a mut [f64],
@@ -1173,6 +1174,7 @@ pub(super) struct Buffers<'a> {
     pub jq: &'a mut [f64],
 }
 struct Targets<'a> {
+    seeded: bool,
     endpoint: bool,
     limit: bool,
     flow: Output<'a>,
@@ -1191,6 +1193,9 @@ struct Writer<'a> {
 impl Writer<'_> {
     unsafe fn write(&self, field: Field, dst: usize, v: [f64; 3], first: bool) {
         let t = self.targets;
+        // Only final JR destinations carry the linear seed. The first
+        // writer of a batch-local subtotal still starts from positive zero.
+        let first = first && !(t.seeded && field == ResistJac);
         // SAFETY: writers within a color are disjoint. Across colors a join
         // or the follower's mutex orders every pair of conflicting writes.
         // Private sums are merged only after all workers have joined.
@@ -1927,12 +1932,26 @@ impl Colors {
                 }
             }
         };
+        // The scalar path borrows JR itself for private subtotals. Keep the
+        // seed outside every batch, including the first in color order.
+        let mut seeds = Vec::new();
+        if buffers.seeded {
+            for &(field, slot) in self.batches.iter().flat_map(|b| &b.shared) {
+                if field == ResistJac && slot & FIRST != 0 {
+                    let i = (slot & !FIRST) as usize;
+                    seeds.push((i, std::mem::take(&mut buffers.jr[i])));
+                }
+            }
+        }
         for &id in &*self.order {
             let plan = &self.batches[id];
             let start = id * self.batch_size;
             let end = start + plan.device_offsets.len() - 1;
             scatter(start..end, plan.charge.clone(), buffers);
             shared(id, buffers, &mut |v| sums[id].push(std::mem::take(v)));
+        }
+        for (i, seed) in seeds {
+            buffers.jr[i] = seed;
         }
         for (id, sum) in sums.into_iter().enumerate() {
             let mut values = sum.into_iter();
@@ -2289,13 +2308,14 @@ impl Colors {
             for &s in &*self.clear_charge {
                 buffers.charge[s] = 0.;
             }
-            if request.need_jacobian {
+            if request.need_jacobian && !buffers.seeded {
                 for &s in &*self.clear_jr {
                     buffers.jr[s] = 0.;
                 }
             }
         }
         Targets {
+            seeded: buffers.seeded,
             endpoint,
             limit,
             flow: buffers.flow.into(),
@@ -2708,6 +2728,7 @@ fn endpoint_tape_preserves_color_order_and_per_batch_charge_rounding() -> Result
         let mut fields = [[0.; N]; 5];
         let [flow, lim, scale, charge, qlim] = &mut fields;
         let mut dst = Buffers {
+            seeded: false,
             corrections: &Corrections::default(),
             flow,
             lim,
@@ -3089,6 +3110,7 @@ fn first_writes_start_at_positive_zero_and_local_charge_keeps_its_sign() {
     let [flow, lim, scale, charge, qlim, jr, jq] = &mut fields;
     let dst = colors.targets(
         Buffers {
+            seeded: false,
             corrections: &corrections,
             flow,
             lim,
@@ -3135,6 +3157,7 @@ fn first_writes_start_at_positive_zero_and_local_charge_keeps_its_sign() {
     jq.fill(f64::NAN);
     let dst = colors.targets(
         Buffers {
+            seeded: false,
             corrections: &corrections,
             flow,
             lim,

@@ -9287,10 +9287,10 @@ pub(super) enum StampForm {
     EndpointReplay,
     Delta,
     TransientDelta(f64),
+    SeededDelta(f64),
 }
 
-// Each row and each CSC slot has exactly one writer. Keep G and C separate:
-// adding their sum to a device Jacobian would change its rounding.
+// The RHS keeps the original row order independently of the CSC seed.
 #[derive(Debug, Default)]
 struct LinearRows {
     // Local row, voltage column and live CSR slot, in subtraction order.
@@ -9300,20 +9300,10 @@ struct LinearRows {
     charge: Vec<usize>,
 }
 
-#[derive(Debug, Default)]
-struct LinearTerms {
-    // Read the current frozen conductance by CSR slot, including after rollback.
-    // Local CSC destination and CSR slot, packed to u32 like `LinearRows`.
-    resist: Vec<(u32, u32)>,
-    charge: Vec<(usize, f64)>,
-}
-
 #[derive(Debug)]
 pub(super) struct LinearDeltaPlan {
     rows: Vec<LinearRows>,
-    csc: Vec<LinearTerms>,
-    linear_chunks: Vec<usize>,
-    linear_work: usize,
+    jac: fused::LinearJacobian,
 }
 
 /// Narrow a frozen linear-RC stamp index for a packed plan.
@@ -9330,39 +9320,22 @@ impl LinearDeltaPlan {
         let mut rows: Vec<_> = (0..native.f.len().div_ceil(CHUNK_ROWS))
             .map(|_| LinearRows::default())
             .collect();
-        let mut csc: Vec<_> = (0..native.jr.len().div_ceil(CHUNK_CSC))
-            .map(|_| LinearTerms::default())
-            .collect();
         for &(i, j, slot) in linear {
             let packed = (rc_index(i % CHUNK_ROWS)?, rc_index(j)?, rc_index(slot)?);
             rows[i / CHUNK_ROWS].resist.push(packed);
-            let dst = native.resist_csc[slot];
-            csc[dst / CHUNK_CSC]
-                .resist
-                .push((rc_index(dst % CHUNK_CSC)?, packed.2));
         }
         // RcStamp enumerates the linear capacitance in CSR order.
-        for (slot, c) in rc.capacitance() {
+        for &slot in &rc.slots {
             let dst = native.resist_csc[slot];
             let i = native.plan.flow_pattern.row_idx[dst];
             let charge = &mut rows[i / CHUNK_ROWS].charge;
             if charge.last() != Some(&i) {
                 charge.push(i);
             }
-            csc[dst / CHUNK_CSC].charge.push((dst % CHUNK_CSC, c));
         }
-        let linear_chunks = csc
-            .iter()
-            .enumerate()
-            .filter_map(|(i, terms)| {
-                (!terms.resist.is_empty() || !terms.charge.is_empty()).then_some(i)
-            })
-            .collect();
         Ok(Self {
             rows,
-            csc,
-            linear_chunks,
-            linear_work: linear.len() + rc.slots.len(),
+            jac: fused::LinearJacobian::new(&native.resist_csc, linear, rc)?,
         })
     }
 }
@@ -9421,6 +9394,7 @@ pub(super) struct Native {
     limiter_dirty: bool,
     limit_correction: bool,
     pub(super) jr: Vec<f64>,
+    linear: fused::LinearBase,
     charge_at_resist: Vec<usize>,
     jq_csc: Vec<f64>,
     resist_csc: Vec<usize>,
@@ -9471,6 +9445,7 @@ impl std::fmt::Debug for Native {
 pub(super) struct StampPlan {
     flow_pattern: crate::sparse_lu::CscPattern,
     devices: Vec<Arc<InstanceSlots>>,
+    touched: Vec<usize>,
     colors: Option<scatter::Colors>,
     flat: std::sync::OnceLock<scatter::Flat>,
     latent: std::sync::OnceLock<LatentPlan>,
@@ -9524,6 +9499,12 @@ impl StampPlan {
                 })
             })
             .collect();
+        let mut touched: Vec<_> = devices
+            .iter()
+            .flat_map(|d| d.static_slots.iter().map(|&(_, dst)| dst))
+            .collect();
+        touched.sort_unstable();
+        touched.dedup();
         let colors = (devices.len() >= 32)
             .then(|| scatter::Colors::build(&devices, a.dim(), a.nnz(), jq.nnz()))
             .flatten();
@@ -9534,6 +9515,7 @@ impl StampPlan {
                 Default::default()
             },
             flow_pattern: flow.pattern.clone(),
+            touched,
             devices,
             colors,
             latent: Default::default(),
@@ -9834,6 +9816,7 @@ impl Native {
             limiter_dirty: false,
             limit_correction: false,
             jr: vec![0.; a.nnz()],
+            linear: fused::LinearBase::new(a.nnz()),
             jq,
             jq_slots,
             x: vec![0.; n],
@@ -9898,6 +9881,7 @@ impl Native {
     }
 
     pub(super) fn discard_trial(&mut self) {
+        self.linear.invalidate();
         if let Some(bank) = &mut self.vx {
             bank.rollback();
             bank.retry = true;
@@ -10622,6 +10606,7 @@ impl Native {
             && self.sample_stage == arenas.stage.get()
             && self.same_sample(t, x, Analysis::Tran, gmin, arenas)
             && self.stationary_history(arenas);
+        self.linear.invalidate();
         // A shared pool must retire every previous generation even if
         // every device in this workspace happens to hit the cache.
         arenas.invalidate()?;
@@ -11252,6 +11237,15 @@ impl Native {
         arenas.observe_bias(mode.analysis, gmin);
         self.stationary.generation = None;
         self.endpoint_generation = None;
+        let stage = arenas.stage.get();
+        let seeded = need_jacobian && matches!(form, StampForm::SeededDelta(_));
+        if need_jacobian && !seeded {
+            self.linear.invalidate();
+        }
+        let form = match form {
+            StampForm::SeededDelta(k) => StampForm::TransientDelta(k),
+            other => other,
+        };
         let delta = matches!(form, StampForm::Delta | StampForm::TransientDelta(_));
         // Reduced balance refreshes displaced affine hits with native F,Q.
         // If the stage cannot publish a generation, replay that native law
@@ -11268,7 +11262,6 @@ impl Native {
         let exact = (self.certify() || endpoint_replay || retry) && !need_jacobian;
         let bypass =
             self.bypass.is_some() && self.trial.is_none() && mode.analysis == Analysis::Tran;
-        let stage = arenas.stage.get();
         if mode.analysis != Analysis::Tran {
             self.reset_bypass();
         }
@@ -11283,7 +11276,7 @@ impl Native {
             && self.same_sample(t, x, mode.analysis, gmin, arenas)
         {
             let stale = exact && self.sample_affine;
-            if !bypass && !stale && (!need_jacobian || self.has_jacobian) {
+            if !seeded && !bypass && !stale && (!need_jacobian || self.has_jacobian) {
                 return Ok(());
             }
             // A Jacobian upgrade replaces the residual callback at this point.
@@ -11411,7 +11404,9 @@ impl Native {
                 self.baseline.clear(self.jr.len(), jq.len(), x.len());
             }
             if !fresh {
-                self.jr.fill(0.);
+                if !seeded {
+                    self.jr.fill(0.);
+                }
                 if combined.is_none() {
                     jq.fill(0.);
                 }
@@ -11488,6 +11483,7 @@ impl Native {
         }
         let corrections = scatter::Corrections::default();
         let mut buffers = scatter::Buffers {
+            seeded,
             corrections: &corrections,
             flow: &mut self.f,
             lim: &mut self.lr,
@@ -11689,8 +11685,19 @@ impl Native {
                 } else {
                     &mut jq[..]
                 };
-                let resist = self
-                    .jr
+                let resist = if seeded {
+                    fused::add_baseline(
+                        &mut self.jr,
+                        &self.plan.touched,
+                        &self.baseline,
+                        &self.charge_at_resist,
+                        combined,
+                    );
+                    &mut [][..]
+                } else {
+                    &mut self.jr[..]
+                };
+                let resist = resist
                     .chunks_mut(CHUNK_CSC)
                     .enumerate()
                     .map(|(i, dst)| (false, i, dst));
@@ -11764,7 +11771,8 @@ impl Native {
             self.residual_evals += 1;
         }
         self.has_jacobian = need_jacobian;
-        if mode.limit
+        if seeded
+            || mode.limit
             || mode.init
             || (taylor && matches!(form, StampForm::Standalone) && checked != 0)
         {
@@ -11775,8 +11783,8 @@ impl Native {
         }
         Ok(())
     }
-    /// Complete the transient Jacobian in the CSC buffer written by device
-    /// scatter. This buffer is private to a limited Newton evaluation.
+    /// Assemble the transient RHS. A full cached probe also needs a fresh
+    /// linear image in its cleared CSC buffer before overlaying device slots.
     pub(super) fn delta_system<const JACOBIAN: bool>(
         &mut self,
         rhs: &mut [f64],
@@ -11786,8 +11794,16 @@ impl Native {
         x: &[f64],
         (k, history): (f64, &[f64]),
     ) -> Result<()> {
-        // Scatter (including the ordered private merge) has joined. RHS
-        // and CSC chunks now have disjoint outputs and read only frozen data.
+        if JACOBIAN {
+            self.linear.invalidate();
+            plan.jac.build(&mut self.jr, base, k);
+            if k != 0. && !self.combined_jacobian {
+                for (v, &slot) in self.jr.iter_mut().zip(&self.charge_at_resist) {
+                    *v += k * self.jq_csc[slot];
+                }
+            }
+        }
+        // Each job owns disjoint rows. Always rebuild the history-dependent RHS.
         let accumulate = |index: usize, values: &mut [f64]| {
             let start = index * CHUNK_ROWS;
             let end = start + values.len();
@@ -11827,60 +11843,39 @@ impl Native {
             }
         };
         let rows = rhs.chunks_mut(CHUNK_ROWS).enumerate();
-        let split = JACOBIAN && k != 0. && !self.combined_jacobian;
-        if !JACOBIAN || (!split && plan.linear_chunks.is_empty()) {
-            let workers = workers_for(self.workers, self.f.len(), CHUNK_ROWS);
-            return parallel_jobs(rows, workers, |(index, values)| {
-                accumulate(index, values);
-                Ok(())
-            });
-        }
-
-        // A combined device stamp already owns its CSC values. Dispatch only
-        // chunks with G or C additions unless we still need the split JQ pass.
-        let (count, work) = if split {
-            (plan.csc.len(), self.jr.len() + plan.linear_work)
-        } else {
-            (plan.linear_chunks.len(), plan.linear_work)
-        };
-        let workers = workers_for(self.workers, self.f.len() * 2 + work, CHUNK_CSC);
-        let mut chunks = self.jr.chunks_mut(CHUNK_CSC);
-        let mut next = 0;
-        let csc = (0..count).map(|i| {
-            let index = if split { i } else { plan.linear_chunks[i] };
-            let values = chunks.nth(index - next).unwrap();
-            next = index + 1;
-            (true, index, values)
-        });
-        let rows = rows.map(|(i, r)| (false, i, r));
-        parallel_jobs(rows.chain(csc), workers, |(jac, index, values)| {
-            if jac {
-                let chunk = &plan.csc[index];
-                for &(dst, slot) in &chunk.resist {
-                    values[dst as usize] += base[slot as usize].1;
-                }
-                for &(dst, c) in &chunk.charge {
-                    values[dst] += k * c;
-                }
-                if split {
-                    let start = index * CHUNK_CSC;
-                    for (v, &slot) in values.iter_mut().zip(&self.charge_at_resist[start..]) {
-                        *v += k * self.jq_csc[slot];
-                    }
-                }
-            } else {
-                accumulate(index, values);
-            }
+        let workers = workers_for(self.workers, self.f.len(), CHUNK_ROWS);
+        parallel_jobs(rows, workers, |(index, values)| {
+            accumulate(index, values);
             Ok(())
         })
     }
 
-    pub(super) fn resist(&mut self, a: &mut Matrix, rhs: &mut [f64], x: Option<&[f64]>) {
+    // Let each native descriptor add directly to the running CSR value.
+    // Adding a device subtotal here would round shared coordinates differently.
+    pub(super) fn seed_csr(&mut self, entries: &[(usize, f64)]) {
+        self.linear.invalidate();
+        for (&(_, value), &dst) in entries.iter().zip(&self.resist_csc) {
+            self.jr[dst] = value;
+        }
+    }
+
+    fn resist_rhs(&mut self, rhs: &mut [f64]) {
         // A CSR stamp does not leave factors for the voltage defect check.
         self.tral_direct_tangent = false;
         for (i, b) in rhs.iter_mut().enumerate() {
             *b += self.lr[i] - self.f[i];
         }
+    }
+
+    pub(super) fn resist_seeded(&mut self, a: &mut Matrix, rhs: &mut [f64]) {
+        self.resist_rhs(rhs);
+        for (entry, &s) in a.entries_mut().iter_mut().zip(&self.resist_csc) {
+            entry.1 = self.jr[s];
+        }
+    }
+
+    pub(super) fn resist(&mut self, a: &mut Matrix, rhs: &mut [f64], x: Option<&[f64]>) {
+        self.resist_rhs(rhs);
         if let Some(x) = x {
             let mut k = 0;
             for (i, b) in rhs.iter_mut().enumerate() {
@@ -17077,7 +17072,7 @@ mod tests {
         } = &mut *w;
         let n = native.as_mut().unwrap();
         let plan = LinearDeltaPlan::new(n, linear_terms, rc)?;
-        assert_eq!(plan.linear_chunks, [0, 2]);
+        assert_eq!(plan.jac.linear_chunks, [0, 2]);
         let base: Vec<_> = rc.base.iter().map(|&g| (0, g)).collect();
         let mut x = vec![0.; n.f.len()];
         x[p.0] = 1.1;

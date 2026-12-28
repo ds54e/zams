@@ -11303,6 +11303,9 @@ enum StampForm {
     Raw,
     Absolute,
     Delta,
+    // Dense built-in Newton shares the row buffer but uses the same
+    // arithmetic as the small MOS solve, including its sparse retry.
+    DenseDelta,
 }
 
 impl Workspace {
@@ -11941,24 +11944,19 @@ impl Workspace {
         self.jacobian_corrected = false;
         self.used_probe_jacobian = false;
         self.used_probe_residual = false;
-        let delta = form == StampForm::Delta;
+        let delta = matches!(form, StampForm::Delta | StampForm::DenseDelta);
         let _assembly = crate::profiling::Stage::Assembly.enter();
         let perturb = eq.perturb();
         self.limited = false;
         let projected = self.stamp_sources(circuit, t, eq);
         // With fixed linear devices only the Q slots change between stages.
         // Weak identities survive address reuse and distinguish rollback states.
-        // The same drive identity can be queried at earlier times during replay.
-        let fixed_norton_g = circuit
-            .norton_drives
-            .iter()
-            .all(|r| r.from.0 == r.target.0 || t >= r.end);
         // The extra DC current constraints must never enter a cached G
         // image or a direct CSC stamp shared with dynamic analyses.
         let constrain_currents = matches!(eq, Equation::Dc(_))
             && form != StampForm::Raw
             && !circuit.core.dc_chords.is_empty();
-        let cacheable = fixed_norton_g && !constrain_currents;
+        let cacheable = circuit.fixed_norton_g(t) && !constrain_currents;
         let reusable = cacheable && self.same_constant_devices(circuit);
         if !reusable {
             self.invalidate_probe_jr();
@@ -12176,6 +12174,17 @@ impl Workspace {
                 self.rhs[i] -= entries[slot].1 * x[j];
             }
         }
+        // The residual above needs G alone. Start unprojected sparse
+        // Newton sums at G + kC in both CSR and direct CSC.
+        // Shorted and floating rows must first project the static system.
+        let seed_rc = form == StampForm::Delta && self.shorts.is_empty() && self.floating.is_none();
+        if let (true, Equation::Transient(k, _)) = (seed_rc, eq) {
+            if let Err(e) = self.rc.stamp(entries, self.workers, |v, _, c| *v += k * c) {
+                self.constant_devices = None;
+                self.native_error = Some(e);
+                return;
+            }
+        }
         for (d, slots) in circuit.core.diodes.iter().zip(&self.diodes) {
             let v = voltage(x, d.p) - voltage(x, d.n);
             let (_, i, g) = d.tangent(v);
@@ -12223,32 +12232,36 @@ impl Workspace {
         drop(scatter);
         if let Some(native) = &mut self.native {
             let gmin = circuit.core.gmin;
+            let mode = self.mode.with_sources(perturb);
             let form = match (delta, eq) {
-                (true, Equation::Transient(k, _)) if self.shorts.is_empty() => {
-                    osdi::StampForm::TransientDelta(k)
+                (true, Equation::Transient(k, _)) if seed_rc => {
+                    native.seed_csr(entries);
+                    osdi::StampForm::SeededDelta(k)
                 }
                 (true, _) => osdi::StampForm::Delta,
                 (false, Equation::Differentiated(_)) => osdi::StampForm::Split,
                 _ => osdi::StampForm::Absolute,
             };
+            let seeded = matches!(form, osdi::StampForm::SeededDelta(_));
             let result = match arenas {
-                Some(pool) => native.eval_stamp(
-                    t,
-                    x,
-                    self.mode.with_sources(perturb),
-                    gmin,
-                    true,
-                    pool,
-                    form,
-                ),
-                None => native.eval(t, x, self.mode.with_sources(perturb), gmin, true),
+                Some(pool) => native.eval_stamp(t, x, mode, gmin, true, pool, form),
+                None if seeded => {
+                    let pool = native.pool.clone();
+                    let mut pool = pool.lock().unwrap();
+                    native.eval_stamp(t, x, mode, gmin, true, &mut pool, form)
+                }
+                None => native.eval(t, x, mode, gmin, true),
             };
             if let Err(e) = result {
                 self.native_error = Some(e);
                 return;
             }
             self.limited |= native.limited;
-            native.resist(&mut self.matrix, &mut self.rhs, (!delta).then_some(x));
+            if seeded {
+                native.resist_seeded(&mut self.matrix, &mut self.rhs);
+            } else {
+                native.resist(&mut self.matrix, &mut self.rhs, (!delta).then_some(x));
+            }
         }
         let entries = self.matrix.entries_mut();
         if perturb.g != 0. {
@@ -12414,7 +12427,7 @@ impl Workspace {
                 // Both TR-BDF2 stages use the same coefficient. For a new
                 // coefficient always start from G, never a rounded G + kC.
                 let fixed = linear_stage && self.constant_devices.is_some();
-                let stamp = if fixed && previous == Some(c.to_bits()) {
+                let stamp = if seed_rc || (fixed && previous == Some(c.to_bits())) {
                     Ok(())
                 } else if fixed || deferred {
                     self.rc
@@ -12650,6 +12663,14 @@ impl Workspace {
         }
         let native = self.native.as_mut().unwrap();
         let arenas = arenas.unwrap();
+        if self.delta_plan.is_none() {
+            self.delta_plan = Some(osdi::LinearDeltaPlan::new(
+                native,
+                &self.linear_terms,
+                &self.rc,
+            )?);
+        }
+        let plan = self.delta_plan.as_ref().unwrap();
         if probe {
             let cache = self.probe_cache.get_or_insert_with(|| {
                 Box::new(circuit_probe::ProbeCache::new(
@@ -12669,6 +12690,15 @@ impl Workspace {
                 return Ok(true);
             }
         } else {
+            if JACOBIAN {
+                native.seed_delta(
+                    plan,
+                    &self.frozen_linear,
+                    k,
+                    core.gmin,
+                    self.constant_devices.as_ref(),
+                );
+            }
             native.eval_stamp(
                 t,
                 x,
@@ -12676,18 +12706,14 @@ impl Workspace {
                 core.gmin,
                 JACOBIAN,
                 arenas,
-                osdi::StampForm::TransientDelta(k),
+                osdi::StampForm::SeededDelta(k),
             )?;
+            if JACOBIAN {
+                native.add_split_charge(k);
+            }
         }
-        if self.delta_plan.is_none() {
-            self.delta_plan = Some(osdi::LinearDeltaPlan::new(
-                native,
-                &self.linear_terms,
-                &self.rc,
-            )?);
-        }
-        let plan = self.delta_plan.as_mut().unwrap();
-        native.delta_system::<JACOBIAN>(
+        // The Jacobian is complete. Only the history-dependent rows remain.
+        native.delta_system::<false>(
             &mut self.rhs,
             plan,
             &self.frozen_linear,
@@ -18760,6 +18786,14 @@ impl Circuit {
             .map(|(x, report)| (x, report.metrics))
             .map_err(|e| self.diagnose_transient_failure(t, e.cause))
     }
+    // A replay can revisit the moving segment with the same drive identity
+    // that supplied the settled conductance for a later stage.
+    fn fixed_norton_g(&self, t: f64) -> bool {
+        self.norton_drives
+            .iter()
+            .all(|r| r.from.0 == r.target.0 || t >= r.end)
+    }
+
     // Check the time-dependent linear part. A nonlinear tangent may only
     // be probed with a fresh residual, never reused as an exact factor.
     pub(crate) fn factor_reusable(&self, a: f64, b: f64) -> bool {
@@ -19133,7 +19167,9 @@ impl Circuit {
             }
             _ => (eq, None),
         };
-        let fixed_sparse = w.use_cached_sparse(&w.matrix, plan, nonlinear, false)
+        let sparse = w.use_cached_sparse(&w.matrix, plan, nonlinear, false);
+        let dense_builtin = !sparse && matches!(plan, Backend::Auto) && w.native.is_none();
+        let fixed_sparse = sparse
             && !(w.floating.is_some() && eq.positive_transient())
             && !requires_numeric_dispatch(plan, &w.matrix)
             && !(auxiliary && matches!(eq, Equation::Transient(..)));
@@ -19382,7 +19418,11 @@ impl Circuit {
                 let inline_bypass = if !modified {
                     let before = bypass.then(|| w.native.as_ref().unwrap().tral_stats.latent_hits);
                     w.direct_csc = direct;
-                    w.stamp_newton(self, t, x, stamp, arenas.as_deref_mut(), delta);
+                    if dense_builtin && transient && delta {
+                        w.stamp_system(self, t, x, stamp, None, StampForm::DenseDelta);
+                    } else {
+                        w.stamp_newton(self, t, x, stamp, arenas.as_deref_mut(), delta);
+                    }
                     w.jacobian_displaced = w.used_probe_jacobian
                         && w.jacobian_cache
                             .as_ref()
@@ -20182,7 +20222,7 @@ impl Circuit {
                 // The unlimited built-in balance check uses the row matrix
                 // and clears direct_csc. The saved CSC can still serve a
                 // residual probe if its frozen linear devices are current.
-                w.direct_csc = w.same_constant_devices(self);
+                w.direct_csc = self.fixed_norton_g(t) && w.same_constant_devices(self);
             }
             let mut tangent = match (carried, eq) {
                 (Some(c), Equation::Transient(k, _))
@@ -22117,9 +22157,9 @@ mod limited_nr_tests {
         });
         // Accepted trajectory digests measured before adding telemetry.
         for (name, preset, method, depth, baseline) in [
-            ("cx", None, Method::TrBdf2, 1, 0x2ae0_258d_db94_5325_u64),
-            ("ax", ax, Method::TrBdf2, 3, 0x1b5f_57fc_a523_073e),
-            ("mx", mx, Method::SpiceTrap, 1, 0xcc36_043e_2fa7_205d),
+            ("cx", None, Method::TrBdf2, 1, 0x896a_7a9c_340c_48ac_u64),
+            ("ax", ax, Method::TrBdf2, 3, 0x3a53_4e23_e99a_52e3),
+            ("mx", mx, Method::SpiceTrap, 1, 0x5ca6_4449_2fec_7dfa),
         ] {
             let mut reference = None;
             for workers in [1, 4, 8] {

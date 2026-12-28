@@ -1824,7 +1824,7 @@ fn switching_mos1_transient_bits() -> Result<()> {
         b.mos1(Mos1::new(crate::MosType::Nmos, out, gate, GROUND, GROUND));
     }
     b.capacitor(out, GROUND, 1e-10);
-    check_switching_trace(b.build()?, out, 0x828b_c077_a83f_155d)
+    check_switching_trace(b.build()?, out, 0x9cb3_e52e_8b9a_f56c)
 }
 
 #[test]
