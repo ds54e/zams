@@ -5628,12 +5628,21 @@ fn solve_constraints(
         bool,
     ) -> Result<Vec<f64>>,
 ) -> Result<Vec<f64>> {
-    let (mut original, col_rows) = compact_constraints(equations, columns);
+    let (mut original, mut col_rows) = compact_constraints(equations, columns);
     if original
         .iter()
         .any(|(row, _, _)| row.last().is_some_and(|&(k, _)| k >= columns))
     {
         return Err(error("constraint column out of bounds"));
+    }
+
+    if jump_kcl.is_some() {
+        for row in differentiated_cutsets(&original, required.end)? {
+            for &(j, _) in &row.0 {
+                col_rows[j].push(original.len());
+            }
+            original.push(row);
+        }
     }
 
     let incidence = || {
@@ -5831,12 +5840,277 @@ fn constraint_error(original: &[ConstraintRow], x: &[f64]) -> f64 {
     worst
 }
 
+// A cutset is a combination of KCL rows in which all displacement
+// currents and all non-winding terms cancel. Expose its derivative before
+// solving for the state: a large free common-mode voltage rate can otherwise
+// hide a violation of the combined equation in every individual residual.
+fn differentiated_cutsets(rows: &[ConstraintRow], n: usize) -> Result<Vec<ConstraintRow>> {
+    // In each fixed-charge MNA pair, match the stored flux to the rates
+    // in KVL. The self-inductance is negative even for coupled windings.
+    let mut winding = vec![false; n];
+    for (i, [charge, (row, _, _)]) in rows.as_chunks::<2>().0.iter().take(n).enumerate() {
+        let (state, rates) = row.split_at(row.partition_point(|&(j, _)| j < n));
+        let stored = charge.0.iter().copied().take_while(|&(j, _)| j < n);
+        let voltage = match state {
+            [(_, a)] => a.abs() == 1.,
+            [(_, a), (_, b)] => a.abs() == 1. && *a == -*b,
+            _ => false,
+        };
+        winding[i] = voltage
+            && rates.iter().any(|&(j, a)| j == n + i && a < 0.)
+            && rates.iter().map(|&(j, a)| (j - n, a)).eq(stored);
+    }
+    if !winding.contains(&true) {
+        return Ok(Vec::new());
+    }
+    reduce_cutsets(rows, &winding)
+}
+
+// solve_jump_trial replaces the first plate KCL by the group sum and
+// appends its derivative. Recover the magnitude before that sum cancelled
+// internal conductances. The other plates still carry their individual G
+// rows, so the missing contribution is the sum less those retained rows.
+fn seed_plate_peaks(
+    rows: &[ConstraintRow],
+    laws: &mut [ConstraintRow],
+    incidence: &[Vec<usize>],
+    position: &[usize],
+    columns: &mut [CutsetColumn],
+) {
+    let n = incidence.len();
+    if rows.len() <= 2 * n {
+        return;
+    }
+    let pairs = rows.as_chunks::<2>().0;
+    let mut seen = vec![false; n];
+    for (i, [charge, (sum, _, _)]) in pairs.iter().take(n).enumerate() {
+        if seen[i]
+            || charge.0.last().is_none_or(|&(j, _)| j >= n)
+            || sum.last().is_none_or(|&(j, _)| j >= n)
+        {
+            continue;
+        }
+        // Match the projected KCL exactly. In particular a voltage-source
+        // law sharing a column must never inherit the conductance scale.
+        let Some(candidates) = sum
+            .iter()
+            .map(|&(j, _)| &incidence[j])
+            .min_by_key(|ids| ids.len())
+        else {
+            continue;
+        };
+        let Some(&id) = candidates.iter().rev().find(|&&id| {
+            laws[id]
+                .0
+                .iter()
+                .copied()
+                .eq(sum.iter().map(|&(j, a)| (n + j, a)))
+        }) else {
+            continue;
+        };
+        let mut plates = vec![i];
+        seen[i] = true;
+        let mut retained = BTreeMap::<usize, (f64, CutsetPeak)>::new();
+        while let Some(p) = plates.pop() {
+            let [q, kcl] = &pairs[p];
+            for &(j, _) in q.0.iter().take_while(|&&(j, _)| j < n) {
+                if !seen[j] {
+                    seen[j] = true;
+                    plates.push(j);
+                }
+            }
+            if p != i {
+                for &(j, a) in kcl.0.iter().take_while(|&&(j, _)| j < n) {
+                    // Scale first so opposing near-maximum stamps can be
+                    // added in magnitude without overflowing.
+                    let term = ROUND_OFF * a;
+                    let (total, peak) = retained.entry(j).or_default();
+                    *total += term;
+                    peak.roundoff += term.abs();
+                    peak.steps += 1;
+                }
+            }
+        }
+        laws[id].0.retain(|&(k, a)| {
+            let j = k - n;
+            if let (Some(col), Some(&(total, mut peak))) =
+                (columns.get_mut(position[j]), retained.get(&j))
+            {
+                let net = ROUND_OFF * a;
+                peak.roundoff += (net - total).abs();
+                // Even an exact final subtraction can expose rounding
+                // from parallel stamps in the individual plate rows.
+                if a.abs() <= peak.stamp_bound(peak.steps - 1) {
+                    return false;
+                }
+                if peak.roundoff > net.abs() {
+                    col.peaks.insert(id, peak);
+                }
+            }
+            true
+        });
+    }
+}
+
+fn reduce_cutsets(
+    equations: impl AsRef<[ConstraintRow]>,
+    winding: &[bool],
+) -> Result<Vec<ConstraintRow>> {
+    let rows = equations.as_ref();
+    let n = winding.len();
+    // Use the supplied rate laws only. A zero plate current at a corner
+    // says nothing about its slope. Pure winding laws are already explicit.
+    let mut laws = Vec::new();
+    let mut incidence = vec![Vec::new(); n];
+    let mut algebraic = vec![None; n];
+    for (i, (row, rhs, floor)) in rows.iter().enumerate() {
+        if row.first().is_some_and(|&(j, _)| j >= n) && row.iter().any(|&(j, _)| !winding[j - n]) {
+            // An algebraic pair is the same law on rates and on states.
+            // A projected plate derivative is appended after the pairs.
+            if i < 2 * n
+                && i % 2 == 0
+                && rows.get(i + 1).is_some_and(|(state, _, _)| {
+                    state
+                        .iter()
+                        .copied()
+                        .eq(row.iter().map(|&(j, a)| (j - n, a)))
+                })
+            {
+                algebraic[i / 2] = Some(laws.len());
+            }
+            for &(j, _) in row {
+                incidence[j - n].push(laws.len());
+            }
+            laws.push((row.clone(), *rhs, *floor));
+        }
+    }
+    // Take the Schur complement of the conductance block before touching
+    // the plates. Pivoting each internal node on its own KCL keeps the
+    // conductance multipliers bounded by one, even along a long chain.
+    // Leave zero-diagonal laws (e.g. ideal sources) until after that block.
+    let mut order: Vec<_> = (0..n)
+        .filter(|&j| !incidence[j].is_empty() && !winding[j])
+        .collect();
+    order.sort_unstable_by_key(|&j| {
+        let block = match algebraic[j] {
+            Some(id) if incidence[j].binary_search(&id).is_ok() => 0,
+            Some(_) => 1,
+            None => 2,
+        };
+        (block, incidence[j].len(), j)
+    });
+    let first = order.len();
+    order.extend((0..n).filter(|&j| !incidence[j].is_empty() && winding[j]));
+    if first == order.len() || first == 0 {
+        return Ok(Vec::new());
+    }
+    // The winding columns retain their relative order, so the final
+    // rows map back to sorted rate columns without another permutation.
+    let mut position = vec![0; n];
+    for (k, &j) in order.iter().enumerate() {
+        position[j] = k;
+    }
+    let mut internal: Vec<_> = order[..first]
+        .iter()
+        .map(|&j| CutsetColumn {
+            kcl: algebraic[j],
+            peaks: BTreeMap::new(),
+        })
+        .collect();
+    seed_plate_peaks(rows, &mut laws, &incidence, &position, &mut internal);
+    let columns = order
+        .iter()
+        .map(|&j| std::mem::take(&mut incidence[j]))
+        .collect();
+    for (row, _, _) in &mut laws {
+        for (j, _) in row.iter_mut() {
+            *j = position[*j - n];
+        }
+        row.sort_unstable_by_key(|&(j, _)| j);
+    }
+    let pivots = ordered_pivots(&mut laws, columns, false, &mut internal, |_| {})?;
+    let mut cuts = Vec::new();
+    for (id, j, _) in pivots {
+        if j >= first {
+            let (mut row, rhs, floor) = std::mem::take(&mut laws[id]);
+            for (j, _) in &mut row {
+                *j = n + order[*j];
+            }
+            cuts.push((row, rhs, floor));
+        }
+    }
+    Ok(cuts)
+}
+
 fn eliminate_ordered(
     mut rows: Vec<ConstraintRow>,
-    mut col_rows: Vec<Vec<usize>>,
+    col_rows: Vec<Vec<usize>>,
     required: std::ops::Range<usize>,
     retry: bool,
 ) -> Result<Vec<f64>> {
+    let mut free = vec![Vec::new(); col_rows.len()];
+    let pivots = ordered_pivots(&mut rows, col_rows, retry, &mut [], |j| {
+        free[j].push((j, 1.))
+    })?;
+    constraint_back_substitution(&rows, &pivots, free, required)
+}
+
+struct CutsetColumn {
+    kcl: Option<usize>,
+    peaks: BTreeMap<usize, CutsetPeak>,
+}
+
+// Fill carries the errors of earlier pivots without adding another leg
+// to the original diagonal. Keep that absolute error separate.
+#[derive(Clone, Copy, Default)]
+struct CutsetPeak {
+    roundoff: f64,
+    steps: usize,
+    inherited: f64,
+}
+
+impl CutsetPeak {
+    fn new(value: f64) -> Self {
+        Self {
+            roundoff: ROUND_OFF * value.abs(),
+            ..Self::default()
+        }
+    }
+
+    fn stamp_bound(self, steps: usize) -> f64 {
+        // Each addition can cost half an epsilon on the original scale.
+        // Steps count neighbours, so allow at least 64 epsilons for
+        // parallel elements accumulated into the same matrix entries.
+        self.roundoff * (0.5 * steps as f64).max(64.)
+    }
+
+    fn bound(self) -> f64 {
+        self.stamp_bound(self.steps) + self.inherited
+    }
+
+    fn update(&mut self, from: Self, weight: f64, error: f64) {
+        let carry = if self.roundoff != 0. && from.roundoff != 0. {
+            // Either row can carry the original diagonal after a pivot
+            // tie. Keep its scale when removing another stamped leg.
+            self.roundoff = self.roundoff.max(weight * from.roundoff);
+            self.steps = self.steps.max(from.steps) + 1;
+            from.inherited
+        } else {
+            // A fill entry has no original stamp. Transfer its absolute
+            // error without counting another addition to the diagonal.
+            from.bound()
+        };
+        self.inherited += weight * carry + error;
+    }
+}
+
+fn ordered_pivots(
+    rows: &mut [ConstraintRow],
+    mut col_rows: Vec<Vec<usize>>,
+    retry: bool,
+    internal: &mut [CutsetColumn],
+    mut free: impl FnMut(usize),
+) -> Result<Vec<ConstraintPivot>> {
     let columns = col_rows.len();
     // A singleton created by elimination can amplify the preceding
     // cancellation at every stage of a capacitive ladder.
@@ -5849,8 +6123,7 @@ fn eliminate_ordered(
     let mut stamp = 0_u32;
     let mut scratch = Vec::new();
     let mut pivots = vec![];
-    let mut free = vec![Vec::<(usize, f64)>::new(); columns];
-    for (j, dependencies) in free.iter_mut().enumerate() {
+    for j in 0..columns {
         let start = pivots.len();
         // Cancellation leaves stale IDs, and reinsertion can duplicate them.
         // All earlier columns have been eliminated from every active row.
@@ -5868,6 +6141,7 @@ fn eliminate_ordered(
             seen_stamp[id] = stamp;
             rows[id].0.first().is_some_and(|&(c, _)| c == j)
         });
+        let kcl = internal.get(j).and_then(|col| col.kcl);
         let candidate = incident
             .iter()
             .map(|&id| {
@@ -5877,7 +6151,7 @@ fn eliminate_ordered(
                 let r = &rows[id].0;
                 let singleton =
                     r.len() == 1 && orig_singleton.as_ref().is_none_or(|initial| initial[id]);
-                (id, singleton, r[0].1.abs())
+                (id, (kcl == Some(id), singleton), r[0].1.abs())
             })
             .max_by(|a, b| {
                 a.1.cmp(&b.1)
@@ -5885,7 +6159,7 @@ fn eliminate_ordered(
                     .then_with(|| pos[a.0].cmp(&pos[b.0]))
             });
         let Some((pivot_id, _, _)) = candidate else {
-            dependencies.push((j, 1.));
+            free(j);
             continue;
         };
         let p = pos[pivot_id];
@@ -5901,6 +6175,19 @@ fn eliminate_ordered(
             let (other, rhs, _) = &mut rows[id];
             let v = other[0].1;
             let m = v / d;
+            // For z = old - (v/d)*a, errors in v and d enter with weights
+            // |a/d| and |m*a/d|, both at most one in the conductance
+            // block. An untouched KCL diagonal already sums its legs.
+            let multiplier_error = internal.get(j).map_or(0., |col| {
+                let diagonal = if kcl == Some(pivot_id) {
+                    CutsetPeak::new(d).bound()
+                } else {
+                    0.
+                };
+                let ed = col.peaks.get(&pivot_id).map_or(diagonal, |p| p.bound());
+                let ev = col.peaks.get(&id).map_or(0., |p| p.bound());
+                (ev + m.abs() * ed).min(v.abs()) / d.abs()
+            });
             *rhs -= m * b;
             // Copy untouched entries verbatim. Only pivot columns take
             // part in the subtraction, with +0 as the old value for fill.
@@ -5912,9 +6199,28 @@ fn eliminate_ordered(
                 }
                 let previous = tail.next_if(|&(c, _)| c == k);
                 let old = previous.map_or(0., |(_, v)| v);
-                let z = old - m * a;
+                let change = m * a;
+                let z = old - change;
                 if z.abs() <= 2. * ROUND_OFF * old.abs() {
+                    if let Some(col) = internal.get_mut(k) {
+                        col.peaks.remove(&id);
+                    }
                     continue;
+                }
+                if let Some(col) = internal.get_mut(k) {
+                    let from = col
+                        .peaks
+                        .get(&pivot_id)
+                        .copied()
+                        .unwrap_or(CutsetPeak::new(a));
+                    let mut peak = col.peaks.remove(&id).unwrap_or(CutsetPeak::new(old));
+                    peak.update(from, m.abs(), a.abs() * multiplier_error);
+                    // A small fill or a surviving weak coupling is not a
+                    // cancellation unless the result shrank below both terms.
+                    if z.abs() < old.abs() && z.abs() < change.abs() && z.abs() <= peak.bound() {
+                        continue;
+                    }
+                    col.peaks.insert(id, peak);
                 }
                 scratch.push((k, z));
                 if previous.is_none() && k < columns {
@@ -5927,7 +6233,7 @@ fn eliminate_ordered(
         rows[pivot_id] = (r, b, floor);
         pivots.push((pivot_id, j, d));
     }
-    constraint_back_substitution(&rows, &pivots, free, required)
+    Ok(pivots)
 }
 
 type DegreeHeap = BinaryHeap<Reverse<(usize, usize)>>;
@@ -6346,6 +6652,9 @@ fn constraint_back_substitution(
     }
     Ok(x)
 }
+
+#[cfg(test)]
+mod jump_tests;
 
 #[cfg(test)]
 #[path = "linear_worker_tests.rs"]
