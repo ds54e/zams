@@ -2,16 +2,18 @@
 //! requires the normal frontend and circuit builder for every selected point.
 mod inventory;
 use crate::{
-    cards::{physical_card, split},
+    cards::{physical_card, split, IncludeSite},
     deck, front, quoted,
     source_text::SourceText,
     Result,
 };
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     io::{self, Write},
     path::Path,
     process::ExitCode,
+    rc::Rc,
 };
 use zams_cli::json_envelope::v1_header;
 use zams_solve::{SourceLine, SpiceLine};
@@ -86,6 +88,11 @@ pub(crate) struct Card {
     pub spice: bool,
 }
 
+fn spectre_group(field: &str) -> Option<Vec<&str>> {
+    let body = field.strip_prefix('(')?.strip_suffix(')')?;
+    front::grouped_fields(body, true).ok()
+}
+
 struct Entry {
     origin: SourceLine,
     card: String,
@@ -102,6 +109,9 @@ impl Entry {
             }
             Some(s) if s.contains("missing diode node") => {
                 "Supply both diode terminals before the model name, for example D1 out 0 dm."
+            }
+            Some(s) if s.contains("does not support transient noise (trannoise_") => {
+                "Use .meas or zams wave soa to check limits on a noisy waveform."
             }
             Some(s) if s.contains("model") || s.contains("OSDI") => {
                 "Check the model type and parameters or install the matching OSDI provider."
@@ -246,13 +256,23 @@ fn validate_outputs(
 
 // Reconcile the original logical cards with the final report.
 // Generated devices may share one source location (e.g. LTspice ESR).
-type Sites = BTreeSet<crate::cards::IncludeSite>;
-// A scripted HSPICE sweep can bind its control vectors only after the
-// planner has expanded table rows and lowered the analysis modifiers.
+type Sites = BTreeSet<IncludeSite>;
+// The batch planner owns the checks. Share only the first diagnostic per
+// source card with the report, across all instances and sweep points.
+type NoiseIssues = Rc<RefCell<BTreeMap<IncludeSite, String>>>;
+
+#[derive(Default)]
+struct Inventory {
+    entries: Vec<Entry>,
+    sites: Sites,
+    noise: NoiseIssues,
+}
+
+// Batch validation calls this hook after binding each scheduled point.
 pub(crate) struct ControlChecks {
-    declarations: inventory::Declarations,
-    program: Vec<(SourceLine, String)>,
-    scheduled: Vec<crate::cards::Analysis>,
+    program: Option<ControlProgram>,
+    monitors: BTreeMap<IncludeSite, String>,
+    noise: NoiseIssues,
 }
 
 impl ControlChecks {
@@ -261,6 +281,70 @@ impl ControlChecks {
         deck: &deck::LoadedDeck,
         circuit: &zams_solve::Circuit,
     ) -> Result<()> {
+        if let Some(program) = &self.program {
+            program.check(deck, circuit)?;
+        }
+        let Some((_, stop)) = deck.tran else {
+            return Ok(());
+        };
+        let Some(first) = deck.options.keys().find(|k| k.starts_with("trannoise_")) else {
+            return Ok(());
+        };
+        // Keep the bound deck intact. Removing a bad fmax during card recovery
+        // would make valid settings on other cards appear to lack an fmax.
+        let mut issues = self.noise.borrow_mut();
+        for monitor in &deck.soa {
+            let Some(origin) = &monitor.origin else {
+                return crate::sim::noise::reject_unsupported(deck, "limit monitor");
+            };
+            let site = (origin.file.clone(), origin.line);
+            if issues.contains_key(&site) {
+                continue;
+            }
+            // Lowering turns .biaschk into .assert. Deferred includes may
+            // only become visible during elaboration.
+            let name = self
+                .monitors
+                .get(&site)
+                .cloned()
+                .unwrap_or_else(|| split(&source_card(origin)).0.to_ascii_lowercase());
+            if let Err(e) = crate::sim::noise::reject_unsupported(deck, &name) {
+                issues.insert(site, format!("{origin}: {e}"));
+            }
+        }
+        if let Err(e) = deck.noise_config(circuit, &BTreeMap::new(), stop) {
+            let reason = e.to_string();
+            // Model checks can already identify the offending device.
+            if diagnostic_origin(&reason).is_some() {
+                return Err(e);
+            }
+            // Separate .options cards can supply individual settings. Use
+            // the one named by the simulator, or the first for missing fmax.
+            let key = deck.options.keys().find(|k| {
+                k.strip_prefix("trannoise_")
+                    .is_some_and(|name| reason.contains(name))
+            });
+            let Some(origin) = deck.option_origins.get(key.unwrap_or(first)) else {
+                return Err(e);
+            };
+            issues
+                .entry((origin.file.clone(), origin.line))
+                .or_insert_with(|| format!("{origin}: {reason}"));
+        }
+        Ok(())
+    }
+}
+
+// A scripted HSPICE sweep can bind its control vectors only after the
+// planner has expanded table rows and lowered the analysis modifiers.
+struct ControlProgram {
+    declarations: inventory::Declarations,
+    program: Vec<(SourceLine, String)>,
+    scheduled: Vec<crate::cards::Analysis>,
+}
+
+impl ControlProgram {
+    fn check(&self, deck: &deck::LoadedDeck, circuit: &zams_solve::Circuit) -> Result<()> {
         self.declarations
             .check_control(&self.program, &self.scheduled, deck, circuit)
     }
@@ -270,11 +354,15 @@ fn evaluate(
     path: &Path,
     src: &str,
     dialect: &str,
-    entries: &mut Vec<Entry>,
-    sites: &mut Sites,
+    report: &mut Inventory,
     flags: &BTreeMap<String, String>,
     frequency: Option<f64>,
 ) -> Result<()> {
+    let Inventory {
+        entries,
+        sites,
+        noise,
+    } = report;
     let tran = src.lines().any(|line| {
         let (cmd, args) = split(physical_card(line, None));
         cmd.eq_ignore_ascii_case(".tran") || split(args).0 == "tran"
@@ -319,6 +407,7 @@ fn evaluate(
         inventory::Declarations::new(inventory().map(|(spice, text, _)| (spice, text)));
     let mut outputs = Vec::new();
     let mut parasitics = Sites::new();
+    let mut monitors = BTreeMap::new();
     let mut language = None;
     let mut in_table = false;
     for (index, (spice, text, source)) in inventory().enumerate() {
@@ -353,6 +442,9 @@ fn evaluate(
         }
         let (cmd, args) = split(text);
         let cmd = cmd.to_ascii_lowercase();
+        if matches!(cmd.as_str(), ".assert" | ".biaschk" | ".soa") {
+            monitors.insert((origin.file.clone(), origin.line), cmd.clone());
+        }
         if declarations.scope_at[index] == 0
             && (matches!(cmd.as_str(), ".save" | ".probe" | ".print")
                 || (!card.spice && cmd == "save"))
@@ -406,18 +498,11 @@ fn evaluate(
                 .err()
                 .map(|e| front::located(line, e));
         }
-        // A cell's formals (including a pin named gnd) need their lexical scope.
-        if read.is_err()
-            && !card.spice
-            && !table_row
-            && issue.is_none()
-            && declarations.scope_at[index] == 0
-        {
-            issue = crate::spectre::check_statement(text, origin, |master| {
-                declarations.known(0, master, true)
-            })
-            .err()
-            .map(|e| e.to_string());
+        if read.is_err() && !card.spice && !table_row && issue.is_none() {
+            issue = declarations
+                .check_statement(index, text, origin)
+                .err()
+                .map(|e| e.to_string());
         }
         entries.push(Entry {
             origin: origin.clone(),
@@ -439,13 +524,19 @@ fn evaluate(
         crate::batch_plan::select_control(&mut cards)?;
     }
     use crate::cards::{Analysis, Directive};
-    let controls = controls.map(|declarations| ControlChecks {
+    let controls = controls.map(|declarations| ControlProgram {
         declarations,
         program: cards.control.program.clone(),
         scheduled: cards.spectre_batch.iter().map(|a| a.kind).collect(),
     });
+    let mut checks = ControlChecks {
+        program: None,
+        monitors,
+        noise: Rc::clone(noise),
+    };
     if batch && cards.lines.iter().any(|line| has_batch_sweep(&line.text)) {
-        return crate::batch_plan::validate(cards, path, controls);
+        checks.program = controls;
+        return crate::batch_plan::validate(cards, path, Some(checks));
     }
     // A flat deck can be checked at the original card sites before the
     // batch planner filters outputs by analysis. Multi-analysis decks need
@@ -469,7 +560,7 @@ fn evaluate(
                 ),
             });
     if batch && cards.control.program.is_empty() && needs_plan {
-        return crate::batch_plan::validate(cards, path, None);
+        return crate::batch_plan::validate(cards, path, Some(checks));
     }
     // Collect independent errors from flat SPICE decks. Recovery uses only
     // this in-memory inventory. Never run or publish a repaired deck.
@@ -539,6 +630,9 @@ fn evaluate(
                     }
                 }
                 crate::soa::bind(&point, &circuit, point.soa.iter(), point.tran.is_some())?;
+                if !batch && matches!(mode, None | Some("tran" | "trannoise")) {
+                    checks.check(&point, &circuit)?;
+                }
                 for name in point
                     .dc
                     .iter()
@@ -645,7 +739,7 @@ fn evaluate(
     // Keep the per-card diagnostics above for programs and implicit OP
     // decks, then require the same schedulable plan as direct execution.
     if batch {
-        crate::batch_plan::validate(cards, path, None)?;
+        crate::batch_plan::validate(cards, path, Some(checks))?;
     }
     Ok(())
 }
@@ -665,13 +759,7 @@ fn has_batch_sweep(text: &str) -> bool {
             }))
 }
 
-// The frontend also reports errors that arise before a Cards object exists,
-// e.g. a bad language header or an include that failed to open.
-fn failure(root: &Path, reason: &str) -> Entry {
-    let mut origin = SourceLine {
-        file: root.into(),
-        line: 1,
-    };
+fn diagnostic_origin(reason: &str) -> Option<SourceLine> {
     for (i, _) in reason.rmatch_indices(':') {
         let Some((number, _)) = reason[i + 1..].split_once(':') else {
             continue;
@@ -683,14 +771,17 @@ fn failure(root: &Path, reason: &str) -> Entry {
         let file = file.rsplit(": ").next().unwrap_or(file);
         let file = file.find('/').map_or(file, |n| &file[n..]);
         if Path::new(file).is_file() {
-            origin = SourceLine {
+            return Some(SourceLine {
                 file: Path::new(file).into(),
                 line,
-            };
-            break;
+            });
         }
     }
-    let card = SourceText::load(&origin.file)
+    None
+}
+
+fn source_card(origin: &SourceLine) -> String {
+    SourceText::load(&origin.file)
         .and_then(SourceText::text)
         .ok()
         .and_then(|s| {
@@ -698,10 +789,19 @@ fn failure(root: &Path, reason: &str) -> Entry {
                 .nth(origin.line.saturating_sub(1))
                 .map(|l| l.trim().to_owned())
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+// The frontend also reports errors that arise before a Cards object exists,
+// e.g. a bad language header or an include that failed to open.
+fn failure(root: &Path, reason: &str) -> Entry {
+    let origin = diagnostic_origin(reason).unwrap_or_else(|| SourceLine {
+        file: root.into(),
+        line: 1,
+    });
     Entry {
+        card: source_card(&origin),
         origin,
-        card,
         issue: Some(reason.into()),
     }
 }
@@ -865,6 +965,10 @@ fn validate_options(flags: &mut BTreeMap<String, String>) -> Result<Option<f64>>
 }
 
 pub(super) fn run(args: &[String]) -> Result<ExitCode> {
+    run_with_output(args, crate::outcome::stdout())
+}
+
+fn run_with_output(args: &[String], mut out: impl Write) -> Result<ExitCode> {
     let Some(mut flags) = crate::parse_flags_with_inputs(
         args.iter().cloned(),
         &[
@@ -882,7 +986,7 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
         |_| Ok("deck"),
     )?
     else {
-        writeln!(crate::outcome::stdout(), "{HELP}")?;
+        writeln!(out, "{HELP}")?;
         return Ok(ExitCode::SUCCESS);
     };
     let file = flags.remove("deck").ok_or(HELP)?;
@@ -927,17 +1031,13 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
         Err(e) => return crate::input_error("compat", format!("{file}: {e}").into(), json),
     };
     let dialect = dialect(&path, &src);
-    let mut entries = Vec::new();
-    let mut sites = Sites::new();
-    let result = evaluate(
-        &path,
-        &src,
-        dialect,
-        &mut entries,
-        &mut sites,
-        &flags,
-        frequency,
-    );
+    let mut report = Inventory::default();
+    let result = evaluate(&path, &src, dialect, &mut report, &flags, frequency);
+    let Inventory {
+        mut entries,
+        mut sites,
+        noise,
+    } = report;
     for (i, raw) in src.lines().enumerate() {
         let line = physical_card(raw, None);
         let cmd = split(line).0.to_ascii_lowercase();
@@ -986,6 +1086,22 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
             entries.push(issue);
         }
     }
+    let mut noise = noise.take();
+    if !noise.is_empty() {
+        for entry in &mut entries {
+            if let Some(reason) = noise.remove(&(entry.origin.file.clone(), entry.origin.line)) {
+                entry.issue.get_or_insert(reason);
+            }
+        }
+        for ((file, line), reason) in noise {
+            let origin = SourceLine { file, line };
+            entries.push(Entry {
+                card: source_card(&origin),
+                origin,
+                issue: Some(reason),
+            });
+        }
+    }
     entries.sort_by(|a, b| (&a.origin.file, a.origin.line).cmp(&(&b.origin.file, b.origin.line)));
     let mut supported = BTreeSet::new();
     for entry in &entries {
@@ -1010,7 +1126,7 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
     } else {
         "unsupported"
     };
-    let mut out = io::BufWriter::new(crate::outcome::stdout());
+    let mut out = io::BufWriter::new(out);
     if json {
         let list = crate::quoted_list(&supported);
         let header = v1_header(None, status);
@@ -1042,4 +1158,142 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
     } else {
         crate::outcome::Exit::Input.code()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{machine::object, Scratch};
+
+    fn check(cards: &str, args: &[&str], issue: Option<&str>) -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("noise.sp");
+        let src = format!("* RC\nR1 out 0 1k\nC1 out 0 1p\n.tran 1n 1u\n{cards}");
+        std::fs::write(&path, format!("{src}\n.end\n"))?;
+        let mut flags = vec![path.display().to_string(), "--json".into()];
+        flags.extend(args.iter().map(|s| s.to_string()));
+        let mut out = Vec::new();
+        let code = run_with_output(&flags, &mut out)?;
+        let text = String::from_utf8(out)?;
+        let report = object(&text)?;
+        assert_eq!(report["silent_ignores"], "0", "{text}");
+        if let Some(reason) = issue {
+            assert_eq!(code, ExitCode::from(3), "{text}");
+            assert_eq!(report["unsupported_count"], "1", "{text}");
+            let rows = crate::machine::array(report["cards"])?;
+            let row = object(rows.last().unwrap())?;
+            assert_eq!(row["status"], r#""unsupported""#, "{text}");
+            assert_eq!(row["card"], quoted(src.lines().last().unwrap()));
+            assert_eq!(row["file"], quoted(&path.to_string_lossy()));
+            assert_eq!(row["line"], src.lines().count().to_string());
+            assert!(row["diagnostic"].contains(reason), "{text}");
+        } else {
+            assert_eq!(code, ExitCode::SUCCESS, "{text}");
+            assert_eq!(report["unsupported_count"], "0", "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn trannoise_conflicts_name_the_original_monitor() -> Result<()> {
+        for monitor in [".assert v(out) 1", ".soa v(out) 1", ".biaschk v(out) max=1"] {
+            let cards = format!(".trannoise fmax=1g\n{monitor}");
+            let reason = format!("{} does not support transient noise", split(monitor).0);
+            check(&cards, &[], Some(&reason))?;
+            check(&cards, &["--analysis", "tran"], Some(&reason))?;
+            check(monitor, &[], None)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn trannoise_reports_each_active_card_once_across_sweep_points() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("sweep.sp");
+        std::fs::write(dir.0.join("limits.inc"), "* limits\n.biaschk v(p) max=3\n")?;
+        std::fs::write(
+            &path,
+            "* RC
+R1 out 0 1k
+C1 out 0 1p
+.tran 1n 1u
+.step param bw list 1g 0
+.trannoise fmax={bw}
+.assert v(out) 1
+.if (bw)
+.soa v(out) 2
+.else
+X1 out cell
+.endif
+.subckt cell p
+.include limits.inc
+.ends
+.if 0
+.assert v(out) 4
+.endif
+.end",
+        )?;
+        for mode in [None, Some("tran"), Some("trannoise")] {
+            let mut args = vec![path.display().to_string()];
+            if let Some(name) = mode {
+                args.extend(["--analysis".into(), name.into()]);
+            }
+            let mut out = Vec::new();
+            let code = run_with_output(&args, &mut out)?;
+            let text = String::from_utf8(out)?;
+            assert_eq!(code, ExitCode::from(3), "{text}");
+            for expected in [
+                "sweep.sp:6 unsupported .trannoise fmax={bw}",
+                "sweep.sp:7 unsupported .assert v(out) 1",
+                "sweep.sp:9 unsupported .soa v(out) 2",
+                "limits.inc:2: .biaschk does not support transient noise",
+                "4 unsupported, 0 silent ignores",
+            ] {
+                assert!(text.contains(expected), "{text}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn trannoise_checks_settings_at_each_selected_point() -> Result<()> {
+        for (settings, reason) in [
+            ("seed=2", "require a noise fmax"),
+            ("fmax=0", "finite positive cell width"),
+            ("fmax=1g scale=-1", "noise scale must be nonnegative"),
+            ("fmax=1e15", "limit of 1e7 cells"),
+            ("fmax=auto", "requires an explicit .tran tmax"),
+        ] {
+            let cards = format!(".trannoise {settings}");
+            check(&cards, &[], Some(reason))?;
+            check(&cards, &["--analysis", "trannoise"], Some(reason))?;
+        }
+        check(
+            ".op\n.step param bw list 1g 0\n.trannoise fmax={bw}",
+            &[],
+            Some("finite positive cell width"),
+        )?;
+        check(
+            ".trannoise fmax=1g\n.options trannoise_scale=-1",
+            &[],
+            Some("noise scale must be nonnegative"),
+        )?;
+        check(
+            ".trannoise seed=2\n.options trannoise_fmax=0",
+            &["--analysis", "tran"],
+            Some("finite positive cell width"),
+        )?;
+        check(
+            ".model rm r(kf=1e-14)\n.trannoise fmax=1g\nR2 out 0 rm 1k",
+            &[],
+            Some("requires explicit flicker noise selection"),
+        )?;
+        check(".trannoise fmax=1g", &[], None)?;
+        check(
+            ".if 0\n.assert v(out) 1\n.endif\n.trannoise fmax=1g scale=0",
+            &[],
+            None,
+        )?;
+        check(".op\n.trannoise fmax=0", &["--analysis", "op"], None)
+    }
 }

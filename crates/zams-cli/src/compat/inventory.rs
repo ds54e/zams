@@ -1,14 +1,14 @@
 //! Static checks for cards that may never reach instance elaboration.
 use super::{front, split, Card};
 use crate::{
-    cards::{Analysis, Directive},
+    cards::{self, Analysis, Directive},
     deck::{LoadedDeck, Probe},
     expr::Expr,
     probe_core::Signal,
     Result,
 };
 use std::collections::BTreeSet;
-use zams_solve::Circuit;
+use zams_solve::{Circuit, SourceLine};
 
 #[derive(Default)]
 struct Scope {
@@ -66,18 +66,20 @@ impl Declarations {
                     .terminals
                     .extend(args.split_whitespace().map(str::to_ascii_lowercase)),
                 (true, ".subckt") | (false, "subckt") => {
-                    scopes[scope].cells.insert(name);
+                    let name = front::subckt_name(args);
+                    scopes[scope].cells.insert(name.to_ascii_lowercase());
                     scopes.push(Scope {
                         parent: scope,
                         ..Default::default()
                     });
                     scope = scopes.len() - 1;
                     scopes[scope].collect_parameters(args);
+                    let fields =
+                        front::grouped_fields(&args[name.len()..], !spice).unwrap_or_default();
+                    let (pins, _) = front::parameters::split_assignments(&fields);
                     scopes[scope].terminals.extend(
-                        split(args)
-                            .1
-                            .split_whitespace()
-                            .flat_map(front::terminal_fields)
+                        pins.iter()
+                            .flat_map(|pin| front::terminal_fields(pin))
                             .map(str::to_ascii_lowercase),
                     );
                 }
@@ -252,7 +254,88 @@ impl Declarations {
         Ok(())
     }
 
-    pub(super) fn known(&self, scope: usize, name: &str, cell: bool) -> bool {
+    pub(super) fn check_statement(
+        &self,
+        index: usize,
+        text: &str,
+        origin: &SourceLine,
+    ) -> Result<()> {
+        use cards::vocabulary::{lookup, Dialect, Scope as Context};
+        let scope = self.scope_at[index];
+        let check = |statement: &str| {
+            crate::spectre::check_statement(statement, origin, |master| {
+                self.known(scope, master, true)
+            })
+        };
+        if scope == 0 {
+            return check(text);
+        }
+        let fields = front::grouped_fields(text, true).unwrap_or_default();
+        let (pos, args) = front::parameters::split_assignments(&fields);
+        let statement = match pos {
+            [name, "info", rest @ ..]
+                if lookup(name, Dialect::Spectre, Context::Statement).is_none()
+                    && (rest.is_empty() || matches!(rest, [group] if group.starts_with('('))) =>
+            {
+                return Err(format!("{origin}: info requires top level").into());
+            }
+            _ if self.scopes[scope].terminals.contains("gnd") => {
+                Self::alias_ground(text, pos, args)
+            }
+            _ => None,
+        };
+        check(statement.as_deref().unwrap_or(text))
+    }
+
+    // Isolated lowering would mistake a local gnd formal for a top-level
+    // net. Use the same private name for pins and expression references.
+    fn alias_ground(text: &str, pos: &[&str], args: &[&str]) -> Option<String> {
+        let group;
+        let (pos, args) = match (pos, args) {
+            ([head @ .., tail], []) if tail.starts_with('(') && tail.contains('=') => {
+                group = super::spectre_group(tail)?;
+                (head, &group[..])
+            }
+            _ => (pos, args),
+        };
+        let mut ground = Vec::new();
+        let mut terminal = |pin: &str| {
+            if pin.eq_ignore_ascii_case("gnd") {
+                ground.extend(text.substr_range(pin));
+            }
+        };
+        if let [_, pins @ .., _] = pos {
+            pins.iter()
+                .flat_map(|pin| front::terminal_fields(pin))
+                .for_each(&mut terminal);
+        }
+        // Visit keys and values in source order so the ranges can be replaced
+        // backwards. Only ic and nodeset use node names as assignment keys.
+        for (i, field) in args.iter().enumerate() {
+            if args.get(i + 1) != Some(&"=") {
+                field
+                    .split(|c: char| !c.is_ascii_alphanumeric() && !"_.$!:#[]".contains(c))
+                    .for_each(&mut terminal);
+            } else if matches!(pos, ["ic" | "nodeset"]) {
+                terminal(field);
+            }
+        }
+        if ground.is_empty() {
+            return None;
+        }
+        let mut alias = String::from("gnd_");
+        let folded = cards::lowercase(text);
+        while folded.contains(&alias) {
+            alias.push('_');
+        }
+        let mut statement = text.to_owned();
+        for range in ground.into_iter().rev() {
+            statement.replace_range(range, &alias);
+        }
+        Some(statement)
+    }
+
+    fn known(&self, scope: usize, name: &str, cell: bool) -> bool {
         let name = name.to_ascii_lowercase();
         self.visible(scope, |s| {
             s.models.contains(&name) || (cell && s.cells.contains(&name))
@@ -399,6 +482,33 @@ impl Declarations {
         }
         Ok(())
     }
+}
+
+#[test]
+fn ground_alias_matches_whole_names_in_pins_and_values() -> Result<()> {
+    for (card, expected) in [
+        (
+            "b1 (p gnd) bsource i=v(p,gnd)/1k",
+            "b1 (p gnd_) bsource i=v(p,gnd_)/1k",
+        ),
+        (
+            "b1 (p gnd) bsource i=v(p,gnd)>=0.5?1m:0",
+            "b1 (p gnd_) bsource i=v(p,gnd_)>=0.5?1m:0",
+        ),
+        (
+            "gnd (a b) cell (gnd=v(GND,gnd_)+v(agnd,x.gnd))",
+            "gnd (a b) cell (gnd=v(gnd__,gnd_)+v(agnd,x.gnd))",
+        ),
+        ("nodeset p=gnd gnd=1", "nodeset p=gnd_ gnd_=1"),
+    ] {
+        let fields = front::grouped_fields(card, true)?;
+        let (pos, args) = front::parameters::split_assignments(&fields);
+        assert_eq!(
+            Declarations::alias_ground(card, pos, args).as_deref(),
+            Some(expected)
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn ltspice_expressions(cmd: &str, mut args: &str) -> Result<()> {
