@@ -625,16 +625,62 @@ impl Ramp {
 pub(super) enum Watchdog {
     Disabled,
     Standard,
+    ColdDirect,
     Wide,
 }
 
 impl Watchdog {
-    pub(super) fn radius(self) -> Option<f64> {
-        match self {
-            Self::Disabled => None,
-            Self::Standard => Some(1.),
-            Self::Wide => Some(64.),
+    pub(super) fn radius(self) -> Option<TrustRegion> {
+        let radius = match self {
+            Self::Disabled => return None,
+            Self::Standard | Self::ColdDirect => 1.,
+            Self::Wide => 64.,
+        };
+        Some(TrustRegion {
+            radius,
+            ..Default::default()
+        })
+    }
+}
+
+const LARGE_DC_ROWS: usize = 4096;
+const COLD_WINDOW: usize = 16;
+const COLD_STALL: &str = "cold DC Newton stalled";
+
+// Keep progress with the trust radius, local to one Newton invocation.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct TrustRegion {
+    radius: f64,
+    residual: f64,
+    excursion: f64,
+    stale: usize,
+}
+
+// The shared Newton plateau check compares the undamped excursion in volts.
+impl PartialEq<TrustRegion> for f64 {
+    fn eq(&self, region: &TrustRegion) -> bool {
+        *self == region.radius
+    }
+}
+
+impl PartialOrd<TrustRegion> for f64 {
+    fn partial_cmp(&self, region: &TrustRegion) -> Option<std::cmp::Ordering> {
+        self.partial_cmp(&region.radius)
+    }
+}
+
+impl TrustRegion {
+    fn stalled(&mut self, residual: f64, excursion: f64) -> bool {
+        // Every ordinary line search already decreases the physical norm.
+        // Give even a slow contraction of the undamped correction a fresh
+        // window. Measure the residual drop cumulatively across that window.
+        if self.stale == 0 || excursion < self.excursion || residual < 0.999 * self.residual {
+            self.residual = residual;
+            self.excursion = excursion;
+            self.stale = 0;
         }
+        self.stale += 1;
+        self.stale >= COLD_WINDOW
     }
 }
 
@@ -939,13 +985,14 @@ impl Circuit {
         trial: &mut [f64],
         terms: DcTerms,
         mut alpha: f64,
-        radius: f64,
+        mut region: TrustRegion,
         w: &mut Workspace,
         mut arenas: Option<&mut osdi::Arenas>,
         sample_history: &[(usize, zams_osdi::OsdiStateSnapshot)],
         stop: &AtomicBool,
-    ) -> Result<f64> {
+    ) -> Result<TrustRegion> {
         check_stop(stop)?;
+        let radius = region.radius;
         // The solve has consumed the RHS. Keep the undamped correction
         // there across backtracks until the next stamp resets it.
         #[cfg(any(test, feature = "profiling-counters"))]
@@ -977,6 +1024,7 @@ impl Circuit {
             self.physical_flow_into(time, v, terms, false, w.native.as_ref(), None, flow);
             Ok(())
         };
+        let mut accepted = None;
         let result = (|| {
             let flow = &mut w.newton_scratch.flow;
             sample(x, flow)?;
@@ -1023,6 +1071,7 @@ impl Circuit {
                         || ((actual <= initial || polish)
                             && self.search_balanced(&flow.r, &flow.scale))
                     {
+                        accepted = Some(actual);
                         if !self.traits().osdi {
                             // Typed current laws can also drive kilovolts.
                             // Preserve ordinary steps unless walking one volt
@@ -1067,7 +1116,20 @@ impl Circuit {
         if let Some(pool) = arenas {
             pool.restore(&history)?;
         }
-        result
+        region.radius = result?;
+        if matches!(terms.watchdog, Watchdog::ColdDirect) {
+            // Count only constrained steps, including limiter holds at a
+            // balanced seed. Never cut short unlimited Newton corrections.
+            if alpha == 1. && !native_limited && !w.limited {
+                region.stale = 0;
+            } else {
+                let residual = accepted.unwrap_or_else(|| norm(&w.newton_scratch.flow.r));
+                if region.stalled(residual, size) {
+                    return Err(error(COLD_STALL));
+                }
+            }
+        }
+        Ok(region)
     }
 
     fn use_series_gmin(&self) -> bool {
@@ -1899,6 +1961,32 @@ impl Circuit {
         result.inspect(|_| self.clear_dc_failure())
     }
 
+    // The first Gmin search after a cold stall can borrow the direct LU.
+    // Its clone is private to this attempt. Move the factor exclusively,
+    // leaving counters in each workspace. Stage entry still checks every
+    // coefficient and certifies the fresh pivot choices.
+    fn transfer_dc_lu(&self, target: &Self, plan: &Backend) -> bool {
+        if self.sparse_lu_mode != crate::SparseLuMode::CrossStageRefactor
+            || self.ordering_policy != crate::OrderingPolicy::AmdDefault
+            || !Arc::ptr_eq(&self.core, &target.core)
+        {
+            return false;
+        }
+        let mut from = self.workspace.lock().unwrap();
+        let mut to = target.workspace.lock().unwrap();
+        if from.workers != to.workers
+            || to.sparse.sparse[0].is_some()
+            || from.sparse.sparse[0]
+                .as_ref()
+                .is_none_or(|lu| !lu.frozen_pattern || &lu.backend != plan)
+        {
+            return false;
+        }
+        from.sparse.flush_lu_updates();
+        to.sparse.sparse[0] = from.sparse.sparse[0].take();
+        true
+    }
+
     fn dc_attempt(
         &self,
         guess: &[f64],
@@ -1967,8 +2055,8 @@ impl Circuit {
             check_reference(&direct)?;
             return direct;
         }
-        // A connected extraction can be one enormous DC block. Eliminate
-        // its fixed resistive interior before trying full-matrix Newton.
+        // Even a single DC block can contain many independent resistor
+        // nets once device pins are held on the Newton boundary.
         if let Some(mesh) = dc_local::Mesh::new(search, guess) {
             let direct = mesh.solve(search, guess);
             if direct.is_ok() {
@@ -1984,6 +2072,21 @@ impl Circuit {
         // A failed local tangent can still be recovered by the full-system paths.
         let mut retry_access = false;
         let mut direct_newton = |x: &[f64]| {
+            // Only this outer attempt can fall through to the Gmin portfolio.
+            // Keep standalone Newton, clamps and continuation at full budget.
+            let mut terms = terms;
+            if x.len() >= LARGE_DC_ROWS
+                && terms.cold_init
+                && terms.clean()
+                && !terms.can_cutback
+                && matches!(terms.pass, DcPass::Standard)
+                && matches!(terms.watchdog, Watchdog::Standard)
+                && self.core.itl1 > COLD_WINDOW
+                && self.traits().nonlinear()
+                && !self.core.gmin_nodes.is_empty()
+            {
+                terms.watchdog = Watchdog::ColdDirect;
+            }
             let mut result = if self.doctor.is_some() {
                 self.dc_newton_traced(t, x, backend, terms, stop)
                     .map_err(|(failure, iterate)| {
@@ -2054,6 +2157,7 @@ impl Circuit {
         let Err(mut cause) = direct else {
             return direct;
         };
+        let retry_direct = matches!(&cause, AmsError::ProtocolViolation(s) if s == COLD_STALL);
         self.native_restore(history)?;
         if retry_access {
             if let Some(root) = search.diode_access(seed.unwrap_or(guess))? {
@@ -2176,14 +2280,19 @@ impl Circuit {
                                 worker.enable_convergence_trace();
                             }
                             worker.set_osdi_workers(inner_workers);
-                            run(&worker, next + offset, &stops[offset], start, terms).map(
-                                |(root, steps)| {
-                                    let w = worker.workspace.lock().unwrap();
-                                    let (factors, refactors) = w.lu_calls;
-                                    let calls = (factors, refactors, w.other_factorizations);
-                                    (root, steps, w.dc_stats.iterations, calls)
-                                },
-                            )
+                            let index = next + offset;
+                            let borrowed =
+                                retry_direct && index == 0 && self.transfer_dc_lu(&worker, &plan);
+                            let result = run(&worker, index, &stops[offset], start, terms);
+                            if borrowed {
+                                worker.transfer_dc_lu(self, &plan);
+                            }
+                            result.map(|(root, steps)| {
+                                let w = worker.workspace.lock().unwrap();
+                                let (factors, refactors) = w.lu_calls;
+                                let calls = (factors, refactors, w.other_factorizations);
+                                (root, steps, w.dc_stats.iterations, calls)
+                            })
                         });
                         if result.is_ok() || result.as_ref().is_err_and(is_fatal_osdi_error) {
                             for stop in &stops[offset + 1..count] {
@@ -2260,6 +2369,16 @@ impl Circuit {
                         w.lu_calls.1 += refactors;
                         w.other_factorizations += other;
                         return Ok(root);
+                    }
+                    // A plateau can end just beyond the observation window.
+                    // If full Gmin misses, replay from the original seed and
+                    // native history with the ordinary ITL1 before other lanes.
+                    if retry_direct && index == 0 && !series_gmin {
+                        let initial = if seeded { &scratch.block.x } else { guess };
+                        match self.record_stage("newton", || search.newton(initial, search.terms)) {
+                            Err(e) if !is_fatal_osdi_error(&e) => (),
+                            result => return result,
+                        }
                     }
                 }
                 if series_gmin {
@@ -2654,8 +2773,7 @@ impl<'a> DcSearch<'a> {
         let core = &c.core;
         let n = guess.len();
         let terms = self.terms;
-        if !dc_local::auto_grid(self)
-            || !dc_local::eligible(self, guess)
+        if !dc_local::eligible_amg(self, guess)
             // A controlled source can sense an eliminated branch current.
             || (core.controlled_sources != 0 && !core.kvl.is_empty())
         {
@@ -3042,7 +3160,15 @@ impl<'a> DcSearch<'a> {
             1. / 2048.
         };
         let mut ramp = Ramp::new(1., min_decades, 2.);
-        for _ in 0..2048 {
+        // OSDI starts the clean release with the same damping and history
+        // as DcPass::Endpoint. If ITL1 covers its ten iterations, a failed
+        // probe at the floor would just repeat that work on the next pass.
+        let release_covers_probe = x.len() >= LARGE_DC_ROWS
+            && self.circuit.traits().osdi
+            && terms.clean()
+            && matches!(terms.pass, DcPass::Standard)
+            && self.circuit.core.itl1 >= 10;
+        for remaining in (0..2048).rev() {
             if g <= floor {
                 // A pS can still dominate a high-impedance node. If removing
                 // it in one Newton solve fails, continue from the shunted
@@ -3104,6 +3230,9 @@ impl<'a> DcSearch<'a> {
                 let decade = probe_decade(g);
                 if decade != last_probe_decade {
                     last_probe_decade = decade;
+                    if g == floor && remaining > 0 && release_covers_probe {
+                        continue;
+                    }
                     if let Some(root) = self.try_endpoint(&x, terms)? {
                         return Ok(root);
                     }
