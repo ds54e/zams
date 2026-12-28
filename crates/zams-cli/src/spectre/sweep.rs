@@ -806,6 +806,13 @@ fn bind_device(
     use_waveform: bool,
 ) -> Result<()> {
     let cells = super::front::top_masters(lines)?;
+    let param = param.to_ascii_lowercase();
+    let loss = super::mtline::loss_key(&param);
+    let line_models = if loss.is_some() {
+        super::mtline::models(lines.iter())?
+    } else {
+        Default::default()
+    };
     let mut scope = ScopeDepth::default();
     let mut found = false;
     for line in lines {
@@ -838,8 +845,13 @@ fn bind_device(
         let mut params = Params::read(header.args).map_err(|e| located(Some(&line.origin), e))?;
         // A previous assignment under another alias can follow this name.
         // The swept argument must always be the final assignment.
-        let param = param.to_ascii_lowercase();
-        params.0.remove(&param);
+        if let Some(loss_key) = loss.filter(|_| header.is_mtline(&cells, &line_models)) {
+            super::mtline::normalize_losses(&mut params.0)
+                .map_err(|e| located(Some(&line.origin), e))?;
+            params.0.remove(loss_key);
+        } else {
+            params.0.remove(&param);
+        }
         found = true;
         line.text = format!(
             "{} {} {param}={key}",

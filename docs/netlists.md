@@ -100,7 +100,7 @@ zams compat amplifier.scs
 zams compat filter.net --json --analysis hb --fund 1meg --harmonics 9
 ```
 
-Exit codes are 0 success, 1 unsupported and 2 unreadable root deck. JSON includes `dialect`, `status`, `supported_idioms`, `unsupported_count`, `silent_ignores` and `cards` (file, one-based opening line, text, status, diagnostic and suggestion). Header, syntax and filename determine dialect (default `spice`).
+`compat` exits 0 for a supported deck, 2 for a usage error and 3 for unsupported input or an unreadable root deck. JSON includes `dialect`, `status`, `supported_idioms`, `unsupported_count`, `silent_ignores` and `cards` (file, one-based opening line, text, status, diagnostic and suggestion). Header, syntax and filename determine dialect (default `spice`).
 
 Checks cover inactive device and model names, probes per circuit and static `.control` references in `alter` and `let`. Unreadable or encrypted blocks may halt validation.
 
@@ -149,6 +149,10 @@ Checks cover inactive device and model names, probes per circuit and static `.co
   inferred port delays that shift phase by at most 1e-12 radians across
   the measured band. This keeps phase roundoff on a flat response from
   limiting the transient time step.
+* **Lossless T lines** accept `IC=v1,i1,v2,i2` for the differential
+  voltage and inward current at each port. For example,
+  `T1 a 0 b 0 Z0=50 TD=5n IC=2,0,2,0` starts charged to 2 V with
+  `.tran 0.1n 30n UIC`. With DC initialization the line ignores `IC`.
 * **W and MTL lines** support one to four conductors. Give symmetric
   positive-definite L and C and positive-semidefinite loss matrices.
   The skin coefficient Rs multiplies `(1+j) sqrt(f)`. For Gd, Zams uses
@@ -178,6 +182,8 @@ terminal names a declared diode model and has no other connection, Zams
 reports a possible missing node at the diode card. A connected net can
 share the model name.
 
+On MOSFET and BJT cards, a bare `OFF` after the model requests the default zero-voltage Newton start.
+
 Transients start at DC by default. `.ic V(out)=1` clamps a node during initialization. `.nodeset V(out)=1` guides nonlinear bias selection. Zams releases hints after a preliminary solve, retaining them as guesses even if that solve is singular.
 
 `.option`, `.options` and their keys ignore case. Separate settings with spaces or commas. The equals sign is optional for `temp` and `tnom`, so `.option temp 77` and `.option temp=77` are equivalent. The last active value wins, except scalar `.temp` overrides `.options temp=`. For example, `.option trannoise_fmax=1Meg TRANNOISE_FLICKER` enables flicker and a later `.OPTIONS trannoise_flicker=off` disables it.
@@ -198,7 +204,7 @@ reports `trannoise.fmax_hz`, `noise_fmax_source` (`auto` or `explicit`) and
 `cell_limited_steps` per run. The counter includes accepted steps that end
 on a noise cell boundary since initialization or disk restart.
 
-Sources accept `DC 5 AC 1` or `DC=5 AC=1`. A SPICE voltage or current source with only two terminals and an optional `DC` keyword defaults to zero. Use `Vm a b` as an ammeter and probe `i(Vm)` for current from `a` to `b`. Probe hierarchical source current with `i(x1.v9)` or `i(v.x1.v9)`.
+Sources accept `DC 5 AC 1` or `DC=5 AC=1`. Both forms can precede or follow `PWL FILE="drive.txt"`. A SPICE voltage or current source with only two terminals and an optional `DC` keyword defaults to zero. Use `Vm a b` as an ammeter and probe `i(Vm)` for current from `a` to `b`. Probe hierarchical source current with `i(x1.v9)` or `i(v.x1.v9)`.
 For sources inside subcircuits, `.dc`, `.tf`, `.noise` and `.stb` also accept the ngspice type prefix. For example, `.dc i.x1.i2 0 1m 1m` sweeps `x1.i2`. The prefix must match the source type. A literal element with the full name takes precedence.
 
 Inductance must be finite and positive. At DC and 0 Hz parallel windings divide current at zero flux difference. Uncoupled 1 mH and 2 mH windings carrying 3 A total take 2 A and 1 A respectively. For other inductor loops the winding that closes the loop in assembly order carries zero current. Transient and nonzero-frequency solves retain all flux terms. Add winding resistances for a physical DC split.
@@ -219,7 +225,10 @@ Only shunts store energy under common-mode motion. Per connected component their
 
 Spectre `mos1` uses the SPICE level-1 defaults of `w=100u`, `l=100u`, `vto=0`, `kp=20u` and `lambda=0`. Gate and junction capacitances default to zero. The model parameter `cj` is a density in F/m². At zero bias the drain and source capacitances are `cj * ad * m` and `cj * as * m` respectively. Each omitted area defaults to zero. For example, with `cj=1e-4` on the model, `M1 (d g s b) nm ad=10p as=20p` gives 1 fF from drain to bulk and 2 fF from source to bulk.
 
-SPICE `nmos` and `pmos` default to level 1. MOS1 adds flicker to channel thermal noise for nonzero `KF`. Default `NLEV=0` uses `KF * |Id|^AF / (Cox * Leff² * f)`. `NLEV=1` substitutes channel area for `Leff²`. For the ngspice-47 default, use `NLEV=2`, giving `KF * gm² / (Cox * W * Leff * f^AF)`.
+SPICE `nmos` and `pmos` default to level 1. MOS1 adds flicker to channel thermal noise for nonzero `KF`. An explicit `NLEV` overrides the CLI default.
+
+- With `tox` (Meyer capacitances), the default is `NLEV=2`. The law is `KF * gm² / (Cox * W * Leff * f^AF)`, with `AF` applied to frequency.
+- Without `tox`, the default is `NLEV=0`. The law is `KF * |Id|^AF / (Cox * Leff² * f)`, with `AF` applied to channel current. `NLEV=1` replaces `Leff²` with `W * Leff` in this law.
 
 Append `ON` or `OFF` to a voltage switch model name on the instance to initialize inside the hysteresis band. Negative `VH` or `IH` selects a tanh conductance transition with that absolute half-width and `ROFF` or `RON` outside.
 
@@ -269,13 +278,13 @@ Scalar SPICE R uses a 1 pΩ jumper at zero and floors smaller magnitudes to 1 p�
 
 The SPICE fields `short` and `narrow` specify offsets per side, giving `rsh * (l - 2*short) / (w - 2*narrow)`. For SKY130 HSA models that specify `dl` and `dw` per side, add `.options res2dw=1` to the deck. These fields then give `rsh * (l - 2*dl) / (w - 2*dw)`. Omit the option or set `res2dw=0` to subtract `dl` and `dw` once. In either mode, `dlr` is an alias for `dl`, and both effective dimensions must be positive.
 
-Restating `.tran`, `.dc` or `.ac` replaces that analysis for the case. An alternate `.ic` overrides only the specified nodes. Each `.alter` case keeps the base `.assert`, `.biaschk` and `.soa` limits and adds any new limits, including bounds on the same probe.
+Restating `.tran`, `.dc` or `.ac` replaces that analysis for the case. An alternate `.ic` or `.nodeset` overrides only the specified nodes of the same directive. Each `.alter` case keeps the base `.assert`, `.biaschk` and `.soa` limits and adds any new limits, including bounds on the same probe.
 
 Spectre expressions can read `temp` and `tnom` in degrees Celsius. Both default to 27. An operating temperature sweep or alter updates `temp`.
 
 ## Control blocks and batch output
 
-For `zams -b circuit.sp`, put solver options first. Issue analyses inside `.control` or use `run` with deck analyses. This example assumes `.tran` and node `out`.
+For `zams -b circuit.sp`, put solver options first. Issue analyses inside `.control` or use `run` with deck analyses. Both forms share the [control plot and sample limits](limits.md#control-plots-and-samples). This example assumes `.tran` and node `out`.
 
 ```spice
 .save v(out)
@@ -293,7 +302,7 @@ Across `.step` and `.alter`, `meas` measures each run and `let p=v(out)*2` compu
 
 In direct and batch runs, a `.control` block inside an `.alter` case runs only for that case. Cases without a local block inherit the base script or the deck analyses. Use `run` in a local block to execute the deck analyses with that case's changes.
 
-After `op`, `echo "out = $&v(out) V" "current = $&i(v1) A"` substitutes the two probe values and removes each pair of quotes. Device edits take effect in command order. For example, `alter @v1[dc] = 3` followed by `alter v1 = 5` sets the bias to 5 V. Use `alter r.x1.r1 = 3k` to change only R1 in X1. `reset` discards device edits and applies pending `alterparam` values.
+After `op`, `echo "out = $&v(out) V" "current = $&i(v1) A"` substitutes the two probe values and removes each pair of quotes. Device edits take effect in command order. For example, `alter @v1[dc] = 3` followed by `alter v1 = 5` sets the bias to 5 V. Use `alter r.x1.r1 = 3k` to change only R1 in X1. The `l` in `alter @m1[l] = 2u` sets channel length. It also selects length on modeled resistors and capacitors, and inductance on inductors. `reset` discards device edits and applies pending `alterparam` values.
 
 `write FILE`, `write FILE all`, `wrdata FILE all` and `print all` include the plot's saved signals and its `let` vectors. A native `meas tran` probe such as `v(out)` uses accepted time steps even when a `let` supplies the threshold or window after the analysis. Measurements on computed vectors use their plot samples.
 
@@ -333,6 +342,10 @@ measurements succeed, `area[0]` and `area[1]` hold the results in sweep order.
 | `.meas tran last_edge WHEN V(out)=250m CROSS=LAST` | Last crossing time in seconds |
 | `.meas tran slew DERIV V(out) AT=3n` | Slope from bracketing accepted samples, V/s |
 | `.meas dc first FIND V(out) AT=1` | Output at source value 1 |
+| `.meas tran load FIND @r1[i] AT=5n` | Current through R1 at 5 ns |
+| `.meas dc gain FIND @m1[gm] AT=1` | MOS transconductance at source value 1 |
+
+Direct runs, `sim`, `dc` and `ac` accept device observables in `.meas` without a `.save` card. Where no branch current exists, `i(r1)` selects `@r1[i]` and `i(m1)` selects `@m1[id]`. The `check` and `compat` commands still reject these device measurements.
 
 In transient and DC measurements, `WHEN V(a)=V(b) RISE=1` finds the first rising zero crossing of `V(a)-V(b)`. The condition also works with `FIND` and `DERIV`. The two sides can use up to two distinct probes in total, including expressions such as `'2*V(b)'`. The output can use a separate probe, as in `.meas dc load FIND I(Vs) WHEN V(a)=V(b)`. Direct measurements and `wave meas` subtract before interpolating.
 

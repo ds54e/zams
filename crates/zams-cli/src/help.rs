@@ -449,8 +449,9 @@ fn can_stand_alone(command: &str, flag: &str) -> bool {
             | ("check", "--osdi-audit" | "--dwr")
             | ("char", "--power" | "--lvf")
             | ("ac", "--recycle")
-            | ("study", "--prune")
+            | ("study", "--prune" | "--soa")
             | ("sim" | "tran", "--dwr-audit")
+            | ("sim" | "tran" | "op" | "dc" | "ac", "--profile-phase0")
             | ("pmic" | "aging" | "osc" | "sp" | "noise", "--sens")
             | (
                 "emir",

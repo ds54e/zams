@@ -2,6 +2,8 @@
 mod analysis_command;
 #[path = "../k1_lti/diff_stb.rs"]
 mod diff_stb;
+#[path = "../support/oracle.rs"]
+mod oracle;
 #[path = "../support/osdi_dir.rs"]
 mod osdi_dir;
 #[path = "../k1_lti/pstb.rs"]
@@ -122,6 +124,77 @@ fn real(x: f64) -> Z {
 }
 fn phasor(row: &[f64]) -> Z {
     Z::new(row[1], row[2])
+}
+
+#[test]
+fn sensitivity_linear_grid_from_dc_matches_the_card() {
+    let bench = Bench::new("sens-dc");
+    let deck = "RC\nV1 in 0 DC 1 AC 1\nR1 in out 1k\nC1 out 0 1n\n";
+    let card = success(bench.output(&format!("{deck}.sens v(out) ac lin 2 0 1k"), "sens", &[]));
+    let sweep = |scale| {
+        bench.output(
+            deck,
+            "sens",
+            &[
+                "--probe", "v(out)", "--start", "0", "--stop", "1k", "--points", "2", "--scale",
+                scale,
+            ],
+        )
+    };
+    assert_eq!(success(sweep("lin")), card);
+    assert!(card.contains("0,\"v1.acmag\",1,1,0\n"));
+    assert_eq!(sweep("log").status.code(), Some(3));
+}
+
+#[test]
+fn differential_headers_match_csv_files() {
+    let bench = Bench::new("differential-csv");
+    let deck =
+        "divider\nV1 in 0 DC 1 AC 1\nR1 in out 1k\nR2 out 0 3k\n.save v(in,out) v(out) v(in)\n";
+    for (command, analysis) in [
+        ("op", ".op"),
+        ("dc", ".dc V1 1 2 1"),
+        ("ac", ".ac lin 1 1k 1k"),
+    ] {
+        let input = format!("{deck}{analysis}");
+        let csv = success(bench.output(&input, command, &[]));
+        success(bench.output(&input, command, &["-o", "out.csv"]));
+        let file = fs::read_to_string(bench.0.join("out.csv")).unwrap();
+        let header = csv.lines().next().unwrap();
+        assert_eq!(Some(header), file.lines().next(), "{command}");
+        if command == "ac" {
+            for part in ["real", "imag", "magnitude", "phase_deg"] {
+                assert!(
+                    header.contains(&format!("\"{part}(v(in,out))\"")),
+                    "{header}"
+                );
+            }
+        } else {
+            assert!(header.ends_with("\"v(in,out)\",v(out),v(in)"), "{header}");
+            assert!(csv.lines().nth(1).unwrap().ends_with("0.25,0.75,1"));
+        }
+    }
+}
+
+#[test]
+fn verify_ngspice_samples_saved_resistor_current() {
+    if !ngspice().is_file() && oracle::ngspice().is_none() {
+        return;
+    }
+    let bench = Bench::new("verify-resistor");
+    let deck =
+        "RC\nV1 in 0 PULSE(0 1 0 1n 1n 2u 5u)\nR1 in out 1k\nC1 out 0 1n\n.tran 10n 1u 0 5n\n";
+    let saved = format!("{deck}.save v(out) @r1[i]");
+    let csv = success(bench.output(&saved, "sim", &["--verify-ngspice"]));
+    assert!(csv.starts_with("time_s,v(out),i(@r1[i])\n"));
+    assert_eq!(
+        csv,
+        success(bench.output(
+            deck,
+            "sim",
+            &["--probe", "v(out),i(@r1[i])", "--verify-ngspice"]
+        ))
+    );
 }
 
 const POLY: &str = "Polynomial sources

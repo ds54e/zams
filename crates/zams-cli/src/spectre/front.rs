@@ -258,6 +258,11 @@ impl DeviceHeader<'_, '_> {
     pub(super) fn grouped(&self, name: &str) -> String {
         format!("{name} ({}) {}", self.pins.join(" "), self.master)
     }
+
+    pub(super) fn is_mtline(&self, masters: &BTreeSet<String>, models: &BTreeSet<String>) -> bool {
+        (self.master == "mtline" && !masters.contains("mtline"))
+            || models.contains(&self.master.to_ascii_lowercase())
+    }
 }
 
 pub(super) fn device_header<'a, 's>(
@@ -1126,6 +1131,7 @@ impl Declarations {
                     }
                 }
                 "global" | "parameters" | ".global" | ".param" => (),
+                "ic" | "nodeset" if matches!(tail, [_, "=", ..]) => (),
                 _ => {
                     let mut bare = false;
                     let sweep = if line.spice {
@@ -1729,6 +1735,8 @@ impl Declarations {
             [name, "tran", args @ ..] => {
                 self.record_analysis("tran", line)?;
                 let mut p = Params::read(args)?;
+                let annotated = p.contains("annotate");
+                p.annotate()?;
                 let timed = p.contains("infotimes") || p.contains("infoname");
                 let mut times = None;
                 if timed {
@@ -1775,7 +1783,7 @@ impl Declarations {
                 }
                 if !noise.is_empty() {
                     self.grid_card = Some(format!(".options {}", noise.join(" ")));
-                } else if skipdc.is_none() && !timed {
+                } else if skipdc.is_none() && !timed && !annotated {
                     return Ok(None);
                 }
                 if let Some(times) = times {
@@ -2306,6 +2314,10 @@ impl Declarations {
     }
 }
 
+pub(super) fn bsource<'a, 's>(words: &'a [&'s str]) -> Option<DeviceHeader<'a, 's>> {
+    device_header(words, &BTreeSet::new()).filter(|header| header.master == "bsource")
+}
+
 pub(super) fn behavior(
     text: &str,
     lower: impl FnOnce(&str, &str) -> Option<String>,
@@ -2314,23 +2326,19 @@ pub(super) fn behavior(
         return Ok(None);
     }
     let words = tokens(text)?;
-    let [name, group, "bsource", rest @ ..] = words.as_slice() else {
+    let Some(header) = bsource(&words) else {
         return Ok(None);
     };
-    let Some(name) = lower(name, "bsource") else {
+    let Some(name) = lower(words[0], header.master) else {
         return Ok(None);
     };
-    let pins = group
-        .trim_matches(['(', ')'])
-        .split_whitespace()
-        .collect::<Vec<_>>();
-    let mut p = Params::read(rest)?;
+    let mut p = Params::read(header.args)?;
     let m = if p.contains("i") {
         p.multiplier()?
     } else {
         String::new()
     };
-    let [a, b] = pins.as_slice() else {
+    let [a, b] = header.pins.as_slice() else {
         return Err("expected two bsource pins".into());
     };
     let kind = if p.contains("v") { "v" } else { "i" };

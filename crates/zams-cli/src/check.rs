@@ -1,6 +1,7 @@
 //! Ordered qualification using the same CSV bytes as the simulation commands.
 use crate::probe_core::{phase_near, waveform_labels, PrintGrid, PrintSample};
 use crate::sim::append_csv_fields;
+use crate::wave::raw;
 use crate::{
     compile,
     deck::{self, LoadedDeck},
@@ -419,7 +420,7 @@ fn validate(cases: &[Case]) -> Result<()> {
             }
             let mut unique = BTreeSet::new();
             for label in deck::probe::list(selection) {
-                if !unique.insert(check_probe(label, checks.analysis)?.to_string()) {
+                if !unique.insert(check_probe(label)?.to_string()) {
                     return Err(format!("duplicate probe {label:?}").into());
                 }
             }
@@ -456,12 +457,14 @@ fn thread_counts(flags: &BTreeMap<String, String>) -> Result<Vec<usize>> {
     Ok(counts)
 }
 
-fn check_probe(label: &str, analysis: Analysis) -> Result<deck::Probe> {
-    if analysis == Analysis::Tran && label.contains(',') {
-        deck::Probe::waveform(label)
-    } else {
-        deck::Probe::parse(label)
+fn check_probe(label: &str) -> Result<deck::Probe> {
+    let probe = deck::Probe::waveform(label)?;
+    if let deck::Probe::Device(name) = &probe {
+        if !name.starts_with("i(") {
+            return Err("expected a voltage or current probe".into());
+        }
     }
+    Ok(probe)
 }
 
 // Signal names occupy one CSV record. Decode quoted commas and doubled
@@ -646,12 +649,9 @@ fn channels(actual: &Header, reference: &Header, analysis: Analysis) -> Result<V
             let (label, metric) = match analysis {
                 Analysis::Tran | Analysis::Dc => (
                     name.as_str(),
-                    match check_probe(name, analysis)? {
+                    match check_probe(name)? {
                         deck::Probe::Voltage(_) => Metric::Voltage,
-                        deck::Probe::Current(_) => Metric::Current,
-                        deck::Probe::Device(_) => {
-                            return Err("expected a voltage or branch probe".into())
-                        }
+                        deck::Probe::Current(_) | deck::Probe::Device(_) => Metric::Current,
                     },
                 ),
                 Analysis::Noise if matches!(name.as_str(), "output_psd" | "input_psd") => {
@@ -1336,7 +1336,9 @@ impl<'a> Run<'a> {
         let workers = crate::analysis::threads(flags)?;
         let preset = flags.get("--preset").map_or("cx", String::as_str);
         let mx = preset == "mx";
-        let probes = deck::Probe::parse_list(&flags["--probe"])?;
+        let probes = deck::probe::list(&flags["--probe"])
+            .map(check_probe)
+            .collect::<Result<Vec<_>>>()?;
         let (cards, parasitics) =
             deck::load_inputs(Path::new(&flags["--netlist"]), flags, false, Some("tran"))?;
         sim::control::requests(&cards, flags)?;
@@ -1355,7 +1357,7 @@ impl<'a> Run<'a> {
         labels.extend(probes.iter().map(ToString::to_string));
         let mut csv =
             BufWriter::with_capacity(crate::wave::WRITE_BUFFER_BYTES, File::create(path)?);
-        writeln!(csv, "{}", labels.join(","))?;
+        sim::write_csv_header(&mut csv, &labels)?;
         for point in 0..plan.template.point_count() {
             let mut deck = plan.point(point, &plan.models)?;
             if preset != "cx" {
@@ -1413,7 +1415,14 @@ impl<'a> Run<'a> {
         }
         let mut drives = BTreeMap::new();
         let mut circuit = deck.finish_circuit(deck.builder_with_drives(&mut drives)?)?;
-        let nodes = deck.resolve_probes(probes, &circuit)?;
+        let nodes = probes
+            .iter()
+            .map(|probe| {
+                let raw::BoundSignal(p, n, law) =
+                    raw::bind_signal(deck, &circuit, &probe.to_string())?;
+                Ok((p, n, law))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let (config, mut four) = transient_config(deck, &mut circuit, flags, stop)?;
         let resistances = deck.resistances(&circuit)?;
         let mut sim = sim::start_transient(deck, circuit, config, &resistances)?;
@@ -1457,10 +1466,8 @@ impl<'a> Run<'a> {
         append_csv_fields(&mut line, coords);
         let mut sampler = Sampler {
             resistances: &resistances,
-            probes: nodes
-                .iter()
-                .map(|&node| (node, drives.get(&node)))
-                .collect(),
+            probes: &nodes,
+            drives: &drives,
             resample,
             drive_inputs: Vec::new(),
             prefix_len: line.len(),
@@ -1606,7 +1613,7 @@ fn identity(
     deck: &LoadedDeck,
     labels: &[deck::Probe],
     coords: &[f64],
-    nodes: &[Node],
+    nodes: &[(Node, Node, raw::SampleLaw)],
     resample: bool,
 ) -> Result<Vec<u8>> {
     let mut extra = format!(
@@ -1637,7 +1644,8 @@ fn inputs<'a>(deck: &LoadedDeck, extra: &'a [u8]) -> Result<PrefixInputs<'a>> {
 
 struct Sampler<'a> {
     resistances: &'a crate::devices::resistance::Resistances,
-    probes: Vec<(Node, Option<&'a crate::devices::VoltageDrive>)>,
+    probes: &'a [(Node, Node, raw::SampleLaw)],
+    drives: &'a BTreeMap<Node, crate::devices::VoltageDrive>,
     resample: bool,
     drive_inputs: Vec<f64>,
     prefix_len: usize,
@@ -1662,8 +1670,14 @@ impl Sampler<'_> {
         )?;
         self.line.truncate(self.prefix_len);
         append_csv_fields(&mut self.line, &[label]);
-        for &(node, drive) in &self.probes {
-            let value = sample.node(node, drive.map(|d| (d, &mut self.drive_inputs)));
+        for &(p, n, law) in self.probes {
+            let mut read = |node| {
+                sample.node(
+                    node,
+                    self.drives.get(&node).map(|d| (d, &mut self.drive_inputs)),
+                )
+            };
+            let value = law.value(read(p) - read(n));
             if !value.is_finite() {
                 return Err(format!("non-finite waveform at {label:e} s").into());
             }
@@ -1686,13 +1700,6 @@ fn simulate(
     sim.arg(command);
     for (key, value) in flags {
         sim.args([key, value]);
-    }
-    if matches!(analysis, Analysis::Dc | Analysis::Ac)
-        && deck::probe::list(&flags["--probe"]).count() > 1
-    {
-        // DC and AC enable probe lists when recording a RAW file. Keep it private
-        // alongside the CSV, which remains the sole input to the digest.
-        sim.arg("--raw-out").arg(path.with_extension("raw"));
     }
     let mut results = Measurements::default();
     // Qualification always reads the complete file, even when the JSON

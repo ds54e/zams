@@ -37,6 +37,10 @@ class ZamsError(RuntimeError):
         self.status = status
         super().__init__(message)
 
+    def __reduce__(self):
+        # Exception.args holds just the message so str(error) stays readable.
+        return type(self), (self.status, *self.args), self.__dict__
+
 
 _double_p = _ct.POINTER(_ct.c_double)
 
@@ -160,6 +164,20 @@ def _load():
 
 
 _lib = _load()
+_solver_thread = _threading.local()
+
+
+def _parallel_call(func, *args):
+    # Native worker pools are cached on the calling thread. After fork that
+    # thread retains the cache but none of its workers. New threads start clean.
+    pid = _os.getpid()
+    if not hasattr(_solver_thread, "pid"):
+        _solver_thread.pid = pid
+    if _solver_thread.pid == pid:
+        return func(*args)
+    # Join before releasing the session lock, even on a Python interruption.
+    with _futures.ThreadPoolExecutor(1) as worker:
+        return worker.submit(func, *args).result()
 
 
 def _extension(name):
@@ -262,6 +280,7 @@ class ZamsSession(_Owner):
     def _prepare(self, threads, verify_cold):
         if type(threads) is not int or not 1 <= threads <= 20:
             raise ZamsError(ZAMS_E_INVALID_ARG, "expected 1..20 workers")
+        self._threads = threads
         self._verify_cold = bool(_flag(verify_cold))
         if self._verify_cold:
             _extension("eval")
@@ -302,7 +321,10 @@ class ZamsSession(_Owner):
         # borrowed error message, while allowing independent sessions to run.
         with self._lock:
             self._require_open()
-            status = func(self._handle, *args)
+            if self._threads > 1:
+                status = _parallel_call(func, self._handle, *args)
+            else:
+                status = func(self._handle, *args)
             if status:
                 detail = _lib.zams_last_error(self._handle) or b"libzams error"
                 raise ZamsError(status, detail.decode("utf-8"))

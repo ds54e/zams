@@ -207,6 +207,28 @@ impl<'a> Located<'a> {
             hint: None,
         }
     }
+
+    // Some deck readers (and child commands) return only the formatted
+    // SourceLine. Match the numeric suffix, keeping colons inside the path.
+    fn input(message: &'a str) -> Option<Self> {
+        message.match_indices(": ").find_map(|(end, _)| {
+            let (prefix, number) = message[..end].rsplit_once(':')?;
+            let line = number.parse::<usize>().ok()?;
+            if line == 0 || !number.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            // Peel off command context only if it isn't part of the filename.
+            let file = std::iter::once(prefix)
+                .chain(prefix.match_indices(": ").map(|(i, _)| &prefix[i + 2..]))
+                .map(std::path::Path::new)
+                .find(|path| path.is_file())?;
+            Some(Self {
+                file: Some(file),
+                line: Some(line),
+                ..Self::default()
+            })
+        })
+    }
 }
 
 #[derive(Default)]
@@ -288,15 +310,13 @@ impl Outcome {
             Exit::Inconclusive => "INCONCLUSIVE",
             Exit::Ok => return,
         };
-        self.diagnostic_at(
-            code,
-            "error",
-            Located {
-                hint,
-                ..Default::default()
-            },
-            message,
-        )
+        let mut loc = if exit == Exit::Input {
+            Located::input(message).unwrap_or_default()
+        } else {
+            Located::default()
+        };
+        loc.hint = hint;
+        self.diagnostic_at(code, "error", loc, message)
     }
 }
 struct Invocation {
@@ -460,6 +480,19 @@ impl Write for Writer {
             io::stdout().flush()
         }
     }
+}
+
+#[test]
+fn input_location_keeps_the_source_inside_a_child_command_error() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let message = format!(
+        "sim with 1 thread(s) failed (exit status: 3): zams: {}:4: bad input",
+        path.display()
+    );
+    let loc = Located::input(&message).unwrap();
+    assert_eq!(loc.file, Some(path.as_path()));
+    assert_eq!(loc.line, Some(4));
+    assert!(Located::input("invalid value:42: expected a voltage").is_none());
 }
 
 #[test]

@@ -76,6 +76,70 @@ impl Bench {
     }
 }
 
+#[test]
+fn parasitic_branches_reach_undeclared_internal_nets() {
+    let b = Bench::new("");
+    fs::write(
+        b.0.join("host.sp"),
+        "partial extraction
+V1 in 0 dc 1 ac 1
+R0 in 0 1k
+X1 out cell
+R2 out 0 1k
+.subckt cell o
+R1 mid o 1k
+R3 mid 0 1k
+.ends
+.ac lin 1 1g 1g
+.op
+.end",
+    )
+    .unwrap();
+    for (file, header, capacitor, resistor, declaration) in [
+        (
+            "route.spef",
+            "*DIVIDER /\n*DELIMITER :\n*C_UNIT 1 PF\n*R_UNIT 1 OHM\n*D_NET in 1\n",
+            "*CAP\n1 in:1 x1/mid 1\n*RES\n1 in in:1 10\n*END\n",
+            "*RES\n1 in in:1 10\n2 in:1 x1/mid 10\n*END\n",
+            "*D_NET x1/mid 0\n*END\n",
+        ),
+        (
+            "route.dspf",
+            "*|DIVIDER /\n*|NET in 0\nR0 in in:1 10\n",
+            "C1 in:1 x1/mid 1p\n",
+            "R1 in:1 x1/mid 10\n",
+            "*|NET x1/mid 0\n",
+        ),
+    ] {
+        for (branch, args) in [
+            (
+                capacitor,
+                &["ac", "host.sp", "--probe", "v(out)", "--parasitics", file][..],
+            ),
+            (resistor, &["op", "host.sp", "--parasitics", file][..]),
+        ] {
+            let run = |extra: &str| {
+                fs::write(b.0.join(file), format!("{header}{branch}{extra}")).unwrap();
+                b.cli(args)
+            };
+            let actual = run("");
+            assert_eq!(actual, run(declaration));
+            if args[0] == "op" {
+                let v: f64 = actual
+                    .lines()
+                    .nth(1)
+                    .unwrap()
+                    .split(',')
+                    .nth(1)
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert!((v - 50. / 103.).abs() < 1e-12, "{actual}");
+            }
+        }
+    }
+}
+
 // One mapped bus bit per net. Each has a parallel via pair, distributed
 // ground capacitance and mirrored coupling to the next bit at an inner tap.
 fn routed(bits: usize, taps: usize, kilo: bool) -> String {

@@ -72,7 +72,7 @@ fn unresolved_report(output: std::process::Output) -> String {
 }
 
 fn failed_report(output: std::process::Output) -> String {
-    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("MC solver failures:"),
         "{output:?}"
@@ -310,7 +310,7 @@ R1 out 0 {sqrt(rail-0.98)}
     d.write(&deck.replace("{sqrt(rail-0.98)}", "1k"));
     let reference = d.mc("tran", &args);
     d.write(deck);
-    let actual = d.mc("tran", &args);
+    let actual = d.mc_report("tran", &args, failed_report);
     assert!(actual.contains(",failed,") && actual.contains(",ok,"));
     fn coordinates(csv: &str) -> Vec<Vec<&str>> {
         csv.lines()
@@ -703,6 +703,45 @@ fn streamed_json_rows_remain_ordered_across_worker_buffers() {
 }
 
 #[test]
+fn invalid_draws_keep_rows_and_fail_full_and_summary_reports() {
+    let d = Deck::new();
+    d.write(
+        "sampled resistor
+.param x=agauss(1,1,1)
+V1 a 0 1
+R1 a b {1k*sqrt(x)}
+R2 b 0 1k
+.tran 1n 5n
+.end",
+    );
+    for analysis in ["dc", "tran"] {
+        let run = |args: &[&str]| {
+            d.report(
+                "mc",
+                &[&["--analysis", analysis, "--probe", "v(b)"][..], args].concat(),
+                failed_report,
+            )
+        };
+        let full = run(&["--runs", "40", "--report", "full"]);
+        assert_eq!(full.lines().count(), 41);
+        assert_eq!(full.matches(",failed,").count(), 6);
+        let summary = run(&["--runs", "40", "--report", "summary"]);
+        assert!(summary.lines().nth(1).unwrap().ends_with(",40,34,0,6,0.85"));
+        let doc = json::parse(&run(&["--runs", "1", "--seed", "6", "--json"]));
+        assert_eq!(doc["status"].string(), "ERROR");
+        assert_eq!(doc["exit_code"].number(), 4.);
+        assert_eq!(
+            doc["diagnostics"].array()[0]["message"].string(),
+            "MC solver failures: 1"
+        );
+        let rows = doc["runs"].array()[0]["table"]["rows"].array();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].array()[1].string(), "failed");
+        assert!(matches!(rows[0].array()[2], json::Json::Null));
+    }
+}
+
+#[test]
 fn invalid_initial_parameter_draw_keeps_later_trials_and_indices() {
     let d = Deck::new();
     let deck = "sampled source
@@ -716,7 +755,7 @@ Vdie die 0 {offset}
     // the first usable deck and must still appear in its original slot.
     for limit in [0.6, 0.45] {
         d.write(&deck.replace("{offset}", &format!("{{sqrt({limit}-offset)}}")));
-        let result = d.mc("dc", &args);
+        let result = d.mc_report("dc", &args, failed_report);
         assert_eq!(result.lines().count(), 9);
         assert_eq!(result.lines().nth(1), Some("0,failed,"));
         assert!(result.lines().nth(3).unwrap().starts_with("2,ok,"));
@@ -1158,7 +1197,11 @@ V1 out 0 {level}
     // With the lower limit the mean also fails, so trial two supplies the schedule.
     for (limit, first_ok) in [("0.6", 1), ("0.45", 2)] {
         d.write(&deck.replace("0.6", limit));
-        let csv = d.mc("dc", &["--param-seed", "2", "--probe", "v(out)"]);
+        let csv = d.mc_report(
+            "dc",
+            &["--param-seed", "2", "--probe", "v(out)"],
+            failed_report,
+        );
         let rows: Vec<_> = csv.lines().skip(1).collect();
         assert_eq!(rows.len(), 16);
         assert_eq!(rows[0], "0,0,failed,");

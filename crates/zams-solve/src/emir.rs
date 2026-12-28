@@ -18,6 +18,22 @@ pub struct WireTrace {
     pub cancellation_a: f64,
 }
 impl Circuit {
+    /// Keep a continuous source corner and a coincident pulse or requested
+    /// endpoint on one TR-BDF2 step. Use the adaptive solver's guards so a
+    /// second explicit PWL knot or a short pulse cannot disappear.
+    pub fn emir_amg_step_limit(&self, start: f64, stop: f64, dt: f64) -> f64 {
+        let Some(corner) = self.next_break(start).filter(|&t| t < stop) else {
+            return stop;
+        };
+        let slack = (8. * f64::EPSILON * corner).min(0.25 * dt.min(corner - start));
+        let end = self.coincident_pulse_end(corner, (corner + slack).min(stop), true);
+        if stop - end <= slack && self.isolated_source_break(end, stop) {
+            stop
+        } else {
+            end
+        }
+    }
+
     /// Constant mutual flux uses a device charge stamp, but the same fixed
     /// Jacobian proof used for LU reuse lets us refine it as a linear circuit.
     pub fn emir_peak_refinement(&self) -> Option<&'static str> {
@@ -315,6 +331,19 @@ impl Simulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn amg_preserves_distinct_pwl_knots_at_the_stop() {
+        let mut b = crate::CircuitBuilder::new();
+        let p = b.node("p");
+        b.resistor(p, GROUND, 1.);
+        let stop = 1_f64.next_up();
+        let points = vec![(0., 1.), (1., 2.), (stop, 3.)];
+        b.current(p, GROUND, crate::Source::Pwl(points));
+        let c = b.build().unwrap();
+        assert_eq!(c.emir_amg_step_limit(0., stop, 1.), 1.);
+    }
+
     #[test]
     fn dense_wire_vertex_and_moments() {
         // i(u) = 1 - (u - 1/4)^2. The maximum is between all three samples.

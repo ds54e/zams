@@ -438,6 +438,11 @@ impl<'a> PxFactor<'a> {
         bytes
     }
 
+    /// Inspect a retained FP64 fallback without requesting one.
+    pub fn stored_plan_metadata(&self) -> Option<super::LuPlanMetadata> {
+        self.direct.get()?.as_ref().ok()?.plan_metadata()
+    }
+
     fn fp64(&self) -> Result<&StoredLu> {
         self.direct
             .get_or_init(|| {
@@ -783,6 +788,52 @@ mod tests {
     use crate::sparse_lu::same_stamp;
     use PxDecision::{FallbackFp64, GmresIr, Ir};
     use PxFallback::{OverflowGuard, ResidualGate, SmallPivot};
+
+    #[test]
+    fn inspection_of_stored_lu_never_populates_the_fallback() -> Result<()> {
+        let (pattern, values, rhs) = ladder(32, 4)?;
+        let mut gp = GpLu::analyze(&pattern)?;
+        assert!(gp.plan_metadata().is_none());
+        gp.factor(&values)?;
+        let mut expected = rhs.clone();
+        let mut work = vec![0.; pattern.n];
+        gp.solve(&mut expected, &mut work);
+        let mut transpose = rhs.clone();
+        gp.solve_transpose(&mut transpose, &mut work);
+        let plan = gp.plan_metadata().unwrap();
+        assert_eq!(plan.lower_nnz, gp.stats().nnz_l);
+        assert_eq!(plan.upper_nnz, gp.stats().nnz_u);
+
+        for workers in [1, 4] {
+            let px = PxFactor::factor(
+                &pattern,
+                &values,
+                PxConfig {
+                    workers,
+                    ..PxConfig::default()
+                },
+            )?;
+            let cold = px.retained_bytes();
+            assert!(px.stored_plan_metadata().is_none());
+            assert!(px.direct.get().is_none());
+            assert_eq!(px.retained_bytes(), cold);
+            let stored = px.fp64()?;
+            let bytes = px.retained_bytes();
+            assert_eq!(px.stored_plan_metadata(), Some(plan));
+            assert_eq!(stored.nnz(), plan.lower_nnz + plan.upper_nnz);
+            let mut x = rhs.clone();
+            stored.solve(&mut x, &mut work);
+            assert!(same_stamp(&x, &expected));
+            assert_eq!(px.stored_plan_metadata(), Some(plan));
+            x.copy_from_slice(&rhs);
+            stored.solve_transpose(&mut x, &mut work);
+            assert!(same_stamp(&x, &transpose));
+            assert_eq!(px.retained_bytes(), bytes);
+        }
+        assert!(gp.factor(&vec![0.; values.len()]).is_err());
+        assert!(gp.plan_metadata().is_none());
+        Ok(())
+    }
 
     // Independent check in the original CSC layout, without row packing,
     // permutation, scaling or the solver's compensated row kernel.

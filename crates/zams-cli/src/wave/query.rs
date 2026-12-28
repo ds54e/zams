@@ -17,6 +17,17 @@ mod post;
 mod summary;
 type Recording = Reader<File>;
 type Flags = BTreeMap<String, String>;
+
+fn frequency_axis(name: &str) -> bool {
+    matches!(name, "frequency_hz" | "freq_hz" | "frequency" | "freq")
+}
+
+// Complex RAW stores two words even for a real sweep. Keep the second
+// word available to explicit queries and lossless exports.
+fn complex_frequency_scale(labels: &[String]) -> bool {
+    matches!(labels, [axis, imag, ..] if frequency_axis(axis) && *imag == format!("imag({axis})"))
+}
+
 const HELP: &str = "Usage: zams wave COMMAND FILE.zwf [OPTIONS]
 Indexed recordings may use .zwf or .xwf2.
   summary FILE [--signals A,B] [--max-signals N] [--from X] [--to Y] [--run N] [--json]
@@ -475,8 +486,16 @@ fn export(
     } else {
         run..run + 1
     };
-    let multi_csv = runs.end - runs.start > 1 && flags.get("--format").is_some_and(|f| f == "csv");
+    let csv = flags.get("--format").is_some_and(|f| f == "csv");
+    let multi_csv = runs.end - runs.start > 1 && csv;
     let mut cols = columns(r, flags.get("--probe"))?;
+    if command == "export"
+        && csv
+        && !flags.contains_key("--probe")
+        && complex_frequency_scale(r.labels())
+    {
+        cols.remove(1);
+    }
     // Projected sweep CSV needs all axes preceding time_s, even when
     // the probe list omits them. Other projections start with time alone.
     if raw || is_fst || psf || flags.contains_key("--probe") {
@@ -860,7 +879,7 @@ fn raw_probe_unit(label: &str) -> Result<&'static str> {
     } else {
         return Ok("notype");
     };
-    crate::probe_core::Signal::parse(label, "tran", &str::to_owned, &str::to_owned)
+    super::raw::Observable::parse(label)
         .map_err(|_| format!("invalid RAW {unit} probe {label:?}"))?;
     Ok(unit)
 }

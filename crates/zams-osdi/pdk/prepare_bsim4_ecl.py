@@ -6,8 +6,12 @@
 
 Requires the pinned osdi.h and tarballs/ngspice-47.tar.gz, Python 3.9+
 and either a C11 compiler with an ELF linker or an x64 MSVC developer prompt.
-Portable Linux x86-64 builds also require GNU objdump and as. Load bsim4_ecl for quasi-static
-level 54/14 MOS cards. VERSION=4.5 enables legacy access noise for SKY130.
+Linux x86-64 builds also require GNU objdump and as. The default on this
+platform is a portable x86-64-v2 library with a .x86-64-v3.osdi companion.
+Keep both files together for CPU dispatch in Zams. A SHA-256 or lifecycle
+sidecar on the named library pins v2. Use --march for a single target.
+Load bsim4_ecl for quasi-static level 54/14 MOS cards. VERSION=4.5 enables
+legacy access noise for SKY130.
 TNOIMOD=2 exports the coherent pair as noise opvars. NQS is unsupported. See bsim4_ecl.sha256 for
 the individual ECL-2.0 inputs. Generated objects contain Berkeley code.
 """
@@ -1604,10 +1608,16 @@ def march_choices():
         return ()
     machine = platform.machine().lower()
     if machine in ("x86_64", "amd64"):
-        return ("x86-64", "x86-64-v3", "x86-64-v4", "native")
+        return ("x86-64", "x86-64-v2", "x86-64-v3", "x86-64-v4", "native")
     if machine in ("aarch64", "arm64"):
         return ("armv8-a",)
     return ()
+
+
+def default_march():
+    if "x86-64" in march_choices():
+        return "x86-64-v3" if platform.system() == "Linux" else "x86-64"
+    return None
 
 
 def compiler_flags(march, *, simd=None):
@@ -1618,30 +1628,28 @@ def compiler_flags(march, *, simd=None):
         raise ValueError("--simd requires an x86-64 GCC or Clang build")
     if os.name == "nt":
         return ["/fp:precise"]
-    flags = []
+    march = march or default_march()
+    flags = ["-O2"]
+    if march:
+        flags.append(f"-march={march}")
+    # Keep the Berkeley multiply and add roundings separate even with FMA available.
+    flags.extend(["-fno-fast-math", "-ffp-contract=off"])
     if "x86-64" in choices:
-        cpu = march or host_march()
-        flags = [f"-march={cpu}", "-fno-trapping-math"]
+        if march == "x86-64-v2":
+            if simd:
+                raise ValueError("--simd exceeds the x86-64-v2 baseline")
+            return [*flags, "-DBSIM4_AX_SCALAR"]
+        if march == "x86-64-v3" and simd is not False:
+            return [*flags, "-DBSIM4_AX_AVX2_ONLY"]
         # Only the two target attributes raise the ISA of a portable build.
         # GCC otherwise derives POPCNT from AVX2 in the lane compaction loop.
-        if cpu == "x86-64":
+        if march == "x86-64":
             flags.append("-mno-popcnt")
         flags.append("-DBSIM4_AX_SCALAR" if simd is False else "-DBSIM4_ENABLE_SIMD")
-    elif march:
-        flags = [f"-march={march}"]
-    # Keep the Berkeley multiply and add roundings separate even with FMA available.
-    return [*flags, "-ffp-contract=off"]
+    return flags
 
 
-def build(root, output, tmp, optimize=None, *, march=None, simd=None, rust_taylor_path=None):
-    flags = compiler_flags(march, simd=simd)
-    portable = "-march=x86-64" in flags and platform.system() == "Linux"
-    if optimize is None:
-        # All sources form one translation unit. LTO partitions rename private
-        # functions (.lto_priv.N), obscuring the exact ISA boundaries below.
-        optimize = ["-O3", "-fno-math-errno"]
-        if not portable:
-            optimize.append("-flto")
+def build(root, output, tmp, *, march=None, simd=None, rust_taylor_path=None):
     (tmp / "osdi.h").write_bytes(checked((root / "osdi.h").read_bytes(), ABI))
     src = sources(root)
     # Keep setup and all physical equations. Replace simulator job lookup,
@@ -1693,7 +1701,29 @@ def build(root, output, tmp, optimize=None, *, march=None, simd=None, rust_taylo
         # load, specialized loads and the Berkeley DEXP macro alike.
         text = re.sub(r"\b(exp|log)\s*\(", r"zams_det_\1_f64(", text)
         (tmp / name).write_text(text)
+    build_images(tmp, output, march, simd)
+
+
+def build_images(tmp, output, march, simd):
+    model = tmp / "model.osdi"
+    if march is None and default_march() == "x86-64-v3":
+        # Generate both images from exactly the same headers. Audit both
+        # before publishing either. An ELF trailer binds the optional
+        # companion to this build without changing the portable ABI.
+        fast = tmp / "model.x86-64-v3.osdi"
+        link_model(tmp, fast, "x86-64-v3", simd)
+        link_model(tmp, model, "x86-64-v2", False)
+        with model.open("ab") as file:
+            file.write(b"\0bsim4-ecl-x86-64-v3:" + hashlib.sha256(fast.read_bytes()).hexdigest().encode())
+        fast.replace(output.with_suffix(".x86-64-v3.osdi"))
+    else:
+        link_model(tmp, model, march or default_march(), simd)
+    model.replace(output)
+
+
+def link_model(tmp, target, march, simd):
     source = HERE / "bsim4_ecl_osdi.c"
+    flags = compiler_flags(march, simd=simd)
     if os.name == "nt":
         # Export the ABI globals as data, keeping all Berkeley internals private.
         symbols = ("OSDI_VERSION_MAJOR", "OSDI_VERSION_MINOR", "OSDI_NUM_DESCRIPTORS",
@@ -1716,30 +1746,35 @@ def build(root, output, tmp, optimize=None, *, march=None, simd=None, rust_taylo
             (tmp / "symbols").write_text("".join(f"_{s.strip()}\n" for s in names.split(";") if s.strip()))
             linker = ["-dynamiclib", "-Wl,-no_uuid,-install_name,@rpath/bsim4_ecl.osdi",
                       "-Wl,-exported_symbols_list,symbols"]
-        command = [os.getenv("CC", "cc"), "-std=c11", "-pthread", *optimize, *flags,
-                   *linker, "-fPIC", "-I", tmp,
-                   source, "-lm", "-o", tmp / "model.osdi"]
+        command = [os.getenv("CC", "cc"), "-std=c11", "-pthread", *flags,
+                   *linker, "-fPIC", "-I", tmp, source, "-lm", "-o", target]
     subprocess.run(command, cwd=tmp, check=True)
-    if portable:
-        # Inspect the linked image before replacing a working library.
-        mode = [] if simd is False else ["--bsim4"]
-        subprocess.run([sys.executable, "-I", HERE / "check_osdi_isa.py", "--march", "x86-64",
-                        *mode, tmp / "model.osdi"], check=True)
-    (tmp / "model.osdi").replace(output)
+    if platform.system() == "Linux":
+        if march == "x86-64":
+            mode = ["--march", march]
+            if simd is not False:
+                mode.append("--bsim4")
+        elif march in ("x86-64-v2", "x86-64-v3"):
+            mode = ["--baseline", march]
+        else:
+            return
+        subprocess.run([sys.executable, "-I", HERE / "check_osdi_isa.py", *mode, target], check=True)
 
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--march", choices=march_choices(),
-                        help="baseline CPU (x86-64 includes runtime-dispatched AVX2 and AVX-512F+VL)")
+                        help="single target (x86-64 includes runtime-dispatched AVX2 and AVX-512F+VL)")
     parser.add_argument("--simd", action=argparse.BooleanOptionalAction,
-                        help="dispatch AX kernels at runtime (default on x86-64, --no-simd for the scalar oracle)")
+                        help="enable packed AX kernels where supported (--no-simd for the scalar oracle)")
     parser.add_argument("bundle", nargs="?", type=Path, default=os.getenv("ZAMS_OSDI_DIR"))
     parser.add_argument("output", type=Path)
     parser.add_argument("--rust-taylor", type=Path, help="also regenerate src/arena/mx_layout.rs")
     args = parser.parse_args(argv)
     if args.simd and "x86-64" not in march_choices():
         parser.error("--simd requires an x86-64 GCC or Clang build")
+    if args.simd and args.march == "x86-64-v2":
+        parser.error("--simd exceeds the x86-64-v2 baseline")
     if not args.bundle:
         parser.error("supply bundle or set ZAMS_OSDI_DIR")
     if args.output.suffix != ".osdi":

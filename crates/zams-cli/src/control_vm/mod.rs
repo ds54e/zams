@@ -30,6 +30,9 @@ struct Scale {
 struct Data {
     run: usize,
     output: usize,
+    // Samples charged to this plot can be returned on destroy. The run
+    // report and any staged outputs survive the plot.
+    samples: usize,
     vars: BTreeMap<String, Vector>,
     // Key by the whole command body. Repeated names can request different
     // thresholds or windows, even on the same plot.
@@ -123,8 +126,8 @@ struct Metadata {
     outer_source: Option<String>,
 }
 
-// Include implicit batch outputs and accumulated writes, even after destroy.
-// The plot limit bounds per-run metadata for loops of very small analyses.
+// The plot limit bounds per-run metadata even after destroy. Keep staged
+// output separate so a default batch file doesn't halve the control limits.
 #[derive(Default)]
 struct Budget {
     plots: usize,
@@ -133,11 +136,17 @@ struct Budget {
 }
 impl Budget {
     fn reserve(&mut self, plots: usize, samples: usize, bytes: usize) -> Result<()> {
-        self.plots += plots;
+        self.plots = self.plots.saturating_add(plots);
         self.samples = self.samples.saturating_add(samples);
         self.bytes = self.bytes.saturating_add(bytes);
-        if self.plots > 4096 || self.samples > 8_000_000 || self.bytes > 128 * 1024 * 1024 {
-            return Err("control plot, sample or output limit exceeded".into());
+        for (resource, used, limit) in [
+            ("plot", self.plots, 4096),
+            ("sample", self.samples, 8_000_000),
+            ("output byte", self.bytes, 128 * 1024 * 1024),
+        ] {
+            if used > limit {
+                return Err(format!("control {resource} limit exceeded ({used} > {limit})").into());
+            }
         }
         Ok(())
     }
@@ -161,8 +170,7 @@ enum Units {
 
 pub(super) struct State {
     budget: Budget,
-    // Bound staged RAW copies separately from the live vectors that
-    // generated them. Both remain bounded across destroy and appendwrite.
+    // Staged files survive destroy and accumulate across appendwrite.
     raw_budget: Budget,
     resets: u64,
     group_start: usize,
@@ -185,6 +193,8 @@ pub(super) struct State {
     wr: raw::Wrdata,
     devices: BTreeSet<String>,
     tran_commands: BTreeSet<String>,
+    tran_readings_only: bool,
+    tran_samples_before: usize,
     accepted: Accepted,
 }
 
@@ -362,6 +372,7 @@ impl Data {
             restricted_saves: false,
             run: self.run,
             output: self.output,
+            samples: 0,
             params: self.params.clone(),
             types: BTreeMap::new(),
             plot_name: None,
@@ -391,10 +402,20 @@ impl State {
         // solver drops the circuit, using the same sampler as .save.
         let mut devices = BTreeSet::new();
         let mut tran_commands = BTreeSet::new();
+        let mut tran_readings_only = true;
         let mut options = BTreeMap::new();
         for (origin, text) in program {
             let (cmd, args) = cards::split(text);
             let cmd = cmd.to_ascii_lowercase();
+            // Only a straight-line program with no vector consumers can
+            // dispense with a copy of the print grid. Check the actual
+            // measurement bindings separately for each elaborated point.
+            tran_readings_only &= !args.contains('$')
+                && match cmd.as_str() {
+                    "run" | "tran" | "destroy" | "quit" => true,
+                    "meas" | "measure" => cards::split(args).0.eq_ignore_ascii_case("tran"),
+                    _ => false,
+                };
             if matches!(cmd.as_str(), "option" | "options") {
                 options.insert((origin.file.clone(), origin.line), true);
             }
@@ -456,6 +477,8 @@ impl State {
             wr: Default::default(),
             devices,
             tran_commands,
+            tran_readings_only,
+            tran_samples_before: 0,
             accepted: Accepted::default(),
         }
     }
@@ -469,6 +492,9 @@ impl State {
         deck: &mut LoadedDeck,
         c: &Circuit,
     ) -> Result<Vec<String>> {
+        // Include readings, preflighted grid space and any accepted-step
+        // trace in the amount returned when this plot is destroyed.
+        self.tran_samples_before = self.budget.samples;
         let mut pending = Vec::new();
         self.accepted = Accepted {
             start: deck.tran_start,
@@ -524,21 +550,52 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn reserve_plots(&mut self, plots: &[Plot], deck: &LoadedDeck) -> Result<()> {
-        // Bound the entire print grid before the first timestep.
-        let mut samples = deck.parameters.len();
-        if plots.iter().any(|plot| plot.analysis == RawAnalysis::Tran) {
+    pub(super) fn needs_tran_vectors(&self, deck: &LoadedDeck, pending: usize) -> bool {
+        !self.tran_readings_only
+            || pending != self.tran_commands.len()
+            || (pending != 0 && deck.saves.requested() && !deck.saves.has_wildcards())
+    }
+
+    pub(super) fn reserve_plots(
+        &mut self,
+        plots: &[Plot],
+        deck: &LoadedDeck,
+        capture: bool,
+        json_columns: usize,
+    ) -> Result<()> {
+        // The last plot belongs to the VM. Preflight both grids before
+        // taking the first timestep, including the final partial interval.
+        let (live, outputs) = plots.split_last().unwrap();
+        let rows = if live.analysis == RawAnalysis::Tran {
             let (dt, stop) = deck.tran.ok_or("missing .tran")?;
-            let rows = ((stop - deck.tran_start) / dt).ceil() as usize;
-            let width = plots.iter().map(|plot| plot.labels.len() + 1).sum();
-            samples = samples.saturating_add(rows.saturating_add(1).saturating_mul(width));
+            (((stop - deck.tran_start) / dt).ceil() as usize).saturating_add(1)
+        } else {
+            0
+        };
+        let count = |plot: &Plot| rows.saturating_mul(plot.labels.len() + 1);
+        let samples = if capture { count(live) } else { 0 };
+        self.budget
+            .reserve(1, deck.parameters.len().saturating_add(samples), 0)?;
+        // A JSON file retains every row even when the VM only needs a
+        // measurement. The stdout preview is already bounded separately.
+        self.raw_budget
+            .reserve(0, rows.saturating_mul(json_columns), 0)?;
+        for output in outputs {
+            if output.kind == FileKind::Raw && output.data.is_some() {
+                self.raw_budget
+                    .reserve(1, 0, count(output).saturating_mul(size_of::<f64>()))?;
+            } else {
+                self.raw_budget.reserve(1, count(output), 0)?;
+            }
         }
-        self.budget.reserve(plots.len(), samples, 0)
+        Ok(())
     }
     pub(super) fn account_samples(&mut self, plots: &[Plot]) -> Result<()> {
-        for plot in plots {
-            if plot.analysis != RawAnalysis::Tran {
-                self.budget.reserve(0, plot.samples.len(), 0)?;
+        let (live, outputs) = plots.split_last().unwrap();
+        if live.analysis != RawAnalysis::Tran {
+            self.budget.reserve(0, live.samples.len(), 0)?;
+            for output in outputs {
+                self.raw_budget.reserve(0, output.samples.len(), 0)?;
             }
         }
         Ok(())
@@ -666,6 +723,11 @@ impl State {
             restricted_saves: deck.saves.requested() && !deck.saves.has_wildcards(),
             run: index,
             output,
+            samples: if kind == "tran" {
+                self.budget.samples - self.tran_samples_before
+            } else {
+                plot.samples.len()
+            },
             accepted: std::mem::take(&mut self.accepted),
             tran_measures: pending
                 .map(|(body, reading)| (body, reading.finish().into()))
@@ -772,6 +834,7 @@ impl State {
             *target.data.get_mut(i).ok_or("invalid vector index")? = *value;
             target.complex |= v.complex;
         } else {
+            p.samples += v.data.len();
             p.unresolved.remove(key);
             if from_let {
                 p.let_names.insert(key.into());
@@ -1115,6 +1178,7 @@ impl State {
             return Err("expected scalar OP scale".into());
         }
         self.budget.reserve(0, v.data.len(), 0)?;
+        p.samples += v.data.len();
         p.scale = Rc::new(Scale {
             name: name.clone(),
             axis: v.data.iter().map(|z| z.re).collect(),
@@ -1315,9 +1379,19 @@ impl State {
                     args.to_ascii_lowercase()
                 };
                 if target == "all" {
-                    self.plots.retain(|name, _| name == "const");
-                } else if target != "const" && self.plots.remove(&target).is_none() {
-                    return Err(format!("unknown plot {target}").into());
+                    self.plots.retain(|name, plot| {
+                        if name == "const" {
+                            return true;
+                        }
+                        self.budget.samples -= plot.samples;
+                        false
+                    });
+                } else if target != "const" {
+                    let plot = self
+                        .plots
+                        .remove(&target)
+                        .ok_or_else(|| format!("unknown plot {target}"))?;
+                    self.budget.samples -= plot.samples;
                 }
                 if !self.plots.contains_key(&self.current) {
                     self.current = "const".into()

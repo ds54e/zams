@@ -189,6 +189,83 @@ fn continued_include_and_unicode_keep_original_sites_for_all_line_endings() {
 }
 
 #[test]
+fn single_point_diagnostics_keep_analysis_data_sweeps() {
+    let b = Bench::new();
+    let deck = |card: &str, rows: &str| {
+        b.put(
+            "case.sp",
+            &format!(
+                "row-dependent conflict
+.param sel=0
+V1 in 0 1 ac 1
+R1 in out 1k
+C1 out 0 1n
+.if (sel==1)
+V2 in 0 2
+.endif
+.data cases sel
+{rows}
+.enddata
+{card} sweep data=cases
+.end\n"
+            ),
+        );
+    };
+    for (card, analysis) in [
+        (".tran 10n 1u", "Transient"),
+        (".ac dec 1 1 10", "Ac"),
+        (".noise v(out) V1 dec 1 1 10", "Noise"),
+    ] {
+        deck(card, "0\n1");
+        for args in [
+            &["why", "case.sp", "--live", "--json"][..],
+            &["why", "convergence", "case.sp", "--json"],
+            &[
+                "check",
+                "--erc",
+                "case.sp",
+                "--rules",
+                "floating_gate",
+                "--json",
+            ],
+            &[
+                "check",
+                "--erc",
+                "case.sp",
+                "--rules",
+                "dyn_highz",
+                "--json",
+            ],
+        ] {
+            let (out, _) = run(&b, args, 3);
+            let doc = parse(&out);
+            let diag = &doc["diagnostics"].array()[0];
+            assert!(diag["message"].string().contains("single deck point"));
+            if args[0] == "why" {
+                assert_eq!(diag["object"].string(), ".data");
+                assert_eq!(diag["line"].number(), 9.);
+            }
+        }
+        // A single row must bind its parameter and run the actual analysis.
+        deck(card, "0");
+        let (out, _) = run(&b, &["why", "case.sp", "--live"], 0);
+        assert!(out.contains(&format!("Live {analysis} solve completed")));
+        deck(card, "1");
+        let (_, err) = run(&b, &["why", "case.sp", "--live"], 4);
+        assert!(err.contains("ideal constraint conflict"));
+    }
+    deck(".tran 10n 1u\n.ac dec 1 1 10", "0\n1");
+    let (out, _) = run(&b, &["why", "case.sp", "--live", "--analysis", "tran"], 0);
+    assert!(out.contains("Live Transient solve completed"));
+    let (_, err) = run(
+        &b,
+        &["check", "--erc", "case.sp", "--rules", "dyn_highz"],
+        3,
+    );
+    assert!(err.contains("single deck point"));
+}
+
+#[test]
 fn missing_non_regular_and_empty_inputs_cannot_report_success() {
     let b = Bench::new();
     for file in ["missing.sp", "."] {

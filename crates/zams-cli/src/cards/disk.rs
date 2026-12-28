@@ -5,8 +5,8 @@ use super::*;
 use crate::compile::digest;
 use std::io::{Read, Write};
 
-// v12 spans contain only plain literals with native unit spellings.
-const SCHEMA: &[u8] = b"zams-spice-cards-v12";
+// v13 records macro boundaries as ordinary subcircuit cards.
+const SCHEMA: &[u8] = b"zams-spice-cards-v13";
 const MAX_BYTES: u64 = 256 << 20;
 
 #[derive(Clone, Default)]

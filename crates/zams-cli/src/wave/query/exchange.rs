@@ -138,11 +138,15 @@ fn raw(b: &mut &[u8], path: Option<&Path>) -> Result<()> {
         }
         let name = fields.next().ok_or("missing RAW variable name")?;
         fields.next().ok_or("missing RAW variable type")?;
-        if i == 0 && complex && name.eq_ignore_ascii_case("time") {
-            labels.extend(["time_s".into(), "imag(time)".into()]);
-        } else {
-            label(&mut labels, name, complex)
+        if i == 0 && complex {
+            let axis = name.to_ascii_lowercase();
+            if axis == "time" || frequency_axis(&axis) {
+                label(&mut labels, &axis, false);
+                labels.push(format!("imag({axis})"));
+                continue;
+            }
         }
+        label(&mut labels, name, complex)
     }
     let mut row = vec![0.; width * stride];
     let mut wave = writer(path, &labels)?;

@@ -45,9 +45,9 @@ impl Models {
         device: &SpiceLine,
         fields: &[&str],
         frames: &[Frame<'_, '_>],
-        seed: DrawKey,
-        instance_key: DrawKey,
+        (seed, instance_key): (DrawKey, DrawKey),
         ic: Option<f64>,
+        stepped: Option<&str>,
     ) -> Result<Option<Binding>> {
         let name = lowercase(split(&device.text).0);
         let cmd = name.as_ref();
@@ -83,6 +83,15 @@ impl Models {
         let Some((frame, line, fields)) = declaration else {
             return Ok(None);
         };
+        // Both positional and named resistance values are now an instance
+        // parameter. Replace only that nominal, before applying model factors.
+        // An explicit capacitance was already specialized by instance_override.
+        if let Some(value) = stepped {
+            let Some((_, r)) = params.iter_mut().find(|(k, _)| resistor && k == "r") else {
+                return Err(format!("cannot .step geometry-derived value of {cmd}").into());
+            };
+            value.clone_into(r);
+        }
         // Model expressions and statistical draws belong to the declaration.
         let mut model = Env::new();
         let key = seed.named(&frame.scope.path).named(name);

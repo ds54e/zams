@@ -1,6 +1,14 @@
 use super::*;
 use zams_solve::Complex64;
 
+fn psd_unit(unit: &str) -> &str {
+    match unit {
+        "V/sqrt(Hz)" => "V/√Hz",
+        "V^2/Hz" => "V²/Hz",
+        _ => unit,
+    }
+}
+
 impl Capture {
     fn complex(&self) -> bool {
         matches!(self.kind.as_str(), "complex" | "cmrr" | "psrr")
@@ -11,6 +19,32 @@ impl Capture {
             _ if self.complex() => 2 * grid.len(),
             "psd" | "levels" | "samples" | "strobe" => grid.len(),
             _ => 1,
+        }
+    }
+
+    pub(super) fn direct_scalar(&self, grid: &[f64]) -> bool {
+        // A carrier-relative density needs a calculator to supply its reference power.
+        self.width(grid) == 1 && !(self.kind == "psd" && self.unit == "dBc/Hz")
+    }
+
+    // The ledger always stores linear power. Convert individual bins before
+    // reducing them, including when a saved study is scored again.
+    pub(super) fn sample(&self, value: f64, carrier: Option<f64>) -> f64 {
+        if self.kind != "psd" {
+            return value;
+        }
+        match psd_unit(&self.unit) {
+            "V/√Hz" => value.sqrt(),
+            "dBc/Hz" => 10. * (value.log10() - carrier.unwrap_or(f64::NAN).log10()),
+            _ => value,
+        }
+    }
+
+    fn level_db(&self, power: f64, carrier: Option<f64>) -> f64 {
+        match psd_unit(&self.unit) {
+            "V/√Hz" => 20. * power.sqrt().log10(),
+            "dBc/Hz" => self.sample(power, carrier),
+            _ => 10. * power.log10(),
         }
     }
 }
@@ -110,6 +144,14 @@ impl Calc {
     }
 
     pub fn validate(&self, c: &Capture, g: &[f64]) -> Result<()> {
+        if c.kind == "psd" {
+            let explicit = self.op == "mask" || !self.unit.is_empty();
+            if explicit && psd_unit(&self.unit) != psd_unit(&c.unit)
+                || c.unit == "dBc/Hz" && self.carrier.is_none_or(|x| x <= 0.)
+            {
+                return Err(format!("{} unit mismatch or missing carrier power", self.op).into());
+            }
+        }
         match self.op.as_str() {
             "sndr" | "sfdr" | "thd" | "enob" if matches!(c.kind.as_str(), "samples" | "strobe") => {
                 self.lobes(g.len())?;
@@ -155,11 +197,6 @@ impl Calc {
                 {
                     return Err("mask has uncovered span or unsolved breakpoint".into());
                 }
-                if self.unit != c.unit
-                    || self.unit == "dBc/Hz" && self.carrier.is_none_or(|x| x <= 0.)
-                {
-                    return Err("mask unit mismatch or missing carrier power".into());
-                }
             }
             "settling" if c.kind == "settling" => (),
             "value" | "min" | "max" | "mean" | "last" | "magnitude" | "db" => (),
@@ -179,9 +216,12 @@ impl Calc {
     }
 
     pub fn evaluate(&self, c: &Capture, g: &[f64], x: &[f64]) -> Result<f64> {
-        if x.iter().any(|v| !v.is_finite()) {
+        if x.iter().any(|v| {
+            !v.is_finite() || c.kind == "psd" && (*v < 0. || *v == 0. && c.unit == "dBc/Hz")
+        }) {
             return Ok(f64::NAN);
         }
+        let samples = x.iter().map(|&v| c.sample(v, self.carrier));
         let result = match self.op.as_str() {
             "enob" | "sndr" | "sfdr" | "thd" => self.spectrum(x)?,
             "inl" | "dnl" => self.linearity(g, x),
@@ -198,11 +238,7 @@ impl Calc {
                     if psd <= 0. {
                         return Ok(f64::NAN);
                     }
-                    let level = match c.unit.as_str() {
-                        "V/√Hz" | "V/sqrt(Hz)" => 20. * psd.sqrt().log10(),
-                        "dBc/Hz" => 10. * (psd / self.carrier.unwrap()).log10(),
-                        _ => 10. * psd.log10(),
-                    };
+                    let level = c.level_db(psd, self.carrier);
                     worst = worst.min(limit - level);
                 }
                 worst
@@ -218,9 +254,17 @@ impl Calc {
                 }
                 worst
             }
-            "min" => x.iter().copied().fold(f64::INFINITY, f64::min),
-            "max" => x.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-            "mean" => sum(x.iter().copied()) / x.len() as f64,
+            "min" => samples.fold(f64::INFINITY, f64::min),
+            "max" => samples.fold(f64::NEG_INFINITY, f64::max),
+            "mean" => sum(samples) / x.len() as f64,
+            "magnitude" | "db" if c.kind == "psd" => {
+                let power = x[self.index.unwrap_or(x.len() - 1)];
+                if self.op == "db" {
+                    c.level_db(power, self.carrier)
+                } else {
+                    c.sample(power, self.carrier)
+                }
+            }
             "magnitude" | "db" => {
                 let v = if c.complex() {
                     let pairs = x.as_chunks::<2>().0;
@@ -235,7 +279,7 @@ impl Calc {
                     v
                 }
             }
-            _ => x[self.index.unwrap_or(x.len() - 1)],
+            _ => c.sample(x[self.index.unwrap_or(x.len() - 1)], self.carrier),
         };
         Ok(result)
     }

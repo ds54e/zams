@@ -1298,3 +1298,92 @@ fn issue_1264_resistor_observables_follow_the_effective_resistance() {
         }
     }
 }
+
+#[test]
+fn shared_resistor_saves_use_bias_for_ac_power_and_constants() {
+    let b = Bench::new(
+        "V1 in 0 DC 2 AC 1
+R1 in out 1k
+R2 out 0 3k
+.save v(out) @r2[i] @r2[p] @r2[r] @r2[g] @r2[power] @r2[resistance] @r2[conductance]
+.tran 0.1u 1u
+.ac lin 2 1k 2k
+.dc V1 1 2 1",
+    );
+    b.run(&["compat", "test.sp"]);
+    for args in [
+        &["-b", "-r", "test.raw", "test.sp", "--raw-ascii"][..],
+        &["ac", "test.sp", "--raw-out", "test.raw", "--raw-ascii"],
+    ] {
+        b.run(args);
+        let raw = b.raw();
+        let plots: Vec<_> = raw.split("Title: ").skip(1).collect();
+        let ac = if args[0] == "-b" {
+            assert_eq!(plots.len(), 3);
+            assert_eq!(column(plots[0], "@r2[p]").len(), 11);
+            assert_eq!(column(plots[2], "v(out)"), [(0.75, 0.), (1.5, 0.)]);
+            plots[1]
+        } else {
+            plots[0]
+        };
+        for (label, expected) in [
+            ("v(out)", 0.75),
+            ("i(@r2[i])", 0.25e-3),
+            ("@r2[p]", 0.75e-3),
+            ("@r2[power]", 0.75e-3),
+            ("@r2[r]", 3000.),
+            ("@r2[resistance]", 3000.),
+            ("@r2[g]", 1. / 3000.),
+            ("@r2[conductance]", 1. / 3000.),
+        ] {
+            let values = column(ac, label);
+            assert_eq!(values.len(), 2);
+            for (re, im) in values {
+                assert!((re - expected).abs() < 1e-12 && im == 0., "{label}: {ac}");
+            }
+        }
+    }
+}
+
+#[test]
+fn ngspice_prefixed_resistor_inductor_and_vcvs_probes_bind_by_leaf_type() {
+    let devices = "V1 in 0 1
+X1 in cell
+.subckt cell a
+R1 a b 1k
+Vs b c 0
+L1 c 0 1u
+E1 e 0 a 0 1
+R2 e 0 1k
+.ends";
+    let b = Bench::new(&format!(
+        "{devices}\n.save @r.x1.r1[i] @r.x1.r1[p] @l.x1.l1[i] i(L.X1.L1) i(e.x1.e1)\n.op"
+    ));
+    b.run(&["compat", "test.sp"]);
+    b.run(&["test.sp", "-o", "op.csv"]);
+    let csv = fs::read_to_string(b.0.join("op.csv")).unwrap();
+    let values: Vec<f64> = csv
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .map(|x| x.parse().unwrap())
+        .collect();
+    assert_eq!(values, [1e-3, 1e-3, 1e-3, 1e-3, -1e-3]);
+    let b = Bench::new(&format!(
+        "{devices}\n.control\nop\nprint @r.x1.r1[i] i(l.x1.l1) i(e.x1.e1)\n.endc"
+    ));
+    let output = b.run(&["-b", "test.sp"]);
+    for label in ["@r.x1.r1[i]", "i(l.x1.l1)", "i(e.x1.e1)"] {
+        assert!(output.contains(&format!("{label} = ")), "{output}");
+    }
+    let b = Bench::new(&format!("{devices}\n.tran 1n 2n"));
+    let data = b.run(&["sim", "test.sp", "--probe", "i(l.x1.l1)"]);
+    assert_eq!(data.lines().count(), 3, "{data}");
+    for row in data.lines().skip(1) {
+        let current: f64 = row.split_once(',').unwrap().1.parse().unwrap();
+        assert!((current - 1e-3).abs() < 1e-12, "{data}");
+    }
+    let bad = b.output(&["sim", "test.sp", "--probe", "i(e.x1.l1)"]);
+    assert_eq!(bad.status.code(), Some(3), "{bad:?}");
+}

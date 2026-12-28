@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 """Build the adapter and its independent AC oracle for the Rust unit tests."""
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -60,12 +61,65 @@ class MarchTests(unittest.TestCase):
                 builder.compiler_flags(None, simd=True)
 
     def test_local_x86_detects_host(self):
+        # The standalone parity executable still needs a host check.
+        flags = ("flags: cx16 lahf_lm popcnt pni ssse3 sse4_1 sse4_2 "
+                 "avx avx2 bmi1 bmi2 f16c fma abm movbe xsave\n")
+        for missing in ("", "avx2", "fma", "bmi2", "xsave"):
+            with self.subTest(missing=missing), mock.patch.object(
+                    Path, "read_text", return_value=flags + flags.replace(missing, "")):
+                self.assertEqual(builder.host_march(), "x86-64" if missing else "x86-64-v3")
+
+    def test_strict_flags_are_independent_of_build_host(self):
         with mock.patch.object(builder.platform, "machine", return_value="x86_64"), \
-                mock.patch.object(builder, "host_march", return_value="x86-64-v3"):
-            args = builder.parse_args(["bundle", "model.osdi"])
-            flags = builder.compiler_flags(args.march)
-            self.assertIn("-march=x86-64-v3", flags)
-            self.assertIn("-ffp-contract=off", flags)
+                mock.patch.object(builder.platform, "system", return_value="Linux"), \
+                mock.patch.object(builder, "host_march") as detect:
+            for march, define in (("x86-64-v3", "BSIM4_AX_AVX2_ONLY"), ("x86-64-v2", "BSIM4_AX_SCALAR")):
+                args = builder.parse_args(["--march", march, "bundle", "model.osdi"])
+                self.assertEqual(builder.compiler_flags(args.march), [
+                    "-O2", "-march=" + march, "-fno-fast-math", "-ffp-contract=off", "-D" + define])
+            self.assertEqual(builder.compiler_flags(None), builder.compiler_flags("x86-64-v3"))
+            self.assertIn("-DBSIM4_AX_SCALAR", builder.compiler_flags(None, simd=False))
+            with self.assertRaisesRegex(ValueError, "--simd"):
+                builder.compiler_flags("x86-64-v2", simd=True)
+            detect.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "linux" and builder.platform.machine() == "x86_64", "x86-64 ELF")
+    def test_default_build_audits_and_binds_both_images(self):
+        # Exercise the real compiler and checker without a PDK or executing
+        # the generated code. This expression can contract on v3.
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            (tmp / "check_osdi_isa.py").write_bytes((builder.HERE / "check_osdi_isa.py").read_bytes())
+            (tmp / "bsim4_ecl_osdi.c").write_text("""
+                #if defined(__FAST_MATH__) || defined(__AVX512F__)
+                #error unexpected compiler flags
+                #endif
+                double OSDI_eval(double a, double b, double c) { return a*b+c; }
+            """)
+            output = tmp / "bsim4_ecl.osdi"
+            fast = tmp / "bsim4_ecl.x86-64-v3.osdi"
+            with mock.patch.object(builder, "HERE", tmp):
+                builder.build_images(tmp, output, None, None)
+            digest = hashlib.sha256(fast.read_bytes()).hexdigest().encode()
+            self.assertTrue(output.read_bytes().endswith(b"\0bsim4-ecl-x86-64-v3:" + digest))
+            self.assertNotEqual(output.read_bytes()[:fast.stat().st_size], fast.read_bytes())
+
+    def test_failed_second_audit_preserves_both_installed_images(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(builder.platform, "machine", return_value="x86_64"), \
+                mock.patch.object(builder.platform, "system", return_value="Linux"):
+            tmp = Path(directory)
+            output = tmp / "old.osdi"
+            fast = tmp / "old.x86-64-v3.osdi"
+            for target in (output, fast):
+                target.write_bytes(b"old")
+            with mock.patch.object(subprocess, "run", side_effect=[None, None, None, ValueError]) as run:
+                with self.assertRaises(ValueError):
+                    builder.build_images(tmp, output, None, None)
+            self.assertEqual([call.args[0][-3:-1] for call in run.call_args_list[1::2]],
+                             [["--baseline", "x86-64-v3"], ["--baseline", "x86-64-v2"]])
+            for target in (output, fast):
+                self.assertEqual(target.read_bytes(), b"old")
 
     def test_reject_invalid_march(self):
         for machine, march in (("x86_64", "armv8-a"), ("aarch64", "x86-64"),

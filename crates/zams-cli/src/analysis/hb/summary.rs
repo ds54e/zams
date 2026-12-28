@@ -53,7 +53,13 @@ pub fn distortion(table: &mut Table, spectrum: &Spectrum) -> Result<()> {
     let mut bins = spectrum.harmonics();
     let (_, _, dc, _) = bins.next().unwrap();
     let (_, _, carrier, phase) = bins.next().unwrap();
-    let mut next_hd = || bins.next().and_then(|(_, _, amp, _)| hd_dbc(amp, carrier));
+    // Projection marks THD undefined even for a nonzero roundoff residual
+    // at the fundamental. The same carrier cannot serve as a dBc reference.
+    let thd = spectrum.thd.is_finite().then_some(spectrum.thd);
+    let mut next_hd = || {
+        thd?;
+        bins.next().and_then(|(_, _, amp, _)| hd_dbc(amp, carrier))
+    };
     row(
         table,
         Some(&spectrum.label),
@@ -62,7 +68,7 @@ pub fn distortion(table: &mut Table, spectrum: &Spectrum) -> Result<()> {
             Some(dc),
             Some(carrier),
             Some(phase),
-            Some(spectrum.thd),
+            thd,
             next_hd(),
             next_hd(),
         ],

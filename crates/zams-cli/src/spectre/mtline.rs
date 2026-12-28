@@ -1,12 +1,39 @@
 //! Lower vector components into scalar metadata so the native Spectre hierarchy
 //! evaluates each coefficient in its declaring scope at each sweep point.
-use super::{front::expression, Result};
-use std::{collections::BTreeMap, fmt::Write};
+use super::{fields, front::expression, input::Line, split, sweep::ScopeDepth, Result};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
 use zams_solve::{ModelCard, SourceLine, SpiceElement};
+
+const LOSSES: [(&str, &str); 2] = [("rskin", "rs"), ("gdloss", "gd")];
+
+pub(super) fn loss_key(name: &str) -> Option<&'static str> {
+    LOSSES
+        .into_iter()
+        .find_map(|(alias, key)| (name == alias || name == key).then_some(key))
+}
+
+// Alter and sweep can target an instance of a forward-declared line model.
+// Other devices and cells can have independent parameters named rs and rskin.
+pub(super) fn models<'a>(lines: impl Iterator<Item = &'a Line>) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    let mut scope = ScopeDepth::default();
+    for line in lines {
+        let (cmd, args) = split(&line.text);
+        if scope.top_level(line) && !line.spice && cmd == "model" {
+            if let [name, "mtline", ..] = fields(args)?.as_slice() {
+                names.insert(name.to_ascii_lowercase());
+            }
+        }
+    }
+    Ok(names)
+}
 
 // Merge whole matrices by their physical name before numbering components.
 pub(super) fn normalize_losses(params: &mut BTreeMap<String, String>) -> Result<()> {
-    for (alias, key) in [("rskin", "rs"), ("gdloss", "gd")] {
+    for (alias, key) in LOSSES {
         if let Some(value) = params.remove(alias) {
             if params.insert(key.into(), value).is_some() {
                 return Err(format!("duplicate mtline parameter {key} ({alias})").into());

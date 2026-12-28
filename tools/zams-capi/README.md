@@ -2,9 +2,9 @@
 
 Run SPICE analyses in the calling process. This standalone Cargo workspace
 uses the solver libraries and compiles the CLI batch planner as the local
-`zams-batch` library for decks with `.sp` or `.noise`. Sessions retain
-parsed input and rebuild a circuit for each point. Snapshot branches share
-one accepted transient prefix. All these operations run in memory.
+`zams-batch` library for decks with `.sp`, `.noise`, assertions or measurements.
+Sessions retain parsed input and rebuild a circuit for each point. Snapshot
+branches share one accepted transient prefix. All these operations run in memory.
 
 ## Build on Linux
 
@@ -46,6 +46,7 @@ The buffer owns a reference to its result. Keeping a slice keeps the entire
 native result alive, even across a new run, source change or session close.
 Use `list(voltage)` to retain a small independent copy. Catch `ZamsError`
 and inspect its `status` for the integer code from [zams.h](include/zams.h).
+The status and message survive a pickle round trip between worker processes.
 
 ## Input and numerical contract
 
@@ -61,6 +62,10 @@ and inspect its `status` for the integer code from [zams.h](include/zams.h).
   DC sweep uses `source_value`, and AC returns `frequency_hz` plus separate
   `real(v(out))` and `imag(v(out))` columns. Multiple curves with the same
   schema include their sweep coordinates.
+- A violated or undecidable `.assert` or an unresolved `.meas` fails the
+  corresponding analysis. C returns `ZAMS_E_SOLVE` with a null result and
+  details in `zams_last_error`. Python raises `ZamsError`. You can edit the
+  parameters and rerun the same session.
 - This interface accepts the solver's SPICE subset with simple voltage and
   branch current probes. Sessions skip startup files and reject `.control`
   before execution. Use the CLI for scripts, Spectre, `.lib`, deferred
@@ -223,7 +228,8 @@ explicit selection. The result is a detached dictionary. Each entry gives
 the nominal parameter value, `sensitivity` in volts per parameter unit, and
 `normalized` equal to `p * sensitivity / V` or `None` at zero volts.
 
-Use one deck point without `.sp` or `.noise`. A `.dc` card can be present.
+Use one deck point without `.sp`, `.noise`, assertions or measurements.
+A `.dc` card can be present.
 The derivative is taken at the nominal bias with current edits applied.
 On flat decks, explicit root parameters can drive plain R/C/L values,
 independent DC sources, E/G gains and MOS1 W/L. Group expressions containing
@@ -249,7 +255,7 @@ Keep the result alive while using any views and call `zams_result_free` once.
   curve and uses power-law interpolation between positive samples.
 - Both use the embedded batch dependency checks after parameter substitution
   at every point. Keep typed transient noise, watches and snapshots on decks
-  without `.sp` or `.noise`.
+  without `.sp`, `.noise`, assertions or measurements.
 
 ## Fork a transient and watch for failure
 

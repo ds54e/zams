@@ -687,7 +687,7 @@ struct Circuit<'a> {
 
 impl<'a> Circuit<'a> {
     fn new(
-        decks: Vec<(&str, &'a LoadedDeck, zams_solve::Config)>,
+        mut decks: Vec<(&str, &'a LoadedDeck, zams_solve::Config)>,
         map: &Map,
         stop: SvTick,
         mode: Mode,
@@ -802,6 +802,15 @@ impl<'a> Circuit<'a> {
             driver.domain = (*domains.entry((dd, ss)).or_insert(next)).try_into()?;
             driver.trise = (e.rise != 0.).then_some(e.rise);
             driver.tfall = (e.fall != 0.).then_some(e.fall);
+            if e.rise > 0. && e.model.rz.is_finite() {
+                // On an unloaded pad the rising conductance matches the
+                // release leakage after only tr * Rhi / Rz. Allow LTE
+                // cutbacks on that scale, down to one bridge time unit.
+                let config = &mut decks[group].2;
+                let scale = e.rise * (e.model.rhi / e.model.rz);
+                let resolution = quantum.seconds() / ONE_TICK as f64;
+                config.min_step = config.min_step.min((scale * config.rtol).max(resolution));
+            }
             pins.push((
                 group,
                 slot,
@@ -1333,17 +1342,17 @@ impl<'a> Circuit<'a> {
             snapshots.land(tick, &self.slot_groups, &mut changes);
         }
         let mut events = self.settle_islands(at, &changes)?;
-        if !changes.is_empty() && (self.noisy || self.power.watches_rails()) {
-            // The shortened analog step can rediscover a rail or receiver
-            // crossing during replay. The peer first observes this correction at
-            // settlement. Apply it before the instantaneous drive response.
-            let replayed = self.bridge.drain_settled(at)?;
-            if !replayed.is_empty() {
-                events.extend(replayed);
+        if !changes.is_empty() {
+            // At a deadband boundary the first outgoing interval can decide
+            // a real crossing at this very tick.
+            if self.noisy || self.power.watches_rails() || !self.rnm.meters.is_empty() {
+                events.extend(self.bridge.drain_settled(at)?);
                 order_publications(&mut events);
-                for event in &mut events {
-                    event.at = at;
-                }
+            }
+            // The peer first sees any earlier crossings recovered by
+            // replay at settlement. Preserve their order before relabeling.
+            for event in &mut events {
+                event.at = at;
             }
         }
         // The OPEN reply is now on the SV inputs. The DRIVE frame carries the
@@ -1616,7 +1625,7 @@ impl Grant {
 }
 
 // OPEN may combine certified crossings with same-tick publications. A
-// shortened noisy step can likewise add earlier corrections at settlement.
+// shortened step can likewise add earlier corrections at settlement.
 // Order by original physical time, partition, slot and sequence before
 // relabeling corrections or updating latches, logs and dense rows.
 fn order_publications(events: &mut [AmsBoundaryEvent]) {

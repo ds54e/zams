@@ -217,9 +217,12 @@ V2 b 0 1
 V3 out 0 1
 Mtop out out 0 0 nch l=.15 w=2 nf=2";
     let currents = |deck: &str| output(&b, "dc", deck, "i(v1),i(v2),i(v3)", "1");
+    fn values(csv: &str) -> Vec<&str> {
+        csv.lines().nth(1).unwrap().split(',').collect()
+    }
     let selected = currents(body);
     assert_eq!(selected, currents(&body.replace("nch l=", "nch.2 l=")));
-    let row: Vec<_> = selected.lines().nth(1).unwrap().split(',').collect();
+    let row = values(&selected);
     assert_eq!(row[0], row[1]);
     assert_ne!(row[0], row[2]);
     // At 1.5 um total, W/NF and W select different bins.
@@ -229,10 +232,18 @@ Mtop out out 0 0 nch l=.15 w=2 nf=2";
         assert_eq!(currents(&deck), currents(&named));
     }
     // The local nch.2 still hides the global nch.2 when its width moves.
+    // X2 alone falls back to nch.1 at its upper edge. At 1.05 um per
+    // finger X2 lies strictly inside the gap.
+    let moved = body.replace("X2 b stage", "X2 b stage edge=1.1u");
+    let lower = currents(&body.replace("nch l=", "nch.1 l="));
+    assert_eq!(
+        values(&currents(&moved)),
+        [row[0], values(&lower)[1], row[2]]
+    );
     reject(
         &b,
         "dc",
-        &body.replace("X2 b stage", "X2 b stage edge=1.1u"),
+        &moved.replace("w=2 nf=2", "w=2.1 nf=2"),
         "bin gap for nch",
     );
 }

@@ -53,7 +53,41 @@ The CLI checks sweep sizes before allocating the corresponding grids.
   sweeps, frequency sweeps and Monte Carlo runs across corners.
 - The `.tran` limit is `100_000_000` points, measured as stop time divided
   by the effective step. Both `.tran 1p 20u` and `.tran 10p 1m` fit.
-  The CLI rejects `.tran 1p 200u` before simulation.
+  The CLI rejects `.tran 1p 200u` before simulation. A `.control` program
+  also has limits on the plots it keeps and the files it stages.
+
+## Control plots and samples
+
+The same limits apply to `tran` and to `run` with a `.tran` card. A
+straight-line script that only runs transients and takes measurements
+such as `meas tran peak max v(out)` can accumulate those readings during
+the solve without keeping the print grid.
+
+- A program can create 4,096 analysis plots and retain 8,000,000 samples.
+  When commands need vectors, count each transient grid as points ×
+  (saved signals + 1 for time), including both endpoints. For example,
+  `tran 1n 1m` with three signals takes 4,000,004 samples. Parameters,
+  measurement data and `let` vectors also use sample space. Use `.save`
+  to narrow the selection. `destroy` releases the plot's vectors. The
+  report keeps the run, so the plot count stays cumulative.
+- Staged outputs survive `destroy`. The default `-b` RAW file has its own
+  budget. Binary transient output for voltage and current signals can
+  hold 128 MiB of sample data at 8 bytes per value, including time.
+  Other staged plots, explicit `write` copies and full transient JSON
+  tables share a limit of 8,000,000 samples. Up to 4,096 output plots
+  can be staged.
+
+Limit errors identify the resource, requested amount and limit. For a
+long measurement-only run, use `zams deck.sp` without `-b` to avoid the
+default RAW file.
+
+## Interrupted recordings
+
+On Unix, Ctrl-C or SIGTERM can end a run before its normal cleanup runs.
+If a recording was in progress, look for a directory named
+`zams-<pid>-<timestamp>-<counter>` beside the requested `sim` output or
+in the system temporary directory (`TMPDIR`) for `check` and `mc`. Once
+the process has stopped, remove only the directory belonging to that run.
 
 ## Large real LU solves
 

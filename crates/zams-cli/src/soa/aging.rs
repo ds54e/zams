@@ -464,13 +464,14 @@ pub(super) fn run(
         current,
         damage: Damage::default(),
     };
+    // Both aging passes follow the deck verdict: only assertions bind.
     let (before, bad) = evaluate(
         &deck,
         fresh,
         monitors,
         Some(&mut exposure),
         workers,
-        super::Scope::Point(0),
+        super::Scope::Batch(0),
     )?;
     let (d, delta, details) = exposure.project(lifetime)?;
     let shift = sign * delta;
@@ -483,7 +484,7 @@ pub(super) fn run(
         monitors,
         None,
         workers,
-        super::Scope::Point(1),
+        super::Scope::Batch(1),
     )?;
     let resolved = exposure.time_resolved;
     let status = if resolved { "resolved" } else { "UNKNOWN" };

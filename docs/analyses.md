@@ -156,7 +156,11 @@ The grid comes from CLI overrides, `.stb`, `.ac` or 1 Hz to 1 THz with 100 inter
 
 Each probe leaves companion loops closed. Individual margins cannot establish overall stability. For a manual comparison use `stb --tian --probe Vtest` with a zero-volt series source in either orientation and the same sweep. Both use (Y12 + Y21) / (Y11 + Y22).
 
-All `.meas ac` operations use continuous `vp()` and `ip()` in degrees, including `FIND`, extrema and `WHEN` or `TRIG`/`TARG` thresholds. Phase starts at the principal angle, follows shortest arcs and restarts after zero phasors. Keep adjacent phase changes below 180°.
+`.meas ac` uses continuous phase for `vp()` and `ip()`. Direct runs and `zams ac` use degrees. Batch runs (`-b` or `--batch`) default to radians. The unit applies to `FIND` and extrema as well as `WHEN` and `TRIG`/`TARG` thresholds. For example, a threshold of −45° is `vp(out)=-45` in a direct run and `vp(out)=-0.7853981633974483` in batch mode.
+
+Inside `.control`, put `set units=degrees` or `set units=radians` before `ac` and `meas ac` to use the same unit in both modes. Phase starts at the principal angle, follows shortest arcs and restarts after zero phasors. Keep adjacent phase changes below 180° (π radians).
+
+The `.noise` card and the `noise` command in `.control` accept an optional nonnegative integer after the stop frequency. Zams ignores this ngspice summary interval and computes the same spectra.
 
 Resistor `.noise` adds `KF * |I|^AF / f^EF` A²/Hz to Johnson noise per copy, divided by effective area in m² when length is given. AF and EF default to 1. Zero bias gives zero flicker. R3_CMC signs body flicker by direction, so Zams uses its magnitude.
 
@@ -183,7 +187,7 @@ With a 1 MHz LO, `zams hb --netlist rf_mixer.sp --probe 'v(out)' --pac 100k` giv
 | IP3 | Use `--ip3 1.01e9` with the same ports. Shooting (default) and HB report F1. QPHB checks both IM3 sides to 0.1 dB at K+2 and double grid density, then extrapolates IIP3 to zero drive. IP3 alone supports `--report summary` |
 | Two-tone IMD3 | Run `zams hb rf_imd3.sp --tones 1g,1.001g --probe 'v(out)' --imd3 --rs 50 --rl 100 --format json` on the [diode mixer](../crates/zams-cli/examples/rf_imd3.sp). Each row pairs a carrier with its adjacent IM3 product. Add half their dB separation to available input power or carrier output power for finite-drive IIP3 or OIP3. Repeat with `--set vpk=707.945784u` for a 3 dB input drop and check for a 9 dB drop at both products. |
 | QPNOISE | `hb --tones 1e6,1.1e6 --probe 'v(out)' --pnoise 1003,2003` reports total output PSD. Requires a stable common period within the mesh budget. Avoid DC translations with `--flicker` |
-| Load-pull | `rf --engine hb --load-pull '0;0.4;-0.4' --pin-dbm 0` needs a DC bias path (tuner open at DC). Distinguish accepted and available power |
+| Load-pull | For a linear amplifier use `rf --engine hb --fund 1meg --harmonics 1 --load-pull '0;0.4;-0.4' --pin-dbm 0`. Supply a DC bias path because the tuner is open at DC. Distinguish accepted and available power |
 | SP | `zams sp --netlist ports.sp` with `P1 in 0 port=1 z0=50 dc=0` and `.sp DEC 10 1meg 1gig`. For pumped ports use `rf --engine hb --hot-s --pin-dbm P` |
 | Touchstone step response | `zams sp step link.s2p --entry 2,1 --stop 1n` fits the two-port network and writes a CSV of the forward response through 1 ns. Check the [measured bandwidth](limits.md#measured-channels-and-statistical-eyes) before interpreting the edge |
 | PSS | `pss --netlist osc.sp --autonomous --probe 'v(out)' --period 1e-9` guesses the period. Omit `--autonomous` for a known period |
@@ -198,6 +202,12 @@ each port in turn. DC and AC drive the port through its impedance. Without
 `.ac` or a grid override, `zams ac` uses the `.sp` grid for these ports.
 
 Driven HB, QPHB, forced PSS and PAC reject growing Floquet modes. Proven unstable orbits exit 4 (`DRIVEN_ORBIT_UNSTABLE`) and unresolved stability exits 5. JSON tables contain `stability`, `reason_code` and no result rows. Event shooting refines steps to resolve rapid continuous growth before accepting a stable return.
+
+With load-pull, a shunt capacitor or other energy storage can require a broadband conductance for the Floquet check. Higher harmonics default to matched loads (Gamma = 0). A nonzero fundamental with matched harmonics, complex Gamma, a short (Gamma = −1) or different reflections across harmonics can leave stability unknown. One unresolved point stops the sweep with exit 5 and no rows.
+
+For a broadband resistive load, run each real Gamma (−1 < Gamma ≤ 1) separately and repeat it at every retained harmonic. For example, use `rf --engine hb --fund 1meg --harmonics 3 --load-pull 0.4 --harmonic-loads '2:0.4;3:0.4' --pin-dbm 0`. This changes the harmonic terminations, which can affect nonlinear amplifiers.
+
+`rf --nf --engine hb` reports white noise only. If a device declares model flicker, omit `--top-k` to get the total noise figure. The reference sideband still selects the signal gain.
 
 For single-tone `hb --pnoise` and `rf --nf --engine hb`, matching full and half-band powers can miss a conversion harmonic above K. An independent oversampled grid checks the fraction of each flow and charge derivative's mean square outside ±K. `--noise-truncation-tol` limits both this fraction and the relative difference between the two PSD folds (default 0.01). Increase `--harmonics` if either check reports truncation. Both checks precede sideband filtering and ranking.
 

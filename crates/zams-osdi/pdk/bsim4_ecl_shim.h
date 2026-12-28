@@ -18,8 +18,10 @@
 #ifdef BSIM4_AX_SIMD
 #define DET_WIDTH 4
 #include "bsim4_ecl_math.h"
+#ifndef BSIM4_AX_AVX2_ONLY
 #define DET_WIDTH 8
 #include "bsim4_ecl_math.h"
+#endif
 #endif
 #define N 11
 #define OK 0

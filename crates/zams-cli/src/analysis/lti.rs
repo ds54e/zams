@@ -146,7 +146,8 @@ fn frequency_grid(
         _ => return Err("--scale requires lin or log".into()),
     };
 
-    let allow_dc = matches!(command, "xf" | "hbnoise" | "stb") || (command == "ac" && !log);
+    let allow_dc =
+        matches!(command, "xf" | "hbnoise" | "stb") || (matches!(command, "ac" | "sens") && !log);
     if command == "sp" {
         crate::rf::check_frequencies(start, stop, &[])?;
         if (start == stop) != (points == 1) {
@@ -465,7 +466,7 @@ pub(super) fn run(
     match command {
         "ac" => {
             let (probes, nodes) = table.waveform_probes(deck, &c, flags, raw::Analysis::Ac)?;
-            let mut measures = crate::measure::start(&deck.measures, "ac", &c)?;
+            let mut measures = crate::measure::start_deck(deck, "ac", &c)?;
             let project = |point: zams_solve::AcPoint| {
                 (
                     phasor_row(point.frequency_hz, nodes[0].phasor(|n| ac_value(&point, n))),

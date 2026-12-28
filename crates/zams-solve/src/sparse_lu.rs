@@ -246,6 +246,18 @@ impl LuStats {
     }
 }
 
+/// Structural sizes in the same units as [LuStats]. Both triangles include
+/// their diagonal. Off-block couplings are separate and only enter the solve.
+/// The cost counts scalar operations, also for a complex pattern.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LuPlanMetadata {
+    pub dimension: usize,
+    pub lower_nnz: usize,
+    pub upper_nnz: usize,
+    pub off_block_nnz: usize,
+    pub cost: crate::SymbolicCostModel,
+}
+
 pub trait SparseLuBackend<T = f64>: Sized + Send {
     fn analyze(pattern: &CscPattern) -> Result<Self>;
     fn factor(&mut self, values: &[T]) -> Result<()>;
@@ -253,6 +265,12 @@ pub trait SparseLuBackend<T = f64>: Sized + Send {
     /// Requires a successful factorization and two vectors of dimension n.
     fn solve(&self, rhs: &mut [T], work: &mut [T]);
     fn stats(&self) -> LuStats;
+
+    /// Inspect an installed plan without factoring. Backends without an
+    /// exact pattern (including GP before pivot selection) return `None`.
+    fn plan_metadata(&self) -> Option<LuPlanMetadata> {
+        None
+    }
 }
 
 /// Hall witness from an exhausted alternating-path search on the MNA pattern.
@@ -1129,6 +1147,10 @@ impl GpLu {
 }
 
 impl StoredLu {
+    pub(crate) fn plan_metadata(&self) -> Option<LuPlanMetadata> {
+        self.0.plan_metadata()
+    }
+
     pub(crate) fn nnz(&self) -> usize {
         self.0.stats.nnz_l + self.0.stats.nnz_u
     }
@@ -2322,6 +2344,30 @@ impl<T: Scalar> SparseLuBackend<T> for GilbertPeierls<T> {
 
     fn stats(&self) -> LuStats {
         self.stats
+    }
+
+    fn plan_metadata(&self) -> Option<LuPlanMetadata> {
+        if !self.valid {
+            return None;
+        }
+        // A strict U entry at row p visits every strict L slot in column p.
+        // Count from the installed offsets, including structural zeros.
+        let products = self
+            .u
+            .entries
+            .iter()
+            .map(|&(p, _)| (self.l.ptr[p + 1] - self.l.ptr[p]) as u64)
+            .sum();
+        let n = self.symbolic.ordered.n;
+        let lower = self.l.entries.len();
+        let upper = self.u.entries.len();
+        Some(LuPlanMetadata {
+            dimension: n,
+            lower_nnz: n + lower,
+            upper_nnz: n + upper,
+            off_block_nnz: 0,
+            cost: ordering::SymbolicCostModel::new(n, lower, upper, products),
+        })
     }
 }
 

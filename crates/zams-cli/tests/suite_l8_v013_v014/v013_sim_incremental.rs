@@ -112,6 +112,37 @@ fn check_resume(output: &Output, time: f64) {
 }
 
 #[test]
+fn measurement_cache_ignores_source_locations_but_keeps_coordinates() {
+    for mode in ["sim", "check"] {
+        let dir = Fixture::new();
+        dir.deck("PWL(0 0 1n 1 83n 1 84n 0.5)");
+        let original = fs::read_to_string(dir.0.join("rc.sp")).unwrap();
+        let run = |path: &str, deck: &str, hit: bool| {
+            fs::write(dir.0.join(path), deck).unwrap();
+            let mut command = Command::new(env!("CARGO_BIN_EXE_zams"));
+            command
+                .current_dir(&dir.0)
+                .args([mode, "--netlist", path, "--probe", "v(out)"])
+                .args(VERIFY);
+            if mode == "check" {
+                command.args(["--prefix-time", "10n", "--json"]);
+            } else {
+                command.args(["--json-out", "-"]);
+            }
+            let out = command.output().unwrap();
+            assert!(out.status.success(), "{mode}: {}", stderr(&out));
+            let json = std::str::from_utf8(&out.stdout).unwrap();
+            assert!(json.contains(&format!(r#""cache_hit":{hit}"#)), "{json}");
+            assert!(json.contains(r#""verify_cold_0_ulp":true"#), "{json}");
+        };
+        run("rc.sp", &original, false);
+        run("rc.sp", &original.replace("Vin", "* comment\nVin"), true);
+        run("copy.sp", &original, true);
+        run("copy.sp", &original.replace("at=5n", "at=6n"), false);
+    }
+}
+
+#[test]
 fn late_edit_reuses_latest_valid_endpoint_and_matches_uninterrupted_run_at_1t_and_4t() {
     let mut outputs = Vec::new();
     for threads in ["1", "4"] {

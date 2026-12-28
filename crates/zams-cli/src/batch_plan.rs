@@ -264,7 +264,10 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
             outcome.record(exit, &e.to_string());
         }
         let _ = writeln!(std::io::stderr(), "zams: {e}");
-        plots.retain(|p| !p.samples.is_empty() || p.data.is_some());
+        plots.retain(|p| {
+            !p.samples.is_empty()
+                || p.data.is_some() && (p.kind == FileKind::Data || !p.values.is_empty())
+        });
     }
     for message in &report.diagnostics {
         outcome::report().record(Exit::Inconclusive, message);
@@ -394,6 +397,69 @@ struct AnalysisPlan {
     spectre: Option<Box<Cards>>,
 }
 
+// A direct deck can project every .four card for a transient window in
+// one pass. Keep the original runs and plots in card order, even for
+// sweeps, by retaining only the later cards' spectra at each point.
+#[derive(Default)]
+struct FourierBatch {
+    groups: BTreeMap<usize, BTreeMap<usize, usize>>,
+    pending: BTreeMap<(usize, usize), Vec<crate::four::Spectrum>>,
+    #[cfg(test)]
+    solves: usize,
+}
+
+impl FourierBatch {
+    fn prepare(&mut self, steps: &[AnalysisPlan], lines: &[SpiceLine]) -> Result<()> {
+        let mut first = BTreeMap::new();
+        for step in steps {
+            let Some(window) = step.window else { continue };
+            let text = &lines[step.index].text;
+            // A Monte Carlo trial has its own circuit, even at the same point.
+            if cards::scalar_option(text, "monte")?.is_some()
+                || cards::scalar_option(&lines[window].text, "monte")?.is_some()
+            {
+                continue;
+            }
+            let leader = *first.entry(window).or_insert(step.index);
+            // Use the same tokenizer as the .four reader, including V(p, n).
+            let fields = crate::front::tokens(cards::split(text).1)
+                .map_err(|e| crate::front::located(&lines[step.index], e))?;
+            self.groups
+                .entry(leader)
+                .or_default()
+                .insert(step.index, fields.len().saturating_sub(1));
+        }
+        self.groups.retain(|_, group| group.len() > 1);
+        Ok(())
+    }
+
+    fn spectra(
+        &mut self,
+        index: usize,
+        point: usize,
+        solve: impl FnOnce() -> Result<Vec<crate::four::Spectrum>>,
+    ) -> Result<Vec<crate::four::Spectrum>> {
+        if let Some(spectra) = self.pending.remove(&(index, point)) {
+            return Ok(spectra);
+        }
+        let mut spectra = solve()?;
+        #[cfg(test)]
+        {
+            self.solves += 1;
+        }
+        if let Some(group) = self.groups.get(&index) {
+            if spectra.len() != group.values().sum::<usize>() {
+                return Err("inconsistent .four probe count".into());
+            }
+            for (&card, &width) in group.iter().skip(1).rev() {
+                let later = spectra.split_off(spectra.len() - width);
+                self.pending.insert((card, point), later);
+            }
+        }
+        Ok(spectra)
+    }
+}
+
 #[derive(Default)]
 struct ControlCase {
     program: std::ops::Range<usize>,
@@ -418,6 +484,7 @@ struct BatchPlan {
     schedule: Schedule,
     alter_start: usize,
     dcop: DcopCache,
+    four: FourierBatch,
     orbits: zams_solve::OrbitCache,
     flags: BTreeMap<String, String>,
     inputs: BTreeSet<PathBuf>,
@@ -546,7 +613,7 @@ fn select_analyses(cards: &mut Cards) -> Result<Schedule> {
 impl BatchPlan {
     fn build(mut cards: Cards, opts: &Options) -> Result<Self> {
         let schedule = select_analyses(&mut cards)?;
-        let search = bisection::Search::take(&mut cards.lines)?;
+        let search = bisection::Search::take(&mut cards)?;
         let mut steps: Vec<AnalysisPlan> = vec![];
         let mut sites = BTreeMap::new();
         let mut depth = cards::SpiceDepth::default();
@@ -851,6 +918,7 @@ impl BatchPlan {
             search,
             control_checks: None,
             dcop: DcopCache::new(),
+            four: FourierBatch::default(),
             orbits: Default::default(),
             flags: opts.overrides.clone(),
             fast: opts.fast,
@@ -947,17 +1015,27 @@ impl BatchPlan {
     }
 
     fn execute(&mut self, report: &mut Report, plots: &mut Vec<Plot>) -> Result<()> {
-        let mut lines = std::mem::take(&mut self.cards.lines);
-        if let Some(search) = self.search.take() {
-            if self.steps.len() != 1 || !self.cards.control.program.is_empty() {
-                return Err("bisection requires one analysis".into());
-            }
-            if !self.options.validate {
-                return search.solve(self, &mut lines, report, plots);
-            }
+        let lines = std::mem::take(&mut self.cards.lines);
+        if self.search.is_some()
+            && (self.steps.len() != 1 || !self.cards.control.program.is_empty())
+        {
+            return Err("bisection requires one analysis".into());
         }
         if !self.cards.control.program.is_empty() {
             return control_vm::execute(self, &lines, report, plots);
+        }
+        // Control commands can change the circuit between runs. An .alter
+        // replacement can change the window or probe list per case.
+        // Lowered Spectre sweep points own their cards and use a placeholder
+        // index even when the shared deck has no Spectre cards left.
+        if !self.cards.control.present
+            && self.cards.spectre.is_empty()
+            && self.steps.iter().all(|step| step.spectre.is_none())
+            && !self.directives[self.alter_start..]
+                .iter()
+                .any(|d| matches!(d, Directive::Execute(Analysis::Four | Analysis::Tran)))
+        {
+            self.four.prepare(&self.steps, &lines)?;
         }
         for i in 0..self.steps.len() {
             self.execute_step(i, &lines, report, plots, None)?;
@@ -1024,6 +1102,7 @@ impl BatchPlan {
                 Some(0) => 0..0,
                 Some(case) => self.cases[case].lines.clone(),
             };
+            let four = self.four.groups.get(&step.index);
             self.cards.lines = (0..self.alter_start)
                 .chain(overlay)
                 .filter(|&i| match self.directives[i] {
@@ -1040,7 +1119,11 @@ impl BatchPlan {
                         replacement == kind
                             || (replacement == Analysis::Tran && step.window.is_some())
                     }
-                    directive => carrier == Some(i) || step.includes(i, directive),
+                    directive => {
+                        carrier == Some(i)
+                            || step.includes(i, directive)
+                            || four.is_some_and(|group| group.contains_key(&i))
+                    }
                 })
                 .map(|i| lines[i].clone())
                 .collect();
@@ -1207,15 +1290,12 @@ impl BatchPlan {
             } else {
                 rebuild.as_ref().map_or(point + 1, |(_, range)| range.end)
             };
-            for trial in 0..trials {
-                self.failure = Exit::Input;
-                let mut deck = if monte.is_some() {
-                    let mut die = plan.point_for_run(point, trial, &plan.models)?;
-                    die.coordinates.insert("monte".into(), trial as f64);
-                    die
-                } else {
-                    plan.point(point, &plan.models)?
-                };
+            let mut run_point = |trial: u64,
+                                 mut deck: LoadedDeck,
+                                 run_index: usize,
+                                 plots: &mut Vec<Plot>,
+                                 failure: &mut Exit|
+             -> Result<Option<Run>> {
                 if let Some(curve) = &parameter {
                     curve.bind(&mut deck)?;
                 } else if let Some((axis, _)) = rebuild {
@@ -1312,16 +1392,18 @@ impl BatchPlan {
                 if !deck.soa.is_empty() {
                     crate::soa::validate_assertions(&deck, &circuit, plan.batch_has_tran)?;
                     if !self.options.validate && matches!(kind, Analysis::Tran | Analysis::Four) {
-                        self.failure = Exit::Exec;
-                        soa = crate::soa::batch(&deck, report.runs.len())?;
-                        self.failure = Exit::Input;
+                        *failure = Exit::Exec;
+                        let point = Some(run_index);
+                        #[cfg(feature = "embedded")]
+                        let point = point.filter(|_| !self.cards.embedded);
+                        soa = crate::soa::batch(&deck, point)?;
+                        *failure = Exit::Input;
                     }
                 }
                 let pending = match (&mut vm, kind) {
                     (Some(state), Analysis::Tran) => state.prepare_tran(&mut deck, &circuit)?,
                     _ => Vec::new(),
                 };
-                let readings = measure::start(&deck.measures, analysis, &circuit)?;
                 let json_file = self
                     .options
                     .output
@@ -1336,6 +1418,7 @@ impl BatchPlan {
                 } else {
                     None
                 };
+                let readings = measure::start_deck(&deck, analysis, &circuit)?;
                 let (mut run, prior) = nested.remove(&trial).unwrap_or_else(|| {
                     (
                         Run {
@@ -1365,7 +1448,7 @@ impl BatchPlan {
                         )?;
                     } else {
                         for label in labels {
-                            raw::bind_ac(&deck, &circuit, &label)
+                            crate::analysis::op::bind_ac_output(&deck, &circuit, &label)
                                 .map_err(|e| deck.saves.error(&label, e))?;
                         }
                     }
@@ -1374,12 +1457,11 @@ impl BatchPlan {
                     if let Some(checks) = &self.control_checks {
                         checks.check(&deck, &circuit)?;
                     }
-                    continue;
+                    return Ok(None);
                 }
                 let start = plots.len();
                 for dest in &step.writes {
-                    let mut plot =
-                        Plot::new(dest, kind, &deck, &circuit, report.runs.len(), point)?;
+                    let mut plot = Plot::new(dest, kind, &deck, &circuit, run_index, point)?;
                     // Only the first trial at the first corner may replace a file.
                     plot.append |= trial > 0;
                     if let Some(state) = &vm {
@@ -1387,22 +1469,27 @@ impl BatchPlan {
                         if state.ascii && dest.kind == FileKind::Raw {
                             plot.encoding = Encoding::Ascii;
                         }
+                        plot.start_control_raw(&dest.request, run_index, &deck, &circuit)?;
                         plot.append |= start > 0;
                     }
                     plots.push(plot);
                 }
                 let mut selected = vec![];
+                let mut solve_end = plots.len();
                 if let Some(state) = &mut vm {
                     selected = deck.saves.selected(&deck, &circuit);
-                    plots.push(state.capture(
-                        &deck,
-                        &circuit,
-                        kind,
-                        report.runs.len(),
-                        &selected,
-                    )?);
+                    plots.push(state.capture(&deck, &circuit, kind, run_index, &selected)?);
+                    // A native tran reading is accumulated on accepted steps.
+                    // Keep the plot metadata for meas and destroy, but omit
+                    // its grid from the solver if no command can read it.
+                    let capture =
+                        kind != Analysis::Tran || state.needs_tran_vectors(&deck, pending.len());
+                    if capture {
+                        solve_end += 1;
+                    }
                     if prior.is_empty() {
-                        state.reserve_plots(&plots[start..], &deck)?;
+                        let json_columns = if json_file { selected.len() + 1 } else { 0 };
+                        state.reserve_plots(&plots[start..], &deck, capture, json_columns)?;
                     }
                 }
                 if let Some((axis, _)) = outer {
@@ -1414,16 +1501,17 @@ impl BatchPlan {
                         *second = Some(sweep);
                     }
                 }
-                self.failure = Exit::Exec;
+                *failure = Exit::Exec;
                 let readings = solve(
                     &deck,
                     circuit,
                     kind,
                     readings,
-                    &mut plots[start..],
+                    &mut plots[start..solve_end],
                     &mut run,
                     SolveContext {
                         plan: &plan,
+                        four: (&mut self.four, step.index, point),
                         json_file,
                         orbits: &mut self.orbits,
                         inputs: &mut self.inputs,
@@ -1460,25 +1548,61 @@ impl BatchPlan {
                     }
                     if next < end {
                         nested.insert(trial, (run, plots.split_off(start)));
-                        continue;
+                        return Ok(None);
                     }
                 } else {
                     run.measurements.record(cards);
                 }
-                report
-                    .diagnostics
-                    .extend(run.measurements.diagnostics().map(str::to_owned));
                 if let Some(state) = &mut vm {
                     state.store(
                         plots.pop().unwrap(),
                         &deck,
                         &run,
-                        (report.runs.len(), start),
+                        (run_index, start),
                         selected,
                         pending.into_iter().zip(control),
                     );
                 }
                 report.orbit_solves = self.orbits.solves();
+                Ok(Some(run))
+            };
+            for trial in 0..trials {
+                self.failure = Exit::Input;
+                let deck = if monte.is_some() {
+                    let mut die = plan.point_for_run(point, trial, &plan.models)?;
+                    die.coordinates.insert("monte".into(), trial as f64);
+                    die
+                } else {
+                    plan.point(point, &plan.models)?
+                };
+                let run_index = report.runs.len();
+                let mut evaluate = |deck, waves: &mut Vec<Plot>| {
+                    run_point(trial, deck, run_index, waves, &mut self.failure)
+                };
+                let run = if let Some(search) = &self.search {
+                    let bracket = search.bind(&deck)?;
+                    if self.options.validate {
+                        evaluate(deck, plots)?
+                    } else {
+                        drop(deck);
+                        let (run, waves) =
+                            search.solve(bracket, &plan, point, monte.map(|_| trial), evaluate)?;
+                        plots.extend(waves);
+                        Some(run)
+                    }
+                } else {
+                    evaluate(deck, plots)?
+                };
+                let Some(run) = run else { continue };
+                for reason in run.measurements.diagnostics() {
+                    report
+                        .diagnostics
+                        .push(crate::result_envelope::measurement_diagnostic(
+                            report.runs.len(),
+                            &run.coordinates,
+                            reason,
+                        ));
+                }
                 for warning in self.cards.option_warnings.lock().unwrap().iter() {
                     if !report.warnings.contains(warning) {
                         report.warnings.push(warning.clone())
@@ -1512,6 +1636,7 @@ fn batch_dc_grid(cards: &mut Cards, control: bool) -> Result<Option<String>> {
             && !fields[1].eq_ignore_ascii_case("list")
             && fields[4].eq_ignore_ascii_case("temp");
         if outer_temp
+            || crate::front::dc_resistor_pair(&fields)
             || (control && crate::front::mixed_dc_axes(&fields))
             || dc.clone().next().is_some()
         {
@@ -1594,6 +1719,13 @@ fn check_analysis_bindings(kind: Analysis, deck: &LoadedDeck, circuit: &Circuit)
         Analysis::Sens => {
             crate::analysis::sens::resolve_output(deck, circuit)?;
         }
+        Analysis::Sp if deck.rf.mixed_mode || deck.rf.noise == Some(true) => {
+            return Err(crate::front::located_at(
+                deck.rf.sweep_origin.as_ref(),
+                "unsupported batch analysis sp, use zams sp for mixed-mode and noise parameters",
+            )
+            .into());
+        }
         _ => {}
     }
     Ok(())
@@ -1652,6 +1784,7 @@ fn prune_stale_saves(deck: &mut LoadedDeck, circuit: &Circuit) {
 
 struct SolveContext<'a> {
     json_file: bool,
+    four: (&'a mut FourierBatch, usize, usize),
     orbits: &'a mut zams_solve::OrbitCache,
     inputs: &'a mut BTreeSet<PathBuf>,
     trial: Option<u64>,
@@ -1672,6 +1805,7 @@ fn solve<'a>(
     run: &mut Run,
     SolveContext {
         plan,
+        four: (four, index, point),
         json_file,
         workers,
         orbits,
@@ -1748,8 +1882,9 @@ fn solve<'a>(
         }
         Analysis::Four => {
             let (_, stop) = deck.tran.ok_or(".four requires .tran")?;
-            let spectra =
-                crate::analysis::four_spectra(deck, circuit, &BTreeMap::new(), false, stop)?;
+            let spectra = four.spectra(index, point, || {
+                crate::analysis::four_spectra(deck, circuit, &BTreeMap::new(), false, stop)
+            })?;
             for spectrum in spectra {
                 run.results
                     .push((format!("thd_percent({})", spectrum.label), spectrum.thd));
@@ -1804,17 +1939,26 @@ fn solve<'a>(
                         }
                     }
                     for plot in &mut *plots {
+                        let nodes = plot
+                            .nodes
+                            .iter()
+                            .map(|&raw::BoundSignal(p, n, law)| law.value(read(p) - read(n)));
+                        if let Some(data) =
+                            plot.data.as_mut().filter(|_| plot.kind == FileKind::Raw)
+                        {
+                            plot.values.clear();
+                            plot.values.push(time);
+                            plot.values.extend(nodes);
+                            data.row(&plot.values)?;
+                            continue;
+                        }
                         plot.samples.push(Sample::Real(time));
                         if let (Some(signals), Some(x)) = (&plot.bias, &mut state) {
                             signals.sample_from(c, x, time, read, &mut plot.values)?;
                             plot.samples
                                 .extend(plot.values.iter().copied().map(Sample::Real));
                         } else {
-                            plot.samples.extend(plot.nodes.iter().map(
-                                |&raw::BoundSignal(p, n, law)| {
-                                    Sample::Real(law.value(read(p) - read(n)))
-                                },
-                            ));
+                            plot.samples.extend(nodes.map(Sample::Real));
                         }
                     }
                     Ok(())
@@ -1869,10 +2013,11 @@ fn solve<'a>(
                     // node indices and the set of input files along the curve.
                     inputs.extend(point.inputs.iter().cloned());
                     for m in readings {
-                        m.sample_rebuilt(c, at, x).map_err(outcome::input_source)?;
+                        m.sample_rebuilt(point, c, at, x)
+                            .map_err(outcome::input_source)?;
                     }
                 } else {
-                    crate::measure::sample_state(readings, at, x);
+                    crate::measure::sample_at(readings, c, at, x)?;
                 }
                 run.points += 1;
 
@@ -1941,7 +2086,7 @@ fn solve<'a>(
                 }
                 for (index, (row, bias)) in points.chunks(columns.len()).zip(rows).enumerate() {
                     if index > 0 {
-                        readings = measure::start(&deck.measures, "dc", &circuit)?;
+                        readings = measure::start_deck(deck, "dc", &circuit)?;
                     }
                     for (point, &value) in row.iter().zip(&columns) {
                         resistances.check(0., &point.x)?;
@@ -1973,9 +2118,6 @@ fn solve<'a>(
             }
         }
         Analysis::Sp => {
-            if deck.rf.mixed_mode || deck.rf.noise == Some(true) {
-                return Err("use zams sp for mixed-mode and noise parameters".into());
-            }
             let freqs = crate::analysis::prepare_sweep(deck, "sp", &BTreeMap::new())?;
             deck.resistances(&circuit)?.check_implicit_dc(&circuit)?;
             let points = circuit.port_sweep_scattering(&freqs, workers, &Backend::Auto)?;
@@ -2048,15 +2190,16 @@ fn solve<'a>(
             let points =
                 circuit.map_ac_frequencies(&freqs, None, workers, &Backend::Auto, |p| p)?;
             run.points = points.len();
-            let labels = if run.table.json {
+            let mut labels = if run.table.json {
                 deck.saves.selected(deck, &circuit)
             } else {
                 Vec::new()
             };
-            let nodes = labels
-                .iter()
-                .map(|label| raw::bind_ac(deck, &circuit, label))
-                .collect::<Result<Vec<_>>>()?;
+            let mut nodes = Vec::with_capacity(labels.len());
+            for label in &mut labels {
+                nodes.push(crate::analysis::op::bind_ac_output(deck, &circuit, label)?);
+                *label = raw::Observable::parse(label)?.canonical_name();
+            }
             run.table.columns(crate::analysis::ac_columns(&labels))?;
             for point in points {
                 let read = |n| crate::probe_core::ac_value(&point, n);
@@ -2102,6 +2245,39 @@ struct Plot {
 }
 
 impl Plot {
+    // Encode implicit binary RAW in solver order, avoiding a second grid
+    // of tagged samples. Device queries still need the full bias sampler.
+    fn start_control_raw(
+        &mut self,
+        request: &Request,
+        run: usize,
+        deck: &LoadedDeck,
+        circuit: &Circuit,
+    ) -> Result<()> {
+        if self.analysis == RawAnalysis::Tran
+            && self.kind == FileKind::Raw
+            && self.encoding == Encoding::Binary
+            && self.bias.is_none()
+        {
+            let probes = self
+                .labels
+                .iter()
+                .map(|name| crate::deck::Probe::waveform(name))
+                .collect::<Result<_>>()?;
+            let (data, _) = raw::Plots::start(
+                std::slice::from_ref(request),
+                std::iter::once(Cursor::default()),
+                run,
+                deck,
+                circuit,
+                raw::Analysis::Tran,
+                probes,
+            )?;
+            self.data = Some(data);
+        }
+        Ok(())
+    }
+
     fn new(
         dest: &Destination,
         kind: Analysis,
@@ -2216,7 +2392,7 @@ impl Plot {
         } else if matches!(kind, Analysis::Tran | Analysis::Ac) {
             for label in &mut labels {
                 let bind = if kind == Analysis::Ac {
-                    raw::bind_ac
+                    crate::analysis::op::bind_ac_output
                 } else {
                     raw::bind_signal
                 };
@@ -2403,13 +2579,13 @@ fn publish(
         dest.file.write_all(&data.bytes)?;
         staged.push((path, dest));
     }
-    for (path, group) in files {
+    for (path, mut group) in files {
         let kind = group[0].kind;
         recheck(&path)?;
         let mut dest = raw::Destination::new(path.clone())?;
         let out = &mut dest.file;
         match kind {
-            FileKind::Raw => stage_raw(&path, &group, &mut dest)?,
+            FileKind::Raw => stage_raw(&path, &mut group, &mut dest)?,
             FileKind::Data => {
                 if group[0].append && path.exists() {
                     std::io::copy(&mut fs::File::open(&path)?, out)?;
@@ -2612,15 +2788,22 @@ pub(crate) fn publish_staged(
     result
 }
 
-fn stage_raw(path: &Path, group: &[&mut Plot], dest: &mut raw::Destination) -> Result<()> {
+fn stage_raw(path: &Path, group: &mut [&mut Plot], dest: &mut raw::Destination) -> Result<()> {
     if group[0].append && path.exists() {
         std::io::copy(&mut fs::File::open(path)?, &mut dest.file)?;
     }
     // The shared RAW encoder publishes to a path. Keep that path private
     // until the whole batch (including text and JSON) has been staged.
     let tail = dest.stage.0.join("tail.raw");
-    for chunk in group.chunk_by(|a, b| a.custom.is_some() == b.custom.is_some()) {
-        if chunk[0].custom.is_some() {
+    for chunk in group.chunk_by_mut(|a, b| {
+        a.custom.is_some() == b.custom.is_some() && a.data.is_some() == b.data.is_some()
+    }) {
+        if chunk[0].data.is_some() {
+            for plot in chunk {
+                let buffers = plot.data.take().unwrap().finish()?;
+                dest.file.write_all(buffers[0].get_ref())?;
+            }
+        } else if chunk[0].custom.is_some() {
             for plot in chunk {
                 plot.custom.as_ref().unwrap().write(plot, &mut dest.file)?;
             }
@@ -2699,6 +2882,182 @@ fn trace(plot: &Plot, out: &mut BufWriter<fs::File>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_cards(text: &str) -> Result<Report> {
+        demo(Cards {
+            lines: text
+                .lines()
+                .map(|line| SpiceLine {
+                    text: line.into(),
+                    source: None,
+                })
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn bisection_binds_expressions_at_each_point() -> Result<()> {
+        let deck = ".param x=opt1('vmax/2',min(0,vt),{vmax})
+.param vt=0.8 vmax='2*vt'
+.model search opt method=bisection
+V1 x 0 {x}
+R1 x 0 1k
+.tran 1n 3n sweep optimize=opt1 results=y model=search
+.meas tran y find v(x) at=2n goal='vt * 1'
+.step param vt list 0.8 1.2";
+        let report = run_cards(deck)?;
+        assert_eq!(report.runs.len(), 2);
+        for (run, target) in report.runs.iter().zip([0.8, 1.2]) {
+            assert_eq!(run.coordinates, BTreeMap::from([("vt".to_owned(), target)]));
+            assert_eq!(run.results, [("x".into(), target)]);
+            assert_eq!(run.measurements.resolved().next(), Some(("y", target)));
+        }
+        for (expr, message) in [
+            ("vt/4", "invalid bisection bounds"),
+            ("absent", "undefined parameter"),
+        ] {
+            let bad = deck.replace("{vmax}", expr);
+            assert!(run_cards(&bad).err().unwrap().to_string().contains(message));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bisection_keeps_only_the_converged_measurements_per_case() -> Result<()> {
+        let deck = ".param rb=1k
+.param x=opt1(1,0,2)
+.model search opt method=bisection relin=1e-4 relout=1e-4 itropt=30
+V1 a 0 pwl(0 0 1n {x})
+R1 a b 1k
+R2 b 0 {rb} tc1=0.01
+.tran 0.1n 3n sweep optimize=opt1 results=y model=search
+.meas tran y find v(b) at=2n goal=0.4
+.meas tran t when v(b)=0.2 rise=1";
+        for (cases, second) in [
+            (".alter\n.param rb=3k", 0.4 * 4. / 3.),
+            (".step param rb list 1k 3k", 0.4 * 4. / 3.),
+            (".temp 27 127", 0.6),
+        ] {
+            let report = run_cards(&format!("{deck}\n{cases}"))?;
+            assert_eq!(report.runs.len(), 2);
+            assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+            for (run, expected) in report.runs.iter().zip([0.8, second]) {
+                assert_eq!(run.results[0].0, "x");
+                assert!((run.results[0].1 - expected).abs() < 1e-4);
+                let values: BTreeMap<_, _> = run.measurements.resolved().collect();
+                assert!((values["y"] - 0.4).abs() < 4e-5);
+                assert!((values["t"] - 0.5e-9).abs() < 1e-13);
+            }
+        }
+        let report = run_cards(&deck.replace("v(b)=0.2", "v(b)=3"))?;
+        assert_eq!(report.diagnostics.len(), 1);
+        assert!(report.diagnostics[0].contains("measurement t did not resolve"));
+        Ok(())
+    }
+
+    #[test]
+    fn inclusive_crossings_on_offset_sweeps_and_late_triangle_edges() -> Result<()> {
+        let report = run_cards(
+            "V1 a 0 PWL(0 0 1u 1 2u 0 3u 1 4u 0 5u 1 6u 0 7u 1 8u 0 9u 1 10u 0 11u 1 12u 0 13u 1 14u 0 15u 1)
+R1 a 0 1k
+.tran 0.1u 15u
+.meas tran first WHEN v(a)=0.5 FROM=12.5u CROSS=1
+.meas tran gated WHEN v(a)=0.5 TD=12.5u CROSS=1
+.meas tran last WHEN v(a)=0.5 TO=6.5u CROSS=LAST
+.meas tran delay TRIG AT=12.5u TARG v(a) VAL=0.5 TD=12.5u RISE=1
+.meas tran later WHEN v(a)=0.5 FROM=12.500001u CROSS=1",
+        )?;
+        let values: BTreeMap<_, _> = report.runs[0].measurements.resolved().collect();
+        assert_eq!(values["first"], 12.5e-6);
+        assert_eq!(values["gated"], 12.5e-6);
+        assert_eq!(values["last"], 6.5e-6);
+        assert_eq!(values["delay"], 0.);
+        assert_eq!(values["later"], 13.5e-6);
+
+        let report = run_cards(
+            "V1 x 0 0
+Voff x a 10
+R1 a 0 1k
+.dc V1 10 11 1
+.meas dc gated WHEN v(a)=0.3 RISE=1 TD=10.3",
+        )?;
+        assert_eq!(
+            report.runs[0].measurements.resolved().next(),
+            Some(("gated", 10.3))
+        );
+        Ok(())
+    }
+
+    fn run_four_batch(deck: &str) -> Result<(FourierBatch, Report)> {
+        let cards = Cards {
+            lines: deck
+                .lines()
+                .map(|line| SpiceLine {
+                    text: line.into(),
+                    source: None,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut plan = BatchPlan::build(cards, &Options::default())?;
+        let mut report = Report::new("batch");
+        plan.execute(&mut report, &mut vec![])?;
+        Ok((plan.four, report))
+    }
+
+    #[test]
+    fn four_cards_share_one_projection_per_window_and_sweep_point() -> Result<()> {
+        let (four, report) = run_four_batch(
+            ".step param amp list 1 2
+V1 in 0 sin(0 {amp} 1k)
+R1 in out 1k
+R2 out 0 1k
+.tran 10u 1m
+.four 1k v(in)
+.four 1k v(in, out) i(v1)
+.tran 10u 2m
+.four 1k v(out)",
+        )?;
+        assert_eq!(four.solves, 4);
+        assert!(four.pending.is_empty());
+        let runs: Vec<_> = report
+            .runs
+            .iter()
+            .filter(|r| r.analysis == "four")
+            .collect();
+        assert_eq!(runs.len(), 6);
+        for (i, run) in runs.iter().enumerate() {
+            let amp = (1 + i % 2) as f64;
+            let (label, gain) = match i / 2 {
+                0 => ("h1(v(in))", 1.),
+                1 => ("h1(v(in,out))", 0.5),
+                _ => ("h1(v(out))", 0.5),
+            };
+            assert_eq!(run.points, if i / 2 == 1 { 20 } else { 10 });
+            let measured = run.results.iter().find(|(k, _)| k == label).unwrap().1;
+            assert!((measured - amp * gain).abs() < 1e-5);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn four_cards_keep_monte_carlo_transient_trials_separate() -> Result<()> {
+        let (four, report) = run_four_batch(
+            "V1 in 0 sin(0 1 1k)
+R1 in out 1k
+R2 out 0 1k
+.tran 10u 2m sweep monte=2
+.four 1k v(in)
+.four 1k v(out)",
+        )?;
+        assert_eq!(
+            report.runs.iter().filter(|r| r.analysis == "four").count(),
+            4
+        );
+        assert_eq!(four.solves, 4);
+        Ok(())
+    }
 
     #[test]
     fn batch_reuses_only_matching_cold_bias() -> Result<()> {

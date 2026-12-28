@@ -3,23 +3,30 @@ use super::*;
 use crate::{
     cards::{split, take_scalar_option},
     expr::scalar,
-    front::{located, model_parts, param_defs},
+    front::{bound_value, function_arguments, located, model_parts, param_defs},
 };
 
 pub(super) struct Search {
     parameter: String,
-    index: usize,
     measurement: String,
-    goal: f64,
-    lo: f64,
-    hi: f64,
+    goal: String,
+    lower: String,
+    upper: String,
     relin: f64,
     relout: f64,
     iterations: usize,
-    site: String,
+    anchor: SpiceLine,
 }
+
+pub(super) struct Bracket {
+    lo: f64,
+    hi: f64,
+    goal: f64,
+}
+
 impl Search {
-    pub(super) fn take(lines: &mut [SpiceLine]) -> Result<Option<Self>> {
+    pub(super) fn take(cards: &mut Cards) -> Result<Option<Self>> {
+        let lines = &mut cards.lines;
         let Some(index) = lines.iter().position(|l| {
             matches!(Directive::line(&l.text), Directive::Execute(_))
                 && l.text.to_ascii_lowercase().contains("optimize")
@@ -51,7 +58,7 @@ impl Search {
             let mut parameter = None;
             let mut config = None;
             let mut target = None;
-            for (i, l) in lines.iter_mut().enumerate() {
+            for l in lines.iter_mut() {
                 let (cmd, args) = split(&l.text);
                 match cmd.to_ascii_lowercase().as_str() {
                     ".param"
@@ -69,20 +76,35 @@ impl Search {
                         if !kind.eq_ignore_ascii_case(group) || parameter.is_some() {
                             return Err("expected one optimization parameter".into());
                         }
-                        let values = values
-                            .strip_suffix(')')
-                            .ok_or("invalid optimization bounds")?
-                            .split(',')
-                            .map(|s| scalar(s.trim()))
-                            .collect::<Result<Vec<_>>>()?;
-                        let [initial, lo, hi] = values[..] else {
+                        let (fields, tail) = function_arguments(group, values)?;
+                        if !tail.trim().is_empty() {
+                            return Err("invalid optimization bounds".into());
+                        }
+                        let [initial, lower, upper] = fields.as_slice() else {
                             return Err("expected initial,lower,upper".into());
                         };
-                        if !(lo < hi && (lo..=hi).contains(&initial) && (hi - lo).is_finite()) {
-                            return Err(format!("invalid bisection bounds [{lo}, {hi}]").into());
+                        for field in &fields {
+                            if field.parse::<f64>().is_ok_and(|x| !x.is_finite()) {
+                                return Err(format!("non-finite scalar {field}").into());
+                            }
                         }
-                        parameter = Some((i, name.trim().to_ascii_lowercase(), lo, hi));
-                        l.text = format!(".param {}={initial}", name.trim());
+                        let name = name.trim().to_ascii_lowercase();
+                        parameter = Some((name.clone(), (*lower).to_owned(), (*upper).to_owned()));
+                        l.text = format!(".param {name}={initial}");
+                        // Register this parameter for trial overrides. The deck's
+                        // own declaration binds the initial value at each point.
+                        if cards.sets.iter().any(|set| set.name == name) {
+                            return Err(format!(
+                                "cannot override optimization parameter {name} with --set"
+                            )
+                            .into());
+                        }
+                        cards.sets.push(cards::ParameterOverride {
+                            name,
+                            initial: 0.,
+                            card: l.clone(),
+                            fallback: true,
+                        });
                     }
                     ".model" if split(args).0.eq_ignore_ascii_case(model) => {
                         let (kind, settings) = model_parts(args);
@@ -99,13 +121,21 @@ impl Search {
                         if target.is_some() {
                             return Err("ambiguous bisection result".into());
                         }
-                        target = Some(scalar(goal.ok_or("missing measurement GOAL")?)?);
+                        target = Some(goal.ok_or("missing measurement GOAL")?.to_owned());
                         l.text = text.into_owned();
                     }
                     _ => {}
                 }
             }
-            let (index, parameter, lo, hi) = parameter.ok_or("missing optimization parameter")?;
+            let (parameter, lower, upper) = parameter.ok_or("missing optimization parameter")?;
+            if lines.iter().any(|line| {
+                let (cmd, args) = split(&line.text);
+                cmd.eq_ignore_ascii_case(".step")
+                    && crate::front::step_name(args)
+                        .is_some_and(|axis| axis.eq_ignore_ascii_case(&parameter))
+            }) {
+                return Err(format!("cannot also step optimization parameter {parameter}").into());
+            }
             let mut settings = config.ok_or("missing OPT model")?;
             if !settings
                 .remove("method")
@@ -125,47 +155,78 @@ impl Search {
             }
             Ok(Self {
                 parameter,
-                index,
-                lo,
-                hi,
+                lower,
+                upper,
                 goal: target.ok_or("missing bisection measurement")?,
                 measurement: result,
                 relin,
                 relout,
                 iterations,
-                site: located(&anchor, format!("bisection endpoints [{lo}, {hi}]")),
+                anchor: anchor.clone(),
             })
         };
         parse().map(Some).map_err(|e| located(&anchor, e).into())
     }
 
+    pub(super) fn bind(&self, deck: &LoadedDeck) -> Result<Bracket> {
+        let eval = |s: &str| bound_value(s, &deck.parameters).map_err(|e| located(&self.anchor, e));
+        let initial = eval(&self.parameter)?;
+        let lo = eval(&self.lower)?;
+        let hi = eval(&self.upper)?;
+        if !(lo < hi && (lo..=hi).contains(&initial) && (hi - lo).is_finite()) {
+            return Err(located(
+                &self.anchor,
+                format!("invalid bisection bounds [{lo}, {hi}]"),
+            )
+            .into());
+        }
+        Ok(Bracket {
+            lo,
+            hi,
+            goal: eval(&self.goal)?,
+        })
+    }
+
     pub(super) fn solve(
         &self,
-        plan: &mut BatchPlan,
-        lines: &mut [SpiceLine],
-        report: &mut Report,
-        plots: &mut Vec<Plot>,
-    ) -> Result<()> {
+        bracket: Bracket,
+        plan: &DeckPlan,
+        point: usize,
+        monte: Option<u64>,
+        mut evaluate: impl FnMut(LoadedDeck, &mut Vec<Plot>) -> Result<Option<Run>>,
+    ) -> Result<(Run, Vec<Plot>)> {
         let mut trial = |value: f64| -> Result<(f64, Run, Vec<Plot>)> {
-            lines[self.index].text = format!(".param {}={value}", self.parameter);
-            let mut staged = Report::new("batch");
-            let mut waves = Vec::new();
-            plan.execute_step(0, lines, &mut staged, &mut waves, None)?;
-            if staged.runs.len() != 1 || !staged.diagnostics.is_empty() {
-                return Err(format!(
-                    "expected a resolved scalar measure: {:?}",
-                    staged.diagnostics
-                )
-                .into());
+            // Rebind the existing point, including its .alter, temperature
+            // and any dependent parameters. The optimized value is a result,
+            // so it must not appear as another outer sweep coordinate.
+            let parameter = (self.parameter.clone(), value);
+            let mut sample = plan
+                .study_trial(point, monte.unwrap_or(0), &[parameter], &plan.models)
+                .map_err(|e| {
+                    if e.to_string() == crate::front::STUDY_GRID_CHANGED {
+                        format!(
+                            "optimization parameter {} changes the sweep grid",
+                            self.parameter
+                        )
+                        .into()
+                    } else {
+                        e
+                    }
+                })?;
+            sample.coordinates.remove(&self.parameter);
+            if let Some(trial) = monte {
+                sample.coordinates.insert("monte".into(), trial as f64);
             }
-            let mut run = staged.runs.pop().unwrap();
+            let mut waves = Vec::new();
+            let mut run =
+                evaluate(sample, &mut waves)?.ok_or("bisection requires a single run per point")?;
             let y = run
                 .measurements
                 .resolved()
                 .find(|(k, _)| *k == self.measurement)
-                .ok_or("unresolved bisection measurement")?
+                .ok_or_else(|| format!("unresolved bisection measurement {}", self.measurement))?
                 .1;
-            let residual = y - self.goal;
+            let residual = y - bracket.goal;
             if !residual.is_finite() {
                 return Err("non-finite bisection residual".into());
             }
@@ -173,7 +234,7 @@ impl Search {
             Ok((residual, run, waves))
         };
         let mut search = || -> Result<_> {
-            let (mut lo, mut hi) = (self.lo, self.hi);
+            let (mut lo, mut hi) = (bracket.lo, bracket.hi);
             let left = trial(lo)?;
             let right = trial(hi)?;
             if left.0 == 0. {
@@ -186,13 +247,21 @@ impl Search {
             if sign == right.0.is_sign_negative() {
                 return Err("unbracketed goal".into());
             }
+            // A zero target has no output scale of its own. Use the larger
+            // initial excursion, fixed as the bracket shrinks, in the same
+            // units as the measurement. relout=0 still requires an exact hit.
+            let scale = if bracket.goal == 0. {
+                left.0.abs().max(right.0.abs())
+            } else {
+                bracket.goal.abs()
+            };
             drop((left, right));
             for _ in 0..self.iterations {
                 let x = lo.midpoint(hi);
                 let sample = trial(x)?;
                 if sample.0 == 0.
-                    || ((hi - lo) * 0.5 <= self.relin * (self.hi - self.lo)
-                        && sample.0.abs() <= self.relout * self.goal.abs())
+                    || ((hi - lo) * 0.5 <= self.relin * (bracket.hi - bracket.lo)
+                        && sample.0.abs() <= self.relout * scale)
                 {
                     return Ok(sample);
                 }
@@ -207,10 +276,13 @@ impl Search {
             }
             Err("itropt exhausted without convergence".into())
         };
-        let (_, run, waves) = search().map_err(|e| format!("{}: {e}", self.site))?;
-        report.runs.push(run);
-        plots.extend(waves);
-        Ok(())
+        let (_, run, waves) = search().map_err(|e| {
+            located(
+                &self.anchor,
+                format!("bisection endpoints [{}, {}]: {e}", bracket.lo, bracket.hi),
+            )
+        })?;
+        Ok((run, waves))
     }
 }
 fn split_last(s: &str) -> &str {

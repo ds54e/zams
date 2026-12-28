@@ -5,6 +5,10 @@
 //     --ignored --exact real_b01_cli_multirate_go_nogo_report --nocapture
 include!("../src/main.rs");
 
+#[expect(
+    clippy::duplicate_mod,
+    reason = "The included CLI keeps its native OSDI fixture private to the emir module"
+)]
 #[path = "../../zams-osdi/tests/support/native.rs"]
 mod fixture;
 

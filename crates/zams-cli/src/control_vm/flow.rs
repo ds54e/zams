@@ -327,11 +327,16 @@ fn replace(
         }
         return Ok(tokens.join(" "));
     }
+    // The short value names are device-specific. In particular, L is a
+    // geometry parameter on MOSFETs, resistors and capacitors.
     if !model
-        && matches!(
-            param,
-            "" | "dc" | "resistance" | "capacitance" | "inductance" | "r" | "c" | "l"
-        )
+        && (matches!(param, "" | "dc")
+            || matches!(
+                (kind.as_bytes().first(), param),
+                (Some(b'r'), "resistance" | "r")
+                    | (Some(b'c'), "capacitance" | "c")
+                    | (Some(b'l'), "inductance" | "l")
+            ))
     {
         use crate::front::parameters::{split_assignments, unique_assignment};
         let keys: &[&str] = match kind.as_bytes().first() {

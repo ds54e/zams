@@ -358,6 +358,112 @@ R1 y 0 {rt}
 }
 
 #[test]
+fn deck_input_errors_retain_the_offending_parameter_probe_or_card() {
+    let case = Case::new();
+    let divider = "* divider\n.param rt=2200\nV1 in 0 1\nRh in y {rt}\nRl y 0 1k\n.op\n.end";
+    for (deck, metric, hint) in [
+        (divider.replace("rt", "other"), "v(y)", "rt"),
+        (divider.to_owned(), "v(yy)", "v(yy)"),
+        (divider.replace("{rt}", "{rt"), "v(y)", "unclosed"),
+        (
+            divider.replace(".op", "D1 y 0 badmodel\n.op"),
+            "v(y)",
+            "badmodel",
+        ),
+    ] {
+        case.write("divider.sp", &deck);
+        case.targets("op", &format!(r#"{{"metric":"{metric}","min":0.1}}"#));
+        let text = case.run(3, &["--out", "bad.json"]);
+        let diagnostics = list(&text, "diagnostics");
+        assert_eq!(field(diagnostics[0], "code"), r#""INPUT""#);
+        let message = field(diagnostics[0], "message");
+        assert!(
+            message.contains("divider.sp") && message.contains(hint),
+            "{message}"
+        );
+        assert!(!case.0.join("bad.json").exists());
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&case.0)
+            .args(["study", "center", "design/plan.json"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&out.stderr).contains(hint));
+    }
+}
+
+#[test]
+fn only_requested_measurements_must_resolve_at_each_trial() {
+    let case = Case::new();
+    case.write(
+        "divider.sp",
+        "* divider
+.param rt=2200
+V1 a 0 PWL(0 0 1u 1 2u 0)
+Rh a y {rt}
+Rl y 0 1k
+.tran 10n 2u
+.meas tran late WHEN v(y)=0.4 RISE=1
+.meas tran pk MAX v(y)
+.end",
+    );
+    case.targets("tran", r#"{"metric":"pk","min":0.42,"max":0.58}"#);
+    let text = case.run(0, &[]);
+    let r = report(&text);
+    let initial = list(r, "trace")[0];
+    close(
+        vector(list(initial, "corners")[0], "values")[0],
+        0.3125,
+        1e-12,
+    );
+    close(vector(r, "final")[0], 1000., 1e-5);
+    case.targets(
+        "tran",
+        r#"{"metric":"pk","min":0.42},{"metric":"late","min":0}"#,
+    );
+    let text = case.run(5, &[]);
+    assert!(text.contains("UNRESOLVED_METRIC"), "{text}");
+    assert!(field(&text, "diagnostics").contains("late"), "{text}");
+}
+
+#[test]
+fn center_uses_nominal_parameters_at_every_spectre_trial() {
+    let case = Case::new();
+    case.plan(0.2, -1., 1.);
+    case.write(
+        "divider.scs",
+        "simulator lang=spectre
+parameters a=1 rt=0.2
+statistics {
+  process { vary a dist=gauss std=0.1 }
+}
+V1 (out 0) vsource dc=a+rt
+R1 (out 0) resistor r=1k
+op1 dc
+",
+    );
+    case.write(
+        "targets.json",
+        r#"{"deck":"divider.scs","analysis":"op","specs":[{"metric":"v(out)","min":0.9,"max":1.1}]}"#,
+    );
+    let text = case.run(0, &[]);
+    let r = report(&text);
+    for step in list(r, "trace") {
+        let value = vector(list(step, "corners")[0], "values")[0];
+        close(value, 1. + vector(step, "parameters")[0], 1e-12);
+    }
+    close(vector(r, "final")[0], 0., 1e-10);
+    close(number(r, "final_worst_margin"), 0.1, 1e-10);
+    let path = case.0.join("design/plan.json");
+    let typo = fs::read_to_string(&path)
+        .unwrap()
+        .replace(r#""rt""#, r#""rtt""#);
+    fs::write(path, typo).unwrap();
+    let text = case.run(3, &[]);
+    assert!(field(&text, "diagnostics").contains("rtt"), "{text}");
+}
+
+#[test]
 fn invalid_objectives_and_output_collisions_preserve_both_inputs() {
     let case = Case::new();
     case.targets("dc", r#"{"metric":"read","min":0.1}"#);

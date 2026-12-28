@@ -310,6 +310,19 @@ impl State {
                     key.strip_suffix("#branch").unwrap_or(key)
                 ))
             })
+            .or_else(|| {
+                // ngspice prefixes a hierarchical source with its type.
+                // Prefer a literal vector and only alias a saved current.
+                let source = key
+                    .strip_prefix("i(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .or_else(|| key.strip_suffix("#branch"))?;
+                let path = super::alter_path(source);
+                if path == source {
+                    return None;
+                }
+                p.vars.get(&format!("i({path})"))
+            })
             .or_else(|| self.plots["const"].vars.get(key))
         {
             return Ok(v.clone());

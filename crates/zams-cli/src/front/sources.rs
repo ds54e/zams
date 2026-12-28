@@ -265,26 +265,22 @@ fn voltage_waveform(call: &str) -> Option<String> {
 
 // R and TD belong to PWL even when written after AC or before DC. Keep
 // them with the selected waveform, separate from the bias and instance M.
-fn take_pwl_options<'a>(name: &str, fields: &mut Vec<&'a str>) -> Result<Vec<&'a str>> {
+fn take_pwl_options<'a>(
+    name: &str,
+    fields: &mut Vec<&'a str>,
+    file_pwl: bool,
+) -> Result<Vec<&'a str>> {
     let mut options = Vec::new();
     if !fields.contains(&"=")
-        || !fields.iter().any(|s| {
-            s.split_once('(')
-                .map_or(*s, |(k, _)| k)
-                .eq_ignore_ascii_case("pwl")
-        })
+        || !file_pwl
+            && !fields.iter().any(|s| {
+                s.split_once('(')
+                    .map_or(*s, |(k, _)| k)
+                    .eq_ignore_ascii_case("pwl")
+            })
     {
         return Ok(options);
     }
-    take_timing_options(name, fields, &mut options)?;
-    Ok(options)
-}
-
-pub(super) fn take_timing_options<'a>(
-    name: &str,
-    fields: &mut Vec<&'a str>,
-    options: &mut Vec<&'a str>,
-) -> Result<()> {
     for key in ["r", "td"] {
         let Some(range) = super::parameters::unique_assignment(fields, &[key], || {
             format!("invalid independent source {name}: duplicate PWL {key}")
@@ -309,7 +305,7 @@ pub(super) fn take_timing_options<'a>(
         }
         options.extend(fields.drain(i..end));
     }
-    Ok(())
+    Ok(options)
 }
 
 // A parenthesized pin list occupies one grouped field. Keep the original
@@ -332,17 +328,34 @@ pub(crate) fn prefix(args: &str) -> Result<([&str; 2], &str)> {
 
 // Only top-level fields delimit clauses. In particular, expressions and
 // parenthesized waveform parameters can themselves contain the word AC.
-struct Clauses<'a> {
-    pins: [&'a str; 2],
-    dc: Vec<&'a str>,
+pub(super) struct Clauses<'a> {
+    pub(super) pins: [&'a str; 2],
+    pub(super) dc: Vec<&'a str>,
     transient: Vec<&'a str>,
-    ac: Vec<&'a str>,
-    pwl_options: Vec<&'a str>,
+    pub(super) ac: Vec<&'a str>,
+    pub(super) pwl_options: Vec<&'a str>,
     modifiers: Vec<&'a str>,
 }
 
 impl<'a> Clauses<'a> {
     fn parse(name: &str, args: &'a str) -> Result<Self> {
+        Self::parse_source(name, args, false)
+    }
+
+    // FILE binding has already removed the waveform and its path. Keep
+    // the same bias, phase and timing grammar as an inline PWL.
+    pub(super) fn file(name: &str, args: &'a str) -> Result<Self> {
+        let clauses = Self::parse_source(name, args, true)?;
+        if !clauses.transient.is_empty() || !clauses.modifiers.is_empty() {
+            return Err(format!(
+                "invalid independent source {name}: unexpected PWL FILE arguments"
+            )
+            .into());
+        }
+        Ok(clauses)
+    }
+
+    fn parse_source(name: &str, args: &'a str, file_pwl: bool) -> Result<Self> {
         let (pins, rhs) = prefix(args)?;
         let mut components = comma_fields(rhs)?;
         let mut assigned_ac = false;
@@ -357,7 +370,7 @@ impl<'a> Clauses<'a> {
                 components.remove(i);
             }
         }
-        let pwl_options = take_pwl_options(name, &mut components)?;
+        let pwl_options = take_pwl_options(name, &mut components, file_pwl)?;
         // FILE= belongs to the PWL clause in mixed-language decks. Other
         // top-level assignments start the trailing instance options.
         let options = super::assignment_keys(&components)
@@ -640,9 +653,8 @@ pub(super) fn step_target(block: &Block<'_>, name: &str) -> StepTarget {
                 // An unrelated declaration must not hide a scalar element.
                 if name.starts_with(['r', 'c', 'l', 'R', 'C', 'L'])
                     && !block
-                        .dc_resistor
-                        .as_ref()
-                        .is_some_and(|r| r.eq_ignore_ascii_case(name))
+                        .dc_resistors
+                        .contains(crate::cards::lowercase(name).as_ref())
                     && crate::expr::references_name(crate::cards::positional_pair(args).2, name)
                 {
                     let key = name.to_ascii_lowercase();

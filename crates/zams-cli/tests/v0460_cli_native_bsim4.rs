@@ -242,30 +242,27 @@ fn deterministic(b: &Bench, analysis: &str) -> Vec<Vec<f64>> {
             args.extend(["--wave-out", "wave.zwf"]);
         }
         let (report, csv) = waveform(b, analysis, &args);
-        // The tran report has measurements. Query its entire waveform
-        // into a file so the JSON table includes every sample and t=0.
+        // sim CSV starts at the first print time. Query both formats from
+        // the recording to compare the full trajectory, including the bias.
         let samples = (analysis == "sim").then(|| {
-            let query = isolated(
-                b,
-                &[
-                    "wave",
-                    "query",
-                    "wave.zwf",
-                    "--probe",
-                    "v(out)",
-                    "--format",
-                    "json",
-                    "--out",
-                    "samples.json",
-                ],
-            )
-            .output()
-            .unwrap();
-            assert!(query.status.success(), "{query:?}");
-            let json = b.text("samples.json");
-            fs::remove_file(b.0.join("samples.json")).unwrap();
+            let query = |format, path| {
+                let out = isolated(
+                    b,
+                    &[
+                        "wave", "query", "wave.zwf", "--probe", "v(out)", "--format", format,
+                        "--out", path,
+                    ],
+                )
+                .output()
+                .unwrap();
+                assert!(out.status.success(), "{out:?}");
+                let data = b.text(path);
+                fs::remove_file(b.0.join(path)).unwrap();
+                data
+            };
+            let samples = (query("json", "samples.json"), query("csv", "samples.csv"));
             fs::remove_file(b.0.join("wave.zwf")).unwrap();
-            json
+            samples
         });
         (report, csv, samples)
     };
@@ -283,17 +280,24 @@ fn deterministic(b: &Bench, analysis: &str) -> Vec<Vec<f64>> {
         four.split_once(r#""threads":4"#).unwrap()
     );
     let run = &report["runs"].array()[0];
-    let rows: Vec<_> = csv
-        .lines()
-        .skip(1)
-        .map(|line| {
-            line.split(',')
-                .map(|s| s.parse::<f64>().unwrap())
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let parse_csv = |csv: &str| {
+        csv.lines()
+            .skip(1)
+            .map(|line| {
+                line.split(',')
+                    .map(|s| s.parse::<f64>().unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let (rows, waveform) = if let Some((json, recorded)) = &samples {
+        let full = parse_csv(recorded);
+        assert_eq!(parse_csv(&csv), full[1..]);
+        (full, Some(json::parse(json)))
+    } else {
+        (parse_csv(&csv), None)
+    };
     assert!(rows.iter().flatten().all(|v| v.is_finite()));
-    let waveform = samples.as_deref().map(json::parse);
     let table = if let Some(waveform) = &waveform {
         assert_eq!(run["t_last"].number(), run["tstop"].number());
         assert!(run["measurements"]["bottom"].number() < 0.3);
@@ -381,6 +385,59 @@ fn cold_home_defaults_to_node_voltages_without_a_provider_directory() {
 }
 
 #[test]
+fn spectre_spice_levels_use_builtin_bsim4_for_bias_loops_and_erc() {
+    let b = Bench::new();
+    let run = |args: &[&str], code| {
+        let out = isolated(&b, args).output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for level in [14, 54] {
+        let text = format!(
+            "// Inverter
+simulator lang=spice
+.model mn nmos level={level} vth0=.5 k1=.53 k2=-.0186
+.model mp pmos level={level} vth0=-.5 k1=.53 k2=-.0186
+simulator lang=spectre
+Vdd (dd 0) vsource dc=1.8
+Vin (in 0) vsource type=pwl wave=[0 0 10p 0 50p 1.8 150p 1.8 190p 0]
+Vb (nb 0) vsource dc=0
+Mp (out in dd dd) mp l=160n w=1.1u
+Mn (out in 0 nb) mn l=160n w=1.1u
+Cout (out 0) capacitor c=4f
+tt tran step=10p stop=2n
+op1 dc"
+        );
+        let file = b.0.join("inv.scs");
+        fs::write(&file, &text).unwrap();
+        for analysis in ["op", "dc"] {
+            let result = run(&[analysis, "inv.scs"], 0);
+            let mut rows = result.lines();
+            let out = rows
+                .next()
+                .unwrap()
+                .split(',')
+                .position(|s| s == "v(out)")
+                .unwrap();
+            let v: f64 = rows
+                .next()
+                .unwrap()
+                .split(',')
+                .nth(out)
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(v > 1.7 && v <= 1.8, "{result}");
+        }
+        run(&["stb", "--loops", "inv.scs"], 0);
+        let erc = ["check", "--erc", "inv.scs"];
+        assert!(run(&erc, 0).contains("PASS bulk_diode"));
+        fs::write(file, text.replace("vsource dc=0", "vsource dc=1")).unwrap();
+        assert!(run(&erc, 1).contains("FAIL bulk_diode"));
+    }
+}
+
+#[test]
 fn cold_home_rejects_unsupported_model_and_instance_inputs() {
     let b = Bench::new();
     fs::create_dir(b.0.join("engines")).unwrap();
@@ -460,6 +517,29 @@ M2 out g 0 0 mm
             .unwrap()
             .starts_with(r#""m2","mm","mos4","#),
         "{table}"
+    );
+    // Splitting the drain net must keep both the port and the native current.
+    fs::write(
+        b.0.join("drain.dspf"),
+        "*|NET out 0\n*|P (out B)\n*|I (vd Vdd 1 O)\n*|I (d1 M1 d I)\n*|I (d2 M2 d I)\n\
+         R1 vd out 1\nR2 d1 out 1\nR3 d2 out 1",
+    )
+    .unwrap();
+    let result = isolated(&b, &["dc", "case.sp", "--osdi", "engines/other.osdi"])
+        .args([
+            "--parasitics",
+            "drain.dspf",
+            "--raw-out",
+            "bias.raw",
+            "--raw-ascii",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let raw = b.text("bias.raw");
+    assert!(
+        raw.contains("v(out)") && raw.contains("i(@m2[ids])"),
+        "{raw}"
     );
     fs::rename(lib, dir.join("bsim4_ecl.osdi")).unwrap();
     assert!(run(&b, "sim", &[], 3).contains("requires loaded OSDI descriptor bsim4_ecl"));

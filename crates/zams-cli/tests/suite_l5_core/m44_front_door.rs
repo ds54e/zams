@@ -48,6 +48,48 @@ impl Bench {
 }
 
 #[test]
+fn spice_titles_and_macros_match_the_equivalent_subcircuit() {
+    let b = Bench::new();
+    let divider = "divider
+V1 a 0 2
+R1 a b 1k
+X1 b 0 load
+.subckt load p n
+R1 p n 1k
+.ends
+.op
+.end";
+    let expected = numbers(rows(&b.deck(divider)));
+    assert_eq!(expected, [2., 1., -0.001]);
+    let cells = ".MaCrO load p n\n+ params: val=1k\nR1 p n {val}\n.EoM load $comment";
+    b.write("cells.inc", cells);
+    for deck in [
+        divider.replace("divider", ".title resistive divider"),
+        divider
+            .replace(".subckt", ".macro")
+            .replace(".ends", ".eom"),
+        format!("divider\nV1 a 0 2\n.title more text\nR1 a b 1k\nX1 b 0 load\n{cells}\n.op"),
+        "simulator lang=spice\nV1 a 0 2\nR1 a b 1k\nX1 b 0 load\n.include cells.inc\n.op".into(),
+    ] {
+        assert_eq!(numbers(rows(&b.deck(&deck))), expected);
+        let path = if deck.starts_with("simulator") {
+            "test.scs"
+        } else {
+            "test.sp"
+        };
+        assert_eq!(b.ok(&["op", path]), "v(a),v(b),i(v1)\n2,1,-0.001\n");
+        b.ok(&["compat", path]);
+    }
+    b.write(
+        "bad.sp",
+        "broken\nX1 a 0 load\n.macro load p n\nR1 p n 1k\n.end",
+    );
+    let (exit, _, err) = b.run(&["op", "bad.sp"]);
+    assert_eq!(exit, 3);
+    assert!(err.contains("bad.sp:3: unterminated .subckt"), "{err}");
+}
+
+#[test]
 fn m44_compat_run_verdict_parity_all_vocabulary() {
     use vocabulary::{Dialect, Scope, ROWS};
     let b = Bench::new();
@@ -384,6 +426,44 @@ R1 x 0 1k
             assert!(err.contains("[0, 2]"), "{err}")
         }
     }
+}
+
+#[test]
+fn zero_skew_bisection_scales_relout_to_the_initial_bracket() {
+    let b = Bench::new();
+    let skew = "* trim the second RC delay to match the first
+.param x=opt1(1,0.2,3)
+.model search opt method=bisection
+V1 a 0 PWL(0 0 1n 1)
+R1 a b 1k
+C1 b 0 1p
+R2 a c 1k
+C2 c 0 {x*1p}
+.tran 10p 8n sweep optimize=opt1 results=sk model=search
+.meas tran sk TRIG v(b) VAL=0.5 RISE=1 TARG v(c) VAL=0.5 RISE=1 goal=0
+.end";
+    let solve = |options: &str| {
+        let out = b.deck(&skew.replace("bisection", &format!("bisection {options}")));
+        let metric = |name| -> f64 {
+            out.split_once(&format!(r#""name":"{name}","value":"#))
+                .unwrap()
+                .1
+                .split(',')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        (metric("x"), metric("sk"))
+    };
+    let (x, residual) = solve("");
+    assert!((x - 1.).abs() < 0.003 && residual.abs() < 2e-12);
+    let (_, tighter) = solve("relout=1e-6");
+    assert!(tighter.abs() < 2e-15 && tighter.abs() < residual.abs());
+    b.write("exact.sp", &skew.replace("bisection", "bisection relout=0"));
+    let (code, _, err) = b.run(&["exact.sp"]);
+    assert_eq!(code, 4);
+    assert!(err.contains("itropt exhausted"), "{err}");
 }
 
 #[test]

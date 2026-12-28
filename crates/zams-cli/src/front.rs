@@ -242,6 +242,15 @@ pub(super) fn mixed_dc_axes(fields: &[&str]) -> bool {
             || (resistor(fields[0]) && source(fields[4])))
 }
 
+// Two resistor axes both need point elaboration. Keep them on the same
+// grid as a resistor sweep nested inside a temperature sweep.
+pub(super) fn dc_resistor_pair(fields: &[&str]) -> bool {
+    fields.len() == 8
+        && !fields[1].eq_ignore_ascii_case("list")
+        && fields[0].starts_with(['r', 'R'])
+        && fields[4].starts_with(['r', 'R'])
+}
+
 // A temperature or resistance change requires re-elaboration. Keep a
 // fast independent source sweep in the solver for DC continuation.
 pub(super) struct RebuiltDc {
@@ -282,7 +291,7 @@ pub(super) fn rebuild_dc_axes(
         fields[4..].join(" ")
     } else if first_temp && nested && !mismatch {
         return Err("nested .dc requires temp as the second axis".into());
-    } else if mixed || outer_temp || (first_temp && nested) {
+    } else if mixed || outer_temp || dc_resistor_pair(&fields) || (first_temp && nested) {
         outer = Some(format!(".step {}", fields[4..].join(" ")));
         fields[..4].join(" ")
     } else if (first_temp || inner_r) && (list || fields.len() == 4) {
@@ -2247,7 +2256,7 @@ fn binary_flag(x: f64) -> Result<bool> {
 }
 
 fn has_front_flag(cmd: &str, args: &str) -> bool {
-    if has_pattern(cmd, args) {
+    if has_pattern(cmd, args) || instance::has_off(cmd, args) {
         return true;
     }
     if cmd.starts_with(['r', 'R']) {
@@ -3355,9 +3364,12 @@ impl<'a> Template<'a> {
                         }
                     }
                 }
-                if let Some(name) = dc.resistor {
-                    root.dc_resistor = Some(name.clone());
-                    if sources::step_target(root, &name) == sources::StepTarget::Parameter {
+                root.dc_resistors.extend(dc.resistor);
+                if let Some(name) = dc.outer_name.as_ref().filter(|n| n.starts_with('r')) {
+                    root.dc_resistors.insert(name.clone());
+                }
+                for name in &root.dc_resistors {
+                    if sources::step_target(root, name) == sources::StepTarget::Parameter {
                         return Err(located(&line, format!("unknown .dc resistor {name}")).into());
                     }
                 }
@@ -3445,7 +3457,7 @@ impl<'a> Template<'a> {
         prior: usize,
     ) -> Result<Body<'a>> {
         root.sourcepath = Some(&cards.preloaded.sourcepath);
-        root.dc_resistor.clone_from(&cards.dc_resistor);
+        root.dc_resistors.extend(cards.dc_resistor.iter().cloned());
         root.parameter_steps = Block::merge(root.grid_lines.clone(), root.grid_changes.clone())
             .into_iter()
             .filter(|l| {
@@ -5785,7 +5797,7 @@ struct Block<'a> {
     stream: Option<&'a Cards>,
     sourcepath: Option<&'a crate::cards::SourcePath>,
     dc_source: Option<SpiceLine>,
-    dc_resistor: Option<String>,
+    dc_resistors: BTreeSet<String>,
     dc_outer: Option<String>,
     dc_inner: Option<String>,
     dc_replaced: bool,
@@ -6496,7 +6508,7 @@ pub(super) fn measurement_expr(
     seed: Option<DrawKey>,
     number: crate::expr::NumberParser,
 ) -> Result<Expr> {
-    Expr::parse_with_numbers(&functions::powers(s)?, seed, number)
+    Expr::parse_measurement(&functions::powers(s)?, seed, number)
 }
 
 pub(super) fn measurement_value(
@@ -7872,13 +7884,18 @@ impl Scope {
             self.node_binding(&n, globals).qualified()
         }
     }
-    // Expression operands use relative probe paths. Physical terminals
-    // distinguish calls in this scope from ordinary dotted identifiers.
+    // Behavioral inputs become circuit terminals before public probe names
+    // are resolved. Bind literal dots just like pins, preserving encoded paths.
     fn behavior_probe(&self, expr: &Expr, globals: &BTreeSet<String>) -> Expr {
-        match expr {
-            Expr::Voltage(p, n) => {
-                Expr::Voltage(self.probe_node(p, globals), self.probe_node(n, globals))
+        let terminal = |name: &str| {
+            if name.contains('%') {
+                self.probe_node(name, globals)
+            } else {
+                self.node(name, globals)
             }
+        };
+        match expr {
+            Expr::Voltage(p, n) => Expr::Voltage(terminal(p), terminal(n)),
             Expr::Current(name) => Expr::Current(self.path_to(&lowercase(name))),
             _ => unreachable!(),
         }
@@ -8070,7 +8087,7 @@ fn visit_model_params(
         if group.is_empty() {
             return Err("expected model parameter and value".into());
         }
-        visit_param_fields(group, &mut visit)?;
+        visit_param_fields(group, false, &mut visit)?;
     }
     Ok(())
 }
@@ -8087,9 +8104,16 @@ fn continues_operand(prev: &str) -> bool {
 
 fn visit_param_fields(
     mut rest: &[&str],
+    allow_off: bool,
     mut visit: impl FnMut(&str, &[&str]) -> Result<()>,
 ) -> Result<()> {
     while let Some((&key, tail)) = rest.split_first() {
+        // Only a bare MOS instance key requests the default Newton start.
+        // Preserve OFF as a value in alternating pairs such as W off L 1u.
+        if allow_off && key.eq_ignore_ascii_case("off") && tail.first() != Some(&"=") {
+            rest = tail;
+            continue;
+        }
         let tail = tail.strip_prefix(&["="]).unwrap_or(tail);
         if key == "=" || tail.is_empty() || tail[0] == "=" {
             return Err("expected model parameter and value".into());
@@ -8632,6 +8656,7 @@ struct RoutedCard {
 pub(super) struct ModelRouter {
     pub selected_cells: Vec<BinCell>,
     pub instance_cells: BTreeMap<String, String>,
+    pub bipolar_aliases: BTreeMap<String, String>,
     // A standalone MOS probe lacks the declaring subcircuit's simulator options.
     pub probe_tnom: BTreeMap<String, f64>,
     #[cfg(test)]
@@ -9529,7 +9554,7 @@ impl<'a> Expansion<'a> {
         let (cmd, args) = split(&line.text);
         let cmd = lowercase(cmd);
         let env = &scope.env;
-        let stepped = scope
+        let mut stepped = scope
             .path
             .is_empty()
             .then(|| self.sources.passive_value(&cmd))
@@ -9609,8 +9634,10 @@ impl<'a> Expansion<'a> {
             let declarations;
             if cmd.starts_with('c') {
                 if let Some((index, name, line)) =
-                    capacitor::instance_override(&mut fields, pin_count, &binding, seed)?
+                    capacitor::instance_override(&mut fields, pin_count, &binding, seed, stepped)?
                 {
+                    // The specialized declaration already holds this point's C.
+                    stepped = None;
                     declaration = line;
                     declarations = BTreeMap::from([(name, &declaration)]);
                     binding.to_mut()[index].declarations = &declarations;
@@ -9618,16 +9645,13 @@ impl<'a> Expansion<'a> {
             }
             match self
                 .passives
-                .bind(line, &fields, &binding, self.seed, seed, ic)?
+                .bind(line, &fields, &binding, (self.seed, seed), ic, stepped)?
             {
                 Some(passive::Binding::Resistance { law, factor }) => {
                     modeled_law = Some((law, factor))
                 }
                 None => (),
                 Some(passive::Binding::Geometry(text)) => {
-                    if stepped.is_some() {
-                        return Err(format!("cannot .step geometry-derived value of {cmd}").into());
-                    }
                     if cmd.starts_with('r') && offset != 0. {
                         self.model_resistor_offsets
                             .entry(scope.definition.clone())
@@ -10049,13 +10073,12 @@ impl<'a> Expansion<'a> {
                     let seed = key.named(clause).named(role);
                     // Leave prior readings for the reporting pass, even when
                     // the whole PARAM expression could otherwise be folded.
-                    let expr =
-                        Expr::parse_with_numbers(&functions::powers(s)?, Some(seed), number)?;
+                    let expr = measurement_expr(s, Some(seed), number)?;
                     eval_constant(expr, s, &mut |k| {
                         if role == "param"
                             && measures
                                 .iter()
-                                .any(|m| m.analysis == analysis && m.name == scope.name(k))
+                                .any(|m| m.analysis == analysis && m.name == scope.path_to(k))
                         {
                             return Err("measurement requires runtime evaluation".into());
                         }
@@ -10065,7 +10088,7 @@ impl<'a> Expansion<'a> {
             },
         )?;
         m.origin = origin.cloned();
-        m.name = scope.name(&m.name);
+        m.qualify(|name| scope.path_to(name));
         if self
             .measures
             .iter()
@@ -10802,7 +10825,7 @@ impl<'a> Expansion<'a> {
                     block.functions = Some(Arc::new(state.functions));
                 }
                 // Direct .alter definitions override the expanded base section.
-                block.dc_resistor.clone_from(&b.dc_resistor);
+                block.dc_resistors.clone_from(&b.dc_resistors);
                 block.children.extend(b.children.clone());
                 block.overlay(Block::indexed(
                     &mut sections[1].iter(),
@@ -11265,16 +11288,20 @@ impl<'a> Expansion<'a> {
         } else {
             None
         };
-        // An .ic card can set several nodes. Only suppress base assignments
-        // that are actually restated by a selected alternate card.
-        let mut replaced_ic = BTreeSet::new();
-        let mut alternate_ic = BTreeSet::new();
+        // An alternate .ic or .nodeset overrides only the nodes it names,
+        // and only for that directive. Keep conflicts within the alternate.
+        let mut replaced = BTreeMap::new();
+        let mut alternate = BTreeSet::new();
         for line in &b.changes {
             let (cmd, args) = split(&line.text);
-            if cmd.eq_ignore_ascii_case(".ic") && lines.iter().any(|l| std::ptr::eq(*l, *line)) {
-                alternate_ic.insert(std::ptr::from_ref(*line));
-                initial::targets(".ic", args, |node, _| {
-                    replaced_ic.insert(scope.probe_node(node, &self.globals));
+            let cmd = lowercase(cmd);
+            if matches!(cmd.as_ref(), ".ic" | ".nodeset")
+                && lines.iter().any(|l| std::ptr::eq(*l, *line))
+            {
+                alternate.insert(std::ptr::from_ref(*line));
+                let nodes = replaced.entry(cmd.clone()).or_insert_with(BTreeSet::new);
+                initial::targets(&cmd, args, |node, _| {
+                    nodes.insert(scope.probe_node(node, &self.globals));
                     Ok(())
                 })
                 .map_err(|e| located(line, e))?;
@@ -11397,6 +11424,8 @@ impl<'a> Expansion<'a> {
             } else {
                 l
             };
+            let without_off = instance::without_bjt_off(l, &frames).map_err(|e| located(l, e))?;
+            let l = without_off.as_ref().unwrap_or(l);
             // Deferred FILE cards need the same normalized terminals and
             // options as prebound cards before pin rebinding and M extraction.
             let file_source = self
@@ -11417,7 +11446,7 @@ impl<'a> Expansion<'a> {
                     // Resolve the model before counting pins, including when
                     // it is followed by alternating parameter/value pairs.
                     |args| {
-                        mos_header(args, &frames)?
+                        mos_header(&c, args, &frames)?
                             .0
                             .len()
                             .checked_sub(1)
@@ -11510,11 +11539,9 @@ impl<'a> Expansion<'a> {
                 } else {
                     (l.text.as_str().into(), None)
                 };
-                let mut fields = comma_fields(split(&text).1)?;
-                let mut timing = Vec::new();
-                sources::take_timing_options(&c, &mut fields, &mut timing)
-                    .map_err(|e| located(l, e))?;
-                let mut timing = assignments(&timing, true)?;
+                let source =
+                    sources::Clauses::file(&c, split(&text).1).map_err(|e| located(l, e))?;
+                let mut timing = assignments(&source.pwl_options, true)?;
                 let mut option = |name| {
                     timing
                         .remove(name)
@@ -11523,22 +11550,16 @@ impl<'a> Expansion<'a> {
                 };
                 let repeat = option("r")?;
                 let delay = option("td")?.unwrap_or_default();
-                let [p, n, rhs @ ..] = fields.as_slice() else {
-                    return Err("missing source terminals".into());
-                };
-                let (bias, ac) = rhs.split_at(
-                    rhs.iter()
-                        .position(|v| v.eq_ignore_ascii_case("ac"))
-                        .unwrap_or(rhs.len()),
-                );
+                let [p, n] = source.pins;
+                let ac = &source.ac;
                 let dc = self
                     .sources
-                    .file_bias(&c, bias, &scope, key)
+                    .file_bias(&c, &source.dc, &scope, key)
                     .map_err(|e| located(l, e))?;
                 let (mag, phase) = if ac.is_empty() {
                     (0., 0.)
                 } else {
-                    ac_values(&ac[1..], &scope.env, key)?
+                    ac_values(&ac[1..], &scope.env, key).map_err(|e| located(l, e))?
                 };
                 if self.reference {
                     let mut source = format!("{c} {p} {n}");
@@ -11820,9 +11841,8 @@ impl<'a> Expansion<'a> {
                     let mut text = c.to_string();
                     initial::assignments(&c, a, &scope.env, key, |node, volts| {
                         let name = scope.probe_node(node, &self.globals);
-                        if c == ".ic"
-                            && replaced_ic.contains(&name)
-                            && !alternate_ic.contains(&std::ptr::from_ref(l))
+                        if replaced.get(&c).is_some_and(|nodes| nodes.contains(&name))
+                            && !alternate.contains(&std::ptr::from_ref(l))
                         {
                             return Ok(());
                         }
@@ -12433,6 +12453,11 @@ impl<'a> Expansion<'a> {
                             )
                             .into());
                         }
+                        // Only routed Q cards have a synthetic N prefix. An
+                        // explicit N card can legitimately start with NQ.
+                        self.router
+                            .bipolar_aliases
+                            .insert(scope.name(&c), scope.name(name));
                         out.push(rendered(text));
                     } else {
                         let (pos, mut params) = instance::device_header(a)?;
@@ -12489,7 +12514,7 @@ impl<'a> Expansion<'a> {
                     out.push(rendered(text));
                 }
                 _ if c.starts_with(['n', 'm']) => {
-                    let (pos, mut defs) = mos_header(a, &frames)?;
+                    let (pos, mut defs) = mos_header(&c, a, &frames).map_err(|e| located(l, e))?;
                     self.bins.instance_wnflag |= defs.iter().any(|(k, _)| k == "wnflag");
                     if !self.reference && !defs.is_empty() {
                         let model = pos

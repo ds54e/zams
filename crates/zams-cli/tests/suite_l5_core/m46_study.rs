@@ -250,6 +250,46 @@ const SPECTRUM: &str = r#"{"name":"tone","analysis":"tran","netlist":"tone.sp","
 const DISTORTION: &str = r#"{"name":"d","test":"tone","calc":"hd","max":-59}"#;
 
 #[test]
+fn study_psd_uses_capture_units_before_reduction_and_grading() {
+    let c = Case::new();
+    c.write(
+        "noise.sp",
+        "thermal noise
+.subckt load a
+R1 a 0 1meg
+.ends
+Xdut out load
+I1 0 out DC 0 AC 1
+.noise v(out) I1 lin 2 1k 2k
+.end\n",
+    );
+    let test = r#"{"name":"t","analysis":"noise","netlist":"noise.sp",
+        "capture":[{"name":"n","kind":"psd","probe":"output_psd","unit":"V/√Hz"}],
+        "calc":[{"name":"peak","op":"max","unit":"V/√Hz"}]}"#;
+    let limit = r#"{"name":"below_10nV","test":"t","calc":"peak","max":1e-8}"#;
+    let study = manifest(test, limit, 1);
+    let initial = c.run(&study, "out", 1);
+    let saved = c.check(&["study", "report", "out"], 1);
+    let saved = json::parse(std::str::from_utf8(&saved.stdout).unwrap());
+    for report in [initial, saved] {
+        let p = &report["points"].array()[0];
+        let metric = &p["metrics"].array()[0];
+        let expected = (4.0_f64 * 1.380649e-23 * 300.15 * 1e6).sqrt();
+        assert!((metric["mean"].number() / expected - 1.).abs() < 1e-10);
+        assert_eq!(metric["unit"].string(), "V/√Hz");
+        assert_eq!(p["joint_yield"].number(), 0.);
+    }
+    for bad in [
+        study.replacen("V/√Hz", "V^2/Hz", 1),
+        study.replace("V/√Hz", "dBc/Hz"),
+    ] {
+        c.write("study.json", bad);
+        c.check(&["study", "run", "study.json", "--out", "bad"], 3);
+        assert!(!c.0.join("bad").exists());
+    }
+}
+
+#[test]
 fn m46_spec_and_calc_edits_never_solve_or_mutate() {
     let f = Case::new();
     f.write("tone.sp", tone());
@@ -383,6 +423,85 @@ fn differential_dc_scalar_matches_last_level_and_replays() {
         0,
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("status=Ok"));
+}
+
+#[test]
+fn ac_phase_units_apply_to_mc_crossings_campaigns_and_extracted_corners() {
+    let c = Case::new();
+    let rc = "RC low-pass
+V1 in 0 DC 0 AC 1
+R1 in out 1k
+C1 out 0 159.15494309p
+.ac lin 3 0.5meg 1.5meg
+.meas ac ph FIND vp(out) AT=1meg
+.meas ac fc WHEN vp(out)=-0.785398163
+.control
+set units=radians
+run
+.endc
+.end\n";
+    c.write("rc.sp", rc);
+    let args = ["--netlist", "rc.sp", "--analysis", "ac"];
+    let result = c.check(
+        &[
+            &["mc"][..],
+            &args,
+            &["--runs", "1", "--spec", "ph <= -1", "--min-yield", "100"],
+        ]
+        .concat(),
+        1,
+    );
+    let output = std::str::from_utf8(&result.stdout).unwrap();
+    let mut lines = output.lines();
+    let names = lines.next().unwrap();
+    let row = lines.next().unwrap();
+    let column = |key| {
+        let i = names.split(',').position(|name| name == key).unwrap();
+        row.split(',').nth(i).unwrap().parse::<f64>().unwrap()
+    };
+    assert!((column("ph_mean") + std::f64::consts::FRAC_PI_4).abs() < 1e-10);
+    assert!((column("fc_mean") - 1e6).abs() < 0.01);
+    assert_eq!(column("spec_1_passed"), 0.);
+    assert_eq!(column("yield"), 0.);
+
+    c.write(
+        "rc.sp",
+        rc.replace("R1 in out 1k", ".param rr=agauss(1k,30,3)\nR1 in out {rr}"),
+    );
+    c.check(
+        &[
+            &["study", "mc"][..],
+            &args,
+            &[
+                "--campaign",
+                "mc",
+                "--runs",
+                "3",
+                "--seed",
+                "1",
+                "--threads",
+                "1",
+            ],
+        ]
+        .concat(),
+        0,
+    );
+    let campaign = json::parse(std::str::from_utf8(&c.bytes("mc/report.json")).unwrap());
+    let mean = campaign["points"].array()[0]["metrics"].array()[0]["mean"].number();
+    assert!((mean + std::f64::consts::FRAC_PI_4).abs() < 0.03);
+    let out = c.check(
+        &[
+            &["study", "corner"][..],
+            &args,
+            &["--extract", "wcc", "--spec", "ph < -1"],
+        ]
+        .concat(),
+        0,
+    );
+    let corner = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    let worst = &corner["results"].array()[0];
+    assert!((worst["value"].number() + 0.97_f64.atan()).abs() < 1e-10);
+    assert!(worst["g"].number() > 0.);
 }
 
 #[test]
@@ -1939,6 +2058,44 @@ fn faults_dc_uses_final_bias_and_absolute_delta_without_gate() {
     assert_eq!(s["golden_value"].number(), 1.);
     assert_eq!(s["coverage"].number(), 0.5);
     assert!(matches!(s["min_coverage"], Json::Null));
+}
+
+#[test]
+fn faults_rebuild_each_dc_temperature_and_resistance_before_sampling() {
+    let c = Case::new();
+    let plan = r#"{"deck":"monitor.sp","analysis":"dc","probe":"v(out)","detect_delta":0.1,
+        "faults":[{"name":"short","kind":"short_to_gnd","node":"out"},
+                  {"name":"drift","kind":"param","param":"r1_val","value":2000}]}"#;
+    c.write("plan.json", plan);
+    for (axis, ratio) in [
+        ("temp -40 125 55", 1.98),
+        ("temp 125 125 1", 1.98),
+        ("R2 1k 2k 1k", 0.5),
+        ("R2 list 1k 2k 500", 2.),
+    ] {
+        c.write(
+            "monitor.sp",
+            MONITOR
+                .replace(".op", &format!(".dc {axis}"))
+                .replace("{r1_val}", "{r1_val} tc1=0.01"),
+        );
+        let out = c.check(&["study", "faults", "plan.json", "--json"], 0);
+        let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        let summary = &doc["summary"];
+        let golden = summary["fault_summary"]["golden_value"].number();
+        assert!(
+            (golden - 1. / (1. + ratio)).abs() < 1e-10,
+            "{axis}: {golden}"
+        );
+        let faults = summary["faults"].array();
+        assert_eq!(faults[0]["status"].string(), "detected");
+        assert!((faults[1]["value"].number() - 1. / (1. + 2. * ratio)).abs() < 1e-10);
+    }
+    c.write(
+        "monitor.sp",
+        MONITOR.replace(".op", ".step param r1_val list 1k 2k\n.dc temp 0 100 50"),
+    );
+    reject_fault_plan(&c, plan, "one deck point");
 }
 
 fn reject_fault_plan(c: &Case, plan: impl AsRef<[u8]>, message: &str) {

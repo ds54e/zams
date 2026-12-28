@@ -19,6 +19,7 @@ use super::compact::{Compact, CompactPattern, U16_SLOTS};
 use super::ordering::SymbolicCostModel;
 use super::panel::{Column, FlatSolvePlan, Panel, PanelPattern, SolveRow, WIDTH};
 use super::solve_plan::{serial, SPARSE_MIN};
+use super::LuPlanMetadata;
 
 // A caller can alternate ordinary and jump projections, or two different
 // matchings of the same stamp. Bound retention and keep lookup off the
@@ -2692,6 +2693,31 @@ impl HelixLu {
         self.stats
     }
 
+    /// Audit the zero-stamp matching without factoring. A private plan
+    /// slot keeps the audit out of the ordinary HELIX cache.
+    pub fn symbolic_plan_metadata(pattern: &CscPattern) -> Result<LuPlanMetadata> {
+        Ok(Self::analyze_with(pattern, None, 1, Some(&mut None))?.plan_metadata())
+    }
+
+    /// Constant-time view of the current plan. Until a factor succeeds or
+    /// after invalidation, report the static schedule, never stale counters.
+    pub fn plan_metadata(&self) -> LuPlanMetadata {
+        let plan = &self.symbolic;
+        let (lower_nnz, upper_nnz, off_block_nnz, cost) = if self.valid && self.fallback {
+            (self.stats.nnz_l, self.stats.nnz_u, 0, self.pivoted_cost)
+        } else {
+            let (l, u) = plan.static_sizes;
+            (l, u, plan.off_count, plan.cost)
+        };
+        LuPlanMetadata {
+            dimension: plan.pattern.n,
+            lower_nnz,
+            upper_nnz,
+            off_block_nnz,
+            cost,
+        }
+    }
+
     /// Frozen at analysis, or when a pivot search installs a new pattern.
     pub fn symbolic_cost_model(&self) -> SymbolicCostModel {
         if self.fallback {
@@ -2741,6 +2767,108 @@ mod compact_tests;
 mod tests {
     use super::*;
     use ordering::OrderingPolicy::*;
+
+    #[test]
+    fn inspection_tracks_structural_fill_pivots_and_invalidation() -> Result<()> {
+        let a = CscPattern {
+            n: 3,
+            col_ptr: vec![0, 2, 4, 6],
+            row_idx: vec![0, 1, 0, 1, 1, 2],
+        };
+        let mut lu = HelixLu::analyze(&a, &[0.; 6], 1)?;
+        let hits = PLAN_HITS.get();
+        let plan = HelixLu::symbolic_plan_metadata(&a)?;
+        assert_eq!(PLAN_HITS.get(), hits);
+        assert_eq!(plan, lu.plan_metadata());
+        assert_eq!(lu.stats(), LuStats::default());
+        assert_eq!(
+            (
+                plan.dimension,
+                plan.lower_nnz,
+                plan.upper_nnz,
+                plan.off_block_nnz
+            ),
+            (3, 4, 4, 1)
+        );
+        assert_eq!((plan.cost.refactor_flops, plan.cost.solve_flops), (3, 9));
+        let values = [4., 1., 1., 4., 2., 3.];
+        lu.factor(&values)?;
+        assert_eq!(lu.plan_metadata(), plan);
+        let pivot = [0., 1., 1., 0., 2., 3.];
+        assert_eq!(lu.refactor(&pivot)?, RefactorStatus::Repivoted);
+        let current = lu.plan_metadata();
+        assert_eq!(
+            (current.lower_nnz, current.upper_nnz, current.off_block_nnz),
+            (4, 6, 0)
+        );
+        assert_eq!(
+            (current.cost.refactor_flops, current.cost.solve_flops),
+            (5, 11)
+        );
+        assert_eq!(
+            Some(current),
+            lu.pivoted.as_ref().unwrap().0.plan_metadata()
+        );
+        assert!(lu.factor(&[0.; 6]).is_err());
+        assert_eq!(lu.plan_metadata(), plan);
+        lu.factor(&values)?;
+        assert_eq!(lu.plan_metadata(), plan);
+
+        let empty = HelixLu::symbolic_plan_metadata(&dense_blocks(std::iter::empty()))?;
+        assert_eq!((empty.lower_nnz, empty.upper_nnz), (0, 0));
+        assert_eq!(empty.cost, SymbolicCostModel::default());
+        let mut bad = a;
+        bad.row_idx[0] = 1;
+        assert!(HelixLu::symbolic_plan_metadata(&bad).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_preserves_factor_refactor_and_batched_solve_bits() -> Result<()> {
+        // Cross both the compact dimension and the serial fill limits.
+        for blocks in [1, 1025] {
+            let a = dense_blocks(std::iter::repeat_n(8, blocks));
+            let run = |observe, workers| -> Result<_> {
+                let mut lu = HelixLu::analyze_pattern(&a, None, workers)?;
+                let mut values = vec![-0.125; a.row_idx.len()];
+                for j in 0..a.n {
+                    values[8 * j + j % 8] = 3. + (j % 7) as f64;
+                }
+                lu.factor(&values)?;
+                let mut words = Vec::new();
+                for step in 0..2 {
+                    if step == 1 {
+                        values[0] += 0.125;
+                        assert_eq!(lu.refactor(&values)?, RefactorStatus::Reused);
+                    }
+                    if observe {
+                        let before = (lu.stats(), lu.factor_gen());
+                        let meta = lu.plan_metadata();
+                        assert_eq!(meta.lower_nnz, 36 * blocks);
+                        assert_eq!(meta.upper_nnz, 36 * blocks);
+                        assert_eq!(meta.cost, lu.symbolic_cost_model());
+                        assert_eq!((lu.stats(), lu.factor_gen()), before);
+                    }
+                    let mut x = [1., -0., 0.25, -2.].repeat(a.n / 4);
+                    let mut y = vec![0.125; a.n];
+                    let mut single = x.clone();
+                    let mut work = vec![0.; a.n];
+                    lu.solve(&mut single, &mut work);
+                    lu.solve_many(&mut [&mut x, &mut y], &mut vec![[0.; 2]; a.n]);
+                    assert!(crate::sparse_lu::same_stamp(&x, &single));
+                    lu.solve_transpose(&mut single, &mut work);
+                    words.extend(x.into_iter().chain(y).chain(single).map(f64::to_bits));
+                    words.extend(factors(&lu));
+                }
+                Ok((words, lu.stats()))
+            };
+            let expected = run(false, 1)?;
+            for (observe, workers) in [(true, 1), (false, 4), (true, 4)] {
+                assert_eq!(run(observe, workers)?, expected);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn limited_nr_symbolic_cost_tracks_rc_fill_bit_exactly() -> Result<()> {

@@ -68,11 +68,17 @@ or IM3 power delivered to RL. IP3 uses the sideband at F2 - 2 F1.
                   powers for a fundamental load reflection. DC and harmonics stay matched.
   --engine hb --load-pull [LIST] --pin-dbm P
                   Sweep port 2 at fixed available input power (default 0 dBm).
-                  Supply fundamental Gamma values in order, e.g. '0;0.4;-0.4;0.4j;-0.4j'.
-                  --gamma LIST is equivalent. Values may also be RE,IM. Default is 0.
-  --harmonic-loads '2:-1;3:1'   Set Gamma at higher harmonics (default matched).
+                  Supply fundamental Gamma values in order, e.g. '0;0.4;-0.4' with
+                  --harmonics 1 for a linear circuit. --gamma LIST is equivalent.
+                  Values may also be RE,IM or complex (e.g. 0.4j). Default is 0.
+  --harmonic-loads LIST   Set harmonic:Gamma pairs (default matched).
                   The tuner replaces port 2 and is open at DC. Supply its bias path
                   in the deck. --rs and --rl default to the port reference impedances.
+                  With energy storage, Floquet stability may need a broadband load.
+                  A complex Gamma, a short (-1) or unequal harmonic loads can leave
+                  stability UNKNOWN (exit 5, no sweep rows). Use the same real Gamma
+                  (-1 < Gamma <= 1) at all retained harmonics, one point per run, e.g.
+                  --harmonics 3 --load-pull 0.4 --harmonic-loads '2:0.4;3:0.4'.
                   p_out_w and p_in_w are fundamental delivered output and accepted input.
                   p_avail_w is available source power. p_dc_w is net power supplied
                   by independent DC sources and port bias generators on the driven orbit.
@@ -83,6 +89,8 @@ or IM3 power delivered to RL. IP3 uses the sideband at F2 - 2 F1.
                   frequency about the deck pump. Port 1 is the source at 290 K.
                   Port 2 is a noiseless load. --rs and --rl override deck impedances.
                   DSB uses the signal and image gains at sidebands H and -H.
+                  NF excludes model 1/f flicker. Models that declare flicker support
+                  white-only totals without contributor ranking.
   --top-k N       With --nf, rank device and input-port noise by sideband.
   --noise-truncation-tol X  Relative tolerance for full/half-band NF power differences
                   and conversion power outside -K..K (default 0.01).

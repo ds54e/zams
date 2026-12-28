@@ -115,6 +115,62 @@ Rload out 0 50
 }
 
 #[test]
+fn port_input_uses_open_circuit_voltage_and_series_termination() {
+    let b = Bench::new();
+    let spice = "port input
+P1 in 0 port=1 z0=50 dc=0.2
+R1 in out 100
+P2 out 0 port=2 z0=50";
+    let scs = "simulator lang=spectre
+P1 (in 0) port num=1 r=50 dc=0.2
+R1 (in out) resistor r=100
+P2 (out 0) port num=2 r=50";
+    // The output sees 50 || 150 ohms and the open-circuit gain is 1/4.
+    let thermal = 4. * 1.380649e-23 * 300.15 * 37.5;
+    for (file, circuit, noise, dc, tf) in [
+        (
+            "port.sp",
+            spice,
+            ".noise v(out) P1 lin 1 1k 1k",
+            ".dc P1 0 1 0.5",
+            ".tf v(out) P1",
+        ),
+        (
+            "port.scs",
+            scs,
+            "n1 (out 0) noise freq=1k iprobe=P1",
+            "scan dc dev=P1 param=dc start=0 stop=1 step=0.5",
+            "gain (out 0) tf iprobe=P1",
+        ),
+    ] {
+        let run = |cmd, card, args: &[&str]| {
+            csv(&success(b.analysis(
+                cmd,
+                file,
+                &format!("{circuit}\n{card}"),
+                args,
+            )))
+        };
+        let rows = run("noise", noise, &[]);
+        assert_eq!(rows.len(), 1);
+        close(rows[0][1] / thermal, 1.);
+        close(rows[0][2] / thermal, 16.);
+
+        let rows = run("dc", dc, &["--probe", "v(out)"]);
+        assert_eq!(rows.len(), 3);
+        for (row, bias) in rows.iter().zip([0., 0.5, 1.]) {
+            close(row[0], bias);
+            close(row[1], bias * 0.25);
+        }
+
+        let rows = run("tf", tf, &[]);
+        close(rows[0][0], 0.25);
+        close(rows[0][1], 200.);
+        close(rows[0][2], 37.5);
+    }
+}
+
+#[test]
 fn comma_separated_port_terminals_connect_to_matched_pad() {
     let bench = Bench::new();
     let deck = "matched 2:1 pi pad

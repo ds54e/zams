@@ -4,10 +4,16 @@ use crate::probe_core::{
     dense_difference, interpolate, intersection, level_equal, phase_near, ArcKind, Component,
     Direction, Reduction, Signal, SignalArc, Window,
 };
-use crate::{deck::Probe, expr::Expr, Result};
+use crate::{
+    analysis::op::Signals,
+    deck::{LoadedDeck, Probe},
+    expr::Expr,
+    wave::raw::{self, BoundSignal, Observable, SampleLaw},
+    Result,
+};
 use zams_solve::{Circuit, DenseStep, Node, Quadratic, GROUND};
 
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 pub struct Measure {
     pub(crate) origin: Option<zams_solve::SourceLine>,
     pub name: String,
@@ -16,11 +22,34 @@ pub struct Measure {
     tran_start: f64,
     radians: bool,
 }
+
+// Both incremental cache keys and saved accumulator state use this
+// representation. A source location is only for diagnostics.
+impl std::fmt::Debug for Measure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            origin: _,
+            name,
+            analysis,
+            kind,
+            tran_start,
+            radians,
+        } = self;
+        f.debug_struct("Measure")
+            .field("name", name)
+            .field("analysis", analysis)
+            .field("kind", kind)
+            .field("tran_start", tran_start)
+            .field("radians", radians)
+            .finish()
+    }
+}
+
 impl Measure {
     pub(crate) fn wire_objective(&self) -> Result<(Signal, f64, bool)> {
         if let Kind::Find(signal, hz) = &self.kind {
             if self.analysis == "ac" {
-                return Ok((signal.clone(), *hz, self.radians));
+                return Ok((signal.clone(), *hz, self.result_radians()));
             }
         }
         Err(format!("non-differentiable or unsupported wire measure {} (expected AC FIND at a fixed frequency)",self.name).into())
@@ -58,7 +87,7 @@ impl WhenRhs {
     ) -> Result<Self> {
         // Preserve case-sensitive island names in a direct probe, just as
         // on the left side. General SPICE expressions fold identifiers.
-        if Signal::supports(text, "tran") {
+        if text.starts_with('@') || Signal::supports(text, "tran") {
             if let Ok(signal) = probe(text) {
                 return Ok(Self {
                     signal: Some(signal),
@@ -206,7 +235,7 @@ impl Trigger {
             Self::Crossing(e) => Some(&e.probe),
         }
     }
-    fn unresolved(&self, count: u64) -> String {
+    fn unresolved(&self, count: u64, radians: bool) -> String {
         match self {
             Self::At(at) => format!("AT={at} outside the sampled range"),
             Self::Crossing(e) => {
@@ -224,8 +253,8 @@ impl Trigger {
                 };
                 format!(
                     "{} VAL={} {direction}={requested}{td} had {found}",
-                    e.probe.label(),
-                    e.level
+                    e.label(),
+                    e.threshold(radians)
                 )
             }
         }
@@ -241,6 +270,27 @@ struct Edge {
     to: f64,
 }
 impl Edge {
+    fn label(&self) -> String {
+        match &self.probe.probe {
+            // Control operands retain the complete expression.
+            Probe::Voltage(key) if key.contains('(') => key.clone(),
+            _ if self.probe.component == Component::Phase => {
+                self.probe.label().replacen('(', "p(", 1)
+            }
+            _ => self.probe.label(),
+        }
+    }
+
+    fn threshold(&self, radians: bool) -> String {
+        if self.probe.component != Component::Phase {
+            self.level.to_string()
+        } else if radians {
+            format!("{} rad", self.level.to_radians())
+        } else {
+            format!("{} deg", self.level)
+        }
+    }
+
     fn parse(
         parts: &[&str],
         probe: &impl Fn(&str) -> Result<Signal>,
@@ -329,22 +379,31 @@ impl Measure {
     // The short-arc interpolator works in degrees. Convert edge thresholds
     // on entry and phase-valued results before publishing scalar slots.
     pub(crate) fn phase_radians(&mut self) {
+        if self.analysis != "ac" || self.radians {
+            return;
+        }
+        self.radians = true;
         for edge in self.kind.edges_mut() {
             if edge.probe.component == Component::Phase {
                 edge.level = edge.level.to_degrees();
             }
         }
-        self.radians = match &self.kind {
-            Kind::Window(Reduction::MinAt | Reduction::MaxAt, ..) => false,
-            Kind::Find(..)
-            | Kind::FindWhen(..)
-            | Kind::Deriv(..)
-            | Kind::DerivWhen(..)
-            | Kind::Window(..) => {
-                self.signals()[0].is_some_and(|p| p.component == Component::Phase)
+    }
+
+    // A crossing can use a phase threshold and return a frequency.
+    fn result_radians(&self) -> bool {
+        self.radians
+            && match &self.kind {
+                Kind::Window(Reduction::MinAt | Reduction::MaxAt, ..) => false,
+                Kind::Find(..)
+                | Kind::FindWhen(..)
+                | Kind::Deriv(..)
+                | Kind::DerivWhen(..)
+                | Kind::Window(..) => {
+                    self.signals()[0].is_some_and(|p| p.component == Component::Phase)
+                }
+                _ => false,
             }
-            _ => false,
-        };
     }
 
     pub(crate) fn on_vectors(
@@ -467,6 +526,15 @@ impl Measure {
         F: Fn(&str, &str, &str) -> Result<f64>,
     {
         Self::parse_operands(s, bind, |s, analysis| {
+            if s.contains('@') {
+                if let Observable::Device { device, param } = Observable::parse(s)? {
+                    return Ok(Signal {
+                        probe: Probe::Device(format!("@{}[{param}]", branch(&device))),
+                        negative: None,
+                        component: Component::Real,
+                    });
+                }
+            }
             Signal::parse(s, analysis, &node, &branch)
         })
     }
@@ -673,6 +741,17 @@ impl Measure {
             radians: false,
         })
     }
+    // Dots can be part of a local measurement name. Qualify PARAM references
+    // while the actual instance path is still available.
+    pub(super) fn qualify(&mut self, path_to: impl Fn(&str) -> String) {
+        self.name = path_to(&self.name);
+        if let Kind::Param(_, names) = &mut self.kind {
+            for name in names {
+                *name = path_to(name);
+            }
+        }
+    }
+
     pub(super) fn bind_names(&mut self, deck: &crate::deck::LoadedDeck) -> Result<()> {
         match &mut self.kind {
             Kind::DerivWhen(p, _, _)
@@ -785,15 +864,48 @@ impl Measure {
     }
 
     pub fn start(&self, c: &Circuit) -> Result<Reading<'_>> {
-        let [p, q, r] = self.signals();
-        let resolve = |probe: Option<&Signal>| {
-            probe.map_or(Ok((GROUND, GROUND, Component::Real)), |p| p.resolve(c))
-        };
-        Ok(Reading {
-            nodes: [resolve(p)?, resolve(q)?, resolve(r)?],
+        self.bind(c, None)
+    }
+
+    fn bind(&self, c: &Circuit, deck: Option<&LoadedDeck>) -> Result<Reading<'_>> {
+        let mut reading = self.unbound();
+        for (i, signal) in self.signals().into_iter().enumerate() {
+            let Some(signal) = signal else { continue };
+            if let Some(deck) = deck {
+                if let Some(label) = signal.device_label(deck, c) {
+                    if self.analysis == "ac" {
+                        reading.nodes[i] = (raw::bind_ac(deck, c, &label)?, signal.component);
+                    } else if let Ok(bound) = raw::bind_static(deck, c, &label) {
+                        reading.nodes[i] = (bound, signal.component);
+                    } else {
+                        // MOS operating variables need the full accepted state.
+                        // Dense supply quadrature requires a branch or static law.
+                        if matches!(self.kind, Kind::Supply(_)) {
+                            return Err("supply measurements require a branch current".into());
+                        }
+                        let vars = reading.opvars.get_or_insert_with(Default::default);
+                        vars.signals.bind_label(deck, c, &label)?;
+                        vars.slots.push(i);
+                    }
+                    continue;
+                }
+            }
+            let (p, n, component) = signal.resolve(c)?;
+            reading.nodes[i] = (BoundSignal(p, n, SampleLaw::Difference), component);
+        }
+        Ok(reading)
+    }
+
+    fn unbound(&self) -> Reading<'_> {
+        Reading {
+            nodes: [(
+                BoundSignal(GROUND, GROUND, SampleLaw::Difference),
+                Component::Real,
+            ); 3],
+            opvars: None,
             prev_defined: [true; 2],
             accumulator: self.accumulator(),
-        })
+        }
     }
 
     pub(crate) fn accumulator(&self) -> Accumulator<'_> {
@@ -812,8 +924,16 @@ impl Measure {
         }
     }
 }
+
+#[derive(Default)]
+struct OperatingVariables {
+    signals: Signals,
+    slots: Vec<usize>,
+}
+
 pub struct Reading<'a> {
-    nodes: [(Node, Node, Component); 3],
+    nodes: [(BoundSignal, Component); 3],
+    opvars: Option<Box<OperatingVariables>>,
     prev_defined: [bool; 2],
     accumulator: Accumulator<'a>,
 }
@@ -963,27 +1083,33 @@ impl Reading<'_> {
 pub(super) struct Peaks<'a, 'm>(Vec<&'a mut Reading<'m>>);
 
 impl<'a, 'm> Peaks<'a, 'm> {
-    pub(super) fn start(readings: &'a mut [Reading<'m>], step: &DenseStep) -> Self {
+    pub(super) fn start(
+        readings: &'a mut [Reading<'m>],
+        step: &DenseStep,
+        c: &Circuit,
+    ) -> Result<Self> {
         let mut peaks = Self(
             readings
                 .iter_mut()
                 .filter(|r| r.needs_extrema(step))
                 .collect(),
         );
-        peaks.sample(step.start, &step.first);
-        peaks
+        peaks.sample(c, step.start, &step.first)?;
+        Ok(peaks)
     }
 
-    pub(super) fn sample(&mut self, time: f64, state: &[f64]) {
+    pub(super) fn sample(&mut self, c: &Circuit, time: f64, state: &[f64]) -> Result<()> {
         for reading in &mut self.0 {
-            reading.sample(time, |n| zams_solve::voltage(state, n));
+            reading.sample_at(c, time, state)?;
         }
+        Ok(())
     }
 
-    pub(super) fn finish(mut self, step: &DenseStep, sim: &zams_solve::Simulator) {
+    pub(super) fn finish(mut self, step: &DenseStep, sim: &zams_solve::Simulator) -> Result<()> {
         for (time, state) in accepted_samples(step, sim).skip(1) {
-            self.sample(time, state);
+            self.sample(&sim.circuit, time, state)?;
         }
+        Ok(())
     }
 }
 
@@ -1010,12 +1136,12 @@ fn sample_readings(
         if let Kind::Find(_, at) = reading.accumulator.spec.kind {
             if at >= reading.accumulator.spec.tran_start && step.start < at && at <= step.end {
                 if let Some(state) = crate::probe_core::pulse_reset_sample(sim, step, at)? {
-                    reading.sample(at, |n| zams_solve::voltage(&state, n));
+                    reading.sample_at(&sim.circuit, at, &state)?;
                     continue;
                 }
                 if !matches!(grid, Projection::Accepted) && at < step.end {
                     let state = project(at)?;
-                    reading.sample(at, |n| zams_solve::voltage(&state, n));
+                    reading.sample_at(&sim.circuit, at, &state)?;
                     continue;
                 }
             }
@@ -1023,17 +1149,16 @@ fn sample_readings(
             peaks = true;
             continue;
         }
-        reading.sample_step(step, sim, settled, jump);
+        reading.sample_step(step, sim, settled, jump)?;
     }
     if let Projection::Measurements(grid) = grid {
         if peaks {
-            let mut windows = Peaks::start(readings, step);
+            let mut windows = Peaks::start(readings, step, &sim.circuit)?;
             grid.interior(step, &sim.config, jumps, |time| {
                 let state = project(time)?;
-                windows.sample(time, &state);
-                Ok(())
+                windows.sample(&sim.circuit, time, &state)
             })?;
-            windows.finish(step, sim);
+            windows.finish(step, sim)?;
         }
     }
     Ok(())
@@ -1065,6 +1190,18 @@ pub(crate) fn sample_state(readings: &mut [Reading], at: f64, state: &[f64]) {
     }
 }
 
+pub(crate) fn sample_at(
+    readings: &mut [Reading],
+    c: &Circuit,
+    at: f64,
+    state: &[f64],
+) -> Result<()> {
+    for m in readings {
+        m.sample_at(c, at, state)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn ac_readings(
     point: &zams_solve::AcPoint,
     readings: &[Reading],
@@ -1081,7 +1218,7 @@ impl Reading<'_> {
     }
 
     pub(crate) fn probe_pairs(&self) -> impl Iterator<Item = [Node; 2]> + '_ {
-        self.nodes.iter().map(|&(p, n, _)| [p, n])
+        self.nodes.iter().map(|&(BoundSignal(p, n, _), _)| [p, n])
     }
 
     /// The bridge may commit only an interior portion of a speculative step.
@@ -1128,8 +1265,9 @@ impl Reading<'_> {
         let [first, stage, last] = [0., step.middle, 1.].map(|u| {
             self.accumulator.spec.project(
                 interpolate(step.start, step.end, u),
-                self.nodes
-                    .map(|(p, n, _)| dense_difference(step, (p, n), u)),
+                self.nodes.map(|(BoundSignal(p, n, law), _)| {
+                    law.value(dense_difference(step, (p, n), u))
+                }),
             )
         });
         std::array::from_fn(|i| Quadratic::through(first[i], stage[i], last[i], step.middle))
@@ -1168,8 +1306,14 @@ impl Reading<'_> {
         }
         let nodes = self.nodes;
         let spec = self.accumulator.spec;
-        let signals =
-            |u, t| spec.project(t, nodes.map(|(p, n, _)| dense_difference(step, (p, n), u)));
+        let signals = |u, t| {
+            spec.project(
+                t,
+                nodes.map(|(BoundSignal(p, n, law), _)| {
+                    law.value(dense_difference(step, (p, n), u))
+                }),
+            )
+        };
         if let Kind::Supply(s) = &self.accumulator.spec.kind {
             if let Some((dt, bounds)) = s.clip(t0, t1) {
                 self.dense_supply(s, step, dt, bounds.map(|f| interpolate(u0, u1, f)));
@@ -1243,9 +1387,10 @@ impl Reading<'_> {
     ) -> Result<()> {
         let mut values = [0.; 3];
         // Transient measurements use real-valued node and branch differences.
-        for (value, (p, n, _)) in values.iter_mut().zip(self.nodes) {
-            *value =
-                bridge.group_voltage_at(group, at, p)? - bridge.group_voltage_at(group, at, n)?;
+        for (value, (BoundSignal(p, n, law), _)) in values.iter_mut().zip(self.nodes) {
+            *value = law.value(
+                bridge.group_voltage_at(group, at, p)? - bridge.group_voltage_at(group, at, n)?,
+            );
         }
         let values = self.accumulator.spec.project(time, values);
         if matches!(self.accumulator.spec.kind, Kind::Supply(_)) {
@@ -1263,12 +1408,17 @@ impl Reading<'_> {
         sim: &zams_solve::Simulator,
         settled: &[f64],
         modulation_jump: bool,
-    ) {
+    ) -> Result<()> {
         if matches!(self.accumulator.spec.kind, Kind::Supply(_)) {
             self.sample_dense(step, [0., 1.], [step.start, step.end]);
-            return;
+            return Ok(());
         }
         if sim.config.method == zams_solve::Method::SpiceTrap
+            && self.opvars.is_none()
+            && matches!(
+                self.nodes[0].0,
+                BoundSignal(_, GROUND, SampleLaw::Difference)
+            )
             && matches!(&self.accumulator.spec.kind, Kind::Window(Reduction::Integ | Reduction::Avg, signal, ..)
                 if matches!(signal.probe, Probe::Current(_)))
         {
@@ -1287,17 +1437,17 @@ impl Reading<'_> {
             let left = if jumped { last } else { first };
             self.record(step.start, left);
             self.record(step.end, last);
-            return;
+            return Ok(());
         }
         for (time, state) in accepted_samples(step, sim) {
-            let mut values = self.values(time, |n| zams_solve::voltage(state, n));
+            let mut values = self.state_values(&sim.circuit, time, state)?;
             if modulation_jump
                 && time == step.end
                 && std::ptr::eq(state, &*step.last)
                 && self.accumulator.spec.is_derivative()
             {
                 if let Some(start) = self.accumulator.prev {
-                    let settled = (time, self.values(time, |n| sim.voltage(n)));
+                    let settled = (time, self.state_values(&sim.circuit, time, &sim.x)?);
                     snap_derivative_limit(start, &mut values, settled);
                 }
             }
@@ -1305,26 +1455,63 @@ impl Reading<'_> {
                 self.record(time, values);
             }
         }
+        Ok(())
     }
     pub fn sample(&mut self, t: f64, read: impl Fn(Node) -> f64) {
         self.record(t, self.values(t, read));
     }
-    pub(crate) fn sample_rebuilt(&mut self, c: &Circuit, t: f64, x: &[f64]) -> Result<()> {
-        self.nodes = self.accumulator.spec.start(c)?.nodes;
-        self.sample(t, |node| zams_solve::voltage(x, node));
+    pub(crate) fn sample_rebuilt(
+        &mut self,
+        deck: &LoadedDeck,
+        c: &Circuit,
+        t: f64,
+        x: &[f64],
+    ) -> Result<()> {
+        let bound = self.accumulator.spec.bind(c, Some(deck))?;
+        self.nodes = bound.nodes;
+        self.opvars = bound.opvars;
+        self.sample_at(c, t, x)
+    }
+
+    pub(crate) fn needs_circuit(&self) -> bool {
+        self.opvars.is_some()
+    }
+
+    fn sample_at(&mut self, c: &Circuit, t: f64, x: &[f64]) -> Result<()> {
+        self.record(t, self.state_values(c, t, x)?);
         Ok(())
     }
 
+    pub(crate) fn state_values(&self, c: &Circuit, t: f64, x: &[f64]) -> Result<[f64; 2]> {
+        let spec = self.accumulator.spec;
+        let mut inputs = self.nodes.map(|(signal, _)| signal.voltage(x));
+        if let Some(opvars) = &self.opvars {
+            let mut values = [0.; 3];
+            let time = if spec.analysis == "tran" { t } else { 0. };
+            opvars
+                .signals
+                .sample_at(c, x, time, &mut values[..opvars.slots.len()])
+                .map_err(|e| crate::front::located_at(spec.origin.as_ref(), e))?;
+            for (&slot, value) in opvars.slots.iter().zip(values) {
+                inputs[slot] = value;
+            }
+        }
+        Ok(spec.project(t, inputs))
+    }
+
     pub(crate) fn values(&self, t: f64, read: impl Fn(Node) -> f64) -> [f64; 2] {
-        self.accumulator
-            .spec
-            .project(t, self.nodes.map(|(p, n, _)| read(p) - read(n)))
+        self.accumulator.spec.project(
+            t,
+            self.nodes
+                .map(|(BoundSignal(p, n, law), _)| law.value(read(p) - read(n))),
+        )
     }
     pub fn ac_values(&self, read: impl Fn(Node) -> (f64, f64)) -> [Option<f64>; 2] {
-        [self.nodes[0], self.nodes[1]].map(|(p, n, c)| {
-            let (a, b) = read(p);
-            let (c1, d) = read(n);
-            let (re, im) = (a - c1, b - d);
+        [self.nodes[0], self.nodes[1]].map(|(signal, c)| {
+            let zams_solve::Complex64 { re, im } = signal.phasor(|node| {
+                let (re, im) = read(node);
+                zams_solve::Complex64 { re, im }
+            });
             Some(match c {
                 Component::Phase if !re.is_finite() || !im.is_finite() => f64::NAN,
                 Component::Real => re,
@@ -1749,7 +1936,13 @@ impl Accumulator<'_> {
             .is_none()
             .then(|| self.raw_value())
             .flatten()
-            .map(|x| if self.spec.radians { x.to_radians() } else { x })
+            .map(|x| {
+                if self.spec.result_radians() {
+                    x.to_radians()
+                } else {
+                    x
+                }
+            })
             .filter(|v| v.is_finite() || !self.spec.kind.is_derivative_or_integral());
         if let Some(slot) = &self.output {
             *slot.lock().ok()? = result.filter(|v| v.is_finite());
@@ -1770,13 +1963,9 @@ impl Accumulator<'_> {
             Kind::When(edge, rhs) => (
                 format!(
                     "WHEN {}={}",
-                    match &edge.probe.probe {
-                        // Control operands retain the complete expression.
-                        Probe::Voltage(key) if key.contains('(') => key.clone(),
-                        _ => edge.probe.label(),
-                    },
+                    edge.label(),
                     rhs.as_ref()
-                        .map_or_else(|| edge.level.to_string(), |r| r.text.clone())
+                        .map_or_else(|| edge.threshold(self.spec.radians), |r| r.text.clone())
                 ),
                 "did not reach the requested crossing",
             ),
@@ -1859,7 +2048,7 @@ impl Accumulator<'_> {
                 } else if let Kind::Delay(a, b) = &self.spec.kind {
                     for (i, (side, trigger)) in [("TRIG", a), ("TARG", b)].into_iter().enumerate() {
                         if self.edges[i].is_none() {
-                            let reason = trigger.unresolved(self.counts[i]);
+                            let reason = trigger.unresolved(self.counts[i], self.spec.radians);
                             message.push_str(&format!(" ({side} {reason})"));
                         }
                     }
@@ -1896,7 +2085,27 @@ pub(crate) fn graded_values<'a>(readings: &'a [Reading]) -> Vec<(&'a str, Option
 }
 
 pub fn start<'a>(specs: &'a [Measure], analysis: &str, c: &Circuit) -> Result<Vec<Reading<'a>>> {
-    start_readings(specs, analysis, Some(c))
+    start_readings(specs, analysis, |spec| spec.start(c))
+}
+
+pub(crate) fn start_deck<'a>(
+    deck: &'a LoadedDeck,
+    analysis: &str,
+    c: &Circuit,
+) -> Result<Vec<Reading<'a>>> {
+    start_selected(&deck.measures, deck, analysis, c)
+}
+
+pub(crate) fn start_selected<'a>(
+    specs: &'a [Measure],
+    deck: &LoadedDeck,
+    analysis: &str,
+    c: &Circuit,
+) -> Result<Vec<Reading<'a>>> {
+    start_readings(specs, analysis, |spec| {
+        spec.bind(c, Some(deck))
+            .map_err(|e| crate::front::located_at(spec.origin.as_ref(), e).into())
+    })
 }
 
 // Rebuilt DC points bind their signals on different circuits. Ordered
@@ -1905,7 +2114,7 @@ pub(crate) fn replay_dc<'a>(
     specs: &'a [Measure],
     samples: &[(f64, Vec<[f64; 2]>)],
 ) -> Result<Vec<Reading<'a>>> {
-    let mut readings = start_readings(specs, "dc", None)?;
+    let mut readings = start_readings(specs, "dc", |spec| Ok(spec.unbound()))?;
     for (at, values) in samples {
         if values.len() != readings.len() {
             return Err("DC measurement set changed during sweep".into());
@@ -1920,7 +2129,7 @@ pub(crate) fn replay_dc<'a>(
 fn start_readings<'a>(
     specs: &'a [Measure],
     analysis: &str,
-    circuit: Option<&Circuit>,
+    bind_probes: impl Fn(&'a Measure) -> Result<Reading<'a>>,
 ) -> Result<Vec<Reading<'a>>> {
     let mut readings: Vec<Reading<'a>> = Vec::new();
     // Index prior declarations only. This rejects cycles without walking
@@ -1930,20 +2139,10 @@ fn start_readings<'a>(
         s.analysis == analysis && matches!(&s.kind, Kind::Param(_, names) if !names.is_empty())
     });
     for spec in specs.iter().filter(|s| s.analysis == analysis) {
-        let mut reading = match circuit {
-            Some(c) => spec.start(c)?,
-            None => Reading {
-                nodes: [(GROUND, GROUND, Component::Real); 3],
-                prev_defined: [true; 2],
-                accumulator: spec.accumulator(),
-            },
-        };
+        let mut reading = bind_probes(spec)?;
         if let Kind::Param(_, names) = &spec.kind {
-            let scope = spec.name.rsplit_once('.').map(|(scope, _)| scope);
-            for name in names {
-                let scoped = scope.map(|s| format!("{s}.{name}"));
-                let key = scoped.as_deref().unwrap_or(name);
-                let &index = prior.get(key).ok_or_else(|| {
+            for key in names {
+                let &index = prior.get(key.as_str()).ok_or_else(|| {
                     format!(
                         "measurement {} PARAM requires an earlier {analysis} measurement {key}",
                         spec.name

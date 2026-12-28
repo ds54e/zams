@@ -170,6 +170,7 @@ impl Plan {
                 Exit::Ok
             },
         );
+        check.binding = limit.is_some();
         check.unit = Some(unit);
         check.t_s = at;
         check.value = value;
@@ -462,11 +463,12 @@ pub(super) fn run(path: &Path, args: &[String]) -> Result<ExitCode> {
         if !outcome::json() {
             writeln!(
                 outcome::stdout(),
-                "{} {} {} {}",
+                "{} {} {} {}{}",
                 check.exit.status(true),
                 check.name,
                 crate::json_number(check.value),
-                check.unit.unwrap_or("")
+                check.unit.unwrap_or(""),
+                if check.binding { "" } else { " (report only)" }
             )?;
         }
         outcome::check(check);

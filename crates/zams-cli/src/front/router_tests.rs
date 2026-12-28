@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "pdk_mismatch_audit.rs"]
+mod pdk_mismatch_audit;
+
 fn cards(src: &str) -> Cards {
     Cards {
         lines: src
@@ -791,6 +794,32 @@ X1 a cell
     assert!(reference
         .iter()
         .any(|l| l.text.starts_with("m1 ") && l.text.contains(" l=2e0")));
+}
+
+#[test]
+fn routed_bipolar_aliases_follow_each_call_and_exclude_literal_n_cards() -> Result<()> {
+    let cards = cards(
+        ".model vb npn level=9
+.subckt cell c b
+Q1 c b 0 0 vb
+.ends
+X1 c b cell
+X2 c b cell
+Q2 c b 0 0 vb
+NQ3 c b 0 0 vb",
+    );
+    let router = Template::new(&cards, 0)?
+        .elaborate(0, &mut BTreeSet::new())?
+        .5;
+    assert_eq!(
+        router.bipolar_aliases,
+        BTreeMap::from([
+            ("q2".into(), "nq2".into()),
+            ("x1.q1".into(), "x1.nq1".into()),
+            ("x2.q1".into(), "x2.nq1".into()),
+        ])
+    );
+    Ok(())
 }
 
 #[test]

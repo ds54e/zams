@@ -1,13 +1,24 @@
 //! Select analyses from the bound point, after include, hierarchy and sweep
 //! expansion. Compat enumerates declared analyses or one explicit CLI mode.
 use crate::{
-    devices::{Extra, LocatedExtra},
+    devices::{Control, Extra, LocatedExtra},
     expr::scalar,
     rf, Result,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use zams_api::support::{support, Element, Kind};
-use zams_solve::{Source, SourceLine, SpiceDeck};
+use zams_solve::{Source, SourceLine, SpiceDeck, SpiceElement};
+
+fn lossy_ltra(deck: &SpiceDeck, line: &SpiceElement) -> bool {
+    let Some(card) = line.args.first().and_then(|name| deck.models.get(name)) else {
+        return false;
+    };
+    card.model_type == "ltra"
+        && card
+            .numeric
+            .iter()
+            .any(|(key, value)| matches!(key.as_str(), "r" | "g" | "rs" | "gd") && *value != 0.)
+}
 
 impl super::DeckPlan<'_> {
     pub(super) fn check_support(
@@ -158,22 +169,29 @@ impl super::DeckPlan<'_> {
                     check(Kind::Pwl, name, origin)
                 }
             };
-            let unsupported_line = |kind| {
+            let check_line = |kind| {
                 matches!(
                     (analysis, kind),
-                    ("pz", 't' | 'o') | ("sens" | "pss" | "pac", 't')
+                    ("pz", 't' | 'o') | ("sens" | "pss" | "pac", 't') | ("trannoise", 'o')
                 )
             };
-            // Forced PAC automatically selects event shooting on a transient
-            // mesh. Keep refusing switches for HB and decks without a mesh.
-            let events = (analysis == "pac" && forced && !hb && deck.tran.is_some())
-                || (analysis == "pss"
-                    && (flags.contains_key("--poincare")
-                        || flags.contains_key("--power-breakdown")));
+            let ac_sens = analysis == "sens"
+                && (deck.sens.as_ref().is_some_and(|s| s.sweep.is_some())
+                    || flags.contains_key("--start"));
+            // Batch periodic cards use HB, which supports delayed sources.
+            let check_delay =
+                matches!(analysis, "pz" | "sens") || (self.transient && forced && !hb);
+            // PAC switches to event shooting only if a discrete contact is
+            // present. A smooth switch alone does not trigger that path.
+            let auto_events = analysis == "pac" && forced && !hb && deck.tran.is_some();
+            let events = matches!(analysis, "pss" | "pac" | "pnoise")
+                && (flags.contains_key("--poincare") || flags.contains_key("--power-breakdown"));
             let check_switches =
                 matches!(analysis, "hb" | "hbmatch" | "pss" | "pac" | "pnoise") && !events;
-            if analysis == "pz" {
-                for line in &rf.lines {
+            let mut first_switch = None;
+            let mut discrete = false;
+            for line in &rf.lines {
+                if analysis == "pz" || (analysis == "trannoise" && line.lossy()) {
                     check(Kind::TransmissionLine, &line.name, line.origin.as_ref())?;
                 }
             }
@@ -181,9 +199,13 @@ impl super::DeckPlan<'_> {
                 || hb
                 || shooting.is_some()
                 || check_switches
-                || deck
-                    .element_kinds()
-                    .any(|k| k == 'q' || (k == 'm' && analysis == "pnoise") || unsupported_line(k))
+                || deck.element_kinds().any(|k| {
+                    k == 'q'
+                        || (k == 'm' && analysis == "pnoise")
+                        || (k == 'j' && ac_sens)
+                        || (k == 'd' && analysis == "sens")
+                        || check_line(k)
+                })
             {
                 for e in deck.elements() {
                     if matches!(e.kind, 'q' | 'm') {
@@ -202,19 +224,23 @@ impl super::DeckPlan<'_> {
                             }
                         }
                     }
-                    if unsupported_line(e.kind) {
+                    if e.kind == 'j' && ac_sens {
+                        check(Kind::Jfet, &e.name, e.location.as_ref())?;
+                    }
+                    if e.kind == 'd' && analysis == "sens" && deck.uses_foundry_diode(e)? {
+                        check(Kind::FoundryDiode, &e.name, e.location.as_ref())?;
+                    }
+                    if check_line(e.kind) && (analysis != "trannoise" || lossy_ltra(deck, e)) {
                         check(Kind::TransmissionLine, &e.name, e.location.as_ref())?;
                     }
-                    // Negative hysteresis lowers to a smooth conductance.
-                    if check_switches
-                        && e.kind == 's'
-                        && deck
+                    if check_switches && e.kind == 's' {
+                        let smooth = deck
                             .switch_model(e)?
                             .numeric
                             .iter()
-                            .any(|(k, v)| k == "vh" && *v >= 0.)
-                    {
-                        check(Kind::DiscreteSwitch, &e.name, e.location.as_ref())?;
+                            .any(|(k, v)| k == "vh" && *v < 0.);
+                        discrete |= !smooth;
+                        first_switch.get_or_insert((smooth, &e.name, e.location.as_ref()));
                     }
                     if !event_uic && e.kind == 'l' && voltages.contains(&winding[&e.name]) {
                         check(Kind::VoltageLoop, &e.name, e.location.as_ref())?;
@@ -230,8 +256,19 @@ impl super::DeckPlan<'_> {
                 match device {
                     Extra::CurrentSwitch {
                         name, hysteresis, ..
-                    } if matches!(analysis, "hb" | "hbmatch") && *hysteresis >= 0. => {
-                        check(Kind::DiscreteSwitch, name, site.as_ref())?
+                    } if check_switches => {
+                        discrete |= *hysteresis >= 0.;
+                        first_switch.get_or_insert((*hysteresis < 0., name, site.as_ref()));
+                    }
+                    Extra::Linear {
+                        name,
+                        control: Control::Voltage { td: Some(td), .. },
+                        ..
+                    }
+                    | Extra::Behavior {
+                        name, td: Some(td), ..
+                    } if check_delay && *td > 0. => {
+                        check(Kind::TransportDelay, name, site.as_ref())?
                     }
                     Extra::Laplace { name, .. } => check(Kind::Laplace, name, site.as_ref())?,
                     Extra::Mutual(name, a, b, k)
@@ -254,6 +291,15 @@ impl super::DeckPlan<'_> {
                     )?,
                     _ => (),
                 }
+            }
+            if let Some((smooth, name, site)) = first_switch.filter(|_| !(auto_events && discrete))
+            {
+                let kind = if smooth {
+                    Kind::SmoothSwitch
+                } else {
+                    Kind::DiscreteSwitch
+                };
+                check(kind, name, site)?;
             }
         }
         Ok(())

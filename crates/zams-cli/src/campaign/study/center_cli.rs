@@ -8,7 +8,7 @@ use super::*;
 use crate::outcome::{self, Check, Exit};
 use zams_cli::campaign::center::{
     Budget, CenterFreeze, CenterOracle, CenterReport, CenterSurface, Evaluation, Failure,
-    TrustRegionStepper,
+    PlanError, TrustRegionStepper,
 };
 
 struct Plan {
@@ -191,11 +191,102 @@ fn read_plan(input: &Path) -> Result<Plan> {
     parse(&src)
 }
 
-fn failure(e: Failure) -> Result<Check> {
-    let (code, reason) = e.status();
+// Private scalar invocation for the library stepper. Keep each corner in
+// its own process, including assertion checks and the model cache.
+pub(super) fn measure_point(args: &[String]) -> Result<ExitCode> {
+    let flags = crate::parse_flags(
+        args.iter().cloned(),
+        &[
+            "--netlist",
+            "--analysis",
+            "--probe",
+            "--set",
+            "--temp",
+            "--param-seed",
+            "--original",
+            "--axes",
+        ],
+    )?
+    .ok_or(HELP)?;
+    let analysis = flags
+        .get("--analysis")
+        .ok_or("missing --analysis")?
+        .as_str();
+    let kind = match analysis {
+        "op" | "dc" => "dc",
+        "ac" | "tran" => analysis,
+        _ => return Err("expected op, dc, ac or tran".into()),
+    };
+    let path = Path::new(flags.get("--netlist").ok_or("missing --netlist")?);
+    outcome::phase(Exit::Input);
+    if let Some(original) = flags.get("--original") {
+        let (cards, _) = crate::deck::load_inputs(Path::new(original), &flags, false, Some(kind))?;
+        let seed = flags
+            .get("--param-seed")
+            .ok_or("missing --param-seed")?
+            .parse()?;
+        let template = crate::front::Template::new(&cards, seed)?;
+        let (base, ..) = template.elaborate(0, &mut BTreeSet::new())?;
+        for axis in flags.get("--axes").ok_or("missing --axes")?.split(',') {
+            if !base.parameters.contains_key(&axis.to_ascii_lowercase()) {
+                return Err(format!("unknown design parameter {axis:?}").into());
+            }
+        }
+    }
+    let (mut cards, rc) = crate::deck::load_inputs(path, &flags, false, Some(kind))?;
+    cards.scalar_dc = analysis == "dc";
+    let plan = DeckPlan::new(&cards, &flags, rc)?;
+    if plan.template.scalar_points()?.as_slice() != [0] {
+        return Err("centering requires one deck point per corner".into());
+    }
+    // Use the ordinary analysis point. This leaves Spectre statistics
+    // inactive and retains the plan seed for explicit SPICE expressions.
+    let mut deck = plan.point(0, &plan.models)?;
+    let mut request = ScalarRequest::new(analysis, &deck, &flags)?;
+    crate::soa::check_assertions(&deck, crate::soa::Scope::Campaign)?;
+    if analysis == "dc" {
+        request.dc_grid(&plan, 0, &[])?;
+        deck.set_dc_start()?;
+    }
+    let circuit = deck.circuit()?;
+    circuit.set_osdi_workers(1);
+    let bound = request.bind(&deck, &circuit)?;
+    outcome::phase(Exit::Exec);
+    // The scalar runner otherwise resamples statistics on rebuilt DC rows.
+    let nominal = crate::front::DrawLedger::default();
+    let statistics =
+        cards.statistics.is_some() || cards.spectre.iter().any(|t| t.statistics.is_some());
+    let draw = statistics.then_some(TrialOverride::Latent(&nominal));
+    let values = request.solve(&deck, circuit, bound, 0, draw, &mut None)?;
+    let labels = request.labels(&deck);
+    if labels.len() != values.len() {
+        return Err("unexpected center scalar count".into());
+    }
+    let fields = labels
+        .iter()
+        .zip(values)
+        .map(|(key, value)| format!("{}:{}", quoted(key), crate::json_number(value)))
+        .collect::<Vec<_>>();
+    writeln!(outcome::stdout(), "{{{}}}", fields.join(","))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn failure(e: PlanError) -> Result<Check> {
+    let (code, reason) = e.failure.status();
     let exit = Exit::from_code(Some(code.into()));
     if !matches!(exit, Exit::Fail | Exit::Inconclusive) {
-        return Err(exit.error(format!("study center: {reason}")));
+        let message = if e.detail.is_empty() {
+            format!("study center: {reason}")
+        } else {
+            format!("study center: {reason}: {}", e.detail)
+        };
+        return Err(exit.error(message));
+    }
+    if !e.detail.is_empty() {
+        outcome::report().diagnostic(reason, "error", &e.detail);
+        if !outcome::json() {
+            eprintln!("study center: {}", e.detail);
+        }
     }
     let mut c = Check::new("center.final_beta", "center", exit);
     c.reason = Some(reason.into());
@@ -237,7 +328,7 @@ pub(super) fn run(input: &Path, flags: &Flags) -> Result<ExitCode> {
             .contains_key("--adjoint")
             .then_some(&crate::analysis::sens::design::netlist::DesignAdjoint),
     };
-    let check = match stepper.run_plan(&mut Surrogate { plan: &plan }, Some(deck)) {
+    let check = match stepper.run_plan_detailed(&mut Surrogate { plan: &plan }, Some(deck)) {
         Ok(report) => {
             if let Some((out, dest)) = output {
                 let mut bytes = Vec::new();

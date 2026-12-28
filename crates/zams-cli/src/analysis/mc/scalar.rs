@@ -192,7 +192,7 @@ impl<'a> ScalarRequest<'a> {
         let nodes = deck.resolve_probes(&self.probes, c)?;
         Ok((
             nodes,
-            crate::measure::start(&deck.measures, Self::measurement_analysis(self.analysis), c)?,
+            crate::measure::start_deck(deck, Self::measurement_analysis(self.analysis), c)?,
         ))
     }
 
@@ -213,7 +213,7 @@ impl<'a> ScalarRequest<'a> {
         crate::sim::noise::seed_trial(&mut config, run);
         fidelity.configure_steps(&mut config);
         let mut sim = crate::sim::start_transient(deck, c, config, &resistances)?;
-        crate::measure::sample_state(measures, sim.time, &sim.x);
+        crate::measure::sample_at(measures, &sim.circuit, sim.time, &sim.x)?;
         let jumps = crate::sim::prepare_transient(&mut sim, deck, &resistances)?;
         let start = counters
             .as_ref()
@@ -298,7 +298,7 @@ impl<'a> ScalarRequest<'a> {
                 let x = history.solve(point, c, bias, counters)?;
                 let at = point.coordinates[*axis];
                 for m in &mut measures {
-                    m.sample_rebuilt(c, at, &x)?;
+                    m.sample_rebuilt(point, c, at, &x)?;
                 }
                 for (v, &node) in probes.iter_mut().zip(nodes) {
                     *v = Some(voltage(&x, node));
@@ -358,7 +358,7 @@ impl<'a> ScalarRequest<'a> {
                     deck.check_swept_bias(&c, &x)?;
                     prev_bias = source.map(|(_, bias)| bias);
                     if let Some(value) = coordinate {
-                        crate::measure::sample_state(&mut measures, value, &x);
+                        crate::measure::sample_at(&mut measures, &c, value, &x)?;
                         for (v, &n) in probes.iter_mut().zip(&nodes) {
                             *v = Some(voltage(&x, n));
                         }

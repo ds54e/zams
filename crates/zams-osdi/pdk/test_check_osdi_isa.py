@@ -86,24 +86,51 @@ class BinaryTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux" and platform.machine() == "x86_64", "x86-64 ELF")
 class LinkedBinaryTests(unittest.TestCase):
-    def verify(self, code, *options, error=None):
+    def verify(self, code, *options, error=None, baseline="x86-64-v2", model=False):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "probe"
             source = ".text\n.global _start\n_start:\n" + code + "\nret\n"
             subprocess.run(["cc", "-nostdlib", "-x", "assembler", "-", "-o", path],
                            input=source, text=True, check=True)
-            result = subprocess.run([sys.executable, checker.__file__, "--binary", path,
-                                     "--baseline", "x86-64-v2", *options],
+            mode = ["--bsim4" if model else "--binary", path]
+            result = subprocess.run([sys.executable, checker.__file__, *mode,
+                                     "--baseline", baseline, *options],
                                     text=True, capture_output=True)
             if error is None:
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("PASS", result.stdout)
+                if not model:
+                    self.assertIn("PASS", result.stdout)
             else:
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(error, result.stderr)
 
     def test_baseline_and_immediate_bytes(self):
         self.verify("mov $0xd562c5c4,%eax\npopcnt %eax,%eax\nrep bsf %ecx,%eax")
+
+    def test_strict_model_baselines(self):
+        common = "mov $0xd562c5c4,%eax\npopcnt %eax,%eax\ncrc32 %ecx,%eax"
+        self.verify(common, model=True)
+        extensions = ["vpaddd %ymm0,%ymm1,%ymm2", "vzeroupper", "vcvtph2ps %xmm1,%ymm0",
+                      "andn %eax,%ecx,%edx", "pdep %eax,%ecx,%edx", "movbe (%rcx),%eax",
+                      "lzcnt %ecx,%eax", "tzcnt %ecx,%eax", "xsave (%rax)"]
+        for model in (False, True):
+            self.verify("\n".join([common, *extensions]), baseline="x86-64-v3", model=model)
+        for op in extensions:
+            with self.subTest(op=op):
+                self.verify("nop\nax_channel_avx2: " + op, model=True, error="outside x86-64-v2 in ax_channel_avx2")
+
+    def test_v3_forbids_fma_evex_masks_and_other_extensions(self):
+        for op in ("vfmadd132pd %ymm0,%ymm1,%ymm2", "vfnmsub231sd %xmm0,%xmm1,%xmm2",
+                   "vfmaddsub213pd %ymm0,%ymm1,%ymm2", "vaddpd %zmm0,%zmm1,%zmm2",
+                   "{evex} vaddpd %xmm0,%xmm1,%xmm2", "kmovw %k0,%k1",
+                   "vaesenc %xmm0,%xmm1,%xmm2", "sha256rnds2 %xmm0,%xmm1,%xmm2",
+                   "adcx %ecx,%eax", "rdrand %eax", "clwb (%rax)", "xsaveopt (%rax)"):
+            for model in (False, True):
+                with self.subTest(op=op, model=model):
+                    self.verify("nop\nax_channel_avx512: " + op, baseline="x86-64-v3",
+                                model=model, error="outside x86-64-v3 in ax_channel_avx512")
+        self.verify("vzeroupper", "--allow-symbol", "_start", baseline="x86-64-v3",
+                    error="--allow-symbol requires")
 
     def test_reject_legacy_extensions(self):
         for op in ("lzcnt %ecx,%eax", "movbe (%rcx),%eax", "adcx %ecx,%eax", "adox %ecx,%eax",

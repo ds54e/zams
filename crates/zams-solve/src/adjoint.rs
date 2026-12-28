@@ -1004,6 +1004,16 @@ impl AdjointTape {
         self.biases.iter().map(|b| (b.t, b.x.as_ref()))
     }
 
+    /// Inspect one recorded factor in [Self::samples] order. Index zero
+    /// selects the optional startup DC factor. No replay or scratch is needed.
+    pub fn factor_plan(&self, sample: usize) -> Option<crate::sparse_lu::LuPlanMetadata> {
+        if sample == 0 {
+            self.initial_dc.as_ref()?.lu.plan_metadata()
+        } else {
+            self.stages.get(sample - 1)?.lu.plan_metadata()
+        }
+    }
+
     fn half_step(&self, i: usize, parent: usize, alpha: f64, flow: f64) -> HalfStep<'_> {
         let (_, x, tral) = &self.dense[i];
         HalfStep {

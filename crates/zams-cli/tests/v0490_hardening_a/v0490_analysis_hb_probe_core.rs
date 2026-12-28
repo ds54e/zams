@@ -554,6 +554,132 @@ fn hb_imd3_two_tone_diode_matches_beat_dft_and_cubic_slope() {
 }
 
 #[test]
+fn hb_summary_keeps_doubler_and_regular_sweep_points() {
+    let deck = Deck::new(
+        "Frequency doubler
+.param k=0
+.step param k list 1 0
+V1 in 0 SIN(0 1 1meg)
+Ri in 0 1k
+B1 out 0 V=v(in)^2+k*v(in)
+Ro out 0 1k
+.hb 1meg 5
+.end",
+    );
+    let (csv, table) = deck.parity(&["--probe", "v(out)", "--report", "summary"]);
+    assert_eq!(table["rows"].array().len(), 2);
+    assert!((field(&table, 0, "thd_percent").number() - 50.).abs() < 1e-10);
+    assert!((field(&table, 1, "dc").number() - 0.5).abs() < 1e-12);
+    assert!(field(&table, 1, "amplitude").number().abs() < 1e-12);
+    for column in ["thd_percent", "hd2_dbc", "hd3_dbc"] {
+        assert!(matches!(field(&table, 1, column), Json::Null));
+    }
+    assert!(csv.lines().nth(2).unwrap().ends_with(",,,"));
+}
+
+#[test]
+fn rf_nf_omits_model_flicker_but_keeps_white_noise() {
+    let mixer = "Diode mixer
+Vlo lo 0 SIN(0.3 0.5 1g)
+Rlo lo a 50
+P1 rf 0 port=1 z0=50
+Crf rf a 100p
+D1 a o q
+.model q d(is=1e-14)
+P2 o 0 port=2 z0=300
+Co o 0 2p
+.hb 1g 25
+.end";
+    let args = [
+        "rf",
+        "--nf",
+        "--engine",
+        "hb",
+        "--ref-sideband",
+        "1",
+        "--frequency",
+        "50meg",
+        "--format",
+        "json",
+    ];
+    let (reference, _) = Deck::new(mixer).run(&args, "1", 0);
+    let deck = Deck::new(&mixer.replace("is=1e-14", "is=1e-14 kf=1e-16"));
+    let (result, warning) = deck.run(&args, "1", 0);
+    assert!(
+        warning.contains("white-only") && !warning.contains("--flicker"),
+        "{warning}"
+    );
+    let (reference, result) = (json::parse(&reference), json::parse(&result));
+    assert_eq!(result["rows"].array().len(), 2);
+    for i in 0..2 {
+        for column in ["output_psd", "half_band_psd", "reference_psd", "nf_db"] {
+            let expected = field(&reference, i, column).number();
+            let actual = field(&result, i, column).number();
+            assert!(
+                (actual / expected - 1.).abs() < 1e-10,
+                "{column} {actual} vs {expected}"
+            );
+        }
+    }
+    let (_, err) = deck.run(&[&args[..], &["--top-k", "1"]].concat(), "1", 3);
+    assert!(err.contains("ranking"), "{err}");
+    let explicit =
+        Deck::new(&mixer.replace(".end", ".hbnoise v(o) lin 2 50meg 51meg flicker=yes\n.end"));
+    let (_, err) = explicit.run(&args, "1", 3);
+    assert!(
+        err.contains("flicker") && err.contains("noise figure"),
+        "{err}"
+    );
+}
+
+#[test]
+fn rf_load_pull_with_storage_uses_a_broadband_termination() {
+    let deck = Deck::new(
+        "Unilateral amplifier
+P1 in 0 port=1 z0=50
+P2 out 0 port=2 z0=50
+G1 out 0 in 0 40m
+R2 out 0 150
+C2 out 0 0.1p
+.end",
+    );
+    let (help, _) = deck.run(&["rf", "--help"], "1", 0);
+    assert!(help.contains("broadband") && help.contains("--harmonic-loads '2:0.4;3:0.4'"));
+    let base = [
+        "rf",
+        "--engine",
+        "hb",
+        "--fund",
+        "1meg",
+        "--pin-dbm",
+        "0",
+        "--harmonics",
+    ];
+    let sweep = ["--load-pull", "0;0.4;-0.4"];
+    let rejected = deck.report(&[&base[..], &["3"], &sweep].concat(), 5);
+    assert_eq!(
+        rejected["summary"]["reason_code"].string(),
+        "StabilityUndecidable"
+    );
+    assert_eq!(rejected["total_rows"].number(), 0.);
+    let run = |order, loads: &[&str]| {
+        let args = [&base[..], &[order], loads, &["--format", "json"]].concat();
+        json::parse(&deck.run(&args, "1", 0).0)
+    };
+    // The 0.1 pF shunt changes the resistive powers by less than 1e-8 relative.
+    let linear = run("1", &sweep);
+    for (i, mw) in [9., 11.8125, 5.25].into_iter().enumerate() {
+        let power = field(&linear, i, "p_out_w").number();
+        assert!((power * 1000. / mw - 1.).abs() < 1e-8, "{power}");
+    }
+    let flat = run(
+        "3",
+        &["--load-pull", "0.4", "--harmonic-loads", "2:0.4;3:0.4"],
+    );
+    assert!((field(&flat, 0, "p_out_w").number() / 0.0118125 - 1.).abs() < 1e-8);
+}
+
+#[test]
 fn rf_ip3_summary_keeps_its_original_json_units() {
     let d = Deck::new(include_str!("../sp/cubic.sp"));
     let base = ["rf", "--engine", "hb", "--rs", "40", "--rl", "80"];

@@ -152,9 +152,9 @@ fn limiter_trace(lib: &Arc<OsdiLibrary>) -> Result<Vec<u64>> {
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-fn check_x86_isa(path: &std::path::Path, portable: bool) {
-    // Both builds ship the two kernels. Only the portable build restricts
-    // vector instructions to those symbols, including packed exp and log.
+fn check_x86_isa(path: &std::path::Path, march: &str) {
+    // Only the original archive build ships both dispatched kernels.
+    let portable = march == "x86-64";
     let dump = std::process::Command::new("objdump")
         .args(["-d", "-w"])
         .arg(path)
@@ -199,7 +199,7 @@ fn check_x86_isa(path: &std::path::Path, portable: bool) {
         );
         assert!(!insn.contains("vfm") && !insn.contains("vfnm"), "{line}");
     }
-    assert!(vex && evex);
+    assert_eq!((vex, evex), (march != "x86-64-v2", portable), "{march}");
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -228,16 +228,24 @@ fn bsim4_ecl_baseline_vs_v3_zero_ulp() -> Result<()> {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
-        check_x86_isa(&dest, march == "x86-64");
+        check_x86_isa(&dest, march);
         // SAFETY: both objects are built locally from the pinned Berkeley inputs.
         unsafe { OsdiLibrary::load(dest) }
     };
     let baseline = build("x86-64")?;
+    check_x86_isa(&path, "x86-64-v2");
+    let fast = path.with_extension("x86-64-v3.osdi");
+    check_x86_isa(&fast, "x86-64-v3");
     if detect.stdout == b"x86-64\n" {
         return Ok(());
     }
     assert_eq!(detect.stdout, b"x86-64-v3\n");
     let v3 = build("x86-64-v3")?;
+    assert_eq!(
+        OsdiLibrary::file_sha256(&path).unwrap(),
+        v3.sha256().unwrap()
+    );
+    assert_eq!(load_berkeley()?.unwrap().sha256(), v3.sha256());
     for gate in [0.9, 1., 1.28] {
         assert_eq!(measurements(&baseline, gate)?, measurements(&v3, gate)?);
     }
@@ -251,20 +259,13 @@ fn bsim4_ecl_o2_and_null_limiters_zero_ulp() -> Result<()> {
         return Ok(());
     };
     let reference = path.with_file_name("reference.osdi");
-    let build = berkeley::python()
-        .args([
-            "-B",
-            "-c",
-            r#"
-import sys, tempfile
-from pathlib import Path
-sys.path.insert(0, 'pdk')
-from prepare_bsim4_ecl import build
-root, dest = map(Path, sys.argv[1:])
-with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
-    build(root, dest, Path(tmp), optimize=("-O2",))
-"#,
-        ])
+    let mut command = berkeley::python();
+    command.args(["-B", "pdk/prepare_bsim4_ecl.py"]);
+    // Keep the oracle a single image so the direct limiter edits below
+    // address the same mapping as the OSDI loader.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    command.args(["--march", "x86-64-v2"]);
+    let build = command
         .arg(osdi_dir::osdi_dir())
         .arg(&reference)
         .output()

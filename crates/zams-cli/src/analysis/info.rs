@@ -125,8 +125,11 @@ fn rows(
             let family = op::ModelFamily::classify(info.name);
             let caps = || c.osdi_caps(i, x).map_err(|err| format!("{path}: {err}"));
             if family == op::ModelFamily::Vbic13 {
-                let [gm, gds, bc, be, ce] =
+                let [gm, go, bc, be, ce] =
                     c.info_opvars(i, x, ["gm", "go", "vbc", "vbe", "vce"])?;
+                // VBIC differentiates with respect to Vbc. At fixed Vbe,
+                // Vbc = Vbe - Vce, so the output conductance is -go.
+                let gds = go.map(|v| -v);
                 (
                     "vbic",
                     be.zip(bc).map(|(be, bc)| bjt_region(be, -bc)),

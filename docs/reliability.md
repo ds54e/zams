@@ -133,7 +133,9 @@ history or a time-dependent drive.
 
 ## Dynamic limits and aging
 
-Use `.assert v(g,s) 1.2` for an absolute limit, `.assert v(g,s) max=1.2` for a signed ceiling or `.assert v(g,s) min=-0.3` for a signed floor. `sim --soa` reports the resolved peak, time and verdict. Mandatory assertions exit nonzero on excess or unknown time resolution, including when a command-line probe overrides advisory `.soa` cards. This applies to each transient MC trial and to netlist runs with `wave four`, `wave fft`, `mismatch tran` and transient `sens` without `--design`. Transient `sens --design` skips `.assert` and warns on stderr. Run `sim --soa` separately to enforce limits.
+Use `.assert v(g,s) 1.2` for an absolute limit, `.assert v(g,s) max=1.2` for a signed ceiling or `.assert v(g,s) min=-0.3` for a signed floor. `sim --soa` reports the resolved peak, time and verdict. Mandatory assertions exit nonzero on excess or unknown time resolution, including when a command-line probe overrides advisory `.soa` cards. This applies to each transient MC trial and to netlist runs with `wave four`, `wave fft`, `mismatch tran` and transient `sens` with or without `--design`.
+
+For [design sensitivities](sensitivity.md#design-sensitivities), the requested design point must satisfy all `.assert` and `.biaschk` cards. A violated assertion gives exit 1 even when `sens --design` prints results on stdout.
 
 `.assert` and `.biaschk` require a `.tran` analysis. A direct run evaluates
 these limits on the transient even when the deck also requests `.op`, `.dc`,

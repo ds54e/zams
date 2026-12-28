@@ -624,6 +624,13 @@ fn bulk_checks(parts: &[Part], t: f64, read: impl Fn(&str) -> Option<f64>, out: 
         }
     }
 }
+
+// A dependent behavioral current can supply a DC path, but its
+// incremental conductance is unknown to the connectivity checks.
+fn uncertain_current(p: &Part) -> bool {
+    p.kind == 'b' && p.law.is_some_and(|e| !e.independent(true))
+}
+
 fn static_checks<'a>(
     parts: &[Part<'a>],
     c: &Circuit,
@@ -646,6 +653,7 @@ fn static_checks<'a>(
         }
         match p.kind {
             'v' | 'r' | 'l' | 'd' | 's' | 'w' | 'e' | 'h' => link(&mut graph, p.pins[0], p.pins[1]),
+            'g' if p.value.is_some_and(|g| g > 0.) => link(&mut graph, p.pins[0], p.pins[1]),
             'j' if p.pins.len() == 3 => link(&mut graph, p.pins[0], p.pins[2]),
             'm' if p.pins.len() >= 4 => {
                 link(&mut graph, p.pins[0], p.pins[2]);
@@ -665,16 +673,17 @@ fn static_checks<'a>(
         }
     }
     let grounded = reach(&graph, ["0"]);
-    // A current law sensing its own output can act as a conductance.
-    // The static topology cannot certify its incremental slope.
-    let uncertain = reach(
-        &graph,
-        parts
-            .iter()
-            .filter(|p| p.kind == 'b' && p.law.as_ref().is_some_and(|e| !e.independent(true)))
-            .flat_map(|p| p.pins.iter().copied())
-            .filter(|n| !grounded.contains(n)),
-    );
+    // Keep the law's identity even when a passive net separates it from the gate.
+    let mut uncertain = BTreeMap::new();
+    for p in parts.iter().filter(|p| uncertain_current(p)) {
+        for &pin in &p.pins {
+            if !grounded.contains(pin) && !uncertain.contains_key(pin) {
+                for node in reach(&graph, [pin]) {
+                    uncertain.insert(node, p);
+                }
+            }
+        }
+    }
     let floating = c.unreferenced_nodes();
     // Propagate high levels from supply pins through pull-ups and passive nets.
     loop {
@@ -694,8 +703,8 @@ fn static_checks<'a>(
     for p in parts.iter().filter(|p| p.kind == 'm' && p.pins.len() >= 4) {
         let gate = p.pins[1];
         if !grounded.contains(gate) || floating.contains(&gate) {
-            if uncertain.contains(gate) {
-                out.missing(GATE, p, "a known DC path through a behavioral law");
+            if let Some(source) = uncertain.get(gate) {
+                out.missing(GATE, source, "a known DC path through a behavioral law");
             } else {
                 out.fail(GATE, p.name, p.loc, 0., (0., [1., f64::INFINITY], "path"));
             }
@@ -762,7 +771,7 @@ fn node_caps(parts: &[Part], c: &Circuit, x: &[f64], t: f64) -> Result<Vec<f64>>
     // rows back to the public terminals with the same reduction as captab.
     let full = parts
         .iter()
-        .any(|p| matches!(p.stamp, Stamp::Bsim4(_)) || p.kind == 'd');
+        .any(|p| matches!(p.stamp, Stamp::Bsim4(_)) || matches!(p.kind, 'd' | 'j'));
     let mut values = if full {
         c.node_capacitances(t, x)?
     } else {
@@ -982,7 +991,7 @@ impl Monitor {
                     out.missing(i, p, "terminal conductance");
                 }
                 continue;
-            } else if matches!(p.kind, 'm' | 'q' | 'd' | 'j')
+            } else if (matches!(p.kind, 'm' | 'q' | 'd' | 'j') || uncertain_current(p))
                 && s.conductance.is_none_or(|g| !g.is_finite())
             {
                 missing.push(p);
@@ -1031,7 +1040,7 @@ impl Monitor {
             }
         }
         let driven_nodes = reach(&conducting, ["0"]);
-        // An unavailable junction slope is not proof of high impedance.
+        // An unknown incremental conductance is not proof of high impedance.
         // Keep a known drive or an unrelated --node selection conclusive.
         if !missing.is_empty() {
             let selected = l.node.as_deref().map(|n| reach(&conducting, [n]));

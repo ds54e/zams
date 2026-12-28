@@ -60,6 +60,7 @@ mod rpc;
 mod scaled;
 mod sim;
 mod soa;
+mod solver_options;
 mod spectre;
 mod swcap;
 mod touchstone;
@@ -459,6 +460,10 @@ fn main() -> ExitCode {
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     transient_preset_alias(&mut args);
+    let launch = solver_options::relaunch(&args);
+    if let Ok(Some(code)) = launch {
+        return code;
+    }
     let (json, sim_csv) = machine::presentation_mode(&args);
     let (files, reports) = if personality::detected()
         || analysis::passive_step::handles(&args)
@@ -492,7 +497,10 @@ fn main() -> ExitCode {
     };
     // Taking the writer transfers the stream permanently, even if RPC
     // unwinds. Until that point it remains available for usage errors.
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut writer))) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        launch.map_err(outcome::execution)?;
+        run(&mut writer)
+    })) {
         Ok(Ok(code)) => {
             let mut r = outcome::report();
             if code != ExitCode::SUCCESS {

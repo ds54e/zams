@@ -448,6 +448,23 @@ impl Network {
         !self.pins.is_empty() || !self.flat_ports.is_empty()
     }
 
+    // A pin rewrite can remove the last deck terminal on the original net.
+    // Keep only connected port owners, using the same names as stamp().
+    pub(crate) fn bound_ports(&self) -> BTreeSet<&str> {
+        self.pins
+            .iter()
+            .filter_map(|pin| {
+                let id = self.names.get(&pin.net)?;
+                let name = self
+                    .circuit_aliases
+                    .get(id)
+                    .or_else(|| self.literal_names.get(id))
+                    .unwrap_or(&pin.net);
+                (self.ports.contains(id) && !self.detached.contains(name)).then_some(name.as_str())
+            })
+            .collect()
+    }
+
     pub(crate) fn pin_bindings(&self, lines: &[&SpiceLine]) -> PinBindings<'_> {
         let divider = self.divider.unwrap_or('/');
         let roots = lines

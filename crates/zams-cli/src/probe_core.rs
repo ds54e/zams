@@ -156,7 +156,9 @@ impl Signal {
             Ok(())
         };
         match &mut self.probe {
-            Probe::Device(_) => return Err("device vectors require .save".into()),
+            // Device observables resolve through the deck's device index
+            // once the circuit and native model descriptors are available.
+            Probe::Device(_) => {}
             Probe::Current(name) => *name = deck.element_name(name)?.to_owned(),
             Probe::Voltage(name) => bind_node(name)?,
         }
@@ -175,7 +177,14 @@ impl Signal {
     pub(crate) fn display_label(&self, deck: &LoadedDeck) -> String {
         match &self.probe {
             Probe::Current(name) => format!("i({})", deck.probe_name(name)),
-            Probe::Voltage(_) | Probe::Device(_) => self.label(),
+            Probe::Voltage(p) => {
+                let p = waveform_node_label(deck, p);
+                match &self.negative {
+                    Some(n) => format!("v({p},{})", waveform_node_label(deck, n)),
+                    None => format!("v({p})"),
+                }
+            }
+            Probe::Device(_) => self.label(),
         }
     }
     pub(crate) fn nodes(&self, c: &Circuit) -> Result<(Node, Node)> {
@@ -207,6 +216,40 @@ impl Signal {
         let (p, n) = self.nodes(c)?;
         Ok((p, n, self.component))
     }
+
+    pub(crate) fn device_label(&self, deck: &LoadedDeck, c: &Circuit) -> Option<Cow<'_, str>> {
+        use crate::analysis::op::{DeviceIndex, DeviceSlot};
+        let name = match &self.probe {
+            Probe::Device(label) => return Some(Cow::Borrowed(label)),
+            // Prefer a real branch over a derived device current.
+            Probe::Current(name) if c.branch(name).is_none() => name,
+            _ => return None,
+        };
+        let param = match DeviceIndex::get(deck, c, name)? {
+            DeviceSlot::Element(i, _) => match deck.elements()[i].kind {
+                'r' => "i",
+                'm' => "id",
+                _ => return None,
+            },
+            DeviceSlot::SpectreMos1(_) => "id",
+        };
+        Some(Cow::Owned(format!("@{name}[{param}]")))
+    }
+}
+
+// Publish literal dots in the net name when the label still selects this
+// node. Keep canonical paths for instances that themselves contain dots.
+pub(crate) fn waveform_node_label(deck: &LoadedDeck, name: &str) -> String {
+    let (path, net) = name.rsplit_once('.').unwrap_or(("", name));
+    if net.contains("%2e") && !path.contains("%2e") {
+        let public = name.replace("%2e", ".");
+        if crate::deck::probe::validate_name(&public, "node").is_ok()
+            && deck.node_name(&public).is_ok_and(|id| id == name)
+        {
+            return public;
+        }
+    }
+    name.to_owned()
 }
 
 // Only the waveform header needs aliases. Coordinate lookup and JSON use
@@ -723,14 +766,19 @@ impl SignalArc {
         }
         let (chord, threshold) = self.crossing_chord(level, component);
         let (mut hit, mut residual) = chord.crossing(threshold);
+        // A decimal limit and an interpolated crossing can round apart on
+        // the scale of the coordinate, especially on an offset sweep. Keep
+        // the one-ulp guard and cap the allowance relative to the chord so
+        // sub-ulp crossings on very short steps remain distinguishable.
+        let roundoff = |limit: f64| {
+            let span = (self.t - self.t0).abs();
+            (f64::EPSILON * limit.abs().max(span)).min(f64::EPSILON.sqrt() * span)
+        };
         if hit < delay || (hit == delay && residual < 0.) {
-            // TD is inclusive. Limit rounding slack to one coordinate ulp
-            // and to the interpolation error scale of this step. At large
-            // offsets one coordinate ulp can span the entire step.
             if self.y == level
                 || hit.next_up() < delay
                 || !self.contains(delay)
-                || (delay - hit) - residual > f64::EPSILON * (self.t - self.t0).abs()
+                || (delay - hit) - residual > roundoff(delay)
             {
                 return None;
             }
@@ -741,7 +789,7 @@ impl SignalArc {
             if self.y == level
                 || hit.next_down() > to
                 || !self.contains(to)
-                || (hit - to) + residual > f64::EPSILON * (self.t - self.t0).abs()
+                || (hit - to) + residual > roundoff(to)
             {
                 return None;
             }

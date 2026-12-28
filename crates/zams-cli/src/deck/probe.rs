@@ -4,6 +4,7 @@ use crate::Result;
 
 pub(crate) fn validate_name(text: &str, role: &str) -> Result<()> {
     let invalid = |reason: &str| format!("invalid {role} name {text:?}: {reason}");
+    let node = matches!(role, "node" | "reference node");
     if text.is_empty() {
         return Err(invalid("expected a nonempty name").into());
     }
@@ -33,6 +34,7 @@ pub(crate) fn validate_name(text: &str, role: &str) -> Result<()> {
                 ']' | '>' if closing == Some(ch) => closing = None,
                 '[' | ']' | '<' | '>' => return Err(invalid("unmatched brackets").into()),
                 c if c.is_ascii_alphanumeric() || "_$:#-/+!".contains(c) => {}
+                c if node && (c.is_alphanumeric() || "@~&|^*?\\".contains(c)) => {}
                 _ => return Err(invalid(&format!("unexpected character {ch:?}")).into()),
             }
         }

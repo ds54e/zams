@@ -511,16 +511,33 @@ pub(super) fn run(
         Vec::new()
     };
     let typed_name = typed.as_ref().map(|t| t.name.clone());
-    let use_models = devices::use_model_noise(&circuit, flicker);
+    // RF noise figure is white-only. The model path can omit declared 1/f
+    // sources while retaining white device noise for the full and half folds.
+    let use_models = if rf {
+        circuit.has_model_flicker()
+    } else {
+        devices::use_model_noise(&circuit, flicker)
+    };
     if grouping.is_some() && use_models {
         return Err(crate::outcome::input(
             "--group-by unsupported for HB model flicker",
         ));
     }
-    if use_models && (ranked || rf) {
+    if use_models && ranked {
+        if rf {
+            return Err(
+                "model flicker prevents ranking. Omit --top-k for white-only noise figure".into(),
+            );
+        }
         return Err(
             "PNoise with model flicker supports totals only, without ranking or sideband filters"
                 .into(),
+        );
+    }
+    if rf && use_models {
+        let _ = writeln!(
+            std::io::stderr(),
+            "warning: white-only RF noise figure excludes model 1/f flicker."
         );
     }
     let mut models = if use_models {

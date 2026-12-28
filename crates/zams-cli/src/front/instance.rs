@@ -6,6 +6,53 @@ use super::{
 use std::fmt::Write as _;
 use std::io::Write as _;
 
+#[path = "parasitics.rs"]
+pub(super) mod parasitics;
+
+pub(super) fn has_off(cmd: &str, args: &str) -> bool {
+    cmd.starts_with(['m', 'M', 'q', 'Q'])
+        && args
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .any(|field| field.eq_ignore_ascii_case("off"))
+}
+
+// A positional OFF requests the default zero-voltage Newton start.
+// Remove it before counting BJT terminals and interpreting optional AREA.
+pub(super) fn without_bjt_off(
+    line: &SpiceLine,
+    frames: &[Frame<'_, '_>],
+) -> Result<Option<SpiceLine>> {
+    let (cmd, args) = split(&line.text);
+    if !cmd.starts_with(['q', 'Q']) || !has_off(cmd, args) {
+        return Ok(None);
+    }
+    let mut fields = super::comma_fields(args)?;
+    // The fourth ungrouped field can be a substrate or the model.
+    let model = if args.starts_with('(') {
+        1
+    } else if fields
+        .get(3)
+        .is_some_and(|s| Frame::model(frames, &s.to_ascii_lowercase()).is_some())
+    {
+        3
+    } else {
+        4
+    };
+    // Keep an operand such as the final term of area=2 + off.
+    let Some(i) = (model + 1..fields.len()).find(|&i| {
+        fields[i].eq_ignore_ascii_case("off")
+            && fields.get(i + 1) != Some(&"=")
+            && !super::continues_operand(fields[i - 1])
+    }) else {
+        return Ok(None);
+    };
+    fields.remove(i);
+    Ok(Some(SpiceLine {
+        text: format!("{cmd} {}", fields.join(" ")),
+        source: line.source.clone(),
+    }))
+}
+
 // Only the leading terminal list uses parentheses as a separator. Preserve
 // grouped positional values (e.g. a BJT area expression) after the model.
 pub(super) fn device_header(args: &str) -> Result<(Vec<String>, OrderedParams)> {
@@ -24,10 +71,15 @@ pub(super) fn device_fields(fields: &[&str]) -> Result<(Vec<String>, OrderedPara
 
 // The native SPICE reader also accepts alternating parameter/value pairs.
 pub(super) fn mos_header(
+    cmd: &str,
     args: &str,
     frames: &[Frame<'_, '_>],
 ) -> Result<(Vec<String>, OrderedParams)> {
-    let fields = tokens(args)?;
+    let fields = if has_off(cmd, args) {
+        super::comma_fields(args)?
+    } else {
+        tokens(args)?
+    };
     let first = *fields.first().ok_or("missing device terminals")?;
     // A grouped terminal list fixes the model position unambiguously.
     // Otherwise match the lexical model before counting alternating pairs,
@@ -63,7 +115,7 @@ pub(super) fn mos_header(
         .map(str::to_ascii_lowercase)
         .collect();
     let mut defs = Vec::new();
-    super::visit_param_fields(&fields[i + 1..], |key, value| {
+    super::visit_param_fields(&fields[i + 1..], cmd.starts_with('m'), |key, value| {
         defs.push((key.to_ascii_lowercase(), value.join(" ")));
         Ok(())
     })?;
@@ -218,7 +270,7 @@ impl Block<'_> {
         }
         let mut shunt = None;
         for &line in lines {
-            let (cmd, args) = split(&line.text);
+            let (_, args) = split(&line.text);
             // Include references in probes and expressions as well as terminals.
             let uses = args
                 .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
@@ -227,11 +279,18 @@ impl Block<'_> {
             if uses == 0 || (uses == 1 && std::ptr::eq(line, q)) {
                 continue;
             }
-            if uses != 1 || shunt.is_some() || !cmd.starts_with(['r', 'R']) {
+            // These logical lines have already had SPICE comments removed.
+            // A surviving parameter such as $mfactor must not be discarded
+            // as a DSPF annotation when recognizing the literal shunt.
+            if uses != 1 || shunt.is_some() || args.contains(['$', ';', '/']) {
                 return None;
             }
-            let fields = tokens(args).ok()?;
-            let (pins, value) = fields.split_at_checked(2)?;
+            let mut cards = parasitics::Lexer::new(&line.text);
+            let card = cards.next()?.ok()?;
+            if card.kind != parasitics::Kind::Resistor || cards.next().is_some() {
+                return None;
+            }
+            let (pins, value) = card.fields.split_at_checked(2)?;
             if !pins.contains(&"0") || !pins.iter().any(|p| p.eq_ignore_ascii_case(&node)) {
                 return None;
             }

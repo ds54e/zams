@@ -1,7 +1,7 @@
-# Zams v0.58.1 Verbatim CLI Help (Generated from release binary)
+# Zams v0.59.0 Verbatim CLI Help (Generated from release binary)
 
 === zams --version (exit=0) ===
-zams 0.58.1
+zams 0.59.0
 
 === zams --help (exit=0) ===
 Usage: zams COMMAND [OPTIONS]
@@ -183,10 +183,13 @@ With .option savecurrents, named branch currents supplement default or requested
                        Grade .meas tran results against limits with numerical error bars.
                        Use NAME >= X or LO <= NAME <= HI for the other limits. Solve each
                        sweep point again on a ladder that halves reltol and the maximum step.
-                       Exit 0 if every bar meets its limit, 1 if a bar misses it entirely,
-                       or 5 if a bar reaches the limit or a finer solve fails. Exit 4 if a
-                       measurement is not finite. JSON runs list error_bars with the rungs
-                       and a Richardson or bracket estimate. Name each measurement once.
+                       Exit 0 if all bars converge and meet their limits, 1 for a verified
+                       miss, 5 for an incomplete ladder, lack of convergence or a bar that
+                       straddles a limit, and 4 for a nonfinite measurement.
+                       JSON error_bars list the rungs and a Richardson or bracket estimate.
+                       Richardson requires successive changes in the same direction with
+                       the last less than half the previous size. Otherwise the last two
+                       values must agree within the numerical floor. Name each measure once.
                        Bars estimate the converged value, so the main run can lie outside them.
                        They exclude model error. Do not use them for free-running oscillators.
                        A deck with an autonomous HB card is rejected with exit 3.
@@ -241,6 +244,9 @@ Transient solver options (omit on|off to enable a switch)
                            On by default only when mx selects TRAL automatically.
 Delay history disables TRAL. With TRAL enabled, only passive rows can be condensed.
 Use the same solver settings when restarting a checkpoint.
+  --batch-mode auto|solo  Use automatic OSDI batching (default) or scalar evaluation.
+  --profile-phase0 [PATH] Write Phase-0 wall times in nanoseconds as JSON to a new file.
+                          Omit PATH for a profile_phase0= record on stderr.
 
 SPICE3 raw output
   --raw-out FILE.raw    Write one plot per run in .step order (binary by default).
@@ -309,6 +315,9 @@ Native OSDI decks default to device variables. .option savecurrents adds branch 
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --batch-mode auto|solo  Use automatic OSDI batching (default) or scalar evaluation.
+  --profile-phase0 [PATH] Write Phase-0 wall times in nanoseconds as JSON to a new file.
+                          Omit PATH for a profile_phase0= record on stderr.
   --info oppoint|captab  Write zams.info/1 JSON with device margins or terminal capacitances
   --headroom-min V     Flag margins below V (oppoint)
   --top-k N            Limit ranked margins or net pairs
@@ -350,6 +359,9 @@ Nested tables list outer_value (SRC2), then inner_value (SRC1). Each .temp runs 
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --batch-mode auto|solo  Use automatic OSDI batching (default) or scalar evaluation.
+  --profile-phase0 [PATH] Write Phase-0 wall times in nanoseconds as JSON to a new file.
+                          Omit PATH for a profile_phase0= record on stderr.
   --op-info            Include model, descriptor, OSDI version, descriptor size and output count.
                        Selects the device table even with .option savecurrents.
                        Use zams pdk inspect --osdi FILE to list declared outputs.
@@ -394,6 +406,9 @@ With ngspice voltage ports and no .ac card, use the .sp grid.
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --batch-mode auto|solo  Use automatic OSDI batching (default) or scalar evaluation.
+  --profile-phase0 [PATH] Write Phase-0 wall times in nanoseconds as JSON to a new file.
+                          Omit PATH for a profile_phase0= record on stderr.
   --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
   --top MODULE          Select the top module in the typed VAMS source
@@ -756,11 +771,17 @@ or IM3 power delivered to RL. IP3 uses the sideband at F2 - 2 F1.
                   powers for a fundamental load reflection. DC and harmonics stay matched.
   --engine hb --load-pull [LIST] --pin-dbm P
                   Sweep port 2 at fixed available input power (default 0 dBm).
-                  Supply fundamental Gamma values in order, e.g. '0;0.4;-0.4;0.4j;-0.4j'.
-                  --gamma LIST is equivalent. Values may also be RE,IM. Default is 0.
-  --harmonic-loads '2:-1;3:1'   Set Gamma at higher harmonics (default matched).
+                  Supply fundamental Gamma values in order, e.g. '0;0.4;-0.4' with
+                  --harmonics 1 for a linear circuit. --gamma LIST is equivalent.
+                  Values may also be RE,IM or complex (e.g. 0.4j). Default is 0.
+  --harmonic-loads LIST   Set harmonic:Gamma pairs (default matched).
                   The tuner replaces port 2 and is open at DC. Supply its bias path
                   in the deck. --rs and --rl default to the port reference impedances.
+                  With energy storage, Floquet stability may need a broadband load.
+                  A complex Gamma, a short (-1) or unequal harmonic loads can leave
+                  stability UNKNOWN (exit 5, no sweep rows). Use the same real Gamma
+                  (-1 < Gamma <= 1) at all retained harmonics, one point per run, e.g.
+                  --harmonics 3 --load-pull 0.4 --harmonic-loads '2:0.4;3:0.4'.
                   p_out_w and p_in_w are fundamental delivered output and accepted input.
                   p_avail_w is available source power. p_dc_w is net power supplied
                   by independent DC sources and port bias generators on the driven orbit.
@@ -771,6 +792,8 @@ or IM3 power delivered to RL. IP3 uses the sideband at F2 - 2 F1.
                   frequency about the deck pump. Port 1 is the source at 290 K.
                   Port 2 is a noiseless load. --rs and --rl override deck impedances.
                   DSB uses the signal and image gains at sidebands H and -H.
+                  NF excludes model 1/f flicker. Models that declare flicker support
+                  white-only totals without contributor ranking.
   --top-k N       With --nf, rank device and input-port noise by sideband.
   --noise-truncation-tol X  Relative tolerance for full/half-band NF power differences
                   and conversion power outside -K..K (default 0.01).
@@ -1080,6 +1103,7 @@ phases are cosine-referenced to source time zero, and THD is in percent.
   --spectrum      Report the HB spectrum and THD even when the deck contains hbac.
   --report full|summary  For a single-tone spectrum, summary gives one row per probe
                   with signed DC, fundamental peak and phase, THD (%) and HD2/HD3 (dBc).
+                  An unresolved fundamental leaves THD and both dBc fields empty.
                   Zero or unretained harmonics give empty dBc fields (null in JSON).
                   The default full report lists every retained harmonic.
   --source NAME   Apply a unit probe to this independent voltage or current source.

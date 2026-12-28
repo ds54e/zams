@@ -49,7 +49,8 @@ pub struct Solution {
     /// Recomputed ||b - A v||₂ / ||b||₂.
     pub relative_residual: f64,
     /// Worst node imbalance divided by the sum of absolute incident
-    /// currents, including the external injection. Zero flux requires exact KCL.
+    /// currents, including the external injection. With roundoff certification
+    /// only imbalances above the local arithmetic noise floor contribute.
     pub relative_kcl: f64,
 }
 
@@ -499,6 +500,33 @@ impl<'a> SaAmg<'a> {
         history: &[f64],
         options: Options,
     ) -> Result<Solution> {
+        self.solve_stage(injection, history, options, None)
+    }
+
+    /// Aim for `target_r` even when rounding the voltages prevents reaching it.
+    /// Above that target both recomputed residuals must be at roundoff on
+    /// every row. The reported relative residual still must meet `options.tol_r`.
+    /// Apply the same local roundoff allowance to the physical KCL check.
+    pub fn solve_with_roundoff(
+        &mut self,
+        injection: &[f64],
+        history: &[f64],
+        options: Options,
+        target_r: f64,
+    ) -> Result<Solution> {
+        if !(target_r > 0. && target_r <= options.tol_r) {
+            return Err(InvalidInput);
+        }
+        self.solve_stage(injection, history, options, Some(target_r))
+    }
+
+    fn solve_stage(
+        &mut self,
+        injection: &[f64],
+        history: &[f64],
+        options: Options,
+        target_r: Option<f64>,
+    ) -> Result<Solution> {
         let n = self.pads.len();
         let alpha = self.alpha.ok_or(InvalidInput)?;
         let Options {
@@ -518,7 +546,9 @@ impl<'a> SaAmg<'a> {
         }
         let mut b = injection.to_vec();
         self.fine().apply_c(history, &mut b);
-        self.solve_rhs(injection, b, options, |i, v| alpha * v + history[i])
+        self.solve_rhs(injection, b, options, target_r, |i, v| {
+            alpha * v + history[i]
+        })
     }
 
     // b already includes the capacitive history. Certify branch currents
@@ -528,6 +558,7 @@ impl<'a> SaAmg<'a> {
         injection: &[f64],
         b: Vec<f64>,
         options: Options,
+        target_r: Option<f64>,
         derivative: impl Fn(usize, f64) -> f64,
     ) -> Result<Solution> {
         let n = injection.len();
@@ -536,6 +567,8 @@ impl<'a> SaAmg<'a> {
             tol_i,
             max_iters,
         } = options;
+        let roundoff = target_r.is_some();
+        let target_r = target_r.unwrap_or(tol_r);
         let scale = norms(&b)?.0;
         let mut x = vec![0.; n];
         let mut r = b.clone();
@@ -563,15 +596,28 @@ impl<'a> SaAmg<'a> {
                 }
                 previous = Some(rho);
             }
-            if iterations < max_iters && norms(&r)?.0 > tol_r * scale {
+            if iterations < max_iters && norms(&r)?.0 > target_r * scale {
                 continue;
             }
 
             // Certify the true residual using both ordinary and compensated
             // products. Restart from the latter if either gate fails.
             let a = &self.fine().a;
+            // A restart discards the search direction. Reuse it for each
+            // row's rounding scale |b| + |A| |x|, in current units. This
+            // includes the large terms that cancel on a settled RC stub.
+            let mut at_roundoff = roundoff;
             for i in 0..n {
-                (r[i], _, _, ap[i]) = residual_row::<true>(a.row(i).iter().copied(), &x, b[i]);
+                (r[i], p[i], _, ap[i]) = residual_row::<true>(a.row(i).iter().copied(), &x, b[i]);
+                if roundoff {
+                    if !p[i].is_finite() {
+                        return Err(NonFinite);
+                    }
+                    p[i] *= 8. * f64::EPSILON;
+                    at_roundoff &= r[i].abs().max(ap[i].abs()) <= p[i];
+                } else {
+                    p[i] = 0.;
+                }
             }
             let residual = norms(&r)?.0.max(norms(&ap)?.0);
             let relative_residual = if scale == 0. {
@@ -579,13 +625,13 @@ impl<'a> SaAmg<'a> {
             } else {
                 residual / scale
             };
-            if relative_residual <= tol_r {
+            if relative_residual <= tol_r && (relative_residual <= target_r || at_roundoff) {
                 for i in 0..n {
                     z[i] = derivative(i, x[i]);
                 }
                 let currents = wire_currents(&self.edges, &x, &z)?;
                 let relative_kcl =
-                    current_defect(&self.edges, &currents, injection, &mut z, &mut ap)?;
+                    current_defect(&self.edges, &currents, injection, &p, &mut z, &mut ap)?;
                 if relative_kcl <= tol_i {
                     return Ok(Solution {
                         voltage: x,
@@ -609,6 +655,7 @@ fn current_defect(
     edges: &[Edge],
     currents: &[f64],
     injection: &[f64],
+    roundoff: &[f64],
     balance: &mut [f64],
     flux: &mut [f64],
 ) -> Result<f64> {
@@ -628,8 +675,8 @@ fn current_defect(
         return Err(NonFinite);
     }
     let mut worst = 0_f64;
-    for (&r, &s) in balance.iter().zip(flux.iter()) {
-        if r != 0. {
+    for ((&r, &s), &floor) in balance.iter().zip(flux.iter()).zip(roundoff) {
+        if r.abs() > floor {
             worst = worst.max(r.abs() / s);
         }
     }
@@ -722,7 +769,7 @@ impl DynamicPdnSpec<'_> {
             let rhs = (0..n)
                 .map(|i| load[i] + self.decap_f[i] * alpha * prev[i])
                 .collect();
-            let mut s = grid.solve_rhs(load, rhs, options, |i, d| alpha * (d - prev[i]))?;
+            let mut s = grid.solve_rhs(load, rhs, options, None, |i, d| alpha * (d - prev[i]))?;
             for (i, v) in s.voltage.iter_mut().enumerate() {
                 prev[i] = *v;
                 let mv = 1e3 * *v;
@@ -834,7 +881,13 @@ fn heat(
     for iter in 0..8 * WINDOW {
         let rhs = power.iter().zip(&history).map(|(p, h)| p - h).collect();
         let mut rise = grid
-            .solve_rhs(&power, rhs, THERMAL_SOLVE, |i, t| alpha * (t - prev[i]))?
+            .solve_rhs(
+                &power,
+                rhs,
+                THERMAL_SOLVE,
+                Some(THERMAL_SOLVE.tol_r),
+                |i, t| alpha * (t - prev[i]),
+            )?
             .voltage;
         let tol = 1e-12 * rise.iter().copied().fold(1., f64::max);
         let mut step = 0_f64;
@@ -896,6 +949,30 @@ pub fn analyze_emir_self_heating_at_tile(
     tile_k: f64,
     workers: usize,
 ) -> Result<EmirSelfHeatingReport> {
+    self_heating(wires, samples, thermal, tile_k, workers, false)
+}
+
+/// As in [analyze_emir_self_heating_at_tile], for a trajectory starting
+/// from DC equilibrium. Include the initial Joule rise in the peak and
+/// carry it through the thermal history, including resistance feedback.
+pub fn analyze_emir_self_heating_from_dc(
+    wires: &[EmirWire],
+    samples: &[(f64, Solution)],
+    thermal: &[Edge],
+    tile_k: f64,
+    workers: usize,
+) -> Result<EmirSelfHeatingReport> {
+    self_heating(wires, samples, thermal, tile_k, workers, true)
+}
+
+fn self_heating(
+    wires: &[EmirWire],
+    samples: &[(f64, Solution)],
+    thermal: &[Edge],
+    tile_k: f64,
+    workers: usize,
+    from_dc: bool,
+) -> Result<EmirSelfHeatingReport> {
     use crate::linear::two_sum;
     let n = wires.len();
     if n == 0 || samples.len() < 2 || thermal.is_empty() || !tile_k.is_finite() || tile_k < 0. {
@@ -953,6 +1030,15 @@ pub fn analyze_emir_self_heating_at_tile(
     let mut prev = vec![0.; n];
     let mut square = vec![0.; n];
     let mut interval = vec![0.; n];
+    if transient && from_dc {
+        for (q, w) in interval.iter_mut().zip(wires) {
+            *q = first.currents[w.branch_id].powi(2);
+        }
+        (prev, _) = heat(&mut grid, wires, &interval, &prev, tile_k)?;
+        for (b, &t) in branches.iter_mut().zip(&prev) {
+            b.transient_peak_k = Some(tile_k + t);
+        }
+    }
     // Compensate both sums and enforce the peak bounds before grading flat traces.
     let mut tails = vec![[0.; 2]; n];
     for pair in samples.windows(2) {
@@ -1124,6 +1210,48 @@ mod dynamic {
     fn same_bits(a: &[f64], b: &[f64]) {
         let bits = |x: &f64| x.to_bits();
         assert!(a.iter().map(bits).eq(b.iter().map(bits)));
+    }
+
+    #[test]
+    fn single_pad_mesh_certifies_rounded_voltages_and_keeps_worker_bits() -> Result<()> {
+        const SIDE: u32 = 50;
+        const N: u32 = SIDE * SIDE;
+        let mut edges = vec![(0, N, G)];
+        for i in 0..N {
+            if i % SIDE != 0 {
+                edges.push((i, i - 1, G));
+            }
+            if i >= SIDE {
+                edges.push((i, i - SIDE, G));
+            }
+        }
+        let load = vec![1e-5; N as usize];
+        let history = vec![0.; N as usize];
+        let run = |workers| {
+            let mut s = SaAmg::build(load.len(), &edges, 0., workers)?;
+            // A loose outer limit alone cannot certify an unfinished iterate.
+            let loose = Options {
+                tol_r: 0.9,
+                tol_i: 0.9,
+                max_iters: 1,
+            };
+            assert!(matches!(
+                s.solve_with_roundoff(&load, &history, loose, 1e-12),
+                Err(IterationLimit)
+            ));
+            s.solve_with_roundoff(&load, &history, Options::default(), 1e-12)
+        };
+        let x = run(1)?;
+        assert!(x.relative_residual <= 1e-10);
+        assert!((x.currents[0] - 0.025).abs() < 1e-12);
+        assert!((x.currents[1] - 0.012495).abs() < 1e-12);
+        let y = run(4)?;
+        assert_eq!(x.iterations, y.iterations);
+        assert_eq!(x.relative_residual.to_bits(), y.relative_residual.to_bits());
+        assert_eq!(x.relative_kcl.to_bits(), y.relative_kcl.to_bits());
+        same_bits(&x.voltage, &y.voltage);
+        same_bits(&x.currents, &y.currents);
+        Ok(())
     }
 
     #[test]
@@ -1302,6 +1430,30 @@ mod heating {
     fn sample(t: f64, i: f64) -> (f64, Solution) {
         let mut s = SaAmg::build(1, &[(0, 1, G); 4], 0., 1).unwrap();
         (t, s.solve(&[4. * i], &[0.], Options::default()).unwrap())
+    }
+
+    #[test]
+    fn dc_heat_drives_the_first_step_and_its_adjoint() -> Result<()> {
+        let wave = [sample(0., 1.), sample(1., 2.)];
+        let thermal = [(0, 1, Branch { g: 1., c: 1. })];
+        let report = analyze_emir_self_heating_from_dc(&[W], &wave, &thermal, 10., 1)?;
+        let initial = 1.1 / 0.99;
+        let next = (initial + 2.5 * 1.1) / (2. - 2.5 * W.alpha_r);
+        assert!((report.branches[0].transient_peak_k.unwrap() - 10. - next).abs() < 1e-12);
+
+        // Without feedback T1 = (I0² + (I0² + I1²)/2)/2. Both terms
+        // depend on I0. Reversing the ramp makes DC itself the peak.
+        let gradient = |a, b| {
+            crate::thermal_adjoint::joule_adjoint(&[(0., a), (1., b)], 1., 0., 1., 1.).unwrap()
+        };
+        let up = gradient(1., 2.);
+        assert_eq!(up.peak_time, Some(1.));
+        assert_eq!(up.current, [1.5, 1.]);
+        let down = gradient(2., 1.);
+        assert_eq!(down.peak_time, Some(0.));
+        assert_eq!(down.current, [4., 0.]);
+        assert_eq!(down.r_th, 4.);
+        Ok(())
     }
 
     #[test]

@@ -346,6 +346,139 @@ fn captab_meyer_gate_reports_simulated_law_not_probe_law() {
 }
 
 #[test]
+fn vbic_deck_names_survive_selection_noise_and_raw_output() {
+    let lib = crate::osdi_dir::osdi_dir().join("osdi/vbic_1p3.osdi");
+    if !lib.is_file() {
+        return;
+    }
+    let case = Case::new();
+    case.write(
+        "devices.sp",
+        &format!(
+            "devices
+pre_osdi \"{}\"
+Vc supply 0 2
+Rc supply c 1k
+Vb b 0 0.75 ac 1
+Q2 c b 0 0 mm
+NQ3 c b 0 0 mm
+X1 c b cell
+.subckt cell c b
+Q1 c b 0 0 mm
+.ends
+.model mm npn level=9 is=1e-17 ibei=1e-19 vef=50 rcx=1 rci=1 rbx=1 rbi=1 re=1
+.dc Vc 1 2 1
+.noise v(c) Vb lin 1 1k 1k
+.end",
+            lib.display()
+        ),
+    );
+    for kind in ["oppoint", "captab"] {
+        let report = json::parse(&case.ok(&["op", "devices.sp", "--info", kind]));
+        let mut paths: Vec<_> = report["rows"]
+            .array()
+            .iter()
+            .map(|r| r["path"].string())
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["nq3", "q2", "x1.q1"]);
+    }
+    let op = case.ok(&["op", "devices.sp", "--instance", "Q2"]);
+    assert!(op.lines().nth(1).unwrap().starts_with("\"q2\","));
+    let dc = case.ok(&["dc", "devices.sp", "--instance", "x1.q1"]);
+    assert_eq!(dc.matches("\"x1.q1\",").count(), 2);
+    let groups = case.ok(&["noise", "devices.sp", "--group-by", "instance"]);
+    assert!(
+        groups.contains(",\"q2\",") && groups.contains(",\"nq3\","),
+        "{groups}"
+    );
+    case.ok(&["op", "devices.sp", "--raw-out", "op.raw", "--raw-ascii"]);
+    let raw = fs::read_to_string(case.0.join("op.raw")).unwrap();
+    for label in ["@q2[gm]", "@q.x1.q1[gm]", "@nq3[gm]"] {
+        assert!(raw.contains(label), "{raw}");
+    }
+}
+
+#[test]
+fn vbic_output_conductance_matches_collector_sweep_and_preserves_native_go() {
+    let lib = crate::osdi_dir::osdi_dir().join("osdi/vbic_1p3.osdi");
+    if !lib.is_file() {
+        return;
+    }
+    let case = Case::new();
+    case.write(
+        "bias.sp",
+        &format!(
+            "forward active
+pre_osdi \"{}\"
+Vc c 0 1
+Vb b 0 0.75
+Q1 c b 0 0 mm
+.model mm npn level=9 is=1e-17 ibei=1e-19 vef=50 rcx=1 rci=1 rbx=1 rbi=1 re=1
+.dc Vc 0.99 1.01 0.02
+.end",
+            lib.display()
+        ),
+    );
+    let report = json::parse(&case.ok(&["op", "bias.sp", "--info", "oppoint"]));
+    let row = &report["rows"].array()[0];
+    let gds = row["gds"].number();
+    let raw = case.ok(&["op", "bias.sp", "--probe", "@q1[go]", "--raw-out", "q.raw"]);
+    let go: f64 = raw.lines().nth(1).unwrap().parse().unwrap();
+    assert_eq!(gds, -go);
+    assert_eq!(row["gm_over_gds"].number(), row["gm"].number() / gds);
+    assert_eq!(row["status"].string(), "fT unavailable");
+    let dc = case.ok(&["dc", "bias.sp", "--probe", "i(vc)"]);
+    let currents: Vec<f64> = dc
+        .lines()
+        .skip(1)
+        .map(|s| s.split_once(',').unwrap().1.parse().unwrap())
+        .collect();
+    // The external slope includes small series resistance drops.
+    let slope = (currents[0] - currents[1]) / 0.02;
+    assert!(slope > 0. && (gds - slope).abs() < 0.01 * slope);
+}
+
+#[test]
+fn spectre_info_and_capacitor_warning_keep_public_names() {
+    let case = Case::new();
+    let circuit = "simulator lang=spectre
+model n mos1 type=n vto=0.5 kp=200u tox=10n
+subckt stage (d g)
+fet (d g 0 0) n w=10u l=1u
+ends stage
+supply (d 0) vsource dc=1
+gate (g 0) vsource dc=1
+x1 (d g) stage
+switch1 (d g 0 0) n w=10u l=1u
+hold (d 0) capacitor c=1p ic=0";
+    case.write("info.scs", &format!("{circuit}\nop1 dc"));
+    for kind in ["oppoint", "captab"] {
+        let out = case.run(&["op", "info.scs", "--info", kind]);
+        assert!(out.status.success(), "{out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.lines().any(|s| s.starts_with("hold: capacitor ic=")),
+            "{err}"
+        );
+        let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        let paths: Vec<_> = doc["rows"]
+            .array()
+            .iter()
+            .map(|r| r["path"].string())
+            .collect();
+        assert_eq!(paths, ["x1.fet", "switch1"]);
+        if kind == "oppoint" {
+            assert_eq!(doc["hierarchy"].array()[0]["worst"].string(), "x1.fet");
+        }
+    }
+    case.write("t.scs", &format!("{circuit}\ntr tran step=1n stop=2n infotimes=[0 1n] infoname=sample\nsample info what=oppoint where=rawfile"));
+    case.ok(&["sim", "t.scs", "--probe", "v(d)", "--info-out", "info.json"]);
+    let doc = json::parse(&fs::read_to_string(case.0.join("info.json")).unwrap());
+    assert_eq!(doc["hierarchy"].array()[0]["worst"].string(), "x1.fet");
+}
+
+#[test]
 fn osdi_oppoint_parallel_copies_preserve_gm_id_and_ft() {
     let case = Case::new();
     for (model, card, device) in [

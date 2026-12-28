@@ -13,6 +13,110 @@ struct Point {
     error: Option<(crate::Exit, String)>,
 }
 
+// Each rebuilt bias has a fresh circuit and bindings. Keep the actual samples
+// in sweep order until the curve can be written with one scale and header.
+pub(super) struct DcRaw {
+    title: String,
+    axis: raw::Sweep,
+    encoding: raw::Encoding,
+    signals: Vec<String>,
+    samples: Vec<raw::Sample>,
+    last: bool,
+}
+
+impl DcRaw {
+    fn sample(
+        mut deck: super::LoadedDeck,
+        flags: &Flags,
+        table: &mut Table,
+        workers: usize,
+        axis: &str,
+        run: usize,
+        last: bool,
+    ) -> Result<()> {
+        super::check_control_destinations(&deck, flags)?;
+        let mut c = super::dc_circuit(&deck, workers)?;
+        let analysis = raw::Analysis::Dc(axis, None);
+        let (mut probes, requests) = table.waveform_requests(&deck, &c, flags, analysis)?;
+        // Device saves project the solved state into RAW. The stdout table
+        // continues to expose the named pins and branches feeding that plot.
+        let projection = if probes.is_empty() {
+            probes = raw::defaults(&deck, &c);
+            let request = requests.first().ok_or("missing DC RAW request")?;
+            let defaults = if request.all() { &probes[..] } else { &[] };
+            let labels = request
+                .vectors
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            Some(super::op::Signals::bind(&deck, &c, defaults, &labels)?)
+        } else {
+            None
+        };
+        let (probes, nodes) = Table::bind_probes(&deck, &c, analysis, probes)?;
+        table.columns(probes.iter().map(ToString::to_string))?;
+        let x = super::table_dc_bias(&deck, &mut c, table)?;
+        super::measure_dc_bias(&deck, &deck.measures, &c, &x, table)?;
+        let row = nodes.iter().map(|n| n.voltage(&x)).collect::<Vec<_>>();
+        if row.iter().any(|v| !v.is_finite()) {
+            return Err("non-finite analysis result".into());
+        }
+        // CSV already has the sweep coordinate in its prefix. In RAW it
+        // belongs in variable zero, leaving only outer axes in the title.
+        let at = deck
+            .coordinates
+            .remove(axis)
+            .ok_or("missing DC coordinate")?;
+        let sweep = raw::dc_axis(&deck, axis)?;
+        let (signals, values) = if let Some(signals) = projection {
+            let mut values = vec![0.; signals.names.len()];
+            signals.sample(&c, &x, &mut values)?;
+            table.numeric_row(row.into_iter().map(Some));
+            (signals.names, values)
+        } else {
+            table.numeric_row(row.iter().copied().map(Some));
+            (table.columns.clone(), row)
+        };
+        table.dc_raw = Some(Box::new(Self {
+            title: raw::plot_title(run, &deck),
+            axis: sweep,
+            encoding: if flags.contains_key("--raw-ascii") {
+                raw::Encoding::Ascii
+            } else {
+                raw::Encoding::Binary
+            },
+            signals,
+            samples: std::iter::once(at)
+                .chain(values)
+                .map(raw::Sample::Real)
+                .collect(),
+            last,
+        }));
+        Ok(())
+    }
+
+    fn write(self, outputs: &mut [raw::Destination]) -> Result<()> {
+        // An explicit --raw-out supersedes all deck destinations.
+        let [dest] = outputs else {
+            return Err("expected one DC RAW destination".into());
+        };
+        let signals = self.signals.iter().map(String::as_str).collect::<Vec<_>>();
+        let rows = self
+            .samples
+            .chunks_exact(1 + signals.len())
+            .collect::<Vec<_>>();
+        raw::RawPlot {
+            title: &self.title,
+            analysis: raw::RawAnalysis::Dc(self.axis, None),
+            encoding: self.encoding,
+            signals: &signals,
+            rows: &rows,
+        }
+        .write(&mut dest.file, None)
+        .map_err(crate::outcome::output)
+    }
+}
+
 // RAW headers are local to a plot. For stdout retain the numeric fields
 // until we know the union of the default signals across the whole sweep.
 struct WaveformRows {
@@ -68,6 +172,7 @@ struct Output {
     summaries: BTreeMap<&'static str, Vec<String>>,
     info: Option<super::info::Report>,
     dc_samples: Vec<(f64, Vec<[f64; 2]>)>,
+    dc_raw: Option<Box<DcRaw>>,
     measurements: Vec<crate::measure::Measurements>,
     counters: Option<PhaseCounters>,
     osdi_warnings: BTreeSet<String>,
@@ -220,7 +325,23 @@ impl Output {
             return Err("inconsistent sweep output columns".into());
         }
         err.write_all(after)?;
-        if !self.raw.is_empty() {
+        if let Some(mut sample) = table.dc_raw {
+            let last = sample.last;
+            let curve = if let Some(mut curve) = self.dc_raw.take() {
+                if curve.signals != sample.signals || curve.axis != sample.axis {
+                    return Err("inconsistent DC plot columns".into());
+                }
+                curve.samples.append(&mut sample.samples);
+                curve
+            } else {
+                sample
+            };
+            if last {
+                curve.write(&mut self.raw)?;
+            } else {
+                self.dc_raw = Some(curve);
+            }
+        } else if !self.raw.is_empty() {
             let mut plots = table.raw.ok_or("missing RAW plot")?.finish()?;
             if let Some(op) = table.op_raw {
                 plots.extend(op.finish()?);
@@ -267,7 +388,7 @@ impl Output {
     }
 
     fn finish(
-        self,
+        mut self,
         mut axes: Vec<String>,
         json: bool,
         envelope_files: impl Iterator<Item = std::path::PathBuf>,
@@ -386,6 +507,10 @@ impl Output {
             writeln!(io::stderr(), "phase_counters={}", counts.stderr_json())?;
         }
         out.flush()?;
+        // A later failed solve can leave a valid prefix of a DC curve.
+        if let Some(curve) = self.dc_raw {
+            curve.write(&mut self.raw)?;
+        }
         raw::Destination::publish_prefix(self.raw, !self.incomplete)
             .map_err(crate::outcome::output)?;
         crate::measure::status(
@@ -616,7 +741,8 @@ pub(super) fn run(
                     }
                 }
                 let mut carry = false;
-                if rebuilt_dc {
+                let mut raw_curve = None;
+                if let Some(curves) = &dc_curves {
                     if let Some((axis, range)) = plan.template.dc_curve(i)? {
                         carry = i + 1 < range.end;
                         if range.len() > 1 {
@@ -631,9 +757,17 @@ pub(super) fn run(
                                 last: !carry,
                             }));
                         }
+                        if flags.contains_key("--raw-out") {
+                            let run = curves.partition_point(|&start| start < range.start);
+                            raw_curve = Some((axis, run));
+                        }
                     }
                 }
-                run_point(command, deck, flags, &mut table, inner)?;
+                if let Some((axis, run)) = raw_curve {
+                    DcRaw::sample(deck, flags, &mut table, inner, axis, run, !carry)?;
+                } else {
+                    run_point(command, deck, flags, &mut table, inner)?;
+                }
                 *history = table.dc_continuation.take().filter(|_| carry);
                 Ok(())
             }
@@ -652,6 +786,15 @@ pub(super) fn run(
     } else {
         run_parallel(count, outer, dc_curves.as_deref(), point, &mut output)
     };
+    // Keep signal names unescaped until the sweep has merged its columns.
+    // In AC the entire component label, e.g. real(v(a,b)), is one field.
+    if !json && matches!(command, "op" | "dc" | "ac") {
+        for label in &mut output.columns {
+            if label.contains([',', '"', '\r', '\n']) {
+                *label = super::hb::quoted(label, false);
+            }
+        }
+    }
     if let Err(error) = result {
         if matches!(command, "op" | "dc")
             && crate::outcome::classify(error.as_ref()) == crate::Exit::Exec

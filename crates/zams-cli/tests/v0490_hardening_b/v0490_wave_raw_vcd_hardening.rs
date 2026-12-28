@@ -50,6 +50,69 @@ fn bad_raw(b: &Bench, bytes: &[u8], plot: &str) {
 }
 
 #[test]
+fn device_voltages_and_currents_round_trip_through_raw() {
+    let b = Bench::new();
+    b.put(
+        "dev.sp",
+        "device vectors
+V1 in 0 SIN(0 1 1meg)
+R1 in out 1k
+M1 out in 0 0 mm w=10u l=1u
+.model mm nmos level=1 vto=0.5 kp=100u
+.save v(out) @r1[i] @m1[vgs]
+.option savecurrents
+.tran 0.1u 0.5u
+.end",
+    );
+    b.run(&["dev.sp", "-o", "test.zwf", "-o", "direct.raw"], 0);
+    let export = ["wave", "export", "test.zwf", "--format", "raw"];
+    let raw = b.run(&export, 0).stdout;
+    let header = String::from_utf8_lossy(&raw);
+    for token in [
+        "i(@m1[id])\tcurrent",
+        "i(@r1[i])\tcurrent",
+        "v(@m1[vgs])\tvoltage",
+    ] {
+        assert!(header.contains(token), "{header}");
+    }
+    b.run(&["wave", "import", "direct.raw", "--out", "test.zwf"], 0);
+    assert_eq!(b.run(&export, 0).stdout, raw);
+    for bad in ["i(@m1[])", "v(@[vgs])", "i(@m1[id],x)"] {
+        record(&b, ["time_s", bad], &[[0., 1.]]);
+        reject(&b, &export, 3);
+    }
+}
+
+#[test]
+fn complex_raw_frequency_is_the_sweep_for_binary_and_ascii() {
+    let b = Bench::new();
+    b.put(
+        "ac.sp",
+        "filter\nV1 in 0 AC 1\nR1 in o 1k\nC1 o 0 1n\n.ac lin 3 1k 3k\n.end",
+    );
+    let mut args = vec!["ac", "ac.sp", "--probe", "v(o)", "--raw-out", "test.raw"];
+    for ascii in [false, true] {
+        if ascii {
+            args.push("--raw-ascii");
+        }
+        b.run(&args, 0);
+        b.run(IMPORT, 0);
+        let out = b.run(&["wave", "summary", "test.zwf", "--from", "2k"], 0);
+        let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        assert_eq!(doc["analysis"].string(), "ac");
+        assert_eq!(doc["points"].number(), 2.);
+        assert_eq!(doc["t_start"].number(), 2000.);
+        assert_eq!(doc["t_end"].number(), 3000.);
+        let signals = doc["signals"].array();
+        assert_eq!(signals.len(), 2);
+        assert_eq!(signals[0]["name"].string(), "real(v(o))");
+        assert_eq!(signals[1]["name"].string(), "imag(v(o))");
+        let csv = b.run(&["wave", "export", "test.zwf", "--format", "csv"], 0);
+        assert!(csv.stdout.starts_with(b"frequency,real(v(o)),imag(v(o))\n"));
+    }
+}
+
+#[test]
 fn raw_header_counts_flags_and_ascii_rows_fail_before_publication() {
     let b = Bench::new();
     let ascii = format!("{HEADER}Values:\n0 0\n -0\n1 1\n 2\n");

@@ -3803,6 +3803,57 @@ simulator lang=spice
 }
 
 #[test]
+fn tran_checks_annotation_without_changing_samples() {
+    let deck = "simulator lang=spectre
+V1 (in 0) vsource type=sine ampl=0.1 freq=1M
+R1 (in out) resistor r=1k
+C1 (out 0) capacitor c=1p
+t1 tran step=1n stop=10n";
+    let sim = |text: &str| run("sim", text, &["--probe", "v(out)"]);
+    let reference = success(sim(deck));
+    for mode in ["status", "no", "sweep", "steps", "iters", "detailed"] {
+        assert_eq!(success(sim(&format!("{deck} annotate={mode}"))), reference);
+    }
+    let bad = sim(&format!("{deck} annotate=bogus"));
+    assert_eq!(bad.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains(":5: invalid annotate=bogus"));
+}
+
+#[test]
+fn bsource_current_probes_follow_renamed_voltage_sources() {
+    for options in [
+        "mag=1",
+        "pacmag=1",
+        "type=sine ampl=1m freq=1k",
+        "type=pulse val0=0 val1=1 period=1u width=0.5u",
+    ] {
+        let deck = format!(
+            "simulator lang=spectre
+drive (0 a) isource dc=1m
+b1 (b 0) bsource v=i(sense)*1k
+v__sense (other 0) vsource dc=0
+sense (a 0) vsource dc=0 {options}
+simulator lang=spice
+B2 0 c I={{i(sense)}}
+R2 c 0 1k"
+        );
+        let csv = success(run("dc", &deck, &["--probe", "v(b),v(c)"]));
+        assert_eq!(csv, "v(b),v(c)\n1,1\n", "{options}");
+    }
+    let deck = "simulator lang=spectre
+subckt cell (out)
+sense (a 0) vsource dc=0 mag=1
+r (a 0) resistor r=1k
+b (0 out) bsource i=i(sense)
+ends cell
+x1 (out) cell
+load (out 0) resistor r=1k
+test ac freq=1k";
+    let ac = |text: &str| success(run("ac", text, &["--probe", "v(out)"]));
+    assert_eq!(ac(deck), ac(&deck.replace("sense", "vsense")));
+}
+
+#[test]
 fn bsource_functions_evaluate_probes_for_voltage_and_current() {
     for (law, expected) in [
         ("max(v(in), 1)", 1.),
@@ -4721,25 +4772,43 @@ simulator lang=spice
     ];
     let csv = deterministic("mc", deck, &args);
     let failing = deck.replace(".end", "R1 out 0 R={sqrt(1.05-base)}\n.end");
-    let failed = deterministic("mc", &failing, &args);
+    let failed_report = |threads| {
+        let flags = [&args[..], &["--threads", threads]].concat();
+        let output = run("mc", &failing, &flags);
+        assert_eq!(output.status.code(), Some(4), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("MC solver failures:"),
+            "{output:?}"
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let failed = failed_report("1");
+    assert_eq!(failed, failed_report("20"));
     assert!(failed.contains(",failed,"));
-    for (actual, expected) in failed.lines().zip(csv.lines()) {
-        assert_eq!(actual.split(',').next(), expected.split(',').next());
-    }
+    let mut failed_rows = failed.lines();
+    assert_eq!(failed_rows.next(), csv.lines().next());
     let mut rows = csv.lines();
     assert_eq!(rows.next(), Some("supply,run,status,v(out),v(ref)"));
     for delta in [0., 0.15] {
         for trial in 0..2 {
-            let fields: Vec<_> = rows.next().unwrap().split(',').collect();
+            let row = rows.next().unwrap();
+            let fields: Vec<_> = row.split(',').collect();
             let base: f64 = fields[4].parse().unwrap();
             assert_ne!(base, 1.);
             assert_eq!(fields[1], trial.to_string());
             assert_eq!(fields[2], "ok");
             assert_eq!(fields[0].parse::<f64>().unwrap(), base + delta);
             assert_eq!(fields[3], fields[0]);
+            let actual = failed_rows.next().unwrap();
+            if base > 1.05 {
+                assert_eq!(actual, format!("{},{trial},failed,,", fields[0]));
+            } else {
+                assert_eq!(actual, row);
+            }
         }
     }
     assert!(rows.next().is_none());
+    assert!(failed_rows.next().is_none());
 }
 
 #[test]

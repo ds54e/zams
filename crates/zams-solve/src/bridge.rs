@@ -1456,7 +1456,7 @@ impl AnalogSolverBridge {
         }
         self.prefetch(at)?;
         for g in &mut self.groups {
-            g.advance_boundary(at)?;
+            g.drain_boundary(at)?;
         }
         self.phi = at;
         self.take(at, |_, part| producers.contains(&part), true)
@@ -2536,6 +2536,13 @@ impl AmsBridge for AnalogSolverBridge {
                 checkpoints.push(cp);
             }
         }
+        // If OPEN already drained through phi, only the shortened input
+        // step can introduce earlier observations. Collect those corrections
+        // before any instantaneous jump on the same route.
+        let opened = self.phi == phi
+            && self.groups.iter().all(|group| {
+                group.through >= phi && group.queue.front().is_none_or(|q| q.at >= phi)
+            });
         self.generation(g)?;
         self.phi = phi;
         for Prepared {
@@ -2591,7 +2598,7 @@ impl AmsBridge for AnalogSolverBridge {
             }));
         }
         self.d2a += changes.len() as u64;
-        let out = self.take(phi, |time, _| time == phi, true)?;
+        let out = self.take(phi, |time, _| opened || time == phi, true)?;
         if let Some(store) = &mut self.prefix_store {
             store.append(phi, changes, checkpoints);
         }

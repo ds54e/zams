@@ -965,9 +965,26 @@ impl VisibleFamily<'_, '_> {
         })
     }
 
-    fn outer_edge(&self, band: &Band, axis: usize) -> Option<f64> {
-        let &i = band.indices.iter().find(|&&i| self.visible(i))?;
-        Some(self.family.members[i].1[axis])
+    // Query the more finely divided axis first, including when finding
+    // the outer edges of a table with many bins along a single axis.
+    fn covering(&self, l: f64, w: f64) -> impl Iterator<Item = usize> + '_ {
+        let family = self.family;
+        let (bands, x, other, y) = if family.lengths.len() > family.widths.len() {
+            (&family.lengths, l, 2, w)
+        } else {
+            (&family.widths, w, 0, l)
+        };
+        Band::covering(bands, x)
+            .flat_map(move |band| {
+                band.indices.iter().copied().take_while(move |&i| {
+                    let hi = family.members[i].1[other + 1];
+                    y <= hi || at(y, hi)
+                })
+            })
+            .filter(move |&i| {
+                let lo = family.members[i].1[other];
+                (y >= lo || at(y, lo)) && self.visible(i)
+            })
     }
 }
 
@@ -1126,41 +1143,28 @@ impl Bins {
                 return Err(format!("invalid scaled {axis}={scaled} for bin family {name}").into());
             }
         }
-        // The outer edge can depend on the other dimension. Resolve width
-        // first so a longer bin ending at this width cannot mask the final
-        // length of the bin that starts here.
-        let wmax = families
-            .iter()
-            .flat_map(|f| Band::covering(&f.family.lengths, l).filter_map(|b| f.outer_edge(b, 3)))
-            .fold(f64::NEG_INFINITY, f64::max);
-        let lmax = families
-            .iter()
-            .flat_map(|f| {
-                Band::covering(&f.family.widths, w)
-                    .filter(move |b| !at(w, b.hi) || b.hi == wmax)
-                    .filter_map(|b| f.outer_edge(b, 1))
-            })
+        // A disjoint interval beyond a hole cannot claim this upper edge.
+        // Resolve width first so a longer bin ending at this width cannot
+        // mask the final length of the bin that starts here.
+        let candidates = || {
+            families
+                .iter()
+                .flat_map(|f| f.covering(l, w).map(|i| f.family.members[i].1))
+        };
+        let wmax = candidates().map(|b| b[3]).fold(f64::NEG_INFINITY, f64::max);
+        let width_matches = |wide| !at(w, wide) || wide == wmax;
+        let lmax = candidates()
+            .filter(|b| width_matches(b[3]))
+            .map(|b| b[1])
             .fold(f64::NEG_INFINITY, f64::max);
 
-        // Try the more finely divided axis first. Edge decisions above span
-        // all visible depths, but only the deepest matching depth wins.
+        // Edges span all visible depths. The deepest matching depth wins.
         for f in families {
             let family = f.family;
-            let (bands, x) = if family.lengths.len() > family.widths.len() {
-                (&family.lengths, l)
-            } else {
-                (&family.widths, w)
-            };
-            let mut matches = Band::covering(bands, x)
-                .flat_map(|band| band.indices.iter().copied())
-                .filter(|&i| {
-                    let [lo, hi, narrow, wide] = family.members[i].1;
-                    covers(w, narrow, wide)
-                        && (!at(w, wide) || wide == wmax)
-                        && covers(l, lo, hi)
-                        && (!at(l, hi) || hi == lmax)
-                        && f.visible(i)
-                });
+            let mut matches = f.covering(l, w).filter(|&i| {
+                let [_, hi, _, wide] = family.members[i].1;
+                width_matches(wide) && (!at(l, hi) || hi == lmax)
+            });
             let Some(first) = matches.next() else {
                 continue;
             };
@@ -1804,6 +1808,24 @@ Xa a bank";
             writeln!(explicit, "M{n} a g 0 0 core.FET.{i} length {l} width={w}")?;
         }
         assert_eq!(output(&cards(&src))?, output(&cards(&explicit))?);
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_upper_edges_before_holes_belong_to_the_ending_bin() -> Result<()> {
+        let bins = ".model nx.1 nmos level=54 lmin=0.1u lmax=0.2u wmin=0.5u wmax=1u
+.model nx.2 nmos level=54 lmin=1u lmax=10u wmin=0.5u wmax=1u
+.model nx.3 nmos level=54 lmin=0.1u lmax=0.2u wmin=5u wmax=10u";
+        for dims in ["l=0.2u w=0.8u", "l=0.15u w=1u", "l=0.2u w=1u"] {
+            let src = format!("{bins}\nM1 d g 0 0 nx {dims}");
+            let explicit = src.replace("0 nx ", "0 nx.1 ");
+            assert_eq!(output(&cards(&src))?, output(&cards(&explicit))?);
+        }
+        for dims in ["l=0.200001u w=1u", "l=0.2u w=1.00001u"] {
+            let src = format!("{bins}\nM1 d g 0 0 nx {dims}");
+            let err = output(&cards(&src)).unwrap_err();
+            assert!(err.to_string().contains("bin gap for nx"), "{err}");
+        }
         Ok(())
     }
 

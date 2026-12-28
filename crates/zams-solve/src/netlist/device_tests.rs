@@ -103,6 +103,46 @@ fn start(circuit: Circuit, uic: bool) -> Result<Simulator> {
 }
 
 #[test]
+fn tline_ic_supplies_the_remote_wave_for_one_delay_only() -> Result<()> {
+    let text = "* matched ports
+        .subckt cable p q params: bias=2
+        T1 p 0 q 0 IC={bias + 1},-20m,1,-40m F=50meg Z0=50
+        .ends
+        X1 a b cable m=2
+        Ra a 0 25
+        Rb b 0 25
+        .tran 100p 10n UIC";
+    let deck = crate::parse_spice_str(text, None)?;
+    let c = deck.builtin_builder()?.build()?;
+    let [a, b] = ["a", "b"].map(|name| c.node(name).unwrap());
+    let dc = c.dc(0., &Backend::Auto)?;
+    assert_eq!((dc[a.0], dc[b.0]), (0., 0.));
+    let mut sim = Simulator::new(c, deck.transient_config()?, vec![], true)?;
+    // Each matched load halves the opposite port's V + Z0 I.
+    for (time, near, far) in [(0., -0.5, 1.), (4.9e-9, -0.5, 1.), (5.1e-9, 0., 0.)] {
+        while sim.time < time {
+            sim.step(time)?;
+        }
+        assert!((sim.voltage(a) - near).abs() < 1e-9, "{time}: {:?}", sim.x);
+        assert!((sim.voltage(b) - far).abs() < 1e-9, "{time}: {:?}", sim.x);
+    }
+    Ok(())
+}
+
+#[test]
+fn tline_ic_checks_all_four_fields_in_both_readers() -> Result<()> {
+    for ic in ["1,2,3", "1,2,3,4,5", "1,2,{1/0},4", "1,2,3,4 ic=0,0,0,0"] {
+        let text = format!("* line\nT1 a 0 b 0 z0=50 td=1n ic={ic}\nRa a 0 50\nRb b 0 50");
+        let full = crate::parse_spice_str(&text, None).and_then(|d| d.builtin_builder()?.build());
+        for result in [parse_netlist(&text), full] {
+            let err = result.unwrap_err().to_string();
+            assert!(err.to_ascii_lowercase().contains("ic"), "{ic}: {err}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn jfet_ic_leaves_dc_bias_and_ideal_sources_alone() -> Result<()> {
     for (bias, uic_d, uic_g) in [
         ("Vdd rail 0 3\nRd rail d 1k\nRg g 0 1k", 1.5, -1.),

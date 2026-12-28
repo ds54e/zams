@@ -218,6 +218,56 @@ pub struct FeedbackBias {
     pub pinned: Vec<bool>,
 }
 
+/// Independent DC and small-signal linearizations at the same settled bias.
+/// All indices are in the original MNA order, before factor permutations.
+pub struct OperatingPointJacobian {
+    bias: Vec<f64>,
+    dc: (crate::linear::Matrix, crate::linear::Matrix),
+    ac: FrozenMatrix,
+}
+
+impl Circuit {
+    /// Inspect a cold operating point at time zero. Use a private numerical
+    /// generation so even a failed inspection leaves the caller's switches,
+    /// native history, convergence trace and attached DC cache alone.
+    pub fn inspect_operating_point(&self, backend: &Backend) -> Result<OperatingPointJacobian> {
+        let mut worker = self.clone();
+        worker.doctor = None;
+        worker.observations = Default::default();
+        worker.invalidate_caches()?;
+        let bias = worker.operating_point(None, None, backend)?;
+        let ac = FrozenMatrix::new(&worker, &bias)?;
+        let dc = worker.jacobians(0., &bias)?;
+        Ok(OperatingPointJacobian { bias, dc, ac })
+    }
+}
+
+impl OperatingPointJacobian {
+    pub fn bias(&self) -> &[f64] {
+        &self.bias
+    }
+
+    /// Residual and charge derivatives evaluated with the DC device laws.
+    pub fn dc_jacobians(&self) -> (&crate::linear::Matrix, &crate::linear::Matrix) {
+        (&self.dc.0, &self.dc.1)
+    }
+
+    /// CSC pattern and aligned G and C slots for G + jωC. Delays,
+    /// scattering and DC-only chords require additional frequency stamps.
+    pub fn ac_pencil(&self) -> Option<(&CscPattern, &[f64], &[f64])> {
+        let m = &self.ac;
+        if !m.line_delays.is_empty() || !m.channels.is_empty() || !m.dc_chords.is_empty() {
+            return None;
+        }
+        Some((&m.pattern, &m.conductance, &m.capacitance))
+    }
+
+    /// Apply the sweep's exact symmetry checks and build a separate plan.
+    pub fn complex_sym_plan(&self) -> Option<Arc<ComplexSymPlan>> {
+        self.ac.complex_sym_plan()
+    }
+}
+
 // A byte per CSC entry is enough for circuits with repeated extracted
 // capacitances. Key by the entire word to keep signs of zero distinct.
 struct TailIndex {
@@ -4022,6 +4072,145 @@ mod tests {
         (0..47)
             .map(|i| 10_f64.powf(f64::from((i * 13) % 43) / 7.))
             .collect()
+    }
+
+    #[test]
+    fn inspection_matches_dc_and_ac_slots_without_registering_probes() -> Result<()> {
+        use crate::linear::Matrix;
+        use std::sync::atomic::Ordering;
+
+        let bits = |a: &[f64]| a.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let rows = |a: &Matrix| {
+            (0..a.dim())
+                .flat_map(|i| a.row(i).iter().map(move |&(j, v)| (i, j, v.to_bits())))
+                .collect::<Vec<_>>()
+        };
+        for load in ["R2 out 0 2k", "D1 out 0 1p 25m\nG1 out 0 in 0 1u"] {
+            let mut c = parse_netlist(&format!(
+                "I1 0 in DC 0.3m AC 1\nR1 in out 1k\nC1 out 0 1n\nC2 in out 1p\n{load}"
+            ))?;
+            let cache = crate::DcopCache::new();
+            cache.attach(&mut c);
+            let version = c.observations.version.load(Ordering::Acquire);
+            let out = c.inspect_node_index("OUT").unwrap();
+            for name in ["Gnd", "0", "missing"] {
+                assert_eq!(c.inspect_node_index(name), None);
+            }
+            let view = c.inspect_operating_point(&Backend::Sparse)?;
+            assert_eq!(c.observations.version.load(Ordering::Acquire), version);
+            assert_eq!((cache.hits(), cache.misses()), (0, 0));
+            assert_eq!(c.dc_stats().iterations, 0);
+            assert_eq!(c.probe_node("out"), Some(Node(out)));
+            let bias = c.operating_point(None, None, &Backend::Sparse)?;
+            assert_eq!(bits(view.bias()), bits(&bias));
+            let (g, q) = c.jacobians(0., &bias)?;
+            let (flow, charge) = view.dc_jacobians();
+            assert_eq!(rows(flow), rows(&g));
+            assert_eq!(rows(charge), rows(&q));
+            let (pattern, conductance, capacitance) = view.ac_pencil().unwrap();
+            let (g, q) = c.ac_jacobians(0., &bias)?;
+            let csc = Csc::from(&g);
+            assert_eq!(pattern.n, bias.len());
+            assert_eq!(pattern.col_ptr, csc.offsets);
+            assert_eq!(pattern.row_idx, csc.row_indices);
+            assert_eq!(bits(conductance), bits(&csc.values));
+            for (j, col) in pattern.col_ptr.windows(2).enumerate() {
+                let slots = col[0]..col[1];
+                for (&i, &v) in pattern.row_idx[slots.clone()]
+                    .iter()
+                    .zip(&capacitance[slots])
+                {
+                    assert_eq!(v.to_bits(), q.get(i, j).to_bits());
+                }
+            }
+            let plan = view.complex_sym_plan();
+            assert_eq!(plan.is_some(), load.starts_with('R'));
+            if let Some(plan) = plan {
+                assert_eq!(plan.dim(), bias.len());
+                assert_eq!(plan.expected_values(), conductance.len());
+                let hz = 1.25e6;
+                let omega = hz * std::f64::consts::TAU;
+                let values: Vec<_> = conductance
+                    .iter()
+                    .zip(capacitance)
+                    .map(|(&g, &c)| Z::new(g, c * omega))
+                    .collect();
+                let mut ws = ComplexLdlWorkspace::new(&plan);
+                let mut x = c.ac_rhs(None)?;
+                plan.factor_into(&values, &mut ws).unwrap();
+                plan.apply_into(&ws, &mut x).unwrap();
+                let expected = c.ac_solve_symmetric(hz, None, &Backend::Sparse)?.unwrap();
+                for (a, b) in x.iter().zip(expected.x) {
+                    assert_eq!(
+                        [a.re, a.im].map(f64::to_bits),
+                        [b.re, b.im].map(f64::to_bits)
+                    );
+                }
+            }
+        }
+        let line = parse_netlist("Vin in 0 1\nT1 in 0 out 0 Z0=50 TD=1n\nRl out 0 50")?;
+        let view = line.inspect_operating_point(&Backend::Auto)?;
+        assert!(view.ac_pencil().is_none());
+        assert!(view.complex_sym_plan().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_isolates_switch_settling_and_failed_biases() -> Result<()> {
+        let deck =
+            "Vin in 0 1\nS1 in out in 0 sw\nR1 out 0 1k\n.model sw SW(ron=1 roff=1meg vt=0.5)";
+        let mut c = parse_netlist(deck)?;
+        let initial = c.switch_state_snapshot();
+        let view = c.inspect_operating_point(&Backend::Auto)?;
+        assert_eq!(c.switch_state_snapshot(), initial);
+        let bias = c.operating_point(None, None, &Backend::Auto)?;
+        assert_ne!(c.switch_state_snapshot(), initial);
+        assert!(crate::sparse_lu::same_stamp(view.bias(), &bias));
+
+        let mut floating = parse_netlist("I1 0 out 1m\nC1 out 0 1n")?;
+        let cache = crate::DcopCache::new();
+        cache.attach(&mut floating);
+        assert!(floating.inspect_operating_point(&Backend::Auto).is_err());
+        assert_eq!((cache.hits(), cache.misses()), (0, 0));
+        assert_eq!(floating.dc_stats().iterations, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_preserves_dc_ac_and_noise_bits_at_one_and_four_workers() -> Result<()> {
+        for load in ["R2 out 0 2k", "D1 out 0 1p 25m\nG1 out 0 in 0 1u"] {
+            let deck = format!("I1 0 in DC 0.3m AC 1\nR1 in out 1k\nC1 out 0 1n\n{load}");
+            for backend in [Backend::Auto, Backend::Sparse] {
+                let run = |observe, workers| -> Result<Vec<u64>> {
+                    let mut c = parse_netlist(&deck)?;
+                    c.set_osdi_workers(workers);
+                    if observe {
+                        let view = c.inspect_operating_point(&backend)?;
+                        assert!(view.ac_pencil().is_some());
+                        assert!(c.inspect_node_index("out").is_some());
+                    }
+                    let bias = c.operating_point(None, None, &backend)?;
+                    let mut bits: Vec<_> = bias.into_iter().map(f64::to_bits).collect();
+                    let grid = test_grid();
+                    let ac = c.map_ac_frequencies(&grid, None, workers, &backend, |p| p.x)?;
+                    bits.extend(
+                        ac.iter()
+                            .flatten()
+                            .flat_map(|z| [z.re.to_bits(), z.im.to_bits()]),
+                    );
+                    let output = (c.node("out").unwrap(), GROUND);
+                    let noise =
+                        c.noise_sweep_with_workers(&grid, output, "i1", workers, &backend)?;
+                    bits.extend(noise.into_iter().flat_map(noise_bits));
+                    Ok(bits)
+                };
+                let expected = run(false, 1)?;
+                for (observe, workers) in [(true, 1), (false, 4), (true, 4)] {
+                    assert_eq!(run(observe, workers)?, expected);
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

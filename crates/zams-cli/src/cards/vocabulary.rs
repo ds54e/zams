@@ -83,7 +83,8 @@ pub(crate) static ROWS: &[Row] = vocabulary! {
         "control", "run", "measure", "meas", "alter", "data", "else", "elseif", "end", "endc",
         "enddata", "endif", "endl", "ends", "func", "global", "if", "inc", "include", "lib",
         "model", "option", "options", "param", "params", "soa", "assert", "biaschk", "step",
-        "subckt", "temp", "trannoise", "save", "probe", "print", "ic", "nodeset", "vec"
+        "subckt", "macro", "eom", "title", "temp", "trannoise", "save", "probe", "print", "ic",
+        "nodeset", "vec"
     ];
     Spice Card Advisory => ["plot", "width"];
     Spice Option Configure => [

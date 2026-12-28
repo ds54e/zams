@@ -188,6 +188,7 @@ phases are cosine-referenced to source time zero, and THD is in percent.
   --spectrum      Report the HB spectrum and THD even when the deck contains hbac.
   --report full|summary  For a single-tone spectrum, summary gives one row per probe
                   with signed DC, fundamental peak and phase, THD (%) and HD2/HD3 (dBc).
+                  An unresolved fundamental leaves THD and both dBc fields empty.
                   Zero or unretained harmonics give empty dBc fields (null in JSON).
                   The default full report lists every retained harmonic.
   --source NAME   Apply a unit probe to this independent voltage or current source.
@@ -970,9 +971,6 @@ fn spectrum(
     // A repeating PWL can occupy only multiples of the requested grid.
     // Preserve its nonzero bins even when THD relative to bin one is undefined.
     let spectrum = Spectrum::projected(label, hb.frequency_hz, bins, ac_peak)?;
-    if summary {
-        spectrum.require_thd()?;
-    }
     if let Some(output) = output {
         write_spectrum(
             output,

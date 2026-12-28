@@ -825,6 +825,41 @@ Cload out 0 {cl:e}
     }
 
     #[test]
+    fn inspection_preserves_stb_injection_and_transpose_bits() -> Result<()> {
+        let c = buffer(NOMINAL)?;
+        let (branch, p, n, _) = c.stability_probe("Vloop")?;
+        let grid = band(1e3, 500e6).sweep.frequencies()?;
+        for mode in [LoopGain::Tian, LoopGain::Middlebrook] {
+            let probe = Probe { branch, p, n, mode };
+            let run = |observe, workers| {
+                c.with_lti(&Backend::Sparse, |_, bias, matrix| {
+                    matrix.parallel_sweep(&grid, workers, |hz, lu, work| {
+                        if observe {
+                            let before = lu.stats();
+                            let meta = lu.plan_metadata().unwrap();
+                            assert_eq!(meta.dimension, bias.len());
+                            assert_eq!(
+                                (meta.lower_nnz, meta.upper_nnz),
+                                (before.nnz_l, before.nnz_u)
+                            );
+                            assert_eq!(lu.stats(), before);
+                        }
+                        let s = Injections::new(bias.len()).sample(probe, &matrix, hz, lu, work)?;
+                        let t = s.crossing.return_ratio;
+                        let d = s.crossing.d_t_d_hz;
+                        Ok([t.re, t.im, d.re, d.im, s.slope.re, s.slope.im].map(f64::to_bits))
+                    })
+                })
+            };
+            let expected = run(false, 1)?;
+            for (observe, workers) in [(true, 1), (false, 4), (true, 4)] {
+                assert_eq!(run(observe, workers)?, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn one_and_four_workers_are_bit_identical() -> Result<()> {
         let c = buffer(NOMINAL)?;
         for mode in [LoopGain::Tian, LoopGain::Middlebrook] {

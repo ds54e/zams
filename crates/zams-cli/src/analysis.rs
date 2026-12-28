@@ -734,6 +734,11 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         } else {
             &[]
         },
+        if matches!(command, "op" | "dc" | "ac") {
+            crate::solver_options::FLAGS
+        } else {
+            &[]
+        },
         if supports_raw {
             &["--raw-out", "--raw-ascii"][..]
         } else {
@@ -807,6 +812,9 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
             writeln!(out, "{}", crate::help::COMPACT_SENS_HELP)?;
         }
         writeln!(out, "{COMMON_HELP}")?;
+        if matches!(command, "op" | "dc" | "ac") {
+            writeln!(out, "{}", crate::solver_options::HELP)?;
+        }
         if command == "op" {
             writeln!(out,"  --info oppoint|captab  Write zams.info/1 JSON with device margins or terminal capacitances
   --headroom-min V     Flag margins below V (oppoint)
@@ -998,13 +1006,16 @@ pub(super) fn cosim_sweep(flags: &Flags, include_dirs: &[std::path::PathBuf]) ->
 
 fn json_format(flags: &Flags) -> Result<bool> {
     match flags.get("--format").map(String::as_str).unwrap_or("csv") {
-        "csv" => Ok(false),
+        // CSV can stream directly to stdout. Captured results need the
+        // structured table for both CSV publication and the JSON envelope.
+        "csv" => Ok(crate::outcome::json()),
         "json" => Ok(true),
         _ => Err("--format requires csv or json".into()),
     }
 }
 
 fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()> {
+    let mut options = crate::solver_options::SolverOptions::take(&mut flags)?;
     // Reject invalid solver names before loading any deck or native model.
     if command == "hb" {
         hb::preconditioner(&flags)?;
@@ -1077,8 +1088,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
             flags.entry("--param-seed".into()).or_insert(seed);
         }
     }
-    // Only the deck form of wave four reaches the analysis table writer.
-    let json = json_format(&flags)? || (command == "four" && crate::outcome::json());
+    let json = json_format(&flags)?;
     // The Spectre deck may select noise or PXF after elaboration. Keep
     // the meters available for noise and hide them in the PXF source table.
     let possible_hb_noise = command == "hb"
@@ -1173,6 +1183,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
                 inputs
             }
         };
+    options.loaded();
     cards.invocation.command = match command {
         "dc" => Some("dc"),
         "dcmatch" => Some("dcmatch"),
@@ -1205,12 +1216,29 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     } else {
         Vec::new()
     };
+    if let Some(profile) = options.profile_path() {
+        // A single OP writes its RAW file directly. Other plots can also
+        // come from the deck's .control block.
+        for path in requests
+            .iter()
+            .map(|r| r.file.as_path())
+            .chain(flags.get("--raw-out").map(Path::new))
+        {
+            if crate::output_path(path).map_err(crate::outcome::output)? == profile {
+                return Err(crate::outcome::output(format!(
+                    "duplicate output {}",
+                    path.display()
+                )));
+            }
+        }
+    }
     if command == "ac" && cards.control.radians {
         flags.insert("control-radians".into(), String::new());
     }
     let grid = (mismatch(command) || (command == "mc" && flags.contains_key("--method")))
         .then(crate::front::DrawLedger::default);
     let mut plan = DeckPlan::with_grid_ledger(&cards, &flags, parasitics, grid.as_ref(), command)?;
+    options.planned(plan.template.point_count());
     if flags.contains_key("--emit-ngspice") {
         sens::validate_export(&cards, plan.template.point_count())?;
     }
@@ -1253,7 +1281,8 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
         crate::outcome::phase(crate::Exit::Usage);
         if flags.contains_key("--all-op") {
-            return all_op::run(&deck, &flags, dc_workers.unwrap(), out);
+            all_op::run(&deck, &flags, dc_workers.unwrap(), out)?;
+            return options.finish(command);
         }
         return loops::run(deck, &flags, budget, out);
     }
@@ -1275,7 +1304,8 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     } else {
         1
     };
-    sweep::run(&plan, command, &flags, json, budget, requests)
+    sweep::run(&plan, command, &flags, json, budget, requests)?;
+    options.finish(command)
 }
 
 /// Use the shooting card's scoped probe and frequency grid for the HB engine.
@@ -1698,6 +1728,7 @@ pub(crate) struct Table {
     op_raw: Option<raw::Plots<std::io::Cursor<Vec<u8>>>>,
     mc_files: Vec<std::path::PathBuf>,
     dc_sample: Option<Box<DcSample>>,
+    dc_raw: Option<Box<sweep::DcRaw>>,
     // Outer and inner DC coordinates already bound by deck elaboration.
     rebuilt_dc: [Option<f64>; 2],
     dc_continuation: Option<Box<RebuiltDc>>,
@@ -1736,13 +1767,13 @@ impl Table {
         Ok(())
     }
 
-    fn waveform_probes(
-        &mut self,
+    fn waveform_requests(
+        &self,
         deck: &LoadedDeck,
         c: &Circuit,
         flags: &Flags,
         analysis: raw::Analysis<'_>,
-    ) -> Result<(Vec<Probe>, Vec<raw::BoundSignal>)> {
+    ) -> Result<(Vec<Probe>, std::sync::Arc<[raw::Request]>)> {
         let selected =
             !flags.contains_key("--probe") && (deck.saves.requested() || deck.save_currents());
         let labels = if selected {
@@ -1753,9 +1784,8 @@ impl Table {
         let mut requests = self.requests.clone();
         // Native opvars require descriptor-backed bias samples. The stream
         // reconstructs the requested device values from the bias solution.
-        let bias_stream = matches!(analysis, raw::Analysis::Op | raw::Analysis::Dc(..))
-            && !requests.is_empty()
-            && labels.iter().any(|s| s.starts_with('@'));
+        let bias = matches!(analysis, raw::Analysis::Op | raw::Analysis::Dc(..));
+        let bias_stream = bias && !requests.is_empty() && labels.iter().any(|s| s.starts_with('@'));
         let explicit = if bias_stream {
             for req in std::sync::Arc::make_mut(&mut requests) {
                 if req.all() {
@@ -1774,9 +1804,33 @@ impl Table {
             } else {
                 flags.get("--probe").map(String::as_str)
             };
-            list.map_or_else(|| Ok(Vec::new()), Probe::parse_list)?
+            match list {
+                Some(list) => crate::deck::probe::list(list)
+                    .map(Probe::waveform)
+                    .collect::<Result<Vec<_>>>()?,
+                // Leave native bias defaults to StreamOpvars so that they
+                // retain device outputs alongside the extracted ports.
+                None if deck.parasitics.is_some()
+                    && requests.iter().any(raw::Request::all)
+                    && !(bias && c.traits().osdi) =>
+                {
+                    deck.default_probes(c)
+                }
+                None => Vec::new(),
+            }
         };
         distinct_probes(flags, &explicit)?;
+        Ok((explicit, requests))
+    }
+
+    fn waveform_selection(
+        &mut self,
+        deck: &LoadedDeck,
+        c: &Circuit,
+        flags: &Flags,
+        analysis: raw::Analysis<'_>,
+    ) -> Result<Vec<Probe>> {
+        let (explicit, requests) = self.waveform_requests(deck, c, flags, analysis)?;
         let probes = if requests.is_empty() {
             explicit
         } else {
@@ -1792,8 +1846,31 @@ impl Table {
             self.raw = Some(plots);
             probes
         };
+        if probes.is_empty() {
+            return Err("no waveform signals selected".into());
+        }
+        Ok(probes)
+    }
+
+    fn waveform_probes(
+        &mut self,
+        deck: &LoadedDeck,
+        c: &Circuit,
+        flags: &Flags,
+        analysis: raw::Analysis<'_>,
+    ) -> Result<(Vec<Probe>, Vec<raw::BoundSignal>)> {
+        let probes = self.waveform_selection(deck, c, flags, analysis)?;
+        Self::bind_probes(deck, c, analysis, probes)
+    }
+
+    fn bind_probes(
+        deck: &LoadedDeck,
+        c: &Circuit,
+        analysis: raw::Analysis<'_>,
+        probes: Vec<Probe>,
+    ) -> Result<(Vec<Probe>, Vec<raw::BoundSignal>)> {
         let bind = if matches!(analysis, raw::Analysis::Ac) {
-            raw::bind_ac
+            op::bind_ac_output
         } else {
             raw::bind_signal
         };
@@ -1804,9 +1881,6 @@ impl Table {
                 bind(deck, c, &label).map_err(|e| deck.saves.error(&label, e))
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        if nodes.is_empty() {
-            return Err("no waveform signals selected".into());
-        }
         Ok((probes, nodes))
     }
 
@@ -2180,21 +2254,22 @@ struct DcSample {
 // A .dc data= row without an inner source sweep is a single operating
 // point. Use the same zero coordinate as scalar DC in Monte Carlo.
 fn measure_dc_bias(
+    deck: &LoadedDeck,
     specs: &[crate::measure::Measure],
     c: &Circuit,
     x: &[f64],
     table: &mut Table,
 ) -> Result<()> {
     if let Some(sample) = &mut table.dc_sample {
-        let readings = crate::measure::start(&sample.specs, "dc", c)?;
+        let readings = crate::measure::start_selected(&sample.specs, deck, "dc", c)?;
         sample.values = readings
             .iter()
-            .map(|m| m.values(sample.at, |n| zams_solve::voltage(x, n)))
-            .collect();
+            .map(|m| m.state_values(c, sample.at, x))
+            .collect::<Result<_>>()?;
         return Ok(());
     }
-    let mut readings = crate::measure::start(specs, "dc", c)?;
-    crate::measure::sample_state(&mut readings, 0., x);
+    let mut readings = crate::measure::start_selected(specs, deck, "dc", c)?;
+    crate::measure::sample_at(&mut readings, c, 0., x)?;
     table.measure(&readings)
 }
 
@@ -2264,12 +2339,12 @@ fn nested_dc(
         }
     }
     for row in points.chunk_by(|a, b| a.outer == b.outer) {
-        let mut measures = crate::measure::start(specs, "dc", c)?;
+        let mut measures = crate::measure::start_selected(specs, deck, "dc", c)?;
         for point in row {
             resistances.check(0., &point.x)?;
             deck.check_swept_bias(c, &point.x)?;
             emit(table, point)?;
-            crate::measure::sample_state(&mut measures, point.inner, &point.x);
+            crate::measure::sample_at(&mut measures, c, point.inner, &point.x)?;
         }
         if !measures.is_empty() {
             writeln!(table.diagnostics, "{}={}", outer.source, row[0].outer)?;
@@ -2449,12 +2524,12 @@ impl crate::front::ParameterCurve<'_> {
         check_control_destinations(&deck, flags)?;
         self.bind(&mut deck)?;
         let c = dc_circuit(&deck, workers)?;
-        let mut readings = crate::measure::start(&deck.measures, "dc", &c)?;
+        let mut readings = crate::measure::start_deck(&deck, "dc", &c)?;
         let waveform = flags.contains_key("--probe") || !table.requests.is_empty();
         let mut labels = Vec::new();
         if waveform {
-            let (probes, _) =
-                table.waveform_probes(&deck, &c, flags, raw::Analysis::Dc(self.axis, None))?;
+            let probes =
+                table.waveform_selection(&deck, &c, flags, raw::Analysis::Dc(self.axis, None))?;
             labels.extend(probes.iter().map(ToString::to_string));
             table.columns(labels.iter().cloned())?;
         }
@@ -2468,7 +2543,7 @@ impl crate::front::ParameterCurve<'_> {
             load,
             |at, x, c, point| {
                 for m in &mut readings {
-                    m.sample_rebuilt(&c, at, x)
+                    m.sample_rebuilt(point, &c, at, x)
                         .map_err(crate::outcome::input_source)?;
                 }
                 if point.coordinates.contains_key(self.axis) {
@@ -2658,7 +2733,7 @@ fn dc(mut deck: LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) ->
     if let Some(sweep) = &sweep {
         sweep.set_start(&mut deck)?;
     }
-    let mut c = dc_circuit(&deck, workers)?;
+    let c = dc_circuit(&deck, workers)?;
     let (axes, analysis): (&[&str], _) = match &sweep {
         None => (&[], raw::Analysis::Op),
         Some(SourceSweep::Single { label, source, .. }) => {
@@ -2669,77 +2744,35 @@ fn dc(mut deck: LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) ->
             raw::Analysis::Dc(&inner.source, Some(&outer.source)),
         ),
     };
-    let (probes, nodes) = table.waveform_probes(&deck, &c, flags, analysis)?;
-    table.columns(
-        axes.iter()
-            .copied()
-            .map(str::to_owned)
-            .chain(probes.iter().map(ToString::to_string)),
-    )?;
-    let emit = |table: &mut Table, row: &mut [f64]| -> Result<()> {
-        if row.iter().any(|v| !v.is_finite()) {
-            return Err("non-finite analysis result".into());
-        }
-        table.numeric_row(row.iter().copied().map(Some));
-        if let Some(plot) = &mut table.raw {
-            // The fast axis is the RAW scale, while CSV lists the outer bias first.
-            if axes.len() == 2 {
-                row.swap(0, 1);
+    let probes = table.waveform_selection(&deck, &c, flags, analysis)?;
+    // Device currents such as MOS drain current need the full bias solution,
+    // just as they do for a deck .save selection.
+    let labels: Vec<_> = probes.iter().map(ToString::to_string).collect();
+    let names: Vec<_> = labels.iter().map(String::as_str).collect();
+    let signals = op::Signals::bind(&deck, &c, &[], &names)?;
+    table.columns(axes.iter().copied().map(str::to_owned).chain(labels))?;
+    let mut row = vec![0.; axes.len() + probes.len()];
+    op::biases(
+        &deck,
+        c,
+        &deck.measures,
+        op::Bias::Solve(sweep),
+        table,
+        |table, circuit, x, coordinates| {
+            let (prefix, values) = row.split_at_mut(coordinates.len());
+            prefix.copy_from_slice(coordinates);
+            signals.sample(circuit, x, values)?;
+            table.numeric_row(row.iter().copied().map(Some));
+            if let Some(plot) = &mut table.raw {
+                // RAW puts the fast axis first. CSV lists the outer bias first.
+                if coordinates.len() == 2 {
+                    row.swap(0, 1);
+                }
+                plot.row(&row)?;
             }
-            plot.row(row)?;
-        }
-        Ok(())
-    };
-    match &sweep {
-        None => {
-            let x = table_dc_bias(&deck, &mut c, table)?;
-            measure_dc_bias(&deck.measures, &c, &x, table)?;
-            let mut row = nodes.iter().map(|n| n.voltage(&x)).collect::<Vec<_>>();
-            emit(table, &mut row)
-        }
-        Some(SourceSweep::Nested { inner, outer }) => {
-            let mut row = Vec::with_capacity(2 + nodes.len());
-            nested_dc(
-                &deck,
-                &c,
-                &deck.measures,
-                inner,
-                outer,
-                table,
-                |table, point| {
-                    row.clear();
-                    row.extend([point.outer, point.inner]);
-                    row.extend(nodes.iter().map(|n| n.voltage(&point.x)));
-                    emit(table, &mut row)
-                },
-            )
-        }
-        Some(SourceSweep::Single { source, values, .. }) => {
-            let width = 1 + nodes.len();
-            let mut rows = Vec::with_capacity(values.len() * width);
-            let mut measurements = crate::measure::start(&deck.measures, "dc", &c)?;
-            let resistances = deck.resistances(&c)?;
-            let result = single_dc(
-                &deck,
-                &mut c,
-                &resistances,
-                source,
-                values,
-                &mut table.counters,
-                |value, x, _| {
-                    rows.push(value);
-                    rows.extend(nodes.iter().map(|n| n.voltage(x)));
-                    crate::measure::sample_state(&mut measurements, value, x);
-                    Ok(())
-                },
-            );
-            for row in rows.chunks_exact_mut(width) {
-                emit(table, row)?;
-            }
-            result?;
-            table.measure(&measurements)
-        }
-    }
+            Ok(())
+        },
+    )
 }
 
 pub(super) fn single_dc(

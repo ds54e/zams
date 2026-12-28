@@ -2,6 +2,16 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## 0.59.0 (2026-12-28)
+
+This release adds CPU-specific OSDI builds, solver profiling and sparse loop-gain sensitivities. The [release notes](.github/release-notes/v0.59.0.md) list all 98 tracked issues addressed across 17 P1/P2 batches.
+
+- **OSDI builds and provenance (Path A).** Opt into a single-target BSIM4 OSDI build with `--march x86-64-v3` (`-O2 -march=x86-64-v3 -fno-fast-math -ffp-contract=off`). Paired Linux builds use runtime CPUID checks to fall back to `x86-64-v2`. `check_osdi_isa.py` verifies each ELF image. Results matched at 0 ULP (`1T == 8T`) within each of `cx`, `ax`, `mx` and `vx`.
+- **Solver controls and observation.** `sim`, `op`, `dc` and `ac` accept typed `--batch-mode auto|solo` and `--profile-phase0 [PATH]` options. The signed v0.59–v0.62 hook ledger records behavior-neutral solver inspections. New checks audit OSDI and PDK provenance against the SBOM and keep `--moves` out of the crates.
+- **Parasitics and adjoints (Proof #1a, S1).** `tian_solve` reuses one sparse factorization per frequency for loop gain, full-capacitance `∂T/∂ω` and RC wire adjoints. `WireEdges` identifies individual resistors and capacitors. A lazy `TransposeSolve` reuses the forward factors.
+- **Extraction and mismatch.** DSPF and SPEF share a lexer. The PDK audit checks local mismatch scaling for SKY130 and IHP SG13G2. `DrawLedger` supports strict-key `base+shift` replay.
+- **Compatibility and analysis.** Changes cover Spectre, SPICE and Verilog-A front ends, `.meas`, `.alter`, `.control`, `.step`, RAW/CSV/JSON output, EM/IR AMG, PWL, transmission lines and Laplace sources. RF work covers noise figure, load-pull, harmonic balance and pole-zero XF. Other corrections cover studies, Monte Carlo, optimization, `pyzams`, the C API, ERC, `why` and co-simulation.
+
 ## 0.58.1 (2026-12-28)
 
 This release resolves 286 tracked issues across analyses, front ends, characterization, and cross-platform CI while preserving 0-ULP determinism. See the [release notes](.github/release-notes/v0.58.1.md) for details.

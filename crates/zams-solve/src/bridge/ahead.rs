@@ -82,6 +82,34 @@ impl Timeline {
         })
     }
 
+    // At a drive corner the first outgoing arc can decide a real-valued
+    // crossing at the corner itself. Publish only that instant. Keep the
+    // rest of the step private so the sealed checkpoint has no extra step
+    // to replay and the next advance can reuse the prediction.
+    pub(super) fn drain_boundary(&mut self, at: PhysTime) -> Result<()> {
+        let Some(mark) = self.restart.as_ref().filter(|m| m.at == at) else {
+            return self.advance_boundary(at);
+        };
+        if self.bindings.is_empty()
+            || !self.ahead.is_empty()
+            || !self.needs_outgoing_step(at, false)
+            || self.facts().freeze
+        {
+            return self.advance_boundary(at);
+        }
+        let state = mark.state.clone();
+        let Ok(step) = self.predict(at) else {
+            // Retry on the usual boundary path for its preview error handling.
+            self.sim.restore(&state)?;
+            return self.advance_boundary(at);
+        };
+        let events = self.queue_events(step.events.clone(), at, step.at, Vec::new());
+        self.ahead.push_back(step);
+        self.queue
+            .extend(events?.into_iter().take_while(|q| q.at == at));
+        Ok(())
+    }
+
     pub(super) fn run_ahead(&mut self) -> Result<()> {
         let mut end = self.ahead.back().map_or(self.through, |last| last.at);
         while self.ahead.len() < self.quota && self.stop.is_none_or(|stop| end < stop) {

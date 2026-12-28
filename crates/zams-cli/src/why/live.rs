@@ -34,7 +34,7 @@ pub(super) fn plan<'a>(cards: &'a Cards, flags: &'a Flags, rc: Parasitics) -> Re
 pub(super) fn single_point_error(cards: &Cards) -> Box<dyn std::error::Error> {
     let message = "this command requires a single deck point";
     // Attribute the refusal only when there is a single sweep declaration.
-    let mut sweeps = cards.lines.iter().filter_map(|line| {
+    let sweeps = cards.lines.iter().filter_map(|line| {
         let (head, args) = crate::cards::split(&line.text);
         if head.eq_ignore_ascii_case(".step")
             || (head.eq_ignore_ascii_case(".temp") && args.split_whitespace().count() > 1)
@@ -44,6 +44,11 @@ pub(super) fn single_point_error(cards: &Cards) -> Box<dyn std::error::Error> {
             None
         }
     });
+    let data = cards
+        .rows
+        .as_ref()
+        .filter(|axis| axis.rows.len() > 1 && !axis.swept_analyses.is_empty());
+    let mut sweeps = sweeps.chain(data.map(|axis| (".data", &axis.origin)));
     if let (Some((head, at)), None) = (sweeps.next(), sweeps.next()) {
         return Box::new(crate::outcome::CodedError {
             exit: crate::Exit::Input,

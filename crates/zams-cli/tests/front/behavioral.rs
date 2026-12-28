@@ -15,6 +15,62 @@ fn check_dc(deck: &Deck, probe: &str, expected: f64) {
 }
 
 #[test]
+fn func_formals_leave_voltage_and_current_probe_names_intact() {
+    let deck = Deck::new(
+        "probe scope
+.func gain(in) {in*v(in)}
+.func current(vs) {vs*I(Vs)}
+.func diff(a,b) {min(V (a,b),b)}
+Vs in 0 3
+Rs in 0 1
+Va a 0 5
+Vb b 0 1
+B1 x 0 V={gain(2)}
+B2 y 0 V={gain(v(in))}
+B3 z 0 V={current(2)}
+B4 w 0 V={diff(1,2)}
+.subckt cell in out
+B5 out 0 V={gain(2)}
+.ends
+X1 a local cell",
+    );
+    let csv = output(deck.run("dc", &["--probe", "v(x),v(y),v(z),v(w),v(local)"]));
+    assert_eq!(csv.lines().nth(1), Some("6,9,-6,2,10"));
+}
+
+#[test]
+fn laplace_uses_grouped_control_pairs_in_both_positions() {
+    for (card, expected) in [
+        ("E1 out 0 LAPLACE (a,0) 3", 6.),
+        ("E1 out 0 LAPLACE (a 0) 3", 6.),
+        ("E1 out 0 ( a, b ) LAPLACE 3", 3.),
+        ("G1 0 out LAPLACE (a,b) 3m", 3.),
+        ("G1 0 out (a 0) LAPLACE 3m", 6.),
+    ] {
+        let deck = Deck::new(&format!(
+            "grouped controls\nV1 a 0 2\nV2 b 0 1\n{card} / 1 1u\nRo out 0 1k"
+        ));
+        check_dc(&deck, "v(out)", expected);
+    }
+}
+
+#[test]
+fn laplace_shunts_do_not_mask_disconnected_controls() {
+    let circuit = "low pass
+V1 a 0 1 AC 1
+E1 out 0 LAPLACE (a,0) 1 / 1 1u
+.options rshunt=1e12";
+    check_dc(&Deck::new(circuit), "v(out)", 1.);
+    for (command, analysis) in [("ac", ".ac lin 2 1k 1Meg"), ("sim", ".tran 100n 8u uic")] {
+        let run = |src: &str| {
+            let deck = Deck::new(&format!("{src}\n{analysis}"));
+            output(deck.run(command, &["--probe", "v(out)"]))
+        };
+        assert_eq!(run(circuit), run(&circuit.replace("(a,0)", "a 0")));
+    }
+}
+
+#[test]
 fn subcircuit_voltage_source_uses_the_declared_global_return() {
     for rails in ["vdd vss", "vdd,vss"] {
         let deck = Deck::new(&format!(

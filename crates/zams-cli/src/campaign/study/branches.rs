@@ -1,7 +1,11 @@
 //! Each lane starts a fresh CLI process. This isolates both the HDL cwd and
 //! the process-wide result writer, even on a peer crash or journal error.
 use super::{fs, quoted, ExitCode, Flags, Json, Path, PathBuf, Result};
-use crate::{cosim::stim, outcome, Exit};
+use crate::{
+    cosim::stim,
+    machine::{array, object},
+    outcome, Exit,
+};
 use std::{
     collections::BTreeSet,
     io::Write,
@@ -134,20 +138,29 @@ impl Batch {
         }
         fs::write(dir.join("result.json"), &output.stdout).map_err(outcome::output)?;
         let text = std::str::from_utf8(&output.stdout).map_err(outcome::execution)?;
-        let mut detail = String::new();
-        Json::new(text, "cosim report")
-            .object(|key, j| {
-                let start = j.rest();
-                j.skip_value(80)?;
-                if matches!(key, "status" | "summary" | "diagnostics") {
-                    let value = &start[..start.len() - j.rest().len()];
-                    detail.push_str(&format!(",{key:?}:{value}"));
-                }
-                Ok(())
-            })
-            .map_err(outcome::execution)?;
+        let detail = branch_detail(text).map_err(outcome::execution)?;
         Ok((exit, detail))
     }
+}
+
+fn branch_detail(text: &str) -> Result<String> {
+    let child = object(text)?;
+    let mut detail = String::new();
+    for key in ["status", "summary", "diagnostics", "checks", "artifacts"] {
+        if let Some(value) = child.get(key) {
+            detail.push_str(&format!(",{key:?}:{value}"));
+        }
+    }
+    // A restore produces one cosim run, or none on an early error. Forward
+    // its original scalar tokens so the result writer builds the same metrics.
+    if let Some(runs) = child.get("runs") {
+        if let Some(run) = array(runs)?.first() {
+            if let Some(results) = object(run)?.get("results") {
+                detail.push_str(&format!(r#","results":{results}"#));
+            }
+        }
+    }
+    Ok(detail)
 }
 
 pub(super) fn run(args: &[String]) -> Result<ExitCode> {

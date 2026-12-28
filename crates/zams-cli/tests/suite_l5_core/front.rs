@@ -1101,6 +1101,38 @@ C2 x p 6e-14
 }
 
 #[test]
+fn mos_and_bjt_off_preserves_model_geometry_area_and_operands() {
+    let deck = Deck::new("");
+    for (device, model) in [
+        ("M1 d g 0 0 x OFF w=2u l=1u", "nmos(level=1 vto=.4 kp=1e-4)"),
+        ("M1 d g 0 0 x w=2u l=1u OfF", "nmos(vto=.4 kp=1e-4)"),
+        (
+            "M1 d g 0 0 x w off l 1u OFF",
+            "nmos(level=1 vto=.4 kp=1e-4)",
+        ),
+        (
+            "M1 d g 0 0 x w=2u l=1u OFF",
+            "nmos(level=54 vth0=.5 k1=.53 k2=-.0186)",
+        ),
+        ("Q1 d g 0 x OFF", "npn(is=1e-16 bf=100)"),
+        ("Q1 d g 0 0 x OFF", "npn(is=1e-16 bf=100)"),
+        ("Q1 d g 0 x 2 OFF", "npn(is=1e-16 bf=100)"),
+        ("Q1 d g 0 x area=2 OFF", "npn(is=1e-16 bf=100)"),
+        ("Q1 d g 0 x area=1 + off OFF", "npn(is=1e-16 bf=100)"),
+    ] {
+        let current = |card: &str| {
+            deck.write("test.sp", &format!("Start hint\n.param off=1\nVd d 0 1\nVg g 0 .65\n{card}\n.model x {model}\n.op\n.end"));
+            output(deck.run("dc", &["--probe", "i(vd)"]))
+        };
+        assert_eq!(
+            current(device),
+            current(&device.replace(" OFF", "").replace(" OfF", "")),
+            "{device}"
+        );
+    }
+}
+
+#[test]
 fn sim_uses_temperature_adjusted_resistance() {
     let deck = Deck::new(
         "temperature-dependent divider
@@ -1447,6 +1479,121 @@ fn measurements_include_the_settled_switch_at_tstop() {
             close(value.parse().unwrap(), expected, 1e-9);
         }
     }
+}
+
+#[test]
+fn device_measurements_share_transient_samples_with_voltage_and_branch_probes() {
+    let deck = Deck::new(
+        "Branch current measurement
+V1 a 0 PULSE(0 8 0 1n 1n 5n 20n)
+R1 a b 1k
+R2 b 0 3k
+C1 b 0 1p
+.save v(b) @r1[i]
+.print tran v(b) @r1[i]
+.tran 0.1n 20n
+.meas tran i5 find @R1[I] at=5n
+.meas tran alias find i(r1) at=5n
+.meas tran drop find v(a,b) at=5n
+.meas tran source find i(v1) at=5n
+.meas tran peak max @r1[i]
+.meas tran vpeak max v(a,b)
+.meas tran trip when @r1[i]=1m cross=1
+.meas tran vtrip when v(a,b)=1 cross=1
+.end",
+    );
+    for report in [
+        batch_report(&deck, &[]),
+        json::parse(&output(deck.run("sim", &["--json"]))),
+    ] {
+        let m = &report["runs"].array()[0]["measurements"];
+        let amps = m["i5"].number();
+        close(amps, 2.016e-3, 1e-7);
+        assert_eq!(amps, m["alias"].number());
+        close(amps, m["drop"].number() / 1000., 1e-15);
+        close(amps, -m["source"].number(), 1e-15);
+        close(m["peak"].number(), m["vpeak"].number() / 1000., 1e-15);
+        close(m["trip"].number(), m["vtrip"].number(), 1e-20);
+    }
+}
+
+#[test]
+fn ac_device_measurements_scale_both_current_components() {
+    let deck = Deck::new(
+        "AC resistor
+V1 a 0 AC 2 60
+R1 a 0 1k
+.ac lin 2 10 100
+.meas ac real_part find @r1[i] at=10
+.meas ac imaginary_part find ii(r1) at=100
+.meas ac magnitude find im(r1) at=100
+.end",
+    );
+    for report in [
+        batch_report(&deck, &[]),
+        json::parse(&output(deck.run("ac", &["--probe", "v(a)", "--json"]))),
+    ] {
+        let m = &report["runs"].array()[0]["measurements"];
+        close(m["real_part"].number(), 1e-3, 1e-15);
+        close(m["imaginary_part"].number(), 3_f64.sqrt() * 1e-3, 1e-15);
+        close(m["magnitude"].number(), 2e-3, 1e-15);
+    }
+}
+
+#[test]
+fn device_measurements_bind_scoped_mos_outputs_without_saves() {
+    let deck = Deck::new(
+        "Scoped MOS
+.model n nmos(level=1 vto=.4 kp=100u)
+.subckt cell d g
+M1 d g 0 0 n w=2u l=1u
+.meas dc local find @m1[id] at=1
+.ends
+X1 d g cell
+Vd d 0 1
+Vg g 0 0
+.dc Vg 0 1 .1
+.meas dc drain find i(x1.m1) at=1
+.meas dc slope find @x1.m1[gm] at=1
+.meas dc mid find @x1.m1[id] when @x1.m1[gm]=80u rise=1
+.end",
+    );
+    for report in [
+        batch_report(&deck, &[]),
+        json::parse(&output(deck.run("dc", &["--probe", "v(g)", "--json"]))),
+    ] {
+        let m = &report["runs"].array()[0]["measurements"];
+        close(m["x1.local"].number(), 36e-6, 2e-12);
+        assert_eq!(m["x1.local"].number(), m["drain"].number());
+        close(m["slope"].number(), 120e-6, 1e-15);
+        close(m["mid"].number(), 16e-6, 2e-12);
+    }
+}
+
+#[test]
+fn device_measurements_sample_time_varying_mos_operating_points() {
+    let circuit = "Ramp
+Vd d 0 1
+Vg g 0 PWL(0 0 1n 1)
+.model n nmos(level=1 vto=.4 kp=100u)
+M1 d g 0 0 n w=2u l=1u
+.tran 100p 2n
+.meas tran start find @m1[id] at=0
+.meas tran endval find @m1[id] at=2n
+.meas tran peak max @m1[gm]
+.end";
+    let deck = Deck::new(circuit);
+    let report = json::parse(&output(deck.run("sim", &["--probe", "v(g)", "--json"])));
+    let m = &report["runs"].array()[0]["measurements"];
+    close(m["start"].number(), 0., 2e-12);
+    close(m["endval"].number(), 36e-6, 2e-12);
+    close(m["peak"].number(), 120e-6, 1e-15);
+
+    deck.write("test.sp", &circuit.replace("@m1[gm]", "@m1[bad]"));
+    let failed = deck.run("sim", &["--probe", "v(g)"]);
+    assert!(!failed.status.success());
+    let log = String::from_utf8_lossy(&failed.stderr);
+    assert!(log.contains("test.sp:9: unknown MOS1 opvar bad"), "{log}");
 }
 
 #[test]
@@ -3252,6 +3399,45 @@ V1 out 0 {gain*bias+extra}
 }
 
 #[test]
+fn alter_nodeset_overrides_only_the_selected_latch_node() {
+    let deck = Deck::new(
+        "Two latch states
+Vd d 0 1.8
+.model n nmos(level=1 vto=0.5 kp=100u lambda=0.05)
+.model p pmos(level=1 vto=-0.5 kp=40u lambda=0.05)
+Mn1 q  qb 0 0 n w=2u l=1u
+Mp1 q  qb d d p w=5u l=1u
+Mn2 qb q  0 0 n w=2u l=1u
+Mp2 qb q  d d p w=5u l=1u
+.nodeset v(q)=0 v(d)=1.8
+.alter high
+.NodeSet v(Q)=1.8
+.alter base",
+    );
+    let csv = output(deck.run("dc", &["--probe", "v(q)"]));
+    let values = csv
+        .lines()
+        .skip(1)
+        .map(|row| row.split_once(',').unwrap().1.parse::<f64>().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(values.len(), 3);
+    for (value, expected) in values.into_iter().zip([0., 1.8, 0.]) {
+        close(value, expected, 1e-6);
+    }
+    deck.write(
+        "test.sp",
+        "Conflict\nR1 q 0 1k\n.nodeset v(q)=0\n.alter\n.nodeset v(q)=1\n.nodeset v(q)=2",
+    );
+    let run = deck.run("dc", &["--probe", "v(q)"]);
+    assert_eq!(run.status.code(), Some(3));
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        err.contains("conflicting .nodeset values for V(q): 1 and 2"),
+        "{err}"
+    );
+}
+
+#[test]
 fn alter_step_uses_only_selected_includes_and_locates_nested_directives() {
     let deck = Deck::new(
         "selected step
@@ -3345,6 +3531,11 @@ fn file_waveforms_keep_independent_dc_ac_and_transient_values() {
     for (volts, amps) in [
         ("DC {bias} PWL FILE=\"v.txt\" AC 3", "4 PWL FILE=\"i.txt\""),
         ("2 AC 3 PWL(FILE=\"v.txt\")", "dc 4 PWL FILE=\"i.txt\""),
+        (
+            "DC={bias} AC=3 PWL FILE=\"v.txt\"",
+            "PWL(FILE=\"i.txt\") DC=4",
+        ),
+        ("PWL(FILE=\"v.txt\") AC=3 DC=2", "DC=4 PWL FILE=\"i.txt\""),
     ] {
         let deck = Deck::new(&format!("sources\n.param bias=2\nV1 in 0 {volts}\nI1 0 out {amps}\nR1 out 0 1\n.tran 1n 2n\n.ac lin 1 10 10"));
         deck.write("v.txt", "0 0\n2n 1\n");
@@ -3366,6 +3557,19 @@ fn file_waveforms_keep_independent_dc_ac_and_transient_values() {
             output(reference.run("sim", &probes))
         );
     }
+}
+
+#[test]
+fn file_waveform_with_ac_only_uses_first_sample_for_bias() {
+    let deck =
+        Deck::new("AC drive\nI1 0 out AC=2 90 PWL FILE='i.txt'\nR1 out 0 1\n.ac lin 1 10 10");
+    deck.write("i.txt", "0 0.8\n1m 1.2\n");
+    assert_eq!(
+        output(deck.run("dc", &["--probe", "v(out)"])),
+        "v(out)\n0.8\n"
+    );
+    let ac = output(deck.run("ac", &["--probe", "v(out)"]));
+    assert!(ac.ends_with(",2,90\n"), "{ac}");
 }
 
 #[test]
@@ -7953,14 +8157,17 @@ Vg g 0 0";
             &format!(
                 "{circuit}\n{sweep}
 .meas dc gate when v(g)=0.75 rise=1
-.meas dc id_on find i(Vd) at=1"
+.meas dc id_on find i(Vd) at=1
+.meas dc drain find @m1[ids] at=1"
             ),
         );
         let probe = deck.run("dc", &["--probe", "v(g)"]);
         let table = deck.run("dc", &[]);
         let log = String::from_utf8_lossy(&table.stderr);
         assert!(
-            log.contains("gate = 7.50000000000000000e-1") && log.contains("id_on = "),
+            log.contains("gate = 7.50000000000000000e-1")
+                && log.contains("id_on = ")
+                && log.contains("drain = 1.00000000000000002e-3"),
             "{log}"
         );
         assert_eq!(table.stderr, probe.stderr);

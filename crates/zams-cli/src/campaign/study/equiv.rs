@@ -74,32 +74,44 @@ impl Trace<'_> {
         self.v[i] + u * (self.v[i + 1] - self.v[i])
     }
 
-    // One event per monotone excursion. Flat samples and extra solver
-    // breakpoints on a ramp must not change the event count.
-    fn events(self, step: bool) -> Vec<usize> {
-        let mut edges = Vec::new();
+    // Measure excursions from the running extrema so gradual ramps count
+    // even when each individual sample moves less than the threshold.
+    fn extrema(self, step: bool, threshold: f64) -> Vec<usize> {
+        let mut turns = Vec::new();
         let mut rising = None;
-        for (i, p) in self.v.windows(2).enumerate() {
-            if p[1] != p[0] {
-                let up = Some(p[1] > p[0]);
-                if step || rising != up {
-                    edges.push(i + 1);
-                }
-                rising = up;
+        let (mut low, mut high) = (0, 0);
+        for i in 1..self.v.len() {
+            if self.v[i] <= self.v[low] {
+                low = i;
             }
+            if self.v[i] >= self.v[high] {
+                high = i;
+            }
+            if low == high || self.v[high] - self.v[low] < threshold {
+                continue;
+            }
+            let up = Some(high > low);
+            if step || rising != up {
+                turns.push(low.min(high));
+            }
+            rising = up;
+            low = i;
+            high = i;
         }
-        edges
+        // A small rebound at the end must not reduce the final pulse's prominence.
+        if let Some(up) = rising {
+            turns.push(if up { high } else { low });
+        }
+        turns
     }
 
     // Width at half prominence for analog pulses, edge to edge for steps.
-    fn pulses(self, edges: &[usize], steps: &[bool]) -> Vec<(f64, bool, f64, f64)> {
+    fn pulses(self, turns: &[usize], steps: &[bool]) -> Vec<(f64, bool, f64, f64)> {
         let mut pulses = Vec::new();
-        for (k, pair) in edges.windows(2).enumerate() {
-            let (i, j) = (pair[0], pair[1]);
-            let peak = self.v[j - 1];
-            let end = edges.get(k + 2).copied().unwrap_or(self.v.len());
-            let left = peak - self.v[i - 1];
-            let right = peak - self.v[end - 1];
+        for &[i, j, end] in turns.array_windows() {
+            let peak = self.v[j];
+            let left = peak - self.v[i];
+            let right = peak - self.v[end];
             if left.signum() != right.signum() {
                 continue;
             }
@@ -112,10 +124,10 @@ impl Trace<'_> {
                 let f = (half - self.v[n - 1]) / (self.v[n] - self.v[n - 1]);
                 self.t[n - 1] + f * (self.t[n] - self.t[n - 1])
             };
-            let start = (i..j)
+            let start = (i + 1..=j)
                 .find(|&n| (peak - self.v[n]).abs() <= amp * 0.5)
                 .unwrap();
-            let stop = (j..end)
+            let stop = (j + 1..=end)
                 .find(|&n| (peak - self.v[n]).abs() >= amp * 0.5)
                 .unwrap();
             pulses.push((
@@ -280,9 +292,12 @@ pub fn compare(a: Trace<'_>, b: Trace<'_>, l: Limits, mode: Mode, bidirectional:
     };
     let sa = steps(a, b, mode == Mode::RnmA);
     let sb = steps(b, a, mode == Mode::RnmB);
-    let ea = a.events(mode == Mode::RnmA);
-    let eb = b.events(mode == Mode::RnmB);
-    r.events = [ea.len(), eb.len()];
+    // Equality counts, and even a pulse inside the voltage tolerance may
+    // qualify under a tighter explicit glitch limit.
+    let threshold = l.epsilon.min(l.amplitude);
+    let ea = a.extrema(mode == Mode::RnmA, threshold);
+    let eb = b.extrema(mode == Mode::RnmB, threshold);
+    r.events = [ea.windows(2).len(), eb.windows(2).len()];
     let shift = b.t[0] - a.t[0];
     // Nondecreasing shift implies span(B) >= span(A). The reverse
     // implies equality, pinning both endpoint shifts and every shift
@@ -312,8 +327,8 @@ pub fn compare(a: Trace<'_>, b: Trace<'_>, l: Limits, mode: Mode, bidirectional:
         [covers(a, b, l, &sa, &sb), covers(b, a, l, &sb, &sa)]
     };
     // Match qualifying excursions one-to-one in chronological order.
-    let qualified = |x: Trace<'_>, edges: &[usize], steps: &[bool]| {
-        x.pulses(edges, steps)
+    let qualified = |x: Trace<'_>, turns: &[usize], steps: &[bool]| {
+        x.pulses(turns, steps)
             .into_iter()
             .filter(|&(_, _, amp, width)| amp >= l.amplitude && width >= l.width)
             .collect::<Vec<_>>()
@@ -327,7 +342,7 @@ pub fn compare(a: Trace<'_>, b: Trace<'_>, l: Limits, mode: Mode, bidirectional:
             .any(|(x, y)| x.1 != y.1 || (x.0 - y.0).abs() > l.delta)
     {
         "UNMATCHED_GLITCH"
-    } else if ea.len() != eb.len() {
+    } else if r.events[0] != r.events[1] {
         "EVENT_COUNT_MISMATCH"
     } else if ordered {
         "PASS"

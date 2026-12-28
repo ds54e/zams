@@ -5,6 +5,7 @@
 //! with area and sidewall geometry. A named C model supplies a nominal CAP
 //! or area and perimeter capacitance, adjusted at the instance temperature.
 //! T accepts four differential terminals and Z0 with TD or F and optional NL.
+//! IC=v1,i1,v2,i2 supplies the initial port voltages and inward currents for UIC.
 //! O accepts four terminals and a named LTRA model. LEN, L and C are
 //! required. R and G default to zero. RS and GD specify optional loss slopes.
 //! Constant scalar loss uses segmented Branin propagation in transient analysis.
@@ -754,6 +755,39 @@ fn instance_temperature<const N: usize>(params: &InstanceValues<N>, ambient: f64
     Ok(temp)
 }
 
+enum DiodeLaw {
+    Basic,
+    Scaled,
+    Foundry,
+}
+
+// Keep sensitivity checks and stamping on the same junction law. AREA alone
+// can scale a Shockley junction, but breakdown with geometry needs the full law.
+fn diode_instance(card: &ModelCard, args: &[&str]) -> Result<(InstanceValues<6>, DiodeLaw)> {
+    let instance = instance_values(args, &["area", "pj", "m", "off", "temp", "dtemp"])?;
+    let basic = |k: &str| BASIC_DIODE_PARAMETERS.contains(&k);
+    let law = if card.value("is") != Some(0.)
+        && instance.get("area").is_none_or(|&v| v == 1.)
+        && !instance.contains_key("pj")
+        && card.numeric.iter().all(|(k, _)| basic(k))
+    {
+        DiodeLaw::Basic
+    } else if card.get("level", 1.) == 1.
+        && card.get("is", 1e-14) > 0.
+        && card.value("bv").is_none()
+        && !instance.contains_key("pj")
+        && card
+            .numeric
+            .iter()
+            .all(|(k, _)| basic(k) || matches!(k.as_str(), "level" | "area"))
+    {
+        DiodeLaw::Scaled
+    } else {
+        DiodeLaw::Foundry
+    };
+    Ok((instance, law))
+}
+
 fn stamp_diode<'a>(
     builder: &mut CircuitBuilder,
     (p, n): (crate::Node, crate::Node),
@@ -769,7 +803,7 @@ fn stamp_diode<'a>(
         if card.model_type != "d" {
             return Err(error("expected diode model"));
         }
-        let instance = instance_values(&params[1..], &["area", "pj", "m", "off", "temp", "dtemp"])?;
+        let (instance, law) = diode_instance(card, &params[1..])?;
         if instance.contains_key("temp") || instance.contains_key("dtemp") {
             let (ambient, nominal) = temperatures.unwrap_or((27., 27.));
             temperatures = Some((instance_temperature(&instance, ambient)?, nominal));
@@ -778,16 +812,7 @@ fn stamp_diode<'a>(
             return Err(error("diode OFF must be zero or one"));
         }
         copies *= instance.get("m").copied().unwrap_or(1.);
-        // The compact Shockley law needs positive IS. Use the level-1
-        // junction law for pure breakdown clamps and junction capacitors.
-        let extended = card.value("is") == Some(0.)
-            || instance.get("area").is_some_and(|&v| v != 1.)
-            || instance.contains_key("pj")
-            || card
-                .numeric
-                .iter()
-                .any(|(k, _)| !BASIC_DIODE_PARAMETERS.contains(&k.as_str()));
-        if extended {
+        if !matches!(law, DiodeLaw::Basic) {
             let pget = |key, default| instance.get(key).copied().unwrap_or(default);
             let get = |key, default| card.get(key, default);
             let selector = |key, default, allowed: &[u8]| {
@@ -842,15 +867,7 @@ fn stamp_diode<'a>(
             let kelvin = temperatures.map_or(27., |t| t.0) + 273.15;
             // LEVEL=1 and positive geometry alone still describe one
             // Shockley junction. Retain model-card units for sensitivities.
-            if process.level == 1
-                && model.isat > 0.
-                && model.breakdown.is_none()
-                && !instance.contains_key("pj")
-                && card.numeric.iter().all(|(k, _)| {
-                    BASIC_DIODE_PARAMETERS.contains(&k.as_str())
-                        || matches!(k.as_str(), "level" | "area")
-                })
-            {
+            if matches!(law, DiodeLaw::Scaled) {
                 let nominal = tnom + 273.15;
                 if nominal <= 0. || kelvin <= 0. || vt <= 0. {
                     return Err(error("invalid diode temperature scaling"));
@@ -1577,11 +1594,16 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                     let q = b.node_at(p2, Some(&location));
                     let m = b.node_at(n2, Some(&location));
                     let fields = hierarchy::assignments(opts)?;
-                    let params = fields.iter().map(|(k, v)| {
-                        let value = eval(v).map_err(|e| parameter_error(k, v, e))?;
-                        Ok((k.as_str(), value))
-                    });
-                    add_tline(&mut b, [p, n, q, m], params, 1., w[0], Some(&location))?;
+                    let params = fields.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+                    add_tline(
+                        &mut b,
+                        [p, n, q, m],
+                        params,
+                        eval,
+                        1.,
+                        false,
+                        (w[0], Some(&location)),
+                    )?;
                 }
                 (b'r', [r]) if !models.contains_key(r) => {
                     b.spice_resistor(p, n, resistance.stamp(r).or_else(|_| eval(r))?)
@@ -2451,14 +2473,23 @@ fn add_line(
 fn add_tline<'a>(
     b: &mut CircuitBuilder,
     [p1, n1, p2, n2]: [crate::Node; 4],
-    opts: impl Iterator<Item = Result<(&'a str, f64)>>,
+    opts: impl Iterator<Item = (&'a str, &'a str)>,
+    eval: impl Fn(&str) -> Result<f64>,
     copies: f64,
-    name: &str,
-    loc: Option<&SourceLine>,
+    uic: bool,
+    (name, loc): (&str, Option<&SourceLine>),
 ) -> Result<()> {
     let (mut z0, mut td, mut f, mut nl, mut m) = (None, None, None, None, None);
-    for field in opts {
-        let (key, value) = field?;
+    let mut ic = None;
+    for (key, text) in opts {
+        if key == "ic" {
+            if ic.is_some() {
+                return Err(error("repeated Tline parameter ic"));
+            }
+            ic = Some(hierarchy::tline_ic(text, &eval)?);
+            continue;
+        }
+        let value = eval(text).map_err(|e| parameter_error(key, text, e))?;
         let field = match key {
             "z0" => &mut z0,
             "td" => &mut td,
@@ -2495,6 +2526,25 @@ fn add_tline<'a>(
         },
         copies,
     )?;
+    if let Some([v1, a1, v2, a2]) = ic.filter(|_| uic) {
+        // The port rows solve V - Z0 I = (V + Z0 I)_remote(t - TD).
+        // Supply the pre-zero wave on each row until the first real launch
+        // arrives. Equal-time knots hand off to the delay history at TD.
+        // IC currents are per copy, so use the card impedance here.
+        for (row, wave) in [(i1, v2 + z0 * a2), (i2, v1 + z0 * a1)] {
+            if !wave.is_finite() {
+                return Err(error("non-finite Tline IC wave"));
+            }
+            if wave != 0. {
+                b.set_next_source_bias(0.)?;
+                b.current(
+                    GROUND,
+                    row,
+                    Source::Pwl(vec![(0., wave), (td, wave), (td, 0.)]),
+                );
+            }
+        }
+    }
     b.branches.insert(name.to_owned(), i1);
     if let Some(loc) = loc {
         b.record_source_line(i2, loc.clone());
@@ -2633,6 +2683,12 @@ impl SpiceDeck {
             .iter()
             .map(|e| (e.kind, e.args.as_slice()))
             .chain(self.expansion.kinds_and_args())
+    }
+
+    /// Check for line startup data without flattening repeated subcircuits.
+    pub fn has_tline_ic(&self) -> bool {
+        self.kinds_and_args()
+            .any(|(kind, args)| kind == 't' && args.iter().step_by(2).any(|key| key == "ic"))
     }
 
     /// Materialize and cache the ordered flat view on first access.
@@ -2916,6 +2972,20 @@ impl SpiceDeck {
             || GROUND,
         )?;
         Ok(device.point(pins, caps))
+    }
+
+    /// Whether a flattened diode uses the foundry junction stamp.
+    pub fn uses_foundry_diode(&self, element: &SpiceElement) -> Result<bool> {
+        let Some((model, args)) = element.args.split_first().filter(|_| element.kind == 'd') else {
+            return Ok(false);
+        };
+        let Some(card) = self.models.get(model).filter(|c| c.model_type == "d") else {
+            return Ok(false);
+        };
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let (_, law) =
+            diode_instance(card, &args).map_err(|e| located(element.location.as_ref(), e))?;
+        Ok(matches!(law, DiodeLaw::Foundry))
     }
 
     /// Bind an expanded JFET's DC channel conductance as a function of its
@@ -3221,9 +3291,16 @@ impl SpiceDeck {
                         let &[_, _, q, m] = element.nodes else {
                             return Err(error("Tline requires four terminals"));
                         };
-                        let params = pairs(opts)?.map(|(k, v)| Ok((k, number(v)?)));
-                        add_tline(b, [p, n, q, m], params, element.multiplier, name, loc)
-                            .map_err(|e| located(loc, e))?;
+                        add_tline(
+                            b,
+                            [p, n, q, m],
+                            pairs(opts)?,
+                            number,
+                            element.multiplier,
+                            self.tran_uic,
+                            (name, loc),
+                        )
+                        .map_err(|e| located(loc, e))?;
                     }
                     ('r', [r]) if !self.models.contains_key(r) => {
                         let value = match element.literal {

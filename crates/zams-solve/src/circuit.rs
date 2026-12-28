@@ -21,6 +21,7 @@ pub use hb::{
 };
 #[path = "lti.rs"]
 mod lti;
+pub use lti::OperatingPointJacobian;
 pub use lti::{
     AcDispatchKind, FeedbackBias, NoisePoint, PoleZero, PortPoint, StabilityPoint, XfPoint,
     XfSource, XfTable,
@@ -13207,6 +13208,16 @@ impl Circuit {
     pub fn is_osdi_flow_unknown(&self, index: usize) -> bool {
         self.core.layouts.iter().any(|l| l.has_flow_row(index))
     }
+    /// Resolve a voltage probe to an MNA row without registering a probe
+    /// or pinning a node for future reductions. Ground has no matrix row.
+    pub fn inspect_node_index(&self, name: &str) -> Option<usize> {
+        let node = resolve_probe(&self.core.names, name)?;
+        if node == GROUND || self.evolution.as_ref().is_some_and(|m| m.replaced[node.0]) {
+            return None;
+        }
+        Some(node.0)
+    }
+
     pub fn node(&self, name: &str) -> Option<Node> {
         if name == "0" || name.eq_ignore_ascii_case("gnd") {
             Some(GROUND)

@@ -454,6 +454,82 @@ fn closed_result_pipe_is_a_quiet_output_failure() {
 }
 
 #[test]
+fn explicit_csv_keeps_analysis_tables_for_files_and_json() {
+    let b = Case::new();
+    b.write(
+        "divider.sp",
+        "divider
+V1 in 0 DC 1 AC 1
+R1 in out 1k
+R2 out 0 1k
+.dc V1 0 1 1
+.ac lin 2 1meg 10meg
+.noise v(out) V1 lin 2 1meg 10meg
+.sens v(out)
+.end",
+    );
+    for args in [
+        &["ac", "divider.sp", "--probe", "v(out)"][..],
+        &["noise", "divider.sp"],
+        &["sens", "divider.sp"],
+        &["mc", "divider.sp", "--probe", "v(out)", "--runs", "2"],
+        &["op", "divider.sp"],
+        &["dc", "divider.sp", "--probe", "v(out)"],
+    ] {
+        let csv = [args, &["--format", "csv"]].concat();
+        assert_eq!(b.run(&csv, 0), b.run(args, 0));
+        b.run(&[args, &["--out", "default.csv"]].concat(), 0);
+        b.run(&[&csv[..], &["--out", "explicit.csv"]].concat(), 0);
+        assert_eq!(b.read("explicit.csv"), b.read("default.csv"));
+
+        let expected = b.run(&[args, &["--json"]].concat(), 0);
+        assert_eq!(b.run(&[&csv[..], &["--json"]].concat(), 0), expected);
+        b.run(&[&csv[..], &["--out", "table.json"]].concat(), 0);
+        let doc = parse(&b.read("table.json"));
+        let rows = doc["runs"].array()[0]["table"]["rows"].array();
+        assert_eq!(rows.len() + 1, b.read("default.csv").lines().count());
+    }
+}
+
+#[test]
+fn input_diagnostics_locate_deck_cards_including_nested_files() {
+    let b = Case::new();
+    let part = if cfg!(windows) {
+        "bad part.inc"
+    } else {
+        "bad: part:2: test.inc"
+    };
+    b.write(part, "* broken device\nD1 a b unknown\n");
+    b.write("inc.sp", &format!("* root\n.include \"{part}\"\n.op\n.end"));
+    b.write("bad.sp", "* t\nV1 in 0 1\nR1 in\n.op\n.end");
+    b.write("missing.sp", "* t\n.include missing.inc\n.end");
+    b.write(
+        "bad.scs",
+        "simulator lang=spectre\nr (a 0) resistor r=missing\nop1 dc",
+    );
+    for (args, file, line) in [
+        (&["bad.sp"][..], "bad.sp", 3),
+        (&["check", "--netlist", "bad.sp"], "bad.sp", 3),
+        (&["op", "inc.sp"], part, 2),
+        (&["inc.sp"], part, 2),
+        (&["op", "missing.sp"], "missing.sp", 2),
+        (&["bad.scs"], "bad.scs", 2),
+    ] {
+        let doc = b.doc(args, 3);
+        let d = &doc["diagnostics"].array()[0];
+        let path = b.0.join(file).canonicalize().unwrap();
+        assert_eq!(d["file"].string(), path.to_str().unwrap());
+        assert_eq!(d["line"].number(), f64::from(line));
+        assert!(d["message"]
+            .string()
+            .contains(&format!("{}:{line}:", path.display())));
+    }
+    let doc = b.doc(&["op", "absent.sp"], 3);
+    let d = &doc["diagnostics"].array()[0];
+    assert!(matches!(d["file"], Json::Null) && matches!(d["line"], Json::Null));
+}
+
+#[test]
 fn csv_and_json_files_preserve_all_rows_and_exclude_the_report_hash() {
     let b = Case::new();
     b.write(
@@ -572,6 +648,395 @@ fn direct_failure_reports_replace_stale_files_and_keep_solved_points() {
                 assert_eq!(b.read("partial.csv").lines().count(), 2);
             }
         }
+    }
+}
+
+#[test]
+fn issue_1250_failed_sim_sweep_keeps_completed_measurements_and_names_the_failed_point() {
+    let b = Case::new();
+    b.write(
+        "sweep.sp",
+        "* log domain failure at the last point
+.param lim=1
+V1 in 0 PWL(0 0 10u 1)
+R1 in out 1k
+C1 out 0 10p
+B1 x 0 V={ln(lim-v(in))}
+R2 x 0 1k
+.step param lim list 3 2 0.5
+.tran 1u 10u
+.meas tran pk max v(out)
+.end",
+    );
+    let sim = ["sim", "sweep.sp", "--probe", "v(out)"];
+    let stdout = b.doc(&[&sim[..], &["-o", "out.json"]].concat(), 4);
+    let csv = b.run(&[&sim[..], &["--json-out", "alias.json"]].concat(), 4);
+    assert!(csv.starts_with("lim,time_s,v(out)"));
+    for doc in [
+        stdout,
+        parse(&b.read("out.json")),
+        parse(&b.read("alias.json")),
+    ] {
+        assert_eq!(doc["status"].string(), "ERROR");
+        assert_eq!(doc["exit_code"].number(), 4.);
+        assert_eq!(doc["total_rows"].number(), 2.);
+        assert_eq!(doc["runs"].array().len(), 2);
+        for (i, run) in doc["runs"].array().iter().enumerate() {
+            assert_eq!(run["index"].number(), i as f64);
+            assert_eq!(run["coordinates"]["lim"].number(), 3. - i as f64);
+            let peak = &run["metrics"].array()[0];
+            assert_eq!(peak["name"].string(), "pk");
+            assert!((peak["value"].number() - 0.999).abs() < 1e-5);
+        }
+        let error = &doc["diagnostics"].array()[0];
+        assert_eq!(error["code"].string(), "EXECUTION");
+        assert!(error["message"]
+            .string()
+            .contains(r#"sweep 2 {"lim":5e-1}"#));
+    }
+}
+
+#[test]
+fn issue_1251_inconclusive_sweep_preview_shows_the_missing_crossing() {
+    let b = Case::new();
+    b.write(
+        "cross.sp",
+        "* only the last point misses the crossing
+.param r=1k
+V1 a 0 PWL(0 0 1u 1)
+R1 a b {r}
+R2 b 0 1k
+C1 b 0 1p
+.tran 100n 1u
+.meas tran tx when v(b)=0.2503
+.step param r 100 3000 100
+.end",
+    );
+    for cmd in [&["cross.sp"][..], &["sim", "cross.sp", "--probe", "v(b)"]] {
+        let preview = b.doc(&[cmd, &["-o", "all.json"]].concat(), 5);
+        assert_eq!(preview["status"].string(), "INCONCLUSIVE");
+        assert_eq!(preview["total_rows"].number(), 30.);
+        assert_eq!(preview["runs"].array().len(), 20);
+        assert!(matches!(preview["truncated"], Json::True));
+        let run = &preview["runs"].array()[0];
+        assert_eq!(run["index"].number(), 29.);
+        assert_eq!(run["coordinates"]["r"].number(), 3000.);
+        assert_eq!(run["metrics"].array()[0]["name"].string(), "tx");
+        assert!(matches!(run["metrics"].array()[0]["value"], Json::Null));
+        let message = preview["diagnostics"].array()[0]["message"].string();
+        assert!(
+            message.contains("tx") && message.contains(r#"run 29 {"r":3000}"#),
+            "{message}"
+        );
+        let full = parse(&b.read("all.json"));
+        assert_eq!(full["runs"].array().len(), 30);
+        for (i, point) in full["runs"].array().iter().enumerate() {
+            assert_eq!(point["index"].number(), i as f64);
+            assert_eq!(matches!(point["measurements"]["tx"], Json::Null), i == 29);
+        }
+    }
+}
+
+#[test]
+fn issue_1266_sim_csv_print_times_are_independent_of_wave_recordings() {
+    let b = Case::new();
+    b.write(
+        "grid.sp",
+        "* nonzero bias\nV1 a 0 PWL(0 0.5 1u 1)\nR1 a b 1k\nR2 b 0 1k\nC1 b 0 1p\n.tran 100n 1u\n.end",
+    );
+    let sim = ["sim", "grid.sp", "--probe", "v(b)"];
+    let csv = b.run(&sim, 0);
+    assert_eq!(csv.lines().count(), 11);
+    for wave in [
+        &[][..],
+        &["-o", "grid.raw"],
+        &["-o", "grid.zwf"],
+        &["--wave-out", "grid.zwf"],
+    ] {
+        b.run(&[&sim[..], &["-o", "grid.csv"], wave].concat(), 0);
+        assert_eq!(b.read("grid.csv"), csv, "{wave:?}");
+        b.run(
+            &["check", "--netlist", "grid.sp", "--golden-csv", "grid.csv"],
+            0,
+        );
+    }
+    let start = b.run(
+        &[
+            "wave", "query", "grid.zwf", "--probe", "v(b)", "--start", "0", "--end", "0",
+        ],
+        0,
+    );
+    assert_eq!(start.lines().nth(1), Some("0,0.25"));
+}
+
+#[test]
+fn issue_1266_recorded_jump_limits_do_not_add_csv_samples_on_replay() {
+    let b = Case::new();
+    for delay in ["500n", "505n"] {
+        b.write(
+            "jump.sp",
+            &format!(
+                "* on or between print times
+Vbias b 0 1
+V1 x b AM(0 1 0.5 10k 100k {delay} 0 90)
+R1 x 0 1k
+.tran 10n 1u 0 100n
+.end"
+            ),
+        );
+        let sim = ["sim", "jump.sp", "--probe", "v(x)"];
+        let expected = b.run(&sim, 0);
+        let record = [
+            "-o",
+            "jump.csv",
+            "-o",
+            "jump.zwf",
+            "--incremental",
+            "--cache-dir",
+            delay,
+        ];
+        for extra in [&[][..], &["--verify-cold"]] {
+            b.run(&[&sim[..], &record, extra].concat(), 0);
+            assert_eq!(b.read("jump.csv"), expected, "{delay} {extra:?}");
+        }
+    }
+}
+
+#[test]
+fn issue_1279_pmic_only_binds_declared_limits() {
+    let b = Case::new();
+    b.write(
+        "load.sp",
+        "* output stays outside the band after the step
+V1 s 0 1
+R1 s out 0.1
+C1 out 0 1n
+I1 out 0 PULSE(0 0.5 1u 10n 10n 100u 200u)
+.tran 10n 10u
+.end",
+    );
+    for (limits, exit, status) in [
+        ("{}", 0, "COMPLETED"),
+        (r#"{"max_undershoot_v":0.1}"#, 0, "PASS"),
+        (r#"{"max_undershoot_v":0.01}"#, 1, "FAIL"),
+        (r#"{"max_settling_s":0.001}"#, 5, "INCONCLUSIVE"),
+    ] {
+        b.write("pmic.json", &format!(r#"{{"schema":"zams.pmic/1","tests":[{{"kind":"load_step","name":"ls","netlist":"load.sp",
+            "probe":"v(out)","target":1,"band":0.01,"start":1e-6,"limits":{limits}}}]}}"#));
+        let args = ["study", "pmic", "pmic.json"];
+        assert!(b.run(&args, exit).contains("ls.max_settling_s null s"));
+        let doc = b.doc(&args, exit);
+        assert_eq!(doc["status"].string(), status);
+        assert_eq!(doc["checks"].array().len(), 3);
+        for check in doc["checks"].array() {
+            let name = check["name"].string().strip_prefix("ls.").unwrap();
+            assert_eq!(
+                matches!(check["binding"], Json::True),
+                limits.contains(name)
+            );
+            if name == "max_settling_s" {
+                assert!(matches!(check["value"], Json::Null));
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_1280_branch_study_retains_cosim_metrics_checks_and_artifacts() {
+    for (limits, exit, status) in [
+        ("", 5, "INCONCLUSIVE"),
+        (r#","setup_ps":0"#, 0, "PASS"),
+        (r#","hold_ps":1"#, 1, "FAIL"),
+        (r#","hold_ps":1,"report_only":true"#, 0, "COMPLETED"),
+    ] {
+        let b = timing(false, limits);
+        let mut measures = String::from(".meas tran vpk max v(d)\n");
+        if exit == 5 {
+            measures.push_str(".meas tran tlate when v(d)=0.5 rise=4\n");
+        }
+        b.write(
+            "edges.sp",
+            &b.read("edges.sp").replace(".end", &(measures + ".end")),
+        );
+        b.doc(
+            &[
+                COSIM,
+                &[
+                    "--digital-backend",
+                    "icarus",
+                    "--threads",
+                    "1",
+                    "--save-at",
+                    "0",
+                    "parent.ckp",
+                ],
+            ]
+            .concat(),
+            exit,
+        );
+        b.write("empty.dtl", "#zams.dtl/1 tick_fs=1000\n");
+        b.write("study.json", r#"{"schema":"zams.branches/1","checkpoint":"parent.ckp",
+            "cosim":{"--netlist":"edges.sp","--sv":"dut.sv","--top":"dut","--connect":"map.json","--digital-backend":"icarus"},
+            "branches":[{"name":"base","stim":"empty.dtl"},{"name":"copy","stim":"empty.dtl"}]}"#);
+        let doc = b.doc(
+            &[
+                "study",
+                "branches",
+                "study.json",
+                "--out",
+                "out",
+                "--threads",
+                "2",
+            ],
+            exit,
+        );
+        assert_eq!(doc["status"].string(), status);
+        assert_eq!(doc["runs"].array().len(), 2);
+        for (i, run) in doc["runs"].array().iter().enumerate() {
+            let name = ["base", "copy"][i];
+            assert_eq!(run["name"].string(), name);
+            let child = parse(&b.read(&format!("out/{name}/result.json")));
+            let metrics = run["metrics"].array();
+            assert_eq!(
+                metrics.len(),
+                child["runs"].array()[0]["metrics"].array().len()
+            );
+            let value = |key| &metrics.iter().find(|m| m["name"].string() == key).unwrap()["value"];
+            assert_eq!(value("vpk").number(), 1.);
+            if exit == 5 {
+                assert!(matches!(value("tlate"), Json::Null));
+            }
+            let checks: Vec<_> = doc["checks"]
+                .array()
+                .iter()
+                .filter(|c| c["point"].number() == i as f64)
+                .collect();
+            assert_eq!(checks.len(), child["checks"].array().len());
+            for (check, original) in checks.iter().zip(child["checks"].array()) {
+                assert_eq!(check["branch"].string(), name);
+                assert_eq!(check["name"].string(), original["name"].string());
+                assert_eq!(check["status"].string(), original["status"].string());
+                assert_eq!(
+                    matches!(check["binding"], Json::True),
+                    status != "COMPLETED"
+                );
+            }
+        }
+        b.artifacts(
+            &doc,
+            &[
+                "out/base/cosim.xwf2",
+                "out/base/cosim.events",
+                "out/base/cosim.fst",
+                "out/copy/cosim.xwf2",
+                "out/copy/cosim.events",
+                "out/copy/cosim.fst",
+            ],
+        );
+    }
+}
+
+#[test]
+fn issue_1293_dotted_nets_keep_unambiguous_public_names() {
+    let b = Case::new();
+    let cell = "* literal dots in subcircuit and root
+.subckt cell a b
+R1 a vp.n1 1k
+R2 vp.n1 b 1k
+.ends
+V1 in 0 SIN(1 0.5 1k)
+X1 in 0 cell
+R9 in q.r 1k
+C9 q.r 0 1n";
+    b.write(
+        "net.sp",
+        &format!("{cell}\n.tran 0.1m 1m\n.four 1k v(q.r) v(q.r,x1.vp.n1)\n.end"),
+    );
+    let op = b.run(&["op", "net.sp"], 0);
+    assert!(op.lines().next().unwrap().contains("v(x1.vp.n1)"), "{op}");
+    let doc = b.doc(
+        &["net.sp", "-o", "net.zwf", "-o", "net.raw", "-o", "net.csv"],
+        0,
+    );
+    assert!(b
+        .read("net.csv")
+        .lines()
+        .next()
+        .unwrap()
+        .contains("v(x1.vp.n1)"));
+    assert!(
+        String::from_utf8_lossy(&fs::read(b.0.join("net.raw")).unwrap()).contains("v(x1.vp.n1)")
+    );
+    let runs = doc["runs"].array();
+    assert!(runs[0]["table"]["columns"]
+        .array()
+        .iter()
+        .any(|c| c["name"].string() == "v(x1.vp.n1)"));
+    assert!(runs[1]["results"]["h1(v(q.r))"].number() > 0.49);
+    assert!(runs[1]["results"]["h1(v(q.r,x1.vp.n1))"].number() > 0.24);
+    let start = b.run(
+        &[
+            "wave",
+            "query",
+            "net.zwf",
+            "--probe",
+            "v(x1.vp.n1)",
+            "--start",
+            "0",
+            "--end",
+            "0",
+        ],
+        0,
+    );
+    assert_eq!(start.lines().nth(1), Some("0,0.5"));
+    b.write("ctl.sp", &format!("{cell}\n.control\nop\nprint v(x1.vp.n1)\nlet half = v(x1.vp.n1)\nprint half\n.endc\n.end"));
+    let control = b.doc(&["ctl.sp"], 0);
+    assert!(control["diagnostics"].array().is_empty());
+    assert!(control["summary"]["console"].string().contains("half = 5."));
+
+    // The top-level literal now owns the dotted spelling. Keep the two
+    // probe labels distinct so neither silently reads the other voltage.
+    b.write(
+        "overlap.sp",
+        &format!("{cell}\nR3 in X1.vp.n1 1k\nR4 X1.vp.n1 0 2k\n.end"),
+    );
+    let op = b.run(&["op", "overlap.sp"], 0);
+    assert!(op.contains("v(x1.vp%2en1),v(x1.vp.n1)"), "{op}");
+}
+
+#[test]
+fn issue_1301_direct_ac_device_columns_match_standalone_ac() {
+    let b = Case::new();
+    for save in [
+        ".save v(x) @rd[i] @m1[id] @m1[vgs] @m1[gm]",
+        ".save all\n.option savecurrents",
+    ] {
+        b.write(
+            "ac.sp",
+            &format!(
+                "* AC device vectors
+Vd d 0 3
+Vg g 0 1.5 AC 1
+Rd d x 1k
+M1 x g 0 0 mm w=10u l=1u
+.model mm nmos level=1 vto=0.7 kp=100u
+{save}
+.ac lin 1 1k 1k
+.end"
+            ),
+        );
+        let columns = |doc: &Json| {
+            doc["runs"].array()[0]["table"]["columns"]
+                .array()
+                .iter()
+                .map(|column| column["name"].string().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let expected = columns(&b.doc(&["ac", "ac.sp"], 0));
+        assert!(expected.iter().any(|s| s == "real(i(@m1[id]))"));
+        let direct = b.doc(&["ac.sp", "-o", "ac.json"], 0);
+        assert_eq!(columns(&direct), expected);
+        assert_eq!(columns(&parse(&b.read("ac.json"))), expected);
     }
 }
 

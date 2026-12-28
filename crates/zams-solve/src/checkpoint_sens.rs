@@ -2455,6 +2455,76 @@ mod tests {
     use super::{beta, split};
 
     #[test]
+    fn inspection_of_tape_and_replay_factors_preserves_gradient_bits() -> crate::Result<()> {
+        use super::{checkpointed_transient_sensitivity, CheckpointSchedule, StageSolver};
+        use crate::adjoint::{AdjointTape, TransientParameter};
+        use crate::sparse_lu::SparseLuBackend;
+        use crate::{parse_netlist, Config, Method, Simulator};
+
+        let h = 2_f64.powi(-34);
+        let stop = 8. * h;
+        let params = ["r1", "c1"].map(|s| TransientParameter::Primitive(s.into()));
+        let mut reference = None;
+        for workers in [1, 4] {
+            let make = || {
+                let c = parse_netlist("V1 in 0 PWL(0 0 2n 1)\nR1 in out 1k\nC1 out 0 1p")?;
+                let config = Config {
+                    method: Method::BackwardEuler,
+                    initial_step: h,
+                    max_step: h,
+                    adaptive: false,
+                    osdi_workers: workers,
+                    ..Default::default()
+                };
+                Simulator::new(c, config, vec![], true)
+            };
+            let mut sim = make()?;
+            let out = sim.circuit.node("out").unwrap();
+            let tape = AdjointTape::record(&mut sim, stop)?;
+            let count = tape.samples().len();
+            let mut weights = vec![vec![0.; sim.x.len()]; count];
+            weights[count - 1][out.0] = 1.;
+            let bits = |g: Vec<crate::DcMismatchDerivative>| {
+                g.iter().map(|p| p.derivative.to_bits()).collect::<Vec<_>>()
+            };
+            let expected = bits(tape.stage_gradient(&weights, &params, 1)?);
+            assert_eq!(&expected, reference.get_or_insert_with(|| expected.clone()));
+            assert_eq!(tape.factor_plan(0).unwrap().dimension, sim.x.len());
+            assert!(tape.factor_plan(count).is_none());
+            assert!(tape.factor_plan(usize::MAX).is_none());
+
+            // Replay owns one factor and its scratch. Observe it between
+            // solves with the same coefficient, without retaining a copy.
+            let mut solver = StageSolver::new(&sim)?;
+            let solve = |solver: &mut StageSolver| -> crate::Result<Vec<u64>> {
+                let mut rhs = weights[count - 1].clone();
+                solver.solve(&sim.circuit, sim.time, &sim.x, 1. / h, &mut rhs, None)?;
+                Ok(rhs.into_iter().map(f64::to_bits).collect())
+            };
+            let first = solve(&mut solver)?;
+            let plan = solver.pool.last().unwrap().plan_metadata().unwrap();
+            for i in 1..count {
+                assert_eq!(tape.factor_plan(i), Some(plan));
+            }
+            assert_eq!(solve(&mut solver)?, first);
+            assert_eq!(
+                bits(tape.stage_gradient(&weights, &params, workers)?),
+                expected
+            );
+            let replay = checkpointed_transient_sensitivity(
+                &mut make()?,
+                stop,
+                out,
+                &params,
+                CheckpointSchedule::new(2)?,
+            )?;
+            assert!(replay.replayed_steps > 0);
+            assert_eq!(bits(replay.gradients), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rejects_nonfinite_rhs_before_factorization() -> crate::Result<()> {
         let c = crate::parse_netlist("R1 out 0 1k\nC1 out 0 1p")?;
         let sim = crate::Simulator::new(c, crate::Config::default(), vec![], true)?;

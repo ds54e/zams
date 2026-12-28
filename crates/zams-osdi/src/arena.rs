@@ -5629,8 +5629,8 @@ fn bsim4_ecl_qualification() -> std::result::Result<(), Box<dyn std::error::Erro
     }
     drop(expanded);
     drop(library);
-    std::fs::remove_file(path)?;
-    std::fs::remove_dir(dir)?;
+    // The Linux x86-64 build also publishes a v3 companion in this directory.
+    std::fs::remove_dir_all(dir)?;
     Ok(())
 }
 

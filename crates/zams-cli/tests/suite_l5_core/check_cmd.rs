@@ -217,6 +217,69 @@ fn determinism_matches_sim_csv_sha256_and_json_schema() {
 }
 
 #[test]
+fn golden_device_currents_round_trip_and_use_ampere_limits() {
+    let dir = Fixture::new();
+    let divider = "divider\nV1 in 0 DC 1 AC 1\nR1 in out 1k\nR2 out 0 1k\n.save v(out) @r1[i]\n";
+    let mos = "MOS\nVg g 0 1 AC 1\nVd d 0 1\nM1 d g 0 0 nm w=10u l=1u\n.model nm nmos level=1 vto=0.5 kp=100u\n";
+    for (command, analysis, body, card, current) in [
+        ("dc", "dc", divider, ".dc V1 0 2 1", "i(@r1[i])"),
+        ("ac", "ac", divider, ".ac lin 2 1k 2k", "i(@r1[i])"),
+        ("sim", "tran", divider, ".tran 1n 2n", "i(@r1[i])"),
+        (
+            "dc",
+            "dc",
+            mos,
+            ".save v(d)\n.option savecurrents\n.dc Vg 0 2 1",
+            "i(@m1[id])",
+        ),
+        (
+            "ac",
+            "ac",
+            mos,
+            ".save v(g) @m1[id]\n.ac lin 2 0 1k",
+            "i(@m1[id])",
+        ),
+    ] {
+        dir.write("device.sp", &format!("{body}{card}\n.end\n"));
+        let csv =
+            String::from_utf8(dir.invoke(&[command, "--netlist", "device.sp"], 0).stdout).unwrap();
+        assert!(csv.lines().next().unwrap().contains(current), "{csv}");
+        dir.write("gold.csv", &csv);
+        let args = [
+            "--analysis",
+            analysis,
+            "--netlist",
+            "device.sp",
+            "--golden-csv",
+            "gold.csv",
+        ];
+        assert!(dir.check(&args, 0).contains("PASS"));
+        if analysis == "tran" {
+            let cached = [
+                &args[..],
+                &["--incremental", "--cache-dir", "cache", "--verify-cold"],
+            ]
+            .concat();
+            for _ in 0..2 {
+                assert!(dir.check(&cached, 0).contains("PASS"));
+            }
+        }
+        if command == "dc" && body == divider {
+            dir.write("gold.csv", &csv.replace("0.0005", "0.00051"));
+            let out = dir.invoke(
+                &[&["check", "--probe", "v(out),i(@r1[i])"][..], &args].concat(),
+                1,
+            );
+            let error = String::from_utf8(out.stderr).unwrap();
+            assert!(
+                error.contains("i(@r1[i])") && error.contains(" A exceeds"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn golden_columns_align_by_name_and_report_the_largest_error() {
     let dir = Fixture::new();
     dir.write(

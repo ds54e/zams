@@ -43,6 +43,27 @@ static void patches(ZamsSession *s)
     assert(!result);
 }
 
+static void transient_checks(ZamsSession *s)
+{
+    static const char deck[] =
+        "limits\n.param a=1\nV1 in 0 PULSE(0 {a} 1n 1n 1n 5n 20n)\n"
+        "R1 in out 1k\nR2 out 0 1k\n.save v(out)\n"
+        ".assert v(out) max=0.6\n.meas tran t1 when v(out)=0.3\n"
+        ".tran 0.1n 20n\n.end\n";
+    ZamsResult *run = NULL;
+    assert(zams_session_source_text(s, deck, sizeof deck - 1) == ZAMS_OK);
+    assert(zams_session_set_param(s, "a", 3) == ZAMS_OK);
+    assert(zams_session_run_tran(s, &run) == ZAMS_E_SOLVE && !run);
+    assert(strstr(zams_last_error(s), ".assert violated"));
+    assert(zams_session_set_param(s, "a", 0.2) == ZAMS_OK);
+    assert(zams_session_run_tran(s, &run) == ZAMS_E_SOLVE && !run);
+    assert(strstr(zams_last_error(s), "measurement t1 did not resolve"));
+    assert(zams_session_set_param(s, "a", 1) == ZAMS_OK);
+    assert(zams_session_run_tran(s, &run) == ZAMS_OK && run);
+    assert(zams_last_error(s)[0] == '\0');
+    assert(zams_result_free(run) == ZAMS_OK);
+}
+
 int main(void)
 {
     static const char deck[] =
@@ -94,6 +115,7 @@ int main(void)
     assert(zams_result_free(run) == ZAMS_OK);
     assert(zams_session_source_text(s, deck, sizeof deck - 1) == ZAMS_OK);
     patches(s);
+    transient_checks(s);
     assert(zams_session_close(s) == ZAMS_OK);
     assert(strcmp(name, "v(out)") == 0 && fabs(out[0] - 1.0) < 1e-12);
     assert(zams_result_free(op) == ZAMS_OK);

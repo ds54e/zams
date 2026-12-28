@@ -48,6 +48,104 @@ fn reject(b: &Bench, fragments: &[&str]) {
 }
 
 #[test]
+fn element_sweeps_accept_punctuation_without_relaxing_parameter_names() {
+    let b = Bench::new();
+    for suffix in [
+        "<0>", "[3]", "/1", "-6", ":3", "#3", "$3", "!3", "@3", "+3", ".a", "~1", "é1",
+    ] {
+        let body = format!("V1{suffix} in 0 2\nR1{suffix} in out 1k\nR2 out 0 1k\n.op");
+        for (axis, values, expected) in [
+            (".step R1", "1k 3k 2k", "1000,1\n3000,0.5\n"),
+            (".dc R1", "1k 3k 2k", "1000,1\n3000,0.5\n"),
+            (".step V1", "list 2 4", "2,1\n4,2\n"),
+        ] {
+            b.deck(&format!("{body}\n{axis}{suffix} {values}"));
+            let csv = b.ok(&["dc", "case.sp", "--probe", "v(out)"]);
+            assert_eq!(csv.split_once('\n').unwrap().1, expected, "{axis}{suffix}");
+        }
+    }
+    b.deck("V1 in 0 1\nC1<0> in 0 1p\n.step C1<0> list 1p 2p\n.op");
+    let doc = json::parse(&b.ok(&["case.sp", "--json"]));
+    assert_eq!(
+        doc["runs"].array()[1]["coordinates"]["c1<0>"].number(),
+        2e-12
+    );
+    for axis in ["param R1<0>", "Rmissing[1]"] {
+        b.deck(&format!("R1<0> out 0 1k\n.step {axis} list 1k 2k\n.op"));
+        let out = b.run(&["case.sp"], false);
+        assert_eq!(out.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("case.sp:3:"));
+    }
+}
+
+#[test]
+fn special_node_names_survive_probes_measurements_and_raw_output() {
+    let b = Bench::new();
+    for node in [
+        "net@6", "n~1", "n&1", "n|1", "n^1", "n*1", "n?1", r"n\1", "é1",
+    ] {
+        let body = format!("V1 in 0 1\nR1 in {node} 1k\nR2 {node} 0 1k");
+        let label = format!("v({node})");
+        b.deck(&format!("{body}\n.op"));
+        let doc = json::parse(&b.ok(&["case.sp", "--json"]));
+        let table = &doc["runs"].array()[0]["table"];
+        let col = table["columns"]
+            .array()
+            .iter()
+            .position(|c| c["name"].string() == label)
+            .unwrap();
+        assert_eq!(table["rows"].array()[0].at(col), 0.5);
+        assert_eq!(
+            b.ok(&["dc", "case.sp", "--probe", &label]),
+            format!("{label}\n0.5\n")
+        );
+        b.ok(&["-b", "case.sp"]);
+        b.ok(&["op", "case.sp", "--raw-out", "op.raw", "--raw-ascii"]);
+        assert!(b.text("op.raw").contains(&label));
+        b.deck(&format!("{body}\n.dc V1 1 1 1\n.print dc {label}\n.save {label}\n.meas dc half find v(in,{node}) at=1"));
+        let doc = json::parse(&b.ok(&["case.sp", "--json"]));
+        let dc = &doc["runs"].array()[0];
+        assert_eq!(dc["measurements"]["half"].number(), 0.5);
+        assert_eq!(dc["table"]["rows"].array()[0].at(1), 0.5);
+    }
+}
+
+#[test]
+fn behavioral_voltages_bind_literal_dots_and_relative_instance_paths() {
+    let b = Bench::new();
+    let divider = "V1 in 0 1\nR1 in x.y 1k\nR2 x.y 0 1k";
+    for (device, expected) in [
+        ("B1 q 0 V=2*v(X.Y)", 1.),
+        ("E1 q 0 vol='2*v(x.y)'", 1.),
+        ("G1 0 q cur='v(x.y)*1m'", 0.5),
+        ("R9 in q R='1k+v(x.y)*1k'", 0.4),
+    ] {
+        for shunt in ["", ".option rshunt=1e12"] {
+            b.deck(&format!("{divider}\n{device}\nR3 q 0 1k\n{shunt}\n.op"));
+            let csv = b.ok(&["dc", "case.sp", "--probe", "v(q)"]);
+            let value: f64 = csv.lines().nth(1).unwrap().parse().unwrap();
+            assert!((value - expected).abs() < 1e-8, "{device}: {csv}");
+        }
+    }
+    b.deck(&format!(
+        "{divider}
+.subckt cell a
+R4 a mid 1k
+R5 mid 0 1k
+.ends
+X1 in cell
+B1 q 0 V=v(X1.mid)+v(x%2ey)
+.dc V1 1 1 1
+.meas dc twice find par('2*v(x.y)') at=1
+.meas dc total find v(q) at=1"
+    ));
+    let doc = json::parse(&b.ok(&["case.sp", "--json"]));
+    let measures = &doc["runs"].array()[0]["measurements"];
+    assert_eq!(measures["twice"].number(), 1.);
+    assert_eq!(measures["total"].number(), 1.);
+}
+
+#[test]
 fn diode_named_dc_clamps_in_batch_transient_and_dc_sweeps() {
     let b = Bench::new();
     for name in ["D1", "Dc", "DC"] {

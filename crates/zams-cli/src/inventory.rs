@@ -2,7 +2,7 @@
 use crate::{
     analysis::op::model_polarity,
     deck::{osdi_instance, LoadedDeck},
-    devices::{BehaviorKind, Extra},
+    devices::{BehaviorKind, Control, Extra},
     expr::Expr,
 };
 use std::{cell::OnceCell, collections::BTreeMap, rc::Rc};
@@ -193,6 +193,28 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
             Extra::CurrentSwitch {
                 name, pins: [p, n], ..
             } => (name, 's', vec![p, n], None, None),
+            Extra::Linear {
+                name,
+                p,
+                n,
+                voltage: false,
+                control: Control::Voltage { p: cp, n: cn, td },
+                gain,
+            } => {
+                // Only an instantaneous VCCS sensing its own terminal
+                // difference has a two-terminal conductance. Keep the
+                // controlled stamp for its signed branch current.
+                let g = if td.is_some_and(|delay| delay > 0.) {
+                    None
+                } else if (p, n) == (cp, cn) {
+                    Some(*gain)
+                } else if (p, n) == (cn, cp) {
+                    Some(-gain)
+                } else {
+                    None
+                };
+                (name, 'g', vec![p, n], None, g)
+            }
             Extra::FileSource {
                 name,
                 pins: [p, n],
@@ -428,7 +450,8 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
                     .map_or_else(|| pair(None, None), |(i, g)| pair(Some(i), Some(g))),
                 'i' => pair(c.source_bias(p.name, t, tran).or_else(value), None),
                 'b' => pair(value(), None),
-                'g' | 'f' => pair(controlled.get(p.name).copied(), None),
+                'g' => pair(controlled.get(p.name).copied(), p.value),
+                'f' => pair(controlled.get(p.name).copied(), None),
                 'l' | 'v' => pair(branch, Some(f64::INFINITY)),
                 _ => pair(branch, None),
             }

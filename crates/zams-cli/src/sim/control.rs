@@ -432,7 +432,7 @@ pub(crate) fn transient(
     super::noise::seed_trial(&mut config, trial);
     let resistances = deck.resistances(&circuit)?;
     let mut sim = super::start_transient(deck, circuit, config, &resistances)?;
-    crate::measure::sample_state(readings, 0., &sim.x);
+    crate::measure::sample_at(readings, &sim.circuit, 0., &sim.x)?;
     accepted(0., &sim.x)?;
     // Capture the initial bias before releasing any startup clamps.
     if deck.tran_start == 0. {

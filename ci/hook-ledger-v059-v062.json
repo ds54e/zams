@@ -1,0 +1,211 @@
+{
+  "payload": {
+    "schema": "zams.hook-ledger/1",
+    "base": "7779f465da02ba9d54a74150f64f851402a43d67",
+    "introduced": "v0.59.0",
+    "target_releases": [
+      "v0.59.0",
+      "v0.60.0",
+      "v0.61.0",
+      "v0.62.0"
+    ],
+    "invariants": [
+      "Only explicit inspection requests run the hooks. Existing assembly, dispatch, ordering, pivot, solve and replay routines keep their call sites and arithmetic.",
+      "Compare floating-point results by bits, including signed zeros. Require 0 ULP between observed and unobserved solves and between one and four workers.",
+      "Factor inspection borrows an explicit factor or tape and returns a fixed-size copy. It retains zero additional bytes per thread, within the 256 MB per-thread limit."
+    ],
+    "files": [
+      {
+        "path": "crates/zams-solve/src/circuit.rs",
+        "sha256": "08243893e630b904d7addde7d569fd2ae0c0caa8914dde98075fb61be9dc80f2",
+        "target_releases": [
+          "v0.59.0",
+          "v0.60.0",
+          "v0.61.0",
+          "v0.62.0"
+        ],
+        "use": "PEX node mapping for the DC and AC proofs",
+        "invariant": "Probe resolution reads the name map without publishing a binding. Unknown, ground and replaced voltage rows have no index.",
+        "hooks": [
+          {
+            "symbol": "zams_solve::Circuit::inspect_node_index",
+            "signature": "pub fn inspect_node_index(&self, name: &str) -> Option<usize>"
+          }
+        ]
+      },
+      {
+        "path": "crates/zams-solve/src/lti.rs",
+        "sha256": "ecb724513a9bc3ec0e5610f6346e22d7f6747e1f57c1e88fc3a9edcfdd3baf4b",
+        "target_releases": [
+          "v0.59.0",
+          "v0.60.0",
+          "v0.61.0",
+          "v0.62.0"
+        ],
+        "use": "Operating-point linearization and complex-symmetric planning for proofs 1a, 1b, 1c and 2a",
+        "invariant": "Cold inspection uses a private numerical generation and one settled bias. The DC pair and aligned AC slots are immutable views. The fixed pencil declines delays, channels and DC chords. Plan construction reuses the sweep symmetry gate.",
+        "hooks": [
+          {
+            "symbol": "zams_solve::OperatingPointJacobian",
+            "signature": "pub struct OperatingPointJacobian"
+          },
+          {
+            "symbol": "zams_solve::Circuit::inspect_operating_point",
+            "signature": "pub fn inspect_operating_point(&self, backend: &Backend) -> Result<OperatingPointJacobian>"
+          },
+          {
+            "symbol": "zams_solve::OperatingPointJacobian::bias",
+            "signature": "pub fn bias(&self) -> &[f64]"
+          },
+          {
+            "symbol": "zams_solve::OperatingPointJacobian::dc_jacobians",
+            "signature": "pub fn dc_jacobians(&self) -> (&crate::linear::Matrix, &crate::linear::Matrix)"
+          },
+          {
+            "symbol": "zams_solve::OperatingPointJacobian::ac_pencil",
+            "signature": "pub fn ac_pencil(&self) -> Option<(&CscPattern, &[f64], &[f64])>"
+          },
+          {
+            "symbol": "zams_solve::OperatingPointJacobian::complex_sym_plan",
+            "signature": "pub fn complex_sym_plan(&self) -> Option<Arc<ComplexSymPlan>>"
+          }
+        ],
+        "unit_tests": [
+          "inspection_matches_dc_and_ac_slots_without_registering_probes",
+          "inspection_isolates_switch_settling_and_failed_biases",
+          "inspection_preserves_dc_ac_and_noise_bits_at_one_and_four_workers"
+        ]
+      },
+      {
+        "path": "crates/zams-solve/src/sparse_lu.rs",
+        "sha256": "36f46e548cb0ca7d1dbf651f3d332c18fd650d9966fbbf510808a184d3a3d344",
+        "target_releases": [
+          "v0.59.0",
+          "v0.60.0",
+          "v0.61.0",
+          "v0.62.0"
+        ],
+        "use": "Phase 0 symbolic cost audit, batched LU and retained adjoint factors",
+        "invariant": "Both triangle counts include the diagonal. Off-block couplings count separately. GP returns no metadata without valid pivots and counts strict structural entries without reading numeric values or changing factor state.",
+        "hooks": [
+          {
+            "symbol": "zams_solve::sparse_lu::LuPlanMetadata",
+            "signature": "pub struct LuPlanMetadata"
+          },
+          {
+            "symbol": "zams_solve::sparse_lu::SparseLuBackend<T>::plan_metadata",
+            "signature": "fn plan_metadata(&self) -> Option<LuPlanMetadata>"
+          },
+          {
+            "symbol": "<zams_solve::sparse_lu::GilbertPeierls<T> as zams_solve::sparse_lu::SparseLuBackend<T>>::plan_metadata",
+            "signature": "fn plan_metadata(&self) -> Option<LuPlanMetadata>"
+          },
+          {
+            "symbol": "crate::sparse_lu::StoredLu::plan_metadata",
+            "signature": "pub(crate) fn plan_metadata(&self) -> Option<LuPlanMetadata>"
+          }
+        ],
+        "fields": [
+          "pub dimension: usize",
+          "pub lower_nnz: usize",
+          "pub upper_nnz: usize",
+          "pub off_block_nnz: usize",
+          "pub cost: crate::SymbolicCostModel"
+        ]
+      },
+      {
+        "path": "crates/zams-solve/src/sparse_lu/helix.rs",
+        "sha256": "be4f65ea0ce710984081128df32c98d082ecb5ba3a7e4a0dd73c36fd7a7a4581",
+        "target_releases": [
+          "v0.59.0",
+          "v0.60.0"
+        ],
+        "use": "Phase 0 zero-stamp audit and batched LU preparation",
+        "invariant": "Structural analysis uses no matrix values and a private plan slot. Live reads copy the static sizes and cost or the valid pivoted fallback metadata. The generation, counters and pivot history stay unchanged.",
+        "hooks": [
+          {
+            "symbol": "zams_solve::sparse_lu::HelixLu::symbolic_plan_metadata",
+            "signature": "pub fn symbolic_plan_metadata(pattern: &CscPattern) -> Result<LuPlanMetadata>"
+          },
+          {
+            "symbol": "zams_solve::sparse_lu::HelixLu::plan_metadata",
+            "signature": "pub fn plan_metadata(&self) -> LuPlanMetadata"
+          }
+        ],
+        "unit_tests": [
+          "inspection_tracks_structural_fill_pivots_and_invalidation",
+          "inspection_preserves_factor_refactor_and_batched_solve_bits"
+        ]
+      },
+      {
+        "path": "crates/zams-solve/src/sparse_lu/mixed_precision.rs",
+        "sha256": "1245ada43bde498799025f8cb081e8f352cbce7497e5d0c193e0f91f15ac2a9a",
+        "target_releases": [
+          "v0.60.0",
+          "v0.62.0"
+        ],
+        "use": "Stored LU observation",
+        "invariant": "Only an already retained successful FP64 fallback is visible. Reading its plan never initializes the cache or changes the precision decision.",
+        "hooks": [
+          {
+            "symbol": "zams_solve::sparse_lu::mixed_precision::PxFactor::stored_plan_metadata",
+            "signature": "pub fn stored_plan_metadata(&self) -> Option<super::LuPlanMetadata>"
+          }
+        ],
+        "unit_tests": [
+          "inspection_of_stored_lu_never_populates_the_fallback"
+        ]
+      },
+      {
+        "path": "crates/zams-solve/src/adjoint.rs",
+        "sha256": "c7f1a16c55cb9aa5bfde64e85dd2e960f6f355e57722c4cea1079991846245dd",
+        "target_releases": [
+          "v0.62.0"
+        ],
+        "use": "Adjoint tape factor inspection",
+        "invariant": "Index zero identifies the optional startup DC factor. Further indices follow recorded implicit samples. No factor clone, replay or new storage is required.",
+        "hooks": [
+          {
+            "symbol": "zams_solve::adjoint::AdjointTape::factor_plan",
+            "signature": "pub fn factor_plan(&self, sample: usize) -> Option<crate::sparse_lu::LuPlanMetadata>"
+          }
+        ]
+      },
+      {
+        "path": "crates/zams-solve/src/checkpoint_sens.rs",
+        "sha256": "2a1bedcce204f838ddf9e95b9e5c6e13b24818162f1161dea8c82cc7fe86c1a3",
+        "target_releases": [
+          "v0.62.0"
+        ],
+        "use": "Checkpoint replay coverage",
+        "invariant": "The replay solver retains its single live factor and caller-owned scratch. The only addition here is a unit test.",
+        "existing_access": "PencilLu::last borrows the current GP factor from StageSolver. The test reads SparseLuBackend::plan_metadata through this borrow.",
+        "unit_tests": [
+          "inspection_of_tape_and_replay_factors_preserves_gradient_bits"
+        ]
+      },
+      {
+        "path": "crates/zams-solve/src/stb_adjoint.rs",
+        "sha256": "4e21b9d8ff3014825fc3ed83b1ceee7434059763aa2f88a3096afb8fcd628d3b",
+        "target_releases": [
+          "v0.61.0",
+          "v0.62.0"
+        ],
+        "use": "Stability adjoint coverage",
+        "invariant": "The only addition here is a unit test comparing Tian and Middlebrook injections and their transpose derivatives with and without inspection.",
+        "existing_access": "Injections::sample already receives &ComplexGpLu and a separate work slice. The borrowed factor supports SparseLuBackend::plan_metadata.",
+        "unit_tests": [
+          "inspection_preserves_stb_injection_and_transpose_bits"
+        ]
+      }
+    ]
+  },
+  "signature": {
+    "algorithm": "Ed25519",
+    "key_scope": "One-time ledger signing key. The embedded key verifies the snapshot and carries no maintainer identity.",
+    "signed_bytes": "UTF-8 of json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':')) without a trailing newline",
+    "payload_sha256": "1a7c6f5849ca42f3e85b45cd9375b944f13c323eec4389aee087bef4a58fac80",
+    "public_key_spki_der_base64": "MCowBQYDK2VwAyEAKoNSjsYigoFDhB8g5xmOIrbovEvV2TbC0o9HiXGPRkQ=",
+    "signature_base64": "T3suwZpu5Fssfltmrqko3R06gedqzYs5FDo14zxFicW9wBGG17cuLYiynlFOkIwfY4S4DKDL/Xtla/puDsaFCA=="
+  }
+}

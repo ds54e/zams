@@ -282,6 +282,7 @@ pub(crate) fn parse_flags_with_inputs(
                     | "--blocker"
                     | "--load-pull"
                     | "--parallel-dc"
+                    | "--profile-phase0"
             ))
             && args
                 .peek()

@@ -90,6 +90,45 @@ fn missing_pulse_only_reverse_tube_fails_at_inclusive_thresholds() {
 }
 
 #[test]
+fn subthreshold_ripple_preserves_the_pulse_and_its_event_count() {
+    let limits = Limits { epsilon: 0.01, ..L };
+    let t = [0., 8., 8.5, 9., 9.5, 10., 12., 15., 20.];
+    let quiet = Trace {
+        t: &t,
+        v: &[0., 0., 0.5, 1., 0.5, 0., 0., 0., 0.],
+    };
+    let ripple = Trace {
+        t: &t,
+        v: &[0., 0., 0.5, 1., 0.5, 0., 1e-9, 0., 1e-9],
+    };
+    let report = compare(quiet, ripple, limits, Mode::Linear, true);
+    assert_eq!(report.events, [2, 2]);
+    check(report, "PASS", 0);
+    check(
+        compare(ripple, FLAT, limits, Mode::Linear, true),
+        "UNMATCHED_GLITCH",
+        1,
+    );
+}
+
+#[test]
+fn small_steps_accumulate_and_qualifying_glitches_still_bind() {
+    let ramp = Trace {
+        t: &[0., 5., 10., 15., 20.],
+        v: &[0., 0.004, 0.003, 0.009, 0.012],
+    };
+    let limits = Limits { epsilon: 0.01, ..L };
+    let report = compare(ramp, FLAT, limits, Mode::Linear, true);
+    assert_eq!(report.events, [1, 0]);
+    check(report, "EVENT_COUNT_MISMATCH", 1);
+    check(
+        compare(PULSE, FLAT, Limits { epsilon: 2., ..L }, Mode::Linear, true),
+        "UNMATCHED_GLITCH",
+        1,
+    );
+}
+
+#[test]
 fn event_mismatch_even_inside_voltage_tolerance() {
     let a = Trace {
         t: &[0., 10., 20.],

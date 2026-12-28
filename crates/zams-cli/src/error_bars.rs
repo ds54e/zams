@@ -219,21 +219,20 @@ fn richardson(values: &[f64]) -> Option<(f64, f64)> {
     if n < 3 {
         return None;
     }
-    let d1 = (values[n - 1] - values[n - 2]).abs();
-    let d2 = (values[n - 2] - values[n - 3]).abs();
-    if !(d1.is_finite() && d2.is_finite()) || d2 == 0.0 {
-        return None;
-    }
-    if d1 >= 0.5 * d2 {
-        return None;
-    }
-    let ratio = d1 / d2;
-    if !(0.0..1.0).contains(&ratio) {
-        return None;
-    }
     let step = values[n - 1] - values[n - 2];
-    let extrap = values[n - 1] + step * ratio / (1.0 - ratio);
-    let err = (step * ratio / (1.0 - ratio)).abs();
+    let previous = values[n - 2] - values[n - 3];
+    if !previous.is_finite() || previous == 0.0 {
+        return None;
+    }
+    // Extrapolate only when successive corrections shrink in the same
+    // direction. A reversal can look like rapid convergence in magnitude.
+    let ratio = step / previous;
+    if !(0.0..0.5).contains(&ratio) {
+        return None;
+    }
+    let correction = step * ratio / (1.0 - ratio);
+    let extrap = values[n - 1] + correction;
+    let err = correction.abs();
     if !extrap.is_finite() || !err.is_finite() {
         return None;
     }
@@ -300,7 +299,9 @@ pub fn grade_bilateral(
     } else if depth >= 2 {
         let a = rung_values[depth - 2];
         let b = rung_values[depth - 1];
-        (a.min(b), a.max(b), false, false)
+        // A flat trace needs no extrapolation. Otherwise a one-sided drift
+        // can leave the limiting value outside the last two readings.
+        (a.min(b), a.max(b), (b - a).abs() <= floor, false)
     } else {
         (v_last, v_last, false, false)
     };
@@ -342,6 +343,15 @@ pub fn grade_bilateral(
                 spread: Some(spread),
             };
         }
+    }
+
+    if !spread.converged {
+        return GradeOutcome {
+            exit_code: 5,
+            reason_code: "LADDER_NOT_CONVERGED",
+            status: Some(ErrorBarStatus::InconclusiveSpread),
+            spread: Some(spread),
+        };
     }
 
     let (strict_pass, strict_fail) = match *limit {

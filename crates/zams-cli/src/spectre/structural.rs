@@ -705,6 +705,12 @@ fn keyword<'a>(text: &'a str, word: &str) -> Option<&'a str> {
         .then(|| rest.trim_start())
 }
 
+pub(super) fn starts_branch(text: &str) -> bool {
+    // The previous arm can close on the same line as the next header.
+    let text = text.trim_start_matches(|c: char| c == '}' || c.is_whitespace());
+    keyword(text, "if").is_some() || keyword(text, "else").is_some()
+}
+
 // A condition can itself contain braced expressions. Only the brace after
 // the closing parenthesis opens a structural arm.
 fn header(s: &str) -> Result<(&str, &str)> {

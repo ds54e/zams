@@ -353,7 +353,7 @@ pub(crate) fn physical_card<'a>(raw: &'a str, previous: Option<&str>) -> &'a str
         };
     let dollar_comment = is_include(cmd)
         || [
-            ".endl", ".ends", ".global", ".param", ".params", ".func", ".control", ".endc",
+            ".endl", ".ends", ".eom", ".global", ".param", ".params", ".func", ".control", ".endc",
         ]
         .iter()
         .any(|k| cmd.eq_ignore_ascii_case(k));
@@ -459,6 +459,30 @@ pub(crate) fn append_continuation(line: &mut String, rest: &str) {
     line.push_str(rest);
 }
 
+// Both the ordinary and mixed-language SPICE readers check boundaries
+// before binding parameters or expanding any X calls.
+fn subckt_alias(cmd: &str) -> Option<&'static str> {
+    if cmd.eq_ignore_ascii_case(".macro") {
+        Some(".subckt")
+    } else if cmd.eq_ignore_ascii_case(".eom") {
+        Some(".ends")
+    } else {
+        None
+    }
+}
+
+fn normalize_subckt_alias(card: &mut String) -> bool {
+    if !card.starts_with('.') {
+        return false;
+    }
+    let cmd = split(card).0;
+    if let Some(canonical) = subckt_alias(cmd) {
+        card.replace_range(..cmd.len(), canonical);
+        return true;
+    }
+    false
+}
+
 #[derive(Default)]
 pub(crate) struct Subckts {
     openings: Vec<(String, SourceLine)>,
@@ -471,6 +495,7 @@ impl Subckts {
     fn flush(&mut self, lines: &mut [SpiceLine]) -> Result<()> {
         if let Some(index) = self.pending.take() {
             let line = &mut lines[index];
+            normalize_subckt_alias(&mut line.text);
             let (cmd, args) = split(&line.text);
             let mislabeled = cmd.eq_ignore_ascii_case(".ends")
                 && !args.is_empty()
@@ -489,6 +514,7 @@ impl Subckts {
     }
 
     pub(crate) fn boundary(&mut self, cmd: &str, args: &str, origin: &SourceLine) -> Result<()> {
+        let cmd = subckt_alias(cmd).unwrap_or(cmd);
         if cmd.eq_ignore_ascii_case(".subckt") {
             let name = crate::front::subckt_name(args);
             if name.is_empty() {
@@ -647,7 +673,7 @@ impl SaveSet {
         };
         if self.has_wildcards() || self.labels.is_empty() {
             let defaults = !self.all_voltages && !self.all_currents;
-            for probe in crate::wave::raw::defaults(deck, c) {
+            for probe in deck.default_probes(c) {
                 let (name, selected) = match &probe {
                     Probe::Voltage(name) => (name, self.all_voltages),
                     Probe::Current(name) => (name, self.all_currents),
@@ -1209,6 +1235,11 @@ fn include_args(raw: &str) -> Result<(&str, Option<&str>)> {
 }
 // Normalize after continuations, before either hierarchy reader binds pins.
 pub(super) fn normalize_spice_header(card: &mut String) -> bool {
+    let renamed = normalize_subckt_alias(card);
+    normalize_terminals(card) || renamed
+}
+
+fn normalize_terminals(card: &mut String) -> bool {
     let (cmd, args) = split(card);
     if cmd.starts_with(['r', 'R', 'c', 'C', 'l', 'L', 'd', 'D', 's', 'S']) && args.contains('(') {
         // The native reader opens only the first group. Consume exactly the
@@ -1779,6 +1810,13 @@ impl Cards {
                     }
                     crate::compat::Card { line, spice: true }
                 }));
+        } else {
+            // Mixed-language inventories are captured before header normalization.
+            for card in &mut cards.original_cards {
+                if card.spice {
+                    normalize_subckt_alias(&mut card.line.text);
+                }
+            }
         }
         read?;
         Self::finish_root(cards, cache, analysis)
@@ -1835,7 +1873,10 @@ impl Cards {
         cards.preloaded = cache;
         // Even one explicit control tran overrides ordinary windows. Keep
         // its markers until guards, includes and .alter sections are known.
-        if cards.control.present && analysis != Some("tran") && !cards.has_deferred_cards() {
+        if cards.control.present
+            && cards.analysis.as_deref() != Some("tran")
+            && !cards.has_deferred_cards()
+        {
             cards.lines.retain(|l| split(&l.text).0 != ".control");
         }
         normalize_spice_cards(cards)?;
@@ -2765,7 +2806,7 @@ impl ParsedCards {
             let (command, args) = split(raw);
             // Device names only need their original spelling at this stage.
             let cmd = if command.starts_with('.') {
-                lowercase(command)
+                lowercase(subckt_alias(command).unwrap_or(command))
             } else {
                 Cow::Borrowed(command)
             };

@@ -83,6 +83,207 @@ run tran step=1n stop=2n skipdc=yes",
 }
 
 #[test]
+fn positional_behavioral_pins_match_grouped_pins() {
+    let b = Bench::new();
+    for (pins, law, expected) in [
+        ("p 0", "bsource v=max(v(b),0)*2", "1"),
+        ("0 p", "bsource i=v(b)*1m", "0.5"),
+        ("a p a 0", "relay vt1=0 vt2=1 rclosed=1k", "0.5"),
+    ] {
+        for terminals in [pins.to_owned(), format!("({pins})")] {
+            deck(
+                &b,
+                &format!(
+                    "simulator lang=spectre
+drive (a 0) vsource dc=1
+r1 (a b) resistor r=1k
+r2 (b 0) resistor r=1k
+subckt cell (a b p)
+dut {terminals} {law}
+ends cell
+x (a b out) cell
+load (out 0) resistor r=1k"
+                ),
+            );
+            assert_eq!(b.ok(DC), format!("v(out)\n{expected}\n"));
+        }
+    }
+}
+
+#[test]
+fn mtline_sweeps_replace_loss_aliases_on_instances_and_named_models() {
+    let b = Bench::new();
+    let ac = &["ac", "top.scs", "--probe", "v(out)"];
+    for (master, model) in [("mtline", ""), ("cable", "model cable mtline")] {
+        for (alias, key, value) in [("rskin", "rs", "1m"), ("gdloss", "gd", "1p")] {
+            for (original, swept) in [(alias, key), (key, alias)] {
+                let src = format!(
+                    "simulator lang=spectre
+drive (a 0) vsource mag=1
+r1 (a in) resistor r=50
+wire (in out 0 0) {master} len=0.5 l=[250n] c=[100p] {original}=[{value}]
+{model}
+r2 (out 0) resistor r=50
+s sweep dev=wire param={swept} values=[0 {value}] {{
+    response ac freq=1G
+}}"
+                );
+                deck(&b, &src);
+                let csv = b.ok(ac);
+                deck(&b, &src.replacen(original, swept, 1));
+                assert_eq!(csv, b.ok(ac));
+                assert!(csv.starts_with(&format!("wire_{swept},")), "{csv}");
+                deck(&b, &src.replace("len=0.5", &format!("len=0.5 {swept}=[0]")));
+                assert!(b.error(ac).contains("duplicate mtline parameter"));
+            }
+        }
+    }
+}
+
+#[test]
+fn subcircuit_named_mtline_keeps_independent_loss_parameters() {
+    let b = Bench::new();
+    deck(
+        &b,
+        "simulator lang=spectre
+subckt mtline (p) rs=0 rskin=0
+drive (p 0) vsource dc=rs+rskin
+ends mtline
+u (out) mtline rs=1 rskin=2
+s sweep dev=u param=rs values=[2 5] {
+    bias dc
+}",
+    );
+    assert_eq!(b.ok(DC), "u_rs,v(out)\n2,4\n5,7\n");
+}
+
+#[test]
+fn compact_global_node_assignments_preserve_value_comparisons() {
+    let b = Bench::new();
+    let source = "simulator lang=spectre
+global 0 vdd!
+parameters k=2
+r1 (vdd! 0) resistor r=1k
+r2 (other 0) resistor r=1k
+c (vdd! 0) capacitor c=1n
+nodeset other=1 vdd!= 0.3
+ic vdd!=(k!=1)*0.5 other=k!=1
+tr tran stop=1u step=0.1u";
+    let trace = |src| {
+        deck(&b, src);
+        b.run(&["sim", "top.scs", "--probe", "v(vdd!)"], true)
+    };
+    let compact = trace(source);
+    let spaced = trace(&source.replace("vdd!=", "vdd! ="));
+    assert_eq!(compact.stdout, spaced.stdout);
+    assert!(String::from_utf8_lossy(&compact.stderr).contains(".ic=0.5 overrides .nodeset=0.3"));
+}
+
+#[test]
+fn direct_transient_keeps_initial_conditions_and_saves_on_analysis_named_nets() {
+    let b = Bench::new();
+    for node in ["op", "dc", "ac", "sp", "tran", "noise", "pss"] {
+        deck(
+            &b,
+            &format!(
+                "simulator lang=spectre
+drive (in 0) vsource dc=0
+r (in {node}) resistor r=1k
+c ({node} 0) capacitor c=1u
+nodeset {node}=3
+ic {node}=3
+save {node}
+tr tran stop=1m step=500u maxstep=1u"
+            ),
+        );
+        b.ok(&["top.scs", "-o", "trace.csv"]);
+        let csv = b.text("trace.csv");
+        assert!(
+            csv.starts_with(&format!("time_s,v({node})\n0,3\n")),
+            "{csv}"
+        );
+        assert_eq!(csv.lines().count(), 4, "{csv}");
+    }
+}
+
+#[test]
+fn compat_reports_independent_spectre_statement_failures() {
+    let b = Bench::new();
+    deck(
+        &b,
+        r#"simulator lang=spectre
+drive (in 0) vsource dc=1
+r (in out) resistor r=1k
+c (out 0) capacitor c=1n
+opts options reltol=1e-3 digits=5 maxnotes=5
+dcOp dc write="spectre.dc" maxiters=150
+tr tran stop=3u write="spectre.ic"
+modelParameter info what=models where=rawfile"#,
+    );
+    let output = b.run(&["compat", "top.scs", "--json"], false);
+    assert_eq!(output.status.code(), Some(3));
+    let report = crate::json::parse(std::str::from_utf8(&output.stdout).unwrap());
+    let summary = &report["summary"];
+    assert_eq!(summary["unsupported_count"].number(), 4.);
+    assert_eq!(summary["silent_ignores"].number(), 0.);
+    let cards = summary["cards"].array();
+    assert_eq!(cards.len(), 8);
+    for card in &cards[..4] {
+        assert_eq!(card["status"].string(), "supported");
+    }
+    for card in &cards[4..] {
+        assert_eq!(card["status"].string(), "unsupported");
+        assert!(!card["diagnostic"].string().is_empty());
+        assert_ne!(card["suggestion"].string(), "No change required.");
+    }
+}
+
+#[test]
+fn compat_reports_bad_primitive_and_analysis_arguments_at_include_sites() {
+    let b = Bench::new();
+    deck(
+        &b,
+        "simulator lang=spectre
+parameters x=2
+drive (in 0) vsource dc=1 mag=1
+include \"part.scs\"
+subckt relay (p gnd)
+r (p gnd) resistor r=1k
+ends relay",
+    );
+    fs::write(
+        b.0.join("part.scs"),
+        "u (in 0) relay
+load (in 0) resistor r=1k extra=1
+n (in 0) noise iprobe=drive freq=1G
++ extra=1
+save in
+save v(*)
+nodeset in=
+ic in=1 missing
+ic in=(x!=1)*0.5",
+    )
+    .unwrap();
+    let output = b.run(&["compat", "top.scs"], false);
+    let report = std::str::from_utf8(&output.stdout).unwrap();
+    assert!(report.contains("part.scs:1 supported u"), "{report}");
+    assert!(report.contains("part.scs:2 unsupported load"), "{report}");
+    assert!(report.contains("part.scs:3 unsupported n"), "{report}");
+    assert!(report.contains("part.scs:5 supported save"), "{report}");
+    assert!(report.contains("part.scs:6 unsupported save"), "{report}");
+    assert!(
+        report.contains("part.scs:7 unsupported nodeset"),
+        "{report}"
+    );
+    assert!(report.contains("part.scs:8 unsupported ic"), "{report}");
+    assert!(report.contains("part.scs:9 supported ic"), "{report}");
+    assert!(
+        report.contains("5 unsupported, 0 silent ignores"),
+        "{report}"
+    );
+}
+
+#[test]
 fn bare_options_is_a_no_op() {
     let b = Bench::new();
     deck(

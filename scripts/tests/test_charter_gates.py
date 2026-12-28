@@ -65,6 +65,28 @@ class Invariants(GateTest):
     def invariants(self, base, error=None):
         return self.check(SCRIPTS / "check_invariants.sh", base, error=error)
 
+    def test_moves_stay_out_of_crates(self):
+        source = "crates/demo/src/nested/options.rs"
+        self.write(source, "fn options() {}")
+        self.write("scripts/experiment", "--moves sky130A.moves.toml")
+        base = self.commit()
+        self.invariants(base)
+        self.write(source, 'const OPT: &str = "--moves=FILE";')
+        self.invariants(base, error=source)
+        self.write(source, "fn options() {}")
+        fixture = "crates/demo/tests/a fixture.txt"
+        self.write(fixture, "sky130A.moves.toml")
+        self.invariants(base, error=fixture)
+        self.git("add", fixture)
+        self.invariants(base, error=fixture)
+        self.write(fixture, "sky130A.movesXtoml")
+        self.invariants(base, error=fixture)
+        self.git("add", fixture)
+        self.invariants(base)
+        path = "crates/demo/data/sky130A.moves.toml"
+        self.write(path, "")
+        self.invariants(base, error=path)
+
     def test_core_tokens_and_scope(self):
         paths = ("crates/demo/src/nested/file.rs", "tools/runner/src/lib.rs",
                  "tests_icarus_vpi/solver_bridge/src/lib.rs", CAPI + "build.rs",

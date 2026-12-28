@@ -280,6 +280,72 @@ fn dc_preserves_signed_zero_repeats_and_source_units() {
 }
 
 #[test]
+fn rebuilt_dc_keeps_one_scale_per_inner_curve() {
+    let f = Fixture::new();
+    for (sweep, axis, unit, points, curves) in [
+        ("temp 0 100 50", "temp-sweep", "temperature", 3, 1),
+        ("temp list 50 0 50", "temp-sweep", "temperature", 3, 1),
+        ("R1 1k 3k 1k", "res-sweep", "resistance", 3, 1),
+        ("R1 1k 2k 1k V1 0 1 1", "res-sweep", "resistance", 2, 2),
+    ] {
+        let deck = format!(
+            "divider\nV1 in 0 1\nR1 in out 1k tc1=1m\nR2 out 0 1k\n.dc {sweep}\n.save v(out)\n.end"
+        );
+        let (plots, csv) = round_trip(&f, "dc", &deck, &["--probe", "v(out)"]);
+        let rows = csv_bits(&csv);
+        assert_eq!(plots.len(), curves);
+        assert_eq!(rows.len(), curves * points);
+        for (i, plot) in plots.iter().enumerate() {
+            assert_eq!(plot.name, "DC transfer characteristic");
+            let outer = if curves > 1 {
+                format!(" v1={i}")
+            } else {
+                String::new()
+            };
+            assert_eq!(plot.title, format!("Zams run {i}{outer}"));
+            assert_eq!(
+                plot.variables,
+                variables(&[(axis, unit), ("v(out)", "voltage")])
+            );
+            assert_eq!(plot.rows.len(), points);
+            for (j, row) in plot.rows.iter().enumerate() {
+                assert_eq!(row, &rows[i * points + j][usize::from(curves > 1)..]);
+            }
+        }
+    }
+}
+
+#[test]
+fn rebuilt_dc_samples_device_saves_at_each_resistance() {
+    let f = Fixture::new();
+    let deck = "divider
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+.dc R1 list 2k 1k 3k
+.save v(out) @r1[i]
+.meas dc v.pk MAX v(out)
+.end";
+    let (plots, csv) = round_trip(&f, "dc", deck, &[]);
+    assert!(csv.starts_with("r1,v(in),v(out),i(v1)\n"));
+    assert_eq!(plots.len(), 1);
+    assert_eq!(
+        plots[0].variables,
+        variables(&[
+            ("res-sweep", "resistance"),
+            ("v(out)", "voltage"),
+            ("i(@r1[i])", "current"),
+        ])
+    );
+    assert_eq!(plots[0].rows.len(), 3);
+    for (row, r) in plots[0].rows.iter().zip([2000., 1000., 3000.]) {
+        assert_eq!(f64::from_bits(row[0]), r);
+        assert!((f64::from_bits(row[1]) - 1000. / (1000. + r)).abs() < 1e-14);
+        assert!((f64::from_bits(row[2]) - 1. / (1000. + r)).abs() < 1e-16);
+    }
+}
+
+#[test]
 fn ac_writes_cartesian_pairs_including_frequency_in_deck_order() {
     let f = Fixture::new();
     let (plots, csv) = round_trip(&f, "ac",

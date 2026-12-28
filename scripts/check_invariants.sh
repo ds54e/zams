@@ -15,6 +15,21 @@ base = sys.argv[1]
 def git(*args):
     return subprocess.check_output(['git', *args]).decode(errors='surrogateescape')
 
+# Keep the external layout experiment out of all crate sources and fixtures.
+# Check the index independently so an unstaged edit cannot hide a staged leak.
+for tree in ('--cached', '--untracked'):
+    leaks = subprocess.run(['git', 'grep', tree, '-l', '-F', '-e', '--moves',
+                            '-e', 'sky130A.moves.toml', '--', 'crates/'], stdout=subprocess.PIPE)
+    if leaks.returncode == 0:
+        sys.exit('forbidden --moves or sky130A.moves.toml in crates/\n'
+                 + leaks.stdout.decode(errors='replace'))
+    if leaks.returncode != 1:
+        leaks.check_returncode()
+names = git('ls-files', '--cached', '--others', '--exclude-standard', '--',
+            'crates/sky130A.moves.toml', 'crates/*/sky130A.moves.toml')
+if names:
+    sys.exit('forbidden sky130A.moves.toml in crates/\n' + names)
+
 # NULs keep a keyword in one commit from matching an issue in the next.
 messages = git('log', base+'..HEAD', '--format=%B', '-z')
 closing = re.search(r'(?i)\b(?:fix(?:e[ds])?|close[ds]?|resolve[ds]?):?\s+'

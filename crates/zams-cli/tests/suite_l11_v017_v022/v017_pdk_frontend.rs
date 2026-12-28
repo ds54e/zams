@@ -337,6 +337,91 @@ fn dc_temp_rebinds_resistance_and_unknown_dc_names_have_a_suggestion() {
 }
 
 #[test]
+fn nested_resistor_dc_rebuilds_both_axes_in_spice_order() {
+    for (outer, expected) in [
+        ("temp 27 127 100", [1., 2. / 3., 2. / 2.2, 2. / 3.4]),
+        ("R2 1k 2k 1k", [1., 2. / 3., 4. / 3., 1.]),
+    ] {
+        // A DC axis must replace the resistor value even when its expression
+        // references a parameter with the same name.
+        let d = Deck::new(&format!(
+            ".param r2=500\nV1 a 0 2\nR1 a out 1k tc1=2m\nR2 out 0 {{2*r2}}\n.dc R1 1k 2k 1k {outer}\n.print dc v(out)"
+        ));
+        let direct = d
+            .command("dc")
+            .args(["--probe", "v(out)"])
+            .output()
+            .unwrap();
+        let batch = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&d.0)
+            .args(["deck/test.sp", "-o", "dc.csv"])
+            .output()
+            .unwrap();
+        result(batch, true);
+        for data in [
+            result(direct, true).0,
+            fs::read_to_string(d.0.join("dc.csv")).unwrap(),
+        ] {
+            assert_eq!(data.lines().count(), 5, "{data}");
+            for (row, value) in data.lines().skip(1).zip(expected) {
+                close(row.rsplit(',').next().unwrap().parse().unwrap(), value);
+            }
+        }
+        result(
+            Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&d.0)
+                .args(["compat", "deck/test.sp"])
+                .output()
+                .unwrap(),
+            true,
+        );
+    }
+    let d = Deck::new("V1 a 0 1\nR1 a 0 1k\n.dc R1 1k 2k 1k Rmissing 1k 2k 1k");
+    assert!(d
+        .run("dc", false)
+        .1
+        .contains("unknown .dc resistor rmissing"));
+}
+
+#[test]
+fn explicit_model_values_are_swept_before_applying_temperature_coefficients() {
+    for instance in ["1k rm", "rm r=1k", "rm 1k"] {
+        for axis in [".dc R1 1k 3k 2k", ".step R1 list 1k 3k\n.op"] {
+            let d = Deck::new(&format!(
+                "V1 a 0 2\nR1 a out {instance}\nR2 out 0 1k\n.model rm r(tc1=1m)\n.temp 77\n{axis}"
+            ));
+            let data = d.run("dc", true).0;
+            assert_eq!(data.lines().count(), 3, "{data}");
+            for (row, r) in data.lines().skip(1).zip([1000., 3000.]) {
+                close(
+                    row.rsplit(',').next().unwrap().parse().unwrap(),
+                    -2. / (1000. + 1.05 * r),
+                );
+            }
+        }
+    }
+    for instance in ["1n cm", "cm c=1n", "cm cap=1n", "cm 1n"] {
+        let d = Deck::new(&format!(
+            "V1 a 0 DC 0 AC 1\nC1 a 0 {instance}\n.model cm c(tc1=1m)\n.temp 77\n.step C1 list 1n 2n\n.ac lin 1 1k 1k"
+        ));
+        let data = d.run("ac", true).0;
+        assert_eq!(data.lines().count(), 3, "{data}");
+        for (row, c) in data.lines().skip(1).zip([1e-9, 2e-9]) {
+            close(
+                row.split(',').nth(3).unwrap().parse().unwrap(),
+                -std::f64::consts::TAU * 1e3 * c * 1.05,
+            );
+        }
+    }
+    for (name, model) in [("R1", "r(rsh=10)"), ("C1", "c(cj=1p)")] {
+        let d = Deck::new(&format!(
+            "V1 a 0 1\n{name} a 0 geom l=1 w=1\n.model geom {model}\n.step {name} list 1 2\n.op"
+        ));
+        assert!(d.run("dc", false).1.contains("geometry-derived"));
+    }
+}
+
+#[test]
 fn nested_dc_rebinds_resistance_at_each_outer_temperature() {
     for sweep in [
         ".dc v1 1 2 1 TEMP 0 100 100",

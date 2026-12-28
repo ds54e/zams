@@ -99,6 +99,7 @@ pub mod parareal;
 pub mod pareto_adjoint;
 pub mod passive;
 pub mod pex_adjoint;
+pub mod pex_s1;
 pub mod pod_deim;
 pub(crate) mod policy;
 mod postmortem;

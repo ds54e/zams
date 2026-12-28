@@ -2,6 +2,7 @@
 use super::{error, fields, located};
 use crate::{
     front::{MixedCard, MixedConditions},
+    source_text::SourceText,
     Result,
 };
 use std::{
@@ -56,7 +57,7 @@ impl Line {
         Self::new(text, origin, true)
     }
 
-    fn new(text: String, origin: SourceLine, spice: bool) -> Self {
+    pub(super) fn new(text: String, origin: SourceLine, spice: bool) -> Self {
         Self {
             text,
             origin,
@@ -367,13 +368,11 @@ impl IncludeCache<'_> {
         if let Some(lines) = self.files.get(path) {
             return Ok(lines.clone());
         }
-        let src = crate::source_text::read_regular_string(path)
-            .map_err(|e| error(format!("{}: {e}", path.display())))?;
+        let bytes = SourceText::include_bytes(path)?;
         if let Some(campaign) = self.campaign {
-            campaign.record(path, src.as_bytes())?;
+            campaign.record(path, &bytes)?;
         }
-        let lines: Arc<[_]> = src
-            .trim_start_matches('\u{feff}')
+        let lines: Arc<[_]> = SourceText::decode(bytes)
             .lines()
             .map(|raw| {
                 let raw = raw.trim();
@@ -518,22 +517,35 @@ impl<'i> Reader<'i> {
             } else {
                 (i + 1, Cow::Borrowed(text))
             };
-            // Includes and inline headers are parsed immediately. Fold their
-            // continuation before opening a file or checking the pin group.
+            // These headers are parsed immediately, before the ordinary
+            // continuation pass can append to a preceding statement.
             let cmd = super::split(&text).0;
-            if (!spice && matches!(cmd, "include" | "inline"))
+            if (!spice
+                && (matches!(cmd, "include" | "inline") || super::structural::starts_branch(&text)))
                 || (spice && cmd.eq_ignore_ascii_case(".lib"))
             {
-                while let Some((j, (raw, _))) =
-                    lines.next_if(|(_, (s, _))| block.is_none() && s.trim_start().starts_with('+'))
-                {
-                    let part = if spice {
+                while let Some(&(j, (raw, _))) = lines.peek() {
+                    // Commit comment state only when consuming the line.
+                    // The next card may open or close a block comment.
+                    let mut next_block = block;
+                    let part = if block.is_none() && raw.trim_start().starts_with('*') {
+                        Cow::Borrowed("")
+                    } else if spice {
                         Cow::Borrowed(crate::cards::physical_card(raw, Some(&text)))
                     } else {
-                        SpiceTemplate::spectre_line(raw, &mut block, j + 1)
+                        SpiceTemplate::spectre_line(raw, &mut next_block, j + 1)
                     };
-                    crate::cards::append_continuation(text.to_mut(), &part[1..]);
-                    self.flat.translated = true;
+                    if let Some(rest) = part.strip_prefix('+') {
+                        crate::cards::append_continuation(text.to_mut(), rest);
+                        self.flat.translated = true;
+                    } else if !part.is_empty() && !part.starts_with('*') {
+                        break;
+                    }
+                    lines.next();
+                    block = next_block;
+                    if text.ends_with('\\') {
+                        break;
+                    }
                 }
                 if text.ends_with('\\') {
                     text.to_mut().pop();
@@ -725,19 +737,6 @@ impl<'i> Reader<'i> {
                         previous = None;
                         continue;
                     }
-                    // The original-source reader requires dotted SPICE directives
-                    // and tokenizes unquoted paths as expressions.
-                    let path_needs_translation = if args.starts_with(['\'', '"']) {
-                        // The original reader strips additional apostrophes.
-                        args.starts_with('"') && args.contains('\'')
-                    } else {
-                        super::split(args)
-                            .0
-                            .contains([',', '=', '[', ']', '(', ')', '{', '}', '\'', '"'])
-                    };
-                    self.flat.translated |= spice && cmd.eq_ignore_ascii_case("include")
-                        || path_needs_translation
-                        || args.contains('\\');
                     self.include(&line, dir)?;
                     previous = None;
                 }
@@ -787,12 +786,14 @@ impl<'i> Reader<'i> {
     }
 
     fn include(&mut self, line: &Line, dir: &Path) -> Result<()> {
+        // Compile the decoded cards. The original-source reader would
+        // reopen the include as strict UTF-8.
+        self.flat.translated = true;
         let (cmd, args) = super::split(&line.text);
         let origin = &line.origin;
         let spice = line.spice;
         let at = |e| located(Some(origin), e);
         let key = if spice && cmd.eq_ignore_ascii_case(".lib") {
-            self.flat.translated = true;
             crate::cards::Include::resolve(&line.text, origin)?.target
         } else {
             self.cache.target(args, dir).map_err(at)?
@@ -1039,6 +1040,41 @@ amsd {}"#;
     }
 
     #[test]
+    fn structural_headers_join_plus_lines_before_branch_selection() -> Result<()> {
+        let src = "parameters k=2 w=1u
+if(k==1 && /* width
+*/ + w<2u) {
+    no
+} else if (k>1
++ && w<2u)
++ {
+    yes
+}
+subckt cell (p) enabled=1
+if (enabled &&
++ k>1) {
+    r (p 0) resistor r=1k
+}
+ends";
+        let parse = |text| {
+            read(
+                text,
+                Path::new("test.scs"),
+                Path::new("."),
+                &mut BTreeSet::new(),
+            )
+        };
+        let flat = parse(src)?;
+        assert_eq!(flat.lines[1].text, "yes");
+        assert_eq!(flat.lines[1].origin.line, 8);
+        assert!(flat.lines[3].text.starts_with(".if "));
+        assert_eq!(flat.lines[3].origin.line, 11);
+        let err = parse(&src.replace("&& w<2u)", "&& w<2u")).err().unwrap();
+        assert!(err.to_string().contains("test.scs:5:"), "{err}");
+        Ok(())
+    }
+
+    #[test]
     fn continuation_cannot_cross_language_or_amsd_boundaries() {
         for boundary in ["simulator lang=spice", "amsd {}"] {
             let src = format!("simulator lang=spectre\nparameters a=1\n{boundary}\n+ b=2");
@@ -1056,6 +1092,85 @@ amsd {}"#;
                 "{boundary}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn includes_decode_legacy_comments_in_both_languages() -> Result<()> {
+        let scratch = crate::Scratch::new()?;
+        let path = scratch.0.join("deck.scs");
+        let file = scratch.0.join("part.inc");
+        for (directive, body) in [
+            ("include \"part.inc\"", "r (a 0) resistor r=1k"),
+            (
+                "include \"part.inc\" section=tt",
+                "section tt\nr (a 0) resistor r=1k\nendsection tt",
+            ),
+            ("simulator lang=spice\n.include \"part.inc\"", "R1 a 0 1k"),
+        ] {
+            std::fs::write(
+                &file,
+                [b"// 25 \xb0C\n* \xb5m^2\n".as_slice(), body.as_bytes()].concat(),
+            )?;
+            std::fs::write(
+                &path,
+                format!("simulator lang=spectre\ndrive (0 a) isource dc=1m\n{directive}"),
+            )?;
+            let mut circuit = crate::deck::load_deck(&path, &BTreeMap::new())?.circuit()?;
+            let point = circuit.operating_point(None, None, &zams_solve::linear::Backend::Auto)?;
+            assert_eq!(point[circuit.node("a").unwrap().0], 1., "{directive}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn include_encoding_errors_identify_the_physical_card() -> Result<()> {
+        let scratch = crate::Scratch::new()?;
+        let dir = &scratch.0;
+        for (src, line) in [
+            (b"r1 (a\xb0 0) resistor r=1k".as_slice(), 1),
+            (b"// 25 \xb0C\r\n// \x00", 2),
+        ] {
+            std::fs::write(dir.join("part.scs"), src)?;
+            let err = read(
+                "include \"part.scs\"",
+                &dir.join("deck.scs"),
+                dir,
+                &mut BTreeSet::new(),
+            )
+            .err()
+            .expect("invalid include")
+            .to_string();
+            assert!(err.contains(&format!("part.scs:{line}:")), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn include_and_inline_continuations_skip_comment_and_blank_lines() -> Result<()> {
+        let scratch = crate::Scratch::new()?;
+        let dir = &scratch.0;
+        std::fs::write(
+            dir.join("models.scs"),
+            "section ff\nparameters rs=500\nendsection ff",
+        )?;
+        for gap in ["", "  // choice", "* pins", "/* a\ncomment */"] {
+            let src = format!(
+                "include \"models.scs\"
+{gap}
++ section=ff
+inline subckt b (a
+{gap}
++ b)
+b (a b) resistor r=rs
+ends b"
+            );
+            let flat = read(&src, &dir.join("deck.scs"), dir, &mut BTreeSet::new())?;
+            assert_eq!(flat.lines[0].text, "parameters rs=500");
+            assert_eq!(flat.lines[1].text, "subckt b (a b)");
+            assert_eq!(flat.lines[1].inline.as_deref(), Some("b"));
+            assert_eq!(flat.lines[1].origin.line, 4 + gap.matches('\n').count());
+        }
+        Ok(())
     }
 
     #[test]

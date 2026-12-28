@@ -252,7 +252,7 @@ impl Declarations {
         Ok(())
     }
 
-    fn known(&self, scope: usize, name: &str, cell: bool) -> bool {
+    pub(super) fn known(&self, scope: usize, name: &str, cell: bool) -> bool {
         let name = name.to_ascii_lowercase();
         self.visible(scope, |s| {
             s.models.contains(&name) || (cell && s.cells.contains(&name))

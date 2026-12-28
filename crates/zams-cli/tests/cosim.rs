@@ -3753,6 +3753,168 @@ fn handshaking_peer(script: &str) -> String {
 }
 
 #[test]
+fn unloaded_switch_control_resolves_the_initial_high_ramp() {
+    let b = Bench::new();
+    b.put(
+        "sh.sp",
+        "Sample and hold
+Vdd vdd 0 1.8
+Vin in 0 sin(0.9 0.5 50meg)
+Ss out in smp 0 ts
+.model ts sw(ron=100 roff=1e13 vt=0.9 vh=0.05)
+Ch out 0 1p
+.tran 50p 20n
+.end",
+    );
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs\nmodule dut(output reg smp); initial smp = 1; endmodule",
+    );
+    for (r, tr) in [(20, 0.5), (50, 5.), (50, 10.)] {
+        b.put("map.json", &format!(
+            r#"{{"schema_version":3,"structure":{{"settings":{{"vdd":"vdd","rhi":{r},"rlo":{r},"tr_ps":{tr}}},
+"ports":{{"d2a":[{{"port":"smp","node":"smp"}}]}}}}}}"#
+        ));
+        let out = b.recording(
+            "sh.sp",
+            "dut",
+            "sh",
+            &["--digital-backend", "icarus", "--probe", "v(out)"],
+        );
+        let v = out
+            .lines()
+            .find_map(|s| s.strip_prefix("v(out) = "))
+            .unwrap()
+            .parse::<f64>()
+            .unwrap();
+        // After one period, the closed 100 ohm switch and 1 pF capacitor
+        // lag the sine by atan(wRC).
+        let wrc = std::f64::consts::TAU * 50e6 * 100. * 1e-12;
+        assert!(
+            (v - (0.9 - 0.5 * wrc / (1. + wrc * wrc))).abs() < 1e-4,
+            "{out}"
+        );
+        let pad = column(&mut b.wave("sh.xwf2"), "v(smp)");
+        assert_eq!(pad[0], 0.);
+        assert!(pad.iter().any(|&v| v > 0.1 && v < 1.7));
+        assert!((pad.last().unwrap() - 1.8).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn replayed_filter_crossing_precedes_the_digital_drive_response() {
+    let b = Bench::new();
+    let circuit = "LC filter
+Vdd vdd 0 1
+Vs a 0 pulse(0 1 1u 10n 10n 200u 400u)
+R1 a m 30
+L1 m b 10u
+C1 b 0 0.3n
+Rck ck 0 1k
+.tran 10n 4u
+";
+    let map = r#"{"schema_version":3,"structure":{"settings":{"vdd":"vdd"},"ports":{
+"d2a":[{"port":"ck","node":"ck"}],"a2d":[{"port":"s","node":"b"}]}}}"#;
+    let run = |t| {
+        b.put(
+            "dut.sv",
+            &format!(
+                "`timescale 1ps/1fs
+module dut(output reg ck, input wire s);
+    initial begin ck = 0; #{t} ck = 1; end
+endmodule"
+            ),
+        );
+        b.recording(
+            "filter.sp",
+            "dut",
+            "filter",
+            &["--digital-backend", "icarus"],
+        );
+        edges(&b.bytes("filter.events"), "s")
+    };
+    b.put("filter.sp", &format!("{circuit}.end"));
+    b.put("map.json", map);
+    for t in [1075200, 1075220, 1075240] {
+        let changes = run(t);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(changes[0].1, 1);
+        assert!((changes[0].0 - 1_075_100.).abs() < 200., "{changes:?}");
+        assert_eq!(column(&mut b.wave("filter.xwf2"), "d(s)").last(), Some(&1.));
+    }
+    // Now subtract the clock voltage from the observation. The shortened
+    // step recovers the rising edge, then the clock immediately undoes it.
+    b.put("filter.sp", &format!("{circuit}E1 obs b ck 0 -1\n.end"));
+    b.put("map.json", &map.replace("\"b\"", "\"obs\""));
+    assert_eq!(&run(1075220)[..2], &[(1_075_220., 1), (1_075_220., 0)]);
+}
+
+#[test]
+fn coincident_real_crossing_reaches_the_settled_clock_row_and_exports() {
+    let b = Bench::new();
+    b.put(
+        "a.sp",
+        "Sine\nVs in 0 sin(0.5 0.4 1g)\nR1 out 0 1k\n.tran 1p 2n\n.end",
+    );
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs
+module dut(output reg ck, input real vi);
+    initial begin ck = 0; forever #500 ck = ~ck; end
+endmodule",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"settings":{"vdd":1.0},"ports":{
+"a2d_real":[{"port":"vi","node":"in","delta_abs":0.1}],
+"d2a":[{"port":"ck","node":"out"}]}}}"#,
+    );
+    b.recording(
+        "a.sp",
+        "dut",
+        "a",
+        &[
+            "--digital-backend",
+            "icarus",
+            "--min-pulse-ps",
+            "10",
+            "-o",
+            "live.vcd",
+            "-o",
+            "live.fst",
+        ],
+    );
+    let mut wave = b.wave("a.xwf2");
+    let times = column(&mut wave, "time_s");
+    let i = times.iter().rposition(|&t| t == 1500. * 1e-12).unwrap();
+    assert_eq!(times[i - 1], times[i]);
+    assert_eq!(&column(&mut wave, "d(ck)")[i - 1..=i], &[0., 1.]);
+    assert_eq!(&column(&mut wave, "r(vi)")[i - 1..=i], &[0.6, 0.5]);
+    for ext in ["vcd", "fst"] {
+        let export = format!("export.{ext}");
+        success(b.run(&[
+            "wave", "export", "a.xwf2", "--format", ext, "--events", "a.events", "--out", &export,
+        ]));
+        assert_eq!(b.bytes(&format!("live.{ext}")), b.bytes(&export));
+    }
+    // Looking across the boundary must not commit an extra analog step.
+    for (name, file, restore) in [
+        ("saved", "first.ckpt", &[][..]),
+        ("resumed", "again.ckpt", &["--restore", "first.ckpt"]),
+    ] {
+        let flags = ["--digital-backend", "icarus", "--save-at", "1500", file];
+        b.recording("a.sp", "dut", name, &[&flags[..], restore].concat());
+        for ext in ["events", "xwf2"] {
+            assert_eq!(
+                b.bytes(&format!("{name}.{ext}")),
+                b.bytes(&format!("a.{ext}"))
+            );
+        }
+    }
+    assert!(b.bytes("first.ckpt") == b.bytes("again.ckpt"));
+}
+
+#[test]
 fn issue_965_ramp_end_at_a_source_breakpoint_keeps_the_midpoint() {
     let b = Bench::new();
     for (edge, rise, step) in [(1674, 1, "10p"), (1674, 1, "0.1p"), (1000, 50, "10p")] {

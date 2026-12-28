@@ -140,17 +140,19 @@ pub fn read_bounded_regular_string(path: &Path, max_bytes: u64) -> io::Result<St
 
 /// [`read_bounded_regular_string`] with the path in the error, kind unchanged.
 pub fn read_input_text(path: &Path, max_bytes: u64) -> io::Result<String> {
-    read_bounded_regular_string(path, max_bytes).map_err(|e| {
-        let path = path.display();
-        let message = match e
-            .get_ref()
-            .and_then(|cause| cause.downcast_ref::<InvalidSourceLine>())
-        {
-            Some(bad) => format!("{path}:{}: {}", bad.line, bad.error),
-            None => format!("{path}: {e}"),
-        };
-        io::Error::new(e.kind(), message)
-    })
+    read_bounded_regular_string(path, max_bytes).map_err(|e| input_error(path, e))
+}
+
+fn input_error(path: &Path, e: io::Error) -> io::Error {
+    let path = path.display();
+    let message = match e
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<InvalidSourceLine>())
+    {
+        Some(bad) => format!("{path}:{}: {}", bad.line, bad.error),
+        None => format!("{path}: {e}"),
+    };
+    io::Error::new(e.kind(), message)
 }
 
 /// Reject a generated file of `len` bytes that [`MAX_DATA_BYTES`] readers
@@ -321,6 +323,14 @@ impl SourceText {
             reader,
             first: true,
         })
+    }
+
+    /// An include starts with a card, so the legacy title exception does
+    /// not apply to its first line. Return the original bytes for hashing.
+    pub fn include_bytes(path: &Path) -> io::Result<Vec<u8>> {
+        let mut source = Self::load(path)?;
+        source.first = false;
+        source.bytes().map_err(|e| input_error(path, e))
     }
 
     // Hash the original bytes, including the signature and line endings.

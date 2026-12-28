@@ -548,6 +548,72 @@ R1 b 0 1k
 }
 
 #[test]
+fn tline_initial_charge_requires_uic_and_discharges_into_a_matched_load() {
+    let deck = "* charged line
+T1 a 0 b 0 Z0=50 TD=5n IC=2,0,2,0
+Rb b 0 1e9
+Vg g 0 PULSE(0 1 10n 1p 1p 1u)
+S1 a out g 0 sw1
+.model sw1 sw vt=0.5 vh=0 ron=1u roff=1e9
+RL out 0 50
+.tran 0.1n 30n UIC
+.meas tran during FIND v(out) AT=15n
+.meas tran after FIND v(out) AT=25n
+.end";
+    let b = Bench::new(deck);
+    b.ok(&["compat", "a.sp"]);
+    let args = ["sim", "--netlist", "a.sp", "--probe", "v(out)"];
+    let (samples, readings) = b.run(&args, 0);
+    let value = |name| {
+        readings
+            .lines()
+            .find_map(|s| s.strip_prefix(name))
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    assert!((value("during = ") - 1.).abs() < 1e-6);
+    assert!(value("after = ").abs() < 1e-6);
+    b.write("a.sp", &deck.replace(" UIC", ""));
+    let (out, err) = b.run(&["a.sp"], 0);
+    assert!(err.contains("IC is unused"), "{err}");
+    assert!(out.contains("during = 0.00000000e0"), "{out}");
+    assert_eq!(b.ok(&[&args[..], &["--uic"]].concat()), samples);
+}
+
+#[test]
+fn mos1_flicker_default_depends_on_tox() {
+    let b = Bench::new("");
+    let spectrum = |oxide: &str, law: &str| {
+        b.write(
+            "a.sp",
+            &format!(
+                "* flicker
+.model n nmos(level=1 vto=0.5 kp=1e-4 kf=1e-24 {oxide} {law})
+Vg g 0 1.5 ac 1
+Vo oo 0 2
+Ro oo o 1k
+M1 o g 0 0 n w=10u l=1u
+.noise v(o) Vg lin 1 1 1
+.end"
+            ),
+        );
+        b.ok(&["noise", "--netlist", "a.sp"])
+    };
+    for (oxide, law) in [("tox=20n", "nlev=2"), ("cox=1.7265m", "nlev=0")] {
+        assert_eq!(spectrum(oxide, ""), spectrum(oxide, law));
+        assert_ne!(spectrum(oxide, "nlev=0"), spectrum(oxide, "nlev=2"));
+    }
+}
+
+#[test]
+fn unsupported_and_unreadable_decks_are_input_errors() {
+    let b = Bench::new("* unsupported\nZ1 a 0 0 foo\n.model foo nmf\n.op\n.end");
+    b.run(&["compat", "a.sp"], 3);
+    b.run(&["compat", "missing.sp"], 3);
+}
+
+#[test]
 fn transmission_line_support_for_sens_and_pz() {
     for (name, line) in [
         ("t1", "T1 a 0 b 0 Z0=50 TD=5n"),
@@ -670,20 +736,21 @@ R1 a 0 1k
 
 #[test]
 fn issue_842_design_warns_when_skipping_assertions() {
-    let b = Bench::new(
-        "* limit.sp
+    let deck = "* limit.sp
 .param drive=1
 V1 a 0 {drive}
 R1 a 0 1k
 .tran 1n 2n
 .assert v(a) 0.9
 .end
-",
-    );
+";
+    let b = Bench::new(deck);
     let mut args = vec!["sens", "a.sp", "--analysis", "tran", "--probe", "v(a)"];
     assert!(b.run(&args, 1).1.contains(".assert violated"));
     args.extend(["--design", "drive"]);
     assert!(b.run(&args, 1).1.contains(".assert violated"));
+    b.write("a.sp", &deck.replace("0.9", "1.9"));
+    assert!(!b.run(&args, 0).1.contains(".assert violated"));
 }
 
 #[test]

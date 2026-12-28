@@ -1,4 +1,7 @@
-use std::{cell::RefCell, collections::BTreeMap};
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::{BTreeMap, BTreeSet},
+};
 
 // An expression owns its SplitMix64 counter. Length-prefixed fields keep deck,
 // instance, card and parameter identities independent of traversal order.
@@ -71,13 +74,19 @@ impl<'a> DrawKey<'a> {
 
     pub(crate) fn gaussian(self, counter: u64) -> f64 {
         if let Some(ledger) = self.1 {
-            return ledger.record(self.indexed(counter).0, DrawKind::Expression);
+            return ledger
+                .record(self.indexed(counter).0, DrawKind::Expression)
+                .unwrap_or(f64::NAN);
         }
         crate::analysis::normal_at(self.0, counter)
     }
 
     pub(crate) fn frozen_value(self) -> Option<f64> {
-        Some(self.1?.record(self.0, DrawKind::Statistic))
+        Some(
+            self.1?
+                .record(self.0, DrawKind::Statistic)
+                .unwrap_or(f64::NAN),
+        )
     }
 
     pub(super) fn audit_scope(self, scope: &super::Scope, defaults: &super::Defs, cell: &str) {
@@ -112,7 +121,7 @@ impl<'a> DrawKey<'a> {
     }
 
     pub(crate) fn injected(self) -> bool {
-        self.1.is_some_and(|l| l.latent.is_some())
+        self.1.is_some_and(DrawLedger::injected)
     }
 
     pub(crate) fn strict_widths(self) -> bool {
@@ -160,10 +169,21 @@ struct DrawName {
 #[derive(Default)]
 pub(crate) struct ScopeAudit {
     pub instances: BTreeMap<String, (String, f64)>,
-    pub shadowed: std::collections::BTreeSet<(String, String)>,
+    pub shadowed: BTreeSet<(String, String)>,
     pub statistics: BTreeMap<u64, String>,
     /// Local multipliers already folded into passive element values.
     pub copies: BTreeMap<String, f64>,
+}
+
+#[derive(Default)]
+enum DrawMode {
+    /// Discovery and finite differences around the nominal point.
+    #[default]
+    Nominal,
+    /// Scope audits can inject only a subset of the coordinates.
+    Latent,
+    /// Keep the first error even if elaboration discards the offending value.
+    Replay { error: OnceCell<String> },
 }
 
 /// Owned by one elaboration. All references to a sampled parameter see the
@@ -171,9 +191,9 @@ pub(crate) struct ScopeAudit {
 #[derive(Default)]
 pub(crate) struct DrawLedger {
     audit: Option<RefCell<ScopeAudit>>,
-    latent: Option<BTreeMap<u64, f64>>,
+    mode: DrawMode,
+    coordinates: BTreeMap<u64, f64>,
     strict_widths: bool,
-    shift: BTreeMap<u64, f64>,
     names: RefCell<BTreeMap<u64, DrawName>>,
     sites: RefCell<DrawSites>,
 }
@@ -192,9 +212,69 @@ impl DrawLedger {
 
     pub(crate) fn latent(x: BTreeMap<u64, f64>) -> Self {
         Self {
-            latent: Some(x),
+            mode: DrawMode::Latent,
+            coordinates: x,
             ..Self::default()
         }
+    }
+
+    /// Replay one complete set of standardized coordinates. Call
+    /// `verify_replay` after elaboration, before accepting the result.
+    pub(crate) fn full_replay(
+        mut base: BTreeMap<u64, f64>,
+        shifts: BTreeMap<u64, f64>,
+        expected: &BTreeSet<u64>,
+    ) -> crate::Result<Self> {
+        if let Some(key) = expected.iter().find(|key| !base.contains_key(*key)) {
+            return Err(format!("missing replay base key {key}").into());
+        }
+        for (&key, value) in &base {
+            if !expected.contains(&key) {
+                return Err(format!("unexpected replay base key {key}").into());
+            }
+            if !value.is_finite() {
+                return Err(format!("non-finite replay base for key {key}").into());
+            }
+        }
+        // Add once, only at explicit shift sites. Even adding zero can
+        // change the sign bit of an unshifted coordinate.
+        for (key, shift) in shifts {
+            let Some(value) = base.get_mut(&key) else {
+                return Err(format!("unexpected replay shift key {key}").into());
+            };
+            if !shift.is_finite() {
+                return Err(format!("non-finite replay shift for key {key}").into());
+            }
+            *value += shift;
+            if !value.is_finite() {
+                return Err(format!("non-finite replay sum for key {key}").into());
+            }
+        }
+        Ok(Self {
+            mode: DrawMode::Replay {
+                error: OnceCell::new(),
+            },
+            coordinates: base,
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn verify_replay(&self) -> crate::Result<()> {
+        let DrawMode::Replay { error } = &self.mode else {
+            return Err("expected a full draw replay".into());
+        };
+        if let Some(message) = error.get() {
+            return Err(message.as_str().into());
+        }
+        let sites = self.sites.borrow();
+        if let Some(key) = self
+            .coordinates
+            .keys()
+            .find(|key| !sites.labels.contains_key(*key))
+        {
+            return Err(format!("unvisited replay key {key}").into());
+        }
+        Ok(())
     }
 
     /// Reliability searches require a nondegenerate distribution on every probe.
@@ -208,19 +288,22 @@ impl DrawLedger {
     pub(crate) fn matches(&self, sites: &DrawSites) -> bool {
         *self.sites.borrow() == *sites
     }
+    fn injected(&self) -> bool {
+        !matches!(self.mode, DrawMode::Nominal)
+    }
     pub(crate) fn coordinates(&self) -> Option<BTreeMap<u64, f64>> {
-        self.latent.clone()
+        self.injected().then(|| self.coordinates.clone())
     }
     #[cfg(test)]
     pub(crate) fn shifted(key: u64, value: f64) -> Self {
         Self {
-            shift: BTreeMap::from([(key, value)]),
+            coordinates: BTreeMap::from([(key, value)]),
             ..Self::default()
         }
     }
     pub(crate) fn batch(keys: impl Iterator<Item = u64>, delta: f64) -> Self {
         Self {
-            shift: keys.map(|k| (k, delta)).collect(),
+            coordinates: keys.map(|k| (k, delta)).collect(),
             ..Self::default()
         }
     }
@@ -231,7 +314,18 @@ impl DrawLedger {
         self.sites.borrow().labels.is_empty()
     }
 
-    fn record(&self, key: u64, kind: DrawKind) -> f64 {
+    // The numeric DrawKey accessors propagate a failed lookup as NaN. Never
+    // let a missing replay draw fall through to a nominal or random sample.
+    fn record(&self, key: u64, kind: DrawKind) -> Result<f64, &str> {
+        let value = match self.coordinates.get(&key) {
+            Some(&value) => value,
+            None => match &self.mode {
+                DrawMode::Replay { error } => {
+                    return Err(error.get_or_init(|| format!("unexpected replay key {key}")));
+                }
+                DrawMode::Nominal | DrawMode::Latent => 0.,
+            },
+        };
         let mut sites = self.sites.borrow_mut();
         if let std::collections::btree_map::Entry::Vacant(entry) = sites.labels.entry(key) {
             let names = self.names.borrow();
@@ -257,10 +351,7 @@ impl DrawLedger {
                 sites.device_owner.insert(key, path.clone());
             }
         }
-        if let Some(x) = &self.latent {
-            return x.get(&key).copied().unwrap_or(0.);
-        }
-        self.shift.get(&key).copied().unwrap_or_default()
+        Ok(value)
     }
 
     fn child(&self, parent: u64, key: u64, field: &str) {
@@ -345,4 +436,204 @@ fn identical_dotted_labels_retain_distinct_device_owners() {
     assert_eq!(sites.device_owner[&a.0], "x.m");
     assert_eq!(sites.device_owner[&b.0], "x");
     assert!(!sites.device_owner.contains_key(&global.0));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_preserves_unshifted_bits_and_applies_each_shift_once() -> crate::Result<()> {
+        let seed = DrawKey::new(19, 7);
+        let id = |i| seed.named("r1").indexed(i).0;
+        let x = f64::from_bits(1.0_f64.to_bits() + 1);
+        let base = BTreeMap::from([(id(0), x), (id(1), -0.), (id(2), -3.25), (id(3), 0.75)]);
+        let shifts = BTreeMap::from([(id(2), 0.5), (id(3), -1.25)]);
+        let keys = base.keys().copied().collect();
+        let ledger = DrawLedger::full_replay(base, shifts, &keys)?;
+        let key = seed.frozen(&ledger).named("r1");
+        assert!(key.injected());
+        for (i, expected) in [x, -0., -2.75, -0.5].into_iter().enumerate() {
+            for _ in 0..2 {
+                assert_eq!(key.gaussian(i as u64).to_bits(), expected.to_bits());
+            }
+        }
+        ledger.verify_replay()
+    }
+
+    #[test]
+    fn replay_requires_exact_base_keys_and_only_known_shifts() {
+        let keys = BTreeSet::from([1]);
+        for (base, shifts, reason) in [
+            (
+                BTreeMap::new(),
+                BTreeMap::from([(1, 0.5)]),
+                "missing replay base key 1",
+            ),
+            (
+                BTreeMap::from([(1, 0.), (2, 1.)]),
+                BTreeMap::new(),
+                "unexpected replay base key 2",
+            ),
+            (
+                BTreeMap::from([(1, 0.)]),
+                BTreeMap::from([(2, 0.)]),
+                "unexpected replay shift key 2",
+            ),
+        ] {
+            let err = DrawLedger::full_replay(base, shifts, &keys).err().unwrap();
+            assert_eq!(err.to_string(), reason);
+        }
+    }
+
+    #[test]
+    fn replay_checks_visits_and_remembers_unexpected_requests() -> crate::Result<()> {
+        let seed = DrawKey::new(9, 3);
+        let id = |name| seed.named("process").named(name).0;
+        let base = BTreeMap::from([(id("a"), 1.), (id("b"), 2.)]);
+        let keys = base.keys().copied().collect();
+        let ledger = DrawLedger::full_replay(base, BTreeMap::new(), &keys)?;
+        let process = seed.frozen(&ledger).named("process");
+        for _ in 0..2 {
+            assert_eq!(process.named("a").frozen_value(), Some(1.));
+        }
+        let b = process.named("b");
+        assert_eq!(
+            ledger.verify_replay().unwrap_err().to_string(),
+            format!("unvisited replay key {}", b.0)
+        );
+        let extra = process.named("extra");
+        let reason = format!("unexpected replay key {}", extra.0);
+        assert_eq!(
+            ledger.record(extra.0, DrawKind::Statistic).unwrap_err(),
+            reason
+        );
+        assert!(extra.frozen_value().unwrap().is_nan());
+        assert!(extra.gaussian(0).is_nan());
+        assert_eq!(b.frozen_value(), Some(2.));
+        assert_eq!(ledger.verify_replay().unwrap_err().to_string(), reason);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_rejects_nonfinite_inputs_and_overflow_before_elaboration() {
+        let reject = |base, shift, what| {
+            let err = DrawLedger::full_replay(
+                BTreeMap::from([(42, base)]),
+                BTreeMap::from([(42, shift)]),
+                &BTreeSet::from([42]),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(
+                err.to_string(),
+                format!("non-finite replay {what} for key 42")
+            );
+        };
+        for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            reject(x, 0., "base");
+            reject(0., x, "shift");
+        }
+        for x in [f64::MAX, f64::MIN] {
+            reject(x, x, "sum");
+        }
+    }
+
+    #[test]
+    fn replay_matches_discovery_without_changing_sparse_scope_audits() -> crate::Result<()> {
+        let seed = DrawKey::new(11, 0);
+        let draw = |ledger: &DrawLedger| {
+            let owner = seed.frozen(ledger).named("mismatch").named("x1");
+            let a = owner.named("vt");
+            let b = owner.named("w");
+            a.correlate(b, -0.25);
+            b.correlate(a, -0.25);
+            [a.frozen_value().unwrap(), b.frozen_value().unwrap()]
+        };
+        let owner = seed.named("mismatch").named("x1");
+        let (a, b) = (owner.named("vt").0, owner.named("w").0);
+        let discovery = DrawLedger::default();
+        assert_eq!(draw(&discovery), [0., 0.]);
+        let sites = discovery.sites();
+        assert_eq!(sites.device_owner[&a], "x1");
+        assert!(!sites.unsupported());
+        assert_eq!(
+            sites.correlation(&[a, b]),
+            Some(vec![vec![1., -0.25], vec![-0.25, 1.]])
+        );
+
+        let audit = DrawLedger::auditing();
+        let scope = super::super::Scope {
+            path: "x1".into(),
+            multiplier: 2.,
+            overrides: BTreeMap::from([("vt".into(), 1.), ("w".into(), 2.)]),
+            statistical_args: BTreeSet::from(["w".into()]),
+            ..Default::default()
+        };
+        let defaults = ["vt", "w"].map(|name| (name.into(), "agauss(1,0.1,1)".into()));
+        seed.frozen(&audit)
+            .audit_scope(&scope, &defaults.into(), "cell");
+        assert_eq!(draw(&audit), [0., 0.]);
+        let (observed, evidence) = audit.evidence();
+        assert!(observed == sites);
+        assert_eq!(evidence.instances["x1"], ("cell".into(), 2.));
+        assert_eq!(
+            evidence.shadowed,
+            BTreeSet::from([("x1".into(), "vt".into())])
+        );
+        assert_eq!(evidence.statistics[&b], "w");
+
+        let sparse = DrawLedger::latent(BTreeMap::from([(a, 0.5)]));
+        assert_eq!(draw(&sparse), [0.5, 0.]);
+        assert!(sparse.matches(&sites));
+        let batch = DrawLedger::batch([b].into_iter(), -0.125);
+        assert_eq!(draw(&batch), [0., -0.125]);
+        assert!(!seed.frozen(&batch).injected());
+        let replay = DrawLedger::full_replay(
+            BTreeMap::from([(a, 0.5), (b, 1.)]),
+            BTreeMap::from([(b, -0.125)]),
+            &sites.labels.keys().copied().collect(),
+        )?;
+        assert_eq!(draw(&replay), [0.5, 0.875]);
+        replay.verify_replay()?;
+        assert!(replay.matches(&sites));
+        Ok(())
+    }
+
+    #[test]
+    fn replay_is_bit_exact_across_worker_counts() {
+        let run = |workers| {
+            let mut rows = [[0; 2]; 32];
+            let chunk = rows.len() / workers;
+            std::thread::scope(|scope| {
+                for (i, batch) in rows.chunks_mut(chunk).enumerate() {
+                    scope.spawn(move || {
+                        for (j, row) in batch.iter_mut().enumerate() {
+                            let seed = DrawKey::new(71, (i * chunk + j) as u64);
+                            let a = seed.named("r1").indexed(0).0;
+                            let b = seed.named("process").named("vt").0;
+                            let ledger = DrawLedger::full_replay(
+                                BTreeMap::from([(a, seed.normal(0)), (b, seed.normal(1))]),
+                                BTreeMap::from([(a, 0.375)]),
+                                &BTreeSet::from([a, b]),
+                            )
+                            .unwrap();
+                            let key = seed.frozen(&ledger);
+                            *row = [
+                                key.named("r1").gaussian(0).to_bits(),
+                                key.named("process")
+                                    .named("vt")
+                                    .frozen_value()
+                                    .unwrap()
+                                    .to_bits(),
+                            ];
+                            ledger.verify_replay().unwrap();
+                        }
+                    });
+                }
+            });
+            rows
+        };
+        assert_eq!(run(1), run(4));
+    }
 }

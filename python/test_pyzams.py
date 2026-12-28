@@ -4,8 +4,10 @@ import ast
 import concurrent.futures
 import ctypes as ct
 import gc
+import multiprocessing as mp
 import os
 from pathlib import Path
+import pickle
 import struct
 import subprocess
 import tempfile
@@ -69,12 +71,42 @@ def cold(text, threads, *overrides):
     return tuple(names), rows, data
 
 
+def _parallel_results(threads):
+    with z.ZamsSession(threads) as session:
+        session.source_text(DECK)
+        ac = session.run_ac().vector("real(v(out))")
+        tran = session.run_tran().vector("v(out)")
+        return float(ac[-1]), float(tran[-1])
+
+
 class SessionTests(unittest.TestCase):
+    @unittest.skipUnless("fork" in mp.get_all_start_methods(), "requires fork")
+    def test_fork_after_parallel_session(self):
+        expected = _parallel_results(4)
+        with mp.get_context("fork").Pool(1) as pool:
+            for threads in (4, 2):
+                result = pool.apply_async(_parallel_results, (threads,))
+                self.assertEqual(result.get(timeout=10), expected)
+        self.assertEqual(_parallel_results(4), expected)
+
     def assert_status(self, expected, func, *args):
         with self.assertRaises(z.ZamsError) as raised:
             func(*args)
         self.assertEqual(raised.exception.status, expected)
         return str(raised.exception)
+
+    def test_native_error_pickle_round_trip(self):
+        with z.ZamsSession() as session:
+            session.source_text(DECK)
+            with self.assertRaises(z.ZamsError) as raised:
+                session.set_param("nope", 2000)
+        error = raised.exception
+        restored = pickle.loads(pickle.dumps(error))
+        self.assertIsInstance(restored, z.ZamsError)
+        self.assertEqual(restored.status, z.ZAMS_E_NOT_FOUND)
+        self.assertEqual(restored.args, (str(error),))
+        self.assertEqual(str(restored), str(error))
+        self.assertIn("nope", str(restored))
 
     def test_sweep_without_source_files(self):
         with z.ZamsSession() as session:
@@ -106,6 +138,31 @@ class SessionTests(unittest.TestCase):
             self.assert_status(z.ZAMS_E_NOT_FOUND, session.source_file, deck)
             session.set_param("top", 2380)
             self.assertAlmostEqual(session.run_op().vector("v(out)")[0], .625)
+
+    def test_transient_verdicts_follow_session_edits(self):
+        divider = """Divider with a limit
+.param a=1
+V1 in 0 PULSE(0 {a} 1n 1n 1n 5n 20n)
+R1 in out 1k
+R2 out 0 1k
+.save v(out)
+.tran 0.1n 20n
+"""
+        with tempfile.TemporaryDirectory() as tmp, z.ZamsSession() as session:
+            path = Path(tmp) / "limits.sp"
+            for card, value, reason in [
+                (".assert v(out) max=0.6", 3, ".assert violated"),
+                (".meas tran t1 when v(out)=0.3", 0.2, "measurement t1 did not resolve"),
+            ]:
+                with self.subTest(card=card):
+                    path.write_text(divider + card + "\n.end\n")
+                    session.source_file(path)
+                    session.set_param("a", value)
+                    detail = self.assert_status(z.ZAMS_E_SOLVE, session.run_tran)
+                    self.assertIn(reason, detail)
+                    session.set_param("a", 1)
+                    result = session.run_tran()
+                    self.assertAlmostEqual(max(result.vector("v(out)")), 0.5)
 
     def test_cold_cli_binary_parity(self):
         with z.ZamsSession(1) as one, z.ZamsSession(4) as four:

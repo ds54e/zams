@@ -40,6 +40,20 @@ fn write_numbers<'a>(out: &mut String, fields: impl IntoIterator<Item = (&'a Str
     out.push('}');
 }
 
+pub(crate) fn measurement_diagnostic(
+    index: usize,
+    coordinates: &std::collections::BTreeMap<String, f64>,
+    reason: &str,
+) -> String {
+    let mut message = format!("run {index}");
+    if !coordinates.is_empty() {
+        message.push(' ');
+        write_numbers(&mut message, coordinates);
+    }
+    write!(message, ": {reason}").unwrap();
+    message
+}
+
 impl Report {
     pub fn new(command: &'static str) -> Self {
         Self {

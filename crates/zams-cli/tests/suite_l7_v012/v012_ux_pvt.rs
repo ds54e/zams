@@ -209,3 +209,82 @@ fn json_collections_are_ordered_arrays_for_single_and_multiple_corners() {
         }
     }
 }
+
+#[test]
+fn study_soa_forwards_limits_and_groups_deck_checks_by_corner() {
+    let f = Fixture::new();
+    for (name, value) in [("TT", 1), ("SS", 2)] {
+        let deck = DECK
+            .replace("out 0 1\n", &format!("out 0 {value}\n"))
+            .replace(".end", ".soa v(out) 1.5\n.end");
+        fs::write(f.0.join(format!("{name}.sp")), deck).unwrap();
+    }
+    let plain = f.run(BOTH, &["--probe", "v(out)", "--limit", "1.5", "--soa"]);
+    assert_eq!(plain.status.code(), Some(1), "{plain:?}");
+    let text = std::str::from_utf8(&plain.stdout).unwrap();
+    assert!(text.contains(r#""violated":false"#) && text.contains(r#""violated":true"#));
+    let out = f.run(&["--soa"], &[BOTH, &["--json"]].concat());
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    for (i, (name, verdict)) in [("TT", "PASS"), ("SS", "FAIL")].into_iter().enumerate() {
+        assert_eq!(doc["runs"].array()[i]["corner"].string(), name);
+        let check = &doc["checks"].array()[i];
+        assert_eq!(check["point"].number(), i as f64);
+        assert_eq!(check["status"].string(), verdict);
+        assert_eq!(check["value"].number(), (i + 1) as f64);
+    }
+}
+
+#[test]
+fn study_json_keeps_corner_diagnostics_and_written_artifacts() {
+    let f = Fixture::new();
+    fs::write(f.0.join("SS.sp"), DECK.replace("1k", "1q2")).unwrap();
+    let run = f.run(
+        BOTH,
+        &[
+            "--jobs",
+            "2",
+            "--probe",
+            "v(out)",
+            "--raw-out",
+            "{corner}.raw",
+            "--wave-out",
+            "{corner}.zwf",
+            "--json",
+            "-o",
+            "all.json",
+        ],
+    );
+    assert_eq!(run.status.code(), Some(3), "{run:?}");
+    for data in [run.stdout, fs::read(f.0.join("all.json")).unwrap()] {
+        let doc = json::parse(std::str::from_utf8(&data).unwrap());
+        assert_eq!(doc["runs"].array().len(), 1);
+        assert_eq!(doc["runs"].array()[0]["corner"].string(), "TT");
+        let diagnostic = &doc["diagnostics"].array()[0];
+        assert_eq!(diagnostic["corner"].string(), "SS");
+        assert_eq!(diagnostic["code"].string(), "INPUT");
+        assert!(diagnostic["message"]
+            .string()
+            .contains("invalid number 1q2"));
+        let artifacts = doc["artifacts"].array();
+        assert_eq!(artifacts.len(), 2);
+        for ext in ["raw", "zwf"] {
+            let item = artifacts
+                .iter()
+                .find(|a| a["format"].string() == ext)
+                .unwrap();
+            let file = f.0.join(format!("TT.{ext}"));
+            assert_eq!(item["corner"].string(), "TT");
+            assert!(file.ends_with(item["path"].string()));
+            assert_eq!(
+                item["bytes"].number(),
+                file.metadata().unwrap().len() as f64
+            );
+            assert_eq!(
+                item["sha256"].string(),
+                zams_cli::pdk_install::sha256_file(&file).unwrap()
+            );
+            assert!(matches!(item["complete"], json::Json::True));
+        }
+    }
+}

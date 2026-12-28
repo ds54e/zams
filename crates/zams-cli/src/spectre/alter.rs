@@ -130,7 +130,9 @@ fn analysis(line: &Line, cells: &BTreeSet<String>) -> Option<&'static str> {
 
 pub(super) fn native_analysis<'a>(words: &[&'a str]) -> Option<&'a str> {
     Some(match words {
-        ["parameters" | "model" | "subckt" | "ends" | "global", ..] => return None,
+        // A node name can also be the name of an analysis.
+        ["parameters" | "model" | "subckt" | "ends" | "global" | "save", ..]
+        | ["ic" | "nodeset", _, "=", ..] => return None,
         [_, pins, "tf", ..] if pins.starts_with('(') => "tf",
         [_, "tf", rest @ ..] if Params::read(rest).is_ok() => "tf",
         words if let Some(i) = super::front::frequency_analysis(words) => words[i],
@@ -654,23 +656,13 @@ fn update(
     let name = match target {
         Target::Model(n, _) | Target::Device(n, _) => n,
     };
-    // Resolve named line models too. Other devices and subcircuits can
-    // legitimately have independent parameters named rs and rskin.
-    let mut line_models = BTreeSet::new();
-    if matches!(target, Target::Device(..))
-        && ["rs", "gd", "rskin", "gdloss"]
-            .iter()
-            .any(|k| patch.contains(k))
+    let line_models = if matches!(target, Target::Device(..))
+        && patch.0.keys().any(|k| super::mtline::loss_key(k).is_some())
     {
-        for line in top_lines(state) {
-            let (cmd, args) = split(&line.text);
-            if !line.spice && cmd == "model" {
-                if let [model, "mtline", ..] = fields(args)?.as_slice() {
-                    line_models.insert(model.to_ascii_lowercase());
-                }
-            }
-        }
-    }
+        super::mtline::models(state.iter().flat_map(|chunk| &chunk.lines))?
+    } else {
+        BTreeSet::new()
+    };
     let mut selected: Option<&mut Line> = None;
     for line in top_lines(state) {
         let (first, rest) = split(&line.text);
@@ -756,8 +748,7 @@ fn update(
                 if let Some(value) = key.and_then(|k| patch.0.get(k)) {
                     scalar(value)?;
                 }
-                let mtline = header.master == "mtline"
-                    || line_models.contains(&header.master.to_ascii_lowercase());
+                let mtline = header.is_mtline(cells, &line_models);
                 (header.grouped(name), header.args, false, mtline)
             }
         };
@@ -822,15 +813,7 @@ fn update(
 // Check the syntax before filtering analysis epochs. Leave name resolution
 // and sampled values to the selected environment.
 fn scalar(value: &str) -> Result<String> {
-    let expr = super::front::expression(value)?;
-    if let Err(e) = crate::expr::Expr::parse_with_seed(&expr, Some(Default::default())) {
-        // The native reader folds long flat sums iteratively. Let the
-        // selected reader enforce its own expression depth limit.
-        if !e.is::<crate::expr::ExpressionTooDeep>() {
-            return Err(format!("invalid alter value {value}: {e}").into());
-        }
-    }
-    Ok(expr)
+    super::checked_scalar("alter", value)
 }
 
 // The ordinary field scanner discards commas. Between assignments a single

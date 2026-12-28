@@ -171,11 +171,11 @@ fn bsource_law(text: &str) -> Result<bool> {
         return Ok(false);
     }
     let words = fields(text)?;
-    let [_, pins, "bsource", rest @ ..] = words.as_slice() else {
+    let Some(header) = super::front::bsource(&words) else {
         return Ok(false);
     };
-    Ok(front::terminal_fields(pins).count() == 2
-        && Params::read(rest).is_ok_and(|p| {
+    Ok(header.pins.len() == 2
+        && Params::read(header.args).is_ok_and(|p| {
             p.0.len() == 1 && (p.contains("v") || p.contains("i"))
                 || p.0.len() == 2 && p.contains("i") && p.contains("m")
         }))

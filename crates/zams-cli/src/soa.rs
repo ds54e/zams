@@ -207,6 +207,7 @@ fn verdict(failed: Option<(&Monitor, Exit)>) -> Result<()> {
 pub(super) enum Scope {
     Point(usize),
     Batch(usize),
+    Session,
     Trial(usize),
     // Campaign workers also solve padding, pilot and spot-check trials.
     // Only the ordered ledger reduction may publish their verdicts.
@@ -323,14 +324,14 @@ pub(super) fn assess_on(
                     let exit = crate::outcome::classify(error.as_ref());
                     return Err(exit.error(format!("{error}\n{report}")));
                 }
-                Scope::Campaign => return Err(error),
+                Scope::Campaign | Scope::Session => return Err(error),
             }
         }
     }
     Ok(None)
 }
 
-pub(super) fn batch(deck: &LoadedDeck, point: usize) -> Result<String> {
+pub(super) fn batch(deck: &LoadedDeck, point: Option<usize>) -> Result<String> {
     crate::sim::noise::reject_unsupported(deck, ".soa")?;
     let (report, failed) = evaluate(
         deck,
@@ -338,9 +339,12 @@ pub(super) fn batch(deck: &LoadedDeck, point: usize) -> Result<String> {
         &deck.soa,
         None,
         None,
-        Scope::Batch(point),
+        point.map_or(Scope::Session, Scope::Batch),
     )?;
     if let Err(error) = verdict(failed) {
+        if point.is_none() {
+            return Err(error);
+        }
         let _ = writeln!(std::io::stderr(), "{error}\n{report}");
     }
     Ok(report)
@@ -401,7 +405,7 @@ fn evaluate<'a>(
         .iter()
         .zip(peaks)
         .zip(pairs)
-        .map(|((m, reading), spec)| {
+        .filter_map(|((m, reading), spec)| {
             let mut peak = reading.peak;
             let (p, n) = spec.pair;
             // A rail bound can settle a loose limit without claiming that the
@@ -423,6 +427,14 @@ fn evaluate<'a>(
             } else {
                 crate::Exit::Ok
             };
+            if m.assertion && exit != Exit::Ok && (failed.is_none() || exit == Exit::Fail) {
+                failed = Some((m, exit));
+            }
+            // Sessions return the verdict to the caller without publishing
+            // CLI checks or writing resolution warnings to the host's stderr.
+            if matches!(scope, Scope::Session) {
+                return None;
+            }
             let mut check = crate::outcome::Check::new(
                 &m.probe,
                 if m.assertion { "assert" } else { "soa" },
@@ -455,14 +467,11 @@ fn evaluate<'a>(
                     check.margin = Some(peak.value - m.limit);
                 }
             }
-            if m.assertion && exit != Exit::Ok && (failed.is_none() || exit == Exit::Fail) {
-                failed = Some((m, exit));
-            }
             if let Scope::Point(i) | Scope::Batch(i) | Scope::Trial(i) = scope {
                 check.point = Some(i);
                 crate::outcome::check(check);
             }
-            m.report(peak, bounded)
+            Some(m.report(peak, bounded))
         })
         .collect::<Vec<_>>();
     Ok((

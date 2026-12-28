@@ -6,6 +6,10 @@ use std::fmt;
 pub enum Kind {
     TransmissionLine,
     DiscreteSwitch,
+    SmoothSwitch,
+    TransportDelay,
+    Jfet,
+    FoundryDiode,
     Mos1,
     Bjt,
     BjtExcessPhase,
@@ -59,13 +63,20 @@ pub fn support(e: Element<'_>, analysis: &str) -> Result<(), Refusal> {
     use Kind::*;
     let (code, hint) = match (e.kind, analysis) {
         (TransmissionLine, "pss" | "pac") => ("TLINE_UNSUPPORTED","forced shooting does not support transmission lines"),
+        (TransmissionLine, "trannoise") => ("TLINE_UNSUPPORTED", "transient noise does not support lossy transmission lines"),
         (DiscreteSwitch,"pss" | "pac" | "pnoise") => ("SWITCH_UNSUPPORTED","shooting does not support discrete switches, use pss --poincare for event shooting"),
+        (SmoothSwitch, "pss" | "pac" | "pnoise") => ("SWITCH_UNSUPPORTED", "shooting does not support switches with negative hysteresis"),
+        (TransportDelay, "pss" | "pac" | "pnoise") => ("TD_UNSUPPORTED", "shooting does not support transport delay (TD)"),
+        (TransportDelay, "pz") => ("TD_UNSUPPORTED", "pole-zero analysis requires a lumped G+sC model without transport delay (TD)"),
+        (TransportDelay, "sens") => ("TD_UNSUPPORTED", "transport delay (TD) parameter sensitivity is unsupported"),
+        (Jfet, "sens") => ("JFET_UNSUPPORTED", "JFET small-signal sensitivity is unsupported"),
+        (FoundryDiode, "sens") => ("DIODE_UNSUPPORTED", "foundry diode parameter sensitivity is unsupported"),
         (Mos1,"pnoise") => ("MOS1_UNSUPPORTED","built-in level-1 MOS (MOS1) does not support periodic or transient noise"),
         (Bjt | BjtExcessPhase,"sens") => ("BJT_UNSUPPORTED","BJT parameter sensitivity is unsupported"),
         (BjtExcessPhase,"tran" | "trannoise" | "pz" | "hb" | "pss" | "pac" | "pnoise") => ("BJT_PTF_UNSUPPORTED","nonzero BJT PTF excess phase is unsupported"),
         (TransmissionLine, "pz") => ("TLINE_UNSUPPORTED", "pole-zero analysis requires a lumped G+sC model without delays or scattering channels"),
         (TransmissionLine, "sens") => ("TLINE_UNSUPPORTED", "Tline parameter sensitivity is unsupported"),
-        (DiscreteSwitch,"hb" | "hbmatch") => ("SWITCH_UNSUPPORTED", "harmonic balance does not support switches"),
+        (DiscreteSwitch | SmoothSwitch,"hb" | "hbmatch") => ("SWITCH_UNSUPPORTED", "harmonic balance does not support switches"),
         (Delay, _) => ("LAPLACE_TD_UNSUPPORTED", "TD on LAPLACE is unsupported"),
         (Improper, _) => ("LAPLACE_IMPROPER", "LAPLACE requires a proper transfer with degree 0 <= m <= n <= 8"),
         (MultipleOrigin, _) => ("LAPLACE_UNSTABLE", "LAPLACE denominator has multiple poles at the origin"),
@@ -83,7 +94,7 @@ pub fn support(e: Element<'_>, analysis: &str) -> Result<(), Refusal> {
         (SharedNoise, _) => ("CORRELATED_NOISE", "noise requires an unconditional additive I(p,n) contribution"),
         (VoltageLoop, _) => ("VOLTAGE_INDUCTOR_LOOP", "ideal constraint conflict: ideal voltage source in parallel with an inductor"),
         (SingularFlux, _) => ("SINGULAR_INDUCTANCE", "parallel winding flux requires |k| < 1"),
-        (Laplace | Nport | Pwl | TransmissionLine | DiscreteSwitch | Mos1 | Bjt | BjtExcessPhase, _) => return Ok(()),
+        (Laplace | Nport | Pwl | TransmissionLine | DiscreteSwitch | SmoothSwitch | TransportDelay | Jfet | FoundryDiode | Mos1 | Bjt | BjtExcessPhase, _) => return Ok(()),
     };
     Err(Refusal {
         code,

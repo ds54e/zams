@@ -25,6 +25,174 @@ fn report(b: &Bench, args: &[&str], code: i32) -> Json {
     r
 }
 
+fn refused_element(b: &Bench, mode: &str, name: &str, command: &[&str]) {
+    let audit = report(b, &["compat", "case.sp", "--analysis", mode], 3);
+    let card = audit["summary"]["cards"]
+        .array()
+        .iter()
+        .find(|c| c["status"].string() == "unsupported")
+        .unwrap();
+    assert_eq!(card["element"].string(), name);
+    assert_eq!(card["analysis"].string(), mode);
+    assert!(card["card"].string().to_ascii_lowercase().starts_with(name));
+    let out = run(b, command, 3);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains(card["diagnostic"].string()), "{err}");
+    assert!(err.contains(&format!("case.sp:{}:", card["line"].number())));
+}
+
+#[test]
+fn compat_periodic_switches_and_transport_delays_follow_the_selected_engine() {
+    let b = Bench::new();
+    let base = "V1 in 0 DC 0.7 AC 1 SIN(0.7 0.05 1meg)\nR1 in out 1k\nR2 out 0 2k\nC1 out 0 10p\nR3 x 0 1k";
+    let contact =
+        "V2 in y 0\nR4 y 0 1k\nW1 out x V2 sm\n.model sm csw(it=.5m ih=.1m ron=10 roff=1meg)";
+    let smooth = "S1 out x in 0 sm\n.model sm sw(vt=.7 vh=-.1 ron=10 roff=1meg)";
+    let delay = "E1 x 0 out 0 2 TD=1n";
+    for (device, name, modes) in [
+        (contact, "w1", "pss pnoise hb"),
+        (smooth, "s1", "pss pac pnoise hb"),
+        (delay, "e1", "pss pac pnoise pz"),
+    ] {
+        b.deck(&format!("{base}\n{device}\n.tran 5n 1u"));
+        for mode in modes.split_whitespace() {
+            let mut args = vec![mode, "case.sp", "--probe", "v(out)"];
+            match mode {
+                "hb" => args.extend(["--fund", "1meg", "--harmonics", "3"]),
+                "pz" => args.extend(["--source", "V1"]),
+                "pss" => args.extend(["--period", "1u"]),
+                _ => args.extend(["--period", "1u", "--frequency", "1k"]),
+            }
+            refused_element(&b, mode, name, &args);
+        }
+        let allowed = if name == "e1" { "hb" } else { "tran" };
+        b.ok(&["compat", "case.sp", "--analysis", allowed]);
+    }
+    // A discrete switch anywhere in the circuit triggers event shooting.
+    for (device, other) in [
+        (contact, ""),
+        (smooth, "S2 a 0 in 0 m2\n.model m2 sw(vh=.1)\nR4 a 0 1k"),
+    ] {
+        b.deck(&format!("{base}\n{device}\n{other}\n.tran 5n 1u"));
+        b.ok(&["compat", "case.sp", "--analysis", "pac"]);
+        b.ok(&[
+            "pac",
+            "case.sp",
+            "--period",
+            "1u",
+            "--frequency",
+            "1k",
+            "--probe",
+            "v(out)",
+        ]);
+    }
+    b.deck(&format!("{base}\nE1 x 0 out 0 2 TD=0\n.tran 5n 1u"));
+    b.ok(&["compat", "case.sp", "--analysis", "pss"]);
+}
+
+#[test]
+fn compat_transient_noise_locates_only_lossy_lines() {
+    let b = Bench::new();
+    for (name, line) in [
+        ("o1", "O1 a 0 b 0 cable\n.model cable ltra(len=1 r=10 l=250n c=100p)"),
+        ("w1", "W1 N=1 a 0 b 0 RLGCMODEL=cable L=1\n.model cable W MODELTYPE=RLGC N=1 Ro=10 Lo=250n Co=100p"),
+    ] {
+        let body = format!("V1 a 0 1\nR1 b 0 50\n{line}\n.tran 1n 10n\n.trannoise fmax=500meg seed=1");
+        b.deck(&body);
+        refused_element(&b, "trannoise", name, &["sim", "case.sp", "--probe", "v(b)"]);
+        run(&b, &["compat", "case.sp"], 3);
+        run(&b, &["case.sp"], 3);
+        b.deck(&body.replace("=10 ", "=0 "));
+        b.ok(&["compat", "case.sp"]);
+        b.ok(&["case.sp"]);
+    }
+}
+
+#[test]
+fn compat_sensitivity_uses_the_bound_diode_law_and_dc_or_ac_request() {
+    let b = Bench::new();
+    let base = "V1 a 0 DC 1 AC 1\nR1 a b 1k\nR2 b 0 2k";
+    let jfet = "J1 b 0 0 jm\n.model jm njf(vto=-2 beta=1e-4)";
+    for (name, device) in [
+        ("j1", jfet),
+        ("d1", "D1 b 0 dm\n.model dm d(ikf=1m)"),
+        ("d1", "D1 b 0 dm\n.model dm d(isr=1p)"),
+        ("d1", "D1 b 0 dm\n.model dm d(jsw=1p)"),
+        ("d1", "D1 b 0 dm area=2\n.model dm d(bv=10)"),
+        ("e1", "E1 c 0 b 0 2 TD=1n\nR3 c 0 1k"),
+        ("g1", "G1 c 0 cur='v(b)*1m' TD=1n\nR3 c 0 1k"),
+    ] {
+        for sweep in ["", " ac dec 1 1k 10k"] {
+            b.deck(&format!("{base}\n{device}\n.sens v(b){sweep}"));
+            if name == "j1" && sweep.is_empty() {
+                b.ok(&["compat", "case.sp"]);
+                assert!(b.ok(&["sens", "case.sp"]).contains("j1.beta"));
+                continue;
+            }
+            refused_element(&b, "sens", name, &["sens", "case.sp"]);
+            run(&b, &["compat", "case.sp"], 3);
+            run(&b, &["case.sp"], 3);
+            b.ok(&["compat", "case.sp", "--analysis", "op"]);
+        }
+    }
+    for (instance, model) in [("area=2", "level=1"), ("", "bv=10")] {
+        b.deck(&format!(
+            "{base}\nD1 b 0 dm {instance}\n.model dm d({model})\n.sens v(b)"
+        ));
+        b.ok(&["compat", "case.sp"]);
+        b.ok(&["case.sp"]);
+    }
+    b.deck(&format!(
+        "{base}\nD1 b 0 dm area={{size}}\n.model dm d(bv=10)\n.param size=1\n.step param size list 1 2\n.sens v(b)"
+    ));
+    refused_element(&b, "sens", "d1", &["sens", "case.sp"]);
+}
+
+#[test]
+fn compat_distinguishes_batch_and_standalone_sp_options() {
+    let b = Bench::new();
+    let ports = "simulator lang=spectre\nP1 (a 0) port num=1 r=50\nP2 (b 0) port num=2 r=50\nR1 (a b) resistor r=10";
+    let pair = "P3 (c 0) port num=3 r=50\nP4 (d 0) port num=4 r=50\nR2 (c d) resistor r=10";
+    let spice = "SP ports\nP1 a 0 port=1\nP2 b 0 port=2\nR1 a b 10\n.sp lin 1 1g 1g 1\n.end";
+    for (file, deck, line) in [
+        (
+            "case.scs",
+            format!("{ports}\ns1 sp freq=1G donoise=yes\no1 dc"),
+            5,
+        ),
+        (
+            "case.scs",
+            format!("{ports}\n{pair}\ns1 sp freq=1G mode=mm"),
+            8,
+        ),
+        ("case.sp", spice.into(), 5),
+    ] {
+        fs::write(b.0.join(file), deck).unwrap();
+        let audit = report(&b, &["compat", file], 3);
+        let card = audit["summary"]["cards"]
+            .array()
+            .iter()
+            .find(|c| c["status"].string() == "unsupported")
+            .unwrap();
+        assert_eq!(card["line"].number(), f64::from(line));
+        assert!(card["diagnostic"].string().contains("zams sp"));
+        let batch = report(&b, &[file], 3);
+        assert!(batch["runs"].array().is_empty());
+        assert!(batch["diagnostics"].array()[0]["message"]
+            .string()
+            .contains(&format!("{file}:{line}")));
+        b.ok(&["compat", file, "--analysis", "sp"]);
+        b.ok(&["sp", file]);
+    }
+    fs::write(
+        b.0.join("case.scs"),
+        format!("{ports}\ns1 sp freq=1G\no1 dc"),
+    )
+    .unwrap();
+    b.ok(&["compat", "case.scs"]);
+    b.ok(&["case.scs"]);
+}
+
 #[test]
 fn compat_keeps_flag_operands_paired_and_validates_even_without_nports() {
     let b = Bench::new();

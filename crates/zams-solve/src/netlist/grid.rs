@@ -166,9 +166,14 @@ impl SweepGrid {
             };
             (*name, values, param.is_none())
         };
-        if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-        {
+        // Bare element tokens are matched against top-level cards after
+        // selection. Only parameter names require expression identifiers.
+        let element = bare
+            && name.starts_with(['v', 'i', 'r', 'c', 'l'])
+            && !name.contains(|c: char| c.is_whitespace() || c.is_control());
+        let identifier = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
+        if !element && !identifier {
             return Err(error(format!("invalid sweep parameter {name}")));
         }
         if self.axes.iter().any(|(k, _)| k == name) {

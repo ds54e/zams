@@ -58,6 +58,21 @@ impl Failure {
     }
 }
 
+#[derive(Debug)]
+pub struct PlanError {
+    pub failure: Failure,
+    pub detail: String,
+}
+
+impl From<Failure> for PlanError {
+    fn from(failure: Failure) -> Self {
+        Self {
+            failure,
+            detail: String::new(),
+        }
+    }
+}
+
 pub struct PelgromCoord {
     pub sigma: f64,
     pub dsigma_dw: f64,
@@ -343,6 +358,15 @@ impl TrustRegionStepper {
         o: &mut impl CenterOracle,
         plan: Option<DeckPlan<'_>>,
     ) -> Result<CenterReport, Failure> {
+        self.run_plan_detailed(o, plan).map_err(|e| e.failure)
+    }
+
+    /// Preserve the located deck diagnostic alongside the stable failure code.
+    pub fn run_plan_detailed(
+        &self,
+        o: &mut impl CenterOracle,
+        plan: Option<DeckPlan<'_>>,
+    ) -> Result<CenterReport, PlanError> {
         let f = &self.freeze;
         self.validate(&f.initial)?;
         let mut used = 0;
@@ -352,7 +376,7 @@ impl TrustRegionStepper {
                 return result;
             }
             if plan.gradients.is_some() {
-                return Err(Failure::DeckInput);
+                return Err(Failure::DeckInput.into());
             }
         }
         self.advance(
@@ -368,6 +392,7 @@ impl TrustRegionStepper {
                 surfaces,
             },
         )
+        .map_err(Into::into)
     }
     pub fn resume(
         &self,

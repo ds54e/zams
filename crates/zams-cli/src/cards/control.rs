@@ -449,19 +449,6 @@ impl ControlBlock {
             }
             name if analysis(name) => {
                 self.first_run.get_or_insert(self.cards.len());
-                // The optional ngspice noise summary interval controls the
-                // per-source listing, not the output and input spectra.
-                if cmd == "noise" && !self.program.is_empty() {
-                    let fields =
-                        crate::front::tokens(args).map_err(|e| format!("{origin}: {e}"))?;
-                    if let [spectrum @ .., interval] = fields.as_slice() {
-                        if spectrum.len() == 6 && interval.parse::<usize>().is_ok() {
-                            self.cards
-                                .push((format!(".noise {}", spectrum.join(" ")), origin));
-                            return Ok(());
-                        }
-                    }
-                }
                 format!(".{cmd} {args}")
             }
             "disto" => {

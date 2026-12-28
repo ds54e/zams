@@ -200,6 +200,57 @@ fn pruning_cannot_discard_infinite_bounds_in_a_later_recording_block() {
 }
 
 #[test]
+fn dotted_names_bind_in_reports_limits_and_local_param_expressions() {
+    let b = Bench::new();
+    b.deck(
+        "V1 a 0 PWL(0 0 1u 1 2u 0)
+X1 a b half
+.subckt half p n
+R1 p n 1k
+R2 n 0 1k
+.meas tran v.pk MAX v(n)
+.meas tran scaled.pk param='2*v.pk'
+.ends
+.tran 0.05u 2u
+.meas tran v.pk MAX v(a)
+.meas tran scaled.pk param='2*v.pk'",
+    );
+    let text = b.ok(&["case.sp"]);
+    assert!(text.contains(".meas v.pk = ") && text.contains(".meas x1.v.pk = "));
+    let doc = json::parse(&b.ok(&["case.sp", "--json"]));
+    let values = &doc["runs"].array()[0]["measurements"];
+    for (name, value) in [
+        ("v.pk", 1.),
+        ("scaled.pk", 2.),
+        ("x1.v.pk", 0.5),
+        ("x1.scaled.pk", 1.),
+    ] {
+        assert_eq!(values[name].number(), value);
+    }
+
+    std::fs::write(b.0.join("check.json"),
+        r#"{"schema_version":2,"cases":[{"name":"divider","netlist":"case.sp","meas":[{"name":"x1.v.pk","min":0.4,"max":0.6}]}]}"#).unwrap();
+    b.ok(&["check", "--manifest", "check.json"]);
+    let mc = ["mc", "case.sp", "--analysis", "tran", "--runs", "2"];
+    assert!(b
+        .ok(&mc)
+        .starts_with("run,status,x1.v.pk,x1.scaled.pk,v.pk,scaled.pk\n"));
+    b.ok(&[&mc[..], &["--spec", "x1.v.pk > 0.4"]].concat());
+    b.ok(&["sim", "case.sp", "--error-bars", "v.pk <= 1.1"]);
+}
+
+#[test]
+fn dotted_ac_and_dc_measurements_keep_their_deck_names() {
+    let b = Bench::new();
+    b.deck("V1 a 0 DC 0 AC 2\nR1 a 0 1k\n.dc V1 0 1 1\n.meas dc v.pk MAX v(a)\n.ac lin 2 1 2\n.meas ac v.pk MAX vm(a)");
+    let doc = json::parse(&b.ok(&["case.sp", "--json"]));
+    let runs = doc["runs"].array();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0]["measurements"]["v.pk"].number(), 1.);
+    assert_eq!(runs[1]["measurements"]["v.pk"].number(), 2.);
+}
+
+#[test]
 fn chained_params_and_reports_match_at_one_and_four_threads() {
     let b = Bench::new();
     b.deck(

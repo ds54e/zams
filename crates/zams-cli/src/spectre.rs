@@ -65,7 +65,29 @@ fn merge_config(
 }
 
 fn fields(s: &str) -> Result<Vec<&str>> {
-    crate::front::grouped_fields(s, true)
+    let words = crate::front::grouped_fields(s, true)?;
+    if !matches!(words.first(), Some(&("ic" | "nodeset"))) || !s.contains("!=") {
+        return Ok(words);
+    }
+    // At an assignment boundary the '!' belongs to a global node name.
+    // Keep comparisons intact in values, including after a spaced operator.
+    let mut out: Vec<&str> = Vec::with_capacity(words.len() + 2);
+    for word in words {
+        if let Some((node, value)) = word.split_once("!=").filter(|(node, _)| {
+            SpiceTemplate::spectre_parameter_name(node)
+                && out
+                    .last()
+                    .is_some_and(|prev| crate::front::option_value_len(&[prev, word]) == 1)
+        }) {
+            out.extend([&word[..node.len() + 1], "="]);
+            if !value.is_empty() {
+                out.push(value);
+            }
+        } else {
+            out.push(word);
+        }
+    }
+    Ok(out)
 }
 
 // On a switch out of SPICE, a '//' or ';' inside a header comment can
@@ -300,11 +322,6 @@ fn validate_cells(lines: &[input::Line]) -> Result<()> {
 // Check masters even when the structural reader never selects the statement.
 pub(crate) fn check_master(text: &str, declared: impl Fn(&str) -> bool) -> Result<()> {
     let (cmd, args) = split(text);
-    if (split(args).0 == "pss" || cmd == "pss" && !args.starts_with('('))
-        && !args.replace(' ', "").contains("harms=")
-    {
-        return Err("unsupported Spectre analysis pss".into());
-    }
     use crate::cards::vocabulary::*;
     if lookup(
         cmd.trim_end_matches('{'),
@@ -323,6 +340,11 @@ pub(crate) fn check_master(text: &str, declared: impl Fn(&str) -> bool) -> Resul
     {
         return Ok(());
     }
+    if (split(args).0 == "pss" || cmd == "pss" && !args.starts_with('('))
+        && !args.replace(' ', "").contains("harms=")
+    {
+        return Err("unsupported Spectre analysis pss".into());
+    }
     let words = fields(text)?;
     if alter::native_analysis(&words).is_some() {
         return Ok(());
@@ -335,6 +357,76 @@ pub(crate) fn check_master(text: &str, declared: impl Fn(&str) -> bool) -> Resul
         return Err(format!("unknown or unsupported Spectre master {master}").into());
     }
     Ok(())
+}
+
+// Check scalar syntax without resolving names or sampling the expression.
+fn checked_scalar(kind: &str, value: &str) -> Result<String> {
+    let expr = front::expression(value)?;
+    if let Err(e) = crate::expr::Expr::parse_with_seed(&expr, Some(Default::default())) {
+        // The native reader folds long flat sums iteratively. Let the
+        // selected reader enforce its own expression depth limit.
+        if !e.is::<crate::expr::ExpressionTooDeep>() {
+            return Err(format!("invalid {kind} value {value}: {e}").into());
+        }
+    }
+    Ok(expr)
+}
+
+// A failed load stops at the first error, possibly before later analyses
+// have been selected. Reuse normal lowering for independent statements.
+// Leave user masters, file access and parameter binding to the full deck.
+pub(crate) fn check_statement(
+    text: &str,
+    origin: &SourceLine,
+    declared: impl Fn(&str) -> bool,
+) -> Result<()> {
+    use crate::cards::vocabulary::*;
+    let (cmd, tail) = split(text);
+    let standalone = matches!(cmd, "parameters" | "save" | "ic" | "nodeset");
+    if !standalone
+        && (lookup(cmd, Dialect::Spectre, Scope::Statement).is_some()
+            || tail.is_empty()
+            || text.ends_with('{'))
+    {
+        return Ok(());
+    }
+    let mut line = input::Line::new(text.into(), origin.clone(), false);
+    SpiceTemplate::unescape_spectre_names(&mut line.text);
+    let words = fields(&line.text).map_err(|e| located(Some(origin), e))?;
+    let [_, args @ ..] = words.as_slice() else {
+        return Ok(());
+    };
+    let independent = match front::instance_parts(args) {
+        Some((_, master, _)) if declared(master) => false,
+        Some((_, master, params)) if front::primitive(master) => {
+            !crate::front::parameters::assignment_keys(&parameter_fields(params)?)
+                .any(|(_, key)| key.eq_ignore_ascii_case("file"))
+        }
+        _ => {
+            standalone
+                || matches!(args, ["options" | "info", ..])
+                || alter::native_analysis(&words).is_some()
+        }
+    };
+    if !independent || sweep::inline_dc(&line)?.is_some() || sampling::needs_binding(&line) {
+        return Ok(());
+    }
+    // These expressions are normally parsed only when binding the point.
+    if matches!(cmd, "ic" | "nodeset") && matches!(args, [_, "=", ..]) {
+        parameters::visit(args, |_, value| {
+            checked_scalar(cmd, &value.join(" ")).map(|_| ())
+        })
+        .map_err(|e| located(Some(origin), e))?;
+    }
+    Template::read_lines(
+        vec![line],
+        origin.file.parent().unwrap_or(Path::new(".")),
+        None,
+        None,
+        None,
+        false,
+        &mut Default::default(),
+    )
 }
 
 // Lower embedded SPICE before handing the mixed hierarchy to the solver.

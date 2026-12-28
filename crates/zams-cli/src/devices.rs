@@ -1402,6 +1402,7 @@ pub fn stamp(
                 })?;
                 let mut fingerprint =
                     zams_solve::fnv1a(zams_solve::FNV_OFFSET, format!("B:{expr:?}").as_bytes());
+                expr.compile_pwl();
                 let resistor = if let BehaviorKind::Resistance { kelvin, noise } = kind {
                     fingerprint = zams_solve::fnv1a(fingerprint, b"resistor");
                     fingerprint = zams_solve::fnv1a(fingerprint, &kelvin.to_le_bytes());
@@ -1451,16 +1452,13 @@ pub fn stamp(
                     && delay.is_none()
                     && expr.is_continuous_expr()
                 {
-                    let mut thresholds = Vec::new();
-                    crate::expr::knots::thresholds(&expr, &mut thresholds, &mut Vec::new());
-                    if !thresholds.is_empty() {
-                        let mut ports = Vec::new();
-                        if thresholds
-                            .iter_mut()
-                            .all(|guard| collect_voltage_ports(guard, &nodes, &mut ports).is_some())
-                        {
-                            b.prescribed_slope_guards(&ports, slope_guards(thresholds));
-                        }
+                    let mut guards = crate::expr::knots::SlopeGuards::new(&expr);
+                    let mut ports = Vec::new();
+                    let bound = guards
+                        .inputs()
+                        .all(|guard| collect_voltage_ports(guard, &nodes, &mut ports).is_some());
+                    if bound {
+                        b.prescribed_slope_guards(&ports, guards.predicates());
                     }
                 }
                 if transient
@@ -1600,7 +1598,9 @@ fn collect_voltage_ports(
                 collect_voltage_ports(b, nodes, ports)?;
             }
         }
-        Expr::Neg(arg) | Expr::Table(_, arg) => collect_voltage_ports(arg, nodes, ports)?,
+        Expr::Neg(arg) | Expr::Table(_, arg) | Expr::Pwl(_, arg) => {
+            collect_voltage_ports(arg, nodes, ports)?
+        }
         Expr::Call(name, args) if name != "ddt" => {
             for arg in args {
                 collect_voltage_ports(arg, nodes, ports)?;
@@ -1610,17 +1610,6 @@ fn collect_voltage_ports(
         _ => return None,
     }
     Some(())
-}
-
-fn slope_guards(
-    thresholds: Vec<Expr>,
-) -> impl Iterator<Item = impl Fn(f64, &[f64], &[f64]) -> bool> {
-    thresholds.into_iter().map(|guard| {
-        move |t, values: &[f64], rates: &[f64]| {
-            let (value, rate) = guard.time_path(values, t, rates);
-            value > 0. || (value == 0. && rate >= 0.)
-        }
-    })
 }
 
 // A prescribed voltage is an algebraic constraint. Its exact derivative
@@ -1646,12 +1635,11 @@ fn prescribed_derivative(
         let (p, n) = ports[i];
         b.prescribed_voltage_derivative(p, n, order)?
     } else if order == 1 {
-        let mut thresholds = Vec::new();
-        crate::expr::knots::thresholds(&law, &mut thresholds, &mut Vec::new());
+        let guards = crate::expr::knots::SlopeGuards::new(&law);
         b.prescribed_expression_derivative(
             &ports,
             move |t, values, rates| law.time_path(values, t, rates).1,
-            slope_guards(thresholds),
+            guards.predicates(),
         )?
     } else {
         return None;
@@ -1677,7 +1665,7 @@ fn bind_derivatives(
     transient: bool,
 ) -> bool {
     match expr {
-        Expr::Neg(arg) | Expr::Table(_, arg) => {
+        Expr::Neg(arg) | Expr::Table(_, arg) | Expr::Pwl(_, arg) => {
             bind_derivatives(arg, b, nodes, derivatives, transient)
         }
         Expr::Op(_, x, y) => {

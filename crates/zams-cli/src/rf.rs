@@ -103,6 +103,8 @@ pub struct Deck {
     // Keep mismatch and design stencils in their effective stamp coordinates.
     pub sensitivity_nominals: BTreeMap<String, (f64, f64)>,
     pub ports: Vec<Port>,
+    /// A noise analysis referred to a port includes its physical terminations.
+    pub port_noise: bool,
     pub lines: Vec<crate::mtline::Line>,
     /// Replace the second analyzed port with the HB solver's DC-blocked load.
     pub load_pull: bool,
@@ -134,6 +136,17 @@ pub struct Deck {
 }
 
 impl Deck {
+    // Expose the open-circuit voltage to analyses that vary a named source.
+    // Preserve any explicit AC excitation on a voltage-source port.
+    pub fn drive_port(&mut self, name: &str) -> Option<&mut Port> {
+        let port = self
+            .ports
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(name))?;
+        port.source_ac.get_or_insert(PortDrive { polar: None });
+        Some(port)
+    }
+
     pub fn analyzed_ports(&self) -> &[Port] {
         let n = if self.selection.is_empty() {
             self.ports.len()
@@ -242,7 +255,13 @@ impl Deck {
         Ok(())
     }
 
-    pub fn stamp(&self, builder: &mut CircuitBuilder, sensitivity: bool) -> Result<()> {
+    pub fn stamp(
+        &self,
+        builder: &mut CircuitBuilder,
+        mut observer: Option<&mut crate::devices::Observer<'_>>,
+    ) -> Result<()> {
+        use crate::devices::{NoiseStamp, Observer};
+        let sensitivity = matches!(observer, Some(Observer::Sensitivity));
         for (i, port) in self.ports.iter().enumerate() {
             // --rs and --rl may have replaced the card impedance.
             port.check_reference()?;
@@ -257,9 +276,16 @@ impl Deck {
             let ac = polar.map_or_else(Default::default, |(mag, phase)| {
                 zams_solve::Complex64::unit_degrees(phase) * mag
             });
+            if self.port_noise && !sensitivity {
+                if let Some(Observer::ResistorNoise(owners)) = &mut observer {
+                    owners.insert(
+                        NoiseStamp::Resistor(builder.resistor_count()),
+                        port.name.clone(),
+                    );
+                }
+            }
             if port.source_ac.is_some() && !sensitivity {
-                // Place the open-circuit drive behind the noiseless port
-                // impedance. This preserves named AC drives and DC sweeps.
+                // Place the named drive behind the series impedance.
                 let internal = builder.private_node();
                 let branch = builder.named_voltage(
                     &port.name,
@@ -271,10 +297,14 @@ impl Deck {
                 if let Some(origin) = &port.origin {
                     builder.record_source_line(branch, origin.clone());
                 }
-                builder.rf_port(p, internal, port.z0, 0.)?;
+                if self.port_noise {
+                    builder.resistor(p, internal, port.z0);
+                } else {
+                    builder.rf_port(p, internal, port.z0, 0.)?;
+                }
                 continue;
             }
-            if !sensitivity && i < self.analyzed_ports().len() {
+            if !self.port_noise && !sensitivity && i < self.analyzed_ports().len() {
                 builder
                     .rf_port(p, n, port.z0, port.dc)
                     .map_err(|e| format!("{}: {e}", port.name))?;

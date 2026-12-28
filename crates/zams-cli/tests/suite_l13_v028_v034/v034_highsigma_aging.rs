@@ -426,6 +426,44 @@ M1 d g 0 0 nm w=1u l=1u
 .end";
 
 #[test]
+fn aging_keeps_advisory_excesses_visible_and_nonbinding() {
+    let f = Fixture::new();
+    for (limit, code) in [("2", 0), ("0.8", 1)] {
+        let deck = MOS.replace(
+            ".assert v(d) 0.99",
+            &format!(".soa v(g) 0.5\n.assert v(g) {limit}"),
+        );
+        let result = f.soa(&deck, Some(PARAMS), HISTORY);
+        assert_eq!(result.status.code(), Some(code), "{result:?}");
+        let report = json::parse(std::str::from_utf8(&result.stdout).unwrap());
+        for phase in ["fresh", "aged"] {
+            assert!(matches!(report[phase].array()[0]["violated"], Json::True));
+        }
+        let out = f.run(&[
+            "sim",
+            "--soa",
+            "--netlist",
+            "test.sp",
+            "--aging",
+            "aging.txt",
+            "--thermal-history",
+            "thermal.csv",
+            "--json",
+        ]);
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        let checks = doc["checks"].array();
+        assert_eq!(checks.len(), 4);
+        for check in checks {
+            assert_eq!(
+                matches!(check["binding"], Json::True),
+                check["kind"].string() == "assert"
+            );
+        }
+    }
+}
+
+#[test]
 fn twenty_seeded_faults_and_clean_twins() {
     let f = Fixture::new();
     let mut caught = 0;

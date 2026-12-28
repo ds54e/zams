@@ -149,8 +149,8 @@ pub(super) fn evaluate<'a>(
             .iter()
             .map(|&bits| f64::from_bits(bits))
             .collect::<Vec<_>>();
-        if values.len() == 1 {
-            results.insert(c.name.as_str(), values[0]);
+        if c.direct_scalar(g) {
+            results.insert(c.name.as_str(), c.sample(values[0], None));
         }
         for calc in test.calc.iter().filter(|x| x.input == c.name) {
             results.insert(calc.name.as_str(), calc.evaluate(c, g, &values)?);
@@ -356,8 +356,20 @@ pub(super) fn report(
             .flat_map(|(j, (t, stats))| {
                 let location = &snapshots[j].points[indices[j]];
                 t.calc.iter().zip(stats).map(move |(c, m)| {
+                    let unit = t
+                        .capture
+                        .iter()
+                        .find(|x| x.name == c.input && x.kind == "psd")
+                        .map_or_else(String::new, |x| {
+                            let unit = match c.op.as_str() {
+                                "mask" => "dB",
+                                "db" if x.unit != "dBc/Hz" => "dB",
+                                _ => &x.unit,
+                            };
+                            format!(r#","unit":{}"#, quoted(unit))
+                        });
                     format!(
-                        r#"{{"test":{},"name":{},{}{}}}"#,
+                        r#"{{"test":{},"name":{}{unit},{}{}}}"#,
                         quoted(&t.name),
                         quoted(&c.name),
                         m.summary(),

@@ -1,7 +1,12 @@
 //! Proper real transfer functions in ascending powers of s.
 //! Scale s = omega*z before building the integrator chain so state voltages
 //! represent consecutive derivatives in normalized time.
-use crate::{cards::split, front::comma_fields, scaled::Scaled, Result};
+use crate::{
+    cards::{positional, positional_pair, split},
+    front::comma_fields,
+    scaled::Scaled,
+    Result,
+};
 use std::fmt::Write;
 use zams_api::support::{binding_error, Kind};
 use zams_solve::{CircuitBuilder, Node, GROUND};
@@ -23,27 +28,30 @@ pub(crate) struct Card<'a> {
 
 impl<'a> Card<'a> {
     pub fn recognize(tail: &'a str) -> Result<Option<Self>> {
-        let field = |s: &'a str| {
-            let separator = |c: char| c.is_whitespace() || c == ',';
-            let s = s.trim_start_matches(separator);
-            s.split_at(s.find(separator).unwrap_or(s.len()))
-        };
-        let (first, rest) = field(tail);
-        let (second, rest) = field(rest);
-        let (third, rest) = field(rest);
-        let input = if first.eq_ignore_ascii_case("laplace") {
-            [second, third]
-        } else if third.eq_ignore_ascii_case("laplace") {
-            [first, second]
-        } else {
+        if !tail.contains('/') {
             return Ok(None);
+        }
+        let (first, rest) = positional(tail);
+        let keyword_first = first.eq_ignore_ascii_case("laplace");
+        let controls = if keyword_first { rest } else { tail };
+        let (p, n, rest) = if controls.starts_with('(') {
+            super::source_pair("LAPLACE", controls, "control")?
+        } else {
+            positional_pair(controls)
+        };
+        let rest = if keyword_first {
+            rest
+        } else {
+            let (keyword, rest) = positional(rest);
+            if !keyword.eq_ignore_ascii_case("laplace") {
+                return Ok(None);
+            }
+            rest
         };
         // Slashes in terminal names are literal. Only the coefficient tail
         // has a polynomial separator, outside grouped scalar expressions.
         let coefficients = crate::front::laplace_fields(rest)?;
-        if !coefficients.contains(&"/")
-            || (third.eq_ignore_ascii_case("laplace") && coefficients.first() == Some(&"/"))
-        {
+        if !coefficients.contains(&"/") || (!keyword_first && coefficients.first() == Some(&"/")) {
             return Ok(None);
         }
         let mut parts = coefficients.split(|&s| s == "/");
@@ -65,7 +73,7 @@ impl<'a> Card<'a> {
             return Err("LAPLACE expects one numerator / denominator separator".into());
         }
         Ok(Some(Self {
-            input,
+            input: [p, n],
             polynomials: [num, den],
         }))
     }

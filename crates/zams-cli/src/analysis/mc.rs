@@ -97,8 +97,8 @@ impl Batches {
     }
 }
 
-// A sampled input can fail before the solver starts. Keep these diagnostics
-// trial-local in full reports. A summary must account for every unsolved die.
+// Binding failures on a conditional topology can be local to a trial.
+// Compact OP reports cannot express an invalid input in a status column.
 #[derive(Debug)]
 pub(super) struct TrialInputError(pub(super) Box<dyn std::error::Error>);
 
@@ -912,7 +912,8 @@ pub(super) fn run(
         request.dc_grid(plan, point, &[])?;
     }
     // Preserve the compact probe-only OP rows for both spellings of OP.
-    if analysis != "op" || request.has_measures(&deck) {
+    let compact = analysis == "op" && !request.has_measures(&deck);
+    if !compact {
         columns.push("status".into());
     }
     let mut labels = request.labels(&deck);
@@ -1005,7 +1006,15 @@ pub(super) fn run(
                                         });
                                 }
                             })
-                            .map_err(TrialInputError)?,
+                            .map_err(|e| {
+                                // An invalid sampled deck is an unsolved trial in
+                                // both reports. Keep compact OP's input error.
+                                if compact {
+                                    Box::new(TrialInputError(e))
+                                } else {
+                                    crate::outcome::execution(e)
+                                }
+                            })?,
                     };
                     batch.trial_prefix =
                         Some(batch.table.coordinate_prefix(&axes, &die.coordinates));

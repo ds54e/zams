@@ -130,6 +130,7 @@ fn conflicts(args: &[String], skip: Option<usize>, reserved: impl Fn(&Path) -> b
                     "-o" | "--out"
                         | "-r"
                         | "--save-state"
+                        | "--profile-phase0"
                         | "--touchstone"
                         | "--wave-in"
                         | "--restart"
@@ -562,6 +563,7 @@ fn run(
     mut fields: Fields<'_>,
     bounded: bool,
     report: &Outcome,
+    unresolved: &mut BTreeSet<usize>,
 ) -> Result<String> {
     fields.remove("schema_version");
     let analysis = quoted(if command == "sim" || command == "tran" {
@@ -579,6 +581,9 @@ fn run(
         if let Some(data) = fields.get(key) {
             for (name, value) in object(data)? {
                 let u = if key == "measurements" {
+                    if bounded && value == "null" {
+                        unresolved.insert(index);
+                    }
                     "null".into()
                 } else {
                     unit(&name)
@@ -611,15 +616,77 @@ fn run(
         metrics.join(",")
     ))
 }
-pub fn checks(text: &str) -> Result<&str> {
-    Ok(object(text)?.get("checks").copied().unwrap_or("[]"))
+pub(crate) fn corner_items(name: &str, items: &str) -> Result<Vec<String>> {
+    let name = quoted(name);
+    array(items)?
+        .into_iter()
+        .map(|item| {
+            let mut fields = object(item)?;
+            fields.insert("corner".into(), &name);
+            Ok(format!(
+                "{{{}}}",
+                entries(fields.iter().map(|(k, v)| (k, *v)))
+            ))
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct StudyChecks {
+    items: Vec<String>,
+    binding: bool,
+}
+
+impl StudyChecks {
+    // Corner point numbers are local to the child sweep. A branch owns
+    // just one run, so even a check with no child point belongs to it.
+    fn append(
+        &mut self,
+        checks: &str,
+        offset: usize,
+        branch: Option<&str>,
+        failed: &mut BTreeSet<usize>,
+    ) -> Result<()> {
+        for item in array(checks)? {
+            let mut check = object(item)?;
+            let binding = check.get("binding") == Some(&"true");
+            self.binding |= binding;
+            let point = if let Some(name) = branch {
+                check.insert("branch".into(), name);
+                Some(offset)
+            } else if let Some(local) = check.get("point").filter(|p| **p != "null") {
+                Some(
+                    offset
+                        .checked_add(local.parse::<usize>()?)
+                        .ok_or("corner point index overflow")?,
+                )
+            } else {
+                None
+            };
+            let index;
+            if let Some(point) = point {
+                if binding && check.get("status") == Some(&r#""FAIL""#) {
+                    failed.insert(point);
+                }
+                index = point.to_string();
+                check.insert("point".into(), &index);
+            }
+            self.items.push(format!(
+                "{{{}}}",
+                entries(check.iter().map(|(k, v)| (k, *v)))
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub fn render(command: &str, body: &str, r: &Outcome, bounded: bool) -> Result<String> {
     let text = body.trim();
     let mut runs = Vec::new();
-    let mut corner_checks = Vec::new();
+    let mut study_checks = StudyChecks::default();
+    let mut artifacts: Vec<_> = r.artifacts.iter().map(String::as_str).collect();
     let mut failed = BTreeSet::new();
+    let mut unresolved = BTreeSet::new();
     let mut summary: Fields<'_> = r
         .fields
         .iter()
@@ -640,33 +707,13 @@ pub fn render(command: &str, body: &str, r: &Outcome, bounded: bool) -> Result<S
             for corner in array(fields.remove("corners").unwrap())? {
                 let corner = object(corner)?;
                 if let (Some(name), Some(items)) = (corner.get("name"), corner.get("runs")) {
-                    // Child point numbers are local to the corner. Rebase
-                    // them before ranking failures in the combined report.
                     if let Some(checks) = corner.get("checks") {
-                        for check in array(checks)? {
-                            let mut check = object(check)?;
-                            let index;
-                            if let Some(local) = check.get("point").filter(|p| **p != "null") {
-                                let point = runs
-                                    .len()
-                                    .checked_add(local.parse::<usize>()?)
-                                    .ok_or("corner point index overflow")?;
-                                if check.get("status") == Some(&r#""FAIL""#) {
-                                    failed.insert(point);
-                                }
-                                index = point.to_string();
-                                check.insert("point".into(), &index);
-                            }
-                            corner_checks.push(format!(
-                                "{{{}}}",
-                                entries(check.iter().map(|(k, v)| (k, *v)))
-                            ));
-                        }
+                        study_checks.append(checks, runs.len(), None, &mut failed)?;
                     }
                     for item in array(items)? {
                         let mut data = object(item)?;
                         data.insert("corner".into(), name);
-                        runs.push(run("sim", runs.len(), data, bounded, r)?);
+                        runs.push(run("sim", runs.len(), data, bounded, r, &mut unresolved)?);
                     }
                 }
             }
@@ -674,12 +721,31 @@ pub fn render(command: &str, body: &str, r: &Outcome, bounded: bool) -> Result<S
         if let Some(data) = fields.get("runs").filter(|d| d.starts_with('[')).copied() {
             fields.remove("runs");
             for item in array(data)? {
-                runs.push(run(command, runs.len(), object(item)?, bounded, r)?)
+                let data = object(item)?;
+                if command == "study" && data.get("analysis") == Some(&r#""cosim""#) {
+                    if let (Some(name), Some(checks)) = (data.get("name"), data.get("checks")) {
+                        study_checks.append(checks, runs.len(), Some(name), &mut failed)?;
+                    }
+                    if let Some(files) = data.get("artifacts") {
+                        artifacts.extend(array(files)?);
+                    }
+                    if data.get("status") == Some(&r#""INCONCLUSIVE""#) {
+                        unresolved.insert(runs.len());
+                    }
+                }
+                runs.push(run(command, runs.len(), data, bounded, r, &mut unresolved)?)
             }
         } else if fields.contains_key("columns") && fields.contains_key("rows")
             || fields.contains_key("tstop")
         {
-            runs.push(run(command, 0, std::mem::take(&mut fields), bounded, r)?)
+            runs.push(run(
+                command,
+                0,
+                std::mem::take(&mut fields),
+                bounded,
+                r,
+                &mut unresolved,
+            )?)
         }
         summary.extend(fields);
     } else if text.starts_with('[') && array(text).is_ok() {
@@ -689,7 +755,7 @@ pub fn render(command: &str, body: &str, r: &Outcome, bounded: bool) -> Result<S
         summary.insert("text".into(), &plain);
     }
     let total_rows = runs.len();
-    let truncated = bounded && total_rows > 20;
+    let truncated = bounded && total_rows > PREVIEW_ROWS;
     if truncated {
         failed.extend(
             r.checks
@@ -698,16 +764,28 @@ pub fn render(command: &str, body: &str, r: &Outcome, bounded: bool) -> Result<S
                 .filter_map(|c| c.run_index.or(c.point)),
         );
         let mut indexed: Vec<_> = runs.into_iter().enumerate().collect();
-        indexed.sort_by_key(|(i, _)| !failed.contains(i));
-        runs = indexed.into_iter().take(20).map(|(_, run)| run).collect();
+        indexed.sort_by_key(|(i, _)| {
+            if failed.contains(i) {
+                0
+            } else if unresolved.contains(i) {
+                1
+            } else {
+                2
+            }
+        });
+        runs = indexed
+            .into_iter()
+            .take(PREVIEW_ROWS)
+            .map(|(_, run)| run)
+            .collect();
     }
     let mut checks: Vec<_> = r.checks.iter().collect();
     checks.sort_by_key(|c| (c.run_index.or(c.point), &c.name, c.kind));
-    let checked = !corner_checks.is_empty() || r.checks.iter().any(|c| c.binding);
+    let checked = study_checks.binding || r.checks.iter().any(|c| c.binding);
     let checks = checks
         .into_iter()
         .map(|c| c.json())
-        .chain(corner_checks)
+        .chain(study_checks.items)
         .collect::<Vec<_>>()
         .join(",");
     let extra = entries(r.provenance.iter().map(|(k, v)| (k, report_value(v))));
@@ -722,7 +800,7 @@ pub fn render(command: &str, body: &str, r: &Outcome, bounded: bool) -> Result<S
         r.threads.map_or_else(|| "null".into(), |n| n.to_string()),
         runs.join(","),
         r.diagnostics.join(","),
-        r.artifacts.join(",")
+        artifacts.join(",")
     ))
 }
 // Use the original number tokens and CSV quoting rules, including in

@@ -100,6 +100,15 @@ pub fn physical(
 }
 
 impl Line {
+    pub fn lossy(&self) -> bool {
+        let d = &self.data;
+        d.r.iter()
+            .chain(&d.g)
+            .chain(d.rs.iter().flatten())
+            .chain(d.gd.iter().flatten())
+            .any(|&v| v != 0.)
+    }
+
     pub fn stamp(
         &self,
         b: &mut CircuitBuilder,
@@ -123,13 +132,7 @@ impl Line {
             crate::rf::stamp_channel(b, ports, model.into(), &self.name, channels)?;
             return Ok(());
         }
-        let lossy =
-            d.r.iter()
-                .chain(&d.g)
-                .chain(d.rs.iter().flatten())
-                .chain(d.gd.iter().flatten())
-                .any(|&v| v != 0.);
-        if lossy {
+        if self.lossy() {
             d.transient_model(None)?.stamp(b, &ports)?;
         } else if m == 1 {
             // Z1 selects its exact native Branin realization for scalar LC.

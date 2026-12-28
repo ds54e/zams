@@ -67,12 +67,7 @@ fn summarize(args: Vec<String>) -> Result<Option<String>> {
     // sweep coordinates preceding the independent variable.
     let (axis, analysis) = if let Ok(i) = r.time_column() {
         (i, "tran")
-    } else if let Some(i) = r.labels().iter().rposition(|s| {
-        matches!(
-            s.as_str(),
-            "frequency_hz" | "freq_hz" | "frequency" | "freq"
-        )
-    }) {
+    } else if let Some(i) = r.labels().iter().rposition(|s| super::frequency_axis(s)) {
         (i, "ac")
     } else {
         (0, "dc")
@@ -91,6 +86,8 @@ fn summarize(args: Vec<String>) -> Result<Option<String>> {
         return Err("nonfinite waveform axis".into());
     }
     let time = (analysis == "tran").then_some(axis);
+    let first_signal =
+        axis + 1 + usize::from(axis == 0 && super::complex_frequency_scale(r.labels()));
     let selected = flags.get("--signals");
     let indices = if let Some(names) = selected {
         if let Some(index) = find_column(&r, names)? {
@@ -108,11 +105,11 @@ fn summarize(args: Vec<String>) -> Result<Option<String>> {
                 .collect::<Result<Vec<_>>>()?
         }
     } else {
-        (axis + 1..r.labels().len()).collect()
+        (first_signal..r.labels().len()).collect()
     };
     let mut signals = Vec::new();
     for col in indices {
-        if col <= axis {
+        if col < first_signal {
             return Err("select signals after the independent variable".into());
         }
         let mut stats = Stats::default();

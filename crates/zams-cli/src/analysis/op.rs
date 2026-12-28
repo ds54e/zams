@@ -414,21 +414,6 @@ pub(crate) fn raw_device_name(deck: &LoadedDeck, name: &str) -> String {
     name
 }
 
-// The front end routes Q cards through an N instance named nq...
-fn bipolar_alias(deck: &LoadedDeck, name: &str, info: ModelInfo<'_>) -> Option<String> {
-    if ModelFamily::classify(info.name) != ModelFamily::Vbic13 {
-        return None;
-    }
-    let public = deck.probe_name(name);
-    let (path, leaf) = public.rsplit_once('.').unwrap_or(("", public));
-    let q = leaf.strip_prefix('n').filter(|s| s.starts_with('q'))?;
-    Some(if path.is_empty() {
-        q.to_owned()
-    } else {
-        format!("q.{path}.{q}")
-    })
-}
-
 // Keep element and native instance ordinals separate. Batch AC can also
 // request individual .control vectors outside the deck's saved selection.
 #[derive(Clone, Copy)]
@@ -440,7 +425,7 @@ pub(crate) enum DeviceSlot {
 pub(crate) struct DeviceIndex(BTreeMap<String, DeviceSlot>);
 
 impl DeviceIndex {
-    pub(crate) fn get(deck: &LoadedDeck, c: &Circuit, key: &str) -> Option<DeviceSlot> {
+    pub(crate) fn get(deck: &LoadedDeck, _: &Circuit, key: &str) -> Option<DeviceSlot> {
         let index = deck.device_index.get_or_init(|| {
             let mut names = BTreeMap::new();
             let mut instances = 0;
@@ -452,12 +437,6 @@ impl DeviceIndex {
                 });
                 let entry = DeviceSlot::Element(slot, native);
                 names.insert(e.name.clone(), entry);
-                if let Some(alias) = native
-                    .and_then(|i| c.osdi_model_info(i))
-                    .and_then(|info| bipolar_alias(deck, &e.name, info))
-                {
-                    names.insert(alias, entry);
-                }
                 if native.is_some() || e.kind == 'm' {
                     names.entry(raw_device_name(deck, &e.name)).or_insert(entry);
                 }
@@ -503,6 +482,32 @@ pub(crate) struct AcBias {
     values: BTreeMap<String, f64>,
 }
 
+// Power requires the DC solution, including for series-form resistors
+// whose sample is a branch current. Batch it with the other bias outputs.
+fn ac_device_signal(deck: &LoadedDeck, c: &Circuit, label: &str) -> Option<raw::BoundSignal> {
+    let signal = raw::bind_static(deck, c, label).ok()?;
+    (!matches!(signal.2, raw::SampleLaw::Power(_))).then_some(signal)
+}
+
+pub(crate) fn bind_ac_output(
+    deck: &LoadedDeck,
+    c: &Circuit,
+    label: &str,
+) -> Result<raw::BoundSignal> {
+    use raw::{BoundSignal, SampleLaw};
+    use zams_solve::GROUND;
+    if !label.contains('@') {
+        return raw::bind_ac(deck, c, label);
+    }
+    let value = match ac_device_signal(deck, c, label) {
+        // R and G already include temperature and need no bias solve.
+        Some(BoundSignal(_, _, SampleLaw::Constant(value))) => value,
+        Some(signal) => return Ok(signal),
+        None => Signals::at_bias(deck, c, label)?,
+    };
+    Ok(BoundSignal(GROUND, GROUND, SampleLaw::Bias(value)))
+}
+
 impl Signals {
     pub(crate) fn at_bias(deck: &LoadedDeck, c: &Circuit, label: &str) -> Result<f64> {
         let name = Observable::parse(label)?.canonical_name();
@@ -511,7 +516,7 @@ impl Signals {
             let mut labels: Vec<_> = selected
                 .iter()
                 .map(String::as_str)
-                .filter(|s| s.contains('@') && raw::bind_static(deck, c, s).is_err())
+                .filter(|s| s.contains('@') && ac_device_signal(deck, c, s).is_none())
                 .collect();
             // A named write may bypass the deck selection entirely.
             if !labels
@@ -581,7 +586,6 @@ impl Signals {
             let info = c
                 .osdi_model_info(index)
                 .ok_or_else(|| format!("missing OSDI descriptor for {device}"))?;
-            let device = bipolar_alias(deck, &element.name, info).unwrap_or(device);
             let params: &[_] = if ModelFamily::classify(info.name) == ModelFamily::Vbic13 {
                 &[
                     "gm", "go", "gmu", "gpi", "gx", "vbe", "vbc", "ib", "ic", "cbe", "cbc", "cbep",
@@ -603,7 +607,7 @@ impl Signals {
         Ok(())
     }
 
-    fn bind_label(&mut self, deck: &LoadedDeck, c: &Circuit, label: &str) -> Result<()> {
+    pub(crate) fn bind_label(&mut self, deck: &LoadedDeck, c: &Circuit, label: &str) -> Result<()> {
         let observable = Observable::parse(label)?;
         let column = self.names.len();
         if let Observable::Device { device, param } = &observable {
@@ -825,10 +829,21 @@ impl StreamOpvars {
             .filter(|s| !s.eq_ignore_ascii_case("all"))
             .map(String::as_str)
             .collect::<Vec<_>>();
-        let defaults = if request.all() { probes } else { &[] };
+        let extracted;
+        let defaults = if !request.all() {
+            &[][..]
+        } else if deck.parasitics.is_some() {
+            // The input row contains only device pins and branches. The
+            // bias replay below can also sample a displaced net's port.
+            extracted = deck.default_probes(circuit);
+            &extracted
+        } else {
+            probes
+        };
         let signals = Signals::bind(deck, circuit, defaults, &labels)?;
         if signals.devices.is_empty()
             && signals.mos1.is_empty()
+            && defaults.len() <= probes.len()
             && !labels.iter().any(|v| v.contains('@'))
         {
             return Ok(None);
@@ -965,7 +980,7 @@ pub(crate) fn write_raw(
         labels = saved.iter().map(String::as_str).collect();
     }
     let defaults = if labels.is_empty() {
-        raw::defaults(&deck, &c)
+        deck.default_probes(&c)
     } else {
         Vec::new()
     };
@@ -1108,7 +1123,7 @@ pub(super) fn table(
                     .any(|e| deck.builtin_bsim4_instance(e)))
     {
         table.osdi_warnings.extend(deck.osdi_warnings(false));
-        let probes = crate::wave::raw::defaults(deck, &c);
+        let probes = deck.default_probes(&c);
         let nodes = deck.resolve_probes(&probes, &c)?;
         table.columns(axes.chain(probes.iter().map(ToString::to_string)))?;
         trim_empty_prefix(table);
@@ -1196,7 +1211,7 @@ fn coordinate_prefix(coordinates: &[f64]) -> String {
     prefix
 }
 
-fn biases(
+pub(super) fn biases(
     deck: &LoadedDeck,
     mut c: Circuit,
     specs: &[crate::measure::Measure],
@@ -1213,7 +1228,7 @@ fn biases(
         }
         Bias::Solve(Some(SourceSweep::Single { source, values, .. })) => {
             let resistances = deck.resistances(&c)?;
-            let mut measures = crate::measure::start(specs, "dc", &c)?;
+            let mut measures = crate::measure::start_selected(specs, deck, "dc", &c)?;
             // Saved signals must use the same prediction history as explicit
             // probes and batch output, including nonlinear continuation.
             let mut counters = table.counters.take();
@@ -1226,8 +1241,7 @@ fn biases(
                 &mut counters,
                 |value, x, circuit| {
                     emit(table, circuit, x, &[value])?;
-                    crate::measure::sample_state(&mut measures, value, x);
-                    Ok(())
+                    crate::measure::sample_at(&mut measures, circuit, value, x)
                 },
             );
             table.counters = counters;
@@ -1238,7 +1252,7 @@ fn biases(
             let x = super::table_dc_bias(deck, &mut c, table)?;
             deck.check_swept_bias(&c, &x)?;
             emit(table, &c, &x, &[])?;
-            super::measure_dc_bias(specs, &c, &x, table)?;
+            super::measure_dc_bias(deck, specs, &c, &x, table)?;
         }
     }
     Ok(())

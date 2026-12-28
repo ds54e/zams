@@ -10,6 +10,8 @@ use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
+mod isa;
+
 // Share the receipt verifier's SHA-NI dispatch and portable implementation.
 #[path = "../../zams-cli/src/compile/sha256.rs"]
 pub(crate) mod sha256;
@@ -825,13 +827,16 @@ impl OsdiLibrary {
         self.lifecycle
     }
 
-    /// Hash an artifact without running native code. This does not pin a
-    /// path to a digest. Use [Self::load_with_sha256] to enforce a receipt.
+    /// Hash the image that [Self::load] would select, without running native
+    /// code. Use [Self::load_with_sha256] to enforce this receipt.
     pub fn file_sha256(path: &Path) -> io::Result<String> {
-        let path = path.canonicalize()?;
+        let (path, companion) = isa::resolve(path, None)?;
         let slot = registry_entry(&path);
         let entry = slot.lock().unwrap_or_else(|p| p.into_inner());
         let (_, digest) = entry.verify(&path, &path, true)?;
+        if companion.is_some_and(|pin| pin != digest.sha256) {
+            return Err(io::Error::other("OSDI companion SHA-256 mismatch"));
+        }
         Ok(digest.sha256.clone())
     }
 
@@ -847,6 +852,8 @@ impl OsdiLibrary {
     /// qualification or use a post-setup qualification cache.
     /// On Linux, loading a new image from a canonical path requires readable
     /// `/proc/self/maps` to verify that its mapping matches the hashed file.
+    /// The paired Linux BSIM4 build selects its digest-bound v3 companion
+    /// on supported x86-64 hosts. The named v2 file works on its own.
     ///
     /// # Safety
     /// The caller trusts the DSO, including its constructors, native pointer extents,
@@ -926,10 +933,13 @@ impl OsdiLibrary {
         let load_error = |e: io::Error| OsdiError::LoadFailed(e.to_string());
         // A bare loader search name need not refer to the file in cwd.
         let explicit_path = supplied.parent().is_some_and(|p| !p.as_os_str().is_empty());
-        let canonical = (expected.is_some() || explicit_path)
-            .then(|| supplied.canonicalize())
-            .transpose()
-            .map_err(load_error)?;
+        let (canonical, companion) = if expected.is_some() || explicit_path {
+            let (path, pin) = isa::resolve(supplied, expected).map_err(load_error)?;
+            (Some(path), pin)
+        } else {
+            (None, None)
+        };
+        let expected = expected.or(companion.as_deref());
         let path = canonical.as_deref().unwrap_or(supplied);
         let slot = canonical.as_ref().map(|p| registry_entry(p));
         let mut entry = slot

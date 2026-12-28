@@ -41,6 +41,91 @@ fn pins(b: &Bench, text: &str) {
 }
 
 #[test]
+fn extracted_port_remains_a_default_voltage_after_both_pins_move() {
+    let b = Bench::new();
+    pins(
+        &b,
+        "*|NET out 0
+*|P (out B 0 0 0)
+*|I (R1:2 R1 2 O 0 0 0)
+*|I (R2:1 R2 1 I 0 0 0)
+Ra R1:2 tap 50
+Rb tap out 50
+Rc out R2:1 300",
+    );
+    fs::write(
+        b.0.join("pins.spef"),
+        "*SPEF
+*DELIMITER :
+*R_UNIT 1 OHM
+*D_NET out 0
+*CONN
+*P out B
+*I R1:2 O
+*I R2:1 I
+*RES
+1 R1:2 out 100
+2 out R2:1 300
+*END",
+    )
+    .unwrap();
+    for save in ["", ".save all"] {
+        b.deck(&format!(
+            "V1 in 0 DC 1 AC 1\nR1 in out 1k\nR2 out 0 1k\n{save}\n.op\n.ac lin 2 1k 2k\n.tran 1n 2n"
+        ));
+        for file in ["pins.spef", "pins.dspf"] {
+            let op = b.ok(&["op", "case.sp", "--parasitics", file]);
+            let mut rows = op.lines();
+            assert_eq!(rows.next(), Some("v(in),v(out),v(r1:2),v(r2:1),i(v1)"));
+            let out: f64 = rows
+                .next()
+                .unwrap()
+                .split(',')
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!((out - 1300. / 2400.).abs() < 1e-12);
+        }
+        for command in ["dc", "ac", "sim"] {
+            b.ok(&[
+                command,
+                "--netlist",
+                "case.sp",
+                "--parasitics",
+                "pins.dspf",
+                "--raw-out",
+                "out.raw",
+                "--raw-ascii",
+            ]);
+            let raw = b.text("out.raw");
+            assert_eq!(raw.matches("v(out)").count(), 1, "{raw}");
+            assert!(!raw.contains("v(tap)"));
+        }
+    }
+    b.ok(&[
+        "sim",
+        "--netlist",
+        "case.sp",
+        "--parasitics",
+        "pins.spef",
+        "--wave-out",
+        "out.xwf2",
+    ]);
+    b.ok(&["wave", "query", "out.xwf2", "--probe", "v(out)"]);
+
+    // An unlisted capacitor keeps a terminal on the port. Save it once
+    // for a wildcard and respect an explicit selection that omits it.
+    for (save, count) in [("all", 1), ("v(in)", 0)] {
+        b.deck(&format!(
+            "V1 in 0 1\nR1 in out 1k\nR2 out 0 1k\nC9 out 0 1p\n.save {save}\n.op"
+        ));
+        let op = b.ok(&["op", "case.sp", "--parasitics", "pins.spef"]);
+        assert_eq!(op.matches("v(out)").count(), count, "{op}");
+    }
+}
+
+#[test]
 fn malformed_pins_never_rewrite_the_wrong_terminal() {
     let b = Bench::new();
     b.deck("Vd in 0 1\nRload in 0 1k");

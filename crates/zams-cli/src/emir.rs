@@ -202,10 +202,10 @@ fn waveform(args: &[String]) -> Option<(&str, &[String])> {
     Some((&args[i], &args[i + 1..]))
 }
 
-// Transient elaboration can select the waveform and discard a literal DC
-// clause. Bind the same cards in OP mode to recover the declared source
-// biases, sharing the extraction and avoiding a second circuit or solve.
-fn amg_deck(path: &Path, flags: &Flags) -> Result<(LoadedDeck, BTreeMap<String, f64>)> {
+// Waveform elaboration can discard a literal DC clause. Bind the same cards
+// in OP mode for DC wire checks, the thermal audit and AMG startup checks.
+// Only a combined analysis needs both bindings. They share the extraction.
+fn emir_deck(path: &Path, flags: &Flags, amg: bool) -> Result<(LoadedDeck, Option<LoadedDeck>)> {
     let (mut cards, rc) = crate::deck::load_inputs(path, flags, false, None)?;
     let bind = |cards: &crate::cards::Cards| {
         let plan = crate::deck::DeckPlan::new(cards, flags, rc.clone())?;
@@ -215,25 +215,19 @@ fn amg_deck(path: &Path, flags: &Flags) -> Result<(LoadedDeck, BTreeMap<String, 
         plan.point(0, &plan.models)
     };
     let deck = bind(&cards)?;
-    let mut biases = BTreeMap::new();
-    if deck
-        .source_cards()
-        .any(|(_, args, _)| waveform(args).is_some())
+    if (deck.tran.is_none() || amg || flags.contains_key("--thermal-audit"))
+        && deck
+            .source_cards()
+            .any(|(_, args, _)| waveform(args).is_some())
     {
         cards.analysis = Some("op".into());
         let dc = bind(&cards)?;
-        if deck.tran.is_none() {
-            return Ok((dc, biases));
+        if deck.tran.is_none() || deck.parasitics.is_none() {
+            return Ok((dc, None));
         }
-        for (name, args, _) in dc.source_cards() {
-            if waveform(args).is_none() {
-                let value = crate::deck::dc_source_value(args)
-                    .ok_or_else(|| format!("invalid DC current on {name}"))?;
-                biases.insert(name.into_owned(), value);
-            }
-        }
+        return Ok((deck, Some(dc)));
     }
-    Ok((deck, biases))
+    Ok((deck, None))
 }
 
 fn check_amg_source(
@@ -409,7 +403,7 @@ impl SelfHeating {
             c: if transient { Self::CAPACITY } else { 0. },
         };
         let thermal: Vec<_> = (0..ambient).map(|i| (i, ambient, shunt)).collect();
-        let report = amg::analyze_emir_self_heating_at_tile(
+        let report = amg::analyze_emir_self_heating_from_dc(
             &wires,
             &self.samples,
             &thermal,
@@ -477,7 +471,7 @@ impl Grid {
         deck: &LoadedDeck,
         c: &Circuit,
         workers: usize,
-        biases: BTreeMap<String, f64>,
+        dc: Option<&LoadedDeck>,
     ) -> Result<Self> {
         // Certify every component at alpha=0, even for transient runs.
         let solver = c.emir_amg(0., workers).map_err(|e| {
@@ -493,6 +487,16 @@ impl Grid {
             return Err("AMG needs finite positive capacitances".into());
         }
         let mut source_rate = amg_finite(c.max_source_frequency(), "source frequency")?;
+        let mut biases = BTreeMap::new();
+        if let Some(dc) = dc {
+            for (name, args, _) in dc.source_cards() {
+                if waveform(args).is_none() {
+                    let value = crate::deck::dc_source_value(args)
+                        .ok_or_else(|| format!("invalid DC current on {name}"))?;
+                    biases.insert(name.into_owned(), value);
+                }
+            }
+        }
         for e in deck.elements() {
             match (e.kind, e.args.as_slice()) {
                 // Zero capacitors can disappear during stamping.
@@ -521,15 +525,20 @@ impl Grid {
         })
     }
 
-    fn solve(&mut self, alpha: f64, b: &[f64], history: &[f64], tol_r: f64) -> Result<Solution> {
+    fn solve(&mut self, alpha: f64, b: &[f64], history: &[f64], target_r: f64) -> Result<Solution> {
+        // Keep the tight iteration target. Even when every row is at
+        // roundoff, cap the true residual at the current-balance tolerance.
         let options = amg::Options {
-            tol_r,
+            tol_r: amg::Options::default().tol_i,
             ..Default::default()
         };
         let x = self
             .solver
             .update_alpha(alpha)
-            .and_then(|_| self.solver.solve(b, history, options))
+            .and_then(|_| {
+                self.solver
+                    .solve_with_roundoff(b, history, options, target_r)
+            })
             .map_err(|e| {
                 crate::Exit::Exec.error(format!(
                     "--solver amg: {e}. Check grounding and conditioning or use --solver direct"
@@ -563,7 +572,7 @@ impl Grid {
         first: &Arc<[f64]>,
         dt: &mut f64,
     ) -> Result<DenseStep> {
-        let limit = c.next_break(start).unwrap_or(stop).min(stop);
+        let limit = c.emir_amg_step_limit(start, stop, *dt);
         let charge = amg_norm(&c.charges(first)?)?;
         let flow = c.flow(start, first)?;
         loop {
@@ -666,11 +675,7 @@ fn analyze(
     if use_amg && flags.contains_key("--thermal-audit") {
         return Err(crate::Exit::Usage.error("--thermal-audit requires auto or direct"));
     }
-    let (deck, biases) = if use_amg {
-        amg_deck(path, flags)?
-    } else {
-        (crate::deck::load_deck(path, flags)?, BTreeMap::new())
-    };
+    let (deck, dc_deck) = emir_deck(path, flags, use_amg)?;
     let input = |key: &str| flags.get(key).map(|s| crate::number(key, s)).transpose();
     let rth = input("--rth-wire")?;
     let tile = input("--tile-k")?.unwrap_or(0.);
@@ -681,10 +686,13 @@ fn analyze(
     if rth.is_some_and(|v| v <= 0.) || !(1. + tc * tile).is_finite() || 1. + tc * tile <= 0. {
         return Err("invalid wire thermal parameters".into());
     }
-    let mut builder = deck.builder()?;
-    builder.probe_stiff_links();
-    builder.wire_tc1(tc)?;
-    let mut c = deck.finish_circuit(builder)?;
+    let build = |deck: &LoadedDeck| {
+        let mut builder = deck.builder()?;
+        builder.probe_stiff_links();
+        builder.wire_tc1(tc)?;
+        deck.finish_circuit(builder)
+    };
+    let mut c = build(&deck)?;
     let thermal_limit = heating.as_ref().map(|h| h.limit);
     let mut adjoint = if flags.contains_key("--sens") {
         Some(sens::Analysis::new(&deck, &c, budget)?)
@@ -695,14 +703,21 @@ fn analyze(
     let workers = if adjoint.is_some() { 1 } else { workers };
     c.set_osdi_workers(workers);
     let mut grid = use_amg
-        .then(|| Grid::new(&deck, &c, workers, biases))
+        .then(|| Grid::new(&deck, &c, workers, dc_deck.as_ref()))
         .transpose()?;
     let resistances = deck.resistances(&c)?;
     resistances.check_implicit_dc(&c)?;
     let mut status = Status::Pass;
     let mut out = String::from("{");
     if flags.contains_key("--thermal-audit") {
-        let (s, rows) = audit(&c)?;
+        let (s, rows) = if let Some(dc) = &dc_deck {
+            let bias = build(dc)?;
+            bias.set_osdi_workers(workers);
+            dc.resistances(&bias)?.check_implicit_dc(&bias)?;
+            audit(&bias)?
+        } else {
+            audit(&c)?
+        };
         status = s;
         out.push_str(&rows);
         if deck.parasitics.is_none() {
@@ -711,6 +726,7 @@ fn analyze(
         }
         out.push(',');
     }
+    drop(dc_deck);
     let rc = deck.parasitics.as_ref().ok_or("missing --parasitics")?;
     let map = rc.wires.as_ref().ok_or("missing extraction provenance")?;
     if map.archived_eliminations() != 0 {
@@ -1401,6 +1417,10 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
 mod json;
 
 #[cfg(test)]
+#[path = "../../zams-osdi/tests/support/native.rs"]
+mod native;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
@@ -1542,6 +1562,169 @@ mod tests {
     fn reject(flags: &Flags, cards: &str, reason: &str) {
         let err = small_run(flags, cards).unwrap_err();
         assert!(err.to_string().contains(reason), "{cards}: {err}");
+    }
+
+    fn rail(wires: &str) -> Result<(crate::Scratch, Flags)> {
+        let (dir, mut flags) = small_grid()?;
+        flags.remove("--ground");
+        fs::write(&flags["--parasitics"], wires)?;
+        Ok((dir, flags))
+    }
+
+    fn run_rail(flags: &Flags, deck: &str, status: Status) -> Result<json::Json> {
+        fs::write(&flags["--netlist"], format!("Rail\n{deck}\n.end\n"))?;
+        let run = |workers| analyze(flags, workers, &mut 0, SelfHeating::parse(flags)?);
+        let result = run(1)?;
+        assert_eq!(result.0, status);
+        assert_eq!(result, run(4)?);
+        Ok(json::parse(&result.1))
+    }
+
+    #[test]
+    fn amg_unloaded_capacitive_stub_settles_without_current() -> Result<()> {
+        let (_dir, mut flags) = rail("R1 n0 b 1 W=10u layer=M1\nR2 b c 1 W=10u layer=M1\n")?;
+        let deck = "Rp n0 0 1\nIload 0 b 1m\nCstub c 0 100f\n.tran 10p 4n";
+        for heat in [false, true] {
+            if heat {
+                flags.insert("--self-heating".into(), String::new());
+            }
+            let report = run_rail(&flags, deck, Status::Pass)?;
+            assert!(matches!(report["time_resolved"], json::Json::True));
+            let wires = report["segments"].array();
+            close(-1e-3, wires[0]["i_avg_a"].number(), 1e-10);
+            assert!(wires[1]["i_peak_a"].number() < 1e-15);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn amg_ramp_lands_on_stop_and_shared_pulse_corner() -> Result<()> {
+        let (_dir, mut flags) = rail("R1 a n0 100 W=20u layer=M1\n")?;
+        for load in [
+            "pwl(0 1m 10u 20m)\n.tran 10n 10u",
+            "pwl(0 1m 5u 2m 9u 2m)\nI2 0 a pulse(1m 5m 5u 1u 1u 1u 100u)\n.tran 10n 9u",
+        ] {
+            let deck = format!("Rret n0 0 1\nC1 a 0 5f\nI1 0 a {load}");
+            flags.remove("--self-heating");
+            flags.insert("--solver".into(), "direct".into());
+            let reference = run_rail(&flags, &deck, Status::Pass)?;
+            flags.insert("--solver".into(), "amg".into());
+            flags.insert("--self-heating".into(), String::new());
+            let report = run_rail(&flags, &deck, Status::Pass)?;
+            assert!(matches!(report["time_resolved"], json::Json::True));
+            let a = &reference["segments"].array()[0];
+            let b = &report["segments"].array()[0];
+            for key in ["i_avg_a", "i_rms_a"] {
+                close(a[key].number(), b[key].number(), 1e-8);
+            }
+            // Near the pulse corner the meshes interpolate the 0.505 ps
+            // RC response differently. One time constant at 4 mA/µs is 2.02 nA.
+            assert!((a["i_peak_a"].number() - b["i_peak_a"].number()).abs() < 2.1e-9);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn amg_milliohm_mesh_preserves_pad_current() -> Result<()> {
+        let (_dir, mut flags) = grid(6)?;
+        flags.remove("--ground");
+        flags.insert("--solver".into(), "amg".into());
+        flags.insert("--self-heating".into(), String::new());
+        let path = &flags["--parasitics"];
+        let wires = fs::read_to_string(path)?
+            .replace(" 0.1 ", " 1m ")
+            .replace(" 0.2 ", " 1m ");
+        fs::write(path, wires)?;
+        fs::write(
+            &flags["--limits"],
+            "[M1]\navg=\"1 mA/um\"\nrms=\"2 mA/um\"\npeak=\"5 mA/um\"\n",
+        )?;
+        let mut deck = String::from("Rp n0 0 1\n");
+        for i in 0..36 {
+            writeln!(deck, "I{i} 0 n{i} 10u")?;
+        }
+        deck.push_str(".tran 1n 2n");
+        let report = run_rail(&flags, &deck, Status::Pass)?;
+        // The pad splits the other 35 loads equally between its two neighbors.
+        close(
+            175e-6,
+            report["segments"].array()[0]["i_avg_a"].number(),
+            1e-9,
+        );
+        assert!(report["amg_stats"]["max_relative_residual"].number() < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn wire_op_uses_declared_dc_with_a_waveform() -> Result<()> {
+        let (_dir, mut flags) = rail("R1 n0 load 10 W=1u layer=M1\n")?;
+        fs::write(&flags["--limits"], "[M1]\navg=\"2 mA/um\"\n")?;
+        for solver in ["auto", "direct"] {
+            flags.insert("--solver".into(), solver.into());
+            for wave in [
+                "pulse(1m 5m 1n 0.2n 0.2n 1n 4n)",
+                "sin(1m 0.5m 1meg)",
+                "pwl(0 1m 1n 5m)",
+                "exp(1m 5m 1n 0.2n 2n 0.2n)",
+                "sffm(1m 1m 1meg 2 1k)",
+            ] {
+                let deck = format!("Vpad n0 0 1\nIload load 0 DC 3m {wave}\n.op");
+                let report = run_rail(&flags, &deck, Status::Fail)?;
+                let wire = &report["segments"].array()[0];
+                close(3e-3, wire["i_avg_a"].number(), 1e-12);
+                close(0.03, wire["v_drop_v"].number(), 1e-12);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn thermal_audit_uses_dc_even_alongside_transient_wire_checks() -> Result<()> {
+        let (_dir, mut flags) = rail("R1 n0 load 10 W=1u layer=M1\n")?;
+        flags.remove("--solver");
+        flags.insert("--thermal-audit".into(), String::new());
+        let model = native::build_dir().join("et.osdi");
+        native::compile(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_et.c"),
+            &model,
+            &[],
+        );
+        flags.insert("--osdi".into(), model.display().to_string());
+        let deck = "Vc n0 0 DC 2 pulse(1 5 1n 0.2n 0.2n 1n 4n)\nN1 n0 0 t dut\n.model dut et rth=1000\nRdie t 0 500\nRload load 0 990";
+        for analysis in [".op", ".tran 10p 100p"] {
+            let report = run_rail(&flags, &format!("{deck}\n{analysis}"), Status::Unknown)?;
+            let heater = &report["thermal"].array()[0];
+            // P = V² (1 mS + 20 µS/K * T), with T = P / (3 mW/K).
+            close(
+                0.004 / (1. - 80e-6 / 0.003),
+                heater["p_elec_w"].number(),
+                1e-10,
+            );
+            let current = if analysis == ".op" { 2e-3 } else { 1e-3 };
+            close(
+                current,
+                report["segments"].array()[0]["i_avg_a"].number(),
+                1e-9,
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn amg_falling_load_grades_initial_dc_heat() -> Result<()> {
+        let (_dir, mut flags) = rail("R1 n0 load 10 W=100u layer=M1\n")?;
+        flags.insert("--self-heating".into(), String::new());
+        flags.insert("--rth-ambient".into(), "1000".into());
+        flags.insert("--tcr".into(), "0".into());
+        let deck = "Rp n0 0 0.1\nI1 load 0 pwl(0 50m 10n 1m)\nC1 load 0 1p\n.tran 1n 100n";
+        let report = run_rail(&flags, deck, Status::Fail)?;
+        let h = &report["self_heating"];
+        assert!(matches!(report["time_resolved"], json::Json::True));
+        assert!(h["max_delta_t_k"].number() < 1.);
+        close(25., h["peak_transient_delta_t_k"].number(), 1e-12);
+        assert_eq!(h["violators"].at(0), 0.);
+        assert_eq!(report["segments"].array()[0]["status"].string(), "FAIL");
+        Ok(())
     }
 
     #[test]

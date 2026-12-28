@@ -1706,7 +1706,31 @@ fn positional_values(mut fields: &[&str], scope: &Scope) -> Result<Vec<f64>> {
     }
     Ok(values)
 }
-fn frequency_sweep(scale: &str, mut fields: &[&str], scope: &Scope) -> Result<AcSweep> {
+
+pub(super) fn tline_ic(text: &str, eval: impl Fn(&str) -> Result<f64>) -> Result<[f64; 4]> {
+    let tokens = fields(text)?;
+    let mut rest = tokens.as_slice();
+    let mut values = [0.; 4];
+    let syntax = || error("Tline IC requires four values (v1,i1,v2,i2)");
+    for value in &mut values {
+        let expr = next_expression(&mut rest).map_err(|_| syntax())?;
+        *value = eval(&expr).map_err(|e| super::parameter_error("ic", &expr, e))?;
+        if !value.is_finite() {
+            return Err(error("Tline IC values must be finite"));
+        }
+    }
+    if !rest.is_empty() {
+        return Err(syntax());
+    }
+    Ok(values)
+}
+
+fn frequency_sweep(
+    scale: &str,
+    mut fields: &[&str],
+    scope: &Scope,
+    noise: bool,
+) -> Result<AcSweep> {
     let scale = match scale.to_ascii_lowercase().as_str() {
         "lin" => AcScale::Lin,
         "dec" => AcScale::Dec,
@@ -1727,8 +1751,13 @@ fn frequency_sweep(scale: &str, mut fields: &[&str], scope: &Scope) -> Result<Ac
     let points = read("point count")?;
     let start = read("start")?;
     let stop = read("stop")?;
-    if !fields.is_empty() {
-        return Err(error("expected AC count, start and stop frequencies"));
+    // The optional ngspice summary interval affects only the per-source listing.
+    // Check it after consuming all three expressions, which may span fields.
+    match fields {
+        [] => (),
+        [interval] if noise && interval.parse::<usize>().is_ok() => (),
+        _ if noise => return Err(error("expected one nonnegative integer summary interval")),
+        _ => return Err(error("expected AC count, start and stop frequencies")),
     }
     if points < 1. || points.fract() != 0. || points >= usize::MAX as f64 {
         return Err(error(format!(
@@ -1896,7 +1925,7 @@ fn card(
             deck.tran_max_step = max;
         }
         (".ac", [scale, fields @ ..]) => {
-            deck.ac = Some(frequency_sweep(scale, fields, scope)?);
+            deck.ac = Some(frequency_sweep(scale, fields, scope, false)?);
         }
         (".four", fields) => {
             let mut fields = fields;
@@ -1919,7 +1948,7 @@ fn card(
                 [] => None,
                 [dc] if dc.eq_ignore_ascii_case("dc") => None,
                 [ac, scale, fields @ ..] if ac.eq_ignore_ascii_case("ac") => {
-                    Some(frequency_sweep(scale, fields, scope)?)
+                    Some(frequency_sweep(scale, fields, scope, false)?)
                 }
                 _ => {
                     return Err(error(
@@ -1935,7 +1964,7 @@ fn card(
             let super::SensOutput::Voltage(p, n) = readout(v, output)? else {
                 return Err(error("expected .noise v(out[,ref])"));
             };
-            let sweep = frequency_sweep(scale, fields, scope).map_err(|e| match e {
+            let sweep = frequency_sweep(scale, fields, scope, true).map_err(|e| match e {
                 crate::api::AmsError::ProtocolViolation(msg) => {
                     error(format!(".noise sweep: {msg}"))
                 }
@@ -1957,13 +1986,13 @@ fn card(
                     scope.probe(positive, &deck.expansion.paths),
                     scope.probe(negative, &deck.expansion.paths)
                 ),
-                sweep: frequency_sweep(scale, fields, scope)?,
+                sweep: frequency_sweep(scale, fields, scope, false)?,
             });
         }
         (".stb", [probe, scale, fields @ ..]) => {
             deck.stb = Some(super::StbSweep {
                 probe: scope.probe(probe, &deck.expansion.paths),
-                sweep: frequency_sweep(scale, fields, scope)?,
+                sweep: frequency_sweep(scale, fields, scope, false)?,
             });
         }
         (".tf", [kind, probe, input]) => {
@@ -2495,8 +2524,13 @@ fn primitive(
         }
         (b't', params) => {
             for (key, value) in assignments(params)? {
-                let text = numeric_text(&value, scope)
-                    .map_err(|e| super::parameter_error(&key, &value, e))?;
+                let text = if key == "ic" {
+                    let [v1, i1, v2, i2] = tline_ic(&value, |v| scope.num(v))?;
+                    format!("{v1},{i1},{v2},{i2}")
+                } else {
+                    numeric_text(&value, scope)
+                        .map_err(|e| super::parameter_error(&key, &value, e))?
+                };
                 e.extend([key, text]);
             }
         }
@@ -2697,6 +2731,24 @@ mod tests {
     use super::{Path, SpiceTemplate, MAX_DEFINITION_DEPTH, MAX_EXPANSION_DEPTH};
     use crate::{linear::Backend, parse_spice_str, Result};
     use std::fmt::Write;
+
+    #[test]
+    fn noise_summary_interval_leaves_the_sweep_unchanged() -> Result<()> {
+        let parse = |tail: &str| {
+            parse_spice_str(&format!("noise\n.noise v(out) Vin dec 1 1k 1k{tail}"), None)
+        };
+        let reference = parse("")?.noise.unwrap();
+        for tail in [" 1", " 0", " * 1 10"] {
+            assert_eq!(parse(tail)?.noise.unwrap(), reference);
+        }
+        for tail in [" -1", " 0.5", " junk", " 1 2"] {
+            assert!(parse(tail).is_err(), "{tail}");
+        }
+        for card in [".ac", ".sens v(out) ac", ".stb Vin"] {
+            assert!(parse_spice_str(&format!("bad grid\n{card} dec 1 1k 1k 1"), None).is_err());
+        }
+        Ok(())
+    }
 
     // The nested leaf sees the wrapper's replacement for nch.1 and inherits nch.2.
     // Equal-width siblings must bind distinct local models even when the compact

@@ -1338,6 +1338,7 @@ static void ax_current1(AxLane *lane,const double *iv) {
 
 #define AX_WIDTH 4
 #include "bsim4_ecl_ax.h"
+#ifndef BSIM4_AX_AVX2_ONLY
 #define AX_WIDTH 8
 #include "bsim4_ecl_ax.h"
 
@@ -1349,9 +1350,14 @@ static const AxKernel *ax_select_kernel(bool avx2,bool avx512f,bool avx512vl) {
     return avx512f && avx512vl ? &eight : &four;
 }
 #endif
+#endif
 
 static const AxKernel *ax_kernel(void) {
-#ifdef BSIM4_AX_SIMD
+#ifdef BSIM4_AX_AVX2_ONLY
+    // The loader has already checked the complete x86-64-v3 feature set.
+    static const AxKernel four={ax_channel_avx2,4};
+    return &four;
+#elif defined(BSIM4_AX_SIMD)
     return ax_select_kernel(__builtin_cpu_supports("avx2"),__builtin_cpu_supports("avx512f"),
                             __builtin_cpu_supports("avx512vl"));
 #else
@@ -1377,8 +1383,11 @@ static bool mx_channel(Device *dev,CKTcircuit *c,const HotSky130 *hot,MxBias bia
 #ifdef BSIM4_AX_SIMD
     // Vectorize the eight components even on singleton V1 calls.
     const AxKernel *kernel=ax_kernel();
+#ifndef BSIM4_AX_AVX2_ONLY
     if (kernel && kernel->width==8) ax_interpolate_avx512(lo,hi,t,&g,&d,jacobian,out);
-    else if (kernel) ax_interpolate_avx2(lo,hi,t,&g,&d,jacobian,out);
+    else
+#endif
+    if (kernel) ax_interpolate_avx2(lo,hi,t,&g,&d,jacobian,out);
     else
 #endif
         mx_channel_scalar(lo,hi,t,g,d,jacobian,out);

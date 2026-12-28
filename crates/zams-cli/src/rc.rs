@@ -819,6 +819,22 @@ impl Network {
             }
             net.resolve_ground(reduction)?;
         }
+        // A partial extraction can reach a host net only through a branch
+        // in another net's block. With an explicit divider, give that net
+        // the same path as a declared owner. Keep pin and tap names literal.
+        let declared_divider = if spef {
+            spef_state.divider
+        } else {
+            net.divider
+        };
+        if let Some(divider) = declared_divider.filter(|_| !export) {
+            let delimiter = spef_state.delimiter.unwrap_or(':');
+            for (name, id) in net.arena().iter() {
+                if name.starts_with('x') && !name.contains(delimiter) && !net.ports.contains(&id) {
+                    net.record_owner(name, divider);
+                }
+            }
+        }
         if spef {
             net.divider = Some(spef_state.divider.unwrap_or('/'));
         }

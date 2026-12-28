@@ -877,6 +877,53 @@ write s.raw
 }
 
 #[test]
+fn hierarchical_current_aliases_read_the_saved_branch_in_each_plot() {
+    let b = Bench::new();
+    let deck = "hierarchical source current
+V1 a 0 1
+X1 a b cell
+R9 b 0 1k
+.subckt cell p q
+R1 p m 1k
+R2 m q 1k
+Vs m n 0
+R3 n 0 1k
+.ends
+.control
+op
+print i(v.x1.vs) v.x1.vs#branch
+let k=i(v.x1.vs)
+print k
+set filetype=ascii
+write branch.raw i(v.x1.vs)
+dc V1 0 1 0.5
+meas dc im max i(v.x1.vs)
+tran 1n 2n
+wrdata branch.txt i(v.x1.vs)
+.endc
+.end";
+    let out = b.run(deck);
+    for label in ["i(v.x1.vs)", "v.x1.vs#branch", "k", ".meas im"] {
+        let line = out
+            .lines()
+            .find(|line| line.trim().starts_with(label))
+            .unwrap_or_else(|| panic!("{out}"));
+        let value: f64 = line.split_once('=').unwrap().1.trim().parse().unwrap();
+        assert!((value - 0.0004).abs() < 1e-16, "{line}");
+    }
+    let raw = b.read("branch.raw");
+    assert!(raw.contains("\ti(v.x1.vs)\tcurrent"), "{raw}");
+    let last: f64 = raw.split_whitespace().last().unwrap().parse().unwrap();
+    assert!((last - 0.0004).abs() < 1e-16);
+    assert_eq!(
+        b.numbers("branch.txt"),
+        [0., 0.0004, 1e-9, 0.0004, 2e-9, 0.0004]
+    );
+    let bad = deck.replace("let k=i(v.x1.vs)", "let k=i(i.x1.vs)");
+    assert!(b.fail(&bad).contains("unknown vector i(i.x1.vs)"));
+}
+
+#[test]
 fn raw_expressions_keep_their_names_and_match_let_vectors() {
     let b = Bench::new();
     let deck = include_str!("../../../../tests/fixtures/issues/0921/gain.sp");
@@ -1032,13 +1079,102 @@ echo $&angles[0] $&angles[2] $&a $&b $&c[1] > values
 }
 
 #[test]
+fn ac_phase_thresholds_use_the_selected_unit_even_in_diagnostics() {
+    let b = Bench::new();
+    let rc = "* phase\nV1 in 0 AC 1\nR1 in out 1k\nC1 out 0 159.15494309p";
+    let cards =
+        ".ac lin 3 0.5meg 1.5meg\n.meas ac p find vp(out) at=1meg\n.meas ac w when vp(out)=-45";
+    let deck = format!("{rc}\n{cards}\n.end");
+    let direct = success(b.command(&deck).arg("bench.sp").output().unwrap());
+    assert!(
+        direct.contains("p = -4.50000000e1") && direct.contains("w = 1.00000000e6"),
+        "{direct}"
+    );
+    let batch = b.command(&deck).args(["-b", "bench.sp"]).output().unwrap();
+    assert_eq!(batch.status.code(), Some(5));
+    let err = String::from_utf8(batch.stderr).unwrap();
+    assert!(err.contains("WHEN vp(out)=-45 rad"), "{err}");
+    let rad = b.run(&deck.replace("-45", "-0.7853981633974483"));
+    assert!(
+        rad.contains("p = -7.85398163e-1") && rad.contains("w = 1.00000000e6"),
+        "{rad}"
+    );
+    let commands = cards
+        .lines()
+        .map(|line| &line[1..])
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        b.run(&format!(
+            "{rc}\n.control\nset units=degrees\n{commands}\n.endc\n.end"
+        )),
+        direct
+    );
+}
+
+#[test]
 fn control_sample_limit_precedes_large_transient_allocation() {
     let b = Bench::new();
     let err = b.fail("* limit\nV1 x 0 1\n.control\nwhile 1\ntran 1n 10m\nend\n.endc\n.end");
     assert!(
-        err.contains("control plot, sample or output limit"),
+        err.contains("control sample limit exceeded") && err.contains("8000000"),
         "{err}"
     );
+    let deck = "* limit\nV1 x 0 1\n.control\ntran 1n 10m\nmeas tran m max v(x)\n.endc\n.end";
+    let err = b.interrupted(deck, None);
+    assert!(
+        err.contains("control output byte limit exceeded") && err.contains("134217728"),
+        "{err}"
+    );
+    let report = b
+        .command(deck)
+        .args(["bench.sp", "-o", "full.json"])
+        .output()
+        .unwrap();
+    assert_eq!(report.status.code(), Some(3));
+    assert!(String::from_utf8(report.stderr)
+        .unwrap()
+        .contains("control sample limit exceeded"));
+}
+
+#[test]
+fn destroy_releases_live_vectors_but_preserves_batch_outputs() {
+    let b = Bench::new();
+    let out = b.run(
+        "* bounded live data
+V1 x 0 1
+.control
+let count=0
+while count < 81
+tran 1n 2n
+let scratch=vector(100000)
+destroy
+let count=count+1
+end
+.endc
+.end",
+    );
+    assert_eq!(out.matches("3 points").count(), 81);
+    let raw = fs::read(b.0.join("bench.raw")).unwrap();
+    assert_eq!(raw.windows(7).filter(|s| *s == b"Title: ").count(), 81);
+}
+
+#[test]
+fn control_native_tran_readings_and_raw_match_deck_run() {
+    let b = Bench::new();
+    let rc = "* grid\nV1 a 0 sin(0 1 1k)\nR1 a b 1k\nC1 b 0 1n";
+    let measure = "meas tran peak max v(b)";
+    let expected = b.run(&format!("{rc}\n.tran 1n 10u\n.{measure}\n.end"));
+    let raw = fs::read(b.0.join("bench.raw")).unwrap();
+    for (card, cmd) in [("", "tran 1n 10u"), (".tran 1n 10u", "run")] {
+        let deck = format!("{rc}\n{card}\n.control\n{cmd}\n{measure}\n.endc\n.end");
+        assert_eq!(
+            success(b.command(&deck).arg("bench.sp").output().unwrap()),
+            expected
+        );
+        assert_eq!(b.run(&deck), expected);
+        assert!(fs::read(b.0.join("bench.raw")).unwrap() == raw);
+    }
 }
 
 #[test]
@@ -1133,7 +1269,7 @@ fn repeated_small_transients_hit_the_total_plot_limit() {
         Some("bench.raw"),
     );
     assert!(
-        err.contains("control plot, sample or output limit"),
+        err.contains("control plot limit exceeded (4097 > 4096)"),
         "{err}"
     );
     assert!(fs::read(b.0.join("bench.raw"))
@@ -1517,6 +1653,58 @@ meas tran sample find v(out) when v(in)=v(ref)+gap rise=1
     both_modes(deck, |_, out| {
         assert_eq!(printed(out, ".meas sample"), [1.5], "{out}");
     });
+}
+
+#[test]
+fn alter_l_selects_geometry_except_on_an_inductor() {
+    let b = Bench::new();
+    let out = b.run(
+        "Lengths and inductance
+.model nm nmos level=1 vto=0.5 kp=100u
+.model rm r rsh=100
+.model cm c cj=1
+Vd d 0 2
+Vg g 0 1.5
+M1 d g 0 0 nm w=10u l=1u
+V1 a 0 1
+V2 b 0 1
+R1 a 0 rm l=10u w=1u
+R2 b 0 1k rm l=10u w=1u
+V3 y 0 AC 1
+C1 y 0 cm l=10u w=10u
+V4 z 0 AC 1
+L1 z x 1m
+Rx x 0 1
+.control
+alter @m1[l]=2u
+alter @r1[l]=20u
+alter @r2[l]=20u
+alter @c1[l]=20u
+alter @l1[l]=2m
+op
+print i(vd) i(v1) i(v2)
+alter m1 l = 1u
+op
+print i(vd)
+ac lin 1 1k 1k
+print mag(i(v3)) mag(i(v4))
+.endc
+.end",
+    );
+    let omega = std::f64::consts::TAU * 1e3;
+    for (label, expected) in [
+        ("i(v1)", -0.5e-3),
+        ("i(v2)", -1e-3),
+        ("mag(i(v3))", omega * 200e-12),
+        ("mag(i(v4))", 1. / (omega * 2e-3).hypot(1.)),
+    ] {
+        assert!((printed(&out, label)[0] - expected).abs() < 1e-14, "{out}");
+    }
+    let drain = printed(&out, "i(vd)");
+    assert!(
+        (drain[0] + 0.25e-3).abs() < 1e-11 && (drain[1] + 0.5e-3).abs() < 1e-11,
+        "{out}"
+    );
 }
 
 #[test]

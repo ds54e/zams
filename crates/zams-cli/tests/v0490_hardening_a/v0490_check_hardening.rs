@@ -51,6 +51,65 @@ fn hits(doc: &Json) -> Vec<&str> {
 }
 
 const STATIC: &str = "floating_gate,level_shifter,bulk_diode";
+
+#[test]
+fn gate_drive_requires_output_conductance_from_a_current_source() {
+    let b = Bench::new();
+    let deck = |drive: &str| {
+        b.deck(&format!(
+            "V1 a 0 1\n{drive}\nRL q a 1k\nM1 q o 0 0 nm w=1u l=1u\nC1 o 0 1f
+.model nm nmos level=1 vto=0.5 kp=200u
+.tran 0.1n 3n"
+        ))
+    };
+    for drive in ["G1 a o a o 1m", "G1 a o o a -1m"] {
+        deck(drive);
+        erc(&b, "floating_gate,dyn_highz", &[], 0);
+        let high = erc(&b, "dyn_highz", &["--node", "o", "--g-min", "2m"], 1);
+        assert_eq!(hits(&high), ["o"]);
+    }
+    for drive in ["G1 a o a 0 1m", "G1 a o a o 0", "B1 a o i=1u"] {
+        deck(drive);
+        assert_eq!(hits(&erc(&b, "floating_gate", &[], 1)), ["m1"]);
+    }
+    for (drive, name) in [
+        ("G1 a o cur='v(a,o)*1m'", "g1"),
+        ("B1 a o i=v(a,o)*1m", "b1"),
+    ] {
+        deck(drive);
+        for rule in ["floating_gate", "dyn_highz"] {
+            let d = erc(&b, rule, &[], 5);
+            assert!(hits(&d).is_empty());
+            assert_eq!(d["diagnostics"].array()[0]["object"].string(), name);
+        }
+        erc(&b, "dyn_highz", &["--node", "a"], 0);
+        deck(&format!("{drive}\nR1 a o 1k"));
+        erc(&b, "floating_gate,dyn_highz", &[], 0);
+    }
+}
+
+#[test]
+fn jfet_gate_capacitance_is_independent_of_unrelated_diodes() {
+    let b = Bench::new();
+    for extra in ["", "D1 far 0 dd\nR2 far 0 1k\n.model dd d cjo=1f"] {
+        b.deck(&format!(
+            "V1 a 0 -2\nR1 a b 1k\nJ1 0 b 0 jn
+.model jn njf vto=-1 cgs=1p cgd=1p pb=1
+{extra}\n.tran 1n 10n"
+        ));
+        let d = erc(&b, "dyn_nodecap", &["--node", "b", "--cap-max", "0.1p"], 1);
+        assert_eq!(hits(&d), ["b"]);
+        let cap = d["checks"].array()[1]["value"].number();
+        assert!((cap - 2e-12 / 3_f64.sqrt()).abs() < 1e-20, "{cap}");
+        erc(
+            &b,
+            "dyn_nodecap",
+            &["--node", "b", "--cap-min", "1p", "--cap-max", "2p"],
+            0,
+        );
+    }
+}
+
 const JFET_DRIVE: &str = "Vd d 0 1
 Vg g 0 1
 J1 d g o jn

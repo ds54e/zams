@@ -406,6 +406,19 @@ fn evaluate(
                 .err()
                 .map(|e| front::located(line, e));
         }
+        // A cell's formals (including a pin named gnd) need their lexical scope.
+        if read.is_err()
+            && !card.spice
+            && !table_row
+            && issue.is_none()
+            && declarations.scope_at[index] == 0
+        {
+            issue = crate::spectre::check_statement(text, origin, |master| {
+                declarations.known(0, master, true)
+            })
+            .err()
+            .map(|e| e.to_string());
+        }
         entries.push(Entry {
             origin: origin.clone(),
             card: if normalized {

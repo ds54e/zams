@@ -160,6 +160,22 @@ fn richardson_falls_back_when_not_monotone() {
 }
 
 #[test]
+fn bracket_convergence_requires_agreement_within_the_floor() {
+    let cfg = LadderConfig {
+        depth: 2,
+        abstol: 0.125,
+        ..default_config()
+    };
+    for (last, code) in [(1., 0), (1.125, 0), (1.125_f64.next_up(), 5)] {
+        let out = grade_bilateral(&[1., last], &cfg, &Limit::Range(0., 2.), false);
+        assert_eq!(out.exit_code, code);
+        let spread = out.spread.unwrap();
+        assert!(!spread.richardson_used);
+        assert_eq!(spread.converged, code == 0);
+    }
+}
+
+#[test]
 fn spread_floor_cap_at_reltol_times_v() {
     // When abstol is huge and reltol is tight, floor should fall back to reltol*|v|
     // unless 1e-12 * |v| caps it higher.
@@ -654,6 +670,41 @@ fn sim_error_bars_pass_brackets_the_analytic_value() {
         number(metric, "value")
     });
     assert!(doc.contains(r#""kind":"error_bars""#));
+}
+
+#[test]
+fn sim_error_bars_cannot_verify_a_slow_ladder() {
+    let bench = Bench::new("slow");
+    let ring = "Series RLC overshoot
+V1 in 0 PWL(0 0 1n 1)
+R1 in a 10
+L1 a out 10u
+C1 out 0 1n
+.tran 20n 5u
+.meas tran pk max v(out)
+.end";
+    let rc = resolved_deck().replace("20n 2u", "500n 5u");
+    // Both brackets end below the limit, though the analytic peak (1.854464)
+    // and ramp response (0.6319366) exceed it. Reversing the inequality risks
+    // a false fail. At depth three the RC ladder changes direction.
+    for (deck, name, limit, extra) in [
+        (ring, "pk", 1.8535, &["--method", "be"][..]),
+        (rc.as_str(), "vmid", 0.63191, &[][..]),
+        (rc.as_str(), "vmid", 0.63191, &["--error-bars-depth", "3"]),
+    ] {
+        for op in ["<=", ">="] {
+            let spec = format!("{name} {op} {limit}");
+            let (code, doc, err) =
+                bench.sim(deck, &[extra, &["--error-bars", &spec, "--json"]].concat());
+            assert_eq!(code, 5, "{doc} {err}");
+            let bars = error_bars(&doc);
+            assert!(number(bars, "hi") < limit);
+            assert!(bars.contains(r#""estimator":"bracket","converged":false"#));
+            assert!(
+                bars.contains(r#""status":"inconclusive_spread","reason":"LADDER_NOT_CONVERGED""#)
+            );
+        }
+    }
 }
 
 #[test]

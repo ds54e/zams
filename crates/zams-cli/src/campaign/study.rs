@@ -145,16 +145,16 @@ fn validate_plan(s: &Study) -> Result<()> {
 // Reduction exposes a raw capture by name only when it has one word.
 // Check this before creating campaigns or replacing a lock on resume.
 fn validate_spec_inputs(s: &Study, snapshots: &[Snapshot]) -> Result<()> {
-    let mut vectors = BTreeSet::new();
+    let mut needs_calc = BTreeSet::new();
     for (test, snapshot) in s.tests.iter().zip(snapshots) {
         for (c, grid) in test.capture.iter().zip(&snapshot.grids) {
-            if c.width(grid) != 1 {
-                vectors.insert((&test.name, &c.name));
+            if !c.direct_scalar(grid) {
+                needs_calc.insert((&test.name, &c.name));
             }
         }
     }
     for limit in &s.specs {
-        if vectors.contains(&(&limit.test, &limit.calc)) {
+        if needs_calc.contains(&(&limit.test, &limit.calc)) {
             return Err(format!("spec requires a scalar calculator: {}", limit.name).into());
         }
     }
@@ -708,6 +708,9 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
         return pmic::run(Path::new(input), rest);
     }
     if cmd == "center" {
+        if input == "--measure-point" {
+            return center_cli::measure_point(rest);
+        }
         let flags = crate::parse_flags_with_inputs(
             args[1..].iter().cloned(),
             &["--out", "--adjoint"],
@@ -1038,6 +1041,39 @@ mod tests {
             };
             assert_eq!(calc.evaluate(&c, &[], &[0., 0.001])?, 60.);
             assert!(calc.evaluate(&c, &[], &[-0., 0.])?.is_nan());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn psd_scalar_calculators_use_each_bins_declared_density() -> Result<()> {
+        for (unit, carrier, samples) in [
+            ("V²/Hz", None, [1., 9.]),
+            ("V/sqrt(Hz)", None, [1., 3.]),
+            ("dBc/Hz", Some(10.), [-10., 10. * 0.9_f64.log10()]),
+        ] {
+            let capture = Capture {
+                kind: "psd".into(),
+                unit: unit.into(),
+                ..Default::default()
+            };
+            for (op, expected) in [
+                ("min", samples[0]),
+                ("max", samples[1]),
+                ("mean", (samples[0] + samples[1]) / 2.),
+                ("last", samples[1]),
+                ("value", samples[0]),
+            ] {
+                let calc = Calc {
+                    op: op.into(),
+                    index: (op == "value").then_some(0),
+                    carrier,
+                    ..Default::default()
+                };
+                calc.validate(&capture, &[1., 2.])?;
+                let result = calc.evaluate(&capture, &[1., 2.], &[1., 9.])?;
+                assert!((result - expected).abs() < 1e-12, "{unit} {op}: {result}");
+            }
         }
         Ok(())
     }

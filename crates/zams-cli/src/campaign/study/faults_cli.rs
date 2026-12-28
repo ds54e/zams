@@ -1,8 +1,8 @@
 //! Single-fault experiments on one nominal SPICE deck.
 use super::*;
 use crate::{
-    analysis::{dc_bias, dc_circuit, dc_sweep, single_dc, SourceSweep},
-    deck::{self, Probe},
+    analysis::{dc_bias, dc_circuit, dc_sweep, single_dc, RebuiltDc, SourceSweep},
+    deck::{self, LoadedDeck, Probe},
     outcome::{self, Exit},
     probe_core::voltage_difference,
 };
@@ -232,15 +232,35 @@ impl Plan {
     fn solve(&self, inputs: &deck::Inputs, golden: bool) -> Result<Sample> {
         let flags = Flags::new();
         let plan = DeckPlan::new(&inputs.0, &flags, inputs.1.clone())?;
-        if plan.template.point_count() != 1 {
+        if plan.template.scalar_points()?.len() != 1 {
             return Err("faults requires one deck point".into());
         }
-        let mut deck = plan.nominal_point(0, &plan.models)?;
-        if golden {
-            crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
+        // A temperature or resistance curve is one experiment. Rebuild at every
+        // nominal bias, retaining continuation only within this fault's sweep.
+        if let Some((_, points)) = plan.template.dc_curve(0)? {
+            let mut history = RebuiltDc::default();
+            let mut last = None;
+            for i in points {
+                let deck = plan.nominal_point(i, &plan.models)?;
+                last = Some(self.solve_point(deck, golden, i, Some(&mut history))?);
+            }
+            return last.ok_or_else(|| "empty DC sweep".into());
         }
-        let sweep = if self.analysis == "dc" {
-            Some(dc_sweep(&deck, &flags)?.ok_or("dc fault analysis requires a .dc card")?)
+        self.solve_point(plan.nominal_point(0, &plan.models)?, golden, 0, None)
+    }
+
+    fn solve_point(
+        &self,
+        mut deck: LoadedDeck,
+        golden: bool,
+        index: usize,
+        history: Option<&mut RebuiltDc>,
+    ) -> Result<Sample> {
+        if golden {
+            crate::soa::check_assertions(&deck, crate::soa::Scope::Point(index))?;
+        }
+        let sweep = if self.analysis == "dc" && history.is_none() {
+            Some(dc_sweep(&deck, &Flags::new())?.ok_or("dc fault analysis requires a .dc card")?)
         } else {
             None
         };
@@ -274,6 +294,13 @@ impl Plan {
             }
             Ok(Sample { value, detector })
         };
+        if let Some(history) = history {
+            let x = history
+                .solve(&deck, &mut c, None, &mut None)
+                .map_err(outcome::execution)?;
+            deck.check_swept_bias(&c, &x)?;
+            return sample(&x);
+        }
         match sweep {
             None => sample(&dc_bias(&deck, &mut c, &mut None)?),
             Some(SourceSweep::Single { source, values, .. }) => {
@@ -297,6 +324,7 @@ impl Plan {
         }
         let mut inputs = deck::load_inputs(&path, &Flags::new(), false, Some(&self.analysis))?;
         inputs.0.materialize_runs();
+        inputs.0.scalar_dc = self.analysis == "dc";
         if inputs.0.spice_lines()?.iter().any(|l| {
             crate::cards::split(&l.text)
                 .0

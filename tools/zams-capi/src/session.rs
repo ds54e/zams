@@ -251,9 +251,13 @@ impl Session {
             self.params.clear();
             return Ok(());
         }
+        // The batch planner binds checks to the matching analysis and
+        // evaluates them on solver steps, independently of the saved grid.
         let parsed = if lines.iter().any(|line| {
             line.split_whitespace().next().is_some_and(|cmd| {
-                cmd.eq_ignore_ascii_case(".sp") || cmd.eq_ignore_ascii_case(".noise")
+                [".sp", ".noise", ".assert", ".biaschk", ".meas", ".measure"]
+                    .iter()
+                    .any(|card| cmd.eq_ignore_ascii_case(card))
             })
         }) {
             let batch =
@@ -485,7 +489,8 @@ impl Session {
         let deck = self.deck()?;
         let Parsed::Solver { template, .. } = &deck.parsed else {
             return Err(Error::Unsupported(
-                "OP sensitivity requires a deck without .sp or .noise".into(),
+                "OP sensitivity requires a deck without .sp, .noise, assertions or measurements"
+                    .into(),
             ));
         };
         if template.grid().point_count() != 1 {
@@ -523,7 +528,8 @@ impl Session {
     pub fn transient(&self) -> Result<Input, Error> {
         let Parsed::Solver { template, .. } = &self.deck()?.parsed else {
             return Err(Error::Unsupported(
-                "typed transients require a deck without .sp or .noise".into(),
+                "typed transients require a deck without .sp, .noise, assertions or measurements"
+                    .into(),
             ));
         };
         Input::new(template.clone(), self.params.clone(), self.workers)
@@ -537,6 +543,24 @@ mod tests {
     fn sessions_can_move_between_threads() {
         fn send<T: Send>() {}
         send::<Session>();
+    }
+
+    #[test]
+    fn unresolved_measurement_fails_only_the_selected_analysis() -> Result<(), Error> {
+        let mut session = Session::new(1)?;
+        session.source(
+            "divider\nV1 in 0 DC 1 AC 1\nR1 in out 1k\nR2 out 0 1k\n.save v(out)\n\
+             .dc V1 0 1 0.1\n.MEASURE dc cross when v(out)=0.7\n.noise v(out) V1 lin 2 1k 2k\n.end",
+            None,
+        )?;
+        let error = session.eval(AnalysisKind::Dc, true).unwrap_err();
+        assert!(matches!(error, Error::Solve(_)));
+        assert!(error
+            .to_string()
+            .contains("measurement cross did not resolve"));
+        let noise = session.eval(AnalysisKind::Noise, true)?;
+        assert_eq!(noise[0].1, [1000., 2000.]);
+        Ok(())
     }
 
     #[test]

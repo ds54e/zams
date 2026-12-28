@@ -1,0 +1,161 @@
+{
+  "schema": "zams.provenance/1",
+  "entries": [
+    {
+      "path": "pdk_signoff_v045/osdi/bsim4_ecl.osdi",
+      "sha256": "f61d927a9b256e14262fba5cafa4483211d68e2da0aa6743a831e5d60bed6a2c",
+      "license": "ECL-2.0",
+      "upstream_source": "ngspice-47/src/spicelib/devices/bsim4"
+    },
+    {
+      "path": "pdk_signoff_v045/osdi/psp103.osdi",
+      "sha256": "8234100d42604e8848c72149506b360ff39249c2d190ed4fb402f0d45e5aad48",
+      "license": "LicenseRef-Si2-CMC",
+      "upstream_source": "IHP Open-PDK SG13G2 PSP103 103.8.2"
+    },
+    {
+      "path": "osdi/bsim4_ecl_p1_a0b145a9.osdi",
+      "sha256": "7a32412239ce43fc4803b541387b671b0ea7dd4c98878883fb26c9f4bc368872",
+      "license": "ECL-2.0",
+      "upstream_source": "ngspice-47/src/spicelib/devices/bsim4"
+    },
+    {
+      "path": "osdi/bsim4_ecl_p2w6_36b09796.osdi",
+      "sha256": "948bbcc8e00ff270b52f68aa94b8c8d53defd4e1b818998a3ffe2f02d5ca0cf5",
+      "license": "ECL-2.0",
+      "upstream_source": "ngspice-47/src/spicelib/devices/bsim4"
+    },
+    {
+      "path": "osdi/osdi/asmhemt.osdi",
+      "sha256": "6363f72d0fc73ee9a72dc06c946354ffdd8522b86a90c4ea3b54818590670649",
+      "license": "ECL-2.0",
+      "upstream_source": "dwarning/VA-Models/code/ASMHEMT/vacode"
+    },
+    {
+      "path": "osdi/osdi/bsim4_ecl.osdi",
+      "sha256": "7bcbd269ec9af017b128abdbecc70da8cdbaab7a36d632fdfc02d9a0fdeff8cd",
+      "license": "ECL-2.0",
+      "upstream_source": "ngspice-47/src/spicelib/devices/bsim4"
+    },
+    {
+      "path": "osdi/osdi/bsim4.osdi",
+      "sha256": "e36c2a20488d8fe4a9111e04686d192ed603ecc5ee118709148718913e892f35",
+      "license": "CC-BY-NC-4.0",
+      "upstream_source": "dwarning/VA-Models/code/bsim4/vacode/bsim4.va"
+    },
+    {
+      "path": "osdi/osdi/bsimbulk.osdi",
+      "sha256": "84b6d2a5f55fb5af2af26052a04ead9821a5f6b1ba5441bafe8466ead298506b",
+      "license": "ECL-2.0",
+      "upstream_source": "dwarning/VA-Models/code/bsimbulk/vacode"
+    },
+    {
+      "path": "osdi/osdi/bsimcmg.osdi",
+      "sha256": "626b00c480271e457918e8bbf4d57f2649a0493be306007860cfed696ff2fce5",
+      "license": "ECL-2.0",
+      "upstream_source": "dwarning/VA-Models/code/bsimcmg/vacode"
+    },
+    {
+      "path": "osdi/osdi/bsimsoi.osdi",
+      "sha256": "1e3d0cfb6cc6388eb7bf8ce8cf7449209c354379d030082eb494efb2f0d2dedb",
+      "license": "LicenseRef-BSIMSOI",
+      "upstream_source": "dwarning/VA-Models/code/bsimsoi/vacode/bsimsoi.va"
+    },
+    {
+      "path": "osdi/osdi/hicumL2.osdi",
+      "sha256": "da571fa3db9700e1c2375b9bbe96d018c8811e60e4a3a47a3e3677d80515f410",
+      "license": "NOASSERTION",
+      "upstream_source": "dwarning/VA-Models/code/hicum2/vacode"
+    },
+    {
+      "path": "osdi/osdi/juncap200.osdi",
+      "sha256": "0887304dc1462e6204482003d2ee0483258abe03c612353e0f97a2ffb88282aa",
+      "license": "LicenseRef-Si2-CMC",
+      "upstream_source": "IHP Open-PDK SG13G2 PSP103 103.8.2 JUNCAP200"
+    },
+    {
+      "path": "osdi/osdi/mextram505.osdi",
+      "sha256": "e44437dcef83667ecd90423783f2aba9e20914666b6801c65aeee2bd0027db86",
+      "license": "LicenseRef-Mextram",
+      "upstream_source": "dwarning/VA-Models/code/mextram/vacode/IP_disclaimer_license.txt"
+    },
+    {
+      "path": "osdi/osdi/mosvar.osdi",
+      "sha256": "df9ae5c67265899d4af6b86a7f1b8ec378e073210aebb412b5c42695fc7d8687",
+      "license": "LicenseRef-MOSVAR",
+      "upstream_source": "IHP Open-PDK SG13G2 verilog-a/mosvar/mosvar.va"
+    },
+    {
+      "path": "osdi/osdi/psp103_nqs.osdi",
+      "sha256": "7a6bff2a6449f52593fa38b12f1d3adf35e56b0440693ba5b10992b74d371f25",
+      "license": "LicenseRef-Si2-CMC",
+      "upstream_source": "IHP Open-PDK SG13G2 PSP103 103.8.2"
+    },
+    {
+      "path": "osdi/osdi/psp103.osdi",
+      "sha256": "8234100d42604e8848c72149506b360ff39249c2d190ed4fb402f0d45e5aad48",
+      "license": "LicenseRef-Si2-CMC",
+      "upstream_source": "IHP Open-PDK SG13G2 PSP103 103.8.2"
+    },
+    {
+      "path": "osdi/osdi/psp103t.osdi",
+      "sha256": "849964669a37b7657358ed8d65b507b89b2b6b061afbce3326d651c13b71eab6",
+      "license": "LicenseRef-Si2-CMC",
+      "upstream_source": "IHP Open-PDK SG13G2 PSP103 103.8.2"
+    },
+    {
+      "path": "osdi/osdi/r3_cmc.osdi",
+      "sha256": "58b4a69830844ee3abe013e2e9b597873926a375d5659cbd87fce812abf469aa",
+      "license": "ECL-2.0",
+      "upstream_source": "IHP Open-PDK SG13G2 verilog-a/r3_cmc"
+    },
+    {
+      "path": "osdi/osdi/resistor.osdi",
+      "sha256": "2e4324fec8025063c9aed5bce1464f4d718801dcce3985c84000527bc9c41a29",
+      "license": "NOASSERTION",
+      "upstream_source": "osdi/va/resistor.va"
+    },
+    {
+      "path": "osdi/osdi/vbic_1p3.osdi",
+      "sha256": "a32da2ea4ccb29e8b2ab847c39f5761984b029826d1734f51e4e5a4f97542d07",
+      "license": "ECL-2.0",
+      "upstream_source": "IHP Open-PDK SG13G2 verilog-a/vbic_1p3"
+    },
+    {
+      "path": "bin/bsim4_ecl_s13v2.osdi",
+      "sha256": "e988a08826614e2bcd8d6a9f9ab96c20e93dbd96afc6ffba880c87f197e99535",
+      "license": "ECL-2.0",
+      "upstream_source": "ngspice-47/src/spicelib/devices/bsim4"
+    },
+    {
+      "path": "bin/bsim4_ecl_v37_compact.osdi",
+      "sha256": "b6c8034fdcd9a804f6cdee922160ab7d254ab577c93d84fe3899c44c06482846",
+      "license": "ECL-2.0",
+      "upstream_source": "ngspice-47/src/spicelib/devices/bsim4"
+    },
+    {
+      "path": "bin/bsim4_ecl_v37_vecmath.osdi",
+      "sha256": "6bd3e66140898cf506c90715667e2133a7cf539997660a6ebee2a4eaf5f14346",
+      "license": "ECL-2.0",
+      "upstream_source": "ngspice-47/src/spicelib/devices/bsim4"
+    },
+    {
+      "path": "pdk_signoff_v045/decks/ihp_sg13g2_lv_flat.mod",
+      "sha256": "d1554342f0d23bd5c692378960e48d41c78542b44af9df9cc2d8bb2d2463092c",
+      "license": "Apache-2.0",
+      "upstream_source": "IHP Open-PDK SG13G2 ngspice/models"
+    },
+    {
+      "path": "pdk_signoff_v045/pdk_models/sky130-models/cells/nfet_01v8/sky130_fd_pr__nfet_01v8__mismatch.corner.spice",
+      "sha256": "24a3b29d7d7f26f99098811c31eb5497950a3aed520ab83768a96f35467fe818",
+      "license": "Apache-2.0",
+      "upstream_source": "google/skywater-pdk-libs-sky130_fd_pr/cells/nfet_01v8"
+    },
+    {
+      "path": "pdk_signoff_v045/pdk_models/sky130-models/cells/nfet_01v8/sky130_fd_pr__nfet_01v8__subvt_mismatch.corner.spice",
+      "sha256": "24a3b29d7d7f26f99098811c31eb5497950a3aed520ab83768a96f35467fe818",
+      "license": "Apache-2.0",
+      "upstream_source": "google/skywater-pdk-libs-sky130_fd_pr/cells/nfet_01v8"
+    }
+  ]
+}

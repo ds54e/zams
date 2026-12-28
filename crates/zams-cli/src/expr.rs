@@ -287,6 +287,7 @@ pub enum Expr {
     Op(String, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
     Table(std::sync::Arc<crate::devices::table::Table>, Box<Expr>),
+    Pwl(std::sync::Arc<[(f64, f64)]>, Box<Expr>),
 }
 
 #[derive(Clone, Copy)]
@@ -333,6 +334,13 @@ impl Expr {
         number: NumberParser,
     ) -> Result<Self> {
         Self::parse_law(s, seed, number, Law::Scalar)
+    }
+    pub(super) fn parse_measurement(
+        s: &str,
+        seed: Option<DrawKey>,
+        number: NumberParser,
+    ) -> Result<Self> {
+        Self::parse_law(s, seed, number, Law::Measurement)
     }
     /// Live laws retain the sign of pwr(). Only B sources accept ddt().
     pub(crate) fn parse_live(s: &str, allow_ddt: bool) -> Result<Self> {
@@ -382,7 +390,7 @@ impl Expr {
         match self {
             Self::Number(_) => true,
             Self::Time => allow_time,
-            Self::Neg(x) | Self::Table(_, x) => x.independent(allow_time),
+            Self::Neg(x) | Self::Table(_, x) | Self::Pwl(_, x) => x.independent(allow_time),
             Self::Op(_, x, y) => x.independent(allow_time) && y.independent(allow_time),
             Self::Call(_, args) => args.iter().all(|x| x.independent(allow_time)),
             _ => false,
@@ -392,7 +400,7 @@ impl Expr {
     pub fn reads_input(&self, col: usize) -> bool {
         match self {
             Self::Input(i) => *i == col,
-            Self::Neg(a) | Self::Table(_, a) => a.reads_input(col),
+            Self::Neg(a) | Self::Table(_, a) | Self::Pwl(_, a) => a.reads_input(col),
             Self::Op(_, a, b) => a.reads_input(col) || b.reads_input(col),
             Self::Call(_, args) => args.iter().any(|a| a.reads_input(col)),
             _ => false,
@@ -402,7 +410,7 @@ impl Expr {
     pub fn uses_time(&self) -> bool {
         match self {
             Self::Time => true,
-            Self::Neg(a) | Self::Table(_, a) => a.uses_time(),
+            Self::Neg(a) | Self::Table(_, a) | Self::Pwl(_, a) => a.uses_time(),
             Self::Op(_, a, b) => a.uses_time() || b.uses_time(),
             Self::Call(_, args) => args.iter().any(Self::uses_time),
             _ => false,
@@ -462,7 +470,7 @@ impl Expr {
     pub fn forcing_tones(&self, tones: &mut Vec<f64>) -> bool {
         match self {
             Self::Time => false,
-            Self::Neg(x) | Self::Table(_, x) => x.forcing_tones(tones),
+            Self::Neg(x) | Self::Table(_, x) | Self::Pwl(_, x) => x.forcing_tones(tones),
             // Visit every operand even when one contains an opaque time law.
             Self::Op(_, x, y) => x.forcing_tones(tones) & y.forcing_tones(tones),
             Self::Call(f, args) => {
@@ -491,7 +499,7 @@ impl Expr {
             {
                 1
             }
-            Self::Neg(x) | Self::Table(_, x) => x.forcing_harmonic_order(),
+            Self::Neg(x) | Self::Table(_, x) | Self::Pwl(_, x) => x.forcing_harmonic_order(),
             Self::Op(op, x, y) => {
                 let a = x.forcing_harmonic_order();
                 let b = y.forcing_harmonic_order();
@@ -515,7 +523,7 @@ impl Expr {
     }
     pub fn bind(&mut self, resolve: &mut impl FnMut(&Expr) -> Result<Expr>) -> Result<()> {
         match self {
-            Self::Neg(e) | Self::Table(_, e) => e.bind(resolve)?,
+            Self::Neg(e) | Self::Table(_, e) | Self::Pwl(_, e) => e.bind(resolve)?,
             Self::Op(_, a, b) => {
                 a.bind(resolve)?;
                 b.bind(resolve)?;
@@ -530,6 +538,36 @@ impl Expr {
         }
         Ok(())
     }
+    // Specialize only the bound device law. Keep live or invalid coordinates
+    // on the general path, including domain checks in lazy conditional arms.
+    pub(crate) fn compile_pwl(&mut self) {
+        match self {
+            Self::Neg(a) | Self::Table(_, a) => a.compile_pwl(),
+            Self::Op(_, a, b) => {
+                a.compile_pwl();
+                b.compile_pwl();
+            }
+            Self::Call(name, args) => {
+                args.iter_mut().for_each(Self::compile_pwl);
+                if name != "pwl" {
+                    return;
+                }
+                let mut points = Vec::with_capacity(args.len() / 2);
+                for [x, y] in args[1..].as_chunks::<2>().0 {
+                    let (Ok(x), Ok(y)) = (x.constant_value(), y.constant_value()) else {
+                        return;
+                    };
+                    if points.last().is_some_and(|&(prev, _)| x <= prev) {
+                        return;
+                    }
+                    points.push((x, y));
+                }
+                *self = Self::Pwl(points.into(), Box::new(args.swap_remove(0)));
+            }
+            _ => (),
+        }
+    }
+
     /// Evaluate comparisons literally, even at a discontinuity.
     pub fn value(&self, x: &[f64], time: f64) -> f64 {
         self.eval_side(x, time, 0., &|_| 0., EvalMode::Literal)
@@ -626,7 +664,7 @@ impl Expr {
     // when its value at the bias is well away from that threshold.
     pub(crate) fn is_continuous_expr(&self) -> bool {
         match self {
-            Self::Neg(x) | Self::Table(_, x) => x.is_continuous_expr(),
+            Self::Neg(x) | Self::Table(_, x) | Self::Pwl(_, x) => x.is_continuous_expr(),
             Self::Op(op, a, b) => {
                 !is_comparison(op)
                     && !matches!(op.as_str(), "&&" | "||" | "%")
@@ -751,6 +789,17 @@ impl Expr {
                 let (u, du) = eval(input)?;
                 let (y, slope) = table.eval(u);
                 (y, slope * du)
+            }
+            Self::Pwl(points, input) => {
+                let (a, d) = eval(input)?;
+                // At a knot take the segment on its right. Extrapolate with
+                // the first and last segments outside the tabulated range.
+                let upper = points
+                    .partition_point(|p| p.0 <= a)
+                    .clamp(1, points.len() - 1);
+                let (x0, y0) = points[upper - 1];
+                let (x1, y1) = points[upper];
+                interpolate((a, d), ((x0, 0.), (y0, 0.)), ((x1, 0.), (y1, 0.)))
             }
             Self::Time => mode.input(time, dt),
             Self::Input(i) => mode.input(*x.get(*i)?, seed(*i)),
@@ -881,23 +930,8 @@ impl Expr {
                             }
                             left = right;
                         }
-                        let (((x0, dx0), (y0, dy0)), ((x1, dx1), (y1, dy1))) = segment?;
-                        // Opposite finite endpoints can have an infinite
-                        // span, silently pinning interpolation to y0. Scale
-                        // both differences and their rates by the same power
-                        // of two only when the ordinary subtraction overflows.
-                        let wide = !(x1 - x0).is_finite() || !(a - x0).is_finite();
-                        let diff = |u: f64, v: f64| {
-                            if wide {
-                                u * 0.5 - v * 0.5
-                            } else {
-                                u - v
-                            }
-                        };
-                        let width = diff(x1, x0);
-                        let f = diff(a, x0) / width;
-                        let df = (diff(d, dx0) - f * diff(dx1, dx0)) / width;
-                        (y0 + f * (y1 - y0), dy0 + f * (dy1 - dy0) + df * (y1 - y0))
+                        let (left, right) = segment?;
+                        interpolate((a, d), left, right)
                     }
                     _ if args.len() > 1 => {
                         let mut v = (a, d);
@@ -940,6 +974,31 @@ impl Expr {
             Self::Name(_) | Self::Voltage(..) | Self::Current(_) => return None,
         })
     }
+}
+
+type Knot = ((f64, f64), (f64, f64));
+
+fn interpolate(
+    (a, d): (f64, f64),
+    ((x0, dx0), (y0, dy0)): Knot,
+    ((x1, dx1), (y1, dy1)): Knot,
+) -> (f64, f64) {
+    // Opposite finite endpoints can have an infinite
+    // span, silently pinning interpolation to y0. Scale
+    // both differences and their rates by the same power
+    // of two only when the ordinary subtraction overflows.
+    let wide = !(x1 - x0).is_finite() || !(a - x0).is_finite();
+    let diff = |u: f64, v: f64| {
+        if wide {
+            u * 0.5 - v * 0.5
+        } else {
+            u - v
+        }
+    };
+    let width = diff(x1, x0);
+    let f = diff(a, x0) / width;
+    let df = (diff(d, dx0) - f * diff(dx1, dx0)) / width;
+    (y0 + f * (y1 - y0), dy0 + f * (dy1 - dy0) + df * (y1 - y0))
 }
 
 pub(crate) fn is_comparison(op: &str) -> bool {
@@ -1035,6 +1094,7 @@ impl std::error::Error for ExpressionTooDeep {}
 
 enum Law {
     Scalar,
+    Measurement,
     Live { allow_ddt: bool },
 }
 
@@ -1135,9 +1195,19 @@ impl Parser<'_> {
             self.rest = &s[n..];
             return Ok((Expr::Number((self.number)(&s[..n])?), 1));
         }
-        let n = core::identifier_len(s);
+        let mut n = core::identifier_len(s);
         if n == 0 {
             return Err(syntax_error("expected expression near", s).into());
+        }
+        // A PARAM expression can read a dotted measurement identifier.
+        if matches!(self.law, Law::Measurement) {
+            while let Some(tail) = s[n..].strip_prefix('.') {
+                let part = core::identifier_len(tail);
+                if part == 0 {
+                    break;
+                }
+                n += 1 + part;
+            }
         }
         let name = s[..n].to_ascii_lowercase();
         self.rest = &s[n..];
@@ -1297,6 +1367,38 @@ fn extreme_finite_operands_preserve_live_slopes() -> Result<()> {
     let line = Expr::parse("pwl(time,-1e308,2,1e308,4)")?;
     assert_eq!(line.eval_path(&[], 0., 1e308, &|_| 0.), (3., 1.));
     assert_eq!(line.value(&[], 1e308), 4.);
+    Ok(())
+}
+
+#[test]
+fn compiled_pwl_matches_live_values_and_slopes_through_both_end_segments() -> Result<()> {
+    let mut line = Expr::parse("pwl(2*time,-2,4,0,1,1,3,2+1,-1)")?;
+    let original = line.clone();
+    line.compile_pwl();
+    assert!(matches!(line, Expr::Pwl(..)));
+    for t in [-2., -1., -0.5, 0., 0.125, 0.5, 1., 1.5, 2.] {
+        assert_eq!(line.time_path(&[], t, &[]), original.time_path(&[], t, &[]));
+    }
+    assert_eq!(line.time_path(&[], 0., &[]), (1., 4.));
+    assert_eq!(line.time_path(&[], 2., &[]), (-3., -4.));
+    let mut wide = Expr::parse("pwl(time,-1e308,2,1e308,4)")?;
+    wide.compile_pwl();
+    assert_eq!(wide.eval_path(&[], 0., 1e308, &|_| 0.), (3., 1.));
+    Ok(())
+}
+
+#[test]
+fn pwl_keeps_moving_and_invalid_knots_on_the_checked_path() -> Result<()> {
+    let mut live = Expr::parse("pwl(1,0,0,time,4,5,time)")?;
+    live.compile_pwl();
+    assert_eq!(live.time_path(&[], 2., &[]), (2., -1.));
+    assert!(live.value(&[], 5.).is_nan());
+    for knots in ["0,1,1,2,1,3", "0,1,1,2,-1,3", "0,1,1,2,2,1/0"] {
+        let mut law = Expr::parse(&format!("if(time,pwl(0.5,{knots}),7)"))?;
+        law.compile_pwl();
+        assert_eq!(law.value(&[], 0.), 7.);
+        assert!(law.value(&[], 1.).is_nan());
+    }
     Ok(())
 }
 

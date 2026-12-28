@@ -161,8 +161,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             {
                 common.push((arg, String::new()))
             }
-            "--profile" | "--phase-counters" | "--noise-flicker" | "--uic" | "--raw-ascii"
-            | "--incremental" | "--verify-cold" | "--verbose" | "--collapse-shorts"
+            "--soa" | "--profile" | "--phase-counters" | "--noise-flicker" | "--uic"
+            | "--raw-ascii" | "--incremental" | "--verify-cold" | "--verbose"
+            | "--collapse-shorts"
                 if analysis == "sim" =>
             {
                 common.push((arg, String::new()))
@@ -214,7 +215,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         return tuning::run(&corners, jobs);
     }
     let executable = env::current_exe()?;
-    let json = corners.iter().all(|c| c.value("--json-out") == Some("-"));
+    let json = crate::outcome::json() || corners.iter().all(|c| c.value("--json-out") == Some("-"));
+    let soa = first.value("--soa").is_some();
     // Keep file writers, diagnostics and unsupported decks on the original
     // child path. The in-process path stages complete reports before emitting
     // anything, so it can also fall back after a late binding or solve error.
@@ -233,19 +235,16 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             .args(corner.args());
         if let Some(dir) = &scratch {
             let path = dir.0.join(format!("{}.json", corner.name));
-            let mut output = child
-                .arg("-o")
-                .arg(&path)
-                .stdout(std::process::Stdio::null())
-                .output()?;
+            // Even when publication fails, stdout carries the child's diagnostics.
+            let mut output = child.arg("--json").arg("-o").arg(&path).output()?;
             if matches!(output.status.code(), Some(0 | 1 | 5)) {
                 output.stdout = std::fs::read(path)?;
+            } else if !crate::outcome::json() {
+                output.stdout.clear();
             }
             Ok(output)
         } else {
-            child
-                .args(crate::outcome::json().then_some("--json"))
-                .output()
+            child.output()
         }
     };
     let profile = first.value("--profile").is_some();
@@ -279,12 +278,29 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                         .and_then(Iterator::next)
                         .ok_or("missing corner report")?,
                 };
-                let report = (json
-                    && matches!(output.status.code(), Some(0 | 1 | 5))
-                    && !output.stdout.is_empty())
-                .then(|| std::str::from_utf8(&output.stdout))
-                .transpose()?
-                .map(str::trim);
+                let report = (json && !output.stdout.is_empty())
+                    .then(|| std::str::from_utf8(&output.stdout))
+                    .transpose()?
+                    .map(str::trim);
+                let fields = report
+                    .filter(|_| crate::outcome::json() || soa)
+                    .map(crate::machine::object)
+                    .transpose()?
+                    .unwrap_or_default();
+                if crate::outcome::json() {
+                    let mut parent = crate::outcome::report();
+                    if let Some(items) = fields.get("diagnostics") {
+                        parent
+                            .diagnostics
+                            .extend(crate::machine::corner_items(name, items)?);
+                    }
+                    if let Some(items) = fields.get("artifacts") {
+                        parent
+                            .artifacts
+                            .extend(crate::machine::corner_items(name, items)?);
+                    }
+                }
+                let report = report.filter(|_| matches!(output.status.code(), Some(0 | 1 | 5)));
                 let summary = report
                     .map(|text| crate::sim::summary::read(text, |j| j.skip_value(8)))
                     .transpose()
@@ -293,7 +309,14 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     if name != &first.name {
                         write!(crate::outcome::stdout(), ",")?;
                     }
-                    print_corner(name, report, summary.and_then(|s| s.runs))?;
+                    // SOA puts every monitor in one summary, with checks at point zero.
+                    // Give that point a run so check indices remain distinct across corners.
+                    let soa_run = fields
+                        .get("summary")
+                        .filter(|_| soa)
+                        .map(|s| format!("[{s}]"));
+                    let runs = soa_run.as_deref().or_else(|| summary.and_then(|s| s.runs));
+                    print_corner(name, report, runs, fields.get("checks").copied())?;
                     // Profile consumers also look up timings by corner name.
                     if profile
                         && !crate::outcome::json()
@@ -343,7 +366,12 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
 }
 
 // Forward the run array verbatim so a sweep is never nested as one run.
-fn print_corner(name: &str, report: Option<&str>, runs: Option<&str>) -> io::Result<()> {
+fn print_corner(
+    name: &str,
+    report: Option<&str>,
+    runs: Option<&str>,
+    checks: Option<&str>,
+) -> io::Result<()> {
     write!(
         crate::outcome::stdout(),
         "{{\"name\":{},\"runs\":",
@@ -356,8 +384,7 @@ fn print_corner(name: &str, report: Option<&str>, runs: Option<&str>) -> io::Res
     if let Some(runs) = runs {
         write!(crate::outcome::stdout(), "{runs}")?;
         if crate::outcome::json() {
-            let checks =
-                crate::machine::checks(text).map_err(|e| io::Error::other(e.to_string()))?;
+            let checks = checks.unwrap_or("[]");
             write!(crate::outcome::stdout(), r#","checks":{checks}"#)?;
         }
         write!(crate::outcome::stdout(), "}}")?;

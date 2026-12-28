@@ -970,7 +970,7 @@ pub struct JouleGradient {
 
 /// One independent wire-to-ambient branch of the EM/IR heating model.
 /// With zero capacity use the steady full-window mean square. Otherwise
-/// differentiate the highest backward Euler endpoint starting from ambient.
+/// differentiate the peak over the initial DC state and backward Euler endpoints.
 /// Samples are (seconds, amperes), including DC at zero.
 pub fn joule_adjoint(
     samples: &[(f64, f64)],
@@ -1010,12 +1010,8 @@ pub fn joule_adjoint(
         let history = c_th * rule.alpha();
         let power = square * r0;
         let mut jac = Matrix::new(1);
-        let (pivot, rise) = if matches!(rule, Rule::Hold(_)) {
-            (1., 0.)
-        } else {
-            let pivot = r_th.recip() + history - tcr * power;
-            (pivot, (power + history * previous) / pivot)
-        };
+        let pivot = r_th.recip() + history - tcr * power;
+        let rise = (power + history * previous) / pivot;
         if !positive(pivot) || !rise.is_finite() || rise < 0. {
             return Err(error("thermal runaway or non-finite Joule adjoint"));
         }
@@ -1044,7 +1040,7 @@ pub fn joule_adjoint(
     let mut mean = 0.;
     let mut tail = 0.;
     if transient {
-        advance(0., Rule::Hold(None), 0.)?;
+        advance(0., Rule::Dc, samples[0].1.powi(2))?;
     }
     for (left, pair) in samples.windows(2).enumerate() {
         let [(t, a), (end, b)] = [pair[0], pair[1]];
@@ -1082,8 +1078,9 @@ pub fn joule_adjoint(
         let sample = &tape[k].sample;
         direct += lambda[0] * sample.power[0] / r0;
         let scale = lambda[0] * r0 * (1. + tcr * sample.delta_t[0]);
-        if samples.len() == 1 {
-            current[0] = 2. * scale * samples[0].1;
+        if samples.len() == 1 || transient && k == 0 {
+            // The first sample also drives the first interval's mean square.
+            current[0] += 2. * scale * samples[0].1;
         } else {
             let intervals = if transient {
                 k - 1..k

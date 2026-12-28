@@ -198,10 +198,7 @@ fn expand(
     charge(budget, text.len())?;
     let mut out = String::new();
     while !text.is_empty() {
-        let n = text
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-            .count();
+        let mut n = zams_solve::expr::identifier_len(text);
         if n == 0 {
             let end = text
                 .find(|c: char| c.is_ascii_alphanumeric() || c == '_')
@@ -211,7 +208,6 @@ fn expand(
             continue;
         }
         let (word, tail) = text.split_at(n);
-        text = tail;
         if let Some(rest) = tail.trim_start().strip_prefix('(') {
             if let Some((name, def, owner)) = defs.lookup(word) {
                 let (args, rest) = def.actuals(name, rest)?;
@@ -233,13 +229,18 @@ fn expand(
                 text = rest;
                 continue;
             }
+            // Probe arguments name nodes or branches, even when they match
+            // a formal. Ordinary function arguments still need expansion.
+            n = crate::expr::identifier_or_probe_len(text);
         } else if let Some((_, value)) = bindings.iter().find(|(k, _)| word.eq_ignore_ascii_case(k))
         {
             charge(budget, value.len() + 2)?;
             write!(out, "({value})")?;
+            text = tail;
             continue;
         }
-        out.push_str(word);
+        out.push_str(&text[..n]);
+        text = &text[n..];
     }
     Ok(out)
 }

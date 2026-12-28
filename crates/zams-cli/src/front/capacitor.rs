@@ -31,6 +31,7 @@ pub(super) fn instance_override(
     pins: usize,
     frames: &[Frame<'_, '_>],
     seed: DrawKey,
+    stepped: Option<&str>,
 ) -> Result<Option<(usize, String, SpiceLine)>> {
     let end = split_assignments(fields).0.len();
     let find = |i: usize| {
@@ -59,7 +60,11 @@ pub(super) fn instance_override(
         (None, None) => return Ok(None),
         _ => return Err("expected one instance capacitance".into()),
     };
-    let value = frames.last().unwrap().scope.value(expr, seed.named("c"))?;
+    let value = frames
+        .last()
+        .unwrap()
+        .scope
+        .value(stepped.unwrap_or(expr), seed.named("c"))?;
     Ok(Some((index, name, with_cap(line, value)?)))
 }
 
