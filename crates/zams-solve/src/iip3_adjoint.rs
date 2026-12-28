@@ -234,11 +234,12 @@ struct Drive {
 
 enum Axis {
     Primitive(String),
-    // The shared sensitivity stamp uses the per-copy card resistance.
-    // Two-tone parameters use the flattened resistance R/M.
-    ParallelResistance {
+    // The shared sensitivity stamp uses per-copy card units for parallel
+    // resistors (R_eff = R/M) and bare diodes (IS_eff = IS*M).
+    // Two-tone parameters use flattened SI units (`slopes *= scale`, `nominal /= scale`).
+    ScaledPrimitive {
         key: String,
-        copies: f64,
+        scale: f64,
     },
     // The diode sensitivity stamp uses nominal n*kT/q as its coordinate.
     Emission {
@@ -279,13 +280,16 @@ impl Plan {
             if !names.insert(name.clone()) {
                 return Err(error(format!("ambiguous two-tone device {name}")));
             }
+            let model = e.args.first().and_then(|key| deck.models.get(key));
             // Reject any separate multiplier before binding even a subset.
-            // Elaboration already folds scalar R/L/C into effective values.
-            // Model-backed diodes and MOS1 carry copies on the device stamp.
-            if e.kind != 'r' && e.multiplier != 1. {
+            // Elaboration folds scalar R/L/C into effective values and passes
+            // copies to bare diodes; model-backed diodes and MOS1 carry copies
+            // on the device stamp.
+            let supported_multiplier = matches!(e.kind, 'r' | 'c' | 'l')
+                || (e.kind == 'd' && model.is_none() && e.args.len() == 2);
+            if !supported_multiplier && e.multiplier != 1. {
                 return Err(error(format!("unsupported two-tone multiplier on {name}")));
             }
-            let model = e.args.first().and_then(|key| deck.models.get(key));
             let unsupported = || error(format!("unsupported two-tone device {name}"));
             match e.kind {
                 'v' if e.args.iter().any(|s| s == "sin") => {
@@ -319,9 +323,9 @@ impl Plan {
                 }
                 'r' | 'c' | 'l' if e.args.len() == 1 && model.is_none() => {
                     let axis = if e.kind == 'r' && e.multiplier != 1. {
-                        Axis::ParallelResistance {
+                        Axis::ScaledPrimitive {
                             key: name.clone(),
-                            copies: e.multiplier,
+                            scale: e.multiplier,
                         }
                     } else {
                         Axis::Primitive(name.clone())
@@ -331,7 +335,15 @@ impl Plan {
                 'd' => {
                     let value = |key| model?.numeric.iter().find(|(k, _)| k == key).map(|p| p.1);
                     let is = format!("{name}.is");
-                    add(is.clone(), Axis::Primitive(is))?;
+                    let is_axis = if model.is_none() && e.args.len() == 2 && e.multiplier != 1. {
+                        Axis::ScaledPrimitive {
+                            key: is.clone(),
+                            scale: e.multiplier.recip(),
+                        }
+                    } else {
+                        Axis::Primitive(is.clone())
+                    };
+                    add(is, is_axis)?;
                     let vt = format!("{name}.vt");
                     if model.is_none() && e.args.len() == 2 {
                         add(vt.clone(), Axis::Primitive(vt))?;
@@ -596,7 +608,7 @@ impl Axis {
                 peak
             }
             Self::Primitive(key)
-            | Self::ParallelResistance { key, .. }
+            | Self::ScaledPrimitive { key, .. }
             | Self::Emission { vt: key, .. } => {
                 let param = DcMismatchParameter::Primitive(key.clone());
                 let mut nominal = 0.;
@@ -612,9 +624,9 @@ impl Axis {
                 if let Self::Emission { n, .. } = self {
                     slopes = slopes.map(|v| v * (nominal / n));
                     nominal = *n;
-                } else if let Self::ParallelResistance { copies, .. } = self {
-                    slopes = slopes.map(|v| v * copies);
-                    nominal /= copies;
+                } else if let Self::ScaledPrimitive { scale, .. } = self {
+                    slopes = slopes.map(|v| v * scale);
+                    nominal /= scale;
                 }
                 nominal
             }
