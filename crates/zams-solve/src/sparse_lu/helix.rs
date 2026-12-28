@@ -116,6 +116,8 @@ pub struct HelixLu {
     pub(super) col_scale: Vec<f64>,
     levels: Vec<Vec<Panel>>,
     dirty: BinaryHeap<Reverse<usize>>,
+    // One lazy row map for serial panel updates, shared across levels.
+    scatter_slots: Vec<usize>,
     compact: Option<Box<Compact>>,
     // Only segmented BTF levels need this buffer. Public solves can share
     // a read-only factor, so protect it independently of the symbolic plan.
@@ -427,6 +429,7 @@ impl Symbolic {
         let mut total_cached = 0usize;
         let mut panels = 0usize;
         let mut seen = vec![NONE; n];
+        let mut reach_end = vec![0; n];
         let mut sizes = (n, n);
         let mut first = 0;
         for &end in &block_ends {
@@ -452,7 +455,14 @@ impl Symbolic {
                     let (l, j) = position[p];
                     level = level.max(l + 1);
                     let pred = levels[l][j / WIDTH].column(j % WIDTH);
-                    for &i in &pred.rows[pred.diagonal + 1..] {
+                    let start = pred.diagonal + 1;
+                    for (offset, &i) in pred.rows[start..reach_end[p]].iter().enumerate() {
+                        // We have U(p,k). If L(k,p) also exists, this scan
+                        // puts the entire tail below k into L(:,k). Future
+                        // visits can stop at k and reach the tail through k.
+                        if i == k {
+                            reach_end[p] = start + offset + 1;
+                        }
                         if seen[i] != k {
                             rows.push(i);
                             sources[i] = zero_slot;
@@ -463,6 +473,7 @@ impl Symbolic {
                         }
                     }
                 }
+                reach_end[k] = rows.len();
                 rows.sort_unstable();
                 let diagonal = rows.binary_search(&k).unwrap();
                 // Every predecessor's lower pattern is a subset of this
@@ -1111,6 +1122,7 @@ impl HelixLu {
             col_scale,
             levels,
             dirty: BinaryHeap::with_capacity(n),
+            scatter_slots: Vec::new(),
             input: vec![0.; nnz + 1],
             pivoted: None,
             pivoted_cost: SymbolicCostModel::default(),
@@ -1965,7 +1977,14 @@ impl HelixLu {
                 let (l, p) = self.symbolic.position[k];
                 let (prev, cur) = self.levels.split_at_mut(l);
                 let panel = &mut cur[0][p / WIDTH];
-                panel.numeric::<true>(p % WIDTH, prev, &self.symbolic.position, &self.input, true);
+                panel.numeric::<true>(
+                    p % WIDTH,
+                    prev,
+                    &self.symbolic.position,
+                    &self.input,
+                    true,
+                    Some(&mut self.scatter_slots),
+                );
                 panel.minimum();
                 if panel.ratio == 0. {
                     self.last_failed_col = Some(k);
@@ -1997,7 +2016,8 @@ impl HelixLu {
         } else {
             // With every column marked, no successor needs to inspect
             // an L change. Use the same panel pass as a fresh factor.
-            let partial = partial && self.scaled_input_changed.contains(&false);
+            let changed = (partial && self.scaled_input_changed.contains(&false))
+                .then_some(self.scaled_input_changed.as_slice());
             let workers = self.panel_workers();
             let mut trunk = 0;
             if let Some(branches) = &self.symbolic.branches {
@@ -2016,9 +2036,9 @@ impl HelixLu {
                                 prev,
                                 &branches.local_position,
                                 &self.input,
-                                partial,
-                                &self.scaled_input_changed,
+                                changed,
                                 root,
+                                None,
                             );
                         }
                     }
@@ -2036,23 +2056,28 @@ impl HelixLu {
                     break;
                 }
                 let (prev, cur) = self.levels.split_at_mut(l);
-                let update = |panel: &mut Panel| {
+                let update = |panel: &mut Panel, slots: Option<&mut Vec<usize>>| {
                     panel.update(
                         prev,
                         &self.symbolic.position,
                         &self.input,
-                        partial,
-                        &self.scaled_input_changed,
+                        changed,
                         root,
+                        slots,
                     );
-                    Ok(())
                 };
-                // A panel is one schedulable task, even near a fill-heavy root.
+                // Share the map only on narrow levels. Parallel panels
+                // retain their independent, bounded scatter storage.
                 if cur[0].len() < 4 {
-                    cur[0].iter_mut().try_for_each(update)?;
+                    for panel in &mut cur[0] {
+                        update(panel, Some(&mut self.scatter_slots));
+                    }
                 } else {
                     let lanes = workers_for(workers, self.symbolic.level_work[l], 1024);
-                    parallel_batches(&mut cur[0], lanes, update)?;
+                    parallel_batches(&mut cur[0], lanes, |panel| {
+                        update(panel, None);
+                        Ok(())
+                    })?;
                 }
                 for panel in &cur[0] {
                     self.ratios[panel.pattern.tree_index] = panel.ratio;
@@ -2758,6 +2783,10 @@ impl HelixLu {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "pex_tests.rs"]
+mod pex_tests;
 
 #[cfg(test)]
 #[path = "compact_tests.rs"]

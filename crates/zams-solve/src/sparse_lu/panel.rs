@@ -270,6 +270,7 @@ impl Panel {
         position: &[(usize, usize)],
         input: &[f64],
         dirty: bool,
+        slots: Option<&mut Vec<usize>>,
     ) -> bool {
         let c = &self.pattern.cols[p];
         let state = &mut self.state[p];
@@ -300,6 +301,18 @@ impl Panel {
         for (v, &s) in x.iter_mut().zip(&self.pattern.sources[c.start..c.end]) {
             *v = input[s];
         }
+        // An uncached, wide column can have many gapped predecessors.
+        // Index its rows once instead of searching each gap. Every L row
+        // we read is in this column, so stale slots need no clearing.
+        let row_map = slots
+            .filter(|_| c.scatter == NONE && c.diagonal >= 8)
+            .map(|map| {
+                map.resize(position.len(), 0);
+                for (slot, &row) in rows.iter().enumerate() {
+                    map[row] = slot;
+                }
+                map.as_slice()
+            });
         let mut offset = c.scatter;
         let mut upper_max = 0_f64;
         for d in 0..c.diagonal {
@@ -339,10 +352,17 @@ impl Panel {
                 let panel = &previous[l][i / WIDTH];
                 let pred = panel.column(i % WIDTH);
                 let lower = pred.diagonal + 1;
+                let mut next = d + 1;
+                if let Some(map) = row_map.filter(|_| pred.rows.len() - lower != rows.len() - next)
+                {
+                    for (row, m) in pred.lower() {
+                        x[map[row]] -= m * u;
+                    }
+                    continue;
+                }
                 // The sorted lower rows are a subset of rows[d+1..].
                 // Once the remaining lengths agree, the entire suffix
                 // is contiguous. Search only across actual gaps.
-                let mut next = d + 1;
                 for s in lower..pred.rows.len() {
                     if rows.len() - next == pred.rows.len() - s {
                         for (v, &m) in x[next..].iter_mut().zip(&pred.values[s..]) {
@@ -381,18 +401,18 @@ impl Panel {
         prev: &[Vec<Panel>],
         pos: &[(usize, usize)],
         input: &[f64],
-        partial: bool,
-        changed: &[bool],
+        changed: Option<&[bool]>,
         root: &std::ops::Range<usize>,
+        mut slots: Option<&mut Vec<usize>>,
     ) {
         self.updated = 0;
         self.root_updated = 0;
         for p in 0..self.pattern.len() {
-            let refreshed = if partial {
+            let refreshed = if let Some(changed) = changed {
                 let dirty = changed[self.pattern.cols[p].original];
-                self.numeric::<true>(p, prev, pos, input, dirty)
+                self.numeric::<true>(p, prev, pos, input, dirty, slots.as_deref_mut())
             } else {
-                self.numeric::<false>(p, prev, pos, input, true)
+                self.numeric::<false>(p, prev, pos, input, true, slots.as_deref_mut())
             };
             if refreshed {
                 self.updated += 1;
