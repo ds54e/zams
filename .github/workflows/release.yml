@@ -17,7 +17,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - name: Require full Public CI on the tagged commit
+      - name: Require Public CI and Windows Full on the tagged commit
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -25,28 +25,41 @@ jobs:
           repo="repos/$GITHUB_REPOSITORY"
           sha=$(gh api "$repo/commits/$GITHUB_SHA" --jq .sha)
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-          runs=$(gh api --paginate "$repo/actions/workflows/public-ci.yml/runs?head_sha=$sha&status=success&per_page=100" |
-            jq -r --arg sha "$sha" --arg repo "$GITHUB_REPOSITORY" '
-              .workflow_runs[] | select(.head_sha == $sha and .head_repository.full_name == $repo
-                and .status == "completed" and .conclusion == "success"
-                and (.event == "workflow_dispatch" or
-                     (.event == "push" and (.head_branch == "main" or (.head_branch | startswith("release/"))))))
-              | .id')
-          for run in $runs; do
-            if gh api --paginate "$repo/actions/runs/$run/jobs?filter=latest&per_page=100" |
-              jq -se '
-                [.[].jobs[]] as $jobs |
-                ["ci-gate", "check-windows-cross", "release", "test (solve)", "test (cli-0)", "test (cli-1)", "test-macos",
-                 "test-windows (cli-0)", "test-windows (cli-1)", "test-windows (cli-2)",
-                 "test-windows (remaining-workspace)", "test-windows (static-release-smoke)",
-                 "cosim-runners (ubuntu-latest)", "cosim-runners (ubuntu-24.04-arm)", "cosim-runners (windows-latest)"]
-                | all(.[]; . as $name | any($jobs[]; .name == $name and .conclusion == "success"))'; then
-              echo "Full Public CI passed for $sha in run $run"
-              exit 0
-            fi
-          done
-          echo "No successful full Public CI run for $sha" >&2
-          exit 1
+          # Each workflow needs one complete run. Never pool jobs across runs.
+          require_run() {
+            local workflow=$1 endpoint=$2 runs run
+            shift 2
+            runs=$(gh api --paginate "$endpoint" |
+              jq -r --arg sha "$sha" --arg repo "$GITHUB_REPOSITORY" --arg workflow "$workflow" '
+                .workflow_runs[] | select(.head_sha == $sha and .head_repository.full_name == $repo
+                  and .status == "completed" and .conclusion == "success")
+                | select(
+                    if $workflow == "public-ci.yml" then
+                      (.event == "push" or .event == "workflow_dispatch") and
+                      (.head_branch == "main" or ((.head_branch // "") | startswith("release/")))
+                    else
+                      .event == "workflow_dispatch" or (.event == "schedule" and .head_branch == "main")
+                    end)
+                | .id')
+            for run in $runs; do
+              if gh api --paginate "$repo/actions/runs/$run/jobs?filter=latest&per_page=100" |
+                jq -se --args '
+                  [.[].jobs[] | select(.conclusion == "success") | .name] as $passed
+                  | ($ARGS.positional - $passed) == []' "$@"; then
+                echo "$workflow passed for $sha in run $run"
+                return 0
+              fi
+            done
+            echo "No complete successful $workflow run for $sha" >&2
+            return 1
+          }
+          require_run public-ci.yml "$repo/actions/workflows/public-ci.yml/runs?head_sha=$sha&status=success&per_page=100" \
+            "ci-gate" "check-windows-cross" "release" "test-macos" \
+            "test (solve-0)" "test (solve-1)" "test (cli-0)" "test (cli-1)" "test (cli-2)" \
+            "test-windows (curated)" "test-windows (static-release-smoke)" \
+            "cosim-runners (ubuntu-latest)" "cosim-runners (ubuntu-24.04-arm)" "cosim-runners (windows-latest)"
+          require_run windows-full.yml "$repo/actions/workflows/windows-full.yml/runs?head_sha=$sha&status=success&per_page=100" \
+            "test-windows (cli-0)" "test-windows (cli-1)" "test-windows (cli-2)" "test-windows (remaining-workspace)"
 
   build:
     needs: preflight

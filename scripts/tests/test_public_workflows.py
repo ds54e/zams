@@ -2,15 +2,25 @@
 import contextlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
+import subprocess
 import tempfile
+import textwrap
 import unittest
 
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 WORKFLOWS = SCRIPTS.parent / ".github/workflows"
+TEST = "cargo test --offline --locked"
+CLI_LEGS = ("cli-0", "cli-1", "cli-2")
+LINUX_LEGS = ("solve-0", "solve-1", *CLI_LEGS)
+FAST_WINDOWS_LEGS = ("curated", "static-release-smoke")
+FULL_WINDOWS_LEGS = (*CLI_LEGS, "remaining-workspace")
 spec = importlib.util.spec_from_file_location("ci_mirror", SCRIPTS / "ci_mirror.py")
 ci_mirror = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ci_mirror)
@@ -39,13 +49,33 @@ def check_names(jobs):
 def cargo_test_commands(script):
     """Join Bash and PowerShell continuations before matching test commands."""
     script = re.sub(r"[\\`]\n\s*", " ", script)
-    return re.findall(r"^ *(?:run: )?(cargo test .*)", script, re.MULTILINE)
+    return [" ".join(cmd.split()) for cmd in re.findall(r"^ *(?:run: )?(cargo test .*)", script, re.MULTILINE)]
 
 
 def leg_commands(job, leg):
     steps = [step for step in re.split(r"^      - ", job, flags=re.MULTILINE)
              if f"if: matrix.leg == '{leg}'\n" in step]
     return cargo_test_commands("\n".join(steps))
+
+
+def auto_targets(crate, directory="tests"):
+    """Cargo discovers name.rs and name/main.rs, excluding opt-in overlays."""
+    root = SCRIPTS.parent / "crates" / crate / directory
+    return {p.stem for p in root.glob("*.rs")} | {p.parent.name for p in root.glob("*/main.rs")}
+
+
+def cli_unit_executables():
+    # --lib --bins builds harnesses for src/lib.rs, src/main.rs and src/bin/*.
+    return 2 + len(auto_targets("zams-cli", "src/bin"))
+
+
+def windows_setup(workflow):
+    """Compare workflow and job env, toolchain, cache and fetch before tests diverge."""
+    header = workflow.split("\njobs:\n")[0]
+    job = workflow_jobs(workflow)["test-windows"].split("      - name: Build static-CRT")[0]
+    env = [m[0] for m in re.finditer(r"^( *)env:.*\n(?:\1  .*\n)*", header + "\n" + job, re.MULTILINE)]
+    setup = job.split("    steps:\n")[1].split("      - name: Test ")[0]
+    return env, setup.replace("        if: matrix.leg != 'static-release-smoke'\n", "")
 
 
 class PublicWorkflows(unittest.TestCase):
@@ -100,10 +130,10 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn("needs: [docs]", ci_text)
         self.assertIn("needs.docs.outputs.run_code != 'false'", ci_text)
         jobs = workflow_jobs(ci_text)
-        self.assertIn("leg: [cli-0, cli-1, cli-2, remaining-workspace, static-release-smoke]", jobs["test-windows"])
-        self.assertIn("leg: [solve, cli-0, cli-1]", jobs["test"])
-        self.assertIn("cargo test --offline --locked -p zams-cli", ci_text)
-        self.assertIn("cargo test --offline --locked --workspace --exclude zams-cli", ci_text)
+        for job, legs in (("test", LINUX_LEGS), ("test-windows", FAST_WINDOWS_LEGS)):
+            self.assertEqual(check_names({job: jobs[job]}), [f"{job} ({leg})" for leg in legs])
+            self.assertIn("fail-fast: false", jobs[job])
+            self.assertNotIn("continue-on-error", jobs[job])
         self.assertIn("-fuse-ld=lld", ci_text)
         self.assertIn("+crt-static", ci_text)
         self.assertIn("ExtractToFile", ci_text)
@@ -116,7 +146,8 @@ class PublicWorkflows(unittest.TestCase):
                       "test-macos, cosim-runners, release]", gate)
         checks = gate.partition('if [[ "$RUN_CODE" == "false" ]]; then')[2]
         fast_path, _, code_path = checks.partition("else")
-        for job, result in (("test-macos", "MAC_RES"), ("check-windows-cross", "WIN_CROSS_RES")):
+        for job, result in (("test-macos", "MAC_RES"), ("check-windows-cross", "WIN_CROSS_RES"),
+                            ("test", "TEST_RES"), ("test-windows", "WIN_RES")):
             self.assertIn(f"{result}: ${{{{ needs.{job}.result }}}}", gate)
             self.assertIn(f'test "${result}" = "skipped"', fast_path)
             self.assertIn(f'test "${result}" = "success"', code_path)
@@ -154,20 +185,79 @@ class PublicWorkflows(unittest.TestCase):
                 cache = body.split(pin)[1].split("\n      - ")[0]
                 self.assertIn("~/.cargo/registry/cache", cache)
                 self.assertIn(target, cache)
-        self.assertNotIn("actions/cache@", (WORKFLOWS / "release.yml").read_text())
+        self.assertNotIn("actions/cache", (WORKFLOWS / "release.yml").read_text())
 
     def test_release_preflight_requires_every_public_ci_job(self):
         jobs = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())
         needs = re.search(r"needs: \[(.+)\]", jobs["ci-gate"])[1].split(", ")
         self.assertCountEqual(needs, set(jobs) - {"ci-gate"})
         release = workflow_jobs((WORKFLOWS / "release.yml").read_text())
-        self.assertNotIn("windows-full.yml", release["preflight"])
-        listed = re.search(r"\$jobs \|\s*\[(.*?)\]\s*\| all\(", release["preflight"], re.DOTALL)
-        self.assertIn('"check-windows-cross"', listed[1])
+        self.assertIn("needs: preflight", release["build"])
+        preflight = release["preflight"].replace("\\\n", " ")
+        calls = [shlex.split(line) for line in preflight.splitlines() if line.strip().startswith("require_run ")]
         # ci-gate already rejects a failed docs or lint job.
-        expected = [name for name in check_names(jobs) if name not in ("docs", "lint")]
-        self.assertGreater(len(expected), 10)
-        self.assertCountEqual(re.findall(r'"([^"]+)"', listed[1]), expected)
+        expected = {
+            "public-ci.yml": [name for name in check_names(jobs) if name not in ("docs", "lint")],
+            "windows-full.yml": check_names(workflow_jobs((WORKFLOWS / "windows-full.yml").read_text())),
+        }
+        self.assertCountEqual([call[1] for call in calls], expected)
+        for _, workflow, endpoint, *checks in calls:
+            self.assertEqual(endpoint, f"$repo/actions/workflows/{workflow}/runs"
+                                       "?head_sha=$sha&status=success&per_page=100")
+            self.assertCountEqual(checks, expected[workflow])
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "preflight requires Bash and jq")
+    def test_release_preflight_checks_the_tag_and_each_run(self):
+        preflight = workflow_jobs((WORKFLOWS / "release.yml").read_text())["preflight"]
+        script = textwrap.dedent(preflight.split("        run: |\n")[1])
+        # Exercise the actual pipeline, including tag resolution, without GitHub access.
+        stub = r'''
+        gh() {
+          case "$*" in
+            "api repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA --jq .sha") echo "$TAG_SHA" ;;
+            *"/workflows/public-ci.yml/runs?head_sha=$TAG_SHA&"*) echo "$PUBLIC_RUNS" ;;
+            *"/workflows/windows-full.yml/runs?head_sha=$TAG_SHA&"*) echo "$FULL_RUNS" ;;
+            *"/runs/1/jobs?filter=latest&"*) echo "$PUBLIC_JOBS" ;;
+            *"/runs/2/jobs?filter=latest&"*) echo "$FULL_JOBS" ;;
+            *) return 1 ;;
+          esac
+        }
+        '''
+        sha = "a" * 40
+        repo = "ds54e/zams"
+        public = dict(id=1, head_sha=sha, head_repository={"full_name": repo}, head_branch="main",
+                      status="completed", conclusion="success", event="push")
+        full = dict(public, id=2, event="schedule")
+
+        def results(workflow, skipped=None):
+            names = check_names(workflow_jobs((WORKFLOWS / workflow).read_text()))
+            return json.dumps({"jobs": [{"name": name, "conclusion": "skipped" if name == skipped else "success"}
+                                        for name in names]})
+
+        def check(success, public_run=public, full_run=full, skip_public=None, skip_full=None):
+            env = dict(os.environ, GITHUB_REPOSITORY=repo, GITHUB_SHA="b" * 40, TAG_SHA=sha,
+                       PUBLIC_RUNS=json.dumps({"workflow_runs": [public_run]}),
+                       FULL_RUNS=json.dumps({"workflow_runs": [full_run]}),
+                       PUBLIC_JOBS=results("public-ci.yml", skip_public),
+                       FULL_JOBS=results("windows-full.yml", skip_full))
+            result = subprocess.run(["bash", "-c", stub + script], env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+
+        check(True)
+        check(True, dict(public, head_branch="release/v1"), dict(full, event="workflow_dispatch"))
+        check(True, public_run=dict(public, event="workflow_dispatch"))
+        check(False, public_run=dict(public, head_branch="topic"))
+        check(False, public_run=dict(public, head_sha="c" * 40))
+        check(False, full_run=dict(full, head_sha="c" * 40))
+        check(False, full_run=dict(full, status="in_progress"))
+        check(False, full_run=dict(full, conclusion="failure"))
+        check(False, full_run=dict(full, head_repository={"full_name": "other/zams"}))
+        for job in ("ci-gate", "check-windows-cross", "test-windows (curated)", "test-windows (static-release-smoke)"):
+            with self.subTest(job=job):
+                check(False, skip_public=job)
+        for leg in FULL_WINDOWS_LEGS:
+            with self.subTest(leg=leg):
+                check(False, skip_full=f"test-windows ({leg})")
 
     def test_windows_full_runs_all_four_legs_without_inputs(self):
         text = (WORKFLOWS / "windows-full.yml").read_text()
@@ -176,55 +266,89 @@ class PublicWorkflows(unittest.TestCase):
         self.assertNotIn("inputs:", text)
         self.assertNotIn("continue-on-error", text)
         jobs = workflow_jobs(text)
-        self.assertEqual(check_names(jobs), [
-            f"test-windows ({leg})" for leg in ("cli-0", "cli-1", "cli-2", "remaining-workspace")
-        ])
+        self.assertEqual(check_names(jobs), [f"test-windows ({leg})" for leg in FULL_WINDOWS_LEGS])
         full = jobs["test-windows"]
         self.assertIn("runs-on: windows-latest", full)
         self.assertIn("fail-fast: false", full)
-        public = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())["test-windows"]
-        # The four test legs share setup, cache keys and target assignments.
-        steps = public.split("    steps:\n")[1].split("      - name: Build static-CRT")[0]
-        self.assertEqual(full.split("    steps:\n")[1],
-                         steps.replace("        if: matrix.leg != 'static-release-smoke'\n", ""))
+        public = (WORKFLOWS / "public-ci.yml").read_text()
+        self.assertIn("runs-on: windows-latest", workflow_jobs(public)["test-windows"])
+        self.assertEqual(windows_setup(text), windows_setup(public))
+
+    def matrix_tests(self, workflow, job, legs):
+        body = workflow_jobs((WORKFLOWS / workflow).read_text())[job]
+        commands = {leg: leg_commands(body, leg) for leg in legs}
+        # Catch unguarded cargo commands and tests assigned to a nonexistent leg.
+        all_commands = cargo_test_commands(body)
+        self.assertCountEqual(all_commands, [cmd for group in commands.values() for cmd in group])
+        if job == "test-windows":
+            threads = " -- --test-threads=4"
+            self.assertEqual(body.count("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }"),
+                             len(all_commands) + 1)  # includes cargo fetch
+            for leg, group in commands.items():
+                for cmd in group:
+                    self.assertTrue(cmd.endswith(threads), cmd)
+                commands[leg] = [cmd.removesuffix(threads) for cmd in group]
+        return commands
+
+    def explicit_targets(self, command, package_flags):
+        targets = re.findall(r" --test ([\w-]+)", command)
+        self.assertTrue(targets, command)
+        # Reject additional selectors, filters or a combined --doc invocation.
+        self.assertEqual(command, f"{TEST} {package_flags}" + "".join(f" --test {t}" for t in targets))
+        return targets
+
+    def test_curated_windows_covers_native_cli_and_osdi(self):
+        commands = self.matrix_tests("public-ci.yml", "test-windows", FAST_WINDOWS_LEGS)
+        osdi, cli = commands["curated"]
+        self.assertEqual(osdi, f"{TEST} -p zams-osdi --lib --tests")
+        targets = self.explicit_targets(cli, "-p zams-cli --lib --bins")
+        self.assertCountEqual(targets, [
+            "v020_cross_os_paths", "v014_pdk_install", "v020_pdk_install_doctor",
+            "v032_finfet_gan_osdi", "cosim", "workflow", "v0440_sim_windows",
+        ])
+        self.assertTrue(set(targets) <= auto_targets("zams-cli"))
+        osdi_executables = 1 + len(auto_targets("zams-osdi"))
+        self.assertLessEqual(osdi_executables + len(targets) + cli_unit_executables(), 24)
+        self.assertEqual(commands["static-release-smoke"], [])
+        windows = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())["test-windows"]
+        smoke = windows.split("if: matrix.leg == 'static-release-smoke'\n")[1]
+        for marker in ("+crt-static", "zams-bench.exe --verify", "SAR code 101", "ExtractToFile"):
+            self.assertIn(marker, smoke)
 
     def test_cli_legs_cover_every_target_once(self):
-        crate = SCRIPTS.parent / "crates/zams-cli"
-        targets = {path.stem for path in (crate / "tests").glob("*.rs")}
-        targets |= {path.parent.name for path in (crate / "tests").glob("*/main.rs")}
-        self.assertGreater(len(targets), 20)
-        for workflow, job, legs, rest in (
-            ("public-ci.yml", "test", ("cli-0", "cli-1"), "solve"),
-            ("public-ci.yml", "test-windows", ("cli-0", "cli-1", "cli-2"), "remaining-workspace"),
-            ("windows-full.yml", "test-windows", ("cli-0", "cli-1", "cli-2"), "remaining-workspace"),
-        ):
-            with self.subTest(workflow=workflow, job=job):
-                body = workflow_jobs((WORKFLOWS / workflow).read_text())[job]
-                selected = []
-                commands_by_leg = []
-                for leg in legs:
-                    commands = leg_commands(body, leg)
-                    commands_by_leg.extend(commands)
-                    self.assertEqual(len(commands), 2 if leg == "cli-0" else 1, leg)
-                    for command in commands:
-                        self.assertIn("--offline --locked -p zams-cli ", command)
-                    if leg == "cli-0":
-                        # Any explicit target disables Cargo's default selection.
-                        self.assertRegex(commands[0], r" --lib\b")
-                        self.assertRegex(commands[0], r" --bins\b")
-                        self.assertRegex(commands[1], r" --doc\b")
-                    args = " ".join(cmd.split(" -- ")[0] for cmd in commands)
-                    self.assertCountEqual(re.findall(r" --(lib|bins|doc)\b", args),
-                                          ["lib", "bins", "doc"] if leg == "cli-0" else [])
-                    leg_targets = re.findall(r"--test ([\w-]+)", args)
-                    self.assertTrue(leg_targets, leg)
-                    selected.extend(leg_targets)
-                self.assertCountEqual(selected, targets)
-                others = leg_commands(body, rest)
-                self.assertEqual(len(others), 1)
-                self.assertEqual(others[0].split(" -- ")[0],
-                                 "cargo test --offline --locked --workspace --exclude zams-cli")
-                self.assertCountEqual(cargo_test_commands(body), commands_by_leg + others)
+        linux = self.matrix_tests("public-ci.yml", "test", LINUX_LEGS)
+        windows = self.matrix_tests("windows-full.yml", "test-windows", FULL_WINDOWS_LEGS)
+        self.assertEqual(windows["remaining-workspace"], [f"{TEST} --workspace --exclude zams-cli"])
+        selected = []
+        for leg in CLI_LEGS:
+            with self.subTest(leg=leg):
+                self.assertEqual(linux[leg], windows[leg])
+                command, *docs = linux[leg]
+                flags = "-p zams-cli"
+                harnesses = 0
+                if leg == "cli-0":
+                    flags += " --lib --bins"
+                    harnesses = cli_unit_executables()
+                self.assertEqual(docs, [f"{TEST} -p zams-cli --doc"] if leg == "cli-0" else [])
+                targets = self.explicit_targets(command, flags)
+                self.assertLessEqual(len(targets) + harnesses, 24)
+                selected.extend(targets)
+        self.assertCountEqual(selected, auto_targets("zams-cli"))
+
+    def test_linux_solver_and_remaining_workspace_cover_every_target_once(self):
+        linux = self.matrix_tests("public-ci.yml", "test", LINUX_LEGS)
+        first, docs = linux["solve-0"]
+        second, others, other_docs = linux["solve-1"]
+        left = self.explicit_targets(first, "-p zams-solve --lib")
+        right = self.explicit_targets(second, "-p zams-solve")
+        self.assertCountEqual(left + right, auto_targets("zams-solve"))
+        self.assertLessEqual(abs(len(left) - len(right)), 1)
+        self.assertLessEqual(len(left) + 1, 24)
+        self.assertLessEqual(len(right), 24)
+        self.assertEqual(docs, f"{TEST} -p zams-solve --doc")
+        workspace = f"{TEST} --workspace --exclude zams-solve --exclude zams-cli"
+        self.assertEqual(others, f"{workspace} --lib --tests")
+        self.assertEqual(other_docs, f"{workspace} --doc")
 
     def test_macos_runs_hb_and_native_bsim4(self):
         jobs = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())

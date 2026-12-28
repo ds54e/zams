@@ -17,6 +17,8 @@ jobs:
     runs-on: windows-latest
     strategy:
       fail-fast: false
+      # LPT using per-target test times from Public CI run 52263903347.
+      # Count the library and both bins toward cli-0's 24 test executables.
       matrix:
         leg: [cli-0, cli-1, cli-2, remaining-workspace]
     steps:
@@ -60,7 +62,6 @@ jobs:
           $pyDir = Get-ChildItem 'C:\hostedtoolcache\windows\Python\3.*\x64' -Directory -ErrorAction SilentlyContinue | Sort-Object { [version]$_.Parent.Name } -Descending | Select-Object -First 1
           if ($pyDir) { $pyDir.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
       - name: Install MSYS2 Icarus Verilog
-        if: matrix.leg != 'remaining-workspace'
         shell: pwsh
         run: |
           & 'C:\msys64\usr\bin\pacman.exe' -S --noconfirm mingw-w64-ucrt-x86_64-iverilog
@@ -83,8 +84,6 @@ jobs:
         run: |
           cargo fetch --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      # LPT using per-target test times from Public CI run 52263903347.
-      # Seed cli-0 with lib, bins and docs. Cap each leg at 24 test executables for MSVC.
       - name: Test zams-cli (cli-0) on Windows x64
         if: matrix.leg == 'cli-0'
         shell: pwsh

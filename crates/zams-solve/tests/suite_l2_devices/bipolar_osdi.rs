@@ -12,12 +12,11 @@ fn default_bipolar_transients() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("bipolar-{}", std::process::id()));
     fs::create_dir_all(&dir)?;
-    let enforce_timing = if std::env::var_os("CI").is_none() {
-        eprintln!("[TIMING_ENFORCED] default_bipolar_transients");
-        true
+    let enforce_timing = std::env::var_os("CI").is_none();
+    let timing_marker = if enforce_timing {
+        "[TIMING_ENFORCED]"
     } else {
-        eprintln!("[TIMING_CI_REPORT] default_bipolar_transients");
-        false
+        "[TIMING_CI_REPORT]"
     };
     for (library, descriptor, pins) in [
         ("vbic_1p3", "vbic13_4t", "out b 0 0"),
@@ -85,6 +84,18 @@ pre_osdi {}/osdi/{library}.osdi
         let mut worst = 0.0_f64;
         while sim.time < stop {
             let (step, _) = sim.step(stop)?;
+            // The nominal 1.6 ns sweep takes 800 steps at 2 ps. Bound retries
+            // and step-size collapse even when CI only reports wall time.
+            assert!(
+                sim.stats.accepted + sim.stats.rejected <= 10_000,
+                "{timing_marker} {library} exceeded step budget elapsed={:?} \
+                 t={} accepted={} rejected={} [{}]",
+                start.elapsed(),
+                sim.time,
+                sim.stats.accepted,
+                sim.stats.rejected,
+                sim.stats.rejection_reasons
+            );
             while let Some(&&(t, v)) = samples.peek() {
                 if t > step.end {
                     break;
@@ -95,11 +106,14 @@ pre_osdi {}/osdi/{library}.osdi
                 samples.next();
             }
             if enforce_timing {
+                let elapsed = start.elapsed();
                 assert!(
-                    start.elapsed().as_secs_f64() < 2.,
-                    "{library} stalled at t={} accepted={} rejected={}",
+                    elapsed.as_secs_f64() < 2.,
+                    "{timing_marker} {library} stalled elapsed={elapsed:?} \
+                     t={} accepted={} rejected={} [{}]",
                     sim.time,
                     sim.stats.accepted,
+                    sim.stats.rejected,
                     sim.stats.rejection_reasons
                 );
             }
@@ -110,7 +124,8 @@ pre_osdi {}/osdi/{library}.osdi
             .map(|p| reference[0].1 - p.1)
             .fold(0., f64::max);
         eprintln!(
-            "{library} {:?}, {swing:.6} V swing, {:.6} mV max error, {} steps, retries [{}]",
+            "{timing_marker} default_bipolar_transients {library} elapsed={:?}, \
+             {swing:.6} V swing, {:.6} mV max error, {} steps, retries [{}]",
             start.elapsed(),
             1e3 * worst,
             sim.stats.accepted,
