@@ -16,7 +16,7 @@ pub struct LoadPullPoint {
 #[derive(Clone, Copy)]
 pub(super) struct Boundary {
     nodes: [Node; 2],
-    kcl: [Node; 2],
+    pub(super) kcl: [Node; 2],
     branch: usize,
     z0: f64,
     pub(super) clamp: bool,

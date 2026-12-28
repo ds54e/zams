@@ -742,43 +742,20 @@ impl Oscillator {
         let e = self
             .system
             .evaluate_grid(&physical, 0., SampleMode::Verify, n, n / 2, None)?;
-        let defect = e.autonomous_defect(self.system.omega);
+        let mut check = Verification::default();
+        let defect = check.measure(&e, self.system.omega, VERIFY_RTOL);
         if defect > 1. {
             return Err(error(format!(
                 "autonomous harmonic truncation at K={} (scaled defect {defect:e})",
                 x.len() - 1
             )));
         }
+        check.warn("autonomous HB");
         Ok(HarmonicBalance {
             frequency_hz: self.system.omega / TAU,
             harmonics: physical,
             fft_size: self.system.n,
         })
-    }
-}
-
-impl Evaluation {
-    pub(super) fn autonomous_defect(&self, omega: f64) -> f64 {
-        // The extra MOS harmonics resolve the cutoff tail. Use the same
-        // peak AC row scale for that tail on both verification paths.
-        let tail = self.scale.len() - 1;
-        if tail <= MAX_HARMONICS + 1 {
-            return scaled_peak(
-                &self.residual,
-                &self.scale,
-                &self.roundoff,
-                omega,
-                VERIFY_RTOL,
-            );
-        }
-        self.residual
-            .iter()
-            .enumerate()
-            .map(|(h, row)| {
-                let scale = &self.scale[if h == 0 { 0 } else { tail }];
-                scaled_block_peak(row, scale, &self.roundoff, h as f64 * omega, VERIFY_RTOL)
-            })
-            .fold(0., f64::max)
     }
 }
 
@@ -935,6 +912,8 @@ impl Circuit {
     /// series has zero probe current and a real positive probe fundamental.
     /// Acceptance requires positive tuned conductance and clamped susceptance slopes and physical
     /// residuals through Nyquist on a coprime 2N+1 grid (relative tolerance 1e-6).
+    /// Check DC separately and compare AC against each row's largest retained AC
+    /// scale. Warn when a retained harmonic exceeds tolerance on its own scale.
     pub fn harmonic_balance_auto(&self, options: AutoHb) -> Result<HarmonicBalance> {
         self.harmonic_balance_auto_counted(options).map(|v| v.0)
     }
@@ -1401,7 +1380,7 @@ mod tests {
         Ok(())
     }
 
-    struct Cubic(Node);
+    struct Cubic(Node, f64, f64);
     impl DeviceEval for Cubic {
         fn nodes(&self) -> &[Node] {
             std::slice::from_ref(&self.0)
@@ -1423,10 +1402,59 @@ mod tests {
         }
         fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
             let v = p.x[0];
-            s.f[0] = -0.0032 * v + 0.002 * v * v * v;
-            s.jf[0] = -0.0032 + 0.006 * v * v;
+            let Self(_, linear, cubic) = *self;
+            s.f[0] = linear * v + cubic * v * v * v;
+            s.jf[0] = linear + 3. * cubic * v * v;
             EvalFlags::default()
         }
+    }
+
+    #[test]
+    fn autonomous_lc_crosses_the_diode_depletion_knee() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let a = b.node("a");
+        b.inductor(a, GROUND, 1e-9);
+        b.capacitor(a, GROUND, 1e-12);
+        b.resistor(a, GROUND, 300.);
+        b.device(Box::new(Cubic(a, -0.01, 0.02)));
+        b.diode_with_capacitance(
+            a,
+            GROUND,
+            1e-18,
+            0.02585,
+            crate::DiodeCapacitance::new(1e-13, 0.8, 0.5, 0.5, 0.)?,
+        );
+        let c = b.build()?;
+        let options = AutoHb {
+            probe: (a, GROUND),
+            frequency_band_hz: (4e9, 6e9),
+            harmonics: 31,
+            initial_amplitude: 0.02,
+        };
+        let low = AutoHb {
+            harmonics: 7,
+            ..options
+        };
+        assert!(truncated(&c.harmonic_balance_auto(low).unwrap_err()));
+        c.set_osdi_workers(1);
+        let orbit = c.harmonic_balance_auto(options)?;
+        // Frequency and positive peak from an 80-period transient.
+        assert!(
+            (orbit.frequency_hz - 4.7705e9).abs() < 1e5,
+            "{}",
+            orbit.frequency_hz
+        );
+        let peak = synthesize(&orbit.harmonics, 4096)
+            .iter()
+            .map(|x| x[a.0])
+            .fold(0., f64::max);
+        assert!((peak - 0.6560).abs() < 1e-4, "{peak}");
+        c.set_osdi_workers(4);
+        assert!(stability::same_orbit(
+            &orbit,
+            &c.harmonic_balance_auto(options)?
+        ));
+        Ok(())
     }
 
     #[test]
@@ -1454,7 +1482,7 @@ mod tests {
             b.inductor(tank, GROUND, 10e-9);
             b.capacitor(tank, GROUND, 9e-12);
             b.resistor(tank, GROUND, 1e3);
-            b.device(Box::new(Cubic(tank)));
+            b.device(Box::new(Cubic(tank, -0.0032, 0.002)));
             let c = b.build()?;
             c.set_osdi_workers(workers);
             let orbit = c.harmonic_balance_auto(AutoHb {
@@ -1493,7 +1521,7 @@ mod tests {
         b.inductor(tank, GROUND, 10e-9);
         b.capacitor(tank, GROUND, 10e-12);
         b.resistor(tank, GROUND, 1e3);
-        b.device(Box::new(Cubic(tank)));
+        b.device(Box::new(Cubic(tank, -0.0032, 0.002)));
         b.named_voltage("vbias", shifted, tank, crate::Source::Dc(3.), Z::default())?;
         b.diode_with_capacitance(
             GROUND,

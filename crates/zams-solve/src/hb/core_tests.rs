@@ -138,6 +138,52 @@ fn open_branch_has_zero_current_at_every_harmonic() -> Result<()> {
 }
 
 #[test]
+fn load_pull_keeps_both_series_branch_currents() -> Result<()> {
+    // The diode forces the Newton path without changing the ideal drive.
+    let c = crate::parse_netlist(
+        "V1 in 0 sin(0 0.1 1g)
+         D1 in 0 dm
+         .model dm D(is=1e-14)
+         L1 in p 1n
+         Hs n 0 Hs 0.1",
+    )?;
+    let [p, n] = ["p", "n"].map(|name| c.node(name).unwrap());
+    let [l, r] = ["l1", "hs"].map(|name| c.branch(name).unwrap().0);
+    // Check the boundary itself before its harmonic wave stamps are installed.
+    let (mut driven, _) = c.driven_hb(1e9, 7, None)?;
+    let open = driven.open_currents();
+    assert!(open.contains(&l) && open.contains(&r));
+    driven.system.load = Some(load_pull::Boundary::new(&c, [p, GROUND], 50.)?);
+    assert_eq!(driven.open_currents(), [r]);
+    driven.system.load = Some(load_pull::Boundary::new(&c, [p, n], 50.)?);
+    assert!(driven.open_currents().is_empty());
+
+    let run = |threads| -> Result<_> {
+        c.set_osdi_workers(threads);
+        let point = c.harmonic_balance_load_pull(1e9, (p, n), 50., &[Z::default(); 7])?;
+        let expected = Z::new(0., -0.05) / Z::new(50.1, TAU);
+        assert_eq!(point.load_current[0], Z::default());
+        for i in [
+            point.load_current[1],
+            point.orbit.harmonics[1][l],
+            point.orbit.harmonics[1][r],
+        ] {
+            assert!((i - expected).abs() < 1e-15, "{i:?}");
+        }
+        Ok(point
+            .orbit
+            .harmonics
+            .into_iter()
+            .flatten()
+            .chain(point.load_current)
+            .map(bits)
+            .collect::<Vec<_>>())
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
 fn charge_knee_alias_budget_excludes_dc_and_other_jacobians() {
     let check = |knee, dc, error| {
         let pair = |v, delta| (Z::new(v, 0.), Z::new(v + delta, 0.));
@@ -254,6 +300,14 @@ fn driven_hb_reltol_controls_threshold_crossing_truncation() -> Result<()> {
     let strict = crate::parse_netlist(&format!("{deck}\n.options reltol=1e-6"))?;
     let err = strict.harmonic_balance(1e6, 31).unwrap_err();
     assert!(err.to_string().contains("exceeds tolerance 1e-6"), "{err}");
+
+    // At K=31 the defect is about 9.807e-6. Even loose absolute tolerances
+    // must not mask it when RELTOL / 10 is just below that value.
+    let tight = crate::parse_netlist(&format!(
+        "{deck}\n.options reltol=9e-5 abstol=1e-5 vntol=1e-3"
+    ))?;
+    let err = tight.harmonic_balance(1e6, 31).unwrap_err();
+    assert!(err.to_string().contains("exceeds tolerance 9e-6"), "{err}");
 
     let loose = crate::parse_netlist(&format!("{deck}\n.options reltol=1e-2"))?;
     let err = loose.harmonic_balance(1e6, 9).unwrap_err();

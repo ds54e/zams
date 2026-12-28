@@ -2024,6 +2024,8 @@ impl HbNewton for DrivenSystem {
                     && terms.next().is_none()
                     && system.dc_drive[row] == 0.
                     && system.drive.iter().all(|b| b[row] == Z::default())
+                    // The load supplies a second current outside the circuit Jacobian.
+                    && !system.load.is_some_and(|load| load.kcl.contains(&super::Node(row)))
                     && !system.waves.iter().flatten().any(|&(i, ..)| i == row)
                 {
                     open.push(col);
@@ -2158,13 +2160,16 @@ impl Verification {
         // retained bins. Measure that error against the same row's AC peak
         // even when it lands in a very weak harmonic. Keep DC independent.
         let (tail, retained) = e.scale.split_last().unwrap();
+        // Check the full private MOS refinement, but don't report its
+        // internal harmonics as if they were part of the requested spectrum.
+        let report_local = retained.len() <= self.local.len();
         let mut peak = 0_f64;
         for (h, block) in e.residual.iter().enumerate() {
             let defect = |scale: &[f64]| {
                 scaled_block_peak(block, scale, &e.roundoff, h as f64 * omega, rtol)
             };
             peak = peak.max(defect(if h == 0 { &retained[0] } else { tail }));
-            if h > 0 && h < retained.len() {
+            if report_local && h > 0 && h < retained.len() {
                 self.local[h] = self.local[h].max(defect(&retained[h]));
             }
         }

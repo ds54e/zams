@@ -411,7 +411,8 @@ impl Circuit {
         let mut grid = PhaseGrid::default();
         let samples = system.phase_samples(x, 0., SampleMode::Newton, n, &mut grid)?;
         let mut e = system.balance_samples(x, 0., n / 2, Some(&mut b), samples, &mut grid)?;
-        if e.autonomous_defect(omega) > 1. {
+        let mut verification = Verification::default();
+        if verification.measure(&e, omega, VERIFY_RTOL) > 1. {
             return Err(error("unresolved autonomous HB orbit residual"));
         }
         let ncheck = 2 * n + 1;
@@ -430,7 +431,7 @@ impl Circuit {
         };
         let samples = system.phase_samples(x, 0., mode, ncheck, &mut grid)?;
         let check = system.balance_samples(x, 0., ncheck / 2, None, samples, &mut grid)?;
-        if check.autonomous_defect(omega) > 1. {
+        if verification.measure(&check, omega, VERIFY_RTOL) > 1. {
             return Err(error(
                 "unresolved autonomous HB orbit residual on coprime grid",
             ));
