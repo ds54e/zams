@@ -275,7 +275,10 @@ fn study_json_keeps_corner_diagnostics_and_written_artifacts() {
                 .unwrap();
             let file = f.0.join(format!("TT.{ext}"));
             assert_eq!(item["corner"].string(), "TT");
-            assert!(file.ends_with(item["path"].string()));
+            assert_eq!(
+                fs::canonicalize(f.0.join(item["path"].string())).unwrap(),
+                fs::canonicalize(&file).unwrap()
+            );
             assert_eq!(
                 item["bytes"].number(),
                 file.metadata().unwrap().len() as f64
