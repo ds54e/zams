@@ -739,11 +739,21 @@ Cload out 0 100f",
 
     #[test]
     fn mos1_multiplier_preserves_width_and_length_sensitivities() -> Result<()> {
+        check_mos1_multiplier(0.5)
+    }
+
+    #[test]
+    fn mos1_multiplier_crosses_from_cutoff_into_saturation() -> Result<()> {
+        // Steps 6 and 7 straddle Vto outside the charge smoothing interval.
+        check_mos1_multiplier(0.125)
+    }
+
+    fn check_mos1_multiplier(vg0: f64) -> Result<()> {
         use crate::checkpoint_sens::{checkpointed_transient_sensitivity_with_mos1, Mos1Instance};
 
-        // In saturation each copy has R*Id = u² and Qd = -Cload*u for
-        // u = Vg - Vto. With RC = h, backward Euler halves the history
-        // weight. Binary fractions keep the accumulated 3:1 ratio exact.
+        // In cutoff or saturation each copy has R*Id = u² and Qd = -Cload*u
+        // for u = max(Vg - Vto, 0). With RC = h, backward Euler halves the
+        // history weight. Binary fractions keep the accumulated 3:1 ratio exact.
         let h = 2_f64.powi(-36);
         let steps = 16;
         let stop = f64::from(steps) * h;
@@ -755,7 +765,7 @@ Cload out 0 100f",
         let cox = 15. * cap / (4. * w * l);
         let c = crate::parse_netlist(&format!(
             "Vdd dd 0 1.5
-Vg in 0 PWL(0 .5 {stop} .75)
+Vg in 0 PWL(0 {vg0} {stop} .75)
 R1 dd out {r}
 mn out in 0 0 nch W={w} L={l} m=3
 .model nch nmos(level=1 vto=.375 kp={kp} cox={cox} is=0 gmin=0)
@@ -770,8 +780,13 @@ Cload out 0 {cap}"
             Simulator::new(c.clone(), cfg, vec![], true)
         };
         let schedule = CheckpointSchedule::new(usize::MAX)?;
+        let mos = c.mos1_instance("mn").unwrap();
+        let mut reference = start(1)?;
+        assert_eq!(mos.overdrive(&reference.x), vg0 - 0.375);
         let full =
-            checkpointed_transient_sensitivity(&mut start(1)?, stop, out, &params, schedule)?;
+            checkpointed_transient_sensitivity(&mut reference, stop, out, &params, schedule)?;
+        let end = mos.overdrive(&reference.x);
+        assert!(end > 0. && full.voltage > end);
         // Keep the assembled m=3 stamp and pass the former copies=1
         // argument to MosPartial. Only the m axis should change.
         let legacy = checkpointed_transient_sensitivity_with_mos1(
@@ -788,11 +803,11 @@ Cload out 0 {cap}"
         }
         assert_eq!(legacy.gradients[2].nominal, 1.);
         assert_eq!(full.gradients[2].nominal, 3.);
-        let u0 = 0.5 - 0.375;
-        let du = 0.25 / f64::from(steps);
-        let expected = (1..=steps).fold(-u0 * u0, |previous, i| {
-            let u = u0 + f64::from(i) * du;
-            (previous + du - u * u) / 2.
+        let dv = (0.75 - vg0) / f64::from(steps);
+        let u = |i| (vg0 + f64::from(i) * dv - 0.375).max(0.);
+        let expected = (1..=steps).fold(-u(0) * u(0), |previous, i| {
+            let du = u(i) - u(i - 1);
+            (previous + du - u(i) * u(i)) / 2.
         });
         assert_eq!(full.gradients[2].derivative.to_bits(), expected.to_bits());
         assert_eq!(
@@ -869,6 +884,7 @@ Cload out 0 {cap}"
     #[test]
     fn nonlinear_tral_anchor_crosses_terminal_windows_at_zero_ulp() -> Result<()> {
         use crate::checkpoint_sens::{AnchorAdjoints, TralTrace};
+        use crate::circuit::workspace_tests::ALLOCATIONS;
 
         let h = 1. / 131072.;
         let stop = 8. * h;
@@ -883,13 +899,13 @@ Cload out 0 {cap}"
         b.record_sens_primitive("r2", 'r', None);
         b.capacitor(out, GROUND, q / 4.);
         b.record_sens_primitive("c1", 'c', None);
-        // Native evaluation stays serial below eight batches of 16 devices.
-        // Split each nonlinear branch across half the batches.
+        // Symmetric offsets distinguish every copy while preserving each branch's total q.
         const COPIES: usize = 64;
-        let qcoef = q / COPIES as f64;
-        let model = [("qcoef".into(), qcoef)];
+        let center = (COPIES - 1) as f64 / 2.;
+        let qcoef = |i: usize| q / COPIES as f64 * (1. + (i as f64 - center) / 2048.);
         for pins in [[out, GROUND], [input, out]] {
-            for _ in 0..COPIES {
+            for i in 0..COPIES {
+                let model = [("qcoef".into(), qcoef(i))];
                 b.add_osdi_instance("quadratic", &model, &[], &[], &pins, 27.)?;
             }
         }
@@ -899,7 +915,7 @@ Cload out 0 {cap}"
                 instance,
                 name: "qcoef".into(),
                 scope: ParamScope::Model,
-                step: qcoef * 1e-5,
+                step: qcoef(instance % COPIES) * 1e-5,
             })
         };
         let params = [
@@ -936,6 +952,8 @@ Cload out 0 {cap}"
         anchors.apply(1, &mut rhs);
         assert_ne!(rhs[out.0], 0.);
         assert_ne!(rhs[input.0], 0.);
+        // The input-to-output branch alone would give equal and opposite entries.
+        assert_ne!(rhs[out.0], -rhs[input.0]);
 
         let mut reference = start(1)?;
         let full = checkpointed_transient_sensitivity(
@@ -947,6 +965,11 @@ Cload out 0 {cap}"
         )?;
         assert!(full.gradients[0].derivative < 0.);
         assert!(full.gradients[1].derivative > 0.);
+        // Sample the final bias at a fresh time to bypass the cached endpoint.
+        // Truncation keeps each copy's charge in instance order before summation.
+        let charges = reference
+            .circuit
+            .truncation_charges(stop + h, &reference.x)?;
         for threads in [1, 4] {
             let mut sim = start(threads)?;
             let run = terminal::solve(&mut sim, stop, out, &params, 2)?;
@@ -958,6 +981,20 @@ Cload out 0 {cap}"
                 .all(|s| s.active_evals > 0 && s.latent_hits > 0));
             assert_bounded(&run, 2);
             assert_same(&run, &full);
+
+            // Only the native sample can start a fresh caller's pool. A four-thread
+            // follow-up batch must allocate after 1T and reuse the pool after 4T.
+            let actual = std::thread::spawn(move || -> Result<_> {
+                let charges = sim.circuit.truncation_charges(stop + h, &sim.x)?;
+                ALLOCATIONS.set(Some(0));
+                crate::linear::parallel_jobs(0..4, 4, |_| Ok(()))?;
+                let warmed = ALLOCATIONS.take().unwrap() == 0;
+                assert_eq!(warmed, threads == 4, "{threads}T native evaluation");
+                Ok(charges)
+            })
+            .join()
+            .unwrap()?;
+            assert!(crate::sparse_lu::same_stamp(&actual, &charges));
         }
         Ok(())
     }
