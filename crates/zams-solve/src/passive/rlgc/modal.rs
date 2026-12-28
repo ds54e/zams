@@ -338,9 +338,9 @@ impl ModalLine {
 
     pub(super) fn stamp(&self, b: &mut CircuitBuilder, ports: &[(Node, Node)]) -> Result<()> {
         let m = self.modes.len();
-        if ports.len() != 2 * m || ports.iter().any(|&(p, n)| !b.valid_port_pair(p, n)) {
+        if !b.valid_line_ports(ports, 2 * m) {
             return Err(error(
-                "expected distinct allocated near and far terminal pairs for each RLGC conductor",
+                "expected allocated near and far terminal pairs for each RLGC conductor",
             ));
         }
         for (turns, model) in &self.modes {
@@ -350,8 +350,10 @@ impl ModalLine {
                 b.vccs(u, GROUND, i, GROUND, -1.);
                 b.vccs(i, GROUND, u, GROUND, -1.);
                 for (&t, &(p, n)) in turns.iter().zip(&ports[start..]) {
-                    b.vccs(p, n, i, GROUND, t);
-                    b.vccs(i, GROUND, p, n, t);
+                    if p != n {
+                        b.vccs(p, n, i, GROUND, t);
+                        b.vccs(i, GROUND, p, n, t);
+                    }
                 }
                 (u, GROUND)
             });

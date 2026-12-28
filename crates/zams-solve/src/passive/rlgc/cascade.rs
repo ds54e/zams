@@ -103,7 +103,7 @@ impl Cascade {
         physical: &Distributed,
     ) -> Result<()> {
         let m = self.flight.modes().len();
-        if ports.len() != 2 * m || ports.iter().any(|&(p, n)| !b.valid_port_pair(p, n)) {
+        if !b.valid_line_ports(ports, 2 * m) {
             return Err(error("invalid nonmodal RLGC ports"));
         }
         let nodes = |b: &mut CircuitBuilder| {

@@ -304,7 +304,7 @@ pub(super) struct FrozenMatrix {
     tail_index: std::sync::OnceLock<Option<TailIndex>>,
     channels: std::sync::Arc<[Channel]>,
     channel_slots: Vec<Vec<usize>>,
-    dc_chords: Vec<usize>,
+    dc_chords: Vec<(usize, f64)>,
     line_delays: Vec<DelayStamp>,
 }
 
@@ -403,14 +403,23 @@ impl FrozenMatrix {
             }
         }
         let mut dc_chords = Vec::new();
-        for &Node(i) in &circuit.core.dc_chords {
+        // At zero frequency the two wave rows on a chord both reduce to
+        // -Z0 (I1 + I2) = 0 once the tree enforces V1 = V2. Dropping the
+        // first -Z0 diagonal pins both currents, independently of Z0.
+        let core = &circuit.core;
+        let inductors = core.dc_chords.iter().map(|&i| (i, -1.));
+        let lines = core
+            .tlines
+            .iter()
+            .filter(|line| line.dc_chord)
+            .map(|line| (line.currents[0], 0.));
+        for (Node(i), diagonal) in inductors.chain(lines) {
             let range = pattern.col_ptr[i]..pattern.col_ptr[i + 1];
-            dc_chords.push(
-                range.start
-                    + pattern.row_idx[range]
-                        .binary_search(&i)
-                        .map_err(|_| error("missing DC inductor slot"))?,
-            );
+            let slot = range.start
+                + pattern.row_idx[range]
+                    .binary_search(&i)
+                    .map_err(|_| error("missing DC chord slot"))?;
+            dc_chords.push((slot, diagonal));
         }
         let mut channel_slots = Vec::new();
         for channel in circuit.channels.iter() {
@@ -609,8 +618,8 @@ impl FrozenMatrix {
             *v = Z::new(g, (c * hz) * std::f64::consts::TAU);
         }
         if hz == 0. {
-            for &k in &self.dc_chords {
-                values[k].re = -1.;
+            for &(k, diagonal) in &self.dc_chords {
+                values[k].re = diagonal;
             }
         }
         for delay in &self.line_delays {
@@ -4434,8 +4443,8 @@ mod tests {
                     delay.apply(hz, &mut lane.values);
                 }
                 if hz == 0. {
-                    for &k in &matrix.dc_chords {
-                        lane.values[k].re = -1.;
+                    for &(k, diagonal) in &matrix.dc_chords {
+                        lane.values[k].re = diagonal;
                     }
                 }
                 lane.scattering.clear();

@@ -27,6 +27,9 @@ pub(super) struct Line {
     pub spec: Tline,
     pub copies: f64,
     internal: bool,
+    pub(super) dc_chord: bool,
+    // Representative differential voltage of this line's DC component.
+    dc_port: Port,
     pub currents: [Node; 2],
 }
 
@@ -73,7 +76,13 @@ impl CircuitBuilder {
         Ok(())
     }
 
+    // A shorted end has zero differential voltage at any common potential.
+    pub(crate) fn valid_line_ports(&self, ports: &[(Node, Node)], count: usize) -> bool {
+        ports.len() == count && ports.iter().all(|&(p, n)| self.allocated_terminals(p, n))
+    }
+
     /// Connect a differential lossless line and return its two port-current unknowns.
+    /// A line completing a loop of ideal throughs carries zero current at DC.
     pub fn tline(&mut self, spec: Tline) -> Result<[Node; 2]> {
         self.tline_with_copies(spec, 1.)
     }
@@ -98,36 +107,96 @@ impl CircuitBuilder {
                 "TLINE-TD propagation delay must be finite and positive [TD={td:e}]"
             )));
         }
-        if [p1, n1, p2, n2]
-            .iter()
-            .any(|p| *p != GROUND && p.0 >= self.init.len())
-        {
+        let ports = [(p1, n1), (p2, n2)];
+        if !self.valid_line_ports(&ports, 2) {
             return Err(error("unallocated Tline terminal"));
         }
         let currents = [self.branch(), self.branch()];
-        for ((p, n), i) in [(p1, n1), (p2, n2)].into_iter().zip(currents) {
+        for ((p, n), i) in ports.into_iter().zip(currents) {
             self.stamp_vccs(p, n, i, GROUND, 1.);
         }
+        let (dc_port, dc_chord) = Line::dc_link(&mut self.tlines, ports);
         self.tlines.push(Line {
             spec,
             copies,
             currents,
             internal: false,
+            dc_port,
+            dc_chord,
         });
         Ok(currents)
     }
 }
 
+type Port = (Node, Node);
 type Term = (Node, Node, f64);
 
 impl Line {
-    fn ports(&self) -> [(Node, Node); 2] {
+    fn ports(&self) -> [Port; 2] {
         [(self.spec.p1, self.spec.n1), (self.spec.p2, self.spec.n2)]
     }
+
+    // Only earlier lines participate, preserving source-loop diagnostics.
+    // A component represents V(p) - V(n), including its reverse polarity.
+    fn dc_link(lines: &mut [Line], ports: [Port; 2]) -> (Port, bool) {
+        const ZERO: Port = (GROUND, GROUND);
+        let reverse = |(p, n)| (n, p);
+        let lookup = |(p, n)| {
+            if p == n {
+                return Some(ZERO);
+            }
+            // New terminals, including internal modal nodes, cannot occur
+            // on a line allocated before them.
+            let last = lines.last()?.currents[0];
+            if (p != GROUND && p >= last) || (n != GROUND && n >= last) {
+                return None;
+            }
+            lines.iter().rev().find_map(|line| {
+                let ends = line.ports();
+                if ends.contains(&(p, n)) {
+                    Some(line.dc_port)
+                } else if ends.contains(&(n, p)) {
+                    Some(reverse(line.dc_port))
+                } else {
+                    None
+                }
+            })
+        };
+        let (a, b) = match ports.map(lookup) {
+            [None, None] if ports[0] == reverse(ports[1]) => return (ZERO, false),
+            [None, None] => return (ports[0], ports[0] == ports[1]),
+            [Some(port), None] | [None, Some(port)] => return (port, false),
+            [Some(a), Some(b)] => (a, b),
+        };
+        if a == b {
+            return (a, true);
+        }
+        // Merge existing components. V = -V independently forces V = 0.
+        let (from, to) = if b == ZERO || a == reverse(b) {
+            (a, ZERO)
+        } else {
+            (b, a)
+        };
+        for line in lines {
+            if line.dc_port == from {
+                line.dc_port = to;
+            } else if line.dc_port == reverse(from) {
+                line.dc_port = reverse(to);
+            }
+        }
+        (to, false)
+    }
+
     // The DC limit is an ideal differential through, even at nonzero DC current.
     pub fn dc_terms(&self) -> [Term; 6] {
         let [a, b] = self.currents;
-        let [(p, n), (q, m)] = self.ports();
+        // A chord's voltage equation already follows from the tree.
+        // Substitute I1 = 0 for that row and retain I1 + I2 = 0.
+        let [(p, n), (q, m)] = if self.dc_chord {
+            [(a, GROUND), (GROUND, GROUND)]
+        } else {
+            self.ports()
+        };
         [
             (a, p, 1.),
             (a, n, -1.),

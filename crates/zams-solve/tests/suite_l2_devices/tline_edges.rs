@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
-use zams_solve::{linear::Backend, parse_netlist, Complex64, Result};
+use zams_solve::{
+    linear::Backend, parse_netlist, Complex64, Config, ConstraintAnalysis, Result, Simulator,
+};
 
 #[test]
 fn reverse_drive_with_mismatched_load_at_quarter_wave_intervals() -> Result<()> {
@@ -31,6 +33,97 @@ fn reverse_drive_with_mismatched_load_at_quarter_wave_intervals() -> Result<()> 
         let drive = Complex64::new(if k % 2 == 0 { 2. / 3. } else { 1. / 3. }, 0.);
         assert!((x[far] - load).abs() < 1e-12, "at {hz} Hz");
         assert!((x[near] - drive).abs() < 1e-12, "at {hz} Hz");
+    }
+    Ok(())
+}
+
+#[test]
+fn branch_line_hybrid_has_a_dc_tree_and_four_quarter_wave_arms() -> Result<()> {
+    let c = parse_netlist(
+        "V1 s 0 DC 2 AC 2
+Rs s p1 50
+R2 p2 0 50
+R3 p3 0 50
+R4 p4 0 50
+T1 p1 0 p2 0 Z0=35.35533906 TD=250p
+T2 p2 0 p3 0 Z0=50 TD=250p
+T3 p4 0 p3 0 Z0=35.35533906 TD=250p
+T4 p1 0 p4 0 Z0=50 TD=250p",
+    )?;
+    let ports = ["p1", "p2", "p3", "p4"].map(|p| c.node(p).unwrap().0);
+    let chord = c.branch("t4").unwrap().0;
+    let x = c.dc(0., &Backend::Auto)?;
+    assert!(c
+        .ideal_constraint_conflict(0., ConstraintAnalysis::Dc)
+        .is_none());
+    for i in ports {
+        assert!((x[i] - 0.5).abs() < 1e-12);
+    }
+    for (name, amps) in [("t1", 0.03), ("t2", 0.02), ("t3", -0.01), ("t4", 0.)] {
+        assert!((x[c.branch(name).unwrap().0] - amps).abs() < 1e-12);
+    }
+
+    let grid: Vec<_> = (0..=32).map(|i| f64::from(i) * 1e9 / 32.).collect();
+    let sweep = |workers| c.map_ac_frequencies(&grid, None, workers, &Backend::Auto, |p| p.x);
+    let serial = sweep(1)?;
+    let parallel = sweep(4)?;
+    let bits = |z: &Complex64| [z.re.to_bits(), z.im.to_bits()];
+    assert!(serial
+        .iter()
+        .flatten()
+        .map(bits)
+        .eq(parallel.iter().flatten().map(bits)));
+    assert!(serial[0][chord].abs() < 1e-12);
+    let k = std::f64::consts::FRAC_1_SQRT_2;
+    for (i, (re, im)) in ports
+        .into_iter()
+        .zip([(1., 0.), (0., -k), (-k, 0.), (0., 0.)])
+    {
+        assert!((serial[0][i] - Complex64::new(0.5, 0.)).abs() < 1e-12);
+        assert!((serial[32][i] - Complex64::new(re, im)).abs() < 1e-9);
+    }
+    Ok(())
+}
+
+#[test]
+fn parallel_lines_release_the_dc_current_constraint_in_transient() -> Result<()> {
+    let c = parse_netlist(
+        "V1 s 0 PWL(0 1 1n 1 2n 2)
+Rs s a 25
+T1 a 0 b 0 Z0=50 TD=1n
+T2 b 0 a 0 Z0=50 TD=1n
+Rl b 0 25",
+    )?;
+    let b = c.node("b").unwrap();
+    let i = c.branch("t2").unwrap().0;
+    let mut sim = Simulator::new(c, Config::default(), vec![], true)?;
+    assert!(sim.x[i].abs() < 1e-12);
+    // Two 50 ohm lines in parallel match the 25 ohm terminations.
+    sim.advance(2.5e-9)?;
+    assert!((sim.voltage(b) - 0.75).abs() < 1e-10);
+    assert!((sim.x[i] + 0.005).abs() < 1e-10);
+    Ok(())
+}
+
+#[test]
+fn differential_dc_loops_respect_port_polarity() -> Result<()> {
+    // Reversing both ends duplicates the law. Reversing just one end
+    // independently constrains both differential voltages to zero.
+    for (extra, voltage) in [("", 0.5), ("T3 a n m b Z0=50 TD=1n", 0.)] {
+        let c = parse_netlist(&format!(
+            "V1 s 0 2
+Vn n 0 1
+Vm m 0 -2
+Rs s a 50
+Rl b m 50
+T1 a n b m Z0=50 TD=1n
+T2 n a m b Z0=75 TD=2n
+{extra}"
+        ))?;
+        let x = c.dc(0., &Backend::Auto)?;
+        assert!((x[c.node("a").unwrap().0] - 1. - voltage).abs() < 1e-12);
+        assert!((x[c.node("b").unwrap().0] + 2. - voltage).abs() < 1e-12);
+        assert!(x[c.branch("t2").unwrap().0].abs() < 1e-12);
     }
     Ok(())
 }

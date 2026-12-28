@@ -706,8 +706,9 @@ pub enum RlgcModel {
 }
 
 impl RlgcModel {
-    /// Connect near-end ports followed by far-end ports. An ideal line returns
-    /// its two MNA branch currents for SPICE branch probes.
+    /// Connect near-end ports followed by far-end ports. Equal terminals
+    /// short that port. An ideal line returns its two MNA branch currents
+    /// for SPICE branch probes.
     pub fn stamp(
         &self,
         b: &mut CircuitBuilder,
@@ -739,8 +740,28 @@ impl RlgcModel {
                         return Ok(None);
                     }
                 }
-                let ports: Vec<_> = ports.iter().map(|&(p, n)| (p, n, *z0)).collect();
-                b.passive_nport(&ports, model.clone())?;
+                if !b.valid_line_ports(ports, model.ports())
+                    || !z0.is_finite()
+                    || *z0 <= 0.
+                    || !z0.recip().is_finite()
+                {
+                    return Err(error("invalid RLGC ports or reference impedance"));
+                }
+                let inv_root = z0.sqrt().recip();
+                let waves = ports
+                    .iter()
+                    .map(|&(p, n)| {
+                        // A short keeps the wave equation a + b = 0, with
+                        // no voltage sensing or net current at the tied node.
+                        let (p, n) = if p == n {
+                            (crate::GROUND, crate::GROUND)
+                        } else {
+                            (p, n)
+                        };
+                        b.scattering_port(p, n, *z0, 2. * inv_root, inv_root)
+                    })
+                    .collect();
+                b.add_channel(waves, 1., model.clone());
                 Ok(None)
             }
         }
