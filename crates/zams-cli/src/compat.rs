@@ -317,8 +317,14 @@ impl ControlChecks {
             }
         }
 
-        let mut setting = |key: &str, reason: String| {
-            let Some(origin) = deck.option_origins.get(key) else {
+        let mut flags = BTreeMap::new();
+        let mut result = deck.noise_config(circuit, &flags, stop);
+        if result.is_ok() {
+            return unlocated;
+        }
+
+        let mut record = |origin: Option<&SourceLine>, reason: String| {
+            let Some(origin) = origin else {
                 if unlocated.is_ok() {
                     unlocated = Err(reason.into());
                 }
@@ -326,15 +332,45 @@ impl ControlChecks {
             };
             issues
                 .entry((origin.file.clone(), origin.line))
-                .or_insert_with(|| noise_setting_message(deck, origin, &reason));
+                .or_insert_with(|| noise_message(deck, origin, &reason));
         };
-        // Run both stages of noise_config even when settings fail. Device
-        // validation only needs to know whether a bandwidth was requested.
-        let flags = BTreeMap::new();
-        let config = match deck.transient_noise_settings(&flags, stop) {
-            Ok(config) => config,
-            Err(e) => {
-                let reason = e.to_string();
+
+        // Both batch and single-analysis checks borrow the point. Recover only
+        // in the noise validator, leaving the circuit and its probes intact.
+        let mut retry = noise_inputs(deck)?;
+        let has_fmax = deck.options.contains_key("trannoise_fmax");
+        let mut duration = stop;
+        while let Err(e) = result {
+            let reason = e.to_string();
+            // Diode and native errors can name the bound device without a path.
+            let origin = diagnostic_origin(&reason).or_else(|| {
+                let (name, _) = reason.split_once(": ")?;
+                retry
+                    .elements()
+                    .iter()
+                    .find(|e| e.name == name)?
+                    .location
+                    .clone()
+            });
+            if let Some(origin) = origin {
+                record(Some(&origin), reason);
+                // One source card can expand into several bound devices.
+                let before = retry.extra.len();
+                retry
+                    .extra
+                    .retain(|(_, site)| site.as_ref() != Some(&origin));
+                let names: Vec<_> = retry
+                    .elements()
+                    .iter()
+                    .filter(|e| e.location.as_ref() == Some(&origin))
+                    .map(|e| e.name.as_str())
+                    .collect();
+                if !names.is_empty() {
+                    retry.base = retry.without_elements(&names);
+                } else if before == retry.extra.len() {
+                    break;
+                }
+            } else {
                 // A rejected value can itself spell another option's name.
                 let cause = reason
                     .split_once(':')
@@ -344,45 +380,100 @@ impl ControlChecks {
                         .is_some_and(|name| cause.contains(name))
                 });
                 let failed = key.unwrap_or(first);
-                setting(failed, reason);
-                for (key, value) in &deck.options {
-                    if deck.option_origins.get(key) == deck.option_origins.get(failed) {
-                        continue;
-                    }
-                    if let Some(reason) = other_noise_error(deck, stop, key, value) {
-                        setting(key, reason);
-                    }
+                record(deck.option_origins.get(failed), reason);
+                // Removing invalid flicker selects the white-noise default.
+                if retry.options.remove(failed).is_none() {
+                    break;
                 }
-                zams_solve::Config {
-                    noise_fmax: deck.options.contains_key("trannoise_fmax").then_some(1.),
-                    ..Default::default()
+                // Validate other settings against the simulator's own limits
+                // without attributing a missing bandwidth to a valid card.
+                if !retry.options.contains_key("trannoise_fmax") {
+                    flags.insert("--noise-fmax".into(), "1".into());
+                    duration = stop.min(1.);
                 }
             }
-        };
-        if let Err(e) = deck.validate_noise_config(circuit, &config, &flags) {
-            let reason = e.to_string();
-            // Diode and native errors can name the bound device without a path.
-            let origin = diagnostic_origin(&reason).or_else(|| {
-                let (name, _) = reason.split_once(": ")?;
-                deck.elements()
-                    .iter()
-                    .find(|e| e.name == name)?
-                    .location
-                    .clone()
-            });
-            if let Some(origin) = origin {
-                issues.entry((origin.file, origin.line)).or_insert(reason);
-            } else if reason.starts_with("--noise-flicker:") {
-                setting("trannoise_flicker", reason);
+            result = if has_fmax {
+                retry.noise_config(circuit, &flags, duration)
             } else {
-                setting(first, reason);
-            }
+                retry.transient_noise_settings(&flags, duration)
+            };
         }
         unlocated
     }
 }
 
-fn noise_setting_message(deck: &deck::LoadedDeck, origin: &SourceLine, reason: &str) -> String {
+// A built-in MOS can fail DeckPlan::validate_models before either planner
+// reaches ControlChecks. Check the transient points independently in that case.
+fn model_noise_issues(
+    path: &Path,
+    flags: &BTreeMap<String, String>,
+) -> Result<BTreeMap<IncludeSite, String>> {
+    let (cards, network) = deck::load_inputs(path, flags, false, Some("tran"))?;
+    let plan = deck::DeckPlan::new(&cards, flags, network)?;
+    let checks = ControlChecks {
+        program: None,
+        monitors: BTreeMap::new(),
+        noise: NoiseIssues::default(),
+    };
+    for i in 0..plan.template.point_count() {
+        let point = plan.point(i, &plan.models)?;
+        if point.tran.is_some() && point.options.contains_key("trannoise_fmax") {
+            checks.check(&point, &point.circuit()?)?;
+        }
+    }
+    Ok(checks.noise.take())
+}
+
+// Copy just the bound inputs read by noise_config after a failure. The
+// behavioral resistors and Spectre MOS1 instances live outside SpiceDeck.
+fn noise_inputs(deck: &deck::LoadedDeck) -> Result<deck::LoadedDeck> {
+    use crate::devices::{BehaviorKind, Extra, SpectreMos1};
+    let mut retry = deck::DeckPlan::new(&Default::default(), &BTreeMap::new(), None)?
+        .point(0, &Default::default())?;
+    retry.base = deck.base.clone();
+    retry.osdi_libraries.clone_from(&deck.osdi_libraries);
+    retry.rf.resistor_noise.clone_from(&deck.rf.resistor_noise);
+    retry.typed.clone_from(&deck.typed);
+    for (device, origin) in &deck.extra {
+        let copy = match device {
+            Extra::Mos1(pins, mos, name, model) => Extra::Mos1(
+                pins.clone(),
+                Box::new(SpectreMos1 {
+                    model: mos.model.clone(),
+                    junctions: mos.junctions,
+                }),
+                name.clone(),
+                model.clone(),
+            ),
+            Extra::Behavior {
+                name,
+                p,
+                n,
+                expr,
+                td,
+                kind: BehaviorKind::Resistance { noise, kelvin },
+            } => Extra::Behavior {
+                name: name.clone(),
+                p: p.clone(),
+                n: n.clone(),
+                expr: expr.clone(),
+                td: *td,
+                kind: BehaviorKind::Resistance {
+                    noise: *noise,
+                    kelvin: *kelvin,
+                },
+            },
+            _ => continue,
+        };
+        retry.extra.push((copy, origin.clone()));
+    }
+    Ok(retry)
+}
+
+fn noise_message(deck: &deck::LoadedDeck, origin: &SourceLine, reason: &str) -> String {
+    let reason = reason
+        .strip_prefix(&format!("{origin}: "))
+        .unwrap_or(reason);
     if deck.coordinates.is_empty() {
         return format!("{origin}: {reason}");
     }
@@ -393,37 +484,6 @@ fn noise_setting_message(deck: &deck::LoadedDeck, origin: &SourceLine, reason: &
         .collect::<Vec<_>>()
         .join(", ");
     format!("{origin}: {reason} (sweep point {point})")
-}
-
-// Only for diagnostics after transient_noise_settings has rejected the point.
-// Seed and scale parsing precede the fmax bounds, but a negative scale is checked last.
-fn other_noise_error(deck: &deck::LoadedDeck, stop: f64, key: &str, value: &str) -> Option<String> {
-    match key {
-        "trannoise_seed" => crate::integer::<u64>(value)
-            .err()
-            .map(|e| format!("--noise-seed: {e}")),
-        "trannoise_scale" => match crate::expr::scalar(value) {
-            Err(e) => Some(format!("--noise-scale: {e}")),
-            Ok(x) if x < 0. => Some("noise scale must be nonnegative".into()),
-            _ => None,
-        },
-        "trannoise_fmax" => {
-            // A missing tmax or an unparseable fmax is already the first error.
-            let hz = if value.eq_ignore_ascii_case("auto") {
-                0.25 / deck.tran_max_step()?
-            } else {
-                crate::expr::scalar(value).ok()?
-            };
-            if !hz.is_finite() || hz <= 0. || !(0.5 / hz).is_finite() {
-                Some("noise fmax must define a finite positive cell width".into())
-            } else if hz * stop > 5_000_000. {
-                Some("transient noise exceeds the limit of 1e7 cells (2*fmax*tstop)".into())
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
 }
 
 // A scripted HSPICE sweep can bind its control vectors only after the
@@ -1157,18 +1217,37 @@ fn run_with_output(args: &[String], mut out: impl Write) -> Result<ExitCode> {
         .as_ref()
         .err()
         .and_then(|e| e.downcast_ref::<crate::touchstone::NonPassive>());
+    let mut noise = noise.take();
     if let Err(e) = &result {
         if e.is::<crate::outcome::CodedError>() {
             crate::outcome::report().record_error(e.as_ref());
         }
-        let issue = failure(&path, &e.to_string());
+        let reason = e.to_string();
+        let mut issue = failure(&path, &reason);
+        if matches!(
+            flags.get("--analysis").map(String::as_str),
+            None | Some("tran" | "trannoise")
+        ) && e.is::<crate::outcome::CliError>()
+            && reason.contains("noise")
+        {
+            if let Ok(mut recovered) = model_noise_issues(&path, &flags) {
+                // Only merge a replay that reproduces the original refusal.
+                let site = (issue.origin.file.clone(), issue.origin.line);
+                if let Some(detail) = recovered.remove(&site).filter(|s| s.starts_with(&reason)) {
+                    issue.issue = Some(detail);
+                    for (site, message) in recovered {
+                        noise.entry(site).or_insert(message);
+                    }
+                }
+            }
+        }
         if let Some(entry) = entries
             .iter_mut()
             .find(|entry| entry.origin == issue.origin)
         {
             // Keep the logical card and any independent dialect warning.
             match &mut entry.issue {
-                Some(first) if first != &e.to_string() => first.push_str(&format!("\n  {e}")),
+                Some(first) if first != &reason => first.push_str(&format!("\n  {reason}")),
                 Some(_) => (),
                 None => entry.issue = issue.issue,
             }
@@ -1176,7 +1255,6 @@ fn run_with_output(args: &[String], mut out: impl Write) -> Result<ExitCode> {
             entries.push(issue);
         }
     }
-    let mut noise = noise.take();
     if !noise.is_empty() {
         for entry in &mut entries {
             if let Some(reason) = noise.remove(&(entry.origin.file.clone(), entry.origin.line)) {
@@ -1471,7 +1549,7 @@ X1 out cell
                 assert!(text.contains(expected), "{text}");
             }
             assert!(
-                text.ends_with("4 unsupported, 0 silent ignores\n"),
+                text.ends_with("\n4 unsupported, 0 silent ignores\n"),
                 "{text}"
             );
         }
@@ -1483,6 +1561,8 @@ X1 out cell
         let cards = ".trannoise fmax=0\n.options trannoise_scale=-1";
         let fmax = "finite positive cell width";
         let scale = "noise scale must be nonnegative";
+        let resistor = "requires explicit flicker noise selection";
+        let flicker = "flicker requires yes or no";
         for args in [
             &[][..],
             &["--analysis", "tran"],
@@ -1492,13 +1572,44 @@ X1 out cell
             check_tail(
                 &format!(".model rm r(kf=1e-14)\n{cards}\nR2 out 0 rm 1k"),
                 args,
-                &[fmax, scale, "requires explicit flicker noise selection"],
+                &[fmax, scale, resistor],
+            )?;
+            check_tail(
+                ".model rm r(kf=1e-14)\n.trannoise fmax=1g\nR2 out 0 rm 1k\nR3 out 0 rm 1k",
+                args,
+                &[resistor, resistor],
+            )?;
+            check_tail(
+                ".model dm d(kf=1e-24)\n.trannoise fmax=1g\n\
+                 .options trannoise_flicker=maybe\nD1 out 0 dm",
+                args,
+                &[flicker, "noise.sp:8: d1: non-white 1/f diode"],
+            )?;
+            check_tail(
+                ".op\n.model mon nmos(level=1)\n.trannoise fmax=1g flicker=yes\n\
+                 M1 out out 0 0 mon\nM2 out out 0 0 mon",
+                args,
+                &["m1: built-in level-1 MOS", "m2: built-in level-1 MOS"],
             )?;
         }
         check_tail(
+            ".step param k list 0 1 2\n.model rm r(kf={k*1e-14})\n.model dm d(kf={k*1e-24})\n\
+             .trannoise fmax=1g\nR2 out 0 rm r='1k+abs(v(out))'\nD1 out 0 dm",
+            &[],
+            &[
+                "explicit flicker noise selection (sweep point k=1)",
+                "explicit flicker selection (sweep point k=1)",
+            ],
+        )?;
+        check_tail(
+            ".options trannoise_seed=-1\n.options trannoise_scale=-1",
+            &[],
+            &["--noise-seed", scale],
+        )?;
+        check_tail(
             &format!("{cards}\n.options trannoise_seed=-1\n.options trannoise_flicker=maybe"),
             &[],
-            &[fmax, scale, "--noise-seed", "flicker requires yes or no"],
+            &[fmax, scale, "--noise-seed", flicker],
         )?;
         check_tail(
             &format!(".model dm d(kf=1e-24)\n{cards}\nD1 out 0 dm"),
