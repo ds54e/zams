@@ -1884,6 +1884,10 @@ impl CircuitBuilder {
             .filter(|&&n| n >= first)
             .count();
         self.init.resize(self.init.len() + count, 0.);
+        // A nonlinear V(...) contribution is a controlled voltage source.
+        // As with a built-in controlled source, the terminal-current probe
+        // cannot interpret its KVL residual as a current.
+        self.controlled_sources += usize::from(arena.has_nonlinear_voltage_contribution());
         self.libraries.recipes.push((recipe, report.clone()));
         let index = self.arenas.len();
         self.arenas.push(arena);
@@ -2060,7 +2064,7 @@ impl Circuit {
         {
             return Err(error("unknown device noise capability"));
         }
-        if let Some(native) = &self.workspace.lock().unwrap().native {
+        if let Some(native) = &mut self.workspace.lock().unwrap().native {
             for ((recipe, _), arena) in self
                 .core
                 .recipes
@@ -2077,6 +2081,10 @@ impl Circuit {
                         .map_err(native_error)?;
                 }
             }
+            // A new held current is projected against the last accepted Q.
+            // An affine Q can conflict with the native law on a clamped pin.
+            // Bind this on declaration so a mid-cell restart gets it too.
+            native.clocked_charge = self.core.native_storage.contains(&true);
         }
         Ok(())
     }
@@ -6373,6 +6381,8 @@ type LimiterBiases = Arc<[(usize, Arc<[f64]>)]>;
 pub(crate) struct TralImage {
     anchors_image: crate::tral::TralImage,
     pub(super) limiter_biases: LimiterBiases,
+    // Derived from the validated noise configuration, never serialized.
+    clocked_charge: bool,
 }
 
 impl From<TralImage> for crate::tral::TralImage {
@@ -6505,9 +6515,13 @@ impl TralImage {
         };
         let mut anchors_image = crate::tral::TralImage::unpack(circuit, r.0)?;
         anchors_image.cooldown_until = cooldown;
+        // A portable checkpoint is validated before its new workspace exists.
+        // Carry the endpoint policy with the anchors across that first trial.
+        let w = circuit.workspace.lock().unwrap();
         Ok(Self {
             anchors_image,
             limiter_biases,
+            clocked_charge: w.native.as_ref().is_some_and(|n| n.clocked_charge),
         })
     }
 }
@@ -6570,6 +6584,7 @@ impl Circuit {
                 cooldown_until,
             },
             limiter_biases,
+            clocked_charge: native.clocked_charge,
         }
         .into())
     }
@@ -9316,6 +9331,7 @@ pub(super) struct Native {
     locked_trial: Option<Arc<LockedTrial>>,
     // Set by the first reduced stamp and retained for expanded samples.
     tral_reduced_newton: bool,
+    clocked_charge: bool,
     calibrated_k: Option<u64>,
     tral_direct_tangent: bool,
     baseline: Baseline,
@@ -9708,6 +9724,7 @@ impl Native {
             trial: None,
             locked_trial: None,
             tral_reduced_newton: false,
+            clocked_charge: false,
             calibrated_k: None,
             tral_direct_tangent: false,
             baseline: Baseline::default(),
@@ -9851,6 +9868,7 @@ impl Native {
         // counters only when devices can take different TRAL paths.
         self.arena_stats
             .resize(self.devices.len(), TralArenaStats::default());
+        self.clocked_charge |= image.is_some_and(|s| s.clocked_charge);
         let step = image.map_or(1, |s| s.step + 1);
         self.calibrated_k = None;
         let cooldown = image.and_then(|s| s.cooldown_until.as_deref());
@@ -10314,6 +10332,7 @@ impl Native {
                 cooldown_until: image.and_then(|image| image.anchors_image.cooldown_until),
             },
             limiter_biases,
+            clocked_charge: self.clocked_charge,
         })
     }
 
@@ -10596,7 +10615,7 @@ impl Native {
         let current = same
             && verified == Some(arenas.generation)
             && !self.limited
-            && !(self.certify() && self.sample_affine);
+            && !((self.certify() || self.clocked_charge) && self.sample_affine);
         if !current {
             // An unverified residual cannot become a hit in eval_stamp. Replay
             // its inputs so rechecking a stateful device advances it only once.
@@ -11140,13 +11159,16 @@ impl Native {
         // Reduced balance refreshes displaced affine hits with native F,Q.
         // If the stage cannot publish a generation, replay that native law
         // for both assembled charge and local LTE history without waking it.
-        let reduced_replay = matches!(form, StampForm::EndpointReplay) && self.tral_reduced_newton;
+        // Clocked noise also needs a native endpoint. Keep affine Newton
+        // stamps and anchors between samples, just as on reduced replay.
+        let endpoint_replay = matches!(form, StampForm::EndpointReplay)
+            && (self.tral_reduced_newton || (self.clocked_charge && self.has_latent()));
         // Re-entering Newton in the same stage after an absolute Taylor
         // SAMPLE means reduced_balance declined it. Its retry must use
         // native F,Q on every lane, including stationary and latent ones.
         let retry = matches!(form, StampForm::Absolute | StampForm::Split)
             && arenas.taylor_sample_stage == Some(arenas.stage.get());
-        let exact = (self.certify() || reduced_replay || retry) && !need_jacobian;
+        let exact = (self.certify() || endpoint_replay || retry) && !need_jacobian;
         let bypass =
             self.bypass.is_some() && self.trial.is_none() && mode.analysis == Analysis::Tran;
         let stage = arenas.stage.get();
@@ -11301,7 +11323,7 @@ impl Native {
         let flags = stamp_flags(
             mode,
             arenas.bsim4_preset,
-            arenas.exact(exact || reduced_replay),
+            arenas.exact(exact || endpoint_replay),
             retry || self.vx.as_ref().is_some_and(|bank| bank.retry),
         );
         let mut counter_pass = None;
@@ -16795,6 +16817,8 @@ mod tests {
         let local = map.node_mapping[2] as usize;
         let flow = map.external_node(4).unwrap() as usize;
         let c = builder.build()?;
+        // The flow row in this descriptor has a current residual.
+        assert_eq!(c.passive_linear_decomposition().active.controlled_sources, 0);
         let theta = pins[2].0;
         let p = pins[0].0;
         let dim = c.initial().len();
@@ -20201,6 +20225,7 @@ mod tests {
                     cooldown_until: None,
                 },
                 limiter_biases: Default::default(),
+                clocked_charge: false,
             };
             n.begin_trial(Default::default(), Some(&image), 2., false);
             let mut arenas = pool.lock().unwrap();

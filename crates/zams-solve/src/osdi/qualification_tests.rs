@@ -33,6 +33,14 @@ static uint32_t stamp(void *h, void *inst, void *model, OsdiSimInfo *s) {
     branch(i->q, i->c, 0, 1, -1.4e-12*root, 1e-12/root);
     if (m->scale == 2) i->c[0] += 1e-9;
     if (m->scale == 3) i->f[0] = NAN;
+#elif defined(VOLTAGE)
+    // V(p) <+ scale*tanh(10*V(n)), with branch current in slot 2.
+    branch(i->f, i->g, 0, 1, -i->op, -m->scale/m->r);
+    double y = tanh(10.*v[1]);
+    i->f[0] = v[2]; i->g[2] = 1.;
+    i->f[2] = v[0]-m->scale*y;
+    i->g[2*N] = 1.; i->g[2*N+1] = -10.*m->scale*(1.-y*y);
+    i->f[3] = v[3]; i->g[3*N+3] = 1.;
 #elif defined(POLE) || defined(TRANSFER)
     branch(i->f, i->g, 0, 1, -i->op, -m->scale/m->r);
     branch(i->f, i->g, 0, 2, 1e-3*(v[0]-v[2]), 1e-3);
@@ -64,6 +72,13 @@ MOCK_INIT(descriptor_init) {
     OsdiDescriptor d = make_descriptor();
     d.name = "reactive";
     d.eval = stamp;
+#ifdef VOLTAGE
+    nodes[2].is_flow = true;
+    nodes[2].units = "A";
+    nodes[2].residual_units = "V";
+    for (int k=0; k<NN; ++k)
+        if (k != 2*N+1) jac[k].flags |= JACOBIAN_ENTRY_RESIST_CONST;
+#else
 #ifdef JUNCTION
     int entries[] = {0, 1, 2, 3};
 #elif defined(POLE)
@@ -80,6 +95,7 @@ MOCK_INIT(descriptor_init) {
         jac[k].react_ptr_off = OFF(jq)+sizeof(double*)*k;
         jac[k].flags |= JACOBIAN_ENTRY_REACT;
     }
+#endif
     OSDI_DESCRIPTORS[0] = d;
 }
 "#,
@@ -93,6 +109,58 @@ MOCK_INIT(descriptor_init) {
 fn add_reactive(b: &mut CircuitBuilder, p: Node, scale: f64) -> Result<()> {
     let card = [("scale".into(), scale)];
     b.add_osdi_instance("reactive", &card, &[], &[], &[p, GROUND], 27.)
+}
+
+#[test]
+fn trap_sine_voltage_contribution_keeps_the_rc_time_scale() -> Result<()> {
+    use crate::{AnalyticWaveform, Config, Method, Simulator};
+    for scale in [1., 30.] {
+        let mut b = reactive_fixture("-DVOLTAGE")?;
+        b.set_osdi_bypass(false);
+        let [a, i, o] = ["a", "i", "o"].map(|name| b.node(name));
+        let sine = AnalyticWaveform::parse("sin", &[0., 0.1, 1e6], 5e-9, 2e-6)?;
+        b.voltage(a, GROUND, Source::Analytic(sine));
+        b.resistor(a, i, 1e3);
+        b.capacitor(i, GROUND, 1e-10);
+        b.resistor(o, GROUND, 1e3);
+        b.add_osdi_instance(
+            "reactive",
+            &[("scale".into(), scale)],
+            &[],
+            &[],
+            &[o, i],
+            27.,
+        )?;
+        let c = b.build()?;
+        assert_eq!(c.passive_linear_decomposition().active.controlled_sources, 1);
+        let branch = c.osdi_node(0, "y").unwrap();
+        assert!(c.is_osdi_flow_unknown(branch.0));
+        assert_eq!(c.osdi_node_name(branch.0), Some("y"));
+        let run = |osdi_workers| -> Result<_> {
+            let cfg = Config {
+                method: Method::SpiceTrap,
+                osdi_workers,
+                initial_step: 5e-11,
+                max_step: 5e-9,
+                tral: Some(Default::default()),
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c.worker_clone()?, cfg, vec![], true)?;
+            while sim.time < 2e-6 {
+                sim.step(2e-6)?;
+                assert!(sim.stats.accepted < 800);
+            }
+            let v = sim.voltage(o);
+            // At two periods the RC startup term is down by exp(-20).
+            let wrc = std::f64::consts::TAU * 0.1;
+            let expected = (-wrc / (1. + wrc * wrc)).tanh();
+            assert!((v / scale - expected).abs() < 5e-5);
+            assert!((v + 1e3 * sim.voltage(branch)).abs() < 1e-12);
+            Ok((sim.trajectory_hash, sim.stats.accepted, v.to_bits()))
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
 }
 
 #[test]

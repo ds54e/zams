@@ -2010,6 +2010,21 @@ impl OsdiArena {
     pub fn reactive_entries(&self) -> impl Iterator<Item = bool> + '_ {
         self.model().jac.iter().map(|j| j.react_ptr_off != u32::MAX)
     }
+    /// Conservative test for a nonlinear branch voltage law. A parameterized
+    /// gain can also lack the constant-Jacobian flag. Flow unknowns carrying
+    /// noise with a current residual are excluded.
+    pub fn has_nonlinear_voltage_contribution(&self) -> bool {
+        let m = self.model();
+        self.scatter.local_is_flow.contains(&true)
+            && self.scatter.active_jacobian_indices().any(|k| {
+                let entry = &m.jac[k];
+                let row = entry.nodes.node_1 as usize;
+                m.node_class[row] == crate::SlotClass::Flow
+                    && m.voltage_residual[row]
+                    && entry.flags & (JACOBIAN_ENTRY_RESIST | JACOBIAN_ENTRY_RESIST_CONST)
+                        == JACOBIAN_ENTRY_RESIST
+            })
+    }
     /// Descriptor rows with a reactive residual, including charge that depends only on time.
     pub fn reactive_residuals(&self) -> impl Iterator<Item = bool> + '_ {
         self.model()

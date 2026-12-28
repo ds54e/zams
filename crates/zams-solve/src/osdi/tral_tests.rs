@@ -79,6 +79,73 @@ fn quadratic(count: usize) -> Result<(CircuitBuilder, Vec<Node>)> {
 }
 
 #[test]
+fn clocked_noise_preserves_nonlinear_charge_on_a_clamped_pin() -> Result<()> {
+    let mut b = CircuitBuilder::with_mock_model("quadratic")?;
+    let [gate, out, rail] = ["gate", "out", "rail"].map(|name| b.node(name));
+    b.voltage(gate, GROUND, Source::Dc(0.85));
+    b.voltage(rail, GROUND, Source::Dc(0.45));
+    b.resistor(rail, out, 20e3);
+    b.capacitor(out, GROUND, 4e-15);
+    let coef = 1e-15;
+    b.add_osdi_instance(
+        "quadratic",
+        &[("qcoef".into(), coef)],
+        &[],
+        &[],
+        &[gate, out],
+        27.,
+    )?;
+    let c = b.build()?;
+    let run = |method, osdi_workers, restart| -> Result<_> {
+        let cfg = Config {
+            method,
+            osdi_workers,
+            white_noise_seed: Some(1),
+            noise_fmax: Some(1e9),
+            tral: Some(Default::default()),
+            initial_step: 1e-10,
+            max_step: 1e-10,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c.worker_clone()?, cfg, vec![], true)?;
+        let mut trace = Vec::new();
+        // Keep the stop past intermediate edges. A caller stop already
+        // synchronizes TRAL and would conceal an affine jump target.
+        while sim.time < 4e-9 {
+            let cells = sim.stats.cell_limited_steps;
+            sim.step(4e-9)?;
+            if restart && sim.stats.accepted == 2 {
+                sim = sim.worker_clone(&sim.checkpoint(&[])?)?;
+            }
+            if cells != sim.stats.cell_limited_steps {
+                let v = sim.voltage(gate) - sim.voltage(out);
+                assert_eq!(
+                    sim.accepted_charge()[gate.0].to_bits(),
+                    (coef * v * v).to_bits(),
+                    "{method:?} at cell {cells}, threads={osdi_workers}, restart={restart}"
+                );
+                trace.push((sim.trajectory_hash, sim.voltage(out).to_bits()));
+            }
+        }
+        assert_eq!(trace.len(), 8);
+        assert!(trace.windows(2).any(|s| s[0].1 != s[1].1));
+        assert!(sim.tral_stats().latent_hits > 0);
+        Ok(trace)
+    };
+    for method in [
+        Method::SpiceTrap,
+        Method::Gear2,
+        Method::BackwardEuler,
+        Method::TrBdf2,
+    ] {
+        let expected = run(method, 1, false)?;
+        assert_eq!(expected, run(method, 4, false)?);
+        assert_eq!(expected, run(method, 4, true)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn certified_samples_replace_affine_jacobians_in_both_scatter_paths() -> Result<()> {
     let bits = |n: &Native| {
         n.f.iter()
