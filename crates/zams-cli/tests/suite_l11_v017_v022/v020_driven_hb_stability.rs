@@ -286,6 +286,81 @@ L1 out 0 1u
     assert!(String::from_utf8_lossy(&noise.stderr).contains("Floquet"));
 }
 
+fn rc_ladder(n: usize, resistance: f64, capacitance: f64) -> String {
+    let mut deck = String::new();
+    for i in 1..=n {
+        deck.push_str(&format!(
+            "R{i} x{} x{i} {resistance}\nC{i} x{i} 0 {capacitance}\n",
+            i - 1
+        ));
+    }
+    deck
+}
+
+#[test]
+fn constant_and_feedforward_ladders_span_both_order_boundaries() {
+    // Work back from unit output and zero load current, adding jwCV
+    // to the current and then RI to the voltage at each section.
+    for (n, peak) in [
+        (64, 0.068080203538073),
+        (65, 0.066931009000024),
+        (256, 0.002121154552997),
+        (257, 0.002083883095985),
+    ] {
+        let line = rc_ladder(n, 10., 10e-12);
+        let deck = format!("RC ladder\nV1 x0 0 SIN(0.5 0.1 1meg) AC 1\n{line}.hb 1meg 9\n.end");
+        let table = success(run(&deck, &["hb", "--probe", &format!("v(x{n})")]));
+        assert!((value(&table, 1, "amplitude") - peak).abs() < 1e-12);
+    }
+    // The upper sideband sees half the ladder transfer at 1.1 MHz.
+    let line = rc_ladder(65, 10., 10e-12);
+    let mixer = format!("Mixer\nV1 lo 0 SIN(0 1 1meg)\nV2 rf 0 0.1 AC 1\nB1 x0 0 V=v(lo)*v(rf)\n{line}.hb 1meg 9\n.end");
+    let table = success(run(
+        &mixer,
+        &[
+            "hb",
+            "--probe",
+            "v(x65)",
+            "--pac",
+            "100k",
+            "--source",
+            "V2",
+            "--sideband",
+            "1",
+        ],
+    ));
+    assert!((value(&table, 0, "magnitude") - 0.316455730493341).abs() < 1e-12);
+}
+
+#[test]
+fn long_loaded_line_requires_decay_in_every_block() {
+    let line = rc_ladder(513, 1000. / 513., 1e-9 / 513.);
+    let deck = format!("Loaded line\nV1 x0 0 SIN(0 1 1meg) AC 1\n{line}Rl x513 0 500\n.tran 1n 1u\n.hb 1meg 3\n.end");
+    let hb = ["hb", "--probe", "v(x513)"];
+    let table = success(run(&deck, &hb));
+    // Same recurrence with a 500 ohm termination, allowing for the
+    // finite shooting step in the sine-referenced endpoint.
+    assert!((value(&table, 1, "amplitude") - 0.205897899730583).abs() < 1e-11);
+    let wave = success(run(&deck, &["pss", "--probe", "v(x513)", "--period", "1u"]));
+    let (_, last) = wave.lines().last().unwrap().split_once(',').unwrap();
+    assert!((last.parse::<f64>().unwrap() + 0.203506372723511).abs() < 1e-6);
+
+    // Spectrum-only HB uses explicit branch currents for sub-ohm links.
+    let series = deck.replace(&line, &rc_ladder(513, 0.5, 1e-9 / 513.));
+    let table = success(run(&series, &hb));
+    assert!((value(&table, 1, "amplitude") - 0.595153495954548).abs() < 1e-11);
+
+    // A negative load overwhelms both ground returns but leaves all
+    // diagonal entries positive. An independent growing pole also vetoes HB.
+    let active = run(&deck.replace(".end", "G1 0 x513 x513 0 5m\n.end"), &hb);
+    assert!(matches!(active.status.code(), Some(4 | 5)) && active.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&active.stderr).contains("Floquet"));
+    rejected(run(
+        &deck.replace(".end", "Cb b 0 1n\nG1 0 b b 0 2m\n.end"),
+        &hb,
+    ));
+}
+
 #[test]
 fn nonlinear_ladders_skip_dense_refinement_with_a_warning() {
     for rows in [64, 200] {

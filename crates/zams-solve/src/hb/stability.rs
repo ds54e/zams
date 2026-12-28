@@ -203,6 +203,7 @@ fn sparse_needed(n: usize, sample: &Jacobian, count: usize) -> bool {
 }
 
 const VARIATION_TOL: f64 = 64. * f64::EPSILON;
+const DECAY_MARGIN: f64 = 1e-8;
 
 // Measure roundoff on one KCL row of G or C. A small junction conductance
 // can vary appreciably relative to itself but by only a few ulps of the
@@ -301,7 +302,7 @@ fn uncertified_blocks(
             }
             let d = c.get(i, i);
             // Row-wise Gershgorin bounds for C and sym(G) - gamma C.
-            let margin = 1e-8 * f0 * (d + off);
+            let margin = DECAY_MARGIN * f0 * (d + off);
             certified[k] &= cap.row(i) == c.row(i)
                 && d >= off
                 && g.get(i, i) > radius[i] * (1. + 64. * f64::EPSILON) + margin;
@@ -314,6 +315,21 @@ fn uncertified_blocks(
             (!(certified[k] && resolved[k]) && !pinned[block[0]]).then_some((block, resolved[k]))
         })
         .collect())
+}
+
+fn block_pencil((g, c): &Jacobian, block: &[usize], local: &mut [usize]) -> Jacobian {
+    for (j, &i) in block.iter().enumerate() {
+        local[i] = j;
+    }
+    let mut sub = (Matrix::new(block.len()), Matrix::new(block.len()));
+    for (j, &i) in block.iter().enumerate() {
+        sub.0.gather_block_row(j, g.row(i), local);
+        sub.1.gather_block_row(j, c.row(i), local);
+    }
+    for &i in block {
+        local[i] = usize::MAX;
+    }
+    sub
 }
 
 // A large circuit can still have small diagonal pencils. Resolve those
@@ -350,7 +366,14 @@ fn sparse_spectrum(
         let count = if fixed { 1 } else { samples.len() };
         let cost = (n as u128).pow(3) * count as u128;
         if n > MAX_DENSE_ORDER || work + cost > MAX_SPARSE_DENSE_WORK {
-            if !constant {
+            if constant {
+                // Interior rows of an end-grounded ladder or mesh need
+                // a positive scaling to expose the ground return.
+                let sub = block_pencil(&samples[0], &block, &mut local);
+                if scaled_rc_decay(&sub, DECAY_MARGIN * f0) {
+                    continue;
+                }
+            } else {
                 for (sample_idx, (g, c)) in samples.iter().enumerate() {
                     if !non_dissipative[sample_idx] && !block_dissipative(g, c, &block) {
                         non_dissipative[sample_idx] = true;
@@ -808,17 +831,7 @@ fn sparse_growth_frequency(
         if block.len() < 2 && !require_decay {
             continue;
         }
-        for (j, &i) in block.iter().enumerate() {
-            local[i] = j;
-        }
-        let mut sub = (Matrix::new(block.len()), Matrix::new(block.len()));
-        for (j, &i) in block.iter().enumerate() {
-            sub.0.gather_block_row(j, pencil.0.row(i), &local);
-            sub.1.gather_block_row(j, pencil.1.row(i), &local);
-        }
-        for &i in &block {
-            local[i] = usize::MAX;
-        }
+        let sub = block_pencil(pencil, &block, &mut local);
         let rows = charge_rows(std::slice::from_ref(&sub));
         if require_decay || rows.len() > MAX_DENSE_ORDER {
             if sparse_event_decay(&sub, |i| currents[block[i]]) {
@@ -850,6 +863,73 @@ fn sparse_growth_frequency(
     Ok(Some(omega))
 }
 
+// Check symmetric diagonal dominance of SC. Round up only on inexact
+// additions so exact capacitive ties are allowed.
+fn charge_radius(c: &Matrix, i: usize, sign: impl Fn(usize) -> f64) -> Option<f64> {
+    let mut off = 0.;
+    for &(j, v) in c.row(i) {
+        if !v.is_finite() || sign(i) * v != sign(j) * c.get(j, i) {
+            return None;
+        }
+        if i != j {
+            let (sum, tail) = crate::linear::two_sum(off, v.abs());
+            off = if tail > 0. { sum.next_up() } else { sum };
+        }
+    }
+    (c.get(i, i).abs() >= off).then_some(off)
+}
+
+// For a reciprocal constant block prove G - rate C > 0 after eliminating
+// series currents. C is bounded above by diag(|C| 1), so subtract its
+// row sums before scaling. Bound diagonals below and radii above.
+fn scaled_rc_decay((g, c): &Jacobian, rate: f64) -> bool {
+    let mut comparison = Matrix::new(g.dim());
+    for i in 0..g.dim() {
+        let Some(off) = charge_radius(c, i, |_| 1.) else {
+            return false;
+        };
+        let cap = c.get(i, i);
+        let d = g.get(i, i);
+        let branch = d < 0.;
+        if cap < 0. || branch && (cap != 0. || g.row(i).len() > 3) {
+            return false;
+        }
+        // HB can stamp a sub-ohm R as Vp - Vn - R I = 0. Replace I by
+        // a midpoint voltage between two R/2 links. Eliminating it gives
+        // the same terminal conductance, without filling in the graph.
+        let mut diagonal = if branch { (-4. / d).next_down() } else { d };
+        for &(j, v) in g.row(i) {
+            if v != g.get(j, i) {
+                return false;
+            }
+            if i == j {
+                continue;
+            }
+            let other = g.get(j, j);
+            let coupling = if branch || other < 0. {
+                if v.abs() != 1. || branch && other < 0. {
+                    return false;
+                }
+                let y = -2. / d.min(other);
+                if !branch {
+                    diagonal = (diagonal + y.next_down()).next_down();
+                }
+                y.next_up()
+            } else {
+                v.abs()
+            };
+            comparison.add(i, j, -coupling);
+        }
+        let margin = (rate.next_up() * (cap + off).next_up()).next_up();
+        let lower = (diagonal - margin).next_down();
+        if !lower.is_finite() || lower <= 0. {
+            return false;
+        }
+        comparison.add(i, i, lower);
+    }
+    scaled_diagonal_dominance(&comparison)
+}
+
 // Reverse the flux rows with S. For every finite pole,
 // x* sym(SG) x = -Re(s) x* SC x. With SC >= 0 and sym(SG) positive
 // definite on the lossy coordinates, a non-decaying mode must vanish
@@ -869,19 +949,7 @@ fn sparse_event_decay((g, c): &Jacobian, current: impl Fn(usize) -> bool) -> boo
     let mut constrained = vec![false; n];
     let mut comparison = Matrix::new(n);
     for (i, &d) in loss.iter().enumerate() {
-        // Check symmetric diagonal dominance of SC. Round the radius up
-        // only on inexact additions so exact capacitive ties are allowed.
-        let mut off = 0.;
-        for &(j, v) in c.row(i) {
-            if !v.is_finite() || sign(i) * v != sign(j) * c.get(j, i) {
-                return false;
-            }
-            if i != j {
-                let (sum, tail) = crate::linear::two_sum(off, v.abs());
-                off = if tail > 0. { sum.next_up() } else { sum };
-            }
-        }
-        if c.get(i, i).abs() < off || !d.is_finite() || d < 0. {
+        if charge_radius(c, i, sign).is_none() || !d.is_finite() || d < 0. {
             return false;
         }
         // For reciprocal G, opposite-sign couplings cancel exactly in
@@ -2371,7 +2439,10 @@ fn assess_driven(
     // Above the dense limit reuse the sparse block and Arnoldi
     // certificates, with their own work and memory preflights.
     let sparse = n > MAX_DENSE_ORDER && ports.is_empty();
-    if !sparse {
+    // Constant lumped pencils have their own bounded, single-sample
+    // certificate. Charge the driven mesh budget only when synthesizing
+    // phases below. Wave feedback still requires the smaller dense limit.
+    if !ports.is_empty() {
         check_driven_work(order, 1)?;
     }
     let traits = c.traits();
@@ -3280,6 +3351,58 @@ mod driven_regressions {
             frequency_hz: F0,
             fft_size: system.system.n,
         })
+    }
+
+    #[test]
+    fn large_rc_mesh_replays_every_harmonic_bit_exactly() -> Result<()> {
+        let run = |workers| -> Result<_> {
+            let mut b = CircuitBuilder::new();
+            let input = b.node("in");
+            b.voltage(input, GROUND, sine(1.)?);
+            let nodes: Vec<_> = (0..23 * 23).map(|i| b.node(&format!("x{i}"))).collect();
+            b.resistor(input, nodes[0], 10.);
+            for (i, &v) in nodes.iter().enumerate() {
+                b.capacitor(v, GROUND, 10e-12);
+                if i >= 23 {
+                    b.resistor(nodes[i - 23], v, 10.);
+                }
+                if i % 23 != 0 {
+                    b.resistor(nodes[i - 1], v, 10.);
+                }
+            }
+            let out = *nodes.last().unwrap();
+            b.resistor(out, GROUND, 500.);
+            let circuit = b.build()?;
+            circuit.set_osdi_workers(workers);
+            let orbit = circuit.harmonic_balance(F0, 3)?;
+            // Corner transfer from the cosine modes of the square grid
+            // with the source and load conductances applied at its corners.
+            assert!((2. * orbit.harmonics[1][out.0].abs() - 0.679014508165).abs() < 1e-10);
+            Ok(orbit)
+        };
+        assert!(same_orbit(&run(1)?, &run(4)?));
+        Ok(())
+    }
+
+    #[test]
+    fn capacitive_coupling_cannot_supply_a_missing_ground_return() {
+        // All three nodes share a pencil block. A capacitor alone joins
+        // the anchored first node to the resistive pair at the far end.
+        let mut g = Matrix::new(3);
+        let mut c = Matrix::new(3);
+        for i in 0..3 {
+            g.add(i, i, 1.);
+            c.add(i, i, 1.);
+        }
+        g.add(1, 2, -1.);
+        g.add(2, 1, -1.);
+        c.add(0, 1, -0.5);
+        c.add(1, 0, -0.5);
+        for shunt in [0., -0.01, 1e-12, 0.01] {
+            let mut pencil = (g.clone(), c.clone());
+            pencil.0.add(2, 2, shunt);
+            assert_eq!(scaled_rc_decay(&pencil, DECAY_MARGIN), shunt > DECAY_MARGIN);
+        }
     }
 
     #[test]

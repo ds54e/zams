@@ -1,4 +1,4 @@
-//! Autonomous lumped HB with a differential, fundamental-only current probe.
+//! Autonomous lumped HB with a differential, fundamental-only probe.
 use super::*;
 use crate::Node;
 
@@ -21,11 +21,14 @@ pub struct AutoHb {
 pub(super) struct Probe {
     p: usize,
     n: Node,
+    // Test equation and its orientation relative to Vp - Vn.
+    row: usize,
+    sign: f64,
 }
 
-// The physical and clamped matrices share a fixed CSC pattern. A grounded
-// probe drops its row and column. Differential probes can merge four entries
-// at one destination, so replay the original CSC additions, including zeros.
+// The physical and clamped matrices share a fixed CSC pattern. Differential
+// probes can merge four entries at one destination, so replay the original
+// CSC additions, including zeros.
 pub(super) struct ProbeClamp {
     destinations: Vec<usize>,
     pivot: usize,
@@ -74,11 +77,66 @@ impl AutoHbDiagnostic {
 }
 
 impl Probe {
-    fn merged(self, i: usize) -> usize {
-        if i == self.p {
-            self.n.0
+    fn shunt(p: usize, n: Node) -> Self {
+        Self {
+            p,
+            n,
+            row: p,
+            sign: 1.,
+        }
+    }
+
+    // A shunt test current across an ideal voltage source can only change
+    // its branch current. Instead inject a series voltage in its KVL row.
+    // Both KCLs then remain intact. The normalized loop mismatch replaces
+    // the admittance, and vanishes at the same unforced solution.
+    fn new(c: &Circuit, p: Node, n: Node, (g, cap): &Jacobian) -> Self {
+        for law in c.core.kvl.iter().filter(|law| law.is_voltage_source) {
+            let (_, _, a, b, _) = c.core.linear_branches[law.voltage_term];
+            let (a, b) = (c.residual_row(a), c.residual_row(b));
+            if (a, b) != (p, n) && (a, b) != (n, p) {
+                continue;
+            }
+            // Preserve a regular shunt clamp if the current is sensed,
+            // e.g. by a behavioral law with finite output impedance.
+            let row = law.row.0;
+            if (0..g.dim()).all(|i| {
+                let incidence = f64::from(i == a.0) - f64::from(i == b.0);
+                g.get(i, row) == incidence && cap.get(i, row) == 0.
+            }) {
+                return Self {
+                    p: p.0,
+                    n,
+                    row,
+                    sign: if a == p { 1. } else { -1. },
+                };
+            }
+        }
+        Self::shunt(p.0, n)
+    }
+
+    // Only a shunt probe contributes to the negative terminal's KCL.
+    fn return_row(self) -> Node {
+        if self.row == self.p {
+            self.n
+        } else {
+            GROUND
+        }
+    }
+
+    fn merged_row(self, i: usize) -> usize {
+        if i == self.row {
+            self.return_row().0
         } else {
             i
+        }
+    }
+
+    fn merged_col(self, j: usize) -> usize {
+        if j == self.p {
+            self.n.0
+        } else {
+            j
         }
     }
 
@@ -88,7 +146,7 @@ impl Probe {
         for i in 0..g.dim() {
             for &(j, _) in g.row(i) {
                 m.add(i, j, 1.);
-                let (r, c) = (self.merged(i), self.merged(j));
+                let (r, c) = (self.merged_row(i), self.merged_col(j));
                 if r < g.dim() && c < g.dim() {
                     m.add(r, c, 1.);
                 }
@@ -96,7 +154,7 @@ impl Probe {
         }
         // The artificial pivot is also visited during the merge. Its
         // destination need not exist in either physical voltage row.
-        m.add(self.p, self.p, 1.);
+        m.add(self.row, self.p, 1.);
         if self.n != GROUND {
             m.add(self.n.0, self.n.0, 1.);
         }
@@ -104,7 +162,7 @@ impl Probe {
     }
 
     // At fixed differential voltage the two node perturbations coincide.
-    // Sum their KCLs, merge their columns, and pivot on the freed probe slot.
+    // Merge their columns and pivot on the freed KCL or KVL equation.
     pub(super) fn prepare_clamp(self, pat: &CscPattern) -> ProbeClamp {
         let mut destinations = vec![usize::MAX; pat.row_idx.len()];
         let slot = |i, j: usize| {
@@ -115,7 +173,7 @@ impl Probe {
                     .unwrap()
         };
         for j in 0..pat.n {
-            let c = self.merged(j);
+            let c = self.merged_col(j);
             if c >= pat.n {
                 continue;
             }
@@ -124,7 +182,7 @@ impl Probe {
                 .iter_mut()
                 .zip(&pat.row_idx[range])
             {
-                let r = self.merged(i);
+                let r = self.merged_row(i);
                 if r < pat.n {
                     *dst = slot(r, c);
                 }
@@ -132,7 +190,7 @@ impl Probe {
         }
         ProbeClamp {
             destinations,
-            pivot: slot(self.p, self.p),
+            pivot: slot(self.row, self.p),
         }
     }
 
@@ -142,13 +200,14 @@ impl Probe {
     }
 
     fn combine(self, fundamental: &mut [Z]) {
-        if self.n != GROUND {
-            let pos = fundamental[self.p];
-            fundamental[self.n.0] += pos;
+        let other = self.return_row();
+        if other != GROUND {
+            let pos = fundamental[self.row];
+            fundamental[other.0] += pos;
         }
     }
 
-    // Clamp Vp - Vn = 1 and recover the test current from the physical p row.
+    // Clamp Vp - Vn = 1 and recover the excitation from the physical test row.
     // This solve remains regular at an open-circuit (zero-admittance) resonance.
     fn admittance(
         self,
@@ -169,7 +228,7 @@ impl Probe {
             x[pat.row_idx[slot]] -= pencil(&blocks.mean[slot]);
         }
         self.combine(x);
-        x[self.p] = Z::default();
+        x[self.row] = Z::default();
         blocks
             .clamp
             .as_ref()
@@ -180,12 +239,12 @@ impl Probe {
         self.lift(x, 1.);
         let mut y = Z::default();
         for (j, &v) in x.iter().enumerate() {
-            y += Z::new(jac.0.get(self.p, j), omega * jac.1.get(self.p, j)) * v;
+            y += Z::new(jac.0.get(self.row, j), omega * jac.1.get(self.row, j)) * v;
         }
         if !y.is_finite() || x.iter().any(|v| !v.is_finite()) {
             return Err(error("non-finite DC probe admittance"));
         }
-        Ok(y)
+        Ok(y * self.sign)
     }
 
     // Differentiate the clamped DC pencil in log frequency. The unit probe
@@ -200,16 +259,16 @@ impl Probe {
                 Z::default() - current
             })
             .collect();
-        let direct = -rhs[self.p].im;
+        let direct = -rhs[self.row].im;
         self.combine(&mut rhs);
-        rhs[self.p] = Z::default();
+        rhs[self.row] = Z::default();
         lu.solve(&mut rhs, &mut vec![Z::default(); x.len()]);
         self.lift(&mut rhs, 0.);
         let mut slope = direct;
         for (j, v) in rhs.iter().enumerate() {
-            slope += jac.0.get(self.p, j) * v.im + omega * jac.1.get(self.p, j) * v.re;
+            slope += jac.0.get(self.row, j) * v.im + omega * jac.1.get(self.row, j) * v.re;
         }
-        slope
+        slope * self.sign
     }
 
     fn seeds(
@@ -339,17 +398,16 @@ impl Oscillator {
         self.probe.lift(&mut physical[1], self.half(x, stage));
     }
 
-    // The summed row has no probe current. Equilibrate the remaining complex
-    // current equation in conductance (or voltage) and log-frequency units.
-    fn transform(&self, fundamental: &mut [Z], stage: Stage, current: f64) {
+    // Equilibrate the complex probe equation in excitation and log frequency.
+    fn transform(&self, fundamental: &mut [Z], stage: Stage, excitation: f64) {
         self.probe.combine(fundamental);
-        let z = &mut fundamental[self.probe.p];
+        let z = &mut fundamental[self.probe.row];
         let (a, real_scale) = match stage {
             Stage::Ladder { half } => (half, -half),
             Stage::Free { lo, dg_dhalf, .. } => (lo, lo * dg_dhalf),
         };
-        z.re = (z.re - current) / real_scale;
-        z.im /= a * self.seed.slope;
+        z.re = (self.probe.sign * z.re - excitation) / real_scale;
+        z.im = self.probe.sign * z.im / (a * self.seed.slope);
     }
 
     fn sample(
@@ -375,17 +433,18 @@ impl Oscillator {
         self.physical_into(x, stage, physical);
         let mut e = self.system.evaluate(physical, 0., mode, column, grid)?;
         e.jacobians.iter().try_for_each(stability::check_jacobian)?;
-        let current = match stage {
+        let excitation = match stage {
             Stage::Ladder { .. } => half * slot.re,
             Stage::Free { .. } => 0.,
         };
-        if !current.is_finite() {
-            return Err(error("non-finite probe current"));
+        if !excitation.is_finite() {
+            return Err(error("non-finite probe excitation"));
         }
-        // Test both physical KCLs before mixing/scaling the residual rows.
-        e.residual[1][self.probe.p].re -= current;
-        if self.probe.n != GROUND {
-            e.residual[1][self.probe.n.0].re += current;
+        // Test the physical equations before mixing/scaling the residual rows.
+        e.residual[1][self.probe.row].re -= self.probe.sign * excitation;
+        let other = self.probe.return_row();
+        if other != GROUND {
+            e.residual[1][other.0].re += excitation;
         }
         let converged = mode == SampleMode::Newton
             && scaled_peak(&e.residual, &e.scale, &e.roundoff, self.system.omega, 2e-13) <= 1.;
@@ -524,10 +583,11 @@ impl Oscillator {
         if !slope.is_finite() || slope <= 0. {
             return Err(error("unresolved or unstable Kurokawa conductance slope"));
         }
-        // At fixed probe voltage, inject a quadrature current A/2 * B.
+        // At fixed probe voltage, inject a quadrature excitation A/2 * B.
         // In the scaled ladder equations a unit imaginary RHS corresponds
         // to B = seed.slope. All other harmonic voltages respond freely.
-        direction[1][p] = Z::new(0., 1.);
+        direction[1][p] = Z::default();
+        direction[1][self.probe.row] = Z::new(0., 1.);
         scratch.precondition(blocks, direction);
         self.solve_step(blocks, stage, &jacobians, column, scratch)?;
         let db_deta = self.seed.slope / scratch.matvec.input[1][p].im;
@@ -909,7 +969,7 @@ impl Circuit {
     /// Find an unforced periodic solution of a smooth lumped oscillator from
     /// its DC operating point. A PWL kick must have a return edge or an
     /// explicit final plateau. Its last value is held for the solve. The returned
-    /// series has zero probe current and a real positive probe fundamental.
+    /// series has zero probe excitation and a real positive probe fundamental.
     /// Acceptance requires positive tuned conductance and clamped susceptance slopes and physical
     /// residuals through Nyquist on a coprime 2N+1 grid (relative tolerance 1e-6).
     /// Check DC separately and compare AC against each row's largest retained AC
@@ -968,7 +1028,6 @@ impl Circuit {
         if !voltage(p) || !(n == GROUND || voltage(n)) || p == n {
             return Err(error("invalid differential voltage probe"));
         }
-        let probe = Probe { p: p.0, n };
         for (name, source) in &self.core.named_sources {
             if !matches!(self.core.sources[source.index].2, Source::Dc(_)) {
                 let _ = writeln!(
@@ -981,6 +1040,7 @@ impl Circuit {
         let (circuit, dc, dc_drive) = self.hb_bias(bias)?;
         let jac = circuit.transient_jacobians(0., &dc)?;
         stability::check_jacobian(&jac)?;
+        let probe = Probe::new(self, p, n, &jac);
         // Through the last intermediate order, preserve the rounding of
         // already convergent amplitude ladders (including phase noise).
         // Larger bases start with the fundamental to limit Krylov work.
@@ -1045,6 +1105,15 @@ impl Circuit {
             }
         }
         let Some(index) = seeds.iter().position(|s| s.g < 0.) else {
+            if probe.row != probe.p && seeds.is_empty() {
+                let mut name = self.diagnostic_row_name(p.0);
+                if n != GROUND {
+                    name.push_str(&format!(",{}", self.diagnostic_row_name(n.0)));
+                }
+                return Err(AutoHbDiagnostic::NoStart.error(&format!(
+                    "no in-band resonance at ideal voltage probe v({name}). Try a feedback node without an ideal voltage source"
+                )));
+            }
             let err = AutoHbDiagnostic::NoStart
                 .error("no negative-conductance DC probe susceptance zero in the frequency band");
             if target.is_none() {
@@ -1157,7 +1226,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         for n in [GROUND, Node(1)] {
-            let probe = Probe { p: 0, n };
+            let probe = Probe::shunt(0, n);
             let pattern = probe.pattern(&g)?.pattern;
             let clamp = probe.prepare_clamp(&pattern);
             let mut minor = vec![Z::new(f64::NAN, 0.); 9];
@@ -1193,7 +1262,7 @@ mod tests {
         let samples = vec![(g, c); 128];
         let bits = |z: Z| [z.re.to_bits(), z.im.to_bits()];
         for n in [GROUND, Node(0)] {
-            let probe = Probe { p: dim - 1, n };
+            let probe = Probe::shunt(dim - 1, n);
             let run = |workers| -> Result<_> {
                 let mut blocks = Blocks::with_probe(&samples[0].0, 2, Some(probe))?;
                 blocks.mean = vec![(2., -0.25); dim];
@@ -1234,7 +1303,7 @@ mod tests {
             let mut c = Matrix::new(2);
             c.add(1, 1, 0.25);
             let samples = [(g, c)];
-            let probe = Probe { p: 0, n: Node(1) };
+            let probe = Probe::shunt(0, Node(1));
             let make = || Blocks::with_probe(&samples[0].0, 3, Some(probe));
             let mut blocks = make()?;
             let mut words = Vec::new();
@@ -1888,10 +1957,7 @@ mod tests {
         let nodes = ["x", "y"].map(|name| b.node(name));
         b.device(Box::new(Tank(nodes)));
         let c = b.build()?;
-        let probe = Probe {
-            p: nodes[0].0,
-            n: GROUND,
-        };
+        let probe = Probe::shunt(nodes[0].0, GROUND);
         let mut blocks =
             Blocks::with_probe(&c.transient_jacobians(0., &[0., 0.])?.0, 4, Some(probe))?;
         let mut orbit = vec![vec![Z::default(); 2]; 4];

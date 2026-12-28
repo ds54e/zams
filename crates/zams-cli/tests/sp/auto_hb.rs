@@ -12,6 +12,57 @@ fn diagnostic(text: &str, name: &str) -> f64 {
 }
 
 #[test]
+fn wien_bridge_accepts_the_ideal_gain_output_as_phase_reference() {
+    let bench = Bench::new();
+    let run = |gain: &str, probe, threads| {
+        let deck =
+            format!("Wien bridge\nR1 o x 10k\nC1 x p 1n\nR2 p 0 10k\nC2 p 0 1n\n{gain}\n.end");
+        bench.analysis(
+            "hb",
+            "wien.sp",
+            &deck,
+            &[
+                "--autonomous",
+                "--probe",
+                probe,
+                "--fund",
+                "15.9k",
+                "--band",
+                "10k,22k",
+                "--harmonics",
+                "25",
+                "--threads",
+                threads,
+            ],
+        )
+    };
+    for gain in [
+        "B1 o 0 V=3.3*v(p)-0.5*v(p)^3",
+        "B1 0 e I=3.3*v(p)-0.5*v(p)^3\nRe e 0 1\nE1 0 o e 0 -1",
+    ] {
+        let serial = run(gain, "v(o)", "1");
+        assert_eq!(serial, run(gain, "v(o)", "4"));
+        let out = success(serial);
+        let input = success(run(gain, "v(p)", "1"));
+        let hz = cell(&out, 1, "fundamental_hz");
+        assert!((hz - 15826.68337).abs() < 1e-4);
+        assert!((hz - cell(&input, 1, "fundamental_hz")).abs() < 1e-7);
+        assert_eq!(cell(&out, 1, "phase_deg"), 0.);
+        // The linear bridge gives Vo/Vp = 3 + j(wRC - 1/(wRC)).
+        let wrc = TAU * hz * 1e-5;
+        let peak = cell(&input, 1, "amplitude") * 3f64.hypot(wrc - wrc.recip());
+        assert!((cell(&out, 1, "amplitude") - peak).abs() < 1e-9);
+    }
+    let fixed = run("V1 o 0 1", "v(o)", "1");
+    let error = String::from_utf8_lossy(&fixed.stderr);
+    assert!(!fixed.status.success() && fixed.stdout.is_empty());
+    assert!(
+        error.contains("v(o)") && error.contains("feedback node"),
+        "{error}"
+    );
+}
+
+#[test]
 fn coefficient_and_charge_varactors_agree_on_stability_and_phase_noise() {
     let bench = Bench::new();
     let deck = include_str!("../../../../tests/fixtures/issues/1041/varactor.sp");
