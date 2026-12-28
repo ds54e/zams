@@ -2,6 +2,30 @@
 use super::*;
 use crate::adjoint::ScopedParam;
 
+impl crate::Simulator {
+    /// Differentiate the terminal voltage on the accepted grid using bounded
+    /// checkpoint and replay windows. Scalar grid and event metadata still
+    /// grow with the number of accepted steps. For an explicit window size
+    /// use [crate::checkpointed_transient_sensitivity].
+    pub fn transient_sensitivity(
+        &mut self,
+        stop: f64,
+        output: Node,
+        params: &[crate::adjoint::TransientParameter],
+    ) -> Result<crate::CheckpointSensitivity> {
+        // 1024 snapshots cover a million steps with one replay per window.
+        // For wide circuits target 64 MiB for the snapshot and state vectors
+        // counted by CheckpointSensitivity (ten per frame plus x, q, qdot).
+        let bytes = size_of::<crate::SimSnapshot>()
+            .saturating_add(size_of_val(self.x.as_ref()).saturating_mul(11))
+            .saturating_add(size_of_val(self.accepted_charge()))
+            .saturating_add(size_of_val(self.accepted_qdot()));
+        let budget = (64 * 1024 * 1024 / bytes).clamp(1, 1024);
+        let schedule = crate::CheckpointSchedule::new(budget)?;
+        crate::checkpointed_transient_sensitivity(self, stop, output, params, schedule)
+    }
+}
+
 fn unique<T>(mut matches: impl Iterator<Item = T>, name: &str) -> Result<Option<T>> {
     let first = matches.next();
     if matches.next().is_some() {
@@ -288,6 +312,54 @@ impl Circuit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diffusion_diode_replays_bounded_windows_at_zero_ulp() -> Result<()> {
+        use crate::{checkpointed_transient_sensitivity, CheckpointSchedule, Simulator};
+
+        let cards = "V1 in 0 PULSE(0 5 100n 10n 10n 5u 10u)
+R1 in b 10
+C1 b 0 10n
+L1 b out 1u
+D1 out 0 dm
+.model dm d(is=1e-12 cjo=100p tt=10n)
+.temp 27
+.options reltol=1e-6";
+        let deck =
+            crate::parse_spice_str(&format!("RLC filter\n{cards}\n.tran 10n 3.75u\n.end"), None)?;
+        let stop = deck.tran.unwrap().1;
+        let c = crate::parse_netlist(cards)?;
+        let out = c.node("out").unwrap();
+        let params = ["r1", "c1", "l1", "d1.is", "d1.vt"]
+            .map(|name| DcMismatchParameter::Primitive(name.into()));
+        let start = |threads| {
+            let mut cfg = deck.transient_config()?;
+            cfg.osdi_workers = threads;
+            Simulator::new(c.clone(), cfg, vec![], true)
+        };
+        let full = checkpointed_transient_sensitivity(
+            &mut start(1)?,
+            stop,
+            out,
+            &params,
+            CheckpointSchedule::new(usize::MAX)?,
+        )?;
+        assert_eq!(full.replayed_steps, 0);
+        assert!((full.voltage - 0.692888).abs() < 5e-7);
+        for threads in [1, 4] {
+            let run = start(threads)?.transient_sensitivity(stop, out, &params)?;
+            assert!(run.peak_checkpoints <= 1024 && run.peak_buffered_steps <= 1024);
+            assert!(run.replayed_steps > 0);
+            assert_eq!(run.forward_steps, full.forward_steps);
+            assert_eq!(run.voltage.to_bits(), full.voltage.to_bits());
+            assert_eq!(run.gradients.len(), params.len());
+            for (g, reference) in run.gradients.iter().zip(&full.gradients) {
+                assert_eq!(g.nominal.to_bits(), reference.nominal.to_bits());
+                assert_eq!(g.derivative.to_bits(), reference.derivative.to_bits());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn diode_ledger_rows_cover_rsw_and_match_full_transient_stamp_at_zero_ulp() -> Result<()> {

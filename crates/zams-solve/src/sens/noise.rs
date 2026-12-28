@@ -191,3 +191,65 @@ impl Circuit {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{device::BOLTZMANN, parse_netlist};
+
+    #[test]
+    fn jumper_noise_matches_the_series_divider_limit() -> Result<()> {
+        let c = parse_netlist(".param rj=0\nV1 a 0 AC 1\nR1 a b 1k\nRJ b o {rj}\nR2 o 0 3k")?;
+        let out = (c.node("o").unwrap(), GROUND);
+        let thermal = 4. * BOLTZMANN * 300.15;
+        // With R = R1 + RJ, S_out / 4kT = R || R2 and S_in / 4kT = R + R²/R2.
+        for (reference, psd, series, shunt) in [
+            (None, 750., 9. / 16., 1. / 16.),
+            (Some("v1"), 4000. / 3., 5. / 3., -1. / 9.),
+        ] {
+            let run = |threads| -> Result<_> {
+                c.set_osdi_workers(threads);
+                let table = c.noise_sensitivity(&[1e3], out, reference, &Backend::Auto)?;
+                let point = &table.points[0];
+                assert!((point.output.re / (thermal * psd) - 1.).abs() < 1e-14);
+                for (name, value, slope) in
+                    [("r1", 1e3, series), ("rj", 0., series), ("r2", 3e3, shunt)]
+                {
+                    let j = table.parameters.iter().position(|p| p.0 == name).unwrap();
+                    assert_eq!(table.parameters[j].1, value);
+                    let d = point.derivatives[j];
+                    assert_eq!(d.im, 0.);
+                    assert!(
+                        (d.re / (thermal * slope) - 1.).abs() < 1e-14,
+                        "{name}: {d:?}"
+                    );
+                }
+                Ok(point
+                    .derivatives
+                    .iter()
+                    .map(|d| d.re.to_bits())
+                    .collect::<Vec<_>>())
+            };
+            assert_eq!(run(1)?, run(4)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn jumper_noise_uses_local_temperature_and_card_scale_unless_disabled() -> Result<()> {
+        for (card, slope) in [
+            ("0 temp=85 m=4", 4. * BOLTZMANN * 358.15 / 4.),
+            ("quiet r=0", 0.),
+        ] {
+            let c = parse_netlist(&format!(
+                "V1 a 0 AC 1\nRJ a o {card}\nR2 o 0 3k\n.model quiet R(isnoisy=0)"
+            ))?;
+            let out = (c.node("o").unwrap(), GROUND);
+            let table = c.noise_sensitivity(&[1e3], out, None, &Backend::Sparse)?;
+            let j = table.parameters.iter().position(|p| p.0 == "rj").unwrap();
+            assert_eq!(table.points[0].output, Z::default());
+            assert_eq!(table.points[0].derivatives[j], Z::new(slope, 0.));
+        }
+        Ok(())
+    }
+}
