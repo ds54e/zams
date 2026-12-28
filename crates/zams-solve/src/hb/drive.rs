@@ -848,7 +848,9 @@ mod tests {
 
     #[test]
     fn shooting_retry_preserves_mutual_flux_rows() -> Result<()> {
-        use crate::floquet::{DirectForcedOrbit, ForcedOrbit, Shooting};
+        use crate::floquet::{
+            assert_uncentered_newton_limit, DirectForcedOrbit, ForcedOrbit, Shooting,
+        };
         use crate::{AnalyticWaveform, Config, Method, Simulator};
         let cfg = Shooting {
             period: 1e-6,
@@ -873,9 +875,16 @@ mod tests {
         b.resistor(n, GROUND, TAU);
         let l1 = b.inductor(p, GROUND, 1e-6);
         let l2 = b.inductor(n, GROUND, 1e-6);
-        b.inductor(p, GROUND, 1e-6);
+        let parallel = b.inductor(p, GROUND, 1e-6);
         b.mutual_inductance("K1", (l1, l2), (1e-6, 1e-6), 0.5);
         let circuit = b.build()?;
+        // The builder integrates the loop KVL once. The fixed flux difference
+        // removes the neutral circulating current before the stability check.
+        assert!(circuit.core.q.lin.row(parallel.0).is_empty());
+        assert_eq!(
+            circuit.core.g.row(parallel.0),
+            &[(l1.0, -1.), (l2.0, -0.5), (parallel.0, 1.)]
+        );
         let run = |osdi_workers| -> Result<_> {
             let config = Config {
                 method: Method::TrBdf2,
@@ -886,7 +895,7 @@ mod tests {
                 ..Default::default()
             };
             let mut sim = Simulator::new(circuit.clone(), config, vec![], true)?;
-            assert!(DirectForcedOrbit::shoot(&sim, cfg).is_err());
+            assert_uncentered_newton_limit(&sim, cfg);
             let orbit = ForcedOrbit::shoot(&sim, cfg)?;
             orbit.require_stable()?;
             assert!(orbit.closure_error() <= 1.);
@@ -900,16 +909,27 @@ mod tests {
             }
             sim.circuit.set_osdi_workers(osdi_workers);
             let centered = DirectForcedOrbit::shoot(&sim, cfg)?;
-            assert!(orbit.samples().eq(centered.samples()));
+            assert_eq!(
+                orbit.closure_error().to_bits(),
+                centered.closure_error().to_bits()
+            );
+            let mut reference = centered.samples();
             let mut bits = vec![orbit.closure_error().to_bits()];
             for (t, x) in orbit.samples() {
                 // With R = omega L on both windings, Vn/Vin = (11 + 5j)/73.
                 let (sin, cos) = (TAU * t / cfg.period).sin_cos();
                 let secondary = 0.01 * (11. * sin + 5. * cos) / 73.;
                 assert!((x[n.0] - secondary).abs() < 5e-9, "{t:e} {x:?}");
+                let (tc, xc) = reference.next().unwrap();
+                assert_eq!(t.to_bits(), tc.to_bits());
+                assert_eq!(x.len(), xc.len());
                 bits.push(t.to_bits());
-                bits.extend(x.iter().map(|v| v.to_bits()));
+                for (&v, &vc) in x.iter().zip(xc) {
+                    assert_eq!(v.to_bits(), vc.to_bits(), "{t:e}: {v} vs {vc}");
+                    bits.push(v.to_bits());
+                }
             }
+            assert!(reference.next().is_none());
             Ok(bits)
         };
         assert_eq!(run(1)?, run(4)?);

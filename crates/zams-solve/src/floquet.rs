@@ -348,6 +348,20 @@ pub use shooting::{
     PstbReport, Shooting,
 };
 
+#[cfg(test)]
+pub(crate) fn assert_uncentered_newton_limit(sim: &Simulator, cfg: Shooting) {
+    let err = DirectForcedOrbit::shoot(sim, cfg)
+        .err()
+        .expect("uncentered shooting unexpectedly converged")
+        .to_string();
+    let cause = err.lines().next().unwrap();
+    assert!(
+        cause.starts_with("continuation failed at shooting drive ")
+            && cause.ends_with(": Newton iteration limit"),
+        "{err}"
+    );
+}
+
 // An externally supplied steady-state seed (as in an HB cross-check) belongs
 // after startup. Use the same strobe for shooting and the Floquet replay.
 fn seeded_start(sim: &Simulator) -> crate::Result<Option<f64>> {
@@ -493,7 +507,7 @@ mod tests {
             b.add_osdi_instance("resistor", &[], &[], &[], &[a, GROUND], 25.)?;
             let sim = Simulator::new(b.build()?, fixed_grid(h, threads), vec![], true)?;
             // Bypass the charge-centering retry on the same mesh.
-            assert!(DirectForcedOrbit::shoot(&sim, DRIVE).is_err());
+            assert_uncentered_newton_limit(&sim, DRIVE);
             let orbit = ForcedOrbit::shoot(&sim, DRIVE)?;
             orbit.require_stable()?;
             assert!(orbit.closure_error() <= 1.);

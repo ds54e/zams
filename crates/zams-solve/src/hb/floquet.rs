@@ -124,13 +124,22 @@ fn charge_step(
             out[j].re = c.row(r).iter().map(|&(col, v)| v * rhs[col]).sum();
         }
     }
-    // A fixed capacitor outside a reduced charge map can still launch a
-    // wave. Keep the forward solve for each omitted nonzero C row.
-    // Transposing changes cancellation and can hide a nonzero or NaN launch.
+    // A fixed capacitor outside a reduced charge map can still launch a wave.
     if !ports.is_empty() && !launches {
-        launches = (0..c.dim()).any(|row| {
-            c.row(row).iter().any(|&(_, v)| v != 0.) && !rows.contains(&row) && solve(row, rhs)
-        });
+        let stores_charge = |i| c.row(i).iter().any(|&(_, v)| v != 0.);
+        launches = (0..c.dim()).any(|i| stores_charge(i) && !rows.contains(&i) && solve(i, rhs));
+        // Forward and transpose solves round differently. Count a nonzero
+        // or NaN in either direction, probing each launch node separately.
+        // A transfer that rounds to zero in both solves remains invisible.
+        if !launches && (!rows.is_empty() || (0..c.dim()).any(stores_charge)) {
+            launches = ports.iter().flat_map(|p| &p.launch).any(|(node, _)| {
+                rhs.fill(0.);
+                rhs[node.0] = 1.;
+                lu.solve_transpose(rhs, work);
+                rows.iter().any(|&i| rhs[i] != 0.)
+                    || (0..c.dim()).any(|i| rhs[i] != 0. && stores_charge(i))
+            });
+        }
     }
     if step.iter().flatten().any(|z| !z.is_finite()) {
         return Err(error("non-finite HB PNoise variational step"));

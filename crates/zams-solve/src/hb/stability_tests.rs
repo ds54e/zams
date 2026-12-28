@@ -1302,7 +1302,8 @@ fn reverse_level_one_mixed_charge_uses_emission_scaled_voltage() -> Result<()> {
         // TT*G' jumps by 4/3 going left, then falls as |V|^-5.
         // The depletion slope is continuous through the leakage join.
         let right = 1e-9 * 1e-3 * (-3_f64).exp() / vt.powi(2);
-        for v in [join, join.next_down(), -4. * vt] {
+        // Only at -4 VT does the reverse slope -4G/V coincide with G/VT.
+        for v in [join, join.next_down(), -4. * vt, -5. * vt] {
             let diffusion = if v == join {
                 right
             } else {

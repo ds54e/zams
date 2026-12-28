@@ -297,3 +297,39 @@ fn second_omitted_storage_row_launches_despite_transpose_cancellation() -> Resul
     }
     Ok(())
 }
+
+#[test]
+fn charge_launch_can_cancel_in_the_forward_solve() -> Result<()> {
+    let ports = [WavePort {
+        input: Node(2),
+        launch: vec![(Node(0), 1.)],
+        group: 0,
+    }];
+    // The forward solve cancels 1/d against the stored reciprocal.
+    // The transpose computes 6/d - 6*(1/d), exposing roundoff for d = 5.
+    for d in [4., 5.] {
+        let mut g = Matrix::new(3);
+        g.add(0, 0, 1. / 6.);
+        g.add(0, 1, 1.);
+        g.add(0, 2, 1. / d);
+        g.add(1, 1, d);
+        g.add(1, 2, 1.);
+        g.add(2, 2, 1.);
+        // A retained row can carry charge even where its current C row vanishes.
+        for (rows, cap) in [(&[][..], 1.), (&[2][..], 1.), (&[2][..], 0.)] {
+            let mut c = Matrix::new(3);
+            c.add(2, 2, cap);
+            let mut step = StepScratch::new(3, rows.len(), 1);
+            let result = step.driven(&(g.clone(), c), rows, &ports, 0., 1.);
+            assert_eq!(step.returns[0].re, 0.);
+            assert_eq!(step.charge_drives_wave, d == 5.);
+            if d == 4. || cap == 0. {
+                result?;
+            } else {
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains("dynamic wave feedback"), "{err}");
+            }
+        }
+    }
+    Ok(())
+}
