@@ -352,11 +352,21 @@ fn clipper_shooting_pac_agrees_with_hb_across_the_baseband() -> Result<()> {
     Ok(())
 }
 
+fn conversion_bits(bands: &[Vec<Z>], xf: &crate::XfTable, noise: f64) -> Vec<u64> {
+    bands
+        .iter()
+        .flatten()
+        .chain(xf.points.iter().flat_map(|p| &p.gains))
+        .flat_map(|z| [z.re.to_bits(), z.im.to_bits()])
+        .chain([noise.to_bits()])
+        .collect()
+}
+
 #[test]
 fn base_crowding_conversion_and_device_noise_match_shooting() -> Result<()> {
-    let run = |workers, irb, drive, k| -> Result<_> {
+    let run = |workers, bias, irb, drive, k| -> Result<_> {
         let c = crate::parse_netlist(&format!(
-            "Vb in 0 SIN(0.8 {drive} 10meg)
+            "Vb in 0 SIN({bias} {drive} 10meg)
              Rb in b 100
              Q1 o b e qn
              Re e 0 50
@@ -369,60 +379,90 @@ fn base_crowding_conversion_and_device_noise_match_shooting() -> Result<()> {
         let rhs = c.ac_rhs(Some("vb"))?;
         let hz = 1.234e6;
         let hb = c.harmonic_balance(1e7, k)?;
-        let pac = c.hb_pac(&hb, hz, &rhs)?[k][out.0];
-        let xf = c.hb_pxf(&hb, hz, (out, GROUND))?.points[k].gains[0];
+        let bands = c.hb_pac(&hb, hz, &rhs)?;
+        let pac = bands[k][out.0];
+        let xf = c.hb_pxf(&hb, hz, (out, GROUND))?;
         let noise = c
             .hb_model_noise(&hb, hz, [(out, GROUND); 2], false)?
             .output_psd[0][0]
             .re;
         let orbit = shoot_fixed(c, workers, 1e-7, 5e-10, 10)?;
-        assert!((xf - pac).abs() < 1e-9);
-        assert!((pac - orbit.pac(hz, &rhs, out, 0)?.sideband).abs() < 1e-6);
+        assert!((xf.points[k].gains[0] - pac).abs() < 1e-9);
+        let reference = orbit.pac(hz, &rhs, out, 0)?.sideband;
+        assert!((pac - reference).abs() < (1e-7 * reference.abs()).min(1e-6));
         close(
             noise,
             orbit.model_noise(hz, (out, GROUND), NoiseReadout::TimeAverage, false)?,
             1e-6,
         );
-        if irb == 1e-4 && drive == "1m" {
+        if bias == 0.8 && irb == 1e-4 && drive == "1m" {
             close(noise, 1.891616193e-16, 1e-8);
         }
-        Ok([pac.re, pac.im, xf.re, xf.im, noise].map(f64::to_bits))
+        Ok(conversion_bits(&bands, &xf, noise))
     };
-    for (irb, drive, k) in [
-        (1e-6, "1m", 9),
-        (1e-4, "1m", 9),
-        (1e-2, "1m", 15),
-        (5e-3, "1u", 9),
-        (1e-2, "10u", 9),
-        (1e-4, "1u", 3),
-        (1e-4, "10u", 31),
-        (1e-4, "30m", 15),
+    for (bias, irb, drive, k) in [
+        (0.8, 1e-6, "1m", 9),
+        (0.8, 1e-4, "1m", 9),
+        (0.8, 1e-2, "1m", 15),
+        (0.8, 5e-3, "1u", 9),
+        (0.8, 1e-2, "10u", 9),
+        (0.8, 1e-4, "1u", 3),
+        (0.8, 1e-4, "10u", 31),
+        (0.8, 1e-4, "30m", 15),
+        // Small drops across the base resistance and cancellation in the
+        // crowding slope can exhaust the initial grids' roundoff budget.
+        (0.8, 1e-6, "1u", 3),
+        (0.8, 1e-2, "1u", 3),
+        (0.75, 1e-6, "1m", 9),
+        (0.6, 1e-4, "1m", 9),
+        (0.8, 5e-2, "1m", 9),
     ] {
-        assert_eq!(run(1, irb, drive, k)?, run(4, irb, drive, k)?);
+        let reference = run(1, bias, irb, drive, k)?;
+        for workers in [4, 8] {
+            assert_eq!(reference, run(workers, bias, irb, drive, k)?);
+        }
     }
     Ok(())
 }
 
 #[test]
 fn bsim4_source_degeneration_preserves_conversion_and_load_noise() -> Result<()> {
-    let run = |workers| -> Result<_> {
-        let c = crate::parse_netlist(
-            "Vg g 0 SIN(0.6 1m 10meg)
+    let run = |workers, drive| -> Result<_> {
+        let c = crate::parse_netlist(&format!(
+            "Vg g 0 SIN(0.6 {drive} 10meg)
              M1 o g s 0 n w=10u l=1u
              Rs s 0 50
              Rc vcc o 500
              Vcc vcc 0 1.8
              .model n nmos level=54",
-        )?;
+        ))?;
         c.set_osdi_workers(workers);
         let out = c.node("o").unwrap();
         let hz = 1.234e6;
         let hb = c.harmonic_balance(1e7, 9)?;
-        let pac = c.hb_pac(&hb, hz, &c.ac_rhs(Some("vg"))?)?[9][out.0];
+        let bands = c.hb_pac(&hb, hz, &c.ac_rhs(Some("vg"))?)?;
+        let pac = bands[9][out.0];
         let xf = c.hb_pxf(&hb, hz, (out, GROUND))?;
         let gate = xf.points[9].gains[1];
         assert!((gate - pac).abs() < 1e-9);
-        assert!((pac - Z::new(-0.78713134, 0.000208881)).abs() < 1e-7);
+        if drive == "1m" {
+            assert!((pac - Z::new(-0.78713134, 0.000208881)).abs() < 1e-7);
+        } else {
+            // At 1 nV the modulation of dQs/dVd is barely resolved.
+            // The center gain should agree with the DC linearization.
+            let ac = c.map_ac_frequencies(
+                &[hz],
+                Some("vg"),
+                workers,
+                &crate::linear::Backend::Sparse,
+                |p| p.x[out.0],
+            )?;
+            assert!((pac - ac[0]).abs() < 1e-10);
+            // The first conversion sideband scales with pump amplitude.
+            // Compare to the resolved 1 uV drive divided by 1000.
+            let upper = Z::new(4.03747356e-13, 4.75545044e-10);
+            assert!((bands[10][out.0] - upper).abs() < 1e-5 * upper.abs());
+        }
         // The built-in BSIM4 has no intrinsic noise hook. Project only
         // the load's Norton noise and compare to a series voltage
         // source in the supply lead, summed over all PXF input bands.
@@ -438,9 +478,14 @@ fn bsim4_source_degeneration_preserves_conversion_and_load_noise() -> Result<()>
             .re;
         let power = xf.points.iter().map(|p| p.gains[0].norm2()).sum::<f64>();
         close(noise, 4. * KB * TEMP * 500. * power, 1e-8);
-        Ok([pac.re, pac.im, gate.re, gate.im, noise].map(f64::to_bits))
+        Ok(conversion_bits(&bands, &xf, noise))
     };
-    assert_eq!(run(1)?, run(4)?);
+    for drive in ["1m", "1n"] {
+        let reference = run(1, drive)?;
+        for workers in [4, 8] {
+            assert_eq!(reference, run(workers, drive)?);
+        }
+    }
     Ok(())
 }
 

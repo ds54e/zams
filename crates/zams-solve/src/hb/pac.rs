@@ -6,7 +6,7 @@ use super::{fft, BandSolves, Circuit, HarmonicBalance, Jacobian, Operator, GROUN
 use crate::floquet::GmresWorkspace;
 use crate::linear::parallel;
 use crate::sparse_lu::{ComplexGpLu, CscPattern, SparseLuBackend};
-use crate::{error, Node, Result, XfPoint, XfTable};
+use crate::{api::AmsError, error, Node, Result, XfPoint, XfTable};
 use std::f64::consts::TAU;
 use std::sync::{Arc, OnceLock};
 
@@ -81,6 +81,30 @@ pub(super) struct PreparedConversion {
     prototype: OnceLock<Result<ComplexGpLu>>,
     terms: Arc<ConversionTerms>,
 }
+
+// Only broadband disagreement in AC bins can request more samples. Keep
+// this separate from a failed check, which must abort even on a coarse grid.
+#[derive(Debug)]
+pub(super) enum GridError {
+    Failed(AmsError),
+    Refine(AmsError),
+}
+
+impl From<AmsError> for GridError {
+    fn from(err: AmsError) -> Self {
+        Self::Failed(err)
+    }
+}
+
+impl GridError {
+    pub(super) fn into_error(self) -> AmsError {
+        match self {
+            Self::Failed(e) | Self::Refine(e) => e,
+        }
+    }
+}
+
+type GridResult<T> = std::result::Result<T, GridError>;
 
 impl std::fmt::Debug for PreparedConversion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -385,7 +409,7 @@ impl Circuit {
             self.hb_forcing(f0, k)?;
             self.worker_clone()?
         };
-        let knees = if matches!(analysis, SidebandAnalysis::Autonomous) {
+        let mut knees = if matches!(analysis, SidebandAnalysis::Autonomous) {
             ChargeKnees::default()
         } else {
             ChargeKnees::new(self, &orbit.harmonics)
@@ -404,6 +428,46 @@ impl Circuit {
             // Autonomous PXF checks the neutral phase mode in hb_sideband_system.
             super::stability::driven(self, orbit, &local)?;
         }
+        // Quadrupling the density halves the typical Fourier error from
+        // uncorrelated sample noise. Bound both work and mesh storage.
+        const MAX_GRID: usize = 16 * super::MAX_COLLOCATION;
+        let can_refine = matches!(analysis, SidebandAnalysis::Probe | SidebandAnalysis::Noise)
+            && n == conversion_grid(k);
+        let mut size = n;
+        let system = loop {
+            match self.conversion_on_grid(orbit, analysis, &local, size, knees) {
+                Err(GridError::Refine(_)) if can_refine && size < MAX_GRID => {
+                    size = (4 * size).min(MAX_GRID);
+                    // Only the ordinary, knee-free grid can reach this path.
+                    knees = ChargeKnees::default();
+                }
+                result => break result.map_err(GridError::into_error)?,
+            }
+        };
+        // Keep the independent device interpolation check at the original K.
+        super::tangent::verify_regions(
+            self,
+            &orbit.harmonics,
+            super::tangent::verification_count(n),
+        )?;
+        Ok(system)
+    }
+
+    fn conversion_on_grid(
+        &self,
+        orbit: &HarmonicBalance,
+        analysis: SidebandAnalysis,
+        local: &Circuit,
+        n: usize,
+        knees: ChargeKnees,
+    ) -> GridResult<PreparedConversion> {
+        let k = orbit.harmonics.len() - 1;
+        let count = super::tangent::verification_count(n);
+        let refining = n > knees.grid(k);
+        if refining {
+            let bias = orbit.harmonics[0].iter().map(|z| z.re).collect::<Vec<_>>();
+            super::stability::check_mesh(&local.transient_jacobians(0., &bias)?, n + count)?;
+        }
         // Offset by an irrational fraction of the coarse spacing. Aliasing
         // a pump harmonic into DC now changes its sampled phase.
         let offset = TAU * std::f64::consts::FRAC_1_SQRT_2 / n as f64;
@@ -421,7 +485,14 @@ impl Circuit {
         };
         // The odd verification size is coprime to the shifted radix-two grid.
         // A multiple of the coarse grid need not be DC on the fine grid.
-        let samples = sample(&orbit.harmonics, super::tangent::verification_count(n))?;
+        let roots: Vec<_> = (0..count)
+            .map(|j| super::phase(-TAU * j as f64 / count as f64))
+            .collect();
+        let samples = if refining {
+            refined_jacobians(local, &orbit.harmonics, &roots)?
+        } else {
+            sample(&orbit.harmonics, count)?
+        };
         let check = sample(&shifted, n)?;
         if matches!(analysis, SidebandAnalysis::Noise) {
             super::stability::check(self, orbit, &samples, &check, |count| {
@@ -430,12 +501,8 @@ impl Circuit {
         }
         let check_tail =
             matches!(analysis, SidebandAnalysis::Scattering) && self.traits().nonlinear();
-        let count = samples.len();
         // The fine grid is odd. Only retained bins enter the conversion.
-        let roots: Vec<_> = (0..count)
-            .map(|j| super::phase(-TAU * j as f64 / count as f64))
-            .collect();
-        let system = PreparedConversion::from_grid(
+        PreparedConversion::from_grid(
             samples,
             check,
             ConversionLayout::single_tone(k, offset, knees),
@@ -448,10 +515,33 @@ impl Circuit {
                 grid::direct(fine, retained, &roots, false);
                 fine[..retained.len()].copy_from_slice(retained);
             },
-        )?;
-        super::tangent::verify_regions(self, &orbit.harmonics, count)?;
-        Ok(system)
+        )
     }
+}
+
+// On the dense odd grid, sum only the K conjugate pairs and add the bias
+// once. Repeatedly rounding small AC terms into the DC voltage can swamp
+// a device's terminal difference. This also avoids a quadratic padded DFT.
+fn refined_jacobians(local: &Circuit, x: &[Vec<Z>], roots: &[Z]) -> Result<Vec<Jacobian>> {
+    let mut state = vec![0.; x[0].len()];
+    (0..roots.len())
+        .map(|i| {
+            state.fill(0.);
+            for (h, band) in x.iter().enumerate().skip(1) {
+                let w = roots[i * h % roots.len()].conj();
+                for (v, &z) in state.iter_mut().zip(band) {
+                    *v += (w * z).re;
+                }
+            }
+            for (v, dc) in state.iter_mut().zip(&x[0]) {
+                *v = dc.re + 2. * *v;
+                if !v.is_finite() {
+                    return Err(error("non-finite HB conversion bias"));
+                }
+            }
+            local.transient_jacobians(0., &state)
+        })
+        .collect()
 }
 
 impl SidebandAnalysis {
@@ -502,13 +592,15 @@ fn check_bins(peak: f64, ac: f64, bins: impl Iterator<Item = (Z, Z)>) -> Option<
     })
 }
 
+// Some(h) requests a new grid pair. Only None certifies the coefficients.
 fn checked_spectrum(
     fine: &mut [Z],
     coarse: &mut [Z],
-    bins: &[FourierBin],
+    layout: &ConversionLayout,
     knee: bool,
     transform: &impl Fn(&mut [Z], &mut [Z]),
-) -> Result<()> {
+) -> Result<Option<usize>> {
+    let bins = &layout.bins;
     let peak = fine
         .iter()
         .chain(coarse.iter())
@@ -540,21 +632,39 @@ fn checked_spectrum(
                 .fold(0., f64::max);
             // The independent odd grid uses a direct complex sum. Its
             // accumulation error is absent from the radix-two estimate.
-            let dft = 2. * fine.len() as f64 * f64::EPSILON * peak;
+            // Refinement must not increase the original DFT allowance.
+            let base = super::tangent::verification_count(layout.knees.grid(bins.len() / 2));
+            let dft = 2. * fine.len().min(base) as f64 * f64::EPSILON * peak;
             let ac = (dft + 8. * median)
                 .min(super::VERIFY_RTOL * retained)
                 .min(1e-10 * peak);
-            if median.is_finite() && check_bins(peak, ac, coefficients).is_none() {
-                return Ok(());
+            if median.is_finite() {
+                if check_bins(peak, ac, coefficients.clone()).is_none() {
+                    return Ok(None);
+                }
+                // A large FFT tail alone can be real signal. Require the
+                // *differences* to be broadband too. Use the lower median
+                // so even at K=1 a single folded tone cannot set it. This
+                // only requests new samples, never accepts these bins.
+                tail.clear();
+                tail.extend(coefficients.clone().skip(1).map(|(a, b)| (a - b).abs()));
+                let mid = (tail.len() - 1) / 2;
+                let spread = *tail.select_nth_unstable_by(mid, f64::total_cmp).1;
+                let retry = (8. * spread).min(1e-8 * peak);
+                if spread.is_finite() && check_bins(peak, retry, coefficients).is_none() {
+                    return Ok(Some(h));
+                }
             }
         }
-        return Err(error(format!(
-            "unresolved HB PAC Jacobian harmonic {h} on {} and {} samples",
-            coarse.len(),
-            fine.len()
-        )));
+        return Err(unresolved_harmonic(h, coarse.len(), fine.len()));
     }
-    Ok(())
+    Ok(None)
+}
+
+fn unresolved_harmonic(h: usize, coarse: usize, fine: usize) -> AmsError {
+    error(format!(
+        "unresolved HB PAC Jacobian harmonic {h} on {coarse} and {fine} samples"
+    ))
 }
 
 // The MOS current is continuous through cutoff and pinch-off, but its
@@ -668,6 +778,7 @@ impl PreparedConversion {
                 MosGrid::transform(&coarse.nodes, b, k);
             },
         )
+        .map_err(GridError::into_error)
     }
 
     // Only the differences -2K..2K enter the bordered transpose. Sample
@@ -709,7 +820,7 @@ impl PreparedConversion {
         check_tail: bool,
         grid: GridTransform,
         transform: impl Fn(&mut [Z], &mut [Z]) + Sync,
-    ) -> Result<Self> {
+    ) -> GridResult<Self> {
         let pattern = CscPattern::from_matrix(&samples[0].0)?.pattern;
         let mut plan = Self::from_slots(
             pattern,
@@ -733,15 +844,14 @@ impl PreparedConversion {
     pub(super) fn from_slots(
         pattern: CscPattern,
         [fine, coarse]: [usize; 2],
-        layout: ConversionLayout,
+        mut layout: ConversionLayout,
         mut grid: GridTransform,
         gather: impl Fn(usize, usize, &mut [Z], &mut [Z]) + Sync,
         transform: impl Fn(&mut [Z], &mut [Z]) + Sync,
-    ) -> Result<Self> {
+    ) -> GridResult<Self> {
         let mut means = Vec::with_capacity(pattern.row_idx.len());
         let mut constant = Some(Vec::with_capacity(pattern.row_idx.len()));
-        let mut shifts: Vec<_> = layout
-            .pairs
+        let mut shifts: Vec<_> = std::mem::take(&mut layout.pairs)
             .into_iter()
             .map(|pairs| MixingShift {
                 pairs,
@@ -749,6 +859,7 @@ impl PreparedConversion {
             })
             .collect();
         let width = fine + coarse;
+        let mut refine = None;
         grid.run(
             pattern.row_idx.len(),
             2 * width,
@@ -763,13 +874,17 @@ impl PreparedConversion {
                 let exact = (g.iter().all(|&x| x == g[0]) && c.iter().all(|&x| x == c[0]))
                     .then_some((g[0].re, c[0].re));
                 // Separate transforms preserve the precision of small charges.
+                let mut retry = None;
                 for (values, knee) in [(g, false), (c, layout.knees.contains(row, col))] {
                     let (a, b) = values.split_at_mut(fine);
-                    checked_spectrum(a, b, &layout.bins, knee, &transform)?;
+                    retry = retry.or(checked_spectrum(a, b, &layout, knee, &transform)?);
                 }
-                Ok((col, exact))
+                Ok((col, exact, retry))
             },
-            |slot, bins, &(col, exact)| {
+            |slot, bins, &(col, exact, retry)| {
+                // Check every slot before retrying. An alias in another
+                // entry must still fail on this mesh, in any thread count.
+                refine = refine.or(retry);
                 // Commit in CSC order, including the first sample's zero sign.
                 let row = pattern.row_idx[slot];
                 if let Some(pair) = exact {
@@ -790,6 +905,9 @@ impl PreparedConversion {
             },
         )?;
 
+        if let Some(h) = refine {
+            return Err(GridError::Refine(unresolved_harmonic(h, coarse, fine)));
+        }
         Ok(Self {
             pattern,
             prototype: OnceLock::new(),
@@ -1268,7 +1386,7 @@ mod tests {
         let err = checked_spectrum(
             &mut samples(129),
             &mut samples(64),
-            &layout.bins,
+            &layout,
             false,
             &|a, b| {
                 fft(a, false);
@@ -1277,6 +1395,69 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("Jacobian harmonic 2"), "{err}");
+    }
+
+    #[test]
+    fn resolved_high_harmonics_cannot_trigger_a_retry_for_an_isolated_fold() {
+        // Through 2K the retained harmonics can occupy most of the FFT
+        // tail. Only h=2 disagrees, even though the tail median is large.
+        let samples = |n| {
+            (0..n)
+                .map(|j| {
+                    let t = TAU * j as f64 / n as f64;
+                    let high = (16..=30).map(|h| (f64::from(h) * t).cos()).sum::<f64>();
+                    Z::new(1. + 0.001 * high + 1e-9 * (62. * t).cos(), 0.)
+                })
+                .collect::<Vec<_>>()
+        };
+        let err = checked_spectrum(
+            &mut samples(129),
+            &mut samples(64),
+            &ConversionLayout::single_tone(15, 0., ChargeKnees::default()),
+            false,
+            &|a, b| {
+                fft(a, false);
+                fft(b, false);
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Jacobian harmonic 2"), "{err}");
+    }
+
+    #[test]
+    fn broadband_flow_disagreement_cannot_mask_a_charge_alias() {
+        let run = |alias: f64| {
+            let samples = |n| {
+                (0..n)
+                    .map(|j| {
+                        let t = TAU * j as f64 / n as f64;
+                        let mut g = crate::linear::Matrix::new(1);
+                        let mut c = crate::linear::Matrix::new(1);
+                        // A single sample error spreads uniformly across bins.
+                        // It exceeds the AC cap and cannot certify this grid.
+                        g.add(0, 0, if n == 64 && j == 0 { 1. + 1e-8 } else { 1. });
+                        c.add(0, 0, 1. + 0.25 * t.cos() + alias * (62. * t).cos());
+                        (g, c)
+                    })
+                    .collect()
+            };
+            PreparedConversion::from_grid(
+                samples(129),
+                samples(64),
+                ConversionLayout::single_tone(9, 0., ChargeKnees::default()),
+                false,
+                GridTransform::new(1),
+                |a, b| {
+                    fft(a, false);
+                    fft(b, false);
+                },
+            )
+            .unwrap_err()
+        };
+        assert!(matches!(run(0.), GridError::Refine(_)));
+        assert!(
+            matches!(run(1e-11), GridError::Failed(err) if err.to_string().contains("Jacobian harmonic 2"))
+        );
     }
 
     #[test]

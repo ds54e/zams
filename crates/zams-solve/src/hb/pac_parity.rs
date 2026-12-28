@@ -59,6 +59,11 @@ pub(in super::super) fn reference(
             derotate: phase(-(h as f64) * offset),
         })
         .collect();
+    let layout = ConversionLayout {
+        knees,
+        bins,
+        pairs: Vec::new(),
+    };
     for (col, range) in pattern.col_ptr.windows(2).enumerate() {
         for &row in &pattern.row_idx[range[0]..range[1]] {
             let gather = |samples: &[Jacobian], charge| {
@@ -82,12 +87,14 @@ pub(in super::super) fn reference(
             }
             for (a, b, knee) in [
                 (&mut g, &mut check_g, false),
-                (&mut c, &mut check_c, knees.contains(row, col)),
+                (&mut c, &mut check_c, layout.knees.contains(row, col)),
             ] {
-                checked_spectrum(a, b, &bins, knee, &|a, b| {
+                if let Some(h) = checked_spectrum(a, b, &layout, knee, &|a, b| {
                     fft(b, false);
                     fft(a, false);
-                })?;
+                })? {
+                    return Err(unresolved_harmonic(h, b.len(), a.len()));
+                }
             }
             means.push((g[0].re, c[0].re));
             for (i, shift) in shifts.iter_mut().enumerate() {
@@ -227,7 +234,8 @@ fn zero_slots_still_transform_both_jacobians() -> Result<()> {
             fft(coarse, false);
             fft(fine, false);
         },
-    )?;
+    )
+    .map_err(GridError::into_error)?;
     assert_eq!(calls.load(Ordering::Relaxed), 2 * dim);
     let constant = system.terms.constant.as_ref().unwrap();
     assert_eq!(constant.len(), dim);

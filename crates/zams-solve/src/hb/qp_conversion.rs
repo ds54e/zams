@@ -274,5 +274,6 @@ impl Circuit {
                 coarse.transform(c, false);
             },
         )
+        .map_err(|err| err.into_error())
     }
 }
