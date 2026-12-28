@@ -1548,46 +1548,69 @@ impl Circuit {
         None
     }
 
+    fn diode_contacts(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.core.diodes.iter().filter_map(|d| {
+            let (p, j, _) = self.core.resistors[d.series_resistor?];
+            (p != GROUND && j != GROUND).then_some((p.0, j.0))
+        })
+    }
+
     fn needs_diode_access(&self, cause: &AmsError) -> bool {
         let AmsError::ProtocolViolation(message) = cause else {
             return false;
         };
-        let mut contacts = self.core.diodes.iter().filter_map(|d| d.series_resistor);
         if dc_rank_failure(message) {
-            return contacts.next().is_some();
+            return self.diode_contacts().next().is_some();
         }
-        if message != "DC line search exhausted" || self.core.diodes.is_empty() {
+        let iteration_limit = message == "Newton iteration limit";
+        if !iteration_limit && message != "DC line search exhausted" {
             return false;
         }
-        // A weak string can clear the LU rank threshold but stall in the
-        // line search. Require two KCL rows that cancel to half precision.
+        let mut contacts: Vec<_> = self.diode_contacts().collect();
+        if contacts.is_empty() {
+            return false;
+        }
+        contacts.sort_unstable();
         let w = self.workspace.lock().unwrap();
         let a = &w.matrix;
         // The watchdog leaves the full step in rhs unless a small-step
         // refinement restamped the absolute equations. When available,
-        // require the largest update on the weak pair itself.
+        // require the largest update on the weak group itself.
         let peak = w
             .mode
             .limit
             .then(|| crate::sparse_lu::max_abs(0., w.rhs.iter().copied()));
-        contacts.any(|k| {
-            let (Node(i), Node(j), _) = self.core.resistors[k];
-            if i == GROUND.0
-                || peak.is_some_and(|step| {
-                    !step.is_finite() || step == 0. || w.rhs[i].abs().max(w.rhs[j].abs()) != step
+        // ITL1=1 can stop before Newton verifies an unchanged initial guess.
+        if peak.is_some_and(|step| !step.is_finite() || (step == 0. && !iteration_limit)) {
+            return false;
+        }
+        // Each private junction must be weakly referenced. At a shared
+        // anode all its RS contacts contribute to the same diagonal.
+        let weak = |row, g: f64, edges: &[(usize, usize)]| {
+            let tol = f64::EPSILON.sqrt() * g;
+            g.is_finite()
+                && g > 0.
+                && (a.get(row, row) - g).abs() <= tol
+                && a.row(row).iter().all(|&(k, v)| {
+                    k == row || v.abs() <= tol || edges.binary_search(&(row, k)).is_ok()
                 })
-            {
+        };
+        contacts.chunk_by(|x, y| x.0 == y.0).any(|group| {
+            let i = group[0].0;
+            if peak.is_some_and(|step| {
+                w.rhs[i].abs() != step && !group.iter().any(|&(_, j)| w.rhs[j].abs() == step)
+            }) {
                 return false;
             }
-            let g = -a.get(i, j);
-            let tol = f64::EPSILON.sqrt() * g;
-            let weak = |row| {
-                (a.get(row, row) - g).abs() <= tol
-                    && a.row(row)
-                        .iter()
-                        .all(|&(k, v)| k == i || k == j || v.abs() <= tol)
-            };
-            g.is_finite() && g > 0. && a.get(j, i) == -g && weak(i) && weak(j)
+            let mut total = 0.;
+            for &(_, j) in group {
+                let g = -a.get(i, j);
+                if a.get(j, i) != -g || !weak(j, g, &[(j, i)]) {
+                    return false;
+                }
+                total += g;
+            }
+            weak(i, total, group)
         })
     }
 
@@ -1965,8 +1988,8 @@ impl Circuit {
                 self.dc_newton(t, x, backend, terms, stop)
             };
             if let Err(cause) = &mut result {
-                // SCC work can overwrite the failed tangent.
-                retry_access = !self.traits().osdi && self.needs_diode_access(cause);
+                // Preserve evidence from either side of the SCC retry.
+                retry_access |= !self.traits().osdi && self.needs_diode_access(cause);
                 self.describe_dc_tangent(cause);
             }
             result
@@ -2591,10 +2614,7 @@ impl<'a> DcSearch<'a> {
                 break;
             }
             let balanced = c.dc_converged(self.t, &x, self.terms, &mut w, ResidualCheck::Standard);
-            let pairs = c.core.diodes.iter().filter_map(|d| {
-                let (p, j, _) = c.core.resistors[d.series_resistor?];
-                (p != GROUND).then_some((j.0, p.0))
-            });
+            let pairs = c.diode_contacts().map(|(i, j)| (j, i));
             let Some((mut trial, _)) =
                 solve_access_kcl(&w.matrix, &w.newton_scratch.flow.r, pairs, self.backend)
             else {

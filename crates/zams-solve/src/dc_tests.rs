@@ -1926,6 +1926,137 @@ D4 d out d1"
 }
 
 #[test]
+fn series_diode_access_requires_peak_on_weak_contact() -> Result<()> {
+    let c = crate::parse_netlist(
+        ".model d1 d(rs=1)
+D0 0 mid d1
+D1 mid 0 d1
+D2 mid 0 d1 2
+RL other 0 1k",
+    )?;
+    let mid = c.node("mid").unwrap().0;
+    let other = c.node("other").unwrap().0;
+    let mut w = c.workspace.lock().unwrap();
+    w.mode = EvalMode {
+        limit: true,
+        ..DC_MODE
+    };
+    w.stamp(&c, 0., &c.initial(), Equation::Dc(DcTerms::CLEAN));
+    drop(w);
+
+    // Hold the tangent fixed and move the watchdog's largest update.
+    for (row, expected) in [(other, false), (mid, true), (c.core.diodes[2].p.0, true)] {
+        let mut w = c.workspace.lock().unwrap();
+        w.rhs.fill(0.);
+        w.rhs[mid] = 0.5;
+        w.rhs[row] = -1.;
+        drop(w);
+        for cause in ["DC line search exhausted", "Newton iteration limit"] {
+            assert_eq!(
+                c.needs_diode_access(&error(cause)),
+                expected,
+                "{cause}, row {row}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn parallel_series_diodes_recover_at_low_itl1() -> Result<()> {
+    for (bias, limit) in [(0., 1), (-0.25, 3)] {
+        let mut b = CircuitBuilder::new();
+        b.set_netlist_gmin(1e-12)?;
+        b.itl1 = Some(limit);
+        let rail = b.node("rail");
+        b.current(GROUND, rail, Source::Dc(bias / 1e3));
+        b.resistor(rail, GROUND, 1e3);
+        let diode = DiodeModel {
+            rs: 10.,
+            ..Default::default()
+        };
+        let mid = b.node("mid");
+        b.diode_model(rail, mid, diode)?;
+        b.diode_model(rail, mid, diode)?;
+        let out = b.node("out");
+        b.diode_model(mid, out, diode)?;
+        b.diode_model(mid, out, diode)?;
+        b.resistor(out, GROUND, 1e3);
+        let c = b.build()?;
+        let stop = AtomicBool::new(false);
+        for backend in [Backend::Auto, Backend::Sparse] {
+            let err = c
+                .dc_newton(0., &c.initial(), &backend, DcTerms::CLEAN, &stop)
+                .unwrap_err();
+            assert_eq!(err, error("Newton iteration limit"));
+            assert!(c.needs_diode_access(&err));
+            let run = |workers| -> Result<_> {
+                let c = c.worker_clone()?;
+                c.set_osdi_workers(workers);
+                let x = c.dc(0., &backend)?;
+                assert_eq!(c.dc_stats().stage, 0);
+                assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+                // Equal terminations and identical stages put the shared anode
+                // at half the open-circuit bias. Both diodes feed the load.
+                assert!((x[mid.0] - bias / 2.).abs() < 1e-9, "{x:?}");
+                let drop = (x[out.0] - x[rail.0]) / 2.;
+                let current = diode.isat * (-drop / diode.vt).exp_m1() - 1e-12 * drop;
+                assert!((x[out.0] - 2e3 * current).abs() < 1e-14);
+                Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+            };
+            assert_eq!(run(1)?, run(4)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn series_diode_access_remembers_rank_failure_before_block_retry() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    b.itl1 = Some(1);
+    // The drain floats at cutoff until the block solve sets the gate.
+    let gate = b.node("gate");
+    let drain = b.node("drain");
+    b.voltage(gate, GROUND, Source::Dc(1.));
+    let mut mos = Mos1::new(crate::MosType::Nmos, drain, gate, GROUND, GROUND);
+    mos.gmin = 0.;
+    mos.isat = 0.;
+    b.mos1(mos);
+    // A dominant grounded ladder triggers direct Newton first. Its
+    // well-referenced diode cannot qualify on the later iteration limit.
+    let mut tail = GROUND;
+    for _ in 0..60 {
+        let next = b.private_node();
+        b.resistor(tail, next, 1e3);
+        tail = next;
+    }
+    b.diode_model(
+        tail,
+        GROUND,
+        DiodeModel {
+            rs: 1.,
+            ..Default::default()
+        },
+    )?;
+    let c = b.build()?;
+    let run = |workers| -> Result<_> {
+        let mut c = c.worker_clone()?;
+        c.set_osdi_workers(workers);
+        c.enable_convergence_trace();
+        let x = c.dc(0., &Backend::Auto)?;
+        let attempts = c.convergence_trace().attempts;
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts.iter().all(|a| a.stage == "newton" && !a.success));
+        assert_eq!((attempts[0].iterations, attempts[1].iterations), (0, 1));
+        assert_eq!(x[gate.0], 1.);
+        assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+        Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
 fn series_diode_access_skips_well_conditioned_failures() -> Result<()> {
     // The first solve is well conditioned. Only the required second
     // Newton iteration is missing, so proceed straight to continuation.
