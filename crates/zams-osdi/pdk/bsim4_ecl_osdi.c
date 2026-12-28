@@ -1437,10 +1437,21 @@ static inline void prepare_device(PreparedLane *p,BSIM4instance *h,bool restore,
 // Only the need for analytical partials separates two eligible misses.
 typedef struct { PreparedLane *last; int count; } AxGroup;
 
+#ifdef BSIM4_AX_SIMD
+// param_id identifies every packed setup bit. Compare the live inputs
+// after limiting, including both junctions and the signs of zero.
+static bool same_ax_inputs(const AxLane *a,const AxLane *b) {
+    const size_t start=offsetof(AxLane,CKTtemp);
+    return a->param_id==b->param_id && a->no_tat==b->no_tat &&
+        !memcmp((const unsigned char *)a+start,(const unsigned char *)b+start,
+                offsetof(AxLane,allow_cutoff)-start);
+}
+#endif
+
 static void run_ax(const AxKernel *kernel,AxGroup group,AxLane *rows) {
     // A lone tail resumes at the scalar load with its already limited
-    // bias. This also covers a singleton group and its private correction.
-    if ((group.count & (kernel->width-1))==1) {
+    // bias. A shared tail has multiple consumers and must stay packed.
+    if (group.last && (group.count & (kernel->width-1))==1) {
         group.last->channel=NULL;
         --group.count;
     }
@@ -1635,6 +1646,15 @@ static unsigned prepare_batch(PreparedLane *work,AxLane *rows,BatchLane *lanes,u
             row->no_tat=x->pub.no_tat;
             row->allow_cutoff=use_sky && eligible && p->res;
             row->cutoff=false;
+#ifdef BSIM4_AX_SIMD
+            // Exact loads share one kernel and never take cutoff. Keep
+            // publication, access currents and limiter corrections per device.
+            if (!residual && values.count>1 && same_ax_inputs(row-1,row)) {
+                p->channel=row-1;
+                --values.count;
+                values.last=NULL;
+            }
+#endif
         }
     } while (kernel && ready<count && ready<AX_BATCH);
     if (values.count) run_ax(kernel,values,rows);
@@ -1810,7 +1830,7 @@ static void eval_batch_impl(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
             // Native RHS = G*Vlimited - F. The direct loader has already
             // folded the same row-ordered products into F and LR.
             if (!overwrite || c->limited) memset(x->lr,0,sizeof x->lr);
-            if (ax && use_sky && !c->limited) {
+            if (use_sky && !c->limited) {
                 sky130_current(x->pub.layout,x->mat_r,v,rhs,x->f);
             } else {
                 for (int r=0;r<N;r++) x->f[r]=-rhs[r];

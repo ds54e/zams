@@ -622,6 +622,59 @@ fn mx_access_arena(lib: &Arc<OsdiLibrary>, layout: u8, polarity: i32) -> Result<
     b.setup(300.15, &[0, 1, 2, 3], 4)
 }
 
+#[test]
+fn shared_channel_keeps_individual_access_currents_and_limiter_states() -> Result<()> {
+    let Some(dir) = fixtures() else { return Ok(()) };
+    let lib = mx_library(dir)?;
+    let bindings: [[u32; 9]; 16] =
+        std::array::from_fn(|i| std::array::from_fn(|j| (i * 9 + j) as u32));
+    let run = |policy| -> Result<_> {
+        let mut devices = (0..16)
+            .map(|_| mx_access_arena(&lib, 3, 1))
+            .collect::<Result<Vec<_>>>()?;
+        let mut trace = Vec::new();
+        // Distinct external drain drops prevent whole-stamp replay. Leave
+        // one shared channel at the end of a full four- or eight-wide pack.
+        for (unique, gate, flags, stamp) in [
+            (0, 0.9, ANALYSIS_DC | ANALYSIS_STATIC, MappedStamp::Newton),
+            (4, 1.1, ANALYSIS_TRAN, MappedStamp::Transient(1e9)),
+            (8, 1.1, ANALYSIS_TRAN, MappedStamp::Residual),
+            (0, -0.5, ANALYSIS_TRAN, MappedStamp::Newton),
+            (0, 5., ANALYSIS_TRAN | ENABLE_LIM, MappedStamp::Newton),
+        ] {
+            let mut x = Vec::new();
+            for i in 0..16 {
+                let d = 0.8 + i as f64 * 0.01;
+                let g = gate + i.min(unique) as f64 * 0.02;
+                // Change only one junction at a time at the negative gate bias.
+                let sb = if gate < 0. && i == 1 { -0.03 } else { -0.12 };
+                let db = if gate < 0. && i == 3 { -0.04 } else { -0.11 };
+                x.extend([d, g, 0., -0.07, 0.75, 0., -0.1, sb, db]);
+            }
+            OsdiArena::eval_batch_impl(
+                devices.iter_mut().enumerate(),
+                &x,
+                |i| Ok(&bindings[i]),
+                1e-9,
+                flags,
+                1e-12,
+                stamp,
+                policy,
+                |_, out| {
+                    assert_eq!(out.limited, flags & ENABLE_LIM != 0);
+                    trace.extend(crate::mock::fingerprint(out));
+                },
+            )?;
+            for a in &devices {
+                trace.extend(a.state_slice().iter().map(|x| x.to_bits()));
+            }
+        }
+        Ok(trace)
+    };
+    assert_eq!(run(BatchPolicy::Berkeley)?, run(BatchPolicy::Scalar)?);
+    Ok(())
+}
+
 fn check_mx_taylor_batch(stamp: BatchStamp, limiting: u32) -> Result<()> {
     let Some(dir) = fixtures() else { return Ok(()) };
     let setup = |lib: Arc<OsdiLibrary>| {

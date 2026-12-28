@@ -17267,12 +17267,17 @@ mod tests {
             x.fill(0.);
             n.eval(1., &x, EvalMode { init: true, ..mode }, 0., true)?;
             assert!(n.limited && !check(n));
-            // The first two scalar callbacks write corrections before the
-            // missing pin fails. Colored callbacks all precede scatter.
+            // Only scalar callbacks publish the rail before the missing
+            // pin fails. Colored batches keep it private until the merge.
             assert!(n.eval(2., &[0.96], mode, 0., true).is_err());
             assert_eq!(check(n), !colored);
             n.restore(&saved)?;
             check(n);
+            // Let the first batch write a public row before the next fails.
+            // A fused pass must release its correction counts on error too.
+            assert!(n.eval(2., &[0.96, 0.96], mode, 0., true).is_err());
+            check(n);
+            n.restore(&saved)?;
             n.eval(3., &x, mode, 0., true)?;
             assert!(!check(n));
             x.fill(0.96);
@@ -18109,10 +18114,23 @@ mod tests {
                     trace.extend(a.state_slice().iter().map(|v| v.to_bits()));
                 }
             }
+            // Change the bias twice to exercise both initial capture and
+            // refresh of the residual-only limiter history.
+            let n = w.native.as_mut().unwrap();
+            for v in [0.9, 1.1] {
+                x[gate.0] = v;
+                n.eval_locked(2e-9, &x, EvalMode::SAMPLE, c.core.gmin, false, &mut arenas)?;
+                for field in [&n.f, &n.q, &n.current_scale, &n.local_charge] {
+                    trace.extend(field.iter().map(|v| v.to_bits()));
+                }
+                for a in &arenas.devices {
+                    trace.extend(a.state_slice().iter().map(|v| v.to_bits()));
+                }
+            }
             Ok(trace)
         };
         let reference = run(1, false)?;
-        for (workers, cached) in [(4, false), (1, true), (4, true)] {
+        for (workers, cached) in [(4, false), (8, false), (1, true), (4, true), (8, true)] {
             let actual = run(workers, cached)?;
             assert_eq!(actual.len(), reference.len());
             assert_eq!(
@@ -18595,7 +18613,12 @@ mod tests {
         let h = 2f64.powi(-32);
         for preset in [abi::EVAL_BYPASS_MX, abi::EVAL_BYPASS_AX] {
             let run = |observe: bool| -> Result<_> {
-                let (builder, _, _) = bsim4_bypass_builder(path, h)?;
+                let (mut builder, _, _) = bsim4_bypass_builder(path, h)?;
+                // Observe native AX/MX hits even when the local build matches
+                // the toolchain receipt and solver anchors could serve them.
+                for (recipe, _) in &mut builder.libraries.recipes {
+                    recipe.experimental_anchor = false;
+                }
                 let c = builder.build()?;
                 let config = Config {
                     reduced_newton: true,

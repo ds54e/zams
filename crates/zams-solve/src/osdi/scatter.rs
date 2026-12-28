@@ -1504,25 +1504,48 @@ impl BatchPlan {
         dst: &Targets<'_>,
         request: &DeviceEvaluation<'_>,
     ) {
+        let mut write = self.writer(tile, dst, request);
+        for (j, Stamp(stamp)) in outputs.iter().flat_map(|o| &o.stamps).enumerate() {
+            if let Some(out) = stamp {
+                write(j, out);
+            }
+        }
+    }
+
+    // One writer per reduction batch. A callback boundary must never reset
+    // a private sum or change lane order.
+    fn writer<'a>(
+        &'a self,
+        tile: &'a mut Tile,
+        dst: &'a Targets<'_>,
+        request: &DeviceEvaluation<'_>,
+    ) -> impl FnMut(usize, &zams_osdi::InstanceEvalOutput<'_>) + 'a {
         let limit = dst.limit;
         let fresh = !request.latent;
         let jac = request.need_jacobian;
         let combined = request.combined;
-        tile.bound = f64::INFINITY;
-        tile.limited = false;
-        tile.corrections = Corrections::default();
+        let Tile {
+            corrections,
+            sums,
+            bound,
+            limited,
+            ..
+        } = tile;
+        *bound = f64::INFINITY;
+        *limited = false;
+        *corrections = Corrections::default();
         let dst = Writer {
             targets: dst,
-            corrections: &tile.corrections,
+            corrections,
         };
         // A latent device can skip the planned first writer.
         if !fresh {
-            tile.sums.fill([0.; 3]);
+            sums.fill([0.; 3]);
         }
 
-        let mut add = |f, s: u32, v: [f64; 3]| {
+        let mut add = move |f, s: u32, v: [f64; 3]| {
             if s & PRIVATE != 0 {
-                let sum = &mut tile.sums[(s & !(PRIVATE | FIRST)) as usize];
+                let sum = &mut sums[(s & !(PRIVATE | FIRST)) as usize];
                 // Initialize only the lanes consumed by this pass. As with
                 // public slots, the first addition must start at positive zero.
                 let first = fresh && s & FIRST != 0;
@@ -1545,12 +1568,10 @@ impl BatchPlan {
                 }
             }
         };
-        // A job boundary must never reset a private sum or change lane order.
-        for (j, Stamp(stamp)) in outputs.iter().flat_map(|o| &o.stamps).enumerate() {
-            let Some(out) = stamp else { continue };
-            tile.limited |= out.limited;
+        move |j, out| {
+            *limited |= out.limited;
             if let Some(h) = out.bound_step {
-                tile.bound = tile.bound.min(h);
+                *bound = bound.min(h);
             }
             self.scatter_device(j, out, jac, combined, &mut add);
         }
@@ -2045,8 +2066,18 @@ impl Colors {
         endpoint: bool,
         request: &DeviceEvaluation<'_>,
     ) -> Result<(bool, f64, u64, u64)> {
+        // A single color gives each batch exclusive public destinations.
+        // When enough batches can run independently, consume each stamp on
+        // its evaluating thread, keeping the original callback boundaries.
+        let fused = self.color_sizes.len() == 1
+            && (workers == 1 || self.batches.len() >= 2 * workers)
+            && counters.is_none()
+            && bypass.is_none()
+            && taylor.is_none()
+            && request.trial.is_none();
         if let Some(plan) = self.endpoint.as_ref().filter(|_| {
-            endpoint
+            !fused
+                && endpoint
                 && !request.mode.limit
                 && !request.need_jacobian
                 && !request.latent
@@ -2072,6 +2103,59 @@ impl Colors {
             devices.len().div_ceil(EVAL_DEVICES),
             workspace.outputs.len()
         );
+        if fused {
+            let mut rest = charge;
+            let jobs = self
+                .batches
+                .iter()
+                .zip(&mut workspace.tiles)
+                .zip(arenas.chunks_mut(size))
+                .map(|((plan, tile), native)| {
+                    let local = endpoint.then(|| {
+                        let (local, tail) =
+                            std::mem::take(&mut rest).split_at_mut(plan.charge.len());
+                        rest = tail;
+                        local
+                    });
+                    (plan, tile.0.get_mut().unwrap(), native, local)
+                });
+            let result = eval_jobs(jobs, workers, |(plan, tile, native, mut local)| {
+                let mut write = plan.writer(tile, &dst, request);
+                for (i, chunk) in native.chunks_mut(EVAL_DEVICES).enumerate() {
+                    let offset = i * EVAL_DEVICES;
+                    OsdiArena::eval_mapped_batch_indexed(
+                        chunk.iter_mut().enumerate(),
+                        request.x,
+                        |j| plan.binding(offset + j),
+                        request.t,
+                        request.flags,
+                        request.bias(),
+                        request.mapped_stamp(),
+                        |j, out| {
+                            let j = offset + j;
+                            if let Some(q) = &mut local {
+                                let range =
+                                    plan.device_offsets[j][0]..plan.device_offsets[j + 1][0];
+                                q[range].copy_from_slice(out.q);
+                            }
+                            write(j, &out);
+                        },
+                    )
+                    .map_err(native_error)?;
+                }
+                Ok(())
+            });
+            result.inspect_err(|_| {
+                // A failed pass skips the merge. Discard its partial counts.
+                for tile in &mut workspace.tiles {
+                    tile.0.get_mut().unwrap().corrections = Corrections::default();
+                }
+            })?;
+            let _scatter = crate::profiling::Stage::Scatter.enter();
+            let (limited, bound) =
+                self.merge_tiles(&mut workspace.tiles, &dst, request, corrections);
+            return Ok((limited, bound, 0, 0));
+        }
         let mut outputs = std::mem::take(&mut workspace.outputs);
         let mut taylor = taylor.unwrap_or_default().chunks_mut(EVAL_DEVICES);
         let mut counters = counters
@@ -2224,8 +2308,6 @@ impl Colors {
         }
     }
 
-    // All colors have joined. Merge in netlist batch order regardless of
-    // color, worker count or completion order.
     fn merge_private(
         &self,
         workspace: &mut Workspace,
@@ -2233,18 +2315,35 @@ impl Colors {
         request: &DeviceEvaluation<'_>,
         corrections: &Corrections,
     ) -> (bool, f64, u64, u64) {
+        let (limited, bound) = self.merge_tiles(&mut workspace.tiles, dst, request, corrections);
+        let mut hits = 0;
+        let mut checked = 0;
+        for output in &workspace.outputs {
+            hits += output.counts.0;
+            checked += output.counts.1;
+        }
+        (limited, bound, hits, checked)
+    }
+
+    // All colors have joined. Merge in netlist batch order regardless of
+    // color, worker count or completion order.
+    fn merge_tiles(
+        &self,
+        tiles: &mut [AlignedTile],
+        dst: &Targets<'_>,
+        request: &DeviceEvaluation<'_>,
+        corrections: &Corrections,
+    ) -> (bool, f64) {
         let dst = Writer {
             targets: dst,
             corrections,
         };
         let mut limited = false;
         let mut bound = f64::INFINITY;
-        let mut hits = 0;
-        let mut checked = 0;
         let jac = request.need_jacobian;
         let combined = request.combined.is_some();
         let fresh = !request.latent;
-        for (plan, slot) in self.batches.iter().zip(&mut workspace.tiles) {
+        for (plan, slot) in self.batches.iter().zip(tiles) {
             let batch = slot.0.get_mut().unwrap();
             // Batches and their private sums already follow netlist order.
             for (&(f, s), &v) in plan.shared.iter().zip(&batch.sums) {
@@ -2257,11 +2356,7 @@ impl Colors {
             limited |= batch.limited;
             bound = bound.min(batch.bound);
         }
-        for output in &workspace.outputs {
-            hits += output.counts.0;
-            checked += output.counts.1;
-        }
-        (limited, bound, hits, checked)
+        (limited, bound)
     }
 }
 
