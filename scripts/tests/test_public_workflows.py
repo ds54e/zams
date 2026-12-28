@@ -140,7 +140,7 @@ class PublicWorkflows(unittest.TestCase):
         self.assertEqual(re.findall(r"^ +(?:- )?run: (.+)$", cross, re.MULTILINE), [
             "rustup toolchain install 1.100.0 --profile minimal && rustup default 1.100.0",
             f"rustup target add {target}",
-            f"cargo fetch --locked --target {target}",
+            "cargo fetch --locked",
             f"env -u RUSTFLAGS cargo check --offline --locked --workspace --all-targets --target {target}",
         ])
 

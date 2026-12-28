@@ -107,7 +107,7 @@ jobs:
       - name: Install Rust 1.100.0
         run: rustup toolchain install 1.100.0 --profile minimal && rustup default 1.100.0
       - run: rustup target add x86_64-pc-windows-msvc
-      - run: cargo fetch --locked --target x86_64-pc-windows-msvc
+      - run: cargo fetch --locked
       - run: env -u RUSTFLAGS cargo check --offline --locked --workspace --all-targets --target x86_64-pc-windows-msvc
 
   test:
