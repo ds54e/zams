@@ -142,6 +142,50 @@ fn shorted_capacitor(e: &zams_solve::SpiceElement) -> Option<f64> {
     None
 }
 
+// Return the card nominal and d(stamp value)/d(card value) for each axis.
+fn card_axes(deck: &LoadedDeck) -> impl Fn(&str, f64) -> Option<(f64, f64)> + '_ {
+    // Native Spectre sources and switches retain inherited M on the flat
+    // element. The CLI also stamps current-controlled switches separately.
+    let multipliers = std::cell::LazyCell::new(|| {
+        let mut copies = deck
+            .elements()
+            .iter()
+            .filter(|e| matches!(e.kind, 'i' | 's' | 'w') && e.multiplier != 1.)
+            .map(|e| (e.name.as_str(), e.multiplier))
+            .collect::<BTreeMap<_, _>>();
+        for (extra, _) in &deck.extra {
+            if let Extra::CurrentSwitch {
+                name, multiplier, ..
+            } = extra
+            {
+                copies.insert(name.as_str(), *multiplier);
+            }
+        }
+        copies
+    });
+    move |key, effective| {
+        if let Some(&axis) = deck.sensitivity_nominals.get(key) {
+            return Some(axis);
+        }
+        let (device, axis) = key.rsplit_once('.')?;
+        match axis {
+            // Amplitudes add. A phase perturbation already rotates the
+            // entire phasor and must not be scaled a second time.
+            "dc" | "acmag" | "offset" => {
+                let m = deck
+                    .current_multiplier(device)
+                    .or_else(|| multipliers.get(device).copied())?;
+                Some((effective / m, m))
+            }
+            "ron" | "roff" => {
+                let &m = multipliers.get(device)?;
+                Some((effective * m, m.recip()))
+            }
+            _ => None,
+        }
+    }
+}
+
 pub(crate) fn solve(
     deck: &LoadedDeck,
     c: &Circuit,
@@ -163,8 +207,9 @@ pub(crate) fn solve(
         }
         // The adjoint differentiates the assembled stamp. Pull back the
         // entire column (including mutual terms) before ranking or export.
+        let card_axis = card_axes(deck);
         for (i, (name, value)) in result.parameters.iter_mut().enumerate() {
-            if let Some(&(nominal, scale)) = deck.sensitivity_nominals.get(name) {
+            if let Some((nominal, scale)) = card_axis(name, *value) {
                 *value = nominal;
                 for point in &mut result.points {
                     let d = point.derivatives[i] * scale;
@@ -486,16 +531,12 @@ fn rank_breaks_bit_identical_contributions_by_name() -> Result<()> {
 
 fn transient_config(deck: &LoadedDeck, workers: usize, ax: bool) -> Result<zams_solve::Config> {
     let mut config = deck.transient_config()?;
-    // Euler and the multistep methods need the forward controller's
-    // ramp limit and LTE refinement at source corners.
-    if !matches!(
-        config.method,
-        zams_solve::Method::SpiceTrap
-            | zams_solve::Method::Gear2
-            | zams_solve::Method::BackwardEuler
-    ) {
-        config.adaptive = false;
-        config.initial_step = config.max_step;
+    if config.method == zams_solve::Method::TrBdf2 {
+        // TSTEP is a print interval. Seed the LTE controller from the
+        // integration ceiling so changing the print grid preserves the tape.
+        let (_, stop) = deck.tran.ok_or("missing .tran")?;
+        config.max_step = deck.tran_max_step().unwrap_or(stop / 50.);
+        config.initial_step = (0.01 * config.max_step).max(config.min_step);
     }
     config.osdi_workers = workers;
     config.reduced_newton = ax;
@@ -599,9 +640,10 @@ fn transient(
     if gradients.len() != axes.labels.len() {
         return Err("incomplete transient sensitivity result".into());
     }
+    let card_axis = card_axes(deck);
     for (param, gradient) in axes.params.iter().zip(&mut gradients) {
         if let TransientParameter::Primitive(key) = param {
-            if let Some(&(nominal, scale)) = deck.sensitivity_nominals.get(key) {
+            if let Some((nominal, scale)) = card_axis(key, gradient.nominal) {
                 gradient.nominal = nominal;
                 gradient.derivative *= scale;
                 if !gradient.derivative.is_finite() {
@@ -667,15 +709,23 @@ C2 out 0 0.6p
     let output = c.node("out").unwrap();
     let axes = transient_parameters(&deck, &c)?;
     let start = |threads| {
-        deck.resistances(&c)?
-            .start(c.clone(), transient_config(&deck, threads, false)?, vec![])
+        // This oracle compares the two fixed-grid accumulation orders.
+        // The CLI uses adaptive integration and tests replay separately.
+        let deck_config = deck.transient_config()?;
+        let fixed = zams_solve::Config {
+            adaptive: false,
+            initial_step: deck_config.max_step,
+            osdi_workers: threads,
+            ..deck_config
+        };
+        deck.resistances(&c)?.start(c.clone(), fixed, vec![])
     };
     let mut reference = start(1)?;
     let tape = AdjointTape::record(&mut reference, stop)?;
     let (voltage, full) =
         tape.objective_gradient(TransientObjective::Terminal(output), &axes.params, 1)?;
     assert_eq!(full.len(), 5);
-    for threads in [1, 4] {
+    for threads in [1, 4, 8] {
         let run = axes.terminal(&mut start(threads)?, stop, output, None, false)?;
         assert_eq!(run.forward_steps as u64, reference.stats.accepted);
         assert!(run.forward_steps > 1024 && run.replayed_steps > 0);

@@ -461,6 +461,45 @@ struct Recorder {
     stop: f64,
 }
 
+// A ramp starting at DC can change the current supplying a capacitive pin
+// at fixed charge. For an independent grounded source with no current
+// consumers, only its own KCL sees that change. The TR stage absorbs it
+// in the source current, which never enters the BDF charge history.
+fn startup_currents_only(
+    sim: &Simulator,
+    before: &[f64],
+    step: &crate::DenseStep,
+    objective: Option<&Measurement>,
+) -> Result<bool> {
+    if step.start != 0.
+        || step.method != Method::TrBdf2
+        || !sim.config.adaptive
+        || !sim.circuit.capacitive_source_corner(step.start)
+    {
+        return Ok(false);
+    }
+    let report = sim.circuit.island_report(&[])?;
+    let mut independent = vec![false; before.len()];
+    for dc in report.topology.dc_boundaries {
+        independent[dc.branch.0] = true;
+    }
+    for law in report.vetoes {
+        if law.reasons == [crate::BoundaryVetoReason::TimeDependentSource] {
+            independent[law.branch.0] = true;
+        }
+    }
+    // Interpolated objectives can read the outgoing current directly.
+    let mut seed = vec![0.; before.len()];
+    if let Some(measure) = objective {
+        measure.seed(None, step.start, Some(step.end), &mut seed);
+    }
+    Ok(before
+        .iter()
+        .zip(step.first.iter())
+        .enumerate()
+        .all(|(i, (a, b))| a == b || (independent[i] && seed[i] == 0.)))
+}
+
 impl Recorder {
     // Restore the *incoming* native image in isolated Newton scratch. An
     // OSDI 0.5 accept may have already changed the outgoing private bytes.
@@ -491,10 +530,11 @@ impl Recorder {
         let prior = sim.previous_charge_sample().map(|s| s.time);
         let (step, events) = sim.step(self.stop)?;
         let h = step.end - step.start;
+        let projected = !same(&before.x, &step.first);
         if !h.is_finite()
             || h <= 0.
             || !events.is_empty()
-            || !same(&before.x, &step.first)
+            || (projected && !startup_currents_only(sim, &before.x, &step, objective.as_deref())?)
             || !same(&sim.x, &step.last)
             || sim
                 .circuit
@@ -513,6 +553,9 @@ impl Recorder {
         }
         let mut digest = FNV_OFFSET;
         word(&mut digest, step.method as u64);
+        if projected {
+            numbers(&mut digest, &step.first);
+        }
         numbers(&mut digest, sim.accepted_charge());
         numbers(&mut digest, sim.accepted_qdot());
         numbers(&mut digest, &step.stage);

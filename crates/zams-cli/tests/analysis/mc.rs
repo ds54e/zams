@@ -538,6 +538,64 @@ Vprobe p n 0
 }
 
 #[test]
+fn stb_mc_grades_the_lowest_signed_margin_across_batches() {
+    let d = Deck::new();
+    let deck = include_str!("../../../../tests/fixtures/issues/934/loop.sp")
+        .replace("0 fb 1000", "0 q 1000\nVp fb q 0")
+        .replace(".end", ".stb Vp dec 50 1 1meg\n.end");
+    d.write(&deck);
+    let trace = d.run("stb", &["--threads", "1"]);
+    let crossings: Vec<_> = trace
+        .lines()
+        .skip(1)
+        .filter_map(|row| {
+            let mut fields = row.split(',').skip(5);
+            let hz = fields.next().unwrap();
+            let pm = fields.next().unwrap();
+            (!pm.is_empty()).then_some((hz, pm))
+        })
+        .collect();
+    assert_eq!(crossings.len(), 2);
+    assert!(crossings[0].1.parse::<f64>().unwrap() > 90.);
+    assert!(crossings[1].1.parse::<f64>().unwrap() < -53.);
+    let (hz, pm) = crossings[1];
+    for threads in ["1", "4", "8"] {
+        let args = ["--analysis", "stb", "--runs", "8", "--threads", threads];
+        for (extra, expected) in [
+            (&[][..], pm),
+            (&["--probe", "phase_margin_deg"], pm),
+            (&["--probe", "unity_gain_hz"], hz),
+        ] {
+            let csv = d.run("mc", &[&args[..], extra].concat());
+            assert_eq!(csv.lines().count(), 9);
+            for (i, row) in csv.lines().skip(1).enumerate() {
+                assert_eq!(row, format!("{i},ok,{expected}"));
+            }
+        }
+        d.report(
+            "mc",
+            &[
+                &args[..],
+                &["--spec", "phase_margin_deg > 0", "--min-yield", "100"],
+            ]
+            .concat(),
+            |out| {
+                assert_eq!(out.status.code(), Some(1), "{out:?}");
+                String::from_utf8(out.stdout).unwrap()
+            },
+        );
+    }
+    // With a second high-pass stage the rising crossing is the limiting
+    // one (+22.9 degrees), followed by a larger positive margin (+24.3).
+    d.write(&deck.replace("R2 b c 1k\nC2 c 0 159.155n", "C2 b c 20n\nR2 c 0 1k"));
+    let stable = d.mc("stb", &[]);
+    for row in stable.lines().skip(1) {
+        let pm = row.split(',').nth(2).unwrap().parse::<f64>().unwrap();
+        assert!((22.9..23.).contains(&pm));
+    }
+}
+
+#[test]
 fn transient_noise_varies_by_trial_with_default_and_explicit_seeds() {
     let d = Deck::new();
     d.write(

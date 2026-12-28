@@ -63,6 +63,7 @@ fn table(b: &Bench, args: &[&str]) -> json::Json {
     };
     let one = run("1");
     assert_eq!(one, run("4"));
+    assert_eq!(one, run("8"));
     json::parse(&one)
 }
 
@@ -218,23 +219,40 @@ fn native_geometry_shared_model_and_checkpoint_replay() {
 
 #[test]
 fn memoryless_native_worker_replays_caller_checkpoints() {
-    let b = native_fixture(
-        "resistor",
-        ".options method=trbdf2 reltol=1e-9 abstol=1e-15 vntol=1e-13
+    // The ramp immediately draws C_in * dVin/dt from the ideal source.
+    let deck = ".options method=trbdf2 reltol=1e-9 abstol=1e-15 vntol=1e-13
 .param native_r=2000
 .model load resistor r={native_r}
 Vin in 0 pwl(0 1 1m 1.2)
+Cin in 0 1u
 Rd in out 1k
 Nload out 0 load
 Cd out 0 1u
 .tran 3.90625u 1m
-.sens v(out)",
-    );
+.sens v(out)";
+    let b = native_fixture("resistor", deck);
     certify(
         &b,
         Some(Path::new("resistor.osdi")),
         &[("load.r", "native_r", 2000.)],
     );
+    let args = [
+        "sens",
+        "case.sp",
+        "--compact",
+        "osdi",
+        "--osdi",
+        "resistor.osdi",
+        "--param",
+        "load.r",
+    ];
+    let fine = b.ok(&args);
+    b.deck(&deck.replace("3.90625u", "1m"));
+    assert_eq!(fine, b.ok(&args));
+
+    // Copying that current into the output makes its projection observable.
+    b.deck(&deck.replace("Rd in", "Fcopy out 0 Vin 1\nRd in"));
+    assert!(b.error(&args).contains("unsupported event or projection"));
 }
 
 fn installed_model(file: &str) -> Option<PathBuf> {

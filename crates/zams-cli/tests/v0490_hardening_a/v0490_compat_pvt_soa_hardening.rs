@@ -637,6 +637,57 @@ fn one_and_four_workers_produce_identical_corner_reports_recordings_and_equivale
 }
 
 #[test]
+fn soa_and_assert_catch_the_same_inter_print_pulse_as_meas_max() {
+    let b = Bench::new();
+    // Both print samples are low. The periodic clock tightens the step
+    // ceiling for MAX, enough to move the RC peak across the limit.
+    let circuit = "Vclk clk 0 SIN(0 1 1G)
+Vin in 0 PULSE(0 1.5 2n 10p 10p 100p 50n)
+R1 in out 1k
+C1 out 0 12f
+.options method=be
+.tran 10n 10n
+.meas tran peak max v(out)";
+    let evaluate = |threads| {
+        b.deck(&format!("{circuit}\n.assert v(out) max=1.499629"));
+        let sim = report(&b, &["sim", "case.sp", "--threads", threads], 1);
+        let peak = sim["runs"].array()[0]["measurements"]["peak"].number();
+        assert!(peak > 1.499629);
+        b.deck(&format!("{circuit}\n.soa v(out) 1.499629"));
+        let soa = report(&b, &[SOA, &["--threads", threads]].concat(), 1);
+        let check = |r: &Json, kind| {
+            let checks = r["checks"].array();
+            assert_eq!(checks.len(), 1);
+            let c = &checks[0];
+            assert_eq!(c["kind"].string(), kind);
+            assert_eq!(c["status"].string(), "FAIL");
+            let value = c["value"].number();
+            let time = c["t_s"].number();
+            assert!(value >= peak && (2e-9..2.2e-9).contains(&time));
+            [value, time, c["dwell_s"].number()].map(f64::to_bits)
+        };
+        let observed = check(&sim, "assert");
+        assert_eq!(observed, check(&soa, "soa"));
+        // Removing the MAX card must not change the standalone verdict.
+        b.deck(circuit.split_once(".meas").unwrap().0);
+        let args = [
+            "--probe",
+            "v(out)",
+            "--limit",
+            "1.499629",
+            "--threads",
+            threads,
+        ];
+        let standalone = report(&b, &[SOA, &args].concat(), 1);
+        assert_eq!(observed, check(&standalone, "soa"));
+        (peak.to_bits(), observed)
+    };
+    let one = evaluate("1");
+    assert_eq!(one, evaluate("4"));
+    assert_eq!(one, evaluate("8"));
+}
+
+#[test]
 fn soa_rejects_bad_absolute_limits_and_all_nonfinite_thresholds() {
     let b = Bench::new();
     b.deck(DECK);

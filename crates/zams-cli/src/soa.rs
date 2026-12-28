@@ -374,7 +374,14 @@ fn evaluate<'a>(
     }
     let resistances = deck.resistances(&c)?;
     let dc_start = !deck.uic && resistances.is_empty();
-    let mut config = deck.transient_config()?;
+    // soa_stresses observes every accepted endpoint, both sides of jumps,
+    // and verified interior extrema. Give it the measurement trajectory,
+    // including the source-frequency and Fourier limits used by .meas MAX.
+    let (mut config, _) = crate::sim::measurement_config(deck, &c, &Default::default(), stop)?;
+    if !deck.measures.iter().any(|m| m.analysis == "tran") {
+        // A standalone monitor still needs the resolution of a MAX card.
+        crate::sim::limit_measurement_step(&mut config, &c);
+    }
     if let Some(n) = workers {
         config.osdi_workers = n;
     }

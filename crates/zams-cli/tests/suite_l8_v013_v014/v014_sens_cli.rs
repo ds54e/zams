@@ -57,7 +57,7 @@ fn success(src: &str, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-// Forward solves on the same 32-step mesh, independent of both adjoints.
+// Independently resolve the forward finite differences on a fine uniform mesh.
 fn terminal(p: [f64; 5]) -> f64 {
     terminal_voltage(&ladder(p))
 }
@@ -67,8 +67,8 @@ fn terminal_voltage(src: &str) -> f64 {
     let out = c.node("out").unwrap();
     let config = Config {
         method: Method::TrBdf2,
-        initial_step: 62.5e-12,
-        max_step: 62.5e-12,
+        initial_step: 2e-9 / 1024.,
+        max_step: 2e-9 / 1024.,
         adaptive: false,
         rtol: 1e-10,
         atol: 1e-13,
@@ -140,6 +140,162 @@ fn transient_drive_preserves_extracted_sensitivity_parameters() {
     fs::remove_dir_all(dir).unwrap();
     let inline = format!("{}\n{wire}", host.replace("DC 0 ", ""));
     assert_eq!(extracted, success(&inline, &["--analysis", "tran"]));
+}
+
+#[test]
+fn trbdf2_terminal_gradient_is_independent_of_print_interval() {
+    let solve = |step, tmax, threads, extra: &[&str]| {
+        let src = format!(
+            "* NRZ through a 2 ns RC
+Vin in 0 PWL(0 0 10n 0 10.1n 1 20n 1 20.1n 0 30n 0 30.1n 1)
+R1 in out 1k
+C1 out 0 2p
+.options method=trbdf2 reltol=1e-6 vntol=1e-9
+.tran {step} 40n{tmax}
+.sens v(out)
+.end"
+        );
+        success(
+            &src,
+            &[&["--analysis", "tran", "--threads", threads][..], extra].concat(),
+        )
+    };
+    // Differentiate the three superposed 0.1 ns ramp responses at 40 ns.
+    let term = |t: f64| (1. + t / 2.) * (-t / 2.).exp();
+    let ramp = |t| (term(t) - term(t - 0.1)) * 20. / 1000.;
+    let expected = ramp(30.) - ramp(20.) + ramp(10.);
+    for tmax in ["", " 0 20p"] {
+        let fine = solve("0.1n", tmax, "1", &[]);
+        let dr = sensitivity_row(&fine, "r1")[1];
+        assert!((dr / expected - 1.).abs() < 1e-3, "{dr} vs {expected}");
+        for threads in ["1", "4", "8"] {
+            assert_eq!(solve("10n", tmax, threads, &[]), fine);
+            assert_eq!(solve("10n", tmax, threads, &["--checkpoints", "4"]), fine);
+        }
+    }
+}
+
+fn sensitivity_row(csv: &str, key: &str) -> Vec<f64> {
+    let label = format!("\"{key}\",");
+    csv.lines()
+        .find_map(|s| s.split_once(&label))
+        .unwrap()
+        .1
+        .split(',')
+        .map(|s| s.parse().unwrap())
+        .collect()
+}
+
+#[test]
+fn multiplied_current_sensitivity_matches_four_parallel_cards() {
+    let solve = |sources: &str, args: &[&str], threads: &str| {
+        let src =
+            format!("* Parallel drive\n{sources}\nR1 out 0 1k\n.tran 1n 40n\n.sens v(out)\n.end");
+        success(&src, &[args, &["--threads", threads]].concat())
+    };
+    for (drive, args, axes) in [
+        ("1m", &[][..], &["dc"][..]),
+        ("1m", &["--analysis", "tran"], &["dc"]),
+        (
+            "SIN(1m 2m 1meg)",
+            &["--analysis", "tran", "--checkpoints", "4"],
+            &["offset"],
+        ),
+        (
+            "DC 1m AC 2m 30",
+            &["--start", "1k"],
+            &["dc", "acmag", "acphase"],
+        ),
+    ] {
+        let copies = (1..=4)
+            .map(|i| format!("I{i} 0 out {drive}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parallel = solve(&copies, args, "1");
+        for (prefix, sources) in [
+            ("i1", format!("I1 0 out {drive} m=4")),
+            (
+                "x1.i1",
+                format!(".subckt drive p\nI1 0 p {drive}\n.ends\nX1 out drive m=4"),
+            ),
+            (
+                "x1.i1",
+                format!(".subckt drive p\nI1 0 p {drive} m=2\n.ends\nX1 out drive m=2"),
+            ),
+        ] {
+            let one = solve(&sources, args, "1");
+            for threads in ["4", "8"] {
+                assert_eq!(one, solve(&sources, args, threads));
+            }
+            for axis in axes {
+                let single = sensitivity_row(&one, &format!("{prefix}.{axis}"));
+                let copies =
+                    [1, 2, 3, 4].map(|i| sensitivity_row(&parallel, &format!("i{i}.{axis}")));
+                assert_eq!(single[0], copies[0][0]);
+                for (j, &slope) in single.iter().enumerate().skip(1) {
+                    assert_eq!(
+                        slope,
+                        copies.iter().map(|r| r[j]).sum::<f64>(),
+                        "{drive}: {one}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn multiplied_switch_resistances_match_four_parallel_subcircuits() {
+    let src = "* Parallel contacts, S on and W off
+V1 a 0 1
+R0 b 0 1k
+.model sw SW (Ron=1k Roff=1meg Vt=0.5 Vh=0.1)
+.model other CSW (Ron=1k Roff=1meg It=0.5m Ih=0.1m)
+.subckt cell a b
+Vctrl p 0 0
+Ictrl 0 p 0
+S1 a b a 0 sw
+W1 a b Vctrl other
+.ends cell
+X1 a b cell m=4
+.sens v(b)
+.end";
+    let copies = src.replace(" m=4", "\nX2 a b cell\nX3 a b cell\nX4 a b cell");
+    let parallel = success(&copies, &["--threads", "1"]);
+    let single = success(src, &["--threads", "1"]);
+    for threads in ["4", "8"] {
+        assert_eq!(single, success(src, &["--threads", threads]));
+    }
+    for axis in ["s1.ron", "w1.roff"] {
+        let actual = sensitivity_row(&single, &format!("x1.{axis}"));
+        let rows = [1, 2, 3, 4].map(|i| sensitivity_row(&parallel, &format!("x{i}.{axis}")));
+        assert_eq!(actual[0], rows[0][0]);
+        let expected = rows.iter().map(|r| r[1]).sum::<f64>();
+        assert!((actual[1] / expected - 1.).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn native_spectre_current_inherits_the_subcircuit_multiplier() {
+    let src = "simulator lang=spectre
+subckt cell (p)
+I1 (0 p) isource dc=1m
+ends cell
+X1 (out) cell m=4
+R1 (out 0) resistor r=1k
+tr tran step=1n stop=40n";
+    for analysis in [&[][..], &["--analysis", "tran"]] {
+        let run = |threads| {
+            success(
+                src,
+                &[analysis, &["--probe", "v(out)", "--threads", threads]].concat(),
+            )
+        };
+        let csv = run("1");
+        assert_eq!(csv.lines().nth(1), Some("\"x1.i1.dc\",0.001,4000"));
+        assert_eq!(run("4"), csv);
+        assert_eq!(run("8"), csv);
+    }
 }
 
 #[test]
@@ -231,8 +387,11 @@ fn checkpointed_json_has_ordered_rows_and_actual_peak_usage() {
     for (row, line) in rows.iter().zip(csv.lines().skip(1)) {
         assert_eq!(row.join(","), format!("{line},4"));
     }
+    // End before the ramp. An explicit TMAX seeds two 0.5 ns steps
+    // without depending on the print interval or requiring LTE cutbacks.
     let short = success(
-        &src.replace("62.5p 2n", "1n 2n"),
+        &src.replace("2n 0.6m", "1n 0 2n 0.6m")
+            .replace("62.5p 2n", "62.5p 1n 0 50n"),
         &["--probe", "tran(v(out),checkpoints=64)", "--format", "json"],
     );
     let rows = json_rows(
@@ -312,8 +471,13 @@ fn transient_is_opt_in_even_with_a_tran_card() {
 
 #[test]
 fn swept_json_preserves_order_and_uses_peak_across_points() {
+    // Sweep the horizon across the ramp onset so only one run fills the budget.
     let src = deck()
-        .replace(".tran 62.5p", ".step param h list 250p 1n\n.tran {h}")
+        .replace("2n 0.6m", "1n 0 2n 0.6m")
+        .replace(
+            ".tran 62.5p 2n",
+            ".step param h list 2n 1n\n.tran 62.5p {h} 0 50n",
+        )
         .replace("R1 in mid", "E1 drive 0 in 0 2\nR1 drive mid");
     let report = |workers, probe| {
         success(
@@ -445,7 +609,10 @@ Cload out 0 100f
             let out = circuit.node("out").unwrap();
             let deck = zams_solve::parse_spice_str(&changed, None).unwrap();
             let mut cfg = deck.transient_config().unwrap();
+            // Hold the independent FD mesh fixed and resolve the turn-on
+            // much more finely than the sixteen requested print intervals.
             cfg.adaptive = false;
+            cfg.max_step = deck.tran.unwrap().1 / 1024.;
             cfg.initial_step = cfg.max_step;
             let mut sim = Simulator::new(circuit, cfg, vec![], true).unwrap();
             sim.advance(deck.tran.unwrap().1).unwrap();

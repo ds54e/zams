@@ -331,8 +331,8 @@ M1 d g 0 0 nm w=100u l=2u
         {
             let fd = (hi - lo) / (2. * delta);
             let derivative = fields.next().unwrap();
-            // The transient CLI uses adaptive steps and the adjoint uses a
-            // fixed grid. Allow for integration error at Meyer region changes.
+            // Each perturbation can move the adaptive mesh across Meyer
+            // region changes. The adjoint uses the nominal accepted steps.
             close(derivative, fd, fd.abs() * tolerance);
         }
     }
@@ -341,7 +341,11 @@ M1 d g 0 0 nm w=100u l=2u
 #[test]
 fn mos1_meyer_transient_sensitivity_matches_finite_differences() {
     let model = "vto=0.5 kp=50u";
-    check_meyer_sensitivities(Some(".options method=trbdf2\n.tran 10p 5n"), model, 0.002);
+    check_meyer_sensitivities(
+        Some(".options method=trbdf2 reltol=1e-6 vntol=1e-9\n.tran 10p 5n"),
+        model,
+        0.002,
+    );
     // Resolve the piecewise Meyer slopes with the default trapezoidal method.
     check_meyer_sensitivities(Some(".tran 10p 5n 0 0.2p"), model, 0.01);
 }
