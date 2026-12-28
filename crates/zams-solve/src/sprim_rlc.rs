@@ -14,6 +14,7 @@
 //! current-injection ports. Frequencies are in rad/s for sweeps and Hz for
 //! [Touchstone export](crate::wide_touchstone::export_sprim_touchstone).
 
+use crate::complex::ComplexSum;
 use crate::linear::{all_finite, parallel, symmetric_jacobi, Matrix};
 use crate::sparse_lu::{ComplexGpLu, CscPattern, HelixLu, SparseLuBackend};
 use crate::Complex64 as Z;
@@ -33,12 +34,20 @@ pub enum SprimError {
     InvalidOptions,
     SingularShift(f64),
     SingularFrequency(f64),
+    Reciprocity { omega: f64, defect: f64, limit: f64 },
     Numerical,
 }
 
 impl std::fmt::Display for SprimError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "SPRIM {self:?}")
+        match self {
+            Self::Reciprocity { omega, defect, limit } => write!(
+                f,
+                "SPRIM impedance reciprocity check failed at {:e} Hz (defect {defect:e}, limit {limit:e})",
+                omega / std::f64::consts::TAU
+            ),
+            _ => write!(f, "SPRIM {self:?}"),
+        }
     }
 }
 impl std::error::Error for SprimError {}
@@ -504,6 +513,10 @@ impl Rlc {
 
     /// Compute Z(jω) by direct complex MNA including DC, with one symbolic analysis.
     pub fn sweep(&self, omega: &[f64]) -> Result<Vec<Vec<Z>>> {
+        self.coupled_sweep(omega, false)
+    }
+
+    fn coupled_sweep(&self, omega: &[f64], refine: bool) -> Result<Vec<Vec<Z>>> {
         finite(omega)?;
         let (mut pattern, stamps) = self.pencil(omega.iter().all(|&w| w == 0.));
         // Pair branch equations with incident nodes before sparse ordering.
@@ -527,6 +540,8 @@ impl Rlc {
         let mut a = stamps.clone();
         let mut work = vec![Z::default(); self.states()];
         let mut rhs = work.clone();
+        let mut refinement =
+            refine.then(|| (vec![ComplexSum::default(); self.states()], work.clone()));
         let ports: Vec<Vec<_>> = self
             .b_v
             .iter()
@@ -552,6 +567,27 @@ impl Rlc {
                     rhs[perm[i]].re = x;
                 }
                 lu.solve(&mut rhs, &mut work);
+                // In the rotated voltage basis, large conductance terms can
+                // nearly cancel. Recover the low bits of P(B - AX) before
+                // reusing the same factor for one correction per excitation.
+                if let Some((residual, correction)) = &mut refinement {
+                    residual.fill(ComplexSum::default());
+                    for &(i, x) in b {
+                        residual[perm[i]] = Z::new(x, 0.).into();
+                    }
+                    for (col, &x) in pattern.col_ptr.windows(2).zip(&rhs) {
+                        for t in col[0]..col[1] {
+                            residual[pattern.row_idx[t]].add_product(a[t], x * -1.);
+                        }
+                    }
+                    for (d, &r) in correction.iter_mut().zip(residual.iter()) {
+                        *d = r.value();
+                    }
+                    lu.solve(correction, &mut work);
+                    for (x, &d) in rhs.iter_mut().zip(correction.iter()) {
+                        *x += d;
+                    }
+                }
                 if rhs.iter().any(|z| !z.is_finite()) {
                     return Err(NonFinite);
                 }
@@ -611,12 +647,12 @@ impl SprimModel {
                 if let Some(dc) = &self.dc {
                     out.push(dc.clone()?);
                 } else {
-                    out.extend(a.sweep(&[w])?);
+                    out.extend(a.coupled_sweep(&[w], true)?);
                 }
                 continue;
             }
             if k * f64::EPSILON.sqrt() > w.abs() * (g + w.abs() * c) {
-                out.extend(a.sweep(&[w])?);
+                out.extend(a.coupled_sweep(&[w], true)?);
                 continue;
             }
             for (i, row) in rows.iter_mut().enumerate() {
@@ -659,7 +695,7 @@ impl SprimModel {
                 }
             }
             let mut impedance = vec![Z::default(); p * p];
-            let mut inductive_scale = 0.;
+            let mut sensitivity = 0.;
             for i in (0..n).rev() {
                 let (head, tail) = rows.split_at_mut(i + 1);
                 let (u, x) = head[i].split_at_mut(n);
@@ -668,12 +704,15 @@ impl SprimModel {
                         *z -= f * v;
                     }
                 }
-                // For symmetric A and X = A⁻¹B, dZ = -Xᵀ(dA)X. Near the
-                // nullspace of K, large K/ω terms cancel. Estimate the
-                // sensitivity to diagonal roundoff in port impedance units.
-                let weight = (self.stiffness[i][i] / w.abs()).sqrt();
+                // For symmetric A and X = A⁻¹B, dZ = -Xᵀ(dA)X. Both K/ω
+                // near DC and G on finely segmented lines can have large
+                // cancelling terms. Estimate diagonal roundoff in ohms
+                // before cancellation between the three blocks.
+                let weight =
+                    (a.g.get(i, i) + w.abs() * a.c.get(i, i) + self.stiffness[i][i] / w.abs())
+                        .sqrt();
                 if weight > 0. {
-                    inductive_scale += x.iter().map(|&z| (z * weight).norm2()).sum::<f64>();
+                    sensitivity += x.iter().map(|&z| (z * weight).norm2()).sum::<f64>();
                 }
                 for (row, b) in impedance.chunks_exact_mut(p).zip(&a.b_v) {
                     for (z, &v) in row.iter_mut().zip(x.iter()) {
@@ -684,9 +723,9 @@ impl SprimModel {
             if impedance.iter().any(|x| !x.is_finite()) {
                 return Err(NonFinite);
             }
-            if inductive_scale > 0. {
+            if sensitivity > 0. {
                 let norm = impedance.iter().fold(0_f64, |s, z| s.hypot(z.abs()));
-                if f64::EPSILON * inductive_scale > 1e-12 * norm {
+                if f64::EPSILON * sensitivity > 1e-12 * norm {
                     coupled.push(out.len());
                     out.push(Vec::new());
                     continue;
@@ -698,7 +737,10 @@ impl SprimModel {
         // symbolic analysis and restore the caller's sample order.
         if !coupled.is_empty() {
             let frequencies: Vec<_> = coupled.iter().map(|&i| omega[i]).collect();
-            for (i, z) in coupled.into_iter().zip(a.sweep(&frequencies)?) {
+            for (i, z) in coupled
+                .into_iter()
+                .zip(a.coupled_sweep(&frequencies, true)?)
+            {
                 out[i] = z;
             }
         }
@@ -737,7 +779,10 @@ impl SprimModel {
         if min_eig_g < -eps * max_eig_g || cert.min_eig_c < 0. || cert.min_eig_l <= 0. {
             return Err(NotPassive("projection"));
         }
-        for (z, r) in self.sweep(omega)?.into_iter().zip(full.sweep(omega)?) {
+        for (&w, (z, r)) in omega
+            .iter()
+            .zip(self.sweep(omega)?.into_iter().zip(full.sweep(omega)?))
+        {
             let (margin, _) = eigen_bounds(p, |i, j| (z[i * p + j] + z[j * p + i].conj()) * 0.5)?;
             cert.min_passivity_margin = cert.min_passivity_margin.min(margin);
             let mut defect = 0_f64;
@@ -756,7 +801,15 @@ impl SprimModel {
             if margin < -eps * z_norm {
                 return Err(NotPassive("port transfer"));
             }
-            if defect > eps * z_norm.max(1.) || (delta != 0. && !(delta / norm).is_finite()) {
+            let limit = eps * z_norm.max(1.);
+            if defect > limit {
+                return Err(Reciprocity {
+                    omega: w,
+                    defect,
+                    limit,
+                });
+            }
+            if delta != 0. && !(delta / norm).is_finite() {
                 return Err(Numerical);
             }
             cert.max_reciprocity_defect = cert.max_reciprocity_defect.max(defect);
@@ -1130,6 +1183,46 @@ mod tests {
             assert!((y[1][k] - exact * scale).abs() < 1e-14);
             assert_eq!(y[2][k], y[1][k].conj());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn conductive_cancellation_refines_both_port_solutions() -> Result<()> {
+        // A strong link between two unit shunts. Keep these coordinates
+        // to expose the cancellation even when both readouts agree.
+        let link = 1e7;
+        let mut g = diagonal(&[link + 1.; 2]);
+        g.add(0, 1, -link);
+        g.add(1, 0, -link);
+        let full = Rlc::new(
+            g,
+            Matrix::new(2),
+            Matrix::new(0),
+            Matrix::new(0),
+            vec![vec![1., 0.], vec![0., 1.]],
+        )?;
+        let mut rom = SprimModel {
+            reduced: full.clone(),
+            stiffness: full.stiffness()?,
+            dc: None,
+        };
+        let differential = 1. / (2. * link + 1.);
+        let z = rom.sweep(&[TAU])?;
+        for (i, &value) in z[0].iter().enumerate() {
+            let sign = if i == 0 || i == 3 { 1. } else { -1. };
+            let exact = 0.5 * (1. + sign * differential);
+            assert!((value - Z::new(exact, 0.)).abs() < 1e-14);
+        }
+
+        // A genuine skew must still reach the certificate.
+        rom.reduced.g.add(0, 1, 0.01);
+        let err = rom.certify(&full, &[TAU], 1e-12).unwrap_err();
+        assert!(
+            matches!(err, Reciprocity { omega, defect, limit } if omega == TAU && defect > limit)
+        );
+        assert!(err
+            .to_string()
+            .contains("reciprocity check failed at 1e0 Hz"));
         Ok(())
     }
 }

@@ -66,10 +66,17 @@ impl Export<'_> {
         let gain = touchstone64::check_passivity(&data, SIGMA_TOL);
         let symmetry = touchstone64::check_reciprocity(&data, SIGMA_TOL);
         let sigma = gain.max_sigma;
-        if !gain.passive || !sigma.is_finite() || !symmetry.reciprocal {
-            return Err(outcome::execution(
-                "SPRIM scattering passivity or reciprocity check failed",
-            ));
+        if !gain.passive || !sigma.is_finite() {
+            return Err(outcome::execution(format!(
+                "SPRIM scattering passivity check failed at {:e} Hz (max sigma {sigma:e}, limit {:e})",
+                gain.worst_freq_hz, 1. + SIGMA_TOL
+            )));
+        }
+        if !symmetry.reciprocal {
+            return Err(outcome::execution(format!(
+                "SPRIM scattering reciprocity check failed at {:e} Hz (asymmetry {:e}, limit {SIGMA_TOL:e})",
+                symmetry.worst_freq_hz, symmetry.max_asymmetry
+            )));
         }
         if let Some(path) = dest {
             let digest = quoted(&hex(&sha256_bytes(text.as_bytes())));

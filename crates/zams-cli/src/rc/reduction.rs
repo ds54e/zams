@@ -1256,4 +1256,62 @@ C1 b 0 1p
         );
         Ok(())
     }
+
+    #[test]
+    fn sprim_two_port_line_keeps_reciprocity_across_orders() -> Result<()> {
+        use std::fmt::Write as _;
+        use zams_solve::passive::touchstone64;
+
+        let scratch = Scratch::new()?;
+        let src = scratch.0.join("line200.sp");
+        let dest = scratch.0.join("line.s2p");
+        let mut deck = String::from("* uniform RLC line: 20 ohm, 2.5 nH, 0.5 pF in total\n");
+        for i in 0..200 {
+            let next = i + 1;
+            writeln!(
+                deck,
+                "R{i} n{i} m{i} 0.1\nL{i} m{i} n{next} 1.25e-11\nC{i} n{next} 0 2.5e-15"
+            )?;
+        }
+        deck.push_str("Rload n200 0 1k\n.end\n");
+        fs::write(&src, deck)?;
+
+        for order in ["2", "3", "4", "5", "6", "8", "10", "16"] {
+            let run = |threads: &str| -> Result<_> {
+                let mut report = Vec::new();
+                run_to(
+                    vec![
+                        "--netlist".into(),
+                        src.display().to_string(),
+                        "--ports".into(),
+                        "n0,n200".into(),
+                        "--fmax".into(),
+                        "10g".into(),
+                        "--sprim-order".into(),
+                        order.into(),
+                        "--rtol".into(),
+                        if order == "2" { "3e-6" } else { "1e-9" }.into(),
+                        "--threads".into(),
+                        threads.into(),
+                        "--touchstone-out".into(),
+                        dest.display().to_string(),
+                    ],
+                    &mut report,
+                )?;
+                Ok((String::from_utf8(report)?, fs::read_to_string(&dest)?))
+            };
+            let result = run("1")?;
+            assert_eq!(result, run("4")?, "order {order}");
+            let (summary, text) = result;
+            assert!(summary.contains("full_states=601") && summary.contains("passive=true"));
+            let data = touchstone64::parse_touchstone(&text, Some(2))?;
+            assert_eq!(data.samples().len(), 101);
+            assert!(touchstone64::check_reciprocity(&data, 1e-12).reciprocal);
+            assert!(touchstone64::check_passivity(&data, 0.).max_sigma < 1.);
+            // At DC only the series 20 Ω and the shunt 1 kΩ remain.
+            let through = 2. / (2. + 20. / 50. + 70. / 1000.);
+            assert!((data.samples()[0].s[1].re - through).abs() < 1e-11);
+        }
+        Ok(())
+    }
 }
