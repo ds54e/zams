@@ -1917,14 +1917,35 @@ impl CircuitBuilder {
         // The source-current update test accounts for cancellation on
         // the supply row itself. Behind a series feed, a milliohm link
         // can lose picoamps at bus voltages without appearing on that row.
-        // Give these internal links the same KVL protection as in DC.
+        // Follow series feeds without crossing ground or treating a
+        // grounded zero-volt current probe as a supply.
         let mut rails = std::collections::BTreeSet::new();
-        if self.series_branch_mode == SeriesBranchMode::Standard && !terminals.is_empty() {
-            for &[p, n] in self.voltage_terminals.as_chunks::<2>().0 {
-                if let Some((pin, _)) = circuit_components::grounded_rail(p, n) {
-                    rails.insert(pin);
+        let supply = self.init.len();
+        let mut feeds = None;
+        if self.series_branch_mode == SeriesBranchMode::Standard
+            && !terminals.is_empty()
+            && !self.voltage_terminals.is_empty()
+        {
+            let mut paths = circuit_components::Components::new(supply + 1);
+            for &(p, n, _) in &self.resistors {
+                if p.0 < supply && n.0 < supply {
+                    paths.join(p.0, n.0);
                 }
             }
+            for law in &self.kvl {
+                let (_, _, p, n, _) = self.linear_branches[law.voltage_term];
+                if p.0 < supply && n.0 < supply {
+                    paths.join(p.0, n.0);
+                } else if let (Some(src), Some((pin, _))) =
+                    (law.source, circuit_components::grounded_rail(p, n))
+                {
+                    rails.insert(pin);
+                    if pin.0 < supply && !matches!(self.sources[src].2, Source::Dc(0.)) {
+                        paths.join(supply, pin.0);
+                    }
+                }
+            }
+            feeds = Some(paths);
         }
         // Even a static divider can lose the reverse leakage across a
         // small RS. Use the DC limit there, and protect larger links
@@ -1992,9 +2013,11 @@ impl CircuitBuilder {
                 Some(links) => self.probe_stiff_links || links[term],
                 None if (r <= Self::NONLINEAR_SERIES_LIMIT
                     || r <= Self::DC_SERIES_LIMIT
-                        && !rails.is_empty()
                         && !rails.contains(&p)
-                        && !rails.contains(&n))
+                        && !rails.contains(&n)
+                        && feeds
+                            .as_mut()
+                            .is_some_and(|paths| paths.root(p.0) == paths.root(supply)))
                     && nonlinear
                     && injected.get(&p) != Some(&1)
                     && injected.get(&n) != Some(&1) =>

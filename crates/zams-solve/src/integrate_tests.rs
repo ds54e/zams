@@ -2276,6 +2276,7 @@ impl crate::CircuitBuilder {
         static QUADRATIC: OnceLock<PathBuf> = OnceLock::new();
         static TIME_CHARGE: OnceLock<PathBuf> = OnceLock::new();
         static TIME_RESISTOR: OnceLock<PathBuf> = OnceLock::new();
+        static SWITCH_PROBE: OnceLock<PathBuf> = OnceLock::new();
         static ET: OnceLock<PathBuf> = OnceLock::new();
         static DOMAINS: OnceLock<PathBuf> = OnceLock::new();
         static SIMPARAM: OnceLock<PathBuf> = OnceLock::new();
@@ -2287,6 +2288,7 @@ impl crate::CircuitBuilder {
             "quadratic" => &QUADRATIC,
             "time_charge" => &TIME_CHARGE,
             "time_resistor" => &TIME_RESISTOR,
+            "switch_probe" => &SWITCH_PROBE,
             "series2" => &SERIES2,
             "simparam" => &SIMPARAM,
             "et" => &ET,
@@ -2294,7 +2296,16 @@ impl crate::CircuitBuilder {
             _ => panic!("unknown mock model {name}"),
         };
         let lib = path
-            .get_or_init(|| crate::mock_fixture::compile_mock(name))
+            .get_or_init(|| {
+                if name != "switch_probe" {
+                    return crate::mock_fixture::compile_mock(name);
+                }
+                let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../zams-osdi/tests/osdi_mock/mock_time_resistor.c");
+                let lib = crate::native::build_dir().join("switch_probe.osdi");
+                crate::native::compile(&source, &lib, &["-DLIMVDS_PROBE", "-DDC_PREDICTION_PROBE"]);
+                lib
+            })
             .clone();
         let mut b = crate::CircuitBuilder::new();
         unsafe { b.load_osdi_library(&lib)? };
@@ -2326,28 +2337,42 @@ impl crate::CircuitBuilder {
     }
 }
 
-#[test]
-fn sine_driven_native_conductance_jump_is_localized() -> Result<()> {
-    use crate::{AnalyticWaveform, CircuitBuilder, Source, GROUND};
-    // The conductance doubles just after t=1. Start the sine at its peak
-    // there so the edge also exercises embedded LTE after a source corner.
-    let mut b = CircuitBuilder::with_mock_model("time_resistor")?;
+fn native_switch_divider(
+    drive: crate::Source,
+    count: usize,
+) -> Result<(crate::CircuitBuilder, Node, Node)> {
+    let mut b = crate::CircuitBuilder::with_mock_model("time_resistor")?;
     b.set_osdi_bypass(false);
     let [input, out] = ["in", "out"].map(|s| b.node(s));
+    b.voltage(input, crate::GROUND, drive);
+    for _ in 0..count {
+        b.add_osdi_instance("resistor", &[], &[], &[], &[input, out], 27.)?;
+    }
+    b.resistor(out, crate::GROUND, 1000. / count as f64);
+    Ok((b, input, out))
+}
+
+fn switch_config(method: Method, step: f64, osdi_workers: usize) -> Config {
+    Config {
+        method,
+        osdi_workers,
+        initial_step: step,
+        max_step: step,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn sine_driven_native_conductance_jump_is_localized() -> Result<()> {
+    use crate::{AnalyticWaveform, Source};
+    // The conductance doubles just after t=1. Start the sine at its peak
+    // there so the edge also exercises embedded LTE after a source corner.
     let sine = AnalyticWaveform::parse("sin", &[0., 1., 0.25, 1., 0., 90.], 0.05, 1.25)?;
-    b.voltage(input, GROUND, Source::Analytic(sine));
-    b.add_osdi_instance("resistor", &[], &[], &[], &[input, out], 27.)?;
-    b.resistor(out, GROUND, 1000.);
+    let (b, input, out) = native_switch_divider(Source::Analytic(sine), 1)?;
     let c = b.build()?;
     for method in [Method::SpiceTrap, Method::BackwardEuler, Method::TrBdf2] {
         let run = |osdi_workers| -> Result<_> {
-            let config = Config {
-                method,
-                osdi_workers,
-                initial_step: 0.05,
-                max_step: 0.05,
-                ..Default::default()
-            };
+            let config = switch_config(method, 0.05, osdi_workers);
             let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
             sim.advance(1.)?;
             assert!((sim.voltage(out) - 0.5).abs() < 1e-12);
@@ -2362,6 +2387,115 @@ fn sine_driven_native_conductance_jump_is_localized() -> Result<()> {
         };
         assert_eq!(run(1)?, run(4)?);
     }
+    Ok(())
+}
+
+#[test]
+fn mid_sine_native_switch_keeps_trap_history() -> Result<()> {
+    use crate::{AnalyticWaveform, Source};
+    let sine = AnalyticWaveform::parse("sin", &[0., 1., 0.125], 0.0625, 1.25)?;
+    // Eight batches share the same pins, exercising parallel evaluation
+    // and the ordered sum of their terminal currents.
+    let (b, input, out) = native_switch_divider(Source::Analytic(sine), 256)?;
+    let c = b.build()?;
+    let run = |osdi_workers| -> Result<_> {
+        let config = switch_config(Method::SpiceTrap, 0.0625, osdi_workers);
+        let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
+        sim.advance(1.)?;
+        assert!(!c.is_corner(sim.time));
+        assert!(sim.scratch.current_probe.is_some());
+        assert_eq!(sim.controller.charge_history.len(), 2);
+        assert!((sim.voltage(out) - 0.5 * sim.voltage(input)).abs() < 1e-12);
+        let rejected = sim.stats.lte_rejected;
+        let mut trace = Vec::new();
+        while sim.time < 1.25 {
+            let step = sim.step(1.25)?.0;
+            if step.start == 1. {
+                assert!(sim.stats.lte_rejected > rejected);
+                assert!(step.end - step.start <= sim.behavioral_step_resolution());
+            }
+            assert!((sim.voltage(out) - sim.voltage(input) * 2. / 3.).abs() < 1e-12);
+            trace.push(step.end.to_bits());
+            trace.extend(sim.x.iter().map(|v| v.to_bits()));
+        }
+        Ok((trace, sim.trajectory_hash))
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
+fn native_switch_probe_finishes_at_the_endpoint_even_if_midpoint_fails() -> Result<()> {
+    let mut b = crate::CircuitBuilder::with_mock_model("switch_probe")?;
+    let out = b.node("out");
+    b.add_osdi_instance("resistor", &[], &[], &[], &[out, crate::GROUND], 27.)?;
+    let config = switch_config(Method::SpiceTrap, 0.125, 1);
+    let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
+    sim.advance(1.)?;
+    let mut probe = NativeCurrentProbe {
+        worker: sim.circuit.worker_clone()?,
+        load: vec![],
+        private_scale: vec![None],
+    };
+    let mut endpoint = crate::circuit::EndpointSample::default();
+    endpoint.flow.push(6e-3);
+    let end = 1. + 0.5 * sim.behavioral_step_resolution();
+    // The fixture rejects 1.99 V and records every successful bias in
+    // its limiter state. Only the valid chord may waive the current LTE.
+    for (first, failed) in [(1., false), (0.98, true)] {
+        let score = sim.native_current_error(
+            &mut probe,
+            end,
+            [&[first], &[3.]],
+            &[-first * 1e-3],
+            &endpoint,
+        )?;
+        assert_eq!(score.is_some(), failed);
+        assert_eq!(
+            probe.worker.native_snapshot().unwrap()[0].1.state_values(),
+            [3.]
+        );
+    }
+    assert!(sim
+        .native_current_error(&mut probe, end, [&[1.], &[1.99]], &[-1e-3], &endpoint)
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn native_switch_output_capacitor_keeps_full_lte() -> Result<()> {
+    let (mut b, _, out) = native_switch_divider(crate::Source::Dc(1.), 1)?;
+    // After the switch, G = 3 mS and the entire first time constant
+    // fits inside the interval eligible for algebraic jump handling.
+    let tau = 2_f64.powi(-24);
+    b.capacitor(out, crate::GROUND, 3e-3 * tau);
+    let c = b.build()?;
+    assert!(c.algebraic_osdi_pins()[out.0] && c.trap_storage(out.0));
+    let run = |osdi_workers| -> Result<_> {
+        let mut config = switch_config(Method::BackwardEuler, 0.125, osdi_workers);
+        config.rtol = 1e-6;
+        let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
+        sim.advance(1.)?;
+        assert!(tau <= sim.behavioral_step_resolution());
+        let trial = sim
+            .trial(1. + tau, Method::BackwardEuler, false, false, &[])
+            .map_err(|e| e.cause)?;
+        // BE gives 5/9 V at half a time constant and 7/12 V at one.
+        // The Simpson charge defect divided by C is exactly 1/216 V.
+        let tol = sim.config.atol + sim.config.rtol * 7. / 12.;
+        assert!((trial.error * tol - 1. / 216.).abs() < 1e-12);
+        let mut trace = Vec::new();
+        while sim.time < 1. + tau {
+            sim.step(1. + tau)?;
+            let exact = 2. / 3. - (-(sim.time - 1.) / tau).exp() / 6.;
+            let v = sim.voltage(out);
+            assert!((v - exact).abs() < 1e-4, "{v} vs {exact}");
+            trace.push([sim.time, v, sim.stats.last_lte].map(f64::to_bits));
+        }
+        assert!(sim.stats.lte_rejected > 0);
+        Ok(trace)
+    };
+    assert_eq!(run(1)?, run(4)?);
     Ok(())
 }
 
@@ -2388,6 +2522,7 @@ RD d1 d {lead}"
                     ..Default::default()
                 };
                 let mut sim = Simulator::new(c.clone(), config, vec![], true)?;
+                let mut trace = Vec::new();
                 while sim.time < 50e-9 {
                     sim.step(50e-9)?;
                     assert!(
@@ -2395,13 +2530,60 @@ RD d1 d {lead}"
                         "{bus} V, {load} ohm, {lead}, {overlap}"
                     );
                     assert!((sim.voltage(d) - bus).abs() < 1e-9);
+                    trace.push((sim.time.to_bits(), sim.voltage(d).to_bits()));
                 }
                 assert_eq!(sim.stats.rejection_reasons.newton, 0);
-                Ok((sim.trajectory_digest().unwrap(), sim.stats.accepted))
+                Ok((sim.trajectory_digest().unwrap(), trace))
             };
             assert_eq!(run(1)?, run(4)?);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn parallel_power_mos_promotes_only_supply_fed_milliohm_leads() -> Result<()> {
+    use crate::{CircuitBuilder, Mos1, MosType, Source, GROUND};
+    let mut b = CircuitBuilder::new();
+    let [bus, feed, pad, d, g, s, ret, meter] =
+        ["bus", "feed", "pad", "d", "g", "s", "ret", "meter"].map(|n| b.node(n));
+    b.voltage(bus, GROUND, Source::Dc(400.));
+    b.resistor(bus, feed, 0.5);
+    b.resistor(feed, pad, 0.5);
+    b.resistor(pad, d, 0.5e-3);
+    b.resistor(s, GROUND, 1e-3);
+    b.resistor(s, ret, 1e-3);
+    b.resistor(ret, meter, 1e-3);
+    b.voltage(meter, GROUND, Source::Dc(0.));
+    b.voltage(g, GROUND, Source::Pwl(vec![(0., 0.), (4e-9, 3.01)]));
+    // Enough parallel channels to exercise all four evaluation threads.
+    for _ in 0..1024 {
+        let mut mos = Mos1::level1(MosType::Nmos, [d, g, s, s]);
+        mos.vth = 3.;
+        mos.kp = 20.;
+        b.mos1(mos);
+    }
+    let c = b.build()?;
+    let lead = c.spice_resistor_probe(pad, d, 0.5e-3).1.unwrap();
+    assert_eq!(c.spice_resistor_probe(s, GROUND, 1e-3).1, None);
+    assert_eq!(c.spice_resistor_probe(s, ret, 1e-3).1, None);
+    let run = |osdi_workers| -> Result<_> {
+        let config = switch_config(Method::SpiceTrap, 1e-9, osdi_workers);
+        let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
+        assert!((sim.voltage(d) - 400.).abs() < 1e-6);
+        let mut trace = Vec::new();
+        while sim.time < 4e-9 {
+            sim.step(4e-9)?;
+            let drop = sim.voltage(pad) - sim.voltage(d);
+            assert!((drop - 0.5e-3 * sim.x[lead.0]).abs() < 400. * f64::EPSILON);
+            trace.push(sim.time.to_bits());
+            trace.extend(sim.x.iter().map(|v| v.to_bits()));
+        }
+        assert!(sim.x[lead.0] > 0.5);
+        assert_eq!(sim.stats.rejection_reasons.newton, 0);
+        Ok(trace)
+    };
+    assert_eq!(run(1)?, run(4)?);
     Ok(())
 }
 
@@ -5494,6 +5676,22 @@ fn time_only_charge_controls_embedded_startup_and_history_lte() -> Result<()> {
             assert!(sim.stats.lte_rejected > 0 && sim.time < onset + 1.);
         }
     }
+
+    // Q(t) with no dQ/dV takes the voltage stencil even on a native
+    // switch pin. At the edge the stage equals the new endpoint, but
+    // storage still requires the full 1/12 V interpolation error.
+    let (mut b, _, out) = native_switch_divider(crate::Source::Dc(1.), 1)?;
+    b.device(Box::new(TimeCharge([out], 2.)));
+    let config = switch_config(Method::BackwardEuler, 0.125, 1);
+    let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
+    sim.advance(1.)?;
+    let end = 1. + 0.5 * sim.behavioral_step_resolution();
+    let trial = sim
+        .trial(end, Method::BackwardEuler, false, false, &[])
+        .map_err(|e| e.cause)?;
+    let tol = sim.config.atol + sim.config.rtol * 2. / 3.;
+    assert!(trial.algebraic_only);
+    assert!((trial.error * tol - 1. / 12.).abs() < 1e-12);
     Ok(())
 }
 

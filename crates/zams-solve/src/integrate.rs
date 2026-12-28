@@ -4052,12 +4052,10 @@ impl Simulator {
         probe.private_scale.fill(None);
         let (start, q0) =
             c.transient_probe_jacobians(self.time, first, &mut probe.private_scale)?;
-        let (mut change, q1) = c.transient_probe_jacobians(end, last, &mut probe.private_scale)?;
-        // A switched conductance and an algebraic load voltage can both
-        // jump. Their product does not shrink with h. Once the edge is
-        // isolated, check for two constant tangents on the voltage chord.
-        // Only exempt the affected rows, never storage or smooth curvature.
-        let plateau = if end - self.time <= self.behavioral_step_resolution()
+        // The artificial bias may be outside the model's domain. In that
+        // case keep the full error check. Sample the endpoint last so the
+        // probe's limiter history reflects the solved bias.
+        let midpoint = if end - self.time <= self.behavioral_step_resolution()
             && c.algebraic_osdi_pins().iter().any(|&pin| pin)
         {
             let chord: Vec<_> = first
@@ -4065,7 +4063,17 @@ impl Simulator {
                 .zip(last)
                 .map(|(a, b)| a.midpoint(*b))
                 .collect();
-            let (mid, _) = c.transient_jacobians(self.time.midpoint(end), &chord)?;
+            c.transient_jacobians(self.time.midpoint(end), &chord)
+                .ok()
+                .map(|(mid, _)| mid)
+        } else {
+            None
+        };
+        let (mut change, q1) = c.transient_probe_jacobians(end, last, &mut probe.private_scale)?;
+        // A switched conductance and its load voltage can jump together.
+        // At resolution width, matching either endpoint tangent checks
+        // that at least half the chord is flat on a non-storage row.
+        let plateau = if let Some(mid) = midpoint {
             (0..last.len())
                 .map(|i| {
                     !c.trap_storage(i)
@@ -6542,7 +6550,7 @@ impl Simulator {
                                 scale
                             };
                             let mut defect = (mid[i] - interpolated).abs();
-                            if jump || native_pins.get(i) == Some(&true) {
+                            if (jump || native_pins.get(i) == Some(&true)) && !c.trap_storage(i) {
                                 defect = defect
                                     .min((mid[i] - first[i]).abs())
                                     .min((mid[i] - last[i]).abs());
