@@ -5,7 +5,7 @@
 //! `M1 out in 0 0 nm w={width} l=1u` and `.model nm nmos(vto={vt})`.
 //! A parameter may feed several stamps. Arithmetic transformations of bound
 //! parameters, changes of topology and parameterized time grids are unsupported.
-//! A transient uses the deck's method, fixed steps and source breakpoints.
+//! A transient uses the deck's method, adaptive LTE control and source breakpoints.
 //! Derivatives are local to the accepted integration path and crossing branch.
 //!
 //! A positive margin passes. Only an isolated regular nearest point has a
@@ -33,7 +33,7 @@ use std::{
     ops::Range,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        OnceLock,
+        Mutex, OnceLock,
     },
 };
 
@@ -146,12 +146,49 @@ pub struct SixSigmaReport {
     pub standard_error: f64,
 }
 
+const BETA_BAND: f64 = 2.;
+
+fn draw_key(u: &[f64]) -> Vec<u64> {
+    u.iter().map(|x| x.to_bits()).collect()
+}
+
 // Local to one analysis, even when callers share the parsed deck. Only the
 // searches have variable cost. A successful IS run solves once per draw.
 #[derive(Default)]
 struct SearchStats {
     nominal: OnceLock<f64>,
     evaluations: AtomicUsize,
+    probes: Option<Mutex<BTreeMap<Vec<u64>, LimitState>>>,
+}
+
+impl SearchStats {
+    fn local_report(
+        &mut self,
+        p: &[f64],
+        search: &MppConfig,
+        wide: MppReport,
+    ) -> Result<MppReport> {
+        let Some(probes) = self.probes.take() else {
+            return Ok(wide);
+        };
+        if wide
+            .subgradient_bundle
+            .iter()
+            .all(|m| m.beta - wide.beta <= search.delta_beta_tol)
+        {
+            return Ok(wide);
+        }
+        // A wide bundle hides unresolved starts and withholds SORM. Let
+        // Danskin apply the local cutoff to the recorded probes so its
+        // fallback and ranking rules still apply. Never re-solve a circuit.
+        let probes = probes.into_inner().unwrap();
+        evaluate_with_grad_and_culprits(p, wide.u_star.len(), search, |u, _| {
+            probes
+                .get(&draw_key(u))
+                .cloned()
+                .ok_or_else(|| error("missing MPP probe"))
+        })
+    }
 }
 
 impl SixSigmaReport {
@@ -339,9 +376,11 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
             Objective::Dc(_) => None,
             _ => {
                 let mut config = base.transient_config()?;
-                let (step, stop) = base.tran.ok_or_else(|| error("missing .tran"))?;
-                config.adaptive = false;
-                config.initial_step = step.min(config.max_step);
+                let (_, stop) = base.tran.ok_or_else(|| error("missing .tran"))?;
+                // TSTEP is a print interval. Seed the LTE controller from
+                // the explicit TMAX or the SPICE default of 1/50 of the run.
+                config.max_step = base.tran_max_step().unwrap_or(stop / 50.0).min(stop);
+                config.initial_step = (0.01 * config.max_step).max(config.min_step);
                 Some((config, stop))
             }
         };
@@ -560,8 +599,9 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
             )?;
             return Ok((result.value(), result.gradients));
         }
-        // Fresh primal solves for IS, with the same Newton policy, grid and
-        // dense interpolant as the taped probes. No adjoint or surrogate.
+        // As in the checkpointed forward sweep, let step choose each accepted
+        // endpoint up to the next source breakpoint or stop. Observe only
+        // accepted steps, using the same dense interpolant as the taped probes.
         let mut measurement = Measurement::new(objective, sim.time, *stop, sim.x.len())?;
         sim.prepare_adjoint_replay()?;
         while sim.time < *stop {
@@ -592,6 +632,9 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
             if u.iter().all(|&x| x == 0.) {
                 stats.nominal.get_or_init(|| value);
             }
+            if let Some(probes) = &stats.probes {
+                probes.lock().unwrap().insert(draw_key(u), state.clone());
+            }
             Ok(state)
         })
     }
@@ -603,11 +646,9 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
         mpp: &MppReport,
         stats: &SearchStats,
     ) -> Result<(Proposal, Vec<f64>)> {
-        const BETA_BAND: f64 = 2.;
-        // All starts can favor the same branch of the window margin. Search
-        // each edge directly, widening the mode cutoff only for sampling.
         let mut edges = Vec::new();
         if let Spec::Window { lower, upper } = self.spec {
+            // All starts can favor the same branch of the window margin.
             let mut sampling = config.clone();
             sampling.search.delta_beta_tol = BETA_BAND;
             for bound in [Spec::Lower(lower), Spec::Upper(upper)] {
@@ -638,6 +679,8 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
                 continue;
             }
             proposal.centers.push(u.clone());
+            // The mixture rejects the estimate if any selected mode
+            // loses its mass on the sampler's grid.
             weights.push(normal_tail(beta));
         }
         weights[0] = weights.iter().sum::<f64>() / 7.;
@@ -645,12 +688,22 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
     }
 
     /// Search from the nominal and signed axis starts, then cross-check the
-    /// local tails against a fresh defensive sample. Window shifts within two
-    /// sigma of the closest mode share 7/8 in proportion to their FORM tails.
-    /// The nominal mass is 1/8, so p/q is bounded by 8.
+    /// local tails against a fresh defensive sample. Of the modes found by
+    /// the search, those within two sigma of the closest share 7/8 in
+    /// proportion to their FORM tails. The nominal mass bounds p/q by 8.
     pub fn analyze(&self, p: &[f64], config: &SixSigmaConfig) -> Result<SixSigmaReport> {
-        let stats = SearchStats::default();
-        let mpp = self.solve_spec(self.spec, p, config, &stats)?;
+        let mut stats = SearchStats::default();
+        let mut sampling = config.clone();
+        let tie = config.search.delta_beta_tol;
+        if !matches!(self.spec, Spec::Window { .. }) && (0.0..BETA_BAND).contains(&tie) {
+            // The cutoff only filters converged modes. Search a single bound
+            // once at the sampling width, keeping its probes for the local fit.
+            sampling.search.delta_beta_tol = BETA_BAND;
+            stats.probes = Some(Mutex::default());
+        }
+        let wide = self.solve_spec(self.spec, p, &sampling, &stats)?;
+        let (proposal, weights) = self.proposal(p, config, &wide, &stats)?;
+        let mpp = stats.local_report(p, &config.search, wide)?;
         let mut variation_culprits: Vec<_> = mpp
             .grad_u_importance
             .iter()
@@ -666,7 +719,6 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
                 .then_with(|| a.parameter_index.cmp(&b.parameter_index))
         });
 
-        let (proposal, weights) = self.proposal(p, config, &mpp, &stats)?;
         let count = proposal.centers.len();
         let n = config.samples as f64;
         let sampling = MixtureIsConfig {
@@ -715,9 +767,12 @@ mod tests {
     use super::*;
     use Variation::{LogNormal, Normal};
 
+    // Resolve the gate ramp with a 10 ps ceiling. At the six-sigma point
+    // this agrees with reltol=1e-11 to within 1 uV without requiring tens
+    // of thousands of accepted steps per draw in the sampling tests.
     const DISCHARGE: &str = "* Diode-clamped, resistor-loaded NMOS discharge
 .param vt=400m gain=170u leakage=100f width=4u bias=2.2k load=1p
-.options method=trbdf2 reltol=1e-11 abstol=1e-16 vntol=1e-13
+.options method=trbdf2 reltol=1e-5 abstol=1e-16 vntol=1e-13
 Vdd rail 0 1.2
 Vgate gate 0 PULSE(0 1.2 100p 200p 200p 5n 12n)
 Rbias rail out {bias}
@@ -726,7 +781,7 @@ M1 out gate 0 0 ndrive W={width} L=500n
 D1 out 0 clamp
 .model ndrive nmos(level=1 vto={vt} kp={gain} lambda=0.03)
 .model clamp d(is={leakage} n=1)
-.tran 100p 2n
+.tran 100p 2n 0 10p
 .end";
 
     fn discharge(upper: f64) -> Result<SixSigmaDesignAnalyzer<'static>> {
@@ -798,6 +853,243 @@ R2 out 0 1k
         assert!((report.mpp.pf_form / exact - 1.).abs() < 1e-10);
         assert_eq!(report.mpp.pf_sorm_breitung, Some(report.mpp.pf_form));
         check_sampling(&report);
+        Ok(())
+    }
+
+    #[test]
+    fn yield_single_limit_samples_both_modes_of_a_maximum() -> Result<()> {
+        // On opposite sides of 3 V only the higher input is connected.
+        // On the same side any weighted average stays on that side. Thus
+        // V(out) >= 3 iff max(x, y) >= 3, with independent Gaussian inputs.
+        let deck = ".param x=80.75m y=-20.25m
+Vx a 0 {x}
+Vy b 0 {y}
+Ex ax 0 a 0 0.5
+Ey by 0 b 0 0.5
+Sx a out ax b 1m 1e15 -1.5 0
+Sy b out by a 1m 1e15 -1.5 0
+Eneg neg 0 out 0 -1
+.op
+.end";
+        let run = |node, spec, workers| {
+            let analyzer = SixSigmaDesignAnalyzer::new(
+                deck,
+                &[("x", Normal(1.)), ("y", Normal(1.))],
+                &["x", "y"],
+                Objective::Dc(node),
+                spec,
+            )?;
+            analyzer.analyze(analyzer.nominal_design(), &config(workers, 4096))
+        };
+        let upper = run("out", Spec::Upper(3.), 1)?;
+        let window = run(
+            "out",
+            Spec::Window {
+                lower: -50.,
+                upper: 3.,
+            },
+            4,
+        )?;
+        let lower = run("neg", Spec::Lower(-3.), 8)?;
+        let px = normal_tail(3. - 0.08075);
+        let py = normal_tail(3. + 0.02025);
+        let exact = px + py - px * py;
+        eprintln!(
+            "exact={exact:.6e} upper={:.6e} ({:.5} sigma) window={:.6e} lower={:.6e}",
+            upper.importance.p_union,
+            upper.importance.beta_union,
+            window.importance.p_union,
+            lower.importance.p_union,
+        );
+        assert!((2.7..2.8).contains(&upper.importance.beta_union));
+        assert!((upper.importance.p_union - exact).abs() < 4. * upper.standard_error);
+        assert_eq!(upper.regime(), SixSigmaRegime::Smooth);
+        assert!(upper.mpp.subgradient_bundle.is_empty());
+        assert_eq!(upper.proposal_centers.len(), 2);
+        assert_eq!(upper.proposal_centers, window.proposal_centers);
+        assert_eq!(upper.proposal_centers, lower.proposal_centers);
+        assert_eq!(upper.importance, window.importance);
+        assert_eq!(upper.importance, lower.importance);
+        Ok(())
+    }
+
+    #[test]
+    fn yield_single_limit_samples_off_axis_modes_in_one_search() -> Result<()> {
+        // Rotate two independent unit normals. The switch pair selects
+        // max(a, b), where a and b still have independent unit variance.
+        let analyzer = SixSigmaDesignAnalyzer::new(
+            ".param x=76m y=32m
+Vx x 0 {x}
+Vy y 0 {y}
+Eax ax 0 x 0 0.8
+Eay a ax y 0 0.6
+Ebx bx 0 x 0 -0.6
+Eby b bx y 0 0.8
+Sa a out a b 1 1e30 0 0
+Sb b out b a 1 1e30 0 0
+.end",
+            &[("x", Normal(1.)), ("y", Normal(1.))],
+            &["x", "y"],
+            Objective::Dc("out"),
+            Spec::Upper(3.),
+        )?;
+        let p = analyzer.nominal_design();
+        let cfg = config(4, 4096);
+        let stats = SearchStats::default();
+        let local = analyzer.solve_spec(analyzer.spec, p, &cfg, &stats)?;
+        let report = analyzer.analyze(p, &cfg)?;
+        assert_eq!(
+            report.spice_evaluations,
+            stats.evaluations.into_inner() + cfg.samples
+        );
+        assert_eq!(report.mpp.regime, MppRegime::Smooth);
+        assert_eq!(report.mpp.grad_beta_wrt_p, local.grad_beta_wrt_p);
+        assert_eq!(report.mpp.pf_sorm_breitung, local.pf_sorm_breitung);
+        assert_eq!(report.mpp.culprits, local.culprits);
+
+        // Nominal a = 0.08 and b = -0.02. Both projections are off-axis.
+        let expected = [[2.92 * 0.8, 2.92 * 0.6], [-3.02 * 0.6, 3.02 * 0.8]];
+        assert_eq!(report.proposal_centers.len(), expected.len());
+        for (center, target) in report.proposal_centers.iter().zip(expected) {
+            assert!((center[0] - target[0]).hypot(center[1] - target[1]) < 1e-9);
+        }
+        let (pa, pb) = (normal_tail(2.92), normal_tail(3.02));
+        assert!(
+            (report.importance.p_union - (pa + pb - pa * pb)).abs() < 4. * report.standard_error
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn yield_rectifier_covers_both_tails_or_withholds_the_estimate() -> Result<()> {
+        // The small switch offset selects a nonzero derivative at zero.
+        // Above 1 mV the failure event is exactly |x| >= upper.
+        let run = |mean, upper| {
+            let analyzer = SixSigmaDesignAnalyzer::new(
+                ".param x=0
+Vin a 0 {x}
+Eneg b 0 a 0 -1
+Sp a out a 0 1 1e30 -1m 0
+Sn b out 0 a 1 1e30 1m 0
+.end",
+                &[("x", Normal(1.))],
+                &["x"],
+                Objective::Dc("out"),
+                Spec::Upper(upper),
+            )?;
+            analyzer.analyze(&[mean], &config(4, 4096))
+        };
+        let symmetric = run(0., 3.)?;
+        assert_eq!(symmetric.proposal_centers.len(), 2);
+        assert!(
+            (symmetric.importance.p_union - 2. * normal_tail(3.)).abs()
+                < 4. * symmetric.standard_error
+        );
+        // At beta 20 and 21.9 both modes are in band, but the second
+        // mixture mass rounds to zero on the 52-bit sampling grid.
+        assert_eq!(
+            run(0.95, 20.95).err(),
+            Some(error(
+                "SPICE importance sampling failed (unsupported_distribution)"
+            ))
+        );
+        Ok(())
+    }
+
+    fn rlc(tran: &str, options: &str) -> Result<SixSigmaDesignAnalyzer<'static>> {
+        let deck = format!(
+            ".param cap=100p
+{options}
+Vstep in 0 PWL(0 0 1n 0 1.001n 1)
+R1 in n 10
+L1 n out 1u
+C1 out 0 {{cap}}
+.tran {tran}
+.end"
+        );
+        SixSigmaDesignAnalyzer::new(
+            &deck,
+            &[("cap", LogNormal(0.03))],
+            &["cap"],
+            Objective::Terminal("out"),
+            Spec::Upper(0.83),
+        )
+    }
+
+    #[test]
+    fn yield_transient_resolves_rlc_step_between_print_times() -> Result<()> {
+        // Series RLC step response, evaluated at the midpoint of the
+        // 1 ps rise (the averaging error is below 1 nV).
+        let t = 14e-9 - 0.5e-12;
+        let alpha: f64 = 10. / (2. * 1e-6);
+        let omega = (1. / (1e-6 * 100e-12) - alpha * alpha).sqrt();
+        let exact =
+            1. - (-alpha * t).exp() * ((omega * t).cos() + alpha / omega * (omega * t).sin());
+        let run = |tran| {
+            let analyzer = rlc(tran, "")?;
+            analyzer.analyze(analyzer.nominal_design(), &config(4, 512))
+        };
+        let uncapped = rlc("10n 15n", "")?;
+        let (settings, stop) = uncapped.transient.as_ref().unwrap();
+        assert_eq!(settings.max_step, stop / 50.);
+        assert_eq!(settings.initial_step, 0.01 * settings.max_step);
+        let coarse = check_determinism(&uncapped, 512)?;
+        let fine = run("0.1n 15n")?;
+        let capped = run("10n 15n 0 0.1n")?;
+        // Also check the common SPICE reltol of 1e-3, looser than the
+        // deck reader's default of 1e-4.
+        let loose = check_determinism(&rlc("10n 15n", ".options reltol=1e-3")?, 512)?;
+        for r in [&coarse, &fine, &capped, &loose] {
+            eprintln!(
+                "V(out)={:.7} beta={:.5} sigma={:.5}",
+                r.nominal_value, r.mpp.beta, r.importance.beta_union
+            );
+            // The closed form reaches 0.83 V at cap = 100 pF * exp(-0.03 * 1.790715).
+            assert!((r.mpp.beta - 1.790715).abs() < 0.05);
+            assert!((r.importance.beta_union - 1.8).abs() < 0.15);
+            assert!((r.nominal_value - exact).abs() < 1e-3);
+        }
+        assert_eq!(coarse.nominal_value.to_bits(), fine.nominal_value.to_bits());
+        assert_eq!(coarse.importance, fine.importance);
+        assert!((capped.nominal_value - exact).abs() < 2e-5);
+        Ok(())
+    }
+
+    fn richardson(h: f64, value: impl Fn(f64) -> Result<f64>) -> Result<f64> {
+        let central = |h: f64| -> Result<f64> { Ok((value(h)? - value(-h)?) / (2. * h)) };
+        Ok((4. * central(h / 2.)? - central(h)?) / 3.)
+    }
+
+    #[test]
+    fn uncapped_rlc_checkpoint_matches_forward_value_and_richardson_gradients() -> Result<()> {
+        let cfg = config(4, 0);
+        for options in ["", ".options reltol=1e-3"] {
+            let analyzer = rlc("10n 15n", options)?;
+            let p = analyzer.nominal_design();
+            let schedule = CheckpointSchedule::single_sweep(cfg.checkpoints)?;
+            let (taped, value) = analyzer.evaluate_spec(analyzer.spec, &[0.], p, Some(schedule))?;
+            let (_, forward) = analyzer.evaluate_spec(analyzer.spec, &[0.], p, None)?;
+            assert_eq!(value.to_bits(), forward.to_bits());
+
+            let cap = p[0];
+            let margin = richardson(cap * 1e-3, |d| {
+                Ok(analyzer.evaluate(&[0.], &[cap + d], None)?.g)
+            })?;
+            let draw = richardson(1e-2, |u| Ok(analyzer.evaluate(&[u], p, None)?.g))?;
+            let beta = richardson(cap * 1e-3, |d| {
+                Ok(analyzer.solve_mpp(&[cap + d], &cfg)?.beta)
+            })?;
+            let mpp = analyzer.solve_mpp(p, &cfg)?;
+            for (adjoint, oracle) in [
+                (taped.grad_p[0], margin),
+                (taped.grad_u[0], draw),
+                (mpp.grad_beta_wrt_p.unwrap()[0], beta),
+            ] {
+                let relative = (adjoint - oracle).abs() / oracle.abs();
+                eprintln!("RLC adjoint={adjoint:e} oracle={oracle:e} relative={relative:e}");
+                assert!(relative <= 1e-4);
+            }
+        }
         Ok(())
     }
 
@@ -884,7 +1176,7 @@ R2 out 0 1k
 
     #[test]
     fn nonlinear_transient_six_sigma_danskin_vs_resolved_richardson() -> Result<()> {
-        let analyzer = discharge(0.5075)?;
+        let analyzer = discharge(0.50755)?;
         let cfg = config(4, 4096);
         let p = analyzer.nominal_design();
         let report = analyzer.analyze(p, &cfg)?;
@@ -911,9 +1203,7 @@ R2 out 0 1k
                 assert_eq!(other.regime, MppRegime::Smooth);
                 Ok(other.beta)
             };
-            let central = |h: f64| -> Result<f64> { Ok((distance(h)? - distance(-h)?) / (2. * h)) };
-            let h = p[i] * 1e-3;
-            let oracle = (4. * central(h / 2.)? - central(h)?) / 3.;
+            let oracle = richardson(p[i] * 1e-3, distance)?;
             let relative = (adjoint - oracle).abs() / oracle.abs();
             assert!(
                 relative <= 1e-4,
@@ -1043,15 +1333,26 @@ M2 out minus 0 0 nm w=1u l=1u
 
     #[test]
     fn nonlinear_transient_one_and_four_workers_are_bit_identical() -> Result<()> {
-        let analyzer = discharge(0.5075)?;
-        let run = |workers| -> Result<_> {
-            let report = analyzer.analyze(analyzer.nominal_design(), &config(workers, 1024))?;
-            let r = report.mpp;
+        check_determinism(&discharge(0.50755)?, 1024)?;
+        Ok(())
+    }
+
+    fn check_determinism(
+        analyzer: &SixSigmaDesignAnalyzer<'_>,
+        samples: usize,
+    ) -> Result<SixSigmaReport> {
+        let run = |workers| analyzer.analyze(analyzer.nominal_design(), &config(workers, samples));
+        let snapshot = |report: &SixSigmaReport| {
+            let r = &report.mpp;
+            assert_eq!(r.regime, MppRegime::Smooth);
+            assert!(!r.recommend_mfis && r.subgradient_bundle.is_empty());
             let i = report.importance;
             let bits: Vec<_> = [
+                report.nominal_value,
                 r.beta,
                 r.pf_form,
                 r.pf_sorm_breitung.unwrap(),
+                r.breitung_factor.unwrap(),
                 i.p_union,
                 i.beta_union,
                 i.ess,
@@ -1060,26 +1361,33 @@ M2 out minus 0 0 nm w=1u l=1u
                 i.ci_high,
                 report.standard_error,
             ]
-            .into_iter()
-            .chain(r.u_star)
-            .chain(r.grad_beta_wrt_p.unwrap())
-            .chain(r.principal_curvatures)
-            .map(f64::to_bits)
+            .iter()
+            .chain(&r.u_star)
+            .chain(&r.alpha)
+            .chain(&r.grad_u_importance)
+            .chain(r.grad_beta_wrt_p.as_ref().unwrap())
+            .chain(&r.principal_curvatures)
+            .chain(report.proposal_centers.iter().flatten())
+            .map(|x| x.to_bits())
             .collect();
-            let ranking = |v: Vec<Culprit>| {
-                v.into_iter()
+            let ranking = |v: &[Culprit]| {
+                v.iter()
                     .map(|c| (c.parameter_index, c.score.to_bits()))
                     .collect::<Vec<_>>()
             };
-            Ok((
+            (
                 bits,
-                ranking(report.variation_culprits),
-                ranking(r.culprits),
+                ranking(&report.variation_culprits),
+                ranking(&r.culprits),
                 i.failures,
-            ))
+                report.spice_evaluations,
+            )
         };
-        assert_eq!(run(1)?, run(4)?);
-        Ok(())
+        let serial = run(1)?;
+        let expected = snapshot(&serial);
+        assert_eq!(expected, snapshot(&run(4)?));
+        assert_eq!(expected, snapshot(&run(8)?));
+        Ok(serial)
     }
 
     #[test]
