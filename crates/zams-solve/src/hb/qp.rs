@@ -798,7 +798,10 @@ impl QpSystem {
                 j as i32 - n as i32
             }
         };
+        let circuit = &self.workers[0];
+        let rtol = circuit.hb_truncation_rtol();
         let mut peak = 0_f64;
+        let mut checked_peak = 0_f64;
         let mut residual_inf = 0_f64;
         let mut worst = (0, 0, 0);
         // Reuse the released synthesis tile's allowance (one spectrum per
@@ -825,6 +828,8 @@ impl QpSystem {
             }
             let bins = &spectra[row % lanes].0;
             let (f, q) = (&bins.f, &bins.q);
+            let ac_scale = s.ac_scale[row] + wave_scale[row];
+            let ac_budget = circuit.hb_ac_truncation_scale(row, ac_scale);
             for (i, &(a, b)) in fine.indices.iter().enumerate() {
                 let slot = fine.slot(a, b);
                 let rhs = forcing[i][row].0 * rotations[i];
@@ -844,11 +849,12 @@ impl QpSystem {
                 let scale = if self.is_tone(i) || self.drive[i][row] != Z::default() {
                     scale
                 } else {
-                    s.ac_scale[row] + wave_scale[row]
+                    ac_scale
                 };
                 let defect = if scale == 0. { 0. } else { r.abs() / scale };
-                if defect > peak {
-                    peak = defect;
+                peak = peak.max(defect);
+                if defect > checked_peak {
+                    checked_peak = defect;
                     worst = (a, b, row);
                 }
             }
@@ -860,7 +866,7 @@ impl QpSystem {
                 let scale = if slot == 0 {
                     s.peak_f[row] + forcing[0][row].1
                 } else {
-                    s.ac_scale[row] + wave_scale[row]
+                    ac_scale
                 };
                 let floor = 32.
                     * f64::EPSILON
@@ -872,17 +878,21 @@ impl QpSystem {
                 if !residual.is_finite() || !scale.is_finite() || !floor.is_finite() {
                     return Err(error("non-finite QP HB verification"));
                 }
-                let defect = (residual - floor).max(0.) / scale.max(f64::MIN_POSITIVE);
-                if defect > peak {
-                    peak = defect;
+                // Report the measured defect independently of the deck's
+                // absolute allowance. DC keeps its original bias scale.
+                let excess = (residual - floor).max(0.);
+                peak = peak.max(excess / scale.max(f64::MIN_POSITIVE));
+                let budget = if slot == 0 { scale } else { ac_budget };
+                let defect = excess / budget.max(f64::MIN_POSITIVE);
+                if defect > checked_peak {
+                    checked_peak = defect;
                     worst = (signed(slot / n2, n1), signed(slot % n2, n2), row);
                 }
             }
         }
-        let rtol = self.workers[0].hb_truncation_rtol();
-        if peak > rtol {
+        if checked_peak > rtol {
             return Err(error(format!(
-                "QP HB truncation defect {peak:e} exceeds {rtol:e} at (k1,k2,row)={worst:?}"
+                "QP HB truncation defect {checked_peak:e} exceeds {rtol:e} at (k1,k2,row)={worst:?}"
             )));
         }
         if !self.devices.nonlinear_inputs.is_empty() {
@@ -1043,7 +1053,8 @@ impl Circuit {
     /// hold it at full amplitude while ramping the second. Verify all bins
     /// on a (2N1+1) by (2N2+1) torus with independent phase offsets and
     /// reject a normalized truncation defect above RELTOL / 10, clamped
-    /// to 1e-6 through 1e-4 (default 1e-5).
+    /// to 1e-6 through 1e-4 (default 1e-5). The AC grid check uses the same
+    /// bounded absolute allowance as [Self::harmonic_balance].
     pub fn harmonic_balance_qp(
         &self,
         f1: f64,

@@ -83,6 +83,7 @@ const MAX_COLLOCATION: usize = (4 * MAX_HARMONICS).next_power_of_two();
 // one such node plus the drive direction, including on the mixing grid.
 const NEWTON_RESTART: usize = 2 * MAX_HARMONICS + 2;
 const VERIFY_RTOL: f64 = 1e-6;
+const MAX_TRUNCATION_RTOL: f64 = 1e-4;
 
 type WaveTerm = (usize, usize, Z);
 type Spectrum = Vec<Vec<Z>>;
@@ -857,7 +858,29 @@ impl Circuit {
     // Keep spectral truncation one decade below RELTOL. Tight decks retain
     // the original verification threshold, and loose decks still have a cap.
     fn hb_truncation_rtol(&self) -> f64 {
-        (self.newton_tolerances()[0] / 10.).clamp(VERIFY_RTOL, 1e-4)
+        (self.newton_tolerances()[0] / 10.).clamp(VERIFY_RTOL, MAX_TRUNCATION_RTOL)
+    }
+
+    // Express the absolute part of the AC budget in the same units as the
+    // retained row scale. Reserve one tenth of the KCL or KVL tolerance,
+    // capped at the deck defaults so loose DC settings cannot hide a tail.
+    fn hb_ac_truncation_scale(&self, row: usize, scale: f64) -> f64 {
+        // A load-pull equation lives entirely in Fourier space.
+        if row >= self.core.init.len() {
+            return scale;
+        }
+        let [rel, amp, volt] = self.newton_tolerances();
+        let [_, default_amp, default_volt] = crate::CircuitBuilder::DEFAULT_NEWTON_TOLERANCES;
+        let atol = if self.source_branch(row) {
+            volt.min(default_volt)
+        } else {
+            self.residual_atol(row, amp.min(default_amp))
+        };
+        // Even a sub-ABSTOL signal must resolve its own spectrum. Bound
+        // the combined budget by RELTOL and the existing spectral ceiling.
+        let rtol = self.hb_truncation_rtol();
+        let cap = rel.clamp(VERIFY_RTOL, MAX_TRUNCATION_RTOL);
+        (scale + atol / (10. * rtol)).min(scale * (cap / rtol))
     }
 
     /// Solve a periodic circuit with DC, SIN and PULSE sources at f0 (Hz).
@@ -867,8 +890,9 @@ impl Circuit {
     /// Newton uses each harmonic's own equation scale. Verify through Nyquist
     /// on a denser grid using the DC scale for DC and each row's largest
     /// retained AC scale for AC. The truncation tolerance is RELTOL / 10,
-    /// clamped to 1e-6 through 1e-4 (default 1e-5). Warn if a retained harmonic
-    /// exceeds that tolerance on its own scale.
+    /// clamped to 1e-6 through 1e-4 (default 1e-5). AC also allows a bounded
+    /// tenth of ABSTOL for current or VNTOL for voltage. Warn if a retained
+    /// harmonic exceeds the relative tolerance on its own scale.
     /// Reject demonstrated Floquet growth. An inconclusive stability check
     /// blocks publication with a StabilityUndecidable diagnostic.
     pub fn harmonic_balance(&self, f0: f64, k: usize) -> Result<HarmonicBalance> {
@@ -1795,7 +1819,13 @@ impl DrivenSystem {
         if !self.forced_balance(x, 1., &mut e.residual, VERIFY_RTOL, &mut grid.forcing)? {
             return Err(error("HB forced harmonic exceeds residual tolerance"));
         }
-        let rtol = self.system.workers[0].hb_truncation_rtol();
+        // Only the independent AC check includes the absolute allowance.
+        // Leave DC and each retained harmonic's local scale untouched.
+        let circuit = &self.system.workers[0];
+        for (row, scale) in e.scale.last_mut().unwrap().iter_mut().enumerate() {
+            *scale = circuit.hb_ac_truncation_scale(row, *scale);
+        }
+        let rtol = circuit.hb_truncation_rtol();
         let defect = check.measure(&e, self.system.omega, rtol);
         if defect > 1. {
             return Err(error(format!(

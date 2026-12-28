@@ -127,6 +127,10 @@ fn mixer_reltol_controls_shifted_grid_truncation() -> Result<()> {
         .unwrap_err();
     assert!(err.to_string().contains("exceeds 1e-6"), "{err}");
 
+    // The difference tone is harmonic seven of the common 10 us period.
+    let reference = crate::parse_netlist(deck)?;
+    let [p, n] = ["c1", "c2"].map(|name| reference.probe_node(name).unwrap().0);
+    let shot = super::super::core_tests::shooting_peak(reference, 10e-6, 7, |x| x[p] - x[n])?;
     let run = |workers| -> Result<_> {
         let c = crate::parse_netlist(deck)?;
         c.set_osdi_workers(workers);
@@ -135,8 +139,9 @@ fn mixer_reltol_controls_shifted_grid_truncation() -> Result<()> {
         // Differential 700 kHz peak from shooting over the common 10 us period.
         let [a, b] =
             ["c1", "c2"].map(|name| hb.coefficient(1, -1, c.probe_node(name).unwrap()).unwrap());
-        let peak = 2. * (a - b).abs();
-        assert!((peak - 0.034675).abs() < 1e-6, "{peak}");
+        let peak = (a - b) * 2.;
+        assert!((peak.abs() - 0.034675).abs() < 1e-6, "{peak:?}");
+        assert!((peak - shot).abs() < 1e-7, "{peak:?} vs {shot:?}");
         Ok((
             hb.truncation_defect.to_bits(),
             hb.harmonics.iter().flatten().map(bits).collect::<Vec<_>>(),

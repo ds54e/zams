@@ -233,6 +233,16 @@ to the total output PSD. An ordinary voltage or current input keeps the
 source resistor, `--rs Rs` tracks its resistance and temperature when computing
 the noise figure and its derivatives.
 
+Driven single-tone and two-tone HB check omitted harmonics on independent
+phase grids. The relative limit is `reltol / 10`, bounded between `1e-6`
+and `1e-4` (default `1e-5`). Each AC equation uses its own retained signal
+scale. The check adds one tenth of `abstol` for current or `vntol` for
+voltage, using at most the default of 1 pA or 1 µV respectively. The
+combined limit stays within `reltol` bounded to the same range. A large
+DC bias cannot mask missing AC harmonics. Increase the harmonic order
+first. For a stage crossing threshold, try `--harmonics 31` and compare
+the result with `pss` over one period.
+
 Driven HB, QPHB, forced PSS and PAC reject growing Floquet modes. Proven unstable orbits exit 4 (`DRIVEN_ORBIT_UNSTABLE`) and unresolved stability exits 5. JSON tables contain `stability`, `reason_code` and no result rows. Event shooting refines steps to resolve rapid continuous growth before accepting a stable return.
 
 With load-pull, a shunt capacitor or other energy storage can require a broadband conductance for the Floquet check. Higher harmonics default to matched loads (Gamma = 0). A nonzero fundamental with matched harmonics, complex Gamma, a short (Gamma = −1) or different reflections across harmonics can leave stability unknown. One unresolved point stops the sweep with exit 5 and no rows.

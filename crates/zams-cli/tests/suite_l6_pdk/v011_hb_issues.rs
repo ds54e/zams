@@ -240,3 +240,83 @@ fn issue_539_underresolved_conduction_pulses_still_fail_verification() {
         );
     }
 }
+
+#[test]
+fn issue_1330_absolute_tolerances_follow_the_ac_equation_units() {
+    // The missing second harmonic is 30 fA on a 1 nA scale, or 30 nV on
+    // a 1 mV scale. Tightening the corresponding tolerance must reject it.
+    let current = "R1 in out 1G\nB1 out 0 I=1.2e-13*v(in)^2";
+    let voltage = "R1 out 0 1k\nB1 out 0 V=v(in)+0.12*v(in)^2";
+    for (source, load, tight, grid) in [
+        (
+            "V1 in 0 SIN(0 1 1meg)",
+            current,
+            "abstol=1f",
+            ["--fund", "1meg"],
+        ),
+        (
+            "V1 in a SIN(0 1 1meg)\nV2 a 0 SIN(0 0.25 1.1meg)",
+            current,
+            "abstol=1f",
+            ["--tones", "1meg,1.1meg"],
+        ),
+        (
+            "V1 in 0 SIN(0 1m 1meg)",
+            voltage,
+            "vntol=1n",
+            ["--fund", "1meg"],
+        ),
+    ] {
+        let solve = |options: &str, threads: &str| {
+            let deck = format!("* Weak quadratic term\n{source}\n{load}\n.options {options}\n.end");
+            let mut args = vec![
+                "hb",
+                "--harmonics",
+                "1",
+                "--probe",
+                "v(out)",
+                "--threads",
+                threads,
+            ];
+            args.extend(grid);
+            run(&deck, &args)
+        };
+        for options in [tight, "reltol=1e-6 abstol=1u vntol=1m"] {
+            let out = solve(options, "1");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success() && err.contains("truncation"), "{err}");
+        }
+        let one = solve("abstol=1p vntol=1u", "1");
+        let four = solve("abstol=1p vntol=1u", "4");
+        assert_eq!(success(&one), success(&four));
+    }
+}
+
+#[test]
+fn issue_381_narrow_window_still_fails_at_both_phases() {
+    for phase in [0, 30] {
+        let deck = format!(
+            "* Two narrow current pulses per cycle
+Vin in 0 SIN(0 1 1meg 0 0 {phase})
+R1 in 0 10k
+B1 in 0 I=abs(v(in)-0.5)<0.5m?10m:0
+.options reltol=1e-6 abstol=1e-5 vntol=1e-3
+.end"
+        );
+        let out = run(
+            &deck,
+            &[
+                "hb",
+                "--fund",
+                "1meg",
+                "--harmonics",
+                "31",
+                "--probe",
+                "i(vin)",
+            ],
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{err}");
+        assert!(err.contains("harmonic truncation at K=31"), "{err}");
+    }
+}

@@ -399,6 +399,53 @@ fn diode_knee_conversion_noise_and_charge_sensitivity() -> Result<()> {
     Ok(())
 }
 
+// Integrate the complex peak phasor on the actual TR-BDF2 shooting mesh.
+// The last interval can be shorter than the requested step.
+pub(super) fn shooting_peak(
+    circuit: Circuit,
+    period: f64,
+    harmonic: usize,
+    probe: impl Fn(&[f64]) -> f64,
+) -> Result<Z> {
+    use crate::floquet::{ForcedOrbit, Shooting};
+
+    let sim = Simulator::new(
+        circuit,
+        Config {
+            method: crate::Method::TrBdf2,
+            initial_step: 1e-9,
+            max_step: 1e-9,
+            adaptive: false,
+            ..Config::default()
+        },
+        vec![],
+        true,
+    )?;
+    let orbit = ForcedOrbit::shoot(
+        &sim,
+        Shooting {
+            period,
+            max_newton: 10,
+            atol: 1e-12,
+            rtol: 1e-10,
+        },
+    )?;
+    // A constant integrates to zero at nonzero harmonics. Remove the bias
+    // before quadrature so mesh spacing errors cannot leak it into the AC.
+    let mut samples = orbit.samples();
+    let (start, initial) = samples.next().unwrap();
+    let bias = probe(initial);
+    let mut peak = Z::default();
+    let mut previous = (start, Z::default());
+    for (t, x) in samples {
+        let (s, c) = (-TAU * harmonic as f64 * t / period).sin_cos();
+        let value = Z::new(c, s) * (probe(x) - bias);
+        peak += (previous.1 + value) * ((t - previous.0) / period);
+        previous = (t, value);
+    }
+    Ok(peak)
+}
+
 #[test]
 fn driven_hb_reltol_controls_threshold_crossing_truncation() -> Result<()> {
     let deck = "V1 g 0 SIN(0.6 0.3 1meg)
@@ -422,6 +469,9 @@ fn driven_hb_reltol_controls_threshold_crossing_truncation() -> Result<()> {
     let err = loose.harmonic_balance(1e6, 9).unwrap_err();
     assert!(err.to_string().contains("exceeds tolerance 1e-4"), "{err}");
     loose.harmonic_balance(1e6, 15)?;
+    let reference = crate::parse_netlist(deck)?;
+    let drain = reference.probe_node("d").unwrap().0;
+    let shot = shooting_peak(reference, 1e-6, 1, |x| x[drain])?;
     let run = |workers| -> Result<_> {
         let c = crate::parse_netlist(deck)?;
         c.set_osdi_workers(workers);
@@ -431,6 +481,7 @@ fn driven_hb_reltol_controls_threshold_crossing_truncation() -> Result<()> {
         // First harmonic of 3 - 0.5 * max(0.1 + 0.3 sin(theta), 0)^2.
         let peak = hb.harmonics[1][c.probe_node("d").unwrap().0] * 2.;
         assert!((peak - Z::new(0., 0.0372518812)).abs() < 2e-8, "{peak:?}");
+        assert!((peak - shot).abs() < 2e-8, "{peak:?} vs {shot:?}");
         Ok(hb
             .harmonics
             .into_iter()
