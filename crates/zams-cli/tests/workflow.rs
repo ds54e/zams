@@ -1309,6 +1309,38 @@ fn issue_1238_ngspice_verifies_cmin_plus_existing_cshunt() {
 }
 
 #[test]
+fn issue_1248_ngspice_verifies_named_bjt_area() {
+    if !ngspice_available() {
+        return;
+    }
+    let f = Fixture::new();
+    let deck = "BJT follower
+V1 in 0 SIN(0.8 0.1 1meg)
+R1 in out 200
+C1 out 0 50p
+Q1 out out 0 qm 2
+.model qm NPN(bf=100)
+.options reltol=1e-6
+.tran 20n 2u
+.print tran v(out)
+.end";
+    fs::write(f.0.join("bench.sp"), deck).unwrap();
+    let expected = f.success(&["sim", "bench.sp"]);
+    for card in [
+        "Q1 out out 0 qm area=2",
+        ".subckt cell o a=1\nQ1 o o 0 qm area={a}\n.ends\nX1 out cell a=2",
+    ] {
+        fs::write(
+            f.0.join("bench.sp"),
+            deck.replace("Q1 out out 0 qm 2", card),
+        )
+        .unwrap();
+        let (csv, _) = f.repeatable(&["sim", "bench.sp", "--verify-ngspice"]);
+        assert_eq!(csv, expected, "{card}");
+    }
+}
+
+#[test]
 fn ngspice_measurement_uses_the_solver_step_limit() {
     if !ngspice_available() {
         return;
@@ -4221,6 +4253,62 @@ fn typed_diode_converges_from_five_volts_and_noise_leaves_transient_bit_identica
 }
 
 #[test]
+fn issue_1285_periodic_noise_matches_spice_for_current_controlled_sources() {
+    let f = Fixture::new();
+    for (spice, spectre, ohms) in [
+        ("F1 0 o vs 1000", "amp (o 0) cccs probe=vs gain=1000", 1001.),
+        ("H1 o 0 vs 1000", "amp (o 0) ccvs probe=vs rm=1000", 1000.),
+    ] {
+        let sp = format!(
+            "Current control
+Vin a 0 sin(0 0.1 1meg)
+R1 a s 1k
+Vs s 0 0
+{spice}
+R2 o 0 1
+C2 o 0 1p
+.tran 10n 2u
+.end"
+        );
+        let scs = format!(
+            "simulator lang=spectre
+vin (a 0) vsource type=sine ampl=0.1 freq=1M
+r1 (a s) resistor r=1k
+vs (s 0) vsource dc=0
+{spectre}
+r2 (o 0) resistor r=1
+c2 (o 0) capacitor c=1p
+t1 tran stop=2u step=10n"
+        );
+        let mixed = format!("simulator lang=spice\n{spice}\nsimulator lang=spectre");
+        fs::write(f.0.join("bench.sp"), sp).unwrap();
+        fs::write(f.0.join("bench.scs"), &scs).unwrap();
+        fs::write(f.0.join("mixed.scs"), scs.replace(spectre, &mixed)).unwrap();
+        for args in [
+            &["pss", "--period", "1u"][..],
+            &["hb", "--fund", "1meg", "--harmonics", "3"],
+        ] {
+            let run = |path| {
+                let input = ["--netlist", path, "--probe", "v(o)"];
+                let noise = ["--pnoise", "--frequency", "10k,20k", "--format", "json"];
+                f.repeatable(&[args, &input, &noise].concat()).0
+            };
+            let reference = run("bench.sp");
+            for path in ["bench.scs", "mixed.scs"] {
+                assert_eq!(run(path), reference, "{spice} {path} {args:?}");
+            }
+            // Only the current output sees the extra ohm of load noise.
+            let thermal = 4. * 1.380649e-23 * 300.15 * ohms;
+            let report = json::parse(&reference);
+            assert_eq!(report["rows"].array().len(), 2);
+            for row in report["rows"].array() {
+                assert!((row.at(1) / thermal - 1.).abs() < 1e-12, "{reference}");
+            }
+        }
+    }
+}
+
+#[test]
 fn periodic_noise_uses_the_typed_branch_on_the_recorded_orbit() {
     let f = Fixture::new();
     let tank = include_str!("analysis/forced_tank.sp");
@@ -5233,6 +5321,38 @@ printf '0 1\n1e-9 1\n2e-9 1\n' > wave.dat
     args.extend_from_slice(options);
     f.success(&args);
     fs::read_to_string(bin.join("reference.sp")).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn issue_1248_reference_keeps_bjt_area_named_and_preserves_other_operands() {
+    let deck = verification_deck(
+        ".model qm NPN(bf=100)
+Vsub bulk 0 0
+Q1 x 0 0 qm area=1
+Q2 x 0 0 qm area=2
+Q3 x 0 0 qm area=0.5
+Q4 x 0 0 bulk qm area=2
+Q5 x 0 0 qm 2
+Q6 x 0 0 qm area=2 m=1
+.subckt cell o a=1
+Q7 o 0 0 qm area={a}
+.ends
+X1 x cell a=3",
+        false,
+    )
+    .to_ascii_lowercase();
+    for card in [
+        "q1 x 0 0 qm area=1e0",
+        "q2 x 0 0 qm area=2e0",
+        "q3 x 0 0 qm area=5e-1",
+        "q4 x 0 0 bulk qm area=2e0",
+        "q5 x 0 0 qm 2",
+        "q6 x 0 0 qm area=2 m=1",
+        "q7 o 0 0 qm area=3e0",
+    ] {
+        assert!(deck.lines().any(|line| line == card), "{deck}");
+    }
 }
 
 #[cfg(unix)]

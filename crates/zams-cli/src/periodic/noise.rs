@@ -404,8 +404,11 @@ pub(crate) fn load(
                 instance += 1;
                 law
             }
+            // Spectre decks retain linear controlled sources as native elements.
+            // They transfer noise through the circuit without adding their own.
+            ('e' | 'f' | 'g' | 'h', _) => continue,
             // Distributed-line noise is included by the HB solver's channel fold.
-            ('c' | 'l' | 'v' | 'i' | 't' | 'o' | 'e' | 'g', _) => continue,
+            ('c' | 'l' | 'v' | 'i' | 't' | 'o', _) => continue,
             _ => return Err(format!("missing periodic white noise model for {}", e.name).into()),
         };
         devices.push(Device {

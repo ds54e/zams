@@ -12475,7 +12475,12 @@ impl<'a> Expansion<'a> {
                                 let area = scope
                                     .value(expr, key.named(field))
                                     .map_err(|e| located(l, e))?;
-                                out.push(rendered(format!("{c} {} {area:e}", pos.join(" "))));
+                                // ngspice can mistake a positional 2e0 for a model name.
+                                let prefix = if self.ngspice { "area=" } else { "" };
+                                out.push(rendered(format!(
+                                    "{c} {} {prefix}{area:e}",
+                                    pos.join(" ")
+                                )));
                                 continue;
                             }
                         }
