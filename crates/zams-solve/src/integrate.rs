@@ -4053,6 +4053,28 @@ impl Simulator {
         let (start, q0) =
             c.transient_probe_jacobians(self.time, first, &mut probe.private_scale)?;
         let (mut change, q1) = c.transient_probe_jacobians(end, last, &mut probe.private_scale)?;
+        // A switched conductance and an algebraic load voltage can both
+        // jump. Their product does not shrink with h. Once the edge is
+        // isolated, check for two constant tangents on the voltage chord.
+        // Only exempt the affected rows, never storage or smooth curvature.
+        let plateau = if end - self.time <= self.behavioral_step_resolution()
+            && c.algebraic_osdi_pins().iter().any(|&pin| pin)
+        {
+            let chord: Vec<_> = first
+                .iter()
+                .zip(last)
+                .map(|(a, b)| a.midpoint(*b))
+                .collect();
+            let (mid, _) = c.transient_jacobians(self.time.midpoint(end), &chord)?;
+            (0..last.len())
+                .map(|i| {
+                    !c.trap_storage(i)
+                        && (mid.row(i) == start.row(i) || mid.row(i) == change.row(i))
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         change.add_scaled(&start, -1.);
 
         // Remove passive load and ideal branch currents from the KCL scale.
@@ -4076,6 +4098,17 @@ impl Simulator {
                 .map(|&(j, g)| g * (last[j] - first[j]))
                 .sum();
             if defect == 0. || c.osdi_node_name(i).is_none() {
+                continue;
+            }
+            if defect.is_finite()
+                && plateau.get(i) == Some(&true)
+                && change.row(i).iter().any(|&(j, g)| {
+                    g != 0.
+                        && first[j] != last[j]
+                        && c.algebraic_osdi_pins()[j]
+                        && !c.trap_storage(j)
+                })
+            {
                 continue;
             }
             // On a private algebraic row the sum of branch currents is
@@ -6442,11 +6475,17 @@ impl Simulator {
                 // Once a behavioral step is isolated to the same resolution
                 // as a voltage impulse, the stage can be on either plateau.
                 // Keep charge and port quadrature under their usual budgets.
-                let jump = matches!(method, Method::BackwardEuler | Method::TrBdf2)
+                let isolated = matches!(method, Method::BackwardEuler | Method::TrBdf2)
                     && self.adaptive_analog()
+                    && h <= self.behavioral_step_resolution();
+                let jump = isolated
                     && c.has_behavioral_sources()
-                    && h <= self.behavioral_step_resolution()
                     && c.behavioral_jump([(t, &first), (t + m * h, mid), (end, &last)]);
+                let native_pins = if isolated {
+                    c.algebraic_osdi_pins()
+                } else {
+                    &[]
+                };
                 let embedded = |rows: Range<usize>| {
                     rows.map(row).filter_map(|i| {
                         // A device on another row must not introduce a charge
@@ -6503,7 +6542,7 @@ impl Simulator {
                                 scale
                             };
                             let mut defect = (mid[i] - interpolated).abs();
-                            if jump {
+                            if jump || native_pins.get(i) == Some(&true) {
                                 defect = defect
                                     .min((mid[i] - first[i]).abs())
                                     .min((mid[i] - last[i]).abs());

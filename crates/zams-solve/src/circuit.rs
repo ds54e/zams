@@ -1914,6 +1914,18 @@ impl CircuitBuilder {
                 }
             }
         }
+        // The source-current update test accounts for cancellation on
+        // the supply row itself. Behind a series feed, a milliohm link
+        // can lose picoamps at bus voltages without appearing on that row.
+        // Give these internal links the same KVL protection as in DC.
+        let mut rails = std::collections::BTreeSet::new();
+        if self.series_branch_mode == SeriesBranchMode::Standard && !terminals.is_empty() {
+            for &[p, n] in self.voltage_terminals.as_chunks::<2>().0 {
+                if let Some((pin, _)) = circuit_components::grounded_rail(p, n) {
+                    rails.insert(pin);
+                }
+            }
+        }
         // Even a static divider can lose the reverse leakage across a
         // small RS. Use the DC limit there, and protect larger links
         // when an open switch or a winding can remove the return.
@@ -1977,7 +1989,11 @@ impl CircuitBuilder {
             let (p, n, r) = self.resistors[index];
             let promote = match &weak {
                 Some(links) => self.probe_stiff_links || links[term],
-                None if r <= Self::NONLINEAR_SERIES_LIMIT
+                None if (r <= Self::NONLINEAR_SERIES_LIMIT
+                    || r <= Self::DC_SERIES_LIMIT
+                        && !rails.is_empty()
+                        && !rails.contains(&p)
+                        && !rails.contains(&n))
                     && (terminals.contains(&p) || terminals.contains(&n))
                     && injected.get(&p) != Some(&1)
                     && injected.get(&n) != Some(&1) =>

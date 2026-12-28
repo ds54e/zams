@@ -2275,6 +2275,7 @@ impl crate::CircuitBuilder {
         static LIMIT_HISTORY: OnceLock<PathBuf> = OnceLock::new();
         static QUADRATIC: OnceLock<PathBuf> = OnceLock::new();
         static TIME_CHARGE: OnceLock<PathBuf> = OnceLock::new();
+        static TIME_RESISTOR: OnceLock<PathBuf> = OnceLock::new();
         static ET: OnceLock<PathBuf> = OnceLock::new();
         static DOMAINS: OnceLock<PathBuf> = OnceLock::new();
         static SIMPARAM: OnceLock<PathBuf> = OnceLock::new();
@@ -2285,6 +2286,7 @@ impl crate::CircuitBuilder {
             "limit_history" => &LIMIT_HISTORY,
             "quadratic" => &QUADRATIC,
             "time_charge" => &TIME_CHARGE,
+            "time_resistor" => &TIME_RESISTOR,
             "series2" => &SERIES2,
             "simparam" => &SIMPARAM,
             "et" => &ET,
@@ -2322,6 +2324,85 @@ impl crate::CircuitBuilder {
         }
         b.build()
     }
+}
+
+#[test]
+fn sine_driven_native_conductance_jump_is_localized() -> Result<()> {
+    use crate::{AnalyticWaveform, CircuitBuilder, Source, GROUND};
+    // The conductance doubles just after t=1. Start the sine at its peak
+    // there so the edge also exercises embedded LTE after a source corner.
+    let mut b = CircuitBuilder::with_mock_model("time_resistor")?;
+    b.set_osdi_bypass(false);
+    let [input, out] = ["in", "out"].map(|s| b.node(s));
+    let sine = AnalyticWaveform::parse("sin", &[0., 1., 0.25, 1., 0., 90.], 0.05, 1.25)?;
+    b.voltage(input, GROUND, Source::Analytic(sine));
+    b.add_osdi_instance("resistor", &[], &[], &[], &[input, out], 27.)?;
+    b.resistor(out, GROUND, 1000.);
+    let c = b.build()?;
+    for method in [Method::SpiceTrap, Method::BackwardEuler, Method::TrBdf2] {
+        let run = |osdi_workers| -> Result<_> {
+            let config = Config {
+                method,
+                osdi_workers,
+                initial_step: 0.05,
+                max_step: 0.05,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
+            sim.advance(1.)?;
+            assert!((sim.voltage(out) - 0.5).abs() < 1e-12);
+            let rejected = sim.stats.lte_rejected;
+            let edge = sim.step(1.25)?.0;
+            assert!(sim.stats.lte_rejected > rejected, "{method:?}");
+            assert!(edge.end - edge.start <= sim.behavioral_step_resolution());
+            assert!((sim.voltage(out) - 2. / 3.).abs() < 1e-12);
+            sim.advance(1.25)?;
+            assert!((sim.voltage(out) - sim.voltage(input) * 2. / 3.).abs() < 1e-12);
+            Ok((sim.trajectory_digest().unwrap(), edge.end.to_bits()))
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn off_mos_milliohm_drain_keeps_quiescent_steps() -> Result<()> {
+    for overlap in ["", "cgdo=0.3n"] {
+        for (bus, load, lead) in [(48., 1., "1m"), (48., 1., "0.5m"), (52., 0.5, "1m")] {
+            let c = crate::parse_netlist(&format!(
+                ".model pm nmos vto=3 kp=20 {overlap}
+VG b 0 PULSE(0 10 1u 10n 10n 900n 2u)
+RG b g 10
+M1 d g 0 0 pm w=1 l=1
+VBUS bus 0 {bus}
+RL bus d1 {load}
+RD d1 d {lead}"
+            ))?;
+            let d = c.node("d").unwrap();
+            let run = |osdi_workers| -> Result<_> {
+                let config = Config {
+                    method: Method::SpiceTrap,
+                    osdi_workers,
+                    initial_step: 5e-11,
+                    max_step: 5e-9,
+                    ..Default::default()
+                };
+                let mut sim = Simulator::new(c.clone(), config, vec![], true)?;
+                while sim.time < 50e-9 {
+                    sim.step(50e-9)?;
+                    assert!(
+                        sim.stats.accepted < 32,
+                        "{bus} V, {load} ohm, {lead}, {overlap}"
+                    );
+                    assert!((sim.voltage(d) - bus).abs() < 1e-9);
+                }
+                assert_eq!(sim.stats.rejection_reasons.newton, 0);
+                Ok((sim.trajectory_digest().unwrap(), sim.stats.accepted))
+            };
+            assert_eq!(run(1)?, run(4)?);
+        }
+    }
+    Ok(())
 }
 
 #[test]
