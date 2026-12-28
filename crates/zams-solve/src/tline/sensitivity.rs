@@ -328,6 +328,48 @@ Cl out 0 2p"
     }
 
     #[test]
+    fn z0_sensitivity_follows_the_chord_at_a_corner_and_the_quadratic_beyond() -> Result<()> {
+        let start = |z0, osdi_workers| {
+            let c = parse_netlist(&format!(
+                "Vs s 0 SIN(0 1 0.125)
+Vr in s PWL(0 0 1 0 3 2)
+Rs in a 10
+T1 a 0 out 0 Z0={z0} TD=4
+Rl out 0 75"
+            ))?;
+            let config = Config {
+                adaptive: false,
+                initial_step: 0.25,
+                max_step: 0.25,
+                osdi_workers,
+                ..Default::default()
+            };
+            Simulator::new(c, config, vec![], true)
+        };
+        // Both probes are halfway between delayed knots. Only the first
+        // interval ends at the onset of the ramp superimposed on the sine.
+        for (stop, corner) in [(4.875, true), (5.625, false)] {
+            let forward = |z| -> Result<_> {
+                let mut s = start(z, 1)?;
+                s.advance(stop)?;
+                Ok(s.voltage(s.circuit.node("out").unwrap()))
+            };
+            let h = 0.005;
+            let fd = (forward(50. + h)? - forward(50. - h)?) / (2. * h);
+            let run = |workers| -> Result<_> {
+                let mut s = start(50., workers)?;
+                let dx = s.tline_transient_sensitivity(stop, "t1.z0")?;
+                assert_eq!(s.circuit.line_history[0].corner(stop + 0.125), corner);
+                let d = dx[s.circuit.node("out").unwrap().0];
+                assert!(((d - fd) / fd).abs() < 1e-6, "t={stop} tangent={d} fd={fd}");
+                Ok((s.trajectory_digest().unwrap(), d.to_bits()))
+            };
+            assert_eq!(run(1)?, run(4)?);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn parallel_line_z0_sensitivity_uses_card_ohms() -> Result<()> {
         check_dc_and_phasor(2)?;
         check_reflections(Method::TrBdf2, 2)

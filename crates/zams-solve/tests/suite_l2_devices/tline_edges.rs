@@ -179,6 +179,92 @@ R3 y 0 50
 }
 
 #[test]
+fn adaptive_three_conductor_lossy_cascade_bounds_arrivals() -> Result<()> {
+    // Unequal losses mix all three modes at every internal junction.
+    let c = parse_netlist(
+        "V1 s 0 PULSE(0 1 64p 256p 256p 384p 2n)
+Rs s a 50
+O1 a 0 b 0 c 0 x 0 y 0 z 0 wire
+Rb b 0 50
+Rc c 0 50
+Rx x 0 50
+Ry y 0 50
+Rz z 0 50
+.model wire MTL(len=0.1 l11=250n l22=250n l33=250n l12=25n l23=20n \
+                c11=100p c22=100p c33=100p r11=10 r22=20 r33=30)",
+    )?;
+    let [x, y, z] = ["x", "y", "z"].map(|name| c.node(name).unwrap());
+    let run = |osdi_workers| -> Result<_> {
+        let config = Config {
+            method: Method::SpiceTrap,
+            adaptive: true,
+            initial_step: 0.5e-12,
+            max_step: 20e-12,
+            osdi_workers,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c.clone(), config, vec![], true)?;
+        let mut peaks = [0_f64; 3];
+        // The 2 ps ramp limit requires 800 steps. Allow fewer than
+        // another 800 for modal arrivals and adaptive restarts.
+        while sim.time < 1.6e-9 {
+            sim.step(1.6e-9)?;
+            assert!(sim.stats.accepted < 1600, "t={:e}", sim.time);
+            for (peak, node) in peaks.iter_mut().zip([x, y, z]) {
+                *peak = peak.max(sim.voltage(node).abs());
+            }
+        }
+        assert!(
+            peaks[0] > 0.45 && peaks[1] > 0.01 && peaks[2] > 0.01,
+            "{peaks:?}"
+        );
+        Ok((sim.stats.accepted, sim.trajectory_digest().unwrap()))
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
+fn matched_pulse_return_to_zero_does_not_relay_an_arrival() -> Result<()> {
+    // At 49 ohms V + Z0*I retains roundoff on the last nonzero sample.
+    let c = parse_netlist(
+        "V1 a 0 PULSE(0 1 1 1 1 1 32)
+T1 a 0 b 0 Z0=49 TD=5
+Rl b 0 49",
+    )?;
+    let b = c.node("b").unwrap();
+    check_fixed_steps(&c, Method::SpiceTrap, 0.125, |sim| {
+        sim.advance(4.)?;
+        let mut arrivals = Vec::new();
+        while sim.time < 15. {
+            let next = sim.circuit.next_break(sim.time);
+            let end = sim.step(15.)?.0.end;
+            if next == Some(end) {
+                arrivals.push(end);
+            }
+            if end == 9. {
+                // Restart on the falling edge. The next break should
+                // still be the start of the next source pulse.
+                let mut image = Vec::new();
+                sim.save_analog(&mut image)?;
+                let (mut resumed, _) = Simulator::from_analog_checkpoint(
+                    c.clone(),
+                    sim.config.clone(),
+                    true,
+                    image.as_slice(),
+                )?;
+                resumed.step(15.)?;
+                assert_eq!(resumed.circuit.next_break(resumed.time), Some(33.));
+            }
+            let expected = (end - 6.).min(9. - end).clamp(0., 1.);
+            assert!((sim.voltage(b) - expected).abs() < 1e-14, "t={end}");
+        }
+        assert_eq!(arrivals, [6., 7., 8., 9.]);
+        Ok(())
+    })
+}
+
+#[test]
 fn matched_sine_fanout_does_not_relay_arrivals() -> Result<()> {
     let c = parse_netlist(
         "V1 a 0 SIN(0 1 100meg)

@@ -279,11 +279,40 @@ struct Endpoint {
     right: [f64; 2],
 }
 
+// Only the latest secant needs a cancellation scale. Store one per
+// snapshot so the shared launch log stays compact.
+#[derive(Default, Clone, Debug)]
+struct LaunchSamples {
+    window: Window<Endpoint>,
+    line_scale: [f64; 2],
+}
+
+impl From<Vec<Endpoint>> for LaunchSamples {
+    fn from(samples: Vec<Endpoint>) -> Self {
+        // TLINHST1 stores waves only. At a returning edge the first
+        // retained launch precedes the edge. Half its incident wave is
+        // the voltage scale at the opposite, matched termination.
+        let [a, b] = samples.first().map_or([0.; 2], |p| p.right);
+        Self {
+            window: samples.into(),
+            line_scale: [0.5 * b.abs(), 0.5 * a.abs()],
+        }
+    }
+}
+
+impl std::ops::Deref for LaunchSamples {
+    type Target = Window<Endpoint>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.window
+    }
+}
+
 #[derive(Default, Clone, Debug)]
 pub(crate) struct LineHistory {
     // The newest endpoint can still acquire a right limit at the same time.
     // Publish it to the shared log only when the next endpoint is accepted.
-    samples: Window<Endpoint>,
+    samples: LaunchSamples,
     last: Option<Endpoint>,
     breaks: Window<f64>,
 }
@@ -292,6 +321,7 @@ pub(crate) struct LineHistory {
 struct Corners {
     // Sensitivities reuse the forward history's interpolation stencil.
     jumps_only: bool,
+    tap: bool,
     current: bool,
     line_scale: [f64; 2],
     coarse: bool,
@@ -420,7 +450,6 @@ impl LineHistory {
     }
     fn accept(&mut self, t: f64, wave: [f64; 2], td: f64, tol: [f64; 3], corners: Corners) {
         let [rel, _, abs] = tol;
-        self.breaks.prune(|&v| v < t);
         if let Some(last) = &mut self.last {
             if last.time == t {
                 // A resolved jump has distinct left and right limits, even for
@@ -439,7 +468,8 @@ impl LineHistory {
         }) else {
             return;
         };
-        let secants = self.samples.append(
+        let previous_scale = std::mem::replace(&mut self.samples.line_scale, corners.line_scale);
+        let secants = self.samples.window.append(
             last,
             |p| p.time + td < t,
             |s| {
@@ -462,7 +492,14 @@ impl LineHistory {
                 Some((prev, it.next(), short_tail))
             },
         );
-        if let Some((prev, older, short_tail)) = secants {
+        // Estimate smooth line curvature only within one segment. Check
+        // the prior knot before its arrival expires. Linear taps already
+        // check upstream kinks separately.
+        let smooth = secants
+            .and_then(|(p, q, _)| p.zip(q))
+            .filter(|(p, _)| corners.tap || !self.corner(p.time + td));
+        self.breaks.prune(|&v| v < t);
+        if let Some((prev, _, short_tail)) = secants {
             let h = t - last.time;
             let mut kink = false;
             let mut moving = false;
@@ -486,6 +523,7 @@ impl LineHistory {
                     * f64::EPSILON
                     * w.abs()
                         .max(corners.line_scale[k])
+                        .max(previous_scale[k])
                         .max(last.right[k].abs())
                         .max(prev.map_or(0., |p| p.right[k].abs()));
                 let slope_tol = if corners.previous_strict || short_tail {
@@ -497,7 +535,7 @@ impl LineHistory {
                 // Single-stage methods can supply a linear dense interpolant.
                 // Estimate smooth curvature on the preceding cells as well.
                 let curvature = corners.curvature.map_or(0., |dense| {
-                    let before = prev.zip(older).map_or(0., |(p, q)| {
+                    let before = smooth.map_or(0., |(p, q)| {
                         let previous_h = p.time - q.time;
                         let previous_slope = (p.left[k] - q.right[k]) / previous_h;
                         (old - previous_slope).abs() / (span + previous_h)
@@ -799,6 +837,7 @@ impl Circuit {
                 self.core.tolerances,
                 Corners {
                     jumps_only: false,
+                    tap,
                     current: active.is_some() && source_corner,
                     line_scale,
                     coarse: !tap && !recheck,
@@ -1210,6 +1249,28 @@ mod tests {
         assert_eq!(h.tap_value(4.5, td), 0.5);
         h.schedule(5., false);
         assert_eq!(h.incoming(4.5, td), [-0.5, 0.5]);
+    }
+
+    #[test]
+    fn a_ramp_can_steepen_one_step_after_its_start() {
+        let mut h = LineHistory::default();
+        let td = 4.;
+        for (t, w) in [(0., 0.), (1., 0.), (2., 1.), (3., 7.)] {
+            h.accept(
+                t,
+                [w, 0.],
+                td,
+                [1e-4, 1e-12, 1e-6],
+                Corners {
+                    coarse: true,
+                    curvature: Some(0.),
+                    ..Default::default()
+                },
+            );
+        }
+        // A parabola through 0, 1, 7 would dip below zero on the first rise.
+        assert_eq!(h.incoming(5.25, td)[1], 0.25);
+        h.breaks.read(|b| assert_eq!(b, [5., 6.]));
     }
 
     #[test]
