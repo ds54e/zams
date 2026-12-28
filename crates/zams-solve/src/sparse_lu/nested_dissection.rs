@@ -615,62 +615,240 @@ impl CscPattern {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Cost {
+    nnz: usize,
+    flops: u128,
+}
+
+impl Cost {
+    // Strict L column and strict U row lengths. Each multiplier costs one
+    // division and each outer product entry a multiply and subtract. Widen
+    // before multiplying. The sum is bounded by the square of total fill.
+    fn pivot(&mut self, lower: usize, upper: usize) {
+        self.nnz += 1 + lower + upper;
+        self.flops += lower as u128 * (1 + 2 * upper as u128);
+    }
+
+    fn beats(self, amd: Self) -> bool {
+        10 * (self.nnz as u128) < 9 * (amd.nnz as u128) && self.flops < amd.flops
+    }
+}
+
+fn pivot_rows(matched: &[usize], perm: &[usize]) -> Vec<usize> {
+    let mut row = vec![0; matched.len()];
+    for (k, &j) in perm.iter().enumerate() {
+        row[matched[j]] = k;
+    }
+    row
+}
+
+fn symbolic_cost(a: &CscPattern, matched: &[usize], perm: &[usize], reciprocal: bool) -> Cost {
+    let row = pivot_rows(matched, perm);
+    let mut cost = Cost::default();
+    let mut seen = vec![NONE; a.n];
+    if reciprocal {
+        // Each earlier pivot on the elimination tree path gains one entry
+        // in both factors. Count by pivot without storing the filled graph.
+        let mut parent = vec![NONE; a.n];
+        let mut degree = vec![0; a.n];
+        for (k, &j) in perm.iter().enumerate() {
+            for &i in &a.row_idx[a.column(j)] {
+                let mut p = row[i];
+                while p < k && seen[p] != k {
+                    seen[p] = k;
+                    degree[p] += 1;
+                    if parent[p] == NONE {
+                        parent[p] = k;
+                    }
+                    p = parent[p];
+                }
+            }
+        }
+        for d in degree {
+            cost.pivot(d, d);
+        }
+    } else {
+        // An asymmetric stamp needs actual lower-column reach. Each visit
+        // above the diagonal contributes to that earlier pivot's U row.
+        let mut lower = vec![Vec::new(); a.n];
+        let mut upper = vec![0; a.n];
+        let mut stack = Vec::new();
+        for (k, &j) in perm.iter().enumerate() {
+            stack.extend(a.column(j).map(|s| row[a.row_idx[s]]));
+            while let Some(i) = stack.pop() {
+                if seen[i] == k {
+                    continue;
+                }
+                seen[i] = k;
+                if i > k {
+                    lower[k].push(i);
+                } else if i < k {
+                    upper[i] += 1;
+                    stack.extend_from_slice(&lower[i]);
+                }
+            }
+        }
+        for (column, u) in lower.iter().zip(upper) {
+            cost.pivot(column.len(), u);
+        }
+    }
+    cost
+}
+
+fn select_single(
+    a: &CscPattern,
+    matched: &[usize],
+    amd: &[usize],
+    policy: OrderingPolicy,
+) -> (OrderingSelection, Option<Vec<usize>>) {
+    let graph = Graph::symmetric(a, &inverse(matched));
+    let reciprocal = graph.is_reciprocal(a, matched);
+    let nd = NdEliminationSummary::from_graph(a, graph, PEX).perm;
+    if policy == OrderingPolicy::NestedDissection && reciprocal {
+        // A forced order needs only the two fill counts for its report.
+        let fill = |p: &[usize]| symmetric_fill(a, p, &pivot_rows(matched, p));
+        return (report(fill(amd), fill(&nd), true), Some(nd));
+    }
+    let baseline = symbolic_cost(a, matched, amd, reciprocal);
+    let candidate = symbolic_cost(a, matched, &nd, reciprocal);
+    let use_nd = policy == OrderingPolicy::NestedDissection || candidate.beats(baseline);
+    (
+        report(baseline.nnz, candidate.nnz, use_nd),
+        use_nd.then_some(nd),
+    )
+}
+
+fn report(amd_nnz: usize, nd_nnz: usize, use_nd: bool) -> OrderingSelection {
+    use OrderingPolicy::*;
+    OrderingSelection {
+        chosen: if use_nd { NestedDissection } else { AmdDefault },
+        amd_nnz: Some(amd_nnz),
+        nd_nnz: Some(nd_nnz),
+        fill_reduction: (amd_nnz as f64 - nd_nnz as f64) / amd_nnz as f64,
+    }
+}
+
+// A diagonal block in matched coordinates. Number by original column for
+// stable ND ties and retain AMD's permutation in that same numbering.
+struct MatchedBlock {
+    pattern: CscPattern,
+    columns: Vec<usize>,
+    amd: Vec<usize>,
+}
+
+impl MatchedBlock {
+    fn extract(a: &CscPattern, matched: &[usize], block: &[usize], local: &mut [usize]) -> Self {
+        let mut columns = block.to_vec();
+        columns.sort_unstable();
+        for (i, &j) in columns.iter().enumerate() {
+            local[matched[j]] = i;
+        }
+        let mut col_ptr = Vec::with_capacity(block.len() + 1);
+        let mut row_idx = Vec::new();
+        col_ptr.push(0);
+        // Matching can scramble the rows within a column. Reciprocity and
+        // symbolic reach mark rows by index and need no local sort.
+        for &j in &columns {
+            row_idx.extend(
+                a.column(j)
+                    .map(|s| local[a.row_idx[s]])
+                    .filter(|&i| i != NONE),
+            );
+            col_ptr.push(row_idx.len());
+        }
+        // Clear only the rows set above, even with many small islands.
+        let amd = block
+            .iter()
+            .map(|&j| std::mem::replace(&mut local[matched[j]], NONE))
+            .collect();
+        Self {
+            pattern: CscPattern {
+                n: block.len(),
+                col_ptr,
+                row_idx,
+            },
+            columns,
+            amd,
+        }
+    }
+}
+
 pub(super) fn select_matched(
     a: &CscPattern,
     matched: &[usize],
     policy: OrderingPolicy,
 ) -> (OrderingSelection, Option<Vec<usize>>) {
-    use OrderingPolicy::*;
-    let (amd, ends) = super::btf_amd(a, matched);
-    if policy == AutoPex && ends.len() != 1 {
+    use OrderingPolicy::{AutoPex, NestedDissection};
+    let (mut order, ends) = super::btf_amd(a, matched);
+    if ends.len() == 1 {
+        return select_single(a, matched, &order, policy);
+    }
+
+    // BTF AMD stores each coupling once without doing any refactor work
+    // on it. Replace each diagonal block's input slots with its LU count.
+    let mut baseline = Cost {
+        nnz: a.row_idx.len(),
+        flops: 0,
+    };
+    let mut local = vec![NONE; a.n];
+    let mut candidates = Vec::new();
+    let mut first = 0;
+    for end in ends {
+        let range = first..end;
+        first = end;
+        // Singletons and pairs are dense. A pair needs one division
+        // and one multiply-subtract, with no additional fill.
+        if range.len() <= 2 {
+            if range.len() == 2 {
+                baseline.flops += 3;
+            }
+            continue;
+        }
+        let MatchedBlock {
+            pattern: b,
+            columns,
+            amd,
+        } = MatchedBlock::extract(a, matched, &order[range.clone()], &mut local);
+        let identity: Vec<_> = (0..b.n).collect();
+        let graph = Graph::symmetric(&b, &identity);
+        let reciprocal = graph.is_reciprocal(&b, &identity);
+        let cost = |p: &[usize]| symbolic_cost(&b, &identity, p, reciprocal);
+        let old = cost(&amd);
+        baseline.nnz = baseline.nnz - b.row_idx.len() + old.nnz;
+        baseline.flops += old.flops;
+        if AutoPex.bypass(&b) {
+            continue;
+        }
+        let mut nd = NdEliminationSummary::from_graph(&b, graph, PEX).perm;
+        let chosen = policy == NestedDissection || cost(&nd).beats(old);
+        for j in &mut nd {
+            *j = columns[*j];
+        }
+        candidates.push((range, nd, chosen));
+    }
+    // Forced ND always dissects a single block. With multiple blocks it
+    // forces only eligible ones. Installing an unchanged AMD permutation
+    // would discard the BTF ranges and introduce fill for no ordering gain.
+    if candidates.is_empty() {
         return (OrderingSelection::default(), None);
     }
-    let graph = Graph::symmetric(a, &inverse(matched));
-    let reciprocal = graph.is_reciprocal(a, matched);
-    let nd = NdEliminationSummary::from_graph(a, graph, PEX).perm;
-    let fill = |perm: &[usize], blocks: &[usize]| {
-        let row = inverse(&perm.iter().map(|&j| matched[j]).collect::<Vec<_>>());
-        if reciprocal {
-            return symmetric_fill(a, perm, &row);
+    // If every local trial lost, report the rejected forced order as for
+    // a single block. Otherwise only replace the blocks that chose ND.
+    let local_win = candidates.iter().any(|&(_, _, chosen)| chosen);
+    for (range, nd, chosen) in candidates {
+        if chosen || !local_win {
+            order[range].copy_from_slice(&nd);
         }
-        // For asymmetric stamps follow actual lower-column reach instead
-        // of counting a symmetric envelope. Off-block entries do not propagate.
-        let mut lower = vec![Vec::new(); a.n];
-        let mut seen = vec![NONE; a.n];
-        let mut stack = Vec::new();
-        let mut count = 0;
-        let mut first = 0;
-        for &end in blocks {
-            for k in first..end {
-                stack.extend(a.column(perm[k]).map(|s| row[a.row_idx[s]]));
-                while let Some(i) = stack.pop() {
-                    if seen[i] == k {
-                        continue;
-                    }
-                    seen[i] = k;
-                    count += 1;
-                    if i > k {
-                        lower[k].push(i);
-                    } else if i >= first && i < k {
-                        stack.extend_from_slice(&lower[i]);
-                    }
-                }
-            }
-            first = end;
-        }
-        count
-    };
-    let amd_nnz = fill(&amd, &ends);
-    let nd_nnz = fill(&nd, &[a.n]);
-    // Strictly more than ten percent, independent of floating-point rounding.
-    let use_nd = policy == NestedDissection || 10 * (nd_nnz as u128) < 9 * (amd_nnz as u128);
-    let report = OrderingSelection {
-        chosen: if use_nd { NestedDissection } else { AmdDefault },
-        amd_nnz: Some(amd_nnz),
-        nd_nnz: Some(nd_nnz),
-        fill_reduction: (amd_nnz as f64 - nd_nnz as f64) / amd_nnz as f64,
-    };
-    (report, Some(if use_nd { nd } else { amd }))
+    }
+    // A custom permutation gives HELIX one range. In particular U12 =
+    // L11^-1 A12 can contain many more entries than the input couplings.
+    let candidate = symbolic_cost(a, matched, &order, false);
+    let use_nd = local_win && (policy == NestedDissection || candidate.beats(baseline));
+    (
+        report(baseline.nnz, candidate.nnz, use_nd),
+        use_nd.then_some(order),
+    )
 }
 
 // HELIX calls btf_amd after matching. Neither that hook nor the plan
@@ -726,6 +904,11 @@ pub(super) fn requested_order(a: &CscPattern, matched: &[usize]) -> Option<Vec<u
 impl HelixLu {
     /// Select on the actual matched structure and use the winning permutation
     /// directly. The ordinary HELIX plan cache remains private to default AMD.
+    /// AutoPex requires over 10% less fill and strictly fewer refactor flops
+    /// both locally and across HELIX's single range for a custom permutation.
+    /// BTF AMD stores couplings separately. ND includes their upper-factor fill.
+    /// Forced ND applies to any single block, but only to AutoPex-eligible
+    /// blocks in a BTF decomposition so small or sparse islands retain AMD.
     pub fn analyze_with_ordering(
         a: &CscPattern,
         values: &[f64],
@@ -845,6 +1028,249 @@ mod tests {
         let (report, _) = select_matched(&a, &matched, NestedDissection);
         assert_eq!(report.amd_nnz, Some(8));
         assert_eq!(report.nd_nnz, Some(8));
+    }
+
+    #[test]
+    fn nonmonotone_matching_preserves_reciprocal_fill_with_unsorted_rows() {
+        // Sorted CSC columns describe a singleton and a four-cycle. Matching
+        // scrambles the cycle's rows when the coupling to row zero is removed.
+        let a = CscPattern {
+            n: 5,
+            col_ptr: vec![0, 1, 5, 8, 11, 14],
+            row_idx: vec![0, 0, 1, 2, 3, 1, 3, 4, 1, 2, 4, 2, 3, 4],
+        };
+        let matched = [0, 3, 1, 4, 2];
+        let block = MatchedBlock::extract(&a, &matched, &[3, 1, 4, 2], &mut [NONE; 5]);
+        let b = &block.pattern;
+        assert_eq!(&b.row_idx[b.column(0)], &[1, 3, 0]);
+        let identity = [0, 1, 2, 3];
+        assert!(Graph::symmetric(b, &identity).is_reciprocal(b, &identity));
+        // Eliminating the first vertex adds one chord in both directions.
+        let fill = symmetric_fill(b, &block.amd, &inverse(&block.amd));
+        assert_eq!(fill, 14);
+        let reach = symbolic_cost(b, &identity, &block.amd, false);
+        assert_eq!(fill, reach.nnz);
+        assert_eq!(symbolic_cost(b, &identity, &block.amd, true), reach);
+    }
+
+    #[test]
+    fn flop_gate_rejects_cheaper_fill_with_more_work() {
+        // The second order saves just over 10% of the slots, but its
+        // first pivot updates a 2 by 3 rectangle instead of a 1 by 4.
+        let a = CscPattern {
+            n: 5,
+            col_ptr: vec![0, 2, 5, 9, 12, 15],
+            row_idx: vec![0, 4, 0, 1, 3, 0, 1, 2, 3, 0, 2, 3, 0, 3, 4],
+        };
+        let cost = |p: &[usize]| symbolic_cost(&a, &[0, 1, 2, 3, 4], p, false);
+        let baseline = cost(&[0, 4, 2, 3, 1]);
+        let candidate = cost(&[3, 1, 2, 4, 0]);
+        assert_eq!((baseline.nnz, baseline.flops), (19, 25));
+        assert_eq!((candidate.nnz, candidate.flops), (17, 26));
+        assert!(!candidate.beats(baseline));
+        let marginal = cost(&[0, 4, 1, 3, 2]);
+        assert_eq!((marginal.nnz, marginal.flops), (18, 22));
+        assert!(!candidate.beats(marginal));
+        assert!(!cost(&[4, 1, 3, 2, 0]).beats(baseline)); // equal work
+        assert!(cost(&[4, 0, 3, 2, 1]).beats(baseline));
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn wide_separator_flops_widen_before_multiplication_and_sum() {
+        let mut cost = Cost::default();
+        for _ in 0..2 {
+            cost.pivot(1 << 31, 1 << 31);
+        }
+        assert_eq!(cost.flops, (1 << 64) + (1 << 32));
+        cost.pivot(1 << 32, 1 << 32);
+        assert_eq!(cost.flops, 3 * (1 << 64) + (1 << 33));
+    }
+
+    #[test]
+    fn interleaved_meshes_ignore_external_edges_in_both_local_orders() {
+        let (grid, grid_values) = stamp(&mesh(64, 1, true));
+        let identity: Vec<_> = (0..grid.n).collect();
+        let (single, order) = select_matched(&grid, &identity, AutoPex);
+        assert_eq!(single.chosen, NestedDissection);
+        let mut pair = CscPattern {
+            n: 2 * grid.n,
+            col_ptr: vec![0],
+            row_idx: Vec::new(),
+        };
+        // Even and odd columns are separate meshes. Swap matched rows
+        // and couple every odd column to the matched row of column zero.
+        let matched: Vec<_> = (0..pair.n).map(|j| j ^ 1).collect();
+        let mut values = Vec::new();
+        for j in 0..pair.n {
+            pair.row_idx.extend(
+                grid.column(j / 2)
+                    .map(|s| matched[2 * grid.row_idx[s] + j % 2]),
+            );
+            values.extend_from_slice(&grid_values[grid.column(j / 2)]);
+            if j % 2 == 1 {
+                pair.row_idx.push(matched[0]);
+                values.push(-0.0625);
+            }
+            pair.col_ptr.push(pair.row_idx.len());
+        }
+        let factor = |policy| HelixLu::factor_with_policy(&pair, &values, 1, policy).unwrap();
+        let amd = factor(AmdDefault);
+        assert_eq!(amd.stats().nnz_off_block, grid.n);
+        assert_eq!(fill(&amd), single.amd_nnz.map(|n| 2 * n + grid.n));
+        let nd = factor(NestedDissection);
+        let report = nd.ordering_selection();
+        assert_eq!(report.chosen, NestedDissection);
+        assert_eq!(report.amd_nnz, fill(&amd));
+        assert_eq!(report.nd_nnz, fill(&nd));
+        assert!(report.fill_reduction < 0.);
+        let cost = symbolic_cost(&pair, &matched, &nd.symbolic.perm, false);
+        assert_eq!(
+            cost.flops,
+            u128::from(nd.symbolic_cost_model().refactor_flops)
+        );
+        let order = order.unwrap();
+        for side in 0..2 {
+            for (k, &j) in order.iter().enumerate() {
+                assert_eq!(nd.symbolic.perm[side * grid.n + k], 2 * j + side);
+            }
+        }
+
+        // Both local orders win in isolation, but L11^-1 A12 fills in
+        // across the single range. Reject it and retain the BTF couplings.
+        let auto = factor(AutoPex);
+        let choice = auto.ordering_selection();
+        assert_eq!(choice.chosen, AmdDefault);
+        assert_eq!(choice.amd_nnz, fill(&amd));
+        assert_eq!(choice.nd_nnz, fill(&nd));
+        assert_eq!(choice.fill_reduction, report.fill_reduction);
+        assert_eq!(auto.stats().nnz_off_block, grid.n);
+        assert!(fill(&auto).unwrap() <= fill(&amd).unwrap());
+    }
+
+    #[test]
+    fn dense_couplings_veto_nd_on_global_flops_alone() {
+        let (mut a, mut values) = stamp(&mesh(64, 1, true));
+        let n = a.n;
+        // Each added column already touches every mesh row. A single
+        // range adds no coupling slots, but updates every L column again.
+        for _ in 0..100 {
+            a.row_idx.extend(0..n);
+            values.extend(std::iter::repeat_n(-0.0625, n));
+            a.row_idx.push(a.n);
+            values.push(1.);
+            a.n += 1;
+            a.col_ptr.push(a.row_idx.len());
+        }
+        let amd = HelixLu::analyze(&a, &values, 1).unwrap();
+        let (nd, forced) =
+            HelixLu::analyze_with_ordering(&a, &values, 1, NestedDissection).unwrap();
+        assert!(forced.fill_reduction > 0.1);
+        assert!(nd.symbolic_cost_model().refactor_flops > amd.symbolic_cost_model().refactor_flops);
+        let identity: Vec<_> = (0..a.n).collect();
+        let (choice, order) = select_matched(&a, &identity, AutoPex);
+        assert_eq!(choice.chosen, AmdDefault);
+        assert_eq!(choice.nd_nnz, forced.nd_nnz);
+        assert!(order.is_none());
+    }
+
+    #[test]
+    fn off_block_slots_do_not_qualify_a_sparse_ring() {
+        let mut m = Matrix::new(257);
+        m.add(0, 0, 1.);
+        for i in 1..=256 {
+            let j = 1 + i % 256;
+            m.add(i, i, 4.);
+            m.add(i, j, -1.);
+            m.add(j, i, -1.);
+            m.add(0, i, -0.125);
+        }
+        let (a, _) = stamp(&m);
+        assert!(!AutoPex.bypass(&a));
+        assert_eq!(a.select_ordering_for_pattern(AutoPex), Default::default());
+        assert_eq!(
+            a.select_ordering_for_pattern(NestedDissection),
+            Default::default()
+        );
+    }
+
+    #[test]
+    fn auto_pex_orders_matched_blocks_independently_and_preserves_solve_bits() {
+        let grid = mesh(64, 1, true);
+        let mut control = mesh(16, 1, false);
+        control.add(0, 2, 0.125);
+        let small = mesh(15, 1, true);
+        let branch = 1 + grid.dim();
+        let mid = branch + 1;
+        let tail = mid + control.dim();
+        let mut m = Matrix::new(tail + small.dim() + 2);
+        for (start, block) in [(1, &grid), (mid, &control), (tail, &small)] {
+            for i in 0..block.dim() {
+                for &(j, v) in block.row(i) {
+                    m.add(start + i, start + j, v);
+                }
+            }
+        }
+        // Grounded voltage source, currents controlled by mesh voltages,
+        // and two isolated nodes. Matching swaps the source and its branch.
+        m.add(0, 0, 0.25);
+        m.add(0, branch, 1.);
+        m.add(branch, 0, 1.);
+        for j in (1..branch).step_by(16) {
+            m.add(0, j, -0.0625);
+        }
+        for j in m.dim() - 2..m.dim() {
+            m.add(j, j, 1.);
+        }
+        let (a, v) = stamp(&m);
+        let mut matched: Vec<_> = (0..a.n).collect();
+        matched.swap(0, branch);
+        let (amd, ends) = super::super::btf_amd(&a, &matched);
+        assert_eq!(ends, [1, 2, mid, tail, a.n - 2, a.n - 1, a.n]);
+        let (choice, auto) = select_matched(&a, &matched, AutoPex);
+        let auto = auto.unwrap();
+        let forced = select_matched(&a, &matched, NestedDissection).1.unwrap();
+        assert_eq!(choice.chosen, NestedDissection);
+        assert_eq!(a.select_ordering_for_pattern(AutoPex), choice);
+        assert_eq!(&auto[..2], &amd[..2]);
+        assert_eq!(&auto[mid..], &amd[mid..]);
+        assert_eq!(&forced[..mid], &auto[..mid]);
+        assert_ne!(&forced[mid..tail], &amd[mid..tail]);
+        assert_eq!(&forced[tail..], &amd[tail..]);
+        let (isolated, _) = stamp(&grid);
+        let identity: Vec<_> = (0..grid.dim()).collect();
+        let mesh_order = select_matched(&isolated, &identity, AutoPex).1.unwrap();
+        assert!(auto[2..mid]
+            .iter()
+            .copied()
+            .eq(mesh_order.iter().map(|j| j + 1)));
+        let amd_order: Vec<_> = amd[2..mid].iter().map(|j| j - 1).collect();
+        let old = symbolic_cost(&isolated, &identity, &amd_order, true);
+        let new = symbolic_cost(&isolated, &identity, &mesh_order, true);
+        assert!(new.beats(old));
+
+        let mut baseline = HelixLu::analyze(&a, &v, 1).unwrap();
+        baseline.factor(&v).unwrap();
+        assert_eq!(choice.amd_nnz, fill(&baseline));
+        let flops = |lu: &HelixLu| lu.symbolic_cost_model().refactor_flops as u128;
+        let exact: Vec<_> = (0..a.n).map(|i| (i % 37) as f64 / 32. - 0.5).collect();
+        let solve = |workers| {
+            let (mut lu, report) =
+                HelixLu::analyze_with_ordering(&a, &v, workers, AutoPex).unwrap();
+            assert_eq!(report, choice);
+            assert_eq!(lu.symbolic.perm, auto);
+            lu.factor(&v).unwrap();
+            assert_eq!(lu.stats().repivots, 0);
+            assert_eq!(report.nd_nnz, fill(&lu));
+            assert_eq!(flops(&baseline) - flops(&lu), old.flops - new.flops);
+            let mut x = m.product(&exact);
+            lu.solve(&mut x, &mut vec![0.; a.n]);
+            assert!(x.iter().zip(&exact).all(|(x, y)| (x - y).abs() < 1e-13));
+            x.into_iter().map(f64::to_bits).collect::<Vec<_>>()
+        };
+        let serial = solve(1);
+        assert_eq!(serial, solve(4));
+        assert_eq!(serial, solve(8));
     }
 
     #[test]
