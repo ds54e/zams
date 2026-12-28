@@ -484,7 +484,8 @@ impl Mesh {
                 (k < m).then(|| (i, reduced.slot(k, k)))
             })
             .collect();
-        let lu = Factorization::symbolic_sparse(&reduced, 1, &Default::default()).ok()?;
+        let lu =
+            Factorization::symbolic_sparse(&reduced, search.workers, &Default::default()).ok()?;
         Some(Self {
             passive,
             order,

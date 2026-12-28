@@ -1138,13 +1138,18 @@ fn cold_osdi_fixed_leakage_hands_a_clamped_crawl_to_gmin() -> Result<()> {
     cold_osdi_cutoff(true)
 }
 
-fn cold_osdi_cutoff_circuit(fixed_leakage: bool) -> Result<Circuit> {
+fn offmos_builder() -> Result<CircuitBuilder> {
     let path = std::path::Path::new("offmos");
     let mut cache = DeckModelCache::default();
     cache.register_library(path, &CircuitBuilder::mock_osdi_library("offmos")?);
     let mut b = CircuitBuilder::new();
-    b.rshunt = Some(1e12);
     cache.attach_registered(&mut b, path)?;
+    Ok(b)
+}
+
+fn cold_osdi_cutoff_circuit(fixed_leakage: bool) -> Result<Circuit> {
+    let mut b = offmos_builder()?;
+    b.rshunt = Some(1e12);
     // At cutoff the drain sees only leakage. Its huge voltage correction
     // throttles the whole step, including the gate drive needed for turn-on.
     for i in 0..256 {
@@ -1211,7 +1216,8 @@ fn cold_osdi_cutoff(fixed_leakage: bool) -> Result<()> {
     assert!(path.steps.cutbacks > 0);
     assert!(reference.sparse_calls().0 > path.steps.gmin as u64);
     assert!(reference.dc_balanced(0., &expected, DcTerms::CLEAN)?);
-    for workers in [1, 4] {
+    let full_iterations = c.dc_stats().iterations + reference.dc_stats().iterations;
+    for workers in [1, 4, 8] {
         let worker = c.worker_clone()?;
         worker.set_osdi_workers(workers);
         let x = worker.dc(0., &Backend::Sparse)?;
@@ -1219,6 +1225,9 @@ fn cold_osdi_cutoff(fixed_leakage: bool) -> Result<()> {
         assert_eq!(stats.portfolio_index, Some(0));
         assert_eq!(stats.steps, path.steps);
         assert_eq!(stats.iterations, reference.dc_stats().iterations + 16);
+        if fixed_leakage {
+            assert_eq!((full_iterations, stats.iterations), (139, 55));
+        }
         // The cold direct factor survives the handoff, failed probes and cutbacks.
         assert_eq!(worker.sparse_calls(), (1, stats.iterations as u64 - 1));
         assert!(worker.dc_balanced(0., &x, DcTerms::CLEAN)?);
@@ -1230,12 +1239,67 @@ fn cold_osdi_cutoff(fixed_leakage: bool) -> Result<()> {
 }
 
 #[test]
+fn large_osdi_turn_on_gives_gmin_the_full_thread_budget() -> Result<()> {
+    let mut b = offmos_builder()?;
+    let drain = b.node("drain");
+    let gate = b.node("gate");
+    // The channel stays off through 28.8 V, beyond the cold stall window.
+    // At 32 V the gate reaches 0.5 V and the channel conducts 50 uS.
+    b.vcvs(gate, GROUND, drain, GROUND, 1. / 64.);
+    b.current(GROUND, drain, Source::Dc(32. * (50e-6 + 1e-10)));
+    b.add_osdi_instance("offmos", &[], &[], &[], &[drain, gate, GROUND, GROUND], 27.)?;
+    // Load the sense source with individual taps and a resistive grid
+    // so the sparse factor itself is large enough for parallel panels.
+    let taps: Vec<_> = (3..4096).map(|_| b.private_node()).collect();
+    for (i, &tap) in taps.iter().enumerate() {
+        b.resistor(tap, GROUND, 1e6);
+        if i < 128 {
+            b.resistor(gate, tap, 1e3);
+        } else {
+            b.resistor(taps[i - 1], tap, 1e3);
+            b.resistor(taps[i - 64], tap, 1e3);
+        }
+    }
+    let c = b.build()?;
+    assert_eq!(c.core.init.len(), 4096);
+    assert_eq!(c.core.recipes.len(), 1);
+    let run = |workers| -> Result<_> {
+        let c = c.worker_clone()?;
+        c.set_osdi_workers(workers);
+        assert_eq!(
+            search(&c, &AtomicBool::new(false)).recovery_workers(),
+            (1, workers)
+        );
+        let x = c.dc(0., &Backend::Sparse)?;
+        let stats = c.dc_stats();
+        assert_eq!(stats.portfolio_index, Some(0));
+        assert_eq!(stats.candidates[0].attempts, 1);
+        assert!(stats.candidates[1..].iter().all(|s| s.attempts == 0));
+        assert!((x[drain.0] - 32.).abs() < 1e-10);
+        assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+        // Turn-on can change the pivots. The returned factor must still
+        // account for every call across both direct Newton and Gmin.
+        let mut w = c.workspace.lock().unwrap();
+        let cached = w.sparse.sparse[0].as_mut().unwrap();
+        let lu = cached.factorization.sparse_numeric().unwrap().stats();
+        assert!(lu.nnz_l + lu.nnz_u - x.len() > 65_536);
+        assert_eq!(w.lu_calls, (lu.factor_calls, lu.refactor_calls));
+        let bits = x.into_iter().map(f64::to_bits).collect::<Vec<_>>();
+        Ok((bits, stats.iterations, w.lu_calls))
+    };
+    let expected = run(1)?;
+    assert_eq!(run(4)?, expected);
+    assert_eq!(run(8)?, expected);
+    Ok(())
+}
+
+#[test]
 fn cold_osdi_gmin_returns_the_factor_for_the_next_dc_solve() -> Result<()> {
     let c = cold_osdi_cutoff_circuit(false)?;
     let fresh = c.worker_clone()?;
     fresh.set_osdi_workers(1);
     let expected = fresh.dc(0., &Backend::Sparse)?;
-    for workers in [1, 4] {
+    for workers in [1, 4, 8] {
         let worker = c.worker_clone()?;
         worker.set_osdi_workers(workers);
         worker.dc(0., &Backend::Sparse)?;
@@ -1369,6 +1433,36 @@ fn cold_direct_replay_restores_limiter_history_and_reports_the_full_failure() ->
 }
 
 #[test]
+fn cold_direct_replay_describes_a_newly_singular_tangent() -> Result<()> {
+    // Only the full replay reaches the flat part of the law at 20 V.
+    let mut c = one_port(|v| {
+        let slope = if v < 19.5 { 1e-14 } else { 0. };
+        (1e-14 * v.min(19.5) - 1e-8, slope)
+    })?;
+    c.enable_convergence_trace();
+    let stop = AtomicBool::new(false);
+    let path = search(&c, &stop);
+    let terms = DcTerms {
+        watchdog: Watchdog::ColdDirect,
+        ..DcTerms::CLEAN
+    };
+    let mut access = false;
+    let mut cause = path.direct_newton(&[0.], terms, &mut access).unwrap_err();
+    assert_eq!(cause, error(COLD_STALL));
+    assert!(path.replay_direct(&[0.], &mut cause)?.is_none());
+    assert!(
+        cause
+            .to_string()
+            .contains("possibly floating or weakly grounded at p"),
+        "{cause}"
+    );
+    let trace = c.convergence_trace();
+    assert_eq!(trace.attempts.len(), 2);
+    assert!(trace.x[0] > 19.);
+    Ok(())
+}
+
+#[test]
 fn cold_direct_replays_the_first_seed_once_after_both_gmin_anchors() -> Result<()> {
     for dominant in [false, true] {
         let mut b = probe_builder()?;
@@ -1436,6 +1530,43 @@ fn cold_direct_replays_the_first_seed_once_after_both_gmin_anchors() -> Result<(
             Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
         };
         assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn cold_direct_regaining_a_builtin_radius_does_not_restart_the_window() -> Result<()> {
+    let c = one_port(|v| (v - 1e9, 1.))?;
+    let terms = DcTerms {
+        watchdog: Watchdog::ColdDirect,
+        ..DcTerms::CLEAN
+    };
+    let mut w = c.workspace.lock().unwrap();
+    let mut region = terms.watchdog.radius().unwrap();
+    let mut x = [0.];
+    for i in 1..=COLD_WINDOW {
+        // Simulate a shrink before each well-predicted, radius-limited step.
+        region.radius = 0.5;
+        let mut trial = [1e9];
+        let step = c.watchdog(
+            0.,
+            &x,
+            &mut trial,
+            terms,
+            1.,
+            region,
+            &mut w,
+            None,
+            &[],
+            &AtomicBool::new(false),
+        );
+        if i == COLD_WINDOW {
+            assert_eq!(step.unwrap_err(), error(COLD_STALL));
+            break;
+        }
+        region = step?;
+        assert_eq!(region.radius, 1.);
+        x = trial;
     }
     Ok(())
 }
@@ -2512,6 +2643,11 @@ fn parallel_series_diodes_recover_at_low_itl1() -> Result<()> {
                 .unwrap_err();
             assert_eq!(err, error("Newton iteration limit"));
             assert!(c.needs_diode_access(&err));
+            let path = DcSearch::new(&c, 0., &backend, DcTerms::CLEAN, &stop);
+            let replay = path
+                .replay_direct(&c.initial(), &mut error(COLD_STALL))?
+                .unwrap();
+            assert!(c.dc_balanced(0., &replay, DcTerms::CLEAN)?);
             let run = |workers| -> Result<_> {
                 let c = c.worker_clone()?;
                 c.set_osdi_workers(workers);

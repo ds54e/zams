@@ -398,8 +398,23 @@ fn solve_access_kcl(
                 .collect(),
         );
     }
-    let (x, metrics) = crate::linear::solve(&reduced, &rhs, backend).ok()?;
+    let (x, metrics) = dc_linear_solve(&reduced, &rhs, backend, dc_workers(a))?;
     (a.backward_error(&x, b) <= crate::linear::BACKWARD_LIMIT).then_some((x, metrics))
+}
+
+fn dc_linear_solve(
+    a: &Matrix,
+    rhs: &[f64],
+    backend: &Backend,
+    workers: usize,
+) -> Option<(Vec<f64>, Metrics)> {
+    if rhs.len() != a.dim() || !crate::linear::all_finite(rhs) {
+        return None;
+    }
+    Factorization::with_workers(a, backend, workers)
+        .ok()?
+        .solve(a, rhs)
+        .ok()
 }
 
 pub(super) const LANES: usize = 20;
@@ -440,11 +455,16 @@ impl Progress {
     }
 }
 
-// The continuation driver and the shared Newton loop run on the same
-// thread. Match the workspace matrix too: a device callback may start
-// an unrelated solve. This key is only compared, never dereferenced.
-struct GminTrial {
+// The shared Newton loop calls the access retry without a worker count.
+// Match the workspace matrix so a nested device callback cannot inherit
+// the outer solve's budget or Gmin trial. Never dereference the key.
+struct DcSolve {
     matrix: *const Matrix,
+    workers: usize,
+    trial: Option<GminTrial>,
+}
+
+struct GminTrial {
     core: Arc<Core>,
     iter: usize,
     residual: f64,
@@ -452,7 +472,15 @@ struct GminTrial {
 }
 
 thread_local! {
-    static GMIN_TRIAL: std::cell::RefCell<Option<GminTrial>> = const { std::cell::RefCell::new(None) };
+    static DC_SOLVE: std::cell::RefCell<Option<DcSolve>> = const { std::cell::RefCell::new(None) };
+}
+
+fn dc_workers(matrix: &Matrix) -> usize {
+    DC_SOLVE.with_borrow(|slot| {
+        slot.as_ref()
+            .filter(|s| std::ptr::eq(s.matrix, matrix))
+            .map_or(1, |s| s.workers)
+    })
 }
 
 impl GminTrial {
@@ -505,16 +533,19 @@ impl Matrix {
         if !healthy && rhs.iter().chain(delta).all(|&v| v == 0.) && self.grounded_series() {
             return true;
         }
-        GMIN_TRIAL.with_borrow_mut(|slot| {
-            let Some(trial) = slot else { return false };
-            if !std::ptr::eq(trial.matrix, self) {
+        DC_SOLVE.with_borrow_mut(|slot| {
+            let Some(solve) = slot else { return false };
+            if !std::ptr::eq(solve.matrix, self) {
                 return false;
             }
+            let Some(trial) = &mut solve.trial else {
+                return false;
+            };
             if healthy && trial.interior(rhs, delta) {
                 return true;
             }
             // Certify this very correction and every remaining solve.
-            *slot = None;
+            solve.trial = None;
             false
         })
     }
@@ -644,6 +675,7 @@ impl Watchdog {
         };
         Some(TrustRegion {
             radius,
+            max_radius: radius,
             ..Default::default()
         })
     }
@@ -657,6 +689,7 @@ const COLD_STALL: &str = "cold DC Newton stalled";
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct TrustRegion {
     radius: f64,
+    max_radius: f64,
     residual: f64,
     excursion: f64,
     stale: usize,
@@ -1129,11 +1162,11 @@ impl Circuit {
         }
         let next_radius = result?;
         if matches!(terms.watchdog, Watchdog::ColdDirect) {
-            // Count limiter holds even at a balanced seed. The expanding
-            // radius for high-voltage laws can still reach a distant root.
-            if (alpha == 1. && !native_limited && !w.limited)
-                || (!self.traits().osdi && next_radius > radius)
-            {
+            // A high-voltage law can still reach a distant root while its
+            // radius expands. Regaining an earlier radius buys no extra steps.
+            let expanded = next_radius > region.max_radius;
+            region.max_radius = region.max_radius.max(next_radius);
+            if (alpha == 1. && !native_limited && !w.limited) || (!self.traits().osdi && expanded) {
                 region.stale = 0;
             } else {
                 let residual = accepted.unwrap_or_else(|| norm(&w.newton_scratch.flow.r));
@@ -1857,7 +1890,8 @@ impl Circuit {
         let mut w = self.workspace.lock().unwrap();
         w.mode = DC_MODE;
         w.stamp_sources(self, t, Equation::Dc(terms));
-        let Ok((bias, _)) = crate::linear::solve(&self.core.g, &w.rhs, &Backend::Auto) else {
+        let Some((bias, _)) = dc_linear_solve(&self.core.g, &w.rhs, &Backend::Auto, w.workers)
+        else {
             return;
         };
         drop(w);
@@ -2010,6 +2044,7 @@ impl Circuit {
         last_attempt: bool,
     ) -> Result<Vec<f64>> {
         let (t, backend, terms, stop) = (search.t, search.backend, search.terms, search.stop);
+        let _scope = (search.workers > 1).then(|| search.solve_scope(None));
         let history = &search.history;
         let mut check_reference = |direct: &Result<Vec<f64>>| -> Result<()> {
             if let Some(names) = self.floating_dc_nodes(terms, &mut scratch.components) {
@@ -2100,21 +2135,9 @@ impl Circuit {
         let mut retry_access = false;
         let mut retry_direct = false;
         let mut direct_newton = |x: &[f64], terms: DcTerms| {
-            let mut result = if self.doctor.is_some() {
-                self.dc_newton_traced(t, x, backend, terms, stop)
-                    .map_err(|(failure, iterate)| {
-                        self.record_direct_failure(t, iterate, terms);
-                        failure.cause
-                    })
-            } else {
-                self.dc_newton(t, x, backend, terms, stop)
-            };
-            if let Err(cause) = &mut result {
-                // Preserve evidence from either side of the SCC retry.
-                retry_direct |= matches!(cause, AmsError::ProtocolViolation(s) if s == COLD_STALL);
-                retry_access |= !self.traits().osdi && self.needs_diode_access(cause);
-                self.describe_dc_tangent(cause);
-            }
+            let result = search.direct_newton(x, terms, &mut retry_access);
+            retry_direct |=
+                matches!(&result, Err(AmsError::ProtocolViolation(s)) if s == COLD_STALL);
             result
         };
         // On a reducible MNA pattern settle upstream SCCs before downstream loads.
@@ -2234,18 +2257,12 @@ impl Circuit {
                 return warm;
             }
         }
-        // Each clone owns native arenas and LU storage. Limit simultaneous
-        // clones without changing the portfolio or its verification order.
-        let workers = search.workers;
-        let (outer_lanes, inner_workers) = match self.core.recipes.len() {
-            0 => (workers.min(LANES), 1),
-            1..=255 => (workers.min(4), 1),
-            _ => (1, workers),
-        };
+        let (outer_lanes, inner_workers) = search.recovery_workers();
         let plan = backend.limited_workers(inner_workers);
         let run = |worker: &Circuit, index: usize, stop: &AtomicBool, start: Instant, terms| {
             let before = worker.doctor.as_ref().map(|_| worker.dc_stats().iterations);
             let mut search = DcSearch::new(worker, t, &plan, terms, stop);
+            let _scope = (search.workers > 1).then(|| search.solve_scope(None));
             let root = search.lane(guess, index, deferred_cold_scc);
             let elapsed = start.elapsed();
             if let Some(before) = before {
@@ -2275,6 +2292,7 @@ impl Circuit {
         };
         let result = (|| {
             let mut next = 0;
+            let mut gmin_failures = String::new();
             let mut series_gmin = terms.clean() && self.use_series_gmin();
             while next < LANES {
                 let terms = DcTerms {
@@ -2331,15 +2349,10 @@ impl Circuit {
                     let index = next;
                     next += 1;
                     let result = candidate.unwrap();
-                    // Keep the first Gmin failure in lane order, independent
-                    // of which worker finished first.
-                    if let (
-                        0,
-                        AmsError::ProtocolViolation(message),
-                        Err(AmsError::ProtocolViolation(detail)),
-                    ) = (index, &mut cause, &result)
-                    {
-                        message.push_str(&format!("; Gmin stepping: {detail}"));
+                    // A direct replay can replace the original cause. Keep
+                    // the Gmin detail separately until recovery is exhausted.
+                    if let (0, Err(AmsError::ProtocolViolation(detail))) = (index, &result) {
+                        gmin_failures.push_str(&format!("; Gmin stepping: {detail}"));
                     }
                     // Native images belong to their creating arena. Verify against
                     // the caller's history and replay there if the clone misses a root.
@@ -2509,6 +2522,7 @@ impl Circuit {
                     0,
                     "DC portfolio exhausted without a clean operating point; direct Newton: ",
                 );
+                message.push_str(&gmin_failures);
             }
             Err(cause)
         })();
@@ -2688,6 +2702,19 @@ impl<'a> DcSearch<'a> {
             steps: DcSteps::default(),
             reached: None,
             bordered_pivots: 0,
+        }
+    }
+
+    // Large factors and native batches use the whole budget in priority
+    // order. This also keeps the first Gmin clone eligible for the direct LU.
+    fn recovery_workers(&self) -> (usize, usize) {
+        let core = &self.circuit.core;
+        let devices = core.layouts.len().max(core.recipes.len());
+        if core.init.len() >= LARGE_DC_ROWS || devices > 255 {
+            (1, self.workers)
+        } else {
+            let lanes = if devices == 0 { LANES } else { 4 };
+            (self.workers.min(lanes), 1)
         }
     }
 
@@ -2890,6 +2917,20 @@ impl<'a> DcSearch<'a> {
         Ok(None)
     }
 
+    fn solve_scope(&self, trial: Option<GminTrial>) -> impl Drop {
+        struct Restore(Option<DcSolve>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                DC_SOLVE.set(self.0.take());
+            }
+        }
+        Restore(DC_SOLVE.replace(Some(DcSolve {
+            matrix: std::ptr::from_ref(&self.circuit.workspace.lock().unwrap().matrix),
+            workers: self.workers,
+            trial,
+        })))
+    }
+
     // Only a temporary shunt above the requested bias can use raw Newton
     // corrections. Endpoints, releases and unshunted source ramps stay checked.
     fn with_gmin_trials<T>(
@@ -2908,21 +2949,18 @@ impl<'a> DcSearch<'a> {
         {
             return solve();
         }
-        struct Restore(Option<GminTrial>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                GMIN_TRIAL.set(self.0.take());
-            }
-        }
-        let restore = Restore(GMIN_TRIAL.replace(Some(GminTrial {
-            matrix: std::ptr::from_ref(&c.workspace.lock().unwrap().matrix),
+        let restore = self.solve_scope(Some(GminTrial {
             core: c.core.clone(),
             iter: 0,
             residual: f64::INFINITY,
             state_bound: crate::sparse_lu::max_abs(0., x.iter().copied()),
-        })));
+        }));
         let result = solve();
-        let pending = GMIN_TRIAL.with_borrow(|slot| slot.as_ref().is_some_and(|t| t.iter != 0));
+        let pending = DC_SOLVE.with_borrow(|slot| {
+            slot.as_ref()
+                .and_then(|s| s.trial.as_ref())
+                .is_some_and(|t| t.iter != 0)
+        });
         drop(restore);
         // A line search or stamp may fail before another solve. Restore
         // the original native history and retry strictly before cutback.
@@ -2946,19 +2984,47 @@ impl<'a> DcSearch<'a> {
         }
     }
 
-    fn replay_direct(&self, seed: &[f64], cause: &mut AmsError) -> Result<Option<Vec<f64>>> {
+    fn direct_newton(
+        &self,
+        seed: &[f64],
+        terms: DcTerms,
+        retry_access: &mut bool,
+    ) -> Result<Vec<f64>> {
         let c = self.circuit;
-        // newton resumes the entry history. Roll back a miss before
-        // another lane can capture the replay's limiter state.
-        match c.record_stage("newton", || self.newton(seed, self.terms)) {
+        let mut result = if c.doctor.is_some() {
+            c.dc_newton_traced(self.t, seed, self.backend, terms, self.stop)
+                .map_err(|(failure, iterate)| {
+                    c.record_direct_failure(self.t, iterate, terms);
+                    failure.cause
+                })
+        } else {
+            c.dc_newton(self.t, seed, self.backend, terms, self.stop)
+        };
+        if let Err(cause) = &mut result {
+            // Inspect the failed tangent before an SCC or access retry replaces it.
+            *retry_access |= !c.traits().osdi && c.needs_diode_access(cause);
+            c.describe_dc_tangent(cause);
+        }
+        result
+    }
+
+    fn replay_direct(&self, seed: &[f64], cause: &mut AmsError) -> Result<Option<Vec<f64>>> {
+        self.resume()?;
+        let mut retry_access = false;
+        match self.direct_newton(seed, self.terms, &mut retry_access) {
             Ok(root) => Ok(Some(root)),
             Err(e) => {
-                c.native_restore(&self.history)?;
+                // Roll back before another lane can capture the replay's limiter state.
+                self.circuit.native_restore(&self.history)?;
                 if is_fatal_osdi_error(&e) {
                     return Err(e);
                 }
                 *cause = e;
-                Ok(None)
+                if retry_access {
+                    self.diode_access(seed)
+                } else {
+                    Ok(None)
+                }
             }
         }
     }
@@ -4075,6 +4141,7 @@ mod recovery_tests {
         let p = b.node("p");
         b.diode(p, GROUND, 1e-14, 0.026);
         let c = b.build()?;
+        c.set_osdi_workers(8);
         let stop = AtomicBool::new(false);
         let path = DcSearch::new(&c, 0., &Backend::Sparse, DcTerms::CLEAN, &stop);
         let terms = DcTerms {
@@ -4090,10 +4157,15 @@ mod recovery_tests {
             path.with_gmin_trials(&[0.], terms, || {
                 let w = c.workspace.lock().unwrap();
                 let trial = |r, d| w.matrix.gmin_trial(&[r], &[d], true);
-                assert!(!w.matrix.clone().gmin_trial(&[1.], &[1.], true));
+                let other = w.matrix.clone();
+                assert_eq!(dc_workers(&other), 1);
+                assert!(!other.gmin_trial(&[1.], &[1.], true));
                 assert!(trial(1., 1.));
                 assert!(!trial(rhs, step));
                 assert!(!trial(0.25, 0.25));
+                // A failed probe ends speculation, but an access retry
+                // still factors the same full-size system.
+                assert_eq!(dc_workers(&w.matrix), 8);
                 Ok(())
             })?;
         }
@@ -4107,6 +4179,7 @@ mod recovery_tests {
             Ok(())
         })?;
         assert_eq!(calls.get(), 2);
+        assert_eq!(dc_workers(&c.workspace.lock().unwrap().matrix), 1);
         Ok(())
     }
 
