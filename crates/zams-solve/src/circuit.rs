@@ -3428,25 +3428,51 @@ impl CircuitBuilder {
             .iter()
             .enumerate()
             .filter(|(_, s)| s.hysteresis >= 0.);
-        let terminals: BTreeSet<_> = switches
+        let switch_pins: BTreeSet<_> = switches
             .clone()
             .flat_map(|(_, s)| [s.p, s.n])
             .filter(|&pin| pin != GROUND)
             .collect();
         let mut junctions = BTreeSet::new();
         for d in self.diodes.iter().filter(|d| d.diffusion_only) {
+            // Match on the external pins, before any series resistance.
+            // Either pin of a switch-adjacent diode can carry the bias feed.
             let p = d.series_resistor.map_or(d.p, |i| self.resistors[i].0);
-            if terminals.contains(&p) || terminals.contains(&d.n) {
+            if switch_pins.contains(&p) || switch_pins.contains(&d.n) {
                 rows.extend([d.p, d.n]);
                 junctions.extend([p, d.n]);
             }
         }
         junctions.remove(&GROUND);
+        if junctions.is_empty() {
+            return rows;
+        }
         let mut supplies = BTreeSet::new();
         for (index, s) in switches {
             if junctions.contains(&s.p) || junctions.contains(&s.n) {
                 supplies.extend([s.p, s.n]);
                 rows.extend(self.switch_branches.get(&index));
+            }
+        }
+        // A rail stays clamped through a stack of voltage sources, including
+        // zero-volt current probes. Remove each adjacency list on first visit.
+        let mut sources = BTreeMap::<Node, Vec<Node>>::new();
+        for &[p, n] in self.voltage_terminals.as_chunks::<2>().0 {
+            sources.entry(p).or_default().push(n);
+            sources.entry(n).or_default().push(p);
+        }
+        let mut pending = vec![GROUND];
+        while let Some(rail) = pending.pop() {
+            if let Some(neighbors) = sources.remove(&rail) {
+                junctions.remove(&rail);
+                pending.extend(neighbors);
+            }
+        }
+        // A bias resistor converts the junction voltage step into a pulse
+        // in its supply current. Follow just one resistor from each free pin.
+        for &(p, n, r) in &self.resistors {
+            if r > 0. && (junctions.contains(&p) || junctions.contains(&n)) {
+                supplies.extend([p, n]);
             }
         }
         supplies.remove(&GROUND);
@@ -21787,6 +21813,135 @@ impl Circuit {
 #[cfg(test)]
 #[path = "chord_depth.rs"]
 mod chord_depth;
+
+#[cfg(test)]
+mod switched_diffusion_tests {
+    use super::*;
+    use crate::{Config, Method, Simulator};
+
+    #[test]
+    fn resistor_biased_diode_recovers_on_switch_close() -> Result<()> {
+        // V(a) 20 ps after closure, from integrating dt/dVj with
+        // Q = TT * I(Vj) and the two rails reduced to a Thevenin source.
+        for (rs, recovering) in [(0., -0.540213), (0.1, -0.526043)] {
+            let c = crate::parse_netlist(&format!(
+                ".temp 27
+V1 in 0 1
+V2 load 0 -1
+Vc c 0 PULSE(0 1 10n 1n 1n 10n 40n)
+.model sm SW(VT=0.5 VH=0.1 RON=10 ROFF=1meg)
+S1 in a c 0 sm
+R1 a load 100
+D1 0 a dm
+.model dm D(IS=1e-12 RS={rs} TT=1n CJO=0)"
+            ))?;
+            let a = c.node("a").unwrap();
+            let bias = c.branch("v2").unwrap();
+            for method in [
+                Method::SpiceTrap,
+                Method::Gear2,
+                Method::BackwardEuler,
+                Method::TrBdf2,
+            ] {
+                let run = |osdi_workers| -> Result<_> {
+                    let config = Config {
+                        method,
+                        osdi_workers,
+                        initial_step: 1e-13,
+                        max_step: 10e-12,
+                        atol: c.newton_tolerances()[2],
+                        ..Default::default()
+                    };
+                    let mut sim = Simulator::new(c.clone(), config, vec![], true)?;
+                    let initial = sim.voltage(a);
+                    let mut trace: Vec<_> = sim.x.iter().map(|v| v.to_bits()).collect();
+                    let mut sample = |end, node| -> Result<f64> {
+                        while sim.time < end {
+                            let (step, _) = sim.step(end)?;
+                            sim.recycle_step(step);
+                            trace.push(sim.time.to_bits());
+                            trace.extend(sim.x.iter().map(|v| v.to_bits()));
+                        }
+                        Ok(sim.voltage(node))
+                    };
+                    let v = sample(10.62e-9, a)?;
+                    assert!((v - recovering).abs() < 3e-4, "{method:?} RS={rs} V(a)={v}");
+                    // Once the stored charge clears, the rails drive 110 ohms.
+                    assert!((sample(11e-9, bias)? - 2. / 110.).abs() < 1e-10);
+                    assert!((sample(32e-9, a)? - initial).abs() < 1e-6);
+                    Ok(trace)
+                };
+                let reference = run(1)?;
+                for workers in [4, 8] {
+                    assert!(run(workers)? == reference, "{method:?} RS={rs} {workers}T");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bias_charge_floor_stays_local_to_switched_diffusion() -> Result<()> {
+        for (tt, cjo, vh, expected) in [
+            ("1n", "0", 0.1, DEVICE_CHARGE_FLOOR),
+            ("0", "0", 0.1, 0.),
+            ("1n", "1p", 0.1, 0.),
+            ("1n", "0", -0.1, 0.),
+        ] {
+            // Reverse the bias feed and put RS on the switched pin. D3
+            // shares ground with R4, and D2 has its own unswitched bias.
+            let c = crate::parse_netlist(&format!(
+                "V1 in 0 1
+V2 0 load 1
+Vc c 0 0
+S1 in a c 0 sm
+.model sm SW(VT=0.5 VH={vh} RON=10 ROFF=1meg)
+D1 a in dm
+D3 a 0 dm
+.model dm D(RS=0.1 TT={tt} CJO={cjo})
+R1 load a 100
+V3 other 0 2
+R2 load other 100
+R3 other in 100
+R4 other 0 100
+D2 x 0 dm
+R5 x bias 100
+V4 bias 0 1"
+            ))?;
+            let floor = |name| c.absolute_charge_tolerance(c.branch(name).unwrap().0);
+            assert_eq!(floor("v1"), expected);
+            assert_eq!(floor("v2"), expected);
+            assert_eq!(floor("v3"), 0.);
+            assert_eq!(floor("v4"), 0.);
+            assert_eq!(floor("vc"), 0.);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stacked_ammeter_clamps_only_the_rail_pin() -> Result<()> {
+        // Declare the ammeter first. Only the cathode touches the switch,
+        // but the anode still feeds a recovery pulse through R1.
+        let c = crate::parse_netlist(
+            "Vs raw in 0
+V1 raw 0 1
+V2 0 load 1
+V3 other 0 2
+Vc c 0 0
+S1 in 0 c 0 sm
+.model sm SW(VT=0.5 VH=0.1 RON=10 ROFF=1meg)
+D1 a in dm
+.model dm D(TT=1n CJO=0)
+R1 a load 100
+R3 other in 100",
+        )?;
+        let floor = |name| c.absolute_charge_tolerance(c.branch(name).unwrap().0);
+        assert_eq!(floor("vs"), DEVICE_CHARGE_FLOOR);
+        assert_eq!(floor("v2"), DEVICE_CHARGE_FLOOR);
+        assert_eq!(floor("v3"), 0.);
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod limited_nr_tests {
