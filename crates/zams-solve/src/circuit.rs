@@ -4192,6 +4192,7 @@ struct NumericalPlans {
     capacitive_drives: std::sync::OnceLock<Vec<usize>>,
     exp_projection: std::sync::OnceLock<Vec<(f64, f64)>>,
     charge_branches: std::sync::OnceLock<Vec<bool>>,
+    diode_plates: std::sync::OnceLock<BTreeMap<usize, Vec<usize>>>,
     algebraic_osdi_pins: std::sync::OnceLock<Vec<bool>>,
     history_lte: std::sync::OnceLock<HistoryLte>,
     feedback_rows: std::sync::OnceLock<Box<[usize]>>,
@@ -15465,6 +15466,45 @@ impl Circuit {
         !self.core.diodes.is_empty()
     }
 
+    // At a junction, a rounded capacitive KCL balance on either terminal
+    // perturbs the same diode charge. Bound the linear terms before they
+    // cancel, even when both plates sit at almost the same DC potential.
+    #[inline]
+    pub(crate) fn diode_charge_roundoff(&self, i: usize, x: &[f64]) -> f64 {
+        if self.core.diode_charge_count == 0
+            || self.core.q.kind.get(i) != Some(&StorageKind::Device)
+            || self.core.thermal[i]
+            || self.source_branch(i)
+        {
+            return 0.;
+        }
+        let plates = self.core.plans.diode_plates.get_or_init(|| {
+            let mut plates = BTreeMap::<usize, Vec<usize>>::new();
+            for d in self.core.diodes.iter().filter(|d| d.charge_device.is_some()) {
+                let pins = [d.p, d.n].map(|n| self.residual_row(n));
+                for pin in pins {
+                    if pin == GROUND || self.core.q.lin.row_is_empty(pin.0) {
+                        continue;
+                    }
+                    for row in pins.into_iter().filter(|&n| n != GROUND) {
+                        plates.entry(row.0).or_default().push(pin.0);
+                    }
+                }
+            }
+            for rows in plates.values_mut() {
+                rows.sort_unstable();
+                rows.dedup();
+            }
+            plates
+        });
+        let Some(rows) = plates.get(&i) else {
+            return 0.;
+        };
+        rows.iter()
+            .map(|&row| self.charge_scale(None, row, x, x, 0., 64. * f64::EPSILON))
+            .fold(0., f64::max)
+    }
+
     pub(crate) fn voltage_steps<'a>(
         &'a self,
         first: &'a [f64],
@@ -16596,8 +16636,15 @@ impl Circuit {
         Ok(())
     }
     pub(crate) fn source_extrema(&self, start: f64, end: f64) -> impl Iterator<Item = f64> + '_ {
-        self.analytic_sources()
-            .filter_map(move |w| w.sin_extremum(start, end))
+        self.analytic_sources().filter_map(move |w| {
+            let peak = w.sin_extremum(start, end)?;
+            // Repeated step additions can miss a peak by many time ulps.
+            // The signal error there is quadratic in phase. Within sqrt(eps)
+            // of a source-limited step (at most 1/20 cycle), the endpoint
+            // already samples the peak to roundoff in the amplitude.
+            let margin = (f64::EPSILON.sqrt() * w.max_step()).min(0.25 * (end - start));
+            (peak - start > margin && end - peak > margin).then_some(peak)
+        })
     }
 
     pub(crate) fn max_source_step(&self) -> f64 {

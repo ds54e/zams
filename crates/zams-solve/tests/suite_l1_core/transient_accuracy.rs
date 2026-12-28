@@ -499,6 +499,125 @@ fn capacitor_ramp_ledger() -> Result<()> {
 }
 
 #[test]
+fn diode_clamp_trap_is_independent_of_the_dc_return() -> Result<()> {
+    let run = |rail, workers| -> Result<_> {
+        let deck = parse_spice_str(
+            &format!(
+                "Flyback RCD clamp
+.model sw sw vt=2.5 vh=0.1 ron=0.2 roff=10meg
+.model df d is=1e-10 n=1.3 rs=30m cjo=50p
+VIN in 0 100
+VG g 0 PULSE(0 5 0 20n 20n 3u 10u)
+L1 in p 500u
+S1 p 0 g 0 sw
+D1 p cl df
+CC cl {rail} 10n
+RC cl in 47k
+.tran 20n 20u"
+            ),
+            None,
+        )?;
+        let mut sim = simulator(&deck, workers)?;
+        let cl = sim.circuit.node("cl").unwrap();
+        sim.advance(20e-6)?;
+        let v = sim.voltage(cl);
+        assert!((v - 285.85).abs() < 0.2, "{rail}: {v}");
+        Ok((sim.trajectory_hash, v.to_bits()))
+    };
+    let rail = run("in", 1)?;
+    assert_eq!(rail, run("in", 4)?);
+    let ground = run("0", 1)?;
+    assert_eq!(ground, run("0", 4)?);
+    assert!((f64::from_bits(rail.1) - f64::from_bits(ground.1)).abs() < 0.1);
+    Ok(())
+}
+
+#[test]
+fn diode_gear_tracks_the_pulse_with_a_biased_coupling_capacitor() -> Result<()> {
+    // TT * GMIN gives the junction a tiny linear diagonal. The rounding
+    // of the gate's coupling capacitor still reaches the drive terminal.
+    for (bias, tt) in [(0, "0"), (48, "0"), (400, "0"), (48, "1p")] {
+        let deck = parse_spice_str(
+            &format!(
+                "Capacitively coupled gate
+.model dq d is=1e-14 cjo=5p tt={tt}
+VIN b 0 PULSE(0 10 100n 10n 10n 900n 2u)
+D1 b g dq
+RPD g 0 10k
+CGD g d 0.3n
+VBUS bus 0 {bias}
+RL bus d1 1
+LD d1 d 10n
+.options method=gear
+.tran 5n 0.3u"
+            ),
+            None,
+        )?;
+        let run = |workers| -> Result<_> {
+            let mut sim = simulator(&deck, workers)?;
+            let g = sim.circuit.node("g").unwrap();
+            let mut v = f64::NAN;
+            while sim.time < 300e-9 {
+                let s = sim.step(300e-9)?.0;
+                if s.start < 250e-9 && s.end >= 250e-9 {
+                    v = s.node_at(g, (250e-9 - s.start) / (s.end - s.start));
+                }
+            }
+            // TR-BDF2 at a 50 ps maximum step gives 10.053 V.
+            assert!((v - 10.053).abs() < 0.02, "{bias} V, TT={tt}: {v}");
+            Ok((sim.trajectory_hash, v.to_bits()))
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn diode_trap_skips_roundoff_steps_at_sine_peaks() -> Result<()> {
+    for (load, cap, expected) in [
+        ("D1 a 0 dm", "10n", 18.2544e-3),
+        ("D1 a 0 dm", "100p", 6.1149e-3),
+        ("Rl a 0 1k\nD1 x 0 dm\nR9 x 0 1k", "10n", 18.8683e-3),
+    ] {
+        let deck = parse_spice_str(
+            &format!(
+                "AC coupled sine
+V1 in 0 SIN(0 0.01 1meg)
+R1 in s 50
+C1 s a {cap}
+Vb vb 0 0.8
+Rb vb a 5k
+{load}
+.model dm d is=1e-14
+.tran 1n 10u"
+            ),
+            None,
+        )?;
+        let run = |workers| -> Result<_> {
+            let mut sim = simulator(&deck, workers)?;
+            let a = sim.circuit.node("a").unwrap();
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            let mut first_peak = false;
+            while sim.time < 10e-6 {
+                let s = sim.step(10e-6)?.0;
+                assert!(s.end - s.start > 1e-15, "tiny step at {}", s.end);
+                first_peak |= s.end == 250e-9;
+                if s.end >= 8e-6 {
+                    lo = lo.min(s.last[a.0]);
+                    hi = hi.max(s.last[a.0]);
+                }
+            }
+            assert!(first_peak);
+            let pp = hi - lo;
+            assert!((pp - expected).abs() < 1e-6, "{pp}");
+            Ok((sim.trajectory_hash, pp.to_bits()))
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn reverse_recovery_does_not_publish_alternating_peaks() -> Result<()> {
     let deck = parse_spice_str(
         "clipper

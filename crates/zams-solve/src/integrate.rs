@@ -3232,7 +3232,7 @@ impl Simulator {
         let score = self.dd3_scorer(method, restart, intervals);
         let lag = dd3_lag(restart, intervals[1], intervals[2]);
         move |i, [last, start, prev, old], tol| {
-            score(i, [last, start], tol, lag(start, prev, old)).0
+            score(i, [last, start], tol, lag(start, prev, old), 0.).0
         }
     }
 
@@ -3252,7 +3252,8 @@ impl Simulator {
         method: Method,
         restart: bool,
         [h, h1, h2]: [f64; 3],
-    ) -> impl Fn(usize, [f64; 2], &HistoryTolerance, Differences) -> (LteScore, Differences) {
+    ) -> impl Fn(usize, [f64; 2], &HistoryTolerance, Differences, f64) -> (LteScore, Differences)
+    {
         let rates = self.history_rates(h);
         let inv_h = interval_inverse(h);
         let inv_h01 = interval_inverse(h + h1);
@@ -3287,7 +3288,7 @@ impl Simulator {
             scale
         };
         #[inline(always)]
-        move |i, [last, start], tolerance: &HistoryTolerance, [d1, dd1]| {
+        move |i, [last, start], tolerance: &HistoryTolerance, [d1, dd1], roundoff| {
             let d0 = inv_h(last - start);
             let dd0 = inv_h01(d0 - d1);
             let scale = match tolerance {
@@ -3300,6 +3301,11 @@ impl Simulator {
                 scale * inv_h012(dd0 - dd1).abs()
             };
             let tol = tolerance.rate(rates, last.abs().max(start.abs()), d0.abs().max(d1.abs()));
+            let tol = if roundoff > 0. {
+                tol.max(roundoff / h)
+            } else {
+                tol
+            };
             ((LteKind::Charge, i, defect / (trtol * tol)), [d0, dd0])
         }
     }
@@ -3914,6 +3920,7 @@ impl Simulator {
             } else {
                 (c.flow_atol(i) + self.config.rtol * rate)
                     .max(self.storage_tolerance(i, charge) / h)
+                    .max(c.diode_charge_roundoff(i, &self.x) / h)
             };
             (
                 LteKind::Charge,
@@ -6040,6 +6047,11 @@ impl Simulator {
                     let h2 = previous.time - older.time;
                     let (q1, q2) = (&previous.q, &older.q);
                     let score = self.dd3_scorer(method, restart, [h, h1, h2]);
+                    // Only the assembled junction rows see the rounding of
+                    // the coupled KCL solve. Keep branch tolerances local.
+                    let score_row = |i: usize, tol: &HistoryTolerance, d| {
+                        score(i, [qe[i], q[i]], tol, d, c.diode_charge_roundoff(i, &first))
+                    };
                     // KCL needs the sum of incident charges, but a large DC
                     // charge on one branch must not set the LTE tolerance of
                     // another. Reconstruct each capacitor's own stencil from
@@ -6114,12 +6126,7 @@ impl Simulator {
                             rows.iter()
                                 .zip(row_lag)
                                 .map(|(&(i, reference, resolution), &d)| {
-                                    score(
-                                        i,
-                                        [qe[i], q[i]],
-                                        &packed.tolerance(reference, resolution),
-                                        d,
-                                    )
+                                    score_row(i, &packed.tolerance(reference, resolution), d)
                                 })
                                 .chain(caps.iter().zip(cap_lag).map(
                                     |(&(p, n, cap, reference), &d)| {
@@ -6131,6 +6138,7 @@ impl Simulator {
                                             pair,
                                             &packed.tolerance(reference, Some(cap.abs() * atol)),
                                             d,
+                                            0.,
                                         )
                                     },
                                 ))
@@ -6150,11 +6158,11 @@ impl Simulator {
                             let (rows, caps) = slots(range);
                             let (row_lag, cap_lag) = lag.split_at(rows.len());
                             rows.zip(row_lag)
-                                .map(|(&(i, ref tol), &d)| score(i, [qe[i], q[i]], tol, d))
+                                .map(|(&(i, ref tol), &d)| score_row(i, tol, d))
                                 .chain(caps.zip(cap_lag).map(|((&(p, n, cap, row), tol), &d)| {
                                     let pair =
                                         [charge(&last, p, n, cap), charge(&first, p, n, cap)];
-                                    score(row, pair, tol, d)
+                                    score(row, pair, tol, d, 0.)
                                 }))
                         };
                         measure_stencil::<true, _>(
@@ -6170,17 +6178,13 @@ impl Simulator {
                         let lag = dd3_lag(restart, h1, h2);
                         let storage = |range| {
                             let (rows, caps) = slots(range);
-                            rows.map(|&(i, ref tol)| {
-                                score(i, [qe[i], q[i]], tol, lag(q[i], q1[i], q2[i]))
-                            })
-                            .chain(caps.map(
-                                |(&(p, n, cap, row), tol)| {
+                            rows.map(|&(i, ref tol)| score_row(i, tol, lag(q[i], q1[i], q2[i])))
+                                .chain(caps.map(|(&(p, n, cap, row), tol)| {
                                     let at = |x: &[f64]| charge(x, p, n, cap);
                                     let start = at(&first);
                                     let d = lag(start, at(&previous.x), at(&older.x));
-                                    score(row, [at(&last), start], tol, d)
-                                },
-                            ))
+                                    score(row, [at(&last), start], tol, d, 0.)
+                                }))
                         };
                         measure_stencil::<true, _>(
                             &mut scratch.lte,
