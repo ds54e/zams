@@ -5397,9 +5397,10 @@ fn compile_rejects_damaged_staging_and_repairs_once_for_concurrent_callers() {
         &f.0.join("compiler.vams"),
         r#"#!/bin/sh
 set -e
-printf x >> ../calls
+fixture=${0%/*}
+printf x >> "$fixture/calls"
 cat model.va ams.toml > model.osdi
-if test -f ../damage; then printf bad > model.va; fi
+if test -f "$fixture/damage"; then printf bad > model.va; fi
 "#,
     )
     .unwrap();
@@ -5439,7 +5440,11 @@ if test -f ../damage; then printf bad > model.va; fi
     let expected = read(&first);
     assert_eq!(expected[2], [&expected[0][..], &expected[1]].concat());
     assert!(String::from_utf8_lossy(&expected[1]).contains("[[boundary]]"));
-    let root = f.0.join(cache);
+    assert_eq!(
+        first.parent().unwrap().metadata().unwrap().permissions(),
+        f.0.join(cache).metadata().unwrap().permissions()
+    );
+    let root = &f.0;
     fs::write(&first, "corrupt").unwrap();
     fs::write(root.join("damage"), "").unwrap();
     let failed = f.run(&[

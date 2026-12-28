@@ -462,14 +462,29 @@ pub(crate) fn spice_name<'a>(
 #[cfg(unix)]
 mod scratch {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
-    use std::sync::Mutex;
+    use std::io::{self, Read, Write};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::sync::{LazyLock, Mutex};
 
-    // The kernel releases these locks even when a signal skips Drop. A PID
-    // alone is ambiguous across reboots, containers and shared filesystems.
-    // Keep the marker outside the directory so compile can publish it whole.
+    // Restrict reclamation to the same host even on mounts with local locks.
+    // Linux boot IDs also distinguish machines cloned from the same image.
+    static HOST: LazyLock<Option<[u8; 32]>> = LazyLock::new(|| {
+        #[cfg(target_os = "linux")]
+        let id = fs::read("/proc/sys/kernel/random/boot_id").ok()?;
+        #[cfg(not(target_os = "linux"))]
+        let id = {
+            let out = std::process::Command::new("/usr/bin/uname")
+                .arg("-n")
+                .output()
+                .ok()?;
+            out.status.success().then_some(out.stdout)?
+        };
+        (!id.is_empty()).then(|| zams_cli::pdk_install::sha256_bytes(&id))
+    });
+
     struct Lease {
-        dir: fs::File,
+        dir: fs::File, // Pin the inode, including while its name is replaced.
+        marker: Option<fs::File>,
         // A child sim can still be writing after its parent check has died.
         _parent: Option<fs::File>,
     }
@@ -494,88 +509,174 @@ mod scratch {
         path.with_file_name(format!(".{name}.scratch-{}-{}", dir.dev(), dir.ino()))
     }
 
-    fn marked(path: &Path, dir: &fs::Metadata) -> bool {
-        marker(path, dir)
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_file() && m.uid() == dir.uid() && m.nlink() == 1 && m.len() == 0)
+    fn marked_root(mark: &Path) -> Option<PathBuf> {
+        let name = mark.file_name()?.to_str()?.strip_prefix('.')?;
+        let (root, id) = name.split_once(".scratch-")?;
+        let (dev, ino) = id.split_once('-')?;
+        dev.parse::<u64>().ok()?;
+        ino.parse::<u64>().ok()?;
+        scratch_name(Path::new(root)).then(|| mark.with_file_name(root))
     }
 
-    fn same_dir(a: &fs::Metadata, b: &fs::Metadata) -> bool {
-        a.is_dir() && a.dev() == b.dev() && a.ino() == b.ino()
+    fn same(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+        a.file_type() == b.file_type() && a.dev() == b.dev() && a.ino() == b.ino()
     }
 
-    fn remove(path: &Path, lock: &fs::File) {
-        let Ok(dir) = lock.metadata() else { return };
-        // A publisher may have moved the entire stage. Never remove whatever
-        // has since appeared at its old path, including a symlink.
-        if path
-            .symlink_metadata()
-            .is_ok_and(|now| same_dir(&now, &dir))
+    fn open_marker(path: &Path, uid: u32) -> io::Result<fs::File> {
+        let meta = path.symlink_metadata()?;
+        if !meta.is_file()
+            || meta.uid() != uid
+            || meta.nlink() != 1
+            || !matches!(meta.len(), 0 | 32)
+        {
+            return Err(io::Error::other("invalid scratch marker"));
+        }
+        let file = fs::File::options().read(true).write(true).open(path)?;
+        if !same(&meta, &file.metadata()?) {
+            return Err(io::Error::other("scratch marker changed"));
+        }
+        Ok(file)
+    }
+
+    fn mark(path: &Path, dir: &fs::Metadata) -> Result<fs::File> {
+        let host = HOST.as_ref().ok_or("unknown scratch host")?;
+        // Directory locks can be local to an NFS client. Lock a regular
+        // read/write file inside the private root before exposing its name.
+        let tmp = path.join("lease");
+        let mut file = fs::File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(host)?;
+        file.try_lock_shared()?;
+        fs::rename(tmp, marker(path, dir))?;
+        Ok(file)
+    }
+
+    fn linked(mark: &Path, file: &fs::File) -> bool {
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+        mark.symlink_metadata()
+            .is_ok_and(|now| same(&now, &meta) && now.nlink() == 1)
+    }
+
+    fn remove(path: &Path, dir: &fs::Metadata, lock: Option<&fs::File>) {
+        let mark = marker(path, dir);
+        if lock.is_some_and(|file| !linked(&mark, file)) {
+            return;
+        }
+        // Never follow a replacement at either name. Leave the marker in
+        // place on a cleanup error so another run can retry.
+        if path.symlink_metadata().is_ok_and(|now| same(&now, dir))
             && fs::remove_dir_all(path).is_err()
         {
-            return; // Keep the marker for a later retry.
+            return;
         }
-        if marked(path, &dir) {
-            let _ = fs::remove_file(marker(path, &dir));
+        if lock.is_some_and(|file| linked(&mark, file)) {
+            let _ = fs::remove_file(mark);
         }
     }
 
-    fn reap(parent: &Path, uid: u32) -> std::io::Result<()> {
+    fn reap(parent: &Path, uid: u32) -> io::Result<()> {
         for entry in fs::read_dir(parent)?.flatten() {
-            if !scratch_name(Path::new(&entry.file_name())) {
+            let mark = entry.path();
+            let Some(path) = marked_root(&mark) else {
+                continue;
+            };
+            let Ok(mut file) = open_marker(&mark, uid) else {
+                continue;
+            };
+            if file.try_lock().is_err() {
                 continue;
             }
-            let Ok(dir) = entry.metadata() else { continue };
-            let path = entry.path();
-            if !dir.is_dir() || dir.uid() != uid || dir.mode() & 0o077 != 0 || !marked(&path, &dir)
-            {
-                continue;
-            }
-            // The trailing /. also prevents opening a substituted FIFO.
-            if let Ok(lock) = fs::File::open(path.join(".")) {
-                if lock.try_lock().is_ok() && lock.metadata().is_ok_and(|m| same_dir(&m, &dir)) {
-                    remove(&path, &lock);
+            // Legacy empty markers used a directory lock. Only discard
+            // those when the directory is already gone.
+            let mut host = [0; 32];
+            let local = file.read_exact(&mut host).is_ok() && HOST.as_ref() == Some(&host);
+            match path.symlink_metadata() {
+                Ok(dir)
+                    if local
+                        && dir.is_dir()
+                        && dir.uid() == uid
+                        && dir.mode() & 0o077 == 0
+                        && marker(&path, &dir) == mark =>
+                {
+                    remove(&path, &dir, Some(&file));
                 }
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        && (local || file.metadata().is_ok_and(|m| m.len() == 0))
+                        && linked(&mark, &file) =>
+                {
+                    let _ = fs::remove_file(mark);
+                }
+                _ => (),
             }
         }
         Ok(())
     }
 
-    pub(super) fn register(parent: &Path, path: &Path) -> Result<()> {
-        let outer = if scratch_name(parent) && marked(parent, &parent.metadata()?) {
-            let file = fs::File::open(parent)?;
-            file.try_lock_shared()?;
-            Some(file)
+    pub(super) fn stage(parent: &Path, path: &Path) -> Result<Scratch> {
+        let outer = if let Some(root) = parent
+            .parent()
+            .filter(|root| parent.ends_with("stage") && scratch_name(root))
+        {
+            let dir = root.symlink_metadata()?;
+            match open_marker(&marker(root, &dir), dir.uid()) {
+                Ok(file) => {
+                    file.try_lock_shared()?;
+                    Some(file)
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            }
         } else {
             None
         };
         let dir = fs::File::open(path.join("."))?;
         let meta = dir.metadata()?;
-        dir.try_lock_shared()?;
-        fs::File::create_new(marker(path, &meta))?;
+        // Compile and view export rename this child directly into place.
+        // Let mkdir apply the caller's umask while the root stays private.
+        let stage = path.join("stage");
+        fs::create_dir(&stage)?;
+        // Retain ordinary scope cleanup on filesystems without locks.
+        let marker = mark(path, &meta).ok();
         LIVE.lock().unwrap().insert(
-            path.to_owned(),
+            stage.clone(),
             Lease {
                 dir,
+                marker,
                 _parent: outer,
             },
         );
-        // Avoid rescanning a large output or cache directory for every file.
-        static LAST: Mutex<Option<PathBuf>> = Mutex::new(None);
-        let mut last = LAST.lock().unwrap();
-        if last.as_deref() != Some(parent) {
-            *last = Some(parent.to_owned());
-            drop(last);
-            reap(parent, meta.uid())?;
+        // Remember both output and cache when writers alternate between them.
+        static RECENT: Mutex<[PathBuf; 2]> = Mutex::new([PathBuf::new(), PathBuf::new()]);
+        let mut recent = RECENT.lock().unwrap();
+        if !recent.iter().any(|dir| dir == parent) {
+            recent.swap(0, 1);
+            recent[0] = parent.to_owned();
+            drop(recent);
+            let _ = reap(parent, meta.uid());
         }
-        Ok(())
+        Ok(Scratch(stage))
     }
 
-    pub(super) fn release(path: &Path) -> bool {
-        let Some(lock) = LIVE.lock().unwrap().remove(path) else {
+    pub(super) fn release(stage: &Path) -> bool {
+        let Some(lease) = LIVE.lock().unwrap().remove(stage) else {
             return false;
         };
-        remove(path, &lock.dir);
+        // A nested writer may still hold its shared lock.
+        if let Some(file) = &lease.marker {
+            if file.unlock().is_err() || file.try_lock().is_err() {
+                return true;
+            }
+        }
+        if let Ok(dir) = lease.dir.metadata() {
+            remove(stage.parent().unwrap(), &dir, lease.marker.as_ref());
+        }
         true
     }
 
@@ -585,7 +686,7 @@ mod scratch {
         // since a concurrent test's child can briefly inherit the descriptors.
         let interrupt = |scratch: &Scratch| -> Result<()> {
             let lease = LIVE.lock().unwrap().remove(&scratch.0).unwrap();
-            lease.dir.unlock()?;
+            lease.marker.unwrap().unlock()?;
             if let Some(parent) = lease._parent {
                 parent.unlock()?;
             }
@@ -611,7 +712,14 @@ mod scratch {
         use std::os::unix::fs::{symlink, DirBuilderExt};
         let root = Scratch::new()?;
         let live = Scratch::in_dir(&root.0)?;
-        assert_eq!(live.0.metadata()?.mode() & 0o077, 0);
+        let old = live.0.parent().unwrap().to_owned();
+        let meta = old.metadata()?;
+        assert_eq!(meta.mode() & 0o077, 0);
+        let file_lock = open_marker(&marker(&old, &meta), meta.uid())?;
+        assert!(matches!(
+            file_lock.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
         let other = root.0.join("zams-99999999-123456789-0");
         fs::DirBuilder::new().mode(0o700).create(&other)?;
         let file = other.join("wave");
@@ -625,11 +733,97 @@ mod scratch {
         reap(&root.0, uid)?;
         assert!(file.is_file());
 
-        let old = live.0.clone();
-        fs::rename(&old, root.0.join("published"))?;
+        fs::rename(&old, root.0.join("moved"))?;
         fs::create_dir(&old)?;
         drop(live);
         assert!(old.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn published_scratch_uses_default_directory_permissions() -> Result<()> {
+        let root = Scratch::new()?;
+        let reference = root.0.join("reference");
+        fs::create_dir(&reference)?;
+        let stage = Scratch::in_dir(&root.0)?;
+        let private = stage.0.parent().unwrap().to_owned();
+        let published = root.0.join("published");
+        fs::rename(&stage.0, &published)?;
+        drop(stage);
+        assert_eq!(
+            published.metadata()?.mode() & 0o777,
+            reference.metadata()?.mode() & 0o777
+        );
+        assert!(!private.exists());
+        assert_eq!(fs::read_dir(&root.0)?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn scratch_reaper_checks_host_and_reclaims_orphan_markers() -> Result<()> {
+        let root = Scratch::new()?;
+        let uid = root.0.metadata()?.uid();
+        let stage = Scratch::in_dir(&root.0)?;
+        let dir = stage.0.parent().unwrap();
+        let mark = marker(dir, &dir.metadata()?);
+        let lease = LIVE.lock().unwrap().remove(&stage.0).unwrap();
+        lease.marker.unwrap().unlock()?;
+        let host = fs::read(&mark)?;
+        for contents in [vec![0; 32], Vec::new()] {
+            fs::write(&mark, contents)?;
+            reap(&root.0, uid)?;
+            assert!(stage.0.is_dir() && mark.is_file());
+        }
+        fs::write(&mark, host)?;
+        fs::remove_dir_all(dir)?;
+        reap(&root.0, uid)?;
+        assert!(!mark.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn scratch_reaper_waits_for_interrupted_processes() -> Result<()> {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Command, Stdio};
+
+        let thread = std::thread::current();
+        let name = thread.name().unwrap();
+        if env::var("CLI_TEST_CHILD").as_deref() == Ok(name) {
+            let stage = Scratch::in_dir(Path::new("."))?;
+            fs::write(stage.0.join("partial"), b"live")?;
+            println!("\nready");
+            io::stdin().read_exact(&mut [0])?;
+            return Ok(());
+        }
+        let root = Scratch::new()?;
+        let uid = root.0.metadata()?.uid();
+        for (signal, number) in [("-INT", 2), ("-TERM", 15)] {
+            let mut child = Command::new(env::current_exe()?)
+                .args(["--exact", name, "--nocapture"])
+                .env("CLI_TEST_CHILD", name)
+                .current_dir(&root.0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let out = BufReader::new(child.stdout.take().unwrap());
+            assert!(out.lines().any(|line| line.unwrap() == "ready"));
+            reap(&root.0, uid)?;
+            let dir = fs::read_dir(&root.0)?
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.is_dir())
+                .unwrap();
+            assert_eq!(fs::read(dir.join("stage/partial"))?, b"live");
+            assert!(Command::new("/bin/kill")
+                .arg(signal)
+                .arg(child.id().to_string())
+                .status()?
+                .success());
+            assert_eq!(child.wait()?.signal(), Some(number));
+            reap(&root.0, uid)?;
+            assert_eq!(fs::read_dir(&root.0)?.count(), 0);
+        }
         Ok(())
     }
 }
@@ -660,11 +854,12 @@ impl Scratch {
             let path = parent.join(format!("zams-{}-{stamp}-{id}", std::process::id()));
             match builder.create(&path) {
                 Ok(()) => {
-                    let scratch = Self(path);
-                    // Retain ordinary scope cleanup on filesystems without locks.
                     #[cfg(unix)]
-                    let _ = scratch::register(&parent, &scratch.0);
-                    return Ok(scratch);
+                    return scratch::stage(&parent, &path).inspect_err(|_| {
+                        let _ = fs::remove_dir(&path);
+                    });
+                    #[cfg(not(unix))]
+                    return Ok(Self(path));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
