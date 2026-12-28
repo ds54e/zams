@@ -300,3 +300,30 @@ fn markers_follow_rank_escape_xml_and_preserve_missing_sites() -> Result<()> {
     assert!(budget.lyrdb("bad\u{0003}").is_err());
     Ok(())
 }
+
+#[test]
+fn framed_wire_names_keep_parallel_segments_and_sites_distinct() -> Result<()> {
+    // Without the net length these two SPEF identities have the same key.
+    let mut rows = [
+        segment("n:C_gnd:x", "y", Farads(0.125)),
+        segment("n", "x:C_gnd:y", Farads(0.5)),
+    ];
+    rows[0].sites[0] = Some([1., 2.]);
+    rows[1].sites[0] = Some([3., 4.]);
+    let budget = solve(&rows, 1)?;
+    let mut xml = Vec::new();
+    budget.write_lyrdb("TOP", &mut xml)?;
+    let text = std::str::from_utf8(&xml)?;
+    let values = validate_lyrdb(text);
+    assert!(values[0].starts_with("text: '#1 net=n C_gnd=x:C_gnd:y "));
+    assert_eq!(values[1], "box: (3,4;3,4)");
+    assert!(values[2].starts_with("text: '#2 net=n:C_gnd:x C_gnd=y "));
+    assert_eq!(values[3], "box: (1,2;1,2)");
+    rows.reverse();
+    let reversed = solve(&rows, 4)?;
+    assert_eq!(reversed.lyrdb("TOP")?, text);
+    // A short write partway through a marker must reach the publisher.
+    let mut short = vec![0; xml.len() - 50];
+    assert!(reversed.write_lyrdb("TOP", short.as_mut_slice()).is_err());
+    Ok(())
+}

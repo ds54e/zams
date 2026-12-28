@@ -1,0 +1,27 @@
+*|DSPF 1.3
+*|DELIMITER :
+.SUBCKT sky130_ota out fb
+*|NET a 12f
+*|I (Xfoldl:s Xfoldl s B 0 4 5)
+R_M1_fold a Xfoldl:s 8
+C_M1_fold Xfoldl:s 0 12f
+*|NET hi 39f
+*|S (hi:1 10 5)
+*|I (Xdrive:g Xdrive g B 0 16 6)
+*|I (Rz:p Rz p B 0 12 9)
+R_M2_hi hi hi:1 12
+R_M2_gate hi:1 Xdrive:g 6
+R_M2_zero hi:1 Rz:p 10
+C_M2_hi hi:1 0 30f
+C_M2_cross Xdrive:g Cl:p 9f
+*|NET out 90f
+*|P (out O 0 25 6)
+*|I (Cl:p Cl p B 0 20 6)
+R_M3_load out Cl:p 15
+C_M3_load Cl:p 0 90f
+*|NET fb 24f
+*|P (fb I 0 25 8)
+*|I (Xminus:g Xminus g B 0 2 4)
+R_M2_fb fb Xminus:g 22
+C_M2_fb Xminus:g 0 24f
+.ENDS

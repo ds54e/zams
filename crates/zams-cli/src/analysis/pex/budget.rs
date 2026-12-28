@@ -6,11 +6,15 @@ use crate::{
     outcome::{self, CodedError},
     source_text::SourceText,
 };
-use std::{io::Write, path::Path};
+use std::{
+    fs::File,
+    io::{BufWriter, Write},
+    path::Path,
+};
 use zams_cli::{
     pdk_install::{hex, sha256_bytes, sha256_file},
     pex_budget::{Budget, LinearizedLoop},
-    publish::write_atomic_synced,
+    publish::replace_regular,
 };
 use zams_solve::{pex_s1::Probe, Circuit};
 
@@ -53,6 +57,23 @@ fn linearize(deck: &LoadedDeck, mut circuit: Circuit, name: &str) -> Result<Line
         .operating_point(&mut circuit, 0., None, None)?;
     let (g, c) = circuit.ac_jacobians(0., &bias)?;
     Ok(LinearizedLoop { g, c, probe })
+}
+
+// Keep partial XML off the destination, including on a late invalid label.
+// As for other synced publications, recheck the target just before rename.
+fn publish_markers(path: &Path, budget: &Budget<'_>, cell: &str) -> Result<()> {
+    let parent = path.parent().ok_or("missing marker output directory")?;
+    let stage = crate::Scratch::in_dir(parent)?;
+    let tmp = stage.0.join("markers.lyrdb");
+    let mut out = BufWriter::with_capacity(64 * 1024, File::create_new(&tmp)?);
+    budget.write_lyrdb(cell, &mut out)?;
+    out.flush()?;
+    out.get_ref().sync_all()?;
+    drop(out);
+    replace_regular(&tmp, path)?;
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
+    Ok(())
 }
 
 fn evaluate(mut flags: Flags) -> Result<(String, Check)> {
@@ -104,7 +125,8 @@ fn evaluate(mut flags: Flags) -> Result<(String, Check)> {
             .sweep
             .start
     };
-    let (after, extracted) = build(Some(network.clone())).map_err(|e| stitch(extraction, e))?;
+    let (after, extracted) = build(Some(network)).map_err(|e| stitch(extraction, e))?;
+    drop(cards);
     if let Some(path) = &dest {
         if before.inputs.contains(path) || after.inputs.contains(path) {
             return Err(
@@ -119,7 +141,10 @@ fn evaluate(mut flags: Flags) -> Result<(String, Check)> {
     {
         return Err("PEX budget input changed during elaboration".into());
     }
-    let (cell, segments) = network
+    let (cell, segments) = after
+        .parasitics
+        .as_ref()
+        .ok_or("missing wire provenance")?
         .budget_segments(&SourceText::decode(bytes), &before, &schematic, &extracted)
         .map_err(|e| stitch(extraction, e))?;
     outcome::phase(Exit::Exec);
@@ -149,8 +174,7 @@ fn evaluate(mut flags: Flags) -> Result<(String, Check)> {
     }
     let json = budget.json(&schematic_hash, &extraction_hash, check.exit == Exit::Ok);
     if let Some(path) = dest {
-        let xml = budget.lyrdb(&cell).map_err(outcome::output)?;
-        write_atomic_synced(&path, xml.as_bytes()).map_err(outcome::output)?;
+        publish_markers(&path, &budget, &cell).map_err(outcome::output)?;
         outcome::artifact(&path, &path, true).map_err(outcome::output)?;
     }
     Ok((json, check))
@@ -267,6 +291,217 @@ C2 n 0 1u
                 dir.0.join("loop.lyrdb").display().to_string(),
             ),
         ]))
+    }
+
+    fn check_ota(models: &str) -> Result<()> {
+        const OTA: &str = include_str!("sky130_ota.sp");
+        const RC: &str = include_str!("sky130_ota.dspf");
+        let dir = Scratch::new()?;
+        let mut flags = inputs(&dir, RC)?;
+        fs::write(&flags["--netlist"], OTA)?;
+        fs::write(dir.0.join("sky130.inc"), models)?;
+        flags.insert("--spec".into(), "gain >= 1".into());
+        let mut run = |workers: &str| -> Result<_> {
+            flags.insert("--threads".into(), workers.into());
+            let (doc, check) = evaluate(flags.clone())?;
+            assert_eq!(check.exit, Exit::Ok);
+            let xml = fs::read_to_string(&flags["--lyrdb"])?;
+            fs::remove_file(&flags["--lyrdb"])?;
+            Ok((doc, xml, check.value.unwrap().to_bits()))
+        };
+        let serial = run("1")?;
+        assert_eq!(serial, run("4")?);
+        let (doc, xml, gain_bits) = serial;
+        let root = object(&doc)?;
+        assert_eq!(root.len(), 7);
+        assert_eq!(root["schema_version"], "1");
+        assert_eq!(root["schema"], r#""zams.pex_budget/1""#);
+        assert_eq!(root["status"], r#""PASS""#);
+        for (field, bytes) in [
+            ("schematic_sha256", OTA),
+            ("parasitics_sha256", RC),
+            ("budget_sha256", root["payload"]),
+        ] {
+            assert_eq!(
+                root[field],
+                crate::quoted(&hex(&sha256_bytes(bytes.as_bytes())))
+            );
+        }
+        let payload = object(root["payload"])?;
+        assert_eq!(payload["frequency_hz"].parse::<f64>()?, 1e6);
+        assert_eq!(payload["k_log_mode"], r#""report_only""#);
+        assert_ne!(payload["schematic_gain"], payload["extracted_gain"]);
+        assert_eq!(
+            payload["extracted_gain"].parse::<f64>()?.to_bits(),
+            gain_bits
+        );
+        assert_eq!(array(payload["nets"])?.len(), 4);
+        let rows = array(payload["segments"])?;
+        assert_eq!(rows.len(), 11);
+        assert!(xml.contains("<top-cell>sky130_ota</top-cell>"));
+        assert_eq!(xml.matches("<item>").count(), rows.len());
+        assert!(xml.contains("edge: (16,6;20,6)"));
+        assert!(xml.contains("box: (2,4;2,4)"));
+        let mut labels = xml.lines().filter(|line| line.contains("text: '"));
+        let mut kinds = [0; 3];
+        for (i, row) in rows.iter().enumerate() {
+            let row = object(row)?;
+            let rank = i + 1;
+            assert_eq!(row["rank"], rank.to_string());
+            let field = |key: &str| row[key].trim_matches('"');
+            let (net, kind, id) = (field("net"), field("kind"), field("segment_id"));
+            let label = format!("#{rank} net={net} {kind}={id} layer={}", field("layer"));
+            assert!(labels.next().unwrap().contains(&label));
+            match kind {
+                "R" => kinds[0] += 1,
+                "C_gnd" => kinds[1] += 1,
+                "C_cc" => {
+                    kinds[2] += 1;
+                    assert_eq!((net, field("aggressor_net")), ("hi", "out"));
+                    assert!(row["impact"].parse::<f64>()? > 0.);
+                }
+                _ => panic!("unexpected RC kind {kind}"),
+            }
+        }
+        assert_eq!(kinds, [6, 4, 1]);
+
+        // Even when another pin or port still anchors the net, an omitted
+        // gate or a gate bound to the drain must prevent publication.
+        fs::write(&flags["--lyrdb"], "previous")?;
+        for bad in [
+            RC.replace("*|I (Xfoldl:s Xfoldl s B 0 4 5)\n", ""),
+            RC.replace("*|I (Xdrive:g Xdrive g B 0 16 6)\n", ""),
+            RC.replace("*|I (Xminus:g Xminus g B 0 2 4)\n", ""),
+            RC.replace("Xdrive:g Xdrive g", "Xdrive:g Xdrive d"),
+        ] {
+            fs::write(&flags["--parasitics"], bad)?;
+            let err = evaluate(flags.clone()).unwrap_err();
+            let mut report = outcome::Outcome::default();
+            report.record_error(err.as_ref());
+            assert_eq!(report.exit.code(), std::process::ExitCode::from(3), "{err}");
+            let diagnostic = object(&report.diagnostics[0])?;
+            assert_eq!(diagnostic["code"], r#""STITCH-005""#, "{err}");
+            assert_eq!(diagnostic["severity"], r#""error""#);
+            assert_eq!(fs::read_to_string(&flags["--lyrdb"])?, "previous");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sky130_ota_folded_miller_budget_and_stitch() -> Result<()> {
+        // Match the portable SKY130 OTA model parameters in tests/real_circuits.
+        check_ota(
+            ".model nch nmos level=1 vto=0.48 kp=160u lambda=0.08
+.model pch pmos level=1 vto=-0.5 kp=60u lambda=0.09
+.subckt nf d g s b
+M1 d g s b nch w=2u l=0.15u
+.ends
+.subckt pf d g s b
+M1 d g s b pch w=4u l=0.15u
+.ends
+",
+        )
+    }
+
+    #[test]
+    fn sky130_ota_tt_bsim4_budget_and_stitch() -> Result<()> {
+        let bundle = zams_cli::env_compat::osdi_dir(None)?;
+        let pdk = bundle.join("pdk_models/sky130-models");
+        if !bundle.join("osdi/bsim4_ecl.osdi").is_file() || !pdk.is_dir() {
+            return Ok(());
+        }
+        let models = include_str!("../../../tests/v0300/sky130.inc.in")
+            .replace("@ROOT@", &bundle.to_string_lossy())
+            .replace("@PDK@", &pdk.to_string_lossy());
+        check_ota(&models)
+    }
+
+    // The budget ranks original wires. Cross-check its extracted gain
+    // against a second Tian solve after port-preserving TICER reduction.
+    fn reduced_gain(flags: &Flags, workers: usize) -> Result<(usize, f64)> {
+        use zams_solve::{
+            pex_s1::{tian_solve, WireEdges},
+            stb_adjoint::LoopGain,
+        };
+        let path = Path::new(&flags["--netlist"]);
+        let mut deck = crate::deck::load_single_deck(path, flags, false, Some("stb"))?;
+        let mut rc = deck.parasitics.take().unwrap();
+        let (eliminated, _) = std::sync::Arc::get_mut(&mut rc).unwrap().wire_partition(
+            &deck.builder()?,
+            &[],
+            Some(1e6),
+            workers,
+        )?;
+        assert_eq!(eliminated, 100_000);
+        let map = rc.wires.as_ref().unwrap();
+        assert_eq!(map.records.len(), 200_000);
+        assert!(map.reduction.is_some());
+        deck.parasitics = Some(rc);
+        let point = linearize(&deck, deck.circuit()?, lti::stb_probe(&deck, flags)?)?;
+        let reduced = tian_solve(
+            &point.g,
+            &point.c,
+            std::f64::consts::TAU * 1e6,
+            point.probe,
+            LoopGain::Tian,
+            &WireEdges::default(),
+        )?;
+        Ok((eliminated, reduced.return_ratio.abs()))
+    }
+
+    #[test]
+    #[ignore = "200k extracted elements, run explicitly in release mode"]
+    fn g2_scale_200k_tian_reduction_and_markers() -> Result<()> {
+        let dir = Scratch::new()?;
+        let mut flags = inputs(&dir, "")?;
+        let mut file = BufWriter::new(File::create(&flags["--parasitics"])?);
+        writeln!(file, "*|DSPF 1.3\n*|DELIMITER :")?;
+        // 250 ladders on each probe terminal, each with 200 distinct
+        // physical taps, 200 series resistors and 200 shunt capacitors.
+        for (net, offset) in [("p", 0), ("n", 250)] {
+            writeln!(file, "*|NET {net} 50p\n*|P ({net} B 0 0 {offset})")?;
+            for i in 0..50_000 {
+                let x = i % 200 + 1;
+                let y = offset + i / 200;
+                let prev = if x == 1 {
+                    net.to_owned()
+                } else {
+                    format!("{net}:{i}")
+                };
+                let node = format!("{net}:{}", i + 1);
+                writeln!(file, "*|S ({node} {x} {y})")?;
+                writeln!(file, "R_M2_{net}_{i} {prev} {node} 0.25")?;
+                writeln!(file, "C_M2_{net}_{i} {node} 0 1f")?;
+            }
+        }
+        file.flush()?;
+        drop(file);
+        flags.insert("--spef".into(), String::new());
+        flags.insert("--spec".into(), "gain >= 1".into());
+        let mut run = |workers: usize| -> Result<_> {
+            flags.insert("--threads".into(), workers.to_string());
+            let (eliminated, gain) = reduced_gain(&flags, workers)?;
+            let (mut doc, check) = evaluate(flags.clone())?;
+            assert_eq!(check.exit, Exit::Ok);
+            assert!((gain / check.value.unwrap() - 1.).abs() < 1e-4);
+            assert_eq!(doc.matches(r#""segment_count":100000"#).count(), 2);
+            assert_eq!(doc.matches(r#""kind":"R""#).count(), 100_000);
+            assert_eq!(doc.matches(r#""kind":"C_gnd""#).count(), 100_000);
+            // Hash the standalone CLI record including its line terminator.
+            doc.push('\n');
+            let json_hash = hex(&sha256_bytes(doc.as_bytes()));
+            drop(doc);
+            let xml = fs::read_to_string(&flags["--lyrdb"])?;
+            assert_eq!(xml.matches("<item>").count(), 200_000);
+            assert_eq!(xml.matches("<value>edge:").count(), 100_000);
+            assert_eq!(xml.matches("<value>box:").count(), 100_000);
+            let xml_hash = hex(&sha256_bytes(xml.as_bytes()));
+            println!("{workers}T eliminated={eliminated} json={json_hash} lyrdb={xml_hash}");
+            fs::remove_file(&flags["--lyrdb"])?;
+            Ok((eliminated, gain.to_bits(), json_hash, xml_hash))
+        };
+        assert_eq!(run(1)?, run(4)?);
+        Ok(())
     }
 
     #[test]

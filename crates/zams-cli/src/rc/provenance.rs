@@ -147,13 +147,18 @@ impl WireMap {
         let canonical = Network::canonical_node(&net.aliases);
         let mut owners = vec![None; names.len()];
         let ground = net.names.get("0").copied();
+        let mut previous = None;
         for p in &self.records {
             let (i, j) = p.endpoints;
             if p.net_name.is_empty() {
                 continue;
             }
-            if let Some(&node) = net.names.get(&p.net_name.to_ascii_lowercase()) {
-                owners[node as usize] = Some(p.net_name.clone());
+            // A whole DSPF or SPEF section shares one declared owner.
+            if previous != Some(&p.net_name) {
+                if let Some(&node) = net.names.get(&p.net_name.to_ascii_lowercase()) {
+                    owners[node as usize] = Some(p.net_name.clone());
+                }
+                previous = Some(&p.net_name);
             }
             if p.kind == "R" || [i, j].iter().any(|&v| Some(canonical(v)) == ground) {
                 for v in [i, j] {
@@ -188,7 +193,9 @@ impl WireMap {
                     .entry(display.to_string())
                     .or_insert_with(|| raw.to_owned());
             }
-            p.net_name = display.into_owned();
+            if display != p.net_name {
+                p.net_name = display.into_owned();
+            }
             if p.kind != "R" && Some(a) != ground && Some(b) != ground {
                 p.kind = "C_cc";
                 p.aggressor_first = escape(owner(j), divider).eq_ignore_ascii_case(&p.net_name);
@@ -224,28 +231,30 @@ impl Network {
     }
 
     pub(crate) fn wire_nodes(&self, c: &Circuit) -> Result<Vec<(Node, Node)>> {
+        self.wire_terminals(c).collect()
+    }
+
+    pub(super) fn wire_terminals(
+        &self,
+        c: &Circuit,
+    ) -> impl Iterator<Item = Result<(Node, Node)>> + '_ {
         // Resolve once per distinct node, including parallel branches.
         let nodes: Vec<_> = self
             .circuit_names()
             .into_iter()
             .map(|name| (name, c.node(name)))
             .collect();
-        let node = |i: u32| {
+        let node = move |i: u32| {
             let (name, id) = nodes[i as usize];
             id.ok_or_else(|| format!("unresolved wire terminal {name}"))
         };
-        self.wires
-            .as_ref()
-            .unwrap()
-            .pairs()
-            .map(|(i, j)| {
-                if i == j {
-                    Ok((GROUND, GROUND))
-                } else {
-                    Ok((node(i)?, node(j)?))
-                }
-            })
-            .collect()
+        self.wires.as_ref().unwrap().pairs().map(move |(i, j)| {
+            if i == j {
+                Ok((GROUND, GROUND))
+            } else {
+                Ok((node(i)?, node(j)?))
+            }
+        })
     }
 
     // All host terminals stay on the boundary, even unannotated DSPF

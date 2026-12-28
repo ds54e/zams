@@ -6,11 +6,16 @@ mod lyrdb;
 mod tests;
 
 use crate::{
+    append_json_string,
     json_envelope::v1_header,
     pdk_install::{hex, sha256_bytes},
     quote_json as quote,
 };
-use std::{collections::BTreeMap, f64::consts::TAU, fmt::Write};
+use std::{
+    collections::{BTreeMap, HashMap},
+    f64::consts::TAU,
+    fmt::Write,
+};
 use zams_solve::{
     linear::Matrix,
     pex_adjoint::{PexElement, RcValue},
@@ -53,6 +58,21 @@ impl Segment<'_> {
             RcValue::Ohms(r) => r,
             RcValue::Farads(c) => c,
         }
+    }
+
+    // SPEF row numbers restart for each net and RC section. Frame the
+    // net so delimiters embedded in names cannot collide.
+    fn wire_name(&self, out: &mut String) {
+        out.clear();
+        write!(
+            out,
+            "{}:{}:{}:{}",
+            self.net.len(),
+            self.net,
+            self.kind(),
+            self.id
+        )
+        .unwrap();
     }
 }
 
@@ -104,7 +124,6 @@ impl<'a> Budget<'a> {
         if workers == 0 || segments.is_empty() {
             return Err("PEX budget requires workers and at least one wire".into());
         }
-        let mut records = BTreeMap::new();
         let mut edges = Vec::with_capacity(segments.len());
         for s in segments {
             if s.net.trim().is_empty()
@@ -113,10 +132,8 @@ impl<'a> Budget<'a> {
             {
                 return Err("invalid PEX segment identity or coordinates".into());
             }
-            // SPEF row numbers restart for each net and RC section. Frame
-            // the net so delimiters embedded in names cannot collide.
-            let name = format!("{}:{}:{}:{}", s.net.len(), s.net, s.kind(), s.id);
-            records.insert(name.clone(), s);
+            let mut name = String::with_capacity(s.net.len() + s.id.len() + 16);
+            s.wire_name(&mut name);
             edges.push(WireEdge {
                 element: PexElement {
                     name,
@@ -127,6 +144,23 @@ impl<'a> Budget<'a> {
             });
         }
         let wires = WireEdges::new(edges)?;
+        // WireEdges validates unique names and sorts by terminal pair and
+        // name. Borrow its keys just long enough to recover that permutation.
+        // Only a vector of references survives into factorization.
+        let ordered = {
+            let indices: HashMap<_, _> = wires
+                .iter()
+                .enumerate()
+                .map(|(i, w)| (w.element.name.as_str(), i))
+                .collect();
+            let mut ordered = vec![&segments[0]; segments.len()];
+            let mut name = String::new();
+            for s in segments {
+                s.wire_name(&mut name);
+                ordered[indices[name.as_str()]] = s;
+            }
+            ordered
+        };
         let solve = |point: &LinearizedLoop, wires: &WireEdges| {
             tian_solve(
                 &point.g,
@@ -149,6 +183,7 @@ impl<'a> Budget<'a> {
                 Ok((job.join().map_err(|_| "schematic solve panicked")??, full?))
             })?
         };
+        drop(wires);
         let schematic_gain = before.return_ratio.abs();
         let extracted_gain = after.return_ratio.abs();
         if !schematic_gain.is_finite() || !extracted_gain.is_finite() {
@@ -157,8 +192,7 @@ impl<'a> Budget<'a> {
 
         let mut nets = BTreeMap::<_, Net>::new();
         let mut ranked = Vec::with_capacity(segments.len());
-        for (wire, dt) in wires.iter().zip(after.derivatives) {
-            let segment = records[&wire.element.name];
+        for (segment, dt) in ordered.into_iter().zip(after.derivatives) {
             let delta = dt * segment.nominal();
             let impact = delta.abs();
             // Count a mirrored coupling once, on its extraction owner.
@@ -210,21 +244,39 @@ impl<'a> Budget<'a> {
     pub fn json(&self, schematic: &[u8; 32], parasitics: &[u8; 32], passed: bool) -> String {
         let k_log = log_ratio(self.extracted_gain, self.schematic_gain)
             .map_or_else(|| "null".into(), |v| format!("{v:?}"));
-        let mut payload = format!(
+        // Reserve the fixed-width digest in the envelope. Hash the payload
+        // in place so even a large report needs just one output buffer.
+        let header = v1_header(
+            Some("zams.pex_budget/1"),
+            if passed { "PASS" } else { "FAIL" },
+        );
+        let mut out = String::with_capacity(320 + 288 * self.segments.len());
+        write!(
+            out,
+            r#"{{{header},"schematic_sha256":"{}","parasitics_sha256":"{}","budget_sha256":""#,
+            hex(schematic),
+            hex(parasitics),
+        )
+        .unwrap();
+        let digest_start = out.len();
+        write!(out, r#"{:064}","payload":"#, 0).unwrap();
+        let payload_start = out.len();
+        write!(
+            out,
             r#"{{"extracted_gain":{:?},"frequency_hz":{:?},"k_log":{k_log},"k_log_mode":"report_only","nets":["#,
             self.extracted_gain, self.frequency_hz,
-        );
+        ).unwrap();
         for (i, (name, net)) in self.nets.iter().enumerate() {
             if i != 0 {
-                payload.push(',');
+                out.push(',');
             }
-            write!(payload,
+            write!(out,
                 r#"{{"c_cc_f":{:?},"c_gnd_f":{:?},"impact":{:?},"net":{},"r_ohm":{:?},"rank":{},"segment_count":{}}}"#,
                 net.c_cc_f, net.c_gnd_f, net.impact, quote(name), net.r_ohm, i + 1, net.count,
             ).unwrap();
         }
         write!(
-            payload,
+            out,
             r#"],"probe":{},"schematic_gain":{:?},"segments":["#,
             quote(self.probe),
             self.schematic_gain
@@ -232,30 +284,47 @@ impl<'a> Budget<'a> {
         .unwrap();
         for (i, row) in self.segments.iter().enumerate() {
             if i != 0 {
-                payload.push(',');
+                out.push(',');
             }
             let s = row.segment;
-            let xy = |point: Option<[f64; 2]>| {
-                point.map_or_else(|| "null".into(), |[x, y]| format!("[{x:?},{y:?}]"))
-            };
-            write!(payload, concat!(
-                r#"{{"aggressor_net":{},"contribution_im":{:?},"contribution_re":{:?},"impact":{:?},"kind":{},"#,
-                r#""layer":{},"net":{},"nominal":{:?},"rank":{},"segment_id":{},"sites":[{},{}]}}"#),
-                s.aggressor.map_or_else(|| "null".into(), quote), row.delta.im, row.delta.re, row.impact,
-                quote(s.kind()), quote(s.layer), quote(s.net), s.nominal(), i + 1, quote(s.id),
-                xy(s.sites[0]), xy(s.sites[1]),
+            out.push_str(r#"{"aggressor_net":"#);
+            if let Some(name) = s.aggressor {
+                append_json_string(&mut out, name);
+            } else {
+                out.push_str("null");
+            }
+            write!(
+                out,
+                r#","contribution_im":{:?},"contribution_re":{:?},"impact":{:?},"kind":"{}","layer":"#,
+                row.delta.im, row.delta.re, row.impact, s.kind(),
             ).unwrap();
+            append_json_string(&mut out, s.layer);
+            out.push_str(r#","net":"#);
+            append_json_string(&mut out, s.net);
+            write!(
+                out,
+                r#","nominal":{:?},"rank":{},"segment_id":"#,
+                s.nominal(),
+                i + 1
+            )
+            .unwrap();
+            append_json_string(&mut out, s.id);
+            out.push_str(r#","sites":["#);
+            for (j, point) in s.sites.iter().enumerate() {
+                if j != 0 {
+                    out.push(',');
+                }
+                match point {
+                    Some([x, y]) => write!(out, "[{x:?},{y:?}]").unwrap(),
+                    None => out.push_str("null"),
+                }
+            }
+            out.push_str("]}");
         }
-        payload.push_str("]}");
-        let header = v1_header(
-            Some("zams.pex_budget/1"),
-            if passed { "PASS" } else { "FAIL" },
-        );
-        format!(
-            r#"{{{header},"schematic_sha256":"{}","parasitics_sha256":"{}","budget_sha256":"{}","payload":{payload}}}"#,
-            hex(schematic),
-            hex(parasitics),
-            hex(&sha256_bytes(payload.as_bytes())),
-        )
+        out.push_str("]}");
+        let digest = hex(&sha256_bytes(&out.as_bytes()[payload_start..]));
+        out.replace_range(digest_start..digest_start + digest.len(), &digest);
+        out.push('}');
+        out
     }
 }
