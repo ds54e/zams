@@ -63,10 +63,11 @@ impl Circuit {
     /// transfer returns an error. Poles alone do not require a driven output.
     /// At zero BJT bias a driven XF check can restore a tiny reverse charge
     /// and its fast pole. Poles-only analysis keeps the deflated spectrum.
+    /// A fast BJT zero can exceed binary64 range even in a single stage.
     /// In cascaded bypassed-emitter stages the determinant product alone
-    /// cannot separate two fast zeros. If both remain unresolved, a driven
-    /// solve can omit them only if the reduced transfer agrees with the
-    /// original XF at all three samples within 1e-6 relative error.
+    /// cannot separate two fast zeros. A driven solve can omit unresolved
+    /// zeros only if the reduced transfer agrees with the original XF at
+    /// all three samples within 1e-6 relative error.
     /// For passive RLC networks a right-half-plane pole beyond roundoff
     /// is a numerical error. Transmission zeros have no such restriction.
     /// Requires lumped G+sC stamps and at most 2048 finite modes per pencil.
@@ -110,7 +111,7 @@ impl Circuit {
             .with_lti(&Backend::Auto, |circuit, bias, matrix| {
                 // Keep pencil errors separate from DC linearization failures.
                 let rows = pencil(&matrix).map(|rows| {
-                    let charges = reverse_charges(circuit, bias, &matrix);
+                    let charges = reverse_charges(circuit, bias, &rows);
                     (rows, charges)
                 });
                 Ok((matrix, rows))
@@ -423,46 +424,37 @@ fn below_xf_precision(value: f64, scale: f64) -> bool {
     value.abs() * XF_RELATIVE_TOLERANCE < f64::EPSILON * scale.abs()
 }
 
-// Merged KCL rows still have distinct voltage columns. Link those columns
-// and the terminals of independent voltage sources (including 0 V probes)
-// in the homogeneous pencil. Keep the pinned-supply exception for currents
-// sensed by other elements.
+// In the homogeneous pencil an independent voltage source imposes Vp = Vn
+// even when an F or H source senses its branch current.
 fn storage_links(circuit: &Circuit) -> BTreeMap<Node, Vec<Node>> {
-    let sources = circuit.startup_voltage_sources().filter_map(|(law, _)| {
-        let (_, _, p, n, _) = circuit.core.linear_branches[law.voltage_term];
-        (!circuit.branch_used_by_other_element(law)).then_some((p, n))
-    });
     let mut links = BTreeMap::<Node, Vec<Node>>::new();
-    for (p, n) in circuit.core.shorts.iter().copied().chain(sources) {
+    for (law, _) in circuit.startup_voltage_sources() {
+        let (_, _, p, n, _) = circuit.core.linear_branches[law.voltage_term];
+        let [p, n] = [p, n].map(|node| circuit.residual_row(node));
         links.entry(p).or_default().push(n);
         links.entry(n).or_default().push(p);
     }
     links
 }
 
-// Sum columns of dQ/dV to find charge leaving the floating network.
-// With forward transit time and Early effect, Vbc controls Qbe. Following
-// rows would cross into the collector load even though the corresponding
-// charge moves only between base and emitter.
+// Only reciprocal storage entries join the island. With TF and VAF, Vbc
+// controls Qbe without storing charge at the collector, which may itself
+// be the next stage's base. Sum the island's charge in every voltage
+// column, including controls outside the island.
 fn floating_base(
-    matrix: &FrozenMatrix,
+    circuit: &Circuit,
+    rows: &[Row],
     links: &BTreeMap<Node, Vec<Node>>,
     base: Node,
     b: Node,
 ) -> bool {
-    let column = |node: Node| {
-        let ptr = &matrix.pattern.col_ptr;
-        (ptr[node.0]..ptr[node.0 + 1]).filter_map(|k| {
-            let value = matrix.capacitance[k];
-            (value != 0.).then_some((Node(matrix.pattern.row_idx[k]), value))
-        })
-    };
-    let Some((_, bb)) = column(b).find(|&(row, _)| row == base) else {
+    let Some(bb) = rows[base.0].c.get(&b.0) else {
         return false;
     };
+    let significant = |entry: &Entry| !below_xf_precision(entry.value, bb.value);
     let mut pending = vec![base];
     let mut seen = BTreeSet::new();
-    let mut pivot = 0.;
+    let mut sums = BTreeMap::<usize, f64>::new();
     while let Some(node) = pending.pop() {
         if node == crate::GROUND {
             return false;
@@ -473,19 +465,27 @@ fn floating_base(
         if let Some(peers) = links.get(&node) {
             pending.extend_from_slice(peers);
         }
-        let mut shunt = 0_f64;
-        for (other, value) in column(node) {
-            if !below_xf_precision(value, bb) {
-                shunt += value;
+        for (&j, entry) in &rows[node.0].c {
+            *sums.entry(j).or_default() += entry.value;
+            let other = circuit.residual_row(Node(j));
+            if other == crate::GROUND || seen.contains(&other) || !significant(entry) {
+                continue;
+            }
+            // Merged KCL rows can still have distinct voltage columns.
+            let reverse = &rows[other.0].c;
+            let reciprocal = if circuit.core.shorts.is_empty() {
+                reverse.get(&node.0).is_some_and(significant)
+            } else {
+                reverse
+                    .iter()
+                    .any(|(&k, v)| significant(v) && circuit.residual_row(Node(k)) == node)
+            };
+            if reciprocal {
                 pending.push(other);
             }
         }
-        pivot += shunt.abs();
-        if !below_xf_precision(pivot, bb) {
-            return false;
-        }
     }
-    true
+    sums.values().all(|&sum| below_xf_precision(sum, bb.value))
 }
 
 struct ReverseCharge {
@@ -495,7 +495,7 @@ struct ReverseCharge {
 
 // Recovering Cbc from (Cbe + Cbc) - Cbe can give the two pencils
 // inconsistent ranks. Use device-local scales so independent caps survive.
-fn reverse_charges(circuit: &Circuit, bias: &[f64], matrix: &FrozenMatrix) -> Vec<ReverseCharge> {
+fn reverse_charges(circuit: &Circuit, bias: &[f64], rows: &[Row]) -> Vec<ReverseCharge> {
     let mut charges = Vec::new();
     let mut links = None;
     for bjt in &circuit.core.bjts {
@@ -523,7 +523,7 @@ fn reverse_charges(circuit: &Circuit, bias: &[f64], matrix: &FrozenMatrix) -> Ve
         let stored = (cbe + cbc) - cbe;
         let links = links.get_or_insert_with(|| storage_links(circuit));
         charges.push(ReverseCharge {
-            floating: floating_base(matrix, links, base, b),
+            floating: floating_base(circuit, rows, links, base, b),
             changes: [
                 (collector, c, -cbc),
                 (collector, b, cbc),

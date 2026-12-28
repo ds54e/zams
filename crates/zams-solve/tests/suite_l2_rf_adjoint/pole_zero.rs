@@ -91,9 +91,13 @@ fn purely_resistive_transfer_has_no_finite_roots() -> Result<()> {
 }
 
 fn diagnostic(circuit: &Circuit, input: Option<XfSource>, output: (Node, Node)) -> String {
-    let serial = circuit
-        .pole_zero_with_workers(input.clone(), output, 1)
-        .unwrap_err();
+    let failure = |workers| {
+        circuit
+            .pole_zero_with_workers(input.clone(), output, workers)
+            .unwrap_err()
+    };
+    let serial = failure(1);
+    assert_eq!(serial, failure(4));
     assert_eq!(serial, circuit.pole_zero(input, output).unwrap_err());
     let zams_solve::api::AmsError::ProtocolViolation(detail) = serial else {
         panic!("unexpected pole-zero error {serial:?}");
@@ -410,6 +414,12 @@ fn common_emitter(supply: f64, stage: &str, model: &str) -> Result<PoleZero> {
     checked(&c, vin(), (c.node("out").unwrap(), GROUND))
 }
 
+fn compare_transfer(pz: &PoleZero, reference: &PoleZero) {
+    compare(&pz.poles, &reference.poles);
+    compare(&pz.zeros, &reference.zeros);
+    assert!((pz.gain.unwrap() / reference.gain.unwrap() - 1.).abs() < 1e-9);
+}
+
 const PARALLEL: &str = "Q1 out b e x\nQ2 out b e x\nQ3 out b e x\nRe e 0 100";
 
 #[test]
@@ -444,10 +454,41 @@ fn reverse_biased_transit_charge_preserves_common_emitter_transfer() -> Result<(
                 assert!(pole.im == 0. && (pole.re / expected - 1.).abs() < 3e-6);
             }
         }
-        compare(&pz.poles, &reference.poles);
-        compare(&pz.zeros, &reference.zeros);
-        assert!((pz.gain.unwrap() / reference.gain.unwrap() - 1.).abs() < 1e-9);
+        compare_transfer(&pz, &reference);
     }
+    Ok(())
+}
+
+#[test]
+fn direct_coupled_collector_does_not_ground_the_next_base() -> Result<()> {
+    // V(mid) controls Qbe1 through TF and VAF, but Q1 stores no charge
+    // at its collector. Only Q2's B-E pair belongs to the floating island.
+    for (first, poles) in [
+        ("Q1 mid b 0 y", 3),
+        ("Q1 mid b e1 y\nRe1 e1 0 1\nCe1 e1 0 1p", 4),
+    ] {
+        let stage = format!(
+            "{first}\nRc1 cc mid 1.3k\nQ2 out mid e x\nRe e 0 1\n\
+             .model y npn(is=1e-15 bf=80 cje=1p tf=10p vaf=50)"
+        );
+        let reference = common_emitter(1.2, &stage, "")?;
+        let pz = common_emitter(1.2, &stage, "tr=1n")?;
+        assert_eq!(pz.poles.len(), poles, "{pz:?}");
+        compare_transfer(&pz, &reference);
+    }
+    Ok(())
+}
+
+#[test]
+fn merged_base_row_keeps_the_reciprocal_emitter_link() -> Result<()> {
+    let stage = "Q1 out b e x\nRe e 0 1";
+    let mut circuit = emitter_circuit(1.2, "Rb in tap 2k", stage, "tr=1n")?;
+    let [tap, b, out] = ["tap", "b", "out"].map(|name| circuit.node(name).unwrap());
+    // The base charge moves to the tap row, but dQe/dVb stays in column b.
+    circuit.close_contact_at_jump(0., tap, b, &circuit.initial(), &Backend::Auto)?;
+    let pz = checked(&circuit, vin(), (out, GROUND))?;
+    let reference = common_emitter(1.2, stage, "")?;
+    compare_transfer(&pz, &reference);
     Ok(())
 }
 
@@ -496,6 +537,25 @@ fn missed_cancellation_retries_after_pencil_error() -> Result<()> {
     assert!(pz.zeros.is_empty());
     compare(&pz.poles, &reference.poles);
     assert!((pz.gain.unwrap() / reference.gain.unwrap() - 1.).abs() < 1e-9);
+    Ok(())
+}
+
+#[test]
+fn failed_deflation_preserves_the_full_pencil_diagnostic() -> Result<()> {
+    // The storage walk sees a floating Q1 and a pinned Q2. The buffers
+    // hold Q1's bias fixed, so both reduced pencils have zero transfer.
+    // Only the full pencil has the out-of-range pole at -1/(Rc Cbc).
+    for (tr, expected) in [("0", "zero transfer"), ("1n", "non-finite pole-zero root")] {
+        let circuit = parse_netlist(&format!(
+            "Vin in 0 1.2\nVcc cc 0 18.5\nRc cc out 1k\nVb vb 0 .7\nVe t 0 0\n\
+             Eb b 0 vb 0 1\nEe e 0 t 0 1\nQ1 out b e x\nQ2 in vb t x\n\
+             .model x npn(is=1e-15 bf=80 cje=1p tr={tr})"
+        ))?;
+        let output = (circuit.node("out").unwrap(), GROUND);
+        assert!(checked_poles(&circuit, output)?.poles.is_empty());
+        let error = diagnostic(&circuit, Some(vin()), output);
+        assert!(error.contains(expected), "{error}");
+    }
     Ok(())
 }
 
@@ -561,11 +621,11 @@ fn zero_volt_probe_preserves_emitter_bypass() -> Result<()> {
     let stage = "Q1 out b e x\nRe e 0 1\nVsense e tap 0\nCe tap 0 1p";
     for supply in [1.2, 5.] {
         let (direct, _) = bypassed_emitter(supply, "Rb in b 2k", "0")?;
-        let sensed = common_emitter(supply, stage, "tr=1n")?;
-        assert_eq!(sensed.zeros.len(), 2);
-        compare(&sensed.poles, &direct.poles);
-        compare(&sensed.zeros, &direct.zeros);
-        assert!((sensed.gain.unwrap() / direct.gain.unwrap() - 1.).abs() < 1e-9);
+        for monitor in ["", "F1 mon 0 Vsense 1\nRm mon 0 1k", "H1 mon 0 Vsense 1"] {
+            let sensed = common_emitter(supply, &format!("{stage}\n{monitor}"), "tr=1n")?;
+            assert_eq!(sensed.zeros.len(), 2, "{monitor}: {sensed:?}");
+            compare_transfer(&sensed, &direct);
+        }
     }
     Ok(())
 }
