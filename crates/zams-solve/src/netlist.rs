@@ -3858,12 +3858,21 @@ mod geometry_tests {
             for (device, model) in [("D1 a 0 dm", "dm d(rs=1)"), ("Q1 a b 0 qm", "qm npn")] {
                 for (key, prefix) in [("area", "area="), ("area", ""), ("m", "m=")] {
                     let text = format!("* geometry\n.model {model}\n{device} {prefix}{value}");
-                    check_error(parse_netlist(&text), key);
-                    // Built-in models only.
-                    check_error(
+                    for result in [
+                        parse_netlist(&text),
+                        // Built-in models only.
                         parse_spice_str(&text, None).and_then(|d| unsafe { d.build_circuit() }),
-                        key,
-                    );
+                    ] {
+                        if device.starts_with('D') && key == "area" && value == "0" {
+                            let c = result.unwrap();
+                            let a = c.node("a").unwrap().0;
+                            let mut x = c.initial();
+                            x[a] = 0.45;
+                            assert_eq!(c.dc_residual(0., &x).unwrap()[a], 0.);
+                        } else {
+                            check_error(result, key);
+                        }
+                    }
                 }
             }
             for key in ["w", "l", "m"] {

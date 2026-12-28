@@ -174,6 +174,15 @@ fn bad_multiplier_in_a_later_sweep_point_emits_no_partial_table() {
 #[test]
 fn invalid_primitive_multipliers_geometry_and_line_values() {
     let b = Bench::new();
+    let check = |card: &str, reason: &str| {
+        if matches!(card, "D1 in out dm AREA=0" | "D1 in 0 dm 0") {
+            // An empty diode is open. Only Ri draws current from Vin.
+            let body = format!("{card}\nVin in 0 1\nRi in 0 1k\nRo out 0 1k\n{MODELS}");
+            assert_eq!(csv(&b, &body, "dc", "i(vin)", "1"), "i(vin)\n-0.001\n");
+        } else {
+            reject(&b, card, reason);
+        }
+    };
     for prefix in [
         "R1 in out 1k m=",
         "C1 in out 2p m=",
@@ -195,11 +204,11 @@ fn invalid_primitive_multipliers_geometry_and_line_values() {
         "T1 in 0 out 0 z0=50 td=",
     ] {
         for value in ["0", "-1", "NaN", "Inf", "1e999"] {
-            reject(&b, &format!("{prefix}{value}"), "");
+            check(&format!("{prefix}{value}"), "");
         }
     }
     for card in ["D1 in 0 dm 0", "J1 in 0 0 jm -1", "Q1 in in 0 bm 0"] {
-        reject(&b, card, "area");
+        check(card, "area");
     }
 }
 
