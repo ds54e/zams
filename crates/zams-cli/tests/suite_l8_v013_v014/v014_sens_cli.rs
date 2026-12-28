@@ -354,6 +354,33 @@ fn check_sensitivities(single: &str, parallel: &str, axes: &[&str], args: &[&str
     }
 }
 
+#[test]
+fn coupled_inductor_sensitivity_uses_the_original_l_and_k_cards() {
+    let circuit = "R1 in p 100\nL2 out 0 2m\nR2 out 0 100";
+    let drive = "V1 in 0 SIN(0 1 10k) AC 1";
+    let copies = four_cards("L1@ p 0 1m\nK1@ L1@ L2 0.4");
+    let parallel = format!("* parallel\n{drive}\n{circuit}\n{copies}");
+    let spice = "L11 p 0 1m m=4\nK11 L11 L2 0.4";
+    let spectre = "simulator lang=spectre\nV1 (in 0) vsource type=sine ampl=1 freq=10k mag=1";
+    for single in [
+        format!("* one winding\n{drive}\n{circuit}\n{spice}"),
+        format!("{spectre}\nsimulator lang=spice\n{circuit}\n{spice}"),
+        format!("{spectre}\nL11 (p 0) inductor l=1m m=4\nsimulator lang=spice\n{circuit}\nK11 L11 L2 0.4"),
+    ] {
+        check_sensitivities(&single, &parallel, &["l1@", "k1@"], &["--start", "10k"]);
+        // A unit sine has normalized positive-frequency coefficient -j/2.
+        let ac = stable_csv("sens", &single, &["--probe", "v(out)", "--start", "10k"]);
+        let hb = stable_csv("hb", &single, &["--sens", "v(out)", "--fund", "10k"]);
+        for axis in ["l11", "k11"] {
+            let d = sensitivity_row(&ac, axis);
+            let h = sensitivity_row(&hb, axis);
+            assert_eq!(h[0], d[0]);
+            assert!((h[3] - 0.5 * d[2]).abs() < 1e-12, "{hb}");
+            assert!((h[4] + 0.5 * d[1]).abs() < 1e-12, "{hb}");
+        }
+    }
+}
+
 fn check_gain_copies(single: &str, parallel: &str, axis: &str) {
     for (command, args, columns) in [
         ("op", &[][..], &["v(out)"][..]),

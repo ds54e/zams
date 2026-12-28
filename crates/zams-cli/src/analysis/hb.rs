@@ -822,6 +822,7 @@ fn analyze(deck: &LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) 
                 .map(|block| differential(block, p, n).abs())
                 .fold(0., f64::max);
             let result = circuit.hb_sensitivities(&periodic, &harmonics, (p, n))?;
+            let result = super::sens::in_card_units(deck, result)?;
             let floor = 64. * f64::EPSILON * reference;
             return sensitivity::report(deck, &label, &harmonics, result, floor, table);
         }

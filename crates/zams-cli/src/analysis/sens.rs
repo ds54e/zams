@@ -186,6 +186,28 @@ fn card_axes(deck: &LoadedDeck) -> impl Fn(&str, f64) -> Option<(f64, f64)> + '_
     }
 }
 
+pub(super) fn in_card_units(
+    deck: &LoadedDeck,
+    mut result: zams_solve::SensitivityTable,
+) -> Result<zams_solve::SensitivityTable> {
+    // The adjoint differentiates the assembled stamp. Pull back the
+    // entire column (including mutual terms) before ranking or export.
+    let card_axis = card_axes(deck);
+    for (i, (name, value)) in result.parameters.iter_mut().enumerate() {
+        if let Some((nominal, scale)) = card_axis(name, *value) {
+            *value = nominal;
+            for point in &mut result.points {
+                let d = point.derivatives[i] * scale;
+                if !d.is_finite() {
+                    return Err(format!("nonfinite sensitivity for {name}").into());
+                }
+                point.derivatives[i] = d;
+            }
+        }
+    }
+    Ok(result)
+}
+
 pub(crate) fn solve(
     deck: &LoadedDeck,
     c: &Circuit,
@@ -193,7 +215,7 @@ pub(crate) fn solve(
     workers: usize,
     ac: bool,
 ) -> Result<zams_solve::SensitivityTable> {
-    let checked = |mut result: zams_solve::SensitivityTable, grid: Option<&[f64]>| {
+    let checked = |result: zams_solve::SensitivityTable, grid: Option<&[f64]>| {
         if result.parameters.is_empty() || result.points.is_empty() {
             return Err("empty sensitivity result".into());
         }
@@ -205,22 +227,7 @@ pub(crate) fn solve(
         {
             return Err("incomplete sensitivity result".into());
         }
-        // The adjoint differentiates the assembled stamp. Pull back the
-        // entire column (including mutual terms) before ranking or export.
-        let card_axis = card_axes(deck);
-        for (i, (name, value)) in result.parameters.iter_mut().enumerate() {
-            if let Some((nominal, scale)) = card_axis(name, *value) {
-                *value = nominal;
-                for point in &mut result.points {
-                    let d = point.derivatives[i] * scale;
-                    if !d.is_finite() {
-                        return Err(format!("nonfinite sensitivity for {name}").into());
-                    }
-                    point.derivatives[i] = d;
-                }
-            }
-        }
-        Ok(result)
+        in_card_units(deck, result)
     };
     if flags.get("--analysis").is_some_and(|a| a == "noise") {
         let grid = lti::prepare_sweep(deck, "noise", flags)?;

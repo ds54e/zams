@@ -535,7 +535,7 @@ pub(crate) fn sample_hierarchy<'a>(
     key: DrawKey<'a>,
     trial: Option<&'a Trial<'a>>,
     inputs: &mut BTreeSet<PathBuf>,
-) -> Result<(Vec<SpiceLine>, Replay<'a>)> {
+) -> Result<(Vec<SpiceLine>, Replay<'a>, SpiceWindings)> {
     let mut root = Block::read(&mut layout.lines.iter(), None)?;
     root.swaps.clone_from(&layout.swaps);
     root.deferred_views = layout.deferred_views.as_deref();
@@ -550,5 +550,9 @@ pub(crate) fn sample_hierarchy<'a>(
     expansion.render(&root, &[], Scope::point(coordinates), &mut out)?;
     expansion.check_statistics()?;
     inputs.append(&mut expansion.inputs);
-    Ok((out, expansion.spectre_hierarchy.unwrap()))
+    let windings = SpiceWindings {
+        multipliers: expansion.winding_multipliers,
+        nominals: expansion.rf.sensitivity_nominals,
+    };
+    Ok((out, expansion.spectre_hierarchy.unwrap(), windings))
 }

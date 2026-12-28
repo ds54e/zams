@@ -294,6 +294,8 @@ pub(super) fn nominal_temperature(line: &Line) -> Result<Option<String>> {
     super::temperature_option(args, "tnom")
 }
 
+pub(super) type Expanded = (Vec<Line>, front::SpiceWindings);
+
 pub(crate) struct Layout {
     pub(crate) conditional: bool,
     pub(super) hierarchy: Hierarchy,
@@ -746,12 +748,12 @@ impl Layout {
             )?,
             _ => None,
         };
-        let lines = match selected {
-            Some(lines) => lines,
+        let expanded = match selected {
+            Some(expanded) => expanded,
             None => self.expand(coordinates, key, trial, inputs)?,
         };
         Template::compile_lines(
-            &lines,
+            expanded,
             inputs,
             self.hierarchy.campaign.clone(),
             &self.directory,
@@ -767,7 +769,7 @@ impl Layout {
         key: DrawKey,
         trial: Option<&Trial>,
         inputs: &mut BTreeSet<PathBuf>,
-    ) -> Result<Vec<Line>> {
+    ) -> Result<Expanded> {
         let bound = !coordinates.is_empty();
         let temperature = coordinates.get("temp").copied();
         // Let the native solver apply each source bias as a singleton step.
@@ -800,7 +802,7 @@ impl Layout {
             };
             coordinates.insert(operand.clone(), value);
         }
-        let (expanded, replay) =
+        let (expanded, replay, windings) =
             front::sample_hierarchy(&self.hierarchy, coordinates, key, trial, inputs)?;
         if let Some(t) = temperature {
             lines.push(Line {
@@ -912,7 +914,7 @@ impl Layout {
             super::parameters::validate(&declarations)?;
         }
         super::input::inline_cells(&mut lines)?;
-        Ok(lines)
+        Ok((lines, windings))
     }
 }
 
@@ -946,7 +948,7 @@ b (y) cell offset=offset m=4";
             let mut opposite = false;
             for run in 0..16 {
                 let trial = Trial::new(&stats, mode);
-                let expanded = trial.replay(|| {
+                let (expanded, _) = trial.replay(|| {
                     layout.expand(
                         BTreeMap::new(),
                         DrawKey::new(42, run),
@@ -991,7 +993,7 @@ simulator lang=spice
         let lines =
             super::super::input::read(src, Path::new("case.scs"), dir, &mut BTreeSet::new())?.lines;
         let layout = Layout::new(&lines, dir, true, &Default::default())?;
-        let swept = layout.expand(
+        let (swept, _) = layout.expand(
             BTreeMap::from([("temp".into(), 85.), ("temper".into(), 85.)]),
             Default::default(),
             None,
@@ -1007,7 +1009,7 @@ simulator lang=spice
                 ".options tnom = 45 reltol = 1e-4",
             ]
         );
-        let fixed = layout.expand(
+        let (fixed, _) = layout.expand(
             BTreeMap::new(),
             Default::default(),
             None,
@@ -1062,7 +1064,7 @@ dut (out) stage";
         let lines =
             super::super::input::read(src, Path::new("test.scs"), dir, &mut BTreeSet::new())?.lines;
         let layout = Layout::new(&lines, dir, true, &Default::default())?;
-        let expanded = layout.expand(
+        let (expanded, _) = layout.expand(
             BTreeMap::new(),
             Default::default(),
             None,

@@ -863,6 +863,7 @@ pub struct Template {
     pub(super) four: Vec<(String, SourceLine)>,
     pub(super) measurements: Vec<(String, SourceLine, crate::expr::NumberParser)>,
     pub(super) spice_devices: Option<sampling::Hierarchy>,
+    pub(super) windings: crate::front::SpiceWindings,
     pub(super) startup: crate::front::Startup,
     sp: Option<SpAnalysis>,
     dc_grids: Vec<DcGrid>,
@@ -1482,8 +1483,9 @@ impl Template {
         if !guarded {
             input::inline_cells(&mut lines)?;
         }
+        let mut windings = Default::default();
         if conditional {
-            lines = sampling.as_ref().unwrap().expand(
+            (lines, windings) = sampling.as_ref().unwrap().expand(
                 BTreeMap::new(),
                 Default::default(),
                 None,
@@ -1504,7 +1506,7 @@ impl Template {
             changed = true;
         }
         let mut template = Self::compile_lines(
-            &lines,
+            (lines, windings),
             &mut cards.inputs,
             cards.preloaded.campaign.clone(),
             dir,
@@ -1535,7 +1537,7 @@ impl Template {
     }
 
     fn compile_lines(
-        lines: &[input::Line],
+        (lines, windings): sampling::Expanded,
         inputs: &mut BTreeSet<PathBuf>,
         campaign: Option<std::sync::Arc<crate::cards::CampaignSources>>,
         dir: &Path,
@@ -1543,6 +1545,7 @@ impl Template {
         rows: bool,
         use_waveform: bool,
     ) -> Result<Self> {
+        let lines = lines.as_slice();
         fanout::check(lines)?;
         let mut changed = false;
         let mut declarations = front::Declarations::new(lines)?;
@@ -1897,6 +1900,7 @@ impl Template {
             four,
             info: declarations.info,
             startup: declarations.startup,
+            windings,
             spice_devices: if spice_devices.is_empty() {
                 None
             } else {

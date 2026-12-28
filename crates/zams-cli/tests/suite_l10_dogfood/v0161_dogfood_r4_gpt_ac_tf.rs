@@ -377,6 +377,114 @@ fn coupled_inductor_m_scales_only_self_inductance() {
 }
 
 #[test]
+fn issue_1494_mixed_coupled_inductor_matches_parallel_windings() {
+    let mixed = "simulator lang=spectre
+V1 (a 0) vsource dc=0 mag=1
+simulator lang=spice
+R1 a c 100
+L1 c 0 1m m=4
+L2 b 0 2m
+K1 L1 L2 0.4
+R2 b 0 100
+";
+    let parallel = include_str!("../../../../tests/fixtures/issues/0870/four.sp");
+    let c = Case::new(parallel);
+    let stable = |args: &[&str]| {
+        let run = |threads| c.success(&[args, &["--threads", threads]].concat());
+        let serial = run("1");
+        assert_eq!(serial, run("4"));
+        numeric_rows(&serial)
+    };
+    let ac = |file| ["ac", "--netlist", file, "--probe", "v(b)", "--start", "10k"];
+    c.write("dut.scs", mixed);
+    let actual = stable(&ac("dut.scs"));
+    let reference = stable(&ac("dut.sp"));
+    for i in [1, 2] {
+        close(actual[0][i], reference[0][i], 1e-14);
+    }
+
+    // Rebind the multiplier at each sweep point, including a return to unity.
+    let sweep = mixed
+        .replace("V1 (", "parameters copies=1\nV1 (")
+        .replace("m=4", "m={copies}");
+    c.write(
+        "dut.scs",
+        &format!("{sweep}.step param copies list 1 4 2 1\n"),
+    );
+    let rows = stable(&ac("dut.scs"));
+    assert_eq!(rows[0], rows[3]);
+    assert_eq!(rows[1][1..], actual[0]);
+
+    c.write("dut.scs", &mixed.replace("0.4", "0.6"));
+    let invalid = c.run(&ac("dut.scs"));
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("indefinite"));
+
+    let pulse = mixed.replace(
+        "dc=0 mag=1",
+        "type=pulse val0=0 val1=1 delay=0 rise=1u fall=1u width=50u period=100u",
+    );
+    c.write("dut.scs", &format!("{pulse}.tran 0.1u 20u\n"));
+    let tran = stable(&["sim", "--netlist", "dut.scs", "--probe", "v(b)"]);
+    let pulse_copies = parallel
+        .replace("0 ac 1", "PULSE(0 1 0 1u 1u 50u 100u)")
+        .replace(".ac lin 3 10k 30k\n.print ac v(b)", ".tran 0.1u 20u");
+    c.write("dut.sp", &pulse_copies);
+    let copies = stable(&["sim", "--netlist", "dut.sp", "--probe", "v(b)"]);
+    assert_eq!(tran.len(), 200);
+    assert_eq!(copies.len(), tran.len());
+    for (row, reference) in tran.iter().zip(copies) {
+        close(row[1], reference[1], 2e-4);
+    }
+}
+
+#[test]
+fn coupled_inductor_local_and_inherited_copies_share_only_whole_pairs() {
+    // Two independent pairs, each with two primaries coupled to its secondary.
+    let explicit = "L1a c 0 1m
+L1b c 0 1m
+L1c c 0 1m
+L1d c 0 1m
+L2a b 0 2m
+L2b b 0 2m
+K1a L1a L2a 0.4
+K1b L1b L2a 0.4
+K1c L1c L2b 0.4
+K1d L1d L2b 0.4";
+    let spice = "* pairs\nV1 a 0 0 ac 1";
+    let mixed = "simulator lang=spectre\nV1 (a 0) vsource dc=0 mag=1\nsimulator lang=spice";
+    let c = Case::new("");
+    let response = |source: &str, coils: &str| {
+        let file = if source == spice { "dut.sp" } else { "dut.scs" };
+        c.write(
+            file,
+            &format!("{source}\nR1 a c 100\n{coils}\nR2 b 0 100\n"),
+        );
+        numeric_rows(&c.success(&["ac", "--netlist", file, "--probe", "v(b)", "--start", "10k"]))
+    };
+    // A fractional primary multiplier still applies within each copy.
+    let fractional = response(spice, "L1 c 0 500u m=0.5\nL2 b 0 1m\nK1 L1 L2 0.4");
+    let reference = response(spice, explicit);
+    for source in [spice, mixed] {
+        let pair = ".subckt pair p s copies=2\nK1 L2 L1 0.4\nL1 p 0 1m m={copies}\nL2 s 0 2m\n.ends\nX1 c b pair m=2";
+        let half = response(source, &pair.replace("copies=2", "copies=0.5"));
+        for i in [1, 2] {
+            close(half[0][i], fractional[0][i], 1e-14);
+        }
+        for coils in [
+            "L1 c 0 1m m=4\nL2 b 0 2m m=2\nK1 L1 L2 0.4",
+            pair,
+            ".subckt coil p\nL1 p 0 1m\n.ends\nX1 c coil m=4\nL2 b 0 2m m=2\nK1 X1.L1 L2 0.4",
+        ] {
+            let actual = response(source, coils);
+            for i in [1, 2] {
+                close(actual[0][i], reference[0][i], 1e-14);
+            }
+        }
+    }
+}
+
+#[test]
 fn ac_phase_span_uses_the_same_branch_as_average() {
     for rotation in [179., -1.] {
         let c = Case::new(&format!(

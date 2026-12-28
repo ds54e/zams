@@ -4395,6 +4395,9 @@ impl<'a> Template<'a> {
             include_cache: IncludeCache::for_cards(self.cards),
             ..Default::default()
         };
+        // Driven HB can also request derivatives in the original card units.
+        let need_nominals = self.cards.requests_sensitivity()
+            || (self.cards.analysis.as_deref() == Some("hb") && !self.cards.hb_spectrum);
         let (mut deck, check_waveforms) = match &self.body {
             Body::Alter { .. } => unreachable!(),
             Body::Spectre(template) => {
@@ -4418,6 +4421,13 @@ impl<'a> Template<'a> {
                     });
                 }
                 data.startup = template.startup.clone();
+                data.winding_multipliers
+                    .clone_from(&template.windings.multipliers);
+                if need_nominals {
+                    data.rf
+                        .sensitivity_nominals
+                        .clone_from(&template.windings.nominals);
+                }
                 if let Some(hierarchy) = &template.spice_devices {
                     data.bind_spice_devices(hierarchy, &deck)?;
                 }
@@ -4676,7 +4686,7 @@ impl<'a> Template<'a> {
             }
         };
         resolve_options(&mut deck, self.cards)?;
-        if self.cards.requests_sensitivity() {
+        if need_nominals {
             // Native hierarchy expansion folds M into the stamp. The SPICE
             // expander may already have saved the original card and its
             // temperature factor, which take precedence over this inversion.
@@ -4731,16 +4741,32 @@ impl<'a> Template<'a> {
         // Resolve forward K references only after both windings have been
         // reduced to L/m. Shared copies duplicate the coupled pair. Extra
         // parallel windings on just one side retain their per-copy mutual flux.
-        if !data.winding_multipliers.is_empty() {
+        if !data.coupling_multipliers.is_empty() {
+            // The SPICE pass folded local m only. The native reader folds
+            // inherited X copies and any native Spectre inductor's own m.
+            let native: BTreeMap<_, _> = deck
+                .elements()
+                .iter()
+                .filter(|e| e.kind == 'l' && e.multiplier != 1.)
+                .map(|e| (e.name.as_str(), e.multiplier))
+                .collect();
             for (device, origin) in &mut data.extra {
                 let Extra::Mutual(name, a, b, k) = device else {
                     continue;
                 };
-                let m = &data.winding_multipliers;
-                let scale = match (m.get(a), m.get(b)) {
-                    (Some(&x), Some(&y)) => x.max(y).sqrt() / x.min(y).sqrt(),
-                    (Some(&x), None) | (None, Some(&x)) => x.sqrt(),
-                    (None, None) => continue,
+                // Copies of the K card's enclosing cell already divide both
+                // self terms and M. Compare only copies within that cell.
+                let shared = data.coupling_multipliers[name];
+                let copies = |id: &str| {
+                    let local = data.winding_multipliers.get(id).copied().unwrap_or(1.);
+                    let inherited = native.get(id).copied().unwrap_or(1.) / shared;
+                    local * inherited
+                };
+                let (x, y) = (copies(a), copies(b));
+                let scale = match (x, y) {
+                    (1., 1.) => continue,
+                    (x, 1.) | (1., x) => x.sqrt(),
+                    _ => x.max(y).sqrt() / x.min(y).sqrt(),
                 };
                 let effective = *k * scale;
                 if !effective.is_finite() || (effective == 0. && *k != 0.) {
@@ -4750,10 +4776,17 @@ impl<'a> Template<'a> {
                     )
                     .into());
                 }
-                if m.contains_key(a) != m.contains_key(b) {
+                if x == 1. || y == 1. {
                     warn_option_once(self.cards, located_at(origin.as_ref(), format!(
                         "{name}: m= on one winding divides its self inductance and leaves the mutual inductance unchanged"
                     )));
+                }
+                // The solver differentiates the effective coefficient. Report
+                // the derivative with respect to the original K card instead.
+                if scale != 1. {
+                    data.rf
+                        .sensitivity_nominals
+                        .insert(name.clone(), (*k, scale));
                 }
                 *k = effective;
             }
@@ -9304,6 +9337,14 @@ fn group_values_with<'a>(
 
 type InspectBlock<'a> = dyn FnMut(Block<'_>) + 'a;
 
+// A mixed deck binds scalar SPICE inductors before it resolves K cards.
+// Keep the per-instance data that cannot be recovered from the emitted L/m.
+#[derive(Default)]
+pub(crate) struct SpiceWindings {
+    multipliers: Env,
+    nominals: BTreeMap<String, (f64, f64)>,
+}
+
 #[derive(Default)]
 struct Expansion<'a> {
     inspect: Option<&'a mut InspectBlock<'a>>,
@@ -9322,6 +9363,7 @@ struct Expansion<'a> {
     scoped_saves: Vec<(String, String)>,
     current_multipliers: Env,
     winding_multipliers: Env,
+    coupling_multipliers: Env,
     tran_noise: bool,
     initial: initial::Voltages,
     startup: Startup,
@@ -9497,6 +9539,8 @@ impl<'a> Expansion<'a> {
             .append(&mut devices.current_multipliers);
         self.winding_multipliers
             .append(&mut devices.winding_multipliers);
+        self.coupling_multipliers
+            .append(&mut devices.coupling_multipliers);
         Ok(())
     }
 
@@ -12429,7 +12473,10 @@ impl<'a> Expansion<'a> {
                             out.push(l.clone());
                         }
                     }
-                    if !self.reference && scope.multiplier != 1. {
+                    if let Extra::Mutual(name, ..) = &extra {
+                        self.coupling_multipliers
+                            .insert(name.clone(), scope.multiplier);
+                    } else if !self.reference && scope.multiplier != 1. {
                         extra
                             .apply_multiplicity(scope.multiplier)
                             .map_err(|e| located(l, e))?;

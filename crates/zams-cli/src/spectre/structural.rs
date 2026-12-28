@@ -91,7 +91,7 @@ impl Replay {
         key: DrawKey,
         trial: &Trial,
         inputs: &mut BTreeSet<PathBuf>,
-    ) -> Result<Option<Vec<Line>>> {
+    ) -> Result<Option<super::sampling::Expanded>> {
         let mut parameters = coordinates.clone();
         parameters.retain(|k, _| !source_steps.contains(k));
         let select = |defaults, trial: &Trial, inputs: &mut _| -> Result<_> {
