@@ -436,3 +436,147 @@ fn verification_refines_adaptive_steps_below_the_cap() {
         c["uncertainty_s"].number()
     );
 }
+
+fn capture(b: &Bench, data: &str, clock: &str, tick: &str, exit: i32) -> Json {
+    b.put("dut.sv", "module dut(input data,clk); endmodule\n");
+    b.put(
+        "d.sp",
+        &format!("Timing\nVdd vdd 0 1\nVd out 0 {data}\nVc c 0 {clock}\n.tran 1p 1800p\n.end\n"),
+    );
+    let m = r#"{"schema_version":3,"structure":{"settings":{"low_ratio":0.25,"high_ratio":0.75},
+        "ports":{"a2d":[{"port":"clk","node":"c"},{"port":"data","node":"out"}]}},
+        "checks":{"setup_hold":[{"name":"test","data":"data","clock":"clk","setup_ps":50,"hold_ps":0}]}}"#;
+    b.cosim(m, "icarus", &["--tick", tick], exit)
+}
+
+#[test]
+fn setup_hold_first_crossing_from_between_thresholds() {
+    if !installed("iverilog") {
+        return;
+    }
+    let b = Bench::new();
+    let clock = "PWL(0 0 600p 0 620p 1)";
+    for (data, expected) in [
+        ("PWL(0 0.5 500.2p 0.5 700.2p 1)", -35.2),
+        ("PWL(0 0.5 500p 0.5 700p 1)", -35.),
+        ("PWL(0 0.5 500p 0.5 700p 0)", -35.),
+    ] {
+        for tick in ["1ps", "100fs"] {
+            let r = capture(&b, data, clock, tick, 1);
+            ps(&check(&r, "test_physical_setup")["margin"], expected);
+        }
+    }
+}
+
+#[test]
+fn setup_hold_first_clock_from_between_thresholds() {
+    if !installed("iverilog") {
+        return;
+    }
+    let b = Bench::new();
+    for tick in ["1ps", "100fs"] {
+        let r = capture(
+            &b,
+            "PWL(0 0 585p 0 605p 1)",
+            "PWL(0 0.5 515p 0.5 715p 1)",
+            tick,
+            1,
+        );
+        for domain in ["physical", "wire"] {
+            assert_eq!(
+                r["summary"]["timing"].array()[0][domain]["captures"].number(),
+                1.
+            );
+            ps(&check(&r, &format!("test_{domain}_setup"))["margin"], -35.);
+        }
+    }
+}
+
+#[test]
+fn setup_hold_departure_at_capture_uses_previous_arrival() {
+    if !installed("iverilog") {
+        return;
+    }
+    let b = Bench::new();
+    // Arrive high at 540 ps, depart at 1500 ps and reach low at 1540 ps.
+    let data = "PWL(0 0 525p 0 545p 1 1495p 1 1505p 0.5 1535p 0.5 1545p 0)";
+    for (clock, lead) in [
+        ("PWL(0 0 1484.5p 0 1504.5p 1)", 0.5),
+        ("PWL(0 0 1485p 0 1505p 1)", 0.),
+    ] {
+        let r = capture(&b, data, clock, "1ps", 0);
+        ps(&check(&r, "test_physical_setup")["margin"], 910. - lead);
+        ps(&check(&r, "test_physical_hold")["margin"], lead);
+    }
+    // A capture just inside the transition must still wait for 1540 ps.
+    let r = capture(&b, data, "PWL(0 0 1485.5p 0 1505.5p 1)", "1ps", 1);
+    ps(&check(&r, "test_physical_setup")["margin"], -89.5);
+}
+
+fn enable_capture(b: &Bench, stimulus: &str, extra: &[&str], exit: i32) -> Json {
+    b.put(
+        "d.sp",
+        "Timing\nVdd vdd 0 1\nRp pad 0 1k\nVc c 0 PWL(0 0 1500p 0 1502p 1)\n.tran 1p 1800p\n.end\n",
+    );
+    b.put(
+        "dut.sv",
+        &format!(
+            "`timescale 1ps/1fs\nmodule dut(input clk,sense,output wire o,output reg oe);
+            assign o=0; initial begin {stimulus} end endmodule\n"
+        ),
+    );
+    let m = r#"{"schema_version":3,"structure":{"settings":{"low_ratio":0.25,"high_ratio":0.75},
+        "ports":{"a2d":[{"port":"clk","node":"c"}],"io":[{"out":"o","oe":"oe","in":"sense","node":"pad"}]}},
+        "checks":{"setup_hold":[{"name":"test","data":"oe","clock":"clk","setup_ps":50}]}}"#;
+    b.cosim(m, "icarus", extra, exit)
+}
+
+#[test]
+fn setup_hold_waits_for_a_valid_enable() {
+    if !installed("iverilog") {
+        return;
+    }
+    let b = Bench::new();
+    for (change, expected) in [
+        ("oe=1;", -43.),
+        ("oe=1'bx; #30 oe=1;", -73.),
+        ("oe=1'bz; #30 oe=1;", -73.),
+    ] {
+        let stimulus = format!("oe=1; #525 oe=0; #970 {change}");
+        let mut baseline = None;
+        for threads in ["1", "4", "8"] {
+            let r = enable_capture(&b, &stimulus, &["--threads", threads], 1);
+            let margin = &check(&r, "test_wire_setup")["margin"];
+            ps(margin, expected);
+            let bits = margin.number().to_bits();
+            assert_eq!(*baseline.get_or_insert(bits), bits);
+        }
+    }
+}
+
+#[test]
+fn setup_hold_unknown_enable_at_stop_is_inconclusive() {
+    if !installed("iverilog") {
+        return;
+    }
+    let b = Bench::new();
+    let r = enable_capture(&b, "oe=0; #1495 oe=1'bx;", &[], 5);
+    assert_eq!(
+        check(&r, "test_wire_setup")["reason"].string(),
+        "data in transition at stop"
+    );
+}
+
+#[test]
+fn setup_hold_enable_returning_to_the_same_level_survives_resume() {
+    if !installed("iverilog") {
+        return;
+    }
+    let b = Bench::new();
+    let stimulus = "oe=0; #1495 oe=1'bz; #30 oe=0;";
+    let first = enable_capture(&b, stimulus, &["--save-at", "1502", "cut"], 1);
+    let resumed = enable_capture(&b, stimulus, &["--restore", "cut"], 1);
+    for r in [&first, &resumed] {
+        ps(&check(r, "test_wire_setup")["margin"], -73.);
+    }
+}

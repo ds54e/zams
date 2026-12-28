@@ -71,6 +71,13 @@ struct Signal {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum DataState {
+    Stable,
+    Departing,
+    InTransition,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     SetupHold,
     Pulse,
@@ -110,6 +117,7 @@ struct History {
     // Hold starts at the last capture preceding departure. Setup is
     // deferred while the data is between thresholds, until arrival or runt.
     pending: [Option<Row>; 5],
+    // Start of a high phase for non-overlap, or an X/Z interval for wire setup/hold.
     since: [Option<PhysTime>; 2],
     end: PhysTime,
 }
@@ -189,7 +197,7 @@ impl History {
         high: bool,
         near: PhysTime,
         at: PhysTime,
-        transition: bool,
+        data: DataState,
     ) {
         match kind {
             Kind::SetupHold if i == 0 => self.arrive(at, false),
@@ -201,7 +209,7 @@ impl History {
                     clock: at,
                     cycle: self.cycles,
                 };
-                if transition {
+                if data == DataState::InTransition {
                     if let Some(slot) = self.pending.iter_mut().find(|r| r.is_none()) {
                         *slot = Some(row)
                     }
@@ -213,6 +221,11 @@ impl History {
                     self.last[1] = None;
                 } else if let Some(data) = self.last[0] {
                     self.record(0, Row { data, ..row }, kind)
+                }
+                // At the instant of departure the old level still supplies
+                // setup, but the new hold window has zero width.
+                if data == DataState::Departing {
+                    self.depart(at);
                 }
             }
             Kind::Pulse => {
@@ -316,6 +329,7 @@ impl Check {
     pub fn wire(&mut self, tick: SvTick, drives: &[Option<Logic>], senses: &[Logic]) {
         let at = PhysTime::at(tick);
         self.wire.end = at;
+        let mut data = DataState::Stable;
         for (i, s) in self.signals.iter_mut().enumerate() {
             let slot = s.pin.slot;
             let bit = if slot < drives.len() {
@@ -326,18 +340,44 @@ impl Check {
             let high = match bit {
                 Some(Logic::Low) => false,
                 Some(Logic::High) => true,
+                Some(Logic::X | Logic::Z) if self.kind == Kind::SetupHold => {
+                    // Keep the last known bit to distinguish a return to the
+                    // same level from an edge when the wire becomes valid.
+                    let start = *self.wire.since[i].get_or_insert(at);
+                    if i == 0 {
+                        data = s.data_state(at, s.delivered, Some(start));
+                        if data == DataState::Departing {
+                            self.wire.depart(at);
+                        }
+                    }
+                    continue;
+                }
                 _ => continue,
             };
             let previous = s.delivered.replace(high);
             if previous.is_none() && high && self.kind == Kind::NonOverlap {
                 self.wire.since[i] = Some(at);
             }
-            if previous == Some(!high) && s.edge.is_none_or(|e| e == high) {
-                if i == 0 && self.kind == Kind::SetupHold {
-                    self.wire.depart(at)
+            let resolved = self.kind == Kind::SetupHold && self.wire.since[i].take().is_some();
+            if previous == Some(high) {
+                if resolved && i == 0 {
+                    self.wire.arrive(at, true);
                 }
-                self.wire.edge(self.kind, i, high, at, at, false);
+                continue;
             }
+            if previous.is_none() && !resolved {
+                continue;
+            }
+            if s.edge.is_some_and(|e| e != high) {
+                if resolved && i == 0 && previous.is_none() {
+                    self.wire.pending.fill(None);
+                }
+                continue;
+            }
+            if i == 0 && self.kind == Kind::SetupHold && !resolved {
+                self.wire.depart(at)
+            }
+            self.wire.edge(self.kind, i, high, at, at, data);
         }
     }
 
@@ -402,7 +442,9 @@ impl Check {
                     },
                 );
             }
-            if s.level.is_none() && !self.pending.iter().any(|e| e.1 == i) {
+            // Only seed the initial sample. A later exact zero belongs to
+            // Crossings, which waits for the outgoing side to confirm the edge.
+            if at == PhysTime(0) && s.level.is_none() && !self.pending.iter().any(|e| e.1 == i) {
                 s.level = if s.pin.residual(values, true) >= 0. {
                     Some(true)
                 } else if s.pin.residual(values, false) <= 0. {
@@ -427,11 +469,8 @@ impl Check {
                 self.signals[pin].sample_peak(v);
             }
 
-            // An initially mid-band pad has no valid level to depart from.
             let data = &self.signals[0];
-            let changing = data.level.is_none()
-                || data.departure.is_some()
-                    && data.edge.is_none_or(|e| Some(e) != data.logical_level());
+            let state = data.data_state(at, data.logical_level(), data.departure);
             let s = &mut self.signals[i];
             let logical = rising ^ matches!(s.pin.transfer, super::map::Transfer::Invert);
             let qualifies = s.edge.is_none_or(|e| e == logical);
@@ -465,16 +504,7 @@ impl Check {
             }
             if qualifies {
                 self.physical
-                    .edge(self.kind, i, logical, near.unwrap_or(at), at, changing);
-                if self.kind == Kind::SetupHold
-                    && i == 1
-                    && changing
-                    && self.signals[0]
-                        .departure
-                        .is_some_and(|t| super::jitter::coincident(t, at))
-                {
-                    self.physical.depart(at);
-                }
+                    .edge(self.kind, i, logical, near.unwrap_or(at), at, state);
             }
         }
         for (_, pin, v) in samples {
@@ -730,6 +760,24 @@ impl Check {
     }
 }
 impl Signal {
+    fn data_state(
+        &self,
+        at: PhysTime,
+        level: Option<bool>,
+        departure: Option<PhysTime>,
+    ) -> DataState {
+        // An initially unresolved signal has no valid level to depart from.
+        let Some(level) = level else {
+            return DataState::InTransition;
+        };
+        match departure {
+            None => DataState::Stable,
+            Some(_) if self.edge == Some(level) => DataState::Stable,
+            Some(t) if super::jitter::coincident(t, at) => DataState::Departing,
+            Some(_) => DataState::InTransition,
+        }
+    }
+
     fn sample_peak(&mut self, v: f64) {
         if self.departure.is_some() {
             self.peak = if self.level == Some(true) {
