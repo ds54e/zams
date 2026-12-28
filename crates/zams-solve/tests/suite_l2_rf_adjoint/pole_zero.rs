@@ -1,8 +1,8 @@
 #[path = "../support/libm.rs"]
 mod libm;
 use zams_solve::{
-    parse_netlist, Circuit, CircuitBuilder, Complex64 as Z, Node, PoleZero, Result, Source,
-    XfSource, GROUND,
+    linear::Backend, parse_netlist, Circuit, CircuitBuilder, Complex64 as Z, Node, PoleZero,
+    Result, Source, XfSource, GROUND,
 };
 
 fn vin() -> XfSource {
@@ -50,16 +50,20 @@ fn checked_transfer(circuit: &Circuit, input: XfSource, output: (Node, Node)) ->
     Ok(parallel)
 }
 
-fn checked(circuit: &Circuit, input: XfSource, output: (Node, Node)) -> Result<PoleZero> {
-    let parallel = checked_transfer(circuit, input, output)?;
+fn checked_poles(circuit: &Circuit, output: (Node, Node)) -> Result<PoleZero> {
     let serial_only = circuit.pole_zero_with_workers(None, output, 1)?;
     let four_only = circuit.pole_zero_with_workers(None, output, 4)?;
     let poles_only = circuit.pole_zero(None, output)?;
     assert_eq!(bits(&serial_only), bits(&four_only));
     assert_eq!(bits(&serial_only), bits(&poles_only));
-    assert_eq!(poles_only.poles, parallel.poles);
     assert!(poles_only.zeros.is_empty() && poles_only.gain.is_none());
     assert!(poles_only.max_relative_error.is_none());
+    Ok(poles_only)
+}
+
+fn checked(circuit: &Circuit, input: XfSource, output: (Node, Node)) -> Result<PoleZero> {
+    let parallel = checked_transfer(circuit, input, output)?;
+    assert_eq!(checked_poles(circuit, output)?.poles, parallel.poles);
     Ok(parallel)
 }
 
@@ -392,30 +396,35 @@ fn independent_tiny_capacitor_is_a_finite_mode() -> Result<()> {
     )
 }
 
-fn common_emitter(supply: f64, stage: &str, model: &str) -> Result<PoleZero> {
+fn emitter_circuit(supply: f64, input: &str, stage: &str, model: &str) -> Result<Circuit> {
     let kind = if supply < 0. { "pnp" } else { "npn" };
     let bias = 0.7_f64.copysign(supply);
-    let c = parse_netlist(&format!(
+    parse_netlist(&format!(
         "Vcc cc 0 {supply}\nRc cc out 1k\nCl out 0 .3p\nVin in 0 DC {bias} AC 1\n\
-         Rb in b 2k\n{stage}\n.model x {kind}(is=1e-15 bf=80 cje=1p {model})"
-    ))?;
+         {input}\n{stage}\n.model x {kind}(is=1e-15 bf=80 cje=1p {model})"
+    ))
+}
+
+fn common_emitter(supply: f64, stage: &str, model: &str) -> Result<PoleZero> {
+    let c = emitter_circuit(supply, "Rb in b 2k", stage, model)?;
     checked(&c, vin(), (c.node("out").unwrap(), GROUND))
 }
+
+const PARALLEL: &str = "Q1 out b e x\nQ2 out b e x\nQ3 out b e x\nRe e 0 100";
 
 #[test]
 fn reverse_biased_transit_charge_preserves_common_emitter_transfer() -> Result<()> {
     let q = "Q1 out b 0 x";
-    // Removing several contributions at the same terminals can leave roundoff.
-    let parallel = "Q1 out b e x\nQ2 out b e x\nQ3 out b e x\nRe e 0 100";
     for (supply, stage, model, tr) in [
         (5., q, "re=1", "1n"),
         (5., q, "re=1 rc=10", "1n"),
         (5., "Q1 out b e x\nRe e 0 100", "", "1n"),
-        (5., parallel, "", "1n"),
+        // Removing several contributions at the same terminals can leave roundoff.
+        (5., PARALLEL, "", "1n"),
         // Cbc changes the rounded base diagonal but loses most of its bits.
         (1.2, q, "re=1", "1n"),
         (-1.2, q, "re=1", "1n"),
-        (1.2, parallel, "", "1n"),
+        (1.2, PARALLEL, "", "1n"),
         (3., q, "re=0.1", "1p"),
         (12., q, "re=10 tf=10p", "1n"),
     ] {
@@ -437,6 +446,37 @@ fn reverse_biased_transit_charge_preserves_common_emitter_transfer() -> Result<(
 }
 
 #[test]
+fn floating_base_emitter_networks_preserve_the_transfer() -> Result<()> {
+    let pair = "Q1 out b e x\nQ2 other ref e x\nVref ref 0 .7\nRe e 0 100\n\
+                Rc2 cc other 1k\nCl2 other 0 .3p";
+    // The buffer forces zero voltage across Ce. Only after applying
+    // this constraint does the emitter float, requiring the XF retry.
+    let buffered = "Q1 out b e x\nRe e 0 1\nCe e x 1p\nEx x 0 e 0 1\nCx x 0 1p";
+    for (supply, stage, model) in [
+        (5., PARALLEL, "re=1"),
+        (5., PARALLEL, "rb=100"),
+        (5., PARALLEL, "re=1 rb=100"),
+        (1.2, PARALLEL, "re=1"),
+        (1.2, PARALLEL, "rb=100"),
+        (5., "Q1 b b 0 x\nQ2 out b 0 x", "re=1"),
+        (5., pair, "rb=100"),
+        (5., buffered, ""),
+    ] {
+        let reference = common_emitter(supply, stage, model)?;
+        let pz = common_emitter(supply, stage, &format!("{model} tr=1n"))?;
+        compare(&pz.poles, &reference.poles);
+        let (fast, slow) = pz.zeros.split_last().unwrap();
+        let (expected, others) = reference.zeros.split_last().unwrap();
+        compare(slow, others);
+        // The fast zero and gain depend on GMIN recovered by subtracting
+        // two transconductances. Allow 1 ppm across the two DC solves.
+        assert!((*fast - *expected).abs() < 1e-6 * expected.abs(), "{pz:?}");
+        assert!((pz.gain.unwrap() / reference.gain.unwrap() - 1.).abs() < 1e-6);
+    }
+    Ok(())
+}
+
+#[test]
 fn zero_bias_preserves_reverse_transit_zero() -> Result<()> {
     // At zero bias Cbc = TR * IS / VT. With x = s TR and u = 1 + GMIN VT / IS,
     // the output null satisfies (x+u)(1+0.001x)+0.001x = 0, neglecting
@@ -446,9 +486,13 @@ fn zero_bias_preserves_reverse_transit_zero() -> Result<()> {
             "{options}\nVcc cc 0 0\nRc cc out 1k\nCl out 0 .3p\nVin in 0 0\n\
              Rb in b 2k\nQ1 out b 0 x\n.model x npn(is=1e-15 bf=80 cje=1p re=1 tr=1n)"
         ))?;
-        // Only a driven transfer has an XF check to trigger the retry.
-        let pz = checked_transfer(&c, vin(), (c.node("out").unwrap(), GROUND))?;
+        let output = (c.node("out").unwrap(), GROUND);
+        let pz = checked_transfer(&c, vin(), output)?;
         assert_eq!(pz.poles.len(), 3);
+        // Only the driven XF check reinstates Cbc and its fast pole.
+        // Both analyses agree on the two slower poles to 1e-9 relative.
+        let poles_only = checked_poles(&c, output)?;
+        compare(&poles_only.poles, &pz.poles[1..]);
         let vt = 300.15 * (1.380649e-23 / 1.602176634e-19);
         let u = 1. + gmin * vt / 1e-15;
         let b: f64 = 1. + 0.001 * (1. + u);
@@ -461,17 +505,65 @@ fn zero_bias_preserves_reverse_transit_zero() -> Result<()> {
     Ok(())
 }
 
+fn bypassed_emitter(supply: f64, input: &str, rail: &str) -> Result<(PoleZero, f64)> {
+    let stage = format!("Q1 out b e x\nRe e 0 1\nCe e {rail} 1p");
+    let c = emitter_circuit(supply, input, &stage, "tr=1n")?;
+    let pz = checked(&c, vin(), (c.node("out").unwrap(), GROUND))?;
+    // At the fast output null Ve/Vb approaches Cbe/(Cbe+Ce).
+    // Read the off-diagonal C,B and B,E entries in C,B,E,S pin order.
+    let q = c.bjt_point(0, &c.dc(0., &Backend::Auto)?)?;
+    let (ce, cbc, cbe) = (1e-12, -q.caps.c[1], -q.caps.c[6]);
+    Ok((pz, q.gm * ce / (cbc * (cbe + ce))))
+}
+
 #[test]
 fn bypassed_emitter_retains_reverse_charge() -> Result<()> {
     // Ce keeps the B' pivot large. Without Cbc the zero near -1/(Re Ce)
     // still passes XF, but the fast right-half-plane zero disappears.
-    for supply in [1.2, 5.] {
-        let pz = common_emitter(supply, "Q1 out b e x\nRe e 0 1\nCe e 0 1p", "tr=1n")?;
+    for (supply, rail) in [(1.2, "0"), (5., "0"), (5., "cc")] {
+        let (pz, fast) = bypassed_emitter(supply, "Rb in b 2k", rail)?;
         assert_eq!(pz.poles.len(), 3);
         assert_eq!(pz.zeros.len(), 2, "{pz:?}");
         compare(&pz.zeros[..1], &[Z::new(-1e12, 0.)]);
-        assert!(pz.zeros[1].re > 1e22 && pz.zeros[1].im == 0., "{pz:?}");
+        assert!(
+            pz.zeros[1].im == 0. && (pz.zeros[1].re / fast - 1.).abs() < 1e-9,
+            "{pz:?}"
+        );
     }
+    Ok(())
+}
+
+#[test]
+fn bypassed_emitter_with_input_coupling_retains_fast_zero() -> Result<()> {
+    // Cin alone adds an origin zero. With Rb across it the zero moves
+    // to -1/(Rb Cin), changing the parity of the nonzero root count.
+    for (input, extra) in [
+        ("Cin in b 1u\nVbias vb 0 .7\nRb vb b 2k", 0.),
+        ("Cin in b 1p\nRb in b 2k", -5e8),
+    ] {
+        let (pz, fast) = bypassed_emitter(5., input, "0")?;
+        compare(&pz.zeros, &[extra, -1e12, fast].map(|z| Z::new(z, 0.)));
+    }
+    Ok(())
+}
+
+#[test]
+fn bypassed_emitter_with_hidden_modes() -> Result<()> {
+    // Hidden LC and RC modes add a conjugate pair and drive det(C)
+    // below the normal range without changing the transfer.
+    let input = "Rb in b 2k\nLh h 0 1u\nCh h 0 1p\nRz z 0 1e190\nCz z 0 1e-200";
+    let (pz, fast) = bypassed_emitter(5., input, "0")?;
+    let z = Z::new(0., 1e9);
+    compare(
+        &pz.zeros,
+        &[
+            z,
+            z.conj(),
+            Z::new(-1e10, 0.),
+            Z::new(-1e12, 0.),
+            Z::new(fast, 0.),
+        ],
+    );
     Ok(())
 }
 

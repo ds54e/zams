@@ -9,7 +9,10 @@ use crate::{
     sparse_lu::{GpLu, SparseLuBackend},
     Result,
 };
-use std::{collections::BTreeMap, f64::consts::TAU};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    f64::consts::TAU,
+};
 
 type Pair = (Node, Node);
 const XF_RELATIVE_TOLERANCE: f64 = 1e-6;
@@ -52,12 +55,19 @@ struct Transfer {
     selector: Vec<Z>,
 }
 
+enum PencilSolution {
+    Valid(PoleZero),
+    XfMismatch { hz: f64, relative: f64 },
+}
+
 impl Circuit {
     /// Linearize at the DC operating point. With a unit XF source, also
     /// extract the zeros of V(output.0) - V(output.1) and verify the transfer.
     /// A constant nonzero transfer has empty pole and zero sets in a circuit
     /// without storage. A singular DC operating point or an identically zero
     /// transfer returns an error. Poles alone do not require a driven output.
+    /// At zero BJT bias a driven XF check can restore a tiny reverse charge
+    /// and its fast pole. Poles-only analysis keeps the deflated spectrum.
     /// For passive RLC networks a right-half-plane pole beyond roundoff
     /// is a numerical error. Transmission zeros have no such restriction.
     /// Requires lumped G+sC stamps and at most 2048 finite modes per pencil.
@@ -100,9 +110,9 @@ impl Circuit {
         let (matrix, rows) = self
             .with_lti(&Backend::Auto, |circuit, bias, matrix| {
                 // Keep pencil errors separate from DC linearization failures.
-                let rows = pencil(&matrix).map(|mut rows| {
-                    let deflated = deflate_reverse_charge(circuit, bias, &mut rows);
-                    (rows, deflated)
+                let rows = pencil(&matrix).map(|rows| {
+                    let charges = reverse_charges(circuit, bias, &rows);
+                    (rows, charges)
                 });
                 Ok((matrix, rows))
             })
@@ -113,14 +123,37 @@ impl Circuit {
                 }
                 cause
             })?;
-        let (rows, deflated) = rows?;
-        let solve = |rows| self.solve_pencils(rows, &matrix, excitation.as_ref(), workers);
-        match solve(rows) {
-            // Even tiny Cbc can set an in-band zero when the junction
-            // conductance is small. Retry both pencils at the same bias.
-            Err(_) if deflated && excitation.is_some() => solve(pencil(&matrix)?),
-            result => result,
+        let (mut rows, charges) = rows?;
+        let mut deflated = false;
+        for charge in charges.iter().filter(|q| q.floating) {
+            charge.remove(&mut rows);
+            deflated = true;
         }
+        let solve = |rows| self.solve_pencils(rows, &matrix, excitation.as_ref(), workers);
+        // Even tiny Cbc can set an in-band zero at low bias. Conversely,
+        // constraints can expose a cancellation missed by the storage test.
+        // Retry both pencils together, keeping the original XF reference.
+        let result = match solve(rows) {
+            Ok(PencilSolution::Valid(pz)) => return Ok(pz),
+            _ if deflated && excitation.is_some() => solve(pencil(&matrix)?),
+            result => result,
+        };
+        let (hz, relative) = match result? {
+            PencilSolution::Valid(pz) => return Ok(pz),
+            PencilSolution::XfMismatch { hz, relative } => (hz, relative),
+        };
+        if charges.iter().any(|q| !q.floating) {
+            let mut rows = pencil(&matrix)?;
+            for charge in charges {
+                charge.remove(&mut rows);
+            }
+            if let Ok(PencilSolution::Valid(pz)) = solve(rows) {
+                return Ok(pz);
+            }
+        }
+        Err(error(format!(
+            "pole-zero XF check failed at {hz} Hz (relative error {relative:e})"
+        )))
     }
 
     fn solve_pencils(
@@ -129,7 +162,7 @@ impl Circuit {
         matrix: &FrozenMatrix,
         excitation: Option<&Transfer>,
         workers: usize,
-    ) -> Result<PoleZero> {
+    ) -> Result<PencilSolution> {
         let bordered = excitation.map(|transfer| {
             // det [G+sC -b; y^T 0] = det(G+sC) y^T (G+sC)^-1 b.
             let n = rows.len();
@@ -213,15 +246,13 @@ impl Circuit {
                 }
                 let relative = (actual - reference).abs() / reference.abs();
                 if !relative.is_finite() || relative > XF_RELATIVE_TOLERANCE {
-                    return Err(error(format!(
-                        "pole-zero XF check failed at {hz} Hz (relative error {relative:e})"
-                    )));
+                    return Ok(PencilSolution::XfMismatch { hz, relative });
                 }
                 worst = worst.max(relative);
             }
             result.max_relative_error = Some(worst);
         }
-        Ok(result)
+        Ok(PencilSolution::Valid(result))
     }
 }
 
@@ -395,13 +426,52 @@ fn below_xf_precision(value: f64, scale: f64) -> bool {
     value.abs() * XF_RELATIVE_TOLERANCE < f64::EPSILON * scale.abs()
 }
 
-// With a floating B-E capacitance, eliminating the emitter recovers Cbc
-// from (Cbe + Cbc) - Cbe. The absolute uncertainty is about eps * Cbe,
-// even if Cbc survived intact in the collector row. A pivot below the
-// required relative accuracy can give the two pencils inconsistent ranks.
-// Use the device's own charge scales so independent capacitors survive.
-fn deflate_reverse_charge(circuit: &Circuit, bias: &[f64], rows: &mut [Row]) -> bool {
-    let mut deflated = false;
+// In a floating capacitor network every node follows B'. Substituting
+// that common voltage eliminates all internal branches, including other
+// emitters on this base and other bases on a shared emitter. Sum the
+// residual shunts without crossing tiny links into the collector load.
+fn floating_base(circuit: &Circuit, rows: &[Row], pinned: &[bool], base: Node, b: Node) -> bool {
+    let Some(bb) = rows[base.0].c.get(&b.0) else {
+        return false;
+    };
+    let mut pending = vec![base];
+    let mut seen = BTreeSet::from([base]);
+    let mut pivot = 0.;
+    while let Some(node) = pending.pop() {
+        if pinned[node.0] || rows[node.0].c.is_empty() {
+            return false;
+        }
+        let mut shunt = 0_f64;
+        for (&j, entry) in &rows[node.0].c {
+            if below_xf_precision(entry.value, bb.value) {
+                continue;
+            }
+            let other = circuit.residual_row(Node(j));
+            if other != crate::GROUND {
+                shunt += entry.value;
+                if seen.insert(other) {
+                    pending.push(other);
+                }
+            }
+        }
+        pivot += shunt.abs();
+        if !below_xf_precision(pivot, bb.value) {
+            return false;
+        }
+    }
+    true
+}
+
+struct ReverseCharge {
+    floating: bool,
+    changes: [(Node, Node, f64); 4],
+}
+
+// Recovering Cbc from (Cbe + Cbc) - Cbe can give the two pencils
+// inconsistent ranks. Use device-local scales so independent caps survive.
+fn reverse_charges(circuit: &Circuit, bias: &[f64], rows: &[Row]) -> Vec<ReverseCharge> {
+    let mut charges = Vec::new();
+    let mut pinned = None;
     for bjt in &circuit.core.bjts {
         let [(b, e), (_, c), _] = bjt.junction_pairs();
         if !bjt.diffusion_terminals().any(|node| node == c) {
@@ -422,30 +492,26 @@ fn deflate_reverse_charge(circuit: &Circuit, bias: &[f64], rows: &mut [Row]) -> 
         if cbc <= 0. || !below_xf_precision(cbc, cbe) {
             continue;
         }
-        // Check the pivot left by eliminating E' in the assembled rows.
-        // An emitter bypass adds to Cee and prevents the cancellation.
-        let (Some(bb), Some(be), Some(eb), Some(ee)) = (
-            rows[base.0].c.get(&b.0),
-            rows[base.0].c.get(&e.0),
-            rows[emitter.0].c.get(&b.0),
-            rows[emitter.0].c.get(&e.0),
-        ) else {
-            continue;
-        };
-        let pivot = (-be.value / ee.value).mul_add(eb.value, bb.value);
-        if !below_xf_precision(pivot, bb.value) {
-            continue;
-        }
         // Remove the same branch before bordering. At B',B' only undo
         // what survived rounding. XF still uses the original frozen matrix.
-        deflated = true;
         let stored = (cbe + cbc) - cbe;
-        for (i, j, delta) in [
-            (collector, c, -cbc),
-            (collector, b, cbc),
-            (base, c, cbc),
-            (base, b, -stored),
-        ] {
+        let pinned = pinned.get_or_insert_with(|| circuit.pinned_supplies(rows.len()));
+        charges.push(ReverseCharge {
+            floating: floating_base(circuit, rows, pinned, base, b),
+            changes: [
+                (collector, c, -cbc),
+                (collector, b, cbc),
+                (base, c, cbc),
+                (base, b, -stored),
+            ],
+        });
+    }
+    charges
+}
+
+impl ReverseCharge {
+    fn remove(&self, rows: &mut [Row]) {
+        for (i, j, delta) in self.changes {
             let storage = &mut rows[i.0].c;
             if let Some(entry) = storage.get_mut(&j.0) {
                 entry.value += delta;
@@ -456,7 +522,6 @@ fn deflate_reverse_charge(circuit: &Circuit, bias: &[f64], rows: &mut [Row]) -> 
             }
         }
     }
-    deflated
 }
 
 // Leading coefficient of det(G+sC), including row and column permutations.
@@ -468,6 +533,14 @@ struct Leading {
 }
 
 impl Leading {
+    fn one() -> Self {
+        Self {
+            sign: 1.,
+            log_abs: 0.,
+            product: Some(1.),
+        }
+    }
+
     fn multiply(&mut self, value: f64) {
         self.sign *= value.signum();
         self.log_abs += value.abs().ln();
@@ -575,11 +648,7 @@ fn deflate(
             .position(|&col| col == j)
             .ok_or_else(singular)
     };
-    let mut lead = Leading {
-        sign: 1.,
-        log_abs: 0.,
-        product: Some(1.),
-    };
+    let mut lead = Leading::one();
     loop {
         while let Some(i) = order.iter().position(|&id| rows[id].c.is_empty()) {
             let mut constraint = std::mem::take(&mut rows[order.remove(i)].g);
@@ -722,15 +791,20 @@ fn spectrum(mut rows: Vec<Row>, workers: usize, kind: Pencil) -> Result<(Vec<Z>,
     if order > 2048 {
         return Err(error("pole-zero dense QR exceeds 2048 finite modes"));
     }
-    // For two zeros, save det(C) while C is triangular. Reversing the
-    // pencil can mix a tiny Cbc into the much larger bypass capacitance.
-    let det_c = match (kind, index.order.as_slice()) {
-        (Pencil::Bordered, &[i, j]) => {
-            let a = rows[i].c[&index.columns[0]].value;
-            let b = rows[j].c[&index.columns[1]].value;
-            (below_xf_precision(a, b) || below_xf_precision(b, a)).then_some(a * b)
+    // Save det(C) while C is triangular. Reversing the pencil can mix
+    // a tiny Cbc into the much larger bypass capacitance.
+    let det_c = if matches!(kind, Pencil::Bordered) && order > 1 {
+        let mut det = Leading::one();
+        let (mut min, mut max) = (f64::INFINITY, 0_f64);
+        for (&i, j) in index.order.iter().zip(&index.columns) {
+            let value = rows[i].c[j].value;
+            min = min.min(value.abs());
+            max = max.max(value.abs());
+            det.multiply(value);
         }
-        _ => None,
+        below_xf_precision(min, max).then_some(det)
+    } else {
+        None
     };
     // Infinity in C+tG corresponds to s=0. Deflate it algebraically too,
     // since QR can split a multiple origin root by O(sqrt(eps) * shift).
@@ -792,12 +866,8 @@ fn spectrum(mut rows: Vec<Row>, workers: usize, kind: Pencil) -> Result<(Vec<Z>,
         .find_map(|s| step_linearize(&g, &c, s, &[]).ok().map(|lu| (s, lu)))
         .ok_or_else(|| error("no regular pole-zero shift"))?;
     let mut inverse = solve_eigenvalues(&lu, &c, workers)?;
-    let product = det_c
-        .filter(|c| c.is_normal())
-        .zip(reverse.product)
-        .map(|(c, g)| reverse.sign * g / c)
-        .filter(|p| p.is_normal());
-    let fast = direct_fast_roots(&g, &c, sigma, &mut inverse, workers, product);
+    let determinants = det_c.map(|det| (det, reverse));
+    let fast = direct_fast_roots(&g, &c, sigma, &mut inverse, workers, determinants);
     for value in &mut inverse {
         if *value == Z::default() {
             return Err(error("invalid pole-zero eigenvalue in shifted inverse"));
@@ -859,6 +929,40 @@ fn direct_roots(g: &Matrix, c: &Matrix, workers: usize) -> Result<Vec<Z>> {
     Ok(roots)
 }
 
+// For m nonzero roots, their product is (-1)^m times the leading
+// coefficient of det(C+tG) divided by det(C). Divide out the known
+// roots, including conjugate pairs, retaining logs for large products.
+fn recover_fast_zero(
+    inverse: &[Z],
+    sigma: f64,
+    missing: usize,
+    (mut det_c, reverse): (Leading, Leading),
+) -> Option<Z> {
+    let m = inverse.len();
+    let mut phase = ONE;
+    for (i, &mu) in inverse.iter().enumerate() {
+        if i != missing {
+            let root = Z::new(sigma, 0.) - ONE / mu;
+            let norm = root.abs();
+            if !norm.is_normal() {
+                return None;
+            }
+            det_c.multiply(norm);
+            phase = phase * Z::new(root.re / norm, root.im / norm);
+        }
+    }
+    if phase.im.abs() > rank_threshold(m) {
+        return None;
+    }
+    let parity = if m.is_multiple_of(2) { 1. } else { -1. };
+    let magnitude = match (reverse.product, det_c.product) {
+        (Some(g), Some(c)) => g / c,
+        _ => (reverse.log_abs - det_c.log_abs).exp(),
+    };
+    let fast = parity * reverse.sign * det_c.sign * phase.re.signum() * magnitude;
+    fast.is_normal().then_some(Z::new(fast, 0.))
+}
+
 // Even balanced QR can lose small eigenvalues of (G + σC)^-1 C to
 // roundoff on the scale of the largest. These are the fastest modes.
 // Once more than half the significand is at risk, also solve -C^-1 G
@@ -869,25 +973,23 @@ fn direct_fast_roots(
     sigma: f64,
     inverse: &mut Vec<Z>,
     workers: usize,
-    pair_product: Option<f64>,
+    determinants: Option<(Leading, Leading)>,
 ) -> Vec<Z> {
     let largest = |values: &[Z]| values.iter().map(|z| z.abs()).fold(0., f64::max);
     let max_inverse = largest(inverse);
-    if !inverse
+    let mut unresolved = inverse
         .iter()
-        .any(|z| z.abs() < f64::EPSILON.sqrt() * max_inverse)
-    {
+        .enumerate()
+        .filter(|(_, z)| z.abs() < f64::EPSILON.sqrt() * max_inverse);
+    let Some((missing, _)) = unresolved.next() else {
         return Vec::new();
-    }
-    // Widely separated real zeros satisfy z1*z2 = det(G)/det(C).
-    // Recover the fast one without factoring the rounded C again.
-    if let (Some(product), [a, b]) = (pair_product, inverse.as_slice()) {
-        let slow = if a.abs() > b.abs() { *a } else { *b };
-        let fast = product / (sigma - 1. / slow.re);
-        if slow.im == 0. && fast.is_normal() {
-            inverse.clear();
-            inverse.push(slow);
-            return vec![Z::new(fast, 0.)];
+    };
+    // One missing zero is real. Avoid factoring the rounded C again.
+    if unresolved.next().is_none() {
+        if let Some(fast) = determinants.and_then(|d| recover_fast_zero(inverse, sigma, missing, d))
+        {
+            inverse.remove(missing);
+            return vec![fast];
         }
     }
     let Ok(mut direct) = direct_roots(g, c, workers) else {
