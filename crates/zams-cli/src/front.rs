@@ -3954,47 +3954,32 @@ impl<'a> Template<'a> {
         instance: Option<(&str, &mut String)>,
     ) -> Result<std::borrow::Cow<'b, [SpiceLine]>> {
         let mut lines = self.render_reference(index, cards, inputs, instance, true)?;
-        // Native decks can bypass expansion. ngspice reads letters in a
-        // positional area (suffixes or exponents after substitution) as a model.
-        let mut model_names = None;
+        // Native decks can bypass expansion. Normalize Q cards on both paths,
+        // including forward BJT declarations when a terminal is ambiguous.
+        let mut bjt_models = None;
         for i in 0..lines.len() {
-            let text = &lines[i].text;
-            let (cmd, args) = split(text);
+            let (cmd, args) = split(&lines[i].text);
             if !cmd.starts_with(['q', 'Q']) {
                 continue;
             }
-            let fields = comma_fields(args).map_err(|e| located(&lines[i], e))?;
-            let [first, rest @ .., model, area] = split_assignments(&fields).0 else {
-                continue;
-            };
-            if area.starts_with(['{', '\''])
-                || (area.bytes().any(|b| b.is_ascii_alphabetic())
-                    && crate::expr::scalar(area).is_ok())
-            {
-                // ngspice needs three or four ungrouped pins before the model.
-                let pins = terminal_fields(first)
-                    .chain(rest.iter().copied())
-                    .collect::<Vec<_>>();
-                // Q c b e s 1e2mod can look like Q c b e model area.
-                // Include forward declarations when disambiguating five operands.
-                if pins.len() == 3 && !first.starts_with('(') {
-                    let names = model_names.get_or_insert_with(|| {
-                        lines
-                            .iter()
-                            .map(|line| split(&line.text))
-                            .filter(|(cmd, _)| cmd.eq_ignore_ascii_case(".model"))
-                            .map(|(_, args)| split(args).0.to_ascii_lowercase())
-                            .collect::<HashSet<_>>()
-                    });
-                    if names.contains(lowercase(area).as_ref()) {
-                        continue;
-                    }
-                }
-                if matches!(pins.len(), 3 | 4) {
-                    let start = area.as_ptr() as usize - text.as_ptr() as usize;
-                    let card = format!("{cmd} {} {model} area={}", pins.join(" "), &text[start..]);
-                    lines.to_mut()[i].text = card;
-                }
+            let card = instance::ngspice_bjt(cmd, args, |name| {
+                let names = bjt_models.get_or_insert_with(|| {
+                    lines
+                        .iter()
+                        .map(|line| split(&line.text))
+                        .filter(|(cmd, _)| cmd.eq_ignore_ascii_case(".model"))
+                        .filter(|(_, args)| {
+                            let kind = model_parts(args).0;
+                            kind.eq_ignore_ascii_case("npn") || kind.eq_ignore_ascii_case("pnp")
+                        })
+                        .map(|(_, args)| split(args).0.to_ascii_lowercase())
+                        .collect::<HashSet<_>>()
+                });
+                names.contains(lowercase(name).as_ref())
+            })
+            .map_err(|e| located(&lines[i], e))?;
+            if let Some(card) = card {
+                lines.to_mut()[i].text = card;
             }
         }
         Ok(lines)
@@ -11591,9 +11576,17 @@ impl<'a> Expansion<'a> {
                     }
                 }
             }
-            let rendered = |text| SpiceLine {
-                text,
-                source: l.source.clone(),
+            // OFF was removed for pin binding and native elaboration. Keep
+            // the start hint on the independent ngspice reference card.
+            let restore_bjt_off = self.ngspice && without_off.is_some();
+            let rendered = |mut text: String| {
+                if restore_bjt_off {
+                    text.push_str(" off");
+                }
+                SpiceLine {
+                    text,
+                    source: l.source.clone(),
+                }
             };
             let grouped = || {
                 scope.group_values(&l.text, key).map_err(|e| {
@@ -12648,7 +12641,7 @@ impl<'a> Expansion<'a> {
                 _ if dialect_expression(a) && a.contains(['{', '\'']) => {
                     out.push(rendered(grouped()?));
                 }
-                _ => out.push(l.clone()),
+                _ => out.push(rendered(l.text.clone())),
             }
         }
         conditions.finish()?;
@@ -12705,6 +12698,13 @@ fn issue_1248_only_ambiguous_bjt_operands_need_model_lookup() -> Result<()> {
         "Q1 c b e s 1e2mod",
         "Q2 (c b e) 1e2mod 500m",
         "Q3 c b e s 1e2mod 2k",
+        "Q4 c b e s tj vbicmod",
+        "Q5 (c b e) s qm",
+        "Q6 c b e s qm",
+        "Q7 c b e s QP a",
+        ".model s D",
+        ".model qp PNP(bf=100)",
+        ".model vbicmod NPN",
         ".MODEL 1E2Mod NPN",
         ".model 500m NPN",
         ".model 2k NPN",
@@ -12719,6 +12719,30 @@ fn issue_1248_only_ambiguous_bjt_operands_need_model_lookup() -> Result<()> {
     assert_eq!(lines[0].text, "Q1 c b e s 1e2mod");
     assert_eq!(lines[1].text, "Q2 c b e 1e2mod area=500m");
     assert_eq!(lines[2].text, "Q3 c b e s 1e2mod area=2k");
+    assert_eq!(lines[3].text, "Q4 c b e s tj vbicmod");
+    assert_eq!(lines[4].text, "Q5 c b e s qm");
+    assert_eq!(lines[5].text, "Q6 c b e s qm");
+    assert_eq!(lines[6].text, "Q7 c b e s QP area=a");
+    Ok(())
+}
+
+#[test]
+fn issue_1248_reference_restores_bjt_off_after_expansion() -> Result<()> {
+    let mut cards = Cards::default();
+    for text in [".param a=2", ".model qm npn", "Q1 c b e qm {a} off m=2"] {
+        cards.lines.push(SpiceLine {
+            text: text.into(),
+            source: None,
+        });
+    }
+    let template = Template::new(&cards, 0)?;
+    let lines = template.reference_lines(0, &cards, &mut BTreeSet::new())?;
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.text == "Q1 c b e qm area=2e0 m = 2 off"),
+        "{lines:?}"
+    );
     Ok(())
 }
 

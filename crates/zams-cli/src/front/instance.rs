@@ -53,6 +53,124 @@ pub(super) fn without_bjt_off(
     }))
 }
 
+// ngspice needs ungrouped terminals even when AREA is already named. Keep
+// the original tail so other assignments (including comma lists) survive.
+pub(super) fn ngspice_bjt(
+    cmd: &str,
+    args: &str,
+    mut is_model: impl FnMut(&str) -> bool,
+) -> Result<Option<String>> {
+    let fields = super::comma_fields(args)?;
+    let (pos, params) = super::split_assignments(&fields);
+    // Count only terminals, model and area. The original suffix retains OFF.
+    let pos = match pos {
+        [rest @ .., flag] if flag.eq_ignore_ascii_case("off") => rest,
+        _ => pos,
+    };
+    let grouped = args.starts_with('(');
+    let terminals;
+    let (pins, operands) = match pos {
+        [group, rest @ ..] if grouped => {
+            terminals = super::terminal_fields(group).collect::<Vec<_>>();
+            if !matches!(terminals.len(), 3 | 4) {
+                return Ok(None);
+            }
+            (terminals.as_slice(), rest)
+        }
+        [_, _, _, _, _] => pos.split_at(3),
+        [_, _, _, _, _, _] => pos.split_at(4),
+        _ => return Ok(None),
+    };
+    let suffix = |field: &str| &args[field.as_ptr().addr() - args.as_ptr().addr()..];
+    let mut needs_name = |model: &str, area: &str| {
+        if super::assignment_keys(params).any(|(_, k)| k.eq_ignore_ascii_case("area")) {
+            return false;
+        }
+        // A substrate or thermal node can follow even a grouped pin list.
+        // An external model may be absent from the reference lines.
+        if super::parameters::identifier(area) {
+            return is_model(model) && !is_model(area);
+        }
+        // A numeric model name can also parse as a scaled literal (1e2mod).
+        area.starts_with(['{', '\'', '('])
+            || (area.bytes().any(|b| b.is_ascii_alphabetic())
+                && crate::expr::scalar(area).is_ok()
+                && (!is_model(area) || ((grouped || pins.len() == 4) && is_model(model))))
+    };
+    Ok(match operands {
+        [model, area] if needs_name(model, area) => Some(format!(
+            "{cmd} {} {model} area={}",
+            pins.join(" "),
+            suffix(area)
+        )),
+        [node, model, area] if grouped && pins.len() == 3 && needs_name(model, area) => {
+            Some(format!(
+                "{cmd} {} {node} {model} area={}",
+                pins.join(" "),
+                suffix(area)
+            ))
+        }
+        [model, ..] if grouped => Some(format!("{cmd} {} {}", pins.join(" "), suffix(model))),
+        _ => None,
+    })
+}
+
+#[test]
+fn ngspice_bjt_preserves_models_after_extra_terminals() -> Result<()> {
+    for (args, declared, expected) in [
+        ("c b e s tj vbicmod", "vbicmod", None),
+        (
+            "(c b e) s tj vbicmod",
+            "vbicmod",
+            Some("Q1 c b e s tj vbicmod"),
+        ),
+        ("(c b e) s qm", "qm", Some("Q1 c b e s qm")),
+        // The model may come from an include outside the reference lines.
+        ("c b e s qm", "", None),
+    ] {
+        let card = ngspice_bjt("Q1", args, |name| name == declared)?;
+        assert_eq!(card.as_deref(), expected, "{args}");
+    }
+    Ok(())
+}
+
+#[test]
+fn ngspice_bjt_names_positional_area_before_off() -> Result<()> {
+    for (args, expected) in [
+        ("c b e qm 1e-2 off", "Q1 c b e qm area=1e-2 off"),
+        ("(c b e) qm 1e-2 off", "Q1 c b e qm area=1e-2 off"),
+        ("c b e qm {a} off", "Q1 c b e qm area={a} off"),
+        ("(c b e) s qm {a} off", "Q1 c b e s qm area={a} off"),
+        ("c b e s qm a OfF m=2", "Q1 c b e s qm area=a OfF m=2"),
+    ] {
+        let card = ngspice_bjt("Q1", args, |name| name == "qm")?;
+        assert_eq!(card.as_deref(), Some(expected), "{args}");
+    }
+    Ok(())
+}
+
+#[test]
+fn ngspice_bjt_keeps_options_after_grouped_terminals() -> Result<()> {
+    for (args, expected) in [
+        ("(c b e) qm off ic=0.6,1", "Q1 c b e qm off ic=0.6,1"),
+        ("(c b e) qm a m=2", "Q1 c b e qm area=a m=2"),
+        ("(c b e) s qm 1e-2", "Q1 c b e s qm area=1e-2"),
+        ("(c b e) s qm 2k", "Q1 c b e s qm area=2k"),
+        (
+            "(c,b,e,s) qm area=1e-2 m=2 temp=30",
+            "Q1 c b e s qm area=1e-2 m=2 temp=30",
+        ),
+        (
+            "(c b e s) qm 1e-3 m=2 dtemp=0",
+            "Q1 c b e s qm area=1e-3 m=2 dtemp=0",
+        ),
+    ] {
+        let card = ngspice_bjt("Q1", args, |name| name == "qm")?;
+        assert_eq!(card.as_deref(), Some(expected));
+    }
+    Ok(())
+}
+
 // Only the leading terminal list uses parentheses as a separator. Preserve
 // grouped positional values (e.g. a BJT area expression) after the model.
 pub(super) fn device_header(args: &str) -> Result<(Vec<String>, OrderedParams)> {

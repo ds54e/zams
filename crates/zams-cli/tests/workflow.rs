@@ -1329,22 +1329,42 @@ Q1 out out 0 qm 2
         f.success(&["sim", "bench.sp"])
     };
     let expected = simulate("qm 2");
+    let unit = simulate("qm");
+    let half = simulate("qm 0.5");
+    let small = simulate("qm 0.01");
     let multiplied = simulate("qm 2 m=2");
     assert_ne!(expected, multiplied);
     for (card, reference) in [
         ("Q1 out out 0 qm area=2", &expected),
+        ("Q1 out out 0 qm area=1", &unit),
+        ("Q1 out out 0 qm area=0.5", &half),
+        ("Q1 out out 0 qm area=1e-2", &small),
+        ("Q1 out out 0 qm area=2 m=1", &expected),
+        ("Q1 out out 0 qm area=2 off dtemp=0", &expected),
+        ("Q1 out out 0 0 qm area=2", &expected),
+        ("Q1 (out,out,0) qm area=2 m=1", &expected),
+        ("Q1 (out out 0 0) qm area=1e-2 m=1", &small),
+        ("Q1 out out 0 qm (1e-2)", &small),
+        ("Q1 out out 0 qm 1e-2 off", &small),
+        ("Q1 (out out 0) qm 1e-2 off", &small),
+        (".param a=1e-2\nQ1 out out 0 qm {a} off", &small),
         ("Q1 out out 0 qm 2e0", &expected),
         ("Q1 out out 0 qm 2E-3k", &expected),
-        ("Q1 out out 0 qm 500m", &simulate("qm 0.5")),
+        ("Q1 out out 0 qm 500m", &half),
         ("Q1 out out 0 qm 2k", &simulate("qm 2000")),
-        (
-            "Q1 out out 0 0 1e2mod\n.model 1E2Mod NPN(bf=100)",
-            &simulate("qm"),
-        ),
+        ("Q1 out out 0 0 1e2mod\n.model 1E2Mod NPN(bf=100)", &unit),
         ("Q1 (out out 0 0) qm 2E+0", &expected),
         (
             ".subckt cell o a=1\nQ1 o o 0 qm area={a}\n.ends\nX1 out cell a=2",
             &expected,
+        ),
+        (
+            ".subckt cell o a=1\nQ1 (o o 0 0) qm area={a} m=1\n.ends\nX1 out cell a=1e-2",
+            &small,
+        ),
+        (
+            ".subckt cell o a=1\nQ1 o o 0 qm a m=1\n.ends\nX1 out cell a=1e-2",
+            &small,
         ),
         (
             ".subckt cell o a=1\nQ1 o o 0 qm {a}\n.ends\nX1 out cell a=2",
@@ -5398,6 +5418,9 @@ Q6 x 0 0 qm area=2 m=1
 Q8 x 0 0 qm area=2 m=2
 Q10 (x 0 0 bulk) qm 2E+0
 Q11 x 0 0 bulk 1e2mod
+Q12 x 0 0 qm area=1e-2
+Q13 (x,0,0,bulk) qm area=1e-3 m=1
+Q14 (x 0 0) qm 2 m=1
 .MODEL 1E2Mod NPN
 .subckt cell o a=1
 Q7 o 0 0 qm area={a}
@@ -5419,6 +5442,9 @@ X1 x cell a=3",
         "q9 o 0 0 qm area=3e0 m=2",
         "q10 x 0 0 bulk qm area=2e+0",
         "q11 x 0 0 bulk 1e2mod",
+        "q12 x 0 0 qm area=1e-2",
+        "q13 x 0 0 bulk qm area=1e-3 m=1",
+        "q14 x 0 0 qm 2 m=1",
     ] {
         assert!(deck.lines().any(|line| line == card), "{deck}");
     }
@@ -5431,6 +5457,10 @@ fn issue_1248_reference_names_positional_bjt_exponents() {
         ("2e0", "area=2e0"),
         ("500m", "area=500m"),
         ("2k", "area=2k"),
+        ("(1e-2)", "area=(1e-2)"),
+        ("1e-2 off", "area=1e-2 off"),
+        ("{a} off", "area={a} off"),
+        ("a m=1", "area=a m=1"),
         ("{a}", "area={a}"),
         ("{a} m=2", "area=2e0 m=2"),
     ] {
