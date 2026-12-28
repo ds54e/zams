@@ -2253,7 +2253,7 @@ pub(crate) fn parse_spice_file(path: impl AsRef<Path>) -> Result<SpiceDeck> {
     checked_deck(deck, true, &cards)
 }
 
-fn binary_flag(x: f64) -> Result<bool> {
+pub(crate) fn binary_flag(x: f64) -> Result<bool> {
     match x {
         0. => Ok(false),
         1. => Ok(true),
@@ -2404,7 +2404,7 @@ fn record_warning(warnings: &std::sync::Mutex<BTreeSet<String>>, warning: String
     }
 }
 
-fn option_bool(value: &str) -> Option<bool> {
+pub(crate) fn option_bool(value: &str) -> Option<bool> {
     match lowercase(value).as_ref() {
         "true" | "on" | "yes" | "1" => Some(true),
         "false" | "off" | "no" | "0" => Some(false),
@@ -2439,7 +2439,7 @@ fn resolve_options(deck: &mut SpiceDeck, cards: &Cards) -> Result<()> {
                 Ok(_) => continue,
                 Err(e) => e.to_string(),
             },
-            "savecurrents" | "trannoise_ticer" => match option_bool(value) {
+            "savecurrents" | "trannoise_ticer" | "portnoise" => match option_bool(value) {
                 Some(enabled) => {
                     *value = enabled.to_string();
                     continue;

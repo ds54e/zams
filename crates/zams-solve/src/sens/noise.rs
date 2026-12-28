@@ -53,7 +53,7 @@ impl Circuit {
                 return Err(error("ambiguous noise parameter name"));
             }
             let dc = factor(&c.jacobians(0., bias)?.0)?;
-            let sources = c.noise_at_bias(bias, None)?;
+            let mut sources = c.noise_at_bias(bias, None)?;
             let expected = c.core.resistors.len()
                 + c.core.diodes.len()
                 + c.mos1_devices()
@@ -62,6 +62,7 @@ impl Circuit {
             if sources.len() != expected {
                 return Err(error("missing noise density derivative for device"));
             }
+            sources.extend(c.port_noise().map(|(_, source)| source));
 
             let points = matrix.parallel_sweep(frequencies, 1, |hz, lu, work| {
                 // h = A^-T e. For P = sum S_i |b_i^T h|², accumulate
@@ -96,6 +97,11 @@ impl Circuit {
                 c.ac_bias_gradient(bias, &x, &h, hz, &mut grad)?;
                 let mut derivatives = vec![Z::default(); parts.labels.len()];
                 let weight = |p, n| difference(&h, (c.residual_row(p), c.residual_row(n))).norm2();
+                for port in &c.core.sens_devices.ports {
+                    let j = index[format!("{}.z0", port.name).as_str()];
+                    derivatives[j].re +=
+                        weight(port.row, GROUND) * crate::device::thermal_noise(port.kelvin, 1.);
+                }
                 // Include changes to the strength of the noise generators
                 // themselves, both direct and through their operating point.
                 let mut diode_weight = Vec::new();

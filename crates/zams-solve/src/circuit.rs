@@ -1255,7 +1255,18 @@ struct RfPort {
     n: Node,
     z0: f64,
     dc: f64,
+    noise_kelvin: f64,
     conductance_index: usize,
+}
+
+/// Reference temperature for RF noise factors and the default port temperature.
+pub const RF_T0_K: f64 = 290.;
+
+fn check_port_temperature(kelvin: f64) -> Result<()> {
+    if !kelvin.is_finite() || kelvin < 0. {
+        return Err(error("RF noisetemp_k must be finite and >= 0 Kelvin"));
+    }
+    Ok(())
 }
 
 impl RfPort {
@@ -2101,8 +2112,23 @@ impl CircuitBuilder {
 
     /// Register a differential power-wave port and return its zero-based sweep index.
     /// The open-circuit DC voltage is V(p) - V(n), and `z0` is real and in ohms.
-    /// Its Norton equivalent loads every analysis. Only DUT elements generate noise.
+    /// Its Norton equivalent loads every analysis. Scalar noise sweeps include
+    /// the 290 K termination. Power-wave covariance includes only DUT noise.
     pub fn rf_port(&mut self, p: Node, n: Node, z0: f64, dc: f64) -> Result<usize> {
+        self.rf_port_at(p, n, z0, dc, RF_T0_K)
+    }
+
+    /// As [Self::rf_port], with a noise temperature in Kelvin. Zero silences
+    /// the termination without changing the impedance or bias.
+    pub fn rf_port_at(
+        &mut self,
+        p: Node,
+        n: Node,
+        z0: f64,
+        dc: f64,
+        noise_kelvin: f64,
+    ) -> Result<usize> {
+        check_port_temperature(noise_kelvin)?;
         if p == n
             || [p, n]
                 .iter()
@@ -2119,12 +2145,22 @@ impl CircuitBuilder {
             n,
             z0,
             dc,
+            noise_kelvin,
             conductance_index: self.linear_branches.len(),
         });
         self.stamp_vccs(p, n, p, n, z0.recip());
         self.current(n, p, Source::Dc(dc / z0));
         Ok(index)
     }
+
+    /// An unselected port terminates the DUT inside the measured reference planes.
+    pub fn rf_termination(&mut self, p: Node, n: Node, z0: f64, kelvin: f64) -> Result<()> {
+        check_port_temperature(kelvin)?;
+        self.record_resistor_temperature(kelvin);
+        self.resistor(p, n, z0);
+        Ok(())
+    }
+
     /// Stamp each public voltage unknown once, excluding private model rows.
     pub fn add_cmin(&mut self, farads: f64) -> usize {
         let mut nodes: Vec<_> = self

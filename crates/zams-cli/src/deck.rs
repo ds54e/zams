@@ -2341,6 +2341,10 @@ impl<'a> DeckPlan<'a> {
         if let Some(grid) = mismatch.bind(&mut deck, &mut rf)? {
             grids.insert("ac".into(), grid);
         }
+        rf.port_noise = deck.options.remove("portnoise").map_or_else(
+            || !self.flags.contains_key("--ngspice-compat"),
+            |value| value == "true",
+        );
         rf.order_ports(self.use_sp_ports)?;
         if self.flags.contains_key("--vswr") {
             let name = self.flags.get("--load-port").ok_or("missing --load-port")?;
@@ -2523,7 +2527,7 @@ impl<'a> DeckPlan<'a> {
                 .or_else(|| noise.as_ref().map(|card| &card.input));
             if let Some(input) = input {
                 let name = loaded.element_name(input)?.to_owned();
-                loaded.rf.port_noise = loaded.rf.drive_port(&name).is_some();
+                loaded.rf.drive_port(&name);
             }
         }
         loaded.base.tf = tf;

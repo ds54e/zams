@@ -44,6 +44,49 @@ fn bit_exact(a: &PortPoint, b: &PortPoint) {
 }
 
 #[test]
+fn rf_port_thermal_noise_is_differential_and_bit_exact_across_workers() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let [p, n] = ["p", "n"].map(|s| b.node(s));
+    b.voltage(n, GROUND, Source::Dc(0.7));
+    b.named_current("drive", n, p, Source::Dc(0.), ONE)?;
+    for bad in [-1., f64::NAN, f64::INFINITY] {
+        assert!(b.rf_port_at(p, n, 50., 0., bad).is_err());
+    }
+    b.rf_port(p, n, 50., 0.)?;
+    b.rf_port_at(p, n, 50., 0., 0.)?;
+    b.capacitor(p, n, 1e-10);
+    let c = b.build()?;
+    let grid: Vec<_> = (1..=83).map(|i| f64::from(i) * 1e7).collect();
+    let sweep = |workers| -> Result<_> {
+        let points = c.ranked_noise_sweep(&grid, (p, n), "drive", 2, workers, &Backend::Auto)?;
+        let mut bits = Vec::new();
+        for (pt, &hz) in points.iter().zip(&grid) {
+            let current = 4. * 1.380649e-23 * 290. / 50.;
+            let expected = current / (0.04_f64.powi(2) + (TAU * hz * 1e-10).powi(2));
+            assert!((pt.point.output_psd / expected - 1.).abs() < 1e-13);
+            assert!((pt.point.input_psd / current - 1.).abs() < 1e-13);
+            assert_eq!(pt.contributors.len(), 1);
+            assert_eq!(pt.contributors[0].0.as_ref(), "port[0]");
+            assert_eq!(pt.contributors[0].1, pt.point.output_psd);
+            bits.extend(
+                [
+                    pt.point.frequency_hz,
+                    pt.point.output_psd,
+                    pt.point.input_psd,
+                ]
+                .map(f64::to_bits),
+            );
+        }
+        assert_eq!(points.len(), grid.len());
+        Ok(bits)
+    };
+    let serial = sweep(1)?;
+    assert_eq!(serial, sweep(4)?);
+    assert_eq!(serial, sweep(8)?);
+    Ok(())
+}
+
+#[test]
 fn differential_thevenin_bias_charge_and_ac_load() -> Result<()> {
     let mut b = CircuitBuilder::new();
     let p = b.node("p");
@@ -175,7 +218,8 @@ fn four_port_scattering_channel_has_correlated_thermal_noise() -> Result<()> {
     let mut ports = Vec::new();
     for (i, z0) in [25., 50., 75., 100.].into_iter().enumerate() {
         let p = b.node(&format!("port{i}"));
-        b.rf_port(p, ret, z0, 0.)?;
+        // The scalar probe below is compared to DUT-only covariance.
+        b.rf_port_at(p, ret, z0, 0., 0.)?;
         ports.push((p, ret, z0));
     }
     b.passive_nport(&ports, model.clone())?;
@@ -390,8 +434,8 @@ fn psp103_ports(count: usize, params: &[(String, f64)]) -> Result<(Circuit, Node
             27.,
         )?;
     }
-    b.rf_port(d, GROUND, 50., 1.)?;
-    b.rf_port(g, GROUND, 75., 1.)?;
+    b.rf_port_at(d, GROUND, 50., 1., 0.)?;
+    b.rf_port_at(g, GROUND, 75., 1., 0.)?;
     b.named_current("test", GROUND, g, Source::Dc(0.), ONE)?;
     Ok((b.build()?, d, g))
 }

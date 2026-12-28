@@ -8729,7 +8729,7 @@ fn issue_1338_port_axes_cover_noise_transient_and_driven_hb() {
             .parse::<f64>()
             .unwrap()
     };
-    // RF reference impedances are noiseless. Only their loading changes the PSD.
+    // Vary both the port's loading and its 290 K noise density.
     let expected = (psd(50.01) - psd(49.99)) / 0.02;
     for noise in [
         output(deck.run("sens", &["--analysis", "noise", "--probe", "v(out)"])),
@@ -14025,7 +14025,9 @@ fn issue_1281_bsim_setup_temperature_matches_global_in_mismatch_and_noise() {
         for local in [
             source.to_owned(),
             source.replace("temp=60 delvto={dv}", "delvto={dv} dtemp=33"),
-            source.replace("temp=60", "dtemp=10 temp=50"),
+            // Explicit BSIM TEMP overrides DTEMP in either order.
+            source.replace("temp=60", "dtemp=10 temp=60"),
+            source.replace("temp=60", "temp=60 dtemp=10"),
         ] {
             assert_eq!(run(&local, mode), reference, "{mode}");
         }

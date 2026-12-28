@@ -10,7 +10,7 @@ use zams_solve::{
 };
 
 const KB: f64 = 1.380649e-23;
-const T0: f64 = 290.;
+const T0: f64 = zams_solve::RF_T0_K;
 type Powers = BTreeMap<(Contributor, i32), f64>;
 
 struct Attribution {

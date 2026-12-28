@@ -1909,7 +1909,11 @@ impl ModalCut {
 
     fn sources(&self, circuit: &Circuit, bias: &[f64]) -> Result<Vec<BiasNoise>> {
         let mut retained = Vec::new();
-        for (i, mut src) in circuit.noise_at_bias(bias, None)?.into_iter().enumerate() {
+        for (i, mut src) in circuit
+            .stationary_noise(bias, None)?
+            .into_iter()
+            .enumerate()
+        {
             match (self.retained(src.p), self.retained(src.n)) {
                 (Some(p), Some(n)) => {
                     src.p = p;
@@ -2976,7 +2980,7 @@ impl Circuit {
         self.with_phase_sweep(backend, |circuit, bias, matrix| {
             let ranking = top_k != 0 || group.is_some();
             let mut labels = Vec::new();
-            let sources = circuit.noise_at_bias(bias, ranking.then_some(&mut labels))?;
+            let sources = circuit.stationary_noise(bias, ranking.then_some(&mut labels))?;
 
             // A scalar total needs no persistent native table or source labels.
             let scalar = frequencies.len() == 1 && !ranking;
@@ -3287,6 +3291,57 @@ impl Circuit {
         }
         // One `f64` density per source per retained frequency sample.
         NoiseStreamPlan::build(n_freqs, sources, std::mem::size_of::<f64>()).ok()
+    }
+
+    // Keep external terminations out of the DUT covariance used by SP and HB.
+    // The Norton and series forms inject current and voltage respectively.
+    pub(super) fn port_noise(
+        &self,
+    ) -> impl Iterator<Item = (Option<&super::sens::SeriesPort>, BiasNoise)> {
+        use crate::device::thermal_noise;
+        let source = |p, n, white| BiasNoise {
+            p: self.residual_row(p),
+            n: self.residual_row(n),
+            white,
+            flicker: PowerLaw::default(),
+        };
+        let norton = self.core.rf_ports.iter().map(move |port| {
+            (
+                None,
+                source(port.p, port.n, thermal_noise(port.noise_kelvin, port.z0)),
+            )
+        });
+        let series = self.core.sens_devices.ports.iter().map(move |port| {
+            (
+                Some(port),
+                source(port.row, GROUND, thermal_noise(port.kelvin, 1.) * port.z0),
+            )
+        });
+        norton.chain(series)
+    }
+
+    pub(super) fn stationary_noise(
+        &self,
+        bias: &[f64],
+        mut labels: Option<&mut Vec<Arc<str>>>,
+    ) -> Result<Vec<BiasNoise>> {
+        let mut sources = self.noise_at_bias(bias, labels.as_deref_mut())?;
+        for (i, (port, source)) in self.port_noise().enumerate() {
+            if source.white == 0. {
+                continue;
+            }
+            if !source.white.is_finite() {
+                return Err(error("non-finite RF port noise density"));
+            }
+            if let Some(labels) = &mut labels {
+                labels.push(port.map_or_else(
+                    || format!("port[{i}]").into(),
+                    |p| Arc::from(p.name.as_str()),
+                ));
+            }
+            sources.push(source);
+        }
+        Ok(sources)
     }
 
     pub(super) fn noise_at_bias(
@@ -5510,7 +5565,8 @@ mod tests {
                 let output = b.node("output");
                 b.named_current("source", GROUND, input, Source::Dc(0.), ONE)?;
                 b.resistor(input, GROUND, z0);
-                b.rf_port(output, GROUND, z0, 0.)?;
+                // The input resistor supplies the reference noise. Silence the load.
+                b.rf_port_at(output, GROUND, z0, 0., 0.)?;
                 if voltage_waves {
                     b.passive_channel(&[input, output], z0, model.clone())?;
                 } else {

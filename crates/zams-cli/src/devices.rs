@@ -1048,6 +1048,7 @@ pub(crate) type BehaviorChecks = Vec<(usize, Arc<AtomicBool>)>;
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum NoiseStamp {
     Resistor(usize),
+    Port(usize),
     Device(usize),
 }
 
@@ -1055,6 +1056,8 @@ impl NoiseStamp {
     pub(crate) fn parse(id: &str) -> Option<Self> {
         if let Some(i) = id.strip_prefix("resistor[") {
             Some(Self::Resistor(i.strip_suffix(']')?.parse().ok()?))
+        } else if let Some(i) = id.strip_prefix("port[") {
+            Some(Self::Port(i.strip_suffix(']')?.parse().ok()?))
         } else {
             let (i, _) = id.strip_prefix("device[")?.split_once("].")?;
             Some(Self::Device(i.parse().ok()?))

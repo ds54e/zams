@@ -14,6 +14,8 @@ pub struct Port {
     pub number: Option<usize>,
     pub z0: f64,
     pub dc: f64,
+    pub noise: Option<bool>,
+    pub noisetemp_k: f64,
     // Voltage-source ports retain their named drive outside SP sweeps.
     pub source_ac: Option<PortDrive>,
 }
@@ -27,6 +29,13 @@ pub struct PortDrive {
 
 impl Port {
     fn check_reference(&self) -> Result<()> {
+        if !self.noisetemp_k.is_finite() || self.noisetemp_k < 0. {
+            return Err(located_at(
+                self.origin.as_ref(),
+                format!("{}: noisetemp_k must be finite and >= 0 Kelvin", self.name),
+            )
+            .into());
+        }
         // The Norton source must retain a nonzero open-circuit bias.
         let current = self.dc / self.z0;
         if !self.z0.is_finite()
@@ -103,7 +112,7 @@ pub struct Deck {
     // Keep mismatch and design stencils in their effective stamp coordinates.
     pub sensitivity_nominals: BTreeMap<String, (f64, f64)>,
     pub ports: Vec<Port>,
-    /// A noise analysis referred to a port includes its physical terminations.
+    /// Deck or dialect default. Explicit instance settings take precedence.
     pub port_noise: bool,
     pub lines: Vec<crate::mtline::Line>,
     /// Replace the second analyzed port with the HB solver's DC-blocked load.
@@ -208,7 +217,16 @@ impl Deck {
                 return Err(invalid(format!("duplicate RF port {}", port.name)).into());
             }
             if let Some(n) = port.number {
-                if !numbers.insert(n) || n == 0 || n > self.ports.len() {
+                if !numbers.insert(n) || n == 0 {
+                    return Err(invalid(format!(
+                        "RF port numbers must be positive and unique ({} has {n})",
+                        port.name
+                    ))
+                    .into());
+                }
+                // Only a scattering matrix needs contiguous indices. Scalar
+                // analyses can have a lone P2 load driven by an ordinary Vin.
+                if use_sp_ports && n > self.ports.len() {
                     return Err(invalid(format!(
                         "RF port numbers must be unique and in 1..={} ({} has {n})",
                         self.ports.len(),
@@ -235,8 +253,8 @@ impl Deck {
         }
         let mut unused = (1..=self.ports.len()).filter(|i| !numbers.contains(i));
         for p in &mut self.ports {
-            // SP drives each port independently of its AC phasor.
-            if use_sp_ports {
+            // Only analyzed ports are replaced by power-wave drives.
+            if use_sp_ports && (selected.is_empty() || selected.contains_key(p.name.as_str())) {
                 p.source_ac = None;
             }
             if p.number.is_none() {
@@ -276,16 +294,28 @@ impl Deck {
             let ac = polar.map_or_else(Default::default, |(mag, phase)| {
                 zams_solve::Complex64::unit_degrees(phase) * mag
             });
-            if self.port_noise && !sensitivity {
-                if let Some(Observer::ResistorNoise(owners)) = &mut observer {
-                    owners.insert(
-                        NoiseStamp::Resistor(builder.resistor_count()),
-                        port.name.clone(),
-                    );
-                }
+            let kelvin = if port.noise.unwrap_or(self.port_noise) {
+                port.noisetemp_k
+            } else {
+                0.
+            };
+            if p == n {
+                return Err(format!("{}: RF port requires distinct terminals", port.name).into());
             }
-            if port.source_ac.is_some() && !sensitivity {
-                // Place the named drive behind the series impedance.
+            if sensitivity {
+                // V(p,n) - Z0 * I = Vs, including the series voltage noise.
+                let row =
+                    builder.named_voltage(&port.name, p, n, zams_solve::Source::Dc(port.dc), ac)?;
+                if let Some(origin) = &port.origin {
+                    builder.record_source_line(row, origin.clone());
+                }
+                builder.record_sens_source(&port.name, polar)?;
+                builder.sens_port_impedance(&port.name, row, port.z0, kelvin)?;
+                continue;
+            }
+            // A named drive sits behind the same thermal impedance, including
+            // when the port terminates an unmeasured arm of the DUT.
+            let (negative, dc) = if port.source_ac.is_some() {
                 let internal = builder.private_node();
                 let branch = builder.named_voltage(
                     &port.name,
@@ -297,44 +327,25 @@ impl Deck {
                 if let Some(origin) = &port.origin {
                     builder.record_source_line(branch, origin.clone());
                 }
-                if self.port_noise {
-                    builder.resistor(p, internal, port.z0);
-                } else {
-                    builder.rf_port(p, internal, port.z0, 0.)?;
-                }
-                continue;
-            }
-            if !self.port_noise && !sensitivity && i < self.analyzed_ports().len() {
-                builder
-                    .rf_port(p, n, port.z0, port.dc)
-                    .map_err(|e| format!("{}: {e}", port.name))?;
-                continue;
-            }
-            if p == n {
-                return Err(format!("{}: RF port requires distinct terminals", port.name).into());
-            }
-            if sensitivity {
-                // V(p,n) - Z0 * I = Vs. The branch form exposes the source
-                // and impedance parameters without adding thermal noise.
-                let row =
-                    builder.named_voltage(&port.name, p, n, zams_solve::Source::Dc(port.dc), ac)?;
-                if let Some(origin) = &port.origin {
-                    builder.record_source_line(row, origin.clone());
-                }
-                let branch = (row, zams_solve::GROUND);
-                builder.add_voltage_control(row, row, zams_solve::GROUND, port.z0)?;
-                builder.record_sens_source(&port.name, polar)?;
-                builder.record_sens_gain(
-                    &format!("{}.z0", port.name),
-                    branch,
-                    branch,
-                    port.z0,
-                    true,
-                )?;
+                (internal, 0.)
             } else {
-                let current = port.dc / port.z0;
-                builder.resistor(p, n, port.z0);
-                builder.current(n, p, zams_solve::Source::Dc(current));
+                (n, port.dc)
+            };
+            let stamp = if i < self.analyzed_ports().len() {
+                let index = builder
+                    .rf_port_at(p, negative, port.z0, dc, kelvin)
+                    .map_err(|e| format!("{}: {e}", port.name))?;
+                NoiseStamp::Port(index)
+            } else {
+                let index = builder.resistor_count();
+                builder.rf_termination(p, negative, port.z0, kelvin)?;
+                if port.source_ac.is_none() {
+                    builder.current(n, p, zams_solve::Source::Dc(dc / port.z0));
+                }
+                NoiseStamp::Resistor(index)
+            };
+            if let Some(Observer::ResistorNoise(owners)) = &mut observer {
+                owners.insert(stamp, port.name.clone());
             }
         }
         Ok(())
@@ -586,6 +597,52 @@ pub struct SpicePort<'a> {
     pub number: Option<&'a str>,
     pub z0: &'a str,
     pub dc: &'a str,
+    pub noise: PortNoiseFields<'a>,
+}
+
+pub const BARE_NOISETEMP: &str =
+    "bare noisetemp is ambiguous. Use noisetemp_k in Kelvin (0 °C = 273.15 K)";
+
+#[derive(Default)]
+pub struct PortNoiseFields<'a> {
+    pub enabled: Option<&'a str>,
+    pub kelvin: Option<&'a str>,
+}
+
+impl<'a> PortNoiseFields<'a> {
+    pub fn set(&mut self, name: &str, key: &str, expr: &'a str) -> Result<bool> {
+        let slot = match port_parameter(key).as_str() {
+            "noise" => &mut self.enabled,
+            "noisetemp_k" => &mut self.kelvin,
+            "noisetemp" => return Err(format!("{name}: {BARE_NOISETEMP}").into()),
+            _ => return Err(format!("{name}: unsupported port parameter {key}").into()),
+        };
+        Ok(slot.replace(expr).is_some())
+    }
+
+    pub fn bind(
+        &self,
+        name: &str,
+        eval: impl Fn(&str, &str) -> Result<f64>,
+    ) -> Result<(Option<bool>, f64)> {
+        let noise = self
+            .enabled
+            .map(|s| {
+                if let Some(enabled) = crate::front::option_bool(s) {
+                    return Ok(enabled);
+                }
+                eval("noise", s).and_then(crate::front::binary_flag)
+            })
+            .transpose()
+            .map_err(|e| format!("{name}: RF port noise requires on/off or 1/0 ({e})"))?;
+        let kelvin = self
+            .kelvin
+            .map(|s| eval("noisetemp_k", s))
+            .transpose()
+            .map_err(|e| format!("{name}: RF port noisetemp_k in Kelvin: {e}"))?
+            .unwrap_or(zams_solve::RF_T0_K);
+        Ok((noise, kelvin))
+    }
 }
 
 // Fold aliases before duplicate detection in both front ends.
@@ -594,6 +651,7 @@ pub fn port_parameter(key: &str) -> String {
     match lower.as_str() {
         "port" | "portnum" => "num".into(),
         "z0" => "r".into(),
+        "noisy" => "noise".into(),
         _ => lower,
     }
 }
@@ -647,13 +705,14 @@ pub fn spice_port_fields<'a>(name: &'a str, args: &'a str) -> Result<SpicePort<'
     let mut dc = None;
     let mut number = None;
     let mut z0 = None;
+    let mut noise = PortNoiseFields::default();
     match pos {
         [] => (),
         // HSPICE permits a bare DC bias before PORT= or Z0=.
         [bias]
             if rest
                 .windows(2)
-                .any(|w| w[1] == "=" && !w[0].eq_ignore_ascii_case("dc")) =>
+                .any(|w| w[1] == "=" && matches!(port_parameter(w[0]).as_str(), "num" | "r")) =>
         {
             dc = Some(*bias)
         }
@@ -681,13 +740,13 @@ pub fn spice_port_fields<'a>(name: &'a str, args: &'a str) -> Result<SpicePort<'
             .split_first()
             .filter(|(value, rest)| **value != "=" && rest.first() != Some(&"="))
             .ok_or_else(|| format!("{name}: missing RF port parameter value for {key}"))?;
-        let slot = match port_parameter(key).as_str() {
-            "num" => &mut number,
-            "r" => &mut z0,
-            "dc" => &mut dc,
-            _ => return Err(format!("{name}: unsupported port parameter {key}").into()),
+        let duplicate = match port_parameter(key).as_str() {
+            "num" => number.replace(expr).is_some(),
+            "r" => z0.replace(expr).is_some(),
+            "dc" => dc.replace(expr).is_some(),
+            _ => noise.set(name, key, expr)?,
         };
-        if slot.replace(expr).is_some() {
+        if duplicate {
             return Err(format!("{name}: duplicate port parameter {key}").into());
         }
         rest = tail;
@@ -700,6 +759,7 @@ pub fn spice_port_fields<'a>(name: &'a str, args: &'a str) -> Result<SpicePort<'
         }),
         z0: z0.unwrap_or("50"),
         dc: dc.unwrap_or("0"),
+        noise,
     })
 }
 
@@ -709,6 +769,7 @@ pub fn spice_port(
     eval: impl Fn(&str, &str) -> Result<f64>,
 ) -> Result<Port> {
     let fields = spice_port_fields(name, args)?;
+    let (noise, noisetemp_k) = fields.noise.bind(name, &eval)?;
     Ok(Port {
         name: name.into(),
         origin: None,
@@ -720,6 +781,8 @@ pub fn spice_port(
             .map_err(|e| format!("{name}: RF port number: {e}"))?,
         z0: eval("z0", fields.z0).map_err(|e| format!("{name}: RF port z0: {e}"))?,
         dc: eval("dc", fields.dc).map_err(|e| format!("{name}: RF port dc: {e}"))?,
+        noise,
+        noisetemp_k,
         source_ac: None,
     })
 }
@@ -839,4 +902,43 @@ pub fn stamp_channel(
     }
     b.passive_nport(&ports, model)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::devices::{NoiseStamp, Observer};
+    use zams_solve::{linear::Backend, GROUND};
+
+    #[test]
+    fn unselected_port_keeps_named_drive_and_noise_owner() -> Result<()> {
+        let mut deck = Deck {
+            selection: vec!["p1".into(), "p2".into()],
+            ..Deck::default()
+        };
+        for name in ["p1", "p2", "p3"] {
+            deck.ports
+                .push(spice_port(name, "tap 0", |_, v| Ok(v.parse()?))?);
+        }
+        let port = deck.drive_port("p3").unwrap();
+        port.noise = Some(true);
+        port.dc = 3.;
+        port.source_ac.as_mut().unwrap().polar = Some((6., 0.));
+        deck.order_ports(true)?;
+        let mut b = CircuitBuilder::new();
+        let tap = b.node("tap");
+        let mut owners = BTreeMap::new();
+        deck.stamp(&mut b, Some(&mut Observer::ResistorNoise(&mut owners)))?;
+        let c = b.build()?;
+        let backend = &Backend::Auto;
+        // Three identical terminations divide the named drive by three.
+        assert!((c.dc(0., backend)?[tap.0] - 1.).abs() < 1e-13);
+        let ac = c.map_ac_frequencies(&[1e6], None, 1, backend, |pt| pt.x[tap.0])?;
+        assert!((ac[0].re - 2.).abs() < 1e-13);
+        let noise = c.ranked_noise_sweep(&[1e6], (tap, GROUND), "p3", 1, 1, backend)?;
+        let (id, psd) = &noise[0].contributors[0];
+        assert!(*psd > 0.);
+        assert_eq!(owners[&NoiseStamp::parse(id).unwrap()], "p3");
+        Ok(())
+    }
 }

@@ -1337,21 +1337,7 @@ impl Declarations {
     pub(super) fn port_instance(
         &mut self,
         name: &str,
-        pins: &str,
-        number: Option<&str>,
-        z0: &str,
-        dc: &str,
-    ) -> String {
-        self.port_with_pac(name, pins, number, z0, dc, None)
-    }
-
-    fn port_with_pac(
-        &mut self,
-        name: &str,
-        pins: &str,
-        number: Option<&str>,
-        z0: &str,
-        dc: &str,
+        port: crate::rf::SpicePort<'_>,
         pac: Option<String>,
     ) -> String {
         let tag = self.grid_name("port");
@@ -1364,11 +1350,28 @@ impl Declarations {
         }
         self.grid_card = Some(model);
         self.device = Some(super::Device::Port);
-        let number = number.map(|n| format!("num={n}")).unwrap_or_default();
-        format!(
-            "{} {pins} {tag} {number} r={z0} dc={dc}",
-            self.name(name, 'n')
-        )
+        let [p, n] = port.pins;
+        let mut card = format!("{} {p} {n} {tag}", self.name(name, 'n'));
+        let enabled = port
+            .noise
+            .enabled
+            .map(|s| match crate::front::option_bool(s) {
+                Some(true) => "1",
+                Some(false) => "0",
+                None => s,
+            });
+        for (key, value) in [
+            ("num", port.number),
+            ("r", Some(port.z0)),
+            ("dc", Some(port.dc)),
+            ("noise", enabled),
+            ("noisetemp_k", port.noise.kelvin),
+        ] {
+            if let Some(value) = value {
+                card.push_str(&format!(" {key}={value}"));
+            }
+        }
+        card
     }
 
     pub(super) fn spice_sp(
@@ -2178,14 +2181,33 @@ impl Declarations {
                     ));
                 }
                 if *master == "port" {
-                    if pins.split_whitespace().count() != 2 {
+                    let mut pins = pins.split_whitespace();
+                    let (Some(pos), Some(neg), None) = (pins.next(), pins.next(), pins.next())
+                    else {
                         return Err("port requires two terminals".into());
-                    }
+                    };
                     let mut p = Params::read_with(rest, crate::rf::port_parameter)
                         .map_err(|e| format!("{name}: RF port: {e}"))?;
+                    if p.contains("noisetemp") {
+                        return Err(format!("{name}: {}", crate::rf::BARE_NOISETEMP).into());
+                    }
                     let number = p.contains("num").then(|| p.expr("num")).transpose()?;
                     let z0 = p.optional("r", "50")?;
                     let dc = p.optional("dc", "0")?;
+                    let enabled =
+                        p.0.remove("noise")
+                            .map(|s| {
+                                if crate::front::option_bool(&s).is_some() {
+                                    Ok(s)
+                                } else {
+                                    expression(&s).map(|v| format!("{{{v}}}"))
+                                }
+                            })
+                            .transpose()?;
+                    let kelvin = p
+                        .contains("noisetemp_k")
+                        .then(|| p.expr("noisetemp_k"))
+                        .transpose()?;
                     if let Some(ty) = p.0.remove("type") {
                         if !matches!(ty.as_str(), "dc" | "sine") {
                             return Err(format!("unsupported port type {ty}").into());
@@ -2196,7 +2218,17 @@ impl Declarations {
                     }
                     let pac = p.pac_phasor()?;
                     p.finish()?;
-                    return spice(self.port_with_pac(name, pins, number.as_deref(), &z0, &dc, pac));
+                    let port = crate::rf::SpicePort {
+                        pins: [pos, neg],
+                        number: number.as_deref(),
+                        z0: &z0,
+                        dc: &dc,
+                        noise: crate::rf::PortNoiseFields {
+                            enabled: enabled.as_deref(),
+                            kelvin: kelvin.as_deref(),
+                        },
+                    };
+                    return spice(self.port_instance(name, port, pac));
                 }
                 if *master == "iprobe" {
                     if !rest.is_empty() || pins.split_whitespace().count() != 2 {

@@ -174,9 +174,13 @@ const NOISE_HELP: &str =
   --sens               Differentiate output PSD and noise figure (dB) at each frequency.
                        Rank flattened R, C, L, MOS1 W/L and other supported parameters
                        by absolute d(NF_dB)/dp in SI units. --top-k limits this ranking.
-  --rs OHM|NAME        With --sens, use a fixed resistance (default 50 ohms at circuit
-                       temperature) or a named resistor including its temperature and
-                       reference derivative. Use 4kTR for voltage and 4kT/R for current.
+  --ngspice-compat     Default RF port thermal noise to off. Native .noise defaults to
+                       noise=on noisetemp_k=290. A port setting overrides .options portnoise.
+  --rs OHM|NAME        With --sens, use a fixed resistance or track a named resistor or
+                       port. Ordinary V and I inputs default to 50 ohms at circuit
+                       temperature. RF inputs default to their Z0 at 290 K. Noise figure
+                       excludes the source port and the first other port across the
+                       output nodes. Other terminations contribute to DUT noise.
                        Omit --group-by, --modal-cert and RAW output. Use --format json
                        for all rows. --json records one solver worker per frequency.
   --modal-cert         Use certified modal RC reduction for total frequency-domain noise.
@@ -681,6 +685,11 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         ][..],
         if sweep_analysis {
             &["--threads"][..]
+        } else {
+            &[]
+        },
+        if matches!(command, "noise" | "sens" | "sp" | "rf" | "ac") {
+            &["--ngspice-compat"][..]
         } else {
             &[]
         },

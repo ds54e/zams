@@ -585,7 +585,15 @@ fn encode_core(core: &super::Core, w: &mut Encoder) -> Result<()> {
     w.word(core.rf_ports.len() as u64);
     for port in &core.rf_ports {
         w.nodes(&[port.p, port.n]);
-        w.floats(&[port.z0, port.dc]);
+        w.floats(&[port.z0, port.dc, port.noise_kelvin]);
+    }
+    if !core.sens_devices.ports.is_empty() {
+        w.blob(b"Series RF ports");
+        w.word(core.sens_devices.ports.len() as u64);
+        for port in &core.sens_devices.ports {
+            w.nodes(&[port.row]);
+            w.floats(&[port.z0, port.kelvin]);
+        }
     }
     w.word(core.norton_ports.len() as u64);
     for p in &core.norton_ports {
@@ -1524,6 +1532,29 @@ pub fn verify_cold_equivalence(cold: &Simulator, cached: &Simulator) -> Result<(
 mod tests {
     use super::*;
     use crate::{CircuitBuilder, Switch};
+
+    #[test]
+    fn series_port_noise_temperature_binds_checkpoint_and_prefix_keys() -> Result<()> {
+        let keys = |kelvin| -> Result<_> {
+            let mut b = CircuitBuilder::new();
+            let p = b.node("p");
+            let row = b.named_voltage("p1", p, GROUND, Source::Dc(0.), Default::default())?;
+            b.record_sens_source("p1", None)?;
+            b.sens_port_impedance("p1", row, 50., kelvin)?;
+            let circuit = b.build()?;
+            let (layout, params) = circuit.checkpoint_key(true)?;
+            let sim = Simulator::new(circuit, Config::default(), vec![], true)?;
+            let prefix = PrefixCacheKey::compute(&sim, 0., &PrefixInputs::default())?;
+            Ok((layout.0, params.0, prefix))
+        };
+        let on = keys(290.)?;
+        assert_eq!(on, keys(290.)?);
+        let off = keys(0.)?;
+        assert_eq!(on.0, off.0);
+        assert_ne!(on.1, off.1);
+        assert_ne!(on.2, off.2);
+        Ok(())
+    }
 
     #[test]
     fn prescribed_rates_do_not_authorize_unidentified_callbacks() -> Result<()> {

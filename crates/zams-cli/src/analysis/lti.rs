@@ -398,8 +398,20 @@ pub(crate) fn noise_nodes(
     Ok((node(&output.0)?, node(&output.1)?))
 }
 
-fn noise_reference<'a>(deck: &'a LoadedDeck, flags: &'a Flags) -> Result<SourceResistance<'a>> {
+fn noise_reference<'a>(
+    deck: &'a LoadedDeck,
+    flags: &'a Flags,
+    source: &'a str,
+) -> Result<SourceResistance<'a>> {
     let Some(value) = flags.get("--rs") else {
+        if deck
+            .rf
+            .ports
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(source))
+        {
+            return Ok(SourceResistance::Resistor(source));
+        }
         return Ok(SourceResistance::Fixed(50.));
     };
     match number("--rs", value) {
@@ -586,7 +598,7 @@ pub(super) fn run(
             if flags.contains_key("--sens") {
                 let options = NoiseAdjointOptions {
                     source,
-                    resistance: noise_reference(deck, flags)?,
+                    resistance: noise_reference(deck, flags, source)?,
                     quadrature: NoiseQuadrature::PowerLaw,
                     workers,
                 };

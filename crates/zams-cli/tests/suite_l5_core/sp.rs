@@ -125,8 +125,9 @@ P2 out 0 port=2 z0=50";
 P1 (in 0) port num=1 r=50 dc=0.2
 R1 (in out) resistor r=100
 P2 (out 0) port num=2 r=50";
-    // The output sees 50 || 150 ohms and the open-circuit gain is 1/4.
-    let thermal = 4. * 1.380649e-23 * 300.15 * 37.5;
+    // The input port and R1 have gain 1/4, the output port has gain 3/4.
+    // Only R1 follows the circuit temperature.
+    let thermal = 4. * 1.380649e-23 * (290. * 50. * (1. + 9.) + 300.15 * 100.) / 16.;
     for (file, circuit, noise, dc, tf) in [
         (
             "port.sp",
@@ -167,6 +168,297 @@ P2 (out 0) port num=2 r=50";
         close(rows[0][0], 0.25);
         close(rows[0][1], 200.);
         close(rows[0][2], 37.5);
+    }
+}
+
+#[test]
+fn port_thermal_noise_defaults_overrides_and_kelvin() {
+    let b = Bench::new();
+    // A noiseless current drive measures the port even when the input
+    // reference is an independent source. Circuit temperature is unrelated.
+    let run = |port: &str, options: &str, args: &[&str]| {
+        let deck = format!(
+            "termination\n{port}\nIin 0 x ac 1\n.temp 80\n{options}\n.noise v(x) Iin lin 1 1k 1k"
+        );
+        success(b.analysis("noise", "port.sp", &deck, args))
+    };
+    let psd = |setting: &str, options: &str, args: &[&str]| {
+        let text = run(&format!("P1 x 0 z0=50 {setting}"), options, args);
+        cell(&text, 0, "output_psd")
+    };
+    let compat = ["--ngspice-compat"];
+    let expected = 4. * 1.380649e-23 * 290. * 50.;
+    close(psd("", "", &[]) / expected, 1.);
+    assert_eq!(psd("", "", &compat), 0.);
+    assert_eq!(psd("", ".options portnoise=off", &[]), 0.);
+    close(psd("", ".option portnoise=on", &compat) / expected, 1.);
+    for off in ["noise=off", "noisy=0", "noise=0", "noisetemp_k=0"] {
+        assert_eq!(psd(off, ".options portnoise=on", &[]), 0.);
+    }
+    for on in ["noise=on", "noisy=1", "noise=1"] {
+        close(psd(on, ".options portnoise=off", &compat) / expected, 1.);
+    }
+    close(
+        psd("noisetemp_k={2*290}", "", &["--modal-cert"]) / expected,
+        2.,
+    );
+    let ranked = run("P1 x 0 75 NOISE=on", "", &["--top-k", "1"]);
+    assert!(ranked.contains("\"p1\""), "{ranked}");
+    close(cell(&ranked, 0, "output_psd") / expected, 1.5);
+    for (card, ratio) in [
+        ("V1 x 0 portnum 1 z0 50 noise=off", 0.),
+        ("V1 x 0 noise=1 portnum=1 noisetemp_k=145", 0.5),
+        ("V1 x 0 noise=on z0=75", 1.5),
+        ("V1 x 0 z0 50 noisy=0", 0.),
+    ] {
+        close(cell(&run(card, "", &[]), 0, "output_psd") / expected, ratio);
+    }
+    let spectre = "simulator lang=spectre
+parameters t=145
+p1 (x 0) port r=50 noise=on noisetemp_k=t
+n (x 0) noise iprobe=p1 freq=1k";
+    let text = success(b.analysis("noise", "port.scs", spectre, &compat));
+    close(cell(&text, 0, "output_psd") / expected, 0.5);
+    let quiet = spectre.replace("noise=on", "noisy=0");
+    let text = success(b.analysis("noise", "port.scs", &quiet, &[]));
+    assert_eq!(cell(&text, 0, "output_psd"), 0.);
+}
+
+#[test]
+fn port_noise_equivalent_to_series_resistor_at_290k() {
+    let b = Bench::new();
+    let open_circuit = |drive: &str| {
+        let deck = format!("open circuit\n{drive}\n.noise v(out) P1 lin 1 1k 1k");
+        let text = success(b.analysis("noise", "open.sp", &deck, &[]));
+        cell(&text, 0, "output_psd")
+    };
+    let port = open_circuit("P1 out 0 z0=50 noise=on noisetemp_k=290");
+    let resistor = open_circuit("P1 x 0 z0=50 noise=off\nRseries x out 50 temp=16.85");
+    close(port / resistor, 1.);
+    close(port / (4. * 1.380649e-23 * 290. * 50.), 1.);
+
+    // Hold total series resistance constant while moving the only thermal
+    // generator between the 50 ohm port and the explicit 50 ohm resistor.
+    let run = |state: &str, resistor: u8, workers: &str| {
+        let deck = format!(
+            "series noise
+P1 x 0 z0=50 noise={state} noisetemp_k=290
+Rseries x out 50 temp=16.85 noisy={resistor}
+P2 out 0 z0=75 noise=off
+Cload out 0 23p
+.noise v(out) P1 lin 53 1meg 1g"
+        );
+        success(b.analysis("noise", "series.sp", &deck, &["--threads", workers]))
+    };
+    let thermal = run("on", 0, "1");
+    for workers in ["4", "8"] {
+        assert_eq!(thermal, run("on", 0, workers));
+    }
+    let reference = csv(&run("off", 1, "1"));
+    assert_eq!(reference.len(), 53);
+    let actual = csv(&thermal);
+    assert_eq!(actual.len(), reference.len());
+    for (row, other) in actual.iter().zip(reference) {
+        assert_eq!(row[0], other[0]);
+        close(row[1] / other[1], 1.);
+        close(row[2] / (4. * 1.380649e-23 * 290. * 50.), 1.);
+    }
+}
+
+#[test]
+fn batch_port_noise_uses_the_invocation_default() {
+    let b = Bench::new();
+    let run = |options: &str, args: &[&str]| {
+        let deck = format!("port\nP1 x 0 z0=50\n{options}\n.noise v(x) P1 lin 1 1k 1k\n.end");
+        fs::write(b.0.join("batch.sp"), deck).unwrap();
+        let out = success(
+            Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&b.0)
+                .args(args)
+                .args(["batch.sp", "-o", "result.csv"])
+                .output()
+                .unwrap(),
+        );
+        let csv = b.read("result.csv");
+        assert!(csv.contains("output_psd"), "{out} {csv}");
+        cell(&csv, 0, "output_psd")
+    };
+    let expected = 4. * 1.380649e-23 * 290. * 50.;
+    close(run("", &[]) / expected, 1.);
+    assert_eq!(run("", &["--ngspice-compat"]), 0.);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // The ngspice launcher executes in-process or via a logged child.
+        for args in [&["-b"][..], &["-b", "-o", "run.log"]] {
+            success(
+                Command::new(env!("CARGO_BIN_EXE_zams"))
+                    .arg0("ngspice")
+                    .current_dir(&b.0)
+                    .args(args)
+                    .args(["-r", "compat.raw", "batch.sp"])
+                    .output()
+                    .unwrap(),
+            );
+            let raw = fs::read(b.0.join("compat.raw")).unwrap();
+            // The final binary sample holds frequency and the two ASDs.
+            let sample = raw.last_chunk::<24>().unwrap().as_chunks::<8>().0;
+            assert_eq!(f64::from_le_bytes(sample[0]), 1000.);
+            for &asd in &sample[1..] {
+                assert_eq!(f64::from_le_bytes(asd), 0.);
+            }
+        }
+    }
+    close(
+        run(".options portnoise=on", &["--ngspice-compat"]) / expected,
+        1.,
+    );
+}
+
+#[test]
+fn matched_290k_pad_noise_factor_is_loss_independent_of_port_noise() {
+    let b = Bench::new();
+    let run = |mode: &str, state: &str, workers: &str| {
+        let deck = format!(
+            "matched 2:1 pi pad
+P1 a 0 port=1 z0=50 noise={state} noisetemp_k=580
+P2 b 0 port=2 z0=50 noise={state} noisetemp_k=120
+Ra a 0 150
+Rb b 0 150
+Rs a b 37.5
+.temp 16.85
+.sp lin 31 1meg 1g 1
+.noise v(b) P1 lin 31 1meg 1g"
+        );
+        let args = ["--threads", workers, "--sens"];
+        let n = if mode == "noise" { 3 } else { 2 };
+        success(b.analysis(mode, "pad.sp", &deck, &args[..n]))
+    };
+    let sp = run("sp", "on", "1");
+    assert_eq!(sp, run("sp", "off", "1"));
+    let on = run("noise", "on", "1");
+    let off = run("noise", "off", "1");
+    for workers in ["4", "8"] {
+        assert_eq!(sp, run("sp", "on", workers));
+        assert_eq!(on, run("noise", "on", workers));
+    }
+    let rows = csv(&sp);
+    assert_eq!(rows.len(), 31);
+    for row in rows {
+        let gain = row[5].powi(2) + row[6].powi(2);
+        close(gain, 0.25);
+        close(row[9], -10. * gain.log10());
+        close(10_f64.powf(row[9] / 10.), gain.recip());
+    }
+    let nf = cell(&sp, 0, "nf_db");
+    for data in [&on, &off] {
+        close(cell(data, 0, "nf_db"), nf);
+    }
+    assert!(cell(&on, 0, "output_psd") > cell(&off, 0, "output_psd"));
+    let figures = |text: &str| {
+        text.lines()
+            .skip(1)
+            .map(|row| {
+                let fields: Vec<_> = row.split(',').collect();
+                (
+                    fields[4].to_string(),
+                    fields[2].parse::<f64>().unwrap().to_bits(),
+                    fields[7].parse::<f64>().unwrap().to_bits(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(figures(&on), figures(&off));
+}
+
+#[test]
+fn matched_star_splitter_counts_the_third_termination_in_sp_and_noise_sens() {
+    let b = Bench::new();
+    for (state, factor) in [("on", 4_f64), ("off", 3.)] {
+        let deck = format!(
+            "simulator lang=spectre
+P1 (in 0) port num=1 r=50
+P2 (out 0) port num=2 r=50
+P3 (term 0) port num=3 r=50 noise={state} noisetemp_k=290
+R1 (in hub) resistor r=50/3
+R2 (out hub) resistor r=50/3
+R3 (term hub) resistor r=50/3
+s sp ports=[P1 P2] start=1M stop=17M lin=16 donoise=yes
+n (out 0) noise iprobe=P1 start=1M stop=17M lin=16
+simulator lang=spice
+.temp 16.85"
+        );
+        let run = |cmd, workers, flags: &[&str]| {
+            let args = [&["--threads", workers, "--format", "json"][..], flags].concat();
+            success(b.analysis(cmd, "star.scs", &deck, &args))
+        };
+        let sp = run("sp", "1", &[]);
+        let sens = run("noise", "1", &["--sens"]);
+        for workers in ["4", "8"] {
+            assert_eq!(sp, run("sp", workers, &[]));
+            assert_eq!(sens, run("noise", workers, &["--sens"]));
+        }
+        // S21 = S23 = 1/2. SP stamps P3 as an internal 290 K or 0 K
+        // resistor. Its thermal noise adds exactly one to the noise factor.
+        let sp = json::parse(&sp);
+        let sens = json::parse(&sens);
+        let points = sp["rows"].array();
+        assert_eq!(points.len(), 17);
+        let rows = sens["rows"].array();
+        let z3: Vec<_> = rows
+            .iter()
+            .filter(|row| row.array()[4].string() == "p3.z0")
+            .collect();
+        assert_eq!(z3.len(), points.len());
+        for (point, row) in points.iter().zip(z3) {
+            assert_eq!(row.at(0), point.at(0));
+            close(point.at(1), 0.);
+            close(point.at(5), 0.5);
+            close(point.at(7), 0.);
+            close(point.at(9), 10. * factor.log10());
+            close(row.at(2), point.at(9));
+            // At the match d ln(F) / dZ3 = -1/(2 Z0) for both temperatures.
+            close(row.at(7), -0.1 / std::f64::consts::LN_10);
+            close(row.at(6) / (1.380649e-23 * 290.), 0.25);
+        }
+    }
+}
+
+#[test]
+fn port_noise_rejects_ambiguous_units_and_invalid_settings_at_the_card() {
+    let b = Bench::new();
+    for (file, title, port, card) in [
+        ("bad.sp", "SPICE", "P1 a 0", ".sp lin 1 1k 1k 0"),
+        ("bad.sp", "SPICE", "V1 a 0 portnum 1", ".sp lin 1 1k 1k 0"),
+        (
+            "bad.scs",
+            "simulator lang=spectre",
+            "p1 (a 0) port",
+            "s sp freq=1k donoise=no",
+        ),
+    ] {
+        for bad in [
+            "noisetemp=27",
+            "noisetemp_k=-1",
+            "noisetemp_k=NaN",
+            "noisetemp_k=inf",
+            "noise=2",
+            "noise=off noisy=1",
+        ] {
+            let out = b.run(file, &format!("{title}\n{port} {bad}\n{card}"), &[]);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && out.stdout.is_empty(),
+                "{bad}: {err}"
+            );
+            assert!(err.contains(&format!("{file}:2")), "{bad}: {err}");
+            if bad == "noisetemp=27" {
+                assert!(
+                    err.contains("noisetemp_k") && err.contains("Kelvin"),
+                    "{err}"
+                );
+            }
+        }
     }
 }
 
@@ -342,6 +634,16 @@ fn ngspice_voltage_ports_share_bias_grid_and_scattering_with_named_ports() {
 #[test]
 fn voltage_port_options_are_checked_and_do_not_capture_ordinary_parameters() {
     let bench = Bench::new();
+    for option in ["noise=off", "noisy=1", "noisetemp_k=290", "NOISE on"] {
+        let deck = format!("ordinary source\nV1 in 0 1 {option}\nR1 in 0 50\n.op");
+        let out = bench.analysis("op", "plain.sp", &deck, &[]);
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("plain.sp:2") && err.contains("portnum or z0"),
+            "{err}"
+        );
+    }
     for bad in [
         "portnum 1 portnum=1",
         "portnum 1 z0=0",
@@ -2631,6 +2933,7 @@ fn hb_readouts_spectre_and_ideal_mixer_reference_sidebands() {
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("reference sideband must be in"));
     let one = success(rf(&["--sideband", "-1", "--threads", "1"]));
     assert_eq!(one, success(rf(&["--sideband", "-1", "--threads", "20"])));
+    assert_eq!(one, success(rf(&["--sideband", "-1", "--ngspice-compat"])));
     assert!(one.contains("\"ssb\",290") && one.contains("\"dsb\",290"));
     close(cell(&one, 0, "nf_db"), 10. * 2f64.log10());
     close(cell(&one, 1, "nf_db"), 0.);

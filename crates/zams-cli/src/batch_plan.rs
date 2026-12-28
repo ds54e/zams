@@ -81,6 +81,11 @@ impl Options {
         while let Some(arg) = args.next() {
             match arg {
                 "-b" | "--batch" => self.batch = true,
+                "--ngspice-compat" => {
+                    if self.overrides.insert(arg.into(), "on".into()).is_some() {
+                        return Err("duplicate --ngspice-compat".into());
+                    }
+                }
                 "--json" => self.json = true,
                 "--threads" => {
                     let n = args.next().ok_or("missing --threads")?.parse::<usize>()?;
@@ -228,6 +233,10 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
             protect_reports(&deck_inputs(&opts.file));
         }
         return Err(e);
+    }
+    if compat() || crate::personality::detected() || crate::personality::batch_log().is_some() {
+        opts.overrides
+            .insert("--ngspice-compat".into(), "on".into());
     }
     outcome::phase(Exit::Input);
     report.input = Some(opts.file.display().to_string());

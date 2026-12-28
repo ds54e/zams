@@ -50,8 +50,9 @@ fn exact_ac_and_dissipationless_noise() -> Result<()> {
         td: 2e-9,
     })?;
     // Unequal reference impedances exercise both reflection and cross covariance.
-    b.rf_port(p1, n1, 37., 0.)?;
-    b.rf_port(p2, n2, 81., 0.)?;
+    // Measure only the lossless line's own noise.
+    b.rf_port_at(p1, n1, 37., 0., 0.)?;
+    b.rf_port_at(p2, n2, 81., 0., 0.)?;
     let c = b.build()?;
     for n in c.noise_sweep(&frequencies[1..], (p2, n2), "itest", &Backend::Auto)? {
         assert_eq!((n.input_psd, n.output_psd), (0., 0.));

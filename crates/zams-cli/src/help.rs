@@ -487,6 +487,7 @@ fn can_stand_alone(command: &str, flag: &str) -> bool {
                 | "--poles-only"
                 | "--hot-s"
                 | "--mixed-mode"
+                | "--ngspice-compat"
                 | "--sweep"
                 | "--sp"
                 | "--spectrum"

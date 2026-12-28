@@ -736,6 +736,8 @@ fn bind_port(
         number: None,
         z0: 50.,
         dc: 0.,
+        noise: None,
+        noisetemp_k: zams_solve::RF_T0_K,
         source_ac: None,
     };
     for [key, raw] in params {
@@ -749,6 +751,8 @@ fn bind_port(
             }
             "r" => port.z0 = value,
             "dc" => port.dc = value,
+            "noise" => port.noise = Some(crate::front::binary_flag(value)?),
+            "noisetemp_k" => port.noisetemp_k = value,
             _ => return Err(format!("{}: unexpected RF port operand {key}", port.name).into()),
         }
     }
@@ -1633,13 +1637,7 @@ impl Template {
                 } else if name.starts_with(['p', 'P']) && !name.eq_ignore_ascii_case("pre_osdi") {
                     let port = crate::rf::spice_port_fields(name, args)
                         .map_err(|e| located(Some(&line.origin), e))?;
-                    card.text = declarations.port_instance(
-                        name,
-                        &port.pins.join(" "),
-                        port.number,
-                        port.z0,
-                        port.dc,
-                    );
+                    card.text = declarations.port_instance(name, port, None);
                     changed = true;
                 } else if name.eq_ignore_ascii_case(".xf") {
                     let (probe, sweep) = args

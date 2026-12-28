@@ -527,15 +527,28 @@ fn dc_value(name: &str, fields: &[&str], scope: &Scope, key: DrawKey) -> Result<
     scope.value(&bias, key)
 }
 
+fn voltage_port_option(word: &str) -> bool {
+    [
+        "portnum",
+        "z0",
+        "noise",
+        "noisy",
+        "noisetemp_k",
+        "noisetemp",
+    ]
+    .iter()
+    .any(|key| word.eq_ignore_ascii_case(key))
+}
+
 pub(super) fn may_be_port(name: &str, args: &str) -> bool {
     name.starts_with(['v', 'V'])
         && args
             .split(|c: char| c.is_whitespace() || matches!(c, ',' | '='))
-            .any(|s| s.eq_ignore_ascii_case("portnum"))
+            .any(voltage_port_option)
 }
 
-// ngspice adds PORTNUM and optional Z0 after the ordinary voltage
-// source clauses. Bind all operands in the active instance and sweep point.
+// PORTNUM or Z0 identifies a voltage port. Noise options may precede
+// either one, but cannot turn an ordinary voltage source into a port.
 pub(super) fn voltage_port(
     name: &str,
     args: &str,
@@ -545,7 +558,7 @@ pub(super) fn voltage_port(
     let (_, rhs) = prefix(args)?;
     let fields = comma_fields(rhs)?;
     let option = |(i, s): (usize, &&str)| {
-        (s.eq_ignore_ascii_case("portnum") || s.eq_ignore_ascii_case("z0"))
+        voltage_port_option(s)
             && (i == 0
                 || !["=", "dc", "ac"]
                     .iter()
@@ -555,7 +568,7 @@ pub(super) fn voltage_port(
         return Ok(None);
     };
     let mut rest = &fields[start..];
-    if fields.len() == 1 || !rest.iter().any(|s| s.eq_ignore_ascii_case("portnum")) {
+    if fields.len() == 1 {
         return Ok(None);
     }
     let end = rest[0].as_ptr() as usize - args.as_ptr() as usize;
@@ -575,6 +588,7 @@ pub(super) fn voltage_port(
         .transpose()?;
     let mut number = None;
     let mut z0 = None;
+    let mut fields = crate::rf::PortNoiseFields::default();
     while let Some((&param, tail)) = rest.split_first() {
         let tail = tail.strip_prefix(&["="]).unwrap_or(tail);
         let (&expr, tail) = tail
@@ -590,13 +604,20 @@ pub(super) fn voltage_port(
         } else if param.eq_ignore_ascii_case("z0") {
             z0.replace(scope.value(expr, key.named("z0"))?).is_some()
         } else {
-            return Err(format!("{name}: unsupported port parameter {param}").into());
+            fields.set(name, param, expr)?
         };
         if duplicate {
             return Err(format!("{name}: duplicate port parameter {param}").into());
         }
         rest = tail;
     }
+    if number.is_none() && z0.is_none() {
+        return Err(
+            format!("{name}: RF port noise on a voltage source requires portnum or z0").into(),
+        );
+    }
+    let (noise, noisetemp_k) =
+        fields.bind(name, |field, expr| scope.value(expr, key.named(field)))?;
     Ok(Some(crate::rf::Port {
         name: name.into(),
         origin: None,
@@ -604,6 +625,8 @@ pub(super) fn voltage_port(
         number,
         z0: z0.unwrap_or(50.),
         dc,
+        noise,
+        noisetemp_k,
         source_ac: Some(crate::rf::PortDrive { polar }),
     }))
 }

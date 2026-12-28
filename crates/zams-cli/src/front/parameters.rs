@@ -166,6 +166,7 @@ fn literal_options(line: &SpiceLine, args: &str) -> Option<()> {
                         | "switch"
                         | "parhier"
                         | "savecurrents"
+                        | "portnoise"
                         | "trannoise_flicker"
                         | "trannoise_ticer"
                 );

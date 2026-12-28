@@ -8,7 +8,8 @@
 //! d ln |H|² = -Re(hᵀ dY u),          Y u = 2 b / H,  H = hᵀb.
 //! ```
 //!
-//! The two columns share one forward substitution through the AC factors.
+//! DUT noise, log gain and (when present) external termination noise share
+//! one forward substitution through the AC factors.
 //! Their real bias derivatives likewise share one solve against the transposed
 //! DC Jacobian. Only sparse contractions and result storage scale with the
 //! number of parameters. Integration reuses the total spot derivatives.
@@ -32,10 +33,11 @@ type Pair = (Node, Node);
 /// Resistance used for the input noise reference.
 #[derive(Clone, Copy, Debug)]
 pub enum SourceResistance<'a> {
-    /// Effective resistance and temperature of this flattened SPICE resistor.
+    /// Effective resistance and temperature of this flattened SPICE resistor,
+    /// or the series impedance of a named RF input at the 290 K reference.
     /// Its derivative includes the explicit reference term in the noise figure.
     Resistor(&'a str),
-    /// Fixed reference in ohms at the circuit temperature.
+    /// Fixed reference in ohms at the circuit temperature (290 K for RF ports).
     Fixed(f64),
 }
 
@@ -139,11 +141,9 @@ impl Circuit {
         }
         let selector = self.sens_output(output)?;
         let drive = self.drive_rows(options.source)?;
-        let norton = matches!(self.xf_source(options.source)?, XfSource::Current(_));
         self.with_sweep_state(|c| {
             let bias = c.operating_point(None, None, backend)?;
-            let model = Model::new(c, &bias)?;
-            let reference = model.reference(c, options.resistance, norton)?;
+            let (model, reference) = Model::new(c, &bias, output, options)?;
             let ac = Admittance::new(c.ac_jacobians(0., &bias)?)?;
             let dc = c
                 .traits()
@@ -280,6 +280,8 @@ fn complex(x: &[f64]) -> Vec<Z> {
 #[derive(Clone, Copy)]
 struct Reference {
     density: f64,
+    // KVL row of the selected RF source, even when its noise is disabled.
+    input_port: Option<Node>,
     // Column and logarithmic derivative of the thermal input PSD.
     slope: Option<(usize, f64)>,
 }
@@ -330,6 +332,13 @@ struct Junction {
     is_column: Option<usize>,
 }
 
+struct PortNoise {
+    label: Arc<str>,
+    source: BiasNoise,
+    column: Option<usize>,
+    external: bool,
+}
+
 // Sparse partials at the operating point. Each AC derivative is either a
 // direct card derivative or a mixed derivative with respect to a bias.
 #[derive(Default)]
@@ -337,6 +346,7 @@ struct Model<'a> {
     parameters: Vec<(String, f64)>,
     sources: Vec<BiasNoise>,
     labels: Vec<Arc<str>>,
+    ports: Vec<PortNoise>,
     ac: Vec<Stamp>,
     dc: Vec<(usize, Pair, f64)>,
     // Source index, parameter column and logarithmic density derivative.
@@ -350,7 +360,12 @@ fn rows(c: &Circuit, (p, n): Pair) -> Pair {
 }
 
 impl<'a> Model<'a> {
-    fn new(c: &'a Circuit, bias: &[f64]) -> Result<Self> {
+    fn new(
+        c: &'a Circuit,
+        bias: &[f64],
+        output: Pair,
+        options: NoiseAdjointOptions<'_>,
+    ) -> Result<(Self, Reference)> {
         let devices = &c.core.sens_devices;
         // The linear stamps already handle KVL resistors, flux constraints,
         // controlled sources and residual-row routing.
@@ -518,7 +533,36 @@ impl<'a> Model<'a> {
                 )));
             }
         }
-        Ok(model)
+        let reference = model.reference(c, options)?;
+        // A series noise source drives its KVL row, but the load is selected
+        // by the physical terminals, in either polarity. Reserve the first
+        // matching non-input port even if it is silent.
+        let (p, n) = rows(c, output);
+        let mut have_load = false;
+        for (i, (port, source)) in c.port_noise().enumerate() {
+            let pins = match port {
+                Some(port) => c
+                    .voltage_source_pins(port.row.0)
+                    .ok_or_else(|| error("missing RF port voltage branch"))?,
+                None => [source.p, source.n],
+            };
+            let input = port.is_some_and(|port| Some(port.row) == reference.input_port);
+            let load = !input && !have_load && (pins == [p, n] || pins == [n, p]);
+            have_load |= load;
+            if source.density(1.)? == 0. {
+                continue;
+            }
+            model.ports.push(PortNoise {
+                label: port.map_or_else(
+                    || format!("port[{i}]").into(),
+                    |p| Arc::from(p.name.as_str()),
+                ),
+                source,
+                column: port.map(|p| columns[&format!("{}.z0", p.name)]),
+                external: input || load,
+            });
+        }
+        Ok((model, reference))
     }
 
     fn add_thermal(
@@ -576,14 +620,34 @@ impl<'a> Model<'a> {
         }
     }
 
-    fn reference(
-        &self,
-        c: &Circuit,
-        resistance: SourceResistance<'_>,
-        norton: bool,
-    ) -> Result<Reference> {
-        let (r, kelvin, column) = match resistance {
-            SourceResistance::Fixed(r) => (r, c.core.temperature, None),
+    fn reference(&self, c: &Circuit, options: NoiseAdjointOptions<'_>) -> Result<Reference> {
+        let port = |name: &str| {
+            c.core
+                .sens_devices
+                .ports
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(name))
+        };
+        let mut input_port = port(options.source).map(|p| p.row);
+        let (r, kelvin, column) = match options.resistance {
+            SourceResistance::Fixed(r) => {
+                let temperature = if input_port.is_some() {
+                    super::RF_T0_K
+                } else {
+                    c.core.temperature
+                };
+                (r, temperature, None)
+            }
+            SourceResistance::Resistor(name) if let Some(port) = port(name) => {
+                input_port = Some(port.row);
+                let key = format!("{}.z0", port.name);
+                let j = self
+                    .parameters
+                    .iter()
+                    .position(|(n, _)| *n == key)
+                    .ok_or_else(|| error("missing RF port impedance column"))?;
+                (port.z0, super::RF_T0_K, Some(j))
+            }
             SourceResistance::Resistor(name) => {
                 let &(i, j, _) = self
                     .thermal
@@ -604,6 +668,7 @@ impl<'a> Model<'a> {
         }
         // For a Norton drive H = Z_transfer / R_s, so use 4kT/R_s
         // with the unit-current transfer and reverse the reference slope.
+        let norton = matches!(c.xf_source(options.source)?, XfSource::Current(_));
         let density = if norton {
             thermal_noise(kelvin, r)
         } else {
@@ -615,6 +680,7 @@ impl<'a> Model<'a> {
         let sign = if norton { -1. } else { 1. };
         Ok(Reference {
             density,
+            input_port,
             slope: column.map(|j| (j, sign / self.parameters[j].1)),
         })
     }
@@ -670,6 +736,43 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
+    fn propagate<const N: usize>(
+        &self,
+        hz: f64,
+        h: &[Z],
+        ac: &HelixLu,
+        dc: Option<&HelixLu>,
+        mut rhs: [&mut [f64]; N],
+        mut gradients: [&mut Gradient; N],
+    ) -> Result<()> {
+        ac.solve_many(&mut rhs, &mut vec![[0.; N]; 2 * h.len()]);
+        if !rhs.iter().all(|v| v.iter().all(|x| x.is_finite())) {
+            return Err(error(format!("non-finite forward noise solve at {hz} Hz")));
+        }
+        let solutions = rhs.map(|v| complex(v));
+        for s in &self.ac {
+            let weight = difference(h, s.rows) * Z::new(-s.g, -s.c * hz * TAU);
+            for (grad, x) in gradients.iter_mut().zip(&solutions) {
+                grad.add(s.axis, (weight * difference(x, s.control)).re);
+            }
+        }
+        if let Some(dc) = dc {
+            // J_dcᵀ λ = ∂objective/∂bias. Every column then needs only
+            // the local dot product with -∂F/∂p.
+            let mut bias = gradients.each_mut().map(|g| g.bias.as_mut_slice());
+            dc.solve_many(&mut bias, &mut vec![[0.; N]; h.len()]);
+            if !bias.iter().all(|v| v.iter().all(|x| x.is_finite())) {
+                return Err(error(format!("non-finite DC noise adjoint at {hz} Hz")));
+            }
+            for &(j, (p, q), rhs) in &self.dc {
+                for grad in &mut gradients {
+                    grad.direct[j] += (voltage(&grad.bias, p) - voltage(&grad.bias, q)) * rhs;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn spot(
         &self,
         hz: f64,
@@ -696,71 +799,102 @@ impl<'a> Model<'a> {
 
         let mut w = vec![0.; 2 * n];
         let mut u = vec![0.; 2 * n];
-        let mut contributors = Vec::with_capacity(self.sources.len());
-        let mut output_psd = 0.;
-        for (src, label) in self.sources.iter().zip(&self.labels) {
+        let mut contributors = Vec::with_capacity(self.sources.len() + self.ports.len());
+        let project = |src: &BiasNoise, rhs: &mut [f64]| -> Result<f64> {
             let pair = (src.p, src.n);
             let transfer = difference(&h, pair);
             let density = src.density(hz)?;
-            let power = transfer.power().weighted(density).value();
-            output_psd += power;
+            excite(rhs, pair, transfer.conj() * (2. * density));
+            Ok(transfer.power().weighted(density).value())
+        };
+        let mut dut = 0.;
+        for (src, label) in self.sources.iter().zip(&self.labels) {
+            let power = project(src, &mut w)?;
+            dut += power;
             contributors.push((label.clone(), power));
-            excite(&mut w, pair, transfer.conj() * (2. * density));
         }
-        if !output_psd.is_finite() || output_psd <= 0. {
-            return Err(error(format!("undefined noise figure at {hz} Hz")));
-        }
-        let input_psd = crate::complex::ScaledPower::from(output_psd).ratio(gain.power());
-        let nf_db = 10. * (input_psd / reference.density).log10();
-        excite(&mut u, drive, Z::new(2., 0.) / gain);
-        ac.solve_many(&mut [&mut w, &mut u], &mut vec![[0.; 2]; 2 * n]);
-        if !w.iter().chain(&u).all(|v| v.is_finite()) {
-            return Err(error(format!("non-finite forward noise solve at {hz} Hz")));
-        }
-
         let gradient = || Gradient {
             direct: vec![0.; self.parameters.len()],
             bias: vec![0.; n],
         };
         let (mut noise, mut log_gain) = (gradient(), gradient());
         self.source_partials(hz, &h, &contributors, &mut noise)?;
-        let (w, u) = (complex(&w), complex(&u));
-        for s in &self.ac {
-            let weight = difference(&h, s.rows) * Z::new(-s.g, -s.c * hz * TAU);
-            noise.add(s.axis, (weight * difference(&w, s.control)).re);
-            log_gain.add(s.axis, (weight * difference(&u, s.control)).re);
+        // Keep external noise separate through the adjoints. Subtracting hot
+        // terminations from the total could erase a quiet DUT's entire spectrum.
+        let mut output_psd = dut;
+        let mut external = None;
+        for port in &self.ports {
+            let (rhs, grad) = if port.external {
+                let (v, ports) = external.get_or_insert_with(|| (vec![0.; 2 * n], gradient()));
+                (v, ports)
+            } else {
+                (&mut w, &mut noise)
+            };
+            let power = project(&port.source, rhs)?;
+            if !port.external {
+                dut += power;
+            }
+            output_psd += power;
+            contributors.push((port.label.clone(), power));
+            if let Some(j) = port.column {
+                grad.direct[j] += power / self.parameters[j].1;
+            }
         }
-        if let Some(dc) = dc {
-            // J_dcᵀ λ = ∂objective/∂bias. Every column then needs only
-            // the local dot product with -∂F/∂p.
-            dc.solve_many(
-                &mut [&mut noise.bias, &mut log_gain.bias],
-                &mut vec![[0.; 2]; n],
-            );
-            if !noise
-                .bias
-                .iter()
-                .chain(&log_gain.bias)
-                .all(|v| v.is_finite())
-            {
-                return Err(error(format!("non-finite DC noise adjoint at {hz} Hz")));
-            }
-            for &(j, (p, q), rhs) in &self.dc {
-                for grad in [&mut noise, &mut log_gain] {
-                    grad.direct[j] += (voltage(&grad.bias, p) - voltage(&grad.bias, q)) * rhs;
-                }
-            }
+        if !dut.is_finite() || (reference.input_port.is_none() && dut <= 0.) {
+            return Err(error(format!("undefined noise figure at {hz} Hz")));
+        }
+        let input_psd = crate::complex::ScaledPower::from(dut).ratio(gain.power());
+        // For an open-circuit RF drive, 4 k T0 Z0 |H|² is k T0 G_T
+        // expressed as load voltage PSD. The source supplies the unity term.
+        let ratio = input_psd / reference.density;
+        let (nf_db, norm) = if reference.input_port.is_some() {
+            let reference_psd = gain.power().weighted(reference.density).value();
+            (
+                (10. / std::f64::consts::LN_10) * ratio.ln_1p(),
+                dut + reference_psd,
+            )
+        } else {
+            (10. * ratio.log10(), dut)
+        };
+        excite(&mut u, drive, Z::new(2., 0.) / gain);
+
+        if let Some((v, ports)) = &mut external {
+            self.propagate(
+                hz,
+                &h,
+                ac,
+                dc,
+                [&mut w, &mut u, v],
+                [&mut noise, &mut log_gain, ports],
+            )?;
+        } else {
+            self.propagate(
+                hz,
+                &h,
+                ac,
+                dc,
+                [&mut w, &mut u],
+                [&mut noise, &mut log_gain],
+            )?;
         }
         if let Some((j, slope)) = reference.slope {
             log_gain.direct[j] += slope;
         }
-        let d_output_psd = noise.direct;
+        let mut d_output_psd = noise.direct;
         let d_nf_db: Vec<_> = d_output_psd
             .iter()
             .zip(log_gain.direct)
-            .map(|(&ds, dlog)| (10. / std::f64::consts::LN_10) * (ds / output_psd - dlog))
+            .map(|(&ds, dlog)| (10. / std::f64::consts::LN_10) * (ds / norm - dlog * (dut / norm)))
             .collect();
-        if !nf_db.is_finite() || !d_output_psd.iter().chain(&d_nf_db).all(|v| v.is_finite()) {
+        if let Some((_, ports)) = external {
+            for (d, extra) in d_output_psd.iter_mut().zip(ports.direct) {
+                *d += extra;
+            }
+        }
+        if !nf_db.is_finite()
+            || !output_psd.is_finite()
+            || !d_output_psd.iter().chain(&d_nf_db).all(|v| v.is_finite())
+        {
             return Err(error(format!(
                 "non-finite noise figure or derivative at {hz} Hz"
             )));
@@ -813,6 +947,12 @@ impl NoiseQuadrature {
 
 fn integrate(points: &[NoiseAdjointPoint], rule: NoiseQuadrature) -> Result<(f64, Vec<f64>)> {
     let mut derivatives = vec![0.; points[0].d_output_psd.len()];
+    if points
+        .iter()
+        .all(|p| p.output_psd == 0. && p.d_output_psd.iter().all(|&d| d == 0.))
+    {
+        return Ok((0., derivatives));
+    }
     let mut variance = 0.;
     for w in points.windows(2) {
         let (a, b) = (&w[0], &w[1]);
@@ -1022,8 +1162,7 @@ D1 drain 0 detector
         let mut c = lna(NOMINAL)?;
         let output = (c.node("out").unwrap(), GROUND);
         let bias = c.operating_point(None, None, &BACKEND)?;
-        let model = Model::new(&c, &bias)?;
-        let reference = model.reference(&c, OPTIONS.resistance, false)?;
+        let (model, reference) = Model::new(&c, &bias, output, OPTIONS)?;
         let selector = c.sens_output(output)?;
         let drive = c.drive_rows("vin")?;
         let frozen =
@@ -1294,6 +1433,41 @@ D1 out 0 det area=2
                 assert_eq!(x.to_bits(), y.to_bits());
                 assert!(relative(*x, psd) < 1e-10);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn norton_input_excludes_only_one_load_even_when_silent_or_reversed() -> Result<()> {
+        for kelvin in [0., 290.] {
+            let mut b = CircuitBuilder::new();
+            let out = b.node("out");
+            b.named_current("iin", GROUND, out, Source::Dc(0.), Z::new(1., 0.))?;
+            b.record_sens_source("iin", None)?;
+            b.resistor(out, GROUND, 50.);
+            b.record_sens_resistor("rs", 50., 1.);
+            b.rf_port_at(GROUND, out, 50., 0., kelvin)?;
+            b.rf_port_at(out, GROUND, 50., 0., 300.15)?;
+            let c = b.build()?;
+            let options = NoiseAdjointOptions {
+                source: "iin",
+                resistance: SourceResistance::Fixed(50.),
+                ..OPTIONS
+            };
+            let result = c.noise_adjoint(&[1e6], (out, GROUND), options, &BACKEND)?;
+            let point = &result.points[0];
+            // Rs and the second parallel termination contribute equal currents.
+            assert!(relative(point.nf_db, 10. * 2_f64.log10()) < 1e-13);
+            let j = result
+                .parameters
+                .iter()
+                .position(|(n, _)| n == "rs")
+                .unwrap();
+            assert!(relative(point.d_nf_db[j], -0.1 / std::f64::consts::LN_10) < 1e-13);
+            assert!(point
+                .contributors
+                .iter()
+                .any(|(name, _)| &**name == "port[1]"));
         }
         Ok(())
     }

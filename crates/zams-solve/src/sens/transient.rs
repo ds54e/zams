@@ -1002,8 +1002,10 @@ Cload out 0 {cap}"
     #[test]
     #[ignore = "multi-million-step #1048 stress run, run separately with ulimit -v 1500000"]
     fn diffusion_diode_four_microseconds_under_address_space_cap() -> Result<()> {
+        // Cap the step at 1 ps so the memory test still covers millions of
+        // accepted steps when the adaptive controller needs few cutbacks.
         let deck =
-            crate::parse_spice_str(&format!("RLC filter\n{DIODE}\n.tran 10n 4u\n.end"), None)?;
+            crate::parse_spice_str(&format!("RLC filter\n{DIODE}\n.tran 10n 4u 0 1p\n.end"), None)?;
         let c = crate::parse_netlist(DIODE)?;
         let out = c.node("out").unwrap();
         let mut sim = Simulator::new(c, deck.transient_config()?, vec![], true)?;

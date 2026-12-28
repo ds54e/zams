@@ -505,7 +505,8 @@ fn rf_noise_and_loop_gain_use_the_exact_line_beyond_the_fit_band() -> Result<()>
         let mut builder = unsafe { deck.circuit_builder()? };
         let [a, b] = ["a", "b"].map(|p| builder.node(p));
         for p in [a, b] {
-            builder.rf_port(p, zams_solve::GROUND, 50., 0.)?;
+            // Compare the line alone with the scattering loss.
+            builder.rf_port_at(p, zams_solve::GROUND, 50., 0., 0.)?;
         }
         Ok((builder, a, b))
     };

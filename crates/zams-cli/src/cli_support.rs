@@ -302,6 +302,7 @@ pub(crate) fn parse_flags_with_inputs(
                     | "--poles-only"
                     | "--hot-s"
                     | "--mixed-mode"
+                    | "--ngspice-compat"
                     | "--sweep"
                     | "--sp"
                     | "--spectrum"

@@ -43,7 +43,8 @@ impl DeviceEval for NoiseDevice {
 fn fixture(law: PowerLaw) -> Result<(Circuit, Node, usize)> {
     let mut b = CircuitBuilder::new();
     let p = b.node("out");
-    b.rf_port(p, GROUND, 50., 2.)?;
+    // Isolate the device's white and power-law densities.
+    b.rf_port_at(p, GROUND, 50., 2., 0.)?;
     b.named_current("test", GROUND, p, Source::Dc(0.), Complex64::new(1., 0.))?;
     let index = b.device(Box::new(NoiseDevice {
         nodes: [GROUND, p],

@@ -22,10 +22,12 @@ fn adjoint(f: &Fixture, command: &str, options: &[&str]) -> Json {
         f.run(&[base.as_slice(), options, format].concat(), 0)
     };
     let full = run("1", &["--format", "json"]);
-    assert_eq!(full, run("4", &["--format", "json"]));
     // The result/2 preview, including its provenance, must also agree.
     let report = run("1", &["--json"]);
-    assert_eq!(report, run("4", &["--json"]));
+    for workers in ["4", "8"] {
+        assert_eq!(full, run(workers, &["--format", "json"]));
+        assert_eq!(report, run(workers, &["--json"]));
+    }
     let doc = parse(&report);
     let table = &doc["runs"].array()[0]["table"];
     let result = parse(&full);
@@ -165,6 +167,104 @@ fn noise_figure_and_output_psd_match_rebiased_amplifier() {
                 1e-4,
             );
         }
+    }
+}
+
+#[test]
+fn ordinary_source_with_rf_load_counts_the_source_resistor_once() {
+    for (drive, source, sign) in [
+        ("Vin in 0 ac 1\nRs in out 50", "Vin", 1.),
+        ("Iin 0 out ac 1\nRs out 0 50", "Iin", -1.),
+    ] {
+        let f = Fixture::new(&format!(
+            "explicit source resistor\n.temp 27\n{drive}\nP2 out 0 z0=50\n.noise v(out) {source} lin 1 1meg 1meg"
+        ));
+        // The input PSD is 4 k T Rs for Vin and 4 k T / Rs for Iin.
+        // Tracking Rs cancels that slope. The load affects only the total PSD.
+        let slope = sign * 10. / std::f64::consts::LN_10 / 50.;
+        for (flags, derivative) in [
+            (&["--sens"][..], slope),
+            (&["--sens", "--rs", "50"], slope),
+            (&["--sens", "--rs", "Rs"], 0.),
+        ] {
+            let result = sweep(&f, "noise", flags);
+            let rows = result["rows"].array();
+            assert!(rows.iter().any(|r| r.array()[4].string() == "rs"));
+            for row in rows {
+                let expected = if row.array()[4].string() == "rs" {
+                    derivative
+                } else {
+                    0.
+                };
+                assert_eq!(row.at(2), 0.);
+                assert_eq!(row.at(7), expected);
+                near(row.at(1), 1.380649e-23 * (300.15 + 290.) * 50., 1e-13);
+            }
+        }
+    }
+}
+
+#[test]
+fn rf_noise_sensitivity_tracks_source_impedance_and_separates_load_noise() {
+    let f = Fixture::new(
+        "series loss
+.param z=75
+.temp 80
+P1 a 0 z0={z} noisetemp_k=77
+R1 a b 45
+P2 b 0 z0=50 noisetemp_k=350
+.noise v(b) P1 lin 1 1meg 1meg
+.sp lin 1 1meg 1meg 1",
+    );
+    let result = sweep(&f, "noise", &["--sens"]);
+    let row = result["rows"]
+        .array()
+        .iter()
+        .find(|row| row.array()[4].string() == "p1.z0")
+        .unwrap();
+    let (a, b, step) = perturbed(&f, "noise", "z", 75.);
+    near(
+        row.at(6),
+        (a["rows"].array()[0].at(1) - b["rows"].array()[0].at(1)) / (2. * step),
+        1e-7,
+    );
+    let excess = (273.15 + 80.) * 45. / (290. * 75.);
+    near(row.at(2), 10. * (1_f64 + excess).log10(), 1e-13);
+    near(
+        row.at(2),
+        sweep(&f, "sp", &[])["rows"].array()[0].at(9),
+        1e-13,
+    );
+    near(
+        row.at(7),
+        -10. * excess / (std::f64::consts::LN_10 * 75. * (1. + excess)),
+        1e-13,
+    );
+    for reference in ["75", "P1"] {
+        let result = sweep(&f, "noise", &["--sens", "--rs", reference]);
+        near(result["rows"].array()[0].at(2), row.at(2), 1e-13);
+    }
+
+    let lossless =
+        Fixture::new("through\nP1 x 0 noise=off\nP2 x 0 noise=off\n.noise v(x) P1 lin 3 1k 3k");
+    for row in sweep(&lossless, "noise", &["--sens"])["rows"].array() {
+        assert_eq!([row.at(1), row.at(2), row.at(6), row.at(7)], [0.; 4]);
+    }
+}
+
+#[test]
+fn named_port_reference_selects_the_source_for_a_separate_norton_drive() {
+    let f = Fixture::new(
+        "Norton drive with source port
+Iin 0 in ac 1
+P1 in 0 z0=50 noisetemp_k=77
+R1 in out 50 temp=16.85
+P2 out 0 z0=50
+.noise v(0,out) Iin lin 1 1meg 1meg",
+    );
+    let result = sweep(&f, "noise", &["--sens", "--rs", "P1"]);
+    for row in result["rows"].array() {
+        near(row.at(2), 10. * 2_f64.log10(), 1e-13);
     }
 }
 

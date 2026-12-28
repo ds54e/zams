@@ -43,10 +43,12 @@ Touchstone nport inputs allow 5e-4 rounding above unity gain and up to 0.02 abso
 imaginary part at DC. A passivity error includes a JSON object on stderr with
 frequency_hz, sigma_max and limit. A causal passive fit must meet -60 dB relative RMS.
 Two-port noise figures use port 1 as input, matched terminations and T0=290 K.
+Source and load port noise are excluded. Unselected ports terminate the DUT.
+  --ngspice-compat     Default port thermal noise to off instead of on at 290 K.
 Rn is in ohms. Gamma_opt uses rectangular coordinates. Undefined values are NaN in CSV
 and null in JSON. For a noiseless DUT with forward gain, Gamma_opt is reported as zero.";
 
-const KT0: f64 = 1.380649e-23 * 290.0;
+const KT0: f64 = 1.380649e-23 * zams_solve::RF_T0_K;
 
 fn conj(v: Z) -> Z {
     Z::new(v.re, -v.im)

@@ -42,6 +42,15 @@ enum Passive {
     C(usize),
 }
 
+// In a sensitivity circuit the source and its series impedance share a KVL row.
+#[derive(Clone, Debug)]
+pub(super) struct SeriesPort {
+    pub name: String,
+    pub row: Node,
+    pub z0: f64,
+    pub kelvin: f64,
+}
+
 // Keep card order even when a native or controlled device separates
 // passive runs. Most analyses never request the owned sensitivity list.
 #[derive(Clone, Debug, Default)]
@@ -55,6 +64,7 @@ pub(super) struct Devices {
     bjts: Vec<String>,
     jfets: Vec<String>,
     tlines: Vec<String>,
+    pub(super) ports: Vec<SeriesPort>,
 }
 impl Devices {
     pub(super) fn reserve(&mut self, n: usize) {
@@ -230,6 +240,31 @@ pub(super) enum Device {
 }
 
 impl CircuitBuilder {
+    /// Complete a named voltage branch with the port's series impedance.
+    /// Its one-sided voltage noise is 4 k T Z0 on the same KVL row.
+    pub fn sens_port_impedance(
+        &mut self,
+        name: &str,
+        row: Node,
+        z0: f64,
+        kelvin: f64,
+    ) -> Result<()> {
+        super::check_port_temperature(kelvin)?;
+        if !z0.is_finite() || z0 <= 0. {
+            return Err(error("invalid RF reference impedance"));
+        }
+        let branch = (row, GROUND);
+        self.add_voltage_control(row, row, GROUND, z0)?;
+        self.record_sens_gain(&format!("{name}.z0"), branch, branch, z0, true)?;
+        self.sens_devices.ports.push(SeriesPort {
+            name: name.into(),
+            row,
+            z0,
+            kelvin,
+        });
+        Ok(())
+    }
+
     /// Register a named source supplied by a front end. Preserve the declared
     /// phase in degrees even when the magnitude is zero. PWL samples passed
     /// through this interface represent external data with no DC parameter.

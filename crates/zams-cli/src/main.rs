@@ -124,6 +124,10 @@ fn run(writer: &mut Option<ReservedStdout>) -> Result<ExitCode> {
     {
         return personality::dispatch(&args);
     }
+    // Accept the dialect switch before a command or positional deck too.
+    if args.len() > 1 && args[0] == "--ngspice-compat" {
+        args.rotate_left(1);
+    }
     // Touchstone step responses own their CSV and collision checks.
     if analysis::passive_step::handles(&args) {
         analysis::passive_step::run(&args)?;

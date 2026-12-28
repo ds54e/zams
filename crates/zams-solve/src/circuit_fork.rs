@@ -1016,6 +1016,15 @@ impl Core {
             for port in &self.rf_ports {
                 layout.nodes(&[port.p, port.n]);
                 params.word(port.z0.to_bits());
+                params.word(port.noise_kelvin.to_bits());
+            }
+        }
+        if !self.sens_devices.ports.is_empty() {
+            layout.bytes(b"Series RF ports");
+            layout.word(self.sens_devices.ports.len() as u64);
+            for port in &self.sens_devices.ports {
+                layout.nodes(&[port.row]);
+                params.numbers(&[port.z0, port.kelvin]);
             }
         }
         if self.passive_rlc {

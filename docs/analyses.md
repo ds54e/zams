@@ -196,10 +196,40 @@ With a 1 MHz LO, `zams hb --netlist rf_mixer.sp --probe 'v(out)' --pac 100k` giv
 | Envelope | `rf --engine envlp` with one carrier and `--am`, `--pulse`, `--pwl` or `--iq`. Use `--dtau` ≥ two periods or `--adaptive --stop SEC` |
 | Crystal | `hb --autonomous --fund-band 9meg,11meg --resonator Lm,Rm,Cm --probe 'v(x)'` checks startup and full-circuit stability |
 
-For ngspice ports such as `V1 in 0 DC 0 AC 1 portnum 1 z0 50`, `portnum`
-and `z0` accept spaces or `=` in either order. The default is 50 Ω. SP excites
-each port in turn. DC and AC drive the port through its impedance. Without
+On a voltage source, `portnum` or `z0` identifies an RF port. For example,
+`V1 in 0 DC 0 AC 1 portnum 1 z0 50` specifies both. The two options accept
+spaces or `=` in either order. The default is 50 Ω. Port noise options on a
+plain voltage source are an error. SP excites each selected port in turn.
+DC and AC drive the port through its impedance. Without
 `.ac` or a grid override, `zams ac` uses the `.sp` grid for these ports.
+
+In `.noise`, every RF port contributes independent Johnson noise, even when
+the input reference is another source. Native runs default to `noise=on`
+and `noisetemp_k=290`. The ngspice batch interface and `--ngspice-compat`
+default to `noise=off`. Set `.options portnoise=on` or `.options portnoise=off`
+to change the deck default. An explicit setting on a port takes precedence.
+`noise=1` and `noisy=1` enable noise. `noise=0` and `noisy=0` silence it.
+
+For example, `P1 in 0 z0=50 noise=on noisetemp_k=77` has an open-circuit
+voltage PSD of `4 k · 77 K · 50 Ω`. The temperature must be finite and at
+least 0 K. It stays fixed across `.temp` sweeps. Bare `noisetemp` is rejected
+because Celsius and Kelvin differ by 273.15 degrees. Silencing a port leaves
+its impedance, DC bias and signal gain unchanged.
+
+For a matched two-port, the linear noise factor is
+`F = 1 + N_DUT,out / (k · 290 K · B · G_T)`. Here `B` is the bandwidth,
+`G_T = |S21|²` and `N_DUT,out` is the output noise power generated inside
+the device under test. The reported noise figure is `10 log10(F)` in dB.
+SP excludes the selected source and load from DUT noise. Unselected ports
+remain inside the measured circuit and contribute noise when enabled.
+
+For `noise --sens`, an RF input uses its open-circuit drive and reference
+impedance at 290 K. The noise figure excludes that port and the first other
+port across the output nodes, in either polarity. All enabled ports contribute
+to the total output PSD. An ordinary voltage or current input keeps the
+50 Ω default at circuit temperature even with an RF load. With an explicit
+source resistor, `--rs Rs` tracks its resistance and temperature when computing
+the noise figure and its derivatives.
 
 Driven HB, QPHB, forced PSS and PAC reject growing Floquet modes. Proven unstable orbits exit 4 (`DRIVEN_ORBIT_UNSTABLE`) and unresolved stability exits 5. JSON tables contain `stability`, `reason_code` and no result rows. Event shooting refines steps to resolve rapid continuous growth before accepting a stable return.
 
