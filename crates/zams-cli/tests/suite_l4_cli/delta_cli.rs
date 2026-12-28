@@ -50,6 +50,7 @@ impl Case {
         };
         let serial = solve("1");
         assert_eq!(serial, solve("4"));
+        assert_eq!(serial, solve("8"));
         assert_eq!(serial, solve("auto"));
         let doc = json::parse(&serial);
         assert_eq!(doc["schema"].string(), "zams.result/2");
@@ -105,6 +106,65 @@ impl Case {
                 rows.last().unwrap().at(i)
             );
         }
+    }
+
+    // The preview stops at 20 rows. Keep the thread comparisons above and
+    // read every sample from the same trajectory for comparisons with sim.
+    fn full_delta(&self, edit: &str) -> Json {
+        let doc = self.delta(edit);
+        self.run(&["delta", "base.sp", "edited.sp", "-o", "wave.json"], 0);
+        let full = json::parse(&fs::read_to_string(self.0.join("wave.json")).unwrap());
+        assert_eq!(
+            doc["summary"]["trajectory_sha256"].string(),
+            full["summary"]["trajectory_sha256"].string()
+        );
+        full
+    }
+
+    fn adaptive_voltage(&self, edit: &str, probe: &str) -> f64 {
+        self.adaptive_voltage_with_slew(edit, probe, 0.)
+    }
+
+    fn adaptive_voltage_with_slew(&self, edit: &str, probe: &str, max_slew: f64) -> f64 {
+        let doc = self.full_delta(edit);
+        let s = &doc["summary"];
+        assert!(matches!(s["certified"], Json::False), "{edit}");
+        assert_eq!(s["mode"].string(), "cold_fallback");
+        assert_eq!(s["reused_partitions"].number(), 0.);
+        let rows = doc["runs"].array()[0]["table"]["rows"].array();
+        let output = self.run(&["sim", "edited.sp"], 0);
+        let mut csv = output.lines();
+        assert_eq!(csv.next().unwrap(), format!("time_s,{probe}"));
+        let mut last = None;
+        // Delta also samples the bias and may include off-clock corners.
+        for line in csv {
+            let (time, value) = line.split_once(',').unwrap();
+            let t: f64 = time.parse().unwrap();
+            let reference: f64 = value.parse().unwrap();
+            let row = rows
+                .iter()
+                .find(|r| (r.at(0) - t).abs() <= 8. * f64::EPSILON * t)
+                .unwrap();
+            let actual = row.at(1);
+            if row.at(0).to_bits() == t.to_bits() {
+                assert_eq!(actual.to_bits(), reference.to_bits(), "{edit} at {t:e}");
+            } else {
+                // 90 × 100 ps and 9 × 1 ns round to adjacent times.
+                // A fast oscillation can move by more than one voltage ULP
+                // over that time difference, especially late in a long run.
+                assert_eq!(row.at(0).to_bits().abs_diff(t.to_bits()), 1);
+                assert!(
+                    actual.to_bits().abs_diff(reference.to_bits()) <= 1
+                        || (actual - reference).abs() <= max_slew * (row.at(0) - t).abs(),
+                    "{edit} at {t:e}"
+                );
+            }
+            last = Some(reference);
+        }
+        let endpoint = s["endpoints"][probe].number();
+        assert_eq!(endpoint, rows.last().unwrap().at(1));
+        assert_eq!(endpoint.to_bits(), last.unwrap().to_bits());
+        endpoint
     }
 }
 
@@ -186,7 +246,7 @@ R1 rail out 1k
 C1 out 0 1p
 R2 rail quiet 1k
 C2 quiet 0 3p
-.tran 200p 8n
+.tran 200p 8n 0 2p
 .end";
     let case = Case::new(base);
     // With no output cards, look up the elaborated nodes. Use the same
@@ -202,7 +262,7 @@ C2 quiet 0 3p
         let s = &doc["summary"];
         assert_eq!(s["mode"].string(), mode);
         let table = &doc["runs"].array()[0]["table"];
-        assert_eq!(table["total_rows"].number(), 41.);
+        assert_eq!(table["total_rows"].number(), 4001.);
         assert_eq!(table["rows"].array().len(), 20);
         assert!(matches!(table["truncated"], Json::True));
         let cold = cold_spice_netlist(&edit).unwrap();
@@ -220,6 +280,213 @@ C2 quiet 0 3p
         assert!(text.contains(&format!("mode={mode}")));
         assert!(text.contains(s["trajectory_sha256"].string()));
     }
+}
+
+#[test]
+fn narrow_current_pulse_and_ringing_step_use_adaptive_endpoints() {
+    let pulse = "Current pulse between output samples
+V1 a 0 1
+R1 a c 1k
+R2 c 0 1k
+C1 c 0 2p
+Ip 0 c PULSE(0 2m 9.4273n 10p 10p 500p 20n)
+.tran 1n 10n
+.print tran v(c)
+.end";
+    let rlc = "Underdamped step
+V1 a 0 PWL(0 0 75p 1)
+R1 a b 8
+L1 b c 10n
+C1 c 0 10p
+.tran 1.4n 5n
+.print tran v(c)
+.end";
+    for (deck, expected) in [(pulse, 0.8777), (rlc, 1.1340)] {
+        let value = Case::new(deck).adaptive_voltage(deck, "v(c)");
+        assert!((value - expected).abs() < 1e-4);
+    }
+}
+
+#[test]
+fn resolved_ramps_with_underresolved_responses_match_adaptive_sim() {
+    let rc = "Triangular drive, 2 ns time constant
+V1 rail 0 PWL(0 0 2.5n 1 5n 0)
+R1 rail out 2k
+C1 out 0 1p
+.tran 1n 6n
+.print tran v(out)
+.end";
+    // Both rings have y'' + 0.02 y' + y = a in ns. A 3-step ramp
+    // passes the source-width gate, and only the second deck has L.
+    let gyrator = "Gyrator-C ring
+V1 a 0 PWL(0 0 3n 1)
+G1 0 x a y 1m
+G2 0 y x 0 1m
+C1 x 0 1p
+C2 y 0 1p
+R1 x 0 50k
+.tran 1n 10n
+.print tran v(y)
+.end";
+    let rlc = "RLC ring
+V1 a 0 PWL(0 0 3n 1)
+R1 a x 20
+L1 x y 1u
+C1 y 0 1p
+.tran 1n 10n
+.print tran v(y)
+.end";
+    for (deck, probe, exact) in [
+        (rc, "v(out)", 0.247016),
+        (gyrator, "v(y)", 1.358259),
+        (rlc, "v(y)", 1.358259),
+    ] {
+        let base = deck.replace("out 2k", "out 1k");
+        Case::new(&base).adaptive_voltage(deck, probe);
+        // Tighten both inputs for an independent check against the
+        // analytic ramp responses, keeping the coarse display interval.
+        let tight = |sp: &str| sp.replace(".tran", ".options reltol=1e-8 vntol=1e-11\n.tran");
+        let endpoint = Case::new(&tight(&base)).adaptive_voltage(&tight(deck), probe);
+        assert!((endpoint - exact).abs() < 1e-5, "{deck}: {endpoint}");
+    }
+}
+
+// The 5 mA sink biases x at 5 V and y at 4.9 V. Scaling the local
+// estimates by the biased voltage admits all 100 steps at RELTOL=1e-3
+// even though BE damps y to 6.126 V at 10 ns.
+const BIASED_GYRATOR: &str = "Biased gyrator-C ring
+V1 a 0 PWL(0 5 3n 6)
+I1 y 0 5m
+G1 0 x a y 1m
+G2 0 y x 0 1m
+C1 x 0 1p
+C2 y 0 1p
+R1 x 0 50k
+.options reltol=1e-3
+.tran 1n 10n 0 100p
+.print tran v(y)
+.end";
+
+fn check_biased_gyrator(deck: &str) {
+    let endpoint = Case::new(deck).adaptive_voltage(deck, "v(y)");
+    assert!((endpoint - 6.258259).abs() < 0.005, "{endpoint}");
+}
+
+#[test]
+fn biased_gyrator_accumulates_damping_despite_small_local_errors() {
+    check_biased_gyrator(BIASED_GYRATOR);
+}
+
+#[test]
+fn biased_gyrator_with_a_clock_corner_at_every_sample_matches_sim() {
+    check_biased_gyrator(&BIASED_GYRATOR.replace(
+        ".options",
+        "V3 clk 0 PULSE(0 1 0 100p 100p 100p 400p)\nR3 clk 0 1k\n.options",
+    ));
+}
+
+// Both 100 ps and 50 ps backward Euler suppress the growing mode,
+// leaving y near 1.018 V. Only the unrelated quiet island is edited.
+const NEGATIVE_DAMPING_GYRATOR: &str = "Negative-damping gyrator ring
+V1 a 0 PWL(0 0 500n 1)
+I1 y 0 PWL(0 0 500n 1m)
+G1 0 x a y 1m
+G2 0 y x 0 1m
+G3 0 x x 0 20u
+C1 x 0 1p
+C2 y 0 1p
+V2 r 0 1
+R2 r quiet 1k
+C3 quiet 0 1p
+.options reltol=1e-3 vntol=1u
+.tran 1n 500n 0 100p
+.print tran v(y)
+.end";
+
+fn check_negative_damping_gyrator(base: &str) {
+    let edited = base.replace("R2 r quiet 1k", "R2 r quiet 2k");
+    // Allow at most 1 V/ns of slew only at adjacent floating-point times.
+    let endpoint = Case::new(base).adaptive_voltage_with_slew(&edited, "v(y)", 1e9);
+    assert!((endpoint - 1.018).abs() > 0.1, "{endpoint}");
+}
+
+#[test]
+fn negative_damping_gyrator_rejects_reuse_after_a_quiet_edit() {
+    check_negative_damping_gyrator(NEGATIVE_DAMPING_GYRATOR);
+}
+
+#[test]
+fn negative_damping_gyrator_with_an_unrelated_clock_matches_sim() {
+    check_negative_damping_gyrator(&NEGATIVE_DAMPING_GYRATOR.replace(
+        ".options",
+        "V3 clk 0 PULSE(0 1 0 100p 100p 400p 1n)\nR3 clk 0 1k\n.options",
+    ));
+}
+
+#[test]
+fn resolved_clock_edges_still_expose_accumulated_gyrator_damping() {
+    // The 100 ps edges above already fail the two-interval source check.
+    // With 200 ps edges the replay runs, restarting four times per ns.
+    check_negative_damping_gyrator(&NEGATIVE_DAMPING_GYRATOR.replace(
+        ".options",
+        "V3 clk 0 PULSE(0 1 0 200p 200p 300p 1n)\nR3 clk 0 1k\n.options",
+    ));
+    // Stagger two resolved clocks so every 100 ps tick is a corner.
+    // Allow enough local error for the biased ring to reach the replay.
+    check_biased_gyrator(&BIASED_GYRATOR.replace(
+        ".options reltol=1e-3",
+        "V3 clk 0 PULSE(0 1 0 200p 200p 200p 800p)
+R3 clk 0 1k
+V4 clk2 0 PULSE(0 1 100p 200p 200p 200p 800p)
+R4 clk2 0 1k
+.options reltol=3e-3",
+    ));
+}
+
+#[test]
+fn certified_rc_edit_matches_adaptive_sim_at_every_print_time() {
+    let base = "Two RC islands
+V1 rail 0 PWL(0 0 4n 1 8n 0.4)
+R1 rail out 1k
+C1 out 0 1p
+R2 rail quiet 1k
+C2 quiet 0 3p
+.options reltol=1e-3 vntol=1u
+.tran 1n 8n 0 1p
+.print tran v(out) v(quiet)
+.end";
+    let case = Case::new(base);
+    let doc = case.full_delta(&base.replace("out 1k", "out 2k"));
+    let s = &doc["summary"];
+    assert!(matches!(s["certified"], Json::True), "{s:?}");
+    assert_eq!(s["dirty_partitions"].number(), 1.);
+    assert_eq!(s["reused_partitions"].number(), 2.);
+    let rows = doc["runs"].array()[0]["table"]["rows"].array();
+    let output = case.run(&["sim", "edited.sp"], 0);
+    let mut csv = output.lines();
+    assert_eq!(csv.next(), Some("time_s,v(out),v(quiet)"));
+    let mut peak: f64 = 0.;
+    for k in 1..=8 {
+        let row = &rows[k * 1000];
+        let mut fields = csv
+            .next()
+            .unwrap()
+            .split(',')
+            .map(|s| s.parse::<f64>().unwrap());
+        let t = fields.next().unwrap();
+        assert!((row.at(0) - t).abs() <= 8. * f64::EPSILON * t);
+        for i in [1, 2] {
+            let v = fields.next().unwrap();
+            let error = (row.at(i) - v).abs();
+            peak = peak.max(error);
+            assert!(
+                error <= 1e-6 + 1e-3 * v.abs(),
+                "column {i} at {t:e}: {error:e}"
+            );
+        }
+    }
+    assert!(csv.next().is_none());
+    assert!(peak <= 55e-6, "peak RC error {peak:e} V");
 }
 
 #[test]

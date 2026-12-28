@@ -42,7 +42,7 @@ pub struct DeltaAdjointConfig {
     /// Zero selects DC.
     pub frequency_hz: f64,
     pub workers: usize,
-    /// Relative Euclidean residual limit for each solve, including fallback.
+    /// Maximum componentwise backward error for each solve, including fallback.
     pub tol: f64,
 }
 
@@ -446,7 +446,6 @@ pub struct DeltaAdjointCache {
     config: DeltaAdjointConfig,
     lu: HelixLu,
     rhs: Pair,
-    rhs_norms: [f64; 2],
     base: Pair,
     columns: BTreeMap<usize, Pair>,
     values: Vec<f64>,
@@ -539,7 +538,6 @@ impl DeltaAdjointCache {
             config,
             lu,
             rhs,
-            rhs_norms,
             base,
             columns: BTreeMap::new(),
             values,
@@ -599,8 +597,9 @@ impl DeltaAdjointCache {
         woodbury(&self.base, &updates)
     }
 
-    // One sparse pass over the live physical circuit, independent of the
-    // low-rank projection. Use the actual RHS norms even for tiny drives.
+    // Measure each KCL and KVL equation in its own units. A short has a
+    // zero RHS but can subtract two large voltages. Conversely a small
+    // drive in an unrelated row must not disappear under a global scale.
     fn certify(&self, x: Pair, coefficients: &[Z]) -> Trial<(Pair, [f64; 2])> {
         if !x.finite() {
             return Err(NonFinite);
@@ -608,23 +607,40 @@ impl DeltaAdjointCache {
         let sums = |rhs: &[Z]| {
             rhs.iter()
                 .copied()
-                .map(ComplexSum::from)
+                .map(|b| (ComplexSum::from(b), b.abs()))
                 .collect::<Vec<_>>()
         };
         let mut r = sums(&self.rhs.forward);
         let mut s = sums(&self.rhs.adjoint);
+        // Combine parallel stamps before taking |A| so cancelling gains
+        // cannot inflate the denominator. Retain low words in the residual.
+        let mut matrix = BTreeMap::<_, ComplexSum>::new();
         self.net.entries(coefficients, |i, j, y| {
-            r[i].add_product(y * -1., x.forward[j]);
-            s[j].add_product(y.conj() * -1., x.adjoint[i]);
+            matrix.entry((i, j)).or_default().add(y);
         });
-        let length =
-            |v: Vec<ComplexSum>| v.into_iter().fold(0_f64, |a, b| a.hypot(b.value().abs()));
-        let relative = [length(r) / self.rhs_norms[0], length(s) / self.rhs_norms[1]];
-        if relative.iter().any(|r| !r.is_finite()) {
-            return Err(NonFinite);
+        for ((i, j), y) in matrix {
+            let a = y.value().abs();
+            r[i].0.add_scaled(y, x.forward[j] * -1.);
+            r[i].1 += a * x.forward[j].abs();
+            s[j].0.add_scaled(y.conj(), x.adjoint[i] * -1.);
+            s[j].1 += a * x.adjoint[i].abs();
         }
-        if relative.iter().any(|&r| r > self.config.tol) {
-            return Err(ResidualExceeded);
+        let mut relative = [0_f64; 2];
+        for (peak, rows) in relative.iter_mut().zip([r, s]) {
+            for (residual, scale) in rows {
+                let magnitude = residual.value().abs();
+                if !magnitude.is_finite() || !scale.is_finite() {
+                    return Err(NonFinite);
+                }
+                // An identically zero equation contributes zero, with no
+                // absolute floor that could hide a failed tiny solve.
+                if magnitude != 0. {
+                    *peak = peak.max(magnitude / scale);
+                }
+            }
+            if *peak > self.config.tol {
+                return Err(ResidualExceeded);
+            }
         }
         Ok((x, relative))
     }
@@ -1166,6 +1182,36 @@ mod tests {
         );
         assert_eq!((result.rank, result.new_factorizations), (2, 1));
         cold_error(&cache, &result, &elements, &b, 0, 1e-12)?;
+        Ok(())
+    }
+
+    #[test]
+    fn backward_error_rejects_a_bad_small_row_despite_cancelling_stamps() -> Result<()> {
+        let elements = [
+            Conductance(Node(0), GROUND, 1.),
+            Conductance(Node(1), GROUND, 1.),
+            Vccs(Node(0), GROUND, Node(0), GROUND, 1e14),
+            Vccs(Node(0), GROUND, Node(0), GROUND, -1e14),
+        ];
+        let tiny = Z::new(1e-80, 0.);
+        let b = [tiny, ONE];
+        let cache = DeltaAdjointCache::new(&elements, &b, &b, Default::default())?;
+        let coefficients = [ONE, ONE, ONE * 1e14, ONE * -1e14];
+        for forward in [true, false] {
+            let mut x = Pair {
+                forward: b.to_vec(),
+                adjoint: b.to_vec(),
+            };
+            if forward {
+                x.forward[0] = tiny * 2.;
+            } else {
+                x.adjoint[0] = tiny * 2.;
+            }
+            assert!(matches!(
+                cache.certify(x, &coefficients),
+                Err(ResidualExceeded)
+            ));
+        }
         Ok(())
     }
 

@@ -39,7 +39,7 @@ impl Measurement<'_> {
         Ok(pair)
     }
 
-    fn load(&self, path: &Path) -> Result<LoadedDeck> {
+    fn load(&self, path: &Path, point: usize) -> Result<LoadedDeck> {
         let analysis = if self.hz == 0. { "op" } else { "ac" };
         let deck = load_single_deck(path, &BTreeMap::new(), false, Some(analysis))?;
         if !deck.typed.is_empty()
@@ -62,6 +62,9 @@ impl Measurement<'_> {
                 "set a nonzero AC drive on an independent source",
             ));
         }
+        // Check the complete, bound circuit before either adjoint removes
+        // parameter stamps from its fixed driver.
+        crate::soa::check_assertions(&deck, crate::soa::Scope::Point(point))?;
         Ok(deck)
     }
 }
@@ -143,14 +146,14 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<()> {
     }
     outcome::phase(Exit::Input);
     match (mode, paths.as_slice()) {
-        (Some("--pex-sens"), [path]) => pex(out, &measurement, &measurement.load(path)?, &tags),
+        (Some("--pex-sens"), [path]) => pex(out, &measurement, &measurement.load(path, 0)?, &tags),
         (Some("--pex-sens"), _) => Err(Exit::Usage.error("--pex-sens requires one extracted deck")),
         _ if !tags.is_empty() => Err(Exit::Usage.error("--pex-tag requires --pex-sens")),
         (_, [base, edited]) => eco(
             out,
             &measurement,
-            measurement.load(base)?,
-            measurement.load(edited)?,
+            measurement.load(base, 0)?,
+            measurement.load(edited, 1)?,
         ),
         _ => Err(Exit::Usage.error("--sens requires a base deck and an edited deck")),
     }

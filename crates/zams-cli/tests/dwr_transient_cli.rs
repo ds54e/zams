@@ -105,6 +105,7 @@ fn diode_audit_tracks_tight_sim_and_is_worker_independent() {
         };
         let one = audit("1");
         assert_eq!(one, audit("4"));
+        assert_eq!(one, audit("8"));
         let doc = json::parse(&one);
         assert_eq!(doc["schema"].string(), "zams.result/2");
         assert_eq!(doc["command"].string(), command);
@@ -172,6 +173,141 @@ fn mos1_inverter_at_decimal_source_corners() {
     assert!(error.abs() <= s["certified_bound"].number());
     assert!(s["certified_bound"].number() <= tol);
     assert!((0.9..=1.1).contains(&(s["eta_dwr"].number() / error)));
+}
+
+#[test]
+fn settled_rc_passes_with_a_roundoff_bound() {
+    let case = Case::new();
+    // At 60 ns the 1 V replay gave zero change, while the 1.2 V
+    // replay had the opposite sign to the 1.6e-18 V correction.
+    for (high, stop) in [(1., 40), (1., 60), (1.2, 60)] {
+        let deck = format!(
+            "Settled RC load
+V1 in 0 PWL(0 0 1n {high})
+R1 in out 1k
+C1 out 0 1p
+.tran 1n {stop}n
+.end"
+        );
+        fs::write(case.0.join("settled.sp"), deck).unwrap();
+        let audit = |n| {
+            case.run(
+                &[
+                    "sim",
+                    "--dwr-audit",
+                    "settled.sp",
+                    "--probe",
+                    "v(out)",
+                    "--dwr-tol",
+                    "1m",
+                    "--threads",
+                    n,
+                    "--json",
+                ],
+                0,
+            )
+        };
+        let one = audit("1");
+        assert_eq!(one, audit("4"));
+        assert_eq!(one, audit("8"));
+        let doc = json::parse(&one);
+        assert_eq!(doc["status"].string(), "PASS");
+        let s = &doc["summary"];
+        let refined = s["refined_goal"].number();
+        let reference = s["reference_goal"].number();
+        let floor = 64. * f64::EPSILON * reference.abs().max(refined.abs()).max(1.);
+        let change = reference - refined;
+        assert!((refined - high).abs() <= floor);
+        assert!(change.abs() <= floor);
+        assert!(s["eta_dwr"].number().abs() <= floor);
+        assert!(matches!(s["effectivity_index"], Json::Null));
+        assert!(matches!(s["bound_ratio"], Json::Null));
+        let bound = s["certified_bound"].number();
+        assert!((floor..=1e-3).contains(&bound));
+        let check = &doc["checks"].array()[0];
+        assert_eq!(check["value"].number(), bound);
+        assert_eq!(check["margin"].number(), 1e-3 - bound);
+    }
+}
+
+#[test]
+fn underresolved_ring_is_inconclusive_even_when_fixed_replays_agree() {
+    let case = Case::new();
+    // At 10 rad/ns the fixed pilot and quarter-step replay both damp
+    // the ring to 1 V. The two stops gave opposite effectivity signs.
+    let a = 0.05_f64;
+    let w = (100. - a * a).sqrt();
+    let primitive = |t: f64| {
+        let (sin, cos) = (w * t).sin_cos();
+        (-a * t).exp() * ((w - a * a / w) * sin - 2. * a * cos) / 100.
+    };
+    for (step, stop) in [(10, 24.3889518), (2, 20.612627)] {
+        // Average the exact unit step response over the 10 ps ramp.
+        let truth = 1. - (primitive(stop) - primitive(stop - 0.01)) / 0.01;
+        assert!((truth - 0.89650).abs() < 1e-6);
+        let deck = format!(
+            "Ring
+V1 in 0 PWL(0 0 10p 1)
+R1 in x 1
+L1 x out 10n
+C1 out 0 1p
+.tran {step}n {stop}n
+.end"
+        );
+        fs::write(case.0.join("ring.sp"), deck).unwrap();
+        for (command, mode) in [("sim", "--dwr-audit"), ("check", "--dwr")] {
+            let audit = |n| {
+                case.run(
+                    &[
+                        command,
+                        mode,
+                        "ring.sp",
+                        "--probe",
+                        "v(out)",
+                        "--dwr-tol",
+                        "1m",
+                        "--threads",
+                        n,
+                        "--json",
+                    ],
+                    5,
+                )
+            };
+            let one = audit("1");
+            assert_eq!(one, audit("4"));
+            assert_eq!(one, audit("8"));
+            let doc = json::parse(&one);
+            assert_eq!(doc["status"].string(), "INCONCLUSIVE");
+            assert!(doc["checks"].array().is_empty());
+            assert!(!one.contains("certified_bound") && !one.contains("refined_goal"));
+            let message = doc["diagnostics"].array()[0]["message"].string();
+            let correction: f64 = message
+                .strip_prefix("DWR replay difference ")
+                .and_then(|s| s.split_once(' '))
+                .and_then(|(v, _)| v.parse().ok())
+                .unwrap_or_else(|| panic!("{one}"));
+            assert!((1. + correction - truth).abs() < 1e-4, "{message}");
+        }
+        // Even when the 104 mV correction fits the user's tolerance,
+        // the positive adjoint correction points the wrong way.
+        let out = case.run(
+            &[
+                "sim",
+                "--dwr-audit",
+                "ring.sp",
+                "--probe",
+                "v(out)",
+                "--dwr-tol",
+                "0.2",
+                "--json",
+            ],
+            5,
+        );
+        assert!(
+            out.contains("effectivity") && !out.contains("certified_bound"),
+            "{out}"
+        );
+    }
 }
 
 #[test]
@@ -283,18 +419,20 @@ fn differential_dc_goal_needs_only_the_pilot_and_has_no_effectivity() {
         "DC\nV1 hi 0 1.5\nV2 lo 0 0.5\n.tran 3n 9n 0 2n\n.end\n",
     )
     .unwrap();
-    let args = [
-        "sim",
-        "dc.sp",
-        "--dwr-audit",
-        "--probe",
-        "v(hi,lo)",
-        "--dwr-tol",
-        "1e-8",
-        "--dwr-max-rounds",
-        "1",
-    ];
-    let result = case.run(&[&args[..], &["--json"]].concat(), 0);
+    let args = |tol| {
+        [
+            "sim",
+            "dc.sp",
+            "--dwr-audit",
+            "--probe",
+            "v(hi,lo)",
+            "--dwr-tol",
+            tol,
+            "--dwr-max-rounds",
+            "1",
+        ]
+    };
+    let result = case.run(&[&args("1e-8")[..], &["--json"]].concat(), 0);
     let doc = json::parse(&result);
     let s = &doc["summary"];
     assert_eq!(s["coarse_goal"].number(), 1.);
@@ -302,5 +440,8 @@ fn differential_dc_goal_needs_only_the_pilot_and_has_no_effectivity() {
     assert_eq!(s["coarse_steps"].number(), 5.);
     assert_eq!(s["rounds"].number(), 1.);
     assert!(matches!(s["effectivity_index"], Json::Null));
-    assert!(case.run(&args, 0).contains("eta_dwr="));
+    assert!(case.run(&args("1e-8"), 0).contains("eta_dwr="));
+
+    let out = case.run(&[&args("1e-16")[..], &["--json"]].concat(), 5);
+    assert!(out.contains("round-off floor") && !out.contains("certified_bound"));
 }

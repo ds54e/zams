@@ -3,13 +3,18 @@
 //! The unit of reuse is an elaborated instance or a connected group of flat
 //! primitives. Only a voltage sense pin or an ideal grounded voltage source
 //! permits a one-way cut. Solve the entire affected cone together on the
-//! prescribed backward Euler mesh used by [crate::delta_eco]. Replaying a cut
-//! as a voltage source keeps the original SPICE device laws on both sides.
+//! backward Euler mesh, including source corners. Replaying a cut as a voltage
+//! source keeps the original SPICE device laws on both sides. If the drive or
+//! response fails the mesh checks, use adaptive integration without reuse.
 //!
 //! [cold_spice_netlist] builds an immutable baseline. [run_netlist_delta] also
 //! accepts a previous result's trajectory. Only publish reuse after checking
 //! the consumed voltages and every row of the original edited MNA system.
-//! This certifies the discrete equations, not uniqueness or integration error.
+//! For decks with storage, compare both trajectories with independent Gear-2
+//! replays to detect accumulated backward Euler damping. Both methods can
+//! damp growing modes too fast for this mesh. The certificate covers the
+//! discrete equations. The error estimates cannot guarantee a global
+//! integration error bound or uniqueness of the solution.
 
 pub use crate::delta_eco::{Certificate, DeltaConfig, DeltaRegime};
 use crate::{
@@ -66,7 +71,10 @@ pub struct NetlistDeltaRun {
     /// Present only on a certified composite, including an unchanged deck.
     pub certificate: Option<Certificate>,
     pub reused_blocks: Vec<String>,
-    /// Includes failed speculation and any cold fallback. Excludes DC and verification.
+    /// Blocks solved per grid interval for the edit, including failed speculation
+    /// and one full grid for a cold fallback. Excludes baseline construction, DC,
+    /// residual checks and the full-deck Gear-2 verification replay. This counts
+    /// partition work only and does not measure total solve cost or speedup.
     pub block_steps: usize,
 }
 
@@ -529,28 +537,38 @@ fn build<'a>(
     // the exact expanded, parameter-bound cards used for this assembly.
     c.apply_parameters_with(&template, 0, &[], &DeckModelCache::default(), |deck, b| {
         parsed = Some(deck.clone());
-        b.set_newton_tolerances(1e-11, 1e-15, 1e-12)?;
         configure(b)
     })?;
     Ok((c, parsed.unwrap()))
+}
+
+fn frozen_tolerances(b: &mut CircuitBuilder) -> Result<()> {
+    b.set_newton_tolerances(1e-11, 1e-15, 1e-12)
 }
 
 struct Input {
     design: Arc<Design>,
     lines: Vec<String>,
     circuit: Circuit,
+    tolerances: [f64; 3],
 }
 
 impl Input {
     fn parse(sp: &str) -> Result<Self> {
         let lines = cards(sp)?;
-        let (circuit, mut analysis) = build(lines.iter().map(String::as_str), |_| Ok(()))?;
+        // Keep the deck's LTE budget separate from the tighter Newton solve.
+        let mut tolerances = [0.; 3];
+        let (circuit, mut analysis) = build(lines.iter().map(String::as_str), |b| {
+            tolerances = b.newton_tolerances();
+            frozen_tolerances(b)
+        })?;
         let graph = Graph::new(&analysis, &circuit)?;
         analysis.models = Default::default();
         Ok(Self {
             design: Arc::new(Design { graph, analysis }),
             lines,
             circuit,
+            tolerances,
         })
     }
 
@@ -559,14 +577,6 @@ impl Input {
         let mut cfg = deck.transient_config()?;
         let (print, stop) = deck.tran.ok_or_else(|| error("missing .tran"))?;
         let h = print.min(cfg.max_step);
-        if !deck.options.contains_key("method") {
-            cfg.method = Method::BackwardEuler;
-        }
-        if cfg.method == Method::BackwardEuler {
-            cfg.adaptive = false;
-            cfg.initial_step = h;
-            cfg.max_step = h;
-        }
         let count = stop / h;
         let rounded = count.round();
         let steps = if rounded > 0. && (rounded - count).abs() <= 2. * f64::EPSILON * count {
@@ -580,8 +590,42 @@ impl Input {
             .map_err(|_| error("delta grid too large"))?;
         times.extend((0..steps).map(|i| i as f64 * h));
         times.push(stop);
+        // A small discrete residual cannot detect a missed pulse or the
+        // numerical damping of an LC mode. Require at least two intervals
+        // across each source segment and leave LC dynamics to LTE control.
+        let has = |kind| deck.elements().iter().any(|e| e.kind == kind);
+        if (!deck.options.contains_key("method") || cfg.method == Method::BackwardEuler)
+            && 2. * h <= self.circuit.min_source_interval()
+            && h <= self.circuit.max_source_step()
+            && !(has('l') && has('c'))
+            && !self.circuit.initial_source_jump()
+            && self.circuit.before_source_jump(0., stop).is_none()
+        {
+            cfg.method = Method::BackwardEuler;
+            cfg.adaptive = false;
+            cfg.initial_step = h;
+            cfg.max_step = h;
+            // A decimal clock and a computed PULSE corner can round to
+            // adjacent times. Prefer the actual corner to a tiny extra step.
+            let mut last = 0.;
+            while let Some(t) = self.circuit.next_break(last).filter(|&t| t < stop) {
+                if t <= last {
+                    return Err(error("non-increasing delta source corners"));
+                }
+                let i = (t / h).round() as usize;
+                if i < steps && (times[i] - t).abs() <= 8. * f64::EPSILON * t {
+                    times[i] = t;
+                } else {
+                    times.push(t);
+                }
+                last = t;
+            }
+            times.sort_unstable_by(f64::total_cmp);
+        }
         if times.windows(2).any(|w| w[0] >= w[1])
-            || steps.checked_mul(self.design.graph.blocks.len()).is_none()
+            || (times.len() - 1)
+                .checked_mul(self.design.graph.blocks.len())
+                .is_none()
         {
             return Err(error("invalid delta grid"));
         }
@@ -670,6 +714,8 @@ impl NetlistTrajectory {
             .map(|b| b.hash)
     }
 
+    /// All blocks times the number of grid intervals, on the same basis as
+    /// [NetlistDeltaRun::block_steps]. Adaptive substeps and verification are excluded.
     pub fn cold_block_steps(&self) -> usize {
         self.design.graph.blocks.len() * (self.times.len() - 1)
     }
@@ -696,30 +742,144 @@ fn transient(
     steps: &mut usize,
 ) -> Result<Vec<Wave>> {
     let mut sim = Simulator::new(c, cfg, vec![], true)?;
-    let mut rows = vec![vec![]; sim.x.len()];
-    for &t in times {
-        if t != 0. {
+    let mut rows: Vec<_> = sim.x.iter().map(|&v| vec![v]).collect();
+    if frozen {
+        for &t in &times[1..] {
             *steps += 1;
-            if frozen {
-                sim.frozen_adjoint_step(t, Method::BackwardEuler)?;
-            } else {
-                sim.advance(t)?;
+            sim.frozen_adjoint_step(t, Method::BackwardEuler)?;
+            for (row, &v) in rows.iter_mut().zip(sim.x.iter()) {
+                row.push(v);
             }
         }
-        for (row, &v) in rows.iter_mut().zip(sim.x.iter()) {
-            if !v.is_finite() {
-                return Err(error("non-finite delta trajectory"));
+    } else {
+        // Like sim, integrate through the stop and sample dense output.
+        // Forcing a landing at every display point changes the LTE history.
+        let stop = times[times.len() - 1];
+        let mut next = 1;
+        while sim.time < stop {
+            let (step, _) = sim.step(stop)?;
+            while next < times.len() && times[next] <= step.end {
+                let u = (times[next] - step.start) / (step.end - step.start);
+                for (i, row) in rows.iter_mut().enumerate() {
+                    row.push(if times[next] == step.end {
+                        sim.x[i]
+                    } else {
+                        step.node_at(Node(i), u)
+                    });
+                }
+                next += 1;
             }
-            row.push(v);
+            sim.recycle_step(step);
         }
+    }
+    if rows
+        .iter()
+        .any(|row| row.len() != times.len() || !crate::linear::all_finite(row))
+    {
+        return Err(error("invalid delta trajectory"));
     }
     Ok(rows.into_iter().map(Wave::from).collect())
 }
 
+// Start a fresh history at DC and at each source corner. Even an unrelated
+// clock can put a corner on every tick, so never spend a full tick repeating
+// the candidate's Euler step. The substep evaluates the sources at its own
+// endpoint and supplies the outgoing charge and flux history for Gear-2.
+//
+// For z = hλ the combined restart has R(z) = (496 + 225z)/((16-z)(31-15z)).
+// Both poles are positive, |R(iw)| <= 1 and R tends to zero at infinity
+// (L-stable). At small w the amplitude loss is w²/62 versus Euler's w²/2.
+fn gear_replay_step(replay: &mut Simulator, end: f64) -> Result<()> {
+    let start = replay.time;
+    if start == 0. || replay.circuit.is_corner(start) {
+        let sub_end = start + (end - start) / 16.;
+        if !(start < sub_end && sub_end < end) {
+            return Err(error("unrepresentable Gear-2 restart substep"));
+        }
+        let step = replay.frozen_adjoint_step(sub_end, Method::BackwardEuler)?;
+        replay.recycle_step(step);
+    }
+    let step = replay.frozen_adjoint_step(end, Method::Gear2)?;
+    replay.recycle_step(step);
+    Ok(())
+}
+
 impl Input {
+    fn check_lte(&self, cfg: &Config, times: &[f64], rows: &[Wave]) -> Result<()> {
+        if !self.circuit.has_storage() {
+            return Ok(());
+        }
+        let [reltol, abstol, vntol] = self.tolerances;
+        let mut limits = Vec::with_capacity(rows.len());
+        for (i, wave) in rows.iter().enumerate() {
+            // All KVL rows (including inductors and controlled voltage
+            // sources) have current unknowns, so their absolute floor is in A.
+            let atol = if self.circuit.source_branch(i) {
+                abstol
+            } else {
+                vntol
+            };
+            // Scale each row by its peak-to-peak excursion. A DC offset
+            // must not buy a larger budget for damping the same signal.
+            let (lo, hi) = wave
+                .iter()
+                .fold((wave[0], wave[0]), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+            let tol = atol + reltol * (hi - lo);
+            // The former BE step-doubling test allowed 2 tolerances for
+            // half the estimated error. Gear-2 estimates the full BE error.
+            let limit = 4. * tol;
+            if !limit.is_finite() {
+                return Err(error(format!(
+                    "invalid backward Euler tolerance at row {i}"
+                )));
+            }
+            limits.push(limit);
+            // Only charge and flux states are integrated. Algebraic rows
+            // can follow a corner exactly even when their slope jumps.
+            if !self.circuit.has_charge_storage(i) {
+                continue;
+            }
+            // Each backward difference estimates the rate at the right
+            // endpoint. Start at DC with zero rate. The difference from
+            // trapezoidal integration is h² x'' / 2 to leading order, also
+            // on unequal steps around source corners and at the final stop.
+            let mut previous_rate = 0.;
+            for k in 1..times.len() {
+                let h = times[k] - times[k - 1];
+                let rate = (wave[k] - wave[k - 1]) / h;
+                let lte = 0.5 * h * (rate - previous_rate).abs();
+                if !lte.is_finite() || lte > tol {
+                    return Err(error(format!(
+                        "backward Euler LTE {lte:e} exceeds {tol:e} at sample {k}, row {i}"
+                    )));
+                }
+                previous_rate = rate;
+            }
+        }
+
+        // Carry variable-step BDF2 from its own DC state. Only compare at
+        // mesh points, never substituting a value from the candidate.
+        let mut config = cfg.clone();
+        config.method = Method::Gear2;
+        let mut replay = Simulator::new(self.circuit.worker_clone()?, config, vec![], true)?;
+        for (k, &end) in times.iter().enumerate().skip(1) {
+            gear_replay_step(&mut replay, end)?;
+            for (i, (&value, &limit)) in replay.x.iter().zip(&limits).enumerate() {
+                let diff = (rows[i][k] - value).abs();
+                if !diff.is_finite() || diff > limit {
+                    return Err(error(format!(
+                        "backward Euler / Gear-2 difference {diff:e} exceeds {limit:e} at sample {k}, row {i}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn certifiable(&self, cfg: &Config, layout: &Layout) -> bool {
         let deck = &self.design.analysis;
-        cfg.method == Method::BackwardEuler
+        !cfg.adaptive
+            && cfg.method == Method::BackwardEuler
             && !cfg.uic
             && deck.ic.is_empty()
             && deck.capacitor_ic.is_empty()
@@ -729,28 +889,33 @@ impl Input {
             && layout.complete(&self.circuit)
     }
 
+    fn adaptive(&self, times: &[f64]) -> Result<Vec<Wave>> {
+        // Newton tolerances also affect the adaptive step history.
+        // Rebuild with the deck's own settings, just as sim does.
+        let (c, deck) = build(self.lines.iter().map(String::as_str), |_| Ok(()))?;
+        let mut config = deck.transient_config()?;
+        config.spd_ldlt = c.sparse_rc_candidate();
+        transient(c, config, times, false, &mut 0)
+    }
+
     fn cold(&self) -> Result<NetlistTrajectory> {
         let (cfg, times) = self.grid()?;
         let layout = Layout::new(&self.circuit, &self.design.analysis);
-        let mut frozen = self.certifiable(&cfg, &layout);
-        let solve = |fixed| {
-            transient(
+        let fixed = || -> Result<Vec<Wave>> {
+            let rows = transient(
                 self.circuit.worker_clone()?,
                 cfg.clone(),
                 &times,
-                fixed,
+                true,
                 &mut 0,
-            )
+            )?;
+            self.check_lte(&cfg, &times, &rows)?;
+            Ok(rows)
         };
-        let rows = match solve(frozen) {
-            Ok(rows) => rows,
-            Err(_) if frozen => {
-                // A source jump or rejected stencil needs ordinary time stepping.
-                // Such a trajectory is never admitted as a frozen baseline.
-                frozen = false;
-                solve(false)?
-            }
-            Err(e) => return Err(e),
+        let (rows, frozen) = match self.certifiable(&cfg, &layout).then(fixed) {
+            Some(Ok(rows)) => (rows, true),
+            // Never reuse a trajectory after a rejected step or error check.
+            _ => (self.adaptive(&times)?, false),
         };
         Ok(NetlistTrajectory {
             design: self.design.clone(),
@@ -762,7 +927,8 @@ impl Input {
     }
 }
 
-/// Solve the complete deck once, including all voltage-source currents.
+/// Solve the complete deck, including all voltage-source currents. Retry
+/// adaptively if the frozen trajectory fails the local or Gear-2 check.
 /// The first line is the SPICE title. A transient analysis is required.
 pub fn cold_spice_netlist(sp: &str) -> Result<NetlistTrajectory> {
     Input::parse(sp)?.cold()
@@ -798,7 +964,11 @@ impl Input {
         let deck = &self.design.analysis;
         if deck.options.contains_key("rshunt")
             || deck.options.contains_key("cshunt")
-            || base.times[1] * (base.times.len() - 1) as f64 != *base.times.last()?
+            || base
+                .times
+                .iter()
+                .enumerate()
+                .any(|(i, &t)| t != i as f64 * base.times[1])
         {
             return None;
         }
@@ -900,6 +1070,7 @@ impl Input {
             Some(line.as_str())
         });
         let (c, mut local) = build(lines, |b| {
+            frozen_tolerances(b)?;
             for pin in cuts {
                 let node = b
                     .existing_node(pin)
@@ -939,7 +1110,7 @@ impl Input {
         &self,
         cone: &Names,
         base: &NetlistTrajectory,
-        config: Config,
+        config: &Config,
         layout: Layout,
         work: &mut usize,
     ) -> Result<Candidate> {
@@ -967,7 +1138,7 @@ impl Input {
         } else {
             let (c, local) = self.restricted(cone, &cuts, base)?;
             let mut steps = 0;
-            let solved = transient(c, config, &base.times, true, &mut steps);
+            let solved = transient(c, config.clone(), &base.times, true, &mut steps);
             *work = steps * cone.len();
             (local, solved?)
         };
@@ -1149,7 +1320,6 @@ impl Candidate {
                 .flat_map(|ch| ch.currents[i].iter().copied())
                 .collect();
         }
-        self.trajectory.frozen = true;
         Ok((self.trajectory, cert))
     }
 }
@@ -1162,17 +1332,28 @@ impl Input {
         detail: impl Into<String>,
         work: usize,
     ) -> Result<NetlistDeltaRun> {
-        let trajectory = self.cold()?;
-        Ok(NetlistDeltaRun {
-            block_steps: work + trajectory.cold_block_steps(),
-            trajectory,
+        Ok(self.cold()?.into_fallback(diff, reason, detail, work))
+    }
+}
+
+impl NetlistTrajectory {
+    fn into_fallback(
+        self,
+        diff: NetlistEcoDiff,
+        reason: DeltaFallbackReason,
+        detail: impl Into<String>,
+        work: usize,
+    ) -> NetlistDeltaRun {
+        NetlistDeltaRun {
+            block_steps: work + self.cold_block_steps(),
+            trajectory: self,
             diff,
             regime: DeltaRegime::ChaoticFallback1x,
             fallback_reason: Some(reason),
             fallback_detail: Some(detail.into()),
             certificate: None,
             reused_blocks: vec![],
-        })
+        }
     }
 }
 
@@ -1183,6 +1364,12 @@ impl Input {
 ///
 /// For netlist certification, `boundary_tol` (V) and `wf_tol` (A) can tighten
 /// the 1e-12 KVL and KCL limits respectively. Cut voltages must match bitwise.
+/// Screen local charge and flux errors against the row tolerance, defined as
+/// VNTOL for voltages or ABSTOL for currents plus RELTOL times that row's
+/// peak-to-peak swing. On decks with storage, every row must also agree with
+/// an independent Gear-2 replay within four row tolerances at each step.
+/// A growing oscillation beyond the mesh resolution can be damped by both
+/// backward Euler and Gear-2 and escape this check.
 pub fn run_netlist_delta<'a>(
     base_sp: &str,
     edited_sp: &str,
@@ -1292,14 +1479,21 @@ pub fn run_netlist_delta<'a>(
         );
     }
     let mut work = 0;
-    let candidate = match edited.compose(&cone, cache, config, layout, &mut work) {
+    let candidate = match edited.compose(&cone, cache, &config, layout, &mut work) {
         Ok(candidate) => candidate,
         Err(e) => return edited.fallback(diff, BlockSolve, e.to_string(), work),
     };
-    let (trajectory, certificate) = match candidate.verify(&edited.circuit, cfg) {
+    let (mut trajectory, certificate) = match candidate.verify(&edited.circuit, cfg) {
         Ok(result) => result,
         Err(e) => return edited.fallback(diff, Verification, e.to_string(), work),
     };
+    // The full MNA check restores shared rail currents before the replay.
+    // On failure discard every speculative row and skip a second frozen solve.
+    if let Err(e) = edited.check_lte(&config, &trajectory.times, &trajectory.rows) {
+        trajectory.rows = edited.adaptive(&trajectory.times)?;
+        return Ok(trajectory.into_fallback(diff, Verification, e.to_string(), work));
+    }
+    trajectory.frozen = true;
     Ok(NetlistDeltaRun {
         regime: DeltaRegime::SynchronousReuse,
         fallback_reason: None,
@@ -1339,7 +1533,8 @@ Vin n0 0 pulse(0 0.7 100p 80p 80p 1.5n 3n)
         for i in 1..=12 {
             writeln!(sp, "X{i} n{} n{i} cell r={{load}} c={{cap}}", i - 1).unwrap();
         }
-        sp.push_str(".tran 20p 8n\n.end\n");
+        // Resolve the 80 ps edges and their propagation through all stages.
+        sp.push_str(".tran 20p 8n 0 80f\n.end\n");
         sp
     }
 
@@ -1454,6 +1649,156 @@ Cload 0 out plate
         let run = check_fallback(sp, &edited, &base, DeltaFallbackReason::AnalysisChanged)?;
         assert_eq!(run.diff.affected_cone, ["cload"]);
         assert!(!run.diff.analysis_changed && !run.diff.topology_changed);
+        assert!(!run.trajectory.frozen);
+        Ok(())
+    }
+
+    #[test]
+    fn off_clock_source_corners_survive_frozen_reuse() -> Result<()> {
+        let sp = "Ramp between display samples
+V1 rail 0 PWL(0 0 2.5n 1 5n 0)
+R1 rail out 1k
+C1 out 0 1p
+.tran 1n 6n 0 1.6p";
+        let base = cold_spice_netlist(sp)?;
+        let edited = sp.replace("1k", "2k");
+        let run = parallel_reuse(sp, &edited, &base)?;
+        let trace = &run.trajectory;
+        // The peak falls midway between ticks 1562 and 1563.
+        assert_eq!(trace.times()[1563], 2.5e-9);
+        assert_eq!(trace.voltage("rail").unwrap()[1563], 1.);
+        let cold = cold_spice_netlist(&edited)?;
+        same_bits(trace.times(), cold.times());
+        assert!(max_error(trace.voltage("out").unwrap(), cold.voltage("out").unwrap()) < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn first_step_lte_uses_deck_voltage_tolerances() -> Result<()> {
+        // The first BE step moves 50 uV. Its 25 uV local error estimate
+        // must be checked even without a third sample or with a DC bias.
+        let sp = "One ramp step
+I1 0 out PWL(0 1m 4n 1.0004m)
+R1 out 0 1k
+C1 out 0 1p
+.tran 1n 1n";
+        for deck in [sp, &sp.replace("1m 4n 1.0004m", "0 4n 400n")] {
+            assert!(!cold_spice_netlist(deck)?.frozen);
+            assert!(cold_spice_netlist(&format!("{deck}\n.options vntol=30u"))?.frozen);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gear_restarts_preserve_a_resolved_ring_and_damp_stiff_rc() -> Result<()> {
+        let input = Input::parse(
+            "Lossless ring and two RC loads driven by the same ramp
+V1 a 0 PWL(0 0 100p 1)
+G1 0 x a y 1m
+G2 0 y x 0 1m
+C1 x 0 1p
+C2 y 0 1p
+R1 a out 1k
+C3 out 0 1p
+R2 a stiff 10
+C4 stiff 0 1f
+V3 clk 0 PULSE(0 1 0 100p 100p 100p 400p)
+R3 clk 0 1k
+.tran 100p 10n",
+        )?;
+        // Exercise the replay directly, independently of the source-width gate.
+        let mut cfg = input.design.analysis.transient_config()?;
+        cfg.adaptive = false;
+        cfg.method = Method::Gear2;
+        let [x, y, out, stiff] =
+            ["x", "y", "out", "stiff"].map(|n| input.circuit.node(n).unwrap().0);
+        let mut replay = Simulator::new(input.circuit, cfg, vec![], true)?;
+        let first = replay.circuit.next_break(0.).unwrap();
+        gear_replay_step(&mut replay, first)?;
+        // For h/RC = 0.1, the ramp is at 1/16 V for the Euler solve.
+        // Its output is 1/2576 V, then the 15:1 BDF2 step gives 103/2093 V.
+        assert!((replay.x[out] - 103. / 2093.).abs() < 1e-12);
+
+        // After the ramp, (x, y-1) rotates by 0.1 radians per tick.
+        let amplitude = |v: &[f64]| v[x].hypot(v[y] - 1.);
+        let euler_loss = 1. - 1. / 1_f64.hypot(0.1);
+        for _ in 1..100 {
+            assert!(replay.circuit.is_corner(replay.time));
+            let end = replay.circuit.next_break(replay.time).unwrap();
+            let before = replay.x.clone();
+            gear_replay_step(&mut replay, end)?;
+            let loss = 1. - amplitude(&replay.x) / amplitude(&before);
+            assert!(loss > 0. && 16. * loss < euler_loss, "loss {loss:e}");
+            assert!(before[out] < replay.x[out] && replay.x[out] < 1.);
+            // At h/RC = 10,000 the stiff transient dies out within a few ticks.
+            assert!((1. - replay.x[stiff]).abs() <= 0.002 * (1. - before[stiff]).abs() + 1e-12);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gear_replay_uses_abstol_for_all_voltage_law_branches() -> Result<()> {
+        let input = Input::parse(
+            "Branch current tolerances
+V1 in 0 1
+E1 drive 0 in 0 1
+L1 drive out 1u
+R1 out 0 1k
+H1 sense 0 V1 1k
+R2 sense 0 1k
+.options abstol=1p vntol=1u
+.tran 1n 3n",
+        )?;
+        // H cards preclude partition reuse. Exercise the row check directly.
+        let (cfg, times) = input.grid()?;
+        let rows = transient(
+            input.circuit.worker_clone()?,
+            cfg.clone(),
+            &times,
+            true,
+            &mut 0,
+        )?;
+        input.check_lte(&cfg, &times, &rows)?;
+        for name in ["v1", "e1", "l1", "h1"] {
+            let row = input.circuit.branch(name).unwrap().0;
+            let mut shifted = rows.clone();
+            // A constant 1 nA offset leaves the swing and local errors intact.
+            for value in Arc::make_mut(&mut shifted[row]) {
+                *value += 1e-9;
+            }
+            let err = input.check_lte(&cfg, &times, &shifted).unwrap_err();
+            let detail = err.to_string();
+            assert!(
+                detail.contains("Gear-2 difference") && detail.ends_with(&format!("row {row}")),
+                "{name}: {detail}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fast_edit_invalidates_a_resolved_frozen_grid() -> Result<()> {
+        let sp = "Slow RC
+V1 rail 0 PWL(0 0 2.5n 1 5n 0)
+R1 rail out 2g
+C1 out 0 1p
+.tran 1n 6n";
+        let base = cold_spice_netlist(sp)?;
+        assert!(base.frozen);
+        let edited = sp.replace("2g", "2k");
+        let run = check_fallback(sp, &edited, &base, DeltaFallbackReason::Verification)?;
+        assert!(run.fallback_detail.unwrap().contains("backward Euler LTE"));
+        assert!(!run.trajectory.frozen);
+
+        // At 10 ps every local estimate passes, but the accumulated
+        // difference from Gear-2 still rejects the edit.
+        let sp = sp.replace("1n 6n", "1n 6n 0 10p");
+        let base = cold_spice_netlist(&sp)?;
+        assert!(base.frozen);
+        let edited = sp.replace("2g", "2k");
+        let run = check_fallback(&sp, &edited, &base, DeltaFallbackReason::Verification)?;
+        let detail = run.fallback_detail.unwrap();
+        assert!(detail.contains("Gear-2 difference"), "{detail}");
         assert!(!run.trajectory.frozen);
         Ok(())
     }
@@ -1639,7 +1984,7 @@ C1 y 0 50f
 .ends
 Xhead a b rail inv
 Xtail b y rail inv w=3u
-.tran 20p 3n";
+.tran 20p 3n 0 0.125p";
         // Also exercise the opposite branch orientation with displacement
         // current flowing into the supply at chunk boundaries.
         let reversed = sp
@@ -1681,7 +2026,7 @@ Ebuf drive 0 in 0 0.75
 Lfeed drive out 80n
 Rload out 0 240
 Iload out 0 200u
-.tran 20p 3n";
+.tran 20p 3n 0 0.25p";
         let old = cold_spice_netlist(sp)?;
         let check = |edited: &str| -> Result<NetlistDeltaRun> {
             let cold = cold_spice_netlist(edited)?;
@@ -1730,7 +2075,7 @@ Iload out 0 200u
 
     #[test]
     fn rejects_bad_cached_rows_and_one_bit_cut_errors() -> Result<()> {
-        let sp = chain().replace("20p 8n", "20p 1n");
+        let sp = chain().replace("20p 8n", "20p 3n");
         let edited = edit(&sp);
         let old = cold_spice_netlist(&sp)?;
         let new = Input::parse(&edited)?;
@@ -1741,9 +2086,10 @@ Iload out 0 200u
             .into_iter()
             .collect();
         let layout = Layout::new(&new.circuit, &new.design.analysis);
-        let mut candidate = new.compose(&cone, &old, new.grid()?.0, layout, &mut 0)?;
+        let mut candidate = new.compose(&cone, &old, &new.grid()?.0, layout, &mut 0)?;
         let drive = Arc::make_mut(&mut candidate.drives[0].1);
-        drive[13] = drive[13].next_up();
+        let k = old.times.partition_point(|&t| t < 260e-12);
+        drive[k] = drive[k].next_up();
         let cfg = DeltaConfig {
             workers: 4,
             ..Default::default()
@@ -1752,12 +2098,14 @@ Iload out 0 200u
         assert!(err.to_string().contains("stale cut"), "{err}");
         for (row, k) in [
             (old.layout.nodes["n2"], 0),
-            (old.layout.nodes["n4"], 13),
-            (old.layout.branches["vin"], 50),
+            (old.layout.nodes["n4"], k),
+            (old.layout.branches["vin"], old.times.len() - 1),
         ] {
             let mut bad = old.clone();
-            Arc::make_mut(&mut bad.rows[row])[k] += 1e-3;
-            check_fallback(&sp, &edited, &bad, DeltaFallbackReason::Verification)?;
+            Arc::make_mut(&mut bad.rows[row])[k] += 1e-7;
+            let run = check_fallback(&sp, &edited, &bad, DeltaFallbackReason::Verification)?;
+            let detail = run.fallback_detail.unwrap();
+            assert!(detail.contains("edited residual"), "{detail}");
         }
         Ok(())
     }

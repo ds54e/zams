@@ -38,6 +38,7 @@ impl Case {
         };
         let serial = run("1");
         assert_eq!(serial, run("4"));
+        assert_eq!(serial, run("8"));
         let doc = json::parse(&serial);
         assert_eq!(doc["schema"].string(), "zams.result/2");
         assert_eq!(doc["command"].string(), "delta");
@@ -173,6 +174,80 @@ Iref 0 a 250u AC 0.4m 27
 G1 out 0 a 0 0.7m
 .end
 ";
+
+#[test]
+fn mandatory_assertions_bind_both_eco_inputs_and_the_extracted_deck() {
+    let c = Case::new();
+    let divider = "Asserted divider
+V1 a 0 DC 1 AC 1
+R1 a b 1k
+R2 b 0 1k
+.tran 1n 5n
+.assert v(b) max=0.25
+.end";
+    c.deck("bad.sp", divider);
+    c.deck("ok.sp", &divider.replace("0.25", "0.75"));
+    let check = |flags: &[&str], exit| {
+        let run = |n| {
+            c.run(
+                &[
+                    &["delta"][..],
+                    flags,
+                    &["--probe", "v(b)", "--threads", n, "--json"],
+                ]
+                .concat(),
+                exit,
+            )
+        };
+        let serial = run("1");
+        assert_eq!(serial, run("4"));
+        assert_eq!(serial, run("8"));
+        let doc = json::parse(&serial);
+        let verdict = if exit == 1 { "FAIL" } else { "PASS" };
+        assert_eq!(doc["status"].string(), verdict);
+        assert!(doc["checks"].array().iter().any(|m| {
+            m["kind"].string() == "assert"
+                && m["status"].string() == verdict
+                && matches!(m["binding"], Json::True)
+        }));
+    };
+    for (base, edit, exit) in [
+        ("bad.sp", "bad.sp", 1),
+        ("bad.sp", "ok.sp", 1),
+        ("ok.sp", "bad.sp", 1),
+        ("ok.sp", "ok.sp", 0),
+    ] {
+        check(&[base, edit, "--sens"], exit);
+    }
+    for (deck, exit) in [("bad.sp", 1), ("ok.sp", 0)] {
+        check(
+            &[deck, "--pex-sens", "--freq", "1meg", "--pex-tag", "R1,b,M1"],
+            exit,
+        );
+    }
+}
+
+#[test]
+fn dc_short_preserves_voltage_and_resistance_sensitivity() {
+    let c = Case::new();
+    for short in ["L1 a c 1n", "V1 a c 0"] {
+        let deck = format!("DC short\nI1 a 0 2m\nR1 a 0 3k\n{short}\nR3 c 0 900\n.end");
+        c.deck("short.sp", &deck);
+        let doc = c.ranked(&["short.sp", "short.sp", "--sens", "--probe", "v(c)"]);
+        let s = &doc["summary"];
+        // The two resistors are parallel at DC. Differentiate -I (R1 || R3).
+        assert!((s["value"].number() + 18. / 13.).abs() < 1e-12);
+        let r3 = s["elements"]
+            .array()
+            .iter()
+            .find(|r| r["name"].string() == "r3")
+            .unwrap();
+        assert!((r3["sensitivity"].number() + 0.2 / 169.).abs() < 1e-15);
+        for key in ["forward_residual", "adjoint_residual"] {
+            assert!(s[key].number() <= 1e-13);
+        }
+    }
+}
 
 #[test]
 fn edited_rlc_phasor_and_dc_match_cold_central_differences() {

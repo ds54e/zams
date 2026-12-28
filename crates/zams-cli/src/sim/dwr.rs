@@ -77,7 +77,7 @@ pub(crate) fn run(args: Vec<String>, json_flag: &str) -> Result<()> {
             super::check_destination(path, &inputs)?;
         }
     }
-    let (stop, mesh) = pilot_mesh(&deck)?;
+    let (stop, mesh, config) = pilot_mesh(&deck)?;
     let circuit = deck.circuit()?;
     if !deck.resistances(&circuit)?.is_empty() {
         return Err("DWR does not support behavioral resistors".into());
@@ -112,11 +112,11 @@ pub(crate) fn run(args: Vec<String>, json_flag: &str) -> Result<()> {
             }
             DwrTransientError::Solver(e) => outcome::execution(e),
         })?;
-    let reference = replay(circuit, (p, n), stop, workers, &report)?;
+    let reference = replay(circuit, (p, n), stop, &driver, &report, config)?;
     publish(label, stop, tol, &report, reference)
 }
 
-fn pilot_mesh(deck: &deck::LoadedDeck) -> Result<(f64, Vec<f64>)> {
+fn pilot_mesh(deck: &deck::LoadedDeck) -> Result<(f64, Vec<f64>, Config)> {
     let (step, stop) = deck.tran.ok_or("DWR requires a .tran analysis")?;
     let config = deck.transient_config()?;
     if deck.uic || !deck.ic.is_empty() || !deck.capacitor_ic.is_empty() || deck.tran_start != 0. {
@@ -145,7 +145,7 @@ fn pilot_mesh(deck: &deck::LoadedDeck) -> Result<(f64, Vec<f64>)> {
         }
     }
     mesh.push(stop);
-    Ok((stop, mesh))
+    Ok((stop, mesh, config))
 }
 
 fn publish(
@@ -161,17 +161,41 @@ fn publish(
             "DWR replay difference {change:e} V did not meet tolerance {tol:e} V"
         )));
     }
+    // At a settled node even the sign of J_ref - J_h can be round-off.
+    // Allow a few dozen ulps at the replay voltage scale (1 V near zero).
+    // Require the absolute sum to be small too, so cancellation cannot pass.
+    let floor = 64. * f64::EPSILON * reference.abs().max(report.qoi_value.abs()).max(1.);
+    let bound = report.estimated_error.max(floor);
+    if bound > tol {
+        return Err(Exit::Inconclusive.error(format!(
+            "DWR replay round-off floor {floor:e} V exceeds tolerance {tol:e} V"
+        )));
+    }
+    let (effectivity, bound_ratio) = if change.abs() <= floor && report.estimated_error <= floor {
+        (None, None)
+    } else {
+        let index = report.estimated_qoi_error / change;
+        let ratio = bound / change.abs();
+        if !index.is_finite() || index <= 0. {
+            return Err(Exit::Inconclusive.error("DWR effectivity is nonpositive or undefined"));
+        }
+        if !ratio.is_finite() || change.abs() > bound {
+            return Err(Exit::Inconclusive.error(format!(
+                "DWR replay difference {change:e} V is inconsistent with the estimated bound {bound:e} V"
+            )));
+        }
+        (Some(index), Some(ratio))
+    };
 
     outcome::phase(Exit::Output);
     let mut check = outcome::Check::new(label, "dwr", Exit::Ok);
-    check.value = Some(report.estimated_error);
+    check.value = Some(bound);
     check.unit = Some("V");
     check.max = Some(tol);
-    check.margin = Some(tol - report.estimated_error);
+    check.margin = Some(tol - bound);
     check.t_s = Some(stop);
     outcome::check(check);
     let coarse = report.rounds[0];
-    let nonzero = (change != 0.).then_some(change);
     let fields = [
         ("probe", crate::quoted(label)),
         ("tstop", stop.to_string()),
@@ -183,7 +207,7 @@ fn publish(
         ("refined_goal", report.qoi_value.to_string()),
         ("refined_steps", report.final_steps.to_string()),
         ("eta_dwr", report.estimated_qoi_error.to_string()),
-        ("certified_bound", report.estimated_error.to_string()),
+        ("certified_bound", bound.to_string()),
         ("rounds", report.adjoint_solves.to_string()),
         (
             "total_steps_all_rounds",
@@ -191,14 +215,8 @@ fn publish(
         ),
         ("reference_goal", reference.to_string()),
         ("reference_steps", steps.to_string()),
-        (
-            "effectivity_index",
-            json_number(nonzero.map(|e| report.estimated_qoi_error / e)),
-        ),
-        (
-            "bound_ratio",
-            json_number(nonzero.map(|e| report.estimated_error / e.abs())),
-        ),
+        ("effectivity_index", json_number(effectivity)),
+        ("bound_ratio", json_number(bound_ratio)),
         ("digest", crate::quoted(&report.digest)),
     ];
     if !outcome::json() || outcome::report().sim_csv {
@@ -219,19 +237,29 @@ fn publish(
 // For second order, quartering h targets 1/16 of the error. The controller
 // can ask for more subdivisions on the steps that most affect this voltage.
 // The replay never enters the driver's mesh selection or adjoint work count.
+// Keep LTE control active within the caps. Fixed subdivisions alone can
+// damp away the very same oscillation missed by the adjoint mesh.
 fn replay(
     circuit: Circuit,
     nodes: (Node, Node),
     stop: f64,
-    workers: usize,
+    driver: &DwrTransientConfig,
     report: &DwrTransientReport,
+    config: Config,
 ) -> Result<(f64, u64)> {
+    // Tighten loose deck settings for an independent reference. Do not
+    // inherit charge or truncation factors that relax the LTE test.
     let config = Config {
         method: Method::TrBdf2,
-        adaptive: false,
-        initial_step: stop,
-        max_step: stop,
-        osdi_workers: workers,
+        adaptive: true,
+        initial_step: config.initial_step,
+        max_step: config.max_step,
+        rtol: config.rtol.min(1e-8),
+        atol: config
+            .atol
+            .min(1e-11)
+            .min((driver.qoi_tol / 100.).max(f64::MIN_POSITIVE)),
+        osdi_workers: driver.workers,
         ..Config::default()
     };
     let weights = report
@@ -261,7 +289,8 @@ fn replay(
             if end - sim.time < sim.config.min_step {
                 return Err(Exit::Inconclusive.error("DWR replay below simulator time resolution"));
             }
-            sim.advance(end)?;
+            sim.advance(end)
+                .map_err(|e| Exit::Inconclusive.error(format!("uncertified DWR replay: {e}")))?;
         }
     }
     let rejected = sim.stats.rejection_reasons;

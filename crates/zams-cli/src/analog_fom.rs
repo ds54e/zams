@@ -721,7 +721,9 @@ fn dropout(
     mut hi: f64,
 ) -> Result<()> {
     let sweep = |vin| c.sweep_worker(&[(spec.supply, vin)], &[]);
-    let vout = |vin| -> Result<f64> { Ok(sweep(vin)?.dc(0., &Backend::Sparse)?[spec.output.0]) };
+    let vout = |vin| -> Result<f64> {
+        Ok(sweep(vin)?.operating_point(None, None, &Backend::Sparse)?[spec.output.0])
+    };
     if lo < 0. || hi <= lo || target <= 0. || vout(lo)? >= target || vout(hi)? <= target {
         return Err("dropout requires a rising Vout bracket around the target".into());
     }
@@ -1331,13 +1333,17 @@ fn settling(
         eps_band: Level::Volts(scalar(eps)?),
         peak_tolerance: 0.,
     };
+    // Keep the adjoint's fixed TR-BDF2 stages while honoring a tighter
+    // integration ceiling than the requested output spacing.
+    let config = deck.transient_config()?;
+    let dt = dt.min(config.max_step);
     let cfg = zams_solve::Config {
         method: zams_solve::Method::TrBdf2,
         osdi_workers: workers,
         adaptive: false,
         initial_step: dt,
         max_step: dt,
-        ..deck.transient_config()?
+        ..config
     };
     let params: Vec<_> = report
         .axes

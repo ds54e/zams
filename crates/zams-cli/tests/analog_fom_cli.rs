@@ -392,6 +392,34 @@ fn sampled_enob(levels: &[f64], adc: bool) -> f64 {
 }
 
 #[test]
+fn converter_settling_honors_tmax_independently_of_display_step() {
+    let deck = "Two-bit RC DAC
+V0 in 0 PWL(0 0 1n 0 2n 1)
+V1 bit 0 0
+Vdd dd 0 1
+R0 in out 2k
+R1 bit out 1k
+Rload out 0 2k
+Cload out 0 32.281p
+.tran 20n 400n 0 0.1n
+.option reltol=1e-8 abstol=1e-16 vntol=1e-12
+.end";
+    let args = ["--param", "r0", "--settle", "vdd,in,.51,0,.25,31.25u"];
+    let one = run("converter", deck, &args, "1");
+    for workers in ["4", "8"] {
+        assert_eq!(one, run("converter", deck, &args, workers));
+    }
+    let fine = deck.replace("20n 400n", "0.1n 400n");
+    assert_eq!(one, run("converter", &fine, &args, "1"));
+    // Convolve the 1 ns ramp with the 500 ohm Thevenin RC response.
+    // After the ramp, solve for the last entry into the 31.25 uV band.
+    let tau = 500. * 32.281e-12_f64;
+    let expected = 1e-9 + tau * (0.25 / 31.25e-6 * tau / 1e-9 * (1e-9 / tau).exp_m1()).ln();
+    let settle = metric(&json::parse(&one), "t_settle")["value"].number();
+    assert!((settle - expected).abs() < 1e-12, "{settle} vs {expected}");
+}
+
+#[test]
 fn converter_code_adjoints_sine_and_settling() {
     let doc = certify(
         "converter",
