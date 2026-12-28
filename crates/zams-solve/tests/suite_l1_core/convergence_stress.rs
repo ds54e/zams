@@ -641,14 +641,14 @@ impl DeviceEval for CubicStage {
     }
 }
 
-fn microohm_stage() -> Result<(Circuit, Node, Node)> {
+fn microohm_stage(wire: f64) -> Result<(Circuit, Node, Node)> {
     let mut b = CircuitBuilder::new();
     let src = b.node("n1");
     let drive = AnalyticWaveform::parse("sin", &[0., 0.5, 1e9], 10e-12, 2e-9)?;
     b.voltage(src, GROUND, Source::Analytic(drive));
     let [input, dut, out] = ["in", "dut", "out"].map(|name| b.node(name));
     b.resistor(src, input, 50.);
-    b.resistor(input, dut, 1e-6);
+    b.resistor(input, dut, wire);
     b.resistor(dut, GROUND, 50.);
     b.device(Box::new(CubicStage([out, GROUND, dut])));
     b.resistor(out, GROUND, 50.);
@@ -656,8 +656,36 @@ fn microohm_stage() -> Result<(Circuit, Node, Node)> {
 }
 
 #[test]
+fn behavioral_input_tracks_microohm_series_drop() -> Result<()> {
+    let config = parse_spice_str("* stage\n.tran 10p 2n", None)?.transient_config()?;
+    for wire in [1.01e-6, 2e-6, 10e-6, 20e-6, 50e-6, 100e-6] {
+        let (c, dut, out) = microohm_stage(wire)?;
+        let input = c.node("in").unwrap();
+        let current = c.spice_resistor_probe(input, dut, wire).1.unwrap();
+        let run = |osdi_workers| -> Result<_> {
+            let config = Config {
+                osdi_workers,
+                ..config.clone()
+            };
+            let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
+            while sim.time < 2e-9 {
+                sim.step(2e-9)?;
+                let v = 25. * (TAU * 1e9 * sim.time).sin() / (100. + wire);
+                let drop = sim.voltage(input) - sim.voltage(dut);
+                assert!((drop - v * wire / 50.).abs() < 1e-13, "{wire} {drop}");
+                assert!((sim.voltage(current) - v / 50.).abs() < 1e-12);
+                assert!((sim.voltage(out) - (v - 0.1 * v.powi(3))).abs() < 1e-9);
+            }
+            Ok(sim.trajectory_hash)
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn issue_450_microohm_stage_transient_and_shooting_follow_cubic_law() -> Result<()> {
-    let (c, dut, out) = microohm_stage()?;
+    let (c, dut, out) = microohm_stage(1e-6)?;
     let input = c.node("in").unwrap();
     let run = |osdi_workers| -> Result<_> {
         let config = Config {
@@ -715,7 +743,7 @@ fn issue_450_microohm_stage_transient_and_shooting_follow_cubic_law() -> Result<
 
 #[test]
 fn issue_451_microohm_stage_third_harmonic_in_hb_qp_and_envelope() -> Result<()> {
-    let (c, _, out) = microohm_stage()?;
+    let (c, _, out) = microohm_stage(1e-6)?;
     let run = |workers| -> Result<_> {
         let c = c.worker_clone()?;
         c.set_osdi_workers(workers);

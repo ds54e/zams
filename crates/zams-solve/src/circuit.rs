@@ -1500,6 +1500,9 @@ impl CircuitBuilder {
 
     pub(crate) const DEFAULT_GMIN: f64 = 1e-12;
     const DC_SERIES_LIMIT: f64 = 0.1;
+    // At a one-volt common mode, an ulp of terminal voltage divided
+    // by R can exceed the 1 pA Newton floor even above one microohm.
+    const NONLINEAR_SERIES_LIMIT: f64 = f64::EPSILON / 1e-12;
     const DEFAULT_SIM_LIMITS: [f64; 2] = [1e-28, 0.];
     pub(crate) const DEFAULT_NEWTON_TOLERANCES: [f64; 3] = [1e-4, 1e-12, 1e-6];
 
@@ -1939,8 +1942,13 @@ impl CircuitBuilder {
             let (p, n, r) = self.resistors[index];
             let promote = match &weak {
                 Some(links) => self.probe_stiff_links || links[term],
+                None if r <= Self::NONLINEAR_SERIES_LIMIT
+                    && (terminals.contains(&p) || terminals.contains(&n)) =>
+                {
+                    true
+                }
                 None if r <= 1e-6 || self.series_branch_mode != SeriesBranchMode::Standard => {
-                    self.probe_stiff_links || terminals.contains(&p) || terminals.contains(&n)
+                    self.probe_stiff_links
                 }
                 None => {
                     floating.contains(&p)
@@ -12745,6 +12753,60 @@ impl Workspace {
         certified
     }
 
+    // At the end of a decay a single subnormal rounding can exceed the
+    // relative residual budget. Solve and verify the same system in larger
+    // units, then bound the rounding of the actual transient state or delta.
+    #[cold]
+    fn retry_subnormal_transient(
+        &mut self,
+        eq: Equation,
+        plan: &Backend,
+    ) -> Option<(Vec<f64>, Metrics)> {
+        let norm = self.residual_norm()?;
+        if norm == 0. || norm >= crate::linear::ETA_FLOOR {
+            return None;
+        }
+        let mut live;
+        let a = if self.direct_csc {
+            let slots = Self::direct_csc_slots(&mut self.sparse, self.condense.as_deref());
+            let values = Self::direct_csc_values(self.native.as_ref(), self.fused.as_ref());
+            live = self.matrix.clone();
+            for ((_, v), &slot) in live.entries_mut().iter_mut().zip(slots) {
+                *v = values[slot];
+            }
+            &live
+        } else {
+            self.system(eq).0
+        };
+        let lift = 2_f64.powi(512);
+        let rhs: Vec<_> = self.rhs.iter().map(|b| b * lift).collect();
+        let mut lu = Factorization::with_workers(a, plan, self.workers).ok()?;
+        let (mut y, mut metrics) = lu.solve(a, &rhs).ok()?;
+        // Never cache the failed sparse factor for another history RHS.
+        metrics.sparse_fallback |= lu.sparse_numeric().is_some();
+        for v in &mut y {
+            *v /= lift;
+        }
+        for (i, &b) in self.rhs.iter().enumerate() {
+            let row = a.row(i);
+            let (r, _, peak) = crate::linear::compensated_row(row.iter().copied(), &y, b);
+            // Half a quantum each for the rounded unknown and product.
+            let floor: f64 = row
+                .iter()
+                .filter(|&&(_, g)| g != 0.)
+                .map(|&(_, g)| (0.5 * (g.abs() + 1.)).ceil() * f64::from_bits(1))
+                .sum();
+            if b.abs() / crate::linear::row_divisor(peak) >= f64::MIN_POSITIVE
+                || !r.is_finite()
+                || r.abs() > floor
+                || r.abs() >= f64::MIN_POSITIVE
+            {
+                return None;
+            }
+        }
+        Some((y, metrics))
+    }
+
     fn solve_iteration(
         &mut self,
         eq: Equation,
@@ -13656,7 +13718,7 @@ impl Circuit {
     /// Effective SPICE resistance and the current row of a series stamp.
     /// Recover jumper currents directly since Vp - Vn can round to zero.
     pub fn spice_resistor_probe(&self, p: Node, n: Node, r: f64) -> (f64, Option<Node>) {
-        let row = if r.abs() <= 1e-6 {
+        let row = if r.abs() <= CircuitBuilder::NONLINEAR_SERIES_LIMIT {
             self.core
                 .resistor_branches
                 .iter()
@@ -19037,8 +19099,10 @@ impl Circuit {
                             }
                             cached_schur.as_mut().unwrap().factors.solve(matrix, rhs)
                         })();
-                        let (y, mut metrics) =
-                            solved.map_err(|e| w.failed_solve(e, eq, delta, x))?;
+                        let reused = reused && solved.is_ok();
+                        let (y, mut metrics) = solved
+                            .or_else(|e| w.retry_subnormal_transient(eq, plan).ok_or(e))
+                            .map_err(|e| w.failed_solve(e, eq, delta, x))?;
                         metrics.assembly = assembly;
                         metrics.reused_factor = reused;
                         return Ok(Break((y, metrics)));
@@ -19083,10 +19147,13 @@ impl Circuit {
                         stamp_corrected,
                     );
                 }
+                let reused = reused && solve.is_ok();
                 let solve = solve.or_else(|err| {
                     if self.traits().osdi && matches!(eq, Equation::Dc(_)) {
                         *factors = None;
                         dc::retry_access_kcl(&w.matrix, &w.rhs, &self.core, plan).ok_or(err)
+                    } else if transient {
+                        w.retry_subnormal_transient(eq, plan).ok_or(err)
                     } else {
                         Err(err)
                     }
@@ -20355,21 +20422,22 @@ impl Circuit {
                 ..target
             };
             let first = self.differentiated_trial(t, x, trial_target, workspace, verify);
-            // Cancellation can spoil verification on a floating plate or
-            // leave a spurious current at a linear source corner. Retry in
-            // scaled rate units and check the original rows.
+            // A free common-mode rate can spoil rank on a floating plate
+            // even in an intermediate Newton tangent. Retry in scaled rate
+            // units, retaining verification of the final physical rows.
             let retry = || {
-                workspace.native.is_some()
-                    || (self.has_inductors() && !self.core.groups.is_empty())
-                    || (!self.has_inductors() && self.is_purely_linear_for_lu_reuse())
+                !self.core.groups.is_empty()
+                    || (verify
+                        && (workspace.native.is_some()
+                            || (!self.has_inductors() && self.is_purely_linear_for_lu_reuse())))
             };
             let mut trial = match first {
-                Err(e) if verify && mode == JumpSolve::Strict && retry() => {
+                Err(e) if mode == JumpSolve::Strict && retry() => {
                     let refined = JumpCharge {
                         mode: JumpSolve::Refined,
                         ..trial_target
                     };
-                    self.differentiated_trial(t, x, refined, workspace, true)
+                    self.differentiated_trial(t, x, refined, workspace, verify)
                         .map_err(|_| e)?
                 }
                 result => result?,

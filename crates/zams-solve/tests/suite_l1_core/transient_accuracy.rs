@@ -19,6 +19,44 @@ fn configured_simulator(deck: &SpiceDeck, config: Config) -> Result<Simulator> {
 }
 
 #[test]
+fn rl_pulse_decays_through_subnormal_currents() -> Result<()> {
+    let deck = parse_spice_str(
+        "RL decay
+V1 a 0 PULSE(0 1 0 1n 1n 10n)
+R1 a b 1k
+L1 b 0 1u
+.tran 1n 1u",
+        None,
+    )?;
+    let run = |osdi_workers, backend| -> Result<_> {
+        let config = Config {
+            osdi_workers,
+            backend,
+            ..deck.transient_config()?
+        };
+        let mut sim = configured_simulator(&deck, config)?;
+        let i = sim.circuit.branch("l1").unwrap();
+        let mut peak = 0_f64;
+        let mut subnormal = false;
+        while sim.time < 1e-6 {
+            sim.step(1e-6)?;
+            let current = sim.voltage(i);
+            assert!(current.is_finite());
+            peak = peak.max(current);
+            subnormal |= current.is_subnormal();
+        }
+        assert!((peak - 1e-3).abs() < 1e-7);
+        assert!(subnormal);
+        assert_eq!(sim.voltage(i), 0.);
+        Ok((sim.trajectory_hash, peak.to_bits()))
+    };
+    for backend in [linear::Backend::Auto, linear::Backend::Sparse] {
+        assert_eq!(run(1, backend.clone())?, run(4, backend)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn rl_decay_uses_voltage_tolerance_for_flux_rate() -> Result<()> {
     // #515. With tau = 1 ms and a 10 us falling ramp, the current
     // after the ramp is expm1(0.01)/0.01 * exp(-t/tau) amperes.
@@ -842,6 +880,35 @@ V1 a 0 PULSE(0 1 1u .1u .2u 2u 5u)
                 Ok(())
             },
         )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn ccvs_driving_floating_capacitor_preserves_charge_in_either_order() -> Result<()> {
+    let cards = "V1 a 0 PULSE(0 1 1u .1u .2u 2u 5u)
+RG y 0 50k
+C0 y x 1n
+C1 0 a 10p
+H1 e 0 V1 50
+RE e x 1k";
+    let reversed = cards.lines().rev().collect::<Vec<_>>().join("\n");
+    // A diode loading the ideal output leaves the RC solution unchanged,
+    // but the first differentiated solve is now a Newton trial.
+    let loaded = format!("{cards}\nD1 e 0 dm\n.model dm D");
+    for order in [cards, &reversed, &loaded] {
+        check_transient_methods(&format!("CCVS\n{order}\n.tran 50n 10u"), |sim| {
+            let [e, x, y] = ["e", "x", "y"].map(|name| sim.circuit.node(name).unwrap());
+            sim.advance(1e-6)?;
+            let step = sim.step(1.05e-6)?.0;
+            // Both plates jump together. The initial current flows through 51 kohm.
+            assert!((step.first[x.0] - step.first[y.0]).abs() < 1e-14);
+            assert!((step.first[x.0] + 5e-3 * 50. / 51.).abs() < 1e-14);
+            sim.advance(1.05e-6)?;
+            assert!((sim.voltage(e) + 5e-3).abs() < 1e-13);
+            assert!((sim.voltage(sim.circuit.branch("v1").unwrap()) + 1e-4).abs() < 1e-14);
+            Ok(())
+        })?;
     }
     Ok(())
 }
