@@ -1,7 +1,7 @@
 //! Fundamental power at the DUT reference planes on a harmonically terminated orbit.
-use super::super::hb::differential;
+use super::super::hb::{differential, driven_error};
 use super::{Circuit, Flags, LoadedDeck, Node, Result, Sweep, Table, Z};
-use crate::expr::scalar;
+use crate::{expr::scalar, outcome};
 use std::collections::BTreeMap;
 use zams_solve::GROUND;
 
@@ -281,10 +281,9 @@ impl Sweep<'_> {
                 .circuit
                 .harmonic_balance_load_pull(self.f1, (op, on), self.rl, &gamma)
                 .map_err(|e| {
-                    crate::outcome::execution(format!(
-                        "load-pull at Gamma ({}, {}): {e}",
-                        g.re, g.im
-                    ))
+                    let e = driven_error(e);
+                    outcome::classify(e.as_ref())
+                        .error(format!("load-pull at Gamma ({}, {}): {e}", g.re, g.im))
                 })?;
             tone.resistances.check_hb(&loaded.orbit)?;
             let bins = &loaded.orbit.harmonics;
@@ -332,7 +331,8 @@ impl Sweep<'_> {
         tone.circuit.set_osdi_workers(self.workers);
         let meter = Meter::bind(self, &tone, Some(supply), drive)?;
         let hb = tone.circuit.harmonic_balance(self.f1, k).map_err(|e| {
-            crate::outcome::execution(format!("load ({}, {}) ohm: {e}", z.re, z.im))
+            let e = driven_error(e);
+            outcome::classify(e.as_ref()).error(format!("load ({}, {}) ohm: {e}", z.re, z.im))
         })?;
         tone.resistances.check_hb(&hb)?;
         let v = differential(&hb.harmonics[1], load, on);

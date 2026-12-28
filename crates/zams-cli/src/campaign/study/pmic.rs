@@ -197,6 +197,7 @@ impl Plan {
             r.advance(&mut sim, cap.start).map_err(outcome::execution)?;
             let drive =
                 crate::periodic::drive("PSRR", deck, &sim.circuit, sim.x.len(), Some(&cap.drives))?;
+            outcome::phase(Exit::Exec);
             let orbit = crate::periodic::shoot_event(&sim, period, &flags, &r)?;
             cap.grid
                 .iter()

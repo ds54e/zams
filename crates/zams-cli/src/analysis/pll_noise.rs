@@ -135,9 +135,6 @@ impl Spec {
             let mut cfg = periodic::forced_config(&deck, period, flags)?;
             cfg.osdi_workers = workers;
             let r = deck.resistances(&c)?;
-            if let Some(k) = flags.get("--harmonics") {
-                crate::integer::<usize>(k)?;
-            }
             outcome::phase(Exit::Exec);
             let sim = r.start(c, cfg, vec![])?;
             let orbit = periodic::shoot(&sim, period, flags, &r)?;
@@ -342,6 +339,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     }
     let path = Path::new(required(&flags, "--pll-noise")?);
     outcome::phase(Exit::Input);
+    if let Some(k) = flags.get("--harmonics") {
+        if !(1..=31).contains(&crate::integer::<usize>(k)?) {
+            return Err("--harmonics must be in 1..=31".into());
+        }
+    }
     let mut spec = Spec::parse(&crate::source_text::read_input_text(
         path,
         crate::source_text::MAX_CONFIG_BYTES,

@@ -763,13 +763,18 @@ fn analyze(
         .iter()
         .map(|(r, (p, n))| (*p, *n, r.nominal_value))
         .collect();
-    if (use_amg || pdn.is_some())
+    if (use_amg || pdn.is_some() || adjoint.is_some())
         && edges
             .iter()
             .any(|(p, n, r)| p == n || !(r.is_finite() && *r > 0.))
     {
-        if pdn.is_some() {
-            return Err("--pdn-solver needs positive resistors with distinct ends".into());
+        if !use_amg {
+            let mode = if pdn.is_some() {
+                "--pdn-solver"
+            } else {
+                "--sens"
+            };
+            return Err(format!("{mode} needs positive resistors with distinct ends").into());
         }
         return Err(
             "AMG needs finite positive resistors with distinct ends. Check --parasitics".into(),
@@ -861,7 +866,7 @@ fn analyze(
             {
                 return Err("--solver amg requires continuous, time-resolvable current sources starting at DC. Use --solver direct".into());
             }
-            let x = g.dc(&c, true)?;
+            let x = g.dc(&c, true).map_err(crate::outcome::execution)?;
             initial = Some((g, Arc::<[f64]>::from(x)));
         }
         crate::outcome::phase(crate::Exit::Exec);
@@ -1396,6 +1401,7 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
             )
         })
     };
+    crate::outcome::phase(crate::Exit::Output);
     let report = if flags.contains_key("--sens") && !crate::outcome::json() {
         format!("EM/IR checks {}\n{payload}", status.label())
     } else {

@@ -977,6 +977,70 @@ fn issue_1290_emir_distinguishes_invalid_inputs_from_dc_and_transient_failures()
     b.error(&args, INPUT, "invalid step control");
 }
 
+const EMIR_RAIL: &[&str] = &["emir", "rail.sp", "--dspf", "wire.dspf", "--pad", "a"];
+
+fn grounded_rail() -> Case {
+    let b = Case::new();
+    b.write("wire.dspf", "Rwire a 0 1 W=1u layer=M1\n");
+    b
+}
+
+#[test]
+fn issue_1290_emir_amg_transient_starts_with_a_dc_solve() {
+    let b = grounded_rail();
+    let args = [EMIR_RAIL, &["--solver", "amg"]].concat();
+    // Both currents are finite. Their sum overflows in the initial DC residual.
+    b.write(
+        "rail.sp",
+        "* rail\nI1 0 a 1e308\nI2 0 a 1e308\n.tran 1n 10n\n.end",
+    );
+    b.error(&args, EXECUTION, "non-finite DAE residual");
+    b.write(
+        "rail.sp",
+        "* rail\nI1 0 a 1m\n.option method=be\n.tran 1n 10n\n.end",
+    );
+    b.error(&args, INPUT, "uses TR-BDF2 from DC");
+}
+
+#[test]
+fn issue_1290_emir_sensitivity_rejects_invalid_inputs_before_and_after_solving() {
+    let b = grounded_rail();
+    let args = [EMIR_RAIL, &["--sens"]].concat();
+    for analysis in ["", ".tran 1n 10n"] {
+        b.write("rail.sp", &format!("* idle\nI1 0 a 0\n{analysis}\n.end"));
+        b.error(&args, INPUT, "--sens requires a nonzero hotspot");
+    }
+    for wave in ["0 1m 0 2m", "0 1m 1n 1m 1n 2m"] {
+        b.write(
+            "rail.sp",
+            &format!("* jump\nI1 0 a pwl({wave} 10n 3m)\nC1 a 0 1p\n.tran 1n 10n\n.end"),
+        );
+        b.error(&args, INPUT, "without jumps");
+    }
+    b.write("rail.sp", "* load\nI1 0 a 1m\n.end");
+    b.write(
+        "wire.dspf",
+        "Rwire a 0 1 W=1u layer=M1\nRbad a a 1 W=1u layer=M1\n",
+    );
+    b.error(&args, INPUT, "distinct ends");
+}
+
+#[cfg(unix)]
+#[test]
+fn issue_1290_emir_report_write_failure_is_output() {
+    let b = grounded_rail();
+    b.write("rail.sp", "* load\nI1 0 a 1m\n.end");
+    // An unconnected socket fails on write without triggering the broken-pipe special case.
+    let socket = std::os::unix::net::UnixDatagram::unbound().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&b.0)
+        .args(EMIR_RAIL)
+        .stdout(std::os::fd::OwnedFd::from(socket))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(6), "{out:?}");
+}
+
 #[test]
 fn issue_1290_pmic_validates_each_test_before_solving() {
     let b = Case::new();
@@ -1005,6 +1069,30 @@ fn issue_1290_pmic_validates_each_test_before_solving() {
     );
     b.write("rail.sp", "* conflict\nV1 a 0 1\nV2 a 0 2\n.end");
     b.error(&args, EXECUTION, "singular");
+}
+
+#[test]
+fn issue_1290_periodic_psrr_distinguishes_drive_and_orbit_errors() {
+    let b = Case::new();
+    let args = ["study", "pmic", "pmic.json"];
+    let plan = r#"{"schema":"zams.pmic/1","tests":[
+        {"kind":"psrr","name":"supply","netlist":"rail.sp","period":"1u",
+         "source":"Vin","probe":"v(out)","frequencies":[1000]}]}"#;
+    // Rbad has no voltage drop and turns negative only during the orbit.
+    b.write(
+        "rail.sp",
+        "* rail
+Vin in 0 sin(1 2 1meg)
+R1 in out 1k
+C1 out 0 1n
+Rbad out out r='1k*v(in)'
+.tran 10n 2u
+.end",
+    );
+    b.write("pmic.json", &plan.replace("Vin", "R1"));
+    b.error(&args, INPUT, "unknown independent PAC source");
+    b.write("pmic.json", plan);
+    b.error(&args, EXECUTION, "rbad: behavioral resistance");
 }
 
 #[test]
@@ -1067,6 +1155,63 @@ V2 a 0 2
         ],
     ] {
         b.error(args, EXECUTION, "singular");
+    }
+}
+
+#[test]
+fn issue_1290_load_pull_preserves_hb_errors_with_load_context() {
+    let b = Case::new();
+    let pa = "* two ports
+P1 in 0 port=1 z0=50
+P2 out 0 port=2 z0=50
+R1 in out 50
+Vdd a 0 1";
+    let args = ["rf", "pa.sp", "--engine", "hb", "--load-pull", "0.5"];
+    // The retained harmonics fit, but the solver's verification grid overflows.
+    b.write("pa.sp", &format!("{pa}\n.end"));
+    b.error(
+        &[&args[..], &["--f1", "1e305"]].concat(),
+        INPUT,
+        "Gamma (0.5, 0): harmonic balance frequency grid overflow",
+    );
+    b.write(
+        "plan.json",
+        r#"{"schema":"zams.rfic/1","tests":[{"name":"amp","netlist":"pa.sp",
+        "kind":"pa","f1_hz":"1e305","pin_dbm":0,"supply":"Vdd","loads_ohm":[[50,0]]}]}"#,
+    );
+    b.error(
+        &["study", "rfic", "plan.json"],
+        INPUT,
+        "load (50, 0) ohm: harmonic balance frequency grid overflow",
+    );
+    b.write("pa.sp", &format!("{pa}\nV2 a 0 2\n.end"));
+    b.error(
+        &[&args[..], &["--f1", "1g"]].concat(),
+        EXECUTION,
+        "Gamma (0.5, 0): structurally singular",
+    );
+}
+
+#[test]
+fn issue_1290_pll_checks_harmonic_bounds_before_pump_startup() {
+    let b = Case::new();
+    b.write("pll.json", include_str!("../v0300/plla.json"));
+    b.write("pllf.sp", include_str!("../v0300/pllf.sp"));
+    b.write(
+        "pllp.sp",
+        "* conflict\nVsense a 0 0\nV2 a 0 1\n.tran 1n 1u\n.end",
+    );
+    for (k, class, detail) in [
+        ("0", INPUT, "--harmonics"),
+        ("1", EXECUTION, "singular"),
+        ("31", EXECUTION, "singular"),
+        ("32", INPUT, "--harmonics"),
+    ] {
+        b.error(
+            &["rf", "--pll-noise", "pll.json", "--harmonics", k],
+            class,
+            detail,
+        );
     }
 }
 

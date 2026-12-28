@@ -232,7 +232,17 @@ impl Analysis {
             &parameters,
             &objectives,
             self.workers,
-        )?;
+        )
+        .map_err(|e| match &e {
+            // Only the solver sees every source jump, including those at t=0
+            // and those that leave the endpoint voltages unchanged.
+            zams_api::AmsError::ProtocolViolation(msg)
+                if msg == "EM/IR grid adjoint requires linear stages from unclamped DC without jumps" =>
+            {
+                outcome::input(e)
+            }
+            _ => outcome::execution(e),
+        })?;
         let name = if node == GROUND {
             "0"
         } else {
