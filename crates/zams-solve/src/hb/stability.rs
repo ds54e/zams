@@ -1519,7 +1519,7 @@ fn check_assessment(
 ) -> Assessment<()> {
     cached(c, orbit, true, |workers| {
         let ports = wave_ports(c)?;
-        if !ports.is_empty() && dissipative_wave_load(c, &fine[0].1, &ports) {
+        if !ports.is_empty() && dissipative_wave_load(c, &fine[0].1, &ports, orbit) {
             return Ok(());
         }
         let driven = orbit_driven_blocks(c, orbit, &fine[0])?;
@@ -1886,20 +1886,64 @@ fn publish_for(analysis: &str, result: Assessment<()>) -> Result<()> {
     }
 }
 
+// For a junction the incremental energy C(t) u²/2 has derivative
+// u d(Cu)/dt - C'(t) u²/2. Bound the worst loss of damping between
+// samples using the Fourier voltage and slew envelopes. Without avalanche
+// the conductance increases with voltage, as does dC/dV up to the
+// depletion knee (constant beyond it) plus the diffusion term.
+fn junction_damping(c: &Circuit, orbit: &HarmonicBalance, load: &mut Matrix) -> bool {
+    let mut counted = 0;
+    for d in &c.core.diodes {
+        let Some(index) = d.charge_device else {
+            continue;
+        };
+        counted += 1;
+        let voltage = |band: &[Z]| {
+            let v = |node: Node| band.get(node.0).copied().unwrap_or_default();
+            v(d.p) - v(d.n)
+        };
+        let dc = voltage(&orbit.harmonics[0]).re;
+        let mut swing = 0.;
+        let mut slew = 0.;
+        for (h, band) in orbit.harmonics.iter().enumerate().skip(1) {
+            let peak = 2. * voltage(band).abs();
+            swing += peak;
+            slew += h as f64 * peak;
+        }
+        slew *= super::TAU * orbit.frequency_hz;
+        if d.breakdown.is_some() || d.level_one && dc - swing < -3. * d.vt {
+            return false;
+        }
+        let Some(curvature) = c.core.devices[index].0.ac_charge_curvature(dc + swing) else {
+            return false;
+        };
+        let lower = d.tangent(dc - swing).2 - 0.5 * slew * curvature;
+        if !lower.is_finite() || curvature < 0. {
+            return false;
+        }
+        super::super::contact(load, d.p, d.n, lower, true);
+    }
+    counted == c.core.devices.len()
+}
+
 // A passive line or scattering model cannot supply net incremental
 // energy. With C >= 0 and positive inductances, the derivative of total
 // stored energy is bounded by -v^T sym(G_load) v. Full column rank of
 // the line and inductor incidences rules out undamped circulating currents
 // when all terminal voltages vanish.
-fn dissipative_wave_load(c: &Circuit, cap: &Matrix, ports: &[WavePort]) -> bool {
+fn dissipative_wave_load(
+    c: &Circuit,
+    cap: &Matrix,
+    ports: &[WavePort],
+    orbit: &HarmonicBalance,
+) -> bool {
     let core = &c.core;
     let g = &core.g;
     if g.dim() > MAX_DRIVEN_ORDER
         || !core.delay_taps.is_empty()
         || !core.layouts.is_empty()
-        || !core.devices.is_empty()
+        || !core.only_diode_charges
         || !core.shorts.is_empty()
-        || c.traits().nl_charge
         || core.has_negative_capacitance
     {
         return false;
@@ -1974,6 +2018,9 @@ fn dissipative_wave_load(c: &Circuit, cap: &Matrix, ports: &[WavePort]) -> bool 
     // ports stamp I = 2a/sqrt(Z) - V/Z, a = V/sqrt(Z) - b. Undo
     // the local -1/Z stamp before checking the physical termination.
     let mut load = g.clone();
+    if !core.devices.is_empty() && !junction_damping(c, orbit, &mut load) {
+        return false;
+    }
     for &w in &waves {
         if waves.iter().any(|&v| v != w && g.get(w, v) != 0.) {
             return false;
@@ -2538,7 +2585,11 @@ fn assess_driven(
     if n == 0 && ports.is_empty() && !traits.nl_charge && !traits.osdi {
         return Ok(());
     }
-    if !ports.is_empty() && n != 0 && load.is_none() && dissipative_wave_load(c, &dc.1, &ports) {
+    if !ports.is_empty()
+        && n != 0
+        && load.is_none()
+        && dissipative_wave_load(c, &dc.1, &ports, orbit)
+    {
         return Ok(());
     }
     if let Some((load, gamma)) = load {
@@ -3150,9 +3201,8 @@ fn affine_feedback(d: &dyn crate::DeviceEval, pinned: &[bool]) -> bool {
         && polynomial_identity(stamp.f[0], &stamp.jf[..n], &quadratic) == Some(identity)
 }
 
-// Only compact models may narrow a conservative device stencil by
-// observation. An opaque callback (including a table) keeps the structural
-// mask unless its feedback derivative is known to be constant.
+// Only compact models and identified affine feedback laws may use
+// arbitrary sampled support. A unilateral current has a narrower test below.
 fn allows_sampled_drive(c: &Circuit) -> bool {
     let core = &c.core;
     let intrinsic = intrinsic_device_count(c);
@@ -3167,6 +3217,44 @@ fn allows_sampled_drive(c: &Circuit) -> bool {
         == intrinsic
 }
 
+// A grounded, memoryless transconductor can reserve both terminal rows
+// and columns (e.g. typed VAMS). Isolate its stamp against the linear
+// circuit. Require a materially modulated transfer and exactly zero
+// self and reverse stamps, including on every confirmation mesh.
+fn unilateral_transfer(c: &Circuit, fine: &[Jacobian]) -> Option<[usize; 2]> {
+    let core = &c.core;
+    let [device] = core.devices.as_slice() else {
+        return None;
+    };
+    let d = &*device.0;
+    let &[a, b, GROUND] = d.nodes() else {
+        return None;
+    };
+    if a == b
+        || a == GROUND
+        || b == GROUND
+        || !core.diodes.is_empty()
+        || !core.layouts.is_empty()
+        || !core.shorts.is_empty()
+        || !d.is_time_invariant()
+        || !d.has_nonlinear_resist()
+        || d.has_nonlinear_charge()
+        || d.behavioral_source().is_some()
+        || d.checkpoint_fingerprint().is_none()
+    {
+        return None;
+    }
+    let first = &fine[0].0;
+    [[a.0, b.0], [b.0, a.0]].into_iter().find(|&[i, j]| {
+        first.get(i, i) == core.g.get(i, i)
+            && first.get(j, j) == core.g.get(j, j)
+            && first.get(j, i) == core.g.get(j, i)
+            && fine
+                .iter()
+                .any(|(g, _)| changed_columns(first, g, i).any(|k| k == j))
+    })
+}
+
 // Keep the union of entries which actually change, including values
 // appearing or disappearing at zero crossings. A device can have both a
 // modulated transfer and a constant diagonal stamp. Keep its full stencil
@@ -3175,19 +3263,23 @@ struct SampledDrive<'a> {
     reference: &'a Jacobian,
     changed: Matrix,
     reactive: Matrix,
+    transfer: Option<[usize; 2]>,
 }
 
 impl<'a> SampledDrive<'a> {
     fn new(c: &Circuit, fine: &'a [Jacobian], other: &[Jacobian]) -> Option<Self> {
-        if !allows_sampled_drive(c) {
-            return None;
-        }
+        let transfer = if allows_sampled_drive(c) {
+            None
+        } else {
+            Some(unilateral_transfer(c, fine)?)
+        };
         let reference = &fine[0];
         let n = reference.0.dim();
         let mut history = Self {
             reference,
             changed: Matrix::new(n),
             reactive: Matrix::new(n),
+            transfer,
         };
         history.observe(&fine[1..]);
         history.observe(other);
@@ -3197,6 +3289,13 @@ impl<'a> SampledDrive<'a> {
     fn observe(&mut self, mesh: &[Jacobian]) {
         let (g0, c0) = self.reference;
         for (g, c) in mesh {
+            if let Some([i, j]) = self.transfer {
+                for (r, s) in [(i, i), (j, j), (j, i)] {
+                    if g.get(r, s) != g0.get(r, s) {
+                        self.changed.add(r, s, 1.);
+                    }
+                }
+            }
             for (base, current, reactive) in [(g0, g, false), (c0, c, true)] {
                 for i in 0..base.dim() {
                     if base.row(i) == current.row(i) {
@@ -3221,7 +3320,11 @@ impl<'a> SampledDrive<'a> {
             return Ok(None);
         }
         let (g, cap) = self.reference;
-        dynamic_slots((g, cap), &self.changed, &self.reactive, &[]).map(Some)
+        let slots = dynamic_slots((g, cap), &self.changed, &self.reactive, &[])?;
+        if self.transfer.is_some() && (self.changed.nnz() != 1 || !slots.rows.is_empty()) {
+            return Ok(None);
+        }
+        Ok(Some(slots))
     }
 }
 
@@ -3373,7 +3476,7 @@ fn certify(
     // underlying device, an explicitly driven row remains authoritative.
     let mut history = boundary
         .circuit
-        .filter(|_| ports.is_empty() && driven.is_some())
+        .filter(|c| driven.is_some() && (ports.is_empty() || intrinsic_devices(c)))
         .filter(|c| !c.core.devices.is_empty() || !c.core.layouts.is_empty())
         .and_then(|c| SampledDrive::new(c, fine, coarse));
     let mut next_mesh = |count: usize| {
@@ -3423,7 +3526,12 @@ fn certify(
         let observed = history
             .as_mut()
             .map_or(Ok(None), |h| h.refined(&samples, level))?;
-        if level == REFINEMENTS && observed.as_ref().is_some_and(|d| d.rows.is_empty()) {
+        // A varying MOS transconductance may feed a fixed RC pole.
+        // Even then the wave return must contract on the entire mesh.
+        if ports.is_empty()
+            && level == REFINEMENTS
+            && observed.as_ref().is_some_and(|d| d.rows.is_empty())
+        {
             let sample = &fine[..1];
             spectrum(sample, &driven_rows(sample, ports, 1)?, true, None)?;
             return Ok(());

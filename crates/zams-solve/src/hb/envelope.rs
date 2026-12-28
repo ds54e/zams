@@ -27,29 +27,19 @@ pub(super) struct ChargeHistory {
 impl ChargeHistory {
     pub(super) fn stationary(system: &System, x: &Spectrum, n: usize) -> Result<Self> {
         let previous = charge_samples(system, x, n)?;
-        let difference = vec![vec![0.; x[0].len()]; n];
+        // The clamped resonator current is a spectral unknown only. Keep
+        // both histories in physical charge coordinates at every phase.
+        let difference = previous.iter().map(|q| vec![0.; q.len()]).collect();
         Ok(Self {
             previous,
             difference,
         })
     }
 
-    // Keep the original flattened traversal for resonator startup. Its
-    // spectral load adds a coordinate without a corresponding charge slot.
-    pub(super) fn advance(&mut self, next: Samples) {
-        for ((d, &q), &p) in self
-            .difference
-            .iter_mut()
-            .flatten()
-            .zip(next.iter().flatten())
-            .zip(self.previous.iter().flatten())
-        {
-            *d = q - p;
-        }
-        self.previous = next;
+    pub(super) fn advance(&mut self, mut next: Samples) {
+        self.advance_reusing(&mut next);
     }
 
-    // Uniform envelopes have matching physical rows on both phase grids.
     fn advance_reusing(&mut self, next: &mut Samples) {
         for ((difference, q), p) in self
             .difference

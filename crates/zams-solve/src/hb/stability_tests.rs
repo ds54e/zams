@@ -781,12 +781,352 @@ fn passive_wave_proof_requires_damping_and_independent_current_columns() -> Resu
         }
         let c = b.build()?;
         let (_, cap) = c.transient_jacobians(0., &c.initial())?;
-        Ok(dissipative_wave_load(&c, &cap, &wave_ports(&c)?))
+        let orbit = HarmonicBalance {
+            frequency_hz: 1e6,
+            harmonics: vec![vec![Z::default(); cap.dim()]; 2],
+            fft_size: 16,
+        };
+        Ok(dissipative_wave_load(&c, &cap, &wave_ports(&c)?, &orbit))
     };
     assert!(certified(50., false, false)?);
     assert!(!certified(-50., false, false)?);
     // Neither circulating flux nor a line shorted at both ends decays.
     assert!(!certified(50., true, false)?);
     assert!(!certified(50., false, true)?);
+    Ok(())
+}
+
+// Same dense current stencil as a typed I(out) <+ gain*tanh(scale*V(in)).
+// The input is read only and the last terminal is the reference return.
+struct TanhGm([Node; 3], f64, f64);
+
+impl crate::DeviceEval for TanhGm {
+    fn nodes(&self) -> &[Node] {
+        &self.0
+    }
+    fn checkpoint_fingerprint(&self) -> Option<u64> {
+        Some(crate::fnv1a(self.1.to_bits(), &self.2.to_le_bytes()))
+    }
+    fn is_time_invariant(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_resist(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_charge(&self) -> bool {
+        false
+    }
+    fn noise_capability(&self) -> crate::NoiseCapability {
+        crate::NoiseCapability::WhiteOnly
+    }
+    fn evaluate(&self, p: &crate::EvalPoint<'_>, s: &mut crate::LocalStamp) -> crate::EvalFlags {
+        let v = (self.2 * (p.x[0] - p.x[2])).tanh();
+        let g = self.1 * self.2 * (1. - v * v);
+        s.f[1] = self.1 * v;
+        s.f[2] = -s.f[1];
+        s.jf[3..].copy_from_slice(&[g, 0., -g, -g, 0., g]);
+        crate::EvalFlags::default()
+    }
+}
+
+#[test]
+fn pierce_slow_bias_tracks_the_thermal_seed_to_saturation() -> Result<()> {
+    let build = |arm: bool| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let [d, g] = ["d", "g"].map(|s| b.node(s));
+        b.inductor(d, GROUND, 1e-3);
+        b.resistor(d, GROUND, 20e3);
+        b.device(Box::new(TanhGm([g, d, GROUND], 0.15e-3, 2.)));
+        b.resistor(g, GROUND, 1e6);
+        for v in [g, d] {
+            b.capacitor(v, GROUND, 20e-12);
+        }
+        b.capacitor(d, g, 3e-12);
+        let mut pins = [[GROUND; 2]; 3];
+        if arm {
+            let [a, z] = ["m1", "m2"].map(|s| b.node(s));
+            b.inductor(d, a, 10e-3);
+            b.resistor(a, z, 30.);
+            b.capacitor(z, g, 0.02533e-12);
+            pins = [[d, a], [a, z], [z, g]];
+        }
+        Ok((b.build()?, pins))
+    };
+    let (full, pins) = build(true)?;
+    let open = build(false)?.0;
+    let options = crate::AutoHb {
+        probe: (pins[0][0], pins[2][1]),
+        frequency_band_hz: (9.9e6, 10.2e6),
+        harmonics: 22,
+        initial_amplitude: 0.02,
+    };
+    let run = |threads| -> Result<_> {
+        full.set_osdi_workers(threads);
+        open.set_osdi_workers(threads);
+        let point = full.harmonic_balance_resonator(&open, options, pins, true)?;
+        let r = point.report.unwrap();
+        let f = point.orbit.frequency_hz;
+        assert!(r.coupled && r.one_minus_mu2 > 0.);
+        // Independent 31-harmonic operating point.
+        assert!((f - 10_009_855.949).abs() < 0.01);
+        assert!((r.arm_current_a - 2.2314e-3).abs() < 1e-7);
+        assert!((-r.neg_r_start_ohm / r.esr_ohm - 3.114).abs() < 1e-3);
+        // Carrier RK4 with 256 steps/cycle, initially only the arm
+        // current at the thermal seed. Interpolate successive |I| peaks.
+        // Halving the step from 128 moved each crossing by < 0.4 us.
+        assert!((r.t_start_s - 3.919208e-3).abs() < 1e-6);
+        assert!((r.t_90_s - 5.422286e-3).abs() < 1e-6);
+        Ok([f, r.arm_current_a, r.t_start_s, r.t_90_s, r.mu2_abs].map(f64::to_bits))
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
+fn unilateral_dense_current_preserves_both_rc_poles() -> Result<()> {
+    use crate::floquet::{ForcedOrbit, NoiseReadout, NoiseSource, NoiseSpectrum, Shooting};
+    use crate::{Config, Method, Simulator};
+    let run = |threads, cg, cl| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let [s, input, out] = ["s", "in", "out"].map(|name| b.node(name));
+        let wave = AnalyticWaveform::parse("sin", &[0., 0.2, 1e6], 1e-9, 1e-6)?;
+        b.voltage(s, GROUND, Source::Analytic(wave));
+        b.resistor(s, input, 1e3);
+        b.resistor(out, GROUND, 1e3);
+        for (v, present) in [(input, cg), (out, cl)] {
+            if present {
+                b.capacitor(v, GROUND, 10e-12);
+            }
+        }
+        b.device(Box::new(TanhGm([input, out, GROUND], 1e-3, 1.)));
+        let c = b.build()?;
+        c.set_osdi_workers(threads);
+        let hb = c.harmonic_balance(1e6, 5)?;
+        let peak = 2. * hb.harmonics[1][out.0].abs();
+        if cg && cl {
+            assert!((peak - 0.1972552).abs() < 1e-7);
+        }
+        let noise = |_: f64, _: &[f64]| {
+            Ok(vec![NoiseSource::between(
+                out,
+                GROUND,
+                NoiseSpectrum::White(1e-22),
+            )])
+        };
+        let hb_psd = c.hb_pnoise(&hb, 1e5, out, noise)?.output_psd;
+        let sim = Simulator::new(
+            c,
+            Config {
+                method: Method::TrBdf2,
+                initial_step: 1e-9,
+                max_step: 1e-9,
+                adaptive: false,
+                osdi_workers: threads,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )?;
+        let orbit = ForcedOrbit::shoot(
+            &sim,
+            Shooting {
+                period: 1e-6,
+                max_newton: 10,
+                atol: 1e-9,
+                rtol: 1e-7,
+            },
+        )?;
+        orbit.require_stable()?;
+        let pss_psd = orbit.pnoise(1e5, out, NoiseReadout::TimeAverage, noise)?;
+        // White current injected after the mixer sees just the output RC.
+        let wc = if cl {
+            std::f64::consts::TAU * 1e5 * 10e-12
+        } else {
+            0.
+        };
+        let expected = 1e-22 / (1e-6 + wc * wc);
+        assert!((hb_psd / expected - 1.).abs() < 1e-10);
+        assert!((pss_psd / expected - 1.).abs() < 1e-5);
+        Ok([peak, hb_psd, pss_psd].map(f64::to_bits))
+    };
+    for (cg, cl) in [(true, true), (true, false), (false, true)] {
+        assert_eq!(run(1, cg, cl)?, run(4, cg, cl)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn charged_junction_behind_passive_waves_matches_lumped_drive() -> Result<()> {
+    use crate::{passive::PassiveModel, DiodeCapacitance, Tline};
+    let run = |threads, line, tt, distributed| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let [s, out] = ["s", "b"].map(|name| b.node(name));
+        let wave = AnalyticWaveform::parse("sin", &[0.6, 0.05, 1e6], 1e-9, 1e-6)?;
+        let branch = b.voltage(s, GROUND, Source::Analytic(wave));
+        let drive = if line && distributed {
+            let a = b.node("a");
+            b.tline(Tline {
+                p1: a,
+                n1: GROUND,
+                p2: out,
+                n2: GROUND,
+                z0: 50.,
+                td: 10e-9,
+            })?;
+            a
+        } else {
+            out
+        };
+        b.resistor(s, drive, 50.);
+        if !line && distributed {
+            let load = PassiveModel::from_modes(vec![0.], vec![30. / 130.], vec![])?;
+            b.passive_nport(&[(out, GROUND, 50.)], load.into())?;
+        } else {
+            b.resistor(out, GROUND, if line { 1e3 } else { 80. });
+        }
+        let (cjo, transit) = if tt { (0., 1e-9) } else { (1e-11, 0.) };
+        b.diode_with_capacitance(
+            out,
+            GROUND,
+            1e-12,
+            0.025865,
+            DiodeCapacitance::new(cjo, 1., 0.5, 0.5, transit)?,
+        );
+        let c = b.build()?;
+        c.set_osdi_workers(threads);
+        let hb = c.harmonic_balance(1e6, 9)?;
+        let mut rhs = vec![Z::default(); c.initial().len()];
+        rhs[branch.0].re = 1.;
+        let pac = c.hb_pac(&hb, 1e5, &rhs)?;
+        let psd = c
+            .hb_pnoise_devices(&hb, 1e5, [(out, GROUND); 2])?
+            .output_psd[0][0]
+            .re;
+        assert!(psd > 0. && psd.is_finite());
+        Ok([2. * hb.harmonics[1][out.0].abs(), pac[9][out.0].abs(), psd])
+    };
+    for (line, tt) in [(true, false), (true, true), (false, false)] {
+        let reference = run(1, line, tt, false)?;
+        let one = run(1, line, tt, true)?;
+        let four = run(4, line, tt, true)?;
+        assert_eq!(one.map(f64::to_bits), four.map(f64::to_bits));
+        // A matched line changes only the drive phase. S11 = 30/130
+        // represents 80 ohms, including its thermal emission.
+        for (x, y) in one.into_iter().zip(reference) {
+            assert!((x / y - 1.).abs() < 1e-7, "{x} vs {y}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn wave_driven_rc_can_be_downstream_but_must_decay() -> Result<()> {
+    let line = "V1 s 0 SIN(0.6 0.05 1meg)
+        Rs s a 50
+        T1 a 0 z 0 z0=50 td=10n
+        Rb z 0 1k";
+    let buffer = format!(
+        "{line}
+        D1 z 0 dm
+        .model dm d(is=1e-12)
+        E1 e 0 z 0 1
+        R9 e f 1k
+        C9 f 0 10p"
+    );
+    let c = crate::parse_netlist(&buffer)?;
+    let y = c.harmonic_balance(1e6, 9)?.harmonics;
+    let response = y[1][c.node("z").unwrap().0] / Z::new(1., std::f64::consts::TAU * 1e-2);
+    assert!((response - y[1][c.node("f").unwrap().0]).abs() < 1e-10);
+    let active = crate::parse_netlist(&format!("{buffer}\nGbad f 0 f 0 -2m"))?;
+    let err = active.harmonic_balance(1e6, 9).unwrap_err();
+    assert!(err.to_string().contains("Floquet"), "{err}");
+
+    // Common-source stage in saturation, zero channel length modulation.
+    // The line and gate resistor divide the drive by 1.05. Only gm(t)
+    // varies, leaving the output pole at -1/(1k * 10p).
+    let mos = crate::parse_netlist(&format!(
+        "{line}
+        Vdd vdd 0 1.5
+        Rd vdd b 1k
+        M1 b z 0 0 nm w=10u l=1u
+        .model nm nmos(level=1 vto=0.4 kp=100u)
+        Cl b 0 10p"
+    ))?;
+    let peak = 2. * mos.harmonic_balance(1e6, 9)?.harmonics[1][mos.node("b").unwrap().0].abs();
+    let expected = (0.6 / 1.05 - 0.4) * 0.05 / 1.05 / 1f64.hypot(std::f64::consts::TAU * 1e-2);
+    assert!((peak - expected).abs() < 1e-8, "{peak} vs {expected}");
+    Ok(())
+}
+
+#[test]
+fn fast_junction_modulation_can_exhaust_wave_damping() -> Result<()> {
+    let c = crate::parse_netlist(
+        "Rs a 0 50
+        T1 a 0 b 0 z0=50 td=10n
+        Rb b 0 1k
+        D1 b 0 dm
+        .model dm d(is=1e-12 cjo=10p)",
+    )?;
+    let b = c.node("b").unwrap().0;
+    let (_, cap) = c.transient_jacobians(0., &c.initial())?;
+    let ports = wave_ports(&c)?;
+    let mut orbit = HarmonicBalance {
+        frequency_hz: 1e6,
+        harmonics: vec![vec![Z::default(); cap.dim()]; 2],
+        fft_size: 16,
+    };
+    orbit.harmonics[0][b].re = 0.25;
+    orbit.harmonics[1][b].re = 0.05;
+    assert!(dissipative_wave_load(&c, &cap, &ports, &orbit));
+    orbit.frequency_hz = 1e9;
+    assert!(!dissipative_wave_load(&c, &cap, &ports, &orbit));
+    Ok(())
+}
+
+#[test]
+fn charge_and_wave_can_form_a_loop_across_phases() -> Result<()> {
+    let ports = [WavePort {
+        input: Node(1),
+        launch: vec![(Node(1), 0.5)],
+        group: 0,
+    }];
+    let mut step = StepScratch::new(2, 1, 1);
+    let (mut g, mut cap) = identity_pencil(2);
+    cap.replace_row(1, vec![]);
+    let mut forward = g.clone();
+    forward.add(0, 1, 1.);
+    step.driven(&(forward, cap.clone()), &[0], &ports, 2., 2.)?;
+    // At this phase only the reverse path exists. Stored charge
+    // carries the excitation from the preceding phase into the wave.
+    g.add(1, 0, 1.);
+    let err = step.driven(&(g, cap), &[0], &ports, 2., 2.).unwrap_err();
+    assert!(err.to_string().contains("dynamic wave feedback"));
+    Ok(())
+}
+
+#[test]
+fn unilateral_mask_keeps_static_and_late_feedback() -> Result<()> {
+    for feedback in [false, true] {
+        let mut b = CircuitBuilder::new();
+        let [input, out] = ["in", "out"].map(|s| b.node(s));
+        for n in [input, out] {
+            b.resistor(n, GROUND, 1e3);
+            b.capacitor(n, GROUND, 1e-11);
+        }
+        if feedback {
+            b.resistor(out, input, 1e6);
+        }
+        b.device(Box::new(TanhGm([input, out, GROUND], 1e-3, 1.)));
+        let c = b.build()?;
+        let fine = [
+            c.transient_jacobians(0., &[0., 0.])?,
+            c.transient_jacobians(0., &[0.2, 0.])?,
+        ];
+        let mut history = SampledDrive::new(&c, &fine, &[]).unwrap();
+        assert_eq!(history.refined(&fine, 3)?.is_none(), feedback);
+        let mut late = fine[1].clone();
+        late.0.add(out.0, out.0, 1e-18);
+        assert!(history.refined(&[late], 4)?.is_none());
+    }
     Ok(())
 }

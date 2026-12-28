@@ -771,7 +771,13 @@ impl Circuit {
             // refinement for the numerical value of the reported margin.
             let adjoint = self.compute_adjoint(&orbit, self.autonomous_bias()?, true)?;
             let pull_ppm_per_pf = network.pull(&point)?;
-            let (t_start_s, t_90_s, coupled) = network.startup(&start, point.a, z0.re)?;
+            let (t_start_s, t_90_s, coupled) =
+                network.startup(&start, point.a, z0.re).map_err(|mut e| {
+                    if let crate::api::AmsError::ProtocolViolation(msg) = &mut e {
+                        msg.push_str(" (resonator startup)");
+                    }
+                    e
+                })?;
             Some(ResonatorReport {
                 detuning_ppm: point.delta * 1e6,
                 arm_current_a: point.a,

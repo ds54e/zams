@@ -11,6 +11,8 @@ pub(super) struct StepScratch {
     work: Vec<f64>,
     pub(super) charge: Vec<Vec<Z>>,
     pub(super) returns: Vec<Z>,
+    wave_drives_charge: bool,
+    charge_drives_wave: bool,
 }
 
 impl StepScratch {
@@ -21,6 +23,8 @@ impl StepScratch {
             work: vec![0.; dim],
             charge: vec![vec![Z::default(); n]; n],
             returns: vec![Z::default(); ports.pow(2)],
+            wave_drives_charge: false,
+            charge_drives_wave: false,
         }
     }
 
@@ -36,10 +40,11 @@ impl StepScratch {
             lu,
             rows,
             alpha,
-            &mut self.rhs,
-            &mut self.work,
+            (&mut self.rhs, &mut self.work),
             &mut self.charge,
+            &[],
         )
+        .map(|_| ())
     }
 
     pub(super) fn driven(
@@ -55,17 +60,19 @@ impl StepScratch {
                 "HB Floquet stability undecidable for singular variational pencil: {err}"
             ))
         })?;
-        // Delays have unit gain and the passive channels are contractive.
-        // Closing these loops requires no charge excitation and a contractive return.
+        // The wave and charge systems are triangular if either cross
+        // transfer vanishes. Wave meshes are streamed in one scratch:
+        // excitation and return on different phases still form a loop.
         let rhs = &mut self.rhs;
         for (j, port) in ports.iter().enumerate() {
             rhs.fill(0.);
             rhs[port.input.0] = 1.;
             lu.solve(rhs, &mut self.work);
-            if c.product_rows(rhs).any(|q| q != 0.) {
-                return Err(error(
-                    "HB Floquet stability undecidable for dynamic wave feedback",
-                ));
+            for q in c.product_rows(rhs) {
+                if !q.is_finite() {
+                    return Err(error("non-finite HB wave charge response"));
+                }
+                self.wave_drives_charge |= q != 0.;
             }
             for (i, output) in ports.iter().enumerate() {
                 self.returns[i * ports.len() + j].re =
@@ -75,7 +82,21 @@ impl StepScratch {
         if self.returns.iter().any(|z| !z.is_finite()) {
             return Err(error("non-finite HB PNoise wave response"));
         }
-        charge_step(c, lu, rows, scale, rhs, &mut self.work, &mut self.charge)
+        self.charge_drives_wave |= charge_step(
+            c,
+            lu,
+            rows,
+            scale,
+            (rhs, &mut self.work),
+            &mut self.charge,
+            ports,
+        )?;
+        if self.wave_drives_charge && self.charge_drives_wave {
+            return Err(error(
+                "HB Floquet stability undecidable for dynamic wave feedback",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -84,14 +105,18 @@ fn charge_step(
     lu: &GpLu,
     rows: &[usize],
     scale: f64,
-    rhs: &mut [f64],
-    work: &mut [f64],
+    (rhs, work): (&mut [f64], &mut [f64]),
     step: &mut [Vec<Z>],
-) -> Result<()> {
+    ports: &[WavePort],
+) -> Result<bool> {
+    let mut launches = false;
     for (j, &row) in rows.iter().enumerate() {
         rhs.fill(0.);
         rhs[row] = scale;
         lu.solve(rhs, work);
+        launches |= ports
+            .iter()
+            .any(|port| port.launch.iter().any(|(node, _)| rhs[node.0] != 0.));
         for (out, &r) in step.iter_mut().zip(rows) {
             out[j].re = c.row(r).iter().map(|&(col, v)| v * rhs[col]).sum();
         }
@@ -99,7 +124,7 @@ fn charge_step(
     if step.iter().flatten().any(|z| !z.is_finite()) {
         return Err(error("non-finite HB PNoise variational step"));
     }
-    Ok(())
+    Ok(launches)
 }
 
 // Store phi by rows so each coefficient updates contiguous independent
