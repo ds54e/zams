@@ -1,6 +1,7 @@
 //! Forward-mode evaluation with one primal and eight consecutive Jacobian columns.
 use super::{
-    Binary, EvalScratch, Evaluation, Limiter, Op, PowPartial, TypedAnalogIr, Vm, K_OVER_Q,
+    Binary, BinaryMath, EvalScratch, Evaluation, Limiter, Op, PowPartial, TypedAnalogIr, Unary, Vm,
+    K_OVER_Q,
 };
 use std::array;
 
@@ -27,6 +28,22 @@ impl Chunk {
             value,
             // As in Dual::chain, a zero seed at a vertical tangent gives +0.
             tangent: self.tangent.map(|d| if d == 0. { 0. } else { slope * d }),
+        }
+    }
+
+    fn unary(self, op: Unary) -> Self {
+        let (value, slope) = op.value_slope(self.value);
+        match slope {
+            Some(slope) => self.chain(value, slope),
+            None => value.into(),
+        }
+    }
+
+    fn math(self, op: BinaryMath, rhs: Self) -> Self {
+        let (value, tangent) = op.evaluate(self.value, rhs.value);
+        Self {
+            value,
+            tangent: array::from_fn(|i| tangent(self.tangent[i], rhs.tangent[i])),
         }
     }
 
@@ -132,24 +149,10 @@ impl Vm<'_> {
                 Op::Time => self.time.into(),
                 Op::Delayed(site) => input(Some(self.delay_offset + site)),
                 Op::Laplace(_) => return None,
-                Op::Unary(op, arg) => {
-                    let x = registers[arg];
-                    let (value, slope) = op.value_slope(x.value);
-                    match slope {
-                        Some(slope) => x.chain(value, slope),
-                        None => value.into(),
-                    }
-                }
+                Op::Unary(op, arg) => registers[arg].unary(op),
                 Op::Integer(op, a, b) => op.value(registers[a].value, registers[b].value).into(),
                 Op::Binary(op, a, b) => registers[a].binary(op, registers[b]),
-                Op::Math(op, a, b) => {
-                    let (a, b) = (registers[a], registers[b]);
-                    let (value, tangent) = op.evaluate(a.value, b.value);
-                    Chunk {
-                        value,
-                        tangent: array::from_fn(|i| tangent(a.tangent[i], b.tangent[i])),
-                    }
-                }
+                Op::Math(op, a, b) => registers[a].math(op, registers[b]),
                 Op::PowSlope(partial, a, b) => registers[a].pow_slope(partial, registers[b])?,
                 Op::LimExp { arg, site } => {
                     let x = registers[arg];
@@ -190,5 +193,73 @@ impl TypedAnalogIr {
             }
         }
         Some(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Dual;
+    use super::*;
+
+    fn seeded(value: f64, derivative: f64) -> (Dual, Chunk) {
+        let scalar = Dual { value, derivative };
+        let chunk = Chunk {
+            value,
+            tangent: [derivative; LANES],
+        };
+        (scalar, chunk)
+    }
+
+    // The VM rejects non-finite registers, so exercise the same operations
+    // directly before the finite-domain checks in the folder and both VMs.
+    fn check_bits(folded: f64, scalar: Dual, chunk: Chunk, (value, slope): (f64, f64)) {
+        assert_eq!(folded.to_bits(), value.to_bits());
+        assert_eq!(scalar.value.to_bits(), value.to_bits());
+        assert_eq!(chunk.value.to_bits(), value.to_bits());
+        assert_eq!(scalar.derivative.to_bits(), slope.to_bits());
+        assert_eq!(chunk.tangent.map(f64::to_bits), [slope.to_bits(); LANES]);
+    }
+
+    #[test]
+    fn min_max_preserve_nan_payloads_and_select_infinite_operands() {
+        let nan = f64::from_bits(0xfff8_0000_0000_1234);
+        let other = f64::from_bits(0x7ff8_0000_0000_5678);
+        let inf = f64::INFINITY;
+        let left = -2.;
+        let right = f64::from_bits(1);
+        for (a, b, lo, hi) in [
+            (nan, 1., (nan, nan), (nan, nan)),
+            (1., other, (other, other), (other, other)),
+            (nan, other, (nan, nan), (nan, nan)),
+            (inf, 1., (1., right), (inf, left)),
+            (1., -inf, (-inf, right), (1., left)),
+            (-inf, inf, (-inf, left), (inf, right)),
+            (inf, -inf, (-inf, right), (inf, left)),
+            (inf, inf, (inf, right), (inf, right)),
+            (-inf, -inf, (-inf, right), (-inf, right)),
+        ] {
+            let (x, xs) = seeded(a, left);
+            let (y, ys) = seeded(b, right);
+            for (op, expected) in [(BinaryMath::Min, lo), (BinaryMath::Max, hi)] {
+                check_bits(op.value(a, b), x.math(op, y), xs.math(op, ys), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn abs_matches_at_non_finite_arguments_and_both_zeros() {
+        let inf = f64::INFINITY;
+        let nan = f64::from_bits(0xfff8_0000_0000_1234);
+        for (x, expected) in [
+            (0., (0., 0.)),
+            (-0., (0., 0.)),
+            (-inf, (inf, -1.)),
+            (inf, (inf, 1.)),
+            (nan, (nan.abs(), f64::NAN)),
+        ] {
+            let (scalar, chunk) = seeded(x, 1.);
+            let op = Unary::Abs;
+            check_bits(op.value(x), scalar.unary(op), chunk.unary(op), expected);
+        }
     }
 }

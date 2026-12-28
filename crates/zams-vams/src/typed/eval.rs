@@ -138,6 +138,14 @@ impl Dual {
         }
     }
 
+    fn math(self, op: BinaryMath, rhs: Self) -> Self {
+        let (value, tangent) = op.evaluate(self.value, rhs.value);
+        Self {
+            value,
+            derivative: tangent(self.derivative, rhs.derivative),
+        }
+    }
+
     fn binary(self, op: Binary, rhs: Self) -> Self {
         let (a, da) = (self.value, self.derivative);
         let (b, db) = (rhs.value, rhs.derivative);
@@ -236,7 +244,7 @@ impl PowPartial {
 }
 
 impl Unary {
-    // Discrete operations always produce +0 tangents, even for negative seeds.
+    // None gives a +0 tangent even for a negative seed.
     fn value_slope(self, x: f64) -> (f64, Option<f64>) {
         match self {
             Self::Not => (f64::from(x == 0.), None),
@@ -266,7 +274,8 @@ impl Unary {
             Self::Cos => (x.cos(), Some(-x.sin())),
             Self::Sinh => (x.sinh(), Some(x.cosh())),
             Self::Cosh => (x.cosh(), Some(x.sinh())),
-            Self::Abs => (x.abs(), Some(if x == 0. { 0. } else { x.signum() })),
+            Self::Abs if x == 0. => (0., None),
+            Self::Abs => (x.abs(), Some(x.signum())),
             Self::Tanh | Self::TanhSlope => {
                 let y = x.tanh();
                 // 1 - tanh(x)^2 loses the entire slope near saturation.
@@ -312,8 +321,12 @@ impl BinaryMath {
         match self {
             Self::Hypot => a.hypot(b),
             Self::Atan2 => a.atan2(b),
-            Self::Min => a.min(b),
-            Self::Max => a.max(b),
+            // LRM 2.4 §4.3.1 uses strict comparisons, so even a signed-zero
+            // tie takes b. Propagate the first NaN, including its payload.
+            Self::Min | Self::Max if a.is_nan() => a,
+            Self::Min if a < b => a,
+            Self::Max if a > b => a,
+            Self::Min | Self::Max => b,
             // A normal coordinate survives halving. Avoid a second hypot
             // on the ordinary symbolic path.
             Self::Atan2Scale if a.is_normal() || b.is_normal() => 1.,
@@ -353,22 +366,24 @@ impl BinaryMath {
             | Self::RadialRatio
             | Self::Atan2Slope
             | Self::PowZeroExponent
+            | Self::Min
+            | Self::Max
             | Self::PowTerm => (0., 0., 1.),
-            // Use the symmetric derivative at a tie.
-            Self::Min | Self::Max if a == b => (0.5, 0.5, 1.),
-            Self::Min | Self::Max if a == value => (1., 0., 1.),
-            Self::Min | Self::Max => (0., 1., 1.),
         };
         let term = |slope: f64, seed: f64| if seed == 0. { 0. } else { slope * seed };
-        (value, move |da, db| {
-            if matches!(self, Self::PowTerm) {
-                // Only the sign of a zero primal changes.
-                da
-            } else if matches!(self, Self::RadialRatio | Self::Atan2Slope) && b != 0. {
+        (value, move |da, db| match self {
+            // Copy the chosen seed exactly. Adding a zero term can erase -0.
+            Self::Min | Self::Max if value.is_nan() => value,
+            Self::Min | Self::Max if value == b => db,
+            Self::Min | Self::Max => da,
+            // Only the sign of a zero primal changes.
+            Self::PowTerm => da,
+            Self::RadialRatio | Self::Atan2Slope if b != 0. => {
                 // Same order as Dual::binary(Div), without a reciprocal
                 // that could overflow before cancellation.
                 (da - value * db) / b
-            } else {
+            }
+            _ => {
                 // Undo the subnormal rescaling after combining the terms so
                 // a radial direction can cancel before either term overflows.
                 (term(x, da) + term(y, db)) * scale
@@ -517,14 +532,7 @@ impl Vm<'_> {
                 Op::Unary(op, arg) => registers[arg].unary(op),
                 Op::Integer(op, a, b) => op.value(registers[a].value, registers[b].value).into(),
                 Op::Binary(op, a, b) => registers[a].binary(op, registers[b]),
-                Op::Math(op, a, b) => {
-                    let (a, b) = (registers[a], registers[b]);
-                    let (value, tangent) = op.evaluate(a.value, b.value);
-                    Dual {
-                        value,
-                        derivative: tangent(a.derivative, b.derivative),
-                    }
-                }
+                Op::Math(op, a, b) => registers[a].math(op, registers[b]),
                 Op::PowSlope(partial, a, b) => partial.eval(registers[a], registers[b]),
                 Op::LimExp { arg, site } => limexp(site, registers[arg]),
             };
@@ -993,6 +1001,76 @@ mod tests {
             }
         }
         scalar
+    }
+
+    #[test]
+    fn min_max_and_abs_match_folded_parameters_and_both_jacobian_kernels() {
+        let tiny = f64::from_bits(1);
+        let eps = f64::EPSILON;
+        let large = f64::MAX;
+        let cases = [-large, -2., -eps, -tiny, -0., 0., tiny, eps, 2., large];
+        for a in cases {
+            for b in cases {
+                let src = format!(
+                    "module m(inout electrical a,b);
+                     localparam real x={a:e}, y={b:e};
+                     localparam real lo=min(x,y), hi=max(x,y), mag=abs(x);
+                     analog begin
+                        I(a) <+ lo;  I(a) <+ min(x,y); I(a) <+ min(V(a),V(b));
+                        I(a) <+ hi;  I(a) <+ max(x,y); I(a) <+ max(V(a),V(b));
+                        I(a) <+ mag; I(a) <+ abs(x);   I(a) <+ abs(V(a));
+                        I(a) <+ ddt(abs(-V(a)));
+                     end endmodule"
+                );
+                let ir = crate::compile_typed_vams(&src, &Default::default()).unwrap();
+                let rows = check_kernels(&ir, &[a, b]).unwrap().branches;
+                let left = (a, [1., 0.]);
+                let right = (b, [0., 1.]);
+                let slope = if a == 0. { 0. } else { a.signum() };
+                let expected = [
+                    if a < b { left } else { right },
+                    if a > b { left } else { right },
+                    (a.abs(), [slope, 0.]),
+                ];
+                // Each triple uses the folded parameter, unseeded call and
+                // voltage-dependent call, in that order.
+                let (groups, charge) = rows.as_chunks::<3>();
+                assert_eq!(groups.len(), expected.len());
+                for (group, (value, gradient)) in groups.iter().zip(expected) {
+                    for (row, want) in group.iter().zip([[0.; 2], [0.; 2], gradient]) {
+                        assert_eq!(row.f.to_bits(), value.to_bits(), "{a:?}, {b:?}");
+                        assert_eq!(
+                            [row.df_dv[0], row.df_dv[1]].map(f64::to_bits),
+                            want.map(f64::to_bits),
+                            "{a:?}, {b:?}"
+                        );
+                    }
+                }
+                // A zero slope multiplied by the negative seed would give -0.
+                assert_eq!(charge[0].q.to_bits(), a.abs().to_bits());
+                assert_eq!(charge[0].dq_dv[0].to_bits(), slope.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn min_max_copy_the_selected_tangent_across_chunk_boundaries() {
+        let ir = wide_program(
+            9,
+            "I(n0) <+ min(V(n0), -2.0*V(n8));
+             I(n0) <+ ddt(max(V(n0), -2.0*V(n8)));",
+        );
+        let mut inputs = [0.; 9];
+        inputs[0] = 2.;
+        inputs[8] = -1.;
+        let rows = check_kernels(&ir, &inputs).unwrap().branches;
+        // The product rule produces -0 in every unseeded lane of the right arm.
+        for gradient in [&rows[1].df_dv, &rows[2].dq_dv] {
+            assert!(gradient[..8]
+                .iter()
+                .all(|d| d.to_bits() == (-0_f64).to_bits()));
+            assert_eq!(gradient[8].to_bits(), (-2_f64).to_bits());
+        }
     }
 
     #[test]

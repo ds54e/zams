@@ -3,6 +3,9 @@
 //! resolved in the defining instance. Each contribution retains its branch orientation.
 //! The scalar subset includes arithmetic, powers, exp, ln, sqrt, sin, cos,
 //! sinh, cosh, tanh, limexp, atan2, hypot, abs, min and max.
+//! At a tie, `min` and `max` take the second argument's value and Jacobian
+//! (Verilog-AMS 2.4 §4.3.1). For either signed zero, Zams uses +0 for both
+//! the value and the subgradient of `abs`.
 //! `ddx(e, V(p))` differentiates a smooth scalar expression before voltage
 //! seeding, so current and charge Jacobians include its second
 //! partials. Time-differentiated quantities may be added, subtracted and

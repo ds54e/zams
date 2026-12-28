@@ -1546,6 +1546,86 @@ fn piecewise_math_selects_active_slopes_for_current_and_charge() {
 }
 
 #[test]
+fn min_max_ties_and_abs_zero_agree_in_currents_charges_and_events() {
+    let src = "module m(inout electrical a,b);
+        real sample;
+        analog begin
+            @(initial_step) sample = min(V(a),V(b));
+            I(a,b) <+ min(V(a),V(b));
+            I(b) <+ ddt(max(V(a),V(b)));
+            I(a) <+ abs(V(a,b));
+            I(b) <+ sample;
+        end endmodule";
+    let ir = compile_typed_vams(src, &Default::default()).unwrap();
+    for [a, b] in [[-2., -2.], [3., 3.], [0., -0.], [-0., 0.]] {
+        let mut slots = [0.];
+        ir.fire(0, 0., 300., &[a, b], &mut slots).unwrap();
+        let rows = ir.evaluate(&[a, b, slots[0]]).unwrap().branches;
+        for value in [rows[0].f, rows[1].q, rows[3].f] {
+            assert_eq!(value.to_bits(), b.to_bits());
+        }
+        assert_eq!(rows[0].df_dv, [0., 1., 0.]);
+        assert_eq!(rows[1].dq_dv, [0., 1., 0.]);
+        assert_eq!(rows[2].f.to_bits(), 0);
+        assert!(rows[2].df_dv.iter().all(|d| d.to_bits() == 0));
+    }
+}
+
+#[test]
+fn piecewise_math_preserves_continuous_joins_and_rejects_jumps() {
+    let ir = compile(
+        "I(a) <+ V(a) > min(0.0,-0.0) ? max(V(a),0.0) : abs(V(a));
+         I(a) <+ ddt(V(a) < 0 ? min(V(a),0.0) : max(-0.0,V(a)));",
+    );
+    ir.validate_current_law().unwrap();
+    assert!(ir.capabilities().contains(Capabilities::PIECEWISE));
+    assert!(!ir.capabilities().contains(Capabilities::ADJOINT));
+    for expr in ["min(X,2.0)", "max(-1.0,X)", "abs(X)"] {
+        let source =
+            |e: &str| format!("module m(inout electrical a); analog I(a) <+ {e}; endmodule");
+        let jump = source(&expr.replace('X', "(V(a) > 0 ? 1.0 : 0.0)"));
+        let ds = compile_typed_vams(&jump, &Default::default()).unwrap_err();
+        assert_eq!(ds[0].code, "VAMS-TYPE004");
+        assert_eq!(ds[0].span.start, jump.find('?').unwrap());
+
+        let ddx = source(&format!("ddx({},V(a))", expr.replace('X', "V(a)")));
+        let ds = compile_typed_vams(&ddx, &Default::default()).unwrap_err();
+        assert!(ds[0].message.contains("piecewise expression inside ddx"));
+    }
+}
+
+#[test]
+fn piecewise_math_preserves_non_finite_operand_diagnostics() {
+    for expr in [
+        "min(X,1.0)",
+        "min(1.0,X)",
+        "max(X,1.0)",
+        "max(1.0,X)",
+        "abs(X)",
+    ] {
+        for (op, x) in [("sqrt", -1.), ("exp", 1000.)] {
+            let runtime = expr.replace('X', &format!("{op}(V(a))"));
+            let ir = compile(&format!("I(a) <+ {runtime};"));
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert_eq!(ir.evaluate(&[bad]).unwrap_err().code, "VAMS-EVAL001");
+            }
+            let err = ir.evaluate(&[x]).unwrap_err();
+            assert_eq!(err.code, "VAMS-EVAL002");
+            assert!(err.message.contains(op), "{err}");
+
+            let folded = expr.replace('X', &format!("{op}({x:e})"));
+            let src = format!(
+                "module m(inout electrical a); parameter real k={folded};
+                 analog I(a) <+ k; endmodule"
+            );
+            let ds = compile_typed_vams(&src, &Default::default()).unwrap_err();
+            assert_eq!(ds[0].code, "VAMS-TYPE001");
+            assert_eq!(ds[0].span.start, src.find(op).unwrap());
+        }
+    }
+}
+
+#[test]
 fn atan2_slopes_remain_representable_when_the_radius_overflows() {
     let ir = compile("I(a) <+ atan2(V(a),V(b)) + ddt(ddx(atan2(V(a),V(b)), V(a)));");
     let x = 1.5e308;
