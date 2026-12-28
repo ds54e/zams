@@ -152,10 +152,10 @@ impl Replay {
         {
             self.local.clear();
         }
-        // The first visit to a coarse interval fills its local checkpoints.
-        // On very long intervals space them evenly over the available slots.
+        // Each interior checkpoint splits one more interval. The base
+        // checkpoint is already counted in marks.
         let slots = self.width - self.marks.len();
-        let spacing = self.stride.div_ceil(self.width).div_ceil(slots.max(1));
+        let spacing = self.stride.div_ceil(self.width).div_ceil(slots + 1);
         let i = self.local.partition_point(|m| m.index <= start);
         let mark = self.local[..i].last().unwrap_or(base);
         let mut digest = mark.digest;
@@ -335,6 +335,8 @@ impl Sweep<'_> {
             let n = step.first.len();
             let left = std::mem::replace(&mut seed.older, Pullback::zero(n));
             let mut end = std::mem::replace(&mut seed.current, left);
+            // TralTrace first captures origins at accepted step 1.
+            // TralStage::propagate excludes targets at or before entry.
             seed.anchors.apply(index + 1, &mut end.rhs);
             let matrices = match cached.take() {
                 Some((x, m)) if Arc::ptr_eq(&step.last, &x) => m,
@@ -586,6 +588,16 @@ pub(super) fn solve(
     if sim.config.osdi_workers == 0 || output.0 >= sim.x.len() {
         return Err(error("invalid checkpointed output or worker count"));
     }
+    // Check the terminal contraction path before even the lookahead.
+    // The grid API below prepares its own parameter columns.
+    for param in params {
+        if let TransientParameter::Osdi(spec) = param {
+            NativeColumn::new(&sim.circuit, spec)?;
+        } else if pulse_axis(&sim.circuit, param).is_none() {
+            sim.circuit
+                .accumulate_transient::<true>(param, std::iter::empty(), 0.)?;
+        }
+    }
     if !sim.circuit.tral_enabled() && sim.config.tral.is_none() {
         sim.prepare_adjoint_replay()?;
     }
@@ -605,10 +617,9 @@ pub(super) fn solve(
     if probe.time == stop {
         return checkpointed_transient_sensitivity(sim, stop, output, params, schedule);
     }
-    // The grid API owns parameter validation, nominal values and the
-    // integration fields of CheckpointSensitivity. Obtain them and its
-    // per-step byte counts on just the first accepted interval. No state
-    // or partial derivative from this probe enters the terminal sweep.
+    // Get nominal values, integration fields and per-step byte counts
+    // from the grid API on the first accepted interval. No state or
+    // partial derivative from this probe enters the terminal sweep.
     probe.restore(&entry)?;
     let mut result = checkpointed_transient_sensitivity(
         &mut probe,

@@ -8,8 +8,9 @@ mod terminal;
 impl crate::Simulator {
     /// Differentiate the terminal voltage on the accepted grid using bounded
     /// checkpoint and replay windows. Runs longer than one window return an
-    /// empty `grid`. Use [crate::checkpointed_transient_sensitivity] to retain
-    /// every accepted step for frozen-grid experiments.
+    /// empty `grid`. Use `forward_steps` for the accepted step count and
+    /// [crate::checkpointed_transient_sensitivity] to retain every step
+    /// for frozen-grid experiments.
     pub fn transient_sensitivity(
         &mut self,
         stop: f64,
@@ -440,6 +441,63 @@ D1 out 0 dm
     }
 
     #[test]
+    fn terminal_rejects_unknown_axis_before_replay_setup() -> Result<()> {
+        let c = crate::parse_netlist(DIODE)?;
+        let out = c.node("out").unwrap();
+        let config = crate::Config {
+            chord_depth: 3,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c, config, vec![], true)?;
+        let params = ["v1.hi", "d1.unknown"].map(|s| DcMismatchParameter::Primitive(s.into()));
+        let err = terminal::solve(&mut sim, 1e-6, out, &params, 2).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("unsupported transient parameter d1.unknown"));
+        assert_eq!(sim.time, 0.);
+        assert_eq!(sim.stats.accepted, 0);
+        // Preparing even the lookahead would disable chord reuse.
+        assert_eq!(sim.config.chord_depth, 3);
+        Ok(())
+    }
+
+    fn fixed_steps(h: f64, threads: usize) -> crate::Config {
+        crate::Config {
+            adaptive: false,
+            initial_step: h,
+            max_step: h,
+            osdi_workers: threads,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn two_and_three_checkpoints_fill_the_local_budget() -> Result<()> {
+        let c = crate::parse_netlist("V1 in 0 PWL(0 0 1n 1)\nR1 in out 1k\nC1 out 0 1p")?;
+        let out = c.node("out").unwrap();
+        let params = ["r1", "c1"].map(|s| DcMismatchParameter::Primitive(s.into()));
+        let h = 2_f64.powi(-34);
+        let stop = 12. * h;
+        let start = |threads| Simulator::new(c.clone(), fixed_steps(h, threads), vec![], true);
+        let full = checkpointed_transient_sensitivity(
+            &mut start(1)?,
+            stop,
+            out,
+            &params,
+            CheckpointSchedule::new(usize::MAX)?,
+        )?;
+        for width in [2, 3] {
+            for threads in [1, 4] {
+                let run = terminal::solve(&mut start(threads)?, stop, out, &params, width)?;
+                assert_bounded(&run, width);
+                assert_eq!(run.peak_checkpoints, width);
+                assert_same(&run, &full);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn diode_replay_thins_and_refills_checkpoints_without_growing_the_grid() -> Result<()> {
         // Force repeated compaction with a small budget, even in a short CI run.
         let deck =
@@ -580,6 +638,52 @@ Cload out 0 100f",
     }
 
     #[test]
+    fn mos1_multiplier_preserves_width_and_length_sensitivities() -> Result<()> {
+        use crate::checkpoint_sens::{checkpointed_transient_sensitivity_with_mos1, Mos1Instance};
+
+        let c = crate::parse_netlist(
+            "Vdd dd 0 1.5
+Vg in 0 PWL(0 .35 1n .85)
+R1 dd out 4k
+mn out in 0 0 nch W=4u L=1u m=3
+.model nch nmos(level=1 vto=.42 kp=120u cox=3m)
+Cload out 0 100f",
+        )?;
+        let out = c.node("out").unwrap();
+        let params =
+            ["mn.w", "mn.l", "mn.m", "r1"].map(|s| DcMismatchParameter::Primitive(s.into()));
+        let start =
+            |threads| Simulator::new(c.clone(), fixed_steps(62.5e-12, threads), vec![], true);
+        let schedule = CheckpointSchedule::new(usize::MAX)?;
+        let full =
+            checkpointed_transient_sensitivity(&mut start(1)?, 1e-9, out, &params, schedule)?;
+        // Keep the assembled m=3 stamp and pass the former copies=1
+        // argument to MosPartial. Only the m axis should change.
+        let legacy = checkpointed_transient_sensitivity_with_mos1(
+            &mut start(1)?,
+            1e-9,
+            out,
+            &params,
+            schedule,
+            &[("mn".into(), Mos1Instance::default())].into(),
+        )?;
+        for (old, new) in legacy.gradients[..2].iter().zip(&full.gradients) {
+            assert_eq!(old.nominal.to_bits(), new.nominal.to_bits());
+            assert_eq!(old.derivative.to_bits(), new.derivative.to_bits());
+        }
+        assert_eq!(legacy.gradients[2].nominal, 1.);
+        assert_eq!(full.gradients[2].nominal, 3.);
+        assert_ne!(legacy.gradients[2].derivative, full.gradients[2].derivative);
+        assert!(full.gradients[..3].iter().all(|g| g.derivative != 0.));
+        for threads in [1, 4] {
+            let run = terminal::solve(&mut start(threads)?, 1e-9, out, &params, 3)?;
+            assert_bounded(&run, 3);
+            assert_same(&run, &full);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn terminal_windows_reconstruct_native_anchors() -> Result<()> {
         let h = 1. / 131072.;
         let mut b = CircuitBuilder::with_mock_resistor()?;
@@ -634,6 +738,83 @@ Cload out 0 100f",
         assert!(sim.tral_stats().latent_hits > 0);
         assert_bounded(&run, 2);
         assert_same(&run, &full);
+        Ok(())
+    }
+
+    #[test]
+    fn nonlinear_tral_anchor_crosses_terminal_windows_at_zero_ulp() -> Result<()> {
+        use crate::checkpoint_sens::{AnchorAdjoints, TralTrace};
+
+        let h = 1. / 131072.;
+        let stop = 8. * h;
+        let q = 1. / 1048576.;
+        let mut b = CircuitBuilder::with_mock_model("quadratic")?;
+        let input = b.node("in");
+        let out = b.node("out");
+        b.voltage(input, GROUND, Source::Pwl(vec![(0., 1.), (stop, 1.01)]));
+        b.resistor(input, out, 256.);
+        b.record_sens_primitive("r1", 'r', None);
+        b.resistor(out, GROUND, 256.);
+        b.record_sens_primitive("r2", 'r', None);
+        b.capacitor(out, GROUND, q / 4.);
+        b.record_sens_primitive("c1", 'c', None);
+        b.add_osdi_instance(
+            "quadratic",
+            &[("qcoef".into(), q)],
+            &[],
+            &[],
+            &[out, GROUND],
+            27.,
+        )?;
+        let c = b.build()?;
+        let params = [
+            DcMismatchParameter::Primitive("r1".into()),
+            DcMismatchParameter::Primitive("r2".into()),
+            DcMismatchParameter::Primitive("c1".into()),
+            DcMismatchParameter::Osdi(ScopedParam {
+                instance: 0,
+                name: "qcoef".into(),
+                scope: ParamScope::Model,
+                step: q * 1e-5,
+            }),
+        ];
+        let start = |threads| {
+            let mut cfg = fixed_steps(h, threads);
+            cfg.tral = Some(crate::TralConfig {
+                rho_v: 5e-3,
+                ..Default::default()
+            });
+            Simulator::new(c.clone(), cfg, vec![], true)
+        };
+        // A unit charge weight at step 3 must reach the native anchor
+        // at step 1 in the previous window. Entry has no recorded origin.
+        let mut sim = start(1)?;
+        let mut trace = TralTrace::new(&sim)?;
+        assert!(trace.advance(&mut sim, stop)?.2.end.is_empty());
+        trace.advance(&mut sim, stop)?;
+        let stage = trace.advance(&mut sim, stop)?.2.end;
+        let mut anchors = AnchorAdjoints::default();
+        let mut weights = vec![(0., 0.); sim.x.len()];
+        weights[out.0].1 = 1.;
+        stage.propagate(3, &weights, &mut anchors);
+        let mut rhs = vec![0.; sim.x.len()];
+        anchors.apply(0, &mut rhs);
+        assert_eq!(rhs[out.0], 0.);
+        anchors.apply(1, &mut rhs);
+        assert_ne!(rhs[out.0], 0.);
+
+        let full = checkpointed_transient_sensitivity(
+            &mut start(1)?,
+            stop,
+            out,
+            &params,
+            CheckpointSchedule::new(usize::MAX)?,
+        )?;
+        for threads in [1, 4] {
+            let run = terminal::solve(&mut start(threads)?, stop, out, &params, 2)?;
+            assert_bounded(&run, 2);
+            assert_same(&run, &full);
+        }
         Ok(())
     }
 
