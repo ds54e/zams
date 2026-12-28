@@ -89,6 +89,50 @@ fn gate_drive_requires_output_conductance_from_a_current_source() {
 }
 
 #[test]
+fn issue_1316_gate_drive_follows_the_passive_net_to_the_source() {
+    let b = Bench::new();
+    let deck = |drive: &str| {
+        b.deck(&format!(
+            "V1 a 0 1
+{drive}
+Rgate x o 100
+M1 a o 0 0 nm w=1u l=1u
+C1 o 0 1f
+.model nm nmos level=1 vto=0.5 kp=200u
+Rweak w 0 10g
+.tran 0.1n 3n"
+        ))
+    };
+    let rules = "floating_gate,dyn_highz";
+    for drive in ["Rfeed a x 1k", "Gfeed a x a x 1m"] {
+        deck(drive);
+        erc(&b, rules, &["--node", "o"], 0);
+        // The DC path still exists at the strict dynamic threshold.
+        let d = erc(&b, rules, &["--node", "o", "--g-min", "1m"], 1);
+        assert_eq!(hits(&d), ["o"]);
+    }
+    for (drive, source) in [
+        ("Gfeed a x cur='v(a,x)*1m'", "gfeed"),
+        ("Bfeed a x i=v(a,x)*1m", "bfeed"),
+    ] {
+        deck(drive);
+        let d = erc(&b, rules, &["--node", "o"], 5);
+        assert!(hits(&d).is_empty());
+        for rule in ["floating_gate", "dyn_highz"] {
+            let diag = d["diagnostics"]
+                .array()
+                .iter()
+                .find(|d| d["code"].string() == rule)
+                .unwrap();
+            assert_eq!(diag["object"].string(), source);
+            assert_eq!(diag["line"].number(), 3.);
+        }
+        // Uncertainty on x must not hide a separate high-impedance node.
+        assert_eq!(hits(&erc(&b, "dyn_highz", &["--node", "w"], 1)), ["w"]);
+    }
+}
+
+#[test]
 fn jfet_gate_capacitance_is_independent_of_unrelated_diodes() {
     let b = Bench::new();
     for extra in ["", "D1 far 0 dd\nR2 far 0 1k\n.model dd d cjo=1f"] {

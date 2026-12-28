@@ -1,6 +1,7 @@
 //! Public CLI regressions for the sequential control VM and shared-draw studies.
 
 use crate::{json, test_dir};
+use json::Json;
 use std::{
     fs,
     path::PathBuf,
@@ -512,6 +513,173 @@ fn empty_study_corner_list_uses_base_deck_and_replay_checks_coordinates() {
         );
         if code != 0 {
             assert!(text.contains("invalid replay coordinates"), "{text}");
+        }
+    }
+}
+
+fn named<'a>(items: &'a Json, name: &str) -> &'a Json {
+    items
+        .array()
+        .iter()
+        .find(|item| item["name"].string() == name)
+        .unwrap_or_else(|| panic!("missing {name} in {items:?}"))
+}
+
+#[test]
+fn issue_1279_pmic_binds_only_declared_limits_across_tests() {
+    let case = Case::new();
+    case.put(
+        "divider.sp",
+        "Output stays below the 1 V target
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+C1 out 0 1p
+.tran 1n 20n
+.end",
+    );
+    case.put(
+        "pmic.json",
+        r#"{"schema":"zams.pmic/1","tests":[
+          {"name":"step","kind":"load_step","netlist":"divider.sp","probe":"v(out)",
+           "target":1,"band":0.01,"limits":{"max_undershoot_v":0.6}},
+          {"name":"start","kind":"soft_start","netlist":"divider.sp","probe":"v(out)",
+           "target":1,"band":0.01,"current":"i(V1)","limits":{"max_inrush_a":0.01}},
+          {"name":"fault","kind":"short_circuit","netlist":"divider.sp","probe":"v(out)",
+           "target":1,"band":0.01,"current":"i(V1)","start":"1n","release":"5n",
+           "limits":{"max_peak_a":0.01}},
+          {"name":"bias","kind":"psrr","netlist":"divider.sp","probe":"v(out)",
+           "source":"V1","frequencies":[1000]}]}"#,
+    );
+    let run = |n| case.run(&["study", "pmic", "pmic.json", "--threads", n, "--json"], 0);
+    let one = run("1");
+    check_threads(&one, &run("4"));
+    let doc = json::parse(&one);
+    assert_eq!(doc["status"].string(), "PASS");
+    let checks = &doc["checks"];
+    assert_eq!(checks.array().len(), 10);
+    for (limit, reported, time) in [
+        (
+            "step.max_undershoot_v",
+            "step.max_overshoot_v",
+            "step.max_settling_s",
+        ),
+        (
+            "start.max_inrush_a",
+            "start.max_drop_v",
+            "start.max_regulation_s",
+        ),
+        (
+            "fault.max_peak_a",
+            "fault.max_foldback_a",
+            "fault.max_recovery_s",
+        ),
+    ] {
+        assert!(matches!(named(checks, limit)["binding"], Json::True));
+        assert!(matches!(named(checks, reported)["binding"], Json::False));
+        let c = named(checks, time);
+        assert_eq!(c["status"].string(), "INCONCLUSIVE");
+        assert!(matches!(c["value"], Json::Null));
+        assert!(matches!(c["binding"], Json::False));
+    }
+    let psrr = named(checks, "bias.min_db@1000Hz");
+    assert!(psrr["value"].number().is_finite());
+    assert!(matches!(psrr["binding"], Json::False));
+}
+
+#[test]
+fn issue_1280_study_branches_keep_distinct_measurements_checks_and_recordings() {
+    let case = crate::wave_a::Bench::new();
+    case.put(
+        "d.sp",
+        "Host-driven output
+R1 q 0 10k
+.tran 1p 20p
+.meas tran vpk max v(q)
+.meas tran tedge when v(q)=0.5 rise=1
+.end",
+    );
+    case.put(
+        "dut.sv",
+        "module dut(input wire en, output wire q); assign q = en; endmodule\n",
+    );
+    case.cosim(
+        r#"{"schema_version":3,"structure":{"settings":{"vdd":1},"ports":{
+          "host":[{"port":"en","width":1,"init":"0"}],"d2a":[{"port":"q","node":"q","tr_ps":2}]}},
+          "checks":{"pulse":[{"name":"width","signal":"q","high_ps":10,"report_only":true}]}}"#,
+        "icarus",
+        &["--threads", "1", "--save-at", "0", "parent.ckp"],
+        5,
+    );
+    case.put("pulse.dtl", "#zams.dtl/1 tick_fs=1000\n5 en 1\n11 en 0\n");
+    case.put("idle.dtl", "#zams.dtl/1 tick_fs=1000\n");
+    case.put(
+        "study.json",
+        r#"{"schema":"zams.branches/1","checkpoint":"parent.ckp",
+          "cosim":{"--netlist":"d.sp","--sv":"dut.sv","--top":"dut",
+                   "--connect":"map.json","--digital-backend":"icarus"},
+          "branches":[{"name":"pulse","stim":"pulse.dtl"},{"name":"idle","stim":"idle.dtl"}]}"#,
+    );
+    let run = |n| {
+        let study = ["study", "branches", "study.json", "--out", "out"];
+        let args = [&study[..], &["--threads", n, "--json"]].concat();
+        String::from_utf8(case.run(&args, 5).stdout).unwrap()
+    };
+    // Branch directories must be new, but the reported paths should match.
+    let out = case.0.join("out");
+    let one = run("1");
+    fs::rename(&out, case.0.join("serial")).unwrap();
+    let four = run("4");
+    check_threads(&one, &four);
+    let doc = json::parse(&four);
+    assert_eq!(doc["status"].string(), "INCONCLUSIVE");
+    assert_eq!(doc["exit_code"].number(), 5.);
+    let runs = doc["runs"].array();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0]["name"].string(), "pulse");
+    assert_eq!(runs[0]["status"].string(), "COMPLETED");
+    assert_eq!(runs[1]["name"].string(), "idle");
+    assert_eq!(runs[1]["status"].string(), "INCONCLUSIVE");
+    let child = json::parse(&fs::read_to_string(out.join("pulse/result.json")).unwrap());
+    let original = &child["runs"].array()[0]["metrics"];
+    for key in ["vpk", "tedge"] {
+        let value = named(&runs[0]["metrics"], key)["value"].number();
+        let expected = named(original, key)["value"].number();
+        assert!(value > 0.);
+        assert_eq!(value.to_bits(), expected.to_bits(), "{key}");
+    }
+    let idle = &runs[1]["metrics"];
+    assert_eq!(named(idle, "vpk")["value"].number(), 0.);
+    assert!(matches!(named(idle, "tedge")["value"], Json::Null));
+
+    let edge = named(&doc["checks"], "tedge");
+    assert_eq!(edge["branch"].string(), "idle");
+    assert_eq!(edge["point"].number(), 1.);
+    assert_eq!(edge["status"].string(), "INCONCLUSIVE");
+    assert!(matches!(edge["binding"], Json::True));
+    assert!(matches!(edge["value"], Json::Null));
+    let pulse = doc["checks"]
+        .array()
+        .iter()
+        .find(|c| c["name"].string() == "width_wire_high" && c["branch"].string() == "pulse")
+        .unwrap();
+    assert_eq!(pulse["point"].number(), 0.);
+    assert_eq!(pulse["status"].string(), "FAIL");
+    assert!(matches!(pulse["binding"], Json::False));
+    assert!(pulse["margin"].number() < 0.);
+
+    let files = doc["artifacts"].array();
+    assert_eq!(files.len(), 6);
+    let out = out.canonicalize().unwrap();
+    for name in ["pulse", "idle"] {
+        for ext in ["events", "xwf2", "fst"] {
+            let path = out.join(name).join(format!("cosim.{ext}"));
+            let file = files
+                .iter()
+                .find(|f| case.0.join(f["path"].string()).canonicalize().unwrap() == path)
+                .unwrap();
+            let hash = zams_cli::pdk_install::sha256_file(&path).unwrap();
+            assert_eq!(file["sha256"].string(), hash);
         }
     }
 }
