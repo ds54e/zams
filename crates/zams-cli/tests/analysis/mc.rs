@@ -87,6 +87,125 @@ impl Drop for Deck {
 }
 
 #[test]
+fn scalar_mc_chunks_replay_draws_noise_and_measurements_bit_for_bit() {
+    let d = Deck::new();
+    d.write(
+        "simulator lang=spectre
+parameters x=1 y=2 z=3
+statistics {
+  process { vary x dist=gauss std=.2 vary y dist=lnorm std=.1 vary z dist=unif N=.5 }
+  correlate param=[x y] cc=.6
+  truncate tr=1.5
+}
+simulator lang=spice
+Vx x 0 {x}
+Vy y 0 {y}
+Vz z 0 {z}
+Vbias in 0 1
+R1 in out {1000*x}
+R2 out 0 {1000*y}
+C1 out 0 {z*1p}
+.tran .25n 2n
+.meas tran average avg v(out)
+.end",
+    );
+    let sample = |seed: &str, threads: &str, first: u64, runs: u64| {
+        let csv = d.run(
+            "mc",
+            &[
+                "--analysis",
+                "tran",
+                "--probe",
+                "v(x),v(y),v(z),v(out)",
+                "--source",
+                "Vbias",
+                "--mean",
+                "1",
+                "--sigma",
+                ".1",
+                "--noise-fmax",
+                "500meg",
+                "--noise-seed",
+                "19",
+                "--seed",
+                seed,
+                "--threads",
+                threads,
+                "--firstrun",
+                &first.to_string(),
+                "--numruns",
+                &runs.to_string(),
+                "--raw-out",
+                "trials.raw",
+            ],
+        );
+        let mut lines = csv.lines();
+        assert_eq!(
+            lines.next(),
+            Some("run,source_value,status,v(x),v(y),v(z),v(out),average")
+        );
+        let rows: Vec<_> = lines
+            .enumerate()
+            .map(|(i, line)| {
+                let fields: Vec<_> = line.split(',').collect();
+                assert_eq!(fields[0].parse::<u64>().unwrap(), first - 1 + i as u64);
+                assert_eq!(fields[2], "ok");
+                [1, 3, 4, 5, 6, 7].map(|j| fields[j].parse::<f64>().unwrap().to_bits())
+            })
+            .collect();
+        assert_eq!(rows.len() as u64, runs);
+        (rows, fs::read(d.0.join("trials.raw")).unwrap())
+    };
+    let (reference, raw) = sample("42", "1", 1, 200);
+    for threads in ["1", "4", "8"] {
+        let (full, full_raw) = sample("42", threads, 1, 200);
+        assert_eq!(full, reference);
+        assert!(full_raw == raw, "RAW differs at {threads} threads");
+        let mut chunks = Vec::new();
+        let mut chunk_raw = Vec::new();
+        for first in [1, 51, 101, 151] {
+            let (rows, plots) = sample("42", threads, first, 50);
+            chunks.extend(rows);
+            chunk_raw.extend(plots);
+        }
+        assert_eq!(chunks, reference);
+        assert!(chunk_raw == raw, "chunked RAW differs at {threads} threads");
+    }
+    let (other, _) = sample("43", "4", 1, 200);
+    for col in 0..6 {
+        assert!(reference.iter().zip(&other).any(|(a, b)| a[col] != b[col]));
+    }
+}
+
+#[test]
+fn scalar_mc_validates_one_based_runs_without_rounding_or_wrapping() {
+    let d = Deck::new();
+    d.write("scalar MC\n.param p=agauss(1,.1,1)\nV1 out 0 {p}\n.end");
+    let args = ["--probe", "v(out)", "--runs", "1"];
+    let default = d.run("mc", &args);
+    let explicit = d.run(
+        "mc",
+        &[&args[..], &["--firstrun", "1", "--seed", "0"]].concat(),
+    );
+    assert_eq!(default, explicit);
+    let max = u64::MAX.to_string();
+    let last = d.run("mc", &[&args[..], &["--firstrun", &max]].concat());
+    assert!(last.starts_with("run,v(out)\n18446744073709551614,"));
+    for (first, runs) in [("0", "1"), ("-1", "1"), ("1.5", "1"), (&max, "2")] {
+        d.report(
+            "mc",
+            &["--probe", "v(out)", "--runs", runs, "--firstrun", first],
+            |out| {
+                assert_eq!(out.status.code(), Some(2), "{out:?}");
+                assert!(out.stdout.is_empty());
+                assert!(String::from_utf8_lossy(&out.stderr).contains("--firstrun"));
+                String::new()
+            },
+        );
+    }
+}
+
+#[test]
 fn probe_and_measurement_cannot_share_an_mc_column() {
     let d = Deck::new();
     d.write("collision\nV1 out 0 1\n.tran 1n 10n\n.meas tran v(out) avg v(out)\n.end");
@@ -1242,6 +1361,72 @@ Vtap tap 0 2
         ]
         .map(f64::to_bits)
     );
+}
+
+#[test]
+fn scalar_mc_chunks_keep_the_run_zero_sweep_shape() {
+    let d = Deck::new();
+    let write = |stop| {
+        d.write(&format!(
+            "sampled levels
+.param offset=agauss(0.5,0.2,1)
+.step param level 0 {{{stop}}} 1
+V1 out 0 {{level}}
+.end"
+        ))
+    };
+    write("1+(offset<0.45)");
+    // Run 2 requests three points. It must fail against the two-point
+    // schedule even when it is the first draw in a chunk.
+    let sample = |first, runs| {
+        d.report(
+            "mc",
+            &[
+                "--analysis",
+                "dc",
+                "--probe",
+                "v(out)",
+                "--seed",
+                "2",
+                "--firstrun",
+                first,
+                "--runs",
+                runs,
+                "--threads",
+                "4",
+            ],
+            failed_report,
+        )
+    };
+    let full = sample("1", "4");
+    let chunk = sample("3", "2");
+    assert_eq!(
+        chunk,
+        "level,run,status,v(out)\n0,2,failed,\n0,3,ok,0\n1,2,failed,\n1,3,ok,1\n"
+    );
+    let subset = |csv: &str, first: u64| {
+        csv.lines()
+            .skip(1)
+            .filter(|row| row.split(',').nth(1).unwrap().parse::<u64>().unwrap() >= first)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(subset(&full, 2), subset(&chunk, 2));
+
+    // Neither the mean nor any draw in this chunk has run zero's shape.
+    // Retain every failed row, including the last scheduled coordinate.
+    write("1+(offset>0.6)");
+    let chunk = sample("2", "3");
+    assert_eq!(subset(&sample("1", "4"), 1), subset(&chunk, 1));
+    assert_eq!(chunk.lines().count(), 10);
+    assert!(chunk.ends_with("2,3,failed,\n"));
+
+    // If both run zero and the mean are invalid, run 2 supplies the
+    // schedule even for a chunk beginning with a different valid shape.
+    write("1+(offset<0.35)+0*sqrt(0.45-offset)");
+    let chunk = sample("7", "1");
+    assert_eq!(subset(&sample("1", "7"), 6), subset(&chunk, 6));
+    assert_eq!(chunk.lines().count(), 4);
 }
 
 #[test]

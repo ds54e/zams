@@ -9,6 +9,11 @@ pub(crate) struct RowAxis {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<f64>>,
     pub origin: SourceLine,
+    // Spectre sweep blocks are stored outermost first. The stride counts
+    // combinations of all faster axes, including repeated table rows.
+    inner: Vec<RowAxis>,
+    stride: usize,
+    pub restart_no: bool,
     // Spectre device rows replace this source's DC value during lowering.
     pub dc_source: Option<String>,
     pub dc_operating_points: bool,
@@ -45,6 +50,9 @@ impl RowAxis {
             columns: keys,
             rows: vec![],
             origin: origin.clone(),
+            inner: Vec::new(),
+            stride: 1,
+            restart_no: false,
             dc_source: None,
             dc_operating_points: false,
             dc_parameter: false,
@@ -83,12 +91,60 @@ impl RowAxis {
         Ok(())
     }
 
+    pub fn nest(&mut self, axis: Self) -> Result<()> {
+        let count = axis.rows.len();
+        crate::limits::points("nested Spectre sweep", self.len().saturating_mul(count))?;
+        let mut labels: BTreeSet<_> = self.labels().collect();
+        for label in axis.labels() {
+            if !labels.insert(label) {
+                return Err(format!("duplicate nested sweep axis {label}").into());
+            }
+        }
+        // The entire product fits the point limit and all axes are nonempty.
+        self.stride *= count;
+        for inner in &mut self.inner {
+            inner.stride *= count;
+        }
+        self.inner.push(axis);
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len() * self.stride
+    }
+
+    pub fn axes(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(&self.inner)
+    }
+
+    pub fn innermost(&self) -> &Self {
+        self.inner.last().unwrap_or(self)
+    }
+
     pub fn labels(&self) -> impl Iterator<Item = &String> {
-        self.name.iter().chain(&self.columns)
+        self.axes()
+            .flat_map(|axis| axis.name.iter().chain(&axis.columns))
+    }
+
+    pub fn parameters(&self) -> impl Iterator<Item = &String> {
+        self.axes().flat_map(|axis| &axis.columns)
+    }
+
+    pub fn index(&self, point: usize) -> usize {
+        point / self.stride % self.rows.len()
+    }
+
+    pub fn indices(&self, point: usize) -> impl Iterator<Item = (&String, f64)> {
+        self.axes()
+            .filter_map(move |axis| Some((axis.name.as_ref()?, axis.index(point) as f64)))
     }
 
     pub fn bindings(&self, row: usize) -> impl Iterator<Item = (&String, f64)> {
-        self.columns.iter().zip(self.rows[row].iter().copied())
+        self.axes().flat_map(move |axis| {
+            axis.columns
+                .iter()
+                .zip(axis.rows[axis.index(row)].iter().copied())
+        })
     }
 }
 

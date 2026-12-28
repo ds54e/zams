@@ -1524,6 +1524,507 @@ sw sweep param=bias {range} {{
 }
 
 #[test]
+fn nested_spectre_pvt_sweeps_follow_declared_cartesian_order() {
+    let circuit = "simulator lang=spectre
+parameters vdd=1 gain=1 ambient=temper
+drive (out 0) vsource dc=ambient+vdd*gain
+tc sweep param=temp values=[85 -40] {
+  rail sweep param=vdd values=[2 1] {";
+    let probe = ["--probe", "v(out)"];
+    let two = format!("{circuit}\n    bias dc\n  }}\n}}");
+    let csv = "temp,vdd,v(out)\n85,2,87\n85,1,86\n-40,2,-38\n-40,1,-39\n";
+    assert_eq!(deterministic("dc", &two, &probe), csv);
+
+    let three = two.replace(
+        "bias dc",
+        "trim sweep param=gain start=3 stop=1 step=-1 restart=no {\n      bias dc\n    }",
+    );
+    let mut expected = String::from("temp,vdd,gain,v(out)\n");
+    for temp in [85, -40] {
+        for vdd in [2, 1] {
+            for gain in [3, 2, 1] {
+                expected.push_str(&format!("{temp},{vdd},{gain},{}\n", temp + vdd * gain));
+            }
+        }
+    }
+    for threads in ["1", "4", "8"] {
+        let out = run(
+            "dc",
+            &three,
+            &[
+                "--probe",
+                "v(out)",
+                "--threads",
+                threads,
+                "--parallel-dc",
+                "on",
+            ],
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("deck_workers=1 "),
+            "{out:?}"
+        );
+        assert_eq!(success(out), expected);
+    }
+    let inline = two.replace("bias dc", "bias dc param=gain values=[3 2 1]");
+    assert_eq!(deterministic("dc", &inline, &probe), expected);
+}
+
+#[test]
+fn nested_spectre_corner_table_rebinds_devices_and_preserves_row_indices() {
+    let deck = "simulator lang=spectre
+parameters gain=1 offset=0
+corners paramset {
+  gain offset
+  2 1
+  3 4
+}
+drive (in 0) vsource dc=0
+marker (out 0) vsource dc=gain+offset
+tc sweep param=temp values=[27 85] {
+  process sweep paramset=corners {
+    supply sweep dev=drive param=dc values=[1 0] {
+      bias dc
+    }
+  }
+}";
+    let mut expected = String::from("temp,corners,gain,offset,drive_dc,v(in),v(out)\n");
+    for temp in [27, 85] {
+        for (index, gain, offset) in [(0, 2, 1), (1, 3, 4)] {
+            for v in [1, 0] {
+                expected.push_str(&format!(
+                    "{temp},{index},{gain},{offset},{v},{v},{}\n",
+                    gain + offset
+                ));
+            }
+        }
+    }
+    assert_eq!(
+        deterministic("dc", deck, &["--probe", "v(in),v(out)"]),
+        expected
+    );
+}
+
+const SWITCH: &str = "simulator lang=spectre
+parameters level=0
+gate (ctrl 0) vsource dc=level
+simulator lang=spice
+Vrail rail 0 1
+Sload rail out ctrl 0 contact
+.model contact sw(ron=1 roff=1meg vt=0.5 vh=0.2)
+Rload out 0 1k
+simulator lang=spectre
+save out";
+
+fn switch_states(csv: &str) -> Vec<bool> {
+    csv.lines()
+        .skip(1)
+        .map(|row| row.rsplit(',').next().unwrap().parse::<f64>().unwrap() > 0.5)
+        .collect()
+}
+
+fn compare_switch_sweeps(analysis: &str, sweep: &str, expected: &[bool]) {
+    let deck = format!("{SWITCH}\n{sweep}");
+    let csv = deterministic(analysis, &deck, &[]);
+    assert_eq!(switch_states(&csv), expected, "{csv}");
+    let mc = deterministic(
+        "mc",
+        &deck,
+        &[
+            "--probe",
+            "v(out)",
+            "--analysis",
+            analysis,
+            "--runs",
+            "2",
+            "--firstrun",
+            "51",
+        ],
+    );
+    let mut trials = mc.lines();
+    let (columns, status) = if analysis == "dc" {
+        ("run,status,v(out)", ",ok")
+    } else {
+        ("run,v(out)", "")
+    };
+    let columns = csv.lines().next().unwrap().replace("v(out)", columns);
+    assert_eq!(trials.next(), Some(columns.as_str()));
+    for row in csv.lines().skip(1) {
+        let (prefix, value) = row.split_at(row.rfind(',').map_or(0, |i| i + 1));
+        for i in [50, 51] {
+            assert_eq!(
+                trials.next().unwrap(),
+                format!("{prefix}{i}{status},{value}")
+            );
+        }
+    }
+    assert!(trials.next().is_none());
+}
+
+#[test]
+fn nested_spectre_parameters_and_tables_start_cold_in_dc_and_op() {
+    let sweep = "tc sweep param=temp values=[27 85] {
+  sw sweep param=level values=[1 0.5] {
+    operating dc
+  }
+}";
+    let table = sweep.replace("param=level values=[1 0.5]", "paramset=points")
+        + "\npoints paramset {\n  level\n  1\n  0.5\n}";
+    for analysis in ["dc", "op"] {
+        for deck in [sweep, &table] {
+            compare_switch_sweeps(analysis, deck, &[true, false, true, false]);
+        }
+    }
+}
+
+#[test]
+fn nested_spectre_curves_continue_only_in_dc_and_replay_per_trial() {
+    for sweep in [
+        "tc sweep param=temp values=[27 85] {
+  operating dc param=level values=[0.5 1 0.5]
+}",
+        "tc sweep param=temp values=[27 85] {
+  sw sweep dev=gate values=[0.5 1 0.5] {
+    operating dc
+  }
+}",
+    ] {
+        compare_switch_sweeps("dc", sweep, &[false, true, true, false, true, true]);
+        compare_switch_sweeps("op", sweep, &[false, true, false, false, true, false]);
+    }
+}
+
+#[test]
+fn spectre_inline_parameter_replay_follows_each_spice_corner() {
+    let scan = "operating dc param=level values=[1 0.5]";
+    compare_switch_sweeps("dc", scan, &[true, true]);
+    // A standalone inline scan leaves OP at the nominal parameter value.
+    compare_switch_sweeps("op", scan, &[false]);
+    let sweep = format!(
+        "parameters load=0
+simulator lang=spice
+.step param load list 1 2
+simulator lang=spectre
+tc sweep param=temp values=[27 85] {{
+  {scan}
+}}"
+    );
+    compare_switch_sweeps("dc", &sweep, &[true; 8]);
+}
+
+#[test]
+fn nested_spectre_inline_parameter_replay_keeps_the_trial_source_draw() {
+    let circuit = SWITCH
+        .replace("gate (ctrl 0)", "gate (ctrl offset)")
+        .replace("Vrail", "Voffset offset 0 0\nVrail");
+    let deck = format!(
+        "{circuit}
+tc sweep param=temp values=[27 85] {{
+  operating dc param=level values=[0.6 0.4]
+}}"
+    );
+    let mc = deterministic(
+        "mc",
+        &deck,
+        &[
+            "--analysis",
+            "dc",
+            "--probe",
+            "v(out)",
+            "--runs",
+            "2",
+            "--firstrun",
+            "51",
+            "--source",
+            "Voffset",
+            "--mean",
+            "0.2",
+            "--sigma",
+            "0.1",
+        ],
+    );
+    // The first bias straddles the 0.7 V turn-on threshold across trials.
+    // The second is inside the hysteresis band for both draws.
+    for (trial, on) in [(50, false), (51, true)] {
+        let rows: Vec<_> = mc.lines().skip(1).skip(trial - 50).step_by(2).collect();
+        let offset = rows[0].split(',').nth(3).unwrap();
+        let direct = deck.replace("Voffset offset 0 0", &format!("Voffset offset 0 {offset}"));
+        let dc = deterministic("dc", &direct, &[]);
+        assert_eq!(switch_states(&dc), [on; 4]);
+        let expected = dc
+            .lines()
+            .skip(1)
+            .map(|row| {
+                let (corner, value) = row.rsplit_once(',').unwrap();
+                format!("{corner},{trial},{offset},ok,{value}")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rows, expected);
+    }
+}
+
+#[test]
+fn nested_spectre_explicit_restart_continues_op_and_rejects_cold_mc() {
+    let deck = format!(
+        "{SWITCH}
+tc sweep param=temp values=[27 85] {{
+  sw sweep param=level values=[0.5 1 0.5] restart=no {{
+    operating dc
+  }}
+}}"
+    );
+    let dc = deterministic("dc", &deck, &[]);
+    assert_eq!(switch_states(&dc), [false, true, true, false, true, true]);
+    assert_eq!(dc, deterministic("op", &deck, &[]));
+    for analysis in ["dc", "op"] {
+        let out = run(
+            "mc",
+            &deck,
+            &["--analysis", analysis, "--probe", "v(out)", "--runs", "1"],
+        );
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("restart=no"));
+    }
+}
+
+#[test]
+fn nested_spectre_transfer_curves_have_private_bias_history() {
+    for (range, samples) in [
+        ("start=0.5 stop=1 step=0.5", [("0.5", false), ("1", true)]),
+        ("start=1 stop=0.5 step=-0.5", [("1", true), ("0.5", true)]),
+    ] {
+        let deck = format!(
+            "{SWITCH}
+tc sweep param=temp values=[27 85] {{
+  sw sweep param=level values=[0 1] {{
+    transfer dc dev=gate {range}
+  }}
+}}"
+        );
+        let dc = deterministic("dc", &deck, &["--probe", "v(out)"]);
+        let mc = deterministic(
+            "mc",
+            &deck,
+            &["--analysis", "dc", "--probe", "v(out)", "--runs", "1"],
+        );
+        let mut rows = dc.lines();
+        let mut trials = mc.lines();
+        assert_eq!(rows.next(), Some("temp,level,source_value,v(out)"));
+        assert_eq!(trials.next(), Some("temp,level,run,status,v(out)"));
+        for corner in ["27,0", "27,1", "85,0", "85,1"] {
+            for (index, (bias, on)) in samples.into_iter().enumerate() {
+                let (point, value) = rows.next().unwrap().rsplit_once(',').unwrap();
+                assert_eq!(point, format!("{corner},{bias}"));
+                assert_eq!(value.parse::<f64>().unwrap() > 0.5, on, "{dc}");
+                if index == 1 {
+                    assert_eq!(trials.next().unwrap(), format!("{corner},0,ok,{value}"));
+                }
+            }
+        }
+        assert!(rows.next().is_none() && trials.next().is_none());
+    }
+}
+
+#[test]
+fn nested_spectre_restart_no_carries_switch_history_in_list_order() {
+    compare_switch_sweeps(
+        "dc",
+        "tc sweep param=temp values=[27 85] {
+  sw sweep dev=gate values=[1 0.5 0 0.5] restart=no {
+    operating dc
+  }
+}",
+        &[true, true, false, false, true, true, false, false],
+    );
+}
+
+#[test]
+fn nested_spectre_restart_no_starts_each_outer_row_cold() {
+    // At 0.5 V a fresh switch is off, but one carried from 1 V stays on.
+    compare_switch_sweeps(
+        "dc",
+        "tc sweep param=temp values=[27 85] {
+  sw sweep dev=gate values=[0.5 1] restart=no {
+    operating dc
+  }
+}",
+        &[false, true, false, true],
+    );
+}
+
+#[test]
+fn spectre_restart_no_replays_a_single_descending_source_range() {
+    compare_switch_sweeps(
+        "dc",
+        "sw sweep dev=gate start=1 stop=0 step=-0.5 restart=no {
+  operating dc
+}",
+        &[true, true, false],
+    );
+}
+
+#[test]
+fn spectre_restart_no_rejects_mc_without_source_replay() {
+    let deck = "simulator lang=spectre
+parameters level=0
+gate (out 0) vsource dc=level
+sw sweep param=level values=[1 0.5] restart=no {
+  operating dc
+}";
+    for (text, analysis) in [
+        (deck.to_owned(), "dc"),
+        (deck.replace("param=level", "dev=gate"), "op"),
+    ] {
+        let out = run(
+            "mc",
+            &text,
+            &["--analysis", analysis, "--probe", "v(out)", "--runs", "1"],
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert!(
+            err.contains(".sp:4:") && err.contains("restart=no"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn nested_spectre_restart_no_rejects_interleaved_spice_corners() {
+    let deck = "simulator lang=spectre
+parameters p=1
+gate (out 0) vsource dc=0
+simulator lang=spice
+.step param p list 1 2
+simulator lang=spectre
+tc sweep param=temp values=[27 85] {
+  sw sweep dev=gate values=[1 0.5] restart=no {
+    operating dc
+  }
+}";
+    let message = "restart=no cannot continue across interleaved SPICE sweep points";
+    assert_dc_error(deck, 8, message);
+    let out = run(
+        "mc",
+        deck,
+        &["--analysis", "dc", "--probe", "v(out)", "--runs", "1"],
+    );
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains(message));
+
+    // At depth one DC owns a whole source curve at each SPICE corner,
+    // while OP would silently lose the continuation between source rows.
+    let single = deck.replace("tc sweep param=temp values=[27 85] {\n", "");
+    let single = single.strip_suffix("\n}").unwrap();
+    let out = run("op", single, &[]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains(message));
+    assert_eq!(
+        deterministic("dc", single, &["--probe", "v(out)"]),
+        "p,gate_dc,v(out)\n1,1,1\n1,0.5,0.5\n2,1,1\n2,0.5,0.5\n"
+    );
+}
+
+#[test]
+fn nested_spectre_grids_reject_outer_row_dependencies() {
+    let base = "simulator lang=spectre
+parameters vdd=1 gain=2 mid=vdd/2 derived=mid+1 ambient=temper
+vin (out 0) vsource dc=0";
+    let rail = "param=vdd values=[1 2]";
+    for (outer, inner, key) in [
+        (rail, "dev=vin start=0 stop=vdd step=1", "vdd"),
+        (rail, "param=gain start=derived stop=3 step=1", "vdd"),
+        (rail, "dev=vin start=0 stop=2 step=mid", "vdd"),
+        (rail, "param=gain values=[1 derived]", "vdd"),
+        (rail, "dev=vin start=0 stop=2 lin=vdd", "vdd"),
+        (
+            "param=temp values=[27 85]",
+            "dev=vin values=[temper]",
+            "temper",
+        ),
+        (
+            "param=temp values=[27 85]",
+            "param=gain start=0 stop=ambient",
+            "temper",
+        ),
+        ("paramset=corners", "dev=vin start=0 stop=derived", "vdd"),
+        ("paramset=corners", "dev=vin values=[gain]", "gain"),
+    ] {
+        let deck = format!("{base}\na sweep {outer} {{\nb sweep {inner} {{\nbias dc\n}}\n}}\ncorners paramset {{\ngain vdd\n2 1\n3 2\n}}");
+        assert_dc_error(
+            &deck,
+            5,
+            &format!("inner sweep grid depends on row parameter {key}"),
+        );
+    }
+    let message = "inner sweep grid depends on row parameter vdd";
+    for scan in ["start=0 stop=vdd step=1", "values=[1 derived]"] {
+        let deck = format!("{base}\na sweep {rail} {{\nbias dc param=gain {scan}\n}}");
+        assert_dc_error(&deck, 5, message);
+    }
+    let table = format!("{base}\na sweep {rail} {{\nb sweep paramset=points {{\nbias dc\n}}\n}}\npoints paramset {{\ngain\nderived\n}}");
+    assert_dc_error(&table, 11, message);
+}
+
+#[test]
+fn nested_spectre_sweeps_reject_cycles_bad_blocks_and_large_products() {
+    let base = "simulator lang=spectre\nparameters x=1 y=2\ndrive (out 0) vsource dc=x+y";
+    let outer = format!("{base}\na sweep param=x values=[1 2] {{");
+    for (body, line, why) in [
+        (
+            "a sweep param=y values=[1] {\nop1 dc\n}\n}",
+            5,
+            "cyclic nested sweep",
+        ),
+        (
+            "b sweep param=X values=[1] {\nop1 dc\n}\n}",
+            5,
+            "cyclic nested sweep",
+        ),
+        (
+            "b sweep param=y values=[1] {\n}\n}",
+            5,
+            "empty Spectre sweep",
+        ),
+        (
+            "b sweep param=y values=[1] {\nop1 dc",
+            5,
+            "missing closing brace",
+        ),
+        (
+            "b sweep param=y values=[1] {\nop1 dc\n}",
+            4,
+            "missing closing brace",
+        ),
+        (
+            "b sweep param=y values=[1] {\ninvalid\n}\n}",
+            6,
+            "expected dc",
+        ),
+        (
+            "b sweep param=y values=[1] restart=yes {\nop1 dc\n}\n}",
+            5,
+            "restart=no",
+        ),
+    ] {
+        assert_dc_error(&format!("{outer}\n{body}"), line, why);
+    }
+    let large = format!("{base}\na sweep param=x start=0 stop=1000 step=1 {{\nb sweep param=y start=1 stop=1000 step=1 {{\nop1 dc\n}}\n}}");
+    assert_dc_error(&large, 5, "point limit");
+    let mut deep = base.to_owned();
+    for i in 0..17 {
+        deep.push_str(&format!("\ns{i} sweep param=p{i} values=[0] {{"));
+    }
+    deep.push_str("\nop1 dc");
+    deep.push_str(&"\n}".repeat(17));
+    assert_dc_error(&deep, 20, "depth limit");
+}
+
+#[test]
 fn scalar_spectre_sweeps_are_local_to_the_selected_analysis() {
     let deck = "simulator lang=spectre
 parameters bias=5 n=2

@@ -282,14 +282,18 @@ fn validate_grid(
     let same_rows = match (&template.rows, rows) {
         (None, None) => true,
         (Some(a), Some(b)) => {
-            a.dc_parameter == b.dc_parameter
-                && a.columns == b.columns
-                && a.name == b.name
-                && a.rows.len() == b.rows.len()
-                && a.rows
-                    .iter()
-                    .zip(&b.rows)
-                    .all(|(x, y)| crate::front::same_coordinates(x, y))
+            a.axes().count() == b.axes().count()
+                && a.axes().zip(b.axes()).all(|(a, b)| {
+                    a.dc_parameter == b.dc_parameter
+                        && a.restart_no == b.restart_no
+                        && a.columns == b.columns
+                        && a.name == b.name
+                        && a.rows.len() == b.rows.len()
+                        && a.rows
+                            .iter()
+                            .zip(&b.rows)
+                            .all(|(x, y)| crate::front::same_coordinates(x, y))
+                })
         }
         _ => false,
     };
@@ -487,7 +491,7 @@ impl Epoch<'_> {
         // Select before declaration lookup, compiling each path just once.
         let inner = grid.shape.point_count();
         let count = inner
-            .checked_mul(rows.as_ref().map_or(1, |r| r.rows.len()))
+            .checked_mul(rows.as_ref().map_or(1, |r| r.len()))
             .ok_or("row sweep size overflow")?;
         crate::limits::points("Spectre sweep", count)?;
         let mut plots = Vec::<Plot>::new();
@@ -569,12 +573,11 @@ impl Epoch<'_> {
                         validate_grid(&template, &grid, rows.as_ref())?;
                         // Independent batch points can save nodes local to each arm.
                         // A single DC parameter curve must retain the same outputs.
-                        if let Some(a) =
-                            analysis.filter(|_| !rows.as_ref().is_some_and(|r| r.dc_parameter))
-                        {
+                        let curve = rows.as_ref().is_some_and(|r| r.innermost().dc_parameter);
+                        if let Some(a) = analysis.filter(|_| !curve) {
                             template.batch_saves = branch.saves.remove(a.kind).map(Box::new);
                         } else if plots.is_empty() {
-                            if rows.as_ref().is_some_and(|r| r.dc_parameter) {
+                            if curve {
                                 cards.saves.extend(branch.saves);
                             } else {
                                 cards.saves = branch.saves;

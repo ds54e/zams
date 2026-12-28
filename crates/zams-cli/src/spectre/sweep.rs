@@ -354,10 +354,7 @@ pub(super) fn header(line: &Line) -> Option<&str> {
         .filter(|_| !line.spice && kind == "sweep")
 }
 
-pub(super) fn child_analysis(child: &Line) -> Result<&str> {
-    if header(child).is_some() {
-        return Err(format!("{}: nested sweep blocks are unsupported", child.origin).into());
-    }
+fn child_analysis(child: &Line) -> Result<&str> {
     analysis(&child.text)
         .map_err(|e| located(Some(&child.origin), e))?
         .filter(|_| !child.spice)
@@ -367,6 +364,120 @@ pub(super) fn child_analysis(child: &Line) -> Result<&str> {
                 child.origin
             ).into()
         })
+}
+
+// Validate the same lexical structure during analysis discovery, alter
+// filtering and lowering. A block can contain several sibling analyses.
+const MAX_DEPTH: usize = 16;
+
+struct Block {
+    name: String,
+    target: String,
+    at: SourceLine,
+    restart_no: bool,
+    seen: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Blocks(Vec<Block>);
+
+pub(super) enum Card<'a> {
+    Open(Params),
+    Close,
+    Analysis(&'a str),
+}
+
+impl Blocks {
+    pub(super) fn depth(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(super) fn visit<'a>(&mut self, line: &'a Line) -> Result<Card<'a>> {
+        if !line.spice && line.text == "}" {
+            let block = self
+                .0
+                .pop()
+                .ok_or_else(|| format!("{}: unexpected closing brace", line.origin))?;
+            if !block.seen {
+                return Err(format!("{}: empty Spectre sweep block", block.at).into());
+            }
+            return Ok(Card::Close);
+        }
+        let args = header(line);
+        if let Some(parent) = self.0.last_mut() {
+            parent.seen = true;
+            if parent.restart_no && args.is_some() {
+                return Err(
+                    format!("{}: restart=no requires the innermost sweep", parent.at).into(),
+                );
+            }
+        }
+        let Some(args) = args else {
+            let name = child_analysis(line)?;
+            if let Some(parent) = self.0.last().filter(|b| b.restart_no) {
+                if name != "dc" {
+                    return Err(format!(
+                        "{}: restart=no requires a DC analysis, found {name}",
+                        parent.at
+                    )
+                    .into());
+                }
+                // An inline parameter or device scan is itself the inner axis.
+                if !dc_operating_point(line)? {
+                    return Err(format!(
+                        "{}: restart=no requires the innermost sweep around a DC operating point",
+                        parent.at
+                    )
+                    .into());
+                }
+            }
+            return Ok(Card::Analysis(name));
+        };
+        let at = &line.origin;
+        if self.depth() >= MAX_DEPTH {
+            return Err(format!("{at}: nested sweep exceeds depth limit of {MAX_DEPTH}").into());
+        }
+        let name = split(&line.text).0;
+        let p = fields(args)
+            .and_then(|w| Params::read(&w))
+            .map_err(|e| located(Some(at), e))?;
+        if p.0.get("restart").is_some_and(|s| s != "no") {
+            return Err(format!("{at}: Spectre sweep supports only restart=no").into());
+        }
+        let target = if let Some(table) = p.0.get("paramset") {
+            format!("paramset {table}")
+        } else if let Some(dev) = p.0.get("dev") {
+            format!("{dev}_{}", p.0.get("param").map_or("dc", String::as_str))
+        } else {
+            p.0.get("param")
+                .ok_or_else(|| format!("{at}: missing parameter param"))?
+                .clone()
+        };
+        for parent in &self.0 {
+            if parent.name == name || parent.target.eq_ignore_ascii_case(&target) {
+                return Err(format!(
+                    "{at}: cyclic nested sweep {name} on {target} (ancestor at {})",
+                    parent.at
+                )
+                .into());
+            }
+        }
+        self.0.push(Block {
+            name: name.into(),
+            target,
+            at: at.clone(),
+            restart_no: p.contains("restart"),
+            seen: false,
+        });
+        Ok(Card::Open(p))
+    }
+
+    pub(super) fn finish(&self) -> Result<()> {
+        if let Some(block) = self.0.last() {
+            return Err(format!("{}: missing closing brace for sweep", block.at).into());
+        }
+        Ok(())
+    }
 }
 
 fn density_grid(scale: &str, density: f64, start: f64, stop: f64) -> Result<Vec<f64>> {
@@ -405,25 +516,29 @@ fn scalar_axis(
     p: &mut Params,
     key: &str,
     defs: &BTreeMap<String, String>,
+    outer: Option<&RowAxis>,
     at: &SourceLine,
 ) -> Result<RowAxis> {
-    let value = |s: &str| crate::front::sweep_value(&super::front::expression(s)?, defs);
+    let eval = |s: &str| crate::front::sweep_grid_value(s, defs, outer);
+    let value = |s: &str| eval(&super::front::expression(s)?);
     let mut axis = RowAxis::new(None, &[key], at)?;
-    if p.contains("values") {
+    let values = if p.contains("values") {
         let raw = p.raw("values")?;
         let list = raw
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
             .ok_or("expected values=[...]")?;
-        for field in super::front::vector_fields(list)? {
-            axis.push(&[&field], value, at)?;
-        }
+        let values = super::front::vector_fields(list)?;
+        crate::limits::points("Spectre sweep", values.len())?;
+        values
+            .iter()
+            .map(|s| value(s))
+            .collect::<Result<Vec<_>>>()?
     } else {
         let (start, stop) = p.limits()?;
-        let start = crate::front::sweep_value(&start, defs)?;
-        let stop = crate::front::sweep_value(&stop, defs)?;
-        let values = if let Some(scale) = ["dec", "oct", "log"].into_iter().find(|k| p.contains(k))
-        {
+        let start = eval(&start)?;
+        let stop = eval(&stop)?;
+        if let Some(scale) = ["dec", "oct", "log"].into_iter().find(|k| p.contains(k)) {
             let n = value(&p.raw(scale)?)?;
             let (lo, hi) = (start.min(stop), start.max(stop));
             if lo <= 0. {
@@ -463,13 +578,13 @@ fn scalar_axis(
                 step,
             }
             .values()?
-        };
-        for v in values {
-            if key.eq_ignore_ascii_case("temp") && v <= -273.15 {
-                return Err("invalid temperature sweep value".into());
-            }
-            axis.rows.push(vec![v]);
         }
+    };
+    for v in values {
+        if key.eq_ignore_ascii_case("temp") && v <= -273.15 {
+            return Err("invalid temperature sweep value".into());
+        }
+        axis.rows.push(vec![v]);
     }
     if axis.rows.is_empty() {
         return Err("empty sweep".into());
@@ -477,10 +592,31 @@ fn scalar_axis(
     Ok(axis)
 }
 
+// A paramset can precede or follow the sweep that selects it. Its cells
+// have the same dependency restrictions as a values list in that sweep.
+struct Paramset {
+    axis: RowAxis,
+    rows: Vec<Line>,
+}
+
+impl Paramset {
+    fn bind(mut self, defs: &BTreeMap<String, String>, outer: Option<&RowAxis>) -> Result<RowAxis> {
+        for row in self.rows {
+            let values = fields(&row.text).map_err(|e| located(Some(&row.origin), e))?;
+            self.axis.push(
+                &values,
+                |s| crate::front::sweep_grid_value(&super::front::expression(s)?, defs, outer),
+                &row.origin,
+            )?;
+        }
+        Ok(self.axis)
+    }
+}
+
 fn take_tables(
     lines: &mut Vec<Line>,
     defs: &BTreeMap<String, String>,
-) -> Result<BTreeMap<String, RowAxis>> {
+) -> Result<BTreeMap<String, Paramset>> {
     let mut tables = BTreeMap::new();
     let mut ordinary = Vec::new();
     let mut scope = ScopeDepth::default();
@@ -518,10 +654,11 @@ fn take_tables(
             .next()
             .ok_or_else(|| format!("{}: missing paramset header", line.origin))?;
         let columns = fields(&header.text).map_err(|e| located(Some(&header.origin), e))?;
-        let mut axis = RowAxis::new(Some(name), &columns, &header.origin)?;
+        let axis = RowAxis::new(Some(name), &columns, &header.origin)?;
         for key in &axis.columns {
             design_parameter(key, defs).map_err(|e| located(Some(&header.origin), e))?;
         }
+        let mut rows = Vec::new();
         loop {
             let row = iter
                 .next()
@@ -529,20 +666,27 @@ fn take_tables(
             if !row.spice && row.text == "}" {
                 break;
             }
-            let values = fields(&row.text).map_err(|e| located(Some(&row.origin), e))?;
-            axis.push(
-                &values,
-                |s| crate::front::sweep_value(&super::front::expression(s)?, defs),
-                &row.origin,
-            )?;
+            rows.push(row);
         }
-        if axis.rows.is_empty() || tables.insert(name.to_owned(), axis).is_some() {
+        if rows.is_empty()
+            || tables
+                .insert(name.to_owned(), Paramset { axis, rows })
+                .is_some()
+        {
             return Err(format!("{}: empty or duplicate paramset {name}", line.origin).into());
         }
     }
 
     *lines = ordinary;
     Ok(tables)
+}
+
+fn dc_operating_point(line: &Line) -> Result<bool> {
+    Ok(fields(&line.text)
+        .and_then(|words| Params::dc_params(&words[2..]))
+        .map_err(|e| located(Some(&line.origin), e))?
+        .0
+        .is_empty())
 }
 
 pub(super) fn inline_dc(line: &Line) -> Result<Option<Params>> {
@@ -554,6 +698,97 @@ pub(super) fn inline_dc(line: &Line) -> Result<Option<Params>> {
         .and_then(|w| Params::read(&w))
         .map_err(|e| located(Some(&line.origin), e))?;
     Ok((p.contains("param") && !p.contains("dev")).then_some(p))
+}
+
+fn parameter_axis(
+    mut p: Params,
+    defs: &BTreeMap<String, String>,
+    outer: Option<&RowAxis>,
+    at: &SourceLine,
+) -> Result<RowAxis> {
+    p.annotate()?;
+    let key = p.raw("param")?.to_ascii_lowercase();
+    design_parameter(&key, defs)?;
+    let mut axis = scalar_axis(&mut p, &key, defs, outer, at)?;
+    p.finish()?;
+    axis.dc_parameter = true;
+    Ok(axis)
+}
+
+struct Sweep {
+    index: usize,
+    line: Line,
+    params: Params,
+    source: bool,
+    selected: bool,
+    dc_operating_points: bool,
+}
+
+struct Device {
+    name: String,
+    param: String,
+    key: String,
+    first: f64,
+    at: SourceLine,
+}
+
+impl Sweep {
+    // The existing single source range lowers directly to a solver DC
+    // curve. A source inside a product instead binds its value per row.
+    fn legacy_dc(&self) -> bool {
+        self.source
+            && ["values", "dec", "oct", "log", "paramset", "restart"]
+                .iter()
+                .all(|k| !self.params.contains(k))
+            && self.params.0.get("param").is_none_or(|v| v == "dc")
+    }
+
+    fn bind(
+        self,
+        defs: &BTreeMap<String, String>,
+        outer: Option<&RowAxis>,
+        tables: &mut BTreeMap<String, Paramset>,
+        devices: &mut Vec<Device>,
+    ) -> Result<RowAxis> {
+        let at = &self.line.origin;
+        let mut p = self.params;
+        p.annotate()?;
+        let restart_no = p.0.remove("restart").is_some();
+        let mut axis = if p.contains("paramset") {
+            let name = p.raw("paramset")?;
+            tables
+                .remove(&name)
+                .ok_or_else(|| format!("unknown paramset {name}"))?
+                .bind(defs, outer)?
+        } else if p.contains("dev") {
+            let name = p.raw("dev")?;
+            let param = p.0.remove("param").unwrap_or_else(|| "dc".into());
+            let key = format!("{name}_{param}").to_ascii_lowercase();
+            if defs.contains_key(&key) {
+                return Err(format!("duplicate sweep parameter {key}").into());
+            }
+            let mut axis = scalar_axis(&mut p, &key, defs, outer, at)?;
+            if self.source && param.eq_ignore_ascii_case("dc") {
+                axis.dc_source = Some(name.clone());
+                axis.dc_operating_points = self.dc_operating_points;
+            }
+            devices.push(Device {
+                name,
+                param,
+                key,
+                first: axis.rows[0][0],
+                at: at.clone(),
+            });
+            axis
+        } else {
+            let key = p.raw("param")?.to_ascii_lowercase();
+            design_parameter(&key, defs)?;
+            scalar_axis(&mut p, &key, defs, outer, at)?
+        };
+        p.finish()?;
+        axis.restart_no = restart_no;
+        Ok(axis)
+    }
 }
 
 pub(super) fn take(
@@ -620,6 +855,7 @@ pub(super) fn take(
         return Ok((None, changed));
     }
     // An explicit sweep around a DC operating point also applies to OP.
+    let op = wanted == Some("op");
     let wanted = match wanted {
         Some("op") => Some("dc"),
         other => other,
@@ -629,124 +865,117 @@ pub(super) fn take(
     let mut tables = take_tables(lines, &defs)?;
     let sources = super::front::SweepSources::collect(lines)?;
     changed |= original_len != lines.len();
-    let mut selected = if let Some((mut p, at)) = dc {
-        let bind = || -> Result<RowAxis> {
-            p.annotate()?;
-            let key = p.raw("param")?.to_ascii_lowercase();
-            design_parameter(&key, &defs)?;
-            let mut axis = scalar_axis(&mut p, &key, &defs, &at)?;
-            p.finish()?;
-            axis.dc_parameter = true;
-            Ok(axis)
-        };
-        Some(bind().map_err(|e| located(Some(&at), e))?)
+    let mut selected = if let Some((p, at)) = dc {
+        Some(parameter_axis(p, &defs, None, &at).map_err(|e| located(Some(&at), e))?)
     } else {
         None
     };
-    let mut device = None;
+    let mut devices = Vec::new();
     let mut scope = ScopeDepth::default();
-    let mut iter = std::mem::take(lines).into_iter().enumerate();
-    while let Some((index, line)) = iter.next() {
-        let Some(header) = header(&line) else {
+    let mut blocks = Blocks::default();
+    let mut path = Vec::new();
+    let mut selected_block = None;
+    let mut ancestors = Vec::new();
+    let mut inner_dc = None;
+    for (index, mut line) in std::mem::take(lines).into_iter().enumerate() {
+        if path.is_empty() && header(&line).is_none() {
             scope.top_level(&line);
             lines.push(line);
             continue;
-        };
-        let at = &line.origin;
+        }
         changed = true;
-        let mut p = fields(header)
-            .and_then(|w| Params::read(&w))
-            .map_err(|e| located(Some(at), e))?;
-        let source =
-            p.0.get("dev")
-                .is_some_and(|name| sources.contains(index, name));
-        let legacy_dc = source
-            && ["values", "dec", "oct", "log"]
-                .iter()
-                .all(|k| !p.contains(k))
-            && !p.contains("paramset")
-            && p.0.get("param").is_none_or(|v| v == "dc");
-        let mut saw_card = false;
-        let mut active = false;
-        let mut dc_operating_points = false;
-        loop {
-            let (_, mut child) = iter
-                .next()
-                .ok_or_else(|| format!("{at}: missing closing brace for sweep"))?;
-            if !child.spice && child.text == "}" {
-                break;
-            }
-            let name = child_analysis(&child)?;
-            saw_card = true;
-            if wanted.is_some_and(|k| k != name) {
+        let name = match blocks.visit(&line)? {
+            Card::Open(params) => {
+                let source = params
+                    .0
+                    .get("dev")
+                    .is_some_and(|name| sources.contains(index, name));
+                path.push(Sweep {
+                    index,
+                    line,
+                    params,
+                    source,
+                    selected: false,
+                    dc_operating_points: false,
+                });
                 continue;
             }
-            if name == "dc" && legacy_dc {
-                child.outer = Some(Box::new((header.trim().into(), at.clone())));
-            } else {
-                active = true;
-                if name == "dc" && source && p.contains("values") {
-                    // A nested DC scan needs its own history for every outer row.
-                    dc_operating_points = fields(&child.text)
-                        .and_then(|words| Params::dc_params(&words[2..]))
-                        .map_err(|e| located(Some(&child.origin), e))?
-                        .0
-                        .is_empty();
+            Card::Close => {
+                if let Some(sweep) = path.pop().filter(|s| s.selected) {
+                    ancestors.push(sweep);
                 }
+                continue;
             }
-            lines.push(child);
-        }
-        if !saw_card {
-            return Err(format!("{at}: empty Spectre sweep block").into());
-        }
-        if !active {
+            Card::Analysis(name) => name,
+        };
+        if wanted.is_some_and(|k| k != name) {
             continue;
         }
-        if scope.subckts != 0 || scope.braces != 0 {
+        let leaf = path.last().ok_or("missing Spectre sweep header")?;
+        let at = &leaf.line.origin;
+        let inline = inline_dc(&line)?;
+        if path.len() == 1 && name == "dc" && inline.is_none() && leaf.legacy_dc() {
+            let args = header(&leaf.line).unwrap().trim();
+            line.outer = Some(Box::new((args.into(), at.clone())));
+            lines.push(line);
+            continue;
+        }
+        if !scope.is_top() {
             return Err(format!("{at}: a corner row axis requires a top-level sweep").into());
         }
-        if selected.is_some() {
-            return Err(format!("{at}: multiple sweep axes for the selected analysis").into());
+        // Only the ancestors of the selected analysis contribute axes.
+        // Sibling analyses in the same block share that exact path.
+        if selected_block != Some(leaf.index) {
+            if selected.is_some() || selected_block.is_some() {
+                return Err(format!("{at}: multiple sweep axes for the selected analysis").into());
+            }
+            selected_block = Some(leaf.index);
+            // Scalar DC trials replay the inner source prefix at the
+            // current corner, never a bias from another outer row.
+            let replay = name == "dc"
+                && inline.is_none()
+                && leaf.source
+                && (path.len() > 1
+                    || leaf.params.contains("values")
+                    || leaf.params.contains("restart"))
+                && dc_operating_point(&line)?;
+            for sweep in &mut path {
+                sweep.selected = true;
+                sweep.dc_operating_points = replay && Some(sweep.index) == selected_block;
+            }
         }
-        let bind = || -> Result<RowAxis> {
-            p.annotate()?;
-            let axis = if p.contains("paramset") {
-                let name = p.raw("paramset")?;
-                tables
-                    .remove(&name)
-                    .ok_or_else(|| format!("unknown paramset {name}"))?
-            } else {
-                let key = if p.contains("dev") {
-                    let name = p.raw("dev")?;
-                    let param = if p.contains("param") {
-                        p.raw("param")?
-                    } else {
-                        "dc".into()
-                    };
-                    let key = format!("{name}_{param}").to_ascii_lowercase();
-                    if defs.contains_key(&key) {
-                        return Err(format!("duplicate sweep parameter {key}").into());
-                    }
-                    device = Some((name, param, key.clone(), at.clone()));
-                    key
-                } else {
-                    let key = p.raw("param")?.to_ascii_lowercase();
-                    design_parameter(&key, &defs)?;
-                    key
-                };
-                let mut axis = scalar_axis(&mut p, &key, &defs, at)?;
-                if let Some((name, param, ..)) = &device {
-                    if source && param.eq_ignore_ascii_case("dc") {
-                        axis.dc_source = Some(name.clone());
-                        axis.dc_operating_points = dc_operating_points;
-                    }
-                }
-                axis
-            };
-            p.finish()?;
-            Ok(axis)
-        };
-        selected = Some(bind().map_err(|e| located(Some(at), e))?);
+        if let Some(p) = inline {
+            if inner_dc.replace((p, line.origin.clone())).is_some() {
+                return Err(format!("{}: multiple inline DC sweeps", line.origin).into());
+            }
+            line.text = format!("{} dc", split(&line.text).0);
+        }
+        lines.push(line);
+    }
+    blocks.finish()?;
+
+    // Check all braces before evaluating any sweep operand. Blocks closed
+    // innermost first, so reverse them to bind in declaration order.
+    for sweep in ancestors.into_iter().rev() {
+        let at = sweep.line.origin.clone();
+        let axis = sweep
+            .bind(&defs, selected.as_ref(), &mut tables, &mut devices)
+            .map_err(|e| located(Some(&at), e))?;
+        if let Some(rows) = &mut selected {
+            rows.nest(axis).map_err(|e| located(Some(&at), e))?;
+        } else {
+            selected = Some(axis);
+        }
+    }
+    if let Some((p, at)) = inner_dc {
+        let rows = selected.as_mut().ok_or("missing outer sweep axis")?;
+        parameter_axis(p, &defs, Some(rows), &at)
+            .and_then(|axis| rows.nest(axis))
+            .map_err(|e| located(Some(&at), e))?;
+    }
+    // Unused declarations still need their usual syntax and value checks.
+    for table in tables.into_values() {
+        table.bind(&defs, None)?;
     }
 
     if let Some(rows) = &selected {
@@ -762,18 +991,35 @@ pub(super) fn take(
                 rows.origin.clone(),
             ));
         }
-        // Mixed-language decks can also carry an inner SPICE grid.
-        inner_grid(lines, &defs, Some(rows), false)?;
+        // DC runs a standalone source curve in full at each SPICE corner.
+        // OP keeps the source rows, so SPICE corners still interleave them.
+        let grid = inner_grid(lines, &defs, Some(rows), false)?;
+        let axis = rows.innermost();
+        if axis.restart_no
+            && wanted == Some("dc")
+            && grid.shape.point_count() > 1
+            && (op || !rows.dc_operating_points)
+        {
+            return Err(format!(
+                "{}: restart=no cannot continue across interleaved SPICE sweep points",
+                axis.origin
+            )
+            .into());
+        }
     }
-    if let (Some((name, param, key, at)), Some(rows)) = (device, &selected) {
+    for Device {
+        name,
+        param,
+        key,
+        first,
+        at,
+    } in devices
+    {
         bind_device(lines, &name, &param, &key, &at, use_waveform)?;
         // Unlike a design parameter, the generated coordinate has no
         // declaration. Initial hierarchy specialization can read it before
         // per-row overrides are applied (e.g. in a cell-local guard).
-        lines.push(Line::directive(
-            format!(".param {key}={:e}", rows.rows[0][0]),
-            at,
-        ));
+        lines.push(Line::directive(format!(".param {key}={first:e}"), at));
     }
     Ok((selected, changed))
 }
@@ -868,6 +1114,40 @@ fn bind_device(
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn restart_no_requires_an_innermost_dc_sweep() -> Result<()> {
+        for (child, reason) in [
+            ("inner sweep param=x values=[0 1] {\nop1 dc\n}", "innermost"),
+            ("scan dc param=x values=[0 1]", "innermost"),
+            ("scan dc dev=v1 start=0 stop=1 step=1", "innermost"),
+            ("response ac freq=1k", "DC analysis"),
+            ("time tran stop=1n", "DC analysis"),
+            ("op1 dc\nresponse ac freq=1k", "DC analysis"),
+        ] {
+            let deck = format!(
+                "simulator lang=spectre\nparameters x=0\ntc sweep param=temp values=[27 85] restart=no {{\n{child}\n}}"
+            );
+            let mut lines = super::super::input::read(
+                &deck,
+                Path::new("restart.scs"),
+                Path::new("."),
+                &mut Default::default(),
+            )?
+            .lines;
+            let err = take(&mut lines, Some("dc"), false)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                err.contains("restart.scs:3:")
+                    && err.contains("restart=no")
+                    && err.contains(reason),
+                "{child}: {err}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn descending_density_preserves_endpoints_across_extreme_ratios() -> Result<()> {

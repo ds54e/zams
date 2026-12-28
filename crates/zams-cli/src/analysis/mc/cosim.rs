@@ -31,7 +31,7 @@ impl MapChecks {
     ) -> std::result::Result<Exit, String> {
         let mut verdict = Exit::Ok;
         for mut check in checks {
-            check.point = Some(writer.first_trial + run as usize);
+            check.point = Some(writer.trial_point(run)?);
             if check.binding {
                 verdict = verdict.merge(check.exit);
             }
@@ -166,7 +166,7 @@ impl Batch<'_> {
         let resample = self.plans.iter().any(|(_, plan)| plan.resample_params);
         let batches = spool.batches(
             point,
-            runs,
+            0..runs,
             &mut table,
             &mut scalars,
             resample,

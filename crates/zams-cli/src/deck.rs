@@ -1810,6 +1810,8 @@ impl<'a> DeckPlan<'a> {
             .map(|s| crate::integer(s))
             .transpose()?
             .unwrap_or(0);
+        // Every chunk uses the same sweep shape. Only the trial draws
+        // and their output indices start at --firstrun.
         let key = crate::front::DrawKey::new(seed, 0);
         let build = |grid_key: crate::front::DrawKey| {
             crate::front::Template::with_pins(
@@ -1821,15 +1823,15 @@ impl<'a> DeckPlan<'a> {
         };
         let template = match build(grid.map_or(key, |ledger| key.frozen(ledger))) {
             Err(first) if grid.is_none() && spice_draws && flags.contains_key("--analysis") => {
-                // Trial zero may have an invalid sweep operand. Only borrow the
-                // schedule from the mean or a later draw. Workers still evaluate
-                // every trial, including zero, with its original key.
+                // If run zero is invalid, borrow the schedule from the mean
+                // or a later draw. Workers still use their original keys.
                 let nominal = crate::front::DrawLedger::default();
                 build(key.frozen(&nominal)).or_else(|_| {
                     if nominal.is_empty() {
                         return Err(first);
                     }
-                    (1..crate::analysis::count(flags, "--runs")?)
+                    crate::analysis::mc_schema_runs(flags)?
+                        .skip(1)
                         .find_map(|run| build(crate::front::DrawKey::new(seed, run)).ok())
                         .ok_or(first)
                 })?

@@ -28,6 +28,7 @@ mod lut;
 pub(crate) use lti::{ac_columns, fixed_grid, phasor_row};
 pub(crate) use lti::{noise_nodes, prepare_sweep, OsdiNoiseNames};
 mod mc;
+pub(super) use mc::scalar::mc_schema_runs;
 mod network_file;
 pub(super) mod op;
 pub(crate) mod passive_step;
@@ -269,7 +270,9 @@ In tran and cosim, the draw replaces the selected waveform for the entire trial.
   --source NAME         Independent voltage or current source to vary
   --probe EXPR          v(node) or i(branch), comma-separated in op, dc, tran or ac
   --mean X --sigma S    Mean and standard deviation in volts or amperes
-  --runs N              Number of trials, numbered from zero
+  --runs N              Number of trials (alias --numruns), numbered from zero
+  --firstrun N          First ordinary scalar trial, one-based (default 1).
+                       The run column and random streams start at N minus one.
   --method ais|sorm     Estimate rare failure at OP or the final DC bias (cold start).
                        Use gauss/agauss, Spectre statistics or --source with positive --sigma.
                        Require a strictly passing nominal and a probe spec, e.g. --spec 'v(out) > 0.4'.
@@ -617,6 +620,8 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 "--mean",
                 "--sigma",
                 "--runs",
+                "--numruns",
+                "--firstrun",
                 "--method",
                 "--replicates",
                 "--levels",
@@ -1080,6 +1085,11 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         None
     };
     if command == "mc" {
+        if let Some(runs) = flags.remove("--numruns") {
+            if flags.insert("--runs".into(), runs).is_some() {
+                return Err("specify only one of --runs and --numruns".into());
+            }
+        }
         mc::check_budget(&flags, 1)?;
         let auto = flags.contains_key("--autonomous");
         let analysis = flags
@@ -1130,7 +1140,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     }
     let path = Path::new(required(&flags, "--netlist")?);
     let analysis = match command {
-        "mc" => mc_analysis.filter(|&a| a != "op").or(Some("dc")),
+        "mc" => mc_analysis,
         "op" => Some("op"),
         "gm-id" => Some("dc"),
         "noise" if transient_noise => Some("tran"),
@@ -1201,6 +1211,9 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         _ => None,
     };
     cards.scalar_dc = mc_analysis == Some("dc");
+    if command == "mc" {
+        mc::check_sweeps(&cards, &flags)?;
+    }
     if matches!(command, "dc" | "gm-id") {
         // A standalone source list is the deck's DC sweep. Let dc_sweep
         // choose between it and a CLI override before iterating any values.
@@ -2480,19 +2493,34 @@ impl crate::front::ParameterCurve<'_> {
 
     pub(crate) fn run(
         &self,
-        first: (&LoadedDeck, Circuit),
+        bound: (&LoadedDeck, Circuit),
         workers: usize,
         counters: &mut Option<PhaseCounters>,
         mut load: impl FnMut(usize) -> Result<LoadedDeck>,
         mut emit: impl FnMut(f64, &[f64], Circuit, &LoadedDeck) -> Result<()>,
     ) -> Result<()> {
-        let (root, mut circuit) = first;
-        let mut current = None;
-        let mut value = root.dc_list.as_ref().ok_or("missing DC parameter")?.values[0];
+        let (root, circuit) = bound;
+        let mut bound_circuit = Some(circuit);
+        let mut build = |index| -> Result<_> {
+            if index == self.bound {
+                return Ok((None, bound_circuit.take().ok_or("duplicate DC point")?));
+            }
+            let deck = load(index)?;
+            let circuit = dc_circuit(&deck, workers)?;
+            Ok((Some(deck), circuit))
+        };
+        let mut points = self.points.clone();
+        let mut index = points.next().ok_or("empty DC parameter curve")?;
+        let (mut current, mut circuit) = build(index)?;
         let mut guess = None;
-        let mut points = self.points.clone().skip(1);
         loop {
             let deck = current.as_ref().unwrap_or(root);
+            let value = deck
+                .coordinates
+                .get(self.axis)
+                .copied()
+                .or_else(|| deck.dc_list.as_ref()?.values.first().copied())
+                .ok_or("missing DC coordinate")?;
             let resistances = deck.resistances(&circuit)?;
             let x = counted_dc(&mut circuit, counters, |c| {
                 resistances.operating_point(c, 0., guess.as_deref(), None)
@@ -2500,23 +2528,25 @@ impl crate::front::ParameterCurve<'_> {
             .map_err(|e| crate::outcome::execution(format!("dc {}={value}: {e}", self.axis)))?;
             deck.check_swept_bias(&circuit, &x)?;
             let switches = circuit.switch_state_snapshot();
-            emit(value, &x, circuit, deck)?;
+            // Scalar MC replays earlier biases privately and reports only
+            // the requested row. DC and batch report the entire curve.
+            if index >= self.bound {
+                emit(value, &x, circuit, deck)?;
+            }
             let Some(i) = points.next() else { break };
-            let next = load(i)?;
-            value = *next
-                .coordinates
-                .get(self.axis)
-                .ok_or("missing DC coordinate")?;
-            circuit = dc_circuit(&next, workers)?;
+            index = i;
+            let (next, next_circuit) = build(i)?;
+            let next_deck = next.as_ref().unwrap_or(root);
+            circuit = next_circuit;
             // A guard may add or remove unrelated devices. The Newton
             // vector needs the same topology, switch bits only need the
             // same ordered switches and connections.
-            let same = deck.same_sweep_topology(&next);
-            if !switches.is_empty() && (same || same_switches(deck, &next)) {
+            let same = deck.same_sweep_topology(next_deck);
+            if !switches.is_empty() && (same || same_switches(deck, next_deck)) {
                 circuit.seed_switch_state(&switches)?;
             }
             guess = (same && x.len() == circuit.initial().len()).then_some(x);
-            current = Some(next);
+            current = next;
         }
         Ok(())
     }
@@ -2580,7 +2610,7 @@ impl crate::front::ParameterCurve<'_> {
 // Retain the accepted solution and settled switch bits for one curve only.
 // Conditional cards can change row and switch order even at the same size.
 #[derive(Default)]
-struct RebuiltDc {
+pub(crate) struct RebuiltDc {
     solution: Vec<f64>,
     voltages: Vec<(String, zams_solve::Node)>,
     branches: Vec<(String, zams_solve::Node)>,
@@ -2588,7 +2618,7 @@ struct RebuiltDc {
 }
 
 impl RebuiltDc {
-    fn solve(
+    pub(crate) fn solve(
         &mut self,
         deck: &LoadedDeck,
         c: &mut Circuit,

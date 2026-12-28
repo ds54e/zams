@@ -515,6 +515,14 @@ impl AnalysisPlan {
         }
     }
 
+    fn measurement_analysis(&self) -> &'static str {
+        if self.analysis == Analysis::Op {
+            "dc"
+        } else {
+            self.analysis.name()
+        }
+    }
+
     fn includes(&self, i: usize, directive: Directive) -> bool {
         match directive {
             Directive::Marker | Directive::Run | Directive::Reject => false,
@@ -1068,11 +1076,7 @@ impl BatchPlan {
         let spice = scoped.is_none() && self.cards.spectre.is_empty();
         let step = &self.steps[i];
         let kind = step.analysis;
-        let analysis = if kind == Analysis::Op {
-            "dc"
-        } else {
-            kind.name()
-        };
+        let analysis = step.measurement_analysis();
         // Isolate repeated sweeps and transient windows. The front end
         // still binds parameters, sources and .meas expressions per point.
         // A prior analysis may have requested an expanded reference.
@@ -1182,6 +1186,28 @@ impl BatchPlan {
             self.cards.rows = crate::rows::hspice(&mut self.cards.lines, Some(analysis))?;
             self.cards.override_data_columns();
         }
+        let result = self.execute_analysis(i, lines, report, plots, vm, monte);
+        if let Some((mut root, lines)) = restore {
+            self.cards.lines = lines;
+            std::mem::swap(&mut root.control, &mut self.cards.control);
+            std::mem::swap(&mut self.cards, &mut root);
+            self.steps[i].spectre = Some(root);
+        }
+        result
+    }
+
+    fn execute_analysis(
+        &mut self,
+        i: usize,
+        lines: &[SpiceLine],
+        report: &mut Report,
+        plots: &mut Vec<Plot>,
+        mut vm: Option<&mut control_vm::State>,
+        monte: Option<u64>,
+    ) -> Result<()> {
+        let step = &self.steps[i];
+        let kind = step.analysis;
+        let analysis = step.measurement_analysis();
         if let Some(state) = &vm {
             state.configure(&mut self.cards)?;
         }
@@ -1207,7 +1233,7 @@ impl BatchPlan {
         // Select cases only for declarations strictly after the marker,
         // matching the lowered .op or .hb for .dc sweep monte or .pss.
         if step.index > self.alter_start {
-            let lowered = if spice && kind == Analysis::Pss {
+            let lowered = if self.cards.spectre.is_empty() && kind == Analysis::Pss {
                 Analysis::Hb
             } else {
                 kind
@@ -1264,11 +1290,12 @@ impl BatchPlan {
         // A rebuilt outer DC axis still belongs to one plot per trial.
         // Stage each partial run until its last inner curve has been solved.
         let mut nested = BTreeMap::<u64, (Run, Vec<Plot>)>::new();
+        let mut history = None;
         let mut next = 0;
         while next < points {
             let point = next;
             let parameter = if kind == Analysis::Dc {
-                plan.template.parameter_curve(point)?
+                plan.template.parameter_curve(point, false)?
             } else {
                 None
             };
@@ -1299,6 +1326,11 @@ impl BatchPlan {
             } else {
                 rebuild.as_ref().map_or(point + 1, |(_, range)| range.end)
             };
+            let carry =
+                kind == Analysis::Op && monte.is_none() && plan.template.continue_sweep(point)?;
+            if carry {
+                history.get_or_insert_default();
+            }
             let mut run_point = |trial: u64,
                                  mut deck: LoadedDeck,
                                  run_index: usize,
@@ -1525,6 +1557,7 @@ impl BatchPlan {
                         orbits: &mut self.orbits,
                         inputs: &mut self.inputs,
                         trial: monte.map(|_| trial),
+                        history: history.as_mut(),
                         rebuild: rebuild.clone(),
                         parameter: parameter.as_ref(),
                         outer_value,
@@ -1619,12 +1652,9 @@ impl BatchPlan {
                 }
                 report.runs.push(run);
             }
-        }
-        if let Some((mut root, lines)) = restore {
-            self.cards.lines = lines;
-            std::mem::swap(&mut root.control, &mut self.cards.control);
-            std::mem::swap(&mut self.cards, &mut root);
-            self.steps[i].spectre = Some(root);
+            if !carry {
+                history = None;
+            }
         }
         Ok(())
     }
@@ -1797,6 +1827,7 @@ struct SolveContext<'a> {
     orbits: &'a mut zams_solve::OrbitCache,
     inputs: &'a mut BTreeSet<PathBuf>,
     trial: Option<u64>,
+    history: Option<&'a mut crate::analysis::RebuiltDc>,
     rebuild: Option<(&'a str, std::ops::Range<usize>)>,
     parameter: Option<&'a crate::front::ParameterCurve<'a>>,
     outer_value: Option<f64>,
@@ -1820,6 +1851,7 @@ fn solve<'a>(
         orbits,
         inputs,
         trial,
+        history,
         rebuild,
         parameter,
         outer_value,
@@ -2054,7 +2086,10 @@ fn solve<'a>(
                 Ok(())
             };
             if kind == Analysis::Op {
-                let x = resistances.operating_point(&mut circuit, 0., None, None)?;
+                let x = match history {
+                    Some(history) => history.solve(deck, &mut circuit, None, &mut None)?,
+                    None => resistances.operating_point(&mut circuit, 0., None, None)?,
+                };
                 sample(&mut readings, &[], &x, &circuit, None)?;
             } else if let Some(curve) = parameter {
                 curve.run(
@@ -3066,6 +3101,95 @@ R2 out 0 1k
         );
         assert_eq!(four.solves, 4);
         Ok(())
+    }
+
+    #[test]
+    fn batch_single_monte_trial_starts_cold_while_dc_continues() -> Result<()> {
+        let circuit = "Vgate ctrl 0 {level}
+Vrail rail 0 1
+Sload rail out ctrl 0 contact
+.model contact sw(ron=1 roff=1meg vt=0.5 vh=0.2)
+Rload out 0 1k
+.meas dc read find v(out) at=0";
+        let states = |report: Report| {
+            report
+                .runs
+                .iter()
+                .map(|run| {
+                    let (name, value) = run.measurements.resolved().next().unwrap();
+                    assert_eq!(name, "read");
+                    value > 0.5
+                })
+                .collect::<Vec<_>>()
+        };
+        crate::command_tests::isolated(&[], || {
+            let path = Path::new("switch.scs");
+            let deck = format!(
+                "simulator lang=spectre
+parameters level=0
+simulator lang=spice
+{circuit}
+simulator lang=spectre
+tc sweep param=temp values=[27 85] {{
+  sw sweep param=level values=[0.5 1 0.5] restart=no {{
+    operating dc
+  }}
+}}"
+            );
+            fs::write(path, &deck)?;
+            let dc = demo(batch_cards(path)?)?;
+            assert_eq!(states(dc), [false, true, true, false, true, true]);
+
+            // Only the SPICE reader accepts sweep monte=N. Supply its
+            // single-trial schedule to the same lowered Spectre analysis.
+            let mut plan = BatchPlan::build(batch_cards(path)?, &Options::default())?;
+            plan.cards = *plan.steps[0].spectre.take().unwrap();
+            let mut mc = Report::new("mc");
+            plan.execute_analysis(0, &[], &mut mc, &mut vec![], None, Some(1))?;
+            assert!(mc.runs.iter().all(|run| run.coordinates["monte"] == 0.));
+            let cold = [false, true, false, false, true, false];
+            assert_eq!(states(mc), cold);
+
+            fs::write(path, deck.replace(" restart=no", ""))?;
+            assert_eq!(states(demo(batch_cards(path)?)?), cold);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn nested_spectre_batch_selects_only_enclosing_sweeps() -> Result<()> {
+        crate::command_tests::isolated(&[], || {
+            let path = Path::new("sibling.scs");
+            fs::write(
+                path,
+                "simulator lang=spectre
+parameters gain=2 vdd=3
+drive (out 0) vsource dc=gain*vdd
+tc sweep param=temp values=[27 85] {
+  rail sweep param=vdd values=[3 1] {
+    bias dc
+  }
+  trim sweep param=gain values=[4 5 6] {
+    other dc
+  }
+}",
+            )?;
+            let report = demo(batch_cards(path)?)?;
+            let mut runs = report.runs.iter();
+            for (axis, values) in [("vdd", &[3., 1.][..]), ("gain", &[4., 5., 6.])] {
+                for temp in [27., 85.] {
+                    for &value in values {
+                        let run = runs.next().unwrap();
+                        assert_eq!(
+                            run.coordinates,
+                            BTreeMap::from([("temp".into(), temp), (axis.into(), value)])
+                        );
+                    }
+                }
+            }
+            assert!(runs.next().is_none());
+            Ok(())
+        })
     }
 
     #[test]

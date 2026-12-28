@@ -3,11 +3,44 @@ use super::*;
 use crate::measure::Reading;
 use zams_solve::{AcSweep, Node};
 
+// Convert the one-based input once. The exclusive end is the last one-based
+// run, so every offset within the validated range fits even at u64::MAX.
+pub(super) fn mc_range(flags: &Flags) -> Result<std::ops::Range<u64>> {
+    let first = flags
+        .get("--firstrun")
+        .map_or(Ok(1), |s| crate::integer::<u64>(s))
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+        .ok_or("--firstrun requires a positive unsigned 64-bit integer")?;
+    let end = first
+        .checked_add(count(flags, "--runs")?)
+        .ok_or("--firstrun and --runs exceed the unsigned 64-bit run range")?;
+    Ok(first..end)
+}
+
+// Borrow the schedule and column bindings in the same order as an uncut
+// run. For offsets beyond the trial limit there is no such run: probe a
+// chunk's worth of early draws, then jump to the requested range.
+pub(crate) fn mc_schema_runs(flags: &Flags) -> Result<impl Iterator<Item = u64>> {
+    let runs = mc_range(flags)?;
+    let prefix = if crate::limits::trials(1, runs.end).is_ok() {
+        runs.end
+    } else {
+        runs.end - runs.start
+    };
+    Ok((0..prefix).chain(runs.start.max(prefix)..runs.end))
+}
+
 // Most trials are fully specified by their run number. An explicit source
 // draw or a study's latent coordinates must also follow every rebuilt point.
 pub(in crate::analysis) enum TrialOverride<'a> {
     Source((&'a str, f64)),
     Latent(&'a crate::front::DrawLedger),
+}
+
+pub(super) enum RebuiltCurve<'a> {
+    Grid(&'a str, std::ops::Range<usize>),
+    Parameter(crate::front::ParameterCurve<'a>),
 }
 
 pub(in crate::analysis) struct ScalarRequest<'a> {
@@ -18,7 +51,7 @@ pub(in crate::analysis) struct ScalarRequest<'a> {
     hb: Option<hbmatch::Grid>,
     oscillator: Option<(f64, f64)>,
     pub(super) dc_row: Option<crate::front::DcRow<'a>>,
-    pub(super) rebuilt: Option<(&'a DeckPlan<'a>, &'a str, std::ops::Range<usize>)>,
+    pub(super) rebuilt: Option<(&'a DeckPlan<'a>, RebuiltCurve<'a>)>,
     params: &'a [(String, f64)],
 }
 
@@ -165,9 +198,13 @@ impl<'a> ScalarRequest<'a> {
     ) -> Result<()> {
         self.params = params;
         self.dc_row = plan.template.dc_row(index)?;
-        if let Some((axis, range)) = plan.template.dc_curve(index)? {
-            self.rebuilt = Some((plan, axis, range));
-        }
+        self.rebuilt = if let Some(curve) = plan.template.parameter_curve(index, true)? {
+            Some((plan, RebuiltCurve::Parameter(curve)))
+        } else {
+            plan.template
+                .dc_curve(index)?
+                .map(|(axis, range)| (plan, RebuiltCurve::Grid(axis, range)))
+        };
         Ok(())
     }
 
@@ -288,25 +325,9 @@ impl<'a> ScalarRequest<'a> {
             _ => None,
         };
         let mut probes = vec![None; nodes.len()];
-        if let Some((plan, axis, range)) = &self.rebuilt {
+        if let Some((plan, curve)) = &self.rebuilt {
             let cache = crate::deck::ModelCache::default();
-            let mut history = RebuiltDc::default();
-            // Keep one draw across the curve. Rebind node indices at each
-            // point because temperature guards can change device order.
-            let mut sample = |point: &LoadedDeck, c: &mut Circuit, nodes: &[Node]| -> Result<()> {
-                let bias = bias.map(|(name, value)| point.source_bias(name, value));
-                let x = history.solve(point, c, bias, counters)?;
-                let at = point.coordinates[*axis];
-                for m in &mut measures {
-                    m.sample_rebuilt(point, c, at, &x)?;
-                }
-                for (v, &node) in probes.iter_mut().zip(nodes) {
-                    *v = Some(voltage(&x, node));
-                }
-                Ok(())
-            };
-            sample(deck, &mut c, &nodes)?;
-            for index in range.clone().skip(1) {
+            let load = |index| -> Result<_> {
                 let point = match draw {
                     Some(TrialOverride::Latent(ledger)) => plan.latent_trial(index, ledger)?,
                     _ => plan.study_trial(index, run, self.params, &cache)?,
@@ -314,10 +335,54 @@ impl<'a> ScalarRequest<'a> {
                 if point.inputs != deck.inputs || point.libraries != deck.libraries {
                     return Err("DC sweep changed input dependencies".into());
                 }
-                let mut circuit = point.circuit()?;
-                circuit.set_osdi_workers(1);
-                let nodes = point.resolve_probes(&self.probes, &circuit)?;
-                sample(&point, &mut circuit, &nodes)?;
+                Ok(point)
+            };
+            match curve {
+                RebuiltCurve::Parameter(parameter) => parameter.run(
+                    (deck, c),
+                    1,
+                    counters,
+                    |index| {
+                        let mut point = load(index)?;
+                        if let Some((name, value)) = bias {
+                            point.set_dc_source(name, value)?;
+                        }
+                        Ok(point)
+                    },
+                    |at, x, c, _| {
+                        crate::measure::sample_at(&mut measures, &c, at, x)?;
+                        for (v, &node) in probes.iter_mut().zip(&nodes) {
+                            *v = Some(voltage(x, node));
+                        }
+                        Ok(())
+                    },
+                )?,
+                RebuiltCurve::Grid(axis, range) => {
+                    let mut history = RebuiltDc::default();
+                    // Keep one draw across the curve. Rebind node indices at each
+                    // point because temperature guards can change device order.
+                    let mut sample =
+                        |point: &LoadedDeck, c: &mut Circuit, nodes: &[Node]| -> Result<()> {
+                            let bias = bias.map(|(name, value)| point.source_bias(name, value));
+                            let x = history.solve(point, c, bias, counters)?;
+                            let at = point.coordinates[*axis];
+                            for m in &mut measures {
+                                m.sample_rebuilt(point, c, at, &x)?;
+                            }
+                            for (v, &node) in probes.iter_mut().zip(nodes) {
+                                *v = Some(voltage(&x, node));
+                            }
+                            Ok(())
+                        };
+                    sample(deck, &mut c, &nodes)?;
+                    for index in range.clone().skip(1) {
+                        let point = load(index)?;
+                        let mut circuit = point.circuit()?;
+                        circuit.set_osdi_workers(1);
+                        let nodes = point.resolve_probes(&self.probes, &circuit)?;
+                        sample(&point, &mut circuit, &nodes)?;
+                    }
+                }
             }
             probes.extend(measures.iter().map(Reading::value));
             return Ok(probes);

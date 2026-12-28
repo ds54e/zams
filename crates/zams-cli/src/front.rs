@@ -396,6 +396,8 @@ pub(super) struct DcRow<'a> {
 
 pub(crate) struct ParameterCurve<'a> {
     pub axis: &'a str,
+    // DC binds the first point. Scalar MC binds the last point of a prefix.
+    pub bound: usize,
     pub points: std::iter::StepBy<std::ops::Range<usize>>,
     pub next: usize,
 }
@@ -2872,7 +2874,7 @@ impl<'a> Template<'a> {
                 // Only the columns of the selected HSPICE table bind parameters.
                 // Its row index and bare device names are not parameter bindings.
                 if let Some(rows) = case.rows {
-                    for name in &rows.columns {
+                    for name in rows.parameters() {
                         let (_, prior) = columns
                             .entry(name)
                             .or_insert((&rows.origin, ParamBinding::Unknown));
@@ -3612,7 +3614,7 @@ impl<'a> Template<'a> {
         if let Some(rows) = self.rows {
             let grid = self.grid();
             grid.point_count()
-                .checked_mul(rows.rows.len())
+                .checked_mul(rows.len())
                 .ok_or("row sweep size overflow")?;
             for name in rows.labels() {
                 if grid.axes().iter().any(|(k, _)| k == name) {
@@ -3639,10 +3641,16 @@ impl<'a> Template<'a> {
         let Body::Spectre(template) = case.body else {
             return Ok(None);
         };
-        let Some(rows) = template.dc_source_rows() else {
+        let Some(rows) = template
+            .rows
+            .as_ref()
+            .filter(|r| r.dc_operating_points || case.grid().point_count() == 1)
+            .map(|r| r.innermost())
+            .filter(|r| r.dc_operating_points)
+        else {
             return Ok(None);
         };
-        let row = case.plot_point(point).1 / case.grid().point_count();
+        let row = rows.index(case.plot_point(point).1 / case.grid().point_count());
         Ok(rows.dc_source.as_deref().map(|source| DcRow {
             source,
             preceding: &rows.rows[..row],
@@ -3746,15 +3754,45 @@ impl<'a> Template<'a> {
                 template.grid_points.len()
             }
             Body::Specialized { plots, .. } if !plots.points.is_empty() => plots.points.len(),
-            _ => self.grid().point_count() * self.rows.map_or(1, |r| r.rows.len()),
+            _ => self.grid().point_count() * self.rows.map_or(1, |r| r.len()),
         }
     }
+
+    // Inline dc param= scans are solved as one ParameterCurve. Separate
+    // operating points share state only on a DC source curve or restart=no.
+    fn continued_axis(&self) -> Option<&crate::rows::RowAxis> {
+        let axis = self.rows?.innermost();
+        let source = axis.dc_operating_points && self.cards.analysis.as_deref() == Some("dc");
+        (axis.restart_no || source).then_some(axis)
+    }
+
+    pub(crate) fn serial_sweep(&self) -> bool {
+        match &self.body {
+            Body::Alter { cases, .. } => cases.iter().any(|(_, case)| case.serial_sweep()),
+            _ => self.continued_axis().is_some(),
+        }
+    }
+
+    // Like scalar MC replay, continue only within one innermost curve.
+    // A new outer row, SPICE corner or alter epoch starts with a fresh bias.
+    pub(crate) fn continue_sweep(&self, point: usize) -> Result<bool> {
+        let (case, local, _) = self.case(point)?;
+        let Some(inner) = case.continued_axis() else {
+            return Ok(false);
+        };
+        if case.grid().point_count() != 1 || local + 1 >= case.point_count() {
+            return Ok(false);
+        }
+        let row = case.plot_point(local).1;
+        Ok(inner.index(row) + 1 < inner.rows.len() && case.plot_point(local + 1).1 == row + 1)
+    }
+
     pub(crate) fn parameter_starts(&self) -> Result<Option<Vec<usize>>> {
         if !self
             .cards
             .spectre
             .iter()
-            .any(|t| t.rows.as_ref().is_some_and(|r| r.dc_parameter))
+            .any(|t| t.rows.as_ref().is_some_and(|r| r.innermost().dc_parameter))
         {
             return Ok(None);
         }
@@ -3762,27 +3800,43 @@ impl<'a> Template<'a> {
         let mut point = 0;
         while point < self.point_count() {
             starts.push(point);
-            point = self.parameter_curve(point)?.map_or(point + 1, |c| c.next);
+            point = self
+                .parameter_curve(point, false)?
+                .map_or(point + 1, |c| c.next);
         }
         Ok(Some(starts))
     }
 
     // Spectre rows surround the SPICE grid. Visit the same grid coordinate
     // in successive rows so every corner and alter gets its own history.
-    pub(crate) fn parameter_curve(&self, point: usize) -> Result<Option<ParameterCurve<'_>>> {
+    pub(crate) fn parameter_curve(
+        &self,
+        point: usize,
+        prefix: bool,
+    ) -> Result<Option<ParameterCurve<'_>>> {
         let (case, local, _) = self.case(point)?;
-        let Some(rows) = case.rows.filter(|r| r.dc_parameter) else {
+        let Some(rows) = case.rows.filter(|r| r.innermost().dc_parameter) else {
             return Ok(None);
         };
         let stride = case.grid().point_count();
-        if case.point_count() != stride * rows.rows.len() {
+        if case.point_count() != stride * rows.len() {
             return Err("incomplete Spectre DC parameter grid".into());
         }
-        let end = point - local + case.point_count();
+        let inner = rows.innermost();
+        let span = stride * inner.rows.len();
+        let start = point - local % span;
+        let end = start + span;
+        let corner = local % stride;
+        let range = if prefix {
+            start + corner..point + 1
+        } else {
+            point..end
+        };
         Ok(Some(ParameterCurve {
-            axis: &rows.columns[0],
-            points: (point..end).step_by(stride),
-            next: if local + 1 == stride { end } else { point + 1 },
+            axis: &inner.columns[0],
+            bound: point,
+            points: range.step_by(stride),
+            next: if corner + 1 == stride { end } else { point + 1 },
         }))
     }
 
@@ -3828,6 +3882,15 @@ impl<'a> Template<'a> {
         let mut points = Vec::new();
         let mut i = 0;
         while i < self.point_count() {
+            // Scalar DC reports one row per inline parameter value, in
+            // the same corner and curve order as the direct DC table.
+            if self.cards.scalar_dc {
+                if let Some(curve) = self.parameter_curve(i, false)? {
+                    points.extend(curve.points);
+                    i = curve.next;
+                    continue;
+                }
+            }
             points.push(i);
             i = self.dc_curve(i)?.map_or(i + 1, |(_, range)| range.end);
         }
@@ -4265,8 +4328,9 @@ impl<'a> Template<'a> {
         if let Some(plot) = plot {
             coordinates.insert("alter".into(), plot as f64);
         }
-        if let Some(name) = self.rows.and_then(|r| r.name.as_ref()) {
-            coordinates.insert(name.clone(), (index / self.grid().point_count()) as f64);
+        if let Some(rows) = self.rows {
+            let point = index / self.grid().point_count();
+            coordinates.extend(rows.indices(point).map(|(name, i)| (name.clone(), i)));
         }
     }
 
@@ -5579,7 +5643,7 @@ impl ControlPlots {
         let rows = cards.rows.as_ref();
         let count = grid.shape.point_count();
         let total = count
-            .checked_mul(rows.map_or(1, |r| r.rows.len()))
+            .checked_mul(rows.map_or(1, |r| r.len()))
             .ok_or("row sweep size overflow")?;
         crate::limits::sweep("control sweep", prior, total)?;
         let cache = IncludeCache::for_cards(cards);
@@ -6000,7 +6064,7 @@ impl<'a> Block<'a> {
                     || cards
                         .rows
                         .as_ref()
-                        .is_some_and(|r| r.columns.contains(&set.name))
+                        .is_some_and(|r| r.parameters().any(|name| name == &set.name))
                     || selected.guards.guard_reads.contains(name)
                     || selected
                         .defs
@@ -6037,7 +6101,7 @@ impl<'a> Block<'a> {
             let (grid, _, steps, _) = Template::specialized_grid(&mut preview, seed, cards, prior)?;
             let count = grid.shape.point_count();
             let rows = cards.rows.as_ref();
-            let total = count.saturating_mul(rows.map_or(1, |r| r.rows.len()));
+            let total = count.saturating_mul(rows.map_or(1, |r| r.len()));
             crate::limits::sweep("sweep", prior, total)?;
             for point in 0..total {
                 let bindings = rows
@@ -6578,9 +6642,32 @@ pub(super) fn measurement_value(
 }
 
 pub(super) fn sweep_value(s: &str, defs: &Defs) -> Result<f64> {
+    sweep_grid_value(s, defs, None)
+}
+
+fn check_row_parameter(rows: Option<&crate::rows::RowAxis>, key: &str) -> Result<()> {
+    if rows.is_some_and(|r| {
+        r.parameters()
+            .any(|c| c == key || (c == "temp" && key == "temper"))
+    }) {
+        return Err(format!("inner sweep grid depends on row parameter {key}").into());
+    }
+    Ok(())
+}
+
+// A rectangular grid has one set of operands for every enclosing row.
+// Check each lookup during resolution, including aliases and built-ins.
+pub(super) fn sweep_grid_value(
+    s: &str,
+    defs: &Defs,
+    rows: Option<&crate::rows::RowAxis>,
+) -> Result<f64> {
     let mut env = ScopedEnv::default();
     constant(s, None, &mut |k| {
-        resolve(k, defs, &mut env, DrawKey::default())
+        resolve_with(k, defs, &mut env, DrawKey::default(), &mut |name| {
+            check_row_parameter(rows, name)?;
+            Ok(None)
+        })
     })
 }
 
@@ -7314,7 +7401,8 @@ impl<'a> GridPlan<'a> {
         defer_axes: bool,
         prior: usize,
     ) -> Result<(StepGrid, TemperaturePlan)> {
-        crate::limits::sweep("sweep", prior, rows.map_or(1, |r| r.rows.len()))?;
+        let row_count = rows.map_or(1, |r| r.len());
+        crate::limits::sweep("sweep", prior, row_count)?;
         let selection = source.filter(|(root, _)| root.needs_temperature_pass());
         let parameters = source.filter(|(root, _)| root.has_deferred_parameters());
         let mut temperature_plan = TemperaturePlan {
@@ -7329,9 +7417,8 @@ impl<'a> GridPlan<'a> {
             deferred: selection.is_some(),
             ..Default::default()
         };
-        let columns = rows.map_or(&[][..], |r| r.columns.as_slice());
         let mut shared: Option<StepGrid> = None;
-        for row in 0..rows.map_or(1, |r| r.rows.len()).max(1) {
+        for row in 0..row_count.max(1) {
             let mut grid = SweepGrid::default();
             let mut lists = BTreeMap::new();
             let mut statistical = false;
@@ -7409,12 +7496,7 @@ impl<'a> GridPlan<'a> {
                                    defs: &Defs,
                                    guards: &GridGuards|
                  -> Result<Option<f64>> {
-                    if columns
-                        .iter()
-                        .any(|c| c == k || (c == "temp" && k == "temper"))
-                    {
-                        return Err(format!("inner sweep grid depends on row parameter {k}").into());
-                    }
+                    check_row_parameter(rows, k)?;
                     let axis = if k == "temper" && outer.contains_key("temp") {
                         "temp"
                     } else {
@@ -7499,9 +7581,7 @@ impl<'a> GridPlan<'a> {
                 let mut operand = 0;
                 let mut first = 0.;
                 let mut previous = 0.;
-                let prefix = grid
-                    .point_count()
-                    .saturating_mul(rows.map_or(1, |r| r.rows.len()));
+                let prefix = grid.point_count().saturating_mul(row_count);
                 let consumed = grid
                     .take_card(cmd, &expanded, |s| {
                         operand += 1;
@@ -7620,7 +7700,8 @@ impl<'a> GridPlan<'a> {
                     let retain = (defer_axes && nested) || list.range.is_some();
                     if !list.deferred && (retain || (nested && source.is_none())) {
                         list.inputs
-                            .extend(columns.iter().chain(outer.keys()).cloned());
+                            .extend(rows.into_iter().flat_map(|r| r.parameters()).cloned());
+                        list.inputs.extend(outer.keys().cloned());
                         list.defs = defs.into_owned();
                         if list.inputs.contains("temp") {
                             list.defs.insert("temper".into(), "temp".into());

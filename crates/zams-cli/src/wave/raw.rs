@@ -926,7 +926,7 @@ impl<W: Write + Seek> Plot<W> {
         title: &str,
         analysis: RawAnalysis,
         signals: &[impl AsRef<str>],
-        trial: Option<usize>,
+        trial: Option<u64>,
     ) -> io::Result<Self> {
         let ascii = encoding == Encoding::Ascii;
         let complex = matches!(
@@ -1149,7 +1149,7 @@ impl RawPlot<'_> {
     pub(crate) fn write(
         &self,
         out: &mut (impl Write + Seek),
-        trial: Option<usize>,
+        trial: Option<u64>,
     ) -> io::Result<()> {
         use Sample::{Complex, Real};
         let first = self.rows.first().ok_or_else(|| invalid("empty RAW plot"))?;
@@ -1202,14 +1202,22 @@ impl RawPlot<'_> {
 enum Publication {
     Replace,
     Append,
-    Trials,
+    Trials(u64),
 }
 
 /// Publish all trials in one transaction, numbered from zero in CLI run order.
 /// Each trial keeps its own title, analysis schema, encoding and point count.
 #[allow(dead_code, reason = "In-memory RAW builder")]
 pub(crate) fn mc_multi_plot(path: impl AsRef<Path>, trials: &[RawPlot<'_>]) -> io::Result<()> {
-    publish(path.as_ref(), trials, Publication::Trials)
+    mc_multi_plot_from(path, trials, 0)
+}
+
+pub(crate) fn mc_multi_plot_from(
+    path: impl AsRef<Path>,
+    trials: &[RawPlot<'_>],
+    first: u64,
+) -> io::Result<()> {
+    publish(path.as_ref(), trials, Publication::Trials(first))
 }
 
 /// Replace the destination only after every plot has been written successfully.
@@ -1255,7 +1263,15 @@ fn publish(path: &Path, plots: &[RawPlot<'_>], mode: Publication) -> io::Result<
             Err(e) => return Err(e),
         }
         for (index, plot) in plots.iter().enumerate() {
-            plot.write(&mut out, (mode == Publication::Trials).then_some(index))?;
+            let trial = match mode {
+                Publication::Trials(first) => Some(
+                    first
+                        .checked_add(index as u64)
+                        .ok_or_else(|| invalid("RAW trial index overflow"))?,
+                ),
+                _ => None,
+            };
+            plot.write(&mut out, trial)?;
         }
         out.flush()?;
         out.get_ref().sync_all()?;

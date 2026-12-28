@@ -158,28 +158,16 @@ fn is_four(line: &Line) -> bool {
 #[derive(Default)]
 struct EpochScope {
     depth: ScopeDepth,
-    sweep: Option<(SourceLine, bool)>,
+    sweeps: sweep::Blocks,
     cells: BTreeSet<String>,
 }
 
 impl EpochScope {
     fn take_analysis(&mut self, line: &Line) -> Result<bool> {
         let top = self.depth.top_level(line);
-        if let Some((open, saw_card)) = &mut self.sweep {
-            if !line.spice && line.text == "}" {
-                if !*saw_card {
-                    return Err(format!("{open}: empty Spectre sweep block").into());
-                }
-                self.sweep = None;
-            } else {
-                // Check block structure even when this epoch will be filtered.
-                sweep::child_analysis(line)?;
-                *saw_card = true;
-            }
-            return Ok(true);
-        }
-        if top && sweep::header(line).is_some() {
-            self.sweep = Some((line.origin.clone(), false));
+        if self.sweeps.depth() != 0 || top && sweep::header(line).is_some() {
+            // Validate even when this epoch will be filtered.
+            self.sweeps.visit(line)?;
             return Ok(true);
         }
         Ok(top && (is_four(line) || analysis(line, &self.cells).is_some()))
@@ -218,19 +206,22 @@ pub(super) fn batch_analyses(
     };
     let mut common = Vec::new();
     let mut selected = Vec::new();
-    let mut opening = None;
+    let mut openings = Vec::new();
+    let mut spans = BTreeMap::new();
     let mut carrier = None;
     for (i, line) in lines.iter().enumerate() {
-        let inside = scope.sweep.is_some();
+        let before = scope.sweeps.depth();
         let card = scope.take_analysis(line)?;
         common.push(!card);
         if !card {
             continue;
         }
-        if !inside && scope.sweep.is_some() {
-            opening = Some(i);
-        } else if inside && scope.sweep.is_none() {
-            opening = None;
+        if before < scope.sweeps.depth() {
+            openings.push(i);
+        } else if before > scope.sweeps.depth() {
+            let open = openings.pop().ok_or("unmatched sweep brace")?;
+            spans.insert(open, open..i);
+            spans.insert(i, open..i);
         } else if let Some(kind) = analysis(line, &scope.cells) {
             let Directive::Execute(run) = Directive::parse(kind) else {
                 return Err(format!(
@@ -245,34 +236,36 @@ pub(super) fn batch_analyses(
             let dependency = matches!(kind, "pnoise" | "hbnoise" | "hbxf")
                 .then_some(carrier)
                 .flatten();
-            selected.push((i, opening, kind, run, dependency));
+            selected.push((i, kind, run, dependency));
         }
     }
-    if let Some((open, _)) = scope.sweep {
-        return Err(format!("{open}: missing closing brace for sweep").into());
-    }
+    scope.sweeps.finish()?;
     // A Fourier request inherits the preceding transient and its sweep,
     // or the first transient if the request precedes all of them.
     let mut transient = selected
         .iter()
-        .find_map(|&(i, sweep, _, run, _)| (run == Analysis::Tran).then_some((i, sweep)));
-    for (i, opening, kind, run, dependency) in &mut selected {
+        .find_map(|&(i, _, run, _)| (run == Analysis::Tran).then_some(i));
+    for (i, kind, run, dependency) in &mut selected {
         if *run == Analysis::Tran {
-            transient = Some((*i, *opening));
+            transient = Some(*i);
         } else if *run == Analysis::Four {
-            let (tran, sweep) = transient
+            let tran = transient
                 .ok_or_else(|| format!("{}: .four requires a .tran analysis", lines[*i].origin))?;
-            *opening = sweep;
             *kind = "tran";
             *dependency = Some(tran);
         }
     }
     let count = selected.len();
-    Ok(selected.into_iter().enumerate().map(
-        move |(ordinal, (i, opening, kind, run, dependency))| {
-            let closing = opening.and_then(|open| {
-                (open + 1..lines.len()).find(|&j| !lines[j].spice && lines[j].text == "}")
-            });
+    Ok(selected
+        .into_iter()
+        .enumerate()
+        .map(move |(ordinal, (i, kind, run, dependency))| {
+            // Keep both braces of every ancestor, excluding sibling sweeps.
+            let owner = if run == Analysis::Four {
+                dependency.unwrap_or(i)
+            } else {
+                i
+            };
             let selected = lines
                 .iter()
                 .enumerate()
@@ -280,8 +273,7 @@ pub(super) fn batch_analyses(
                     common[*j]
                         || Some(*j) == dependency
                         || *j == i
-                        || Some(*j) == opening
-                        || Some(*j) == closing
+                        || spans.get(j).is_some_and(|span| span.contains(&owner))
                 })
                 .map(|(_, l)| l.clone())
                 .collect();
@@ -295,8 +287,7 @@ pub(super) fn batch_analyses(
                 &lines[i].origin,
                 selected,
             )
-        },
-    ))
+        }))
 }
 
 pub(super) fn epochs(
@@ -348,7 +339,7 @@ pub(super) fn epochs(
             }
             if group.is_some() {
                 step.changes.push(chunk);
-            } else if steps.is_empty() || scope.sweep.is_some() {
+            } else if steps.is_empty() || scope.sweeps.depth() != 0 {
                 if !scope.depth.is_top() {
                     chunk.section = None;
                 }
@@ -434,9 +425,7 @@ pub(super) fn epochs(
     if let Some(open) = group {
         return Err(format!("{open}: unclosed Spectre altergroup").into());
     }
-    if let Some((open, _)) = scope.sweep {
-        return Err(format!("{open}: missing closing brace for sweep").into());
-    }
+    scope.sweeps.finish()?;
     steps.push(step);
     // Explicit sensitivity cards own their epochs, even with a probe
     // override. Otherwise follow the analysis selected by the CLI.

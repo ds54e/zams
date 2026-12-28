@@ -595,7 +595,12 @@ pub(super) fn run(
     let dc_curves = rebuilt_dc
         .then(|| plan.template.scalar_points())
         .transpose()?;
-    let (outer, inner) = worker_counts(dc_curves.as_ref().map_or(count, Vec::len), budget);
+    let serial = matches!(command, "dc" | "op") && plan.template.serial_sweep();
+    let (outer, inner) = if serial {
+        (1, budget)
+    } else {
+        worker_counts(dc_curves.as_ref().map_or(count, Vec::len), budget)
+    };
     if flags.contains_key("--parallel-dc") {
         writeln!(
             io::stderr(),
@@ -730,7 +735,7 @@ pub(super) fn run(
                 Ok(rows.flush()?)
             } else {
                 if command == "dc" && points.is_some() {
-                    if let Some(curve) = plan.template.parameter_curve(i)? {
+                    if let Some(curve) = plan.template.parameter_curve(i, false)? {
                         return curve.table(deck, flags, &mut table, inner, &axes, |j| {
                             let point = plan.point(j, cache)?;
                             check_paths(&point)?;
@@ -761,6 +766,12 @@ pub(super) fn run(
                             let run = curves.partition_point(|&start| start < range.start);
                             raw_curve = Some((axis, run));
                         }
+                    }
+                }
+                if serial && dc_curves.is_none() {
+                    carry = plan.template.continue_sweep(i)?;
+                    if carry || history.is_some() {
+                        table.dc_continuation = Some(history.take().unwrap_or_default());
                     }
                 }
                 if let Some((axis, run)) = raw_curve {

@@ -6,7 +6,7 @@ mod sampling;
 pub(super) mod scalar;
 pub(super) mod summary;
 use super::*;
-use scalar::ScalarRequest;
+use scalar::{mc_range, ScalarRequest};
 use zams_cli::mfmc_driver::{
     CompletedSample, Fidelity, MfmcCircuitDriver, MfmcOutcome, BUDGET_FLAG,
 };
@@ -17,13 +17,46 @@ use std::sync::{Mutex, OnceLock};
 use std::{fs::File, io::BufWriter, path::PathBuf};
 
 pub(super) fn check_budget(flags: &Flags, corners: usize) -> Result<()> {
+    if flags.contains_key("--firstrun")
+        && (flags.contains_key("--method")
+            || flags.contains_key(BUDGET_FLAG)
+            || flags.get("--analysis").is_some_and(|s| s == "cosim"))
+    {
+        return Err("--firstrun requires ordinary scalar Monte Carlo".into());
+    }
     if let Some(method) = sampling::Method::parse(flags).map_err(crate::usage_error)? {
         return crate::limits::trials(corners, method.runs).map_err(crate::usage_error);
     }
     if let Some(method) = flags.get("--method") {
         return high_sigma::validate(method, flags, corners).map_err(crate::usage_error);
     }
-    crate::limits::trials(corners, count(flags, "--runs")?)
+    let range = mc_range(flags)?;
+    crate::limits::trials(corners, range.end - range.start)
+}
+
+// Only ordinary scalar DC trials replay Spectre curves. Explicit restart=no
+// on an arbitrary parameter block would require a separate replay policy.
+pub(super) fn check_sweeps(cards: &crate::cards::Cards, flags: &Flags) -> Result<()> {
+    let replay =
+        cards.scalar_dc && !flags.contains_key("--method") && !flags.contains_key(BUDGET_FLAG);
+    for rows in cards.spectre.iter().filter_map(|t| t.rows.as_ref()) {
+        let axis = rows.innermost();
+        if axis.restart_no && !(replay && axis.dc_operating_points) {
+            return Err(format!(
+                "{}: MC restart=no requires ordinary --analysis dc with a replayable innermost DC source sweep",
+                axis.origin
+            )
+            .into());
+        }
+        if axis.dc_parameter && cards.scalar_dc && !replay {
+            return Err(format!(
+                "{}: an inline dc param= curve requires ordinary scalar Monte Carlo",
+                axis.origin
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn min_yield(flags: &Flags) -> Result<Option<f64>> {
@@ -56,6 +89,7 @@ pub(super) struct Spool {
 
 #[derive(Default)]
 struct Batches {
+    run_offset: u64,
     paths: Vec<PathBuf>,
     bound: bool,
     binding_error: bool,
@@ -93,7 +127,7 @@ impl Batches {
                 rows: std::slice::from_ref(row),
             })
             .collect();
-        file.publish(|path| raw::mc_multi_plot(path, &trials))
+        file.publish(|path| raw::mc_multi_plot_from(path, &trials, self.run_offset))
     }
 }
 
@@ -141,6 +175,7 @@ struct Writer<'a> {
     positions: Option<Vec<usize>>,
     counters: Option<PhaseCounters>,
     first_trial: usize,
+    run_offset: u64,
     trial_prefix: Option<String>,
     report: Report,
     failures: u64,
@@ -154,6 +189,14 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
+    // Checks index this report's rows, even if the absolute run exceeds usize.
+    fn trial_point(&self, run: u64) -> std::result::Result<usize, String> {
+        run.checked_sub(self.run_offset)
+            .and_then(|local| usize::try_from(local).ok())
+            .and_then(|local| self.first_trial.checked_add(local))
+            .ok_or_else(|| "MC trial index overflow".into())
+    }
+
     // A conditional .meas card can disappear on a draw. Leave its cell
     // unresolved without shifting any later values into the wrong spec.
     fn trial_columns(&mut self, run: u64, labels: &[String]) -> std::result::Result<(), String> {
@@ -302,7 +345,7 @@ impl Writer<'_> {
                 "measure",
                 crate::Exit::Inconclusive,
             );
-            check.point = Some(self.first_trial + run as usize);
+            check.point = Some(self.trial_point(run)?);
             crate::outcome::check(check);
             "unresolved"
         } else {
@@ -400,7 +443,7 @@ impl Spool {
     fn batches(
         &self,
         point: usize,
-        runs: u64,
+        range: std::ops::Range<u64>,
         table: &mut Table,
         metrics: &mut Vec<String>,
         resample: bool,
@@ -416,6 +459,11 @@ impl Spool {
             .collect::<Result<Vec<_>>>()?;
         let metrics = metrics.as_slice();
         let mut samples: Option<summary::Samples> = None;
+        let runs = range.end - range.start;
+        let first_trial = table
+            .run
+            .checked_mul(usize::try_from(runs)?)
+            .ok_or("MC trial index overflow")?;
         let batches = trial_batches(runs, self.workers, |trials| {
             let path = self.directory.0.join(format!("{point}-{}", trials.start));
             let file = |p| {
@@ -431,7 +479,8 @@ impl Spool {
                 metrics,
                 positions: None,
                 counters: table.counters.as_ref().map(|_| PhaseCounters::default()),
-                first_trial: table.run * runs as usize,
+                first_trial,
+                run_offset: range.start,
                 trial_prefix: None,
                 first: true,
                 failures: 0,
@@ -449,7 +498,12 @@ impl Spool {
                 binding_error: false,
                 diagnostics: file(path.with_extension("err"))?,
             };
-            solve(trials, &mut writer)?;
+            // Partition locally, then use the absolute index for every draw,
+            // circuit rebuild, noise seed and output row in the worker.
+            solve(
+                range.start + trials.start..range.start + trials.end,
+                &mut writer,
+            )?;
             let samples = match writer.report {
                 Report::Rows(mut rows) => {
                     rows.flush().map_err(|e| e.to_string())?;
@@ -468,7 +522,10 @@ impl Spool {
                 writer.samples,
             ))
         })?;
-        let mut result = Batches::default();
+        let mut result = Batches {
+            run_offset: range.start,
+            ..Default::default()
+        };
         let mut failed = 0;
         for (path, counters, failures, batch, bound, binding_error, raw) in batches {
             failed += failures;
@@ -565,7 +622,7 @@ pub(super) fn schema_deck(
         return plan.nominal_point(point, cache);
     }
     plan.nominal_point(point, cache).or_else(|nominal_error| {
-        (0..count(flags, "--runs")?)
+        mc_schema_runs(flags)?
             .find_map(|run| plan.point_for_run(point, run, cache).ok())
             .ok_or(nominal_error)
     })
@@ -871,17 +928,16 @@ pub(super) fn run(
         if !deck.has_dc_source(name)? {
             return Err(format!("MC --source: unknown independent source '{name}'").into());
         }
-        let swept = plan
+        if let Some(rows) = plan
             .template
             .spectre_at(point)?
             .and_then(|t| t.rows.as_ref())
-            .and_then(|rows| rows.dc_source.as_deref());
-        if swept
-            .map(|axis| deck.element_name(axis))
-            .transpose()?
-            .is_some_and(|axis| name.eq_ignore_ascii_case(axis))
         {
-            return Err(format!("MC --source {name} is also the .dc sweep axis").into());
+            for axis in rows.axes().filter_map(|r| r.dc_source.as_deref()) {
+                if name.eq_ignore_ascii_case(deck.element_name(axis)?) {
+                    return Err(format!("MC --source {name} is also the .dc sweep axis").into());
+                }
+            }
         }
     }
     if let Some(method) = sampling::Method::parse(flags)? {
@@ -901,7 +957,7 @@ pub(super) fn run(
         .as_ref()
         .map(|(name, _, _)| name.as_str());
     let axes = plan.template.scalar_axes();
-    let runs = count(flags, "--runs")?;
+    let runs = mc_range(flags)?;
     let mut columns = vec!["run".into()];
     if source.is_some() {
         columns.push("source_value".into());
@@ -951,6 +1007,10 @@ pub(super) fn run(
         analysis == "op"
             || (analysis == "dc"
                 && request.dc_row.is_none()
+                && !matches!(
+                    request.rebuilt,
+                    Some((_, scalar::RebuiltCurve::Parameter(_)))
+                )
                 && d.dc.is_none()
                 && d.dc_list.is_none()
                 && d.dc2.is_none())
@@ -984,7 +1044,7 @@ pub(super) fn run(
             let mut reusable = None;
             for i in trials {
                 let draw = sampled(i);
-                let scope = crate::soa::Scope::Trial(batch.first_trial + i as usize);
+                let scope = crate::soa::Scope::Trial(batch.trial_point(i)?);
                 let mut build = || -> Result<_> {
                     if fixed {
                         crate::soa::check_assertions(&deck, scope)?;
@@ -1344,7 +1404,11 @@ R1 out 0 1k
 
         const N: u64 = 65_536;
         for rho in [-0.8, 0.0, 0.8] {
-            let sample = |reversed, workers| -> Result<Vec<[u64; 4]>> {
+            let sample = |reversed, workers, seed, firstrun: u64, runs: u64| -> Result<_> {
+                let range = mc_range(&Flags::from([
+                    ("--firstrun".into(), firstrun.to_string()),
+                    ("--runs".into(), runs.to_string()),
+                ]))?;
                 let p = "vary p dist=gauss std=1";
                 let q = "vary q dist=lnorm std=.5";
                 let block = if reversed {
@@ -1376,28 +1440,38 @@ R1 out 0 1k
                     ("q", Some(("b", 1.)), device, 1.),
                 ];
                 let order = if reversed { [3, 2, 1, 0] } else { [0, 1, 2, 3] };
-                let batches = trial_batches(N, workers, |runs| {
-                    runs.map(|run| {
-                        let trial = Trial::new(stats, Variation::All);
-                        let seed = DrawKey::new(42, run);
-                        let mut bits = [0; 4];
-                        for i in order {
-                            let (name, path, law, nominal) = coordinates[i];
-                            bits[i] = trial
-                                .draw(name, path, law, nominal, seed, &mut |s| Ok(s.parse()?))
-                                .map_err(|e| e.to_string())?
-                                .to_bits();
-                        }
-                        Ok(bits)
-                    })
-                    .collect::<std::result::Result<Vec<_>, _>>()
+                let batches = trial_batches(runs, workers, |indices| {
+                    indices
+                        .map(|local_index| {
+                            let trial = Trial::new(stats, Variation::All);
+                            let key = DrawKey::new(seed, range.start + local_index);
+                            let mut bits = [0; 4];
+                            for i in order {
+                                let (name, path, law, nominal) = coordinates[i];
+                                bits[i] = trial
+                                    .draw(name, path, law, nominal, key, &mut |s| Ok(s.parse()?))
+                                    .map_err(|e| e.to_string())?
+                                    .to_bits();
+                            }
+                            Ok(bits)
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()
                 })?;
-                Ok(batches.into_iter().flatten().collect())
+                Ok(batches.into_iter().flatten().collect::<Vec<_>>())
             };
-            let reference = sample(false, 1)?;
+            let reference = sample(false, 1, 42, 1, N)?;
             assert_eq!(reference.len(), N as usize);
+            for workers in [1, 4, 8] {
+                let full = sample(false, workers, 42, 1, 200)?;
+                assert_eq!(full, reference[..200]);
+                for start in [0, 50, 100, 150] {
+                    let chunk = sample(false, workers, 42, start as u64 + 1, 50)?;
+                    assert_eq!(chunk, full[start..start + 50]);
+                }
+            }
+            assert_ne!(sample(false, 1, 43, 1, 200)?, reference[..200]);
             for (reversed, workers) in [(false, 20), (true, 1), (true, 20)] {
-                let replay = sample(reversed, workers)?;
+                let replay = sample(reversed, workers, 42, 1, N)?;
                 assert_eq!(reference.len(), replay.len());
                 for (run, (a, b)) in reference.iter().zip(replay).enumerate() {
                     assert_eq!(

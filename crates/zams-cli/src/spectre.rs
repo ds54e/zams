@@ -1528,7 +1528,7 @@ impl Template {
         });
         template.mismatch = mismatch;
         template.epoch = epoch;
-        template.has_dc_sweep |= rows.as_ref().is_some_and(|r| r.dc_parameter);
+        template.has_dc_sweep |= rows.as_ref().is_some_and(|r| r.innermost().dc_parameter);
         template.rows = rows;
         cards.spectre.push(template);
         Ok(())
