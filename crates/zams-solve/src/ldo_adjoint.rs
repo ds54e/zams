@@ -946,18 +946,33 @@ Rgate gate 0 {rg:e}
             c.dc_transfer_function(&port, "vin", backend)?.gain,
             c.dc_transfer_function(&port, "iload", backend)?.gain,
         ];
-        let c = design(p, true, "Istep out 0 PWL(0 0 10n 0 15n 2m)")?;
+        // The series RC draws no DC current. Keep its nominal stamp in the
+        // AC solves so rebiasing and refactoring it cannot bury the small
+        // low-frequency PSRR difference in roundoff.
+        let mut ac = p;
+        ac[6] = DESIGN[6].1; // Resr
+        ac[7] = DESIGN[7].1; // Cout
+        let c = design(ac, true, "")?;
         let out = c.node("out").unwrap();
         let response =
-            |source| c.map_ac_frequencies(&GRID, Some(source), 1, backend, |a| a.x[out.0].abs());
+            |source| c.map_ac_frequencies(&GRID, Some(source), 1, backend, |a| a.x[out.0]);
         let mut worst = f64::INFINITY;
         let mut peak: f64 = 0.;
-        for (h, z) in response("vin")?.into_iter().zip(response("iload")?) {
-            let psrr = -20. * h.log10();
+        let pairs = response("vin")?.into_iter().zip(response("iload")?);
+        for (f, (h, v)) in GRID.into_iter().zip(pairs) {
+            // Iload is a unit sink, so v = -Zout. Adding a shunt ΔY
+            // divides both transfers by 1 + Zout ΔY exactly.
+            let one = Z::new(1., 0.);
+            let y = |r, c| one / Z::new(r, -1. / (TAU * f * c));
+            let divisor = (one - v * (y(p[6], p[7]) - y(ac[6], ac[7]))).abs();
+            let psrr = -20. * (h.abs() / divisor).log10();
+            let z = v.abs() / divisor;
             values.extend([psrr, z]);
             worst = worst.min(psrr);
             peak = peak.max(z);
         }
+        let c = design(p, true, "Istep out 0 PWL(0 0 10n 0 15n 2m)")?;
+        let out = c.node("out").unwrap();
         let config = Config {
             method: Method::BackwardEuler,
             adaptive: false,

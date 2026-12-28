@@ -453,6 +453,8 @@ D1 out 0 dm
                 let mut cfg = deck.transient_config()?;
                 cfg.osdi_workers = threads;
                 cfg.observe_trajectory_hash = false;
+                // Include a sub-picosecond step independently of adaptive cutbacks.
+                cfg.initial_step = 1e-13;
                 Simulator::new(c.clone(), cfg, vec![], true)
             };
             let full = checkpointed_transient_sensitivity(

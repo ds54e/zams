@@ -747,7 +747,7 @@ impl<'a> Partials<'a> {
         let m = &self.intrinsic;
         let t = self.thermal;
         let s = polarity(m);
-        let (d, _, u, _) = m.op_bias(x);
+        let (d, _, u, vds) = m.op_bias(x);
         let source = 2 - d;
         let (ds, bs) = t.threshold(m, s * (x[3] - x[source]));
         let (dd, bd) = t.threshold(m, s * (x[3] - x[d]));
@@ -760,19 +760,20 @@ impl<'a> Partials<'a> {
         // Ward-Dutton charge uses both endpoint overdrives. A virtual shift
         // of each endpoint by sign*dVon/(1+body) generates exactly its change
         // of overdrive. With no body effect use a common gate shift instead.
+        let vs = ds / (1. + bs);
+        let vd = dd / (1. + bd);
         for (i, (_, wq)) in weights.into_iter().enumerate() {
             let dq = if m.gamma == 0. {
                 -s * t.dvth * stamp.jq[4 * i + 1]
             } else {
-                s * (ds / (1. + bs) * stamp.jq[4 * i + source]
-                    + dd / (1. + bd) * stamp.jq[4 * i + d])
+                s * (vs * stamp.jq[4 * i + source] + vd * stamp.jq[4 * i + d])
             };
             result[TEMP] += wq * dq;
         }
-        // Explicit phi dependence of the integrated gate/bulk depletion ramp.
-        let dep = if m.gamma == 0. {
-            s * (x[1] - x[3]) - m.vth
+        let (dep, reference) = if m.gamma == 0. {
+            (s * (x[1] - x[3]) - m.vth, 0.)
         } else {
+            const WIDTH: f64 = 0.025;
             let b = s * (x[3] - x[d]);
             let root = m.phi.sqrt();
             let body = if b <= 0. {
@@ -781,12 +782,17 @@ impl<'a> Partials<'a> {
                 (root - 0.5 * b / root).max(0.)
             };
             let v = s * (x[1] - x[d]) - (m.vth + m.gamma * (body - root));
-            0.5 * (u + v + (u - v).hypot(0.025) - 0.025)
+            let dep = 0.5 * (u + v + (u - v).hypot(WIDTH) - WIDTH);
+            // Undo the virtual shifts of the zero-body-effect reference in
+            // gate_charge. At fixed terminals its derivative is just -dVth/dT.
+            let wd = 0.5 * (1. - vds / vds.hypot(WIDTH));
+            (dep, vs + wd * (vd - vs) - t.dvth)
         };
+        // Explicit phi dependence of the integrated gate/bulk depletion ramp.
         let depth = (-dep / m.phi).clamp(0., 1.);
         let phi_partial = 0.5 * depth * depth - (2. * depth).min(1.).powi(2) / 6.;
         let charge = s * m.cox * m.w * m.l * m.multiplier;
-        result[TEMP] += (weights[1].1 - weights[3].1) * charge * phi_partial * t.dphi;
+        result[TEMP] += (weights[1].1 - weights[3].1) * charge * (phi_partial * t.dphi + reference);
 
         // Junction current is Is*f(v/T), charge is Cj*Pb*g(v/Pb).
         evaluate(&self.junction, x, stamp);
