@@ -290,6 +290,7 @@ fn capacitive_switch_node_cycle_work() {
             (Method::TrBdf2, false),
             (Method::BackwardEuler, false),
             (Method::TrBdf2, true),
+            (Method::BackwardEuler, true),
         ] {
             let high = if split {
                 "S1 in tap ck 0 sm\nRsw tap sw 0.02\n.model sm sw(ron=0.03 roff=1meg vt=0.5 vh=0)"
@@ -348,6 +349,51 @@ fn capacitive_switch_node_cycle_work() {
             };
             assert_eq!(solve(1), solve(4), "{method:?} {deck}");
         }
+    }
+}
+
+#[test]
+fn switch_energy_after_a_short_gate_corner() {
+    // The ramp ends 10 ps after turn-on, well inside the 100 ps RC pulse.
+    // The first full step follows the corner, possibly in the next period.
+    let deck = "Vin in 0 1
+                Vck ck 0 pulse(0 1 130n 20p 20p 4.99998u 10u)
+                S1 in x ck 0 sm
+                .model sm sw(ron=1 roff=1e12 vt=0.5 vh=0)
+                C1 x 0 100p
+                R1 x 0 1k";
+    for start in [0., 130.03e-9] {
+        let cfg = Config {
+            method: Method::BackwardEuler,
+            rtol: 5e-7,
+            ..config(500)
+        };
+        let mut sim = Simulator::new(parse_netlist(deck).unwrap(), cfg, vec![], true).unwrap();
+        sim.advance(start).unwrap();
+        let orbit = PeriodicOrbit::shoot_events(&sim, shot(), None).unwrap();
+        let (a, b) = orbit.power_breakdown_with_config(&sim.config).unwrap();
+        // Integrate (1 - v + v exp(-t/tau))² / Ron over the on interval.
+        // Both half-cycles last at least 50 time constants.
+        let v = 1000. / 1001.;
+        let tau = v * 100e-12;
+        let loss = (1. - v) * (1. - v) * T / 2. + tau * (2. * (1. - v) * v + 0.5 * v * v);
+        let [coarse, fine] = [a, b].map(|energy| {
+            let sw = energy.rows.iter().find(|r| r.instance == "s1").unwrap();
+            (sw.total_j / loss - 1.).abs()
+        });
+        assert!(
+            coarse < 1e-3 && fine < 0.75 * coarse,
+            "{start:e} {coarse:e} {fine:e}"
+        );
+
+        // A caller's minimum step can prevent the required refinement.
+        let mut limited = sim.config.clone();
+        limited.min_step = 1e-12;
+        let err = orbit.coarse.cycle_energy_with_config(&limited).unwrap_err();
+        assert!(
+            err.to_string().contains("LTE tolerance at minimum"),
+            "{err}"
+        );
     }
 }
 

@@ -169,7 +169,7 @@ impl PeriodicOrbit {
     // Refine each forced mesh independently, keeping its method, step ceiling,
     // strobe and switch path. Changing the pulse also changes the volt-seconds
     // seen by the filter, so the refined cycle must satisfy periodic closure.
-    fn energy_mesh(&self) -> Result<Option<CellTape>> {
+    fn energy_mesh(&self, config: Option<&Config>, rtol_scale: f64) -> Result<Option<CellTape>> {
         let mut steps = self.tape.dense_steps();
         let Some((c, first)) = steps.next() else {
             return Ok(None);
@@ -187,13 +187,40 @@ impl PeriodicOrbit {
         {
             return Ok(None);
         }
+        // A switch can return to its initial state in a different allocation.
+        let switched = |a: &Circuit, b: &Circuit| {
+            !Arc::ptr_eq(&a.switches, &b.switches)
+                && a.switches
+                    .iter()
+                    .zip(b.switches.iter())
+                    .any(|(x, y)| x.on != y.on)
+        };
+        // Find the ceiling before testing short steps cut by gate corners.
         let mut h = first.end - first.start;
-        let mut refine = false;
-        let mut previous = c;
+        let mut last = c;
+        let mut last_edge = None;
         for (segment, step) in steps {
             h = h.max(step.end - step.start);
-            if !refine && !Arc::ptr_eq(&previous.switches, &segment.switches) {
-                refine = unresolved_charge(segment, &step)?;
+            if switched(last, segment) {
+                last_edge = Some(step.start);
+            }
+            last = segment;
+        }
+        let Some(mut edge) = last_edge else {
+            return Ok(None);
+        };
+        // Continue the final edge's window into the next period. Comparing
+        // the final and initial states also catches a switch at the strobe.
+        edge -= self.period;
+        let mut previous = last;
+        let mut refine = false;
+        for (segment, step) in self.tape.dense_steps() {
+            if switched(previous, segment) {
+                edge = step.start;
+            }
+            if step.start - edge <= h && unresolved_charge(segment, &step)? {
+                refine = true;
+                break;
             }
             previous = segment;
         }
@@ -201,20 +228,34 @@ impl PeriodicOrbit {
             return Ok(None);
         }
 
+        // The tape retains the solver settings applied to the circuit after
+        // stepping. Gmin and Newton limits live in the cloned circuit core.
+        let base = config.cloned().unwrap_or_else(|| Config {
+            osdi_workers: last.workspace.lock().unwrap().workers,
+            spd_ldlt: last.spd_ldlt,
+            sparse_lu_mode: last.sparse_lu_mode,
+            ordering_policy: last.ordering_policy,
+            chord_depth: last.chord_depth,
+            condense: last.condense,
+            reduced_newton: last.reduced_newton,
+            ..Default::default()
+        });
         let config = Config {
             method: first.method,
             initial_step: h,
             max_step: h,
-            osdi_workers: c.workspace.lock().unwrap().workers,
+            adaptive: true,
+            flight_record_path: None,
             // First-order pulse area error scales with the square root
             // of the local error budget for backward Euler.
-            rtol: LIMIT * LIMIT,
-            ..Config::default()
+            rtol: base.rtol.min(LIMIT * LIMIT) * rtol_scale,
+            ..base
         };
-        let mut sim = Simulator::new(c.clone(), config, vec![], false)?;
+        let mut sim = Simulator::new(c.worker_clone()?, config, vec![], false)?;
         // A cold start resets switch states. Restore the strobe configuration
         // in a private workspace before taking the replay snapshot.
         sim.circuit = c.worker_clone()?;
+        sim.circuit.set_osdi_workers(sim.config.osdi_workers);
         sim.time = first.start;
         sim.x = first.first;
         sim.event_shooting = true;
@@ -265,7 +306,19 @@ impl PeriodicOrbit {
 
     /// Integrate one orbit, including independent sources, without rescaling.
     /// Refine unresolved switch charge on a private copy of a forced orbit.
+    /// Use [Self::cycle_energy_with_config] for settings absent from the tape.
     pub fn cycle_energy(&self) -> Result<CycleEnergy> {
+        self.integrate_energy(None, 1.)
+    }
+
+    /// Retain the simulator's backend, minimum step and other controls during
+    /// adaptive replay. Use the recorded method and ceiling, cap the relative
+    /// tolerance and suppress flight recording.
+    pub fn cycle_energy_with_config(&self, config: &Config) -> Result<CycleEnergy> {
+        self.integrate_energy(Some(config), 1.)
+    }
+
+    fn integrate_energy(&self, config: Option<&Config>, rtol_scale: f64) -> Result<CycleEnergy> {
         if !self.period.is_finite() || self.period <= 0. {
             return Err(error("cycle energy requires a finite positive period"));
         }
@@ -275,7 +328,7 @@ impl PeriodicOrbit {
         let mut previous = None;
         let mut polys = Vec::new();
         let mut interpolated = Vec::new();
-        let mesh = self.energy_mesh()?;
+        let mesh = self.energy_mesh(config, rtol_scale)?;
         for (c, s) in mesh.as_ref().unwrap_or(&self.tape).dense_steps() {
             if !s.start.is_finite()
                 || !s.end.is_finite()
@@ -363,9 +416,23 @@ impl PeriodicOrbit {
 impl EventOrbit {
     /// Require both balances and every flow, charge and total to agree
     /// within 0.1% of the row scale, with a near-zero absolute floor.
+    /// Use [Self::power_breakdown_with_config] for settings absent from the tape.
     pub fn power_breakdown(&self) -> Result<(CycleEnergy, CycleEnergy)> {
-        let a = self.coarse.cycle_energy()?;
-        let b = self.refined.cycle_energy()?;
+        self.compare_energy(None)
+    }
+
+    /// Use the originating simulator's controls for both adaptive replays.
+    pub fn power_breakdown_with_config(
+        &self,
+        config: &Config,
+    ) -> Result<(CycleEnergy, CycleEnergy)> {
+        self.compare_energy(Some(config))
+    }
+
+    fn compare_energy(&self, config: Option<&Config>) -> Result<(CycleEnergy, CycleEnergy)> {
+        let a = self.coarse.integrate_energy(config, 1.)?;
+        // Halve the first-order error budget even on tolerance-limited steps.
+        let b = self.refined.integrate_energy(config, 0.25)?;
         if a.rows.len() != b.rows.len() {
             return Err(error("power row count changed"));
         }
