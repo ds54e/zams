@@ -2078,6 +2078,33 @@ impl TrialFailure {
         }
     }
 
+    // factored_stage also reports assembly, structural and device errors.
+    // A shorter interval can change convergence and the numerical pivots
+    // of G + kC. Never step around an invalid stamp at the probe time.
+    fn retryable_probe(&self) -> bool {
+        let (Some(_), crate::api::AmsError::ProtocolViolation(msg)) =
+            (self.newton_time, &self.cause)
+        else {
+            return false;
+        };
+        if self
+            .evidence
+            .as_ref()
+            .is_some_and(|e| !e.residual.peak().is_finite() || !e.oscillation.peak().is_finite())
+        {
+            return false;
+        }
+        matches!(
+            msg.as_str(),
+            "Newton iteration limit"
+                | "ill-conditioned dense matrix"
+                | "singular dense matrix pivot"
+                | "singular numeric block"
+        ) || msg.starts_with("singular sparse pivot")
+            || msg.starts_with("singular matrix block")
+            || msg.starts_with("singular or inaccurate linear solve")
+    }
+
     #[cold]
     fn record(&self, history: &mut crate::FailureHistory, h: f64) {
         if let Some(t) = self.newton_time {
@@ -3832,9 +3859,9 @@ impl Simulator {
                 *b += -f;
             }
             correct_midpoint(history);
-            let half = trap(end, k, &mid, history)?;
+            let half = trap(end, k, &mid, history);
             c.recycle_solution(mid);
-            let last = c.refined_flow(end, half, &mut scratch.residual)?;
+            let last = c.refined_flow(end, half?, &mut scratch.residual)?;
             let flow = &scratch.residual.r;
             let confirmed = |i: usize| {
                 if let Some(tol) = diffusion_turn(i) {
@@ -3888,13 +3915,14 @@ impl Simulator {
             c.recycle_solution(last);
             Ok(if reject { Ringing::Retry } else { verdict })
         };
-        let verdict = refine();
-        // A confirmed rejection goes straight to restore_rejected_trial,
-        // which restores the accepted image before the next evaluation.
-        if !matches!(verdict, Ok(Ringing::Retry)) {
+        // Only a surviving full step needs its endpoint image. Both a
+        // failed probe and a confirmed rejection roll back to the accepted
+        // image in the retry loop or on exit from step_with_break.
+        let verdict = refine()?;
+        if verdict != Ringing::Retry {
             c.native_restore(&scratch.endpoint.native)?;
         }
-        verdict
+        Ok(verdict)
     }
     // On the second trap step the endpoint flows already satisfy the trap
     // equation, and one history item is too few for the charge history stencil.
@@ -7749,21 +7777,24 @@ impl Simulator {
                 match self.ringing(end, step_method, &last, ring_err, direct, scratch) {
                     Ok(verdict) => verdict,
                     Err(e) => {
+                        // Discard the probe's factors and limiter deltas even
+                        // when the caller resumes after a terminal failure.
+                        self.circuit.reset_trial_caches(true);
+                        drop(fallbacks);
+                        scratch.recycle_trial(&self.circuit, &self.config, stage, last);
                         e.record(&mut self.stats.failures, h);
                         let Some(shorter) =
-                            cutback().filter(|_| e.newton_time.is_some() && can_retry(&e))
+                            cutback().filter(|_| can_retry(&e) && e.retryable_probe())
                         else {
                             return Err(self
                                 .stats
                                 .failures
                                 .attach(&self.circuit, e.diagnose(&self.circuit)));
                         };
-                        self.circuit.reset_trial_caches(true);
                         reject_newton(&mut self.stats);
                         self.stats.rejected += 1;
                         end = shorter;
                         bracket = None;
-                        scratch.recycle_trial(&self.circuit, &self.config, stage, last);
                         continue;
                     }
                 }
@@ -8579,6 +8610,9 @@ mod step_ladder;
 #[cfg(test)]
 #[path = "integrate_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod ringing_retry_tests;
 
 #[cfg(test)]
 mod ringing_tests {
