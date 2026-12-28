@@ -1383,12 +1383,23 @@ impl Engine {
     }
 
     /// Numeric and string fields retain no relative order. The last string
-    /// version takes precedence, even when malformed (the BSIM3 default is 3.3).
+    /// version takes precedence. Discovery defaults to 3.3 for malformed
+    /// releases, but binding rejects them before looking up providers.
     pub fn for_card_with_strings(
         kind: &str,
         params: &[(String, f64)],
         strings: &[(String, String)],
     ) -> Option<Self> {
+        Self::try_for_card_with_strings(kind, params, strings).unwrap_or(Some(Self::Bsim3))
+    }
+
+    /// Reject malformed BSIM3 versions retained as strings by the parser.
+    /// Bare malformed releases are already rejected during parsing.
+    pub fn try_for_card_with_strings(
+        kind: &str,
+        params: &[(String, f64)],
+        strings: &[(String, String)],
+    ) -> Result<Option<Self>> {
         fn last<'a, T>(fields: &'a [(String, T)], key: &str) -> Option<&'a T> {
             fields
                 .iter()
@@ -1397,28 +1408,37 @@ impl Engine {
                 .map(|(_, value)| value)
         }
 
-        match kind {
-            "nmos" | "pmos" => match *last(params, "level")? {
-                8. | 49. | 53. => {
+        fn dotted_release(text: &str) -> bool {
+            text.matches('.').count() == 2
+                && text
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        }
+
+        Ok(match kind {
+            "nmos" | "pmos" => match last(params, "level").copied() {
+                Some(8. | 49. | 53.) => {
                     // Real-valued BSIM versions encode 3.2.4 as 3.24.
                     let is_32 = |v: f64| (3.2..3.3).contains(&v);
                     let v32 = if let Some(text) = last(strings, "version") {
                         let v = text.trim();
-                        v.strip_prefix("3.2.").is_some_and(|patch| {
-                            !patch.is_empty() && patch.bytes().all(|b| b.is_ascii_digit())
-                        }) || v.parse().is_ok_and(is_32)
+                        match v.parse::<f64>() {
+                            Ok(number) if number.is_finite() => is_32(number),
+                            _ if dotted_release(v) => v.starts_with("3.2."),
+                            _ => return Err(format!("invalid BSIM3 version {text:?}").into()),
+                        }
                     } else {
                         last(params, "version").copied().is_some_and(is_32)
                     };
                     Some(if v32 { Self::Bsim3v32 } else { Self::Bsim3 })
                 }
-                14. | 54. => Some(Self::Bsim4),
-                72. => Some(Self::BsimCmg),
+                Some(14. | 54.) => Some(Self::Bsim4),
+                Some(72.) => Some(Self::BsimCmg),
                 _ => None,
             },
             "bsim4" => Some(Self::Bsim4),
             _ => Self::ALL.into_iter().find(|engine| engine.provides(kind)),
-        }
+        })
     }
 }
 
