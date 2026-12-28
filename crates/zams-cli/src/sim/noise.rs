@@ -115,7 +115,15 @@ pub(crate) fn reject_unsupported(deck: &zams_solve::SpiceDeck, command: &str) ->
 impl LoadedDeck {
     pub(crate) fn transient_config(&self) -> Result<Config> {
         reject_unsupported(self, "this analysis")?;
-        Ok(self.base.transient_config()?)
+        let config = self.base.transient_config()?;
+        // Check deck controls before simulator startup also solves the DC bias.
+        if config.trtol.is_some_and(|v| !v.is_finite() || v <= 0.)
+            || config.max_step < config.min_step
+            || config.initial_step <= 0.
+        {
+            return Err(crate::outcome::input("invalid step control"));
+        }
+        Ok(config)
     }
 
     pub(crate) fn noise_config(

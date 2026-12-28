@@ -1,4 +1,5 @@
 //! Finite-amplitude, equal-tone intercepts and fixed-wanted blocker sweeps.
+use super::super::hb::driven_error;
 use super::{cubic_slope, summary, Flags, Result, Sweep, Table};
 use crate::{deck::LoadedDeck, devices::Extra, expr::Expr};
 use std::collections::{BTreeMap, BTreeSet};
@@ -104,10 +105,16 @@ impl Sweep<'_> {
         let [p, n] = tone.output;
         let (certificate, raw);
         let hb = if certify {
-            certificate = tone.circuit.certify_qp_im3(self.f1, f2, lattice, (p, n))?;
+            certificate = tone
+                .circuit
+                .certify_qp_im3(self.f1, f2, lattice, (p, n))
+                .map_err(driven_error)?;
             certificate.orbit()
         } else {
-            raw = tone.circuit.harmonic_balance_qp(self.f1, f2, lattice)?;
+            raw = tone
+                .circuit
+                .harmonic_balance_qp(self.f1, f2, lattice)
+                .map_err(driven_error)?;
             &raw
         };
         tone.resistances.check_qp(hb)?;

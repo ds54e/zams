@@ -280,7 +280,12 @@ impl Sweep<'_> {
             let loaded = tone
                 .circuit
                 .harmonic_balance_load_pull(self.f1, (op, on), self.rl, &gamma)
-                .map_err(|e| format!("load-pull at Gamma ({}, {}): {e}", g.re, g.im))?;
+                .map_err(|e| {
+                    crate::outcome::execution(format!(
+                        "load-pull at Gamma ({}, {}): {e}",
+                        g.re, g.im
+                    ))
+                })?;
             tone.resistances.check_hb(&loaded.orbit)?;
             let bins = &loaded.orbit.harmonics;
             let vout = differential(&bins[1], op, on);

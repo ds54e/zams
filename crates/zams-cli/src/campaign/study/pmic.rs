@@ -193,8 +193,8 @@ impl Plan {
         let gains = if let Some(period) = self.period {
             let flags = Flags::new();
             let config = crate::periodic::forced_config(deck, period, &flags)?;
-            let mut sim = r.start(c, config, vec![])?;
-            r.advance(&mut sim, cap.start)?;
+            let mut sim = r.start(c, config, vec![]).map_err(outcome::execution)?;
+            r.advance(&mut sim, cap.start).map_err(outcome::execution)?;
             let drive =
                 crate::periodic::drive("PSRR", deck, &sim.circuit, sim.x.len(), Some(&cap.drives))?;
             let orbit = crate::periodic::shoot_event(&sim, period, &flags, &r)?;
@@ -213,7 +213,9 @@ impl Plan {
             }
             r.check_implicit_dc(&c)?;
             let source = deck.element_name(&cap.drives)?;
-            let xf = c.xf_sweep_with_workers(&cap.grid, pair, workers, &Backend::Auto)?;
+            let xf = c
+                .xf_sweep_with_workers(&cap.grid, pair, workers, &Backend::Auto)
+                .map_err(outcome::execution)?;
             let i = xf
                 .sources
                 .iter()
@@ -236,15 +238,19 @@ impl Plan {
         let (_, stop) = deck.tran.ok_or("PMIC transient requires .tran")?;
         let c = deck.circuit()?;
         let r = deck.resistances(&c)?;
-        let mut sim = crate::sim::start_transient(deck, c, deck.transient_config()?, &r)
-            .map_err(outcome::execution)?;
+        let config = deck.transient_config()?;
+        let start = |c| {
+            outcome::phase(Exit::Exec);
+            crate::sim::start_transient(deck, c, config, &r)
+        };
         if self.kind == "soa" {
             let specs = self
                 .test
                 .capture
                 .iter()
-                .map(|c| crate::soa::stress(deck, &sim.circuit, &c.probe, c.target))
+                .map(|cap| crate::soa::stress(deck, &c, &cap.probe, cap.target))
                 .collect::<Result<Vec<_>>>()?;
+            let mut sim = start(c)?;
             if !r.is_empty() {
                 let initial = sim.snapshot()?;
                 r.advance(&mut sim, stop)?;
@@ -285,23 +291,27 @@ impl Plan {
         }
         let mut cap = &self.test.capture[0];
         let mut recovery = Capture::default();
-        let pair = deck.resolve_pair(&cap.probe, &sim.circuit)?;
-        let current = matches!(self.kind.as_str(), "short_circuit" | "soft_start")
-            .then(|| deck.resolve_pair(&self.current, &sim.circuit))
-            .transpose()?;
+        let pair = deck.resolve_pair(&cap.probe, &c)?;
+        let current = || deck.resolve_pair(&self.current, &c);
+        let inrush = (self.kind == "soft_start").then(current).transpose()?;
         if cap.start >= stop {
             return Err("empty PMIC interval".into());
         }
-        let jumps = crate::sim::prepare_transient(&mut sim, deck, &r)?;
-        r.advance(&mut sim, cap.start)?;
-        let mut peak = (0., sim.time);
-        let mut foldback = 0.;
-        if self.kind == "short_circuit" {
+        let fault = if self.kind == "short_circuit" {
             let release = self
                 .release
                 .filter(|&t| cap.start < t && t < stop)
                 .ok_or("fault needs start < release < stop")?;
-            let sense = current.unwrap();
+            Some((release, current()?))
+        } else {
+            None
+        };
+        let mut sim = start(c)?;
+        let jumps = crate::sim::prepare_transient(&mut sim, deck, &r)?;
+        r.advance(&mut sim, cap.start)?;
+        let mut peak = (0., sim.time);
+        let mut foldback = 0.;
+        if let Some((release, sense)) = fault {
             let mark = sim.snapshot()?;
             if !r.is_empty() {
                 r.advance(&mut sim, release)?;
@@ -321,7 +331,6 @@ impl Plan {
         let mut low = (first, sim.time);
         let mut high = low;
         let mut drop = (0., sim.time);
-        let inrush = current.filter(|_| self.kind == "soft_start");
         let mut probes = vec![pair];
         if let Some(sense) = inrush {
             probes.push(sense);
@@ -452,6 +461,7 @@ pub(super) fn run(path: &Path, args: &[String]) -> Result<ExitCode> {
         } else {
             p.transient(&deck)?
         };
+        outcome::phase(Exit::Input);
         for mut check in results {
             check.point = Some(i);
             checks.push(check);

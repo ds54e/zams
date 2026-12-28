@@ -103,18 +103,22 @@ impl Spec {
             let c = deck.circuit()?;
             let out = deck.resolve_pair(&name("filter_probe", "v(ctrl)"), &c)?;
             let input = name("filter_source", "itest");
-            let xf = c.xf_sweep_with_workers(&self.grid, out, workers, &Backend::Sparse)?;
+            let xf = c
+                .xf_sweep_with_workers(&self.grid, out, workers, &Backend::Sparse)
+                .map_err(outcome::execution)?;
             let i = xf
                 .sources
                 .iter()
                 .position(|s| matches!(s,XfSource::Current(n) if n.eq_ignore_ascii_case(&input)))
                 .ok_or("missing filter test current")?;
             self.z = xf.points.iter().map(|p| p.gains[i]).collect();
+            outcome::phase(Exit::Exec);
             self.filter = c
                 .noise_sweep_with_workers(&self.grid, out, &input, workers, &Backend::Sparse)?
                 .iter()
                 .map(|p| p.output_psd)
                 .collect();
+            outcome::phase(Exit::Input);
         }
         if let Some(path) = self.names.get("charge_pump_deck") {
             if !self.pump.is_empty() {
@@ -131,6 +135,10 @@ impl Spec {
             let mut cfg = periodic::forced_config(&deck, period, flags)?;
             cfg.osdi_workers = workers;
             let r = deck.resistances(&c)?;
+            if let Some(k) = flags.get("--harmonics") {
+                crate::integer::<usize>(k)?;
+            }
+            outcome::phase(Exit::Exec);
             let sim = r.start(c, cfg, vec![])?;
             let orbit = periodic::shoot(&sim, period, flags, &r)?;
             for &f in &self.grid {
@@ -140,6 +148,7 @@ impl Spec {
                     NoiseReadout::TimeAverage,
                 )?);
             }
+            outcome::phase(Exit::Input);
         }
         if let Some(path) = self.names.get("vco_deck") {
             if self.kvco != 0. || !self.vco.is_empty() {
@@ -160,6 +169,9 @@ impl Spec {
             opts.insert("--period".into(), (1. / (self.n * self.fref)).to_string());
             opts.entry("--harmonics".into()).or_insert("15".into());
             let c = deck.circuit()?;
+            let shoot = periodic::autonomous::Options::parse(&opts)?;
+            deck.transient_config()?;
+            outcome::phase(Exit::Exec);
             let (_, hb, _) =
                 hb::autonomous::solve(&deck, &c, &opts, workers, &mut std::io::sink())?;
             self.kvco = *c
@@ -167,7 +179,6 @@ impl Spec {
                 .source_sensitivities
                 .get(&src)
                 .ok_or("missing VCO sensitivity")?;
-            let shoot = periodic::autonomous::Options::parse(&opts)?;
             let (orbit, _) = shoot.shoot(&deck)?;
             let dv = 1e-4 * bias.abs().max(1.);
             deck.set_dc_source(&src, bias + dv)?;
@@ -183,6 +194,7 @@ impl Spec {
             for &f in &self.grid {
                 self.vco.push(orbit.phase_noise_at(f)?.phase_psd);
             }
+            outcome::phase(Exit::Input);
         }
         Ok(())
     }

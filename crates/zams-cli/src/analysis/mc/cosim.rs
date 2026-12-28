@@ -365,10 +365,10 @@ fn grid(
             let (decks, session) = corner?;
             batch.use_session(session)?;
             let table = batch.corner(&decks, json);
-            emit(
-                evaluate(&batch, point, decks, table)
-                    .map_err(|e| format!("cosim sweep point {point}: {e}"))?,
-            )?;
+            let table = evaluate(&batch, point, decks, table).map_err(|e| {
+                outcome::classify(e.as_ref()).error(format!("cosim sweep point {point}: {e}"))
+            })?;
+            emit(table)?;
         }
         Ok(axes)
     })
@@ -418,6 +418,8 @@ pub(in crate::analysis) fn scalar_sweep(
                 labels.extend(trial.uncertainty_labels());
             }
             batch.columns(&mut table, vec!["point".into()], &labels)?;
+            // Only the serial sweep owns the phase. MC trials share the session.
+            outcome::phase(Exit::Exec);
             let mut result = batch.session.run(&batch.runner, trial, None)?;
             if verify {
                 batch
@@ -432,6 +434,7 @@ pub(in crate::analysis) fn scalar_sweep(
             {
                 return Err(format!("non-finite scalar in sweep point {point}").into());
             }
+            outcome::phase(Exit::Input);
             let missing = table.missing();
             let quote = if json { "\"" } else { "" };
             table.row_with(|out| {

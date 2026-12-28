@@ -1,11 +1,14 @@
 //! Fundamental power waves about a matched, single-tone HB operating point.
-use super::super::hb::differential;
+use super::super::hb::{differential, driven_error};
 use super::{fixed_drive, load_pull::reflection, Flags, Result, Sweep, Table, Tone, Z};
 use zams_solve::{AnalyticWaveform, HarmonicBalance, HotPortPoint, Source};
 
 fn solve(tone: &Tone, sweep: &Sweep<'_>, k: usize) -> Result<HarmonicBalance> {
     tone.circuit.set_osdi_workers(sweep.workers);
-    let hb = tone.circuit.harmonic_balance(sweep.f1, k)?;
+    let hb = tone
+        .circuit
+        .harmonic_balance(sweep.f1, k)
+        .map_err(driven_error)?;
     tone.resistances.check_hb(&hb)?;
     Ok(hb)
 }
@@ -144,9 +147,10 @@ pub(super) fn run(sweep: &Sweep<'_>, flags: &Flags, table: &mut Table) -> Result
         Err(zams_api::AmsError::ProtocolViolation(msg))
             if msg.starts_with("unresolved HB tangent ") =>
         {
-            differenced_ports(sweep, k, peak, available.sqrt() * 1e-3)?
+            differenced_ports(sweep, k, peak, available.sqrt() * 1e-3)
+                .map_err(crate::outcome::execution)?
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(crate::outcome::execution(e)),
     };
     let mut columns = vec!["f1_hz".into(), "pin_dbm".into()];
     let mut values = vec![sweep.f1, pin];
@@ -161,7 +165,8 @@ pub(super) fn run(sweep: &Sweep<'_>, flags: &Flags, table: &mut Table) -> Result
     }
     if let Some(gamma) = gamma {
         let matched = port_waves(&tone, &hb, sweep)[1];
-        let (pred, actual) = predict(sweep, k, peak, gamma, matched, &point)?;
+        let (pred, actual) =
+            predict(sweep, k, peak, gamma, matched, &point).map_err(crate::outcome::execution)?;
         let delivered = super::super::sp::complement(gamma);
         let power = |z: Z| delivered * z.abs().powi(2);
         columns.extend(

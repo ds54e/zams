@@ -109,7 +109,9 @@ fn peak(dc: &[f64], steps: &[DenseStep], signal: impl Fn(&[f64]) -> f64) -> Resu
             weights[at + 2] = sign * u * (u - m) / (1. - m);
         }
         Some((false, ..)) => {
-            return Err("--sens needs .option method=trbdf2 for an interior peak".into())
+            return Err(outcome::input(
+                "--sens needs .option method=trbdf2 for an interior peak",
+            ))
         }
     }
     Ok(Peak {
@@ -131,7 +133,7 @@ fn largest(values: impl Iterator<Item = f64>) -> Result<usize> {
             best = Some(i);
         }
     }
-    best.ok_or_else(|| "--sens requires a nonzero hotspot".into())
+    best.ok_or_else(|| outcome::input("--sens requires a nonzero hotspot"))
 }
 
 struct Temperature {

@@ -262,11 +262,12 @@ impl Sweep<'_> {
         let tone = self.tone(0., None)?;
         tone.resistances.check_implicit_dc(&tone.circuit)?;
         let [p, n] = tone.output;
-        let z =
-            tone.circuit
-                .map_ac_frequencies(&[hz], Some(AC_DRIVE), 1, &Backend::Auto, |pt| {
-                    crate::probe_core::ac_difference(&pt, (p, n)).abs()
-                })?[0];
+        let z = tone
+            .circuit
+            .map_ac_frequencies(&[hz], Some(AC_DRIVE), 1, &Backend::Auto, |pt| {
+                crate::probe_core::ac_difference(&pt, (p, n)).abs()
+            })
+            .map_err(crate::outcome::execution)?[0];
         // z is the output transimpedance for a unit Norton input current.
         let gain = 20. * (2f64.log10() + z.log10()) - 10. * (self.rs.log10() + self.rl.log10());
         if !gain.is_finite() {

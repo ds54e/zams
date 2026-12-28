@@ -137,7 +137,10 @@ fn interval_verdict(
 fn audit(c: &zams_solve::Circuit) -> Result<(Status, String)> {
     let mut rows = Vec::new();
     let mut status = Status::Pass;
-    for a in c.thermal_audit(&Backend::Auto)? {
+    for a in c
+        .thermal_audit(&Backend::Auto)
+        .map_err(crate::outcome::execution)?
+    {
         status = combine(
             status,
             match (a.status, a.balanced()) {
@@ -861,6 +864,7 @@ fn analyze(
             let x = g.dc(&c, true)?;
             initial = Some((g, Arc::<[f64]>::from(x)));
         }
+        crate::outcome::phase(crate::Exit::Exec);
         let refinement = c.emir_peak_refinement();
         // A global maximum step can shrink repeatedly without changing any
         // samples near an edge. Bisect each original accepted interval, keeping
@@ -985,7 +989,9 @@ fn analyze(
                 bounce = bounce.max(peak);
                 if let Some(a) = &mut adjoint {
                     if step.last != *right {
-                        return Err("--sens cannot differentiate a source jump".into());
+                        return Err(crate::outcome::input(
+                            "--sens cannot differentiate a source jump",
+                        ));
                     }
                     a.steps.push(step);
                 }
@@ -1069,6 +1075,7 @@ fn analyze(
         // interval straddles the limit. Other wires keep their own bounds.
         time_resolved = resolved && !straddles.contains(&true);
     } else {
+        crate::outcome::phase(crate::Exit::Exec);
         let x = match &mut grid {
             Some(g) => g.dc(&c, false)?,
             None => c.operating_point(None, None, &Backend::Auto)?,

@@ -936,6 +936,164 @@ fn issue_1280_branch_study_retains_cosim_metrics_checks_and_artifacts() {
     }
 }
 
+const INPUT: (i32, &str) = (3, "INPUT");
+const EXECUTION: (i32, &str) = (4, "EXECUTION");
+
+impl Case {
+    fn error(&self, args: &[&str], (exit, code): (i32, &str), detail: &str) {
+        let doc = self.doc(args, exit);
+        assert_eq!(doc["status"].string(), "ERROR");
+        let error = &doc["diagnostics"].array()[0];
+        assert_eq!(error["code"].string(), code, "{error:?}");
+        assert!(error["message"].string().contains(detail), "{error:?}");
+    }
+}
+
+// The operating point exists. The ramp crosses the log domain boundary at 5 ns.
+const BREAKDOWN: &str = "* ramp
+V1 a 0 PWL(0 0 10n 1)
+B1 x 0 V={ln(0.5-v(a))}
+R1 x 0 1k
+.tran 1n 10n
+.end";
+
+#[test]
+fn issue_1290_emir_distinguishes_invalid_inputs_from_dc_and_transient_failures() {
+    let b = Case::new();
+    b.write("wire.dspf", "Rwire a b 0.1 W=1u layer=M1\n");
+    let args = ["emir", "rail.sp", "--dspf", "wire.dspf", "--pad", "a"];
+    b.write("rail.sp", "* conflict\nV1 a 0 1\nV2 a 0 2\n.end");
+    b.error(&args, EXECUTION, "singular");
+    let audit = ["emir", "rail.sp", "--thermal-audit"];
+    b.error(&audit, EXECUTION, "singular");
+    let missing = [&args[..], &["--limits", "missing.toml"]].concat();
+    b.error(&missing, INPUT, "missing.toml");
+    b.write("rail.sp", BREAKDOWN);
+    b.error(&args, EXECUTION, "transient failure");
+    b.write(
+        "rail.sp",
+        &b.read("ok.sp").replace(".end", ".option trtol=-1\n.end"),
+    );
+    b.error(&args, INPUT, "invalid step control");
+}
+
+#[test]
+fn issue_1290_pmic_validates_each_test_before_solving() {
+    let b = Case::new();
+    let args = ["study", "pmic", "pmic.json"];
+    b.write("pmic.json", r#"{"schema":"zams.pmic/1","tests":[
+        {"kind":"load_step","name":"first","netlist":"ok.sp","probe":"v(a)","target":1,"band":0.1},
+        {"kind":"load_step","name":"next","netlist":"rail.sp","probe":"v(a)","target":1,"band":0.1}]}"#);
+    b.write("rail.sp", BREAKDOWN);
+    b.error(&args, EXECUTION, "transient failure");
+    b.write("rail.sp", "* wrong node\nV1 b 0 1\n.tran 1n 10n\n.end");
+    b.error(&args, INPUT, "unknown probe");
+
+    b.write(
+        "pmic.json",
+        r#"{"schema":"zams.pmic/1","tests":[
+        {"kind":"soa","name":"stress","netlist":"rail.sp",
+         "devices":[{"name":"V1","voltage":"v(a)","max_v":2}]}]}"#,
+    );
+    b.write("rail.sp", BREAKDOWN);
+    b.error(&args, EXECUTION, "transient failure");
+    b.write(
+        "pmic.json",
+        r#"{"schema":"zams.pmic/1","tests":[
+        {"kind":"psrr","name":"supply","netlist":"rail.sp",
+         "source":"V1","probe":"v(a)","frequencies":[1000]}]}"#,
+    );
+    b.write("rail.sp", "* conflict\nV1 a 0 1\nV2 a 0 2\n.end");
+    b.error(&args, EXECUTION, "singular");
+}
+
+#[test]
+fn issue_1290_cosim_sweep_keeps_point_and_peer_error_classes() {
+    let b = timing(false, "");
+    let args = [COSIM, &["--sweep", "--digital-backend", "icarus"]].concat();
+    let sweep = b
+        .read("edges.sp")
+        .replace(".end", ".param k=0\n.step param k list 0 1");
+    b.write(
+        "edges.sp",
+        &format!("{sweep}\n.if (k>0)\nVconflict vdd 0 2\n.endif\n.end"),
+    );
+    b.error(
+        &args,
+        EXECUTION,
+        "cosim sweep point 1: structurally singular",
+    );
+    b.write(
+        "edges.sp",
+        &format!("{sweep}\n.if (k<1)\nRextra extra 0 1k\n.endif\n.end"),
+    );
+    let probe = [&args[..], &["--probe", "v(extra)"]].concat();
+    b.error(&probe, INPUT, "cosim sweep point 1: unknown cosim probe");
+    b.write(
+        "dut.sv",
+        &SV.replace(
+            "endmodule",
+            r#"initial #55 $fatal(1, "abort sweep"); endmodule"#,
+        ),
+    );
+    b.error(&args, EXECUTION, "cosim sweep point 0: SV stopped");
+}
+
+#[test]
+fn issue_1290_rf_sweeps_report_singular_solves() {
+    let b = Case::new();
+    b.write(
+        "pa.sp",
+        "* conflict
+P1 in 0 port=1 z0=50
+P2 out 0 port=2 z0=50
+R1 in out 50
+Vdd a 0 1
+V2 a 0 2
+.hb 1g 5
+.end",
+    );
+    b.write(
+        "plan.json",
+        r#"{"schema":"zams.rfic/1","tests":[{"name":"amp","netlist":"pa.sp",
+        "kind":"pa","f1_hz":"1g","pin_dbm":0,"supply":"Vdd","gamma":[[0,0]]}]}"#,
+    );
+    for args in [
+        &["study", "rfic", "plan.json"][..],
+        &["rf", "pa.sp", "--engine", "hb", "--load-pull"],
+        &["rf", "pa.sp", "--engine", "hb", "--hot-s", "--pin-dbm", "0"],
+        &[
+            "rf", "pa.sp", "--engine", "qphb", "--ip3", "1.01g", "--rs", "50", "--rl", "50",
+        ],
+    ] {
+        b.error(args, EXECUTION, "singular");
+    }
+}
+
+#[test]
+fn issue_1290_pll_validates_each_deck_before_solving() {
+    let b = Case::new();
+    let args = ["rf", "--pll-noise", "pll.json"];
+    let spec = include_str!("../v0300/plla.json");
+    b.write("pll.json", spec);
+    for (name, deck) in [
+        ("pllf.sp", include_str!("../v0300/pllf.sp")),
+        ("pllp.sp", include_str!("../v0300/pllp.sp")),
+        ("vc30.sp", include_str!("../v0300/vc30.sp")),
+    ] {
+        b.write(name, &deck.replace(".end", "V1 a 0 1\nV2 a 0 2\n.end"));
+        b.error(&args, EXECUTION, "singular");
+        b.write(name, deck);
+    }
+    let bad_grid = [&args[..], &["--harmonics", "bad"]].concat();
+    b.error(&bad_grid, INPUT, "invalid digit");
+    b.write(
+        "pll.json",
+        &spec.replacen('{', r#"{"vco_probe":"v(missing)","#, 1),
+    );
+    b.error(&args, INPUT, "unknown probe");
+}
+
 #[test]
 fn issue_1293_dotted_nets_keep_unambiguous_public_names() {
     let b = Case::new();

@@ -280,7 +280,7 @@ pub(super) fn qp_lattice(deck: &LoadedDeck, flags: &Flags) -> Result<zams_solve:
 
 // Verification grids and two-tone sample budgets are sized by the solver.
 // Keep their input diagnostics distinct from failures of the actual solve.
-fn driven_error(error: zams_api::AmsError) -> Box<dyn std::error::Error> {
+pub(super) fn driven_error(error: zams_api::AmsError) -> Box<dyn std::error::Error> {
     use zams_solve::HbInputDiagnostic as Reason;
     match Reason::from_error(&error) {
         Some(

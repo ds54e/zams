@@ -70,7 +70,8 @@ pub(crate) fn solve(
     workers: usize,
     diagnostics: &mut impl Write,
 ) -> Result<(String, HarmonicBalance, Probe)> {
-    let (label, options, fund) = setup(deck, circuit, flags, workers)?;
+    let (label, options, fund) =
+        setup(deck, circuit, flags, workers).map_err(crate::outcome::input_source)?;
     let probe = options.probe;
     let hb = if flags.contains_key("--resonator") {
         resonator(deck, circuit, options, flags, workers, false)?.orbit
