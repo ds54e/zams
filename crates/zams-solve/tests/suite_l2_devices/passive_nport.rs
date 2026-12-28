@@ -532,3 +532,167 @@ fn fitted_notch_transient_preserves_depth_and_phase() -> Result<()> {
     assert_eq!(run(1)?, run(20)?);
     Ok(())
 }
+
+// With purely resistive terminations the only storage is inside the channel.
+// Match the deck reader by applying RELTOL to both Newton and step control.
+fn check_pulse_refinement(
+    stamp: impl Fn(&mut CircuitBuilder, Node, Node) -> Result<()>,
+    pulse: [f64; 7],
+    print_step: f64,
+    times_ns: &[f64],
+    reference: Option<&[f64]>,
+) -> Result<()> {
+    let stop = times_ns.last().unwrap() * 1e-9;
+    let pulse = PulseWaveform::from_spice(&pulse, print_step, stop)?;
+    let run = |method, rtol, atol, max_step, osdi_workers| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        b.set_newton_tolerances(rtol, 1e-12, atol)?;
+        let [src, a, out] = ["in", "a", "b"].map(|name| b.node(name));
+        b.voltage(src, GROUND, Source::Pulse(pulse));
+        b.resistor(src, a, 30.);
+        b.resistor(out, GROUND, 120.);
+        stamp(&mut b, a, out)?;
+        let config = Config {
+            method,
+            rtol,
+            atol,
+            initial_step: print_step * 0.01,
+            max_step,
+            osdi_workers,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
+        let mut trace = Vec::new();
+        // Observe the print grid without forcing steps at reflections.
+        let mut times = times_ns.iter().map(|ns| ns * 1e-9).peekable();
+        while sim.time < stop {
+            let (step, _) = sim.step(stop)?;
+            while let Some(t) = times.next_if(|&t| t <= step.end) {
+                let u = (t - step.start) / (step.end - step.start);
+                trace.push(step.node_at(out, u).to_bits());
+            }
+        }
+        assert_eq!(trace.len(), times_ns.len());
+        Ok((sim.stats.accepted, sim.trajectory_hash, trace))
+    };
+    // Isolate integration error from the distributed line's fit residual.
+    // Refine voltage tolerance as well as TMAX to retain weak reflections.
+    let expected = match reference {
+        Some(v) => v.to_vec(),
+        None => run(Method::SpiceTrap, 1e-8, 1e-12, 0.25e-12, 1)?
+            .2
+            .into_iter()
+            .map(f64::from_bits)
+            .collect(),
+    };
+    for method in [Method::SpiceTrap, Method::Gear2] {
+        let error = |rtol| -> Result<_> {
+            let result = run(method, rtol, 1e-6, print_step, 1)?;
+            assert_eq!(result, run(method, rtol, 1e-6, print_step, 4)?);
+            let peak = result
+                .2
+                .iter()
+                .zip(&expected)
+                .map(|(&bits, b)| (f64::from_bits(bits) - b).abs())
+                .fold(0., f64::max);
+            Ok((result.0, peak))
+        };
+        let loose = error(1e-3)?;
+        let tight = error(1e-6)?;
+        assert!(
+            tight.0 > loose.0 && tight.1 < loose.1 / 10. && tight.1 < 5e-6,
+            "{method:?} loose {loose:?}, tight {tight:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn multipole_nport_tracks_reltol_on_a_resistive_load() -> Result<()> {
+    // Two 5 ohm + 5 nH arms with a 2 pF shunt between them. The odd
+    // half-circuit sees a short at the centre, the even one sees 1 pF.
+    let hz: Vec<_> = (0..=400)
+        .filter(|k| k % 5 != 3)
+        .map(|k| f64::from(k) * 5e7)
+        .collect();
+    let data: Vec<_> = hz
+        .iter()
+        .flat_map(|&f| {
+            let s = C::new(0., std::f64::consts::TAU * f);
+            let z = C::new(5., 0.) + s * 5e-9;
+            let r = C::new(50., 0.);
+            let odd = (z - r) / (z + r);
+            let even = (s * (z - r) + C::new(1e12, 0.)) / (s * (z + r) + C::new(1e12, 0.));
+            let (a, b) = ((even + odd) * 0.5, (even - odd) * 0.5);
+            [a, b, b, a]
+        })
+        .collect();
+    let model = Arc::new(PassiveModel::fit(2, &hz, &data, 3, None)?);
+    let pulse = [0., 1., 1e-9, 5e-10, 5e-10, 6e-9, 1e-7];
+    // Independent RK4 integration of the loaded ladder at 0.5 ps.
+    let times = [1.5, 2., 2.5, 8., 8.5, 9.];
+    let reference = [
+        0.5824855141,
+        0.7418116577,
+        0.7498867604,
+        0.1675144859,
+        0.0081883423,
+        0.0001132396,
+    ];
+    let stamp = |b: &mut CircuitBuilder, a, out| {
+        b.passive_nport(&[(a, GROUND, 50.), (out, GROUND, 50.)], model.clone())?;
+        Ok(())
+    };
+    check_pulse_refinement(stamp, pulse, 5e-10, &times, Some(&reference))
+}
+
+#[test]
+fn skin_loss_line_tracks_reltol_on_a_resistive_load() -> Result<()> {
+    let mut line = passive::RlgcLine::single(0.4, 0., 250e-9, 0., 100e-12);
+    line.rs = Some(vec![1e-3]);
+    let model = line.transient_model(None)?;
+    let pulse = [0., 1., 1e-9, 3e-10, 3e-10, 2e-8, 1e-6];
+    let times = [3., 4., 7., 8., 11., 12., 24., 27., 28.];
+    let stamp = |b: &mut CircuitBuilder, a, out| {
+        model.stamp(b, &[(a, GROUND), (out, GROUND)])?;
+        Ok(())
+    };
+    check_pulse_refinement(stamp, pulse, 1e-9, &times, None)
+}
+
+#[test]
+fn fitted_pole_responds_to_a_cold_start_and_a_pwl_jump() -> Result<()> {
+    // A matched Norton source steps the incident wave to 1 without a
+    // finite ramp. The reflected wave relaxes to 0.5 with a 1 ns pole.
+    let model = PassiveModel::from_modes(
+        vec![0.],
+        vec![0.],
+        vec![passive::Mode {
+            pole: C::new(-1e9, 0.),
+            residue: vec![C::new(0.5, 0.)],
+        }],
+    )?
+    .with_measured_band(1e9)?;
+    let model = Arc::new(model);
+    let jump = Source::Pwl(vec![(0., 0.), (1e-9, 0.), (1e-9, 2.)]);
+    for (source, dc, stop) in [(Source::Dc(2.), false, 1e-9), (jump, true, 2e-9)] {
+        let mut b = CircuitBuilder::new();
+        b.set_newton_tolerances(1e-6, 1e-12, 1e-6)?;
+        let p = b.node("p");
+        b.current(GROUND, p, source);
+        b.resistor(p, GROUND, 1.);
+        b.passive_nport(&[(p, GROUND, 1.)], model.clone())?;
+        let config = Config {
+            method: Method::SpiceTrap,
+            rtol: 1e-6,
+            initial_step: 1e-9,
+            max_step: 1e-9,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(b.build()?, config, vec![], dc)?;
+        sim.advance(stop)?;
+        let v = sim.voltage(p);
+        assert!((v - (1.5 - 0.5 * (-1_f64).exp())).abs() < 1e-5, "{dc} {v}");
+    }
+    Ok(())
+}

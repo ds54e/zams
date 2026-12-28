@@ -1618,6 +1618,38 @@ impl Channel {
         let model = &self.original_model;
         !self.arrivals.is_empty() || (model.through.is_some() && !model.modes.is_empty())
     }
+
+    // The scattering states are outside the charge LTE stencil. For a
+    // bilinear step the leading term of (1+p*h/2)/(1-p*h/2) - exp(p*h)
+    // is (p*h)^3/12. Limit the common step at the fastest driven pole.
+    pub(crate) fn modal_step_limit(&self, drive_hz: f64, jump: bool, reltol: f64) -> f64 {
+        let model = &self.state.model;
+        // A lone resonant pair already uses its own prewarped clock.
+        if matches!(&model.modes[..], [m] if m.pole.im != 0.)
+            && (model.local_resonator() || model.filtered_flight().is_some())
+        {
+            return f64::INFINITY;
+        }
+        let pole = model
+            .modes
+            .iter()
+            .filter(|m| m.residue.iter().any(|&r| r != C::default()))
+            .map(|m| m.pole.abs())
+            .fold(0., f64::max);
+        // Between reset and initialization, steady indicates a DC start.
+        // A cold launch or ideal source jump can excite the entire fit.
+        let hz = if jump || !self.steady {
+            drive_hz.max(model.fit_band_hz().unwrap_or(0.))
+        } else {
+            drive_hz
+        };
+        let rate = pole.min(std::f64::consts::TAU * hz);
+        if rate == 0. {
+            return f64::INFINITY;
+        }
+        (12. * reltol).cbrt() / rate
+    }
+
     pub(crate) fn flight_time(&self) -> Option<f64> {
         self.state.model.delay_window().map(|(td, _)| td)
     }
@@ -1650,9 +1682,11 @@ impl Channel {
 
     pub(crate) fn set_echo_tolerance(&mut self, [rel, _, volt]: [f64; 3]) {
         let model = &self.state.model;
-        if let (Some(s), Some(line)) = (model.segmented(), &model.rlgc) {
+        if let Some(line) = &model.rlgc {
             // The incident unknown is either a voltage or a power wave.
             self.echo_tol = [rel, volt * (self.energy_divisor / line.reference).sqrt()];
+        }
+        if let Some(s) = model.segmented() {
             self.echo_gain = s
                 .taps
                 .iter()
@@ -1667,6 +1701,22 @@ impl Channel {
         left.iter()
             .zip(right)
             .any(|(&a, &b)| gain * (a - b).abs() > abs + rel * a.abs().max(b.abs()))
+    }
+
+    // A reflected ramp can launch another corner. Check only a known
+    // arrival, once the secant on its right is available. Drop the echo
+    // when interpolating across the corner is within the wave tolerance.
+    fn reflected_corner(&self) -> bool {
+        let core = self.state.core.read();
+        let n = core.ends().len();
+        if n < 3 {
+            return false;
+        }
+        let (a, b, c) = (core.cell(n - 3), core.cell(n - 2), core.cell(n - 1));
+        let u = (b.end - a.end) / (c.end - a.end);
+        let chord: [f64; 2] =
+            std::array::from_fn(|j| a.values[j] + u * (c.values[j] - a.values[j]));
+        self.resolved_jump(b.values, &chord, 1.)
     }
 
     pub(crate) fn accept_jump(&mut self, x: &[f64]) {
@@ -1972,8 +2022,11 @@ impl Channel {
                 Arc::make_mut(&mut self.corners).pop_front();
             }
         } else if let Some(line) = self.state.model.through {
-            // Secant changes in a smooth modal response on a nonuniform
-            // mesh are not evidence of new launch discontinuities.
+            if self.corners.front().is_some_and(|&t| t + line.td == prior)
+                && self.reflected_corner()
+            {
+                self.launch_corner(prior, line.td);
+            }
             if source_corner {
                 self.launch_corner(time, line.td);
             }

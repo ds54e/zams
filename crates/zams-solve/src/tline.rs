@@ -559,14 +559,13 @@ impl Circuit {
                 channel.set_echo_tolerance(self.core.tolerances);
             }
         }
-        let bound = self
+        let mut bound = self
             .core
             .delays()
             .chain(self.channels.iter().filter_map(|c| c.flight_time()))
             .fold(f64::INFINITY, f64::min);
-        // Each linear interpolation adds up to h²/4 of time variance.
-        // Across 33 flights keep the rms spread below 2.3% of a ramp.
-        let bound = if self.core.tlines.iter().any(|line| line.internal) {
+        let cascade = self.core.tlines.iter().any(|line| line.internal);
+        if cascade || !self.channels.is_empty() {
             let ramp = self
                 .core
                 .sources
@@ -595,10 +594,23 @@ impl Circuit {
                 })
                 .filter(|&t| t > 0.)
                 .fold(f64::INFINITY, f64::min);
-            bound.min(ramp / 128.)
-        } else {
-            bound
-        };
+            if cascade {
+                // Each linear interpolation adds up to h²/4 of time variance.
+                // Across 33 flights keep the rms spread below 2.3% of a ramp.
+                bound = bound.min(ramp / 128.);
+            }
+            // Fits can have poles far above the source spectrum. For a
+            // ramp use the first null of its rectangular derivative.
+            let hz = self
+                .analytic_sources()
+                .map(crate::AnalyticWaveform::transient_bandwidth)
+                .chain(self.transitions.iter().map(|tr| tr.bandwidth()))
+                .fold(self.device_tone_frequency().max(ramp.recip()), f64::max);
+            let jump = !self.core.source_jumps.is_empty() || !self.core.pulse_resets.is_empty();
+            for channel in self.channels.iter() {
+                bound = bound.min(channel.modal_step_limit(hz, jump, self.core.tolerances[0]));
+            }
+        }
         if self.core.line_bound != bound {
             Arc::make_mut(&mut self.core).line_bound = bound;
         }
