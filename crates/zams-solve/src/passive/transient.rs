@@ -512,7 +512,9 @@ impl PassiveModel {
     }
 
     fn local_resonator(&self) -> bool {
-        self.rlgc.is_none() && self.delays.iter().all(|&t| t == 0.) && !self.modes.is_empty()
+        // Undelayed rational RLGC fits also need the port and modal state
+        // at the same endpoint. Dispersive throughs have their own flight.
+        self.through.is_none() && self.delays.iter().all(|&t| t == 0.) && !self.modes.is_empty()
     }
 
     fn input_width(&self) -> usize {

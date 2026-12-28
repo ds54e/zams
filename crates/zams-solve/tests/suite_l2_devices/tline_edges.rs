@@ -1,18 +1,25 @@
 #![forbid(unsafe_code)]
 
 use zams_solve::{
-    linear::Backend, parse_netlist, Complex64, Config, ConstraintAnalysis, Method, Result,
+    linear::Backend, parse_netlist, Circuit, Complex64, Config, ConstraintAnalysis, Method, Result,
     Simulator,
 };
 
 #[test]
 fn high_loss_line_resolves_the_launch_with_embedded_lte() -> Result<()> {
-    // Invert the loaded line's ABCD response at 180, 220 and 320 ps.
-    // Summing 3600 harmonics of an isolated pulse on a 12 ns period
-    // leaves less than a microvolt of tail from the preceding pulse.
-    for (loss, reference) in [
-        ("r=50k", [0.000438835, 0.016600058, 0.138658366]),
-        ("g=30", [0.001276988, 0.017680023, 0.049319109]),
+    // Loaded ABCD response of three pulses in a 16 ns window, summed
+    // through 96,000 harmonics. Include the point just before the front.
+    for (loss, tolerance, reference) in [
+        (
+            "r=50k",
+            1e-5,
+            [0., 0.000438676, 0.016599306, 0.138658370, 0.430889867],
+        ),
+        (
+            "g=30",
+            1e-4,
+            [0., 0.001276058, 0.017676180, 0.049319129, 0.061991420],
+        ),
     ] {
         let circuit = parse_netlist(&format!(
             "V1 in 0 PULSE(0 1 100p 50p 50p 400p 2n)
@@ -33,22 +40,180 @@ Rl b 0 1k"
             };
             let mut sim = Simulator::new(circuit.clone(), config, vec![], true)?;
             let mut trace = Vec::new();
-            for (ps, expected) in [180., 220., 320.].into_iter().zip(reference) {
-                sim.advance(ps * 1e-12)?;
-                let v = sim.voltage(far);
+            let mut samples = [160., 180., 220., 320., 4620.]
+                .into_iter()
+                .zip(reference)
+                .peekable();
+            while sim.time < 6e-9 {
+                let s = sim.step(6e-9)?.0;
                 assert!(
-                    (v - expected).abs() < 1e-4,
-                    "{method:?} {loss} {ps} ps: {v}"
+                    sim.stats.accepted < 15_000,
+                    "{method:?} {loss} t={:e}",
+                    s.end
                 );
-                trace.push(v.to_bits());
+                while let Some((ps, expected)) = samples.next_if(|&(ps, _)| ps * 1e-12 <= s.end) {
+                    let v = s.node_at(far, (ps * 1e-12 - s.start) / (s.end - s.start));
+                    assert!(
+                        (v - expected).abs() < tolerance,
+                        "{method:?} {loss} {ps} ps: {v}"
+                    );
+                    trace.push(v.to_bits());
+                }
             }
-            Ok((sim.trajectory_hash, trace))
+            assert!(samples.next().is_none());
+            Ok((sim.stats.accepted, sim.trajectory_hash, trace))
         };
-        for method in [Method::BackwardEuler, Method::TrBdf2] {
+        for method in [
+            Method::SpiceTrap,
+            Method::Gear2,
+            Method::BackwardEuler,
+            Method::TrBdf2,
+        ] {
             for atol in [circuit.newton_tolerances()[2], Config::default().atol] {
                 assert_eq!(run(method, 1, atol)?, run(method, 4, atol)?);
             }
         }
+    }
+    Ok(())
+}
+
+fn check_fixed_steps(
+    c: &Circuit,
+    method: Method,
+    h: f64,
+    check: impl Fn(&mut Simulator) -> Result<()>,
+) -> Result<()> {
+    let run = |osdi_workers| -> Result<_> {
+        let cfg = Config {
+            method,
+            adaptive: false,
+            initial_step: h,
+            max_step: h,
+            osdi_workers,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c.clone(), cfg, vec![], true)?;
+        check(&mut sim)?;
+        Ok((sim.stats.accepted, sim.trajectory_hash))
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
+fn weak_reflection_changes_the_slope_of_an_ongoing_ramp() -> Result<()> {
+    // At 2 TD the source reflects the load's 20% return on top of
+    // the ramp. The resulting change of slope must land at 3 TD.
+    let c = parse_netlist("V1 a 0 PWL(0 0 8 1)\nT1 a 0 b 0 Z0=50 TD=1\nRl b 0 75")?;
+    check_fixed_steps(&c, Method::SpiceTrap, 0.1875, |sim| {
+        sim.advance(2.25)?;
+        assert_eq!(sim.circuit.next_break(sim.time), Some(3.));
+        Ok(())
+    })
+}
+
+#[test]
+fn switch_launch_between_source_corners_lands_at_the_matched_load() -> Result<()> {
+    // Negative VH gives a continuous switch. Its entire transition falls
+    // in a step 1/8 the preceding length, inside a single control ramp.
+    let c = parse_netlist(
+        "V1 rail 0 1
+Vg g 0 PWL(0 0 1n 1)
+S1 rail a g 0 gate
+.model gate SW(ron=50 roff=1meg vt=0.504 vh=-0.003)
+T1 a 0 b 0 Z0=50 TD=468.75p
+Rl b 0 50",
+    )?;
+    let b = c.node("b").unwrap();
+    for method in [Method::SpiceTrap, Method::Gear2] {
+        check_fixed_steps(&c, method, 62.5e-12, |sim| {
+            sim.advance(507.8125e-12)?;
+            let mut landed = [false; 2];
+            let low = 50. / (1e6 + 50.);
+            while sim.time < 1.2e-9 {
+                let s = sim.step(1.2e-9)?.0;
+                let u = (s.end - 968.75e-12) / 7.8125e-12;
+                let expected = low + (0.5 - low) * u.clamp(0., 1.);
+                let v = sim.voltage(b);
+                assert!(
+                    (v - expected).abs() < 1e-10,
+                    "{method:?} t={:e}: {v}",
+                    s.end
+                );
+                landed[0] |= u.abs() < 1e-12;
+                landed[1] |= (u - 1.).abs() < 1e-12;
+            }
+            assert_eq!(landed, [true; 2]);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn lossy_cascade_does_not_undershoot_before_the_fastest_flight() -> Result<()> {
+    // Unequal series losses couple the two LC modes across the cascade.
+    let c = parse_netlist(
+        "V1 s 0 PULSE(0 1 64p 128p 128p 384p 1n)
+Rs s a 50
+O1 a 0 b 0 x 0 y 0 wire
+R1 b 0 50
+R2 x 0 50
+R3 y 0 50
+.model wire MTL(len=0.1 l11=250n l12=25n l22=250n c11=100p c22=100p r11=10 r22=20)",
+    )?;
+    let x = c.node("x").unwrap();
+    let arrival = 64e-12 + 0.1 * (225e-9_f64 * 100e-12).sqrt();
+    check_fixed_steps(&c, Method::SpiceTrap, 1e-12, |sim| {
+        while sim.time < 750e-12 {
+            sim.step(750e-12)?;
+            assert!(sim.stats.accepted < 2000, "t={:e}", sim.time);
+            if sim.time < arrival {
+                let v = sim.voltage(x);
+                assert!(v >= -1e-6, "t={:e}: {v}", sim.time);
+            }
+        }
+        assert!(sim.voltage(x) > 0.45);
+        Ok(())
+    })
+}
+
+#[test]
+fn matched_sine_fanout_does_not_relay_arrivals() -> Result<()> {
+    let c = parse_netlist(
+        "V1 a 0 SIN(0 1 100meg)
+T1 a 0 b 0 Z0=50 TD=1.017n
+T2 a 0 c 0 Z0=50 TD=1.303n
+T3 a 0 d 0 Z0=50 TD=1.711n
+T4 a 0 e ref Z0=50 TD=2.139n
+Vr ref 0 1k
+R1 b 0 50
+R2 c 0 50
+R3 d 0 50
+R4 e ref 50",
+    )?;
+    let nodes = ["b", "c", "d", "e"].map(|name| c.node(name).unwrap());
+    for method in [Method::SpiceTrap, Method::Gear2, Method::BackwardEuler] {
+        check_fixed_steps(&c, method, 50e-12, |sim| {
+            let mut arrivals = 0;
+            while sim.time < 50e-9 {
+                let next = sim.circuit.next_break(sim.time);
+                let s = sim.step(50e-9)?.0;
+                arrivals += usize::from(next == Some(s.end));
+                assert!(sim.stats.accepted < 1100, "{method:?} t={:e}", sim.time);
+                for (p, td) in nodes.into_iter().zip([1.017, 1.303, 1.711, 2.139]) {
+                    let phase = std::f64::consts::TAU * 1e8 * (s.end - td * 1e-9).max(0.);
+                    let v = sim.voltage(p) - if p == nodes[3] { 1000. } else { 0. };
+                    assert!(
+                        (v - phase.sin()).abs() < 2e-4,
+                        "{method:?} t={:e}: {v}",
+                        s.end
+                    );
+                }
+            }
+            assert_eq!(arrivals, 4, "{method:?}");
+            Ok(())
+        })?;
     }
     Ok(())
 }

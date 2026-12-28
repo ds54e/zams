@@ -60,10 +60,8 @@ impl CircuitBuilder {
         Ok(tap)
     }
 
-    // Loss cells mix all arriving modes. Propagating every smooth slope
-    // change through every internal junction creates exponentially many
-    // breakpoints. Limit the step across the cascade in refresh_line_bound instead.
-    // Continue scheduling true discontinuities at their exact arrivals.
+    // Loss cells mix all arriving modes. Bound the interpolation spread
+    // across the cascade in refresh_line_bound.
     pub(crate) fn internal_flights(
         &mut self,
         stamp: impl FnOnce(&mut Self) -> Result<()>,
@@ -292,9 +290,11 @@ pub(crate) struct LineHistory {
 
 #[derive(Default)]
 struct Corners {
+    // Sensitivities reuse the forward history's interpolation stencil.
     jumps_only: bool,
     current: bool,
     line_scale: [f64; 2],
+    coarse: bool,
     previous_strict: bool,
     // Departure of the accepted scalar launch from its endpoint secant.
     // A smooth curved waveform changes secant slope at every mesh point.
@@ -491,6 +491,7 @@ impl LineHistory {
                 let slope_tol = if corners.previous_strict || short_tail {
                     0.
                 } else {
+                    let rel = if corners.coarse { rel.max(0.5) } else { rel };
                     abs / h.min(span) + rel * slope.abs().max(old.abs())
                 };
                 // Single-stage methods can supply a linear dense interpolant.
@@ -504,10 +505,13 @@ impl LineHistory {
                     2. * dense.max(before) * (h + span)
                 });
                 kink |= (slope - old).abs() > rounding / h.min(span) + curvature + slope_tol;
-                // Starting/stopping a ramp is distinguishable from small
-                // changes in a nonzero secant on an otherwise smooth signal.
+                // A ramp can stop just one step after it started. Ignore
+                // curvature across that start, but treat numerical noise
+                // on a plateau consistently with an exactly flat secant.
+                let prior = old.abs() * span;
+                let floor = if corners.coarse { abs } else { 0. };
                 kink |=
-                    ((old == 0.) != (slope == 0.)) && delta.abs().max(old.abs() * span) > rounding;
+                    delta.abs().min(prior) <= rounding && delta.abs().max(prior) > rounding + floor;
                 let start = motion_start[k];
                 moving |= (w - start).abs() > rounding + abs + rel * w.abs().max(start.abs());
             }
@@ -589,13 +593,10 @@ impl Core {
 }
 
 impl Circuit {
-    // Shortest effective ramp and peak voltage and current slew.
-    fn line_drive(&self) -> (f64, f64, f64) {
+    fn line_ramp(&self) -> f64 {
         let mut ramp = f64::INFINITY;
-        let mut voltage = 0_f64;
-        let mut current = 0_f64;
-        for (p, _, source) in &self.core.sources {
-            let (edge, slew) = match source {
+        for (_, _, source) in &self.core.sources {
+            let edge = match source {
                 Source::Pwl(points) | Source::RepeatingPwl(RepeatingPwl { points, .. }) => {
                     // Dense samples of a smooth drive are not separate
                     // full-scale transitions. Use swing / maximum slew.
@@ -612,60 +613,15 @@ impl Circuit {
                     if slew == 0. {
                         continue;
                     }
-                    ((hi - lo) / slew, slew)
+                    (hi - lo) / slew
                 }
-                Source::Pulse(p) => {
-                    let edge = source.min_edge_time_before(f64::INFINITY);
-                    (edge, (p.hi - p.lo).abs() / edge)
-                }
-                Source::Analytic(w) => {
-                    let slew = w.sine_derivative().and_then(|d| d.absolute_bound());
-                    (f64::INFINITY, slew.unwrap_or(0.))
-                }
-                Source::Dc(_) => continue,
+                _ => source.min_edge_time_before(f64::INFINITY),
             };
             if edge > 0. {
                 ramp = ramp.min(edge);
             }
-            if *p != GROUND && self.source_branch(p.0) {
-                voltage = voltage.max(slew);
-            } else {
-                current = current.max(slew);
-            }
         }
-        (ramp, voltage, current)
-    }
-
-    // Undelayed rational RLGC fits stamp a cell mean but advance their
-    // state to the endpoint. The next LTE probe sees the difference even
-    // as its own step goes to zero. Resolve the launch before accepting it.
-    fn held_line_step(
-        &self,
-        channel: &crate::passive::Channel,
-        mut slew: f64,
-        current: f64,
-    ) -> f64 {
-        if current > 0. {
-            // Convert current slew to volts at the port reference. The two
-            // off-diagonal scattering_port coefficients multiply to -2/Z0.
-            for a in channel.waves.iter() {
-                for &(p, g) in self.core.g.row(a.0) {
-                    if p != a.0 && g != 0. {
-                        slew = slew.max(current * 2. / (g * self.core.g.get(p, a.0)).abs());
-                    }
-                }
-            }
-        }
-        if slew == 0. || !slew.is_finite() {
-            return f64::INFINITY;
-        }
-
-        // A ramp changes by S*h and a pole responds on the scale |p|*h.
-        // Keep S*|p|*h² within VNTOL even at the onset of the ramp. The
-        // unit numerator in (12*reltol)^(1/3) gives the fastest pole time
-        // without clipping it to the steady driving frequency.
-        let pole_time = channel.modal_step_limit(f64::INFINITY, true, 1. / 12.);
-        (self.core.tolerances[2] / slew * pole_time).sqrt()
+        ramp
     }
 
     // A disk image can restore a historical realization with a different
@@ -683,7 +639,7 @@ impl Circuit {
             .fold(f64::INFINITY, f64::min);
         let cascade = self.core.tlines.iter().any(|line| line.internal);
         if cascade || !self.channels.is_empty() {
-            let (ramp, voltage, current) = self.line_drive();
+            let ramp = self.line_ramp();
             if cascade {
                 // Each linear interpolation adds up to h²/4 of time variance.
                 // Across 33 flights keep the rms spread below 2.3% of a ramp.
@@ -699,14 +655,6 @@ impl Circuit {
             let jump = !self.core.source_jumps.is_empty() || !self.core.pulse_resets.is_empty();
             for channel in self.channels.iter() {
                 bound = bound.min(channel.modal_step_limit(hz, jump, self.core.tolerances[0]));
-                // Only an RLGC fit without a flight uses the held rule.
-                // Exclude measured nports and explicit transport models.
-                if channel.fit_band_hz().is_some()
-                    && channel.measured_through().is_none()
-                    && channel.flight_time().is_none()
-                {
-                    bound = bound.min(self.held_line_step(channel, voltage, current));
-                }
             }
         }
         if self.core.line_bound != bound {
@@ -792,16 +740,6 @@ impl Circuit {
             .last
             .map(|p| p.time)
             .filter(|&time| self.is_corner(time));
-        // Verify a reflection on the first secant after an event. The TD
-        // bound keeps its arrival reachable. Treating every smooth secant
-        // as a potential corner repeatedly restarts Trap and Gear with BE.
-        // First-order steps still need the secant error check to resolve
-        // the launch, but only carry forward their own line's arrivals.
-        let euler = step.is_some_and(|s| s.method == crate::Method::BackwardEuler);
-        let check_launch = euler
-            || source_corner
-            || previous_arrival.is_some()
-            || step.is_some_and(|s| s.start == 0.);
         // Read dependencies from the pre-accept snapshot even when an
         // earlier line in launch order has already advanced. The accepted
         // circuit shares this slice with the previous step.
@@ -820,13 +758,17 @@ impl Circuit {
         {
             let line = self.core.tlines.get(i);
             let tap = line.is_none();
-            let active = line.filter(|l| !l.internal && check_launch);
-            // At a matched termination V and Z0*I cancel. Scale roundoff
-            // by the port voltage before that subtraction, at both ends
-            // of the current secant.
-            let line_scale = active.map_or([0.; 2], |l| {
+            let active = line.filter(|l| !l.internal);
+            // Check every launch for a slope change exceeding half the
+            // larger slope. At a known event also resolve weak reflections
+            // superimposed on a ramp. Internal junctions mix many modes,
+            // so keep the coarse threshold there even at arrivals.
+            let recheck = active.is_some() && previous_arrival.is_some();
+            // Scale roundoff before subtracting common mode or cancelling
+            // V against Z0*I at a matched termination.
+            let line_scale = line.map_or([0.; 2], |l| {
                 l.ports().map(|(p, n)| {
-                    let v = |x: &[f64]| (voltage(x, p) - voltage(x, n)).abs();
+                    let v = |x: &[f64]| voltage(x, p).abs().max(voltage(x, n).abs());
                     v(x).max(step.map_or(0., |s| v(&s.first)))
                 })
             });
@@ -836,9 +778,9 @@ impl Circuit {
             // curvature inferred across the preceding kink can hide this one.
             let curvature = step.and_then(|s| {
                 if !tap {
-                    // Estimate curvature separately for each outgoing wave
-                    // from the preceding secants, without a scalar dense term.
-                    return (!euler).then_some(0.);
+                    // The preceding secants still describe smooth curvature
+                    // on a BE restart after another line's arrival.
+                    return Some(0.);
                 }
                 let index = i - self.core.tlines.len();
                 let kink = upstream
@@ -856,9 +798,10 @@ impl Circuit {
                 td,
                 self.core.tolerances,
                 Corners {
-                    jumps_only: !tap && active.is_none(),
-                    current: !tap && (source_corner || (euler && hist.corner(t))),
+                    jumps_only: false,
+                    current: active.is_some() && source_corner,
                     line_scale,
+                    coarse: !tap && !recheck,
                     previous_strict: tap && previous_arrival.is_some(),
                     curvature,
                 },
