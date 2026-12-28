@@ -408,6 +408,12 @@ pub(super) const LANES: usize = 20;
 const GMIN_RELEASE: f64 = 1e-12;
 const GMIN_FLOOR: f64 = 1e-18;
 
+impl DcPass {
+    // The bounded-miss test checks this against the iteration count
+    // of an exhausted Endpoint pass in Circuit::newton.
+    const ENDPOINT_BUDGET: usize = 10;
+}
+
 // A single bad tangent is common at turn-on. Cut back only after several
 // consecutive stamps without a meaningful reduction from the best residual.
 // Use a fixed row order and no additional device evaluations.
@@ -3193,13 +3199,13 @@ impl<'a> DcSearch<'a> {
         };
         let mut ramp = Ramp::new(1., min_decades, 2.);
         // OSDI starts the clean release with the same damping and history
-        // as DcPass::Endpoint. If ITL1 covers its ten iterations, a failed
+        // as DcPass::Endpoint. If ITL1 covers its entire budget, a failed
         // probe at the floor would just repeat that work on the next pass.
         let release_covers_probe = x.len() >= LARGE_DC_ROWS
             && self.circuit.traits().osdi
             && terms.clean()
             && matches!(terms.pass, DcPass::Standard)
-            && self.circuit.core.itl1 >= 10;
+            && self.circuit.core.itl1 >= DcPass::ENDPOINT_BUDGET;
         for remaining in (0..2048).rev() {
             if g <= floor {
                 // A pS can still dominate a high-impedance node. If removing
@@ -3262,11 +3268,11 @@ impl<'a> DcSearch<'a> {
                 let decade = probe_decade(g);
                 if decade != last_probe_decade {
                     last_probe_decade = decade;
-                    if g == floor && remaining > 0 && release_covers_probe {
-                        continue;
-                    }
-                    if let Some(root) = self.try_endpoint(&x, terms)? {
-                        return Ok(root);
+                    let skip_probe = g == floor && remaining > 0 && release_covers_probe;
+                    if !skip_probe {
+                        if let Some(root) = self.try_endpoint(&x, terms)? {
+                            return Ok(root);
+                        }
                     }
                 }
             }

@@ -1138,7 +1138,7 @@ fn cold_osdi_fixed_leakage_hands_a_clamped_crawl_to_gmin() -> Result<()> {
     cold_osdi_cutoff(true)
 }
 
-fn cold_osdi_cutoff(fixed_leakage: bool) -> Result<()> {
+fn cold_osdi_cutoff_circuit(fixed_leakage: bool) -> Result<Circuit> {
     let path = std::path::Path::new("offmos");
     let mut cache = DeckModelCache::default();
     cache.register_library(path, &CircuitBuilder::mock_osdi_library("offmos")?);
@@ -1173,7 +1173,11 @@ fn cold_osdi_cutoff(fixed_leakage: bool) -> Result<()> {
         }
         b.add_osdi_instance("offmos", &[], &[], &[], &[drain, tap, GROUND, GROUND], 27.)?;
     }
-    let c = b.build()?;
+    b.build()
+}
+
+fn cold_osdi_cutoff(fixed_leakage: bool) -> Result<()> {
+    let c = cold_osdi_cutoff_circuit(fixed_leakage)?;
     let seed = c.initial();
     assert_eq!(seed.len(), 4096);
     let stop = AtomicBool::new(false);
@@ -1218,6 +1222,36 @@ fn cold_osdi_cutoff(fixed_leakage: bool) -> Result<()> {
         // The cold direct factor survives the handoff, failed probes and cutbacks.
         assert_eq!(worker.sparse_calls(), (1, stats.iterations as u64 - 1));
         assert!(worker.dc_balanced(0., &x, DcTerms::CLEAN)?);
+        for (i, (&a, &b)) in x.iter().zip(&expected).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "{workers}T row {i}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cold_osdi_gmin_returns_the_factor_for_the_next_dc_solve() -> Result<()> {
+    let c = cold_osdi_cutoff_circuit(false)?;
+    let fresh = c.worker_clone()?;
+    fresh.set_osdi_workers(1);
+    let expected = fresh.dc(0., &Backend::Sparse)?;
+    for workers in [1, 4] {
+        let worker = c.worker_clone()?;
+        worker.set_osdi_workers(workers);
+        worker.dc(0., &Backend::Sparse)?;
+        assert_eq!(worker.dc_stats().portfolio_index, Some(0));
+        let (factors, refactors) = worker.sparse_calls();
+        assert_eq!(factors, 1);
+
+        // Even the first direct iteration must refactor the LU returned by Gmin.
+        let x = worker.dc(0., &Backend::Sparse)?;
+        let stats = worker.dc_stats();
+        assert_eq!(stats.portfolio_index, Some(0));
+        assert_eq!(
+            worker.sparse_calls(),
+            (factors, refactors + stats.iterations as u64)
+        );
+        assert_eq!(x.len(), expected.len());
         for (i, (&a, &b)) in x.iter().zip(&expected).enumerate() {
             assert_eq!(a.to_bits(), b.to_bits(), "{workers}T row {i}");
         }
@@ -2220,7 +2254,7 @@ fn continuation_skips_easy_steps_and_resumes_after_a_bounded_miss() -> Result<()
             // A one-volt trust radius makes the full step too long for
             // the probe, but leaves ample room for the ordinary ladder.
             assert!(path.try_endpoint(&[0.], DcTerms::CLEAN)?.is_none());
-            assert_eq!(c.dc_stats().iterations, 10);
+            assert_eq!(c.dc_stats().iterations, DcPass::ENDPOINT_BUDGET);
         }
         let start = c.dc_stats().iterations;
         let x = path.gmin(&[0.], 1e-3)?;
@@ -2803,20 +2837,39 @@ fn large_osdi_gmin_avoids_repeating_the_release_probe() -> Result<()> {
         let mut seed = c.initial();
         seed[p.0] = target / 3.;
         let x = path.reduce_gmin(seed, 2e-12, DcTerms::CLEAN)?;
-        assert_eq!(path.steps.gmin, 1);
         assert!((x[p.0] - target).abs() < 1e-12);
         assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
-        Ok((x[p.0].to_bits(), c.dc_stats().iterations))
+        Ok((
+            x.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+            c.dc_stats().iterations,
+            path.steps,
+            path.reached,
+        ))
     };
-    // At 1 V per step, 12 V exhausts the probe. For ITL1=6 the probe
-    // is still needed to complete the 9 V release.
-    for (itl1, target, saved) in [(100, 24., 10), (6, 18., 0)] {
-        let (bits, iterations) = run(4095, 1, itl1, target)?;
+    // At 1 V per step all initial probes miss. At the floor, 8 V fits
+    // the probe, 12 V exhausts it and 9 V needs it when ITL1 is only 6.
+    // With equal budgets the 12 V ordinary release also fails, so the
+    // ramp must continue below the floor from the same accepted point.
+    let budget = DcPass::ENDPOINT_BUDGET;
+    for (itl1, target, saved) in [
+        (100, 16., 0),
+        (100, 24., budget),
+        (6, 18., 0),
+        (budget, 24., budget),
+    ] {
+        let (mut bits, iterations, steps, reached) = run(4095, 1, itl1, target)?;
+        if itl1 == budget {
+            assert!(steps.gmin > 1);
+            assert!(steps.cutbacks > 0);
+            assert!(reached.unwrap() < GMIN_RELEASE);
+        } else {
+            assert_eq!(steps.gmin, 1);
+            assert_eq!(reached, Some(GMIN_RELEASE));
+        }
+        bits.push(0_f64.to_bits()); // One more grounded tap at the skip threshold.
+        let expected = (bits, iterations - saved, steps, reached);
         for workers in [1, 4] {
-            assert_eq!(
-                run(4096, workers, itl1, target)?,
-                (bits, iterations - saved)
-            );
+            assert_eq!(run(4096, workers, itl1, target)?, expected);
         }
     }
     Ok(())
