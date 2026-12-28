@@ -6647,9 +6647,19 @@ impl Simulator {
         limit: f64,
         report: CrossingReport,
     ) -> Result<(DenseStep, Vec<Crossing>)> {
-        let next_break = self.circuit.next_step_break(self.time, limit);
+        let next_break = self.next_step_break(limit);
         self.step_with_break(limit, next_break, report)
     }
+
+    fn next_step_break(&self, limit: f64) -> Option<f64> {
+        let slack = if self.config.adaptive {
+            self.endpoint_roundoff(self.time, self.config.max_step)
+        } else {
+            0.
+        };
+        self.circuit.next_transient_break(self.time, limit, slack)
+    }
+
     fn step_with_break(
         &mut self,
         limit: f64,
@@ -6968,11 +6978,7 @@ impl Simulator {
             .min_by(f64::total_cmp);
         let mut cap = next_break.unwrap_or(limit).min(limit);
         if freezing {
-            cap = cap.min(
-                self.circuit
-                    .next_step_break(self.time, limit)
-                    .unwrap_or(limit),
-            );
+            cap = cap.min(self.next_step_break(limit).unwrap_or(limit));
         }
         let cell_end = self
             .controller
@@ -7040,10 +7046,14 @@ impl Simulator {
         let breakpoint_cap = next_break == Some(cap);
         let original_cap = cap;
         if cap < limit && cap < cell_end {
-            let slack = (8. * f64::EPSILON * cap).min(0.25 * next_h.min(cap - self.time));
+            let span = next_h.min(cap - self.time);
+            let slack = (8. * f64::EPSILON * cap).min(0.25 * span);
             let latest = (cap + slack).min(limit).min(cell_end);
             cap = if self.config.adaptive {
-                self.circuit.coincident_break_end(cap, latest)
+                let horizon = (cap + self.endpoint_roundoff(cap, span)).min(cell_end);
+                self.circuit
+                    .coincident_line_end(cap, limit, horizon)
+                    .unwrap_or_else(|| self.circuit.coincident_break_end(cap, latest))
             } else {
                 self.circuit.coincident_pulse_end(cap, latest, false)
             };
@@ -7800,7 +7810,7 @@ impl Simulator {
             let merged_corner = cap != original_cap && end == cap;
             let smooth_end = !merged_corner
                 && end != cell_end
-                && self.circuit.next_break(self.time) != Some(end)
+                && self.next_step_break(limit) != Some(end)
                 && !self.circuit.arrival_near(end);
             let mut assignments = vec![];
             let mut at_start = false;
@@ -7915,11 +7925,7 @@ impl Simulator {
                     force_restart = false;
                 }
                 bracket = None;
-                end = end.min(
-                    self.circuit
-                        .next_step_break(self.time, limit)
-                        .unwrap_or(end),
-                );
+                end = end.min(self.next_step_break(limit).unwrap_or(end));
                 scratch.recycle_stage(&self.circuit, &self.config, s.stage);
                 continue 'retry;
             }

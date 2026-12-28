@@ -3673,7 +3673,7 @@ impl CircuitBuilder {
         for Node(i) in pulse_rows {
             atol[i] = atol[i].max(DEVICE_CHARGE_FLOOR);
         }
-        for Node(i) in self.auxiliary_rows {
+        for &Node(i) in &self.auxiliary_rows {
             if atol[i] > 0.
                 && kind[i] == StorageKind::Linear
                 && matches!(q.row(i), [(j, c)] if *j == i && *c != 0.)
@@ -4089,6 +4089,7 @@ impl CircuitBuilder {
             thermal,
             storage_rows,
             native_storage,
+            auxiliary_rows: self.auxiliary_rows,
             nonlinear_voltage_rows,
             diode_supplies,
             current_rows: {
@@ -4379,6 +4380,7 @@ struct Core {
     thermal: Vec<bool>,
     storage_rows: Vec<bool>,
     native_storage: Vec<bool>,
+    auxiliary_rows: Vec<Node>,
     nonlinear_voltage_rows: Vec<usize>,
     diode_supplies: Vec<usize>,
     ic_nodes: Vec<Node>,
@@ -17272,6 +17274,63 @@ impl Circuit {
         self.channels.iter().any(|c| c.arrival_near(t))
     }
 
+    // Repeated additions of TD can put a smooth reflection on either
+    // side of a source edge. Allow one rounding per flight within the
+    // integrator's endpoint window. Keep jumps and other events exact.
+    fn smooth_line_near(&self, arrival: f64, edge: f64) -> bool {
+        let start = arrival.next_down();
+        self.core
+            .tlines
+            .iter()
+            .zip(self.line_history.iter())
+            .any(|(line, h)| {
+                let td = line.spec.td;
+                let additions = (edge / td).max(8.);
+                (arrival - edge).abs() <= (additions * f64::EPSILON * edge).min(0.25 * td)
+                    && h.corner(arrival)
+            })
+            && !self.line_jump_arrives(arrival)
+            && !self.tap_corner(arrival)
+            && self.next_source_break(start) != Some(arrival)
+            && self.next_drive_break(start) != Some(arrival)
+            && self.next_segmented_break(start) != Some(arrival)
+    }
+
+    // The source has already landed. Do not follow it with a C/h stamp
+    // across a rounding gap that can swamp the resistive return.
+    pub(crate) fn next_transient_break(&self, t: f64, limit: f64, slack: f64) -> Option<f64> {
+        let mut next = self.next_step_break(t, limit)?;
+        if next - t <= slack
+            && !self.core.tlines.is_empty()
+            && self.next_source_break(t.next_down()) == Some(t)
+        {
+            while next < limit && next - t <= slack && self.smooth_line_near(next, t) {
+                next = self.next_step_break(next, limit)?;
+            }
+        }
+        Some(next)
+    }
+
+    // An early arrival can share the next source corner or requested stop.
+    // Moving the cap here preserves the integrator's history restart.
+    pub(crate) fn coincident_line_end(&self, corner: f64, limit: f64, latest: f64) -> Option<f64> {
+        if self.core.tlines.is_empty() {
+            return None;
+        }
+        let edge = self.next_source_break(corner).unwrap_or(limit).min(limit);
+        if edge > latest {
+            return None;
+        }
+        let mut next = corner;
+        while next < edge {
+            if !self.smooth_line_near(next, edge) {
+                return None;
+            }
+            next = self.next_break(next).unwrap_or(limit);
+        }
+        Some(edge)
+    }
+
     // Every event except arrivals that can share a nearby endpoint.
     fn next_exact_event(&self, t: f64) -> Option<f64> {
         self.next_drive_break(t)
@@ -20190,11 +20249,46 @@ impl Circuit {
             let slots = Workspace::direct_csc_slots(&mut w.sparse, w.condense.as_deref());
             (slots, &w.fused.as_ref().unwrap().values)
         });
+        let coefficient = |g, slot: usize| direct.map_or(g, |(map, values)| values[map[slot]]);
         x.iter().zip(y).enumerate().all(|(i, (&a, &b))| {
             let change = (a - b).abs();
             let relative = reltol * a.abs().max(b.abs());
             if !self.source_branch(i) {
-                return change <= self.state_atol(i, vntol) + relative;
+                let tolerance = self.state_atol(i, vntol) + relative;
+                if change <= tolerance {
+                    return true;
+                }
+                // In a private ddt equation y - k*z = history, one ulp
+                // of z can move the rate by much more than VNTOL. Bound
+                // only the rate update. The unlimited restamp still checks
+                // every equation, including the KCL that consumes y.
+                let [(j, _)] = self.core.q.pat.row(i) else {
+                    return false;
+                };
+                let auxiliary = |row| self.core.auxiliary_rows.binary_search(&Node(row)).is_ok();
+                if w.mode.analysis != Analysis::Tran
+                    || !self.device_storage(i)
+                    || i == *j
+                    || !auxiliary(i)
+                    || !auxiliary(*j)
+                {
+                    return false;
+                }
+                let mut unit = false;
+                let mut scale = 0.;
+                for (&(col, g), slot) in matrix.row(i).iter().zip(matrix.row_slots(i)) {
+                    let g = coefficient(g, slot);
+                    if col == i {
+                        unit = g == 1.;
+                    } else if col == *j {
+                        scale = (g * x[col]).abs();
+                    } else if g != 0. {
+                        return false;
+                    }
+                }
+                return unit
+                    && scale.is_finite()
+                    && change <= tolerance + 8. * f64::EPSILON * scale;
             }
             if change <= abstol + relative {
                 return true;
@@ -20213,10 +20307,7 @@ impl Circuit {
                         .row(r)
                         .iter()
                         .zip(matrix.row_slots(r))
-                        .map(|(&(j, g), slot)| {
-                            let g = direct.map_or(g, |(map, values)| values[map[slot]]);
-                            (g * x[j]).abs()
-                        })
+                        .map(|(&(j, g), slot)| (coefficient(g, slot) * x[j]).abs())
                         .sum::<f64>()
                 })
                 .fold(0., f64::max);
@@ -21704,6 +21795,35 @@ mod reduced_stage_tests {
             assert_eq!(expected, actual);
             assert_eq!(in_place.map(f64::to_bits), boundary.map(f64::to_bits));
         }
+    }
+
+    #[test]
+    fn only_smooth_line_arrivals_share_an_adaptive_source_stop() -> Result<()> {
+        let arrival = 1.25_f64;
+        for edge in [arrival.next_down().next_down(), arrival.next_up().next_up()] {
+            let mut c = crate::parse_netlist(&format!(
+                "V1 a 0 PWL(0 0 {edge} 1)\nT1 a 0 b 0 z0=50 td=1\nR1 b 0 50"
+            ))?;
+            let a = c.node("a").unwrap().0;
+            let mut x = c.initial();
+            c.initialize_lines(true, &x);
+            x[a] = 1.;
+            c.accept_lines(0.25, &x, None, true);
+            let near = |c: &Circuit| {
+                if edge < arrival {
+                    assert_eq!(c.next_transient_break(edge, 2., 0.), Some(arrival));
+                    c.next_transient_break(edge, 2., 1e-14).is_none()
+                } else {
+                    c.coincident_line_end(arrival, 2., edge) == Some(edge)
+                }
+            };
+            assert!(near(&c));
+            // A second value at the launch time introduces a real jump.
+            x[a] = 2.;
+            c.accept_lines(0.25, &x, None, false);
+            assert!(!near(&c));
+        }
+        Ok(())
     }
 
     #[test]

@@ -19,6 +19,163 @@ fn configured_simulator(deck: &SpiceDeck, config: Config) -> Result<Simulator> {
 }
 
 #[test]
+fn gear_ac_coupled_varactor_recovers_after_the_edge() -> Result<()> {
+    // The behavioral C= law uses z = v and rate = ddt(z). A Q= law
+    // would bypass the private rate equation that loses precision here.
+    struct Varactor([Node; 3], f64, f64);
+    impl DeviceEval for Varactor {
+        fn nodes(&self) -> &[Node] {
+            &self.0
+        }
+        fn is_time_invariant(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            true
+        }
+        fn charge_entry(&self, row: usize, col: usize) -> bool {
+            (row, col) == (2, 1)
+        }
+        fn charge_conserving_terminals(&self) -> bool {
+            false
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+            let (v, z, rate) = (p.x[0], p.x[1], p.x[2]);
+            let c = self.1 * (1. + self.2 * v);
+            s.f.copy_from_slice(&[c * rate, z - v, rate]);
+            s.jf.copy_from_slice(&[self.1 * self.2 * rate, 0., c, -1., 1., 0., 0., 0., 1.]);
+            s.q[2] = -z;
+            s.jq[7] = -1.;
+            EvalFlags::default()
+        }
+    }
+
+    // Solve Cx*(2-v) = C0*(v + slope*v²/2). Bias decay is under 10 uV.
+    for (c0, slope, bias, expected) in [(1e-9, 1., 1e8, 0.828427), (1e-11, 0.3, 1e9, 1.974408)] {
+        let run = |osdi_workers, backend| -> Result<_> {
+            let mut b = CircuitBuilder::new();
+            let a = b.node("a");
+            let pulse =
+                PulseWaveform::from_spice(&[0., 2., 1e-6, 1e-9, 1e-9, 5e-6, 1e-5], 1e-8, 2e-6)?;
+            b.voltage(a, GROUND, Source::Pulse(pulse));
+            let o = b.node("o");
+            b.capacitor(a, o, 1e-9);
+            b.resistor(o, GROUND, bias);
+            let pins = [o, b.aux_unknown(), b.aux_unknown()];
+            b.device(Box::new(Varactor(pins, c0, slope)));
+            let cfg = Config {
+                method: Method::Gear2,
+                backend,
+                osdi_workers,
+                initial_step: 1e-10,
+                max_step: 1e-8,
+                atol: 1e-6,
+                ..Config::default()
+            };
+            let mut sim = Simulator::new(b.build()?, cfg, vec![], true)?;
+            while sim.time < 2e-6 {
+                sim.step(2e-6)?;
+                assert!(sim.stats.accepted < 2000, "stalled at {}", sim.time);
+            }
+            let v = sim.voltage(o);
+            assert!((v - expected).abs() < 1e-3, "{v}");
+            assert_eq!(sim.stats.rejection_reasons.newton, 0);
+            Ok((v.to_bits(), sim.trajectory_hash))
+        };
+        for backend in [linear::Backend::Auto, linear::Backend::Sparse] {
+            assert_eq!(run(1, backend.clone())?, run(4, backend)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn matched_line_preserves_both_ramp_current_limits() -> Result<()> {
+    // At 50 ns the repeated flight lands just before the PWL corner.
+    // At 10 ns it lands just after. Neither should perturb C*dV/dt.
+    for td in ["50n", "10n"] {
+        check_transient_methods(
+            &format!(
+                "ramp into matched line
+V1 b 0 PWL(0 0 1u 1)
+C1 b 0 10p
+T1 b 0 t 0 z0=50 td={td}
+RT t 0 50
+.tran 50n 2u"
+            ),
+            |sim| {
+                let i = sim.circuit.branch("v1").unwrap().0;
+                let mut limits = [f64::NAN; 2];
+                while sim.time < 2e-6 {
+                    let step = sim.step(2e-6)?.0;
+                    if step.end == 1e-6 {
+                        limits[0] = step.last[i];
+                    }
+                    if step.start == 1e-6 {
+                        limits[1] = step.first[i];
+                    }
+                }
+                assert!((limits[0] + 0.02001).abs() < 1e-12, "{limits:?}");
+                assert!((limits[1] + 0.02000).abs() < 1e-12, "{limits:?}");
+                assert!((sim.x[i] + 0.02).abs() < 1e-12);
+                assert!((sim.voltage(sim.circuit.node("b").unwrap()) - 1.).abs() < 1e-12);
+                assert!(sim.stats.min_accepted > 1e-15);
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn returning_line_wave_shares_the_periodic_source_corner() -> Result<()> {
+    let gate = "M1 d c 0 0 nm w=10u l=1u
+RD d vv 10k
+VD vv 0 3
+.model nm nmos(vto=0.5 kp=1e-4 tox=2e-8)";
+    let isolated = "D9 d9 0 dd\nR9 v9 d9 1k\nV9 v9 0 1\n.model dd d(is=1e-14)";
+    for (td, device) in [("10n", gate), ("1n", isolated)] {
+        check_transient_methods(
+            &format!(
+                "AC-coupled pulse
+V1 in 0 PULSE(0 1 30n 5n 5n 100n 300n)
+R1 in q 1k
+C1 q m 300p
+R2 m a 700
+T1 a 0 c 0 z0=50 td={td}
+R4 c 0 50
+{device}
+.tran 5n 1u"
+            ),
+            |sim| {
+                let a = sim.circuit.node("a").unwrap();
+                let mut v = f64::NAN;
+                while sim.time < 1e-6 {
+                    let step = sim.step(1e-6)?.0;
+                    if step.start < 950e-9 && step.end >= 950e-9 {
+                        v = step.node_at(a, (950e-9 - step.start) / (step.end - step.start));
+                    }
+                }
+                // A matched line gives a 525 ns high-pass time constant.
+                // Allow 20 uV for the gate load and integration error.
+                let method = sim.config.method;
+                assert!((v - 0.02112657).abs() < 2e-5, "{method:?} {td} {v}");
+                assert!(
+                    sim.stats.min_accepted > 1e-18,
+                    "{method:?} {td} {:e}",
+                    sim.stats.min_accepted
+                );
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
 fn rl_pulse_decays_through_subnormal_currents() -> Result<()> {
     let deck = parse_spice_str(
         "RL decay
