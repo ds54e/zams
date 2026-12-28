@@ -25,6 +25,17 @@ pub(super) fn set_period_step(sim: &mut Simulator, step: f64) {
     sim.config.max_step = cap;
 }
 
+pub(super) fn prepare_rates(sim: &mut Simulator, period: f64) -> Result<()> {
+    if sim.circuit.has_prescribed_rates() {
+        let dc = sim.at_initial_dc();
+        sim.circuit.prepare_periodic_rates(sim.time, period);
+        if dc {
+            sim.jump()?;
+        }
+    }
+    Ok(())
+}
+
 // A winding can have zero voltage and finite DC flux. Forming the
 // companion voltage subtracts terms of order flux/h, so even a stationary
 // transformer can inject roundoff into the propagated Newton correction.
@@ -120,12 +131,44 @@ impl ForcedOrbit {
             }
             solve(sim, cfg).map(Self)
         };
-        if let Some(step) =
-            rounded_period_step(sim, cfg.period).filter(|_| sim.circuit.channels.is_empty())
+        let step = rounded_period_step(sim, cfg.period);
+        // With explicit ddt constraints the last LU amplifies roundoff
+        // in integrated charge drift by 1/h. At a clock edge the seed
+        // can already be periodic. Try it on nearby finer meshes before
+        // continuation, keeping all closure and correction tests intact.
+        let rates_only = sim.circuit.fixed_corner(sim.time)
+            && sim.circuit.only_rate_storage()
+            && sim.config.initial_step == sim.config.max_step;
+        if sim.circuit.channels.is_empty()
+            && (step.is_some() || sim.circuit.has_prescribed_rates() || rates_only)
         {
             let mark = sim.snapshot()?;
             return sim.with_isolated_replay(&mark, &mut None, |s| {
-                set_period_step(s, step);
+                prepare_rates(s, cfg.period)?;
+                if let Some(step) = step {
+                    set_period_step(s, step);
+                }
+                if rates_only {
+                    let probe = Shooting {
+                        max_newton: 0,
+                        ..cfg
+                    };
+                    let original = s.config.initial_step;
+                    let n = (cfg.period / original).ceil();
+                    for extra in 0..=8 {
+                        match solve(s, probe) {
+                            Ok(orbit) => return Ok(Self(orbit)),
+                            Err(e) if crate::circuit::is_fatal_osdi_error(&e) => return Err(e),
+                            _ => (),
+                        }
+                        let h = cfg.period / (n + f64::from(extra + 1));
+                        if h < s.config.min_step || !h.is_finite() {
+                            break;
+                        }
+                        set_period_step(s, h);
+                    }
+                    set_period_step(s, original);
+                }
                 shoot(s)
             });
         }

@@ -72,6 +72,7 @@ impl PeriodicOrbit {
             sim.with_isolated_replay(&mark, &mut None, |s| {
                 s.prepare_event_shooting(factor, !strobe);
                 if section.is_none() {
+                    forced::prepare_rates(s, cfg.period)?;
                     if let Some(step) = forced::rounded_period_step(s, cfg.period) {
                         forced::set_period_step(s, step);
                     }

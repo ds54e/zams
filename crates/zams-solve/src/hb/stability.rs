@@ -2944,10 +2944,21 @@ fn driven_blocks_for_ac(
     Ok(Some(dynamic_slots((g, cap), &slots, &storage, ports)?))
 }
 
-fn intrinsic_devices(c: &Circuit) -> bool {
+fn intrinsic_device_count(c: &Circuit) -> usize {
     let core = &c.core;
-    core.layouts.is_empty()
-        && core.devices.len() == core.diode_charge_count + core.mos1_group.len() + core.bjts.len()
+    // A MOS1 with Meyer storage registers the gate separately from the
+    // channel. Its partition can be constant throughout a driven orbit.
+    let gates = core
+        .sens_devices
+        .ordinary()
+        .iter()
+        .filter(|(_, d)| matches!(d, crate::circuit::sens::Device::Mos1(_, Some(_), _)))
+        .count();
+    core.diode_charge_count + core.mos1_group.len() + gates + core.bjts.len()
+}
+
+fn intrinsic_devices(c: &Circuit) -> bool {
+    c.core.layouts.is_empty() && c.core.devices.len() == intrinsic_device_count(c)
 }
 
 // The behavioral adapter identifies its complete bound expression by the
@@ -3064,7 +3075,7 @@ fn affine_feedback(d: &dyn crate::DeviceEval, pinned: &[bool]) -> bool {
 // mask unless its feedback derivative is known to be constant.
 fn allows_sampled_drive(c: &Circuit) -> bool {
     let core = &c.core;
-    let intrinsic = core.diode_charge_count + core.mos1_group.len() + core.bjts.len();
+    let intrinsic = intrinsic_device_count(c);
     if core.devices.len() == intrinsic {
         return true;
     }

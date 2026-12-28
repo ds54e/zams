@@ -36,6 +36,127 @@ fn rows(run: std::process::Output) -> (String, Vec<Vec<f64>>) {
     )
 }
 
+fn prescribed(source: &str, law: &str, probe: &str, args: &[&str]) -> std::process::Output {
+    let dir = crate::test_dir::create("pss-rate");
+    let deck = format!(
+        "prescribed rate\nV1 a 0 {source} AC 1\nR1 a o 1k\nR2 o 0 1k\n{law}\n.tran 5n 60u 0 5n\n.end\n"
+    );
+    std::fs::write(dir.join("rate.sp"), deck).unwrap();
+    let run = |threads| {
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&dir)
+            .args([
+                "pss",
+                "--netlist",
+                "rate.sp",
+                "--period",
+                "10u",
+                "--probe",
+                probe,
+            ])
+            .args(args)
+            .args(["--threads", threads])
+            .output()
+            .unwrap()
+    };
+    let one = run("1");
+    let four = run("4");
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(one.status, four.status);
+    assert_eq!(one.stdout, four.stdout);
+    assert_eq!(one.stderr, four.stderr);
+    one
+}
+
+#[test]
+fn prescribed_expression_rates_repeat_on_a_sine() {
+    let sine = "SIN(.2 1 1e5)";
+    let charge = "C1 a 0 Q='1n*(x+0.5*x*x)'";
+    let square = "B1 q 0 V={1u*ddt(v(a)^2)}\nRQ q 0 1k";
+    for (law, probe, args) in [
+        ("C1 a 0 Q='1n*x'", "v(o)", &[][..]),
+        (charge, "i(V1)", &["--method", "be", "--start", "20.5u"]),
+        (square, "v(q)", &["--poincare"]),
+    ] {
+        let (_, data) = rows(prescribed(sine, law, probe, args));
+        assert!(data.len() > 1000);
+        for row in data {
+            let (s, c) = (TAU * 1e5 * row[0]).sin_cos();
+            let v = 0.2 + s;
+            let dv = TAU * 1e5 * c;
+            let expected = match probe {
+                "v(o)" => v / 2.,
+                "i(V1)" => -v / 2000. - 1e-9 * (1. + v) * dv,
+                _ => 2e-6 * v * dv,
+            };
+            assert!((row[1] - expected).abs() < 1e-11, "{row:?} vs {expected}");
+        }
+    }
+    // Both the independent source and the expression itself must repeat.
+    let drifting = "B1 q 0 V={1u*ddt(v(a)*time)}\nRQ q 0 1k";
+    for (source, law) in [("SIN(.2 1 50k)", charge), (sine, drifting)] {
+        let wrong = prescribed(source, law, "v(o)", &[]);
+        assert_eq!(wrong.status.code(), Some(4));
+        assert!(String::from_utf8_lossy(&wrong.stderr).contains("does not repeat"));
+    }
+}
+
+#[test]
+fn prescribed_rates_take_the_outgoing_slope_at_a_clock_corner() {
+    let pulse = "PULSE(0 1 0 1u 1u 4u 10u)";
+    let narrow = "PULSE(0 1 0 19.53125n 19.53125n 2.5u 10u)";
+    let cap = "C1 a 0 C='1n*(1+v(a))'";
+    let charge = "C1 a 0 Q='1n*x'";
+    let nonlinear = "C1 a 0 Q='1n*(x+0.5*x*x)'";
+    let rate = "B1 q 0 V={1u*ddt(v(a))}\nRQ q 0 1k";
+    let pwl = "PWL(0 .5 2.5u 1 7.5u .1 10u .5) R=0";
+    for (source, law, probe, args, expected) in [
+        (pulse, cap, "i(V1)", &[][..], -1e-3),
+        (pulse, charge, "i(V1)", &["--method", "be"], -1e-3),
+        (narrow, nonlinear, "i(V1)", &[], -1e-9 / 19.53125e-9),
+        (pulse, rate, "v(q)", &["--poincare"], 1.),
+        (pwl, rate, "v(q)", &[], 0.2),
+    ] {
+        let (_, data) = rows(prescribed(source, law, probe, args));
+        for row in [&data[0], data.last().unwrap()] {
+            assert!((row[1] - expected).abs() < 1e-12, "{row:?}");
+        }
+    }
+    let (_, data) = rows(prescribed(pulse, cap, "v(o)", &["--start", "1u"]));
+    for row in data {
+        let t = (row[0] * 1e6) % 10.;
+        let expected = 0.5 * t.min(6. - t).clamp(0., 1.);
+        assert!((row[1] - expected).abs() < 1e-12);
+    }
+    // Adding storage to the divider leaves the rate across the ideal
+    // source algebraic. Compare the full RC response on the same grid.
+    let load = "C2 o 0 1n";
+    let (_, reference) = rows(prescribed(pulse, load, "v(o)", &[]));
+    let (_, loaded) = rows(prescribed(pulse, &format!("{cap}\n{load}"), "v(o)", &[]));
+    assert_eq!(loaded.len(), reference.len());
+    for (row, expected) in loaded.iter().zip(reference) {
+        assert_eq!(row[0], expected[0]);
+        assert!((row[1] - expected[1]).abs() < 1e-12);
+    }
+    // The source sees 2 kOhm in parallel with a mean C of 1.5 nF.
+    let (_, pac) = rows(prescribed(
+        pulse,
+        cap,
+        "i(V1)",
+        &["--pac", "--frequency", "10k"],
+    ));
+    assert!((pac[0][3] + 5e-4).abs() < 1e-12);
+    assert!((pac[0][4] + TAU * 1e4 * 1.5e-9).abs() < 1e-11);
+    let (_, noise) = rows(prescribed(
+        pulse,
+        cap,
+        "v(o)",
+        &["--pnoise", "--frequency", "10k"],
+    ));
+    let thermal = 4. * 1.380649e-23 * 300.15 * 500.;
+    assert!((noise[0][1] / thermal - 1.).abs() < 1e-10);
+}
+
 #[test]
 fn high_q_forced_tank_closes_within_ten_newton_corrections() {
     for method in ["be", "trbdf2"] {

@@ -2,6 +2,78 @@ use super::*;
 use crate::{linear::Matrix, CircuitBuilder, GROUND};
 use std::cell::Cell;
 
+#[test]
+fn constant_meyer_partition_certifies_the_driven_gate_pole() -> Result<()> {
+    use crate::floquet::{ForcedOrbit, Shooting};
+    use crate::{Config, Method, Simulator};
+
+    let amp = "V1 in 0 SIN(1.3 0.2 1meg)
+               R1 in g 1k
+               M1 out g 0 0 nm w=20u l=2u
+               Vd vdd 0 5
+               Rd vdd out 5k";
+    let cap = "V1 in 0 SIN(2 0.2 1meg)
+               R1 in out 1k
+               M1 0 out 0 0 nm w=20u l=2u";
+    for (stage, dc, peak, gain) in [(amp, 4.05, 0.6, -3.), (cap, 2., 0.2, 1.)] {
+        let run = |threads| -> Result<_> {
+            let c = crate::parse_netlist(&format!(
+                "{stage}\n.model nm nmos(level=1 vto=0.7 kp=100u tox=20n)"
+            ))?;
+            c.set_osdi_workers(threads);
+            let out = c.node("out").unwrap();
+            let hb = c.harmonic_balance(1e6, 9)?;
+            // The 1k gate resistor and at most 69 fF change the ideal
+            // square-law amplitudes by less than 0.1 ppm at 1 MHz.
+            assert!((hb.harmonics[0][out.0].re - dc).abs() < 1e-7);
+            assert!((2. * hb.harmonics[1][out.0].abs() - peak).abs() < 1e-7);
+            let xf = c.hb_pxf(&hb, 1e4, (out, GROUND))?.points[9].gains[0];
+            assert!((xf.re - gain).abs() < 1e-7);
+            let mut rhs = vec![Z::default(); c.initial().len()];
+            rhs[c.branch("v1").unwrap().0].re = 1.;
+            let sim = Simulator::new(
+                c,
+                Config {
+                    method: Method::TrBdf2,
+                    initial_step: 1e-9,
+                    max_step: 1e-9,
+                    adaptive: false,
+                    osdi_workers: threads,
+                    ..Default::default()
+                },
+                vec![],
+                true,
+            )?;
+            let orbit = ForcedOrbit::shoot(
+                &sim,
+                Shooting {
+                    period: 1e-6,
+                    max_newton: 10,
+                    atol: 1e-9,
+                    rtol: 1e-7,
+                },
+            )?;
+            orbit.require_stable()?;
+            let pac = orbit.pac(1e4, &rhs, out, 0)?.sideband;
+            assert!((pac - xf).abs() < 1e-7);
+            let mut bits: Vec<_> = hb
+                .harmonics
+                .iter()
+                .flatten()
+                .chain([&xf, &pac])
+                .flat_map(|z| [z.re.to_bits(), z.im.to_bits()])
+                .collect();
+            for (t, x) in orbit.samples() {
+                bits.push(t.to_bits());
+                bits.extend(x.iter().map(|v| v.to_bits()));
+            }
+            Ok(bits)
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
+}
+
 // A commuting, periodically modulated rotation has exact log radius
 // equal to the mean growth. Its backward Euler damping is O(1/N).
 fn rotation(count: usize, growth: f64) -> Vec<Jacobian> {

@@ -1,8 +1,10 @@
-//! Fourier projection of independent sources onto the requested phase axes.
+//! Independent source drives for periodic shooting and harmonic balance.
 use super::{error, phase, Circuit, HbInputDiagnostic, Result, Source, Spectrum, GROUND, Z};
+use crate::circuit::SourceLimit;
 use crate::complex::ComplexSum;
 use crate::{Node, PulseWaveform};
 use std::f64::consts::{PI, TAU};
+use std::sync::Arc;
 
 fn duty(p: &PulseWaveform) -> f64 {
     (p.width + 0.5 * (p.rise + p.fall)) / p.period
@@ -114,6 +116,111 @@ fn pwl_term(w: &crate::RepeatingPwl, cycles: usize, k: usize) -> Z {
 }
 
 impl Circuit {
+    // PAC retains z = expr, y = dz/dt so the source perturbation reaches
+    // the rate. Only the private y row has the off-diagonal -z charge.
+    pub(crate) fn only_rate_storage(&self) -> bool {
+        if !self.core.has_periodic_source || self.core.devices.is_empty() || !self.has_storage() {
+            return false;
+        }
+        let mut rows = self.core.storage_rows.clone();
+        for d in &self.core.devices {
+            if d.0.behavioral_source().is_some() && d.0.has_nonlinear_charge() {
+                for (i, &row) in d.0.nodes().iter().enumerate().skip(3) {
+                    if row != GROUND && d.0.charge_entry(i, i - 1) {
+                        rows[row.0] = false;
+                    }
+                }
+            }
+        }
+        !rows.contains(&true)
+    }
+
+    pub(crate) fn has_prescribed_rates(&self) -> bool {
+        self.initial_source_jump() && self.core.smooth.iter().any(|s| s.0 == GROUND)
+    }
+
+    // Independent voltages are fixed for a perturbation of a rate RHS.
+    // Use the ordinary connectivity cuts on that homogeneous problem so
+    // a sensed supply current still connects the load to its controller.
+    fn algebraic_rates(&self) -> bool {
+        if !self.has_storage() {
+            return true;
+        }
+        let mut topology = self.clone();
+        let core = Arc::make_mut(&mut topology.core);
+        for (_, _, source) in &mut core.sources {
+            *source = Source::Dc(0.);
+        }
+        for source in core.named_sources.values_mut() {
+            source.ac = Z::default();
+        }
+        let rates: std::collections::BTreeSet<_> =
+            core.smooth.iter().flat_map(|s| [s.0, s.1]).collect();
+        topology.connected_components(&[]).is_ok_and(|plan| {
+            plan.components.iter().all(|block| {
+                !block.iter().any(|n| rates.contains(n))
+                    || !block.iter().any(|n| self.has_charge_storage(n.0))
+            })
+        })
+    }
+
+    // On a private shooting replay, compare missing curvature with the
+    // same fourth-order right stencil at both strobes. A step proportional
+    // to absolute time changes the truncation error and loses the slope at 0.
+    pub(crate) fn prepare_periodic_rates(&mut self, start: f64, period: f64) {
+        let algebraic = !self.core.periodic_current_jumps.is_empty() && self.algebraic_rates();
+        let core = Arc::make_mut(&mut self.core);
+        let clocks: Arc<[_]> = core
+            .periodic_current_jumps
+            .iter()
+            .map(|&i| core.sources[i].2.clone())
+            .collect();
+        for source in &mut core.smooth {
+            if source.0 != GROUND
+                || (clocks.is_empty() && (source.2)(start, SourceLimit::Normal).1.is_some())
+            {
+                continue;
+            }
+            let rate = source.2.clone();
+            let clocks = clocks.clone();
+            source.2 = Arc::new(move |t, limit| {
+                if !matches!(limit, SourceLimit::Normal) {
+                    return rate(t, limit);
+                }
+                // t + period and the next cycle's knot can round to
+                // opposite sides. Use the represented knot for both,
+                // and keep the curvature stencil inside its segment.
+                let next = |time| {
+                    clocks
+                        .iter()
+                        .filter_map(|s| s.next_periodic_break(time))
+                        .fold(f64::INFINITY, f64::min)
+                };
+                let tol = 8. * f64::EPSILON * t.abs().max(period);
+                let edge = next(t - tol);
+                let t = if (edge - t).abs() <= tol { edge } else { t };
+                let (v, slope) = rate(t, limit);
+                let slope = slope.unwrap_or_else(|| {
+                    let h = (period / 512.).min((next(t) - t) / 8.);
+                    let delta = |i| rate(t + i * h, limit).0 - v;
+                    (48. * delta(1.) - 36. * delta(2.) + 16. * delta(3.) - 3. * delta(4.))
+                        / (12. * h)
+                });
+                (v, Some(slope))
+            });
+        }
+        // Without stored charge the solve at a slope corner can directly
+        // use the outgoing rate. Keep the breakpoint, but avoid recording
+        // an incoming endpoint followed by a redundant charge projection.
+        if algebraic {
+            let laws = &mut core.laws;
+            laws.periodic_current_jumps.retain(|&i| {
+                matches!(&laws.sources[i].2, Source::RepeatingPwl(p)
+                    if p.points.windows(2).any(|w| w[0].0 == w[1].0 && w[0].1 != w[1].1))
+            });
+        }
+    }
+
     /// Parseval's identity gives the relative RMS of *all* omitted drive
     /// harmonics, including those between very narrow pulse edges.
     pub fn check_channel_drive(&self, f0: f64, k: usize) -> Result<f64> {
@@ -352,6 +459,23 @@ impl Circuit {
 mod tests {
     use super::*;
     use crate::CircuitBuilder;
+
+    #[test]
+    fn rate_driving_storage_keeps_its_incoming_limit() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let input = b.node("in");
+        let out = b.node("out");
+        let pulse = PulseWaveform::from_spice(&[0., 1., 0., 1., 1., 4., 10.], 0.1, 10.)?;
+        b.named_voltage("V1", input, GROUND, Source::Pulse(pulse), Z::default())?;
+        let rate = b.prescribed_voltage_derivative(input, GROUND, 1).unwrap();
+        b.vccs(out, GROUND, rate, GROUND, 1.);
+        b.resistor(out, GROUND, 1.);
+        b.capacitor(out, GROUND, 1.);
+        let mut circuit = b.build()?;
+        circuit.prepare_periodic_rates(0., 10.);
+        assert!(circuit.before_source_jump(0., 1.).is_some());
+        Ok(())
+    }
 
     #[test]
     fn voltage_phasor_and_derivative_survive_opposing_current_drives() -> Result<()> {
