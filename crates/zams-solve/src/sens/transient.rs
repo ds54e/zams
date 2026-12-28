@@ -443,21 +443,121 @@ D1 out 0 dm
     #[test]
     fn terminal_rejects_unknown_axis_before_replay_setup() -> Result<()> {
         let c = crate::parse_netlist(DIODE)?;
+        let params = ["v1.hi", "d1.unknown"].map(|s| DcMismatchParameter::Primitive(s.into()));
+        assert_rejected_before_replay(c, &params, "unsupported transient parameter d1.unknown")
+    }
+
+    fn assert_rejected_before_samples(c: &Circuit, param: &DcMismatchParameter, expected: &str) {
+        // Check both the empty preflight and an iterator that must never be polled.
+        let unread = || std::iter::from_fn(|| panic!("read a sample for {param:?}"));
+        for result in [
+            c.accumulate_transient::<true>(param, std::iter::empty(), 0.),
+            c.accumulate_transient::<true>(param, unread(), 0.),
+            c.transient_derivative(param, std::iter::empty()),
+            c.transient_derivative(param, unread()),
+        ] {
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains(expected), "{param:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn transient_rejects_invalid_primitive_axes_before_sampling() -> Result<()> {
+        let check = |c: &Circuit, valid: &str, invalid: &str| -> Result<()> {
+            // Prove the device is registered before trying its invalid axis.
+            let param = DcMismatchParameter::Primitive(valid.into());
+            c.accumulate_transient::<true>(&param, std::iter::empty(), 0.)?;
+            assert_rejected_before_samples(
+                c,
+                &DcMismatchParameter::Primitive(invalid.into()),
+                &format!("unsupported transient parameter {invalid}"),
+            );
+            Ok(())
+        };
+        let c = crate::parse_netlist(
+            "V1 in 0 1
+I1 0 out DC 1u SIN(0 1u 1meg)
+R1 in out 1k
+C1 out 0 1p
+G1 out 0 in 0 1m
+D1 out 0 dm
+M1 out in 0 0 nm W=4u L=1u
+Q1 out in 0 0 np
+J1 out in 0 nj
+.model dm d(is=1e-12 rs=10)
+.model nm nmos(level=1)
+.model np npn(bf=100)
+.model nj njf(beta=1m)",
+        )?;
+        for (valid, invalid) in [
+            ("v1.dc", "v1.offset"),
+            ("i1.offset", "i1.dc"),
+            ("r1", "r1.unknown"),
+            ("c1", "c1.unknown"),
+            ("g1", "g1.unknown"),
+            ("d1.is", "d1.unknown"),
+            ("d1.rs", "d1.rs.unknown"),
+            ("m1.w", "m1.unknown"),
+            ("q1.bf", "q1.unknown"),
+            ("j1.beta", "j1.unknown"),
+        ] {
+            check(&c, valid, invalid)?;
+        }
+
+        let mut b = CircuitBuilder::new();
+        let t = b.thermal_node("die");
+        b.rth(t, GROUND, 100.)?;
+        let [a, d] = ["l1", "l2"].map(|name| {
+            let p = b.node(name);
+            let branch = b.inductor(p, GROUND, 1e-6);
+            b.record_sens_primitive(name, 'l', None);
+            branch
+        });
+        b.mutual_inductance("k1", (a, d), (1e-6, 1e-6), 0.5);
+        let c = b.build()?;
+        check(&c, "l1", "l1.unknown")?;
+        check(&c, "k1", "k1.unknown")?;
+        check(&c, "rth[0]", "rth[1]")?;
+        check(&c, &format!("p_inj[{}]", t.0), &format!("p_inj[{}]", a.0))
+    }
+
+    fn assert_rejected_before_replay(
+        c: Circuit,
+        params: &[DcMismatchParameter],
+        expected: &str,
+    ) -> Result<()> {
         let out = c.node("out").unwrap();
         let config = crate::Config {
             chord_depth: 3,
             ..Default::default()
         };
         let mut sim = Simulator::new(c, config, vec![], true)?;
-        let params = ["v1.hi", "d1.unknown"].map(|s| DcMismatchParameter::Primitive(s.into()));
-        let err = terminal::solve(&mut sim, 1e-6, out, &params, 2).unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("unsupported transient parameter d1.unknown"));
+        let err = terminal::solve(&mut sim, 1e-6, out, params, 2).unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
         assert_eq!(sim.time, 0.);
         assert_eq!(sim.stats.accepted, 0);
         // Preparing even the lookahead would disable chord reuse.
         assert_eq!(sim.config.chord_depth, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_osdi_parameter_is_rejected_before_sampling_or_replay() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_resistor()?;
+        let out = b.node("out");
+        b.add_osdi_instance("resistor", &[], &[], &[], &[out, GROUND], 25.)?;
+        let c = b.build()?;
+        let expected = r#"UnknownParam("unknown")"#;
+        for scope in [ParamScope::Model, ParamScope::Instance] {
+            let param = DcMismatchParameter::Osdi(ScopedParam {
+                instance: 0,
+                name: "unknown".into(),
+                scope,
+                step: 1e-3,
+            });
+            assert_rejected_before_samples(&c, &param, expected);
+            assert_rejected_before_replay(c.clone(), &[param], expected)?;
+        }
         Ok(())
     }
 
@@ -641,27 +741,42 @@ Cload out 0 100f",
     fn mos1_multiplier_preserves_width_and_length_sensitivities() -> Result<()> {
         use crate::checkpoint_sens::{checkpointed_transient_sensitivity_with_mos1, Mos1Instance};
 
-        let c = crate::parse_netlist(
+        // In saturation each copy has R*Id = u² and Qd = -Cload*u for
+        // u = Vg - Vto. With RC = h, backward Euler halves the history
+        // weight. Binary fractions keep the accumulated 3:1 ratio exact.
+        let h = 2_f64.powi(-36);
+        let steps = 16;
+        let stop = f64::from(steps) * h;
+        let l = 2_f64.powi(-20);
+        let w = 4. * l;
+        let r = 4096.;
+        let cap = h / r;
+        let kp = 2. * l / (r * w);
+        let cox = 15. * cap / (4. * w * l);
+        let c = crate::parse_netlist(&format!(
             "Vdd dd 0 1.5
-Vg in 0 PWL(0 .35 1n .85)
-R1 dd out 4k
-mn out in 0 0 nch W=4u L=1u m=3
-.model nch nmos(level=1 vto=.42 kp=120u cox=3m)
-Cload out 0 100f",
-        )?;
+Vg in 0 PWL(0 .5 {stop} .75)
+R1 dd out {r}
+mn out in 0 0 nch W={w} L={l} m=3
+.model nch nmos(level=1 vto=.375 kp={kp} cox={cox} is=0 gmin=0)
+Cload out 0 {cap}"
+        ))?;
         let out = c.node("out").unwrap();
         let params =
             ["mn.w", "mn.l", "mn.m", "r1"].map(|s| DcMismatchParameter::Primitive(s.into()));
-        let start =
-            |threads| Simulator::new(c.clone(), fixed_steps(62.5e-12, threads), vec![], true);
+        let start = |threads| {
+            let mut cfg = fixed_steps(h, threads);
+            cfg.method = Method::BackwardEuler;
+            Simulator::new(c.clone(), cfg, vec![], true)
+        };
         let schedule = CheckpointSchedule::new(usize::MAX)?;
         let full =
-            checkpointed_transient_sensitivity(&mut start(1)?, 1e-9, out, &params, schedule)?;
+            checkpointed_transient_sensitivity(&mut start(1)?, stop, out, &params, schedule)?;
         // Keep the assembled m=3 stamp and pass the former copies=1
         // argument to MosPartial. Only the m axis should change.
         let legacy = checkpointed_transient_sensitivity_with_mos1(
             &mut start(1)?,
-            1e-9,
+            stop,
             out,
             &params,
             schedule,
@@ -673,10 +788,20 @@ Cload out 0 100f",
         }
         assert_eq!(legacy.gradients[2].nominal, 1.);
         assert_eq!(full.gradients[2].nominal, 3.);
-        assert_ne!(legacy.gradients[2].derivative, full.gradients[2].derivative);
+        let u0 = 0.5 - 0.375;
+        let du = 0.25 / f64::from(steps);
+        let expected = (1..=steps).fold(-u0 * u0, |previous, i| {
+            let u = u0 + f64::from(i) * du;
+            (previous + du - u * u) / 2.
+        });
+        assert_eq!(full.gradients[2].derivative.to_bits(), expected.to_bits());
+        assert_eq!(
+            legacy.gradients[2].derivative.to_bits(),
+            (3. * expected).to_bits()
+        );
         assert!(full.gradients[..3].iter().all(|g| g.derivative != 0.));
         for threads in [1, 4] {
-            let run = terminal::solve(&mut start(threads)?, 1e-9, out, &params, 3)?;
+            let run = terminal::solve(&mut start(threads)?, stop, out, &params, 3)?;
             assert_bounded(&run, 3);
             assert_same(&run, &full);
         }
@@ -758,30 +883,37 @@ Cload out 0 100f",
         b.record_sens_primitive("r2", 'r', None);
         b.capacitor(out, GROUND, q / 4.);
         b.record_sens_primitive("c1", 'c', None);
-        b.add_osdi_instance(
-            "quadratic",
-            &[("qcoef".into(), q)],
-            &[],
-            &[],
-            &[out, GROUND],
-            27.,
-        )?;
+        // Native evaluation stays serial below eight batches of 16 devices.
+        // Split each nonlinear branch across half the batches.
+        const COPIES: usize = 64;
+        let qcoef = q / COPIES as f64;
+        let model = [("qcoef".into(), qcoef)];
+        for pins in [[out, GROUND], [input, out]] {
+            for _ in 0..COPIES {
+                b.add_osdi_instance("quadratic", &model, &[], &[], &pins, 27.)?;
+            }
+        }
         let c = b.build()?;
+        let axis = |instance| {
+            DcMismatchParameter::Osdi(ScopedParam {
+                instance,
+                name: "qcoef".into(),
+                scope: ParamScope::Model,
+                step: qcoef * 1e-5,
+            })
+        };
         let params = [
+            axis(0),
+            axis(COPIES),
             DcMismatchParameter::Primitive("r1".into()),
             DcMismatchParameter::Primitive("r2".into()),
             DcMismatchParameter::Primitive("c1".into()),
-            DcMismatchParameter::Osdi(ScopedParam {
-                instance: 0,
-                name: "qcoef".into(),
-                scope: ParamScope::Model,
-                step: q * 1e-5,
-            }),
         ];
         let start = |threads| {
             let mut cfg = fixed_steps(h, threads);
             cfg.tral = Some(crate::TralConfig {
-                rho_v: 5e-3,
+                // Keep the entire input ramp inside the second branch's radius.
+                rho_v: 0.02,
                 ..Default::default()
             });
             Simulator::new(c.clone(), cfg, vec![], true)
@@ -800,18 +932,30 @@ Cload out 0 100f",
         let mut rhs = vec![0.; sim.x.len()];
         anchors.apply(0, &mut rhs);
         assert_eq!(rhs[out.0], 0.);
+        assert_eq!(rhs[input.0], 0.);
         anchors.apply(1, &mut rhs);
         assert_ne!(rhs[out.0], 0.);
+        assert_ne!(rhs[input.0], 0.);
 
+        let mut reference = start(1)?;
         let full = checkpointed_transient_sensitivity(
-            &mut start(1)?,
+            &mut reference,
             stop,
             out,
             &params,
             CheckpointSchedule::new(usize::MAX)?,
         )?;
+        assert!(full.gradients[0].derivative < 0.);
+        assert!(full.gradients[1].derivative > 0.);
         for threads in [1, 4] {
-            let run = terminal::solve(&mut start(threads)?, stop, out, &params, 2)?;
+            let mut sim = start(threads)?;
+            let run = terminal::solve(&mut sim, stop, out, &params, 2)?;
+            assert_eq!(sim.trajectory_digest(), reference.trajectory_digest());
+            let stats = sim.tral_arena_stats();
+            assert_eq!(stats.len(), 2 * COPIES);
+            assert!(stats
+                .iter()
+                .all(|s| s.active_evals > 0 && s.latent_hits > 0));
             assert_bounded(&run, 2);
             assert_same(&run, &full);
         }
