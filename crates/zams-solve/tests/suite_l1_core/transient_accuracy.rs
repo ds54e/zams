@@ -1217,6 +1217,98 @@ fn advance_rectifier(sim: &mut Simulator, stop: f64) -> Result<()> {
     Ok(())
 }
 
+fn check_rectifier_peak(sim: &mut Simulator, stop: f64, expected: f64, tol: f64) -> Result<()> {
+    let k = sim.circuit.node("k").unwrap();
+    let mut peak = sim.voltage(k);
+    while sim.time < stop {
+        assert!(sim.stats.accepted < 4000, "stalled at {} s", sim.time);
+        sim.step(stop)?;
+        peak = peak.max(sim.voltage(k));
+    }
+    assert_eq!(sim.stats.rejection_reasons.newton, 0);
+    // The v0.59.0 trap peak shifts by about 4 uV over the lead sweep.
+    // Other methods have different integration errors and sample times.
+    let method = sim.config.method;
+    let tol = if method == Method::SpiceTrap {
+        1e-5
+    } else {
+        tol
+    };
+    assert!((peak - expected).abs() < tol, "{method:?} gave {peak} V");
+    Ok(())
+}
+
+#[test]
+fn diode_rs_microohm_anode_leads_cross_turnoff() -> Result<()> {
+    let check = |source: &str, lead: &str, diode: &str, expected| {
+        check_transient_methods(
+            &format!(
+                "Half-wave rectifier with an anode lead
+V1 vin 0 {source}
+Rf vin s 1
+Rl s d {lead}
+{diode}
+Rk k 0 1k
+Ck k 0 1n
+.tran 50n 20u"
+            ),
+            |sim| check_rectifier_peak(sim, 20e-6, expected, 1e-4),
+        )
+    };
+    let sine = "SIN(0 5 50k)";
+    let diode = "D1 d k dm\n.model dm D(is=1e-14 rs=10m)";
+    for lead in [
+        "1u", "5u", "10u", "20u", "50u", "100u", "200u", "300u", "500u", "1m",
+    ] {
+        check(sine, lead, diode, 4.302768)?;
+    }
+    check("PULSE(0 5 1u 1u 1u 5u 15u)", "50u", diode, 4.302792)?;
+    // The equivalent explicit RS has the opposite card orientation.
+    check(
+        sine,
+        "50u",
+        "Rs j d 10m\nD1 j k dm\n.model dm D(is=1e-14)",
+        4.302768,
+    )
+}
+
+#[test]
+fn diode_rs_anode_lead_with_junction_capacitance_keeps_advancing() -> Result<()> {
+    check_transient_methods(
+        "Rectifier with junction capacitance
+V1 vin 0 SIN(0 5 2855)
+Rf vin s 0.2573
+Rl s d 3.722e-05
+D1 d k dm
+.model dm D(is=6.01e-13 n=1.5 rs=0.0624 cjo=50p)
+Rk k 0 1625
+Ck k 0 1.078e-06
+.tran 3.502e-06 0.0007005",
+        |sim| check_rectifier_peak(sim, 0.0007005, 4.106031, 1e-3),
+    )
+}
+
+#[test]
+fn diode_rs_anode_lead_keeps_mesh_and_other_supply_legs_nodal() -> Result<()> {
+    let circuit = parse_netlist(
+        ".model dm D(is=1e-14 rs=10m)
+D1 d 0 dm
+Rl d a 5e-5
+R1 d b 5e-5
+R2 b c 5e-5
+R3 c d 5e-5
+Va a 0 1
+R4 a x 5e-5
+R5 x 0 1",
+    )?;
+    let [d, a, b, c, x] = ["d", "a", "b", "c", "x"].map(|pin| circuit.node(pin).unwrap());
+    assert!(circuit.spice_resistor_probe(d, a, 5e-5).1.is_some());
+    for (p, n) in [(d, b), (b, c), (c, d), (a, x)] {
+        assert_eq!(circuit.spice_resistor_probe(p, n, 5e-5).1, None);
+    }
+    Ok(())
+}
+
 #[test]
 fn power_diode_isolated_bridge_crosses_zero_current() -> Result<()> {
     // The inductive references are from ngspice-47. For the resistive

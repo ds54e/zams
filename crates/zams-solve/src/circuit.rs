@@ -1848,7 +1848,7 @@ impl CircuitBuilder {
         }
     }
 
-    fn weak_return_links(&self) -> Vec<bool> {
+    fn weak_return_links(&self, junctions: Option<&std::collections::BTreeSet<Node>>) -> Vec<bool> {
         // Only a diagonal conductance can mask a return in the same KCL row.
         // Compare separate stamps: subtracting the link from the assembled
         // diagonal would itself lose a picosiemens return. Device derivatives
@@ -1869,6 +1869,33 @@ impl CircuitBuilder {
             }
         }
         let g = |term: usize| self.linear_branches[term].4;
+        // An explicit R card can stand in for diode RS. Follow unbranched
+        // leads before peeling consumes the incidence lists. Leaving the
+        // lead nodal next to an RS current row can lose the reverse current
+        // to roundoff in the lead's voltage drop.
+        let contacts = junctions.map(|pins| {
+            let rails: std::collections::BTreeSet<_> = self.voltage_terminals.iter().collect();
+            let mut reached = vec![false; self.linear_branches.len()];
+            let mut pending: Vec<_> = pins
+                .iter()
+                .copied()
+                .filter(|n| n.0 < incident.len())
+                .collect();
+            while let Some(pin) = pending.pop() {
+                for &term in &incident[pin.0] {
+                    if reached[term] || g(term) < Self::DC_SERIES_LIMIT.recip() {
+                        continue;
+                    }
+                    reached[term] = true;
+                    let (p, n, ..) = self.linear_branches[term];
+                    let next = if p == pin { n } else { p };
+                    if incident[next.0].len() == 2 && load[next.0] == 0. && !rails.contains(&next) {
+                        pending.push(next);
+                    }
+                }
+            }
+            reached
+        });
         for terms in &mut incident {
             terms.sort_unstable_by(|&a, &b| g(a).total_cmp(&g(b)));
         }
@@ -1901,6 +1928,11 @@ impl CircuitBuilder {
                 terms.push(term);
             }
         }
+        if let Some(contacts) = contacts {
+            for (link, contact) in promote.iter_mut().zip(contacts) {
+                *link &= contact;
+            }
+        }
         promote
     }
 
@@ -1909,7 +1941,7 @@ impl CircuitBuilder {
             return;
         }
         let weak = (self.series_branch_mode == SeriesBranchMode::SmallSignal)
-            .then(|| self.weak_return_links());
+            .then(|| self.weak_return_links(None));
         // A nonlinear terminal couples the link into the HB Krylov product.
         // Subtracting two megasiemens terms there can swamp the correction
         // even when the time-domain residual uses the voltage difference.
@@ -2006,6 +2038,11 @@ impl CircuitBuilder {
             for d in self.diodes.iter().filter(|d| d.area > 0.) {
                 if self.series_branch_mode == SeriesBranchMode::Standard {
                     junctions.extend([d.p, d.n]);
+                    // RS moves d.p to a private node. The external anode
+                    // remains a contact even if other devices share it.
+                    if let Some(i) = d.series_resistor {
+                        junctions.insert(self.resistors[i].0);
+                    }
                 }
                 if d.charge_device.is_none() || d.diffusion_only {
                     blocking.extend([d.p, d.n]);
@@ -2021,14 +2058,14 @@ impl CircuitBuilder {
             }
         }
         // A clamp on a low-ohm grid does not turn its mesh edges into RS.
-        let contact = |p, n, r| {
-            r > 1e-6 && r <= Self::DC_SERIES_LIMIT
-                && (junctions.contains(&p) || junctions.contains(&n))
-        };
-        let contacts = (!junctions.is_empty() && self.stiff_links.iter().any(|&(i, ..)| {
-            let (p, n, r) = self.resistors[i];
-            contact(p, n, r)
-        })).then(|| self.weak_return_links());
+        let contacts = (!junctions.is_empty()
+            && self.stiff_links.iter().any(|&(i, ..)| {
+                let (p, n, r) = self.resistors[i];
+                r > 1e-6
+                    && r <= Self::DC_SERIES_LIMIT
+                    && (junctions.contains(&p) || junctions.contains(&n))
+            }))
+        .then(|| self.weak_return_links(Some(&junctions)));
         // A DC current source sets the current at a passive leaf. Above 1 µΩ
         // keep the one-hop KCL sum in dc::Leaf for static current drives.
         // At or below 1 µΩ the explicit branch rule still applies.
@@ -2075,7 +2112,7 @@ impl CircuitBuilder {
                 None => {
                     floating.contains(&p)
                         || floating.contains(&n)
-                        || contact(p, n, r) && contacts.as_ref().is_some_and(|links| links[term])
+                        || contacts.as_ref().is_some_and(|links| links[term])
                         || r <= 1.
                             && (!self.inductors.is_empty() || !self.switches.is_empty())
                             && (blocking.contains(&p) || blocking.contains(&n))
