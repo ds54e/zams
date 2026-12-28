@@ -3,6 +3,13 @@ use crate::{
     circuit::{pwl_slope, pwl_value},
     error, Logic, Node, Result, SourceLine,
 };
+use std::sync::Arc;
+
+mod rng;
+mod runtime;
+pub use rng::VamsRng;
+use runtime::VamsRuntime;
+pub use runtime::{StatefulEventEvaluator, VamsEvent};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransitionId(pub(crate) usize);
@@ -76,6 +83,9 @@ pub(crate) struct Transition {
     points: Vec<(f64, f64)>,
     // An assignment starts driving after its transport delay.
     writers: Vec<(f64, Option<SourceLine>)>,
+    // The first bank entry carries the shared instance table and output log.
+    // The bank is already part of every trial, snapshot and disk checkpoint.
+    runtime: Option<Arc<VamsRuntime>>,
 }
 
 impl Transition {
@@ -108,6 +118,9 @@ impl Transition {
                 );
                 w.word(source.line as u64);
             }
+        }
+        if let Some(runtime) = &self.runtime {
+            runtime.encode(w);
         }
         Ok(())
     }
@@ -154,6 +167,9 @@ impl Transition {
                 Ok((time, writer))
             })
             .collect::<Result<_>>()?;
+        if let Some(runtime) = &mut self.runtime {
+            Arc::make_mut(runtime).decode(r)?;
+        }
         Ok(())
     }
 
@@ -164,10 +180,14 @@ impl Transition {
         // Including the declared origin versions the checkpoint layout while
         // keeping the key independent of the ramp in flight.
         h.numbers(&[self.delay, self.rise, self.fall, self.initial]);
+        if let Some(runtime) = &self.runtime {
+            runtime.hash_params(h);
+        }
     }
     pub(crate) fn point_bytes(&self) -> usize {
         self.points.capacity() * std::mem::size_of::<(f64, f64)>()
             + self.writers.capacity() * std::mem::size_of::<(f64, Option<SourceLine>)>()
+            + self.runtime.as_deref().map_or(0, VamsRuntime::point_bytes)
     }
     pub(crate) fn new(branch: Node, initial: f64, delay: f64, rise: f64, fall: f64) -> Self {
         Self {
@@ -181,6 +201,7 @@ impl Transition {
             interrupted: None,
             points: vec![(0., initial)],
             writers: Vec::new(),
+            runtime: None,
         }
     }
     pub(crate) fn value(&self, t: f64) -> f64 {
@@ -395,20 +416,63 @@ impl Trigger {
 }
 
 #[derive(Clone, Debug)]
+enum Evaluator {
+    Plain(Arc<dyn EventEvaluator>),
+    Stateful(usize, Arc<dyn StatefulEventEvaluator>),
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct EventBinding {
     triggers: Vec<Trigger>,
     slots: Vec<TransitionId>,
     ramps: Vec<TransitionId>,
-    evaluator: std::sync::Arc<dyn EventEvaluator>,
+    evaluator: Evaluator,
 }
 
 impl crate::CircuitBuilder {
     pub fn bind_events(
         &mut self,
+        triggers: Vec<Trigger>,
+        slots: Vec<TransitionId>,
+        ramps: Vec<TransitionId>,
+        evaluator: Arc<dyn EventEvaluator>,
+    ) -> Result<()> {
+        self.bind_evaluator(triggers, slots, ramps, |_| Ok(Evaluator::Plain(evaluator)))
+    }
+
+    /// Bind one instance with a solver-owned random stream and `$strobe`
+    /// history. Use the full hierarchical path, independent of work order.
+    pub fn bind_stateful_events(
+        &mut self,
+        instance_path: &str,
+        base_seed: u64,
+        triggers: Vec<Trigger>,
+        slots: Vec<TransitionId>,
+        ramps: Vec<TransitionId>,
+        evaluator: Arc<dyn StatefulEventEvaluator>,
+    ) -> Result<()> {
+        if instance_path.is_empty() {
+            return Err(error("empty VAMS instance path"));
+        }
+        self.bind_evaluator(triggers, slots, ramps, |builder| {
+            if builder.transitions.is_empty() {
+                // A monitor with no voltage outputs still needs checkpoint
+                // storage. One private held zero serves the whole bank.
+                let node = builder.private_node();
+                builder.transition_voltage(node, crate::GROUND, 0., 0., f64::MAX, f64::MAX)?;
+            }
+            let runtime = builder.transitions[0].runtime.get_or_insert_default();
+            let instance = Arc::make_mut(runtime).register(instance_path.into(), base_seed)?;
+            Ok(Evaluator::Stateful(instance, evaluator))
+        })
+    }
+
+    fn bind_evaluator(
+        &mut self,
         mut triggers: Vec<Trigger>,
         slots: Vec<TransitionId>,
         ramps: Vec<TransitionId>,
-        evaluator: std::sync::Arc<dyn EventEvaluator>,
+        bind: impl FnOnce(&mut Self) -> Result<Evaluator>,
     ) -> Result<()> {
         if slots
             .iter()
@@ -423,6 +487,7 @@ impl crate::CircuitBuilder {
                 g.add_action(Assignment::Event { model, event })?;
             }
         }
+        let evaluator = bind(self)?;
         self.event_bindings.push(EventBinding {
             triggers,
             slots,
@@ -489,7 +554,17 @@ impl crate::Circuit {
             .iter()
             .map(|id| self.transitions[id.0].target)
             .collect();
-        let levels = b.evaluator.fire(event, time, x, &mut slots)?;
+        let mut effects = None;
+        let levels = match &b.evaluator {
+            Evaluator::Plain(vm) => vm.fire(event, time, x, &mut slots)?,
+            Evaluator::Stateful(instance, vm) => {
+                let runtime = self.transitions[0].runtime.as_ref().unwrap();
+                let mut trial = runtime.begin(*instance, time)?;
+                let levels = vm.fire(event, time, x, &mut slots, &mut trial)?;
+                effects = Some(trial);
+                levels
+            }
+        };
         if levels.len() != b.ramps.len() || slots.iter().chain(&levels).any(|v| !v.is_finite()) {
             return Err(error("invalid event outputs"));
         }
@@ -502,6 +577,14 @@ impl crate::Circuit {
         }
         for (id, value) in b.ramps.iter().zip(levels) {
             changed |= bank[id.0].drive(time, value, min_step, initial, None)?;
+        }
+        if let Some(trial) = effects {
+            let effects_changed = Arc::make_mut(bank[0].runtime.as_mut().unwrap()).commit(trial);
+            // Initialization edits the live bank. Only drive changes need
+            // another DC solve. Transient endpoints publish the trial bank
+            // via event projection, even for a monitor. Timers are scheduled
+            // once per endpoint and settling consumes each guard edge once.
+            changed |= !initial && effects_changed;
         }
         Ok(changed)
     }
