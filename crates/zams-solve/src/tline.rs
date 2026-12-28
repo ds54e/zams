@@ -589,6 +589,85 @@ impl Core {
 }
 
 impl Circuit {
+    // Shortest effective ramp and peak voltage and current slew.
+    fn line_drive(&self) -> (f64, f64, f64) {
+        let mut ramp = f64::INFINITY;
+        let mut voltage = 0_f64;
+        let mut current = 0_f64;
+        for (p, _, source) in &self.core.sources {
+            let (edge, slew) = match source {
+                Source::Pwl(points) | Source::RepeatingPwl(RepeatingPwl { points, .. }) => {
+                    // Dense samples of a smooth drive are not separate
+                    // full-scale transitions. Use swing / maximum slew.
+                    let (lo, hi) = points
+                        .iter()
+                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &(_, v)| {
+                            (lo.min(v), hi.max(v))
+                        });
+                    let slew = points
+                        .windows(2)
+                        .filter(|p| p[1].0 > p[0].0)
+                        .map(|p| (p[1].1 - p[0].1).abs() / (p[1].0 - p[0].0))
+                        .fold(0., f64::max);
+                    if slew == 0. {
+                        continue;
+                    }
+                    ((hi - lo) / slew, slew)
+                }
+                Source::Pulse(p) => {
+                    let edge = source.min_edge_time_before(f64::INFINITY);
+                    (edge, (p.hi - p.lo).abs() / edge)
+                }
+                Source::Analytic(w) => {
+                    let slew = w.sine_derivative().and_then(|d| d.absolute_bound());
+                    (f64::INFINITY, slew.unwrap_or(0.))
+                }
+                Source::Dc(_) => continue,
+            };
+            if edge > 0. {
+                ramp = ramp.min(edge);
+            }
+            if *p != GROUND && self.source_branch(p.0) {
+                voltage = voltage.max(slew);
+            } else {
+                current = current.max(slew);
+            }
+        }
+        (ramp, voltage, current)
+    }
+
+    // Undelayed rational RLGC fits stamp a cell mean but advance their
+    // state to the endpoint. The next LTE probe sees the difference even
+    // as its own step goes to zero. Resolve the launch before accepting it.
+    fn held_line_step(
+        &self,
+        channel: &crate::passive::Channel,
+        mut slew: f64,
+        current: f64,
+    ) -> f64 {
+        if current > 0. {
+            // Convert current slew to volts at the port reference. The two
+            // off-diagonal scattering_port coefficients multiply to -2/Z0.
+            for a in channel.waves.iter() {
+                for &(p, g) in self.core.g.row(a.0) {
+                    if p != a.0 && g != 0. {
+                        slew = slew.max(current * 2. / (g * self.core.g.get(p, a.0)).abs());
+                    }
+                }
+            }
+        }
+        if slew == 0. || !slew.is_finite() {
+            return f64::INFINITY;
+        }
+
+        // A ramp changes by S*h and a pole responds on the scale |p|*h.
+        // Keep S*|p|*h² within VNTOL even at the onset of the ramp. The
+        // unit numerator in (12*reltol)^(1/3) gives the fastest pole time
+        // without clipping it to the steady driving frequency.
+        let pole_time = channel.modal_step_limit(f64::INFINITY, true, 1. / 12.);
+        (self.core.tolerances[2] / slew * pole_time).sqrt()
+    }
+
     // A disk image can restore a historical realization with a different
     // propagation bound than the one built for a fresh simulation.
     pub(crate) fn refresh_line_bound(&mut self) {
@@ -604,34 +683,7 @@ impl Circuit {
             .fold(f64::INFINITY, f64::min);
         let cascade = self.core.tlines.iter().any(|line| line.internal);
         if cascade || !self.channels.is_empty() {
-            let ramp = self
-                .core
-                .sources
-                .iter()
-                .map(|(_, _, source)| match source {
-                    Source::Pwl(points) | Source::RepeatingPwl(RepeatingPwl { points, .. }) => {
-                        // Dense samples of a smooth drive are not separate
-                        // full-scale transitions. Use swing / maximum slew.
-                        let (lo, hi) = points
-                            .iter()
-                            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &(_, v)| {
-                                (lo.min(v), hi.max(v))
-                            });
-                        let slew = points
-                            .windows(2)
-                            .filter(|p| p[1].0 > p[0].0)
-                            .map(|p| (p[1].1 - p[0].1).abs() / (p[1].0 - p[0].0))
-                            .fold(0., f64::max);
-                        if slew > 0. {
-                            (hi - lo) / slew
-                        } else {
-                            f64::INFINITY
-                        }
-                    }
-                    _ => source.min_edge_time_before(f64::INFINITY),
-                })
-                .filter(|&t| t > 0.)
-                .fold(f64::INFINITY, f64::min);
+            let (ramp, voltage, current) = self.line_drive();
             if cascade {
                 // Each linear interpolation adds up to h²/4 of time variance.
                 // Across 33 flights keep the rms spread below 2.3% of a ramp.
@@ -647,6 +699,14 @@ impl Circuit {
             let jump = !self.core.source_jumps.is_empty() || !self.core.pulse_resets.is_empty();
             for channel in self.channels.iter() {
                 bound = bound.min(channel.modal_step_limit(hz, jump, self.core.tolerances[0]));
+                // Only an RLGC fit without a flight uses the held rule.
+                // Exclude measured nports and explicit transport models.
+                if channel.fit_band_hz().is_some()
+                    && channel.measured_through().is_none()
+                    && channel.flight_time().is_none()
+                {
+                    bound = bound.min(self.held_line_step(channel, voltage, current));
+                }
             }
         }
         if self.core.line_bound != bound {

@@ -6,6 +6,54 @@ use zams_solve::{
 };
 
 #[test]
+fn high_loss_line_resolves_the_launch_with_embedded_lte() -> Result<()> {
+    // Invert the loaded line's ABCD response at 180, 220 and 320 ps.
+    // Summing 3600 harmonics of an isolated pulse on a 12 ns period
+    // leaves less than a microvolt of tail from the preceding pulse.
+    for (loss, reference) in [
+        ("r=50k", [0.000438835, 0.016600058, 0.138658366]),
+        ("g=30", [0.001276988, 0.017680023, 0.049319109]),
+    ] {
+        let circuit = parse_netlist(&format!(
+            "V1 in 0 PULSE(0 1 100p 50p 50p 400p 2n)
+Rs in a 50
+O1 a 0 b 0 m
+.model m LTRA(len=0.01 l=250n c=200p {loss})
+Rl b 0 1k"
+        ))?;
+        let far = circuit.node("b").unwrap();
+        let run = |method, osdi_workers, atol| -> Result<_> {
+            let config = Config {
+                method,
+                initial_step: 0.2e-12,
+                max_step: 20e-12,
+                atol,
+                osdi_workers,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(circuit.clone(), config, vec![], true)?;
+            let mut trace = Vec::new();
+            for (ps, expected) in [180., 220., 320.].into_iter().zip(reference) {
+                sim.advance(ps * 1e-12)?;
+                let v = sim.voltage(far);
+                assert!(
+                    (v - expected).abs() < 1e-4,
+                    "{method:?} {loss} {ps} ps: {v}"
+                );
+                trace.push(v.to_bits());
+            }
+            Ok((sim.trajectory_hash, trace))
+        };
+        for method in [Method::BackwardEuler, Method::TrBdf2] {
+            for atol in [circuit.newton_tolerances()[2], Config::default().atol] {
+                assert_eq!(run(method, 1, atol)?, run(method, 4, atol)?);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn matched_fanout_does_not_multiply_arrivals() -> Result<()> {
     let c = parse_netlist(
         "V1 a 0 PULSE(0 1 1n 1n 1n 5n 20n)

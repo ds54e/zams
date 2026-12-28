@@ -306,6 +306,15 @@ fn switched_matched_through_preserves_the_flight_front() -> Result<()> {
 
 #[test]
 fn delayed_pole_drives_a_capacitive_receiver_without_launch_steps() -> Result<()> {
+    check_delayed_pole(&[0., 1., 50., 200.], false)
+}
+
+#[test]
+fn delayed_pole_drives_clamps_without_junction_charge() -> Result<()> {
+    check_delayed_pole(&[0.], true)
+}
+
+fn check_delayed_pole(loads_ff: &[f64], clamps: bool) -> Result<()> {
     // Fit the matched channel on the Touchstone importer's training grid.
     let hz: Vec<_> = (0..=1000)
         .filter(|k| k % 5 != 3)
@@ -321,7 +330,7 @@ fn delayed_pole_drives_a_capacitive_receiver_without_launch_steps() -> Result<()
         })
         .collect();
     let model = Arc::new(PassiveModel::fit(2, &hz, &data, 1, None)?);
-    for ff in [0., 1., 50., 200.] {
+    for &ff in loads_ff {
         let mut b = CircuitBuilder::new();
         let [src, tx, rx] = ["src", "tx", "rx"].map(|name| b.node(name));
         b.voltage(
@@ -343,6 +352,17 @@ fn delayed_pole_drives_a_capacitive_receiver_without_launch_steps() -> Result<()
             b.capacitor(rx, GROUND, ff * 1e-15);
         }
         b.passive_nport(&[(tx, GROUND, 50.), (rx, GROUND, 50.)], model.clone())?;
+        let diode = DiodeModel {
+            vt: 300.15 * (1.380649e-23 / 1.602176634e-19),
+            rs: 2.,
+            ..Default::default()
+        };
+        if clamps {
+            let rail = b.node("vdd");
+            b.voltage(rail, GROUND, Source::Dc(0.4));
+            b.diode_model(rx, rail, diode)?;
+            b.diode_model(GROUND, rx, diode)?;
+        }
         let circuit = b.build()?;
         // Unit ramp through the channel pole and (50 || 50) ohms times C,
         // in ps. The falling edge starts 2100 ps after the rising edge.
@@ -363,7 +383,20 @@ fn delayed_pole_drives_a_capacitive_receiver_without_launch_steps() -> Result<()
         };
         let exact = |ps: f64| {
             let t = ps - 810.;
-            ramp(t) - ramp(t - 100.) - ramp(t - 2100.) + ramp(t - 2200.)
+            let wave = ramp(t) - ramp(t - 100.) - ramp(t - 2100.) + ramp(t - 2200.);
+            if !clamps {
+                return wave;
+            }
+            // The matched load sees a 25 ohm Thevenin resistance. Solve
+            // the upper clamp's Shockley law including its series drop.
+            // Reverse leakage shifts the terminal voltage by less than 1 pV.
+            let r = 25. + diode.rs;
+            let mut i = 0.;
+            for _ in 0..5 {
+                let current = diode.isat * ((wave - 0.4 - r * i) / diode.vt).exp();
+                i += (current - i) / (1. + r * current / diode.vt);
+            }
+            wave - 25. * i
         };
         for method in [
             Method::SpiceTrap,
@@ -396,7 +429,8 @@ fn delayed_pole_drives_a_capacitive_receiver_without_launch_steps() -> Result<()
                         ps += 20.;
                     }
                 }
-                assert!(peak < 1e-3, "{method:?} {ff} fF: {peak} V");
+                let limit = if clamps { 2e-4 } else { 1e-3 };
+                assert!(peak < limit, "{method:?} {ff} fF clamps={clamps}: {peak} V");
                 if ff == 50. {
                     assert!((crossing - 884.936).abs() < 0.1, "{method:?} {crossing} ps");
                 }
