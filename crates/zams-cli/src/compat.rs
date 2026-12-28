@@ -293,9 +293,11 @@ impl ControlChecks {
         // Keep the bound deck intact. Removing a bad fmax during card recovery
         // would make valid settings on other cards appear to lack an fmax.
         let mut issues = self.noise.borrow_mut();
+        let mut unlocated = Ok(());
         for monitor in &deck.soa {
             let Some(origin) = &monitor.origin else {
-                return crate::sim::noise::reject_unsupported(deck, "limit monitor");
+                unlocated = crate::sim::noise::reject_unsupported(deck, "limit monitor");
+                continue;
             };
             let site = (origin.file.clone(), origin.line);
             if issues.contains_key(&site) {
@@ -303,35 +305,124 @@ impl ControlChecks {
             }
             // Lowering turns .biaschk into .assert. Deferred includes may
             // only become visible during elaboration.
-            let name = self
-                .monitors
-                .get(&site)
-                .cloned()
-                .unwrap_or_else(|| split(&source_card(origin)).0.to_ascii_lowercase());
+            let name = self.monitors.get(&site).cloned().unwrap_or_else(|| {
+                source_card(origin)
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("limit monitor")
+                    .to_ascii_lowercase()
+            });
             if let Err(e) = crate::sim::noise::reject_unsupported(deck, &name) {
                 issues.insert(site, format!("{origin}: {e}"));
             }
         }
-        if let Err(e) = deck.noise_config(circuit, &BTreeMap::new(), stop) {
-            let reason = e.to_string();
-            // Model checks can already identify the offending device.
-            if diagnostic_origin(&reason).is_some() {
-                return Err(e);
-            }
-            // Separate .options cards can supply individual settings. Use
-            // the one named by the simulator, or the first for missing fmax.
-            let key = deck.options.keys().find(|k| {
-                k.strip_prefix("trannoise_")
-                    .is_some_and(|name| reason.contains(name))
-            });
-            let Some(origin) = deck.option_origins.get(key.unwrap_or(first)) else {
-                return Err(e);
+
+        let mut setting = |key: &str, reason: String| {
+            let Some(origin) = deck.option_origins.get(key) else {
+                if unlocated.is_ok() {
+                    unlocated = Err(reason.into());
+                }
+                return;
             };
             issues
                 .entry((origin.file.clone(), origin.line))
-                .or_insert_with(|| format!("{origin}: {reason}"));
+                .or_insert_with(|| noise_setting_message(deck, origin, &reason));
+        };
+        // Run both stages of noise_config even when settings fail. Device
+        // validation only needs to know whether a bandwidth was requested.
+        let flags = BTreeMap::new();
+        let config = match deck.transient_noise_settings(&flags, stop) {
+            Ok(config) => config,
+            Err(e) => {
+                let reason = e.to_string();
+                // A rejected value can itself spell another option's name.
+                let cause = reason
+                    .split_once(':')
+                    .map_or(reason.as_str(), |(head, _)| head);
+                let key = deck.options.keys().find(|k| {
+                    k.strip_prefix("trannoise_")
+                        .is_some_and(|name| cause.contains(name))
+                });
+                let failed = key.unwrap_or(first);
+                setting(failed, reason);
+                for (key, value) in &deck.options {
+                    if deck.option_origins.get(key) == deck.option_origins.get(failed) {
+                        continue;
+                    }
+                    if let Some(reason) = other_noise_error(deck, stop, key, value) {
+                        setting(key, reason);
+                    }
+                }
+                zams_solve::Config {
+                    noise_fmax: deck.options.contains_key("trannoise_fmax").then_some(1.),
+                    ..Default::default()
+                }
+            }
+        };
+        if let Err(e) = deck.validate_noise_config(circuit, &config, &flags) {
+            let reason = e.to_string();
+            // Diode and native errors can name the bound device without a path.
+            let origin = diagnostic_origin(&reason).or_else(|| {
+                let (name, _) = reason.split_once(": ")?;
+                deck.elements()
+                    .iter()
+                    .find(|e| e.name == name)?
+                    .location
+                    .clone()
+            });
+            if let Some(origin) = origin {
+                issues.entry((origin.file, origin.line)).or_insert(reason);
+            } else if reason.starts_with("--noise-flicker:") {
+                setting("trannoise_flicker", reason);
+            } else {
+                setting(first, reason);
+            }
         }
-        Ok(())
+        unlocated
+    }
+}
+
+fn noise_setting_message(deck: &deck::LoadedDeck, origin: &SourceLine, reason: &str) -> String {
+    if deck.coordinates.is_empty() {
+        return format!("{origin}: {reason}");
+    }
+    let point = deck
+        .coordinates
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{origin}: {reason} (sweep point {point})")
+}
+
+// Only for diagnostics after transient_noise_settings has rejected the point.
+// Seed and scale parsing precede the fmax bounds, but a negative scale is checked last.
+fn other_noise_error(deck: &deck::LoadedDeck, stop: f64, key: &str, value: &str) -> Option<String> {
+    match key {
+        "trannoise_seed" => crate::integer::<u64>(value)
+            .err()
+            .map(|e| format!("--noise-seed: {e}")),
+        "trannoise_scale" => match crate::expr::scalar(value) {
+            Err(e) => Some(format!("--noise-scale: {e}")),
+            Ok(x) if x < 0. => Some("noise scale must be nonnegative".into()),
+            _ => None,
+        },
+        "trannoise_fmax" => {
+            // A missing tmax or an unparseable fmax is already the first error.
+            let hz = if value.eq_ignore_ascii_case("auto") {
+                0.25 / deck.tran_max_step()?
+            } else {
+                crate::expr::scalar(value).ok()?
+            };
+            if !hz.is_finite() || hz <= 0. || !(0.5 / hz).is_finite() {
+                Some("noise fmax must define a finite positive cell width".into())
+            } else if hz * stop > 5_000_000. {
+                Some("transient noise exceeds the limit of 1e7 cells (2*fmax*tstop)".into())
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -1165,6 +1256,10 @@ mod tests {
     use crate::{machine::object, Scratch};
 
     fn check(cards: &str, args: &[&str], issue: Option<&str>) -> Result<()> {
+        check_tail(cards, args, issue.as_slice())
+    }
+
+    fn check_tail(cards: &str, args: &[&str], issues: &[&str]) -> Result<()> {
         let dir = Scratch::new()?;
         let path = dir.0.join("noise.sp");
         let src = format!("* RC\nR1 out 0 1k\nC1 out 0 1p\n.tran 1n 1u\n{cards}");
@@ -1176,19 +1271,25 @@ mod tests {
         let text = String::from_utf8(out)?;
         let report = object(&text)?;
         assert_eq!(report["silent_ignores"], "0", "{text}");
-        if let Some(reason) = issue {
-            assert_eq!(code, ExitCode::from(3), "{text}");
-            assert_eq!(report["unsupported_count"], "1", "{text}");
-            let rows = crate::machine::array(report["cards"])?;
-            let row = object(rows.last().unwrap())?;
-            assert_eq!(row["status"], r#""unsupported""#, "{text}");
-            assert_eq!(row["card"], quoted(src.lines().last().unwrap()));
-            assert_eq!(row["file"], quoted(&path.to_string_lossy()));
-            assert_eq!(row["line"], src.lines().count().to_string());
-            assert!(row["diagnostic"].contains(reason), "{text}");
-        } else {
+        assert_eq!(
+            report["unsupported_count"],
+            issues.len().to_string(),
+            "{text}"
+        );
+        if issues.is_empty() {
             assert_eq!(code, ExitCode::SUCCESS, "{text}");
-            assert_eq!(report["unsupported_count"], "0", "{text}");
+            return Ok(());
+        }
+        assert_eq!(code, ExitCode::from(3), "{text}");
+        let rows = crate::machine::array(report["cards"])?;
+        for (offset, &reason) in issues.iter().rev().enumerate() {
+            let row = object(rows[rows.len() - 1 - offset])?;
+            let line = src.lines().count() - offset;
+            assert_eq!(row["status"], r#""unsupported""#, "{text}");
+            assert_eq!(row["card"], quoted(src.lines().nth(line - 1).unwrap()));
+            assert_eq!(row["file"], quoted(&path.to_string_lossy()));
+            assert_eq!(row["line"], line.to_string());
+            assert!(row["diagnostic"].contains(reason), "{text}");
         }
         Ok(())
     }
@@ -1315,17 +1416,27 @@ D4 p 0 local
 
     #[test]
     fn trannoise_reports_each_active_card_once_across_sweep_points() -> Result<()> {
+        check_noise_sweep("1g 0")
+    }
+
+    #[test]
+    fn trannoise_bad_first_point_keeps_later_conflicts() -> Result<()> {
+        check_noise_sweep("0 1g")
+    }
+
+    fn check_noise_sweep(points: &str) -> Result<()> {
         let dir = Scratch::new()?;
         let path = dir.0.join("sweep.sp");
         std::fs::write(dir.0.join("limits.inc"), "* limits\n.biaschk v(p) max=3\n")?;
         std::fs::write(
             &path,
-            "* RC
+            format!(
+                "* RC
 R1 out 0 1k
 C1 out 0 1p
 .tran 1n 1u
-.step param bw list 1g 0
-.trannoise fmax={bw}
+.step param bw list {points}
+.trannoise fmax={{bw}}
 .assert v(out) 1
 .if (bw)
 .soa v(out) 2
@@ -1338,7 +1449,8 @@ X1 out cell
 .if 0
 .assert v(out) 4
 .endif
-.end",
+.end"
+            ),
         )?;
         for mode in [None, Some("tran"), Some("trannoise")] {
             let mut args = vec![path.display().to_string()];
@@ -1351,14 +1463,81 @@ X1 out cell
             assert_eq!(code, ExitCode::from(3), "{text}");
             for expected in [
                 "sweep.sp:6 unsupported .trannoise fmax={bw}",
+                "finite positive cell width (sweep point bw=0)",
                 "sweep.sp:7 unsupported .assert v(out) 1",
                 "sweep.sp:9 unsupported .soa v(out) 2",
                 "limits.inc:2: .biaschk does not support transient noise",
-                "4 unsupported, 0 silent ignores",
             ] {
                 assert!(text.contains(expected), "{text}");
             }
+            assert!(
+                text.ends_with("4 unsupported, 0 silent ignores\n"),
+                "{text}"
+            );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn trannoise_reports_separate_bad_settings_and_device() -> Result<()> {
+        let cards = ".trannoise fmax=0\n.options trannoise_scale=-1";
+        let fmax = "finite positive cell width";
+        let scale = "noise scale must be nonnegative";
+        for args in [
+            &[][..],
+            &["--analysis", "tran"],
+            &["--analysis", "trannoise"],
+        ] {
+            check_tail(cards, args, &[fmax, scale])?;
+            check_tail(
+                &format!(".model rm r(kf=1e-14)\n{cards}\nR2 out 0 rm 1k"),
+                args,
+                &[fmax, scale, "requires explicit flicker noise selection"],
+            )?;
+        }
+        check_tail(
+            &format!("{cards}\n.options trannoise_seed=-1\n.options trannoise_flicker=maybe"),
+            &[],
+            &[fmax, scale, "--noise-seed", "flicker requires yes or no"],
+        )?;
+        check_tail(
+            &format!(".model dm d(kf=1e-24)\n{cards}\nD1 out 0 dm"),
+            &[],
+            &[fmax, scale, "non-white 1/f diode"],
+        )?;
+        check(
+            ".trannoise fmax=1g\n.options trannoise_scale=fmax",
+            &[],
+            Some("--noise-scale: invalid scalar fmax"),
+        )?;
+        check(".trannoise fmax=0 scale=-1", &[], Some(fmax))
+    }
+
+    #[test]
+    fn trannoise_unlocated_monitor_keeps_other_diagnostics() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("limits.sp");
+        std::fs::write(
+            &path,
+            "* RC\nR1 out 0 1k\n.tran 1n 1u\n.trannoise fmax=0\n.soa v(out) 1\n.end",
+        )?;
+        let mut deck = deck::load_transient_deck(&path, &BTreeMap::new())?;
+        let circuit = deck.circuit()?;
+        deck.soa[0].origin.as_mut().unwrap().line = 99;
+        deck.soa
+            .insert(0, crate::soa::Monitor::new("v(out)".into(), 2.)?);
+        let checks = ControlChecks {
+            program: None,
+            monitors: BTreeMap::new(),
+            noise: NoiseIssues::default(),
+        };
+        let err = checks.check(&deck, &circuit).unwrap_err();
+        let reason = "limit monitor does not support transient noise";
+        assert!(err.to_string().contains(reason), "{err}");
+        let issues = checks.noise.take();
+        assert_eq!(issues.len(), 2, "{issues:?}");
+        assert!(issues[&(path.as_path().into(), 99)].contains(reason));
+        assert!(issues[&(path.as_path().into(), 4)].contains("finite positive cell width"));
         Ok(())
     }
 
