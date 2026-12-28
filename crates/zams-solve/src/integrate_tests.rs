@@ -4569,6 +4569,153 @@ fn trap_rc_restart_uses_same_charge_scale_for_device_resistors() -> Result<()> {
 }
 
 #[test]
+fn switch_crossing_at_source_and_noise_boundaries() -> Result<()> {
+    for method in [
+        Method::SpiceTrap,
+        Method::Gear2,
+        Method::BackwardEuler,
+        Method::TrBdf2,
+    ] {
+        let run = |osdi_workers| -> Result<_> {
+            let c = crate::parse_netlist(
+                "V1 in 0 1
+Vg g 0 PULSE(0 1 10n 10n 10n 40n 100n)
+S1 in out g 0 sm
+.model sm sw(ron=1 roff=1meg vt=0.5 vh=0)
+Rl out 0 4
+C1 out 0 10p
+V7 y 0 PULSE(0 1 15n 1n 1n 40n 100n)
+R7 y 0 1k",
+            )?;
+            let out = c.node("out").unwrap();
+            let config = Config {
+                method,
+                osdi_workers,
+                initial_step: 1e-11,
+                max_step: 1e-9,
+                atol: 1e-6,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c, config.clone(), vec![], true)?;
+            sim.advance(940e-9)?;
+            assert!((sim.voltage(out) - 0.8).abs() < 1e-6);
+            sim.advance(990e-9)?;
+            assert!((sim.voltage(out) - 4e-6).abs() < 1e-8);
+
+            let c = crate::parse_netlist(
+                "V1 in 0 1
+R1 in a 1k
+Vg g 0 PULSE(0 1 1n 1n 1n 5n 10n)
+S1 a c g 0 sm
+C1 c 0 1p
+.model sm sw ron=100 roff=1g vt=.5 vh=0",
+            )?;
+            let noise = Config {
+                initial_step: 1e-12,
+                max_step: 1e-10,
+                noise_fmax: Some(1e9),
+                white_noise_seed: Some(1),
+                ..config
+            };
+            let mut noisy = Simulator::new(c, noise, vec![], true)?;
+            let mut transitions = 0;
+            while noisy.time < 100e-9 {
+                let on = noisy.circuit.switches[0].on;
+                noisy.step(100e-9)?;
+                transitions += usize::from(on != noisy.circuit.switches[0].on);
+            }
+            assert_eq!(transitions, 20);
+            Ok((sim.trajectory_hash, noisy.trajectory_hash))
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn switch_landing_on_small_ripple_above_dc() -> Result<()> {
+    for level in [1.7924, 1.8004] {
+        let run = |osdi_workers| -> Result<_> {
+            let c = crate::parse_netlist(&format!(
+                "Vs s 0 SIN(1.8 10m 1meg)
+Rs s p 1k
+Cs p 0 10p
+V1 a 0 1
+S1 a o p 0 sm
+.model sm sw vt={level} vh=0 ron=1 roff=1g
+Ro o 0 1k"
+            ))?;
+            let config = Config {
+                osdi_workers,
+                method: Method::SpiceTrap,
+                initial_step: 1e-10,
+                max_step: 1e-8,
+                atol: 1e-6,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c, config, vec![], true)?;
+            let mut edges = 0;
+            // RC response including startup. At 1.7924 V the steady-state
+            // edges are 647.755 and 872.219 ns into each period.
+            let omega = std::f64::consts::TAU * 1e6;
+            let wt = omega * 10e-9;
+            while sim.time < 5e-6 {
+                assert!(sim.stats.accepted < 5000);
+                let on = sim.circuit.switches[0].on;
+                sim.step(5e-6)?;
+                if on != sim.circuit.switches[0].on {
+                    let phase = omega * sim.time;
+                    let wave = phase.sin() + wt * ((-sim.time / 10e-9).exp() - phase.cos());
+                    let v = 1.8 + 0.01 * wave / (1. + wt * wt);
+                    assert!((v - level).abs() < 50e-6, "{} {v}", sim.time);
+                    assert_eq!(sim.circuit.switches[0].hysteresis, 0.);
+                    edges += 1;
+                }
+            }
+            assert_eq!(edges, 10);
+            Ok(sim.trajectory_hash)
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn invasive_cross_lands_once_per_ripple_period() -> Result<()> {
+    use crate::api::{AmsDriverHandle, AmsSignalId};
+    let c = crate::parse_netlist("Vs s 0 SIN(1.8 10m 1meg)\nRs s p 1k\nCs p 0 10p")?;
+    let mut guard = SsE2l::new(
+        c.node("p").unwrap(),
+        crate::Threshold::Absolute {
+            low: 1.7948,
+            high: 1.7948,
+        },
+        0,
+        0,
+        AmsDriverHandle {
+            net: AmsSignalId(0),
+            ordinal: 0,
+        },
+    )
+    .vams_event(crate::vams::EventKind::Rising, 0.)?;
+    guard.invasive = true;
+    let cfg = Config {
+        method: Method::SpiceTrap,
+        initial_step: 1e-10,
+        max_step: 1e-8,
+        atol: 1e-6,
+        ..Default::default()
+    };
+    let mut sim = Simulator::new(c, cfg, vec![guard], true)?;
+    let events = sim.advance(5e-6)?;
+    assert_eq!(events.len(), 5);
+    for (period, event) in events.iter().enumerate() {
+        assert!((event.time - (period as f64 + 0.923) * 1e-6).abs() < 1e-9);
+    }
+    Ok(())
+}
+
+#[test]
 fn switch_jump_preserves_static_inverter_chain() -> Result<()> {
     // Include both pivot orders and a system with more than 64 states.
     for stages in [15, 16, 25, 26, 58, 100] {

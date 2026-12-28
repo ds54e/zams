@@ -3039,6 +3039,32 @@ impl Simulator {
             && self.circuit.has_algebraic_constraints()
     }
 
+    // A dense crossing can round to either endpoint. During the charge
+    // projection the control may also move by a few ulps, particularly
+    // when subtracting two biased rails. Hold only the landed contacts
+    // against this roundoff. Feedback beyond it still changes the word.
+    fn land_switches(circuit: &mut Circuit, switches: &[usize], x: &[f64], snapped: bool) {
+        for &i in switches {
+            let sw = circuit.runtime_switch_mut(i);
+            sw.on = !sw.on;
+            let (p, n) = sw.discrete_control().unwrap();
+            let (a, b) = (voltage(x, p), voltage(x, n));
+            let roundoff = 8. * f64::EPSILON * a.abs().max(b.abs()).max(sw.threshold.abs());
+            let gap = if snapped {
+                (a - b - sw.threshold).abs()
+            } else {
+                0.
+            };
+            sw.hysteresis = sw.hysteresis.max(gap + roundoff);
+        }
+    }
+
+    fn restore_hysteresis(&self, accepted: &mut Accepted, switches: &[usize]) {
+        for &i in switches {
+            accepted.circuit.runtime_switch_mut(i).hysteresis = self.circuit.switches[i].hysteresis;
+        }
+    }
+
     // Called with the native transaction lock held.
     fn commit_left(
         &mut self,
@@ -3062,9 +3088,7 @@ impl Simulator {
             self.circuit.native_restore(&self.accepted.native)?;
             let seed = self.jump_seed()?;
             let mut circuit = self.circuit.clone();
-            for &i in switches {
-                circuit.runtime_switch_mut(i).on = !circuit.switches[i].on;
-            }
+            Self::land_switches(&mut circuit, switches, &self.x, true);
             apply_assignments(
                 &mut circuit,
                 &assignments,
@@ -3073,7 +3097,7 @@ impl Simulator {
                 self.config.min_step,
                 false,
             )?;
-            let (accepted, cell) = settle_events(
+            let (mut accepted, cell) = settle_events(
                 &mut circuit,
                 &mut guards,
                 self.time,
@@ -3083,7 +3107,8 @@ impl Simulator {
                 JumpKind::Event(self.controller.noise_cell.as_ref(), &[]),
                 events,
             )?;
-            self.circuit = circuit;
+            self.restore_hysteresis(&mut accepted, switches);
+            self.circuit = accepted.circuit.clone();
             self.x = accepted.x.clone();
             self.accepted = accepted;
             self.controller.reset(&self.config);
@@ -4240,6 +4265,12 @@ impl Simulator {
             }
             _ => self.config.max_step,
         }
+    }
+
+    // Locate discontinuous laws to a millionth of a reference interval,
+    // allowing room for an interior sample on the floating-point clock.
+    fn behavioral_step_resolution(&self) -> f64 {
+        (1e-6 * self.reference_max_step()).max(2. * (self.time.next_up() - self.time))
     }
 
     // DD3 predicts cubic growth. Avoid compounding the step ladder's
@@ -6401,6 +6432,14 @@ impl Simulator {
                     }
                     defect
                 };
+                // Once a behavioral step is isolated to the same resolution
+                // as a voltage impulse, the stage can be on either plateau.
+                // Keep charge and port quadrature under their usual budgets.
+                let jump = matches!(method, Method::BackwardEuler | Method::TrBdf2)
+                    && self.adaptive_analog()
+                    && c.has_behavioral_sources()
+                    && h <= self.behavioral_step_resolution()
+                    && c.behavioral_jump([(t, &first), (t + m * h, mid), (end, &last)]);
                 let embedded = |rows: Range<usize>| {
                     rows.map(row).filter_map(|i| {
                         // A device on another row must not introduce a charge
@@ -6456,7 +6495,13 @@ impl Simulator {
                             } else {
                                 scale
                             };
-                            Some((LteKind::Algebraic, i, (mid[i] - interpolated).abs() / scale))
+                            let mut defect = (mid[i] - interpolated).abs();
+                            if jump {
+                                defect = defect
+                                    .min((mid[i] - first[i]).abs())
+                                    .min((mid[i] - last[i]).abs());
+                            }
+                            Some((LteKind::Algebraic, i, defect / scale))
                         } else {
                             None
                         }
@@ -7460,7 +7505,7 @@ impl Simulator {
                 && self.circuit.voltage_steps(&first, &last).next().is_some()
                 && self.circuit.has_storage();
             if voltage_step {
-                let resolution = (1e-6 * self.reference_max_step()).max(2. * floor);
+                let resolution = self.behavioral_step_resolution().max(2. * floor);
                 if h > resolution || !euler {
                     if h > resolution {
                         end = self.time.midpoint(end);
@@ -7752,6 +7797,11 @@ impl Simulator {
                 && !self.circuit.arrival_near(end);
             let mut assignments = vec![];
             let mut at_start = false;
+            // Reintegrating can move the dense root behind the last
+            // uncrossed endpoint by more than the time tolerance. The
+            // crossed end of a converged bracket is then the landing.
+            let low = bracket.map_or(self.time, |p| p.0);
+            let landed = |t: f64| end - t.max(low) <= landing_tol;
             guards.try_update_memory(|g| {
                 let mut e = g.observe_interval(&s, smooth_end)?;
                 if g.invasive {
@@ -7768,7 +7818,7 @@ impl Simulator {
                         // Stateful publications and their physical assignments
                         // have the same accepted mesh timestamp.
                         for edge in &mut e {
-                            if edge.time > self.time && end - edge.time <= landing_tol {
+                            if edge.time > self.time && landed(edge.time) {
                                 edge.time = end;
                             }
                         }
@@ -7789,6 +7839,7 @@ impl Simulator {
             } else {
                 (64. * f64::EPSILON * end).min(0.01 * h)
             };
+            let left_slack = (8. * f64::EPSILON * self.time).min(0.01 * h);
             let mut near_switch = false;
             for (i, sw) in self.circuit.switches.iter().enumerate() {
                 if let Some((p, n)) = sw.discrete_control() {
@@ -7819,7 +7870,11 @@ impl Simulator {
                                 continue;
                             }
                             let mut t = s.time_at(u);
-                            if snap && end - t <= slack {
+                            // At a corner only the outgoing segment can
+                            // confirm a crossing. Avoid a one-ulp tail.
+                            if t - self.time <= left_slack {
+                                t = self.time;
+                            } else if snap && end - t <= slack {
                                 t = end;
                             }
                             if t <= cut {
@@ -7860,8 +7915,7 @@ impl Simulator {
                 scratch.recycle_stage(&self.circuit, &self.config, s.stage);
                 continue 'retry;
             }
-            if cut.is_finite() && end - cut > landing_tol {
-                let low = bracket.map_or(self.time, |p| p.0);
+            if cut.is_finite() && !landed(cut) {
                 bracket = Some((low, end));
                 end = if cut > low {
                     (cut + landing_tol * 0.25).min(end)
@@ -7940,17 +7994,7 @@ impl Simulator {
                     q_minus: sample.q.clone(),
                 };
                 let mut circuit = sample.circuit.clone();
-                for &i in &switch_landing {
-                    let sw = circuit.runtime_switch_mut(i);
-                    sw.on = !sw.on;
-                    if snap_switch {
-                        // Hold the new word through jump projection if the
-                        // rounded control lies just behind the surface.
-                        let (p, n) = sw.discrete_control().unwrap();
-                        let v = s.node_at(p, 1.) - s.node_at(n, 1.);
-                        sw.hysteresis = sw.hysteresis.max((v - sw.threshold).abs().next_up());
-                    }
-                }
+                Self::land_switches(&mut circuit, &switch_landing, &s.last, snap_switch);
                 let changed = apply_assignments(
                     &mut circuit,
                     &assignments,
@@ -7975,7 +8019,7 @@ impl Simulator {
                     } else {
                         JumpKind::Event(held, &knees)
                     };
-                    post = Some(settle_events(
+                    let (mut accepted, cell) = settle_events(
                         &mut circuit,
                         &mut guards,
                         end,
@@ -7984,14 +8028,9 @@ impl Simulator {
                         &self.config,
                         kind,
                         &mut events,
-                    )?);
-                    if snap_switch && !switch_landing.is_empty() {
-                        let accepted = &mut post.as_mut().unwrap().0;
-                        for &i in &switch_landing {
-                            accepted.circuit.runtime_switch_mut(i).hysteresis =
-                                self.circuit.switches[i].hysteresis;
-                        }
-                    }
+                    )?;
+                    self.restore_hysteresis(&mut accepted, &switch_landing);
+                    post = Some((accepted, cell));
                 }
             }
             drop(events_timer);

@@ -15592,6 +15592,27 @@ impl Circuit {
             })
     }
 
+    // A memoryless comparator stamps two flat levels. Check the law itself
+    // so an unrelated behavioral device cannot turn ordinary curvature
+    // into a step. Both current and voltage laws stamp their value in f[0].
+    pub(crate) fn behavioral_jump(&self, samples: [(f64, &[f64]); 3]) -> bool {
+        let mut local = Vec::new();
+        let mut stamp = LocalStamp::default();
+        self.core.devices.iter().any(|device| {
+            let dev = &*device.0;
+            if dev.behavioral_source().is_none() || dev.has_nonlinear_charge() {
+                return false;
+            }
+            let mut flat = true;
+            let [a, m, b] = samples.map(|(t, x)| {
+                evaluate(dev, t, x, EvalMode::SAMPLE, &mut local, &mut stamp);
+                flat &= stamp.jf[..local.len()].iter().all(|&d| d == 0.);
+                stamp.f[0]
+            });
+            flat && a.is_finite() && b.is_finite() && a != b && (m == a || m == b)
+        })
+    }
+
     // Without a scheduled corner or a known clock, endpoint LTE can miss
     // an entire pulse. Probe the explicit time law at fixed accepted bias.
     // Keep long steps on flat and linear segments. At a bend, let the

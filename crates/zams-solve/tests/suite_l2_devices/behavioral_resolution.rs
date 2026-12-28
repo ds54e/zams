@@ -2,6 +2,7 @@ use zams_solve::*;
 
 enum Law {
     Product,
+    Comparator(f64),
     Window,
     Pulse,
 }
@@ -33,6 +34,7 @@ impl DeviceEval for Behavior {
     fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
         let m = p.x.len();
         s.f[0] = match self.1 {
+            Law::Comparator(high) => high * f64::from(p.x[2] > 0.5),
             Law::Product => {
                 s.jf[2] = p.x[3];
                 s.jf[3] = p.x[2];
@@ -157,6 +159,64 @@ fn transient(b: CircuitBuilder, osdi_workers: usize) -> Result<Simulator> {
         vec![],
         true,
     )
+}
+
+#[test]
+fn comparator_steps_with_and_without_load_charge() -> Result<()> {
+    for method in [Method::BackwardEuler, Method::TrBdf2] {
+        for (current, load) in [(false, false), (false, true), (true, true)] {
+            let run = |osdi_workers| -> Result<_> {
+                let mut b = CircuitBuilder::new();
+                let [gate, a] = ["gate", "a"].map(|n| b.node(n));
+                b.voltage(
+                    gate,
+                    GROUND,
+                    Source::Pwl(vec![(0., 0.), (1e-6, 0.), (1.01e-6, 1.)]),
+                );
+                let (n, level) = if current {
+                    b.resistor(a, GROUND, 1e3);
+                    (a, 2e-3)
+                } else {
+                    let row = b.dependent_voltage("b1", a, GROUND)?;
+                    b.stepped_voltage(row)?;
+                    (row, 2.)
+                };
+                let (probe, expected) = if load {
+                    let out = b.node("out");
+                    b.resistor(a, out, 1e3);
+                    b.capacitor(out, GROUND, 100e-12);
+                    // The current source adds 1 kohm to the Thevenin resistance.
+                    let tau_ns = if current { 200. } else { 100. };
+                    (out, 2. * (1. - (-495_f64 / tau_ns).exp()))
+                } else {
+                    b.resistor(a, GROUND, 1e3);
+                    (a, 2.)
+                };
+                b.device(Box::new(Behavior(
+                    vec![GROUND, n, gate],
+                    Law::Comparator(level),
+                )));
+                let cfg = Config {
+                    method,
+                    osdi_workers,
+                    max_step: 20e-9,
+                    initial_step: 0.2e-9,
+                    atol: 1e-6,
+                    ..Default::default()
+                };
+                let mut sim = Simulator::new(b.build()?, cfg, vec![], true)?;
+                while sim.voltage(a) < 0.5 {
+                    sim.step(1.5e-6)?;
+                }
+                assert!((sim.time - 1.005e-6).abs() <= 2e-14);
+                sim.advance(1.5e-6)?;
+                assert!((sim.voltage(probe) - expected).abs() < 5e-3);
+                Ok(sim.trajectory_hash)
+            };
+            assert_eq!(run(1)?, run(4)?);
+        }
+    }
+    Ok(())
 }
 
 #[test]
