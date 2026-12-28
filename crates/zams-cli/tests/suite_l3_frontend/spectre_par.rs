@@ -562,6 +562,125 @@ fn samples(csv: &str) -> Vec<f64> {
 }
 
 #[test]
+fn issue_1495_mixed_spice_arguments_and_defaults_replay_each_trial() {
+    let xarg = "simulator lang=spectre
+V1 (a 0) vsource dc=0.8
+R2 (out 0) resistor r=1k
+simulator lang=spice
+X1 a out c rr=agauss(1k,100,1)
+.subckt c a b rr=1k
+R1 a b {rr}
+.ends
+";
+    let header = xarg
+        .replace(" c rr=agauss(1k,100,1)", " c")
+        .replace(" rr=1k", " rr=agauss(1k,100,1)");
+    let spice = format!(
+        "* t\nV1 a 0 0.8\nR2 out 0 1k\n{}.end\n",
+        xarg.split_once("lang=spice\n").unwrap().1
+    );
+    let mc = |deck: &str, ext, threads, extra: &[&str]| {
+        let args = [
+            "--runs",
+            "200",
+            "--seed",
+            "2",
+            "--probe",
+            "v(out)",
+            "--analysis",
+            "dc",
+            "--threads",
+            threads,
+        ];
+        run_with_extension("mc", deck, ext, &[args.as_slice(), extra].concat())
+    };
+    let reference = success(mc(&spice, "sp", "1", &[]));
+    assert_eq!(reference.lines().count(), 201);
+    let limit = ["--spec", "v(out) > 0.39", "--min-yield", "90"];
+    let summary = |deck: &str, ext, threads| {
+        let out = mc(deck, ext, threads, &limit);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let expected = summary(&spice, "sp", "1");
+    let row: Vec<_> = expected.lines().nth(1).unwrap().split(',').collect();
+    assert_eq!(
+        &row[..3],
+        ["200", "0.40087880764075196", "0.02080449775854249"]
+    );
+    assert_eq!(&row[14..], ["132", "0.66", "90"]);
+    let spice_only = spice.replace("* t", "simulator lang=spice");
+    for deck in [xarg, &header, &spice_only] {
+        for threads in ["1", "4"] {
+            assert_eq!(summary(deck, "scs", threads), expected);
+            assert_eq!(success(mc(deck, "scs", threads, &[])), reference);
+        }
+        let dc = success(run_with_extension(
+            "dcmatch",
+            deck,
+            "scs",
+            &["--probe", "v(out)"],
+        ));
+        let row: Vec<_> = dc.lines().nth(1).unwrap().split(',').collect();
+        assert_eq!(row[0], "\"x1.rr.[0]\"");
+        assert!(
+            (row[3].parse::<f64>().unwrap() - 0.02).abs() < 1e-12,
+            "{dc}"
+        );
+    }
+}
+
+#[test]
+fn issue_1495_spice_calls_share_named_draws_and_sample_local_arguments_per_instance() {
+    let deck = |arg, stats| {
+        format!(
+            "simulator lang=spectre
+subckt cell (p) r=1k
+R1 (p 0) resistor r=r
+ends
+{stats}
+simulator lang=spice
+I1 0 p 1m
+I2 0 q 1m
+X1 p cell {arg}
+X2 q cell {arg}"
+        )
+    };
+    let check = |text: &str, mode, shared| {
+        let sample = |threads| mc(text, "v(p),v(q)", mode, "16", threads);
+        let serial = sample("1");
+        assert_eq!(serial, sample("4"));
+        let rows: Vec<_> = serial
+            .lines()
+            .skip(1)
+            .map(|line| {
+                let (_, pair) = line.split_once(',').unwrap();
+                let (p, q) = pair.split_once(',').unwrap();
+                assert_eq!(p == q, shared, "{line}");
+                (p, q)
+            })
+            .collect();
+        assert_eq!(rows.len(), 16);
+        assert_ne!(rows[0].0, rows[1].0);
+        assert_ne!(rows[0].1, rows[1].1);
+    };
+    for arg in ["r=GaUsS(1k,0.1,1)", "r=1k m='agauss(1,0.1,1)'"] {
+        check(&deck(arg, ""), "mismatch", false);
+    }
+    let named = deck("r=r0", "") + "\n.param r0=agauss(1k,100,1)";
+    check(&named, "mismatch", true);
+    let stats = deck(
+        "",
+        "statistics {
+    process { vary r dist=gauss std=100 }
+    mismatch { vary r dist=unif N=100 }
+}",
+    );
+    check(&stats, "process", true);
+    check(&stats, "mismatch", false);
+}
+
+#[test]
 fn statistics_moments_and_worker_replay() {
     // N(0,1) conditioned on |Z| <= 2. For the lognormal, compute the
     // moments in output units: E[exp(tZ)] = exp(t²/2) *

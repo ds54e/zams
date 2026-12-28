@@ -1432,13 +1432,7 @@ impl Template {
                 && (crate::cards::commercial::hierarchy_option(cmd, args)
                     || cmd.eq_ignore_ascii_case(".subckt"))
         });
-        let random_params = lines.iter().any(|line| {
-            line.spice
-                && split(&line.text).0.eq_ignore_ascii_case(".param")
-                && crate::front::statistical_expression(&line.text)
-        });
-        let conditional = random_params
-            || device_steps.iter().any(|(axis, operand)| axis != operand)
+        let conditional = device_steps.iter().any(|(axis, operand)| axis != operand)
             || spice_hierarchy
             || swaps.is_some()
             || scoped_global
@@ -1522,8 +1516,10 @@ impl Template {
         }
         template.line_meters = line_meters;
         template.statistics = cards.statistics.clone();
-        template.sampling = sampling.filter(|_| {
-            random_params
+        // Expansion replaces arguments and defaults with numbers. Inspect the
+        // original hierarchy so even an unswept deck can replay those draws.
+        template.sampling = sampling.filter(|layout| {
+            layout.hierarchy.has_spice_draws()
                 || cards.statistics.is_some()
                 || rows.is_some()
                 || !template.grid().axes().is_empty()
@@ -1931,8 +1927,7 @@ impl Template {
             .iter()
             .map(|layout| &layout.hierarchy)
             .chain(&self.spice_devices)
-            .flat_map(|hierarchy| &hierarchy.lines)
-            .any(|line| crate::front::statistical_expression(split(&line.text).1))
+            .any(sampling::Hierarchy::has_spice_draws)
             || self.variants.iter().any(Self::has_spice_draws)
     }
 

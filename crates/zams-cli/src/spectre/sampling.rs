@@ -277,10 +277,15 @@ fn generated_device(text: &str) -> Result<Option<GeneratedDevice>> {
 }
 
 pub(super) fn needs_binding(line: &Line) -> bool {
-    scoped_spice_card(line)
-        || (!line.spice
-            && (binary_calls(&line.text).next().is_some()
-                || generated_device(&line.text).is_ok_and(|device| device.is_some())))
+    if line.spice {
+        // An X call can target a native cell even without a SPICE .subckt.
+        let (cmd, args) = split(&line.text);
+        return scoped_spice_card(line)
+            || ((cmd.eq_ignore_ascii_case(".param") || cmd.starts_with(['x', 'X']))
+                && front::statistical_expression(args));
+    }
+    binary_calls(&line.text).next().is_some()
+        || generated_device(&line.text).is_ok_and(|device| device.is_some())
 }
 
 pub(super) fn nominal_temperature(line: &Line) -> Result<Option<String>> {
@@ -321,6 +326,14 @@ pub(crate) struct Hierarchy {
 }
 
 impl Hierarchy {
+    pub(super) fn has_spice_draws(&self) -> bool {
+        self.lines.iter().any(|line| {
+            let (cmd, args) = split(&line.text);
+            // A guarded include is opened only when its arm is selected.
+            crate::cards::is_include(cmd) || front::statistical_expression(args)
+        })
+    }
+
     // Keep the same calls, parameters and ports for sampling and for SPICE
     // devices stamped by the CLI. Sampling replays the other cards by index.
     pub(super) fn new(lines: &[Line], selected: Option<&BTreeSet<usize>>) -> Result<Self> {

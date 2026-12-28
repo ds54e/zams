@@ -1799,7 +1799,7 @@ impl<'a> DeckPlan<'a> {
         let spice_draws = cards.has_spice_draws();
         if flags.contains_key("--variation")
             && cards.statistics.is_none()
-            && !(cards.spectre.is_empty() && spice_draws && flags["--variation"] == "mismatch")
+            && !(spice_draws && flags["--variation"] == "mismatch")
         {
             return Err(
                 "--variation requires a Spectre statistics block or SPICE mismatch draws".into(),

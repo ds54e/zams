@@ -11520,11 +11520,12 @@ impl<'a> Expansion<'a> {
         for &l in lines {
             let (cmd, args) = split(&l.text);
             let c = lowercase(SpiceTemplate::spice_card_name(cmd, args));
-            let public = self
-                .spectre_hierarchy
-                .as_ref()
-                .and_then(|h| h.behavior_name(&c));
-            let instance_name = scope.name(public.unwrap_or(&c));
+            // Spectre translation prefixes calls with a synthetic 'x'. Use
+            // the same public path for argument draws and child defaults.
+            let hierarchy = self.spectre_hierarchy.as_ref();
+            let instance = hierarchy.and_then(|_| c.strip_prefix('x')).unwrap_or(&c);
+            let public = hierarchy.and_then(|h| h.behavior_name(&c));
+            let instance_name = scope.name(public.unwrap_or(instance));
             let key = self.seed.named(&instance_name);
             if !conditions
                 .select(&c, || scope.value(args, scope_key.named(args)))
@@ -12071,11 +12072,6 @@ impl<'a> Expansion<'a> {
                         .and_then(|_| a.strip_prefix(".spectre_call "));
                     let native_call = native_args.is_some();
                     let (index, a) = native_args.map(split).unwrap_or(("", a));
-                    let instance = if self.spectre_hierarchy.is_some() {
-                        &c[1..]
-                    } else {
-                        &c
-                    };
                     let edit = alter_calls.get(instance);
                     let call_error = |message: String| {
                         let prefix = if edit.is_some() { ".alter: " } else { "" };
@@ -12253,7 +12249,7 @@ impl<'a> Expansion<'a> {
                         }
                     }
                     drop(defs);
-                    let path = scope.name(instance);
+                    let path = instance_name;
                     let tap_path = self.pins.as_ref().map(|_| path.clone());
                     let ports: BTreeMap<_, _> = child
                         .ports
