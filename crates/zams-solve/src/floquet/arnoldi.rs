@@ -143,6 +143,11 @@ impl Monodromy {
         if n > 256 {
             return self.clustered();
         }
+        Ok((leading(self.event_matrix()?, Selection::Full)?, None))
+    }
+
+    pub(super) fn event_matrix(&self) -> Result<Vec<Vec<Complex64>>> {
+        let n = self.dimension();
         // A full projection already costs n products. Form the map in its
         // original coordinates so eigen() can isolate algebraic modes and
         // balance charge and voltage scales *before* mixing their columns.
@@ -157,7 +162,7 @@ impl Monodromy {
             }
             axis[j] = 0.;
         }
-        Ok((leading(map, Selection::Full)?, None))
+        Ok(map)
     }
 }
 

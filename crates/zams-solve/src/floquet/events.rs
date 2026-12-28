@@ -288,11 +288,15 @@ fn shoot_grid(
                 .zip(&scale)
                 .map(|((a, b), s)| (b - a) / s)
                 .collect();
-            let dx = krylov.solve(
+            // Stiff switch ratios can stall a fresh tangent product at roundoff.
+            // As in HB, allow an inexact direction only after a four-decade
+            // reduction. Replay still checks the path and componentwise closure.
+            let dx = krylov.solve_with_stall_limit(
                 &rhs,
                 8. * f64::EPSILON * trial.orbit.tape.step_count() as f64,
                 1e-9,
                 64,
+                1e-4,
                 |v, out| {
                     for ((y, v), s) in out.iter_mut().zip(v).zip(&scale) {
                         *y = v * s

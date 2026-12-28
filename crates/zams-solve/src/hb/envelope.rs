@@ -206,7 +206,7 @@ impl Step<'_> {
     fn verify_into(&self, x: &[Vec<Z>], gain: f64, n: usize, grid: &mut PhaseGrid) -> Result<()> {
         let e = self.evaluate_into(x, gain, SampleMode::Verify, grid)?;
         let mut check = Verification::default();
-        let defect = check.measure(&e, self.driven.system.omega);
+        let defect = check.measure(&e, self.driven.system.omega, VERIFY_RTOL);
         if defect > 1. {
             let k = x.len() - 1;
             return Err(error(format!(

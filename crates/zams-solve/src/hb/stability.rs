@@ -2397,15 +2397,24 @@ fn assess_driven(
     // resolve its frozen poles. Use the next radix-two mesh even at low K.
     // A projected two-tone orbit can span many harmonics of the beat.
     let k = orbit.harmonics.len() - 1;
-    let count = (4 * k + 1)
+    let mut count = (4 * k + 1)
         .next_power_of_two()
         .max(if sparse { 16 } else { 256 });
+    // The log-radius test needs at least three meshes (N, 2N, 4N).
+    // For long beat periods start at the Nyquist grid for the retained
+    // series so both refinements fit the cumulative sample budget.
+    if ports.is_empty() && n <= 16 && count > MAX_DRIVEN_SAMPLES / 7 {
+        count /= 2;
+    }
     let mut total = 0;
     let mut grid = super::PhaseGrid::default();
     let mut synthesize_raw =
         |x: &[Vec<Z>], n, plan: Option<&FloatingPlan>| -> Result<Vec<Jacobian>> {
             // Preflight before synthesis, then include any charge rows that
             // were invisible at DC or on the previous mesh.
+            if n <= 2 * k {
+                return Err(error("driven Floquet mesh aliases retained harmonics"));
+            }
             total += n;
             if !sparse {
                 check_driven_work(order, total)?;

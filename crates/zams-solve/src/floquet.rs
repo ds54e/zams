@@ -366,6 +366,105 @@ mod tests {
         rtol: 1e-6,
     };
 
+    fn converter(output: &str, step_ns: f64, workers: usize) -> Result<(Simulator, EventOrbit)> {
+        let circuit = crate::parse_netlist(&format!(
+            "Vg g 0 PULSE(0 1 0 5n 5n 495n 1u)
+             Vgn gn 0 PULSE(1 0 0 5n 5n 495n 1u)
+             Vin i 0 5
+             L1 i xa 10u
+             RL1 xa x 0.05
+             S1 x 0 g 0 sw
+             Cs x y 4.7u
+             L2 y ya 10u
+             {output}
+             C1 o 0 10u
+             .model sw sw(vt=0.5 vh=0 ron=20m roff=1meg)"
+        ))?;
+        let config = Config {
+            method: Method::TrBdf2,
+            initial_step: step_ns * 1e-9,
+            max_step: step_ns * 1e-9,
+            adaptive: false,
+            osdi_workers: workers,
+            ..Default::default()
+        };
+        let sim = Simulator::new(circuit, config, vec![], true)?;
+        let cfg = Shooting {
+            period: 1e-6,
+            max_newton: 10,
+            atol: 1e-9,
+            rtol: 1e-7,
+        };
+        let orbit = PeriodicOrbit::shoot_events(&sim, cfg, None)?;
+        Ok((sim, orbit))
+    }
+
+    #[test]
+    fn stiff_sepic_and_cuk_close_on_both_event_meshes() -> Result<()> {
+        // Four-state matrix exponentials with gate crossings at 2.5 and 502.5 ns.
+        let sepic = "RL2 ya 0 0.05\nS2 y o gn 0 sw\nR1 o 0 5";
+        let cuk = "RL2 ya o 0.05\nS2 y 0 gn 0 sw\nR1 o 0 40";
+        let run = |workers| -> Result<_> {
+            let mut bits = Vec::new();
+            for (output, expected, steps) in [
+                (sepic, 4.848146048, &[1., 2., 2.5, 4., 5., 8., 10., 20.][..]),
+                (cuk, -4.977609918, &[2., 4.][..]),
+            ] {
+                for &h in steps {
+                    let (sim, orbit) = converter(output, h, workers)?;
+                    let out = sim.circuit.probe_node("o").unwrap();
+                    for mesh in [&orbit.coarse, &orbit.refined] {
+                        assert!(mesh.closure_error <= 1.);
+                        let start = mesh.samples().next().unwrap().1[out.0];
+                        assert!((start - expected).abs() < 2e-6, "{h} ns, {start}");
+                        bits.push(mesh.closure_error.to_bits());
+                        for (t, state) in mesh.samples() {
+                            bits.push(t.to_bits());
+                            bits.extend(state.iter().map(|x| x.to_bits()));
+                        }
+                    }
+                    if h == 5. {
+                        let (a, b) = orbit.power_breakdown()?;
+                        bits.extend([a.delivered_j.to_bits(), b.delivered_j.to_bits()]);
+                    }
+                }
+            }
+            Ok(bits)
+        };
+        assert_eq!(run(1)?, run(4)?);
+        Ok(())
+    }
+
+    #[test]
+    fn stiff_sepic_event_pac_and_load_probe() -> Result<()> {
+        let run = |workers| -> Result<_> {
+            let output = "RL2 ya 0 0.05\nS2 y o gn 0 sw\nVprobe o p 0\nR1 p 0 5";
+            let (sim, orbit) = converter(output, 5., workers)?;
+            let mut rhs = vec![Complex64::default(); sim.x.len()];
+            rhs[sim.circuit.branch("vin").unwrap().0].re = 1.;
+            let out = sim.circuit.probe_node("o").unwrap();
+            let pac = orbit.pac(13e3, &rhs, out, 0)?;
+            // Same four-state reference in the frame rotating at 13 kHz.
+            let expected = Complex64::new(-0.952152556, -1.510260337);
+            assert!((pac.sideband - expected).abs() < 1e-6, "{:?}", pac.sideband);
+            assert!(pac.error_estimate < 1e-6);
+            // The series probe in the resistive load has no feedback path.
+            let stb = orbit.pstb_with_workers(&[13e3, 26e3], "vprobe", workers)?;
+            let mut bits = vec![pac.error_estimate.to_bits()];
+            for z in [pac.sideband, pac.strobe] {
+                bits.extend([z.re.to_bits(), z.im.to_bits()]);
+            }
+            for point in stb.points {
+                let z = point.return_ratio;
+                assert!(z.abs() < 1e-6, "{z:?}");
+                bits.extend([z.re.to_bits(), z.im.to_bits()]);
+            }
+            Ok(bits)
+        };
+        assert_eq!(run(1)?, run(4)?);
+        Ok(())
+    }
+
     #[test]
     fn closure_checks_each_component_before_taking_the_maximum() -> Result<()> {
         for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {

@@ -16,21 +16,56 @@ fn verification_separates_dc_and_uses_each_rows_ac_peak_only_on_fine_grids() {
     };
     let mut check = Verification::default();
     e.residual[2][0].re = 0.5 * VERIFY_RTOL;
-    assert_eq!(check.measure(&e, 1.), 0.5);
+    assert_eq!(check.measure(&e, 1., VERIFY_RTOL), 0.5);
     assert!(check.local[2] > 1.);
     assert_eq!(
         scaled_peak(&e.residual, &e.scale, &e.roundoff, 1., VERIFY_RTOL),
         check.local[2]
     );
     e.residual[0][0].re = 0.02 * VERIFY_RTOL;
-    assert!(check.measure(&e, 1.) > 1.);
+    assert!(check.measure(&e, 1., VERIFY_RTOL) > 1.);
     e.residual[0][0].re = 0.;
     e.residual[3][1].im = 0.3 * VERIFY_RTOL;
-    assert!(check.measure(&e, 1.) > 1.);
+    assert!(check.measure(&e, 1., VERIFY_RTOL) > 1.);
 }
 
 fn bits(z: Z) -> [u64; 2] {
     [z.re.to_bits(), z.im.to_bits()]
+}
+
+#[test]
+fn driven_hb_reltol_controls_threshold_crossing_truncation() -> Result<()> {
+    let deck = "V1 g 0 SIN(0.6 0.3 1meg)
+                Vdd vdd 0 3
+                M1 d g 0 0 mn w=10u l=1u
+                Rd vdd d 500
+                .model mn nmos(level=1 vto=0.5 kp=200u)";
+    let strict = crate::parse_netlist(&format!("{deck}\n.options reltol=1e-6"))?;
+    let err = strict.harmonic_balance(1e6, 31).unwrap_err();
+    assert!(err.to_string().contains("exceeds tolerance 1e-6"), "{err}");
+
+    let loose = crate::parse_netlist(&format!("{deck}\n.options reltol=1e-2"))?;
+    let err = loose.harmonic_balance(1e6, 9).unwrap_err();
+    assert!(err.to_string().contains("exceeds tolerance 1e-4"), "{err}");
+    loose.harmonic_balance(1e6, 15)?;
+    let run = |workers| -> Result<_> {
+        let c = crate::parse_netlist(deck)?;
+        c.set_osdi_workers(workers);
+        let err = c.harmonic_balance(1e6, 15).unwrap_err();
+        assert!(err.to_string().contains("exceeds tolerance 1e-5"), "{err}");
+        let hb = c.harmonic_balance(1e6, 31)?;
+        // First harmonic of 3 - 0.5 * max(0.1 + 0.3 sin(theta), 0)^2.
+        let peak = hb.harmonics[1][c.probe_node("d").unwrap().0] * 2.;
+        assert!((peak - Z::new(0., 0.0372518812)).abs() < 2e-8, "{peak:?}");
+        Ok(hb
+            .harmonics
+            .into_iter()
+            .flatten()
+            .map(bits)
+            .collect::<Vec<_>>())
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
 }
 
 // Uncached transform, computing each angle at the point of use. Preserve

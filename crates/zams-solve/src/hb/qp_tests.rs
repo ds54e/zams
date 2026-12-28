@@ -101,6 +101,52 @@ fn bits(z: &Z) -> [u64; 2] {
 }
 
 #[test]
+fn mixer_reltol_controls_shifted_grid_truncation() -> Result<()> {
+    let deck = "Vcc vcc 0 3
+                Vlo lp ln SIN(0 0.1 10meg)
+                Rl1 lp lb 1k
+                Rl2 ln lb 1k
+                Vlb lb 0 2
+                Vrf r 0 SIN(0.8 0.01 9.3meg)
+                Q1 c1 lp t qn
+                Q2 c2 ln t qn
+                Q3 t r e qn
+                Re e 0 100
+                R1 vcc c1 1k
+                R2 vcc c2 1k
+                C1 c1 0 5p
+                C2 c2 0 5p
+                .model qn npn(is=1e-16 bf=100 vaf=50 cje=0.1p cjc=0.05p tf=5p)";
+    let lattice = QpLattice::Box {
+        k1_max: 15,
+        k2_max: 3,
+    };
+    let strict = crate::parse_netlist(&format!("{deck}\n.options reltol=1e-6"))?;
+    let err = strict
+        .harmonic_balance_qp(10e6, 9.3e6, lattice)
+        .unwrap_err();
+    assert!(err.to_string().contains("exceeds 1e-6"), "{err}");
+
+    let run = |workers| -> Result<_> {
+        let c = crate::parse_netlist(deck)?;
+        c.set_osdi_workers(workers);
+        let hb = c.harmonic_balance_qp(10e6, 9.3e6, lattice)?;
+        assert!((1e-6..=1e-5).contains(&hb.truncation_defect));
+        // Differential 700 kHz peak from shooting over the common 10 us period.
+        let [a, b] =
+            ["c1", "c2"].map(|name| hb.coefficient(1, -1, c.probe_node(name).unwrap()).unwrap());
+        let peak = 2. * (a - b).abs();
+        assert!((peak - 0.034675).abs() < 1e-6, "{peak}");
+        Ok((
+            hb.truncation_defect.to_bits(),
+            hb.harmonics.iter().flatten().map(bits).collect::<Vec<_>>(),
+        ))
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
 fn cubic_im3_peak_amplitudes_and_thread_reproducibility() -> Result<()> {
     let b = 0.375;
     let (c, _, out) = mixer(b, 0., false)?;
@@ -766,7 +812,7 @@ fn expanded_torus_still_rejects_omitted_cubic_sidebands() -> Result<()> {
     let err = c
         .harmonic_balance_qp_with_options(F1, F2, lattice, QpOptions::default())
         .unwrap_err();
-    assert!(err.to_string().contains("exceeds 1e-6"), "{err}");
+    assert!(err.to_string().contains("exceeds 1e-5"), "{err}");
     Ok(())
 }
 

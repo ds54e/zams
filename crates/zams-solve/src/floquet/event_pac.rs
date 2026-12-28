@@ -17,6 +17,7 @@ pub struct EventPstbReport {
 
 struct Mesh<'a> {
     map: Monodromy,
+    matrix: Option<Vec<Vec<Z>>>,
     circuit: &'a Circuit,
     start: f64,
     period: f64,
@@ -33,14 +34,32 @@ impl<'a> Mesh<'a> {
             max_h = max_h.max(t - last);
             last = t;
         }
+        let map = orbit.monodromy(Boundary::Periodic)?;
+        // For small maps one restart can cost more than a full projection.
+        // Use the same coordinate columns as the Floquet test so cancellation
+        // in stiff tangent stages cannot change the operator between products.
+        let matrix = (map.dimension() <= 32)
+            .then(|| map.event_matrix())
+            .transpose()?;
         Ok(Self {
-            map: orbit.monodromy(Boundary::Periodic)?,
+            map,
+            matrix,
             circuit: orbit.tape.initial_circuit(),
             start,
             period: orbit.period,
             steps: orbit.tape.step_count(),
             max_h,
         })
+    }
+
+    fn apply(&self, x: &[f64]) -> Result<Vec<f64>> {
+        let Some(matrix) = &self.matrix else {
+            return self.map.apply(x);
+        };
+        Ok(matrix
+            .iter()
+            .map(|row| row.iter().zip(x).map(|(a, b)| a.re * b).sum())
+            .collect())
     }
 
     fn read(&self, hz: f64, rhs: &[Z], nodes: &[Node], k: i32) -> Result<Vec<PacPoint>> {
@@ -98,8 +117,8 @@ impl<'a> Mesh<'a> {
                 }
             })
             .collect();
-        let mut carried = self.map.apply(re)?;
-        carried.extend(self.map.apply(im)?);
+        let mut carried = self.apply(re)?;
+        carried.extend(self.apply(im)?);
         for (v, d) in carried.iter_mut().zip(scale.iter().cycle()) {
             *v /= d;
         }
@@ -112,7 +131,7 @@ impl<'a> Mesh<'a> {
                     for ((a, b), d) in step.iter_mut().zip(&v[part * n..]).zip(&scale) {
                         *a = b * d;
                     }
-                    let Ok(m) = self.map.apply(step) else {
+                    let Ok(m) = self.apply(step) else {
                         step.fill(f64::NAN);
                         return;
                     };

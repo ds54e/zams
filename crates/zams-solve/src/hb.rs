@@ -816,14 +816,21 @@ impl Circuit {
         Ok(workers)
     }
 
+    // Keep spectral truncation one decade below RELTOL. Tight decks retain
+    // the original verification threshold, and loose decks still have a cap.
+    fn hb_truncation_rtol(&self) -> f64 {
+        (self.newton_tolerances()[0] / 10.).clamp(VERIFY_RTOL, 1e-4)
+    }
+
     /// Solve a periodic circuit with DC, SIN and PULSE sources at f0 (Hz).
     /// K is the highest positive harmonic, in 1..=31. PULSE uses its steady
     /// periodic extension, with delay as phase and the source projected
     /// through K before solving and checking the circuit residual.
     /// Newton uses each harmonic's own equation scale. Verify through Nyquist
     /// on a denser grid using the DC scale for DC and each row's largest
-    /// retained AC scale for AC (relative tolerance 1e-6). Warn if a retained
-    /// harmonic exceeds that tolerance on its own scale.
+    /// retained AC scale for AC. The truncation tolerance is RELTOL / 10,
+    /// clamped to 1e-6 through 1e-4 (default 1e-5). Warn if a retained harmonic
+    /// exceeds that tolerance on its own scale.
     /// Reject demonstrated Floquet growth. An inconclusive stability check
     /// blocks publication with a StabilityUndecidable diagnostic.
     pub fn harmonic_balance(&self, f0: f64, k: usize) -> Result<HarmonicBalance> {
@@ -1733,10 +1740,11 @@ impl DrivenSystem {
         if !self.forced_balance(x, 1., &mut e.residual, VERIFY_RTOL, &mut grid.forcing)? {
             return Err(error("HB forced harmonic exceeds residual tolerance"));
         }
-        let defect = check.measure(&e, self.system.omega);
+        let rtol = self.system.workers[0].hb_truncation_rtol();
+        let defect = check.measure(&e, self.system.omega, rtol);
         if defect > 1. {
             return Err(error(format!(
-                "harmonic truncation at K={} exceeds tolerance (scaled defect {defect:e})",
+                "harmonic truncation at K={} exceeds tolerance {rtol:e} (scaled defect {defect:e})",
                 x.len() - 1
             )));
         }
@@ -2063,7 +2071,7 @@ struct Verification {
 }
 
 impl Verification {
-    fn measure(&mut self, e: &Evaluation, omega: f64) -> f64 {
+    fn measure(&mut self, e: &Evaluation, omega: f64, rtol: f64) -> f64 {
         // Fine sampling folds a small part of the omitted spectrum into
         // retained bins. Measure that error against the same row's AC peak
         // even when it lands in a very weak harmonic. Keep DC independent.
@@ -2071,7 +2079,7 @@ impl Verification {
         let mut peak = 0_f64;
         for (h, block) in e.residual.iter().enumerate() {
             let defect = |scale: &[f64]| {
-                scaled_block_peak(block, scale, &e.roundoff, h as f64 * omega, VERIFY_RTOL)
+                scaled_block_peak(block, scale, &e.roundoff, h as f64 * omega, rtol)
             };
             peak = peak.max(defect(if h == 0 { &retained[0] } else { tail }));
             if h > 0 && h < retained.len() {

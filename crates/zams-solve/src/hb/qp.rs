@@ -879,9 +879,10 @@ impl QpSystem {
                 }
             }
         }
-        if peak > super::VERIFY_RTOL {
+        let rtol = self.workers[0].hb_truncation_rtol();
+        if peak > rtol {
             return Err(error(format!(
-                "QP HB truncation defect {peak:e} exceeds 1e-6 at (k1,k2,row)={worst:?}"
+                "QP HB truncation defect {peak:e} exceeds {rtol:e} at (k1,k2,row)={worst:?}"
             )));
         }
         if !self.devices.nonlinear_inputs.is_empty() {
@@ -1041,7 +1042,8 @@ impl Circuit {
     /// If joint source continuation stalls, ramp the first tone alone, then
     /// hold it at full amplitude while ramping the second. Verify all bins
     /// on a (2N1+1) by (2N2+1) torus with independent phase offsets and
-    /// reject a normalized truncation defect above 1e-6.
+    /// reject a normalized truncation defect above RELTOL / 10, clamped
+    /// to 1e-6 through 1e-4 (default 1e-5).
     pub fn harmonic_balance_qp(
         &self,
         f1: f64,
@@ -1052,7 +1054,7 @@ impl Circuit {
     }
 
     /// Solve the same two-phase equations with explicit collocation and
-    /// workspace budgets. The shifted odd-grid defect tolerance is 1e-6.
+    /// workspace budgets and the same shifted odd-grid defect tolerance.
     pub fn harmonic_balance_qp_with_options(
         &self,
         f1: f64,
