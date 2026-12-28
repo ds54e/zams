@@ -1326,6 +1326,8 @@ pub enum SeriesBranchMode {
     /// Protect nonlinear terminals and blocking junctions in transient circuits.
     #[default]
     Standard,
+    /// Keep the driven HB conductance stamp for finite diode contacts.
+    HarmonicBalance,
     /// Protect reverse junction currents at the operating point.
     Dc,
     /// Also preserve weak returns in AC, transfer and noise Jacobians.
@@ -1773,7 +1775,7 @@ impl CircuitBuilder {
             SeriesBranchMode::SmallSignal => 1e-3,
             // Across a floating supply even 0.1 S can lose picoampere
             // returns at line voltages. Screen the terminals below.
-            SeriesBranchMode::Standard => 10.,
+            SeriesBranchMode::Standard | SeriesBranchMode::HarmonicBalance => 10.,
             SeriesBranchMode::Dc => Self::DC_SERIES_LIMIT,
         };
         if r <= limit && p != GROUND && n != GROUND && self.valid_port_pair(p, n) {
@@ -1985,9 +1987,15 @@ impl CircuitBuilder {
         let mut junctions = std::collections::BTreeSet::new();
         let mut blocking = std::collections::BTreeSet::new();
         let mut floating = std::collections::BTreeSet::new();
-        if self.series_branch_mode == SeriesBranchMode::Standard && !self.diodes.is_empty() {
+        let standard_links = matches!(
+            self.series_branch_mode,
+            SeriesBranchMode::Standard | SeriesBranchMode::HarmonicBalance
+        );
+        if standard_links && !self.diodes.is_empty() {
             for d in self.diodes.iter().filter(|d| d.area > 0.) {
-                junctions.extend([d.p, d.n]);
+                if self.series_branch_mode == SeriesBranchMode::Standard {
+                    junctions.extend([d.p, d.n]);
+                }
                 if d.charge_device.is_none() || d.diffusion_only {
                     blocking.extend([d.p, d.n]);
                 }
@@ -2052,7 +2060,7 @@ impl CircuitBuilder {
                 }
                 // Probing passive wires must leave ordinary RC grids nodal for AMG.
                 None if r <= 1e-6 => self.probe_stiff_links || nonlinear,
-                None if self.series_branch_mode == SeriesBranchMode::Dc => nonlinear,
+                None if !standard_links => nonlinear,
                 None => {
                     floating.contains(&p)
                         || floating.contains(&n)
@@ -2743,7 +2751,7 @@ impl CircuitBuilder {
         // enough to swamp the reverse junction current. Solve Vp - Vj - R I = 0
         // directly, retaining the physical resistor index.
         let limit = match self.series_branch_mode {
-            SeriesBranchMode::Standard => 1e-6,
+            SeriesBranchMode::Standard | SeriesBranchMode::HarmonicBalance => 1e-6,
             SeriesBranchMode::Dc | SeriesBranchMode::SmallSignal => Self::DC_SERIES_LIMIT,
         };
         self.stamp_series_resistor(p, j, r, limit);

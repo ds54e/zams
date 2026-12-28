@@ -4627,6 +4627,7 @@ impl<'a> Template<'a> {
                 SeriesBranchMode::SmallSignal
             }
             Some("dc" | "op" | "dcmatch") => SeriesBranchMode::Dc,
+            Some("hb") => SeriesBranchMode::HarmonicBalance,
             _ => SeriesBranchMode::Standard,
         };
         if matches!(self.cards.analysis.as_deref(), Some("pnoise" | "hbnoise"))
