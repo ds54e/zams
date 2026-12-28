@@ -4569,6 +4569,93 @@ fn trap_rc_restart_uses_same_charge_scale_for_device_resistors() -> Result<()> {
 }
 
 #[test]
+fn switch_jump_preserves_static_inverter_chain() -> Result<()> {
+    // Include both pivot orders and a system with more than 64 states.
+    for stages in [15, 16, 25, 26, 58, 100] {
+        let mut deck = String::from(
+            ".model nn nmos level=1 vto=0.4 kp=100u cgso=1e-10 cgdo=1e-10
+             .model pp pmos level=1 vto=-0.4 kp=100u cgso=1e-10 cgdo=1e-10
+             VDD vdd 0 1.2\nVI n0 0 0\n",
+        );
+        for i in 0..stages {
+            let j = i + 1;
+            deck.push_str(&format!(
+                "MP{i} n{j} n{i} vdd vdd pp w=2u l=0.2u\nMN{i} n{j} n{i} 0 0 nn w=1u l=0.2u\n"
+            ));
+        }
+        deck.push_str(
+            ".model sw sw vt=0.5 vh=0 ron=100 roff=1e6
+             VE e 0 pulse(1 0 2n 10p 10p 20n 50n)
+             SF vdd f e 0 sw\nRF f 0 10k",
+        );
+        let c = crate::parse_netlist(&deck)?;
+        let f = c.node("f").unwrap();
+        let out = c.node(&format!("n{stages}")).unwrap();
+        let run = |osdi_workers| -> Result<_> {
+            let cfg = Config {
+                initial_step: 5e-13,
+                max_step: 50e-12,
+                osdi_workers,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c.clone(), cfg, vec![], true)?;
+            let initial = sim.voltage(out);
+            assert!((sim.voltage(f) - 1.2 / 1.01).abs() < 1e-12);
+            sim.advance(5e-9)?;
+            assert!((sim.voltage(f) - 1.2 / 101.).abs() < 1e-12);
+            assert!((sim.voltage(out) - initial).abs() < 1e-9);
+            Ok(sim.trajectory_hash)
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn floating_driver_jump_conserves_package_current() -> Result<()> {
+    // RK4 reference for C v' = (vi - v)/50 - i - G v, 7 nH i' = v - (50 + R) i.
+    let drive = "Vi in g PULSE(0 1 1.1n 0.2n 0.2n 6n 14n)";
+    let package = format!("{drive}\nRs in p 50\nCx p g 1p\nLg g 0 3n\nLp p q 4n\nRl q 0 50");
+    let shunt = format!("{package}\nRpar p g 10k");
+    let series = format!(
+        "Rs in p 50\nLg ret 0 3n\nCx p g 1p\nRl q 0 50\nRser g ret 0.1\n{drive}\nLp p q 4n"
+    );
+    for (deck, r, voltage, current) in [
+        (package.as_str(), 0., 0.59180045, 0.00520056),
+        (&shunt, 0., 0.59004187, 0.00518651),
+        (&series, 0.1, 0.59188743, 0.00519743),
+    ] {
+        let c = crate::parse_netlist(deck)?;
+        let [p, g] = ["p", "g"].map(|s| c.node(s).unwrap());
+        let [lp, lg] = ["lp", "lg"].map(|s| c.branch(s).unwrap());
+        let run = |osdi_workers| -> Result<_> {
+            let cfg = Config {
+                initial_step: 2e-13,
+                max_step: 20e-12,
+                osdi_workers,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c.clone(), cfg, vec![], true)?;
+            sim.advance(1.3e-9)?;
+            let v = sim.voltage(p) - sim.voltage(g);
+            let i = sim.voltage(lp);
+            assert!((v - voltage).abs() < 4e-4, "{v}");
+            assert!((i - current).abs() < 1e-5, "{i}");
+            let edge = sim.step(1.32e-9)?.0;
+            assert!((edge.first[p.0] - edge.first[g.0] - v).abs() < 1e-12);
+            assert!((edge.first[lp.0] - i).abs() < 1e-12);
+            assert!((edge.first[lg.0] + i).abs() < 1e-12);
+            let ground = -r * i - (v - (50. + r) * i) * 3. / 7.;
+            assert!((edge.first[g.0] - ground).abs() < 1e-10);
+            sim.advance(6e-9)?;
+            Ok(sim.trajectory_hash)
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn voltage_corner_projects_through_series_dc_constraints() -> Result<()> {
     let c = crate::parse_netlist(
         "V1 in 0 PWL(0 0 1u 1 2u 1)\nV2 mid in 0.25\nV3 mid plate 0\nC1 plate 0 1n",

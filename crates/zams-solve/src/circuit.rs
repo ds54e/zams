@@ -1921,7 +1921,7 @@ impl CircuitBuilder {
             r.recip()
         }
     }
-    fn allocated_terminals(&self, p: Node, n: Node) -> bool {
+    pub(crate) fn allocated_terminals(&self, p: Node, n: Node) -> bool {
         [p, n].iter().all(|&v| v == GROUND || v.0 < self.init.len())
     }
     pub(crate) fn valid_port_pair(&self, p: Node, n: Node) -> bool {
@@ -2369,13 +2369,15 @@ impl CircuitBuilder {
     ) -> Result<crate::passive::ChannelId> {
         if ports.len() != model.ports()
             || ports.iter().any(|&(p, n, z0)| {
-                !self.valid_port_pair(p, n)
+                !self.allocated_terminals(p, n)
                     || !z0.is_finite()
                     || z0 <= 0.
                     || !z0.recip().is_finite()
             })
         {
-            return Err(error("expected one pair of distinct allocated terminals and a positive finite reference impedance per scattering port"));
+            return Err(error(
+                "expected one pair of allocated terminals and a positive finite reference impedance per scattering port",
+            ));
         }
         let waves = ports
             .iter()
@@ -2398,6 +2400,12 @@ impl CircuitBuilder {
         // With power waves, I = 2a/sqrt(Z0) - V/Z0. The channel adds b = S a
         // (and any history) to the row a - V/sqrt(Z0) below.
         let a = self.branch();
+        if p == n {
+            // A short enforces a + b = 0. Keep the wave in the coupled
+            // model, but inject no current into the common terminal.
+            self.vccs(a, GROUND, a, GROUND, 1.);
+            return a;
+        }
         self.vccs(p, n, a, GROUND, current_gain);
         self.vccs(p, n, p, n, -1. / z0);
         self.vccs(a, GROUND, a, GROUND, 1.);
@@ -3524,10 +3532,14 @@ impl CircuitBuilder {
         {
             return Err(error("invalid charge corner"));
         }
-        // Ideal voltage constraints supply an algebraic reference. Their
-        // undetermined branch currents are recovered by differentiated KCL.
-        self.caps
-            .extend(self.voltage_terminals.iter().map(|&n| (n, GROUND)));
+        // A floating source imposes a voltage difference. If the return
+        // path is inductive, the derivative of the capacitor component's
+        // summed KCL constrains the winding rates at a jump.
+        for &[p, n] in self.voltage_terminals.as_chunks::<2>().0 {
+            if self.inductors.is_empty() || p == GROUND || n == GROUND {
+                self.caps.extend([(p, GROUND), (n, GROUND)]);
+            }
+        }
         if self.smooth.iter().any(|s| !valid(s.0) || !valid(s.1)) {
             return Err(error("invalid current source terminals"));
         }
@@ -19221,7 +19233,7 @@ impl Circuit {
                     }
                 }
                 let builtin = !self.traits().osdi && check_update && iter != 0;
-                let small = builtin && self.small_update(x, &y);
+                let small = builtin && self.small_update_in(x, &y, mode);
                 // Compare consecutive corrections only within an unlimited
                 // stage. Iteration 11 seeds the norm for the first probe.
                 let plateau = if iter >= 11
@@ -19317,7 +19329,7 @@ impl Circuit {
                                 return Err(e.into());
                             }
                             let verified = self.differentiated_jump(t, &y, q, w, true, mode)?;
-                            if self.small_update(&y, &verified) {
+                            if self.small_update_in(&y, &verified, mode) {
                                 return Ok(Break((verified, metrics)));
                             }
                         } else if transient && !w.certify_full_newton(eq) {
@@ -19806,10 +19818,21 @@ impl Circuit {
         })
     }
     fn small_update(&self, x: &[f64], y: &[f64]) -> bool {
-        x.iter()
-            .zip(y)
-            .enumerate()
-            .all(|(i, (a, b))| (a - b).abs() < self.state_atol(i, 1e-12) + 1e-10 * b.abs())
+        self.small_update_in(x, y, JumpSolve::Strict)
+    }
+
+    fn small_update_in(&self, x: &[f64], y: &[f64], mode: JumpSolve) -> bool {
+        x.iter().zip(y).enumerate().all(|(i, (a, b))| {
+            // Refined jumps can jitter at a gate by a few pV. Use the same
+            // fraction of VNTOL as native models, retaining full verification.
+            let atol =
+                if mode == JumpSolve::Refined && self.device_storage(i) && !self.source_branch(i) {
+                    (self.core.tolerances[2] / 1000.).max(1e-12)
+                } else {
+                    1e-12
+                };
+            (a - b).abs() < self.state_atol(i, atol) + 1e-10 * b.abs()
+        })
     }
 
     fn deck_update(&self, x: &[f64], y: &[f64], w: &mut Workspace) -> bool {
@@ -20051,9 +20074,11 @@ impl Circuit {
                 ..target
             };
             let first = self.differentiated_trial(t, x, trial_target, workspace, verify);
+            // Cancellation can spoil rank or verification on a floating
+            // plate. Retry in scaled rate units and check the original rows.
+            let floating = self.has_inductors() && !self.core.groups.is_empty();
             let mut trial = match first {
-                // A verified row can miss solely through elimination noise.
-                Err(e) if verify && mode == JumpSolve::Strict && workspace.native.is_some() => {
+                Err(e) if verify && mode == JumpSolve::Strict && (workspace.native.is_some() || floating) => {
                     let refined = JumpCharge {
                         mode: JumpSolve::Refined,
                         ..trial_target
@@ -20349,7 +20374,14 @@ impl Circuit {
                 }
             }
             let rhs = if summed { b[i] } else { b[i] - dq_dt[i] };
-            if verify && native.is_some() && !self.core.thermal[i] && !self.source_branch(i) {
+            // Leakage on a built-in charge-storage node also needs the
+            // voltage-bounded current tolerance after strict verification.
+            // Only the KCL row is in amperes, never charge, KVL or rates.
+            if verify
+                && (native.is_some() || self.device_storage(i))
+                && !self.core.thermal[i]
+                && !self.source_branch(i)
+            {
                 kcl_rows.push(equations.len());
             }
             if let Some((_, positions)) = &mut recovery {
@@ -20359,6 +20391,27 @@ impl Circuit {
         }
         for group in &self.core.groups {
             equations.push(derivative(group))
+        }
+        if target.mode == JumpSolve::Refined
+            && self.has_inductors()
+            && self.core.passive_rlc
+            && self.is_purely_linear_for_lu_reuse()
+        {
+            // A winding's KVL contains the terminal voltages, never their
+            // rates. A common shift of all voltage rates on the other side
+            // of an inductive cutset is therefore free. Choose one rate
+            // reference before pivoting, leaving all state equations intact.
+            let mut edges = self.core.caps.clone();
+            for &(p, _, a, b, _) in &self.core.linear_branches {
+                if p == GROUND || !self.source_branch(p.0) || !self.differential(p.0) {
+                    edges.push((a, b));
+                }
+            }
+            for group in floating_caps(n, &edges) {
+                if let Some(i) = group.into_iter().find(|&i| self.differential(i)) {
+                    equations.push((BTreeMap::from([(n + i, 1.)]), 0., 0.));
+                }
+            }
         }
         for &(primary, secondary, turns) in &workspace.projection.perfect_couplings {
             if primary >= n || secondary >= n || !turns.is_finite() || turns == 0. {

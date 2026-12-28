@@ -228,6 +228,55 @@ fn bits(z: C) -> [u64; 2] {
 }
 
 #[test]
+fn shorted_guard_matches_zero_volt_terminations() -> Result<()> {
+    let line = RlgcLine {
+        length: 0.2,
+        r: vec![10., 0., 0., 10.],
+        l: vec![250e-9, 25e-9, 25e-9, 250e-9],
+        g: vec![0.; 4],
+        c: vec![100e-12, -10e-12, -10e-12, 100e-12],
+        rs: None,
+        gd: None,
+    };
+    let model = std::sync::Arc::new(PassiveModel::from_rlgc_frequency(&line, 50., None)?);
+    let mut empty = CircuitBuilder::new();
+    for invalid in [(Node(0), Node(0), 50.), (GROUND, GROUND, 0.)] {
+        assert!(empty.passive_nport(&[invalid; 4], model.clone()).is_err());
+    }
+    let run = |meters, workers| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let [src, a, z] = ["src", "a", "z"].map(|s| b.node(s));
+        b.named_voltage("vin", src, GROUND, Source::Dc(1.), ONE)?;
+        b.resistor(src, a, 48.);
+        b.resistor(z, GROUND, 50.);
+        let [near, far] = if meters {
+            ["g", "h"].map(|s| {
+                let p = b.node(s);
+                b.voltage(p, GROUND, Source::Dc(0.));
+                (p, GROUND, 50.)
+            })
+        } else {
+            [(GROUND, GROUND, 50.), (a, a, 50.)]
+        };
+        let ports = [(a, GROUND, 50.), near, (z, GROUND, 50.), far];
+        b.passive_nport(&ports, model.clone())?;
+        let c = b.build()?;
+        let op = c.dc(0., &Backend::Auto)?;
+        assert!((op[a.0] - 0.52).abs() < 1e-12);
+        c.map_ac_frequencies(&[1., 1e8, 5e8], None, workers, &Backend::Auto, |pt| {
+            pt.x[a.0]
+        })
+    };
+    let serial = run(false, 1)?;
+    let parallel = run(false, 4)?;
+    for ((v, other), reference) in serial.into_iter().zip(parallel).zip(run(true, 1)?) {
+        assert_eq!(bits(v), bits(other));
+        assert!((v - reference).abs() < 1e-12);
+    }
+    Ok(())
+}
+
+#[test]
 fn sg13g2_lna_against_refined_ngspice47_debye_ladder() -> Result<()> {
     let root = osdi_dir::osdi_dir();
     if osdi_dir::configured_dir().is_none() && !root.exists() {
