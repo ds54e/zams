@@ -216,7 +216,7 @@ impl TypedAnalogIr {
 }
 
 impl Binary {
-    fn is_predicate(self) -> bool {
+    pub(super) fn is_predicate(self) -> bool {
         matches!(
             self,
             Self::Lt | Self::Le | Self::Gt | Self::Ge | Self::Eq | Self::Ne

@@ -34,7 +34,7 @@ mod continuity;
 mod diagnostics;
 mod eval;
 mod events;
-pub use events::{EventProgram, TransitionSite, Trigger};
+pub use events::{EventProgram, ExprCrossing, TransitionSite, Trigger};
 mod feedback;
 mod laplace;
 pub(crate) use diagnostics::arity;
@@ -436,6 +436,7 @@ pub struct TypedAnalogIr {
     integrators: Vec<Integrator>,
     slots: usize,
     events: Vec<EventProgram>,
+    latches: Vec<events::Latch>,
     ramps: Vec<TransitionSite>,
     delay_taps: Vec<DelayTapSite>,
     laplace_sites: Vec<LaplaceSite>,
@@ -477,6 +478,7 @@ impl Default for TypedAnalogIr {
             integrators: Vec::new(),
             slots: 0,
             events: vec![],
+            latches: vec![],
             ramps: vec![],
             delay_taps: Vec::new(),
             laplace_sites: Vec::new(),
@@ -690,6 +692,9 @@ impl std::fmt::Debug for TypedAnalogIr {
                 .field("events", &self.events)
                 .field("ramps", &self.ramps);
         }
+        if !self.latches.is_empty() {
+            law.field("latches", &self.latches);
+        }
         if self.integrators.iter().any(|r| r.ic.is_some()) {
             law.field("ic", &self.integrator_ics().collect::<Vec<_>>());
         }
@@ -893,8 +898,16 @@ impl TypedAnalogIr {
         Capabilities(bits)
     }
 
-    /// Check the subset a stateless current/charge stamp can implement.
+    /// Validate a local stamp for a solver that only binds explicit differential
+    /// voltage guards. Implicit comparisons always require expression support.
     pub fn validate_current_law(&self) -> Result<(), Diagnostic> {
+        self.require_voltage_guards()?;
+        self.validate_current_law_with_expr_crossings()
+    }
+
+    /// Validate a local stamp whose solver also schedules the guards from
+    /// [`Self::expr_crossings`] using [`Self::eval_expr_crossing`].
+    pub fn validate_current_law_with_expr_crossings(&self) -> Result<(), Diagnostic> {
         self.require_bound_laplace()?;
         if let Some(site) = self.delay_taps.first() {
             return Err(error(

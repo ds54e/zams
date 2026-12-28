@@ -1,6 +1,14 @@
 //! Built-in call diagnostics shared by constant folding, emission and typed evaluation.
 use super::Unary;
 
+pub(super) fn continuous_transition(span: crate::Span) -> crate::Diagnostic {
+    crate::Diagnostic::error(
+        "VAMS-TRANS001",
+        span,
+        "transition requires a piecewise-constant target. Compare the voltage with a threshold or sample it in an event body",
+    )
+}
+
 pub(crate) fn arity(name: &str, expected: &str, got: usize) -> String {
     format!("{name} expects {expected}, got {got}")
 }

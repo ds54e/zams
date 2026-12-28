@@ -1,7 +1,11 @@
 #[path = "typed/laplace.rs"]
 mod laplace;
 
-use zams_vams::{compile_typed_vams, typed::Capabilities, AccessKind, TypedAnalogIr};
+use zams_vams::{
+    compile_typed_vams, compile_typed_vams_for_circuit,
+    typed::{Capabilities, Trigger},
+    AccessKind, BinaryOp, TypedAnalogIr,
+};
 
 fn compile(statements: &str) -> TypedAnalogIr {
     let src =
@@ -1634,4 +1638,386 @@ fn atan2_slopes_remain_representable_when_the_radius_overflows() {
     close(row.df_dv[0] * x, 0.5, 1e-15);
     close(row.df_dv[1] * x, -0.5, 1e-15);
     close(row.q * x, 0.5, 1e-15);
+}
+
+#[test]
+fn comparator_transition_probes_both_directions_and_holds_the_sample() {
+    let src = "module cmp_strongarm(inout electrical inp,inn,out);
+        parameter real vhi=1.2, vlo=-0.2, td=5p, tr=30p, tf=40p;
+        analog V(out) <+ transition((V(inp,inn)>0.0) ? vhi : vlo, td, tr, tf);
+        endmodule";
+    let ir = compile_typed_vams(src, &Default::default()).unwrap();
+    assert_eq!(ir.nodes(), ["out", "inp", "inn"]);
+    assert_eq!((ir.slot_count(), ir.input_count()), (1, 5));
+    assert!(ir.samples_initial_voltage());
+    assert!(ir
+        .capabilities()
+        .contains(Capabilities::EVENTS | Capabilities::TRANSITION | Capabilities::CHECKPOINT));
+    assert!(matches!(ir.events()[0].trigger, Trigger::Initial));
+    let guards: Vec<_> = ir.expr_crossings().collect();
+    assert_eq!(guards.len(), 1);
+    let g = guards[0];
+    assert_eq!(g.comparison, Some(BinaryOp::Gt));
+    assert_eq!((g.direction, g.above, g.tolerance), (0, false, 0.));
+    assert_eq!(&src[g.span.start..g.span.end], ">");
+    assert!(matches!(
+        ir.events()[g.event].trigger,
+        Trigger::Crossing {
+            p: Some(1),
+            n: Some(2),
+            level: 0.,
+            direction: 0,
+            ..
+        }
+    ));
+    let ramp = &ir.transitions()[0];
+    assert_eq!((ramp.delay, ramp.rise, ramp.fall), (5e-12, 30e-12, 40e-12));
+    let mut slots = [0.];
+    ir.fire(0, 0., 300., &[0., 0.5, 0.5], &mut slots).unwrap();
+    assert_eq!(slots, [-0.2]);
+    // A 100 ps trial step straddles a 30 ps ramp. Probe all the way to
+    // equality, then latch the first representable voltage on the new side.
+    for (time, input, target) in [
+        (100e-12, 0.5f64.next_up(), 1.2),
+        (200e-12, 0.5f64.next_down(), -0.2),
+    ] {
+        let held = slots;
+        let v = [0., input, 0.5];
+        assert_eq!(
+            ir.eval_expr_crossing(g.event, time, 300., &[0., 0.5, 0.5], &slots)
+                .unwrap(),
+            Some(0.)
+        );
+        assert_eq!(
+            ir.eval_expr_crossing(g.event, time, 300., &v, &slots)
+                .unwrap(),
+            Some(input - 0.5)
+        );
+        assert_eq!(ir.transition_targets(&slots, 300.).unwrap(), held);
+        ir.fire(g.event, time, 300., &v, &mut slots).unwrap();
+        assert_eq!(ir.transition_targets(&slots, 300.).unwrap(), [target]);
+        let y = ir.evaluate(&[0., input, 0.5, slots[0], 0.375]).unwrap();
+        assert_eq!(y.branches[0].f, 0.375);
+        assert_eq!(y.branches[0].df_dv, [0., 0., 0., 0., 1.]);
+    }
+    let key = |s: &str| {
+        compile_typed_vams_for_circuit(s, &Default::default())
+            .unwrap()
+            .fingerprint()
+    };
+    assert_eq!(ir.fingerprint(), key(&format!("\n{src}")));
+    assert_ne!(ir.fingerprint(), key(&src.replace(">0.0", ">=0.0")));
+    let bound = ir.bind_laplace_sites(vec![(); 3], |_| Ok(())).unwrap().0;
+    assert_eq!(
+        bound.validate_current_law().unwrap_err().code,
+        "VAMS-BIND001"
+    );
+    bound.validate_current_law_with_expr_crossings().unwrap();
+}
+
+#[test]
+fn transition_comparisons_distinguish_arrival_at_zero_from_departure() {
+    // Approach equality from each side, hold for a second sample, then leave.
+    let inputs = [0., 0.5, 0.5, 1., 0.5, 0.5, 0.];
+    for (test, op, targets) in [
+        ("V(in)>th", BinaryOp::Gt, [0., 0., 0., 1., 0., 0., 0.]),
+        ("V(in)>=th", BinaryOp::Ge, [0., 1., 1., 1., 1., 1., 0.]),
+        ("V(in)<th", BinaryOp::Lt, [1., 0., 0., 0., 0., 0., 1.]),
+        ("V(in)<=th", BinaryOp::Le, [1., 1., 1., 0., 1., 1., 1.]),
+        ("V(in)==th", BinaryOp::Eq, [0., 1., 1., 0., 1., 1., 0.]),
+        ("V(in)!=th", BinaryOp::Ne, [1., 0., 0., 1., 0., 0., 1.]),
+    ] {
+        let src = format!(
+            "module m(inout electrical in,out);
+            parameter real th=0.5;
+            analog I(out)<+transition({test} ? 1 : 0,0,30p);
+            endmodule"
+        );
+        let ir = compile_typed_vams(&src, &Default::default()).unwrap();
+        let guard = ir.expr_crossings().next().unwrap();
+        assert_eq!(guard.comparison, Some(op));
+        assert_eq!(ir.events()[guard.event].comparison, Some(op));
+        let mut slots = [0.];
+        let mut previous = None;
+        for (i, (input, want)) in inputs.into_iter().zip(targets).enumerate() {
+            let v = [0., input];
+            let t = i as f64;
+            let residual = ir
+                .eval_expr_crossing(guard.event, t, 300., &v, &slots)
+                .unwrap()
+                .unwrap();
+            assert_eq!(residual, input - 0.5);
+            let side = guard.comparison_value(residual);
+            assert_eq!(side, Some(want != 0.), "{test} at step {i}");
+            if side != previous {
+                let event = if i == 0 { 0 } else { guard.event };
+                ir.fire(event, t, 300., &v, &mut slots).unwrap();
+            }
+            assert_eq!(
+                ir.transition_targets(&slots, 300.).unwrap(),
+                [want],
+                "{test} at step {i}"
+            );
+            previous = side;
+        }
+    }
+}
+
+#[test]
+fn projected_threshold_cannot_replace_the_expression_at_a_rounding_boundary() {
+    let ir = compile("I(c)<+transition(V(a)+100.0 > 100.5,0,30p);");
+    let guard = ir.expr_crossings().next().unwrap();
+    let Trigger::Crossing { p, n, level, .. } = ir.events()[guard.event].trigger else {
+        panic!("missing projected threshold");
+    };
+    assert_eq!((p, n, level), (Some(1), None, 0.5));
+    let v = [0., level.next_up()];
+    assert_eq!(guard.comparison_value(v[1] - level), Some(true));
+    let mut slots = [0.];
+    let residual = ir
+        .eval_expr_crossing(guard.event, 0., 300., &v, &slots)
+        .unwrap()
+        .unwrap();
+    assert_eq!(residual, 0.);
+    assert_eq!(guard.comparison_value(residual), Some(false));
+    ir.fire(0, 0., 300., &v, &mut slots).unwrap();
+    assert_eq!(slots, [0.]);
+    assert_eq!(ir.validate_current_law().unwrap_err().code, "VAMS-BIND001");
+    ir.validate_current_law_with_expr_crossings().unwrap();
+}
+
+#[test]
+fn adc_transition_preserves_joined_locals_and_all_fifteen_thresholds() {
+    let src = "module adc_ideal_4b(inout electrical vin,out);
+        integer code;
+        analog begin
+            code=0;
+            for (integer k=1; k<16; k++) if (V(vin)>=k*0.125) code=k;
+            V(out)<+transition(code,0,30p);
+        end endmodule";
+    let ir = compile_typed_vams(src, &Default::default()).unwrap();
+    assert_eq!(ir.nodes(), ["vin", "out"]);
+    assert_eq!(ir.slot_count(), 1);
+    let guards: Vec<_> = ir.expr_crossings().collect();
+    assert_eq!(guards.len(), 15);
+    let mut slots = [0.];
+    ir.fire(0, 0., 300., &[0., 0.], &mut slots).unwrap();
+    for falling in [false, true] {
+        for i in 1..16 {
+            let k = if falling { 16 - i } else { i };
+            let g = guards[k - 1];
+            assert_eq!(g.comparison, Some(BinaryOp::Ge));
+            assert_eq!(g.direction, 0);
+            let level = k as f64 * 0.125;
+            let v = [level + if falling { -0.0625 } else { 0.0625 }, 0.];
+            assert_eq!(
+                ir.eval_expr_crossing(g.event, 0., 300., &v, &slots)
+                    .unwrap(),
+                Some(v[0] - level)
+            );
+            ir.fire(g.event, 0., 300., &v, &mut slots).unwrap();
+            let code = if falling { k - 1 } else { k };
+            assert_eq!(ir.transition_targets(&slots, 300.).unwrap(), [code as f64]);
+        }
+    }
+}
+
+#[test]
+fn dac_transition_combines_comparisons_and_a_clock_enable() {
+    let src = "module dac_ideal_4b(inout electrical clk,d0,d1,d2,d3,out);
+        real level;
+        analog begin
+            if (V(clk)>0.75)
+                level=(V(d0)>0.5)+2*(V(d1)>0.5)+4*(V(d2)>0.5)+8*(V(d3)>0.5);
+            else level=-1.0;
+            I(out)<+transition(level/16.0,0,30p);
+        end endmodule";
+    let ir = compile_typed_vams(src, &Default::default()).unwrap();
+    ir.validate_current_law_with_expr_crossings().unwrap();
+    let guards: Vec<_> = ir.expr_crossings().collect();
+    assert_eq!(guards.len(), 5);
+    let mut slots = [0.];
+    let mut v = [0.; 6];
+    ir.fire(0, 0., 300., &v, &mut slots).unwrap();
+    assert_eq!(slots, [-1. / 16.]);
+    assert_eq!(
+        ir.eval_expr_crossing(guards[1].event, 0., 300., &v, &slots)
+            .unwrap(),
+        None
+    );
+    v[0] = 1.;
+    ir.fire(guards[0].event, 0., 300., &v, &mut slots).unwrap();
+    for i in 0..16 {
+        let bits = i ^ (i >> 1);
+        for j in 1..=4 {
+            let bit = f64::from(bits & (1 << (j - 1)) != 0);
+            if v[j] != bit {
+                v[j] = bit;
+                let event = guards[j].event;
+                assert_eq!(
+                    ir.eval_expr_crossing(event, 0., 300., &v, &slots).unwrap(),
+                    Some(bit - 0.5)
+                );
+                ir.fire(event, 0., 300., &v, &mut slots).unwrap();
+            }
+        }
+        assert_eq!(
+            ir.transition_targets(&slots, 300.).unwrap(),
+            [f64::from(bits) / 16.]
+        );
+    }
+}
+
+#[test]
+fn transition_guards_evaluate_affine_and_nonlinear_operands_only_on_active_paths() {
+    let ir = compile("I(c)<+transition(2.0*V(a)-V(b)>1.0 && sqrt(V(a))>V(b),0,30p);");
+    let guards: Vec<_> = ir.expr_crossings().collect();
+    assert_eq!(guards.len(), 2);
+    let mut slots = [0.];
+    for (v, lhs, rhs, want) in [
+        ([0., -1., 1.], -4., None, 0.),
+        ([0., 4., 1.], 6., Some(1.), 1.),
+        ([0., 4., 3.], 4., Some(-1.), 0.),
+    ] {
+        for (g, expected) in guards.iter().zip([Some(lhs), rhs]) {
+            assert_eq!(
+                ir.eval_expr_crossing(g.event, 0., 300., &v, &slots)
+                    .unwrap(),
+                expected
+            );
+        }
+        ir.fire(guards[0].event, 0., 300., &v, &mut slots).unwrap();
+        assert_eq!(slots, [want]);
+    }
+    let bad = [0., -1., -4.];
+    let err = ir
+        .fire(guards[1].event, 0., 300., &bad, &mut slots)
+        .unwrap_err();
+    assert_eq!(err.code, "VAMS-EVAL002");
+    assert_eq!(slots, [0.]);
+    assert_eq!(ir.validate_current_law().unwrap_err().code, "VAMS-BIND001");
+    ir.validate_current_law_with_expr_crossings().unwrap();
+}
+
+#[test]
+fn transition_samples_event_operands_atomically_between_voltage_crossings() {
+    let src = "module m(inout electrical in,out);
+        real count;
+        analog begin
+            @(timer(1,1)) count=count+1.0;
+            I(out)<+transition(V(in)>0 ? 1.0/(count-2.0) : 0.0,0,30p);
+            I(out)<+transition(count,0,30p);
+        end endmodule";
+    let ir = compile_typed_vams(src, &Default::default()).unwrap();
+    assert_eq!(ir.slot_count(), 2);
+    let mut slots = [0.; 2];
+    ir.fire(1, 0., 300., &[0., 1.], &mut slots).unwrap();
+    assert_eq!(ir.transition_targets(&slots, 300.).unwrap(), [-0.5, 0.]);
+    ir.fire(0, 1., 300., &[0., 1.], &mut slots).unwrap();
+    assert_eq!(ir.transition_targets(&slots, 300.).unwrap(), [-1., 1.]);
+    let err = ir.fire(0, 2., 300., &[0., 1.], &mut slots).unwrap_err();
+    assert_eq!(err.code, "VAMS-EVAL002");
+    assert_eq!(slots, [1., -1.]);
+    ir.fire(0, 2., 300., &[0., -1.], &mut slots).unwrap();
+    assert_eq!(ir.transition_targets(&slots, 300.).unwrap(), [0., 2.]);
+}
+
+#[test]
+fn transition_samples_only_after_simultaneous_event_writes() {
+    let src = "module m(inout electrical in,out);
+        real a,b;
+        analog @(initial_step) a=1;
+        analog I(out)<+transition(V(in)>0 ? a/b : 0,0,30p);
+        analog @(initial_step) b=2;
+        analog @(timer(1)) b=0;
+        analog @(timer(1)) b=b+a+3;
+        analog @(timer(2)) a=2;
+        analog @(timer(2)) b=0;
+        endmodule";
+    let ir = compile_typed_vams(src, &Default::default()).unwrap();
+    let initial: Vec<_> = ir
+        .events()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| matches!(e.trigger, Trigger::Initial).then_some(i))
+        .collect();
+    let v = [0., 1.];
+    let mut slots = [0.; 3];
+    // The implicit initial sample appears between the two explicit writes.
+    assert_eq!(initial, [0, 1, 3]);
+    ir.fire_batch(&initial, 0., 300., &v, &mut slots).unwrap();
+    assert_eq!(ir.transition_targets(&slots, 300.).unwrap(), [0.5]);
+
+    // A transient zero divisor is harmless. A final one rolls back both writes.
+    ir.fire_batch(&[4, 5], 1., 300., &v, &mut slots).unwrap();
+    assert_eq!(slots, [1., 4., 0.25]);
+    let err = ir
+        .fire_batch(&[6, 7], 2., 300., &v, &mut slots)
+        .unwrap_err();
+    assert_eq!(err.code, "VAMS-EVAL002");
+    assert_eq!(slots, [1., 4., 0.25]);
+}
+
+#[test]
+fn explicit_expression_crossings_preserve_direction_tolerance_and_event_writes() {
+    let src = "module m(inout electrical x,y,out);
+        real held;
+        analog begin
+            @(cross(V(x)*V(y)-0.25,-1,2p)) held=V(x);
+            @(above(sin(V(y)),1p)) held=V(y);
+            I(out)<+transition(held,0,30p);
+        end endmodule";
+    let ir = compile_typed_vams(src, &Default::default()).unwrap();
+    let guards: Vec<_> = ir.expr_crossings().collect();
+    assert_eq!(guards.len(), 2);
+    assert_eq!(ir.validate_current_law().unwrap_err().code, "VAMS-BIND001");
+    ir.validate_current_law_with_expr_crossings().unwrap();
+    assert_eq!(
+        (guards[0].direction, guards[0].above, guards[0].tolerance),
+        (-1, false, 2e-12)
+    );
+    assert!(guards[1].above);
+    assert_eq!(guards[1].tolerance, 1e-12);
+    let v = [0.25, 0.5, 0.];
+    let mut slots = [0.];
+    for (g, value) in guards.iter().zip([-0.125, 0.5f64.sin()]) {
+        assert_eq!(ir.events()[g.event].comparison, None);
+        assert_eq!(g.comparison, None);
+        assert_eq!(g.comparison_value(value), None);
+        assert_eq!(
+            ir.eval_expr_crossing(g.event, 0., 300., &v, &slots)
+                .unwrap(),
+            Some(value)
+        );
+        ir.fire(g.event, 0., 300., &v, &mut slots).unwrap();
+        assert_eq!(ir.transition_targets(&slots, 300.).unwrap(), [v[g.event]]);
+    }
+}
+
+#[test]
+fn continuous_transition_targets_fail_closed_even_with_a_discrete_dependency() {
+    for target in [
+        "V(in) * 2.0",
+        "V(in)",
+        "saved + V(in)",
+        "min(V(in),1.0)",
+        "V(in)>0 ? 1.0 : V(in)",
+        "(V(in)>0)*V(in)",
+        "x",
+    ] {
+        let src = format!(
+            "module m(inout electrical in,out);
+            real saved,x;
+            analog begin
+                @(timer(1n)) saved = V(in);
+                x = V(in) + 1.0;
+                V(out) <+ transition({target}, 0, 10p, 10p);
+            end endmodule"
+        );
+        for build in [compile_typed_vams, compile_typed_vams_for_circuit] {
+            let ds = build(&src, &Default::default()).unwrap_err();
+            assert_eq!(ds[0].code, "VAMS-TRANS001", "{target} {ds:?}");
+            assert_eq!(&src[ds[0].span.start..ds[0].span.end], "transition");
+        }
+    }
 }

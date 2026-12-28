@@ -42,6 +42,7 @@ struct EvalScratch {
     registers: Vec<Dual>,
     chunks: Vec<chunk::Chunk>,
     old_args: Vec<Option<f64>>,
+    event_inputs: Vec<f64>,
 }
 
 impl EvalScratch {
@@ -493,13 +494,15 @@ impl Vm<'_> {
         Ok((power, registers[row.exponent].value))
     }
 
+    // An extracted guard can jump past the last instruction. Report whether
+    // that root was evaluated so an inactive comparison cannot look like zero.
     fn run(
         &self,
         ops: &[(Op, Span)],
         seed: Option<usize>,
         registers: &mut [Dual],
         mut limexp: impl FnMut(usize, Dual) -> Dual,
-    ) -> Result<(), Diagnostic> {
+    ) -> Result<bool, Diagnostic> {
         let input = |node: Option<usize>| Dual {
             value: node.map_or(0., |i| self.inputs[i]),
             derivative: f64::from(node.is_some() && node == seed),
@@ -514,6 +517,8 @@ impl Vm<'_> {
                 Op::Guard { cond, when, end } => {
                     index = if (registers[cond].value != 0.) == when {
                         index + 1
+                    } else if end == ops.len() {
+                        return Ok(false);
                     } else {
                         end
                     };
@@ -546,7 +551,7 @@ impl Vm<'_> {
             registers[index] = val;
             index += 1;
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -791,6 +796,34 @@ impl TypedAnalogIr {
     }
 }
 
+fn run_event<T>(
+    ops: &[(Op, Span)],
+    voltages: &[f64],
+    slots: &[f64],
+    time: f64,
+    kelvin: f64,
+    read: impl FnOnce(&[Dual], bool) -> T,
+) -> Result<T, Diagnostic> {
+    EvalScratch::with(|scratch| {
+        let inputs = &mut scratch.event_inputs;
+        inputs.clear();
+        inputs.extend_from_slice(voltages);
+        inputs.extend_from_slice(slots);
+        let vm = Vm {
+            inputs,
+            voltages: voltages.len(),
+            slot_offset: voltages.len(),
+            delay_offset: inputs.len(),
+            ramp_offset: inputs.len(),
+            time,
+            kelvin,
+        };
+        let regs = EvalScratch::reset(&mut scratch.registers, ops.len());
+        let active = vm.run(ops, None, regs, |_, x| x.fixed_limexp())?;
+        Ok(read(regs, active))
+    })
+}
+
 pub(super) fn event_values(
     ops: &[(Op, Span)],
     voltages: &[f64],
@@ -798,19 +831,22 @@ pub(super) fn event_values(
     time: f64,
     kelvin: f64,
 ) -> Result<Vec<f64>, Diagnostic> {
-    let inputs = [voltages, slots].concat();
-    let vm = Vm {
-        inputs: &inputs,
-        voltages: voltages.len(),
-        slot_offset: voltages.len(),
-        delay_offset: inputs.len(),
-        ramp_offset: inputs.len(),
-        time,
-        kelvin,
-    };
-    let mut regs = vec![Dual::from(0.); ops.len()];
-    vm.run(ops, None, &mut regs, |_, x| x.fixed_limexp())?;
-    Ok(regs.iter().map(|r| r.value).collect())
+    run_event(ops, voltages, slots, time, kelvin, |regs, _| {
+        regs.iter().map(|r| r.value).collect()
+    })
+}
+
+pub(super) fn guard_value(
+    ops: &[(Op, Span)],
+    root: usize,
+    voltages: &[f64],
+    slots: &[f64],
+    time: f64,
+    kelvin: f64,
+) -> Result<Option<f64>, Diagnostic> {
+    run_event(ops, voltages, slots, time, kelvin, |regs, active| {
+        active.then(|| regs[root].value)
+    })
 }
 
 #[cfg(test)]
@@ -1001,6 +1037,34 @@ mod tests {
             }
         }
         scalar
+    }
+
+    #[test]
+    fn crossing_residual_and_latched_ramp_agree_bitwise_across_jacobian_chunks() {
+        let src = "module m(inout electrical a,b,c,d,e,f,g,h,out);
+            real delta;
+            analog begin
+                delta=V(a,b)*V(c,d)+sin(V(e,f))-V(g,h);
+                I(out)<+delta;
+                I(out)<+transition(delta>0.0 ? 1.25 : -0.5, 0, 30p);
+            end endmodule";
+        let ir = crate::compile_typed_vams(src, &Default::default()).unwrap();
+        let g = ir.expr_crossings().next().unwrap();
+        let mut slots = [0.];
+        for a in [-2., -0., 0., 3., -2.] {
+            let v = [a, 0., 0.75, 0.25, 0.5, 0.25, 0.75, 0.5, 0.];
+            let residual = ir
+                .eval_expr_crossing(g.event, 0., 300., &v, &slots)
+                .unwrap()
+                .unwrap();
+            ir.fire(g.event, 0., 300., &v, &mut slots).unwrap();
+            let target = ir.transition_targets(&slots, 300.).unwrap();
+            let inputs = [&v[..], &slots, &target].concat();
+            let rows = check_kernels(&ir, &inputs).unwrap().branches;
+            assert_eq!(residual.to_bits(), rows[0].f.to_bits());
+            assert_eq!(rows[1].f, if residual > 0. { 1.25 } else { -0.5 });
+            assert_eq!(rows[1].df_dv[10], 1.);
+        }
     }
 
     #[test]
