@@ -102,6 +102,18 @@ fn prescribed_expression_rates_repeat_on_a_sine() {
 }
 
 #[test]
+fn two_phase_clock_rates_take_both_outgoing_slopes() {
+    let pulse = "PULSE(0 1 0 1u 1u 4u 10u)";
+    let law = "V2 b 0 PULSE(0 1 5u 1u 1u 2u 10u)
+               B1 q 0 V={1u*ddt(v(b)-v(a))}
+               RQ q 0 1k";
+    let (_, data) = rows(prescribed(pulse, law, "v(q)", &[]));
+    // The fall of a starts one ULP before the rise of b at 5 us.
+    let edge = data.iter().find(|r| (r[0] - 5e-6).abs() < 1e-18).unwrap();
+    assert!((edge[1] - 2.).abs() < 1e-12, "{edge:?}");
+}
+
+#[test]
 fn prescribed_rates_take_the_outgoing_slope_at_a_clock_corner() {
     let pulse = "PULSE(0 1 0 1u 1u 4u 10u)";
     let narrow = "PULSE(0 1 0 19.53125n 19.53125n 2.5u 10u)";
@@ -155,6 +167,35 @@ fn prescribed_rates_take_the_outgoing_slope_at_a_clock_corner() {
     ));
     let thermal = 4. * 1.380649e-23 * 300.15 * 500.;
     assert!((noise[0][1] / thermal - 1.).abs() < 1e-10);
+}
+
+#[test]
+fn clock_capacitor_current_is_outgoing_at_both_strobes() {
+    // The derivative is in a separate block from the plain capacitor.
+    let law = "B1 q 0 V={1u*ddt(v(a))}\nRQ q 0 1k\nC3 a 0 1n";
+    for (pulse, expected) in [
+        ("PULSE(0 1 0 1u 1u 4u 10u)", -1e-3),
+        // The fall ends at the wrap, so the outgoing current is zero.
+        ("PULSE(0 1 4u 1u 1u 4u 10u)", 0.),
+    ] {
+        for args in [&[][..], &["--poincare", "--method", "be"]] {
+            let (_, data) = rows(prescribed(pulse, law, "i(V1)", args));
+            assert_eq!(data[0][1], expected);
+            assert_eq!(data.last().unwrap()[1], expected);
+        }
+    }
+}
+
+#[test]
+fn pac_rejects_a_pulse_longer_than_the_shooting_period() {
+    let wrong = prescribed(
+        "PULSE(0 1 0 1u 1u 4u 20u)",
+        "B1 q 0 V={1u*ddt(v(a))}\nRQ q 0 1k",
+        "v(q)",
+        &["--pac", "--frequency", "10k"],
+    );
+    assert_eq!(wrong.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("does not repeat"));
 }
 
 #[test]

@@ -1,27 +1,55 @@
 use super::*;
-use crate::{linear::Matrix, CircuitBuilder, GROUND};
+use crate::{linear::Matrix, AnalyticWaveform, CircuitBuilder, Source, GROUND};
 use std::cell::Cell;
+
+// The compact netlist reader uses Ward–Dutton charge even for TOX cards.
+// Stamp the separate Meyer rate equations used by the CLI.
+fn meyer_nmos(b: &mut CircuitBuilder, name: &str, drain: Node, gate: Node) -> Result<()> {
+    let mut m = crate::Mos1::level1(crate::MosType::Nmos, [drain, gate, GROUND, GROUND]);
+    m.w = 20e-6;
+    m.l = 2e-6;
+    m.vth = 0.7;
+    m.kp = 100e-6;
+    let oxide = crate::device::Oxide {
+        tox: 20e-9,
+        ..Default::default()
+    };
+    m.cox = 3.9 * 8.854214871e-12 / oxide.tox;
+    let rates = m.stamp_meyer(b, 27., oxide)?;
+    b.named_mos1_at(name, m, 27., Some(rates), 0, [0; 2]);
+    Ok(())
+}
 
 #[test]
 fn constant_meyer_partition_certifies_the_driven_gate_pole() -> Result<()> {
     use crate::floquet::{ForcedOrbit, Shooting};
     use crate::{Config, Method, Simulator};
 
-    let amp = "V1 in 0 SIN(1.3 0.2 1meg)
-               R1 in g 1k
-               M1 out g 0 0 nm w=20u l=2u
-               Vd vdd 0 5
-               Rd vdd out 5k";
-    let cap = "V1 in 0 SIN(2 0.2 1meg)
-               R1 in out 1k
-               M1 0 out 0 0 nm w=20u l=2u";
-    for (stage, dc, peak, gain) in [(amp, 4.05, 0.6, -3.), (cap, 2., 0.2, 1.)] {
+    // At 10 kHz the gate pole contributes -gain * 2πfRC to Im(H).
+    // Saturation uses 2/3 of the 69 fF oxide capacitance, zero Vds all of it.
+    for (amp, bias, dc, peak, gain, imag) in [
+        (true, 1.3, 4.05, 0.6, -3., 8.7e-6),
+        (false, 2., 2., 0.2, 1., -4.3e-6),
+    ] {
         let run = |threads| -> Result<_> {
-            let c = crate::parse_netlist(&format!(
-                "{stage}\n.model nm nmos(level=1 vto=0.7 kp=100u tox=20n)"
-            ))?;
+            let mut b = CircuitBuilder::new();
+            let [input, gate] = ["in", "g"].map(|s| b.node(s));
+            let wave = AnalyticWaveform::parse("sin", &[bias, 0.2, 1e6], 1e-9, 1e-6)?;
+            let branch =
+                b.named_voltage("v1", input, GROUND, Source::Analytic(wave), Z::default())?;
+            b.resistor(input, gate, 1e3);
+            let drain = if amp {
+                let [vdd, out] = ["vdd", "out"].map(|s| b.node(s));
+                b.voltage(vdd, GROUND, Source::Dc(5.));
+                b.resistor(vdd, out, 5e3);
+                out
+            } else {
+                GROUND
+            };
+            meyer_nmos(&mut b, "m1", drain, gate)?;
+            let out = if amp { drain } else { gate };
+            let c = b.build()?;
             c.set_osdi_workers(threads);
-            let out = c.node("out").unwrap();
             let hb = c.harmonic_balance(1e6, 9)?;
             // The 1k gate resistor and at most 69 fF change the ideal
             // square-law amplitudes by less than 0.1 ppm at 1 MHz.
@@ -29,8 +57,9 @@ fn constant_meyer_partition_certifies_the_driven_gate_pole() -> Result<()> {
             assert!((2. * hb.harmonics[1][out.0].abs() - peak).abs() < 1e-7);
             let xf = c.hb_pxf(&hb, 1e4, (out, GROUND))?.points[9].gains[0];
             assert!((xf.re - gain).abs() < 1e-7);
+            assert!((xf.im - imag).abs() < 1e-7, "{xf:?}");
             let mut rhs = vec![Z::default(); c.initial().len()];
-            rhs[c.branch("v1").unwrap().0].re = 1.;
+            rhs[branch.0].re = 1.;
             let sim = Simulator::new(
                 c,
                 Config {
@@ -70,6 +99,27 @@ fn constant_meyer_partition_certifies_the_driven_gate_pole() -> Result<()> {
             Ok(bits)
         };
         assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn cross_coupled_meyer_pair_rejects_the_unstable_symmetric_orbit() -> Result<()> {
+    // At 1.3 V per drain, gm = 0.6 mS exceeds the 0.2 mS load
+    // conductance in differential mode throughout the small supply swing.
+    for threads in [1, 4] {
+        let mut b = CircuitBuilder::new();
+        let [vdd, a, z] = ["vdd", "a", "z"].map(|s| b.node(s));
+        let wave = AnalyticWaveform::parse("sin", &[2.2, 0.02, 1e9], 1e-12, 1e-9)?;
+        b.voltage(vdd, GROUND, Source::Analytic(wave));
+        b.resistor(vdd, a, 5e3);
+        b.resistor(vdd, z, 5e3);
+        meyer_nmos(&mut b, "m1", a, z)?;
+        meyer_nmos(&mut b, "m2", z, a)?;
+        let c = b.build()?;
+        c.set_osdi_workers(threads);
+        let err = c.harmonic_balance(1e9, 9).unwrap_err();
+        assert!(err.to_string().contains("unstable orbit"), "{err}");
     }
     Ok(())
 }

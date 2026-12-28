@@ -1,6 +1,7 @@
 //! Select the forced shooting mesh before taking the Newton replay snapshot.
 use super::{shooting, NoiseReadout, NoiseSource, PacPoint, PstbReport, Shooting};
 use crate::{Complex64, Node, Result, Simulator};
+use std::collections::BTreeMap;
 
 // A rounded-down step can leave a final C/dt stamp over 10,000 times
 // larger than its neighbours. Spread the extra interval over the period
@@ -25,15 +26,71 @@ pub(super) fn set_period_step(sim: &mut Simulator, step: f64) {
     sim.config.max_step = cap;
 }
 
-pub(super) fn prepare_rates(sim: &mut Simulator, period: f64) -> Result<()> {
-    if sim.circuit.has_prescribed_rates() {
-        let dc = sim.at_initial_dc();
-        sim.circuit.prepare_periodic_rates(sim.time, period);
-        if dc {
-            sim.jump()?;
-        }
+pub(super) fn prepare_rates(sim: &mut Simulator, period: f64) -> Result<Vec<Node>> {
+    if !sim.circuit.has_prescribed_rates() {
+        return Ok(vec![]);
     }
-    Ok(())
+    let dc = sim.at_initial_dc();
+    let plates = sim.circuit.prepare_periodic_rates(sim.time, period);
+    if dc {
+        sim.jump()?;
+    }
+    if !plates.is_empty() {
+        // Defer only these independent current projections to the closed
+        // orbit. A jump here would leave a different Newton endpoint
+        // (incoming dense stage) and closure state (outgoing projection).
+        sim.circuit.use_outgoing_rates();
+    }
+    Ok(plates)
+}
+
+// Dense stages end on the incoming side, while the accepted state after
+// a jump is outgoing. No device reads the isolated source currents, so
+// keep the incoming stages for Newton and quadrature and project these
+// currents at fixed charge once the mesh has closed.
+#[derive(Default)]
+pub(super) struct ClockCurrents(BTreeMap<usize, Vec<f64>>);
+
+impl ClockCurrents {
+    pub(super) fn project<'a>(
+        sim: &Simulator,
+        period: f64,
+        plates: &[Node],
+        samples: impl Iterator<Item = (f64, &'a [f64])>,
+    ) -> Result<Self> {
+        let mut currents = Self::default();
+        if plates.is_empty() {
+            return Ok(currents);
+        }
+        for (i, (t, x)) in samples.enumerate() {
+            // Use the same represented ramp at both strobes. Subtracting
+            // absolute knot times one period later can change its slope.
+            let phase = if t == sim.time + period { sim.time } else { t };
+            // At zero the incoming slope is unknown, even when the
+            // previous cycle ends on a ramp into a flat segment.
+            if phase != sim.time && !sim.circuit.capacitive_source_corner(phase) {
+                continue;
+            }
+            let right = sim
+                .circuit
+                .solve_consistent_ic_at_jump(phase, x, &sim.config.backend)?;
+            let mut state = x.to_vec();
+            for &Node(branch) in plates {
+                state[branch] = right[branch];
+            }
+            currents.0.insert(i, state);
+        }
+        Ok(currents)
+    }
+
+    pub(super) fn samples<'a>(
+        &'a self,
+        samples: impl Iterator<Item = (f64, &'a [f64])>,
+    ) -> impl Iterator<Item = (f64, &'a [f64])> {
+        samples
+            .enumerate()
+            .map(|(i, (t, x))| (t, self.0.get(&i).map_or(x, Vec::as_slice)))
+    }
 }
 
 // A winding can have zero voltage and finite DC flux. Forming the
@@ -89,7 +146,7 @@ fn storage_at_rest(sim: &Simulator, orbit: &shooting::ForcedOrbit, probe: Shooti
 }
 
 /// A driven periodic solution and its factored small-signal analyses.
-pub struct ForcedOrbit(shooting::ForcedOrbit);
+pub struct ForcedOrbit(shooting::ForcedOrbit, ClockCurrents);
 
 // Keep the readouts inherent so qualified calls and existing extension
 // traits select the same methods as on the underlying factored solution.
@@ -126,12 +183,12 @@ impl ForcedOrbit {
         let shoot = |sim: &Simulator| {
             if let Some(probe) = stationary_winding_probe(sim, cfg) {
                 match solve(sim, probe) {
-                    Ok(orbit) if storage_at_rest(sim, &orbit, probe) => return Ok(Self(orbit)),
+                    Ok(orbit) if storage_at_rest(sim, &orbit, probe) => return Ok(orbit),
                     Err(e) if crate::circuit::is_fatal_osdi_error(&e) => return Err(e),
                     _ => (),
                 }
             }
-            solve(sim, cfg).map(Self)
+            solve(sim, cfg)
         };
         let step = rounded_period_step(sim, cfg.period);
         // With explicit ddt constraints the last LU amplifies roundoff
@@ -146,7 +203,7 @@ impl ForcedOrbit {
         {
             let mark = sim.snapshot()?;
             return sim.with_isolated_replay(&mark, &mut None, |s| {
-                prepare_rates(s, cfg.period)?;
+                let plates = prepare_rates(s, cfg.period)?;
                 if let Some(step) = step {
                     set_period_step(s, step);
                 }
@@ -159,7 +216,7 @@ impl ForcedOrbit {
                     let n = (cfg.period / original).ceil();
                     for extra in 0..=8 {
                         match solve(s, probe) {
-                            Ok(orbit) => return Ok(Self(orbit)),
+                            Ok(orbit) => return Ok(Self(orbit, ClockCurrents::default())),
                             Err(e) if crate::circuit::is_fatal_osdi_error(&e) => return Err(e),
                             _ => (),
                         }
@@ -171,10 +228,17 @@ impl ForcedOrbit {
                     }
                     set_period_step(s, original);
                 }
-                shoot(s)
+                let orbit = shoot(s)?;
+                let currents = ClockCurrents::project(s, cfg.period, &plates, orbit.samples())?;
+                Ok(Self(orbit, currents))
             });
         }
-        shoot(sim)
+        shoot(sim).map(|orbit| Self(orbit, ClockCurrents::default()))
+    }
+
+    /// Absolute time and MNA state from the initial strobe through the endpoint.
+    pub fn samples(&self) -> impl Iterator<Item = (f64, &[f64])> {
+        self.1.samples(self.0.samples())
     }
 
     /// Response to the MNA drive phasor referenced to the initial strobe.
@@ -215,8 +279,6 @@ impl ForcedOrbit {
         fn hb_report() -> Option<(usize, f64)>;
         /// Scaled endpoint mismatch, undefined for channel orbits.
         fn closure_error() -> f64;
-        /// Absolute time and MNA state from the initial strobe through the endpoint.
-        fn samples() -> impl Iterator<Item = (f64, &[f64])>;
         /// Unit-source gains to one output for signed input bands relative to hz.
         fn pxf(hz: f64, probe: impl Into<(Node, Node)>, bands: &[i32]) -> Result<crate::XfTable>;
         /// One-sided output PSD per Hz from independent sources in fixed order.

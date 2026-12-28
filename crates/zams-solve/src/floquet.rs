@@ -178,6 +178,7 @@ impl WarmStart {
 /// A settled cell trajectory can be reused across the entire wave-number sweep.
 pub struct PeriodicOrbit {
     pub(crate) tape: CellTape,
+    clock_currents: forced::ClockCurrents,
     pub period: f64,
     /// Number of transient periods advanced, including the recorded period.
     pub periods: usize,
@@ -276,6 +277,7 @@ impl PeriodicOrbit {
             if closed && closure_error <= 1. {
                 return Ok(Self {
                     tape,
+                    clock_currents: Default::default(),
                     period,
                     periods,
                     closure_error,
@@ -287,7 +289,7 @@ impl PeriodicOrbit {
 
     /// Accepted endpoints, including both sides of each jump.
     pub fn samples(&self) -> impl Iterator<Item = (f64, &[f64])> {
-        self.tape.samples()
+        self.clock_currents.samples(self.tape.samples())
     }
 
     /// Ordered clock decisions and switch/monitor crossings in the recorded period.

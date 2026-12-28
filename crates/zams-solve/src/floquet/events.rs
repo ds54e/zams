@@ -71,13 +71,23 @@ impl PeriodicOrbit {
         let mut solve = |factor: f64| -> Result<_> {
             sim.with_isolated_replay(&mark, &mut None, |s| {
                 s.prepare_event_shooting(factor, !strobe);
+                let mut plates = Vec::new();
                 if section.is_none() {
-                    forced::prepare_rates(s, cfg.period)?;
+                    plates = forced::prepare_rates(s, cfg.period)?;
                     if let Some(step) = forced::rounded_period_step(s, cfg.period) {
                         forced::set_period_step(s, step);
                     }
                 }
-                Ok(shoot_grid(s, cfg, &section, &mut iterations, strobe))
+                let mut result = shoot_grid(s, cfg, &section, &mut iterations, strobe);
+                if let Ok((orbit, ..)) = &mut result {
+                    orbit.clock_currents = forced::ClockCurrents::project(
+                        s,
+                        cfg.period,
+                        &plates,
+                        orbit.tape.samples(),
+                    )?;
+                }
+                Ok(result)
             })?
         };
         // Refine both grids together. A local RHP mode only limits h,
@@ -258,6 +268,7 @@ fn shoot_grid(
                     let closed = repeats(&sim.circuit, &sim.guards, sim.time, s);
                     let map = tape.monodromy(Boundary::Periodic)?;
                     let orbit = PeriodicOrbit {
+                        clock_currents: Default::default(),
                         period: s.time - sim.time,
                         periods,
                         closure_error: tol.closure_error(&x, &s.x)?,

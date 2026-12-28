@@ -139,36 +139,64 @@ impl Circuit {
         self.initial_source_jump() && self.core.smooth.iter().any(|s| s.0 == GROUND)
     }
 
-    // Independent voltages are fixed for a perturbation of a rate RHS.
-    // Use the ordinary connectivity cuts on that homogeneous problem so
-    // a sensed supply current still connects the load to its controller.
-    fn algebraic_rates(&self) -> bool {
+    // Independent voltages are fixed for a rate perturbation. A sensed
+    // supply current still connects the load to its controller. Return
+    // None if a clock or rate drives storage inside a coupled block.
+    fn isolated_clock_plates(&self) -> Option<Vec<Node>> {
         if !self.has_storage() {
-            return true;
+            return Some(vec![]);
         }
         let mut topology = self.clone();
         let core = Arc::make_mut(&mut topology.core);
-        for (_, _, source) in &mut core.sources {
+        let mut driven: std::collections::BTreeSet<_> =
+            core.smooth.iter().flat_map(|s| [s.0, s.1]).collect();
+        for (i, (p, n, source)) in core.sources.iter_mut().enumerate() {
+            if self.core.periodic_current_jumps.contains(&i) {
+                driven.extend([*p, *n]);
+            }
             *source = Source::Dc(0.);
         }
         for source in core.named_sources.values_mut() {
             source.ac = Z::default();
         }
-        let rates: std::collections::BTreeSet<_> =
-            core.smooth.iter().flat_map(|s| [s.0, s.1]).collect();
-        topology.connected_components(&[]).is_ok_and(|plan| {
-            plan.components.iter().all(|block| {
-                !block.iter().any(|n| rates.contains(n))
-                    || !block.iter().any(|n| self.has_charge_storage(n.0))
-            })
-        })
+        let plan = topology.connected_components(&[]).ok()?;
+        if plan.components.iter().any(|block| {
+            block.iter().any(|n| driven.contains(n))
+                && block.iter().any(|n| self.has_charge_storage(n.0))
+        }) {
+            return None;
+        }
+        // A cut rail and its branch form a separate block. Only defer
+        // projection if every plate voltage is prescribed and nothing
+        // in the circuit reads the source current.
+        let branches: Vec<_> = plan
+            .dc_boundaries
+            .iter()
+            .filter(|b| driven.contains(&b.branch) && self.has_charge_storage(b.rail.0))
+            .map(|b| b.branch)
+            .collect();
+        if !branches.is_empty() {
+            let plates: std::collections::BTreeSet<_> = self
+                .prescribed_plates()
+                .into_iter()
+                .map(|p| Node(p.branch))
+                .collect();
+            if !branches.iter().all(|b| plates.contains(b)) {
+                return None;
+            }
+        }
+        Some(branches)
     }
 
     // On a private shooting replay, compare missing curvature with the
     // same fourth-order right stencil at both strobes. A step proportional
     // to absolute time changes the truncation error and loses the slope at 0.
-    pub(crate) fn prepare_periodic_rates(&mut self, start: f64, period: f64) {
-        let algebraic = !self.core.periodic_current_jumps.is_empty() && self.algebraic_rates();
+    pub(crate) fn prepare_periodic_rates(&mut self, start: f64, period: f64) -> Vec<Node> {
+        let plates = if self.core.periodic_current_jumps.is_empty() {
+            None
+        } else {
+            self.isolated_clock_plates()
+        };
         let core = Arc::make_mut(&mut self.core);
         let clocks: Arc<[_]> = core
             .periodic_current_jumps
@@ -187,9 +215,9 @@ impl Circuit {
                 if !matches!(limit, SourceLimit::Normal) {
                     return rate(t, limit);
                 }
-                // t + period and the next cycle's knot can round to
-                // opposite sides. Use the represented knot for both,
-                // and keep the curvature stencil inside its segment.
+                // Coincident clocks can round to adjacent knots. Use the
+                // last one for all outgoing rates and keep the curvature
+                // stencil inside the following segment.
                 let next = |time| {
                     clocks
                         .iter()
@@ -197,12 +225,16 @@ impl Circuit {
                         .fold(f64::INFINITY, f64::min)
                 };
                 let tol = 8. * f64::EPSILON * t.abs().max(period);
-                let edge = next(t - tol);
-                let t = if (edge - t).abs() <= tol { edge } else { t };
-                let (v, slope) = rate(t, limit);
+                let mut edge = next(t - tol);
+                let mut at = t;
+                while edge.is_finite() && (edge - t).abs() <= tol {
+                    at = edge;
+                    edge = next(at);
+                }
+                let (v, slope) = rate(at, limit);
                 let slope = slope.unwrap_or_else(|| {
-                    let h = (period / 512.).min((next(t) - t) / 8.);
-                    let delta = |i| rate(t + i * h, limit).0 - v;
+                    let h = (period / 512.).min((edge - at) / 8.);
+                    let delta = |i| rate(at + i * h, limit).0 - v;
                     (48. * delta(1.) - 36. * delta(2.) + 16. * delta(3.) - 3. * delta(4.))
                         / (12. * h)
                 });
@@ -212,13 +244,19 @@ impl Circuit {
         // Without stored charge the solve at a slope corner can directly
         // use the outgoing rate. Keep the breakpoint, but avoid recording
         // an incoming endpoint followed by a redundant charge projection.
-        if algebraic {
-            let laws = &mut core.laws;
-            laws.periodic_current_jumps.retain(|&i| {
-                matches!(&laws.sources[i].2, Source::RepeatingPwl(p)
-                    if p.points.windows(2).any(|w| w[0].0 == w[1].0 && w[0].1 != w[1].1))
-            });
+        if plates.as_ref().is_some_and(Vec::is_empty) {
+            self.use_outgoing_rates();
         }
+        plates.unwrap_or_default()
+    }
+
+    pub(crate) fn use_outgoing_rates(&mut self) {
+        let laws = &mut Arc::make_mut(&mut self.core).laws;
+        laws.periodic_current_jumps.retain(|&i| {
+            matches!(&laws.sources[i].2, Source::RepeatingPwl(p)
+                if p.reset_level(p.end()).is_some()
+                    || p.points.windows(2).any(|w| w[0].0 == w[1].0 && w[0].1 != w[1].1))
+        });
     }
 
     /// Parseval's identity gives the relative RMS of *all* omitted drive
@@ -474,6 +512,33 @@ mod tests {
         let mut circuit = b.build()?;
         circuit.prepare_periodic_rates(0., 10.);
         assert!(circuit.before_source_jump(0., 1.).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_clock_with_its_own_storage_keeps_the_incoming_limit() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let input = b.node("in");
+        let pulse = PulseWaveform::from_spice(&[0., 1., 0., 1., 1., 4., 10.], 0.1, 10.)?;
+        let branch = b.named_voltage("V1", input, GROUND, Source::Pulse(pulse), Z::default())?;
+        b.prescribed_voltage_derivative(input, GROUND, 1).unwrap();
+        b.capacitor(input, GROUND, 1.);
+        let mut circuit = b.build()?;
+        assert_eq!(circuit.prepare_periodic_rates(0., 10.), [branch]);
+        assert!(circuit.before_source_jump(0., 1.).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn algebraic_rate_keeps_a_pwl_jump_at_the_wrap() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let input = b.node("in");
+        let wave = Source::timed_pwl(vec![(0., 1.), (1., 0.), (2., 1.)], Some(1.), 0.).unwrap();
+        b.named_voltage("V1", input, GROUND, wave, Z::default())?;
+        b.prescribed_voltage_derivative(input, GROUND, 1).unwrap();
+        let mut circuit = b.build()?;
+        circuit.prepare_periodic_rates(1., 1.);
+        assert!(circuit.before_source_jump(2., 3.).is_some());
         Ok(())
     }
 
