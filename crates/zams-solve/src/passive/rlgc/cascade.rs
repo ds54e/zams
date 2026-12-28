@@ -117,13 +117,19 @@ impl Cascade {
         let dielectric = Self::filter(&self.dielectric, m)?;
         let mut left = ports[..m].to_vec();
         let mut flight = self.flight.clone();
+        // A tied zero-R conductor closes one loop through the entire
+        // cascade. Break it on the first flight only.
+        let mut chords = flight.dc_chords(ports, Some(&line.r));
         for section in 0..=self.sections {
             let right = if section == self.sections {
                 ports[m..].to_vec()
             } else {
                 nodes(b)
             };
-            b.internal_flights(|b| flight.stamp(b, &[left.as_slice(), right.as_slice()].concat()))?;
+            b.internal_flights(|b| {
+                flight.stamp_modes(b, &[left.as_slice(), right.as_slice()].concat(), chords)
+            })?;
+            chords = [false; 4];
             if section == self.sections {
                 break;
             }

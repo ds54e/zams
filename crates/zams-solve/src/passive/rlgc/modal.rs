@@ -290,6 +290,7 @@ fn decompose(c: &[f64], coeffs: &[Coefficient; 7], m: usize) -> Result<(Matrix, 
 #[derive(Clone, Debug)]
 pub struct ModalLine {
     modes: Vec<(Vec<f64>, RlgcModel)>,
+    dc_through: [bool; 4],
 }
 
 impl ModalLine {
@@ -333,7 +334,60 @@ impl ModalLine {
             let model = scalar(&mode, dielectric.as_ref())?;
             modes.push((b[..m].iter().map(|row| row[i]).collect(), model));
         }
-        Ok(RlgcModel::Modal(Self { modes }))
+        Ok(RlgcModel::Modal(Self {
+            modes,
+            dc_through: std::array::from_fn(|i| i < m && r[i] == 0.),
+        }))
+    }
+
+    // At DC each zero-R mode constrains turns · (Vnear - Vfar) = 0.
+    // Pivot on the surviving conductor columns, retaining the strongest
+    // independent rows. The other through currents are free circulations.
+    pub(super) fn dc_chords(&self, ports: &[(Node, Node)], series: Option<&[f64]>) -> [bool; 4] {
+        let m = self.modes.len();
+        let tied = |j: usize| {
+            let (p, n) = ports[j];
+            let (q, r) = ports[j + m];
+            ((p == n && q == r) || (p, n) == (q, r)) && series.is_none_or(|a| a[j * m + j] == 0.)
+        };
+        if !(0..m).any(tied) {
+            return [false; 4];
+        }
+        let mut chords = self.dc_through;
+        // The full turns matrix is invertible, so even a weak column is
+        // independent. Only a subset of modes can have dependent columns
+        // with roundoff left over from the modal rotations.
+        let tolerance = if chords[..m].contains(&false) {
+            TOL
+        } else {
+            0.
+        };
+        let mut rows = Matrix::default();
+        for (row, (turns, _)) in rows.iter_mut().zip(&self.modes) {
+            row[..m].copy_from_slice(turns);
+        }
+        for j in (0..m).filter(|&j| !tied(j)) {
+            let Some(p) = (0..m)
+                .filter(|&i| chords[i])
+                .max_by(|&a, &b| rows[a][j].abs().total_cmp(&rows[b][j].abs()))
+            else {
+                break;
+            };
+            let pivot = rows[p];
+            if pivot[j].abs() <= tolerance {
+                continue;
+            }
+            chords[p] = false;
+            for i in 0..m {
+                if chords[i] {
+                    let scale = rows[i][j] / pivot[j];
+                    for k in j + 1..m {
+                        rows[i][k] -= scale * pivot[k];
+                    }
+                }
+            }
+        }
+        chords
     }
 
     pub(super) fn stamp(&self, b: &mut CircuitBuilder, ports: &[(Node, Node)]) -> Result<()> {
@@ -343,8 +397,17 @@ impl ModalLine {
                 "expected allocated near and far terminal pairs for each RLGC conductor",
             ));
         }
-        for (turns, model) in &self.modes {
-            let ends = [0, m].map(|start| {
+        self.stamp_modes(b, ports, self.dc_chords(ports, None))
+    }
+
+    pub(super) fn stamp_modes(
+        &self,
+        b: &mut CircuitBuilder,
+        ports: &[(Node, Node)],
+        chords: [bool; 4],
+    ) -> Result<()> {
+        for ((turns, model), chord) in self.modes.iter().zip(chords) {
+            let ends = [0, self.modes.len()].map(|start| {
                 let u = b.aux_unknown();
                 let i = b.aux_unknown();
                 b.vccs(u, GROUND, i, GROUND, -1.);
@@ -357,7 +420,7 @@ impl ModalLine {
                 }
                 (u, GROUND)
             });
-            model.stamp(b, &ends)?;
+            b.stamp_line_mode(model, &ends, chord)?;
         }
         Ok(())
     }

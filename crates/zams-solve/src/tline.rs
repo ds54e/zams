@@ -81,6 +81,27 @@ impl CircuitBuilder {
         ports.len() == count && ports.iter().all(|&(p, n)| self.allocated_terminals(p, n))
     }
 
+    // The transformer creates private terminals, so dc_link cannot see
+    // dependencies between modes. Each scalar stamps one line or channel.
+    pub(crate) fn stamp_line_mode(
+        &mut self,
+        model: &crate::passive::RlgcModel,
+        ends: &[Port; 2],
+        dc_chord: bool,
+    ) -> Result<()> {
+        let line = self.tlines.len();
+        let channel = self.channels.len();
+        let currents = model.stamp(self, ends)?;
+        if dc_chord {
+            if currents.is_some() {
+                self.tlines[line].dc_chord = true;
+            } else {
+                self.channels[channel].dc_chord = true;
+            }
+        }
+        Ok(())
+    }
+
     /// Connect a differential lossless line and return its two port-current unknowns.
     /// A line completing a loop of ideal throughs carries zero current at DC.
     pub fn tline(&mut self, spec: Tline) -> Result<[Node; 2]> {

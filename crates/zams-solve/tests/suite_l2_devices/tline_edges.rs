@@ -91,9 +91,9 @@ Rs s p1 50
 R2 p2 0 50
 R3 p3 0 50
 R4 p4 0 50
-T1 p1 0 p2 0 Z0=35.35533906 TD=250p
+T1 p1 0 p2 0 Z0=35.35533905932738 TD=250p
 T2 p2 0 p3 0 Z0=50 TD=250p
-T3 p4 0 p3 0 Z0=35.35533906 TD=250p
+T3 p4 0 p3 0 Z0=35.35533905932738 TD=250p
 T4 p1 0 p4 0 Z0=50 TD=250p",
     )?;
     let ports = ["p1", "p2", "p3", "p4"].map(|p| c.node(p).unwrap().0);
@@ -126,8 +126,24 @@ T4 p1 0 p4 0 Z0=50 TD=250p",
         .zip([(1., 0.), (0., -k), (-k, 0.), (0., 0.)])
     {
         assert!((serial[0][i] - Complex64::new(0.5, 0.)).abs() < 1e-12);
-        assert!((serial[32][i] - Complex64::new(re, im)).abs() < 1e-9);
+        assert!((serial[32][i] - Complex64::new(re, im)).abs() < 1e-12);
     }
+    Ok(())
+}
+
+#[test]
+fn parallel_lines_still_reject_conflicting_voltage_sources() -> Result<()> {
+    let c = parse_netlist(
+        "Va a 0 1
+Vb b 0 2
+T1 a 0 b 0 Z0=50 TD=1n
+T2 a 0 b 0 Z0=75 TD=2n",
+    )?;
+    let msg = c.dc(0., &Backend::Auto).unwrap_err().to_string();
+    assert!(
+        msg.contains("Tline DC short") && msg.contains("va") && msg.contains("vb"),
+        "{msg}"
+    );
     Ok(())
 }
 

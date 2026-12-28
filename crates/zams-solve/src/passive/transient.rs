@@ -1410,6 +1410,7 @@ pub(crate) fn arrival_roundoff(t: f64) -> f64 {
 #[derive(Clone, Debug)]
 pub(crate) struct Channel {
     pub waves: Arc<[Node]>,
+    pub(crate) dc_chord: bool,
     state: WaveState,
     // Keep the construction grid for fresh runs and pre-refinement disk images.
     original_model: Arc<PassiveModel>,
@@ -1432,6 +1433,7 @@ impl Channel {
     pub fn new(waves: Vec<Node>, energy_divisor: f64, model: Arc<PassiveModel>) -> Self {
         Self {
             waves: waves.into(),
+            dc_chord: false,
             arrivals: model.arrival_delays().into(),
             original_model: model.clone(),
             state: WaveState::new(model),
@@ -1897,16 +1899,25 @@ impl Channel {
         }
     }
 
+    // A zero-R two-port has odd scattering eigenvalue -1 at DC. With
+    // equal voltages already enforced, exchanging the output rows makes
+    // it +1 (equal currents) and preserves the even-mode shunt current.
+    fn apply_dc_chord(&self, s: &mut [C]) {
+        if self.dc_chord {
+            s.rotate_left(2);
+        }
+    }
     pub fn dc_gain(&self) -> Vec<f64> {
-        self.state
-            .model
-            .dc_scattering()
-            .iter()
-            .map(|z| z.re)
-            .collect()
+        let mut s = self.state.model.dc_scattering();
+        self.apply_dc_chord(&mut s);
+        s.iter().map(|z| z.re).collect()
     }
     pub fn scattering(&self, hz: f64) -> Result<Vec<C>> {
-        self.state.model.frequency_scattering(hz)
+        let mut s = self.state.model.frequency_scattering(hz)?;
+        if hz == 0. {
+            self.apply_dc_chord(&mut s);
+        }
+        Ok(s)
     }
     pub fn require_transient(&self) -> Result<()> {
         self.state.model.require_transient()
