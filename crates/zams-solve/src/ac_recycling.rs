@@ -180,7 +180,8 @@ pub struct Frequency<'a> {
 
 #[derive(Clone, Copy, Debug)]
 pub struct SweepConfig<'a> {
-    /// Relative Euclidean residual and rowwise backward-error tolerance in (0, 1).
+    /// Tolerance in (0, 1) for the relative Euclidean residual before final
+    /// rounding and the rowwise backward error of the returned phasors.
     pub tol: f64,
     /// Number of contiguous points per independent band.
     pub band_size: usize,
@@ -215,7 +216,8 @@ impl Default for SweepConfig<'_> {
 #[derive(Debug, PartialEq)]
 pub struct Solution {
     pub x: Vec<Z>,
-    /// A zero excitation has the exact zero solution and a reported error of zero.
+    /// ||b - Ax||₂ / ||b||₂ on the returned FP64 phasors. Final rounding
+    /// can raise this above [`SweepConfig::tol`]. A zero drive reports zero.
     pub relative_residual: f64,
     /// Largest |r_i| / (||A_i||₁ ||x||∞ + |b_i|) in the live equations.
     pub backward_error: f64,
@@ -556,6 +558,19 @@ fn axpy(y: &mut [Z], a: Z, x: &[Z]) {
     }
 }
 
+// Keep corrections smaller than an ulp of a node voltage on refinement
+// and restart. Ordinary first attempts need only one word per component.
+fn correct(x: &mut [Z], low: &mut [Z], a: Z, u: &[Z]) {
+    if low.is_empty() {
+        return axpy(x, a, u);
+    }
+    for ((x, tail), &v) in x.iter_mut().zip(low).zip(u) {
+        let delta = a * v + *tail;
+        (x.re, tail.re) = two_sum(x.re, delta.re);
+        (x.im, tail.im) = two_sum(x.im, delta.im);
+    }
+}
+
 fn divide(x: &mut [Z], d: f64) {
     for z in x {
         z.re /= d;
@@ -577,13 +592,13 @@ struct Column {
     q: Vector,
 }
 
-// Add the projected correction to an iterate (+1), or subtract it
-// from a trial column (-1) to keep Y U = Q during orthogonalization.
-fn project(space: &[Column], x: &mut [Z], r: &mut [Z], sign: f64) {
+// Add the projection to an iterate, or subtract it from a trial column
+// to keep Y U = Q during orthogonalization.
+fn project(space: &[Column], r: &mut [Z], mut update: impl FnMut(Z, &[Z])) {
     for column in space {
         let h = dot(&column.q, r);
         axpy(r, h * -1., &column.q);
-        axpy(x, h * sign, &column.u);
+        update(h, &column.u);
     }
 }
 
@@ -652,27 +667,53 @@ impl System<'_> {
         Some(worst)
     }
 
+    // Rounding a voltage across a milliohm can change the current by more
+    // than tol * ||b||. Test the norm of b - A(x + low) and use that residual
+    // for the next correction. Check every row and report the norm on x itself.
+    fn checked_residual(
+        &self,
+        b: &[Z],
+        x: &[Z],
+        low: &[Z],
+        scale: f64,
+        check: impl FnOnce(&[Z], f64) -> Option<f64>,
+    ) -> (Vector, f64, Option<f64>) {
+        let r = self.residual(b, x);
+        let d = norm(&r);
+        let relative = if scale == 0. && d == 0. {
+            0.
+        } else {
+            d / scale
+        };
+        if !relative.is_finite() {
+            return (r, relative, None);
+        }
+        let refined = (!low.is_empty()).then(|| self.residual(&r, low));
+        let error = check(&r, refined.as_ref().map_or(relative, |v| norm(v) / scale));
+        (refined.unwrap_or(r), relative, error)
+    }
+
     fn direct(&mut self, b: &[Z], tol: f64) -> Option<Solution> {
         let scale = norm(b);
         let mut x = vec![Z::default(); b.len()];
+        let mut low = Vec::new();
         let mut r = b.to_vec();
         for _ in 0..=3 {
             self.solve_anchor(&mut r);
-            axpy(&mut x, Z::new(1., 0.), &r);
-            r = self.residual(b, &x);
-            let d = norm(&r);
-            let relative_residual = if scale == 0. && d == 0. {
-                0.
-            } else {
-                d / scale
-            };
-            if let Some(backward_error) = self.certified_error(b, &x, &r, relative_residual, tol) {
+            correct(&mut x, &mut low, Z::new(1., 0.), &r);
+            let (next, relative_residual, error) =
+                self.checked_residual(b, &x, &low, scale, |r, rel| {
+                    self.certified_error(b, &x, r, rel, tol)
+                });
+            if let Some(backward_error) = error {
                 return Some(Solution {
                     x,
                     relative_residual,
                     backward_error,
                 });
             }
+            low.resize(b.len(), Z::default());
+            r = next;
         }
         None
     }
@@ -711,7 +752,9 @@ impl System<'_> {
         let start = work.steps;
         let width = BASIS.min(b.len());
         let keep = config.recycle.min(width - 1);
-        let mut certified = self.trial_error(b, &x, &r, before / scale, config);
+        let mut low = Vec::new();
+        let mut relative_residual = before / scale;
+        let mut certified = self.trial_error(b, &x, &r, relative_residual, config);
         while certified.is_none() {
             let cycle_start = work.steps;
             let mut space = self.refresh_space(std::mem::take(saved));
@@ -719,7 +762,7 @@ impl System<'_> {
                 work.hits += 1;
             }
             for _ in 0..2 {
-                project(&space, &mut x, &mut r, 1.);
+                project(&space, &mut r, |h, col| correct(&mut x, &mut low, h, col));
             }
             let mut beta = norm(&r);
             if beta != 0. && self.trial_error(b, &x, &r, beta / scale, config).is_none() {
@@ -731,7 +774,7 @@ impl System<'_> {
                     if work.steps - start > config.refresh_iters {
                         return None;
                     }
-                    axpy(&mut x, cos.conj() * beta, &space.last()?.u);
+                    correct(&mut x, &mut low, cos.conj() * beta, &space.last()?.u);
                     beta *= sin;
                     // Leave room for the discrepancy between the recursive
                     // residual and the independent CSC check below.
@@ -740,9 +783,11 @@ impl System<'_> {
                     }
                 }
             }
-            r = self.residual(b, &x);
+            (r, relative_residual, certified) =
+                self.checked_residual(b, &x, &low, scale, |r, rel| {
+                    self.trial_error(b, &x, r, rel, config)
+                });
             let after = norm(&r);
-            certified = self.trial_error(b, &x, &r, after / scale, config);
             if !after.is_finite()
                 || (certified.is_none()
                     && (work.steps - start == config.max_iters
@@ -752,11 +797,14 @@ impl System<'_> {
                 return None;
             }
             *saved = self.harmonic(space, anchor, keep);
+            if certified.is_none() && relative_residual > config.tol {
+                low.resize(b.len(), Z::default());
+            }
             before = after;
         }
         Some(Solution {
             x,
-            relative_residual: before / scale,
+            relative_residual,
             backward_error: certified?,
         })
     }
@@ -822,7 +870,7 @@ impl System<'_> {
             let mut q = self.product(self.values, &u);
             let scale = norm(&q);
             for _ in 0..2 {
-                project(&space, &mut u, &mut q, -1.);
+                project(&space, &mut q, |h, col| axpy(&mut u, h * -1., col));
             }
             let d = norm(&q);
             if d.is_finite() && d > 64. * f64::EPSILON * scale {
@@ -852,7 +900,7 @@ impl System<'_> {
         let scale = norm(v);
         let mut h = Z::default();
         for _ in 0..2 {
-            project(space, &mut u, v, -1.);
+            project(space, v, |h, col| axpy(&mut u, h * -1., col));
             let t = dot(tail, v);
             h += t;
             axpy(v, t * -1., tail);
@@ -1439,6 +1487,55 @@ mod tests {
         }
         eprintln!("10 Hz to 100 GHz, {} pairs, LU {}, hits {}, max backward error {worst_eta:e}, duality {worst_duality:e}, LU error {worst_error:e}",
             one.total_frequencies, one.lu_factorizations, one.recycled_subspace_hits);
+        Ok(())
+    }
+
+    #[test]
+    fn milliohm_link_preserves_the_tiny_shunt_current_through_refinement() -> Result<()> {
+        // A 1 V source, a 1 mΩ link and a 1 TΩ return. Use the actual
+        // stamped diagonal for the analytic voltage and source current.
+        let mut g = Matrix::new(3);
+        let diagonal = 1e3 + 1e-12;
+        g.add(0, 0, 1e3);
+        g.add(0, 1, -1e3);
+        g.add(1, 0, -1e3);
+        g.add(1, 1, diagonal);
+        g.add(0, 2, 1.);
+        g.add(2, 0, 1.);
+        let pencil = AcPencil::new(&g, &Matrix::new(3))?;
+        let drive = [Z::default(), Z::default(), Z::new(1., 0.)];
+        let f = Frequency {
+            omega: TAU * 1e6,
+            forward: Some(&drive),
+            transpose: Some(&drive),
+        };
+        let config = SweepConfig {
+            tol: 1e-14,
+            ..Default::default()
+        };
+        let voltage = 1e3 / diagonal;
+        let current = -(diagonal - 1e3) * voltage;
+        // Even the nearest FP64 voltage cannot meet the RHS norm test.
+        let defect = diagonal.mul_add(voltage, -1e3).abs();
+        assert!(defect > config.tol);
+        let report = pencil.sweep(&[f], config)?;
+        assert_eq!(report.lu_factorizations, 1);
+        let point = &report.points[0];
+        for solution in [&point.forward, &point.transpose] {
+            let s = solution.as_ref().unwrap();
+            assert_eq!(s.x[0], drive[2]);
+            assert_eq!(s.x[1], Z::new(voltage, 0.));
+            assert!((s.x[2] - Z::new(current, 0.)).abs() <= config.tol * current.abs());
+            assert!(s.relative_residual >= defect);
+            assert!(s.backward_error >= defect / (1e3 + diagonal));
+            assert!(s.backward_error <= config.tol);
+        }
+        // A two-word solution cannot excuse an unrepresentable row bound.
+        let strict = SweepConfig {
+            tol: 1e-18,
+            ..config
+        };
+        assert!(pencil.sweep(&[f], strict).is_err());
         Ok(())
     }
 

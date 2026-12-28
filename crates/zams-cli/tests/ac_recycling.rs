@@ -123,6 +123,60 @@ fn ac_recycling_matches_every_amplifier_frequency_and_reuses_lu() {
 }
 
 #[test]
+fn ac_recycling_certifies_pex_ladder_and_high_gain_stage() {
+    let mut deck = String::from(
+        "PEX ladder driving a capacitively coupled gate
+.options rshunt=1e12 gmin=1e-12
+Vin in 0 DC 0 AC 1 -23
+Rvia in p0 1m
+",
+    );
+    let mut probes = String::from("v(in),v(p0),v(gate),v(out),i(Vin)");
+    for i in 0..128 {
+        let j = i + 1;
+        probes.push_str(&format!(",v(p{j})"));
+        deck.push_str(&format!(
+            "R{i} p{i} p{j} {}m\nC{i} p{j} 0 {}f\n",
+            2 + i % 7,
+            1 + i % 3
+        ));
+    }
+    deck.push_str(
+        "Rend p128 0 5
+Cfeed p128 gate 2f
+Rgate gate 0 1e12
+Cgate gate 0 1f
+Gm 0 out gate 0 10m
+Rload out 0 10k
+Cload out 0 1f
+.ac dec 25 1meg 10g
+.end
+",
+    );
+    let f = Fixture::new(&deck);
+    let args = ["ac", "test.sp", "--probe", &probes, "--format", "json"];
+    let direct = f.run(&[&args[..], &["--threads", "1"]].concat(), 0);
+    let recycle = |threads| {
+        f.run(
+            &[&args[..], &["--recycle", "--threads", threads]].concat(),
+            0,
+        )
+    };
+    let serial = recycle("1");
+    assert_eq!(serial, recycle("4"));
+    let worst = compare_rows(&direct, &serial, 101);
+    let doc = parse(&serial);
+    let stats = &doc["summary"]["ac_recycling"].array()[0];
+    eprintln!("PEX worst relative error {worst:e}, {stats:?}");
+    assert_eq!(stats["frequencies"].number(), 101.);
+    assert!(stats["max_backward_error"].number() > 0.);
+    assert!(stats["max_backward_error"].number() <= 1e-14);
+    // Five independent bands plus one LU for the drive check.
+    assert!((6.0..=12.0).contains(&stats["lu_factorizations"].number()));
+    assert!(stats["recycled_hits"].number() >= 80.);
+}
+
+#[test]
 fn ac_recycling_refreshes_when_a_small_current_is_lost_in_kcl_cancellation() {
     let f = Fixture::new(
         "Unloaded low-pass
