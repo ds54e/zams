@@ -204,7 +204,7 @@ impl Mos1 {
             let body = if self.gamma == 0. {
                 0.
             } else {
-                self.gamma * (phi.sqrt() - self.phi.sqrt())
+                self.gamma * (phi.sqrt() - self.phi.max(0.).sqrt())
             };
             self.vth +=
                 0.5 * (self.sign() * (bandgap(nominal) - bandgap(t)) + phi - self.phi) + body;
@@ -289,16 +289,26 @@ impl Mos1 {
         if self.gamma == 0. {
             return (self.vth, 0.);
         }
-        let root = self.phi.sqrt();
-        let (body, slope) = if vbs <= 0. {
-            let body = (self.phi - vbs).sqrt();
-            (body, 0.5 / body)
+        // The zero-PHI limit retains the reverse-bias shift, with no
+        // depletion left to remove at zero or forward bias.
+        let phi = self.phi.max(0.);
+        if phi == 0. && vbs >= 0. {
+            return (self.vth, 0.);
+        }
+        let root = phi.sqrt();
+        let (shift, slope) = if vbs <= 0. {
+            // Rationalize the difference of roots near zero body bias.
+            let body = (phi - vbs).sqrt();
+            (-vbs / (body + root), 0.5 / body)
         } else {
             // Continue the square root along its tangent under forward bias.
-            let body = root - 0.5 * vbs / root;
-            (body.max(0.), if body > 0. { 0.5 / root } else { 0. })
+            let shift = -0.5 * vbs / root;
+            (
+                shift.max(-root),
+                if shift > -root { 0.5 / root } else { 0. },
+            )
         };
-        (self.vth + self.gamma * (body - root), self.gamma * slope)
+        (self.vth + self.gamma * shift, self.gamma * slope)
     }
 
     pub(crate) fn stamp_meyer(
@@ -311,7 +321,8 @@ impl Mos1 {
         let mut model = self.clone();
         model.apply_temperature(temp)?;
         if oxide.derived_gamma {
-            oxide.threshold_slope += model.gamma * (model.phi.sqrt() - self.phi.sqrt());
+            oxide.threshold_slope +=
+                model.gamma * (model.phi.max(0.).sqrt() - self.phi.max(0.).sqrt());
         }
         let nodes = [
             d,
@@ -349,7 +360,11 @@ impl Mos1 {
     /// in active drain, source, bulk order. The saturation floor is capacitive only.
     #[inline]
     fn meyer_partition(&self, u: f64, vds: f64) -> [(f64, f64, f64); 3] {
-        let gb = (-u / self.phi).clamp(0., 1.);
+        let gb = if self.phi > 0. {
+            (-u / self.phi).clamp(0., 1.)
+        } else {
+            f64::from(u < 0.)
+        };
         let dgb = if gb > 0. && gb < 1. {
             -1. / self.phi
         } else {
@@ -385,16 +400,33 @@ impl Mos1 {
         self.meyer_partition(overdrive, vds).map(|(f, _, _)| f * c)
     }
 
-    // At zero body bias, a change in Vsb moves the threshold by b times
-    // that change, and the gate-bulk to channel overdrive gap by 1 + b.
-    // Use the reference-temperature partition b/(1+b) so the only moving
-    // charge coordinates are the two endpoint overdrives and the phi ramp.
-    fn depletion_fraction(&self) -> f64 {
-        if self.gamma == 0. {
-            return 0.;
+    // Invert g = Vsb + gamma * (sqrt(phi + Vsb) - sqrt(phi)) for
+    // the body shift and its first two derivatives with respect to g.
+    // Refer both VTO and PHI to the same temperature. Then the only
+    // moving coordinates under a thermal perturbation are the endpoint
+    // overdrives, apart from the explicit width of the depletion ramp.
+    fn depletion_shift(&self) -> impl Fn(f64) -> (f64, f64, f64) {
+        let gamma = self.gamma;
+        let t = self.kelvin();
+        let phi = surface_potential(self.phi, t, 300.15).max(0.);
+        let root = phi.sqrt();
+        let dvth = 0.5 * (self.sign() * (bandgap(300.15) - bandgap(t)) + self.phi - phi)
+            + gamma * (self.phi.sqrt() - root);
+        let a = root + 0.5 * gamma;
+        move |gap| {
+            let g = gap + dvth;
+            if g < 0. {
+                // Forward continuation follows the tangent until depletion vanishes.
+                if g <= -2. * root * a {
+                    return (-gamma * root, 0., 0.);
+                }
+                let slope = 0.5 * gamma / a;
+                return (slope * g, slope, 0.);
+            }
+            let r = (a * a + g).sqrt();
+            let slope = 0.5 * gamma / r;
+            (gamma * g / (r + a), slope, -0.5 * slope / (r * r))
         }
-        let phi = surface_potential(self.phi, self.kelvin(), 300.15);
-        self.gamma / (self.gamma + 2. * phi.max(0.).sqrt())
     }
 
     // Integrate the depletion and inversion ramps and differentiate the same
@@ -421,18 +453,31 @@ impl Mos1 {
         // Smooth the change of active source, with no offset at Vds = 0.
         // The weights are the partials of the smooth maximum w.r.t. u and v.
         let bulk = sign * (x[1] - x[3]) - self.vth;
-        let (u_dep, ws, wd) = if self.gamma == 0. {
-            (bulk, 0., 0.)
+        let (u_dep, ws, wd, shift, ds, dd) = if self.gamma == 0. {
+            (bulk, 0., 0., 0., 0., 0.)
         } else if self.phi > 0. {
             let span = (u - v).hypot(MEYER_MIN_VDSAT);
             let skew = (u - v) / span;
             let dep = 0.5 * (u + v + span - MEYER_MIN_VDSAT);
-            (dep, 0.5 * (1. + skew), 0.5 * (1. - skew))
+            let ws = 0.5 * (1. + skew);
+            let wd = 0.5 * (1. - skew);
+            // Compare the smooth maxima with and without body effect.
+            // Use the secant of hypot to retain small threshold shifts.
+            let shift = self.depletion_shift();
+            let (qs, ss, _) = shift(bulk - u);
+            let (qd, sd, _) = shift(bulk - v);
+            let diff = (u - v) + (qs - qd);
+            let span0 = diff.hypot(MEYER_MIN_VDSAT);
+            let skew0 = diff / span0;
+            let secant = (diff + (u - v)) / (span0 + span);
+            let q = 0.5 * (qs + qd + secant * (qs - qd));
+            let ds = ws - 0.5 * (1. + skew0) * (1. - ss);
+            let dd = wd - 0.5 * (1. - skew0) * (1. - sd);
+            (dep, ws, wd, q, ds, dd)
         } else {
-            (u, 1., 0.)
+            // With no depletion ramp the gap is Vsb + Von - VTO.
+            (u, 1., 0., b.von - self.vth, body_s / (1. + body_s), 0.)
         };
-        let fraction = self.depletion_fraction();
-        let shift = fraction * (bulk - u_dep);
         // Round the positive part of the overdrive only near threshold.
         // Return its value, voltage slope and derivative w.r.t. half-width.
         // A constant offset in strong inversion would leave residual charge
@@ -454,25 +499,30 @@ impl Mos1 {
         // gate/bulk pair. Both ramps are linear above threshold, where
         // their difference (referenced to inversion) vanishes.
         let depletion = u_dep.min(0.);
-        let depth = (-depletion / self.phi).min(1.);
-        let (weak, dw, _) = ramp(u_dep + 0.25 * self.phi, 0.25 * self.phi);
+        let phi = self.phi.max(0.);
+        let depth = if phi > 0. {
+            (-depletion / phi).min(1.)
+        } else {
+            f64::from(depletion < 0.)
+        };
+        let (weak, dw, _) = ramp(u_dep + 0.25 * phi, 0.25 * phi);
         let (mobile, dm, _) = ramp(u_dep, 0.5 * span);
         let qgb = depletion * depth
-            + 0.5 * self.phi * depth * depth
-            + (2. / 3.) * (weak - 0.25 * self.phi - mobile);
+            + 0.5 * phi * depth * depth
+            + (2. / 3.) * (weak - 0.25 * phi - mobile);
         charges[1] += sign * c * (qgb + shift);
         if JAC {
             let cap = c * (depth + (2. / 3.) * (dw - dm));
             if self.gamma == 0. {
                 pair(jq, 1, 3, cap);
             } else {
-                let direct = c * fraction;
-                let rest = direct - cap;
+                let cs = c * ds - cap * ws;
+                let cd = c * dd - cap * wd;
                 for (col, value) in [
                     (1, cap),
-                    (drain, rest * wd * (1. + body_d)),
-                    (source, rest * ws * (1. + body_s)),
-                    (3, -direct - rest * (ws * body_s + wd * body_d)),
+                    (drain, cd * (1. + body_d)),
+                    (source, cs * (1. + body_s)),
+                    (3, -c * (ds + dd) - cs * body_s - cd * body_d),
                 ] {
                     jq[4 + col] += value;
                     jq[12 + col] -= value;
@@ -704,6 +754,9 @@ impl DeviceEval for MeyerGate {
         // Only the UIC startup circuit registers this limiter. A floating
         // source can otherwise alternate between cutoff and inversion.
         // Limit the Newton correction to one depletion ramp per iteration.
+        if self.model.phi <= 0. {
+            return 1.;
+        }
         let step = [0, 2]
             .map(|i| ((old[1] - old[i]) - (new[1] - new[i])).abs())
             .into_iter()
@@ -1179,6 +1232,73 @@ impl Mos1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mos1_inversion_at_zero_vds_has_no_intrinsic_gate_bulk_capacitance() {
+        for kind in [MosType::Nmos, MosType::Pmos] {
+            let mut m = Mos1::level1(kind, [Node(0), Node(1), Node(2), Node(3)]);
+            m.vth = 0.45;
+            m.gamma = 0.5;
+            m.cox = 3e-3;
+            let c = m.cox * m.w * m.l;
+            for phi in [0.6, 0., -0.1] {
+                m.phi = phi;
+                if phi <= 0. {
+                    assert_eq!(m.threshold(0.1), (m.vth, 0.));
+                    assert!(m.meyer(0., 0.).iter().all(|v| v.is_finite()));
+                }
+                let stamp = |vsb: f64| {
+                    let x = [0., 2., 0., -vsb].map(|v| m.sign() * v);
+                    let mut out = LocalStamp::default();
+                    Mos1::evaluate_batch(&mut [(&m, x, &mut out)], true);
+                    out.validate(4, true).unwrap();
+                    out
+                };
+                let qg = m.sign() * c * (2. - m.vth);
+                for vsb in [0., 2.5] {
+                    let out = stamp(vsb);
+                    assert!((out.q[1] - qg).abs() <= 4. * f64::EPSILON * c);
+                    assert!(out.jq[7].abs() <= f64::EPSILON * c);
+                }
+                let fd = (stamp(2.5 + 1e-5).q[1] - stamp(2.5 - 1e-5).q[1]) / 2e-5;
+                assert!(fd.abs() < 1e-10 * c);
+            }
+        }
+    }
+
+    #[test]
+    fn mos1_inversion_charge_tracks_both_thermal_overdrives() {
+        for kind in [MosType::Nmos, MosType::Pmos] {
+            let mut card = Mos1::level1(kind, [Node(0), Node(1), Node(2), Node(3)]);
+            card.gamma = 0.5;
+            card.cox = 3e-3;
+            let c = card.cox * card.w * card.l;
+            let sign = card.sign();
+            let x = [0.2, 1.5, 0., -0.5].map(|v| sign * v);
+            let h = 1e-3;
+            let [(lo, a), (m, mid), (hi, b)] = [-h, 0., h].map(|dt| {
+                let m = card.clone().at_temperature(73. + dt);
+                let mut out = LocalStamp::default();
+                Mos1::evaluate_batch(&mut [(&m, x, &mut out)], true);
+                (m, out)
+            });
+            // In inversion the explicit phi ramp is flat. Move each
+            // endpoint just enough to reproduce the change of overdrive.
+            let [dd, ds] = [0, 2].map(|i| {
+                let vbs = sign * (x[3] - x[i]);
+                let dv = hi.threshold(vbs).0 - lo.threshold(vbs).0;
+                sign * dv / (2. * h * (1. + m.threshold(vbs).1))
+            });
+            for i in 0..4 {
+                let tangent = dd * mid.jq[4 * i] + ds * mid.jq[4 * i + 2];
+                let fd = (b.q[i] - a.q[i]) / (2. * h);
+                assert!(
+                    (tangent - fd).abs() < 1e-11 * c,
+                    "{i}: {tangent:e} vs {fd:e}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn mos1_flow_matches_full_stamp_with_reused_scratch() {

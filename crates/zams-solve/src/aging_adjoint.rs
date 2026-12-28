@@ -757,15 +757,16 @@ impl<'a> Partials<'a> {
         let df = -s * ds * stamp.jf[4 * d + 1] - 1.5 * stamp.f[d] / t.t;
         result[TEMP] += (weights[d].0 - weights[source].0) * df;
 
-        // A virtual gate shift supplies -dVth/dT to the gate-bulk reference
-        // and both endpoint overdrives. Move the endpoints only for the
-        // remaining body effect. The depletion partition is fixed at 300.15 K.
-        let vs = (ds - t.dvth) / (1. + bs);
-        let vd = (dd - t.dvth) / (1. + bd);
+        // Ward-Dutton charge uses both endpoint overdrives. A virtual shift
+        // of each endpoint by sign*dVon/(1+body) generates exactly its change
+        // of overdrive. With no body effect use a common gate shift instead.
         for (i, (_, wq)) in weights.into_iter().enumerate() {
-            let dq = s
-                * (vs * stamp.jq[4 * i + source] + vd * stamp.jq[4 * i + d]
-                    - t.dvth * stamp.jq[4 * i + 1]);
+            let dq = if m.gamma == 0. {
+                -s * t.dvth * stamp.jq[4 * i + 1]
+            } else {
+                s * (ds / (1. + bs) * stamp.jq[4 * i + source]
+                    + dd / (1. + bd) * stamp.jq[4 * i + d])
+            };
             result[TEMP] += wq * dq;
         }
         // Explicit phi dependence of the integrated gate/bulk depletion ramp.

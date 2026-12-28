@@ -3712,7 +3712,12 @@ impl CircuitBuilder {
             nl_static: native
                 || !self.diodes.is_empty()
                 || self.devices.iter().any(|d| d.0.has_nonlinear_resist()),
-            nl_charge: native || self.devices.iter().any(|d| d.0.has_nonlinear_charge()),
+            // A time-only charge can have a residual without a Jacobian.
+            nl_charge: self
+                .arenas
+                .iter()
+                .any(|a| a.reactive_entries().any(|q| q) || a.reactive_residuals().any(|q| q))
+                || self.devices.iter().any(|d| d.0.has_nonlinear_charge()),
             osdi: native,
             smooth_src: !self.tlines.is_empty()
                 || !self.delay_taps.is_empty()
@@ -4626,7 +4631,7 @@ impl Core {
     // A nonlinear device elsewhere does not change the charge balance
     // of a floating linear capacitor network.
     fn projects_floating_kcl(&self) -> bool {
-        if self.groups.is_empty() || self.traits.osdi {
+        if self.groups.is_empty() || (self.traits.osdi && self.traits.nl_charge) {
             return false;
         }
         if !self.traits.nonlinear() {
@@ -13833,9 +13838,18 @@ impl Circuit {
     // this integral even when the strobe voltages already repeat.
     pub(crate) fn tighten_shooting_stages(&mut self) {
         if self.core.traits.osdi {
-            let tol = &mut Arc::make_mut(&mut self.core).tolerances;
-            for (v, limit) in tol.iter_mut().zip([1e-8, 1e-16, 1e-12]) {
+            let core = Arc::make_mut(&mut self.core);
+            for (v, limit) in core.tolerances.iter_mut().zip([1e-8, 1e-16, 1e-12]) {
                 *v = v.min(limit);
+            }
+            // ABSTOL and VNTOL select the transient row pattern. Keep a
+            // replay's projection and factors separate if that choice flips.
+            let previous = core.plans.weak_floating_return.take();
+            if previous.is_some_and(|old| old != core.projects_floating_kcl()) {
+                core.retire_plans();
+                let workers = self.workspace.lock().unwrap().workers;
+                self.workspace = self.fresh_workspace();
+                self.set_osdi_workers(workers);
             }
         }
     }
@@ -22033,6 +22047,51 @@ mod decomposition_tests;
 #[cfg(test)]
 mod reduced_stage_tests {
     use super::*;
+
+    #[test]
+    fn osdi_charge_residual_keeps_the_individual_plate_equations() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_model("time_charge")?;
+        let [p, n] = ["p", "n"].map(|name| b.node(name));
+        b.add_osdi_instance("resistor", &[], &[], &[], &[p, GROUND], 27.)?;
+        b.capacitor(p, n, 1.);
+        b.resistor(n, GROUND, 1e9);
+        let c = b.build()?;
+        assert!(c.traits().osdi && c.traits().nl_charge);
+        assert!(!c.projects_floating_kcl());
+        Ok(())
+    }
+
+    #[test]
+    fn charge_free_osdi_plates_follow_the_return_screen_after_tightening() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_model("time_resistor")?;
+        let [p, n, spare] = ["p", "n", "spare"].map(|name| b.node(name));
+        b.add_osdi_instance("resistor", &[], &[], &[], &[spare, GROUND], 27.)?;
+        b.set_newton_tolerances(1e-4, 1e-12, 2e-6)?;
+        b.capacitor(p, n, 1.);
+        for pin in [p, n] {
+            b.resistor(pin, GROUND, 1e6);
+            b.current(GROUND, pin, Source::Dc(1e-6));
+        }
+        let c = b.build()?;
+        assert!(c.traits().osdi && !c.traits().nl_charge);
+        assert!(!c.projects_floating_kcl());
+        let run = |threads| -> Result<_> {
+            let mut trial = c.worker_clone()?;
+            trial.set_osdi_workers(threads);
+            trial.tighten_shooting_stages();
+            assert_eq!(trial.workspace.lock().unwrap().workers, threads);
+            assert!(trial.projects_floating_kcl());
+            // C/h is large enough to round away both 1 µS returns.
+            let (x, _) = trial.stage(1e-12, &trial.initial(), 1e12, &[], &Backend::Sparse)?;
+            for pin in [p, n] {
+                assert!((x[pin.0] - 1.).abs() < 1e-12);
+            }
+            Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(4)?);
+        assert!(!c.projects_floating_kcl());
+        Ok(())
+    }
 
     #[test]
     fn floating_plates_with_zero_history_preserve_strong_and_weak_returns() -> Result<()> {

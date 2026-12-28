@@ -136,13 +136,14 @@ impl Mos1 {
             }
         }
         if self.cox != 0. || self.meyer_cox != 0. {
+            let phi = self.phi.max(0.);
             // Even in cutoff, swapping the active source changes the Meyer
             // partition above accumulation and the Ward–Dutton sheet in its ramp.
             if reversal {
                 let smooth = if intrinsic {
                     u.v < -0.25 * MEYER_MIN_VDSAT - tol
                 } else {
-                    u.v <= -self.phi - tol
+                    u.v <= -phi - tol
                 };
                 if !smooth {
                     return Err(crate::error(
@@ -164,8 +165,8 @@ impl Mos1 {
             };
             // Only Meyer distributes the half-phi corner to the channel.
             let gate_bulk = self.terminals[1] != self.terminals[3];
-            if ((gate_bulk || !intrinsic) && (dep + 0.5 * self.phi).abs() <= tol)
-                || (gate_bulk && (dep + self.phi).abs() <= tol)
+            if ((gate_bulk || !intrinsic) && (dep + 0.5 * phi).abs() <= tol)
+                || (gate_bulk && (dep + phi).abs() <= tol)
             {
                 return Err(crate::error(
                     "non-differentiable MOS1 gate charge at a depletion boundary",
@@ -192,7 +193,7 @@ impl Mos1 {
             let b = (x[3] - x[i]).scale(sign);
             let (von, body) = self.threshold(b.v);
             let curve = if b.v < 0. {
-                0.5 * body / (self.phi - b.v)
+                0.5 * body / (self.phi.max(0.) - b.v)
             } else {
                 0.
             };
@@ -219,20 +220,33 @@ impl Mos1 {
     }
 
     fn depletion_overdrive(&self, ch: &Channel, x: &[f64]) -> (Jet, Jet) {
-        let Channel { u, v, .. } = *ch;
-        let mut bulk = Jet::constant(self.sign() * (x[1] - x[3]) - self.vth);
-        bulk.g[1] = self.sign();
-        bulk.g[3] = -self.sign();
-        bulk.dx = bulk.g[ch.axis];
+        let Channel { s, u, v, .. } = *ch;
+        let gate = |pin: usize| {
+            let mut z = Jet::constant(self.sign() * (x[1] - x[pin]) - self.vth);
+            z.g[1] = self.sign();
+            z.g[pin] = -self.sign();
+            z.dx = z.g[ch.axis];
+            z
+        };
         if self.gamma == 0. {
-            (bulk, Jet::default())
+            (gate(3), Jet::default())
+        } else if self.phi <= 0. {
+            (u, gate(s) - u)
         } else {
-            let diff = u - v;
-            let r = diff.v.hypot(MEYER_MIN_VDSAT);
-            let span = diff.map(r, diff.v / r, MEYER_MIN_VDSAT.powi(2) / r.powi(3));
+            let span = |diff: Jet| {
+                let r = diff.v.hypot(MEYER_MIN_VDSAT);
+                diff.map(r, diff.v / r, MEYER_MIN_VDSAT.powi(2) / r.powi(3))
+            };
             let width = Jet::constant(MEYER_MIN_VDSAT);
-            let dep = (u + v + span - width).scale(0.5);
-            (dep, (bulk - dep).scale(self.depletion_fraction()))
+            let dep = (u + v + span(u - v) - width).scale(0.5);
+            let shift = self.depletion_shift();
+            let bulk = gate(3);
+            let [qs, qd] = [bulk - u, bulk - v].map(|gap| {
+                let (value, slope, curve) = shift(gap.v);
+                gap.map(value, slope, curve)
+            });
+            let delta = span(u - v + (qs - qd)) - span(u - v);
+            (dep, (qs + qd + delta).scale(0.5))
         }
     }
 
@@ -242,17 +256,17 @@ impl Mos1 {
         let k = Jet::constant;
         let span = 0.5 * MEYER_MIN_VDSAT;
         let (dep, shift) = self.depletion_overdrive(ch, x);
+        let phi = self.phi.max(0.);
         let depth = if dep.v >= 0. {
             k(0.)
-        } else if dep.v <= -self.phi {
+        } else if dep.v <= -phi {
             k(1.)
         } else {
-            dep.scale(-1. / self.phi)
+            dep.scale(-1. / phi)
         };
-        let weak = (dep + k(0.25 * self.phi)).ramp(k(0.25 * self.phi));
+        let weak = (dep + k(0.25 * phi)).ramp(k(0.25 * phi));
         let mobile = dep.ramp(k(0.5 * span));
-        let qgb =
-            dep * depth + depth.square().scale(0.5 * self.phi) + (weak - mobile).scale(2. / 3.);
+        let qgb = dep * depth + depth.square().scale(0.5 * phi) + (weak - mobile).scale(2. / 3.);
         charges[3] = (qgb + shift).scale(-1.);
         let sheet = u.ramp(k(0.5 * span));
         if sheet.v != 0. {
