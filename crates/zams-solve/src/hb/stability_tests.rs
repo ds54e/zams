@@ -603,6 +603,198 @@ fn sparse_rc_blocks_do_not_mask_stiff_growth_or_marginal_poles() -> Result<()> {
 }
 
 #[test]
+fn floquet_chained_rc_keeps_exact_ties_but_never_rounds_away_a_deficit() {
+    // Four 0.1 S links sum to exactly 0.4 S, though three round up.
+    let mut g = Matrix::new(5);
+    let mut c = Matrix::new(5);
+    for i in 0..5 {
+        c.add(i, i, 1.);
+        g.add(i, i, 0.4);
+        for j in 0..5 {
+            if j != i {
+                g.add(i, j, -0.1);
+            }
+        }
+    }
+    let mut pencil = (g, c);
+    assert!(!chained_rc_decay(&pencil, DECAY_MARGIN));
+    pencil.0.add(0, 0, 0.4_f64.next_up() - 0.4);
+    assert!(!chained_rc_decay(&pencil, 0.));
+    pencil.0.add(0, 0, 0.1);
+    assert!(chained_rc_decay(&pencil, DECAY_MARGIN));
+    // A one-ulp increase in the last link is lost in the rounded radius.
+    pencil.0.add(4, 3, 0.1 - 0.1_f64.next_up());
+    assert!(!chained_rc_decay(&pencil, DECAY_MARGIN));
+}
+
+#[test]
+fn floquet_directed_cycle_reaches_a_single_strict_row() -> Result<()> {
+    // (2 + sC)(1 + sC)^(n-1) = 1. Only row zero has a return and
+    // fast poles cluster near -1 under the midpoint map.
+    let n = 513;
+    let mut g = Matrix::new(n);
+    let mut c = Matrix::new(n);
+    for i in 0..n {
+        g.add(i, i, 1.);
+        g.add(i, (i + 1) % n, -1.);
+        c.add(i, i, 1e-12);
+    }
+    g.add(0, 0, 1.);
+    let pencil = (g, c);
+    let rows = (0..n).collect::<Vec<_>>();
+    let (roots, resolved) = sparse_spectrum(
+        std::slice::from_ref(&pencil),
+        &rows,
+        1e6,
+        &vec![false; n],
+        &vec![None; n],
+        None,
+        SparseMesh::Constant,
+    )
+    .map_err(Failure::into_error)?;
+    assert!(roots.is_empty() && resolved);
+    // A path alone does not establish a requested minimum rate.
+    assert!(!chained_rc_decay(&pencil, 1e11));
+    Ok(())
+}
+
+#[test]
+fn floquet_one_way_coupling_cannot_ground_a_floating_or_active_island() {
+    let mut pencil = identity_pencil(MAX_DENSE_ORDER + 1);
+    // The strict row sees the pair, but neither row can reach it.
+    pencil.0.add(0, 1, -0.5);
+    pencil.0.add(1, 2, -1.);
+    pencil.0.add(2, 1, -1.);
+    let check = |sample, f0| {
+        certify(
+            &[sample],
+            &[],
+            None,
+            f0,
+            Boundary::default(),
+            1,
+            no_refinement,
+        )
+    };
+    assert!(check(pencil.clone(), 1.).is_err());
+    let mut active = pencil.clone();
+    active.0.add(2, 2, -1e-12);
+    // At 1 µHz the pole near +5e-13 /s is well resolved.
+    assert!(matches!(check(active, 1e-6), Err(Failure::Growing(_))));
+    // Reverse the flux sign in C and remove both diagonal losses.
+    // The LC block has det(G + s C) = -(1 + s²).
+    pencil.0.add(1, 1, -1.);
+    pencil.0.add(2, 2, -1.);
+    pencil.1.add(2, 2, -2.);
+    assert!(check(pencil, 1.).is_err());
+}
+
+#[test]
+fn loaded_rc_networks_replay_shooting_and_hb_bit_exactly() -> Result<()> {
+    use crate::floquet::{ForcedOrbit, NoiseReadout, Shooting};
+    use crate::{Config, Method, Simulator};
+
+    // A one-column grid is a ladder. Drive and load opposite corners.
+    for (n, width) in [(513_usize, 1), (600, 1), (1000, 1), (529, 23), (625, 25)] {
+        let run = |threads| -> Result<_> {
+            let mut b = CircuitBuilder::new();
+            let input = b.node("n0");
+            let wave = AnalyticWaveform::parse("sin", &[0., 1., 1e6], 1e-9, 1e-6)?;
+            b.named_voltage("v1", input, GROUND, Source::Analytic(wave), Z::new(1., 0.))?;
+            let nodes: Vec<_> = (1..=n).map(|i| b.node(&format!("n{i}"))).collect();
+            let (r, cap) = if width == 1 {
+                (1000. / n as f64, 1e-9 / n as f64)
+            } else {
+                (10., 10e-12)
+            };
+            b.resistor(input, nodes[0], r);
+            for (i, &v) in nodes.iter().enumerate() {
+                b.capacitor(v, GROUND, cap);
+                if i >= width {
+                    b.resistor(nodes[i - width], v, r);
+                }
+                if i % width != 0 {
+                    b.resistor(nodes[i - 1], v, r);
+                }
+            }
+            let out = nodes[n - 1];
+            b.resistor(out, GROUND, 500.);
+            let c = b.build()?;
+            c.set_osdi_workers(threads);
+            // Check the direct proof separately so the scaled fallback
+            // cannot hide a missed tie on a ladder or four-way junction.
+            let sample = c.transient_jacobians(0., &c.initial())?;
+            let rows = charge_rows(std::slice::from_ref(&sample));
+            let mut local = vec![usize::MAX; sample.0.dim()];
+            let block = block_pencil(&sample, &rows, &mut local);
+            assert!(chained_rc_decay(&block, DECAY_MARGIN * 1e6));
+            let rhs = c.ac_rhs(Some("v1"))?;
+            let hb = c.harmonic_balance(1e6, 3)?;
+            let bands = c.hb_pac(&hb, 1e5, &rhs)?;
+            let noise = c.hb_model_noise(&hb, 1e5, [(out, GROUND); 2], false)?;
+            let sim = Simulator::new(
+                c,
+                Config {
+                    method: Method::TrBdf2,
+                    initial_step: 1e-9,
+                    max_step: 1e-9,
+                    adaptive: false,
+                    osdi_workers: threads,
+                    ..Default::default()
+                },
+                vec![],
+                true,
+            )?;
+            let orbit = ForcedOrbit::shoot(
+                &sim,
+                Shooting {
+                    period: 1e-6,
+                    max_newton: 10,
+                    atol: 1e-9,
+                    rtol: 1e-7,
+                },
+            )?;
+            orbit.require_stable()?;
+            let pac = orbit.pac(1e5, &rhs, out, 0)?;
+            let psd = orbit.model_noise(1e5, (out, GROUND), NoiseReadout::TimeAverage, false)?;
+            if n == 513 {
+                // Back-substitute I += jwCV and V += RI from the load.
+                // Allow 1 µV of TR-BDF2 error at the final strobe.
+                let expected = -0.203506372723511;
+                assert!((2. * hb.harmonics[1][out.0].re - expected).abs() < 1e-10);
+                assert!((orbit.samples().last().unwrap().1[out.0] - expected).abs() < 1e-6);
+            }
+            assert!((pac.sideband - bands[3][out.0]).abs() < 1e-7);
+            assert!(psd > 0. && (noise.output_psd[0][0].re / psd - 1.).abs() < 1e-7);
+            let mut bits: Vec<_> = hb
+                .harmonics
+                .iter()
+                .chain(&bands)
+                .flatten()
+                .chain([
+                    &pac.sideband,
+                    &pac.strobe,
+                    &noise.output_psd[0][0],
+                    &noise.half_band_psd[0][0],
+                ])
+                .flat_map(|z| [z.re.to_bits(), z.im.to_bits()])
+                .collect();
+            bits.push(psd.to_bits());
+            for (t, x) in orbit.samples() {
+                bits.push(t.to_bits());
+                bits.extend(x.iter().map(|v| v.to_bits()));
+            }
+            Ok(bits)
+        };
+        let serial = run(1)?;
+        for threads in [4, 8] {
+            assert!(serial == run(threads)?, "{n} nodes, {threads} threads");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn driven_ladder_and_independent_diode_share_only_the_ideal_source() -> Result<()> {
     let mut b = CircuitBuilder::new();
     let input = b.node("in");

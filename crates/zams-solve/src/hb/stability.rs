@@ -367,11 +367,11 @@ fn sparse_spectrum(
         let cost = (n as u128).pow(3) * count as u128;
         let over_budget = n > MAX_DENSE_ORDER || work + cost > MAX_SPARSE_DENSE_WORK;
         if fixed && (n > MAX_DRIVEN_ORDER || over_budget) {
-            // Interior rows of an end-grounded ladder or mesh need
-            // a positive scaling to expose the ground return. Try this
-            // before a local dense solve, including on a mixed orbit.
+            // Only a fixed pencil can use the directed paths in the
+            // union graph. Try the unscaled RC bound before factoring.
             let sub = block_pencil(&samples[0], &block, &mut local);
-            if scaled_rc_decay(&sub, DECAY_MARGIN * f0) {
+            let rate = DECAY_MARGIN * f0;
+            if chained_rc_decay(&sub, rate) || scaled_rc_decay(&sub, rate) {
                 continue;
             }
         }
@@ -862,8 +862,17 @@ fn sparse_growth_frequency(
     Ok(Some(omega))
 }
 
-// Check symmetric diagonal dominance of SC. Round up only on inexact
-// additions so exact capacitive ties are allowed.
+// Round toward +infinity, preserving exact ties.
+fn add_up(a: f64, b: f64) -> f64 {
+    let (sum, tail) = crate::linear::two_sum(a, b);
+    if tail > 0. {
+        sum.next_up()
+    } else {
+        sum
+    }
+}
+
+// Check symmetric diagonal dominance of SC.
 fn charge_radius(c: &Matrix, i: usize, sign: impl Fn(usize) -> f64) -> Option<f64> {
     let mut off = 0.;
     for &(j, v) in c.row(i) {
@@ -871,11 +880,84 @@ fn charge_radius(c: &Matrix, i: usize, sign: impl Fn(usize) -> f64) -> Option<f6
             return None;
         }
         if i != j {
-            let (sum, tail) = crate::linear::two_sum(off, v.abs());
-            off = if tail > 0. { sum.next_up() } else { sum };
+            off = add_up(off, v.abs());
         }
     }
     (c.get(i, i).abs() >= off).then_some(off)
+}
+
+// The block is a strongly connected component of the union pencil. With
+// fixed G and diagonal C, every path within it uses only G. For Re(s) >= 0
+// a largest |x_i| in (G + s C)x = 0 would have to propagate unchanged
+// along every outgoing edge, contradicting a strict row (Taussky).
+fn chained_rc_decay((g, c): &Jacobian, rate: f64) -> bool {
+    let mut anchor = 0_f64;
+    let mut link = f64::INFINITY;
+    let mut storage = 0_f64;
+    let mut reciprocal = true;
+    for i in 0..g.dim() {
+        let cap = c.get(i, i);
+        let d = g.get(i, i);
+        if !(cap > 0. && d > 0.) || c.row(i).len() != 1 {
+            return false;
+        }
+        storage = add_up(storage, cap);
+        // Allow for accumulation of the diagonal at a high-degree hub.
+        // This guard only disqualifies edges and anchors, never deficits.
+        let floor = (g.row(i).len().max(64) as f64 * f64::EPSILON * d).max(f64::MIN_POSITIVE);
+        let (mut off, mut tail) = (0., 0.);
+        for &(j, v) in g.row(i) {
+            if i == j {
+                continue;
+            }
+            // Never rely on a roundoff-sized edge for reachability.
+            if v.abs() <= floor {
+                return false;
+            }
+            link = link.min(v.abs());
+            reciprocal = reciprocal && v == g.get(j, i);
+            // Keep the low words until the end. Four equal mesh links
+            // can tie exactly even when the third addition rounded.
+            let (sum, low) = crate::linear::two_sum(off, v.abs());
+            off = sum;
+            tail = add_up(tail, low);
+        }
+        let radius = add_up(off, tail);
+        if !radius.is_finite() || d < radius {
+            return false;
+        }
+        let gap = (d - radius).next_down();
+        if gap > floor {
+            anchor = anchor.max(gap);
+        }
+    }
+    if anchor == 0. {
+        return false;
+    }
+    if reciprocal {
+        // Retain the quantitative decay margin. Along a simple path
+        // from max |x_i| to the anchor and then ground, Cauchy gives
+        // x*Gx >= min(link, anchor) max |x_i|² / n, even for signed links.
+        let loss = (rate.next_up() * storage).next_up();
+        return link.min(anchor) > (loss * g.dim() as f64).next_up();
+    }
+    // Directed paths prove strict decay but can have arbitrarily small
+    // rates. Check the requested shift by weighted row dominance.
+    let mut comparison = Matrix::new(g.dim());
+    for i in 0..g.dim() {
+        let margin = (rate.next_up() * c.get(i, i)).next_up();
+        let lower = (g.get(i, i) - margin).next_down();
+        if !lower.is_finite() || lower <= 0. {
+            return false;
+        }
+        comparison.add(i, i, lower);
+        for &(j, v) in g.row(i) {
+            if i != j {
+                comparison.add(i, j, -v.abs());
+            }
+        }
+    }
+    scaled_diagonal_dominance(&comparison)
 }
 
 // For a reciprocal constant block prove G - rate C > 0 after eliminating
