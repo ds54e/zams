@@ -334,6 +334,19 @@ impl LineHistory {
             .1
             .is_some_and(|s| s.time + td == t && s.left != s.right)
     }
+    // Reordering a long sequence of flights can accumulate several times
+    // the rounding error of a single sum. Retire only pending smooth copies
+    // of an accepted reflection. Keep the current corner and every jump.
+    fn absorb_reflection(&mut self, time: f64, td: f64) {
+        let slack = (64. * f64::EPSILON * time).min(0.125 * td);
+        while let Some(next) = self.next_break(time.next_down()) {
+            if next <= time || next - time > slack || self.jump_arrives(next, td) {
+                break;
+            }
+            self.breaks.prune(|&v| v <= next);
+        }
+    }
+
     fn schedule(&mut self, t: f64, jump: bool) {
         // Each accept schedules last.time + td before t + td. Launch times
         // never decrease, including repeated accepts at a resolved jump.
@@ -541,6 +554,11 @@ impl Circuit {
     // A disk image can restore a historical realization with a different
     // propagation bound than the one built for a fresh simulation.
     pub(crate) fn refresh_line_bound(&mut self) {
+        if !self.channels.is_empty() {
+            for channel in Arc::make_mut(&mut self.channels) {
+                channel.set_echo_tolerance(self.core.tolerances);
+            }
+        }
         let bound = self
             .core
             .delays()
@@ -657,6 +675,12 @@ impl Circuit {
         let source_corner = taps && (merged_corner || self.source_corner(t));
         let corner = self.core.tlines.iter().any(|line| !line.internal)
             && (merged_corner || source_corner || self.is_corner(t));
+        let line_corner = corner
+            && self.core.tlines.len() > 1
+            && self.line_history[..self.core.tlines.len()]
+                .iter()
+                .any(|h| h.corner(t))
+            && !self.line_jump_arrives(t);
         let previous_arrival = self.line_history[0]
             .last
             .map(|p| p.time)
@@ -682,7 +706,12 @@ impl Circuit {
             // since the solver caps its step at the smallest positive TD.
             // A known upstream kink changes the secant abruptly. Subtracting
             // curvature inferred across the preceding kink can hide this one.
-            let curvature = step.filter(|_| tap).and_then(|s| {
+            let curvature = step.and_then(|s| {
+                if !tap {
+                    // Estimate curvature separately for each outgoing wave
+                    // from the preceding secants, without a scalar dense term.
+                    return Some(0.);
+                }
                 let index = i - self.core.tlines.len();
                 let kink = upstream
                     .as_ref()
@@ -705,6 +734,9 @@ impl Circuit {
                     curvature,
                 },
             );
+            if line_corner && !tap {
+                hist.absorb_reflection(t, td);
+            }
             // Source times are known even at the start of a ramp, before
             // the first nonzero secant, and for sub-tolerance amplitudes.
             if source_corner && tap {
@@ -985,6 +1017,21 @@ mod tests {
         h.breaks.read(|b| assert_eq!(b, [2.]));
         h.schedule(2_f64.next_up(), true);
         h.breaks.read(|b| assert_eq!(b, [2., 2_f64.next_up()]));
+    }
+
+    #[test]
+    fn reflected_corner_keeps_the_next_jump_and_distinct_smooth_arrival() {
+        let t = 1_f64;
+        let td = t + 16. * f64::EPSILON;
+        let later = t + 128. * f64::EPSILON;
+        let mut h = LineHistory::default();
+        h.accept(0., [0.; 2], td, [0.; 3], Corners::default());
+        h.schedule(t + 7. * f64::EPSILON, false);
+        h.accept(0., [1e-12, 0.], td, [0.; 3], Corners::default());
+        h.schedule(later, false);
+        h.absorb_reflection(t, td);
+        h.breaks.read(|b| assert_eq!(b, [td, later]));
+        assert!(h.jump_arrives(td, td));
     }
 
     #[test]

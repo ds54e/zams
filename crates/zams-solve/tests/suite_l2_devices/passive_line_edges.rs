@@ -1,9 +1,63 @@
 #![forbid(unsafe_code)]
 
 use zams_solve::{
-    linear::Backend, parse_netlist, passive::RlgcLine, CircuitBuilder, Complex64, Config, Node,
-    Result, Simulator, GROUND,
+    linear::Backend, parse_netlist, passive::RlgcLine, CircuitBuilder, Complex64, Config, Method,
+    Node, Result, Simulator, GROUND,
 };
+
+#[test]
+fn lossy_step_echoes_have_bounded_work_and_preserve_the_wavefront() -> Result<()> {
+    let run = |uic, osdi_workers| -> Result<_> {
+        let drive = if uic { "DC 1" } else { "PWL(0 0 10n 0 10n 1)" };
+        let c = parse_netlist(&format!(
+            "V1 in 0 {drive}
+R1 in a 1k
+O1 a 0 b 0 lm
+.model lm ltra(r=1 l=250n c=100p g=0 len=1)
+R2 b 0 1k
+C9 b 0 1p"
+        ))?;
+        let far = c.node("b").unwrap();
+        let cfg = Config {
+            method: Method::SpiceTrap,
+            uic,
+            osdi_workers,
+            initial_step: 1e-11,
+            max_step: 1e-9,
+            atol: 1e-6,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c, cfg, vec![], true)?;
+        let launch = if uic { 0. } else { 10e-9 };
+        let arrival = launch + (250e-9_f64).sqrt() * (100e-12_f64).sqrt();
+        let stop = launch + 60e-9;
+        let mut landed = false;
+        while sim.time < stop {
+            let step = sim.step(stop)?.0;
+            assert!(sim.stats.accepted < 3000, "t={:e}", sim.time);
+            assert!(step.end - step.start > 1e-18, "t={:e}", sim.time);
+            if step.end <= arrival {
+                assert_eq!(sim.voltage(far), 0.);
+                landed |= step.end == arrival;
+            }
+        }
+        assert!(landed);
+        // ngspice-47, 60 ns after the step.
+        assert!((sim.voltage(far) - 0.34872).abs() < 1e-3);
+        if uic {
+            while sim.time < 1e-6 {
+                sim.step(1e-6)?;
+                assert!(sim.stats.accepted < 8000, "t={:e}", sim.time);
+            }
+            assert!((sim.voltage(far) - 1000. / 2001.).abs() < 1e-4);
+        }
+        Ok(sim.trajectory_hash)
+    };
+    for uic in [true, false] {
+        assert_eq!(run(uic, 1)?, run(uic, 4)?);
+    }
+    Ok(())
+}
 
 #[test]
 fn dc_separates_inductively_coupled_series_and_shunt_losses() -> Result<()> {

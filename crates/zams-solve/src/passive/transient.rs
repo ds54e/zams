@@ -627,16 +627,26 @@ impl WaveState {
         taps: &[super::segmented::WaveTap],
         end: f64,
         endpoints: bool,
+        echo_limit: f64,
     ) -> Trial {
         let h = end - self.time;
         let mut output = Affine::zero(2);
         let input = self.input.read();
+        let front = self.model.segmented().map(|s| s.td);
         for &(delay, r, t) in taps {
             let mut bias = [0.; 2];
             let mut gain = 0.;
+            // Secondary echoes on the section clock may straddle a single
+            // landing by roundoff. Select the same side for the whole group,
+            // keeping the ballistic front and the interpolation time exact.
+            let limit = if Some(delay) == front {
+                end
+            } else {
+                echo_limit
+            };
             if delay == 0. {
                 gain = 1.;
-            } else if end < delay || (end == delay && end != self.time) {
+            } else if limit < delay || (limit == delay && end != self.time) {
                 bias.copy_from_slice(&self.initial_input);
             } else if !endpoints {
                 // WaveState::advance holds the launch constant on each cell
@@ -646,7 +656,7 @@ impl WaveState {
                 for (j, b) in bias.iter_mut().enumerate() {
                     *b = input.delayed_part(shifted, self.time, j, self.initial_input[j]);
                 }
-            } else if end > self.time + delay {
+            } else if limit > self.time + delay {
                 gain = ((end - (self.time + delay)) / h).clamp(0., 1.);
                 for (j, b) in bias.iter_mut().enumerate() {
                     *b = (1. - gain) * self.last_input[j];
@@ -656,13 +666,13 @@ impl WaveState {
                 // stores its end-left and start-right launch, including jumps.
                 let ends = input.ends();
                 let right = end == self.time;
-                let k = input.arrival_cell(end, delay, right);
+                let k = input.arrival_cell(limit, delay, right);
                 if k < ends.len() {
                     let cell = input.cell(k);
                     let start = if k == 0 { 0. } else { ends[k - 1] };
                     let u = ((end - (start + delay)) / (cell.end - start)).clamp(0., 1.);
                     for (j, b) in bias.iter_mut().enumerate() {
-                        *b = if cell.end + delay == end {
+                        *b = if cell.end + delay <= end {
                             cell.values[j]
                         } else if self.model.rlgc.is_some() {
                             input.launch(k, j, u)
@@ -1117,7 +1127,7 @@ impl WaveState {
             return self.dispersive_trial(line, end, endpoints);
         }
         if let Some((_, taps)) = self.model.transport_taps() {
-            return self.transport_trial(taps, end, endpoints);
+            return self.transport_trial(taps, end, endpoints, end);
         }
         if endpoints && self.model.delayed_nport() {
             if let Some(delay) = self.model.interpolated_flight() {
@@ -1409,6 +1419,10 @@ pub(crate) struct Channel {
     arrivals: Arc<[f64]>,
     corners: Arc<VecDeque<f64>>,
     jumps: Arc<VecDeque<f64>>,
+    // Resolution in incident-wave units and the largest secondary tap gain.
+    // Recomputed for the active realization, including on disk restart.
+    echo_tol: [f64; 2],
+    echo_gain: f64,
     energy_divisor: f64,
     // Newton can alternate between two stage times on one accepted state.
     // Snapshots share the cache until their accepted states diverge.
@@ -1424,6 +1438,8 @@ impl Channel {
             steady: true,
             corners: Default::default(),
             jumps: Default::default(),
+            echo_tol: [0.; 2],
+            echo_gain: 1.,
             energy_divisor,
             cache: Default::default(),
         }
@@ -1447,7 +1463,25 @@ impl Channel {
             cache.swap(0, 1);
             return t;
         }
-        let t = Arc::new(self.state.trial(time, true));
+        let trial = if let Some(line) = self.state.model.segmented() {
+            let limit = if let Some(last) = self.projected_echo_end(time) {
+                // Later trial cells compare strictly, including a probe
+                // just one ulp past the projection.
+                if time == self.state.time {
+                    last
+                } else {
+                    last.next_up()
+                }
+            } else if self.jump_arrives(time) {
+                time - arrival_roundoff(time)
+            } else {
+                time
+            };
+            self.state.transport_trial(&line.taps, time, true, limit)
+        } else {
+            self.state.trial(time, true)
+        };
+        let t = Arc::new(trial);
         cache[1] = cache[0].replace(t.clone());
         t
     }
@@ -1613,6 +1647,28 @@ impl Channel {
         }
         Ok(())
     }
+
+    pub(crate) fn set_echo_tolerance(&mut self, [rel, _, volt]: [f64; 3]) {
+        let model = &self.state.model;
+        if let (Some(s), Some(line)) = (model.segmented(), &model.rlgc) {
+            // The incident unknown is either a voltage or a power wave.
+            self.echo_tol = [rel, volt * (self.energy_divisor / line.reference).sqrt()];
+            self.echo_gain = s
+                .taps
+                .iter()
+                .filter(|&&(delay, _, _)| delay != 0. && delay != s.td)
+                .map(|&(_, r, t)| r.abs() + t.abs())
+                .fold(0., f64::max);
+        }
+    }
+
+    fn resolved_jump(&self, left: &[f64], right: &[f64], gain: f64) -> bool {
+        let [rel, abs] = self.echo_tol;
+        left.iter()
+            .zip(right)
+            .any(|(&a, &b)| gain * (a - b).abs() > abs + rel * a.abs().max(b.abs()))
+    }
+
     pub(crate) fn accept_jump(&mut self, x: &[f64]) {
         let model = &self.state.model;
         if let Some(td) = model
@@ -1642,9 +1698,15 @@ impl Channel {
             || model.local_resonator()
         {
             let u: Vec<_> = self.waves.iter().map(|p| x[p.0]).collect();
+            // Keep both limits in the convolution even when a reflected
+            // change is too small to request another event projection.
             if model.transport_taps().is_some()
                 && u.as_slice() != self.state.last_input.as_ref()
                 && self.jumps.back() != Some(&self.state.time)
+                && (model.segmented().is_none()
+                    || self.corners.back() == Some(&self.state.time)
+                    || self.resolved_jump(&self.state.last_input, &u, 1.)
+                    || !self.jump_arrives(self.state.time))
             {
                 Arc::make_mut(&mut self.jumps).push_back(self.state.time);
             }
@@ -1656,15 +1718,44 @@ impl Channel {
     }
 
     fn next_echo(&self, after: f64) -> Option<f64> {
-        let (_, taps) = self.state.model.transport_taps()?;
+        self.jumps.front()?;
+        let (td, taps) = self.state.model.transport_taps()?;
         let taps = &taps[taps.partition_point(|tap| tap.0 == 0.)..];
+        let input = self
+            .state
+            .model
+            .segmented()
+            .map(|_| self.state.input.read());
         self.jumps
             .iter()
             .filter_map(|&launch| {
+                if let Some(input) = &input {
+                    // The stored end-left and start-right samples also
+                    // cover a launch across a checkpoint. Only the newest
+                    // right limit can still be outside the log.
+                    let k = input.ends().partition_point(|&t| t <= launch);
+                    let (_, left) = input.left_limit(k, &self.state.initial_input);
+                    let right = if k < input.ends().len() {
+                        &input.cell(k).values[2..]
+                    } else {
+                        &self.state.last_input
+                    };
+                    if !self.resolved_jump(left, right, self.echo_gain) {
+                        return (launch + td > after).then_some(launch + td);
+                    }
+                }
                 taps.get(taps.partition_point(|tap| launch + tap.0 <= after))
                     .map(|tap| launch + tap.0)
             })
             .min_by(f64::total_cmp)
+    }
+
+    // A caller can stop just before a flight without consuming it. Extend
+    // the outgoing limit only after landing on an actual discontinuity.
+    fn projected_echo_end(&self, time: f64) -> Option<f64> {
+        let now = self.state.time;
+        let end = now + arrival_roundoff(now);
+        (time >= now && time <= end && self.next_echo(now.next_down()) == Some(now)).then_some(end)
     }
 
     pub(crate) fn jump_arrives(&self, time: f64) -> bool {
@@ -1708,12 +1799,27 @@ impl Channel {
                 .min_by(f64::total_cmp);
         }
         let td = self.flight_time()?;
-        self.corners
-            .get(self.corners.partition_point(|&t| t + td <= after))
-            .map(|&t| t + td)
-            .into_iter()
-            .chain(self.next_echo(after))
-            .min_by(f64::total_cmp)
+        let next = |queue: &VecDeque<f64>, t| {
+            queue
+                .get(queue.partition_point(|&v| v + td <= t))
+                .map(|&v| v + td)
+        };
+        if self.state.model.segmented().is_none() || self.jumps.is_empty() {
+            return next(&self.corners, after)
+                .into_iter()
+                .chain(self.next_echo(after))
+                .min_by(f64::total_cmp);
+        }
+
+        let cutoff = self.projected_echo_end(after).unwrap_or(after);
+        // At coincident times prefer the exact full flight over secondary
+        // echoes, and a discontinuity over a smooth corner.
+        let prefer = |a: Option<f64>, b: Option<f64>| match (a, b) {
+            (Some(x), Some(y)) if x > y + arrival_roundoff(y) => Some(y),
+            _ => a.or(b),
+        };
+        let echo = prefer(self.next_echo(cutoff), next(&self.corners, cutoff));
+        prefer(next(&self.jumps, after), echo)
     }
 
     // Unequal delays place arrivals within roundoff of each other and of
@@ -2174,6 +2280,39 @@ mod tests {
             method: crate::Method::Trapezoidal,
         };
         channel.accept(&step, false, false, [0.; 3])
+    }
+
+    #[test]
+    fn rounded_echo_and_ballistic_step_share_both_limits() -> Result<()> {
+        use crate::passive::{RlgcLine, RlgcModel};
+        let line = RlgcLine::single(1., 1., 250e-9, 0., 100e-12);
+        let RlgcModel::Fitted { model, .. } = line.transient_model(None)? else {
+            panic!("expected segmented line")
+        };
+        let s = model.segmented().unwrap();
+        let (delay, echo, _) = s.taps[1];
+        let td = s.td;
+        let (_, reflection, through) = *s.taps.iter().find(|t| t.0 == td).unwrap();
+        for offset in [-4., 4.] {
+            let mut c = Channel::new(vec![Node(0), Node(1)], 1., model.clone());
+            c.initialize(false, &[1., 0.]);
+            // The first echo of a second launch straddles the original front.
+            let launch = td - delay + offset * (td.next_up() - td);
+            accept_waves(&mut c, launch, &[1., 0.])?;
+            c.accept_jump(&[2., 0.]);
+            accept_waves(&mut c, td - delay / 2., &[2., 0.])?;
+            assert_eq!(c.next_break(c.state.time), Some(td));
+            accept_waves(&mut c, td, &[2., 0.])?;
+            let left = c.state.last_output.clone();
+            assert_eq!(left[1], 0.);
+            c.accept_jump(&[2., 0.]);
+            let right = &c.state.last_output;
+            assert!((right[0] - left[0] - reflection - echo).abs() < 1e-14);
+            assert_eq!(right[1], through);
+            assert_eq!(&*c.at(td.next_up()).output.eval(&[2., 0.]), &**right);
+            assert!(c.next_break(td).unwrap() > td + arrival_roundoff(td));
+        }
+        Ok(())
     }
 
     #[test]

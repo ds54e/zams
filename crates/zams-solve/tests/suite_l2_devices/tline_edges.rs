@@ -1,8 +1,54 @@
 #![forbid(unsafe_code)]
 
 use zams_solve::{
-    linear::Backend, parse_netlist, Complex64, Config, ConstraintAnalysis, Result, Simulator,
+    linear::Backend, parse_netlist, Complex64, Config, ConstraintAnalysis, Method, Result,
+    Simulator,
 };
+
+#[test]
+fn unequal_flights_drive_a_charged_mos_gate() -> Result<()> {
+    let c = parse_netlist(
+        "V1 in 0 PULSE(0 1 1n 80p 80p 1 2)
+Rs in a 22
+T1 a 0 b 0 z0=50 td=0.5n
+C1 b 0 1.5p
+T2 b 0 c 0 z0=50 td=0.13n
+C2 c 0 1.5p
+M1 d c 0 0 n w=10u l=1u
+Rd vd d 10k
+Vd vd 0 3
+.model n nmos level=1 vto=0.5 kp=100u tox=10n",
+    )?;
+    let gate = c.node("c").unwrap();
+    let run = |osdi_workers| -> Result<_> {
+        let cfg = Config {
+            method: Method::SpiceTrap,
+            initial_step: 1e-13,
+            max_step: 1e-11,
+            atol: 1e-6,
+            osdi_workers,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c.clone(), cfg, vec![], true)?;
+        // ngspice-47 with 1 ps maximum step. Sample without forcing stops
+        // that would change the order in which the reflections return.
+        for (t, expected) in [(2e-9, 1.40239), (3.5e-9, 0.94315), (13e-9, 1.)] {
+            loop {
+                let s = sim.step(14e-9)?.0;
+                assert!(s.end - s.start >= sim.config.min_step, "at {:e}", s.end);
+                if s.end >= t {
+                    let v = s.node_at(gate, (t - s.start) / (s.end - s.start));
+                    assert!((v - expected).abs() < 0.003, "at {t:e}: {v}");
+                    break;
+                }
+            }
+        }
+        sim.advance(14e-9)?;
+        Ok(sim.trajectory_hash)
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
 
 #[test]
 fn reverse_drive_with_mismatched_load_at_quarter_wave_intervals() -> Result<()> {
