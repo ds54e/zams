@@ -291,6 +291,10 @@ fn peer_that_never_reads_a_large_sense_cannot_block_a_write() {
         r#""host":[{{"port":"host","width":262144,"init":"{}"}}],"a2d""#,
         "0".repeat(262144)
     );
+    b.put(
+        "dut.sv",
+        "module dut(input logic a, input logic [262143:0] host, output logic q); assign q = a; endmodule\n",
+    );
     b.put("map.json", &wave_a::MAP.replace("\"a2d\"", &host));
     run(
         &b,
