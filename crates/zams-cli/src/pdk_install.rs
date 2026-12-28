@@ -1376,10 +1376,14 @@ impl Engine {
         }
     }
 
+    /// Numeric-only lookup. Use [`Self::for_card_with_strings`] for parsed
+    /// cards, which store dotted releases such as 3.2.4 in the string fields.
     pub fn for_card(kind: &str, params: &[(String, f64)]) -> Option<Self> {
         Self::for_card_with_strings(kind, params, &[])
     }
 
+    /// Numeric and string fields retain no relative order. The last string
+    /// version takes precedence, even when malformed (the BSIM3 default is 3.3).
     pub fn for_card_with_strings(
         kind: &str,
         params: &[(String, f64)],
@@ -1855,6 +1859,30 @@ pub fn check_sidecar(path: &Path, digest: &str) -> Result<()> {
         return Err(format!("PDK SHA-256 mismatch for {}", path.display()).into());
     }
     Ok(())
+}
+
+#[test]
+fn bsim3_string_versions_take_precedence_over_numeric_versions() {
+    let params = |version| [("level".into(), 49.), ("version".into(), version)];
+    for (text, numeric, expected) in [
+        ("3.2.4", 3.3, 3.24),
+        ("3.24", 3.3, 3.24),
+        ("3.3.0", 3.24, 3.3),
+        ("3.2.4a", 3.24, 3.3),
+        ("3.2.", 3.24, 3.3),
+        ("3.2.4.0", 3.24, 3.3),
+    ] {
+        let strings = [
+            ("version".into(), "3.2.0".into()),
+            ("VERSION".into(), text.into()),
+        ];
+        assert_eq!(
+            Engine::for_card_with_strings("nmos", &params(numeric), &strings)
+                .map(Engine::descriptor),
+            Engine::for_card("nmos", &params(expected)).map(Engine::descriptor),
+            "{text}"
+        );
+    }
 }
 
 #[test]

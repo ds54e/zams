@@ -154,15 +154,20 @@ fn discover(
     explicit: &[std::sync::Arc<OsdiLibrary>],
 ) -> Result<Vec<LibraryRequest>> {
     let mut providers = Vec::new();
-    needed.retain(|engine| {
-        !explicit
+    let loaded = |engine: Engine| {
+        explicit
             .iter()
             .any(|lib| lib.model_names().any(|name| engine.provides(name)))
-    });
+    };
+    needed.retain(|&engine| !loaded(engine));
     if needed.is_empty() {
         return Ok(providers);
     }
     let store = ModelStore::open(None)?;
+    // Preserve the solver's no-PDK diagnostic for 3.3 unless a 3.2
+    // provider is loaded explicitly or requested by another card.
+    let v32 = Engine::Bsim3v32;
+    let v32_in_use = needed.contains(&v32) || loaded(v32);
     for engine in needed {
         // A partial archive may legitimately omit the optional BSIM4
         // provider. Still propagate errors for every declared engine.
@@ -178,7 +183,7 @@ fn discover(
                 path: entry.path.canonicalize()?,
                 expected: Some(entry.digest),
             });
-        } else if engine == Engine::Bsim3v32 {
+        } else if engine == v32 || (engine == Engine::Bsim3 && v32_in_use) {
             return Err(format!("MODEL_UNAVAILABLE: missing {}", engine.filename()).into());
         }
     }
@@ -1003,6 +1008,9 @@ mod tests {
             ("pmos level=8 version=\"3.2.0\"", "bsim3v32"),
             ("nmos level=8 version=3.2", "bsim3v32"),
             ("pmos level=49 version=3.24", "bsim3v32"),
+            ("nmos level=49 version=3.2.4 version=3.3", "bsim3v32"),
+            ("pmos level=53 version=3.24 version=3.3.0", "bsim3v3"),
+            ("nmos level=8 version=\"3.2.4a\"", "bsim3v3"),
             ("nmos level=49 version=3.3.0", "bsim3v3"),
             ("pmos level=8 version=3.3", "bsim3v3"),
             ("nmos level=49", "bsim3v3"),
@@ -1021,6 +1029,12 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(engines, [expected], "{model}");
         }
+        // A malformed bare release is rejected before provider discovery.
+        assert!(zams_solve::parse_spice_str(
+            "MOS\nM1 d g 0 0 m\n.model m nmos level=49 version=3.2.4a",
+            None,
+        )
+        .is_err());
         assert!(!Engine::Bsim3.provides("BSIM3V32"));
         assert!(!Engine::Bsim3v32.provides("bsim3v3"));
         Ok(())
@@ -1072,10 +1086,7 @@ mod tests {
                 .err()
                 .unwrap()
                 .to_string();
-            assert!(
-                err.contains("MODEL_UNAVAILABLE") && err.contains("bsim3v32.osdi"),
-                "{err}"
-            );
+            assert_eq!(err, "MODEL_UNAVAILABLE: missing bsim3v32.osdi");
             let v32 = install(Engine::Bsim3v32)?;
             let requests = discover(required_engines(&deck), std::slice::from_ref(&legacy))?;
             assert_eq!(requests.len(), 1);
@@ -1098,6 +1109,30 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn bsim3v32_alone_cannot_supply_a_bsim3v3_card() -> Result<()> {
+        with_flat_store(|root| {
+            let deck = zams_solve::parse_spice_str(
+                "MOS\nM1 d g 0 0 m\n.model m nmos level=49 version=3.3.0",
+                None,
+            )?;
+            assert!(bind(&deck, &[])?.is_empty());
+            let engine = Engine::Bsim3v32;
+            let path = root.join(engine.filename());
+            compile_router_model(&path, engine.descriptor(), "")?;
+            let v32 = load_engine(&path, engine, &pdk_install::sha256_file(&path)?)?;
+            for result in [
+                bind(&deck, &[v32]),
+                discover([Engine::Bsim3, engine].into(), &[]),
+            ] {
+                let err = result.err().expect("missing BSIM3 3.3 provider");
+                assert_eq!(err.to_string(), "MODEL_UNAVAILABLE: missing bsim3v3.osdi");
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn bsim3_mixed_providers_are_bit_exact_at_one_and_four_threads() -> Result<()> {
         use crate::deck::{DeckPlan, ModelCache};
         use zams_solve::{linear::Backend, BranchPool};
@@ -1106,9 +1141,9 @@ mod tests {
             for engine in [Engine::Bsim3, Engine::Bsim3v32] {
                 compile_router_model(&root.join(engine.filename()), engine.descriptor(), "")?;
             }
-            let path = Path::new("mixed.sp");
+            let path = root.join("mixed.sp");
             fs::write(
-                path,
+                &path,
                 "BSIM3 revisions
 .step param bias list 0.1 0.5 1 2
 Vd d 0 {bias}
@@ -1121,7 +1156,7 @@ M2 d g 0 0 pch
 .op
 .end",
             )?;
-            let cards = crate::cards::Cards::load(path)?;
+            let cards = crate::cards::Cards::load(&path)?;
             let flags = Default::default();
             let run = |threads| -> Result<_> {
                 let plan = DeckPlan::new(&cards, &flags, None)?;
