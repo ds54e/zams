@@ -265,6 +265,45 @@ fn assert_same(a: &Reduction, b: &Reduction) {
 }
 
 #[test]
+fn dense_port_fill_matches_ordered_maps_at_all_four_mx_frequencies() {
+    // Overlapping stars cross a 64-bit adjacency word and put ground
+    // inside the summation order. The first pair's fill rounds to zero.
+    let ports: Vec<_> = (0..=70).filter(|&p| p != 32).collect();
+    let mut fixed = vec![false; 4 * BLOCK];
+    fixed[..=70].fill(true);
+    let mut input = Vec::new();
+    let wire = Branch { g: 2., c: 0. };
+    for (block, first) in [0, 10, 20, 30].into_iter().enumerate() {
+        let hub = (block * BLOCK + 80) as u32;
+        for p in first..=first + 40 {
+            let g = if p < 2 { 1e-200 } else { 1. + f64::from(p % 3) };
+            input.push((hub, p, Branch { g, c: g * 1e-14 }));
+        }
+        if block > 0 {
+            input.push((hub, hub - BLOCK as u32, wire));
+        }
+        // One eligible grounded shunt per block before the global check.
+        let tap = hub + 1;
+        input.extend([
+            (tap, first + 3, wire),
+            (tap, first + 6, wire),
+            (tap, 32, Branch { g: 0., c: 1e-14 }),
+        ]);
+    }
+    let run = |threads| reduce(fixed.len(), &input, &ports, Some(32), 1e10, 1e-4, threads).unwrap();
+    let result = run(1);
+    assert_same(&result, &run(4));
+    assert_eq!(result.verification, Verification::Exact);
+    assert_eq!(result.eliminated, 4);
+    for (hz, abs, rel) in result.delta_y {
+        let (original, reduced, a, r) =
+            check::tests::baseline_compare(&input, &result.edges, &fixed, Some(32), hz);
+        assert_eq!((original, reduced), (result.original, result.reduced));
+        assert_eq!([abs, rel].map(f64::to_bits), [a, r].map(f64::to_bits));
+    }
+}
+
+#[test]
 fn zero_rtol_reduces_resistive_star_and_keeps_parallel_capacitance() {
     let input = [
         (0, 3, Branch { g: 1., c: 0. }),

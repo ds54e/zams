@@ -1,5 +1,6 @@
 //! Independent AC check. Small networks retain the exact upper triangle.
 //! Large networks apply the port operator to a fixed block of voltages.
+mod dense;
 mod probes;
 pub(super) mod star;
 use super::{Edge, HybridRow};
@@ -121,6 +122,8 @@ pub(super) struct Order {
     complete: bool,
     pub stats: super::KronStats,
     measured: bool,
+    #[cfg(test)]
+    sparse_pairs: u64,
 }
 
 // None distinguishes absent or eliminated nodes from live, isolated nodes.
@@ -204,15 +207,23 @@ fn accumulate(graph: &mut [Row], i: u32, j: u32, ground: Option<u32>, y: Y) -> (
     (old.is_none(), sum)
 }
 
+fn size(y: Y) -> f64 {
+    y.re.abs().max(y.im.abs())
+}
+
 // Divide the larger arm first. Scaling a tiny arm by the pivot can
 // underflow even when the final branch is normal.
 fn series(a: Y, b: Y, pivot: Y) -> Y {
-    let (large, small) = if a.re.abs().max(a.im.abs()) >= b.re.abs().max(b.im.abs()) {
-        (a, b)
-    } else {
-        (b, a)
-    };
+    let (large, small) = if size(a) >= size(b) { (a, b) } else { (b, a) };
     (large / pivot) * small
+}
+
+impl super::KronStats {
+    fn record(&mut self, degree: usize, grounded: bool) {
+        self.pivots += 1;
+        self.max_degree = self.max_degree.max(degree);
+        self.nnz_lu += 2 * (degree + 1 - usize::from(grounded));
+    }
 }
 
 fn response(
@@ -250,6 +261,8 @@ fn response(
         plan.ids.clear();
         MinDegreeQueue::build(&graph, fixed)
     };
+    let internal = if replay { plan.ids.len() } else { order.live };
+    let initial = internal + fixed.iter().filter(|&&b| b).count();
     let mut stats = super::KronStats::default();
     let mut star = Vec::new();
     loop {
@@ -264,16 +277,25 @@ fn response(
         } else {
             break;
         };
+        let degree = graph[k as usize].as_ref().unwrap().len();
+        // Once even the minimum-degree pivot spills, repeated tree lookups
+        // dominate. Pack just the remaining graph, including fixed nodes.
+        if degree > super::FLAT_LIMIT && initial - stats.pivots <= dense::MAX_NODES {
+            nnz = dense::finish(&mut graph, fixed, ground, &mut plan.ids, &mut stats)?;
+            break;
+        }
         let row = graph[k as usize].take().unwrap();
-        let degree = row.len();
-        stats.pivots += 1;
-        stats.max_degree = stats.max_degree.max(degree);
         let grounded = ground.is_some_and(|g| row.get(g).is_some());
-        stats.nnz_lu += 2 * (degree + 1 - usize::from(grounded));
+        stats.record(degree, grounded);
         // Every pair of neighbors will occupy one entry after this pivot,
         // even when the clique overlaps existing edges.
-        if degree as u64 * degree.saturating_sub(1) as u64 / 2 > MAX_EDGES as u64 {
+        let pairs = degree as u64 * degree.saturating_sub(1) as u64 / 2;
+        if pairs > MAX_EDGES as u64 {
             return Err(error("AC Kron fill exceeds the exact check edge budget"));
+        }
+        #[cfg(test)]
+        {
+            plan.sparse_pairs += pairs;
         }
         star.clear();
         let mut pivot = Y::default();
@@ -570,6 +592,73 @@ pub(super) mod tests {
                 assert!(entries.map(bits).eq(expected.into_iter().map(bits)));
             }
         }
+    }
+
+    #[test]
+    fn mx_grid_500_loads_keeps_the_exact_matrix_with_bounded_sparse_work() -> Result<()> {
+        // Same first-use IDs as the inline 60 x 60 deck. Keep the supply,
+        // probe v(v30_30), 500 MOS drains and reference node fixed.
+        const N: u32 = 60;
+        const VDD: u32 = N * N;
+        const GND: u32 = VDD + 1;
+        let mut ids = BTreeMap::new();
+        let mut node = |i| {
+            let next = ids.len() as u32;
+            *ids.entry(i).or_insert(next)
+        };
+        let wire = Branch { g: 2., c: 0. };
+        let shunt = Branch { g: 0., c: 1e-14 };
+        let mut input = vec![(node(VDD), node(0), Branch { g: 20., c: 0. })];
+        for i in 0..N * N {
+            if i % N + 1 < N {
+                input.push((node(i), node(i + 1), wire));
+            }
+            if i + N < N * N {
+                input.push((node(i), node(i + N), wire));
+            }
+            input.push((node(i), node(GND), shunt));
+        }
+        let mut fixed = vec![false; ids.len()];
+        for i in [VDD, GND, 30 * N + 30]
+            .into_iter()
+            .chain((0..500).map(|q| q * N * N / 500))
+        {
+            fixed[ids[&i] as usize] = true;
+        }
+        let ground = Some(ids[&GND]);
+        let verification = crate::ticer::Verification::select(&fixed, ground);
+        let mut plan = Order::default();
+        let Reference::Exact(matrix) =
+            Reference::new(verification, &input, &fixed, ground, 1e10, None, &mut plan)?
+        else {
+            panic!("expected every port entry");
+        };
+        // The sparse-only check did 13,844,112 pair updates per frequency.
+        // Bound that work independently of machine speed and CI load.
+        assert!(plan.sparse_pairs < 200_000, "{}", plan.sparse_pairs);
+        assert_eq!(
+            plan.stats,
+            KronStats {
+                pivots: 3099,
+                nnz_lu: 219_764,
+                max_degree: 557
+            }
+        );
+        // Full grid clique plus the supply diagonal and its one coupling.
+        assert_eq!(matrix.values.len(), 501 * 502 / 2 + 2);
+        // Captured from baseline_matrix at 10 GHz. Include every key and
+        // both IEEE words, before any platform-dependent magnitude calls.
+        let digest =
+            matrix
+                .keys
+                .iter()
+                .zip(matrix.values)
+                .fold(crate::FNV_OFFSET, |h, (&(i, j), y)| {
+                    let h = crate::fnv1a(crate::fnv1a(h, &i.to_le_bytes()), &j.to_le_bytes());
+                    crate::hash_state(h, y.re, &[y.im])
+                });
+        assert_eq!(digest, 0x22c8_ce06_781d_0ba5);
+        Ok(())
     }
 
     #[test]
