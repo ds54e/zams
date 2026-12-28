@@ -378,7 +378,12 @@ fn bad_inputs_and_failed_spice_evaluations_withhold_the_certificate() {
         "SPICE importance sampling failed",
     );
 
-    let nonconvergent = INVERTER.replace(".options", ".options itl1=1");
+    // Split the 1k load so the two coupled nodes keep scalar DC recovery
+    // from solving the inverter after Newton reaches its iteration limit.
+    let nonconvergent = INVERTER.replace(".options", ".options itl1=1").replace(
+        "Rload rail out 1k",
+        "Rload rail mid 500\nRsplit mid out 500",
+    );
     let text = run(
         &nonconvergent,
         "yield",
