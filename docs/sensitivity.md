@@ -154,7 +154,9 @@ zams sens --netlist ladder.sp --checkpoints 4 --format json
 zams sens --netlist ladder.sp --probe 'tran(v(out),checkpoints=4)'
 ```
 
-A positive budget given once bounds snapshots per point, including initial state. Smaller budgets increase replay. `--probe 'tran()'` uses the card and full tape. The objective is a final grounded voltage including the effect of DC initialization. Trap, Gear and backward Euler use the forward simulation’s adaptive steps, including refinement at waveform corners. The adjoint holds the accepted times fixed. Read `parameter`, `value` and signed `derivative`. Expect about −58 µV/Ω for R2. JSON also reports `checkpoints_used` (zero for full tape).
+Use `--probe 'tran()'` to take the output from the `.sens` card. For replayable circuits, Zams bounds checkpoint storage by default. To choose a budget, specify a positive count once. It includes the initial state. Smaller budgets increase replay. JSON reports the peak snapshot count in `checkpoints_used` for an explicit budget and zero when you omit it.
+
+The objective is a final voltage relative to ground, including the effect of DC initialization. Trap, Gear and backward Euler use the forward simulation’s adaptive steps, including refinement at waveform corners. The adjoint holds the accepted times fixed. Read `parameter`, `value` and signed `derivative`. Expect about −58 µV/Ω for R2.
 
 The SPICE level 1 MOS transient `.m` derivative includes channel current, gate and junction charge, and drain and source series resistance.
 

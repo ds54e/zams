@@ -1,7 +1,7 @@
-# Zams v0.59.0 Verbatim CLI Help (Generated from release binary)
+# Zams v0.60.0 Verbatim CLI Help (Generated from release binary)
 
 === zams --version (exit=0) ===
-zams 0.59.0
+zams 0.60.0
 
 === zams --help (exit=0) ===
 Usage: zams COMMAND [OPTIONS]
@@ -2823,3 +2823,49 @@ and phases use a cosine reference at the beginning of the window. THD is a perce
 
 === zams wave zoom --help (exit=0) ===
 Usage: zams wave zoom FILE.zwf --probe LABEL --start SEC --end SEC [--run N]
+
+=== zams why pex --help (exit=0) ===
+Usage: zams why --netlist FILE [--analysis dc|initial-dc|tran|jump] [--time SEC] [--live [--json]]
+       zams why pex DECK --parasitics FILE --spec EXPR [--top-nets K] [--pair A,B]... [--json]
+  pex         Diagnose a .meas, settling, UGBW, PM, GM or f_0 limit with paired extractions.
+              Settling uses --probe EXPR, --initial V, --target V, --bits N and --start SEC.
+              For f_0, select --engine hb or shooting.
+       zams why pex DECK --old-spef OLD --new-spef NEW [--spec EXPR] [--threads N] [--json]
+  ECO         Supply both SPEFs together without --parasitics. Select a DC, AC or transient
+              measurement or a DC voltage with --spec 'td < 50p', --spec td or --spec 'v(out)'.
+              A sole .meas is implicit. Each signed step includes interactions with earlier
+              edits. Rank changed nets and segments by absolute metric change.
+              Report delta_r in ohms and delta_c (ground) and delta_cc (coupling) in farads.
+              --threads sets the number of concurrent single-worker solves.
+       zams why convergence DECK [--analysis dc|tran] [--threads N] [--cmin F] [--json]
+  convergence  Rank failed residuals and source discontinuities and trace recovery.
+               --cmin explicitly adds shunt capacitance in transient only.
+       zams why DECK --spec SPEC [--parasitics FILE] [--top N] [--json]
+  --spec      Rank extracted wires for a probe or AC FIND measurement, optionally with
+              a limit such as 'vm(out) >= 0.9'. Use --start HZ for a single AC frequency.
+              Uses the same wire options as sens --spef.
+Inspect the circuit's structural pattern and ideal voltage laws at the observation time.
+  --analysis  Select a single analysis. Static inspection defaults to DC or initial DC for .tran.
+              With --live and no selection or time, run all active .op, .dc, .tran, .ac and .noise
+              analyses, defaulting to DC if none are present.
+  --time      Observation time in seconds (default 0). Initial DC runs at time 0.
+  --live      Run the selected solve and report the original driver lines on failure.
+              Select one deck point. Multiple .step or .temp points are refused.
+              Transient runs from initialization to --time (default .tran stop).
+              DC runs a deck's .dc sweep when --time is omitted.
+              Jump advances to --time and projects the state across the jump.
+  --json      Emit zams.why/1 for a live solve (alias --format json).
+  --driver-vams FILE --module NAME   Bind an event-driven Verilog-AMS module by port name.
+                                     Static inspection uses its initial targets. Live tran executes its events.
+  --typed-vams FILE [--top MODULE]   Bind a typed VAMS current law.
+  --param-seed N       Seed for Gaussian deck parameters (default 0)
+  --parasitics FILE    Include DSPF/SPEF parasitics
+  --osdi FILE          Load a trusted native model library
+Static inspection exits successfully after reporting its findings. A failed live solve exits nonzero.
+Usage: zams why pex DECK --budget --parasitics FILE [--lyrdb PATH] [--threads N] [--json]
+  Rank extracted DSPF/SPEF segments by |p dT/dp| and nets by the sum of those impacts.
+  Bind each extracted net with a port or instance pin. T is the bidirectional Tian return ratio.
+  --probe Vprobe --start HZ   Override the .stb probe and first frequency.
+  --spec 'gain >= VALUE'      Check extracted |T|. k_log = ln(|T_pex|/|T_sch|) is report-only.
+  --lyrdb PATH                Write KLayout markers in micrometres. Implies --budget.
+  Print zams.pex_budget/1 directly or under summary.pex_budget with --json.

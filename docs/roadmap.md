@@ -5,7 +5,7 @@ depend on passing their checks. Plans can change and carry no dates.
 About 30% of capacity is reserved for fixes. The CLI, schemas and runner
 protocols may evolve before 1.0. No freeze is scheduled.
 
-## v0.60.0
+## v0.61.0
 
 Priorities include sharing immutable `k`-cache entries across clock windows
 and testing parallel windows on larger extracted ADCs. We also plan to

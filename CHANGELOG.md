@@ -2,6 +2,15 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## 0.60.0 (2026-12-28)
+
+This release adds loop-gain budgets for extracted circuits and bounds replay for terminal voltage sensitivities. See the [release notes](.github/release-notes/v0.60.0.md) for examples and solver changes.
+
+- **Parasitics.** `zams why pex --budget` ranks DSPF and SPEF segments and nets by their effect on the Tian return ratio at one frequency. Use `--lyrdb` to see the ranked segments in KLayout.
+- **Sensitivity and restart.** `sens --analysis tran` uses bounded replay by default on eligible circuits. Analog checkpoints now track prescribed derivatives and the outgoing slopes of sources.
+- **DC, AC and RF.** The DC solver assembles independent blocks locally. Recycled AC sweeps use deterministic frequency bands. Pole-zero analysis preserves fast BJT transmission zeros. Harmonic balance and shooting preserve floating charge and winding flux.
+- **Models and diagnostics.** Zams selects BSIM3 providers by revision, reports PSP103 pin currents in external terminal order and identifies conflicting transient noise settings by source location in `compat`.
+
 ## 0.59.0 (2026-12-28)
 
 This release adds CPU-specific OSDI builds, solver profiling and sparse loop-gain sensitivities. The [release notes](.github/release-notes/v0.59.0.md) list all 98 tracked issues addressed across 17 P1/P2 batches.

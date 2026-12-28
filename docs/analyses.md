@@ -354,3 +354,21 @@ Each solve evaluates the entire metric. The schematic and full extraction cost t
 - `loo` is the full metric minus the metric without that group. `aoi` is the metric with just that group minus the schematic metric. Their difference measures interaction. Opposite signs or a contribution near zero on only one side indicate masking.
 - `EXPLAINED` means the joint removal leaves at most 30% of the absolute shift. A larger residual gives `PARTIAL` and exit 5. Unresolved measurements and an indistinguishable shift give `INCONCLUSIVE` and exit 5.
 - The spec check is informational. Inspect `summary.schematic_fails` and the spec check separately. A successful diagnosis can describe a failed circuit.
+
+### Rank RC segments by loop gain
+
+For a deck with a `.stb` card, run
+`zams why pex loop.sp --budget --parasitics loop.dspf --lyrdb loop.lyrdb --json`.
+Connect each DSPF or SPEF net to a schematic port or instance pin. Zams
+uses the probe and first frequency from `.stb`. Override them with
+`--probe Vprobe --start 1meg`.
+
+Read `summary.pex_budget.payload` for the schematic and extracted gain
+magnitudes. At the extracted DC bias, Zams ranks each resistance or
+capacitance `p` by `|p dT/dp|`, where `T` is the Tian return ratio.
+Net scores sum the segment magnitudes. Open `loop.lyrdb` in KLayout to
+locate the segments. Coordinates are in micrometres. Segments without
+coordinates have text-only markers.
+
+In budget mode, `--spec 'gain >= 1'` checks the extracted magnitude and
+exits 1 if it falls below 1. The log ratio `k_log` is informational.
