@@ -59,7 +59,9 @@ fn check_digest(value: &str) -> Result<()> {
 const REQUIRED: [&str; 3] = ["bsim4_ecl.osdi", "psp103.osdi", "bsim3v3.osdi"];
 const VBIC: &str = "vbic_1p3.osdi";
 fn engine_file(name: &str) -> bool {
-    REQUIRED.contains(&name) || matches!(name, VBIC | "bsimcmg.osdi")
+    Engine::ALL
+        .into_iter()
+        .any(|engine| engine.filename() == name)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -546,7 +548,7 @@ impl OsdiBundleEntry {
         let basename = self.name.as_str();
         let required = match basename {
             "bsim4_ecl.osdi" => "ECL-2.0",
-            "bsim3v3.osdi" => "LicenseRef-BSIM3v3",
+            "bsim3v3.osdi" | "bsim3v32.osdi" => "LicenseRef-BSIM3v3",
             "psp103.osdi" => "LicenseRef-Si2-CMC",
             "LICENSE" | "NOTICE" => "LicenseRef-Bundle",
             _ => return Err(format!("OSDI_LICENSE: no approved license for {basename}").into()),
@@ -1330,15 +1332,17 @@ pub enum Engine {
     Bsim3,
     Vbic,
     BsimCmg,
+    Bsim3v32,
 }
 
 impl Engine {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Bsim4,
         Self::Psp103,
         Self::Bsim3,
         Self::Vbic,
         Self::BsimCmg,
+        Self::Bsim3v32,
     ];
 
     pub fn descriptor(self) -> &'static str {
@@ -1346,6 +1350,7 @@ impl Engine {
             Self::Bsim4 => "bsim4_ecl",
             Self::Psp103 => "PSP103VA",
             Self::Bsim3 => "bsim3v3",
+            Self::Bsim3v32 => "bsim3v32",
             Self::Vbic => "vbic13_4t",
             Self::BsimCmg => "bsimcmg_va",
         }
@@ -1356,6 +1361,7 @@ impl Engine {
             Self::Bsim4 => REQUIRED[0],
             Self::Psp103 => REQUIRED[1],
             Self::Bsim3 => REQUIRED[2],
+            Self::Bsim3v32 => "bsim3v32.osdi",
             Self::Vbic => VBIC,
             Self::BsimCmg => "bsimcmg.osdi",
         }
@@ -1363,25 +1369,49 @@ impl Engine {
 
     pub fn provides(self, descriptor: &str) -> bool {
         match self {
-            Self::Bsim3 => zams_osdi::mos::is_bsim3(descriptor),
+            Self::Bsim3 => {
+                !Self::Bsim3v32.provides(descriptor) && zams_osdi::mos::is_bsim3(descriptor)
+            }
             _ => self.descriptor().eq_ignore_ascii_case(descriptor),
         }
     }
 
     pub fn for_card(kind: &str, params: &[(String, f64)]) -> Option<Self> {
+        Self::for_card_with_strings(kind, params, &[])
+    }
+
+    pub fn for_card_with_strings(
+        kind: &str,
+        params: &[(String, f64)],
+        strings: &[(String, String)],
+    ) -> Option<Self> {
+        fn last<'a, T>(fields: &'a [(String, T)], key: &str) -> Option<&'a T> {
+            fields
+                .iter()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, value)| value)
+        }
+
         match kind {
-            "nmos" | "pmos" => {
-                let (_, level) = params
-                    .iter()
-                    .rev()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("level"))?;
-                match *level {
-                    8. | 49. | 53. => Some(Self::Bsim3),
-                    14. | 54. => Some(Self::Bsim4),
-                    72. => Some(Self::BsimCmg),
-                    _ => None,
+            "nmos" | "pmos" => match *last(params, "level")? {
+                8. | 49. | 53. => {
+                    // Real-valued BSIM versions encode 3.2.4 as 3.24.
+                    let is_32 = |v: f64| (3.2..3.3).contains(&v);
+                    let v32 = if let Some(text) = last(strings, "version") {
+                        let v = text.trim();
+                        v.strip_prefix("3.2.").is_some_and(|patch| {
+                            !patch.is_empty() && patch.bytes().all(|b| b.is_ascii_digit())
+                        }) || v.parse().is_ok_and(is_32)
+                    } else {
+                        last(params, "version").copied().is_some_and(is_32)
+                    };
+                    Some(if v32 { Self::Bsim3v32 } else { Self::Bsim3 })
                 }
-            }
+                14. | 54. => Some(Self::Bsim4),
+                72. => Some(Self::BsimCmg),
+                _ => None,
+            },
             "bsim4" => Some(Self::Bsim4),
             _ => Self::ALL.into_iter().find(|engine| engine.provides(kind)),
         }
@@ -1824,6 +1854,32 @@ pub fn check_sidecar(path: &Path, digest: &str) -> Result<()> {
     if !recorded.lines().eq([digest]) {
         return Err(format!("PDK SHA-256 mismatch for {}", path.display()).into());
     }
+    Ok(())
+}
+
+#[test]
+fn bsim3v32_is_optional_in_v1_and_independently_declared_in_v2() -> Result<()> {
+    let hash = "a".repeat(64);
+    let entry = |name: &str| format!(r#"{{"name":"{name}","sha256":"{hash}"}}"#);
+    let v1 = |entries: &str| {
+        OsdiBundleManifest::parse(&format!(
+            r#"{{"schema":"zams.osdi-bundle/1","target":"linux-x86_64","entries":[{entries}]}}"#
+        ))
+    };
+    let legacy = REQUIRED.map(entry).join(",");
+    let extra = entry("bsim3v32.osdi");
+    assert_eq!(v1(&legacy)?.engines.len(), 3);
+    assert_eq!(v1(&format!("{legacy},{extra}"))?.engines.len(), 4);
+    assert!(v1(&legacy.replace("bsim3v3.osdi", "bsim3v32.osdi")).is_err());
+
+    let v2 = format!(
+        r#"{{"schema":"zams.osdi-bundle/2","target":"linux-x86_64","engines":["bsim3v32"],
+        "entries":[{{"name":"bsim3v32.osdi","sha256":"{hash}","license":"LicenseRef-BSIM3v3",
+        "osdi_minor":3,"noise_typed":false,"noise_laws":[]}}]}}"#
+    );
+    let manifest = OsdiBundleManifest::parse(&v2)?;
+    manifest.entries[0].check_release_license()?;
+    assert!(OsdiBundleManifest::parse(&v2.replacen("bsim3v32", "bsim3v3", 1)).is_err());
     Ok(())
 }
 

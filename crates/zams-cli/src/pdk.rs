@@ -108,20 +108,24 @@ fn verify(path: &Path, digest: &str) -> Result<()> {
 }
 
 // Resolve after the active corner, hierarchy and geometry bins have been selected.
-pub(super) fn required_engines(deck: &SpiceDeck) -> BTreeSet<Engine> {
-    let mut needed = BTreeSet::new();
-    for e in deck
-        .elements()
+fn card_engines(deck: &SpiceDeck) -> impl Iterator<Item = (&str, Engine)> {
+    deck.elements()
         .iter()
         .filter(|e| matches!(e.kind, 'm' | 'n'))
-    {
-        if let Some(card) = deck.models.get(&e.args[0]) {
-            if let Some(engine) = Engine::for_card(&card.model_type, &card.numeric) {
-                needed.insert(engine);
-            }
-            if needed.len() == Engine::ALL.len() {
-                break;
-            }
+        .filter_map(|e| {
+            let card = deck.models.get(&e.args[0])?;
+            let kind = card.model_type.as_str();
+            let engine = Engine::for_card_with_strings(kind, &card.numeric, &card.strings)?;
+            Some((kind, engine))
+        })
+}
+
+pub(super) fn required_engines(deck: &SpiceDeck) -> BTreeSet<Engine> {
+    let mut needed = BTreeSet::new();
+    for (_, engine) in card_engines(deck) {
+        needed.insert(engine);
+        if needed.len() == Engine::ALL.len() {
+            break;
         }
     }
     needed
@@ -129,10 +133,27 @@ pub(super) fn required_engines(deck: &SpiceDeck) -> BTreeSet<Engine> {
 
 pub(super) fn bind(
     deck: &SpiceDeck,
-    explicit: &[std::sync::Arc<zams_osdi::OsdiLibrary>],
+    explicit: &[std::sync::Arc<OsdiLibrary>],
+) -> Result<Vec<LibraryRequest>> {
+    let needed = required_engines(deck);
+    let v32 = Engine::Bsim3v32;
+    let check_level = needed.contains(&v32) && !zams_osdi::mos::is_bsim3(v32.descriptor());
+    let providers = discover(needed, explicit)?;
+    // A core without the 3.2 descriptor can bind a named native model, but
+    // would silently select a loaded 3.3 provider for a generic MOS card.
+    if check_level
+        && card_engines(deck).any(|(kind, engine)| engine == v32 && matches!(kind, "nmos" | "pmos"))
+    {
+        return Err("MODEL_UNAVAILABLE: solver lacks bsim3v32 routing for MOS level cards".into());
+    }
+    Ok(providers)
+}
+
+fn discover(
+    mut needed: BTreeSet<Engine>,
+    explicit: &[std::sync::Arc<OsdiLibrary>],
 ) -> Result<Vec<LibraryRequest>> {
     let mut providers = Vec::new();
-    let mut needed = required_engines(deck);
     needed.retain(|engine| {
         !explicit
             .iter()
@@ -157,6 +178,8 @@ pub(super) fn bind(
                 path: entry.path.canonicalize()?,
                 expected: Some(entry.digest),
             });
+        } else if engine == Engine::Bsim3v32 {
+            return Err(format!("MODEL_UNAVAILABLE: missing {}", engine.filename()).into());
         }
     }
     Ok(providers)
@@ -974,6 +997,154 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bsim3_discovery_uses_the_instantiated_cards_revision() -> Result<()> {
+        for (model, expected) in [
+            ("nmos LEVEL=49 VERSION=3.2.4", "bsim3v32"),
+            ("pmos level=8 version=\"3.2.0\"", "bsim3v32"),
+            ("nmos level=8 version=3.2", "bsim3v32"),
+            ("pmos level=49 version=3.24", "bsim3v32"),
+            ("nmos level=49 version=3.3.0", "bsim3v3"),
+            ("pmos level=8 version=3.3", "bsim3v3"),
+            ("nmos level=49", "bsim3v3"),
+            ("pmos level=53", "bsim3v3"),
+            ("nmos level=54 version=3.2.4", "bsim4_ecl"),
+            ("BSIM3V32", "bsim3v32"),
+            ("sp_bsim3v3", "bsim3v3"),
+        ] {
+            let deck = zams_solve::parse_spice_str(
+                &format!("MOS\nM1 d g 0 0 m\n.model m {model}\n.model unused nmos level=49 version=3.2.4"),
+                None,
+            )?;
+            let engines = required_engines(&deck)
+                .into_iter()
+                .map(Engine::descriptor)
+                .collect::<Vec<_>>();
+            assert_eq!(engines, [expected], "{model}");
+        }
+        assert!(!Engine::Bsim3.provides("BSIM3V32"));
+        assert!(!Engine::Bsim3v32.provides("bsim3v3"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn compile_router_model(path: &Path, model: &str, marker: &str) -> Result<()> {
+        let source = path.with_extension("c");
+        fs::write(&source, marker)?;
+        let status = Command::new("cc")
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args(["-shared", "-fPIC", "-I../zams-osdi/tests/osdi_mock"])
+            .arg(format!("-DMODEL_NAME=\"{model}\""))
+            .arg("tests/pdk/router_model.c")
+            .arg(&source)
+            .arg("-o")
+            .arg(path)
+            .status()?;
+        assert!(status.success());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn with_flat_store(test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+        let dir = Scratch::new()?;
+        let root = dir.0.to_str().unwrap();
+        let vars = [
+            (env_compat::OSDI_DIR.primary_name(), root),
+            (env_compat::CACHE_DIR.primary_name(), root),
+        ];
+        crate::command_tests::isolated(&vars, || test(ModelStore::open(None)?.bundle()))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bsim3_explicit_providers_override_only_the_matching_revision() -> Result<()> {
+        with_flat_store(|root| {
+            let install = |engine: Engine| {
+                let path = root.join(engine.filename());
+                compile_router_model(&path, engine.descriptor(), "")?;
+                load_engine(&path, engine, &pdk_install::sha256_file(&path)?)
+            };
+            let deck = zams_solve::parse_spice_str(
+                "MOS\nM1 d g 0 0 m\n.model m nmos level=49 version=3.2.4",
+                None,
+            )?;
+            let legacy = install(Engine::Bsim3)?;
+            let err = bind(&deck, std::slice::from_ref(&legacy))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                err.contains("MODEL_UNAVAILABLE") && err.contains("bsim3v32.osdi"),
+                "{err}"
+            );
+            let v32 = install(Engine::Bsim3v32)?;
+            let requests = discover(required_engines(&deck), std::slice::from_ref(&legacy))?;
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].path.ends_with("bsim3v32.osdi"));
+            assert_eq!(requests[0].expected.as_deref(), v32.sha256());
+            assert!(discover(required_engines(&deck), std::slice::from_ref(&v32))?.is_empty());
+            let bound = bind(&deck, &[legacy, v32]);
+            if zams_osdi::mos::is_bsim3("bsim3v32") {
+                assert!(bound?.is_empty());
+            } else {
+                assert!(bound
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("MODEL_UNAVAILABLE"));
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bsim3_mixed_providers_are_bit_exact_at_one_and_four_threads() -> Result<()> {
+        use crate::deck::{DeckPlan, ModelCache};
+        use zams_solve::{linear::Backend, BranchPool};
+
+        with_flat_store(|root| {
+            for engine in [Engine::Bsim3, Engine::Bsim3v32] {
+                compile_router_model(&root.join(engine.filename()), engine.descriptor(), "")?;
+            }
+            let path = Path::new("mixed.sp");
+            fs::write(
+                path,
+                "BSIM3 revisions
+.step param bias list 0.1 0.5 1 2
+Vd d 0 {bias}
+Vg g 0 3
+R1 d v 1
+M1 v g 0 0 nch
+M2 d g 0 0 pch
+.model nch bsim3v32 type=1 binunit=2
+.model pch pmos level=8 version=3.3.0
+.op
+.end",
+            )?;
+            let cards = crate::cards::Cards::load(path)?;
+            let flags = Default::default();
+            let run = |threads| -> Result<_> {
+                let plan = DeckPlan::new(&cards, &flags, None)?;
+                assert_eq!(plan.template.point_count(), 4);
+                Ok(BranchPool::map_sweep(
+                    4,
+                    threads,
+                    || Ok(ModelCache::default()),
+                    |cache, i| {
+                        let mut circuit = plan.point(i, cache).unwrap().circuit().unwrap();
+                        assert_eq!(circuit.osdi_model_info(0).unwrap().name, "bsim3v32");
+                        assert_eq!(circuit.osdi_model_info(1).unwrap().name, "bsim3v3");
+                        let op = circuit.operating_point(None, None, &Backend::Auto)?;
+                        Ok(op.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+                    },
+                )?)
+            };
+            assert_eq!(run(1)?, run(4)?);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn gf180_staging_supports_bundle_and_standalone_model_trees() -> Result<()> {
         let dir = Scratch::new()?;
         for (id, (sub, index)) in [
@@ -1161,20 +1332,9 @@ mod tests {
     #[test]
     fn stale_bsim4_warning_checks_exported_symbols() -> Result<()> {
         let dir = Scratch::new()?;
-        let source = dir.0.join("marker.c");
         let path = dir.0.join("bsim4_ecl.osdi");
         let warning = |model: &str, marker: &str| -> Result<_> {
-            fs::write(&source, marker)?;
-            let status = Command::new("cc")
-                .current_dir(env!("CARGO_MANIFEST_DIR"))
-                .args(["-shared", "-fPIC", "-I../zams-osdi/tests/osdi_mock"])
-                .arg(format!("-DMODEL_NAME=\"{model}\""))
-                .arg("tests/pdk/router_model.c")
-                .arg(&source)
-                .arg("-o")
-                .arg(&path)
-                .status()?;
-            assert!(status.success());
+            compile_router_model(&path, model, marker)?;
             let libs = crate::front::ModelRouter::load_libraries(
                 &[LibraryRequest::from_sidecar(&path, false)?],
                 &Default::default(),
