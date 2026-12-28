@@ -802,7 +802,7 @@ Q3 c b 0 0 dut m=2",
         std::fs::write(&path, format!("{body}\nXfirst n cell\nXsecond n cell"))?;
         let err = parse_spice_file(&path).unwrap_err().to_string();
         let file = path.display();
-        assert_eq!(err, format!("{file}:4: duplicate subcircuit instance xfirst.rload in the same scope (first defined at {file}:3)"));
+        assert_eq!(err, format!("{file}:4: duplicate resistor xfirst.rload in the same scope (first defined at {file}:3)"));
         Ok(())
     }
 
