@@ -93,15 +93,31 @@ impl ComplexSymPlan {
             col_ptr: col_ptr.to_vec(),
             row_idx: row_idx.to_vec(),
         };
+        let column = |j: usize| row_idx[col_ptr[j]..col_ptr[j + 1]].iter().copied();
         let budget = row_idx.len().min(max_strict_l_nnz);
-        let (parent, mut l_counts) = if let Some(tree) = Self::counts(&a, budget) {
+        let (parent, mut l_counts) = if let Some(tree) = Self::counts(n, budget, column) {
             tree
         } else {
             order = ordering::amd(&a, &order);
-            // A KVL row has low degree but a zero or -jωL diagonal. Keep
-            // AMD order within each block, eliminating terminal voltages
-            // before branch currents so incidence entries update the pivot.
-            if !current_rows.is_empty() {
+            let mut inverse = vec![0; n];
+            let mut budget = max_strict_l_nnz;
+            if current_rows.contains(&true) {
+                // A mesh can exceed nnz(A) even in plain AMD order. Allow
+                // twice that fill, capped at 8 nnz(A) so neither walk can
+                // grow quadratically on a rail of series RLC loads.
+                // MNA supplies both triangles, so probe AMD in place.
+                for (k, &j) in order.iter().enumerate() {
+                    inverse[j] = k;
+                }
+                let cap = row_idx.len().saturating_mul(4);
+                let amd_column = |k: usize| column(order[k]).map(|i| inverse[i]);
+                let amd_nnz = Self::counts(n, cap, amd_column)
+                    .map_or(cap, |(_, counts)| counts.into_iter().sum());
+                budget = budget.min(row_idx.len().max(amd_nnz.saturating_mul(2)));
+
+                // A KVL row has low degree but a zero or -jωL diagonal. Keep
+                // AMD order within each block, eliminating terminal voltages
+                // before branch currents so incidence entries update the pivot.
                 order.sort_by_key(|&j| current_rows[j]);
                 first_branch = order.partition_point(|&j| !current_rows[j]);
                 // AMD may break the last degree-one tie in favour of the
@@ -109,17 +125,13 @@ impl ComplexSymPlan {
                 // for a 2x2 pivot, preserving AMD order on the other nodes.
                 if first_branch + 1 == n {
                     let j = order[first_branch];
-                    let mut pins = row_idx[col_ptr[j]..col_ptr[j + 1]]
-                        .iter()
-                        .copied()
-                        .filter(|&i| i != j);
+                    let mut pins = column(j).filter(|&i| i != j);
                     if let (Some(pin), None) = (pins.next(), pins.next()) {
                         let at = order.iter().position(|&i| i == pin).unwrap();
                         order[at..first_branch].rotate_left(1);
                     }
                 }
             }
-            let mut inverse = vec![0; n];
             for (k, &j) in order.iter().enumerate() {
                 inverse[j] = k;
             }
@@ -151,15 +163,10 @@ impl ComplexSymPlan {
                 sources[next[c]] = p;
                 next[c] += 1;
             }
-            // Deferring currents can turn a sparse AMD order into a clique
-            // of series inductors. Apply the natural-order budget again
-            // before allocating L or its reach lists. Plain AMD is unchanged.
-            let limit = if first_branch < n {
-                budget
-            } else {
-                max_strict_l_nnz
-            };
-            Self::counts(&a, limit).ok_or(FactorError::BackendUnavailable)?
+            Self::counts(n, budget, |k| {
+                a.row_idx[a.col_ptr[k]..a.col_ptr[k + 1]].iter().copied()
+            })
+            .ok_or(FactorError::BackendUnavailable)?
         };
         let CscPattern {
             col_ptr, row_idx, ..
@@ -219,14 +226,16 @@ impl ComplexSymPlan {
         }))
     }
 
-    fn counts(a: &CscPattern, mut budget: usize) -> Option<(Vec<usize>, Vec<usize>)> {
-        let (n, col_ptr, row_idx) = (a.n, &a.col_ptr, &a.row_idx);
+    fn counts<I: Iterator<Item = usize>>(
+        n: usize,
+        mut budget: usize,
+        column: impl Fn(usize) -> I,
+    ) -> Option<(Vec<usize>, Vec<usize>)> {
         // Pass 1: elimination tree via Davis path compression.
         let mut parent = vec![NO_PARENT; n];
         let mut ancestor = vec![NO_PARENT; n];
         for k in 0..n {
-            for &r in &row_idx[col_ptr[k]..col_ptr[k + 1]] {
-                let mut i = r;
+            for mut i in column(k) {
                 while i != NO_PARENT && i < k {
                     let next = ancestor[i];
                     ancestor[i] = k;
@@ -244,8 +253,7 @@ impl ComplexSymPlan {
         flag.fill(UNMARKED);
         for k in 0..n {
             flag[k] = k;
-            for &r in &row_idx[col_ptr[k]..col_ptr[k + 1]] {
-                let mut i = r;
+            for mut i in column(k) {
                 if i >= k {
                     continue;
                 }
@@ -700,13 +708,14 @@ mod tests {
             let (a, _, _) = view.ac_pencil().unwrap();
             // Check the natural reach separately. AMD avoids the clique, so
             // even a star that exceeded the cap can now use the AC plan.
-            let (_, natural) = ComplexSymPlan::counts(a, usize::MAX).unwrap();
+            let column = |j: usize| a.row_idx[a.col_ptr[j]..a.col_ptr[j + 1]].iter().copied();
+            let (_, natural) = ComplexSymPlan::counts(a.n, usize::MAX, column).unwrap();
             assert_eq!(
                 natural.iter().sum::<usize>(),
                 loads * (loads + 1) / 2 + links
             );
             let cap = a.row_idx.len().saturating_mul(8).max(4096);
-            assert_eq!(ComplexSymPlan::counts(a, cap).is_some(), admitted);
+            assert_eq!(ComplexSymPlan::counts(a.n, cap, column).is_some(), admitted);
             let full = ComplexSymPlan::build_interior(a.n, &a.col_ptr, &a.row_idx).unwrap();
             assert_eq!(full.factor_nnz(), loads + links);
             assert_eq!(

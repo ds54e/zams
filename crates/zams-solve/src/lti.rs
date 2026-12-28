@@ -2231,6 +2231,11 @@ fn certified_residual(
     }
     let mut worst = 0_f64;
     for ((mut sum, magnitude), &rhs) in sums.into_iter().zip(mag).zip(b) {
+        // Even finite inputs can overflow A*x. Reject the row before
+        // subtracting the RHS or letting f64::max discard a NaN.
+        if !sum.value().is_finite() {
+            return Err(error("non-finite matrix-vector product"));
+        }
         sum.add(rhs * -1.);
         let r_mag = sum.value().abs();
         let denom = magnitude + rhs.abs();
@@ -4322,6 +4327,111 @@ mod tests {
         Ok(())
     }
 
+    const RC_MESH_HZ: [f64; 4] = [1e6, 2e6, 1e7, 1e8];
+
+    fn driven_rc_mesh(side: usize) -> Result<(CircuitBuilder, Node)> {
+        let mut b = CircuitBuilder::new();
+        let nodes: Vec<_> = (0..side * side).map(|_| b.private_node()).collect();
+        for (i, &node) in nodes.iter().enumerate() {
+            b.capacitor(node, GROUND, 1e-12);
+            if i >= side {
+                b.resistor(node, nodes[i - side], 1000.);
+            }
+            if !i.is_multiple_of(side) {
+                b.resistor(node, nodes[i - 1], 1000.);
+            }
+        }
+        b.named_voltage("Vin", nodes[0], GROUND, Source::Dc(0.), ONE)?;
+        Ok((b, nodes[0]))
+    }
+
+    fn check_rc_ldl(matrix: &FrozenMatrix, rhs: &[Z], quiet: &[Node]) -> Result<()> {
+        let lu = matrix.parallel_sweep(&RC_MESH_HZ, 1, |_, lu, work| {
+            let mut x = rhs.to_vec();
+            lu.solve(&mut x, work);
+            Ok(x)
+        })?;
+        let run = |workers| -> Result<_> {
+            Ok(matrix
+                .try_ldl_ac_sweep(&RC_MESH_HZ, rhs, workers, &|p| p.x.clone())?
+                .expect("direct LDL"))
+        };
+        let one = run(1)?;
+        let four = run(4)?;
+        let bits = |z: Z| [z.re.to_bits(), z.im.to_bits()];
+        for (k, &hz) in RC_MESH_HZ.iter().enumerate() {
+            for &node in quiet {
+                assert_eq!(one[k][node.0], Z::default());
+            }
+            for (i, &reference) in lu[k].iter().enumerate() {
+                let v = one[k][i];
+                assert_eq!(bits(v), bits(four[k][i]), "row {i} at {hz} Hz");
+                assert!((v - reference).abs() <= 1e-12, "{v:?} vs {reference:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn complex_ldl_voltage_driven_rc_mesh_matches_pivoted_lu() -> Result<()> {
+        let (b, _) = driven_rc_mesh(24)?;
+        let c = b.build()?;
+        c.with_lti(&Backend::Sparse, |_, _, matrix| {
+            let p = &matrix.pattern;
+            let amd = ComplexSymPlan::build_interior(p.n, &p.col_ptr, &p.row_idx).unwrap();
+            assert!(amd.factor_nnz() > p.row_idx.len());
+            let plan = matrix.complex_sym_plan().expect("deferred voltage source");
+            assert!(plan.factor_nnz() > p.row_idx.len());
+            assert!(plan.factor_nnz() <= 2 * amd.factor_nnz());
+            check_rc_ldl(&matrix, &c.ac_rhs(None)?, &[])
+        })
+    }
+
+    #[test]
+    fn complex_ldl_quiet_rail_and_its_rc_load_stay_at_zero() -> Result<()> {
+        for coupled in [false, true] {
+            let (mut b, drive) = driven_rc_mesh(8)?;
+            let rail = b.node("rail");
+            let mid = b.node("mid");
+            b.named_voltage("Vdc", rail, GROUND, Source::Dc(1.), Z::default())?;
+            b.resistor(rail, mid, 1000.);
+            b.capacitor(mid, GROUND, 1e-12);
+            if coupled {
+                b.resistor(drive, rail, 1000.);
+            }
+            let c = b.build()?;
+            let rhs = c.ac_rhs(None)?;
+            c.with_lti(&Backend::Sparse, |_, _, matrix| {
+                let rails = matrix.zero_ac_rails(&rhs);
+                assert_eq!(rails, [rail.0]);
+                if !coupled {
+                    return check_rc_ldl(&matrix, &rhs, &[rail, mid]);
+                }
+                // Restoring the rail leaves roundoff at mid, whose KCL
+                // then has unit relative error despite a stable factor.
+                let plan = matrix.complex_sym_plan().unwrap();
+                let mut ws = ComplexLdlWorkspace::new(&plan);
+                let mut stamp = vec![Z::default(); matrix.conductance.len()];
+                matrix.stamp_at(1e7, &mut stamp, &mut Vec::new())?;
+                let mut x = rhs.clone();
+                assert!(!matrix.solve_ldl(&plan, &mut ws, &stamp, &rhs, &rails, &mut x));
+                assert!(ws.is_factored() && ws.max_multiplier() <= LDL_SWEEP_MAX_MULTIPLIER);
+                assert_eq!(x[rail.0], Z::default());
+                assert_ne!(x[mid.0], Z::default());
+                assert!(certified_residual(&matrix.pattern, &stamp, &x, &rhs, false).is_err());
+                Ok(())
+            })?;
+            if coupled {
+                check_ldl_fallback(&c, &RC_MESH_HZ)?;
+                c.map_ac_frequencies(&RC_MESH_HZ, None, 1, &Backend::Sparse, |p| {
+                    assert_eq!(p.x[rail.0], Z::default());
+                    assert_eq!(p.x[mid.0], Z::default());
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn complex_ldl_low_frequency_inductors_match_pivoted_lu() -> Result<()> {
         let grid = [1., 2., 4., 8.];
@@ -4394,11 +4504,16 @@ mod tests {
 
     #[test]
     fn complex_ldl_rejects_dense_branch_order_on_series_rlc_rail() -> Result<()> {
+        check_series_rlc_rail(20)?;
+        check_series_rlc_rail(512)
+    }
+
+    fn check_series_rlc_rail(loads: usize) -> Result<()> {
         let mut b = CircuitBuilder::new();
         let rail = b.node("rail");
         b.named_current("I1", GROUND, rail, Source::Dc(1.), ONE)?;
         b.resistor(rail, GROUND, 1.);
-        for _ in 0..512 {
+        for _ in 0..loads {
             let r = b.private_node();
             let l = b.private_node();
             b.resistor(rail, r, 1.);
@@ -4411,6 +4526,7 @@ mod tests {
             let p = &matrix.pattern;
             let amd = ComplexSymPlan::build_interior(p.n, &p.col_ptr, &p.row_idx).unwrap();
             assert!(amd.factor_nnz() <= p.row_idx.len());
+            assert!(p.row_idx.len().max(2 * amd.factor_nnz()) < loads * (loads - 1) / 2);
             assert!(matrix.complex_sym_plan().is_none());
             Ok(())
         })?;
@@ -4543,6 +4659,34 @@ mod tests {
             rhs[rail.0].re = f64::from_bits(1);
             let project = |_: &mut AcPoint| -> () { panic!("projected an invalid solution") };
             assert!(matrix.try_ldl_ac_sweep(&[1.], &rhs, 1, &project)?.is_none());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn complex_ldl_residual_rejects_nonfinite_x_and_overflowing_products() -> Result<()> {
+        // [2, -1; -1, 1] x = [MAX, 0] has a finite solution [MAX, MAX],
+        // but the first product in the original equations overflows.
+        let c = parse_netlist("R1 a 0 1\nR2 a b 1")?;
+        c.with_lti(&Backend::Sparse, |_, _, matrix| {
+            let plan = matrix.complex_sym_plan().unwrap();
+            let mut ws = ComplexLdlWorkspace::new(&plan);
+            let mut stamp = vec![Z::default(); matrix.conductance.len()];
+            matrix.stamp_at(1., &mut stamp, &mut Vec::new())?;
+            let rhs = [Z::new(f64::MAX, 0.), Z::default()];
+            let mut x = rhs;
+            assert!(!matrix.solve_ldl(&plan, &mut ws, &stamp, &rhs, &[], &mut x));
+            assert_eq!(x, [rhs[0]; 2]);
+            for transpose in [false, true] {
+                let residual =
+                    |x: &[Z], b: &[Z]| certified_residual(&matrix.pattern, &stamp, x, b, transpose);
+                assert!(residual(&x, &rhs).is_err());
+                let unit = [ONE, Z::default()];
+                assert_eq!(residual(&[ONE, ONE], &unit)?, 0.);
+                for v in [Z::new(f64::NAN, 0.), Z::new(0., f64::INFINITY)] {
+                    assert!(residual(&[v, ONE], &unit).is_err());
+                }
+            }
             Ok(())
         })
     }
