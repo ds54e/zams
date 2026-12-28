@@ -161,9 +161,8 @@ impl Models {
             instance.insert(field.into(), x);
         }
         // Match the native stamp before folding the temperature factor into
-        // C. Geometry uses the declaring frame. Fixed CAP uses the instance
-        // default unless the model inherited a local TNOM.
-        let default_tnom = if !resistor && (!model.contains_key("cap") || frame.scope.local_tnom) {
+        // C. Model-backed capacitors use the declaring frame's TNOM.
+        let default_tnom = if !resistor {
             frame.scope.tnom
         } else {
             scope.tnom
