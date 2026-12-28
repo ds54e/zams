@@ -3049,7 +3049,8 @@ impl Simulator {
             sw.on = !sw.on;
             let (p, n) = sw.discrete_control().unwrap();
             let (a, b) = (voltage(x, p), voltage(x, n));
-            let roundoff = 8. * f64::EPSILON * a.abs().max(b.abs()).max(sw.threshold.abs());
+            // A zero threshold can compare the residual of two volt-scale rails.
+            let roundoff = 8. * f64::EPSILON * a.abs().max(b.abs()).max(sw.threshold.abs()).max(1.);
             let gap = if snapped {
                 (a - b - sw.threshold).abs()
             } else {
@@ -4267,10 +4268,13 @@ impl Simulator {
         }
     }
 
-    // Locate discontinuous laws to a millionth of a reference interval,
-    // allowing room for an interior sample on the floating-point clock.
+    fn step_floor(&self) -> f64 {
+        self.config.min_step.max(self.time.next_up() - self.time)
+    }
+
+    // Both impulse isolation and algebraic LTE need room for two legal steps.
     fn behavioral_step_resolution(&self) -> f64 {
-        (1e-6 * self.reference_max_step()).max(2. * (self.time.next_up() - self.time))
+        (1e-6 * self.reference_max_step()).max(2. * self.step_floor())
     }
 
     // DD3 predicts cubic growth. Avoid compounding the step ladder's
@@ -5329,7 +5333,7 @@ impl Simulator {
             && self.config.min_step < self.config.max_step
             && self.config.noise_seed().is_none();
         let switched = adaptive_trap_start && !c.switches.is_empty();
-        let at_floor = end <= t + self.config.min_step.max(t.next_up() - t);
+        let at_floor = end <= t + self.step_floor();
         let charge_control = self.charge_truncation(method) && self.config.adaptive;
         let midpoint_history = previous
             .filter(|_| method == Method::Gear2 || (method == Method::SpiceTrap && charge_control));
@@ -6988,7 +6992,7 @@ impl Simulator {
         // EXP delays are already breakpoints. Apply only the outgoing
         // edge limits, without changing the global or replay step policy.
         let exp_limit = self.circuit.exp_step_limit(self.time);
-        let floor = self.config.min_step.max(self.time.next_up() - self.time);
+        let floor = self.step_floor();
         let reduced = self.reduced_step_control();
         // Allow for roundoff in (time + h) - time at unit growth. Keep the
         // controller's proposal intact when it can already land on a stop,
@@ -7508,7 +7512,7 @@ impl Simulator {
                 && self.circuit.voltage_steps(&first, &last).next().is_some()
                 && self.circuit.has_storage();
             if voltage_step {
-                let resolution = self.behavioral_step_resolution().max(2. * floor);
+                let resolution = self.behavioral_step_resolution();
                 if h > resolution || !euler {
                     if h > resolution {
                         end = self.time.midpoint(end);
@@ -7803,6 +7807,7 @@ impl Simulator {
             // Reintegrating can move the dense root behind the last
             // uncrossed endpoint by more than the time tolerance. The
             // crossed end of a converged bracket is then the landing.
+            bracket = bracket.filter(|p| p.0 < end);
             let low = bracket.map_or(self.time, |p| p.0);
             let landed = |t: f64| end - t.max(low) <= landing_tol;
             guards.try_update_memory(|g| {

@@ -781,6 +781,92 @@ R1 out 0 100
 }
 
 #[test]
+fn reverse_diode_start_preserves_divider_leakage() -> Result<()> {
+    for (diode, model) in [
+        ("D1 x in df", "rs=10m"),
+        ("D1 x in df", "rs=10m cjo=10p"),
+        ("Rs x j 10m\nD1 j in df", ""),
+    ] {
+        check_transient_methods(
+            &format!(
+                "Reverse-biased diode on a high-impedance divider
+.model df d is=1e-9 {model}
+VIN in 0 400
+R1 in x 10meg
+{diode}
+RL x 0 10meg
+.tran 1u 10u"
+            ),
+            |sim| {
+                let x = sim.circuit.node("x").unwrap();
+                // Divider KCL with reverse current IS + GMIN * (400 - x).
+                let expected = (400. / 1e7 + 1e-9 + 400e-12) / (2e-7 + 1e-12);
+                for t in [0., 5e-6] {
+                    sim.advance(t)?;
+                    let v = sim.voltage(x);
+                    assert!((v - expected).abs() < 1e-8, "{model} {t}: {v}");
+                }
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn pulse_corner_preserves_coupled_rc_state_in_either_card_order() -> Result<()> {
+    for cards in [
+        "RG1 b 0 50k\nRG2 d 0 10k\nC0 d b 1n\nC1 a d 20p",
+        "C1 a d 20p\nC0 d b 1n\nRG2 d 0 10k\nRG1 b 0 50k",
+    ] {
+        check_transient_methods(
+            &format!(
+                "Coupled RC
+V1 a 0 PULSE(0 1 1u .1u .2u 2u 5u)
+{cards}
+.tran 50n 10u"
+            ),
+            |sim| {
+                sim.advance(1e-6)?;
+                let step = sim.step(10e-6)?.0;
+                // Initially both plates follow the ramp with zero resistor current.
+                for name in ["b", "d"] {
+                    assert!(step.first[sim.circuit.node(name).unwrap().0].abs() < 1e-14);
+                }
+                assert!(step.first[sim.circuit.branch("v1").unwrap().0].abs() < 1e-14);
+                sim.advance(10e-6)?;
+                // Integrate the two RC modes (-6.00334 and -0.0166574 per us)
+                // over the four ramps and the intervening constant segments.
+                let v = sim.voltage(sim.circuit.node("d").unwrap());
+                check_output(sim, v, -5.81063755e-5, 2e-6, 7e-6);
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn pulse_corner_preserves_loaded_ccvs_current() -> Result<()> {
+    check_transient_methods(
+        "Loaded CCVS
+V1 d 0 PULSE(0 1 1u .1u .2u 2u 5u)
+H1 e 0 V1 50
+RE e 0 1k
+C1 d b 100p
+R1 b 0 1k
+.tran 50n 10u",
+        |sim| {
+            sim.advance(3.2e-6)?;
+            // One RC time constant into the 5 V/us falling ramp.
+            let v = sim.voltage(sim.circuit.node("e").unwrap());
+            check_output(sim, v, 0.025 * (1. - (-1_f64).exp()), 5e-5, 5e-4);
+            Ok(())
+        },
+    )
+}
+
+#[test]
 fn power_diode_blocking_clamp_releases_to_divider() -> Result<()> {
     for (diode, rs) in [("D1 sw in dm", 0.02), ("R1 sw j 0.02\nD1 j in dm", 0.)] {
         check_transient_methods(

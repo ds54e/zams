@@ -164,7 +164,12 @@ fn transient(b: CircuitBuilder, osdi_workers: usize) -> Result<Simulator> {
 #[test]
 fn comparator_steps_with_and_without_load_charge() -> Result<()> {
     for method in [Method::BackwardEuler, Method::TrBdf2] {
-        for (current, load) in [(false, false), (false, true), (true, true)] {
+        for (current, load, min_step) in [
+            (false, false, 1e-21),
+            (false, false, 1e-12),
+            (false, true, 1e-21),
+            (true, true, 1e-21),
+        ] {
             let run = |osdi_workers| -> Result<_> {
                 let mut b = CircuitBuilder::new();
                 let [gate, a] = ["gate", "a"].map(|n| b.node(n));
@@ -199,6 +204,7 @@ fn comparator_steps_with_and_without_load_charge() -> Result<()> {
                 let cfg = Config {
                     method,
                     osdi_workers,
+                    min_step,
                     max_step: 20e-9,
                     initial_step: 0.2e-9,
                     atol: 1e-6,
@@ -208,7 +214,7 @@ fn comparator_steps_with_and_without_load_charge() -> Result<()> {
                 while sim.voltage(a) < 0.5 {
                     sim.step(1.5e-6)?;
                 }
-                assert!((sim.time - 1.005e-6).abs() <= 2e-14);
+                assert!((sim.time - 1.005e-6).abs() <= 2e-14_f64.max(2. * min_step));
                 sim.advance(1.5e-6)?;
                 assert!((sim.voltage(probe) - expected).abs() < 5e-3);
                 Ok(sim.trajectory_hash)

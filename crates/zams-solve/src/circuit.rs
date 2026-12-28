@@ -1499,6 +1499,7 @@ impl CircuitBuilder {
     }
 
     pub(crate) const DEFAULT_GMIN: f64 = 1e-12;
+    const DC_SERIES_LIMIT: f64 = 0.1;
     const DEFAULT_SIM_LIMITS: [f64; 2] = [1e-28, 0.];
     pub(crate) const DEFAULT_NEWTON_TOLERANCES: [f64; 3] = [1e-4, 1e-12, 1e-6];
 
@@ -1869,7 +1870,12 @@ impl CircuitBuilder {
             // Only the largest link can dominate. The next largest bounds
             // the competition from the remaining links, even at a mesh hub.
             let other = load[i] + terms.last().map_or(0., |&t| g(t));
-            if g(term) >= 1e9 * other {
+            // In a transient, retain a series contact even with a finite
+            // shunt. Peel chains of small resistors, stopping at a mesh
+            // with competing low-resistance paths on both ends.
+            let series = self.series_branch_mode == SeriesBranchMode::Standard
+                && terms.last().is_none_or(|&t| g(t) < Self::DC_SERIES_LIMIT.recip());
+            if series || g(term) >= 1e9 * other {
                 promote[term] = true;
                 let (p, n, ..) = self.linear_branches[term];
                 pending.extend([p.0, n.0]);
@@ -1897,15 +1903,17 @@ impl CircuitBuilder {
                 }
             }
         }
-        // A winding at zero current or an open switch can leave a
-        // reverse-biased junction as the only return. Keep the link
-        // current explicit so G*V cancellation cannot swamp leakage.
+        // Even a static divider can lose the reverse leakage across a
+        // small RS. Use the DC limit there, and protect larger links
+        // when an open switch or a winding can remove the return.
         // Match both intrinsic RS and an equivalent external R card.
+        let mut junctions = std::collections::BTreeSet::new();
         let mut blocking = std::collections::BTreeSet::new();
         let mut floating = std::collections::BTreeSet::new();
         if self.series_branch_mode == SeriesBranchMode::Standard && !self.diodes.is_empty() {
-            for d in &self.diodes {
-                if d.area > 0. && (d.charge_device.is_none() || d.diffusion_only) {
+            for d in self.diodes.iter().filter(|d| d.area > 0.) {
+                junctions.extend([d.p, d.n]);
+                if d.charge_device.is_none() || d.diffusion_only {
                     blocking.extend([d.p, d.n]);
                 }
             }
@@ -1918,6 +1926,15 @@ impl CircuitBuilder {
                 }
             }
         }
+        // A clamp on a low-ohm grid does not turn its mesh edges into RS.
+        let contact = |p, n, r| {
+            r > 1e-6 && r <= Self::DC_SERIES_LIMIT
+                && (junctions.contains(&p) || junctions.contains(&n))
+        };
+        let contacts = (!junctions.is_empty() && self.stiff_links.iter().any(|&(i, ..)| {
+            let (p, n, r) = self.resistors[i];
+            contact(p, n, r)
+        })).then(|| self.weak_return_links());
         for (index, term, start) in std::mem::take(&mut self.stiff_links) {
             let (p, n, r) = self.resistors[index];
             let promote = match &weak {
@@ -1928,6 +1945,7 @@ impl CircuitBuilder {
                 None => {
                     floating.contains(&p)
                         || floating.contains(&n)
+                        || contact(p, n, r) && contacts.as_ref().is_some_and(|links| links[term])
                         || r <= 1.
                             && (!self.inductors.is_empty() || !self.switches.is_empty())
                             && (blocking.contains(&p) || blocking.contains(&n))
@@ -2615,7 +2633,7 @@ impl CircuitBuilder {
         // directly, retaining the physical resistor index.
         let limit = match self.series_branch_mode {
             SeriesBranchMode::Standard => 1e-6,
-            SeriesBranchMode::Dc | SeriesBranchMode::SmallSignal => 0.1,
+            SeriesBranchMode::Dc | SeriesBranchMode::SmallSignal => Self::DC_SERIES_LIMIT,
         };
         self.stamp_series_resistor(p, j, r, limit);
     }
@@ -20337,11 +20355,16 @@ impl Circuit {
                 ..target
             };
             let first = self.differentiated_trial(t, x, trial_target, workspace, verify);
-            // Cancellation can spoil rank or verification on a floating
-            // plate. Retry in scaled rate units and check the original rows.
-            let floating = self.has_inductors() && !self.core.groups.is_empty();
+            // Cancellation can spoil verification on a floating plate or
+            // leave a spurious current at a linear source corner. Retry in
+            // scaled rate units and check the original rows.
+            let retry = || {
+                workspace.native.is_some()
+                    || (self.has_inductors() && !self.core.groups.is_empty())
+                    || (!self.has_inductors() && self.is_purely_linear_for_lu_reuse())
+            };
             let mut trial = match first {
-                Err(e) if verify && mode == JumpSolve::Strict && (workspace.native.is_some() || floating) => {
+                Err(e) if verify && mode == JumpSolve::Strict && retry() => {
                     let refined = JumpCharge {
                         mode: JumpSolve::Refined,
                         ..trial_target

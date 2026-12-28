@@ -64,6 +64,44 @@ fn derivative(report: &str, axis: &str) -> f64 {
 }
 
 #[test]
+fn comparator_drives_capacitor_directly() {
+    let case = Case::new(&[(
+        "comparator.sp",
+        "Comparator
+Vc c 0 PULSE(0 1 1u 10n 10n 500n 2u)
+B1 out 0 V={v(c)>0.5?2:0}
+C1 out 0 100p
+.tran 20n 2u
+.end",
+    )]);
+    for method in ["trap", "gear", "be", "trbdf2"] {
+        let run = |threads| {
+            case.run(&[
+                "sim",
+                "comparator.sp",
+                "--probe",
+                "v(out)",
+                "--method",
+                method,
+                "--threads",
+                threads,
+            ])
+            .0
+        };
+        let csv = run("1");
+        assert_eq!(csv, run("4"));
+        let mut high = 0;
+        for row in csv.lines().skip(1) {
+            let (time, out) = row.split_once(',').unwrap();
+            let on = (1.005e-6..1.515e-6).contains(&num(time));
+            assert_eq!(num(out), if on { 2. } else { 0. }, "{method} {row}");
+            high += usize::from(on);
+        }
+        assert_eq!(high, 25);
+    }
+}
+
+#[test]
 fn late_pwl_781() {
     let deck = r#"* RC test
 .param rv=1k

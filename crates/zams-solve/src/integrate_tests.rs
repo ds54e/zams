@@ -4569,6 +4569,80 @@ fn trap_rc_restart_uses_same_charge_scale_for_device_resistors() -> Result<()> {
 }
 
 #[test]
+fn zero_threshold_landing_holds_only_projection_roundoff() -> Result<()> {
+    let mut c = crate::parse_netlist(
+        "V1 in 0 1
+Vg g 0 0
+S1 in out g 0 sm
+.model sm sw(ron=1 roff=1meg vt=0 vh=0)
+Rl out 0 4",
+    )?;
+    let gate = c.node("g").unwrap();
+    let mut x = c.initial();
+    Simulator::land_switches(&mut c, &[0], &x, false);
+    // A control formed by subtracting two biased rails can round below zero.
+    x[gate.0] = 1.8_f64.next_down() - 1.8;
+    assert!(!c.update_switches(&x));
+    assert!(c.switches[0].on);
+    x[gate.0] = -1e-12;
+    assert!(c.update_switches(&x));
+    assert!(!c.switches[0].on);
+    Ok(())
+}
+
+#[test]
+fn switch_crossings_on_the_transient_and_periodic_start_mesh() -> Result<()> {
+    for method in [Method::BackwardEuler, Method::TrBdf2] {
+        let run = |osdi_workers| -> Result<_> {
+            let config = Config {
+                method,
+                osdi_workers,
+                initial_step: 1e-11,
+                max_step: 1e-9,
+                atol: 1e-6,
+                ..Default::default()
+            };
+            let divider = crate::parse_netlist(
+                "V1 in 0 1
+Vg g 0 PULSE(0 5 10n 2n 2n 40n 100n)
+S1 in out g 0 sm
+.model sm sw(ron=1 roff=1meg vt=2.5 vh=0)
+Rl out 0 4",
+            )?;
+            let out = divider.node("out").unwrap();
+            let mut sim = Simulator::new(divider, config.clone(), vec![], true)?;
+            sim.advance(240e-9)?;
+            assert!((sim.voltage(out) - 0.8).abs() < 1e-14);
+            sim.advance(300e-9)?;
+            assert!((sim.voltage(out) - 4. / 1_000_004.).abs() < 1e-14);
+
+            // Poincare advances on an ordinary fixed mesh before shooting.
+            let rc = crate::parse_netlist(
+                "V1 in 0 1
+Vg g 0 PULSE(5 0 1n 2n 2n 425n 1u)
+S1 in out g 0 sm
+.model sm sw(ron=1 roff=1meg vt=2.5 vh=0)
+C1 out 0 0.1u
+Rl out 0 5",
+            )?;
+            let out = rc.node("out").unwrap();
+            let fixed = Config {
+                adaptive: false,
+                initial_step: config.max_step,
+                ..config
+            };
+            let mut prefix = Simulator::new(rc, fixed, vec![], true)?;
+            prefix.advance(7e-6)?;
+            // Each period has a 427 ns discharge and a 573 ns recharge.
+            assert!((prefix.voltage(out) - 0.832827095).abs() < 5e-5);
+            Ok((sim.trajectory_hash, prefix.trajectory_hash))
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn switch_crossing_at_source_and_noise_boundaries() -> Result<()> {
     for method in [
         Method::SpiceTrap,
