@@ -38,16 +38,24 @@ fn bits(pz: &PoleZero) -> Vec<u64> {
         .collect()
 }
 
-fn checked(circuit: &Circuit, input: XfSource, output: (Node, Node)) -> Result<PoleZero> {
+fn checked_transfer(circuit: &Circuit, input: XfSource, output: (Node, Node)) -> Result<PoleZero> {
     let serial = circuit.pole_zero_with_workers(Some(input.clone()), output, 1)?;
     let four = circuit.pole_zero_with_workers(Some(input.clone()), output, 4)?;
+    assert_eq!(serial.poles.len(), four.poles.len());
     assert_eq!(bits(&serial), bits(&four));
-    let parallel = circuit.pole_zero_with_workers(Some(input.clone()), output, 20)?;
+    let parallel = circuit.pole_zero_with_workers(Some(input), output, 20)?;
     assert_eq!(serial.poles.len(), parallel.poles.len());
     assert_eq!(bits(&serial), bits(&parallel));
     assert!(parallel.max_relative_error.unwrap() <= 1e-6);
+    Ok(parallel)
+}
+
+fn checked(circuit: &Circuit, input: XfSource, output: (Node, Node)) -> Result<PoleZero> {
+    let parallel = checked_transfer(circuit, input, output)?;
     let serial_only = circuit.pole_zero_with_workers(None, output, 1)?;
+    let four_only = circuit.pole_zero_with_workers(None, output, 4)?;
     let poles_only = circuit.pole_zero(None, output)?;
+    assert_eq!(bits(&serial_only), bits(&four_only));
     assert_eq!(bits(&serial_only), bits(&poles_only));
     assert_eq!(poles_only.poles, parallel.poles);
     assert!(poles_only.zeros.is_empty() && poles_only.gain.is_none());
@@ -283,6 +291,7 @@ fn rejects_invalid_requests_and_non_affine_models() -> Result<()> {
     let tap = b.delay_tap(1e-9)?;
     let err = b.build()?.pole_zero(None, (tap.y, GROUND)).unwrap_err();
     assert!(err.to_string().contains("delays"));
+    assert!(!err.to_string().contains("DC linearization"), "{err}");
     Ok(())
 }
 
@@ -384,9 +393,11 @@ fn independent_tiny_capacitor_is_a_finite_mode() -> Result<()> {
 }
 
 fn common_emitter(supply: f64, stage: &str, model: &str) -> Result<PoleZero> {
+    let kind = if supply < 0. { "pnp" } else { "npn" };
+    let bias = 0.7_f64.copysign(supply);
     let c = parse_netlist(&format!(
-        "Vcc cc 0 {supply}\nRc cc out 1k\nCl out 0 .3p\nVin in 0 DC .7 AC 1\n\
-         Rb in b 2k\n{stage}\n.model x npn(is=1e-15 bf=80 cje=1p {model})"
+        "Vcc cc 0 {supply}\nRc cc out 1k\nCl out 0 .3p\nVin in 0 DC {bias} AC 1\n\
+         Rb in b 2k\n{stage}\n.model x {kind}(is=1e-15 bf=80 cje=1p {model})"
     ))?;
     checked(&c, vin(), (c.node("out").unwrap(), GROUND))
 }
@@ -403,6 +414,8 @@ fn reverse_biased_transit_charge_preserves_common_emitter_transfer() -> Result<(
         (5., parallel, "", "1n"),
         // Cbc changes the rounded base diagonal but loses most of its bits.
         (1.2, q, "re=1", "1n"),
+        (-1.2, q, "re=1", "1n"),
+        (1.2, parallel, "", "1n"),
         (3., q, "re=0.1", "1p"),
         (12., q, "re=10 tf=10p", "1n"),
     ] {
@@ -419,6 +432,45 @@ fn reverse_biased_transit_charge_preserves_common_emitter_transfer() -> Result<(
         compare(&pz.poles, &reference.poles);
         compare(&pz.zeros, &reference.zeros);
         assert!((pz.gain.unwrap() / reference.gain.unwrap() - 1.).abs() < 1e-9);
+    }
+    Ok(())
+}
+
+#[test]
+fn zero_bias_preserves_reverse_transit_zero() -> Result<()> {
+    // At zero bias Cbc = TR * IS / VT. With x = s TR and u = 1 + GMIN VT / IS,
+    // the output null satisfies (x+u)(1+0.001x)+0.001x = 0, neglecting
+    // junction conductances below 2e-12 S against 1/Re. For GMIN=0, u=1.
+    for (options, gmin) in [(".options gmin=0", 0.), ("", 1e-12)] {
+        let c = parse_netlist(&format!(
+            "{options}\nVcc cc 0 0\nRc cc out 1k\nCl out 0 .3p\nVin in 0 0\n\
+             Rb in b 2k\nQ1 out b 0 x\n.model x npn(is=1e-15 bf=80 cje=1p re=1 tr=1n)"
+        ))?;
+        // Only a driven transfer has an XF check to trigger the retry.
+        let pz = checked_transfer(&c, vin(), (c.node("out").unwrap(), GROUND))?;
+        assert_eq!(pz.poles.len(), 3);
+        let vt = 300.15 * (1.380649e-23 / 1.602176634e-19);
+        let u = 1. + gmin * vt / 1e-15;
+        let b: f64 = 1. + 0.001 * (1. + u);
+        let q = 0.5 * (b + (b * b - 0.004 * u).sqrt());
+        compare(
+            &pz.zeros,
+            &[Z::new(-1e12 * q, 0.), Z::new(-1e9 * u / q, 0.)],
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn bypassed_emitter_retains_reverse_charge() -> Result<()> {
+    // Ce keeps the B' pivot large. Without Cbc the zero near -1/(Re Ce)
+    // still passes XF, but the fast right-half-plane zero disappears.
+    for supply in [1.2, 5.] {
+        let pz = common_emitter(supply, "Q1 out b e x\nRe e 0 1\nCe e 0 1p", "tr=1n")?;
+        assert_eq!(pz.poles.len(), 3);
+        assert_eq!(pz.zeros.len(), 2, "{pz:?}");
+        compare(&pz.zeros[..1], &[Z::new(-1e12, 0.)]);
+        assert!(pz.zeros[1].re > 1e22 && pz.zeros[1].im == 0., "{pz:?}");
     }
     Ok(())
 }

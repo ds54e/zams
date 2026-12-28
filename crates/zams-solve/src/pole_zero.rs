@@ -1,5 +1,5 @@
 //! Finite roots of the frozen small-signal descriptor pencil.
-use super::{Backend, Circuit, FrozenMatrix, Node, XfSource, ONE, SWEEP_CHUNKS, Z};
+use super::{Backend, Circuit, FrozenMatrix, Node, XfDrive, XfSource, ONE, SWEEP_CHUNKS, Z};
 use crate::{
     adjoint::step_linearize,
     api::AmsError,
@@ -45,6 +45,13 @@ pub struct PoleZero {
     pub max_relative_error: Option<f64>,
 }
 
+struct Transfer {
+    drives: Vec<XfDrive>,
+    index: usize,
+    output: Pair,
+    selector: Vec<Z>,
+}
+
 impl Circuit {
     /// Linearize at the DC operating point. With a unit XF source, also
     /// extract the zeros of V(output.0) - V(output.1) and verify the transfer.
@@ -76,7 +83,12 @@ impl Circuit {
             if !drives[index].scale.is_finite() {
                 return Err(error("non-finite XF excitation"));
             }
-            Some((drives, index))
+            Some(Transfer {
+                drives,
+                index,
+                output,
+                selector,
+            })
         } else {
             None
         };
@@ -87,8 +99,11 @@ impl Circuit {
         }
         let (matrix, rows) = self
             .with_lti(&Backend::Auto, |circuit, bias, matrix| {
-                let mut rows = pencil(&matrix)?;
-                deflate_reverse_charge(circuit, bias, &mut rows);
+                // Keep pencil errors separate from DC linearization failures.
+                let rows = pencil(&matrix).map(|mut rows| {
+                    let deflated = deflate_reverse_charge(circuit, bias, &mut rows);
+                    (rows, deflated)
+                });
                 Ok((matrix, rows))
             })
             .map_err(|mut cause| {
@@ -98,13 +113,30 @@ impl Circuit {
                 }
                 cause
             })?;
-        let bordered = excitation.map(|(drives, index)| {
+        let (rows, deflated) = rows?;
+        let solve = |rows| self.solve_pencils(rows, &matrix, excitation.as_ref(), workers);
+        match solve(rows) {
+            // Even tiny Cbc can set an in-band zero when the junction
+            // conductance is small. Retry both pencils at the same bias.
+            Err(_) if deflated && excitation.is_some() => solve(pencil(&matrix)?),
+            result => result,
+        }
+    }
+
+    fn solve_pencils(
+        &self,
+        rows: Vec<Row>,
+        matrix: &FrozenMatrix,
+        excitation: Option<&Transfer>,
+        workers: usize,
+    ) -> Result<PoleZero> {
+        let bordered = excitation.map(|transfer| {
             // det [G+sC -b; y^T 0] = det(G+sC) y^T (G+sC)^-1 b.
             let n = rows.len();
             let mut bordered = Vec::with_capacity(n + 1);
             bordered.extend_from_slice(&rows);
             let mut last = Row::default();
-            let drive = &drives[index];
+            let drive = &transfer.drives[transfer.index];
             let (p, m) = drive.rows;
             if p != m && drive.scale != 0. {
                 for (row, value) in [(p, -drive.scale), (m, drive.scale)] {
@@ -113,13 +145,13 @@ impl Circuit {
                     }
                 }
             }
-            for (node, sign) in [(output.0, 1.), (output.1, -1.)] {
+            for (node, sign) in [(transfer.output.0, 1.), (transfer.output.1, -1.)] {
                 if node != crate::GROUND {
                     last.g.insert(node.0, Entry::new(sign));
                 }
             }
             bordered.push(last);
-            (bordered, drives, index)
+            (bordered, transfer)
         });
         let (mut poles, denominator) = spectrum(rows, workers, Pencil::System)?;
         if self.core.passive_rlc {
@@ -132,7 +164,7 @@ impl Circuit {
             gain: None,
             max_relative_error: None,
         };
-        if let Some((bordered, drives, index)) = bordered {
+        if let Some((bordered, transfer)) = bordered {
             let (zeros, numerator) = spectrum(bordered, workers, Pencil::Bordered)?;
             result.zeros = zeros;
             sort_roots(&mut result.zeros);
@@ -158,15 +190,15 @@ impl Circuit {
             // Independent XF solves on the original (undeflated) stamps. Reuse
             // the operating point and symbolic analysis, including XF rounding.
             let xf = matrix.parallel_sweep(&grid, workers, |hz, lu, work| {
-                let mut h = selector.clone();
+                let mut h = transfer.selector.clone();
                 lu.solve_transpose(&mut h, work);
                 let mut reference = Z::default();
-                for (i, drive) in drives.iter().enumerate() {
+                for (i, drive) in transfer.drives.iter().enumerate() {
                     let gain = drive.project(&h);
                     if !gain.is_finite() {
                         return Err(error(format!("non-finite XF gain at {hz} Hz")));
                     }
-                    if i == index {
+                    if i == transfer.index {
                         reference = gain;
                     }
                 }
@@ -358,12 +390,18 @@ fn pencil(matrix: &FrozenMatrix) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
+// Roundoff on the scale of a larger term can exceed the XF error budget.
+fn below_xf_precision(value: f64, scale: f64) -> bool {
+    value.abs() * XF_RELATIVE_TOLERANCE < f64::EPSILON * scale.abs()
+}
+
 // With a floating B-E capacitance, eliminating the emitter recovers Cbc
 // from (Cbe + Cbc) - Cbe. The absolute uncertainty is about eps * Cbe,
 // even if Cbc survived intact in the collector row. A pivot below the
 // required relative accuracy can give the two pencils inconsistent ranks.
 // Use the device's own charge scales so independent capacitors survive.
-fn deflate_reverse_charge(circuit: &Circuit, bias: &[f64], rows: &mut [Row]) {
+fn deflate_reverse_charge(circuit: &Circuit, bias: &[f64], rows: &mut [Row]) -> bool {
+    let mut deflated = false;
     for bjt in &circuit.core.bjts {
         let [(b, e), (_, c), _] = bjt.junction_pairs();
         if !bjt.diffusion_terminals().any(|node| node == c) {
@@ -381,11 +419,26 @@ fn deflate_reverse_charge(circuit: &Circuit, bias: &[f64], rows: &mut [Row]) {
         let stamp = crate::circuit::terminal::stamp(bjt.as_ref(), bias);
         let cbc = -stamp.jq[1];
         let cbe = -stamp.jq[stamp.q.len() + 2];
-        if cbc <= 0. || cbc * XF_RELATIVE_TOLERANCE >= f64::EPSILON * cbe.abs() {
+        if cbc <= 0. || !below_xf_precision(cbc, cbe) {
+            continue;
+        }
+        // Check the pivot left by eliminating E' in the assembled rows.
+        // An emitter bypass adds to Cee and prevents the cancellation.
+        let (Some(bb), Some(be), Some(eb), Some(ee)) = (
+            rows[base.0].c.get(&b.0),
+            rows[base.0].c.get(&e.0),
+            rows[emitter.0].c.get(&b.0),
+            rows[emitter.0].c.get(&e.0),
+        ) else {
+            continue;
+        };
+        let pivot = (-be.value / ee.value).mul_add(eb.value, bb.value);
+        if !below_xf_precision(pivot, bb.value) {
             continue;
         }
         // Remove the same branch before bordering. At B',B' only undo
         // what survived rounding. XF still uses the original frozen matrix.
+        deflated = true;
         let stored = (cbe + cbc) - cbe;
         for (i, j, delta) in [
             (collector, c, -cbc),
@@ -403,6 +456,7 @@ fn deflate_reverse_charge(circuit: &Circuit, bias: &[f64], rows: &mut [Row]) {
             }
         }
     }
+    deflated
 }
 
 // Leading coefficient of det(G+sC), including row and column permutations.
@@ -658,13 +712,23 @@ fn spectrum(mut rows: Vec<Row>, workers: usize, kind: Pencil) -> Result<(Vec<Z>,
     if order > 2048 {
         return Err(error("pole-zero dense QR exceeds 2048 finite modes"));
     }
+    // For two zeros, save det(C) while C is triangular. Reversing the
+    // pencil can mix a tiny Cbc into the much larger bypass capacitance.
+    let det_c = match (kind, index.order.as_slice()) {
+        (Pencil::Bordered, &[i, j]) => {
+            let a = rows[i].c[&index.columns[0]].value;
+            let b = rows[j].c[&index.columns[1]].value;
+            (below_xf_precision(a, b) || below_xf_precision(b, a)).then_some(a * b)
+        }
+        _ => None,
+    };
     // Infinity in C+tG corresponds to s=0. Deflate it algebraically too,
     // since QR can split a multiple origin root by O(sqrt(eps) * shift).
     for &id in &index.order {
         let row = &mut rows[id];
         std::mem::swap(&mut row.g, &mut row.c);
     }
-    deflate(&mut rows, &mut index, kind)?;
+    let reverse = deflate(&mut rows, &mut index, kind)?;
     drop(index.candidates);
     let (active, columns, mut slot) = (index.order, index.columns, index.slot);
     let n = active.len();
@@ -718,7 +782,12 @@ fn spectrum(mut rows: Vec<Row>, workers: usize, kind: Pencil) -> Result<(Vec<Z>,
         .find_map(|s| step_linearize(&g, &c, s, &[]).ok().map(|lu| (s, lu)))
         .ok_or_else(|| error("no regular pole-zero shift"))?;
     let mut inverse = solve_eigenvalues(&lu, &c, workers)?;
-    let fast = direct_fast_roots(&g, &c, sigma, &mut inverse, workers);
+    let product = det_c
+        .filter(|c| c.is_normal())
+        .zip(reverse.product)
+        .map(|(c, g)| reverse.sign * g / c)
+        .filter(|p| p.is_normal());
+    let fast = direct_fast_roots(&g, &c, sigma, &mut inverse, workers, product);
     for value in &mut inverse {
         if *value == Z::default() {
             return Err(error("invalid pole-zero eigenvalue in shifted inverse"));
@@ -790,6 +859,7 @@ fn direct_fast_roots(
     sigma: f64,
     inverse: &mut Vec<Z>,
     workers: usize,
+    pair_product: Option<f64>,
 ) -> Vec<Z> {
     let largest = |values: &[Z]| values.iter().map(|z| z.abs()).fold(0., f64::max);
     let max_inverse = largest(inverse);
@@ -798,6 +868,17 @@ fn direct_fast_roots(
         .any(|z| z.abs() < f64::EPSILON.sqrt() * max_inverse)
     {
         return Vec::new();
+    }
+    // Widely separated real zeros satisfy z1*z2 = det(G)/det(C).
+    // Recover the fast one without factoring the rounded C again.
+    if let (Some(product), [a, b]) = (pair_product, inverse.as_slice()) {
+        let slow = if a.abs() > b.abs() { *a } else { *b };
+        let fast = product / (sigma - 1. / slow.re);
+        if slow.im == 0. && fast.is_normal() {
+            inverse.clear();
+            inverse.push(slow);
+            return vec![Z::new(fast, 0.)];
+        }
     }
     let Ok(mut direct) = direct_roots(g, c, workers) else {
         return Vec::new();
