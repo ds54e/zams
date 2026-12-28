@@ -2,6 +2,15 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## 0.61.0 (2026-12-28)
+
+This release speeds up sparse LU, cold DC recovery and OSDI device assembly on large extracted circuits while adding a deterministic 3D RC+CC PEX benchmark harness. See the [release notes](.github/release-notes/v0.61.0.md) for solver changes and limits.
+
+- **Sparse LU and PEX.** Blocked HELIX panel updates across narrow elimination levels, parallel packed PEX value gather, overlapped sparse solve checks and faster symbolic reach keep 0-ULP agreement across thread counts.
+- **OSDI and MOS1.** Exact BSIM4 channel results reuse across matched fingers, disjoint OSDI scatter fuses into fewer passes and MOS1 restores depletion tangents while screening charge-free OSDI returns.
+- **DC and AC solvers.** Cold DC Newton reuses the cold factor during Gmin stepping, detects clamped leakage crawls and dedicates the full thread budget to large recovery steps. Recycled AC sweeps count certified reuse and bound failed Arnoldi work per band.
+- **Benchmarks.** Added `scripts/bench_3d_rc_cc_pex.py` with a deterministic 3D RC+CC mesh and MOS-dense inverter preset for paired timing and bitwise checks.
+
 ## 0.60.0 (2026-12-28)
 
 This release adds loop-gain budgets for extracted circuits and bounds replay for terminal voltage sensitivities. See the [release notes](.github/release-notes/v0.60.0.md) for examples and solver changes.
