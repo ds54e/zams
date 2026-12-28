@@ -19,15 +19,13 @@ fn template(cards: &str) -> Result<SpiceTemplate> {
 
 #[test]
 fn scoped_families_select_per_instance_and_sweep_point() -> Result<()> {
-    let template = template(
-        ".step param width list 1u 2u
+    let cards = ".step param width list 1u 2u
         .subckt parent p edge=2u
         .subckt leaf q length=1u
         M1 q 0 0 0 MOS L={length} W={width}
         .ends
         Xa p leaf
         Xb p leaf length={edge}
-        .model mos.10 native lmin=1u lmax=3u wmin=1u wmax=3u gain=0
         .model MOS.10 native (LMIN={edge} LMAX=3u WMIN=1u WMAX=3u gain=10)
         .model mos.3 native LMIN=1u LMAX={edge} WMIN=2u WMAX=3u gain=3
         .model mos.1 native LMIN=1u LMAX={edge} WMIN=1u WMAX=2u gain=1 file=\"card.dat\"
@@ -38,8 +36,15 @@ fn scoped_families_select_per_instance_and_sweep_point() -> Result<()> {
         Nexplicit a 0 mos.42
         Nordinary a 0 exact.5
         .model mos.42 native LMIN=1u LMAX=2u WMIN=1u WMAX=2u gain=42
-        .model exact.5 native gain=5",
-    )?;
+        .model exact.5 native gain=5";
+    let repeated = cards.replace(
+        ".model MOS.10",
+        ".model mos.10 native lmin=1u lmax=3u wmin=1u wmax=3u gain=0\n.model MOS.10",
+    );
+    let err = template(&repeated)?.point(0).unwrap_err().to_string();
+    assert!(err.contains("bins.sp:9: duplicate .model mos.10"), "{err}");
+    assert!(err.contains("first defined at bins.sp:8"), "{err}");
+    let template = template(cards)?;
     for (point, short) in ["1", "3"].iter().enumerate() {
         for deck in [template.point(point)?, template.point_flat(point)?] {
             let elements = deck.elements();

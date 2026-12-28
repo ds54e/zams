@@ -310,7 +310,8 @@ fn expression_and_hierarchy_diagnostics() {
         (".param broken = 1/(2-2)", "division by zero"),
         (".param bad=1e300^2", "non-finite"),
         (".param bad={sqrt(-1)}", "non-finite"),
-        (".option custom=missing/2", "undefined parameter missing"),
+        (".option chgtol=missing/2", "undefined parameter missing"),
+        (".option custom=1", "unknown .options name custom"),
         (".model local native gain=NaN", "non-finite"),
         (".param bad='4**'", "syntax"),
         (
@@ -384,7 +385,7 @@ fn local_definitions_are_lexical_and_overrides_support_forward_dependencies(
         .ends
         Xo pad outer
         .dc v1 -1 2* (a+1) 0.1
-        .option custom=1 + 2 reltol = 2 * 1e-5 klu
+        .option chgtol=1 + 2 reltol = 2 * 1e-5 klu
         V1 pad 0 dc (1 + 2)",
         None,
     )?;
@@ -394,7 +395,7 @@ fn local_definitions_are_lexical_and_overrides_support_forward_dependencies(
     assert_eq!(e[0].args, ["11"]);
     assert_eq!(e[1].args, ["900"]);
     assert_eq!(deck.dc.as_ref().unwrap().stop, 6.);
-    assert_eq!(deck.options["custom"], "3");
+    assert_eq!(deck.options["chgtol"], "3");
     assert_eq!(deck.options["klu"], "true");
     unsafe { deck.build_circuit() }?;
     Ok(())

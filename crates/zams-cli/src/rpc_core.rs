@@ -331,7 +331,8 @@ impl RpcServer {
                 let src = p.string("deck")?;
                 let deck = Deck::load(match p.get("titled") {
                     None | Some("false") => &src,
-                    Some("true") => src.split_once('\n').map_or("", |(_, text)| text),
+                    // Keep the newline so diagnostics count the title.
+                    Some("true") => src.find('\n').map_or("", |i| &src[i..]),
                     _ => return Err(invalid("expected boolean titled")),
                 })?;
                 session.deck = Some(Box::new(deck));
@@ -447,7 +448,8 @@ impl Deck {
         // The template accepts title-free, continuation-folded cards. Screen
         // file directives before it has an opportunity to resolve any path.
         let mut cards: Vec<String> = Vec::new();
-        for line in src.lines() {
+        let mut line_numbers = Vec::new();
+        for (i, line) in src.lines().enumerate() {
             let text = line.split([';', '$']).next().unwrap_or("").trim();
             if text.is_empty() || text.starts_with('*') {
                 continue;
@@ -469,11 +471,21 @@ impl Deck {
                 }
                 ".end" => break,
                 ".title" => continue,
-                _ => cards.push(text.to_owned()),
+                _ => {
+                    cards.push(text.to_owned());
+                    line_numbers.push(i + 1);
+                }
             }
         }
         let bad_deck = |e: AmsError| Fault(-32003, e.to_string());
-        let template = parse_cards(&cards).map_err(bad_deck)?;
+        let file: Arc<std::path::Path> = std::path::Path::new("<rpc>").into();
+        let origins = line_numbers.into_iter().map(|line| {
+            Some(zams_solve::SourceLine {
+                file: file.clone(),
+                line,
+            })
+        });
+        let template = SpiceTemplate::from_stream(cards.iter().zip(origins)).map_err(bad_deck)?;
         if template.grid().point_count() != 1 {
             return Err(unsupported("use one deck point per request"));
         }
@@ -702,26 +714,25 @@ impl Point {
             return transient(start.sim, start.stop, self.plan.port, start.prefix, p);
         }
         p.only(&["session", "analysis", "overrides"])?;
-        let c = self.circuit.worker_clone()?;
+        let mut c = self.circuit.worker_clone()?;
         c.set_osdi_workers(workers);
-        if analysis == Analysis::Dc {
-            let points = if self.plan.nested {
-                return Err(unsupported("nested DC sweep"));
-            } else if let Some((source, values)) = &self.plan.dc_list {
+        let points = match (analysis, &self.plan.dc_list, &self.plan.dc) {
+            (Analysis::Dc, ..) if self.plan.nested => return Err(unsupported("nested DC sweep")),
+            (Analysis::Dc, Some((source, values)), _) => {
                 c.dc_sweep_values(source, values, &Backend::Auto)?
-            } else if let Some(sweep) = &self.plan.dc {
-                c.dc_sweep(sweep, &Backend::Auto)?
-            } else {
-                return waveform(&c, "dc", &[(0., c.dc(0., &Backend::Auto)?.into())]);
-            };
-            let samples: Vec<_> = points
-                .into_iter()
-                .map(|pt| (pt.value, pt.x.into()))
-                .collect();
-            waveform(&c, "dc", &samples)
-        } else {
-            waveform(&c, "op", &[(0., c.dc(0., &Backend::Auto)?.into())])
-        }
+            }
+            (Analysis::Dc, _, Some(sweep)) => c.dc_sweep(sweep, &Backend::Auto)?,
+            _ => {
+                let label = if analysis == Analysis::Dc { "dc" } else { "op" };
+                let bias = c.operating_point(None, None, &Backend::Auto)?;
+                return waveform(&c, label, &[(0., bias.into())]);
+            }
+        };
+        let samples: Vec<_> = points
+            .into_iter()
+            .map(|pt| (pt.value, pt.x.into()))
+            .collect();
+        waveform(&c, "dc", &samples)
     }
 }
 

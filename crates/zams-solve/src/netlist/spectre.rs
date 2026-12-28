@@ -738,6 +738,11 @@ fn lower<'a>(
         }
         [_, "options", rest @ ..] => {
             let mut p = Params::read(rest)?;
+            // These control Spectre's report formatting and warning count.
+            // Consume them here so they never become SPICE solver settings.
+            for key in ["digits", "cols", "maxwarns"] {
+                p.0.remove(key);
+            }
             let mut opts = Vec::new();
             for (spectre, spice) in [
                 ("reltol", "reltol"),
@@ -827,7 +832,9 @@ fn lower<'a>(
                     let allowed: &[&str] = match kind {
                         b'j' => &["area", "m", "temp", "dtemp"],
                         b'd' | b'q' => &["area", "m"],
-                        b'c' => &["c", "cap", "l", "w", "scale", "m", "dtemp", "tc1", "tc2"],
+                        b'c' => &[
+                            "c", "cap", "l", "w", "scale", "m", "dtemp", "tc1", "tc2", "tnom",
+                        ],
                         _ => &[],
                     };
                     let valid = match kind {
@@ -927,7 +934,7 @@ fn lower<'a>(
             }
             let mut args = args;
             if kind == b'r' {
-                for key in ["temp", "dtemp", "tc1", "tc2"] {
+                for key in ["temp", "dtemp", "tc1", "tc2", "tnom"] {
                     if p.0.contains_key(key) {
                         args.push_str(&format!(" {key}={{{}}}", p.take(key)?));
                     }
@@ -954,6 +961,23 @@ fn lower<'a>(
 mod tests {
     use super::super::parse_spice_str;
     use super::Result;
+
+    #[test]
+    fn spectre_report_options_leave_solver_settings_intact() -> Result<()> {
+        let text = "simulator lang=spectre\n\
+            simOpts options digits=8 cols=80 maxwarns=5 reltol=1e-4 vabstol=1u iabstol=1p\n\
+            V1 (out 0) vsource dc=1\nR1 (out 0) resistor r=1k";
+        crate::parse_netlist(text)?;
+        let deck = parse_spice_str(text, None)?;
+        for (key, value) in [("reltol", 1e-4), ("vntol", 1e-6), ("abstol", 1e-12)] {
+            assert_eq!(deck.option(key, 0.)?, value);
+        }
+        for key in ["digits", "cols", "maxwarns"] {
+            assert!(!deck.options.contains_key(key));
+        }
+        Ok(())
+    }
+
     #[test]
     fn spectre_s4a_parameter_precedence() -> Result<()> {
         let c = crate::parse_netlist(

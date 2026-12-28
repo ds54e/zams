@@ -36,7 +36,7 @@ const MAX_FLAT_ELEMENTS: usize = 1 << 26;
 
 #[derive(Default)]
 struct Block {
-    instances: BTreeSet<String>,
+    instances: BTreeMap<String, Option<SourceLine>>,
     formal_m: bool,
     local_tnom: Option<(String, Option<SourceLine>)>,
     geometry_scale: Option<(String, Option<SourceLine>)>,
@@ -479,6 +479,7 @@ fn block(
     depth: usize,
 ) -> Result<Block> {
     let mut body = Block::default();
+    let mut unknown = super::UnknownOptions::default();
 
     while let Some(card) = cards.next() {
         let Card { cmd, args, .. } = &card;
@@ -529,6 +530,7 @@ fn block(
                 if name.is_none_or(|n| !args.is_empty() && !n.eq_ignore_ascii_case(args)) {
                     return Err(error(format!("unmatched .ends {args}")));
                 }
+                unknown.check()?;
                 return Ok(body);
             }
             ".param" | ".params" => {
@@ -557,6 +559,7 @@ fn block(
                 let fields = fields(args).map_err(at)?;
                 let mut rest = fields.as_slice();
                 while let Some((key, value)) = next_option(&mut rest).map_err(at)? {
+                    unknown.record(&key, card.source.as_ref());
                     let slot = match key.as_str() {
                         "tnom" if name.is_some() => &mut body.local_tnom,
                         "scale" => &mut body.geometry_scale,
@@ -569,13 +572,15 @@ fn block(
                 body.cards.push(card);
             }
             _ => {
-                if card.kind.unwrap_or(cmd.as_bytes()[0]) == b'x'
-                    && !body.instances.insert(cmd.clone())
-                {
-                    return Err(super::located(
-                        card.source.as_ref(),
-                        error(format!("duplicate subcircuit instance {cmd}")),
-                    ));
+                if card.kind.unwrap_or(cmd.as_bytes()[0]) == b'x' {
+                    if let Some(first) = body.instances.insert(cmd.clone(), card.source.clone()) {
+                        return Err(super::duplicate_name(
+                            "subcircuit instance",
+                            cmd,
+                            first.as_ref(),
+                            card.source.as_ref(),
+                        ));
+                    }
                 }
                 body.cards.push(card);
             }
@@ -584,6 +589,7 @@ fn block(
     if let Some(name) = name {
         return Err(error(format!("missing .ends for {name}")));
     }
+    unknown.check()?;
     Ok(body)
 }
 
@@ -689,7 +695,7 @@ impl Scope<'_> {
         if super::spice_terminal_instance(name).is_some_and(|head| {
             self.lexical
                 .last()
-                .is_some_and(|frame| frame.block.instances.contains(head))
+                .is_some_and(|frame| frame.block.instances.contains_key(head))
         }) {
             name.into()
         } else {
@@ -717,7 +723,7 @@ impl Scope<'_> {
         let local = SpiceTemplate::branch_reference(name, |head| {
             self.lexical
                 .last()
-                .is_some_and(|f| f.block.instances.contains(head))
+                .is_some_and(|f| f.block.instances.contains_key(head))
         });
         paths.terminal(self.prefix, &local)
     }
@@ -781,17 +787,31 @@ pub(super) fn parse(src: &str, path: &Path, dir: &Path) -> Result<SpiceDeck> {
     if let Some(template) = SpiceTemplate::spectre(src, path, dir, &mut BTreeSet::new())? {
         return template.point(0);
     }
-    single_point(SpiceTemplate::from_text(src, path, dir, true)?, &[])
+    let template = SpiceTemplate::from_text(src, path, dir, true)?;
+    // Embedded decks can identify their circuit with a short title in
+    // lieu of a file name. Keep that context in the rename diagnostic.
+    let label = src
+        .lines()
+        .next()
+        .filter(|_| path == Path::new("<input>"))
+        .map(|s| s.trim_start_matches('*').trim())
+        .filter(|s| (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric()));
+    single_point(template, &[], label)
 }
 
 pub(super) fn parse_untitled(src: &str) -> Result<SpiceDeck> {
     single_point(
         SpiceTemplate::from_text(src, Path::new("<input>"), Path::new("."), false)?,
         &[],
+        None,
     )
 }
 
-pub(super) fn single_point(mut template: SpiceTemplate, ports: &[String]) -> Result<SpiceDeck> {
+pub(super) fn single_point(
+    mut template: SpiceTemplate,
+    ports: &[String],
+    label: Option<&str>,
+) -> Result<SpiceDeck> {
     template
         .root
         .ports
@@ -801,7 +821,7 @@ pub(super) fn single_point(mut template: SpiceTemplate, ports: &[String]) -> Res
             "multiple deck points; use SpiceTemplate to elaborate each sweep point",
         ));
     }
-    template.point(0)
+    template.checked_point(0, true, &[], label)
 }
 
 /// A parsed hierarchy shared by independent parameter and temperature runs.
@@ -809,6 +829,9 @@ pub struct SpiceTemplate {
     root: Block,
     globals: BTreeSet<String>,
     grid: super::SweepGrid,
+    // Element paths are independent of sweep coordinates. Check the first
+    // active expansion once, including packed RC runs and escaped names.
+    unique_elements: std::sync::OnceLock<()>,
     // A SPICE .param temp shadows the expression alias, not the device setting.
     declared_temp: bool,
 }
@@ -875,7 +898,8 @@ impl SpiceTemplate {
 
     /// Read title-free, continuation-folded cards supplied by a front end.
     pub fn from_lines(lines: Vec<SpiceLine>) -> Result<Self> {
-        Self::from_stream(lines.into_iter().map(owned_line))
+        let pack = lines.len() >= PACK_THRESHOLD;
+        Self::read(lines.into_iter().map(owned_line), Path::new("."), pack)
     }
 
     /// Consume title-free, continuation-folded SPICE cards directly from
@@ -884,6 +908,20 @@ impl SpiceTemplate {
         lines: impl Iterator<Item = (T, Option<SourceLine>)>,
     ) -> Result<Self> {
         let pack = lines.size_hint().1.is_none_or(|n| n >= PACK_THRESHOLD);
+        // Some callers retain only the folded, title-free deck. Number
+        // those cards after the title and distinguish them from file spans.
+        let file: Arc<Path> = Path::new("<folded deck>").into();
+        let lines = lines.enumerate().map(|(i, (text, source))| {
+            (
+                text,
+                source.or_else(|| {
+                    Some(SourceLine {
+                        file: file.clone(),
+                        line: i + 2,
+                    })
+                }),
+            )
+        });
         Self::read(lines, Path::new("."), pack)
     }
 
@@ -970,6 +1008,7 @@ impl SpiceTemplate {
             root,
             globals,
             grid,
+            unique_elements: Default::default(),
             declared_temp,
         })
     }
@@ -980,19 +1019,42 @@ impl SpiceTemplate {
 
     /// Elaborate fresh elements, options and initial conditions for a Cartesian grid point.
     pub fn point(&self, index: usize) -> Result<SpiceDeck> {
-        self.elaborate(index, true, &[], Some(ModelPool::default()))
+        self.checked_point(index, true, &[], None)
     }
 
     /// Eager flat elaboration in the same primitive and unknown order as `point`.
     pub fn point_flat(&self, index: usize) -> Result<SpiceDeck> {
-        self.elaborate(index, false, &[], Some(ModelPool::default()))
+        self.checked_point(index, false, &[], None)
     }
 
     /// Override root parameters or temperature (degrees Celsius) before
     /// resolving dependent expressions, local models and device geometry.
     /// Each point starts at the template defaults and grid coordinates.
     pub fn point_with_parameters(&self, index: usize, values: &[(&str, f64)]) -> Result<SpiceDeck> {
-        self.elaborate(index, true, values, Some(ModelPool::default()))
+        self.checked_point(index, true, values, None)
+    }
+
+    fn checked_point(
+        &self,
+        index: usize,
+        compact: bool,
+        values: &[(&str, f64)],
+        label: Option<&str>,
+    ) -> Result<SpiceDeck> {
+        let deck = self.elaborate(index, compact, values, Some(ModelPool::default()))?;
+        if self.unique_elements.get().is_none() {
+            if let Some((name, first, second)) = deck.first_duplicate_element() {
+                let conflict = super::duplicate_element(&name, first, second);
+                return Err(match label {
+                    Some(label) => {
+                        error(format!("{conflict}. Rename the duplicate {label} element."))
+                    }
+                    None => conflict,
+                });
+            }
+            let _ = self.unique_elements.set(());
+        }
+        Ok(deck)
     }
 
     fn elaborate(
@@ -1146,6 +1208,12 @@ impl<'a> Elaborator<'a> {
             }
             None => scope.lexical.last().and_then(|frame| frame.local_tnom),
         };
+        if let Some((tnom, _)) = local_tnom {
+            // Preserve the lexical default even for primitives without a
+            // model. The trailing dot separates a path from the local name.
+            deck.scope_tnom
+                .insert(deck.expansion.paths.qualify(scope.prefix, ""), tnom);
+        }
         let geometry_scale = match &body.geometry_scale {
             Some((expr, source)) => {
                 let at = |e| super::located(source.as_ref(), e);
@@ -1169,7 +1237,7 @@ impl<'a> Elaborator<'a> {
             &scope,
             local_tnom,
         )?;
-        // Index the effective declarations so a replaced card leaves no stale bin.
+        // A child declaration can shadow an inherited bin.
         let mut families = BTreeMap::<String, BinFamily>::new();
         let mut models = BTreeMap::new();
         for (name, (binding, bin)) in declarations {
@@ -1294,6 +1362,8 @@ impl<'a> Elaborator<'a> {
             split_fields(args, &mut w).map_err(at)?;
             let explicit = kind.is_some();
             if kind.unwrap_or(cmd.as_bytes()[0]) == b'x' {
+                // Definitions keeps the last expression and its position for
+                // each folded name, including both formal and implicit M.
                 let (mut names, mut params) = header(&w).map_err(at)?;
                 let sub = names
                     .pop()
@@ -1488,7 +1558,7 @@ impl<'a> Elaborator<'a> {
 // A two-terminal diode without a model is valid. Only suspect a missing
 // cathode when the second token names a diode model in this lexical scope.
 fn ambiguous_diode(words: &[&str], scope: &Scope, deck: &SpiceDeck) -> bool {
-    let Ok((pins, _)) = ungroup_pins(words) else {
+    let Ok((pins, _)) = instance_fields(b'd', words) else {
         return false;
     };
     let Some(node) = bare_diode_node(&pins) else {
@@ -2162,20 +2232,40 @@ fn element(
 type ParsedPrimitive = (SpiceElement, Option<(f64, f64)>);
 
 // A grouped pin list and the remaining positional arguments share one layout.
-pub(super) fn ungroup_pins<'a, 's>(
+pub(super) fn instance_fields<'a, 's>(
+    kind: u8,
     w: &'a [&'s str],
 ) -> Result<(std::borrow::Cow<'a, [&'s str]>, Option<usize>)> {
-    if w.first().is_some_and(|v| v.starts_with('(')) {
-        let mut pins = terminals(&w[..1])?;
-        if pins.contains(&"=") {
-            return Err(error("unexpected assignment in terminal list"));
+    let (mut words, count): (std::borrow::Cow<'_, [_]>, _) =
+        if w.first().is_some_and(|v| v.starts_with('(')) {
+            let mut pins = terminals(&w[..1])?;
+            if pins.contains(&"=") {
+                return Err(error("unexpected assignment in terminal list"));
+            }
+            let count = pins.len();
+            pins.extend_from_slice(&w[1..]);
+            (pins.into(), Some(count))
+        } else {
+            (w.into(), None)
+        };
+    // Keep only the last instance M before extracting a trailing scalar
+    // multiplier. Inherited X copies still multiply that single value.
+    // T lines have their own strict parameter grammar.
+    if kind != b't' {
+        let mut seen = false;
+        for i in (0..words.len().saturating_sub(1)).rev() {
+            if words[i + 1] == "=" && words[i].eq_ignore_ascii_case("m") {
+                if seen {
+                    let mut rest = &words[i + 2..];
+                    next_expression(&mut rest)?;
+                    let end = words.len() - rest.len();
+                    words.to_mut().drain(i..end);
+                }
+                seen = true;
+            }
         }
-        let count = pins.len();
-        pins.extend_from_slice(&w[1..]);
-        Ok((pins.into(), Some(count)))
-    } else {
-        Ok((w.into(), None))
     }
+    Ok((words, count))
 }
 
 // Keep one positional value or model followed by evaluated instance pairs.
@@ -2328,7 +2418,7 @@ fn primitive(
         b'x' => b'm',
         other => other,
     });
-    let (expanded, grouped) = ungroup_pins(w)?;
+    let (expanded, grouped) = instance_fields(kind, w)?;
     let mut w = expanded.as_ref();
     let mut m = scope.multiplier;
     // Keep Q multiplicity separate from its physical junction area.
@@ -2579,6 +2669,17 @@ fn primitive(
             if kind == b'c' {
                 scale_geometry(&mut e[1..], scope.local_geometry_factor())?;
             }
+            model_multiplier(&mut e, m, kind)?;
+        }
+        (b'c', args) if args.contains(&"=") => {
+            // Like scalar resistors, keep temperature coefficients until
+            // stamping, when the final operating temperature is known.
+            let end = args.windows(2).position(|w| w[1] == "=").unwrap_or(0);
+            let (pos, fields) = args.split_at(end);
+            if !pos.is_empty() {
+                e.push(numeric_text(&pos.join(" "), scope)?);
+            }
+            model_instance_args(kind, fields, &mut e, |s| scope.num(s))?;
             model_multiplier(&mut e, m, kind)?;
         }
         (b's' | b'd', params) if params.contains(&"=") => {

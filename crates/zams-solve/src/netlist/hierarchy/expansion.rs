@@ -1117,8 +1117,10 @@ mod tests {
         // The parser rejects duplicate calls. Rename X2 after parsing so
         // both elaborators see the same repeated instance name.
         t.root.cards.last_mut().unwrap().cmd = "x1".into();
-        let compact = t.point(0)?;
-        let flat = t.point_flat(0)?;
+        // Inspect both raw expansions before the public reader rejects them.
+        let compact = t.elaborate(0, true, &[], None)?;
+        let flat = t.elaborate(0, false, &[], None)?;
+        assert!(t.point(0).unwrap_err().to_string().contains(expected));
         let duplicate = compact.first_duplicate_element();
         assert_eq!(duplicate, flat.first_duplicate_element());
         let (name, first, second) = duplicate.unwrap();
@@ -1218,22 +1220,31 @@ mod tests {
 
     #[test]
     fn duplicate_sites_follow_card_order_across_runs_without_flattening() -> Result<()> {
-        for (cards, name) in [
+        for (cards, kind, name) in [
             (
                 "R.1 p 0 10\nW1 p 0 V1 swt\nr.1 p 0 20\nw1 p 0 V1 swt",
+                "resistor",
                 "r%2e1",
             ),
-            ("W1 p 0 V1 swt\nR.1 p 0 10\nw1 p 0 V1 swt\nr.1 p 0 20", "w1"),
+            (
+                "W1 p 0 V1 swt\nR.1 p 0 10\nw1 p 0 V1 swt\nr.1 p 0 20",
+                "W instance",
+                "w1",
+            ),
+            ("C1 p 0 1p\nR1 p 0 10\nc1 p 0 2p", "capacitor", "c1"),
         ] {
             let t = located_array(cards)?;
-            let compact = t.point(0)?;
-            let flat = t.point_flat(0)?;
+            let compact = t.elaborate(0, true, &[], None)?;
+            let flat = t.elaborate(0, false, &[], None)?;
             let duplicate = compact.first_duplicate_element();
             assert_eq!(duplicate, flat.first_duplicate_element());
             let (actual, first, second) = duplicate.unwrap();
             assert_eq!(actual, format!("x%2ea%25.{name}"));
             assert_eq!(first.unwrap().to_string(), "array.sp:2");
             assert_eq!(second.unwrap().to_string(), "array.sp:4");
+            let diagnostic = format!("array.sp:4: duplicate {kind} {actual} in the same scope (first defined at array.sp:2)");
+            assert_eq!(t.point(0).unwrap_err().to_string(), diagnostic);
+            assert_eq!(t.point_flat(0).unwrap_err().to_string(), diagnostic);
             assert!(compact.flat_view.get().is_none());
         }
         Ok(())
@@ -1248,7 +1259,7 @@ mod tests {
             ),
             (
                 "V.S p 0 1\nv.s p 0 2",
-                "empty or duplicate source name 'x%2ea%25.v%2es'",
+                "array.sp:3: duplicate element x%2ea%25.v%2es in the same scope (first defined at array.sp:2)",
             ),
             (
                 "R1 p 0 10\n.ic v(missing)=1",

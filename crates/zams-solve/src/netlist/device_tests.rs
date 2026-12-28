@@ -7,6 +7,190 @@ use crate::{
 const VT: f64 = 1.380649e-23 / 1.602176634e-19 * 300.15;
 
 #[test]
+fn both_readers_accept_front_end_and_compatibility_options() -> Result<()> {
+    // Include the CLI's configured options, bare flag and advisory names,
+    // then the solver's bypass setting and inert SPICE compatibility options.
+    let options = "wnflag=1 res2dw=0 post=2 accurate probe ingold=1 plotwinsize=0 maxord=2 \
+        savecurrents=on temp=27 tnom=25 scale=1 reltol=1e-4 epsmin=1e-28 inilim=0 \
+        abstol=1p vntol=1u gmin=1p rshunt=1e12 cshunt=0 defw=1u itl1=100 method=trap \
+        errpreset=moderate trtol=7 chgtol=1e-14 switch=branch trannoise_fmax=1meg \
+        trannoise_seed=1 trannoise_scale=1 trannoise_flicker=0 trannoise_ticer=off \
+        parhier=local savecurrent klu parser warn acct noacct list node opts nopage \
+        sparse itl4=10 numdgt=6 pivtol=1e-13 gminsteps=10 interp v_bypass=1e-6 \
+        itl2=50 itl3=4 itl5=5000 itl6=10 pivrel=1e-3 srcsteps=10 nomod noinit noopiter";
+    let text = format!("* options\n.options {options}\nV1 in 0 1\nR1 in 0 1k");
+    parse_netlist(&text)?;
+    let deck = crate::parse_spice_str(&format!("{text}\n.tran 1n 2n"), None)?;
+    for field in options.split_whitespace() {
+        let name = field.split('=').next().unwrap();
+        assert!(deck.options.contains_key(name), "missing {name}");
+    }
+    deck.transient_config()?;
+    deck.builtin_builder()?.build()?;
+    Ok(())
+}
+
+#[test]
+fn both_readers_locate_unknown_options_and_duplicate_declarations() {
+    for (cards, message) in [
+        (
+            "V1 in 0 1\n.options post RSERIES=10",
+            "unknown .options name rseries",
+        ),
+        (
+            "V1 in 0 1\n.option RelTolX",
+            "unknown .options name reltolx",
+        ),
+        ("R1 a 0 1k\nr1 b 0 2k", "duplicate element r1"),
+        ("C.r1 a 0 1p\nc.R1 b 0 2p", "duplicate capacitor c%2er1"),
+        (
+            ".model D1 d is=1p\n.model d1 d is=2p",
+            "duplicate .model d1",
+        ),
+    ] {
+        let text = format!("* title\n{cards}");
+        for err in [
+            parse_netlist(&text).map(|_| ()).unwrap_err(),
+            crate::parse_spice_str(&text, None).unwrap_err(),
+        ] {
+            let err = err.to_string();
+            assert!(err.contains(&format!("<input>:3: {message}")), "{err}");
+            if message.starts_with("duplicate") {
+                assert!(err.contains("first defined at <input>:2"), "{err}");
+            }
+        }
+    }
+}
+
+fn divider_voltage(mut c: Circuit, workers: usize) -> Result<f64> {
+    c.set_osdi_workers(workers);
+    let bias = c.operating_point(None, None, &Backend::Auto)?;
+    Ok(bias[c.node("out").unwrap().0])
+}
+
+#[test]
+fn last_instance_multiplier_precedes_inherited_copies() -> Result<()> {
+    for (upper, copies) in [
+        ("R1 in out 1k m=2 M=3", 3.),
+        ("R1 in out 1k M={missing} tc1=0 m=2 m=3", 3.),
+        (
+            ".subckt cell a b\nR1 a b 1k M=2 m=3\n.ends\nX1 in out cell m=2",
+            6.,
+        ),
+        (
+            ".param copies=5\n.subckt cell a b copies=1\nR1 a b 1k m=2\n.ends\n\
+             X1 in out cell m={missing} copies=3 M={copies}",
+            6.,
+        ),
+        (
+            ".subckt cell a b params: m=1\nR1 a b 1k m={m}\n.ends\n\
+             X1 in out cell params: M={missing} m=2 M=3",
+            3.,
+        ),
+    ] {
+        let text = format!("* divider\nV1 in 0 1\n{upper}\nR2 out 0 3k");
+        let deck = crate::parse_spice_str(&text, None)?;
+        for c in [parse_netlist(&text)?, deck.builtin_builder()?.build()?] {
+            let out = divider_voltage(c, 1)?;
+            assert!(
+                (out - 3000. / (3000. + 1000. / copies)).abs() < 1e-14,
+                "{out}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn scoped_nominal_temperature_respects_model_and_instance_precedence() -> Result<()> {
+    for (upper, nominal) in [
+        ("R1 a b 1k tc1=.005", 60.),
+        ("R1 a b rm", 25.),
+        ("R1 a b rm\n.model rm r res=1k tc1=.005", 60.),
+        ("R1 a b 1k tc1=.005 tnom=40", 40.),
+        ("R1 a b rm\n.model rm r res=1k tc1=.005 tnom=30", 30.),
+        (
+            "R1 a b rm tnom=40\n.model rm r res=1k tc1=.005 tnom=30",
+            40.,
+        ),
+    ] {
+        for body in [
+            format!("{upper}\n.options tnom=60"),
+            format!(".option tnom=60\n{upper}"),
+        ] {
+            let text = format!(
+                "V1 in 0 1\n.model rm r res=1k tc1=.005\n.subckt high a b\n{body}\n.ends\n\
+                .subckt low a b\n.model rm r res=3k\nR1 a b rm\n.ends\n\
+                X1 in out high\nX2 out 0 low\n.options temp=27 tnom=25"
+            );
+            let t = crate::SpiceTemplate::from_stream(text.lines().map(|s| (s, None)))?;
+            let expected = 3000. / (3000. + 1000. * (1. + 0.005 * (27. - nominal)));
+            let mut reference = None;
+            for deck in [t.point(0)?, t.point_flat(0)?] {
+                for workers in [1, 4, 8] {
+                    let out = divider_voltage(deck.builtin_builder()?.build()?, workers)?;
+                    assert!((out - expected).abs() < 1e-14, "{text}: {out}");
+                    assert_eq!(*reference.get_or_insert(out.to_bits()), out.to_bits());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn scalar_capacitors_use_local_tnom_unless_overridden() -> Result<()> {
+    let c = parse_netlist(
+        ".subckt cell a\nC1 a 0 1p tc1=.005\nC2 a 0 c=1p tc1=.005 tnom=40\n\
+         .options tnom=60\n.ends\nX1 p cell\n.temp 27",
+    )?;
+    let caps = c.history_capacitors();
+    assert_eq!(caps.len(), 2);
+    for (cap, tnom) in caps.iter().zip([60., 40.]) {
+        assert_eq!(cap.2, 1e-12 * (1. + 0.005 * (27. - tnom)));
+    }
+    Ok(())
+}
+
+#[test]
+fn semiconductor_capacitors_use_local_tnom_unless_overridden() -> Result<()> {
+    let text = ".model cm c cap=1p tc1=.005\n.model fixed c cap=1p tc1=.005 tnom=30\n\
+        .subckt cell p\n.model local c cap=1p tc1=.005\n\
+        C1 p 0 cm\nC2 p 0 fixed\nC3 p 0 fixed tnom=40\nC4 p 0 local\n\
+        .options tnom=60\n.ends\nX1 out cell\nC5 out 0 cm\n.options temp=27 tnom=25";
+    let template = crate::SpiceTemplate::from_stream(text.lines().map(|s| (s, None)))?;
+    for deck in [template.point(0)?, template.point_flat(0)?] {
+        let c = deck.builtin_builder()?.build()?;
+        let caps = c.history_capacitors();
+        assert_eq!(caps.len(), 5);
+        for (cap, tnom) in caps.iter().zip([25., 30., 40., 60., 25.]) {
+            assert_eq!(cap.2, 1e-12 * (1. + 0.005 * (27. - tnom)));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn diode_defaults_follow_the_instance_or_the_named_models_declaration() -> Result<()> {
+    let bias = |body: &str| {
+        let text = format!("* diode\nV1 in 0 1\nR1 in out 1k\n{body}");
+        let deck = crate::parse_spice_str(&text, None)?;
+        divider_voltage(deck.builtin_builder()?.build()?, 1)
+    };
+    let local = |model: &str| {
+        bias(&format!(
+            ".model dm d\n.subckt cell p\nD1 p 0 {model}\n.options tnom=60\n.ends\nX1 out cell"
+        ))
+    };
+    let inline = bias("D1 out 0\n.options tnom=60")?;
+    let global = bias(".model dm d\nD1 out 0 dm")?;
+    assert!((inline - global).abs() > 0.01);
+    assert_eq!(local("")?.to_bits(), inline.to_bits());
+    assert_eq!(local("dm")?.to_bits(), global.to_bits());
+    Ok(())
+}
+
+#[test]
 fn trap_retries_failed_ringing_probe_on_monostable() -> Result<()> {
     let deck = crate::parse_spice_str(
         "two-transistor monostable

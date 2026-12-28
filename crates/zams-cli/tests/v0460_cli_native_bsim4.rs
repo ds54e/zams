@@ -102,6 +102,45 @@ fn erc(b: &Bench, extra: &[&str], exit: i32) -> json::Json {
 }
 
 #[test]
+fn bsim4_validates_versions_and_reports_equation_fallback() {
+    let b = Bench::new();
+    for version in [
+        "99",
+        "3.9",
+        "5.0",
+        "4.0",
+        "4.5",
+        "4.6.5",
+        "4.7",
+        "4.8",
+        "\"4.8.3\"",
+    ] {
+        b.deck(&format!(
+            "V1 out 0 1\nM1 out out 0 0 nm w=1u l=200n\n.model nm nmos level=54 version={version}"
+        ));
+        let output = isolated(&b, &["op", "case.sp"]).output().unwrap();
+        let err = String::from_utf8_lossy(&output.stderr);
+        if matches!(version, "99" | "3.9" | "5.0") {
+            assert_eq!(output.status.code(), Some(3), "{output:?}");
+            assert!(err.contains("BSIM4 version="), "{err}");
+        } else {
+            assert!(output.status.success(), "{version}: {output:?}");
+            assert_eq!(
+                err.contains("4.8.3 equations"),
+                !version.contains("4.8"),
+                "{version}: {err}"
+            );
+            if !version.contains("4.8") {
+                assert!(
+                    err.contains(&format!("warning: BSIM4 version={version}")),
+                    "{err}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn cold_home_bsim4_inverter_passes_all_erc_rules() {
     let b = Bench::new();
     // Cover the default 1 ns duration window after switching.

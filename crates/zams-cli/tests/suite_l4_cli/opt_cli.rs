@@ -83,6 +83,119 @@ D1 out 0 junction
 .end
 ";
 
+// These study commands build solver templates directly. Use one deck so
+// their input diagnostics and nominal operating points can be compared.
+#[test]
+fn study_commands_agree_on_spice_validation_and_divider_voltage() {
+    let commands = [
+        "opt case.sp --param drive=0.5:2 --objective v(out) --budget 16",
+        "yield case.sp --vary drive=0.05 --node out --lower 0.62 --samples 512 --target-sigma 0.5",
+        "fork zoom case.sp --from 1n --to 4n --step 1n --probe v(out)",
+        "delta case.sp case.sp",
+    ];
+    let divider = |upper: &str| {
+        Case::new(&format!(
+            "* divider\n.param drive=1\nV1 in 0 {{drive}}\n{upper}\n\
+             R2 out 0 3k\n.tran 1n 8n\n.end\n"
+        ))
+    };
+    for (upper, message) in [
+        (
+            ".options rseries=10\nR1 in out 1k",
+            "unknown .options name rseries",
+        ),
+        ("R1 in out 1k\nr1 in out 2k", "duplicate element r1"),
+        (
+            ".model dm d is=1p\n.model DM d is=2p\nR1 in out 1k",
+            "duplicate .model dm",
+        ),
+    ] {
+        let b = divider(upper);
+        for cmd in commands {
+            let args = format!("{cmd} --json");
+            let report = b.run(&args.split_whitespace().collect::<Vec<_>>(), 3);
+            assert!(
+                report.contains(message) && report.contains(":4"),
+                "{cmd}: {report}"
+            );
+            if message.starts_with("duplicate") {
+                assert!(
+                    report.contains("first defined at") && report.contains(":5:"),
+                    "{cmd}: {report}"
+                );
+            }
+            assert!(parse(&report)["runs"].array().is_empty());
+        }
+    }
+    for (upper, expected) in [
+        ("R1 in out 1k m=2 M=3", 0.9),
+        (
+            ".options ITL2=50 itl3=4 itl5=5000 itl6=10 pivrel=1e-3 srcsteps=10 nomod noinit noopiter\n\
+             .subckt cell a b\nR1 a b 1k\n.ends\nX1 in out cell m=2 M=3",
+            0.9,
+        ),
+        (
+            ".subckt cell a b\nR1 a b 1k tc1=.005\n.option tnom=60\n.ends\nX1 in out cell",
+            3000. / 3835.,
+        ),
+    ] {
+        let b = divider(upper);
+        for cmd in commands {
+            let run = |n| {
+                let args = format!("{cmd} --threads {n} --json");
+                b.run(&args.split_whitespace().collect::<Vec<_>>(), 0)
+            };
+            let serial = run(1);
+            assert_eq!(serial, run(4), "{cmd}");
+            assert_eq!(serial, run(8), "{cmd}");
+            let doc = parse(&serial);
+            let summary = &doc["summary"];
+            let value = match doc["command"].string() {
+                "opt" => summary["initial_objective"].number(),
+                "yield" => summary["nominal_value"].number(),
+                "fork" => doc["runs"].array()[0]["final_v"].number(),
+                "delta" => summary["endpoints"]["v(out)"].number(),
+                _ => unreachable!(),
+            };
+            assert!((value - expected).abs() < 1e-14, "{cmd}: {serial}");
+        }
+    }
+}
+
+#[test]
+fn spectre_options_accept_report_controls_and_reject_unknown_names() {
+    let circuit = "simulator lang=spectre\n\
+        simOpts options digits=8 cols=80 maxwarns=5 reltol=1e-4\n\
+        V1 (in 0) vsource dc=1\nR1 (in out) resistor r=1k\nR2 (out 0) resistor r=3k";
+    let args = ["op", "case.sp", "--json"];
+    let doc = parse(&Case::new(circuit).run(&args, 0));
+    assert_eq!(
+        doc["runs"].array()[0]["table"]["rows"].array()[0].at(1),
+        0.75
+    );
+
+    let invalid = circuit.replace("cols=80", "cols=80 rseries=10");
+    let report = Case::new(&invalid).run(&args, 3);
+    assert!(
+        report.contains("rseries") && report.contains(":2:"),
+        "{report}"
+    );
+    assert!(parse(&report)["runs"].array().is_empty());
+}
+
+#[test]
+fn mixed_language_operating_point_uses_subcircuit_tnom() {
+    let b = Case::new(
+        "simulator lang=spectre\nsimulator lang=spice\n\
+         V1 in 0 1\n.subckt cell a b\nR1 a b 1k tc1=.005\n.options tnom=60\n.ends\n\
+         X1 in out cell\nR2 out 0 3k\n.end\n",
+    );
+    let doc = parse(&b.run(&["op", "case.sp", "--json"], 0));
+    let table = &doc["runs"].array()[0]["table"];
+    assert_eq!(table["columns"].array()[1]["name"].string(), "v(out)");
+    assert!((table["rows"].array()[0].at(1) - 3000. / 3835.).abs() < 1e-14);
+}
+
 #[test]
 fn nonlinear_diode_sizing_replays_in_dc() {
     let b = Case::new(DIVIDER);

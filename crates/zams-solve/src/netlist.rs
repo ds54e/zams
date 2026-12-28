@@ -26,7 +26,7 @@ use crate::{
     DiodeModel, Node, Result, Source, SourceLine, Switch, GROUND,
 };
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub use crate::expr::scale_decimal;
 use crate::expr::{number, stamp_number};
@@ -520,15 +520,21 @@ fn passive_factor<const N: usize>(
     model: Option<&ModelCard>,
     temp: f64,
     tnom: f64,
-) -> f64 {
+) -> Result<f64> {
     let tc = |key| {
         v.get(key)
             .copied()
             .or_else(|| model?.value(key))
             .unwrap_or(0.)
     };
-    let dt = temp - model.map_or(tnom, |card| card.get("tnom", tnom));
-    1. + dt * (tc("tc1") + dt * tc("tc2"))
+    let nominal = v
+        .get("tnom")
+        .copied()
+        .or_else(|| model?.value("tnom"))
+        .unwrap_or(tnom);
+    check_temperature(nominal, "nominal temperature")?;
+    let dt = temp - nominal;
+    Ok(1. + dt * (tc("tc1") + dt * tc("tc2")))
 }
 
 // Preserve the local temperature through lowering, even for a zero TC.
@@ -543,7 +549,7 @@ fn scalar_passive<const N: usize>(
     let key = v.keys[0];
     let temp = v.get("temp").copied().unwrap_or(ambient) + v.get("dtemp").copied().unwrap_or(0.);
     check_temperature(temp, "instance temperature")?;
-    let factor = passive_factor(v, model, temp, tnom);
+    let factor = passive_factor(v, model, temp, tnom)?;
     let m = v.get("m").copied().unwrap_or(1.);
     let scale = v.get("scale").copied().unwrap_or(1.);
     crate::device::positive_parameter(key, "temperature factor", factor)?;
@@ -561,6 +567,7 @@ fn stamp_resistor<'a>(
     args: &[&str],
     lookup: impl Fn(&str) -> Option<&'a ModelCard>,
     scale: f64,
+    instance_tnom: f64,
 ) -> Result<()> {
     let (pos, fields) = args.split_at(args.len() % 2);
     let model = pos.first().and_then(|name| lookup(name));
@@ -569,7 +576,9 @@ fn stamp_resistor<'a>(
     }
     let v = instance_values(
         fields,
-        &["r", "m", "tc1", "tc2", "temp", "dtemp", "scale", "l", "w"],
+        &[
+            "r", "m", "tc1", "tc2", "temp", "dtemp", "scale", "l", "w", "tnom",
+        ],
     )?;
     let dimensions = model.zip(v.get("l")).map(|(card, length)| {
         let sides = if builder.resistor_offsets_per_side {
@@ -608,13 +617,15 @@ fn stamp_resistor<'a>(
         }
         _ => return Err(error("missing resistance")),
     };
-    let (r, kelvin, derivative) = scalar_passive(
-        &v,
-        nominal,
-        model,
-        builder.temp_c.unwrap_or(27.),
-        builder.tnom.unwrap_or(27.),
-    )?;
+    // Local model defaults are already bound to the card at declaration.
+    // Only a resistor without a model takes TNOM from the instance scope.
+    let tnom = if model.is_some() {
+        builder.tnom.unwrap_or(27.)
+    } else {
+        instance_tnom
+    };
+    let (r, kelvin, derivative) =
+        scalar_passive(&v, nominal, model, builder.temp_c.unwrap_or(27.), tnom)?;
     builder.resistor_at(nodes.0, nodes.1, r, kelvin);
     if let Some(card) = model {
         let (length, width) = dimensions.unwrap_or((1., 1.));
@@ -631,6 +642,23 @@ fn stamp_resistor<'a>(
     Ok(())
 }
 
+fn scalar_cap(
+    pos: &[&str],
+    fields: &[&str],
+    temp: f64,
+    tnom: f64,
+    eval: impl Fn(&str) -> Result<f64>,
+) -> Result<f64> {
+    let v = instance_values(fields, &["c", "tc1", "tc2", "dtemp", "m", "tnom"])?;
+    let nominal = match (pos, v.get("c")) {
+        ([], Some(&c)) => c,
+        ([c], None) => stamp_number(c).or_else(|_| eval(c))?,
+        ([_, _, ..], None) => eval(&pos.join(" "))?,
+        _ => return Err(error("expected one c value")),
+    };
+    Ok(scalar_passive(&v, nominal, None, temp, tnom)?.0)
+}
+
 fn semiconductor_cap(
     card: &ModelCard,
     args: &[&str],
@@ -644,7 +672,7 @@ fn semiconductor_cap(
     let v = instance_values(
         args,
         &[
-            "l", "w", "m", "scale", "tc1", "tc2", "ic", "dtemp", "c", "cap",
+            "l", "w", "m", "scale", "tc1", "tc2", "ic", "dtemp", "c", "cap", "tnom",
         ],
     )?;
     let get = |k, d| v.get(k).copied().unwrap_or(d);
@@ -660,7 +688,7 @@ fn semiconductor_cap(
     let l = length * scale - card.get("short", 0.);
     let default_width = card.get("defw", 10e-6);
     let w = v.get("w").map_or(default_width, |w| w * scale) - card.get("narrow", 0.);
-    let factor = passive_factor(&v, Some(card), instance_temperature(&v, temp)?, tnom);
+    let factor = passive_factor(&v, Some(card), instance_temperature(&v, temp)?, tnom)?;
     let cj = card.get("cj", 0.);
     let cjsw = card.get("cjsw", 0.);
     let m = get("m", 1.);
@@ -1082,6 +1110,78 @@ impl SpiceCounts {
     }
 }
 
+// The template reader also serves clients that consume output, noise and
+// compatibility options themselves. Check names before binding their values.
+#[derive(Default)]
+struct UnknownOptions(BTreeMap<String, Option<SourceLine>>);
+
+impl UnknownOptions {
+    fn record(&mut self, name: &str, origin: Option<&SourceLine>) {
+        match name {
+            "temp" | "tnom" | "scale" | "wnflag" | "res2dw" | "defw" | "parhier" | "switch"
+            | "reltol" | "abstol" | "vntol" | "epsmin" | "inilim" | "gmin" | "rshunt"
+            | "cshunt" | "itl1" | "method" | "maxord" | "errpreset" | "trtol" | "chgtol"
+            | "v_bypass" | "accurate" | "post" | "probe" | "ingold" | "plotwinsize"
+            | "savecurrent" | "savecurrents" | "trannoise_fmax" | "trannoise_seed"
+            | "trannoise_scale" | "trannoise_flicker" | "trannoise_ticer" | "klu" | "parser"
+            | "warn" | "acct" | "noacct" | "list" | "node" | "opts" | "nopage" | "sparse"
+            | "itl2" | "itl3" | "itl4" | "itl5" | "itl6" | "numdgt" | "pivtol" | "pivrel"
+            | "gminsteps" | "srcsteps" | "interp" | "nomod" | "noinit" | "noopiter" => {}
+            _ => {
+                self.0.insert(name.into(), origin.cloned());
+            }
+        }
+    }
+
+    fn check(self) -> Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let mut diagnostics = String::from("invalid SPICE options");
+        for (name, origin) in self.0 {
+            let message = match name.as_str() {
+                "rseries" => "unknown .options name rseries. Place an explicit resistor in series with each inductor".into(),
+                _ if name.starts_with("trannoise_") => format!("unsupported transient noise option {name}"),
+                _ => format!("unknown .options name {name}, remove it or use a supported solver option"),
+            };
+            diagnostics.push('\n');
+            diagnostics.push_str(&located(origin.as_ref(), error(message)).to_string());
+        }
+        Err(error(diagnostics))
+    }
+}
+
+fn duplicate_name(
+    kind: &str,
+    name: &str,
+    first: Option<&SourceLine>,
+    second: Option<&SourceLine>,
+) -> crate::api::AmsError {
+    let mut message = format!("duplicate {kind} {name} in the same scope");
+    if let Some(first) = first {
+        message.push_str(&format!(" (first defined at {first})"));
+    }
+    located(second, error(message))
+}
+
+fn duplicate_element(
+    name: &str,
+    first: Option<&SourceLine>,
+    second: Option<&SourceLine>,
+) -> crate::api::AmsError {
+    // Expanded names escape literal dots. Keep the full path in the message
+    // and the established "duplicate element" wording for top-level resistors.
+    let leaf = name.rsplit_once('.').map_or(name, |(_, leaf)| leaf);
+    let kind = match leaf.as_bytes().first() {
+        Some(b'r') if leaf != name => "resistor",
+        Some(b'c') => "capacitor",
+        Some(b'w') => "W instance",
+        Some(b'x') => "subcircuit instance",
+        _ => "element",
+    };
+    duplicate_name(kind, name, first, second)
+}
+
 fn apply_solver_options(
     builder: &mut CircuitBuilder,
     options: &BTreeMap<String, String>,
@@ -1214,7 +1314,7 @@ fn flat_mos(input: &str) -> Option<CircuitBuilder> {
         return None;
     }
     let template = SpiceTemplate::from_stream(header.into_iter()).ok()?;
-    let deck = hierarchy::single_point(template, &[]).ok()?;
+    let deck = hierarchy::single_point(template, &[], None).ok()?;
     // Exclude bins, escaped keys and names that could shadow a literal.
     for (name, model) in &deck.models {
         if !model.is_mos1()
@@ -1230,13 +1330,14 @@ fn flat_mos(input: &str) -> Option<CircuitBuilder> {
     let mut last = ("", GROUND);
     let mut args = Vec::with_capacity(8);
     let mut literals = [Literal::default(), Literal::default()];
+    let mut names = std::collections::HashSet::with_capacity(body.len());
     for (line, s) in body {
         loc.line = line;
         let mut words = s.split_whitespace();
         let name = words.next()?;
         let mos = name.starts_with('m');
         let mut pins = [GROUND; 4];
-        if name.contains(['.', '%']) {
+        if name.contains(['.', '%']) || !names.insert(name) {
             return None;
         }
         for pin in &mut pins[..if mos { 4 } else { 2 }] {
@@ -1373,6 +1474,11 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     let mut params = expr::Definitions::new();
     let mut origins = BTreeMap::new();
     let mut options = BTreeMap::new();
+    let mut unknown = UnknownOptions::default();
+    let location = |i| SourceLine {
+        file: file.clone(),
+        line: i + 1,
+    };
     let mut temperature = None;
     let mut counts = SpiceCounts::default();
     for (line, (s, _)) in lines.iter().enumerate() {
@@ -1391,10 +1497,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         }
         counts.record(char::from(cmd.as_bytes()[0]));
         if matches!(cmd, ".param" | ".params") {
-            let location = SourceLine {
-                file: file.clone(),
-                line: line + 1,
-            };
+            let location = location(line);
             for (name, rhs) in hierarchy::parameter_card(&s[cmd.len()..])
                 .map_err(|e| located(Some(&location), e))?
             {
@@ -1408,18 +1511,22 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             }
         }
         if matches!(cmd, ".option" | ".options") {
-            let fields = hierarchy::fields(s)?;
+            let location = location(line);
+            let at = |e| located(Some(&location), e);
+            let fields = hierarchy::fields(s).map_err(at)?;
             let mut rest = &fields[1..];
-            while let Some((key, value)) = hierarchy::next_option(&mut rest)? {
+            while let Some((key, value)) = hierarchy::next_option(&mut rest).map_err(at)? {
+                unknown.record(&key, Some(&location));
                 if let Some(value) = value {
                     options.insert(key, value);
                 }
             }
         }
         if cmd == ".model" {
-            model_lines.push(s);
+            model_lines.push((line, s));
         }
     }
+    unknown.check()?;
     if let Some(t) = temperature {
         options.insert("temp".into(), t);
     }
@@ -1428,13 +1535,19 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     let empty = expr::ScopedValues::default();
     let bindings = expr::resolve(&empty, &params, &expr::Definitions::new(), &origins)?;
     let eval = |s: &str| expr::value(s, &bindings);
-    for s in model_lines {
+    let mut model_origins = HashMap::new();
+    for (line, s) in model_lines {
         let fields = hierarchy::fields(s)?;
         let [_, model, kind, rest @ ..] = fields.as_slice() else {
             return Err(error("malformed .model"));
         };
-        if models.contains_key(model) {
-            continue;
+        if let Some(first) = model_origins.insert(*model, line) {
+            return Err(duplicate_name(
+                ".model",
+                model,
+                Some(&location(first)),
+                Some(&location(line)),
+            ));
         }
         let mut card = ModelCard {
             model_type: (*kind).into(),
@@ -1494,10 +1607,8 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     let mut resistance = Literal::default();
     let mut capacitance = Literal::default();
     let mut last = ("", GROUND);
-    let mut location = SourceLine {
-        file: file.clone(),
-        line: 0,
-    };
+    let mut names = HashMap::with_capacity(counts.elements);
+    let mut location = location(0);
     for (line, (s, grouped_card)) in lines.iter().enumerate() {
         if s.is_empty() {
             continue;
@@ -1508,7 +1619,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         // exactly the same fields as split_whitespace, including Unicode.
         if *grouped_card && field_syntax(s) {
             let fields = hierarchy::fields(s)?;
-            let (pins, count) = hierarchy::ungroup_pins(&fields[1..])?;
+            let (pins, count) = hierarchy::instance_fields(s.as_bytes()[0], &fields[1..])?;
             grouped = count;
             words.push(fields[0]);
             words.extend_from_slice(&pins);
@@ -1528,6 +1639,20 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         }
         if w[0] == ".end" {
             break;
+        }
+        location.line = line + 1;
+        if !w[0].starts_with('.') {
+            if let Some(first) = names.insert(w[0], location.line) {
+                let first = SourceLine {
+                    file: file.clone(),
+                    line: first,
+                };
+                return Err(duplicate_element(
+                    &escape_spice_name(w[0]),
+                    Some(&first),
+                    Some(&location),
+                ));
+            }
         }
         // A model name can also be a real terminal. Let the hierarchy
         // reader check all connections only for this ambiguous short form.
@@ -1568,7 +1693,6 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             if w.len() < 3 {
                 return Err(error("missing terminals"));
             }
-            location.line = line + 1;
             let p = terminal(&mut b, w[1], &location, &mut last);
             let n = terminal(&mut b, w[2], &location, &mut last);
             let args = &w[3..];
@@ -1622,6 +1746,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                         &args,
                         |key| models.get(key),
                         geometry_scale,
+                        tnom,
                     );
                 }
                 (b'd', [model, rest @ ..])
@@ -1681,14 +1806,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                             return Ok(());
                         }
                     } else {
-                        let v = instance_values(&fields, &["c", "tc1", "tc2", "dtemp", "m"])?;
-                        let nominal = match (pos, v.get("c")) {
-                            ([], Some(&c)) => c,
-                            ([c], None) => stamp_number(c).or_else(|_| eval(c))?,
-                            ([_, _, ..], None) => eval(&pos.join(" "))?,
-                            _ => return Err(error("expected one c value")),
-                        };
-                        let (value, _, _) = scalar_passive(&v, nominal, None, temp, tnom)?;
+                        let value = scalar_cap(pos, &fields, temp, tnom, eval)?;
                         if !b.stamp_capacitor(p, n, value) {
                             return Ok(());
                         }
@@ -2224,6 +2342,8 @@ pub struct SpiceDeck {
     pub option_origins: BTreeMap<String, SourceLine>,
     // Local simulator TNOM in Celsius, keyed by qualified OSDI model name.
     osdi_tnom: BTreeMap<String, f64>,
+    // Effective lexical defaults for elements, indexed by escaped instance path.
+    scope_tnom: BTreeMap<String, f64>,
     pub libraries: Vec<PathBuf>,
     pub tran: Option<(f64, f64)>,
     /// Earliest requested transient output time, in seconds.
@@ -2324,7 +2444,7 @@ pub fn parse_spice_lines(lines: Vec<SpiceLine>) -> Result<SpiceDeck> {
 /// Bind extraction ports as literal root terminals even when their spelling
 /// coincides with a subcircuit path. Port names are ASCII case folded.
 pub fn parse_spice_lines_with_ports(lines: Vec<SpiceLine>, ports: &[String]) -> Result<SpiceDeck> {
-    hierarchy::single_point(SpiceTemplate::from_lines(lines)?, ports)
+    hierarchy::single_point(SpiceTemplate::from_lines(lines)?, ports, None)
 }
 
 fn pairs<'a>(tokens: &'a [&'a str]) -> Result<impl Iterator<Item = (&'a str, &'a str)>> {
@@ -2607,6 +2727,7 @@ impl SpiceDeck {
             && self.models == other.models
             && self.model_bin_bounds == other.model_bin_bounds
             && self.osdi_tnom == other.osdi_tnom
+            && self.scope_tnom == other.scope_tnom
             && self.libraries == other.libraries
             && self.tran == other.tran
             && self.tran_start == other.tran_start
@@ -2655,6 +2776,9 @@ impl SpiceDeck {
             elements: vec![element.clone()],
             ..Self::default()
         };
+        if let Some((scope, &tnom)) = self.scope_temperature(&element.name) {
+            local.scope_tnom.insert(scope.clone(), tnom);
+        }
         if let Some((name, model)) = element
             .args
             .first()
@@ -2939,6 +3063,17 @@ impl SpiceDeck {
     }
     fn option(&self, k: &str, default: f64) -> Result<f64> {
         self.options.get(k).map_or(Ok(default), |v| number(v))
+    }
+
+    fn scope_temperature(&self, name: &str) -> Option<(&String, &f64)> {
+        if self.scope_tnom.is_empty() {
+            return None;
+        }
+        self.scope_tnom.get_key_value(&name[..=name.rfind('.')?])
+    }
+
+    fn instance_tnom(&self, name: &str, global: f64) -> f64 {
+        self.scope_temperature(name).map_or(global, |(_, &v)| v)
     }
 
     /// Evaluate a flattened JFET at its intrinsic D/G/S voltages, using the
@@ -3326,6 +3461,7 @@ impl SpiceDeck {
                             args,
                             |key| self.models.get(key),
                             geometry_scale,
+                            self.instance_tnom(name, tnom),
                         )
                         .map_err(|e| located(loc, e));
                     }
@@ -3347,10 +3483,16 @@ impl SpiceDeck {
                             return Ok(());
                         }
                     }
-                    ('c', [c]) => {
-                        let c = match element.literal {
-                            Some(v) => v,
-                            None => stamp_number(c)?,
+                    ('c', args) => {
+                        let c = if let [c] = args {
+                            match element.literal {
+                                Some(v) => v,
+                                None => stamp_number(c)?,
+                            }
+                        } else {
+                            let (pos, fields) = args.split_at(args.len() % 2);
+                            scalar_cap(pos, fields, temp, self.instance_tnom(name, tnom), number)
+                                .map_err(|e| located(loc, e))?
                         };
                         // The model-capacitor path already retains an index
                         // for zero effective C without stamping any storage.
@@ -3428,6 +3570,14 @@ impl SpiceDeck {
                             .map_err(|e| located(loc, e))?;
                     }
                     ('d', params) => {
+                        // Named diodes bind TNOM at the model declaration.
+                        // A bare diode takes the local default like a resistor.
+                        let nominal = if params.first().is_some_and(|k| self.models.contains_key(k))
+                        {
+                            tnom
+                        } else {
+                            self.instance_tnom(name, tnom)
+                        };
                         stamp_diode(
                             b,
                             (p, n),
@@ -3435,7 +3585,7 @@ impl SpiceDeck {
                             params,
                             element.multiplier,
                             |k| self.models.get(k),
-                            Some((temp, tnom)),
+                            Some((temp, nominal)),
                         )
                         .map_err(|e| located(loc, e))?;
                     }

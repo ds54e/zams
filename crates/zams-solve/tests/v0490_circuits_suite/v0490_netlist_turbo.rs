@@ -159,7 +159,7 @@ fn edge_cards() -> Result<()> {
         .elements()
         .is_empty());
     let c = parse_netlist(
-        "* header\r\n.control\n.end\n+ ignored\n.endc\nR1 (A,gnd) 1k\nr1\u{2002}a 0 2K $ alias\nC1 A a 1p\nC2 a GnD 2e-12\n.end\n+ ignored",
+        "* header\r\n.control\n.end\n+ ignored\n.endc\nR1 (A,gnd) 1k\nr2\u{2002}a 0 2K $ alias\nC1 A a 1p\nC2 a GnD 2e-12\n.end\n+ ignored",
     )?;
     let a = c.node("a").unwrap();
     assert_eq!(c.node("A"), Some(a));
@@ -184,6 +184,7 @@ fn edge_cards() -> Result<()> {
         "C1 0 0 -inf",
         "V1 x 0 1e999",
         "V1 x 0 1\nv1 X 0 2",
+        "R1 x 0 1k\nr1 x 0 2k",
         "R1 x 0 1k\n.ic V(X)=1 V(x)=2",
         ".model n nmos\nM1 x g 0 0 n W=1u w=2u",
         ".model n nmos\nM1 x g 0 0 n w=1e999",

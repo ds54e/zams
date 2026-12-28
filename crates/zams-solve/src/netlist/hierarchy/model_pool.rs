@@ -68,21 +68,12 @@ fn numeric(card: &ModelCard) -> impl Iterator<Item = (&str, u64)> {
 }
 
 impl ModelPool {
-    fn declaration(
-        &mut self,
-        line: &Card,
-        declared: &Declarations,
-    ) -> Result<Option<(&Declaration, &mut Scratch)>> {
+    fn declaration(&mut self, line: &Card) -> Result<(&Declaration, &mut Scratch)> {
         let declaration = match self.syntax.entry(std::ptr::from_ref(line)) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let Some(parsed) = Declaration::parse(&line.args, declared)? else {
-                    return Ok(None);
-                };
-                entry.insert(parsed)
-            }
+            Entry::Vacant(entry) => entry.insert(Declaration::parse(&line.args)?),
         };
-        Ok(Some((declaration, &mut self.scratch)))
+        Ok((declaration, &mut self.scratch))
     }
 
     fn fingerprint(card: &ModelCard, context: Context) -> u64 {
@@ -145,16 +136,11 @@ impl Input {
 }
 
 impl Declaration {
-    fn parse(args: &str, declared: &Declarations) -> Result<Option<Self>> {
+    fn parse(args: &str) -> Result<Self> {
         let w = fields(args)?;
         let [name, ty, rest @ ..] = &w[..] else {
             return Err(error("malformed .model"));
         };
-        // A child scope can shadow an inherited model. Within this scope
-        // only geometry bins support replacement.
-        if matches!(declared.get(&name.to_ascii_lowercase()), Some((_, None))) {
-            return Ok(None);
-        }
         let kind = ty.to_ascii_lowercase();
         let native = !matches!(
             kind.as_str(),
@@ -166,7 +152,7 @@ impl Declaration {
         } else {
             vec![]
         };
-        Ok(Some(Self {
+        Ok(Self {
             name: (*name).into(),
             kind,
             native,
@@ -174,7 +160,7 @@ impl Declaration {
             params: model_assignments(ty, params)
                 .map(|(k, v)| (k, Input::parse(v)))
                 .collect(),
-        }))
+        })
     }
 
     fn evaluate(
@@ -249,23 +235,26 @@ pub(super) fn declare(
         let fresh;
         let mut local = Scratch::default();
         let (declaration, scratch) = match pool.as_deref_mut() {
-            Some(pool) => match pool.declaration(line, &declarations)? {
-                Some(cached) => cached,
-                None => continue,
-            },
+            Some(pool) => pool.declaration(line)?,
             None => {
-                let Some(parsed) = Declaration::parse(&line.args, &declarations)? else {
-                    continue;
-                };
-                fresh = parsed;
+                fresh = Declaration::parse(&line.args)?;
                 (&fresh, &mut local)
             }
         };
+        let name = declaration.name.to_ascii_lowercase();
+        let qualified = scope.qualify(&name, &deck.expansion.paths);
+        if declarations.contains_key(&name) {
+            return Err(crate::netlist::duplicate_name(
+                ".model",
+                &name,
+                deck.model_origins.get(&qualified),
+                line.source.as_ref(),
+            ));
+        }
         let mut tainted = local_tnom.is_some_and(|(_, tainted)| tainted);
         let (card, bounds) = declaration
             .evaluate(scope, tnom, &mut tainted, scratch)
             .map_err(|e| located(line.source.as_ref(), e))?;
-        let qualified = scope.qualify(&declaration.name, &deck.expansion.paths);
         if let Some(tnom) = tnom.filter(|_| declaration.native && !card.is_mos1()) {
             // A native descriptor need not expose TNOM as a model parameter.
             deck.osdi_tnom.insert(qualified.clone(), tnom);
@@ -278,11 +267,8 @@ pub(super) fn declare(
         if let Some(bounds) = bounds {
             deck.model_bin_bounds
                 .insert(qualified.clone(), bounds.as_array());
-        } else if bins::base_name(&declaration.name).is_some() {
-            // A later ordinary dotted declaration can replace an earlier bin.
-            deck.model_bin_bounds.remove(&qualified);
         }
-        declarations.insert(declaration.name.to_ascii_lowercase(), (binding, bin));
+        declarations.insert(name, (binding, bin));
         if let Some(origin) = &line.source {
             deck.model_origins.insert(qualified.clone(), origin.clone());
         }

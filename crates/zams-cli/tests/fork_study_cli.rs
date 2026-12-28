@@ -474,6 +474,29 @@ fn fork_help_aliases_and_observation_only_window() {
 }
 
 #[test]
+fn data_sweep_is_not_a_single_transient_deck_point() {
+    let c = Case::new();
+    let deck = RC.replace(
+        ".tran 100p 10n",
+        ".tran 100p 10n sweep data=loads\n.data loads r\n2k\n3k\n.enddata",
+    );
+    fs::write(c.0.join("sweep.sp"), deck).unwrap();
+    for mode in [
+        "campaign sweep.sp --at 2n --branch r=1k",
+        "tree sweep.sp --at 1n --branch out=0,0 --at 2n --branch out=0,0",
+        "zoom sweep.sp --from 1n --to 4n --step 1n --probe v(out)",
+    ] {
+        let args = format!("fork {mode} --json");
+        let report = c.call(&args.split_whitespace().collect::<Vec<_>>(), 3);
+        assert!(
+            report.contains("fork requires a single transient deck point"),
+            "{report}"
+        );
+        assert!(json::parse(&report)["runs"].array().is_empty());
+    }
+}
+
+#[test]
 fn bad_times_branches_decks_and_zoom_inputs_fail_before_results() {
     let c = Case::new();
     let reject = |args: &[&str], code| {

@@ -213,6 +213,79 @@ fn exercise_solver(client: &mut Client) {
 }
 
 #[test]
+fn rpc_validates_decks_and_settles_switches_at_single_point_bias() {
+    let run = |threads: &str| {
+        let mut child = rpc()
+            .args(["--stdio", "--threads", threads])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut client = Client {
+            input: child.stdin.take().unwrap(),
+            output: BufReader::new(child.stdout.take().unwrap()),
+            transcript: String::new(),
+        };
+        client.call(1, "session.open", "");
+        for (invalid, message) in [
+            (".options rseries=10", "unknown .options name rseries"),
+            ("R1 a 0 1k\nr1 a 0 2k", "duplicate element r1"),
+            (".model d1 d\n.model D1 d", "duplicate .model d1"),
+        ] {
+            let deck = zams_cli::quote_json(&format!("* title\n\nV1 a 0 1\n{invalid}"));
+            let reply = client.exchange(&format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"session.load_deck","params":{{"session":1,"deck":{deck}}}}}"#
+            ));
+            assert_eq!(reply["error"]["code"].number(), -32003.);
+            let detail = reply["error"]["data"].string();
+            assert!(
+                detail.contains(message) && detail.contains("<rpc>:4"),
+                "{detail}"
+            );
+            if message.starts_with("duplicate") {
+                assert!(detail.contains("<rpc>:5:"), "{detail}");
+            }
+        }
+        for (upper, output, current) in [
+            (
+                "S1 in out in 0 sw\n.model sw SW(ron=100 roff=1meg vt=.5 vh=.1)",
+                0.75,
+                -0.0025,
+            ),
+            ("R1 in out 100 m=2 M=3", 0.9, -0.003),
+            (
+                ".subckt cell a b\n.option tnom=60\nR1 a b 100 tc1=.005\n.ends\nX1 in out cell",
+                300. / 383.5,
+                -1. / 383.5,
+            ),
+        ] {
+            let deck = zams_cli::quote_json(&format!("* bias\nV1 in 0 1\n{upper}\nR2 out 0 300"));
+            client.call(
+                3,
+                "session.load_deck",
+                &format!(r#""session":1,"deck":{deck}"#),
+            );
+            for analysis in ["op", "dc"] {
+                let result = client.call(
+                    4,
+                    "sim.run",
+                    &format!(r#""session":1,"analysis":"{analysis}""#),
+                );
+                assert_eq!(result["analysis"].string(), analysis);
+                near(result["waveforms"]["v(out)"].at(0), output, 1e-14);
+                near(result["waveforms"]["i(v1)"].at(0), current, 1e-16);
+            }
+        }
+        drop(client.input);
+        assert!(child.wait().unwrap().success());
+        client.transcript
+    };
+    let serial = run("1");
+    assert_eq!(serial, run("4"));
+    assert_eq!(serial, run("8"));
+}
+
+#[test]
 fn nonlinear_session_over_live_pipes() {
     conversation(&[], false);
 }

@@ -14,16 +14,16 @@ fn close(actual: f64, expected: f64, relative: f64) {
 
 #[test]
 fn first_model_and_first_parameter_determine_diode_bias() -> Result<()> {
+    let circuit = "* first model\nV1 in 0 1\nR1 in a 1k\nD1 a 0 dd";
+    let duplicate = format!("{circuit}\n.model dd d(is=1e-14)\n.MODEL DD D(IS=1e-12)");
     for build in [parse_netlist as fn(&str) -> Result<Circuit>, spice] {
+        let err = build(&duplicate).unwrap_err().to_string();
+        assert!(err.contains("<input>:6: duplicate .model dd"), "{err}");
+        assert!(err.contains("first defined at <input>:5"), "{err}");
+
         let mut reference = None;
-        for cards in [
-            ".model dd d(is=1e-14)",
-            ".model dd d(is=1e-14)\n.MODEL DD D(IS=1e-12)",
-            ".model dd d(is=1e-14 IS=1e-12)",
-        ] {
-            let c = build(&format!(
-                "* first model\nV1 in 0 1\nR1 in a 1k\nD1 a 0 dd\n{cards}"
-            ))?;
+        for params in ["is=1e-14", "is=1e-14 IS=1e-12"] {
+            let c = build(&format!("{circuit}\n.model dd d({params})"))?;
             for workers in [1, 20] {
                 c.set_osdi_workers(workers);
                 let a = c.dc(0., &Backend::Auto)?[c.node("a").unwrap().0];
@@ -37,13 +37,11 @@ fn first_model_and_first_parameter_determine_diode_bias() -> Result<()> {
 
 #[test]
 fn first_local_model_shadows_parent_in_each_instance() -> Result<()> {
-    let c = spice(
-        "* scoped models
+    let deck = "* scoped models
         .model dd d(is=1e-12)
         .subckt cell a
         D1 a 0 dd
         .model DD d(is=1e-14)
-        .model dd d(is=1e-12)
         .ends
         V1 in 0 1
         R1 in a 1k
@@ -51,8 +49,13 @@ fn first_local_model_shadows_parent_in_each_instance() -> Result<()> {
         R3 in c 1k
         X1 a cell
         X2 b cell
-        Dtop c 0 dd",
-    )?;
+        Dtop c 0 dd";
+    let duplicate = deck.replace(".ends", ".model dd d(is=1e-12)\n.ends");
+    let err = parse_spice_str(&duplicate, None).unwrap_err().to_string();
+    assert!(err.contains("<input>:6: duplicate .model dd"), "{err}");
+    assert!(err.contains("first defined at <input>:5"), "{err}");
+
+    let c = spice(deck)?;
     let solve = |workers| -> Result<_> {
         c.set_osdi_workers(workers);
         let x = c.dc(0., &Backend::Auto)?;

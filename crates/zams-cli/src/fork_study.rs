@@ -185,7 +185,7 @@ impl Deck {
             writeln!(text, "{}", l.text).unwrap();
             (&l.text, l.source.clone())
         }))?;
-        if template.grid().point_count() != 1 {
+        if cards.rows.is_some() || template.grid().point_count() != 1 {
             return Err("fork requires a single transient deck point".into());
         }
         let nominal = template.point(0)?;

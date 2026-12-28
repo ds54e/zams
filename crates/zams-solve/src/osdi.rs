@@ -65,6 +65,60 @@ pub(crate) enum Bsim {
     Bsim4,
 }
 
+fn version<T>(inputs: &[(String, T)]) -> Option<&T> {
+    inputs
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case("version"))
+        .map(|(_, v)| v)
+}
+
+// Numeric BSIM releases concatenate minor and patch digits (4.6.5 -> 4.65).
+// Keep dotted releases intact and pass the original inputs to loaded descriptors.
+fn check_bsim4_version(
+    params: &[(String, f64)],
+    strings: &[(String, String)],
+    libraries: &Libraries,
+) -> Result<()> {
+    let numeric;
+    let release = if let Some(text) = version(strings) {
+        text.trim()
+    } else if let Some(value) = version(params) {
+        numeric = format!("{value:?}");
+        &numeric
+    } else {
+        return Ok(());
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let mut parts = release.split('.');
+    let minor = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some("4"), None, None, None) => Some(b'0'),
+        (Some("4"), Some(v), None, None) if digits(v) => Some(v.as_bytes()[0]),
+        (Some("4"), Some(v), Some(patch), None) if v.len() == 1 && digits(v) && digits(patch) => {
+            Some(v.as_bytes()[0])
+        }
+        _ => None,
+    };
+    let Some(minor @ b'0'..=b'8') = minor else {
+        return Err(error(format!(
+            "unsupported BSIM4 version={release}, expected 4.0 through 4.8.x"
+        )));
+    };
+    if minor != b'8'
+        && libraries
+            .warned_bsim4
+            .lock()
+            .unwrap()
+            .insert(release.to_owned())
+    {
+        let _ = writeln!(
+            std::io::stderr(),
+            "warning: BSIM4 version={release} evaluated with 4.8.3 equations"
+        );
+    }
+    Ok(())
+}
+
 impl Bsim {
     pub(crate) fn from_card(kind: &str, params: &[(String, f64)]) -> Option<Self> {
         match kind {
@@ -105,13 +159,6 @@ impl Bsim {
     ) -> Result<&'a str> {
         let available = |name: &str| libraries.find_model(name).is_some();
         if self == Self::Bsim3 {
-            fn version<T>(inputs: &[(String, T)]) -> Option<&T> {
-                inputs
-                    .iter()
-                    .rev()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("version"))
-                    .map(|(_, v)| v)
-            }
             // Match apply_model_inputs: strings follow numeric assignments.
             // Numeric BSIM versions encode 3.2.4 as 3.24.
             let v32 = version(strings)
@@ -126,6 +173,8 @@ impl Bsim {
             if kind == BSIM3V32 {
                 return Err(error("bsim3v32 requires BSIM3 version 3.2.x"));
             }
+        } else {
+            check_bsim4_version(params, strings, libraries)?;
         }
         if !matches!(kind, "nmos" | "pmos") && available(kind) {
             return Ok(kind);
@@ -171,6 +220,7 @@ pub(crate) fn native_error(e: zams_osdi::OsdiError) -> crate::api::AmsError {
 #[derive(Default)]
 pub(super) struct Libraries {
     native_bsim4: NativeBsim4,
+    warned_bsim4: Mutex<std::collections::BTreeSet<String>>,
     pub(super) last_instance: Option<InstanceBinding>,
     regroup: bool,
     bypass: Option<bool>,
@@ -1617,10 +1667,16 @@ impl CircuitBuilder {
             && kind != "bsim4va"
             && (loaded.is_none() || self.libraries.native_bsim4.force)
         {
-            if !strings.is_empty() {
+            // Version is routing metadata for the fixed built-in equations.
+            // All other inputs must still pass native card qualification.
+            if strings
+                .iter()
+                .any(|(key, _)| !key.eq_ignore_ascii_case("version"))
+            {
                 return Err(missing_bsim4(model));
             }
             let mut numeric = params.to_vec();
+            numeric.retain(|(key, _)| !key.eq_ignore_ascii_case("version"));
             if matches!(kind.as_str(), "nmos" | "pmos") {
                 numeric.retain(|(k, _)| !k.eq_ignore_ascii_case("type"));
                 numeric.push(("type".into(), if kind == "pmos" { -1. } else { 1. }));
@@ -12155,6 +12211,48 @@ mod tests {
             assert_eq!(select(&with_v32, model)?, "bsim3v3", "{model}");
         }
         assert!(select(&with_v32, "bsim3v32 version=3.3").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bsim4_numeric_and_string_releases_are_checked_before_provider_selection() -> Result<()> {
+        let b = CircuitBuilder::new();
+        for kind in ["nmos level=54", "pmos level=14", "bsim4", "bsim4_ecl"] {
+            for release in [
+                "4.0",
+                "4.5",
+                "4.6.5",
+                "\"4.7\"",
+                "4.8.3",
+                "4.83",
+                "3.9",
+                "5",
+                "99",
+                "\"bogus\"",
+            ] {
+                let deck = crate::parse_spice_str(
+                    &format!("BSIM4 revision\n.model nch {kind} VERSION={release}"),
+                    None,
+                )?;
+                let card = &deck.models["nch"];
+                let prepared = b.prepare_osdi_model(
+                    &card.model_type,
+                    &card.numeric,
+                    &card.strings,
+                    None,
+                    &[GROUND; 4],
+                );
+                if matches!(release, "3.9" | "5" | "99" | "\"bogus\"") {
+                    let err = prepared.err().expect("bad BSIM4 version").to_string();
+                    assert!(
+                        err.contains("BSIM4 version=") && err.contains(release.trim_matches('"')),
+                        "{err}"
+                    );
+                } else {
+                    assert!(matches!(prepared?, PreparedModel::NativeBsim4 { .. }));
+                }
+            }
+        }
         Ok(())
     }
 
