@@ -340,6 +340,8 @@ pub use hybrid::{HybridEvent, HybridInterval, HybridOrbit, ThresholdNoise};
 // Smooth forced analyses share the same implicit stage factors in both directions.
 #[path = "monodromy.rs"]
 mod shooting;
+#[cfg(test)]
+pub(crate) use shooting::ForcedOrbit as DirectForcedOrbit;
 pub(crate) use shooting::{gmres, GmresWorkspace};
 pub use shooting::{
     AutonomousShooting, NoiseReadout, NoiseSource, NoiseSpectrum, PacPoint, PhaseDiffusion,
@@ -490,6 +492,8 @@ mod tests {
             b.diode(a, GROUND, 1e-14, 0.025);
             b.add_osdi_instance("resistor", &[], &[], &[], &[a, GROUND], 25.)?;
             let sim = Simulator::new(b.build()?, fixed_grid(h, threads), vec![], true)?;
+            // Bypass the charge-centering retry on the same mesh.
+            assert!(DirectForcedOrbit::shoot(&sim, DRIVE).is_err());
             let orbit = ForcedOrbit::shoot(&sim, DRIVE)?;
             orbit.require_stable()?;
             assert!(orbit.closure_error() <= 1.);
@@ -601,6 +605,10 @@ mod tests {
             ];
             for grid in [&orbit.coarse, &orbit.refined] {
                 assert!(grid.closure_error <= 1.);
+                // Only a failed grid adds fixed breakpoints to the replay.
+                assert!(grid.tape.dense_steps().any(|(c, step)| {
+                    c.fixed_corner(step.end) && !sim.circuit.fixed_corner(step.end)
+                }));
                 let (_, end) = grid.samples().last().unwrap();
                 assert!((end[x.0] - 1.5839).abs() < 5e-4);
                 for (t, state) in grid.samples() {

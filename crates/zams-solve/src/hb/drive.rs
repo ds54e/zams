@@ -170,7 +170,12 @@ impl Circuit {
         // Leave the charge pattern, other storage and native laws intact.
         let mut centered = Vec::new();
         for &(p, n, c) in &core.laws.capacitors {
-            if p == GROUND || n == GROUND || p == n || c <= 0. || seed[p.0] == seed[n.0] {
+            if p == GROUND || n == GROUND || p == n || c <= 0. {
+                continue;
+            }
+            // Separately rounded C * V products can hide a small step even at equal bias.
+            let bias = [seed[p.0], seed[n.0]];
+            if bias == [0.; 2] {
                 continue;
             }
             if [(p, n), (n, p)].iter().all(|&(i, j)| {
@@ -184,7 +189,7 @@ impl Circuit {
                 }
                 centered.push(crate::circuit::Device(Arc::new(CenteredCap {
                     pins: [p, n],
-                    bias: [seed[p.0], seed[n.0]],
+                    bias,
                     c,
                 })));
             }
@@ -842,6 +847,103 @@ mod tests {
     use crate::CircuitBuilder;
 
     #[test]
+    fn shooting_retry_preserves_mutual_flux_rows() -> Result<()> {
+        use crate::floquet::{DirectForcedOrbit, ForcedOrbit, Shooting};
+        use crate::{AnalyticWaveform, Config, Method, Simulator};
+        let cfg = Shooting {
+            period: 1e-6,
+            max_newton: 10,
+            atol: 1e-9,
+            rtol: 1e-7,
+        };
+        let h = 1e-9;
+        let mut b = CircuitBuilder::with_mock_resistor()?;
+        let [input, s, a, vb, p, n] = ["in", "s", "a", "vb", "p", "n"].map(|name| b.node(name));
+        let sine = AnalyticWaveform::parse("sin", &[0., 0.01, 1e6], h, cfg.period)?;
+        b.voltage(input, GROUND, Source::Analytic(sine));
+        b.resistor(input, s, 50.);
+        b.capacitor(s, a, 1e-7);
+        b.voltage(vb, GROUND, Source::Dc(1.));
+        b.resistor(vb, a, 1e3);
+        b.diode(a, GROUND, 1e-14, 0.025);
+        b.add_osdi_instance("resistor", &[], &[], &[], &[a, GROUND], 25.)?;
+
+        // The parallel primary makes the builder put K directly in q.lin.
+        b.resistor(input, p, TAU);
+        b.resistor(n, GROUND, TAU);
+        let l1 = b.inductor(p, GROUND, 1e-6);
+        let l2 = b.inductor(n, GROUND, 1e-6);
+        b.inductor(p, GROUND, 1e-6);
+        b.mutual_inductance("K1", (l1, l2), (1e-6, 1e-6), 0.5);
+        let circuit = b.build()?;
+        let run = |osdi_workers| -> Result<_> {
+            let config = Config {
+                method: Method::TrBdf2,
+                initial_step: h,
+                max_step: h,
+                adaptive: false,
+                osdi_workers,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(circuit.clone(), config, vec![], true)?;
+            assert!(DirectForcedOrbit::shoot(&sim, cfg).is_err());
+            let orbit = ForcedOrbit::shoot(&sim, cfg)?;
+            orbit.require_stable()?;
+            assert!(orbit.closure_error() <= 1.);
+
+            // Reproduce the retry explicitly and check both full winding rows.
+            assert!(sim.circuit.center_shooting_caps(&sim.x));
+            for (i, j) in [(l1, l2), (l2, l1)] {
+                let q = &circuit.core.q.lin;
+                assert_eq!(q.get(i.0, j.0), -5e-7);
+                assert_eq!(sim.circuit.core.q.lin.row(i.0), q.row(i.0));
+            }
+            sim.circuit.set_osdi_workers(osdi_workers);
+            let centered = DirectForcedOrbit::shoot(&sim, cfg)?;
+            assert!(orbit.samples().eq(centered.samples()));
+            let mut bits = vec![orbit.closure_error().to_bits()];
+            for (t, x) in orbit.samples() {
+                // With R = omega L on both windings, Vn/Vin = (11 + 5j)/73.
+                let (sin, cos) = (TAU * t / cfg.period).sin_cos();
+                let secondary = 0.01 * (11. * sin + 5. * cos) / 73.;
+                assert!((x[n.0] - secondary).abs() < 5e-9, "{t:e} {x:?}");
+                bits.push(t.to_bits());
+                bits.extend(x.iter().map(|v| v.to_bits()));
+            }
+            Ok(bits)
+        };
+        assert_eq!(run(1)?, run(4)?);
+        Ok(())
+    }
+
+    #[test]
+    fn equal_plate_bias_preserves_a_one_ulp_charge_step() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let [p, n] = ["p", "n"].map(|name| b.node(name));
+        let bias = 1e6_f64;
+        let cap = 1e-6;
+        b.voltage(n, GROUND, Source::Dc(bias));
+        b.resistor(p, n, 1e3);
+        b.capacitor(p, n, cap);
+        let mut circuit = b.build()?;
+        let mut x = circuit.initial();
+        assert!(!circuit.center_shooting_caps(&x));
+        x[p.0] = bias;
+        x[n.0] = bias;
+        assert!(circuit.center_shooting_caps(&x));
+        x[p.0] = bias.next_up();
+        // The two products round to the same charge despite the voltage step.
+        assert_eq!(cap * x[p.0], cap * x[n.0]);
+        let step = cap * (x[p.0] - x[n.0]);
+        for threads in [1, 4] {
+            circuit.set_osdi_workers(threads);
+            let q = circuit.charges(&x)?;
+            assert_eq!([q[p.0], q[n.0]], [step, -step]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rate_driving_storage_keeps_its_incoming_limit() -> Result<()> {
         let mut b = CircuitBuilder::new();
         let input = b.node("in");
@@ -907,12 +1009,13 @@ mod tests {
                 b.named_voltage("VS", p, n, Source::Dc(dc), Z::default())
             };
             let (p, n, other, gain) = match load {
-                "wrap" | "half" | "half_rounded" | "repeat" => {
+                "wrap" | "half" | "half_rounded" | "third_rounded" | "repeat" => {
                     let end = 10e-6_f64.next_down();
                     let knots = match load {
                         "wrap" => vec![(0., 0.), (end, 1.)],
                         "half" => vec![(0., 0.), (5e-6, 1.)],
                         "half_rounded" => vec![(0., 0.), (0.5 * end, 1.)],
+                        "third_rounded" => vec![(0., 0.), (end / 3., 1.)],
                         _ => vec![(0., 0.), (1e-6, 1.), (1e-6, 1.), (end, 0.)],
                     };
                     let pwl = Source::timed_pwl(knots, Some(0.), 0.).unwrap();
@@ -987,15 +1090,18 @@ mod tests {
                         assert!((x[c.0] - level).abs() < 1e-12, "{us} {x:?}");
                     }
                 }
-                if matches!(load, "half" | "half_rounded") {
+                if matches!(load, "half" | "half_rounded" | "third_rounded") {
                     // The sawtooth resets inside the orbit as well as at the
                     // strobe. Check the exact outgoing level on every mesh.
-                    for t in [0., 5e-6, 10e-6] {
+                    let cycles = if load == "third_rounded" { 3 } else { 2 };
+                    let period = cfg.period / f64::from(cycles);
+                    for i in 0..=cycles {
+                        let t = f64::from(i) * period;
                         let (_, x) = samples.iter().find(|(time, _)| *time == t).unwrap();
                         assert_eq!(x[c.0], 0., "sawtooth at {t:e}");
                     }
                     for &(t, x) in &samples {
-                        let level = (t % 5e-6) / 5e-6;
+                        let level = (t / period).fract();
                         assert!((x[c.0] - level).abs() <= 8. * f64::EPSILON, "{t:e} {x:?}");
                     }
                 }
@@ -1020,10 +1126,27 @@ mod tests {
             "wrap",
             "half",
             "half_rounded",
+            "third_rounded",
             "repeat",
         ] {
             assert_eq!(run(load, 1)?, run(load, 4)?);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_pwl_clock_keeps_its_period_when_three_cycles_miss_the_strobe() -> Result<()> {
+        let period = 7e-6_f64;
+        let third = period / 3.;
+        assert_ne!(third * 3., period);
+        let end = third.next_down();
+        let mut b = CircuitBuilder::new();
+        let input = b.node("in");
+        let wave = Source::timed_pwl(vec![(0., 0.), (end, 1.)], Some(0.), 0.).unwrap();
+        b.voltage(input, GROUND, wave);
+        let mut circuit = b.build()?;
+        circuit.defer_clock_currents(&mut Vec::new(), period);
+        assert_eq!(circuit.next_break(0.), Some(end));
         Ok(())
     }
 

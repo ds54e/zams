@@ -1824,8 +1824,10 @@ mod tests {
             }
             // A valid orbit seed cannot turn a running sine into a startup source.
             let sine = crate::AnalyticWaveform::parse("sin", &[0., 1e-3, 1e9], 1e-12, period)?;
-            sim.circuit.add_test_tone(v, Source::Analytic(sine));
-            let err = AutonomousOrbit::shoot(&sim, cfg).unwrap_err();
+            let mut driven = Simulator::new(circuit.clone(), sim.config.clone(), vec![], true)?;
+            driven.x = seed.clone();
+            driven.circuit.add_test_tone(v, Source::Analytic(sine));
+            let err = AutonomousOrbit::shoot(&driven, cfg).unwrap_err();
             assert!(err.to_string().contains("requires unforced"), "{err}");
             let h = shot.period / 1024.;
             sim.config.initial_step = h;
