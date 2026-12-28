@@ -616,21 +616,14 @@ impl<'a> Replay<'a> {
                     super::front::instance_parts(tail)
                 {
                     let mut params = Params::read(rest)?;
-                    let ty = params.0.get("type").map_or("dc", String::as_str);
-                    if !self
-                        .layout
-                        .sources
-                        .keep_sampled_waveform(ty != "dc" && params.contains("dc"), ty == "sine")
-                    {
-                        params.0.retain(|k, _| {
-                            matches!(k.as_str(), "m" | "mag" | "phase" | "pacmag" | "pacphase")
-                        });
-                        return Ok(format!(
-                            "{marker} {source} {} {master} dc=0 {}",
-                            pins.join(" "),
-                            params.assignments()
-                        ));
-                    }
+                    params.0.retain(|k, _| {
+                        matches!(k.as_str(), "m" | "mag" | "phase" | "pacmag" | "pacphase")
+                    });
+                    return Ok(format!(
+                        "{marker} {source} {} {master} dc=0 {}",
+                        pins.join(" "),
+                        params.assignments()
+                    ));
                 }
             }
         }

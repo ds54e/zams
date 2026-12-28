@@ -27,6 +27,7 @@ impl super::DeckPlan<'_> {
         rf: &rf::Deck,
         extra: &[LocatedExtra],
         uic: bool,
+        hb_sample: Option<&str>,
     ) -> Result<()> {
         let flags = self.flags;
         let mut analyses = Vec::new();
@@ -154,20 +155,24 @@ impl super::DeckPlan<'_> {
             } else {
                 None
             };
-            let check_wave = |s: Source, name: &str, origin: Option<&SourceLine>| {
+            let check_wave = |s: Source, name: &str, origin: Option<&SourceLine>| -> Result<()> {
+                // Check the sampled offset before periodicity. File-backed
+                // PWL sources also bypass the native HB source setter.
+                if let Some(target) = hb_sample.filter(|t| name.eq_ignore_ascii_case(t)) {
+                    return Err(
+                        format!("cannot sample DC offset of pwl source {target} in HB").into(),
+                    );
+                }
                 if let Some((start, period)) = shooting {
                     if !s.repeats(start, period) {
-                        return check(Kind::ShootingPwl, name, origin);
+                        check(Kind::ShootingPwl, name, origin)?;
                     }
-                    return Ok(());
-                }
-                if f0.is_some_and(|f| s.pwl_cycles(f).is_some())
-                    || rf.fund2.is_some_and(|f| s.pwl_cycles(f).is_some())
+                } else if !f0.is_some_and(|f| s.pwl_cycles(f).is_some())
+                    && !rf.fund2.is_some_and(|f| s.pwl_cycles(f).is_some())
                 {
-                    Ok(())
-                } else {
-                    check(Kind::Pwl, name, origin)
+                    check(Kind::Pwl, name, origin)?;
                 }
+                Ok(())
             };
             let check_line = |kind| {
                 matches!(

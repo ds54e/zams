@@ -638,7 +638,6 @@ pub(crate) struct Sources {
     pub(crate) use_waveform: bool,
     pub(super) assertions: bool,
     sampled: Vec<String>,
-    sampled_hb: bool,
 }
 
 pub(super) fn step_source(args: &str) -> Option<&str> {
@@ -708,7 +707,6 @@ impl Sources {
         Self {
             use_waveform: cards.use_waveform(),
             sampled: cards.sampled_sources.clone(),
-            sampled_hb: cards.analysis.as_deref() == Some("hb"),
             ..Self::from_steps(lines)
         }
     }
@@ -745,7 +743,6 @@ impl Sources {
             use_waveform: self.use_waveform,
             assertions: self.assertions,
             sampled: self.sampled.clone(),
-            sampled_hb: self.sampled_hb,
         })
     }
 
@@ -864,12 +861,6 @@ impl Sources {
         self.lower_source(text, None, true)
     }
 
-    // HB updates the SIN offset in place. A separate DC clause must also
-    // leave the waveform visible so unsupported offsets get a diagnostic.
-    pub(crate) fn keep_sampled_waveform(&self, has_dc: bool, sine: bool) -> bool {
-        self.sampled_hb && (has_dc || sine)
-    }
-
     pub(crate) fn lower(&self, text: &str, top_level: bool) -> Result<Option<String>> {
         let name = split(text).0;
         let bias = (top_level && !self.steps.is_empty())
@@ -939,14 +930,7 @@ impl Sources {
         // The native setter edits only the DC bias of a waveform. Give
         // the sampled source a scalar slot before binding the trial deck.
         // Its AC phasor and instance modifiers remain independent.
-        // HB samples the SIN offset even without a separate DC clause.
-        // Keep the waveform for set_hb_source to update its zero bin.
-        let sine = transient.first().is_some_and(|call| {
-            call.split_once('(')
-                .map_or(*call, |(name, _)| name)
-                .eq_ignore_ascii_case("sin")
-        });
-        let sampled = sampled && !transient.is_empty() && !self.keep_sampled_waveform(has_dc, sine);
+        let sampled = sampled && !transient.is_empty();
         if !sampled
             && !stepped
             && normalized.is_none()

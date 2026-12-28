@@ -1321,6 +1321,7 @@ HB takes one --probe v(p), v(p,n) or i(branch), --fund HZ and --harmonics K (or 
                        hN_mag and, for N >= 2, hN_hd_dbc relative to the fundamental.
                        HD is unresolved when the carrier is below numerical resolution.
                        Sampling a SIN or Spectre type=sine source changes only its offset.
+                       HB rejects --source on other waveforms even with an explicit DC bias.
   --autonomous         Select free-running HB. Supply an HB card or --fund HZ,
                        --harmonics K and --probe V(node). Use --band LO,HI for the
                        accepted frequency range and --initial-amplitude V for startup.
@@ -1344,7 +1345,9 @@ In tran and cosim, the draw replaces the selected waveform for the entire trial.
   --source NAME         Independent voltage or current source to vary
   --probe EXPR          v(node) or i(branch), comma-separated in op, dc, tran or ac
   --mean X --sigma S    Mean and standard deviation in volts or amperes
-  --runs N              Number of trials, numbered from zero
+  --runs N              Number of trials (alias --numruns), numbered from zero
+  --firstrun N          First ordinary scalar trial, one-based (default 1).
+                       The run column and random streams start at N minus one.
   --method ais|sorm     Estimate rare failure at OP or the final DC bias (cold start).
                        Use gauss/agauss, Spectre statistics or --source with positive --sigma.
                        Require a strictly passing nominal and a probe spec, e.g. --spec 'v(out) > 0.4'.

@@ -49,6 +49,16 @@ impl Deck {
         args: &[&str],
         check: fn(std::process::Output) -> String,
     ) -> String {
+        self.compare_mc(analysis, args, "20", check)
+    }
+
+    fn compare_mc(
+        &self,
+        analysis: &str,
+        args: &[&str],
+        threads: &str,
+        check: fn(std::process::Output) -> String,
+    ) -> String {
         let run = |threads| {
             self.report(
                 "mc",
@@ -61,7 +71,7 @@ impl Deck {
             )
         };
         let serial = run("1");
-        assert_eq!(serial, run("20"));
+        assert_eq!(serial, run(threads));
         serial
     }
 }
@@ -995,10 +1005,16 @@ fn inline_pwl_supply_is_replaced_for_the_whole_transient() {
     }
 }
 
+fn refused_hb_offset(out: std::process::Output) -> String {
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    String::from_utf8(out.stderr).unwrap()
+}
+
 #[test]
 fn sampled_waveform_becomes_dc_without_changing_other_hb_drives() {
     let d = Deck::new();
-    for source in ["SIN(4 2 1k)", "PWL(0 1 1m 2)"] {
+    for source in ["SIN(4 2 1k)", "PWL(0 1 1m 2)", "DC 4"] {
         d.write(&format!("sampled bias\nVbias bias 0 {source}\nVin in bias SIN(0 1 1k)\nR1 in 0 1k\n.tran 10u 250u\n.hb fund=1k harmonics=3"));
         let args = [
             "--source", "Vbias", "--mean", "1", "--sigma", "0.1", "--probe", "v(in)",
@@ -1007,6 +1023,14 @@ fn sampled_waveform_becomes_dc_without_changing_other_hb_drives() {
             let mut flags = args.to_vec();
             if analysis == "hb" {
                 flags.extend(["--harmonic", "0,1"]);
+                if source.starts_with("PWL") {
+                    let error = d.mc_report(analysis, &flags, refused_hb_offset);
+                    assert!(
+                        error.contains("cannot sample DC offset of pwl source Vbias in HB"),
+                        "{error}"
+                    );
+                    continue;
+                }
             }
             let csv = d.mc(analysis, &flags);
             for row in csv.lines().skip(1) {
@@ -1016,11 +1040,80 @@ fn sampled_waveform_becomes_dc_without_changing_other_hb_drives() {
                 let expected = number(1) + f64::from(analysis == "tran");
                 assert!((number(3) - expected).abs() < 1e-12, "{row}");
                 if analysis == "hb" {
-                    // The two in-phase SIN drives add. A sampled PWL stays DC.
+                    // The two in-phase SIN drives add. A scalar bias leaves Vin alone.
                     let h1 = if source.starts_with("SIN") { 1.5 } else { 0.5 };
                     assert!((number(8) - h1).abs() < 1e-12, "{row}");
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn hb_rejects_unsupported_source_offsets_before_grading_yield() {
+    let d = Deck::new();
+    fs::write(d.0.join("input.pwl"), "0 0\n0.5e-6 1\n1e-6 0\n").unwrap();
+    let grid = ["--fund", "1meg", "--harmonics", "31", "--probe", "v(b)"];
+    let draw = ["--seed", "42", "--mean", "0", "--sigma", "0.1"];
+    let reject = |wave| {
+        let limits = ["--spec", "h1_mag < 0.1", "--min-yield", "99"];
+        for extra in [&[][..], &limits] {
+            let args = [&grid[..], &draw, &["--source", "V1"], extra].concat();
+            let error = d.compare_mc("hb", &args, "4", refused_hb_offset);
+            let expected = format!("cannot sample DC offset of {wave} source V1 in HB");
+            assert!(error.contains(&expected), "{error}");
+        }
+    };
+    for (wave, card) in [
+        ("pulse", "PULSE(0 1 0 100n 100n 400n 1u)"),
+        ("pwl", "PWL(0 0 0.5u 1 1u 0) R=0"),
+        ("pwl", r#"PWL FILE="input.pwl" R=0"#),
+        ("exp", "EXP(0 1 1n 1n 3n 1n)"),
+        ("sffm", "SFFM(0 1 1meg 0.5 1meg)"),
+        ("am", "AM(0 1 0.5 1meg 1meg)"),
+    ] {
+        for dc in ["", "DC 0 "] {
+            d.write(&format!(
+                "RC with two drives
+V1 a m {dc}{card}
+V2 m 0 SIN(0 0.2 1meg)
+R1 a b 1k
+R2 b 0 1k
+C1 b 0 10p
+.end"
+            ));
+            reject(wave);
+            if matches!(wave, "pulse" | "pwl") {
+                // Sampling the sine offset keeps both drives. V2 alone gives only 0.049975 V.
+                let args = [&grid[..], &draw, &["--source", "V2", "--harmonic", "0,1"]].concat();
+                let csv = d.compare_mc("hb", &args, "4", success);
+                assert_eq!(csv.lines().count(), 9);
+                let expected = if wave == "pulse" { 0.204586 } else { 0.112931 };
+                for row in csv.lines().skip(1) {
+                    let h1 = row.rsplit(',').next().unwrap().parse::<f64>().unwrap();
+                    assert!((h1 - expected).abs() < 5e-7, "{row}");
+                }
+            }
+        }
+    }
+    for (wave, card) in [
+        (
+            "pulse",
+            "type=pulse val0=0 val1=1 rise=100n fall=100n width=400n period=1u",
+        ),
+        ("pwl", "type=pwl wave=[0 0 0.5u 1 1u 0]"),
+        ("pwl", r#"type=pwl file="input.pwl""#),
+    ] {
+        for dc in ["", "dc=0 "] {
+            d.write(&format!(
+                "simulator lang=spectre
+V1 (a m) vsource {dc}{card}
+V2 (m 0) vsource type=sine ampl=0.2 freq=1M
+R1 (a b) resistor r=1k
+R2 (b 0) resistor r=1k
+C1 (b 0) capacitor c=10p"
+            ));
+            reject(wave);
         }
     }
 }
@@ -1084,20 +1177,16 @@ bias (a 0) vsource type=pulse dc=1 val0=0 val1=1 rise=1n fall=1n width=0.4u peri
 r (a 0) resistor r=1k
 h1 hb fund=1M harms=3",
     );
-    d.mc_report(
+    let error = d.mc_report(
         "hb",
         &[
             "--source", "bias", "--mean", "1", "--sigma", ".1", "--probe", "v(a)",
         ],
-        |out| {
-            assert!(!out.status.success());
-            assert!(
-                String::from_utf8_lossy(&out.stderr)
-                    .contains("cannot sample DC offset of pulse source"),
-                "{out:?}"
-            );
-            String::from_utf8(out.stdout).unwrap()
-        },
+        refused_hb_offset,
+    );
+    assert!(
+        error.contains("cannot sample DC offset of pulse source"),
+        "{error}"
     );
 }
 

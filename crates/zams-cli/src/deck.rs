@@ -1511,8 +1511,10 @@ fn load_inputs_with(
     let periodic_stb = analysis == Some("stb") && flags.contains_key("--periodic");
     let force_waveform = matches!(mode, InputMode::Waveform);
     let check_ie_invariance = matches!(mode, InputMode::Cosim { .. });
+    // Only transient and cosim draws replace an entire waveform. HB needs
+    // the original source so set_hb_source can edit or reject its offset.
     let source = match flags.get("--analysis").map(String::as_str) {
-        Some("tran" | "hb") => flags.get("--source").map(String::as_str),
+        Some("tran") => flags.get("--source").map(String::as_str),
         _ => None,
     };
     let (island, sampled) = match mode {
@@ -2398,7 +2400,16 @@ impl<'a> DeckPlan<'a> {
                     .ok_or_else(|| format!("unknown load port {name}"))?,
             );
         }
-        self.check_support(&deck, &rf, &extra, uic)?;
+        let hb_sample = match self.flags.get("--analysis").map(String::as_str) {
+            Some("hb") => self.flags.get("--source").map(|name| {
+                aliases
+                    .get(crate::cards::lowercase(name).as_ref())
+                    .unwrap_or(name)
+                    .as_str()
+            }),
+            _ => None,
+        };
+        self.check_support(&deck, &rf, &extra, uic, hb_sample)?;
         let mut router = router;
         aliases.append(&mut router.bipolar_aliases);
         let mut instance_cells = std::mem::take(&mut deck.instance_cells);

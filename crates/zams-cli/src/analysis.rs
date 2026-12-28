@@ -247,6 +247,7 @@ HB takes one --probe v(p), v(p,n) or i(branch), --fund HZ and --harmonics K (or 
                        hN_mag and, for N >= 2, hN_hd_dbc relative to the fundamental.
                        HD is unresolved when the carrier is below numerical resolution.
                        Sampling a SIN or Spectre type=sine source changes only its offset.
+                       HB rejects --source on other waveforms even with an explicit DC bias.
   --autonomous         Select free-running HB. Supply an HB card or --fund HZ,
                        --harmonics K and --probe V(node). Use --band LO,HI for the
                        accepted frequency range and --initial-amplitude V for startup.
