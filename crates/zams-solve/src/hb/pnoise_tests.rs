@@ -39,6 +39,80 @@ fn close(actual: f64, expected: f64, rel: f64) {
     );
 }
 
+fn shoot_fixed(
+    c: Circuit,
+    workers: usize,
+    period: f64,
+    step: f64,
+    max_newton: usize,
+) -> Result<ForcedOrbit> {
+    let sim = Simulator::new(
+        c,
+        Config {
+            osdi_workers: workers,
+            initial_step: step,
+            max_step: step,
+            adaptive: false,
+            ..Default::default()
+        },
+        vec![],
+        true,
+    )?;
+    let orbit = ForcedOrbit::shoot(
+        &sim,
+        Shooting {
+            period,
+            max_newton,
+            atol: 1e-9,
+            rtol: 1e-7,
+        },
+    )?;
+    orbit.require_stable()?;
+    Ok(orbit)
+}
+
+#[test]
+fn package_inductance_and_reverse_biased_diode_decay() -> Result<()> {
+    let run = |workers, r, nh, mhz| -> Result<_> {
+        let c = crate::parse_netlist(&format!(
+            "V1 in 0 SIN(-1 0.1 {mhz}meg)
+             R1 in a {r}
+             L1 a out {nh}n
+             D1 out 0 esd
+             .model esd d(is=1e-14 cjo=5p vj=0.7 m=0.5 tnom=27)"
+        ))?;
+        let out = c.node("out").unwrap();
+        c.set_osdi_workers(workers);
+        let hz = mhz as f64 * 1e6;
+        let hb = c.harmonic_balance(hz, 9)?;
+        let amplitudes = [1, 2].map(|h| 2. * hb.harmonics[h][out.0].abs());
+        let noise = c
+            .hb_model_noise(&hb, 1e5, [(out, GROUND); 2], false)?
+            .output_psd[0][0]
+            .re;
+        close(noise, 4. * KB * TEMP * r as f64, 1e-5);
+        let orbit = shoot_fixed(c, workers, 1. / hz, 1e-3 / hz, 10)?;
+        let mut bits = vec![noise.to_bits()];
+        if mhz == 20 {
+            close(amplitudes[0], 0.1000499, 1e-5);
+            close(amplitudes[1], 6.14e-6, 0.002);
+            // The underdamped pair has log radius -RT/(2L) = -25. Allow
+            // the accumulated integration error of the 50 ps shooting mesh.
+            let radius = orbit.leading_floquet()?[0].abs();
+            assert!((radius.ln() + 25.).abs() < 0.5, "{radius}");
+            bits.push(radius.to_bits());
+        }
+        bits.extend(amplitudes.map(f64::to_bits));
+        bits.extend(orbit.samples().map(|(_, x)| x[out.0].to_bits()));
+        Ok(bits)
+    };
+    // At 1 MHz the first decay bound needs one more mesh to confirm it.
+    for (r, nh, mhz) in [(10, 10, 20), (5, 20, 1)] {
+        assert_eq!(run(1, r, nh, mhz)?, run(4, r, nh, mhz)?);
+    }
+    Ok(())
+}
+
 #[test]
 fn phase_noise_preserves_representable_extremes_and_exact_silence() -> Result<()> {
     let scale = HbPhaseNoisePoint::scale_power;
@@ -393,6 +467,78 @@ impl DeviceEval for Mixer {
         s.jf[7] = -gain;
         EvalFlags::default()
     }
+}
+
+#[test]
+fn biased_transformer_at_rest_preserves_shooting_conversion() -> Result<()> {
+    let run = |workers, mixer, coupling: f64, drive: f64| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let [s, a, x] = ["s", "a", "x"].map(|name| b.node(name));
+        let sine = |dc, peak| {
+            AnalyticWaveform::parse("sin", &[dc, peak, 10e6], 1e-10, 1e-7).map(Source::Analytic)
+        };
+        let source = b.voltage(
+            s,
+            GROUND,
+            if drive == 0. {
+                Source::Dc(0.3)
+            } else {
+                sine(0.3, drive)?
+            },
+        );
+        b.resistor(s, a, 50.);
+        let primary = b.inductor(a, GROUND, 2e-6);
+        let secondary = b.inductor(x, GROUND, 8e-6);
+        b.mutual_inductance("k1", (primary, secondary), (2e-6, 8e-6), coupling);
+        b.resistor(x, GROUND, 2e3);
+        let out = if mixer {
+            let [lo, out] = ["lo", "out"].map(|name| b.node(name));
+            b.voltage(lo, GROUND, sine(0., 0.8 / B)?);
+            b.device(Box::new(Mixer([lo, x, out])));
+            // Normalize the mixer and load by 1 mS, retaining the 20 ns pole.
+            b.resistor(out, GROUND, 1.);
+            b.capacitor(out, GROUND, 20e-9);
+            out
+        } else {
+            x
+        };
+        let h = if mixer { 1e-10 } else { 5e-10 };
+        let orbit = shoot_fixed(b.build()?, workers, 1e-7, h, 0)?;
+        assert_eq!(orbit.newton_iterations(), 0);
+        let mut bits = vec![orbit.closure_error().to_bits()];
+        for (_, state) in orbit.samples() {
+            assert!((state[primary.0] - 0.006).abs() < 1e-15);
+            assert!(state[x.0].abs() < 1e-13 && state[out.0].abs() < 1e-13);
+            bits.extend(state.iter().map(|v| v.to_bits()));
+        }
+        if mixer {
+            let mut rhs = vec![Z::default(); orbit.samples().next().unwrap().1.len()];
+            rhs[source.0].re = 1.;
+            let gain = orbit.pac(3e6, &rhs, out, 0)?.sideband;
+            // Coupled winding impedances at 3 MHz followed by the RC pole.
+            let reference = Z::new(0.7685546023, 0.4275808198) * coupling.signum();
+            assert!((gain - reference).abs() < 2e-7, "{gain:?}");
+            let noise = orbit.pnoise(3e6, out, NoiseReadout::TimeAverage, |_, _| {
+                Ok(vec![NoiseSource::between(
+                    x,
+                    GROUND,
+                    NoiseSpectrum::White(4. * KB * TEMP / 2e3),
+                )])
+            })?;
+            assert!(noise.is_finite() && noise > 0.);
+            bits.extend([gain.re, gain.im, noise].map(f64::to_bits));
+        }
+        Ok(bits)
+    };
+    for (mixer, k) in [(false, 0.8), (true, 0.8), (true, -0.8)] {
+        assert_eq!(run(1, mixer, k, 0.)?, run(4, mixer, k, 0.)?);
+    }
+    // A real RF drive requires a correction even with the same DC bias.
+    assert!(run(1, false, 0.8, 0.1)
+        .unwrap_err()
+        .to_string()
+        .contains("did not close"));
+    Ok(())
 }
 
 #[test]
@@ -1241,6 +1387,56 @@ fn pumped_shunt_with_linear_rc_filter_or_lc_tank_has_stationary_noise() -> Resul
             )])
         })?;
         assert!(point.output_psd.is_finite() && point.output_psd > 0.);
+    }
+    Ok(())
+}
+
+#[test]
+fn tank_noise_depends_on_decay_over_the_whole_period() -> Result<()> {
+    use crate::circuit::HbInputDiagnostic;
+    let run = |workers, k, loss| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let [p, a] = ["p", "a"].map(|s| b.node(s));
+        // Cancel the mixer's constant term, leaving a 2 mS sinusoidal
+        // shunt in parallel with the 1 mS loss. The pair has |mu|=exp(-0.5).
+        let pump = AnalyticWaveform::parse("sin", &[0., 2e-3 / B, 1e6], 5e-9, 1e-6)?;
+        b.voltage(p, GROUND, Source::Analytic(pump));
+        b.device(Box::new(Mixer([p, a, a])));
+        b.vccs(a, GROUND, a, GROUND, 1. + loss - 1e-3);
+        b.resistor(a, GROUND, 1e3);
+        b.capacitor(a, GROUND, 1e-9);
+        b.inductor(a, GROUND, 5e-6);
+        let c = b.build()?;
+        c.set_osdi_workers(workers);
+        let orbit = noise_orbit(&c, 1e6, k)?;
+        let point = c.hb_pnoise(&orbit, 1e5, a, |_, _| {
+            assert!(loss > 0.);
+            Ok(vec![NoiseSource::between(
+                a,
+                GROUND,
+                NoiseSpectrum::White(4. * KB * TEMP / 1e3),
+            )])
+        })?;
+        // Independent admittance solve with 4kT/R on bands -1..1 and -20..20.
+        let reference = if k == 1 {
+            1.6475699884e-22
+        } else {
+            1.6482548465e-22
+        };
+        close(point.output_psd, reference, 1e-8);
+        Ok([point.output_psd, point.half_band_psd].map(f64::to_bits))
+    };
+    for k in [1, 9, 31] {
+        assert_eq!(run(1, k, 1e-3)?, run(4, k, 1e-3)?);
+    }
+    for loss in [0., -1e-3] {
+        let err = run(1, 9, loss).unwrap_err();
+        assert!(err.to_string().contains("Floquet"), "{err}");
+        assert_eq!(
+            HbInputDiagnostic::from_error(&err),
+            (loss == 0.).then_some(HbInputDiagnostic::StabilityUndecidable),
+            "{err}"
+        );
     }
     Ok(())
 }

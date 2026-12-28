@@ -25,6 +25,54 @@ pub(super) fn set_period_step(sim: &mut Simulator, step: f64) {
     sim.config.max_step = cap;
 }
 
+// A winding can have zero voltage and finite DC flux. Forming the
+// companion voltage subtracts terms of order flux/h, so even a stationary
+// transformer can inject roundoff into the propagated Newton correction.
+// Test just the DC seed with that absolute floor, bounded by the requested
+// tolerance. Keep the usual drift solve and every stage correction check.
+fn stationary_winding_probe(sim: &Simulator, cfg: Shooting) -> Option<Shooting> {
+    if !sim.at_initial_dc()
+        || !sim.circuit.channels.is_empty()
+        || cfg.rtol <= 0.
+        || !cfg.rtol.is_finite()
+        || !cfg.atol.is_finite()
+    {
+        return None;
+    }
+    let flux = sim
+        .circuit
+        .inductor_branches()
+        .filter(|b| sim.circuit.device_storage(b.0) || sim.circuit.has_mutual_flux(b.0))
+        .map(|b| sim.accepted_charge()[b.0].abs())
+        .fold(0., f64::max);
+    let floor = 64. * f64::EPSILON * flux / sim.config.max_step;
+    (floor > 0. && floor.is_finite()).then_some(Shooting {
+        max_newton: 0,
+        atol: cfg.atol.min(floor),
+        rtol: 0.,
+        ..cfg
+    })
+}
+
+// A purely algebraic LO can still swing. Require every storage state to
+// stay at its DC value and every endpoint to repeat within the ordinary
+// shooting cancellation floor. Any real excursion uses normal shooting.
+fn storage_at_rest(sim: &Simulator, orbit: &shooting::ForcedOrbit, period: f64) -> bool {
+    let mut peak = 0_f64;
+    let mut motion = 0_f64;
+    let mut steps = 0;
+    for (t, x) in orbit.samples().skip(1) {
+        steps += 1;
+        for (i, &v) in x.iter().enumerate() {
+            peak = peak.max(v.abs());
+            if sim.circuit.differential(i) || t == sim.time + period {
+                motion = motion.max((v - sim.x[i]).abs());
+            }
+        }
+    }
+    motion <= (8. * (steps as f64).sqrt()).max(64.) * f64::EPSILON * peak
+}
+
 /// A driven periodic solution and its factored small-signal analyses.
 pub struct ForcedOrbit(shooting::ForcedOrbit);
 
@@ -58,18 +106,30 @@ impl ForcedOrbit {
     fn on_grid(
         sim: &Simulator,
         cfg: Shooting,
-        solve: impl FnOnce(&Simulator, Shooting) -> Result<shooting::ForcedOrbit>,
+        solve: impl Fn(&Simulator, Shooting) -> Result<shooting::ForcedOrbit>,
     ) -> Result<Self> {
+        let shoot = |sim: &Simulator| {
+            if let Some(probe) = stationary_winding_probe(sim, cfg) {
+                match solve(sim, probe) {
+                    Ok(orbit) if storage_at_rest(sim, &orbit, cfg.period) => {
+                        return Ok(Self(orbit))
+                    }
+                    Err(e) if crate::circuit::is_fatal_osdi_error(&e) => return Err(e),
+                    _ => (),
+                }
+            }
+            solve(sim, cfg).map(Self)
+        };
         if let Some(step) =
             rounded_period_step(sim, cfg.period).filter(|_| sim.circuit.channels.is_empty())
         {
             let mark = sim.snapshot()?;
             return sim.with_isolated_replay(&mark, &mut None, |s| {
                 set_period_step(s, step);
-                solve(s, cfg).map(Self)
+                shoot(s)
             });
         }
-        solve(sim, cfg).map(Self)
+        shoot(sim)
     }
 
     readouts! {

@@ -1026,8 +1026,8 @@ fn check_resolved_step(step: &[Vec<Z>], count: usize) -> Result<()> {
         (z - Z::new(1., 0.)).norm2() * count as f64 > 0.25
             && z.norm2() >= z.re - 32. * f64::EPSILON * z.abs()
     })? {
-        return Err(error(
-            "HB Floquet stability undecidable for an unresolved non-decaying mode",
+        return Err(AmsError::FloquetUnresolved(
+            "unresolved non-decaying mode".into(),
         ));
     }
     Ok(())
@@ -1544,7 +1544,10 @@ pub(super) fn check(
     coarse: &[Jacobian],
     refine: impl Fn(usize) -> Result<Vec<Jacobian>>,
 ) -> Result<()> {
-    check_assessment(c, orbit, fine, coarse, refine).map_err(Failure::into_error)
+    match check_assessment(c, orbit, fine, coarse, refine) {
+        Err(Failure::Growing(e)) => Err(e),
+        result => publish_for("HB PNoise", result),
+    }
 }
 
 // Noise requires a strict certificate on its conversion grids. A driven
@@ -1627,6 +1630,12 @@ fn assess_constant_forced(c: &Circuit, dc: Jacobian, period: f64) -> Assessment<
 }
 
 impl Circuit {
+    // K cards contribute off-diagonal entries to the winding's linear
+    // charge row, even when the circuit has no device charge callbacks.
+    pub(crate) fn has_mutual_flux(&self, row: usize) -> bool {
+        self.core.coupled_windings && self.core.q.lin.row(row).iter().any(|&(j, _)| j != row)
+    }
+
     pub(crate) fn require_forced_stability(
         &self,
         start: f64,
@@ -1790,12 +1799,15 @@ impl Circuit {
             let mut previous = log_radius(&fine, f0, &shunts, mask, false, 1)?;
             let mut stable = false;
             let mut extrapolated = None::<f64>;
-            for i in 1..=4 {
+            for i in 1..=5 {
+                if i == 5 && !stable {
+                    break;
+                }
                 let m = count << i;
                 let mesh = sample(m, 0.5)?;
                 let observed = history.as_mut().map_or(Ok(None), |h| h.refined(&mesh, i))?;
                 let current =
-                    log_radius(&mesh, f0, &shunts, observed.as_ref().or(mask), i == 4, 1)?;
+                    log_radius(&mesh, f0, &shunts, observed.as_ref().or(mask), i >= 4, 1)?;
                 if let (Some((a, _)), Some((b, resolved))) = (previous, current) {
                     let error_bound = if a == b {
                         GROWTH_TOL
@@ -2279,10 +2291,13 @@ impl FrozenSteps {
         {
             return if last { Err(e) } else { Ok(false) };
         }
-        Ok(self.step.driven(sample, rows, &[], alpha, alpha).is_ok()
+        // Both stages of TR-BDF2 use the same shifted pencil. Keep
+        // the frozen non-decaying pole cutoff at |s| h = 1/2.
+        let shift = 2. * alpha / crate::GAMMA;
+        Ok(self.step.driven(sample, rows, &[], shift, shift).is_ok()
             && !any_step_mode(&self.step.charge, |b| {
                 b.norm2() >= b.re - 64. * f64::EPSILON * b.abs()
-                    && (b - Z::new(1., 0.)).abs() > 0.5 * b.abs()
+                    && (b - Z::new(1., 0.)).abs() > (crate::GAMMA / 4.) * b.abs()
             })?)
     }
 }
@@ -2386,8 +2401,16 @@ fn log_radius(
                 return Ok(None);
             }
             blocks.observe(&map.charge);
+            // Freeze the pencil at this phase. For its resolvent B the
+            // trapezoidal stage is (2B-I)q. Fold it into the BDF2 history
+            // and reuse B, retaining stiff decay without Euler's O(h)
+            // artificial damping of a rapidly rotating pair.
             propagate(&map.charge, &phi, &mut next);
-            let norm = next.iter().flatten().fold(0_f64, |peak, x| {
+            for (v, &q) in next.iter_mut().flatten().zip(phi.iter().flatten()) {
+                *v = q + (1. + std::f64::consts::SQRT_2) * (*v - q);
+            }
+            propagate(&map.charge, &next, &mut phi);
+            let norm = phi.iter().flatten().fold(0_f64, |peak, x| {
                 if x.is_finite() {
                     peak.max(x.abs())
                 } else {
@@ -2398,12 +2421,11 @@ fn log_radius(
                 return Err(error("non-finite scaled Floquet product").into());
             }
             if norm > 0. {
-                for x in next.iter_mut().flatten() {
+                for x in phi.iter_mut().flatten() {
                     *x /= norm;
                 }
                 log_scale += norm.ln();
             }
-            std::mem::swap(&mut phi, &mut next);
         }
     }
     let mask = driven.map(|d| d.charge_mask(&rows));
@@ -2559,7 +2581,12 @@ fn assess_driven(
         let mut previous = log_radius(&fine, orbit.frequency_hz, &shunts, mask, false, workers)?;
         let mut stable = false;
         let mut extrapolated = None::<f64>;
-        for i in 1..=4 {
+        for i in 1..=5 {
+            // Allow one more mesh within the work budget to confirm a
+            // first decay certificate on the fourth refinement.
+            if i == 5 && !stable {
+                break;
+            }
             // Offset each refinement to avoid repeatedly sampling the
             // same zeros of a higher harmonic.
             let n = count << i;
@@ -2581,7 +2608,7 @@ fn assess_driven(
                 orbit.frequency_hz,
                 &shunts,
                 observed.as_ref().or(mask),
-                i == 4,
+                i >= 4,
                 workers,
             )?;
             if let (Some((a, _)), Some((b, resolved))) = (previous, current) {
@@ -2601,10 +2628,9 @@ fn assess_driven(
                     let fine = b.exp();
                     fine + 4. * (a.exp() - fine) + GROWTH_TOL < 1.
                 };
-                // Backward Euler adds O(h) damping to lightly damped
-                // oscillatory modes. Cancel that leading term and compare
-                // successive Richardson estimates, also requiring two
-                // successive certificates on the original decaying meshes.
+                // Extrapolate conservatively at first order and compare
+                // successive estimates. Still require two successive
+                // certificates on the original decaying meshes.
                 let estimate = 2. * b - a;
                 let refined = b < 0.
                     && a < b
@@ -3096,8 +3122,8 @@ impl<'a> SampledDrive<'a> {
         }
     }
 
-    // Only the last two confirmation grids may use sampled support.
-    // Rebuild it on both so a newly visible feedback path always counts.
+    // Only confirmation grids may use sampled support. Rebuild it on each
+    // so a newly visible feedback path always counts.
     fn refined(&mut self, mesh: &[Jacobian], level: usize) -> Result<Option<DrivenSlots>> {
         self.observe(mesh);
         if level < 3 {
@@ -3250,7 +3276,7 @@ fn certify(
     // fine-grid error. Leave a safety factor before deciding the sign.
     let mut count = fine.len();
     let mut total_samples = count;
-    let rows = driven_rows(fine, ports, total_samples)?;
+    let mut rows = driven_rows(fine, ports, total_samples)?;
 
     // Only refine masks inferred from a device stencil. Without an
     // underlying device, an explicitly driven row remains authoritative.
@@ -3259,27 +3285,54 @@ fn certify(
         .filter(|_| ports.is_empty() && driven.is_some())
         .filter(|c| !c.core.devices.is_empty() || !c.core.layouts.is_empty())
         .and_then(|c| SampledDrive::new(c, fine, coarse));
-    let (mut previous, mut resolved) = spectrum(fine, &rows, false, driven)?;
-    let mut previous_stable = false;
-    for level in 1..=4 {
-        count *= 2;
-        total_samples += count;
+    let mut next_mesh = |count: usize| {
         if !ports.is_empty() {
             check_mesh(&fine[0], count)?;
         } else if count as u128 * (256 + 64 * g0.dim() as u128 + 16 * (g0.nnz() + c0.nnz()) as u128)
             > 8 << 30
         {
-            return Err(error("HB sparse mesh memory limit").into());
+            return Err(error("HB sparse mesh memory limit"));
         }
         let samples = refine(count)?;
         samples.iter().try_for_each(check_jacobian)?;
-        // Refinement can reveal additional charge rows.
+        total_samples += count;
         let rows = driven_rows(&samples, ports, total_samples)?;
+        Ok((samples, rows))
+    };
+    // Growth during part of a period can coexist with net decay. If a
+    // frozen mode is too fast for the conversion grid, refine until the
+    // same pole screen passes before starting any multiplier comparisons.
+    // Reserve room for the new base and its four doublings (1+2+4+8+16).
+    const REFINEMENTS: usize = 4;
+    const COMPARISON_SAMPLES: usize = (2 << REFINEMENTS) - 1;
+    let mut first = spectrum(fine, &rows, false, driven);
+    while matches!(
+        first,
+        Err(Failure::Unresolved(AmsError::FloquetUnresolved(_)))
+    ) && ports.is_empty()
+        && rows.len() <= 16
+        && count <= MAX_DRIVEN_SAMPLES / (2 * COMPARISON_SAMPLES)
+    {
+        count *= 2;
+        check_mesh(&fine[0], count << REFINEMENTS)?;
+        let (samples, refined_rows) = next_mesh(count)?;
+        rows = refined_rows;
+        varying |= samples.iter().any(differs);
+        if let Some(h) = &mut history {
+            h.observe(&samples);
+        }
+        first = spectrum(&samples, &rows, false, driven);
+    }
+    let (mut previous, mut resolved) = first?;
+    let mut previous_stable = false;
+    for level in 1..=REFINEMENTS {
+        count *= 2;
+        let (samples, rows) = next_mesh(count)?;
 
         let observed = history
             .as_mut()
             .map_or(Ok(None), |h| h.refined(&samples, level))?;
-        if level == 4 && observed.as_ref().is_some_and(|d| d.rows.is_empty()) {
+        if level == REFINEMENTS && observed.as_ref().is_some_and(|d| d.rows.is_empty()) {
             let sample = &fine[..1];
             spectrum(sample, &driven_rows(sample, ports, 1)?, true, None)?;
             return Ok(());
