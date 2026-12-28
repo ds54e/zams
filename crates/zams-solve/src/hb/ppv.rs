@@ -459,8 +459,12 @@ impl Circuit {
             .iter()
             .rposition(|v| v.iter().any(|&z| z != Z::default()))
             .unwrap();
+        // Use the same conserved KCL rows on every stability grid.
+        // Leave the physical PPV and conversion Jacobians unchanged.
+        let plan = stability::FloatingPlan::build(self, &e.jacobians);
+        let samples = plan.project(&e.jacobians)?;
         let mesh = stability::check_autonomous(
-            &e.jacobians,
+            &samples,
             &self.capacitor_shunts(),
             orbit.frequency_hz,
             refine_margin,
@@ -479,7 +483,9 @@ impl Circuit {
                         *value += 2. * (rotation * *z).re;
                     }
                 }
-                system.workers[0].transient_jacobians(0., &state)
+                let mut j = system.workers[0].transient_jacobians(0., &state)?;
+                plan.apply_one(&mut j)?;
+                Ok(j)
             },
         )?;
         // Preserve the established rounding of small high-Q reference

@@ -2240,7 +2240,7 @@ fn group_charge_conserved(j: &Jacobian, group: &[usize], c: &Circuit) -> bool {
 // partition and the eliminated hub row fixed across every sample and every
 // refinement mesh guarantees a constant invertible coordinate change (zero
 // artificial projection damping when capacitances vary over the period).
-struct FloatingPlan<'c> {
+pub(super) struct FloatingPlan<'c> {
     circuit: &'c Circuit,
     eliminations: Vec<(Vec<usize>, usize)>,
     flux: super::drive::FluxRows,
@@ -2248,7 +2248,7 @@ struct FloatingPlan<'c> {
 }
 
 impl<'c> FloatingPlan<'c> {
-    fn build(c: &'c Circuit, samples: &[Jacobian]) -> Self {
+    pub(super) fn build(c: &'c Circuit, samples: &[Jacobian]) -> Self {
         let linear = &c.core.q.lin;
         let mut plan = Self {
             circuit: c,
@@ -2305,7 +2305,10 @@ impl<'c> FloatingPlan<'c> {
         plan
     }
 
-    fn project<'a>(&self, samples: &'a [Jacobian]) -> Result<std::borrow::Cow<'a, [Jacobian]>> {
+    pub(super) fn project<'a>(
+        &self,
+        samples: &'a [Jacobian],
+    ) -> Result<std::borrow::Cow<'a, [Jacobian]>> {
         let mut projected = std::borrow::Cow::Borrowed(samples);
         if self.unresolved_shunt || !self.eliminations.is_empty() || !self.flux.is_empty() {
             self.apply_all(projected.to_mut())?;
@@ -2313,7 +2316,7 @@ impl<'c> FloatingPlan<'c> {
         Ok(projected)
     }
 
-    fn apply_one(&self, j: &mut Jacobian) -> Result<()> {
+    pub(super) fn apply_one(&self, j: &mut Jacobian) -> Result<()> {
         if self.unresolved_shunt {
             return Err(error(
                 "unresolved device charge return on a floating capacitor group",
