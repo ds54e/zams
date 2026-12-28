@@ -10,7 +10,7 @@ fn plan(n: usize, entries: &[(usize, usize, f64)]) -> Result<(Arc<SparseSlots>, 
     a.freeze();
     let plan = SparseSlots::analyze(&a, false)?;
     let mut csc = vec![0.; a.nnz()];
-    assert!(plan.gather(&a, &mut csc));
+    assert!(plan.gather(&a, &mut csc, 1));
     Ok((plan, csc))
 }
 

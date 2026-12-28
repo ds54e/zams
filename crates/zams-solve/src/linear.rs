@@ -5,6 +5,8 @@ pub mod factor_trait;
 pub mod ldl_railless;
 pub mod noise_stream;
 mod partition;
+#[cfg(test)]
+mod pex_tests;
 pub(crate) use partition::partition_candidate;
 mod transpose;
 mod weak_partition;
@@ -1766,7 +1768,7 @@ fn fresh_solve(
     value: impl Fn(usize, f64) -> f64 + Sync,
 ) -> Result<(Vec<f64>, f64)> {
     let live = live_matrix(a, &value);
-    let mut lu = Lu::sparse(&live, 1)?;
+    let mut lu = Lu::sparse(&live, workers)?;
     // Some compact-model currents decay into the subnormal range. Lift
     // the whole RHS by an exact binary factor so that even a correction
     // below one subnormal ulp can be checked before rounding it to f64.
@@ -2606,10 +2608,51 @@ struct SparseSlots {
 }
 
 impl SparseSlots {
-    fn gather(&self, a: &Matrix, values: &mut [f64]) -> bool {
+    // The pattern was just analyzed or belongs to the frozen transient
+    // workspace. A column refresh may already have copied a prefix.
+    fn gather_frozen(
+        &self,
+        entries: &[(usize, f64)],
+        values: &mut [f64],
+        start: usize,
+        workers: usize,
+    ) -> Result<()> {
+        let sources = &self.csc_to_csr[start..];
+        let lanes = linear_workers(workers, sources.len());
+        parallel_chunks(&mut values[start..], CHUNK_CSC, lanes, |offset, out| {
+            for (dst, &src) in out.iter_mut().zip(&sources[offset..]) {
+                *dst = entries[src].1;
+            }
+        })
+    }
+
+    fn gather(&self, a: &Matrix, values: &mut [f64], workers: usize) -> bool {
         let pattern = &self.pattern;
-        if a.dim() != pattern.n || a.nnz() != self.csr_to_csc.len() {
+        if a.dim() != pattern.n || a.nnz() != values.len() || values.len() != self.csr_to_csc.len()
+        {
             return false;
+        }
+        // The inverse map gives each job disjoint CSC destinations. Verify
+        // both coordinates even for packed inputs with the original nnz.
+        let lanes = linear_workers(workers, values.len());
+        if let Some(flat) = a.flat.as_ref().filter(|_| lanes > 1) {
+            let jobs = values.chunks_mut(CHUNK_CSC).enumerate();
+            return parallel_jobs(jobs, lanes, |(chunk, out)| {
+                for (s, dst) in (chunk * CHUNK_CSC..).zip(out) {
+                    let src = self.csc_to_csr[s];
+                    let (j, v) = flat.entries[src];
+                    let i = pattern.row_idx[s];
+                    if j >= pattern.n
+                        || !(flat.offsets[i]..flat.offsets[i + 1]).contains(&src)
+                        || !(pattern.col_ptr[j]..pattern.col_ptr[j + 1]).contains(&s)
+                    {
+                        return Err(error("sparse matrix structure changed"));
+                    }
+                    *dst = v;
+                }
+                Ok(())
+            })
+            .is_ok();
         }
         let mut slots = self.csr_to_csc.as_slice();
         for (i, row) in a.rows().enumerate() {
@@ -2821,6 +2864,7 @@ impl PlanSlot {
 /// refactor on later iterations. Matrix slots may cross through numeric zero.
 pub struct SparseFactor {
     backend: HelixLu,
+    workers: usize,
     jacobian: crate::sparse_lu::JacobianChanges,
     // Only matrix-dependent checks can be reused for another RHS.
     // Keep the CSR rank and weak-reference flags separate because
@@ -2897,17 +2941,22 @@ fn project_homogeneous(flat: &FlatRows, map: &[usize], csc: &[f64], b: &[f64], x
 
 impl SparseFactor {
     pub fn analyze(a: &Matrix) -> Result<Self> {
-        Self::analyze_limited(a, usize::MAX)
+        Self::analyze_limited(a, 1, usize::MAX)
     }
 
-    fn analyze_limited(a: &Matrix, limit: usize) -> Result<Self> {
+    fn analyze_limited(a: &Matrix, workers: usize, limit: usize) -> Result<Self> {
         let slots = SparseSlots::analyze(a, false)?;
         let mut values = vec![0.; slots.csr_to_csc.len()];
-        for ((_, v), &dst) in a.rows().flatten().zip(&slots.csr_to_csc) {
-            values[dst] = *v;
+        if let Some(flat) = &a.flat {
+            slots.gather_frozen(&flat.entries, &mut values, 0, workers)?;
+        } else {
+            for ((_, v), &dst) in a.rows().flatten().zip(&slots.csr_to_csc) {
+                values[dst] = *v;
+            }
         }
-        let backend = HelixLu::analyze_limited(&slots.pattern, Some(&values), 1, None, limit)?;
-        Ok(Self::new(a, slots, backend, values, true))
+        let backend =
+            HelixLu::analyze_limited(&slots.pattern, Some(&values), workers, None, limit)?;
+        Ok(Self::new(a, slots, backend, workers, values, true))
     }
 
     /// Recompute weighted matching and scaling, reusing only an identical
@@ -2917,7 +2966,7 @@ impl SparseFactor {
         if !slot
             .slots
             .as_ref()
-            .is_some_and(|map| map.gather(a, &mut values))
+            .is_some_and(|map| map.gather(a, &mut values, 1))
         {
             *slot = PlanSlot::bind(a)?;
             for ((_, v), &dst) in a
@@ -2931,13 +2980,14 @@ impl SparseFactor {
         let slots = slot.slots.as_ref().unwrap().clone();
         let backend =
             HelixLu::analyze_with(&slots.pattern, Some(&values), 1, Some(&mut slot.symbolic))?;
-        Ok(Self::new(a, slots, backend, values, true))
+        Ok(Self::new(a, slots, backend, 1, values, true))
     }
 
     fn new(
         a: &Matrix,
         slots: Arc<SparseSlots>,
         backend: HelixLu,
+        workers: usize,
         values: Vec<f64>,
         numeric_matching: bool,
     ) -> Self {
@@ -2969,6 +3019,7 @@ impl SparseFactor {
             },
             residual_segments: vec![[0.; 3]; slots.residual_segments.len()],
             backend,
+            workers: workers.max(1),
             jacobian: Default::default(),
             map: FactorMap {
                 plan: slots,
@@ -3164,7 +3215,7 @@ impl SparseFactor {
 
     fn load(&mut self, a: &Matrix) -> Result<()> {
         self.invalidate_warnings();
-        if !self.map.plan.gather(a, &mut self.values) {
+        if !self.map.plan.gather(a, &mut self.values, self.workers) {
             return Err(error("sparse matrix structure changed"));
         }
         Ok(())
@@ -3207,12 +3258,9 @@ impl SparseFactor {
                     .update_linear(&self.values, Some(&self.changed_columns));
             }
         }
-        for (dst, &src) in self.values[start..]
-            .iter_mut()
-            .zip(&self.map.plan.csc_to_csr[start..])
-        {
-            *dst = entries[src].1;
-        }
+        self.map
+            .plan
+            .gather_frozen(entries, &mut self.values, start, self.workers)?;
         self.backend.update_linear(&self.values, None)
     }
 
@@ -3665,6 +3713,52 @@ impl SparseFactor {
         self.backend.pack(values)
     }
 
+    fn solve_rows(&mut self, a: &Matrix, b: &[f64], x: &mut [f64]) -> Result<()> {
+        // With a large dense root, subtree solves must remap the long
+        // serial tail. Run the pivot-order sweep alongside the independent
+        // reference check instead. Keep the full budget for numeric updates.
+        let split = self.row_warnings.is_none()
+            && self.workers > 1
+            && self.stats().nnz_off_block == 0
+            && self
+                .shape()
+                .is_some_and(|s| s.root_width >= 256 && s.root_flops_pct >= 25.);
+        if split {
+            self.backend.set_workers(1);
+        }
+        let backend = &self.backend;
+        let check = |diagonal: &mut [f64], queue: &mut [f64]| {
+            let rank = backend.rank_warning(a.dim());
+            let weak =
+                !rank && weak_reference_warning(|i| a.row(i).iter().copied(), diagonal, queue);
+            (rank, weak)
+        };
+        if !split {
+            // Borrow the solution as the component queue before loading b.
+            self.row_warnings
+                .get_or_insert_with(|| check(&mut self.work, x));
+            backend.solve_activity(b, x, &mut self.work, &mut self.reach);
+            return Ok(());
+        }
+        // Refinement only starts after the check and both sweeps finish.
+        let Refinement {
+            residual,
+            candidate,
+        } = &mut self.refinement;
+        residual.resize(b.len(), 0.);
+        candidate.resize(b.len(), 0.);
+        let jobs: [&mut (dyn FnMut() + Send); 2] = [
+            &mut || backend.solve_activity(b, x, &mut self.work, &mut self.reach),
+            &mut || self.row_warnings = Some(check(residual, candidate)),
+        ];
+        let result = parallel_jobs(jobs.into_iter(), 2, |job| {
+            job();
+            Ok(())
+        });
+        self.backend.set_workers(self.workers);
+        result
+    }
+
     pub fn solve(&self, rhs: &mut [f64], work: &mut [f64]) {
         self.backend.solve(rhs, work)
     }
@@ -3675,6 +3769,7 @@ impl SparseFactor {
     }
 
     pub(crate) fn set_workers(&mut self, workers: usize) {
+        self.workers = workers.max(1);
         self.backend.set_workers(workers);
     }
 
@@ -3824,8 +3919,7 @@ impl Lu {
     }
 
     fn sparse_limited(a: &Matrix, workers: usize, limit: usize) -> Result<Self> {
-        let mut factor = SparseFactor::analyze_limited(a, limit)?;
-        factor.backend.set_workers(workers);
+        let mut factor = SparseFactor::analyze_limited(a, workers, limit)?;
         // Analysis just assembled this exact CSC stamp for numeric matching.
         factor.backend.factor(&factor.values)?;
         Ok(Self::Sparse(Box::new(factor)))
@@ -4668,7 +4762,14 @@ impl Factorization {
 
     fn from_newton_plan(a: &Matrix, workers: usize, plan: &NewtonPlan) -> Self {
         let backend = HelixLu::from_newton_plan(plan.symbolic.clone(), workers);
-        let factor = SparseFactor::new(a, plan.slots.clone(), backend, vec![0.; a.nnz()], false);
+        let factor = SparseFactor::new(
+            a,
+            plan.slots.clone(),
+            backend,
+            workers,
+            vec![0.; a.nnz()],
+            false,
+        );
         Self {
             factors: Factors::Direct(Lu::Sparse(Box::new(factor))),
             metrics: Metrics {
@@ -5118,22 +5219,8 @@ impl Factorization {
     fn apply_into(&mut self, a: &Matrix, b: &[f64], mut x: Vec<f64>) -> Result<Vec<f64>> {
         match &mut self.factors {
             Factors::Direct(Lu::Sparse(f)) => {
-                // Borrow the solution as the component queue
-                // before loading the RHS. Only the first solve of a stamp
-                // needs the weak-reference check.
                 x.resize(b.len(), 0.);
-                if f.row_warnings.is_none() {
-                    let rank = f.backend.rank_warning(a.dim());
-                    let weak = !rank
-                        && weak_reference_warning(
-                            |i| a.row(i).iter().copied(),
-                            &mut f.work,
-                            &mut x,
-                        );
-                    f.row_warnings = Some((rank, weak));
-                }
-                f.backend
-                    .solve_activity(b, &mut x, &mut f.work, &mut f.reach);
+                f.solve_rows(a, b, &mut x)?;
                 Ok(x)
             }
             Factors::Direct(Lu::Dense(f)) => Ok(f.solve_into(b, x)),
