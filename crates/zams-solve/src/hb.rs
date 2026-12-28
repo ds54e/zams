@@ -429,7 +429,7 @@ struct System {
     omega: f64,
     dc_drive: Vec<f64>,
     drive: Spectrum,
-    // Additional wave-equation terms beyond the instantaneous MNA stamps.
+    // Wave equations and DC winding constraints beyond instantaneous MNA.
     waves: Vec<Vec<WaveTerm>>,
 }
 
@@ -621,6 +621,14 @@ impl Circuit {
 
     fn hb_wave_terms(&self, hz: f64) -> Result<Vec<WaveTerm>> {
         let mut terms = Vec::new();
+        // The tree already enforces each chord voltage at DC. Match DC
+        // Newton's -I_chord stamp in both the residual and its Jacobian.
+        // Every nonzero frequency retains the full winding flux law.
+        if hz == 0. {
+            for &crate::Node(i) in &self.core.dc_chords {
+                terms.push((i, i, Z::new(-1., 0.)));
+            }
+        }
         self.core.for_each_delay_stamp(|td, stamp| {
             let delay = phase(-TAU * (hz * td));
             for &(row, col, g) in stamp {

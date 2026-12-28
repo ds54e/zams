@@ -1,8 +1,11 @@
-//! Independent source drives for periodic shooting and harmonic balance.
-use super::{error, phase, Circuit, HbInputDiagnostic, Result, Source, Spectrum, GROUND, Z};
-use crate::circuit::SourceLimit;
+//! Independent drives and winding constraints for periodic shooting and HB.
+use super::{
+    error, phase, Circuit, HbInputDiagnostic, Matrix, Result, Source, Spectrum, GROUND, Z,
+};
+use crate::circuit::{ChargeModel, SourceLimit, StorageKind};
 use crate::complex::ComplexSum;
 use crate::{Node, PulseWaveform};
+use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
@@ -115,7 +118,120 @@ fn pwl_term(w: &crate::RepeatingPwl, cycles: usize, k: usize) -> Z {
     sum.value()
 }
 
+pub(super) type FluxRows = BTreeMap<usize, Vec<(usize, f64)>>;
+
 impl Circuit {
+    pub(crate) fn has_winding_chords(&self) -> bool {
+        !self.core.dc_chords.is_empty()
+    }
+
+    // Summing oriented KVL around a winding loop gives d(sum flux)/dt = 0.
+    // Integrate once so the arbitrary circulation is not a Floquet mode.
+    // Reuse the DC forest, excluding parallel pairs already integrated by
+    // the builder. The charge rows include mutual as well as self flux.
+    pub(super) fn loop_flux_rows(&self, charge: &Matrix) -> FluxRows {
+        let mut rows = FluxRows::new();
+        if !self.has_winding_chords() {
+            return rows;
+        }
+        let ground = charge.dim();
+        let mut tree = vec![vec![]; ground + 1];
+        let mut chords = Vec::new();
+        for &(p, n, branch, _) in &self.core.inductors {
+            let (a, b) = (p.0.min(ground), n.0.min(ground));
+            if self.core.dc_chords.binary_search(&branch).is_ok() {
+                chords.push((a, b, branch.0));
+            } else if !self.core.flux_loops.contains_key(&branch) {
+                tree[a].push((b, branch.0, 1.));
+                tree[b].push((a, branch.0, -1.));
+            }
+        }
+        let mut parent = vec![(0, 0, 0.); tree.len()];
+        let mut depth = vec![0usize; tree.len()];
+        for root in 0..tree.len() {
+            if tree[root].is_empty() || depth[root] != 0 {
+                continue;
+            }
+            depth[root] = 1;
+            let mut pending = vec![root];
+            while let Some(i) = pending.pop() {
+                for &(j, row, sign) in &tree[i] {
+                    if depth[j] == 0 {
+                        parent[j] = (i, row, sign);
+                        depth[j] = depth[i] + 1;
+                        pending.push(j);
+                    }
+                }
+            }
+        }
+        for (mut a, mut b, row) in chords {
+            let mut flux = BTreeMap::<usize, f64>::new();
+            let mut add = |i, sign: f64| {
+                for &(j, q) in charge.row(i) {
+                    *flux.entry(j).or_default() += sign * q;
+                }
+            };
+            add(row, 1.);
+            while a != b {
+                let (end, sign) = if depth[a] > depth[b] {
+                    (&mut a, 1.)
+                } else {
+                    (&mut b, -1.)
+                };
+                let (next, i, orientation) = parent[*end];
+                add(i, sign * orientation);
+                *end = next;
+            }
+            // Leave an exactly singular winding law singular.
+            let scale = flux.values().map(|q| q.abs()).fold(0., f64::max);
+            let scale = if scale > 0. { scale } else { 1. };
+            rows.insert(row, flux.into_iter().map(|(i, q)| (i, q / scale)).collect());
+        }
+        rows
+    }
+
+    // On the private shooting replay, hold the seed's loop flux fixed
+    // through Newton, the factored tangent and all small-signal sweeps.
+    pub(crate) fn prepare_shooting_flux(&mut self, seed: &[f64]) -> Result<()> {
+        if seed.len() != self.core.init.len() {
+            return Err(error("invalid winding flux seed dimension"));
+        }
+        // The builder already stamps self and mutual flux into the linear
+        // charge matrix. Integrate the loop using those winding rows.
+        let rows = self.loop_flux_rows(&self.core.q.lin);
+        let core = Arc::make_mut(&mut self.core);
+        core.retire_plans();
+        core.native_stamps.take();
+        core.dc_chords.clear();
+        let laws = &mut core.laws;
+        core.kvl.retain(|law| {
+            if !rows.contains_key(&law.row.0) {
+                return true;
+            }
+            laws.linear_branches[law.voltage_term].4 = 0.;
+            false
+        });
+        for (i, terms) in rows {
+            let row = Node(i);
+            let mut flux = 0.;
+            for &(j, g) in &terms {
+                core.linear_branches.push((row, GROUND, Node(j), GROUND, g));
+                flux += g * seed[j];
+            }
+            self.trapped_flux.push((row, flux));
+            core.g.replace_row(i, terms);
+            core.q.lin.replace_row(i, vec![]);
+            core.q.pat.replace_row(i, vec![]);
+            core.q.kind[i] = StorageKind::Linear;
+            core.storage_rows[i] = false;
+        }
+        core.q.pat.freeze();
+        core.q.sparse_linear_rows = ChargeModel::sparse_rows(&core.q.lin);
+        core.q.diagonal_charge = ChargeModel::diagonal(&core.q.lin, &core.q.floating_plate);
+        self.workspace = self.fresh_workspace();
+        Ok(())
+    }
+
     // PAC retains z = expr, y = dz/dt so the source perturbation reaches
     // the rate. Only the private y row has the off-diagonal -z charge.
     pub(crate) fn only_rate_storage(&self) -> bool {

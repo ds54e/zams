@@ -26,7 +26,11 @@ pub(super) fn set_period_step(sim: &mut Simulator, step: f64) {
     sim.config.max_step = cap;
 }
 
-pub(super) fn prepare_rates(sim: &mut Simulator, period: f64) -> Result<Vec<Node>> {
+pub(super) fn prepare_replay(sim: &mut Simulator, period: f64) -> Result<Vec<Node>> {
+    if sim.circuit.has_winding_chords() {
+        sim.circuit.prepare_shooting_flux(&sim.x)?;
+        sim.circuit.set_osdi_workers(sim.config.osdi_workers);
+    }
     if !sim.circuit.has_prescribed_rates() {
         return Ok(vec![]);
     }
@@ -146,7 +150,11 @@ fn storage_at_rest(sim: &Simulator, orbit: &shooting::ForcedOrbit, probe: Shooti
 }
 
 /// A driven periodic solution and its factored small-signal analyses.
-pub struct ForcedOrbit(shooting::ForcedOrbit, ClockCurrents);
+pub struct ForcedOrbit(
+    shooting::ForcedOrbit,
+    ClockCurrents,
+    Option<Box<(Simulator, Shooting)>>,
+);
 
 // Keep the readouts inherent so qualified calls and existing extension
 // traits select the same methods as on the underlying factored solution.
@@ -190,6 +198,19 @@ impl ForcedOrbit {
             }
             solve(sim, cfg)
         };
+        let finish = |sim: &Simulator, orbit: shooting::ForcedOrbit, currents| {
+            let replay = if sim.x.len() <= super::event_pac::DENSE_PAC_LIMIT
+                && sim.circuit.traits().nl_charge
+                && !sim.circuit.traits().osdi
+                && !sim.circuit.floating_charge_groups().is_empty()
+                && orbit.hb_report().is_none()
+            {
+                Some(Box::new((sim.replay(sim.snapshot()?.as_ref())?, cfg)))
+            } else {
+                None
+            };
+            Ok(Self(orbit, currents, replay))
+        };
         let step = rounded_period_step(sim, cfg.period);
         // With explicit ddt constraints the last LU amplifies roundoff
         // in integrated charge drift by 1/h. At a clock edge the seed
@@ -199,11 +220,14 @@ impl ForcedOrbit {
             && sim.circuit.only_rate_storage()
             && sim.config.initial_step == sim.config.max_step;
         if sim.circuit.channels.is_empty()
-            && (step.is_some() || sim.circuit.has_prescribed_rates() || rates_only)
+            && (step.is_some()
+                || sim.circuit.has_prescribed_rates()
+                || sim.circuit.has_winding_chords()
+                || rates_only)
         {
             let mark = sim.snapshot()?;
             return sim.with_isolated_replay(&mark, &mut None, |s| {
-                let plates = prepare_rates(s, cfg.period)?;
+                let plates = prepare_replay(s, cfg.period)?;
                 if let Some(step) = step {
                     set_period_step(s, step);
                 }
@@ -216,7 +240,7 @@ impl ForcedOrbit {
                     let n = (cfg.period / original).ceil();
                     for extra in 0..=8 {
                         match solve(s, probe) {
-                            Ok(orbit) => return Ok(Self(orbit, ClockCurrents::default())),
+                            Ok(orbit) => return finish(s, orbit, ClockCurrents::default()),
                             Err(e) if crate::circuit::is_fatal_osdi_error(&e) => return Err(e),
                             _ => (),
                         }
@@ -230,10 +254,10 @@ impl ForcedOrbit {
                 }
                 let orbit = shoot(s)?;
                 let currents = ClockCurrents::project(s, cfg.period, &plates, orbit.samples())?;
-                Ok(Self(orbit, currents))
+                finish(s, orbit, currents)
             });
         }
-        shoot(sim).map(|orbit| Self(orbit, ClockCurrents::default()))
+        finish(sim, shoot(sim)?, ClockCurrents::default())
     }
 
     /// Absolute time and MNA state from the initial strobe through the endpoint.
@@ -266,8 +290,39 @@ impl ForcedOrbit {
                     sideband: p.sideband * scale.recip(),
                 });
             }
+            if let Some(p) = self.projected_pac(hz, rhs, probe, sideband) {
+                return Ok(p);
+            }
         }
         result
+    }
+
+    // Stiff floating plates can lose different low bits on each
+    // matrix-free product. Project the period map once on coordinate
+    // columns, using only an exact replay of the accepted orbit.
+    fn projected_pac(
+        &self,
+        hz: f64,
+        rhs: &[Complex64],
+        probe: (Node, Node),
+        sideband: i32,
+    ) -> Option<PacPoint> {
+        let (sim, cfg) = self.2.as_deref()?;
+        let mut trial = sim.replay(sim.snapshot().ok()?.as_ref()).ok()?;
+        trial.circuit.tighten_shooting_stages();
+        trial.prepare_forced_shooting(sim.time + cfg.period);
+        trial.x = self.0.samples().next()?.1.into();
+        let warm = super::WarmStart {
+            period: cfg.period,
+            max_periods: 1,
+            atol: cfg.atol,
+            rtol: cfg.rtol,
+        };
+        let orbit = super::PeriodicOrbit::settle(&mut trial, warm).ok()?;
+        if !orbit.samples().eq(self.0.samples()) {
+            return None;
+        }
+        orbit.projected_pac(hz, rhs, probe, sideband).ok()
     }
 
     readouts! {

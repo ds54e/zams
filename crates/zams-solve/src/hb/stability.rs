@@ -770,7 +770,12 @@ impl Circuit {
         x: &[f64],
         h: f64,
     ) -> Result<Option<f64>> {
-        let pencil = self.transient_jacobians(t, x)?;
+        let mut pencil = self.transient_jacobians(t, x)?;
+        // The event mesh screens each frozen pencil before refinement.
+        // A dependent charge row here can mimic arbitrarily fast growth.
+        if !self.floating_charge_groups().is_empty() {
+            FloatingPlan::build(self, std::slice::from_ref(&pencil)).apply_one(&mut pencil)?;
+        }
         let rows = charge_rows(std::slice::from_ref(&pencil));
         if rows.is_empty() {
             return Ok(Some(0.));
@@ -2140,17 +2145,30 @@ fn floating_charge(c: &Circuit, samples: &[Jacobian]) -> Vec<Vec<usize>> {
         .collect()
 }
 
-fn group_charge_conserved(j: &Jacobian, group: &[usize], linear: &Matrix) -> bool {
+fn group_charge_conserved(j: &Jacobian, group: &[usize], c: &Circuit) -> bool {
     if group.len() < 2 {
         return false;
     }
-    // The topology already accounts for both plates of every linear
-    // capacitor. Test the device residual at its own scale. A large coupling
-    // capacitor must not set the roundoff allowance for a small ground return.
+    // When the entire structural component floats, both plates of every
+    // charge law belong to it. Check the assembled columns directly:
+    // subtracting a large coupling capacitor loses digits of a junction
+    // derivative. For a sampled subset or a possible ground return, keep
+    // the stricter device-only scale so a tiny shunt stays visible.
+    let groups = c.floating_charge_groups();
+    let isolated = groups
+        .binary_search_by_key(&group[0], |g| g[0])
+        .is_ok_and(|i| {
+            groups[i].len() == group.len()
+                && groups[i].iter().all(|r| group.binary_search(r).is_ok())
+        });
     let mut col_sums = BTreeMap::<usize, (f64, f64)>::new();
     for &r in group {
         for &(col, value) in j.1.row(r) {
-            let value = value - linear.get(r, col);
+            let value = if isolated {
+                value
+            } else {
+                value - c.core.q.lin.get(r, col)
+            };
             let entry = col_sums.entry(col).or_insert((0., 0.));
             entry.0 += value;
             entry.1 += value.abs();
@@ -2167,8 +2185,9 @@ fn group_charge_conserved(j: &Jacobian, group: &[usize], linear: &Matrix) -> boo
 // refinement mesh guarantees a constant invertible coordinate change (zero
 // artificial projection damping when capacitances vary over the period).
 struct FloatingPlan<'c> {
-    linear: &'c Matrix,
+    circuit: &'c Circuit,
     eliminations: Vec<(Vec<usize>, usize)>,
+    flux: super::drive::FluxRows,
     unresolved_shunt: bool,
 }
 
@@ -2176,8 +2195,9 @@ impl<'c> FloatingPlan<'c> {
     fn build(c: &'c Circuit, samples: &[Jacobian]) -> Self {
         let linear = &c.core.q.lin;
         let mut plan = Self {
-            linear,
+            circuit: c,
             eliminations: Vec::new(),
+            flux: c.loop_flux_rows(samples.first().map_or(linear, |j| &j.1)),
             unresolved_shunt: false,
         };
         let floating = floating_charge(c, samples);
@@ -2217,10 +2237,7 @@ impl<'c> FloatingPlan<'c> {
         };
         for mut group in floating {
             group.sort_unstable();
-            if samples
-                .iter()
-                .all(|j| group_charge_conserved(j, &group, linear))
-            {
+            if samples.iter().all(|j| group_charge_conserved(j, &group, c)) {
                 if group.iter().any(|&i| ground_return[i]) {
                     plan.unresolved_shunt = true;
                     return plan;
@@ -2234,7 +2251,7 @@ impl<'c> FloatingPlan<'c> {
 
     fn project<'a>(&self, samples: &'a [Jacobian]) -> Result<std::borrow::Cow<'a, [Jacobian]>> {
         let mut projected = std::borrow::Cow::Borrowed(samples);
-        if self.unresolved_shunt || !self.eliminations.is_empty() {
+        if self.unresolved_shunt || !self.eliminations.is_empty() || !self.flux.is_empty() {
             self.apply_all(projected.to_mut())?;
         }
         Ok(projected)
@@ -2246,8 +2263,12 @@ impl<'c> FloatingPlan<'c> {
                 "unresolved device charge return on a floating capacitor group",
             ));
         }
+        for (&row, terms) in &self.flux {
+            j.0.replace_row(row, terms.clone());
+            j.1.replace_row(row, Vec::new());
+        }
         for (group, hub) in &self.eliminations {
-            if !group_charge_conserved(j, group, self.linear) {
+            if !group_charge_conserved(j, group, self.circuit) {
                 return Err(error(
                     "floating charge conservation violated on refined stability mesh",
                 ));
@@ -2539,7 +2560,10 @@ fn assess_driven(
     // changing any pole. Test these constant diagonal pencils directly,
     // before a fast growing pole can be obscured by step damping.
     let driven = orbit_driven_blocks(c, orbit, &dc)?;
+    // The structural check for transient LU reuse also certifies
+    // constant pencils with coupled windings.
     if !traits.nonlinear()
+        || c.is_purely_linear_for_lu_reuse()
         || ports.is_empty() && driven.as_ref().is_some_and(|slots| slots.rows.is_empty())
     {
         let plan = FloatingPlan::build(c, std::slice::from_ref(&dc));

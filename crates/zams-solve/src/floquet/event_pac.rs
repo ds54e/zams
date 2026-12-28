@@ -3,6 +3,8 @@ use super::*;
 use crate::{adjoint::Tone, Circuit, Complex64 as Z, Source, StabilityPoint, GROUND};
 use std::f64::consts::TAU;
 
+pub(super) const DENSE_PAC_LIMIT: usize = 32;
+
 pub struct EventPacPoint {
     pub sideband: Z,
     pub strobe: Z,
@@ -38,7 +40,7 @@ impl<'a> Mesh<'a> {
         // For small maps one restart can cost more than a full projection.
         // Use the same coordinate columns as the Floquet test so cancellation
         // in stiff tangent stages cannot change the operator between products.
-        let matrix = (map.dimension() <= 32)
+        let matrix = (map.dimension() <= DENSE_PAC_LIMIT)
             .then(|| map.event_matrix())
             .transpose()?;
         Ok(Self {
@@ -168,6 +170,14 @@ impl<'a> Mesh<'a> {
             .collect()
     }
 
+    fn pac(&self, hz: f64, rhs: &[Z], (p, n): (Node, Node), sideband: i32) -> Result<PacPoint> {
+        let v = self.read(hz, rhs, &[p, n], sideband)?;
+        Ok(PacPoint {
+            strobe: v[0].strobe - v[1].strobe,
+            sideband: v[0].sideband - v[1].sideband,
+        })
+    }
+
     fn ratio(&self, hz: f64, probe: &str) -> Result<Z> {
         let (branch, p, n, source) = self.circuit.stability_probe(probe)?;
         if !matches!(source,Source::Dc(v) if *v==0.) {
@@ -193,6 +203,18 @@ impl<'a> Mesh<'a> {
     }
 }
 
+impl PeriodicOrbit {
+    pub(super) fn projected_pac(
+        &self,
+        hz: f64,
+        rhs: &[Z],
+        probe: (Node, Node),
+        sideband: i32,
+    ) -> Result<PacPoint> {
+        Mesh::new(self)?.pac(hz, rhs, probe, sideband)
+    }
+}
+
 impl EventOrbit {
     fn meshes(&self) -> Result<[Mesh<'_>; 2]> {
         if !self.forced {
@@ -207,17 +229,10 @@ impl EventOrbit {
         probe: impl Into<(Node, Node)>,
         sideband: i32,
     ) -> Result<EventPacPoint> {
-        let (p, n) = probe.into();
-        let read = |mesh: Mesh<'_>| -> Result<PacPoint> {
-            let v = mesh.read(hz, rhs, &[p, n], sideband)?;
-            Ok(PacPoint {
-                strobe: v[0].strobe - v[1].strobe,
-                sideband: v[0].sideband - v[1].sideband,
-            })
-        };
+        let probe = probe.into();
         let [a, b] = self.meshes()?;
-        let coarse = read(a)?;
-        let fine = read(b)?;
+        let coarse = a.pac(hz, rhs, probe, sideband)?;
+        let fine = b.pac(hz, rhs, probe, sideband)?;
         Ok(EventPacPoint {
             strobe: fine.strobe,
             sideband: fine.sideband,

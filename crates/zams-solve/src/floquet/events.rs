@@ -73,7 +73,7 @@ impl PeriodicOrbit {
                 s.prepare_event_shooting(factor, !strobe);
                 let mut plates = Vec::new();
                 if section.is_none() {
-                    plates = forced::prepare_rates(s, cfg.period)?;
+                    plates = forced::prepare_replay(s, cfg.period)?;
                     if let Some(step) = forced::rounded_period_step(s, cfg.period) {
                         forced::set_period_step(s, step);
                     }

@@ -72,6 +72,209 @@ fn shoot_fixed(
 }
 
 #[test]
+fn floating_junctions_behind_a_large_coupling_capacitor_decay() -> Result<()> {
+    let run = |workers, diode| -> Result<_> {
+        let (source, stage, node, peak) = if diode {
+            (
+                "10m",
+                "Rb vcc b 20k
+                 D1 b o dm
+                 R2 o 0 5k
+                 .model dm d(is=1e-14 cjo=1p)",
+                "o",
+                0.00940703,
+            )
+        } else {
+            (
+                "1m",
+                "Rb1 vcc b 20k
+                 Rb2 b 0 8k
+                 Q1 c b e qn
+                 Re e 0 100
+                 Rc vcc c 500
+                 .model qn npn(is=1e-16 bf=100 cje=1p cjc=0.3p tf=10p)",
+                "c",
+                0.0034175,
+            )
+        };
+        let c = crate::parse_netlist(&format!(
+            "V1 s 0 SIN(0 {source} 100meg)
+             Rs s a 50
+             Cs a b 10n
+             Vcc vcc 0 3
+             {stage}"
+        ))?;
+        c.set_osdi_workers(workers);
+        let out = c.node(node).unwrap();
+        let rhs = c.ac_rhs(Some("v1"))?;
+        let hb = c.harmonic_balance(1e8, 9)?;
+        close(2. * hb.harmonics[1][out.0].abs(), peak, 1e-4);
+        let pac = c.hb_pac(&hb, 1e5, &rhs)?[9][out.0];
+        let orbit = shoot_fixed(c, workers, 1e-8, 5e-11, 10)?;
+        let radius = orbit.leading_floquet()?[0].abs();
+        assert!(radius < 1.);
+        if diode {
+            // Independent two-state RK4 integration of the junction and
+            // coupling charges gives a 42 us recharge mode at T = 10 ns.
+            close(radius, 0.999763, 1e-6);
+        }
+        let response = orbit.pac(1e5, &rhs, out, 0)?.sideband;
+        assert!((response - pac).abs() < 1e-6, "{response:?} vs {pac:?}");
+        Ok(periodic_bits(
+            &hb,
+            &orbit,
+            &[radius, pac.re, pac.im, response.re, response.im],
+        ))
+    };
+    for diode in [true, false] {
+        assert_eq!(run(1, diode)?, run(4, diode)?);
+    }
+    Ok(())
+}
+
+fn periodic_bits(hb: &HarmonicBalance, orbit: &ForcedOrbit, values: &[f64]) -> Vec<u64> {
+    let mut bits: Vec<_> = hb
+        .harmonics
+        .iter()
+        .flatten()
+        .flat_map(|z| [z.re.to_bits(), z.im.to_bits()])
+        .collect();
+    for (t, x) in orbit.samples() {
+        bits.push(t.to_bits());
+        bits.extend(x.iter().map(|v| v.to_bits()));
+    }
+    bits.extend(values.iter().map(|v| v.to_bits()));
+    bits
+}
+
+#[test]
+fn winding_delta_keeps_ac_flux_and_constrains_only_dc_circulation() -> Result<()> {
+    let delta = |chord: &str, load: &str| {
+        crate::parse_netlist(&format!(
+            "V1 in 0 SIN(0.5 1 1meg)
+             R1 in a 50
+             L1 a out 10u
+             L2 out b 10u
+             L3 {chord} 10u
+             R2 out 0 100
+             R3 b 0 100
+             {load}"
+        ))
+    };
+    let run = |workers, chord| -> Result<_> {
+        let c = delta(chord, "")?;
+        c.set_osdi_workers(workers);
+        let out = c.node("out").unwrap();
+        let l3 = c.branch("l3").unwrap();
+        let rhs = c.ac_rhs(Some("v1"))?;
+        let hb = c.harmonic_balance(1e6, 3)?;
+        assert_eq!(hb.harmonics[0][l3.0], Z::default());
+        close(hb.harmonics[0][out.0].re, 0.25, 1e-13);
+        let (pac, noise) = linear_conversion(&c, &hb, out, 0.47701410818923257, workers)?;
+        let orbit = shoot_fixed(c, workers, 1e-6, 1e-8, 10)?;
+        let response = orbit.pac(1e5, &rhs, out, 0)?.sideband;
+        assert!((pac - response).abs() < 1e-10);
+        // The chord carries real AC current. Check the entire shooting
+        // waveform against the DC and complex fundamental of both probes.
+        for (t, state) in orbit.samples() {
+            let (s, a) = (TAU * 1e6 * t).sin_cos();
+            for (i, tol) in [(out.0, 1e-4), (l3.0, 1e-6)] {
+                let expected = hb.harmonics[0][i].re + 2. * (hb.harmonics[1][i] * Z::new(a, s)).re;
+                assert!(
+                    (state[i] - expected).abs() < tol,
+                    "{t} {} vs {expected}",
+                    state[i]
+                );
+            }
+        }
+        Ok(periodic_bits(
+            &hb,
+            &orbit,
+            &[pac.re, pac.im, response.re, response.im, noise],
+        ))
+    };
+    for chord in ["a b", "b a"] {
+        assert_eq!(run(1, chord)?, run(4, chord)?);
+    }
+    // Eliminating circulation must leave genuine growth detectable.
+    let c = delta("a b", "Gneg out 0 out 0 -0.02")?;
+    for err in [
+        c.harmonic_balance(1e6, 3).err().unwrap(),
+        shoot_fixed(c, 1, 1e-6, 1e-8, 10).err().unwrap(),
+    ] {
+        assert!(err.to_string().contains("unstable orbit"), "{err}");
+    }
+    Ok(())
+}
+
+fn linear_conversion(
+    c: &Circuit,
+    hb: &HarmonicBalance,
+    out: Node,
+    expected: f64,
+    workers: usize,
+) -> Result<(Z, f64)> {
+    use crate::linear::Backend;
+    let ac = c.map_ac_frequencies(&[1e6, 1e5], Some("v1"), workers, &Backend::Sparse, |p| p.x)?;
+    close(ac[0][out.0].abs(), expected, 1e-10);
+    let k = hb.harmonics.len() - 1;
+    let pac = c.hb_pac(hb, 1e5, &c.ac_rhs(Some("v1"))?)?;
+    for (i, &v) in hb.harmonics[1].iter().enumerate() {
+        assert!((v * Z::new(0., 2.) - ac[0][i]).abs() < 1e-11);
+        assert!((pac[k][i] - ac[1][i]).abs() < 1e-11);
+    }
+    let xf = c.hb_pxf(hb, 1e5, (out, GROUND))?.points[k].gains[0];
+    assert!((xf - ac[1][out.0]).abs() < 1e-11);
+    let noise = c.hb_pnoise_devices(hb, 1e5, [(out, GROUND); 2])?.output_psd[0][0].re;
+    let reference = c.noise_sweep(&[1e5], (out, GROUND), "v1", &Backend::Sparse)?;
+    close(noise, reference[0].output_psd, 1e-10);
+    Ok((pac[k][out.0], noise))
+}
+
+#[test]
+fn coupled_filter_uses_constant_poles_even_with_weak_damping() -> Result<()> {
+    let run = |workers, (r1, r2, chord, reference)| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let [input, a, mid, out] = ["in", "a", "b", "c"].map(|s| b.node(s));
+        let wave = AnalyticWaveform::parse("sin", &[0., 1., 1e6], 5e-9, 1e-6)?;
+        b.named_voltage("v1", input, GROUND, Source::Analytic(wave), Z::default())?;
+        b.resistor(input, a, r1);
+        let l1 = b.inductor(a, mid, 7e-6);
+        b.capacitor(mid, GROUND, 4e-10);
+        if chord {
+            // Make the second coupled winding close a loop.
+            b.inductor(a, out, 10e-6);
+        }
+        let l2 = b.inductor(mid, out, 9e-6);
+        b.capacitor(out, GROUND, 1.75e-9);
+        b.resistor(out, GROUND, r2);
+        b.mutual_inductance("k1", (l1, l2), (7e-6, 9e-6), -0.8);
+        let c = b.build()?;
+        c.set_osdi_workers(workers);
+        let hb = c.harmonic_balance(1e6, 9)?;
+        let (pac, noise) = linear_conversion(&c, &hb, out, reference, workers)?;
+        let rhs = c.ac_rhs(Some("v1"))?;
+        let orbit = shoot_fixed(c, workers, 1e-6, 5e-9, 10)?;
+        let response = orbit.pac(1e5, &rhs, out, 0)?.sideband;
+        let tol = if chord { 1e-10 } else { 1e-6 * pac.abs() };
+        assert!((pac - response).abs() < tol, "{response:?} vs {pac:?}");
+        Ok(periodic_bits(
+            &hb,
+            &orbit,
+            &[pac.re, pac.im, response.re, response.im, noise],
+        ))
+    };
+    for case in [
+        (2600., 4300., false, 0.02894169653215244),
+        (1e9, 1e9, false, 7.531541782043033e-8),
+        (2600., 4300., true, 0.02865525672395696),
+    ] {
+        assert_eq!(run(1, case)?, run(4, case)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn package_inductance_and_reverse_biased_diode_decay() -> Result<()> {
     let run = |workers, r, nh, mhz| -> Result<_> {
         let c = crate::parse_netlist(&format!(
