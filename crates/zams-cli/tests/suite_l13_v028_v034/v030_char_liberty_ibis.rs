@@ -138,26 +138,30 @@ fn first_pushout_failure_and_decided_glitch_free_latch() {
         assert!(!oracle::capture(&w, 1., true, 0., 1.));
     }
     let dir = Dir::new();
-    let (model, _) = dir.run(
-        false,
-        "cell=\"LATCH\"\nslews_ps=[24]\nloads_ff=[10]\nsettle_ps=320",
-        4,
-        false,
-    );
+    let spec = "cell=\"LATCH\"\nslews_ps=[24]\nloads_ff=[10]\nsettle_ps=320";
+    let (model, raw) = dir.run(false, spec, 1, false);
+    for threads in [4, 8] {
+        let (parallel, audit) = dir.run(false, spec, threads, false);
+        assert_eq!(model, parallel);
+        assert_eq!(bits(&raw), bits(&audit));
+    }
+    let data_arc = model.split_once("timing_type : combinational").unwrap().1;
     for kind in ["setup_falling", "hold_falling"] {
         let block = model.split_once(kind).unwrap().1;
         for name in ["rise_constraint", "fall_constraint"] {
             let tick = (table(block, name)[0] * 1e6).round() as i64;
             // Each production search independently re-probes the returned
             // tick and its predecessor. Rebuild the latch here with an independently stamped meter.
-            let pass = |t| latch_probe(kind.starts_with("hold"), name.starts_with("rise"), t);
+            let rise = name.starts_with("rise");
+            let d2q = table(data_arc, if rise { "cell_rise" } else { "cell_fall" })[0] * 1e-9;
+            let pass = |t| latch_probe(kind.starts_with("hold"), rise, t, d2q);
             assert!(pass(tick), "{kind} {name} {tick}");
             assert!(!pass(tick - 1), "{kind} {name} {}", tick - 1);
         }
     }
 }
 
-fn latch_probe(hold: bool, data_rise: bool, tick: i64) -> bool {
+fn latch_probe(hold: bool, data_rise: bool, tick: i64, d2q: f64) -> bool {
     let rise = data_rise != hold;
     let ramp: f64 = 24e-12 / (0.8 - 0.2);
     let p = (4. * ramp).max(320e-12 * 0.5);
@@ -219,8 +223,14 @@ fn latch_probe(hold: bool, data_rise: bool, tick: i64) -> bool {
         }
         w
     };
-    let reference = oracle::crossing(&run(false), 0.5, rise).unwrap() - clk;
-    oracle::capture(&run(true), 1., rise, clk, reference)
+    if hold {
+        let reference = oracle::crossing(&run(false), 0.5, rise).unwrap() - clk;
+        oracle::capture(&run(true), 1., rise, clk, reference)
+    } else {
+        // Check the published transparent delay from the actual D edge.
+        let data = clk - tick as f64 * 1e-15;
+        oracle::capture(&run(true), 1., rise, data, d2q)
+    }
 }
 
 #[test]

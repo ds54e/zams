@@ -152,6 +152,50 @@ fn nonlinear_lc_ppv_matches_central_differences_and_tank_scaling() {
 }
 
 #[test]
+fn ppv_tank_capacitor_to_dc_supply_matches_ground() {
+    let circuit = "Nonlinear LC oscillator
+Vdd rail 0 1.8
+R1 x 0 2k
+L1 x 0 10n
+C1 x 0 2p
+C2 x rail 800f
+B1 x 0 I='-0.0025*v(x)+0.0025*v(x)^3'
+Ikick 0 x PWL(0 0 10p 0 20p 30m 100p 30m 110p 0)
+.tran 5p 100n
+.end
+";
+    let deck = Deck::new(circuit);
+    let run = |threads| {
+        deck.run(
+            &[
+                "osc",
+                "osc.sp",
+                "--probe",
+                "v(x)",
+                "--sens",
+                "L1,C1,C2",
+                "--threads",
+                threads,
+                "--json",
+            ],
+            true,
+        )
+        .stdout
+    };
+    let one = run("1");
+    assert_eq!(one, run("4"));
+    assert_eq!(one, run("8"));
+    let biased = parse(std::str::from_utf8(&one).unwrap());
+    deck.write(&circuit.replace("C2 x rail", "C2 x 0"));
+    let grounded = parse(std::str::from_utf8(&run("1")).unwrap());
+    for name in ["L1", "C1", "C2"] {
+        let df = |doc: &Json| parameter(&doc["summary"], name)["df0_dp"].number();
+        assert!(df(&grounded) < 0.);
+        assert!((df(&biased) / df(&grounded) - 1.).abs() < 1e-6);
+    }
+}
+
+#[test]
 fn osc_preserves_autonomous_waveform_and_offers_human_ranking() {
     let deck = Deck::new(TANK);
     let pss = deck.pss("v(tank)");

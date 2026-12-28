@@ -130,6 +130,20 @@ impl Capture {
         Ok((t, w))
     }
 
+    // Match the transparent Liberty data arc, including its slew, load and
+    // integration window. The opening clock edge has a separate delay.
+    fn latch_data_delay(self, b: &mut Bench) -> Result<f64> {
+        let v = b.spec.rails[0];
+        let ramp = b.spec.ramp(self.data);
+        let data = Source::Pwl(b.edge(ramp, ramp, v, self.rise));
+        let w = Window::ramp(b.spec, ramp, 0);
+        let t = b.transient(v, &[data, Source::Dc(v)], Fixture::Load(self.load), w)?;
+        if !capture(&t.output, v, self.rise, w.mid, f64::INFINITY) {
+            return Err("invalid transparent latch reference".into());
+        }
+        Ok(crossing(&t.output, v / 2., self.rise).unwrap() - w.mid)
+    }
+
     pub fn constraints(self, b: &mut Bench) -> Result<[i64; 2]> {
         let (reference, w) = self.clock_arc(b, 0.)?;
         let v = b.spec.rails[0];
@@ -137,10 +151,21 @@ impl Capture {
         let safe = (w.mid / 8. * 1e15).floor() as i64;
         let mut edges = [0; 2];
         for (i, hold) in [false, true].into_iter().enumerate() {
+            let latch_setup = b.cell.name == "LATCH" && !hold;
+            let delay = if latch_setup {
+                self.latch_data_delay(b)?
+            } else {
+                c2q
+            };
             let mut probe = |tick| -> Result<bool> {
                 let (t, w) = self.trial(b, Some((hold, tick)), 0.)?;
                 let start = t.output.partition_point(|p| p.0 < w.start);
-                Ok(capture(&t.output[start..], v, self.rise, w.mid, c2q))
+                let launch = if latch_setup {
+                    w.mid - tick as f64 * 1e-15
+                } else {
+                    w.mid
+                };
+                Ok(capture(&t.output[start..], v, self.rise, launch, delay))
             };
             let edge = boundary(safe, (safe / 8).max(1), &mut probe)?
                 .ok_or("no passing/failing pushout bracket")?;

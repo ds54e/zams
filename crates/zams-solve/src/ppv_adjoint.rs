@@ -233,15 +233,27 @@ impl Mesh {
         let mut steps = Vec::new();
         let mut scale = vec![0_f64; n];
         let (mut low, mut high) = (x0[p], x0[p]);
-        for (i, (time, state)) in path.enumerate() {
+        // Use the shooting verification norm for every landing and the seam.
+        // Reconstructing the initial charge (e.g. across a biased capacitor)
+        // can change the last bits of an otherwise identical trajectory.
+        let matches = |a: &[f64], b: &[f64]| {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|(x, y)| {
+                    let bound = tol.atol + tol.rtol * x.abs().max(y.abs());
+                    bound.is_finite() && (x - y).abs() <= bound
+                })
+        };
+        for (i, (time, expected)) in path.enumerate() {
             if time != start + t * ((i + 1) as f64 / count as f64) || time <= sim.time {
                 return Err(error("shooting orbit does not match the fixed period mesh"));
             }
             sim.config.max_step = time - sim.time;
             let s = sim.fixed_mesh_step(time)?;
-            if s.last.as_ref() != state || !all_finite(&s.stage) || !all_finite(state) {
+            if !matches(&s.last, expected) || !all_finite(&s.stage) {
                 return Err(error("PPV replay diverged from verified shooting orbit"));
             }
+            // Linearize and contract on the same uninterrupted replay.
+            let state = &s.last;
             let tm = s.time_at(GAMMA);
             let c = &sim.circuit;
             let (gm, cm) = c.transient_jacobians(tm, &s.stage)?;
@@ -281,10 +293,7 @@ impl Mesh {
             || high - low < cfg.min_swing
             || samples[1].state[p] <= x0[p]
             || samples[2 * count - 1].state[p] >= x0[p]
-            || sim.x.iter().zip(x0).any(|(y, x)| {
-                let bound = tol.atol + tol.rtol * x.abs().max(y.abs());
-                !bound.is_finite() || (y - x).abs() > bound
-            })
+            || !matches(&sim.x, x0)
         {
             return Err(error("open, damped or unpinned oscillator orbit"));
         }
@@ -977,8 +986,11 @@ mod tests {
         assert!(PpvAdjoint::from_orbit(&sim, cfg, &orbit, &["Mn1.unknown"]).is_err());
         let mut changed = NOMINAL;
         changed[0] *= 2.;
-        let (other, _) = ring(changed, 1)?;
-        assert!(PpvAdjoint::from_orbit(&other, cfg, &orbit, &[]).is_err());
+        let (mut other, _) = ring(changed, 1)?;
+        // Align the mesh so only the altered dynamics can reject the replay.
+        other.time = sim.time;
+        let err = PpvAdjoint::from_orbit(&other, cfg, &orbit, &[]).unwrap_err();
+        assert!(err.to_string().contains("PPV replay diverged"), "{err}");
         orbit.period *= 1.01;
         assert!(PpvAdjoint::from_orbit(&sim, cfg, &orbit, &[]).is_err());
 

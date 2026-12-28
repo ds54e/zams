@@ -37,6 +37,7 @@ pub struct Mna {
     g: Matrix,
     c: Matrix,
     b: Columns,
+    floating: bool,
 }
 
 #[derive(Debug)]
@@ -118,10 +119,12 @@ fn component(g: &Matrix, skew: bool) -> Matrix {
 // A diagonally dominant symmetric matrix with nonnegative diagonal is
 // PSD. Bound the row slack downwards so rounding cannot grant this fast
 // path to a borderline row. This avoids fill on large grounded RC meshes.
-fn check_psd(a: &Matrix, name: &str) -> Result<()> {
+// Also recognize a resistor Laplacian, but only after the same PSD tests.
+fn check_psd(a: &Matrix, name: &str) -> Result<bool> {
     let invalid = || error(format!("non-passive PRIMA {name}"));
     let n = a.dim();
     let mut dominant = true;
+    let mut laplacian = true;
     let mut scale = Vec::with_capacity(n);
     for i in 0..n {
         let d = a.get(i, i);
@@ -129,6 +132,7 @@ fn check_psd(a: &Matrix, name: &str) -> Result<()> {
             return Err(invalid());
         }
         let mut slack = d;
+        let mut incident = 0.;
         for &(j, x) in a.row(i) {
             if j >= n || !x.is_finite() || a.get(j, i) != x {
                 return Err(invalid());
@@ -140,13 +144,19 @@ fn check_psd(a: &Matrix, name: &str) -> Result<()> {
                     return Err(invalid());
                 }
                 slack = (slack - x.abs()).next_down();
+                laplacian &= x < 0.;
+                incident -= x;
             }
         }
+        // The diagonal and the incident conductances can be accumulated
+        // in different orders. Bound their discrepancy locally, so a large
+        // conductance elsewhere cannot hide a real shunt on this row.
+        laplacian &= (d - incident).abs() <= a.row(i).len() as f64 * f64::EPSILON * d;
         dominant &= slack >= 0.;
         scale.push(d.sqrt());
     }
     if dominant {
-        return Ok(());
+        return Ok(false);
     }
 
     // Sparse LDLᵀ on the equilibrated upper triangle. The diagonal-relative
@@ -168,7 +178,8 @@ fn check_psd(a: &Matrix, name: &str) -> Result<()> {
     }
     let plan = Plan::build_interior(n, &ptr, &rows).map_err(|_| invalid())?;
     plan.factor_into(&values, &mut LdlWorkspace::new(&plan))
-        .map_err(|_| invalid())
+        .map_err(|_| invalid())?;
+    Ok(laplacian)
 }
 
 impl Mna {
@@ -267,9 +278,10 @@ impl Mna {
         if (0..n).any(|i| g.row(i).iter().any(|&(j, x)| j >= n || !x.is_finite())) {
             return Err(error("invalid PRIMA conductance entry"));
         }
-        check_psd(&component(&g, false), "symmetric part of G")?;
+        let floating = check_psd(&component(&g, false), "symmetric part of G")?
+            && (0..n).all(|i| g.row(i).iter().all(|&(j, x)| g.get(j, i) == x));
         check_psd(&c, "storage C")?;
-        Ok(Self { g, c, b })
+        Ok(Self { g, c, b, floating })
     }
 
     pub fn blocks(&self) -> (&Matrix, &Matrix, &[Vec<f64>]) {
@@ -432,6 +444,19 @@ fn extend_basis(v: &mut Columns, mut block: Columns, limit: usize) -> Result<()>
 }
 
 // Only compute one triangle and reflect it with the correct parity.
+fn reflect(triangle: Columns, skew: bool) -> Matrix {
+    let mut reduced = Matrix::new(triangle.len());
+    for (j, col) in triangle.iter().enumerate() {
+        for (i, &x) in col.iter().enumerate() {
+            reduced.add(i, j, x);
+            if i != j {
+                reduced.add(j, i, if skew { -x } else { x });
+            }
+        }
+    }
+    reduced
+}
+
 // The full-size temporary A v_j lives for one column per worker.
 fn project(a: &Matrix, v: &[Vec<f64>], skew: bool, workers: usize) -> Result<Matrix> {
     let mut triangle = vec![Vec::new(); v.len()];
@@ -441,16 +466,34 @@ fn project(a: &Matrix, v: &[Vec<f64>], skew: bool, workers: usize) -> Result<Mat
         col.extend(v[..end].iter().map(|u| dot(u, &av)));
         finite(col)
     })?;
-    let mut reduced = Matrix::new(v.len());
-    for (j, col) in triangle.iter().enumerate() {
-        for (i, &x) in col.iter().enumerate() {
-            reduced.add(i, j, x);
-            if i != j {
-                reduced.add(j, i, if skew { -x } else { x });
+    Ok(reflect(triangle, skew))
+}
+
+// Evaluate Vᵀ G V as the sum of resistor losses g (ΔV)ᵀ ΔV. Near DC
+// the first column is almost constant. Forming G v first can introduce
+// O(eps ||G||) spurious dissipation, much larger than the true loss.
+fn project_laplacian(g: &Matrix, v: &[Vec<f64>], workers: usize) -> Result<Matrix> {
+    let mut triangle = vec![Vec::new(); v.len()];
+    parallel(&mut triangle, workers, 1, |j, col| {
+        col.resize(j + 1, 0.);
+        let mut tail = vec![0.; j + 1];
+        for p in 0..g.dim() {
+            for &(m, x) in g.row(p) {
+                if m >= p {
+                    break;
+                }
+                let current = -x * (v[j][p] - v[j][m]);
+                for (i, u) in v[..=j].iter().enumerate() {
+                    let (sum, residual) = two_sum(col[i], current * (u[p] - u[m]));
+                    col[i] = sum;
+                    tail[i] += residual;
+                }
             }
         }
-    }
-    Ok(reduced)
+        axpy(col, 1., &tail);
+        finite(col)
+    })?;
+    Ok(reflect(triangle, false))
 }
 
 impl Mna {
@@ -488,9 +531,14 @@ impl Mna {
         if basis.is_empty() {
             return Err(error("empty PRIMA subspace"));
         }
-        let mut g = project(&component(&self.g, false), &basis, false, workers)?;
-        let skew = project(&component(&self.g, true), &basis, true, workers)?;
-        g.add_scaled(&skew, 1.);
+        let g = if self.floating {
+            project_laplacian(&self.g, &basis, workers)?
+        } else {
+            let mut g = project(&component(&self.g, false), &basis, false, workers)?;
+            let skew = project(&component(&self.g, true), &basis, true, workers)?;
+            g.add_scaled(&skew, 1.);
+            g
+        };
         let c = project(&self.c, &basis, false, workers)?;
         let b = self
             .b
@@ -558,6 +606,68 @@ struct AcPencil {
 }
 
 impl Mna {
+    // Each resistively connected wire has its own common voltage, even
+    // when coupled by capacitors. Make those rows/columns of G exactly
+    // zero: low-frequency Z amplifies a last-bit shunt as 1/omega².
+    fn relative_voltages(&self) -> Self {
+        let n = self.states();
+        let mut root = vec![n; n];
+        let mut pending = Vec::new();
+        for r in 0..n {
+            if root[r] != n {
+                continue;
+            }
+            root[r] = r;
+            pending.push(r);
+            while let Some(i) = pending.pop() {
+                for &(j, x) in self.g.row(i) {
+                    if x != 0. && root[j] == n {
+                        root[j] = r;
+                        pending.push(j);
+                    }
+                }
+            }
+        }
+
+        // x = T y, where x_i = y_root + y_i for non-root nodes. Tᵀ G T
+        // retains the non-root principal minor. Apply Tᵀ C T and Tᵀ B
+        // sparsely, reflecting one triangle to preserve exact symmetry.
+        let coordinates = |i: usize| std::iter::once(root[i]).chain((root[i] != i).then_some(i));
+        let mut g = Matrix::new(n);
+        let mut c = Matrix::new(n);
+        let mut b = vec![vec![0.; n]; self.ports()];
+        for i in 0..n {
+            if i != root[i] {
+                for &(j, x) in self.g.row(i) {
+                    if j != root[j] {
+                        g.add(i, j, x);
+                    }
+                }
+            }
+            for p in coordinates(i) {
+                for (out, v) in b.iter_mut().zip(&self.b) {
+                    out[p] += v[i];
+                }
+                for &(j, x) in self.c.row(i) {
+                    for q in coordinates(j) {
+                        if p <= q {
+                            c.add(p, q, x);
+                            if p != q {
+                                c.add(q, p, x);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            g,
+            c,
+            b,
+            floating: false,
+        }
+    }
+
     fn ac_pencil(&self, response: Response) -> Result<AcPencil> {
         let n = self.states();
         let voltage_drive = response == Response::Admittance;
@@ -619,7 +729,11 @@ impl Mna {
             pattern,
             stamps,
             probes,
-        } = self.ac_pencil(response)?;
+        } = if self.floating {
+            self.relative_voltages().ac_pencil(response)?
+        } else {
+            self.ac_pencil(response)?
+        };
         let cache = ComplexSymbolicCache::default();
         let p = self.ports();
         BranchPool::map_sweep(
@@ -892,6 +1006,94 @@ mod tests {
             a.add(i, i, x);
         }
         a
+    }
+
+    #[test]
+    fn floating_rc_wire_preserves_common_mode_and_port_losses() -> Result<()> {
+        let ports = [(Node(0), GROUND), (Node(3), GROUND)];
+        let high = std::f64::consts::TAU * 1e10;
+        let low = high * 1e-6;
+        for (r, c) in [
+            ([73., 7., 16.], [48., 65., 17., 14.]),
+            ([72., 44., 18.], [6., 3., 7., 2.]),
+            ([500., 2., 3.], [6., 3., 7., 2.]),
+        ] {
+            let mut devices = Vec::new();
+            for (i, &ohms) in r.iter().enumerate() {
+                devices.push((Node(i), Node(i + 1), Element::Resistor(ohms)));
+            }
+            for (i, &ff) in c.iter().enumerate() {
+                devices.push((Node(i), GROUND, Element::Capacitor(ff * 1e-15)));
+            }
+            let full = Mna::from_rlc(4, &devices, &[], &ports)?;
+            // At low frequency the capacitors take current in proportion
+            // to their capacitance. Sum the losses on the three segments.
+            let mut resistance = [0.; 4];
+            for (i, &ohms) in r.iter().enumerate() {
+                let f = c[..=i].iter().sum::<f64>() / c.iter().sum::<f64>();
+                let current = [1. - f, -f];
+                for (j, z) in resistance.iter_mut().enumerate() {
+                    *z += ohms * current[j / 2] * current[j % 2];
+                }
+            }
+            let run = |workers| -> Result<_> {
+                let model = full.reduce(4, &[low, 0.65 * high], workers)?;
+                let mut bits = vec![];
+                for mna in [&full, &model.reduced] {
+                    let samples = mna.sweep(&[low, high], Response::Impedance, 0., workers)?;
+                    for (z, expected) in samples[0].matrix.iter().zip(resistance) {
+                        assert!((z.re - expected).abs() < 1e-9, "{z:?} vs {expected}");
+                    }
+                    for s in samples {
+                        bits.push(s.min_eigenvalue.to_bits());
+                        for z in s.matrix {
+                            bits.extend([z.re.to_bits(), z.im.to_bits()]);
+                        }
+                    }
+                }
+                Ok(bits)
+            };
+            let one = run(1)?;
+            assert_eq!(one, run(4)?);
+            assert_eq!(one, run(8)?);
+
+            devices.push((Node(1), GROUND, Element::Resistor(-1e9)));
+            assert!(Mna::from_rlc(4, &devices, &[], &ports).is_err());
+            // Even after assembly, a negative shunt with positive diagonal
+            // entries is distinguishable from stamp roundoff.
+            let mut active = full.g.clone();
+            active.add(1, 1, -1e-9);
+            assert!(Mna::new(active, full.c, full.b).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn capacitively_coupled_wires_keep_both_floating_modes() -> Result<()> {
+        let full = Mna::from_rlc(
+            4,
+            &[
+                (Node(0), Node(1), Element::Resistor(10.)),
+                (Node(2), Node(3), Element::Resistor(12.)),
+                (Node(1), Node(2), Element::Capacitor(2e-15)),
+                (Node(0), GROUND, Element::Capacitor(4e-15)),
+                (Node(1), GROUND, Element::Capacitor(3e-15)),
+                (Node(2), GROUND, Element::Capacitor(1e-15)),
+                (Node(3), GROUND, Element::Capacitor(3e-15)),
+            ],
+            &[],
+            &[(Node(0), GROUND), (Node(3), GROUND)],
+        )?;
+        let low = std::f64::consts::TAU * 1e4;
+        let model = full.reduce(4, &[low, low * 6.5e5], 4)?;
+        for mna in [&full, &model.reduced] {
+            let z = mna.sweep(&[low], Response::Impedance, 0., 1)?;
+            // Invert the common-mode capacitance [[9, -2], [-2, 6]] fF.
+            for (v, k) in z[0].matrix.iter().zip([6., 2., 2., 9.]) {
+                assert!((-low * v.im * 1e-15 - k / 50.).abs() < 1e-12);
+            }
+        }
+        Ok(())
     }
 
     #[test]

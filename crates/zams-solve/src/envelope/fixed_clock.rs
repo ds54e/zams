@@ -158,6 +158,7 @@ fn measure_cycle(
     sim: &mut Simulator,
     cycle: usize,
     end: f64,
+    nominal: [f64; 2],
     maps: &mut usize,
     observe: &mut impl FnMut(usize, &crate::DenseStep, &[f64]),
 ) -> Result<Strobe> {
@@ -165,13 +166,21 @@ fn measure_cycle(
         return Err(EnvelopeError::InvalidClock);
     }
     *maps += 1;
+    let start = sim.time;
     let state = sim.x.clone();
     let mut range: Vec<_> = state.iter().map(|&x| (x, x)).collect();
     let initial = sim.circuit.switches.clone();
     let mut switches = vec![];
     while sim.time < end {
         let before = sim.circuit.switches.clone();
-        let (step, _) = sim.step(end)?;
+        let (mut step, _) = sim.step(end)?;
+        // A PULSE edge can itself land next to a continuous load knot.
+        // Use the transient solver's coalescing rule for this adjacent pair.
+        // It excludes jumps, distinct fixed knots and delayed events.
+        if sim.time.next_up() == end && sim.circuit.coincident_pulse_end(sim.time, end, true) == end
+        {
+            sim.time = end;
+        }
         if sim.circuit.evolution.is_some() {
             return Err(EnvelopeError::UnsupportedHistory);
         }
@@ -186,6 +195,14 @@ fn measure_cycle(
             if a.on != b.on {
                 switches.push((i, b.on));
             }
+        }
+        // Dense integrals cover the exact clock window. Keep the simulator
+        // itself at the source knot so the next step starts on its right.
+        if step.start == start {
+            step.start = nominal[0];
+        }
+        if sim.time == end {
+            step.end = nominal[1];
         }
         observe(cycle, &step, &sim.x);
         sim.recycle_step(step);
@@ -363,10 +380,9 @@ impl FixedClock {
     fn follow(
         self,
         sim: &mut Simulator,
+        time: impl Fn(usize) -> f64,
         mut measure: impl FnMut(&mut Simulator, usize, f64, &mut usize) -> Result<Strobe>,
     ) -> Result<Envelope> {
-        let start = sim.time;
-        let time = |k: usize| (k as f64).mul_add(self.period, start);
         let mut run = Envelope::default();
         let mut gmres = GmresWorkspace::default();
         gmres.workers = sim.config.osdi_workers.clamp(1, 256);
@@ -525,8 +541,27 @@ pub(super) fn run_observed(
         if cfg.max_skip_cycles >= MIN_SKIP_CYCLES || c.traits().nonlinear() {
             s.prepare_clock_charge();
         }
-        Ok(cfg.follow(s, |sim, k, end, maps| {
-            measure_cycle(sim, k, end, maps, &mut observe)
+        let nominal = |k: usize| (k as f64).mul_add(cfg.period, sim.time);
+        // step() already merges a source just before its limit. A knot one
+        // ULP later would instead start the next cycle with no representable
+        // interior stage. Land on it for both exact cycles and skip trials.
+        let boundary = |k| {
+            let t = nominal(k);
+            if k > 0 && k < cfg.cycles && c.next_break(t) == Some(t.next_up()) {
+                t.next_up()
+            } else {
+                t
+            }
+        };
+        Ok(cfg.follow(s, boundary, |sim, k, end, maps| {
+            measure_cycle(
+                sim,
+                k,
+                end,
+                [nominal(k), nominal(k + 1)],
+                maps,
+                &mut observe,
+            )
         }))
     })?
 }
@@ -534,6 +569,66 @@ pub(super) fn run_observed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_load_knot_shares_the_clock_boundary() {
+        use crate::{parse_netlist, Config};
+
+        let clock = FixedClock::new(2e-6, 12);
+        let edge = 5. * clock.period;
+        for (delay, knot) in [
+            ("50n", edge.next_down()),
+            ("50n", edge),
+            ("50n", edge.next_up()),
+            ("0", edge.next_down()),
+            ("0", edge.next_up()),
+        ] {
+            let deck = format!(
+                "Vin in 0 12
+                 Vg clk 0 PULSE(0 1 {delay} 5n 5n 940n 2u)
+                 Vref ref 0 1
+                 Shi in sw clk 0 hs
+                 Slo sw 0 ref clk ls
+                 .model hs sw(ron=0.05 roff=1meg vt=0.5 vh=-0.05)
+                 .model ls sw(ron=0.04 roff=1meg vt=0.5 vh=-0.05)
+                 L1 sw coil 10u
+                 R1 coil out 0.05
+                 C1 out cap 47u
+                 Resr cap 0 .05
+                 Rload out 0 5
+                 Iload out 0 PWL(0 0 {knot:e} 0 10.01u 0.5)"
+            );
+            let run = |workers| {
+                let c = parse_netlist(&deck).unwrap();
+                let out = c.node("out").unwrap();
+                assert_eq!(c.next_break(knot.next_down()), Some(knot));
+                let config = Config {
+                    method: Method::TrBdf2,
+                    osdi_workers: workers,
+                    adaptive: false,
+                    initial_step: 40e-9,
+                    max_step: 40e-9,
+                    ..Config::default()
+                };
+                let mut sim = Simulator::new(c, config, vec![], true).unwrap();
+                let env = run_observed(&sim, clock, |_, d, _| {
+                    assert!(d.start.next_up() < d.end);
+                })
+                .unwrap();
+                sim.config.adaptive = true;
+                sim.advance(clock.cycles as f64 * clock.period).unwrap();
+                let last = env.strobes.last().unwrap().next[out.0];
+                assert!((last - sim.voltage(out)).abs() < clock.atol + clock.rtol * last.abs());
+                env.strobes
+                    .iter()
+                    .flat_map(|s| s.next.iter().map(|x| x.to_bits()))
+                    .collect::<Vec<_>>()
+            };
+            let one = run(1);
+            assert_eq!(one, run(4));
+            assert_eq!(one, run(8));
+        }
+    }
 
     #[test]
     fn rejects_degenerate_difference_directions() {
