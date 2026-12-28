@@ -777,16 +777,16 @@ fn psd() -> Option<()> {
             1.548751541740792e-17,
         ],
         [
-            2.7832231705986734e-15,
-            3.8174739163845717e-16,
-            1.4159981374243527e-16,
-            1.1758505595281917e-16,
-            1.151835801723617e-16,
-            1.1494343244503791e-16,
-            1.149194027468953e-16,
-            1.149155072839019e-16,
-            1.1476606461015441e-16,
-            1.015774931275227e-16,
+            2.7256838032874945e-15,
+            3.2420803883189126e-16,
+            8.406046238633071e-17,
+            6.00457047417668e-17,
+            5.764422897656098e-17,
+            5.740408132548427e-17,
+            5.738005910728486e-17,
+            5.737691161422636e-17,
+            5.730216784848413e-17,
+            5.0716502594543484e-17,
         ],
         [
             1.0026087758501437e-15,
@@ -845,8 +845,19 @@ fn psd() -> Option<()> {
                 )
             };
             let rows = noise(&deck);
+            // SPICE M counts independent copies. Native VBIC m also multiplies
+            // shot noise after scaling the branch currents.
+            let oracle = if i == 0 && flag == 1 {
+                let copies = (1..=4)
+                    .map(|n| format!("N{n} c b 0 0 dut sw_et=0 m=1"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                change(&deck, "N1 c b 0 0 dut sw_et=0 m=4", &copies)
+            } else {
+                deck.clone()
+            };
             let reference = b.ng(
-                &deck,
+                &oracle,
                 "noise v(c) Vin dec 1 1 1g\nsetplot noise1",
                 "onoise_spectrum inoise_spectrum",
             );
