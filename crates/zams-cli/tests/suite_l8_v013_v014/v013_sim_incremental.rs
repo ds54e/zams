@@ -34,14 +34,25 @@ C1 out 0 1p
     }
 
     fn run(&self, threads: &str, args: &[&str], success: bool) -> Output {
+        self.invoke("sim", "v(in),v(out)", threads, args, success)
+    }
+
+    fn invoke(
+        &self,
+        cmd: &str,
+        probes: &str,
+        threads: &str,
+        args: &[&str],
+        success: bool,
+    ) -> Output {
         let output = Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&self.0)
             .args([
-                "sim",
+                cmd,
                 "--netlist",
                 "rc.sp",
                 "--probe",
-                "v(in),v(out)",
+                probes,
                 "--threads",
                 threads,
             ])
@@ -51,7 +62,7 @@ C1 out 0 1p
         assert_eq!(
             output.status.success(),
             success,
-            "{args:?} {}",
+            "{cmd} {threads}T {args:?} {}",
             stderr(&output)
         );
         output
@@ -109,6 +120,58 @@ fn check_resume(output: &Output, time: f64) {
     );
     assert_eq!(field(output, "prefix_time=").parse::<f64>().unwrap(), time);
     assert_eq!(field(output, "verify_cold_0_ulp="), "true");
+}
+
+#[test]
+fn source_driven_charge_laws_restart_and_replay_at_one_and_four_threads() {
+    for (wave, law) in [
+        (
+            "PULSE(0 1 10n 1n 1n 40n 100n)",
+            "C1 a 0 C='100p*(1+0.5*v(a))'",
+        ),
+        ("SIN(0 1 10meg)", "C1 a 0 Q='100p*(v(a)+0.25*v(a)*v(a))'"),
+        (
+            "PWL(0 0 10n 1 50n 1 60n 0)",
+            "B1 a 0 I='100p*(1+0.5*v(a))*ddt(v(a))'",
+        ),
+    ] {
+        let dir = Fixture::new();
+        let path = dir.0.join("rc.sp");
+        let deck = format!(
+            "Driven charge\nV1 a 0 {wave}\nR1 a o 1k\nC2 o 0 10p\n{law}\n.tran 1n 100n 0 500p\n.end\n"
+        );
+        fs::write(&path, &deck).unwrap();
+        // The ideal drive masks the law at v(o). Its current observes dQ/dt.
+        let probes = "v(o),i(V1)";
+        let run = |cmd, threads, args: &[&str]| dir.invoke(cmd, probes, threads, args, true);
+        let plain = run("sim", "1", &[]).stdout;
+        let saved = run("sim", "4", &["--save-at", "30n", "--save-state", "state"]);
+        assert_eq!(saved.stdout, plain);
+        let restart = run("sim", "1", &["--restart", "state"]);
+        let resumed = std::str::from_utf8(&restart.stdout).unwrap();
+        let (_, suffix) = resumed.split_once('\n').unwrap();
+        assert_eq!(resumed.lines().count(), 71); // Header, then 31 through 100 ns.
+        assert!(plain.ends_with(suffix.as_bytes()));
+        for threads in ["1", "4"] {
+            for hit in [false, true] {
+                let sim = run("sim", threads, VERIFY);
+                assert_eq!(sim.stdout, plain);
+                assert_eq!(field(&sim, "cache_hit="), hit.to_string());
+                assert_eq!(field(&sim, "verify_cold_0_ulp="), "true");
+                let check = run("check", threads, VERIFY);
+                let report = String::from_utf8(check.stdout).unwrap();
+                assert!(report.contains(&format!("cache_hit={hit}")), "{report}");
+                assert!(report.contains("cold 0 ULP=true"), "{report}");
+            }
+        }
+        fs::write(path, deck.replace("100p*", "101p*")).unwrap();
+        let stale = dir.invoke("sim", probes, "1", &["--restart", "state"], false);
+        assert_eq!(stale.status.code(), Some(3), "{}", stderr(&stale));
+        assert!(stale.stdout.is_empty() && stderr(&stale).contains("mismatch"));
+        let edit = run("sim", "4", VERIFY);
+        check_resume(&edit, 0.);
+        assert_ne!(edit.stdout, plain);
+    }
 }
 
 #[test]

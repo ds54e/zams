@@ -99,13 +99,16 @@ impl<'a> Pending<'a> {
         let Some((path, _, deck)) = self.0.filter(|&(_, time, _)| sim.time >= time) else {
             return Ok(());
         };
+        // The solver binds prescribed derivatives to the source wiring and
+        // the original device law. Only startup and measurements belong in
+        // the CLI context. Validate both before creating any staging files.
+        let mut context = deck.startup_identity(&sim.circuit)?;
+        context.extend(measure::checkpoint::encode(readings)?);
         let stage = Scratch::in_dir(path.parent().ok_or("missing checkpoint directory")?)
             .map_err(crate::outcome::output)?;
         let tmp = stage.0.join("state");
-        let mut context = deck.startup_identity(&sim.circuit)?;
-        context.extend(measure::checkpoint::encode(readings)?);
         sim.save_analog_with_context(
-            fs::File::create(&tmp).map_err(crate::outcome::output)?,
+            fs::File::create_new(&tmp).map_err(crate::outcome::output)?,
             &context,
         )
         .map_err(|err| match &err {
