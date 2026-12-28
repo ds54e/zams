@@ -875,7 +875,8 @@ impl PassiveModel {
                     return Ok(None);
                 }
                 let (_, td) = p.line.scalar_impedance_delay()?;
-                if !band.is_finite() || band * td > 256. {
+                let cycles = band * td;
+                if !band.is_finite() || cycles > 256. {
                     return Err(error(
                         "out-of-band RLGC transient: rational grid budget exceeded",
                     ));
@@ -886,14 +887,19 @@ impl PassiveModel {
                     .collect();
                 let first = grid[1];
                 grid.splice(1..1, (1..=16).rev().map(|k| first * 2_f64.powi(-k)));
+                // Removing the through delay leaves a round trip in the
+                // reflection. Allow a conjugate pair per round-trip cycle
+                // plus up to two poles per low-frequency octave. Keep
+                // the small fits first, then try nearby orders below the
+                // estimate since excess poles can spoil the wavefront.
+                let ripple = ((4. * cycles).ceil() as usize).next_multiple_of(8);
+                let limit = (ripple + 32).min(256);
+                let orders = (16..=64)
+                    .step_by(8)
+                    .chain((68..=limit).rev().step_by(4).take(7));
                 let fit = p
                     .line
-                    .synthesize_scalar(
-                        p.reference,
-                        &grid,
-                        [16, 24, 32, 40, 48, 56, 64].into_iter(),
-                        p.dielectric.as_ref(),
-                    )
+                    .synthesize_scalar(p.reference, &grid, orders, p.dielectric.as_ref())
                     .map_err(|e| {
                         error(format!(
                             "out-of-band RLGC transient: cannot verify {band:e} Hz: {e}"
@@ -1193,6 +1199,31 @@ impl RlgcLine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_scalar_refits_keep_the_distributed_response_and_band_limit() -> Result<()> {
+        for (rs, gd) in [(1.5e-3, 0.), (0., 1.76e-11)] {
+            let mut line = RlgcLine::single(0.2, 5., 350e-9, 0., 140e-12);
+            line.rs = Some(vec![rs]);
+            line.gd = Some(vec![gd]);
+            let RlgcModel::Fitted { model, z0 } = line.transient_model(None)? else {
+                panic!()
+            };
+            let band = 0.35 / 35e-12;
+            let fit = model.refine_band(band, 0.)?.unwrap();
+            assert_eq!(fit.fit_band_hz(), Some(band));
+            assert_eq!(fit.passivity_scale(), 1.);
+            assert_eq!(fit.delays(), model.delays());
+            for k in 0..=257 {
+                let f = band * f64::from(k) / 257.;
+                for (a, b) in fit.scattering(f).into_iter().zip(line.scattering(f, z0)?) {
+                    assert!((a - b).abs() <= 0.002, "Rs={rs} Gd={gd} at {f} Hz");
+                }
+            }
+            assert!(model.refine_band(0.35 / 1e-12, 0.).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn dispersive_transmission_waits_for_the_high_frequency_front() -> Result<()> {

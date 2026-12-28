@@ -305,6 +305,112 @@ fn switched_matched_through_preserves_the_flight_front() -> Result<()> {
 }
 
 #[test]
+fn delayed_pole_drives_a_capacitive_receiver_without_launch_steps() -> Result<()> {
+    // Fit the matched channel on the Touchstone importer's training grid.
+    let hz: Vec<_> = (0..=1000)
+        .filter(|k| k % 5 != 3)
+        .map(|k| f64::from(k) * 2e7)
+        .collect();
+    let data: Vec<_> = hz
+        .iter()
+        .flat_map(|&f| {
+            let w = std::f64::consts::TAU * f;
+            let (s, c) = (-w * 310e-12).sin_cos();
+            let h = C::new(c, s) / C::new(1., w * 25e-12);
+            [C::default(), h, h, C::default()]
+        })
+        .collect();
+    let model = Arc::new(PassiveModel::fit(2, &hz, &data, 1, None)?);
+    for ff in [0., 1., 50., 200.] {
+        let mut b = CircuitBuilder::new();
+        let [src, tx, rx] = ["src", "tx", "rx"].map(|name| b.node(name));
+        b.voltage(
+            src,
+            GROUND,
+            Source::Pulse(PulseWaveform {
+                lo: 0.,
+                hi: 2.,
+                delay: 500e-12,
+                rise: 100e-12,
+                fall: 100e-12,
+                width: 2e-9,
+                period: 5e-9,
+            }),
+        );
+        b.resistor(src, tx, 50.);
+        b.resistor(rx, GROUND, 50.);
+        if ff > 0. {
+            b.capacitor(rx, GROUND, ff * 1e-15);
+        }
+        b.passive_nport(&[(tx, GROUND, 50.), (rx, GROUND, 50.)], model.clone())?;
+        let circuit = b.build()?;
+        // Unit ramp through the channel pole and (50 || 50) ohms times C,
+        // in ps. The falling edge starts 2100 ps after the rising edge.
+        let (p, q) = (25., 0.025 * ff);
+        let ramp = |t: f64| {
+            let lag = |tau: f64| {
+                if tau == 0. {
+                    0.
+                } else {
+                    tau * tau * (-t / tau).exp_m1()
+                }
+            };
+            if t <= 0. {
+                0.
+            } else {
+                (t + (lag(p) - lag(q)) / (p - q)) / 100.
+            }
+        };
+        let exact = |ps: f64| {
+            let t = ps - 810.;
+            ramp(t) - ramp(t - 100.) - ramp(t - 2100.) + ramp(t - 2200.)
+        };
+        for method in [
+            Method::SpiceTrap,
+            Method::Gear2,
+            Method::BackwardEuler,
+            Method::TrBdf2,
+        ] {
+            let run = |osdi_workers, rtol| -> Result<_> {
+                let config = Config {
+                    method,
+                    rtol,
+                    max_step: 20e-12,
+                    osdi_workers,
+                    ..Default::default()
+                };
+                let mut sim = Simulator::new(circuit.clone(), config, vec![], true)?;
+                let mut peak = 0_f64;
+                let mut crossing = 0.;
+                let mut ps = 20.;
+                while sim.time < 3.3e-9 {
+                    let (step, _) = sim.step(3.3e-9)?;
+                    let (a, b) = (step.first[rx.0], step.last[rx.0]);
+                    if a < 0.5 && b >= 0.5 {
+                        crossing = step.time_at((0.5 - a) / (b - a)) * 1e12;
+                    }
+                    peak = peak.max((b - exact(step.end * 1e12)).abs());
+                    while ps * 1e-12 <= step.end {
+                        let u = (ps * 1e-12 - step.start) / (step.end - step.start);
+                        peak = peak.max((step.node_at(rx, u) - exact(ps)).abs());
+                        ps += 20.;
+                    }
+                }
+                assert!(peak < 1e-3, "{method:?} {ff} fF: {peak} V");
+                if ff == 50. {
+                    assert!((crossing - 884.936).abs() < 0.1, "{method:?} {crossing} ps");
+                }
+                Ok((sim.trajectory_hash, peak.to_bits()))
+            };
+            for rtol in [1e-4, 1e-6] {
+                assert_eq!(run(1, rtol)?, run(4, rtol)?);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn mismatched_resonant_one_port_stays_passive_on_coarse_steps() -> Result<()> {
     // S = d (s² - 2s + 2)/(s² + 2s + 2) has constant magnitude d.
     // With 100 ohms in series, Vport/Vsrc = (1 + S)/(101 - 99 S).

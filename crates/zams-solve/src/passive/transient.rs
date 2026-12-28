@@ -349,6 +349,7 @@ impl Affine {
 enum WaveRule {
     Held,
     Projected,
+    Filtered,
     Linear,
     Trapezoidal { energy_step: f64 },
 }
@@ -462,6 +463,30 @@ impl PassiveModel {
         let td = self.delays[0];
         (self.modes.is_empty() && self.delayed_nport() && self.delays.iter().all(|&d| d == td))
             .then_some(2. * td)
+    }
+
+    // Both directions of a matched reciprocal two-port see the same
+    // total delay, even when the reference planes split it unequally.
+    // The entire flight can precede the rational core.
+    fn filtered_flight(&self) -> Option<f64> {
+        let [0., forward, reverse, 0.] = self.direct[..] else {
+            return None;
+        };
+        let td = self.delays[0] + self.delays[1];
+        (forward == reverse
+            && td.is_finite()
+            && !self.modes.is_empty()
+            && self.delayed_nport()
+            && self.modes.iter().all(|m| {
+                m.residue[0] == C::default()
+                    && m.residue[3] == C::default()
+                    && m.residue[1] == m.residue[2]
+            }))
+        .then_some(td)
+    }
+
+    fn interpolated_flight(&self) -> Option<f64> {
+        self.static_flight().or_else(|| self.filtered_flight())
     }
 
     fn arrival_delays(&self) -> Vec<f64> {
@@ -818,6 +843,10 @@ impl WaveState {
     // (1 - p k)x1 = (1 + p k)x0 - Re(p) k (u0 + u1), k = step/2.
     // For Re(p) < 0 the propagation factor stays inside the unit disk.
     fn resonant_trial(&self, end: f64) -> Trial {
+        self.driven_trial(end, &self.last_input)
+    }
+
+    fn driven_trial(&self, end: f64, previous: &[f64]) -> Trial {
         let h = end - self.time;
         // Bounded realness applies to the sum of residues evaluated at
         // one s = (2/step) (z-1)/(z+1). Warping individual terms can
@@ -840,7 +869,7 @@ impl WaveState {
             let mult = if m.pole.im == 0. { 1. } else { 2. };
             let start = states.len();
             for (j, &state) in x.iter().enumerate() {
-                let base = propagate * state + force * self.last_input[j];
+                let base = propagate * state + force * previous[j];
                 states.push(base);
                 slopes.push(force);
             }
@@ -865,11 +894,11 @@ impl WaveState {
         }
     }
 
-    // At knot k the preceding input cell ends on the left limit. A static
-    // flight has no modal subcells, so its core history can hold just the
+    // At knot k the preceding input cell ends on the left limit. A single
+    // flight needs no output history, so its core log can hold just the
     // exceptional right limits, keyed by the following cell's end. This
     // also represents a jump at zero without widening a 64-port history.
-    fn static_knot<'a>(
+    fn flight_knot<'a>(
         &'a self,
         input: &'a Window<'_>,
         jumps: &'a Window<'_>,
@@ -887,21 +916,40 @@ impl WaveState {
         (start, left, right)
     }
 
-    // With a common delay and no states there is only one arrival per
-    // knot. Replay every knot on the arrival mesh, so integrating a
-    // piecewise linear wave squared is exact on both meshes.
-    fn static_trial(&self, end: f64, delay: f64) -> Trial {
+    fn flight_trial(&self, end: f64, delay: f64) -> Trial {
         let n = self.model.ports();
-        let mut output = Affine::zero(n);
         let input = self.input.read();
         let jumps = self.core.read();
-        let k = input.arrival_cell(end, delay, end == self.time);
-        let knot = self.static_knot(&input, &jumps, k);
-        let (gain, received) = input.linear_flight(self.time, end, delay, k, knot);
-        let mut wave = [0.; MAX_PORTS];
-        for (slot, v) in wave.iter_mut().zip(received) {
-            *slot = v;
+        let sample = |t| {
+            let k = input.arrival_cell(t, delay, t == self.time);
+            let knot = self.flight_knot(&input, &jumps, k);
+            let (gain, received) = input.linear_flight(self.time, t, delay, k, knot);
+            let mut wave = [0.; MAX_PORTS];
+            for (slot, v) in wave.iter_mut().zip(received) {
+                *slot = v;
+            }
+            (gain, wave)
+        };
+        let (gain, wave) = sample(end);
+        if !self.model.modes.is_empty() {
+            // Integrate on the receiver's mesh. Both endpoints sample the
+            // linear launch, with the outgoing limit at the previous time.
+            let (_, previous) = sample(self.time);
+            let mut trial = self.driven_trial(end, &previous[..n]);
+            trial.rule = WaveRule::Filtered;
+            // Substitute the received wave (wave + gain * u) into both
+            // the stamp and the state update, including steps spanning td.
+            trial.output.bias = trial.output.eval(&wave[..n]);
+            for g in &mut trial.output.gain {
+                *g *= gain;
+            }
+            for (j, (base, slope)) in trial.states.iter_mut().zip(&mut trial.slopes).enumerate() {
+                *base += *slope * wave[j % n];
+                *slope = *slope * gain;
+            }
+            return trial;
         }
+        let mut output = Affine::zero(n);
         for (i, row) in self.model.direct.chunks_exact(n).enumerate() {
             let mut bias = 0.;
             for ((g, &d), &v) in output.gain[i * n..][..n].iter_mut().zip(row).zip(&wave) {
@@ -1072,8 +1120,8 @@ impl WaveState {
             return self.transport_trial(taps, end, endpoints);
         }
         if endpoints && self.model.delayed_nport() {
-            if let Some(delay) = self.model.static_flight() {
-                return self.static_trial(end, delay);
+            if let Some(delay) = self.model.interpolated_flight() {
+                return self.flight_trial(end, delay);
             }
             return self.delayed_trial(end);
         }
@@ -1247,7 +1295,7 @@ impl WaveState {
             let b = right - initial;
             match trial.rule {
                 WaveRule::Held => b * b,
-                WaveRule::Projected => ((a + 2. * b) / 3.).powi(2),
+                WaveRule::Projected | WaveRule::Filtered => ((a + 2. * b) / 3.).powi(2),
                 WaveRule::Linear => (a * a + a * b + b * b) / 3.,
                 WaveRule::Trapezoidal { .. } => (0.5 * (a + b)).powi(2),
             }
@@ -1295,7 +1343,9 @@ impl WaveState {
             let launches = [u[0], u[1], self.last_input[0], self.last_input[1]];
             self.input.push(self.time, trial.end, &launches)?;
             self.input.prune_launches(delay, trial.end);
-        } else if let (WaveRule::Linear, Some(delay)) = (trial.rule, self.model.static_flight()) {
+        } else if let (WaveRule::Linear | WaveRule::Filtered, Some(delay)) =
+            (trial.rule, self.model.interpolated_flight())
+        {
             let jumped = {
                 let input = self.input.read();
                 let (_, left) = input.left_limit(input.ends().len(), &self.initial_input);
@@ -1413,7 +1463,7 @@ impl Channel {
         } else if time > self.state.time
             || self.state.model.through.is_some()
             || self.state.model.transport_taps().is_some()
-            || self.state.model.static_flight().is_some()
+            || self.state.model.interpolated_flight().is_some()
         {
             f(&self.at(time).output);
         } else {
@@ -1441,7 +1491,7 @@ impl Channel {
     // the chord of the full trial instead. Only correct prescribed waves:
     // keep the actual stamp for feedthrough and resolved changes in forcing.
     pub(crate) fn correct_ringing_rhs(&self, mid: f64, end: f64, rhs: &mut [f64]) {
-        if self.arrivals.is_empty() || self.steady {
+        if self.arrivals.is_empty() || self.steady || self.state.model.filtered_flight().is_some() {
             return;
         }
         let full = self.at(end);
@@ -1459,7 +1509,7 @@ impl Channel {
         }
     }
 
-    // Delayed launches are held over each accepted step, so their levels
+    // Projected launches are held over each accepted step, so their levels
     // arrive as jumps. The projected midpoint then keeps a fixed distance from
     // the chord however short the step, and LTE control cannot converge. Below
     // the launch mesh the stored wave has no curvature to resolve: move its
@@ -1468,7 +1518,12 @@ impl Channel {
     // endpoint must keep its prescribed wave. Return whether the RHS changed.
     pub(crate) fn correct_midpoint_rhs(&self, mid: f64, end: f64, rhs: &mut [f64]) -> bool {
         let state = &self.state;
-        if self.arrivals.is_empty() || self.steady || mid <= state.time || mid >= end {
+        if self.arrivals.is_empty()
+            || self.steady
+            || mid <= state.time
+            || mid >= end
+            || state.model.filtered_flight().is_some()
+        {
             return false;
         }
         let full = self.at(end);
@@ -1523,7 +1578,11 @@ impl Channel {
     }
 
     pub(crate) fn needs_delay_resolution(&self) -> bool {
-        !self.arrivals.is_empty()
+        // Resolve dispersive launches before they enter the flight history.
+        // Use the construction model since restart selects the source-band
+        // fit only after the step configuration has been checked.
+        let model = &self.original_model;
+        !self.arrivals.is_empty() || (model.through.is_some() && !model.modes.is_empty())
     }
     pub(crate) fn flight_time(&self) -> Option<f64> {
         self.state.model.delay_window().map(|(td, _)| td)
@@ -1563,7 +1622,10 @@ impl Channel {
         {
             let u: Vec<_> = self.waves.iter().map(|p| x[p.0]).collect();
             let changed = u.as_slice() != self.state.last_input.as_ref();
-            if changed || (model.through.is_some() && self.jump_arrives(self.state.time)) {
+            if changed
+                || ((model.through.is_some() || model.filtered_flight().is_some())
+                    && self.jump_arrives(self.state.time))
+            {
                 let mut y = Vec::new();
                 self.stamp(self.state.time, false, |law| y = law.eval(&u));
                 let reflected = model.through.is_some_and(|line| line.mismatch != 0.)
@@ -1612,11 +1674,11 @@ impl Channel {
             let (start, left, right) = self.state.dispersive_knot(line, &core, k);
             return start + line.td == time && left != right;
         }
-        if let Some(delay) = self.state.model.static_flight() {
+        if let Some(delay) = self.state.model.interpolated_flight() {
             let input = self.state.input.read();
             let jumps = self.state.core.read();
             let k = input.arrival_cell(time, delay, true);
-            let (start, left, right) = self.state.static_knot(&input, &jumps, k);
+            let (start, left, right) = self.state.flight_knot(&input, &jumps, k);
             return start + delay == time && left != right;
         }
         self.next_echo(time.next_down()) == Some(time)
@@ -2171,6 +2233,27 @@ mod tests {
         assert_eq!(step.last[rx.0], 0.);
         assert!((sim.voltage(rx) - 0.5).abs() < 1e-12);
         assert!((sim.passive_channel_energy(id) / delay - 1.).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_flight_preserves_a_jump_and_integrates_the_arriving_ramp() -> Result<()> {
+        let mode = crate::passive::Mode {
+            pole: C::new(-2., 0.),
+            residue: [0., 0.5, 0.5, 0.].map(|v| C::new(v, 0.)).to_vec(),
+        };
+        let mut channel = delayed_channel(vec![0.25, 0.75], vec![0., 0.25, 0.25, 0.], vec![mode])?;
+        channel.accept_jump(&[1., 0.]);
+        accept_waves(&mut channel, 0.5, &[2., 0.])?;
+        accept_waves(&mut channel, 1., &[2., 0.])?;
+        assert_eq!(channel.state.last_output[1], 0.);
+        assert!(channel.jump_arrives(1.));
+        channel.accept_jump(&[2., 0.]);
+        assert_eq!(channel.state.last_output[1], 0.25);
+        // At t = 1.25 the direct path sees 1.5. The pole sees a ramp
+        // from 1 to 1.5 with a trapezoidal forcing coefficient of 1/5.
+        accept_waves(&mut channel, 1.25, &[2., 0.])?;
+        assert!((channel.state.last_output[1] - 0.625).abs() <= f64::EPSILON);
         Ok(())
     }
 

@@ -706,6 +706,56 @@ Rl b 0 50
 }
 
 #[test]
+fn fast_dispersive_pcb_trace_matches_laplace_inversion() -> Result<()> {
+    let deck = "V1 in 0 PULSE(0 1 0 20p 20p 10n 20n)
+R1 in a 50
+O1 a 0 b 0 m
+.model m LTRA(len=0.2 l=350n c=140p r=5 rs=1.5e-3 gd=1.76e-11)
+R2 b 0 50";
+    let circuit = parse_netlist(deck)?;
+    let far = circuit.node("b").unwrap();
+    let run = |osdi_workers| -> Result<_> {
+        let config = Config {
+            method: zams_solve::Method::SpiceTrap,
+            max_step: 10e-12,
+            osdi_workers,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(circuit.clone(), config.clone(), vec![], true)?;
+        sim.advance(700e-12)?;
+        if osdi_workers == 4 {
+            let mut image = Vec::new();
+            sim.save_analog(&mut image)?;
+            (sim, _) =
+                Simulator::from_analog_checkpoint(circuit.clone(), config, true, &image[..])?;
+        }
+        // Numerical inversion of the matched distributed S21 times
+        // (1 - exp(-s tr)) / (2 tr s²), with tr = 20 ps.
+        for (ps, expected) in [
+            (1399., 0.),
+            (1450., 0.1179),
+            (1500., 0.3365),
+            (1600., 0.4217),
+            (2000., 0.4654),
+        ] {
+            sim.advance(ps * 1e-12)?;
+            let v = sim.voltage(far);
+            assert!((v - expected).abs() < 1e-3, "{ps} ps: {v}");
+        }
+        Ok((sim.trajectory_hash, sim.voltage(far).to_bits()))
+    };
+    assert_eq!(run(1)?, run(4)?);
+    // Without skin loss the first part of the wavefront is particularly
+    // sensitive to the fit's out-of-band feedthrough.
+    let dielectric = parse_netlist(&deck.replace(" rs=1.5e-3", ""))?;
+    let far = dielectric.node("b").unwrap();
+    let mut sim = Simulator::new(dielectric, Config::default(), vec![], true)?;
+    sim.advance(1440e-12)?;
+    assert!((sim.voltage(far) - 0.092256).abs() < 1e-3);
+    Ok(())
+}
+
+#[test]
 fn dispersive_line_delays_a_ramp_launched_after_startup() -> Result<()> {
     let deck = "delayed launch
 V1 src 0 PWL(0 0 137p 0 2137p 1)

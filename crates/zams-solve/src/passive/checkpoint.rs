@@ -102,7 +102,9 @@ impl Channel {
             params.bytes(b"dispersive RLGC through delay");
             params.numbers(&[line.td, line.mismatch, line.dc]);
         }
-        if m.delayed_nport() {
+        if m.filtered_flight().is_some() {
+            params.bytes(b"linear launches before rational nport");
+        } else if m.delayed_nport() {
             // Older histories held point samples on both delay planes.
             params.bytes(b"conservative nport waves");
         }
