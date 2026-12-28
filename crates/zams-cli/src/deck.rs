@@ -1862,6 +1862,11 @@ impl<'a> DeckPlan<'a> {
             None
         };
         let artifact = if flags.contains_key("--vams") {
+            if cards.spectre.iter().any(crate::spectre::Template::has_ahdl) {
+                return Err(
+                    "ahdl_include requires offline prebuilt models and cannot use --vams".into(),
+                );
+            }
             Some(compile::build(flags)?)
         } else {
             if ["--cache-dir", "--openvaf-bin"]
@@ -2229,6 +2234,12 @@ impl<'a> DeckPlan<'a> {
         if self.embedded {
             crate::embedded::check_dependencies(&deck, &rf)?;
         }
+        let ahdl = spectre.filter(|s| !s.ahdl.is_empty());
+        if ahdl.is_some() && (!deck.libraries.is_empty() || self.artifact.is_some()) {
+            return Err(
+                "ahdl_include cannot use deck-supplied libraries or runtime compilation".into(),
+            );
+        }
         if let Some(paths) = self.flags.get("--osdi") {
             deck.libraries
                 .splice(0..0, crate::osdi_paths(paths).map(PathBuf::from));
@@ -2265,6 +2276,33 @@ impl<'a> DeckPlan<'a> {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut loaded_libraries = self.libraries(&requests, cache, |_, _| {})?;
+        if let Some(template) = ahdl {
+            for unit in template.ahdl.values() {
+                let request = unit.request()?;
+                let handles = self.libraries(std::slice::from_ref(request), cache, |_, _| {})?;
+                for module in &unit.modules {
+                    let name = &module.name;
+                    if !handles[0]
+                        .model_names()
+                        .any(|n| n.eq_ignore_ascii_case(name))
+                    {
+                        return Err(format!(
+                            "{}: missing AHDL descriptor {name}",
+                            request.path.display()
+                        )
+                        .into());
+                    }
+                    if loaded_libraries
+                        .iter()
+                        .any(|lib| lib.model_names().any(|n| n.eq_ignore_ascii_case(name)))
+                    {
+                        return Err(format!("ambiguous AHDL descriptor {name}").into());
+                    }
+                }
+                deck.libraries.push(request.path.clone());
+                loaded_libraries.extend(handles);
+            }
+        }
         // PDK lookup scans the flat instance list for referenced models.
         // A model-free hierarchy can go straight to the circuit builder.
         if self.artifact.is_none() && !deck.models.is_empty() {

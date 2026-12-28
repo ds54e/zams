@@ -1,0 +1,15 @@
+nature Voltage;
+    access = V;
+    units = "V";
+    abstol = 1e-6;
+endnature
+nature Current;
+    access = I;
+    units = "A";
+    abstol = 1e-12;
+endnature
+discipline electrical;
+    potential Voltage;
+    flow Current;
+    domain continuous;
+enddiscipline

@@ -1,5 +1,6 @@
 //! Extend Spectre at the card boundary. The solver's Spectre front end still
 //! binds the ordinary instances and elaborates one shared hierarchy.
+mod ahdl;
 mod alter;
 pub(crate) mod amsd;
 mod dcmatch;
@@ -278,10 +279,25 @@ fn expand_models(lines: &mut Vec<input::Line>) -> Result<Vec<usize>> {
 
 // Check the selected hierarchy before unused cells, analyses or alter epochs
 // can be filtered out. A language switch need not coincide with a boundary.
-fn validate_cells(lines: &[input::Line]) -> Result<()> {
+fn validate_cells(
+    flat: &mut input::Flat,
+    inputs: &mut BTreeSet<PathBuf>,
+    campaign: Option<&crate::cards::CampaignSources>,
+) -> Result<()> {
     let mut stack = Vec::new();
     let mut scope = sweep::ScopeDepth::default();
-    for line in lines {
+    let mut units = Vec::new();
+    for (index, line) in flat.lines.iter().enumerate() {
+        if let Some(args) = line.ahdl_args() {
+            let at = &line.origin;
+            let unit = flat
+                .conditions
+                .ahdl
+                .load(&at.file, args, inputs, campaign)
+                .map_err(|e| format!("{at}: ahdl_include {args}: {e}"))?;
+            units.push((index, unit));
+            continue;
+        }
         let in_block = scope.in_block();
         scope.top_level(line);
         if in_block {
@@ -308,13 +324,39 @@ fn validate_cells(lines: &[input::Line]) -> Result<()> {
             if !args.is_empty() && !matches {
                 return Err(format!("{at}: expected ends {name} (opened at {opening})").into());
             }
-        } else if !line.spice && cmd == "ahdl_include" && !args.starts_with('(') {
-            return Err(format!("{at}: unsupported Spectre ahdl_include {args}").into());
         }
     }
     // Let a still-open table or sweep diagnose its own missing close first.
     if let Some((name, opening, _)) = stack.last().filter(|_| !scope.in_block()) {
         return Err(format!("{opening}: missing ends {name}").into());
+    }
+    if !units.is_empty() {
+        // Check the whole source set before looking up an artifact. Multiple
+        // modules expand to separate declarations at the same lexical site.
+        let mut offsets = Vec::with_capacity(flat.lines.len() + 1);
+        let mut units = units.into_iter().peekable();
+        for (i, line) in std::mem::take(&mut flat.lines).into_iter().enumerate() {
+            offsets.push(flat.lines.len());
+            let Some((_, unit)) = units.next_if(|(index, _)| *index == i) else {
+                flat.lines.push(line);
+                continue;
+            };
+            let args = split(&line.text).1;
+            unit.request()
+                .map_err(|e| format!("{}: ahdl_include {args}: {e}", line.origin))?;
+            for (module, declaration) in unit.modules.iter().enumerate() {
+                let name = &declaration.name;
+                let mut model =
+                    input::Line::new(format!("model {name} {name}"), line.origin.clone(), false);
+                model.include = Some(std::sync::Arc::new(input::Include::Ahdl {
+                    unit: unit.clone(),
+                    module,
+                }));
+                flat.lines.push(model);
+            }
+        }
+        offsets.push(flat.lines.len());
+        flat.remap(&offsets);
     }
     Ok(())
 }
@@ -434,7 +476,6 @@ pub(crate) fn check_statement(
 fn lower_spice(lines: &mut Vec<input::Line>, inputs: &mut BTreeSet<PathBuf>) -> Result<bool> {
     // Structural replays and deferred cell-local includes read fresh cards.
     let mut changed = !expand_models(lines)?.is_empty();
-    validate_cells(lines)?;
     changed |= crate::cards::parasitics::expand(
         lines,
         |line| (&line.text, line.spice, Some(&line.origin)),
@@ -837,6 +878,7 @@ pub struct Template {
     devices: Option<SpiceTemplate>,
     bindings: BTreeMap<usize, Device>,
     pub(super) osdi: Option<(String, SourceLine)>,
+    pub(super) ahdl: BTreeMap<String, std::sync::Arc<ahdl::Unit>>,
     origins: Vec<Option<SourceLine>>,
     names: BTreeMap<usize, InstanceName>,
 }
@@ -861,6 +903,10 @@ fn compile_solver(text: &str, dir: &Path, origins: &[Option<SourceLine>]) -> Res
 }
 
 impl Template {
+    pub(super) fn has_ahdl(&self) -> bool {
+        !self.ahdl.is_empty() || self.variants.iter().any(Self::has_ahdl)
+    }
+
     pub(super) fn dc_source_rows(&self) -> Option<&crate::rows::RowAxis> {
         self.rows.as_ref().filter(|r| r.dc_operating_points)
     }
@@ -913,21 +959,8 @@ impl Template {
             cards.analysis.as_deref() == Some("dcmatch"),
         )?;
         let offsets = expand_models(&mut flat.lines)?;
-        if !offsets.is_empty() {
-            flat.translated = true;
-            for span in flat
-                .sections
-                .iter_mut()
-                .map(|s| &mut s.span)
-                .chain(&mut flat.control_blocks)
-            {
-                *span = offsets[span.start]..offsets[span.end];
-            }
-        }
+        flat.remap(&offsets);
         let has_alters = flat.lines.iter().any(alter::is_alter);
-        if has_alters || cards.invocation.sequential {
-            validate_cells(&flat.lines)?;
-        }
         flat.control.check_sweep(cards.analysis.as_deref())?;
         if let Some(inventory) = flat.conditions.inventory.take() {
             cards.original_cards = inventory;
@@ -1838,6 +1871,7 @@ impl Template {
             compile(&text)?
         };
         Ok(Self {
+            ahdl: declarations.ahdl_units(),
             epoch: None,
             variant_by_point: vec![],
             grid_points: vec![],

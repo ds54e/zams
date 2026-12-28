@@ -13,6 +13,19 @@ use std::{
 };
 use zams_solve::{SourceLine, SpiceTemplate};
 
+// Only the reader can attach validated native-code bindings. A deck cannot
+// forge one by spelling a model or a path in a card.
+pub(super) enum Include {
+    Deferred {
+        sources: super::ahdl::Sources,
+        depth: usize,
+    },
+    Ahdl {
+        unit: Arc<super::ahdl::Unit>,
+        module: usize,
+    },
+}
+
 #[derive(Clone)]
 pub(super) struct Line {
     pub spice: bool,
@@ -21,9 +34,15 @@ pub(super) struct Line {
     pub text: String,
     pub origin: SourceLine,
     pub outer: Option<Box<(String, SourceLine)>>,
+    pub include: Option<Arc<Include>>,
 }
 
 impl Line {
+    pub(super) fn ahdl_args(&self) -> Option<&str> {
+        let (cmd, args) = super::split(&self.text);
+        (!self.spice && cmd == "ahdl_include" && !args.starts_with('(')).then_some(args)
+    }
+
     pub(super) fn is_include(&self) -> bool {
         let (cmd, args) = super::split(&self.text);
         if self.spice {
@@ -65,6 +84,7 @@ impl Line {
             primary: false,
             inline: None,
             outer: None,
+            include: None,
         }
     }
 }
@@ -263,6 +283,21 @@ pub(super) struct Flat {
 }
 
 impl Flat {
+    pub(super) fn remap(&mut self, offsets: &[usize]) {
+        if offsets.is_empty() {
+            return;
+        }
+        self.translated = true;
+        for span in self
+            .sections
+            .iter_mut()
+            .map(|s| &mut s.span)
+            .chain(&mut self.control_blocks)
+        {
+            *span = offsets[span.start]..offsets[span.end];
+        }
+    }
+
     pub(super) fn control_runs(&self, wanted: Option<&str>) -> Vec<crate::cards::ControlRun> {
         // The batch VM dispatches the program by command site. Only standalone
         // transient runs need to be materialized as separate plot epochs.
@@ -412,6 +447,7 @@ struct Reader<'a> {
     inputs: &'a mut BTreeSet<PathBuf>,
     cache: IncludeCache<'a>,
     stack: Vec<crate::cards::IncludeTarget>,
+    parent_depth: usize,
     flat: Flat,
     in_section_include: bool,
     cells: usize,
@@ -437,10 +473,18 @@ impl<'i> Reader<'i> {
                 None,
             )],
             flat: Flat::default(),
+            parent_depth: 0,
             in_section_include: false,
             cells: 0,
             replayed: 0,
         }
+    }
+
+    fn deferred(&self) -> Arc<Include> {
+        Arc::new(Include::Deferred {
+            sources: self.flat.conditions.ahdl.clone(),
+            depth: self.parent_depth + self.stack.len() - 1,
+        })
     }
 
     // Keep logical output cards in deck order alongside native save statements.
@@ -610,6 +654,7 @@ impl<'i> Reader<'i> {
             }
             let params_alias = directive == ".params";
             if !spice {
+                let first = self.flat.lines.len();
                 match branches
                     .select(
                         &text,
@@ -621,6 +666,11 @@ impl<'i> Reader<'i> {
                     .map_err(at)?
                 {
                     None => {
+                        for i in first..self.flat.lines.len() {
+                            if self.flat.lines[i].is_include() {
+                                self.flat.lines[i].include = Some(self.deferred());
+                            }
+                        }
                         self.flat.translated = true;
                         previous = None;
                         continue;
@@ -732,6 +782,7 @@ impl<'i> Reader<'i> {
                         if spice && !cmd.starts_with('.') {
                             line.text.insert(0, '.');
                         }
+                        line.include = Some(self.deferred());
                         self.flat.lines.push(line);
                         self.flat.translated = true;
                         previous = None;
@@ -811,7 +862,7 @@ impl<'i> Reader<'i> {
             return Err(error(message));
         }
         let (path, section) = &key;
-        if self.stack.len() >= 128 {
+        if self.parent_depth + self.stack.len() >= 128 {
             return Err(error(format!(
                 "include depth exceeds 128 at {}",
                 path.display()
@@ -883,6 +934,7 @@ pub(super) fn select(
 ) -> Result<Flat> {
     let mut reader = Reader::new(path, inputs, campaign, invocation);
     reader.flat.conditions = conditions;
+    reader.flat.conditions.ahdl.set_deck(path, dir);
     let lines = src
         .trim_start_matches('\u{feff}')
         .lines()
@@ -901,6 +953,11 @@ pub(super) fn selected_include(
     // The file is part of the calling cell. Its own guards can also
     // depend on instance parameters.
     reader.cells = 1;
+    let Some(Include::Deferred { sources, depth }) = line.include.as_deref() else {
+        return Err(error("missing deferred Spectre include context"));
+    };
+    reader.flat.conditions.ahdl = sources.clone();
+    reader.parent_depth = *depth;
     reader.include(line, path.parent().unwrap())?;
     Ok(finish(reader)?.lines)
 }
@@ -921,7 +978,7 @@ fn finish(mut reader: Reader<'_>) -> Result<Flat> {
         }
         let top = depth.top_level(line);
         let (cmd, args) = super::split(&line.text);
-        if !line.spice && cmd != "include" {
+        if !line.spice && cmd != "include" && line.ahdl_args().is_none() {
             check_strings(&line.text).map_err(|e| located(Some(&line.origin), e))?;
         }
         if cmd.eq_ignore_ascii_case(".alter") {
@@ -950,6 +1007,7 @@ fn finish(mut reader: Reader<'_>) -> Result<Flat> {
         }
     }
     subckts.finish()?;
+    super::validate_cells(&mut reader.flat, reader.inputs, reader.cache.campaign)?;
     Ok(reader.flat)
 }
 

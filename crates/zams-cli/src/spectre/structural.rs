@@ -19,6 +19,7 @@ use zams_solve::{SourceLine, SpiceConditions};
 
 #[derive(Default)]
 pub(super) struct Conditions {
+    pub ahdl: super::ahdl::Sources,
     pub bindings: BTreeMap<String, String>,
     pub defaults: Option<BTreeMap<String, String>>,
     // The evaluated predicates identify a selected path through the source,
@@ -52,6 +53,7 @@ impl Conditions {
 // A sweep selects a nominal path per point. A trial can select another
 // path, including a different set of declarations and file-relative includes.
 pub(super) struct Replay {
+    ahdl: super::ahdl::Sources,
     invocation: crate::cards::Invocation,
     campaign: Option<Arc<crate::cards::CampaignSources>>,
     src: Arc<str>,
@@ -94,7 +96,10 @@ impl Replay {
         parameters.retain(|k, _| !source_steps.contains(k));
         let select = |defaults, trial: &Trial, inputs: &mut _| -> Result<_> {
             let values = crate::front::sampled_overrides(defaults, &parameters, key, trial)?;
-            let mut conditions = Conditions::default();
+            let mut conditions = Conditions {
+                ahdl: self.ahdl.clone(),
+                ..Default::default()
+            };
             bind_coordinates(
                 &mut conditions.bindings,
                 values.iter().map(|(k, &v)| (k, v)),
@@ -212,6 +217,7 @@ pub(super) fn compile(
     // A selected include or arm can supply its own amsd block. Always
     // merge it with the external config, never with the nominal block.
     let source = Source {
+        ahdl: flat.conditions.ahdl.clone(),
         nominal: flat.conditions.path.clone(),
         external: cards.cosim_config.take().map(Arc::new),
         src,
@@ -248,6 +254,7 @@ fn schedule(lines: &[Line]) -> Vec<(SourceLine, String)> {
 }
 
 struct Source<'a> {
+    ahdl: super::ahdl::Sources,
     nominal: Vec<bool>,
     external: Option<Arc<views::Config>>,
     src: &'a str,
@@ -353,6 +360,7 @@ impl Epoch<'_> {
             source.dir,
             &mut cards.inputs,
             Conditions {
+                ahdl: source.ahdl.clone(),
                 bindings,
                 ..Default::default()
             },
@@ -427,6 +435,7 @@ impl Epoch<'_> {
                 let defaults = layout.top_defaults()?;
                 if stats.names().any(|k| defaults.contains_key(k)) {
                     layout.replay = Some(Box::new(Replay {
+                        ahdl: source.ahdl.clone(),
                         invocation,
                         campaign: campaign.clone(),
                         src: src.get_or_insert_with(|| Arc::from(source.src)).clone(),
@@ -870,6 +879,7 @@ impl Branches {
                         inline: None,
                         primary: false,
                         outer: None,
+                        include: None,
                     });
                 } else if selected.replace(card).is_some() {
                     return Err("expected one Spectre statement per line".into());

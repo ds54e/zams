@@ -1,6 +1,11 @@
 mod dc;
 
-use super::{fields as tokens, input::Line, number, pwl, split};
+use super::{
+    ahdl::Unit,
+    fields as tokens,
+    input::{Include, Line},
+    number, pwl, split,
+};
 use crate::{
     front::parameters::{assignment_keys, split_assignments},
     Result,
@@ -8,6 +13,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
+    sync::Arc,
 };
 
 // Recognize the assignment boundary even when the value is missing or
@@ -895,9 +901,41 @@ impl Params {
     }
 }
 
+// An index in this declaration table, never a path or a deck-provided id.
+#[derive(Clone, Copy, PartialEq)]
+struct VaMasterId(usize);
+
+struct VaMaster {
+    unit: Arc<Unit>,
+    module: usize,
+    defaults: Vec<(String, String)>,
+}
+
+impl VaMaster {
+    fn model_card(&self, name: &str, overrides: &[(String, String)]) -> Result<String> {
+        let descriptor = &self.unit.modules[self.module].name;
+        let mut card = format!(".model {name} {descriptor}");
+        // An alter can add operands to the generated declaration. Keep their
+        // order and apply instance values last, including for OSDI aliases.
+        let replaced: BTreeSet<_> = overrides.iter().map(|(key, _)| key).collect();
+        let inherited = self
+            .defaults
+            .iter()
+            .filter(|(key, _)| !replaced.contains(key));
+        for (key, value) in inherited.chain(overrides) {
+            card.push_str(&format!(
+                " {key}={}",
+                Params::model_value(key, value.clone())?
+            ));
+        }
+        Ok(card)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Master {
     Cell(usize),
+    Ahdl(VaMasterId),
     Builtin,
     Osdi,
     Mos1,
@@ -921,6 +959,7 @@ pub(super) struct Declarations {
     pub(super) info: super::InfoCards,
     pub(super) use_waveform: bool,
     scopes: Vec<Scope>,
+    va: Vec<VaMaster>,
     globals: BTreeSet<String>,
     scope: usize,
     scope_at: Vec<usize>,
@@ -948,6 +987,7 @@ impl Declarations {
     // Defer guarded models, validation and duplicate checks to the selected body.
     pub(super) fn collect(lines: &[Line], cells_only: bool) -> Result<Self> {
         let mut scopes = vec![Scope::default()];
+        let mut va = Vec::new();
         let mut current = 0;
         let mut openings = Vec::new();
         let mut guards = super::parameters::Guards::default();
@@ -977,6 +1017,34 @@ impl Declarations {
                 } else if cells_only && cmd == "global" && tokens(args).map_err(at)?.is_empty() {
                     return Err(format!("{}: expected a node after global", line.origin).into());
                 }
+            }
+            if let Some(Include::Ahdl { unit, module }) = line.include.as_deref() {
+                let name = &unit.modules[*module].name;
+                let id = VaMasterId(va.len());
+                let words = tokens(&line.text).map_err(at)?;
+                let ["model", _, _, rest @ ..] = words.as_slice() else {
+                    return Err(format!("{}: invalid AHDL model declaration", line.origin).into());
+                };
+                va.push(VaMaster {
+                    unit: unit.clone(),
+                    module: *module,
+                    defaults: Params::read(rest)
+                        .and_then(|p| p.in_order(rest))
+                        .map_err(at)?,
+                });
+                let key = name.to_ascii_lowercase();
+                taken.insert(key.clone());
+                if scopes[current]
+                    .masters
+                    .insert(key, Master::Ahdl(id))
+                    .is_some()
+                    && !cells_only
+                {
+                    return Err(
+                        format!("{}: duplicate Spectre declaration {name}", line.origin).into(),
+                    );
+                }
+                continue;
             }
             if cells_only {
                 if let Some(name) = model_name(line) {
@@ -1226,6 +1294,7 @@ impl Declarations {
         let mut declarations = Self {
             use_waveform: true,
             scopes,
+            va,
             globals,
             dc_cards,
             analyses: BTreeMap::new(),
@@ -1265,6 +1334,13 @@ impl Declarations {
         }
         Ok(declarations)
     }
+    pub(super) fn ahdl_units(&self) -> BTreeMap<String, Arc<Unit>> {
+        self.va
+            .iter()
+            .map(|master| (master.unit.key.clone(), master.unit.clone()))
+            .collect()
+    }
+
     pub(super) fn top_level(&self, index: usize) -> bool {
         self.scope_at[index] == 0
     }
@@ -1535,6 +1611,11 @@ impl Declarations {
         let w = tokens(&line.text)?;
         let spice = |s| Ok(Some((true, s)));
         match w.as_slice() {
+            ["model", name, _, ..]
+                if let Some(Master::Ahdl(id)) = self.master(self.scope, name) =>
+            {
+                spice(self.va[id.0].model_card(name, &[])?)
+            }
             ["model", name, "mtline", rest @ ..] => spice(format!(
                 ".model {name} __cli_mtline {}",
                 super::mtline::operands(Params::read(rest)?.0)?
@@ -1650,6 +1731,36 @@ impl Declarations {
                     .and_then(|s| s.strip_suffix(')'))
                     .unwrap_or(&group);
                 match kind {
+                    Master::Ahdl(id) => {
+                        let master = &self.va[id.0];
+                        let module = &master.unit.modules[master.module];
+                        if pin_names(nodes).count() != module.ports {
+                            return Err(format!(
+                                "AHDL module {} expects {} terminals",
+                                module.name, module.ports
+                            )
+                            .into());
+                        }
+                        // A Verilog-A parameter belongs to the compiled model.
+                        // Give overrides a private model in the caller's scope,
+                        // leaving instance operands such as m on the device.
+                        let (overrides, instance): (Vec<_>, Vec<_>) = Params::read(rest)?
+                            .in_order(rest)?
+                            .into_iter()
+                            .partition(|(key, _)| module.parameters.contains(key));
+                        let model = if overrides.is_empty() {
+                            module.name.clone()
+                        } else {
+                            let tag = self.unique_name(format!("__ahdl_{index}"));
+                            self.grid_card = Some(self.va[id.0].model_card(&tag, &overrides)?);
+                            tag
+                        };
+                        let name = self.name(name, 'n');
+                        spice(format!(
+                            "{name} {nodes} {model} {}",
+                            Params::render_pairs(instance, false)?
+                        ))
+                    }
                     Master::Mos1 | Master::Osdi => {
                         if kind == Master::Mos1 {
                             self.device = Some(super::Device::Mos1);
@@ -2441,6 +2552,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ahdl_masters_resolve_forward_references_in_their_lexical_scope() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("deck.scs");
+        let mut sources = super::super::ahdl::Sources::default();
+        sources.set_deck(&file, &dir.0);
+        std::fs::write(
+            dir.0.join("cells.va"),
+            "module a(inout electrical p,n); endmodule
+            module b(inout electrical p); endmodule",
+        )?;
+        let unit = sources.load(&file, "cells.va", &mut BTreeSet::new(), None)?;
+        let mut lines = [
+            "subckt child (p)",
+            "d (p 0) a",
+            "e p b",
+            "model a a",
+            "model b b",
+            "ends",
+            "run dc",
+        ]
+        .map(|text| {
+            Line::new(
+                text.into(),
+                zams_solve::SourceLine {
+                    file: file.as_path().into(),
+                    line: 1,
+                },
+                false,
+            )
+        });
+        for module in 0..2 {
+            lines[3 + module].include = Some(Arc::new(Include::Ahdl {
+                unit: unit.clone(),
+                module,
+            }));
+        }
+        let mut table = Declarations::new(&lines)?;
+        let Some(Master::Ahdl(id)) = table.master(table.scope_at[1], "A") else {
+            panic!("missing local AHDL binding");
+        };
+        assert!(table.master(table.scope_at[2], "b") != Some(Master::Ahdl(id)));
+        assert!(!table.declared(6, "a"));
+        assert_eq!(table.cell_binding(1, "a"), Some(false));
+        let mut lower =
+            |line: &Line| table.lower(line, 1, &mut BTreeSet::new(), &mut pwl::Files::default());
+        let (spice, text) = lower(&lines[1])?.unwrap();
+        assert!(spice && text.trim() == "n__d p 0 a", "{text}");
+        lines[1].text = "d (p) a".into();
+        assert!(lower(&lines[1])
+            .unwrap_err()
+            .to_string()
+            .contains("2 terminals"));
+        Ok(())
+    }
+
+    #[test]
     fn spectre_bsource_laws_match_design_parameters() -> Result<()> {
         let dir = crate::Scratch::new()?;
         let path = dir.0.join("laws.scs");
@@ -2641,6 +2808,7 @@ V1 (in 0) vsource dc=1"
                 inline: None,
                 primary: false,
                 outer: None,
+                include: None,
                 origin: zams_solve::SourceLine {
                     file: std::path::Path::new("test.scs").into(),
                     line: 1,

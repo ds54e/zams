@@ -888,6 +888,7 @@ mod tests {
             inline: None,
             primary: false,
             outer: None,
+            include: None,
         }];
         Ok(Statistics::take(&mut lines)?.unwrap())
     }

@@ -810,6 +810,7 @@ impl Layout {
                 inline: None,
                 primary: false,
                 outer: None,
+                include: None,
             });
         }
         let mut declarations = Vec::new();
@@ -904,6 +905,7 @@ impl Layout {
                 inline: None,
                 primary: false,
                 outer: None,
+                include: None,
             });
         }
         if !declarations.is_empty() {

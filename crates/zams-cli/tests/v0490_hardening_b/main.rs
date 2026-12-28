@@ -13,6 +13,7 @@ mod wave_a;
 
 use wave_a::json;
 
+mod spectre_ahdl;
 mod v0430_cli_wave1_engines;
 mod v0430_cli_wave2_engines;
 mod v0490_inventory_doctor_hardening;

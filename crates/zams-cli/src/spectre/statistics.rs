@@ -441,6 +441,7 @@ mod tests {
                 inline: None,
                 primary: false,
                 outer: None,
+                include: None,
             }];
             let stats = Statistics::take(&mut lines)?.unwrap();
             let law = stats.laws("x").unwrap().process.as_ref().unwrap();
@@ -474,6 +475,7 @@ mod tests {
             inline: None,
             primary: false,
             outer: None,
+            include: None,
         }];
         let stats = Statistics::take(&mut lines)?.unwrap();
         for (name, nominal) in [("w", 1e-6), ("r", 20e3)] {
