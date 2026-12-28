@@ -1113,7 +1113,9 @@ impl Circuit {
     ) -> Result<(QpHarmonicBalance, f64)> {
         self.check_qp_band(&grid, [f1, f2])?;
         let (bias, tones) = self.hb_drives([f1, f2], lattice.orders())?;
-        let (circuit, dc, dc_drive) = self.hb_bias(bias)?;
+        let mut local = self.clone();
+        let open = local.separate_open_resistors()?;
+        let (circuit, dc, dc_drive) = local.hb_bias(bias)?;
         circuit.hb_check_osdi_time(f1.min(f2), |i| dc[i])?;
         let mut drive = vec![Vec::new(); grid.indices.len()];
         drive[0] = dc_drive.into_iter().map(|r| Z::new(r, 0.)).collect();
@@ -1171,6 +1173,9 @@ impl Circuit {
             blocks.solve_bands(1, &mut x[1..], &mut Vec::new(), super::Operator::Forward);
         }
         let (truncation_defect, residual_inf) = system.verify(&x, [f1, f2])?;
+        for band in &mut x {
+            open.restore(band);
+        }
         let orbit = QpHarmonicBalance {
             frequencies_hz: [f1, f2],
             fft_size: system.grid.size,

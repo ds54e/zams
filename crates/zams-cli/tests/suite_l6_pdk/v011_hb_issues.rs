@@ -26,6 +26,61 @@ fn success(out: &Output) -> &str {
     std::str::from_utf8(&out.stdout).unwrap()
 }
 
+#[test]
+fn open_subohm_resistor_preserves_hb_spectrum_and_readouts() {
+    let deck = "* half-wave detector
+V1 in 0 sin(0.4 0.2 1g)
+R1 in out 1k
+R2 out 0 1k
+D1 out 0 dm
+.model dm D is=1e-14 cjo=5f";
+    let two = deck.replace("V1 in 0", "V2 mid 0 sin(0 0.02 1.1g)\nV1 in mid");
+    for mode in [
+        &[][..],
+        &["--pac", "1meg", "--source", "V1"],
+        &["--pxf", "1meg"],
+        &["--pnoise", "1meg"],
+        &["--sens", "v(out)"],
+        &["--tones", "1g,1.1g"],
+    ] {
+        let mut args = vec!["hb", "--harmonics", "7"];
+        let input = if mode.starts_with(&["--tones"]) {
+            &two
+        } else {
+            args.extend(["--fund", "1g"]);
+            deck
+        };
+        if !mode.starts_with(&["--sens"]) {
+            args.extend(["--probe", "v(out)"]);
+        }
+        args.extend(mode);
+        let simulate = |stub: &str, threads| {
+            let deck = format!("{input}\n{stub}\n.end");
+            let mut args = args.clone();
+            args.extend(["--threads", threads]);
+            success(&run(&deck, &args)).to_owned()
+        };
+        let base = simulate("", "1");
+        let stub = simulate("Rs out x 0.1", "1");
+        assert_eq!(stub, simulate("Rs out x 0.1", "4"), "{mode:?}");
+        // The stub adds a named sensitivity, identically zero.
+        let mut rows = stub.lines();
+        if mode.starts_with(&["--sens"]) {
+            let rs = rows.find(|row| row.contains("\"rs\"")).unwrap();
+            assert!(rs
+                .split(',')
+                .skip(7)
+                .all(|v| v.parse::<f64>().unwrap() == 0.));
+        }
+        assert!(
+            stub.lines()
+                .filter(|row| !row.contains("\"rs\""))
+                .eq(base.lines()),
+            "HB result changed with an open resistor for {mode:?}"
+        );
+    }
+}
+
 fn oscillator(kick: &str) -> String {
     format!(
         "* LC negative-conductance oscillator with completed 200ps startup kick

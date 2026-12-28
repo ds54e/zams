@@ -152,6 +152,100 @@ fn open_branch_has_zero_current_at_every_harmonic() -> Result<()> {
     Ok(())
 }
 
+fn detector(stub: &str, second: bool) -> Result<Circuit> {
+    let input = if second {
+        "V1 in mid sin(0.4 0.2 1g)\nV2 mid 0 sin(0 0.02 1.1g)"
+    } else {
+        "V1 in 0 sin(0.4 0.2 1g)"
+    };
+    crate::parse_netlist(&format!(
+        "{input}
+         R1 in out 1k
+         R2 out 0 1k
+         D1 out 0 dm
+         .model dm D(is=1e-14 cjo=5f)
+         {stub}"
+    ))
+}
+
+#[test]
+fn open_resistor_keeps_the_full_driven_spectrum() -> Result<()> {
+    for second in [false, true] {
+        let solve = |c: &Circuit| -> Result<_> {
+            if second {
+                Ok(
+                    c.harmonic_balance_qp(1e9, 1.1e9, QpLattice::Diamond { order: 7 })?
+                        .harmonics,
+                )
+            } else {
+                Ok(c.harmonic_balance(1e9, 7)?.harmonics)
+            }
+        };
+        let base = detector("", second)?;
+        let reference = solve(&base)?;
+        let out = base.node("out").unwrap().0;
+        for stub in ["Rs out x 0.1", "Hs x out Hs 0.1"] {
+            let c = detector(stub, second)?;
+            let x = c.node("x").unwrap().0;
+            let run = |threads| -> Result<_> {
+                c.set_osdi_workers(threads);
+                let h = solve(&c)?;
+                assert_eq!(h.len(), reference.len());
+                for (band, expected) in h.iter().zip(&reference) {
+                    assert_eq!(bits(band[out]), bits(expected[out]), "{stub}");
+                    assert_eq!(band[x], band[out]);
+                    if let Some(i) = c.branch("hs") {
+                        assert_eq!(band[i.0], Z::default());
+                    }
+                }
+                Ok(h.into_iter().flatten().map(bits).collect::<Vec<_>>())
+            };
+            assert_eq!(run(1)?, run(4)?);
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn qp_open_branch_can_drive_a_voltage_observer() -> Result<()> {
+    // A voltage observer prevents separating the tip, but contributes
+    // no current to its KCL. QPHB still needs an exactly zero branch.
+    let observed = detector("Hs out x Hs 0.1\nEbuf copy 0 x 0 1", true)?;
+    let qp = observed.harmonic_balance_qp(1e9, 1.1e9, QpLattice::Diamond { order: 7 })?;
+    for band in qp.harmonics {
+        assert_eq!(band[observed.branch("hs").unwrap().0], Z::default());
+        let [out, copy] = ["out", "copy"].map(|name| band[observed.node(name).unwrap().0]);
+        assert!((out - copy).abs() < 1e-14);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn open_resistor_retains_probe_and_noise_currents() -> Result<()> {
+    use crate::floquet::{NoiseSource, NoiseSpectrum};
+
+    // A PAC test current injected at the open tip flows through the resistor.
+    // Conversely its own series noise is visible only across the resistor.
+    let c = detector("Rs out x 0.1", false)?;
+    let (out, x) = (c.node("out").unwrap(), c.node("x").unwrap());
+    let hb = c.harmonic_balance(1e9, 7)?;
+    let mut rhs = vec![Z::default(); hb.harmonics[0].len()];
+    rhs[x.0].re = 1.;
+    let pac = c.hb_pac(&hb, 1e6, &rhs)?;
+    assert!((pac[7][x.0] - pac[7][out.0] - Z::new(0.1, 0.)).abs() < 1e-12);
+
+    let noise = |pin| {
+        c.hb_pnoise(&hb, 1e6, pin, |_, _| {
+            Ok(vec![NoiseSource::between(out, x, NoiseSpectrum::White(1.))])
+        })
+    };
+    assert_eq!(noise((out, GROUND))?.output_psd, 0.);
+    assert!((noise((x, out))?.output_psd - 0.01).abs() < 1e-15);
+    Ok(())
+}
+
 #[test]
 fn load_pull_keeps_both_series_branch_currents() -> Result<()> {
     // The diode forces the Newton path without changing the ideal drive.

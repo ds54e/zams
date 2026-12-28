@@ -188,6 +188,7 @@ impl Circuit {
         if !local.osdi_periodic_memoryless() {
             return Err(error("QP conversion requires memoryless OSDI instances"));
         }
+        let open = local.separate_open_resistors()?;
         local.hb_instantaneous();
         let bias = orbit.harmonics[0].iter().map(|z| z.re).collect::<Vec<_>>();
         local.hb_check_osdi_time(f1.min(f2), |i| bias[i])?;
@@ -260,7 +261,7 @@ impl Circuit {
             pairs: differences.into_values().collect(),
         };
         let n = fine.size.iter().product();
-        PreparedConversion::from_slots(
+        let mut plan = PreparedConversion::from_slots(
             pattern,
             [n, coarse.size.iter().product()],
             layout,
@@ -274,6 +275,8 @@ impl Circuit {
                 coarse.transform(c, false);
             },
         )
-        .map_err(|err| err.into_error())
+        .map_err(|err| err.into_error())?;
+        plan.set_open_resistors(open);
+        Ok(plan)
     }
 }

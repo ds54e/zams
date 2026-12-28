@@ -12,6 +12,7 @@ pub(super) fn resolution_hint(needed: usize) -> String {
 
 pub(super) struct Tangent {
     system: System,
+    open: drive::OpenResistors,
     samples: Vec<Jacobian>,
     blocks: Blocks,
     check: Vec<Jacobian>,
@@ -163,6 +164,7 @@ impl Tangent {
             return Err(error("HB tangent requires memoryless OSDI instances"));
         }
         local.hb_check_osdi_time(orbit.frequency_hz, |i| orbit.harmonics[0][i].re)?;
+        let open = local.separate_open_resistors()?;
         local.hb_instantaneous();
         let n = knees.checked_grid(&local, orbit, k)?;
         let system = System {
@@ -209,6 +211,7 @@ impl Tangent {
         system.factor(&mut blocks, &samples)?;
         Ok(Self {
             system,
+            open,
             samples,
             blocks,
             check,
@@ -221,16 +224,22 @@ impl Tangent {
         (self.system.n, self.check.len(), self.shift)
     }
 
-    pub(super) fn solve(&self, rhs: Spectrum) -> Result<Spectrum> {
+    pub(super) fn solve(&self, mut rhs: Spectrum) -> Result<Spectrum> {
+        for band in &mut rhs {
+            self.open.rhs(band);
+        }
         let mut scratch = self.idle.lock().unwrap().pop().unwrap_or_default();
         scratch.precondition(&self.blocks, rhs);
         scratch.solve(&self.blocks, 1e-10, 32, |direction, grid, result| {
             self.system
                 .product_into(direction, &self.samples, grid, result);
         })?;
-        let x = std::mem::take(&mut scratch.matvec.input);
+        let mut x = std::mem::take(&mut scratch.matvec.input);
         self.idle.lock().unwrap().push(scratch);
         self.check_tail(&x)?;
+        for band in &mut x {
+            self.open.restore(band);
+        }
         Ok(x)
     }
 
@@ -243,6 +252,9 @@ impl Tangent {
             self.blocks
                 .solve_bands(0, columns, &mut work, Operator::Adjoint);
         };
+        for band in &mut rhs {
+            self.open.rhs(band);
+        }
         precondition(&mut rhs);
         let mut x = Spectrum::new();
         let mut scratch = self.idle.lock().unwrap().pop().unwrap_or_default();
@@ -267,6 +279,9 @@ impl Tangent {
         self.idle.lock().unwrap().push(scratch);
         unpack_into(&dx, dim, &mut x);
         self.check_adjoint_tail(&x)?;
+        for band in &mut x {
+            self.open.restore(band);
+        }
         Ok(x)
     }
 

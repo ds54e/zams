@@ -522,10 +522,9 @@ impl Circuit {
     ) -> Result<HbCrossNoisePoint> {
         let center = system.uncoupled_center();
         let readout = |selector: &Vec<Z>| -> Result<Adjoint> {
-            if let Some(factor) = &center {
+            if let Some(adjoint) = &center {
                 // HB uses Aᴴ rather than Aᵀ. The voltage selector is real.
-                let mut work = vec![Z::default(); selector.len()];
-                let mut h = factor.refined_adjoint(selector, &mut work)?;
+                let mut h = adjoint(selector)?;
                 for v in &mut h {
                     *v = v.conj();
                 }

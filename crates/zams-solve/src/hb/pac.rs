@@ -115,6 +115,7 @@ impl std::fmt::Debug for PreparedConversion {
 }
 
 struct ConversionTerms {
+    open: super::drive::OpenResistors,
     means: Vec<(f64, f64)>,
     // For constant tangents the sampled G and C are exact means. Keep them
     // for the noise residual without changing the PAC Fourier coefficients.
@@ -332,9 +333,8 @@ impl Circuit {
             SidebandAnalysis::Noise => system.uncoupled_center(),
             _ => None,
         };
-        let points = if let Some(factor) = center {
-            let mut work = vec![Z::default(); selector.len()];
-            let h = factor.refined_adjoint(&selector, &mut work)?;
+        let points = if let Some(adjoint) = center {
+            let h = adjoint(&selector)?;
             let gains: Vec<_> = drives.iter().map(|drive| drive.project_noise(&h)).collect();
             if gains.iter().any(|z| !z.is_finite()) {
                 return Err(error("non-finite HB noise gain"));
@@ -434,7 +434,12 @@ impl Circuit {
         let can_refine = matches!(analysis, SidebandAnalysis::Probe | SidebandAnalysis::Noise)
             && n == conversion_grid(k);
         let mut size = n;
-        let system = loop {
+        let open = if matches!(analysis, SidebandAnalysis::Probe | SidebandAnalysis::Noise) {
+            local.separate_open_resistors()?
+        } else {
+            Default::default()
+        };
+        let mut system = loop {
             match self.conversion_on_grid(orbit, analysis, &local, size, knees) {
                 Err(GridError::Refine(_)) if can_refine && size < MAX_GRID => {
                     size = (4 * size).min(MAX_GRID);
@@ -450,6 +455,7 @@ impl Circuit {
             &orbit.harmonics,
             super::tangent::verification_count(n),
         )?;
+        system.set_open_resistors(open);
         Ok(system)
     }
 
@@ -912,12 +918,17 @@ impl PreparedConversion {
             pattern,
             prototype: OnceLock::new(),
             terms: Arc::new(ConversionTerms {
+                open: Default::default(),
                 means,
                 constant,
                 shifts,
                 tail_samples: Vec::new(),
             }),
         })
+    }
+
+    pub(super) fn set_open_resistors(&mut self, open: super::drive::OpenResistors) {
+        Arc::get_mut(&mut self.terms).unwrap().open = open;
     }
 
     pub(super) fn at_center(
@@ -1143,7 +1154,9 @@ impl Conversion {
         self.bands.iter().map(|band| band.frequency_hz)
     }
 
-    pub(super) fn uncoupled_center(&self) -> Option<crate::sparse_lu::NoiseFactor<'_>> {
+    pub(super) fn uncoupled_center(
+        &self,
+    ) -> Option<impl Fn(&[Z]) -> Result<Vec<crate::complex::ComplexSum>> + '_> {
         let entries = self.terms.constant.as_ref()?;
         let band = &self.bands[self.bands.len() / 2];
         let tails = entries
@@ -1155,7 +1168,17 @@ impl Conversion {
                 Z::new(g - gm, (w * c - w * cm) + tail)
             });
         let factor = band.lu.noise_factor(tails);
-        factor.needs_refinement().then_some(factor)
+        if !factor.needs_refinement() {
+            return None;
+        }
+        Some(move |selector: &[Z]| {
+            let mut rhs = selector.to_vec();
+            self.terms.open.rhs(&mut rhs);
+            let mut work = vec![Z::default(); self.dim];
+            let mut h = factor.refined_adjoint(&rhs, &mut work)?;
+            self.terms.open.restore_refined(&mut h);
+            Ok(h)
+        })
     }
 
     pub(super) fn readout_adjoint(&self, selector: &[Z], stats: &mut HbPacStats) -> Result<Vec<Z>> {
@@ -1333,6 +1356,10 @@ impl Conversion {
             z,
             rhs,
         } = &mut *self.scratch.lock().unwrap();
+        // A congruence uses the same maps for forward and adjoint solves.
+        for band in x.chunks_exact_mut(self.dim) {
+            self.terms.open.rhs(band);
+        }
         mixed.resize(x.len(), Z::default());
         self.precondition_into(&mut x, op, work);
         self.mixing_into(&x, op, mixed);
@@ -1356,6 +1383,9 @@ impl Conversion {
             *v += Z::new(re, im);
         }
         stats.iterations += workspace.iterations;
+        for band in x.chunks_exact_mut(self.dim) {
+            self.terms.open.restore(band);
+        }
         if x.iter().any(|z| !z.is_finite()) {
             return Err(error("non-finite HB conversion solution"));
         }

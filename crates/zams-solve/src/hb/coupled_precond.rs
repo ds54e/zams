@@ -228,10 +228,9 @@ impl Circuit {
                 return Err(error("invalid HB Krylov bandwidth or restart dimensions"));
             }
         }
-        let (driven, seed) =
-            self.driven_hb_with_oversampling(f0, k, 1, self.hb_transient_control)?;
-        let (x, _, history) = driven.stationary(seed, Some(method))?;
-        Ok((driven.checked_orbit(self, f0, x)?, history))
+        let (orbit, _, history) =
+            self.solve_driven_hb(f0, k, 1, self.hb_transient_control, Some(method))?;
+        Ok((orbit, history))
     }
 }
 

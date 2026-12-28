@@ -477,6 +477,36 @@ impl HbDevices {
             nonlinear_inputs,
         }
     }
+
+    // A homogeneous one-term KCL row requires exact zero. A relative
+    // test on its lone current cannot accept even a roundoff-sized error.
+    fn open_currents(
+        &self,
+        circuit: &Circuit,
+        (g, c): &Jacobian,
+        waves: &[Vec<WaveTerm>],
+        driven: impl Fn(usize) -> bool,
+    ) -> Vec<usize> {
+        let mut open = Vec::new();
+        for (row, &linear) in self.linear_rows.iter().enumerate() {
+            if !linear || circuit.source_branch(row) || !c.row(row).is_empty() {
+                continue;
+            }
+            // Frozen sparsity can include a stored zero on the diagonal.
+            let mut terms = g.row(row).iter().filter(|&&(_, v)| v != 0.);
+            if let Some(&(col, gain)) = terms.next() {
+                if gain.abs() == 1.
+                    && circuit.source_branch(col)
+                    && terms.next().is_none()
+                    && !driven(row)
+                    && !waves.iter().flatten().any(|&(i, ..)| i == row)
+                {
+                    open.push(col);
+                }
+            }
+        }
+        open
+    }
 }
 
 #[derive(Default)]
@@ -869,10 +899,27 @@ impl Circuit {
         oversampling: usize,
         unsupported: Option<&str>,
     ) -> Result<(HarmonicBalance, usize)> {
-        let (driven, seed) = self.driven_hb_with_oversampling(f0, k, oversampling, unsupported)?;
-        let (harmonics, steps) = driven.stationary_counted(seed)?;
-        let orbit = driven.checked_orbit(self, f0, harmonics)?;
+        let (orbit, steps, _) = self.solve_driven_hb(f0, k, oversampling, unsupported, None)?;
         Ok((orbit, steps))
+    }
+
+    fn solve_driven_hb(
+        &self,
+        f0: f64,
+        k: usize,
+        oversampling: usize,
+        unsupported: Option<&str>,
+        method: Option<HbKrylov>,
+    ) -> Result<(HarmonicBalance, usize, Vec<KrylovWork>)> {
+        let mut local = self.clone();
+        let open = local.separate_open_resistors()?;
+        let (driven, seed) = local.driven_hb_with_oversampling(f0, k, oversampling, unsupported)?;
+        let (harmonics, steps, history) = driven.stationary(seed, method)?;
+        let mut orbit = driven.checked_orbit(&local, f0, harmonics)?;
+        for band in &mut orbit.harmonics {
+            open.restore(band);
+        }
+        Ok((orbit, steps, history))
     }
 
     /// Injection-locked divider with a SIN pump at division * f0. Supply
@@ -2009,30 +2056,16 @@ impl HbNewton for DrivenSystem {
 
     fn open_currents(&self) -> Vec<usize> {
         let system = &self.system;
-        let circuit = &system.workers[0];
-        let (g, c) = &self.jacobian;
-        let mut open = Vec::new();
-        for (row, &linear) in self.devices.linear_rows.iter().enumerate() {
-            if !linear || circuit.source_branch(row) || !c.row(row).is_empty() {
-                continue;
-            }
-            // Frozen sparsity can include a stored zero on the diagonal.
-            let mut terms = g.row(row).iter().filter(|&&(_, v)| v != 0.);
-            if let Some(&(col, gain)) = terms.next() {
-                if gain.abs() == 1.
-                    && circuit.source_branch(col)
-                    && terms.next().is_none()
-                    && system.dc_drive[row] == 0.
-                    && system.drive.iter().all(|b| b[row] == Z::default())
-                    // The load supplies a second current outside the circuit Jacobian.
-                    && !system.load.is_some_and(|load| load.kcl.contains(&super::Node(row)))
-                    && !system.waves.iter().flatten().any(|&(i, ..)| i == row)
-                {
-                    open.push(col);
-                }
-            }
-        }
-        open
+        self.devices
+            .open_currents(&system.workers[0], &self.jacobian, &system.waves, |row| {
+                // Load currents are outside the circuit Jacobian.
+                let loaded = system
+                    .load
+                    .is_some_and(|load| load.kcl.contains(&super::Node(row)));
+                loaded
+                    || system.dc_drive[row] != 0.
+                    || system.drive.iter().any(|b| b[row] != Z::default())
+            })
     }
 
     fn newton_sample(

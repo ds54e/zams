@@ -196,13 +196,20 @@ impl QpSystem {
 
     pub(super) fn continue_drive(
         &self,
-        x: Spectrum,
+        mut x: Spectrum,
         blocks: &mut Blocks,
         gain: impl Fn(f64) -> [f64; 2],
     ) -> Result<Spectrum> {
         let mut grid = PhaseGrid::default();
         let mut krylov = GmresWorkspace::default();
         let rails = dc_rails(&self.workers[0], &self.drive[1..]);
+        let open = self.devices.open_currents(
+            &self.workers[0],
+            &self.dc_jacobian,
+            &self.preconditioner.waves,
+            |row| self.drive.iter().any(|b| b[row] != super::Z::default()),
+        );
+        project_zeros(&mut x, &open);
         let dim = x[0].len();
         let mut samples = super::SampleScratch::default();
         let mut trial = Spectrum::new();
@@ -268,6 +275,7 @@ impl QpSystem {
                         // The DC seed has no sidebands. Preserve that exact
                         // constraint at a pinned rail through every update.
                         project_zeros(&mut input[1..], &rails);
+                        project_zeros(&mut input, &open);
                         guard.backtrack_into(&x, &input, &mut trial, |trial| {
                             samples.residual = std::mem::take(&mut product);
                             let trial = self.newton_sample(

@@ -109,6 +109,7 @@ pub(in super::super) fn reference(
         pattern,
         prototype: OnceLock::new(),
         terms: Arc::new(ConversionTerms {
+            open: Default::default(),
             means,
             constant,
             shifts,

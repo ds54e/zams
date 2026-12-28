@@ -2,7 +2,7 @@
 use super::{
     error, phase, Circuit, HbInputDiagnostic, Matrix, Result, Source, Spectrum, GROUND, Z,
 };
-use crate::circuit::{ChargeModel, SourceLimit, StorageKind};
+use crate::circuit::{assemble_linear, ChargeModel, SourceLimit, StorageKind};
 use crate::complex::ComplexSum;
 use crate::{Node, PulseWaveform};
 use std::collections::{BTreeMap, BTreeSet};
@@ -838,6 +838,160 @@ impl Circuit {
             ));
         }
         Ok((bias, drives))
+    }
+}
+
+// Use the voltage drop at an otherwise unused resistor terminal as the
+// unknown. If x = T y with x_leaf = y_leaf + y_parent, summing the two
+// KCL rows gives T^t F(T y). The open branch then has its own homogeneous
+// block. Neither a duplicate voltage in Krylov norms nor a large cancelled
+// conductance in the parent row can affect the rest of the solve.
+#[derive(Default)]
+pub(super) struct OpenResistors(Vec<(usize, usize)>);
+
+impl OpenResistors {
+    pub(super) fn rhs(&self, band: &mut [Z]) {
+        for &(leaf, parent) in &self.0 {
+            band[parent] += band[leaf];
+        }
+    }
+
+    pub(super) fn restore_refined(&self, h: &mut [ComplexSum]) {
+        for &(leaf, parent) in &self.0 {
+            let value = h[parent];
+            h[leaf].add_scaled(value, Z::new(1., 0.));
+        }
+    }
+
+    pub(super) fn restore(&self, band: &mut [Z]) {
+        for &(leaf, parent) in &self.0 {
+            band[leaf] += band[parent];
+        }
+    }
+}
+
+impl Circuit {
+    // Only change a private HB worker. Count original stamp terminals,
+    // including controls, so even a return lost in the assembled diagonal
+    // disqualifies the leaf. Both resistor representations use the pin
+    // exactly twice, once in KCL and once in the voltage difference.
+    pub(super) fn separate_open_resistors(&mut self) -> Result<OpenResistors> {
+        let core = &self.core;
+        let mut open = OpenResistors::default();
+        if !core.shorts.is_empty()
+            || !core.ports.is_empty()
+            || !core.wave_rows.is_empty()
+            || !core.delay_taps.is_empty()
+            || !core.tlines.is_empty()
+            || core.traits.osdi
+        {
+            return Ok(open);
+        }
+        // Each pair indexes the KCL and voltage terms in the original
+        // stamp. A nodal conductance has both in the same term.
+        let mut stamps = Vec::new();
+        for (i, &(p, n, c, d, g)) in core.linear_branches.iter().enumerate() {
+            if p == c && n == d && p != GROUND && n != GROUND && g > 1. {
+                stamps.push((i, i));
+            }
+        }
+        // The spectrum front end represents sub-ohm resistors as a
+        // self-controlled voltage source, Vp - Vn - R I = 0.
+        for law in &core.kvl {
+            let Some(control) = law.control_term else {
+                continue;
+            };
+            let (_, _, c, d, gain) = core.linear_branches[control];
+            if c == law.row && d == GROUND && gain < 0. && gain > -1. {
+                stamps.push((law.voltage_term - 1, law.voltage_term));
+            }
+        }
+        if stamps.is_empty() {
+            return Ok(open);
+        }
+        let dim = core.init.len();
+        let mut uses = vec![0usize; dim];
+        for &(p, n, c, d, _) in &core.linear_branches {
+            for pin in [p, n, c, d] {
+                if pin != GROUND {
+                    uses[pin.0] += 1;
+                }
+            }
+        }
+        for pin in core
+            .sources
+            .iter()
+            .flat_map(|&(p, n, _)| [p, n])
+            .chain(core.diodes.iter().flat_map(|d| [d.p, d.n]))
+            .chain(
+                core.devices
+                    .iter()
+                    .flat_map(|d| d.0.nodes().iter().copied()),
+            )
+            .chain(core.smooth.iter().flat_map(|s| [s.0, s.1]))
+            .chain(
+                core.norton_ports
+                    .iter()
+                    .flat_map(|p| [p.node, p.return_node, p.ref_node]),
+            )
+            .chain(core.ic_nodes.iter().copied())
+            .chain(core.nodeset.iter().map(|&(pin, _)| pin))
+        {
+            if pin != GROUND {
+                uses[pin.0] = usize::MAX;
+            }
+        }
+        for i in 0..dim {
+            for &(j, _) in core.q.lin.row(i) {
+                uses[i] = usize::MAX;
+                uses[j] = usize::MAX;
+            }
+        }
+        // Leave isolated pairs alone. There is no anchored voltage to
+        // restore, and their common mode must still be diagnosed.
+        for (current, voltage) in stamps {
+            let (p, n, ..) = self.core.linear_branches[current];
+            if p == GROUND || n == GROUND {
+                continue;
+            }
+            let (leaf, parent) = match (uses[p.0], uses[n.0]) {
+                (2, 2) => continue,
+                (2, _) => (p, n),
+                (_, 2) => (n, p),
+                _ => continue,
+            };
+            if self.source_branch(leaf.0) || self.core.thermal[leaf.0] {
+                continue;
+            }
+            open.0.push((leaf.0, parent.0));
+            // The drop is now measured from zero. Preserve its sign in
+            // both the KCL incidence and the controlling voltage.
+            let terms = &mut Arc::make_mut(&mut self.core).linear_branches;
+            if p == parent {
+                terms[current].0 = GROUND;
+                terms[voltage].2 = GROUND;
+            } else {
+                terms[current].1 = GROUND;
+                terms[voltage].3 = GROUND;
+            }
+        }
+        if open.0.is_empty() {
+            return Ok(open);
+        }
+        let core = Arc::make_mut(&mut self.core);
+        // Replay the original order instead of subtracting the resistor
+        // from a rounded diagonal. Keep every physical node and branch ID.
+        let entries = core
+            .linear_branches
+            .iter()
+            .flat_map(|&(p, n, c, d, g)| crate::CircuitBuilder::quad(p, n, c, d, g))
+            .collect();
+        core.g = assemble_linear::<false>(dim, entries)?;
+        core.retire_plans();
+        let workers = self.workspace.lock().unwrap().workers;
+        self.workspace = self.fresh_workspace();
+        self.set_osdi_workers(workers);
+        Ok(open)
     }
 }
 
