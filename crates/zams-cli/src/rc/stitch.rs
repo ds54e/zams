@@ -64,6 +64,7 @@ impl Network {
         flags: &BTreeMap<String, String>,
         cards: &Cards,
     ) -> Result<()> {
+        self.bind_literal_endpoints(cards)?;
         let warn = |code: &str, message: &str| {
             let text = format!("{}: {message}", path.display());
             if outcome::json() {

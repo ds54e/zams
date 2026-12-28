@@ -262,6 +262,60 @@ impl Network {
         Ok(())
     }
 
+    // A branch in another net's block can name a host terminal without a
+    // declaration of its own. Only these inferred paths are ambiguous.
+    fn implicit_paths(&self) -> impl Iterator<Item = (u32, &str)> {
+        self.hierarchical_owners.iter().filter_map(|raw| {
+            let &id = self.names.get(raw)?;
+            let path = self.circuit_aliases.get(&id)?;
+            (path.contains('.')
+                && path != raw
+                && !self.defined.0.contains_key(raw)
+                && !self.ports.contains(&id))
+            .then_some((id, path.as_str()))
+        })
+    }
+
+    pub(super) fn bind_literal_endpoints(&mut self, cards: &crate::cards::Cards) -> Result<()> {
+        let mut candidates: BTreeMap<_, _> = self
+            .implicit_paths()
+            .map(|(id, _)| (self.names.name(id), id))
+            .collect();
+        // An escaped spelling already occupies the literal terminal.
+        for name in self.literal_names.values() {
+            candidates.remove(name.as_str());
+        }
+        // Avoid elaborating the host again unless a literal spelling occurs
+        // in the deck. It can be a global used only inside a subcircuit.
+        let divider = self.divider.unwrap_or('/');
+        let mut fields = cards
+            .lines
+            .iter()
+            .flat_map(|line| cards.stream_line(line))
+            .map(|(text, _)| split(text).1)
+            .filter(|args| args.contains([divider, '/']))
+            .filter_map(|args| crate::front::comma_fields(args).ok())
+            .flatten()
+            .flat_map(crate::front::terminal_fields);
+        if candidates.is_empty()
+            || !fields.any(|token| candidates.contains_key(crate::cards::lowercase(token).as_ref()))
+        {
+            return Ok(());
+        }
+        // Only actual terminals count. A model or cell can share the name.
+        let host = crate::front::Template::new(cards, 0)?
+            .elaborate(0, &mut BTreeSet::new())?
+            .0;
+        let nodes = host.terminal_names()?;
+        for (raw, id) in candidates {
+            let flat = escape_spice_name(raw);
+            if !nodes.contains_key(&self.circuit_aliases[&id]) && nodes.contains_key(&flat) {
+                self.circuit_aliases.insert(id, flat.into_owned());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn resistor_roots(&self, shorts: &[(u32, u32)]) -> Vec<u32> {
         let mut parent: Vec<u32> = (0..self.names.len() as u32).collect();
         for (a, b) in self
@@ -440,6 +494,29 @@ impl Network {
                 crate::spice_spelling(net)
             )
             .into());
+        }
+        // A single foreign endpoint with no host contact leaves the branch
+        // open. Internal extraction junctions can have no deck name at all.
+        let mut missing: BTreeMap<_, _> = self
+            .implicit_paths()
+            .filter(|(_, path)| builder.existing_node(path).is_none())
+            .map(|(id, _)| (id, 0usize))
+            .collect();
+        if !missing.is_empty() {
+            for node in self
+                .resistors
+                .iter()
+                .chain(&self.capacitors)
+                .filter(|&&(a, b, value)| a != b && value != 0.)
+                .flat_map(|&(a, b, _)| [a, b])
+            {
+                if let Some(count) = missing.get_mut(&node) {
+                    *count += 1;
+                }
+            }
+            if let Some((id, _)) = missing.into_iter().find(|&(_, count)| count == 1) {
+                return Err(format!("unbound extraction net {}", self.names.name(id)).into());
+            }
         }
         Ok(())
     }
@@ -851,6 +928,85 @@ impl PinBindings<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_extraction_finds_both_child_and_literal_slash_nodes() -> Result<()> {
+        use zams_solve::{linear::Backend, Complex64 as C};
+
+        let dir = crate::Scratch::new()?;
+        let host = dir.0.join("host.sp");
+        for (ext, cap, res) in [
+            (
+                "spef",
+                "*DIVIDER /\n*C_UNIT 1 PF\n*R_UNIT 1 OHM\n*D_NET in 1\n\
+                 *CAP\n1 in:1 x1/mid 1\n*RES\n1 in in:1 10\n*END",
+                "*DIVIDER /\n*R_UNIT 1 OHM\n*D_NET in 0\n*RES\n1 in in:1 10\n2 in:1 x1/mid 10\n*END",
+            ),
+            (
+                "dspf",
+                "*|DIVIDER /\n*|NET in 0\nR1 in in:1 10\nC1 in:1 x1/mid 1p",
+                "*|DIVIDER /\n*|NET in 0\nR1 in in:1 10\nR2 in:1 x1/mid 10",
+            ),
+        ] {
+            let path = dir.0.join(format!("partial.{ext}"));
+            let flags = BTreeMap::from([("--parasitics".into(), path.display().to_string())]);
+            for (load, absent) in [
+                ("X1 out cell\n.subckt cell o\nR1 mid o 1k\nR3 mid 0 1k\n.ends", "x1/mid"),
+                ("R1 X1/MID out 1k\nR3 X1/MID 0 1k", "x1.mid"),
+                (".global x1/mid\nX2 out cell\n.subckt cell o\n\
+                  R1 x1/mid o 1k\nR3 x1/mid 0 1k\n.ends", "x1.mid"),
+            ] {
+                std::fs::write(
+                    &host,
+                    format!("* host\nV1 in 0 dc 1 ac 1\nR0 in 0 1k\nR2 out 0 1k\n{load}\n.end\n"),
+                )?;
+                let circuit = |branch| -> Result<_> {
+                    std::fs::write(&path, branch)?;
+                    let c = crate::deck::load_deck(&host, &flags)?.circuit()?;
+                    assert!(c.node(absent).is_none(), "{ext} {absent}");
+                    Ok(c)
+                };
+                let c = circuit(res)?;
+                let out = c.node("out").unwrap().0;
+                let dc = c.dc(0., &Backend::Auto)?[out];
+                assert!((dc - 50. / 103.).abs() < 1e-13);
+                let c = circuit(cap)?;
+                let out = c.node("out").unwrap().0;
+                let ac = c.map_ac_frequencies(&[1e9], None, 1, &Backend::Auto, |p| p.x[out])?[0];
+                let z = C::new(10., -1. / (std::f64::consts::TAU * 1e9 * 1e-12));
+                let expected = C::new(0.5, 0.) / (C::new(1., 0.) + z * 1.5e-3);
+                assert!((ac - expected).abs() < 1e-13);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn implicit_paths_prefer_existing_children_and_report_dangling_ends() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let host = dir.0.join("host.sp");
+        let path = dir.0.join("partial.dspf");
+        std::fs::write(
+            &host,
+            "* host\nV1 in 0 1\nX1 0 cell\nRflat x1/mid 0 1k\n\
+                    .subckt cell g\nRload mid g 1k\n.ends\n.end",
+        )?;
+        let flags = BTreeMap::from([("--parasitics".into(), path.display().to_string())]);
+        let load = |end: &str| -> Result<_> {
+            std::fs::write(
+                &path,
+                format!("*|DIVIDER /\n*|NET in 0\nR1 in x1/seg 10\nR2 x1/seg {end} 10"),
+            )?;
+            crate::deck::load_deck(&host, &flags)?.circuit()
+        };
+        let c = load("x1/mid")?;
+        let dc = c.dc(0., &zams_solve::linear::Backend::Auto)?;
+        assert_eq!(dc[c.node("x1/mid").unwrap().0], 0.);
+        assert!((dc[c.node("x1.mid").unwrap().0] - 50. / 51.).abs() < 1e-13);
+        let err = load("x1/missing").expect_err("unbound branch");
+        assert!(err.to_string().contains("x1/missing"), "{err}");
+        Ok(())
+    }
 
     #[test]
     fn ngspice_parasitics_use_the_host_hierarchy_and_literal_pin_spelling() -> Result<()> {

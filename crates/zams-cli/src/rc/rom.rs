@@ -64,7 +64,13 @@ const SIGMA_TOL: f64 = 1e-12;
 // At high fanout the naive diagonal sum can drift far enough to create
 // a fictitious shunt. Sum the stamped couplings with compensation, keeping
 // physical shunts separate so none can be mistaken for row roundoff.
-fn stamp_diagonals(net: &Network, circuit: &Circuit, g: &mut Matrix, c: &mut Matrix) -> Result<()> {
+fn stamp_diagonals(
+    net: &Network,
+    circuit: &Circuit,
+    g: &mut Matrix,
+    c: &mut Matrix,
+    rc_ports: usize,
+) -> Result<()> {
     // Match CircuitBuilder even when the two ground spellings have distinct IDs.
     let zero = net.names.get("0").copied();
     let gnd = net.names.get("gnd").copied();
@@ -83,6 +89,13 @@ fn stamp_diagonals(net: &Network, circuit: &Circuit, g: &mut Matrix, c: &mut Mat
             *total += if kind == "R" { value.recip() } else { value };
             *name = Some(id);
         }
+        // A port grounded only through another port has zero reduced shunt.
+        // For such meshes use export_rc's branch-difference products on
+        // unshunted G rows, avoiding cancellation of large segment currents.
+        let branch_products = kind == "R"
+            && rc_ports > 1
+            && shunts[..rc_ports].iter().any(|(_, id)| id.is_none())
+            && shunts.iter().any(|(_, id)| id.is_some());
         for (i, (shunt, id)) in shunts.into_iter().enumerate() {
             let mut off = 0.;
             let mut carry = 0.;
@@ -101,6 +114,10 @@ fn stamp_diagonals(net: &Network, circuit: &Circuit, g: &mut Matrix, c: &mut Mat
                     let name = net.names.name(id);
                     return Err(format!("unresolved explicit {kind} shunt at {name}").into());
                 }
+            } else if branch_products && off.is_normal() {
+                // Round outward even for an exactly representable sum. export_rc
+                // clamps this one-ulp residue to zero and charges it to the bound.
+                off = off.next_up();
             }
             matrix.add(i, i, (off + shunt) - matrix.get(i, i));
         }
@@ -123,9 +140,52 @@ fn shunts_survive_distinct_ground_ids() -> Result<()> {
     net.stamp(&mut builder)?;
     let circuit = builder.build()?;
     let (mut g, mut c) = circuit.jacobians(0., &circuit.initial())?;
-    stamp_diagonals(&net, &circuit, &mut g, &mut c)?;
+    stamp_diagonals(&net, &circuit, &mut g, &mut c, 1)?;
     assert_eq!(g.get(0, 0), 3. / 64.);
     assert_eq!(c.get(0, 0), 1e-12);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn wire_grounded_only_through_the_far_port() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("wire.sp");
+    for load in [10., 100., 1000., 1100., 1e4, 1e5] {
+        std::fs::write(
+            &path,
+            format!(
+                "* RC wire\nR1 a n1 5\nC1 n1 0 1f\nR2 n1 n2 5\nC2 n2 0 1f\n\
+                     R3 n2 n3 5\nC3 n3 0 1f\nR4 n3 b {load}\nR5 b 0 1k\n.end\n"
+            ),
+        )?;
+        for ports in [["a", "b"], ["b", "a"]] {
+            let (g, c, _, _) = matrices(&path, &ports, false)?;
+            let export = |threads| -> Result<_> {
+                let rom = PassiveSchur::export_rc(&g, &c, 2, 1e9, 1e-4, 6, threads)?;
+                let y = rom.evaluate(0., None)?.y;
+                let series = 1. / (load + 15.);
+                for (i, v) in y.iter().enumerate() {
+                    let expected = match i {
+                        1 | 2 => -series,
+                        _ if ports[i / 2] == "b" => series + 1e-3,
+                        _ => series,
+                    };
+                    assert!(
+                        (v.re / expected - 1.).abs() < 1e-13,
+                        "{ports:?} {load} {y:?}"
+                    );
+                }
+                let spice = rom.spice("wire")?;
+                if load == 1000. {
+                    assert_eq!(spice.lines().filter(|s| s.starts_with("Rp")).count(), 2);
+                }
+                let s = rom.touchstone(&[0., 1e3, 1e6, 1e9], None, threads)?;
+                Ok((spice, s))
+            };
+            assert_eq!(export(1)?, export(4)?);
+        }
+    }
     Ok(())
 }
 
@@ -183,7 +243,8 @@ fn matrices(path: &Path, ports: &[&str], sprim: bool) -> Result<(Matrix, Matrix,
     }
     let circuit = builder.build()?;
     let (mut g, mut c) = circuit.jacobians(0., &circuit.initial())?;
-    stamp_diagonals(&net, &circuit, &mut g, &mut c)?;
+    let rc_ports = if sprim { 0 } else { ports.len() };
+    stamp_diagonals(&net, &circuit, &mut g, &mut c, rc_ports)?;
     for (i, &name) in ports.iter().enumerate() {
         if !linked[i] && g.get(i, i) == 0. && c.get(i, i) == 0. {
             return Err(format!("--ports: unconnected port {name}").into());
