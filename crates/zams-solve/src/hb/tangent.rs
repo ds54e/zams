@@ -330,7 +330,7 @@ fn value(coeff: &[Z], theta: f64) -> f64 {
             .sum::<f64>()
 }
 
-fn bisect(lo: f64, hi: f64, f: impl Fn(f64) -> f64) -> f64 {
+pub(super) fn bisect(lo: f64, hi: f64, f: impl Fn(f64) -> f64) -> f64 {
     let (mut a, mut b) = (lo, hi);
     let fa = f(a);
     if fa == 0. {
@@ -472,7 +472,18 @@ fn dense_check_matches_original_butterflies() {
 
 pub(super) fn verify_regions(circuit: &Circuit, spectrum: &[Vec<Z>], n: usize) -> Result<()> {
     let coefficient = |band: &[Z], node: crate::Node| band.get(node.0).copied().unwrap_or_default();
-    for dev in &circuit.core.devices {
+    for (index, dev) in circuit.core.devices.iter().enumerate() {
+        // At the private MOS order the conversion plan splits each
+        // channel's quadrature at its region crossings instead.
+        if spectrum.len() > MAX_HARMONICS + 1
+            && circuit
+                .core
+                .mos1_group
+                .binary_search_by_key(&index, |m| m.0)
+                .is_ok()
+        {
+            continue;
+        }
         let dev = &*dev.0;
         if !(dev.has_nonlinear_resist() || dev.has_nonlinear_charge()) {
             continue;

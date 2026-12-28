@@ -151,7 +151,7 @@ fn batch_size(n: usize, sample: &Jacobian, workers: usize, count: usize) -> Resu
     Ok(workers.min(count).min(capacity as usize))
 }
 
-fn check_mesh(sample: &Jacobian, count: usize) -> Result<()> {
+pub(super) fn check_mesh(sample: &Jacobian, count: usize) -> Result<()> {
     let dim = sample.0.dim() as u128;
     let slots = sample.0.nnz() as u128 + sample.1.nnz() as u128;
     // Both sparse matrices, per-row storage and synthesized phase states.
@@ -772,15 +772,19 @@ impl Circuit {
             shifted.add_scaled(&storage, 0.5 / h);
             let pinned = self.pinned_supplies(x.len());
             let remaining = uncertified_blocks(&[(shifted, storage)], &pinned, 0., None)?;
-            // Purely algebraic diagonal blocks carry no finite poles.
-            if remaining
-                .iter()
-                .flat_map(|(block, _)| block)
-                .any(|i| rows.binary_search(i).is_ok())
-            {
-                return Ok(None);
+            // A shift cannot improve a purely algebraic KCL row. Give the
+            // unshifted block a chance to prove the stronger decay bound.
+            let mut needs_decay = vec![false; x.len()];
+            for i in remaining.into_iter().flat_map(|(block, _)| block) {
+                needs_decay[i] = rows.binary_search(&i).is_ok();
             }
-            return sparse_growth_frequency(&pencil, &pinned, h);
+            return sparse_growth_frequency(
+                &pencil,
+                &pinned,
+                h,
+                &needs_decay,
+                &self.core.current_rows,
+            );
         }
         dense_growth_frequency(&pencil, &rows, h)
     }
@@ -789,12 +793,19 @@ impl Circuit {
 // The shifted bound allows slow growth at nonzero frequency. Only the
 // unshifted pencil can certify decay. Its diagonal blocks contain all the
 // poles, so independent RC loads need not enter the dense step map.
-fn sparse_growth_frequency(pencil: &Jacobian, pinned: &[bool], h: f64) -> Result<Option<f64>> {
+fn sparse_growth_frequency(
+    pencil: &Jacobian,
+    pinned: &[bool],
+    h: f64,
+    needs_decay: &[bool],
+    currents: &[bool],
+) -> Result<Option<f64>> {
     let mut local = vec![usize::MAX; pinned.len()];
     let mut omega = 0_f64;
     let mut work = 0u128;
     for (block, _) in uncertified_blocks(std::slice::from_ref(pencil), pinned, 0., None)? {
-        if block.len() < 2 {
+        let require_decay = block.iter().any(|&i| needs_decay[i]);
+        if block.len() < 2 && !require_decay {
             continue;
         }
         for (j, &i) in block.iter().enumerate() {
@@ -805,22 +816,25 @@ fn sparse_growth_frequency(pencil: &Jacobian, pinned: &[bool], h: f64) -> Result
             sub.0.gather_block_row(j, pencil.0.row(i), &local);
             sub.1.gather_block_row(j, pencil.1.row(i), &local);
         }
-        for i in block {
+        for &i in &block {
             local[i] = usize::MAX;
         }
         let rows = charge_rows(std::slice::from_ref(&sub));
-        // A complex pair requires at least two storage rows.
-        if rows.len() < 2 {
-            continue;
-        }
-        if rows.len() > MAX_DENSE_ORDER {
-            if sparse_event_decay(&sub) {
+        if require_decay || rows.len() > MAX_DENSE_ORDER {
+            if sparse_event_decay(&sub, |i| currents[block[i]]) {
                 continue;
+            }
+            if require_decay {
+                return Ok(None);
             }
             return Err(AmsError::FloquetUnresolved(format!(
                 "cannot certify decay of an event block with {} storage rows",
                 rows.len()
             )));
+        }
+        // A complex pair requires at least two storage rows.
+        if rows.len() < 2 {
+            continue;
         }
         work += (rows.len() as u128).pow(3);
         if work > MAX_SPARSE_DENSE_WORK {
@@ -840,9 +854,17 @@ fn sparse_growth_frequency(pencil: &Jacobian, pinned: &[bool], h: f64) -> Result
 // x* sym(SG) x = -Re(s) x* SC x. With SC >= 0 and sym(SG) positive
 // definite on the lossy coordinates, a non-decaying mode must vanish
 // there. Check that the remaining coordinates are then forced to zero.
-fn sparse_event_decay((g, c): &Jacobian) -> bool {
+fn sparse_event_decay((g, c): &Jacobian, current: impl Fn(usize) -> bool) -> bool {
     let n = g.dim();
-    let sign = |i| if c.get(i, i) < 0. { -1. } else { 1. };
+    // An ideal series voltage probe has the same skew incidence as an
+    // inductor but no flux. Reverse its algebraic KVL row as well.
+    let sign = |i| {
+        if c.get(i, i) < 0. || (c.get(i, i) == 0. && current(i)) {
+            -1.
+        } else {
+            1.
+        }
+    };
     let loss: Vec<_> = (0..n).map(|i| sign(i) * g.get(i, i)).collect();
     let mut constrained = vec![false; n];
     let mut comparison = Matrix::new(n);
@@ -876,9 +898,9 @@ fn sparse_event_decay((g, c): &Jacobian) -> bool {
                 comparison.add(i, j, -v.abs());
             }
         }
-        if d > 0. && c.row(i).iter().all(|&(j, _)| loss[j] > 0.) {
-            // With all lossy coordinates zero, a KCL row containing just
-            // one lossless current forces that current to vanish too.
+        if c.row(i).iter().all(|&(j, _)| loss[j] > 0.) {
+            // With all lossy coordinates zero, a KCL or algebraic KVL
+            // row can force one remaining current or voltage to vanish.
             let mut free = g.row(i).iter().filter(|&&(j, v)| loss[j] == 0. && v != 0.);
             if let (Some(&(j, _)), None) = (free.next(), free.next()) {
                 constrained[j] = true;

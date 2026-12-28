@@ -214,9 +214,19 @@ impl<'a> Balanced<'a> {
                     "near-unit Floquet cluster exceeds restart capacity",
                 ));
             }
+            if critical == 0 {
+                let estimate = self.remainder(&locked, transpose)?;
+                if estimate < CRITICAL {
+                    arnoldi::keep_conjugates(&mut roots);
+                    return Ok((roots, estimate));
+                }
+                // A nonnormal leading pair just below the cutoff can keep
+                // the finite power norm above it. Verify and deflate its
+                // real Schur block before testing the complement again.
+            }
             let mut pending = vec![];
             let mut converged = true;
-            for (i, &mu) in roots.iter().take(critical).enumerate() {
+            for (i, &mu) in roots.iter().take(critical.max(1)).enumerate() {
                 let w = vector(&h, mu, i)?;
                 let mut x = vec![Z::default(); n];
                 let mut r = x.clone();

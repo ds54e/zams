@@ -685,7 +685,9 @@ impl Oscillator {
                         let original = self.system.n;
                         let refined = (|| {
                             let order = REFINED_HARMONICS;
-                            self.system.n = (4 * order).next_power_of_two();
+                            // Resolve the current on the adjoint mesh too.
+                            // Cutoff aliasing otherwise shifts the phase pole.
+                            self.system.n = 2 * pac::conversion_grid(order);
                             self.system.waves.resize_with(order + 1, Vec::new);
                             blocks.extend(order)?;
                             x.resize(order + 1, vec![Z::default(); x[0].len()]);
@@ -695,12 +697,8 @@ impl Oscillator {
                         })();
                         self.system.n = original;
                         self.system.waves.truncate(k + 1);
-                        if refined.as_ref().is_err_and(is_fatal_osdi_error) {
+                        if refined.is_ok() || refined.as_ref().is_err_and(is_fatal_osdi_error) {
                             return refined;
-                        }
-                        if let Ok(mut orbit) = refined {
-                            orbit.harmonics.truncate(k + 1);
-                            return Ok(orbit);
                         }
                     }
                     return result;
@@ -744,24 +742,7 @@ impl Oscillator {
         let e = self
             .system
             .evaluate_grid(&physical, 0., SampleMode::Verify, n, n / 2, None)?;
-        let defect = if x.len() > MAX_HARMONICS + 1 {
-            e.residual
-                .iter()
-                .enumerate()
-                .map(|(h, row)| {
-                    let scale = &e.scale[if h == 0 { 0 } else { x.len() }];
-                    scaled_block_peak(
-                        row,
-                        scale,
-                        &e.roundoff,
-                        h as f64 * self.system.omega,
-                        VERIFY_RTOL,
-                    )
-                })
-                .fold(0., f64::max)
-        } else {
-            scaled_peak(&e.residual, &e.scale, &e.roundoff, self.system.omega, 1e-6)
-        };
+        let defect = e.autonomous_defect(self.system.omega);
         if defect > 1. {
             return Err(error(format!(
                 "autonomous harmonic truncation at K={} (scaled defect {defect:e})",
@@ -773,6 +754,31 @@ impl Oscillator {
             harmonics: physical,
             fft_size: self.system.n,
         })
+    }
+}
+
+impl Evaluation {
+    pub(super) fn autonomous_defect(&self, omega: f64) -> f64 {
+        // The extra MOS harmonics resolve the cutoff tail. Use the same
+        // peak AC row scale for that tail on both verification paths.
+        let tail = self.scale.len() - 1;
+        if tail <= MAX_HARMONICS + 1 {
+            return scaled_peak(
+                &self.residual,
+                &self.scale,
+                &self.roundoff,
+                omega,
+                VERIFY_RTOL,
+            );
+        }
+        self.residual
+            .iter()
+            .enumerate()
+            .map(|(h, row)| {
+                let scale = &self.scale[if h == 0 { 0 } else { tail }];
+                scaled_block_peak(row, scale, &self.roundoff, h as f64 * omega, VERIFY_RTOL)
+            })
+            .fold(0., f64::max)
     }
 }
 
@@ -955,6 +961,15 @@ impl Circuit {
     }
 
     fn solve_auto(&self, options: AutoHb, target: Option<f64>) -> Result<(HarmonicBalance, usize)> {
+        let (orbit, steps) = self.solve_auto_full(options, target)?;
+        Ok((self.project_auto(orbit, options.harmonics), steps))
+    }
+
+    fn solve_auto_full(
+        &self,
+        options: AutoHb,
+        target: Option<f64>,
+    ) -> Result<(HarmonicBalance, usize)> {
         let k = options.harmonics;
         let samples = collocation_size(k)?;
         let (lo, hi) = options.frequency_band_hz;
@@ -1003,7 +1018,7 @@ impl Circuit {
                     })
                     .max_by(|a, b| shape[a.1 .0].abs().total_cmp(&shape[b.1 .0].abs()));
                 if let Some((name, &other)) = peer {
-                    if let Ok((mut orbit, count)) = self.solve_auto(
+                    if let Ok((mut orbit, count)) = self.solve_auto_full(
                         AutoHb {
                             probe: (p, other),
                             ..options
@@ -1751,6 +1766,56 @@ mod tests {
         }
         let peak = check_tank_replay(b.build()?, (p, n))?;
         assert!((0.2..0.5).contains(&peak), "peak={peak}");
+        Ok(())
+    }
+
+    #[test]
+    fn refined_mos_orbit_drives_adjoint_and_carrier_sidebands() -> Result<()> {
+        let c = crate::parse_netlist(
+            "Vdd vdd 0 DC 2
+             It tail 0 DC 1m
+             La vdd a 10n
+             Lb vdd b 10n
+             Ra vdd a 2k
+             Rb vdd b 2k
+             Ca a 0 1.6p
+             Cb b 0 1.6p
+             M1 a b tail 0 nm w=20u l=1u
+             M2 b a tail 0 nm w=20u l=1u
+             .model nm nmos(level=1 vto=0.5 kp=200u gamma=0.3 phi=0.7)",
+        )?;
+        let probe = (c.node("a").unwrap(), c.node("b").unwrap());
+        let opts = AutoHb {
+            probe,
+            harmonics: 15,
+            frequency_band_hz: (0.8e9, 1.6e9),
+            initial_amplitude: 0.02,
+        };
+        let orbit = c.harmonic_balance_auto(opts)?;
+        assert_eq!(orbit.harmonics.len(), opts.harmonics + 1);
+        let adj = c.hb_auto_adjoint(&orbit)?;
+        adj.check_frequency()?;
+        assert_eq!(adj.harmonics.len(), orbit.harmonics.len());
+        assert!(adj.mu.abs() <= 1e-9 && adj.normalization_error <= 1e-6);
+        // Independent time-domain difference at 0.99 and 1.01 mA.
+        let slope = adj.source_sensitivities["it"];
+        assert!((slope / -4.346e7 - 1.).abs() < 1e-3, "{slope}");
+        let fm = 1e5;
+        let upper = c.hb_auto_pxf(&orbit, orbit.frequency_hz + fm, probe)?;
+        let lower = c.hb_auto_pxf(&orbit, orbit.frequency_hz - fm, probe)?;
+        assert_eq!(upper.points.len(), 2 * opts.harmonics + 1);
+        assert_eq!(upper.sources[0], crate::XfSource::Current("it".into()));
+        let y = orbit.resolved_carrier(probe).unwrap();
+        let u = upper.points[opts.harmonics - 1].gains[0] / y;
+        let l = (lower.points[opts.harmonics - 1].gains[0] / y).conj();
+        let fm_pm = fm * (u - l).abs() * 0.5;
+        assert!((fm_pm / slope.abs() - 1.).abs() < 1e-3, "{fm_pm}");
+
+        // A modified projection cannot inherit the original certificate.
+        let mut edited = orbit.clone();
+        edited.harmonics[1][probe.0 .0].re += 0.1;
+        assert!(c.hb_auto_adjoint(&edited).is_err());
+        assert_eq!(c.hb_auto_adjoint(&orbit)?.harmonics, adj.harmonics);
         Ok(())
     }
 

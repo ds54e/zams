@@ -49,6 +49,21 @@ pub(super) struct ConversionLayout {
     pub pairs: Vec<Vec<(usize, usize)>>,
 }
 
+impl ConversionLayout {
+    fn single_tone(k: usize, offset: f64) -> Self {
+        Self {
+            bins: (0..=2 * k)
+                .map(|h| FourierBin {
+                    fine: h,
+                    coarse: h,
+                    derotate: super::phase(-(h as f64) * offset),
+                })
+                .collect(),
+            pairs: vec![Vec::new(); 2 * k],
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum SidebandAnalysis {
     Probe,
@@ -62,6 +77,14 @@ pub(super) struct PreparedConversion {
     // Offset sweeps reuse the same analysis across calls to factor().
     prototype: OnceLock<Result<ComplexGpLu>>,
     terms: Arc<ConversionTerms>,
+}
+
+impl std::fmt::Debug for PreparedConversion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedConversion")
+            .field("order", &(self.terms.shifts.len() / 2))
+            .finish_non_exhaustive()
+    }
 }
 
 struct ConversionTerms {
@@ -228,7 +251,12 @@ impl Circuit {
         f_out: f64,
         output: (Node, Node),
     ) -> Result<XfTable> {
-        self.hb_transfers(orbit, f_out, output, SidebandAnalysis::Autonomous)
+        let mut table = self.hb_transfers(orbit, f_out, output, SidebandAnalysis::Autonomous)?;
+        // Solve on the same basis as the timing adjoint, then report -K..K.
+        let skip = table.points.len() / 2 - (orbit.harmonics.len() - 1);
+        table.points.truncate(table.points.len() - skip);
+        table.points.drain(..skip);
+        Ok(table)
     }
 
     /// Signed source gains for attribution of time-averaged HB noise. Unlike
@@ -311,6 +339,15 @@ impl Circuit {
     ) -> Result<Conversion> {
         let k = orbit.harmonics.len().saturating_sub(1);
         analysis.check_center(orbit.frequency_hz, center_hz, k)?;
+        if matches!(analysis, SidebandAnalysis::Autonomous) {
+            if let Some(plan) = &self.cached_adjoint(orbit)?.conversion {
+                let order = plan.terms.shifts.len() / 2;
+                if overlapping_grids(orbit.frequency_hz, center_hz, order) {
+                    return Err(error("overlapping autonomous HB conversion sidebands"));
+                }
+                return plan.at_center(self, orbit.frequency_hz, order, center_hz);
+            }
+        }
         self.prepare_hb_conversion(orbit, analysis)?.at_center(
             self,
             orbit.frequency_hz,
@@ -340,7 +377,6 @@ impl Circuit {
             return Err(error("invalid HB conversion orbit or frequency"));
         }
         let mut local = if matches!(analysis, SidebandAnalysis::Autonomous) {
-            self.cached_adjoint(orbit)?;
             self.hb_biased_worker(self.autonomous_bias()?)?
         } else {
             self.hb_forcing(f0, k)?;
@@ -352,9 +388,12 @@ impl Circuit {
         }
         local.hb_check_osdi_time(f0, |i| orbit.harmonics[0][i].re)?;
         local.hb_instantaneous();
-        if matches!(analysis, SidebandAnalysis::Probe | SidebandAnalysis::Scattering) {
+        if matches!(
+            analysis,
+            SidebandAnalysis::Probe | SidebandAnalysis::Scattering
+        ) {
             // Callers can supply or edit Fourier coefficients directly.
-            // Autonomous PXF certifies the neutral phase mode via cached_adjoint above.
+            // Autonomous PXF checks the neutral phase mode in hb_sideband_system.
             super::stability::driven(self, orbit, &local)?;
         }
         // Offset by an irrational fraction of the coarse spacing. Aliasing
@@ -381,16 +420,6 @@ impl Circuit {
                 sample(&orbit.harmonics, count)
             })?;
         }
-        let layout = ConversionLayout {
-            bins: (0..=2 * k)
-                .map(|h| FourierBin {
-                    fine: h,
-                    coarse: h,
-                    derotate: super::phase(-(h as f64) * offset),
-                })
-                .collect(),
-            pairs: vec![Vec::new(); 2 * k],
-        };
         let check_tail =
             matches!(analysis, SidebandAnalysis::Scattering) && self.traits().nonlinear();
         let count = samples.len();
@@ -401,7 +430,7 @@ impl Circuit {
         let system = PreparedConversion::from_grid(
             samples,
             check,
-            layout,
+            ConversionLayout::single_tone(k, offset),
             check_tail,
             grid.into_inner(),
             |fine, coarse| {
@@ -465,7 +494,151 @@ fn checked_spectrum(
     Ok(())
 }
 
+// The MOS current is continuous through cutoff and pinch-off, but its
+// tangent has corners. Integrate between crossings, so those corners do
+// not alias into the neutral mode or the carrier sidebands.
+struct MosGrid {
+    samples: Vec<Jacobian>,
+    nodes: Vec<(Z, f64)>,
+}
+
+impl MosGrid {
+    fn new(c: &Circuit, x: &[Vec<Z>], panels: usize, retained: usize) -> Result<Self> {
+        let state = |theta: f64| {
+            let mut s: Vec<_> = x[0].iter().map(|z| z.re).collect();
+            for (h, band) in x.iter().enumerate().skip(1) {
+                let w = super::phase(h as f64 * theta);
+                for (v, &z) in s.iter_mut().zip(band) {
+                    *v += 2. * (w * z).re;
+                }
+            }
+            s
+        };
+        let mut cuts: Vec<_> = (0..=panels).map(|i| i as f64 / panels as f64).collect();
+        let states = super::synthesize(x, panels);
+        for (_, mos) in &c.core.mos1_group {
+            let regions = |s: &[f64]| {
+                let v = mos.terminals.map(|node| crate::voltage(s, node));
+                let (_, _, u, vds) = mos.op_bias(&v);
+                [u, u - vds, v[0] - v[2]]
+            };
+            for i in 0..panels {
+                let a = regions(&states[i]);
+                let b = regions(&states[(i + 1) % panels]);
+                for j in 0..3 {
+                    if a[j].is_sign_positive() != b[j].is_sign_positive() {
+                        cuts.push(super::tangent::bisect(cuts[i], cuts[i + 1], |t| {
+                            regions(&state(TAU * t))[j]
+                        }));
+                    }
+                }
+            }
+        }
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup();
+        let count = 8 * (cuts.len() - 1);
+        super::stability::check_mesh(&c.transient_jacobians(0., &states[0])?, count + retained)?;
+        let mut samples = Vec::with_capacity(count);
+        let mut nodes = Vec::with_capacity(count);
+        for ab in cuts.windows(2) {
+            let mid = 0.5 * (ab[0] + ab[1]);
+            let half = 0.5 * (ab[1] - ab[0]);
+            // Positive abscissae and weights of the eight-point Gauss rule.
+            for (t, w) in [
+                (0.1834346424956498, 0.362683783378362),
+                (0.525532409916329, 0.3137066458778873),
+                (0.7966664774136267, 0.2223810344533745),
+                (0.9602898564975363, 0.1012285362903763),
+            ] {
+                for d in [-t * half, t * half] {
+                    // Opposite half cycles need exactly opposite roots,
+                    // even when a tiny odd coefficient cancels at high h.
+                    let root = super::phase(-TAU * ((mid % 0.5) + d));
+                    nodes.push((if mid >= 0.5 { root * (-1.) } else { root }, w * half));
+                    samples.push(c.transient_jacobians(0., &state(TAU * (mid + d)))?);
+                }
+            }
+        }
+        Ok(Self { samples, nodes })
+    }
+
+    fn transform(nodes: &[(Z, f64)], samples: &mut [Z], k: usize) {
+        // Remove the midrange before taking powers of each root. Constant
+        // stamps then have exactly zero AC coefficients.
+        let lo = samples.iter().map(|z| z.re).fold(f64::INFINITY, f64::min);
+        let hi = samples
+            .iter()
+            .map(|z| z.re)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let dc = Z::new(lo.midpoint(hi), 0.);
+        let mut bins = vec![Z::default(); 2 * k + 1];
+        for (&(w, weight), &s) in nodes.iter().zip(samples.iter()) {
+            if s != dc {
+                let mut v = (s - dc) * weight;
+                for out in &mut bins {
+                    *out += v;
+                    v = v * w;
+                }
+            }
+        }
+        bins[0] += dc;
+        samples[..bins.len()].copy_from_slice(&bins);
+    }
+}
+
 impl PreparedConversion {
+    pub(super) fn refined(c: &Circuit, orbit: &HarmonicBalance) -> Result<Self> {
+        let k = orbit.harmonics.len() - 1;
+        let panels = conversion_grid(k);
+        super::tangent::verify_regions(c, &orbit.harmonics, 2 * panels + 1)?;
+        let fine = MosGrid::new(c, &orbit.harmonics, 2 * panels, 0)?;
+        let coarse = MosGrid::new(c, &orbit.harmonics, panels, fine.samples.len())?;
+        let workers = c.workspace.lock().unwrap().workers;
+        Self::from_grid(
+            fine.samples,
+            coarse.samples,
+            ConversionLayout::single_tone(k, 0.),
+            false,
+            GridTransform::new(workers),
+            |a, b| {
+                MosGrid::transform(&fine.nodes, a, k);
+                MosGrid::transform(&coarse.nodes, b, k);
+            },
+        )
+    }
+
+    // Only the differences -2K..2K enter the bordered transpose. Sample
+    // this band-limited tangent on its uniform FFT mesh.
+    pub(super) fn resample(&self, jac: &mut [Jacobian]) {
+        let n = jac.len();
+        let mut bins = vec![Z::default(); n];
+        for col in 0..self.pattern.n {
+            for j in self.pattern.col_ptr[col]..self.pattern.col_ptr[col + 1] {
+                let row = self.pattern.row_idx[j];
+                let (g, c) = self.terms.means[j];
+                for charge in [false, true] {
+                    bins.fill(Z::default());
+                    bins[0] = Z::new(if charge { c } else { g }, 0.);
+                    for (h, shift) in self.terms.shifts.iter().enumerate() {
+                        if let Ok(i) = shift
+                            .terms
+                            .binary_search_by_key(&(col, row), |t| (t.col, t.row))
+                        {
+                            let t = &shift.terms[i];
+                            bins[h + 1] = if charge { t.c } else { t.g };
+                            bins[n - h - 1] = bins[h + 1].conj();
+                        }
+                    }
+                    fft(&mut bins, true);
+                    for ((g, c), &z) in jac.iter_mut().zip(&bins) {
+                        let m = if charge { c } else { g };
+                        m.add(row, col, z.re - m.get(row, col));
+                    }
+                }
+            }
+        }
+    }
+
     fn from_grid(
         samples: Vec<Jacobian>,
         check: Vec<Jacobian>,

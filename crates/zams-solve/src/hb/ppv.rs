@@ -7,11 +7,11 @@ use std::collections::BTreeMap;
 /// An injected current advances the oscillator clock by v1(t)^T i(t) dt.
 #[derive(Clone, Debug)]
 pub struct HbAdjoint {
-    /// Same real Fourier series convention and time origin as the orbit.
+    /// Same Fourier convention, time origin and reported order as the orbit.
     pub harmonics: Vec<Vec<Z>>,
     /// Multiplier of the phase condition in the bordered transpose solve.
     pub mu: f64,
-    /// Maximum sampled |v1(t)^T C(t) x_dot(t) - 1|.
+    /// Maximum sampled |v1(t)^T C(t) x_dot(t) - 1| at the solve order.
     pub normalization_error: f64,
     /// df0/dp per declared DC source value (before multiplication), in Hz/V or Hz/A.
     pub source_sensitivities: BTreeMap<String, f64>,
@@ -20,6 +20,8 @@ pub struct HbAdjoint {
     /// Largest transverse multiplier magnitude and its distance below one.
     pub transverse_radius: f64,
     pub transverse_margin: f64,
+    // Keep the checked, full-order tangent for both PXF sidebands.
+    pub(super) conversion: Option<Arc<pac::PreparedConversion>>,
     frequency_hz: f64,
 }
 
@@ -280,10 +282,31 @@ fn synthesize_odd(x: &[Vec<Z>], samples: &mut [Vec<f64>], roots: &[Z]) {
 pub(in crate::circuit) struct AdjointCache {
     core: std::sync::Weak<crate::circuit::Core>,
     orbit: HarmonicBalance,
+    refined: Option<Arc<HarmonicBalance>>,
     result: Arc<std::sync::OnceLock<Result<Arc<HbAdjoint>>>>,
 }
 
 impl Circuit {
+    // Keep the verified orbit in the same cache as its public projection.
+    // The single-ended retry must rotate the entire series before this step.
+    pub(super) fn project_auto(&self, orbit: HarmonicBalance, k: usize) -> HarmonicBalance {
+        if orbit.harmonics.len() <= k + 1 {
+            return orbit;
+        }
+        let public = HarmonicBalance {
+            frequency_hz: orbit.frequency_hz,
+            fft_size: orbit.fft_size,
+            harmonics: orbit.harmonics[..=k].to_vec(),
+        };
+        self.workspace.lock().unwrap().hb_adjoint = Some(AdjointCache {
+            core: Arc::downgrade(&self.core),
+            orbit: public.clone(),
+            refined: Some(Arc::new(orbit)),
+            result: Default::default(),
+        });
+        public
+    }
+
     /// Solve `[J^T g; b^T 0] [w; mu] = [0; 1]`, with `b = dR/d(log f0)`.
     /// Returns the timing PPV and all independent DC-source sensitivities after
     /// verifying the physical orbit and a single neutral Floquet multiplier.
@@ -292,10 +315,13 @@ impl Circuit {
     }
 
     pub(super) fn cached_adjoint(&self, orbit: &HarmonicBalance) -> Result<Arc<HbAdjoint>> {
+        if orbit.harmonics.len() > MAX_HARMONICS + 1 {
+            return Err(error("invalid autonomous HB orbit"));
+        }
         let bias = self.autonomous_bias()?;
         // Public coefficients are editable. Never reuse a result across
         // changes to the spectrum or to the model behind a COW clone.
-        let result = {
+        let (result, refined) = {
             let mut workspace = self.workspace.lock().unwrap();
             let core = Arc::downgrade(&self.core);
             let cache = &mut workspace.hb_adjoint;
@@ -303,16 +329,32 @@ impl Circuit {
                 .as_ref()
                 .is_none_or(|v| !v.core.ptr_eq(&core) || !stability::same_orbit(&v.orbit, orbit))
             {
+                // Checking an edited spectrum must not evict the only
+                // copy of the original orbit's verified cutoff tail.
+                if cache
+                    .as_ref()
+                    .is_some_and(|v| v.core.ptr_eq(&core) && v.refined.is_some())
+                {
+                    drop(workspace);
+                    return self.compute_adjoint(orbit, bias, false).map(Arc::new);
+                }
                 *cache = Some(AdjointCache {
                     core,
                     orbit: orbit.clone(),
+                    refined: None,
                     result: Default::default(),
                 });
             }
-            cache.as_ref().unwrap().result.clone()
+            let cache = cache.as_ref().unwrap();
+            (cache.result.clone(), cache.refined.clone())
         };
         result
-            .get_or_init(|| self.compute_adjoint(orbit, bias, false).map(Arc::new))
+            .get_or_init(|| {
+                let mut adjoint =
+                    self.compute_adjoint(refined.as_deref().unwrap_or(orbit), bias, false)?;
+                adjoint.harmonics.truncate(orbit.harmonics.len());
+                Ok(Arc::new(adjoint))
+            })
             .clone()
     }
 
@@ -350,7 +392,7 @@ impl Circuit {
         self.check_lumped_band(orbit.frequency_hz, k as f64 * orbit.frequency_hz)?;
         let omega = TAU * orbit.frequency_hz;
         let dim = self.core.init.len();
-        if !(1..=MAX_HARMONICS).contains(&k)
+        if !(1..=REFINED_HARMONICS).contains(&k)
             || dim == 0
             || omega <= 0.
             || !(omega * k as f64).is_finite()
@@ -369,7 +411,7 @@ impl Circuit {
         let mut grid = PhaseGrid::default();
         let samples = system.phase_samples(x, 0., SampleMode::Newton, n, &mut grid)?;
         let mut e = system.balance_samples(x, 0., n / 2, Some(&mut b), samples, &mut grid)?;
-        if scaled_peak(&e.residual, &e.scale, &e.roundoff, omega, 1e-6) > 1. {
+        if e.autonomous_defect(omega) > 1. {
             return Err(error("unresolved autonomous HB orbit residual"));
         }
         let ncheck = 2 * n + 1;
@@ -388,7 +430,7 @@ impl Circuit {
         };
         let samples = system.phase_samples(x, 0., mode, ncheck, &mut grid)?;
         let check = system.balance_samples(x, 0., ncheck / 2, None, samples, &mut grid)?;
-        if scaled_peak(&check.residual, &check.scale, &check.roundoff, omega, 1e-6) > 1. {
+        if check.autonomous_defect(omega) > 1. {
             return Err(error(
                 "unresolved autonomous HB orbit residual on coprime grid",
             ));
@@ -447,6 +489,13 @@ impl Circuit {
                 "autonomous transverse Floquet deflation exceeds order limit",
             ));
         }
+        let conversion = if k > MAX_HARMONICS {
+            let plan = pac::PreparedConversion::refined(&system.workers[0], orbit)?;
+            plan.resample(&mut e.jacobians);
+            Some(Arc::new(plan))
+        } else {
+            None
+        };
         let (v1, mu) = if order <= 128 || deflate {
             let matrix = bordered_transpose(&e.jacobians, &b[..=k], border, omega);
             let mut rhs = vec![0.; matrix.dim()];
@@ -509,6 +558,7 @@ impl Circuit {
             source_sensitivities.insert(name.clone(), df);
         }
         let mut adjoint = HbAdjoint {
+            conversion,
             df_unc_hz: 0.,
             harmonics: v1,
             transverse_radius,

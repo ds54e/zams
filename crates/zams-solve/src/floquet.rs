@@ -436,6 +436,57 @@ mod tests {
     }
 
     #[test]
+    fn sparse_buck_with_series_losses_has_the_expected_multiplier() -> Result<()> {
+        let loads: String = (0..255)
+            .map(|i| format!("RL{i} out w{i} 10\nCL{i} w{i} 0 1n\n"))
+            .collect();
+        // Both switch positions have the same incremental impedance. The
+        // dominant zeros of the total output admittance have real parts
+        // -9627.297, -59127.298 and -9358.401 /s with these series RC loads.
+        for (filter, expected) in [
+            ("L1 sw lx 10u\nRdcr lx out 10m\nC1 out 0 10u", 0.990418897),
+            (
+                "L1 sw lx 10u\nVp lx ly 0\nRdcr ly out 10m\nC1 out 0 10u",
+                0.990418897,
+            ),
+            ("L1 sw lx 10u\nRdcr lx out 1\nC1 out 0 10u", 0.942586772),
+            ("L1 sw out 10u\nResr out cx 5m\nC1 cx 0 10u", 0.990685253),
+        ] {
+            let circuit = crate::parse_netlist(&format!(
+                "Vin in 0 12
+                 Vctrl ctrl 0 0.5
+                 Vramp ramp 0 pulse(1 0 5n 10n 970n 1p 1u)
+                 Shi in sw ctrl ramp swm off
+                 Slo sw 0 ramp ctrl swm on
+                 .model swm sw(ron=0.02 roff=1meg vt=0 vh=0)
+                 Rload out 0 6
+                 {filter}
+                 {loads}"
+            ))?;
+            let config = Config {
+                method: Method::TrBdf2,
+                initial_step: 5e-9,
+                max_step: 5e-9,
+                adaptive: false,
+                ..Default::default()
+            };
+            let sim = Simulator::new(circuit, config, vec![], true)?;
+            let cfg = Shooting {
+                period: 1e-6,
+                max_newton: 10,
+                atol: 1e-9,
+                rtol: 1e-7,
+            };
+            let orbit = PeriodicOrbit::shoot_events(&sim, cfg, None)?;
+            for spectrum in [&orbit.multipliers, &orbit.refined_multipliers] {
+                let radius = spectrum[0].abs();
+                assert!((radius - expected).abs() < 1e-7, "{filter}: {radius}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn stiff_sepic_event_pac_and_load_probe() -> Result<()> {
         let run = |workers| -> Result<_> {
             let output = "RL2 ya 0 0.05\nS2 y o gn 0 sw\nVprobe o p 0\nR1 p 0 5";
