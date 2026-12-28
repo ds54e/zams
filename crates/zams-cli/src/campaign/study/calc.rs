@@ -212,6 +212,13 @@ impl Calc {
                 return Err("invalid sample index".into());
             }
         }
+        if c.complex() && matches!(self.op.as_str(), "min" | "max" | "mean") {
+            return Err(format!(
+                "{} cannot reduce complex samples from {}. Use a scalar capture or the magnitude calculator",
+                self.op, c.name
+            )
+            .into());
+        }
         Ok(())
     }
 

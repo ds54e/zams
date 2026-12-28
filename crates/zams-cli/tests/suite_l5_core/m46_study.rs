@@ -209,6 +209,244 @@ done
 }
 
 #[test]
+fn study_stb_grades_the_worst_signed_margin_with_its_own_crossing() {
+    let f = Case::new();
+    // High-pass entrance at +90.75 degrees, then three poles give a
+    // descending crossing near 7.2 kHz at -51.36 degrees.
+    f.write(
+        "loop.sp",
+        "loop
+.subckt cell p
+R1 p 0 1k
+.ends
+Xdut p cell
+Rn n 0 1k
+E1 a 0 n 0 1
+C0 a b 1u
+R0 b 0 1k
+E2 x 0 b 0 1
+R1 x y 1k
+C1 y 0 100n
+E3 z 0 y 0 1
+R2 z u 1k
+C2 u 0 100n
+E4 w 0 u 0 1
+R3 w v 1k
+C3 v 0 100n
+Gforward p 0 v 0 200m
+Vprobe p n 0
+.stb Vprobe dec 15 1 1meg
+.end\n",
+    );
+    let study = manifest(
+        r#"{"name":"loop","netlist":"loop.sp","analysis":"stb","capture":["phase_margin_deg","unity_gain_hz"]}"#,
+        r#"{"name":"pm","test":"loop","calc":"phase_margin_deg","min":45},
+           {"name":"ug","test":"loop","calc":"unity_gain_hz","min":0}"#,
+        1,
+    );
+    f.write("study.json", study);
+    let mut reference = None;
+    for threads in ["1", "4", "8"] {
+        let out = f.check(
+            &[
+                "study",
+                "run",
+                "study.json",
+                "--out",
+                threads,
+                "--threads",
+                threads,
+            ],
+            1,
+        );
+        let result = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        let specs = result["overall"]["specs"].array();
+        assert_eq!(result["overall"]["joint_yield"].number(), 0.);
+        assert!((specs[0]["mean"].number() + 51.357029).abs() < 1e-5);
+        assert!((specs[1]["mean"].number() - 7212.268447).abs() < 1e-5);
+        let bytes = (out.stdout, f.ledgers(threads, "loop"));
+        assert_eq!(reference.get_or_insert_with(|| bytes.clone()), &bytes);
+    }
+}
+
+#[test]
+fn study_pss_counts_growing_orbits_as_failed_trials() {
+    let f = Case::new();
+    let deck = "driven
+.subckt cell p
+R1 p 0 1k
+.ends
+Xdut out cell
+I1 0 out SIN(0 1m 1meg)
+C1 out 0 1n
+G1 out 0 out 0 -1.05m
+.tran 5n 1u
+.end\n";
+    let study = manifest(
+        r#"{"name":"p","netlist":"p.sp","analysis":{"kind":"pss","period":"1u"},"capture":["v(out)"]}"#,
+        r#"{"name":"out","test":"p","calc":"v(out)","max":2}"#,
+        1,
+    );
+    f.write("p.sp", deck);
+    let result = f.run(&study, "growing", 5);
+    assert_eq!(result["overall"]["joint_yield"].number(), 0.);
+    assert_eq!(result["points"].array()[0]["solver_failed"].number(), 1.);
+    assert!(String::from_utf8_lossy(&f.ledgers("growing", "p")[1]).contains("unstable orbit"));
+    let device = study
+        .replace(r#"["v(out)"]"#, r#"[{"kind":"device","probe":"xdut.r1"}]"#)
+        .replace(
+            r#""calc":"v(out)","max":2"#,
+            r#""calc":"xdut.r1","max":2000"#,
+        );
+    let result = f.run(&device, "device", 5);
+    assert_eq!(result["points"].array()[0]["solver_failed"].number(), 1.);
+    f.write("p.sp", deck.replace("-1.05m", "-0.5m"));
+    let result = f.run(&study, "stable", 0);
+    assert_eq!(result["overall"]["joint_yield"].number(), 1.);
+}
+
+#[test]
+fn study_complex_reductions_require_a_real_scalar_or_magnitude() {
+    let f = Case::new();
+    f.write(
+        "amp.sp",
+        "inverting gain
+.subckt cell p
+R1 p 0 1k
+.ends
+Xdut out cell
+Vp p 0 DC 0 AC 1
+Vn n 0 0
+Vdd dd 0 1
+Eamp out 0 p 0 -10
+.ac lin 2 100 200
+.end\n",
+    );
+    let spec = r#"{"name":"gain","test":"ac","calc":"g","max":1}"#;
+    for (kind, drives) in [("complex", ""), ("cmrr", "Vp,Vn"), ("psrr", "Vdd,Vp,Vn")] {
+        let test = format!(
+            r#"{{"name":"ac","netlist":"amp.sp","analysis":"ac",
+            "capture":[{{"name":"h","kind":"{kind}","drives":"{drives}","probe":"v(out)"}}],
+            "calc":[{{"name":"g","op":"magnitude"}}]}}"#
+        );
+        let study = manifest(&test, spec, 1);
+        if kind == "complex" {
+            let result = f.run(&study, "out", 1);
+            assert_eq!(result["overall"]["specs"].array()[0]["mean"].number(), 10.);
+        }
+        for op in ["max", "min", "mean"] {
+            f.write("study.json", study.replace("magnitude", op));
+            let out = f.check(&["study", "run", "study.json", "--out", "bad"], 3);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("scalar") && err.contains("magnitude"), "{err}");
+            assert!(!f.0.join("bad").exists());
+            if kind == "complex" {
+                f.check(
+                    &["study", "run", "study.json", "--out", "out", "--resume"],
+                    3,
+                );
+                f.check(&["study", "report", "out"], 3);
+            }
+        }
+    }
+}
+
+#[test]
+fn study_resume_rediscovers_map_and_parameterized_memory_inputs() {
+    let f = Case::new();
+    f.write(
+        "pad.sp",
+        "pad\n.subckt cell p\nR1 p 0 1k\n.ends\nXdut pad cell\n.tran 1p 100p\n.end\n",
+    );
+    fs::create_dir(f.0.join("cfg")).unwrap();
+    let tx = "connectmodule tx(input logic d, output electrical a);
+        parameter real slew = 1e-12;
+        parameter real vsup = 1.8;
+        parameter real rout = 80;
+        analog V(a) <+ transition(d ? vsup : 0, 0, slew);
+        endconnectmodule\n";
+    f.write("cfg/tx.vams", tx);
+    f.write("cfg/map.json",r#"{"schema_version":3,"structure":{"sample_ps":50,
+        "connectmodules":["tx.vams"],"ports":{"d2a":[{"port":"d","node":"pad","connectmodule":"tx","tr_ps":0}]}}}"#);
+    let sv = r#"`timescale 1ps/1ps
+module driver(output wire d);
+parameter ROM="rom.hex";
+reg mem [0:0];
+initial $readmemh(ROM,mem);
+assign d=mem[0];
+endmodule
+"#;
+    f.write("driver.sv", sv);
+    f.write("rom.hex", "1\n");
+    let study = manifest(
+        r#"{"name":"pad","netlist":"pad.sp","analysis":{"kind":"cosim","top":"driver","sv":"driver.sv",
+        "connect":"cfg/map.json","mode":"sampled","digital_backend":"icarus"},"capture":["v(pad)"]}"#,
+        r#"{"name":"high","test":"pad","calc":"v(pad)","min":1}"#,
+        1,
+    );
+    f.run(&study, "out", 0);
+    let resume = ["study", "run", "study.json", "--out", "out", "--resume"];
+    let unchanged = f.check(&resume, 0);
+    assert!(String::from_utf8_lossy(&unchanged.stderr).contains("solved_chunks=0"));
+    let check_edit = |cold: &str| {
+        f.check(&["study", "report", "out"], 3);
+        let changed = f.check(&resume, 1);
+        assert!(String::from_utf8_lossy(&changed.stderr).contains("solved_chunks=1"));
+        let fresh = f.check(&["study", "run", "study.json", "--out", cold], 1);
+        assert_eq!(changed.stdout, fresh.stdout);
+    };
+    f.write("cfg/tx.vams", tx.replace("1.8", "0.3"));
+    check_edit("vams");
+    f.write("cfg/tx.vams", tx);
+    for task in ["readmemh", "readmemb"] {
+        f.write("driver.sv", sv.replace("readmemh", task));
+        f.write("rom.hex", "1\n");
+        f.check(&resume, 0);
+        f.write("rom.hex", "0\n");
+        check_edit(task);
+    }
+    // A runtime variable can change after initialization.
+    f.write("driver.sv", sv.replace("parameter ROM", "string ROM"));
+    let out = f.check(&resume, 3);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("$readmemh"));
+}
+
+#[test]
+fn study_resume_binds_execution_settings_but_reuses_report_only_edits() {
+    let f = Case::new();
+    f.write("a.sp", DECK);
+    let test = r#"{"name":"p","netlist":"a.sp","analysis":{"kind":"pss","period":"100p"},"capture":["v(out)"]}"#;
+    let study = manifest(
+        test,
+        r#"{"name":"bias","test":"p","calc":"v(out)","min":0}"#,
+        1,
+    );
+    f.run(&study, "out", 0);
+    let resume = ["study", "run", "study.json", "--out", "out", "--resume"];
+    let mut previous = f.ledgers("out", "p");
+    let campaign = json::parse(std::str::from_utf8(&previous[0]).unwrap());
+    let identity = &campaign["campaign"];
+    assert_eq!(
+        identity["settings"]["simulator_version"].string(),
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(identity["solver_flags"]["--period"].string(), "100p");
+    assert!(!identity["binary_identity"].string().is_empty());
+    f.write("study.json", study.replace(r#""min":0"#, r#""min":2"#));
+    f.check(&resume, 1);
+    assert_eq!(previous, f.ledgers("out", "p"));
+    let reseeded = study.replace(r#""seed":7"#, r#""seed":8"#);
+    for input in [&reseeded, &reseeded.replace("100p", "200p")] {
+        f.write("study.json", input);
+        let out = f.check(&resume, 0);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("solved_chunks=1"));
+        let current = f.ledgers("out", "p");
+        assert_ne!(&previous[1][..40], &current[1][..40]);
+        previous = current;
+    }
+}
+
+#[test]
 fn m46_shared_draws_include_global_parameters() {
     let f = Case::new();
     let deck = DECK

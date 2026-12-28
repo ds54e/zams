@@ -293,12 +293,23 @@ fn failure(e: PlanError) -> Result<Check> {
     Ok(c)
 }
 
-fn success(r: &CenterReport) -> Check {
-    let mut c = Check::new("center.final_beta", "center", Exit::Ok);
+fn verdict(r: &CenterReport) -> Check {
+    // Only the deck stepper measures the accepted design on every corner.
+    // A linear prediction can identify a candidate but cannot certify it.
+    let (exit, reason) = if r.final_beta <= 0. {
+        (Exit::Fail, "NON_POSITIVE_BETA")
+    } else if r.deck.is_none() {
+        (Exit::Inconclusive, "SURROGATE_UNVERIFIED")
+    } else if r.improved {
+        (Exit::Ok, "IMPROVED")
+    } else {
+        (Exit::Ok, "CONVERGED")
+    };
+    let mut c = Check::new("center.final_beta", "center", exit);
     c.value = Some(r.final_beta);
-    c.min = Some(r.initial_beta);
-    c.margin = Some(r.final_beta - r.initial_beta);
-    c.reason = Some(if r.improved { "IMPROVED" } else { "CONVERGED" }.into());
+    c.min = Some(0.);
+    c.margin = Some(r.final_beta);
+    c.reason = Some(reason.into());
     c
 }
 
@@ -329,7 +340,9 @@ pub(super) fn run(input: &Path, flags: &Flags) -> Result<ExitCode> {
             .then_some(&crate::analysis::sens::design::netlist::DesignAdjoint),
     };
     let check = match stepper.run_plan_detailed(&mut Surrogate { plan: &plan }, Some(deck)) {
-        Ok(report) => {
+        Ok(mut report) => {
+            let check = verdict(&report);
+            report.exit = check.exit as u8;
             if let Some((out, dest)) = output {
                 let mut bytes = Vec::new();
                 report
@@ -342,7 +355,7 @@ pub(super) fn run(input: &Path, flags: &Flags) -> Result<ExitCode> {
             if !outcome::json() {
                 writeln!(outcome::stdout(), "{}", report.json())?;
             }
-            success(&report)
+            check
         }
         Err(e) => failure(e)?,
     };

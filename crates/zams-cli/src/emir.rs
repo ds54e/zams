@@ -707,7 +707,13 @@ fn analyze(
         .transpose()?;
     let resistances = deck.resistances(&c)?;
     resistances.check_implicit_dc(&c)?;
-    let mut status = Status::Pass;
+    // Publish the binding checks and carry their verdict into the standalone
+    // EM/IR envelope as well. A passing wire or thermal audit cannot clear it.
+    let mut status = match crate::soa::assess(&deck, crate::soa::Scope::Batch(0))? {
+        Some((true, _)) => Status::Fail,
+        Some((false, _)) => Status::Inconclusive,
+        None => Status::Pass,
+    };
     let mut out = String::from("{");
     if flags.contains_key("--thermal-audit") {
         let (s, rows) = if let Some(dc) = &dc_deck {
@@ -718,7 +724,7 @@ fn analyze(
         } else {
             audit(&c)?
         };
-        status = s;
+        status = combine(status, s);
         out.push_str(&rows);
         if deck.parasitics.is_none() {
             out.push('}');

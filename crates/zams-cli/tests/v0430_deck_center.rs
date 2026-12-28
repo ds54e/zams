@@ -138,6 +138,7 @@ fn measured_pvt_center_has_verified_monotone_trace_and_identical_parallel_bytes(
     let one = run(1);
     let four = run(4);
     assert_eq!(one, four);
+    assert_eq!(one, run(8));
     assert_eq!(field(&one, "status"), r#""PASS""#);
     assert_eq!(
         fs::read_to_string(case.0.join("result.json")).unwrap(),
@@ -564,6 +565,18 @@ fn pins_reject_changed_decks_and_objectives() {
 }
 
 #[test]
+fn verified_center_still_needs_a_positive_worst_margin() {
+    let case = Case::new();
+    case.write("divider.sp", &DIVIDER.replace("vb=1.0", "vb=0"));
+    case.targets("dc", r#"{"metric":"read","min":0}"#);
+    let text = case.run(1, &[]);
+    assert_eq!(field(&text, "status"), r#""FAIL""#);
+    assert!(text.contains("NON_POSITIVE_BETA"), "{text}");
+    assert_eq!(number(report(&text), "exit"), 1.);
+    assert_eq!(number(report(&text), "final_beta"), 0.);
+}
+
+#[test]
 fn ordinary_linearized_surfaces_can_still_have_deck_labels() {
     let case = Case::new();
     case.plan(2499., 500., 2500.);
@@ -573,7 +586,8 @@ fn ordinary_linearized_surfaces_can_still_have_deck_labels() {
         .replace(r#""gradient":[0]"#, r#""gradient":[1]"#);
     fs::write(&plan, linear).unwrap();
     // There is no targets.json. A real gradient still selects the original stepper.
-    let text = case.run(0, &[]);
+    let text = case.run(5, &[]);
+    assert!(text.contains("SURROGATE_UNVERIFIED"), "{text}");
     let r = report(&text);
     assert_eq!(vector(r, "final"), [2500.]);
     assert_eq!(number(r, "final_beta"), 1.);
@@ -606,7 +620,7 @@ mod adjoint_center {
             .replace("deck:bench/targets.json", "gain")
             .replace(r#""gradient":[0]"#, r#""gradient":[1]"#);
         fs::write(path, plan).unwrap();
-        case.run(0, &[]);
+        assert!(case.run(5, &[]).contains("SURROGATE_UNVERIFIED"));
         let out = case.run(3, &["--adjoint", "--out", "result.json"]);
         assert_eq!(field(&out, "status"), r#""ERROR""#);
         let diagnostic = list(&out, "diagnostics")[0];
@@ -806,7 +820,9 @@ mod adjoint_center {
             analysis,
             &format!(r#"{{"metric":"{probe}","min":{y},"max":{y},"scale":0.25}}"#),
         );
-        let out = case.run(0, &["--adjoint"]);
+        let out = case.run(1, &["--adjoint"]);
+        assert_eq!(field(&out, "status"), r#""FAIL""#);
+        assert_eq!(number(report(&out), "final_beta"), 0.);
         let work = provenance(&out);
         assert_eq!(vector(work, "parameters"), initial);
         assert_eq!(number(work, "adjoint_solves"), 1.);

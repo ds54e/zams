@@ -651,7 +651,7 @@ impl Runner<'_> {
             if model.is_empty() {
                 model = self.jacobian(&point)?;
                 if steps == 0
-                    && point.worst >= 0.
+                    && point.worst > 0.
                     && model.iter().flat_map(|s| &s.gradient).all(|&g| g == 0.)
                 {
                     return Err(Failure::NoGradient.into());
@@ -703,7 +703,9 @@ impl Runner<'_> {
             evals_used: self.used,
             radius_final: radius,
             freeze_sha256: f.sha256(),
-            exit: 0,
+            // Equal lower and upper limits can pin a useful linearization.
+            // Retain its measured trace, but zero margin fails certification.
+            exit: u8::from(point.worst == 0.),
             improved: point.worst > initial_beta,
             deck: Some(DeckTrace {
                 reason,

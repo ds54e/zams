@@ -128,6 +128,11 @@ impl Test {
 
     pub fn grids(&self, deck: &LoadedDeck) -> Result<Grids> {
         let a = self.analysis.as_str();
+        if a == "pss" {
+            crate::periodic::forced_period(
+                self.options.get("--period").ok_or("missing PSS period")?,
+            )?;
+        }
         if a == "dc" && self.capture.iter().any(|c| c.kind != "device") {
             check_dc_axis(deck)?;
         }
@@ -194,11 +199,6 @@ impl Test {
                             g.dedup();
                         }
                     }
-                    "pss" => {
-                        crate::periodic::forced_period(
-                            self.options.get("--period").ok_or("missing PSS period")?,
-                        )?;
-                    }
                     "dc" if kind == "levels" => {
                         g = dc_grid(deck)?;
                     }
@@ -246,6 +246,31 @@ impl Job<'_> {
         let flags = &self.bench.corner.flags;
         if a == "dc" {
             deck.set_dc_start()?
+        }
+        if a == "pss" {
+            // Stability is a property of the trial, even for device-only
+            // captures. All terminal probes must observe the same orbit.
+            let period = crate::periodic::forced_period(&flags["--period"])?;
+            let config = crate::periodic::forced_config(&deck, period, flags)?;
+            let c = deck.circuit()?;
+            c.set_osdi_workers(1);
+            let r = deck.resistances(&c)?;
+            let sim = r.start(c, config, vec![])?;
+            let orbit = crate::periodic::shoot(&sim, period, flags, &r)?;
+            orbit.require_stable()?;
+            let (_, x) = orbit.samples().last().ok_or("empty orbit")?;
+            return t
+                .capture
+                .iter()
+                .map(|cap| {
+                    if cap.kind == "device" {
+                        device(&deck, cap)
+                    } else {
+                        let pair = deck.resolve_pair(&cap.probe, &sim.circuit)?;
+                        Ok(voltage_difference(x, pair))
+                    }
+                })
+                .collect();
         }
         let mut values = Vec::new();
         for (cap, g) in t.capture.iter().zip(&self.grids) {
@@ -359,15 +384,6 @@ impl Job<'_> {
                         }
                     }
                 }
-                "pss" => {
-                    let period = crate::periodic::forced_period(&flags["--period"])?;
-                    let config = crate::periodic::forced_config(&deck, period, flags)?;
-                    let pair = deck.resolve_pair(probe, &c)?;
-                    let sim = r.start(c, config, vec![])?;
-                    let orbit = crate::periodic::shoot(&sim, period, flags, &r)?;
-                    let (_, x) = orbit.samples().last().ok_or("empty orbit")?;
-                    values.push(voltage_difference(x, pair));
-                }
                 "ac" => {
                     r.check_implicit_dc(&c)?;
                     let pair = deck.resolve_pair(probe, &c)?;
@@ -394,19 +410,23 @@ impl Job<'_> {
                         .iter()
                         .position(|x| *x == probe)
                         .ok_or("unknown STB column")?;
-                    let mut value = None;
                     let card = deck.stb.as_ref().ok_or("missing .stb")?;
-                    lti::StabilityTrace::default().directed_batch(
-                        &c,
-                        g,
-                        &card.probe,
-                        1,
-                        |_, row| {
-                            if field < 4 || value.is_none() {
-                                value = row[field]
-                            }
-                        },
-                    )?;
+                    let value = if field < 4 {
+                        let mut last = None;
+                        lti::StabilityTrace::default().directed_batch(
+                            &c,
+                            g,
+                            &card.probe,
+                            1,
+                            |_, row| last = row[field],
+                        )?;
+                        last
+                    } else {
+                        // Keep the crossing frequency paired with the worst signed margin.
+                        lti::StabilityTrace::lowest_margins(g, |hz| {
+                            c.directed_stb_sweep_with_workers(hz, &card.probe, 1, &Backend::Auto)
+                        })?[field - 4]
+                    };
                     values.push(value.unwrap_or(f64::NAN));
                 }
                 "noise" => {

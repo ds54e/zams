@@ -161,9 +161,23 @@ impl Snapshot {
     ) -> Result<CampaignFingerprint> {
         let width = t.validate_grids(&self.grids)?;
         let (_, mut settings) = crate::sim::check_solver_environment()?;
+        // The point digest covers file contents and effective corner values.
+        // Bind the recipe too, independently of scheduling and report limits.
+        let mut solver_flags = t.options.clone();
+        solver_flags.insert("--netlist".into(), t.netlist.clone());
+        solver_flags.insert("--threads".into(), "1".into());
+        settings.insert("simulator_version".into(), env!("CARGO_PKG_VERSION").into());
+        settings.insert("corners".into(), format!("{:?}", s.corners));
+        settings.insert("temps".into(), format!("{:?}", s.temps));
+        settings.insert("sets".into(), format!("{:?}", s.sets));
+        if t.analysis == "cosim" {
+            settings.insert(
+                "sv_backend".into(),
+                format!("{:?}", crate::env_compat::SV_BACKEND.get()),
+            );
+        }
         settings.insert("capture".into(), format!("{:?}", t.capture));
         settings.insert("grid".into(), format!("{:?}", self.grids));
-        settings.insert("options".into(), format!("{:?}", t.options));
         settings.insert("dut".into(), s.dut.clone());
         if !t.params.is_empty() {
             for (name, b) in &t.params {
@@ -188,7 +202,7 @@ impl Snapshot {
         Ok(CampaignFingerprint {
             binary_identity: binary_identity()?.into(),
             analysis_kind: t.analysis.clone(),
-            solver_flags: BTreeMap::from([("threads".into(), "1".into())]),
+            solver_flags,
             settings,
             base_seed: s.seed,
             variation_mode: s.variation.clone(),
@@ -321,6 +335,12 @@ pub(super) fn complete_readers(
     s: &Study,
     snapshots: &[Snapshot],
 ) -> Result<Option<Vec<LedgerReader>>> {
+    // A different working directory, include search or selected peer can
+    // change the active files while every previously locked file still exists.
+    // Rediscover them before allowing the campaign to reuse matching chunks.
+    if s.tests.iter().any(|t| t.analysis == "cosim") {
+        return Ok(None);
+    }
     let readers = match readers(dir, s, snapshots) {
         Ok(readers) => readers,
         Err(e) if e.is::<CampaignError>() || e.is::<std::io::Error>() => return Ok(None),

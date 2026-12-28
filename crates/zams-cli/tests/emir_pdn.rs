@@ -31,6 +31,46 @@ fn load_ua(i: usize) -> usize {
     1000 + (i * 341) % 1103
 }
 
+#[test]
+fn passing_wires_cannot_override_a_deck_assertion() {
+    let deck = "rail\nV1 vdd 0 1\nIload load 0 1m\nRload load 0 1meg\n.tran 1n 10n\n.assert v(load) max=0.5\n.end\n";
+    let f = Fixture::new(deck);
+    fs::write(
+        f.0.join("grid.spef"),
+        "*SPEF\n*R_UNIT 1 OHM\n*C_UNIT 1 FF\n*D_NET vdd 0\n*RES\n1 vdd load 10 W=1u L=10u layer=M1\n*END\n",
+    ).unwrap();
+    fs::write(
+        f.0.join("metal.toml"),
+        "[M1]\navg=\"100 mA/um\"\nrms=\"100 mA/um\"\npeak=\"100 mA/um\"\n",
+    )
+    .unwrap();
+    let mut args = vec![
+        "emir",
+        "--netlist",
+        "test.sp",
+        "--parasitics",
+        "grid.spef",
+        "--json",
+    ];
+    args.extend(["--pad", "vdd", "--limits", "metal.toml"]);
+    for (limit, code, status) in [("0.5", 1, "FAIL"), ("1.1", 0, "PASS")] {
+        fs::write(f.0.join("test.sp"), deck.replace("0.5", limit)).unwrap();
+        let report = parse(&f.run(&args, code));
+        assert_eq!(report["status"].string(), status);
+        assert_eq!(
+            report["summary"]["segments"].array()[0]["status"].string(),
+            "PASS"
+        );
+        let check = report["checks"]
+            .array()
+            .iter()
+            .find(|c| c["kind"].string() == "assert")
+            .unwrap();
+        assert_eq!(check["status"].string(), status);
+        close(check["value"].number(), 0.99 / 1.00001);
+    }
+}
+
 fn mesh() -> (Fixture, Vec<(usize, usize)>) {
     // More than 64 free nodes so AMG actually coarsens. Reverse the second
     // pad, use unequal pad contacts and keep the return in the SPICE deck.

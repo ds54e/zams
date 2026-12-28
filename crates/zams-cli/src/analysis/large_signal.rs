@@ -193,6 +193,7 @@ impl Tone {
                 rtol: 1e-7,
             },
         )?;
+        orbit.require_stable()?;
         self.resistances.check_orbit(orbit.samples())?;
         if orbit.samples().count() != steps + 1 {
             return Err(

@@ -2601,14 +2601,108 @@ impl Session {
 
     /// Bind the actual peer toolchain as well as the ordered HDL project.
     pub(crate) fn study_inputs(&self, flags: &Flags) -> Result<Vec<PathBuf>> {
+        use ports::inventory::literal_path;
+        use zams_cli::cosim_config::reader::Json;
+
+        // The harness instantiates the top without parameter overrides. Accept
+        // only an unambiguous string constant there. A child parameter can be
+        // overridden positionally, so its default alone is never sufficient.
+        fn parameter(words: &[&str], top: &str, name: &str) -> Option<PathBuf> {
+            let mut module = None;
+            let mut value = None;
+            for (i, &word) in words.iter().enumerate() {
+                match word {
+                    "module" => module = words.get(i + 1).copied(),
+                    "endmodule" => module = None,
+                    _ => (),
+                }
+                if word.strip_prefix('\\').unwrap_or(word) != name {
+                    continue;
+                }
+                if module != Some(top) {
+                    return None;
+                }
+                match &words[..i] {
+                    [.., "$readmemh" | "$readmemb", "("] => continue,
+                    [.., "parameter" | "localparam"]
+                    | [.., "parameter" | "localparam", "string"]
+                        if value.is_none() =>
+                    {
+                        let ["=", literal, ";" | "," | ")", ..] = &words[i + 1..] else {
+                            return None;
+                        };
+                        value = Some(literal_path(literal)?);
+                    }
+                    _ => return None,
+                }
+            }
+            value
+        }
+
         let controller = self.map.controller.as_ref();
         let manifest = controller.and_then(|c| c.veryl_manifest());
         let mut inputs = output::digital_inputs(flags, &[], manifest.as_deref())?;
+        inputs.retain(|p| p.is_file());
         inputs.extend(sv_files(flags, &[])?.filelists);
+        let connect = Path::new(&flags["--connect"]).canonicalize()?;
+        let dir = connect.parent().ok_or("missing connect map directory")?;
+        let read =
+            |p: &Path| crate::source_text::read_input_text(p, crate::source_text::MAX_CONFIG_BYTES);
+        let map = read(&connect)?;
+        let fields = map::schema::parse(&map)?.fields;
+        if let Some(src) = fields.get("connectmodules") {
+            inputs.extend(Json::new(src, "connectmodules").array(|j| Ok(dir.join(j.string()?)))?);
+        }
+        if let Some(src) = fields.get("vams") {
+            Json::new(src, "vams").array(|j| {
+                j.object(|key, j| {
+                    let value = j.string()?;
+                    if matches!(key, "typed" | "driver") {
+                        inputs.insert(dir.join(value));
+                    }
+                    Ok(())
+                })
+            })?;
+        }
+        if let Some(config) = flags.get("--config").map(Path::new) {
+            let views = crate::front::views::parse_file(&read(config)?, config)?;
+            inputs.extend(views.module_inputs().cloned());
+        }
+
+        // Unlike map paths, the simulator opens memory files in its working
+        // directory. Inspect active tokens, including preprocessed headers.
+        let mut memories = |words: &[&str]| -> Result<()> {
+            for (i, &task) in words.iter().enumerate() {
+                if !matches!(task, "$readmemh" | "$readmemb") {
+                    continue;
+                }
+                let path = match &words[i + 1..] {
+                    ["(", arg, ",", ..] => {
+                        literal_path(arg).or_else(|| parameter(words, flags.get("--top")?, arg))
+                    }
+                    _ => None,
+                }
+                .ok_or_else(|| format!("study requires a statically resolved {task} file path"))?;
+                let path = std::env::current_dir()?.join(path);
+                if !path.is_file() {
+                    return Err(format!("missing {task} file: {}", path.display()).into());
+                }
+                inputs.insert(path);
+            }
+            Ok(())
+        };
         let program = if let Some(ctrl) = controller {
+            for path in sv_files(flags, &[])?.sources {
+                memories(&ports::tokens(&read_sv(&path)?))?;
+            }
             ctrl.program.clone()
         } else {
-            match Backend::select(flags)? {
+            let backend = Backend::select(flags)?;
+            let (project, args) = sv_project(flags, &[], &backend)?;
+            ports::inspect_sources(&project.sources, &backend, &args, |_, words, _| {
+                memories(words)
+            })?;
+            match backend {
                 Backend::Sv(DigitalBackend::Icarus(bin)) => {
                     inputs.insert(
                         crate::digital::vvp_sibling(&bin)
@@ -2627,7 +2721,6 @@ impl Session {
         } else {
             program
         };
-        inputs.retain(|p| p.is_file());
         inputs.insert(bin);
         Ok(inputs.into_iter().collect())
     }

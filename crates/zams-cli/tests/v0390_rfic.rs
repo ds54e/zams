@@ -138,6 +138,49 @@ fn rfic_native_pair_grades_nominal_and_hot_corners_in_manifest_order() {
 }
 
 #[test]
+fn shooting_rejects_a_growing_mode_before_rf_or_rfic_publishes() {
+    let f = Fixture::new();
+    let deck = "Cubic amplifier
+P1 in 0 port=1 z0=1000
+Rin in 0 1k
+P2 out 0 port=2 z0=50
+Bamp internal 0 V=4*v(in)-12*v(in)*v(in)*v(in)
+Rout internal out 50
+C1 grow 0 1n
+R1 grow 0 1k
+G1 grow 0 grow 0 -2m
+.end\n";
+    let test = r#"{"name":"tx","kind":"linearity","netlist":"amp.sp","engine":"shooting",
+        "p1db":true,"f1_hz":"10meg","f2_hz":"11.3meg","limits":{"min_gain_db":10}}"#;
+    for (conductance, code) in [("-2m", 4), ("-0.5m", 0)] {
+        let path = f.file("amp.sp", &deck.replace("-2m", conductance));
+        let rf = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .args(["rf", "--netlist"])
+            .arg(path)
+            .args([
+                "--f1", "10meg", "--rs", "1k", "--rl", "50", "--p1db", "--ip3", "11.3meg", "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(rf.status.code(), Some(code), "{rf:?}");
+        let direct = json::parse(std::str::from_utf8(&rf.stdout).unwrap());
+        let study = f.study(test, code);
+        if code == 0 {
+            assert_eq!(study["status"].string(), "PASS");
+            assert_eq!(direct["total_rows"].number(), 1.);
+        } else {
+            for result in [direct, study] {
+                assert_eq!(
+                    result["summary"]["reason_code"].string(),
+                    "DRIVEN_ORBIT_UNSTABLE"
+                );
+                assert_eq!(result["total_rows"].number(), 0.);
+            }
+        }
+    }
+}
+
+#[test]
 fn rfic_cubic_intercepts_and_unbracketed_compression() {
     let f = Fixture::new();
     f.file("cubic.sp", include_str!("sp/cubic.sp"));

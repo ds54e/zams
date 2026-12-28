@@ -413,32 +413,67 @@ fn cli_center_help_lists_subcommand() {
 fn cli_center_pass_matches_core_report_bit_for_bit() {
     let cli = CenterCli::new("pass");
     cli.plan(&[]);
-    let expected = setup().run(&mut Model::default()).unwrap().json();
-    let text = cli.run(&["study", "center", "plan.json", "--out", "center.json"], 0);
+    // Keep the core prediction bit-for-bit, but only a verified deck can pass.
+    let mut prediction = setup().run(&mut Model::default()).unwrap();
+    prediction.exit = 5;
+    let expected = prediction.json();
+    let text = cli.run(&["study", "center", "plan.json", "--out", "center.json"], 5);
     assert_eq!(
         text,
-        format!("{expected}\nPASS center.final_beta 2 IMPROVED\n")
+        format!("{expected}\nINCONCLUSIVE center.final_beta 2 SURROGATE_UNVERIFIED\n")
     );
     assert_eq!(
         std::fs::read_to_string(cli.0.join("center.json")).unwrap(),
         expected
     );
-    let json = cli.run(&["study", "center", "plan.json", "--json"], 0);
+    let json = cli.run(&["study", "center", "plan.json", "--json"], 5);
     assert_eq!(json.lines().count(), 1, "{json}");
     for needle in [
         r#"{"schema":"zams.result/2","#,
-        r#""status":"PASS","exit_code":0"#,
+        r#""status":"INCONCLUSIVE","exit_code":5"#,
         &format!(r#""center":{expected}"#),
-        r#""name":"center.final_beta","kind":"center","status":"PASS""#,
-        r#""reason":"IMPROVED""#,
+        r#""name":"center.final_beta","kind":"center","status":"INCONCLUSIVE""#,
+        r#""reason":"SURROGATE_UNVERIFIED""#,
     ] {
         assert!(json.contains(needle), "missing {needle} in {json}");
     }
     // Repeated invocations are byte-identical.
     assert_eq!(
-        cli.run(&["study", "center", "plan.json", "--json"], 0),
+        cli.run(&["study", "center", "plan.json", "--json"], 5),
         json
     );
+}
+
+#[test]
+fn cli_center_fails_an_improved_but_nonpositive_prediction() {
+    let cli = CenterCli::new("nonpositive");
+    for (initial, end) in [(-2., "-0.5"), (-1.5, "0.0")] {
+        let surfaces =
+            format!(r#"[{{"spec_name":"gain","surface_id":1,"beta":{initial},"gradient":[1,1]}}]"#);
+        cli.plan(&[("surfaces", &surfaces)]);
+        let report = cli.run(
+            &[
+                "study",
+                "center",
+                "plan.json",
+                "--json",
+                "--out",
+                "center.json",
+            ],
+            1,
+        );
+        assert!(
+            report.contains(r#""status":"FAIL","exit_code":1"#),
+            "{report}"
+        );
+        assert!(report.contains("NON_POSITIVE_BETA"), "{report}");
+        let saved = std::fs::read_to_string(cli.0.join("center.json")).unwrap();
+        assert!(
+            saved.contains(&format!(r#""final_beta":{end},"#)),
+            "{saved}"
+        );
+        assert!(saved.contains(r#""exit":1,"improved":true"#), "{saved}");
+    }
 }
 
 #[test]
