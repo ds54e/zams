@@ -13,8 +13,8 @@ use crate::complex::ComplexSum;
 use crate::linear::{two_sum, Backend, Matrix};
 use crate::sparse_lu::{ComplexGpLu, CscPattern, SparseLuBackend};
 use crate::{
-    error, BranchPool, Circuit, CircuitBuilder, Complex64 as Z, Node, Result, Source, XfSource,
-    GROUND,
+    error, AcPoint, BranchPool, Circuit, CircuitBuilder, Complex64 as Z, Node, Result, Source,
+    XfSource, GROUND,
 };
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
@@ -249,6 +249,14 @@ pub struct SweepReport {
     pub sha256: String,
 }
 
+/// Projected forward responses and certification statistics for one band.
+pub struct ProjectedBand<T> {
+    pub points: Vec<T>,
+    pub lu_factorizations: usize,
+    pub recycled_subspace_hits: usize,
+    pub max_backward_error: f64,
+}
+
 /// A fixed sparse pattern and symbolic analysis shared by all bands.
 pub struct AcPencil {
     pattern: CscPattern,
@@ -303,23 +311,53 @@ impl AcPencil {
     /// Sweep a constant forward drive on a grid in Hz. Preserve the direct
     /// LU stamp order (C * Hz) * 2π, including the first rounding.
     pub fn sweep_hz(&self, hz: &[f64], rhs: &[Z], config: SweepConfig) -> Result<SweepReport> {
-        let grid: Vec<_> = hz
-            .iter()
+        self.sweep_grid(&Self::forward_grid(hz, rhs), Some(hz), config)
+    }
+
+    fn forward_grid<'a>(hz: &[f64], rhs: &'a [Z]) -> Vec<Frequency<'a>> {
+        hz.iter()
             .map(|&f| Frequency {
                 omega: TAU * f,
                 forward: Some(rhs),
                 transpose: None,
             })
-            .collect();
-        self.sweep_grid(&grid, Some(hz), config)
+            .collect()
     }
 
-    fn sweep_grid(
+    /// Project a single independently scheduled band, retaining a full solution
+    /// only until it has seeded the next point. The caller chooses the band
+    /// boundaries and concurrency instead of `band_size` and `workers`.
+    pub fn map_band_hz<T>(
         &self,
-        frequencies: &[Frequency<'_>],
-        hz: Option<&[f64]>,
+        hz: &[f64],
+        rhs: &[Z],
         config: SweepConfig,
-    ) -> Result<SweepReport> {
+        project: impl Fn(AcPoint) -> T,
+    ) -> Result<ProjectedBand<T>> {
+        let grid = Self::forward_grid(hz, rhs);
+        self.validate_grid(&grid, config)?;
+        let (mut lu, mut hits, mut worst) = (0, 0, 0_f64);
+        let points = self.solve_band(&grid, Some(hz), config, |i, p| {
+            let s = p
+                .forward
+                .ok_or_else(|| error("missing recycled AC solution"))?;
+            lu += p.lu_factorizations;
+            hits += p.recycled_subspace_hits;
+            worst = worst.max(s.backward_error);
+            Ok(project(AcPoint {
+                frequency_hz: hz[i],
+                x: s.x,
+            }))
+        })?;
+        Ok(ProjectedBand {
+            points,
+            lu_factorizations: lu,
+            recycled_subspace_hits: hits,
+            max_backward_error: worst,
+        })
+    }
+
+    fn validate_grid(&self, frequencies: &[Frequency<'_>], config: SweepConfig) -> Result<()> {
         if frequencies.is_empty()
             || config.band_size == 0
             || config.workers == 0
@@ -347,6 +385,16 @@ impl AcPencil {
                 return Err(error(format!("invalid AC excitation at index {index}")));
             }
         }
+        Ok(())
+    }
+
+    fn sweep_grid(
+        &self,
+        frequencies: &[Frequency<'_>],
+        hz: Option<&[f64]>,
+        config: SweepConfig,
+    ) -> Result<SweepReport> {
+        self.validate_grid(frequencies, config)?;
         let bands = BranchPool::map_sweep(
             frequencies.len().div_ceil(config.band_size),
             config.workers,
@@ -358,7 +406,9 @@ impl AcPencil {
                     .min(frequencies.len());
                 let band = &frequencies[start..end];
                 match hz {
-                    Some(grid) => self.solve_band(band, Some(&grid[start..end]), config),
+                    Some(grid) => {
+                        self.solve_band(band, Some(&grid[start..end]), config, |_, p| Ok(p))
+                    }
                     None => self.band(band, config),
                 }
             },
@@ -367,22 +417,24 @@ impl AcPencil {
     }
 
     fn band(&self, frequencies: &[Frequency<'_>], config: SweepConfig) -> Result<Vec<SweepPoint>> {
-        self.solve_band(frequencies, None, config)
+        self.solve_band(frequencies, None, config, |_, p| Ok(p))
     }
 
-    fn solve_band(
+    fn solve_band<T>(
         &self,
         frequencies: &[Frequency<'_>],
         hz: Option<&[f64]>,
         config: SweepConfig,
-    ) -> Result<Vec<SweepPoint>> {
+        mut project: impl FnMut(usize, SweepPoint) -> Result<T>,
+    ) -> Result<Vec<T>> {
         // Start from identical symbolic state even if the lane ran another band.
         let mut lu = self.prototype.clone();
         let mut scratch = vec![Z::default(); self.pattern.n];
         let mut live = vec![Z::default(); self.g.len()];
         let mut anchor = Vec::with_capacity(live.len());
         let mut saved: [Vec<Vector>; 2] = Default::default();
-        let mut points: Vec<SweepPoint> = Vec::with_capacity(frequencies.len());
+        let mut points = Vec::with_capacity(frequencies.len());
+        let mut previous: Option<SweepPoint> = None;
         for (i, f) in frequencies.iter().enumerate() {
             for ((z, &g), &c) in live.iter_mut().zip(&self.g).zip(&self.c) {
                 *z = Z::new(
@@ -395,9 +447,9 @@ impl AcPencil {
             }
             let mut work = Work::default();
             let mut lu_factorizations = 0;
-            let mut refresh = points.is_empty();
-            let seeds = points
-                .last()
+            let mut refresh = previous.is_none();
+            let seeds = previous
+                .as_ref()
                 .map_or([None, None], |p| [p.forward.as_ref(), p.transpose.as_ref()]);
             // A retry replaces both solutions. Discard both recycle spaces
             // when the anchor changes, retaining the work already spent.
@@ -455,14 +507,20 @@ impl AcPencil {
                 }
                 break solutions;
             };
-            points.push(SweepPoint {
+            let point = SweepPoint {
                 omega: f.omega,
                 forward,
                 transpose,
                 lu_factorizations,
                 krylov_iters: work.steps,
                 recycled_subspace_hits: work.hits,
-            });
+            };
+            if let Some(p) = previous.replace(point) {
+                points.push(project(i - 1, p)?);
+            }
+        }
+        if let Some(p) = previous {
+            points.push(project(frequencies.len() - 1, p)?);
         }
         Ok(points)
     }
@@ -1304,6 +1362,7 @@ mod tests {
         };
         let one = run(1)?;
         let four = run(4)?;
+        assert_eq!(one, run(8)?);
         assert_eq!(one.sha256.len(), 64);
         assert_eq!(one.total_frequencies, four.total_frequencies);
         assert_eq!(one.sha256, four.sha256);
@@ -1536,6 +1595,60 @@ mod tests {
             ..config
         };
         assert!(pencil.sweep(&[f], strict).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn asymmetric_refinement_certifies_distinct_forward_and_transpose_drives() -> Result<()> {
+        // At ω = 1, A = [[k, 2jk, 1], [1, 0, 0], [-jk/2, d, 0]].
+        // The product (2jk)(-jk/2) leaves a tiny current set by d - k.
+        let k = 1e3;
+        let d = k + 1e-12;
+        let mut g = Matrix::new(3);
+        let mut c = Matrix::new(3);
+        g.add(0, 0, k);
+        c.add(0, 1, 2. * k);
+        g.add(0, 2, 1.);
+        g.add(1, 0, 1.);
+        c.add(2, 0, -0.5 * k);
+        g.add(2, 1, d);
+        let pencil = AcPencil::new(&g, &c)?;
+        let one = Z::new(1., 0.);
+        let j = Z::new(0., 1.);
+        let b = [Z::default(), one, Z::default()];
+        let probe = [Z::default(), Z::default(), j];
+        let f = Frequency {
+            omega: 1.,
+            forward: Some(&b),
+            transpose: Some(&probe),
+        };
+        let config = SweepConfig {
+            tol: 1e-14,
+            ..Default::default()
+        };
+        let report = pencil.sweep(&[f], config)?;
+        assert_eq!(report.lu_factorizations, 1);
+        let point = &report.points[0];
+        let v = k / d;
+        let current = -(d - k) * v;
+        let forward = point.forward.as_ref().unwrap();
+        let adjoint = point.transpose.as_ref().unwrap();
+        assert_eq!(forward.x[..2], [one, j * (0.5 * v)]);
+        assert_eq!(adjoint.x[0], j);
+        assert_eq!(adjoint.x[2], one * (2. * v));
+        // Independently evaluate b - Ax and c - Aᵀλ on the rounded phasors.
+        // Both norms exceed tol, so acceptance requires low-word refinement.
+        for (s, i, scale) in [
+            (forward, forward.x[2], 0.5),
+            (adjoint, adjoint.x[1] * j.conj(), 2.),
+        ] {
+            assert!((i - one * current).abs() <= config.tol * current.abs());
+            let defect = k.mul_add(v, -k) - i.re;
+            let residual = defect.hypot(scale * d.mul_add(v, -k));
+            assert!(residual > config.tol);
+            assert!((s.relative_residual / residual - 1.).abs() <= 1e-14);
+            assert!(s.backward_error > 0. && s.backward_error <= config.tol);
+        }
         Ok(())
     }
 

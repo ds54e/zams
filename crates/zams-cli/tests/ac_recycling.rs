@@ -69,6 +69,23 @@ fn compare_rows(direct: &str, recycled: &str, count: usize) -> f64 {
     worst
 }
 
+fn check_sweep(deck: &str, probes: &str, count: usize) -> (f64, wave_a::json::Json) {
+    let f = Fixture::new(deck);
+    let args = ["ac", "test.sp", "--probe", probes, "--format", "json"];
+    let direct = f.run(&[&args[..], &["--threads", "1"]].concat(), 0);
+    let recycle = |threads| {
+        f.run(
+            &[&args[..], &["--recycle", "--threads", threads]].concat(),
+            0,
+        )
+    };
+    // Compare every row and summary.ac_recycling byte for byte.
+    let serial = recycle("1");
+    assert_eq!(serial, recycle("4"));
+    assert_eq!(serial, recycle("8"));
+    (compare_rows(&direct, &serial, count), parse(&serial))
+}
+
 #[test]
 fn ac_recycling_matches_every_amplifier_frequency_and_reuses_lu() {
     let f = Fixture::new(AMPLIFIER);
@@ -153,27 +170,39 @@ Cload out 0 1f
 .end
 ",
     );
-    let f = Fixture::new(&deck);
-    let args = ["ac", "test.sp", "--probe", &probes, "--format", "json"];
-    let direct = f.run(&[&args[..], &["--threads", "1"]].concat(), 0);
-    let recycle = |threads| {
-        f.run(
-            &[&args[..], &["--recycle", "--threads", threads]].concat(),
-            0,
-        )
-    };
-    let serial = recycle("1");
-    assert_eq!(serial, recycle("4"));
-    let worst = compare_rows(&direct, &serial, 101);
-    let doc = parse(&serial);
+    let (worst, doc) = check_sweep(&deck, &probes, 101);
     let stats = &doc["summary"]["ac_recycling"].array()[0];
     eprintln!("PEX worst relative error {worst:e}, {stats:?}");
+    assert!(worst <= 1e-11, "PEX worst relative error {worst:e}");
     assert_eq!(stats["frequencies"].number(), 101.);
     assert!(stats["max_backward_error"].number() > 0.);
     assert!(stats["max_backward_error"].number() <= 1e-14);
-    // Five independent bands plus one LU for the drive check.
-    assert!((6.0..=12.0).contains(&stats["lu_factorizations"].number()));
+    // Eight independent bands plus one LU for the drive check.
+    assert!((9.0..=12.0).contains(&stats["lu_factorizations"].number()));
     assert!(stats["recycled_hits"].number() >= 80.);
+}
+
+#[test]
+fn ac_recycling_band_boundaries_and_summaries_are_thread_independent() {
+    let mut deck = String::from("RC loads\nVin in 0 0 AC 1 -23\n");
+    for i in 0..256 {
+        deck.push_str(&format!(
+            "G{i} 0 p{i} in 0 1m\nR{i} p{i} 0 {}k\nC{i} p{i} 0 {}p\n",
+            1 + i % 3,
+            10 + i % 3
+        ));
+    }
+    for (count, bands) in [(63, 1), (64, 8), (201, 8)] {
+        let deck = format!("{deck}.ac lin {count} 1meg {count}meg\n.end\n");
+        let (_, doc) = check_sweep(&deck, "v(p0),v(p1),v(p2)", count);
+        let stats = &doc["summary"]["ac_recycling"].array()[0];
+        assert_eq!(stats["frequencies"].number(), count as f64);
+        // One RHS check and one anchor per band. The second point
+        // builds the space used by every subsequent point in that band.
+        assert_eq!(stats["lu_factorizations"].number(), (1 + bands) as f64);
+        assert_eq!(stats["recycled_hits"].number(), (count - 2 * bands) as f64);
+        assert!((0.0..=1e-14).contains(&stats["max_backward_error"].number()));
+    }
 }
 
 #[test]

@@ -5,7 +5,7 @@ use crate::outcome::{execution, input};
 use std::collections::BTreeMap;
 use zams_solve::{
     ac_recycling::{AcExcitation, AcPencil, SweepConfig},
-    AcPoint,
+    AcPoint, BranchPool,
 };
 
 // Use the elaborated phasors (already scaled by instance multiplicity), including
@@ -67,14 +67,14 @@ pub(super) fn prepare(
     Ok((deck.finish_circuit(builder)?, excitation))
 }
 
-pub(super) fn sweep<T>(
+pub(super) fn sweep<T: Send>(
     deck: &LoadedDeck,
     mut c: Circuit,
     frequencies: &[f64],
     excitation: AcExcitation,
     config: SweepConfig,
     table: &mut Table,
-    project: impl Fn(AcPoint) -> T,
+    project: impl Fn(AcPoint) -> T + Sync,
 ) -> Result<Vec<T>> {
     if c.has_delay_history() {
         return Err(input(
@@ -106,20 +106,24 @@ pub(super) fn sweep<T>(
         .checked_rhs(&c, &bias, frequencies[0])
         .map_err(input)?;
     let (mut hits, mut worst) = (0, 0_f64);
-    // Project one band per worker at a time to bound full MNA storage. Batch
-    // boundaries always coincide with anchor boundaries, regardless of budget.
-    for batch in frequencies.chunks(config.band_size * config.workers) {
-        let report = pencil.sweep_hz(batch, &rhs, config).map_err(execution)?;
+    // Keep at least eight points per band to amortize each anchor. Spread
+    // the remainder over the first bands so 201 points need no singleton LU.
+    let n = frequencies.len();
+    let bands = if n >= 64 { 8 } else { 1 };
+    let start = |i: usize| i * (n / bands) + i.min(n % bands);
+    let reports = BranchPool::map_sweep(
+        bands,
+        config.workers,
+        || Ok(()),
+        |_, i| pencil.map_band_hz(&frequencies[start(i)..start(i + 1)], &rhs, config, &project),
+    )
+    .map_err(execution)?;
+    // The pool returns bands in index order, independent of completion order.
+    for report in reports {
         lu += report.lu_factorizations;
         hits += report.recycled_subspace_hits;
         worst = worst.max(report.max_backward_error);
-        for (&frequency_hz, point) in batch.iter().zip(report.points) {
-            let x = point
-                .forward
-                .ok_or_else(|| execution("missing recycled AC solution"))?
-                .x;
-            points.push(project(AcPoint { frequency_hz, x }));
-        }
+        points.extend(report.points);
     }
     if table.json {
         table.summaries.push((
