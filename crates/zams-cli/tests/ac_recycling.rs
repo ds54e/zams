@@ -194,7 +194,11 @@ fn ac_recycling_band_boundaries_and_summaries_are_thread_independent() {
     }
     for (count, bands) in [(63, 1), (64, 8), (201, 8)] {
         let deck = format!("{deck}.ac lin {count} 1meg {count}meg\n.end\n");
-        let (_, doc) = check_sweep(&deck, "v(p0),v(p1),v(p2)", count);
+        let (worst, doc) = check_sweep(&deck, "v(p0),v(p1),v(p2)", count);
+        assert!(
+            worst <= 1e-11,
+            "{count} points, worst relative error {worst:e}"
+        );
         let stats = &doc["summary"]["ac_recycling"].array()[0];
         assert_eq!(stats["frequencies"].number(), count as f64);
         // One RHS check and one anchor per band. The second point
@@ -202,6 +206,108 @@ fn ac_recycling_band_boundaries_and_summaries_are_thread_independent() {
         assert_eq!(stats["lu_factorizations"].number(), (1 + bands) as f64);
         assert_eq!(stats["recycled_hits"].number(), (count - 2 * bands) as f64);
         assert!((0.0..=1e-14).contains(&stats["max_backward_error"].number()));
+    }
+}
+
+#[test]
+fn ac_recycling_checks_shifted_ladder_voltages_against_direct_ac() {
+    let mut deck = String::from("Driven RC ladder\nVin p0 0 DC 0 AC 1\n");
+    for i in 0..1024 {
+        let j = i + 1;
+        deck.push_str(&format!(
+            "R{i} p{i} p{j} 100m\nC{i} p{j} 0 {}f\n",
+            50 + i % 3
+        ));
+        if j % 32 == 0 {
+            deck.push_str(&format!("Rf{j} p{j} p0 1\n"));
+        }
+    }
+    deck.push_str("Rend p1024 0 5\n.ac dec 25 1meg 10g\n.end\n");
+    let (worst, doc) = check_sweep(&deck, "v(p16),v(p1024)", 101);
+    let stats = &doc["summary"]["ac_recycling"].array()[0];
+    assert!(worst <= 1e-11, "{worst:e}");
+    assert!(stats["max_backward_error"].number() <= 1e-14);
+    assert_eq!(stats["lu_factorizations"].number(), 9.);
+    assert_eq!(stats["recycled_hits"].number(), 85.);
+}
+
+#[test]
+fn ac_recycling_high_q_ladder_matches_direct_ac_after_repeated_refreshes() {
+    // A transconductance drive keeps direct AC on the complex LU path.
+    let mut deck = String::from("Resonant ladder\nVin in 0 0 AC 1\nGdrive 0 p2047 in 0 1m\n");
+    let lc = 1. / (std::f64::consts::TAU * 1e6);
+    let mut last = String::from("0");
+    for i in 1..=2047 {
+        deck.push_str(&format!(
+            "L{i} {last} p{i} {lc}\nC{i} p{i} 0 {lc}\nR{i} p{i} 0 10k\n"
+        ));
+        last = format!("p{i}");
+    }
+    deck.push_str(".ac lin 201 500k 1.5meg\n.end\n");
+    let (worst, doc) = check_sweep(&deck, "v(p2047),v(p1),i(L1)", 201);
+    let stats = &doc["summary"]["ac_recycling"].array()[0];
+    eprintln!("High-Q ladder worst relative error {worst:e}, {stats:?}");
+    assert_eq!(worst, 0.);
+    assert_eq!(stats["frequencies"].number(), 201.);
+    assert_eq!(stats["lu_factorizations"].number(), 202.);
+    assert_eq!(stats["recycled_hits"].number(), 0.);
+    assert!(stats["max_backward_error"].number() <= 1e-11);
+}
+
+#[test]
+fn ac_recycling_reports_the_first_of_two_singular_bands() {
+    // At 16 and 32 Hz the two lossless tanks have exactly unit reactance.
+    // Each pole is the last point of a different eight-point band.
+    let f = Fixture::new(
+        "Lossless tanks
+Ia 0 a 0 AC 1
+La a 0 0.009947183943243459
+Ca a 0 0.009947183943243459
+Ib 0 b 0 AC 1
+Lb b 0 0.0049735919716217296
+Cb b 0 0.0049735919716217296
+.ac lin 64 1 64
+.end
+",
+    );
+    let failure = |threads, grid: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&f.0)
+            .args([
+                "ac",
+                "test.sp",
+                "--recycle",
+                "--probe",
+                "v(a),v(b)",
+                "--threads",
+                threads,
+            ])
+            .args(grid)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(4), "{output:?}");
+        assert!(output.stdout.is_empty());
+        output.stderr
+    };
+    let band = |start, stop, hz| {
+        let stderr = failure(
+            "1",
+            &[
+                "--start", start, "--stop", stop, "--scale", "lin", "--points", "8",
+            ],
+        );
+        let message = String::from_utf8_lossy(&stderr);
+        let omega = std::f64::consts::TAU * hz;
+        assert!(
+            message.contains(&format!("AC anchor at {omega} rad/s: singular")),
+            "{message}"
+        );
+        stderr
+    };
+    let first = band("9", "16", 16.);
+    assert_ne!(first, band("25", "32", 32.));
+    for threads in ["1", "4", "8"] {
+        assert_eq!(failure(threads, &[]), first);
     }
 }
 
@@ -407,6 +513,18 @@ fn ac_recycling_rejects_non_affine_stamps_and_invalid_requests() {
             "{text}"
         );
     };
+    // Both drives are finite but their combined Euclidean norm overflows.
+    let large = Fixture::new(
+        "Large drives
+Ia 0 out 0 AC 1.6e308
+Ib 0 b 0 AC 1.6e308
+Ra out 0 1
+Rb b 0 1
+.ac lin 64 42 105
+.end
+",
+    );
+    reject(&large, &["--recycle"], 4, "invalid AC excitation at 42 Hz");
     for (device, reason) in [
         ("T1 in 0 out 0 z0=50 td=1n", "transmission lines"),
         ("E1 out 0 in 0 2 TD=37p", "delay taps"),

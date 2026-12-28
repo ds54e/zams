@@ -3,8 +3,9 @@
 //! aligned CSC stamps. Frequency-dependent overlays such as propagation
 //! delays are outside this pencil. All angular frequencies are in rad/s.
 //!
-//! Each band starts with its own pivoted LU. Forward and plain-transpose
-//! solves share that factor and keep separate harmonic Ritz spaces. Only
+//! Each band starts with its own pivoted LU. Large fixed-drive Hz sweeps
+//! share an Arnoldi basis across shifts. General forward and plain-transpose
+//! solves share the factor and keep separate harmonic Ritz spaces. Only
 //! a fresh residual in the original MNA equations can accept a solution.
 //! Paired responses must agree to 1e-11 relative to their larger magnitude
 //! or unity, whichever is greater.
@@ -25,6 +26,7 @@ mod portable_sha;
 
 type Vector = Vec<Z>;
 const BASIS: usize = 64;
+const SHIFT_FAILURE_LIMIT: usize = 2;
 
 /// A forward drive bound to the independent sources in a circuit builder.
 /// The check uses the circuit's AC assembly at the same operating point as
@@ -191,7 +193,8 @@ pub struct SweepConfig<'a> {
     pub refresh_iters: usize,
     /// Hard Arnoldi budget per direction, including restarts.
     pub max_iters: usize,
-    /// Harmonic Ritz columns retained across restarts and frequencies (0 to 63).
+    /// Recycled columns retained across frequencies (0 to 63). This caps
+    /// the shifted basis or the harmonic Ritz space across GMRES restarts.
     /// Zero keeps the same previous-solution seed for ordinary GMRES.
     pub recycle: usize,
     /// For tabulated forward responses, check both quadratures separately
@@ -232,7 +235,8 @@ pub struct SweepPoint {
     pub lu_factorizations: usize,
     /// Includes work discarded by a refresh or fallback.
     pub krylov_iters: usize,
-    /// Directions that projected onto a nonempty space from a prior frequency.
+    /// Certified directions that used a subspace from a prior frequency.
+    /// A refresh discards both directions' hits, but retains Krylov work.
     pub recycled_subspace_hits: usize,
 }
 
@@ -242,6 +246,9 @@ pub struct SweepReport {
     pub total_frequencies: usize,
     pub lu_factorizations: usize,
     pub total_krylov_iters: usize,
+    /// For a nonzero shifted drive, each frequency is either a direct LU
+    /// point, the first successful basis build at its anchor, or one hit.
+    /// Growth retries count as extra LU factorizations.
     pub recycled_subspace_hits: usize,
     pub max_relative_residual: f64,
     pub max_backward_error: f64,
@@ -335,7 +342,7 @@ impl AcPencil {
         project: impl Fn(AcPoint) -> T,
     ) -> Result<ProjectedBand<T>> {
         let grid = Self::forward_grid(hz, rhs);
-        self.validate_grid(&grid, config)?;
+        self.validate_grid(&grid, Some(hz), config)?;
         let (mut lu, mut hits, mut worst) = (0, 0, 0_f64);
         let points = self.solve_band(&grid, Some(hz), config, |i, p| {
             let s = p
@@ -357,7 +364,12 @@ impl AcPencil {
         })
     }
 
-    fn validate_grid(&self, frequencies: &[Frequency<'_>], config: SweepConfig) -> Result<()> {
+    fn validate_grid(
+        &self,
+        frequencies: &[Frequency<'_>],
+        hz: Option<&[f64]>,
+        config: SweepConfig,
+    ) -> Result<()> {
         if frequencies.is_empty()
             || config.band_size == 0
             || config.workers == 0
@@ -371,10 +383,21 @@ impl AcPencil {
             return Err(error("invalid recycled AC sweep configuration"));
         }
         for (index, f) in frequencies.iter().enumerate() {
+            let location = || {
+                hz.map_or_else(
+                    || format!("index {index}"),
+                    |grid| format!("{} Hz", grid[index]),
+                )
+            };
             if !f.omega.is_finite() || f.omega <= 0. {
                 return Err(error(format!(
-                    "invalid AC angular frequency at index {index}"
+                    "invalid AC angular frequency at {}",
+                    location()
                 )));
+            }
+            // Hz grids borrow the same forward RHS at every frequency.
+            if hz.is_some() && index != 0 {
+                continue;
             }
             if (f.forward.is_none() && f.transpose.is_none())
                 || [f.forward, f.transpose]
@@ -382,7 +405,7 @@ impl AcPencil {
                     .flatten()
                     .any(|b| b.len() != self.pattern.n || !norm(b).is_finite())
             {
-                return Err(error(format!("invalid AC excitation at index {index}")));
+                return Err(error(format!("invalid AC excitation at {}", location())));
             }
         }
         Ok(())
@@ -394,7 +417,7 @@ impl AcPencil {
         hz: Option<&[f64]>,
         config: SweepConfig,
     ) -> Result<SweepReport> {
-        self.validate_grid(frequencies, config)?;
+        self.validate_grid(frequencies, hz, config)?;
         let bands = BranchPool::map_sweep(
             frequencies.len().div_ceil(config.band_size),
             config.workers,
@@ -433,6 +456,13 @@ impl AcPencil {
         let mut live = vec![Z::default(); self.g.len()];
         let mut anchor = Vec::with_capacity(live.len());
         let mut saved: [Vec<Vector>; 2] = Default::default();
+        let mut shifted = ShiftSpace::default();
+        // Only Hz grids guarantee one unchanged forward drive. Amortize
+        // two-word basis storage on large systems where repeated QR dominates.
+        let shifts = hz.filter(|_| config.recycle > 0 && self.pattern.n >= 1024);
+        // After two consecutive failed shifts, use certified direct solves
+        // for the rest of this band. Each new band tries Arnoldi afresh.
+        let mut shift_failures = 0;
         let mut points = Vec::with_capacity(frequencies.len());
         let mut previous: Option<SweepPoint> = None;
         for (i, f) in frequencies.iter().enumerate() {
@@ -447,7 +477,7 @@ impl AcPencil {
             }
             let mut work = Work::default();
             let mut lu_factorizations = 0;
-            let mut refresh = previous.is_none();
+            let mut refresh = previous.is_none() || shift_failures >= SHIFT_FAILURE_LIMIT;
             let seeds = previous
                 .as_ref()
                 .map_or([None, None], |p| [p.forward.as_ref(), p.transpose.as_ref()]);
@@ -455,6 +485,7 @@ impl AcPencil {
             // when the anchor changes, retaining the work already spent.
             let [forward, transpose] = 'attempt: loop {
                 if refresh {
+                    work.hits = 0;
                     let before = lu.stats();
                     // A failed iteration may have crossed a change in pivot order.
                     lu.start_frequency_chunk();
@@ -466,6 +497,12 @@ impl AcPencil {
                         as usize;
                     anchor.clone_from(&live);
                     saved = Default::default();
+                    if let Some(grid) = shifts {
+                        shifted = ShiftSpace {
+                            hz: grid[i],
+                            ..Default::default()
+                        };
+                    }
                 }
                 let mut solutions = [None, None];
                 for (side, rhs) in [f.forward, f.transpose].into_iter().enumerate() {
@@ -484,13 +521,28 @@ impl AcPencil {
                         system.direct(b, config.tol).ok_or_else(|| {
                             error(format!("uncertified AC anchor at {} rad/s", f.omega))
                         })?
-                    } else if let Some(s) =
-                        system.gmres(b, seeds[side], &anchor, &mut saved[side], config, &mut work)
-                    {
-                        s
                     } else {
-                        refresh = true;
-                        continue 'attempt;
+                        let trial = if let Some(grid) = shifts {
+                            shifted.solve(&mut system, grid[i], &anchor, b, config, &mut work)
+                        } else {
+                            system.gmres(
+                                b,
+                                seeds[side],
+                                &anchor,
+                                &mut saved[side],
+                                config,
+                                &mut work,
+                            )
+                        };
+                        let Some(solution) = trial else {
+                            if shifts.is_some() {
+                                shift_failures += 1;
+                            }
+                            refresh = true;
+                            continue 'attempt;
+                        };
+                        shift_failures = 0;
+                        solution
                     };
                     solutions[side] = Some(solution);
                 }
@@ -644,6 +696,177 @@ struct System<'a> {
     scratch: &'a mut [Z],
 }
 
+// For a constant drive and anchor A, A(f) A⁻¹ = I + t D A⁻¹,
+// with t = f / f_anchor - 1 and D = jω_anchor C. Arnoldi on D A⁻¹
+// therefore serves every shift. Grow Q and U = A⁻¹Q once per anchor,
+// then project only the small Hessenberg matrix at each frequency.
+#[derive(Default)]
+struct ShiftSpace {
+    hz: f64,
+    q: Vec<Vector>,
+    u: Vec<Vec<ComplexSum>>,
+    h: Vec<Vector>,
+    fixed: Vec<(usize, Z)>,
+}
+
+impl ShiftSpace {
+    // A grounded voltage source imposes ±x_j = b_i. In particular a
+    // zero quadrature there must stay exactly zero after projection.
+    fn constraints(&mut self, pattern: &CscPattern, anchor: &[Z], b: &[Z]) {
+        let mut degree = vec![0_usize; pattern.n];
+        for &i in &pattern.row_idx {
+            degree[i] += 1;
+        }
+        for (j, col) in pattern.col_ptr.windows(2).enumerate() {
+            for k in col[0]..col[1] {
+                let i = pattern.row_idx[k];
+                let a = anchor[k];
+                if degree[i] == 1 && a.im == 0. && a.re.abs() == 1. {
+                    self.fixed.push((j, b[i] * a.re));
+                }
+            }
+        }
+    }
+
+    fn extend(&mut self, system: &mut System<'_>, anchor: &[Z]) -> Option<()> {
+        let q = self.q.get(self.u.len())?;
+        let mut u = q.clone();
+        system.solve_anchor(&mut u);
+        // Refine each physical column once, retaining the sub-ULP voltage
+        // corrections that carry current across milliohm links.
+        let mut correction = system.residual_at(anchor, q, &u);
+        system.solve_anchor(&mut correction);
+        let mut column = Vec::with_capacity(u.len());
+        for (x, dx) in u.iter_mut().zip(correction) {
+            let mut z = ComplexSum::from(*x);
+            z.add(dx);
+            *x = z.value();
+            column.push(z);
+        }
+        let mut v = vec![Z::default(); u.len()];
+        system.products(anchor, &u, |i, a, x| {
+            v[i].re -= a.im * x.im;
+            v[i].im += a.im * x.re;
+        });
+        let mut h = vec![Z::default(); self.q.len()];
+        for _ in 0..2 {
+            for (entry, q) in h.iter_mut().zip(&self.q) {
+                let d = dot(q, &v);
+                *entry += d;
+                axpy(&mut v, d * -1., q);
+            }
+        }
+        let sub = norm(&v);
+        if !sub.is_finite() {
+            return None;
+        }
+        h.push(Z::new(sub, 0.));
+        self.u.push(column);
+        self.h.push(h);
+        if sub > 0. {
+            divide(&mut v, sub);
+            self.q.push(v);
+        }
+        Some(())
+    }
+
+    fn solve(
+        &mut self,
+        system: &mut System<'_>,
+        hz: f64,
+        anchor: &[Z],
+        b: &[Z],
+        config: SweepConfig,
+        work: &mut Work,
+    ) -> Option<Solution> {
+        let scale = norm(b);
+        if scale == 0. {
+            return Some(Solution {
+                x: b.to_vec(),
+                relative_residual: 0.,
+                backward_error: 0.,
+            });
+        }
+        let reused = !self.q.is_empty();
+        if !reused {
+            self.constraints(system.pattern, anchor, b);
+            let mut q = b.to_vec();
+            divide(&mut q, scale);
+            self.q.push(q);
+        }
+        let t = (hz - self.hz) / self.hz;
+        // Eliminate the single subdiagonal of I + t H one column at a
+        // time. The trailing RHS estimates the unrepresented residual.
+        let mut target = 0.1 * config.tol * scale;
+        let mut upper = Vec::new();
+        let mut multipliers = Vec::new();
+        let mut y = vec![Z::new(scale, 0.)];
+        for j in 0..config.recycle {
+            if j == self.h.len() {
+                if work.steps >= config.refresh_iters.min(config.max_iters) {
+                    return None;
+                }
+                self.extend(system, anchor)?;
+                work.steps += 1;
+            }
+            let mut col: Vector = self.h[j].iter().map(|&v| v * t).collect();
+            col[j].re += 1.;
+            for (i, &m) in multipliers.iter().enumerate() {
+                let update = col[i] * m;
+                col[i + 1] -= update;
+            }
+            let m = col[j + 1] / col[j];
+            if !m.is_finite() {
+                return None;
+            }
+            multipliers.push(m);
+            upper.push(col);
+            let tail = m * y[j] * -1.;
+            // A small reactive response can be the entire imaginary
+            // quadrature. Resolve it relative to the first shift correction.
+            if j == 0 {
+                target = target.min(0.1 * config.tol * tail.abs());
+            }
+            if tail.abs() <= target {
+                break;
+            }
+            y.push(tail);
+        }
+        if y.len() != upper.len() {
+            return None;
+        }
+        let mut sum = vec![ComplexSum::default(); b.len()];
+        for j in (0..y.len()).rev() {
+            let weight = y[j] / upper[j][j];
+            axpy(&mut y[..j], weight * -1., &upper[j][..j]);
+            for (s, &u) in sum.iter_mut().zip(&self.u[j]) {
+                s.add_scaled(u, weight);
+            }
+        }
+        for &(j, value) in &self.fixed {
+            sum[j] = ComplexSum::from(value);
+        }
+        let x: Vector = sum.iter().map(|z| z.value()).collect();
+        let low: Vector = sum
+            .into_iter()
+            .zip(&x)
+            .map(|(z, &v)| z.difference(v.into()))
+            .collect();
+        // Only the independently stamped live equations can accept a trial.
+        let (_, relative_residual, error) =
+            system.checked_residual(b, &x, &low, scale, |r, rel| {
+                system.trial_error(b, &x, r, rel, config)
+            });
+        let backward_error = error?;
+        work.hits += usize::from(reused);
+        Some(Solution {
+            x,
+            relative_residual,
+            backward_error,
+        })
+    }
+}
+
 // Paired columns in physical coordinates. Y U = Q with Qᴴ Q = I.
 struct Column {
     u: Vector,
@@ -695,8 +918,12 @@ impl System<'_> {
     // Re-evaluate the *live* CSC equations, including the low words lost
     // when capacitor and inductor currents cancel at a tank resonance.
     fn residual(&self, b: &[Z], x: &[Z]) -> Vector {
+        self.residual_at(self.values, b, x)
+    }
+
+    fn residual_at(&self, values: &[Z], b: &[Z], x: &[Z]) -> Vector {
         let mut r: Vec<_> = b.iter().copied().map(ComplexSum::from).collect();
-        self.products(self.values, x, |i, a, v| r[i].add_product(a, v * -1.));
+        self.products(values, x, |i, a, v| r[i].add_product(a, v * -1.));
         r.into_iter().map(ComplexSum::value).collect()
     }
 
@@ -813,11 +1040,12 @@ impl System<'_> {
         let mut low = Vec::new();
         let mut relative_residual = before / scale;
         let mut certified = self.trial_error(b, &x, &r, relative_residual, config);
+        let mut reused = false;
         while certified.is_none() {
             let cycle_start = work.steps;
             let mut space = self.refresh_space(std::mem::take(saved));
-            if work.steps == start && !space.is_empty() {
-                work.hits += 1;
+            if work.steps == start {
+                reused = !space.is_empty();
             }
             for _ in 0..2 {
                 project(&space, &mut r, |h, col| correct(&mut x, &mut low, h, col));
@@ -860,6 +1088,7 @@ impl System<'_> {
             }
             before = after;
         }
+        work.hits += usize::from(reused);
         Some(Solution {
             x,
             relative_residual,
@@ -1121,6 +1350,183 @@ mod tests {
         assert!(run(false, true, 0.).is_err());
         // One ULP on an active source is below the solve tolerance.
         assert!(run(false, false, f64::EPSILON / 2.).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shifted_band_builds_each_krylov_column_once_and_refreshes_at_capacity() -> Result<()> {
+        // Three distinct RC poles, regardless of the number of copies.
+        let n = 1024;
+        let pattern = CscPattern {
+            n,
+            col_ptr: (0..=n).collect(),
+            row_idx: (0..n).collect(),
+        };
+        let c: Vec<_> = (0..n).map(|i| (1 + i % 3) as f64).collect();
+        let pencil = AcPencil::from_csc(pattern, vec![2.; n], c)?;
+        let drive = vec![Z::new(1., -0.25); n];
+        let hz = [1., 1.5, 2., 2.5, 3.];
+        let config = SweepConfig::default();
+        let sweep = pencil.sweep_hz(&hz, &drive, config)?;
+        assert_eq!(sweep.lu_factorizations, 1);
+        assert_eq!(sweep.total_krylov_iters, 3);
+        assert_eq!(sweep.recycled_subspace_hits, hz.len() - 2);
+        for (point, f) in sweep.points.iter().zip(hz) {
+            let solution = point.forward.as_ref().unwrap();
+            for (&z, &c) in solution.x.iter().zip(&pencil.c) {
+                let expected = drive[0] / Z::new(2., c * f * TAU);
+                assert!((z - expected).abs() <= 1e-11 * expected.abs());
+            }
+        }
+        let cap = SweepConfig {
+            recycle: 1,
+            ..config
+        };
+        let limited = pencil.sweep_hz(&hz, &drive, cap)?;
+        assert_eq!(limited.lu_factorizations, hz.len());
+        assert_eq!(limited.total_krylov_iters, 2);
+        assert_eq!(limited.recycled_subspace_hits, 0);
+
+        // Repeating the new anchor builds one column, then reuses it. The
+        // failed projection at 3 Hz is not a hit and starts a fresh streak.
+        let mixed = pencil.sweep_hz(&[1., 2., 2., 2., 3., 4., 5.], &drive, cap)?;
+        assert_eq!(mixed.lu_factorizations, 5);
+        assert_eq!(mixed.recycled_subspace_hits, 1);
+        assert_eq!(mixed.points[3].recycled_subspace_hits, 1);
+        assert_eq!(mixed.points[4].recycled_subspace_hits, 0);
+        assert_eq!(mixed.points[5].krylov_iters, 1);
+        assert_eq!(mixed.points[6].krylov_iters, 0);
+        Ok(())
+    }
+
+    fn deterministic_sweep_hz(
+        pencil: &AcPencil,
+        hz: &[f64],
+        b: &[Z],
+        config: SweepConfig,
+    ) -> Result<SweepReport> {
+        let run = |workers| pencil.sweep_hz(hz, b, SweepConfig { workers, ..config });
+        let one = run(1)?;
+        for workers in [4, 8] {
+            let parallel = run(workers)?;
+            assert_eq!(one.sha256, parallel.sha256);
+            assert_eq!(one, parallel);
+        }
+        Ok(one)
+    }
+
+    #[test]
+    fn shifted_live_residual_rejects_a_converged_projection_and_refreshes() -> Result<()> {
+        // A(f) = (1 + jf) I needs just one Arnoldi column and has zero
+        // projected tail. At 2^28 Hz the real part of jf / (1 + jf) rounds
+        // to one. Shifting back to 1 Hz amplifies that lost bit.
+        let n = 1024;
+        let pattern = CscPattern {
+            n,
+            col_ptr: (0..=n).collect(),
+            row_idx: (0..n).collect(),
+        };
+        let pencil = AcPencil::from_csc(pattern, vec![1.; n], vec![1. / TAU; n])?;
+        let b = vec![Z::new(1., 0.); n];
+        let high = 2_f64.powi(28);
+        let band = [high, high / 2., high / 4., 1., 2., 3.];
+        let config = SweepConfig {
+            band_size: band.len(),
+            ..Default::default()
+        };
+        // Expose the same finite trial with a looser certificate. No column
+        // limit intervenes and the live residual exceeds the usual tolerance.
+        let loose = pencil.sweep_hz(
+            &band,
+            &b,
+            SweepConfig {
+                tol: 1e-8,
+                ..config
+            },
+        )?;
+        assert_eq!(loose.lu_factorizations, 1);
+        assert_eq!(loose.total_krylov_iters, 1);
+        assert_eq!(loose.recycled_subspace_hits, 4);
+        assert!(loose.points[3].forward.as_ref().unwrap().relative_residual > config.tol);
+
+        let mut lu = ComplexGpLu::analyze(&pencil.pattern)?;
+        lu.factor(&vec![Z::new(1., 1.); n])?;
+        let mut direct = b.clone();
+        lu.solve(&mut direct, &mut vec![Z::default(); n]);
+        let one = deterministic_sweep_hz(&pencil, &band.repeat(8), &b, config)?;
+        assert_eq!(one.recycled_subspace_hits, 16);
+        // Both the original anchor and the refresh at 1 Hz are followed
+        // by one basis build and one hit.
+        for (i, p) in one.points.iter().enumerate() {
+            assert_eq!(p.lu_factorizations, usize::from(i % 3 == 0));
+            assert_eq!(p.krylov_iters, usize::from(i % 3 == 1));
+            assert_eq!(p.recycled_subspace_hits, usize::from(i % 3 == 2));
+        }
+        let refreshed = one.points[3].forward.as_ref().unwrap();
+        assert_eq!(refreshed.x, direct);
+        assert_eq!(refreshed.relative_residual, 0.);
+        assert_eq!(refreshed.backward_error, 0.);
+        Ok(())
+    }
+
+    #[test]
+    fn shifted_high_q_ladder_bounds_failed_arnoldi_work_per_band() -> Result<()> {
+        // Ground one end and drive the open end. With 3k + 1 sections the
+        // ladder has a mode at 1 MHz, where each shunt has Q = 10,000.
+        let mut builder = CircuitBuilder::new();
+        let mut end = GROUND;
+        for i in 0..2047 {
+            let node = builder.node(&format!("v{i}"));
+            builder.inductor(end, node, 1. / (TAU * 1e6));
+            builder.capacitor(node, GROUND, 1. / (TAU * 1e6));
+            builder.resistor(node, GROUND, 1e4);
+            end = node;
+        }
+        let circuit = builder.build()?;
+        let (g, c) = circuit.ac_jacobians(0., &circuit.initial())?;
+        let pencil = AcPencil::new(&g, &c)?;
+        let mut b = vec![Z::default(); g.dim()];
+        b[end.0] = Z::new(1., 0.);
+        let hz: Vec<_> = (0..=200).map(|i| 5e5 + 5e3 * f64::from(i)).collect();
+        let config = SweepConfig::default();
+        let report = deterministic_sweep_hz(&pencil, &hz, &b, config)?;
+        let gain = |i: usize| report.points[i].forward.as_ref().unwrap().x[end.0].abs();
+        assert!(gain(100) > 4. * gain(99).max(gain(101)));
+        assert_eq!(report.lu_factorizations, hz.len());
+        assert_eq!(report.recycled_subspace_hits, 0);
+        assert!(report.max_backward_error <= 1e-11);
+        // Eight full bands and a final one-point band. Only the two shifts
+        // after each full band's anchor may spend the 18-column budget.
+        assert_eq!(report.total_krylov_iters, 8 * 2 * config.recycle);
+        let mut direct = ComplexGpLu::analyze(&pencil.pattern)?;
+        let mut scratch = vec![Z::default(); g.dim()];
+        for (i, (&f, point)) in hz.iter().zip(&report.points).enumerate() {
+            let attempts = matches!(i % config.band_size, 1 | 2);
+            assert_eq!(
+                point.krylov_iters,
+                if attempts { config.recycle } else { 0 }
+            );
+            let values: Vec<_> = pencil
+                .g
+                .iter()
+                .zip(&pencil.c)
+                .map(|(&g, &c)| Z::new(g, (c * f) * TAU))
+                .collect();
+            direct.factor(&values)?;
+            let mut reference = b.clone();
+            direct.solve(&mut reference, &mut scratch);
+            let x = &point.forward.as_ref().unwrap().x;
+            let bits = |z: &Z| (z.re.to_bits(), z.im.to_bits());
+            assert!(x.iter().map(bits).eq(reference.iter().map(bits)), "{f} Hz");
+        }
+        eprintln!(
+            "{} unknowns, 201 points, LU {}, hits {}, Arnoldi {}, max backward error {:e}",
+            g.dim(),
+            report.lu_factorizations,
+            report.recycled_subspace_hits,
+            report.total_krylov_iters,
+            report.max_backward_error
+        );
         Ok(())
     }
 
@@ -1675,6 +2081,20 @@ mod tests {
         assert_eq!(retry.lu_factorizations, 1);
         assert_eq!(retry.forward.as_ref().unwrap().x, b[1]);
         assert_eq!(retry.transpose.as_ref().unwrap().x, c[1]);
+
+        // Prime a forward space, then invalidate just the adjoint seed.
+        // The duality retry must discard the certified forward hit too.
+        let twice = b[0].map(|z| z * 2.);
+        let mut paired = [frequencies[0], frequencies[0], frequencies[1]];
+        paired[0].forward = Some(&twice);
+        paired[2].forward = Some(&twice);
+        let refreshed = pencil.sweep(&paired, SweepConfig::default())?;
+        assert_eq!(refreshed.points[2].lu_factorizations, 1);
+        assert_eq!(refreshed.recycled_subspace_hits, 0);
+        paired[2].transpose = Some(&c[0]);
+        let accepted = pencil.sweep(&paired, SweepConfig::default())?;
+        assert_eq!(accepted.points[2].lu_factorizations, 0);
+        assert_eq!(accepted.recycled_subspace_hits, 1);
         Ok(())
     }
 

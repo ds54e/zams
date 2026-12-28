@@ -102,12 +102,14 @@ pub(super) fn sweep<T: Send>(
         .map_err(|e| input(format!("--recycle: {e}")))?;
     let pencil = AcPencil::new(&g, &charge).map_err(execution)?;
     let mut points = Vec::with_capacity(frequencies.len());
+    // Deck phasors add one LU for the independent RHS check. A named unit
+    // drive skips it. Only certified reuse in the sweep contributes hits.
     let (rhs, mut lu) = excitation
         .checked_rhs(&c, &bias, frequencies[0])
         .map_err(input)?;
     let (mut hits, mut worst) = (0, 0_f64);
-    // Keep at least eight points per band to amortize each anchor. Spread
-    // the remainder over the first bands so 201 points need no singleton LU.
+    // --recycle uses one band below 64 frequencies and eight fixed bands
+    // at 64 or more. Extra points go to the first bands, independent of threads.
     let n = frequencies.len();
     let bands = if n >= 64 { 8 } else { 1 };
     let start = |i: usize| i * (n / bands) + i.min(n % bands);
