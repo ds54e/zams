@@ -781,6 +781,31 @@ fn dc_roundoff_caps_large_jacobian_allowance() -> Result<()> {
 }
 
 #[test]
+fn high_voltage_current_laws_grow_the_dc_trust_radius() -> Result<()> {
+    // Like a typed law, this device supplies a tangent but no B-source label.
+    let check = |law, expected: f64| -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let p = b.node("o");
+        b.device(Box::new(Polynomial { node: [p], law }));
+        b.resistor(p, GROUND, 10.);
+        let c = b.build()?;
+        let run = |workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let x = c.dc(0., &Backend::Auto)?;
+            assert!((x[p.0] - expected).abs() < 1e-12);
+            assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+            assert!(c.dc_stats().iterations < 20);
+            Ok(x[p.0].to_bits())
+        };
+        assert_eq!(run(1)?, run(4)?);
+        Ok(())
+    };
+    check(|v| ((v - 400.) / 0.1, 10.), 4000. / 10.1)?;
+    check(|_| (-25.5, 0.), 255.)?;
+    check(|_| (1000., 0.), -10000.)
+}
+
+#[test]
 fn watchdog_backtracks_until_terminal_residual_decreases() -> Result<()> {
     use crate::circuit::workspace_tests::ALLOCATIONS;
 
@@ -1318,6 +1343,75 @@ fn scc_solves_in_dependency_order_despite_reverse_node_order() -> Result<()> {
     let stop = AtomicBool::new(false);
     let x = search(&c, &stop).scc(&c.initial(), false)?;
     assert!((x[0] - 1.).abs() < 1e-10 && x[1] == 2.);
+    Ok(())
+}
+
+#[test]
+fn matched_inverter_chain_at_midrail() -> Result<()> {
+    for (count, supply, lambda) in [(6, 2., 0.02), (8, 1.5, 0.01), (10, 2., 0.02)] {
+        let mut deck = format!(
+            ".model n nmos(level=1 vto=0.5 kp=100u lambda={lambda})\n\
+             .model p pmos(level=1 vto=-0.5 kp=40u lambda={lambda})\n\
+             Vd d 0 {supply}\nVi n0 0 {}\n",
+            supply / 2.
+        );
+        for i in 0..count {
+            let j = i + 1;
+            deck.push_str(&format!(
+                "M{i}n n{j} n{i} 0 0 n w=2u l=1u\nM{i}p n{j} n{i} d d p w=5u l=1u\n"
+            ));
+        }
+        let c = crate::parse_netlist(&deck)?;
+        let run = |workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let x = c.dc(0., &Backend::Auto)?;
+            // Each gain also amplifies the previous stage's rounding error.
+            // Check the first stage against symmetry and every row against KCL.
+            assert!((x[c.node("n1").unwrap().0] - supply / 2.).abs() < 1e-9);
+            assert!(c.dc_residual(0., &x)?.iter().all(|r| r.abs() < 1e-12));
+            let mut bits = x.into_iter().map(f64::to_bits).collect::<Vec<_>>();
+            if count == 6 {
+                let values = (0..=40).map(|i| i as f64 * 0.05).collect::<Vec<_>>();
+                let points = c.dc_sweep_values("vi", &values, &Backend::Auto)?;
+                assert_eq!(points.len(), values.len());
+                let source = c.sweep_source("vi")?;
+                for (point, v) in points.iter().zip(values) {
+                    let terms = DcTerms {
+                        swept: Some(source.swept(v)?),
+                        ..DcTerms::CLEAN
+                    };
+                    assert!(c.dc_balanced(0., &point.x, terms)?);
+                    bits.extend(point.x.iter().map(|v| v.to_bits()));
+                }
+            }
+            Ok(bits)
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn block_polish_checks_weak_and_singular_rows_even_below_abstol() -> Result<()> {
+    for singular in [true, false] {
+        let c = one_port(if singular {
+            |_| (0., 0.)
+        } else {
+            |v| (1e-14 * (v - 1.), 1e-14)
+        })?;
+        let stop = AtomicBool::new(false);
+        let path = search(&c, &stop);
+        let mut block = BlockScratch::new();
+        path.scc_into(BlockPass::Seed(&c.initial()), &mut block, true)?;
+        assert_eq!(block.x, [0.]);
+        let result = path.scc_into(BlockPass::Polish, &mut block, true);
+        if singular {
+            assert!(result.is_err());
+        } else {
+            result?;
+            assert_eq!(block.x, [1.]);
+        }
+    }
     Ok(())
 }
 
@@ -2677,6 +2771,71 @@ fn cold_seed(c: &Circuit) -> Vec<f64> {
     )
     .unwrap()
     .unwrap()
+}
+
+#[test]
+fn singular_behavioral_load_uses_the_unloaded_bias() -> Result<()> {
+    type Law = fn(f64) -> (f64, f64);
+    struct Load([Node; 2], Law);
+    impl DeviceEval for Load {
+        fn nodes(&self) -> &[Node] {
+            &self.0
+        }
+        fn behavioral_source(&self) -> Option<&str> {
+            Some("b1")
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> crate::EvalFlags {
+            let (i, g) = (self.1)(p.x[0] - p.x[1]);
+            s.f.copy_from_slice(&[i, -i]);
+            s.jf.copy_from_slice(&[g, -g, -g, g]);
+            Default::default()
+        }
+    }
+    let build = |supply, law, hint| {
+        let mut b = CircuitBuilder::new();
+        let rail = b.node("s");
+        let p = b.node("p");
+        b.voltage(rail, GROUND, Source::Dc(supply));
+        b.resistor(rail, p, 0.1);
+        b.device(Box::new(Load([p, GROUND], law)));
+        if let Some(v) = hint {
+            b.nodeset("p", v);
+        }
+        b.build()
+    };
+    let power: Law = |v| (10. / v, -10. / (v * v));
+    let sqrt: Law = |v| (1e-3 * v.sqrt(), 5e-4 / v.sqrt());
+    let ln: Law = |v| (1e-3 * v.ln(), 1e-3 / v);
+    for law in [power, sqrt, ln] {
+        let c = build(12., law, None)?;
+        let p = c.node("p").unwrap().0;
+        assert_eq!(cold_seed(&c)[p], 12.);
+        let run = |workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let x = c.dc(0., &Backend::Auto)?;
+            assert!(x[p] > 11.9 && x[p] < 12.);
+            assert!((12. - x[p] - 0.1 * law(x[p]).0).abs() < 1e-12);
+            assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+            Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+    let c = build(12., power, Some(0.08))?;
+    let x = c.dc(0., &Backend::Auto)?;
+    assert!((x[c.node("p").unwrap().0] - (6. - 35_f64.sqrt())).abs() < 1e-12);
+    for (supply, law) in [(0., power), (-12., sqrt), (-12., ln)] {
+        assert_eq!(
+            build(supply, law, None).unwrap_err(),
+            error("b1: invalid initial device stamp")
+        );
+    }
+    Ok(())
 }
 
 #[test]

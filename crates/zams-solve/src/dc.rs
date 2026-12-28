@@ -48,6 +48,11 @@ impl DcScratch {
     }
 }
 
+enum BlockPass<'a> {
+    Seed(&'a [f64]),
+    Polish,
+}
+
 #[derive(Debug)]
 struct BlockScratch {
     dense: DenseScratch,
@@ -960,12 +965,20 @@ impl Circuit {
                             && self.search_balanced(&flow.r, &flow.scale))
                     {
                         if !self.traits().osdi {
-                            // Behavioral voltages and their loads can span kilovolts.
-                            // Grow only after a radius-limited step succeeds without
-                            // backtracking. Device damping and residual checks still apply.
-                            if self.core.has_behavioral_sources
-                                && size > radius
+                            // Typed current laws can also drive kilovolts.
+                            // Preserve ordinary steps unless walking one volt
+                            // at a time would exhaust ITL1. For Jd = -F the
+                            // predicted norm drop is alpha * |F|.
+                            let tracking = terms.clean()
+                                && matches!(terms.pass, DcPass::Standard)
+                                && size >= self.core.itl1 as f64
+                                && self.core.temperature_rows.is_empty()
+                                && !w.limited
+                                && initial - actual
+                                    > (0.75 * alpha * initial).max(self.current_tolerance());
+                            if size > radius
                                 && alpha == radius / size
+                                && (self.core.has_behavioral_sources || tracking)
                             {
                                 return Ok(2. * radius);
                             }
@@ -1593,6 +1606,62 @@ impl Circuit {
         })
     }
 
+    // At zero bias even a finite current (e.g. sqrt(V)) can have a
+    // singular slope. Try the unloaded linear circuit for just the unknown
+    // controls of such laws. Assembly still validates the complete stamps.
+    fn seed_behavioral_controls(&self, t: f64, terms: DcTerms, x: &mut [f64]) {
+        let mut controls = Vec::new();
+        let mut local = Vec::new();
+        let mut out = LocalStamp::default();
+        for Device(dev) in &self.core.devices {
+            if dev.behavioral_source().is_none() {
+                continue;
+            }
+            evaluate(dev.as_ref(), t, x, EvalMode::SAMPLE, &mut local, &mut out);
+            if out.validate(dev.nodes().len(), false).is_err() {
+                controls.resize(x.len(), false);
+                for &n in dev.nodes() {
+                    if n != GROUND {
+                        controls[n.0] = x[n.0] == 0.;
+                    }
+                }
+            }
+        }
+        if controls.is_empty() {
+            return;
+        }
+        // Preserve explicit zeros, including a grounded supply whose linear
+        // solve might otherwise leave a small roundoff voltage.
+        for &n in &self.core.ic_nodes {
+            controls[n.0] = false;
+        }
+        for &(n, _) in &self.core.nodeset {
+            controls[n.0] = false;
+        }
+        for (law, _) in self.startup_voltage_sources() {
+            let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
+            if let Some((rail, _)) = circuit_components::grounded_rail(p, n) {
+                controls[rail.0] = false;
+            }
+        }
+        if !self.core.dc_voltage_rows.iter().any(|&i| controls[i]) {
+            return;
+        }
+        let mut w = self.workspace.lock().unwrap();
+        w.mode = DC_MODE;
+        w.stamp_sources(self, t, Equation::Dc(terms));
+        let Ok((bias, _)) = crate::linear::solve(&self.core.g, &w.rhs, &Backend::Auto) else {
+            return;
+        };
+        drop(w);
+        for &i in &self.core.dc_voltage_rows {
+            if controls[i] {
+                x[i] = bias[i];
+            }
+        }
+        self.limit_dc_seed(x);
+    }
+
     pub(super) fn cold_dc_seed(
         &self,
         t: f64,
@@ -1636,6 +1705,9 @@ impl Circuit {
         // A limiter could otherwise turn an infinite supply into a finite hint.
         self.validate_dc_guess(&x, "cold")?;
         self.limit_dc_seed(&mut x);
+        if self.core.has_behavioral_sources {
+            self.seed_behavioral_controls(t, terms, &mut x);
+        }
         Ok(Some(x))
     }
 
@@ -1826,7 +1898,7 @@ impl Circuit {
                 // during continuation or the final Newton polish.
                 deferred_cold_scc = terms.cold_init;
             } else {
-                match search.scc_into(guess, &mut scratch.block, terms.cold_init, usize::MAX) {
+                match search.scc_into(BlockPass::Seed(guess), &mut scratch.block, terms.cold_init) {
                     Ok(()) => seed = Some(scratch.block.x.as_slice()),
                     Err(e) if is_fatal_osdi_error(&e) => {
                         self.native_restore(history)?;
@@ -1850,6 +1922,7 @@ impl Circuit {
             return direct;
         };
         self.native_restore(history)?;
+        let seeded = seed.is_some();
         if !self.traits().nonlinear() {
             return Err(self.diagnose_dc_failure(t, terms, cause));
         }
@@ -2129,6 +2202,27 @@ impl Circuit {
                             return Ok(root);
                         }
                         _ => (), // Keep the original exhaustion diagnostic.
+                    }
+                }
+                // In a triangular cascade, propagating an upstream roundoff
+                // correction through every gain can move the last node by
+                // volts. Preserve existing root selection by retrying the
+                // rounded block solution only after all full solves fail.
+                if seeded
+                    && terms.clean()
+                    && !self.traits().osdi
+                    && self.dc_blocks()?.len() == guess.len()
+                {
+                    if let Ok(root) = self.record_stage("scc", || {
+                        search.scc_into(
+                            BlockPass::Polish,
+                            &mut scratch.block,
+                            search.terms.cold_init,
+                        )?;
+                        Ok(scratch.block.x.clone())
+                    }) {
+                        self.workspace.lock().unwrap().dc_stats.stage = 5;
+                        return Ok(root);
                     }
                 }
             }
@@ -3202,16 +3296,15 @@ impl<'a> DcSearch<'a> {
 
     fn scc(&self, seed: &[f64], cold_init: bool) -> Result<Vec<f64>> {
         let mut scratch = BlockScratch::new();
-        self.scc_into(seed, &mut scratch, cold_init, usize::MAX)?;
+        self.scc_into(BlockPass::Seed(seed), &mut scratch, cold_init)?;
         Ok(scratch.x)
     }
 
     fn scc_into(
         &self,
-        seed: &[f64],
+        pass: BlockPass<'_>,
         scratch: &mut BlockScratch,
         cold_init: bool,
-        mut remaining: usize,
     ) -> Result<()> {
         let BlockScratch {
             dense,
@@ -3233,13 +3326,15 @@ impl<'a> DcSearch<'a> {
             c.workspace.lock().unwrap().dc_stats.scc_device_evals += full_cost;
             Ok::<_, AmsError>(())
         };
-        seed.clone_into(x);
+        if let BlockPass::Seed(seed) = pass {
+            seed.clone_into(x);
+        }
         full_sample(x, flow)?;
         let mut plan = dc_local::Plan::new(c, self.terms, blocks);
         // An earlier block solve may have failed with a partial column map.
         local.clear();
         local.resize(x.len(), usize::MAX);
-        seed.clone_into(trial);
+        trial.clone_from(x);
         let mut partial = false;
         for (id, block) in blocks.iter().enumerate() {
             let mut plan = plan.as_mut().filter(|p| p.local(id));
@@ -3258,16 +3353,15 @@ impl<'a> DcSearch<'a> {
             }
             for iter in 0..100 {
                 check_stop(self.stop)?;
-                if block.iter().all(|&(i, _)| {
-                    self.circuit
-                        .search_row_balanced(i, flow.r[i], flow.scale[i])
-                }) {
+                let balanced = block
+                    .iter()
+                    .all(|&(i, _)| c.search_row_balanced(i, flow.r[i], flow.scale[i]));
+                if balanced && matches!(pass, BlockPass::Seed(_)) {
                     break;
                 }
-                if iter == 99 || remaining == 0 {
+                if iter == 99 {
                     return Err(error("DC block Newton iteration limit"));
                 }
-                remaining -= 1;
                 // Gather the same matched rows in either path, omitting numeric zeros.
                 a.reset_rows(block.len());
                 rhs.clear();
@@ -3325,6 +3419,17 @@ impl<'a> DcSearch<'a> {
                         .solve_into(a, rhs, std::mem::take(correction))?
                         .0
                 };
+                // On the polish pass even a balanced row needs a nonsingular
+                // tangent and a small undamped correction. A tiny current
+                // mismatch on a weak node can still require a large step.
+                if balanced
+                    && correction
+                        .iter()
+                        .zip(block)
+                        .all(|(d, &(_, j))| d.abs() < c.state_atol(j, 1e-12) + 1e-10 * x[j].abs())
+                {
+                    break;
+                }
                 // Columns outside this block have no correction. Read the
                 // local solve in global index order without expanding it.
                 let size = match &plan {
@@ -3376,9 +3481,18 @@ impl<'a> DcSearch<'a> {
                 trial[j] = x[j];
             }
         }
-        if plan.is_some() {
+        if matches!(pass, BlockPass::Polish) {
+            let mut w = c.workspace.lock().unwrap();
+            w.mode = DC_MODE;
+            w.stamp(c, self.t, x, Equation::Dc(self.terms));
+            if let Some(e) = w.native_error.take() {
+                return Err(e);
+            }
+            if w.limited || !c.dc_converged(self.t, x, self.terms, &mut w, ResidualCheck::Strict) {
+                return Err(error("DC block polish failed full residual check"));
+            }
+        } else if plan.is_some() {
             // Independently verify every equation before exposing even a seed.
-            // The caller still runs its usual full Newton polish and checks.
             full_sample(x, flow)?;
             if !c.search_balanced(&flow.r, &flow.scale) {
                 return Err(error("DC block solution failed full residual check"));
