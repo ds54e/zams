@@ -181,6 +181,8 @@ macro_rules! readouts {
     };
 }
 
+pub(super) use readouts;
+
 impl ForcedOrbit {
     /// Shoot from the current strobe without changing the caller's state.
     /// Use nine harmonics for scattering channels with history.
@@ -208,7 +210,31 @@ impl ForcedOrbit {
                     _ => (),
                 }
             }
-            solve(sim, cfg)
+            let direct = solve(sim, cfg);
+            // At fine h, roundoff in the DC part of C*V/h can exceed the
+            // native stage current tolerance. Retry with the same mesh,
+            // Newton tolerances and strobe checks, shifting only Q's origin.
+            if direct.is_ok()
+                || !sim.circuit.traits().osdi
+                || !sim.circuit.channels.is_empty()
+                || direct
+                    .as_ref()
+                    .is_err_and(crate::circuit::is_fatal_osdi_error)
+                || sim.x.len() != sim.circuit.initial().len()
+                || sim.x.iter().any(|v| !v.is_finite())
+            {
+                return direct;
+            }
+            sim.with_isolated_replay(sim.snapshot()?.as_ref(), &mut None, |trial| {
+                if !trial.circuit.center_shooting_caps(&trial.x) {
+                    return direct;
+                }
+                trial.circuit.set_osdi_workers(sim.config.osdi_workers);
+                match solve(trial, cfg) {
+                    Err(e) if !crate::circuit::is_fatal_osdi_error(&e) => direct,
+                    result => result,
+                }
+            })
         };
         let finish = |sim: &Simulator, orbit: shooting::ForcedOrbit, plates: &[Node]| {
             let currents = ClockCurrents::project(sim, cfg.period, plates, orbit.samples())?;

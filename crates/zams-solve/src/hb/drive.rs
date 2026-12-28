@@ -120,7 +120,102 @@ fn pwl_term(w: &crate::RepeatingPwl, cycles: usize, k: usize) -> Z {
 
 pub(super) type FluxRows = BTreeMap<usize, Vec<(usize, f64)>>;
 
+// Only charge differences enter BE and TR-BDF2. Subtract the strobe
+// voltages before forming the plate difference, so a small AC signal
+// survives even with a large DC bias. The tangent is still exactly C.
+struct CenteredCap {
+    pins: [Node; 2],
+    bias: [f64; 2],
+    c: f64,
+}
+
+impl crate::DeviceEval for CenteredCap {
+    fn nodes(&self) -> &[Node] {
+        &self.pins
+    }
+    fn has_nonlinear_resist(&self) -> bool {
+        false
+    }
+    fn has_nonlinear_charge(&self) -> bool {
+        true
+    }
+    fn resist_entry(&self, _: usize, _: usize) -> bool {
+        false
+    }
+    fn is_time_invariant(&self) -> bool {
+        true
+    }
+    fn has_constant_jacobian(&self) -> bool {
+        true
+    }
+    fn noise_capability(&self) -> crate::NoiseCapability {
+        crate::NoiseCapability::WhiteOnly
+    }
+    fn white_noise_sources(&self, _: &[f64]) -> crate::Result<Vec<(Node, Node, f64)>> {
+        Ok(Vec::new())
+    }
+    fn evaluate(&self, p: &crate::EvalPoint<'_>, s: &mut crate::LocalStamp) -> crate::EvalFlags {
+        let v = (p.x[0] - self.bias[0]) - (p.x[1] - self.bias[1]);
+        let c = self.c;
+        s.q.copy_from_slice(&[c * v, -c * v]);
+        s.jq.copy_from_slice(&[c, -c, -c, c]);
+        crate::EvalFlags::default()
+    }
+}
+
 impl Circuit {
+    pub(crate) fn center_shooting_caps(&mut self, seed: &[f64]) -> bool {
+        let core = Arc::make_mut(&mut self.core);
+        // Replace only complete two-plate linear stamps on this replay.
+        // Leave the charge pattern, other storage and native laws intact.
+        let mut centered = Vec::new();
+        for &(p, n, c) in &core.laws.capacitors {
+            if p == GROUND || n == GROUND || p == n || c <= 0. || seed[p.0] == seed[n.0] {
+                continue;
+            }
+            if [(p, n), (n, p)].iter().all(|&(i, j)| {
+                core.q.lin.row(i.0).len() == 2
+                    && core.q.lin.get(i.0, i.0) == c
+                    && core.q.lin.get(i.0, j.0) == -c
+            }) {
+                for i in [p, n] {
+                    core.q.lin.replace_row(i.0, vec![]);
+                    core.q.kind[i.0] = StorageKind::Device;
+                }
+                centered.push(crate::circuit::Device(Arc::new(CenteredCap {
+                    pins: [p, n],
+                    bias: [seed[p.0], seed[n.0]],
+                    c,
+                })));
+            }
+        }
+        if centered.is_empty() {
+            return false;
+        }
+        core.retire_plans();
+        core.native_stamps.take();
+        // Mutual flux lives in q.lin. Appending preserves all device indices.
+        core.devices.extend(centered);
+        core.traits.nl_charge = true;
+        core.only_diode_charges = false;
+        core.pure_osdi_transient = false;
+        core.q.sparse_linear_rows = ChargeModel::sparse_rows(&core.q.lin);
+        core.q.diagonal_charge = ChargeModel::diagonal(&core.q.lin, &core.q.floating_plate);
+        self.workspace = self.fresh_workspace();
+        true
+    }
+
+    // Keep Newton substeps on the private replay without adding clock events
+    // to the switch word or changing the forcing.
+    pub(crate) fn add_shooting_breaks(&mut self, times: &[f64]) {
+        if !times.is_empty() {
+            let breaks = &mut Arc::make_mut(&mut self.core).breaks;
+            breaks.extend_from_slice(times);
+            breaks.sort_by(f64::total_cmp);
+            breaks.dedup();
+        }
+    }
+
     pub(crate) fn has_winding_chords(&self) -> bool {
         !self.core.dc_chords.is_empty()
     }

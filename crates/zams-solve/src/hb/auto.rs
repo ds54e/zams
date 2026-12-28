@@ -927,7 +927,7 @@ impl Circuit {
         Ok((seed, orbit.frequency_hz.recip()))
     }
 
-    pub(super) fn autonomous_bias(&self) -> Result<Vec<f64>> {
+    pub(crate) fn autonomous_operating_point(&self) -> Result<(f64, Vec<f64>)> {
         if let Some(control) = self.hb_transient_control {
             return Err(error(format!("autonomous HB does not support {control}")));
         }
@@ -956,14 +956,20 @@ impl Circuit {
         if !settle.is_finite() || !self.autonomous_after(settle) {
             return Err(invalid());
         }
-        self.core
+        let bias = self
+            .core
             .sources
             .iter()
             .map(|(_, _, s)| {
                 let value = s.value(settle);
                 value.is_finite().then_some(value).ok_or_else(invalid)
             })
-            .collect()
+            .collect::<Result<_>>()?;
+        Ok((settle, bias))
+    }
+
+    pub(super) fn autonomous_bias(&self) -> Result<Vec<f64>> {
+        self.autonomous_operating_point().map(|(_, bias)| bias)
     }
 
     /// Find an unforced periodic solution of a smooth lumped oscillator from
@@ -1164,7 +1170,7 @@ impl Circuit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CircuitBuilder, DeviceEval, EvalFlags, EvalPoint, LocalStamp};
+    use crate::{adjoint::CellError, CircuitBuilder, DeviceEval, EvalFlags, EvalPoint, LocalStamp};
 
     #[test]
     fn shooting_section_voltage_survives_cancellation_with_finite_span() -> Result<()> {
@@ -1720,6 +1726,93 @@ mod tests {
             let c = crate::parse_netlist(&format!("I1 0 p {wave}\nR1 p 0 1"))?;
             assert!(c.autonomous_bias().is_err(), "{wave}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn hb_kick_precedes_seeded_shooting_and_floquet() -> std::result::Result<(), CellError> {
+        use crate::floquet::{
+            AutonomousOrbit, AutonomousShooting, Boundary, PeriodicOrbit, Shooting, WarmStart,
+        };
+        let mut b = CircuitBuilder::new();
+        let v = b.node("tank");
+        b.inductor(v, GROUND, 10e-9);
+        b.capacitor(v, GROUND, 10e-12);
+        b.resistor(v, GROUND, 200.);
+        b.device(Box::new(Cubic(v, -0.01, 0.003)));
+        let end = 110e-12;
+        b.current(
+            GROUND,
+            v,
+            Source::Pwl(vec![(0., 0.), (10e-12, 1e-3), (100e-12, 1e-3), (end, 0.)]),
+        );
+        let circuit = b.build()?;
+        let hb = circuit.harmonic_balance_auto(AutoHb {
+            probe: (v, GROUND),
+            frequency_band_hz: (4e8, 6e8),
+            harmonics: 9,
+            initial_amplitude: 0.1,
+        })?;
+        let period = hb.frequency_hz.recip();
+        let seed = rising_seed(&synthesize(&hb.harmonics, 1024), v.0, 0.5)?;
+        let cfg = AutonomousShooting {
+            shooting: Shooting {
+                period,
+                max_newton: 12,
+                atol: 1e-12,
+                rtol: 1e-7,
+            },
+            probe: v,
+            v_cross: seed[v.0],
+            min_swing: 0.5,
+            intervals: 512,
+            mesh_rtol: 1e-3,
+        };
+        let run = |osdi_workers| -> std::result::Result<_, CellError> {
+            let config = Config {
+                method: crate::Method::TrBdf2,
+                adaptive: false,
+                initial_step: period / 1024.,
+                max_step: period / 1024.,
+                osdi_workers,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(circuit.clone(), config, vec![], true)?;
+            assert!(AutonomousOrbit::shoot(&sim, cfg).is_err());
+            sim.x = seed.clone();
+            let shot = AutonomousOrbit::shoot(&sim, cfg)?;
+            assert_eq!(sim.time, 0.);
+            assert_eq!(sim.x, seed);
+            assert!((shot.period / period - 1.).abs() < 3e-6);
+            let (start, x) = shot.samples().next().unwrap();
+            assert_eq!(start, end);
+            let h = shot.period / 1024.;
+            sim.config.initial_step = h;
+            sim.config.max_step = h + 2048. * f64::EPSILON * shot.period;
+            let mut replay = Simulator::new(circuit.clone(), sim.config, vec![], true)?;
+            replay.x = x.into();
+            let orbit = PeriodicOrbit::settle(
+                &mut replay,
+                WarmStart {
+                    period: shot.period,
+                    max_periods: 2,
+                    atol: 1e-8,
+                    rtol: 1e-6,
+                },
+            )?;
+            let map = orbit.monodromy(Boundary::Periodic)?;
+            let mu = map.top_multipliers(2)?;
+            assert!((mu[0].re - 1.).abs() < 1e-5 && mu[1].abs() < 0.9);
+            Ok([
+                shot.period,
+                shot.closure_error,
+                orbit.closure_error,
+                mu[0].re,
+                mu[1].re,
+            ]
+            .map(f64::to_bits))
+        };
+        assert_eq!(run(1)?, run(4)?);
         Ok(())
     }
 

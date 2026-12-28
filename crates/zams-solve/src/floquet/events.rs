@@ -68,17 +68,19 @@ impl PeriodicOrbit {
         }
         let mark = sim.snapshot()?;
         let mut iterations = 0;
-        let mut solve = |factor: f64| -> Result<_> {
+        let mut attempt = |factor: f64, cuts: &mut Vec<f64>| {
             sim.with_isolated_replay(&mark, &mut None, |s| {
                 s.prepare_event_shooting(factor, !strobe);
                 let mut plates = Vec::new();
                 if section.is_none() {
+                    s.circuit.add_shooting_breaks(cuts);
+                    s.stats.failures = Default::default();
                     plates = forced::prepare_replay(s, cfg.period)?;
                     if let Some(step) = forced::rounded_period_step(s, cfg.period) {
                         forced::set_period_step(s, step);
                     }
                 }
-                let mut result = shoot_grid(s, cfg, &section, &mut iterations, strobe);
+                let mut result = shoot_grid(s, cfg, &section, &mut iterations, strobe, cuts);
                 if let Ok((orbit, ..)) = &mut result {
                     orbit.clock_currents = forced::ClockCurrents::project(
                         s,
@@ -88,7 +90,20 @@ impl PeriodicOrbit {
                     )?;
                 }
                 Ok(result)
-            })?
+            })
+        };
+        // A switch can transfer the full inductor current to a tiny junction
+        // capacitance. If a Newton stage fails, bisect locally and replay the
+        // entire grid so every correction and tangent sees the same cuts.
+        let mut solve = |factor| -> Result<_> {
+            let mut cuts = Vec::new();
+            loop {
+                let before = cuts.len();
+                let result = attempt(factor, &mut cuts)?;
+                if cuts.len() == before {
+                    return result;
+                }
+            }
         };
         // Refine both grids together. A local RHP mode only limits h,
         // never the verdict on the full cycle.
@@ -212,12 +227,35 @@ fn stability(coarse: &[Complex64], fine: &[Complex64], steps: usize, damping: f6
 
 type GridSolution = (PeriodicOrbit, Vec<Complex64>, Option<CellTape>, Option<f64>);
 
+fn split_step(s: &Simulator, end: f64, cuts: &mut Vec<f64>, err: &crate::api::AmsError) {
+    if s.stats.failures.is_empty()
+        || cuts.len() >= 64
+        || crate::circuit::is_fatal_osdi_error(err)
+        || s.circuit.switched_storage().next().is_none()
+        || !s.circuit.traits().nonlinear()
+    {
+        return;
+    }
+    let stop = s
+        .circuit
+        .next_break(s.time)
+        .unwrap_or(end)
+        .min(end)
+        .min(s.time + s.config.max_step);
+    let mid = s.time.midpoint(stop);
+    if mid - s.time >= s.config.min_step && stop - mid >= s.config.min_step && !cuts.contains(&mid)
+    {
+        cuts.push(mid);
+    }
+}
+
 fn shoot_grid(
     sim: &mut Simulator,
     cfg: Shooting,
     section: &Section,
     iterations: &mut usize,
     strobe: bool,
+    cuts: &mut Vec<f64>,
 ) -> Result<GridSolution> {
     let policy = if strobe {
         TiePolicy::Strict
@@ -230,13 +268,17 @@ fn shoot_grid(
         atol: cfg.atol,
         rtol: cfg.rtol,
     };
+    let advance = |s: &mut Simulator, cuts: &mut Vec<f64>| {
+        let end = s.time + cfg.period;
+        s.advance(end).inspect_err(|e| split_step(s, end, cuts, e))
+    };
     let mut periods = 0;
     if section.is_some() {
         record(sim, cfg.period, section, policy)?;
         periods += 1;
     } else {
         if sim.time == 0. && sim.circuit.needs_pulse_startup() {
-            sim.advance(cfg.period)?;
+            advance(sim, cuts)?;
             periods += 1;
         }
         sim.circuit.check_periodic_forcing(sim.time, cfg.period)?;
@@ -250,7 +292,7 @@ fn shoot_grid(
             if section.is_some() {
                 record(sim, cfg.period, section, policy)?;
             } else {
-                sim.advance(sim.time + cfg.period)?;
+                advance(sim, cuts)?;
             }
             periods += 1;
         }
@@ -261,7 +303,11 @@ fn shoot_grid(
             sim.with_isolated_replay(&mark, &mut scratch, |s| {
                 s.x = x.clone();
                 Ok((|| -> Result<Trial> {
-                    let tape = record(s, cfg.period, section, policy)?;
+                    let tape = record(s, cfg.period, section, policy).inspect_err(|e| {
+                        if let (None, CellError::Solver(e)) = (section, e) {
+                            split_step(s, sim.time + cfg.period, cuts, e);
+                        }
+                    })?;
                     if let Some(path) = expected {
                         tape.check_path(path)?;
                     }

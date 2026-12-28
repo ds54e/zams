@@ -189,7 +189,8 @@ pub struct PeriodicOrbit {
 impl PeriodicOrbit {
     /// Start at a phase where external sources repeat. For DC and phase-shifted
     /// PULSE sources alone, an incomplete initial cycle counts as one warm-up
-    /// period. Advance any other delayed startup before calling this method.
+    /// period. A supplied autonomous orbit seed on a fixed TR-BDF2 mesh
+    /// starts at the end of the same finite startup waveforms accepted by HB.
     pub fn settle(sim: &mut Simulator, config: WarmStart) -> Result<Self> {
         Self::settle_clocked(sim, config, &[], |_, _| vec![])
     }
@@ -233,7 +234,11 @@ impl PeriodicOrbit {
             )
             .into());
         }
-        let origin = sim.time;
+        let origin = if clocks.is_empty() {
+            seeded_start(sim)?.unwrap_or(sim.time)
+        } else {
+            sim.time
+        };
         if !origin.is_finite()
             || !(origin + period).is_finite()
             || origin + period <= origin
@@ -248,6 +253,7 @@ impl PeriodicOrbit {
             && sim.circuit.needs_pulse_startup();
         let start = if startup { period } else { origin };
         sim.circuit.check_periodic_forcing(start, period)?;
+        sim.time = origin;
         if startup {
             sim.advance(start)?;
         }
@@ -333,9 +339,75 @@ pub use hybrid::{HybridEvent, HybridInterval, HybridOrbit, ThresholdNoise};
 mod shooting;
 pub(crate) use shooting::{gmres, GmresWorkspace};
 pub use shooting::{
-    AutonomousOrbit, AutonomousShooting, NoiseReadout, NoiseSource, NoiseSpectrum, PacPoint,
-    PhaseDiffusion, PstbReport, Shooting,
+    AutonomousShooting, NoiseReadout, NoiseSource, NoiseSpectrum, PacPoint, PhaseDiffusion,
+    PstbReport, Shooting,
 };
+
+// An externally supplied steady-state seed (as in an HB cross-check) belongs
+// after startup. Use the same strobe for shooting and the Floquet replay.
+fn seeded_start(sim: &Simulator) -> crate::Result<Option<f64>> {
+    if sim.time == 0.
+        && !sim.config.adaptive
+        && sim.config.method == Method::TrBdf2
+        && !sim.config.uic
+        && sim.guards.is_empty()
+        && !sim.circuit.autonomous_after(0.)
+        && sim.x.len() == sim.circuit.initial().len()
+        && sim.x.iter().all(|v| v.is_finite())
+    {
+        if let Ok((end, _)) = sim.circuit.autonomous_operating_point() {
+            // An unmodified DC or initial-condition state still needs startup.
+            if sim.jump_seed()?.q_minus.as_ref() != sim.accepted_charge() {
+                return Ok(Some(end));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// A verified free-running orbit on the refined mesh.
+pub struct AutonomousOrbit(shooting::AutonomousOrbit);
+
+impl AutonomousOrbit {
+    /// Shoot from a rising section, preserving the caller's state and startup sources.
+    pub fn shoot(sim: &Simulator, cfg: AutonomousShooting) -> crate::Result<Self> {
+        if let Some(start) = seeded_start(sim)? {
+            return sim.with_isolated_replay(sim.snapshot()?.as_ref(), &mut None, |replay| {
+                replay.time = start;
+                shooting::AutonomousOrbit::shoot(replay, cfg).map(Self)
+            });
+        }
+        shooting::AutonomousOrbit::shoot(sim, cfg).map(Self)
+    }
+
+    forced::readouts! {
+        /// Absolute time and MNA state, including the verified endpoint.
+        fn samples() -> impl Iterator<Item = (f64, &[f64])>;
+        /// Require decay transverse to the orbit.
+        fn require_stable() -> crate::Result<()>;
+        /// Maximum timing normalization defect on the fine mesh.
+        fn phase_normalization_error() -> crate::Result<f64>;
+        /// Largest transverse multiplier magnitude on the fine mesh.
+        fn transverse_radius() -> crate::Result<f64>;
+        /// Timing variance accumulated per second.
+        fn phase_diffusion() -> crate::Result<PhaseDiffusion>;
+        /// Phase noise at a positive carrier offset.
+        fn phase_noise_at(offset_hz: f64) -> crate::Result<crate::HbPhaseNoisePoint>;
+    }
+}
+
+impl std::ops::Deref for AutonomousOrbit {
+    type Target = shooting::AutonomousOrbit;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for AutonomousOrbit {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 
 fn repeats(circuit: &crate::Circuit, guards: &[crate::SsE2l], start: f64, sim: &Simulator) -> bool {
     let end = sim.time;
@@ -370,6 +442,164 @@ mod tests {
         atol: 1e-8,
         rtol: 1e-6,
     };
+
+    const DRIVE: Shooting = Shooting {
+        period: 1e-6,
+        max_newton: 10,
+        atol: 1e-9,
+        rtol: 1e-7,
+    };
+
+    fn fixed_grid(h: f64, osdi_workers: usize) -> Config {
+        Config {
+            method: Method::TrBdf2,
+            initial_step: h,
+            max_step: h,
+            adaptive: false,
+            osdi_workers,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ac_coupled_native_load_keeps_its_bias_on_fine_meshes() -> Result<()> {
+        use crate::{AnalyticWaveform, Source};
+        let run = |c, h, threads| -> Result<_> {
+            let mut b = CircuitBuilder::with_mock_resistor()?;
+            let [input, s, a, vb] = ["in", "s", "a", "vb"].map(|name| b.node(name));
+            let sine = AnalyticWaveform::parse("sin", &[0., 0.01, 1e6], h, DRIVE.period)?;
+            b.voltage(input, GROUND, Source::Analytic(sine));
+            b.resistor(input, s, 50.);
+            b.capacitor(s, a, c);
+            b.voltage(vb, GROUND, Source::Dc(1.));
+            b.resistor(vb, a, 1e3);
+            b.diode(a, GROUND, 1e-14, 0.025);
+            b.add_osdi_instance("resistor", &[], &[], &[], &[a, GROUND], 25.)?;
+            let sim = Simulator::new(b.build()?, fixed_grid(h, threads), vec![], true)?;
+            let orbit = ForcedOrbit::shoot(&sim, DRIVE)?;
+            orbit.require_stable()?;
+            assert!(orbit.closure_error() <= 1.);
+            let mut lo = 1_f64;
+            let mut hi = 0_f64;
+            let mut bits = vec![orbit.closure_error().to_bits()];
+            for (t, x) in orbit.samples() {
+                lo = lo.min(x[a.0]);
+                hi = hi.max(x[a.0]);
+                bits.push(t.to_bits());
+                bits.extend(x.iter().map(|v| v.to_bits()));
+            }
+            // Independent scalar RK4 reference (65536 steps per period),
+            // C (1 + 50 I'(a)) a' = C Vin' - I(a), with both 1k paths
+            // and the exponential junction included in I.
+            let (low, high) = if c == 1e-8 {
+                (0.488694738, 0.506719436)
+            } else {
+                (0.488690317, 0.506723744)
+            };
+            assert!(
+                (lo - low).abs() < 5e-7 && (hi - high).abs() < 5e-7,
+                "{lo} {hi}"
+            );
+            assert_eq!(sim.time, 0.);
+            Ok(bits)
+        };
+        for (c, h) in [(1e-8, 1e-9), (1e-8, 2e-10), (1e-7, 2e-9), (1e-7, 2e-10)] {
+            assert_eq!(run(c, h, 1)?, run(c, h, 4)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn buck_commutates_into_an_unlimited_exponential_on_both_event_grids() -> Result<()> {
+        use crate::{DeviceEval, EvalFlags, EvalPoint, LocalStamp, PulseWaveform, Source, Switch};
+        // Behavioral diode without the built-in junction limiter.
+        struct Diode([Node; 2]);
+        impl DeviceEval for Diode {
+            fn nodes(&self) -> &[Node] {
+                &self.0
+            }
+            fn is_time_invariant(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_resist(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_charge(&self) -> bool {
+                false
+            }
+            fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+                let vt = 0.025864926;
+                let exp = ((p.x[0] - p.x[1]) / vt).exp();
+                let i = 1e-12 * (exp - 1.);
+                let g = 1e-12 * exp / vt;
+                s.f.copy_from_slice(&[i, -i]);
+                s.jf.copy_from_slice(&[g, -g, -g, g]);
+                EvalFlags::default()
+            }
+        }
+        let mut b = CircuitBuilder::new();
+        let [a, ctl, sw, y, x] = ["a", "c", "b", "y", "x"].map(|name| b.node(name));
+        let vin = b.voltage(a, GROUND, Source::Dc(5.));
+        b.voltage(
+            ctl,
+            GROUND,
+            Source::Pulse(PulseWaveform {
+                lo: 0.,
+                hi: 1.,
+                delay: 1e-7,
+                rise: 1e-9,
+                fall: 1e-9,
+                width: 4e-7,
+                period: DRIVE.period,
+            }),
+        );
+        b.switch(Switch {
+            p: a,
+            n: sw,
+            control: Some((ctl, GROUND)),
+            ron: 0.1,
+            roff: 1e6,
+            threshold: 0.5,
+            hysteresis: 0.1,
+            on: false,
+        });
+        b.device(Box::new(Diode([y, sw])));
+        b.capacitor(y, sw, 1e-11);
+        b.resistor(GROUND, y, 0.01);
+        b.inductor(sw, x, 1e-5);
+        b.capacitor(x, GROUND, 1e-6);
+        b.resistor(x, GROUND, 5.);
+        let circuit = b.build()?;
+        let run = |threads| -> Result<_> {
+            let sim = Simulator::new(circuit.clone(), fixed_grid(5e-9, threads), vec![], true)?;
+            let orbit = PeriodicOrbit::shoot_events(&sim, DRIVE, None)?;
+            let mut rhs = vec![Complex64::default(); sim.x.len()];
+            rhs[vin.0].re = 1.;
+            let pac = orbit.pac(1e4, &rhs, x, 0)?;
+            assert!((pac.sideband - Complex64::new(0.402129, -0.054069)).abs() < 1e-5);
+            assert!(pac.error_estimate < 1e-6);
+            let mut bits = vec![
+                pac.sideband.re.to_bits(),
+                pac.sideband.im.to_bits(),
+                pac.strobe.re.to_bits(),
+                pac.strobe.im.to_bits(),
+                pac.error_estimate.to_bits(),
+            ];
+            for grid in [&orbit.coarse, &orbit.refined] {
+                assert!(grid.closure_error <= 1.);
+                let (_, end) = grid.samples().last().unwrap();
+                assert!((end[x.0] - 1.5839).abs() < 5e-4);
+                for (t, state) in grid.samples() {
+                    bits.push(t.to_bits());
+                    bits.extend(state.iter().map(|v| v.to_bits()));
+                }
+            }
+            assert_eq!(sim.time, 0.);
+            Ok(bits)
+        };
+        assert_eq!(run(1)?, run(4)?);
+        Ok(())
+    }
 
     #[test]
     fn rounded_step_preserves_the_forced_diode_orbit() -> Result<()> {
