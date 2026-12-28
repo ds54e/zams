@@ -1,6 +1,263 @@
 use super::mock_fixture::mock_mos;
 use super::*;
 
+// Exercise the loader, configured card and worker rebuild without OpenVAF.
+// The resistor fixture supplies the ordinary ABI callbacks and parameter map.
+fn reactive_fixture(law: &str) -> Result<CircuitBuilder> {
+    let dir = crate::native::build_dir();
+    let source = dir.join("reactive.c");
+    std::fs::write(
+        &source,
+        r#"
+#define CUSTOM_DESCRIPTORS
+#ifndef JUNCTION
+#define CONTRACT_DELAY
+#endif
+#include "mock_resistor.c"
+
+static uint32_t stamp(void *h, void *inst, void *model, OsdiSimInfo *s) {
+    Instance *i = inst;
+    Model *m = model;
+    eval(h, inst, model, s);
+    double v[N];
+    for (int k=0; k<N; ++k) v[k] = s->prev_solve[i->mapping[k]];
+#ifdef JUNCTION
+    double x = v[0]-v[1];
+    if (m->scale == 4 || m->scale == 5) {
+        double f = m->scale == 4 ? -sqrt(-x) : log(x-0.2);
+        double g = m->scale == 4 ? 0.5/sqrt(-x) : 1./(x-0.2);
+        branch(i->f, i->g, 0, 1, 1e-3*f-i->op, 1e-3*g-m->scale/m->r);
+        return 0;
+    }
+    double root = sqrt(1. - x/0.7);
+    branch(i->q, i->c, 0, 1, -1.4e-12*root, 1e-12/root);
+    if (m->scale == 2) i->c[0] += 1e-9;
+    if (m->scale == 3) i->f[0] = NAN;
+#elif defined(POLE) || defined(TRANSFER)
+    branch(i->f, i->g, 0, 1, -i->op, -m->scale/m->r);
+    branch(i->f, i->g, 0, 2, 1e-3*(v[0]-v[2]), 1e-3);
+    branch(i->f, i->g, 2, 1, 1e-3*(v[2]-v[1]), 1e-3);
+    i->q[2] = 1e-9*v[2]; i->c[2*N+2] = 1e-9;
+    i->q[0] = 50e-12*v[0]; i->c[0] = m->scale*50e-12;
+#ifdef TRANSFER
+    i->q[1] = -i->q[0]; i->c[N] = -50e-12;
+#endif
+    i->f[3] = v[3]; i->g[3*N+3] = 1.;
+#else
+    // Private output x follows idt(en*(0.3-x), 0.3).
+    i->f[2] = v[2]-v[3]; i->g[2*N+2] = 1.; i->g[2*N+3] = -1.;
+    if (s->flags & (ANALYSIS_IC | ANALYSIS_DC)) {
+        i->f[3] = v[3]-0.3; i->g[3*N+3] = 1.; i->q[3] = 0.3;
+    } else {
+        double en = m->scale == 2 || (m->scale == 4 && v[0] > 1.) ? 1e-6 : 0.;
+        i->f[3] = en*(v[2]-0.3); i->g[3*N+2] = en;
+        i->q[3] = v[3]; i->c[3*N+3] = 1.;
+    }
+    if (m->scale == 3) { i->f[0] += v[2]; i->g[2] += 1.; }
+#endif
+    return 0;
+}
+MOCK_EXPORT uint32_t OSDI_VERSION_MAJOR=0, OSDI_VERSION_MINOR=OSDI_VERSION_MINOR_CURR;
+MOCK_EXPORT uint32_t OSDI_DESCRIPTOR_SIZE=sizeof(OsdiDescriptor), OSDI_NUM_DESCRIPTORS=1;
+MOCK_EXPORT OsdiDescriptor OSDI_DESCRIPTORS[1];
+MOCK_INIT(descriptor_init) {
+    OsdiDescriptor d = make_descriptor();
+    d.name = "reactive";
+    d.eval = stamp;
+#ifdef JUNCTION
+    int entries[] = {0, 1, 2, 3};
+#elif defined(POLE)
+    int entries[] = {0, 2*N+2};
+#elif defined(TRANSFER)
+    int entries[] = {0, N, 2*N+2};
+#else
+    nodes[3].name = "implicit_equation_0";
+    nodes[3].units = nodes[3].residual_units = "";
+    int entries[] = {3*N+3};
+#endif
+    for (size_t j=0; j<sizeof(entries)/sizeof(*entries); ++j) {
+        int k = entries[j];
+        jac[k].react_ptr_off = OFF(jq)+sizeof(double*)*k;
+        jac[k].flags |= JACOBIAN_ENTRY_REACT;
+    }
+    OSDI_DESCRIPTORS[0] = d;
+}
+"#,
+    )
+    .unwrap();
+    let path = dir.join("reactive.osdi");
+    crate::native::compile(&source, &path, &[law]);
+    super::tests::with_osdi_fixture(CircuitBuilder::new(), &path)
+}
+
+fn add_reactive(b: &mut CircuitBuilder, p: Node, scale: f64) -> Result<()> {
+    let card = [("scale".into(), scale)];
+    b.add_osdi_instance("reactive", &card, &[], &[], &[p, GROUND], 27.)
+}
+
+#[test]
+fn reverse_junction_retries_only_undefined_probes() -> Result<()> {
+    let mut b = reactive_fixture("-DJUNCTION")?;
+    let p = b.node("p");
+    b.voltage(p, GROUND, Source::Dc(-2.));
+    for (scale, why) in [(2., "ChargeNotConserved"), (3., "NonFiniteStamp")] {
+        let err = add_reactive(&mut b, p, scale).unwrap_err();
+        assert!(err.to_string().contains(why), "{err}");
+    }
+    b.add_osdi_instance("reactive", &[], &[], &[], &[p, GROUND], 27.)?;
+    let c = b.build()?;
+    let capacitance = 1e-12 / (1.0_f64 + 2. / 0.7).sqrt();
+    for worker in [c.worker_clone()?, c] {
+        let x = worker.dc(0., &Backend::Auto)?;
+        let (_, q) = worker.ac_jacobians(0., &x)?;
+        assert_eq!(q.get(p.0, p.0), capacitance);
+    }
+    Ok(())
+}
+
+#[test]
+fn jacobian_probes_find_both_one_sided_domains() -> Result<()> {
+    let mut b = reactive_fixture("-DJUNCTION")?;
+    let p = b.node("p");
+    for (scale, voltage, expected) in [(4., -2., -2_f64.sqrt()), (5., 2., 1.8_f64.ln())] {
+        add_reactive(&mut b, p, scale)?;
+        let arena = b.arenas.last_mut().unwrap();
+        let out = arena
+            .eval(&[voltage], 0., abi::ANALYSIS_DC)
+            .map_err(native_error)?;
+        assert!((out.f[0] - 1e-3 * expected).abs() < 1e-17);
+    }
+    Ok(())
+}
+
+#[test]
+fn implicit_ground_keeps_terminal_and_private_storage() -> Result<()> {
+    let mut b = reactive_fixture("-DPOLE")?;
+    let p = b.node("p");
+    b.voltage(p, GROUND, Source::Dc(1.));
+    let err = add_reactive(&mut b, p, 2.).unwrap_err();
+    assert!(err.to_string().contains("dQ/dV"), "{err}");
+    b.add_osdi_instance("reactive", &[], &[], &[], &[p, GROUND], 27.)?;
+    let c = b.build()?;
+    let x = c.dc(0., &Backend::Auto)?;
+    let (_, q) = c.ac_jacobians(0., &x)?;
+    let rows = c.core.layouts[0].rows();
+    assert_eq!(x[rows[1]], 0.5);
+    assert_eq!(q.get(p.0, p.0), 50e-12);
+    assert_eq!(q.get(rows[1], rows[1]), 1e-9);
+    Ok(())
+}
+
+#[test]
+fn controlled_charge_return_is_still_checked_alongside_a_shunt() -> Result<()> {
+    let mut b = reactive_fixture("-DTRANSFER")?;
+    let p = b.node("p");
+    add_reactive(&mut b, p, 1.)?;
+    let err = add_reactive(&mut b, p, 2.).unwrap_err();
+    assert!(err.to_string().contains("ChargeNotConserved"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn idle_integral_preserves_ic_in_hb_and_shooting() -> Result<()> {
+    use crate::floquet::{ForcedOrbit, Shooting};
+    use crate::{AnalyticWaveform, Config, Simulator};
+    let mut b = reactive_fixture("-DINTEGRAL")?;
+    let [a, o] = ["a", "o"].map(|name| b.node(name));
+    let wave = AnalyticWaveform::parse("sin", &[0.5, 0.1, 1e6], 1e-8, 1e-6)?;
+    b.voltage(a, GROUND, Source::Analytic(wave));
+    b.resistor(a, o, 1e3);
+    b.capacitor(o, GROUND, 10e-12);
+    b.add_osdi_instance("reactive", &[], &[], &[], &[o, GROUND], 27.)?;
+    let c = b.build()?;
+    let state = c.core.layouts[0].rows()[2];
+    let run = |osdi_workers| -> Result<_> {
+        let cfg = Config {
+            osdi_workers,
+            adaptive: false,
+            initial_step: 1e-8,
+            max_step: 1e-8,
+            ..Default::default()
+        };
+        let sim = Simulator::new(c.worker_clone()?, cfg, vec![], true)?;
+        let hb = sim.harmonic_balance(1e6, 5)?;
+        let expected = 0.05 / (1. + (std::f64::consts::TAU * 0.005).powi(2)).sqrt();
+        assert!((hb.harmonics[0][state].re - 0.3).abs() < 1e-12);
+        assert!((hb.harmonics[0][o.0].re - 0.25).abs() < 1e-12);
+        assert!((2. * hb.harmonics[1][o.0].abs() - expected).abs() < 1e-12);
+        let orbit = ForcedOrbit::shoot(
+            &sim,
+            Shooting {
+                period: 1e-6,
+                max_newton: 8,
+                atol: 1e-10,
+                rtol: 1e-6,
+            },
+        )?;
+        orbit.require_stable()?;
+        Ok(hb
+            .harmonics
+            .iter()
+            .flatten()
+            .flat_map(|z| [z.re.to_bits(), z.im.to_bits()])
+            .collect::<Vec<_>>())
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
+fn weak_or_observable_integrals_keep_their_dynamic_row() -> Result<()> {
+    let mut b = reactive_fixture("-DINTEGRAL")?;
+    let p = b.node("p");
+    // Weak feedback, observable private output, then feedback enabled only
+    // outside all setup probes. The instantaneous input is zero in each.
+    for scale in [2., 3., 4.] {
+        add_reactive(&mut b, p, scale)?;
+        let arena = b.arenas.last_mut().unwrap();
+        let bias = [2., 0.3, 0.7];
+        let out = arena
+            .eval_dae_with_gmin(&bias, 0., abi::ANALYSIS_TRAN, 1e-12, true)
+            .map_err(native_error)?;
+        assert_eq!(out.jq[15], 1.);
+        assert_eq!(out.jr[15], 0.);
+        let residual = arena
+            .eval_dae_with_gmin(&bias, 0., abi::ANALYSIS_TRAN, 1e-12, false)
+            .map_err(native_error)?;
+        assert_eq!((residual.f[2], residual.q[2]), (0., 0.7));
+    }
+    Ok(())
+}
+
+#[test]
+fn psp103_nqs_hb_matches_transient_with_four_unused_integrals() -> Result<()> {
+    let path = crate::osdi_dir::osdi_dir().join("osdi/psp103_nqs.osdi");
+    if crate::osdi_dir::configured_dir().is_none() && !path.is_file() {
+        return Ok(());
+    }
+    let mut b = super::tests::with_osdi_fixture(CircuitBuilder::new(), &path)?;
+    let [vdd, d, g, drive] = ["vdd", "d", "g", "drive"].map(|name| b.node(name));
+    b.voltage(vdd, GROUND, Source::Dc(1.2));
+    b.resistor(vdd, d, 1e3);
+    b.capacitor(d, GROUND, 50e-15);
+    b.add_osdi_instance(
+        "pspnqs103va",
+        &[("type".into(), 1.), ("swnqs".into(), 5.)],
+        &[],
+        &[("w".into(), 2e-6), ("l".into(), 1e-6)],
+        &[d, g, GROUND, GROUND],
+        27.,
+    )?;
+    b.resistor(drive, g, 50.);
+    let wave = crate::AnalyticWaveform::parse("sin", &[0.8, 0.05, 1e8], 20e-12, 40e-9)?;
+    b.voltage(drive, GROUND, Source::Analytic(wave));
+    let hb = b.build()?.harmonic_balance(1e8, 9)?;
+    // Fourier coefficients of the last period of the 40 ns transient.
+    assert!((hb.harmonics[0][d.0].re - 1.08149360066).abs() < 1e-7);
+    assert!((2. * hb.harmonics[1][d.0].abs() - 0.022207272).abs() < 1e-8);
+    Ok(())
+}
+
 fn qualification_evals(arena: &mut OsdiArena) -> Result<u64> {
     let entry = arena.snapshot();
     arena

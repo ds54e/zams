@@ -1,6 +1,43 @@
 use crate::abi::{ANALYSIS_DC, ANALYSIS_TRAN, ENABLE_LIM, INIT_LIM};
 use crate::{InstanceEvalOutput, OsdiArena, OsdiError, Result, ScatterMap};
 
+// A synthetic voltage can be outside the model's domain. Retry only an
+// undefined stamp, never a finite disagreement, model error or replay fault.
+// Each attempt restores its own entry image, even on failure.
+pub(crate) fn retry_nonfinite<T>(
+    original: Result<T>,
+    mut retry: impl FnMut(f64) -> Result<T>,
+) -> Result<T> {
+    if matches!(original, Err(OsdiError::NonFiniteStamp { .. })) {
+        // Try the opposite polarity, then both signs at smaller and
+        // larger magnitudes. Limit extrapolation to two volts.
+        for factor in [-1., 0.5, -0.5, 0.0625, -0.0625, 16., -16., 32., -32.] {
+            let result = retry(factor);
+            if !matches!(result, Err(OsdiError::NonFiniteStamp { .. })) {
+                return result;
+            }
+        }
+    }
+    original
+}
+
+impl OsdiArena {
+    pub(crate) fn drive_probe(&self, bias: &mut [f64], scale: f64) {
+        // Keep private noise and flow unknowns at rest when there are ports.
+        let scale = scale.clamp(-2., 2.);
+        let ports = &self.scatter().terminal_columns;
+        if ports.is_empty() {
+            for (i, v) in bias.iter_mut().enumerate() {
+                *v = scale / (1 + i) as f64;
+            }
+        } else {
+            for &col in ports {
+                bias[col as usize] = scale / (1. + f64::from(col));
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Purity {
     Pure,
@@ -116,24 +153,15 @@ impl PurityReport {
     /// Charge column tolerance is 1e-18 F plus `rel_tol` times the column 1-norm.
     pub fn probe(arena: &mut OsdiArena, rel_tol: f64) -> Result<Self> {
         let n = arena.active_nodes();
-        // Drive the ports. Internal unknowns can be branch currents or auxiliary
-        // noise voltages (e.g. PSP103 NOI), with zero external excitation.
         let mut a = vec![0.0; n];
         let mut b = vec![0.0; n];
-        let mut drive = |i: usize| {
-            a[i] = 0.05 / (1 + i) as f64;
-            b[i] = 1.0 / (1 + i) as f64;
+        // Require two distinct finite biases throughout the replay sequence.
+        let mut probe = |factor| {
+            arena.drive_probe(&mut a, 0.05 * factor);
+            arena.drive_probe(&mut b, factor);
+            Self::probe_at(arena, &a, &b, rel_tol)
         };
-        let ports = &arena.scatter().terminal_columns;
-        if ports.is_empty() {
-            // With no connected ports, exercise the remaining local unknowns.
-            (0..n).for_each(drive);
-        } else {
-            for &port in ports {
-                drive(port as usize);
-            }
-        }
-        Self::probe_at(arena, &a, &b, rel_tol)
+        retry_nonfinite(probe(1.), probe)
     }
     /// Probe at caller-selected biases and restore the entry image on every exit.
     pub fn probe_at(arena: &mut OsdiArena, a: &[f64], b: &[f64], rel_tol: f64) -> Result<Self> {
@@ -180,7 +208,7 @@ impl PurityReport {
                 if let Some(dst) = dst {
                     write_bits(&out, dst);
                 }
-                Ok(())
+                arena.check_probe_stamp()
             };
             for limit in [0, ENABLE_LIM] {
                 let mut repeats = true;
@@ -283,6 +311,7 @@ impl PurityReport {
                 for (i, v) in [a, b, a].into_iter().enumerate() {
                     let flags = ANALYSIS_DC | ENABLE_LIM | if i == 0 { INIT_LIM } else { 0 };
                     write_bits(&arena.eval(v, 0.0, flags)?, &mut dst[i]);
+                    arena.check_probe_stamp()?;
                 }
                 Ok(())
             };

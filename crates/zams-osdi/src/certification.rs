@@ -112,7 +112,7 @@ thread_local! {
 }
 
 // Increment when probe inputs, class equivalence rules or record encoding change.
-const CERTIFICATION_SCHEMA: &[u8] = b"ZAMS-OSDI-QUAL\x08";
+const CERTIFICATION_SCHEMA: &[u8] = b"ZAMS-OSDI-QUAL\x09";
 
 // Fixed-width little-endian integers, length-prefixed sequences, tagged values.
 // No pointer widths, randomized hashers, Debug formatting or decimal rounding.
@@ -551,6 +551,12 @@ impl OsdiArena {
     }
 
     fn witness(&mut self, scratch: &mut WitnessScratch) -> Result<f64> {
+        crate::purity::retry_nonfinite(self.witness_at(scratch, 0.75), |factor| {
+            self.witness_at(scratch, 0.75 * factor)
+        })
+    }
+
+    fn witness_at(&mut self, scratch: &mut WitnessScratch, scale: f64) -> Result<f64> {
         let WitnessScratch {
             bias,
             entry,
@@ -560,16 +566,7 @@ impl OsdiArena {
         } = scratch;
         bias.clear();
         bias.resize(self.active_nodes(), 0.);
-        // Keep auxiliary noise/flow unknowns at rest when ports are available.
-        if self.scatter.terminal_columns.is_empty() {
-            for (i, v) in bias.iter_mut().enumerate() {
-                *v = 0.75 / (1 + i) as f64;
-            }
-        } else {
-            for &col in &self.scatter.terminal_columns {
-                bias[col as usize] = 0.75 / (1. + f64::from(col));
-            }
-        }
+        self.drive_probe(bias, scale);
         self.capture(entry);
         let result = (|| {
             let time = 1e-9;
@@ -582,9 +579,7 @@ impl OsdiArena {
             for values in self.witness_values() {
                 stamp.extend(values.iter().map(|v| v.to_bits()));
             }
-            if stamp.iter().any(|&bits| !f64::from_bits(bits).is_finite()) {
-                return Err(self.nonfinite_stamp("nonfinite transient qualification witness"));
-            }
+            self.check_probe_stamp()?;
             // As in the full probe, distinguish an undefined default stamp
             // from a finite charge imbalance.
             if !ok {
@@ -614,6 +609,19 @@ impl OsdiArena {
         })();
         self.restore_image(entry);
         result
+    }
+
+    pub(crate) fn check_probe_stamp(&self) -> Result<()> {
+        if self
+            .witness_values()
+            .into_iter()
+            .flatten()
+            .all(|v| v.is_finite())
+        {
+            Ok(())
+        } else {
+            Err(self.nonfinite_stamp("nonfinite transient or DC qualification probe"))
+        }
     }
 
     fn witness_values(&self) -> [&[f64]; 3] {
@@ -963,7 +971,7 @@ mod tests {
             .unwrap()
             .path();
         let valid = fs::read(&path).unwrap();
-        assert_eq!(CERTIFICATION_SCHEMA, b"ZAMS-OSDI-QUAL\x08");
+        assert_eq!(CERTIFICATION_SCHEMA, b"ZAMS-OSDI-QUAL\x09");
         assert!(valid.starts_with(CERTIFICATION_SCHEMA));
         let end = valid.len() - 64;
         assert_eq!(
@@ -1019,6 +1027,7 @@ mod tests {
             replace(0, b"ZAMS-OSDI-QUAL\x03"), // valid checksum, stale probes
             replace(0, b"ZAMS-OSDI-QUAL\x04"), // only gmin and tnom
             replace(0, b"ZAMS-OSDI-QUAL\x05"), // fixed absolute tolerances
+            replace(schema, &[8]),             // fixed artificial biases
             replace(abi - 1, &[valid[abi - 1] ^ 1]),
             replace(abi, &[5]),
             replace(abi + 1, &0_u64.to_le_bytes()),

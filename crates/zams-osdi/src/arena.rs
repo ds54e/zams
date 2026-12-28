@@ -997,6 +997,7 @@ impl BatchHistory {
 // Keep the legacy hot path within three cache lines.
 enum Transient {
     Idle,
+    FixedIntegrals(Box<[qualification::FixedIntegral]>),
     // The native template owns the anchor across limiter state restores.
     BerkeleyBatch {
         // Last evaluation that changed committed limiter bits. Zero means
@@ -1033,6 +1034,14 @@ impl OsdiArena {
 }
 
 impl Transient {
+    fn fixed_integrals(&self) -> &[qualification::FixedIntegral] {
+        match self {
+            Self::FixedIntegrals(states) => states,
+            Self::Osdi05(rt) => &rt.fixed_integrals,
+            _ => &[],
+        }
+    }
+
     fn state_epoch(&self) -> u64 {
         match self {
             Self::BerkeleyBatch { state_epoch, .. } => *state_epoch,
@@ -1079,6 +1088,7 @@ impl Transient {
 #[derive(Default)]
 struct Runtime05 {
     events: Option<Arc<events::History>>,
+    fixed_integrals: Box<[qualification::FixedIntegral]>,
     entity_seed: u32,
     // Solver context spans all Newton retries, independent of snapshot restores.
     origin: Option<f64>,
@@ -1660,6 +1670,7 @@ impl InstanceBuilder {
         } else {
             arena.full_report()?
         }));
+        arena.identify_fixed_integrals()?;
         Ok(arena)
     }
 
@@ -1676,6 +1687,7 @@ impl InstanceBuilder {
     ) -> Result<OsdiArena> {
         let mut arena = self.setup_native(temperature, terminals, first_internal, tnom, gmin)?;
         arena.report = Some(cache.certify(&mut arena)?);
+        arena.identify_fixed_integrals()?;
         Ok(arena)
     }
 
@@ -3436,9 +3448,9 @@ impl OsdiArena {
     }
 
     /// Evaluate the static operating-point or dynamic DAE equations as requested
-    /// by the solver. Residual-only calls skip both Jacobian loaders. Transient
-    /// calls also omit native derivative requests when the model's equations
-    /// are known to be independent of those flags.
+    /// by the solver. Residual-only calls skip both Jacobian loaders unless
+    /// needed to verify a fixed integral. Transient calls also omit native
+    /// derivative requests when the equations are independent of those flags.
     pub fn eval_dae_with_gmin(
         &mut self,
         v: &[f64],
@@ -4391,7 +4403,7 @@ impl OsdiArena {
     }
 
     /// Evaluate only the residuals and, when limiting is enabled, the limiter RHS.
-    /// Skips Jacobian loads and returns empty `jr` and `jq` slices.
+    /// Returns empty `jr` and `jq` slices, as in [Self::eval_dae_with_gmin].
     pub fn eval_residuals_with_gmin(
         &mut self,
         v: &[f64],
@@ -4492,6 +4504,17 @@ impl OsdiArena {
         }
         self.transient.forget_stamp();
         self.issue_epoch()?;
+        // The residual and Newton paths must agree on whether a private
+        // integrator is idle. Check its actual tangent on both paths.
+        let output = mode;
+        let hold = flags & (ANALYSIS_TRAN | ANALYSIS_IC) == ANALYSIS_TRAN
+            && !self.transient.fixed_integrals().is_empty()
+            && !self.probing
+            && matches!(
+                mode,
+                EvalMode::Newton | EvalMode::Residuals | EvalMode::DynamicResiduals
+            );
+        let mode = if hold { EvalMode::Newton } else { mode };
         let flags = mode.native_flags(flags);
         self.prepare_transitions(abstime);
         let (solve, prev_state, next_state) = self.prepare_buffers(false);
@@ -4548,6 +4571,9 @@ impl OsdiArena {
         // loader reads the newly committed voltage.
         self.commit_buffers();
         self.load_dae_stamp(abstime, flags, mode)?;
+        if hold {
+            self.stamp_fixed_integrals();
+        }
         let events = self.has_events();
         if (self.has_accept() || events)
             && dt.is_finite()
@@ -4579,7 +4605,7 @@ impl OsdiArena {
         {
             self.transient = Transient::Chord(abstime, gmin, k);
         }
-        Ok(self.stamp_output(mode, ret, bound_step, false))
+        Ok(self.stamp_output(output, ret, bound_step, false))
     }
 
     fn stamp_output(

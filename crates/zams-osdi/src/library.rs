@@ -420,6 +420,7 @@ pub(crate) struct Model {
     pub load_noise_params: Option<NoiseParams>,
     pub load_noise03: Option<Noise03>,
     pub electrical: Vec<bool>,
+    pub implicit_states: Vec<usize>,
     pub charge_offsets: Vec<u32>,
     pub typed_noise: bool,
     pub name: String,
@@ -1407,6 +1408,7 @@ impl Model {
             let model_name = name(d.name)?;
             let mut nodes = Vec::new();
             let mut electrical = Vec::new();
+            let mut implicit_states = Vec::new();
             let mut charge_offsets = Vec::new();
             let mut node_class = Vec::new();
             let mut voltage_residual = Vec::new();
@@ -1446,6 +1448,12 @@ impl Model {
                     && node_name
                         .strip_prefix("implicit_equation_")
                         .is_some_and(|index| index.parse::<u32>().is_ok());
+                if dimensionless_equation
+                    && residual_units == Some(b"")
+                    && n.react_residual_off != u32::MAX
+                {
+                    implicit_states.push(i);
+                }
                 if matches!(class, SlotClass::Terminal | SlotClass::Internal)
                     && (residual_units.is_none()
                         || (residual_units == Some(b"") && !dimensionless_equation))
@@ -1629,6 +1637,29 @@ impl Model {
             if !electrical.iter().any(|&keep| keep) {
                 return Err(invalid("no electrical rows for charge conservation"));
             }
+            // I(n) <+ ddt(Q(V(n))) returns through implicit ground, which
+            // has no descriptor row. Require an isolated reactive diagonal
+            // before ties or grounding. Check both row and column since
+            // I(n,b) <+ ddt(Q(V(n))) also has a diagonal-only row at n.
+            // The shunt itself still undergoes derivative qualification.
+            let mut diagonal = vec![false; count];
+            let mut coupled = vec![false; count];
+            for entry in &jac {
+                if entry.react_ptr_off != u32::MAX {
+                    let (row, col) = (entry.nodes.node_1, entry.nodes.node_2);
+                    if row == col {
+                        diagonal[row as usize] = true;
+                    } else {
+                        coupled[row as usize] = true;
+                        coupled[col as usize] = true;
+                    }
+                }
+            }
+            for i in 0..count {
+                if diagonal[i] && !coupled[i] && charge_offsets[i] != u32::MAX {
+                    electrical[i] = false;
+                }
+            }
             let total = d
                 .num_params
                 .checked_add(d.num_opvars)
@@ -1727,6 +1758,7 @@ impl Model {
                 load_noise_params: None,
                 load_noise03: None,
                 electrical,
+                implicit_states,
                 charge_offsets,
                 typed_noise: false,
                 nodes,

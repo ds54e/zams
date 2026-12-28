@@ -1,8 +1,153 @@
 //! Numerical qualification of the unlimited device equations before simulation.
-use crate::abi::{ANALYSIS_DC, ANALYSIS_STATIC, ANALYSIS_TRAN, GROUND};
+use crate::abi::{ANALYSIS_DC, ANALYSIS_IC, ANALYSIS_STATIC, ANALYSIS_TRAN, GROUND};
 use crate::library::invalid;
-use crate::{OsdiArena, OsdiStateSnapshot, Result, SlotClass};
+use crate::{InstanceEvalOutput, OsdiArena, OsdiStateSnapshot, Result, SlotClass};
 use std::collections::BTreeMap;
+
+// OpenVAF represents idt(0, ic) by x - ic in DC and ddt(x) in
+// transient. A disconnected copy has an arbitrary DC Fourier coefficient
+// and a neutral shooting mode. Keep its exact initial constraint instead.
+pub(super) struct FixedIntegral {
+    row: usize,
+    diagonal: usize,
+    initial: f64,
+    // Resistive couplings of the private algebraic output at initialization.
+    entries: Box<[(usize, f64)]>,
+}
+
+impl FixedIntegral {
+    fn from_ic(node: usize, out: &InstanceEvalOutput<'_>) -> Option<Self> {
+        let map = out.scatter;
+        let slot = map.node_mapping[node];
+        let row = slot as usize;
+        if map.slot_class.get(row) != Some(&SlotClass::Internal)
+            || map.node_mapping.iter().filter(|&&s| s == slot).count() != 1
+        {
+            return None;
+        }
+        let diagonal = map.jacobian.iter().position(|&p| p == (slot, slot))?;
+        let initial = -out.f[row];
+        if out.jr[diagonal] != 1. || !initial.is_finite() {
+            return None;
+        }
+
+        // A state may drive a private voltage source and its branch current.
+        // Follow nonzero gains through those algebraic rows. An observable
+        // output, a second store or any input to the IC precludes a hold.
+        let mut private = vec![slot];
+        let mut cursor = 0;
+        while let Some(&col) = private.get(cursor) {
+            cursor += 1;
+            for (i, &(r, c)) in map.jacobian.iter().enumerate() {
+                if c == col && out.jr[i] != 0. && !private.contains(&r) {
+                    if !matches!(
+                        map.slot_class.get(r as usize),
+                        Some(SlotClass::Internal | SlotClass::Flow)
+                    ) {
+                        return None;
+                    }
+                    private.push(r);
+                }
+            }
+        }
+        let mut entries = Vec::new();
+        for (i, &(r, c)) in map.jacobian.iter().enumerate() {
+            if i != diagonal && (r == slot || private.contains(&c)) {
+                if (r == slot && out.jr[i] != 0.) || out.jq[i] != 0. {
+                    return None;
+                }
+                entries.push((i, out.jr[i]));
+            }
+        }
+        Some(Self {
+            row,
+            diagonal,
+            initial,
+            entries: entries.into(),
+        })
+    }
+
+    fn matches(&self, out: &InstanceEvalOutput<'_>, x: f64, dynamic: bool) -> bool {
+        let (f, q, g, c) = if dynamic {
+            (0., x, 0., 1.)
+        } else {
+            (x - self.initial, self.initial, 1., 0.)
+        };
+        out.f[self.row] == f
+            && out.q[self.row] == q
+            && out.lim_rhs_resist[self.row] == 0.
+            && out.lim_rhs_react[self.row] == 0.
+            && out.jr[self.diagonal] == g
+            && out.jq[self.diagonal] == c
+            && self
+                .entries
+                .iter()
+                .all(|&(i, value)| out.jr[i] == value && out.jq[i] == 0.)
+    }
+}
+
+impl OsdiArena {
+    pub(super) fn identify_fixed_integrals(&mut self) -> Result<()> {
+        if self.model().implicit_states.is_empty() || !self.purity_report().periodic_memoryless() {
+            return Ok(());
+        }
+        // Selection is per configured instance, even on a certificate hit.
+        // An unsuccessful optional probe leaves the native equations intact.
+        let start = self.snapshot();
+        let found = self.with_probe(|arena| arena.probe_integrals(&start));
+        self.restore(&start)?;
+        if let Ok(states) = found
+            && !states.is_empty()
+        {
+            match &mut self.transient {
+                super::Transient::Osdi05(rt) => rt.fixed_integrals = states,
+                super::Transient::Idle => self.transient = super::Transient::FixedIntegrals(states),
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+
+    fn probe_integrals(&mut self, start: &OsdiStateSnapshot) -> Result<Box<[FixedIntegral]>> {
+        let mut bias = vec![0.; self.active_nodes()];
+        let lib = self.lib.clone();
+        let nodes = &lib.models[self.id].implicit_states;
+        let out = self.eval(&bias, 0., ANALYSIS_TRAN | ANALYSIS_IC)?;
+        let mut states: Vec<_> = nodes
+            .iter()
+            .filter_map(|&node| FixedIntegral::from_ic(node, &out))
+            .collect();
+        // Exercise private feedback away from equilibrium. Even an arbitrarily
+        // weak nonzero input or derivative disqualifies the integral.
+        for scale in [0.75, -0.05] {
+            for (i, v) in bias.iter_mut().enumerate() {
+                *v = scale / (1 + i) as f64;
+            }
+            for flags in [ANALYSIS_DC | ANALYSIS_STATIC, ANALYSIS_TRAN] {
+                self.restore(start)?;
+                let out = self.eval_dae_with_gmin(&bias, 0., flags, self.gmin, true)?;
+                states.retain(|s| s.matches(&out, bias[s.row], flags == ANALYSIS_TRAN));
+            }
+        }
+        Ok(states.into())
+    }
+
+    pub(super) fn stamp_fixed_integrals(&mut self) {
+        let layout = &self.lib.models[self.id].layout;
+        for s in self.transient.fixed_integrals() {
+            let x = self.storage.values(self.prev_solve())[s.row];
+            // Recheck the live derivative as well as the value. Feedback can
+            // turn on outside the setup probes with zero instantaneous input.
+            let out = self.stamp_output(super::EvalMode::Newton, 0, None, false);
+            if s.matches(&out, x, true) {
+                self.storage.values_mut(layout.residual[0])[s.row] = x - s.initial;
+                self.storage.values_mut(layout.residual[1])[s.row] = s.initial;
+                self.storage.values_mut(layout.jac[0])[s.diagonal] = 1.;
+                self.storage.values_mut(layout.jac[1])[s.diagonal] = 0.;
+            }
+        }
+    }
+}
 
 #[derive(Default, Clone)]
 pub(super) struct ChargeRow {
@@ -72,23 +217,37 @@ impl OsdiArena {
             // operating point. Use zero excitation for the noise measurement.
             self.check_noise(&vec![0.; n])?;
             let mut charge_rows = Vec::new();
-            for bias in self.qualification_biases(hv_rating) {
+            let biases = self.qualification_biases(hv_rating);
+            let mut check = |bias: &[f64]| {
                 self.restore(&start)?;
-                let transfer = self.psp_noise_transfer(&bias)?;
+                let transfer = self.psp_noise_transfer(bias)?;
                 for analysis in [ANALYSIS_DC | ANALYSIS_STATIC, ANALYSIS_TRAN] {
                     self.restore(&start)?;
                     self.check_jacobians(
-                        &bias,
+                        bias,
                         &start,
                         analysis,
                         transfer.as_ref(),
                         &mut charge_rows,
                     )?;
                 }
-                if self.scatter().terminal_columns.len() == n && self.noise_bias_supported(&bias) {
+                if self.scatter().terminal_columns.len() == n && self.noise_bias_supported(bias) {
                     self.restore(&start)?;
-                    self.check_noise(&bias)?;
+                    self.check_noise(bias)?;
                 }
+                Ok(())
+            };
+            for bias in biases {
+                crate::purity::retry_nonfinite(check(&bias), |factor| {
+                    // Preserve contact ratios, including on high-voltage cards.
+                    let peak = bias.iter().fold(0_f64, |max, v| max.max(v.abs()));
+                    let factor = if peak * factor.abs() > 2. {
+                        factor.signum() * (2. / peak)
+                    } else {
+                        factor
+                    };
+                    check(&bias.iter().map(|v| v * factor).collect::<Vec<_>>())
+                })?;
             }
             Ok(())
         })();
@@ -558,9 +717,14 @@ impl OsdiArena {
                     if !derivative_matches(fd, expected, floor, scale, step) {
                         let which = ["dF/dV", "dQ/dV"][kind];
                         let error = || {
-                            invalid(format!(
+                            let detail = format!(
                                 "{which} row {row} col {col}: stamped {expected:e}, FD {fd:e}, samples {plus:e} and {minus:e} at bias {bias:?}"
-                            ))
+                            );
+                            if residual_fd && (!plus.is_finite() || !minus.is_finite()) {
+                                self.nonfinite_stamp(detail)
+                            } else {
+                                invalid(detail)
+                            }
                         };
                         if !residual_fd || !expected.is_finite() {
                             return Err(error());

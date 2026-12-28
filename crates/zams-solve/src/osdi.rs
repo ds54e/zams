@@ -6591,8 +6591,8 @@ impl Circuit {
 impl Layout {
     fn from(arena: &OsdiArena) -> Self {
         let map = arena.scatter();
-        // A lone diagonal derivative on a private state, temperature or
-        // branch flow stores an absolute quantity (e.g. heat or flux).
+        // A lone diagonal derivative stores an absolute quantity, including
+        // a terminal capacitance with an implicit return through ground.
         // Preserve it across a jump, even when its initial value is zero.
         let mut column_entries = vec![0; arena.active_nodes()];
         for (&(_, col), reactive) in map.jacobian.iter().zip(arena.reactive_entries()) {
@@ -6608,10 +6608,7 @@ impl Layout {
                 (reactive
                     && row == col
                     && col != abi::GROUND
-                    && matches!(
-                        map.slot_class[col as usize],
-                        SlotClass::Internal | SlotClass::Thermal | SlotClass::Flow
-                    )
+                    && map.slot_class[col as usize] != SlotClass::SmallSignal
                     && column_entries[col as usize] == 1)
                     .then_some(row)
             })
@@ -18959,8 +18956,8 @@ mod tests {
         with_osdi_fixture(anchor_builder(), path)
     }
 
-    fn with_osdi_fixture(mut b: CircuitBuilder, path: &Path) -> Result<CircuitBuilder> {
-        // SAFETY: these tests use the repository BSIM mock and trusted Berkeley and PSP103 fixtures.
+    pub(super) fn with_osdi_fixture(mut b: CircuitBuilder, path: &Path) -> Result<CircuitBuilder> {
+        // SAFETY: these tests use trusted Berkeley, PSP103, in-tree BSIM mock and analytic fixtures.
         unsafe { b.load_osdi_library(path)? };
         Ok(b)
     }
