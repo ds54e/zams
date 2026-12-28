@@ -146,7 +146,7 @@ fn pex_pruned_reach_and_uncached_scatter_match_full_scans() -> Result<()> {
         values[slot] = f64::from_bits(bits);
     }
     lu.factor(&values)?;
-    assert_eq!(lu.scatter_slots.len(), a.dim());
+    assert_eq!(lu.scatter.slots.len(), a.dim());
     let mut seen = vec![usize::MAX; a.dim()];
     for (k, &(level, p)) in plan.position.iter().enumerate() {
         let c = lu.column(k);
@@ -175,4 +175,49 @@ fn pex_pruned_reach_and_uncached_scatter_match_full_scans() -> Result<()> {
 #[ignore = "release timing of a 31,252-row power-grid Jacobian"]
 fn bench_pex_grid() -> Result<()> {
     exercise(25, &[1, 4, 8], 4, 16.)
+}
+
+#[test]
+fn pex_blocked_refactor_matches_single_pivot_replay() -> Result<()> {
+    let a = grid(10, 1.);
+    let map = CscPattern::from_matrix(&a)?;
+    let plan = HelixLu::newton_plan(&map.pattern)?;
+    let mut lu = HelixLu::from_newton_plan(plan.clone(), 8);
+    let mut replay = HelixLu::from_newton_plan(plan.clone(), 1);
+    let stamp = |matrix: &Matrix| {
+        let mut values = vec![0.; a.nnz()];
+        for (bits, &slot) in matrix.value_bits().zip(&map.csr_to_csc) {
+            values[slot] = f64::from_bits(bits);
+        }
+        values
+    };
+    let original = stamp(&a);
+    let changed = stamp(&grid(10, 1.125));
+    let mut sparse = changed.clone();
+    let j = plan.perm[plan.root.start];
+    let diag = map
+        .pattern
+        .column(j)
+        .find(|&s| map.pattern.row_idx[s] == j)
+        .unwrap();
+    sparse[diag] += 0.125;
+    lu.factor(&original)?;
+    assert!(lu.batch.iter().any(|work| !work.slots.is_empty()));
+    // Alternate broad panel passes with an isolated change inside the
+    // dense root. No staged prefix may escape its group or its refactor.
+    for values in [&changed, &sparse, &sparse, &original] {
+        assert_eq!(lu.refactor(values)?, RefactorStatus::Reused);
+        for (k, &(level, p)) in plan.position.iter().enumerate() {
+            let (prev, cur) = replay.levels.split_at_mut(level);
+            let panel = &mut cur[0][p / WIDTH];
+            panel.numeric::<false>(p % WIDTH, prev, &plan.position, &lu.input, true, None);
+            assert!(
+                crate::sparse_lu::same_stamp(lu.column(k).values, panel.column(p % WIDTH).values),
+                "column {k}"
+            );
+        }
+    }
+    assert_eq!(lu.stats().refactor_identity, 1);
+    assert_eq!(lu.stats().refactor_partial, 3);
+    Ok(())
 }

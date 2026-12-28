@@ -8,7 +8,12 @@ use super::{Lower, Sweep};
 /// the tile. In that case leave the RHS untouched for the ordinary sweep.
 /// Elimination always performs every product, even with either sign of zero.
 #[inline(always)]
-pub(super) fn lower<const SOLVE: bool>(x: &mut [f64; 4], a: &[f64], b: &[f64], c: &[f64]) -> bool {
+pub(in crate::sparse_lu) fn lower<const SOLVE: bool>(
+    x: &mut [f64; 4],
+    a: &[f64],
+    b: &[f64],
+    c: &[f64],
+) -> bool {
     let [u, mut v, mut w, mut z] = *x;
     v -= a[0] * u;
     if SOLVE && v == 0. {
@@ -30,7 +35,11 @@ pub(super) fn lower<const SOLVE: bool>(x: &mut [f64; 4], a: &[f64], b: &[f64], c
 }
 
 #[inline(always)]
-pub(super) fn update(dst: &mut [f64], [a, b, c, d]: [&[f64]; 4], [u, v, w, z]: [f64; 4]) {
+pub(in crate::sparse_lu) fn update(
+    dst: &mut [f64],
+    [a, b, c, d]: [&[f64]; 4],
+    [u, v, w, z]: [f64; 4],
+) {
     let n = dst.len();
     let (a, b, c, d) = (&a[..n], &b[..n], &c[..n], &d[..n]);
     let (rows, tail) = dst.as_chunks_mut::<4>();

@@ -17,7 +17,7 @@ use std::sync::{Arc, OnceLock};
 
 use super::compact::{Compact, CompactPattern, U16_SLOTS};
 use super::ordering::SymbolicCostModel;
-use super::panel::{Column, FlatSolvePlan, Panel, PanelPattern, SolveRow, WIDTH};
+use super::panel::{Column, FlatSolvePlan, Panel, PanelPattern, Scatter, SolveRow, WIDTH};
 use super::solve_plan::{serial, SPARSE_MIN};
 use super::LuPlanMetadata;
 
@@ -116,8 +116,9 @@ pub struct HelixLu {
     pub(super) col_scale: Vec<f64>,
     levels: Vec<Vec<Panel>>,
     dirty: BinaryHeap<Reverse<usize>>,
-    // One lazy row map for serial panel updates, shared across levels.
-    scatter_slots: Vec<usize>,
+    // Keep serial updates independent of partially evaluated columns.
+    scatter: Scatter,
+    batch: Vec<Scatter>,
     compact: Option<Box<Compact>>,
     // Only segmented BTF levels need this buffer. Public solves can share
     // a read-only factor, so protect it independently of the symbolic plan.
@@ -525,6 +526,12 @@ impl Symbolic {
                     level_work.push(0);
                 }
                 level_work[level] += rows.len() + scatter_work;
+                let chain = if k > first {
+                    let (l, p) = position[k - 1];
+                    levels[l][p / WIDTH].extend_chain(p % WIDTH, &rows[diagonal..])
+                } else {
+                    1
+                };
                 let group = &mut levels[level];
                 if group.last().is_none_or(|p| p.len() == WIDTH) {
                     group.push(PanelPattern::default());
@@ -540,6 +547,7 @@ impl Symbolic {
                     perm[k],
                     &sources,
                     cache_offsets.then_some(products.as_slice()),
+                    chain,
                 );
             }
             first = end;
@@ -1122,7 +1130,8 @@ impl HelixLu {
             col_scale,
             levels,
             dirty: BinaryHeap::with_capacity(n),
-            scatter_slots: Vec::new(),
+            scatter: Scatter::default(),
+            batch: Vec::new(),
             input: vec![0.; nnz + 1],
             pivoted: None,
             pivoted_cost: SymbolicCostModel::default(),
@@ -1799,6 +1808,9 @@ impl HelixLu {
             }
             changed
         };
+        // When the scatter cache cannot cover the arithmetic, use the
+        // level sweep for broad changes so it can also split long chains.
+        let blocked = self.symbolic.cost.refactor_flops > 2 * MAX_SCATTER_CACHE_ENTRIES as u64;
         let mut sparse_update = columns.is_some();
         let mut ok = true;
         let mut updated = 0;
@@ -1941,6 +1953,7 @@ impl HelixLu {
             if self.same_static_input {
                 self.same_static_input = !self.scaled_input_changed.contains(&true);
             }
+            let limit = if blocked { limit / 2 } else { limit };
             sparse_update = partial
                 && self
                     .scaled_input_changed
@@ -1983,7 +1996,7 @@ impl HelixLu {
                     &self.symbolic.position,
                     &self.input,
                     true,
-                    Some(&mut self.scatter_slots),
+                    Some(&mut self.scatter),
                 );
                 panel.minimum();
                 if panel.ratio == 0. {
@@ -2051,12 +2064,38 @@ impl HelixLu {
                     root_updated += panel.root_updated;
                 }
             }
+            // Stage at most WIDTH narrow levels. Limit the total number
+            // of row-map slots as the matrix dimension grows.
+            let batch_len = (MAX_SCATTER_CACHE_ENTRIES / n.max(1)).clamp(1, WIDTH);
+            let parallel = workers > 1 && blocked && batch_len > 1;
+            if parallel {
+                self.batch.resize_with(batch_len, Scatter::default);
+            }
             for l in trunk..self.levels.len() {
                 if !ok {
                     break;
                 }
                 let (prev, cur) = self.levels.split_at_mut(l);
-                let update = |panel: &mut Panel, slots: Option<&mut Vec<usize>>| {
+                let lane = (l - trunk) % batch_len;
+                // All jobs read only completed levels. Commit in the old
+                // order so pivot checks and changes to L are visible to
+                // every dependent column, including inside this batch.
+                if parallel && lane == 0 {
+                    let jobs = self.batch.iter_mut().zip(cur.iter());
+                    crate::linear::parallel_jobs(jobs, workers, |(work, level)| {
+                        if let [panel] = level.as_slice() {
+                            work.prepare(
+                                panel,
+                                prev,
+                                &self.symbolic.position,
+                                &self.input,
+                                changed,
+                            );
+                        }
+                        Ok(())
+                    })?;
+                }
+                let update = |panel: &mut Panel, slots: Option<&mut Scatter>| {
                     panel.update(
                         prev,
                         &self.symbolic.position,
@@ -2068,9 +2107,11 @@ impl HelixLu {
                 };
                 // Share the map only on narrow levels. Parallel panels
                 // retain their independent, bounded scatter storage.
-                if cur[0].len() < 4 {
+                if parallel && cur[0].len() == 1 {
+                    update(&mut cur[0][0], Some(&mut self.batch[lane]));
+                } else if cur[0].len() < 4 {
                     for panel in &mut cur[0] {
-                        update(panel, Some(&mut self.scatter_slots));
+                        update(panel, Some(&mut self.scatter));
                     }
                 } else {
                     let lanes = workers_for(workers, self.symbolic.level_work[l], 1024);

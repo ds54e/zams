@@ -1,6 +1,6 @@
 //! A bounded group of independent columns in one elimination level. Factor
 //! values, row numbers and input slots are contiguous within each group.
-use super::NONE;
+use super::{compact::tile, NONE};
 use std::sync::Arc;
 
 pub(super) const WIDTH: usize = 32;
@@ -11,6 +11,7 @@ struct Header {
     diagonal: usize,
     scatter: usize,
     original: usize,
+    chain: usize,
 }
 
 #[derive(Default)]
@@ -193,6 +194,24 @@ impl PanelPattern {
             diagonal: c.diagonal,
         }
     }
+
+    // Count consecutive pivots whose strict L columns drop exactly
+    // the next pivot, leaving the same (possibly gapped) ordered tail.
+    pub fn extend_chain(&self, p: usize, next: &[usize]) -> usize {
+        let c = &self.cols[p];
+        if &self.rows[c.start + c.diagonal + 1..c.end] == next {
+            c.chain + 1
+        } else {
+            1
+        }
+    }
+
+    fn load(&self, p: usize, input: &[f64], x: &mut [f64]) {
+        for (v, &s) in x.iter_mut().zip(self.sources(p)) {
+            *v = input[s];
+        }
+    }
+
     pub fn push(
         &mut self,
         rows: &[usize],
@@ -200,6 +219,7 @@ impl PanelPattern {
         original: usize,
         sources: &[usize],
         scatter: Option<&[u16]>,
+        chain: usize,
     ) {
         let start = self.rows.len();
         self.rows.extend_from_slice(rows);
@@ -213,6 +233,7 @@ impl PanelPattern {
             end: self.rows.len(),
             diagonal,
             original,
+            chain,
             scatter: if scatter.is_some() { offset } else { NONE },
         });
     }
@@ -234,6 +255,137 @@ pub(super) fn lower_matches<'a>(
         Some(bits) => super::short_lower(after) == Some(bits),
         None => super::same_stamp(scratch, after),
     }
+}
+
+// One workspace for a narrow level. A parallel pass may stage the U
+// prefix whose predecessors are all outside the current group of levels.
+// The panel still owns the old L until its ordinary dirty check and commit.
+#[derive(Default)]
+pub(super) struct Scatter {
+    pub slots: Vec<usize>,
+    prefix: Vec<usize>,
+    values: Vec<f64>,
+}
+
+impl Scatter {
+    pub fn prepare(
+        &mut self,
+        panel: &Panel,
+        previous: &[Vec<Panel>],
+        position: &[(usize, usize)],
+        input: &[f64],
+        changed: Option<&[bool]>,
+    ) {
+        let pattern = &panel.pattern;
+        self.prefix.clear();
+        self.prefix.resize(pattern.len(), 0);
+        for (p, c) in pattern.cols.iter().enumerate() {
+            if c.scatter != NONE || c.diagonal < WIDTH {
+                continue;
+            }
+            let rows = &pattern.rows[c.start..c.end];
+            // U is ordered by pivot, not by level. Stop at the first
+            // unresolved pivot even if a later one is already available.
+            let end = rows[..c.diagonal]
+                .iter()
+                .take_while(|&&j| position[j].0 < previous.len())
+                .count();
+            if end < WIDTH
+                || changed.is_some_and(|flags| {
+                    !flags[c.original] && !lower_changed(&rows[..end], previous, position)
+                })
+            {
+                continue;
+            }
+            self.values.resize(panel.values.len(), 0.);
+            let x = &mut self.values[c.start..c.end];
+            pattern.load(p, input, x);
+            Self::apply(&mut self.slots, x, rows, 0..end, previous, position);
+            self.prefix[p] = end;
+        }
+    }
+
+    fn apply(
+        slots: &mut Vec<usize>,
+        x: &mut [f64],
+        rows: &[usize],
+        pivots: std::ops::Range<usize>,
+        previous: &[Vec<Panel>],
+        position: &[(usize, usize)],
+    ) {
+        if pivots.is_empty() {
+            return;
+        }
+        // Every predecessor's L rows are present, so stale slots are harmless.
+        slots.resize(position.len(), 0);
+        for (slot, &row) in rows.iter().enumerate() {
+            slots[row] = slot;
+        }
+        let predecessor = |j: usize| {
+            let (l, i) = position[j];
+            let panel = &previous[l][i / WIDTH];
+            let c = &panel.pattern.cols[i % WIDTH];
+            let lower = c.start + c.diagonal + 1..c.end;
+            (
+                &panel.pattern.rows[lower.clone()],
+                &panel.values[lower],
+                c.chain,
+            )
+        };
+        let mut i = pivots.start;
+        while i < pivots.end {
+            let j = rows[i];
+            // The sorted U endpoints certify four consecutive pivots.
+            // Their L chain certifies the triangle and every shared row
+            // below it. Only independent rows can change execution order.
+            if i + 4 <= pivots.end && rows[i + 3] == j + 3 {
+                let (tail, d, chain) = predecessor(j + 3);
+                if chain >= 4 {
+                    let a = predecessor(j).1;
+                    let b = predecessor(j + 1).1;
+                    let c = predecessor(j + 2).1;
+                    let (u, dst) = x[i..].split_first_chunk_mut::<4>().unwrap();
+                    tile::lower::<false>(u, a, b, c);
+                    let cols = [&a[3..], &b[2..], &c[1..], d];
+                    // A subset of equal length is the whole suffix.
+                    if tail.len() == dst.len() {
+                        tile::update(dst, cols, *u);
+                    } else {
+                        let [a, b, c, d] = cols.map(|col| &col[..tail.len()]);
+                        let [u, v, w, z] = *u;
+                        for (r, &row) in tail.iter().enumerate() {
+                            let y = &mut x[slots[row]];
+                            *y -= a[r] * u;
+                            *y -= b[r] * v;
+                            *y -= c[r] * w;
+                            *y -= d[r] * z;
+                        }
+                    }
+                    i += 4;
+                    continue;
+                }
+            }
+            let (tail, mult, _) = predecessor(j);
+            let u = x[i];
+            if tail.len() == x.len() - i - 1 {
+                for (y, &m) in x[i + 1..].iter_mut().zip(mult) {
+                    *y -= m * u;
+                }
+            } else {
+                for (&row, &m) in tail.iter().zip(mult) {
+                    x[slots[row]] -= m * u;
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+fn lower_changed(upper: &[usize], previous: &[Vec<Panel>], position: &[(usize, usize)]) -> bool {
+    upper.iter().any(|&j| {
+        let (l, i) = position[j];
+        previous[l][i / WIDTH].lower_changed(i % WIDTH)
+    })
 }
 
 impl Panel {
@@ -270,7 +422,7 @@ impl Panel {
         position: &[(usize, usize)],
         input: &[f64],
         dirty: bool,
-        slots: Option<&mut Vec<usize>>,
+        slots: Option<&mut Scatter>,
     ) -> bool {
         let c = &self.pattern.cols[p];
         let state = &mut self.state[p];
@@ -286,51 +438,70 @@ impl Panel {
             return dirty;
         }
         let rows = &self.pattern.rows[c.start..c.end];
-        if !dirty
-            && rows[..c.diagonal].iter().all(|&j| {
-                let (l, i) = position[j];
-                !previous[l][i / WIDTH].state[i % WIDTH].changed
-            })
-        {
+        if !dirty && !lower_changed(&rows[..c.diagonal], previous, position) {
             state.changed = false;
             return false;
         }
         let x = &mut self.values[c.start..c.end];
         let unchanged =
             PARTIAL.then(|| lower_matches(&x[c.diagonal + 1..], &mut self.lower_scratch));
-        for (v, &s) in x.iter_mut().zip(&self.pattern.sources[c.start..c.end]) {
-            *v = input[s];
+        let upper_max = if let Some(work) = slots.filter(|_| c.scatter == NONE && c.diagonal >= 8) {
+            let start = work.prefix.get(p).copied().unwrap_or(0);
+            if start == 0 {
+                self.pattern.load(p, input, x);
+            } else {
+                x.copy_from_slice(&work.values[c.start..c.end]);
+            }
+            Scatter::apply(
+                &mut work.slots,
+                x,
+                rows,
+                start..c.diagonal,
+                previous,
+                position,
+            );
+            super::max_abs(0., x[..c.diagonal].iter().copied())
+        } else {
+            self.pattern.load(p, input, x);
+            Self::scalar_updates(&self.pattern, p, x, previous, position)
+        };
+        if !upper_max.is_finite() {
+            state.ratio = 0.;
+            return true;
         }
-        // An uncached, wide column can have many gapped predecessors.
-        // Index its rows once instead of searching each gap. Every L row
-        // we read is in this column, so stale slots need no clearing.
-        let row_map = slots
-            .filter(|_| c.scatter == NONE && c.diagonal >= 8)
-            .map(|map| {
-                map.resize(position.len(), 0);
-                for (slot, &row) in rows.iter().enumerate() {
-                    map[row] = slot;
-                }
-                map.as_slice()
-            });
+        state.upper_max = upper_max;
+        state.pivot_abs = x[c.diagonal].abs();
+        state.ratio = super::normalize_lower(x[c.diagonal], &mut x[c.diagonal + 1..]);
+        state.changed = unchanged.is_some_and(|same| !same(&x[c.diagonal + 1..]));
+        true
+    }
+
+    fn scalar_updates(
+        pattern: &PanelPattern,
+        p: usize,
+        x: &mut [f64],
+        previous: &[Vec<Panel>],
+        position: &[(usize, usize)],
+    ) -> f64 {
+        let c = &pattern.cols[p];
+        let rows = &pattern.rows[c.start..c.end];
         let mut offset = c.scatter;
         let mut upper_max = 0_f64;
         for d in 0..c.diagonal {
             // Earlier predecessors have finished updating this U slot.
             let u = x[d];
             if !u.is_finite() {
-                state.ratio = 0.;
-                return true;
+                return u;
             }
             upper_max = upper_max.max(u.abs());
             if offset != NONE {
                 let &[distance, index, start, len] =
-                    self.pattern.scatter[offset..].first_chunk().unwrap();
+                    pattern.scatter[offset..].first_chunk().unwrap();
                 let panel = &previous[previous.len() - distance as usize][index as usize];
                 let start = start as usize;
                 let mult = &panel.values[start..start + len as usize];
                 offset += 4;
-                let slots = &self.pattern.scatter[offset..offset + len as usize];
+                let slots = &pattern.scatter[offset..offset + len as usize];
                 offset += len as usize;
                 // Slots increase strictly within a predecessor, so the two
                 // endpoints certify a dense run. Skip this check on short
@@ -353,13 +524,6 @@ impl Panel {
                 let pred = panel.column(i % WIDTH);
                 let lower = pred.diagonal + 1;
                 let mut next = d + 1;
-                if let Some(map) = row_map.filter(|_| pred.rows.len() - lower != rows.len() - next)
-                {
-                    for (row, m) in pred.lower() {
-                        x[map[row]] -= m * u;
-                    }
-                    continue;
-                }
                 // The sorted lower rows are a subset of rows[d+1..].
                 // Once the remaining lengths agree, the entire suffix
                 // is contiguous. Search only across actual gaps.
@@ -380,11 +544,7 @@ impl Panel {
                 }
             }
         }
-        state.upper_max = upper_max;
-        state.pivot_abs = x[c.diagonal].abs();
-        state.ratio = super::normalize_lower(x[c.diagonal], &mut x[c.diagonal + 1..]);
-        state.changed = unchanged.is_some_and(|same| !same(&x[c.diagonal + 1..]));
-        true
+        upper_max
     }
 
     pub fn rank_warning(&self, limit: f64) -> bool {
@@ -403,7 +563,7 @@ impl Panel {
         input: &[f64],
         changed: Option<&[bool]>,
         root: &std::ops::Range<usize>,
-        mut slots: Option<&mut Vec<usize>>,
+        mut slots: Option<&mut Scatter>,
     ) {
         self.updated = 0;
         self.root_updated = 0;
@@ -433,7 +593,7 @@ mod tests {
     #[test]
     fn flat_plan_declines_oversized_storage_and_indices() {
         let mut pattern = PanelPattern::default();
-        pattern.push(&[0], 0, 0, &[0], None);
+        pattern.push(&[0], 0, 0, &[0], None, 1);
         let mut levels = [vec![pattern]];
         let position = [(0, 0)];
         assert!(FlatSolvePlan::new(&position, &levels, 1).is_some());

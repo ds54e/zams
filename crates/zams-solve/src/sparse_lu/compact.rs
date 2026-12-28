@@ -1,6 +1,6 @@
 //! Serial HELIX schedule for factors with 16- or 32-bit slot offsets.
 //! Flatten the symbolic panels once, preserving pivot order.
-mod tile;
+pub(super) mod tile;
 
 use super::panel::{Column, ColumnPattern};
 use std::ops::Range;
