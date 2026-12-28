@@ -411,10 +411,14 @@ fn dc_linear_solve(
     if rhs.len() != a.dim() || !crate::linear::all_finite(rhs) {
         return None;
     }
-    Factorization::with_workers(a, backend, workers)
-        .ok()?
-        .solve(a, rhs)
-        .ok()
+    let mut factor = Factorization::with_workers(a, backend, workers).ok()?;
+    #[cfg(test)]
+    DC_SOLVE.with_borrow(|scope| {
+        if let Some(probe) = scope.as_ref().and_then(|s| s.linear_probe.as_ref()) {
+            probe.get_or_init(|| (workers, factor.metrics.factor_nnz));
+        }
+    });
+    factor.solve(a, rhs).ok()
 }
 
 pub(super) const LANES: usize = 20;
@@ -462,6 +466,8 @@ struct DcSolve {
     matrix: *const Matrix,
     workers: usize,
     trial: Option<GminTrial>,
+    #[cfg(test)]
+    linear_probe: Option<Arc<std::sync::OnceLock<(usize, usize)>>>,
 }
 
 struct GminTrial {
@@ -684,6 +690,14 @@ impl Watchdog {
 const LARGE_DC_ROWS: usize = 4096;
 const COLD_WINDOW: usize = 16;
 const COLD_STALL: &str = "cold DC Newton stalled";
+
+// Preserve evidence from either side of the SCC retry before annotating errors.
+#[derive(Default)]
+struct DirectFailures {
+    stalled: bool,
+    fatal: bool,
+    retry_access: bool,
+}
 
 // Keep progress with the trust radius, local to one Newton invocation.
 #[derive(Clone, Copy, Debug, Default)]
@@ -2009,12 +2023,19 @@ impl Circuit {
         result.inspect(|_| self.clear_dc_failure())
     }
 
+    fn large_dc_recovery(&self) -> bool {
+        self.core.init.len() >= LARGE_DC_ROWS
+            || self.core.layouts.len().max(self.core.recipes.len()) >= 256
+    }
+
     // The first Gmin search after a cold stall can borrow the direct LU.
+    // Equal budgets at 1T alone must not qualify a small circuit.
     // Its clone is private to this attempt. Move the factor exclusively,
     // leaving counters in each workspace. Stage entry still checks every
     // coefficient and certifies the fresh pivot choices.
     fn transfer_dc_lu(&self, target: &Self, plan: &Backend) -> bool {
-        if self.sparse_lu_mode != crate::SparseLuMode::CrossStageRefactor
+        if !self.large_dc_recovery()
+            || self.sparse_lu_mode != crate::SparseLuMode::CrossStageRefactor
             || self.ordering_policy != crate::OrderingPolicy::AmdDefault
             || !Arc::ptr_eq(&self.core, &target.core)
         {
@@ -2132,14 +2153,7 @@ impl Circuit {
         {
             direct_terms.watchdog = Watchdog::ColdDirect;
         }
-        let mut retry_access = false;
-        let mut retry_direct = false;
-        let mut direct_newton = |x: &[f64], terms: DcTerms| {
-            let result = search.direct_newton(x, terms, &mut retry_access);
-            retry_direct |=
-                matches!(&result, Err(AmsError::ProtocolViolation(s)) if s == COLD_STALL);
-            result
-        };
+        let mut failures = DirectFailures::default();
         // On a reducible MNA pattern settle upstream SCCs before downstream loads.
         let mut seed = None;
         let mut direct_failure = None;
@@ -2154,13 +2168,13 @@ impl Circuit {
             if fragmented
                 || (guess.len() >= 64 && blocks.iter().any(|b| b.len() >= guess.len() / 2))
             {
-                let direct = direct_newton(guess, direct_terms);
+                let direct = search.direct_newton(guess, direct_terms, &mut failures);
                 if direct.is_ok() {
                     check_reference(&direct)?;
                     return direct;
                 }
                 self.native_restore(history)?;
-                if direct.as_ref().is_err_and(is_fatal_osdi_error) {
+                if failures.fatal {
                     return direct;
                 }
                 direct_failure = direct.err();
@@ -2186,13 +2200,15 @@ impl Circuit {
         // The block seed remains untouched until the final SCC polish. Replay
         // it only if it was the input to the first full-system attempt.
         let seeded = seed.is_some();
-        let replay_block_seed = seeded && direct_failure.is_none();
+        let direct_before_scc = direct_failure.is_some();
         let direct = match (seed, direct_failure) {
             (None, Some(failure)) => Err(failure),
-            (Some(x), Some(_)) => direct_newton(x, search.terms),
-            (seed, None) => direct_newton(seed.unwrap_or(guess), direct_terms),
+            (Some(x), Some(_)) => search.direct_newton(x, search.terms, &mut failures),
+            (seed, None) => {
+                search.direct_newton(seed.unwrap_or(guess), direct_terms, &mut failures)
+            }
         };
-        if direct.as_ref().is_err_and(is_fatal_osdi_error) {
+        if failures.fatal {
             self.native_restore(history)?;
             return direct;
         }
@@ -2201,7 +2217,7 @@ impl Circuit {
             return direct;
         };
         self.native_restore(history)?;
-        if retry_access {
+        if failures.retry_access {
             if let Some(root) = search.diode_access(seed.unwrap_or(guess))? {
                 return Ok(root);
             }
@@ -2317,8 +2333,9 @@ impl Circuit {
                             }
                             worker.set_osdi_workers(inner_workers);
                             let index = next + offset;
-                            let borrowed =
-                                retry_direct && index == 0 && self.transfer_dc_lu(&worker, &plan);
+                            let borrowed = failures.stalled
+                                && index == 0
+                                && self.transfer_dc_lu(&worker, &plan);
                             let result = run(&worker, index, &stops[offset], start, terms);
                             if borrowed {
                                 worker.transfer_dc_lu(self, &plan);
@@ -2404,13 +2421,17 @@ impl Circuit {
                     // A plateau can end just beyond the observation window.
                     // If full Gmin misses, replay from the original seed and
                     // native history with the ordinary ITL1 before other lanes.
-                    if retry_direct && index == 0 && !series_gmin {
-                        let initial = if replay_block_seed {
-                            &scratch.block.x
+                    if failures.stalled && index == 0 && !series_gmin {
+                        let last = if seeded {
+                            scratch.block.x.as_slice()
                         } else {
                             guess
                         };
-                        if let Some(root) = search.replay_direct(initial, &mut cause)? {
+                        let initial = if direct_before_scc { guess } else { last };
+                        let failed_access = failures.retry_access.then_some(last);
+                        if let Some(root) =
+                            search.replay_direct(initial, &mut cause, failed_access)?
+                        {
                             return Ok(root);
                         }
                     }
@@ -2549,6 +2570,8 @@ struct DcSearch<'a> {
     history: Option<NativeImage>,
     stop: &'a AtomicBool,
     workers: usize,
+    #[cfg(test)]
+    linear_probe: Option<Arc<std::sync::OnceLock<(usize, usize)>>>,
     steps: DcSteps,
     reached: Option<f64>,
     bordered_pivots: usize,
@@ -2699,6 +2722,8 @@ impl<'a> DcSearch<'a> {
             history,
             stop,
             workers,
+            #[cfg(test)]
+            linear_probe: None,
             steps: DcSteps::default(),
             reached: None,
             bordered_pivots: 0,
@@ -2709,11 +2734,14 @@ impl<'a> DcSearch<'a> {
     // order. This also keeps the first Gmin clone eligible for the direct LU.
     fn recovery_workers(&self) -> (usize, usize) {
         let core = &self.circuit.core;
-        let devices = core.layouts.len().max(core.recipes.len());
-        if core.init.len() >= LARGE_DC_ROWS || devices > 255 {
+        if self.circuit.large_dc_recovery() {
             (1, self.workers)
         } else {
-            let lanes = if devices == 0 { LANES } else { 4 };
+            let lanes = if core.layouts.is_empty() && core.recipes.is_empty() {
+                LANES
+            } else {
+                4
+            };
             (self.workers.min(lanes), 1)
         }
     }
@@ -2928,6 +2956,8 @@ impl<'a> DcSearch<'a> {
             matrix: std::ptr::from_ref(&self.circuit.workspace.lock().unwrap().matrix),
             workers: self.workers,
             trial,
+            #[cfg(test)]
+            linear_probe: self.linear_probe.clone(),
         })))
     }
 
@@ -2988,7 +3018,7 @@ impl<'a> DcSearch<'a> {
         &self,
         seed: &[f64],
         terms: DcTerms,
-        retry_access: &mut bool,
+        failures: &mut DirectFailures,
     ) -> Result<Vec<f64>> {
         let c = self.circuit;
         let mut result = if c.doctor.is_some() {
@@ -3002,25 +3032,34 @@ impl<'a> DcSearch<'a> {
         };
         if let Err(cause) = &mut result {
             // Inspect the failed tangent before an SCC or access retry replaces it.
-            *retry_access |= !c.traits().osdi && c.needs_diode_access(cause);
+            failures.stalled |= matches!(cause, AmsError::ProtocolViolation(s) if s == COLD_STALL);
+            failures.fatal = is_fatal_osdi_error(cause);
+            failures.retry_access |= !c.traits().osdi && c.needs_diode_access(cause);
             c.describe_dc_tangent(cause);
         }
         result
     }
 
-    fn replay_direct(&self, seed: &[f64], cause: &mut AmsError) -> Result<Option<Vec<f64>>> {
+    fn replay_direct(
+        &self,
+        seed: &[f64],
+        cause: &mut AmsError,
+        failed_access: Option<&[f64]>,
+    ) -> Result<Option<Vec<f64>>> {
         self.resume()?;
-        let mut retry_access = false;
-        match self.direct_newton(seed, self.terms, &mut retry_access) {
+        let mut failures = DirectFailures::default();
+        match self.direct_newton(seed, self.terms, &mut failures) {
             Ok(root) => Ok(Some(root)),
             Err(e) => {
                 // Roll back before another lane can capture the replay's limiter state.
                 self.circuit.native_restore(&self.history)?;
-                if is_fatal_osdi_error(&e) {
+                if failures.fatal {
                     return Err(e);
                 }
                 *cause = e;
-                if retry_access {
+                if failures.retry_access
+                    && !failed_access.is_some_and(|x| crate::sparse_lu::same_stamp(x, seed))
+                {
                     self.diode_access(seed)
                 } else {
                     Ok(None)
