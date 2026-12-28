@@ -671,10 +671,15 @@ impl PartialOrd<TrustRegion> for f64 {
 
 impl TrustRegion {
     fn stalled(&mut self, residual: f64, excursion: f64) -> bool {
-        // Every ordinary line search already decreases the physical norm.
-        // Give even a slow contraction of the undamped correction a fresh
-        // window. Measure the residual drop cumulatively across that window.
-        if self.stale == 0 || excursion < self.excursion || residual < 0.999 * self.residual {
+        // A fixed leakage target S gives corrections S, S - radius, ...
+        // Compare both drops to the start of the window. Near the trust
+        // radius keep giving even a small contraction a fresh window.
+        let progress = if excursion > 10. * self.radius {
+            excursion < 0.95 * self.excursion || residual < 0.99 * self.residual
+        } else {
+            excursion < self.excursion || residual < 0.999 * self.residual
+        };
+        if self.stale == 0 || progress {
             self.residual = residual;
             self.excursion = excursion;
             self.stale = 0;
@@ -1116,11 +1121,13 @@ impl Circuit {
         if let Some(pool) = arenas {
             pool.restore(&history)?;
         }
-        region.radius = result?;
+        let next_radius = result?;
         if matches!(terms.watchdog, Watchdog::ColdDirect) {
-            // Count only constrained steps, including limiter holds at a
-            // balanced seed. Never cut short unlimited Newton corrections.
-            if alpha == 1. && !native_limited && !w.limited {
+            // Count limiter holds even at a balanced seed. The expanding
+            // radius for high-voltage laws can still reach a distant root.
+            if (alpha == 1. && !native_limited && !w.limited)
+                || (!self.traits().osdi && next_radius > radius)
+            {
                 region.stale = 0;
             } else {
                 let residual = accepted.unwrap_or_else(|| norm(&w.newton_scratch.flow.r));
@@ -1129,6 +1136,7 @@ impl Circuit {
                 }
             }
         }
+        region.radius = next_radius;
         Ok(region)
     }
 
@@ -2068,25 +2076,24 @@ impl Circuit {
                 return direct;
             }
         }
-        // On a reducible MNA pattern settle upstream SCCs before downstream loads.
-        // A failed local tangent can still be recovered by the full-system paths.
+        // Only the first full-system attempt may hand off early to Gmin.
+        // SCC retries, standalone Newton and continuation keep their budgets.
+        let mut direct_terms = search.terms;
+        if guess.len() >= LARGE_DC_ROWS
+            && terms.cold_init
+            && terms.clean()
+            && !terms.can_cutback
+            && matches!(terms.pass, DcPass::Standard)
+            && matches!(terms.watchdog, Watchdog::Standard)
+            && self.core.itl1 > COLD_WINDOW
+            && self.traits().nonlinear()
+            && !self.core.gmin_nodes.is_empty()
+        {
+            direct_terms.watchdog = Watchdog::ColdDirect;
+        }
         let mut retry_access = false;
-        let mut direct_newton = |x: &[f64]| {
-            // Only this outer attempt can fall through to the Gmin portfolio.
-            // Keep standalone Newton, clamps and continuation at full budget.
-            let mut terms = terms;
-            if x.len() >= LARGE_DC_ROWS
-                && terms.cold_init
-                && terms.clean()
-                && !terms.can_cutback
-                && matches!(terms.pass, DcPass::Standard)
-                && matches!(terms.watchdog, Watchdog::Standard)
-                && self.core.itl1 > COLD_WINDOW
-                && self.traits().nonlinear()
-                && !self.core.gmin_nodes.is_empty()
-            {
-                terms.watchdog = Watchdog::ColdDirect;
-            }
+        let mut retry_direct = false;
+        let mut direct_newton = |x: &[f64], terms: DcTerms| {
             let mut result = if self.doctor.is_some() {
                 self.dc_newton_traced(t, x, backend, terms, stop)
                     .map_err(|(failure, iterate)| {
@@ -2098,11 +2105,13 @@ impl Circuit {
             };
             if let Err(cause) = &mut result {
                 // Preserve evidence from either side of the SCC retry.
+                retry_direct |= matches!(cause, AmsError::ProtocolViolation(s) if s == COLD_STALL);
                 retry_access |= !self.traits().osdi && self.needs_diode_access(cause);
                 self.describe_dc_tangent(cause);
             }
             result
         };
+        // On a reducible MNA pattern settle upstream SCCs before downstream loads.
         let mut seed = None;
         let mut direct_failure = None;
         let mut deferred_cold_scc = false;
@@ -2116,7 +2125,7 @@ impl Circuit {
             if fragmented
                 || (guess.len() >= 64 && blocks.iter().any(|b| b.len() >= guess.len() / 2))
             {
-                let direct = direct_newton(guess);
+                let direct = direct_newton(guess, direct_terms);
                 if direct.is_ok() {
                     check_reference(&direct)?;
                     return direct;
@@ -2145,9 +2154,14 @@ impl Circuit {
                 self.native_restore(history)?;
             }
         }
+        // The block seed remains untouched until the final SCC polish. Replay
+        // it only if it was the input to the first full-system attempt.
+        let seeded = seed.is_some();
+        let replay_block_seed = seeded && direct_failure.is_none();
         let direct = match (seed, direct_failure) {
             (None, Some(failure)) => Err(failure),
-            (seed, _) => direct_newton(seed.unwrap_or(guess)),
+            (Some(x), Some(_)) => direct_newton(x, search.terms),
+            (seed, None) => direct_newton(seed.unwrap_or(guess), direct_terms),
         };
         if direct.as_ref().is_err_and(is_fatal_osdi_error) {
             self.native_restore(history)?;
@@ -2157,14 +2171,12 @@ impl Circuit {
         let Err(mut cause) = direct else {
             return direct;
         };
-        let retry_direct = matches!(&cause, AmsError::ProtocolViolation(s) if s == COLD_STALL);
         self.native_restore(history)?;
         if retry_access {
             if let Some(root) = search.diode_access(seed.unwrap_or(guess))? {
                 return Ok(root);
             }
         }
-        let seeded = seed.is_some();
         if !self.traits().nonlinear() {
             return Err(self.diagnose_dc_failure(t, terms, cause));
         }
@@ -2374,10 +2386,13 @@ impl Circuit {
                     // If full Gmin misses, replay from the original seed and
                     // native history with the ordinary ITL1 before other lanes.
                     if retry_direct && index == 0 && !series_gmin {
-                        let initial = if seeded { &scratch.block.x } else { guess };
-                        match self.record_stage("newton", || search.newton(initial, search.terms)) {
-                            Err(e) if !is_fatal_osdi_error(&e) => (),
-                            result => return result,
+                        let initial = if replay_block_seed {
+                            &scratch.block.x
+                        } else {
+                            guess
+                        };
+                        if let Some(root) = search.replay_direct(initial, &mut cause)? {
+                            return Ok(root);
                         }
                     }
                 }
@@ -2922,6 +2937,23 @@ impl<'a> DcSearch<'a> {
             self.with_gmin_trials(x, terms, solve)
         } else {
             solve()
+        }
+    }
+
+    fn replay_direct(&self, seed: &[f64], cause: &mut AmsError) -> Result<Option<Vec<f64>>> {
+        let c = self.circuit;
+        // newton resumes the entry history. Roll back a miss before
+        // another lane can capture the replay's limiter state.
+        match c.record_stage("newton", || self.newton(seed, self.terms)) {
+            Ok(root) => Ok(Some(root)),
+            Err(e) => {
+                c.native_restore(&self.history)?;
+                if is_fatal_osdi_error(&e) {
+                    return Err(e);
+                }
+                *cause = e;
+                Ok(None)
+            }
         }
     }
 

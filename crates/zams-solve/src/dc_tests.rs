@@ -802,7 +802,18 @@ fn high_voltage_current_laws_grow_the_dc_trust_radius() -> Result<()> {
     };
     check(|v| ((v - 400.) / 0.1, 10.), 4000. / 10.1)?;
     check(|_| (-25.5, 0.), 255.)?;
-    check(|_| (1000., 0.), -10000.)
+    check(|_| (1000., 0.), -10000.)?;
+
+    // Doubling the radius takes over 16 steps to move even 1% of the way.
+    let c = one_port(|v| (v - 1e9, 1.))?;
+    let terms = DcTerms {
+        cold_init: true,
+        watchdog: Watchdog::ColdDirect,
+        ..DcTerms::CLEAN
+    };
+    let x = search(&c, &AtomicBool::new(false)).newton(&[0.], terms)?;
+    assert_eq!(x, [1e9]);
+    Ok(())
 }
 
 #[test]
@@ -1119,6 +1130,15 @@ fn cold_native_sweep_recovers_in_place_and_removes_the_shunt() -> Result<()> {
 
 #[test]
 fn cold_osdi_cutoff_hands_a_stalled_direct_solve_to_gmin() -> Result<()> {
+    cold_osdi_cutoff(false)
+}
+
+#[test]
+fn cold_osdi_fixed_leakage_hands_a_clamped_crawl_to_gmin() -> Result<()> {
+    cold_osdi_cutoff(true)
+}
+
+fn cold_osdi_cutoff(fixed_leakage: bool) -> Result<()> {
     let path = std::path::Path::new("offmos");
     let mut cache = DeckModelCache::default();
     cache.register_library(path, &CircuitBuilder::mock_osdi_library("offmos")?);
@@ -1127,9 +1147,14 @@ fn cold_osdi_cutoff_hands_a_stalled_direct_solve_to_gmin() -> Result<()> {
     cache.attach_registered(&mut b, path)?;
     // At cutoff the drain sees only leakage. Its huge voltage correction
     // throttles the whole step, including the gate drive needed for turn-on.
-    for _ in 0..256 {
+    for i in 0..256 {
         let gate = b.private_node();
-        let drain = b.private_node();
+        // RSHUNT applies to named nodes only.
+        let drain = if fixed_leakage {
+            b.node(&format!("drain{i}"))
+        } else {
+            b.private_node()
+        };
         b.current(GROUND, gate, Source::Dc(10e-6));
         b.resistor(gate, GROUND, 10e6);
         b.mos1(Mos1::level1(
@@ -1137,7 +1162,9 @@ fn cold_osdi_cutoff_hands_a_stalled_direct_solve_to_gmin() -> Result<()> {
             [gate, gate, GROUND, GROUND],
         ));
         b.current(GROUND, drain, Source::Dc(110e-6));
-        b.vccs(drain, GROUND, gate, GROUND, 1e-6);
+        if !fixed_leakage {
+            b.vccs(drain, GROUND, gate, GROUND, 1e-6);
+        }
         let mut tap = gate;
         for _ in 0..14 {
             let next = b.private_node();
@@ -1159,6 +1186,17 @@ fn cold_osdi_cutoff_hands_a_stalled_direct_solve_to_gmin() -> Result<()> {
     let direct = c.dc_newton(0., &seed, &Backend::Sparse, cold, &stop);
     assert_eq!(direct.unwrap_err(), error("Newton iteration limit"));
     assert_eq!(c.dc_stats().iterations, c.core.itl1);
+    if fixed_leakage {
+        // Off-state conductance plus RSHUNT gives a fixed drain target.
+        // The last undamped correction is still S - (ITL1 - 1) volts.
+        let target = 110e-6 / (1e-10 + 1e-12);
+        let drain = c.node("drain0").unwrap();
+        let last = c.workspace.lock().unwrap().rhs[drain.0];
+        assert!(
+            (last - (target - (c.core.itl1 - 1) as f64)).abs() < 1e-8,
+            "{last}"
+        );
+    }
 
     let mut reference = c.worker_clone()?;
     reference.sparse_lu_mode = crate::SparseLuMode::FullFactorPerStage;
@@ -1247,13 +1285,141 @@ fn cold_direct_retries_the_full_budget_after_a_singular_gmin_anchor() -> Result<
 }
 
 #[test]
+fn cold_direct_replay_restores_limiter_history_and_reports_the_full_failure() -> Result<()> {
+    let path = std::path::Path::new("limiter");
+    let mut cache = DeckModelCache::default();
+    cache.register_library(path, &CircuitBuilder::mock_osdi_library("limiter")?);
+    let mut b = CircuitBuilder::new();
+    cache.attach_registered(&mut b, path)?;
+    b.itl1 = Some(20);
+    let p = b.node("p");
+    b.add_osdi_instance("limiter", &[], &[], &[], &[p, GROUND], 27.)?;
+    let drain = b.node("drain");
+    b.device(Box::new(Polynomial {
+        node: [drain],
+        law: |v| (1e-10 * v - 1e-4, 1e-10),
+    }));
+    let c = b.build()?;
+    let stop = AtomicBool::new(false);
+    let cold = DcTerms {
+        cold_init: true,
+        ..DcTerms::CLEAN
+    };
+    // At this kink the limiter rejects any incoming state except -0.
+    // The first limited stamp and the clamped steps advance that state.
+    let seed = [-1. / 256., 0.];
+    for workers in [1, 4] {
+        let c = c.worker_clone()?;
+        c.set_osdi_workers(workers);
+        c.dc_residual(0., &[-0., 0.])?;
+        let search = DcSearch::new(&c, 0., &Backend::Sparse, cold, &stop);
+        let entry = &search.history.as_ref().unwrap()[0].1;
+        assert_eq!(entry.state_values()[0].to_bits(), (-0.0_f64).to_bits());
+        let direct = DcTerms {
+            watchdog: Watchdog::ColdDirect,
+            ..cold
+        };
+        let mut cause = search.newton(&seed, direct).unwrap_err();
+        assert_eq!(cause, error(COLD_STALL));
+        assert_ne!(c.native_snapshot().unwrap()[0].1.state_values()[0], 0.);
+        assert!(search.replay_direct(&seed, &mut cause)?.is_none());
+        assert_eq!(cause, error("Newton iteration limit"));
+        assert_eq!(c.dc_stats().iterations, 16 + c.core.itl1);
+        let after = c.native_snapshot().unwrap();
+        assert_eq!(after[0].1.epoch(), entry.epoch());
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(after[0].1.state_values()), bits(entry.state_values()));
+        assert_eq!(bits(after[0].1.prev_solve()), bits(entry.prev_solve()));
+    }
+    Ok(())
+}
+
+#[test]
+fn cold_direct_replays_the_first_seed_once_after_both_gmin_anchors() -> Result<()> {
+    for dominant in [false, true] {
+        let mut b = probe_builder()?;
+        b.itl1 = Some(20);
+        let p = b.node("p");
+        // SCC accepts the sub-pA residual. Full Newton still sees a huge
+        // voltage correction, both before and after the probe settles.
+        b.device(Box::new(Polynomial {
+            node: [p],
+            law: |v| (1e-18 * v - 5e-13, 1e-18),
+        }));
+        let probe = b.node("probe");
+        b.add_osdi_instance(
+            "control_probe",
+            &[],
+            &[],
+            &[("size".into(), 1.)],
+            &[probe, GROUND],
+            27.,
+        )?;
+        b.current(GROUND, probe, Source::Dc(0.25e-3));
+        let anchor = b.node("anchor");
+        b.vccs(anchor, GROUND, anchor, GROUND, -1e-3);
+        // Long runs enable endpoint shunts. A dominant block puts the
+        // original guess before the SCC seed in the direct attempt order.
+        let mut tail = GROUND;
+        for i in 3..4096 {
+            if !dominant && i % 1500 == 0 {
+                tail = GROUND;
+            }
+            let next = b.private_node();
+            b.resistor(tail, next, 10.);
+            tail = next;
+        }
+        let c = b.build()?;
+        let run = |workers| -> Result<_> {
+            let mut c = c.worker_clone()?;
+            c.set_osdi_workers(workers);
+            c.enable_convergence_trace();
+            c.workspace.lock().unwrap().newton_scratch.dc_trace = Some(Vec::new());
+            let x = c.dc(0., &Backend::Sparse)?;
+            assert!(c.use_series_gmin());
+            let attempts = c.convergence_trace().attempts;
+            let stages: Vec<_> = attempts
+                .iter()
+                .filter(|a| a.stage == "newton" || a.lane == Some(0))
+                .map(|a| (a.stage, a.iterations))
+                .collect();
+            let mut expected = vec![("newton", 16)];
+            if dominant {
+                expected.push(("newton", 20));
+            }
+            expected.extend([("gmin", 0), ("gmin", 0), ("newton", 20)]);
+            assert_eq!(stages, expected);
+            let mut w = c.workspace.lock().unwrap();
+            let trace = w.newton_scratch.dc_trace.take().unwrap();
+            drop(w);
+            let replay = 16 + usize::from(dominant) * 20;
+            assert!(trace[0] == trace[replay]);
+            assert_eq!(f64::from_bits(trace[0][probe.0]) == 0., dominant);
+            if dominant {
+                assert_ne!(trace[16][probe.0], trace[0][probe.0]);
+            }
+            assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+            Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn cold_direct_keeps_contracting_steps_and_cumulative_residual_progress() {
     let mut correction = Watchdog::ColdDirect.radius().unwrap();
     let mut residual = correction;
+    let mut large = correction;
+    let mut steady = correction;
     for i in 0..100 {
         let v = 1. - i as f64 * 1e-4;
         assert!(!correction.stalled(1., v));
         assert!(!residual.stalled(v, 1.));
+        // Even while far outside the radius, either cumulative drop
+        // suffices. Neither step alone reaches the window threshold.
+        assert!(!large.stalled(1., 1e6 * 0.996_f64.powi(i)));
+        assert!(!steady.stalled(0.999_f64.powi(i), 1e6 - i as f64));
     }
 }
 
