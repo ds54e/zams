@@ -479,6 +479,11 @@ fn encode_circuit(circuit: &Circuit, time: f64, w: &mut Encoder) -> Result<()> {
     for (i, (a, b, source)) in core.sources.iter().enumerate() {
         w.nodes(&[*a, *b]);
         source_prefix(source, time, w, &fingerprint, i)?;
+        // At a PWL knot the accepted derivative already uses the outgoing
+        // slope, even though the voltage prefix ends at the knot itself.
+        if !core.prescribed_rates.is_empty() {
+            w.float(source.slope(time));
+        }
     }
     Ok(())
 }
@@ -1519,6 +1524,106 @@ pub fn verify_cold_equivalence(cold: &Simulator, cached: &Simulator) -> Result<(
 mod tests {
     use super::*;
     use crate::{CircuitBuilder, Switch};
+
+    #[test]
+    fn prescribed_rates_do_not_authorize_unidentified_callbacks() -> Result<()> {
+        for expression in [false, true] {
+            let mut b = CircuitBuilder::new();
+            let a = b.node("a");
+            let wave = Source::Pwl(vec![(0., 0.), (1., 1.)]);
+            b.named_voltage("V1", a, GROUND, wave, Default::default())?;
+            b.prescribed_voltage_derivative(a, GROUND, 1).unwrap();
+            if expression {
+                b.prescribed_expression_derivative(
+                    &[(a, GROUND)],
+                    |_, _, d| d[0],
+                    std::iter::empty::<fn(f64, &[f64], &[f64]) -> bool>(),
+                )
+                .unwrap();
+            } else {
+                b.smooth_current(a, GROUND, |t| (t, 1.));
+            }
+            assert!(b.build()?.checkpoint_key(true).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prescribed_charge_rates_restart_and_bind_the_outgoing_slope() -> Result<()> {
+        use crate::{DeviceEval, EvalFlags, EvalPoint, LocalStamp, Method};
+
+        // The behavioral device fingerprints Q before replacing dQ/dt by
+        // an auxiliary input. Its current is measured by the driving source.
+        struct Charge([Node; 3], f64);
+        impl DeviceEval for Charge {
+            fn behavioral_source(&self) -> Option<&str> {
+                Some("C1")
+            }
+            fn checkpoint_fingerprint(&self) -> Option<u64> {
+                Some(self.1.to_bits())
+            }
+            fn nodes(&self) -> &[Node] {
+                &self.0
+            }
+            fn has_nonlinear_resist(&self) -> bool {
+                true
+            }
+            fn has_nonlinear_charge(&self) -> bool {
+                false
+            }
+            fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+                s.f[0] = p.x[2];
+                s.jf[2] = 1.;
+                EvalFlags::default()
+            }
+        }
+        let build = |osdi_workers, cap: f64, tail| {
+            let mut b = CircuitBuilder::new();
+            let a = b.node("a");
+            let o = b.node("o");
+            let wave = Source::Pwl(vec![(0., 0.), (10e-9, 1.), (30e-9, 1.), (40e-9, tail)]);
+            b.named_voltage("V1", a, GROUND, wave, Default::default())?;
+            b.resistor(a, o, 1e3);
+            b.capacitor(o, GROUND, 100e-12);
+            let dv = b.prescribed_voltage_derivative(a, GROUND, 1).unwrap();
+            b.vccs(a, GROUND, dv, GROUND, 100e-12);
+            let dq = b
+                .prescribed_expression_derivative(
+                    &[(a, GROUND)],
+                    move |_, v, d| cap * (1. + 0.5 * v[0]) * d[0],
+                    std::iter::empty::<fn(f64, &[f64], &[f64]) -> bool>(),
+                )
+                .unwrap();
+            b.device(Box::new(Charge([a, GROUND, dq], cap)));
+            let config = Config {
+                osdi_workers,
+                method: Method::SpiceTrap,
+                ..Default::default()
+            };
+            Simulator::new(b.build()?, config, vec![], true)
+        };
+        let run = |workers| -> Result<_> {
+            let mut live = build(workers, 100e-12, 0.)?;
+            live.advance(30e-9)?;
+            let mut image = Vec::new();
+            live.save_analog(&mut image)?;
+            let key =
+                |sim: &Simulator| PrefixCacheKey::compute(sim, 30e-9, &PrefixInputs::default());
+            let mut replay = build(workers, 100e-12, 0.)?;
+            assert_eq!(key(&live)?, key(&replay)?);
+            for mut edit in [build(workers, 101e-12, 0.)?, build(workers, 100e-12, 0.5)?] {
+                assert_ne!(key(&live)?, key(&edit)?);
+                assert!(edit.restart_analog(&image[..]).is_err());
+            }
+            replay.restart_analog(&image[..])?;
+            live.advance(100e-9)?;
+            replay.advance(100e-9)?;
+            verify_cold_equivalence(&live, &replay)?;
+            Ok(live.trajectory_hash)
+        };
+        assert_eq!(run(1)?, run(4)?);
+        Ok(())
+    }
 
     #[test]
     fn pwl_blocks_preserve_exact_cuts_in_either_search_order() -> Result<()> {

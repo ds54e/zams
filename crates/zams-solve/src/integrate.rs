@@ -1298,7 +1298,11 @@ impl HistoryTolerance {
                 let current = flow.min(resolution / h) + rtol * rate;
                 let tol = current.max(storage / h);
                 let tol = if limit_bias {
-                    tol.min(current + (resolution + absolute) / h)
+                    // DD3 differences the full charge, even when the linear
+                    // diagonal is only TT * GMIN. Keep the bias limit above
+                    // the same charge roundoff used by the ringing screen.
+                    let limit = current + (resolution + absolute) / h;
+                    tol.min(limit.max(64. * f64::EPSILON * charge / h))
                 } else {
                     tol
                 };
@@ -3333,8 +3337,10 @@ impl Simulator {
         };
         let current_tol = flow_atol + rtol * rate;
         let tol = current_tol.max(stored_tol / h);
-        let reference = if self.limit_dc_bias() {
+        let reference = if self.limit_dc_bias() && cap.is_some() {
             self.limit_bias_tolerance(row, h, cap, current_tol, tol)
+                .max(64. * f64::EPSILON * charge / h)
+                .min(tol)
         } else {
             tol
         };

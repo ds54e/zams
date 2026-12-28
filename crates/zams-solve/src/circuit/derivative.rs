@@ -2,6 +2,21 @@
 use super::{Circuit, CircuitBuilder, Node, SmoothCurrent, Source, SourceLimit, GROUND};
 use std::{collections::BTreeMap, sync::Arc};
 
+// The waveform data is already bound by the source table. Keep the
+// derivative wiring in stamp order, separate from the executable closures.
+#[derive(Clone, Debug)]
+pub(super) enum PrescribedRate {
+    Voltage {
+        p: Node,
+        n: Node,
+        order: usize,
+    },
+    Expression {
+        device: usize,
+        ports: Box<[(Node, Node)]>,
+    },
+}
+
 impl CircuitBuilder {
     /// A time-only copy of a prescribed waveform has no source Jacobian.
     /// Keep the DAE equations for PAC and transient parameter adjoints, even
@@ -62,6 +77,7 @@ impl CircuitBuilder {
 
     fn stamp_rate(
         &mut self,
+        binding: PrescribedRate,
         rate: impl Fn(f64) -> (f64, Option<f64>) + Send + Sync + 'static,
     ) -> Node {
         // A derivative is zero at DC. At startup and subsequent corners,
@@ -74,6 +90,7 @@ impl CircuitBuilder {
             SourceLimit::IncomingOnset(td) if time >= td => rate(td.next_down()),
             _ => rate(time),
         };
+        self.prescribed_rates.push(binding);
         self.smooth.push(SmoothCurrent(GROUND, row, Arc::new(law)));
         row
     }
@@ -112,7 +129,8 @@ impl CircuitBuilder {
         for (index, _) in path {
             self.register_rate_source(index);
         }
-        Some(self.stamp_rate(move |t| {
+        let binding = PrescribedRate::Voltage { p, n, order };
+        Some(self.stamp_rate(binding, move |t| {
             let mut rate = 0.;
             let mut slope = Some(0.);
             for (sign, wave, curvature) in &terms {
@@ -130,6 +148,8 @@ impl CircuitBuilder {
     /// Supply the time, voltages and their exact rates to a directional
     /// derivative. If any input depends on circuit state, leave the entire
     /// expression to the DAE without registering any partial forcing.
+    /// For disk replay the next behavioral device must read the returned
+    /// row and fingerprint the original expression, including its guards.
     pub fn prescribed_expression_derivative(
         &mut self,
         ports: &[(Node, Node)],
@@ -140,7 +160,11 @@ impl CircuitBuilder {
             return None;
         }
         let inputs = self.guarded_inputs(ports, guards, true)?;
-        Some(self.stamp_rate(move |t| (inputs.eval(t, &evaluate), None)))
+        let binding = PrescribedRate::Expression {
+            device: self.devices.len(),
+            ports: ports.into(),
+        };
+        Some(self.stamp_rate(binding, move |t| (inputs.eval(t, &evaluate), None)))
     }
 
     /// Land on a continuous voltage law's slope changes, including clamps

@@ -72,7 +72,7 @@ pub(crate) use tline::LineHistory;
 pub use tline::{DelayTap, Tline};
 #[path = "circuit/derivative.rs"]
 mod derivative;
-use derivative::RateGuard;
+use derivative::{PrescribedRate, RateGuard};
 #[path = "diagnosis.rs"]
 mod diagnosis;
 use diagnosis::Kvl;
@@ -1405,6 +1405,7 @@ pub struct CircuitBuilder {
     mos1_group: Vec<(usize, Arc<Mos1>)>,
     damping_devices: Vec<usize>,
     smooth: Vec<SmoothCurrent>,
+    prescribed_rates: Vec<PrescribedRate>,
     current_jumps: Vec<f64>,
     periodic_current_jumps: std::collections::BTreeSet<usize>,
     rate_guards: Vec<RateGuard>,
@@ -3986,6 +3987,7 @@ impl CircuitBuilder {
             branches: self.branches,
             traits,
             smooth: self.smooth,
+            prescribed_rates: self.prescribed_rates,
             physical_unknowns,
             private_nodes: self.private_nodes,
             caps: self.caps,
@@ -4260,6 +4262,7 @@ struct Core {
     q: ChargeModel,
     traits: Traits,
     smooth: Vec<SmoothCurrent>,
+    prescribed_rates: Vec<PrescribedRate>,
     groups: Vec<Vec<usize>>,
     ports: Vec<crate::lumped::PartitionPort>,
     port_backend: Option<Backend>,

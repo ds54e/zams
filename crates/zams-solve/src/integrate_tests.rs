@@ -2034,6 +2034,48 @@ fn spice_trap_diode_startup_resolves_device_charge_with_tiny_shunts() -> Result<
 }
 
 #[test]
+fn spice_trap_settled_diode_diffusion_keeps_advancing() -> Result<()> {
+    // Explicit TEMP gives the compact reader the SPICE deck's thermal voltage.
+    let circuit = crate::parse_netlist(
+        "V1 in 0 PULSE(0 5 100n 10n 10n 5u 10u)
+         R1 in b 10
+         C1 b 0 10n
+         L1 b out 1u
+         D1 out 0 dm
+         .model dm D(IS=1e-12 CJO=100p TT=10n)
+         .options reltol=1e-6 temp=27",
+    )?;
+    let out = circuit.node("out").unwrap();
+    let run = |osdi_workers| -> Result<_> {
+        let config = Config {
+            method: Method::SpiceTrap,
+            osdi_workers,
+            initial_step: 1e-10,
+            max_step: 1e-8,
+            rtol: 1e-6,
+            atol: 1e-6,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(circuit.clone(), config, vec![], true)?;
+        // Check the leading edge against Gear at reltol=1e-9. Dropping
+        // the bias limit entirely loses accuracy here, before settling.
+        while sim.time < 4e-6 {
+            assert!(sim.stats.accepted < 10_000, "stalled at {}", sim.time);
+            let step = sim.step(4e-6)?.0;
+            if step.start < 120e-9 && step.end >= 120e-9 {
+                let v = step.node_at(out, (120e-9 - step.start) / (step.end - step.start));
+                assert!((v - 0.24394422).abs() < 5e-5, "{v}");
+            }
+        }
+        let v = sim.voltage(out);
+        assert!((v - 0.692888).abs() < 1e-6, "{v}");
+        Ok((sim.stats.accepted, sim.trajectory_hash, v.to_bits()))
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
 fn spice_trap_series_diode_turnoff_drops_algebraic_residual() -> Result<()> {
     let run = |osdi_workers, defect| -> Result<_> {
         let c = crate::parse_netlist(

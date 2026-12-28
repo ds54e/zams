@@ -908,12 +908,41 @@ impl Core {
 
     fn fingerprint(&self, file_hash: impl Fn(&OsdiLibrary) -> Option<u64>) -> Result<(u64, u64)> {
         self.check_disk_native()?;
-        if !self.smooth.is_empty() {
+        if self.smooth.len() != self.prescribed_rates.len() {
             return Err(error("smooth current callback has no portable identity"));
         }
         let mut layout = Digest::new();
         let mut params = Digest::new();
         layout.words(&[self.init.len() as u64, self.physical_unknowns as u64]);
+        if !self.prescribed_rates.is_empty() {
+            layout.bytes(b"prescribed derivatives");
+            layout.word(self.prescribed_rates.len() as u64);
+            for (current, rate) in self.smooth.iter().zip(&self.prescribed_rates) {
+                layout.nodes(&[current.0, current.1]);
+                match rate {
+                    PrescribedRate::Voltage { p, n, order } => {
+                        layout.word(*order as u64);
+                        layout.nodes(&[*p, *n]);
+                    }
+                    PrescribedRate::Expression { device, ports } => {
+                        // Only the owning device can identify the expression.
+                        // Its full law fingerprint is required below.
+                        if !self.devices.get(*device).is_some_and(|d| {
+                            d.0.behavioral_source().is_some()
+                                && d.0.nodes().iter().skip(2).any(|&n| n == current.1)
+                        }) {
+                            return Err(error("prescribed expression has no portable identity"));
+                        }
+                        layout.word(0);
+                        layout.word(*device as u64);
+                        layout.word(ports.len() as u64);
+                        for &(p, n) in ports {
+                            layout.nodes(&[p, n]);
+                        }
+                    }
+                }
+            }
+        }
         {
             layout.word(self.names.iter().len() as u64);
             for (name, node) in self.names.iter() {
