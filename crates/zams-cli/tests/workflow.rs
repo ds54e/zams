@@ -1326,9 +1326,25 @@ Q1 out out 0 qm 2
 .end";
     fs::write(f.0.join("bench.sp"), deck).unwrap();
     let expected = f.success(&["sim", "bench.sp"]);
-    for card in [
-        "Q1 out out 0 qm area=2",
-        ".subckt cell o a=1\nQ1 o o 0 qm area={a}\n.ends\nX1 out cell a=2",
+    fs::write(f.0.join("bench.sp"), deck.replace("qm 2", "qm 2 m=2")).unwrap();
+    let multiplied = f.success(&["sim", "bench.sp"]);
+    assert_ne!(expected, multiplied);
+    for (card, reference) in [
+        ("Q1 out out 0 qm area=2", &expected),
+        ("Q1 out out 0 qm 2e0", &expected),
+        ("Q1 out out 0 qm 2E-3k", &expected),
+        ("Q1 (out out 0 0) qm 2E+0", &expected),
+        (
+            ".subckt cell o a=1\nQ1 o o 0 qm area={a}\n.ends\nX1 out cell a=2",
+            &expected,
+        ),
+        (
+            ".subckt cell o a=1\nQ1 o o 0 qm {a}\n.ends\nX1 out cell a=2",
+            &expected,
+        ),
+        ("Q1 out out 0 qm area=2 m=2", &multiplied),
+        (".param a=2\nQ1 out out 0 qm area={a} m=2", &multiplied),
+        (".param a=2\nQ1 out out 0 qm {a} m=2", &multiplied),
     ] {
         fs::write(
             f.0.join("bench.sp"),
@@ -1336,7 +1352,7 @@ Q1 out out 0 qm 2
         )
         .unwrap();
         let (csv, _) = f.repeatable(&["sim", "bench.sp", "--verify-ngspice"]);
-        assert_eq!(csv, expected, "{card}");
+        assert_eq!(&csv, reference, "{card}");
     }
 }
 
@@ -4255,15 +4271,43 @@ fn typed_diode_converges_from_five_volts_and_noise_leaves_transient_bit_identica
 #[test]
 fn issue_1285_periodic_noise_matches_spice_for_current_controlled_sources() {
     let f = Fixture::new();
-    for (spice, spectre, ohms) in [
-        ("F1 0 o vs 1000", "amp (o 0) cccs probe=vs gain=1000", 1001.),
-        ("H1 o 0 vs 1000", "amp (o 0) ccvs probe=vs rm=1000", 1000.),
+    for (r1, sense, spice, spectre, ohms) in [
+        (
+            "1k",
+            "0",
+            "F1 o 0 vs 1000",
+            "amp (o 0) cccs probe=vs gain=1000",
+            1001.,
+        ),
+        (
+            "1k",
+            "0",
+            "H1 o 0 vs 1000",
+            "amp (o 0) ccvs probe=vs rm=1000",
+            1000.,
+        ),
+        // With Vs feeding o directly, the CCCS cancels or doubles its current.
+        // For two 1-ohm resistors the doubled path gives (2² + 1)/(2 + 1)².
+        (
+            "1",
+            "o",
+            "F1 o 0 vs 1",
+            "amp (o 0) cccs probe=vs gain=1",
+            1.,
+        ),
+        (
+            "1",
+            "o",
+            "F1 0 o vs 1",
+            "amp (0 o) cccs probe=vs gain=1",
+            5. / 9.,
+        ),
     ] {
         let sp = format!(
             "Current control
 Vin a 0 sin(0 0.1 1meg)
-R1 a s 1k
-Vs s 0 0
+R1 a s {r1}
+Vs s {sense} 0
 {spice}
 R2 o 0 1
 C2 o 0 1p
@@ -4273,8 +4317,8 @@ C2 o 0 1p
         let scs = format!(
             "simulator lang=spectre
 vin (a 0) vsource type=sine ampl=0.1 freq=1M
-r1 (a s) resistor r=1k
-vs (s 0) vsource dc=0
+r1 (a s) resistor r={r1}
+vs (s {sense}) vsource dc=0
 {spectre}
 r2 (o 0) resistor r=1
 c2 (o 0) capacitor c=1p
@@ -4297,7 +4341,6 @@ t1 tran stop=2u step=10n"
             for path in ["bench.scs", "mixed.scs"] {
                 assert_eq!(run(path), reference, "{spice} {path} {args:?}");
             }
-            // Only the current output sees the extra ohm of load noise.
             let thermal = 4. * 1.380649e-23 * 300.15 * ohms;
             let report = json::parse(&reference);
             assert_eq!(report["rows"].array().len(), 2);
@@ -5335,8 +5378,11 @@ Q3 x 0 0 qm area=0.5
 Q4 x 0 0 bulk qm area=2
 Q5 x 0 0 qm 2
 Q6 x 0 0 qm area=2 m=1
+Q8 x 0 0 qm area=2 m=2
+Q10 (x 0 0 bulk) qm 2E+0
 .subckt cell o a=1
 Q7 o 0 0 qm area={a}
+Q9 o 0 0 qm area={a} m=2
 .ends
 X1 x cell a=3",
         false,
@@ -5350,7 +5396,28 @@ X1 x cell a=3",
         "q5 x 0 0 qm 2",
         "q6 x 0 0 qm area=2 m=1",
         "q7 o 0 0 qm area=3e0",
+        "q8 x 0 0 qm area=2 m=2",
+        "q9 o 0 0 qm area=3e0 m=2",
+        "q10 x 0 0 bulk qm area=2e+0",
     ] {
+        assert!(deck.lines().any(|line| line == card), "{deck}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn issue_1248_reference_names_positional_bjt_exponents() {
+    for (operands, expected) in [
+        ("2e0", "area=2e0"),
+        ("{a}", "area={a}"),
+        ("{a} m=2", "area=2e0 m=2"),
+    ] {
+        let deck = verification_deck(
+            &format!(".param a=2\n.model qm npn\nR1 x o 200\nQ1 o o 0 qm {operands}"),
+            false,
+        )
+        .to_ascii_lowercase();
+        let card = format!("q1 o o 0 qm {expected}");
         assert!(deck.lines().any(|line| line == card), "{deck}");
     }
 }

@@ -516,6 +516,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn issue_1285_spectre_names_preserve_resistor_and_bjt_noise() -> Result<()> {
+        let scratch = crate::Scratch::new()?;
+        let path = scratch.0.join("noise.scs");
+        std::fs::write(
+            &path,
+            "simulator lang=spectre
+f1 (r 0) resistor r=1k
+hbt1 (c b 0) qm
+simulator lang=spice
+.model qm npn(is=1e-15 bf=100)",
+        )?;
+        let deck = crate::deck::load_deck(&path, &BTreeMap::new())?;
+        let mut circuit = deck.circuit()?;
+        let mut bias = circuit.initial();
+        bias[node(&circuit, "c")?.0] = 1.;
+        bias[node(&circuit, "b")?.0] = 0.65;
+        let mut models = load(&deck, &mut circuit, None)?;
+        assert!(models.iter().map(|m| m.name.as_str()).eq(["f1", "hbt1"]));
+        let sources = at(&mut models, &circuit, 0., &bias)?;
+
+        // Expect the resistor's thermal source and both transistor shot sources.
+        let transistor = circuit.junction_transistor_indices().next().unwrap();
+        let thermal = 4. * 1.380649e-23 * 300.15 / 1e3;
+        let mut expected = vec![(node(&circuit, "r")?, GROUND, thermal)];
+        expected.extend(circuit.device_white_noise(transistor, &bias)?);
+        assert_eq!(expected.len(), 3);
+        assert_eq!(sources.len(), expected.len());
+        for (source, (p, n, density)) in sources.iter().zip(expected) {
+            assert!(density > 0.);
+            let expected = NoiseSource::between(p, n, NoiseSpectrum::White(density));
+            assert_eq!(source.rows, expected.rows);
+            assert!(matches!(source.spectrum, NoiseSpectrum::White(s) if s == density));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn behavioral_resistor_white_density_tracks_time_and_branch_bias() -> Result<()> {
         let scratch = crate::Scratch::new()?;
         let path = scratch.0.join("resistor.sp");

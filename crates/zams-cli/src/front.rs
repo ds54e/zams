@@ -3947,7 +3947,34 @@ impl<'a> Template<'a> {
         inputs: &mut BTreeSet<PathBuf>,
         instance: Option<(&str, &mut String)>,
     ) -> Result<std::borrow::Cow<'b, [SpiceLine]>> {
-        self.render_reference(index, cards, inputs, instance, true)
+        let mut lines = self.render_reference(index, cards, inputs, instance, true)?;
+        // Native decks can bypass expansion. Name positional areas here so
+        // ngspice also recognizes exponents produced by its own substitution.
+        for i in 0..lines.len() {
+            let text = &lines[i].text;
+            let (cmd, args) = split(text);
+            if !cmd.starts_with(['q', 'Q']) {
+                continue;
+            }
+            let fields = comma_fields(args).map_err(|e| located(&lines[i], e))?;
+            let [first, rest @ .., model, area] = split_assignments(&fields).0 else {
+                continue;
+            };
+            if area.starts_with(['{', '\''])
+                || (area.contains(['e', 'E']) && crate::expr::scalar(area).is_ok())
+            {
+                // ngspice needs three or four ungrouped pins before the model.
+                let pins = terminal_fields(first)
+                    .chain(rest.iter().copied())
+                    .collect::<Vec<_>>();
+                if matches!(pins.len(), 3 | 4) {
+                    let start = area.as_ptr() as usize - text.as_ptr() as usize;
+                    let card = format!("{cmd} {} {model} area={}", pins.join(" "), &text[start..]);
+                    lines.to_mut()[i].text = card;
+                }
+            }
+        }
+        Ok(lines)
     }
 
     fn render_reference<'b>(
