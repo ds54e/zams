@@ -448,13 +448,16 @@ fn floating_base(
     base: Node,
     b: Node,
 ) -> bool {
+    if base == crate::GROUND {
+        return false;
+    }
     let Some(bb) = rows[base.0].c.get(&b.0) else {
         return false;
     };
     let significant = |entry: &Entry| !below_xf_precision(entry.value, bb.value);
     let mut pending = vec![base];
     let mut seen = BTreeSet::new();
-    let mut sums = BTreeMap::<usize, f64>::new();
+    let mut sums = BTreeMap::<usize, (f64, f64)>::new();
     while let Some(node) = pending.pop() {
         if node == crate::GROUND {
             return false;
@@ -466,7 +469,9 @@ fn floating_base(
             pending.extend_from_slice(peers);
         }
         for (&j, entry) in &rows[node.0].c {
-            *sums.entry(j).or_default() += entry.value;
+            let (sum, abs_sum) = sums.entry(j).or_default();
+            *sum += entry.value;
+            *abs_sum += entry.value.abs();
             let other = circuit.residual_row(Node(j));
             if other == crate::GROUND || seen.contains(&other) || !significant(entry) {
                 continue;
@@ -485,7 +490,12 @@ fn floating_base(
             }
         }
     }
-    sums.values().all(|&sum| below_xf_precision(sum, bb.value))
+    // A large capacitor elsewhere in the island can leave roundoff above
+    // the base's XF threshold. Allow only a few ulps of that column's scale.
+    sums.values().all(|&(sum, abs_sum)| {
+        below_xf_precision(sum, bb.value)
+            || (abs_sum.is_finite() && sum.abs() <= 4. * f64::EPSILON * abs_sum)
+    })
 }
 
 struct ReverseCharge {
@@ -1033,6 +1043,10 @@ fn direct_fast_roots(
     inverse.retain(slow);
     direct
 }
+
+#[cfg(test)]
+#[path = "pole_zero_tests.rs"]
+mod floating_base_tests;
 
 #[cfg(test)]
 mod tests {
