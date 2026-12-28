@@ -216,14 +216,14 @@ impl Circuit {
         let k = rhs.len() - 1;
         self.verify_driven_adjoint(orbit, k)?;
         let tangent = tangent::Tangent::new(self, orbit)?;
-        let (count, shift) = tangent.verification_grid();
+        let (n, count, shift) = tangent.verification_grid();
         let lambda = tangent.solve_adjoint(rhs)?;
         drop(tangent);
         let project = |n, shift| {
             let grid = Grid::new(orbit, &lambda, n, shift);
             self.rf_columns(orbit, &lambda, &grid, None)
         };
-        let mut columns = project(pac::conversion_grid(k), 0.)?;
+        let mut columns = project(n, 0.)?;
         columns.verify(&project(count, shift)?)?;
         if let Some((name, partial)) = direct {
             columns.get_mut(name)?.sum[0] += partial;

@@ -30,7 +30,8 @@ pub(in super::super) fn reference(
     hz: f64,
 ) -> Result<Conversion> {
     let k = orbit.harmonics.len() - 1;
-    let n = conversion_grid(k);
+    let knees = ChargeKnees::new(circuit, &orbit.harmonics);
+    let n = knees.grid(k);
     let offset = TAU * std::f64::consts::FRAC_1_SQRT_2 / n as f64;
     let mut local = circuit.worker_clone()?;
     local.hb_instantaneous();
@@ -79,8 +80,11 @@ pub(in super::super) fn reference(
                     constant = None;
                 }
             }
-            for (a, b) in [(&mut g, &mut check_g), (&mut c, &mut check_c)] {
-                checked_spectrum(a, b, &bins, &|a, b| {
+            for (a, b, knee) in [
+                (&mut g, &mut check_g, false),
+                (&mut c, &mut check_c, knees.contains(row, col)),
+            ] {
+                checked_spectrum(a, b, &bins, knee, &|a, b| {
                     fft(b, false);
                     fft(a, false);
                 })?;
@@ -208,6 +212,7 @@ fn zero_slots_still_transform_both_jacobians() -> Result<()> {
         vec![sample.clone(); 65],
         vec![sample; 16],
         ConversionLayout {
+            knees: ChargeKnees::default(),
             bins: vec![FourierBin {
                 fine: 0,
                 coarse: 0,

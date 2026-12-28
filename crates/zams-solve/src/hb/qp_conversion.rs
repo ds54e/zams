@@ -255,6 +255,7 @@ impl Circuit {
         }
         let check = sample(&coarse, &shifted)?;
         let layout = ConversionLayout {
+            knees: super::super::tangent::ChargeKnees::new(self, &orbit.harmonics),
             bins,
             pairs: differences.into_values().collect(),
         };

@@ -1803,6 +1803,10 @@ pub(crate) fn continue_from<T: Clone>(
 trait HbNewton {
     type Gain: Copy;
 
+    fn open_currents(&self) -> Vec<usize> {
+        Vec::new()
+    }
+
     fn newton_sample(
         &self,
         x: &[Vec<Z>],
@@ -1870,12 +1874,32 @@ trait HbNewton {
         mut sweep: Option<&mut coupled_gcrodr::SweepCorrections>,
         sample: impl Fn(&[Vec<Z>], SampleMode, &mut PhaseGrid) -> Result<NewtonSample>,
     ) -> Result<Spectrum> {
+        // A one-term KCL row requires exactly zero current. Even a tiny
+        // Krylov error would be the entire scale of that row. Keep both
+        // the seed and every damped correction in the constraint space.
+        let open = self.open_currents();
+        let project = |x: &mut [Vec<Z>]| {
+            let mut changed = false;
+            for &i in &open {
+                for band in &mut *x {
+                    if band[i].is_finite() && band[i] != Z::default() {
+                        band[i] = Z::default();
+                        changed = true;
+                    }
+                }
+            }
+            changed
+        };
+        project(&mut x);
         let mut guard = NewtonGuard::default();
         loop {
             let mut e = sample(&x, SampleMode::Newton, &mut scratch.matvec.grid)?;
             let mut local = None;
             if let Some(history) = sweep.as_deref().filter(|_| !blocks.history.is_empty()) {
                 history.refine(&mut x, &mut e, blocks, &mut scratch.matvec.grid, &sample)?;
+                if project(&mut x) {
+                    e = sample(&x, SampleMode::Newton, &mut scratch.matvec.grid)?;
+                }
                 // Keep the Ritz vector for the first correction at the next drive.
                 // Later corrections here already used the recent Krylov products.
                 local = Some(GcroDr::new(coupled_gcrodr::RESTART, 0));
@@ -1907,6 +1931,7 @@ trait HbNewton {
                         },
                     )
                     .map_err(|e| guard.linear_failure(e))?;
+                project(&mut scratch.matvec.input);
                 scratch.backtrack(guard, blocks, &x, |trial, grid| {
                     Ok(sample(trial, SampleMode::LineSearch, grid)?.residual)
                 })
@@ -1950,6 +1975,32 @@ impl DrivenSystem {
 
 impl HbNewton for DrivenSystem {
     type Gain = f64;
+
+    fn open_currents(&self) -> Vec<usize> {
+        let system = &self.system;
+        let circuit = &system.workers[0];
+        let (g, c) = &self.jacobian;
+        let mut open = Vec::new();
+        for (row, &linear) in self.devices.linear_rows.iter().enumerate() {
+            if !linear || circuit.source_branch(row) || !c.row(row).is_empty() {
+                continue;
+            }
+            // Frozen sparsity can include a stored zero on the diagonal.
+            let mut terms = g.row(row).iter().filter(|&&(_, v)| v != 0.);
+            if let Some(&(col, gain)) = terms.next() {
+                if gain.abs() == 1.
+                    && circuit.source_branch(col)
+                    && terms.next().is_none()
+                    && system.dc_drive[row] == 0.
+                    && system.drive.iter().all(|b| b[row] == Z::default())
+                    && !system.waves.iter().flatten().any(|&(i, ..)| i == row)
+                {
+                    open.push(col);
+                }
+            }
+        }
+        open
+    }
 
     fn newton_sample(
         &self,

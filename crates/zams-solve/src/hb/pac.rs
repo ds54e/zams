@@ -1,6 +1,7 @@
 //! Linear conversion about a forced HB orbit. Only the orbit and its real
 //! device Jacobians have conjugate symmetry. The probe envelope is complex.
 use super::super::lti::XfDrive;
+use super::tangent::ChargeKnees;
 use super::{fft, BandSolves, Circuit, HarmonicBalance, Jacobian, Operator, GROUND, Z};
 use crate::floquet::GmresWorkspace;
 use crate::linear::parallel;
@@ -43,6 +44,7 @@ pub(super) struct FourierBin {
 }
 
 pub(super) struct ConversionLayout {
+    pub knees: ChargeKnees,
     // First bin is DC. Each subsequent bin is the difference hi - lo for
     // every (lo, hi) pair at the corresponding position in pairs.
     pub bins: Vec<FourierBin>,
@@ -50,8 +52,9 @@ pub(super) struct ConversionLayout {
 }
 
 impl ConversionLayout {
-    fn single_tone(k: usize, offset: f64) -> Self {
+    fn single_tone(k: usize, offset: f64, knees: ChargeKnees) -> Self {
         Self {
+            knees,
             bins: (0..=2 * k)
                 .map(|h| FourierBin {
                     fine: h,
@@ -382,12 +385,17 @@ impl Circuit {
             self.hb_forcing(f0, k)?;
             self.worker_clone()?
         };
-        let n = conversion_grid(k);
+        let knees = if matches!(analysis, SidebandAnalysis::Autonomous) {
+            ChargeKnees::default()
+        } else {
+            ChargeKnees::new(self, &orbit.harmonics)
+        };
         if !local.osdi_periodic_memoryless() {
             return Err(error("HB conversion requires memoryless OSDI instances"));
         }
         local.hb_check_osdi_time(f0, |i| orbit.harmonics[0][i].re)?;
         local.hb_instantaneous();
+        let n = knees.checked_grid(&local, orbit, k)?;
         if matches!(
             analysis,
             SidebandAnalysis::Probe | SidebandAnalysis::Scattering
@@ -413,7 +421,7 @@ impl Circuit {
         };
         // The odd verification size is coprime to the shifted radix-two grid.
         // A multiple of the coarse grid need not be DC on the fine grid.
-        let samples = sample(&orbit.harmonics, (2 * n).max(64) + 1)?;
+        let samples = sample(&orbit.harmonics, super::tangent::verification_count(n))?;
         let check = sample(&shifted, n)?;
         if matches!(analysis, SidebandAnalysis::Noise) {
             super::stability::check(self, orbit, &samples, &check, |count| {
@@ -430,7 +438,7 @@ impl Circuit {
         let system = PreparedConversion::from_grid(
             samples,
             check,
-            ConversionLayout::single_tone(k, offset),
+            ConversionLayout::single_tone(k, offset, knees),
             check_tail,
             grid.into_inner(),
             |fine, coarse| {
@@ -466,12 +474,35 @@ impl SidebandAnalysis {
     }
 }
 
-// Compare each retained coefficient, allowing relative error and the roundoff
-// of transforming this particular matrix entry (in its own physical units).
+// Keep DC independent. For a crossing charge law, cap the AC allowance
+// at both the retained signal tolerance and 1e-8 of this entry's peak.
+pub(super) fn unresolved(
+    peak: f64,
+    knee: bool,
+    bins: impl Iterator<Item = (Z, Z)> + Clone,
+) -> Option<usize> {
+    let ac = if knee {
+        let retained = bins
+            .clone()
+            .skip(1)
+            .map(|(a, _)| a.abs())
+            .fold(0., f64::max);
+        (1e-8 * peak).min(super::VERIFY_RTOL * retained)
+    } else {
+        0.
+    };
+    let floor = 32. * f64::EPSILON * peak;
+    bins.enumerate().position(|(h, (a, b))| {
+        let allowance = (1e-8 * a.abs()).max(if h == 0 { 0. } else { ac });
+        !a.is_finite() || !b.is_finite() || (a - b).abs() > floor + allowance
+    })
+}
+
 fn checked_spectrum(
     fine: &mut [Z],
     coarse: &mut [Z],
     bins: &[FourierBin],
+    knee: bool,
     transform: &impl Fn(&mut [Z], &mut [Z]),
 ) -> Result<()> {
     let peak = fine
@@ -480,16 +511,15 @@ fn checked_spectrum(
         .map(|z| z.re.abs())
         .fold(0., f64::max);
     transform(fine, coarse);
-    let floor = 32. * f64::EPSILON * peak;
-    for (h, bin) in bins.iter().enumerate() {
-        let (a, b) = (fine[bin.fine], coarse[bin.coarse] * bin.derotate);
-        if !a.is_finite() || !b.is_finite() || (a - b).abs() > floor + 1e-8 * a.abs() {
-            return Err(error(format!(
-                "unresolved HB PAC Jacobian harmonic {h} on {} and {} samples",
-                coarse.len(),
-                fine.len()
-            )));
-        }
+    let coefficients = bins
+        .iter()
+        .map(|bin| (fine[bin.fine], coarse[bin.coarse] * bin.derotate));
+    if let Some(h) = unresolved(peak, knee, coefficients) {
+        return Err(error(format!(
+            "unresolved HB PAC Jacobian harmonic {h} on {} and {} samples",
+            coarse.len(),
+            fine.len()
+        )));
     }
     Ok(())
 }
@@ -597,7 +627,7 @@ impl PreparedConversion {
         Self::from_grid(
             fine.samples,
             coarse.samples,
-            ConversionLayout::single_tone(k, 0.),
+            ConversionLayout::single_tone(k, 0., ChargeKnees::default()),
             false,
             GridTransform::new(workers),
             |a, b| {
@@ -700,9 +730,9 @@ impl PreparedConversion {
                 let exact = (g.iter().all(|&x| x == g[0]) && c.iter().all(|&x| x == c[0]))
                     .then_some((g[0].re, c[0].re));
                 // Separate transforms preserve the precision of small charges.
-                for values in [g, c] {
+                for (values, knee) in [(g, false), (c, layout.knees.contains(row, col))] {
                     let (a, b) = values.split_at_mut(fine);
-                    checked_spectrum(a, b, &layout.bins, &transform)?;
+                    checked_spectrum(a, b, &layout.bins, knee, &transform)?;
                 }
                 Ok((col, exact))
             },

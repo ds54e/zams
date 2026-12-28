@@ -132,8 +132,9 @@ impl Circuit {
         // their sums even when the orbit itself is already resolved. Keep
         // those sidebands in the adjoint, without changing the readout bins.
         let k = orbit.harmonics.len() - 1;
+        let knees = ChargeKnees::new(self, &orbit.harmonics);
         let adjoint_order = if self.core.bjts.is_empty() {
-            k
+            knees.adjoint_order(k)
         } else {
             (2 * k).min(MAX_HARMONICS)
         };
@@ -158,13 +159,13 @@ impl Circuit {
         }
         // Bound the result before allocating the axis lookup. Only actual
         // selected nonlinear devices cause the two phase grids to be built.
-        let preflight = |sampled| {
+        let preflight = |sampled: bool| {
             let bytes = check_batch_bytes(
                 adjoint_order,
                 self.core.init.len(),
                 &unique,
                 harmonics.len(),
-                sampled,
+                sampled.then(|| knees.projection_grid(adjoint_order)),
                 parameters.len(),
             )?;
             check_budget(bytes.saturating_add(extra))
@@ -184,7 +185,8 @@ impl Circuit {
             preflight(true)?;
         }
         let factor = ac_projection(parameters, draws, correlation)?;
-        let rows = self.hb_derivatives(orbit, adjoint_order, &unique, output, &mut columns)?;
+        let rows =
+            self.hb_derivatives(orbit, adjoint_order, &knees, &unique, output, &mut columns)?;
         let y = |h: usize| difference(&orbit.harmonics[h], output);
         if unique.iter().any(|&h| !y(h).is_finite())
             || rows.iter().flatten().any(|z| !z.is_finite())

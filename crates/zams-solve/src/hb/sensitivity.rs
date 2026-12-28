@@ -1,6 +1,6 @@
 //! Parameter derivatives of a normalized Fourier coefficient of a driven HB orbit.
 use super::{
-    tangent::{resolution_hint, Tangent},
+    tangent::{resolution_hint, ChargeKnees, Tangent},
     *,
 };
 use crate::circuit::sens::{
@@ -258,7 +258,7 @@ fn check_batch_bytes(
     dim: usize,
     readouts: &[usize],
     output_count: usize,
-    sampled: bool,
+    samples: Option<[usize; 2]>,
     columns: usize,
 ) -> Result<usize> {
     let quadratures: usize = readouts.iter().map(|&h| if h == 0 { 1 } else { 2 }).sum();
@@ -267,9 +267,7 @@ fn check_batch_bytes(
     let spectrum = (k + 1).saturating_mul(row_bytes(size_of::<Z>()));
     let fields = 2 * quadratures;
     let mut bytes = spectrum.saturating_mul(fields + 1); // also allow a temporary spectrum
-    if sampled {
-        let n = pac::conversion_grid(k);
-        let check = tangent::verification_count(n);
+    if let Some([n, check]) = samples {
         let grids = (n + check).saturating_mul(row_bytes(size_of::<f64>()));
         bytes = bytes
             .saturating_add(grids.saturating_mul(1 + fields))
@@ -373,7 +371,8 @@ impl Circuit {
         if self.core.sens_devices.is_empty() {
             return Err(error("no supported named HB sensitivity parameters"));
         }
-        let k = orbit.harmonics.len() - 1;
+        let knees = ChargeKnees::new(self, &orbit.harmonics);
+        let k = knees.adjoint_order(orbit.harmonics.len() - 1);
         let mut sampled = false;
         let mut columns = 0usize;
         for (_, device) in &self.core.sens_devices {
@@ -393,11 +392,11 @@ impl Circuit {
             self.core.init.len(),
             &unique,
             harmonics.len(),
-            sampled,
+            sampled.then(|| knees.projection_grid(k)),
             columns,
         )?;
         let mut all = Columns::default();
-        let mut derivatives = self.hb_derivatives(orbit, k, &unique, output, &mut all)?;
+        let mut derivatives = self.hb_derivatives(orbit, k, &knees, &unique, output, &mut all)?;
         let parameters = all.labels;
         if parameters.is_empty() {
             return Err(error("no supported named HB sensitivity parameters"));
@@ -427,6 +426,7 @@ impl Circuit {
         &self,
         orbit: &HarmonicBalance,
         k: usize,
+        knees: &ChargeKnees,
         unique: &[usize],
         output: Rows,
         columns: &mut Columns<'_>,
@@ -436,8 +436,9 @@ impl Circuit {
         // are retained. Allow each concurrent solve a 32-vector GMRES basis,
         // its grids, tail check and Hessenberg storage within the batch cap.
         let dim = selector.len();
-        let retained = check_batch_bytes(k, dim, unique, 0, false, 0)?;
-        let check = tangent::verification_count(pac::conversion_grid(k));
+        let retained = check_batch_bytes(k, dim, unique, 0, None, 0)?;
+        let n = knees.grid(k);
+        let check = tangent::verification_count(n);
         let scratch = (64 * (2 * k + 1) + 8 * check)
             .saturating_mul((dim + 3) * size_of::<f64>())
             .saturating_add(16 * 1024);
@@ -457,9 +458,9 @@ impl Circuit {
         let tangent = if workers > 1 {
             let local = self.worker_clone()?;
             local.set_osdi_workers(1);
-            Tangent::with_order(&local, orbit, k)?
+            Tangent::with_order(&local, orbit, k, knees)?
         } else {
-            Tangent::with_order(self, orbit, k)?
+            Tangent::with_order(self, orbit, k, knees)?
         };
         let mut duals: Vec<_> = unique.iter().map(|_| Vec::with_capacity(2)).collect();
         parallel(&mut duals, workers, 1, |i, pair| {
@@ -474,7 +475,8 @@ impl Circuit {
             }
             Ok(())
         })?;
-        let (count, shift) = tangent.verification_grid();
+        let (_, _, shift) = tangent.verification_grid();
+        let [n, count] = knees.projection_grid(k);
         drop(tangent);
 
         // Builder-named sources need not have a corresponding SPICE card.
@@ -525,7 +527,6 @@ impl Circuit {
                 }
             }
         }
-        let n = pac::conversion_grid(k);
         let grids = std::cell::LazyCell::new(|| {
             let rows: Vec<_> = HbDevices::new(self)
                 .linear_rows
@@ -732,18 +733,23 @@ mod tests {
     #[test]
     fn batch_budget_counts_both_grids_and_distinct_quadratures() {
         let harmonics: Vec<_> = (0..=31).collect();
-        assert!(check_batch_bytes(31, 10_000, &[1], 1, true, 5).is_ok());
-        assert!(check_batch_bytes(31, 2_000, &harmonics, harmonics.len(), false, 5).is_ok());
-        assert!(check_batch_bytes(31, 2_000, &harmonics, harmonics.len(), true, 5).is_err());
-        assert!(check_batch_bytes(31, 10_000, &harmonics, harmonics.len(), true, 5).is_err());
-        assert!(check_batch_bytes(31, usize::MAX, &[0], 1, true, 1).is_err());
+        assert!(check_batch_bytes(31, 10_000, &[1], 1, Some([128, 257]), 5).is_ok());
+        assert!(check_batch_bytes(31, 2_000, &harmonics, harmonics.len(), None, 5).is_ok());
+        assert!(
+            check_batch_bytes(31, 2_000, &harmonics, harmonics.len(), Some([128, 257]), 5).is_err()
+        );
+        assert!(
+            check_batch_bytes(31, 10_000, &harmonics, harmonics.len(), Some([128, 257]), 5)
+                .is_err()
+        );
+        assert!(check_batch_bytes(31, usize::MAX, &[0], 1, Some([128, 257]), 1).is_err());
     }
 
     #[test]
     fn repeated_harmonics_budget_every_output_row() {
-        assert!(check_batch_bytes(1, 1, &[1], 10_000, false, 1024).is_ok());
-        assert!(check_batch_bytes(1, 1, &[1], 20_000, false, 1024).is_err());
-        assert!(check_batch_bytes(1, 1, &[1], usize::MAX, false, 1).is_err());
+        assert!(check_batch_bytes(1, 1, &[1], 10_000, None, 1024).is_ok());
+        assert!(check_batch_bytes(1, 1, &[1], 20_000, None, 1024).is_err());
+        assert!(check_batch_bytes(1, 1, &[1], usize::MAX, None, 1).is_err());
     }
 
     #[test]

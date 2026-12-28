@@ -25,16 +25,122 @@ pub(super) fn verification_count(n: usize) -> usize {
     (2 * n).max(64) + 1
 }
 
+// A diode's incremental capacitance follows its forward tangent past
+// FC*VJ. Its curvature changes there, so C and the moving-knee charge
+// partial have algebraic Fourier tails. Only the affected charge entries
+// may use their retained AC peak to bound folding into weak sidebands.
+#[derive(Default)]
+pub(super) struct ChargeKnees(std::collections::BTreeSet<(usize, usize)>);
+
+impl ChargeKnees {
+    pub(super) fn new(circuit: &Circuit, x: &[Vec<Z>]) -> Self {
+        let mut entries = Self::default();
+        let Some((bias, ac)) = x.split_first() else {
+            return entries;
+        };
+        let mut knots = Vec::new();
+        for d in &circuit.core.diodes {
+            let Some(index) = d.charge_device else {
+                continue;
+            };
+            knots.clear();
+            circuit.core.devices[index].0.hb_voltage_regions(&mut knots);
+            // Bound the differential swing, including crossings between
+            // phase samples. The same bound holds on a two-tone torus.
+            let voltage = |band: &[Z]| {
+                let v = |node: crate::Node| band.get(node.0).copied().unwrap_or_default();
+                v(d.p) - v(d.n)
+            };
+            let dc = voltage(bias).re;
+            let swing = 2. * ac.iter().map(|b| voltage(b).abs()).sum::<f64>();
+            // The depletion knee is nonnegative. Reverse-bias knots from
+            // transit time or breakdown keep the ordinary checks.
+            if knots.iter().any(|&v| v >= 0. && (v - dc).abs() < swing) {
+                for row in [d.p, d.n].map(|p| circuit.residual_row(p)) {
+                    for col in [d.p, d.n] {
+                        if row != GROUND && col != GROUND {
+                            entries.0.insert((row.0, col.0));
+                        }
+                    }
+                }
+            }
+        }
+        entries
+    }
+
+    pub(super) fn contains(&self, row: usize, col: usize) -> bool {
+        self.0.contains(&(row, col))
+    }
+
+    pub(super) fn grid(&self, k: usize) -> usize {
+        if self.0.is_empty() {
+            conversion_grid(k)
+        } else {
+            // Four times the largest ordinary conversion grid. Keep the
+            // independent odd mesh and device interpolation check.
+            4 * MAX_COLLOCATION
+        }
+    }
+
+    pub(super) fn checked_grid(
+        &self,
+        local: &Circuit,
+        orbit: &HarmonicBalance,
+        k: usize,
+    ) -> Result<usize> {
+        let n = self.grid(k);
+        if !self.0.is_empty() {
+            let bias = orbit.harmonics[0].iter().map(|z| z.re).collect::<Vec<_>>();
+            stability::check_mesh(
+                &local.transient_jacobians(0., &bias)?,
+                n + verification_count(n),
+            )?;
+        }
+        Ok(n)
+    }
+
+    pub(super) fn projection_grid(&self, k: usize) -> [usize; 2] {
+        let n = self.grid(k);
+        if self.0.is_empty() {
+            [n, verification_count(n)]
+        } else {
+            // Moving the knee also differentiates the charge law. Resolve
+            // these smaller partials on two denser FFT grids. The second
+            // keeps the tangent's irrational shift to expose folded terms.
+            [8 * n, 16 * n]
+        }
+    }
+
+    pub(super) fn adjoint_order(&self, k: usize) -> usize {
+        // The adjoint can need the sum bands even when the pump is resolved.
+        if self.0.is_empty() {
+            k
+        } else {
+            (2 * k).min(MAX_HARMONICS)
+        }
+    }
+}
+
 impl Tangent {
     pub(super) fn new(circuit: &Circuit, orbit: &HarmonicBalance) -> Result<Self> {
-        Self::with_order(circuit, orbit, orbit.harmonics.len().saturating_sub(1))
+        Self::with_order(
+            circuit,
+            orbit,
+            orbit.harmonics.len().saturating_sub(1),
+            &ChargeKnees::new(circuit, &orbit.harmonics),
+        )
     }
 
     pub(super) fn bands(&self) -> usize {
         self.system.waves.len()
     }
 
-    pub(super) fn with_order(circuit: &Circuit, orbit: &HarmonicBalance, k: usize) -> Result<Self> {
+    pub(super) fn with_order(
+        circuit: &Circuit,
+        orbit: &HarmonicBalance,
+        k: usize,
+        knees: &ChargeKnees,
+    ) -> Result<Self> {
         let dim = circuit.core.init.len();
         if let Some(control) = circuit.hb_transient_control {
             return Err(error(format!("HB tangent does not support {control}")));
@@ -52,13 +158,13 @@ impl Tangent {
             return Err(error("invalid real HB tangent orbit"));
         }
 
-        let n = conversion_grid(k);
         let mut local = circuit.worker_clone()?;
         if !local.osdi_periodic_memoryless() {
             return Err(error("HB tangent requires memoryless OSDI instances"));
         }
         local.hb_check_osdi_time(orbit.frequency_hz, |i| orbit.harmonics[0][i].re)?;
         local.hb_instantaneous();
+        let n = knees.checked_grid(&local, orbit, k)?;
         let system = System {
             drive_bin: 1,
             load: None,
@@ -97,7 +203,7 @@ impl Tangent {
         let shift = TAU * std::f64::consts::FRAC_1_SQRT_2 / n as f64;
         let shifted = shifted_harmonics(&orbit.harmonics, shift);
         let check = sample(&shifted, verification_count(n))?;
-        check_jacobians(&samples, &check, k, shift)?;
+        check_jacobians(&samples, &check, k, shift, knees)?;
         verify_regions(circuit, &shifted, check.len())?;
         let mut blocks = Blocks::new(&samples[0].0, k + 1)?;
         system.factor(&mut blocks, &samples)?;
@@ -111,8 +217,8 @@ impl Tangent {
         })
     }
 
-    pub(super) fn verification_grid(&self) -> (usize, f64) {
-        (self.check.len(), self.shift)
+    pub(super) fn verification_grid(&self) -> (usize, usize, f64) {
+        (self.system.n, self.check.len(), self.shift)
     }
 
     pub(super) fn solve(&self, rhs: Spectrum) -> Result<Spectrum> {
@@ -281,7 +387,13 @@ impl Tangent {
 
 // Product between signed harmonics -K..K sees differences through 2K.
 // Check G and C separately, since their entries have different units.
-fn check_jacobians(base: &[Jacobian], shifted: &[Jacobian], k: usize, shift: f64) -> Result<()> {
+fn check_jacobians(
+    base: &[Jacobian],
+    shifted: &[Jacobian],
+    k: usize,
+    shift: f64,
+    knees: &ChargeKnees,
+) -> Result<()> {
     let rotations: Vec<_> = (0..=2 * k).map(|h| phase(-(h as f64) * shift)).collect();
     let pattern = &base[0].0;
     let mut a = vec![Z::default(); base.len()];
@@ -301,18 +413,16 @@ fn check_jacobians(base: &[Jacobian], shifted: &[Jacobian], k: usize, shift: f64
                 let peak = a.iter().chain(&b).map(|v| v.re.abs()).fold(0., f64::max);
                 fft(&mut a, false);
                 fft(&mut b, false);
-                for (h, &rotation) in rotations.iter().enumerate() {
-                    let check = b[h] * rotation;
-                    if !a[h].is_finite()
-                        || !check.is_finite()
-                        || (a[h] - check).abs() > 32. * f64::EPSILON * peak + 1e-8 * check.abs()
-                    {
-                        let kind = if charge { "charge" } else { "flow" };
-                        return Err(error(format!(
-                            "unresolved HB tangent {kind} Jacobian harmonic {h} at ({row}, {col}) for K={k}, {}",
-                            resolution_hint(k + 1)
-                        )));
-                    }
+                let bins = rotations
+                    .iter()
+                    .enumerate()
+                    .map(|(h, &rotation)| (b[h] * rotation, a[h]));
+                if let Some(h) = pac::unresolved(peak, charge && knees.contains(row, col), bins) {
+                    let kind = if charge { "charge" } else { "flow" };
+                    return Err(error(format!(
+                        "unresolved HB tangent {kind} Jacobian harmonic {h} at ({row}, {col}) for K={k}, {}",
+                        resolution_hint(k + 1)
+                    )));
                 }
             }
         }

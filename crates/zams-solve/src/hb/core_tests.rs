@@ -34,6 +34,172 @@ fn bits(z: Z) -> [u64; 2] {
 }
 
 #[test]
+fn open_branch_has_zero_current_at_every_harmonic() -> Result<()> {
+    let circuit = |stub: &str| {
+        crate::parse_netlist(&format!(
+            "V1 in 0 sin(0.4 0.2 1g)
+             R1 in out 1k
+             R2 out 0 1k
+             D1 out 0 dm
+             .model dm D(is=1e-14 cjo=5f)
+             {stub}"
+        ))
+    };
+    let base = circuit("")?;
+    let reference = base.harmonic_balance(1e9, 7)?;
+    let out = base.node("out").unwrap().0;
+    // The HB front end stamps a sub-ohm resistor as a self-controlled
+    // voltage source so its branch current is an explicit unknown.
+    for (card, name, pin) in [
+        ("Hs out x Hs 0.1", "hs", "out"),
+        ("Hs x in Hs 1m", "hs", "in"),
+        ("Ls out x 1p", "ls", "out"),
+    ] {
+        let run = |threads| -> Result<_> {
+            let c = circuit(card)?;
+            c.set_osdi_workers(threads);
+            let hb = c.harmonic_balance(1e9, 7)?;
+            for (band, expected) in hb.harmonics.iter().zip(&reference.harmonics) {
+                assert_eq!(band[c.branch(name).unwrap().0], Z::default());
+                assert!(
+                    (band[c.node("x").unwrap().0] - band[c.node(pin).unwrap().0]).abs() < 1e-14
+                );
+                assert!((band[out] - expected[out]).abs() < 1e-14);
+            }
+            Ok(hb
+                .harmonics
+                .into_iter()
+                .flatten()
+                .map(bits)
+                .collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+
+    // The same G row with storage must carry displacement current.
+    let loaded = circuit("Hs out x Hs 0.1\nCx x 0 10f")?;
+    let band = &loaded.harmonic_balance(1e9, 7)?.harmonics[1];
+    let current = band[loaded.branch("hs").unwrap().0];
+    let expected = band[loaded.node("x").unwrap().0] * Z::new(0., TAU * 1e9 * 10e-15);
+    assert!(expected.abs() > 1e-6 && (current - expected).abs() < 1e-15);
+
+    // Independent currents are on the RHS, outside both sparse matrices.
+    let driven = circuit("Hs out x Hs 0.1\nIs x 0 sin(1u 0.2u 1g)")?;
+    let hb = driven.harmonic_balance(1e9, 7)?;
+    let i = driven.branch("hs").unwrap().0;
+    assert!((hb.harmonics[0][i].re - 1e-6).abs() < 1e-15);
+    assert!((hb.harmonics[1][i] - Z::new(0., -1e-7)).abs() < 1e-15);
+    Ok(())
+}
+
+#[test]
+fn charge_knee_alias_budget_excludes_dc_and_other_jacobians() {
+    let check = |knee, dc, error| {
+        let pair = |v, delta| (Z::new(v, 0.), Z::new(v + delta, 0.));
+        pac::unresolved(
+            1.,
+            knee,
+            [pair(1., dc), pair(1e-3, 0.), pair(0., error)].into_iter(),
+        )
+    };
+    assert_eq!(check(true, 0., 1e-10), None);
+    assert_eq!(check(false, 0., 1e-10), Some(2));
+    assert_eq!(check(true, 0., 2e-9), Some(2));
+    assert_eq!(check(true, 2e-8, 0.), Some(0));
+}
+
+#[test]
+fn two_tone_conversion_through_diode_knee() -> Result<()> {
+    let run = |threads, fc| -> Result<_> {
+        let c = crate::parse_netlist(&format!(
+            "V1 a a1 SIN(0.5 5m 1meg) AC 1
+             V2 a1 0 SIN(0 5m 1.1meg)
+             R1 a b 1k
+             C1 b 0 100p
+             D1 b 0 dm
+             .model dm d(is=1e-14 cjo=2p fc={fc} tnom=27)"
+        ))?;
+        c.set_osdi_workers(threads);
+        let b = c.node("b").unwrap();
+        let orbit = c.harmonic_balance_qp(1e6, 1.1e6, QpLattice::Diamond { order: 5 })?;
+        let pac = c.hb_qpac(&orbit, 130e3, &c.ac_rhs(None)?)?;
+        let pxf = c.hb_qpxf(&orbit, 130e3, (b, GROUND))?;
+        let center = pac.len() / 2;
+        let gain = pac[center][b.0];
+        assert!((pxf.points[center].gains[0] - gain).abs() < 1e-10);
+        Ok((
+            gain,
+            pac.into_iter()
+                .flatten()
+                .chain(pxf.points.into_iter().flat_map(|p| p.gains))
+                .map(bits)
+                .collect::<Vec<_>>(),
+        ))
+    };
+    let (gain, result) = run(1, 0.5)?;
+    assert_eq!(result, run(4, 0.5)?.1);
+    assert!((gain - run(1, 0.8)?.0).abs() < 1e-6);
+    Ok(())
+}
+
+#[test]
+fn diode_knee_conversion_noise_and_charge_sensitivity() -> Result<()> {
+    let circuit = |pump: &str, vj: f64| {
+        crate::parse_netlist(&format!(
+            "V1 a 0 SIN(0.5 {pump} 1meg) AC 1
+             R1 a b 1k
+             C1 b 0 100p
+             D1 b 0 dm
+             .model dm d(is=1e-14 cjo=2p vj={vj} tnom=27)"
+        ))
+    };
+    // Complex center gain and one-sided PSD from time-domain shooting.
+    for (pump, low, gain, expected_psd) in [
+        ("5m", 3, Z::new(0.913329342, -0.070478075), 1.452490498e-17),
+        ("50m", 7, Z::new(0.881137167, -0.065813642), 1.382361464e-17),
+    ] {
+        let y = |vj| -> Result<_> {
+            let c = circuit(pump, vj)?;
+            let b = c.node("b").unwrap();
+            Ok(c.harmonic_balance(1e6, 31)?.harmonics[1][b.0])
+        };
+        let step = 1e-5;
+        let fd = (y(1. + step)? - y(1. - step)?) * (0.5 / step);
+        let run = |threads, k| -> Result<_> {
+            let c = circuit(pump, 1.)?;
+            c.set_osdi_workers(threads);
+            let b = c.node("b").unwrap();
+            let probe = (b, GROUND);
+            let orbit = c.harmonic_balance(1e6, k)?;
+            let pac = c.hb_pac(&orbit, 130e3, &c.ac_rhs(None)?)?;
+            let pxf = c.hb_pxf(&orbit, 130e3, probe)?;
+            assert!((pac[k][b.0] - gain).abs() < 1e-7, "{:?}", pac[k][b.0]);
+            assert!((pxf.points[k].gains[0] - pac[k][b.0]).abs() < 1e-10);
+            let noise = c.hb_pnoise_devices(&orbit, 130e3, [probe; 2])?;
+            let psd = noise.output_psd[0][0];
+            assert!((psd.re / expected_psd - 1.).abs() < 1e-7, "{psd:?}");
+            let readouts: &[usize] = if k == low { &[1] } else { &[1, 3] };
+            let sens = c.hb_sensitivities(&orbit, readouts, probe)?;
+            let j = sens.parameters.iter().position(|p| p.0 == "d1.vj").unwrap();
+            let dvj = sens.points[0].derivatives[j];
+            assert!((dvj - fd).abs() < 2e-6 * fd.abs(), "{dvj:?} vs {fd:?}");
+            Ok(pac
+                .into_iter()
+                .flatten()
+                .chain(pxf.points.into_iter().flat_map(|p| p.gains))
+                .chain([psd])
+                .chain(sens.points.into_iter().flat_map(|p| p.derivatives))
+                .map(bits)
+                .collect::<Vec<_>>())
+        };
+        for k in [low, 31] {
+            assert_eq!(run(1, k)?, run(4, k)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn driven_hb_reltol_controls_threshold_crossing_truncation() -> Result<()> {
     let deck = "V1 g 0 SIN(0.6 0.3 1meg)
                 Vdd vdd 0 3
