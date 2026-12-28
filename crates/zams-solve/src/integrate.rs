@@ -770,6 +770,8 @@ struct TrialScratch {
     prediction_ranges: Vec<Option<PredictionRange>>,
     residual: crate::circuit::FlowScratch,
     endpoint: crate::circuit::EndpointSample,
+    // Voltage plateau to confirm on the very next, shorter trial only.
+    rejected_edge: Option<Vec<f64>>,
     current_probe: Option<Box<NativeCurrentProbe>>,
     // Current, two DD3 lags, and the candidate. Only the current rate survives.
     solution: HistoryRing<4>,
@@ -5063,6 +5065,7 @@ impl Simulator {
         scratch: &mut TrialScratch,
     ) -> std::result::Result<Trial, TrialFailure> {
         let predict = prediction != Prediction::Off;
+        let rejected_edge = scratch.rejected_edge.take();
         let _history = Integrate::StageHistory.enter();
         // Release a rejected trial before reduced Newton chooses an LTE
         // buffer. Accepted history and snapshots keep their own references.
@@ -6550,10 +6553,19 @@ impl Simulator {
                                 scale
                             };
                             let mut defect = (mid[i] - interpolated).abs();
-                            if (jump || native_pins.get(i) == Some(&true)) && !c.trap_storage(i) {
-                                defect = defect
-                                    .min((mid[i] - first[i]).abs())
-                                    .min((mid[i] - last[i]).abs());
+                            if jump || native_pins.get(i) == Some(&true) {
+                                let plateau =
+                                    (mid[i] - first[i]).abs().min((mid[i] - last[i]).abs());
+                                if !c.trap_storage(i) {
+                                    defect = defect.min(plateau);
+                                } else if c.has_charge_storage(i) && !c.differential(i) {
+                                    // Q(t) alone leaves the voltage algebraic. Require
+                                    // a cutback to reproduce the endpoint as well as
+                                    // a flat stage. Check charge independently below.
+                                    if let Some(x) = &rejected_edge {
+                                        defect = defect.min(plateau.max((last[i] - x[i]).abs()));
+                                    }
+                                }
                             }
                             Some((LteKind::Algebraic, i, defect / scale))
                         } else {
@@ -6590,6 +6602,9 @@ impl Simulator {
             }
         };
         drop(lte);
+        if let Some(x) = rejected_edge {
+            self.circuit.recycle_endpoint(x);
+        }
         Ok(Trial {
             hashed: pending,
             floating_group,
@@ -7695,7 +7710,16 @@ impl Simulator {
                 }
                 self.stats.rejection_reasons.lte += 1;
                 bracket = None;
-                scratch.recycle_trial(&self.circuit, &self.config, stage, last);
+                if algebraic_only
+                    && matches!(method, Method::BackwardEuler | Method::TrBdf2)
+                    && end - self.time <= self.behavioral_step_resolution()
+                    && self.circuit.has_storage()
+                {
+                    scratch.rejected_edge = Some(last);
+                    scratch.recycle_stage(&self.circuit, &self.config, stage);
+                } else {
+                    scratch.recycle_trial(&self.circuit, &self.config, stage, last);
+                }
                 continue;
             }
             // Keep the reference mesh's free-discharge safeguard separate

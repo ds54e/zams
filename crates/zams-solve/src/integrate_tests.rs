@@ -2428,37 +2428,53 @@ fn mid_sine_native_switch_keeps_trap_history() -> Result<()> {
 fn native_switch_probe_finishes_at_the_endpoint_even_if_midpoint_fails() -> Result<()> {
     let mut b = crate::CircuitBuilder::with_mock_model("switch_probe")?;
     let out = b.node("out");
-    b.add_osdi_instance("resistor", &[], &[], &[], &[out, crate::GROUND], 27.)?;
-    let config = switch_config(Method::SpiceTrap, 0.125, 1);
-    let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
-    sim.advance(1.)?;
-    let mut probe = NativeCurrentProbe {
-        worker: sim.circuit.worker_clone()?,
-        load: vec![],
-        private_scale: vec![None],
-    };
-    let mut endpoint = crate::circuit::EndpointSample::default();
-    endpoint.flow.push(6e-3);
-    let end = 1. + 0.5 * sim.behavioral_step_resolution();
-    // The fixture rejects 1.99 V and records every successful bias in
-    // its limiter state. Only the valid chord may waive the current LTE.
-    for (first, failed) in [(1., false), (0.98, true)] {
-        let score = sim.native_current_error(
-            &mut probe,
-            end,
-            [&[first], &[3.]],
-            &[-first * 1e-3],
-            &endpoint,
-        )?;
-        assert_eq!(score.is_some(), failed);
-        assert_eq!(
-            probe.worker.native_snapshot().unwrap()[0].1.state_values(),
-            [3.]
-        );
+    // Enough native callbacks to dispatch the probe across all four threads.
+    const COUNT: usize = 128;
+    for _ in 0..COUNT {
+        b.add_osdi_instance("resistor", &[], &[], &[], &[out, crate::GROUND], 27.)?;
     }
-    assert!(sim
-        .native_current_error(&mut probe, end, [&[1.], &[1.99]], &[-1e-3], &endpoint)
-        .is_err());
+    let c = b.build()?;
+    let run = |osdi_workers| -> Result<_> {
+        let config = switch_config(Method::SpiceTrap, 0.125, osdi_workers);
+        let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
+        sim.advance(1.)?;
+        let mut probe = NativeCurrentProbe {
+            worker: sim.circuit.worker_clone()?,
+            load: vec![],
+            private_scale: vec![None],
+        };
+        let mut endpoint = crate::circuit::EndpointSample::default();
+        let g = COUNT as f64 * 1e-3;
+        endpoint.flow.push(6. * g);
+        let end = 1. + 0.5 * sim.behavioral_step_resolution();
+        let mut trace = Vec::new();
+        // The fixture rejects 1.99 V and records every successful bias in
+        // its limiter state. Only the valid chord may waive the current LTE.
+        for (first, failed) in [(1., false), (0.98, true)] {
+            let score = sim.native_current_error(
+                &mut probe,
+                end,
+                [&[first], &[3.]],
+                &[-first * g],
+                &endpoint,
+            )?;
+            assert_eq!(score.is_some(), failed);
+            if let Some((_, _, error)) = score {
+                trace.push(error.to_bits());
+            }
+            let image = probe.worker.native_snapshot().unwrap();
+            assert_eq!(image.len(), COUNT);
+            for (_, state) in image.iter() {
+                assert_eq!(state.state_values(), [3.]);
+                trace.push(state.state_values()[0].to_bits());
+            }
+        }
+        assert!(sim
+            .native_current_error(&mut probe, end, [&[1.], &[1.99]], &[-g], &endpoint)
+            .is_err());
+        Ok((trace, sim.trajectory_hash))
+    };
+    assert_eq!(run(1)?, run(4)?);
     Ok(())
 }
 
@@ -2537,6 +2553,74 @@ RD d1 d {lead}"
             };
             assert_eq!(run(1)?, run(4)?);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn grounded_mos_shunts_keep_nodal_stamps_in_both_orientations() -> Result<()> {
+    for (p, n, bleeder) in [("0", "s", ""), ("s", "0", "RGS g s 10k")] {
+        let c = crate::parse_netlist(&format!(
+            ".model pm nmos vto=3 kp=20
+VBUS bus 0 48
+RL bus pad 1
+RD pad d 1m
+VG g 0 10
+M1 d g s s pm w=1 l=1
+{bleeder}
+RS {p} {n} 1m"
+        ))?;
+        let [p, n, pad, d] = [p, n, "pad", "d"].map(|name| c.node(name).unwrap());
+        assert_eq!(c.spice_resistor_probe(p, n, 1e-3).1, None);
+        assert!(c.spice_resistor_probe(pad, d, 1e-3).1.is_some());
+        let run = |threads| -> Result<_> {
+            let c = c.worker_clone()?;
+            c.set_osdi_workers(threads);
+            Ok(c.dc(0., &Backend::Auto)?
+                .into_iter()
+                .map(f64::to_bits)
+                .collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn half_bridge_low_side_milliohm_drain_keeps_quiescent_steps() -> Result<()> {
+    // The floating gate drive leaves MH as the only feed. With both
+    // channels off the identical junction leakages split the bus equally.
+    for (gate, expected) in [(10., 48.), (0., 24.)] {
+        let c = crate::parse_netlist(&format!(
+            ".model pm nmos vto=3 kp=1
+VBUS bus 0 48
+VH hi sw {gate}
+MH bus hi sw sw pm w=1 l=1
+RD sw d 1m
+ML d g 0 0 pm w=1 l=1
+VG g 0 PULSE(0 10 1u 10n 10n 900n 2u)"
+        ))?;
+        let [sw, d] = ["sw", "d"].map(|name| c.node(name).unwrap());
+        let lead = c.spice_resistor_probe(sw, d, 1e-3).1.unwrap();
+        let run = |osdi_workers| -> Result<_> {
+            let mut config = switch_config(Method::SpiceTrap, 5e-9, osdi_workers);
+            config.initial_step = 5e-11;
+            let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
+            let mut trace = Vec::new();
+            while sim.time < 50e-9 {
+                sim.step(50e-9)?;
+                assert!(sim.stats.accepted < 32);
+                assert!((sim.voltage(d) - expected).abs() < 1e-9);
+                // Low-side reverse leakage is IS + GMIN * Vd. Recovering it
+                // from the rounded milliohm drop loses picoamps at 48 V.
+                let current = sim.x[lead.0];
+                assert!((current - (1e-14 + 1e-12 * sim.voltage(d))).abs() < 1e-20);
+                trace.push([sim.time, sim.voltage(d), current].map(f64::to_bits));
+            }
+            assert_eq!(sim.stats.rejection_reasons.newton, 0);
+            Ok((trace, sim.trajectory_hash))
+        };
+        assert_eq!(run(1)?, run(4)?);
     }
     Ok(())
 }
@@ -3606,39 +3690,45 @@ fn osdi_limit_prev_state_after_breakpoint_rejection() -> Result<()> {
         GROUND,
         Source::Pwl(vec![(0., 0.125), (2., 0.4), (4., 1.)]),
     );
-    b.add_osdi_instance("resistor", &[], &[], &[], &[pin, GROUND], 27.)?;
-    let config = Config {
-        method: Method::SpiceTrap,
-        adaptive: false,
-        initial_step: 1.,
-        max_step: 1.,
-        ..Default::default()
+    for _ in 0..128 {
+        b.add_osdi_instance("resistor", &[], &[], &[], &[pin, GROUND], 27.)?;
+    }
+    let c = b.build()?;
+    let run = |osdi_workers| -> Result<_> {
+        let config = Config {
+            adaptive: false,
+            ..switch_config(Method::SpiceTrap, 1., osdi_workers)
+        };
+        let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
+        let mut trace = Vec::new();
+        let mut step = |sim: &mut Simulator, end, voltage| -> Result<()> {
+            let previous = sim.voltage(pin);
+            assert_eq!(sim.accepted_osdi_states(0).unwrap()[0], previous);
+            let (step, _) = sim.step(4.)?;
+            assert_eq!(step.end, end);
+            assert_eq!(sim.voltage(pin), voltage);
+            // The last two slots are recorded by the device at its first
+            // $limit call, before Newton can advance the limiter again.
+            for (_, image) in sim.accepted.native.as_ref().unwrap().iter() {
+                let state = image.state_values();
+                assert_eq!(state, [voltage, end, previous]);
+                trace.extend(state.iter().map(|v| v.to_bits()));
+            }
+            Ok(())
+        };
+        step(&mut sim, 1., 0.2625)?;
+        step(&mut sim, 2., 0.4)?;
+        assert!(sim.circuit.is_corner(sim.time));
+        assert_eq!(sim.stats.rejected, 0);
+        // The t=3 trial writes 0.7 V and reports its incoming 0.4 V as a
+        // 0.4 s bound. Halving the proposed step would land at 2.5 s.
+        step(&mut sim, 2.4, 0.52)?;
+        assert_eq!(sim.stats.rejection_reasons.bound_step, 1);
+        step(&mut sim, 3.4, 0.4 + 1.4 * 0.3)?;
+        assert_eq!(sim.stats.rejected, 1);
+        Ok((trace, sim.trajectory_hash))
     };
-    let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
-    let step = |sim: &mut Simulator, end, voltage| -> Result<()> {
-        let previous = sim.voltage(pin);
-        assert_eq!(sim.accepted_osdi_states(0).unwrap()[0], previous);
-        let (step, _) = sim.step(4.)?;
-        assert_eq!(step.end, end);
-        assert_eq!(sim.voltage(pin), voltage);
-        // The last two slots are recorded by the device at its first
-        // $limit call, before Newton can advance the limiter again.
-        assert_eq!(
-            sim.accepted_osdi_states(0).unwrap(),
-            [voltage, end, previous]
-        );
-        Ok(())
-    };
-    step(&mut sim, 1., 0.2625)?;
-    step(&mut sim, 2., 0.4)?;
-    assert!(sim.circuit.is_corner(sim.time));
-    assert_eq!(sim.stats.rejected, 0);
-    // The t=3 trial writes 0.7 V and reports its incoming 0.4 V as a
-    // 0.4 s bound. Halving the proposed step would land at 2.5 s.
-    step(&mut sim, 2.4, 0.52)?;
-    assert_eq!(sim.stats.rejection_reasons.bound_step, 1);
-    step(&mut sim, 3.4, 0.4 + 1.4 * 0.3)?;
-    assert_eq!(sim.stats.rejected, 1);
+    assert_eq!(run(1)?, run(4)?);
     Ok(())
 }
 
@@ -5677,21 +5767,66 @@ fn time_only_charge_controls_embedded_startup_and_history_lte() -> Result<()> {
         }
     }
 
-    // Q(t) with no dQ/dV takes the voltage stencil even on a native
-    // switch pin. At the edge the stage equals the new endpoint, but
-    // storage still requires the full 1/12 V interpolation error.
-    let (mut b, _, out) = native_switch_divider(crate::Source::Dc(1.), 1)?;
-    b.device(Box::new(TimeCharge([out], 2.)));
-    let config = switch_config(Method::BackwardEuler, 0.125, 1);
-    let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
-    sim.advance(1.)?;
-    let end = 1. + 0.5 * sim.behavioral_step_resolution();
-    let trial = sim
-        .trial(end, Method::BackwardEuler, false, false, &[])
-        .map_err(|e| e.cause)?;
-    let tol = sim.config.atol + sim.config.rtol * 2. / 3.;
-    assert!(trial.algebraic_only);
-    assert!((trial.error * tol - 1. / 12.).abs() < 1e-12);
+    struct CurrentStep([Node; 2]);
+    impl DeviceEval for CurrentStep {
+        fn behavioral_source(&self) -> Option<&str> {
+            Some("Bstep")
+        }
+        fn nodes(&self) -> &[Node] {
+            &self.0
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, stamp: &mut LocalStamp) -> EvalFlags {
+            let i = if p.time > 1. { 2. / 3. } else { 0.5 };
+            stamp.f.copy_from_slice(&[i, -i]);
+            EvalFlags::default()
+        }
+    }
+
+    // Q(t) with no dQ/dV takes the voltage stencil on both a native
+    // switch pin and a behavioral jump. At the edge the stage equals
+    // the new endpoint, but the first trial must retain the full defect.
+    let mut b = CircuitBuilder::new();
+    let out = b.node("out");
+    b.resistor(out, crate::GROUND, 1.);
+    b.device(Box::new(CurrentStep([crate::GROUND, out])));
+    let (native, _, pin) = native_switch_divider(crate::Source::Dc(1.), 1)?;
+    for (mut b, out) in [(native, pin), (b, out)] {
+        b.device(Box::new(TimeCharge([out], 2.)));
+        let c = b.build()?;
+        assert!(c.trap_storage(out.0) && !c.differential(out.0));
+        let run = |osdi_workers| -> Result<_> {
+            let config = switch_config(Method::BackwardEuler, 0.125, osdi_workers);
+            let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
+            sim.advance(1.)?;
+            assert!((sim.voltage(out) - 0.5).abs() < 1e-12);
+            let resolution = sim.behavioral_step_resolution();
+            let end = 1. + 0.5 * resolution;
+            let trial = sim
+                .trial(end, Method::BackwardEuler, false, false, &[])
+                .map_err(|e| e.cause)?;
+            let tol = sim.config.atol + sim.config.rtol * 2. / 3.;
+            assert!(trial.algebraic_only);
+            assert!((trial.error * tol - 1. / 12.).abs() < 1e-12);
+            let rejected = sim.stats.lte_rejected;
+            let edge = sim.step(1.25)?.0;
+            assert!(sim.stats.lte_rejected > rejected);
+            assert!((0.01 * resolution..=resolution).contains(&(edge.end - edge.start)));
+            let right = sim.voltage(out);
+            assert!((right - 2. / 3.).abs() < 1e-12);
+            sim.advance(1.25)?;
+            assert_eq!(sim.time, 1.25);
+            assert!((sim.voltage(out) - 2. / 3.).abs() < 1e-12);
+            let values = [trial.error, edge.end, right, sim.voltage(out)];
+            Ok((values.map(f64::to_bits), sim.trajectory_hash))
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
     Ok(())
 }
 

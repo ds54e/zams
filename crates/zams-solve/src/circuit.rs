@@ -1920,6 +1920,8 @@ impl CircuitBuilder {
         // Follow series feeds without crossing ground or treating a
         // grounded zero-volt current probe as a supply.
         let mut rails = std::collections::BTreeSet::new();
+        let mut mos_feeds = std::collections::BTreeSet::new();
+        let mut drains = std::collections::BTreeSet::new();
         let supply = self.init.len();
         let mut feeds = None;
         if self.series_branch_mode == SeriesBranchMode::Standard
@@ -1945,8 +1947,37 @@ impl CircuitBuilder {
                     }
                 }
             }
+            // In a half-bridge the high-side channel can bias the low-side
+            // drain even through off-state leakage. Protect the intervening
+            // lead only. Joining channels into paths would turn source
+            // returns into supply feeds and propagate through other devices.
+            let rail = paths.root(supply);
+            for (_, mos) in &self.mos1_group {
+                let [d, _, s, _] = mos.terminals;
+                if d.0 < supply && s.0 < supply {
+                    let (drain_fed, source_fed) =
+                        (paths.root(d.0) == rail, paths.root(s.0) == rail);
+                    if drain_fed != source_fed {
+                        mos_feeds.insert(if drain_fed { s } else { d });
+                    }
+                }
+            }
+            if !mos_feeds.is_empty() {
+                drains.extend(self.mos1_group.iter().map(|(_, m)| m.terminals[0]));
+            }
             feeds = Some(paths);
         }
+        let mut supply_link = |p: Node, n: Node| {
+            p.0 < supply
+                && n.0 < supply
+                && !rails.contains(&p)
+                && !rails.contains(&n)
+                && feeds.as_mut().is_some_and(|paths| {
+                    paths.root(p.0) == paths.root(supply)
+                        || mos_feeds.contains(&p) && drains.contains(&n)
+                        || mos_feeds.contains(&n) && drains.contains(&p)
+                })
+        };
         // Even a static divider can lose the reverse leakage across a
         // small RS. Use the DC limit there, and protect larger links
         // when an open switch or a winding can remove the return.
@@ -2012,12 +2043,7 @@ impl CircuitBuilder {
             let promote = match &weak {
                 Some(links) => self.probe_stiff_links || links[term],
                 None if (r <= Self::NONLINEAR_SERIES_LIMIT
-                    || r <= Self::DC_SERIES_LIMIT
-                        && !rails.contains(&p)
-                        && !rails.contains(&n)
-                        && feeds
-                            .as_mut()
-                            .is_some_and(|paths| paths.root(p.0) == paths.root(supply)))
+                    || r <= Self::DC_SERIES_LIMIT && supply_link(p, n))
                     && nonlinear
                     && injected.get(&p) != Some(&1)
                     && injected.get(&n) != Some(&1) =>
