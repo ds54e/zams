@@ -19899,7 +19899,7 @@ impl Circuit {
                     };
                     iter >= 12
                         && norm.is_finite()
-                        && trust_radius.is_none_or(|r| self.excursion_by(|i| y[i] - x[i]) <= r)
+                        && trust_radius.is_none_or(|r| self.excursion_by(|i| y[i] - x[i]) <= r.radius())
                         && self.deck_update(x, &y, w)
                         && (stalled || balanced_input(w))
                 } else {

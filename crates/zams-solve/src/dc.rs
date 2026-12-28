@@ -709,20 +709,11 @@ pub(super) struct TrustRegion {
     stale: usize,
 }
 
-// The shared Newton plateau check compares the undamped excursion in volts.
-impl PartialEq<TrustRegion> for f64 {
-    fn eq(&self, region: &TrustRegion) -> bool {
-        *self == region.radius
-    }
-}
-
-impl PartialOrd<TrustRegion> for f64 {
-    fn partial_cmp(&self, region: &TrustRegion) -> Option<std::cmp::Ordering> {
-        self.partial_cmp(&region.radius)
-    }
-}
-
 impl TrustRegion {
+    pub(super) fn radius(self) -> f64 {
+        self.radius
+    }
+
     fn stalled(&mut self, residual: f64, excursion: f64) -> bool {
         // A fixed leakage target S gives corrections S, S - radius, ...
         // Compare both drops to the start of the window. Near the trust
