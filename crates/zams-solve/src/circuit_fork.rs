@@ -224,14 +224,17 @@ impl Circuit {
         if uic {
             // Evaluate each integrated KVL row on the declared currents. The
             // assembled row includes orientation, scaling and mutual terms.
-            for &row in start.core.flux_loops.keys() {
-                let flux: f64 = start
+            for (&row, gauge) in &start.core.flux_loops {
+                let mut flux: f64 = start
                     .core
                     .g
                     .row(row.0)
                     .iter()
                     .map(|&(col, g)| g * start.core.init[col])
                     .sum();
+                if let Some(law) = &gauge.nonlinear {
+                    flux += law.value(&start.core.init);
+                }
                 if flux != 0. {
                     start.trapped_flux.push((row, flux));
                 }

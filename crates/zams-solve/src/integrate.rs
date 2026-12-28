@@ -6705,6 +6705,9 @@ impl Simulator {
         let prior_rejected = self.stats.rejected;
         let mut scratch = std::mem::take(&mut self.scratch);
         let had_rail_rows = self.circuit.rail_rows.is_some();
+        if self.time == 0. && self.at_initial_dc() && !self.config.uic {
+            self.circuit.retry_rail_rows(Some(&self.x));
+        }
         let mut result = self.step_locked(limit, next_break, report, &mut scratch);
         self.scratch = scratch;
         self.circuit.collect_limited_nr(&mut self.stats.limited_nr);
@@ -7388,7 +7391,7 @@ impl Simulator {
                         && !lte_rejected
                         && matches!(&e.cause, crate::api::AmsError::ProtocolViolation(msg) if msg == "Newton iteration limit")
                         && e.newton_time.is_some()
-                        && self.circuit.retry_rail_rows();
+                        && self.circuit.retry_rail_rows(None);
                     if retry_rails {
                         end = first_end;
                         bracket = None;

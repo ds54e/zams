@@ -52,6 +52,8 @@ pub use circuit_components::{
 #[path = "circuit/factors.rs"]
 mod factors;
 use factors::{CachedLinearLu, CachedNewtonLu, CachedSchur, FactorCaches, LuUpdates};
+#[path = "circuit/flux.rs"]
+mod flux;
 #[path = "circuit_fork.rs"]
 mod circuit_fork;
 #[path = "circuit_probe.rs"]
@@ -1772,7 +1774,7 @@ impl CircuitBuilder {
             // Across a floating supply even 0.1 S can lose picoampere
             // returns at line voltages. Screen the terminals below.
             SeriesBranchMode::Standard => 10.,
-            SeriesBranchMode::Dc => 1e-6,
+            SeriesBranchMode::Dc => Self::DC_SERIES_LIMIT,
         };
         if r <= limit && p != GROUND && n != GROUND && self.valid_port_pair(p, n) {
             // Nonlinear terminals may be registered later.
@@ -1905,6 +1907,12 @@ impl CircuitBuilder {
                     terminals.extend(d.0.nodes().iter().copied());
                 }
             }
+            // A static junction has no separate charge device.
+            if self.series_branch_mode == SeriesBranchMode::Dc {
+                for d in self.diodes.iter().filter(|d| d.area > 0.) {
+                    terminals.extend([d.p, d.n]);
+                }
+            }
         }
         // Even a static divider can lose the reverse leakage across a
         // small RS. Use the DC limit there, and protect larger links
@@ -1938,17 +1946,46 @@ impl CircuitBuilder {
             let (p, n, r) = self.resistors[i];
             contact(p, n, r)
         })).then(|| self.weak_return_links());
+        // A DC current source already prescribes the current at a passive
+        // leaf. In a static, current-driven network retain the one-hop KCL
+        // sum in dc::Leaf even when the voltage drop rounds to zero.
+        let mut injected = BTreeMap::new();
+        if self.series_branch_mode == SeriesBranchMode::Standard
+            && !self.probe_stiff_links
+            && !terminals.is_empty()
+            && self.kvl.is_empty()
+            && self.q.is_empty()
+            && self.arenas.is_empty()
+            && self.diodes.is_empty()
+            && self.switches.is_empty()
+            && self.smooth.is_empty()
+            && self.controlled_sources == 0
+            && self.sources.iter().all(|(_, _, s)| matches!(s, Source::Dc(_)))
+        {
+            for pin in self.sources.iter().flat_map(|&(p, n, _)| [p, n]) {
+                if pin != GROUND && !terminals.contains(&pin) {
+                    injected.insert(pin, 0);
+                }
+            }
+            for pin in self.linear_branches.iter().flat_map(|&(p, n, ..)| [p, n]) {
+                if let Some(degree) = injected.get_mut(&pin) {
+                    *degree += 1;
+                }
+            }
+        }
         for (index, term, start) in std::mem::take(&mut self.stiff_links) {
             let (p, n, r) = self.resistors[index];
             let promote = match &weak {
                 Some(links) => self.probe_stiff_links || links[term],
                 None if r <= Self::NONLINEAR_SERIES_LIMIT
-                    && (terminals.contains(&p) || terminals.contains(&n)) =>
+                    && (terminals.contains(&p) || terminals.contains(&n))
+                    && injected.get(&p) != Some(&1)
+                    && injected.get(&n) != Some(&1) =>
                 {
                     true
                 }
                 None if r <= 1e-6 || self.series_branch_mode != SeriesBranchMode::Standard => {
-                    self.probe_stiff_links
+                    self.probe_stiff_links || terminals.contains(&p) || terminals.contains(&n)
                 }
                 None => {
                     floating.contains(&p)
@@ -3244,7 +3281,11 @@ impl CircuitBuilder {
     fn constrain_parallel_flux(&mut self) -> Result<BTreeMap<Node, FluxLoop>> {
         let mut first = BTreeMap::new();
         let mut loops = BTreeMap::new();
-        for &(p, n, row, l) in &self.inductors {
+        // Prefer a scalar tree, including its mutual terms. Behavioral
+        // windings have no constant self-inductance to include in the scale.
+        let laws = self.winding_laws();
+        let behavioral = laws.iter().map(|(&row, &(p, n, _))| (p, n, row, 0.));
+        for (p, n, row, l) in self.inductors.iter().copied().chain(behavioral) {
             let (pin, tree, other) = *first.entry((p.min(n), p.max(n))).or_insert((p, row, l));
             if tree != row {
                 let sign = if pin == p { 1. } else { -1. };
@@ -3253,7 +3294,8 @@ impl CircuitBuilder {
                     FluxLoop {
                         tree,
                         sign,
-                        scale: l.max(other).recip(),
+                        scale: if other > 0. { l.max(other).recip() } else { 1. },
+                        nonlinear: None,
                     },
                 );
             }
@@ -3279,10 +3321,18 @@ impl CircuitBuilder {
             self.linear_branches[law.voltage_term].4 = 0.;
             false
         });
-        for (&row, gauge) in &loops {
+        for (&row, gauge) in &mut loops {
+            if let Some(&(_, _, index)) = laws.get(&row) {
+                let tree = laws
+                    .get(&gauge.tree)
+                    .map(|&(_, _, i)| self.devices[i].clone());
+                self.bind_flux_constraint(index, gauge, tree);
+            }
             for (branch, weight) in [(row, gauge.scale), (gauge.tree, -gauge.sign * gauge.scale)] {
-                for &(col, l) in &flux[&branch] {
-                    self.stamp_vccs(row, GROUND, col, GROUND, weight * l);
+                if let Some(terms) = flux.get(&branch) {
+                    for &(col, l) in terms {
+                        self.stamp_vccs(row, GROUND, col, GROUND, weight * l);
+                    }
                 }
             }
         }
@@ -4309,6 +4359,7 @@ struct NumericalPlans {
     capacitive_drives: std::sync::OnceLock<Vec<usize>>,
     exp_projection: std::sync::OnceLock<Vec<(f64, f64)>>,
     charge_branches: std::sync::OnceLock<Vec<bool>>,
+    rail_conductance: std::sync::OnceLock<BTreeMap<usize, f64>>,
     diode_plates: std::sync::OnceLock<BTreeMap<usize, Vec<usize>>>,
     algebraic_osdi_pins: std::sync::OnceLock<Vec<bool>>,
     history_lte: std::sync::OnceLock<HistoryLte>,
@@ -4406,6 +4457,7 @@ struct FluxLoop {
     tree: Node,
     sign: f64,
     scale: f64,
+    nonlinear: Option<Arc<flux::ParallelFlux>>,
 }
 
 #[derive(Clone, Debug)]
@@ -9320,9 +9372,8 @@ impl Circuit {
             if residual <= tolerance {
                 return false;
             }
-            !self.differential(i)
-                || w.transient_roundoff(i, y, &self.core, Some((reduced, k, stamp)))
-                    .is_none_or(|floor| residual > tolerance + floor)
+            self.balance_roundoff(w, i, y, Some((reduced, k, stamp)))
+                .is_none_or(|floor| residual > tolerance + floor)
         };
         let balanced = if can_screen {
             !BalanceScreen::rows(&w.newton_scratch.inconclusive).any(|i| failed(i, w))
@@ -12768,28 +12819,35 @@ impl Workspace {
         if norm == 0. || norm >= crate::linear::ETA_FLOOR {
             return None;
         }
-        let mut live;
-        let a = if self.direct_csc {
+        let live = if self.direct_csc {
             let slots = Self::direct_csc_slots(&mut self.sparse, self.condense.as_deref());
             let values = Self::direct_csc_values(self.native.as_ref(), self.fused.as_ref());
-            live = self.matrix.clone();
-            for ((_, v), &slot) in live.entries_mut().iter_mut().zip(slots) {
-                *v = values[slot];
+            if slots.len() != self.matrix.nnz() || values.len() != slots.len() {
+                return None;
             }
-            &live
+            let mut live = self.matrix.clone();
+            for ((_, v), &slot) in live.entries_mut().iter_mut().zip(slots) {
+                *v = *values.get(slot)?;
+            }
+            Some(live)
         } else {
-            self.system(eq).0
+            None
         };
+        let (matrix, rhs) = self.system(eq);
+        let a = live.as_ref().unwrap_or(matrix);
+        if a.dim() != rhs.len() {
+            return None;
+        }
         let lift = 2_f64.powi(512);
-        let rhs: Vec<_> = self.rhs.iter().map(|b| b * lift).collect();
+        let lifted: Vec<_> = rhs.iter().map(|b| b * lift).collect();
         let mut lu = Factorization::with_workers(a, plan, self.workers).ok()?;
-        let (mut y, mut metrics) = lu.solve(a, &rhs).ok()?;
+        let (mut y, mut metrics) = lu.solve(a, &lifted).ok()?;
         // Never cache the failed sparse factor for another history RHS.
         metrics.sparse_fallback |= lu.sparse_numeric().is_some();
         for v in &mut y {
             *v /= lift;
         }
-        for (i, &b) in self.rhs.iter().enumerate() {
+        for (i, &b) in rhs.iter().enumerate() {
             let row = a.row(i);
             let (r, _, peak) = crate::linear::compensated_row(row.iter().copied(), &y, b);
             // Half a quantum each for the rounded unknown and product.
@@ -13720,7 +13778,7 @@ impl Circuit {
     /// Effective SPICE resistance and the current row of a series stamp.
     /// Recover jumper currents directly since Vp - Vn can round to zero.
     pub fn spice_resistor_probe(&self, p: Node, n: Node, r: f64) -> (f64, Option<Node>) {
-        let row = if r.abs() <= CircuitBuilder::NONLINEAR_SERIES_LIMIT {
+        let row = if r.abs() <= CircuitBuilder::DC_SERIES_LIMIT {
             self.core
                 .resistor_branches
                 .iter()
@@ -15525,11 +15583,57 @@ impl Circuit {
             driven
         })[i]
     }
-    // On a stiff supply, the assembled diagonal times Vdd can cancel
-    // thousands of amps of off-diagonal terms down to a leakage current.
-    // After ordinary cutbacks fail, evaluate those algebraic rows in
-    // branch order, using the same voltage differences as unlimited KCL.
-    pub(crate) fn retry_rail_rows(&mut self) -> bool {
+    // At an ideal supply the conductance diagonal times Vdd can cancel
+    // thousands of amps down to leakage. Only count actual resistive feeds,
+    // excluding explicit branch currents and native limiter rows.
+    fn rail_conductance(&self) -> &BTreeMap<usize, f64> {
+        self.core.plans.rail_conductance.get_or_init(|| {
+            let mut rails = BTreeMap::new();
+            for (law, _) in self.startup_voltage_sources() {
+                let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
+                if let Some((pin, _)) = circuit_components::grounded_rail(p, n) {
+                    if !self.trap_storage(pin.0) {
+                        rails.insert(pin.0, 0.);
+                    }
+                }
+            }
+            for &i in self.core.layouts.iter().flat_map(|l| l.rows()) {
+                rails.remove(&i);
+            }
+            if rails.is_empty() {
+                return rails;
+            }
+            for (index, &(p, n, r)) in self.core.resistors.iter().enumerate() {
+                if p == GROUND
+                    || n == GROUND
+                    || p == n
+                    || r <= 0.
+                    || self.core.resistor_branches.contains_key(&index)
+                {
+                    continue;
+                }
+                for pin in [p, n] {
+                    if let Some(g) = rails.get_mut(&pin.0) {
+                        *g += r.recip();
+                    }
+                }
+            }
+            rails.retain(|_, g| *g > 0.);
+            rails
+        })
+    }
+
+    fn rail_roundoff(&self, i: usize, y: &[f64]) -> Option<f64> {
+        if !self.traits().osdi || self.evolution.is_some() || !self.core.shorts.is_empty() {
+            return None;
+        }
+        let floor = 8. * f64::EPSILON * y[i].abs() * self.rail_conductance().get(&i)?;
+        floor.is_finite().then_some(floor)
+    }
+
+    // Use branch differences from the first step if the known DC bias
+    // exhausts ABSTOL. Retain the late retry for initially quiet rails.
+    pub(crate) fn retry_rail_rows(&mut self, bias: Option<&[f64]>) -> bool {
         if self.rail_rows.is_some()
             || !self.traits().osdi
             || self.evolution.is_some()
@@ -15539,28 +15643,17 @@ impl Circuit {
         {
             return false;
         }
-        let mut rows = vec![false; self.core.init.len()];
-        for (law, _) in self.startup_voltage_sources() {
-            let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
-            if let Some((pin, _)) = circuit_components::grounded_rail(p, n) {
-                rows[pin.0] = !self.trap_storage(pin.0);
-            }
-        }
-        // Only rows completely determined by non-native flow can be
-        // rebuilt without disturbing the current limiter linearization.
-        for &i in self.core.layouts.iter().flat_map(|l| l.rows()) {
-            rows[i] = false;
-        }
-        let mut rails = Vec::new();
-        for &(p, n, _) in &self.core.resistors {
-            if p != GROUND && n != GROUND {
-                for pin in [p, n] {
-                    if std::mem::take(&mut rows[pin.0]) {
-                        rails.push(pin.0);
-                    }
-                }
-            }
-        }
+        let rails: Vec<_> = self
+            .rail_conductance()
+            .keys()
+            .copied()
+            .filter(|&i| {
+                bias.is_none_or(|x| {
+                    self.rail_roundoff(i, x)
+                        .is_some_and(|f| f > self.current_tolerance())
+                })
+            })
+            .collect();
         if rails.is_empty() {
             return false;
         }
@@ -15568,10 +15661,35 @@ impl Circuit {
         true
     }
 
-    fn voltage_source_roundoff(&self, w: &Workspace, i: usize, y: &[f64]) -> Option<f64> {
-        self.voltage_source_pins(i)?
-            .into_iter()
-            .filter(|&row| row != GROUND && self.differential(row.0))
+    fn balance_roundoff(
+        &self,
+        w: &Workspace,
+        i: usize,
+        y: &[f64],
+        reduced: Option<(&ReducedNewton, f64, &[f64])>,
+    ) -> Option<f64> {
+        if self.differential(i) {
+            w.transient_roundoff(i, y, &self.core, reduced)
+        } else {
+            self.rail_roundoff(i, y)
+        }
+    }
+
+    fn voltage_source_roundoff(
+        &self,
+        w: &Workspace,
+        i: usize,
+        y: &[f64],
+        allow_charge: bool,
+    ) -> Option<f64> {
+        let pins = self.voltage_source_pins(i)?;
+        if let Some((pin, _)) = circuit_components::grounded_rail(pins[0], pins[1]) {
+            if !self.differential(pin.0) {
+                return self.rail_roundoff(pin.0, y);
+            }
+        }
+        pins.into_iter()
+            .filter(|&row| allow_charge && row != GROUND && self.differential(row.0))
             .filter_map(|row| w.transient_roundoff(row.0, y, &self.core, None))
             .reduce(f64::max)
     }
@@ -19128,6 +19246,13 @@ impl Circuit {
                     }
                 }
                 let assembly = start.elapsed();
+                let retry_subnormal = |w: &mut Workspace, err| {
+                    if transient {
+                        w.retry_subnormal_transient(eq, plan).ok_or(err)
+                    } else {
+                        Err(err)
+                    }
+                };
                 if let Equation::Transient(k, _) = eq {
                     if w.constant_devices.is_some()
                         && !self.traits().nonlinear()
@@ -19160,7 +19285,7 @@ impl Circuit {
                         })();
                         let reused = reused && solved.is_ok();
                         let (y, mut metrics) = solved
-                            .or_else(|e| w.retry_subnormal_transient(eq, plan).ok_or(e))
+                            .or_else(|e| retry_subnormal(w, e))
                             .map_err(|e| w.failed_solve(e, eq, delta, x))?;
                         metrics.assembly = assembly;
                         metrics.reused_factor = reused;
@@ -19211,10 +19336,8 @@ impl Circuit {
                     if self.traits().osdi && matches!(eq, Equation::Dc(_)) {
                         *factors = None;
                         dc::retry_access_kcl(&w.matrix, &w.rhs, &self.core, plan).ok_or(err)
-                    } else if transient {
-                        w.retry_subnormal_transient(eq, plan).ok_or(err)
                     } else {
-                        Err(err)
+                        retry_subnormal(w, err)
                     }
                 });
                 // Check that the conservative DC screen covers every small
@@ -19379,19 +19502,17 @@ impl Circuit {
                         if small(i, a - b, *b) {
                             return true;
                         }
-                        // Only relax the update screen. Chord defects and
-                        // unlimited balance still use their original checks.
-                        // After repeated full TRAL iterations a voltage
-                        // source can alternate by a few ulps of k*Q on its
-                        // incident plate. Apply the same local bound as in
-                        // reduced Newton before testing unlimited KCL.
-                        if transient
-                            && (self.reduced_newton || (self.tral.is_some() && iter >= 8))
-                            && self.source_branch(i)
-                        {
-                            return self.voltage_source_roundoff(w, i, &y).is_some_and(|floor| {
-                                (a - b).abs() <= abstol.min(atol) + rtol * b.abs() + floor
-                            });
+                        // A grounded source carries its resistive rail's
+                        // cancellation error. Keep the existing k*Q allowance
+                        // for reduced Newton and repeated full TRAL iterations.
+                        if transient && self.source_branch(i) {
+                            let allow_charge =
+                                self.reduced_newton || (self.tral.is_some() && iter >= 8);
+                            return self
+                                .voltage_source_roundoff(w, i, &y, allow_charge)
+                                .is_some_and(|floor| {
+                                    (a - b).abs() <= abstol.min(atol) + rtol * b.abs() + floor
+                                });
                         }
                         // Leakage through off devices can leave a weak node
                         // jittering in common mode. If any voltage needs
@@ -20137,10 +20258,8 @@ impl Circuit {
                 if r.abs() <= tolerance {
                     return true;
                 }
-                self.differential(i)
-                    && workspace
-                        .transient_roundoff(i, y, &self.core, None)
-                        .is_some_and(|floor| r.abs() <= tolerance + floor)
+                self.balance_roundoff(workspace, i, y, None)
+                    .is_some_and(|floor| r.abs() <= tolerance + floor)
             };
             let balanced = all_rows(y.len(), workspace.workers, row_balanced)?;
             if !balanced
@@ -21596,6 +21715,37 @@ mod limited_nr_tests {
                 ..Default::default()
             }
         }
+    }
+
+    #[test]
+    fn dc_series_links_preserve_nonlinear_terminal_currents() -> Result<()> {
+        for r in [1e-3, 0.1] {
+            let run = |threads| -> Result<_> {
+                let mut b = CircuitBuilder {
+                    series_branch_mode: SeriesBranchMode::Dc,
+                    ..Default::default()
+                };
+                let [src, p, n, load] = ["src", "p", "n", "load"].map(|s| b.node(s));
+                b.voltage(src, GROUND, Source::Dc(1.));
+                b.spice_resistor(p, src, r);
+                b.spice_resistor(src, n, r);
+                b.spice_resistor(src, load, r);
+                b.resistor(load, GROUND, 1e3);
+                b.device(Box::new(Junction([p], Default::default())));
+                b.diode(GROUND, n, 1e-14, 0.026);
+                let c = b.build()?;
+                let forward = c.spice_resistor_probe(p, src, r).1.unwrap();
+                let reverse = c.spice_resistor_probe(src, n, r).1.unwrap();
+                assert_eq!(c.spice_resistor_probe(src, load, r).1, None);
+                c.set_osdi_workers(threads);
+                let x = c.dc(0., &Backend::Auto)?;
+                assert!((x[p.0] - 1. - r * x[forward.0]).abs() < 1e-14);
+                assert!((x[reverse.0] - 1e-14).abs() < 1e-20);
+                Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+            };
+            assert_eq!(run(1)?, run(4)?);
+        }
+        Ok(())
     }
 
     #[test]

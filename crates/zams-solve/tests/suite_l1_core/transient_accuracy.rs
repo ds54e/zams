@@ -176,6 +176,148 @@ R4 c 0 50
 }
 
 #[test]
+fn parallel_behavioral_windings_match_flux_and_incremental_inductance() -> Result<()> {
+    // Match the two L-card stamps: V - dPhi/dt and V - L(i) * ddt(i).
+    struct Winding(Vec<Node>);
+    impl DeviceEval for Winding {
+        fn nodes(&self) -> &[Node] {
+            &self.0
+        }
+        fn behavioral_source(&self) -> Option<&str> {
+            Some("l1")
+        }
+        fn is_time_invariant(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            self.0.len() == 4
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            true
+        }
+        fn charge_entry(&self, row: usize, col: usize) -> bool {
+            if self.has_nonlinear_resist() {
+                (row, col) == (3, 2)
+            } else {
+                row < 2
+            }
+        }
+        fn charge_conserving_terminals(&self) -> bool {
+            false
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+            let i = p.x[1];
+            if self.has_nonlinear_resist() {
+                let (z, rate) = (p.x[2], p.x[3]);
+                let l = 1e-3 * (1. + 0.1 * i);
+                s.f.copy_from_slice(&[l * rate, -l * rate, z - i, rate]);
+                s.jf[1] = 1e-4 * rate;
+                s.jf[3] = l;
+                s.jf[5] = -s.jf[1];
+                s.jf[7] = -l;
+                s.jf[9] = -1.;
+                s.jf[10] = 1.;
+                s.jf[15] = 1.;
+                s.q[3] = -z;
+                s.jq[14] = -1.;
+            } else {
+                s.q[0] = 1e-3 * i + 1e-6 * i.powi(3);
+                s.q[1] = -s.q[0];
+                s.jq[1] = 1e-3 + 3e-6 * i * i;
+                s.jq[3] = -s.jq[1];
+            }
+            EvalFlags::default()
+        }
+    }
+
+    for differential in [false, true] {
+        let mut b = CircuitBuilder::new();
+        let a = b.node("a");
+        b.named_current(
+            "i1",
+            GROUND,
+            a,
+            Source::Pwl(vec![(0., 3.), (100e-6, 0.)]),
+            Complex64::new(1., 0.),
+        )?;
+        let i1 = b.dependent_voltage("l1", a, GROUND)?;
+        let mut nodes = vec![GROUND, i1];
+        if differential {
+            nodes.extend([b.aux_unknown(), b.aux_unknown()]);
+        }
+        b.device(Box::new(Winding(nodes)));
+        let i2 = b.inductor(GROUND, a, 2e-3);
+        b.ic(i1, 1.);
+        b.ic(i2, -2.);
+        let c = b.build()?;
+        let flux = |i: f64| {
+            if differential {
+                1e-3 * (i + 0.05 * i * i)
+            } else {
+                1e-3 * i + 1e-6 * i.powi(3)
+            }
+        };
+        let run = |osdi_workers| -> Result<_> {
+            let c = c.worker_clone()?;
+            c.set_osdi_workers(osdi_workers);
+            let backend = linear::Backend::Auto;
+            let x = c.dc(0., &backend)?;
+            let i = x[i1.0];
+            assert!((i - x[i2.0] - 3.).abs() < 1e-12);
+            assert!((flux(i) + 2e-3 * x[i2.0]).abs() < 1e-14);
+            let slope = if differential {
+                1e-3 + 1e-4 * i
+            } else {
+                1e-3 + 3e-6 * i * i
+            };
+            let ac =
+                c.map_ac_frequencies(&[0., 1e3], None, osdi_workers, &backend, |p| p.x[i1.0])?;
+            for value in &ac {
+                assert!((value.re - 2e-3 / (2e-3 + slope)).abs() < 1e-12);
+                assert!(value.im.abs() < 1e-12);
+            }
+            let config = Config {
+                osdi_workers,
+                initial_step: 1e-6,
+                max_step: 1e-6,
+                ..Default::default()
+            };
+            let mut hashes = Vec::new();
+            for uic in [false, true] {
+                let trapped = if uic { flux(1.) - 4e-3 } else { 0. };
+                let mut sim = Simulator::new(
+                    c.worker_clone()?,
+                    Config {
+                        uic,
+                        ..config.clone()
+                    },
+                    vec![],
+                    true,
+                )?;
+                sim.advance(50e-6)?;
+                assert!((sim.voltage(i1) - sim.voltage(i2) - 1.5).abs() < 1e-10);
+                assert!((flux(sim.voltage(i1)) + 2e-3 * sim.voltage(i2) - trapped).abs() < 1e-13);
+                let mut probes = sim.circuit.waveform_probes();
+                probes.branch_power("l1")?;
+                let mut power = [0.];
+                probes.sample(&sim.x, &mut power)?;
+                assert_eq!(power[0], sim.voltage(a) * sim.voltage(i1));
+                hashes.push(sim.trajectory_hash);
+            }
+            Ok((
+                i.to_bits(),
+                ac.iter()
+                    .map(|z| [z.re.to_bits(), z.im.to_bits()])
+                    .collect::<Vec<_>>(),
+                hashes,
+            ))
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn rl_pulse_decays_through_subnormal_currents() -> Result<()> {
     let deck = parse_spice_str(
         "RL decay
@@ -210,6 +352,11 @@ L1 b 0 1u
     for backend in [linear::Backend::Auto, linear::Backend::Sparse] {
         assert_eq!(run(1, backend.clone())?, run(4, backend)?);
     }
+    let schur = |num_workers| linear::Backend::Schur {
+        border: vec![2],
+        num_workers,
+    };
+    assert_eq!(run(1, schur(1))?, run(4, schur(4))?);
     Ok(())
 }
 
@@ -387,6 +534,60 @@ C1 {p} {n} 100m
             }
             sim.step(100e-6)?;
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn resistive_osdi_supply_converges_without_newton_cutbacks() -> Result<()> {
+    use std::fmt::Write;
+    let Some(path) = bsim4::library() else {
+        return Ok(());
+    };
+    let mut src = String::from(
+        "Resistive PMOS feeds
+.model mn bsim4_ecl type=1 vth0=.5 k1=.53 k2=-.0186
+.model mp bsim4_ecl type=-1 vth0=-.5 k1=.53 k2=-.0186
+Vdd dd 0 1.8
+Vin in 0 PWL(0 0 50p 0 90p 1.8)
+",
+    );
+    for k in 1..=100 {
+        writeln!(
+            src,
+            "R{k} dd d{k} 0.1
+Mp{k} o{k} in d{k} d{k} mp l=160n w=1.1u
+Mn{k} o{k} in 0 0 mn l=160n w=1.1u
+C{k} o{k} 0 4f"
+        )
+        .unwrap();
+    }
+    // An unrelated built-in device disables the branch-order retry.
+    for extra in ["", "D1 x 0 dm\nRx x 0 1k\n.model dm D(cjo=1p)"] {
+        let mut deck = parse_spice_str(&format!("{src}{extra}\n.tran 10p .3n"), None)?;
+        deck.libraries.push(path.clone());
+        let run = |threads| -> Result<_> {
+            let mut sim = simulator(&deck, threads)?;
+            let out = sim.circuit.node("o1").unwrap();
+            let mut fall = None;
+            while sim.time < 3e-10 {
+                let step = sim.step(3e-10)?.0;
+                if step.first[out.0] > 0.9 && step.last[out.0] <= 0.9 {
+                    let v = Quadratic::through(
+                        step.first[out.0] - 0.9,
+                        step.stage[out.0] - 0.9,
+                        step.last[out.0] - 0.9,
+                        step.middle,
+                    );
+                    fall = Some(step.time_at(v.roots()[0]));
+                }
+            }
+            let tf = fall.unwrap();
+            assert!((tf - 95.81e-12).abs() < 0.5e-12, "{tf:e}");
+            assert_eq!(sim.stats.rejection_reasons.newton, 0);
+            Ok((sim.trajectory_hash, tf.to_bits()))
+        };
+        assert_eq!(run(1)?, run(4)?);
     }
     Ok(())
 }
@@ -1043,18 +1244,16 @@ V1 a 0 PULSE(0 1 1u .1u .2u 2u 5u)
 
 #[test]
 fn ccvs_driving_floating_capacitor_preserves_charge_in_either_order() -> Result<()> {
-    let cards = "V1 a 0 PULSE(0 1 1u .1u .2u 2u 5u)
-RG y 0 50k
-C0 y x 1n
-C1 0 a 10p
-H1 e 0 V1 50
-RE e x 1k";
-    let reversed = cards.lines().rev().collect::<Vec<_>>().join("\n");
-    // A diode loading the ideal output leaves the RC solution unchanged,
-    // but the first differentiated solve is now a Newton trial.
-    let loaded = format!("{cards}\nD1 e 0 dm\n.model dm D");
-    for order in [cards, &reversed, &loaded] {
-        check_transient_methods(&format!("CCVS\n{order}\n.tran 50n 10u"), |sim| {
+    let cards = [
+        "V1 a 0 PULSE(0 1 1u .1u .2u 2u 5u)",
+        "RG y 0 50k",
+        "C0 y x 1n",
+        "C1 0 a 10p",
+        "H1 e 0 V1 50",
+        "RE e x 1k",
+    ];
+    let check = |order: &str, stop: &str| {
+        check_transient_methods(&format!("CCVS\n{order}\n.tran 50n {stop}"), |sim| {
             let [e, x, y] = ["e", "x", "y"].map(|name| sim.circuit.node(name).unwrap());
             sim.advance(1e-6)?;
             let step = sim.step(1.05e-6)?.0;
@@ -1065,7 +1264,43 @@ RE e x 1k";
             assert!((sim.voltage(e) + 5e-3).abs() < 1e-13);
             assert!((sim.voltage(sim.circuit.branch("v1").unwrap()) + 1e-4).abs() < 1e-14);
             Ok(())
-        })?;
+        })
+    };
+    // Enumerate all 6! orders. Each successive digit selects one of the
+    // remaining cards. Stop after the first corner for the extra orders.
+    let mut reversed = cards;
+    reversed.reverse();
+    for index in 0..720 {
+        let mut order = cards;
+        let mut n = index;
+        for i in 0..order.len() {
+            let remaining = order.len() - i;
+            order.swap(i, i + n % remaining);
+            n /= remaining;
+        }
+        let full = order == cards || order == reversed;
+        let text = order.join("\n");
+        check(&text, if full { "10u" } else { "1.05u" })?;
+        // Loading the ideal output leaves the RC solution unchanged,
+        // but the first differentiated solve is now a Newton trial.
+        if full || index < cards.len() {
+            check(&format!("{text}\nD1 e 0 dm\n.model dm D"), "10u")?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nonlinear_floating_capacitor_rejects_undetermined_common_mode() -> Result<()> {
+    // The driven capacitor needs a differentiated solve. Neither the
+    // diode nor the floating capacitor determines the common mode of x,y.
+    let c = parse_netlist("V1 a 0 PWL(0 0 1u 1)\nC1 a 0 10p\nC0 x y 1n\nD1 x y dm\n.model dm D")?;
+    for threads in [1, 4] {
+        c.set_osdi_workers(threads);
+        let e = c
+            .solve_consistent_ic_at_jump(0., &c.initial(), &linear::Backend::Auto)
+            .unwrap_err();
+        assert!(e.to_string().contains("underdetermined jump state"), "{e}");
     }
     Ok(())
 }

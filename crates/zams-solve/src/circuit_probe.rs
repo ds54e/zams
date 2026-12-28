@@ -77,16 +77,17 @@ impl WaveformProbes<'_> {
     pub fn branch_power(&mut self, name: &str) -> Result<()> {
         let core = &self.circuit.core;
         let row = self.branch(name)?;
-        let (p, n) = if let Ok(i) = core.kvl.binary_search_by_key(&row, |k| k.row) {
-            let (_, _, p, n, _) = core.linear_branches[core.kvl[i].voltage_term];
-            (p, n)
-        } else if let Ok(i) = core.inductors.binary_search_by_key(&row, |l| l.2) {
-            // Parallel windings may have a flux constraint in place of KVL.
-            let (p, n, ..) = core.inductors[i];
-            (p, n)
-        } else {
-            return Err(error("missing branch terminals"));
-        };
+        // A parallel chord keeps its current but shares the tree's KVL.
+        let (tree, sign) = core
+            .flux_loops
+            .get(&row)
+            .map_or((row, 1.), |g| (g.tree, g.sign));
+        let i = core
+            .kvl
+            .binary_search_by_key(&tree, |k| k.row)
+            .map_err(|_| error("missing branch terminals"))?;
+        let (_, _, p, n, _) = core.linear_branches[core.kvl[i].voltage_term];
+        let (p, n) = if sign > 0. { (p, n) } else { (n, p) };
         self.observe([p, n, row])?;
         self.products.push((self.width, p, n, row));
         self.width += 1;
