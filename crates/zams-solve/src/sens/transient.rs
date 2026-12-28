@@ -2,27 +2,29 @@
 use super::*;
 use crate::adjoint::ScopedParam;
 
+#[path = "terminal.rs"]
+mod terminal;
+
 impl crate::Simulator {
     /// Differentiate the terminal voltage on the accepted grid using bounded
-    /// checkpoint and replay windows. Scalar grid and event metadata still
-    /// grow with the number of accepted steps. For an explicit window size
-    /// use [crate::checkpointed_transient_sensitivity].
+    /// checkpoint and replay windows. Runs longer than one window return an
+    /// empty `grid`. Use [crate::checkpointed_transient_sensitivity] to retain
+    /// every accepted step for frozen-grid experiments.
     pub fn transient_sensitivity(
         &mut self,
         stop: f64,
         output: Node,
         params: &[crate::adjoint::TransientParameter],
     ) -> Result<crate::CheckpointSensitivity> {
-        // 1024 snapshots cover a million steps with one replay per window.
-        // For wide circuits target 64 MiB for the snapshot and state vectors
-        // counted by CheckpointSensitivity (ten per frame plus x, q, qdot).
+        // Cap both checkpoint count and window length. For wide circuits
+        // target 64 MiB for the snapshot headers and state vectors counted
+        // by CheckpointSensitivity (ten per frame plus x, q, qdot).
         let bytes = size_of::<crate::SimSnapshot>()
             .saturating_add(size_of_val(self.x.as_ref()).saturating_mul(11))
             .saturating_add(size_of_val(self.accepted_charge()))
             .saturating_add(size_of_val(self.accepted_qdot()));
         let budget = (64 * 1024 * 1024 / bytes).clamp(1, 1024);
-        let schedule = crate::CheckpointSchedule::new(budget)?;
-        crate::checkpointed_transient_sensitivity(self, stop, output, params, schedule)
+        terminal::solve(self, stop, output, params, budget)
     }
 }
 
@@ -122,7 +124,17 @@ impl Circuit {
         parameter: &DcMismatchParameter,
         samples: impl Iterator<Item = (f64, &'a [f64], u32, &'a [(f64, f64)])>,
     ) -> Result<DcMismatchDerivative> {
-        let mut derivative = 0.;
+        self.accumulate_transient::<false>(parameter, samples, 0.)
+    }
+
+    // Continue the same sum across windows, including every individual row
+    // of a multi-stamp parameter. Adding window subtotals changes rounding.
+    fn accumulate_transient<'a, const TERMINAL: bool>(
+        &self,
+        parameter: &DcMismatchParameter,
+        samples: impl Iterator<Item = (f64, &'a [f64], u32, &'a [(f64, f64)])>,
+        mut derivative: f64,
+    ) -> Result<DcMismatchDerivative> {
         let weight = |w: &[(f64, f64)], row: Node| if row == GROUND { (0., 0.) } else { w[row.0] };
         let contract = |w: &[(f64, f64)], rows: Pair, df, dq| {
             let (fp, qp) = weight(w, rows.0);
@@ -217,21 +229,27 @@ impl Circuit {
                         }
                     }
                     nominal
-                } else if let Some((mos, gate, axis)) = unique(
+                } else if let Some((mos, gate, stamps, axis)) = unique(
                     self.core.sens_devices.iter().filter_map(|(name, dev)| {
-                        let Device::Mos1(mos, gate, ..) = dev else {
+                        let Device::Mos1(mos, gate, stamps) = dev else {
                             return None;
                         };
                         let (base, axis) = key.rsplit_once('.')?;
-                        (name.eq_ignore_ascii_case(base) && matches!(axis, "w" | "l"))
-                            .then_some((mos, gate, axis))
+                        (name.eq_ignore_ascii_case(base)
+                            && ((TERMINAL && axis != "rs") || matches!(axis, "w" | "l")))
+                        .then_some((mos, gate, stamps, axis))
                     }),
                     name,
                 )? {
                     // Same local geometry and Meyer charges as the checkpointed path.
-                    let partial =
-                        crate::checkpoint_sens::MosPartial::new(mos, gate.as_deref(), axis, 1.)
-                            .ok_or_else(unknown)?;
+                    let axis = if axis == "vth0" { "vto" } else { axis };
+                    let partial = crate::checkpoint_sens::MosPartial::new(
+                        mos,
+                        gate.as_deref(),
+                        axis,
+                        mos.multiplier,
+                    )
+                    .ok_or_else(unknown)?;
                     let mut stamp = crate::LocalStamp::default();
                     for (t, x, flags, w) in samples {
                         let mut add = |nodes: &[Node], stamp: &crate::LocalStamp| {
@@ -246,6 +264,38 @@ impl Circuit {
                             gate.partial(axis, x, &mut stamp);
                             add(&gate.nodes, &stamp);
                         }
+                        if axis == "m" {
+                            // The multiplier also scales extrinsic conductance
+                            // (or the branch resistance) and junction charge.
+                            let rows = |p, n| (self.residual_row(p), self.residual_row(n));
+                            for index in stamps.series.clone() {
+                                let (p, n, r) = self.core.resistors[index];
+                                let (p, n, gain) = match self.core.resistor_branches.get(&index) {
+                                    Some(&branch) => (branch, GROUND, r / partial.nominal),
+                                    None => (p, n, r.recip() / partial.nominal),
+                                };
+                                let df = gain * (voltage(x, p) - voltage(x, n));
+                                derivative += contract(w, rows(p, n), df, 0.);
+                            }
+                            let end = stamps.channel;
+                            for d in &self.core.devices[end - stamps.junctions..end] {
+                                let &[p, n] = d.0.nodes() else {
+                                    return Err(unknown());
+                                };
+                                d.0.evaluate(
+                                    &crate::EvalPoint {
+                                        x: &[voltage(x, p), voltage(x, n)],
+                                        time: t,
+                                        init_lim: false,
+                                        enable_lim: false,
+                                        tran: flags & abi::ANALYSIS_TRAN != 0,
+                                    },
+                                    &mut stamp,
+                                );
+                                derivative +=
+                                    contract(w, rows(p, n), 0., stamp.q[0] / partial.nominal);
+                            }
+                        }
                     }
                     partial.nominal
                 } else if let Some((diode, cap, suffix)) = unique(
@@ -254,7 +304,7 @@ impl Circuit {
                             return None;
                         };
                         let (base, suffix) = key.rsplit_once('.')?;
-                        (name == base && suffix != "rs")
+                        (name.eq_ignore_ascii_case(base) && suffix != "rs")
                             .then(|| (&self.core.diodes[index], cap, suffix))
                     }),
                     name,
@@ -313,11 +363,51 @@ impl Circuit {
 mod tests {
     use super::*;
 
+    use crate::{
+        checkpointed_transient_sensitivity, CheckpointSchedule, CheckpointSensitivity, Method,
+        Simulator,
+    };
+
     #[test]
     fn diffusion_diode_replays_bounded_windows_at_zero_ulp() -> Result<()> {
-        use crate::{checkpointed_transient_sensitivity, CheckpointSchedule, Simulator};
+        let deck =
+            crate::parse_spice_str(&format!("RLC filter\n{DIODE}\n.tran 10n 3.75u\n.end"), None)?;
+        let stop = deck.tran.unwrap().1;
+        let c = crate::parse_netlist(DIODE)?;
+        let out = c.node("out").unwrap();
+        let params = diode_params();
+        let start = |threads| {
+            let mut cfg = deck.transient_config()?;
+            cfg.osdi_workers = threads;
+            Simulator::new(c.clone(), cfg, vec![], true)
+        };
+        let mut reference = start(1)?;
+        let full = checkpointed_transient_sensitivity(
+            &mut reference,
+            stop,
+            out,
+            &params,
+            CheckpointSchedule::new(usize::MAX)?,
+        )?;
+        assert_eq!(full.replayed_steps, 0);
+        assert_eq!(full.gradients.len(), params.len());
+        assert_eq!(full.grid.len(), full.forward_steps);
+        assert!(full.grid.windows(2).any(|s| s[0].dt != s[1].dt));
+        assert!(reference.stats.rejected > 0);
+        assert!((full.voltage - 0.692888).abs() < 5e-7);
+        for threads in [1, 4] {
+            let mut sim = start(threads)?;
+            let run = sim.transient_sensitivity(stop, out, &params)?;
+            assert_eq!(sim.trajectory_digest(), reference.trajectory_digest());
+            assert_eq!(sim.stats.rejected, reference.stats.rejected);
+            assert_eq!(run.reverse_stages, full.reverse_stages);
+            assert_bounded(&run, 1024);
+            assert_same(&run, &full);
+        }
+        Ok(())
+    }
 
-        let cards = "V1 in 0 PULSE(0 5 100n 10n 10n 5u 10u)
+    const DIODE: &str = "V1 in 0 PULSE(0 5 100n 10n 10n 5u 10u)
 R1 in b 10
 C1 b 0 10n
 L1 b out 1u
@@ -325,39 +415,254 @@ D1 out 0 dm
 .model dm d(is=1e-12 cjo=100p tt=10n)
 .temp 27
 .options reltol=1e-6";
+
+    fn diode_params() -> [DcMismatchParameter; 5] {
+        ["r1", "c1", "l1", "d1.is", "d1.vt"].map(|name| DcMismatchParameter::Primitive(name.into()))
+    }
+
+    fn assert_same(run: &CheckpointSensitivity, full: &CheckpointSensitivity) {
+        assert_eq!(run.forward_steps, full.forward_steps);
+        assert_eq!(run.voltage.to_bits(), full.voltage.to_bits());
+        assert_eq!(run.gradients.len(), full.gradients.len());
+        for (g, reference) in run.gradients.iter().zip(&full.gradients) {
+            assert_eq!(g.nominal.to_bits(), reference.nominal.to_bits());
+            assert_eq!(g.derivative.to_bits(), reference.derivative.to_bits());
+        }
+    }
+
+    fn assert_bounded(run: &CheckpointSensitivity, budget: usize) {
+        assert!(run.forward_steps > budget && run.replayed_steps > 0);
+        assert!((1..=budget).contains(&run.peak_checkpoints));
+        assert!((1..=budget).contains(&run.peak_buffered_steps));
+        assert!((1..=budget).contains(&run.peak_replay_window));
+        assert!(run.peak_boundaries <= 2 * budget);
+        assert_eq!(run.grid.capacity(), 0);
+    }
+
+    #[test]
+    fn diode_replay_thins_and_refills_checkpoints_without_growing_the_grid() -> Result<()> {
+        // Force repeated compaction with a small budget, even in a short CI run.
         let deck =
-            crate::parse_spice_str(&format!("RLC filter\n{cards}\n.tran 10n 3.75u\n.end"), None)?;
-        let stop = deck.tran.unwrap().1;
-        let c = crate::parse_netlist(cards)?;
+            crate::parse_spice_str(&format!("RLC filter\n{DIODE}\n.tran 10n 3.75u\n.end"), None)?;
+        let c = crate::parse_netlist(DIODE)?;
         let out = c.node("out").unwrap();
-        let params = ["r1", "c1", "l1", "d1.is", "d1.vt"]
-            .map(|name| DcMismatchParameter::Primitive(name.into()));
-        let start = |threads| {
-            let mut cfg = deck.transient_config()?;
-            cfg.osdi_workers = threads;
-            Simulator::new(c.clone(), cfg, vec![], true)
+        let params = diode_params();
+        let width = 40;
+        for stop in [0.5e-6, 3.756e-6] {
+            let start = |threads| {
+                let mut cfg = deck.transient_config()?;
+                cfg.osdi_workers = threads;
+                cfg.observe_trajectory_hash = false;
+                Simulator::new(c.clone(), cfg, vec![], true)
+            };
+            let full = checkpointed_transient_sensitivity(
+                &mut start(4)?,
+                stop,
+                out,
+                &params,
+                CheckpointSchedule::new(usize::MAX)?,
+            )?;
+            assert!(full.forward_steps > width * width);
+            if stop > 3.75e-6 {
+                assert!(full.grid.iter().any(|s| s.dt < 3e-13));
+            }
+            for threads in [1, 4] {
+                let run = terminal::solve(&mut start(threads)?, stop, out, &params, width)?;
+                assert_bounded(&run, width);
+                assert!(run.replayed_steps <= 2 * run.forward_steps);
+                assert_eq!(run.peak_boundaries, 0);
+                assert_eq!(
+                    run.window_bytes,
+                    full.window_bytes / full.forward_steps * width
+                );
+                assert!(run.checkpoint_bytes <= full.checkpoint_bytes / full.forward_steps * width);
+                assert_same(&run, &full);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_windows_preserve_gear_history_and_fixed_grid_order() -> Result<()> {
+        let c = crate::parse_netlist(
+            "V1 in 0 PULSE(0 1 1n 1n 1n 5n 10n)
+R1 in out 1k
+C1 out 0 1p
+D1 out 0 1e-12 0.026",
+        )?;
+        let out = c.node("out").unwrap();
+        let params = ["r1", "c1", "d1.is", "v1.lo", "v1.hi"]
+            .map(|s| DcMismatchParameter::Primitive(s.into()));
+        for (method, adaptive) in [
+            (Method::Gear2, true),
+            (Method::Trapezoidal, true),
+            (Method::TrBdf2, true),
+            (Method::TrBdf2, false),
+            (Method::BackwardEuler, true),
+        ] {
+            let start = |threads| -> Result<_> {
+                let mut sim = Simulator::new(
+                    c.clone(),
+                    crate::Config {
+                        method,
+                        adaptive,
+                        initial_step: 50e-12,
+                        max_step: 50e-12,
+                        osdi_workers: threads,
+                        ..Default::default()
+                    },
+                    vec![],
+                    true,
+                )?;
+                sim.advance(1.5e-9)?;
+                Ok(sim)
+            };
+            let stop = 5.7e-9;
+            let full = checkpointed_transient_sensitivity(
+                &mut start(1)?,
+                stop,
+                out,
+                &params,
+                CheckpointSchedule::new(usize::MAX)?,
+            )?;
+            for threads in [1, 4] {
+                let run = terminal::solve(&mut start(threads)?, stop, out, &params, 8)?;
+                assert_bounded(&run, 8);
+                assert_same(&run, &full);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn one_checkpoint_preserves_mos1_and_junction_contractions() -> Result<()> {
+        let c = crate::parse_netlist(
+            "Vdd dd 0 1.5
+Vg in 0 PWL(0 .35 1n .85)
+R1 dd out 4k
+Mn out in 0 0 nch W=4u L=1u m=2 ad=2p pd=6u
+.model nch nmos(level=1 vto=.42 kp=120u rd=10 rs=5 cox=3m cj=.002 cjsw=.2n)
+Cload out 0 100f",
+        )?;
+        let out = c.node("out").unwrap();
+        let params = ["mn.w", "mn.m", "mn.vto", "mn.kp", "mn.cox"]
+            .map(|s| DcMismatchParameter::Primitive(s.into()));
+        let start = || {
+            Simulator::new(
+                c.clone(),
+                crate::Config {
+                    adaptive: false,
+                    initial_step: 62.5e-12,
+                    max_step: 62.5e-12,
+                    ..Default::default()
+                },
+                vec![],
+                true,
+            )
         };
         let full = checkpointed_transient_sensitivity(
-            &mut start(1)?,
-            stop,
+            &mut start()?,
+            1e-9,
             out,
             &params,
             CheckpointSchedule::new(usize::MAX)?,
         )?;
-        assert_eq!(full.replayed_steps, 0);
-        assert!((full.voltage - 0.692888).abs() < 5e-7);
-        for threads in [1, 4] {
-            let run = start(threads)?.transient_sensitivity(stop, out, &params)?;
-            assert!(run.peak_checkpoints <= 1024 && run.peak_buffered_steps <= 1024);
-            assert!(run.replayed_steps > 0);
-            assert_eq!(run.forward_steps, full.forward_steps);
-            assert_eq!(run.voltage.to_bits(), full.voltage.to_bits());
-            assert_eq!(run.gradients.len(), params.len());
-            for (g, reference) in run.gradients.iter().zip(&full.gradients) {
-                assert_eq!(g.nominal.to_bits(), reference.nominal.to_bits());
-                assert_eq!(g.derivative.to_bits(), reference.derivative.to_bits());
-            }
+        let run = terminal::solve(&mut start()?, 1e-9, out, &params, 1)?;
+        assert_bounded(&run, 1);
+        assert_same(&run, &full);
+        let short = start()?.transient_sensitivity(1e-9, out, &params)?;
+        assert_eq!(short.grid.len(), short.forward_steps);
+        assert_eq!(short.replayed_steps, 0);
+        assert_same(&short, &full);
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_windows_reconstruct_native_anchors() -> Result<()> {
+        let h = 1. / 131072.;
+        let mut b = CircuitBuilder::with_mock_resistor()?;
+        let p = b.node("p");
+        let out = b.voltage(
+            p,
+            GROUND,
+            Source::Pwl(vec![(0., 0.), (h, 0.), (4. * h, 3. / 4096.)]),
+        );
+        b.add_osdi_instance(
+            "resistor",
+            &[("tnom".into(), 25.)],
+            &[],
+            &[],
+            &[p, GROUND],
+            25.,
+        )?;
+        let c = b.build()?;
+        let params = [DcMismatchParameter::Osdi(ScopedParam {
+            instance: 0,
+            name: "tnom".into(),
+            scope: ParamScope::Model,
+            step: 1e-3,
+        })];
+        let start = || {
+            Simulator::new(
+                c.clone(),
+                crate::Config {
+                    method: Method::BackwardEuler,
+                    initial_step: h,
+                    max_step: h,
+                    adaptive: false,
+                    tral: Some(crate::TralConfig {
+                        rho_v: 1. / 1024.,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                vec![],
+                true,
+            )
+        };
+        let full = checkpointed_transient_sensitivity(
+            &mut start()?,
+            4. * h,
+            out,
+            &params,
+            CheckpointSchedule::new(usize::MAX)?,
+        )?;
+        let mut sim = start()?;
+        let run = terminal::solve(&mut sim, 4. * h, out, &params, 2)?;
+        assert!(sim.tral_stats().latent_hits > 0);
+        assert_bounded(&run, 2);
+        assert_same(&run, &full);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "multi-million-step #1048 stress run, run separately with ulimit -v 1500000"]
+    fn diffusion_diode_four_microseconds_under_address_space_cap() -> Result<()> {
+        let deck =
+            crate::parse_spice_str(&format!("RLC filter\n{DIODE}\n.tran 10n 4u\n.end"), None)?;
+        let c = crate::parse_netlist(DIODE)?;
+        let out = c.node("out").unwrap();
+        let mut sim = Simulator::new(c, deck.transient_config()?, vec![], true)?;
+        let run = sim.transient_sensitivity(deck.tran.unwrap().1, out, &diode_params())?;
+        assert!(run.forward_steps > 2_000_000);
+        assert_bounded(&run, 1024);
+        assert!((run.voltage - 0.692888).abs() < 5e-7);
+        assert!(run.checkpoint_bytes + run.window_bytes + run.boundary_bytes < 64 << 20);
+        // Include allocator and controller storage in the isolated Linux run.
+        #[cfg(target_os = "linux")]
+        {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let peak = status
+                .lines()
+                .find(|line| line.starts_with("VmPeak:"))
+                .unwrap();
+            let kib: usize = peak.split_whitespace().nth(1).unwrap().parse().unwrap();
+            assert!(kib < 750_000, "{peak}");
         }
+        eprintln!(
+            "{} accepted steps, {} replayed",
+            run.forward_steps, run.replayed_steps
+        );
         Ok(())
     }
 
