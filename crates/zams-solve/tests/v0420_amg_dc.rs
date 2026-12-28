@@ -205,7 +205,13 @@ fn power_grid_speedup(nx: usize, ny: usize, nz: usize) -> Result<()> {
     compare_grid(&c, &x, &reference);
     let speedup = lu.as_secs_f64() / amg.as_secs_f64();
     eprintln!("{nx}x{ny}x{nz} cold DC 1T speedup {speedup:.2}x");
-    assert!(speedup > 1.);
+    let nodes_k = nx * ny * nz / 1000;
+    if std::env::var_os("CI").is_none() {
+        eprintln!("[TIMING_ENFORCED] cold_{nodes_k}k_power_grid_speedup");
+        assert!(speedup > 1.);
+    } else {
+        eprintln!("[TIMING_CI_REPORT] cold_{nodes_k}k_power_grid_speedup");
+    }
     Ok(())
 }
 

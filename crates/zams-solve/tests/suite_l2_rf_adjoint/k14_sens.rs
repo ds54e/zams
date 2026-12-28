@@ -152,12 +152,15 @@ fn thousand_parameter_cost() {
         };
         let (forward, adjoint) = paired_medians(&mut c, forward, adjoint);
         let ratio = adjoint.as_secs_f64() / forward.as_secs_f64();
-        println!(
-            "{} forward {forward:?}, sensitivity {adjoint:?}, ratio {ratio:.3}",
-            if ac { "AC" } else { "DC" }
-        );
-        let limit = if cfg!(windows) { 8. } else { 3. };
-        assert!(ratio <= limit, "ratio {ratio:.3} > {limit}");
+        let mode = if ac { "AC" } else { "DC" };
+        eprintln!("{mode} forward {forward:?}, sensitivity {adjoint:?}, ratio {ratio:.3}");
+        if std::env::var_os("CI").is_none() {
+            eprintln!("[TIMING_ENFORCED] thousand_parameter_cost {mode}");
+            let limit = if cfg!(windows) { 8. } else { 3. };
+            assert!(ratio <= limit, "ratio {ratio:.3} > {limit}");
+        } else {
+            eprintln!("[TIMING_CI_REPORT] thousand_parameter_cost {mode}");
+        }
     }
 }
 

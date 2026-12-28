@@ -111,13 +111,15 @@ class PublicWorkflows(unittest.TestCase):
             ci_text.index(r"C:\hostedtoolcache\windows\Python\3.*\x64"),
             ci_text.index("Install MSYS2 Icarus Verilog"),
         )
-        gate = ci_text.partition("\n  ci-gate:\n")[2]
-        self.assertIn("needs: [docs, lint, test, test-windows, test-macos, cosim-runners, release]", gate)
-        self.assertIn("MAC_RES: ${{ needs.test-macos.result }}", gate)
+        gate = jobs["ci-gate"]
+        self.assertIn("needs: [docs, lint, check-windows-cross, test, test-windows, "
+                      "test-macos, cosim-runners, release]", gate)
         checks = gate.partition('if [[ "$RUN_CODE" == "false" ]]; then')[2]
         fast_path, _, code_path = checks.partition("else")
-        self.assertIn('test "$MAC_RES" = "skipped"', fast_path)
-        self.assertIn('test "$MAC_RES" = "success"', code_path)
+        for job, result in (("test-macos", "MAC_RES"), ("check-windows-cross", "WIN_CROSS_RES")):
+            self.assertIn(f"{result}: ${{{{ needs.{job}.result }}}}", gate)
+            self.assertIn(f'test "${result}" = "skipped"', fast_path)
+            self.assertIn(f'test "${result}" = "success"', code_path)
         self.assertIn("scripts/tests/test_build_osdi_archive.py", ci_text)
         self.assertIn("scripts/tests/test_check_glibc_max.py", ci_text)
         self.assertIn("scripts/tests/test_sign_osdi_manifest.py", ci_text)
@@ -127,31 +129,82 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn("cancel-in-progress: ${{ github.event_name != 'push' }}", ci_text)
         self.assertIn("Add-MpPreference -ExclusionPath", ci_text)
 
+    def test_windows_cross_checks_all_targets_on_code_runs(self):
+        jobs = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())
+        cross = jobs["check-windows-cross"]
+        self.assertIn("runs-on: ubuntu-24.04", cross)
+        self.assertIn("needs: [docs]", cross)
+        self.assertIn("if: ${{ github.repository == 'ds54e/zams' && !cancelled() && "
+                      "needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}", cross)
+        target = "x86_64-pc-windows-msvc"
+        self.assertEqual(re.findall(r"^ +(?:- )?run: (.+)$", cross, re.MULTILINE), [
+            "rustup toolchain install 1.100.0 --profile minimal && rustup default 1.100.0",
+            f"rustup target add {target}",
+            f"cargo fetch --locked --target {target}",
+            f"env -u RUSTFLAGS cargo check --offline --locked --workspace --all-targets --target {target}",
+        ])
+
+    def test_public_runner_and_smoke_caches(self):
+        jobs = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())
+        pin = "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
+        for job, target in (("cosim-runners", "tools/zams-cosim-*/target"), ("release", "target/release/build")):
+            with self.subTest(job=job):
+                body = jobs[job]
+                self.assertLess(body.index(pin), body.index("cargo fetch"))
+                cache = body.split(pin)[1].split("\n      - ")[0]
+                self.assertIn("~/.cargo/registry/cache", cache)
+                self.assertIn(target, cache)
+        self.assertNotIn("actions/cache@", (WORKFLOWS / "release.yml").read_text())
+
     def test_release_preflight_requires_every_public_ci_job(self):
         jobs = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())
         needs = re.search(r"needs: \[(.+)\]", jobs["ci-gate"])[1].split(", ")
         self.assertCountEqual(needs, set(jobs) - {"ci-gate"})
         release = workflow_jobs((WORKFLOWS / "release.yml").read_text())
+        self.assertNotIn("windows-full.yml", release["preflight"])
         listed = re.search(r"\$jobs \|\s*\[(.*?)\]\s*\| all\(", release["preflight"], re.DOTALL)
+        self.assertIn('"check-windows-cross"', listed[1])
         # ci-gate already rejects a failed docs or lint job.
         expected = [name for name in check_names(jobs) if name not in ("docs", "lint")]
         self.assertGreater(len(expected), 10)
         self.assertCountEqual(re.findall(r'"([^"]+)"', listed[1]), expected)
+
+    def test_windows_full_runs_all_four_legs_without_inputs(self):
+        text = (WORKFLOWS / "windows-full.yml").read_text()
+        self.assertIn("  workflow_dispatch:\n", text)
+        self.assertIn("  schedule:\n    - cron: '0 18 * * *'", text)
+        self.assertNotIn("inputs:", text)
+        self.assertNotIn("continue-on-error", text)
+        jobs = workflow_jobs(text)
+        self.assertEqual(check_names(jobs), [
+            f"test-windows ({leg})" for leg in ("cli-0", "cli-1", "cli-2", "remaining-workspace")
+        ])
+        full = jobs["test-windows"]
+        self.assertIn("runs-on: windows-latest", full)
+        self.assertIn("fail-fast: false", full)
+        public = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())["test-windows"]
+        # The four test legs share setup, cache keys and target assignments.
+        steps = public.split("    steps:\n")[1].split("      - name: Build static-CRT")[0]
+        self.assertEqual(full.split("    steps:\n")[1],
+                         steps.replace("        if: matrix.leg != 'static-release-smoke'\n", ""))
 
     def test_cli_legs_cover_every_target_once(self):
         crate = SCRIPTS.parent / "crates/zams-cli"
         targets = {path.stem for path in (crate / "tests").glob("*.rs")}
         targets |= {path.parent.name for path in (crate / "tests").glob("*/main.rs")}
         self.assertGreater(len(targets), 20)
-        jobs = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())
-        for job, legs, rest in (
-            ("test", ("cli-0", "cli-1"), "solve"),
-            ("test-windows", ("cli-0", "cli-1", "cli-2"), "remaining-workspace"),
+        for workflow, job, legs, rest in (
+            ("public-ci.yml", "test", ("cli-0", "cli-1"), "solve"),
+            ("public-ci.yml", "test-windows", ("cli-0", "cli-1", "cli-2"), "remaining-workspace"),
+            ("windows-full.yml", "test-windows", ("cli-0", "cli-1", "cli-2"), "remaining-workspace"),
         ):
-            with self.subTest(job=job):
+            with self.subTest(workflow=workflow, job=job):
+                body = workflow_jobs((WORKFLOWS / workflow).read_text())[job]
                 selected = []
+                commands_by_leg = []
                 for leg in legs:
-                    commands = leg_commands(jobs[job], leg)
+                    commands = leg_commands(body, leg)
+                    commands_by_leg.extend(commands)
                     self.assertEqual(len(commands), 2 if leg == "cli-0" else 1, leg)
                     for command in commands:
                         self.assertIn("--offline --locked -p zams-cli ", command)
@@ -161,15 +214,17 @@ class PublicWorkflows(unittest.TestCase):
                         self.assertRegex(commands[0], r" --bins\b")
                         self.assertRegex(commands[1], r" --doc\b")
                     args = " ".join(cmd.split(" -- ")[0] for cmd in commands)
+                    self.assertCountEqual(re.findall(r" --(lib|bins|doc)\b", args),
+                                          ["lib", "bins", "doc"] if leg == "cli-0" else [])
                     leg_targets = re.findall(r"--test ([\w-]+)", args)
                     self.assertTrue(leg_targets, leg)
                     selected.extend(leg_targets)
                 self.assertCountEqual(selected, targets)
-                others = leg_commands(jobs[job], rest)
+                others = leg_commands(body, rest)
                 self.assertEqual(len(others), 1)
-                self.assertIn("--workspace --exclude zams-cli", others[0])
-                self.assertNotIn("--exclude zams-solve", others[0])
-                self.assertNotRegex(others[0].split(" -- ")[0], r" --(lib|bins|doc|tests?)\b")
+                self.assertEqual(others[0].split(" -- ")[0],
+                                 "cargo test --offline --locked --workspace --exclude zams-cli")
+                self.assertCountEqual(cargo_test_commands(body), commands_by_leg + others)
 
     def test_macos_runs_hb_and_native_bsim4(self):
         jobs = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())
