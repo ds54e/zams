@@ -31,10 +31,10 @@ fn frozen_rhs_pair(
     })
 }
 
-// Use the measured span, including rounding of the two perturbed voltages.
-// Retain the same absolute and relative tolerances on a widened stencil.
-fn derivative_matches(fd: f64, expected: f64, floor: f64, scale: f64, span: f64) -> bool {
-    let roundoff = 16. * f64::EPSILON * scale / span;
+const FLOORS: [f64; 2] = [1e-10, 1e-19];
+
+fn derivative_matches(fd: f64, expected: f64, floor: f64, scale: f64, roundoff_span: f64) -> bool {
+    let roundoff = 16. * f64::EPSILON * scale / roundoff_span;
     let tol = floor + 1e-3 * fd.abs().max(expected.abs()) + roundoff;
     fd.is_finite() && expected.is_finite() && (fd - expected).abs() <= tol
 }
@@ -124,8 +124,14 @@ impl OsdiArena {
         f64::from(sign) * (voltage("di") - voltage("si")) >= 0.
     }
 
-    fn qualification_biases(&self, hv_rating: f64) -> Vec<Vec<f64>> {
+    fn qualification_biases(&mut self, hv_rating: f64) -> Vec<Vec<f64>> {
         let n = self.active_nodes();
+        let nqs_gate = (self.model().name == "PSPNQS103VA").then(|| {
+            f64::from(
+                self.get_int_param(crate::ParamScope::Model, "type")
+                    .unwrap_or(1),
+            )
+        });
         let mut biases = Vec::new();
         for scale in [0.05, 0.75] {
             let mut bias = vec![0.; n];
@@ -140,6 +146,16 @@ impl OsdiArena {
                     let slot = self.scatter().node_mapping[node as usize];
                     if self.scatter().slot_class.get(slot as usize) == Some(&SlotClass::Internal) {
                         bias[slot as usize] = scale / (1. + f64::from(slot));
+                    }
+                }
+            }
+            // In weak inversion the PSP NQS channel equations subtract
+            // nearly equal terms. Bias the intrinsic gate like the MOS
+            // probes below so the charge differences are resolvable.
+            if let Some(gate) = nqs_gate {
+                for (name, &slot) in self.node_names().iter().zip(&self.scatter().node_mapping) {
+                    if matches!(name.as_str(), "G" | "GP") && slot != GROUND {
+                        bias[slot as usize] = gate;
                     }
                 }
             }
@@ -402,31 +418,6 @@ impl OsdiArena {
         Ok(Some((col, transfer)))
     }
 
-    // At Vbs=0 BSIM3 switches charge equations. A centered difference
-    // averages two different derivatives. Only consider a one-sided check
-    // when this column actually separates the intrinsic source and bulk.
-    fn bsim3_charge_boundary(&self, bias: &[f64], col: usize) -> bool {
-        if !crate::mos::is_bsim3(&self.model().name) {
-            return false;
-        }
-        let slot = |names: &[&str]| {
-            names.iter().find_map(|name| {
-                self.node_names()
-                    .iter()
-                    .position(|n| n.eq_ignore_ascii_case(name))
-                    .map(|i| self.scatter().node_mapping[i] as usize)
-            })
-        };
-        let (Some(s), Some(b)) = (
-            slot(&["si", "s_int", "s", "source"]),
-            slot(&["b", "bulk", "body", "substrate"]),
-        ) else {
-            return false;
-        };
-        let voltage = |i| bias.get(i).copied().unwrap_or(0.);
-        s != b && (col == s || col == b) && voltage(s) == voltage(b)
-    }
-
     // MVSG 3.2.0 can leave the unused trap network uncollapsed. A
     // disconnected equation passes FD (zero equals zero) but makes the
     // DC system singular. Check the actual stamp so corrected DSOs work.
@@ -490,12 +481,15 @@ impl OsdiArena {
         if mvsg && analysis & ANALYSIS_STATIC != 0 {
             self.check_mvsg_traps(&columns)?;
         }
-        let noise_rhs = self.noise_rhs_columns(analysis & ANALYSIS_STATIC == 0);
+        let dynamic = analysis & ANALYSIS_STATIC == 0;
+        let noise_rhs = self.noise_rhs_columns(dynamic);
         let nominal = [false, true].map(|reactive| self.residual_with_ground(reactive).to_vec());
         if nominal.iter().flatten().any(|v| !v.is_finite()) {
             return Err(self.nonfinite_stamp("nonfinite residual at qualification bias"));
         }
         self.check_total_charge(charge_rows)?;
+        let nqs = self.model().name == "PSPNQS103VA";
+        let kinds = 1 + usize::from(dynamic);
         let mut trial = bias.to_vec();
         for (col, entries) in columns.iter().enumerate() {
             let mut jac = vec![[0.; 2]; n + 1];
@@ -513,20 +507,21 @@ impl OsdiArena {
             };
             let hi = bias[col] + h;
             let lo = bias[col] - h;
-            trial[col] = hi;
-            self.restore(start)?;
-            // Differentiate the residual-only path used by the solver, with
-            // the same DAE equations and native history as the Newton stamp.
-            self.eval_dae_with_gmin(&trial, 0., analysis, self.gmin, false)?;
+            // Every sample differentiates the solver's residual-only path
+            // from the same native history as the Newton stamp.
+            let mut sample = |arena: &mut Self, voltage| -> Result<()> {
+                trial[col] = voltage;
+                arena.restore(start)?;
+                arena.eval_dae_with_gmin(&trial, 0., analysis, arena.gmin, false)?;
+                Ok(())
+            };
+            sample(self, hi)?;
             let plus = [false, true].map(|reactive| self.residual_with_ground(reactive).to_vec());
-            trial[col] = lo;
-            self.restore(start)?;
-            self.eval_dae_with_gmin(&trial, 0., analysis, self.gmin, false)?;
+            sample(self, lo)?;
             let mut cancelled = Vec::new();
-            for (kind, (upper, floor)) in plus.iter().zip([1e-10, 1e-19]).enumerate() {
-                if kind == 1 && analysis & ANALYSIS_STATIC != 0 {
-                    continue;
-                }
+            let mut mismatch = None;
+            let mut min_step: Option<f64> = None;
+            for (kind, (upper, floor)) in plus[..kinds].iter().zip(FLOORS).enumerate() {
                 let lower = self.residual_with_ground(kind == 1);
                 for row in 0..=n {
                     let (mut plus, mut minus, mut step) = (upper[row], lower[row], hi - lo);
@@ -561,59 +556,72 @@ impl OsdiArena {
                     let expected = jac[row][kind];
                     let scale = plus.abs().max(minus.abs());
                     if !derivative_matches(fd, expected, floor, scale, step) {
-                        // A resolved current change can still have a roundoff-sized
-                        // mismatch, e.g. on top of a large forward junction current.
-                        // Never widen charge, a frozen RHS, or a nonfinite comparison.
-                        let resolution = 1000. * f64::EPSILON * scale;
-                        if kind == 0
-                            && residual_fd
-                            && fd.is_finite()
-                            && expected.is_finite()
-                            && (fd - expected).abs() * step < resolution
-                        {
-                            cancelled.push((row, expected));
-                            continue;
-                        }
-                        if kind == 1
-                            && self.bsim3_charge_boundary(bias, col)
-                            && charge_branch_matches(&nominal[1], upper, lower, &jac, h, floor)
-                        {
-                            break;
-                        }
                         let which = ["dF/dV", "dQ/dV"][kind];
-                        return Err(invalid(format!(
-                            "{which} row {row} col {col}: stamped {expected:e}, FD {fd:e}, samples {plus:e} and {minus:e} at bias {bias:?}"
-                        )));
+                        let error = || {
+                            invalid(format!(
+                                "{which} row {row} col {col}: stamped {expected:e}, FD {fd:e}, samples {plus:e} and {minus:e} at bias {bias:?}"
+                            ))
+                        };
+                        if !residual_fd || !expected.is_finite() {
+                            return Err(error());
+                        }
+                        mismatch.get_or_insert_with(error);
+                        // Stop shrinking before rounding can hide the original
+                        // discrepancy. An overflow off bias needs a smaller step.
+                        let limit = if fd.is_finite() {
+                            1000. * f64::EPSILON * scale / (fd - expected).abs()
+                        } else {
+                            0.
+                        };
+                        // PSP NQS subtracts large terms in its internal
+                        // equations, so the final residual understates the
+                        // cancellation even away from weak inversion.
+                        let nqs_row =
+                            nqs && self.scatter().slot_class.get(row) == Some(&SlotClass::Internal);
+                        if kind == 0 && fd.is_finite() && (step < limit || nqs_row) {
+                            cancelled.push((row, expected));
+                        } else {
+                            min_step = Some(min_step.unwrap_or(0.).max(limit));
+                        }
                     }
                 }
             }
-            if !cancelled.is_empty() {
-                // One 16x wider stencil per affected column, starting from
-                // identical native history. Keep the original error budget
-                // (the cancellation allowance shrinks with the wider span).
-                let hi = bias[col] + 16. * h;
-                let lo = bias[col] - 16. * h;
-                let mut sample = |voltage| -> Result<Vec<f64>> {
-                    trial[col] = voltage;
-                    self.restore(start)?;
-                    self.eval_dae_with_gmin(&trial, 0., analysis, self.gmin, false)?;
-                    Ok(self.residual_with_ground(false).to_vec())
-                };
-                let upper = sample(hi)?;
-                let lower = sample(lo)?;
-                for (row, expected) in cancelled {
-                    let (plus, minus) = (upper[row], lower[row]);
-                    let fd = (plus - minus) / (hi - lo);
-                    if !derivative_matches(
-                        fd,
-                        expected,
-                        1e-10,
-                        plus.abs().max(minus.abs()),
-                        hi - lo,
-                    ) {
-                        return Err(invalid(format!(
-                            "dF/dV row {row} col {col}: stamped {expected:e}, FD {fd:e}, samples {plus:e} and {minus:e} at bias {bias:?}"
-                        )));
+            if let Some(error) = mismatch {
+                if let Some(min_step) = min_step
+                    && !refined_column_matches(
+                        bias[col],
+                        h,
+                        min_step,
+                        &nominal[..kinds],
+                        &jac,
+                        |x| {
+                            sample(self, x)?;
+                            Ok([false, true]
+                                .map(|reactive| self.residual_with_ground(reactive).to_vec()))
+                        },
+                    )?
+                {
+                    return Err(error);
+                }
+                if !cancelled.is_empty() {
+                    // A small current change on top of a large junction
+                    // current can require a wider span to resolve.
+                    let (hi, lo) = (bias[col] + 16. * h, bias[col] - 16. * h);
+                    sample(self, hi)?;
+                    let upper = self.residual_with_ground(false).to_vec();
+                    sample(self, lo)?;
+                    let lower = self.residual_with_ground(false);
+                    for (row, expected) in cancelled {
+                        let (u, v) = (upper[row], lower[row]);
+                        if !derivative_matches(
+                            (u - v) / (hi - lo),
+                            expected,
+                            FLOORS[0],
+                            u.abs().max(v.abs()),
+                            hi - lo,
+                        ) {
+                            return Err(error);
+                        }
                     }
                 }
             }
@@ -623,29 +631,64 @@ impl OsdiArena {
     }
 }
 
-// Either branch can own the equality, depending on the descriptor. Require
-// one consistent side for the whole column, including the ground return.
-fn charge_branch_matches(
-    center: &[f64],
-    upper: &[f64],
-    lower: &[f64],
+// A displacement or flux can vary on a much smaller scale than a voltage.
+// At a corner (including BSIM3 at Vbs=0), either branch can own equality.
+// Require the same stencil to match twice, across the entire column including
+// the ground return. A single secant can match by accident on a curved law.
+fn refined_column_matches(
+    x: f64,
+    mut h: f64,
+    min_step: f64,
+    center: &[Vec<f64>],
     jac: &[[f64; 2]],
-    h: f64,
-    floor: f64,
-) -> bool {
-    if !upper.iter().chain(lower).all(|v| v.is_finite()) {
-        return false;
-    }
-    [(upper, h), (lower, -h)].into_iter().any(|(sample, step)| {
-        sample
+    mut sample: impl FnMut(f64) -> Result<[Vec<f64>; 2]>,
+) -> Result<bool> {
+    // Measure each secant over its actual span, but do not increase the
+    // roundoff allowance as the step shrinks, even on a flat branch.
+    let original_span = (x + h) - (x - h);
+    let mut previous = [false; 3];
+    for _ in 0..6 {
+        h /= 8.;
+        let (hi, lo) = (x + h, x - h);
+        if hi - x <= min_step || x - lo <= min_step {
+            break;
+        }
+        let upper = sample(hi)?;
+        let lower = sample(lo)?;
+        if upper[..center.len()]
             .iter()
-            .zip(center)
-            .zip(jac)
-            .all(|((&y, &y0), &[_, expected])| {
-                let fd = (y - y0) / step;
-                derivative_matches(fd, expected, floor, y.abs().max(y0.abs()), h)
-            })
-    })
+            .chain(&lower[..center.len()])
+            .flatten()
+            .any(|v| !v.is_finite())
+        {
+            previous = [false; 3];
+            continue;
+        }
+        let stencils = [
+            (&upper[..], &lower[..], hi - lo),
+            (&upper[..], center, hi - x),
+            (center, &lower[..], x - lo),
+        ];
+        for (last, (a, b, span)) in previous.iter_mut().zip(stencils) {
+            let matches = (0..center.len()).all(|kind| {
+                jac.iter().enumerate().all(|(row, expected)| {
+                    let (u, v) = (a[kind][row], b[kind][row]);
+                    derivative_matches(
+                        (u - v) / span,
+                        expected[kind],
+                        FLOORS[kind],
+                        u.abs().max(v.abs()),
+                        original_span,
+                    )
+                })
+            });
+            if matches && *last {
+                return Ok(true);
+            }
+            *last = matches;
+        }
+    }
+    Ok(false)
 }
 
 #[test]
@@ -755,9 +798,9 @@ fn mos_qualification_biases_keep_drain_and_source_distinct() -> Result<()> {
         let mut card = lib.instance("mos4")?;
         // Keep DI separate so its assignment cannot mask a bulk write to D.
         card.set_real_param(crate::ParamScope::Instance, "rd", 1.)?;
-        let arena = card.setup(300.15, &pins, 3)?;
-        let slots = &arena.scatter().node_mapping;
+        let mut arena = card.setup(300.15, &pins, 3)?;
         let biases = arena.qualification_biases(100.);
+        let slots = &arena.scatter().node_mapping;
         assert_eq!(biases.len(), if pins[0] == pins[3] { 8 } else { 6 });
         for bias in biases {
             let voltage = |node: usize| bias.get(slots[node] as usize).copied().unwrap_or(0.);
@@ -778,9 +821,9 @@ fn tied_drain_bulk_probes_both_channel_directions_for_each_gate_polarity() -> Re
         for source in [2, GROUND] {
             let mut card = lib.instance("mos4")?;
             card.set_real_param(crate::ParamScope::Instance, "rd", rd)?;
-            let arena = card.setup(300.15, &[0, 1, source, 0], 3)?;
-            let slots = &arena.scatter().node_mapping;
+            let mut arena = card.setup(300.15, &[0, 1, source, 0], 3)?;
             let biases = arena.qualification_biases(100.);
+            let slots = &arena.scatter().node_mapping;
             for polarity in [-1., 1.] {
                 for direction in [-1., 1.] {
                     assert!(biases.iter().any(|bias| {
@@ -800,19 +843,78 @@ fn tied_drain_bulk_probes_both_channel_directions_for_each_gate_polarity() -> Re
 #[test]
 fn bsim3_charge_kink_requires_a_consistent_column() {
     let check = |column: [f64; 3]| {
-        charge_branch_matches(
-            &[0.; 3],
-            &[1e-21, 2e-21, -3e-21],
-            &[-2e-21, -4e-21, 6e-21],
-            &column.map(|q| [0., q * 1e-15]),
+        refined_column_matches(
+            0.,
             1e-6,
-            1e-19,
+            0.,
+            &[vec![0.; 3], vec![0.; 3]],
+            &column.map(|q| [0., q * 1e-15]),
+            |x| {
+                let q = x * if x > 0. { 1e-15 } else { 2e-15 };
+                Ok([vec![0.; 3], vec![q, 2. * q, -3. * q]])
+            },
         )
+        .unwrap()
     };
     assert!(check([1., 2., -3.]));
     assert!(check([2., 4., -6.]));
     assert!(!check([1., 4., -3.]));
     assert!(!check([3., 6., -9.]));
+}
+
+#[cfg(test)]
+fn check_refinement(x: f64, stamp: [f64; 2], law: impl Fn(f64) -> [f64; 2]) -> bool {
+    let sample = |v| law(v).map(|y| vec![y, -y]);
+    refined_column_matches(
+        x,
+        1e-6 * (1. + x.abs()),
+        0.,
+        &sample(x),
+        &[stamp, stamp.map(|v| -v)],
+        |v| Ok(sample(v)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn small_displacement_and_flux_require_the_local_tangent() {
+    for gap in [1e-6, 2e-6, 30e-6] {
+        let charge = |x| [0., 8.854e-19 * 0.025 / (gap - x)];
+        let cap = charge(0.)[1] / gap;
+        assert!(check_refinement(0., [0., cap], charge));
+        assert!(!check_refinement(0., [0., 1.01 * cap], charge));
+    }
+    let flux = |x: f64| [1e-3 * (x / 1e-9).sinh(), -x];
+    assert!(flux(1e-6)[0].is_infinite());
+    assert!(check_refinement(0., [1e6, -1.], flux));
+    assert!(!check_refinement(0., [1.01e6, -1.], flux));
+    assert!(!check_refinement(0., [1., 0.], |x| {
+        [if x < 0. { f64::NAN } else { x }, 0.]
+    }));
+}
+
+#[test]
+fn current_and_charge_must_agree_on_the_side_of_a_corner() {
+    let diode = |x: f64| {
+        [
+            (x - 0.05) / 100. + 1e-3 * x.max(0.),
+            x * if x > 0. { 1e-12 } else { 2e-12 },
+        ]
+    };
+    assert!(check_refinement(0., [0.010, 2e-12], diode));
+    assert!(check_refinement(0., [0.011, 1e-12], diode));
+    assert!(!check_refinement(0., [0.010, 1e-12], diode));
+    assert!(!check_refinement(0., [0.012, 2e-12], diode));
+    // The small nonzero stamp must never fit the flat side by shrinking h.
+    assert!(!check_refinement(0., [1e-6, 0.], |x| [1. + x.max(0.), 0.]));
+    let edge = |x| [x * if x > 0. { 2.5e8 } else { 5e8 }, 0.];
+    assert!(check_refinement(0., [5e8, 0.], edge));
+    let wrap = |x: f64| [x.rem_euclid(1.) - 0.025, 0.];
+    assert!(check_refinement(0., [1., 0.], wrap));
+    assert!(!check_refinement(0., [0., 0.], wrap));
+    assert!(check_refinement(0.75, [0., 0.], |x| {
+        [if x > 0.75 { -1e9 } else { 0. }, 0.]
+    }));
 }
 
 fn balance(values: impl Iterator<Item = f64>, what: &str) -> Result<()> {

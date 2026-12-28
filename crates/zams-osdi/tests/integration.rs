@@ -2797,6 +2797,40 @@ fn live_openvaf_osdi_0_4_resistor() {
 }
 
 #[test]
+fn psp103_nqs_qualifies_gate_resistance_and_oxide_cards() -> zams_osdi::Result<()> {
+    let Some(lib) = live_library("psp103_nqs") else {
+        return Ok(());
+    };
+    for (polarity, points, rshg, toxo, temp) in [
+        (1, 3, 5., 2e-9, 300.15),
+        (1, 5, 5., 2e-9, 300.15),
+        (1, 9, 5., 2e-9, 300.15),
+        (1, 5, 0., 3e-9, 300.15),
+        (1, 5, 0., 3.87e-9, 300.15),
+        (1, 5, 5., 3.87e-9, 233.15),
+        (-1, 5, 5., 3.87e-9, 233.15),
+    ] {
+        let mut card = lib.instance("PSPNQS103VA")?;
+        card.set_int_param(Model, "type", polarity)?;
+        card.set_int_param(Model, "swnqs", points)?;
+        card.set_real_param(Model, "rshg", rshg)?;
+        card.set_real_param(Model, "toxo", toxo)?;
+        card.set_real_param(Instance, "w", 2e-6)?;
+        card.set_real_param(Instance, "l", 1e-6)?;
+        let mut arena = card.setup(temp, &[0, 1, GROUND, GROUND], 2)?;
+        let mut bias = vec![0.; arena.active_nodes()];
+        let sign = f64::from(polarity);
+        bias[..2].copy_from_slice(&[0.9 * sign, 0.7 * sign]);
+        let before = fingerprint(arena.eval(&bias, 0., ANALYSIS_TRAN)?);
+        let epoch = arena.snapshot().epoch();
+        arena.qualify()?;
+        assert_eq!(arena.snapshot().epoch(), epoch);
+        assert_eq!(fingerprint(arena.eval(&bias, 0., ANALYSIS_TRAN)?), before);
+    }
+    Ok(())
+}
+
+#[test]
 fn live_openvaf_psp103_eval_modes_match_bit_for_bit() {
     // PSP103VA requires libm.so.6 RTLD_GLOBAL preload (0 DT_NEEDED entries in OpenVAF-r .osdi).
     let Some(psp_lib) = live_library("psp103") else {
