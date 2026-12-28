@@ -438,6 +438,45 @@ fn shared_junction_flicker_uses_total_unit_current() -> Result<()> {
 }
 
 #[test]
+fn zero_geometry_diode_is_open_without_losing_its_terminals() -> Result<()> {
+    for geometry in ["0", "area=0", "area=0 pj=0", "area=0 pj=4u"] {
+        let c = spice(&format!(
+            "* empty junction followed by an active diode
+.options gmin=1u
+V1 d 0 1 AC 1
+R1 d 0 1k
+D1 d 0 dm {geometry}
+.model dm d(is=1e-14 rs=2 cjo=1p tt=1n)
+D2 b 0 db pj=1
+.model db d(jsw=1e-14)"
+        ))?;
+        let d = c.node("d").unwrap();
+        let branch = c.branch("v1").unwrap().0;
+        let x = c.dc(0., &Backend::Sparse)?;
+        assert_eq!(c.diode_anode(0), d);
+        assert_eq!(c.diode_anode(1), c.node("b").unwrap());
+        assert_eq!(x[branch], -1e-3);
+        let caps = c.diode_caps(0, &x)?;
+        assert_eq!(caps.nodes, [d, zams_solve::GROUND]);
+        assert_eq!(caps.c, [0.; 4]);
+        let y = c.map_ac_frequencies(&[1e6], None, 1, &Backend::Sparse, |p| p.x[branch])?[0];
+        assert_eq!((y.re, y.im), (-1e-3, 0.));
+    }
+    let c = spice(
+        "* SKY130-style MOS junction
+.subckt fet d s ad=0 pd=0
+R1 d s 1k
+D1 s d dm area='ad/2' pj='pd/2'
+.model dm d is=1e-14 jsw=1e-12
+.ends
+Vd d 0 1
+X1 d 0 fet",
+    )?;
+    assert_eq!(c.dc(0., &Backend::Auto)?[c.branch("vd").unwrap().0], -1e-3);
+    Ok(())
+}
+
+#[test]
 fn zero_area_opens_shared_series_path_but_keeps_independent_sidewall() -> Result<()> {
     for build in [spice, parse_netlist as fn(&str) -> Result<Circuit>] {
         let sample = |area, params| -> Result<_> {

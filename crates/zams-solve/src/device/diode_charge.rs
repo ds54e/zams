@@ -33,12 +33,16 @@ impl Default for DiodeModel {
     }
 }
 
-pub(crate) fn diode_area(area: f64, copies: f64, has_sidewall: bool) -> crate::Result<f64> {
+pub(crate) fn diode_area(area: f64, copies: f64) -> crate::Result<f64> {
     super::positive_parameter("diode multiplier", "m", copies)?;
-    if area == 0. && has_sidewall {
+    if !area.is_finite() || area < 0. {
+        return Err(crate::error(format!(
+            "diode area must be finite and nonnegative, got area={area:?}"
+        )));
+    }
+    if area == 0. {
         return Ok(0.);
     }
-    super::positive_parameter("diode", "area", area)?;
     // Two valid factors can still underflow or overflow before RS / AREA.
     let effective = area * copies;
     super::positive_parameter("diode effective area", "area*m", effective)?;
@@ -822,8 +826,7 @@ impl FoundryDiodeModel {
                 self.pj
             )));
         }
-        let has_sidewall = self.pj > 0. && (self.jsw > 0. || self.cjp > 0. || self.jtunsw > 0.);
-        let total_area = diode_area(self.area, self.multiplier, has_sidewall)?;
+        let total_area = diode_area(self.area, self.multiplier)?;
         let area = self.area;
         let nominal = self.tnom + 273.15;
         let n = model.vt / (K_OVER_Q * nominal);
@@ -945,6 +948,13 @@ impl FoundryDiodeModel {
         if [resistance, rsw].iter().any(|r| !r.is_finite() || *r < 0.) {
             return Err(crate::error("invalid scaled diode series resistance"));
         }
+        // MOS wrappers default AD and PD to zero. With neither junction
+        // present there is no series path, numerical shunt or TT charge.
+        let has_side =
+            (jsw != 0. || itunsw != 0. || side_cap.cjo != 0.) && (!open || self.rsw.is_some());
+        if area == 0. && !has_side {
+            return Ok([0.; 2]);
+        }
         let [p, n] = nodes;
         let mut series = |r| {
             if r == 0. {
@@ -956,8 +966,6 @@ impl FoundryDiodeModel {
             }
         };
         let j = series(resistance);
-        let has_side =
-            (jsw != 0. || itunsw != 0. || side_cap.cjo != 0.) && (!open || self.rsw.is_some());
         let js = if self.rsw.is_some() && has_side {
             series(rsw)
         } else {

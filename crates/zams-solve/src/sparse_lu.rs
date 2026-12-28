@@ -300,7 +300,8 @@ fn matching(a: &CscPattern) -> Result<Vec<usize>> {
 }
 
 // Start with natural diagonal matches, then greedily match free endpoints.
-// An explicit DFS stack avoids recursion for long alternating paths.
+// Augment along shortest paths so a missing diagonal doesn't displace
+// an entire chain of good matches. Sorted CSC rows break ties.
 pub(crate) fn match_columns(
     a: &CscPattern,
 ) -> std::result::Result<Vec<usize>, StructuralSingularity> {
@@ -321,45 +322,45 @@ pub(crate) fn match_columns(
         }
     }
     let mut seen = vec![NONE; a.n];
-    let mut stack = Vec::with_capacity(a.n);
-    for root in 0..a.n {
+    let mut parent = vec![NONE; a.n];
+    let mut queue = std::collections::VecDeque::new();
+    'roots: for root in 0..a.n {
         if matched[root] != NONE {
             continue;
         }
-        stack.push((root, a.column(root)));
-        loop {
-            let Some((_, edges)) = stack.last_mut() else {
-                // The exhausted alternating search is a Hall witness: these
-                // columns can reach fewer distinct rows than they require.
-                let rows: Vec<_> = (0..a.n).filter(|&i| seen[i] == root).collect();
-                let mut columns: Vec<_> = rows.iter().map(|&i| owner[i]).collect();
-                columns.push(root);
-                columns.sort_unstable();
-                return Err(StructuralSingularity {
-                    unmatched: root,
-                    columns,
-                    rows,
-                });
-            };
-            let Some(slot) = edges.next() else {
-                stack.pop();
-                continue;
-            };
-            let i = a.row_idx[slot];
-            if seen[i] == root {
-                continue;
-            }
-            seen[i] = root;
-            if owner[i] == NONE {
-                let mut row = i;
-                while let Some((j, _)) = stack.pop() {
-                    owner[row] = j;
-                    row = std::mem::replace(&mut matched[j], row);
+        queue.clear();
+        queue.push_back(root);
+        while let Some(j) = queue.pop_front() {
+            for &i in &a.row_idx[a.column(j)] {
+                if seen[i] == root {
+                    continue;
                 }
-                break;
+                seen[i] = root;
+                parent[i] = j;
+                if owner[i] != NONE {
+                    queue.push_back(owner[i]);
+                    continue;
+                }
+                let mut row = i;
+                while row != NONE {
+                    let col = parent[row];
+                    owner[row] = col;
+                    row = std::mem::replace(&mut matched[col], row);
+                }
+                continue 'roots;
             }
-            stack.push((owner[i], a.column(owner[i])));
         }
+        // The exhausted alternating search is a Hall witness: these
+        // columns can reach fewer distinct rows than they require.
+        let rows: Vec<_> = (0..a.n).filter(|&i| seen[i] == root).collect();
+        let mut columns: Vec<_> = rows.iter().map(|&i| owner[i]).collect();
+        columns.push(root);
+        columns.sort_unstable();
+        return Err(StructuralSingularity {
+            unmatched: root,
+            columns,
+            rows,
+        });
     }
     Ok(matched)
 }

@@ -401,6 +401,7 @@ impl Circuit {
                 external(d.p, d.n, d.series_resistor, g, c + d.gmin_cap)
             }
             DiodeInstance::Foundry {
+                pins,
                 junctions,
                 resistors,
                 gmin_caps,
@@ -419,7 +420,7 @@ impl Circuit {
                     *g += s.jf[0];
                     *c += s.jq[0] + gmin_cap;
                 }
-                let mut nodes = [GROUND; 2];
+                let mut nodes = *pins;
                 let mut total = 0.;
                 for ((p, n), (g, c)) in paths {
                     let rs = resistors.clone().find(|&i| self.core.resistors[i].1 == p);

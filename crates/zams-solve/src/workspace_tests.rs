@@ -833,12 +833,12 @@ fn level_three_sidewall_only_diode_requires_perimeter_and_sidewall_terms() -> Re
         assert_eq!(c.charges(&[v])?[0], cjp * perimeter * v);
     }
     for value in [0., -1., f64::NAN, f64::INFINITY] {
-        assert!(build(FoundryDiodeModel {
-            pj: value,
-            ..sidewall
-        })
-        .is_err());
         if value != 0. {
+            assert!(build(FoundryDiodeModel {
+                pj: value,
+                ..sidewall
+            })
+            .is_err());
             assert!(build(FoundryDiodeModel {
                 area: value,
                 ..sidewall
@@ -853,12 +853,18 @@ fn level_three_sidewall_only_diode_requires_perimeter_and_sidewall_terms() -> Re
         .unwrap();
         assert!(err.to_string().contains("m="), "{err}");
     }
-    assert!(build(FoundryDiodeModel {
-        jsw: 0.,
-        cjp: 0.,
-        ..sidewall
-    })
-    .is_err());
+    for empty in [
+        FoundryDiodeModel { pj: 0., ..sidewall },
+        FoundryDiodeModel {
+            jsw: 0.,
+            cjp: 0.,
+            ..sidewall
+        },
+    ] {
+        let c = build(empty)?;
+        assert_eq!(c.dc_residual(0., &[v])?, [0.]);
+        assert_eq!(c.charges(&[v])?, [0.]);
+    }
     Ok(())
 }
 
@@ -881,7 +887,10 @@ fn invalid_diode_area_and_multiplier_fail_before_stamping() {
         assert!(b.devices.is_empty() && b.resistors.is_empty());
     };
     for v in [0., -1., f64::NAN, f64::INFINITY] {
-        check(v, 1., "area=");
+        if v != 0. {
+            check(v, 1., "area=");
+        }
+        check(0., v, "m=");
         check(1., v, "m=");
     }
     check(f64::MAX, 2., "area*m=");

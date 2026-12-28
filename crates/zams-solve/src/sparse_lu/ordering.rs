@@ -249,6 +249,10 @@ fn update_min(tree: &mut [Key], v: usize, mut key: Key) {
 }
 
 impl AmdScratch {
+    fn dense_limit(n: usize) -> usize {
+        (10. * (n as f64).sqrt()) as usize
+    }
+
     /// Symmetrize in local column coordinates, ignoring rows outside the block.
     fn order(
         &mut self,
@@ -284,8 +288,10 @@ impl AmdScratch {
         }
         let graph = rows(&mut self.graph, n);
         let mut off_diagonal = false;
+        let mut max_column = 0;
         for (k, j) in columns.enumerate() {
             off_diagonal |= matched[j] != j;
+            let start = graph[k].len();
             for &row in &a.row_idx[a.column(j)] {
                 let i = local_row[row];
                 if i != NONE && i != k {
@@ -293,14 +299,14 @@ impl AmdScratch {
                     graph[i].push(k);
                 }
             }
+            max_column = max_column.max(graph[k].len() - start);
         }
         if n <= u64::BITS as usize {
             Self::small_block(graph, order);
             return;
         }
 
-        // Reciprocal stamps contribute only one edge. Keep the historical
-        // pivot sequence for blocks below 1024 and larger active MNA hubs.
+        // Reciprocal stamps contribute only one edge.
         let mut max_degree = 0;
         let mut degree_sum = 0;
         for edges in graph {
@@ -309,7 +315,12 @@ impl AmdScratch {
             max_degree = max_degree.max(edges.len());
             degree_sum += edges.len();
         }
-        if n < 1024 || (off_diagonal && max_degree > 64 && degree_sum >= 6 * n) {
+        // Summing KCL can create dense rows while every column stays sparse.
+        // Defer those hubs in quotient AMD just as if the matched rows had
+        // been numbered on the diagonal. Keep clique ties for active rails.
+        let limit = Self::dense_limit(n);
+        let row_hub = max_degree > limit && max_column <= limit;
+        if n < 1024 || (off_diagonal && !row_hub && max_degree > 64 && degree_sum >= 6 * n) {
             self.clique_amd(n, order);
         } else {
             self.quotient_amd(n, order);
@@ -533,7 +544,7 @@ impl AmdScratch {
 
         // Remove dense rows from BOTH sides of the graph. Merely assigning
         // a high priority would still rescan a supply rail at every tap.
-        let limit = (10. * (n as f64).sqrt()) as usize;
+        let limit = Self::dense_limit(n);
         dense.clear();
         let mut degree_sum = 0;
         for (j, edges) in graph.iter_mut().enumerate() {

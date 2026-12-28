@@ -599,6 +599,7 @@ impl Switch {
 enum DiodeInstance {
     Standard(usize),
     Foundry {
+        pins: [Node; 2],
         has_flicker: bool,
         gmin_caps: [f64; 2],
         junctions: std::ops::Range<usize>,
@@ -2481,7 +2482,8 @@ impl CircuitBuilder {
             let first_resistor = self.resistors.len();
             let gmin_caps = process.stamp(self, [p, n], model, kelvin)?;
             self.diode_instances.push(DiodeInstance::Foundry {
-                has_flicker: model.kf != 0.,
+                pins: [p, n],
+                has_flicker: model.kf != 0. && first_junction < self.devices.len(),
                 gmin_caps,
                 junctions: first_junction..self.devices.len(),
                 resistors: first_resistor..self.resistors.len(),
@@ -2613,7 +2615,7 @@ impl CircuitBuilder {
     ) -> Result<()> {
         let level_one = model.foundry.is_some();
         let unit_area = model.foundry.map_or(1., |p| p.area);
-        let area = crate::device::diode_area(unit_area, copies, false)?;
+        let area = crate::device::diode_area(unit_area, copies)?;
         let unit_isat = model.isat * unit_area * log_is_scale.exp();
         let isat = unit_isat * copies;
         let vt = model.vt * (kelvin / nominal);
@@ -2641,7 +2643,9 @@ impl CircuitBuilder {
                 "diode KF must be finite and nonnegative and AF must be finite",
             ));
         }
-        let (p, series_resistor) = if model.rs > 0. {
+        // Keep the instance and its sensitivity index even for a missing
+        // junction, without creating an RS node, shunt or storage row.
+        let (p, series_resistor) = if area > 0. && model.rs > 0. {
             let junction = self.branch(); // Private voltage unknown, outside the netlist namespace.
             let index = self.resistors.len();
             self.series_resistor(p, junction, model.rs / area, kelvin);
@@ -2649,9 +2653,13 @@ impl CircuitBuilder {
         } else {
             (p, None)
         };
-        let gmin_cap = self.diode_gmin(p, n, cap.tt);
-        let charge_device = cap.enabled().then_some(self.devices.len());
-        if cap.enabled() {
+        let gmin_cap = if area > 0. {
+            self.diode_gmin(p, n, cap.tt)
+        } else {
+            0.
+        };
+        let charge_device = (area > 0. && cap.enabled()).then_some(self.devices.len());
+        if charge_device.is_some() {
             self.register_diode_charge(DiodeCharge {
                 level_one,
                 nodes: [p, n],
@@ -2667,7 +2675,7 @@ impl CircuitBuilder {
         self.diodes.push(Diode {
             charge_device,
             gmin_cap,
-            kf,
+            kf: if area > 0. { kf } else { 0. },
             af: model.af,
             p,
             n,
@@ -3376,10 +3384,10 @@ impl CircuitBuilder {
             .sources
             .iter()
             .any(|(p, n, s)| !valid(*p) || !valid(*n) || !s.valid())
-            || self
-                .diodes
-                .iter()
-                .any(|d| !valid(d.p) || !valid(d.n) || !(d.isat > 0. && d.vt > 0.))
+            || self.diodes.iter().any(|d| {
+                let valid_is = d.isat > 0. || (d.area == 0. && d.isat == 0.);
+                !valid(d.p) || !valid(d.n) || !(valid_is && d.vt > 0.)
+            })
             || self.switches.iter().enumerate().any(|(i, s)| {
                 let branch = self.switch_branches.contains_key(&i);
                 !valid(s.p)
@@ -13021,9 +13029,12 @@ impl Circuit {
     pub fn diode_anode(&self, index: usize) -> Node {
         match &self.core.diode_instances[index] {
             DiodeInstance::Standard(i) => self.core.diodes[*i].p,
-            DiodeInstance::Foundry { junctions, .. } => {
-                self.core.devices[junctions.start].0.nodes()[0]
-            }
+            DiodeInstance::Foundry {
+                pins, junctions, ..
+            } => junctions
+                .clone()
+                .next()
+                .map_or(pins[0], |j| self.core.devices[j].0.nodes()[0]),
         }
     }
 

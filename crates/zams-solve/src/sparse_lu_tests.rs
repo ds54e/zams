@@ -229,6 +229,62 @@ fn stamp_comparison_checks_every_lane_and_tail_bit() {
 }
 
 #[test]
+fn summed_kcl_hub_keeps_short_matches_and_linear_fill() -> Result<()> {
+    for n in [1024, 4096] {
+        // Row 1 sums taps along a narrow band. Column 0 can take row 1
+        // and displace the whole chain, or swap with the last column.
+        let mut a = CscPattern {
+            n,
+            col_ptr: vec![0],
+            row_idx: Vec::new(),
+        };
+        let mut expected: Vec<_> = (0..n).collect();
+        expected.swap(0, n - 1);
+        let mut values = Vec::new();
+        let mut rhs = vec![0.; n];
+        for (j, &pivot) in expected.iter().enumerate() {
+            let mut stamp = |i| {
+                let v = if i == pivot { 8. } else { -0.0625 };
+                a.row_idx.push(i);
+                values.push(v);
+                rhs[i] += v;
+            };
+            if j == 0 {
+                stamp(1);
+                stamp(n - 1);
+            } else {
+                if j >= n - 2 {
+                    stamp(0);
+                }
+                stamp(1);
+                for i in j.max(2)..(j + 4).min(n) {
+                    stamp(i);
+                }
+            }
+            a.col_ptr.push(values.len());
+        }
+        assert_eq!(matching(&a)?, expected);
+        let mut gp = GpLu::analyze(&a)?;
+        assert_eq!(gp.symbolic.col_perm.last(), Some(&1));
+        gp.fill_limit = 16 * n;
+        gp.factor(&values)?;
+        let mut x = rhs.clone();
+        gp.solve(&mut x, &mut vec![0.; n]);
+        assert!(x.iter().all(|v| (v - 1.).abs() < 1e-12));
+        let solve = |threads| -> Result<_> {
+            let mut lu = HelixLu::analyze_pattern(&a, None, threads)?;
+            lu.factor(&values)?;
+            let mut x = rhs.clone();
+            lu.solve(&mut x, &mut vec![0.; n]);
+            assert!(x.iter().all(|v| (v - 1.).abs() < 1e-12));
+            Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+        };
+        assert_eq!(solve(1)?, solve(4)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn gp_orders_diagonal_blocks_before_eliminating_their_couplings() -> Result<()> {
     // Column 0 connects two dense blocks. Global AMD eliminates it
     // first, introducing a fill entry at (6, 3). BTF avoids that fill.

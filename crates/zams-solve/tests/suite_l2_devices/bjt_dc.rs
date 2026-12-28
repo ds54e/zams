@@ -750,6 +750,25 @@ fn base_resistance_bounds_are_checked_after_card_assignment_and_scaling() -> Res
 }
 
 #[test]
+fn pnp_hot_emitter_tracks_rbm_across_nominal_rb() -> Result<()> {
+    // IHP pnpMPA base parameters. RBM(T) crosses 700 ohms at 138.1 C.
+    // ngspice-47 emitter voltages from the -40 to 150 C sweep.
+    for (temp, reference) in [(130, 0.6746885), (140, 0.6602656), (150, 0.6457816)] {
+        let c = spice(&format!(
+            "* hot PNP
+.temp {temp}
+.model qp pnp(is=1.66e-19 nf=1.015 bf=1.1 ikf=0.3m vaf=100
++ rb=700 rbm=630 irb=1e-15 trm1=1m xtb=2.44 xti=2.54 eg=1.17)
+Ie 0 e 10u
+Q1 0 0 e qp"
+        ))?;
+        let x = c.dc(0., &Backend::Sparse)?;
+        close(x[c.node("e").unwrap().0], reference, 1e-6);
+    }
+    Ok(())
+}
+
+#[test]
 fn omitted_rbm_matches_nominal_rb_before_temperature_scaling() -> Result<()> {
     // ngspice-47 collector currents at 125 C, rounded to 0.1 uA.
     for (params, hot_ma) in [
