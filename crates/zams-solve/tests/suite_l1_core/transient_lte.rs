@@ -2,6 +2,11 @@
 use zams_solve::{parse_spice_str, Circuit, DenseStep, Method, Node, Quadratic, Result, Simulator};
 
 fn trajectory(text: &str) -> Result<(Circuit, Vec<DenseStep>)> {
+    let (sim, steps) = compare_trajectory(text, 20)?;
+    Ok((sim.circuit, steps))
+}
+
+fn compare_trajectory(text: &str, workers: usize) -> Result<(Simulator, Vec<DenseStep>)> {
     let deck = parse_spice_str(text, None)?;
     let stop = deck.tran.unwrap().1;
     let start = |workers| {
@@ -10,7 +15,7 @@ fn trajectory(text: &str) -> Result<(Circuit, Vec<DenseStep>)> {
         // All fixtures use only built-in devices.
         Simulator::new(unsafe { deck.build_circuit()? }, config, vec![], true)
     };
-    let (mut serial, mut parallel) = (start(1)?, start(20)?);
+    let (mut serial, mut parallel) = (start(1)?, start(workers)?);
     let mut steps = Vec::new();
     while serial.time < stop {
         let a = serial.step(stop)?.0;
@@ -25,16 +30,21 @@ fn trajectory(text: &str) -> Result<(Circuit, Vec<DenseStep>)> {
             (serial.accepted_qdot(), parallel.accepted_qdot()),
         ] {
             assert!(
+                x.iter().all(|v| v.is_finite()),
+                "nonfinite state at {}",
+                a.end
+            );
+            assert!(
                 x.iter()
                     .map(|v| v.to_bits())
                     .eq(y.iter().map(|v| v.to_bits())),
-                "1T/20T mismatch at {}",
+                "1T/{workers}T mismatch at {}",
                 a.end
             );
         }
         steps.push(a);
     }
-    Ok((serial.circuit, steps))
+    Ok((serial, steps))
 }
 
 fn at(steps: &[DenseStep], node: Node, time: f64) -> f64 {
@@ -382,6 +392,105 @@ Rload out 0 10
         (charge - stored).abs() < 1e-3 * stored,
         "{charge:e} vs {stored:e}"
     );
+    Ok(())
+}
+
+#[test]
+fn switching_buck_conserves_output_charge() -> Result<()> {
+    for method in ["trap", "gear"] {
+        let text = format!(
+            "Asynchronous buck at 50% duty
+Vin in 0 5
+Vg g 0 pulse(0 1 0 10n 10n 490n 1u)
+S1 in sw g 0 sm
+.model sm sw(vt=0.5 ron=10m roff=1meg)
+D1 0 sw dm
+.model dm d(is=1p rs=20m cjo=20p)
+L1 sw out 10u
+C1 out 0 1u
+RL out 0 2
+.options method={method}
+.tran 10n 24u"
+        );
+        let (sim, steps) = compare_trajectory(&text, 4)?;
+        let sw = sim.circuit.node("sw").unwrap().0;
+        let out = sim.circuit.node("out").unwrap().0;
+        let winding = sim.circuit.branch("l1").unwrap().0;
+        let v0 = steps[0].first[out];
+        let current = |x: &[f64]| x[winding] - x[out] / 2.;
+        let mut charge = 0.;
+        let (mut on, mut freewheel) = (false, false);
+        for s in &steps {
+            // Integrate iL - iLoad independently and check C ΔV at every step.
+            charge += (s.end - s.start) * (current(&s.first) + current(&s.last)) / 2.;
+            let v = s.last[out];
+            let stored = 1e-6 * (v - v0);
+            // Allow 0.1 nC on a roughly 2.1 µC swing for quadrature and restarts.
+            assert!(
+                (charge - stored).abs() < 1e-10,
+                "{method} t={} delivered={charge:e} stored={stored:e}",
+                s.end
+            );
+            if s.end > 20e-6 {
+                // Volt-second balance gives (5 V - ~0.74 V diode drop) / 2.
+                assert!((2.05..2.2).contains(&v), "{method} t={} v={v}", s.end);
+                assert!((0.95..1.2).contains(&s.last[winding]), "{method} {s:?}");
+                on |= s.last[sw] > 4.9;
+                freewheel |= s.last[sw] < -0.6;
+            }
+        }
+        assert!(on && freewheel, "{method} on={on} freewheel={freewheel}");
+    }
+    Ok(())
+}
+
+#[test]
+fn switching_diode_with_zero_cjo_has_no_ringing() -> Result<()> {
+    // Trap adapts to the supply current. Without stored charge, Gear needs
+    // an explicit step bound to resolve the 2.16 ns exponential on each ramp.
+    for (method, max_step) in [("trap", "20n"), ("gear", "50p")] {
+        let text = format!(
+            "Memoryless diode driven through both polarities
+.temp 27
+V1 in 0 pulse(-0.5 0.7 100n 100n 100n 300n 1u)
+D1 in 0 dm
+.model dm d(is=1e-14 cjo=0 tt=0)
+.options method={method}
+.tran 20n 800n 0 {max_step}"
+        );
+        let (sim, steps) = compare_trajectory(&text, 4)?;
+        let input = sim.circuit.node("in").unwrap().0;
+        let source = sim.circuit.branch("v1").unwrap();
+        let vt = 300.15 * (1.380649e-23 / 1.602176634e-19);
+        let diode = |v: f64| 1e-14 * (v / vt).exp_m1();
+        let mut ramp_charge = 0.;
+        for s in &steps {
+            let v = s.last[input];
+            let i = -s.last[source.0];
+            // With no storage the accepted trace must follow the static law.
+            assert!(
+                (i - diode(v)).abs() < 1e-11,
+                "{method} t={} v={v} i={i:e}",
+                s.end
+            );
+            if s.first[input] == v {
+                assert!((s.stage[source.0] + i).abs() < 1e-11, "{method} {s:?}");
+            } else {
+                ramp_charge += (s.end - s.start) * (i - s.first[source.0]) / 2.;
+            }
+        }
+        assert_eq!(sim.stats.rejection_reasons.newton, 0);
+        assert_eq!(sim.stats.rejection_reasons.ringing, 0);
+        assert!((at(&steps, source, 300e-9) + diode(0.7)).abs() < 1e-11);
+        assert!(at(&steps, source, 700e-9).abs() < 1e-11);
+        // Both 100 ns ramps sweep 1.2 V uniformly.
+        let mean = vt / 1.2 * (diode(0.7) - diode(-0.5)) - 1e-14;
+        let error = (ramp_charge / (200e-9 * mean) - 1.).abs();
+        assert!(
+            error < sim.config.rtol,
+            "{method} relative charge error {error:e}"
+        );
+    }
     Ok(())
 }
 

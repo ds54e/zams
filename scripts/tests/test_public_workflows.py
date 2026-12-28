@@ -18,7 +18,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 WORKFLOWS = SCRIPTS.parent / ".github/workflows"
 TEST = "cargo test --offline --locked"
 CLI_LEGS = ("cli-0", "cli-1", "cli-2")
-LINUX_LEGS = ("solve-0", "solve-1", *CLI_LEGS)
+LINUX_LEGS = ("solve-a", "solve-b", *CLI_LEGS)
 FAST_WINDOWS_LEGS = ("curated", "static-release-smoke")
 FULL_WINDOWS_LEGS = (*CLI_LEGS, "remaining-workspace")
 spec = importlib.util.spec_from_file_location("ci_mirror", SCRIPTS / "ci_mirror.py")
@@ -337,8 +337,8 @@ class PublicWorkflows(unittest.TestCase):
 
     def test_linux_solver_and_remaining_workspace_cover_every_target_once(self):
         linux = self.matrix_tests("public-ci.yml", "test", LINUX_LEGS)
-        first, docs = linux["solve-0"]
-        second, others, other_docs = linux["solve-1"]
+        first, docs = linux["solve-a"]
+        second, others, other_docs = linux["solve-b"]
         left = self.explicit_targets(first, "-p zams-solve --lib")
         right = self.explicit_targets(second, "-p zams-solve")
         self.assertCountEqual(left + right, auto_targets("zams-solve"))

@@ -541,13 +541,14 @@ impl<const N: usize> DormancyManager<N> {
         if self.is_dormant(device) {
             match self.predict(device, x, step, kcl_tol) {
                 Ok(p) => {
+                    let enabled = self.enabled();
                     let stats = &mut self.stats[device];
                     stats.eligible_evals += 1;
                     stats.max_certified_residual = stats.max_certified_residual.max(p.bound);
                     self.state[device].drift_accum = p.drift;
                     self.state[device].pending = Some(p.point);
                     self.state[device].pending_bound = p.bound;
-                    if self.config.mode == DormancyMode::Enabled {
+                    if enabled {
                         let anchor = self.anchors[device].as_ref().unwrap();
                         out.dq_dt.clear();
                         // Fully overwrite the stamp without zeroing either

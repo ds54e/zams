@@ -55,7 +55,7 @@ jobs:
           }
           require_run public-ci.yml "$repo/actions/workflows/public-ci.yml/runs?head_sha=$sha&status=success&per_page=100" \
             "ci-gate" "check-windows-cross" "release" "test-macos" \
-            "test (solve-0)" "test (solve-1)" "test (cli-0)" "test (cli-1)" "test (cli-2)" \
+            "test (solve-a)" "test (solve-b)" "test (cli-0)" "test (cli-1)" "test (cli-2)" \
             "test-windows (curated)" "test-windows (static-release-smoke)" \
             "cosim-runners (ubuntu-latest)" "cosim-runners (ubuntu-24.04-arm)" "cosim-runners (windows-latest)"
           require_run windows-full.yml "$repo/actions/workflows/windows-full.yml/runs?head_sha=$sha&status=success&per_page=100" \

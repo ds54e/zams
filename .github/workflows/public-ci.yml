@@ -110,7 +110,6 @@ jobs:
       - run: cargo fetch --locked
       - run: env -u RUSTFLAGS cargo check --offline --locked --workspace --all-targets --target x86_64-pc-windows-msvc
 
-  # Migration from leg: [solve, cli-0, cli-1] (also referenced by workflow.rs).
   # Only cli-0 and cli-1 retain their old cache prefixes. Release checks use
   # the five current job names and require them all in a single run.
   test:
@@ -121,7 +120,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: [solve-0, solve-1, cli-0, cli-1, cli-2]
+        leg: [solve-a, solve-b, cli-0, cli-1, cli-2]
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
@@ -148,8 +147,8 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.leg }}-1.100.0-
       - run: cargo fetch --locked
       # Alternate sorted solver targets to spread the large suites across both halves.
-      - name: Test zams-solve (solve-0)
-        if: matrix.leg == 'solve-0'
+      - name: Test zams-solve (solve-a)
+        if: matrix.leg == 'solve-a'
         run: |
           cargo test --offline --locked -p zams-solve --lib \
             --test phase1_sparse_lu --test suite_l2_devices --test suite_l3_speed --test suite_l5_version \
@@ -162,8 +161,8 @@ jobs:
             --test v0490_lti_modal_ac_noise --test v0490_passive_fit_step_turbo --test v0490_pz_emir_turbo \
             --test v0490_sparse_ordering_solveplan_turbo
           cargo test --offline --locked -p zams-solve --doc
-      - name: Test zams-solve and remaining workspace crates (solve-1)
-        if: matrix.leg == 'solve-1'
+      - name: Test zams-solve and remaining workspace crates (solve-b)
+        if: matrix.leg == 'solve-b'
         run: |
           cargo test --offline --locked -p zams-solve \
             --test suite_l1_core --test suite_l2_rf_adjoint --test suite_l4_solver_core --test v0410_m6_windows \
