@@ -2395,36 +2395,41 @@ fn shooting_flicker_exact_tr_bdf2_on_unequal_intervals() -> Result<()> {
     Ok(())
 }
 
+// The voltage multiplier only reads the two controls. Also exercise the
+// conservative dense terminal stencil used by less specific adapters.
+struct Product<const DENSE: bool>([Node; 4]);
+impl<const DENSE: bool> DeviceEval for Product<DENSE> {
+    fn nodes(&self) -> &[Node] {
+        &self.0
+    }
+    fn noise_capability(&self) -> crate::NoiseCapability {
+        crate::NoiseCapability::WhiteOnly
+    }
+    fn is_time_invariant(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_resist(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_charge(&self) -> bool {
+        false
+    }
+    fn resist_entry(&self, row: usize, col: usize) -> bool {
+        DENSE || row < 2 && col >= 2
+    }
+    fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+        s.f[0] = p.x[2] * p.x[3];
+        s.f[1] = -s.f[0];
+        s.jf[2] = p.x[3];
+        s.jf[3] = p.x[2];
+        s.jf[6] = -p.x[3];
+        s.jf[7] = -p.x[2];
+        EvalFlags::default()
+    }
+}
+
 #[test]
 fn ideal_voltage_multiplier_only_senses_upstream_rc() -> Result<()> {
-    // Match the B voltage adapter, including its default dense resist_entry.
-    struct Product([Node; 4]);
-    impl DeviceEval for Product {
-        fn nodes(&self) -> &[Node] {
-            &self.0
-        }
-        fn noise_capability(&self) -> crate::NoiseCapability {
-            crate::NoiseCapability::WhiteOnly
-        }
-        fn is_time_invariant(&self) -> bool {
-            true
-        }
-        fn has_nonlinear_resist(&self) -> bool {
-            true
-        }
-        fn has_nonlinear_charge(&self) -> bool {
-            false
-        }
-        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
-            s.f[0] = p.x[2] * p.x[3];
-            s.f[1] = -s.f[0];
-            s.jf[2] = p.x[3];
-            s.jf[3] = p.x[2];
-            s.jf[6] = -p.x[3];
-            s.jf[7] = -p.x[2];
-            EvalFlags::default()
-        }
-    }
     let run = |workers, unstable| -> Result<_> {
         let mut b = CircuitBuilder::new();
         let [lo, input, out] = ["lo", "in", "out"].map(|name| b.node(name));
@@ -2437,7 +2442,7 @@ fn ideal_voltage_multiplier_only_senses_upstream_rc() -> Result<()> {
             b.vccs(input, GROUND, input, GROUND, -2. / r);
         }
         let branch = b.dependent_voltage("bmix", out, GROUND)?;
-        b.device(Box::new(Product([GROUND, branch, input, lo])));
+        b.device(Box::new(Product::<true>([GROUND, branch, input, lo])));
         let c = b.build()?;
         c.set_osdi_workers(workers);
         let orbit = noise_orbit(&c, F0, 2)?;
@@ -2458,6 +2463,119 @@ fn ideal_voltage_multiplier_only_senses_upstream_rc() -> Result<()> {
     let err = run(1, true).unwrap_err();
     assert!(err.to_string().contains("stable orbit"), "{err}");
     Ok(())
+}
+
+// For s = jωRC the unloaded ladder has transfer 1 / D_n, where
+// D_n = sum_{m=0}^n binomial(n+m, 2m) s^m. Form successive terms
+// by their ratio so no circuit solve or large binomials enter the reference.
+fn ladder_gain(n: usize, hz: f64) -> Z {
+    let s = Z::new(0., TAU * hz * 10. * 10e-12);
+    let one = Z::new(1., 0.);
+    let (mut term, mut denominator) = (one, one);
+    for m in 1..=n {
+        let ratio = ((n + m) * (n + 1 - m)) as f64 / (2 * m * (2 * m - 1)) as f64;
+        term = term * s * ratio;
+        denominator += term;
+    }
+    one / denominator
+}
+
+fn check_driven_ladder(n: usize, mixer: bool) -> Result<()> {
+    use super::super::pac::parity::bits;
+    const FUND: f64 = 1e6;
+    const OFFSET: f64 = 1e5;
+    const K: usize = 9;
+    let run = |workers| -> Result<_> {
+        // Rebuild so every thread count must compute its own certificates.
+        let mut b = CircuitBuilder::new();
+        let wave = |dc, peak| AnalyticWaveform::parse("sin", &[dc, peak, FUND], 1e-9, 1e-6);
+        let x0 = b.node("x0");
+        let unit = Z::new(1., 0.);
+        if mixer {
+            let [lo, rf] = ["lo", "rf"].map(|name| b.node(name));
+            b.voltage(lo, GROUND, Source::Analytic(wave(0., 1.)?));
+            b.named_voltage("vin", rf, GROUND, Source::Dc(0.1), unit)?;
+            let branch = b.dependent_voltage("bmix", x0, GROUND)?;
+            b.device(Box::new(Product::<false>([GROUND, branch, rf, lo])));
+        } else {
+            b.named_voltage("vin", x0, GROUND, Source::Analytic(wave(0.5, 0.1)?), unit)?;
+        }
+        let mut out = x0;
+        for i in 1..=n {
+            let node = b.node(&format!("x{i}"));
+            b.resistor(out, node, 10.);
+            b.capacitor(node, GROUND, 10e-12);
+            out = node;
+        }
+        let c = b.build()?;
+        c.set_osdi_workers(workers);
+        let hb = c.harmonic_balance(FUND, K)?;
+        let check = |actual: Z, expected: Z| {
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "{n} sections, {workers} threads: {actual:?} vs {expected:?}"
+            );
+        };
+        check(
+            hb.harmonics[1][out.0] * 2.,
+            Z::new(0., -0.1) * ladder_gain(n, FUND),
+        );
+
+        // Compare the same conversion in both directions. The positive
+        // Fourier coefficient of the unit sine LO is -j/2.
+        let band = usize::from(mixer);
+        let hz = OFFSET + band as f64 * FUND;
+        let gain = ladder_gain(n, hz) * if mixer { Z::new(0., -0.5) } else { unit };
+        let pac = c.hb_pac(&hb, OFFSET, &c.ac_rhs(Some("vin"))?)?;
+        let xf = c.hb_pxf(&hb, hz, (out, GROUND))?;
+        check(pac[K + band][out.0], gain);
+        check(xf.points[K - band].gains[0], gain);
+
+        // A white current of density 1/R² at the first capacitor is
+        // equivalent to unit voltage noise at the start of the ladder.
+        let first = c.node("x1").unwrap();
+        let noise = c.hb_pnoise(&hb, OFFSET, out, |_, _| {
+            Ok(vec![NoiseSource::between(
+                first,
+                GROUND,
+                NoiseSpectrum::White(0.01),
+            )])
+        })?;
+        let mut words = Vec::new();
+        words.extend(hb.harmonics.into_iter().flatten().flat_map(bits));
+        words.extend(pac.into_iter().flatten().flat_map(bits));
+        for point in xf.points {
+            words.push(point.frequency_hz.to_bits());
+            words.extend(point.gains.into_iter().flat_map(bits));
+        }
+        for psd in [noise.output_psd, noise.half_band_psd] {
+            close(psd, ladder_gain(n, OFFSET).norm2(), 1e-11);
+            words.push(psd.to_bits());
+        }
+        Ok(words)
+    };
+    let serial = run(1)?;
+    for workers in [4, 8] {
+        let parallel = run(workers)?;
+        assert_eq!(serial.len(), parallel.len());
+        for (i, (a, b)) in serial.iter().zip(&parallel).enumerate() {
+            assert_eq!(a, b, "{n} sections, {workers} threads, word {i}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn driven_rc_ladders_replay_across_floquet_order_limits() -> Result<()> {
+    for n in [64, 65, 100, 128, 256, 257] {
+        check_driven_ladder(n, false)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn driven_mixer_ladder_replays_all_sidebands_and_noise() -> Result<()> {
+    check_driven_ladder(100, true)
 }
 
 // Scalar row from the original adjoint synthesis. The two signed bands

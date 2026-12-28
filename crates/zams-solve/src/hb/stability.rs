@@ -195,13 +195,6 @@ pub(super) fn check_jacobian((g, c): &Jacobian) -> Result<()> {
     Ok(())
 }
 
-fn sparse_needed(n: usize, sample: &Jacobian, count: usize) -> bool {
-    n > MAX_DENSE_ORDER
-        || batch_size(n, sample, 1, count).is_err()
-        || check_mesh(sample, count).is_err()
-        || check_lumped_work(n, count).is_err()
-}
-
 const VARIATION_TOL: f64 = 64. * f64::EPSILON;
 const DECAY_MARGIN: f64 = 1e-8;
 
@@ -332,6 +325,12 @@ fn block_pencil((g, c): &Jacobian, block: &[usize], local: &mut [usize]) -> Jaco
     sub
 }
 
+enum SparseMesh {
+    Constant,
+    Driven { total_samples: usize },
+    Sampled,
+}
+
 // A large circuit can still have small diagonal pencils. Resolve those
 // locally, including the sign of stiff poles before implicit propagation.
 // Keep only the leading roots for the mesh comparison, as in Arnoldi.
@@ -342,8 +341,9 @@ fn sparse_spectrum(
     pinned: &[bool],
     shunts: &[Option<f64>],
     driven: Option<&[bool]>,
-    constant: bool,
+    mesh: SparseMesh,
 ) -> Assessment<(Vec<Z>, bool)> {
+    let constant = matches!(mesh, SparseMesh::Constant);
     let dim = samples[0].0.dim();
     let mut local = vec![usize::MAX; dim];
     let mut remaining = Vec::new();
@@ -365,15 +365,18 @@ fn sparse_spectrum(
         });
         let count = if fixed { 1 } else { samples.len() };
         let cost = (n as u128).pow(3) * count as u128;
-        if n > MAX_DENSE_ORDER || work + cost > MAX_SPARSE_DENSE_WORK {
-            if constant {
-                // Interior rows of an end-grounded ladder or mesh need
-                // a positive scaling to expose the ground return.
-                let sub = block_pencil(&samples[0], &block, &mut local);
-                if scaled_rc_decay(&sub, DECAY_MARGIN * f0) {
-                    continue;
-                }
-            } else {
+        let over_budget = n > MAX_DENSE_ORDER || work + cost > MAX_SPARSE_DENSE_WORK;
+        if fixed && (n > MAX_DRIVEN_ORDER || over_budget) {
+            // Interior rows of an end-grounded ladder or mesh need
+            // a positive scaling to expose the ground return. Try this
+            // before a local dense solve, including on a mixed orbit.
+            let sub = block_pencil(&samples[0], &block, &mut local);
+            if scaled_rc_decay(&sub, DECAY_MARGIN * f0) {
+                continue;
+            }
+        }
+        if over_budget {
+            if !constant {
                 for (sample_idx, (g, c)) in samples.iter().enumerate() {
                     if !non_dissipative[sample_idx] && !block_dissipative(g, c, &block) {
                         non_dissipative[sample_idx] = true;
@@ -420,6 +423,11 @@ fn sparse_spectrum(
         if fixed {
             check_poles(&pencil[0], &storage, &local_shunts, f0, true, &mut work)?;
         } else {
+            // Only a varying block that actually reaches local dense
+            // refinement incurs the driven mesh budget.
+            if let SparseMesh::Driven { total_samples } = mesh {
+                check_driven_work(storage.len(), total_samples)?;
+            }
             let mut scratch = None;
             for sample in &pencil {
                 check_poles_into(
@@ -666,28 +674,14 @@ fn sparse_midpoint(
     Ok(values)
 }
 
-fn driven_rows(
-    samples: &[Jacobian],
-    ports: &[WavePort],
-    total_samples: usize,
-) -> Result<Vec<usize>> {
+fn driven_rows(samples: &[Jacobian], ports: &[WavePort]) -> Result<Vec<usize>> {
     let rows = charge_rows(samples);
-    let n = rows.len();
-    if ports.is_empty() && sparse_needed(n, &samples[0], total_samples) {
-        return Ok(rows);
-    }
-    let limit = if ports.is_empty() {
-        MAX_DENSE_ORDER
-    } else {
-        MAX_WAVE_ORDER
-    };
-    if n.max(ports.len()) > limit {
+    // Lumped systems can fall back to sparse certification. Wave returns
+    // require the full dense step regardless of the charge dimension.
+    if !ports.is_empty() && rows.len().max(ports.len()) > MAX_WAVE_ORDER {
         return Err(error(
             "HB Floquet stability undecidable above the dense dimension limit",
         ));
-    }
-    if ports.is_empty() {
-        check_lumped_work(n, total_samples)?;
     }
     Ok(rows)
 }
@@ -1537,6 +1531,7 @@ fn check_assessment(
             Boundary {
                 ports: &ports,
                 circuit: Some(c),
+                analysis: Analysis::Noise,
             },
             workers,
             |n| {
@@ -1634,6 +1629,7 @@ fn assess_constant_forced(c: &Circuit, dc: Jacobian, period: f64) -> Assessment<
         Boundary {
             circuit: Some(c),
             ports: &[],
+            analysis: Analysis::Shooting,
         },
         1,
         |_| unreachable!("constant shooting pencil"),
@@ -1734,7 +1730,7 @@ impl Circuit {
                         &pinned,
                         &shunts,
                         step_mask.as_deref(),
-                        false,
+                        SparseMesh::Sampled,
                     )?;
                     if roots
                         .iter()
@@ -1758,6 +1754,7 @@ impl Circuit {
                     Boundary {
                         circuit: Some(self),
                         ports: &[],
+                        analysis: Analysis::Shooting,
                     },
                     workers,
                     sample,
@@ -2586,7 +2583,7 @@ fn assess_driven(
     let mut order = n.max(ports.len());
     // Above the dense limit reuse the sparse block and Arnoldi
     // certificates, with their own work and memory preflights.
-    let sparse = n > MAX_DENSE_ORDER && ports.is_empty();
+    let sparse = |order| ports.is_empty() && order > MAX_DRIVEN_ORDER;
     // Constant lumped pencils have their own bounded, single-sample
     // certificate. Charge the driven mesh budget only when synthesizing
     // phases below. Wave feedback still requires the smaller dense limit.
@@ -2618,6 +2615,7 @@ fn assess_driven(
     let boundary = Boundary {
         circuit: Some(c),
         ports: &ports,
+        analysis: Analysis::Driven,
     };
     // Feed-forward mixing can change the off-diagonal blocks without
     // changing any pole. Test these constant diagonal pencils directly,
@@ -2647,7 +2645,7 @@ fn assess_driven(
     let k = orbit.harmonics.len() - 1;
     let mut count = (4 * k + 1)
         .next_power_of_two()
-        .max(if sparse { 16 } else { 256 });
+        .max(if sparse(order) { 16 } else { 256 });
     // The log-radius test needs at least three meshes (N, 2N, 4N).
     // For long beat periods start at the Nyquist grid for the retained
     // series so both refinements fit the cumulative sample budget.
@@ -2664,7 +2662,7 @@ fn assess_driven(
                 return Err(error("driven Floquet mesh aliases retained harmonics"));
             }
             total += n;
-            if !sparse {
+            if !sparse(order) {
                 check_driven_work(order, total)?;
             } else if total > MAX_DRIVEN_SAMPLES {
                 return Err(error("driven Floquet test exceeds the sparse sample limit"));
@@ -2690,7 +2688,7 @@ fn assess_driven(
                 })
                 .collect::<Result<Vec<_>>>()?;
             order = order.max(charge_rows(&samples).len());
-            if !sparse {
+            if !sparse(order) {
                 check_driven_work(order, total)?;
             }
             Ok(samples)
@@ -2909,6 +2907,7 @@ pub(super) fn driven_qp(c: &Circuit, orbit: &super::QpHarmonicBalance) -> Result
                 Boundary {
                     circuit: Some(c),
                     ports: &ports,
+                    analysis: Analysis::Driven,
                 },
                 1,
                 |_| unreachable!("constant diagonal pencils"),
@@ -3403,10 +3402,19 @@ fn dynamic_slots(
     Ok(driven)
 }
 
+#[derive(Default, PartialEq)]
+enum Analysis {
+    #[default]
+    Driven,
+    Noise,
+    Shooting,
+}
+
 #[derive(Default)]
 struct Boundary<'a> {
     ports: &'a [WavePort],
     circuit: Option<&'a Circuit>,
+    analysis: Analysis,
 }
 
 fn certify(
@@ -3425,9 +3433,23 @@ fn certify(
     let shunts = boundary
         .circuit
         .map_or_else(|| vec![None; g0.dim()], Circuit::capacitor_shunts);
-    let spectrum = |samples: &[Jacobian], rows: &[usize], constant, drive: Option<&DrivenSlots>| {
+    // Keep the shooting and wave budgets independent of the smaller HB
+    // threshold. The larger dense order still applies inside sparse blocks.
+    let dense_order = match boundary.analysis {
+        Analysis::Driven | Analysis::Noise => MAX_DRIVEN_ORDER,
+        Analysis::Shooting => MAX_DENSE_ORDER,
+    };
+    let mut total_samples = 0;
+    let mut spectrum = |samples: &[Jacobian], rows: &[_], constant, drive: Option<&DrivenSlots>| {
         let mask = drive.map(|slots| slots.charge_mask(rows));
-        if ports.is_empty() && sparse_needed(rows.len(), &samples[0], samples.len()) {
+        total_samples += samples.len();
+        let n = rows.len();
+        let sparse = ports.is_empty()
+            && (n > dense_order
+                || batch_size(n, &samples[0], 1, samples.len()).is_err()
+                || check_mesh(&samples[0], samples.len()).is_err()
+                || check_lumped_work(n, total_samples).is_err());
+        let (values, resolved) = if sparse {
             let pinned = pinned.get_or_init(|| match boundary.circuit {
                 Some(c) => c.pinned_supplies(g0.dim()),
                 None => vec![false; g0.dim()],
@@ -3439,7 +3461,15 @@ fn certify(
                 pinned,
                 &shunts,
                 mask.as_deref(),
-                constant,
+                if constant {
+                    SparseMesh::Constant
+                } else if boundary.analysis == Analysis::Driven {
+                    SparseMesh::Driven {
+                        total_samples: total_samples + coarse.len(),
+                    }
+                } else {
+                    SparseMesh::Sampled
+                },
             )
         } else {
             batch_size(rows.len().max(ports.len()), &samples[0], 1, samples.len())?;
@@ -3465,24 +3495,33 @@ fn certify(
             }
             drop(scratch);
             multipliers(samples, rows, f0, ports, mask.as_deref(), constant, workers)
-        }
+        }?;
+        Ok((values, resolved, sparse))
     };
     let differs =
         |(g, c): &Jacobian| (0..g.dim()).any(|i| g.row(i) != g0.row(i) || c.row(i) != c0.row(i));
     let mut varying = fine.iter().chain(coarse).any(differs);
-    if driven.is_none() && !varying {
+    // A modulated transfer between distinct diagonal blocks cannot change
+    // their poles. Noise still checks its own projected conversion pencil.
+    let feedforward = boundary.analysis == Analysis::Noise
+        && ports.is_empty()
+        && driven.is_some_and(|slots| slots.rows.is_empty());
+    if driven.is_none() && !varying || feedforward {
         let sample = &fine[..1];
-        let rows = driven_rows(sample, ports, 1)?;
-        spectrum(sample, &rows, true, None)?;
-        return Ok(());
+        let rows = driven_rows(sample, ports)?;
+        return match spectrum(sample, &rows, true, None) {
+            Err(Failure::Growing(_)) if varying => {
+                Err(Failure::Growing(error(NOISE_REQUIRES_DECAY)))
+            }
+            result => result.map(|_| ()),
+        };
     }
 
     // Compare successive, nested meshes of the actual Fourier orbit. For
     // first-order backward Euler the difference estimates the remaining
     // fine-grid error. Leave a safety factor before deciding the sign.
     let mut count = fine.len();
-    let mut total_samples = count;
-    let mut rows = driven_rows(fine, ports, total_samples)?;
+    let mut rows = driven_rows(fine, ports)?;
 
     // Only refine masks inferred from a device stencil. Without an
     // underlying device, an explicitly driven row remains authoritative.
@@ -3501,8 +3540,7 @@ fn certify(
         }
         let samples = refine(count)?;
         samples.iter().try_for_each(check_jacobian)?;
-        total_samples += count;
-        let rows = driven_rows(&samples, ports, total_samples)?;
+        let rows = driven_rows(&samples, ports)?;
         Ok((samples, rows))
     };
     // Growth during part of a period can coexist with net decay. If a
@@ -3529,7 +3567,7 @@ fn certify(
         }
         first = spectrum(&samples, &rows, false, driven);
     }
-    let (mut previous, mut resolved) = first?;
+    let (mut previous, mut resolved, _) = first?;
     let mut previous_stable = false;
     for level in 1..=REFINEMENTS {
         count *= 2;
@@ -3545,13 +3583,13 @@ fn certify(
             && observed.as_ref().is_some_and(|d| d.rows.is_empty())
         {
             let sample = &fine[..1];
-            spectrum(sample, &driven_rows(sample, ports, 1)?, true, None)?;
+            spectrum(sample, &driven_rows(sample, ports)?, true, None)?;
             return Ok(());
         }
-        let (current, block_evidence) =
+        let (current, block_evidence, sparse) =
             spectrum(&samples, &rows, false, observed.as_ref().or(driven))?;
         resolved = block_evidence;
-        let floor = if sparse_needed(rows.len(), &samples[0], count) {
+        let floor = if sparse {
             1e-9
         } else {
             8. * f64::EPSILON * count as f64
@@ -3863,7 +3901,7 @@ mod driven_regressions {
             &c.pinned_supplies(dc.0.dim()),
             &c.capacitor_shunts(),
             Some(&driven.charge_mask(&rows)),
-            false,
+            SparseMesh::Sampled,
         )
         .map_err(Failure::into_error)?;
         assert!(!resolved);
@@ -3875,6 +3913,7 @@ mod driven_regressions {
             Boundary {
                 ports: &[],
                 circuit: Some(&c),
+                analysis: Analysis::Driven,
             },
             1,
             |n| Ok(vec![dc.clone(); n]),

@@ -420,6 +420,7 @@ fn oversized_charge_system_is_undecidable() {
     let boundary = Boundary {
         ports: &ports,
         circuit: None,
+        analysis: Analysis::Driven,
     };
     let err = certify(&samples, &samples, None, 1., boundary, 1, no_refinement).unwrap_err();
     assert!(err.to_string().contains("dense dimension limit"), "{err}");
@@ -470,6 +471,7 @@ fn dense_constant_distinguishes_algebraic_and_fast_common_modes() -> Result<()> 
             Boundary {
                 circuit: Some(&circuit),
                 ports: &[],
+                analysis: Analysis::Driven,
             },
             1,
             no_refinement,
@@ -601,6 +603,32 @@ fn sparse_rc_blocks_do_not_mask_stiff_growth_or_marginal_poles() -> Result<()> {
 }
 
 #[test]
+fn driven_ladder_and_independent_diode_share_only_the_ideal_source() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let input = b.node("in");
+    let wave = AnalyticWaveform::parse("sin", &[0.5, 0.1, 1e6], 1e-9, 1e-6)?;
+    b.voltage(input, GROUND, Source::Analytic(wave));
+    let mut out = input;
+    for i in 1..=100 {
+        let next = b.node(&format!("x{i}"));
+        b.resistor(out, next, 10.);
+        b.capacitor(next, GROUND, 10e-12);
+        out = next;
+    }
+    // The diode genuinely modulates one pole, but cannot feed back
+    // through the ideal source into any of the ladder's 100 poles.
+    let d = b.node("d");
+    b.resistor(input, d, 1e3);
+    b.capacitor(d, GROUND, 100e-12);
+    b.diode(d, GROUND, 1e-14, 0.025865);
+    let c = b.build()?;
+    let orbit = c.harmonic_balance(1e6, 9)?;
+    assert!(orbit.harmonics[2][d.0].abs() > 1e-6);
+    assert!((2. * orbit.harmonics[1][out.0].abs() - 0.034574289434048).abs() < 1e-12);
+    Ok(())
+}
+
+#[test]
 fn driven_lumped_limit_does_not_extend_to_wave_or_autonomous_systems() -> Result<()> {
     let samples = [identity_pencil(256)];
     certify(
@@ -627,6 +655,7 @@ fn driven_lumped_limit_does_not_extend_to_wave_or_autonomous_systems() -> Result
         Boundary {
             ports: &ports,
             circuit: None,
+            analysis: Analysis::Driven,
         },
         20,
         no_refinement,
