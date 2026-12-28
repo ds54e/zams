@@ -70,10 +70,29 @@ impl CircuitBuilder {
         for &aux in &nodes[2..] {
             self.stamp_vccs(aux, GROUND, aux, GROUND, 1.);
         }
+        // Only changes in flux enter KVL. Reference each flux= law to
+        // Phi(0), as for L=, so a constant offset cannot drive a DC loop.
+        let (chord_zero, chord_l) = ParallelFlux::flux(&chord, 0.);
+        let (tree_zero, tree_l) = tree
+            .as_ref()
+            .map_or((0., 0.), |d| ParallelFlux::flux(d, 0.));
+        if tree.is_some() {
+            // Match scalar pairs by scaling the residual to amperes.
+            // Keep unit scale if neither zero-bias tangent is usable.
+            let l = [chord_l, tree_l]
+                .into_iter()
+                .map(f64::abs)
+                .filter(|l| l.is_finite())
+                .fold(0., f64::max);
+            if l > 0. && l.recip().is_finite() {
+                gauge.scale = l.recip();
+            }
+        }
         let law = Arc::new(ParallelFlux {
             nodes: [nodes[1], gauge.tree],
             chord,
             tree,
+            zero_flux: [chord_zero, tree_zero],
             sign: gauge.sign,
             scale: gauge.scale,
         });
@@ -88,6 +107,7 @@ pub(super) struct ParallelFlux {
     nodes: [Node; 2],
     chord: Device,
     tree: Option<Device>,
+    zero_flux: [f64; 2],
     sign: f64,
     scale: f64,
 }
@@ -129,7 +149,10 @@ impl ParallelFlux {
         let scale = current.abs() * left.abs().max(middle.abs()).max(slope.abs());
         let mut panels = vec![(0., current, left, middle, slope)];
         let mut integral = 0.;
-        for _ in 0..1024 {
+        // A smooth saturation knee can need over 1,000 visits. Each
+        // bisection visits both children, so allow 8,192 accepted panels
+        // without relaxing the error bound at a discontinuity.
+        for _ in 0..16_384 {
             let Some((a, b, fa, fm, fb)) = panels.pop() else {
                 return (integral, slope);
             };
@@ -157,7 +180,7 @@ impl ParallelFlux {
         let (a, da) = Self::flux(&self.chord, x[0]);
         let (b, db) = self.tree.as_ref().map_or((0., 0.), |d| Self::flux(d, x[1]));
         (
-            self.scale * (a - self.sign * b),
+            self.scale * ((a - self.zero_flux[0]) - self.sign * (b - self.zero_flux[1])),
             self.scale * da,
             -self.scale * self.sign * db,
         )
@@ -192,6 +215,9 @@ impl DeviceEval for ParallelFlux {
         let mut h = crate::fingerprint::Digest::new();
         h.bytes(b"parallel flux");
         h.numbers(&[self.sign, self.scale]);
+        if self.zero_flux != [0., 0.] {
+            h.numbers(&self.zero_flux);
+        }
         h.words(&[self.chord.0.checkpoint_fingerprint()?]);
         if let Some(tree) = &self.tree {
             h.words(&[tree.0.checkpoint_fingerprint()?]);

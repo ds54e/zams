@@ -1958,9 +1958,9 @@ impl CircuitBuilder {
             let (p, n, r) = self.resistors[i];
             contact(p, n, r)
         })).then(|| self.weak_return_links());
-        // A DC current source already prescribes the current at a passive
-        // leaf. In a static, current-driven network retain the one-hop KCL
-        // sum in dc::Leaf even when the voltage drop rounds to zero.
+        // A DC current source sets the current at a passive leaf. Above 1 µΩ
+        // keep the one-hop KCL sum in dc::Leaf for static current drives.
+        // At or below 1 µΩ the explicit branch rule still applies.
         let mut injected = BTreeMap::new();
         if self.series_branch_mode == SeriesBranchMode::Standard
             && !self.probe_stiff_links
@@ -3297,8 +3297,8 @@ impl CircuitBuilder {
     fn constrain_parallel_flux(&mut self) -> Result<BTreeMap<Node, FluxLoop>> {
         let mut first = BTreeMap::new();
         let mut loops = BTreeMap::new();
-        // Prefer a scalar tree, including its mutual terms. Behavioral
-        // windings have no constant self-inductance to include in the scale.
+        // Prefer a scalar tree, including its mutual terms. For two
+        // behavioral windings bind_flux_constraint sets the scale.
         let laws = self.winding_laws();
         let behavioral = laws.iter().map(|(&row, &(p, n, _))| (p, n, row, 0.));
         for (p, n, row, l) in self.inductors.iter().copied().chain(behavioral) {
@@ -9388,8 +9388,9 @@ impl Circuit {
             if residual <= tolerance {
                 return false;
             }
-            self.balance_roundoff(w, i, y, Some((reduced, k, stamp)))
-                .is_none_or(|floor| residual > tolerance + floor)
+            !self
+                .balance_roundoff(w, i, y, Some((reduced, k, stamp)))
+                .is_some_and(|floor| residual <= tolerance + floor)
         };
         let balanced = if can_screen {
             !BalanceScreen::rows(&w.newton_scratch.inconclusive).any(|i| failed(i, w))
@@ -15647,8 +15648,8 @@ impl Circuit {
         floor.is_finite().then_some(floor)
     }
 
-    // Use branch differences from the first step if the known DC bias
-    // exhausts ABSTOL. Retain the late retry for initially quiet rails.
+    // A retry can only activate once. If any DC bias exhausts ABSTOL,
+    // include supplies that ramp later too. Otherwise defer the retry.
     pub(crate) fn retry_rail_rows(&mut self, bias: Option<&[f64]>) -> bool {
         if self.rail_rows.is_some()
             || !self.traits().osdi
@@ -15659,21 +15660,18 @@ impl Circuit {
         {
             return false;
         }
-        let rails: Vec<_> = self
-            .rail_conductance()
-            .keys()
-            .copied()
-            .filter(|&i| {
-                bias.is_none_or(|x| {
+        let rails = self.rail_conductance();
+        if rails.is_empty()
+            || bias.is_some_and(|x| {
+                !rails.keys().any(|&i| {
                     self.rail_roundoff(i, x)
                         .is_some_and(|f| f > self.current_tolerance())
                 })
             })
-            .collect();
-        if rails.is_empty() {
+        {
             return false;
         }
-        self.rail_rows = Some(rails.into());
+        self.rail_rows = Some(rails.keys().copied().collect());
         true
     }
 
@@ -22216,6 +22214,47 @@ mod reduced_stage_tests {
                 assert_eq!(balance.is_some(), h == atol, "row {i}, history {h}");
             }
             history[i] = 0.;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rail_retry_includes_quiet_supplies_and_rejects_nan() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_model("quadratic")?;
+        b.set_newton_tolerances(1e-6, 1e-12, 1e-6)?;
+        let [on, late, cap, pad, load] = ["on", "late", "cap", "pad", "load"].map(|s| b.node(s));
+        b.voltage(on, GROUND, Source::Dc(1.));
+        b.voltage(late, GROUND, Source::Pwl(vec![(0., 0.), (1., 1.)]));
+        b.voltage(cap, GROUND, Source::Dc(0.));
+        b.capacitor(cap, GROUND, 1e-9);
+        b.resistor(on, pad, 1e-3);
+        b.resistor(late, load, 1e-3);
+        b.resistor(cap, load, 1e-3);
+        b.add_osdi_instance("quadratic", &[], &[], &[], &[load, GROUND], 27.)?;
+        let mut c = b.build()?;
+        let mut y = c.initial();
+        assert!(!c.retry_rail_rows(Some(&y)));
+        y[on.0] = 1.;
+        y[pad.0] = 1.;
+        assert!(c.retry_rail_rows(Some(&y)));
+        assert_eq!(c.rail_rows.as_deref().unwrap(), [on.0, late.0]);
+
+        // ABSTOL plus the 1 V, 1 kS feed's rounding floor is 2.78 pA.
+        for workers in [1, 4] {
+            c.set_osdi_workers(workers);
+            let mut w = c.workspace.lock().unwrap();
+            let plan = ReducedNewton::build(&c, workers, &w.matrix).unwrap();
+            w.native
+                .as_mut()
+                .unwrap()
+                .eval(0., &y, EvalMode::SAMPLE, c.core.gmin, false)?;
+            let mut history = vec![0.; y.len()];
+            for h in [2e-12, 4e-12, f64::NAN] {
+                history[on.0] = h;
+                let point = ReducedEndpoint::Sample(&y);
+                let (balance, _) = c.reduced_balance(&mut w, 0., point, &history, &plan, 1.)?;
+                assert_eq!(balance.is_some(), h == 2e-12, "rail history {h}");
+            }
         }
         Ok(())
     }

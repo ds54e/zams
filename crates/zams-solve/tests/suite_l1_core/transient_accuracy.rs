@@ -178,7 +178,7 @@ R4 c 0 50
 #[test]
 fn parallel_behavioral_windings_match_flux_and_incremental_inductance() -> Result<()> {
     // Match the two L-card stamps: V - dPhi/dt and V - L(i) * ddt(i).
-    struct Winding(Vec<Node>);
+    struct Winding(Vec<Node>, f64);
     impl DeviceEval for Winding {
         fn nodes(&self) -> &[Node] {
             &self.0
@@ -221,9 +221,9 @@ fn parallel_behavioral_windings_match_flux_and_incremental_inductance() -> Resul
                 s.q[3] = -z;
                 s.jq[14] = -1.;
             } else {
-                s.q[0] = 1e-3 * i + 1e-6 * i.powi(3);
+                s.q[0] = self.1 * i + 1e-6 * i.powi(3);
                 s.q[1] = -s.q[0];
-                s.jq[1] = 1e-3 + 3e-6 * i * i;
+                s.jq[1] = self.1 + 3e-6 * i * i;
                 s.jq[3] = -s.jq[1];
             }
             EvalFlags::default()
@@ -245,7 +245,7 @@ fn parallel_behavioral_windings_match_flux_and_incremental_inductance() -> Resul
         if differential {
             nodes.extend([b.aux_unknown(), b.aux_unknown()]);
         }
-        b.device(Box::new(Winding(nodes)));
+        b.device(Box::new(Winding(nodes, 1e-3)));
         let i2 = b.inductor(GROUND, a, 2e-3);
         b.ic(i1, 1.);
         b.ic(i2, -2.);
@@ -314,6 +314,103 @@ fn parallel_behavioral_windings_match_flux_and_incremental_inductance() -> Resul
         };
         assert_eq!(run(1)?, run(4)?);
     }
+
+    // Two co-oriented behavioral windings must compare flux in current
+    // units even when the larger zero-bias inductance is only 2 nH.
+    let mut b = CircuitBuilder::new();
+    let a = b.node("a");
+    let tree = b.dependent_voltage("l1", a, GROUND)?;
+    let chord = b.dependent_voltage("l2", a, GROUND)?;
+    for (row, l) in [(tree, 2e-9), (chord, 1e-9)] {
+        b.device(Box::new(Winding(vec![GROUND, row], l)));
+    }
+    let c = b.build()?;
+    let (g, _) = c.jacobians(0., &c.initial())?;
+    assert!((g.get(chord.0, tree.0) + 1.).abs() < 1e-15);
+    assert!((g.get(chord.0, chord.0) - 0.5).abs() < 1e-15);
+    Ok(())
+}
+
+#[test]
+fn parallel_inductor_cards_cross_saturation_knees() -> std::io::Result<()> {
+    use std::{fs, io::Write, process::Command};
+
+    // Drive each pair to i + Phi(i)/L0. At exactly 2 Isat the tanh is
+    // symmetric and Simpson gets the integral on its first panel.
+    let i = 2.1_f64;
+    let knee = i + 0.5 * (i - 0.1 * (((i - 1.) / 0.1).cosh() / 10_f64.cosh()).ln());
+    let step = i + 1. + 0.25 * (i - 1.);
+    let rational = i + i.atan();
+    let path = std::env::temp_dir().join(format!("parallel-inductors-{}.sp", std::process::id()));
+    writeln!(
+        fs::File::create_new(&path)?,
+        "Parallel differential inductors
+I1 0 a PWL(0 {knee} 100u -{knee}) AC 1
+L1 a 0 L='0.5m*(1-tanh((abs(i(L1))-1)/0.1))'
+L2 a 0 1m
+I2 0 b PWL(0 {step} 100u -{step}) AC 1
+L3 b 0 L='if(abs(i(L3))<1,1m,0.25m)'
+L4 b 0 1m
+I3 0 c PWL(0 {rational} 100u -{rational}) AC 1
+L5 c 0 flux='1p+1n*x'
+L6 c 0 L='1n/(1+i(L6)*i(L6))'
+L7 d 0 flux='1u+1m*x'
+L8 d 0 1m
+.op
+.ac lin 4 1k 4k
+.tran 10u 100u 0 5u
+.end"
+    )?;
+    // Only the CLI elaborates behavioral L cards. Compare round-trip
+    // output for the whole sweep and ramp, including the unexcited pair.
+    for mode in ["dc", "ac", "sim"] {
+        let run = |threads| -> std::io::Result<String> {
+            let out = Command::new(env!("CARGO"))
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .args(["run", "--quiet", "--offline", "--locked"])
+                .args(["-p", "zams-cli", "--bin", "zams", "--", mode])
+                .arg(&path)
+                .args(["--probe", "i(L1),i(L3),i(L6),i(L7)", "--threads", threads])
+                .output()?;
+            assert!(
+                out.status.success(),
+                "{mode}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(String::from_utf8(out.stdout).unwrap())
+        };
+        let csv = run("1")?;
+        assert_eq!(csv, run("4")?);
+        let row: Vec<f64> = csv
+            .lines()
+            .last()
+            .unwrap()
+            .split(',')
+            .map(|s| s.parse().unwrap())
+            .collect();
+        if mode == "ac" {
+            let slopes = [
+                0.5 * (1. - ((i - 1.) / 0.1).tanh()),
+                0.25,
+                1. / (1. + i * i),
+            ];
+            for (j, l) in slopes.into_iter().enumerate() {
+                assert!((row[1 + 4 * j] - 1. / (1. + l)).abs() < 1e-12, "{row:?}");
+                assert!(row[2 + 4 * j].abs() < 1e-12);
+            }
+        } else {
+            let (currents, expected) = if mode == "dc" {
+                (&row[..], i)
+            } else {
+                (&row[1..], -i)
+            };
+            for &current in &currents[..3] {
+                assert!((current - expected).abs() < 1e-10, "{mode}: {row:?}");
+            }
+            assert_eq!(currents[3], 0.);
+        }
+    }
+    fs::remove_file(path)?;
     Ok(())
 }
 
