@@ -55,11 +55,6 @@ struct Transfer {
     selector: Vec<Z>,
 }
 
-enum PencilSolution {
-    Valid(PoleZero),
-    XfMismatch { hz: f64, relative: f64 },
-}
-
 impl Circuit {
     /// Linearize at the DC operating point. With a unit XF source, also
     /// extract the zeros of V(output.0) - V(output.1) and verify the transfer.
@@ -68,6 +63,10 @@ impl Circuit {
     /// transfer returns an error. Poles alone do not require a driven output.
     /// At zero BJT bias a driven XF check can restore a tiny reverse charge
     /// and its fast pole. Poles-only analysis keeps the deflated spectrum.
+    /// In cascaded bypassed-emitter stages the determinant product alone
+    /// cannot separate two fast zeros. If both remain unresolved, a driven
+    /// solve can omit them only if the reduced transfer agrees with the
+    /// original XF at all three samples within 1e-6 relative error.
     /// For passive RLC networks a right-half-plane pole beyond roundoff
     /// is a numerical error. Transmission zeros have no such restriction.
     /// Requires lumped G+sC stamps and at most 2048 finite modes per pencil.
@@ -111,7 +110,7 @@ impl Circuit {
             .with_lti(&Backend::Auto, |circuit, bias, matrix| {
                 // Keep pencil errors separate from DC linearization failures.
                 let rows = pencil(&matrix).map(|rows| {
-                    let charges = reverse_charges(circuit, bias, &rows);
+                    let charges = reverse_charges(circuit, bias, &matrix);
                     (rows, charges)
                 });
                 Ok((matrix, rows))
@@ -132,28 +131,24 @@ impl Circuit {
         let solve = |rows| self.solve_pencils(rows, &matrix, excitation.as_ref(), workers);
         // Even tiny Cbc can set an in-band zero at low bias. Conversely,
         // constraints can expose a cancellation missed by the storage test.
-        // Retry both pencils together, keeping the original XF reference.
-        let result = match solve(rows) {
-            Ok(PencilSolution::Valid(pz)) => return Ok(pz),
-            _ if deflated && excitation.is_some() => solve(pencil(&matrix)?),
-            result => result,
-        };
-        let (hz, relative) = match result? {
-            PencilSolution::Valid(pz) => return Ok(pz),
-            PencilSolution::XfMismatch { hz, relative } => (hz, relative),
-        };
-        if charges.iter().any(|q| !q.floating) {
+        // Either pencil can fail before XF. Retry both together on any
+        // error, verifying each candidate against the original stamps.
+        let mut result = solve(rows);
+        if result.is_ok() || excitation.is_none() {
+            return result;
+        }
+        if deflated {
+            result = solve(pencil(&matrix)?);
+        }
+        if result.is_err() && charges.iter().any(|q| !q.floating) {
             let mut rows = pencil(&matrix)?;
             for charge in charges {
                 charge.remove(&mut rows);
             }
-            if let Ok(PencilSolution::Valid(pz)) = solve(rows) {
-                return Ok(pz);
-            }
+            // Keep the full pencil's diagnostic if deflation also fails.
+            return solve(rows).or(result);
         }
-        Err(error(format!(
-            "pole-zero XF check failed at {hz} Hz (relative error {relative:e})"
-        )))
+        result
     }
 
     fn solve_pencils(
@@ -162,7 +157,7 @@ impl Circuit {
         matrix: &FrozenMatrix,
         excitation: Option<&Transfer>,
         workers: usize,
-    ) -> Result<PencilSolution> {
+    ) -> Result<PoleZero> {
         let bordered = excitation.map(|transfer| {
             // det [G+sC -b; y^T 0] = det(G+sC) y^T (G+sC)^-1 b.
             let n = rows.len();
@@ -246,13 +241,15 @@ impl Circuit {
                 }
                 let relative = (actual - reference).abs() / reference.abs();
                 if !relative.is_finite() || relative > XF_RELATIVE_TOLERANCE {
-                    return Ok(PencilSolution::XfMismatch { hz, relative });
+                    return Err(error(format!(
+                        "pole-zero XF check failed at {hz} Hz (relative error {relative:e})"
+                    )));
                 }
                 worst = worst.max(relative);
             }
             result.max_relative_error = Some(worst);
         }
-        Ok(PencilSolution::Valid(result))
+        Ok(result)
     }
 }
 
@@ -426,36 +423,65 @@ fn below_xf_precision(value: f64, scale: f64) -> bool {
     value.abs() * XF_RELATIVE_TOLERANCE < f64::EPSILON * scale.abs()
 }
 
-// In a floating capacitor network every node follows B'. Substituting
-// that common voltage eliminates all internal branches, including other
-// emitters on this base and other bases on a shared emitter. Sum the
-// residual shunts without crossing tiny links into the collector load.
-fn floating_base(circuit: &Circuit, rows: &[Row], pinned: &[bool], base: Node, b: Node) -> bool {
-    let Some(bb) = rows[base.0].c.get(&b.0) else {
+// Merged KCL rows still have distinct voltage columns. Link those columns
+// and the terminals of independent voltage sources (including 0 V probes)
+// in the homogeneous pencil. Keep the pinned-supply exception for currents
+// sensed by other elements.
+fn storage_links(circuit: &Circuit) -> BTreeMap<Node, Vec<Node>> {
+    let sources = circuit.startup_voltage_sources().filter_map(|(law, _)| {
+        let (_, _, p, n, _) = circuit.core.linear_branches[law.voltage_term];
+        (!circuit.branch_used_by_other_element(law)).then_some((p, n))
+    });
+    let mut links = BTreeMap::<Node, Vec<Node>>::new();
+    for (p, n) in circuit.core.shorts.iter().copied().chain(sources) {
+        links.entry(p).or_default().push(n);
+        links.entry(n).or_default().push(p);
+    }
+    links
+}
+
+// Sum columns of dQ/dV to find charge leaving the floating network.
+// With forward transit time and Early effect, Vbc controls Qbe. Following
+// rows would cross into the collector load even though the corresponding
+// charge moves only between base and emitter.
+fn floating_base(
+    matrix: &FrozenMatrix,
+    links: &BTreeMap<Node, Vec<Node>>,
+    base: Node,
+    b: Node,
+) -> bool {
+    let column = |node: Node| {
+        let ptr = &matrix.pattern.col_ptr;
+        (ptr[node.0]..ptr[node.0 + 1]).filter_map(|k| {
+            let value = matrix.capacitance[k];
+            (value != 0.).then_some((Node(matrix.pattern.row_idx[k]), value))
+        })
+    };
+    let Some((_, bb)) = column(b).find(|&(row, _)| row == base) else {
         return false;
     };
     let mut pending = vec![base];
-    let mut seen = BTreeSet::from([base]);
+    let mut seen = BTreeSet::new();
     let mut pivot = 0.;
     while let Some(node) = pending.pop() {
-        if pinned[node.0] || rows[node.0].c.is_empty() {
+        if node == crate::GROUND {
             return false;
         }
+        if !seen.insert(node) {
+            continue;
+        }
+        if let Some(peers) = links.get(&node) {
+            pending.extend_from_slice(peers);
+        }
         let mut shunt = 0_f64;
-        for (&j, entry) in &rows[node.0].c {
-            if below_xf_precision(entry.value, bb.value) {
-                continue;
-            }
-            let other = circuit.residual_row(Node(j));
-            if other != crate::GROUND {
-                shunt += entry.value;
-                if seen.insert(other) {
-                    pending.push(other);
-                }
+        for (other, value) in column(node) {
+            if !below_xf_precision(value, bb) {
+                shunt += value;
+                pending.push(other);
             }
         }
         pivot += shunt.abs();
-        if !below_xf_precision(pivot, bb.value) {
+        if !below_xf_precision(pivot, bb) {
             return false;
         }
     }
@@ -469,9 +495,9 @@ struct ReverseCharge {
 
 // Recovering Cbc from (Cbe + Cbc) - Cbe can give the two pencils
 // inconsistent ranks. Use device-local scales so independent caps survive.
-fn reverse_charges(circuit: &Circuit, bias: &[f64], rows: &[Row]) -> Vec<ReverseCharge> {
+fn reverse_charges(circuit: &Circuit, bias: &[f64], matrix: &FrozenMatrix) -> Vec<ReverseCharge> {
     let mut charges = Vec::new();
-    let mut pinned = None;
+    let mut links = None;
     for bjt in &circuit.core.bjts {
         let [(b, e), (_, c), _] = bjt.junction_pairs();
         if !bjt.diffusion_terminals().any(|node| node == c) {
@@ -495,9 +521,9 @@ fn reverse_charges(circuit: &Circuit, bias: &[f64], rows: &[Row]) -> Vec<Reverse
         // Remove the same branch before bordering. At B',B' only undo
         // what survived rounding. XF still uses the original frozen matrix.
         let stored = (cbe + cbc) - cbe;
-        let pinned = pinned.get_or_insert_with(|| circuit.pinned_supplies(rows.len()));
+        let links = links.get_or_insert_with(|| storage_links(circuit));
         charges.push(ReverseCharge {
-            floating: floating_base(circuit, rows, pinned, base, b),
+            floating: floating_base(matrix, links, base, b),
             changes: [
                 (collector, c, -cbc),
                 (collector, b, cbc),

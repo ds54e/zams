@@ -427,6 +427,12 @@ fn reverse_biased_transit_charge_preserves_common_emitter_transfer() -> Result<(
         (1.2, PARALLEL, "", "1n"),
         (3., q, "re=0.1", "1p"),
         (12., q, "re=10 tf=10p", "1n"),
+        // Vbc controls Qbe without grounding the floating B-E pair.
+        // Check both poles-only and driven results against TR=0.
+        (1.2, "Q1 out b e x\nRe e 0 1", "tf=10p vaf=50", "1n"),
+        (5., "Q1 out b e x\nRe e 0 1", "tf=10p vaf=50", "1n"),
+        // A series probe alone provides no storage path to ground.
+        (1.2, "Q1 out b e x\nVsense e tap 0\nRe tap 0 1", "", "1n"),
     ] {
         let reference = common_emitter(supply, stage, model)?;
         let pz = common_emitter(supply, stage, &format!("{model} tr={tr}"))?;
@@ -473,6 +479,23 @@ fn floating_base_emitter_networks_preserve_the_transfer() -> Result<()> {
         assert!((*fast - *expected).abs() < 1e-6 * expected.abs(), "{pz:?}");
         assert!((pz.gain.unwrap() / reference.gain.unwrap() - 1.).abs() < 1e-6);
     }
+    Ok(())
+}
+
+#[test]
+fn missed_cancellation_retries_after_pencil_error() -> Result<()> {
+    // The pinned emitter leaves a zero at gm/Cbc outside binary64.
+    // The undeflated pencil fails before it can reach the XF check.
+    let stage = "Q1 out b e x\nVe e 0 0";
+    let c = emitter_circuit(18.5, "Rb in b 2k", stage, "tr=1n")?;
+    let q = c.bjt_point(0, &c.dc(0., &Backend::Auto)?)?;
+    let cbc = -q.caps.c[1];
+    assert!(cbc > 0. && (q.gm / cbc).is_infinite());
+    let pz = checked(&c, vin(), (c.node("out").unwrap(), GROUND))?;
+    let reference = common_emitter(18.5, stage, "")?;
+    assert!(pz.zeros.is_empty());
+    compare(&pz.poles, &reference.poles);
+    assert!((pz.gain.unwrap() / reference.gain.unwrap() - 1.).abs() < 1e-9);
     Ok(())
 }
 
@@ -530,6 +553,49 @@ fn bypassed_emitter_retains_reverse_charge() -> Result<()> {
             "{pz:?}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn zero_volt_probe_preserves_emitter_bypass() -> Result<()> {
+    let stage = "Q1 out b e x\nRe e 0 1\nVsense e tap 0\nCe tap 0 1p";
+    for supply in [1.2, 5.] {
+        let (direct, _) = bypassed_emitter(supply, "Rb in b 2k", "0")?;
+        let sensed = common_emitter(supply, stage, "tr=1n")?;
+        assert_eq!(sensed.zeros.len(), 2);
+        compare(&sensed.poles, &direct.poles);
+        compare(&sensed.zeros, &direct.zeros);
+        assert!((sensed.gain.unwrap() / direct.gain.unwrap() - 1.).abs() < 1e-9);
+    }
+    Ok(())
+}
+
+#[test]
+fn cascaded_bypassed_emitters() -> Result<()> {
+    let input = "Rb1 in b1 2k\nQ1 mid b1 e1 x\nRe1 e1 0 1\nCe1 e1 0 1p\n\
+                 Rc1 cc mid 1k\nCl1 mid 0 .3p\nCc mid b 1u\nVbias vb 0 .7\nRb2 vb b 2k";
+    let stage = "Q2 out b e x\nRe2 e 0 2\nCe2 e 0 2p";
+    let cascade = |model| {
+        let c = emitter_circuit(5., input, stage, model)?;
+        checked(&c, vin(), (c.node("out").unwrap(), GROUND))
+    };
+    // Two unresolved fast zeros leave the coupling zero and the two
+    // -1/(Re Ce) zeros. Acceptance still requires all three XF checks.
+    let reduced = cascade("tr=1n")?;
+    assert_eq!(reduced.poles.len(), 6);
+    compare(&reduced.zeros, &[-1e12, -2.5e11, 0.].map(|z| Z::new(z, 0.)));
+
+    // With resolvable Cbc the cascade retains both stages' RHP zeros.
+    let model = "tr=1n cjc=1e-18";
+    let full = cascade(model)?;
+    let mut expected = vec![Z::default()];
+    for isolated in ["Q1 out b e x\nRe e 0 1\nCe e 0 1p", stage] {
+        let pz = common_emitter(5., isolated, model)?;
+        assert_eq!(pz.zeros.len(), 2);
+        assert!(pz.zeros[1].re > 0.);
+        expected.extend(pz.zeros);
+    }
+    compare(&full.zeros, &expected);
     Ok(())
 }
 
