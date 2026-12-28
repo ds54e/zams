@@ -669,6 +669,10 @@ fn norm(v: &[f64]) -> f64 {
     v.iter().fold(0.0, |s, a| a.hypot(s))
 }
 
+fn dc_rank_failure(message: &str) -> bool {
+    message.starts_with("singular ") || message.starts_with("ill-conditioned ")
+}
+
 pub(super) fn check_stop(stop: &AtomicBool) -> Result<()> {
     if stop.load(Ordering::Relaxed) {
         Err(error("DC candidate superseded"))
@@ -1544,6 +1548,49 @@ impl Circuit {
         None
     }
 
+    fn needs_diode_access(&self, cause: &AmsError) -> bool {
+        let AmsError::ProtocolViolation(message) = cause else {
+            return false;
+        };
+        let mut contacts = self.core.diodes.iter().filter_map(|d| d.series_resistor);
+        if dc_rank_failure(message) {
+            return contacts.next().is_some();
+        }
+        if message != "DC line search exhausted" || self.core.diodes.is_empty() {
+            return false;
+        }
+        // A weak string can clear the LU rank threshold but stall in the
+        // line search. Require two KCL rows that cancel to half precision.
+        let w = self.workspace.lock().unwrap();
+        let a = &w.matrix;
+        // The watchdog leaves the full step in rhs unless a small-step
+        // refinement restamped the absolute equations. When available,
+        // require the largest update on the weak pair itself.
+        let peak = w
+            .mode
+            .limit
+            .then(|| crate::sparse_lu::max_abs(0., w.rhs.iter().copied()));
+        contacts.any(|k| {
+            let (Node(i), Node(j), _) = self.core.resistors[k];
+            if i == GROUND.0
+                || peak.is_some_and(|step| {
+                    !step.is_finite() || step == 0. || w.rhs[i].abs().max(w.rhs[j].abs()) != step
+                })
+            {
+                return false;
+            }
+            let g = -a.get(i, j);
+            let tol = f64::EPSILON.sqrt() * g;
+            let weak = |row| {
+                (a.get(row, row) - g).abs() <= tol
+                    && a.row(row)
+                        .iter()
+                        .all(|&(k, v)| k == i || k == j || v.abs() <= tol)
+            };
+            g.is_finite() && g > 0. && a.get(j, i) == -g && weak(i) && weak(j)
+        })
+    }
+
     // Inspect the failed direct tangent before a shunted retry overwrites it.
     // Cutoff and roundoff can erase a reference at just this bias, so keep
     // trying recovery even if a common voltage shift is numerically invisible.
@@ -1551,7 +1598,7 @@ impl Circuit {
         let AmsError::ProtocolViolation(message) = cause else {
             return;
         };
-        if !message.starts_with("singular ") && !message.starts_with("ill-conditioned ") {
+        if !dc_rank_failure(message) {
             return;
         }
         let w = self.workspace.lock().unwrap();
@@ -1906,7 +1953,8 @@ impl Circuit {
         }
         // On a reducible MNA pattern settle upstream SCCs before downstream loads.
         // A failed local tangent can still be recovered by the full-system paths.
-        let direct_newton = |x: &[f64]| {
+        let mut retry_access = false;
+        let mut direct_newton = |x: &[f64]| {
             let mut result = if self.doctor.is_some() {
                 self.dc_newton_traced(t, x, backend, terms, stop)
                     .map_err(|(failure, iterate)| {
@@ -1918,6 +1966,7 @@ impl Circuit {
             };
             if let Err(cause) = &mut result {
                 // SCC work can overwrite the failed tangent.
+                retry_access = !self.traits().osdi && self.needs_diode_access(cause);
                 self.describe_dc_tangent(cause);
             }
             result
@@ -1977,7 +2026,7 @@ impl Circuit {
             return direct;
         };
         self.native_restore(history)?;
-        if !self.traits().osdi && self.core.diodes.iter().any(|d| d.series_resistor.is_some()) {
+        if retry_access {
             if let Some(root) = search.diode_access(seed.unwrap_or(guess))? {
                 return Ok(root);
             }

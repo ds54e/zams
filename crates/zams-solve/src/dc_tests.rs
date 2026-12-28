@@ -1784,6 +1784,10 @@ fn series_diode_dc_resolves_weak_junctions() -> Result<()> {
         (4, 1., 0.),
         (8, 10., 0.),
         (4, 0.001, 0.),
+        // Both tangents can pass LU and stall in the line search.
+        // The second case also restamps during small-step refinement.
+        (3, 1., -1.),
+        (4, 5., -1.),
         (4, 1., -1.),
         (4, 0.2, -3.),
         (4, 0.001, -2.),
@@ -1813,6 +1817,7 @@ fn series_diode_dc_resolves_weak_junctions() -> Result<()> {
                 let c = c.worker_clone()?;
                 c.set_osdi_workers(workers);
                 let x = c.dc(0., &backend)?;
+                assert_eq!(c.dc_stats().stage, 0);
                 assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
                 if bias == 0. {
                     assert!(x.iter().all(|&v| v == 0.));
@@ -1838,23 +1843,120 @@ fn series_diode_dc_resolves_weak_junctions() -> Result<()> {
 }
 
 #[test]
+fn series_diode_unequal_saturation_currents_divide_reverse_bias() -> Result<()> {
+    // Choose IS for a common reverse current at four distinct junction drops.
+    // All four currents are below ABSTOL, even at an incorrect equal division.
+    let drops = [0.25_f64, 0.2, 0.15, 0.05];
+    let (current, gmin, rs, load, vt) = (3e-13, 1e-12, 0.001, 1e3, 0.026);
+    let reverse = -drops.iter().sum::<f64>() - current * (load + drops.len() as f64 * rs);
+    for bias in [0., reverse] {
+        let mut b = CircuitBuilder::new();
+        b.set_netlist_gmin(gmin)?;
+        let mut prev = b.node("rail");
+        b.voltage(prev, GROUND, Source::Dc(bias));
+        let nodes = ["a", "b", "c", "out"].map(|name| b.node(name));
+        for (next, drop) in nodes.into_iter().zip(drops) {
+            let diode = DiodeModel {
+                isat: (gmin * drop - current) / (-drop / vt).exp_m1(),
+                vt,
+                rs,
+                ..Default::default()
+            };
+            b.diode_model(prev, next, diode)?;
+            prev = next;
+        }
+        b.resistor(prev, GROUND, load);
+        let c = b.build()?;
+        for backend in [Backend::Auto, Backend::Sparse] {
+            let run = |workers| -> Result<_> {
+                let c = c.worker_clone()?;
+                c.set_osdi_workers(workers);
+                let x = c.dc(0., &backend)?;
+                assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+                if bias == 0. {
+                    assert!(x.iter().all(|&v| v == 0.));
+                } else {
+                    let mut expected = bias;
+                    for (node, drop) in nodes.iter().zip(drops) {
+                        expected += drop + current * rs;
+                        assert!((x[node.0] - expected).abs() < 1e-9, "{x:?}");
+                    }
+                    assert!((x[prev.0] + current * load).abs() < 1e-14);
+                }
+                Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+            };
+            assert_eq!(run(1)?, run(4)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn series_diode_zero_residual_still_requires_a_dc_path() -> Result<()> {
-    let string = ".model d1 d(is=1e-14 rs=1)
-D1 0 b d1
+    let string = |rs, start| {
+        format!(
+            ".model d1 d(is=1e-14 rs={rs})
+D1 {start} b d1
 D2 b c d1
 D3 c d d1
-D4 d out d1";
-    let c = crate::parse_netlist(&format!("{string}\nRL out 0 1k"))?;
+D4 d out d1"
+        )
+    };
+    let c = crate::parse_netlist(&format!("{}\nRL out 0 1k", string(1., "0")))?;
     let x = c.dc(0., &Backend::Auto)?;
     // The capacitor-free transient sees this same tangent.
     let (step, _) = c.stage(1e-6, &x, 1e6, &x, &Backend::Auto)?;
     assert_eq!(step, x);
 
-    let floating = string.replace("D1 0", "D1 a");
-    let c = crate::parse_netlist(&format!("{floating}\nC1 a 0 100n\nC2 out 0 100n"))?;
-    assert!(c.dc_residual(0., &c.initial())?.iter().all(|&r| r == 0.));
+    for rs in [1., 0.001] {
+        let floating = string(rs, "a");
+        let c = crate::parse_netlist(&format!("{floating}\nC1 a 0 100n\nC2 out 0 100n"))?;
+        assert!(c.dc_residual(0., &c.initial())?.iter().all(|&r| r == 0.));
+        assert!(!c.jacobians(0., &c.initial())?.0.grounded_series());
+        for backend in [Backend::Auto, Backend::Sparse] {
+            for workers in [1, 4] {
+                let c = c.worker_clone()?;
+                c.set_osdi_workers(workers);
+                let err = c.dc(0., &backend).unwrap_err();
+                assert!(err.to_string().contains("no DC path to ground"), "{err}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn series_diode_access_skips_well_conditioned_failures() -> Result<()> {
+    // The first solve is well conditioned. Only the required second
+    // Newton iteration is missing, so proceed straight to continuation.
+    let c = crate::parse_netlist(".options itl1=1\n.model d1 d(rs=1)\nD1 out 0 d1\nRL out 0 1k")?;
     let err = c.dc(0., &Backend::Auto).unwrap_err();
-    assert!(err.to_string().contains("no DC path to ground"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("direct Newton: Newton iteration limit"),
+        "{err}"
+    );
+    assert_eq!(c.dc_stats().candidates[0].attempts, 1);
+
+    // The discontinuous load admits no descent from zero. The diode
+    // carries the full update but its terminal has a strong reference.
+    let mut b = CircuitBuilder::new();
+    let out = b.node("out");
+    b.device(Box::new(Polynomial {
+        node: [out],
+        law: |v| (v + v.signum(), 1.),
+    }));
+    let diode = DiodeModel {
+        rs: 1.,
+        ..Default::default()
+    };
+    b.diode_model(out, GROUND, diode)?;
+    let c = b.build()?;
+    let err = search(&c, &AtomicBool::new(false))
+        .newton(&c.initial(), DcTerms::CLEAN)
+        .unwrap_err();
+    assert_eq!(err, error("DC line search exhausted"));
+    assert!(!c.needs_diode_access(&err));
     Ok(())
 }
 
@@ -2145,6 +2247,48 @@ I1 b 0 50f
         let bits = x.into_iter().map(f64::to_bits).collect::<Vec<_>>();
         assert_eq!(reference.get_or_insert_with(|| bits.clone()), &bits);
     }
+    Ok(())
+}
+
+#[test]
+fn pnjlim_balanced_seed_must_reach_the_unlimited_root() -> Result<()> {
+    let path = std::path::Path::new("diode");
+    let mut cache = DeckModelCache::default();
+    cache.register_library(path, &CircuitBuilder::mock_osdi_library("diode")?);
+    let mut b = CircuitBuilder::new();
+    cache.attach_registered(&mut b, path)?;
+    let out = b.node("out");
+    b.add_osdi_instance("diode", &[], &[], &[], &[out, GROUND], 27.)?;
+    b.resistor(out, GROUND, 1e12);
+    b.current(out, GROUND, Source::Dc(2.5e-12));
+    let c = b.build()?;
+    // The reverse current rounds to -1 pA. With a 1 pS load a 0.5 pA
+    // mismatch puts this balanced seed half a volt from the root.
+    let seed = [-2.];
+    let residual = c.dc_residual(0., &seed)?[out.0].abs();
+    assert!(0. < residual && residual < c.current_tolerance());
+    let terms = DcTerms {
+        cold_init: true,
+        ..DcTerms::CLEAN
+    };
+    let run = |workers| -> Result<_> {
+        let c = c.worker_clone()?;
+        c.set_osdi_workers(workers);
+        c.workspace.lock().unwrap().newton_scratch.dc_trace = Some(Vec::new());
+        let x = c.dc_newton(0., &seed, &Backend::Auto, terms, &AtomicBool::new(false))?;
+        let mut w = c.workspace.lock().unwrap();
+        assert!(!w.limited && !w.native.as_ref().unwrap().limited);
+        let trace = w.newton_scratch.dc_trace.take().unwrap();
+        drop(w);
+        // Cold pnjlim starts at +0.6 V and then clamps at -1.6 V.
+        // The watchdog must hold the seed through both limited stamps.
+        assert!(trace.len() > 2);
+        assert!(trace[..3].iter().all(|v| v[out.0] == seed[0].to_bits()));
+        assert!((x[out.0] + 1.5).abs() < 1e-12, "{x:?}");
+        assert!(c.dc_residual(0., &x)?[out.0].abs() < 1e-24);
+        Ok((trace, x[out.0].to_bits()))
+    };
+    assert_eq!(run(1)?, run(4)?);
     Ok(())
 }
 
