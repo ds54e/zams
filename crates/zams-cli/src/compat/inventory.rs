@@ -1,7 +1,7 @@
 //! Static checks for cards that may never reach instance elaboration.
 use super::{front, split, Card};
 use crate::{
-    cards::{self, Analysis, Directive},
+    cards::{self, Analysis, Cards, Directive},
     deck::{LoadedDeck, Probe},
     expr::Expr,
     probe_core::Signal,
@@ -21,6 +21,14 @@ struct Scope {
 }
 
 impl Scope {
+    fn collect_model(&mut self, args: &str) {
+        let name = split(args).0.to_ascii_lowercase();
+        if let Some(base) = front::mos_family(&name) {
+            self.models.insert(base.into());
+        }
+        self.models.insert(name);
+    }
+
     fn collect_parameters(&mut self, args: &str) {
         if let Ok(fields) = front::comma_fields(args) {
             self.parameters.extend(
@@ -39,20 +47,24 @@ pub(super) struct Declarations {
 
 impl Declarations {
     // Collect forward references without exposing declarations in sibling cells.
-    pub fn new<'a>(cards: impl Iterator<Item = (bool, &'a str)>) -> Self {
+    pub fn new<'a>(
+        cards: impl Iterator<Item = (bool, &'a str, Option<SourceLine>)>,
+        preloaded: &cards::CardCache,
+    ) -> Self {
         let mut scopes = vec![Scope::default()];
+        let mut cache = None;
+        let mut replay = cards::IncludeReplay::default();
         let mut scope_at = Vec::with_capacity(cards.size_hint().0);
         let mut scope = 0;
         let mut depth = 0usize;
         let mut guarded = Vec::with_capacity(cards.size_hint().0);
-        for (spice, text) in cards {
+        for (spice, text, origin) in cards {
             scope_at.push(scope);
             guarded.push(depth > 0);
             let (mut cmd, mut args) = split(text);
             if !spice && cmd == "inline" {
                 (cmd, args) = split(args);
             }
-            let name = split(args).0.to_ascii_lowercase();
             match (spice, cmd.to_ascii_lowercase().as_str()) {
                 (true, ".if") => depth += 1,
                 (true, ".endif") => depth = depth.saturating_sub(1),
@@ -84,11 +96,25 @@ impl Declarations {
                     );
                 }
                 (true, ".ends") | (false, "ends") => scope = scopes[scope].parent,
-                (true, ".model") | (false, "model") => {
-                    if let Some(base) = front::mos_family(&name) {
-                        scopes[scope].models.insert(base.into());
+                (true, ".model") | (false, "model") => scopes[scope].collect_model(args),
+                (true, cmd) if scope != 0 && cards::is_include(cmd) => {
+                    // Subcircuit includes are deferred until instance selection.
+                    // Only their outer declarations belong to the caller. Leave
+                    // file errors to elaboration if the include is selected.
+                    let Some(origin) = origin else { continue };
+                    let cache = cache.get_or_insert_with(|| preloaded.clone());
+                    let Ok(included) = cards::Include::search(text, &origin, &cache.sourcepath)
+                        .and_then(|file| Cards::included(&file, cache, &mut replay))
+                    else {
+                        continue;
+                    };
+                    let mut nesting = cards::SpiceDepth::default();
+                    for line in &included.lines {
+                        let (cmd, args) = split(&line.text);
+                        if nesting.at_root(cmd) && cmd.eq_ignore_ascii_case(".model") {
+                            scopes[scope].collect_model(args);
+                        }
                     }
-                    scopes[scope].models.insert(name);
                 }
                 (true, cmd) if !cmd.starts_with('.') => {
                     scopes[scope].devices.insert(cmd.into());
@@ -355,6 +381,28 @@ impl Declarations {
         }
     }
 
+    fn bipolar_model<'a>(&self, scope: usize, pos: &[&'a str]) -> Option<&'a str> {
+        // The leading group can leave the substrate and thermal node outside.
+        let (first, rest) = pos.split_first()?;
+        let leading = front::terminal_fields(first).count();
+        let mut candidate = None;
+        for (pins, &name) in (leading..=5).zip(rest) {
+            if pins < 3 {
+                continue;
+            }
+            if self.known(scope, name, false) {
+                return Some(name);
+            }
+            // Keep a trailing numeric area or OFF out of the diagnostic.
+            if candidate.is_none()
+                || (!name.eq_ignore_ascii_case("off") && crate::expr::scalar(name).is_err())
+            {
+                candidate = Some(name);
+            }
+        }
+        candidate
+    }
+
     fn passive_model<'a>(
         &self,
         scope: usize,
@@ -460,14 +508,7 @@ impl Declarations {
                         .then_some(w[2].trim_matches(['\'', '"']))
                 })
                 .or_else(|| pos.get(pins + 1).copied()),
-            b'q' => {
-                let first = if pins == 1 { 1 } else { 3 };
-                pos.get(first)
-                    .filter(|name| self.known(scope, name, false))
-                    .or_else(|| pos.get(first + 1))
-                    .or_else(|| pos.get(first))
-                    .copied()
-            }
+            b'q' => self.bipolar_model(scope, pos),
             _ => pos.last().copied(),
         };
         if let Some(name) = model {

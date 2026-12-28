@@ -403,8 +403,7 @@ fn evaluate(
                 .map(move |(text, source)| (card.spice, text, source))
         })
     };
-    let declarations =
-        inventory::Declarations::new(inventory().map(|(spice, text, _)| (spice, text)));
+    let declarations = inventory::Declarations::new(inventory(), &cards.preloaded);
     let mut outputs = Vec::new();
     let mut parasitics = Sites::new();
     let mut monitors = BTreeMap::new();
@@ -1191,6 +1190,114 @@ mod tests {
             assert_eq!(code, ExitCode::SUCCESS, "{text}");
             assert_eq!(report["unsupported_count"], "0", "{text}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn bipolar_models_follow_three_to_five_terminals() -> Result<()> {
+        // An unused wrapper exercises the inventory without a native provider.
+        check(
+            ".subckt hbt c b e s t
+Q1 c b e qm 2
+Q2 c b e s qm 2
+Q3 c b e s t qm
+Q4 c b e s t QM dtemp=0 m=1
+Q5 (c b e s t) qm 2
+Q6 c b e s t qm 2 m=1
+Q7 (c b e) s qm
+Q8 (c b e) s t qm
+.model qm npn level=9
+.ends",
+            &[],
+            None,
+        )?;
+        for args in [
+            "c b 0 0 t absent m=1",
+            "c b 0 0 absent 2",
+            "c b 0 absent off",
+        ] {
+            check(
+                &format!("Qbad {args}"),
+                &[],
+                Some("unknown model absent in qbad"),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn subcircuit_models_follow_relative_includes_and_selected_sections() -> Result<()> {
+        let dir = Scratch::new()?;
+        std::fs::write(
+            dir.0.join("models.inc"),
+            ".model NM nmos level=1 vto=0.5 kp=20u\n.model dm d\n.model rm r rsh=100",
+        )?;
+        std::fs::write(
+            dir.0.join("corners.lib"),
+            ".lib tt\n.include models.inc\n.endl tt",
+        )?;
+        let wrapper = dir.0.join("cells.inc");
+        for include in [
+            ".include models.inc",
+            ".inc models.inc",
+            ".lib \"corners.lib\" TT",
+        ] {
+            std::fs::write(
+                &wrapper,
+                format!(
+                    ".subckt cell a b
+M1 a a b b nm w=1u l=1u
+D1 a b dm
+R1 a b rm w=1u l=1u
+{include}
+.ends"
+                ),
+            )?;
+            check(
+                &format!(".include \"{}\"\nX1 out 0 cell", wrapper.display()),
+                &[],
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn included_models_stay_in_their_lexical_scope() -> Result<()> {
+        let dir = Scratch::new()?;
+        std::fs::write(
+            dir.0.join("models.lib"),
+            ".lib tt\n.model local d\n.subckt inner p\n.model private d\n.ends\n.endl tt\n\
+             .lib ss\n.model slow d\n.endl ss",
+        )?;
+        let path = dir.0.join("cells.sp");
+        std::fs::write(
+            &path,
+            "* unused cells
+V1 x 0 1
+.subckt cell p
+.lib models.lib tt
+D1 p 0 local
+D2 p 0 private
+D3 p 0 slow
+.ends
+.subckt sibling p
+D4 p 0 local
+.ends
+.op
+.end",
+        )?;
+        let mut out = Vec::new();
+        let code = run_with_output(&[path.display().to_string()], &mut out)?;
+        let text = String::from_utf8(out)?;
+        assert_eq!(code, ExitCode::from(3), "{text}");
+        for reason in ["private in d2", "slow in d3", "local in d4"] {
+            assert!(text.contains(&format!("unknown model {reason}")), "{text}");
+        }
+        assert!(
+            text.ends_with("3 unsupported, 0 silent ignores\n"),
+            "{text}"
+        );
         Ok(())
     }
 
