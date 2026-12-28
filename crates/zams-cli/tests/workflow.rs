@@ -1324,15 +1324,23 @@ Q1 out out 0 qm 2
 .tran 20n 2u
 .print tran v(out)
 .end";
-    fs::write(f.0.join("bench.sp"), deck).unwrap();
-    let expected = f.success(&["sim", "bench.sp"]);
-    fs::write(f.0.join("bench.sp"), deck.replace("qm 2", "qm 2 m=2")).unwrap();
-    let multiplied = f.success(&["sim", "bench.sp"]);
+    let simulate = |operands: &str| {
+        fs::write(f.0.join("bench.sp"), deck.replace("qm 2", operands)).unwrap();
+        f.success(&["sim", "bench.sp"])
+    };
+    let expected = simulate("qm 2");
+    let multiplied = simulate("qm 2 m=2");
     assert_ne!(expected, multiplied);
     for (card, reference) in [
         ("Q1 out out 0 qm area=2", &expected),
         ("Q1 out out 0 qm 2e0", &expected),
         ("Q1 out out 0 qm 2E-3k", &expected),
+        ("Q1 out out 0 qm 500m", &simulate("qm 0.5")),
+        ("Q1 out out 0 qm 2k", &simulate("qm 2000")),
+        (
+            "Q1 out out 0 0 1e2mod\n.model 1E2Mod NPN(bf=100)",
+            &simulate("qm"),
+        ),
         ("Q1 (out out 0 0) qm 2E+0", &expected),
         (
             ".subckt cell o a=1\nQ1 o o 0 qm area={a}\n.ends\nX1 out cell a=2",
@@ -4302,6 +4310,15 @@ fn issue_1285_periodic_noise_matches_spice_for_current_controlled_sources() {
             "amp (0 o) cccs probe=vs gain=1",
             5. / 9.,
         ),
+        // The CCVS sets v(o) = ±2 I(Vs), so R1's noise gain is ±2/(1 ± 2).
+        (
+            "1",
+            "o",
+            "H1 o 0 vs 2",
+            "amp (o 0) ccvs probe=vs rm=2",
+            4. / 9.,
+        ),
+        ("1", "o", "H1 0 o vs 2", "amp (0 o) ccvs probe=vs rm=2", 4.),
     ] {
         let sp = format!(
             "Current control
@@ -5380,6 +5397,8 @@ Q5 x 0 0 qm 2
 Q6 x 0 0 qm area=2 m=1
 Q8 x 0 0 qm area=2 m=2
 Q10 (x 0 0 bulk) qm 2E+0
+Q11 x 0 0 bulk 1e2mod
+.MODEL 1E2Mod NPN
 .subckt cell o a=1
 Q7 o 0 0 qm area={a}
 Q9 o 0 0 qm area={a} m=2
@@ -5399,6 +5418,7 @@ X1 x cell a=3",
         "q8 x 0 0 qm area=2 m=2",
         "q9 o 0 0 qm area=3e0 m=2",
         "q10 x 0 0 bulk qm area=2e+0",
+        "q11 x 0 0 bulk 1e2mod",
     ] {
         assert!(deck.lines().any(|line| line == card), "{deck}");
     }
@@ -5409,6 +5429,8 @@ X1 x cell a=3",
 fn issue_1248_reference_names_positional_bjt_exponents() {
     for (operands, expected) in [
         ("2e0", "area=2e0"),
+        ("500m", "area=500m"),
+        ("2k", "area=2k"),
         ("{a}", "area={a}"),
         ("{a} m=2", "area=2e0 m=2"),
     ] {

@@ -3948,8 +3948,9 @@ impl<'a> Template<'a> {
         instance: Option<(&str, &mut String)>,
     ) -> Result<std::borrow::Cow<'b, [SpiceLine]>> {
         let mut lines = self.render_reference(index, cards, inputs, instance, true)?;
-        // Native decks can bypass expansion. Name positional areas here so
-        // ngspice also recognizes exponents produced by its own substitution.
+        // Native decks can bypass expansion. ngspice reads letters in a
+        // positional area (suffixes or exponents after substitution) as a model.
+        let mut model_names = None;
         for i in 0..lines.len() {
             let text = &lines[i].text;
             let (cmd, args) = split(text);
@@ -3961,12 +3962,28 @@ impl<'a> Template<'a> {
                 continue;
             };
             if area.starts_with(['{', '\''])
-                || (area.contains(['e', 'E']) && crate::expr::scalar(area).is_ok())
+                || (area.bytes().any(|b| b.is_ascii_alphabetic())
+                    && crate::expr::scalar(area).is_ok())
             {
                 // ngspice needs three or four ungrouped pins before the model.
                 let pins = terminal_fields(first)
                     .chain(rest.iter().copied())
                     .collect::<Vec<_>>();
+                // Q c b e s 1e2mod can look like Q c b e model area.
+                // Include forward declarations when disambiguating five operands.
+                if pins.len() == 3 && !first.starts_with('(') {
+                    let names = model_names.get_or_insert_with(|| {
+                        lines
+                            .iter()
+                            .map(|line| split(&line.text))
+                            .filter(|(cmd, _)| cmd.eq_ignore_ascii_case(".model"))
+                            .map(|(_, args)| split(args).0.to_ascii_lowercase())
+                            .collect::<HashSet<_>>()
+                    });
+                    if names.contains(lowercase(area).as_ref()) {
+                        continue;
+                    }
+                }
                 if matches!(pins.len(), 3 | 4) {
                     let start = area.as_ptr() as usize - text.as_ptr() as usize;
                     let card = format!("{cmd} {} {model} area={}", pins.join(" "), &text[start..]);
@@ -12653,6 +12670,30 @@ impl<'a> Expansion<'a> {
                 && subcircuits::mos_wrapper(lines),
         })
     }
+}
+
+#[test]
+fn issue_1248_only_ambiguous_bjt_operands_need_model_lookup() -> Result<()> {
+    let mut cards = Cards::default();
+    for text in [
+        "Q1 c b e s 1e2mod",
+        "Q2 (c b e) 1e2mod 500m",
+        "Q3 c b e s 1e2mod 2k",
+        ".MODEL 1E2Mod NPN",
+        ".model 500m NPN",
+        ".model 2k NPN",
+    ] {
+        cards.lines.push(SpiceLine {
+            text: text.into(),
+            source: None,
+        });
+    }
+    let template = Template::new(&cards, 0)?;
+    let lines = template.reference_lines(0, &cards, &mut BTreeSet::new())?;
+    assert_eq!(lines[0].text, "Q1 c b e s 1e2mod");
+    assert_eq!(lines[1].text, "Q2 c b e 1e2mod area=500m");
+    assert_eq!(lines[2].text, "Q3 c b e s 1e2mod area=2k");
+    Ok(())
 }
 
 #[cfg(test)]
