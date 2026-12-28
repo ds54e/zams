@@ -15,7 +15,7 @@ use zams_cli::pdk_install::{hex, sha256_bytes};
 use zams_solve::{
     linear::Matrix,
     passive::{touchstone64, MAX_PORTS},
-    Circuit, CircuitBuilder, PassiveSchur, GROUND,
+    Circuit, CircuitBuilder, Complex64, PassiveSchur, GROUND,
 };
 
 pub(super) const HELP: &str = "Certified passive RC macromodel
@@ -70,7 +70,8 @@ fn stamp_diagonals(
     g: &mut Matrix,
     c: &mut Matrix,
     rc_ports: usize,
-) -> Result<()> {
+) -> Result<Vec<bool>> {
+    let mut unshunted = Vec::new();
     // Match CircuitBuilder even when the two ground spellings have distinct IDs.
     let zero = net.names.get("0").copied();
     let gnd = net.names.get("gnd").copied();
@@ -96,6 +97,11 @@ fn stamp_diagonals(
             && rc_ports > 1
             && shunts[..rc_ports].iter().any(|(_, id)| id.is_none())
             && shunts.iter().any(|(_, id)| id.is_some());
+        // With all resistive shunts at ports, eliminating the interior
+        // cannot create a path to ground that bypasses those ports.
+        if branch_products && shunts[rc_ports..].iter().all(|(_, id)| id.is_none()) {
+            unshunted.extend(shunts[..rc_ports].iter().map(|(_, id)| id.is_none()));
+        }
         for (i, (shunt, id)) in shunts.into_iter().enumerate() {
             let mut off = 0.;
             let mut carry = 0.;
@@ -122,7 +128,42 @@ fn stamp_diagonals(
             matrix.add(i, i, (off + shunt) - matrix.get(i, i));
         }
     }
-    Ok(())
+    Ok(unshunted)
+}
+
+fn project_rc<T>(
+    mut g: Matrix,
+    unshunted: &[bool],
+    export: impl Fn(&Matrix) -> Result<(T, Vec<Complex64>)>,
+) -> Result<(T, Vec<Complex64>)> {
+    let p = unshunted.len();
+    let preserves_shunts = |y: &[Complex64]| {
+        unshunted.iter().enumerate().all(|(i, &free)| {
+            let row = &y[i * p..][..p];
+            // Match the order in which the projected branches stamp the diagonal.
+            let branches = row[..i].iter().chain(&row[i + 1..]);
+            !free || row[i].re == branches.map(|v| -v.re).sum::<f64>()
+        })
+    };
+    let first = export(&g)?;
+    if !preserves_shunts(&first.1) {
+        // A rounded DC projection can leave a positive row sum. Try the
+        // other side of the compensated diagonal, one ulp below instead
+        // of one above. Both projections go through the full certificate.
+        for i in p..g.dim() {
+            let d = g.get(i, i);
+            let off = d.next_down();
+            if off.is_normal() {
+                g.add(i, i, off.next_down() - d);
+            }
+        }
+        if let Ok(other) = export(&g) {
+            if preserves_shunts(&other.1) {
+                return Ok(other);
+            }
+        }
+    }
+    Ok(first)
 }
 
 #[cfg(test)]
@@ -151,20 +192,23 @@ fn shunts_survive_distinct_ground_ids() -> Result<()> {
 fn wire_grounded_only_through_the_far_port() -> Result<()> {
     let dir = crate::Scratch::new()?;
     let path = dir.0.join("wire.sp");
-    for load in [10., 100., 1000., 1100., 1e4, 1e5] {
+    let check = |load: f64, wire: f64, extra: &str| -> Result<()> {
         std::fs::write(
             &path,
             format!(
                 "* RC wire\nR1 a n1 5\nC1 n1 0 1f\nR2 n1 n2 5\nC2 n2 0 1f\n\
-                     R3 n2 n3 5\nC3 n3 0 1f\nR4 n3 b {load}\nR5 b 0 1k\n.end\n"
+                     R3 n2 n3 5\nC3 n3 0 1f\nR4 n3 b {load}\nR5 b 0 1k\n{extra}.end\n"
             ),
         )?;
         for ports in [["a", "b"], ["b", "a"]] {
-            let (g, c, _, _) = matrices(&path, &ports, false)?;
             let export = |threads| -> Result<_> {
-                let rom = PassiveSchur::export_rc(&g, &c, 2, 1e9, 1e-4, 6, threads)?;
-                let y = rom.evaluate(0., None)?.y;
-                let series = 1. / (load + 15.);
+                let ((g, c, _, _), unshunted) = matrices(&path, &ports, false)?;
+                let (rom, y) = project_rc(g, &unshunted, |g| {
+                    let rom = PassiveSchur::export_rc(g, &c, 2, 1e9, 1e-4, 6, threads)?;
+                    let y = rom.evaluate(0., None)?.y;
+                    Ok((rom, y))
+                })?;
+                let series = 1. / (load + wire);
                 for (i, v) in y.iter().enumerate() {
                     let expected = match i {
                         1 | 2 => -series,
@@ -177,19 +221,30 @@ fn wire_grounded_only_through_the_far_port() -> Result<()> {
                     );
                 }
                 let spice = rom.spice("wire")?;
-                if load == 1000. {
-                    assert_eq!(spice.lines().filter(|s| s.starts_with("Rp")).count(), 2);
-                }
+                assert_eq!(
+                    spice.lines().filter(|s| s.starts_with("Rp")).count(),
+                    2,
+                    "{ports:?} {load} {spice}"
+                );
                 let s = rom.touchstone(&[0., 1e3, 1e6, 1e9], None, threads)?;
-                Ok((spice, s))
+                let bits: Vec<_> = y.iter().map(|v| (v.re.to_bits(), v.im.to_bits())).collect();
+                Ok((spice, s, bits))
             };
             assert_eq!(export(1)?, export(4)?);
         }
+        Ok(())
+    };
+    for load in [10., 100., 1000., 1100., 1e4, 1e5] {
+        check(load, 15., "")?;
+        // R6 parallels the first two segments. Couple n2 to both ports.
+        check(load, 10., "R6 a n2 10\nC4 n2 a 2f\nC5 n2 b 3f\n")?;
     }
     Ok(())
 }
 
-fn matrices(path: &Path, ports: &[&str], sprim: bool) -> Result<(Matrix, Matrix, Matrix, Matrix)> {
+type Matrices = (Matrix, Matrix, Matrix, Matrix);
+
+fn matrices(path: &Path, ports: &[&str], sprim: bool) -> Result<(Matrices, Vec<bool>)> {
     let mut inductors = Vec::new();
     let import = if sprim {
         Import::Sprim(&mut inductors)
@@ -244,7 +299,7 @@ fn matrices(path: &Path, ports: &[&str], sprim: bool) -> Result<(Matrix, Matrix,
     let circuit = builder.build()?;
     let (mut g, mut c) = circuit.jacobians(0., &circuit.initial())?;
     let rc_ports = if sprim { 0 } else { ports.len() };
-    stamp_diagonals(&net, &circuit, &mut g, &mut c, rc_ports)?;
+    let unshunted = stamp_diagonals(&net, &circuit, &mut g, &mut c, rc_ports)?;
     for (i, &name) in ports.iter().enumerate() {
         if !linked[i] && g.get(i, i) == 0. && c.get(i, i) == 0. {
             return Err(format!("--ports: unconnected port {name}").into());
@@ -253,7 +308,7 @@ fn matrices(path: &Path, ports: &[&str], sprim: bool) -> Result<(Matrix, Matrix,
     if !sprim && g.dim() <= ports.len() {
         return Err("RC export requires at least one internal node".into());
     }
-    Ok((g, c, l, e))
+    Ok(((g, c, l, e), unshunted))
 }
 
 pub(super) fn destination(value: &str) -> Result<PathBuf> {
@@ -366,7 +421,7 @@ pub(super) fn run(
     if spice_path.as_ref() == Some(&input) || touchstone_path.as_ref() == Some(&input) {
         return Err(outcome::input("RC export would overwrite the input"));
     }
-    let matrices = matrices(path, &ports, sprim).map_err(outcome::input)?;
+    let (matrices, unshunted) = matrices(path, &ports, sprim).map_err(outcome::input)?;
     let Some(spice_path) = spice_path else {
         return sprim::Export {
             ports: &ports,
@@ -380,12 +435,15 @@ pub(super) fn run(
     };
     let (g, c, _, _) = matrices;
     let nodes = g.dim();
-    let rom = PassiveSchur::export_rc(&g, &c, p, fmax, rtol, blocks, threads)
-        .map_err(|e| outcome::input(format!("cannot certify RC export: {e}")))?;
-    drop((g, c));
+    let (rom, dc) = project_rc(g, &unshunted, |g| {
+        let rom = PassiveSchur::export_rc(g, &c, p, fmax, rtol, blocks, threads)
+            .map_err(|e| outcome::input(format!("cannot certify RC export: {e}")))?;
+        let dc = rom.evaluate(0., Some(z0)).map_err(outcome::execution)?;
+        Ok((rom, dc.y))
+    })?;
+    drop(c);
     let spice = rom.spice(name).map_err(|e| crate::Exit::Usage.error(e))?;
-    let dc = rom.evaluate(0., Some(z0)).map_err(outcome::execution)?;
-    let dc_open = dc.y.iter().all(|v| v.re == 0. && v.im == 0.);
+    let dc_open = dc.iter().all(|v| v.re == 0. && v.im == 0.);
 
     // Check the serialized S matrix independently of the continuous-band
     // certificate. Never clip a sample or publish an uncertified fallback.

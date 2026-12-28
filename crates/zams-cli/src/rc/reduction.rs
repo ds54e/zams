@@ -317,6 +317,7 @@ impl Network {
         rejected_clamps: Option<&mut usize>,
     ) -> Result<Option<(Self, usize)>> {
         let mut net = Self::default();
+        let mut pending = HashSet::new();
         if let Some(rc) = extraction {
             let ids = rc
                 .circuit_names()
@@ -324,6 +325,7 @@ impl Network {
                 .map(|name| net.intern(name))
                 .collect::<Result<Vec<_>>>()?;
             let id = |i: u32| ids[i as usize];
+            pending.extend(rc.unbound_endpoints(|_| false).map(id));
             net.wires = rc.wires.as_ref().map(|map| map.for_inline(&ids));
             net.ports.extend(rc.ports.iter().copied().map(id));
             for pin in &rc.pins {
@@ -352,7 +354,14 @@ impl Network {
         for (e, value) in passives {
             let a = net.intern(&e.nodes[0])?;
             let b = net.intern(&e.nodes[1])?;
+            pending.remove(&a);
+            pending.remove(&b);
             net.add(e.kind == 'r', a, b, value)?;
+        }
+        // Only the builder can confirm contacts on devices outside this
+        // passive graph. Keep the original extraction for that check.
+        if !pending.is_empty() {
+            return Ok(None);
         }
         net.reduce_for_stamp(protected, fmax, workers, rejected_clamps)
     }

@@ -495,30 +495,47 @@ impl Network {
             )
             .into());
         }
-        // A single foreign endpoint with no host contact leaves the branch
-        // open. Internal extraction junctions can have no deck name at all.
-        let mut missing: BTreeMap<_, _> = self
-            .implicit_paths()
-            .filter(|(_, path)| builder.existing_node(path).is_none())
-            .map(|(id, _)| (id, 0usize))
-            .collect();
-        if !missing.is_empty() {
-            for node in self
-                .resistors
-                .iter()
-                .chain(&self.capacitors)
-                .filter(|&&(a, b, value)| a != b && value != 0.)
-                .flat_map(|&(a, b, _)| [a, b])
-            {
-                if let Some(count) = missing.get_mut(&node) {
-                    *count += 1;
-                }
-            }
-            if let Some((id, _)) = missing.into_iter().find(|&(_, count)| count == 1) {
-                return Err(format!("unbound extraction net {}", self.names.name(id)).into());
-            }
+        if let Some(id) = self
+            .unbound_endpoints(|path| builder.existing_node(path).is_some())
+            .next()
+        {
+            return Err(format!("unbound extraction net {}", self.names.name(id)).into());
         }
         Ok(())
+    }
+
+    // An internal junction needs two distinct resistive neighbours.
+    // Keep only the first neighbour and drop proven junctions from the map.
+    pub(super) fn unbound_endpoints(
+        &self,
+        bound: impl Fn(&str) -> bool,
+    ) -> impl Iterator<Item = u32> {
+        let mut missing: BTreeMap<_, _> = self
+            .implicit_paths()
+            .filter(|(_, path)| !bound(path))
+            .map(|(id, _)| (id, (false, None)))
+            .collect();
+        for (resistive, branches) in [(true, &self.resistors), (false, &self.capacitors)] {
+            if missing.is_empty() {
+                break;
+            }
+            for &(a, b, value) in branches {
+                if a == b || (!resistive && value == 0.) {
+                    continue;
+                }
+                for (id, other) in [(a, b), (b, a)] {
+                    if let Some((touched, first)) = missing.get_mut(&id) {
+                        *touched = true;
+                        if resistive && *first.get_or_insert(other) != other {
+                            missing.remove(&id);
+                        }
+                    }
+                }
+            }
+        }
+        missing
+            .into_iter()
+            .filter_map(|(id, (touched, _))| touched.then_some(id))
     }
 
     pub(crate) fn needs_binding(&self) -> bool {
@@ -962,7 +979,11 @@ mod tests {
                 )?;
                 let circuit = |branch| -> Result<_> {
                     std::fs::write(&path, branch)?;
-                    let c = crate::deck::load_deck(&host, &flags)?.circuit()?;
+                    let deck = crate::deck::load_deck(&host, &flags)?;
+                    let mut reference = Vec::new();
+                    deck.parasitics.as_ref().unwrap().write_spice(&mut reference)?;
+                    assert!(!String::from_utf8(reference)?.contains(absent));
+                    let c = deck.circuit()?;
                     assert!(c.node(absent).is_none(), "{ext} {absent}");
                     Ok(c)
                 };
@@ -1006,6 +1027,76 @@ mod tests {
         let err = load("x1/missing").expect_err("unbound branch");
         assert!(err.to_string().contains("x1/missing"), "{err}");
         Ok(())
+    }
+
+    #[test]
+    fn shunts_parallel_resistors_and_couplings_do_not_bind_missing_endpoints() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let host = dir.0.join("host.sp");
+        std::fs::write(
+            &host,
+            "* host\nV1 in 0 1\nRload out mid 1k\nRaux mid 0 1k\n.end",
+        )?;
+        for (dspf, spef) in [
+            (
+                "R1 in x1/seg 10\nR2 x1/seg x1/missing 10\nC1 x1/missing 0 1p",
+                "*D_NET in 1\n*CAP\n1 x1/missing 1\n*RES\n1 in x1/seg 10\n2 x1/seg x1/missing 10",
+            ),
+            (
+                "R1 in x1/missing 10\nR2 x1/missing in 20",
+                "*D_NET in 0\n*RES\n1 in x1/missing 10\n2 x1/missing in 20",
+            ),
+            (
+                "C1 in x1/missing 1p\nC2 x1/missing out 1p",
+                "*D_NET in 2\n*CAP\n1 in x1/missing 1\n2 x1/missing out 1",
+            ),
+        ] {
+            for (ext, text) in [
+                ("dspf", format!("*|DIVIDER /\n*|NET in 0\n{dspf}")),
+                (
+                    "spef",
+                    format!("*DIVIDER /\n*C_UNIT 1 PF\n*R_UNIT 1 OHM\n{spef}\n*END"),
+                ),
+            ] {
+                let path = dir.0.join(format!("partial.{ext}"));
+                std::fs::write(&path, &text)?;
+                let flags = BTreeMap::from([("--parasitics".into(), path.display().to_string())]);
+                let (cards, rc) = crate::deck::load_inputs(&host, &flags, false, None)?;
+                // Reducing the unrelated host divider must leave the same diagnostic.
+                for fmax in [None, Some(1e9)] {
+                    let mut plan = crate::deck::DeckPlan::new(&cards, &flags, rc.clone())?;
+                    let options = crate::front::TransientOptions::new(false, fmax, 1, rc.clone());
+                    plan.template.enable_optimizations(options)?;
+                    let mut deck = plan.point(0, &plan.models)?;
+                    if let Some(merged) = plan.template.take_optimizations(0)?.network {
+                        deck.parasitics = Some(merged.into());
+                    }
+                    let err = deck.circuit().expect_err(&text);
+                    assert_eq!(
+                        err.to_string(),
+                        "unbound extraction net x1/missing",
+                        "{text}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn zero_ohm_links_conduct_but_zero_caps_and_self_branches_are_inert() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("links.dspf");
+        std::fs::write(
+            &path,
+            "*|DIVIDER /\n*|NET in 0\nR1 in x1/seg 10\nR2 x1/seg out 10\n\
+             C1 x1/unused 0 0\nR3 x1/unused x1/unused 10",
+        )?;
+        let mut net = Network::load(&path)?;
+        net.prepare_import(&path, &BTreeMap::new(), &Default::default())?;
+        // ERC represents ideal jumpers as zero-ohm resistors.
+        net.resistors[0].2 = 0.;
+        net.check_remaining_nodes(&zams_solve::CircuitBuilder::new())
     }
 
     #[test]

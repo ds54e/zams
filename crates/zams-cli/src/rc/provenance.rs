@@ -329,6 +329,12 @@ impl Network {
             ports: self.ports.clone(),
             ..Self::default()
         };
+        // A selection must not turn a declared owner into an inferred endpoint.
+        for name in &self.hierarchical_owners {
+            if let Some(&line) = self.defined.0.get(name) {
+                out.defined.0.insert(name.clone(), line);
+            }
+        }
         // Preserve the exact stamped sequence for the full selection, including
         // SPEF alias resolution and any self-branches kept by the importer.
         if map
@@ -416,6 +422,13 @@ impl Network {
                 .filter(|(p, n)| !roots.contains_key(p) && !roots.contains_key(n)),
         );
         out.map_pin_names()?;
+        // The node IDs survive selection. Keep the literal host terminals
+        // chosen by prepare_import when remapping the remaining pins.
+        for (id, path) in &mut out.circuit_aliases {
+            if let Some(flat) = self.circuit_aliases.get(id).filter(|s| !s.contains('.')) {
+                path.clone_from(flat);
+            }
+        }
         out.index_detached_roots();
         Ok(out)
     }
@@ -424,6 +437,35 @@ impl Network {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_wires_keep_declared_and_literal_endpoints() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let host = dir.0.join("host.sp");
+        let path = dir.0.join("wires.dspf");
+        std::fs::write(&host, "* host\nV1 in 0 1\nRload x1/mid 0 1k\n.end")?;
+        std::fs::write(
+            &path,
+            "*|DIVIDER /\n*|NET in 0\nR1 in x1/mid 10\n\
+             *|NET x1/stub 0\nR2 in x1/stub 20\n*|NET other 0\nC1 other 0 1p",
+        )?;
+        let flags = BTreeMap::from([
+            ("--parasitics".into(), path.display().to_string()),
+            ("--spef".into(), String::new()),
+        ]);
+        let (cards, network) = crate::deck::load_inputs(&host, &flags, false, None)?;
+        let selected = network
+            .unwrap()
+            .select(Selection::Removed(&["other".into()]))?;
+        let plan = crate::deck::DeckPlan::new(&cards, &flags, Some(selected.into()))?;
+        let c = plan.point(0, &plan.models)?.circuit()?;
+        assert!(c.node("x1.mid").is_none());
+        assert!(c.node("x1.stub").is_some());
+        let dc = c.dc(0., &zams_solve::linear::Backend::Auto)?;
+        assert!((dc[c.node("x1/mid").unwrap().0] - 100. / 101.).abs() < 1e-13);
+        Ok(())
+    }
+
     #[test]
     fn selection_identities_and_coupling_roots() -> Result<()> {
         let scratch = crate::Scratch::new()?;
