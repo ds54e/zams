@@ -135,12 +135,21 @@ fn fixtures() -> &'static Fixtures {
     })
 }
 fn open(name: &str) -> zams_osdi::Result<Arc<OsdiLibrary>> {
-    // These are the audited C fixtures built above. Their private state consists
-    // only of initialized scalar values and the declared fixed pointer fields.
+    // SAFETY: Only the in-tree C fixtures and the simple OpenVAF resistors
+    // built in this test directory supply these native descriptors.
     unsafe { OsdiLibrary::load(fixtures().0.join(format!("{name}.osdi"))) }
 }
 fn builder(name: &str) -> InstanceBuilder {
     open(name).unwrap().instance(name).unwrap()
+}
+
+// Numerical faults must be diagnosed during setup of the selected descriptor.
+fn setup_default(fixture: &str) -> zams_osdi::Result<OsdiArena> {
+    let lib = open(fixture).unwrap_or_else(|e| panic!("{fixture}: {e}"));
+    let card = lib.instance(lib.model_names().next().unwrap()).unwrap();
+    let count = card.num_terminals() as u32;
+    let pins = (0..count).collect::<Vec<_>>();
+    card.setup(300.15, &pins, count)
 }
 
 #[test]
@@ -256,7 +265,7 @@ fn bsim3v3_zero_body_bias_does_not_mask_charge_defects() {
         ("bsim_bad_q", "nonconserving charge,"),
         ("bsim_bad_c", "nonconserving charge Jacobian column"),
     ] {
-        let Err(err) = open(name) else {
+        let Err(err) = setup_default(name) else {
             panic!("{name} qualified")
         };
         assert!(
@@ -698,6 +707,10 @@ fn v5_rejects_malformed_metadata_on_the_second_descriptor() {
             InvalidDescriptor("parameter count overflow".into()),
         ),
         ("BAD_ALIAS_NAME", InvalidDescriptor("null name".into())),
+        (
+            "MISSING_NOISE_CALLBACK",
+            InvalidDescriptor("missing noise density callback".into()),
+        ),
         (
             "BAD_FIRST_PIN",
             InvalidNodeIndex {
@@ -2122,7 +2135,7 @@ fn signed_flicker_has_the_same_power_in_spectral_and_clocked_noise() -> zams_osd
 
 #[test]
 fn load_rejects_inconsistent_derivatives_and_noise() {
-    open("colored_flow").unwrap();
+    setup_default("colored_flow").unwrap();
     for (library, check) in [
         ("zero_vsb", "dQ/dV"),
         ("flat_flow", "dF/dV row 0 col 1"),
@@ -2138,7 +2151,7 @@ fn load_rejects_inconsistent_derivatives_and_noise() {
         ("infinite_flicker", "PSD"),
     ] {
         assert!(
-            matches!(open(library), Err(OsdiError::QualificationFailed { reason, .. }) if reason.contains(check)),
+            matches!(setup_default(library), Err(OsdiError::QualificationFailed { reason, .. }) if reason.contains(check)),
             "{library}"
         );
     }
@@ -2262,7 +2275,9 @@ fn nonconserving_charge_is_reported() {
         ("charge", "nonconserving charge Jacobian column", "1.25e-1"),
         ("constant_charge", "nonconserving charge,", "1e-14"),
     ] {
-        let err = open(library).err().expect("invalid model loaded");
+        let err = setup_default(library)
+            .err()
+            .expect("invalid model qualified");
         assert!(
             matches!(&err, OsdiError::QualificationFailed { reason, .. }
                 if reason.contains(check) && reason.contains(magnitude)),
@@ -2274,7 +2289,7 @@ fn nonconserving_charge_is_reported() {
 #[test]
 fn missing_ten_femtofarad_return_is_reported() {
     assert!(
-        matches!(open("small_charge"), Err(OsdiError::QualificationFailed { reason, .. })
+        matches!(setup_default("small_charge"), Err(OsdiError::QualificationFailed { reason, .. })
             if reason.contains("nonconserving charge"))
     );
 }
@@ -2780,6 +2795,91 @@ fn asmhemt_charge_conservation() {
         SlotClass::Thermal
     );
     arena.purity_report().require_charge_conservation().unwrap();
+}
+
+#[test]
+fn live_openvaf_required_parameters_and_unused_siblings() -> zams_osdi::Result<()> {
+    let dir = &fixtures().0;
+    std::fs::write(
+        dir.join("required.va"),
+        r#"`include "disciplines.vams"
+module req(p,n);
+  inout p,n; electrical p,n;
+  parameter real r=0;
+  analog begin
+    if (r<=0) $fatal(0, "req: parameter r is required");
+    I(p,n) <+ V(p,n)/r;
+  end
+endmodule
+module good(p,n);
+  inout p,n; electrical p,n;
+  parameter real r=1k;
+  analog I(p,n) <+ V(p,n)/r;
+endmodule
+module other(p,n);
+  inout p,n; electrical p,n;
+  parameter real r=0;
+  analog I(p,n) <+ V(p,n)/r;
+endmodule
+module noisy(p,n);
+  inout p,n; electrical p,n;
+  (* type="instance" *) parameter real psd=-1;
+  analog I(p,n) <+ V(p,n)/1k + white_noise(psd, "thermal");
+endmodule
+"#,
+    )
+    .unwrap();
+    let exe = format!("openvaf-r{}", std::env::consts::EXE_SUFFIX);
+    let bundled = osdi_dir::osdi_dir().join("bin").join(&exe);
+    let compiler = if bundled.is_file() {
+        bundled
+    } else {
+        exe.into()
+    };
+    let build = Command::new(compiler)
+        .current_dir(dir)
+        .args(["required.va", "-o", "required.osdi"])
+        .output();
+    if let Err(e) = &build
+        && e.kind() == std::io::ErrorKind::NotFound
+    {
+        eprintln!("optional openvaf-r unavailable");
+        return Ok(());
+    }
+    let output = build.unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let lib = open("required")?;
+    assert_eq!(lib.model_info().count(), 4);
+    let cache = zams_osdi::QualificationCache::default();
+    let setup = |b: InstanceBuilder| b.setup_cached(300.15, &[0, GROUND], 1, 300.15, 1e-12, &cache);
+    for (name, setting) in [
+        ("good", None),
+        ("req", Some((Model, "r", 1000.))),
+        ("other", Some((Model, "r", 1000.))),
+        ("noisy", Some((Instance, "psd", 1e-18))),
+    ] {
+        let mut b = lib.instance(name)?;
+        if let Some((scope, param, value)) = setting {
+            b.set_param_numeric(scope, param, value)?;
+        }
+        assert_eq!(setup(b)?.eval(&[1.], 0., ANALYSIS_DC)?.f, [0.001]);
+    }
+    assert!(matches!(
+        setup(lib.instance("req")?),
+        Err(OsdiError::SetupFailed { .. })
+    ));
+    assert!(matches!(
+        setup(lib.instance("other")?),
+        Err(OsdiError::NonFiniteStamp { model, .. }) if model == "other"
+    ));
+    assert!(matches!(
+        setup(lib.instance("noisy")?),
+        Err(OsdiError::QualificationFailed { model, reason })
+            if model == "noisy" && reason.contains("PSD")
+    ));
+    assert_eq!(cache.report_count(), 4);
+    Ok(())
 }
 
 #[test]

@@ -106,7 +106,7 @@ static void setup_noisy(void *h, void *inst, void *model, double temp, uint32_t 
         return;
     }
     i->bound = 4. * 1.380649e-23 * temp;
-    // Load-time qualification uses an unsized instance.
+    // An unsized instance has no flicker contribution.
     i->rd = area > 0. ? 1e-30 * (temp / nominal) / area : 0.;
 }
 static void load_noise(void *inst, void *model, double freq, double *dst) {

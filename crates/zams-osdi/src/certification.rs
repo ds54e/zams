@@ -53,7 +53,7 @@ const MAX_CERTIFICATES: usize = 1024;
 /// Successful full qualifications shared by deck builders and their worker forks.
 /// At capacity, admitting a new class evicts the oldest certificate.
 ///
-/// By default, reuse across processes (including [OsdiLibrary::load]) uses
+/// By default, reuse across processes in [InstanceBuilder::setup_cached] uses
 /// `ZAMS_OSDI_CACHE_DIR`, falling back to `$ZAMS_CACHE_DIR/qual` only if unset.
 /// An empty override or absent/empty fallback disables disk caching.
 /// Use a private, trusted directory. Checksums detect corruption, not forgery.
@@ -368,10 +368,6 @@ impl QualificationCache {
             directory: Some(directory.into()),
             entries: Mutex::default(),
         }
-    }
-
-    pub(crate) fn disk_enabled(&self) -> bool {
-        self.directory.is_some()
     }
 
     pub(super) fn certify(&self, arena: &mut OsdiArena) -> Result<Arc<PurityReport>> {
@@ -775,13 +771,16 @@ mod tests {
             let cache = QualificationCache::default();
             let expected = std::env::var_os("ZAMS_TEST_EXPECT_DISK").map(PathBuf::from);
             assert_eq!(cache.directory, expected);
+            let cached = expected.as_deref().is_some_and(Path::exists);
             let lib = load_mos4(Path::new(&dir));
+            // Only the first configured instance may seed the disk cache.
+            assert_eq!(expected.as_deref().is_some_and(Path::exists), cached);
             let arena = lib
                 .instance("mos4")
                 .unwrap()
                 .setup_cached(300.15, &[0, 1, 2, 3], 4, 300.15, 1e-12, &cache)
                 .unwrap();
-            if expected.is_some() {
+            if cached {
                 assert_eq!(arena.last_issued_epoch, 1);
             } else {
                 assert!(arena.last_issued_epoch > 1);

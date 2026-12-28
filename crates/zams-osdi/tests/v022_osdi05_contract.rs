@@ -241,6 +241,16 @@ fn transition_output_cannot_alias_jacobian_pointers() {
     ));
 }
 
+#[test]
+fn absdelay_rejects_duplicate_descriptor_nodes_before_setup() {
+    assert_eq!(
+        fixture(&["-DCONTRACT_DELAY", "-DDUPLICATE_DELAY_NODE"]).err(),
+        Some(OsdiError::InvalidDescriptor(
+            "duplicate absdelay node".into()
+        ))
+    );
+}
+
 fn delay() -> Result<OsdiArena> {
     static LIB: LazyLock<Arc<OsdiLibrary>> =
         LazyLock::new(|| fixture(&["-DCONTRACT_DELAY"]).unwrap());

@@ -1590,32 +1590,6 @@ impl InstanceBuilder {
         self.0.get_string_param(scope, name)
     }
 
-    // A required parameter can make the synthetic card fail setup, abort
-    // evaluation or divide by zero. No certificate is issued on failure.
-    // Keep rejecting ABI, derivative, conservation and noise defects here.
-    pub(crate) fn probe_defaults(
-        mut self,
-        terminals: &[u32],
-        cache: &QualificationCache,
-    ) -> Result<()> {
-        self.0.probing = true;
-        let first = terminals.len() as u32;
-        let probe = if cache.disk_enabled() {
-            self.setup_cached(300.15, terminals, first, 300.15, 1e-12, cache)
-        } else {
-            self.setup(300.15, terminals, first)
-        };
-        match probe {
-            Ok(_)
-            | Err(
-                OsdiError::SetupFailed { .. }
-                | OsdiError::EvalFailed { .. }
-                | OsdiError::NonFiniteStamp { .. },
-            ) => Ok(()),
-            Err(e) => Err(e),
-        }
-    }
-
     /// Connected terminals are in descriptor order. Pass GROUND for a grounded
     /// terminal. Unconnected trailing terminals and internal nodes get circuit
     /// IDs consecutively from first_internal after collapsing. Temperature is K.
@@ -5176,21 +5150,51 @@ mod setup_tests {
     }
 
     #[test]
-    fn required_parameters_are_checked_on_the_configured_card() -> Result<()> {
+    fn inspection_and_good_sibling_leave_required_models_unconfigured() -> Result<()> {
         let lib = setup_fixture(&["-DVERSION_04", "-DREQUIRED_R"])?;
+        assert_eq!(
+            lib.model_info().map(|m| m.name).collect::<Vec<_>>(),
+            ["resistor", "unguarded", "good"]
+        );
+        assert_eq!(
+            lib.parameter_scope("resistor", "r"),
+            Some(ParamScope::Model)
+        );
+        // All three setup_model callbacks succeed, even when setup_instance
+        // or evaluation would fail. Swallowing those errors leaves cache keys.
+        assert!(lib.configured.lock().unwrap().models.is_empty());
+        let mut good = lib.instance("good")?.setup(300.15, &[0, GROUND], 1)?;
+        assert_eq!(good.eval(&[1.], 0., ANALYSIS_DC)?.f, [0.001]);
+        let cards = lib.configured.lock().unwrap();
+        assert_eq!(cards.models.len(), 1);
+        assert_eq!(cards.models.keys().next().unwrap().descriptor, good.id);
+        Ok(())
+    }
+
+    #[test]
+    fn required_parameters_are_checked_on_the_configured_card() -> Result<()> {
+        let lib = setup_fixture(&["-DVERSION_04", "-DREQUIRED_R", "-DCARD_WRONG_G"])?;
         let cache = QualificationCache::default();
-        let setup =
-            |b: InstanceBuilder| b.setup_cached(300.15, &[0, GROUND], 1, 300.15, 1e-12, &cache);
+        let setup = |b: InstanceBuilder| b.setup_cached(300.15, &[0, 1], 2, 300.15, 1e-12, &cache);
         assert!(matches!(
             setup(lib.instance("resistor")?),
             Err(OsdiError::SetupFailed {
                 stage: "instance",
+                flags: EVAL_RET_FLAG_FATAL,
                 ..
             })
         ));
         assert!(matches!(
             setup(lib.instance("unguarded")?),
-            Err(OsdiError::NonFiniteStamp { .. })
+            Err(OsdiError::NonFiniteStamp { model, .. }) if model == "unguarded"
+        ));
+        let mut bad = lib.instance("resistor")?;
+        bad.set_param_numeric(ParamScope::Model, "r", 1000.)?;
+        bad.set_param_numeric(ParamScope::Model, "scale", 2.)?;
+        assert!(matches!(
+            setup(bad),
+            Err(OsdiError::QualificationFailed { model, reason })
+                if model == "resistor" && reason.contains("dF/dV")
         ));
         assert_eq!(cache.report_count(), 0);
         for name in ["good", "resistor", "unguarded"] {
@@ -5198,8 +5202,32 @@ mod setup_tests {
             if name != "good" {
                 b.set_param_numeric(ParamScope::Model, "r", 1000.)?;
             }
-            assert_eq!(setup(b)?.eval(&[1.], 0., ANALYSIS_DC)?.f, [0.001]);
+            assert_eq!(
+                setup(b)?.eval(&[1., 0.], 0., ANALYSIS_DC)?.f,
+                [0.001, -0.001]
+            );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn instance_override_applies_before_setup_and_qualification() -> Result<()> {
+        let lib = setup_fixture(&["-DVERSION_04", "-DREQUIRED_R"])?;
+        let cache = QualificationCache::default();
+        let setup = |label: Option<&str>| {
+            let mut card = lib.instance("resistor")?;
+            card.set_param_numeric(ParamScope::Model, "r", 1000.)?;
+            // The card requests a short across two distinct terminals.
+            card.set_string_param(ParamScope::Model, "label", "short")?;
+            if let Some(value) = label {
+                card.set_string_param(ParamScope::Instance, "label", value)?;
+            }
+            card.setup_cached(300.15, &[0, GROUND], 1, 300.15, 1e-12, &cache)
+        };
+        let mut arena = setup(Some("open"))?;
+        assert_eq!(arena.eval(&[1.], 0., ANALYSIS_DC)?.f, [0.001]);
+        assert!(matches!(setup(None), Err(OsdiError::UnsupportedFeature(_))));
+        assert_eq!(cache.report_count(), 1);
         Ok(())
     }
 

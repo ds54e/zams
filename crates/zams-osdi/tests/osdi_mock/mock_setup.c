@@ -1,7 +1,7 @@
 #define CUSTOM_DESCRIPTORS
 #include "mock_resistor.c"
 
-// The default label leaves load-time qualification unchanged.
+// Only explicit fault labels inject setup errors.
 static void report_errors(const char *label, OsdiInitInfo *out) {
     if (!strcmp(label, "null")) {
         out->num_errors = 1;

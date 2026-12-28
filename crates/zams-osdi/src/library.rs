@@ -3,7 +3,7 @@ use crate::{InstanceBuilder, OsdiError, Result, ScatterMap, SlotClass};
 use libloading::Library;
 #[cfg(unix)]
 use libloading::os::unix::{Library as UnixLibrary, RTLD_LOCAL, RTLD_NOW};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read};
@@ -869,9 +869,9 @@ impl OsdiLibrary {
         self.sha256() == Some(PSP103_SHA256) && descriptor.eq_ignore_ascii_case("PSP103VA")
     }
 
-    /// Load native code, validate its metadata and probe default models at
-    /// 300.15 K with distinct terminals. A model may require card settings
-    /// before it can run. Configured instances must pass qualification.
+    /// Load native code and validate every descriptor without invoking model
+    /// or instance callbacks. [InstanceBuilder::setup] and its variants run
+    /// setup and qualification with the supplied parameters and connections.
     /// On Linux, loading a new image from a canonical path requires readable
     /// `/proc/self/maps` to verify that its mapping matches the hashed file.
     /// The paired Linux BSIM4 build selects its digest-bound v3 companion
@@ -1226,19 +1226,6 @@ impl OsdiLibrary {
                 #[cfg(target_os = "linux")]
                 _image: sealed.map(|s| s.file),
             });
-            let cache = crate::QualificationCache::default();
-            for (id, model) in library.models.iter().enumerate() {
-                // HiSIM_HV defaults to COSUBNODE=0. Substrate and temperature
-                // must be private until a card explicitly enables those ports.
-                let count = if model.name == "hisimhv_va" && model.terminals == 6 {
-                    4
-                } else {
-                    model.terminals
-                };
-                let terminals: Vec<_> = (0..count as u32).collect();
-                let builder = InstanceBuilder::allocate(&library, &[id])?.pop().unwrap();
-                builder.probe_defaults(&terminals, &cache)?;
-            }
             if let Some(entry) = &mut entry {
                 entry.resident = Arc::downgrade(library.digest.as_ref().unwrap());
                 entry.library = Arc::downgrade(&library);
@@ -1404,11 +1391,16 @@ impl Model {
             }
         }
         let mut value_slots = Vec::new();
+        let mut delay_nodes = HashSet::new();
         for delay in &events.delays {
             for node in [delay.y_node, delay.z_node] {
                 node_index(node, count)?;
                 if node < d.num_terminals {
                     return Err(invalid("absdelay requires internal nodes"));
+                }
+                // Setup also checks for distinct nodes collapsed by the card.
+                if !delay_nodes.insert(node) {
+                    return Err(invalid("duplicate absdelay node"));
                 }
             }
             value_slots.push(region::<f64>(delay.td_offset, 1, size)?);
@@ -1603,6 +1595,9 @@ impl Model {
                 p.collapse_indices(count)?;
             }
             let pairs = pairs.to_vec();
+            if d.num_noise_src != 0 && d.load_noise.is_none() {
+                return Err(invalid("missing noise density callback"));
+            }
             let mut noise_nodes = Vec::new();
             let mut noise_sources = Vec::new();
             for source in array(d.noise_sources, d.num_noise_src, "noise sources")? {

@@ -71,7 +71,7 @@ static void *access_param(void *inst,void *model,uint32_t id,uint32_t flags) {
 }
 static void configure(Model *m,OsdiInitInfo *out) {
 #ifdef TRAP_TEST
-    m->r=1.; // Keep the temperature-rise column in the default probe.
+    m->r=1.; // Keep the temperature-rise column active during qualification.
     if (m->scale<0 || m->scale>2) out->flags=EVAL_RET_FLAG_FATAL;
 #else
     if (!m->r_given) m->scale=1;

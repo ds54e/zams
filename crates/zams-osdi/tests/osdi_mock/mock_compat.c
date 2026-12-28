@@ -273,6 +273,9 @@ MOCK_INIT(init_compat) {
 #endif
         // Put feature declarations on the last descriptor to catch skipped rows.
         if (k == COUNT - 1) {
+#ifdef MISSING_NOISE_CALLBACK
+            d.load_noise = NULL;
+#endif
 #if STRIDE == 352
             row->flags = FLAGS;
             d.eval = eval_late;

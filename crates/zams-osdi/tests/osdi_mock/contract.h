@@ -93,7 +93,11 @@ static void contract_descriptor(Descriptor *row, OsdiDescriptor *d) {
 #ifdef CONTRACT_FD
     (void)row;
 #elif defined(CONTRACT_DELAY)
+#ifdef DUPLICATE_DELAY_NODE
+    static const uint32_t delay[]={2,2,OFF(rd),X};
+#else
     static const uint32_t delay[]={2,3,OFF(rd),X};
+#endif
     row->absdelay_count=1;
     row->absdelays=delay;
     row->module_flags=1;
