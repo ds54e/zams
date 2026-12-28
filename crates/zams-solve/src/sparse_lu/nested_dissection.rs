@@ -774,27 +774,30 @@ impl MatchedBlock {
     }
 }
 
+type BtfOrder = (Vec<usize>, Vec<usize>);
+
 pub(super) fn select_matched(
     a: &CscPattern,
     matched: &[usize],
     policy: OrderingPolicy,
-) -> (OrderingSelection, Option<Vec<usize>>) {
+) -> (OrderingSelection, Option<BtfOrder>) {
     use OrderingPolicy::{AutoPex, NestedDissection};
     let (mut order, ends) = super::btf_amd(a, matched);
     if ends.len() == 1 {
-        return select_single(a, matched, &order, policy);
+        let (report, perm) = select_single(a, matched, &order, policy);
+        return (report, perm.map(|p| (p, ends)));
     }
 
-    // BTF AMD stores each coupling once without doing any refactor work
-    // on it. Replace each diagonal block's input slots with its LU count.
+    // Both orders keep the same BTF ranges. HELIX stores each coupling
+    // once and only factors the diagonal blocks.
     let mut baseline = Cost {
         nnz: a.row_idx.len(),
         flops: 0,
     };
     let mut local = vec![NONE; a.n];
-    let mut candidates = Vec::new();
+    let mut trials = Vec::new();
     let mut first = 0;
-    for end in ends {
+    for &end in &ends {
         let range = first..end;
         first = end;
         // Singletons and pairs are dense. A pair needs one division
@@ -820,34 +823,34 @@ pub(super) fn select_matched(
         if AutoPex.bypass(&b) {
             continue;
         }
-        let mut nd = NdEliminationSummary::from_graph(&b, graph, PEX).perm;
-        let chosen = policy == NestedDissection || cost(&nd).beats(old);
-        for j in &mut nd {
-            *j = columns[*j];
+        let nd = NdEliminationSummary::from_graph(&b, graph, PEX).perm;
+        let new = cost(&nd);
+        let chosen = policy == NestedDissection || new.beats(old);
+        if chosen {
+            for (dst, j) in order[range].iter_mut().zip(nd) {
+                *dst = columns[j];
+            }
         }
-        candidates.push((range, nd, chosen));
+        trials.push((old, new, chosen));
     }
-    // Forced ND always dissects a single block. With multiple blocks it
-    // forces only eligible ones. Installing an unchanged AMD permutation
-    // would discard the BTF ranges and introduce fill for no ordering gain.
-    if candidates.is_empty() {
+    // With multiple blocks even forced ND only dissects eligible ones.
+    if trials.is_empty() {
         return (OrderingSelection::default(), None);
     }
-    // If every local trial lost, report the rejected forced order as for
-    // a single block. Otherwise only replace the blocks that chose ND.
-    let local_win = candidates.iter().any(|&(_, _, chosen)| chosen);
-    for (range, nd, chosen) in candidates {
+    // Price only the replaced blocks. If every local trial lost, report
+    // the rejected forced order as for a single block.
+    let local_win = trials.iter().any(|&(_, _, chosen)| chosen);
+    let mut candidate = baseline;
+    for (old, new, chosen) in trials {
         if chosen || !local_win {
-            order[range].copy_from_slice(&nd);
+            candidate.nnz = candidate.nnz - old.nnz + new.nnz;
+            candidate.flops = candidate.flops - old.flops + new.flops;
         }
     }
-    // A custom permutation gives HELIX one range. In particular U12 =
-    // L11^-1 A12 can contain many more entries than the input couplings.
-    let candidate = symbolic_cost(a, matched, &order, false);
     let use_nd = local_win && (policy == NestedDissection || candidate.beats(baseline));
     (
         report(baseline.nnz, candidate.nnz, use_nd),
-        use_nd.then_some(order),
+        use_nd.then_some((order, ends)),
     )
 }
 
@@ -876,7 +879,7 @@ impl Drop for Registration<'_> {
     }
 }
 
-pub(super) fn requested_order(a: &CscPattern, matched: &[usize]) -> Option<Vec<usize>> {
+pub(super) fn requested_order(a: &CscPattern, matched: &[usize]) -> Option<BtfOrder> {
     // The registering caller also performs the lookup. The mutex publishes
     // the requests, the flag only skips locking on the ordinary path.
     if !ACTIVE.load(Ordering::Relaxed) {
@@ -898,15 +901,16 @@ pub(super) fn requested_order(a: &CscPattern, matched: &[usize]) -> Option<Vec<u
     let summary = request
         .summary
         .get_or_init(|| NdEliminationSummary::build(a, &inverse(matched)));
-    Some(summary.perm.clone())
+    // The explicit tree spans the whole matched graph and may mix blocks.
+    Some((summary.perm.clone(), vec![a.n]))
 }
 
 impl HelixLu {
     /// Select on the actual matched structure and use the winning permutation
     /// directly. The ordinary HELIX plan cache remains private to default AMD.
     /// AutoPex requires over 10% less fill and strictly fewer refactor flops
-    /// both locally and across HELIX's single range for a custom permutation.
-    /// BTF AMD stores couplings separately. ND includes their upper-factor fill.
+    /// both locally and across all blocks. Both orders retain BTF boundaries
+    /// and count each off-block slot once, with no refactor work.
     /// Forced ND applies to any single block, but only to AutoPex-eligible
     /// blocks in a BTF decomposition so small or sparse islands retain AMD.
     pub fn analyze_with_ordering(
@@ -981,6 +985,27 @@ mod tests {
     fn fill(lu: &HelixLu) -> Option<usize> {
         let s = lu.stats();
         Some(s.nnz_l + s.nnz_u + s.nnz_off_block - lu.symbolic.perm.len())
+    }
+
+    fn solve_bits(lu: &HelixLu, a: &CscPattern, values: &[f64], exact: &[f64]) -> Vec<u64> {
+        let mut rhs = vec![0.; a.n];
+        for (j, &x) in exact.iter().enumerate() {
+            for s in a.column(j) {
+                rhs[a.row_idx[s]] += values[s] * x;
+            }
+        }
+        // The packed serial solve also honors segmented BTF coupling sums.
+        let mut data = Vec::new();
+        let mut work = vec![0.; a.n];
+        let mut serial = vec![0.; a.n];
+        lu.pack(&mut data)
+            .solve(&data, &rhs, &mut serial, &mut work);
+        lu.solve(&mut rhs, &mut work);
+        for (i, &x) in rhs.iter().enumerate() {
+            assert_eq!(x.to_bits(), serial[i].to_bits(), "row {i}");
+            assert!((x - exact[i]).abs() < 1e-13, "row {i}");
+        }
+        rhs.into_iter().map(f64::to_bits).collect()
     }
 
     // Grounded traces with lateral, fringe and interlayer coupling.
@@ -1114,38 +1139,47 @@ mod tests {
             }
             pair.col_ptr.push(pair.row_idx.len());
         }
-        let factor = |policy| HelixLu::factor_with_policy(&pair, &values, 1, policy).unwrap();
-        let amd = factor(AmdDefault);
+        let factor =
+            |policy, workers| HelixLu::factor_with_policy(&pair, &values, workers, policy).unwrap();
+        let amd = factor(AmdDefault, 1);
         assert_eq!(amd.stats().nnz_off_block, grid.n);
         assert_eq!(fill(&amd), single.amd_nnz.map(|n| 2 * n + grid.n));
-        let nd = factor(NestedDissection);
+        let nd = factor(NestedDissection, 1);
         let report = nd.ordering_selection();
         assert_eq!(report.chosen, NestedDissection);
         assert_eq!(report.amd_nnz, fill(&amd));
         assert_eq!(report.nd_nnz, fill(&nd));
-        assert!(report.fill_reduction < 0.);
-        let cost = symbolic_cost(&pair, &matched, &nd.symbolic.perm, false);
-        assert_eq!(
-            cost.flops,
-            u128::from(nd.symbolic_cost_model().refactor_flops)
+        assert_eq!(nd.stats().nnz_off_block, grid.n);
+        assert_eq!(report.nd_nnz, single.nd_nnz.map(|n| 2 * n + grid.n));
+        assert!(report.fill_reduction > 0.1);
+        let (order, ends) = order.unwrap();
+        assert_eq!(ends, [grid.n]);
+        let cost = symbolic_cost(&grid, &identity, &order, true);
+        let flops = |lu: &HelixLu| u128::from(lu.symbolic_cost_model().refactor_flops);
+        assert_eq!(flops(&nd), 2 * cost.flops);
+        assert!(flops(&nd) < flops(&amd));
+        eprintln!(
+            "coupled meshes {report:?}, flops {} -> {}",
+            flops(&amd),
+            flops(&nd)
         );
-        let order = order.unwrap();
         for side in 0..2 {
             for (k, &j) in order.iter().enumerate() {
                 assert_eq!(nd.symbolic.perm[side * grid.n + k], 2 * j + side);
             }
         }
 
-        // Both local orders win in isolation, but L11^-1 A12 fills in
-        // across the single range. Reject it and retain the BTF couplings.
-        let auto = factor(AutoPex);
-        let choice = auto.ordering_selection();
-        assert_eq!(choice.chosen, AmdDefault);
-        assert_eq!(choice.amd_nnz, fill(&amd));
-        assert_eq!(choice.nd_nnz, fill(&nd));
-        assert_eq!(choice.fill_reduction, report.fill_reduction);
-        assert_eq!(auto.stats().nnz_off_block, grid.n);
-        assert!(fill(&auto).unwrap() <= fill(&amd).unwrap());
+        let exact: Vec<_> = (0..pair.n).map(|i| (i % 37) as f64 / 32. - 0.5).collect();
+        let expected = solve_bits(&nd, &pair, &values, &exact);
+        for workers in [1, 4, 8] {
+            let auto = factor(AutoPex, workers);
+            assert_eq!(auto.ordering_selection(), report);
+            assert_eq!(auto.symbolic.perm, nd.symbolic.perm);
+            assert_eq!(auto.stats().nnz_off_block, grid.n);
+            assert_eq!(fill(&auto), report.nd_nnz);
+            assert_eq!(flops(&auto), flops(&nd));
+            assert_eq!(solve_bits(&auto, &pair, &values, &exact), expected);
+        }
     }
 
     #[test]
@@ -1166,12 +1200,18 @@ mod tests {
         let (nd, forced) =
             HelixLu::analyze_with_ordering(&a, &values, 1, NestedDissection).unwrap();
         assert!(forced.fill_reduction > 0.1);
-        assert!(nd.symbolic_cost_model().refactor_flops > amd.symbolic_cost_model().refactor_flops);
         let identity: Vec<_> = (0..a.n).collect();
+        let single = symbolic_cost(&a, &identity, &nd.symbolic.perm, false);
+        assert_eq!(Some(single.nnz), forced.nd_nnz);
+        assert!(single.flops > u128::from(amd.symbolic_cost_model().refactor_flops));
+        // With the BTF ranges intact these couplings cost no refactor work.
+        assert_eq!(nd.plan_metadata().off_block_nnz, 100 * n);
+        assert!(nd.symbolic_cost_model().refactor_flops < amd.symbolic_cost_model().refactor_flops);
         let (choice, order) = select_matched(&a, &identity, AutoPex);
-        assert_eq!(choice.chosen, AmdDefault);
-        assert_eq!(choice.nd_nnz, forced.nd_nnz);
-        assert!(order.is_none());
+        assert_eq!(choice, forced);
+        let (perm, ends) = order.unwrap();
+        assert_eq!(perm, nd.symbolic.perm);
+        assert!(ends.into_iter().eq(n..=a.n));
     }
 
     #[test]
@@ -1228,8 +1268,10 @@ mod tests {
         let (amd, ends) = super::super::btf_amd(&a, &matched);
         assert_eq!(ends, [1, 2, mid, tail, a.n - 2, a.n - 1, a.n]);
         let (choice, auto) = select_matched(&a, &matched, AutoPex);
-        let auto = auto.unwrap();
-        let forced = select_matched(&a, &matched, NestedDissection).1.unwrap();
+        let (auto, auto_ends) = auto.unwrap();
+        let (forced, forced_ends) = select_matched(&a, &matched, NestedDissection).1.unwrap();
+        assert_eq!(auto_ends, ends);
+        assert_eq!(forced_ends, ends);
         assert_eq!(choice.chosen, NestedDissection);
         assert_eq!(a.select_ordering_for_pattern(AutoPex), choice);
         assert_eq!(&auto[..2], &amd[..2]);
@@ -1239,7 +1281,7 @@ mod tests {
         assert_eq!(&forced[tail..], &amd[tail..]);
         let (isolated, _) = stamp(&grid);
         let identity: Vec<_> = (0..grid.dim()).collect();
-        let mesh_order = select_matched(&isolated, &identity, AutoPex).1.unwrap();
+        let (mesh_order, _) = select_matched(&isolated, &identity, AutoPex).1.unwrap();
         assert!(auto[2..mid]
             .iter()
             .copied()
@@ -1263,14 +1305,64 @@ mod tests {
             assert_eq!(lu.stats().repivots, 0);
             assert_eq!(report.nd_nnz, fill(&lu));
             assert_eq!(flops(&baseline) - flops(&lu), old.flops - new.flops);
-            let mut x = m.product(&exact);
-            lu.solve(&mut x, &mut vec![0.; a.n]);
-            assert!(x.iter().zip(&exact).all(|(x, y)| (x - y).abs() < 1e-13));
-            x.into_iter().map(f64::to_bits).collect::<Vec<_>>()
+            assert_eq!(lu.stats().nnz_off_block, baseline.stats().nnz_off_block);
+            solve_bits(&lu, &a, &v, &exact)
         };
         let serial = solve(1);
         assert_eq!(serial, solve(4));
         assert_eq!(serial, solve(8));
+    }
+
+    #[test]
+    fn asymmetric_nd_solves_match_through_pivot_fallback_and_recovery() {
+        use crate::sparse_lu::RefactorStatus::Repivoted;
+
+        let mut grid = mesh(16, 1, false);
+        grid.add(0, 2, 0.125);
+        for coupled in [false, true] {
+            let (mut a, mut v) = stamp(&grid);
+            if coupled {
+                // A dense pair drives the mesh through one off-block slot.
+                let n = a.n;
+                a.row_idx.extend([0, n, n + 1, n, n + 1]);
+                a.col_ptr.extend([v.len() + 3, v.len() + 5]);
+                v.extend([-0.125, 4., 1., 1., 4.]);
+                a.n += 2;
+            }
+            let exact: Vec<_> = (0..a.n).map(|i| (i % 37) as f64 / 32. - 0.5).collect();
+            let rejected = a.select_ordering_for_pattern(AutoPex);
+            assert_eq!(rejected.chosen, AmdDefault);
+            let run = |workers| {
+                let mut lu =
+                    HelixLu::factor_with_policy(&a, &v, workers, NestedDissection).unwrap();
+                let report = lu.ordering_selection();
+                assert_eq!(report.chosen, NestedDissection);
+                assert_eq!(report.nd_nnz, rejected.nd_nnz);
+                assert_eq!(report.nd_nnz, fill(&lu));
+                assert_eq!(lu.stats().nnz_off_block, usize::from(coupled));
+                let initial = solve_bits(&lu, &a, &v, &exact);
+                let pivot = a
+                    .column(lu.symbolic.perm[0])
+                    .find(|&s| a.row_idx[s] == lu.symbolic.row_perm[0])
+                    .unwrap();
+                let mut changed = v.clone();
+                changed[pivot] = 0.;
+                assert_eq!(lu.refactor(&changed).unwrap(), Repivoted);
+                let pivoted = solve_bits(&lu, &a, &changed, &exact);
+                // Keep the pivoted order latched until the next full factor.
+                changed[pivot] = -0.25;
+                assert_eq!(lu.refactor(&changed).unwrap(), Repivoted);
+                assert_eq!(lu.stats().repivots, 1);
+                let latched = solve_bits(&lu, &a, &changed, &exact);
+                lu.factor(&v).unwrap();
+                assert_eq!(fill(&lu), report.nd_nnz);
+                assert_eq!(solve_bits(&lu, &a, &v, &exact), initial);
+                (initial, pivoted, latched)
+            };
+            let one = run(1);
+            assert_eq!(one, run(4));
+            assert_eq!(one, run(8));
+        }
     }
 
     #[test]
@@ -1306,13 +1398,10 @@ mod tests {
                 lu.factor(&v).unwrap();
                 assert_eq!(lu.stats().repivots, 0);
                 assert_eq!(choice.nd_nnz, fill(&lu));
-                let mut x = m.product(&exact);
-                lu.solve(&mut x, &mut vec![0.; a.n]);
-                assert!(x.iter().zip(&exact).all(|(x, y)| (x - y).abs() < 1e-13));
                 (
                     lu.symbolic.perm.clone(),
                     choice.fill_reduction.to_bits(),
-                    x.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+                    solve_bits(&lu, &a, &v, &exact),
                 )
             };
             let serial = solve(1);

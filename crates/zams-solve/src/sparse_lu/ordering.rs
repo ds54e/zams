@@ -69,8 +69,9 @@ impl SymbolicCostModel {
 impl CscPattern {
     pub const AMD_DEFAULT: OrderingPolicy = OrderingPolicy::AmdDefault;
     pub const NESTED_DISSECTION: OrderingPolicy = OrderingPolicy::NestedDissection;
-    /// Try ND for one block with at least 256 pivots and more than 3n slots.
-    /// Keep AMD unless ND saves strictly more than 10% of symbolic fill.
+    /// Try ND within each BTF block with at least 256 pivots and more than
+    /// 3n slots. Require over 10% less fill and fewer refactor flops both
+    /// within each selected block and across the full factorization.
     pub const AUTO_PEX: OrderingPolicy = OrderingPolicy::AutoPex;
 
     /// Use HELIX's structural matching. Invalid or singular CSC falls back to AMD.
@@ -737,10 +738,10 @@ pub(crate) fn amd(a: &CscPattern, matched: &[usize]) -> Vec<usize> {
 }
 
 /// Order each diagonal block independently, excluding inter-block couplings
-/// from the AMD degrees.
+/// from the AMD degrees. Return the exclusive block ends in pivot order.
 pub(super) fn btf_amd(a: &CscPattern, matched: &[usize]) -> (Vec<usize>, Vec<usize>) {
-    if let Some(perm) = nested_dissection::requested_order(a, matched) {
-        return (perm, vec![a.n]);
+    if let Some(order) = nested_dissection::requested_order(a, matched) {
+        return order;
     }
     let mut scratch = AmdScratch::default();
     let mut perm = Vec::with_capacity(a.n);
