@@ -151,7 +151,15 @@ impl ComplexSymPlan {
                 sources[next[c]] = p;
                 next[c] += 1;
             }
-            Self::counts(&a, max_strict_l_nnz).ok_or(FactorError::BackendUnavailable)?
+            // Deferring currents can turn a sparse AMD order into a clique
+            // of series inductors. Apply the natural-order budget again
+            // before allocating L or its reach lists. Plain AMD is unchanged.
+            let limit = if first_branch < n {
+                budget
+            } else {
+                max_strict_l_nnz
+            };
+            Self::counts(&a, limit).ok_or(FactorError::BackendUnavailable)?
         };
         let CscPattern {
             col_ptr, row_idx, ..

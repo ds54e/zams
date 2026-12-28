@@ -553,9 +553,34 @@ impl FrozenMatrix {
             .collect();
         let mut ws = ComplexLdlWorkspace::new(&plan);
         let mut x = vec![Z::default(); rhs.len()];
+        let zero_rails = self.zero_ac_rails(rhs);
         Ok(self
-            .solve_ldl(&plan, &mut ws, &values, rhs, &mut x)
+            .solve_ldl(&plan, &mut ws, &values, rhs, &zero_rails, &mut x)
             .then_some(x))
+    }
+
+    // A grounded, unexcited ideal source imposes exactly ±V = 0 across
+    // the sweep. Symmetry lets us inspect the column for that equation.
+    // Check G and C separately so a winding never qualifies at low frequency.
+    fn zero_ac_rails(&self, rhs: &[Z]) -> Vec<usize> {
+        let mut rails = Vec::new();
+        for (j, &current) in self.current_rows.iter().enumerate() {
+            if !current || rhs[j] != Z::default() {
+                continue;
+            }
+            let mut entries = (self.pattern.col_ptr[j]..self.pattern.col_ptr[j + 1])
+                .filter(|&k| self.conductance[k] != 0. || self.capacitance[k] != 0.);
+            if let (Some(k), None) = (entries.next(), entries.next()) {
+                let rail = self.pattern.row_idx[k];
+                if !self.current_rows[rail]
+                    && self.capacitance[k] == 0.
+                    && self.conductance[k].abs() == 1.
+                {
+                    rails.push(rail);
+                }
+            }
+        }
+        rails
     }
 
     fn solve_ldl(
@@ -564,15 +589,23 @@ impl FrozenMatrix {
         ws: &mut ComplexLdlWorkspace,
         values: &[Z],
         rhs: &[Z],
+        zero_rails: &[usize],
         x: &mut [Z],
     ) -> bool {
         x.copy_from_slice(rhs);
-        plan.factor_into(values, ws).is_ok()
+        if !(plan.factor_into(values, ws).is_ok()
             && ws.max_multiplier() <= LDL_SWEEP_MAX_MULTIPLIER
             && plan.apply_into(ws, x).is_ok()
-            // Check every original MNA equation after undoing scaling and permutation.
-            && certified_residual(&self.pattern, values, x, rhs, false)
-                .is_ok_and(|error| error <= 1e-12)
+            && x.iter().all(|v| v.is_finite()))
+        {
+            return false;
+        }
+        // Even roundoff gives ±V = 0 unit relative error. Restore that
+        // exact constraint, then certify every original equation including KCL.
+        for &rail in zero_rails {
+            x[rail] = Z::default();
+        }
+        certified_residual(&self.pattern, values, x, rhs, false).is_ok_and(|error| error <= 1e-12)
     }
 
     // Plain transpose contraction with the very same C used to factor G+jωC.
@@ -735,6 +768,7 @@ impl FrozenMatrix {
         if rhs.len() != self.pattern.n {
             return Err(error("rhs length mismatch for complex symmetric solve"));
         }
+        let zero_rails = self.zero_ac_rails(rhs);
         use std::sync::atomic::{AtomicBool, Ordering};
         let fallback = AtomicBool::new(false);
         let lanes = workers.min(frequencies.len()).clamp(1, SWEEP_CHUNKS);
@@ -777,7 +811,7 @@ impl FrozenMatrix {
             {
                 *out = Z::new(g, c * omega);
             }
-            self.solve_ldl(&plan, ws, values, rhs, x)
+            self.solve_ldl(&plan, ws, values, rhs, &zero_rails, x)
         };
         parallel(&mut rows, lanes, 1, |lane_idx, lane| {
             let grid = grid(lane_idx);
@@ -4327,6 +4361,169 @@ mod tests {
             })?;
         }
         Ok(())
+    }
+
+    fn check_ldl_fallback(c: &Circuit, grid: &[f64]) -> Result<()> {
+        let rhs = c.ac_rhs(None)?;
+        assert!(rhs.len() > crate::linear::DENSE_MAX);
+        let bits = |x: Vec<Z>| {
+            x.into_iter()
+                .map(|z| [z.re.to_bits(), z.im.to_bits()])
+                .collect::<Vec<_>>()
+        };
+        let lu = c.with_lti(&Backend::Sparse, |_, _, matrix| {
+            for workers in [1, 4] {
+                let project = |_: &mut AcPoint| -> () { panic!("projected before LU fallback") };
+                assert!(matrix
+                    .try_ldl_ac_sweep(grid, &rhs, workers, &project)?
+                    .is_none());
+            }
+            matrix.parallel_sweep(grid, 1, |_, lu, work| {
+                let mut x = rhs.clone();
+                lu.solve(&mut x, work);
+                Ok(bits(x))
+            })
+        })?;
+        for workers in [1, 4] {
+            let swept =
+                c.map_ac_frequencies(grid, None, workers, &Backend::Sparse, |p| bits(p.x))?;
+            assert_eq!(swept, lu);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn complex_ldl_rejects_dense_branch_order_on_series_rlc_rail() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let rail = b.node("rail");
+        b.named_current("I1", GROUND, rail, Source::Dc(1.), ONE)?;
+        b.resistor(rail, GROUND, 1.);
+        for _ in 0..512 {
+            let r = b.private_node();
+            let l = b.private_node();
+            b.resistor(rail, r, 1.);
+            b.inductor(r, l, 1e-9);
+            b.capacitor(l, GROUND, 1e-9);
+        }
+        let c = b.build()?;
+        c.with_lti(&Backend::Sparse, |_, _, matrix| {
+            assert!(matrix.is_complex_symmetric_candidate());
+            let p = &matrix.pattern;
+            let amd = ComplexSymPlan::build_interior(p.n, &p.col_ptr, &p.row_idx).unwrap();
+            assert!(amd.factor_nnz() <= p.row_idx.len());
+            assert!(matrix.complex_sym_plan().is_none());
+            Ok(())
+        })?;
+        check_ldl_fallback(&c, &[1., 1e3, 1e6, 1e9])
+    }
+
+    #[test]
+    fn complex_ldl_two_grounded_windings_reject_cancellation_at_one_hz() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        for name in ["a", "b"] {
+            let rail = b.node(name);
+            b.named_current(name, GROUND, rail, Source::Dc(0.), ONE)?;
+            b.inductor(rail, GROUND, 1e-9);
+            b.resistor(rail, GROUND, 1000.);
+            for _ in 0..64 {
+                let tap = b.private_node();
+                b.resistor(rail, tap, 1000.);
+                b.capacitor(tap, GROUND, 1e-12);
+            }
+        }
+        let c = b.build()?;
+        // Scaling keeps the multipliers small, but subtracting ~1 kV
+        // terms to recover ~6 nV spoils the original winding equations.
+        c.with_lti(&Backend::Sparse, |_, _, matrix| {
+            let plan = matrix.complex_sym_plan().unwrap();
+            let mut ws = ComplexLdlWorkspace::new(&plan);
+            let mut stamp = vec![Z::default(); matrix.conductance.len()];
+            matrix.stamp_at(1., &mut stamp, &mut Vec::new())?;
+            let rhs = c.ac_rhs(None)?;
+            assert!(matrix.zero_ac_rails(&rhs).is_empty());
+            let mut x = rhs.clone();
+            plan.factor_into(&stamp, &mut ws).unwrap();
+            assert!(ws.max_multiplier() <= LDL_SWEEP_MAX_MULTIPLIER);
+            plan.apply_into(&ws, &mut x).unwrap();
+            assert!(x.iter().all(|v| v.is_finite()));
+            assert!(certified_residual(&matrix.pattern, &stamp, &x, &rhs, false).is_err());
+            assert!(matrix.try_symmetric_complex_solve(1., &rhs)?.is_none());
+            Ok(())
+        })?;
+        check_ldl_fallback(&c, &[1., 2., 4., 8.])
+    }
+
+    #[test]
+    fn complex_ldl_dc_supply_in_passive_mesh_keeps_zero_ac_voltage() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let drive = b.node("drive");
+        let supply = b.node("supply");
+        let (mut top, mut bottom) = (drive, supply);
+        for _ in 0..20 {
+            let a = b.private_node();
+            let z = b.private_node();
+            b.resistor(top, a, 1.);
+            b.resistor(bottom, z, 2.);
+            b.resistor(a, z, 3.);
+            b.capacitor(a, GROUND, 1e-9);
+            b.capacitor(z, GROUND, 2e-9);
+            (top, bottom) = (a, z);
+        }
+        b.resistor(drive, GROUND, 1.);
+        b.resistor(supply, GROUND, 1.);
+        b.named_voltage("Vin", drive, GROUND, Source::Dc(0.), ONE)?;
+        b.voltage(supply, GROUND, Source::Dc(1.));
+        let c = b.build()?;
+        let rhs = c.ac_rhs(None)?;
+        let grid = [1., 1e3, 1e6, 1e8];
+        c.with_lti(&Backend::Sparse, |_, _, matrix| {
+            // In natural order the uncorrected backsolve leaves ~3e-17 V
+            // on the DC-only supply at 1 kHz.
+            assert_eq!(matrix.zero_ac_rails(&rhs), [supply.0]);
+            let lu = matrix.parallel_sweep(&grid, 1, |_, lu, work| {
+                let mut x = rhs.clone();
+                lu.solve(&mut x, work);
+                Ok(x)
+            })?;
+            let run = |workers| -> Result<_> {
+                let points = matrix
+                    .try_ldl_ac_sweep(&grid, &rhs, workers, &|p| p.x.clone())?
+                    .expect("direct LDL");
+                for (x, reference) in points.iter().zip(&lu) {
+                    assert_eq!(x[supply.0], Z::default());
+                    for (i, (&a, &b)) in x.iter().zip(reference).enumerate() {
+                        let scale = if i == supply.0 { 1. } else { b.abs() };
+                        assert!((a - b).abs() <= 1e-12 * scale, "{a:?} vs {b:?}");
+                    }
+                }
+                Ok(points
+                    .into_iter()
+                    .flatten()
+                    .map(|z| [z.re.to_bits(), z.im.to_bits()])
+                    .collect::<Vec<_>>())
+            };
+            assert_eq!(run(1)?, run(4)?);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn complex_ldl_two_ideal_rails_fall_back_to_pivoted_lu() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let vdd = b.node("vdd");
+        let vss = b.node("vss");
+        b.named_voltage("Vdd", vdd, GROUND, Source::Dc(1.), ONE)?;
+        b.voltage(GROUND, vss, Source::Dc(0.));
+        for _ in 0..1000 {
+            let tap = b.private_node();
+            b.resistor(vdd, tap, 1000.);
+            b.capacitor(tap, vss, 1e-12);
+        }
+        let c = b.build()?;
+        // The taps reduce to [Y, -Y; -Y, Y]. A scalar pivot on the
+        // second rail is unreliable even at nonzero frequency.
+        assert!(c.ac_solve_symmetric(1e6, None, &Backend::Sparse)?.is_none());
+        check_ldl_fallback(&c, &[0., 1., 1e6, 1e9])
     }
 
     #[test]
