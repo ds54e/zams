@@ -111,10 +111,22 @@ def check(cli, bundle, xezim):
         opts = ["--sv-backend", backend] + (["--sv-bin", xezim] if backend == "xezim" else [])
         # Scale only the pump island, preserving the same cell grid on the quiet run.
         pump.write_text(source.replace("seed=83", f"seed=83 scale={gain}"))
-        out = subprocess.check_output([cli, "cosim", "--sv", "pll.sv", "--top", "pll",
-                    "--connect", "map.json", "--osdi", lib, "--threads", threads,
-                    "--wave", tag+".xwf2", "--event-log", tag+".events", *opts], text=True)
-        return dict(l.split(" = ") for l in out.splitlines() if l.startswith("jitter_"))
+        proc = subprocess.run(
+            [cli, "cosim", "--sv", "pll.sv", "--top", "pll", "--connect", "map.json",
+             "--osdi", lib, "--threads", threads, "--wave", tag+".xwf2",
+             "--event-log", tag+".events", *opts], capture_output=True, text=True)
+        # The quiet run defines the floor. With pump noise only the excess
+        # TIE variance remains below that floor. Both runs must report exit 5.
+        assert proc.returncode == 5, proc
+        values = dict(line.split(" = ") for line in proc.stdout.splitlines()
+                      if line.startswith("jitter_"))
+        below = ("tie",) if gain else ("period", "c2c", "tie")
+        expected = {f"jitter_{m}_sigma_excess_s" for m in below}
+        assert {k for k, v in values.items() if v == "unresolved"} == expected, proc
+        assert {line for line in proc.stderr.splitlines() if line.endswith(": INCONCLUSIVE")} == {
+            f"{key}: INCONCLUSIVE" for key in expected
+        }, proc
+        return values
 
     pump = Path("pump.sp")
     source = pump.read_text()

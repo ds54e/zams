@@ -37,6 +37,52 @@ pub(super) fn unused_norton_ports(
         .transpose()
 }
 
+// Only direct continuous assignments can be redirected to the drive net.
+// The child's port direction may be in another source, and some simulators
+// do not enforce the single-driver rule on the generated uwire.
+fn connects_pad(item: &[&str], name: &str) -> bool {
+    if !item.ends_with(&[")"]) {
+        return false;
+    }
+    // Look past generate conditions and labels. A declaration can contain
+    // several instances, including arrays and anonymous gate instances.
+    for (i, &kind) in item.iter().enumerate() {
+        // Otherwise "begin : g if (...)" looks like an instance of g.
+        if matches!(&item[..i], [.., "begin" | "end", ":"]) {
+            continue;
+        }
+        let tail = &item[i + 1..];
+        match kind {
+            "assign" | "initial" | "always" | "always_comb" | "always_ff" | "always_latch"
+            | "final" | "function" | "task" | "assert" | "assume" | "cover" | "restrict" => {
+                return false
+            }
+            "and" | "nand" | "or" | "nor" | "xor" | "xnor" | "buf" | "not" | "bufif0"
+            | "bufif1" | "notif0" | "notif1" | "nmos" | "pmos" | "cmos" | "rnmos" | "rpmos"
+            | "rcmos" | "tran" | "rtran" | "tranif0" | "tranif1" | "rtranif0" | "rtranif1"
+            | "pullup" | "pulldown" => {}
+            "begin" | "end" | "generate" | "endgenerate" | "else" => continue,
+            _ if (kind.starts_with(super::ident) || kind.starts_with('\\'))
+                && super::instance_follows(tail) => {}
+            _ => continue,
+        }
+        let instances = super::after_parameters(tail);
+        let args = &instances[boundary(instances, &["("])..];
+        return args.iter().enumerate().any(|(j, &word)| {
+            // Only a dot at the start of an argument can introduce .p
+            // or .*. Ignore a formal in .p(other) and a member in cfg.p.
+            match &args[..j] {
+                [.., "(" | ",", "."] => {
+                    word == "*" || (sv_name(word) == name && args.get(j + 1) != Some(&"("))
+                }
+                [.., "."] => false,
+                _ => sv_name(word) == name,
+            }
+        });
+    }
+    false
+}
+
 // Separate the drive net from the receiver. In particular the analog reply
 // must never participate in resolution of the DUT's drive or enable.
 pub(super) fn wire<'a>(
@@ -53,6 +99,15 @@ pub(super) fn wire<'a>(
             return Err(format!("COSIM-INOUT: generated port {pin} already exists").into());
         }
     }
+    if body
+        .split(|w| *w == ";")
+        .any(|item| connects_pad(item, name))
+    {
+        return Err(format!(
+            "COSIM-INOUT: child or gate connection to {name}. Use assign {name} = ... for wire drivers \
+             and pass a local wire (wire sense = {name}) for read-only connections"
+        ).into());
+    }
     for (i, &word) in body.iter().enumerate() {
         if sv_name(word) != name || body[..i].ends_with(&["."]) {
             continue;
@@ -67,8 +122,7 @@ pub(super) fn wire<'a>(
         }
     }
     writeln!(locals, "assign {oe} = ({out} !== 1'bz);").unwrap();
-    // A missed driver (for example, a child inout) must not resolve against
-    // the receiver. uwire requires the harness to be its only driver.
+    // Keep the harness as the only driver on backends that enforce uwire.
     Ok(format!("input uwire {name}, output wire {out}, {oe}"))
 }
 
@@ -252,6 +306,66 @@ endmodule"#;
         assert_eq!(text.matches("assign p__out =").count(), 2);
         assert!(text.contains("assign seen = p;"));
         assert!(text.contains(r#"$display("assign p = 0;")"#));
+        Ok(())
+    }
+
+    #[test]
+    fn inout_wire_rejects_structural_drivers_before_simulator_launch() -> Result<()> {
+        let map =
+            r#"{"schema_version":3,"structure":{"ports":{"io":[{"port":"p","node":"pad"}]}}}"#;
+        for driver in [
+            "child u(p);",
+            "child u(.pad(p));",
+            "child #(.W(1)) u[0:0](.p);",
+            "child u(.d(other), .p);",
+            "child x(other), y(.*);",
+            r"child u(.pad(\p ));",
+            "generate if (EN) begin: io child u({p}); end endgenerate",
+            "generate begin : g if (EN) child u(.p); end endgenerate",
+            "bufif1 (p, data, en);",
+            "bufif1 #(1) b(p, data, en);",
+            "tranif0 t(other, p, en);",
+            "pullup (p);",
+        ] {
+            let src = format!("module dut(inout wire p); {driver} endmodule");
+            let err = lower(&src, map).unwrap_err();
+            assert!(err.to_string().contains("COSIM-INOUT"), "{driver}: {err}");
+        }
+        let src = r#"module dut(inout wire p);
+            child u(.p(other));
+            bufif1 b(other, data, en);
+            assign p = en ? data : 1'bz;
+            assign seen = read_value(p);
+            always @(p) $display("%b", p);
+        endmodule"#;
+        assert!(lower(src, map)?.contains("assign p__out = en"));
+        Ok(())
+    }
+
+    #[test]
+    fn inout_wire_accepts_member_reads_labeled_assignments_and_properties() -> Result<()> {
+        let map =
+            r#"{"schema_version":3,"structure":{"ports":{"io":[{"port":"pad","node":"pad"}]}}}"#;
+        for item in [
+            "child u(.d(cfg.pad));",
+            "generate begin : g if (X) assign pad = (en ? d : 1'bz); end endgenerate",
+            "assert property (@(posedge clk) pad);",
+        ] {
+            let src = format!("module dut(inout wire pad); {item} endmodule");
+            let text = lower(&src, map)?;
+            assert!(
+                text.contains(&item.replace("assign pad =", "assign pad__out =")),
+                "{text}"
+            );
+        }
+        let src = "module dut(inout wire pad); assign pad = d; child u(.d(pad)); endmodule";
+        let err = lower(src, map).unwrap_err().to_string();
+        assert!(
+            err.contains("local wire") && err.contains("read-only"),
+            "{err}"
+        );
+        let via_wire = src.replace("child u(.d(pad))", "wire sense = pad; child u(.d(sense))");
+        assert!(lower(&via_wire, map)?.contains("wire sense = pad;"));
         Ok(())
     }
 

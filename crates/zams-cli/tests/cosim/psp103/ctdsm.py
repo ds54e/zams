@@ -82,15 +82,28 @@ def crossings(times, volts, supply):
     return result
 
 
-def margins(clocks, data):
+def departures(times, volts, supply):
+    # Physical hold starts when the comparator leaves its valid level.
+    # Interpolate VIL on a rise and VIH on a fall in the ngspice samples.
+    result = []
+    for i in range(1, len(times)):
+        for threshold, direction in [(0.4, 1), (0.55, -1)]:
+            a = volts[i-1] - threshold * supply[i-1]
+            b = volts[i] - threshold * supply[i]
+            if direction * a <= 0 < direction * b:
+                result.append(times[i-1] + (times[i]-times[i-1]) * a / (a-b))
+    return result
+
+
+def margins(clocks, arrivals, departures):
     before, after = [], []
     for clock in clocks:
-        i = bisect_right(data, clock)
+        i = bisect_left(arrivals, clock)
         if i:
-            before.append(clock - data[i-1])
-        i = bisect_left(data, clock)
-        if i < len(data):
-            after.append(data[i] - clock)
+            before.append(clock - arrivals[i-1])
+        i = bisect_left(departures, clock)
+        if i < len(departures):
+            after.append(departures[i] - clock)
     return min(before) - 20, min(after) - 20
 
 
@@ -172,8 +185,15 @@ def check(bundle, log, report):
     print(f"{sndr:.3f} dB SNDR, {enob:.3f} ENOB, ngspice aperture {energy:.5g} J, "
           f"Walden {walden:.5g} J/step, Schreier {schreier:.3f} dB")
 
-    for domain, slacks in [("physical", margins(clocks, data)),
-                           ("wire", margins(wire["capture"], wire["cmp"]))]:
+    near = departures(times, cmp, supply)
+    assert len(near) == len(data) and all(a <= b for a, b in zip(near, data))
+    # Separate setup and hold searches require a stable comparator at capture.
+    # A clock during a transition must never skip both ends of that window.
+    for departure, arrival in zip(near, data):
+        i = bisect_left(clocks, departure)
+        assert i == len(clocks) or clocks[i] > arrival, (departure, clocks[i], arrival)
+    for domain, slacks in [("physical", margins(clocks, data, near)),
+                           ("wire", margins(wire["capture"], wire["cmp"], wire["cmp"]))]:
         for side, expected_ps in zip(("setup", "hold"), slacks):
             actual_ps = scalars[f"timing_decision_{domain}_{side}_slack_s"] * 1e12
             print(f"{domain} {side}: {actual_ps:.3f} ps, reference {expected_ps:.3f} ps")

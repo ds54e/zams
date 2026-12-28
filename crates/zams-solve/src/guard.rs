@@ -670,7 +670,8 @@ impl SsE2l {
                 && ((a > margin && b > margin) || (a < -margin && b < -margin))
         })
     }
-    fn target(&mut self, g: [f64; 2]) -> Logic {
+    fn target(&mut self, v: impl Fn(Node) -> f64) -> Logic {
+        let g = self.guards(&v);
         // Initialization and instantaneous jumps have no error channel.
         if !g[0].is_finite() || !g[1].is_finite() {
             self.armed = [true; 2];
@@ -682,8 +683,23 @@ impl SsE2l {
         if g[1] <= -self.epsilon_arm {
             self.armed[1] = true
         }
-        if g[0] == 0. && g[1] == 0. && (self.state != Logic::X || self.vams.is_some()) {
-            return self.state;
+        // Hold the Schmitt decision through its propagation delay. A
+        // pending X is not a trip and may still clear on recovery.
+        let held = match self.pending {
+            Some((_, level @ (Logic::High | Logic::Low))) => level,
+            _ => self.state,
+        };
+        if g == [0.; 2] {
+            if held != Logic::X || self.vams.is_some() {
+                return held;
+            }
+            // At power-up the pad can equal both rails. Prefer the low
+            // rail in this tie, as for a supply just above zero.
+            if self.epsilon_g == 0.
+                && matches!(self.threshold, Threshold::Ratio { vdd, vss, .. } if v(vdd) == v(vss))
+            {
+                return Logic::Low;
+            }
         }
         if g[1] >= self.epsilon_g {
             if self.armed[1] {
@@ -700,20 +716,17 @@ impl SsE2l {
         } else if self.policy == GuardPolicy::X {
             Logic::X
         } else {
-            self.state
+            held
         }
     }
     pub fn initialize(&mut self, x: &[f64]) {
         self.armed = [true; 2];
-        self.state = Logic::X;
-        let g = self.guards(|n| voltage(x, n));
-        self.state = if self.undervoltage(|n| voltage(x, n)) || (self.vams.is_some() && g[1] == 0.)
-        {
-            Logic::X
-        } else {
-            self.target(g)
-        };
-        self.restore_level(self.state);
+        self.restore_level(Logic::X);
+        let v = |n| voltage(x, n);
+        if !self.undervoltage(v) {
+            let level = self.target(v);
+            self.restore_level(level);
+        }
     }
     pub(crate) fn waiting(&self) -> bool {
         self.pending.is_some()
@@ -763,7 +776,7 @@ impl SsE2l {
             self.armed = [true; 2];
             self.pending = (self.state != Logic::X).then_some((t, Logic::X));
         } else {
-            let target = self.target(self.guards(v));
+            let target = self.target(v);
             self.request(t, target);
         }
     }
@@ -983,6 +996,15 @@ impl SsE2l {
         } else {
             cuts.sorted_unique()
         };
+        // An interior start resumes after a crossing already delivered on
+        // the original mesh. The shortened step can be past the opposite
+        // trip by then. Its first new sample must follow the delivered time
+        // or the bridge will discard that return as a duplicate.
+        let resume = if from > s.start && from < through {
+            from.next_up()
+        } else {
+            from
+        };
         let mut out = vec![];
         for w in cuts.windows(2) {
             let a = s.time_at(w[0]);
@@ -991,7 +1013,7 @@ impl SsE2l {
                 continue;
             }
             let u = (w[0] + w[1]) * 0.5;
-            self.request_sample(a.max(from), |n| s.node_at(n, u));
+            self.request_sample(a.max(resume), |n| s.node_at(n, u));
             out.extend(self.flush(b.min(through)));
         }
         // Open intervals decide on which side a signal actually lies. At an
@@ -1228,6 +1250,139 @@ mod tests {
                 if i % 2 == 0 { Logic::Low } else { Logic::High }
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn collapsed_supply_starts_low_without_overriding_lockout_or_live_trips() {
+        let mut g = ratio_receiver();
+        for ground in [0., 1.] {
+            g.initialize(&[ground; 3]);
+            assert_eq!(g.state(), Logic::Low);
+            assert!(g.jump(0., &[ground; 3]).is_none());
+            assert!(g.jump(1., &[ground, ground + 1., ground]).is_none());
+            assert_eq!(
+                g.jump(2., &[ground + 0.75, ground + 1., ground])
+                    .unwrap()
+                    .value,
+                Logic::High
+            );
+        }
+        g.min_span = 0.1;
+        g.initialize(&[0.; 3]);
+        assert_eq!(g.state(), Logic::X);
+        g.threshold = Threshold::Absolute { low: 0., high: 0. };
+        g.initialize(&[0.]);
+        assert_eq!(g.state(), Logic::High);
+    }
+
+    #[test]
+    fn snap_holds_pending_edges_in_band_and_filters_true_reversals() {
+        for (start, trip, expected) in [(0., 1., Logic::High), (1., 0., Logic::Low)] {
+            let mut g = ratio_receiver();
+            g.tx = 5.;
+            g.initialize(&[start, 1., 0.]);
+            let sample = |pad| [pad, 1., 0.];
+            assert!(g.jump(1., &sample(trip)).is_none());
+            assert!(g.jump(2., &sample(0.5)).is_none());
+            assert!(g.jump(3., &sample(start)).is_none());
+            assert!(g.flush(6.).is_none());
+
+            // Recovery in the band clears a transient non-finite sample.
+            assert!(g.jump(7., &sample(f64::NAN)).is_none());
+            assert!(g.jump(8., &sample(0.5)).is_none());
+            assert!(!g.waiting());
+
+            assert!(g.jump(10., &sample(trip)).is_none());
+            assert!(g.jump(11., &sample(0.5)).is_none());
+            assert!(g.jump(14., &sample(0.5)).is_none());
+            let edge = g.jump(15., &sample(0.5)).unwrap();
+            assert_eq!((edge.time, edge.value), (15., expected));
+            assert!(g.jump(16., &sample(start)).is_none());
+            g.initialize(&sample(0.5));
+            assert_eq!(g.state(), Logic::X);
+            assert!(!g.waiting());
+        }
+    }
+
+    #[test]
+    fn coincident_thresholds_keep_the_original_pending_trip() {
+        for (start, trip, expected) in [(0., 1., Logic::High), (1., 0., Logic::Low)] {
+            let ratio = ratio_receiver();
+            let mut absolute = ratio.clone();
+            absolute.threshold = Threshold::Absolute {
+                low: 0.5,
+                high: 0.5,
+            };
+            for (mut g, tie) in [(absolute, [0.5, 1., 0.]), (ratio, [0.; 3])] {
+                g.tx = 5.;
+                g.initialize(&[start, 1., 0.]);
+                assert!(g.jump(1., &[trip, 1., 0.]).is_none());
+                assert!(g.jump(2., &tie).is_none());
+                let edge = g.jump(6., &tie).unwrap();
+                assert_eq!((edge.time, edge.value), (6., expected));
+            }
+        }
+    }
+
+    #[test]
+    fn vams_initializes_at_its_single_threshold_without_an_edge() -> Result<()> {
+        let mut g = ratio_receiver();
+        g.threshold = Threshold::Absolute {
+            low: 0.4,
+            high: 0.6,
+        };
+        assert!(g
+            .clone()
+            .vams_event(crate::vams::EventKind::Above, 0.)
+            .is_err());
+        g.threshold = Threshold::Absolute {
+            low: 0.5,
+            high: 0.5,
+        };
+        let mut g = g.vams_event(crate::vams::EventKind::Above, 0.)?;
+        g.initialize(&[0.5]);
+        assert_eq!(g.state(), Logic::X);
+        assert!(g.initial_event().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn midband_x_dwell_supersedes_a_delayed_trip() {
+        let mut g = ratio_receiver();
+        g.tx = 5.;
+        g.tx_x = 2.;
+        g.policy = GuardPolicy::X;
+        g.initialize(&[0., 1., 0.]);
+        assert!(g.jump(1., &[1., 1., 0.]).is_none());
+        assert!(g.jump(2., &[0.5, 1., 0.]).is_none());
+        assert_eq!(g.flush(4.).unwrap().value, Logic::X);
+        assert!(g.flush(6.).is_none());
+    }
+
+    #[test]
+    fn shortened_step_can_return_after_an_already_delivered_trip() -> Result<()> {
+        let mut g = ratio_receiver();
+        let mut step = DenseStep {
+            start: 0.,
+            end: 2.,
+            middle: 0.5,
+            method: crate::Method::TrBdf2,
+            first: vec![0., 1., 0.].into(),
+            stage: vec![0.75, 1., 0.],
+            last: vec![1.5, 1., 0.].into(),
+        };
+        g.initialize(&step.first);
+        let delivered = g.observe_range(&step, 0., 1., true)?;
+        assert_eq!(delivered.len(), 1);
+        assert_eq!((delivered[0].time, g.state()), (1., Logic::High));
+        step.end = 1.5;
+        step.stage[0] = 0.1;
+        step.last = vec![0.2, 1., 0.].into();
+        let replay = g.observe_range(&step, delivered[0].time, step.end, true)?;
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].time, delivered[0].time.next_up());
+        assert_eq!(replay[0].value, Logic::Low);
         Ok(())
     }
 

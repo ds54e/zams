@@ -145,6 +145,448 @@ fn edges(log: &[u8], port: &str) -> Vec<(f64, u8)> {
         .collect()
 }
 
+mod boundary {
+    use super::*;
+
+    fn celox_available() -> bool {
+        Command::new("zams-celox-cosim")
+            .arg("--protocol")
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+
+    fn repeat(b: &Bench, args: &[&str]) -> String {
+        repeat_project(b, &["--sv", "dut.sv"], args)
+    }
+
+    // Compare every recorded float at 0 ULP, plus the events, trajectory
+    // hash and scalar probes. Keep the final recording for the assertions.
+    fn repeat_project(b: &Bench, sources: &[&str], args: &[&str]) -> String {
+        let run = |n| {
+            let out = b.run(
+                &[
+                    &["cosim", "dut.sp", "--top", "sar", "--connect", "map.json"][..],
+                    sources,
+                    args,
+                    &["--threads", n],
+                ]
+                .concat(),
+            );
+            (
+                expect_code(out, 0),
+                b.bytes("cosim.events"),
+                b.bytes("cosim.xwf2"),
+            )
+        };
+        let reference = run("1");
+        for n in ["4", "8"] {
+            assert!(
+                reference == run(n),
+                "recording mismatch with {n} threads: {args:?}"
+            );
+        }
+        reference.0
+    }
+
+    fn scalar(stdout: &str, name: &str) -> f64 {
+        stdout
+            .lines()
+            .find_map(|s| s.strip_prefix(&format!("{name} = ")))
+            .unwrap_or_else(|| panic!("missing {name} in {stdout}"))
+            .parse()
+            .unwrap()
+    }
+
+    fn reject(b: &Bench, args: &[&str], reason: &str) {
+        for n in ["1", "4", "8"] {
+            let out = b.cosim("dut.sp", &[args, &["--threads", n]].concat());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.code() == Some(3) && err.contains(reason),
+                "{args:?}: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn supply_ramp_does_not_clock_or_latch_grounded_inputs() {
+        let b = Bench::new();
+        b.put(
+            "dut.sv",
+            "module sar(input ck, en, output reg [2:0] cnt=0, output reg q=0);
+            always @(posedge ck) cnt <= cnt+1;
+            always @(posedge en) q <= 1;
+            endmodule",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"settings":{"tr_ps":0},"ports":{
+            "a2d":[{"port":"ck","node":"clk"},{"port":"en","node":"en"}],
+            "d2a":[{"port":"cnt","nodes":["c0","c1","c2"]},{"port":"q","node":"q0"}]}}}"#,
+        );
+        for supply in ["PWL(0 0 1n 1)", "PWL(0 1u 1n 1)", "1"] {
+            b.put(
+                "dut.sp",
+                &format!(
+                    "power up
+Vdd vdd 0 {supply}
+Vclk clk 0 PULSE(0 1 2n 10p 10p 500p 2n)
+Ven en 0 0
+R0 c0 0 1k
+R1 c1 0 1k
+R2 c2 0 1k
+Rq q0 0 1k
+.tran 10p 7n
+.end\n"
+                ),
+            );
+            let out = repeat(&b, &["--digital-backend", "icarus", "--probe", "v(q0)"]);
+            assert_eq!(scalar(&out, "v(q0)"), 0.);
+            let mut wave = b.wave("cosim.xwf2");
+            assert_eq!(code(&mut wave, ["d(cnt[0])", "d(cnt[1])", "d(cnt[2])"]), 3);
+            let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
+            assert!(log.starts_with("0.0000000000000000\ta2d\tck\t0\n"), "{log}");
+            assert!(!log.contains("\ta2d\ten\t1"));
+            let clocks = edges(log.as_bytes(), "ck");
+            assert_eq!(clocks.len(), 6);
+            assert!(clocks[0].0 >= 2000.);
+        }
+    }
+
+    #[test]
+    fn delayed_receiver_preserves_a_pulse_that_returns_to_the_band() {
+        let b = Bench::new();
+        b.put(
+            "dut.sp",
+            "hysteresis
+Vdd vdd 0 1
+Vin in 0 PWL(0 0 100p 0 101p 0.72 102p 0.5 199p 0.5 200p 0.72 201p 0
++ 400p 0 401p 0.72 500p 0.72 501p 0)
+Vshort glitch 0 PWL(0 0 550p 0 551p 0.72 552p 0)
+R0 n0 0 10k
+R1 n1 0 10k
+.tran 1p 600p
+.end\n",
+        );
+        b.put(
+            "dut.sv",
+            "module sar(input a,b,c, output reg p=0,q=0);
+            always @(posedge a) p <= ~p;
+            always @(posedge b) q <= ~q;
+            endmodule",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{
+            "settings":{"low_ratio":0.4,"high_ratio":0.6,"tr_ps":0},"ports":{
+            "a2d":[{"port":"a","node":"in"},{"port":"b","node":"in","tx_ps":5},
+                   {"port":"c","node":"glitch","tx_ps":5}],
+            "d2a":[{"port":"p","node":"n0"},{"port":"q","node":"n1"}]}}}"#,
+        );
+        let out = repeat(
+            &b,
+            &["--digital-backend", "icarus", "--probe", "v(n0),v(n1)"],
+        );
+        let log = b.bytes("cosim.events");
+        let (a, b) = (edges(&log, "a"), edges(&log, "b"));
+        assert_eq!((a.len(), b.len()), (4, 4));
+        assert!(edges(&log, "c").is_empty());
+        for ((t, level), (delayed, observed)) in a.into_iter().zip(b) {
+            assert_eq!(level, observed);
+            assert!((delayed - t - 5.).abs() < 1e-10, "{t} -> {delayed}");
+        }
+        assert_eq!(scalar(&out, "v(n0)"), 0.);
+        assert_eq!(scalar(&out, "v(n1)"), 0.);
+    }
+
+    #[test]
+    fn auto_connect_rejects_ascending_sv_even_with_width_only_celox_ports() {
+        let b = Bench::new();
+        // Exercise the normalized V4 declaration even without the companion.
+        #[cfg(unix)]
+        executable::write(
+            &b.0.join("width-only"),
+            "#!/bin/sh\ntest \"$1\" = --emit-ports || exit 1\necho 'module sar(output [2:0] data); endmodule'\n",
+        )
+        .unwrap();
+        b.put("dut.sp", "auto\nVdd vdd 0 1\nR0 data[0] 0 1k\nR1 data[1] 0 1k\nR2 data[2] 0 1k\n.tran 1p 15p\n.end\n");
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"auto_connect":true,"settings":{"tr_ps":0}}}"#,
+        );
+        let celox = celox_available();
+        for range in ["0:2", "5:3"] {
+            b.put(
+                "dut.sv",
+                &format!("module sar(output wire [{range}] data); assign data=3'b100; endmodule"),
+            );
+            #[cfg(unix)]
+            reject(
+                &b,
+                &[
+                    "--digital-backend",
+                    "celox",
+                    "--digital-bin",
+                    "./width-only",
+                ],
+                "COSIM-AUTO-CONNECT",
+            );
+            for backend in ["icarus", "xezim", "verilator"] {
+                reject(&b, &["--digital-backend", backend], "COSIM-AUTO-CONNECT");
+            }
+            if celox {
+                reject(&b, &["--digital-backend", "celox"], "COSIM-AUTO-CONNECT");
+            }
+        }
+        assert!(!b.0.join("cosim.events").exists());
+        b.put(
+            "dut.sv",
+            "module sar(output wire [2:0] data); assign data=3'b100; endmodule",
+        );
+        for backend in std::iter::once("icarus").chain(celox.then_some("celox")) {
+            let out = repeat(
+                &b,
+                &[
+                    "--digital-backend",
+                    backend,
+                    "--probe",
+                    "v(data[2]),v(data[0])",
+                ],
+            );
+            assert!((scalar(&out, "v(data[2])") - 1000. / 1050.).abs() < 1e-14);
+            assert_eq!(scalar(&out, "v(data[0])"), 0.);
+        }
+        if celox {
+            b.put("Veryl.toml", "[project]\nname = 'bus'\nversion = '0.1.0'\n");
+            b.put(
+                "dut.veryl",
+                "pub module sar (data: output logic<3>,) { assign data = 3'b100; }",
+            );
+            let out = repeat_project(
+                &b,
+                &["--veryl", "Veryl.toml"],
+                &[
+                    "--digital-backend",
+                    "celox",
+                    "--probe",
+                    "v(data[2]),v(data[0])",
+                ],
+            );
+            assert!((scalar(&out, "v(data[2])") - 1000. / 1050.).abs() < 1e-14);
+            assert_eq!(scalar(&out, "v(data[0])"), 0.);
+        }
+    }
+
+    fn host_bench() -> Bench {
+        let b = Bench::new();
+        b.put(
+            "dut.sp",
+            "host\nVdd vdd 0 1\nRa a 0 1k\nRb b 0 1k\n.tran 1p 15p\n.end\n",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"ports":{
+            "host":[{"port":"sel","width":2,"init":"10"}],
+            "d2a":[{"port":"a","node":"a"},{"port":"b","node":"b"}]}}}"#,
+        );
+        b.put(
+            "input.dtl",
+            "#zams.dtl/1 tick_fs=1000\n5 sel 01\n10 sel 10\n",
+        );
+        b
+    }
+
+    #[test]
+    fn host_probes_waves_and_stimulus_use_declared_indices() {
+        let b = host_bench();
+        for (left, right) in [(0, 1), (5, 4)] {
+            b.put(
+                "dut.sv",
+                &format!(
+                    "module sar(input [{left}:{right}] sel, output a,b);
+                assign a=sel[{left}]; assign b=sel[{right}]; endmodule"
+                ),
+            );
+            let msb = format!("d(sel[{left}])");
+            let lsb = format!("d(sel[{right}])");
+            let probes = format!("{msb},{lsb},d(a),d(b)");
+            let out = repeat(
+                &b,
+                &[
+                    "--digital-backend",
+                    "icarus",
+                    "--branch-stim",
+                    "input.dtl",
+                    "--probe",
+                    &probes,
+                ],
+            );
+            let mut wave = b.wave("cosim.xwf2");
+            for (host, pin, value) in [(&msb, "d(a)", 1.), (&lsb, "d(b)", 0.)] {
+                assert_eq!(scalar(&out, host), value);
+                assert_eq!(scalar(&out, pin), value);
+                assert_eq!(column(&mut wave, host), column(&mut wave, pin));
+            }
+            let events = String::from_utf8(b.bytes("cosim.events")).unwrap();
+            assert!(events.contains(&format!("5.0000000000000000\thost\tsel[{left}]\t0")));
+            assert!(events.contains(&format!("5.0000000000000000\thost\tsel[{right}]\t1")));
+            let trials = success(b.run(&[
+                "mc",
+                "--analysis",
+                "cosim",
+                "--runs",
+                "2",
+                "--netlist",
+                "dut.sp",
+                "--sv",
+                "dut.sv",
+                "--top",
+                "sar",
+                "--connect",
+                "map.json",
+                "--digital-backend",
+                "icarus",
+                "--probe",
+                &probes,
+            ]));
+            assert_eq!(trials.matches(",ok,1,0,1,0,").count(), 2, "{trials}");
+        }
+        for probe in ["d(sel[0])", "d(sel[1])"] {
+            reject(
+                &b,
+                &["--digital-backend", "icarus", "--probe", probe],
+                "unknown cosim probe",
+            );
+        }
+        fs::create_dir(b.0.join("inc")).unwrap();
+        b.put("inc/sel.svh", "`define SELECT [5:4]\n");
+        b.put(
+            "dut.sv",
+            "`include \"sel.svh\"\nmodule sar(input `SELECT sel, output a,b);
+            assign a=sel[5]; assign b=sel[4]; endmodule",
+        );
+        let out = repeat(
+            &b,
+            &[
+                "--digital-backend",
+                "icarus",
+                "-Iinc",
+                "--probe",
+                "d(sel[5])",
+            ],
+        );
+        assert_eq!(scalar(&out, "d(sel[5])"), 1.);
+    }
+
+    #[test]
+    fn host_ranges_follow_the_mixed_top_and_reject_unknown_sv_bounds() {
+        let b = host_bench();
+        b.put(
+            "dut.sv",
+            "typedef logic [0:1] sel_t; module sar(input sel_t sel, output a,b);
+             assign a=sel[0]; assign b=sel[1]; endmodule",
+        );
+        reject(
+            &b,
+            &["--digital-backend", "icarus", "--probe", "d(sel[0])"],
+            "COSIM-WIDTH",
+        );
+        if !celox_available() {
+            return;
+        }
+        b.put(
+            "Veryl.toml",
+            "[project]\nname = 'mixed'\nversion = '0.1.0'\n",
+        );
+        b.put(
+            "core.veryl",
+            "pub module Core (d: input logic, q: output logic,) { assign q = d; }",
+        );
+        let mixed = ["--veryl", "core.veryl", "--digital-backend", "celox"];
+        reject(&b, &mixed, "COSIM-WIDTH");
+        b.put(
+            "dut.sv",
+            "module sar(input [0:1] sel, output a,b);
+             assign a=sel[0]; assign b=sel[1]; endmodule",
+        );
+        b.put("project.f", "dut.sv\n");
+        let probes = [
+            "--branch-stim",
+            "input.dtl",
+            "--probe",
+            "d(sel[0]),d(sel[1]),d(a),d(b)",
+        ];
+        let options = [&mixed[..], &probes].concat();
+        for sources in [["--sv", "dut.sv"], ["-f", "project.f"]] {
+            let out = repeat_project(&b, &sources, &options);
+            let mut wave = b.wave("cosim.xwf2");
+            for (host, pin, value) in [("d(sel[0])", "d(a)", 1.), ("d(sel[1])", "d(b)", 0.)] {
+                assert_eq!(scalar(&out, host), value);
+                assert_eq!(column(&mut wave, host), column(&mut wave, pin));
+            }
+        }
+        b.put(
+            "dut.sv",
+            "module child(input d, output q); assign q=d; endmodule",
+        );
+        b.put(
+            "core.veryl",
+            "pub module sar (sel: input logic<2>, a: output logic, b: output logic,) {
+                assign a = sel[1]; assign b = sel[0];
+            }",
+        );
+        let out = repeat(&b, &options);
+        assert_eq!(scalar(&out, "d(sel[1])"), 1.);
+        assert_eq!(scalar(&out, "d(sel[0])"), 0.);
+    }
+
+    #[test]
+    fn raw_pad_rejects_child_and_gate_drives_but_preserves_direct_assign() {
+        let b = Bench::new();
+        b.put(
+            "dut.sp",
+            "pad\nVdd vdd 0 1\nRpu vdd pad 1k\n.tran 1p 15p\n.end\n",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"ports":{
+            "inout":[{"port":"pad","node":"pad","rlo":50,"tr_ps":0}]}}}"#,
+        );
+        let dut = |drive| {
+            b.put(
+                "dut.sv",
+                &format!(
+                    "module child(inout wire p); assign p=1'b0; endmodule
+            module sar(inout wire pad); {drive} endmodule"
+                ),
+            )
+        };
+        for drive in ["child u(.p(pad));", "bufif1 g(pad,1'b0,1'b1);"] {
+            dut(drive);
+            for backend in ["xezim", "icarus", "verilator"] {
+                reject(&b, &["--digital-backend", backend], "COSIM-INOUT");
+            }
+        }
+        dut("assign pad = 1'b0;");
+        let mut peers = vec![("icarus", PathBuf::from("iverilog"))];
+        peers.extend(xezim::binary().map(|bin| ("xezim", bin)));
+        for (backend, bin) in peers {
+            let out = repeat(
+                &b,
+                &[
+                    "--digital-backend",
+                    backend,
+                    "--digital-bin",
+                    bin.to_str().unwrap(),
+                    "--probe",
+                    "v(pad)",
+                ],
+            );
+            assert!((scalar(&out, "v(pad)") - 50. / 1050.).abs() < 1e-14);
+        }
+    }
+}
+
 #[test]
 fn xezim_lookup_prefers_configuration_then_path_then_workspace_release() {
     use std::path::Path;

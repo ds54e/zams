@@ -3,7 +3,125 @@ use super::{
     dtl::{HostPort, HostStim},
     *,
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+// One CLI invocation selects one design, including all sweep points and
+// replays. Resolve its host labels lazily, after checkpoint validation and
+// before scalar probes bind. The host bus itself always stays LSB first.
+type Bounds = BTreeMap<String, (i128, i128)>;
+static SV_INPUTS: OnceLock<Flags> = OnceLock::new();
+static HOST_BOUNDS: OnceLock<std::result::Result<Bounds, String>> = OnceLock::new();
+
+fn declares_top(words: &[&str], top: &str) -> bool {
+    words.iter().enumerate().any(|(i, word)| {
+        if !matches!(*word, "module" | "macromodule") {
+            return false;
+        }
+        match &words[i + 1..] {
+            ["static" | "automatic", name, ..] | [name, ..] => {
+                name.strip_prefix('\\').unwrap_or(name) == top
+            }
+            [] => false,
+        }
+    })
+}
+
+// A mixed project's SV top can be hidden behind a macro or include.
+// Only assume Veryl indexing when the Veryl source declares the top.
+pub(super) fn veryl_top(flags: &Flags, top: &str) -> Result<bool> {
+    let Some(path) = flags.get("--veryl").map(Path::new) else {
+        return Ok(false);
+    };
+    let sources = if path.is_dir() {
+        zams_vams::VerylProject::source_files(&path.join("Veryl.toml"))?
+    } else if path.ends_with("Veryl.toml") {
+        zams_vams::VerylProject::source_files(path)?
+    } else {
+        vec![path.to_owned()]
+    };
+    for path in sources {
+        if declares_top(&ports::tokens(&read_sv(&path)?), top) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn host_bounds(host: &[HostPort]) -> Result<Bounds> {
+    // Include directories are consumed separately by the command parser.
+    // MC bypasses standalone stimulus validation and takes named SV inputs.
+    let args = crate::env_compat::arguments()?;
+    let flags = SV_INPUTS.get_or_init(|| {
+        args.windows(2)
+            .filter(|pair| {
+                let key = pair[0].as_str();
+                SV_FLAGS.contains(&key)
+                    || matches!(
+                        key,
+                        "--sv" | "-f" | "--top" | "--veryl" | "--tick" | "--connect"
+                    )
+            })
+            .map(|pair| (pair[0].clone(), pair[1].clone()))
+            .collect()
+    });
+    if !flags.contains_key("--sv") && !flags.contains_key("-f") {
+        return Ok(Bounds::new());
+    }
+    let includes = args
+        .iter()
+        .enumerate()
+        .filter_map(|(i, arg)| match arg.as_str() {
+            "-I" | "--include-dir" | "--sv-include" => args.get(i + 1).map(PathBuf::from),
+            other => other.strip_prefix("-I").map(PathBuf::from),
+        })
+        .collect::<Vec<_>>();
+    let top = flags.get("--top").map(String::as_str);
+    let inspect = |words: &[&str]| -> Result<Bounds> {
+        let inventory = ports::inventory::extract(words, top)?;
+        let mut bounds = Bounds::new();
+        for port in host.iter().filter(|p| p.init.len() > 1) {
+            let (left, right) = inventory
+                .ports
+                .get(&port.name)
+                .and_then(|p| p.bounds)
+                .ok_or_else(|| {
+                    format!(
+                        "COSIM-WIDTH: unresolved range on host port {}.{}",
+                        inventory.top, port.name
+                    )
+                })?;
+            if left.abs_diff(right) != (port.init.len() - 1) as u128 {
+                return Err(format!("COSIM-WIDTH: host width mismatch on {}", port.name).into());
+            }
+            bounds.insert(port.name.clone(), (left, right));
+        }
+        Ok(bounds)
+    };
+    if controller::requested(flags) {
+        // The controller interface carries widths only.
+        let inputs = sv_files(flags, &includes)?
+            .sources
+            .iter()
+            .map(|p| read_sv(p))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let words = inputs
+            .iter()
+            .flat_map(|src| ports::tokens(src))
+            .collect::<Vec<_>>();
+        if let Some(top) = top {
+            if !declares_top(&words, top) && veryl_top(flags, top)? {
+                return Ok(Bounds::new());
+            }
+        }
+        inspect(&words)
+    } else {
+        let backend = Backend::select(flags)?;
+        let (project, args) = sv_project(flags, &includes, &backend)?;
+        ports::inspect_sources(&project.sources, &backend, &args, |_, words, _| {
+            inspect(words)
+        })
+    }
+}
 
 impl Map {
     pub(super) fn input_width(&self) -> usize {
@@ -37,15 +155,30 @@ pub(super) struct Host {
 
 impl Host {
     pub fn new(ports: &[HostPort], labels: &mut Vec<String>) -> Self {
+        let ranges = if ports.iter().any(|p| p.init.len() > 1) {
+            HOST_BOUNDS
+                .get_or_init(|| host_bounds(ports).map_err(|e| e.to_string()))
+                .as_ref()
+                .ok()
+        } else {
+            None
+        };
         let mut names = vec![];
         let mut bits = vec![];
         for p in ports {
             bits.extend_from_slice(&p.init);
+            let bounds = ranges.and_then(|m| m.get(&p.name));
             for i in 0..p.init.len() {
                 names.push(if p.init.len() == 1 {
                     p.name.clone()
                 } else {
-                    format!("{}[{i}]", p.name)
+                    let offset = i as i128;
+                    let index = match bounds {
+                        Some(&(left, right)) if left < right => right - offset,
+                        Some(&(_, right)) => right + offset,
+                        None => offset,
+                    };
+                    format!("{}[{index}]", p.name)
                 });
             }
         }
@@ -113,6 +246,9 @@ pub(super) fn validate(flags: &Flags, save: bool) -> Result<()> {
             "--branch-stim conflicts with --save-at, --sweep, --incremental and --held-drive",
         ));
     }
+    if flags.contains_key("--sv") || flags.contains_key("-f") {
+        let _ = SV_INPUTS.set(flags.clone());
+    }
     Ok(())
 }
 
@@ -126,6 +262,11 @@ pub(super) fn bind(
     let path = flags.get("--branch-stim");
     if path.is_none() && c.host.bits.is_empty() {
         return Ok(());
+    }
+    // Host::new builds names before scalar binding and has no error channel.
+    // Never launch the peer with a failed declaration lookup.
+    if let Some(Err(e)) = HOST_BOUNDS.get() {
+        return Err(crate::outcome::input(e));
     }
     let binary = session.map.controller.is_none()
         && matches!(Backend::select(flags)?, Backend::Verilator(_));

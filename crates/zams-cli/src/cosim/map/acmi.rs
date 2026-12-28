@@ -434,10 +434,21 @@ pub(super) fn discover(
     controller: Option<&crate::cosim::controller::Controller>,
 ) -> Result<BTreeMap<String, usize>> {
     let top = flags.get("--top").ok_or("auto_connect requires --top")?;
-    if let Some(controller) = controller {
-        return top_ports(&controller.interface()?, top)?
-            .ok_or_else(|| format!("missing top {top}").into());
-    }
+    // Celox emits [width-1:0] regardless of the SV bounds. Apply the same
+    // literal range checks to the original SV top for multi-bit ports.
+    let interface = if let Some(controller) = controller {
+        let ports = top_ports(&controller.interface()?, top)?
+            .ok_or_else(|| format!("missing top {top}"))?;
+        if controller.backend != "celox"
+            || (!flags.contains_key("--sv") && !flags.contains_key("-f"))
+            || ports.values().all(|&width| width <= 1)
+        {
+            return Ok(ports);
+        }
+        Some(ports)
+    } else {
+        None
+    };
     let mut selected = None;
     for path in crate::cosim::sv_files(flags, includes)?.sources {
         if let Some(ports) = top_ports(&crate::cosim::read_sv(&path)?, top)? {
@@ -445,6 +456,20 @@ pub(super) fn discover(
                 return Err(format!("COSIM-AUTO-CONNECT: ambiguous top {top}").into());
             }
         }
+    }
+    if let Some(ports) = interface {
+        if selected.is_none() && crate::cosim::stim::veryl_top(flags, top)? {
+            return Ok(ports);
+        }
+        for (name, &width) in &ports {
+            if width > 1 && selected.as_ref().and_then(|p| p.get(name)) != Some(&width) {
+                return Err(format!(
+                    "COSIM-AUTO-CONNECT: expected a literal zero-based range on {top}.{name}"
+                )
+                .into());
+            }
+        }
+        return Ok(ports);
     }
     selected.ok_or_else(|| format!("COSIM-AUTO-CONNECT: missing top {top} in --sv or -f").into())
 }
