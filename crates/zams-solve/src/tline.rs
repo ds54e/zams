@@ -292,8 +292,9 @@ pub(crate) struct LineHistory {
 
 #[derive(Default)]
 struct Corners {
-    internal: bool,
+    jumps_only: bool,
     current: bool,
+    line_scale: [f64; 2],
     previous_strict: bool,
     // Departure of the accepted scalar launch from its endpoint secant.
     // A smooth curved waveform changes secant slope at every mesh point.
@@ -330,25 +331,42 @@ impl LineHistory {
     // Compare arrival times directly: (launch + td) - td can round below launch.
     // Integrate up to a discontinuity on its left; once that endpoint is
     // accepted, the charge-conserving jump at the same time sees its right limit.
-    fn delayed(&self, time: f64, td: f64) -> [f64; 2] {
+    fn delayed(&self, time: f64, td: f64, line: Option<&Self>) -> [f64; 2] {
         match self.bracket(|s| s.time + td <= time) {
             (None, hi) => hi.map_or([0.; 2], |s| s.left),
             (Some(lo), _) if time == lo.time + td && self.last.is_some_and(|s| s.time < time) => {
                 lo.left
             }
             (Some(lo), Some(hi)) => {
-                let u = ((time - (lo.time + td)) / (hi.time - lo.time)).clamp(0., 1.);
-                std::array::from_fn(|k| lo.right[k] + u * (hi.left[k] - lo.right[k]))
+                let h = hi.time - lo.time;
+                let u = ((time - (lo.time + td)) / h).clamp(0., 1.);
+                // Repeated linear interpolation damps off-grid reflections.
+                // Use the next accepted launch for a quadratic correction
+                // on smooth line segments. Exclude the current solve even
+                // on replay, and avoid amplifying roundoff on tiny tails.
+                // Scalar taps retain their linear interpolation and LTE.
+                let next = line
+                    .filter(|l| hi.left == hi.right && !l.corner(hi.time + td))
+                    .and_then(|_| self.bracket(|s| s.time <= hi.time).1)
+                    .filter(|p| p.time < time && p.time - hi.time >= h / 8.);
+                std::array::from_fn(|k| {
+                    let delta = hi.left[k] - lo.right[k];
+                    let chord = lo.right[k] + u * delta;
+                    let Some(p) = next else { return chord };
+                    let span = p.time - hi.time;
+                    let bend = (p.left[k] - hi.left[k]) * (h / span) - delta;
+                    chord - u * (1. - u) * (h / (h + span)) * bend
+                })
             }
             (Some(lo), None) => lo.right,
         }
     }
     pub fn incoming(&self, time: f64, td: f64) -> [f64; 2] {
-        let wave = self.delayed(time, td);
+        let wave = self.delayed(time, td, Some(self));
         [wave[1], wave[0]]
     }
     pub fn tap_value(&self, time: f64, td: f64) -> f64 {
-        self.delayed(time, td)[0]
+        self.delayed(time, td, None)[0]
     }
     fn jump_arrives(&self, t: f64, td: f64) -> bool {
         self.bracket(|s| s.time + td < t)
@@ -425,9 +443,7 @@ impl LineHistory {
             last,
             |p| p.time + td < t,
             |s| {
-                // Internal flights propagate only jumps. Smooth secants never
-                // schedule a breakpoint inside the lossy cascade.
-                if corners.internal {
+                if corners.jumps_only {
                     return None;
                 }
                 let mut it = s.iter().rev().copied();
@@ -469,6 +485,7 @@ impl LineHistory {
                 let rounding = 64.
                     * f64::EPSILON
                     * w.abs()
+                        .max(corners.line_scale[k])
                         .max(last.right[k].abs())
                         .max(prev.map_or(0., |p| p.right[k].abs()));
                 let slope_tol = if corners.previous_strict || short_tail {
@@ -705,11 +722,8 @@ impl Circuit {
             return;
         }
         let taps = !self.core.delay_taps.is_empty();
-        let source_corner = taps && (merged_corner || self.source_corner(t));
-        let corner = self.core.tlines.iter().any(|line| !line.internal)
-            && (merged_corner || source_corner || self.is_corner(t));
-        let line_corner = corner
-            && self.core.tlines.len() > 1
+        let source_corner = merged_corner || self.source_corner(t);
+        let line_corner = self.core.tlines.len() > 1
             && self.line_history[..self.core.tlines.len()]
                 .iter()
                 .any(|h| h.corner(t))
@@ -717,11 +731,21 @@ impl Circuit {
         let previous_arrival = self.line_history[0]
             .last
             .map(|p| p.time)
-            .filter(|&time| taps && self.is_corner(time));
+            .filter(|&time| self.is_corner(time));
+        // Verify a reflection on the first secant after an event. The TD
+        // bound keeps its arrival reachable. Treating every smooth secant
+        // as a potential corner repeatedly restarts Trap and Gear with BE.
+        // First-order steps still need the secant error check to resolve
+        // the launch, but only carry forward their own line's arrivals.
+        let euler = step.is_some_and(|s| s.method == crate::Method::BackwardEuler);
+        let check_launch = euler
+            || source_corner
+            || previous_arrival.is_some()
+            || step.is_some_and(|s| s.start == 0.);
         // Read dependencies from the pre-accept snapshot even when an
         // earlier line in launch order has already advanced. The accepted
         // circuit shares this slice with the previous step.
-        let upstream = previous_arrival.map(|time| {
+        let upstream = previous_arrival.filter(|_| taps).map(|time| {
             (
                 self.line_history.clone(),
                 self.workspace.lock().unwrap(),
@@ -734,7 +758,18 @@ impl Circuit {
             .zip(Arc::make_mut(&mut self.line_history))
             .enumerate()
         {
-            let tap = i >= self.core.tlines.len();
+            let line = self.core.tlines.get(i);
+            let tap = line.is_none();
+            let active = line.filter(|l| !l.internal && check_launch);
+            // At a matched termination V and Z0*I cancel. Scale roundoff
+            // by the port voltage before that subtraction, at both ends
+            // of the current secant.
+            let line_scale = active.map_or([0.; 2], |l| {
+                l.ports().map(|(p, n)| {
+                    let v = |x: &[f64]| (voltage(x, p) - voltage(x, n)).abs();
+                    v(x).max(step.map_or(0., |s| v(&s.first)))
+                })
+            });
             // A tap can verify a launch from the next accepted secant,
             // since the solver caps its step at the smallest positive TD.
             // A known upstream kink changes the secant abruptly. Subtracting
@@ -743,7 +778,7 @@ impl Circuit {
                 if !tap {
                     // Estimate curvature separately for each outgoing wave
                     // from the preceding secants, without a scalar dense term.
-                    return Some(0.);
+                    return (!euler).then_some(0.);
                 }
                 let index = i - self.core.tlines.len();
                 let kink = upstream
@@ -761,8 +796,9 @@ impl Circuit {
                 td,
                 self.core.tolerances,
                 Corners {
-                    internal: !tap && self.core.tlines[i].internal,
-                    current: !tap && corner,
+                    jumps_only: !tap && active.is_none(),
+                    current: !tap && (source_corner || (euler && hist.corner(t))),
+                    line_scale,
                     previous_strict: tap && previous_arrival.is_some(),
                     curvature,
                 },
@@ -1149,5 +1185,52 @@ mod tests {
         history.breaks.read(|b| assert_eq!(b, [2.25]));
         history.accept(1.5, [4., -8.], 2., tol, Corners::default());
         history.breaks.read(|b| assert_eq!(b, [2.25, 3.25]));
+    }
+
+    #[test]
+    fn line_interpolation_respects_nonuniform_launch_times_and_corners() {
+        let mut h = LineHistory::default();
+        let td = 4.;
+        for t in [0., 1., 3.] {
+            h.accept(
+                t,
+                [t * t, -t * t],
+                td,
+                [0.; 3],
+                Corners {
+                    jumps_only: true,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(h.incoming(4.5, td), [-0.25, 0.25]);
+        assert_eq!(h.tap_value(4.5, td), 0.5);
+        h.schedule(5., false);
+        assert_eq!(h.incoming(4.5, td), [-0.5, 0.5]);
+    }
+
+    #[test]
+    fn matched_port_roundoff_and_a_real_small_ramp_are_distinct() {
+        let mut h = LineHistory::default();
+        let tol = [1e-4, 1e-12, 1e-6];
+        for t in [0., 1.] {
+            h.accept(t, [0.; 2], 4., tol, Corners::default());
+        }
+        // A one-ulp residual of a 1 V incident wave is numerical noise.
+        // A smaller signal scale can still make that same ramp significant.
+        for scale in [1., 1e-6] {
+            let mut line = h.clone();
+            line.accept(
+                2.,
+                [0., f64::EPSILON],
+                4.,
+                tol,
+                Corners {
+                    line_scale: [0., scale],
+                    ..Default::default()
+                },
+            );
+            assert_eq!(line.corner(5.), scale == 1e-6);
+        }
     }
 }

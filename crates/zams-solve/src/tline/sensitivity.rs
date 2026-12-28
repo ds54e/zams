@@ -106,7 +106,10 @@ impl Simulator {
                 // alongside the incoming wave from accepted endpoints.
                 let mut source_rate = vec![0.; n];
                 for (i, (line, hist)) in probe.core.tlines.iter().zip(&history).enumerate() {
-                    let source = add_z0_partial(i, x, hist.incoming(t, line.spec.td));
+                    // The forward launches determine which knots are corners.
+                    // Apply the very same interpolation weights to the tangent.
+                    let [a, b] = hist.delayed(t, line.spec.td, Some(&probe.line_history[i]));
+                    let source = add_z0_partial(i, x, [b, a]);
                     for (row, value) in line.currents.into_iter().zip(source) {
                         rhs[row.0] += value;
                         source_rate[row.0] = value;
@@ -163,7 +166,7 @@ impl Simulator {
                     line.spec.td,
                     [0.; 3],
                     Corners {
-                        internal: true,
+                        jumps_only: true,
                         ..Default::default()
                     },
                 );

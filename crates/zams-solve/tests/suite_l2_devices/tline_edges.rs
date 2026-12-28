@@ -6,6 +6,112 @@ use zams_solve::{
 };
 
 #[test]
+fn matched_fanout_does_not_multiply_arrivals() -> Result<()> {
+    let c = parse_netlist(
+        "V1 a 0 PULSE(0 1 1n 1n 1n 5n 20n)
+R1 a b 50
+C1 b 0 1p
+T1 b 0 t1 0 Z0=50 TD=1n
+T2 b 0 t2 0 Z0=50 TD=1.3n
+T3 b 0 t3 0 Z0=50 TD=1.7n
+T4 b 0 t4 0 Z0=50 TD=2.1n
+Rt1 t1 0 50
+Rt2 t2 0 50
+Rt3 t3 0 50
+Rt4 t4 0 50",
+    )?;
+    let nodes = ["b", "t1", "t2", "t3", "t4"].map(|name| c.node(name).unwrap());
+    let run = |method, osdi_workers| -> Result<_> {
+        let cfg = Config {
+            method,
+            initial_step: 1e-12,
+            max_step: 1e-10,
+            atol: 1e-6,
+            osdi_workers,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c.clone(), cfg, vec![], true)?;
+        // The four matched loads present 12.5 ohms. The divider has
+        // gain 1/5 and a 10 ps time constant, giving 98 mV at mid-ramp.
+        let mut samples = [0., 20., 40.]
+            .into_iter()
+            .flat_map(|cycle| {
+                nodes
+                    .into_iter()
+                    .zip([1.5, 2.5, 2.8, 3.2, 3.6])
+                    .map(move |(node, ns)| (node, (cycle + ns) * 1e-9))
+            })
+            .peekable();
+        while sim.time < 50e-9 {
+            let s = sim.step(50e-9)?.0;
+            assert!(sim.stats.accepted < 5000, "t={:e}", sim.time);
+            if let Some((node, t)) = samples.next_if(|&(_, t)| t <= s.end) {
+                let v = s.node_at(node, (t - s.start) / (s.end - s.start));
+                assert!((v - 0.098).abs() < 1e-4, "{t:e}: {v}");
+            }
+        }
+        assert!(samples.next().is_none());
+        Ok(sim.trajectory_hash)
+    };
+    for method in [
+        Method::SpiceTrap,
+        Method::Gear2,
+        Method::BackwardEuler,
+        Method::TrBdf2,
+    ] {
+        assert_eq!(run(method, 1)?, run(method, 4)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn capacitive_port_preserves_free_oscillation() -> Result<()> {
+    // At the fundamental, omega*C*Z0*tan(omega*TD) = 1. After ten
+    // source time constants the short loses only 4e-8 per round trip.
+    let c = parse_netlist(
+        "I1 0 a SIN(0 1m 201.266meg 0 5e7)
+C1 a 0 5p
+T1 a 0 b 0 Z0=50 TD=1n
+R1 b 0 1u",
+    )?;
+    let a = c.node("a").unwrap();
+    let run = |method, osdi_workers| -> Result<_> {
+        let cfg = Config {
+            method,
+            initial_step: 0.5e-12,
+            max_step: 1. / (256. * 201.266e6),
+            atol: 1e-6,
+            osdi_workers,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c.clone(), cfg, vec![], true)?;
+        let mut early = 0_f64;
+        let mut late = 0_f64;
+        let mut restarts = 0;
+        while sim.time < 2e-6 {
+            let s = sim.step(2e-6)?.0;
+            restarts += usize::from(s.method == Method::BackwardEuler);
+            assert!(restarts < 100, "{method:?} restarts at {:e}", s.end);
+            if (200e-9..=220e-9).contains(&s.end) {
+                early = early.max(sim.voltage(a));
+            } else if s.end >= 1.98e-6 {
+                late = late.max(sim.voltage(a));
+            }
+        }
+        assert!((early - 0.745).abs() < 0.005, "{method:?}: {early}");
+        assert!(
+            (late / early - 1.).abs() < 0.005,
+            "{method:?}: {late} vs {early}"
+        );
+        Ok(sim.trajectory_hash)
+    };
+    for method in [Method::SpiceTrap, Method::Gear2] {
+        assert_eq!(run(method, 1)?, run(method, 4)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn unequal_flights_drive_a_charged_mos_gate() -> Result<()> {
     let c = parse_netlist(
         "V1 in 0 PULSE(0 1 1n 80p 80p 1 2)
