@@ -500,6 +500,10 @@ fn amplifier_wire_keeps_fast_zeros_in_both_node_orders() -> Result<()> {
     for stage in [
         "G2 a 0 g2 0 1m\nRa a b 100\nCb b 0 5f",
         "Cb b 0 5f\nRa a b 100\nG2 a 0 g2 0 1m",
+        // Split the same drive into gm (V(g2) - V(a)) + gm V(x), with
+        // V(x) = V(a). Now the a and b coefficients are 9 and -10 mS.
+        "G2 a 0 g2 a 1m\nG3 a 0 x 0 1m\nEbuf x 0 a 0 1\nRa a b 100\nCb b 0 5f",
+        "Cb b 0 5f\nRa a b 100\nEbuf x 0 a 0 1\nG3 a 0 x 0 1m\nG2 a 0 g2 a 1m",
     ] {
         oracle(
             &format!(

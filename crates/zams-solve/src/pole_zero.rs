@@ -478,8 +478,8 @@ impl Leading {
     }
 }
 
-fn largest(row: &Entries) -> Option<(usize, Entry)> {
-    row.iter()
+fn largest<'a>(row: impl IntoIterator<Item = (&'a usize, &'a Entry)>) -> Option<(usize, Entry)> {
+    row.into_iter()
         .max_by(|a, b| a.1.value.abs().total_cmp(&b.1.value.abs()))
         .map(|(&j, &v)| (j, v))
 }
@@ -556,7 +556,12 @@ struct Deflation {
 // each constant constraint into both matrices, removing one infinite mode.
 // Repeat because substitution may expose further constraints (notably for
 // strictly proper transfers with several zeros at infinity).
-fn deflate(rows: &mut [Row], index: &mut Deflation, kind: Pencil) -> Result<Leading> {
+fn deflate(
+    rows: &mut [Row],
+    index: &mut Deflation,
+    kind: Pencil,
+    pivot_fraction: f64,
+) -> Result<Leading> {
     let Deflation {
         order,
         columns,
@@ -578,19 +583,16 @@ fn deflate(rows: &mut [Row], index: &mut Deflation, kind: Pencil) -> Result<Lead
     loop {
         while let Some(i) = order.iter().position(|&id| rows[id].c.is_empty()) {
             let mut constraint = std::mem::take(&mut rows[order.remove(i)].g);
-            // On equal pivots eliminate a variable absent from C first.
+            // Prefer a variable absent from C among sufficiently large pivots.
             // Substituting for a storage node can mix a tiny wire capacitor
-            // into a much larger stamp and lose fast modes to cancellation.
-            let stored = |j: &usize| candidates[*j].iter().any(|&id| rows[id].c.contains_key(j));
-            let (&j, &pivot) = constraint
-                .iter()
-                .max_by(|a, b| {
-                    a.1.value
-                        .abs()
-                        .total_cmp(&b.1.value.abs())
-                        .then_with(|| stored(b.0).cmp(&stored(a.0)))
-                })
-                .ok_or_else(singular)?;
+            // into a much larger stamp and lose a fast transmission zero.
+            let best = largest(&constraint).ok_or_else(singular)?;
+            let minimum = pivot_fraction * best.1.value.abs();
+            let algebraic = constraint.iter().filter(|&(&j, v)| {
+                v.value.abs() >= minimum
+                    && !candidates[j].iter().any(|&id| rows[id].c.contains_key(&j))
+            });
+            let (j, pivot) = largest(algebraic).unwrap_or(best);
             let pos = position(columns, j)?;
             columns.remove(pos);
             lead.multiply(if (i + pos) % 2 == 0 {
@@ -684,7 +686,8 @@ fn retain_diagonal_blocks(rows: &mut [Row], kind: Pencil) -> Result<()> {
 fn spectrum(mut rows: Vec<Row>, workers: usize, kind: Pencil) -> Result<(Vec<Z>, Leading)> {
     // With at most one storage row the determinant is at most linear.
     // No modes can mix, so preserve the original pivot and gain rounding.
-    if rows.iter().filter(|row| !row.c.is_empty()).nth(1).is_some() {
+    let multiple = rows.iter().filter(|row| !row.c.is_empty()).nth(1).is_some();
+    if multiple {
         retain_diagonal_blocks(&mut rows, kind)?;
     }
     // Keep row IDs fixed across pivots. Index the union of G and C, adding
@@ -702,7 +705,14 @@ fn spectrum(mut rows: Vec<Row>, workers: usize, kind: Pencil) -> Result<(Vec<Z>,
         slot: vec![0; rows.len()],
         candidates,
     };
-    let lead = deflate(&mut rows, &mut index, kind)?;
+    // For transmission zeros allow a factor of two in the normalized
+    // constraint. Elsewhere prefer algebraic variables only on exact ties.
+    let pivot_fraction = if multiple && matches!(kind, Pencil::Bordered) {
+        0.5
+    } else {
+        1.
+    };
+    let lead = deflate(&mut rows, &mut index, kind, pivot_fraction)?;
     let order = index.order.len();
     // Even with C = 0, eliminate the constraints first to detect singular
     // systems and retain the constant determinant for the transfer gain.
@@ -728,7 +738,7 @@ fn spectrum(mut rows: Vec<Row>, workers: usize, kind: Pencil) -> Result<(Vec<Z>,
         let row = &mut rows[id];
         std::mem::swap(&mut row.g, &mut row.c);
     }
-    let reverse = deflate(&mut rows, &mut index, kind)?;
+    let reverse = deflate(&mut rows, &mut index, kind, 1.)?;
     drop(index.candidates);
     let (active, columns, mut slot) = (index.order, index.columns, index.slot);
     let n = active.len();
