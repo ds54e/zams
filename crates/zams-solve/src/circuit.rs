@@ -1987,6 +1987,7 @@ impl CircuitBuilder {
         }
         for (index, term, start) in std::mem::take(&mut self.stiff_links) {
             let (p, n, r) = self.resistors[index];
+            let nonlinear = terminals.contains(&p) || terminals.contains(&n);
             let promote = match &weak {
                 Some(links) => self.probe_stiff_links || links[term],
                 None if (r <= Self::NONLINEAR_SERIES_LIMIT
@@ -1994,15 +1995,15 @@ impl CircuitBuilder {
                         && !rails.is_empty()
                         && !rails.contains(&p)
                         && !rails.contains(&n))
-                    && (terminals.contains(&p) || terminals.contains(&n))
+                    && nonlinear
                     && injected.get(&p) != Some(&1)
                     && injected.get(&n) != Some(&1) =>
                 {
                     true
                 }
-                None if r <= 1e-6 || self.series_branch_mode != SeriesBranchMode::Standard => {
-                    self.probe_stiff_links || terminals.contains(&p) || terminals.contains(&n)
-                }
+                // Probing passive wires must leave ordinary RC grids nodal for AMG.
+                None if r <= 1e-6 => self.probe_stiff_links || nonlinear,
+                None if self.series_branch_mode == SeriesBranchMode::Dc => nonlinear,
                 None => {
                     floating.contains(&p)
                         || floating.contains(&n)
@@ -21734,11 +21735,14 @@ mod limited_nr_tests {
     #[test]
     fn dc_series_links_preserve_nonlinear_terminal_currents() -> Result<()> {
         for r in [1e-3, 0.1] {
-            let run = |threads| -> Result<_> {
+            let run = |threads, probe: bool| -> Result<_> {
                 let mut b = CircuitBuilder {
                     series_branch_mode: SeriesBranchMode::Dc,
                     ..Default::default()
                 };
+                if probe {
+                    b.probe_stiff_links();
+                }
                 let [src, p, n, load] = ["src", "p", "n", "load"].map(|s| b.node(s));
                 b.voltage(src, GROUND, Source::Dc(1.));
                 b.spice_resistor(p, src, r);
@@ -21757,7 +21761,10 @@ mod limited_nr_tests {
                 assert!((x[reverse.0] - 1e-14).abs() < 1e-20);
                 Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
             };
-            assert_eq!(run(1)?, run(4)?);
+            let expected = run(1, false)?;
+            assert_eq!(expected, run(4, false)?);
+            assert_eq!(expected, run(1, true)?);
+            assert_eq!(expected, run(4, true)?);
         }
         Ok(())
     }
