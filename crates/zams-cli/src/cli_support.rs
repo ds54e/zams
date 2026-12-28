@@ -628,6 +628,8 @@ mod scratch {
             .filter(|root| parent.ends_with("stage") && scratch_name(root))
         {
             let dir = root.symlink_metadata()?;
+            // Each sibling needs a fresh open file description. Unlocking a
+            // duplicate in release() would also release the sibling's flock.
             match open_marker(&marker(root, &dir), dir.uid()) {
                 Ok(file) => {
                     file.try_lock_shared()?;
@@ -713,6 +715,41 @@ mod scratch {
         assert_eq!(fs::read(&raw)?, b"partial");
         interrupt(&sim)?;
         reap(&root.0, uid)?;
+        assert_eq!(fs::read_dir(&root.0)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn scratch_release_preserves_sibling_parent_lock() -> Result<()> {
+        let root = Scratch::new()?;
+        let parent = Scratch::in_dir(&root.0)?;
+        let stage = parent.0.clone();
+        let first = Scratch::in_dir(&stage)?;
+        let first_dir = first.0.parent().unwrap().to_owned();
+        let second = Scratch::in_dir(&stage)?;
+        let raw = second.0.join("plots.raw");
+        fs::write(&raw, b"partial")?;
+
+        // The parent's own lock would mask a lost sibling lock.
+        drop(parent);
+        drop(first);
+        assert!(!first_dir.try_exists()?);
+        let dir = stage.parent().unwrap();
+        let meta = dir.metadata()?;
+        let probe = open_marker(&marker(dir, &meta), meta.uid())?;
+        assert!(matches!(
+            probe.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        reap(&root.0, meta.uid())?;
+        reap(&stage, meta.uid())?;
+        assert_eq!(fs::read(&raw)?, b"partial");
+
+        drop(second);
+        assert_eq!(fs::read_dir(&stage)?.count(), 0);
+        probe.try_lock()?;
+        probe.unlock()?;
+        reap(&root.0, meta.uid())?;
         assert_eq!(fs::read_dir(&root.0)?.count(), 0);
         Ok(())
     }
