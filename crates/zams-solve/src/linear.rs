@@ -2862,6 +2862,8 @@ impl PlanSlot {
 /// Reusable sparse factorization for row-assembled Newton matrices. Analyze
 /// once per structure, factor on the first iteration of each stage, and
 /// refactor on later iterations. Matrix slots may cross through numeric zero.
+/// After a rejected load, call [`Self::factor`] with the analyzed pattern
+/// before solving again.
 pub struct SparseFactor {
     backend: HelixLu,
     workers: usize,
@@ -3216,6 +3218,8 @@ impl SparseFactor {
     fn load(&mut self, a: &Matrix) -> Result<()> {
         self.invalidate_warnings();
         if !self.map.plan.gather(a, &mut self.values, self.workers) {
+            // A rejected gather may have overwritten part of the cached stamp.
+            self.backend.invalidate_numeric();
             return Err(error("sparse matrix structure changed"));
         }
         Ok(())
@@ -3713,50 +3717,16 @@ impl SparseFactor {
         self.backend.pack(values)
     }
 
-    fn solve_rows(&mut self, a: &Matrix, b: &[f64], x: &mut [f64]) -> Result<()> {
-        // With a large dense root, subtree solves must remap the long
-        // serial tail. Run the pivot-order sweep alongside the independent
-        // reference check instead. Keep the full budget for numeric updates.
-        let split = self.row_warnings.is_none()
-            && self.workers > 1
-            && self.stats().nnz_off_block == 0
-            && self
-                .shape()
-                .is_some_and(|s| s.root_width >= 256 && s.root_flops_pct >= 25.);
-        if split {
-            self.backend.set_workers(1);
-        }
-        let backend = &self.backend;
-        let check = |diagonal: &mut [f64], queue: &mut [f64]| {
-            let rank = backend.rank_warning(a.dim());
+    fn solve_rows(&mut self, a: &Matrix, b: &[f64], x: &mut [f64]) {
+        // Borrow the solution as the component queue before loading b.
+        self.row_warnings.get_or_insert_with(|| {
+            let rank = self.backend.rank_warning(a.dim());
             let weak =
-                !rank && weak_reference_warning(|i| a.row(i).iter().copied(), diagonal, queue);
+                !rank && weak_reference_warning(|i| a.row(i).iter().copied(), &mut self.work, x);
             (rank, weak)
-        };
-        if !split {
-            // Borrow the solution as the component queue before loading b.
-            self.row_warnings
-                .get_or_insert_with(|| check(&mut self.work, x));
-            backend.solve_activity(b, x, &mut self.work, &mut self.reach);
-            return Ok(());
-        }
-        // Refinement only starts after the check and both sweeps finish.
-        let Refinement {
-            residual,
-            candidate,
-        } = &mut self.refinement;
-        residual.resize(b.len(), 0.);
-        candidate.resize(b.len(), 0.);
-        let jobs: [&mut (dyn FnMut() + Send); 2] = [
-            &mut || backend.solve_activity(b, x, &mut self.work, &mut self.reach),
-            &mut || self.row_warnings = Some(check(residual, candidate)),
-        ];
-        let result = parallel_jobs(jobs.into_iter(), 2, |job| {
-            job();
-            Ok(())
         });
-        self.backend.set_workers(self.workers);
-        result
+        self.backend
+            .solve_activity(b, x, &mut self.work, &mut self.reach);
     }
 
     pub fn solve(&self, rhs: &mut [f64], work: &mut [f64]) {
@@ -5220,7 +5190,7 @@ impl Factorization {
         match &mut self.factors {
             Factors::Direct(Lu::Sparse(f)) => {
                 x.resize(b.len(), 0.);
-                f.solve_rows(a, b, &mut x)?;
+                f.solve_rows(a, b, &mut x);
                 Ok(x)
             }
             Factors::Direct(Lu::Dense(f)) => Ok(f.solve_into(b, x)),

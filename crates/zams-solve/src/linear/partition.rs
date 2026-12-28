@@ -462,6 +462,7 @@ mod tests {
         }
         assert!(SparseFactor::analyze_limited(&a, 1, 40).is_err());
         let _warm = SparseFactor::analyze(&a)?;
+        assert!(SparseFactor::analyze_limited(&a, 1, 40).is_err());
         assert!(SparseFactor::analyze_limited(&a, 4, 40).is_err());
         Ok(())
     }
