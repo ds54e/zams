@@ -142,12 +142,13 @@ fn max_abs(values: impl Iterator<Item = f64>) -> f64 {
 // Accepted (time, state) history retained for the drift estimates.
 struct History {
     trap_steps: usize,
+    keep: usize,
     points: Vec<(f64, Vec<f64>)>,
 }
 
 impl History {
     fn push(&mut self, t: f64, x: &[f64]) {
-        if self.points.len() == 3 {
+        if self.points.len() == self.keep {
             self.points.remove(0);
         }
         self.points.push((t, x.to_vec()));
@@ -190,6 +191,66 @@ fn max_kcl_flow(sim: &Simulator, branches: &BTreeSet<usize>, h: f64) -> Result<f
     ))
 }
 
+fn roundoff(peak: f64) -> f64 {
+    if peak.is_finite() {
+        64. * f64::EPSILON * peak
+    } else {
+        0.
+    }
+}
+
+// Delayed wave averages combine timestamps resolved to O(eps * t)
+// over a step h. This can leave O(eps * t/h) relative noise on a
+// constant wave. Use the solver's arrival-time resolution and the
+// longer step so a single short landing cannot inflate the allowance.
+fn delay_roundoff(
+    sim: &Simulator,
+    branches: &BTreeSet<usize>,
+    points: &[(f64, Vec<f64>)],
+    dc: Option<&[f64]>,
+    residual: &[f64],
+    window: f64,
+) -> Result<bool> {
+    let (Some(bias), [(tp, p), (_, q), (t0, a), (t1, b), (t2, c)]) = (dc, points) else {
+        return Ok(false);
+    };
+    let relative = 8. * f64::EPSILON * t2 / (t1 - t0).max(t2 - t1);
+    for (i, &x) in bias.iter().enumerate() {
+        // Comparing like phases cancels alternating error. Alternating
+        // growth within the noise bound below can still look like roundoff.
+        if (a[i] - p[i]).abs() > roundoff(x.abs()) {
+            return Ok(false);
+        }
+        let tol = if branches.contains(&i) {
+            DI_RECAPTURE_TOL
+        } else {
+            DV_RECAPTURE_TOL
+        };
+        // The prior span must resolve one tolerance of drift per print
+        // interval, even when both steps were forced landings.
+        if roundoff(x.abs()) * (window / (t0 - tp)).max(1.) > tol {
+            return Ok(false);
+        }
+        // Even opposite errors must fit within one recapture tolerance.
+        let bound = (relative * x.abs()).min(0.5 * tol);
+        if ![p[i], q[i], a[i], b[i], c[i]]
+            .iter()
+            .all(|v| (v - x).abs() <= bound)
+        {
+            return Ok(false);
+        }
+    }
+    // A resistive ramp can track its instantaneous DC solution exactly.
+    // Hold the state fixed and check for changing drives on both intervals.
+    for &t in [t0, t1] {
+        let (r, _) = sim.circuit.frozen_dc_recapture(t, &sim.x, &Backend::Auto)?;
+        if r != residual {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn settlement(
     sim: &Simulator,
     branches: &BTreeSet<usize>,
@@ -199,27 +260,20 @@ fn settlement(
     let (residual, dc) = sim
         .circuit
         .frozen_dc_recapture(sim.time, &sim.x, &Backend::Auto)?;
-    let equilibrium_distance = max_abs(residual.into_iter());
+    let equilibrium_distance = max_abs(residual.iter().copied());
     let points = history.points.as_slice();
     let h1 = match points {
         [.., (t1, _), (t2, _)] => t2 - t1,
         _ => window, // No accepted step yet at t = 0.
     };
     let (max_v, max_i) = class_maxima(branches, sim.x.iter().copied());
-    let roundoff = |peak: f64| {
-        if peak.is_finite() {
-            64. * f64::EPSILON * peak
-        } else {
-            0.
-        }
-    };
     let current_floor = roundoff(max_i.max(max_kcl_flow(sim, branches, h1)?));
     // With constant charge, the trapezoidal rule permits equal and
     // opposite displacement currents at successive endpoints. Certify the
     // alternating component per branch, against the independently solved
     // DC value on *both* intervals. Retain all voltage and residual checks.
     let mut ringing = BTreeSet::new();
-    if let (Some(bias), [(t0, a), (t1, b), (_, c)]) = (&dc, points) {
+    if let (Some(bias), [.., (t0, a), (t1, b), (_, c)]) = (&dc, points) {
         if history.trap_steps >= 2 {
             let floor = current_floor * (h1.min(t1 - t0) / window).min(1.);
             for &i in branches {
@@ -248,19 +302,22 @@ fn settlement(
             ),
         )
     };
-    let (mut dv, mut di) = match dc {
-        Some(dc) => split(&dc, &sim.x),
+    let (mut dv, mut di) = match &dc {
+        Some(dc) => split(dc, &sim.x),
         None => (f64::INFINITY, f64::INFINITY),
     };
     let mut g2_growth = 0.;
     if let [earlier @ .., (t1, x1), (t2, x2)] = points {
         let (sv, si) = split(x2, x1);
+        // Keep the DC and raw step differences. Unresolved history noise
+        // supplies neither a slope to extrapolate nor a rate ratio.
+        let noise = delay_roundoff(sim, branches, points, dc.as_deref(), &residual, window)?;
         // Project both rates over at least one print interval. A forced
         // landing can be arbitrarily shorter than the normal step.
-        let scale = (window / h1).max(1.);
+        let scale = if noise { 1. } else { (window / h1).max(1.) };
         dv = max_abs([dv, sv * scale].into_iter());
         di = max_abs([di, si * scale].into_iter());
-        if let [(t0, x0)] = earlier {
+        if let Some((t0, x0)) = earlier.last().filter(|_| !noise) {
             let (pv, pi) = split(x1, x0);
             let h0 = t1 - t0;
             // Estimate h * Re(s) from consecutive drift rates.
@@ -423,9 +480,17 @@ impl<'a> SnapshotPass<'a> {
         }
         let mut sim = crate::sim::start_transient(&self.deck, circuit, config, &resistances)?;
         let jumps = crate::sim::prepare_transient(&mut sim, &self.deck, &resistances)?;
+        // Delay histories need two extra intervals to check the trend
+        // before the forced landing. Other gates use the last three points.
+        let keep = if sim.circuit.has_delay_history() {
+            5
+        } else {
+            3
+        };
         let mut history = History {
             trap_steps: 0,
-            points: Vec::with_capacity(3),
+            keep,
+            points: Vec::with_capacity(keep),
         };
         history.push(sim.time, &sim.x);
         for &t in &self.times {

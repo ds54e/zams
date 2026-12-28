@@ -400,6 +400,188 @@ C1 in 0 1p
     }
 }
 
+const DIODE: &str = "D1 b 0 dm\n.model dm d is=1e-14 cjo=0.2p";
+const STEP: &str = "PWL(0 0 0.5n 0 0.6n 1)";
+const TIMES: &str = "20n,50n,100n,200n,390n";
+
+fn delayed_channel(reverse: f64) -> Bench {
+    use std::fmt::Write as _;
+    use zams_solve::Complex64;
+
+    let b = Bench::new();
+    let mut data = String::from("# Hz S RI R 50\n");
+    for k in 0..=1000 {
+        let hz = f64::from(k) * 2e7;
+        let w = std::f64::consts::TAU * hz;
+        let (im, re) = (-w * 0.31e-9).sin_cos();
+        let h = Complex64::new(re, im) / Complex64::new(1., w * 25e-12);
+        writeln!(
+            data,
+            "{hz} 0 0 {} {} {} {} 0 0",
+            h.re,
+            h.im,
+            reverse * h.re,
+            reverse * h.im
+        )
+        .unwrap();
+    }
+    b.put("ch.s2p", &data);
+    b
+}
+
+fn receiver(print: &str, load: &str) -> String {
+    format!(
+        "Channel and receiver
+V1 in 0 {STEP} AC 1
+R1 in a 40
+Y1 a 0 b 0 nport file=\"ch.s2p\"
+R2 b 0 100
+C2 b 0 1p
+{load}
+.ac dec 1 1e9 1e9
+.tran {print} 400n
+.end
+"
+    )
+}
+
+#[test]
+fn actimes_delayed_touchstone_matches_final_bias() {
+    let b = delayed_channel(1.);
+    for (print, load) in [
+        ("20p", DIODE),
+        ("20p", &format!("{DIODE}\n.options reltol=1e-6")),
+        ("1n", DIODE),
+        ("10n", ""),
+    ] {
+        let deck = receiver(print, load);
+        b.put("d.sp", &deck);
+        b.put("dc.sp", &deck.replace(STEP, "DC 1"));
+        let ac = b.run(&["ac", "dc.sp", "--probe", "v(b)"], 0);
+        let row = str::from_utf8(&ac.stdout).unwrap().lines().nth(1).unwrap();
+        let reference: f64 = row.split(',').nth(3).unwrap().parse().unwrap();
+        if !load.is_empty() {
+            assert_eq!(format!("{reference:.7}"), "0.2271832");
+        }
+        let run = |times, threads| {
+            let args = [
+                "sim",
+                "d.sp",
+                "--probe",
+                "v(b)",
+                "--actimes",
+                times,
+                "--threads",
+                threads,
+            ];
+            let text = String::from_utf8(b.run(&args, 0).stdout).unwrap();
+            let count = times.split(',').count();
+            assert_eq!(text.matches("reason_code=PASS").count(), count, "{text}");
+            let rows = text.lines().filter_map(|s| s.strip_prefix("1e9,"));
+            assert_eq!(rows.clone().count(), count, "{text}");
+            for row in rows {
+                let gain: f64 = row.split_once(',').unwrap().0.parse().unwrap();
+                assert!((gain - reference).abs() < 1e-12, "{row} vs {reference}");
+            }
+            text
+        };
+        for time in TIMES.split(',') {
+            run(time, "1");
+        }
+        if print == "10n" {
+            // Projecting a one-ULP difference across this 1 fs landing
+            // would exceed 1 nV over the print interval.
+            run("20n,20.000001n", "1");
+        }
+        let full = run(TIMES, "1");
+        assert!(full.starts_with(&run("20n,50n", "1")));
+        assert_eq!(full, run(TIMES, "4"));
+        assert_eq!(full, run(TIMES, "8"));
+    }
+}
+
+#[test]
+fn actimes_filters_delayed_history_roundoff_before_projection() {
+    // Break exact reciprocity by one ULP to exercise the general delayed
+    // convolution even when the matched two-port takes a shorter path.
+    let b = delayed_channel(1f64.next_down());
+    for (print, load, gain) in [("20p", DIODE, "0.2271832"), ("10n", "", "0.7079893")] {
+        b.put("d.sp", &receiver(print, load));
+        let args = ["--probe", "v(b)", "--actimes", TIMES];
+        let doc = report(&b, &args, 0);
+        let snapshots = doc["summary"]["actimes"]["snapshots"].array();
+        assert_eq!(snapshots.len(), 5);
+        for s in snapshots {
+            assert_eq!(s["reason_code"].string(), "PASS");
+            assert_eq!(s["settlement"]["g2_growth"].number(), 0.);
+            let row = &s["ac"]["rows"].array()[0];
+            assert_eq!(row.at(0), 1e9);
+            assert_eq!(format!("{:.7}", row.at(1)), gain);
+        }
+    }
+}
+
+#[test]
+fn actimes_delayed_channel_still_rejects_real_motion() {
+    let b = delayed_channel(1.);
+    let reject = |print, load, time| {
+        b.put("d.sp", &receiver(print, load));
+        let args = [
+            "sim",
+            "d.sp",
+            "--probe",
+            "v(b)",
+            "--actimes",
+            time,
+            "--json",
+        ];
+        let out = b.run(&args, 5);
+        let doc = json::parse(str::from_utf8(&out.stdout).unwrap());
+        let snapshots = doc["summary"]["actimes"]["snapshots"].array();
+        let last = snapshots.last().unwrap();
+        assert_eq!(last["reason_code"].string(), "ACTIMES_UNSETTLED");
+        assert!(matches!(last["ac"], json::Json::Null));
+        doc
+    };
+    // A 0.8 pA change per print interval from rest trips only growth.
+    let onset = reject(
+        "20p",
+        "Vpin pin 0 0\nIpin 0 pin PWL(0 0.01 20n 0.01 21n 0.01000000004)",
+        "20n,20.0002n",
+    );
+    let snapshots = onset["summary"]["actimes"]["snapshots"].array();
+    assert_eq!(snapshots[0]["reason_code"].string(), "PASS");
+    let s = &snapshots[1]["settlement"];
+    assert!(s["dv"].number() < 1e-9 && s["di"].number() < 1e-12);
+    assert!(s["equilibrium_distance"].number() < 1e-6);
+
+    reject(
+        "10n",
+        "Vslow x 0 PWL(0 1 400n 1.00000008)",
+        "20n,20.000001n",
+    );
+    reject("20p", "Lring in ring 10n\nCring ring 0 1p", "20n");
+    reject(
+        "20p",
+        "Cgrow g 0 1p\nGgrow 0 g g 0 1m\nIg 0 g PWL(0 0 19n 0 19.1n 1u 19.2n 0)",
+        "20n",
+    );
+    // After the pulse, negative conductance amplifies a few pV
+    // around 1 V. Only the projected drift exceeds its limit.
+    let grow = "Vref ref 0 1\nCgrow g 0 1p\nGgrow 0 g g ref 30m\n\
+                Ig 0 g PWL(0 0 99.9n 0 100n 3f 100.1n 0)";
+    reject("10n", grow, "100.11n");
+    // Five landings 1 fs apart leave only 2 fs to measure the prior trend.
+    let clustered = reject(
+        "10n",
+        grow,
+        "100.11n,100.110001n,100.110002n,100.110003n,100.110004n",
+    );
+    let snapshots = clustered["summary"]["actimes"]["snapshots"].array();
+    assert_eq!(snapshots.len(), 5);
+    assert!(snapshots[4]["settlement"]["dv"].number() > 1e-9);
+}
+
 #[test]
 fn issue_1311_trap_displacement_current_is_distinct_from_real_drift() {
     let b = Bench::new();
