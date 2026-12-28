@@ -1168,25 +1168,53 @@ fn wave_driven_rc_can_be_downstream_but_must_decay() -> Result<()> {
 fn static_line_charge_with_negative_conductance_refuses_mos_orbit() -> Result<()> {
     // At DC the source contributes 10 mS to z, less than the 15 mS
     // negative conductance. Disconnecting the waves hides this growth.
+    check_line_pad_refusal(-0.3, "Gneg z 0 z 0 -15m")
+}
+
+#[test]
+fn passive_line_pad_at_mos_gate_is_undecidable() -> Result<()> {
+    // Removing Gneg leaves M1 off. Also restore its original gate bias
+    // so the same passive pad drives a varying transconductance.
+    check_line_pad_refusal(-0.3, "")?;
+    check_line_pad_refusal(0.6, "")
+}
+
+fn check_line_pad_refusal(bias: f64, shunt: &str) -> Result<()> {
+    use super::super::HbInputDiagnostic;
+
     let run = |threads| -> Result<_> {
-        let c = crate::parse_netlist(
-            "V1 s 0 SIN(-0.3 0.05 1meg)
+        let c = crate::parse_netlist(&format!(
+            "V1 s 0 SIN({bias} 0.05 1meg)
             Rs s a 100
             T1 a 0 z 0 z0=50 td=10n
             Cz z 0 1n
-            Gneg z 0 z 0 -15m
+            {shunt}
             Vdd vdd 0 1.5
             Rd vdd b 1k
             M1 b z 0 0 nm w=10u l=1u
             .model nm nmos(level=1 vto=0.4 kp=100u)
-            Cl b 0 10p",
-        )?;
+            Cl b 0 10p"
+        ))?;
         c.set_osdi_workers(threads);
-        let err = c.harmonic_balance(1e6, 9).unwrap_err().to_string();
+        let orbit = driven_regressions::stationary(&c, 9)?;
+        let dc: Vec<_> = orbit.harmonics[0].iter().map(|z| z.re).collect();
+        let (_, cap) = c.transient_jacobians(0., &dc)?;
+        // The whole-load proof excludes MOS devices. Cz can return a
+        // wave even with a passive termination, so stability stays unknown.
+        assert!(!dissipative_wave_load(&c, &cap, &wave_ports(&c)?, &orbit));
+        let err = c.harmonic_balance(1e6, 9).unwrap_err();
+        assert_eq!(
+            HbInputDiagnostic::from_error(&err),
+            Some(HbInputDiagnostic::StabilityUndecidable)
+        );
+        let err = err.to_string();
         assert!(err.contains("dynamic wave feedback"), "{err}");
-        Ok(err)
+        Ok((orbit, err))
     };
-    assert_eq!(run(1)?, run(4)?);
+    let (one, err) = run(1)?;
+    let (four, other) = run(4)?;
+    assert!(same_orbit(&one, &four));
+    assert_eq!(err, other);
     Ok(())
 }
 
@@ -1250,6 +1278,59 @@ fn reverse_level_one_junction_bounds_both_sides_of_the_leakage_join() -> Result<
     // 2.80 mS available. The left limit at -3 VT costs 3.23 mS.
     orbit.frequency_hz = 8e9;
     assert!(!dissipative_wave_load(&c, &cap, &ports, &orbit));
+    Ok(())
+}
+
+#[test]
+fn reverse_level_one_mixed_charge_uses_emission_scaled_voltage() -> Result<()> {
+    let run = |threads| -> Result<_> {
+        let c = crate::parse_netlist(
+            "V1 s 0 SIN(-0.25 0.01 1meg)
+            Rs s a 50
+            T1 a 0 b 0 z0=50 td=10n
+            Rb b 0 1k
+            D1 b 0 dm
+            .model dm d(level=1 n=1.7 is=1m cjo=10p vj=1 m=0.5 tt=1n)",
+        )?;
+        c.set_osdi_workers(threads);
+        let d = &c.core.diodes[0];
+        let vt = 1.7 * (crate::device::BOLTZMANN / 1.602176634e-19) * 300.15;
+        assert!(d.level_one);
+        assert_eq!(d.vt.to_bits(), vt.to_bits());
+        let charge = &c.core.devices[d.charge_device.unwrap()].0;
+        let join = -3. * vt;
+        // TT*G' jumps by 4/3 going left, then falls as |V|^-5.
+        // The depletion slope is continuous through the leakage join.
+        let right = 1e-9 * 1e-3 * (-3_f64).exp() / vt.powi(2);
+        for v in [join, join.next_down(), -4. * vt] {
+            let diffusion = if v == join {
+                right
+            } else {
+                (4. / 3.) * right * (join / v).powi(5)
+            };
+            let expected = 0.5 * 10e-12 / (1. - v).powf(1.5) + diffusion;
+            let actual = charge.ac_charge_curvature(v).unwrap();
+            assert!(
+                (actual / expected - 1.).abs() < 1e-14,
+                "{v}: {actual} vs {expected}"
+            );
+        }
+        let orbit = c.harmonic_balance(1e6, 9)?;
+        let b = d.p.0;
+        let swing: f64 = orbit.harmonics[1..].iter().map(|h| 2. * h[b].abs()).sum();
+        assert!(orbit.harmonics[0][b].re + swing < join);
+        // At this swing the two terms cost about 0.32 mS/GHz against
+        // 1.21 mS available. A second 4/3 factor would reject 3.5 GHz.
+        let ports = wave_ports(&c)?;
+        let (_, cap) = c.transient_jacobians(0., &c.initial())?;
+        let mut probe = orbit.clone();
+        probe.frequency_hz = 3.5e9;
+        assert!(dissipative_wave_load(&c, &cap, &ports, &probe));
+        probe.frequency_hz = 4e9;
+        assert!(!dissipative_wave_load(&c, &cap, &ports, &probe));
+        Ok(orbit)
+    };
+    assert!(same_orbit(&run(1)?, &run(4)?));
     Ok(())
 }
 

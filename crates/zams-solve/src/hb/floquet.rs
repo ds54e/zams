@@ -125,7 +125,8 @@ fn charge_step(
         }
     }
     // A fixed capacitor outside a reduced charge map can still launch a
-    // wave. Probe every nonzero C row not already solved for the map.
+    // wave. Keep the forward solve for each omitted nonzero C row.
+    // Transposing changes cancellation and can hide a nonzero or NaN launch.
     if !ports.is_empty() && !launches {
         launches = (0..c.dim()).any(|row| {
             c.row(row).iter().any(|&(_, v)| v != 0.) && !rows.contains(&row) && solve(row, rhs)

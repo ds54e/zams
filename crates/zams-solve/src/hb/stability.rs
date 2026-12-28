@@ -1918,10 +1918,10 @@ fn junction_damping(c: &Circuit, orbit: &HarmonicBalance, load: &mut Matrix) -> 
         let Some(mut curvature) = c.core.devices[index].0.ac_charge_curvature(dc + swing) else {
             return false;
         };
-        // Below -3 VT, level-one leakage gives G proportional to V^-4.
-        // G is continuous, but G' (and hence the TT contribution) peaks
-        // just below the join at 4/3 of its right limit. Both branches
-        // increase separately, so only a crossing needs this factor.
+        // For level one, d.vt = N kT/q. Below -3*d.vt the charge law
+        // already uses G' = -4 G/V, so TT*G' has a left limit 4/3 times
+        // its right limit. Each branch increases separately. On a crossing,
+        // scaling the continuous depletion slope too is conservative.
         let join = -3. * d.vt;
         if d.level_one && dc - swing < join && dc + swing >= join {
             curvature *= 4. / 3.;
@@ -3604,7 +3604,7 @@ mod driven_regressions {
 
     // Solve the original Fourier equations so the two independent stability
     // checks can inspect the orbit even when publication is refused.
-    fn stationary(c: &Circuit, k: usize) -> Result<HarmonicBalance> {
+    pub(super) fn stationary(c: &Circuit, k: usize) -> Result<HarmonicBalance> {
         let (system, seed) = c.driven_hb(F0, k, None)?;
         let (harmonics, _) = system.stationary_counted(seed)?;
         Ok(HarmonicBalance {

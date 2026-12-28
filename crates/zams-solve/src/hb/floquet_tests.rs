@@ -254,3 +254,46 @@ fn matching_pattern_reuses_numeric_storage_and_recovers_after_singularity() -> R
     assert_eq!(scratch.charge[0][0].re.to_bits(), (4.0_f64 / 3.).to_bits());
     Ok(())
 }
+
+#[test]
+fn second_omitted_storage_row_launches_despite_transpose_cancellation() -> Result<()> {
+    let ports = [WavePort {
+        input: Node(4),
+        launch: vec![(Node(4), 1.)],
+        group: 0,
+    }];
+    for gain in [1., f64::MAX] {
+        let mut g = Matrix::new(5);
+        for (i, diag) in [1., 1., 1. / 6., 5., 1.].into_iter().enumerate() {
+            g.add(i, i, diag);
+        }
+        g.add(0, 4, 1.); // Wave drives the retained row.
+        g.add(3, 2, gain);
+        g.add(4, 2, 0.2 * gain);
+        g.add(4, 3, 1.);
+        let mut c = Matrix::new(5);
+        c.add(0, 0, 1.);
+        c.add(1, 1, 1.); // First omitted storage row has no return path.
+        let mut pencil = (g, c);
+        let mut step = StepScratch::new(5, 1, 1);
+        step.driven(&pencil, &[0], &ports, 0., 1.)?;
+        pencil.1.add(2, 2, 1.);
+        let err = step.driven(&pencil, &[0], &ports, 0., 1.).unwrap_err();
+        assert!(err.to_string().contains("dynamic wave feedback"), "{err}");
+
+        // The transpose cancels 0.2*gain exactly. The forward solve gives
+        // 6/5 - 0.2*6 or infinity - infinity. Both must count as launches.
+        let lu = step.pencil.last().unwrap();
+        let mut adjoint = [0., 0., 0., 0., 1.];
+        lu.solve_transpose(&mut adjoint, &mut [0.; 5]);
+        assert_eq!(adjoint[2], 0.);
+        let mut forward = [0., 0., 1., 0., 0.];
+        lu.solve(&mut forward, &mut [0.; 5]);
+        if gain == 1. {
+            assert_eq!(forward[4], -f64::EPSILON);
+        } else {
+            assert!(forward[4].is_nan());
+        }
+    }
+    Ok(())
+}
