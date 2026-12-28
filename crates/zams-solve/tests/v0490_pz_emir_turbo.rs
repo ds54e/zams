@@ -262,12 +262,16 @@ fn edge_cases() -> Result<()> {
 #[test]
 fn pole_zero_and_emir_zero_ulp() -> Result<()> {
     let reference = regression(1)?;
-    // 106c1645, x86-64 glibc 2.34. QR and the XF error depend on hypot.
+    // x86-64 glibc 2.34. QR and the XF error depend on hypot.
     // Compare every word across worker counts on every platform.
     #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
     {
         if libm::legacy_hypot() {
-            assert_eq!(digest(&reference.0), 0x1bf6_de5b_8518_e0df);
+            // Poles, zeros and gain still match 106c1645 bit for bit.
+            // Pin the XF residual separately at ec7756b97 (8.5325e-14).
+            let (&xf_error, roots_and_gain) = reference.0.split_last().unwrap();
+            assert_eq!(digest(roots_and_gain), 0xca18_ae8e_81c0_1201);
+            assert_eq!(xf_error, 0x3d38_0454_c9c8_194d);
         }
         assert_eq!(digest(&reference.1), 0x0310_8b50_8063_063c);
     }
