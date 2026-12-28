@@ -40,7 +40,7 @@ static uint32_t stamp(void *h, void *inst, void *model, OsdiSimInfo *s) {
     branch(i->q, i->c, 0, 1, -1.4e-12*root, 1e-12/root);
     if (m->scale == 2) i->c[0] += 1e-9;
     if (m->scale == 3) i->f[0] = NAN;
-#elif defined(VOLTAGE)
+#elif defined(VOLTAGE) || defined(COMPARATOR)
     // V(p) <+ scale*tanh(10*V(n)), with branch current in slot 2.
     branch(i->f, i->g, 0, 1, -i->op, -m->scale/m->r);
     double y = tanh(10.*v[1]);
@@ -98,7 +98,11 @@ MOCK_INIT(descriptor_init) {
 #ifdef HV
     d.name = "hisimhv_va";
     params[1].name[0] = "vds_max";
-#elif defined(VOLTAGE)
+#elif defined(VOLTAGE) || defined(COMPARATOR)
+#ifdef COMPARATOR
+    // A charge-free voltage contribution has no reactive residual slots.
+    for (int k=0; k<N; ++k) nodes[k].react_residual_off = X;
+#endif
     nodes[2].is_flow = true;
     nodes[2].units = "A";
     nodes[2].residual_units = "V";
@@ -147,6 +151,171 @@ MOCK_INIT(descriptor_init) {
 fn add_reactive(b: &mut CircuitBuilder, p: Node, scale: f64) -> Result<()> {
     let card = [("scale".into(), scale)];
     b.add_osdi_instance("reactive", &card, &[], &[], &[p, GROUND], 27.)
+}
+
+fn check_coupled_transient(
+    c: Circuit,
+    max_step: f64,
+    stops: &[f64],
+    check: impl Fn(&crate::Simulator),
+) -> Result<()> {
+    use crate::{Config, Method, Simulator};
+    assert!(c.traits().osdi && !c.traits().nl_charge);
+    assert!(c.has_storage() && c.projects_floating_kcl());
+    for method in [Method::TrBdf2, Method::SpiceTrap] {
+        let start = |osdi_workers| {
+            let config = Config {
+                method,
+                initial_step: max_step * 0.01,
+                max_step,
+                osdi_workers,
+                ..Default::default()
+            };
+            Simulator::new(c.worker_clone()?, config, vec![], true)
+        };
+        let mut serial = start(1)?;
+        let mut parallel = start(4)?;
+        for &stop in stops {
+            while serial.time < stop {
+                serial.step(stop)?;
+                parallel.step(stop)?;
+                assert_eq!(serial.time.to_bits(), parallel.time.to_bits());
+                for (a, b) in serial.x.iter().zip(parallel.x.iter()) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "{method:?} at {}", serial.time);
+                }
+                check(&serial);
+            }
+        }
+        assert_eq!(serial.stats.rejection_reasons.newton, 0);
+        assert_eq!(parallel.stats.rejection_reasons.newton, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn charge_free_osdi_coupling_capacitor_dc_bias() -> Result<()> {
+    // The mock is a constant resistor until t = 1 s.
+    let mut b = CircuitBuilder::with_mock_model("time_resistor")?;
+    let [input, a, out] = ["in", "a", "b"].map(|name| b.node(name));
+    b.voltage(input, GROUND, Source::Dc(1.));
+    b.resistor(input, a, 1e3);
+    b.capacitor(a, out, 100e-12);
+    b.resistor(out, GROUND, 100e3);
+    b.add_osdi_instance(
+        "resistor",
+        &[("r".into(), 10e3)],
+        &[],
+        &[],
+        &[a, GROUND],
+        27.,
+    )?;
+    check_coupled_transient(b.build()?, 100e-9, &[10e-6, 20e-6], |sim| {
+        assert!((sim.voltage(a) - 10. / 11.).abs() < 1e-10);
+        assert!(sim.voltage(out).abs() < 1e-10);
+    })
+}
+
+#[test]
+fn charge_free_osdi_preserves_weak_returns_below_one_plate_ulp() -> Result<()> {
+    let mut b = CircuitBuilder::with_mock_model("time_resistor")?;
+    let [p, n, spare] = ["p", "n", "spare"].map(|name| b.node(name));
+    b.add_osdi_instance("resistor", &[], &[], &[], &[spare, GROUND], 27.)?;
+    b.capacitor(p, n, 1.);
+    b.resistor(p, GROUND, 1e6);
+    b.resistor(n, GROUND, 1e6);
+    b.current(GROUND, p, Source::Dc(2e-6));
+    let c = b.build()?;
+    // The summed KCL fixes the common voltage at 1 V. Moving 1 uA
+    // across 1 F for 1 ps changes the difference by just 1e-18 V.
+    let (y, _) = c.stage(1e-12, &c.initial(), 1e12, &[], &Backend::Sparse)?;
+    for pin in [p, n] {
+        assert!((y[pin.0] - 1.).abs() < 1e-12);
+    }
+    Ok(())
+}
+
+#[test]
+fn charge_free_osdi_checks_summed_kcl_and_keeps_physical_samples() -> Result<()> {
+    let mut b = CircuitBuilder::with_mock_model("time_resistor")?;
+    let [p, n, pin] = ["p", "n", "pin"].map(|name| b.node(name));
+    b.capacitor(p, n, 1.);
+    let branch = b.voltage(p, pin, Source::Dc(1.));
+    b.add_osdi_instance("resistor", &[], &[], &[], &[n, GROUND], 27.)?;
+    let c = b.build()?;
+    let mut y = c.initial();
+    y[p.0] = 2.;
+    y[n.0] = 1.;
+    y[pin.0] = 1.;
+    y[branch.0] = -2e-3;
+    let mut w = c.workspace.lock().unwrap();
+    w.native
+        .as_mut()
+        .unwrap()
+        .eval(0., &y, EvalMode::SAMPLE, c.core.gmin, false)?;
+    // The summed row sees -1 mA from the plates and 2 mA from the
+    // algebraic source terminal. C/h must not mask a 10 uA error there.
+    let mut hist = vec![0.; y.len()];
+    hist[n.0] = -1e12 + 1e-3;
+    hist[pin.0] = 2e-3;
+    for error in [0., 1e-5] {
+        hist[p.0] = -1e-3 + error;
+        let mut checked = None;
+        let balanced = c.native_balanced(
+            0.,
+            &y,
+            Equation::Transient(1e12, &hist),
+            &mut w,
+            &mut checked,
+            JumpSolve::Strict,
+        )?;
+        assert_eq!(balanced, error == 0.);
+        if balanced {
+            let sample = checked.unwrap();
+            assert_eq!(sample.flow[p.0], -2e-3);
+            assert_eq!(sample.builtin_charge[p.0], 1.);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn charge_free_osdi_ac_coupled_comparator() -> Result<()> {
+    use crate::AnalyticWaveform;
+    let mut b = reactive_fixture("-DCOMPARATOR")?;
+    let [vdd, input, a, rx, sense, out] =
+        ["vdd", "in", "a", "b", "sense", "out"].map(|name| b.node(name));
+    b.voltage(vdd, GROUND, Source::Dc(1.8));
+    let sine = AnalyticWaveform::parse("sin", &[0., 0.2, 1e6], 5e-9, 10e-6)?;
+    b.voltage(input, GROUND, Source::Analytic(sine));
+    b.resistor(input, a, 50.);
+    b.capacitor(a, rx, 100e-12);
+    b.resistor(vdd, rx, 100e3);
+    b.resistor(rx, GROUND, 100e3);
+    b.voltage(rx, sense, Source::Dc(0.9));
+    b.add_osdi_instance("reactive", &[], &[], &[], &[out, sense], 27.)?;
+
+    // The divider is a 0.9 V source behind 50 kOhm. The series RC current
+    // starts at zero, so the high-pass response includes a decaying term.
+    let tau = (50. + 50e3) * 100e-12;
+    let omega = std::f64::consts::TAU * 1e6;
+    let w = omega * tau;
+    check_coupled_transient(b.build()?, 5e-9, &[10e-6], |sim| {
+        let t = sim.time;
+        let (sin, cos) = (omega * t).sin_cos();
+        let current = 0.2 * w * (w * sin + cos - (-t / tau).exp()) / ((1. + w * w) * (50. + 50e3));
+        let signal = 50e3 * current;
+        for (node, expected, tol) in [
+            (a, 0.2 * sin - 50. * current, 5e-9),
+            (rx, 0.9 + signal, 5e-6),
+            (out, (10. * signal).tanh(), 5e-5),
+        ] {
+            let actual = sim.voltage(node);
+            assert!(
+                (actual - expected).abs() < tol,
+                "{node:?} at {t}: {actual} vs {expected}"
+            );
+        }
+    })
 }
 
 #[test]

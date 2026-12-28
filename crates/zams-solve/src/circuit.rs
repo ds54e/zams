@@ -10074,6 +10074,7 @@ enum FlowRequest<'a> {
     Defect(&'a [bool], &'a mut [f64]),
     Prepared(&'a [PreparedDevice], &'a mut [f64], usize),
     QpAc(&'a [f64], &'a mut [f64]),
+    Floating(&'a Projection, &'a [f64], &'a mut Vec<f64>),
     Jump(&'a [f64]),
 }
 
@@ -10134,7 +10135,8 @@ struct NewtonScratch {
     force_dc_pivoting: bool,
     // Accepted seed or pre-chord state, current iterate and next correction.
     iterates: [Vec<f64>; 3],
-    // Native DC line search retains F(x), jump checks retain row tolerances.
+    // Native DC line search retains F(x), transient checks retain projected
+    // KCL and jump checks retain row tolerances.
     native_rows: Vec<f64>,
     flow: FlowScratch,
     charge: Vec<f64>,
@@ -10485,6 +10487,16 @@ impl Projection {
         for &(d, s) in &self.moves {
             target[d].1 += g[s].1;
         }
+    }
+    fn project_kcl(&self, groups: &[Vec<usize>], rhs: &mut [f64], tails: &mut InjectionTails) {
+        // Fold external injections before rounding either KCL.
+        for &(pin, d) in &self.terminals {
+            let value = rhs[pin];
+            let tail = tails.0[pin];
+            tails.add(rhs, Node(d), value);
+            tails.add(rhs, Node(d), tail);
+        }
+        tails.project(rhs, groups);
     }
     fn stamp(&mut self, g: &[(usize, f64)], rhs: &mut [f64], q: &[f64]) {
         self.stamp_matrix(g, 1.);
@@ -12391,15 +12403,11 @@ impl Workspace {
                     }
                 };
                 if let Some(floating) = self.floating.as_mut().filter(|_| c != 0.) {
-                    // Fold external injections before rounding either KCL.
-                    for &(pin, d) in &floating.terminals {
-                        let value = self.rhs[pin];
-                        let tail = self.injection_tails.0[pin];
-                        self.injection_tails.add(&mut self.rhs, Node(d), value);
-                        self.injection_tails.add(&mut self.rhs, Node(d), tail);
-                    }
-                    self.injection_tails
-                        .project(&mut self.rhs, &circuit.core.groups);
+                    floating.project_kcl(
+                        &circuit.core.groups,
+                        &mut self.rhs,
+                        &mut self.injection_tails,
+                    );
                     if project_delta {
                         for (i, b) in self.rhs.iter_mut().enumerate() {
                             for &(j, g) in floating.matrix.row(i) {
@@ -12523,7 +12531,11 @@ impl Workspace {
     ) -> Option<f64> {
         let mut magnitude = [0.0_f64; 3];
         let mut slope = [0.; 3];
-        let pattern = self.matrix.row(row);
+        // A projected stage leaves only G in the original matrix. The
+        // solved tangent has kC on the remaining differential rows and
+        // only the static return on each summed row.
+        let matrix = self.floating.as_ref().map_or(&self.matrix, |p| &p.matrix);
+        let pattern = matrix.row(row);
         if let Some(entries) = reduced.and_then(|(plan, k, _)| plan.physical_row(core, k, row)) {
             for (&(col, _), (group, value)) in pattern.iter().zip(entries) {
                 if value != 0. {
@@ -12532,7 +12544,7 @@ impl Workspace {
                 }
             }
         } else {
-            let slots = self.matrix.row_slots(row);
+            let slots = matrix.row_slots(row);
             for (&(col, csr), slot) in pattern.iter().zip(slots) {
                 let value = if let Some((plan, k, stamp)) = reduced {
                     plan.tangent_entry(core, k, stamp, row, col)
@@ -18149,6 +18161,7 @@ impl Circuit {
         }
         let mut prepared = None;
         let mut screen = None;
+        let mut floating = None;
         let mut devices = self.core.devices.as_slice();
         let (mask, mut charge, jump, linear) = match request {
             Some(FlowRequest::Rails) => {
@@ -18169,6 +18182,10 @@ impl Circuit {
             }
             Some(FlowRequest::Defect(mask, q)) => (Some(mask), Some(q), None, x),
             Some(FlowRequest::QpAc(ac, q)) => (None, Some(q), None, ac),
+            Some(FlowRequest::Floating(projection, history, rows)) => {
+                floating = Some((projection, history, rows));
+                (None, None, None, x)
+            }
             Some(FlowRequest::Jump(current)) => (None, None, Some(current), x),
             None => (None, None, None, x),
         };
@@ -18614,7 +18631,7 @@ impl Circuit {
                             InjectionTails::add_row(r, low, i, -value);
                             *s += value.abs();
                         }
-                    } else {
+                    } else if floating.is_none() {
                         for (sum, tail) in r.iter_mut().zip(low) {
                             *sum += *tail;
                         }
@@ -18622,8 +18639,22 @@ impl Circuit {
                 },
             );
         }
-        if jump.is_some() {
+        let projected = jump.is_some() || floating.is_some();
+        if let Some((projection, history, rows)) = floating {
+            // Check the same summed static KCL as Newton, but retain the
+            // physical plate currents for the next integration history.
+            rows.clone_from(r);
+            tails.finish(r);
+            projection.project_kcl(&self.core.groups, rows, tails);
+            for &(pin, d) in &projection.terminals {
+                let h = history.get(pin).copied().unwrap_or(0.);
+                rows[d] -= h;
+                scale[d] += scale[pin] + h.abs();
+            }
+        } else if jump.is_some() {
             tails.project(r, &self.core.groups);
+        }
+        if projected {
             for group in &self.core.groups {
                 scale[group[0]] = group.iter().map(|&i| scale[i]).sum();
             }
@@ -20466,16 +20497,25 @@ impl Circuit {
         };
         // At the unlimited candidate a single device SAMPLE supplies F
         // and Q. Add Q in registration order after the linear plate law.
+        let floating = workspace
+            .floating
+            .as_ref()
+            .filter(|_| matches!(eq, Equation::Transient(k, _) if k != 0.));
         let request = match eq {
-            Equation::Transient(..) => {
+            Equation::Transient(_, history) => {
                 self.core
                     .q
                     .linear_into(y, workspace.workers, &mut scratch.charge)?;
-                Some(FlowRequest::Charge(
-                    &mut scratch.charge,
-                    None,
-                    workspace.workers,
-                ))
+                // With OSDI, only linear charge can use the floating projection.
+                if let Some(p) = floating {
+                    Some(FlowRequest::Floating(p, history, &mut scratch.native_rows))
+                } else {
+                    Some(FlowRequest::Charge(
+                        &mut scratch.charge,
+                        None,
+                        workspace.workers,
+                    ))
+                }
             }
             Equation::Jump(_, current) => Some(FlowRequest::Jump(current)),
             _ => None,
@@ -20497,13 +20537,18 @@ impl Circuit {
             let residual = &workspace.newton_scratch.flow.r;
             let scale = &workspace.newton_scratch.flow.scale;
             let row_balanced = |i: usize| {
-                let stored = k * (q[i] + native.q[i]);
+                let (flow, stored) = if floating.is_some_and(|p| p.summed[i]) {
+                    // The projected history contains only external current.
+                    (workspace.newton_scratch.native_rows[i], 0.)
+                } else {
+                    (residual[i], k * (q[i] + native.q[i]))
+                };
                 let history = hist.get(i).copied().unwrap_or(0.);
                 let dynamic = stored - history;
                 // The subtraction can lose low bits when a scaled internal
                 // charge is large even at a stationary bias (e.g. idt).
                 let roundoff = 8. * f64::EPSILON * stored.abs().max(history.abs());
-                let r = residual[i] + dynamic;
+                let r = flow + dynamic;
                 let s = scale[i] + dynamic.abs();
                 if !r.is_finite() || !s.is_finite() {
                     return false;
