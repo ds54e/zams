@@ -952,20 +952,24 @@ impl Circuit {
         Ok((s.value, pairs.map(|p| (p.span, [p.plus, p.minus]))))
     }
 
-    // A trial may use multiple workspaces for the same arena pool. Invalidate
-    // all cached samples when the time origin changes, even at identical bias.
+    // A trial may use multiple workspaces for the same arena pool. All must
+    // use native integrator tangents during a step. OSDI 0.5 also needs a
+    // fresh sample when its time origin changes, even at identical bias.
     pub(crate) fn native_step_origin(&mut self, origin: Option<f64>) -> Result<()> {
         if self.reduced_newton && shadow::enabled() {
             if let Some(time) = origin {
                 shadow::origin(self, time);
             }
         }
-        if self.core.osdi05 {
+        if self.core.traits.osdi {
             let w = self.workspace.lock().unwrap();
-            let mut pool = w.native.as_ref().unwrap().pool.lock().unwrap();
-            pool.invalidate()?;
-            for arena in &mut pool.devices {
-                arena.set_transient_origin(origin).map_err(native_error)?;
+            let mut pool = w.native.as_ref().unwrap().inner.pool.lock().unwrap();
+            pool.in_step = origin.is_some();
+            if self.core.osdi05 {
+                pool.invalidate()?;
+                for arena in &mut pool.devices {
+                    arena.set_transient_origin(origin).map_err(native_error)?;
+                }
             }
         }
         Ok(())
@@ -7136,6 +7140,8 @@ impl JacobianGeneration {
 
 pub(super) struct Arenas {
     shadow: Option<Box<shadow::Shadow>>,
+    in_step: bool,
+    fixed_integral_devices: Vec<usize>,
     // Both reduced and full stamps use the same preset for this pool.
     bsim4_preset: u32,
     vx: bool,
@@ -7215,6 +7221,12 @@ impl Arenas {
     pub(super) fn new(devices: Vec<OsdiArena>) -> Self {
         Self {
             shadow: None,
+            in_step: false,
+            fixed_integral_devices: devices
+                .iter()
+                .enumerate()
+                .filter_map(|(i, a)| (a.num_fixed_integrals() != 0).then_some(i))
+                .collect(),
             bsim4_preset: 0,
             vx: false,
             exact_step: false,
@@ -10407,7 +10419,30 @@ impl Native {
             need_jacobian,
             &mut arenas,
             StampForm::Standalone,
-        )
+        )?;
+        // HB starts at the DC solution and shooting propagates the native
+        // state. Constrain only the correction dx = 0 for disconnected modes
+        // in their standalone linearizations. Never change F, Q or step history.
+        if need_jacobian
+            && mode.analysis == Analysis::Tran
+            && !mode.limit
+            && !mode.init
+            && !arenas.in_step
+            && !arenas.fixed_integral_devices.is_empty()
+        {
+            // A subsequent step must load the native tangent even at this bias.
+            self.generation = None;
+            for &i in &arenas.fixed_integral_devices {
+                for row in arenas.devices[i].fixed_integral_rows() {
+                    let r = self.devices[i].slots.rows[row.map_err(native_error)?];
+                    let slot = self.jq.slot(r, r);
+                    let (_, _, flow, _) = self.jq_slots[slot];
+                    self.jr[self.resist_csc[flow]] = 1.;
+                    self.jq.entries_mut()[slot].1 = 0.;
+                }
+            }
+        }
+        Ok(())
     }
     // Combined stamps may contain a local chord correction. Only a fresh
     // device evaluation without limiter history can supply an exact sample.

@@ -1,12 +1,15 @@
 //! Numerical qualification of the unlimited device equations before simulation.
-use crate::abi::{ANALYSIS_DC, ANALYSIS_IC, ANALYSIS_STATIC, ANALYSIS_TRAN, GROUND};
+use crate::abi::{
+    ANALYSIS_DC, ANALYSIS_IC, ANALYSIS_STATIC, ANALYSIS_TRAN, GROUND, JACOBIAN_ENTRY_REACT,
+    JACOBIAN_ENTRY_REACT_CONST, JACOBIAN_ENTRY_RESIST, JACOBIAN_ENTRY_RESIST_CONST,
+};
 use crate::library::invalid;
 use crate::{InstanceEvalOutput, OsdiArena, OsdiStateSnapshot, Result, SlotClass};
 use std::collections::BTreeMap;
 
 // OpenVAF represents idt(0, ic) by x - ic in DC and ddt(x) in
 // transient. A disconnected copy has an arbitrary DC Fourier coefficient
-// and a neutral shooting mode. Keep its exact initial constraint instead.
+// and a neutral shooting mode. Only its periodic correction needs a constraint.
 pub(super) struct FixedIntegral {
     row: usize,
     diagonal: usize,
@@ -88,7 +91,10 @@ impl FixedIntegral {
 
 impl OsdiArena {
     pub(super) fn identify_fixed_integrals(&mut self) -> Result<()> {
-        if self.model().implicit_states.is_empty() || !self.purity_report().periodic_memoryless() {
+        if self.model().implicit_states.is_empty()
+            || self.model_uses_abstime()
+            || !self.purity_report().periodic_memoryless()
+        {
             return Ok(());
         }
         // Selection is per configured instance, even on a certificate hit.
@@ -111,11 +117,35 @@ impl OsdiArena {
     fn probe_integrals(&mut self, start: &OsdiStateSnapshot) -> Result<Box<[FixedIntegral]>> {
         let mut bias = vec![0.; self.active_nodes()];
         let lib = self.lib.clone();
-        let nodes = &lib.models[self.id].implicit_states;
+        let model = &lib.models[self.id];
+        // A zero gain at a finite set of biases cannot rule out gated feedback.
+        // PSP NQS shares one sparsity pattern across all nine collocation
+        // points, but the configured point count disables the trailing inputs.
+        let nqs = if model.name == "PSPNQS103VA" && model.implicit_states.len() == 9 {
+            match self.get_int_param(crate::ParamScope::Model, "swnqs")? {
+                n @ 0..=3 => n as usize,
+                4..=6 => 5,
+                _ => 9,
+            }
+        } else {
+            usize::MAX
+        };
         let out = self.eval(&bias, 0., ANALYSIS_TRAN | ANALYSIS_IC)?;
-        let mut states: Vec<_> = nodes
+        let mut states: Vec<_> = model
+            .implicit_states
             .iter()
-            .filter_map(|&node| FixedIntegral::from_ic(node, &out))
+            .enumerate()
+            .filter_map(|(index, &node)| {
+                let state = FixedIntegral::from_ic(node, &out)?;
+                let constant = state.entries.iter().all(|&(i, _)| {
+                    let flags = model.jac[i].flags;
+                    flags & (JACOBIAN_ENTRY_RESIST | JACOBIAN_ENTRY_RESIST_CONST)
+                        != JACOBIAN_ENTRY_RESIST
+                        && flags & (JACOBIAN_ENTRY_REACT | JACOBIAN_ENTRY_REACT_CONST)
+                            != JACOBIAN_ENTRY_REACT
+                });
+                (constant || index >= nqs).then_some(state)
+            })
             .collect();
         // Exercise private feedback away from equilibrium. Even an arbitrarily
         // weak nonzero input or derivative disqualifies the integral.
@@ -132,20 +162,27 @@ impl OsdiArena {
         Ok(states.into())
     }
 
-    pub(super) fn stamp_fixed_integrals(&mut self) {
-        let layout = &self.lib.models[self.id].layout;
-        for s in self.transient.fixed_integrals() {
-            let x = self.storage.values(self.prev_solve())[s.row];
-            // Recheck the live derivative as well as the value. Feedback can
-            // turn on outside the setup probes with zero instantaneous input.
-            let out = self.stamp_output(super::EvalMode::Newton, 0, None, false);
-            if s.matches(&out, x, true) {
-                self.storage.values_mut(layout.residual[0])[s.row] = x - s.initial;
-                self.storage.values_mut(layout.residual[1])[s.row] = s.initial;
-                self.storage.values_mut(layout.jac[0])[s.diagonal] = 1.;
-                self.storage.values_mut(layout.jac[1])[s.diagonal] = 0.;
+    /// Number of disconnected integrals with a fixed initial value at setup.
+    pub fn num_fixed_integrals(&self) -> usize {
+        self.transient.fixed_integrals().len()
+    }
+
+    /// Local rows to pin in a periodic linearization. Call immediately after
+    /// an unlimited transient Newton stamp. Reject a contradicted declaration
+    /// instead of switching equations partway through an orbit.
+    pub fn fixed_integral_rows(&self) -> impl Iterator<Item = Result<usize>> + '_ {
+        let out = self.stamp_output(super::EvalMode::Newton, 0, None, false);
+        let x = self.storage.values(self.prev_solve());
+        self.transient.fixed_integrals().iter().map(move |s| {
+            if !self.combined && s.matches(&out, x[s.row], true) {
+                Ok(s.row)
+            } else {
+                Err(invalid(format!(
+                    "unexpected active integral in row {}",
+                    s.row
+                )))
             }
-        }
+        })
     }
 }
 
@@ -238,9 +275,14 @@ impl OsdiArena {
                 Ok(())
             };
             for bias in biases {
+                // Only the explicit high-voltage probes exceed the synthetic
+                // search range. A low-voltage retry cannot certify the rating.
+                let peak = bias.iter().fold(0_f64, |max, v| max.max(v.abs()));
+                if peak > 2. {
+                    check(&bias)?;
+                    continue;
+                }
                 crate::purity::retry_nonfinite(check(&bias), |factor| {
-                    // Preserve contact ratios, including on high-voltage cards.
-                    let peak = bias.iter().fold(0_f64, |max, v| max.max(v.abs()));
                     let factor = if peak * factor.abs() > 2. {
                         factor.signum() * (2. / peak)
                     } else {

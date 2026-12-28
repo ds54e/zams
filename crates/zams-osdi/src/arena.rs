@@ -3463,9 +3463,9 @@ impl OsdiArena {
     }
 
     /// Evaluate the static operating-point or dynamic DAE equations as requested
-    /// by the solver. Residual-only calls skip both Jacobian loaders unless
-    /// needed to verify a fixed integral. Transient calls also omit native
-    /// derivative requests when the equations are independent of those flags.
+    /// by the solver. Residual-only calls skip both Jacobian loaders.
+    /// Transient calls also omit native derivative requests when the
+    /// equations are independent of those flags.
     pub fn eval_dae_with_gmin(
         &mut self,
         v: &[f64],
@@ -4519,17 +4519,6 @@ impl OsdiArena {
         }
         self.transient.forget_stamp();
         self.issue_epoch()?;
-        // The residual and Newton paths must agree on whether a private
-        // integrator is idle. Check its actual tangent on both paths.
-        let output = mode;
-        let hold = flags & (ANALYSIS_TRAN | ANALYSIS_IC) == ANALYSIS_TRAN
-            && !self.transient.fixed_integrals().is_empty()
-            && !self.probing
-            && matches!(
-                mode,
-                EvalMode::Newton | EvalMode::Residuals | EvalMode::DynamicResiduals
-            );
-        let mode = if hold { EvalMode::Newton } else { mode };
         let flags = mode.native_flags(flags);
         self.prepare_transitions(abstime);
         let (solve, prev_state, next_state) = self.prepare_buffers(false);
@@ -4586,9 +4575,6 @@ impl OsdiArena {
         // loader reads the newly committed voltage.
         self.commit_buffers();
         self.load_dae_stamp(abstime, flags, mode)?;
-        if hold {
-            self.stamp_fixed_integrals();
-        }
         let events = self.has_events();
         if (self.has_accept() || events)
             && dt.is_finite()
@@ -4609,6 +4595,7 @@ impl OsdiArena {
         }
         let m = &self.lib.models[self.id];
         if let EvalMode::Combined(k) = mode
+            && matches!(self.transient, Transient::Idle)
             && m.states == 0
             && flags == mode.native_flags(ANALYSIS_TRAN | ENABLE_LIM)
             && ret == 0
@@ -4620,7 +4607,7 @@ impl OsdiArena {
         {
             self.transient = Transient::Chord(abstime, gmin, k);
         }
-        Ok(self.stamp_output(output, ret, bound_step, false))
+        Ok(self.stamp_output(mode, ret, bound_step, false))
     }
 
     fn stamp_output(
@@ -5668,6 +5655,13 @@ fn psp103_transient_residual_request_omits_both_jacobians() {
             .all(|(a, b)| a.to_bits() == b.to_bits())
     );
     assert_eq!(epoch, arena.epoch);
+
+    // Even a chord-capable model must retain its per-instance constraints.
+    arena.transient = Transient::FixedIntegrals(Default::default());
+    arena
+        .eval_mapped_stamp(&x, &rows, 0., flags, 1e-12, stamp)
+        .unwrap();
+    assert!(matches!(arena.transient, Transient::FixedIntegrals(_)));
 }
 
 #[test]

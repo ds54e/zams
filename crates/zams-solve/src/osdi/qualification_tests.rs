@@ -10,7 +10,9 @@ fn reactive_fixture(law: &str) -> Result<CircuitBuilder> {
         &source,
         r#"
 #define CUSTOM_DESCRIPTORS
-#ifndef JUNCTION
+#ifdef HV
+#define CONTRACT_FD
+#elif !defined(JUNCTION)
 #define CONTRACT_DELAY
 #endif
 #include "mock_resistor.c"
@@ -21,7 +23,9 @@ static uint32_t stamp(void *h, void *inst, void *model, OsdiSimInfo *s) {
     eval(h, inst, model, s);
     double v[N];
     for (int k=0; k<N; ++k) v[k] = s->prev_solve[i->mapping[k]];
-#ifdef JUNCTION
+#ifdef HV
+    if (m->scale == 2 && v[0] > 30.) i->f[0] = NAN;
+#elif defined(JUNCTION)
     double x = v[0]-v[1];
     if (m->scale == 4 || m->scale == 5) {
         double f = m->scale == 4 ? -sqrt(-x) : log(x-0.2);
@@ -52,13 +56,16 @@ static uint32_t stamp(void *h, void *inst, void *model, OsdiSimInfo *s) {
 #endif
     i->f[3] = v[3]; i->g[3*N+3] = 1.;
 #else
-    // Private output x follows idt(en*(0.3-x), 0.3).
+    // Private output x follows idt(en*(target-x), 0.3).
     i->f[2] = v[2]-v[3]; i->g[2*N+2] = 1.; i->g[2*N+3] = -1.;
     if (s->flags & (ANALYSIS_IC | ANALYSIS_DC)) {
         i->f[3] = v[3]-0.3; i->g[3*N+3] = 1.; i->q[3] = 0.3;
     } else {
+#ifndef IDLE
         double en = m->scale == 2 || (m->scale == 4 && v[0] > 1.) ? 1e-6 : 0.;
-        i->f[3] = en*(v[2]-0.3); i->g[3*N+2] = en;
+        if (m->scale == 5 && v[0] > 1.) en = 4.;
+        i->f[3] = en*(v[2]-(m->scale == 5 ? 0.7 : 0.3)); i->g[3*N+2] = en;
+#endif
         i->q[3] = v[3]; i->c[3*N+3] = 1.;
     }
     if (m->scale == 3) { i->f[0] += v[2]; i->g[2] += 1.; }
@@ -72,7 +79,10 @@ MOCK_INIT(descriptor_init) {
     OsdiDescriptor d = make_descriptor();
     d.name = "reactive";
     d.eval = stamp;
-#ifdef VOLTAGE
+#ifdef HV
+    d.name = "hisimhv_va";
+    params[1].name[0] = "vds_max";
+#elif defined(VOLTAGE)
     nodes[2].is_flow = true;
     nodes[2].units = "A";
     nodes[2].residual_units = "V";
@@ -88,6 +98,10 @@ MOCK_INIT(descriptor_init) {
 #else
     nodes[3].name = "implicit_equation_0";
     nodes[3].units = nodes[3].residual_units = "";
+#ifdef IDLE
+    // The dense mock still allocates slots for permanently zero gains.
+    for (int k=0; k<NN-1; ++k) jac[k].flags |= JACOBIAN_ENTRY_RESIST_CONST;
+#endif
     int entries[] = {3*N+3};
 #endif
     for (size_t j=0; j<sizeof(entries)/sizeof(*entries); ++j) {
@@ -184,6 +198,20 @@ fn reverse_junction_retries_only_undefined_probes() -> Result<()> {
 }
 
 #[test]
+fn high_voltage_rating_requires_a_finite_drain_stamp() -> Result<()> {
+    let mut b = reactive_fixture("-DHV")?;
+    let [d, g] = ["d", "g"].map(|name| b.node(name));
+    let mut add = |rating| {
+        let card = [("scale".into(), 2.), ("vds_max".into(), rating)];
+        b.add_osdi_instance("hisimhv_va", &card, &[], &[], &[d, g, GROUND, GROUND], 27.)
+    };
+    add(20.)?;
+    let err = add(40.).unwrap_err();
+    assert!(err.to_string().contains("NonFiniteStamp"), "{err}");
+    Ok(())
+}
+
+#[test]
 fn jacobian_probes_find_both_one_sided_domains() -> Result<()> {
     let mut b = reactive_fixture("-DJUNCTION")?;
     let p = b.node("p");
@@ -216,6 +244,53 @@ fn implicit_ground_keeps_terminal_and_private_storage() -> Result<()> {
     Ok(())
 }
 
+fn backward_euler(c: &Circuit, osdi_workers: usize, h: f64) -> Result<crate::Simulator> {
+    use crate::{Config, Method, Simulator};
+    let cfg = Config {
+        method: Method::BackwardEuler,
+        osdi_workers,
+        adaptive: false,
+        initial_step: h,
+        max_step: h,
+        ..Default::default()
+    };
+    Simulator::new(c.worker_clone()?, cfg, vec![], true)
+}
+
+#[test]
+fn terminal_shunt_keeps_charge_across_source_steps() -> Result<()> {
+    let mut b = reactive_fixture("-DPOLE")?;
+    let [a, p] = ["a", "p"].map(|name| b.node(name));
+    let h = 1e-8;
+    b.voltage(
+        a,
+        GROUND,
+        Source::Pwl(vec![(0., 0.), (h, 0.), (h, 1.), (2. * h, 1.), (2. * h, 0.)]),
+    );
+    b.resistor(a, p, 1e3);
+    add_reactive(&mut b, p, 1.)?;
+    let c = b.build()?;
+    let y = c.core.layouts[0].rows()[1];
+    let run = |osdi_workers| -> Result<_> {
+        let mut sim = backward_euler(&c, osdi_workers, h)?;
+        for (edge, before, after) in [(h, 0., 1.), (2. * h, 1., 0.)] {
+            let (step, _) = sim.step(edge)?;
+            assert_eq!(step.end, edge);
+            assert_eq!((step.last[a.0], sim.voltage(a)), (before, after));
+            for row in [p.0, y] {
+                assert!((sim.x[row] - step.last[row]).abs() < 1e-14);
+            }
+        }
+        // One BE step through the 1k input and two 1k ladder resistors.
+        // In mS, (2 + 5)*p - y = 1 and (2 + 100)*y = p.
+        assert!((sim.voltage(p) - 102. / 713.).abs() < 1e-12);
+        assert!((sim.x[y] - 1. / 713.).abs() < 1e-12);
+        Ok(sim.trajectory_hash)
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
 #[test]
 fn controlled_charge_return_is_still_checked_alongside_a_shunt() -> Result<()> {
     let mut b = reactive_fixture("-DTRANSFER")?;
@@ -226,19 +301,64 @@ fn controlled_charge_return_is_still_checked_alongside_a_shunt() -> Result<()> {
     Ok(())
 }
 
+fn harmonic_bits(hb: &HarmonicBalance) -> Vec<u64> {
+    hb.harmonics
+        .iter()
+        .flatten()
+        .flat_map(|z| [z.re.to_bits(), z.im.to_bits()])
+        .collect()
+}
+
+fn shooting_bits(
+    sim: &crate::Simulator,
+    period: f64,
+    state: usize,
+    expected: f64,
+) -> Result<Vec<u64>> {
+    use crate::floquet::{ForcedOrbit, Shooting};
+    let orbit = ForcedOrbit::shoot(
+        sim,
+        Shooting {
+            period,
+            max_newton: 8,
+            atol: 1e-10,
+            rtol: 1e-6,
+        },
+    )?;
+    orbit.require_stable()?;
+    let mut bits = Vec::new();
+    for (time, x) in orbit.samples() {
+        assert!(
+            (x[state] - expected).abs() < 1e-10,
+            "t={time} x={}",
+            x[state]
+        );
+        bits.push(time.to_bits());
+        bits.extend(x.iter().map(|x| x.to_bits()));
+    }
+    Ok(bits)
+}
+
 #[test]
 fn idle_integral_preserves_ic_in_hb_and_shooting() -> Result<()> {
-    use crate::floquet::{ForcedOrbit, Shooting};
     use crate::{AnalyticWaveform, Config, Simulator};
-    let mut b = reactive_fixture("-DINTEGRAL")?;
+    let mut b = reactive_fixture("-DIDLE")?;
     let [a, o] = ["a", "o"].map(|name| b.node(name));
     let wave = AnalyticWaveform::parse("sin", &[0.5, 0.1, 1e6], 1e-8, 1e-6)?;
     b.voltage(a, GROUND, Source::Analytic(wave));
     b.resistor(a, o, 1e3);
     b.capacitor(o, GROUND, 10e-12);
     b.add_osdi_instance("reactive", &[], &[], &[], &[o, GROUND], 27.)?;
-    let c = b.build()?;
+    assert_eq!(b.arenas[0].num_fixed_integrals(), 1);
+    let mut c = b.build()?;
     let state = c.core.layouts[0].rows()[2];
+    // At the same bias a periodic tangent must never leak into a step.
+    let x = c.dc(0., &Backend::Auto)?;
+    for (origin, expected) in [(None, (1., 0.)), (Some(0.), (0., 1.)), (None, (1., 0.))] {
+        c.native_step_origin(origin)?;
+        let (g, q) = c.transient_jacobians(0., &x)?;
+        assert_eq!((g.get(state, state), q.get(state, state)), expected);
+    }
     let run = |osdi_workers| -> Result<_> {
         let cfg = Config {
             osdi_workers,
@@ -253,22 +373,7 @@ fn idle_integral_preserves_ic_in_hb_and_shooting() -> Result<()> {
         assert!((hb.harmonics[0][state].re - 0.3).abs() < 1e-12);
         assert!((hb.harmonics[0][o.0].re - 0.25).abs() < 1e-12);
         assert!((2. * hb.harmonics[1][o.0].abs() - expected).abs() < 1e-12);
-        let orbit = ForcedOrbit::shoot(
-            &sim,
-            Shooting {
-                period: 1e-6,
-                max_newton: 8,
-                atol: 1e-10,
-                rtol: 1e-6,
-            },
-        )?;
-        orbit.require_stable()?;
-        Ok(hb
-            .harmonics
-            .iter()
-            .flatten()
-            .flat_map(|z| [z.re.to_bits(), z.im.to_bits()])
-            .collect::<Vec<_>>())
+        Ok((harmonic_bits(&hb), shooting_bits(&sim, 1e-6, state, 0.3)?))
     };
     assert_eq!(run(1)?, run(4)?);
     Ok(())
@@ -283,16 +388,95 @@ fn weak_or_observable_integrals_keep_their_dynamic_row() -> Result<()> {
     for scale in [2., 3., 4.] {
         add_reactive(&mut b, p, scale)?;
         let arena = b.arenas.last_mut().unwrap();
-        let bias = [2., 0.3, 0.7];
-        let out = arena
-            .eval_dae_with_gmin(&bias, 0., abi::ANALYSIS_TRAN, 1e-12, true)
-            .map_err(native_error)?;
-        assert_eq!(out.jq[15], 1.);
-        assert_eq!(out.jr[15], 0.);
-        let residual = arena
-            .eval_dae_with_gmin(&bias, 0., abi::ANALYSIS_TRAN, 1e-12, false)
-            .map_err(native_error)?;
-        assert_eq!((residual.f[2], residual.q[2]), (0., 0.7));
+        assert_eq!(arena.num_fixed_integrals(), 0);
+        for gate in [2., 0.] {
+            for jacobian in [true, false] {
+                let out = arena
+                    .eval_dae_with_gmin(&[gate, 0.3, 0.7], 0., abi::ANALYSIS_TRAN, 1e-12, jacobian)
+                    .map_err(native_error)?;
+                assert_eq!((out.f[2], out.q[2]), (0., 0.7));
+                if jacobian {
+                    assert_eq!((out.jr[15], out.jq[15]), (0., 1.));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn gated_integral(offset: f64, scale: f64) -> Result<(Circuit, Node, usize)> {
+    let mut b = reactive_fixture("-DINTEGRAL")?;
+    let gate = b.node("gate");
+    let wave = crate::AnalyticWaveform::parse("sin", &[offset, 0.75, 1.], 1. / 32., 1.)?;
+    b.voltage(gate, GROUND, Source::Analytic(wave));
+    add_reactive(&mut b, gate, scale)?;
+    assert_eq!(b.arenas[0].num_fixed_integrals(), 0);
+    let c = b.build()?;
+    let state = c.core.layouts[0].rows()[2];
+    Ok((c, gate, state))
+}
+
+#[test]
+fn gated_integral_resumes_after_cutoff_in_transient() -> Result<()> {
+    let (c, gate, state) = gated_integral(1.25, 5.)?;
+    let run = |osdi_workers| -> Result<_> {
+        let mut sim = backward_euler(&c, osdi_workers, 1. / 32.)?;
+        let mut expected = 0.3;
+        let mut phases = Vec::new();
+        while sim.time < 1. {
+            let (step, _) = sim.step(1.)?;
+            let on = sim.voltage(gate) > 1.;
+            if phases.last() != Some(&on) {
+                phases.push(on);
+            }
+            if on {
+                let k = 4. * (step.end - step.start);
+                expected = (expected + k * 0.7) / (1. + k);
+            }
+            assert!(
+                (sim.x[state] - expected).abs() < 1e-12,
+                "t={} x={} expected={expected}",
+                sim.time,
+                sim.x[state]
+            );
+        }
+        assert_eq!(phases, [true, false, true]);
+        Ok((sim.trajectory_hash, shooting_bits(&sim, 1., state, 0.7)?))
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
+fn gated_integral_keeps_its_state_through_idle_hb_phases() -> Result<()> {
+    // At a cutoff DC seed the first constant orbit has a singular mean
+    // Jacobian. GCRO-DR can regularize just the preconditioner in that case.
+    let cold = HbKrylov::GcroDr {
+        bandwidth: 0,
+        restart: 20,
+        recycle: 0,
+    };
+    for (offset, scale, target, method) in [
+        (1.25, 5., 0.7, HbKrylov::Standard),
+        (0.8, 4., 0.3, cold),
+    ] {
+        let (c, gate, state) = gated_integral(offset, scale)?;
+        let run = |workers| -> Result<_> {
+            c.set_osdi_workers(workers);
+            let (hb, _) = c.harmonic_balance_krylov(1., 5, method)?;
+            // With a nonempty on interval the only periodic solution is
+            // the relaxation target, including in cutoff.
+            let phases = hb.phase_states();
+            assert!(phases.iter().any(|x| x[gate.0] > 1.));
+            assert!(phases.iter().any(|x| x[gate.0] < 1.));
+            for x in phases {
+                assert!((x[state] - target).abs() < 1e-10, "x={}", x[state]);
+                let (g, q) = c.transient_jacobians(0., &x)?;
+                assert_eq!((g.get(state, state), q.get(state, state)), (0., 1.));
+            }
+            Ok(harmonic_bits(&hb))
+        };
+        assert_eq!(run(1)?, run(4)?);
     }
     Ok(())
 }
@@ -301,6 +485,7 @@ fn weak_or_observable_integrals_keep_their_dynamic_row() -> Result<()> {
 fn psp103_nqs_hb_matches_transient_with_four_unused_integrals() -> Result<()> {
     let path = crate::osdi_dir::osdi_dir().join("osdi/psp103_nqs.osdi");
     if crate::osdi_dir::configured_dir().is_none() && !path.is_file() {
+        eprintln!("OSDI fixture unavailable at {}", path.display());
         return Ok(());
     }
     let mut b = super::tests::with_osdi_fixture(CircuitBuilder::new(), &path)?;
@@ -316,10 +501,18 @@ fn psp103_nqs_hb_matches_transient_with_four_unused_integrals() -> Result<()> {
         &[d, g, GROUND, GROUND],
         27.,
     )?;
+    assert_eq!(b.arenas[0].num_fixed_integrals(), 4);
     b.resistor(drive, g, 50.);
     let wave = crate::AnalyticWaveform::parse("sin", &[0.8, 0.05, 1e8], 20e-12, 40e-9)?;
     b.voltage(drive, GROUND, Source::Analytic(wave));
-    let hb = b.build()?.harmonic_balance(1e8, 9)?;
+    let c = b.build()?;
+    c.set_osdi_workers(1);
+    let hb = c.harmonic_balance(1e8, 9)?;
+    c.set_osdi_workers(4);
+    assert_eq!(
+        harmonic_bits(&hb),
+        harmonic_bits(&c.harmonic_balance(1e8, 9)?)
+    );
     // Fourier coefficients of the last period of the 40 ns transient.
     assert!((hb.harmonics[0][d.0].re - 1.08149360066).abs() < 1e-7);
     assert!((2. * hb.harmonics[1][d.0].abs() - 0.022207272).abs() < 1e-8);
