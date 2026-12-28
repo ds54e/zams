@@ -3517,7 +3517,7 @@ impl<'a> DcSearch<'a> {
         local.clear();
         local.resize(x.len(), usize::MAX);
         trial.clone_from(x);
-        let mut full_flow = true;
+        let mut full_flow = plan.is_none();
         for (id, block) in blocks.iter().enumerate() {
             let mut plan = plan.as_mut().filter(|p| p.local(id));
             if let Some(plan) = &mut plan {

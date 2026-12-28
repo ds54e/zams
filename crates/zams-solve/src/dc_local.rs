@@ -41,20 +41,56 @@ pub(super) fn passive_branches(
     Some(x)
 }
 
-// On an RLC line the greedy weighted match consumes the resistor diagonals
-// before the ideal branch columns. Each unmatched current can then search
-// the whole line. Pair each KVL row with a distinct terminal's KCL row
-// first, so structural LU starts with a complete diagonal in one pass.
-fn branch_factor(core: &Core, w: &Workspace) -> Option<(Matrix, Vec<f64>, Factorization)> {
-    let _phase = crate::profiling::Stage::Factor.enter();
-    let mut rows: Vec<_> = (0..w.matrix.dim()).collect();
+// Root the KVL forest at ground first, then at the first resistive diagonal
+// in each remaining tree. Pair each branch with its child so structural LU
+// starts with a complete diagonal even when the leaves are capacitive.
+fn branch_rows(core: &Core, matrix: &Matrix) -> Option<Vec<usize>> {
+    let ground = matrix.dim();
+    // Link both incidences in one buffer to avoid an allocation per terminal.
+    let mut head = vec![usize::MAX; ground + 1];
+    let mut edges = Vec::with_capacity(2 * core.kvl.len());
     for law in &core.kvl {
         let (_, _, p, n, _) = core.linear_branches[law.voltage_term];
-        let pin = [p, n]
-            .into_iter()
-            .find(|&v| v != GROUND && rows[v.0] == v.0)?;
-        rows.swap(law.row.0, pin.0);
+        let (p, n) = (p.0.min(ground), n.0.min(ground));
+        for (u, v) in [(p, n), (n, p)] {
+            edges.push((v, law.row.0, head[u]));
+            head[u] = edges.len() - 1;
+        }
     }
+
+    let mut rows = vec![usize::MAX; ground + 1];
+    let mut stack = Vec::new();
+    for root in std::iter::once(ground).chain(0..ground) {
+        if rows[root] != usize::MAX
+            || (root != ground && (core.current_rows[root] || matrix.get(root, root) == 0.))
+        {
+            continue;
+        }
+        rows[root] = root;
+        stack.push(root);
+        while let Some(node) = stack.pop() {
+            let mut edge = head[node];
+            while let Some(&(child, branch, next)) = edges.get(edge) {
+                edge = next;
+                if rows[node] == branch {
+                    continue; // Incoming edge.
+                }
+                if rows[child] != usize::MAX || rows[branch] != usize::MAX {
+                    return None; // A cycle would reuse a matched row.
+                }
+                rows[child] = branch;
+                rows[branch] = child;
+                stack.push(child);
+            }
+        }
+    }
+    rows.pop(); // Ground has no equation. Unvisited components have no root.
+    (!rows.contains(&usize::MAX)).then_some(rows)
+}
+
+fn branch_factor(core: &Core, w: &Workspace) -> Option<(Matrix, Vec<f64>, Factorization)> {
+    let _phase = crate::profiling::Stage::Factor.enter();
+    let rows = branch_rows(core, &w.matrix)?;
     let mut a = Matrix::new(rows.len());
     let mut rhs = Vec::with_capacity(rows.len());
     for (i, &row) in rows.iter().enumerate() {
@@ -868,6 +904,14 @@ impl Plan {
     }
 }
 
+#[cfg(test)]
+fn assert_linear_branch_fill(c: &Circuit) {
+    let (a, _, mut lu) = branch_factor(&c.core, &c.workspace.lock().unwrap()).unwrap();
+    assert!((0..a.dim()).all(|i| a.get(i, i) != 0.));
+    let work = lu.sparse_numeric().unwrap().stats();
+    assert!(work.nnz_l + work.nnz_u + work.nnz_off_block <= 6 * a.dim());
+}
+
 #[test]
 fn series_inductors_and_ammeters_have_a_complete_match_and_linear_fill() -> Result<()> {
     for inductor in [true, false] {
@@ -898,10 +942,7 @@ fn series_inductors_and_ammeters_have_a_complete_match_and_linear_fill() -> Resu
                 assert!((x[drive.0] + current).abs() < 1e-12);
                 assert!(currents.iter().all(|i| (x[i.0] - current).abs() < 1e-12));
                 assert_eq!(c.sparse_calls(), (1, 0));
-                let (a, _, mut lu) = branch_factor(&c.core, &c.workspace.lock().unwrap()).unwrap();
-                assert!((0..a.dim()).all(|i| a.get(i, i) != 0.));
-                let work = lu.sparse_numeric().unwrap().stats();
-                assert!(work.nnz_l + work.nnz_u + work.nnz_off_block <= 6 * a.dim());
+                assert_linear_branch_fill(&c);
                 let mut bits = x.into_iter().map(f64::to_bits).collect::<Vec<_>>();
                 for p in c.dc_sweep_values("v1", &[1., -0.5], &Backend::Auto)? {
                     assert!((p.x[end.0] - 50. * current * p.value).abs() < 1e-11);
@@ -911,6 +952,81 @@ fn series_inductors_and_ammeters_have_a_complete_match_and_linear_fill() -> Resu
                 Ok(bits)
             };
             assert_eq!(run(1)?, run(4)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn open_rlc_ladders_match_in_either_card_and_pin_order() -> Result<()> {
+    // A single decap, an open ladder and a long KVL tree with one resistive root.
+    for (sections, windings) in [(1, 1), (1024, 1), (1, 256)] {
+        for reverse_cards in [false, true] {
+            for reverse_pins in [false, true] {
+                let mut b = CircuitBuilder::new();
+                let mut end = b.private_node();
+                let mut branches = vec![(end, GROUND)];
+                for _ in 0..sections {
+                    let mid = b.private_node();
+                    b.resistor(end, mid, 1.);
+                    end = mid;
+                    for _ in 0..windings {
+                        let next = b.private_node();
+                        branches.push((end, next));
+                        end = next;
+                    }
+                    b.capacitor(end, GROUND, 1e-15);
+                }
+                if reverse_cards {
+                    branches.reverse();
+                }
+                for (p, n) in branches {
+                    let (p, n) = if reverse_pins { (n, p) } else { (p, n) };
+                    if let Some((_, sign)) = circuit_components::grounded_rail(p, n) {
+                        b.voltage(p, n, Source::Dc(sign));
+                    } else {
+                        b.inductor(p, n, 1e-9);
+                    }
+                }
+                let c = b.build()?;
+                let run = |workers| -> Result<_> {
+                    let c = c.worker_clone()?;
+                    c.set_osdi_workers(workers);
+                    let x = passive_branches(&c, 0., &c.initial(), &Backend::Auto, DcTerms::CLEAN)
+                        .expect("open line must take the branch fast path");
+                    assert_linear_branch_fill(&c);
+                    for (i, &v) in x.iter().enumerate() {
+                        let expected = if c.core.current_rows[i] { 0. } else { 1. };
+                        assert!((v - expected).abs() < 1e-12, "row {i}: {v}");
+                    }
+                    Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+                };
+                assert_eq!(run(1)?, run(4)?);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn floating_ammeter_and_inductor_rings_are_rejected_before_lu() -> Result<()> {
+    for inductor in [false, true] {
+        for shunted in [false, true] {
+            let mut b = CircuitBuilder::new();
+            let [a, m, z] = std::array::from_fn(|_| b.private_node());
+            for (p, n) in [(a, m), (m, z), (z, a)] {
+                if inductor {
+                    b.inductor(p, n, 1e-9);
+                } else {
+                    b.voltage(p, n, Source::Dc(0.));
+                }
+            }
+            // Even a resistor that pins the common voltage leaves the loop current free.
+            if shunted {
+                b.resistor(a, GROUND, 100.);
+            }
+            let c = b.build()?;
+            assert!(branch_rows(&c.core, &c.core.g).is_none());
         }
     }
     Ok(())
