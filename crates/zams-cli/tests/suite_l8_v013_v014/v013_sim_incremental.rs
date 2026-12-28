@@ -146,21 +146,30 @@ fn source_driven_charge_laws_restart_and_replay_at_one_and_four_threads() {
         let run = |cmd, threads, args: &[&str]| dir.invoke(cmd, probes, threads, args, true);
         let plain = run("sim", "1", &["--profile"]);
         let hash = field(&plain, "trajectory_hash=");
-        // All three drives have nonzero slope throughout the 15–16 ns interval.
-        let saved = run(
-            "sim",
-            "4",
-            &["--profile", "--save-at", "15n", "--save-state", "state"],
-        );
-        assert_eq!(saved.stdout, plain.stdout);
-        assert_eq!(field(&saved, "trajectory_hash="), hash);
+        // All three drives change over 15–16 ns. PULSE and PWL are flat over 30–31 ns.
+        for ns in [15, 30] {
+            let at = format!("{ns}n");
+            for save_threads in ["1", "4"] {
+                let state = format!("state-{at}-{save_threads}t");
+                let saved = run(
+                    "sim",
+                    save_threads,
+                    &["--profile", "--save-at", &at, "--save-state", &state],
+                );
+                assert_eq!(saved.stdout, plain.stdout);
+                assert_eq!(field(&saved, "trajectory_hash="), hash);
+                for threads in ["1", "4"] {
+                    let restart = run("sim", threads, &["--profile", "--restart", &state]);
+                    let resumed = std::str::from_utf8(&restart.stdout).unwrap();
+                    let (_, suffix) = resumed.split_once('\n').unwrap();
+                    // Header, then one sample per ns through 100 ns.
+                    assert_eq!(resumed.lines().count(), 1 + 100 - ns);
+                    assert!(plain.stdout.ends_with(suffix.as_bytes()));
+                    assert_eq!(field(&restart, "trajectory_hash="), hash);
+                }
+            }
+        }
         for threads in ["1", "4"] {
-            let restart = run("sim", threads, &["--profile", "--restart", "state"]);
-            let resumed = std::str::from_utf8(&restart.stdout).unwrap();
-            let (_, suffix) = resumed.split_once('\n').unwrap();
-            assert_eq!(resumed.lines().count(), 86); // Header, then 16 through 100 ns.
-            assert!(plain.stdout.ends_with(suffix.as_bytes()));
-            assert_eq!(field(&restart, "trajectory_hash="), hash);
             for hit in [false, true] {
                 let sim = run("sim", threads, &[VERIFY, &["--profile"]].concat());
                 assert_eq!(sim.stdout, plain.stdout);
@@ -174,7 +183,7 @@ fn source_driven_charge_laws_restart_and_replay_at_one_and_four_threads() {
             }
         }
         fs::write(path, deck.replace("100p*", "101p*")).unwrap();
-        let stale = dir.invoke("sim", probes, "1", &["--restart", "state"], false);
+        let stale = dir.invoke("sim", probes, "1", &["--restart", "state-15n-4t"], false);
         assert_eq!(stale.status.code(), Some(3), "{}", stderr(&stale));
         assert!(stale.stdout.is_empty() && stderr(&stale).contains("mismatch"));
         let edit = run("sim", "4", VERIFY);

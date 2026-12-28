@@ -467,7 +467,8 @@ mod scratch {
     use std::sync::{LazyLock, Mutex};
 
     // Restrict reclamation to the same host even on mounts with local locks.
-    // Linux boot IDs also distinguish machines cloned from the same image.
+    // Linux boot IDs distinguish cloned hosts and change on reboot, so
+    // scratch from earlier boots is left for manual cleanup.
     static HOST: LazyLock<Option<[u8; 32]>> = LazyLock::new(|| {
         #[cfg(target_os = "linux")]
         let id = fs::read("/proc/sys/kernel/random/boot_id").ok()?;
@@ -486,7 +487,7 @@ mod scratch {
         dir: fs::File, // Pin the inode, including while its name is replaced.
         marker: Option<fs::File>,
         // A child sim can still be writing after its parent check has died.
-        _parent: Option<fs::File>,
+        parent: Option<fs::File>,
     }
     static LIVE: Mutex<BTreeMap<PathBuf, Lease>> = Mutex::new(BTreeMap::new());
 
@@ -615,6 +616,8 @@ mod scratch {
                 }
                 _ => (),
             }
+            // A concurrent fork can keep the descriptor open until exec.
+            let _ = file.unlock();
         }
         Ok(())
     }
@@ -649,7 +652,7 @@ mod scratch {
             Lease {
                 dir,
                 marker,
-                _parent: outer,
+                parent: outer,
             },
         );
         // Remember both output and cache when writers alternate between them.
@@ -669,13 +672,20 @@ mod scratch {
             return false;
         };
         // A nested writer may still hold its shared lock.
-        if let Some(file) = &lease.marker {
-            if file.unlock().is_err() || file.try_lock().is_err() {
-                return true;
+        let can_remove = lease
+            .marker
+            .as_ref()
+            .is_none_or(|file| file.unlock().is_ok() && file.try_lock().is_ok());
+        if can_remove {
+            if let Ok(dir) = lease.dir.metadata() {
+                remove(stage.parent().unwrap(), &dir, lease.marker.as_ref());
+            }
+            if let Some(file) = lease.marker {
+                let _ = file.unlock();
             }
         }
-        if let Ok(dir) = lease.dir.metadata() {
-            remove(stage.parent().unwrap(), &dir, lease.marker.as_ref());
+        if let Some(parent) = lease.parent {
+            let _ = parent.unlock();
         }
         true
     }
@@ -687,7 +697,7 @@ mod scratch {
         let interrupt = |scratch: &Scratch| -> Result<()> {
             let lease = LIVE.lock().unwrap().remove(&scratch.0).unwrap();
             lease.marker.unwrap().unlock()?;
-            if let Some(parent) = lease._parent {
+            if let Some(parent) = lease.parent {
                 parent.unlock()?;
             }
             Ok(())
@@ -704,6 +714,31 @@ mod scratch {
         interrupt(&sim)?;
         reap(&root.0, uid)?;
         assert_eq!(fs::read_dir(&root.0)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn scratch_release_unlocks_inherited_descriptors() -> Result<()> {
+        let root = Scratch::new()?;
+        let stage = Scratch::in_dir(&root.0)?;
+        let dir = stage.0.parent().unwrap();
+        let meta = dir.metadata()?;
+        let probe = open_marker(&marker(dir, &meta), meta.uid())?;
+        // Keep both open file descriptions alive as a fork would.
+        let _inherited = {
+            let live = LIVE.lock().unwrap();
+            let lease = &live[&stage.0];
+            (
+                lease.marker.as_ref().unwrap().try_clone()?,
+                lease.parent.as_ref().unwrap().try_clone()?,
+            )
+        };
+        drop(stage);
+        probe.try_lock()?;
+        probe.unlock()?;
+        let private = root.0.parent().unwrap().to_owned();
+        drop(root);
+        assert!(!private.exists());
         Ok(())
     }
 
@@ -798,8 +833,12 @@ mod scratch {
         }
         let root = Scratch::new()?;
         let uid = root.0.metadata()?.uid();
-        for (signal, number) in [("-INT", 2), ("-TERM", 15)] {
-            let mut child = Command::new(env::current_exe()?)
+        // Use TERM and KILL because some shells keep an inherited SIGINT
+        // ignored even after trap - INT.
+        for (signal, number) in [("TERM", 15), ("KILL", 9)] {
+            let mut child = Command::new("sh")
+                .args(["-c", r#"trap - INT TERM; exec "$@""#, "sh"])
+                .arg(env::current_exe()?)
                 .args(["--exact", name, "--nocapture"])
                 .env("CLI_TEST_CHILD", name)
                 .current_dir(&root.0)
@@ -815,8 +854,8 @@ mod scratch {
                 .find(|p| p.is_dir())
                 .unwrap();
             assert_eq!(fs::read(dir.join("stage/partial"))?, b"live");
-            assert!(Command::new("/bin/kill")
-                .arg(signal)
+            assert!(Command::new("sh")
+                .args(["-c", r#"kill -s "$1" "$2""#, "sh", signal])
                 .arg(child.id().to_string())
                 .status()?
                 .success());
