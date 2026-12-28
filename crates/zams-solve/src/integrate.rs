@@ -7228,6 +7228,24 @@ impl Simulator {
             if trial.is_err() {
                 self.circuit.finish_tral();
             }
+            // A failed ringing probe rejects the whole interval, just like
+            // a failed stage. Only retry at a strictly earlier endpoint.
+            let cutback = || {
+                let shorter =
+                    self.time + self.config.retry_step(h * 0.25).max(self.config.min_step);
+                (h > self.config.min_step && shorter > self.time && shorter < end)
+                    .then_some(shorter)
+            };
+            let can_retry = |e: &TrialFailure| {
+                self.config.adaptive
+                    && attempt < 127
+                    && !crate::circuit::is_fatal_osdi_error(&e.cause)
+            };
+            let mut reject_newton = |stats: &mut Stats| {
+                stats.rejection_reasons.newton += 1;
+                numerical_rejects += 1;
+                sync_tral |= numerical_rejects >= 2;
+            };
             let Trial {
                 hashed,
                 floating_group,
@@ -7265,15 +7283,10 @@ impl Simulator {
                     let retry_euler = method == Method::TrBdf2
                         && self.config.method == Method::Gear2
                         && !retry_bias;
-                    let retry_end =
-                        self.time + self.config.retry_step(h * 0.25).max(self.config.min_step);
+                    let retry_end = cutback();
                     // Retry the original interval only after the normal
                     // Newton path would have returned a terminal error.
-                    let exhausted = !retry_bias
-                        && !retry_euler
-                        && (h <= self.config.min_step
-                            || retry_end <= self.time
-                            || retry_end >= end);
+                    let exhausted = !retry_bias && !retry_euler && retry_end.is_none();
                     let retry_rails = (exhausted || !self.config.adaptive)
                         && attempt < 127
                         // A few minimum steps can pass before the same
@@ -7288,11 +7301,7 @@ impl Simulator {
                         end = first_end;
                         bracket = None;
                         prediction = Prediction::Off;
-                    } else if crate::circuit::is_fatal_osdi_error(&e.cause)
-                        || !self.config.adaptive
-                        || exhausted
-                        || attempt == 127
-                    {
+                    } else if exhausted || !can_retry(&e) {
                         return Err(self
                             .stats
                             .failures
@@ -7303,6 +7312,7 @@ impl Simulator {
                         method = Method::Gear2;
                         bracket = None;
                     } else {
+                        let retry_end = retry_end.unwrap();
                         end = uic
                             .as_mut()
                             .filter(|_| e.newton_time.is_some())
@@ -7311,9 +7321,7 @@ impl Simulator {
                         bracket = None;
                     }
                     if e.newton_time.is_some() {
-                        self.stats.rejection_reasons.newton += 1;
-                        numerical_rejects += 1;
-                        sync_tral |= numerical_rejects >= 2;
+                        reject_newton(&mut self.stats);
                     } else {
                         self.stats.rejection_reasons.other += 1;
                     }
@@ -7561,13 +7569,27 @@ impl Simulator {
             {
                 let direct =
                     mx && !matches!(self.circuit.reduced_preset, Some(crate::ReducedPreset::Ax));
-                self.ringing(end, step_method, &last, ring_err, direct, scratch)
-                    .map_err(|failure| {
-                        failure.record(&mut self.stats.failures, h);
-                        self.stats
-                            .failures
-                            .attach(&self.circuit, failure.diagnose(&self.circuit))
-                    })?
+                match self.ringing(end, step_method, &last, ring_err, direct, scratch) {
+                    Ok(verdict) => verdict,
+                    Err(e) => {
+                        e.record(&mut self.stats.failures, h);
+                        let Some(shorter) =
+                            cutback().filter(|_| e.newton_time.is_some() && can_retry(&e))
+                        else {
+                            return Err(self
+                                .stats
+                                .failures
+                                .attach(&self.circuit, e.diagnose(&self.circuit)));
+                        };
+                        self.circuit.reset_trial_caches(true);
+                        reject_newton(&mut self.stats);
+                        self.stats.rejected += 1;
+                        end = shorter;
+                        bracket = None;
+                        scratch.recycle_trial(&self.circuit, &self.config, stage, last);
+                        continue;
+                    }
+                }
             } else {
                 Ringing::Quiet
             };

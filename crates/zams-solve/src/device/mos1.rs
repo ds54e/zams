@@ -396,18 +396,27 @@ impl Mos1 {
 
         // Smooth the change of active source, with no offset at Vds = 0.
         // The weights are the partials of the smooth maximum w.r.t. u and v.
-        let (u_dep, ws, wd) = if self.gamma == 0. {
-            (sign * (x[1] - x[3]) - b.von, 0., 0.)
+        let (u_dep, ws, wd, shift, wd0) = if self.gamma == 0. {
+            (sign * (x[1] - x[3]) - b.von, 0., 0., 0., 0.)
         } else if self.phi > 0. {
             let span = (u - v).hypot(MEYER_MIN_VDSAT);
             let skew = (u - v) / span;
+            let dep = 0.5 * (u + v + span - MEYER_MIN_VDSAT);
+            // The depletion charge at inversion moves by Cox times the
+            // body-induced threshold shift. Use the same smooth maximum
+            // with zero body effect to obtain that reference and its slope.
+            let span0 = b.vds.hypot(MEYER_MIN_VDSAT);
+            let unbiased =
+                sign * (x[1] - x[source]) - self.vth + 0.5 * (span0 - b.vds - MEYER_MIN_VDSAT);
             (
-                0.5 * (u + v + span - MEYER_MIN_VDSAT),
+                dep,
                 0.5 * (1. + skew),
                 0.5 * (1. - skew),
+                unbiased - dep,
+                0.5 * (1. - b.vds / span0),
             )
         } else {
-            (u, 1., 0.)
+            (u, 1., 0., b.von - self.vth, 0.)
         };
         // Round the positive part of the overdrive only near threshold.
         // Return its value, voltage slope and derivative w.r.t. half-width.
@@ -436,17 +445,20 @@ impl Mos1 {
         let qgb = depletion * depth
             + 0.5 * self.phi * depth * depth
             + (2. / 3.) * (weak - 0.25 * self.phi - mobile);
-        charges[1] += sign * c * qgb;
+        charges[1] += sign * c * (qgb + shift);
         if JAC {
             let cap = c * (depth + (2. / 3.) * (dw - dm));
             if self.gamma == 0. {
                 pair(jq, 1, 3, cap);
             } else {
+                // Only the unused fraction of Cox couples the body to
+                // the gate. Its sign must oppose the gate derivative.
+                let rest = c - cap;
                 for (col, value) in [
                     (1, cap),
-                    (drain, -cap * wd * (1. + body_d)),
-                    (source, -cap * ws * (1. + body_s)),
-                    (3, cap * (ws * body_s + wd * body_d)),
+                    (drain, rest * wd * (1. + body_d) - c * wd0),
+                    (source, rest * ws * (1. + body_s) - c * (1. - wd0)),
+                    (3, -rest * (ws * body_s + wd * body_d)),
                 ] {
                     jq[4 + col] += value;
                     jq[12 + col] -= value;

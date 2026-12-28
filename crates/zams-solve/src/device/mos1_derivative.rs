@@ -158,7 +158,7 @@ impl Mos1 {
             // Meyer uses source overdrive. Ward–Dutton uses the smoothed
             // depletion coordinate, which can differ even in cutoff.
             let dep = if intrinsic {
-                self.depletion_overdrive(&ch, x).v
+                self.depletion_overdrive(&ch, x).0.v
             } else {
                 u.v
             };
@@ -218,20 +218,26 @@ impl Mos1 {
         }
     }
 
-    fn depletion_overdrive(&self, ch: &Channel, x: &[f64]) -> Jet {
-        let Channel { s, u, v, .. } = *ch;
-        if self.gamma == 0. {
-            let mut z = u;
-            z.v = self.sign() * (x[1] - x[3]) - self.vth;
-            z.g[s] = 0.;
-            z.g[3] = -self.sign();
+    fn depletion_overdrive(&self, ch: &Channel, x: &[f64]) -> (Jet, Jet) {
+        let Channel { s, u, v, vds, .. } = *ch;
+        let gate = |pin: usize| {
+            let mut z = Jet::constant(self.sign() * (x[1] - x[pin]) - self.vth);
+            z.g[1] = self.sign();
+            z.g[pin] = -self.sign();
             z.dx = z.g[ch.axis];
             z
+        };
+        if self.gamma == 0. {
+            (gate(3), Jet::default())
         } else {
-            let diff = u - v;
-            let r = diff.v.hypot(MEYER_MIN_VDSAT);
-            let smooth = diff.map(r, diff.v / r, MEYER_MIN_VDSAT.powi(2) / r.powi(3));
-            (u + v + smooth - Jet::constant(MEYER_MIN_VDSAT)).scale(0.5)
+            let span = |diff: Jet| {
+                let r = diff.v.hypot(MEYER_MIN_VDSAT);
+                diff.map(r, diff.v / r, MEYER_MIN_VDSAT.powi(2) / r.powi(3))
+            };
+            let width = Jet::constant(MEYER_MIN_VDSAT);
+            let dep = (u + v + span(u - v) - width).scale(0.5);
+            let unbiased = gate(s) + (span(vds) - vds - width).scale(0.5);
+            (dep, unbiased - dep)
         }
     }
 
@@ -240,7 +246,7 @@ impl Mos1 {
         let mut charges = [Jet::default(); 4];
         let k = Jet::constant;
         let span = 0.5 * MEYER_MIN_VDSAT;
-        let dep = self.depletion_overdrive(ch, x);
+        let (dep, shift) = self.depletion_overdrive(ch, x);
         let depth = if dep.v >= 0. {
             k(0.)
         } else if dep.v <= -self.phi {
@@ -252,7 +258,7 @@ impl Mos1 {
         let mobile = dep.ramp(k(0.5 * span));
         let qgb =
             dep * depth + depth.square().scale(0.5 * self.phi) + (weak - mobile).scale(2. / 3.);
-        charges[3] = qgb.scale(-1.);
+        charges[3] = (qgb + shift).scale(-1.);
         let sheet = u.ramp(k(0.5 * span));
         if sheet.v != 0. {
             let ratio = (u - v).scale(1. / span);

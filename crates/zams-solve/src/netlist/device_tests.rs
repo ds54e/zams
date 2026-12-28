@@ -7,6 +7,142 @@ use crate::{
 const VT: f64 = 1.380649e-23 / 1.602176634e-19 * 300.15;
 
 #[test]
+fn trap_retries_failed_ringing_probe_on_monostable() -> Result<()> {
+    let deck = crate::parse_spice_str(
+        "two-transistor monostable
+         .model qn NPN(is=1e-15 bf=150 cje=4p cjc=2p tf=0.3n tr=20n)
+         .model dt D(is=1e-12 cjo=4p)
+         VP vp 0 5
+         R1 vp c1 2.2k
+         R2 vp c2 1k
+         RB vp b2 68k
+         CT c1 b2 10n
+         RF c2 b1 10k
+         CF c2 b1 10p
+         Q1 c1 b1 0 qn
+         Q2 c2 b2 0 qn
+         VT t 0 PULSE(0 5 1m 1u 1u 10u 5m)
+         CTR t x 1n
+         RX x 0 10k
+         DT x b1 dt
+         .tran 5u 5m",
+        None,
+    )?;
+    let run = |osdi_workers| -> Result<_> {
+        let c = deck.builtin_builder()?.build()?;
+        let out = c.node("c2").unwrap();
+        let mut cfg = deck.transient_config()?;
+        cfg.osdi_workers = osdi_workers;
+        let mut sim = Simulator::new(c, cfg, vec![], true)?;
+        let mut edges = Vec::new();
+        while sim.time < 5e-3 {
+            let (step, _) = sim.step(5e-3)?;
+            let mut p = step.polynomial(out);
+            p.c -= 1.;
+            edges.extend(p.roots().into_iter().map(|u| step.time_at(u)));
+        }
+        assert_eq!(edges.len(), 2);
+        let width = edges[1] - edges[0];
+        assert!((width - 519.8e-6).abs() < 0.1e-6, "{width:e}");
+        assert!(sim.stats.rejection_reasons.newton > 0);
+        Ok((width.to_bits(), sim.trajectory_digest()))
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
+fn shunts_alone_store_charge_on_a_sine_divider() -> Result<()> {
+    for cards in [".options cshunt=1n", "", "C1 in 0 1n\nC2 out 0 1n"] {
+        let deck = crate::parse_spice_str(
+            &format!(
+                "divider\n{cards}\nV1 in 0 SIN(0 1 1meg)\nR1 in out 1k\nR2 out 0 1k\n.tran 1n 1u"
+            ),
+            None,
+        )?;
+        let run = |osdi_workers| -> Result<_> {
+            let mut b = deck.builtin_builder()?;
+            if cards.is_empty() {
+                assert_eq!(b.add_cmin(1e-9), 2);
+            }
+            let c = b.build()?;
+            // Algebraic print-grid projection must be disabled even at zero bias.
+            assert!(c.has_storage());
+            let out = c.node("out").unwrap();
+            let mut cfg = deck.transient_config()?;
+            cfg.osdi_workers = osdi_workers;
+            let mut sim = Simulator::new(c, cfg, vec![], true)?;
+            sim.advance(1e-6)?;
+            // In microseconds, v' + 2v = sin(2πt), v(0) = 0.
+            let w = std::f64::consts::TAU;
+            let expected = w * ((-2_f64).exp() - 1.) / (4. + w * w);
+            let v = sim.voltage(out);
+            assert!((v - expected).abs() < 1e-6, "{cards} {v:e}");
+            Ok((v.to_bits(), sim.trajectory_digest()))
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn spectre_mos1_cutoff_source_kick_is_passive() -> Result<()> {
+    use crate::Method;
+    let c = parse_netlist(
+        "simulator lang=spectre
+         VG (in 0) vsource dc=0 type=dc
+         VD (vd 0) vsource dc=2 type=dc
+         R1 (vd b) resistor r=5k
+         R2 (in g) resistor r=1k
+         RS (s 0) resistor r=300
+         IK (0 s) isource type=pulse val0=0 val1=1u delay=10p rise=10p fall=10p width=100p
+         M1 (b g s 0) nm w=30u l=1u
+         model nm mos1 type=n vto=0.5 kp=200u lambda=0.05 tox=10n cgso=0.3n cgdo=0.3n gamma=0.4 phi=0.7",
+    )?;
+    let [drain, gate, source] = ["b", "g", "s"].map(|name| c.node(name).unwrap());
+    let mut x = c.initial();
+    x[drain.0] = 2.;
+    x[gate.0] = 0.162;
+    for cap in [c.ac_jacobians(0., &x)?.1, c.transient_jacobians(0., &x)?.1] {
+        // The two overlap capacitors cancel for a common shift of d, g, s.
+        // The remaining gate-to-bulk capacitance sets the determinant's sign.
+        let cgb = [drain, gate, source]
+            .map(|pin| cap.get(gate.0, pin.0))
+            .iter()
+            .sum::<f64>();
+        assert!(cgb > 0., "{cgb:e}");
+    }
+    for method in [
+        Method::SpiceTrap,
+        Method::Gear2,
+        Method::BackwardEuler,
+        Method::TrBdf2,
+    ] {
+        let run = |osdi_workers| -> Result<_> {
+            let cfg = Config {
+                method,
+                osdi_workers,
+                max_step: 1e-12,
+                initial_step: 1e-14,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c.worker_clone()?, cfg, vec![], true)?;
+            let mut peak = 0_f64;
+            while sim.time < 1e-9 {
+                sim.step(1e-9)?;
+                peak = peak.max(sim.voltage(source).abs());
+            }
+            // The 1 µA pulse into 300 Ω is long enough to approach 0.3 mV.
+            assert!((0.29e-3..=0.3e-3).contains(&peak), "{method:?} {peak:e}");
+            assert!(sim.voltage(source).abs() < 1e-9);
+            Ok((peak.to_bits(), sim.trajectory_digest()))
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn tunneling_current_and_slope_share_the_reverse_knee() -> Result<()> {
     for (area, copies) in [(1., 1.), (2., 3.)] {
         let c = parse_netlist(&format!(
