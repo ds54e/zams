@@ -5973,6 +5973,20 @@ impl Simulator {
             } else {
                 None
             };
+            // A switch landing is only known to within the time rounding
+            // interval. Bound the corresponding charge by |I| * delta_t.
+            let pulse_charge = |i, rate: f64| {
+                let floor = c.absolute_charge_tolerance(i);
+                if floor > 0.
+                    && c.has_diffusion()
+                    && !c.switches.is_empty()
+                    && (c.diffusion_row(i) || (c.source_branch(i) && !c.has_charge_storage(i)))
+                {
+                    floor.max(8. * f64::EPSILON * t * rate)
+                } else {
+                    0.
+                }
+            };
             let junctions = self
                 .control_diode_current()
                 .then(|| {
@@ -5980,6 +5994,7 @@ impl Simulator {
                         &first,
                         &last,
                         self.config.rtol,
+                        h,
                         self.config.trtol.unwrap_or(7.),
                     )
                 })
@@ -6301,6 +6316,7 @@ impl Simulator {
                                     } else {
                                         self.limit_bias_tolerance(i, h, bias_cap, current_tol, tol)
                                     };
+                                    let tol = tol.max(pulse_charge(i, rate) / h);
                                     // The ramp area measures incremental drive charge
                                     // independent of the capacitor's starting bias.
                                     if startup_trap && t == 0. && qdot[i] == 0. {
@@ -6408,7 +6424,9 @@ impl Simulator {
                                                         .max(last[j].abs()))
                                     })
                                     .sum::<f64>();
-                                (c.absolute_charge_tolerance(i) + weighted).max(1e-18)
+                                (c.absolute_charge_tolerance(i) + weighted)
+                                    .max(crate::circuit::DEVICE_CHARGE_FLOOR)
+                                    .max(pulse_charge(i, qdot[i].abs().max(fe[i].abs())))
                             } else {
                                 0.
                             }
@@ -6433,6 +6451,11 @@ impl Simulator {
                             let interpolated = first[i] + m * (last[i] - first[i]);
                             let scale = c.state_atol(i, self.config.atol)
                                 + self.config.rtol * first[i].abs().max(last[i].abs());
+                            let scale = if c.source_branch(i) {
+                                scale.max(pulse_charge(i, first[i].abs().max(last[i].abs())) / h)
+                            } else {
+                                scale
+                            };
                             Some((LteKind::Algebraic, i, (mid[i] - interpolated).abs() / scale))
                         } else {
                             None
@@ -6449,7 +6472,10 @@ impl Simulator {
                             (
                                 LteKind::Charge,
                                 i,
-                                charge_defect(i) / scale.max(h * c.flow_atol(i)).max(1e-18),
+                                charge_defect(i)
+                                    / scale
+                                        .max(h * c.flow_atol(i))
+                                        .max(crate::circuit::DEVICE_CHARGE_FLOOR),
                             )
                         })
                 };
@@ -7492,7 +7518,11 @@ impl Simulator {
                         (0.85 * err.powf(-1. / 3.)).clamp(0.1, 0.8)
                     };
                     let retry_h = self.config.retry_step(h * reduction);
-                    let retry_end = self.time + retry_h.max(floor);
+                    // A fractional cut can round back to the same endpoint
+                    // even when a shorter representable step is available.
+                    let retry_end = (self.time + retry_h)
+                        .min(end.next_down())
+                        .max(self.time + floor);
                     if retry_end <= self.time || retry_end >= end {
                         return Err(self.stats.failures.attach(
                             &self.circuit,

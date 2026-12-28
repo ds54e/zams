@@ -498,6 +498,209 @@ fn capacitor_ramp_ledger() -> Result<()> {
     Ok(())
 }
 
+fn check_power_diode(text: &str, check: impl Fn(&mut Simulator) -> Result<()>) -> Result<()> {
+    let deck = parse_spice_str(text, None)?;
+    for method in [
+        Method::SpiceTrap,
+        Method::Gear2,
+        Method::BackwardEuler,
+        Method::TrBdf2,
+    ] {
+        let run = |osdi_workers| -> Result<_> {
+            let config = Config {
+                method,
+                osdi_workers,
+                ..deck.transient_config()?
+            };
+            let mut sim = configured_simulator(&deck, config)?;
+            check(&mut sim)?;
+            sim.advance(deck.tran.unwrap().1)?;
+            Ok((
+                sim.trajectory_hash,
+                sim.x.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            ))
+        };
+        assert_eq!(run(1)?, run(4)?, "{method:?}");
+    }
+    Ok(())
+}
+
+// Compare to the ngspice-47 reference voltages, allowing for first-order
+// integration error during conduction with backward Euler.
+fn check_output(sim: &Simulator, v: f64, expected: f64, tol: f64, be_tol: f64) {
+    let method = sim.config.method;
+    let tol = if method == Method::BackwardEuler {
+        be_tol
+    } else {
+        tol
+    };
+    assert!((v - expected).abs() < tol, "{method:?} gave {v} V");
+}
+
+#[test]
+fn power_diode_turnoff_preserves_rc_decay() -> Result<()> {
+    check_power_diode(
+        "Inductive rectifier
+Vin in 0 pulse(0 5 1u 1n 1n 1 2)
+L1 in a 10u
+D1 a out dm
+C1 out 0 1u
+R1 out 0 100
+.model dm d(is=1e-9 n=1 rs=0.1)
+.tran 50n 60u",
+        |sim| {
+            let out = sim.circuit.node("out").unwrap();
+            let current = sim.circuit.branch("l1").unwrap();
+            sim.advance(20e-6)?;
+            let start = sim.voltage(out);
+            assert!(sim.voltage(current).abs() < 2e-9);
+            sim.advance(60e-6)?;
+            let v = sim.voltage(out);
+            check_output(sim, v, 5.2068, 0.0005, 0.05);
+            assert!((v / start - (-0.4_f64).exp()).abs() < 1e-4);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn power_diode_blocking_clamp_releases_to_divider() -> Result<()> {
+    for (diode, rs) in [("D1 sw in dm", 0.02), ("R1 sw j 0.02\nD1 j in dm", 0.)] {
+        check_power_diode(
+            &format!(
+                "Switched divider
+Vin in 0 5
+Vg g 0 pulse(5 0 1.3n 10n 10n 455n 1u)
+Rup in sw 1meg
+S1 sw 0 g 0 sm
+.model sm sw(ron=0.05 roff=1meg vt=2.23 vh=0)
+{diode}
+.model dm d(is=1e-14 rs={rs})
+.tran 5n 1u"
+            ),
+            |sim| {
+                let sw = sim.circuit.node("sw").unwrap();
+                assert!(sim.voltage(sw) < 1e-6);
+                sim.advance(300e-9)?;
+                let v = sim.voltage(sw);
+                // The intrinsic GMIN and reverse leakage raise the midpoint by 1.255 uV.
+                assert!((v - 2.500001255).abs() < 1e-8, "{v}");
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn power_diode_switch_with_only_diffusion_charge() -> Result<()> {
+    for ron in [1., 0.001] {
+        check_power_diode(
+            &format!(
+                "Switched reverse-biased diode
+V1 in 0 5
+Vc c 0 PULSE(0 1 1u 10n 10n 5u 100u)
+.model sm SW(VT=0.5 VH=0.1 RON={ron} ROFF=1meg)
+S1 in a c 0 sm
+R1 a 0 100
+D1 0 a dm
+.model dm D(TT=1n)
+.tran 50n 12u"
+            ),
+            |sim| {
+                let a = sim.circuit.node("a").unwrap();
+                sim.advance(3e-6)?;
+                let v = sim.voltage(a);
+                assert!((v - 500. / (100. + ron)).abs() < 1e-9, "{v}");
+                sim.advance(10e-6)?;
+                assert!((sim.voltage(a) - 500. / 1_000_100.).abs() < 1e-9);
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn power_diode_synchronous_buck_crosses_dead_time() -> Result<()> {
+    check_power_diode(
+        "Synchronous buck with body diodes
+Vin in 0 12
+Vh gh 0 pulse(0 5 20n 5n 5n 400n 1u)
+Vl gl 0 pulse(5 0 0 5n 5n 450n 1u)
+Sh in sw gh 0 sm
+Sl sw 0 gl 0 sm
+.model sm sw(ron=0.02 roff=1meg vt=2.5 vh=0.1)
+Dh sw in db
+Dl 0 sw db
+.model db d(is=1e-12 rs=0.02)
+L1 sw out 4.7u
+C1 out 0 10u
+RL out 0 5
+.tran 5n 20u",
+        |sim| {
+            let out = sim.circuit.node("out").unwrap();
+            sim.advance(19.9e-6)?;
+            check_output(sim, sim.voltage(out), 8.42816, 0.00005, 0.005);
+            Ok(())
+        },
+    )
+}
+
+// Integrate each dense quadratic exactly over the measurement window.
+fn average_output(sim: &mut Simulator, start: f64, stop: f64) -> Result<f64> {
+    let out = sim.circuit.node("out").unwrap();
+    sim.advance(start)?;
+    let mut area = 0.;
+    while sim.time < stop {
+        let step = sim.step(stop)?.0;
+        let v = |u| step.node_at(out, u);
+        area += (step.end - step.start) * (v(0.) + 4. * v(0.5) + v(1.)) / 6.;
+    }
+    Ok(area / (stop - start))
+}
+
+#[test]
+fn power_diode_half_wave_rectifier_repeats_turnoff() -> Result<()> {
+    check_power_diode(
+        "Half-wave rectifier with source inductance
+Vin in 0 SIN(0 12 50k)
+L1 in a 1u
+D1 a out dm
+C1 out 0 10u
+R1 out 0 20
+.model dm d(is=1e-9 rs=0.05)
+.tran 50n 100u",
+        |sim| {
+            let average = average_output(sim, 80e-6, 100e-6)?;
+            check_output(sim, average, 10.5539, 0.002, 0.04);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn power_diode_buck_recovers_diffusion_charge() -> Result<()> {
+    check_power_diode(
+        "Buck converter with diffusion charge
+Vin in 0 5
+Vg g 0 PULSE(0 1 0 10n 10n 0.5u 1u)
+.model sw SW(VT=0.5 VH=0.1 RON=0.1 ROFF=1meg)
+S1 in sw g 0 sw
+D1 0 sw dm
+.model dm D(IS=1e-12 RS=20m TT=5n)
+L1 sw out 10u
+C1 out 0 10u
+RL out 0 5
+.tran 20n 40u",
+        |sim| {
+            let average = average_output(sim, 30e-6, 40e-6)?;
+            check_output(sim, average, 3.46189, 0.0005, 0.005);
+            Ok(())
+        },
+    )
+}
+
 #[test]
 fn diode_clamp_trap_is_independent_of_the_dc_return() -> Result<()> {
     let run = |rail, workers| -> Result<_> {

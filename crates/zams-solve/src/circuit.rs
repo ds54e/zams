@@ -120,6 +120,7 @@ use osdi::{Libraries, Native};
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 pub use thermal::{ThermalAudit, ThermalStatus};
 pub(crate) const SPICE_STORAGE_REFERENCE: f64 = 1e-14;
+pub(crate) const DEVICE_CHARGE_FLOOR: f64 = 1e-18;
 const THERMAL_X_ATOL: f64 = 1e-4; // K
 const THERMAL_F_ATOL: f64 = 1e-9; // W
 const THERMAL_Q_FLOOR: f64 = 1e-20; // J, including algebraic thermal rows
@@ -610,6 +611,7 @@ enum DiodeInstance {
 #[derive(Clone, Debug)]
 struct Diode {
     charge_device: Option<usize>,
+    diffusion_only: bool,
     gmin_cap: f64,
     kf: f64,
     af: f64,
@@ -1319,7 +1321,7 @@ impl CapacitorIc {
 /// can request several analyses with different matrix requirements.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SeriesBranchMode {
-    /// Keep the original microohm threshold for transient and harmonic balance.
+    /// Protect nonlinear terminals and blocking junctions in transient circuits.
     #[default]
     Standard,
     /// Protect reverse junction currents at the operating point.
@@ -1763,7 +1765,10 @@ impl CircuitBuilder {
         }
         let limit = match self.series_branch_mode {
             SeriesBranchMode::SmallSignal => 1e-3,
-            SeriesBranchMode::Standard | SeriesBranchMode::Dc => 1e-6,
+            // At 1 S an ulp on the diagonal already exceeds 1e-4 of
+            // the default 1 pS junction shunt. Screen the terminals below.
+            SeriesBranchMode::Standard => 1.,
+            SeriesBranchMode::Dc => 1e-6,
         };
         if r <= limit && p != GROUND && n != GROUND && self.valid_port_pair(p, n) {
             // Nonlinear terminals may be registered later.
@@ -1892,13 +1897,29 @@ impl CircuitBuilder {
                 }
             }
         }
+        // A winding at zero current or an open switch can leave a
+        // reverse-biased junction as the only return. Keep the link
+        // current explicit so G*V cancellation cannot swamp leakage.
+        // Match both intrinsic RS and an equivalent external R card.
+        let mut blocking = std::collections::BTreeSet::new();
+        if self.series_branch_mode == SeriesBranchMode::Standard
+            && (!self.inductors.is_empty() || !self.switches.is_empty())
+        {
+            for d in &self.diodes {
+                if d.area > 0. && d.charge_device.is_none() {
+                    blocking.extend([d.p, d.n]);
+                }
+            }
+        }
         for (index, term, start) in std::mem::take(&mut self.stiff_links) {
             let (p, n, r) = self.resistors[index];
-            let promote = self.probe_stiff_links
-                || match &weak {
-                    Some(links) => links[term],
-                    None => terminals.contains(&p) || terminals.contains(&n),
-                };
+            let promote = match &weak {
+                Some(links) => self.probe_stiff_links || links[term],
+                None if r <= 1e-6 => {
+                    self.probe_stiff_links || terminals.contains(&p) || terminals.contains(&n)
+                }
+                None => blocking.contains(&p) || blocking.contains(&n),
+            };
             if !promote {
                 continue;
             }
@@ -2683,6 +2704,7 @@ impl CircuitBuilder {
             .push(DiodeInstance::Standard(self.diodes.len()));
         self.diodes.push(Diode {
             charge_device,
+            diffusion_only: area > 0. && cap.diffusion_only(),
             gmin_cap,
             kf: if area > 0. { kf } else { 0. },
             af: model.af,
@@ -3228,6 +3250,53 @@ impl CircuitBuilder {
         Ok(loops)
     }
 
+    // With no depletion charge, a reverse-biased diode can have only
+    // TT * GMIN left. At a switch edge its displacement current can
+    // settle within a few time ulps. Apply the same charge resolution
+    // to both junction plates and to the currents feeding that switch.
+    fn switched_diffusion_rows(&self) -> std::collections::BTreeSet<Node> {
+        use std::collections::BTreeSet;
+        let mut rows = BTreeSet::new();
+        if self.switches.is_empty() || !self.diodes.iter().any(|d| d.diffusion_only) {
+            return rows;
+        }
+        let switches = self
+            .switches
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.hysteresis >= 0.);
+        let terminals: BTreeSet<_> = switches
+            .clone()
+            .flat_map(|(_, s)| [s.p, s.n])
+            .filter(|&pin| pin != GROUND)
+            .collect();
+        let mut junctions = BTreeSet::new();
+        for d in self.diodes.iter().filter(|d| d.diffusion_only) {
+            let p = d.series_resistor.map_or(d.p, |i| self.resistors[i].0);
+            if terminals.contains(&p) || terminals.contains(&d.n) {
+                rows.extend([d.p, d.n]);
+                junctions.extend([p, d.n]);
+            }
+        }
+        junctions.remove(&GROUND);
+        let mut supplies = BTreeSet::new();
+        for (index, s) in switches {
+            if junctions.contains(&s.p) || junctions.contains(&s.n) {
+                supplies.extend([s.p, s.n]);
+                rows.extend(self.switch_branches.get(&index));
+            }
+        }
+        supplies.remove(&GROUND);
+        for law in self.kvl.iter().filter(|law| law.is_voltage_source) {
+            let (_, _, p, n, _) = self.linear_branches[law.voltage_term];
+            if supplies.contains(&p) || supplies.contains(&n) {
+                rows.insert(law.row);
+            }
+        }
+        rows.remove(&GROUND);
+        rows
+    }
+
     fn assemble(mut self, live: Option<Circuit>) -> Result<Circuit> {
         if let Some(e) = self.names.failure.take() {
             return Err(e);
@@ -3416,6 +3485,7 @@ impl CircuitBuilder {
         {
             return Err(error("invalid circuit data"));
         }
+        let pulse_rows = self.switched_diffusion_rows();
         let mut breaks = Vec::new();
         let mut source_jumps = self.current_jumps;
         let mut pulse_resets = Vec::new();
@@ -3557,6 +3627,9 @@ impl CircuitBuilder {
                 return Err(error("invalid charge LTE allowance"));
             }
             atol[node.0] = value;
+        }
+        for Node(i) in pulse_rows {
+            atol[i] = atol[i].max(DEVICE_CHARGE_FLOOR);
         }
         for Node(i) in self.auxiliary_rows {
             if atol[i] > 0.
@@ -21001,6 +21074,7 @@ impl Circuit {
         first: &'a [f64],
         last: &'a [f64],
         rtol: f64,
+        h: f64,
         trtol: f64,
     ) -> impl Iterator<Item = (usize, f64)> + Clone + 'a {
         self.core.diodes.iter().map(move |d| {
@@ -21008,6 +21082,13 @@ impl Circuit {
             let (v1, i1, g1) = d.operating_point(last);
             let tol = self.current_tolerance() + rtol * i0.abs().max(i1.abs());
             let row = if d.p == GROUND { d.n } else { d.p };
+            // An error in mean junction current transfers h times that
+            // error in charge, including during reverse recovery.
+            let tol = if d.diffusion_only && row != GROUND {
+                tol.max(self.core.q.atol[row.0] / h)
+            } else {
+                tol
+            };
             (row.0, ((v1 - v0) * (g1 - g0)).abs() / (12. * trtol * tol))
         })
     }

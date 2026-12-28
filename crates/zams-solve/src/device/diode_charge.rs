@@ -330,6 +330,10 @@ impl DiodeCapacitance {
         self.cjo != 0. || self.tt != 0.
     }
 
+    pub(crate) fn diffusion_only(self) -> bool {
+        self.cjo == 0. && self.tt != 0.
+    }
+
     /// Fixed-voltage derivatives of (stored charge, incremental capacitance).
     /// Omit depletion columns entirely for a conduction- or diffusion-only diode.
     pub(crate) fn depletion_partials(self, v: f64) -> Option<[(&'static str, f64, f64, f64); 3]> {
