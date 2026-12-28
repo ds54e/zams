@@ -342,11 +342,11 @@ impl ControlChecks {
         let mut duration = stop;
         while let Err(e) = result {
             let reason = e.to_string();
-            // Diode and native errors can name the bound device without a path.
+            // Look up name-only errors in the original deck so a repeated
+            // rejection still identifies the device after its removal.
             let origin = diagnostic_origin(&reason).or_else(|| {
                 let (name, _) = reason.split_once(": ")?;
-                retry
-                    .elements()
+                deck.elements()
                     .iter()
                     .find(|e| e.name == name)?
                     .location
@@ -395,11 +395,25 @@ impl ControlChecks {
             result = if has_fmax {
                 retry.noise_config(circuit, &flags, duration)
             } else {
-                retry.transient_noise_settings(&flags, duration)
+                // The placeholder fmax is only for checking settings. Parse
+                // flicker separately without enabling device validation.
+                retry
+                    .transient_noise_settings(&flags, duration)
+                    .and_then(|config| {
+                        retry.flicker_enabled(&flags)?;
+                        Ok(config)
+                    })
             };
         }
         unlocated
     }
+}
+
+fn is_model_noise_refusal(reason: &str) -> bool {
+    // Model validation reports "<source>: <device>: <refusal>".
+    reason
+        .rsplit_once(": ")
+        .is_some_and(|(_, refusal)| refusal.contains("noise"))
 }
 
 // A built-in MOS can fail DeckPlan::validate_models before either planner
@@ -463,7 +477,14 @@ fn noise_inputs(deck: &deck::LoadedDeck) -> Result<deck::LoadedDeck> {
                     kelvin: *kelvin,
                 },
             },
-            _ => continue,
+            Extra::FileSource { .. }
+            | Extra::CurrentSwitch { .. }
+            | Extra::Resistor(..)
+            | Extra::Nodeset(..)
+            | Extra::Linear { .. }
+            | Extra::Behavior { .. }
+            | Extra::Laplace { .. }
+            | Extra::Mutual(..) => continue,
         };
         retry.extra.push((copy, origin.clone()));
     }
@@ -1228,7 +1249,7 @@ fn run_with_output(args: &[String], mut out: impl Write) -> Result<ExitCode> {
             flags.get("--analysis").map(String::as_str),
             None | Some("tran" | "trannoise")
         ) && e.is::<crate::outcome::CliError>()
-            && reason.contains("noise")
+            && is_model_noise_refusal(&reason)
         {
             if let Ok(mut recovered) = model_noise_issues(&path, &flags) {
                 // Only merge a replay that reproduces the original refusal.
@@ -1338,8 +1359,12 @@ mod tests {
     }
 
     fn check_tail(cards: &str, args: &[&str], issues: &[&str]) -> Result<()> {
+        check_tail_in("noise.sp", cards, args, issues)
+    }
+
+    fn check_tail_in(file: &str, cards: &str, args: &[&str], issues: &[&str]) -> Result<()> {
         let dir = Scratch::new()?;
-        let path = dir.0.join("noise.sp");
+        let path = dir.0.join(file);
         let src = format!("* RC\nR1 out 0 1k\nC1 out 0 1p\n.tran 1n 1u\n{cards}");
         std::fs::write(&path, format!("{src}\n.end\n"))?;
         let mut flags = vec![path.display().to_string(), "--json".into()];
@@ -1622,6 +1647,29 @@ X1 out cell
             Some("--noise-scale: invalid scalar fmax"),
         )?;
         check(".trannoise fmax=0 scale=-1", &[], Some(fmax))
+    }
+
+    #[test]
+    fn trannoise_checks_flicker_after_bad_seed_without_fmax() -> Result<()> {
+        check_tail(
+            ".model dm d(kf=1e-24)\nD1 out 0 dm\n\
+             .options trannoise_seed=-1\n.options trannoise_flicker=maybe",
+            &[],
+            &["--noise-seed", "flicker requires yes or no"],
+        )
+    }
+
+    #[test]
+    fn trannoise_mos_refusals_do_not_depend_on_the_filename() -> Result<()> {
+        assert!(!is_model_noise_refusal("noise.sp:8: m1: unknown model"));
+        let refusal = "built-in level-1 MOS (MOS1) does not support periodic or transient noise";
+        check_tail_in(
+            "mos_check.sp",
+            ".model mn nmos(level=1)\n.model mp pmos(level=1)\n.trannoise fmax=1g\n\
+             M1 out out 0 0 mn\nM2 out out 0 0 mp",
+            &[],
+            &[&format!("m1: {refusal}"), &format!("m2: {refusal}")],
+        )
     }
 
     #[test]
