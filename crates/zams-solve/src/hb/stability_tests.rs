@@ -102,7 +102,7 @@ fn frozen_step_batches_replay_every_phase_in_order() {
     // A fast pencil shift at every phase, with a short last batch.
     let samples = rotation(1031, -1500.);
     let radius = |workers| {
-        let (r, resolved) = log_radius(&samples, 1., &[None; 2], None, true, workers)
+        let (r, resolved) = log_radius(&samples, 1., &[None; 2], None, true, workers, 1)
             .unwrap()
             .unwrap();
         assert!(r.is_finite() && r < 0.);
@@ -111,6 +111,26 @@ fn frozen_step_batches_replay_every_phase_in_order() {
     let expected = radius(1);
     assert_eq!(radius(4), expected);
     assert_eq!(radius(8), expected);
+}
+
+#[test]
+fn faster_propagation_keeps_the_frozen_growth_screen() {
+    let mut samples = rotation(64, 1.);
+    for (g, _) in &mut samples {
+        g.add(1, 0, 49.);
+        g.add(0, 1, -49.);
+    }
+    // The growing pair rotates 50/64 radians per sample. Two substeps
+    // bring it below half a radian only on the propagation mesh.
+    let substeps = ringing_substeps(&samples, 1.);
+    assert_eq!(substeps, 2);
+    for workers in [1, 4] {
+        assert!(
+            log_radius(&samples, 1., &[None; 2], None, true, workers, substeps)
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 #[test]

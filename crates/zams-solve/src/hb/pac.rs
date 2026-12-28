@@ -491,6 +491,10 @@ pub(super) fn unresolved(
     } else {
         0.
     };
+    check_bins(peak, ac, bins)
+}
+
+fn check_bins(peak: f64, ac: f64, bins: impl Iterator<Item = (Z, Z)>) -> Option<usize> {
     let floor = 32. * f64::EPSILON * peak;
     bins.enumerate().position(|(h, (a, b))| {
         let allowance = (1e-8 * a.abs()).max(if h == 0 { 0. } else { ac });
@@ -514,7 +518,36 @@ fn checked_spectrum(
     let coefficients = bins
         .iter()
         .map(|bin| (fine[bin.fine], coarse[bin.coarse] * bin.derotate));
-    if let Some(h) = unresolved(peak, knee, coefficients) {
+    if let Some(h) = unresolved(peak, knee, coefficients.clone()) {
+        // Compact-model derivatives can lose digits to cancellation at
+        // each phase. On the uniform single-tone grids, estimate that
+        // entry's broadband floor from the median above K on the full
+        // FFT. An isolated folded tone cannot set the median. Bound the
+        // allowance by the retained AC signal and keep DC independent.
+        let n = coarse.len();
+        if h != 0
+            && !knee
+            && n.is_power_of_two()
+            && fine.len() == super::tangent::verification_count(n)
+        {
+            let mut tail: Vec<_> = coarse[n / 4..=n / 2].iter().map(|z| z.abs()).collect();
+            let mid = tail.len() / 2;
+            let median = *tail.select_nth_unstable_by(mid, f64::total_cmp).1;
+            let retained = coefficients
+                .clone()
+                .skip(1)
+                .map(|(a, _)| a.abs())
+                .fold(0., f64::max);
+            // The independent odd grid uses a direct complex sum. Its
+            // accumulation error is absent from the radix-two estimate.
+            let dft = 2. * fine.len() as f64 * f64::EPSILON * peak;
+            let ac = (dft + 8. * median)
+                .min(super::VERIFY_RTOL * retained)
+                .min(1e-10 * peak);
+            if median.is_finite() && check_bins(peak, ac, coefficients).is_none() {
+                return Ok(());
+            }
+        }
         return Err(error(format!(
             "unresolved HB PAC Jacobian harmonic {h} on {} and {} samples",
             coarse.len(),
@@ -1218,7 +1251,33 @@ mod pxf_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::overlapping_grids;
+    use super::*;
+
+    #[test]
+    fn isolated_weak_alias_is_not_a_jacobian_noise_floor() {
+        // A 62nd harmonic folds into h=2 on the 64-point grid only.
+        let samples = |n| {
+            (0..n)
+                .map(|j| {
+                    let t = TAU * j as f64 / n as f64;
+                    Z::new(1. + 0.25 * t.cos() + 1e-11 * (62. * t).cos(), 0.)
+                })
+                .collect::<Vec<_>>()
+        };
+        let layout = ConversionLayout::single_tone(9, 0., ChargeKnees::default());
+        let err = checked_spectrum(
+            &mut samples(129),
+            &mut samples(64),
+            &layout.bins,
+            false,
+            &|a, b| {
+                fft(a, false);
+                fft(b, false);
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Jacobian harmonic 2"), "{err}");
+    }
 
     #[test]
     fn decimal_half_harmonics_allow_for_frequency_roundoff() {

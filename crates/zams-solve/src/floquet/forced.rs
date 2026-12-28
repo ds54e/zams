@@ -66,22 +66,26 @@ fn stationary_winding_probe(sim: &Simulator, cfg: Shooting) -> Option<Shooting> 
 }
 
 // A purely algebraic LO can still swing. Require every storage state to
-// stay at its DC value and every endpoint to repeat within the ordinary
-// shooting cancellation floor. Any real excursion uses normal shooting.
-fn storage_at_rest(sim: &Simulator, orbit: &shooting::ForcedOrbit, period: f64) -> bool {
+// stay at its DC value. At the strobe, algebraic winding voltages also
+// inherit the probe's flux/h cancellation floor, capped by the user atol.
+fn storage_at_rest(sim: &Simulator, orbit: &shooting::ForcedOrbit, probe: Shooting) -> bool {
     let mut peak = 0_f64;
     let mut motion = 0_f64;
+    let mut strobe = 0_f64;
     let mut steps = 0;
     for (t, x) in orbit.samples().skip(1) {
         steps += 1;
         for (i, &v) in x.iter().enumerate() {
             peak = peak.max(v.abs());
-            if sim.circuit.differential(i) || t == sim.time + period {
+            if t == sim.time + probe.period {
+                strobe = strobe.max((v - sim.x[i]).abs());
+            } else if sim.circuit.differential(i) {
                 motion = motion.max((v - sim.x[i]).abs());
             }
         }
     }
-    motion <= (8. * (steps as f64).sqrt()).max(64.) * f64::EPSILON * peak
+    let floor = (8. * (steps as f64).sqrt()).max(64.) * f64::EPSILON * peak;
+    motion <= floor && strobe <= floor.max(probe.atol)
 }
 
 /// A driven periodic solution and its factored small-signal analyses.
@@ -122,9 +126,7 @@ impl ForcedOrbit {
         let shoot = |sim: &Simulator| {
             if let Some(probe) = stationary_winding_probe(sim, cfg) {
                 match solve(sim, probe) {
-                    Ok(orbit) if storage_at_rest(sim, &orbit, cfg.period) => {
-                        return Ok(Self(orbit))
-                    }
+                    Ok(orbit) if storage_at_rest(sim, &orbit, probe) => return Ok(Self(orbit)),
                     Err(e) if crate::circuit::is_fatal_osdi_error(&e) => return Err(e),
                     _ => (),
                 }
@@ -175,6 +177,35 @@ impl ForcedOrbit {
         shoot(sim)
     }
 
+    /// Response to the MNA drive phasor referenced to the initial strobe.
+    pub fn pac(
+        &self,
+        hz: f64,
+        rhs: &[Complex64],
+        probe: impl Into<(Node, Node)>,
+        sideband: i32,
+    ) -> Result<PacPoint> {
+        let probe = probe.into();
+        let result = self.0.pac(hz, rhs, probe, sideband);
+        if matches!(&result, Err(crate::api::AmsError::ProtocolViolation(s))
+            if s == "periodic GMRES failed to converge" && self.hb_report().is_none())
+        {
+            // After subtracting direct feedthrough, a stiff period can
+            // leave only subnormal carried state. Lift the entire linear
+            // sweep by a power of two so GMRES can measure its residual.
+            // Keep the original error if the scaled solve also fails.
+            let scale = 2_f64.powi(64);
+            let scaled: Vec<_> = rhs.iter().map(|&v| v * scale).collect();
+            if let Ok(p) = self.0.pac(hz, &scaled, probe, sideband) {
+                return Ok(PacPoint {
+                    strobe: p.strobe * scale.recip(),
+                    sideband: p.sideband * scale.recip(),
+                });
+            }
+        }
+        result
+    }
+
     readouts! {
         /// Require decay before publishing the forced waveform or conversion.
         fn require_stable() -> Result<()>;
@@ -188,8 +219,6 @@ impl ForcedOrbit {
         fn samples() -> impl Iterator<Item = (f64, &[f64])>;
         /// Unit-source gains to one output for signed input bands relative to hz.
         fn pxf(hz: f64, probe: impl Into<(Node, Node)>, bands: &[i32]) -> Result<crate::XfTable>;
-        /// Response to the MNA drive phasor referenced to the initial strobe.
-        fn pac(hz: f64, rhs: &[Complex64], probe: impl Into<(Node, Node)>, sideband: i32) -> Result<PacPoint>;
         /// One-sided output PSD per Hz from independent sources in fixed order.
         fn pnoise(hz: f64, probe: impl Into<(Node, Node)>, readout: NoiseReadout,
             sources: impl FnMut(f64, &[f64]) -> Result<Vec<NoiseSource>>) -> Result<f64>;

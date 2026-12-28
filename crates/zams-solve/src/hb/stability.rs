@@ -809,7 +809,7 @@ impl Circuit {
                 &self.core.current_rows,
             );
         }
-        dense_growth_frequency(&pencil, &rows, h)
+        dense_frequency(&pencil, &rows, h, false)
     }
 }
 
@@ -855,7 +855,7 @@ fn sparse_growth_frequency(
                 "event oscillation check exceeds the dense block budget".into(),
             ));
         }
-        let Some(frequency) = dense_growth_frequency(&sub, &rows, h)? else {
+        let Some(frequency) = dense_frequency(&sub, &rows, h, false)? else {
             return Ok(None);
         };
         omega = omega.max(frequency);
@@ -1004,7 +1004,12 @@ fn scaled_diagonal_dominance(comparison: &Matrix) -> bool {
 
 // Nonzero eigenvalues of alpha C(G+alpha C)^-1 are alpha/(alpha-s).
 // Zero modes are algebraic constraints, not infinite growth rates.
-fn dense_growth_frequency(pencil: &Jacobian, rows: &[usize], h: f64) -> Result<Option<f64>> {
+fn dense_frequency(
+    pencil: &Jacobian,
+    rows: &[usize],
+    h: f64,
+    include_damped: bool,
+) -> Result<Option<f64>> {
     let mut step = StepScratch::new(pencil.0.dim(), rows.len(), 0);
     let mut alpha = h.recip();
     if step.driven(pencil, rows, &[], alpha, alpha).is_err() {
@@ -1013,7 +1018,7 @@ fn dense_growth_frequency(pencil: &Jacobian, rows: &[usize], h: f64) -> Result<O
     }
     let mut omega = 0_f64;
     let too_fast = any_step_mode(&step.charge, |b| {
-        if b.im != 0. && b.norm2() >= b.re - 64. * f64::EPSILON * b.abs() {
+        if b.im != 0. && (include_damped || b.norm2() >= b.re - 64. * f64::EPSILON * b.abs()) {
             omega = omega.max(alpha * (b.im / b.norm2()).abs());
         }
         growing_pole(b, 0.5 / (alpha * h))
@@ -1796,7 +1801,8 @@ impl Circuit {
             };
             let fine = sample(count, 0.)?;
             let mut history = mask.and_then(|_| SampledDrive::new(self, &fine, &initial_samples));
-            let mut previous = log_radius(&fine, f0, &shunts, mask, false, 1)?;
+            let substeps = ringing_substeps(&fine, f0);
+            let mut previous = log_radius(&fine, f0, &shunts, mask, false, 1, substeps)?;
             let mut stable = false;
             let mut extrapolated = None::<f64>;
             for i in 1..=5 {
@@ -1806,8 +1812,15 @@ impl Circuit {
                 let m = count << i;
                 let mesh = sample(m, 0.5)?;
                 let observed = history.as_mut().map_or(Ok(None), |h| h.refined(&mesh, i))?;
-                let current =
-                    log_radius(&mesh, f0, &shunts, observed.as_ref().or(mask), i >= 4, 1)?;
+                let current = log_radius(
+                    &mesh,
+                    f0,
+                    &shunts,
+                    observed.as_ref().or(mask),
+                    i >= 4,
+                    1,
+                    substeps,
+                )?;
                 if let (Some((a, _)), Some((b, resolved))) = (previous, current) {
                     let error_bound = if a == b {
                         GROWTH_TOL
@@ -2264,6 +2277,7 @@ impl<'c> FloatingPlan<'c> {
 // A worker factors a contiguous run of phases. Only the resulting maps
 // are retained until propagation, so there are two LU workspaces per lane.
 struct FrozenSteps {
+    substeps: usize,
     poles: Option<StepScratch>,
     step: StepScratch,
     maps: Vec<FrozenMap>,
@@ -2291,15 +2305,38 @@ impl FrozenSteps {
         {
             return if last { Err(e) } else { Ok(false) };
         }
-        // Both stages of TR-BDF2 use the same shifted pencil. Keep
-        // the frozen non-decaying pole cutoff at |s| h = 1/2.
-        let shift = 2. * alpha / crate::GAMMA;
+        // Subdivide propagation only. The frozen non-decaying pole
+        // cutoff |s| h = 1/2 still uses the full phase interval h.
+        let shift = 2. * alpha * self.substeps as f64 / crate::GAMMA;
         Ok(self.step.driven(sample, rows, &[], shift, shift).is_ok()
             && !any_step_mode(&self.step.charge, |b| {
                 b.norm2() >= b.re - 64. * f64::EPSILON * b.abs()
-                    && (b - Z::new(1., 0.)).abs() > (crate::GAMMA / 4.) * b.abs()
+                    && (b - Z::new(1., 0.)).abs()
+                        > (crate::GAMMA / (4. * self.substeps as f64)) * b.abs()
             })?)
     }
+}
+
+// A fast pair can lose more to TR-BDF2 damping than to physical loss.
+// Aim for half a radian on the initial propagation mesh. Reuse each
+// frozen factor for up to four substeps and double the phase grid as
+// before. This is only a sizing hint, never a stability certificate.
+fn ringing_substeps(samples: &[Jacobian], f0: f64) -> usize {
+    let rows = charge_rows(samples);
+    if rows.len() < 2 {
+        return 1;
+    }
+    // Reserve the entire phase budget. In particular, a long beat
+    // period can already need the last mesh for its second bound.
+    let limit = MAX_DRIVEN_WORK / MAX_DRIVEN_SAMPLES as u128 / (rows.len() as u128).pow(3);
+    if limit < 2 {
+        return 1;
+    }
+    let h = (f0 * samples.len() as f64).recip();
+    let Ok(Some(omega)) = dense_frequency(&samples[0], &rows, h, true) else {
+        return 1;
+    };
+    (2. * omega * h).ceil().clamp(1., limit.min(4) as f64) as usize
 }
 
 // Scale the entire fundamental matrix, preserving the eigenvectors. Compare
@@ -2312,6 +2349,7 @@ fn log_radius(
     driven: Option<&DrivenSlots>,
     last: bool,
     workers: usize,
+    substeps: usize,
 ) -> Assessment<Option<(f64, bool)>> {
     let rows = charge_rows(samples);
     let n = rows.len();
@@ -2325,6 +2363,11 @@ fn log_radius(
             step.driven(sample, &rows, &[], 0., 1.)?;
         }
         return Ok(Some((f64::NEG_INFINITY, true)));
+    }
+    // Refinement may expose additional charge rows after sizing.
+    if substeps > 1 && (n as u128).pow(3) * (2 * samples.len() * substeps) as u128 > MAX_DRIVEN_WORK
+    {
+        return Err(error("driven Floquet propagation exceeds the dense work limit").into());
     }
     let alpha = f0 * samples.len() as f64;
     let mut phi = vec![vec![0.; n]; n];
@@ -2350,6 +2393,7 @@ fn log_radius(
     };
     let mut steps: Vec<_> = (0..lanes)
         .map(|_| FrozenSteps {
+            substeps,
             poles: None,
             step: StepScratch::new(samples[0].0.dim(), n, 0),
             maps: (0..span)
@@ -2401,30 +2445,32 @@ fn log_radius(
                 return Ok(None);
             }
             blocks.observe(&map.charge);
-            // Freeze the pencil at this phase. For its resolvent B the
-            // trapezoidal stage is (2B-I)q. Fold it into the BDF2 history
-            // and reuse B, retaining stiff decay without Euler's O(h)
-            // artificial damping of a rapidly rotating pair.
-            propagate(&map.charge, &phi, &mut next);
-            for (v, &q) in next.iter_mut().flatten().zip(phi.iter().flatten()) {
-                *v = q + (1. + std::f64::consts::SQRT_2) * (*v - q);
-            }
-            propagate(&map.charge, &next, &mut phi);
-            let norm = phi.iter().flatten().fold(0_f64, |peak, x| {
-                if x.is_finite() {
-                    peak.max(x.abs())
-                } else {
-                    f64::INFINITY
+            for _ in 0..substeps {
+                // Freeze the pencil at this phase. For its resolvent B the
+                // trapezoidal stage is (2B-I)q. Fold it into the BDF2 history
+                // and reuse B, retaining stiff decay without Euler's O(h)
+                // artificial damping of a rapidly rotating pair.
+                propagate(&map.charge, &phi, &mut next);
+                for (v, &q) in next.iter_mut().flatten().zip(phi.iter().flatten()) {
+                    *v = q + (1. + std::f64::consts::SQRT_2) * (*v - q);
                 }
-            });
-            if !norm.is_finite() {
-                return Err(error("non-finite scaled Floquet product").into());
-            }
-            if norm > 0. {
-                for x in phi.iter_mut().flatten() {
-                    *x /= norm;
+                propagate(&map.charge, &next, &mut phi);
+                let norm = phi.iter().flatten().fold(0_f64, |peak, x| {
+                    if x.is_finite() {
+                        peak.max(x.abs())
+                    } else {
+                        f64::INFINITY
+                    }
+                });
+                if !norm.is_finite() {
+                    return Err(error("non-finite scaled Floquet product").into());
                 }
-                log_scale += norm.ln();
+                if norm > 0. {
+                    for x in phi.iter_mut().flatten() {
+                        *x /= norm;
+                    }
+                    log_scale += norm.ln();
+                }
             }
         }
     }
@@ -2578,7 +2624,16 @@ fn assess_driven(
         // (e.g. cutoff). Keep the variation requirement for arbitrary laws.
         let mask = driven.as_ref().filter(|_| !intrinsic_devices(c));
         let mut history = mask.and_then(|_| SampledDrive::new(c, &fine, &[]));
-        let mut previous = log_radius(&fine, orbit.frequency_hz, &shunts, mask, false, workers)?;
+        let substeps = ringing_substeps(&fine, orbit.frequency_hz);
+        let mut previous = log_radius(
+            &fine,
+            orbit.frequency_hz,
+            &shunts,
+            mask,
+            false,
+            workers,
+            substeps,
+        )?;
         let mut stable = false;
         let mut extrapolated = None::<f64>;
         for i in 1..=5 {
@@ -2610,6 +2665,7 @@ fn assess_driven(
                 observed.as_ref().or(mask),
                 i >= 4,
                 workers,
+                substeps,
             )?;
             if let (Some((a, _)), Some((b, resolved))) = (previous, current) {
                 let error_bound = if a == b {
