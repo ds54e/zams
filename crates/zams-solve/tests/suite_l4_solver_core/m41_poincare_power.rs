@@ -267,6 +267,90 @@ fn event_map_matches_fd_and_tran() {
     }
 }
 
+#[test]
+fn capacitive_switch_node_cycle_work() {
+    let diode = "D1 0 sw dd\n.model dd d is=1e-9 rs=0.02";
+    let cap = "Csw sw 0 100p";
+    let sync = "S2 sw 0 0 ck sl on\n.model sl sw(ron=0.05 roff=1meg vt=-0.5 vh=0)";
+    let cjo = |value: &str| format!("{diode} cjo={value}");
+    let linear = format!("{diode}\n{cap}");
+    // Transient averages over 390..400 us, in watts. Measure the high-side
+    // loss as -v(in,sw)*i(Vin) and the series loss as 0.02*i(Vd)^2 with
+    // a zero-volt ammeter Vd in series with D1.
+    for (low, supply, load, loss, series) in [
+        (cjo("10f"), 6.829, 6.476, 0.03267, Some(0.01303)),
+        (cjo("10p"), 6.830, 6.476, 0.03300, Some(0.01316)),
+        (cjo("100p"), 6.838, 6.481, 0.03598, Some(0.01434)),
+        (linear, 6.850, 6.489, 0.04070, Some(0.01303)),
+        (format!("{sync}\n{cap}"), 7.144, 7.057, 0.04292, None),
+    ] {
+        // Splitting the same 50 milliohms puts storage behind a resistor,
+        // beyond the fixed TR-BDF2 mesh's switch-terminal step control.
+        for (method, split) in [
+            (Method::TrBdf2, false),
+            (Method::BackwardEuler, false),
+            (Method::TrBdf2, true),
+        ] {
+            let high = if split {
+                "S1 in tap ck 0 sm\nRsw tap sw 0.02\n.model sm sw(ron=0.03 roff=1meg vt=0.5 vh=0)"
+            } else {
+                "S1 in sw ck 0 sm\n.model sm sw(ron=0.05 roff=1meg vt=0.5 vh=0)"
+            };
+            let deck = format!(
+                "Vin in 0 12
+                 Vck ck 0 pulse(0 1 13n 10n 10n 490n 1u)
+                 {high}
+                 {low}
+                 L1 sw out 10u
+                 C1 out 0 4.7u
+                 Ro out 0 5"
+            );
+            let solve = |osdi_workers| {
+                let cfg = Config {
+                    method,
+                    initial_step: 2e-9,
+                    max_step: 2e-9,
+                    adaptive: false,
+                    osdi_workers,
+                    ..Config::default()
+                };
+                let s = Simulator::new(parse_netlist(&deck).unwrap(), cfg, vec![], true).unwrap();
+                let shooting = Shooting {
+                    period: 1e-6,
+                    ..shot()
+                };
+                let orbit = PeriodicOrbit::shoot_events(&s, shooting, None).unwrap();
+                let (a, b) = orbit
+                    .power_breakdown()
+                    .unwrap_or_else(|e| panic!("{method:?} {deck}: {e}"));
+                let mut bits = vec![];
+                for energy in [a, b] {
+                    let rows = &energy.rows;
+                    let watts = |name| rows.iter().find(|r| r.instance == name).unwrap().avg_w;
+                    let high_side = watts("s1") + if split { watts("rsw") } else { 0. };
+                    assert!(energy.residual <= 1e-3);
+                    assert!((watts("vin") / supply + 1.).abs() < 1e-3);
+                    assert!((watts("ro") / load - 1.).abs() < 1e-3);
+                    assert!((high_side / loss - 1.).abs() < 0.003, "{energy:?}");
+                    if let Some(rs) = series {
+                        assert!((watts("d1.rs") / rs - 1.).abs() < 0.003, "{energy:?}");
+                    }
+                    assert!(watts("l1").abs() < 1e-5);
+                    bits.extend([energy.delivered_j, energy.residual].map(f64::to_bits));
+                    for r in energy.rows {
+                        assert!(r.charge_j.abs() < 1e-11, "{r:?}");
+                        bits.extend(r.instance.bytes().map(u64::from));
+                        bits.push(u64::from(r.source));
+                        bits.extend([r.flow_j, r.charge_j, r.total_j, r.avg_w].map(f64::to_bits));
+                    }
+                }
+                bits
+            };
+            assert_eq!(solve(1), solve(4), "{method:?} {deck}");
+        }
+    }
+}
+
 const CMOS: &str = "CMOS synchronous buck
 Vin in 0 3.3
 Vdrive gate 0 pulse(0 3.3 1u 1u 1u 4u 10u)

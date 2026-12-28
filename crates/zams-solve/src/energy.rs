@@ -3,8 +3,9 @@
 //! stamps from those matrices, independently of the conservation check.
 use super::*;
 use crate::{
-    floquet::{EventOrbit, PeriodicOrbit},
-    DenseStep,
+    adjoint::{CellError, CellTape, Event, TiePolicy},
+    floquet::{gmres, Boundary, EventOrbit, PeriodicOrbit},
+    Config, DenseStep, Simulator,
 };
 use sens::Device as D;
 
@@ -140,8 +141,130 @@ impl<'a> Names<'a> {
     }
 }
 
+// A current falling linearly to zero would transfer h |F(0+)| / 2.
+// Less charge than that means the step can span an entire fast transient.
+// Test the actual charge rows, including junctions behind series resistance.
+fn unresolved_charge(c: &Circuit, s: &DenseStep) -> Result<bool> {
+    // Keep diagnostic samples out of the recorded native device arenas.
+    let private = c.traits().osdi.then(|| c.worker_clone()).transpose()?;
+    let c = private.as_ref().unwrap_or(c);
+    let h = s.end - s.start;
+    let flow = c.flow(s.start, &s.first)?;
+    let q0 = c.charges_at(s.start, &s.first)?;
+    let q1 = c.charges_at(s.end, &s.last)?;
+    Ok((0..q0.len()).any(|i| {
+        !c.source_branch(i)
+            && c.has_charge_storage(i)
+            && 0.5 * h * flow[i].abs()
+                > (q1[i] - q0[i]).abs()
+                    + c.absolute_charge_tolerance(i)
+                    + h * c.flow_atol(i)
+                    + LIMIT * q0[i].abs().max(q1[i].abs())
+    }))
+}
+
 impl PeriodicOrbit {
+    // At an unresolved switch edge even the internal stage can overshoot.
+    // Extra quadrature points on that polynomial cannot recover the pulse.
+    // Refine each forced mesh independently, keeping its method, step ceiling,
+    // strobe and switch path. Changing the pulse also changes the volt-seconds
+    // seen by the filter, so the refined cycle must satisfy periodic closure.
+    fn energy_mesh(&self) -> Result<Option<CellTape>> {
+        let mut steps = self.tape.dense_steps();
+        let Some((c, first)) = steps.next() else {
+            return Ok(None);
+        };
+        // A fixed-period replay cannot move an autonomous section or
+        // reconstruct external clock decisions from the circuit alone.
+        if !c.has_discrete_switches()
+            || c.switches.iter().any(|sw| sw.ron == 0.)
+            || c.autonomous_after(first.start)
+            || self
+                .path()
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::Clock { .. }))
+        {
+            return Ok(None);
+        }
+        let mut h = first.end - first.start;
+        let mut refine = false;
+        let mut previous = c;
+        for (segment, step) in steps {
+            h = h.max(step.end - step.start);
+            if !refine && !Arc::ptr_eq(&previous.switches, &segment.switches) {
+                refine = unresolved_charge(segment, &step)?;
+            }
+            previous = segment;
+        }
+        if !refine {
+            return Ok(None);
+        }
+
+        let config = Config {
+            method: first.method,
+            initial_step: h,
+            max_step: h,
+            osdi_workers: c.workspace.lock().unwrap().workers,
+            // First-order pulse area error scales with the square root
+            // of the local error budget for backward Euler.
+            rtol: LIMIT * LIMIT,
+            ..Config::default()
+        };
+        let mut sim = Simulator::new(c.clone(), config, vec![], false)?;
+        // A cold start resets switch states. Restore the strobe configuration
+        // in a private workspace before taking the replay snapshot.
+        sim.circuit = c.worker_clone()?;
+        sim.time = first.start;
+        sim.x = first.first;
+        sim.event_shooting = true;
+        let mark = sim.snapshot()?;
+        let mut x = sim.x.clone();
+        let err = |e: CellError| error(format!("cycle energy replay failed ({e})"));
+        for _ in 0..6 {
+            sim.restore(&mark)?;
+            sim.x = x.clone();
+            let tape = CellTape::record_with(
+                &mut sim,
+                first.start + self.period,
+                &[],
+                |_, _| vec![],
+                TiePolicy::Commuting,
+            )
+            .map_err(err)?;
+            tape.check_path(self.path()).map_err(err)?;
+            let defect: Vec<_> = sim.x.iter().zip(x.iter()).map(|(a, b)| a - b).collect();
+            if defect
+                .iter()
+                .zip(x.iter())
+                .all(|(d, v)| d.abs() <= 1e-10 + 1e-9 * v.abs())
+            {
+                return Ok(Some(tape));
+            }
+            // (I - M) dx = x(T) - x(0) on the recorded event path.
+            let map = tape.monodromy(Boundary::Periodic).map_err(err)?;
+            let dx = gmres(
+                &defect,
+                8. * f64::EPSILON * tape.step_count() as f64,
+                1e-9,
+                |v, out| match map.apply(v) {
+                    Ok(m) => {
+                        for ((y, v), p) in out.iter_mut().zip(v).zip(m) {
+                            *y = v - p;
+                        }
+                    }
+                    Err(_) => out.fill(f64::NAN),
+                },
+            )?;
+            for (v, d) in Arc::make_mut(&mut x).iter_mut().zip(dx) {
+                *v += d;
+            }
+        }
+        Err(error("cycle energy replay did not close"))
+    }
+
     /// Integrate one orbit, including independent sources, without rescaling.
+    /// Refine unresolved switch charge on a private copy of a forced orbit.
     pub fn cycle_energy(&self) -> Result<CycleEnergy> {
         if !self.period.is_finite() || self.period <= 0. {
             return Err(error("cycle energy requires a finite positive period"));
@@ -152,7 +275,8 @@ impl PeriodicOrbit {
         let mut previous = None;
         let mut polys = Vec::new();
         let mut interpolated = Vec::new();
-        for (c, s) in self.tape.dense_steps() {
+        let mesh = self.energy_mesh()?;
+        for (c, s) in mesh.as_ref().unwrap_or(&self.tape).dense_steps() {
             if !s.start.is_finite()
                 || !s.end.is_finite()
                 || s.start >= s.end
