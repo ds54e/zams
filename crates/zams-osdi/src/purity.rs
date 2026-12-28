@@ -1,4 +1,5 @@
 use crate::abi::{ANALYSIS_DC, ANALYSIS_TRAN, ENABLE_LIM, INIT_LIM};
+use crate::arena::same_state;
 use crate::{InstanceEvalOutput, OsdiArena, OsdiError, Result, ScatterMap};
 
 // A synthetic voltage can be outside the model's domain. Retry only an
@@ -81,6 +82,7 @@ pub struct PurityReport {
     /// No declared or observed time dependence at the probe points. Cross-time
     /// reuse also requires checking [OsdiArena::stamp_may_depend_on_time].
     pub time_independent: bool,
+    /// Repeated evaluations agree at fixed bias and limiter inputs.
     pub repeatable: bool,
     /// Returning to A reproduces its output and B leaves no changed limiter state.
     pub bias_independent: bool,
@@ -180,6 +182,8 @@ impl PurityReport {
         arena.set_transient_origin(Some(0.))?;
         let result = (|| {
             let num_states = arena.num_states();
+            let berkeley_limiters =
+                arena.has_mx_bypass_layout() && !arena.stamp_may_depend_on_time();
             let mut repeatable = true;
             let mut bias_independent = true;
             let mut snapshot_replays = true;
@@ -189,7 +193,8 @@ impl PurityReport {
             let mut max_col_sum = 0.0_f64;
             // Full evaluations have four node vectors, two Jacobians and two scalar words.
             let words = 4 * arena.active_nodes() + 2 * arena.scatter().jacobian.len() + 2;
-            let digest = || Vec::with_capacity(words);
+            let digest =
+                || Vec::with_capacity(words + if berkeley_limiters { num_states } else { 0 });
             let mut sequence = [digest(), digest(), digest()];
             let mut saved = [digest(), digest(), digest()];
             let mut reference = digest();
@@ -200,7 +205,7 @@ impl PurityReport {
                               time,
                               flags,
                               dst: Option<&mut Vec<u64>>|
-             -> Result<()> {
+             -> Result<bool> {
                 let out = arena.eval(v, time, flags)?;
                 let (ok, sum) = conservation(out.scatter, out.jq, rel_tol);
                 charge_conserved &= ok;
@@ -208,7 +213,9 @@ impl PurityReport {
                 if let Some(dst) = dst {
                     write_bits(&out, dst);
                 }
-                arena.check_probe_stamp()
+                let limited = out.limited;
+                arena.check_probe_stamp()?;
+                Ok(limited)
             };
             for limit in [0, ENABLE_LIM] {
                 let mut repeats = true;
@@ -234,10 +241,7 @@ impl PurityReport {
                     if limit != 0 {
                         // B can change the next Newton iterate's limiter input
                         // even when this particular return bias needs no clamp.
-                        independent_of_bias_history &= state_a
-                            .iter()
-                            .zip(arena.state_values())
-                            .all(|(a, b)| a.to_bits() == b.to_bits());
+                        independent_of_bias_history &= same_state(&state_a, arena.state_values());
                     }
                     sample(arena, a, time, flags, Some(&mut sequence[2]))?;
                     independent_of_bias_history &= sequence[2] == sequence[0];
@@ -274,9 +278,25 @@ impl PurityReport {
                         independent_of_bias_history &= scratch == reference;
                     }
                     arena.restore(&start)?;
-                    sample(arena, a, time, flags, None)?;
+                    let clamped = sample(arena, a, time, flags, None)?;
                     sample(arena, a, time, flags, Some(&mut scratch))?;
-                    repeats &= scratch == sequence[0];
+                    // A clamped Berkeley visit can advance its 12 limiter words.
+                    // Repeat A with only those inputs reset, leaving private
+                    // history intact. Keep the unreset pair for the time test.
+                    if berkeley_limiters
+                        && unlimited_pure
+                        && limit != 0
+                        && clamped
+                        && !same_state(&state_a, start.state_values())
+                    {
+                        independent_of_bias_history = false;
+                        arena.restore_state_values(start.state_values());
+                        sample(arena, a, time, flags, Some(&mut reference))?;
+                        repeats &=
+                            reference == sequence[0] && same_state(&state_a, arena.state_values());
+                    } else {
+                        repeats &= scratch == sequence[0];
+                    }
 
                     if mode == ANALYSIS_TRAN {
                         if let Some(first_time) = first_tran_time {
@@ -287,7 +307,8 @@ impl PurityReport {
                                 |arena: &mut OsdiArena, dst: &mut Vec<u64>| -> Result<()> {
                                     arena.restore(&start)?;
                                     sample(arena, a, first_time, flags, None)?;
-                                    sample(arena, a, time, flags, Some(dst))
+                                    sample(arena, a, time, flags, Some(dst))?;
+                                    Ok(())
                                 };
                             step(arena, &mut reference)?;
                             independent_of_time &= reference == scratch;
@@ -311,6 +332,10 @@ impl PurityReport {
                 for (i, v) in [a, b, a].into_iter().enumerate() {
                     let flags = ANALYSIS_DC | ENABLE_LIM | if i == 0 { INIT_LIM } else { 0 };
                     write_bits(&arena.eval(v, 0.0, flags)?, &mut dst[i]);
+                    if berkeley_limiters {
+                        // A clean restart must reproduce the next inputs too.
+                        dst[i].extend(arena.state_values().iter().map(|v| v.to_bits()));
+                    }
                     arena.check_probe_stamp()?;
                 }
                 Ok(())

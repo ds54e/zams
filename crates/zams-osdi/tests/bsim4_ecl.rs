@@ -96,6 +96,34 @@ fn bsim4_ecl_drain_tied_to_bulk_qualifies() -> Result<()> {
 }
 
 #[test]
+fn bsim4_ecl_clamped_newton_repeats_from_the_same_limiter_inputs() -> Result<()> {
+    use zams_osdi::{PurityReport, abi::ENABLE_LIM};
+    let Some(lib) = load_berkeley()? else {
+        return Ok(());
+    };
+    let mut device = lib.instance("bsim4_ecl")?.setup(300.15, &[0, 1, 2, 3], 4)?;
+    assert!(device.stateless_instance() && !device.stamp_may_depend_on_time());
+    let zero = [0.; 4];
+    device.eval(&zero, 0., ANALYSIS_DC)?;
+    let start = device.snapshot();
+    for bias in [[0.6, 1.8, 0., 0.], [0.6, 0., 0., 0.9]] {
+        let flags = ANALYSIS_DC | ENABLE_LIM;
+        assert!(device.eval(&bias, 0., flags)?.limited);
+        let first = device.snapshot();
+        device.eval(&bias, 0., flags)?;
+        assert_ne!(device.state_slice(), first.state_values());
+        device.restore(&start)?;
+        let report = PurityReport::probe_at(&mut device, &bias, &zero, 1e-9)?;
+        assert_eq!(report.num_states, 12);
+        assert!(report.periodic_memoryless() && report.time_independent);
+        assert!(report.repeatable && report.limiter_replays, "{report:?}");
+        assert!(!report.bias_independent);
+        assert_eq!(device.state_slice(), start.state_values());
+    }
+    Ok(())
+}
+
+#[test]
 fn bsim4_ecl_dc_ac_tran_noise_1t_20t_zero_ulp() -> Result<()> {
     let Some(lib) = load_berkeley()? else {
         return Ok(());

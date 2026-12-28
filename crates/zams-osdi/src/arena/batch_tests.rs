@@ -620,7 +620,7 @@ fn check_finger_replay(lib: &Arc<OsdiLibrary>, counts: &Mutex<Vec<u32>>, body: b
         .iter()
         .map(|a| a.scatter.local_to_external.clone())
         .collect();
-    // Swapping drain and source preserves the XOR key. Lanes 14 and 15
+    // Swapping gathered voltages preserves the terminal key. Lanes 14 and 15
     // must still choose their own leader despite matching lane 0's history.
     bindings[0].swap(0, 2);
     bindings[13][2] = 4;
@@ -831,7 +831,7 @@ fn check_mixed_fingers(lib: &Arc<OsdiLibrary>, counts: &Mutex<Vec<u32>>) -> Resu
     // Identical bias alone is insufficient. Include an explicit default,
     // a different card, a separate terminal and two private access networks.
     let mut mixed = Vec::new();
-    for i in 0..8 {
+    for i in 0..9 {
         let mut b = lib.instance("bsim4_ecl")?;
         let mut pins = [0, 1, 2, 3];
         match i {
@@ -839,18 +839,22 @@ fn check_mixed_fingers(lib: &Arc<OsdiLibrary>, counts: &Mutex<Vec<u32>>) -> Resu
             2 => b.set_int_param(ParamScope::Model, "tnoimod", 1)?,
             3 => pins[1] = 6,
             4 | 5 => b.set_int_param(ParamScope::Model, "rdsmod", 1)?,
+            // Deliberately collide with lane 0's terminal key.
+            8 => pins = [0, 1, 3, 131],
             _ => {}
         }
         mixed.push(b.setup(if i == 6 { 301. } else { 300. }, &pins, 4)?);
     }
     assert!(mixed[4].active_nodes() > 4);
+    assert_ne!(mixed[0].scatter.terminal_key, mixed[3].scatter.terminal_key);
+    assert_eq!(mixed[0].scatter.terminal_key, mixed[8].scatter.terminal_key);
     let bindings: Vec<_> = mixed
         .iter()
         .map(|a| a.scatter.local_to_external.clone())
         .collect();
     OsdiArena::eval_mapped_batch_with_native(
         &mut mixed,
-        &[0.; 7],
+        &[0.; 132],
         bindings.iter().map(Vec::as_slice),
         0.,
         ANALYSIS_TRAN,
@@ -860,6 +864,6 @@ fn check_mixed_fingers(lib: &Arc<OsdiLibrary>, counts: &Mutex<Vec<u32>>) -> Resu
         |_| {},
     )?;
     // The two access networks also match on every private voltage.
-    assert_eq!(*counts.lock().unwrap(), [6]);
+    assert_eq!(*counts.lock().unwrap(), [7]);
     Ok(())
 }

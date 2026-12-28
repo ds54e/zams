@@ -68,7 +68,7 @@ struct StateImage {
     prev_solve: Vec<f64>,
 }
 
-fn same_state(a: &[f64], b: &[f64]) -> bool {
+pub(crate) fn same_state(a: &[f64], b: &[f64]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
@@ -3621,14 +3621,6 @@ impl OsdiArena {
             .is_some_and(|report| report.periodic_memoryless() && report.limiter_replays)
     }
 
-    // Reject unrelated fingers without walking each earlier arena. Collisions
-    // still require the complete bitwise comparison in same_finger.
-    fn finger_key(&self) -> u64 {
-        self.storage.values(self.input())[..self.active_nodes()]
-            .iter()
-            .fold(0, |key, v| key ^ v.to_bits())
-    }
-
     // One V1 call fixes the descriptor, evaluation flags, time, gmin,
     // nominal temperature and tolerances. The card also fixes setup gmin.
     fn same_finger(&self, other: &Self, anchor: Buffer) -> bool {
@@ -3987,7 +3979,7 @@ impl OsdiArena {
             lanes: [BatchLane; OsdiArena::BATCH_WIDTH],
             hot_entries: [*mut MxHot; OsdiArena::BATCH_WIDTH],
             leaders: [usize; OsdiArena::BATCH_WIDTH],
-            finger_keys: [u64; OsdiArena::BATCH_WIDTH],
+            finger_keys: [u32; OsdiArena::BATCH_WIDTH],
         }
         enum Work {
             Native(usize),
@@ -4100,7 +4092,10 @@ impl OsdiArena {
                 }
                 let batch = native.get_or_insert_with(NativeBatch::default);
                 if replay {
-                    let key = a.finger_key();
+                    // Distinct nets often have identical voltages at DC startup
+                    // or on a settled rail. Filter by wiring first. Collisions
+                    // still require every bitwise check in same_finger.
+                    let key = a.scatter.terminal_key;
                     if let Some(lane) = batch.finger_keys[..distinct]
                         .iter()
                         .zip(&batch.leaders)

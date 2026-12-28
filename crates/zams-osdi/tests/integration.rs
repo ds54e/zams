@@ -2416,6 +2416,7 @@ fn limiter_history_changes_a_after_b_and_replays_from_snapshot() {
     let at_a = [0.9, 0.0];
     let at_b = [0.5, 0.0];
     let report = PurityReport::probe_at(&mut a, &at_a, &at_b, 1e-9).unwrap();
+    assert!(!report.repeatable);
     assert!(!report.bias_independent && report.snapshot_replays);
     assert!(matches!(report.purity, Purity::Stateful { .. }));
     let flags = ANALYSIS_DC | ENABLE_LIM;

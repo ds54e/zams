@@ -20,6 +20,7 @@ pub enum SlotClass {
 #[derive(Debug, Default)]
 pub struct ScatterMap {
     pub(crate) terminals: Vec<u32>,
+    pub(crate) terminal_key: u32,
     pub(crate) first_internal: u32,
     pub(crate) collapse_bits: Vec<u8>,
     pub node_mapping: Vec<u32>,
@@ -244,6 +245,7 @@ impl ScatterMap {
         });
         Ok(Self {
             terminals: term.to_vec(),
+            terminal_key: term.iter().fold(0u32, |key, &pin| key.rotate_left(7) ^ pin),
             first_internal,
             collapse_bits: flags.to_vec(),
             local_to_external,

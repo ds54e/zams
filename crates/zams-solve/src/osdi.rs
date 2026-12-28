@@ -1132,6 +1132,12 @@ impl Circuit {
     }
 }
 
+// The quasi-static Berkeley BSIM4 adapter needs snapshots for 11 limited
+// voltages and von. A limited A-B-A sequence may change those words even
+// when the unlimited stamp is memoryless. Every arena must pass the probes
+// and have a time-independent full stamp. Older adapters declaring only Q
+// fail both gates even with standard limiters. Replay additionally requires
+// repeatable evaluations and a clean INIT_LIM restart.
 pub(super) fn pure_osdi_transient(arenas: &[OsdiArena], stateful: bool) -> bool {
     !arenas.is_empty()
         && arenas.iter().all(|a| {
@@ -12467,6 +12473,7 @@ mod tests {
             let circuit = base.worker_clone_with_recipe(&[(0, "stateful_mode", mode)])?;
             assert_eq!(circuit.native_snapshot().unwrap().len(), 1);
             assert_eq!(circuit.periodic_memoryless(), mode == 0.);
+            assert!(!circuit.pure_osdi_transient() && !circuit.core.replayable_limiters);
             let cfg = Config {
                 adaptive: false,
                 method: crate::Method::BackwardEuler,
@@ -18016,6 +18023,105 @@ mod tests {
             assert!(build.status.success(), "{build:?}");
             path
         }))
+    }
+
+    #[test]
+    fn bsim4_ecl_limiter_bank_matches_full_dc_and_newton_bits() -> Result<()> {
+        let Some(path) = batch_bsim4_fixture() else {
+            return Ok(());
+        };
+        let mut b = with_osdi_fixture(CircuitBuilder::new(), path)?;
+        b.set_osdi_bypass(false);
+        let [rail, gate] = ["rail", "gate"].map(|name| b.node(name));
+        b.voltage(rail, GROUND, Source::Dc(0.6));
+        b.voltage(gate, GROUND, Source::Dc(0.));
+        // Distinct drains with equal biases cannot reuse another finger's stamp.
+        const COUNT: usize = 2756;
+        for _ in 0..COUNT {
+            let d = b.private_node();
+            b.resistor(d, rail, 1000.);
+            b.add_osdi_instance(
+                "bsim4_ecl",
+                &[("rbodymod".into(), 1.)],
+                &[],
+                &[],
+                &[d, gate, GROUND, GROUND],
+                27.,
+            )?;
+        }
+        let bank = b.build()?;
+        assert!(bank.stateful() && bank.pure_osdi_transient() && bank.core.large_limiter_bank());
+        let run = |workers, cached: bool| -> Result<_> {
+            let mut template = bank.clone();
+            if !cached {
+                Arc::make_mut(&mut template.core).replayable_limiters = false;
+            }
+            let c = template.worker_clone()?;
+            c.set_osdi_workers(workers);
+            let mut x = c.dc(0., &Backend::Sparse)?;
+            let mut trace: Vec<_> = x.iter().map(|v| v.to_bits()).collect();
+            let mut w = c.workspace.lock().unwrap();
+            let Workspace { sparse, matrix, .. } = &mut *w;
+            CachedNewtonLu::prepare(
+                &mut sparse[0],
+                matrix,
+                &Backend::Sparse,
+                workers,
+                &c.core.plans.newton_plan,
+            )?;
+            if w.use_fused() {
+                w.prepare_fused(&c.core)?;
+            }
+            let pool = w.native.as_ref().unwrap().pool.clone();
+            let mut arenas = pool.lock().unwrap();
+            w.mode = EvalMode {
+                limit: true,
+                ..EvalMode::SAMPLE
+            };
+            // The gate step also clamps VDS. Neither limited visit can
+            // seed a hit until the input and output limiter words settle.
+            for (step, v) in [0., 0., 1.8, 1.8, 1.8, 1.8, 1.8].into_iter().enumerate() {
+                x[gate.0] = v;
+                let before = w.native.as_ref().unwrap().tral_stats.active_evals;
+                w.direct_csc = true;
+                w.stamp_newton(
+                    &c,
+                    1e-9,
+                    &x,
+                    Equation::Transient(1e9, &x),
+                    Some(&mut arenas),
+                    true,
+                );
+                if let Some(e) = w.native_error.take() {
+                    return Err(e);
+                }
+                assert_eq!(w.used_probe_jacobian, cached);
+                let n = w.native.as_ref().unwrap();
+                assert_eq!(n.limited, matches!(step, 2 | 3), "step {step}");
+                let calls = n.tral_stats.active_evals - before;
+                let hit = cached && matches!(step, 1 | 6);
+                assert_eq!(calls, if hit { 0 } else { COUNT as u64 }, "step {step}");
+                trace.extend([n.bound_step.to_bits(), u64::from(n.limited)]);
+                for field in [&n.f, &n.q, &n.jr, &w.rhs] {
+                    trace.extend(field.iter().map(|v| v.to_bits()));
+                }
+                for a in &arenas.devices {
+                    trace.extend(a.state_slice().iter().map(|v| v.to_bits()));
+                }
+            }
+            Ok(trace)
+        };
+        let reference = run(1, false)?;
+        for (workers, cached) in [(4, false), (1, true), (4, true)] {
+            let actual = run(workers, cached)?;
+            assert_eq!(actual.len(), reference.len());
+            assert_eq!(
+                actual.iter().zip(&reference).position(|(a, b)| a != b),
+                None,
+                "{workers} threads, cached={cached}"
+            );
+        }
+        Ok(())
     }
 
     const BYPASS_LANES: usize = 32;
