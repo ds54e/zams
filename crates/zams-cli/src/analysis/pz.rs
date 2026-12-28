@@ -2,7 +2,7 @@
 use super::{Flags, LoadedDeck, Result, Table};
 use crate::probe_core::voltage_difference;
 use crate::{front::tokens, rf::voltage_nodes};
-use zams_solve::{Circuit, PoleZero, SensOutput, Source, XfSource, GROUND};
+use zams_solve::{Circuit, Node, PoleZero, SensOutput, Source, XfSource, GROUND};
 
 pub(super) const HELP: &str =
     "Find finite s-plane poles and zeros at the DC operating point (rad/s).
@@ -226,15 +226,17 @@ pub(super) fn run(
     {
         return Err("non-finite pole-zero result".into());
     }
-    if mode == Mode::Poles {
-        if let Some((rank, bound)) = passive_rc_order(deck, &c, input) {
+    if let Some((rank, bound)) = passive_rc_order(deck, &c, input) {
+        if mode == Mode::Poles {
             // A rounded residual pivot in a floating capacitor component
             // can turn an infinite eigenvalue into a very fast pole of
             // either sign. Discard only modes excluded by passivity.
             result.poles.retain(|p| p.re <= 0. && p.abs() <= bound);
-            if result.poles.len() != rank {
-                return Err("could not resolve the finite order of the passive RC pencil".into());
-            }
+        }
+        // A transfer can pass the XF samples even if a small shunt was
+        // rounded away during stamping. Never edit a checked transfer.
+        if result.poles.len() != rank {
+            return Err("could not resolve the finite order of the passive RC pencil".into());
         }
     }
     result.gain = result.gain.map(|k| k * sign);
@@ -272,50 +274,70 @@ fn passive_rc_order(deck: &LoadedDeck, c: &Circuit, input: Option<&Input>) -> Op
     }
     let n = c.initial().len() + 1;
     let mut parent: Vec<_> = (0..n).collect();
-    let mut join = |p: &str, q: &str| {
-        let mut root = |name| {
-            let node = c.node(name)?;
+    let mut join = |p, q| {
+        let mut root = |node: Node| {
             let mut i = if node == GROUND { n - 1 } else { node.0 };
             while i != parent[i] {
                 parent[i] = parent[parent[i]];
                 i = parent[i];
             }
-            Some(i)
+            i
         };
-        let (a, b) = (root(p)?, root(q)?);
+        let (a, b) = (root(p), root(q));
         parent[a] = b;
-        Some(a != b)
+        a != b
     };
     if let Some(Input::Voltage([p, q])) = input {
-        join(p, q)?;
+        join(c.node(p)?, c.node(q)?);
     }
     let mut conductance = 0.;
-    let mut min_cap = f64::INFINITY;
+    if let Some(r) = deck.options.get("rshunt") {
+        // At most one numerical shunt per named node.
+        conductance += c.named_nodes().count() as f64 / crate::expr::scalar(r).ok()?;
+    }
     for e in deck.elements() {
         match e.kind {
             'v' => {
-                join(&e.nodes[0], &e.nodes[1])?;
+                join(c.node(&e.nodes[0])?, c.node(&e.nodes[1])?);
             }
             'i' => (),
             'r' | 'c' if e.args.len() == 1 => {
                 let value = crate::expr::scalar(&e.args[0]).ok().filter(|&v| v > 0.)?;
                 if e.kind == 'r' {
                     conductance += value.recip();
-                } else {
-                    min_cap = min_cap.min(value);
                 }
             }
             _ => return None,
         }
     }
+    // Use the same capacitors as the pencil. CSHUNT adds grounded stamps
+    // without adding C cards, and can change both rank and frequency bound.
     let mut rank = 0;
-    for e in deck.elements().iter().filter(|e| e.kind == 'c') {
-        rank += usize::from(join(&e.nodes[0], &e.nodes[1])?);
+    let mut min_cap = f64::INFINITY;
+    for &(p, q, value) in c.fixed_capacitors() {
+        if value <= 0. {
+            return None;
+        }
+        min_cap = min_cap.min(value);
+        rank += usize::from(join(p, q));
     }
     // On each connected component, path differences bound the smallest
     // nonzero eigenvalue of C below by Cmin/n². Eliminating algebraic
     // voltages can only decrease G, whose norm is at most twice sum(1/R).
     Some((rank, 2. * conductance * (n as f64).powi(2) / min_cap))
+}
+
+#[test]
+fn zero_capacitor_card_disables_passive_rc_filtering() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("zero.sp");
+    std::fs::write(&path, "Zero capacitor\nR1 x 0 1k\nC1 x 0 0\n.end\n")?;
+    let deck = crate::deck::load_deck(&path, &Flags::new())?;
+    let c = deck.circuit()?;
+    // The zero card has no stamp, so checking fixed_capacitors alone misses it.
+    assert!(c.fixed_capacitors().is_empty());
+    assert!(passive_rc_order(&deck, &c, None).is_none());
+    Ok(())
 }
 
 fn report(table: &mut Table, result: PoleZero, mode: Mode) -> Result<()> {

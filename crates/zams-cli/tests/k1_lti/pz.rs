@@ -8,6 +8,7 @@ const DRIVE: &[&str] = &["--source", "VIN", "--probe", "V(out)"];
 fn replay(bench: &Bench, deck: &str, flags: &[&str]) -> String {
     let run = |n| success(bench.output(deck, "pz", &[flags, &["--threads", n]].concat()));
     let serial = run("1");
+    assert_eq!(serial, run("4"));
     assert_eq!(serial, run("20"));
     serial
 }
@@ -333,6 +334,82 @@ fn twenty_mode_ladder_csv_is_bit_exact_across_workers() {
 }
 
 #[test]
+fn issue_1492_cshunt_preserves_both_rc_ladder_poles() {
+    let bench = Bench::new("pz-cshunt");
+    for (cap, b, bare) in [("C2 b 0 1n\n", 101_f64, &[-5e5][..]), ("", 1., &[])] {
+        // With x = s * 1k * 10p and b = Cb / 10p, the denominator is
+        // 1 + (1 + 2b)x + bx². Use the root product for the slow pole.
+        let q = b + 0.5 + (b * b + 0.25).sqrt();
+        let shunted = [-1e8 * q / b, -1e8 / q];
+        let ladder = format!("RC ladder with cshunt\nV1 in 0 AC 1\nR1 in a 1k\nR2 a b 1k\n{cap}");
+        let named = |shunt: &str| format!("{ladder}{shunt}\n.pz V(b) V1\n.end\n");
+        let option = ".options cshunt=10p";
+        check(
+            &bench,
+            &named(option),
+            &[],
+            &shunted.map(real),
+            &[],
+            1e16 / b,
+        );
+        for (shunt, expected) in [
+            (option, shunted.as_slice()),
+            ("CSa a 0 10p\nCSb b 0 10p", &shunted),
+            ("", bare),
+            (".options cshunt=0", bare),
+        ] {
+            let port = format!("{ladder}{shunt}\n.pz in 0 b 0 vol pol\n.end\n");
+            let csv = replay(&bench, &named(shunt), &["--poles-only"]);
+            assert_eq!(csv, replay(&bench, &port, &[]), "{port}");
+            let rows: Vec<_> = csv.lines().skip(1).collect();
+            assert_eq!(rows.len(), expected.len(), "{port}\n{csv}");
+            for (row, pole) in rows.iter().zip(expected) {
+                let fields: Vec<_> = row.split(',').collect();
+                assert_eq!(fields[0], "\"pole\"");
+                assert!(
+                    (fields[2].parse::<f64>().unwrap() / pole - 1.).abs() < 1e-12,
+                    "{row}"
+                );
+                assert_eq!(fields[3].parse::<f64>().unwrap(), 0.);
+            }
+        }
+    }
+}
+
+#[test]
+fn poles_only_keeps_the_linearized_behavioral_capacitor_pole() {
+    let bench = Bench::new("pz-behavioral-cap");
+    let deck = |law: &str| format!("Biased RC\nVin in 0 0.5\nR1 in out 1k\nC1 out 0 {law}");
+    // Both laws have differential capacitance 2 nF at the 0.5 V bias.
+    let poles = replay(&bench, &deck("2n"), &["--poles-only"]);
+    assert_eq!(poles.lines().count(), 2, "{poles}");
+    for law in ["C='1n*(1+2*v(out))'", "Q='1n*(v(out)+v(out)^2)'"] {
+        let body = deck(law);
+        assert_eq!(replay(&bench, &body, &["--poles-only"]), poles, "{law}");
+        check(&bench, &body, DRIVE, &[real(-5e5)], &[], 5e5);
+    }
+}
+
+#[test]
+fn cshunt_lost_to_stamp_roundoff_reports_unresolved_order() {
+    let bench = Bench::new("pz-cshunt-roundoff");
+    // Both diagonal entries round to 1 F. The differential pole survives,
+    // but the common-mode pole at -1e19 rad/s is absent from the pencil.
+    let deck = "Nearly floating capacitor
+R1 x 0 1
+R2 y 0 1
+C1 x y 1
+.options cshunt=1e-19
+.pz x 0 x 0 cur pz
+.end";
+    for flags in [&[][..], &["--poles-only"]] {
+        let out = bench.output(deck, "pz", flags);
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("finite order"));
+    }
+}
+
+#[test]
 fn floating_capacitor_chain_has_only_two_finite_poles() {
     let bench = Bench::new("pz-high-pass");
     let deck = "high pass
@@ -348,10 +425,9 @@ R3 out 0 1k";
     // det(I+sRC) = 1 + 2R(C1+C2)s + 3R^2 C1 C2 s^2.
     let sum = 1e-6_f64 + 1e-3;
     let delta = (sum * sum - 3e-9).sqrt();
-    for (row, expected) in poles
-        .iter()
-        .zip([-(sum + delta) / 3e-9, -1. / (sum + delta)])
-    {
+    let fast = -(sum + delta) / 3e-9;
+    let slow = -1. / (sum + delta);
+    for (row, expected) in poles.iter().zip([fast, slow]) {
         let fields: Vec<_> = row.split(',').collect();
         assert!(
             (fields[2].parse::<f64>().unwrap() / expected - 1.).abs() < 1e-9,
@@ -359,13 +435,28 @@ R3 out 0 1k";
         );
         assert_eq!(fields[3].parse::<f64>().unwrap(), 0.);
     }
+
+    // A parallel branch at the ideal drive adds a cancelling pole and zero.
+    let branched = format!("{deck}\nR4 in side 1k\nC3 side 0 1u");
+    check(
+        &bench,
+        &branched,
+        DRIVE,
+        &[fast, -1e3, slow].map(real),
+        &[-1e3, 0., 0.].map(real),
+        1. / 3.,
+    );
 }
 
 #[test]
 fn poles_only_retains_physical_fast_and_unstable_modes() {
     let bench = Bench::new("pz-fast");
-    for (element, expected) in [("R1 x 0 1", -1e19), ("G1 0 x x 0 1", 1e19)] {
-        let deck = format!("fast pole\n{element}\nC1 x 0 1e-19");
+    for (elements, expected) in [
+        ("R1 x 0 1\nC1 x 0 1e-19", -1e19),
+        ("I1 x 0 0\n.options rshunt=1 cshunt=1e-19", -1e19),
+        ("G1 0 x x 0 1\nC1 x 0 1e-19", 1e19),
+    ] {
+        let deck = format!("fast pole\n{elements}");
         let csv = replay(&bench, &deck, &["--poles-only"]);
         let pole = csv.lines().nth(1).unwrap().split(',').nth(2).unwrap();
         assert!((pole.parse::<f64>().unwrap() / expected - 1.).abs() < 1e-12);
