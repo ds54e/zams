@@ -52,7 +52,7 @@ impl Circuit {
             if index.len() != parts.labels.len() {
                 return Err(error("ambiguous noise parameter name"));
             }
-            let dc = factor(&c.jacobians(0., bias)?.0)?;
+            let dc = AdjointLu::factor(&c.jacobians(0., bias)?.0)?;
             let mut sources = c.noise_at_bias(bias, None)?;
             let expected = c.core.resistors.len()
                 + c.core.diodes.len()
@@ -179,7 +179,7 @@ impl Circuit {
                     }
                 }
                 let mut dual: Vec<_> = grad.iter().map(|z| z.re).collect();
-                dc.solve_transpose(&mut dual, &mut vec![0.; bias.len()]);
+                dc.solve_transpose(&mut dual, &mut Vec::new())?;
                 for stamp in &parts.stamps {
                     let (p, n) = stamp.rows;
                     let shift = stamp.dc.weighted(voltage(&dual, p) - voltage(&dual, n));

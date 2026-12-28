@@ -8,11 +8,11 @@ pub use ledger::{DefectEvaluator, ErrorLedger, LedgerWindow, Uncertified};
 pub use monodromy::Monodromy;
 pub(crate) use monodromy::Tone;
 
-use super::{factor, stage_history, Bias, History, LuTemplatePool, ParamSpec, ScopedParam};
+use super::{stage_history, AdjointLu, AdjointPool, Bias, History, ParamSpec, ScopedParam};
 use crate::linear::all_finite;
 use crate::{
-    api::AmsError, error, linear::Matrix, sparse_lu::GpLu, Circuit, DenseStep, Logic, Method, Node,
-    Simulator, Threshold, GROUND,
+    api::AmsError, error, linear::Matrix, Circuit, DenseStep, Logic, Method, Node, Simulator,
+    Threshold, GROUND,
 };
 use std::{fmt, sync::Arc};
 
@@ -248,6 +248,7 @@ pub struct CellTape {
     segments: Vec<Segment>,
     path: CellPath,
     initial_dc: bool,
+    workers: usize,
 }
 
 impl CellTape {
@@ -401,6 +402,7 @@ impl CellTape {
                 events: vec![],
             },
             initial_dc: sim.at_initial_dc(),
+            workers: sim.config.osdi_workers,
         };
         let mut moving_start = false;
         for (tick, end) in clocks.iter().copied().chain([until]).enumerate() {
@@ -732,14 +734,14 @@ impl CellTape {
             )?;
             Ok(())
         };
-        let mut pool = LuTemplatePool::new();
+        let mut pool = AdjointPool::new(self.workers);
         let mut initial =
             self.reverse_with_pool(objective, expected, &mut visit, None, None, &mut pool)?;
         if self.initial_dc && !params.is_empty() {
             let dc = pool.initial_dc(&first.circuit, first.start.t, &first.start.x)?;
             let zeros = vec![0.; initial.len()];
             let mut work = vec![0.; initial.len()];
-            dc.solve_transpose(&mut initial, &mut work);
+            dc.solve_transpose(&mut initial, &mut work)?;
             for v in &mut initial {
                 *v = -*v;
             }
@@ -768,7 +770,7 @@ impl CellTape {
             visit,
             ledger,
             None,
-            &mut LuTemplatePool::new(),
+            &mut AdjointPool::new(self.workers),
         )
     }
 
@@ -779,7 +781,7 @@ impl CellTape {
         visit: &mut Visitor<'_>,
         mut ledger: Option<&mut ledger::Accumulator<'_>>,
         mut timing: Option<&mut Timing>,
-        pool: &mut LuTemplatePool,
+        pool: &mut AdjointPool,
     ) -> Result<Vec<f64>> {
         self.check_path(expected)?;
         if let Some(g) = self
@@ -815,7 +817,7 @@ impl CellTape {
                     &mut time_bar,
                     &mut event_bars,
                     visit,
-                    pool,
+                    (pool, &mut scratch.work),
                 )?;
             }
             scratch.cache = StepCache::default();
@@ -865,10 +867,10 @@ fn commuting_change(
     first: usize,
     second: usize,
 ) -> Result<Option<(Vec<f64>, Vec<f64>)>> {
-    use crate::sparse_lu::SparseLuBackend;
     let t = s.end;
     let left = &s.last;
-    let state = |c: &Circuit, x: &[f64]| -> Result<_> {
+    let mut work = Vec::new();
+    let mut state = |c: &Circuit, x: &[f64]| -> Result<_> {
         let f = c.flow(t, x)?;
         let (m, rows) = c.jump_linearization(t, x)?;
         let (ft, qt) = time_partials(c, &Point { t, x: x.into() }, t - s.start)?;
@@ -876,7 +878,7 @@ fn commuting_change(
         for i in rows {
             v[i] = qt[i] + f[i];
         }
-        factor(&m)?.solve(&mut v, &mut vec![0.; x.len()]);
+        AdjointLu::factor(&m)?.solve(&mut v, &mut work)?;
         Ok((f, v))
     };
     let (base, velocity) = state(c, left)?;
@@ -1152,7 +1154,7 @@ fn reverse_jump(
     time_bar: &mut f64,
     event_bars: &mut [f64],
     visit: &mut Visitor<'_>,
-    pool: &mut LuTemplatePool,
+    (pool, work): (&mut AdjointPool, &mut Vec<f64>),
 ) -> Result<()> {
     let left = pre.last();
     let right = &post.start;
@@ -1162,10 +1164,7 @@ fn reverse_jump(
     let lu = pool
         .factor_matrix(&projection)
         .map_err(|_| CellError::SingularProjection)?;
-    lu.solve_transpose(rhs, &mut vec![0.; n]);
-    if !all_finite(rhs) {
-        return Err(error("non-finite cell projection multiplier").into());
-    }
+    lu.solve_transpose(rhs, work)?;
     // Transfer only the conserved charge rows. S^T copies each floating
     // group's summed KCL multiplier to all its constituent residual rows.
     let mut flow: Vec<_> = rhs.iter().map(|v| -v).collect();
@@ -1201,7 +1200,7 @@ fn reverse_jump(
 }
 
 struct Stage {
-    lu: GpLu,
+    lu: Arc<AdjointLu>,
     alpha: f64,
     history: Vec<History>,
     // Left, right and optional older mesh-time columns.
@@ -1236,39 +1235,22 @@ impl TimeSample {
 struct StepCache {
     parents: Vec<Bias>,
     temporal: [TimeSample; 3],
-    stamps: [Option<super::StageCsc>; 2],
-    factors: [Option<GpLu>; 2],
+    factors: [Option<Arc<AdjointLu>>; 2],
 }
 
 impl StepCache {
     fn factor(
         &mut self,
-        pool: &mut LuTemplatePool,
+        pool: &mut AdjointPool,
         k: usize,
         bias: &Bias,
         alpha: f64,
-    ) -> Result<GpLu> {
-        use crate::sparse_lu::{same_stamp, SparseLuBackend};
+    ) -> Result<Arc<AdjointLu>> {
         #[cfg(test)]
         if super::tests::BASELINE.get() {
-            return Ok(pool.linearize(&bias.f, &bias.q, alpha, &[])?);
+            return Ok(Arc::new(pool.linearize(&bias.f, &bias.q, alpha, &[])?));
         }
-        let old = self.stamps[k].get_or_insert_with(super::StageCsc::new);
-        let (pattern, values) = pool.stage.pencil(&bias.f, &bias.q, alpha)?;
-        let same_pattern =
-            old.pattern.col_ptr == pattern.col_ptr && old.pattern.row_idx == pattern.row_idx;
-        let lu = match self.factors[k].take() {
-            Some(mut lu) if same_pattern => {
-                // Changed values require a fresh pivot search even on a fixed pattern.
-                if !same_stamp(&old.values, values) {
-                    lu.factor(values)?;
-                }
-                lu
-            }
-            _ => LuTemplatePool::factor(&mut pool.templates, pattern, values)?,
-        };
-        std::mem::swap(old, &mut pool.stage);
-        Ok(lu)
+        Ok(pool.reuse(&bias.f, &bias.q, alpha, self.factors[k].take())?)
     }
 }
 
@@ -1279,7 +1261,7 @@ fn linearize_step(
     h: f64,
     map: impl Fn(Matrix) -> Matrix,
 ) -> Result<(Vec<Bias>, Vec<Stage>)> {
-    let mut pool = LuTemplatePool::new();
+    let mut pool = AdjointPool::new(1);
     let mut cache = StepCache::default();
     linearize_step_with_pool(c, points, step, h, map, &mut pool, &mut cache)
 }
@@ -1290,7 +1272,7 @@ fn linearize_step_with_pool(
     step: &Step,
     h: f64,
     map: impl Fn(Matrix) -> Matrix,
-    pool: &mut LuTemplatePool,
+    pool: &mut AdjointPool,
     cache: &mut StepCache,
 ) -> Result<(Vec<Bias>, Vec<Stage>)> {
     if step.method == Method::Gear2 && (step.older.is_none() || points.len() != 3) {
@@ -1443,9 +1425,9 @@ fn guard_velocity(
     h: f64,
     biases: &[Bias],
     stages: &[Stage],
-    work: &mut [f64],
+    work: &mut Vec<f64>,
 ) -> Result<(Vec<f64>, f64)> {
-    let v = endpoint_velocity(biases, stages, work);
+    let v = endpoint_velocity(biases, stages, work)?;
     let rate: f64 = g
         .normal
         .iter()
@@ -1457,11 +1439,10 @@ fn guard_velocity(
     Ok((v, rate))
 }
 
-fn endpoint_velocity(biases: &[Bias], stages: &[Stage], work: &mut [f64]) -> Vec<f64> {
+fn endpoint_velocity(biases: &[Bias], stages: &[Stage], work: &mut Vec<f64>) -> Result<Vec<f64>> {
     // Schur complement of the bordered system [R_x R_tau; g_x 0].
     // Eliminate all implicit stages (including the intermediate TR stage)
     // to obtain v = -R_x^-1 R_tau and the discrete crossing rate g_x v.
-    use crate::sparse_lu::SparseLuBackend;
     let initial_count = biases.len() - stages.len();
     // Initial mesh points are fixed, so only store implicit stage velocities.
     let mut velocity: Vec<Vec<f64>> = Vec::with_capacity(stages.len());
@@ -1471,10 +1452,10 @@ fn endpoint_velocity(biases: &[Bias], stages: &[Stage], work: &mut [f64]) -> Vec
             let j = hist.parent;
             add_guard_history(&mut v, hist, &biases[j], &velocity[j - initial_count]);
         }
-        stage.lu.solve(&mut v, work);
+        stage.lu.solve(&mut v, work)?;
         velocity.push(v);
     }
-    velocity.pop().unwrap()
+    Ok(velocity.pop().unwrap())
 }
 
 fn apply_guard_border(
@@ -1484,7 +1465,7 @@ fn apply_guard_border(
     stages: &[Stage],
     downstream: f64,
     rhs: &mut [f64],
-    work: &mut [f64],
+    work: &mut Vec<f64>,
 ) -> Result<(f64, Vec<f64>)> {
     let (v, rate) = guard_velocity(g, h, biases, stages, work)?;
     let multiplier = (downstream + dot(rhs, &v)) / rate;
@@ -1532,7 +1513,7 @@ fn reverse_step(
     rhs: &mut Vec<f64>,
     (time_bar, event_bars): (&mut f64, &mut [f64]),
     (visit, mut ledger, mut timing): ReverseVisitors<'_, '_, '_, '_>,
-    (pool, scratch): (&mut LuTemplatePool, &mut ReverseScratch),
+    (pool, scratch): (&mut AdjointPool, &mut ReverseScratch),
 ) -> Result<Option<f64>> {
     let c = &segment.circuit;
     let points: &[_] = if let Some(old) = &step.older {
@@ -1583,10 +1564,7 @@ fn reverse_step(
         let k = j + count - stages.len();
         let (parents, tail) = bars.split_at_mut(k);
         let lambda = &mut tail[0];
-        stage.lu.solve_transpose(lambda, &mut scratch.work);
-        if !all_finite(lambda) {
-            return Err(error("non-finite cell adjoint multiplier").into());
-        }
+        stage.lu.solve_transpose(lambda, &mut scratch.work)?;
         if let Some(ledger) = ledger.as_deref_mut() {
             ledger.stage(c, start, step, stage, &points[..=k], lambda)?;
         }

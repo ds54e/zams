@@ -3,9 +3,9 @@ use super::lti::SWEEP_CHUNKS;
 use super::osdi::{ArenaRecipe, InstanceBinding};
 use super::{voltage, Circuit, CircuitBuilder, DcTerms, Equation, EvalMode, Node, Source, GROUND};
 use crate::device::{DiodeCapacitance, TransistorSensitivity};
-use crate::linear::{rank_threshold, row_divisor, Backend, Csc, Matrix};
-use crate::sparse_lu::{inverse_norm_1, CscPattern, GpLu, SparseLuBackend};
-use crate::{adjoint::factor, error, Complex64 as Z, Result};
+use crate::linear::{row_divisor, Backend, Csc, Matrix};
+use crate::sparse_lu::{CscPattern, SparseLuBackend};
+use crate::{adjoint::AdjointLu, error, Complex64 as Z, Result};
 use std::borrow::Cow;
 use std::f64::consts::TAU;
 use zams_osdi::{abi, OsdiArena, OsdiError, ParamScope};
@@ -967,34 +967,23 @@ fn dc_solve_many(
         *v /= rows[i];
     }
     let mut cols = Vec::with_capacity(n);
-    let mut norm = 0_f64;
     for range in a.offsets.windows(2) {
         let column = &mut a.values[range[0]..range[1]];
         let d = row_divisor(column.iter().map(|v| v.abs()).fold(0., f64::max));
         cols.push(d);
-        let mut sum = 0.;
         for v in column {
             *v /= d;
-            sum += v.abs();
         }
-        norm = norm.max(sum);
     }
-    let mut lu = GpLu::analyze(&CscPattern {
+    let pattern = CscPattern {
         n,
         col_ptr: a.offsets,
         row_idx: a.row_indices,
-    })?;
-    lu.factor(&a.values)?;
+    };
+    // Pivoted and relaxed static solves check their own residuals. Only
+    // evidence of rank loss calls for the original-unit block checks below.
+    let (lu, condition, rank_warning) = AdjointLu::factor_scaled_dc(pattern, &a.values, workers)?;
     let mut work = vec![0.; n];
-    let inv = inverse_norm_1(&mut vec![0.; n], |probe, transpose| {
-        if transpose {
-            lu.solve_transpose(probe, &mut work);
-        } else {
-            lu.solve(probe, &mut work);
-        }
-    });
-    let condition = norm * inv;
-    let warning = n > 0 && (!condition.is_finite() || condition * rank_threshold(n) >= 1.);
 
     // B = R⁻¹ A C⁻¹, so the two solves exchange row and column divisors.
     let divide = |values: &mut [f64], divisors: &[f64]| {
@@ -1003,38 +992,41 @@ fn dc_solve_many(
         }
     };
     let linear = bias.is_none();
-    let mut x = bias.unwrap_or_else(|| {
+    let mut x = if let Some(x) = bias {
+        x
+    } else {
         let mut x = rhs.to_vec();
         divide(&mut x, &rows);
-        lu.solve(&mut x, &mut work);
+        lu.solve(&mut x, &mut work)?;
         divide(&mut x, &cols);
         x
-    });
-    let solve = |lambda: &mut [f64], work: &mut [f64]| {
+    };
+    let solve = |lambda: &mut [f64], work: &mut Vec<f64>| -> Result<()> {
         divide(lambda, &cols);
-        lu.solve_transpose(lambda, work);
+        lu.solve_transpose(lambda, work)?;
         divide(lambda, &rows);
+        Ok(())
     };
     // The rank-warning path may restore the common forward solution. Keep
     // that verification serial. Otherwise all readouts share immutable LU.
     let lanes = workers.min(extra.len().saturating_mul(n) / 4096);
-    let parallel = !warning && lanes > 1;
+    let parallel = !rank_warning && lanes > 1;
     let (serial, rest) = extra.split_at_mut(if parallel { 0 } else { extra.len() });
     for (i, lambda) in std::iter::once(&mut lambda).chain(serial).enumerate() {
-        let selector = warning.then(|| lambda.clone());
-        solve(lambda, &mut work);
+        let selector = rank_warning.then(|| lambda.clone());
+        solve(lambda, &mut work)?;
         if let Some(selector) = selector {
             let forward = linear.then_some((rhs, x.as_mut_slice()));
             crate::linear::verify_dc_adjoint(matrix, forward, &selector, lambda).map_err(|e| {
-            with_context(
-                e,
-                format_args!(
-                    "singular or ill-conditioned Jacobian (size={n}, scaled condition estimate={condition:e})"
-                ),
-            )
-        })?;
+                with_context(
+                    e,
+                    format_args!(
+                        "singular or ill-conditioned Jacobian (size={n}, scaled condition estimate={condition:e})"
+                    ),
+                )
+            })?;
         }
-        if warning || i == 0 {
+        if rank_warning || i == 0 {
             check_dc_finite(&x, "operating point")?;
         }
         check_dc_finite(lambda, "adjoint")?;
@@ -1044,7 +1036,7 @@ fn dc_solve_many(
         crate::linear::parallel_jobs(rest.chunks_mut(chunk_size), lanes, |chunk| {
             let mut work = vec![0.; n];
             for h in chunk {
-                solve(h, &mut work);
+                solve(h, &mut work)?;
                 check_dc_finite(h, "adjoint")?;
             }
             Ok(())
@@ -1064,10 +1056,13 @@ fn check_dc_finite(v: &[f64], stage: &str) -> Result<()> {
 impl Circuit {
     /// Resolve a netlist switch into its zero-based event guard index.
     pub fn switch_index(&self, name: &str) -> Option<usize> {
-        self.core.sens_devices.iter().find_map(|(label, device)| match device {
-            Device::Switch(i) if name.eq_ignore_ascii_case(label) => Some(*i),
-            _ => None,
-        })
+        self.core
+            .sens_devices
+            .iter()
+            .find_map(|(label, device)| match device {
+                Device::Switch(i) if name.eq_ignore_ascii_case(label) => Some(*i),
+                _ => None,
+            })
     }
 
     pub(super) fn geometry_stencils(
@@ -1908,7 +1903,7 @@ impl Circuit {
         self.with_lti(backend, |c, bias, matrix| {
             let parts = partials(c, bias)?;
             let dc = if c.traits().nonlinear() {
-                Some(factor(&c.jacobians(0., bias)?.0)?)
+                Some(AdjointLu::factor(&c.jacobians(0., bias)?.0)?)
             } else {
                 None
             };
@@ -1979,7 +1974,14 @@ impl Circuit {
     // For Jacobians of currents and charges, Hessian symmetry gives
     // (∂G/∂bias[j]) x = (D_x G)[:,j], likewise for C. Nonintegrable AC
     // models instead difference each bias coordinate and contract with x.
-    fn sens_bias_dual(&self, bias: &[f64], dc: &GpLu, x: &[Z], h: &[Z], hz: f64) -> Result<Vec<Z>> {
+    fn sens_bias_dual(
+        &self,
+        bias: &[f64],
+        dc: &AdjointLu,
+        x: &[Z],
+        h: &[Z],
+        hz: f64,
+    ) -> Result<Vec<Z>> {
         let mut dual = BiasScratch::default();
         self.fill_bias_dual(bias, dc, x, h, hz, &mut dual)?;
         Ok(dual.gradient)
@@ -1988,7 +1990,7 @@ impl Circuit {
     fn fill_bias_dual(
         &self,
         bias: &[f64],
-        dc: &GpLu,
+        dc: &AdjointLu,
         x: &[Z],
         h: &[Z],
         hz: f64,
@@ -2003,13 +2005,12 @@ impl Circuit {
         gradient.clear();
         gradient.resize(bias.len(), Z::default());
         self.ac_bias_gradient(bias, x, h, hz, gradient)?;
-        work.resize(bias.len(), 0.);
         re.clear();
         im.clear();
         re.extend(gradient.iter().map(|v| v.re));
         im.extend(gradient.iter().map(|v| v.im));
-        dc.solve_transpose(re, work);
-        dc.solve_transpose(im, work);
+        dc.solve_transpose(re, work)?;
+        dc.solve_transpose(im, work)?;
         for ((z, &r), &i) in gradient.iter_mut().zip(re.iter()).zip(im.iter()) {
             *z = Z::new(r, i);
             if !z.is_finite() {

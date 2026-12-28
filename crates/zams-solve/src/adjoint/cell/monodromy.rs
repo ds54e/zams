@@ -1,14 +1,13 @@
 //! Forward form of the cell tape's implicit stage and charge-jump equations.
 use super::*;
 use crate::floquet::{Boundary, Phases};
-use crate::sparse_lu::SparseLuBackend;
 
 use crate::Complex64 as Z;
 use std::f64::consts::TAU;
 
 struct TangentStage {
     forcing: Vec<(f64, f64)>,
-    lu: GpLu,
+    lu: Arc<AdjointLu>,
     parents: Vec<(usize, Matrix)>,
     left_time: Vec<f64>,
     right_time: Vec<f64>,
@@ -51,7 +50,7 @@ struct Jump {
     // Differential rows in the extra block for a source-constrained jump.
     rate_rows: Vec<usize>,
     corrections: Vec<(usize, Vec<f64>, Vec<f64>)>,
-    lu: GpLu,
+    lu: AdjointLu,
     charge: Matrix,
     time: Vec<f64>,
     ramps: Vec<(usize, usize, f64)>,
@@ -104,7 +103,7 @@ impl TangentStep {
         start: &Point,
         step: &Step,
         phases: Option<&Phases>,
-        pool: &mut LuTemplatePool,
+        pool: &mut AdjointPool,
         cache: &mut StepCache,
     ) -> Result<Self> {
         let h = step.end.t - start.t;
@@ -186,6 +185,7 @@ impl TangentStep {
                 parents.push((term.parent, rhs));
             }
             let [left_time, right_time, _] = stage.time;
+            cache.factors[k] = Some(stage.lu.clone());
             factors.push(TangentStage {
                 forcing,
                 lu: stage.lu,
@@ -208,7 +208,7 @@ impl TangentStep {
         states: &mut [Vec<f64>],
         time: &mut f64,
         events: &mut [f64],
-        work: &mut [f64],
+        work: &mut Vec<f64>,
         mut tone: Option<&mut Tone>,
     ) -> Result<()> {
         let mut end = match self.end_time {
@@ -234,8 +234,7 @@ impl TangentStep {
                     }
                 }
             }
-            stage.lu.solve(rhs, work);
-            check_tangent(rhs, "non-finite Floquet tangent")?;
+            stage.lu.solve(rhs, work)?;
         }
         let (parents, outputs) = states.split_at_mut(self.stages.len());
         let out = &mut outputs[0];
@@ -390,7 +389,7 @@ impl Jump {
         pre: &Segment,
         post: &Segment,
         phases: Option<&Phases>,
-        pool: &mut LuTemplatePool,
+        pool: &mut AdjointPool,
     ) -> Result<Self> {
         let left = pre.last();
         let right = &post.start;
@@ -544,8 +543,8 @@ impl CellTape {
             Boundary::Periodic => None,
             Boundary::Bloch { k, entries } => Some(Phases::new(k, entries, n)?),
         };
-        // Share symbolic analysis only. Each stage still searches for fresh pivots.
-        let mut pool = LuTemplatePool::new();
+        // Reuse symbolic analysis across the full sequence of steps and jumps.
+        let mut pool = AdjointPool::new(self.workers);
         let mut ops = Vec::with_capacity(self.step_count() + self.segments.len() - 1);
         for (i, segment) in self.segments.iter().enumerate() {
             if i > 0 {
@@ -556,7 +555,7 @@ impl CellTape {
                     &mut pool,
                 )?)));
             }
-            // Reuse stamp buffers within a segment. Each step owns its numeric factors.
+            // Share identical factors only within a continuous segment.
             let mut cache = StepCache::default();
             let mut start = &segment.start;
             for step in &segment.steps {
@@ -631,7 +630,6 @@ impl Monodromy {
                     }
                     if !jump.rate_rows.is_empty() {
                         rhs.resize(2 * self.n, 0.);
-                        work.resize(rhs.len(), 0.);
                     }
                     subtract_scaled(rhs, &jump.time, time);
                     for &(row, event, a) in &jump.ramps {
@@ -661,10 +659,8 @@ impl Monodromy {
                             }
                         }
                     }
-                    jump.lu.solve(rhs, &mut work);
-                    check_tangent(rhs, "non-finite Floquet tangent")?;
+                    jump.lu.solve(rhs, &mut work)?;
                     rhs.truncate(self.n);
-                    work.truncate(self.n);
                     std::mem::swap(x, rhs);
                 }
             };
@@ -694,13 +690,10 @@ impl Monodromy {
                 Op::Jump(jump) => {
                     if !jump.rate_rows.is_empty() {
                         x.resize(2 * self.n, 0.);
-                        work.resize(x.len(), 0.);
                     }
-                    jump.lu.solve_transpose(x, &mut work);
-                    check_tangent(x, "non-finite transposed monodromy")?;
+                    jump.lu.solve_transpose(x, &mut work)?;
                     time -= dot(x, &jump.time);
                     x.truncate(self.n);
-                    work.truncate(self.n);
                     for &(row, event, a) in &jump.ramps {
                         events[event] -= a * x[row];
                     }
@@ -740,8 +733,7 @@ impl Monodromy {
                     for (k, stage) in step.stages.iter().enumerate().rev() {
                         let (parents, outputs) = states.split_at_mut(k + 1);
                         let y = &mut outputs[0];
-                        stage.lu.solve_transpose(y, &mut work);
-                        check_tangent(y, "non-finite transposed monodromy")?;
+                        stage.lu.solve_transpose(y, &mut work)?;
                         time -= dot(y, &stage.left_time);
                         end -= dot(y, &stage.right_time);
                         for &(row, event, a) in &stage.ramps {

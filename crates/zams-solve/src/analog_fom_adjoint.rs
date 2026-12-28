@@ -11,8 +11,9 @@
 //! of the number of parameters. Local stamp work and result storage scale
 //! linearly with the device count.
 
+use crate::adjoint::AdjointLu;
 use crate::linear::{Backend, Matrix};
-use crate::sparse_lu::{ComplexGpLu, CscPattern, GpLu, SparseLuBackend};
+use crate::sparse_lu::{ComplexGpLu, CscPattern, SparseLuBackend};
 use crate::{
     error, parse_netlist, parse_spice_str, voltage, BranchPool, Circuit, Complex64 as Z,
     DeviceEval, EvalPoint, LocalStamp, Mos1, MosType, Node, Result, SpiceElement, XfSource, GROUND,
@@ -399,7 +400,7 @@ pub fn analyze(
     let (circuit, drives, x, tape) = prepare(netlist, ports)?;
     // For the accepted devices AC and DC have identical unlimited G.
     let (g, c) = circuit.ac_jacobians(0., &x)?;
-    let dc = crate::adjoint::factor(&g)?;
+    let dc = AdjointLu::factor(&g)?;
     let offset = Offset::solve(&tape, &dc, &drives, &x, reference_v)?;
     let ac = transfers(&tape, &dc, &drives, &g, &c, omega, workers)?;
     let budget = if mismatch.is_empty() {
@@ -471,19 +472,6 @@ impl Figures {
     }
 }
 
-fn solve(lu: &GpLu, mut rhs: Vec<f64>, transpose: bool) -> Result<Vec<f64>> {
-    let mut work = vec![0.; rhs.len()];
-    if transpose {
-        lu.solve_transpose(&mut rhs, &mut work);
-    } else {
-        lu.solve(&mut rhs, &mut work);
-    }
-    if !rhs.iter().all(|v| v.is_finite()) {
-        return Err(error("non-finite amplifier DC solve"));
-    }
-    Ok(rhs)
-}
-
 struct Transfer {
     value: Z,
     derivatives: Vec<Z>,
@@ -491,7 +479,7 @@ struct Transfer {
 
 fn transfers(
     tape: &Tape,
-    dc: &GpLu,
+    dc: &AdjointLu,
     drives: &Drives,
     g: &Matrix,
     c: &Matrix,
@@ -530,8 +518,8 @@ fn transfers(
     BranchPool::map_sweep(
         4,
         workers,
-        || Ok(vec![Z::default(); n]),
-        |work, path| {
+        || Ok((vec![Z::default(); n], Vec::new(), vec![0.; n], vec![0.; n])),
+        |(work, dc_work, re, im), path| {
             let mut z: Vec<_> = drives
                 .rhs(n, path)
                 .into_iter()
@@ -554,8 +542,12 @@ fn transfers(
                 r[e.q] -= h[e.row] * Z::new(e.g, omega * e.c) * z[e.col];
             }
             let mut derivatives = r.split_off(n);
-            let re = solve(dc, r.iter().map(|v| v.re).collect(), true)?;
-            let im = solve(dc, r.iter().map(|v| v.im).collect(), true)?;
+            for (i, v) in r.iter().enumerate() {
+                re[i] = v.re;
+                im[i] = v.im;
+            }
+            dc.solve_transpose(re, dc_work)?;
+            dc.solve_transpose(im, dc_work)?;
             for f in &tape.flow {
                 derivatives[f.p] -= Z::new(re[f.row], im[f.row]) * f.df;
             }
@@ -580,13 +572,21 @@ struct Offset {
 }
 
 impl Offset {
-    fn solve(tape: &Tape, dc: &GpLu, drives: &Drives, x: &[f64], reference_v: f64) -> Result<Self> {
+    fn solve(
+        tape: &Tape,
+        dc: &AdjointLu,
+        drives: &Drives,
+        x: &[f64],
+        reference_v: f64,
+    ) -> Result<Self> {
         let n = x.len();
         let out = drives.out;
-        let mut selector = vec![0.; n];
-        selector[out] = 1.;
-        let u = solve(dc, drives.rhs(n, 0), false)?;
-        let k = solve(dc, selector, true)?;
+        let mut work = Vec::new();
+        let mut k = vec![0.; n];
+        k[out] = 1.;
+        let mut u = drives.rhs(n, 0);
+        dc.solve(&mut u, &mut work)?;
+        dc.solve_transpose(&mut k, &mut work)?;
         let gain = u[out];
         let [pos, neg, ..] = drives.branches;
         if gain.abs() <= 8. * f64::EPSILON * k[pos].abs().max(k[neg].abs()) {
@@ -599,7 +599,8 @@ impl Offset {
             partial[e.q] -= k[e.row] * e.g * u[e.col];
         }
         let mut da = partial.split_off(n);
-        let m = solve(dc, partial, true)?;
+        let mut m = partial;
+        dc.solve_transpose(&mut m, &mut work)?;
         let mut dy = vec![0.; da.len()];
         for f in &tape.flow {
             dy[f.p] -= k[f.row] * f.df;
@@ -876,13 +877,20 @@ impl Direction<'_> {
 impl Offset {
     // Hessian of V_os times v. Differentiate G u = b, Gᵀ k = e,
     // Gᵀ m = a_x and both total parameter gradients in that order.
-    fn hessian_product(&self, tape: &Tape, lu: &GpLu, x: &[f64], v: &[f64]) -> Result<Vec<f64>> {
+    fn hessian_product(
+        &self,
+        tape: &Tape,
+        lu: &AdjointLu,
+        x: &[f64],
+        v: &[f64],
+    ) -> Result<Vec<f64>> {
         let n = x.len();
-        let mut rhs = vec![0.; n];
+        let mut work = Vec::new();
+        let mut tangent = vec![0.; n];
         for f in &tape.flow {
-            rhs[f.row] -= f.df * v[f.p];
+            tangent[f.row] -= f.df * v[f.p];
         }
-        let mut tangent = solve(lu, rhs, false)?;
+        lu.solve(&mut tangent, &mut work)?;
         tangent.extend_from_slice(v);
         let mut direction = Direction {
             x,
@@ -913,13 +921,14 @@ impl Offset {
                 ddy[d.q - n] -= self.k[d.row] * d.df;
             }
         }
-        let du = solve(lu, du, false)?;
-        let dk = solve(lu, dk, true)?;
+        lu.solve(&mut du, &mut work)?;
+        lu.solve_transpose(&mut dk, &mut work)?;
         for e in &tape.entries {
             dpartial[e.q] -= e.g * (dk[e.row] * self.u[e.col] + self.k[e.row] * du[e.col]);
         }
         let mut dda = dpartial.split_off(n);
-        let dm = solve(lu, dpartial, true)?;
+        let mut dm = dpartial;
+        lu.solve_transpose(&mut dm, &mut work)?;
         for f in &tape.flow {
             ddy[f.p] -= dk[f.row] * f.df;
             dda[f.p] -= dm[f.row] * f.df;
@@ -934,7 +943,7 @@ impl Offset {
     fn budget(
         &self,
         tape: &Tape,
-        lu: &GpLu,
+        lu: &AdjointLu,
         x: &[f64],
         mismatch: &[(&str, Spread)],
     ) -> Result<PelgromBudget> {
@@ -1204,7 +1213,7 @@ mod tests {
             assert!(over > 0. && ds > over);
         }
         let (g, cap) = c.ac_jacobians(0., &x)?;
-        let dc = crate::adjoint::factor(&g)?;
+        let dc = AdjointLu::factor(&g)?;
         // Ablation removes only -F_pᵀ G⁻ᵀ r_x. All direct terms remain.
         tape.flow.clear();
         let frozen = transfers(&tape, &dc, &drives, &g, &cap, TAU * HZ, 1)?;
@@ -1332,7 +1341,7 @@ mod tests {
         assert!(ds > 0. && ds < over, "Vds={ds}, overdrive={over}");
         assert_eq!(m.multiplier, 2.);
         let (g, _) = c.ac_jacobians(0., &x)?;
-        let dc = crate::adjoint::factor(&g)?;
+        let dc = AdjointLu::factor(&g)?;
         let offset = Offset::solve(&tape, &dc, &drives, &x, REFERENCE)?;
         let mut active = false;
         m.dc_junctions(&mut |a, b, isat, vt| {
@@ -1389,46 +1398,103 @@ mod tests {
     }
 
     #[test]
+    fn dc_figures_match_gp_tangents_and_five_point_differences() -> Result<()> {
+        let deck = |[rp, rn, rdd, rss]: [f64; 4]| {
+            format!(
+                "Vp ip 0 0 ac 2 37\nVn in 0 0\nVdd dd 0 1.5\nVss ss 0 -0.5\n\
+                 Rp out ip {rp}\nRn out in {rn}\nRdd out dd {rdd}\nRss out ss {rss}"
+            )
+        };
+        let resistances = [2., 4., 8., 16.];
+        let text = deck(resistances);
+        let report = analyze(&text, PORTS, 0., REFERENCE, &[], 1)?;
+        let (c, drives, x, tape) = prepare(&text, PORTS)?;
+        let (g, _) = c.ac_jacobians(0., &x)?;
+        let gp = crate::adjoint::factor(&g)?;
+        let mut work = vec![0.; x.len()];
+        let mut u = drives.rhs(x.len(), 0);
+        gp.solve(&mut u, &mut work);
+        let dc = |v: &Figures| [v.a_dm_dc, v.output_offset, v.v_os];
+        for (p, column) in report.gradients.iter().enumerate() {
+            // Differentiate the two forward equations independently, one
+            // RHS per parameter. The resistive Jacobian is bias independent.
+            let mut dx = vec![0.; x.len()];
+            let mut du = dx.clone();
+            for f in tape.flow.iter().filter(|f| f.p == p) {
+                dx[f.row] -= f.df;
+            }
+            for e in tape.entries.iter().filter(|e| e.q == x.len() + p) {
+                du[e.row] -= e.g * u[e.col];
+            }
+            gp.solve(&mut dx, &mut work);
+            gp.solve(&mut du, &mut work);
+            let j = drives.out;
+            let dv = (dx[j] - (x[j] - REFERENCE) * du[j] / u[j]) / u[j];
+            let h = resistances[p] / 2048.;
+            let sample = |delta: f64| -> Result<_> {
+                let mut r = resistances;
+                r[p] += delta * h;
+                Ok(dc(&oracle(&deck(r), 0.)?))
+            };
+            let (lo2, lo, hi, hi2) = (sample(-2.)?, sample(-1.)?, sample(1.)?, sample(2.)?);
+            for (i, value) in dc(&column.derivative).into_iter().enumerate() {
+                let fd = (8. * (hi[i] - lo[i]) - (hi2[i] - lo2[i])) / (12. * h);
+                assert!(
+                    relative(value, fd) < 1e-10,
+                    "{}: {value:e} vs {fd:e}",
+                    column.name
+                );
+                assert!(relative(value, [du[j], dx[j], dv][i]) < 1e-12);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn deterministic_budget_and_guards() -> Result<()> {
         let text = deck("", 0.);
         let one = analyze(&text, PORTS, HZ, REFERENCE, MISMATCH, 1)?;
-        let four = analyze(&text, PORTS, HZ, REFERENCE, MISMATCH, 4)?;
-        assert_eq!(bits(&one.values), bits(&four.values));
-        assert_eq!(one.gradients.len(), MOS.len() * 5 + PASSIVES.len());
-        assert_eq!(one.gradients.len(), four.gradients.len());
-        for (a, b) in one.gradients.iter().zip(&four.gradients) {
-            assert_eq!(a.name, b.name);
-            assert_eq!(a.nominal.to_bits(), b.nominal.to_bits());
-            assert_eq!(bits(&a.derivative), bits(&b.derivative));
+        let budget = one.budget.as_ref().unwrap();
+        for workers in [4, 8] {
+            let parallel = analyze(&text, PORTS, HZ, REFERENCE, MISMATCH, workers)?;
+            assert_eq!(bits(&one.values), bits(&parallel.values));
+            assert_eq!(one.gradients.len(), MOS.len() * 5 + PASSIVES.len());
+            assert_eq!(one.gradients.len(), parallel.gradients.len());
+            for (a, b) in one.gradients.iter().zip(&parallel.gradients) {
+                assert_eq!(a.name, b.name);
+                assert_eq!(a.nominal.to_bits(), b.nominal.to_bits());
+                assert_eq!(bits(&a.derivative), bits(&b.derivative));
+            }
+            let other = parallel.budget.unwrap();
+            assert_eq!(budget.sigma.to_bits(), other.sigma.to_bits());
+            assert_eq!(budget.variance.to_bits(), other.variance.to_bits());
+            assert_eq!(budget.derivatives.len(), one.gradients.len());
+            assert_eq!(
+                budget
+                    .derivatives
+                    .iter()
+                    .map(|d| d.to_bits())
+                    .collect::<Vec<_>>(),
+                other
+                    .derivatives
+                    .iter()
+                    .map(|d| d.to_bits())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(budget.ranking.len(), MISMATCH.len());
+            assert_eq!(budget.ranking.len(), other.ranking.len());
+            for (a, b) in budget.ranking.iter().zip(&other.ranking) {
+                assert_eq!(a.parameter, b.parameter);
+                assert_eq!(
+                    [a.sigma_p, a.variance, a.share].map(f64::to_bits),
+                    [b.sigma_p, b.variance, b.share].map(f64::to_bits)
+                );
+            }
         }
-        let budget = one.budget.unwrap();
-        let other = four.budget.unwrap();
-        assert_eq!(budget.sigma.to_bits(), other.sigma.to_bits());
-        assert_eq!(budget.variance.to_bits(), other.variance.to_bits());
-        assert_eq!(budget.derivatives.len(), one.gradients.len());
-        assert_eq!(
-            budget
-                .derivatives
-                .iter()
-                .map(|d| d.to_bits())
-                .collect::<Vec<_>>(),
-            other
-                .derivatives
-                .iter()
-                .map(|d| d.to_bits())
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(budget.ranking.len(), MISMATCH.len());
-        assert_eq!(budget.ranking.len(), other.ranking.len());
         let mut variance = 0.;
         let mut sum = 0.;
         let mut previous = f64::INFINITY;
-        for (a, b) in budget.ranking.iter().zip(&other.ranking) {
-            assert_eq!(a.parameter, b.parameter);
-            assert_eq!(
-                [a.sigma_p, a.variance, a.share].map(f64::to_bits),
-                [b.sigma_p, b.variance, b.share].map(f64::to_bits)
-            );
+        for a in &budget.ranking {
             let column = &one.gradients[a.parameter];
             let spread = MISMATCH
                 .iter()
@@ -1454,7 +1520,7 @@ mod tests {
         assert!((variance - budget.variance).abs() < 1e-14 * variance);
         assert!((variance.sqrt() - budget.sigma).abs() < 1e-14 * budget.sigma);
         println!(
-            "1T/4T bitwise equal, sigma={} V, variance={} V², leading contributor {} ({:.2}%)",
+            "1T/4T/8T bitwise equal, sigma={} V, variance={} V², leading contributor {} ({:.2}%)",
             budget.sigma,
             budget.variance,
             one.gradients[budget.ranking[0].parameter].name,
@@ -1558,7 +1624,7 @@ mod tests {
 
         let (c, drives, x, tape) = prepare(passive, PORTS)?;
         let (g, mut cap) = c.ac_jacobians(0., &x)?;
-        let dc = crate::adjoint::factor(&g)?;
+        let dc = AdjointLu::factor(&g)?;
         cap.add(drives.out, drives.branches[0], 1e-12);
         let err = transfers(&tape, &dc, &drives, &g, &cap, TAU * HZ, 1)
             .err()

@@ -6,7 +6,7 @@
 
 use crate::checkpoint_sens::{AnchorAdjoints, TralStage, TralTrace};
 use crate::linear::{Csc, Matrix};
-use crate::sparse_lu::{CscPattern, GpLu, SparseLuBackend};
+use crate::sparse_lu::{CscPattern, GpLu};
 use crate::DcMismatchDerivative;
 use crate::{error, Circuit, Method, Node, Result, Simulator, GAMMA};
 pub use crate::{
@@ -18,10 +18,13 @@ use std::sync::Arc;
 pub use zams_osdi::ParamScope;
 
 mod cell;
+mod compat;
 mod crossing;
 pub mod danskin_mpp;
 pub mod dwr_estimator;
 mod heatmap;
+mod lu;
+pub(crate) use lu::{AdjointLu, AdjointPool};
 mod noise;
 pub use noise::{NoiseOptions, TransientNoise};
 mod screening;
@@ -31,6 +34,7 @@ pub use cell::{
     CellError, CellPath, CellTape, DefectEvaluator, ErrorLedger, Event, GuardId, LedgerWindow,
     TiePolicy, Uncertified,
 };
+pub(crate) use compat::{factor, LuTemplatePool, PencilLu};
 pub use crossing::{CrossingDirection, CrossingSpec, TimingSensitivity};
 pub(crate) use screening::normal_tail;
 pub use screening::{
@@ -326,13 +330,15 @@ impl Bias<Arc<Matrix>> {
         Ok(Self { t, x, f, q })
     }
 }
+
 /// Factor the implicit stage Jacobian dF/dx + alpha dQ/dx. The same sparse
 /// factors solve forward tangent and transposed adjoint systems. Pass the
 /// sampled transient Jacobians for a dynamic stage, or DC clamps on entry.
 pub fn step_linearize(flow: &Matrix, charge: &Matrix, alpha: f64, clamps: &[Node]) -> Result<GpLu> {
     let mut stage = StageCsc::new();
     stage.assemble(flow, charge, alpha, clamps)?;
-    factor_fresh(&stage.pattern, &stage.values)
+    // Preserve the concrete return type used by phase noise and replay.
+    compat::factor_fresh(&stage.pattern, &stage.values)
 }
 
 // Matrix rows are sorted and unique. Match Matrix::add: ignore each zero
@@ -459,110 +465,28 @@ impl StageCsc {
     }
 }
 
-// A streaming sweep only needs the most recent numeric factors.
-pub(crate) struct PencilLu {
-    stage: StageCsc,
-    cached: Option<(CscPattern, GpLu)>,
+fn same_pattern(a: &CscPattern, b: &CscPattern) -> bool {
+    a.n == b.n && a.col_ptr == b.col_ptr && a.row_idx == b.row_idx
 }
 
-impl PencilLu {
-    pub(crate) fn new() -> Self {
-        Self {
-            stage: StageCsc::new(),
-            cached: None,
-        }
-    }
+// Projections and integration stages can alternate patterns. Keep a bounded
+// set of immutable plans, never the numerical pivots of an earlier stage.
+type Templates<T> = VecDeque<(Arc<CscPattern>, T)>;
 
-    pub(crate) fn last(&self) -> Option<&GpLu> {
-        self.cached.as_ref().map(|(_, lu)| lu)
+fn template<'a, T>(
+    templates: &'a mut Templates<T>,
+    pattern: &CscPattern,
+    analyze: impl FnOnce(&CscPattern) -> Result<T>,
+) -> Result<&'a (Arc<CscPattern>, T)> {
+    if let Some(i) = templates.iter().position(|(p, _)| same_pattern(p, pattern)) {
+        return Ok(&templates[i]);
     }
-
-    pub(crate) fn factor(&mut self, g: &Matrix, c: &Matrix, alpha: f64) -> Result<&GpLu> {
-        let (pattern, values) = self.stage.pencil(g, c, alpha)?;
-        // Zero crossings (including underflow in alpha*C) can change the
-        // actual pattern even if the Jacobian stencils are frozen.
-        if self.cached.as_ref().is_none_or(|(p, _)| {
-            p.n != pattern.n || p.col_ptr != pattern.col_ptr || p.row_idx != pattern.row_idx
-        }) {
-            // Release the previous fill storage before allocating its replacement.
-            self.cached = None;
-            self.cached = Some((pattern.clone(), GpLu::analyze(pattern)?));
-        }
-        let (_, lu) = self.cached.as_mut().unwrap();
-        // Reuse the numeric buffers, but search for fresh pivots at every phase.
-        lu.factor(values)?;
-        Ok(lu)
+    let plan = analyze(pattern)?;
+    if templates.len() == 4 {
+        templates.pop_front();
     }
-}
-
-// One pool per recording or reverse sweep. Templates never hold a numeric
-// factorization. Each returned stage owns its pivots and numeric workspace.
-pub(crate) struct LuTemplatePool {
-    templates: VecDeque<(CscPattern, GpLu)>,
-    stage: StageCsc,
-}
-
-impl LuTemplatePool {
-    pub(crate) fn new() -> Self {
-        Self {
-            templates: VecDeque::new(),
-            stage: StageCsc::new(),
-        }
-    }
-
-    pub(crate) fn linearize(
-        &mut self,
-        flow: &Matrix,
-        charge: &Matrix,
-        alpha: f64,
-        clamps: &[Node],
-    ) -> Result<GpLu> {
-        #[cfg(test)]
-        if tests::BASELINE.get() {
-            return factor(&tests::baseline_matrix(flow, charge, alpha, clamps));
-        }
-        self.stage.assemble(flow, charge, alpha, clamps)?;
-        Self::factor(&mut self.templates, &self.stage.pattern, &self.stage.values)
-    }
-
-    fn factor_matrix(&mut self, a: &Matrix) -> Result<GpLu> {
-        #[cfg(test)]
-        if tests::BASELINE.get() {
-            return factor(a);
-        }
-        // Projections already have their final pattern, including explicit zeros.
-        let (pattern, values) = matrix_csc(a);
-        Self::factor(&mut self.templates, &pattern, &values)
-    }
-
-    fn factor(
-        templates: &mut VecDeque<(CscPattern, GpLu)>,
-        pattern: &CscPattern,
-        values: &[f64],
-    ) -> Result<GpLu> {
-        const SLOTS: usize = 4;
-        let template = match templates.iter().find(|(p, _)| {
-            p.n == pattern.n && p.col_ptr == pattern.col_ptr && p.row_idx == pattern.row_idx
-        }) {
-            Some((_, lu)) => lu,
-            None => {
-                let lu = GpLu::analyze(pattern)?;
-                if templates.len() == SLOTS {
-                    templates.pop_front();
-                }
-                templates.push_back((pattern.clone(), lu));
-                &templates.back().unwrap().1
-            }
-        };
-        let mut lu = template.new_workspace()?;
-        lu.factor(values)?;
-        Ok(lu)
-    }
-
-    fn initial_dc(&mut self, c: &Circuit, t: f64, x: &[f64]) -> Result<GpLu> {
-        let (f, q) = c.jacobians(t, x)?;
-        self.linearize(&f, &q, 0., c.dc_clamps())
-    }
+    templates.push_back((Arc::new(pattern.clone()), plan));
+    Ok(templates.back().unwrap())
 }
 
 fn matrix_csc(a: &Matrix) -> (CscPattern, Vec<f64>) {
@@ -573,17 +497,6 @@ fn matrix_csc(a: &Matrix) -> (CscPattern, Vec<f64>) {
         row_idx: csc.row_indices,
     };
     (pattern, csc.values)
-}
-
-fn factor_fresh(pattern: &CscPattern, values: &[f64]) -> Result<GpLu> {
-    let mut lu = GpLu::analyze(pattern)?;
-    lu.factor(values)?;
-    Ok(lu)
-}
-
-pub(crate) fn factor(a: &Matrix) -> Result<GpLu> {
-    let (pattern, values) = matrix_csc(a);
-    factor_fresh(&pattern, &values)
 }
 
 // A stage residual is f_k + alpha*q_k - I_k minus the sum over
@@ -678,7 +591,7 @@ struct Stage {
     step: usize,
     tral: TralStage,
     alpha: f64,
-    lu: Arc<GpLu>,
+    lu: Arc<AdjointLu>,
     history: Vec<History>,
 }
 
@@ -724,7 +637,7 @@ impl From<&ParamSpec> for ScopedParam {
 
 struct InitialDc {
     x: Arc<[f64]>,
-    lu: GpLu,
+    lu: AdjointLu,
     // dQ/dx at 0- for a tape beginning after a startup projection.
     pre_charge: Option<Matrix>,
 }
@@ -877,7 +790,7 @@ impl AdjointTape {
         }
         // The DC initialization is another implicit equation on the tape. An
         // explicit IC replaces its KCL row with a parameter-independent clamp.
-        let mut pool = LuTemplatePool::new();
+        let mut pool = AdjointPool::new(sim.config.osdi_workers);
         let initial_dc = if let Some(x) = sim.adjoint_dc_bias() {
             let projected = !sim.at_initial_dc();
             // Keep the accepted startup bias, including the selected DC branch.
@@ -1007,11 +920,17 @@ impl AdjointTape {
     /// Inspect one recorded factor in [Self::samples] order. Index zero
     /// selects the optional startup DC factor. No replay or scratch is needed.
     pub fn factor_plan(&self, sample: usize) -> Option<crate::sparse_lu::LuPlanMetadata> {
-        if sample == 0 {
-            self.initial_dc.as_ref()?.lu.plan_metadata()
+        let lu = if sample == 0 {
+            &self.initial_dc.as_ref()?.lu
         } else {
-            self.stages.get(sample - 1)?.lu.plan_metadata()
-        }
+            &self.stages.get(sample - 1)?.lu
+        };
+        // Preserve the tape/replay convention that counts the upper BTF
+        // couplings in U. HELIX already includes them in the solve cost.
+        let mut plan = lu.helix.plan_metadata();
+        plan.upper_nnz += plan.off_block_nnz;
+        plan.off_block_nnz = 0;
+        Some(plan)
     }
 
     fn half_step(&self, i: usize, parent: usize, alpha: f64, flow: f64) -> HalfStep<'_> {
@@ -1139,10 +1058,10 @@ impl AdjointTape {
             if let Some(w) = &weights {
                 stage.tral.history(w[k + 1], lambda);
             }
-            stage.lu.solve_transpose(lambda, &mut work);
-            if !crate::linear::all_finite(lambda) {
-                return Err(error(format!("non-finite adjoint at stage {}", k + 1)));
-            }
+            stage
+                .lu
+                .solve_transpose(lambda, &mut work)
+                .map_err(|e| error(format!("adjoint at stage {}: {e}", k + 1)))?;
             if let Some(w) = &mut weights {
                 for (v, &l) in w[k + 1].iter_mut().zip(lambda.iter()) {
                     v.0 -= l;
@@ -1426,15 +1345,14 @@ impl AdjointTape {
         let mut auxiliary = Vec::new();
         // Independent dense solves have no children. Seed their anchors and
         // left-endpoint history before reverse_weighted corrects each parent.
+        let mut work = Vec::new();
+        let mut pool = AdjointPool::new(workers);
         for mut s in halves {
             let mut matrices = self.circuit.transient_jacobians(s.time, s.x)?;
             s.tral.patch(&mut matrices);
             let (f, q) = matrices;
-            step_linearize(&f, &q, s.history.charge, &[])?
-                .solve_transpose(&mut s.lambda, &mut vec![0.; n]);
-            if !crate::linear::all_finite(&s.lambda) {
-                return Err(error("non-finite dense half-step adjoint"));
-            }
+            pool.linearize(&f, &q, s.history.charge, &[])?
+                .solve_transpose(&mut s.lambda, &mut work)?;
             let i = s.history.parent;
             s.history
                 .pullback(&self.biases[i], &s.lambda, objective[i].as_mut());
@@ -1483,10 +1401,7 @@ impl AdjointTape {
             })
             .transpose()?;
         let dc_weights = if let Some(dc) = &self.initial_dc {
-            dc.lu.solve_transpose(initial, &mut vec![0.; n]);
-            if !crate::linear::all_finite(initial) {
-                return Err(error("non-finite initial DC adjoint"));
-            }
+            dc.lu.solve_transpose(initial, &mut work)?;
             for node in self.circuit.dc_clamps() {
                 initial[node.0] = 0.;
             }
@@ -1730,6 +1645,7 @@ impl AdjointHeatmap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sparse_lu::SparseLuBackend;
     use crate::{parse_netlist, Config};
 
     // Keep the original assembly and independent analysis as a test oracle.
@@ -1800,8 +1716,13 @@ mod tests {
         let mut stage = StageCsc::new();
         for alpha in [0.5, -0., -1., f64::MIN_POSITIVE] {
             for clamps in [&[][..], &[Node(3), Node(0), Node(3)]] {
+                // Poison retained slots, including on equal-size pattern changes.
+                stage.pattern.col_ptr.fill(usize::MAX);
+                stage.pattern.row_idx.fill(usize::MAX);
+                stage.values.fill(f64::NAN);
                 stage.assemble(&f, &q, alpha, clamps)?;
                 let expected = Csc::from(&baseline_matrix(&f, &q, alpha, clamps));
+                assert_eq!(stage.pattern.n, f.dim());
                 assert_eq!(stage.pattern.col_ptr, expected.offsets);
                 assert_eq!(stage.pattern.row_idx, expected.row_indices);
                 assert_eq!(
@@ -1821,9 +1742,294 @@ mod tests {
     }
 
     #[test]
+    fn nonsymmetric_stage_matches_dense_and_gp_in_both_directions() -> Result<()> {
+        use crate::linear::{solve, Backend};
+        let c = parse_netlist(
+            "Vin in 0 0.5\nR1 in x 2\nR2 x out 4\nR3 out 0 1\n\
+             G1 out 0 x 0 0.75\nC1 x 0 0.25\nC2 out x 0.125",
+        )?;
+        let (g, q) = c.transient_jacobians(0., &c.dc(0., &Backend::Auto)?)?;
+        let out = c.node("out").unwrap();
+        let x = c.node("x").unwrap();
+        assert_ne!(g.get(out.0, x.0), g.get(x.0, out.0));
+        let mut reference = None;
+        for workers in [1, 4, 8] {
+            let mut pool = AdjointPool::new(workers);
+            let mut bits = Vec::new();
+            for (alpha, clamps) in [(3., &[][..]), (0., &[x][..])] {
+                let lu = pool.linearize(&g, &q, alpha, clamps)?;
+                let gp = step_linearize(&g, &q, alpha, clamps)?;
+                let a = baseline_matrix(&g, &q, alpha, clamps);
+                let at = a.transpose()?;
+                let mut results = vec![vec![]; 16];
+                crate::linear::parallel(&mut results, workers, 1, |i, words| {
+                    let b = [0.25, -1.5, (i + 1) as f64 / 3., 0.75];
+                    let mut work = vec![f64::NAN; b.len()];
+                    for transpose in [false, true, true, false] {
+                        let dense = solve(if transpose { &at } else { &a }, &b, &Backend::Auto)?.0;
+                        let mut oracle = b;
+                        let mut actual = b;
+                        if transpose {
+                            gp.solve_transpose(&mut oracle, &mut work[..b.len()]);
+                            work.fill(f64::NAN);
+                            lu.solve_transpose(&mut actual, &mut work)?;
+                        } else {
+                            gp.solve(&mut oracle, &mut work[..b.len()]);
+                            work.fill(f64::NAN);
+                            lu.solve(&mut actual, &mut work)?;
+                        }
+                        for ((v, d), old) in actual.into_iter().zip(dense).zip(oracle) {
+                            assert!((v - d).abs() < 1e-12 && (v - old).abs() < 1e-12);
+                        }
+                        words.extend(actual.map(f64::to_bits));
+                    }
+                    assert_eq!(&words[..4], &words[12..]);
+                    assert_eq!(&words[4..8], &words[8..12]);
+                    Ok(())
+                })?;
+                bits.extend(results);
+            }
+            assert_eq!(reference.get_or_insert_with(|| bits.clone()), &bits);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_adjoint_stage_is_bitwise_deterministic() -> Result<()> {
+        // One broad level of independent nonsymmetric blocks. Both the
+        // factor and forward solve exceed HELIX's serial cutoffs.
+        const WIDTH: usize = 9;
+        let n = 1024 * WIDTH;
+        let mut g = Matrix::new(n);
+        for i in 0..n {
+            let first = i / WIDTH * WIDTH;
+            g.add(i, i, 4.);
+            for j in first..first + WIDTH {
+                g.add(i, j, (i as f64 - j as f64) / 32.);
+            }
+        }
+        let q = Matrix::new(n);
+        let target: Vec<_> = (0..n).map(|i| (i % 23) as f64 - 11.).collect();
+        let b = g.product(&target);
+        let bt = g.transpose()?.product(&target);
+        let mut reference = None;
+        for workers in [1, 4, 8] {
+            let lu = AdjointPool::new(workers).linearize(&g, &q, 0., &[])?;
+            let stats = lu.helix.stats();
+            assert!(lu.helix.has_unscaled_input() && !lu.helix.is_compact());
+            assert!(stats.nnz_l + stats.nnz_u - n > 1 << 16);
+            let (mut x, mut xt) = (b.clone(), bt.clone());
+            let mut work = vec![f64::NAN; n];
+            lu.solve(&mut x, &mut work)?;
+            work.fill(f64::NAN);
+            lu.solve_transpose(&mut xt, &mut work)?;
+            for result in [&x, &xt] {
+                assert!(result
+                    .iter()
+                    .zip(&target)
+                    .all(|(v, t)| (v - t).abs() < 1e-12));
+            }
+            let bits: Vec<_> = x.into_iter().chain(xt).map(f64::to_bits).collect();
+            assert_eq!(reference.get_or_insert_with(|| bits.clone()), &bits);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pivoted_near_singular_transpose_reuses_and_recovers() -> Result<()> {
+        // The lower coupling reverses the order of the diagonal blocks.
+        // Neither diagonal of the first block is an acceptable static pivot.
+        let mut g = Matrix::new(4);
+        let tiny = 2_f64.powi(-30);
+        for (i, row) in [
+            [tiny, 1., 0., 0.],
+            [2., tiny, 0., 0.],
+            [0.25, 0., 1., 1.],
+            [0., 0., 1., 1. + tiny],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (j, v) in row.into_iter().enumerate() {
+                g.add(i, j, v);
+            }
+        }
+        let mut q = Matrix::new(4);
+        q.add(0, 0, 4.);
+        q.add(1, 1, 4.);
+        let mut pool = AdjointPool::new(4);
+        let mut cached = None;
+        let mut work = Vec::new();
+        for alpha in [0., 0., 1., 0.] {
+            let lu = pool.reuse(&g, &q, alpha, cached.take())?;
+            let repeated = pool.reuse(&g, &q, alpha, Some(lu.clone()))?;
+            assert!(Arc::ptr_eq(&lu, &repeated));
+            assert_eq!(lu.helix.has_unscaled_input(), alpha != 0.);
+            let gp = step_linearize(&g, &q, alpha, &[])?;
+            if alpha == 0. {
+                // The exact half-ulp response rounds to zero. Even the best
+                // representable solution leaves a one-bit residual.
+                let mut rhs = [f64::from_bits(1), 0., 0., 0.];
+                let mut reference = rhs;
+                gp.solve_transpose(&mut reference, &mut [0.; 4]);
+                lu.solve_transpose(&mut rhs, &mut work)?;
+                assert_eq!(rhs, reference);
+                assert_eq!(rhs, [0.; 4]);
+            }
+            let a = baseline_matrix(&g, &q, alpha, &[]);
+            for transpose in [true, false] {
+                let target = [2., -3., 5., -7.];
+                let mut rhs = if transpose {
+                    a.transpose()?.product(&target)
+                } else {
+                    a.product(&target)
+                };
+                let mut old = rhs.clone();
+                if transpose {
+                    lu.solve_transpose(&mut rhs, &mut work)?;
+                    gp.solve_transpose(&mut old, &mut [0.; 4]);
+                } else {
+                    lu.solve(&mut rhs, &mut work)?;
+                    gp.solve(&mut old, &mut [0.; 4]);
+                }
+                for ((v, expected), reference) in rhs.into_iter().zip(target).zip(old) {
+                    relative(v, expected, 1e-12);
+                    relative(v, reference, 1e-12);
+                }
+            }
+            assert!(lu.solve_transpose(&mut [f64::NAN; 4], &mut work).is_err());
+            cached = Some(lu);
+        }
+
+        // A nonzero residual is not required to diagnose rank loss.
+        g.add(3, 3, -tiny);
+        assert!(pool.reuse(&g, &q, 0., cached).is_err());
+        g.add(3, 3, f64::NAN);
+        assert!(pool.linearize(&g, &q, 0., &[]).is_err());
+        // The last pivot can round to a nonzero value (1 - 49 * (1/49)).
+        let mut dependent = Matrix::new(2);
+        for j in 0..2 {
+            dependent.add(0, j, 49.);
+            dependent.add(1, j, 1.);
+        }
+        assert!(AdjointLu::factor(&dependent).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn balanced_differential_adjoint_accepts_quiet_common_mode_rows() -> Result<()> {
+        // The two outputs drive the same feedback path. Their differential
+        // seed cancels at a and b, so the row -lambda_a + 2 lambda_b = 0
+        // sees only rounding noise in both its residual and its scale.
+        let c = parse_netlist(
+            "R1 a b 1\nR2 b 0 1\nRp p a 1\nRn n a 1\nRd p n 1\n\
+             G1 b 0 a 0 5\nGp b 0 p 0 1\nGn b 0 n 0 1",
+        )?;
+        let (g, q) = c.transient_jacobians(0., &c.dc(0., &crate::linear::Backend::Auto)?)?;
+        let lu = AdjointPool::new(1).linearize(&g, &q, 0., &[])?;
+        assert!(lu.helix.stats().min_pivot_ratio < 1.);
+        let mut lambda = vec![0.; g.dim()];
+        lambda[c.node("p").unwrap().0] = 1.;
+        lambda[c.node("n").unwrap().0] = -1.;
+        lu.solve_transpose(&mut lambda, &mut Vec::new())?;
+        for (name, expected) in [("p", 1. / 3.), ("n", -1. / 3.), ("a", 0.), ("b", 0.)] {
+            assert!((lambda[c.node(name).unwrap().0] - expected).abs() < 1e-14);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn transient_and_monodromy_finite_differences_and_thread_parity() -> Result<()> {
+        use crate::floquet::Boundary;
+
+        // Both the initial-voltage and transconductance perturbations are
+        // linear on this fixed mesh. Central differences have no step bias.
+        let make = |workers, initial: f64, gain: f64| {
+            let c = parse_netlist(&format!(
+                "R1 a 0 2\nC1 a 0 1\nR2 b 0 4\nC2 b 0 0.5\n\
+                 G1 0 b a 0 {gain}\n.ic v(a)={initial} v(b)=0.125"
+            ))?;
+            let config = Config {
+                method: Method::BackwardEuler,
+                initial_step: 0.125,
+                max_step: 0.125,
+                adaptive: false,
+                osdi_workers: workers,
+                ..Default::default()
+            };
+            Simulator::new(c, config, vec![], false)
+        };
+        let value = |initial, gain| -> Result<_> {
+            let mut sim = make(1, initial, gain)?;
+            sim.advance(1.)?;
+            Ok(sim.voltage(sim.circuit.node("b").unwrap()))
+        };
+        let h = 1. / 256.;
+        let dx = (value(1. + h, 0.75)? - value(1. - h, 0.75)?) / (2. * h);
+        let dg = (value(1., 0.75 + h)? - value(1., 0.75 - h)?) / (2. * h);
+        let mut reference = None;
+        for workers in [1, 4, 8] {
+            let mut sim = make(workers, 1., 0.75)?;
+            let a = sim.circuit.node("a").unwrap();
+            let b = sim.circuit.node("b").unwrap();
+            let tape = AdjointTape::record(&mut sim, 1.)?;
+            let params = [TransientParameter::Primitive("g1".into())];
+            let (_, gradient) =
+                tape.objective_gradient(TransientObjective::Terminal(b), &params, workers)?;
+            relative(gradient[0].derivative, dg, 1e-10);
+            let mut seed = vec![0.; sim.x.len()];
+            let mut direction = seed.clone();
+            seed[b.0] = 1.;
+            direction[a.0] = 1.;
+            let mut sim = make(workers, 1., 0.75)?;
+            let cell = CellTape::record(&mut sim, 1., &[], |_, _| vec![]).unwrap();
+            let mono = cell.monodromy(Boundary::Periodic).unwrap();
+            let forward = mono.apply(&direction).unwrap();
+            let dual = mono.apply_transpose(&seed).unwrap();
+            let backward = cell.backward(&seed, cell.path()).unwrap();
+            for v in [forward[b.0], dual[a.0], backward[a.0]] {
+                relative(v, dx, 1e-10);
+            }
+
+            // Independent GP Euler recurrence, with a fresh factor at
+            // each endpoint. The gain stamps -v(a) in residual row b.
+            let mut oracle = seed.clone();
+            let mut slope = 0.;
+            let mut work = vec![0.; seed.len()];
+            for pair in tape.biases.windows(2).rev() {
+                let right = &pair[1];
+                let alpha = 1. / (right.t - pair[0].t);
+                step_linearize(&right.f, &right.q, alpha, &[])?
+                    .solve_transpose(&mut oracle, &mut work);
+                slope += oracle[b.0] * right.x[a.0];
+                for (i, v) in oracle.iter_mut().enumerate() {
+                    *v *= alpha * pair[0].q.get(i, i);
+                }
+            }
+            relative(gradient[0].derivative, slope, 1e-10);
+            relative(dual[a.0], oracle[a.0], 1e-10);
+            let repeated = mono.apply_transpose(&seed).unwrap();
+            assert!(dual
+                .iter()
+                .zip(repeated)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+            let mut bits = vec![gradient[0].derivative.to_bits()];
+            for v in [forward, dual, backward] {
+                bits.extend(v.into_iter().map(f64::to_bits));
+            }
+            for sample in tape.backward(&seed)?.samples {
+                bits.extend(sample.lambda.into_iter().map(f64::to_bits));
+            }
+            assert_eq!(reference.get_or_insert_with(|| bits.clone()), &bits);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn lu_pool_four_way_zero_ulp() -> Result<()> {
         four_way(|case, _| {
-            let mut pool = LuTemplatePool::new();
+            let mut pool = AdjointPool::new(1);
+            let mut compat = LuTemplatePool::new();
             let mut bits = vec![];
             let mut q = Matrix::new(4);
             q.add(0, 0, 1.);
@@ -1841,20 +2047,36 @@ mod tests {
                 f.add(i, j, 2. + case as f64 / 8.);
                 let alpha = if k == 4 { -0.99 } else { 0.25 };
                 let lu = pool.linearize(&f, &q, alpha, &[])?;
-                assert_eq!(lu.stats().factor_calls, 1);
-                assert_eq!(lu.stats().refactor_calls, 0);
+                let gp = if BASELINE.get() {
+                    factor(&baseline_matrix(&f, &q, alpha, &[]))?
+                } else {
+                    compat.linearize(&f, &q, alpha, &[])?
+                };
+                for stats in [lu.helix.stats(), gp.stats()] {
+                    assert_eq!(stats.factor_calls, 1);
+                    assert_eq!(stats.refactor_calls, 0);
+                }
                 if !BASELINE.get() {
                     assert_eq!(pool.templates.len(), (k + 1).min(4));
+                    assert_eq!(compat.templates.len(), pool.templates.len());
+                    for ((a, _), (b, _)) in pool.templates.iter().zip(&compat.templates) {
+                        assert!(same_pattern(a, b));
+                    }
                     if k == 5 {
                         assert_eq!(pool.templates.front().unwrap().0.row_idx, [0, 2, 1, 2, 3]);
                     }
                 }
                 let mut rhs = [0.25, -3., -0., case as f64];
-                let mut work = [0.; 4];
-                lu.solve(&mut rhs, &mut work);
+                let mut old = rhs;
+                let mut work = vec![0.; 4];
+                lu.solve(&mut rhs, &mut work)?;
                 bits.extend(rhs.map(f64::to_bits));
-                lu.solve_transpose(&mut rhs, &mut work);
+                lu.solve_transpose(&mut rhs, &mut work)?;
                 bits.extend(rhs.map(f64::to_bits));
+                gp.solve(&mut old, &mut work[..4]);
+                bits.extend(old.map(f64::to_bits));
+                gp.solve_transpose(&mut old, &mut work[..4]);
+                bits.extend(old.map(f64::to_bits));
             }
             Ok(bits)
         })
@@ -1862,19 +2084,27 @@ mod tests {
 
     #[test]
     fn numeric_failure_does_not_poison_a_template() -> Result<()> {
-        let mut pool = LuTemplatePool::new();
+        let mut pool = AdjointPool::new(1);
+        let mut compat = LuTemplatePool::new();
         let mut f = Matrix::new(1);
         let mut q = Matrix::new(1);
         f.add(0, 0, 1.);
         q.add(0, 0, -1.);
         let first = pool.linearize(&f, &q, 0., &[])?;
+        let old_first = compat.linearize(&f, &q, 0., &[])?;
         assert!(pool.linearize(&f, &q, 1., &[]).is_err());
+        assert!(compat.linearize(&f, &q, 1., &[]).is_err());
         let last = pool.linearize(&f, &q, 0.5, &[])?;
+        let old_last = compat.linearize(&f, &q, 0.5, &[])?;
         assert_eq!(pool.templates.len(), 1);
-        for (lu, expected) in [(first, 1.0_f64), (last, 2.)] {
+        assert_eq!(compat.templates.len(), 1);
+        for (lu, gp, expected) in [(first, old_first, 1.0_f64), (last, old_last, 2.)] {
             let mut rhs = [1.];
-            lu.solve(&mut rhs, &mut [0.]);
+            lu.solve(&mut rhs, &mut Vec::new())?;
             assert_eq!(rhs[0].to_bits(), expected.to_bits());
+            let mut old = [1.];
+            gp.solve(&mut old, &mut [0.]);
+            assert_eq!(old[0].to_bits(), expected.to_bits());
         }
         Ok(())
     }

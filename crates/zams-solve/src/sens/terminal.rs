@@ -1,7 +1,7 @@
 //! Terminal-only replay. A checkpoint carries the controller and a running
 //! digest. No accepted-step record has to survive its replay window.
 use super::*;
-use crate::adjoint::{step_linearize, PencilLu, TransientParameter};
+use crate::adjoint::{AdjointPool, TransientParameter};
 use crate::checkpoint_sens::{AnchorAdjoints, NativeColumn, TralStage, TralStep, TralTrace};
 use crate::{
     checkpointed_transient_sensitivity, fnv1a, hash_state, CheckpointSchedule,
@@ -255,7 +255,8 @@ struct Sample {
 struct Sweep<'a> {
     replay: Replay,
     circuit: Circuit,
-    lu: PencilLu,
+    pool: AdjointPool,
+    lu: Option<Arc<AdjointLu>>,
     last_alpha: Option<f64>,
     reverse_order: bool,
     work: Vec<f64>,
@@ -281,13 +282,17 @@ impl Sweep<'_> {
         if !alpha.is_finite() || pull.rhs.iter().any(|v| !v.is_finite()) {
             return Err(error("non-finite checkpointed adjoint RHS or coefficient"));
         }
-        let lu = if self.last_alpha == Some(alpha) {
-            self.lu.last().unwrap()
-        } else {
+        if self.last_alpha != Some(alpha) {
+            self.lu = Some(
+                self.pool
+                    .reuse(&matrices.0, &matrices.1, alpha, self.lu.take())?,
+            );
             self.last_alpha = self.circuit.core.passive_rlc.then_some(alpha);
-            self.lu.factor(&matrices.0, &matrices.1, alpha)?
-        };
-        lu.solve_transpose(&mut pull.rhs, &mut self.work);
+        }
+        self.lu
+            .as_ref()
+            .unwrap()
+            .solve_transpose(&mut pull.rhs, &mut self.work)?;
         for (&l, w) in pull.rhs.iter().zip(&mut pull.weights) {
             w.0 -= l;
             w.1 -= alpha * l;
@@ -446,10 +451,9 @@ impl Sweep<'_> {
         };
         if self.dc {
             let (f, q) = self.circuit.jacobians(entry.time, &entry.x)?;
-            step_linearize(&f, &q, 0., &[])?.solve_transpose(&mut seed.current.rhs, &mut self.work);
-            if seed.current.rhs.iter().any(|l| !l.is_finite()) {
-                return Err(error("non-finite initial DC adjoint"));
-            }
+            self.pool
+                .linearize(&f, &q, 0., &[])?
+                .solve_transpose(&mut seed.current.rhs, &mut self.work)?;
             add(
                 seed.current.rhs.iter().map(|l| (-l, 0.)).collect(),
                 abi::ANALYSIS_DC | abi::ANALYSIS_STATIC,
@@ -539,7 +543,9 @@ impl Sweep<'_> {
             pending.push((start, right, seed));
             self.result.peak_boundaries = self.result.peak_boundaries.max(pending.len());
         }
-        let mut bytes = 6 * size_of_val(self.work.as_slice());
+        // Two pullbacks each keep an RHS and two weights per unknown.
+        // The shared solve scratch can grow during residual verification.
+        let mut bytes = 6 * size_of_val(self.replay.sim.x.as_ref());
         if self.circuit.tral_enabled() {
             for layout in self.circuit.core.layouts.iter() {
                 bytes += size_of::<usize>() + layout.rows().len() * size_of::<(usize, f64)>();
@@ -656,9 +662,10 @@ pub(super) fn solve(
         replay.sim.circuit.clone()
     };
     let mut sweep = Sweep {
+        pool: AdjointPool::new(replay.sim.config.osdi_workers),
         replay,
         circuit,
-        lu: PencilLu::new(),
+        lu: None,
         last_alpha: None,
         reverse_order,
         work: vec![0.; n],
@@ -678,4 +685,57 @@ pub(super) fn solve(
     sweep.result.window_bytes *= sweep.result.peak_buffered_steps;
     sweep.result.checkpoint_bytes *= sweep.result.peak_checkpoints;
     Ok(sweep.result)
+}
+
+#[cfg(test)]
+#[test]
+fn terminal_adjoint_decays_through_subnormals_on_tape_and_replay() -> Result<()> {
+    use crate::adjoint::{AdjointTape, TransientObjective};
+
+    // At the 1 V bias, gm = 2 and the gate follows half the drain swing.
+    // The effective conductance is 17/8, so each backward Euler step
+    // multiplies the terminal seed by 8/25, eventually rounding it to zero.
+    let c = crate::parse_netlist(
+        "Rg gate 0 4\nRf gate out 4\nIg 0 gate 0.25\nIout 0 out 1.5\n\
+         Rout out 0 1\nCload out 0 1\nMn out gate 0 0 nch W=1u L=1u\n\
+         .model nch nmos(level=1 vto=0.5 kp=4)",
+    )?;
+    let out = c.node("out").unwrap();
+    let start = || {
+        Simulator::new(
+            c.clone(),
+            crate::Config {
+                method: Method::BackwardEuler,
+                initial_step: 1.,
+                max_step: 1.,
+                adaptive: false,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )
+    };
+    let stop = 720.;
+    let params = [TransientParameter::Primitive("iout".into())];
+    let mut sim = start()?;
+    let tape = AdjointTape::record(&mut sim, stop)?;
+    let mut seed = vec![0.; sim.x.len()];
+    seed[out.0] = 1.;
+    let heat = tape.backward(&seed)?;
+    assert!(heat.samples.iter().any(|s| s.lambda[out.0].is_subnormal()));
+    assert_eq!(heat.samples[1].lambda[out.0], 0.);
+    let (value, gradient) =
+        tape.objective_gradient(TransientObjective::Terminal(out), &params, 1)?;
+    assert!((gradient[0].derivative - 8. / 17.).abs() < 1e-8);
+
+    let replay = solve(&mut start()?, stop, out, &params, 32)?;
+    assert!(replay.grid.is_empty() && replay.replayed_steps > 0);
+    assert_eq!(
+        replay.boundary_bytes,
+        replay.peak_boundaries * 6 * size_of_val(seed.as_slice())
+    );
+    assert_eq!(replay.forward_steps, heat.steps.len());
+    assert_eq!(replay.voltage, value);
+    assert_eq!(replay.gradients[0].derivative, gradient[0].derivative);
+    Ok(())
 }

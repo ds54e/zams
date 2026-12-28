@@ -21,7 +21,7 @@
 //! Certification checks for path anomalies. It provides no rigorous bound.
 
 use super::{
-    step_linearize, AdjointTape, History, Measurement, Midpoint, TransientObjective, Uncertified,
+    AdjointPool, AdjointTape, History, Measurement, Midpoint, TransientObjective, Uncertified,
 };
 use crate::{error, linear, Circuit, Method, Quadratic, Result, Simulator, GAMMA};
 
@@ -354,11 +354,9 @@ impl Dual {
                         let (f, q) = tape.circuit.transient_jacobians(time, &tape.dense[i].1)?;
                         let mut l = vec![0.; n];
                         l[node.0] = weight;
-                        step_linearize(&f, &q, alpha, &[])?
-                            .solve_transpose(&mut l, &mut vec![0.; n]);
-                        if !linear::all_finite(&l) {
-                            return Err(error("non-finite dense DWR adjoint"));
-                        }
+                        AdjointPool::new(1)
+                            .linearize(&f, &q, alpha, &[])?
+                            .solve_transpose(&mut l, &mut Vec::new())?;
                         let history = History {
                             parent: k,
                             charge: alpha,

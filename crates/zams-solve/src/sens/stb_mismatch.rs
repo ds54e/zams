@@ -1,7 +1,7 @@
 //! Bidirectional loop-gain derivatives and moving stability margins.
 use super::ac_mismatch::{ac_projection, project_draws};
 use super::dc_mismatch::CorrelationFactor;
-use super::{factor, AcMismatchParameter, Backend, Circuit, SparseLuBackend, TAU, Z};
+use super::{AcMismatchParameter, AdjointLu, Backend, Circuit, SparseLuBackend, TAU, Z};
 use crate::{error, sparse_lu::ComplexGpLu, Result, StabilityPoint};
 use std::f64::consts::{LN_10, PI};
 
@@ -92,7 +92,7 @@ impl Circuit {
                 c.ac_mismatch_partials(parameters, bias)?
             };
             let dc = (!parameters.is_empty() && c.traits().nonlinear())
-                .then(|| factor(&c.jacobians(0., bias)?.0))
+                .then(|| AdjointLu::factor(&c.jacobians(0., bias)?.0))
                 .transpose()?;
             let sample = |worker: &Circuit, hz: f64, lu: &ComplexGpLu, work: &mut [Z]| {
                 let mut v = vec![Z::default(); work.len()];

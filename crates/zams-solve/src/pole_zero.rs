@@ -1,12 +1,11 @@
 //! Finite roots of the frozen small-signal descriptor pencil.
 use super::{Backend, Circuit, FrozenMatrix, Node, XfDrive, XfSource, ONE, SWEEP_CHUNKS, Z};
 use crate::{
-    adjoint::step_linearize,
+    adjoint::{AdjointLu, AdjointPool},
     api::AmsError,
     error,
     linear::{parallel_jobs, rank_threshold, Matrix},
     passive::eigen,
-    sparse_lu::{GpLu, SparseLuBackend},
     Result,
 };
 use std::{
@@ -896,10 +895,11 @@ fn spectrum(mut rows: Vec<Row>, workers: usize, kind: Pencil) -> Result<(Vec<Z>,
     if !shift.is_finite() {
         shift = 1.;
     }
-    // Retry away from a coincident root. step_linearize factors G+σC by GpLu.
+    // Retry away from a coincident root, sharing the G+σC pattern.
+    let mut pool = AdjointPool::new(1);
     let (sigma, lu) = [shift, -shift, 0., 2.5 * shift]
         .into_iter()
-        .find_map(|s| step_linearize(&g, &c, s, &[]).ok().map(|lu| (s, lu)))
+        .find_map(|s| pool.linearize(&g, &c, s, &[]).ok().map(|lu| (s, lu)))
         .ok_or_else(|| error("no regular pole-zero shift"))?;
     let mut inverse = solve_eigenvalues(&lu, &c, workers)?;
     let determinants = det_c.map(|det| (det, reverse));
@@ -922,7 +922,7 @@ fn spectrum(mut rows: Vec<Row>, workers: usize, kind: Pencil) -> Result<(Vec<Z>,
     Ok((inverse, lead))
 }
 
-fn solve_eigenvalues(lu: &GpLu, rhs_matrix: &Matrix, workers: usize) -> Result<Vec<Z>> {
+fn solve_eigenvalues(lu: &AdjointLu, rhs_matrix: &Matrix, workers: usize) -> Result<Vec<Z>> {
     let n = rhs_matrix.dim();
     // Scatter each sparse row once into the transposed QR input. Each
     // contiguous group of columns shares one RHS and one LU workspace.
@@ -933,17 +933,14 @@ fn solve_eigenvalues(lu: &GpLu, rhs_matrix: &Matrix, workers: usize) -> Result<V
         }
     }
     parallel_jobs(a.chunks_mut(n.div_ceil(workers)), workers, |chunk| {
-        let mut scratch = vec![0.; 2 * n];
-        let (rhs, work) = scratch.split_at_mut(n);
+        let mut rhs = vec![0.; n];
+        let mut work = Vec::new();
         for col in chunk {
             for (v, z) in rhs.iter_mut().zip(&*col) {
                 *v = z.re;
             }
-            lu.solve(rhs, work);
-            for (z, &v) in col.iter_mut().zip(&*rhs) {
-                if !v.is_finite() {
-                    return Err(error("non-finite pole-zero solve"));
-                }
+            lu.solve(&mut rhs, &mut work)?;
+            for (z, &v) in col.iter_mut().zip(&rhs) {
                 z.re = v;
             }
         }
@@ -957,7 +954,7 @@ fn solve_eigenvalues(lu: &GpLu, rhs_matrix: &Matrix, workers: usize) -> Result<V
 }
 
 fn direct_roots(g: &Matrix, c: &Matrix, workers: usize) -> Result<Vec<Z>> {
-    let lu = step_linearize(c, g, 0., &[])?;
+    let lu = AdjointPool::new(1).linearize(c, g, 0., &[])?;
     let mut roots = solve_eigenvalues(&lu, g, workers)?;
     for z in &mut roots {
         *z = Z::default() - *z;

@@ -56,7 +56,7 @@ impl Circuit {
             let dc = c
                 .traits()
                 .nonlinear()
-                .then(|| factor(&c.jacobians(0., bias)?.0))
+                .then(|| AdjointLu::factor(&c.jacobians(0., bias)?.0))
                 .transpose()?;
             let contract = |hz: f64, x: &[Z], h: &[Z]| {
                 if !x.iter().chain(h).all(|v| v.is_finite()) {
@@ -154,10 +154,10 @@ fn solve(
             let mut lu = crate::linear::LinearLu::factor(a, &Backend::Auto, workers)?;
             return Ok((lu.solve(rhs)?, lu.solve_transpose(selector)?));
         }
-        let lu = factor(a)?;
+        let lu = AdjointLu::factor(a)?;
         let (mut x, mut h) = (rhs.to_vec(), selector.to_vec());
-        lu.solve(&mut x, &mut work);
-        lu.solve_transpose(&mut h, &mut work);
+        lu.solve(&mut x, &mut work)?;
+        lu.solve_transpose(&mut h, &mut work)?;
         if !x.iter().chain(&h).all(|v| v.is_finite()) {
             return Err(error("non-finite DC wire solve"));
         }
@@ -186,7 +186,7 @@ fn solve(
         }
     }
     let mut block = PassiveSchur::new(matrix, Matrix::new(n), boundary, workers)?;
-    let lu = factor(block.h_red(0.)?)?;
+    let lu = AdjointLu::factor(block.h_red(0.)?)?;
     let mut apply = |b: &[f64], transpose: bool| -> Result<Vec<f64>> {
         let mut packed = vec![0.; n];
         for (&i, &v) in order.iter().zip(b) {
@@ -199,9 +199,9 @@ fn solve(
             block.reduce_passive_rhs(0., ports, inner)?
         };
         if transpose {
-            lu.solve_transpose(&mut x, &mut work);
+            lu.solve_transpose(&mut x, &mut work)?;
         } else {
-            lu.solve(&mut x, &mut work);
+            lu.solve(&mut x, &mut work)?;
         }
         let expanded = block.expand_passive_endpoint(0., &x, inner)?;
         x.extend(expanded);

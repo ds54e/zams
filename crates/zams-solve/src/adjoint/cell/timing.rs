@@ -127,11 +127,7 @@ impl CellTape {
             step.end.t - start.t,
             |m| m,
         )?;
-        Ok(endpoint_velocity(
-            &biases,
-            &stages,
-            &mut vec![0.; start.x.len()],
-        ))
+        endpoint_velocity(&biases, &stages, &mut vec![0.; start.x.len()])
     }
 
     pub(crate) fn timing_trace(
@@ -145,7 +141,7 @@ impl CellTape {
             &mut |_, _, _, _| Ok(()),
             None,
             Some(&mut Timing::Phase(&mut trace)),
-            &mut LuTemplatePool::new(),
+            &mut AdjointPool::new(self.workers),
         )?;
         trace.events.reverse();
         trace.intervals.reverse();
@@ -157,7 +153,7 @@ impl CellTape {
     /// For x' = A x + B e and dT = h x + d e, the noise weights are
     /// d, h B, h A B, ... . Square each before summing across cycles.
     pub(crate) fn section_threshold_variance(&self, rms: &[f64]) -> Result<f64> {
-        let mut pool = LuTemplatePool::new();
+        let mut pool = AdjointPool::new(self.workers);
         let mut state = vec![0.; self.segments[0].start.x.len()];
         let mut variance = 0.;
         let mut initial_norm = 0.;

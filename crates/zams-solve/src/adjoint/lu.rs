@@ -1,0 +1,297 @@
+//! Real stage factors shared by forward tangents and reverse adjoints.
+use super::{matrix_csc, same_pattern, template, StageCsc, Templates};
+use crate::linear::{all_finite, check_live_rank, rank_threshold, two_sum, Matrix};
+use crate::sparse_lu::{same_stamp, CscPattern, HelixLu, Symbolic};
+use crate::{error, Circuit, Node, Result};
+use std::sync::Arc;
+
+pub(crate) struct AdjointPool {
+    pub(super) templates: Templates<Arc<Symbolic>>,
+    stage: StageCsc,
+    rank_work: Vec<f64>,
+    workers: usize,
+}
+
+impl AdjointPool {
+    pub(crate) fn new(workers: usize) -> Self {
+        Self {
+            templates: Templates::new(),
+            stage: StageCsc::new(),
+            rank_work: Vec::new(),
+            workers,
+        }
+    }
+
+    pub(crate) fn linearize(
+        &mut self,
+        flow: &Matrix,
+        charge: &Matrix,
+        alpha: f64,
+        clamps: &[Node],
+    ) -> Result<AdjointLu> {
+        self.stage.assemble(flow, charge, alpha, clamps)?;
+        #[cfg(test)]
+        if super::tests::BASELINE.get() {
+            return AdjointLu::factor(&super::tests::baseline_matrix(flow, charge, alpha, clamps));
+        }
+        self.factor()
+    }
+
+    // Streaming sweeps own one workspace per implicit stage. Even a frozen
+    // Jacobian can change pattern when alpha * Q crosses zero.
+    pub(crate) fn reuse(
+        &mut self,
+        flow: &Matrix,
+        charge: &Matrix,
+        alpha: f64,
+        previous: Option<Arc<AdjointLu>>,
+    ) -> Result<Arc<AdjointLu>> {
+        self.stage.assemble(flow, charge, alpha, &[])?;
+        if let Some(mut lu) = previous.filter(|p| same_pattern(&p.pattern, &self.stage.pattern)) {
+            if same_stamp(lu.values(), &self.stage.values) {
+                return Ok(lu);
+            }
+            // A reverse sweep can recycle its numeric storage. An earlier
+            // monodromy step may still hold this factor for later solves.
+            if let Some(unique) = Arc::get_mut(&mut lu) {
+                unique.install(&self.stage.values, &mut self.rank_work)?;
+                return Ok(lu);
+            }
+        }
+        self.factor().map(Arc::new)
+    }
+
+    pub(super) fn factor_matrix(&mut self, a: &Matrix) -> Result<AdjointLu> {
+        #[cfg(test)]
+        if super::tests::BASELINE.get() {
+            return AdjointLu::factor(a);
+        }
+        // Projections already have their final pattern, including explicit zeros.
+        (self.stage.pattern, self.stage.values) = matrix_csc(a);
+        self.factor()
+    }
+
+    fn factor(&mut self) -> Result<AdjointLu> {
+        let (p, plan) = template(
+            &mut self.templates,
+            &self.stage.pattern,
+            HelixLu::newton_plan,
+        )?;
+        let mut lu = AdjointLu::new(p.clone(), plan.clone(), self.workers);
+        lu.install(&self.stage.values, &mut self.rank_work)?;
+        Ok(lu)
+    }
+
+    pub(super) fn initial_dc(&mut self, c: &Circuit, t: f64, x: &[f64]) -> Result<AdjointLu> {
+        let (f, q) = c.jacobians(t, x)?;
+        self.linearize(&f, &q, 0., c.dc_clamps())
+    }
+}
+
+pub(crate) struct AdjointLu {
+    pub(super) helix: HelixLu,
+    pattern: Arc<CscPattern>,
+    pivoted_values: Vec<f64>,
+    verify: bool,
+}
+
+impl AdjointLu {
+    fn new(pattern: Arc<CscPattern>, plan: Arc<Symbolic>, workers: usize) -> Self {
+        Self {
+            helix: HelixLu::from_newton_plan(plan, workers),
+            pattern,
+            pivoted_values: Vec::new(),
+            verify: false,
+        }
+    }
+
+    pub(crate) fn factor(a: &Matrix) -> Result<Self> {
+        let (pattern, values) = matrix_csc(a);
+        let plan = HelixLu::newton_plan(&pattern)?;
+        let mut lu = Self::new(Arc::new(pattern), plan, 1);
+        lu.install(&values, &mut Vec::new())?;
+        Ok(lu)
+    }
+
+    // DC sensitivity equilibrates the stamp before factorization. Estimate
+    // its condition in those units, but leave rank and reference restoration
+    // to the caller, which has the original circuit equations.
+    pub(crate) fn factor_scaled_dc(
+        pattern: CscPattern,
+        values: &[f64],
+        workers: usize,
+    ) -> Result<(Self, f64, bool)> {
+        let n = pattern.n;
+        let plan = HelixLu::newton_plan(&pattern)?;
+        let mut lu = Self::new(Arc::new(pattern), plan, workers);
+        lu.factor_numeric(values)?;
+        let condition = lu.helix.estimate_kappa_1(values);
+        let rank_warning = n > 0
+            && (lu.helix.rank_warning(n)
+                || !condition.is_finite()
+                || condition * rank_threshold(n) >= 1.);
+        Ok((lu, condition, rank_warning))
+    }
+
+    fn values(&self) -> &[f64] {
+        self.helix.unscaled_input().unwrap_or(&self.pivoted_values)
+    }
+
+    fn factor_numeric(&mut self, values: &[f64]) -> Result<()> {
+        if !all_finite(values) {
+            return Err(error("non-finite adjoint Jacobian"));
+        }
+        // A new stage must reconsider pivots. HELIX retries rejected static
+        // pivots internally and propagates failure of the pivoted factor.
+        self.helix.factor(values)?;
+        // Static plans retain unscaled CSC coefficients. On a pivoted
+        // retry the static input can be stale, so keep the original stamp.
+        let pivoted = !self.helix.has_unscaled_input();
+        if pivoted {
+            self.pivoted_values.clear();
+            self.pivoted_values.extend_from_slice(values);
+        }
+        // Only a known full pivot ratio can skip residual verification.
+        let full_pivots = self.helix.stats().min_pivot_ratio >= 1.;
+        self.verify = pivoted || !full_pivots;
+        Ok(())
+    }
+
+    fn install(&mut self, values: &[f64], rank_work: &mut Vec<f64>) -> Result<()> {
+        self.factor_numeric(values)?;
+        let p = &self.pattern;
+        let n = p.n;
+        rank_work.clear();
+        rank_work.resize(2 * n, 0.);
+        let (diagonal, queue) = rank_work.split_at_mut(n);
+        let warning =
+            self.helix.rank_warning(n) || p.weak_reference_warning(values, diagonal, queue);
+        if warning {
+            // A rounded nonzero pivot can survive on a floating island.
+            // Verify rank even for an identically zero objective.
+            let mut live = Matrix::new(n);
+            for (j, col) in p.col_ptr.windows(2).enumerate() {
+                for s in col[0]..col[1] {
+                    live.add(p.row_idx[s], j, values[s]);
+                }
+            }
+            check_live_rank(&live)?;
+            self.verify = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn solve(&self, rhs: &mut [f64], work: &mut Vec<f64>) -> Result<()> {
+        self.apply::<false>(rhs, work)
+    }
+
+    pub(crate) fn solve_transpose(&self, rhs: &mut [f64], work: &mut Vec<f64>) -> Result<()> {
+        self.apply::<true>(rhs, work)
+    }
+
+    fn apply<const TRANSPOSE: bool>(&self, rhs: &mut [f64], work: &mut Vec<f64>) -> Result<()> {
+        let n = self.pattern.n;
+        if rhs.len() != n || !all_finite(rhs) {
+            return Err(error("invalid adjoint right hand side"));
+        }
+        let solve = |x: &mut [f64], scratch: &mut [f64]| {
+            if TRANSPOSE {
+                self.helix.solve_transpose(x, scratch);
+            } else {
+                self.helix.solve(x, scratch);
+            }
+            if !all_finite(x) {
+                return Err(error("non-finite adjoint solve"));
+            }
+            Ok(())
+        };
+        let len = if self.verify { 5 * n } else { n };
+        if work.len() < len {
+            work.resize(len, 0.);
+        }
+        let (scratch, extra) = work[..len].split_at_mut(n);
+        if !self.verify {
+            return solve(rhs, scratch);
+        }
+        let (b, extra) = extra.split_at_mut(n);
+        let (r, extra) = extra.split_at_mut(n);
+        let (scale, row_max) = extra.split_at_mut(n);
+        b.copy_from_slice(rhs);
+        solve(rhs, scratch)?;
+        // Check componentwise backward error in original coordinates. The
+        // triangular scratch doubles as the low part of each residual sum.
+        let values = self.values();
+        let cutoff = 1000. * n as f64 * f64::EPSILON;
+        for attempt in 0..=2 {
+            let x_max = rhs.iter().map(|x| x.abs()).fold(0., f64::max);
+            r.copy_from_slice(b);
+            scratch.fill(0.);
+            row_max.fill(0.);
+            for (d, &v) in scale.iter_mut().zip(b.iter()) {
+                *d = v.abs();
+            }
+            for (j, col) in self.pattern.col_ptr.windows(2).enumerate() {
+                for s in col[0]..col[1] {
+                    let i = self.pattern.row_idx[s];
+                    let (row, x) = if TRANSPOSE { (j, rhs[i]) } else { (i, rhs[j]) };
+                    let a = -values[s];
+                    let term = a * x;
+                    let (hi, lo) = two_sum(r[row], term);
+                    r[row] = hi;
+                    scratch[row] += lo + a.mul_add(x, -term);
+                    scale[row] += term.abs();
+                    row_max[row] = row_max[row].max(a.abs());
+                }
+            }
+            let mut ok = true;
+            for i in 0..n {
+                r[i] += scratch[i];
+                let mut d = scale[i];
+                if !r[i].is_finite() || !d.is_finite() {
+                    return Err(error("non-finite adjoint residual"));
+                }
+                // Arioli–Demmel–Duff: a row touching only near-zero solution
+                // entries can have a denominator made entirely of roundoff.
+                // Allow absolute underflow even if the relative bound vanishes.
+                let ax = row_max[i] * x_max;
+                if d < cutoff * (ax + b[i].abs()) {
+                    d += ax;
+                }
+                ok &= r[i].abs() <= 1e-12 * d + 8. * f64::MIN_POSITIVE;
+            }
+            if ok {
+                return Ok(());
+            }
+            if attempt < 2 {
+                solve(r, scratch)?;
+                for (x, &dx) in rhs.iter_mut().zip(r.iter()) {
+                    *x += dx;
+                }
+            }
+        }
+        Err(error("adjoint solve failed residual check"))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dc_relaxed_and_retried_pivots_verify_without_rank_warnings() -> Result<()> {
+    // Both rows and columns are already equilibrated. The first pivot
+    // is acceptable at 1/2 and forces a pivot search at 1/16.
+    for (diagonal, pivoted) in [(0.5, false), (0.0625, true)] {
+        let pattern = CscPattern {
+            n: 2,
+            col_ptr: vec![0, 2, 4],
+            row_idx: vec![0, 1, 0, 1],
+        };
+        let values = [diagonal, 1., 1., diagonal];
+        let (lu, condition, rank_warning) = AdjointLu::factor_scaled_dc(pattern, &values, 1)?;
+        assert_eq!(!lu.helix.has_unscaled_input(), pivoted);
+        assert!(condition <= 3. && !rank_warning);
+        assert!(lu.verify);
+        let mut rhs = [diagonal, 1.];
+        lu.solve_transpose(&mut rhs, &mut Vec::new())?;
+        assert_eq!(rhs, [1., 0.]);
+    }
+    Ok(())
+}
