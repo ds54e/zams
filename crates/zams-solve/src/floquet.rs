@@ -287,7 +287,8 @@ impl PeriodicOrbit {
         Err(error(format!("Floquet orbit did not close in {max_periods} periods (scaled state discrepancy {closure_error:e})")).into())
     }
 
-    /// Accepted endpoints, including both sides of each jump.
+    /// Accepted endpoints, including both sides of recorded jumps.
+    /// A deferred clock corner has one sample with the outgoing currents.
     pub fn samples(&self) -> impl Iterator<Item = (f64, &[f64])> {
         self.clock_currents.samples(self.tape.samples())
     }

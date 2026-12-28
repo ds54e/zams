@@ -35,23 +35,22 @@ pub(super) fn prepare_replay(sim: &mut Simulator, period: f64) -> Result<Vec<Nod
         return Ok(vec![]);
     }
     let dc = sim.at_initial_dc();
-    let plates = sim.circuit.prepare_periodic_rates(sim.time, period);
+    let mut plates = sim.circuit.prepare_periodic_rates(sim.time, period);
     if dc {
         sim.jump()?;
     }
     if !plates.is_empty() {
-        // Defer only these independent current projections to the closed
-        // orbit. A jump here would leave a different Newton endpoint
+        // Defer these algebraic projections to the closed orbit.
+        // A jump here would leave a different Newton endpoint
         // (incoming dense stage) and closure state (outgoing projection).
-        sim.circuit.use_outgoing_rates();
+        sim.circuit.defer_clock_currents(&mut plates, period);
     }
     Ok(plates)
 }
 
 // Dense stages end on the incoming side, while the accepted state after
-// a jump is outgoing. No device reads the isolated source currents, so
-// keep the incoming stages for Newton and quadrature and project these
-// currents at fixed charge once the mesh has closed.
+// a jump is outgoing. Keep the incoming stages for Newton and quadrature,
+// then recover the currents and their algebraic readouts at fixed charge.
 #[derive(Default)]
 pub(super) struct ClockCurrents(BTreeMap<usize, Vec<f64>>);
 
@@ -72,15 +71,28 @@ impl ClockCurrents {
             let phase = if t == sim.time + period { sim.time } else { t };
             // At zero the incoming slope is unknown, even when the
             // previous cycle ends on a ramp into a flat segment.
-            if phase != sim.time && !sim.circuit.capacitive_source_corner(phase) {
+            let reset = sim.circuit.after_pwl_jump(phase);
+            if phase != sim.time && reset.is_none() && !sim.circuit.capacitive_source_corner(phase)
+            {
                 continue;
             }
-            let right = sim
-                .circuit
-                .solve_consistent_ic_at_jump(phase, x, &sim.config.backend)?;
+            let circuit = reset.as_ref().unwrap_or(&sim.circuit);
             let mut state = x.to_vec();
-            for &Node(branch) in plates {
-                state[branch] = right[branch];
+            if plates.iter().any(|n| circuit.has_charge_storage(n.0)) {
+                // Remove only stage roundoff on prescribed voltages.
+                // A genuine voltage jump must still pass the charge check.
+                let fixed = circuit.clock_voltages(phase);
+                for n in plates {
+                    if let Some(&v) = fixed.get(n) {
+                        if (state[n.0] - v).abs() <= 64. * f64::EPSILON * v.abs().max(1.) {
+                            state[n.0] = v;
+                        }
+                    }
+                }
+            }
+            let right = circuit.solve_consistent_ic_at_jump(phase, &state, &sim.config.backend)?;
+            for &Node(row) in plates {
+                state[row] = right[row];
             }
             currents.0.insert(i, state);
         }
@@ -198,7 +210,8 @@ impl ForcedOrbit {
             }
             solve(sim, cfg)
         };
-        let finish = |sim: &Simulator, orbit: shooting::ForcedOrbit, currents| {
+        let finish = |sim: &Simulator, orbit: shooting::ForcedOrbit, plates: &[Node]| {
+            let currents = ClockCurrents::project(sim, cfg.period, plates, orbit.samples())?;
             let replay = if sim.x.len() <= super::event_pac::DENSE_PAC_LIMIT
                 && sim.circuit.traits().nl_charge
                 && !sim.circuit.traits().osdi
@@ -240,7 +253,7 @@ impl ForcedOrbit {
                     let n = (cfg.period / original).ceil();
                     for extra in 0..=8 {
                         match solve(s, probe) {
-                            Ok(orbit) => return finish(s, orbit, ClockCurrents::default()),
+                            Ok(orbit) => return finish(s, orbit, &plates),
                             Err(e) if crate::circuit::is_fatal_osdi_error(&e) => return Err(e),
                             _ => (),
                         }
@@ -252,12 +265,10 @@ impl ForcedOrbit {
                     }
                     set_period_step(s, original);
                 }
-                let orbit = shoot(s)?;
-                let currents = ClockCurrents::project(s, cfg.period, &plates, orbit.samples())?;
-                finish(s, orbit, currents)
+                finish(s, shoot(s)?, &plates)
             });
         }
-        finish(sim, shoot(sim)?, ClockCurrents::default())
+        finish(sim, shoot(sim)?, &[])
     }
 
     /// Absolute time and MNA state from the initial strobe through the endpoint.

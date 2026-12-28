@@ -427,7 +427,7 @@ fn bsim4_source_degeneration_preserves_conversion_and_load_noise() -> Result<()>
         // the load's Norton noise and compare to a series voltage
         // source in the supply lead, summed over all PXF input bands.
         let noise = c
-            .forced_noise(&hb, hz, [(out, GROUND); 2], |_, _| {
+            .forced_noise(&hb, hz, [(out, GROUND); 2], false, |_, _| {
                 Ok(vec![NoiseSource::between(
                     out,
                     GROUND,
@@ -736,6 +736,150 @@ fn zero_bias_diode_branch_shot_noise() -> Result<()> {
 }
 
 #[test]
+fn resistor_flicker_at_current_reversals_matches_signed_sine_series() -> Result<()> {
+    let run = |workers, af: f64, dc, k| -> Result<_> {
+        let c = crate::parse_netlist(&format!(
+            "V1 a 0 SIN({dc} 1 1meg 0 0 37)
+             R1 a b rm 1k
+             R2 b 0 1k
+             .model rm r(kf=1e-12 af={af})"
+        ))?;
+        c.set_osdi_workers(workers);
+        let out = c.node("b").unwrap();
+        let probes = [(out, GROUND), (GROUND, out)];
+        let hb = c.harmonic_balance(1e6, k)?;
+        let single = c.hb_pnoise_devices(&hb, 1e3, probes)?;
+        let sweep = c.hb_pnoise_sweep(&hb, &[1e3, 2e3, 1e3], probes)?;
+        let mut bits = vec![];
+        for (pt, f) in sweep.iter().zip([1e3, 2e3, 1e3]) {
+            let expected = if dc == 0. {
+                // Fourier coefficients of |sin|^p. The mean is
+                // Gamma((p+1)/2) / (sqrt(pi) Gamma(1+p/2)).
+                let p = af / 2.;
+                let mut a = match af {
+                    2. => 2. / PI,
+                    1. => 0.7627597635018133,
+                    0.5 => 0.8594073430298809,
+                    _ => unreachable!(),
+                };
+                let mut sum = a * a / f;
+                for h in (2..hb.pnoise_sample_count() / 2).step_by(2) {
+                    let h = h as f64;
+                    a *= (h - 2. - p) / (h + p);
+                    sum += a * a * (1. / (h * 1e6 - f) + 1. / (h * 1e6 + f));
+                }
+                4. * KB * TEMP * 500. + 1e-12 * 0.0005_f64.powf(af) * 500_f64.powi(2) * sum
+            } else {
+                // Direct midpoint integration on the two half-waves after
+                // a sine substitution, 4096 points per arc at K=15.
+                let reference = if dc == 0.5 {
+                    [7.76058124613677e-14, 3.88120091669874e-14]
+                } else {
+                    [9.9855956331513e-14, 4.99438078639752e-14]
+                };
+                reference[usize::from(f == 2e3)]
+            };
+            for m in [pt.output_psd, pt.half_band_psd] {
+                close(m[0][0].re, expected, 1e-10);
+                close(m[0][1].re, -expected, 1e-10);
+                bits.extend(
+                    m.into_iter()
+                        .flatten()
+                        .flat_map(|z| [z.re.to_bits(), z.im.to_bits()]),
+                );
+            }
+        }
+        assert_eq!(single.output_psd, sweep[0].output_psd);
+        assert_eq!(single.half_band_psd, sweep[2].half_band_psd);
+        Ok(bits)
+    };
+    for (af, dc, k) in [
+        (2., 0., 1),
+        (2., 0., 31),
+        (1., 0., 3),
+        (0.5, 0., 15),
+        (1., 0.5, 15),
+        (1., 0.99, 15),
+    ] {
+        assert_eq!(run(1, af, dc, k)?, run(4, af, dc, k)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn crossing_flicker_convolves_with_the_signed_mixer_bands() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let [lo, input, out] = ["lo", "in", "out"].map(|s| b.node(s));
+    // Cancel the nominal input while the resistor carries sin(theta).
+    b.voltage(lo, GROUND, tone(0., 1., 0.)?);
+    b.vccs(input, GROUND, lo, GROUND, 1.);
+    b.resistor(lo, input, 1.);
+    b.set_last_resistor_noise(crate::ResistorNoise {
+        enabled: true,
+        kf: 1.,
+        af: 2.,
+        ef: 1.,
+        copies: 1.,
+    });
+    b.resistor(out, GROUND, 1.);
+    b.device(Box::new(Mixer([lo, input, out])));
+    let c = b.build()?;
+    let hb = c.harmonic_balance(F0, 1)?;
+    let hz = 0.3 * F0;
+    let point = c.hb_pnoise_devices(&hb, hz, [(out, GROUND); 2])?;
+    // Full conversion multiplies |sin| by 1+B sin. The two adjacent
+    // even harmonics interfere with opposite signs in every odd bin.
+    let a = |r: i32| 2. / (PI * (1. - f64::from(r * r)));
+    let mut even = 0.;
+    let mut odd = 0.;
+    for r in -15..=15 {
+        let f = (hz + f64::from(r) * F0).abs();
+        if r % 2 == 0 {
+            even += a(r).powi(2) / f;
+        } else {
+            odd += (0.5 * B * (a(r - 1) - a(r + 1))).powi(2) / f;
+        }
+    }
+    let white = 4. * KB * TEMP;
+    close(
+        point.output_psd[0][0].re,
+        even + odd + white * (2. + B * B / 2.),
+        1e-10,
+    );
+    close(point.half_band_psd[0][0].re, even + 2. * white, 1e-10);
+    Ok(())
+}
+
+#[test]
+fn diode_flicker_and_shot_noise_share_zero_crossings() -> Result<()> {
+    let c = crate::parse_netlist(
+        "V1 a 0 SIN(0 0.05 1meg)
+         D1 a 0 dm
+         .model dm d(is=1e-12 kf=1e-14 af=1)
+         .temp 27",
+    )?;
+    let probe = [(c.branch("v1").unwrap(), GROUND); 2];
+    let run = |workers| -> Result<_> {
+        c.set_osdi_workers(workers);
+        let hb = c.harmonic_balance(1e6, 31)?;
+        let white = c.hb_model_noise(&hb, 1e3, probe, false)?;
+        close(white.output_psd[0][0].re, 5.845184490302837e-31, 1e-10);
+        let point = c.hb_pnoise_devices(&hb, 1e3, probe)?;
+        // Midpoint integration as above, using Is * expm1(V / Vt)
+        // and folding both signs of each harmonic through order 127.
+        close(point.output_psd[0][0].re, 1.475849320824603e-29, 1e-10);
+        assert!(c
+            .hb_pnoise_devices(&hb, 1e6, probe)
+            .unwrap_err()
+            .to_string()
+            .contains("singular"));
+        Ok([point.output_psd, point.half_band_psd].map(|m| m[0][0].re.to_bits()))
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
 fn crossing_diodes_do_not_mask_aliased_white_noise_on_the_same_rows() -> Result<()> {
     let mut b = CircuitBuilder::new();
     let d = b.node("d");
@@ -775,6 +919,9 @@ struct Mixer([Node; 3]);
 impl DeviceEval for Mixer {
     fn noise_capability(&self) -> crate::NoiseCapability {
         crate::NoiseCapability::WhiteOnly
+    }
+    fn white_noise_sources(&self, _: &[f64]) -> Result<Vec<(Node, Node, f64)>> {
+        Ok(Vec::new())
     }
     fn nodes(&self) -> &[Node] {
         &self.0
@@ -2407,9 +2554,10 @@ fn noise_transfers_and_cross_psd_four_way_zero_ulp() -> Result<()> {
                         let t = (i as f64 / m as f64) / F0;
                         *value = *value * power(t).sqrt();
                     }
+                    fft(trace, false);
                 }
                 let mut band = Band::default();
-                band.fold(&mut bins, 1., hz, F0, 0., false)?;
+                band.fold_modes(&bins, 1., hz, F0, 0., false)?;
                 psds.push(band.total());
             }
             for (n, shift) in [(m, 0.), (m + 1, FRAC_1_SQRT_2)] {

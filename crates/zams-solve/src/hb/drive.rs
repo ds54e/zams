@@ -5,7 +5,7 @@ use super::{
 use crate::circuit::{ChargeModel, SourceLimit, StorageKind};
 use crate::complex::ComplexSum;
 use crate::{Node, PulseWaveform};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
@@ -255,19 +255,86 @@ impl Circuit {
         self.initial_source_jump() && self.core.smooth.iter().any(|s| s.0 == GROUND)
     }
 
-    // Independent voltages are fixed for a rate perturbation. A sensed
-    // supply current still connects the load to its controller. Return
-    // None if a clock or rate drives storage inside a coupled block.
+    // Keep rail currents in their blocks, including the DC returns of
+    // controlled sources. Only ground separates these projections.
+    fn clock_rows(&self, clocks: impl Iterator<Item = usize>) -> Option<Vec<Node>> {
+        let drives: BTreeSet<_> = clocks
+            .flat_map(|i| {
+                let (p, n, _) = self.core.sources[i];
+                [p, n]
+            })
+            .collect();
+        if drives.is_empty() {
+            return Some(vec![]);
+        }
+        let probes: Vec<_> = self.core.kvl.iter().map(|k| k.row).collect();
+        let plan = self.connected_components(&probes).ok()?;
+        Some(
+            plan.components
+                .into_iter()
+                .filter(|block| block.iter().any(|n| drives.contains(n)))
+                .flatten()
+                .collect(),
+        )
+    }
+
+    // Propagate prescribed levels through meters and buffers. This both
+    // certifies that a sensed load has no independent state and recovers
+    // the exact level at a corner (especially a ramp ending at zero).
+    pub(crate) fn clock_voltages(&self, t: f64) -> BTreeMap<Node, f64> {
+        fn pin(fixed: &mut BTreeMap<Node, f64>, p: Node, n: Node, v: f64) {
+            match (fixed.get(&p), fixed.get(&n)) {
+                (Some(&vp), None) => {
+                    fixed.insert(n, vp - v);
+                }
+                (None, Some(&vn)) => {
+                    fixed.insert(p, vn + v);
+                }
+                _ => (),
+            }
+        }
+        let mut fixed = BTreeMap::from([(GROUND, 0.)]);
+        let mut drops = Vec::new();
+        for (k, i) in self.startup_voltage_sources() {
+            if !self.transitions.iter().any(|tr| tr.branch == k.row) {
+                let (_, _, p, n, _) = self.core.linear_branches[k.voltage_term];
+                let v = self.source_value(crate::circuit::DcTerms::CLEAN, i, t, true);
+                drops.push((p, n, v));
+            }
+        }
+        drops.extend(self.ideal_jumpers().map(|(_, p, n)| (p, n, 0.)));
+        loop {
+            let count = fixed.len();
+            for &(p, n, v) in &drops {
+                pin(&mut fixed, p, n, v);
+            }
+            for k in &self.core.kvl {
+                let Some(term) = k.control_term else { continue };
+                let (_, _, a, b, g) = self.core.linear_branches[term];
+                if let (Some(&va), Some(&vb)) = (fixed.get(&a), fixed.get(&b)) {
+                    let (_, _, p, n, _) = self.core.linear_branches[k.voltage_term];
+                    pin(&mut fixed, p, n, -g * (va - vb));
+                }
+            }
+            if fixed.len() == count {
+                return fixed;
+            }
+        }
+    }
+
+    // A rate driving storage needs the incoming limit in the replay.
+    // Independent voltages are fixed for this perturbation, but a sensed
+    // branch current still connects its load to the controller.
     fn isolated_clock_plates(&self) -> Option<Vec<Node>> {
         if !self.has_storage() {
             return Some(vec![]);
         }
         let mut topology = self.clone();
         let core = Arc::make_mut(&mut topology.core);
-        let mut driven: std::collections::BTreeSet<_> =
-            core.smooth.iter().flat_map(|s| [s.0, s.1]).collect();
+        let clocks = &self.core.periodic_current_jumps;
+        let mut driven: BTreeSet<_> = core.smooth.iter().flat_map(|s| [s.0, s.1]).collect();
         for (i, (p, n, source)) in core.sources.iter_mut().enumerate() {
-            if self.core.periodic_current_jumps.contains(&i) {
+            if clocks.contains(&i) && (*p == GROUND || !self.source_branch(p.0)) {
                 driven.extend([*p, *n]);
             }
             *source = Source::Dc(0.);
@@ -282,26 +349,42 @@ impl Circuit {
         }) {
             return None;
         }
-        // A cut rail and its branch form a separate block. Only defer
-        // projection if every plate voltage is prescribed and nothing
-        // in the circuit reads the source current.
-        let branches: Vec<_> = plan
-            .dc_boundaries
-            .iter()
-            .filter(|b| driven.contains(&b.branch) && self.has_charge_storage(b.rail.0))
-            .map(|b| b.branch)
-            .collect();
-        if !branches.is_empty() {
-            let plates: std::collections::BTreeSet<_> = self
-                .prescribed_plates()
-                .into_iter()
-                .map(|p| Node(p.branch))
-                .collect();
-            if !branches.iter().all(|b| plates.contains(b)) {
+
+        // A clock can occur in either terminal's charge law. In particular
+        // a DC rail supplies the opposite displacement current.
+        let mut rows = BTreeSet::new();
+        let mut covered = BTreeSet::new();
+        for p in self.prescribed_plates() {
+            if p.terms.iter().any(|(i, _)| clocks.contains(i)) {
+                rows.insert(Node(p.branch));
+                covered.extend([p.row, p.other.0]);
+            }
+        }
+        // Trace uncovered plates back through meters and voltage buffers.
+        // Check the opposite row too, even if the clock row alone qualified.
+        let remaining = (0..self.core.init.len()).filter(|&i| {
+            self.differential(i)
+                && (!covered.contains(&i)
+                    || self
+                        .core
+                        .q
+                        .lin
+                        .row(i)
+                        .iter()
+                        .any(|(j, _)| !covered.contains(j)))
+        });
+        let drives = self.capacitive_drives_for(remaining);
+        let indirect = self.clock_rows(drives.into_iter().filter(|i| clocks.contains(i)))?;
+        if !indirect.is_empty() {
+            let fixed = self.clock_voltages(0.);
+            if indirect.iter().any(|n| {
+                self.has_charge_storage(n.0) && (self.device_storage(n.0) || !fixed.contains_key(n))
+            }) {
                 return None;
             }
         }
-        Some(branches)
+        rows.extend(indirect);
+        Some(rows.into_iter().collect())
     }
 
     // On a private shooting replay, compare missing curvature with the
@@ -338,6 +421,7 @@ impl Circuit {
                     clocks
                         .iter()
                         .filter_map(|s| s.next_periodic_break(time))
+                        .filter(|&edge| edge > time)
                         .fold(f64::INFINITY, f64::min)
                 };
                 let tol = 8. * f64::EPSILON * t.abs().max(period);
@@ -366,13 +450,58 @@ impl Circuit {
         plates.unwrap_or_default()
     }
 
-    pub(crate) fn use_outgoing_rates(&mut self) {
+    fn use_outgoing_rates(&mut self) {
         let laws = &mut Arc::make_mut(&mut self.core).laws;
         laws.periodic_current_jumps.retain(|&i| {
             matches!(&laws.sources[i].2, Source::RepeatingPwl(p)
                 if p.reset_level(p.end()).is_some()
                     || p.points.windows(2).any(|w| w[0].0 == w[1].0 && w[0].1 != w[1].1))
         });
+    }
+
+    pub(crate) fn defer_clock_currents(&mut self, rows: &mut Vec<Node>, period: f64) {
+        self.use_outgoing_rates();
+        // A wrap-only PWL reset coincident with a clock would still
+        // project the entire circuit between the final stage and closure.
+        // Keep the incoming PWL level on the mesh and recover the reset
+        // alongside the currents only for completely algebraic loads.
+        for i in 0..self.core.sources.len() {
+            let Source::RepeatingPwl(p) = &self.core.sources[i].2 else {
+                continue;
+            };
+            let wrap = p.reset_level(p.end()).is_some();
+            // Equivalent decimal clocks can differ by an ulp. Avoid a
+            // final C/dt stamp over that gap on the private replay.
+            let align = p.points[p.repeat].0 == 0.
+                && p.period != period
+                && (p.period - period).abs() <= 8. * f64::EPSILON * period
+                && p.points[p.points.len() - 2].0 < period;
+            if !(wrap || align)
+                || p.points
+                    .windows(2)
+                    .any(|w| w[0].0 == w[1].0 && w[0].1 != w[1].1)
+            {
+                continue;
+            }
+            let Some(reset) = self.clock_rows(std::iter::once(i)) else {
+                continue;
+            };
+            if reset.iter().any(|n| self.has_charge_storage(n.0)) {
+                continue;
+            }
+            let laws = &mut Arc::make_mut(&mut self.core).laws;
+            if wrap {
+                rows.extend(reset);
+                laws.periodic_current_jumps.remove(&i);
+            }
+            if align {
+                let Source::RepeatingPwl(p) = &mut laws.sources[i].2 else {
+                    unreachable!()
+                };
+                p.period = period;
+                p.points.last_mut().unwrap().0 = period;
+            }
+        }
     }
 
     /// Parseval's identity gives the relative RMS of *all* omitted drive
@@ -642,6 +771,140 @@ mod tests {
         let mut circuit = b.build()?;
         assert_eq!(circuit.prepare_periodic_rates(0., 10.), [branch]);
         assert!(circuit.before_source_jump(0., 1.).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn clock_return_with_independent_storage_cannot_be_partially_projected() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let [a, rail, out] = ["a", "rail", "out"].map(|s| b.node(s));
+        let pulse = PulseWaveform::from_spice(&[0., 1., 0., 1., 1., 4., 10.], 0.1, 10.)?;
+        b.named_voltage("V1", a, GROUND, Source::Pulse(pulse), Z::default())?;
+        b.named_voltage("VDD", rail, GROUND, Source::Dc(5.), Z::default())?;
+        b.prescribed_voltage_derivative(a, GROUND, 1).unwrap();
+        b.capacitor(a, rail, 1.);
+        b.capacitor(rail, out, 1.);
+        b.resistor(out, GROUND, 1.);
+        let mut c = b.build()?;
+        assert!(c.prepare_periodic_rates(0., 10.).is_empty());
+        assert!(c.before_source_jump(0., 1.).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn clock_plate_currents_and_sensed_outputs_agree_at_every_corner() -> Result<()> {
+        use crate::floquet::{ForcedOrbit, PeriodicOrbit, Shooting};
+        use crate::{Config, Method, Simulator};
+        let run = |load: &str, workers| -> Result<_> {
+            let mut b = CircuitBuilder::new();
+            let a = b.node("a");
+            let c = b.node("c");
+            let pulse =
+                PulseWaveform::from_spice(&[0., 1., 0., 1e-6, 1e-6, 4e-6, 10e-6], 50e-9, 60e-6)?;
+            let clock = b
+                .named_voltage("V1", a, GROUND, Source::Pulse(pulse), Z::default())?
+                .0;
+            b.prescribed_voltage_derivative(a, GROUND, 1).unwrap();
+            let meter = |b: &mut CircuitBuilder, p, n, dc| {
+                b.named_voltage("VS", p, n, Source::Dc(dc), Z::default())
+            };
+            let (p, n, other, gain) = match load {
+                "wrap" | "repeat" => {
+                    let end = 10e-6_f64.next_down();
+                    let knots = if load == "wrap" {
+                        vec![(0., 0.), (end, 1.)]
+                    } else {
+                        vec![(0., 0.), (1e-6, 1.), (1e-6, 1.), (end, 0.)]
+                    };
+                    let pwl = Source::timed_pwl(knots, Some(0.), 0.).unwrap();
+                    b.named_voltage("V2", c, GROUND, pwl, Z::default())?;
+                    b.prescribed_voltage_derivative(c, GROUND, 1).unwrap();
+                    (a, GROUND, Node(clock), 1.)
+                }
+                "supply" => (a, c, meter(&mut b, c, GROUND, 5.)?, -1.),
+                "series" => (c, GROUND, meter(&mut b, a, c, 0.)?, -1.),
+                "buffer" => (c, GROUND, b.vcvs(c, GROUND, a, GROUND, 2.), 2.),
+                "cascade" => {
+                    let d = b.node("d");
+                    let e = b.node("e");
+                    b.vcvs(c, GROUND, a, GROUND, 2.);
+                    b.vcvs(d, GROUND, c, GROUND, 2.);
+                    (e, GROUND, meter(&mut b, d, e, 0.)?, -4.)
+                }
+                "sense" => {
+                    let vs = meter(&mut b, c, GROUND, 0.)?;
+                    let h = b.node("h");
+                    b.vcvs(h, GROUND, vs, GROUND, 1e3);
+                    b.resistor(h, GROUND, 1e3);
+                    (a, c, vs, -1.)
+                }
+                _ => unreachable!(),
+            };
+            b.capacitor(p, n, 1e-9);
+            let circuit = b.build()?;
+            let sense = circuit.node("h");
+            let mut sim = Simulator::new(
+                circuit,
+                Config {
+                    osdi_workers: workers,
+                    initial_step: 50e-9,
+                    max_step: 50e-9,
+                    adaptive: false,
+                    ..Default::default()
+                },
+                vec![],
+                true,
+            )?;
+            let cfg = Shooting {
+                period: 10e-6,
+                max_newton: 10,
+                atol: 1e-9,
+                rtol: 1e-7,
+            };
+            let mut bits = vec![];
+            let mut check = |samples: Vec<(f64, &[f64])>| {
+                for (us, current) in [(0., -1e-3), (1., 0.), (5., 1e-3), (6., 0.), (10., -1e-3)] {
+                    let (_, x) = samples
+                        .iter()
+                        .find(|(t, _)| (t - us * 1e-6).abs() < 1e-18)
+                        .unwrap();
+                    let input = if matches!(load, "buffer" | "cascade") {
+                        0.
+                    } else {
+                        current
+                    };
+                    assert!((x[clock] - input).abs() < 1e-12, "{load} {us} {x:?}");
+                    assert!(
+                        (x[other.0] - gain * current).abs() < 1e-12,
+                        "{load} {us} {x:?}"
+                    );
+                    if let Some(h) = sense {
+                        assert!((x[h.0] - 1e3 * x[other.0]).abs() < 1e-12, "{us} {x:?}");
+                    }
+                    if load == "wrap" {
+                        assert!((x[c.0] - (us % 10.) / 10.).abs() < 1e-12, "{us} {x:?}");
+                    } else if load == "repeat" {
+                        let level = if us == 0. { 0. } else { (10. - us) / 9. };
+                        assert!((x[c.0] - level).abs() < 1e-12, "{us} {x:?}");
+                    }
+                }
+                for (t, x) in samples {
+                    bits.push(t.to_bits());
+                    bits.extend(x.iter().map(|v| v.to_bits()));
+                }
+            };
+            check(ForcedOrbit::shoot(&sim, cfg)?.samples().collect());
+            sim.config.method = Method::BackwardEuler;
+            let pair = PeriodicOrbit::shoot_events(&sim, cfg, None).unwrap();
+            check(pair.coarse.samples().collect());
+            check(pair.refined.samples().collect());
+            Ok(bits)
+        };
+        for load in [
+            "supply", "series", "buffer", "cascade", "sense", "wrap", "repeat",
+        ] {
+            assert_eq!(run(load, 1)?, run(load, 4)?);
+        }
         Ok(())
     }
 

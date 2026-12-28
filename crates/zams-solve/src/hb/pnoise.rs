@@ -143,10 +143,12 @@ struct NoiseGrid {
     shifted: Vec<Vec<Z>>,
     states: Vec<Vec<f64>>,
     sources: Vec<Vec<NoiseSource>>,
+    flicker: BTreeMap<usize, Vec<Z>>,
 }
 
 enum Sampling<'a> {
-    Forced(Option<&'a [NoiseGrid; 2]>),
+    Forced { flicker: bool },
+    Sweep(&'a [NoiseGrid; 2]),
     Autonomous,
 }
 
@@ -380,7 +382,7 @@ impl Circuit {
     ) -> Result<HbCrossNoisePoint> {
         // Attribution callbacks cannot certify coverage of intrinsic flicker.
         self.require_white_declarations("HB PNoise", false)?;
-        self.forced_noise(orbit, hz, [a, b], |t, bias| {
+        self.forced_noise(orbit, hz, [a, b], false, |t, bias| {
             self.require_white_device_noise(bias, "HB PNoise")?;
             self.visit_native_white_noise(t, bias, "HB PNoise", |_| {})?;
             sources(t, bias)
@@ -405,7 +407,7 @@ impl Circuit {
         probes: [(Node, Node); 2],
         flicker: bool,
     ) -> Result<HbCrossNoisePoint> {
-        self.forced_noise(orbit, hz, probes, |t, x| {
+        self.forced_noise(orbit, hz, probes, flicker, |t, x| {
             self.periodic_model_noise(t, x, flicker)
         })
     }
@@ -442,6 +444,11 @@ impl Circuit {
                 sources.push(model(t, bias)?);
             }
             Ok(NoiseGrid {
+                flicker: if flicker {
+                    self.flicker_modes(&shifted, n)?
+                } else {
+                    BTreeMap::new()
+                },
                 shifted,
                 states,
                 sources,
@@ -451,7 +458,14 @@ impl Circuit {
         let grids = [sample(m, 0.)?, sample(m + 1, FRAC_1_SQRT_2)?];
         let k = orbit.harmonics.len() - 1;
         plan.sweep(self, orbit.frequency_hz, k, frequencies, |system, hz| {
-            self.forced_point(orbit, hz, &selectors, system, Some(&grids), model)
+            self.forced_point(
+                orbit,
+                hz,
+                &selectors,
+                system,
+                Sampling::Sweep(&grids),
+                model,
+            )
         })
     }
 
@@ -482,11 +496,19 @@ impl Circuit {
         orbit: &HarmonicBalance,
         hz: f64,
         probes: [(Node, Node); 2],
+        flicker: bool,
         sources: impl FnMut(f64, &[f64]) -> Result<Vec<NoiseSource>>,
     ) -> Result<HbCrossNoisePoint> {
         let selectors = self.noise_selectors(orbit, &[hz], probes)?;
         let system = self.hb_sideband_system(orbit, hz, SidebandAnalysis::Noise)?;
-        self.forced_point(orbit, hz, &selectors, &system, None, sources)
+        self.forced_point(
+            orbit,
+            hz,
+            &selectors,
+            &system,
+            Sampling::Forced { flicker },
+            sources,
+        )
     }
 
     fn forced_point(
@@ -495,7 +517,7 @@ impl Circuit {
         hz: f64,
         selectors: &[Vec<Z>],
         system: &Conversion,
-        grids: Option<&[NoiseGrid; 2]>,
+        sampling: Sampling<'_>,
         mut sources: impl FnMut(f64, &[f64]) -> Result<Vec<NoiseSource>>,
     ) -> Result<HbCrossNoisePoint> {
         let center = system.uncoupled_center();
@@ -522,7 +544,7 @@ impl Circuit {
             hz,
             &adjoints,
             Projection::Total,
-            Sampling::Forced(grids),
+            sampling,
             |t, x, _| sources(t, x),
         )?;
 
@@ -758,6 +780,46 @@ impl Circuit {
         Ok(full)
     }
 
+    // hb_local_noise emits these power laws first, in stamp order, even
+    // at zero power. User callbacks exclude circuits declaring model KF.
+    fn flicker_modes(&self, shifted: &[Vec<Z>], n: usize) -> Result<BTreeMap<usize, Vec<Z>>> {
+        let mut modes = BTreeMap::new();
+        let mut index = 0;
+        let mut add = |p: Node, q: Node, power: &dyn Fn(f64) -> f64| -> Result<()> {
+            let v: Vec<_> = shifted
+                .iter()
+                .map(|x| {
+                    let at = |r: Node| x.get(r.0).copied().unwrap_or_default();
+                    at(p) - at(q)
+                })
+                .collect();
+            let swing = 2. * v[1..].iter().map(|z| z.abs()).sum::<f64>();
+            // Rotating the verification grid can round a grazing contact
+            // to either side of the triangle bound.
+            if swing > 0. && v[0].re.abs() <= swing * (1. + 64. * f64::EPSILON) {
+                modes.insert(index, flicker_integral(&v, n, power)?);
+            }
+            index += 1;
+            Ok(())
+        };
+        for i in crate::circuit::flicker_resistors(&self.core.resistor_models) {
+            let model = self.core.resistor_models[&i];
+            if model.ef == 0. {
+                continue;
+            }
+            let (p, q, r) = self.core.resistors[i];
+            if let Some(&row) = self.core.resistor_branches.get(&i) {
+                add(row, GROUND, &|i| model.flicker(i).pwr * (r * r))?;
+            } else {
+                add(p, q, &|v| model.flicker(v / r).pwr)?;
+            }
+        }
+        for d in self.core.diodes.iter().filter(|d| d.kf != 0.) {
+            add(d.p, d.n, &|v| d.kf * d.tangent(v).1.abs().powf(d.af))?;
+        }
+        Ok(modes)
+    }
+
     fn project_noise(
         &self,
         orbit: &HarmonicBalance,
@@ -773,10 +835,11 @@ impl Circuit {
         // Native noise densities can vary more sharply over a period than
         // the orbit. Only repeat model evaluations, never a user's source
         // callback or a forced sweep's two cached grids.
-        let (grids, limit) = match sampling {
-            Sampling::Forced(grids) => (grids, m),
-            Sampling::Autonomous if self.traits().osdi => (None, 8 * m),
-            Sampling::Autonomous => (None, m),
+        let (grids, limit, flicker) = match sampling {
+            Sampling::Sweep(grids) => (Some(grids), m, false),
+            Sampling::Forced { flicker } => (None, m, flicker),
+            Sampling::Autonomous if self.traits().osdi => (None, 8 * m, true),
+            Sampling::Autonomous => (None, m, true),
         };
         let workers = grids.map_or_else(|| self.workspace.lock().unwrap().workers, |_| 1);
         let mut grid = GridTransform::new(workers);
@@ -806,6 +869,17 @@ impl Circuit {
             let mut bands: [Band; 2] = Default::default();
             let mut pairs: Vec<Vec<[[crate::noise::PairGain; 2]; 2]>> = Vec::new();
             let mut traces: Vec<Trace> = Vec::new();
+            let live;
+            let modes = if let Some(g) = cached {
+                &g.flicker
+            } else {
+                live = if flicker {
+                    self.flicker_modes(shifted, n)?
+                } else {
+                    BTreeMap::new()
+                };
+                &live
+            };
             let mut shots: BTreeMap<_, Vec<_>> = BTreeMap::new();
             for diode in &self.core.diodes {
                 if let Some(shot) = JunctionShot::crossing(diode, states) {
@@ -819,7 +893,7 @@ impl Circuit {
             let mut project = |i: usize,
                                rows: &[(Node, f64)],
                                amplitude: f64,
-                               mut trace: Option<&mut Trace>,
+                               mut trace: Option<(&mut Trace, bool)>,
                                id: Option<&Arc<str>>| {
                 for (j, band) in bands.iter_mut().enumerate() {
                     let gains = std::array::from_fn(|a| {
@@ -833,9 +907,13 @@ impl Circuit {
                         }
                         band.floor[usize::from(trace.is_some())][a] +=
                             (32. * f64::EPSILON * magnitude * amplitude).powi(2);
-                        gain.value() * amplitude
+                        if trace.as_ref().is_some_and(|(_, split)| *split) {
+                            gain.value()
+                        } else {
+                            gain.value() * amplitude
+                        }
                     });
-                    if let Some(samples) = trace.as_deref_mut() {
+                    if let Some((samples, _)) = &mut trace {
                         for (samples, gain) in samples[j].iter_mut().zip(gains) {
                             samples.push(gain);
                         }
@@ -931,7 +1009,7 @@ impl Circuit {
                         i,
                         &source.rows,
                         amplitude,
-                        trace.map(|id| &mut traces[id]),
+                        trace.map(|id| (&mut traces[id], modes.contains_key(&id))),
                         id,
                     );
                 }
@@ -1014,8 +1092,14 @@ impl Circuit {
             }
             for (index, (mut trace, &(exp, _))) in traces.into_iter().zip(&laws).enumerate() {
                 for (j, (bins, band)) in trace.iter_mut().zip(&mut bands).enumerate() {
+                    for samples in bins.iter_mut() {
+                        fft(samples, false);
+                        if let Some(amplitude) = modes.get(&index) {
+                            modulate(samples, amplitude, k);
+                        }
+                    }
                     let start = band.modes.len();
-                    band.fold(
+                    band.fold_modes(
                         bins,
                         exp,
                         hz,
@@ -1052,6 +1136,69 @@ impl Circuit {
             }
             m *= 2;
         }
+    }
+}
+
+// Split at the zeros and extrema of the actual shifted HB waveform.
+// On each arc use a quartic approach to both ends, so even fractional
+// AF has a smooth integrand. Integrate the amplitude before forming power.
+fn flicker_integral(v: &[Z], n: usize, power: &dyn Fn(f64) -> f64) -> Result<Vec<Z>> {
+    let mut cuts = Vec::new();
+    super::tangent::region_phases(v, &[0.], &mut cuts)?;
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup();
+    let mut modes = vec![ComplexSum::default(); n / 2 + v.len() - 1];
+    for pair in cuts.windows(2) {
+        let width = pair[1] - pair[0];
+        let panels = (2. * width * n as f64 / TAU).ceil() as usize;
+        for i in 0..panels {
+            for (x, w) in [
+                (0.1834346424956498, 0.362683783378362),
+                (0.525532409916329, 0.3137066458778873),
+                (0.7966664774136267, 0.2223810344533745),
+                (0.9602898564975363, 0.1012285362903763),
+            ] {
+                for t in [-x, x] {
+                    let u = (i as f64 + 0.5 * (1. + t)) / panels as f64;
+                    // Integrate dx/du = 140 u³ (1-u)³ from 0 to u.
+                    let x = u.powi(4) * (35. - u * (84. - u * (70. - 20. * u)));
+                    let dx = 140. * (u * (1. - u)).powi(3);
+                    let root = super::phase(pair[0] + width * x);
+                    let ac = v[1..]
+                        .iter()
+                        .rev()
+                        .fold(Z::default(), |sum, &z| (sum + z) * root);
+                    let amplitude = power(v[0].re + 2. * ac.re).sqrt();
+                    let weight = w * dx * width / (2. * TAU * panels as f64);
+                    let mut term = Z::new(amplitude * weight, 0.);
+                    for mode in &mut modes {
+                        mode.add(term);
+                        term = term * root.conj();
+                    }
+                }
+            }
+        }
+    }
+    Ok(modes.into_iter().map(ComplexSum::value).collect())
+}
+
+// Convolve the finite adjoint with the real amplitude's signed harmonics.
+// Both quadratures integrate the same |r| < M/2 modes independently.
+fn modulate(bins: &mut [Z], amplitude: &[Z], k: usize) {
+    let n = bins.len() as i32;
+    let k = k as i32;
+    let gain = bins.to_vec();
+    bins.fill(Z::default());
+    for r in 1 - n / 2..n / 2 {
+        let mut sum = ComplexSum::default();
+        for h in -k..=k {
+            let a = amplitude[r.abs_diff(h) as usize];
+            sum.add_product(
+                gain[h.rem_euclid(n) as usize],
+                if r < h { a.conj() } else { a },
+            );
+        }
+        bins[r.rem_euclid(n) as usize] = sum.value();
     }
 }
 
@@ -1213,9 +1360,9 @@ impl Covariance {
 }
 
 impl Band {
-    fn fold(
+    fn fold_modes(
         &mut self,
-        bins: &mut [Vec<Z>; 2],
+        bins: &[Vec<Z>; 2],
         exp: f64,
         hz: f64,
         f0: f64,
@@ -1223,11 +1370,8 @@ impl Band {
         baseband: bool,
     ) -> Result<()> {
         let n = bins[0].len();
-        // DFT of sqrt(pwr) bᵀ λ gives the conjugated transfer
+        // The coefficients of sqrt(pwr) bᵀ λ give the conjugated transfer
         // from each stationary frequency.
-        for samples in bins.iter_mut() {
-            fft(samples, false);
-        }
         let limit = (n / 2) as i32;
         for r in -limit..=limit {
             // The even grid omits Nyquist. Pad both ends to align with the

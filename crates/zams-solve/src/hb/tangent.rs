@@ -465,7 +465,7 @@ pub(super) fn bisect(lo: f64, hi: f64, f: impl Fn(f64) -> f64) -> f64 {
 
 // Isolate extrema of the reconstructed control. A bound on the next
 // derivative proves either that a cell has no root or that it is monotone.
-fn region_phases(coeff: &[Z], knots: &[f64], phases: &mut Vec<f64>) -> Result<()> {
+pub(super) fn region_phases(coeff: &[Z], knots: &[f64], phases: &mut Vec<f64>) -> Result<()> {
     if coeff[1..].iter().all(|&z| z == Z::default()) {
         return Ok(());
     }
