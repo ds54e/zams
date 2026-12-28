@@ -9,9 +9,13 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn run(command: &str, deck: &str, args: &[&str]) -> Output {
+    run_with_extension(command, deck, "sp", args)
+}
+
+fn run_with_extension(command: &str, deck: &str, extension: &str, args: &[&str]) -> Output {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let path = std::env::temp_dir().join(format!(
-        "spectre-par-{}-{}.sp",
+        "spectre-par-{}-{}.{extension}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
@@ -4831,6 +4835,78 @@ simulator lang=spice
     ));
     assert!(reference.contains("\"violated\":true"));
     assert_eq!(violation(run("soa", deck, &[])), reference);
+}
+
+fn check_shared_current_pnoise(command: &str, flags: &[&str]) {
+    let sources = "F1 o 0 vs 1000\nH1 ref 0 vs 1000";
+    let spice = format!(
+        "Shared current control
+Vin a 0 sin(0 0.1 1meg)
+R1 a s 1k
+Vs s 0 0
+R2 o 0 1
+{sources}
+.tran 10n 2u
+.end"
+    );
+    let base = "simulator lang=spectre
+vin (a 0) vsource type=sine ampl=0.1 freq=1M
+r1 (a s) resistor r=1k
+vs (s 0) vsource dc=0
+r2 (o 0) resistor r=1
+t1 tran stop=2u step=10n";
+    let native = format!(
+        "{base}
+f1 (o 0) cccs probe=vs gain=1000
+h1 (ref 0) ccvs probe=vs rm=1000"
+    );
+    let mixed = format!("{base}\nsimulator lang=spice\n{sources}");
+
+    // R1 drives both outputs through I(Vs) with opposite signs. Its
+    // differential noise power quadruples, while R2 adds just 1 ohm.
+    let frequencies = "1k,2k,3k,4k,5k,6k,7k,8k";
+    for (probe, ohms) in [("v(o)", 1001.), ("v(ref)", 1000.), ("v(o,ref)", 4001.)] {
+        let noise = ["--pnoise", "--probe", probe, "--frequency", frequencies];
+        let check = |deck: &str, extension| {
+            let solve = |threads| {
+                let args = [flags, &noise, &["--threads", threads]].concat();
+                success(run_with_extension(command, deck, extension, &args))
+            };
+            let serial = solve("1");
+            for threads in ["4", "8"] {
+                assert_eq!(
+                    solve(threads),
+                    serial,
+                    "{command} {probe} {threads}T\n{deck}"
+                );
+            }
+            serial
+        };
+        let reference = check(&spice, "sp");
+        for deck in [&native, &mixed] {
+            assert_eq!(check(deck, "scs"), reference, "{command} {probe}\n{deck}");
+        }
+        let thermal = 4. * 1.380649e-23 * 300.15 * ohms;
+        let rows = reference.lines().skip(1);
+        assert_eq!(rows.clone().count(), frequencies.split(',').count());
+        for row in rows {
+            let psd: f64 = row.split(',').nth(1).unwrap().parse().unwrap();
+            assert!(
+                (psd / thermal - 1.).abs() < 1e-12,
+                "{command} {probe} {row}"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_1285_pss_pnoise_with_cccs_and_ccvs() {
+    check_shared_current_pnoise("pss", &["--period", "1u"]);
+}
+
+#[test]
+fn issue_1285_hb_pnoise_with_cccs_and_ccvs() {
+    check_shared_current_pnoise("hb", &["--fund", "1meg", "--harmonics", "3"]);
 }
 
 #[test]
