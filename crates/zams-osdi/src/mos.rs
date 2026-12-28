@@ -4,8 +4,17 @@ use crate::{
     library::{Model, Parameter, invalid},
 };
 
-/// Preference order for generic level 8, 49 and 53 cards.
-pub const BSIM3_DESCRIPTORS: &[&str] = &["bsim3v3", "bsim3", "bsim3va", "bsim3v3va", "sp_bsim3v3"];
+pub const BSIM3V32: &str = "bsim3v32";
+
+/// BSIM3 family names in preference order. BSIM3v3.2 requires an explicit request.
+pub const BSIM3_DESCRIPTORS: &[&str] = &[
+    "bsim3v3",
+    "bsim3",
+    "bsim3va",
+    "bsim3v3va",
+    "sp_bsim3v3",
+    BSIM3V32,
+];
 
 pub fn is_bsim3(name: &str) -> bool {
     BSIM3_DESCRIPTORS
@@ -19,13 +28,13 @@ pub fn is_bsim4(name: &str) -> bool {
         .any(|s| name.eq_ignore_ascii_case(s))
 }
 
-/// SPICE applies the last instance TEMP and DTEMP before BSIM setup, even
-/// when the descriptor itself also declares a DTEMP parameter.
-pub fn take_bsim_temperature(params: &mut Vec<(String, f64)>, mut ambient_c: f64) -> f64 {
+/// Remove both temperature inputs before setup, keeping the last value of each.
+pub fn take_bsim_temperature_inputs(params: &mut Vec<(String, f64)>) -> (Option<f64>, f64) {
+    let mut temp = None;
     let mut delta = 0.;
     params.retain(|(key, value)| {
         if key.eq_ignore_ascii_case("temp") {
-            ambient_c = *value;
+            temp = Some(*value);
         } else if key.eq_ignore_ascii_case("dtemp") {
             delta = *value;
         } else {
@@ -33,7 +42,13 @@ pub fn take_bsim_temperature(params: &mut Vec<(String, f64)>, mut ambient_c: f64
         }
         false
     });
-    ambient_c + delta
+    (temp, delta)
+}
+
+/// Loaded BSIM descriptors apply DTEMP to the selected setup temperature.
+pub fn take_bsim_temperature(params: &mut Vec<(String, f64)>, ambient_c: f64) -> f64 {
+    let (temp, delta) = take_bsim_temperature_inputs(params);
+    temp.unwrap_or(ambient_c) + delta
 }
 
 fn bsim3_alias(key: &str) -> &str {
@@ -249,6 +264,23 @@ mod tests {
             lookup_input(&params, "vbic13_4t", "$mfactor").unwrap().id,
             1
         );
+    }
+
+    #[test]
+    fn bsim3_descriptor_order_and_revision_aliases() {
+        assert_eq!(
+            BSIM3_DESCRIPTORS,
+            [
+                "bsim3v3",
+                "bsim3",
+                "bsim3va",
+                "bsim3v3va",
+                "sp_bsim3v3",
+                "bsim3v32"
+            ]
+        );
+        assert!(is_bsim3("BSIM3V32"));
+        assert!(!is_bsim4("bsim3v32"));
     }
 
     #[test]

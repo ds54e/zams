@@ -34,7 +34,8 @@ use std::{
     time::Duration,
 };
 use zams_osdi::{
-    abi, MappedStamp, OsdiArena, OsdiLibrary, ParamScope, Purity, PurityReport, QualificationCache,
+    abi, mos::BSIM3V32, MappedStamp, OsdiArena, OsdiLibrary, ParamScope, Purity, PurityReport,
+    QualificationCache,
 };
 
 fn bsim4_preset(mode: zams_api::AdapterMode) -> u32 {
@@ -95,17 +96,46 @@ impl Bsim {
         Ok(())
     }
 
-    fn descriptor<'a>(self, kind: &'a str, libraries: &Libraries) -> &'a str {
+    fn descriptor<'a>(
+        self,
+        kind: &'a str,
+        params: &[(String, f64)],
+        strings: &[(String, String)],
+        libraries: &Libraries,
+    ) -> Result<&'a str> {
         let available = |name: &str| libraries.find_model(name).is_some();
-        if !matches!(kind, "nmos" | "pmos") && available(kind) {
-            return kind;
+        if self == Self::Bsim3 {
+            fn version<T>(inputs: &[(String, T)]) -> Option<&T> {
+                inputs
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("version"))
+                    .map(|(_, v)| v)
+            }
+            // Match apply_model_inputs: strings follow numeric assignments.
+            // Numeric BSIM versions encode 3.2.4 as 3.24.
+            let v32 = version(strings)
+                .map(|v| v.trim().starts_with("3.2"))
+                .or_else(|| version(params).map(|v| (3.2..3.3).contains(v)))
+                .unwrap_or(kind == BSIM3V32);
+            if v32 {
+                return available(BSIM3V32)
+                    .then_some(BSIM3V32)
+                    .ok_or_else(|| error("MODEL_UNAVAILABLE: unknown OSDI model bsim3v32"));
+            }
+            if kind == BSIM3V32 {
+                return Err(error("bsim3v32 requires BSIM3 version 3.2.x"));
+            }
         }
-        match self {
+        if !matches!(kind, "nmos" | "pmos") && available(kind) {
+            return Ok(kind);
+        }
+        Ok(match self {
             Self::Bsim3 if matches!(kind, "nmos" | "pmos" | "bsim3" | "bsim3v3") => {
                 zams_osdi::mos::BSIM3_DESCRIPTORS
                     .iter()
                     .copied()
-                    .find(|name| available(name))
+                    .find(|&name| name != BSIM3V32 && available(name))
                     .unwrap_or("bsim3v3")
             }
             Self::Bsim4 if matches!(kind, "nmos" | "pmos" | "bsim4") => {
@@ -116,7 +146,7 @@ impl Bsim {
                 }
             }
             _ => kind,
-        }
+        })
     }
 }
 
@@ -269,7 +299,8 @@ impl CircuitBuilder {
         }
         // Keep the two scopes separate. In particular an instance selector
         // must never hide an unsupported selector on the model.
-        let temp_c = zams_osdi::mos::take_bsim_temperature(&mut instance, temp_c);
+        let (temp, delta) = zams_osdi::mos::take_bsim_temperature_inputs(&mut instance);
+        let temp_c = temp.unwrap_or(temp_c + delta);
         let params = bsim4_soa::qualify_bsim4_soa(model, &instance, temp_c, tnom_c)
             .ok_or_else(|| missing_bsim4(descriptor))?;
         let mut digest = crate::fingerprint::Digest::new();
@@ -1537,9 +1568,11 @@ impl CircuitBuilder {
     }
 
     /// BSIM3v3 accepts level 8/49/53 or an explicit BSIM3 descriptor.
+    /// Version 3.2.x requires a bsim3v32 descriptor.
     /// BSIM4 accepts bsim4_ecl, bsim4va, BSIM4, or a level 54/14
     /// NMOS/PMOS card. Supply D, G, S, B in order, total width and length in
     /// metres, junction areas in m², and temperature in degrees Celsius.
+    /// Built-in BSIM4 applies DTEMP only when the instance omits TEMP.
     pub fn add_osdi_instance(
         &mut self,
         model: &str,
@@ -1563,10 +1596,12 @@ impl CircuitBuilder {
     ) -> Result<PreparedModel> {
         let kind = model.to_ascii_lowercase();
         let family = Bsim::from_card(&kind, params);
-        if let Some(family) = family {
+        let model = if let Some(family) = family {
             family.check_terminals(terminals)?;
-        }
-        let model = family.map_or(model, |f| f.descriptor(&kind, &self.libraries));
+            family.descriptor(&kind, params, strings, &self.libraries)?
+        } else {
+            model
+        };
         let loaded = self.libraries.find_model(model);
         if family == Some(Bsim::Bsim4)
             && kind != "bsim4va"
@@ -12003,6 +12038,100 @@ mod tests {
     }
 
     #[test]
+    fn bsim3v32_requires_its_own_descriptor() -> Result<()> {
+        let select = |b: &CircuitBuilder, model: &str| -> Result<_> {
+            let deck =
+                crate::parse_spice_str(&format!("BSIM3 revision\n.model nch {model}"), None)?;
+            let card = &deck.models["nch"];
+            let PreparedModel::Loaded(loaded) = b.prepare_osdi_model(
+                &card.model_type,
+                &card.numeric,
+                &card.strings,
+                None,
+                &[GROUND; 4],
+            )?
+            else {
+                panic!("unexpected built-in model for {model}");
+            };
+            Ok(loaded.model.to_string())
+        };
+        let path = crate::native::build_dir().join("bsim3v32.osdi");
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_bsim.c");
+        crate::native::compile(&source, &path, &[r#"-DMODEL_NAME="bsim3v32""#]);
+        let mut with_v32 = with_bsim(CircuitBuilder::new(), &path)?;
+        let mut without_v32 = CircuitBuilder::new();
+        let v33_cards = [
+            "nmos level=49",
+            "pmos level=8 version=3.3.0",
+            "nmos level=53 version=3.3",
+        ];
+        for model in v33_cards {
+            assert_eq!(
+                select(&with_v32, model).unwrap_err(),
+                error("unknown OSDI model bsim3v3")
+            );
+        }
+        let v33 = CircuitBuilder::mock_osdi_library("bsim")?;
+        for loaded in [false, true] {
+            if loaded {
+                without_v32.libraries.attach(v33.clone());
+                with_v32.libraries.attach(v33.clone());
+            }
+            for model in [
+                "nmos LEVEL=49 VERSION=3.2.4",
+                "pmos level=8 version=3.2",
+                "nmos level=53 version=3.24",
+                "bsim3 version=\"3.2.0\"",
+                "bsim3v3 version=3.2.4",
+                "bsim3v32",
+            ] {
+                assert_eq!(
+                    select(&without_v32, model).unwrap_err(),
+                    error("MODEL_UNAVAILABLE: unknown OSDI model bsim3v32"),
+                    "{model}"
+                );
+                assert_eq!(select(&with_v32, model)?, "bsim3v32", "{model}");
+            }
+        }
+        for model in v33_cards {
+            assert_eq!(select(&with_v32, model)?, "bsim3v3", "{model}");
+        }
+        assert!(select(&with_v32, "bsim3v32 version=3.3").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn native_bsim4_explicit_temperature_overrides_dtemp() -> Result<()> {
+        for level in [14, 54] {
+            let current = |ambient, local: &str, workers| -> Result<_> {
+                let c = crate::parse_netlist(&format!(
+                    "* BSIM4 temperature
+                     .model n nmos(level={level})
+                     .temp {ambient}
+                     V1 d 0 1.2
+                     M1 d d 0 0 n w=2u l=0.5u {local}"
+                ))?;
+                c.set_osdi_workers(workers);
+                Ok(c.dc(0., &Backend::Auto)?[c.branch("v1").unwrap().0].to_bits())
+            };
+            let reference = current(77, "", 1)?;
+            assert_ne!(reference, current(127, "", 1)?);
+            for workers in [1, 4] {
+                for local in [
+                    "temp=77",
+                    "dtemp=50",
+                    "temp=77 dtemp=50",
+                    "DTEMP=50 TEMP=77",
+                ] {
+                    assert_eq!(current(27, local, workers)?, reference, "{level} {local}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn bsim3_string_descriptor_accepts_unquoted_numeric_version() -> Result<()> {
         let mut deck = crate::parse_spice_str(
             "BSIM3 version
@@ -17928,7 +18057,7 @@ mod tests {
         };
         let run = |osdi_workers| -> Result<Vec<u64>> {
             let h = 2f64.powi(-30);
-            let mut b = with_bsim4(CircuitBuilder::new(), &path)?;
+            let mut b = with_bsim(CircuitBuilder::new(), &path)?;
             let [d, g] = ["d", "g"].map(|name| b.node(name));
             b.voltage(d, GROUND, Source::Dc(0.5));
             b.voltage(
@@ -17983,7 +18112,7 @@ mod tests {
         let Some((path, _)) = bsim4_fixture() else {
             return Ok(());
         };
-        let mut b = with_bsim4(CircuitBuilder::new(), &path)?;
+        let mut b = with_bsim(CircuitBuilder::new(), &path)?;
         let nodes = ["d", "g", "s", "b"].map(|name| b.node(name));
         b.add_osdi_instance(
             "bsim4_ecl",
@@ -18760,7 +18889,7 @@ mod tests {
         let Some((path, _)) = bsim4_fixture() else {
             return Ok(());
         };
-        let mut b = with_bsim4(CircuitBuilder::new(), &path)?;
+        let mut b = with_bsim(CircuitBuilder::new(), &path)?;
         let dd = b.node("dd");
         let input = b.node("in");
         b.voltage(dd, GROUND, Source::Dc(1.8));
@@ -18830,11 +18959,11 @@ mod tests {
     }
 
     fn bsim4_anchor_builder(path: &Path) -> Result<CircuitBuilder> {
-        with_bsim4(anchor_builder(), path)
+        with_bsim(anchor_builder(), path)
     }
 
-    fn with_bsim4(mut b: CircuitBuilder, path: &Path) -> Result<CircuitBuilder> {
-        // SAFETY: the pinned Berkeley fixture implements the OSDI descriptor.
+    fn with_bsim(mut b: CircuitBuilder, path: &Path) -> Result<CircuitBuilder> {
+        // SAFETY: callers supply the repository's BSIM mock or the pinned Berkeley fixture.
         unsafe { b.load_osdi_library(path)? };
         Ok(b)
     }
@@ -18859,7 +18988,7 @@ mod tests {
             };
             for sky in [false, true] {
                 for kind in CELLS {
-                    let loaded = || super::with_bsim4(CircuitBuilder::new(), &path);
+                    let loaded = || super::with_bsim(CircuitBuilder::new(), &path);
                     let live = cell(loaded()?, sky, kind)?;
                     assert!(live.osdi_model_info(0).is_some());
                     let mut b = loaded()?;
