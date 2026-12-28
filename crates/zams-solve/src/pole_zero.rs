@@ -12,6 +12,7 @@ use crate::{
 use std::{collections::BTreeMap, f64::consts::TAU};
 
 type Pair = (Node, Node);
+const XF_RELATIVE_TOLERANCE: f64 = 1e-6;
 
 #[derive(Clone, Copy)]
 enum Pencil {
@@ -84,8 +85,12 @@ impl Circuit {
                 "singular pole-zero pencil (zero transfer across identical output terminals)",
             ));
         }
-        let matrix = self
-            .with_lti(&Backend::Auto, |_, _, matrix| Ok(matrix))
+        let (matrix, rows) = self
+            .with_lti(&Backend::Auto, |circuit, bias, matrix| {
+                let mut rows = pencil(&matrix)?;
+                deflate_reverse_charge(circuit, bias, &mut rows);
+                Ok((matrix, rows))
+            })
             .map_err(|mut cause| {
                 // Retain the DC solver's node and branch details and any error prefix.
                 if let AmsError::ProtocolViolation(detail) = &mut cause {
@@ -93,7 +98,6 @@ impl Circuit {
                 }
                 cause
             })?;
-        let rows = pencil(&matrix)?;
         let bordered = excitation.map(|(drives, index)| {
             // det [G+sC -b; y^T 0] = det(G+sC) y^T (G+sC)^-1 b.
             let n = rows.len();
@@ -176,7 +180,7 @@ impl Circuit {
                     )));
                 }
                 let relative = (actual - reference).abs() / reference.abs();
-                if !relative.is_finite() || relative > 1e-6 {
+                if !relative.is_finite() || relative > XF_RELATIVE_TOLERANCE {
                     return Err(error(format!(
                         "pole-zero XF check failed at {hz} Hz (relative error {relative:e})"
                     )));
@@ -314,6 +318,10 @@ impl Entry {
             (self.scale / pivot.value.abs()).max(value.abs() * (pivot.scale / pivot.value.abs()));
         Self { value, scale }
     }
+
+    fn cancelled(self) -> bool {
+        self.value.abs() <= 16. * f64::EPSILON * self.scale
+    }
 }
 
 type Entries = BTreeMap<usize, Entry>;
@@ -348,6 +356,53 @@ fn pencil(matrix: &FrozenMatrix) -> Result<Vec<Row>> {
         }
     }
     Ok(rows)
+}
+
+// With a floating B-E capacitance, eliminating the emitter recovers Cbc
+// from (Cbe + Cbc) - Cbe. The absolute uncertainty is about eps * Cbe,
+// even if Cbc survived intact in the collector row. A pivot below the
+// required relative accuracy can give the two pencils inconsistent ranks.
+// Use the device's own charge scales so independent capacitors survive.
+fn deflate_reverse_charge(circuit: &Circuit, bias: &[f64], rows: &mut [Row]) {
+    for bjt in &circuit.core.bjts {
+        let [(b, e), (_, c), _] = bjt.junction_pairs();
+        if !bjt.diffusion_terminals().any(|node| node == c) {
+            continue;
+        }
+        let [base, emitter, collector] = [b, e, c].map(|n| circuit.residual_row(n));
+        if [base, emitter, collector].contains(&crate::GROUND)
+            || base == emitter
+            || base == collector
+            || emitter == collector
+        {
+            continue;
+        }
+        // Intrinsic terminal order is C', B', E' even with series resistors.
+        let stamp = crate::circuit::terminal::stamp(bjt.as_ref(), bias);
+        let cbc = -stamp.jq[1];
+        let cbe = -stamp.jq[stamp.q.len() + 2];
+        if cbc <= 0. || cbc * XF_RELATIVE_TOLERANCE >= f64::EPSILON * cbe.abs() {
+            continue;
+        }
+        // Remove the same branch before bordering. At B',B' only undo
+        // what survived rounding. XF still uses the original frozen matrix.
+        let stored = (cbe + cbc) - cbe;
+        for (i, j, delta) in [
+            (collector, c, -cbc),
+            (collector, b, cbc),
+            (base, c, cbc),
+            (base, b, -stored),
+        ] {
+            let storage = &mut rows[i.0].c;
+            if let Some(entry) = storage.get_mut(&j.0) {
+                entry.value += delta;
+                entry.scale = entry.scale.max(delta.abs()).max(entry.value.abs());
+                if entry.cancelled() {
+                    storage.remove(&j.0);
+                }
+            }
+        }
+    }
 }
 
 // Leading coefficient of det(G+sC), including row and column permutations.
@@ -425,9 +480,10 @@ fn subtract(
         if !value.is_finite() || !scale.is_finite() {
             return Err(error("non-finite pole-zero elimination"));
         }
-        if value.abs() <= 16. * f64::EPSILON * scale {
+        let entry = Entry { value, scale };
+        if entry.cancelled() {
             row.remove(&j);
-        } else if row.insert(j, Entry { value, scale }).is_none() {
+        } else if row.insert(j, entry).is_none() {
             candidates[j].push(id);
         }
     }

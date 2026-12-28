@@ -383,6 +383,62 @@ fn independent_tiny_capacitor_is_a_finite_mode() -> Result<()> {
     )
 }
 
+fn common_emitter(supply: f64, stage: &str, model: &str) -> Result<PoleZero> {
+    let c = parse_netlist(&format!(
+        "Vcc cc 0 {supply}\nRc cc out 1k\nCl out 0 .3p\nVin in 0 DC .7 AC 1\n\
+         Rb in b 2k\n{stage}\n.model x npn(is=1e-15 bf=80 cje=1p {model})"
+    ))?;
+    checked(&c, vin(), (c.node("out").unwrap(), GROUND))
+}
+
+#[test]
+fn reverse_biased_transit_charge_preserves_common_emitter_transfer() -> Result<()> {
+    let q = "Q1 out b 0 x";
+    // Removing several contributions at the same terminals can leave roundoff.
+    let parallel = "Q1 out b e x\nQ2 out b e x\nQ3 out b e x\nRe e 0 100";
+    for (supply, stage, model, tr) in [
+        (5., q, "re=1", "1n"),
+        (5., q, "re=1 rc=10", "1n"),
+        (5., "Q1 out b e x\nRe e 0 100", "", "1n"),
+        (5., parallel, "", "1n"),
+        // Cbc changes the rounded base diagonal but loses most of its bits.
+        (1.2, q, "re=1", "1n"),
+        (3., q, "re=0.1", "1p"),
+        (12., q, "re=10 tf=10p", "1n"),
+    ] {
+        let reference = common_emitter(supply, stage, model)?;
+        let pz = common_emitter(supply, stage, &format!("{model} tr={tr}"))?;
+        assert_eq!(pz.poles.len(), 2);
+        if supply == 5. && model == "re=1" {
+            // ngspice-47, pz in 0 out 0 vol pz. Allow 3 ppm for the DC bias.
+            let poles = [-3.3333333260207e9, -4.318121718118959e8];
+            for (pole, expected) in pz.poles.iter().zip(poles) {
+                assert!(pole.im == 0. && (pole.re / expected - 1.).abs() < 3e-6);
+            }
+        }
+        compare(&pz.poles, &reference.poles);
+        compare(&pz.zeros, &reference.zeros);
+        assert!((pz.gain.unwrap() / reference.gain.unwrap() - 1.).abs() < 1e-9);
+    }
+    Ok(())
+}
+
+#[test]
+fn common_emitter_retains_resolvable_collector_storage() -> Result<()> {
+    // Tiny depletion capacitance at 5 V, then forward-biased B-C
+    // diffusion alone at 0.5 V. Both give a third finite pole.
+    for (supply, model, fast) in [
+        (5., "re=1 tr=1n cjc=1e-18", -1e18),
+        (0.5, "re=1 tr=1n", -1e13),
+    ] {
+        let pz = common_emitter(supply, "Q1 out b 0 x", model)?;
+        assert_eq!(pz.poles.len(), 3);
+        assert_eq!(pz.zeros.len(), 2);
+        assert!(pz.poles[0].re < fast, "{pz:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn amplifier_wire_keeps_fast_zeros_in_both_node_orders() -> Result<()> {
     // Roots of the system and bordered determinants with exact card values.
