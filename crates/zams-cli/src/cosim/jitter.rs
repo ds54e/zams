@@ -118,6 +118,40 @@ impl Statistics {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct SpecMismatch;
+
+impl std::fmt::Display for SpecMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("jitter checkpoint measurement specification mismatch")
+    }
+}
+
+impl std::error::Error for SpecMismatch {}
+
+// Without a current request there is no Meter::restore to validate a saved
+// meter. Distinguish that case in the checkpoint key, leaving the structure
+// and observation digests independent of report settings.
+pub(super) fn checkpoint_key(
+    key: String,
+    requested: bool,
+    replay: Option<&checkpoint::Replay>,
+) -> Result<String> {
+    if key.is_empty() || (!requested && replay.is_none()) {
+        return Ok(key);
+    }
+    let tagged = crate::compile::digest(format!("jitter=1\n{key}").as_bytes())?;
+    let (active, alternate) = if requested {
+        (tagged, key)
+    } else {
+        (key, tagged)
+    };
+    if replay.is_some_and(|p| p.check_identity(&alternate, None).is_ok()) {
+        return Err(checkpoint::RestoreError::Diverged(SpecMismatch.to_string()).into());
+    }
+    Ok(active)
+}
+
 pub(super) struct Meter {
     pub group: usize,
     pub(super) nodes: [Node; 2],
@@ -304,7 +338,25 @@ impl Crossings {
 }
 
 impl Meter {
+    // The map's structural digest deliberately excludes report settings.
+    // Bind the history to the resolved signal pair and acquisition conditions.
+    fn save_spec(&self, out: &mut Vec<u8>) {
+        out.extend(b"JIT1");
+        out.push(u8::from(self.rising));
+        out.extend((self.group as u64).to_le_bytes());
+        for node in self.nodes {
+            out.extend((node.0 as u64).to_le_bytes());
+        }
+        out.extend(self.threshold.to_le_bytes());
+        out.extend(self.stats.period.to_le_bytes());
+        out.extend(self.quantum.fs().to_le_bytes());
+        for at in self.window {
+            out.extend(at.0.to_le_bytes());
+        }
+    }
+
     pub fn save(&self, out: &mut Vec<u8>) {
+        self.save_spec(out);
         out.push(self.crossings.0.map_or(2, u8::from));
         let s = &self.stats;
         out.extend(s.count.to_le_bytes());
@@ -318,6 +370,16 @@ impl Meter {
     }
 
     pub fn restore(&mut self, input: &mut impl Read, sealed: SvTick) -> Result<()> {
+        let mut expected = Vec::new();
+        self.save_spec(&mut expected);
+        let mut saved = vec![0; expected.len()];
+        // A shorter host section can also mean the original map had no
+        // jitter request. Never read old statistics as a new measurement.
+        match input.read_exact(&mut saved) {
+            Ok(()) if saved == expected => (),
+            Err(err) if err.kind() != std::io::ErrorKind::UnexpectedEof => return Err(err.into()),
+            _ => return Err(SpecMismatch.into()),
+        }
         let mut side = [0];
         input.read_exact(&mut side)?;
         self.crossings.0 = match side[0] {

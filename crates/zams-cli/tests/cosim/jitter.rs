@@ -16,15 +16,106 @@ fn rows(csv: &str) -> Vec<BTreeMap<&str, &str>> {
         .collect()
 }
 
-#[test]
-fn jitter_sine_floor_checkpoint_grids_ticks_and_mc() {
+const SINE_MAP: &str = r#"{"schema_version":3,"structure":{"sample_ps":250,"ports":{"d2a":[{"port":"drive","node":"pad"}]}},"report":{"jitter":{"node":"diff","ref_node":"common","edge":"falling","threshold_v":0.13,"period_ps":100.908173562,"start_ps":60}}}"#;
+
+fn sine() -> Bench {
     let b = Bench::new();
     b.put(
         "dut.sv",
         "`timescale 1ps/1fs\nmodule dut(output reg drive=0); always #37 drive=~drive; endmodule",
     );
     b.put("dut.sp", "sub-tick clock\nVdd vdd 0 1\nRpad pad 0 1k\nVcm common 0 sin(0 0.4 2.4g)\nVbias bias common 0\nVclk clk bias sin(0 1 9.91g)\nRnoise diff clk 1k\n.tran 1p 4200p 0 2p\n.trannoise fmax=2g seed=54\n.end");
-    b.put("map.json", r#"{"schema_version":3,"structure":{"sample_ps":250,"ports":{"d2a":[{"port":"drive","node":"pad"}]}},"report":{"jitter":{"node":"diff","ref_node":"common","edge":"falling","threshold_v":0.13,"period_ps":100.908173562,"start_ps":60}}}"#);
+    b.put("map.json", SINE_MAP);
+    b
+}
+
+#[test]
+fn jitter_checkpoint_requires_the_same_measurement() {
+    let b = sine();
+    let map = SINE_MAP.replace("falling", "rising");
+    b.put("map.json", &map);
+    let run = |tag, opts: &[&str]| {
+        b.recording_output(
+            "dut.sp",
+            "dut",
+            tag,
+            &[&["--noise-scale", "120"][..], opts].concat(),
+        )
+    };
+    let cold = success(run("cold", &[]));
+    success(run("saved", &["--save-at", "1800", "a.ckp"]));
+    let restore = ["--restore", "a.ckp"];
+    for (from, to) in [
+        ("rising", "falling"),
+        ("0.13", "0.14"),
+        ("diff", "clk"),
+        ("common", "bias"),
+        ("100.908173562", "101"),
+        (r#""start_ps":60"#, r#""start_ps":61"#),
+        (r#""start_ps":60"#, r#""start_ps":60,"stop_ps":4100"#),
+    ] {
+        b.put("map.json", &map.replace(from, to));
+        let out = run("changed", &restore);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{from} -> {to}: {err}");
+        assert!(err.contains("jitter") && err.contains("mismatch"), "{err}");
+    }
+    b.put("map.json", SINE_MAP);
+    let scalar = b.cosim_top(
+        "dut.sp",
+        "dut",
+        &["--noise-scale", "120", "--no-wave", "--restore", "a.ckp"],
+    );
+    assert_eq!(scalar.status.code(), Some(3), "{scalar:?}");
+    assert!(String::from_utf8_lossy(&scalar.stderr).contains("jitter"));
+    let structure = map.split_once(r#","report":"#).unwrap().0;
+    b.put("map.json", &format!("{structure}}}"));
+    let removed = run("removed", &restore);
+    assert_eq!(removed.status.code(), Some(3), "{removed:?}");
+    assert!(String::from_utf8_lossy(&removed.stderr).contains("jitter"));
+    success(run("plain", &["--save-at", "1800", "plain.ckp"]));
+    b.put("map.json", &map);
+    let added = run("added", &["--restore", "plain.ckp"]);
+    assert_eq!(added.status.code(), Some(3), "{added:?}");
+    assert!(String::from_utf8_lossy(&added.stderr).contains("jitter"));
+    let resumed = success(run("resumed", &restore));
+    assert_eq!(values(&cold), values(&resumed));
+    for suffix in ["events", "xwf2"] {
+        assert!(b.bytes(&format!("cold.{suffix}")) == b.bytes(&format!("resumed.{suffix}")));
+    }
+}
+
+#[test]
+fn incremental_jitter_rechecks_the_measurement_before_reuse() {
+    let b = sine();
+    let run = |hit| {
+        let out = b.cosim_top(
+            "dut.sp",
+            "dut",
+            &[
+                "--noise-scale",
+                "120",
+                "--no-wave",
+                "--incremental",
+                "--verify-cold",
+            ],
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(&format!("cache_hit={hit}")), "{err}");
+        assert!(err.contains("verify_cold_0_ulp=true"), "{err}");
+        super::expect_code(out, 0)
+    };
+    let falling = run(false);
+    b.put("map.json", &SINE_MAP.replace("falling", "rising"));
+    let rising = run(false);
+    let sigma = "jitter_period_sigma_s";
+    assert_ne!(values(&falling)[sigma], values(&rising)[sigma]);
+    assert_eq!(values(&rising), values(&run(true)));
+}
+
+#[test]
+fn jitter_sine_floor_checkpoint_grids_ticks_and_mc() {
+    let b = sine();
     let simulate = |gain, opts: &[&str]| {
         let flags = [&["--noise-scale", gain][..], opts].concat();
         super::expect_code(mc(&b, "2", "2", &flags), if gain == "0" { 5 } else { 0 })

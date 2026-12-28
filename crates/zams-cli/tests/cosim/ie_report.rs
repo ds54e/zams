@@ -19,6 +19,113 @@ const AMSD: &str = "amsd {
 }";
 
 #[test]
+fn instance_ie_card_must_reach_a_boundary_pin() {
+    let b = Bench::new();
+    b.put("dut.sv", "module ctl(output q); assign q=1; endmodule");
+    b.put(
+        "dut.sp",
+        "driver\nVdd vdd 0 1.2\n.subckt load a\nRload a 0 100\n.ends\nX1 n load\n.tran 1p 50p\n.end",
+    );
+    b.put(
+        "views.json",
+        r#"{"ie_cards":{"*":{"rhi":50},"top.X1":{"rhi":1000}}}"#,
+    );
+    b.put("amsd.cfg", "amsd { ie rhi=50; ie scope=top.X1 rhi=1000 }");
+    let pin = r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"q","node":"n"}]}}}"#;
+    for config in ["views.json", "amsd.cfg"] {
+        let run = || {
+            b.cosim_top(
+                "dut.sp",
+                "ctl",
+                &["--config", config, "--no-wave", "--probe", "v(n)"],
+            )
+        };
+        for map in [
+            pin.to_owned(),
+            pin.replace(r#""port":"q""#, r#""port":"q","instance":"top.X10""#),
+        ] {
+            b.put("map.json", &map);
+            let out = run();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(3), "{config} {out:?}");
+            assert!(
+                err.contains("IE card") && err.contains("top.X1") && err.contains("boundary"),
+                "{err}"
+            );
+        }
+        // A relative child scope inherits the qualified instance's resistance.
+        b.put(
+            "map.json",
+            &pin.replace(r#""port":"q""#, r#""port":"q","instance":"X1.pad""#),
+        );
+        let out = success(run());
+        let pad: f64 = out
+            .lines()
+            .find_map(|s| s.strip_prefix("v(n) = "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((pad - 1.2 / 11.).abs() < 1e-12, "{config} {pad}");
+    }
+}
+
+fn mapped_report(b: &Bench, format: &str, config: &str) -> std::process::Output {
+    b.run(&[
+        "cosim",
+        "--connect",
+        "map.json",
+        "--config",
+        config,
+        "--ie-report",
+        "--format",
+        format,
+    ])
+}
+
+#[test]
+fn matching_ie_card_does_not_hide_an_unmatched_card() {
+    let b = Bench::new();
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[
+            {"port":"drive","node":"a","instance":"top.core"}
+        ]}}}"#,
+    );
+    for config in [CONFIG, AMSD] {
+        b.put("views.cfg", config);
+        let out = mapped_report(&b, "json", "views.cfg");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{err}");
+        assert!(out.stdout.is_empty());
+        assert!(
+            err.contains(r#"IE card "top.core.pad" matches no boundary pins"#),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn a2d_pin_inherits_its_instance_ie_card() {
+    let b = Bench::new();
+    b.put(
+        "views.json",
+        r#"{"ie_cards":{"top.core":{"low_ratio":0.2,"tx_ps":3}}}"#,
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"a2d":[
+            {"port":"sense","node":"a","instance":"core.rx"}
+        ]}}}"#,
+    );
+    let report = success(mapped_report(&b, "json", "views.json"));
+    let doc = json::parse(&report);
+    let pin = &doc["boundaries"].array()[0];
+    assert_eq!(pin["kind"].string(), "E2L");
+    assert_eq!(pin["low_ratio"].number(), 0.2);
+    assert_eq!(pin["tx_s"].number(), 3e-12);
+}
+
+#[test]
 fn v060_ie_report_json_and_amsd_agree_on_inheritance_and_boundary_order() {
     let b = Bench::new();
     b.put("views.json", CONFIG);
@@ -32,16 +139,7 @@ fn v060_ie_report_json_and_amsd_agree_on_inheritance_and_boundary_order() {
     );
     let report = |format: &str, config: &str| {
         let standalone = success(b.run(&["cosim", "--ie-report", config, "--format", format]));
-        let mapped = success(b.run(&[
-            "cosim",
-            "--connect",
-            "map.json",
-            "--config",
-            config,
-            "--ie-report",
-            "--format",
-            format,
-        ]));
+        let mapped = success(mapped_report(&b, format, config));
         (standalone, mapped)
     };
     let table = report("table", "views.json");

@@ -2786,14 +2786,21 @@ fn mixed_behavioral_receiver_checks_nominal_and_mapped_returns() {
     b.put("fixed.cfg", "amsd { ie vsup=2 }");
     let map = r#"{"schema_version":3,"structure":{"connectmodules":["rx.vams"],"rules":{"input":{"vss":"ss"}},"ports":{
         "a2d":[{"port":"sense","node":"a","rule":"input","connectmodule":"rx"}]}}}"#;
-    let rx = "connectmodule rx(input electrical a, output logic q);
-        parameter real vsup=2, vss=0;
-        analog begin
-            if (V(a) <= 0.5) q = 0;
-            if (V(a) > 1) q = 1;
-        end
-    endconnectmodule";
-    b.put("rx.vams", rx);
+    let receiver = |rails: &str, lo: &str, hi: &str| {
+        b.put(
+            "rx.vams",
+            &format!(
+                "connectmodule rx(input electrical a, output logic q);
+                 parameter real {rails};
+                 analog begin
+                     if (V(a) {lo}) q = 0;
+                     if (V(a) {hi}) q = 1;
+                 end
+                 endconnectmodule"
+            ),
+        );
+    };
+    receiver("vsup=2, vss=0", "<= 0.5", "> 1");
     b.put("map.json", map);
     let out = fixed_receiver_report(&b);
     assert!(
@@ -2808,13 +2815,28 @@ fn mixed_behavioral_receiver_checks_nominal_and_mapped_returns() {
         &map.replace(r#""node":"a""#, r#""node":"a","vss":"0""#),
     );
     success(fixed_receiver_report(&b));
-    b.put("rx.vams", &rx.replace("vss=0", "vss=0.25"));
+    receiver("vsup=2, vss=0.25", "<= 0.5", "> 1");
     let out = fixed_receiver_report(&b);
     assert!(
         !out.status.success()
             && String::from_utf8_lossy(&out.stderr).contains("fixed supply requires vss=0"),
         "{out:?}"
     );
+
+    // Grounding the pin cannot make a nonzero nominal return valid for
+    // a fixed receiver. Trips outside the nominal rails fail at compile time.
+    for (lo, hi, reason) in [
+        ("< 0.3", ">= 0.7", "fixed supply requires vss=0"),
+        ("<= 0.3", "> 0.7", "fixed supply requires vss=0"),
+        ("< 0.1", ">= 0.7", "vss <= low < high <= vsup"),
+        ("<= 0.3", "> 1.3", "vss <= low < high <= vsup"),
+    ] {
+        receiver("vsup=1.2, vss=0.2", lo, hi);
+        let out = b.run(&["cosim", "--ie-report", "--connect", "map.json"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{lo} {hi}: {err}");
+        assert!(err.contains(reason), "{lo} {hi}: {err}");
+    }
 }
 
 #[test]
@@ -2920,10 +2942,6 @@ fn behavioral_receiver_uses_its_supply_before_map_overrides() {
 #[test]
 fn behavioral_receiver_respects_equality_at_both_thresholds() {
     let b = Bench::new();
-    b.put(
-        "levels.sp",
-        "thresholds\nVdd vdd 0 1\nVlo lo 0 0.25\nVhi hi 0 0.75\n.tran 1p 2p",
-    );
     b.put("dut.sv", "module sar(input [1:0] sense); endmodule");
     b.put(
         "map.json",
@@ -2933,28 +2951,41 @@ fn behavioral_receiver_respects_equality_at_both_thresholds() {
     b.put("fixed.cfg", "amsd { ie vsup=1 }");
     // A strict guard holds the initial unknown (wave code 2) at equality.
     let fixed = &["--config", "fixed.cfg"][..];
-    for (id, lo, hi, options, expected) in [
-        ("strict", "<", ">", &[][..], [2., 2.]),
-        ("inclusive", "<=", ">=", &[][..], [0., 1.]),
-        ("strict-low", "<", ">=", fixed, [2., 1.]),
-        ("strict-high", "<=", ">", fixed, [0., 2.]),
+    // 0.92 / 1.8 * 1.8 rounds down. On the 1.2 V rail the two
+    // products round in opposite directions. Both must honor equality.
+    for (supply, low, high, mixed) in [
+        ("parameter real vsup=1.8;", 0.25, 0.92, &[][..]),
+        ("parameter real vsup=1.2;", 0.7, 0.9, &[][..]),
+        ("", 0.25, 0.75, fixed),
     ] {
         b.put(
-            "rx.vams",
-            &format!(
-                "connectmodule rx(input electrical a, output logic q);
-            analog begin
-                if (V(a) {lo} 0.25) q = 0;
-                if (V(a) {hi} 0.75) q = 1;
-            end
-        endconnectmodule"
-            ),
+            "levels.sp",
+            &format!("thresholds\nVdd vdd 0 1\nVlo lo 0 {low}\nVhi hi 0 {high}\n.tran 1p 2p"),
         );
-        b.recording("levels.sp", "sar", id, options);
-        let mut wave = b.wave(&format!("{id}.xwf2"));
-        for (i, code) in expected.into_iter().enumerate() {
-            let samples = column(&mut wave, &format!("d(sense[{i}])"));
-            assert_eq!(samples[0], code, "{lo} {hi} bit {i}");
+        for (id, lo, hi, options, expected) in [
+            ("strict", "<", ">", &[][..], [2., 2.]),
+            ("inclusive", "<=", ">=", &[][..], [0., 1.]),
+            ("strict-low", "<", ">=", mixed, [2., 1.]),
+            ("strict-high", "<=", ">", mixed, [0., 2.]),
+        ] {
+            b.put(
+                "rx.vams",
+                &format!(
+                    "connectmodule rx(input electrical a, output logic q);
+                     {supply}
+                     analog begin
+                         if (V(a) {lo} {low}) q = 0;
+                         if (V(a) {hi} {high}) q = 1;
+                     end
+                     endconnectmodule"
+                ),
+            );
+            b.recording("levels.sp", "sar", id, options);
+            let mut wave = b.wave(&format!("{id}.xwf2"));
+            for (i, code) in expected.into_iter().enumerate() {
+                let samples = column(&mut wave, &format!("d(sense[{i}])"));
+                assert_eq!(samples[0], code, "{supply} {lo} {hi} bit {i}");
+            }
         }
     }
     let out = b.run(&["cosim", "--ie-report", "--connect", "map.json"]);
@@ -2963,24 +2994,60 @@ fn behavioral_receiver_respects_equality_at_both_thresholds() {
             && String::from_utf8_lossy(&out.stderr).contains("requires a fixed vsup"),
         "{out:?}"
     );
-    // 0.92 / 1.8 * 1.8 rounds down, which would make > true at equality.
-    b.put(
-        "rx.vams",
-        "connectmodule rx(input electrical a, output logic q);
-        parameter real vsup=1.8;
-        analog begin
-            if (V(a) < 0.25) q = 0;
-            if (V(a) > 0.92) q = 1;
-        end
-    endconnectmodule",
-    );
-    let out = b.run(&["cosim", "--ie-report", "--connect", "map.json"]);
-    assert!(
-        !out.status.success()
-            && String::from_utf8_lossy(&out.stderr)
-                .contains("cannot represent comparator equality at 0.92 V"),
-        "{out:?}"
-    );
+}
+
+#[test]
+fn behavioral_receiver_switches_at_decimal_trips_on_common_rails() {
+    let b = Bench::new();
+    let mut count = 0;
+    // Each input sees the same linear ramp from 0 to its supply in 10 ns.
+    for rail in [8, 9, 10, 11, 12, 15, 18, 25, 33, 50] {
+        let supply = rail as f64 / 10.;
+        let mut modules = String::new();
+        let mut pins = Vec::new();
+        let mut ports = Vec::new();
+        for i in 1..rail {
+            let trip = i as f64 / 10.;
+            modules.push_str(&format!(
+                "connectmodule rx{i}(input electrical a, output logic q);
+                 parameter real vsup={supply};
+                 analog begin
+                     if (V(a) < 0.05) q = 0;
+                     if (V(a) > {trip}) q = 1;
+                 end
+                 endconnectmodule\n"
+            ));
+            pins.push(format!(
+                r#"{{"port":"s{i}","node":"a","connectmodule":"rx{i}"}}"#
+            ));
+            ports.push(format!("input s{i}"));
+        }
+        b.put("rx.vams", &modules);
+        b.put(
+            "dut.sv",
+            &format!("module sar({}); endmodule", ports.join(",")),
+        );
+        b.put(
+            "ramp.sp",
+            &format!("ramp\nV1 a 0 pwl(0 0 10n {supply})\n.tran 2p 10n"),
+        );
+        b.put("map.json", &format!(
+            r#"{{"schema_version":3,"structure":{{"connectmodules":["rx.vams"],"ports":{{"a2d":[{}]}}}}}}"#,
+            pins.join(",")
+        ));
+        b.recording("ramp.sp", "sar", "ramp", &["--digital-backend", "icarus"]);
+        let log = b.bytes("ramp.events");
+        for i in 1..rail {
+            let events = edges(&log, &format!("s{i}"));
+            let expected = 10_000. * i as f64 / rail as f64;
+            assert!(
+                matches!(&events[..], [(t, 1)] if (t - expected).abs() < 0.01),
+                "{i}/{rail}: expected a rising edge at {expected} ps, got {events:?}"
+            );
+            count += 1;
+        }
+    }
+    assert_eq!(count, 181);
 }
 
 #[test]

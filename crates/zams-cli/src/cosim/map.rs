@@ -1,6 +1,8 @@
 //! Schema-directed JSON reader for the pin map. The schema has bounded nesting.
 mod acmi;
 mod behavior;
+#[path = "config.rs"]
+mod config;
 pub(super) mod schema;
 pub(super) use behavior::Transfer;
 mod v4;
@@ -1597,6 +1599,9 @@ impl Map {
             .chain(map.a2d_real.iter().map(|p| &p.island))
         {
             check_island(&map.islands, island.as_deref())?;
+        }
+        if let Some(config) = config {
+            config::check_ie_scopes(&map, config)?;
         }
         // A domain can be the sole measurement. Recheck once the deck
         // parameters establish whether a monitor is actually bound.

@@ -48,6 +48,7 @@ enum Kind {
     Sense {
         transfer: Transfer,
         ratios: [f64; 2],
+        trips: [f64; 2],
         strict: [bool; 2],
     },
 }
@@ -116,6 +117,7 @@ impl Behavior {
                 Kind::Sense {
                     transfer,
                     ratios,
+                    trips,
                     strict,
                 },
                 Some(true),
@@ -126,25 +128,26 @@ impl Behavior {
                     e.strict_thresholds = strict[0];
                 } else {
                     // The solver has one symmetric guard margin. For a single
-                    // strict edge, move only that limit by one voltage ULP.
-                    let Some(Supply::Volts(span)) = e.supply else {
+                    // strict edge, start one voltage ULP past the literal trip.
+                    let Some(Supply::Volts(high)) = e.supply else {
                         return Err("mixed comparator equality requires a fixed vsup".into());
                     };
                     // The final mapped return must preserve this one-ULP shift.
                     e.mixed_thresholds = true;
                     let i = usize::from(strict[1]);
-                    let trip = limits[i] * span;
+                    // Literal trips use the module's voltage reference. A
+                    // ratio scaled to the IE supply is relative to ground.
+                    let (trip, vss) = if self.vsup.is_some() {
+                        (trips[i], self.vss)
+                    } else {
+                        (limits[i] * high, 0.)
+                    };
                     let limit = if i == 0 {
                         trip.next_down()
                     } else {
                         trip.next_up()
                     };
-                    limits[i] = limit / span;
-                    if !(0.0..=1.0).contains(&limits[i]) || limits[i] * span != limit {
-                        return Err(
-                            format!("cannot represent comparator equality at {trip} V").into()
-                        );
-                    }
+                    limits[i] = threshold_ratio(limit, vss, high - vss, i == 1)?;
                 }
                 [e.ie.model.low_ratio, e.ie.model.high_ratio] = limits;
             }
@@ -152,6 +155,27 @@ impl Behavior {
         }
         Ok(())
     }
+}
+
+// Some voltages lie between the products of two adjacent ratios. Round
+// toward the side that preserves the guard's decision at the literal trip.
+fn threshold_ratio(trip: f64, vss: f64, span: f64, round_up: bool) -> Result<f64> {
+    let mut ratio = (trip - vss) / span;
+    let level = vss + ratio * span;
+    if round_up && level < trip {
+        ratio = ratio.next_up();
+    } else if !round_up && level > trip {
+        ratio = ratio.next_down();
+    }
+    let allowed = if round_up {
+        trip..=trip.next_up()
+    } else {
+        trip.next_down()..=trip
+    };
+    if !(0.0..=1.0).contains(&ratio) || !allowed.contains(&(vss + ratio * span)) {
+        return Err(format!("cannot represent comparator equality at {trip} V").into());
+    }
+    Ok(ratio)
 }
 
 fn voltage(access: &BranchAccess, node: &str) -> bool {
@@ -286,27 +310,31 @@ fn compile(cm: &ConnectModuleDecl) -> Result<Behavior> {
                     BinaryOp::Ge => (1, false),
                     _ => return Err("expected <, <=, > or >= threshold".into()),
                 };
-                let trip = constant(rhs)?;
-                let normalized = ratio(trip);
-                if vss + normalized * span != trip {
-                    return Err(format!("cannot represent comparator equality at {trip} V").into());
-                }
                 if levels[index]
-                    .replace((normalized, constant(value)?, strict))
+                    .replace((constant(rhs)?, constant(value)?, strict))
                     .is_some()
                 {
                     return Err("duplicate receiver threshold".into());
                 }
             }
-            let [Some((low, l, lt)), Some((high, h, gt))] = levels else {
+            let [Some((lo, l, lt)), Some((hi, h, gt))] = levels else {
                 return Err("missing receiver threshold".into());
             };
-            if !(0. <= low && low < high && high <= 1.) {
+            if !(vss <= lo && lo < hi && hi <= vsup.unwrap_or(1.)) {
+                return Err(
+                    "invalid normalized thresholds (expected vss <= low < high <= vsup)".into(),
+                );
+            }
+            // Round up for <= and >, down for < and >=.
+            let low = threshold_ratio(lo, vss, span, !lt)?;
+            let high = threshold_ratio(hi, vss, span, gt)?;
+            if low >= high {
                 return Err("invalid normalized thresholds".into());
             }
             Kind::Sense {
                 transfer: Transfer::compile(l, h)?,
                 ratios: [low, high],
+                trips: [lo, hi],
                 strict: [lt, gt],
             }
         }

@@ -3157,6 +3157,7 @@ impl Session {
         if self.vpi && !key.is_empty() {
             key = crate::compile::digest(format!("sync=vpi\n{key}").as_bytes())?;
         }
+        let key = jitter::checkpoint_key(key, map.jitter.is_some(), replay.as_ref())?;
         if let Some(prefix) = &replay {
             prefix.check_identity(
                 &key,
@@ -3371,8 +3372,13 @@ fn exchange(
     let mut messages = pipe::DutMessages::new(runner, scalar_only);
     // Incremental mode may discard a mismatched journal and retry cold.
     // A transport failure during the same replay must remain fatal.
-    let divergence =
-        |e: Box<dyn std::error::Error>| checkpoint::RestoreError::Diverged(e.to_string());
+    let divergence = |e: Box<dyn std::error::Error>| -> Box<dyn std::error::Error> {
+        if e.is::<checkpoint::RestoreError>() || e.is::<jitter::SpecMismatch>() {
+            e
+        } else {
+            checkpoint::RestoreError::Diverged(e.to_string()).into()
+        }
+    };
     let mut handle = |output: PeerOutput, reply: &mut Option<Box<dyn Write>>| -> Result<()> {
         let mut dut = |bytes: &[u8], whole_line: bool| -> Result<()> {
             // Compiled Xezim images print engine messages even in quiet
@@ -3895,6 +3901,15 @@ fn exchange(
         let error = result
             .err()
             .unwrap_or_else(|| "SV stopped before the checkpoint".into());
+        // An explicit restore has incompatible input. An incremental run
+        // can discard the prefix without changing the execution phase.
+        if error.is::<jitter::SpecMismatch>() {
+            let mismatch = checkpoint::RestoreError::Diverged(error.to_string());
+            return match recording.as_ref().map(|r| &r.mode) {
+                Some(RecordingMode::Stage(_)) => Err(mismatch.into()),
+                _ => Err(crate::outcome::input(mismatch)),
+            };
+        }
         if error.is::<checkpoint::RestoreError>() {
             return Err(error);
         }
