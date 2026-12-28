@@ -35,11 +35,15 @@ fn deck() -> String {
 }
 
 fn run(src: &str, args: &[&str]) -> Output {
+    run_analysis("sens", src, args)
+}
+
+fn run_analysis(command: &str, src: &str, args: &[&str]) -> Output {
     let dir = test_dir::create("zams-sens");
     fs::write(dir.join("test.sp"), src).unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_zams"))
         .current_dir(&dir)
-        .args(["sens", "--netlist", "test.sp"])
+        .args([command, "--netlist", "test.sp"])
         .args(args)
         .output()
         .unwrap();
@@ -295,6 +299,211 @@ tr tran step=1n stop=40n";
         assert_eq!(csv.lines().nth(1), Some("\"x1.i1.dc\",0.001,4000"));
         assert_eq!(run("4"), csv);
         assert_eq!(run("8"), csv);
+    }
+}
+
+fn stable_csv(command: &str, deck: &str, args: &[&str]) -> String {
+    let solve = |threads| {
+        let out = run_analysis(command, deck, &[args, &["--threads", threads]].concat());
+        assert!(
+            out.status.success(),
+            "{deck}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let serial = solve("1");
+    for threads in ["4", "8"] {
+        assert_eq!(serial, solve(threads), "{deck}");
+    }
+    serial
+}
+
+fn four_cards(card: &str) -> String {
+    ["1", "2", "3", "4"]
+        .map(|id| card.replace('@', id))
+        .join("\n")
+}
+
+fn check_four_copies(circuit: &str, card: &str, axes: &[&str], args: &[&str]) {
+    let single = format!("{circuit}\n{} m=4", card.replace('@', "1"));
+    let parallel = format!("{circuit}\n{}", four_cards(card));
+    check_sensitivities(&single, &parallel, axes, args);
+}
+
+// A card perturbation moves all four copies together. Their partials add,
+// while the reported nominal stays in the units of one copy.
+fn check_sensitivities(single: &str, parallel: &str, axes: &[&str], args: &[&str]) {
+    let args = [args, &["--probe", "v(out)"]].concat();
+    let single = stable_csv("sens", single, &args);
+    let parallel = stable_csv("sens", parallel, &args);
+    for axis in axes {
+        let rows =
+            ["1", "2", "3", "4"].map(|id| sensitivity_row(&parallel, &axis.replace('@', id)));
+        let actual = sensitivity_row(&single, &axis.replace('@', "1"));
+        assert_eq!(actual[0].to_bits(), rows[0][0].to_bits(), "{single}");
+        assert!(actual[1..].iter().any(|&v| v != 0.), "{single}");
+        for (i, &derivative) in actual.iter().enumerate().skip(1) {
+            let sum = rows.iter().map(|r| r[i]).sum::<f64>();
+            // Separate branches can change the order of the linear solve.
+            assert!(
+                (derivative - sum).abs() <= 1e-12 * sum.abs(),
+                "{single}\n{parallel}"
+            );
+        }
+    }
+}
+
+fn check_gain_copies(single: &str, parallel: &str, axis: &str) {
+    for (command, args, columns) in [
+        ("op", &[][..], &["v(out)"][..]),
+        (
+            "ac",
+            &["--probe", "v(out)", "--start", "1k"],
+            &["real(v(out))", "imag(v(out))"],
+        ),
+    ] {
+        let actual = stable_csv(command, single, args);
+        let expected = stable_csv(command, parallel, args);
+        for &column in columns {
+            let value = |csv: &str| {
+                let (header, row) = csv.split_once('\n').unwrap();
+                let i = header.split(',').position(|name| name == column).unwrap();
+                row.trim()
+                    .split(',')
+                    .nth(i)
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap()
+            };
+            assert!(
+                (value(&actual) - value(&expected)).abs() < 1e-12,
+                "{actual}\n{expected}"
+            );
+        }
+    }
+    for args in [&[][..], &["--start", "1k"]] {
+        check_sensitivities(single, parallel, &[axis], args);
+    }
+}
+
+#[test]
+fn current_controlled_gains_share_the_probe_inside_multiplied_cells() {
+    for (gain, spice_gain, axis) in [
+        (
+            "F1 (0 p) cccs probe=Vprobe gain=2",
+            "F1 0 p Vprobe 2",
+            "x@.f1",
+        ),
+        (
+            "H1 (mid 0) ccvs probe=Vprobe rm=200\nRunit (mid p) resistor r=1k",
+            "H1 mid 0 Vprobe 200 m=4\nRunit mid p 1k",
+            "x@.h1",
+        ),
+    ] {
+        let circuit = format!(
+            "simulator lang=spectre
+subckt cell (p)
+Vprobe (ctrl 0) vsource dc=0
+Itest (0 ctrl) isource dc=1m mag=2m
+{gain}
+ends cell
+Rload (out 0) resistor r=1k"
+        );
+        let parallel = format!("{circuit}\n{}", four_cards("X@ (out) cell"));
+        let single = format!("{circuit}\nX1 (out) cell m=4");
+        check_gain_copies(&single, &parallel, axis);
+        let spice = format!(
+            "* shared probe
+.subckt cell p
+Vprobe ctrl 0 0
+Itest 0 ctrl DC 1m AC 2m
+{spice_gain}
+.ends cell
+Rload out 0 1k
+X1 out cell m=4"
+        );
+        check_gain_copies(&spice, &parallel, axis);
+    }
+}
+
+#[test]
+fn local_h_copies_share_the_same_voltage() {
+    // Isolate the ideal voltage sources with four parallel 4k paths.
+    // Together they drive the load through the same 1k as the single H.
+    let circuit = "simulator lang=spectre
+Vprobe (ctrl 0) vsource dc=0
+Itest (0 ctrl) isource dc=1m mag=2m
+Rload (out 0) resistor r=1k";
+    let card = "H@ (mid@ 0) ccvs probe=Vprobe rm=200\nR@ (mid@ out) resistor r=4k";
+    let parallel = format!("{circuit}\n{}", four_cards(card));
+    let single =
+        format!("{circuit}\nH1 (mid 0) ccvs probe=Vprobe rm=200 m=4\nR1 (mid out) resistor r=1k");
+    check_gain_copies(&single, &parallel, "h@");
+    let spice = "* local H
+Vprobe ctrl 0 0
+Itest 0 ctrl DC 1m AC 2m
+H1 mid 0 Vprobe 200 m=4
+R1 mid out 1k
+Rload out 0 1k";
+    check_gain_copies(spice, &parallel, "h@");
+}
+
+#[test]
+fn native_spectre_sensitivities_match_parallel_passives_and_gains() {
+    let ac = "simulator lang=spectre
+Vin (in 0) vsource dc=1 mag=1
+R1 (in out) resistor r=1k";
+    for (card, name) in [
+        ("C@ (out 0) capacitor c=1u", "c@"),
+        ("L@ (out 0) inductor l=1m", "l@"),
+    ] {
+        check_four_copies(ac, card, &[name], &["--start", "1k"]);
+    }
+    check_four_copies(
+        "simulator lang=spectre
+Vin (in 0) vsource dc=1
+Rin (in 0) resistor r=1k
+R1 (out 0) resistor r=1k",
+        "F@ (0 out) cccs probe=Vin gain=2",
+        &["f@"],
+        &[],
+    );
+    check_four_copies(
+        "simulator lang=spectre
+Vin (in 0) vsource type=pulse val0=0 val1=1 rise=10n width=1 period=2
+R1 (in out) resistor r=1k
+tr tran step=1n stop=40n",
+        "C@ (out 0) capacitor c=1n ic=0",
+        &["c@"],
+        &["--analysis", "tran"],
+    );
+    check_four_copies(
+        "simulator lang=spectre
+Vin (in 0) vsource type=pulse val0=0 val1=1 rise=10n width=1 period=2
+subckt cell (a b)
+G1 (0 b a 0) vccs gm=1m
+C1 (b 0) capacitor c=1n
+ends cell
+R1 (out 0) resistor r=1k
+tr tran step=1n stop=40n",
+        "X@ (in out) cell",
+        &["x@.g1", "x@.c1"],
+        &["--analysis", "tran"],
+    );
+}
+
+#[test]
+fn inline_diode_sensitivities_match_parallel_junctions() {
+    let src = "* inline junction
+V1 in 0 1
+R1 in out 1k
+.options gmin=0 reltol=1e-10 vntol=1e-12 abstol=1e-16
+.tran 1n 10n";
+    for card in ["D@ out 0 1p 26m", "D@ out 0 is=1p vt=26m"] {
+        for args in [&[][..], &["--analysis", "tran"]] {
+            check_four_copies(src, card, &["d@.is", "d@.vt"], args);
+        }
     }
 }
 

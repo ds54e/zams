@@ -5952,13 +5952,13 @@ Vprobe p n 0
         let failure = dc();
         let err = String::from_utf8_lossy(&failure.stderr);
         let expected = if descriptor == "bsim4_ecl" {
-            // The built-in evaluator rejects the string-valued version.
-            "unsupported built-in BSIM4 card, load bsim4_ecl.osdi"
+            // The native fallback validates the version before routing parameters.
+            "unsupported BSIM4 version=1.2.3, expected 4.0 through 4.8.x".to_owned()
         } else {
-            "requires loaded OSDI descriptor"
+            format!("requires loaded OSDI descriptor {descriptor}")
         };
         assert!(
-            !failure.status.success() && err.contains(expected) && err.contains(descriptor),
+            !failure.status.success() && err.contains(&expected),
             "{err}"
         );
     }
@@ -6422,6 +6422,34 @@ fn capacitor_model_applies_scaled_dimensions_and_preserves_zero_capacitance() {
             .parse()
             .unwrap();
         close(im, -std::f64::consts::TAU * cap, 1e-10);
+    }
+}
+
+#[test]
+fn capacitor_temperature_defaults_follow_model_and_instance_scopes() {
+    let src = "* nominal temperatures
+.temp 77
+.model plate c(cj=.1 tc1=.01)
+.model fixed c(cap=100f tc1=.01)
+.subckt cell a b
+.options tnom=77
+C1 a 0 plate l=1µ w=1μ
+C2 b 0 fixed
+.ends
+X1 a b cell
+Va a 0 AC 1
+Vb b 0 AC 1
+.ac lin 1 1 1";
+    let explicit = src
+        .replace("cj=.1", "cj=.1 tnom=27")
+        .replace("cap=100f", "cap=100f tnom=27");
+    let ac = |deck: &Deck, threads: &str| {
+        output(deck.run("ac", &["--probe", "i(va),i(vb)", "--threads", threads]))
+    };
+    let expected = ac(&Deck::new(&explicit), "1");
+    let deck = Deck::new(src);
+    for threads in ["1", "4", "8"] {
+        assert_eq!(ac(&deck, threads), expected);
     }
 }
 
@@ -7570,6 +7598,67 @@ fn duplicate_elements_fail_before_native_or_separate_stamping() {
     let run = direct.run("sim", &["--probe", "v(n)"]);
     assert!(!run.status.success() && run.stdout.is_empty());
     assert!(String::from_utf8_lossy(&run.stderr).contains("duplicate element r1"));
+}
+
+#[test]
+fn op_spice_front_end_accepts_the_solver_option_vocabulary() {
+    let circuit = "* SPICE options
+V1 in 0 1
+R1 in 0 1k";
+    let advisory = "klu parser warn acct noacct list node opts nopage sparse
++ ITL2=50 itl3=4 itl4=10 itl5=5000 itl6=10 numdgt=6 pivtol=1e-13 pivrel=1e-3
++ gminsteps=10 srcsteps=10 interp nomod noinit noopiter maxwarns=5";
+    let configured = "wnflag=1 res2dw=0 post=2 accurate probe ingold=1 plotwinsize=0 maxord=2
++ savecurrents=on temp=27 tnom=25 scale=1 reltol=1e-4 epsmin=1e-28 inilim=0
++ abstol=1p vntol=1u gmin=1p rshunt=1e12 cshunt=0 defw=1u itl1=100 method=trap
++ errpreset=moderate trtol=7 chgtol=1e-14 switch=branch trannoise_fmax=1meg
++ trannoise_seed=1 trannoise_scale=1 trannoise_flicker=0 trannoise_ticer=off
++ parhier=local savecurrent v_bypass=1e-6";
+    for src in [
+        circuit.to_owned(),
+        format!("{circuit}\n.options {configured}"),
+    ] {
+        let expected = output(Deck::new(&src).run("op", &[]));
+        let deck = Deck::new(&format!("{src}\n.options {advisory}"));
+        for threads in ["1", "4", "8"] {
+            assert_eq!(output(deck.run("op", &["--threads", threads])), expected);
+        }
+    }
+    let failure = Deck::new(&format!("{circuit}\n.options maxwarns=5 rseries=10")).run("op", &[]);
+    assert_eq!(failure.status.code(), Some(3));
+    assert!(failure.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&failure.stderr)
+        .contains("test.sp:4: unknown .options name rseries"));
+}
+
+#[test]
+fn op_accepts_micro_suffixes_in_values_and_preserves_net_names() {
+    for text in [
+        "* literal\nI1 0 out1µ 10µ\nR1 out1µ 0 1k\nC1 out1µ 0 4.7μF",
+        "* specialized\n.param drive={2.5µm*4}\nI1 0 out1µ {drive} m=1\nR1 out1µ 0 1k",
+        "simulator lang=spectre\nparameters drive=2.5µm\nI1 (0 out) isource dc=drive*4 m=1\nR1 (out 0) resistor r=1k\nC1 (out 0) capacitor c=4.7μF",
+    ] {
+        let ascii = text.replace("10µ", "10u").replace("2.5µm", "2.5u").replace("4.7μF", "4.7u");
+        let expected = output(Deck::new(&ascii).run("op", &[]));
+        if text.contains("out1µ") {
+            assert!(expected.contains("v(out1µ)"), "{expected}");
+        }
+        let deck = Deck::new(text);
+        for threads in ["1", "4", "8"] {
+            assert_eq!(output(deck.run("op", &["--threads", threads])), expected);
+        }
+    }
+    for bad in ["10Ω", "10µΩ", "10kμ", "1µk", "1μk"] {
+        let deck = Deck::new(&format!("* invalid\nI1 0 out {bad}\nR1 out 0 1k"));
+        let failure = deck.run("op", &[]);
+        assert_eq!(failure.status.code(), Some(3));
+        assert!(failure.stdout.is_empty());
+        let error = String::from_utf8_lossy(&failure.stderr);
+        assert!(
+            error.contains("test.sp:2:") && error.contains("numeric suffix"),
+            "{error}"
+        );
+    }
 }
 
 #[test]

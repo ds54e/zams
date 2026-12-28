@@ -665,9 +665,13 @@ R1 out 0 1k
 #[test]
 fn issue_819_bad_values_are_deck_errors() {
     let b = Bench::new();
-    for v in ["1k*", "1k)", "zz", "1@", "1 2 3", "1µ", "1k 5%"] {
+    for v in ["1k*", "1k)", "zz", "1@", "1 2 3", "1Ω", "1k 5%"] {
         b.write("v.sp", &format!("t\nV1 a 0 1\nR1 a 0 {v}\n.op\n.end\n"));
         b.run(&["v.sp"], 3);
+    }
+    for v in ["1µ", "1μ"] {
+        b.write("v.sp", &format!("t\nV1 a 0 1\nR1 a 0 {v}\n.op\n.end\n"));
+        b.run(&["v.sp"], 0);
     }
     fs::write(
         b.0.join("latin.sp"),

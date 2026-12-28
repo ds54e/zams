@@ -2,12 +2,85 @@
 use super::{error, BTreeMap, Result};
 use crate::expr as core;
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
 };
 
 type Values = BTreeMap<String, f64>;
+
+impl super::SpiceTemplate {
+    /// Map numeric micro scales to ASCII u. Preserve physical units for
+    /// the caller's dialect or measurement parser to check further.
+    pub fn normalize_micro_suffixes(text: &str) -> Result<Cow<'_, str>> {
+        micro_suffixes(text, true)
+    }
+}
+
+// The solver's SPICE parser takes a scale alone. Preserve the decimal
+// spelling for raw stamp rounding and skip names, probes and quoted paths.
+pub(super) fn micro_suffixes(text: &str, keep_units: bool) -> Result<Cow<'_, str>> {
+    if text.is_ascii() {
+        return Ok(Cow::Borrowed(text));
+    }
+    let mut rest = text;
+    let mut out = String::new();
+    let mut start = 0;
+    while let Some(c) = rest.chars().next() {
+        if c.is_ascii_digit()
+            || (c == '.' && rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+        {
+            let (literal, tail) = rest.split_at(core::numeric_token_len(rest));
+            rest = tail;
+            if !tail.starts_with(|c: char| !c.is_ascii() && !c.is_whitespace()) {
+                continue;
+            }
+            let invalid = || {
+                let suffix = tail
+                    .split(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
+                    .next()
+                    .unwrap();
+                error(format!(
+                    "unsupported non-ASCII numeric suffix in {literal}{suffix}"
+                ))
+            };
+            let Some(unit) = tail.strip_prefix(['µ', 'μ']) else {
+                return Err(invalid());
+            };
+            if core::scale(literal).is_none_or(|(n, _, _)| n != literal) {
+                return Err(invalid());
+            }
+            let after = unit.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+            let letters = unit[..unit.len() - after.len()].to_ascii_lowercase();
+            // In addition to SPICE units, accept farads and metres (µF, µm).
+            if !(matches!(letters.as_str(), "" | "f" | "m")
+                || core::UNITS.contains(&letters.as_str()))
+                || after.starts_with(|c: char| !c.is_ascii() && !c.is_whitespace())
+            {
+                return Err(invalid());
+            }
+            out.push_str(&text[start..text.len() - tail.len()]);
+            out.push('u');
+            start = text.len() - if keep_units { unit.len() } else { after.len() };
+            rest = after;
+        } else if c.is_alphabetic() || c == '_' {
+            // The core lexer recognizes ASCII identifiers and probe calls.
+            // Preserve any Unicode name too, including digits within it.
+            rest = rest[core::identifier_or_probe_len(rest)..]
+                .trim_start_matches(|c: char| c.is_alphanumeric() || c == '_');
+        } else if c == '"' {
+            rest = rest[1..].split_once('"').map_or("", |(_, tail)| tail);
+        } else {
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    if start == 0 {
+        return Ok(Cow::Borrowed(text));
+    }
+    out.push_str(&text[start..]);
+    Ok(Cow::Owned(out))
+}
 
 // Headers are collected from the assignment list in card order. Keep that
 // order separate from the sorted map used for deterministic dependency walks.
@@ -413,8 +486,9 @@ fn evaluate_partial(
             return finite(value).map(Some);
         }
     }
+    let normalized = micro_suffixes(s, false)?;
     let mut parser = Parser {
-        rest: s,
+        rest: &normalized,
         lookup,
         tainted,
         active: true,

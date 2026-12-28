@@ -14,13 +14,23 @@ pub(super) struct Line {
 }
 
 impl super::SpiceTemplate {
-    /// Decode name escapes after joining continuations and reading includes.
-    /// Restrict this to the positional fields, leaving strings and parameter
-    /// expressions to their own readers. Preserve literal dots in terminal
-    /// names until the hierarchy distinguishes ports from local paths.
+    /// Decode name escapes and numeric micro scales on a joined Spectre card.
+    /// Preserve literal dots in terminal names until the hierarchy distinguishes
+    /// ports from local paths.
     pub fn unescape_spectre_names(line: &mut String) -> bool {
+        // Both readers may lower source and analysis expressions before
+        // elaboration. Leave malformed values for their located diagnostics.
+        let mut changed = false;
+        if !line.is_ascii() {
+            if let Some((head, values)) = line.split_once('=') {
+                if let Ok(Cow::Owned(text)) = Self::normalize_micro_suffixes(values) {
+                    line.replace_range(head.len() + 1.., &text);
+                    changed = true;
+                }
+            }
+        }
         if !line.contains('\\') {
-            return false;
+            return changed;
         }
         let command = line.split_whitespace().next().unwrap_or_default();
         let save = command == "save";
@@ -50,7 +60,7 @@ impl super::SpiceTemplate {
             }
         }
         if start == 0 {
-            return false;
+            return changed;
         }
         out.push_str(&line[start..]);
         *line = out;

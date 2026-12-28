@@ -353,7 +353,7 @@ fn source_option<'a>(
     let split = match (key, kind) {
         ("M", b'b') => true,
         ("M", b'g') => !left.is_empty(),
-        ("M", b'f') => poly::arguments(left).is_none() && !positional(left).1.is_empty(),
+        ("M", b'f' | b'h') => poly::arguments(left).is_none() && !positional(left).1.is_empty(),
         _ => {
             let rhs = eg_value(left);
             rhs == Some("")
@@ -641,7 +641,7 @@ impl Extra {
             (None, tail)
         };
         let (law, multiplier) =
-            if matches!(kind, b'b' | b'f') || (kind == b'g' && eg_value(tail).is_some()) {
+            if matches!(kind, b'b' | b'f' | b'h') || (kind == b'g' && eg_value(tail).is_some()) {
                 source_option(name, kind, tail, "M")?
             } else {
                 (tail.into(), None)
@@ -657,7 +657,12 @@ impl Extra {
             }
             Ok(m)
         };
-        let m = multiplier.map(multiplier_value).transpose()?;
+        // Local H copies impose the same voltage. Validate their count, but
+        // only apply_multiplicity adjusts H for a shared probe branch.
+        let m = multiplier
+            .map(multiplier_value)
+            .transpose()?
+            .filter(|_| kind != b'h');
         let tail = law.trim();
         if matches!(kind, b'f' | b'h') {
             if let Some(args) = poly::arguments(tail) {

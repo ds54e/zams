@@ -158,6 +158,13 @@ pub(super) fn diode_text(
     geometry: &mut super::passive::Models,
 ) -> Result<String> {
     let (mut pos, mut params) = device_header(args)?;
+    if pos.len() == 2 {
+        // Drop shadowed inline multipliers before evaluating expressions or
+        // sending a reference card to another simulator.
+        if let Some(last) = params.extract_if(.., |(key, _)| key == "m").last() {
+            params.push(last);
+        }
+    }
     let scope = frames.last().unwrap().scope;
     let env = &scope.env;
     let mut off = false;

@@ -371,7 +371,8 @@ fn expression(s: &str) -> Result<String> {
 }
 
 fn normalize(s: &str, out: &mut String) -> Result<()> {
-    let mut rest = s;
+    let normalized = SpiceTemplate::normalize_micro_suffixes(s)?;
+    let mut rest = normalized.as_ref();
     while !rest.is_empty() {
         let b = rest.as_bytes()[0];
         if b.is_ascii_alphabetic() || b == b'_' {
@@ -738,10 +739,31 @@ fn lower<'a>(
         }
         [_, "options", rest @ ..] => {
             let mut p = Params::read(rest)?;
-            // These control Spectre's report formatting and warning count.
-            // Consume them here so they never become SPICE solver settings.
-            for key in ["digits", "cols", "maxwarns"] {
+            // ADE report and output controls have no effect on the circuit.
+            for key in [
+                "digits",
+                "cols",
+                "maxwarns",
+                "maxnotes",
+                "psfversion",
+                "sensfile",
+                "checklimitdest",
+            ] {
                 p.0.remove(key);
+            }
+            // The CLI validates these before lowering. Direct solver users
+            // can also read the original options statement.
+            for key in ["rforce", "pivrel"] {
+                if let Some(v) = p.0.remove(key) {
+                    if !super::number(&expression(&v)?).is_ok_and(|x| x.is_finite() && x > 0.) {
+                        return Err(error(format!("{key} must be finite and positive")));
+                    }
+                }
+            }
+            if let Some(v) = p.0.remove("scalem") {
+                if super::number(&expression(&v)?).ok() != Some(1.) {
+                    return Err(error(format!("only scalem=1 is supported, got scalem={v}")));
+                }
             }
             let mut opts = Vec::new();
             for (spectre, spice) in [
@@ -908,7 +930,7 @@ fn lower<'a>(
                         };
                         let gain = p.take(coefficient)?;
                         let mut args = format!("{pins}{probe} {{{gain}}}");
-                        if matches!(kind, b'g' | b'f') && p.0.contains_key("m") {
+                        if matches!(kind, b'g' | b'f' | b'h') && p.0.contains_key("m") {
                             write!(args, " m={{{}}}", p.take("m")?).unwrap();
                         }
                         p.finish()?;
@@ -933,6 +955,9 @@ fn lower<'a>(
                 return Err(error(format!("{master} requires two terminals")));
             }
             let mut args = args;
+            if kind == b'c' && p.0.contains_key("ic") {
+                write!(args, " ic={{{}}}", p.take("ic")?).unwrap();
+            }
             if kind == b'r' {
                 for key in ["temp", "dtemp", "tc1", "tc2", "tnom"] {
                     if p.0.contains_key(key) {
@@ -965,15 +990,24 @@ mod tests {
     #[test]
     fn spectre_report_options_leave_solver_settings_intact() -> Result<()> {
         let text = "simulator lang=spectre\n\
-            simOpts options digits=8 cols=80 maxwarns=5 reltol=1e-4 vabstol=1u iabstol=1p\n\
+            simOpts options digits=8 cols=80 maxwarns=5 reltol=1e-4 vabstol=1µ iabstol=1p \
+                maxnotes=5 rforce=1 pivrel=1e-3 psfversion=\"1.1.0\" sensfile=\"../psf/sens.output\" \
+                checklimitdest=psf scalem=1\n\
             V1 (out 0) vsource dc=1\nR1 (out 0) resistor r=1k";
         crate::parse_netlist(text)?;
         let deck = parse_spice_str(text, None)?;
         for (key, value) in [("reltol", 1e-4), ("vntol", 1e-6), ("abstol", 1e-12)] {
             assert_eq!(deck.option(key, 0.)?, value);
         }
-        for key in ["digits", "cols", "maxwarns"] {
-            assert!(!deck.options.contains_key(key));
+        assert_eq!(deck.options.len(), 3);
+        for bad in ["scalem=0.1", "scalem=0", "scalem=2", "rseries=10"] {
+            let err = parse_spice_str(&text.replace("scalem=1", bad), None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("<input>:2:") && err.contains(bad.split('=').next().unwrap()),
+                "{err}"
+            );
         }
         Ok(())
     }
@@ -1069,7 +1103,7 @@ Vref c 0 0",
 subckt cell (p) copies=2
 res (p 0) resistor r=1M m=copies
 cap (p 0) capacitor c=1p m=copies
-coil (p 0) inductor l=4u m=copies
+coil (p 0) inductor l=4μH m=copies
 stim (0 p) isource dc=2m m=copies
 ends
 dut (out) cell m=2",
@@ -1077,6 +1111,7 @@ dut (out) cell m=2",
         )?;
         for (element, expected) in deck.elements().iter().zip([250000., 4e-12, 1e-6, 8e-3]) {
             assert_eq!(element.args[0].parse::<f64>().unwrap(), expected);
+            assert_eq!(element.multiplier, 4.);
         }
         Ok(())
     }

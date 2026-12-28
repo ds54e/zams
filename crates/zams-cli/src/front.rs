@@ -312,6 +312,11 @@ pub(super) fn rebuild_dc_axes(
 }
 
 impl Cards {
+    // Transient sensitivity selects the tran analysis.
+    fn requests_sensitivity(&self) -> bool {
+        self.analysis.as_deref() == Some("sens") || self.invocation.command == Some("sens")
+    }
+
     // Generated deck-wide directives belong to the base inherited by every
     // case. Keep their order, including outer before inner sweep axes.
     pub(crate) fn insert_base(&mut self, line: SpiceLine) {
@@ -2381,7 +2386,7 @@ fn checked_deck(mut deck: SpiceDeck, needs_flat: bool, cards: &Cards) -> Result<
 
 use crate::cards::vocabulary::{spice, Disposition, Scope as VocabularyScope};
 pub(super) fn solver_option(name: &str) -> bool {
-    spice(name, VocabularyScope::Option) == Some(Disposition::Configure)
+    SpiceTemplate::spice_solver_option(name)
 }
 
 fn warn_unknown_option(cards: &Cards, name: &str, origin: Option<&SourceLine>) {
@@ -2451,7 +2456,7 @@ fn resolve_options(deck: &mut SpiceDeck, cards: &Cards) -> Result<()> {
             "method" if !matches!(lowercase(value).as_ref(), "trap" | "gear" | "bdf" | "be" | "trbdf2") => {
                 format!("unsupported transient method {value}")
             }
-            _ if solver_option(name) => continue,
+            _ if solver_option(name) || SpiceTemplate::spice_advisory_option(name) => continue,
             "rseries" => "unknown .options name rseries. Place an explicit resistor in series with each inductor".into(),
             _ if name.starts_with("trannoise_") => {
                 format!("unsupported transient noise option {name}")
@@ -2604,7 +2609,10 @@ pub(super) fn check_option_names(line: &SpiceLine) -> Result<()> {
     let fields = comma_fields(split(&line.text).1)?;
     let mut unknown = Vec::new();
     visit_options(line.source.as_ref(), &fields, |key, _, _| {
-        if spice(&key, VocabularyScope::Option).is_none() {
+        if !solver_option(&key)
+            && !SpiceTemplate::spice_advisory_option(&key)
+            && spice(&key, VocabularyScope::Option) != Some(Disposition::BareFlag)
+        {
             unknown.push(key);
         }
         Ok(())
@@ -2639,7 +2647,7 @@ fn compatibility_cards(lines: &mut Vec<SpiceLine>, cards: &Cards) -> Result<Opti
                             );
                             warn_option_once(cards, warning);
                         }
-                    } else if spice(&key, VocabularyScope::Option) == Some(Disposition::Advisory) {
+                    } else if SpiceTemplate::spice_advisory_option(&key) {
                         warnings.insert(key, line.source.clone());
                     } else {
                         return Err(unknown_option(line, &key));
@@ -3139,10 +3147,8 @@ impl<'a> Template<'a> {
         specialize |=
             multiplied_call && (body_m || (nested_current && !solver_scales_current_bias()));
         // Bind passive card values before native flattening merges parallel
-        // copies. Transient sensitivity selects the tran analysis.
-        solver_only |= multiplied_call
-            && (cards.analysis.as_deref() == Some("sens")
-                || cards.invocation.command == Some("sens"));
+        // copies.
+        solver_only |= multiplied_call && cards.requests_sensitivity();
         // The static walk follows the original masters. For swapped decks
         // the expander checks missing calls, cycles and depth on the selected body.
         if swaps.is_none() && deferred_views.is_none() {
@@ -4621,6 +4627,23 @@ impl<'a> Template<'a> {
             }
         };
         resolve_options(&mut deck, self.cards)?;
+        if self.cards.requests_sensitivity() {
+            // Native hierarchy expansion folds M into the stamp. The SPICE
+            // expander may already have saved the original card and its
+            // temperature factor, which take precedence over this inversion.
+            for element in deck.elements().iter().filter(|e| e.multiplier != 1.) {
+                let m = element.multiplier;
+                let axis = match (element.kind, element.args.as_slice()) {
+                    ('c', [v, ..]) | ('g', [v]) | ('f', [_, v]) => (crate::expr::scalar(v)? / m, m),
+                    ('l', [v, ..]) | ('h', [_, v]) => (crate::expr::scalar(v)? * m, m.recip()),
+                    _ => continue,
+                };
+                data.rf
+                    .sensitivity_nominals
+                    .entry(element.name.clone())
+                    .or_insert(axis);
+            }
+        }
         deck.series_branch_mode = match self.cards.analysis.as_deref() {
             Some("ac" | "acmatch" | "tf" | "xf" | "pz" | "noise") => SeriesBranchMode::SmallSignal,
             Some("sens") if deck.sens.as_ref().is_some_and(|s| s.sweep.is_some()) => {
@@ -4766,7 +4789,7 @@ pub(super) fn normalize_spice_units(line: &mut SpiceLine) -> Result<()> {
     let text = line.text.strip_prefix('.').unwrap_or(&line.text);
     if !text.as_bytes().windows(2).any(|w| {
         (w[0].is_ascii_digit() || w[0] == b'.')
-            && w[1].is_ascii_alphabetic()
+            && (w[1].is_ascii_alphabetic() || !w[1].is_ascii())
             && !matches!(w[1], b'e' | b'E')
     }) {
         return Ok(());
@@ -4787,10 +4810,12 @@ pub(super) fn normalize_spice_units(line: &mut SpiceLine) -> Result<()> {
     };
     if !values.is_empty() {
         let start = line.text.trim_end().len() - values.len();
+        let literals =
+            SpiceTemplate::normalize_micro_suffixes(values).map_err(|e| located(line, e))?;
         let normalized = if bindings {
-            crate::expr::decimal_bindings(values)
+            crate::expr::decimal_bindings(&literals)
         } else {
-            crate::expr::normalize_literals(values, true)
+            crate::expr::normalize_literals(&literals, true)
         }
         .map_err(|e| located(line, e))?;
         if normalized != values {
@@ -12269,11 +12294,11 @@ impl<'a> Expansion<'a> {
                         |s| scope.value(s, key),
                         |index, s| scope.value(s, key.indexed(index as u64)),
                         |nominal, local| {
-                            // F senses the sum of branch currents, so its
-                            // inherited input and output factors cancel.
+                            // F sums outputs as well as probe currents. H
+                            // shares a voltage and only divides the probe.
                             let scale = match c.as_bytes()[0] {
                                 b'g' => local * scope.multiplier,
-                                b'h' => local / scope.multiplier,
+                                b'h' => scope.multiplier.recip(),
                                 _ => local,
                             };
                             if scale != 1. {

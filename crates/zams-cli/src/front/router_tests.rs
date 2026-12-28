@@ -1291,6 +1291,38 @@ fn maxord_diagnostics_report_the_final_value_in_option_order() {
 }
 
 #[test]
+fn measurement_micro_suffixes_keep_the_same_unit_checks_as_ascii() -> Result<()> {
+    let value = |s: &str| measurement_value(s, &Env::new(), None, crate::expr::measurement_scalar);
+    for scale in ["u", "µ", "μ"] {
+        assert_eq!(value(&format!("1{scale}s"))?, 1e-6);
+        assert_eq!(value(&format!("2*4.7{scale}F"))?, 2. * 4.7e-6);
+        for unit in ["m", "junk"] {
+            assert!(value(&format!("1{scale}{unit}")).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn op_compatibility_and_elaboration_agree_on_advisory_options() -> Result<()> {
+    let input = cards(".OPTIONS ITL2=50 itl3=4 itl5=5000 itl6=10 pivrel=1e-3 srcsteps=10 nomod noinit noopiter maxwarns=5 reltol=1m");
+    let line = &input.lines[0];
+    check_option_names(line)?;
+    for prefix in ["", ".if 0\n.options rseries=10\n.endif\n"] {
+        let deck = elaborate(&format!("{prefix}{}\nR1 a 0 1k", line.text))?;
+        assert_eq!(deck.options.len(), 1);
+        assert_eq!(crate::expr::scalar(&deck.options["reltol"])?, 0.001);
+    }
+    let bad = cards(".options ITL2=50 rseries=10");
+    let error = check_option_names(&bad.lines[0]).unwrap_err().to_string();
+    assert!(
+        error.contains("rseries") && !error.contains("itl2"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
 fn option_warnings_list_each_active_unknown_name_once_in_name_order() {
     let options = ".OpTiOn Klu wARn=1 reLToL=1m
 .OPTIONS WARN, kLU=2, ReLtOl=2m";
@@ -2119,6 +2151,43 @@ X1 in out divider",
     assert_eq!(args[2].parse::<f64>()?, 1000.);
     assert_eq!(params["tc1"].parse::<f64>()?, 0.04);
     assert_eq!(params["dtemp"].parse::<f64>()?, -50.);
+    Ok(())
+}
+
+#[test]
+fn reference_cards_apply_local_and_inherited_copies_once() -> Result<()> {
+    let input = cards(
+        ".subckt cell a
+D1 a 0 m={missing} is=1p vt=26m m=3
+C1 a 0 1n m=4
+L1 b 0 1u m=4
+G1 0 a b 0 1m m=4
+Vprobe ctrl 0 0
+F1 0 a Vprobe 2 m=4
+H1 h 0 Vprobe 200 m=4
+.ends
+X1 out cell m=4",
+    );
+    let template = Template::new(&input, 0)?;
+    let lines = template.reference_lines(0, &input, &mut BTreeSet::new())?;
+    let deck = parse_spice_lines(lines.into_owned())?;
+    let element = |key: &str| deck.elements().iter().find(|e| e.name == key).unwrap();
+    let diode = element("x1.d1");
+    assert_eq!(diode.multiplier, 12.);
+    assert_eq!(crate::expr::scalar(&diode.args[0])?, 1e-12);
+    for (name, value) in [
+        ("x1.c1", 16e-9),
+        ("x1.l1", 1e-6 / 16.),
+        ("x1.g1", 0.016),
+        ("x1.f1", 8.),
+        ("x1.h1", 50.),
+    ] {
+        assert_eq!(
+            crate::expr::scalar(element(name).args.last().unwrap())?,
+            value,
+            "{name}"
+        );
+    }
     Ok(())
 }
 

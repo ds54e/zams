@@ -55,6 +55,63 @@ fn native_fixture(name: &str, deck: &str) -> Bench {
     b
 }
 
+#[test]
+fn osdi_op_composes_local_and_inherited_copies() {
+    let b = Bench::new();
+    // This descriptor exposes only $mfactor and stamps 2 S per copy.
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_noii.c");
+    native::compile(&source, &b.0.join("copies.osdi"), &["-DTHERMAL_NOII"]);
+    let current = |devices: &str| {
+        b.deck(&format!(".model dut PSP103_mock\nVd d 0 1\n{devices}"));
+        let run = |threads| {
+            b.ok(&[
+                "dc",
+                "case.sp",
+                "--osdi",
+                "copies.osdi",
+                "--probe",
+                "i(Vd)",
+                "--threads",
+                threads,
+            ])
+        };
+        let one = run("1");
+        assert_eq!(one, run("4"));
+        assert_eq!(one, run("8"));
+        one
+    };
+    let parallel = |n| {
+        current(
+            &(1..=n)
+                .map(|i| format!("M{i} d 0 dut"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    };
+    let six = parallel(6);
+    assert_eq!(six, "i(vd)\n-12\n");
+    let cell = |local: &str, calls: &str| {
+        current(&format!(
+            ".subckt cell p\nM1 p 0 dut {local}\n.ends\n{calls}"
+        ))
+    };
+    for local in [
+        "M=2",
+        "$mfactor=2",
+        "$mfactor=1 M=2",
+        "M=1 $mfactor=2",
+        "(M=1 M=2)",
+    ] {
+        assert_eq!(cell(local, "X1 d cell m=3"), six, "{local}");
+    }
+    assert_eq!(cell("M=1", "X1 d cell m=3"), parallel(3));
+    assert_eq!(
+        cell("M=1", ".subckt pair a\nX2 a cell m=2\n.ends\nX1 d pair m=3"),
+        six
+    );
+}
+
 fn table(b: &Bench, args: &[&str]) -> json::Json {
     let run = |threads| {
         let mut flags = vec!["sens", "case.sp", "--format", "json", "--threads", threads];
@@ -273,11 +330,14 @@ fn native_stage(file: &str, model: &str, field: &str, value: f64) {
     };
     eprintln!("testing {}", library.display());
     let b = Bench::new();
+    // As in the mock stage, drive the gate through a resistor. Directly
+    // ramping a charged gate needs a startup projection outside the adjoint.
     b.deck(&format!(
         ".options method=trbdf2 reltol=1e-9 abstol=1e-15 vntol=1e-13
 .param width=2u length=0.5u vt={value}
 Vdd dd 0 1.5
-Vin g 0 pwl(0 0.65 1n 0.83)
+Vin in 0 pwl(0 0.65 1n 0.83)
+Rg in g 160
 Rd dd out 3k
 Cd out 0 100f
 N1 out g 0 0 nch w={{width}} l={{length}}

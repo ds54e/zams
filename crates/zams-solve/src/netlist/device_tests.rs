@@ -17,7 +17,7 @@ fn both_readers_accept_front_end_and_compatibility_options() -> Result<()> {
         trannoise_seed=1 trannoise_scale=1 trannoise_flicker=0 trannoise_ticer=off \
         parhier=local savecurrent klu parser warn acct noacct list node opts nopage \
         sparse itl4=10 numdgt=6 pivtol=1e-13 gminsteps=10 interp v_bypass=1e-6 \
-        itl2=50 itl3=4 itl5=5000 itl6=10 pivrel=1e-3 srcsteps=10 nomod noinit noopiter";
+        itl2=50 itl3=4 itl5=5000 itl6=10 pivrel=1e-3 srcsteps=10 nomod noinit noopiter maxwarns=5";
     let text = format!("* options\n.options {options}\nV1 in 0 1\nR1 in 0 1k");
     parse_netlist(&text)?;
     let deck = crate::parse_spice_str(&format!("{text}\n.tran 1n 2n"), None)?;
@@ -66,6 +66,91 @@ fn divider_voltage(mut c: Circuit, workers: usize) -> Result<f64> {
     c.set_osdi_workers(workers);
     let bias = c.operating_point(None, None, &Backend::Auto)?;
     Ok(bias[c.node("out").unwrap().0])
+}
+
+#[test]
+fn micro_suffixes_are_numeric_only_in_both_readers() -> Result<()> {
+    for (literal, ascii) in [
+        ("10µ", "10u"),
+        ("2.5µm", "2.5u"),
+        ("4.7μF", "4.7u"),
+        ("1e2μ", "1e2u"),
+    ] {
+        let circuit = |value| format!("* micro\nI1 0 out {value}\nR1 out 0 1");
+        let expected = divider_voltage(parse_netlist(&circuit(ascii))?, 1)?;
+        let text = circuit(literal);
+        let deck = crate::parse_spice_str(&text, None)?;
+        for c in [parse_netlist(&text)?, deck.builtin_builder()?.build()?] {
+            assert_eq!(
+                divider_voltage(c, 1)?.to_bits(),
+                expected.to_bits(),
+                "{literal}"
+            );
+        }
+    }
+    let deck = crate::parse_spice_str("* names\nR1µ net1μ 10µ 1k\nC1 10µ 0 4.7μF", None)?;
+    assert_eq!(deck.elements()[0].name, "r1µ");
+    assert_eq!(deck.elements()[0].nodes, ["net1μ", "10µ"]);
+    assert_eq!(
+        super::SpiceTemplate::normalize_micro_suffixes("α1µ + n.μ + v(10µ) + 4.7μF")?,
+        "α1µ + n.μ + v(10µ) + 4.7uF"
+    );
+    for literal in ["1Ω", "1kΩ", "1µΩ", "1μµ", "1uμ", "1µk", "1μk"] {
+        let text = format!("* bad suffix\nI1 0 out {literal}\nR1 out 0 1");
+        for (error, line) in [
+            (
+                crate::parse_spice_str(&text, None).unwrap_err(),
+                "<input>:2",
+            ),
+            (parse_netlist(&text).err().unwrap(), "line 2"),
+        ] {
+            let message = error.to_string();
+            assert!(
+                message.contains(line) && message.contains("numeric suffix"),
+                "{message}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn inline_diode_uses_only_the_last_local_multiplier() -> Result<()> {
+    for (card, copies) in [
+        ("D1 a 0 m=2 is=1p vt=26m m=3", 3.),
+        ("D1 a 0 M={missing} is=1p m=3 vt=26m", 3.),
+        (
+            ".subckt cell a\nD1 a 0 m=2 is=1p vt=26m m=3\n.ends\nX1 a cell m=4",
+            12.,
+        ),
+    ] {
+        let deck = crate::parse_spice_str(&format!("* diode\n{card}"), None)?;
+        let diode = &deck.elements()[0];
+        assert_eq!(diode.args, ["1p", "26m"]);
+        assert_eq!(diode.multiplier, copies);
+        let current = |c: Circuit| -> Result<f64> {
+            let a = c.node("a").unwrap().0;
+            let mut x = c.initial();
+            x[a] = 0.45;
+            Ok(c.dc_residual(0., &x)?[a])
+        };
+        let expected = current(parse_netlist(&format!("D1 a 0 1p 26m m={copies}"))?)?;
+        assert_eq!(current(deck.builtin_builder()?.build()?)?, expected);
+        assert_eq!(current(parse_netlist(card)?)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn positional_diode_requires_both_is_and_vt() {
+    for card in ["D1 a 0 1p", "D1 a 0 1p m=4"] {
+        let err = crate::parse_spice_str(&format!("* diode\n{card}"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown model 1p"), "{err}");
+        let err = parse_netlist(card).err().unwrap().to_string();
+        assert!(err.contains("expected diode model or IS VT"), "{err}");
+    }
 }
 
 #[test]
@@ -155,15 +240,17 @@ fn scalar_capacitors_use_local_tnom_unless_overridden() -> Result<()> {
 #[test]
 fn semiconductor_capacitors_use_local_tnom_unless_overridden() -> Result<()> {
     let text = ".model cm c cap=1p tc1=.005\n.model fixed c cap=1p tc1=.005 tnom=30\n\
+        .model plate c cj=1 tc1=.005\n\
         .subckt cell p\n.model local c cap=1p tc1=.005\n\
         C1 p 0 cm\nC2 p 0 fixed\nC3 p 0 fixed tnom=40\nC4 p 0 local\n\
-        .options tnom=60\n.ends\nX1 out cell\nC5 out 0 cm\n.options temp=27 tnom=25";
+        C5 p 0 plate l=1u w=1u\nC6 p 0 plate l=1u w=1u tnom=40\n\
+        .options tnom=60\n.ends\nX1 out cell\nC7 out 0 cm\n.options temp=27 tnom=25";
     let template = crate::SpiceTemplate::from_stream(text.lines().map(|s| (s, None)))?;
     for deck in [template.point(0)?, template.point_flat(0)?] {
         let c = deck.builtin_builder()?.build()?;
         let caps = c.history_capacitors();
-        assert_eq!(caps.len(), 5);
-        for (cap, tnom) in caps.iter().zip([25., 30., 40., 60., 25.]) {
+        assert_eq!(caps.len(), 7);
+        for (cap, tnom) in caps.iter().zip([25., 30., 40., 60., 25., 40., 25.]) {
             assert_eq!(cap.2, 1e-12 * (1. + 0.005 * (27. - tnom)));
         }
     }
@@ -560,6 +647,22 @@ fn current_switch_inherits_parallel_contacts_and_sense_current() -> Result<()> {
     let out = c.node("out").unwrap();
     let sim = start(c, false)?;
     assert!((sim.voltage(out) - 2.).abs() < 1e-12);
+    Ok(())
+}
+
+#[test]
+fn scalar_capacitor_copies_share_the_initial_voltage() -> Result<()> {
+    let spectre = "simulator lang=spectre\nC1 (a 0) capacitor c=1n ic=0.25 m=4";
+    let deck = crate::parse_spice_str(spectre, None)?;
+    assert_eq!(deck.elements()[0].multiplier, 4.);
+    for c in [
+        deck.builtin_builder()?.build()?,
+        parse_netlist("C1 a 0 1n ic=.25 m=4")?,
+    ] {
+        let a = c.node("a").unwrap().0;
+        assert_eq!(c.linear_capacitance(a), Some(4e-9));
+        assert_eq!(c.initial_charge(&c.initial())?[a], 1e-9);
+    }
     Ok(())
 }
 

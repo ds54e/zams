@@ -84,7 +84,10 @@ fn terminal(src: &str, library: &Path) -> (f64, Vec<u64>) {
     let out = circuit.node("out").unwrap();
     let stop = deck.tran.unwrap().1;
     let mut cfg = deck.transient_config().unwrap();
+    // TSTEP is just the CLI print interval. Resolve the independent forward
+    // differences on the same fine uniform grid as the passive checks.
     cfg.adaptive = false;
+    cfg.max_step = stop / 1024.;
     cfg.initial_step = cfg.max_step;
     let mut sim = Simulator::new(circuit, cfg, vec![], true).unwrap();
     let mut mesh = vec![];

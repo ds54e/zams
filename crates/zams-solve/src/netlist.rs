@@ -29,7 +29,14 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 pub use crate::expr::scale_decimal;
-use crate::expr::{number, stamp_number};
+
+fn number(s: &str) -> Result<f64> {
+    crate::expr::number(&expr::micro_suffixes(s, false)?)
+}
+
+fn stamp_number(s: &str) -> Result<f64> {
+    crate::expr::stamp_number(&expr::micro_suffixes(s, false)?)
+}
 
 const SOURCE_KEYWORDS: &[&str] = &["dc", "pwl", "pulse", "sin", "exp", "sffm", "am"];
 
@@ -648,15 +655,18 @@ fn scalar_cap(
     temp: f64,
     tnom: f64,
     eval: impl Fn(&str) -> Result<f64>,
-) -> Result<f64> {
-    let v = instance_values(fields, &["c", "tc1", "tc2", "dtemp", "m", "tnom"])?;
+) -> Result<(f64, Option<f64>)> {
+    let v = instance_values(fields, &["c", "tc1", "tc2", "dtemp", "m", "tnom", "ic"])?;
     let nominal = match (pos, v.get("c")) {
         ([], Some(&c)) => c,
         ([c], None) => stamp_number(c).or_else(|_| eval(c))?,
         ([_, _, ..], None) => eval(&pos.join(" "))?,
         _ => return Err(error("expected one c value")),
     };
-    Ok(scalar_passive(&v, nominal, None, temp, tnom)?.0)
+    Ok((
+        scalar_passive(&v, nominal, None, temp, tnom)?.0,
+        v.get("ic").copied(),
+    ))
 }
 
 fn semiconductor_cap(
@@ -1110,26 +1120,92 @@ impl SpiceCounts {
     }
 }
 
-// The template reader also serves clients that consume output, noise and
-// compatibility options themselves. Check names before binding their values.
+impl SpiceTemplate {
+    /// Lowercase SPICE settings consumed by the solver or its front end.
+    pub fn spice_solver_option(name: &str) -> bool {
+        matches!(
+            name,
+            "temp"
+                | "tnom"
+                | "scale"
+                | "wnflag"
+                | "res2dw"
+                | "defw"
+                | "parhier"
+                | "switch"
+                | "reltol"
+                | "abstol"
+                | "vntol"
+                | "epsmin"
+                | "inilim"
+                | "gmin"
+                | "rshunt"
+                | "cshunt"
+                | "itl1"
+                | "method"
+                | "maxord"
+                | "errpreset"
+                | "trtol"
+                | "chgtol"
+                | "v_bypass"
+                | "accurate"
+                | "post"
+                | "probe"
+                | "ingold"
+                | "plotwinsize"
+                | "savecurrents"
+                | "trannoise_fmax"
+                | "trannoise_seed"
+                | "trannoise_scale"
+                | "trannoise_flicker"
+                | "trannoise_ticer"
+        )
+    }
+
+    /// Compatibility settings with no effect on a Zams solve. Front ends
+    /// can remove these without evaluating the right-hand side.
+    pub fn spice_advisory_option(name: &str) -> bool {
+        matches!(
+            name,
+            "klu"
+                | "parser"
+                | "warn"
+                | "acct"
+                | "noacct"
+                | "list"
+                | "node"
+                | "opts"
+                | "nopage"
+                | "sparse"
+                | "itl2"
+                | "itl3"
+                | "itl4"
+                | "itl5"
+                | "itl6"
+                | "numdgt"
+                | "pivtol"
+                | "pivrel"
+                | "gminsteps"
+                | "srcsteps"
+                | "interp"
+                | "nomod"
+                | "noinit"
+                | "noopiter"
+                | "maxwarns"
+        )
+    }
+}
+
 #[derive(Default)]
 struct UnknownOptions(BTreeMap<String, Option<SourceLine>>);
 
 impl UnknownOptions {
     fn record(&mut self, name: &str, origin: Option<&SourceLine>) {
-        match name {
-            "temp" | "tnom" | "scale" | "wnflag" | "res2dw" | "defw" | "parhier" | "switch"
-            | "reltol" | "abstol" | "vntol" | "epsmin" | "inilim" | "gmin" | "rshunt"
-            | "cshunt" | "itl1" | "method" | "maxord" | "errpreset" | "trtol" | "chgtol"
-            | "v_bypass" | "accurate" | "post" | "probe" | "ingold" | "plotwinsize"
-            | "savecurrent" | "savecurrents" | "trannoise_fmax" | "trannoise_seed"
-            | "trannoise_scale" | "trannoise_flicker" | "trannoise_ticer" | "klu" | "parser"
-            | "warn" | "acct" | "noacct" | "list" | "node" | "opts" | "nopage" | "sparse"
-            | "itl2" | "itl3" | "itl4" | "itl5" | "itl6" | "numdgt" | "pivtol" | "pivrel"
-            | "gminsteps" | "srcsteps" | "interp" | "nomod" | "noinit" | "noopiter" => {}
-            _ => {
-                self.0.insert(name.into(), origin.cloned());
-            }
+        if !SpiceTemplate::spice_solver_option(name)
+            && !SpiceTemplate::spice_advisory_option(name)
+            && name != "savecurrent"
+        {
+            self.0.insert(name.into(), origin.cloned());
         }
     }
 
@@ -1654,13 +1730,19 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                 ));
             }
         }
-        // A model name can also be a real terminal. Let the hierarchy
-        // reader check all connections only for this ambiguous short form.
-        if w[0].starts_with('d')
-            && hierarchy::bare_diode_node(&w[1..])
-                .and_then(|node| models.get(node))
-                .is_some_and(|model| model.model_type == "d")
-        {
+        // Share the hierarchy reader's assignment and gain scaling rules.
+        // It also checks ambiguous short diodes against all connections.
+        let needs_hierarchy = match w[0].as_bytes()[0] {
+            b'd' => {
+                w.windows(2).any(|p| matches!(p, ["is" | "vt", "="]))
+                    || hierarchy::bare_diode_node(&w[1..])
+                        .and_then(|node| models.get(node))
+                        .is_some_and(|model| model.model_type == "d")
+            }
+            b'f' | b'g' | b'h' => matches!(w.as_slice(), [.., "m", "=", _]),
+            _ => false,
+        };
+        if needs_hierarchy {
             let deck = hierarchy::parse_untitled(input)?;
             return deck.check_output(deck.builtin_builder()?.build()?);
         }
@@ -1796,20 +1878,21 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                         _ => None,
                     };
                     let fields: Vec<_> = values.iter().map(String::as_str).collect();
-                    if let Some(card) = model {
-                        let (c, ic) = semiconductor_cap(card, &fields, temp, tnom, geometry_scale)?;
-                        let stamped = b.semiconductor_capacitor(p, n, c);
-                        if let Some(volts) = ic {
-                            b.record_capacitor_ic(p, n, c, (capacitor_count, w[0], volts));
-                        }
-                        if !stamped {
-                            return Ok(());
-                        }
+                    let (c, ic) = if let Some(card) = model {
+                        semiconductor_cap(card, &fields, temp, tnom, geometry_scale)?
                     } else {
-                        let value = scalar_cap(pos, &fields, temp, tnom, eval)?;
-                        if !b.stamp_capacitor(p, n, value) {
-                            return Ok(());
-                        }
+                        scalar_cap(pos, &fields, temp, tnom, eval)?
+                    };
+                    let stamped = if model.is_some() {
+                        b.semiconductor_capacitor(p, n, c)
+                    } else {
+                        b.stamp_capacitor(p, n, c)
+                    };
+                    if let Some(volts) = ic {
+                        b.record_capacitor_ic(p, n, c, (capacitor_count, w[0], volts));
+                    }
+                    if !stamped {
+                        return Ok(());
                     }
                 }
                 (b'l', args) => stamp_inductor(&mut b, (p, n), w[0], args, eval)?,
@@ -2245,9 +2328,9 @@ pub struct SpiceElement {
     pub name: String,
     pub nodes: Vec<String>,
     pub args: Vec<String>,
-    /// Parallel copies for J, Q, bare D, S, W, T, O, I and scalar R. Current
-    /// and scalar resistance arguments already include this factor. A
-    /// replacement DC bias or nominal resistance is expressed per copy.
+    /// Parallel copies for J, Q, bare/inline D, S, W, T, O, I, scalar R/C/L
+    /// and G/F/H gains. Current, scalar passive and gain arguments already
+    /// include this factor. Diode IS and replacement DC biases are per copy.
     pub multiplier: f64,
     /// Small-signal excitation of an independent voltage or current source.
     pub ac: Option<Complex64>,
@@ -3484,11 +3567,8 @@ impl SpiceDeck {
                         }
                     }
                     ('c', args) => {
-                        let c = if let [c] = args {
-                            match element.literal {
-                                Some(v) => v,
-                                None => stamp_number(c)?,
-                            }
+                        let (c, inline_ic) = if let [c] = args {
+                            (element.literal.map_or_else(|| stamp_number(c), Ok)?, None)
                         } else {
                             let (pos, fields) = args.split_at(args.len() % 2);
                             scalar_cap(pos, fields, temp, self.instance_tnom(name, tnom), number)
@@ -3501,7 +3581,8 @@ impl SpiceDeck {
                         } else {
                             b.stamp_capacitor(p, n, c)
                         };
-                        if let Some(ic) = cap_ic {
+                        if let Some(ic) = cap_ic.or_else(|| inline_ic.map(|v| (cap_index, name, v)))
+                        {
                             b.record_capacitor_ic(p, n, c, ic);
                         }
                         if !stamped {
@@ -4085,7 +4166,7 @@ mod lowering_tests {
     #[test]
     fn suffixes_in_expressions_preserve_magnitude_and_tiny_mils() -> Result<()> {
         let deck = parse_spice_str(
-            "units\n.param a=1M b=1mEg c=1e-319mil d={1e+3u+2m} e=3E-2K",
+            "units\n.param a=1M b=1mEg c=1e-319mil d={1e+3u+2m} e=3E-2K f=1µ g={2.5µm+4.7μF}",
             None,
         )?;
         for (key, expected) in [
@@ -4094,10 +4175,12 @@ mod lowering_tests {
             ("c", f64::from_bits(1)),
             ("d", 0.003),
             ("e", 30.),
+            ("f", 1e-6),
+            ("g", 2.5e-6 + 4.7e-6),
         ] {
             assert_eq!(deck.parameters[key], expected);
         }
-        for bad in ["1e+", "1e-u", "1A", "1us", "1kk", "1µ", "1meg2"] {
+        for bad in ["1e+", "1e-u", "1A", "1us", "1kk", "1µ2", "1meg2"] {
             assert!(
                 parse_spice_str(&format!("bad\n.param x={bad}"), None).is_err(),
                 "{bad}"

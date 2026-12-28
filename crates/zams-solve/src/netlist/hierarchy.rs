@@ -2135,10 +2135,11 @@ fn card(
     Ok(())
 }
 fn numeric_text(s: &str, scope: &Scope) -> Result<String> {
-    if super::number(s).is_ok_and(f64::is_finite) {
-        Ok(s.into())
+    let s = super::expr::micro_suffixes(s, false)?;
+    if crate::expr::number(&s).is_ok_and(f64::is_finite) {
+        Ok(s.into_owned())
     } else {
-        Ok(scope.num(s)?.to_string())
+        Ok(scope.num(&s)?.to_string())
     }
 }
 // PWL accepts both a single coordinate list and parenthesized pairs.
@@ -2376,7 +2377,12 @@ fn model_multiplier(args: &mut Vec<String>, m: f64, kind: u8) -> Result<()> {
         // Scalar R= has only pairs, a positional value or model adds one field.
         let start = args.len() % 2;
         let (params, _) = args[start..].as_chunks_mut::<2>();
-        if let Some([_, value]) = params.iter_mut().find(|[k, _]| k == "m" || k == "$mfactor") {
+        // OSDI applies instance setters in order. A later alias (or an M
+        // inside a parameter group) supersedes an earlier multiplier.
+        if let Some([_, value]) = params
+            .iter_mut()
+            .rfind(|[k, _]| k == "m" || k == "$mfactor")
+        {
             let local = super::number(value)?;
             // Semiconductor capacitors explicitly allow zero copies.
             if kind != b'c' || local != 0. {
@@ -2432,16 +2438,26 @@ fn primitive(
         // Only a multiplier on the F instance itself scales its gain.
         m = 1.;
     }
-    if matches!(kind, b'r' | b'l' | b'i' | b'g' | b'f')
-        || (matches!(kind, b'c' | b'd')
-            && (w.get(3) == Some(&"=") || w.get(2).is_some_and(|v| scope.model(v).is_err())))
-    {
+    let trailing_multiplier = match kind {
+        b'r' | b'l' | b'i' | b'g' | b'f' | b'h' => true,
+        // Keep all inline diode assignments together, including the last M.
+        b'c' | b'd' if w.get(3) == Some(&"=") => kind == b'c',
+        b'c' | b'd' => w.get(2).is_some_and(|v| scope.model(v).is_err()),
+        _ => false,
+    };
+    if trailing_multiplier {
         if let [rest @ .., key, "=", value] = w {
             if key.eq_ignore_ascii_case("m") {
                 let local = scope
                     .num(value)
                     .map_err(|e| super::parameter_error("m", value, e))?;
-                m = combined_multiplier(m, local)?;
+                if kind == b'h' {
+                    // Parallel voltage outputs share a voltage. Only the
+                    // inherited probe current needs dividing by its copies.
+                    crate::device::positive_parameter("instance multiplier", "m", local)?;
+                } else {
+                    m = combined_multiplier(m, local)?;
+                }
                 w = rest;
             }
         }
@@ -2628,7 +2644,7 @@ fn primitive(
             let mut params = model_params(rest)?;
             let mut wnflag = scope.wnflag();
             for (key, v) in &mut params {
-                if !super::number(v).is_ok_and(f64::is_finite) {
+                if !crate::expr::number(v).is_ok_and(f64::is_finite) {
                     *v = scope
                         .num(v)
                         .map_err(|e| super::parameter_error(key, v, e))?
@@ -2671,6 +2687,10 @@ fn primitive(
             }
             model_multiplier(&mut e, m, kind)?;
         }
+        (b'c', [value, key, "=", ic]) if key.eq_ignore_ascii_case("ic") => {
+            // Copies add capacitance but share the same initial voltage.
+            e.extend([scaled_text(value)?, "ic".into(), numeric_text(ic, scope)?]);
+        }
         (b'c', args) if args.contains(&"=") => {
             // Like scalar resistors, keep temperature coefficients until
             // stamping, when the final operating temperature is known.
@@ -2687,7 +2707,18 @@ fn primitive(
             let defaults: &[(&str, f64)] = if kind == b's' {
                 &[("ron", 1.), ("roff", 1e12), ("vt", 0.), ("vh", 0.)]
             } else {
-                &[("is", 1e-14), ("vt", 0.02585)]
+                if let Some(local) = params.remove("m") {
+                    let copies = scope
+                        .num(&local)
+                        .map_err(|e| super::parameter_error("m", &local, e))?;
+                    m = combined_multiplier(scope.multiplier, copies)?;
+                }
+                if params.is_empty() {
+                    // M alone leaves the bare diode's thermal voltage implicit.
+                    &[]
+                } else {
+                    &[("is", 1e-14), ("vt", 0.02585)]
+                }
             };
             for &(name, default) in defaults {
                 if name == "roff" && !params.contains_key(name) {
@@ -2696,11 +2727,7 @@ fn primitive(
                     continue;
                 }
                 let value = params.remove(name).unwrap_or_else(|| default.to_string());
-                e.push(if name == "is" {
-                    scaled_text(&value)?
-                } else {
-                    numeric_text(&value, scope)?
-                });
+                e.push(numeric_text(&value, scope)?);
             }
             if let Some(k) = params.keys().next() {
                 return Err(error(format!("unknown inline parameter {k}")));
@@ -2789,22 +2816,19 @@ fn primitive(
             let mut fields = args;
             while !fields.is_empty() {
                 let value = next_expression(&mut fields)?;
-                e.push(if kind == b'd' && e.is_empty() {
-                    scaled_text(&value)?
-                } else {
-                    numeric_text(&value, scope)?
-                });
+                e.push(numeric_text(&value, scope)?);
             }
         }
     }
-    // A bare diode must retain its implicit thermal voltage until stamping.
-    // Exporters must write its separate multiplier. Named diodes carry M in args.
-    // Resolve switch defaults and line models per instance at stamp time.
-    // Scalar resistors already carry R/M in args. Keep M to differentiate
-    // the stamp with respect to the card resistance, including inherited M.
-    let multiplier = if matches!(kind, b'i' | b'j' | b'q' | b's' | b'w' | b't' | b'o')
-        || (kind == b'r' && e.len() == 1)
-        || (kind == b'd' && e.is_empty())
+    // Keep M alongside folded scalar values for derivatives in card units.
+    // Bare and inline diodes instead pass copies to the junction stamp,
+    // which differentiates the per-copy IS. Named diodes carry M in args.
+    let multiplier = if matches!(
+        kind,
+        b'i' | b'j' | b'q' | b's' | b'w' | b't' | b'o' | b'l' | b'g' | b'f' | b'h'
+    ) || (matches!(kind, b'r' | b'c') && e.len() == 1)
+        || (kind == b'c' && matches!(e.as_slice(), [_, key, _] if key == "ic"))
+        || (kind == b'd' && matches!(e.len(), 0 | 2))
     {
         m
     } else {

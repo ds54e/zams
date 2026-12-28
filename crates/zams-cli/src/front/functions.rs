@@ -169,8 +169,9 @@ pub(super) fn live_powers(text: &str) -> Result<Cow<'_, str>> {
 }
 
 fn expand_pwr<'a>(text: &'a str, body: &str) -> Result<Cow<'a, str>> {
-    if !function_calls(text).any(|name| name.eq_ignore_ascii_case("pwr")) {
-        return Ok(Cow::Borrowed(text));
+    let text = SpiceTemplate::normalize_micro_suffixes(text)?;
+    if !function_calls(&text).any(|name| name.eq_ignore_ascii_case("pwr")) {
+        return Ok(text);
     }
     let mut defs = Functions::default();
     defs.local.insert(
@@ -181,7 +182,7 @@ fn expand_pwr<'a>(text: &'a str, body: &str) -> Result<Cow<'a, str>> {
             source: None,
         },
     );
-    defs.expression(text)
+    Ok(Cow::Owned(defs.expression(&text)?.into_owned()))
 }
 
 fn expand(

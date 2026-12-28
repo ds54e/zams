@@ -207,6 +207,37 @@ tr tran stop=1m step=500u maxstep=1u"
 }
 
 #[test]
+fn op_accepts_ade_report_options_and_only_unity_scalem() {
+    let b = Bench::new();
+    let circuit = "V1 (in 0) vsource dc=1
+R1 (in out) resistor r=1k
+R2 (out 0) resistor r=1k";
+    let solver = "reltol=1e-3 vabstol=1e-6 iabstol=1e-12 temp=27 tnom=27 scale=1 gmin=1e-12";
+    let ade = r#"psfversion="1.1.0" rforce=1 maxnotes=5 maxwarns=5 digits=5 cols=80 pivrel=1e-3 sensfile="../psf/sens.output" checklimitdest=psf"#;
+    let input = |extra: &str| {
+        format!("simulator lang=spectre\nsimulatorOptions options {solver} {extra}\n{circuit}")
+    };
+    deck(&b, &input(""));
+    let expected = b.ok(&["op", "top.scs", "--threads", "1"]);
+    deck(&b, &input(&format!("{ade} scalem=1.0")));
+    b.ok(&["compat", "top.scs"]);
+    for threads in ["1", "4", "8"] {
+        assert_eq!(b.ok(&["op", "top.scs", "--threads", threads]), expected);
+    }
+    for bad in ["scalem=0.1", "scalem=2", "rseries=10"] {
+        deck(&b, &input(&format!("{ade} {bad}")));
+        let output = b.run(&["op", "top.scs"], false);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(3), "{error}");
+        assert!(output.stdout.is_empty());
+        assert!(
+            error.contains("top.scs:2:") && error.contains(bad.split('=').next().unwrap()),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn compat_reports_independent_spectre_statement_failures() {
     let b = Bench::new();
     deck(
@@ -224,14 +255,14 @@ modelParameter info what=models where=rawfile"#,
     assert_eq!(output.status.code(), Some(3));
     let report = crate::json::parse(std::str::from_utf8(&output.stdout).unwrap());
     let summary = &report["summary"];
-    assert_eq!(summary["unsupported_count"].number(), 4.);
+    assert_eq!(summary["unsupported_count"].number(), 3.);
     assert_eq!(summary["silent_ignores"].number(), 0.);
     let cards = summary["cards"].array();
     assert_eq!(cards.len(), 8);
-    for card in &cards[..4] {
+    for card in &cards[..5] {
         assert_eq!(card["status"].string(), "supported");
     }
-    for card in &cards[4..] {
+    for card in &cards[5..] {
         assert_eq!(card["status"].string(), "unsupported");
         assert!(!card["diagnostic"].string().is_empty());
         assert_ne!(card["suggestion"].string(), "No change required.");
