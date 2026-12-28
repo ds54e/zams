@@ -2,8 +2,8 @@
 //! differs from its bias value. A worker can discover variation late, so
 //! merging also fills the preceding or trailing constant phases.
 use super::super::{
-    continue_from, newton, pack_into, unpack_into, GmresWorkspace, Matrix, NewtonGuard,
-    NEWTON_RESTART,
+    continue_from, dc_rails, newton, pack_into, project_zeros, unpack_into, GmresWorkspace, Matrix,
+    NewtonGuard, NEWTON_RESTART,
 };
 use super::{Blocks, Jacobian, PhaseGrid, QpSystem, SampleMode, Spectrum};
 use crate::{error, linear::parallel_jobs, Result};
@@ -202,6 +202,7 @@ impl QpSystem {
     ) -> Result<Spectrum> {
         let mut grid = PhaseGrid::default();
         let mut krylov = GmresWorkspace::default();
+        let rails = dc_rails(&self.workers[0], &self.drive[1..]);
         let dim = x[0].len();
         let mut samples = super::SampleScratch::default();
         let mut trial = Spectrum::new();
@@ -264,6 +265,9 @@ impl QpSystem {
                             )
                             .map_err(|e| guard.linear_failure(e))?;
                         unpack_into(&dx, dim, &mut input);
+                        // The DC seed has no sidebands. Preserve that exact
+                        // constraint at a pinned rail through every update.
+                        project_zeros(&mut input[1..], &rails);
                         guard.backtrack_into(&x, &input, &mut trial, |trial| {
                             samples.residual = std::mem::take(&mut product);
                             let trial = self.newton_sample(

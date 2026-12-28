@@ -71,6 +71,11 @@ impl PeriodicOrbit {
         let mut solve = |factor: f64| -> Result<_> {
             sim.with_isolated_replay(&mark, &mut None, |s| {
                 s.prepare_event_shooting(factor, !strobe);
+                if section.is_none() {
+                    if let Some(step) = forced::rounded_period_step(s, cfg.period) {
+                        forced::set_period_step(s, step);
+                    }
+                }
                 Ok(shoot_grid(s, cfg, &section, &mut iterations, strobe))
             })?
         };

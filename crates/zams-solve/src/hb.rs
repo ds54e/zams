@@ -1799,9 +1799,43 @@ pub(crate) fn continue_from<T: Clone>(
     Ok(x)
 }
 
+// A grounded independent voltage source imposes its waveform directly.
+// The sampling circuit has its sources zeroed, so check the actual
+// Fourier drive on every retained band, even for sub-ulp tones.
+fn dc_rails(circuit: &Circuit, drive: &[Vec<Z>]) -> Vec<usize> {
+    circuit
+        .startup_voltage_sources()
+        .filter_map(|(law, _)| {
+            let (_, _, p, n, _) = circuit.core.linear_branches[law.voltage_term];
+            let (rail, _) = super::circuit_components::grounded_rail(p, n)?;
+            drive
+                .iter()
+                .all(|band| band[law.row.0] == Z::default())
+                .then_some(rail.0)
+        })
+        .collect()
+}
+
+fn project_zeros(x: &mut [Vec<Z>], columns: &[usize]) -> bool {
+    let mut changed = false;
+    for &i in columns {
+        for band in &mut *x {
+            if band[i].is_finite() && band[i] != Z::default() {
+                band[i] = Z::default();
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 // Both collocation geometries solve in the same independent real Fourier coordinates.
 trait HbNewton {
     type Gain: Copy;
+
+    fn dc_rails(&self) -> Vec<usize> {
+        Vec::new()
+    }
 
     fn open_currents(&self) -> Vec<usize> {
         Vec::new()
@@ -1874,21 +1908,14 @@ trait HbNewton {
         mut sweep: Option<&mut coupled_gcrodr::SweepCorrections>,
         sample: impl Fn(&[Vec<Z>], SampleMode, &mut PhaseGrid) -> Result<NewtonSample>,
     ) -> Result<Spectrum> {
-        // A one-term KCL row requires exactly zero current. Even a tiny
-        // Krylov error would be the entire scale of that row. Keep both
-        // the seed and every damped correction in the constraint space.
+        // A one-term KCL requires zero current at every harmonic. An
+        // ideal DC supply requires zero voltage only outside the DC bin.
+        // Keep both the seed and damped corrections in the constraint space.
         let open = self.open_currents();
+        let rails = self.dc_rails();
         let project = |x: &mut [Vec<Z>]| {
-            let mut changed = false;
-            for &i in &open {
-                for band in &mut *x {
-                    if band[i].is_finite() && band[i] != Z::default() {
-                        band[i] = Z::default();
-                        changed = true;
-                    }
-                }
-            }
-            changed
+            let changed = project_zeros(x, &open);
+            project_zeros(&mut x[1..], &rails) || changed
         };
         project(&mut x);
         let mut guard = NewtonGuard::default();
@@ -1975,6 +2002,10 @@ impl DrivenSystem {
 
 impl HbNewton for DrivenSystem {
     type Gain = f64;
+
+    fn dc_rails(&self) -> Vec<usize> {
+        dc_rails(&self.system.workers[0], &self.system.drive)
+    }
 
     fn open_currents(&self) -> Vec<usize> {
         let system = &self.system;

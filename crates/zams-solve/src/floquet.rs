@@ -318,9 +318,11 @@ mod krylov_schur;
 pub(crate) use arnoldi::{checked_multipliers, projected_values, Spectrum};
 mod event_pac;
 mod events;
+mod forced;
 mod hybrid;
 pub use event_pac::{EventPacPoint, EventPstbReport};
 pub use events::EventOrbit;
+pub use forced::ForcedOrbit;
 pub use hybrid::{HybridEvent, HybridInterval, HybridOrbit, ThresholdNoise};
 
 // Smooth forced analyses share the same implicit stage factors in both directions.
@@ -328,8 +330,8 @@ pub use hybrid::{HybridEvent, HybridInterval, HybridOrbit, ThresholdNoise};
 mod shooting;
 pub(crate) use shooting::{gmres, GmresWorkspace};
 pub use shooting::{
-    AutonomousOrbit, AutonomousShooting, ForcedOrbit, NoiseReadout, NoiseSource, NoiseSpectrum,
-    PacPoint, PhaseDiffusion, PstbReport, Shooting,
+    AutonomousOrbit, AutonomousShooting, NoiseReadout, NoiseSource, NoiseSpectrum, PacPoint,
+    PhaseDiffusion, PstbReport, Shooting,
 };
 
 fn repeats(circuit: &crate::Circuit, guards: &[crate::SsE2l], start: f64, sim: &Simulator) -> bool {
@@ -365,6 +367,91 @@ mod tests {
         atol: 1e-8,
         rtol: 1e-6,
     };
+
+    #[test]
+    fn rounded_step_preserves_the_forced_diode_orbit() -> Result<()> {
+        // Explicit TNOM selects the deck reader's thermal voltage.
+        let c = crate::parse_netlist(
+            "V1 in 0 SIN(0 4 30meg)
+             R1 in a 60
+             L1 a out 10u
+             D1 out 0 d
+             .model d d(is=1e-14 cjo=10p vj=0.7 tnom=27)",
+        )?;
+        let out = c.node("out").unwrap().0;
+        let cfg = Shooting {
+            period: 1. / 30e6,
+            max_newton: 10,
+            atol: 1e-9,
+            rtol: 1e-7,
+        };
+        let simulator = |h, osdi_workers| {
+            Simulator::new(
+                c.clone(),
+                Config {
+                    method: Method::TrBdf2,
+                    initial_step: h,
+                    max_step: h,
+                    adaptive: false,
+                    osdi_workers,
+                    ..Default::default()
+                },
+                vec![],
+                true,
+            )
+        };
+        let run = |h, osdi_workers| -> Result<_> {
+            let sim = simulator(h, osdi_workers)?;
+            let orbit = ForcedOrbit::shoot(&sim, cfg)?;
+            orbit.require_stable()?;
+            assert!(orbit.closure_error() <= 1.);
+            // RK4 shooting of diode voltage and inductor current at 16,000
+            // steps per period, including the two variational equations.
+            let radius = orbit.leading_floquet()?[0].abs();
+            assert!((radius - 0.87977049).abs() < 1e-4, "{radius}");
+            let mut last = 0.;
+            let mut bits = vec![radius.to_bits(), orbit.closure_error().to_bits()];
+            for (t, x) in ForcedOrbit::samples(&orbit) {
+                if t == 0. {
+                    assert!((x[out] + 0.185245279).abs() < 1e-6, "{}", x[out]);
+                } else {
+                    assert!(t - last <= h && t - last > 0.99 * h);
+                }
+                last = t;
+                bits.push(t.to_bits());
+                bits.extend(x.iter().map(|v| v.to_bits()));
+            }
+            assert_eq!(last, cfg.period);
+            Ok(bits)
+        };
+        let reference = run(cfg.period / 1000., 1)?;
+        for h in [33.3333333333e-12, 33.33333333e-12] {
+            assert_eq!(run(h, 1)?, reference);
+            assert_eq!(run(h, 4)?, reference);
+        }
+        // An ordinary clipped last interval keeps the requested grid.
+        let sim = simulator(33.3333e-12, 1)?;
+        assert!(forced::rounded_period_step(&sim, cfg.period).is_none());
+        let event_pac = |threads| -> Result<_> {
+            let sim = simulator(33.3333333333e-12, threads)?;
+            let orbit = PeriodicOrbit::shoot_events(&sim, cfg, None)?;
+            let mut rhs = vec![Complex64::default(); sim.x.len()];
+            rhs[c.branch("v1").unwrap().0].re = 1.;
+            let pac = orbit.pac(1e6, &rhs, Node(out), 0)?;
+            assert!((pac.sideband - Complex64::new(0.9698671, -0.0356324)).abs() < 1e-6);
+            assert!(pac.error_estimate < 1e-7);
+            Ok([
+                pac.sideband.re,
+                pac.sideband.im,
+                pac.strobe.re,
+                pac.strobe.im,
+                pac.error_estimate,
+            ]
+            .map(f64::to_bits))
+        };
+        assert_eq!(event_pac(1)?, event_pac(4)?);
+        Ok(())
+    }
 
     fn converter(output: &str, step_ns: f64, workers: usize) -> Result<(Simulator, EventOrbit)> {
         let circuit = crate::parse_netlist(&format!(

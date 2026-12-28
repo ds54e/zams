@@ -34,6 +34,51 @@ fn bits(z: Z) -> [u64; 2] {
 }
 
 #[test]
+fn pmos_ideal_supply_has_zero_ac_but_carries_signal_current() -> Result<()> {
+    let deck = ".model pm pmos level=1 vto=-0.5 kp=100u rs=0.1
+                Vdd vdd 0 1.8
+                Vin g 0 dc 1 sin(1 0.05 200meg)
+                M1 o g vdd vdd pm w=10u l=0.5u
+                RL o 0 3k
+                CL o 0 200f";
+    let run = |threads| -> Result<_> {
+        let c = crate::parse_netlist(deck)?;
+        c.set_osdi_workers(threads);
+        let hb = c.harmonic_balance(200e6, 9)?;
+        let rail = c.node("vdd").unwrap().0;
+        let out = c.node("o").unwrap().0;
+        let x = &hb.harmonics;
+        assert_eq!(x[0][rail].re, 1.8);
+        assert!(x[1..].iter().all(|band| band[rail] == Z::default()));
+        assert!(x[1][c.branch("vdd").unwrap().0].abs() > 1e-5);
+        // Last-period .four of a 100 ns transient with a 5 ps step.
+        assert!((x[0][out].re - 0.273733131).abs() < 1e-7);
+        assert!((2. * x[1][out].abs() - 0.071855876).abs() < 1e-7);
+
+        let two = crate::parse_netlist(&deck.replace("Vin g", "V2 g x SIN(0 0.02 137meg)\nVin x"))?;
+        two.set_osdi_workers(threads);
+        let qp = two.harmonic_balance_qp(200e6, 137e6, QpLattice::Diamond { order: 3 })?;
+        let rail = two.node("vdd").unwrap().0;
+        assert!(qp.harmonics[1..].iter().all(|b| b[rail] == Z::default()));
+        assert!(qp.coefficient(1, -1, two.node("o").unwrap()).unwrap().abs() > 1e-3);
+        Ok(hb
+            .harmonics
+            .into_iter()
+            .chain(qp.harmonics)
+            .flatten()
+            .map(bits)
+            .collect::<Vec<_>>())
+    };
+    assert_eq!(run(1)?, run(4)?);
+
+    // A real drive below the ULP of the bias must still be diagnosed.
+    let weak = crate::parse_netlist(&deck.replace("0 1.8", "0 sin(1.8 1e-20 200meg)"))?;
+    let err = weak.harmonic_balance(200e6, 9).unwrap_err();
+    assert!(err.to_string().contains("retained AC rounds"), "{err}");
+    Ok(())
+}
+
+#[test]
 fn open_branch_has_zero_current_at_every_harmonic() -> Result<()> {
     let circuit = |stub: &str| {
         crate::parse_netlist(&format!(

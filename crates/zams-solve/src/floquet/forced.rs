@@ -1,0 +1,107 @@
+//! Select the forced shooting mesh before taking the Newton replay snapshot.
+use super::{shooting, NoiseReadout, NoiseSource, PacPoint, PstbReport, Shooting};
+use crate::{Complex64, Node, Result, Simulator};
+
+// A rounded-down step can leave a final C/dt stamp over 10,000 times
+// larger than its neighbours. Spread the extra interval over the period
+// as for an unrepresentable exact divisor. Keep ordinary clipped meshes.
+pub(super) fn rounded_period_step(sim: &Simulator, period: f64) -> Option<f64> {
+    let h = sim.config.max_step;
+    // Keep an inherited adaptive proposal or a smaller initial step.
+    if sim.config.initial_step < h || (sim.config.adaptive && sim.time > 0.) {
+        return None;
+    }
+    let span = (sim.time + period) - sim.time;
+    let n = (span / h).round();
+    let tail = span - n * h;
+    let step = span / (n + 1.);
+    (n >= 1. && tail > 0. && tail < 1e-4 * h && step >= sim.config.min_step).then_some(step)
+}
+
+pub(super) fn set_period_step(sim: &mut Simulator, step: f64) {
+    // Leave room under the original hard cap for endpoint rounding.
+    let cap = sim.config.max_step;
+    sim.set_replay_step(step);
+    sim.config.max_step = cap;
+}
+
+/// A driven periodic solution and its factored small-signal analyses.
+pub struct ForcedOrbit(shooting::ForcedOrbit);
+
+// Keep the readouts inherent so qualified calls and existing extension
+// traits select the same methods as on the underlying factored solution.
+macro_rules! readouts {
+    ($(#[doc = $doc:literal] fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        $(
+            #[doc = $doc]
+            pub fn $name(&self, $($arg: $ty),*) -> $ret {
+                self.0.$name($($arg),*)
+            }
+        )*
+    };
+}
+
+impl ForcedOrbit {
+    /// Shoot from the current strobe without changing the caller's state.
+    /// Use nine harmonics for scattering channels with history.
+    pub fn shoot(sim: &Simulator, cfg: Shooting) -> Result<Self> {
+        Self::on_grid(sim, cfg, shooting::ForcedOrbit::shoot)
+    }
+
+    /// Use K positive harmonics for scattering channels instead of the default nine.
+    pub fn shoot_with_harmonics(sim: &Simulator, cfg: Shooting, k: usize) -> Result<Self> {
+        Self::on_grid(sim, cfg, |s, cfg| {
+            shooting::ForcedOrbit::shoot_with_harmonics(s, cfg, k)
+        })
+    }
+
+    fn on_grid(
+        sim: &Simulator,
+        cfg: Shooting,
+        solve: impl FnOnce(&Simulator, Shooting) -> Result<shooting::ForcedOrbit>,
+    ) -> Result<Self> {
+        if let Some(step) =
+            rounded_period_step(sim, cfg.period).filter(|_| sim.circuit.channels.is_empty())
+        {
+            let mark = sim.snapshot()?;
+            return sim.with_isolated_replay(&mark, &mut None, |s| {
+                set_period_step(s, step);
+                solve(s, cfg).map(Self)
+            });
+        }
+        solve(sim, cfg).map(Self)
+    }
+
+    readouts! {
+        /// Require decay before publishing the forced waveform or conversion.
+        fn require_stable() -> Result<()>;
+        /// Count linear corrections across all drive stages.
+        fn newton_iterations() -> usize;
+        /// Positive harmonics and relative RMS of unrepresented channel drive.
+        fn hb_report() -> Option<(usize, f64)>;
+        /// Scaled endpoint mismatch, undefined for channel orbits.
+        fn closure_error() -> f64;
+        /// Absolute time and MNA state from the initial strobe through the endpoint.
+        fn samples() -> impl Iterator<Item = (f64, &[f64])>;
+        /// Unit-source gains to one output for signed input bands relative to hz.
+        fn pxf(hz: f64, probe: impl Into<(Node, Node)>, bands: &[i32]) -> Result<crate::XfTable>;
+        /// Response to the MNA drive phasor referenced to the initial strobe.
+        fn pac(hz: f64, rhs: &[Complex64], probe: impl Into<(Node, Node)>, sideband: i32) -> Result<PacPoint>;
+        /// One-sided output PSD per Hz from independent sources in fixed order.
+        fn pnoise(hz: f64, probe: impl Into<(Node, Node)>, readout: NoiseReadout,
+            sources: impl FnMut(f64, &[f64]) -> Result<Vec<NoiseSource>>) -> Result<f64>;
+        /// Include circuit white and flicker sources.
+        fn pnoise_devices(hz: f64, probe: impl Into<(Node, Node)>, readout: NoiseReadout) -> Result<f64>;
+        /// Driven device spectrum with explicit selection of model flicker.
+        fn model_noise(hz: f64, probe: (Node, Node), readout: NoiseReadout, flicker: bool) -> Result<f64>;
+        /// Evaluate the device spectrum in frequency order on the shared mesh.
+        fn model_noise_sweep(frequencies: &[f64], probe: (Node, Node),
+            readout: NoiseReadout, flicker: bool) -> Result<Vec<f64>>;
+        /// Up to eight leading multipliers from the shooting mesh.
+        fn leading_floquet() -> Result<Vec<Complex64>>;
+        /// Measure loop gain at a named independent zero-volt series probe.
+        fn pstb(frequencies: &[f64], probe: &str) -> Result<PstbReport>;
+        /// Evaluate independent loop-gain frequency points in parallel.
+        fn pstb_with_workers(frequencies: &[f64], probe: &str, workers: usize) -> Result<PstbReport>;
+    }
+}
