@@ -439,6 +439,7 @@ pub(crate) struct Model {
     pub load_noise_params: Option<NoiseParams>,
     pub load_noise03: Option<Noise03>,
     pub electrical: Vec<bool>,
+    pub non_voltage_potentials: Vec<usize>,
     pub implicit_states: Vec<usize>,
     pub charge_offsets: Vec<u32>,
     pub typed_noise: bool,
@@ -1419,6 +1420,7 @@ impl Model {
             let model_name = name(d.name)?;
             let mut nodes = Vec::new();
             let mut electrical = Vec::new();
+            let mut non_voltage_potentials = Vec::new();
             let mut implicit_states = Vec::new();
             let mut charge_offsets = Vec::new();
             let mut node_class = Vec::new();
@@ -1452,6 +1454,11 @@ impl Model {
                 } else {
                     SlotClass::Internal
                 };
+                if matches!(class, SlotClass::Terminal | SlotClass::Internal)
+                    && potential_units.is_some_and(|u| !u.is_empty() && u != b"V")
+                {
+                    non_voltage_potentials.push(i);
+                }
                 // Generated dimensionless internal equations explicitly use "" for
                 // both units. A missing residual discipline on a potential is ambiguous.
                 let dimensionless_equation = class == SlotClass::Internal
@@ -1772,6 +1779,7 @@ impl Model {
                 load_noise_params: None,
                 load_noise03: None,
                 electrical,
+                non_voltage_potentials,
                 implicit_states,
                 charge_offsets,
                 typed_noise: false,

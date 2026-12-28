@@ -319,6 +319,54 @@ fn charge_free_osdi_ac_coupled_comparator() -> Result<()> {
 }
 
 #[test]
+fn displacement_and_flux_jacobians_match_at_one_and_four_threads() -> Result<()> {
+    let path = crate::native::build_dir().join("actuator.osdi");
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_actuator.c");
+    crate::native::compile(&source, &path, &[]);
+    let mut b = super::tests::with_osdi_fixture(CircuitBuilder::new(), &path)?;
+    let p = b.node("p");
+    b.voltage(p, GROUND, Source::Dc(1.));
+    let gaps = [2e-6, 30e-6, 1e-9];
+    let count = 8 * REDUCED_CHUNK;
+    assert_eq!(eval_workers(4, count), 4);
+    for i in 0..count {
+        let card = [("g0".into(), gaps[i % gaps.len()])];
+        b.add_osdi_instance("actuator", &card, &[], &[], &[p, GROUND], 27.)?;
+    }
+    let c = b.build()?;
+    let run = |workers| -> Result<_> {
+        let worker = c.worker_clone()?;
+        worker.set_osdi_workers(workers);
+        let mut bias = worker.initial();
+        bias[p.0] = 1.;
+        let (g, q) = worker.transient_jacobians(0., &bias)?;
+        for (i, gap) in gaps.into_iter().enumerate() {
+            let x = worker.osdi_node(i, "x").unwrap().0;
+            let phi = worker.osdi_node(i, "phi").unwrap().0;
+            let dq = 8.854e-19 / (gap * gap);
+            assert!((q.get(p.0, x) / dq - 1.).abs() < 1e-14);
+            assert!((g.get(x, x) / (1. - dq / gap) - 1.).abs() < 1e-14);
+            assert_eq!(g.get(phi, phi), 1e5);
+        }
+        let mut bits = Vec::new();
+        for matrix in [g, q] {
+            for row in 0..matrix.dim() {
+                bits.extend(
+                    matrix
+                        .row(row)
+                        .iter()
+                        .map(|&(col, v)| (row, col, v.to_bits())),
+                );
+            }
+        }
+        Ok(bits)
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
 fn trap_sine_voltage_contribution_keeps_the_rc_time_scale() -> Result<()> {
     use crate::{AnalyticWaveform, Config, Method, Simulator};
     for scale in [1., 30.] {

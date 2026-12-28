@@ -214,6 +214,7 @@ fn frozen_rhs_pair(
 }
 
 const FLOORS: [f64; 2] = [1e-10, 1e-19];
+const DERIVATIVES: [&str; 2] = ["dF/dV", "dQ/dV"];
 
 fn derivative_matches(fd: f64, expected: f64, floor: f64, scale: f64, roundoff_span: f64) -> bool {
     let roundoff = 16. * f64::EPSILON * scale / roundoff_span;
@@ -225,6 +226,8 @@ impl OsdiArena {
     /// Check static current and transient current/charge derivatives, including
     /// both polarities of MOS gate drive. Each finite-difference sample starts
     /// from the same snapshot, restored again on success and failure.
+    /// Confirm non-voltage potentials at a second scale even when the first
+    /// centered difference agrees with the stamp.
     /// The relative FD tolerance is 0.1%, with absolute floors of 1e-10 S and
     /// 1e-19 F and an allowance for cancellation in the residual difference.
     pub fn qualify(&mut self) -> Result<()> {
@@ -757,7 +760,7 @@ impl OsdiArena {
                     let expected = jac[row][kind];
                     let scale = plus.abs().max(minus.abs());
                     if !derivative_matches(fd, expected, floor, scale, step) {
-                        let which = ["dF/dV", "dQ/dV"][kind];
+                        let which = DERIVATIVES[kind];
                         let error = || {
                             let detail = format!(
                                 "{which} row {row} col {col}: stamped {expected:e}, FD {fd:e}, samples {plus:e} and {minus:e} at bias {bias:?}"
@@ -792,42 +795,62 @@ impl OsdiArena {
                     }
                 }
             }
-            if let Some(error) = mismatch {
-                if let Some(min_step) = min_step
-                    && !refined_column_matches(
-                        bias[col],
-                        h,
-                        min_step,
-                        &nominal[..kinds],
-                        &jac,
-                        |x| {
-                            sample(self, x)?;
-                            Ok([false, true]
-                                .map(|reactive| self.residual_with_ground(reactive).to_vec()))
-                        },
-                    )?
-                {
-                    return Err(error);
+            // OSDI gives units but no per-node abstol. Even an exact match
+            // at the voltage step can be a secant across a saturated branch.
+            let confirm = mismatch.is_none()
+                && matches!(
+                    self.scatter().slot_class[col],
+                    SlotClass::Internal | SlotClass::Terminal
+                )
+                && self
+                    .model()
+                    .non_voltage_potentials
+                    .iter()
+                    .any(|&node| self.scatter().node_mapping[node] as usize == col);
+            if min_step.is_some() || confirm {
+                match refine_column(bias[col], h, min_step, &nominal[..kinds], &jac, |x| {
+                    sample(self, x)?;
+                    Ok([false, true].map(|reactive| self.residual_with_ground(reactive).to_vec()))
+                })? {
+                    Refinement::Matched => (),
+                    Refinement::Unresolved => {
+                        return Err(mismatch.unwrap_or_else(|| {
+                            self.nonfinite_stamp(format!(
+                                "no finite refinement for column {col} at bias {bias:?}"
+                            ))
+                        }));
+                    }
+                    Refinement::Mismatch { kind, row, fd } => {
+                        // A pole at the original step must not turn a finite
+                        // disagreement into a retry at a different bias.
+                        let which = DERIVATIVES[kind];
+                        let expected = jac[row][kind];
+                        return Err(invalid(format!(
+                            "{which} row {row} col {col}: stamped {expected:e}, refined FD {fd:e} at bias {bias:?}"
+                        )));
+                    }
                 }
-                if !cancelled.is_empty() {
-                    // A small current change on top of a large junction
-                    // current can require a wider span to resolve.
-                    let (hi, lo) = (bias[col] + 16. * h, bias[col] - 16. * h);
-                    sample(self, hi)?;
-                    let upper = self.residual_with_ground(false).to_vec();
-                    sample(self, lo)?;
-                    let lower = self.residual_with_ground(false);
-                    for (row, expected) in cancelled {
-                        let (u, v) = (upper[row], lower[row]);
-                        if !derivative_matches(
-                            (u - v) / (hi - lo),
-                            expected,
-                            FLOORS[0],
-                            u.abs().max(v.abs()),
-                            hi - lo,
-                        ) {
-                            return Err(error);
-                        }
+            }
+            if let Some(error) = mismatch
+                && !cancelled.is_empty()
+            {
+                // A small current change on top of a large junction
+                // current can require a wider span to resolve.
+                let (hi, lo) = (bias[col] + 16. * h, bias[col] - 16. * h);
+                sample(self, hi)?;
+                let upper = self.residual_with_ground(false).to_vec();
+                sample(self, lo)?;
+                let lower = self.residual_with_ground(false);
+                for (row, expected) in cancelled {
+                    let (u, v) = (upper[row], lower[row]);
+                    if !derivative_matches(
+                        (u - v) / (hi - lo),
+                        expected,
+                        FLOORS[0],
+                        u.abs().max(v.abs()),
+                        hi - lo,
+                    ) {
+                        return Err(error);
                     }
                 }
             }
@@ -837,23 +860,33 @@ impl OsdiArena {
     }
 }
 
-// A displacement or flux can vary on a much smaller scale than a voltage.
+enum Refinement {
+    Matched,
+    Unresolved,
+    Mismatch { kind: usize, row: usize, fd: f64 },
+}
+
 // At a corner (including BSIM3 at Vbs=0), either branch can own equality.
 // Require the same stencil to match twice, across the entire column including
 // the ground return. A single secant can match by accident on a curved law.
-fn refined_column_matches(
+fn refine_column(
     x: f64,
     mut h: f64,
-    min_step: f64,
+    mismatch_limit: Option<f64>,
     center: &[Vec<f64>],
     jac: &[[f64; 2]],
     mut sample: impl FnMut(f64) -> Result<[Vec<f64>; 2]>,
-) -> Result<bool> {
+) -> Result<Refinement> {
     // Measure each secant over its actual span, but do not increase the
     // roundoff allowance as the step shrinks, even on a flat branch.
     let original_span = (x + h) - (x - h);
-    let mut previous = [false; 3];
-    for _ in 0..6 {
+    // Only a confirmation starts with a matching centered difference.
+    let mut previous = [mismatch_limit.is_none(), false, false];
+    let min_step = mismatch_limit.unwrap_or(0.);
+    let mut failure = Refinement::Unresolved;
+    // From 1e-6 the last two steps are 3.8e-12 and 4.8e-13. Both
+    // resolve the inverse-square force even at a 1 nm gap.
+    for _ in 0..7 {
         h /= 8.;
         let (hi, lo) = (x + h, x - h);
         if hi - x <= min_step || x - lo <= min_step {
@@ -875,26 +908,31 @@ fn refined_column_matches(
             (&upper[..], center, hi - x),
             (center, &lower[..], x - lo),
         ];
-        for (last, (a, b, span)) in previous.iter_mut().zip(stencils) {
+        for (index, (last, (a, b, span))) in previous.iter_mut().zip(stencils).enumerate() {
             let matches = (0..center.len()).all(|kind| {
                 jac.iter().enumerate().all(|(row, expected)| {
                     let (u, v) = (a[kind][row], b[kind][row]);
-                    derivative_matches(
-                        (u - v) / span,
+                    let fd = (u - v) / span;
+                    let matches = derivative_matches(
+                        fd,
                         expected[kind],
                         FLOORS[kind],
                         u.abs().max(v.abs()),
                         original_span,
-                    )
+                    );
+                    if index == 0 && !matches {
+                        failure = Refinement::Mismatch { kind, row, fd };
+                    }
+                    matches
                 })
             });
             if matches && *last {
-                return Ok(true);
+                return Ok(Refinement::Matched);
             }
             *last = matches;
         }
     }
-    Ok(false)
+    Ok(failure)
 }
 
 #[test]
@@ -1049,10 +1087,10 @@ fn tied_drain_bulk_probes_both_channel_directions_for_each_gate_polarity() -> Re
 #[test]
 fn bsim3_charge_kink_requires_a_consistent_column() {
     let check = |column: [f64; 3]| {
-        refined_column_matches(
+        let result = refine_column(
             0.,
             1e-6,
-            0.,
+            Some(0.),
             &[vec![0.; 3], vec![0.; 3]],
             &column.map(|q| [0., q * 1e-15]),
             |x| {
@@ -1060,7 +1098,8 @@ fn bsim3_charge_kink_requires_a_consistent_column() {
                 Ok([vec![0.; 3], vec![q, 2. * q, -3. * q]])
             },
         )
-        .unwrap()
+        .unwrap();
+        matches!(result, Refinement::Matched)
     };
     assert!(check([1., 2., -3.]));
     assert!(check([2., 4., -6.]));
@@ -1071,15 +1110,44 @@ fn bsim3_charge_kink_requires_a_consistent_column() {
 #[cfg(test)]
 fn check_refinement(x: f64, stamp: [f64; 2], law: impl Fn(f64) -> [f64; 2]) -> bool {
     let sample = |v| law(v).map(|y| vec![y, -y]);
-    refined_column_matches(
+    let result = refine_column(
         x,
         1e-6 * (1. + x.abs()),
-        0.,
+        Some(0.),
         &sample(x),
         &[stamp, stamp.map(|v| -v)],
         |v| Ok(sample(v)),
     )
-    .unwrap()
+    .unwrap();
+    matches!(result, Refinement::Matched)
+}
+
+#[test]
+fn small_unit_columns_reject_wrong_tangents() -> Result<()> {
+    let dir = crate::mock::build_dir();
+    crate::mock::compile(&dir, "mock_actuator.c", "mos4", &[], true);
+    let lib = super::setup_tests::load_mos4(&dir);
+    for (gap, fault, derivative) in [
+        (2e-6, 1, "dF/dV row 1 col 1"),
+        (30e-6, 2, "dQ/dV row 0 col 1"),
+        // At +/-1 uWb the secant is 1e3, but the tangent is 1e5.
+        (2e-6, 3, "dF/dV row 2 col 2"),
+        // At 30 um the coarse charge secant misses the tangent by 0.11%.
+        (30e-6, 4, "dQ/dV row 0 col 1"),
+        // The coarse displacement probe lands exactly on the pole.
+        (1e-6, 2, "dQ/dV row 0 col 1"),
+    ] {
+        let mut card = lib.instance("actuator")?;
+        card.set_real_param(crate::ParamScope::Model, "g0", gap)?;
+        card.set_int_param(crate::ParamScope::Model, "fault", fault)?;
+        let err = card.setup(300.15, &[0, GROUND], 1).err();
+        assert!(
+            matches!(&err, Some(crate::OsdiError::QualificationFailed { reason, .. })
+                if reason.contains(derivative)),
+            "gap {gap:e}, fault {fault}: {err:?}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -1090,6 +1158,15 @@ fn small_displacement_and_flux_require_the_local_tangent() {
         assert!(check_refinement(0., [0., cap], charge));
         assert!(!check_refinement(0., [0., 1.01 * cap], charge));
     }
+    let gap = 1e-9;
+    let force = |x: f64| {
+        [
+            x - 0.5 * 8.854e-19 / (gap - x).powi(2),
+            8.854e-19 / (gap - x),
+        ]
+    };
+    let dq = 8.854e-19 / (gap * gap);
+    assert!(check_refinement(0., [1. - dq / gap, dq], force));
     let flux = |x: f64| [1e-3 * (x / 1e-9).sinh(), -x];
     assert!(flux(1e-6)[0].is_infinite());
     assert!(check_refinement(0., [1e6, -1.], flux));
